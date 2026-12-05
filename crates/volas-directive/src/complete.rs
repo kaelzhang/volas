@@ -15,7 +15,7 @@ use std::borrow::Cow;
 
 use volas_compute::missing::{CompleteRows, Input};
 use volas_core::missing::InputFact;
-use volas_core::{Column, Result};
+use volas_core::{Column, Result, VolasError};
 
 use crate::operands::{Frame, Operands, Read};
 use crate::spec::CommandSpec;
@@ -75,14 +75,14 @@ fn over<'v>(
     df: Frame<'v>,
     series: &'v [BoundNode],
     recorded: &'v [Recorded<'v>],
-    gather: impl Fn(&'v [f64]) -> Cow<'v, [f64]>,
-) -> Operands<'v> {
+    gather: impl Fn(&'v [f64]) -> Result<Cow<'v, [f64]>>,
+) -> Result<Operands<'v>> {
     let slots = recorded.iter().map(|r| r.slot + 1).max().unwrap_or(0);
     let mut views = (0..slots).map(|_| None).collect::<Vec<_>>();
     for r in recorded {
-        views[r.slot] = Some(Read::prepared(gather(&r.values), Some(r.fact.and_then(InputFact::subrange).unwrap_or(InputFact::Finite))));
+        views[r.slot] = Some(Read::prepared(gather(&r.values)?, Some(r.fact.and_then(InputFact::subrange).unwrap_or(InputFact::Finite))));
     }
-    Operands::over(df, series, ops.start(), views)
+    Ok(Operands::over(df, series, ops.start(), views))
 }
 
 /// A result column's values as `f64`, taken over without a copy when they are.
@@ -97,12 +97,12 @@ fn on_complete_rows<T>(
     df: Frame<'_>,
     series: &[BoundNode],
     end: usize,
-    run: impl Fn(&Operands) -> T,
-    finish: impl FnOnce(T, &CompleteRows, usize) -> T,
-) -> T {
+    run: impl Fn(&Operands) -> Result<T>,
+    finish: impl FnOnce(Result<T>, &CompleteRows, usize) -> Result<T>,
+) -> Result<T> {
     let ops = Operands::stopping(df, series, end);
     let first = run(&ops);
-    if ops.failed() || (!ops.missing() && ops.clean()) {
+    if matches!(first, Err(VolasError::Memory(_))) || ops.failed() || (!ops.missing() && ops.clean()) {
         return first;
     }
     if ops.missing() {
@@ -110,19 +110,20 @@ fn on_complete_rows<T>(
         // unseen — complete the record without computing, then run on the complete rows.
         ops.probe();
         let probed = run(&ops);
-        if ops.failed() {
+        if matches!(probed, Err(VolasError::Memory(_))) || ops.failed() {
             return probed;
         }
     }
     let recorded = recorded(&ops, true);
-    let rows = CompleteRows::of(&inputs(&recorded, end));
+    let rows = df.complete_rows(&inputs(&recorded, end))?;
     if rows == CompleteRows::All {
         // The inputs turned out complete: the in-place run stands — unless it stopped at
         // a column whose remembered fact claimed a NaN the values no longer hold. Then
         // it runs in place again, never stopping: a stale fact is never the answer.
         return if ops.missing() { run(&Operands::rows(df, series, 0, end)) } else { first };
     }
-    let out = run(&over(&ops, df, series, &recorded, |v| rows.gather(v)));
+    drop(first);
+    let out = run(&over(&ops, df, series, &recorded, |v| df.gather(&rows, v))?);
     finish(out, &rows, ops.len())
 }
 
@@ -134,7 +135,7 @@ pub(crate) fn compute(
     run: impl Fn(&Operands) -> Result<Column>,
 ) -> Result<Column> {
     on_complete_rows(df, series, df.height(), run, |out, rows, n| {
-        Ok(Column::f64(rows.scatter(n, into_f64(out?)?)))
+        Ok(Column::f64(df.scatter(rows, n, into_f64(out?)?)?))
     })
 }
 
@@ -145,9 +146,15 @@ pub(crate) fn state(
     df: Frame<'_>,
     series: &[BoundNode],
     end: usize,
-    run: impl Fn(&Operands) -> Option<Vec<f64>>,
-) -> Option<Vec<f64>> {
-    on_complete_rows(df, series, end, run, |out, _, _| out)
+    run: impl Fn(&Operands) -> Result<Option<Vec<f64>>>,
+) -> Result<Option<Vec<f64>>> {
+    on_complete_rows(df, series, end, |ops| {
+        let state = run(ops)?;
+        if crate::exec_resume::propagate_memory(ops.check_failed())?.is_none() {
+            return Ok(None);
+        }
+        Ok(state)
+    }, |out, _, _| out)
 }
 
 #[cfg(test)]
@@ -215,7 +222,7 @@ mod tests {
         let open: Vec<f64> = (0..n).map(|i| 40.0 + (i as f64 * 0.3).cos()).collect();
         let node = parse("rsi:3@open").unwrap();
         let head = frame(open[..n - 1].to_vec());
-        let st = initial_state(&head, &node, usize::MAX).unwrap();
+        let st = initial_state(&head, &node, usize::MAX).unwrap().unwrap();
         let full = frame(open.clone());
         let mut next = vec![0.0; st.len()];
         let value = execute_resume_step(&full, &node, &st, (n - 1, 0), &mut next, &mut crate::exec::ResumeScratch::default()).unwrap();
@@ -239,21 +246,21 @@ mod tests {
             *x = f64::NAN;
         }
         let node = parse("rsi:3@open").unwrap();
-        let st = initial_state(&frame(open[..20].to_vec()), &node, usize::MAX).unwrap();
+        let st = initial_state(&frame(open[..20].to_vec()), &node, usize::MAX).unwrap().unwrap();
         // the frame keeps rows 18.. (origin 18): two complete rows before row 30
         let kept = frame(open.clone()).slice_data(18, n).unwrap();
         let mut next = vec![0.0; st.len()];
-        assert!(execute_resume(&kept, &node, &st, 12, kept.height(), 0).is_some());
+        assert!(execute_resume(&kept, &node, &st, 12, kept.height(), 0).unwrap().is_some());
         assert!(execute_resume_step(&kept, &node, &st, (12, 0), &mut next, &mut crate::exec::ResumeScratch::default()).is_some());
         // the history starts at row 18: nothing is missing, the resume runs
-        assert!(execute_resume(&kept, &node, &st, 12, kept.height(), 18).is_some());
+        assert!(execute_resume(&kept, &node, &st, 12, kept.height(), 18).unwrap().is_some());
         assert!(execute_resume_step(&kept, &node, &st, (12, 18), &mut next, &mut crate::exec::ResumeScratch::default()).is_some());
         // a missing new row needs no history: NaN, the state untouched
         assert!(execute_resume_step(&kept, &node, &st, (5, 0), &mut next, &mut crate::exec::ResumeScratch::default()).unwrap().is_nan());
         // the whole frame holds every complete row: the resume runs, through a row before
         // the last as well (the inputs read up to it, borrowed)
         let whole = frame(open);
-        let (tail, _) = execute_resume(&whole, &node, &st, 20, 35, 0).unwrap();
+        let (tail, _) = execute_resume(&whole, &node, &st, 20, 35, 0).unwrap().unwrap();
         let want = execute(&whole, &node).unwrap().to_f64_vec().unwrap();
         assert_eq!(tail.len(), 15);
         assert!(tail.to_f64_vec().unwrap().iter().zip(&want[20..35]).all(|(a, b)| a.to_bits() == b.to_bits()));
@@ -275,7 +282,7 @@ mod tests {
             for d in ["nvi", "pvi", "pvt", "obv", "efi:2", "ad", "adosc"] {
                 let err = execute(&df, &parse(d).unwrap()).unwrap_err();
                 assert!(err.to_string().contains("not found"), "{d}: {err}");
-                assert!(initial_state(&df, &parse(d).unwrap(), usize::MAX).is_none(), "{d}");
+                assert!(initial_state(&df, &parse(d).unwrap(), usize::MAX).unwrap().is_none(), "{d}");
             }
         }
     }

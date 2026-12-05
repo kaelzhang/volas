@@ -562,7 +562,7 @@ impl RecursiveKind {
         use crate::pass::States;
         use crate::missing::{CompleteRows, Input};
         if S::CAPTURE && !self.can_capture(p, data.len()) {
-            return Some(vec![f64::NAN; data.len()]);
+            return states.output(data.len(), f64::NAN);
         }
         let rows = CompleteRows::of(&[Input::new(data)]);
         let identity = self.is_ema_identity(p);
@@ -591,7 +591,14 @@ impl RecursiveKind {
             .filter(|&end| end > 0 && end < terminal)
             .collect();
         let marks: Vec<_> = requested.iter().map(|&end| rows.before(end)).collect();
-        let mut raw = States::with_marks(marks);
+        let planned = marks.len().saturating_mul(self.kernel_len().max(128));
+        let mut raw = match States::try_with_workspace(marks, planned, states.workspace()) {
+            Ok(raw) => raw,
+            Err(error) => {
+                states.allocation_failed(error);
+                return None;
+            }
+        };
         let result = match self {
             Self::Ema if identity => input.to_vec(),
             Self::Ema => kernels::sma_seeded_pass(input, p, kernels::ema_step(p), &mut raw),
@@ -601,6 +608,10 @@ impl RecursiveKind {
             Self::Mama => crate::raw::indicators::mama_pass(input, 0.5, 0.05, false, &mut raw),
             Self::T3 => super::t3_pass(input, p, 0.7, &mut raw),
         };
+        if let Err(error) = raw.take_error() {
+            states.allocation_failed(error);
+            return None;
+        }
         let seed = self.seed_len(p);
         let mut kernels = raw.points.cursor();
         for end in requested.into_iter().chain(data.len().saturating_sub(1).max(1)..=data.len()) {

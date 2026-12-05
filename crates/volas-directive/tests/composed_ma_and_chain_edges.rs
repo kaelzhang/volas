@@ -25,7 +25,7 @@ fn eval_incremental(close: &[f64], expr: &str, cut: usize) -> Vec<f64> {
     assert!(exec::admits_state(&node, &state));
     let df_full = frame(close.to_vec());
     for row in cut..close.len() {
-        let (col, next_state) = exec::execute_resume(&df_full, &node, &state, row, row + 1, 0)
+        let (col, next_state) = exec::execute_resume(&df_full, &node, &state, row, row + 1, 0).unwrap()
             .unwrap_or_else(|| panic!("{expr} resume declined at row {row}"));
         vals.push(col.as_f64().unwrap()[0]);
         state = next_state;
@@ -354,7 +354,7 @@ fn composed_mas_recover_tiny_values_after_extreme_leaves_window() {
         // Append one more tiny bar at unit scale and confirm bit-exactness vs batch.
         let mut ext = rec_data.clone();
         ext.push(m + 2.0 * q);
-        let (res, _) = exec::execute_resume(&frame(ext.clone()), &node, &st, rec_data.len(), ext.len(), 0).unwrap();
+        let (res, _) = exec::execute_resume(&frame(ext.clone()), &node, &st, rec_data.len(), ext.len(), 0).unwrap().unwrap();
         assert_eq!(res.as_f64().unwrap()[0].to_bits(), eval_batch(&ext, cmd).last().unwrap().to_bits());
     }
 
@@ -413,7 +413,7 @@ fn composed_mas_recover_tiny_values_after_extreme_leaves_window() {
     assert!(!exec::admits_state(&dma_node, &bad_wide));
     let mut ext_data = data.clone();
     ext_data.push(m);
-    assert!(exec::execute_resume(&frame(ext_data), &dma_node, &bad_wide, data.len(), data.len() + 1, 0).is_none());
+    assert!(exec::execute_resume(&frame(ext_data), &dma_node, &bad_wide, data.len(), data.len() + 1, 0).unwrap().is_none());
 
     let rec_node = parse("macdext.signal:1,0,3,0,2,1").unwrap();
     let (_, rec_state, _) = exec::execute_with_states(&frame(rec_data.clone()), &rec_node).unwrap();
@@ -423,7 +423,7 @@ fn composed_mas_recover_tiny_values_after_extreme_leaves_window() {
     assert!(!exec::admits_state(&rec_node, &bad_scale));
     let mut ext_rec = rec_data.clone();
     ext_rec.push(m);
-    assert!(exec::execute_resume(&frame(ext_rec), &rec_node, &bad_scale, rec_data.len(), rec_data.len() + 1, 0).is_none());
+    assert!(exec::execute_resume(&frame(ext_rec), &rec_node, &bad_scale, rec_data.len(), rec_data.len() + 1, 0).unwrap().is_none());
 }
 
 #[test]

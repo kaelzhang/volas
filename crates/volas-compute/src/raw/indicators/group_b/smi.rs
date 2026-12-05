@@ -246,13 +246,28 @@ pub fn stoch_momentum_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[
     let mut s = signal.map(|_| states.child());
     let out = (|| {
         let ema = MaStage::ema(d);
+        let needs_wide = |values: &[f64]| values.iter().copied().any(near_decay);
         let a_values = ema.pass(&rdiff, 0, &mut a)?;
-        let mut values = ema.pass(&a_values, 0, &mut b)?;
-        let c_values = ema.pass(&diff, 0, &mut c)?;
-        let denominator = ema.pass(&c_values, 0, &mut e)?;
-        if a_values.iter().chain(&values).chain(&c_values).chain(&denominator).copied().any(near_decay) {
+        drop(rdiff);
+        if needs_wide(&a_values) {
             return Some(wide_series(&hh, &ll, close, d, signal, states));
         }
+        let mut values = ema.pass(&a_values, 0, &mut b)?;
+        drop(a_values);
+        if needs_wide(&values) {
+            return Some(wide_series(&hh, &ll, close, d, signal, states));
+        }
+        let c_values = ema.pass(&diff, 0, &mut c)?;
+        drop(diff);
+        if needs_wide(&c_values) {
+            return Some(wide_series(&hh, &ll, close, d, signal, states));
+        }
+        let denominator = ema.pass(&c_values, 0, &mut e)?;
+        drop(c_values);
+        if needs_wide(&denominator) {
+            return Some(wide_series(&hh, &ll, close, d, signal, states));
+        }
+        drop((hh, ll));
         for (numerator, width) in values.iter_mut().zip(denominator) {
             *numerator = ratio(*numerator, width);
         }

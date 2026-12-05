@@ -37,7 +37,7 @@ fn retained(rows: usize, middle: bool, chunked: bool) -> isize {
     if chunked {
         let mut arena = volas_core::dataframe::StateWordArena::default();
         for _ in 0..count {
-            arena.write(width, |words| { words.resize(words.len() + width, 1.0); Ok(true) }).unwrap();
+            arena.try_write(width, |words| { words.resize(words.len() + width, 1.0); Ok(true) }).unwrap();
         }
         parent.keep_computed_anchors("ema", arena.finish().unwrap().into_iter().enumerate().map(|(k, state)| {
             Checkpoint::with_state((k + 1) * 512 - 1, state)

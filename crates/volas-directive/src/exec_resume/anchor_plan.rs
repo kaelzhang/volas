@@ -60,28 +60,6 @@ fn kernel_words_bound(cmd: &BoundCommand) -> u128 {
     kernel_max_len(cmd).unwrap_or(usize::MAX) as u128
 }
 
-fn kernel_is_dynamic(cmd: &BoundCommand) -> bool {
-    matches!(
-        cmd.name,
-        "mavp"
-            | "adxr"
-            | "mass_index"
-            | "stoch_momentum"
-            | "stochrsi"
-            | "ma"
-            | "trima"
-            | "hma"
-            | "dkx"
-            | "stoch"
-            | "stochf"
-            | "apo"
-            | "ppo"
-            | "bias"
-            | "dma"
-            | "macdext"
-    )
-}
-
 fn publishes_stage_before_seed(cmd: &BoundCommand) -> bool {
     matches!(
         cmd.name,
@@ -127,63 +105,64 @@ fn framed_unseeded_words(available: u128, warm_limit: u128, slots: u128) -> u128
     6u128.saturating_add(reach.saturating_mul(2).saturating_add(1).saturating_mul(slots))
 }
 
-fn worst_framed_words(continuation: &Continuation) -> u128 {
+pub(super) fn max_seeded_words(continuation: &Continuation) -> (u128, u128) {
+    match continuation {
+        Continuation::None => (0, 0),
+        Continuation::Own(cmd) => {
+            let bc = super::bound(cmd);
+            let recursive = bc.spec.history(bc.args) == History::Recursive;
+            let kernel = kernel_words_bound(&bc);
+            (kernel, framed_seeded_words(&bc, recursive, kernel))
+        }
+        Continuation::Chain(plan) => {
+            let mut words = 1u128;
+            let mut kernel = 0u128;
+            for own in &plan.nodes {
+                let (child_kernel, child_words) = max_seeded_words(own.continuation());
+                kernel = kernel.max(child_kernel);
+                words = words.saturating_add(1 + plan.span as u128).saturating_add(child_words);
+            }
+            (kernel, words)
+        }
+    }
+}
+
+/// Two retained endpoints and the transient state needed to produce them.
+pub(super) fn terminal_bytes(continuation: &Continuation, rows: usize) -> u128 {
     match continuation {
         Continuation::None => 0,
         Continuation::Own(cmd) => {
             let bc = super::bound(cmd);
             let recursive = bc.spec.history(bc.args) == History::Recursive;
+            let reach = super::state::kept_from(&bc, recursive);
+            if !recursive && rows < reach { return 0; }
             let slots = bc.spec.series.len() as u128;
-            let seeded = framed_seeded_words(&bc, recursive, kernel_words_bound(&bc));
-            let warm = if recursive {
-                let limit = crate::lookback::warm_span(bc.spec.lookback_of(bc.args)) as u128;
-                framed_unseeded_words(limit, limit, slots)
-            } else {
-                0
-            };
-            seeded.max(warm)
-        }
-        Continuation::Chain(plan) => {
-            let mut words = 1u128;
-            for own in &plan.nodes {
-                words = words
-                    .saturating_add(1)
-                    .saturating_add(worst_framed_words(own.continuation()))
-                    .saturating_add(plan.span as u128);
-            }
-            words
-        }
-    }
-}
-
-/// Worst-case bytes per anchor (including NaN-stalled warm-up tails and composition peaks),
-/// precomputed at binding so `admit_rows` stays O(1) on ordinary frames.
-pub(crate) fn max_anchor_bytes(continuation: &Continuation) -> usize {
-    let framed = worst_framed_words(continuation);
-    let bytes = match continuation {
-        Continuation::None => std::mem::size_of::<usize>() as u128,
-        Continuation::Own(cmd) => {
-            let bc = super::bound(cmd);
+            let warm_limit = crate::lookback::warm_span(bc.spec.lookback_of(bc.args));
+            let mut words = if recursive {
+                framed_unseeded_words(rows as u128, warm_limit as u128, slots)
+            } else { 0 };
+            let seed = if recursive { (warm_limit / 2).max(reach) } else { reach };
             let kernel = kernel_words_bound(&bc);
-            let mult = if is_composed_batch(&bc) { 2u128 } else { 1u128 };
-            kernel
-                .saturating_mul(mult)
-                .saturating_add(framed)
-                .saturating_mul(8)
-                .saturating_add(MARK_METADATA_BYTES)
-        }
-        Continuation::Chain(plan) => {
-            let mut max_child = 0u128;
-            for own in &plan.nodes {
-                max_child = max_child.max(max_anchor_bytes(own.continuation()) as u128);
+            if rows >= seed {
+                words = words.max(framed_seeded_words(&bc, recursive, kernel));
+            } else {
+                // A stage can allocate its fixed-width state before the parent
+                // can publish it. StochRSI D can start its smoothing stage
+                // before the complete oscillator state exists.
+                let stage = if publishes_stage_before_seed(&bc) { kernel } else { stochrsi_d_stage_words(&bc) };
+                if (1..=4 * KERNEL_STACK_CAP as u128).contains(&stage) {
+                    words = words.max(stage.saturating_add(framed_unseeded_words(
+                        rows.min(reach) as u128, warm_limit as u128, slots,
+                    )));
+                }
             }
-            framed
-                .saturating_mul(16)
-                .saturating_add(max_child)
-                .saturating_add(MARK_METADATA_BYTES)
+            words.saturating_mul(24)
         }
-    };
-    usize::try_from(bytes).unwrap_or(usize::MAX)
+        Continuation::Chain(chain) => chain.nodes.iter().fold(24u128, |bytes, child| {
+            bytes.saturating_add(terminal_bytes(child.continuation(), rows))
+                .saturating_add((rows.min(chain.span) as u128 + 1).saturating_mul(24))
+        }),
+    }
 }
 
 fn count_below(first: u128, step: u128, count: u128, limit: u128) -> u128 {
@@ -261,7 +240,28 @@ fn mavp_prefix_grid_plan(cmd: &BoundCommand, first: u128, step: u128, count: usi
 }
 
 impl AnchorPlan {
+    /// Every retained periodic point must be seeded. Plan for the widest such
+    /// point, including the simultaneous stages of a composition.
+    pub(super) fn for_periodic(node: &Ast, count: usize) -> Self {
+        let n = count as u128;
+        let (kernel, framed) = max_seeded_words(node.continuation());
+        let kernel_words = kernel.saturating_mul(n);
+        let framed_words = framed.saturating_mul(n);
+        let peak_words = match node.continuation() {
+            Continuation::None => 0,
+            Continuation::Own(cmd) if is_composed_batch(&super::bound(cmd)) => {
+                kernel_words.saturating_mul(3).saturating_add(framed_words)
+            }
+            Continuation::Own(_) => kernel_words.saturating_add(framed_words),
+            Continuation::Chain(_) => framed_words.saturating_mul(3).saturating_add(kernel_words),
+        };
+        Self { mark_count: count, kernel_words, framed_words,
+            peak_bytes: peak_words.saturating_mul(8).saturating_add(n.saturating_mul(MARK_METADATA_BYTES)),
+        }
+    }
+
     /// Plan anchor storage for `count` regular 512-spaced anchors on a frame at `origin`.
+    #[cfg(test)]
     pub(crate) fn for_regular_marks(
         node: &Ast,
         origin: usize,
@@ -454,14 +454,10 @@ impl AnchorPlan {
         own_plan_from_totals(cmd, marks.len(), kernel_words, framed_words)
     }
 
-    /// Pre-reservation word hint for `KernelPass::try_run_marked`: exact for dynamic
-    /// wide states, compact for small fixed-width kernels so ordinary frames stay tight.
+    /// Each intermediate stage draws from the same per-command kernel width.
     pub(super) fn kernel_reserve(&self, cmd: &BoundCommand) -> usize {
-        if kernel_is_dynamic(cmd) {
-            usize::try_from(self.kernel_words).unwrap_or(usize::MAX)
-        } else {
-            self.mark_count.saturating_mul(4)
-        }
+        let words = (self.mark_count as u128).saturating_mul(kernel_words_bound(cmd));
+        usize::try_from(words).unwrap_or(usize::MAX)
     }
 
     /// Planned total `f64` words for `FramedPoints`.
@@ -469,11 +465,7 @@ impl AnchorPlan {
         usize::try_from(self.framed_words).unwrap_or(usize::MAX)
     }
 
-    /// Admit `extra_bytes + self.peak_bytes` against physical host memory.
-    pub(crate) fn admit(&self, extra_bytes: u128, rows: usize) -> volas_core::Result<()> {
-        let total = extra_bytes.saturating_add(self.peak_bytes);
-        volas_core::admit_bytes(rows.max(self.mark_count), total, "checkpoint snapshots")
-    }
+
 }
 
 #[cfg(test)]
@@ -524,8 +516,6 @@ mod tests {
             "ma:20@(ema:20 + 1)",
         ] {
             let node = crate::parse(expr).unwrap();
-            let bound = max_anchor_bytes(node.continuation());
-            assert!(bound > 0, "{expr}");
             let grid = AnchorPlan::for_regular_marks(&node, 0, 3, true);
             let marks = vec![512, 1024, 1536];
             let explicit = AnchorPlan::for_marks(&node, &marks);

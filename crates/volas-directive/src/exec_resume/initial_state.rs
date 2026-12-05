@@ -19,28 +19,36 @@ use super::{bound, recursive};
 /// describes the last complete row (see `crate::complete`). A finite-window command's
 /// running sums are stepped from row 0, so the state is the one a continuation of the
 /// whole history carries, representation and all.
-pub fn initial_state(df: &DataFrame, node: &Ast, end: usize) -> Option<Vec<f64>> {
+pub fn initial_state(df: &DataFrame, node: &Ast, end: usize) -> volas_core::Result<Option<Vec<f64>>> {
     initial_state_in(df.into(), node, end)
 }
 
-pub(super) fn initial_state_in(df: Frame<'_>, node: &Ast, end: usize) -> Option<Vec<f64>> {
-    if super::chain::chained(node) {
-        return super::chain::capture(df.data(), node, end);
-    }
-    let crate::types::Continuation::Own(cmd) = node.continuation() else { return None; };
+pub(super) fn initial_state_in(df: Frame<'_>, node: &Ast, end: usize) -> volas_core::Result<Option<Vec<f64>>> {
     let end = end.min(df.height());
-    super::states::admit_rows(df, node, end, 0).ok()?;
+    let storage = df.storage().is_none().then(|| {
+        super::plan::DirectiveExecPlan::execution(df, node, end, super::plan::ExecMode::WithStates)
+    }).transpose()?;
+    let df = df.with_storage(df.storage().or(storage.as_ref()));
+    if super::chain::chained(node) {
+        return super::chain::capture(df, node, end, false);
+    }
+    let crate::types::Continuation::Own(cmd) = node.continuation() else { return Ok(None); };
     let recursive = recursive(cmd);
     let cmd = &bound(cmd);
     if recursive {
-        let kernel = crate::complete::state(df, cmd.series, end, |ops| state_of(ops, cmd)).unwrap_or_default();
+        let kernel = crate::complete::state(df, cmd.series, end, |ops| state_of(ops, cmd))?.unwrap_or_default();
         return super::state::capture(df, cmd, end, kernel, true);
     }
     let ops = Operands::rows(df, cmd.series, 0, end);
     if !super::state::kept(&ops, cmd) {
-        return None; // a window line frames no state before its reach
+        return Ok(None); // a window line frames no state before its reach
     }
-    let kernel = super::window::state(&ops, cmd).or_else(|| state_of(&ops, cmd))?;
+    let kernel = match super::window::state(&ops, cmd) {
+        Some(kernel) => Some(kernel),
+        None => state_of(&ops, cmd)?,
+    };
+    continued!(super::propagate_memory(ops.check_failed())?);
+    let kernel = continued!(kernel);
     super::state::capture(df, cmd, end, kernel, false)
 }
 
@@ -48,7 +56,22 @@ pub(super) fn initial_state_in(df: Frame<'_>, node: &Ast, end: usize) -> Option<
 /// by the command's periods is built only when those rows keep it
 /// ([`super::state::kept`]) — after the arm has read its inputs, which a recursion's
 /// frame records.
-pub(super) fn state_of(ops: &Operands, cmd: &BoundCommand) -> Option<Vec<f64>> {
+pub(super) fn state_of(ops: &Operands, cmd: &BoundCommand) -> volas_core::Result<Option<Vec<f64>>> {
+    if cmd.name == "mavp" {
+        let real = continued!(super::propagate_memory(ops.f64(0, "close"))?);
+        let periods = continued!(super::propagate_memory(ops.f64_required(1))?);
+        if !super::state::kept(ops, cmd) { return Ok(None); }
+        return super::mavp::Mavp::new(cmd.args).with_storage(ops.frame().storage().copied()).state(&real, &periods, ops.origin());
+    }
+    if matches!((cmd.name, cmd.sub), ("apo" | "ppo" | "macdext", None)) && !ops.probing() {
+        if let Some(pass) = super::propagate_memory(super::batch::compute(ops, cmd, &[], 0))?.flatten() {
+            return Ok(Some(pass.after));
+        }
+    }
+    Ok(kernel_state(ops, cmd))
+}
+
+fn kernel_state(ops: &Operands, cmd: &BoundCommand) -> Option<Vec<f64>> {
     let (name, sub, args) = (cmd.name, cmd.sub, cmd.args);
     let kept = super::state::kept(ops, cmd);
     match (name, sub) {

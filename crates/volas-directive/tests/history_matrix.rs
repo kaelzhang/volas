@@ -45,7 +45,7 @@ fn check(df: &DataFrame, node: &Ast, operands: usize) -> Vec<String> {
         .filter(|&c| c >= operands.max(1) && c + 1 < n)
         .collect();
     for cut in cuts {
-        let Some(cp) = capture(df, node, cut) else {
+        let Some(cp) = capture(df, node, cut).unwrap() else {
             fails.push(format!("no checkpoint at {cut}"));
             continue;
         };
@@ -53,7 +53,7 @@ fn check(df: &DataFrame, node: &Ast, operands: usize) -> Vec<String> {
         // the same history kept from a carried state by a frame holding its last rows only
         if let Some(state) = cp.state.clone() {
             let part = df.slice_data(cut / 2, n).unwrap();
-            if let Some(kept) = checkpoint(&part, node, Some(state.to_vec()), cut - cut / 2, false) {
+            if let Some(kept) = checkpoint(&part, node, Some(state.to_vec()), cut - cut / 2, false).unwrap() {
                 FROM_STATE.with(|c| c.set(c.get() + 1));
                 match replay(&part, node, &kept, part.height(), df.origin()).unwrap() {
                     Some((got, _)) => {
@@ -137,7 +137,7 @@ fn the_history_class_agrees_with_the_carried_states() {
             if execute(&frame, &node).is_err() {
                 continue;
             }
-            let state = initial_state(&frame, &node, usize::MAX);
+            let state = initial_state(&frame, &node, usize::MAX).unwrap();
             if let History::Carried = history(&node) {
                 assert!(state.is_some(), "{text}: Carried without a state");
             }
@@ -263,7 +263,7 @@ fn a_warm_up_checkpoint_keeps_bounded_seed_state() {
     gappy[1] = f64::NAN;
     let df = frame(gappy);
     let node = parse("ema:10").unwrap();
-    let cp = capture(&df, &node, 4).unwrap();
+    let cp = capture(&df, &node, 4).unwrap().unwrap();
     assert!(cp.state.is_some());
     assert!(cp.raw.is_empty());
     let (got, next) = replay(&df.slice_data(4, 40).unwrap(), &node, &cp, 36, df.origin()).unwrap().unwrap();
@@ -284,10 +284,10 @@ fn a_warm_up_checkpoint_keeps_bounded_seed_state() {
 fn a_replay_that_cannot_run_declines() {
     let df = frame((0..40).map(|i| 50.0 + (i as f64 * 0.7).sin()).collect());
     let ema = parse("ema:5").unwrap();
-    let cp = capture(&df, &ema, 10).unwrap();
-    assert!(capture(&df, &parse("llv:5").unwrap(), 10).is_none()); // no continuation
-    assert!(capture(&df, &ema, 0).is_none());
-    assert!(capture(&df, &ema, 41).is_none());
+    let cp = capture(&df, &ema, 10).unwrap().unwrap();
+    assert!(capture(&df, &parse("llv:5").unwrap(), 10).unwrap().is_none()); // no continuation
+    assert!(capture(&df, &ema, 0).unwrap().is_none());
+    assert!(capture(&df, &ema, 41).unwrap().is_none());
     assert!(replay(&df, &parse("llv:5").unwrap(), &cp, 40, df.origin()).unwrap().is_none());
     assert!(replay(&df.slice_data(11, 40).unwrap(), &ema, &cp, 29, df.origin()).unwrap().is_none()); // starts after the row
     assert!(replay(&df, &ema, &cp, 41, df.origin()).unwrap().is_none()); // past the frame
@@ -299,17 +299,17 @@ fn a_replay_that_cannot_run_declines() {
     malformed.push(0.0);
     other.state = Some(malformed.into());
     assert!(replay(&df, &ema, &other, 40, df.origin()).unwrap().is_none()); // malformed serialized state
-    assert!(capture(&df, &atr, 10).is_none());
+    assert!(capture(&df, &atr, 10).unwrap().is_none());
     // A carried state includes its input tail; without a state, only whole history
     // can supply a warm-up checkpoint's raw rows.
     let state = cp.state.as_ref().map(|state| state.to_vec());
-    assert!(checkpoint(&df.slice_data(9, 40).unwrap(), &ema, state.clone(), 1, false).is_some());
-    assert!(checkpoint(&df.slice_data(0, 40).unwrap(), &ema, None, 1, false).is_none());
-    assert_eq!(checkpoint(&df, &ema, None, 1, true).unwrap().state, None);
-    assert!(checkpoint(&df, &ema, state.clone(), 0, true).is_none());
-    assert!(checkpoint(&df, &ema, state.clone(), 41, true).is_none());
-    assert!(checkpoint(&df, &parse("llv:5").unwrap(), state.clone(), 10, true).is_none());
-    assert!(replay(&df, &atr, &checkpoint(&df, &atr, state, 10, true).unwrap(), 40, df.origin()).unwrap().is_none());
+    assert!(checkpoint(&df.slice_data(9, 40).unwrap(), &ema, state.clone(), 1, false).unwrap().is_some());
+    assert!(checkpoint(&df.slice_data(0, 40).unwrap(), &ema, None, 1, false).unwrap().is_none());
+    assert_eq!(checkpoint(&df, &ema, None, 1, true).unwrap().unwrap().state, None);
+    assert!(checkpoint(&df, &ema, state.clone(), 0, true).unwrap().is_none());
+    assert!(checkpoint(&df, &ema, state.clone(), 41, true).unwrap().is_none());
+    assert!(checkpoint(&df, &parse("llv:5").unwrap(), state.clone(), 10, true).unwrap().is_none());
+    assert!(replay(&df, &atr, &checkpoint(&df, &atr, state, 10, true).unwrap().unwrap(), 40, df.origin()).unwrap().is_none());
 }
 
 /// A line without a recursion depends on its lookback's rows alone: computed over just
@@ -379,7 +379,7 @@ fn macdext_wma_tema_checkpoint_replays_the_complete_window() {
     let df = frame(close);
     let node = parse("macdext:5,2,10,4").unwrap();
     let full = execute(&df, &node).unwrap().to_f64_vec().unwrap();
-    let mut cp = capture(&df, &node, 82).unwrap();
+    let mut cp = capture(&df, &node, 82).unwrap().unwrap();
     assert!(cp.state.is_some());
     let kept = df.slice_data(40, 160).unwrap();
     let mut from = 82;
@@ -387,7 +387,7 @@ fn macdext_wma_tema_checkpoint_replays_the_complete_window() {
         let (got, next) = replay(&kept, &node, &cp, end - 40, df.origin()).unwrap().unwrap();
         assert_eq!(got.to_f64_vec().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             full[from..end].iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "rows {from}..{end}");
-        let fresh = capture(&df, &node, end).unwrap();
+        let fresh = capture(&df, &node, end).unwrap().unwrap();
         assert_eq!(next.state.as_ref().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             fresh.state.as_ref().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "state at {end}");
         cp = next;

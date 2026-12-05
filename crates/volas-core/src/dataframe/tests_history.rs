@@ -21,6 +21,19 @@ fn checkpoint(at: usize) -> Checkpoint {
 }
 
 #[test]
+fn publishing_terminal_states_keeps_the_admitted_allocations() {
+    let mut df = frame(4);
+    let state = vec![7.0];
+    let before = vec![6.0];
+    let state_ptr = state.as_ptr();
+    let before_ptr = before.as_ptr();
+    df.set_computed_states("ema", Some(state), Some(before));
+    let meta = &df.computed["ema"];
+    assert_eq!(meta.state.as_ref().unwrap().as_ptr(), state_ptr);
+    assert_eq!(meta.state_before_last.as_ref().unwrap().as_ptr(), before_ptr);
+}
+
+#[test]
 fn a_recursion_is_any_history_but_a_window() {
     assert!(!History::Window.recursive());
     assert!(History::Carried.recursive());

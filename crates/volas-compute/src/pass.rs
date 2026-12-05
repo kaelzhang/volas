@@ -2,13 +2,23 @@
 //! The value-only sink is zero-sized: its callbacks (including state serialization)
 //! disappear from the batch loop. A capturing sink serializes terminal rows and requested anchor rows.
 
+use volas_core::materialization::AdmittedWorkspace;
+
 /// Transient kernel publication storage. Offsets delimit opaque kernel words; only
 /// the directive continuation owner frames them into persisted continuation states.
-#[derive(Default)]
 pub struct KernelPoints {
     rows: Vec<(usize, std::ops::Range<usize>)>,
     words: Vec<f64>,
     error: Option<volas_core::VolasError>,
+    max_rows: usize,
+    max_words: usize,
+    workspace: Option<AdmittedWorkspace>,
+}
+
+impl Default for KernelPoints {
+    fn default() -> Self {
+        Self { rows: Vec::new(), words: Vec::new(), error: None, max_rows: usize::MAX, max_words: usize::MAX, workspace: None }
+    }
 }
 
 impl KernelPoints {
@@ -19,12 +29,31 @@ impl KernelPoints {
     }
 
     /// Admit and fallibly reserve one batch's snapshot metadata and word arena.
-    pub fn try_with_capacity(count: usize, words: usize) -> volas_core::Result<Self> {
-        let bytes = Self::storage_bytes(count, words);
-        volas_core::admit_bytes(words.max(count), bytes, "kernel snapshots")?;
-        let rows = volas_core::reserve_rows(count, "kernel snapshots")?;
-        let words = volas_core::reserve_rows(words, "kernel snapshots")?;
-        Ok(Self { rows, words, error: None })
+    pub fn try_with_budget(count: usize, words: usize) -> volas_core::Result<Self> {
+        Self::try_with_workspace(count, words, None)
+    }
+
+    /// Reserve snapshot storage from the workspace of the producing pass.
+    pub fn try_with_workspace(count: usize, words: usize, workspace: Option<AdmittedWorkspace>) -> volas_core::Result<Self> {
+        let mut points = Self { max_rows: count, max_words: words, workspace, ..Self::default() };
+        points.check(words.max(count), Self::storage_bytes(count, words))?;
+        points.rows = points.alloc(count)?;
+        points.words = points.alloc(words.min(count.saturating_mul(4)))?;
+        Ok(points)
+    }
+
+    fn alloc<T>(&self, count: usize) -> volas_core::Result<Vec<T>> {
+        match self.workspace {
+            Some(workspace) => workspace.alloc_vec(count),
+            None => volas_core::reserve_rows(count, "kernel snapshots"),
+        }
+    }
+
+    fn check(&self, count: usize, bytes: u128) -> volas_core::Result<()> {
+        match self.workspace {
+            Some(workspace) => workspace.check(count, bytes),
+            None => volas_core::admit_bytes(count, bytes, "kernel snapshots"),
+        }
     }
 
     /// Number of captured snapshot rows.
@@ -61,7 +90,10 @@ impl KernelPoints {
             total_rows.max(self.rows.capacity()),
             total_words.max(self.words.capacity()),
         );
-        volas_core::admit_bytes(total_words.max(total_rows), bytes, "kernel snapshots")?;
+        self.check(total_words.max(total_rows), bytes)?;
+        if total_rows > self.max_rows || total_words > self.max_words {
+            return Err(volas_core::VolasError::Memory("kernel snapshots exceed the directive plan".into()));
+        }
         if total_rows > self.rows.capacity() {
             volas_core::reserve_row_storage(total_rows, "kernel snapshots", |_| self.rows.try_reserve_exact(rows))?;
         }
@@ -88,27 +120,17 @@ impl KernelPoints {
         width: usize,
         write: impl FnOnce(&mut Vec<f64>) -> bool,
     ) -> volas_core::Result<()> {
-        let next_rows = self.rows.len().saturating_add(1);
-        let next_words = self.words.len().saturating_add(width);
-        if next_rows > self.rows.capacity() || next_words > self.words.capacity() {
-            let bytes = Self::storage_bytes(
-                next_rows.max(self.rows.capacity()),
-                next_words.max(self.words.capacity()),
-            );
-            volas_core::admit_bytes(next_words.max(next_rows), bytes, "kernel snapshots")?;
-            if next_rows > self.rows.capacity() {
-                volas_core::reserve_row_storage(next_rows, "kernel snapshots", |_| self.rows.try_reserve(1))?;
-            }
-            if next_words > self.words.capacity() {
-                volas_core::reserve_row_storage(next_words, "kernel snapshots", |_| self.words.try_reserve(width))?;
-            }
-        }
+        self.try_reserve_exact(1, width)?;
         let start = self.words.len();
         if !write(&mut self.words) {
             self.words.truncate(start);
             return Ok(());
         }
         let stop = self.words.len();
+        if stop > self.max_words {
+            self.words.truncate(start);
+            return Err(volas_core::VolasError::Memory("kernel snapshots exceed the directive plan".into()));
+        }
         self.rows.push((end, start..stop));
         Ok(())
     }
@@ -143,11 +165,12 @@ impl KernelPoints {
         let total_bytes = self
             .allocated_bytes()
             .saturating_add(Self::storage_bytes(count, planned_words));
-        volas_core::admit_bytes(planned_words.max(count), total_bytes, "kernel snapshots")?;
+        self.check(planned_words.max(count), total_bytes)?;
         let previous = std::mem::take(self);
-        let mut next = Self::try_with_capacity(count, planned_words)?;
+        let mut next = Self::try_with_workspace(count, planned_words, previous.workspace)?;
+        next.try_reserve_exact(count, planned_words)?;
         for (end, state) in previous.iter() {
-            next.try_capture_if(end, 1, |words| write(end, state, words))?;
+            next.try_capture_if(end, 0, |words| write(end, state, words))?;
         }
         *self = next;
         Ok(())
@@ -191,6 +214,15 @@ impl<'a> KernelCursor<'a> {
 /// mama_pass(&price, 0.5, 0.05, false, &mut Past);
 /// ```
 pub trait StateSink: Default + sealed::Sealed {
+    /// Workspace of the directive that owns this pass, if one was admitted.
+    fn workspace(&self) -> Option<AdmittedWorkspace> { None }
+    /// Reserve writable output from the same workspace that owns publications.
+    #[inline(always)]
+    fn output(&mut self, len: usize, fill: f64) -> Option<Vec<f64>> {
+        Some(vec![fill; len])
+    }
+    /// Preserve a nested pass's allocation error for its fallible entry point.
+    fn allocation_failed(&mut self, _error: volas_core::VolasError) {}
     /// A component pass with the same requested snapshot rows.
     fn child(&self) -> Self { Self::default() }
     /// Discard snapshots from a speculative pass before its careful replacement.
@@ -238,8 +270,11 @@ impl StateSink for () {
     fn record(&mut self, _: usize, _: usize, _: impl FnOnce(&mut Vec<f64>)) {}
 }
 
-fn try_copy_marks(src: &[usize], offset: usize) -> volas_core::Result<Vec<usize>> {
-    let mut marks = volas_core::reserve_rows(src.len(), "kernel snapshots")?;
+fn try_copy_marks(src: &[usize], offset: usize, workspace: Option<AdmittedWorkspace>) -> volas_core::Result<Vec<usize>> {
+    let mut marks = match workspace {
+        Some(workspace) => workspace.alloc_vec(src.len())?,
+        None => volas_core::reserve_rows(src.len(), "kernel snapshots")?,
+    };
     marks.extend(src.iter().map(|&end| end - offset));
     Ok(marks)
 }
@@ -264,22 +299,27 @@ pub struct States {
 impl States {
     /// Request snapshots at positive row counts, pre-admitting and reserving
     /// `planned_words` of snapshot storage.
-    pub fn try_with_marks(mut marks: Vec<usize>, planned_words: usize) -> volas_core::Result<Self> {
+    pub fn try_with_marks(marks: Vec<usize>, planned_words: usize) -> volas_core::Result<Self> {
+        Self::try_with_workspace(marks, planned_words, None)
+    }
+
+    /// Request snapshots within an already admitted directive workspace.
+    pub fn try_with_workspace(mut marks: Vec<usize>, planned_words: usize, workspace: Option<AdmittedWorkspace>) -> volas_core::Result<Self> {
         marks.sort_unstable();
         marks.dedup();
         if marks.first() == Some(&0) { marks.remove(0); }
-        Self::try_with_ordered_marks(marks, planned_words)
+        Self::try_with_ordered_marks(marks, planned_words, workspace)
     }
 
     /// Request snapshots at positive row counts. The pass ignores counts beyond its
     /// output and captures each requested row once, in ascending order.
     pub fn with_marks(marks: Vec<usize>) -> Self {
-        let planned = marks.len().saturating_mul(4);
+        let planned = (volas_core::host_memory() as usize / 8).saturating_sub(marks.len().saturating_mul(3));
         Self::try_with_marks(marks, planned).unwrap_or_else(Self::failed)
     }
 
-    fn try_with_ordered_marks(marks: Vec<usize>, planned_words: usize) -> volas_core::Result<Self> {
-        let points = KernelPoints::try_with_capacity(marks.len(), planned_words)?;
+    fn try_with_ordered_marks(marks: Vec<usize>, planned_words: usize, workspace: Option<AdmittedWorkspace>) -> volas_core::Result<Self> {
+        let points = KernelPoints::try_with_workspace(marks.len(), planned_words, workspace)?;
         Ok(Self { points, marks, ..Self::default() })
     }
 
@@ -307,7 +347,7 @@ impl States {
     fn record_at(&mut self, end: usize, len: usize, width: usize, state: impl FnOnce(&mut Vec<f64>)) {
         while self.marks.get(self.next_mark).is_some_and(|&mark| mark < end) { self.next_mark += 1; }
         if end + 1 == len || end == len {
-            match volas_core::reserve_rows(width, "kernel snapshots") {
+            match self.points.alloc(width) {
                 Ok(mut words) => {
                     state(&mut words);
                     if end == len { self.after = Some(words); } else { self.before = Some(words); }
@@ -315,7 +355,7 @@ impl States {
                 Err(err) => { self.fail(err); return; }
             }
         } else if self.marks.get(self.next_mark) == Some(&end) {
-            if let Err(err) = self.points.try_capture(end, width.max(1), state) {
+            if let Err(err) = self.points.try_capture(end, if width == 0 { 128.min(self.points.max_words.saturating_sub(self.points.words_len())) } else { width }, state) {
                 self.fail(err);
                 return;
             }
@@ -350,11 +390,7 @@ impl States {
         }
         let stages_bytes: u128 = stages.iter().map(|stage| stage.points.allocated_bytes()).sum();
         let composed_bytes = KernelPoints::storage_bytes(mark_count, mark_words);
-        volas_core::admit_bytes(
-            mark_words.max(mark_count),
-            stages_bytes.saturating_add(composed_bytes),
-            "kernel snapshots",
-        )?;
+        self.points.check(mark_words.max(mark_count), stages_bytes.saturating_add(composed_bytes))?;
         self.points.try_reserve_exact(mark_count, mark_words)?;
         let mut cursors: Vec<_> = stages.iter().map(|stage| stage.points.cursor()).collect();
         let mut write = |end, out: &mut Vec<f64>| {
@@ -376,7 +412,7 @@ impl States {
                 if end == len { stage.after.as_deref() } else { stage.before.as_deref() }
                     .map_or(0, <[f64]>::len)
             }).fold(tail_words, usize::saturating_add);
-            let mut out = volas_core::reserve_rows(terminal_words, "kernel snapshots")?;
+            let mut out = self.points.alloc(terminal_words)?;
             let state = write(end, &mut out).then_some(out);
             if end == len { self.after = state; } else { self.before = state; }
         }
@@ -386,6 +422,22 @@ impl States {
 
 impl StateSink for States {
     const CAPTURE: bool = true;
+    fn workspace(&self) -> Option<AdmittedWorkspace> { self.points.workspace }
+    fn output(&mut self, len: usize, fill: f64) -> Option<Vec<f64>> {
+        match self.points.alloc(len) {
+            Ok(mut values) => {
+                values.resize(len, fill);
+                Some(values)
+            }
+            Err(error) => {
+                self.fail(error);
+                None
+            }
+        }
+    }
+    fn allocation_failed(&mut self, error: volas_core::VolasError) {
+        self.fail(error);
+    }
     fn marks(&self) -> &[usize] { &self.marks }
     fn reserve_points(&mut self, count: usize, words: usize) -> bool {
         if let Err(err) = self.points.try_reserve_exact(count, words) {
@@ -413,18 +465,18 @@ impl StateSink for States {
     }
     fn child(&self) -> Self {
         if let Some(err) = self.points.error() { return Self::failed(err.clone()); }
-        let planned = self.marks.len().saturating_mul(4);
-        try_copy_marks(&self.marks, 0)
-            .and_then(|marks| Self::try_with_ordered_marks(marks, planned))
+        let planned = if self.marks.is_empty() { 0 } else { self.points.max_words };
+        try_copy_marks(&self.marks, 0, self.points.workspace)
+            .and_then(|marks| Self::try_with_ordered_marks(marks, planned, self.points.workspace))
             .unwrap_or_else(Self::failed)
     }
     fn shifted(&self, start: usize) -> Self {
         if let Some(err) = self.points.error() { return Self::failed(err.clone()); }
         let first = self.marks.partition_point(|&end| end <= start);
         let slice = &self.marks[first..];
-        let planned = slice.len().saturating_mul(4);
-        try_copy_marks(slice, start)
-            .and_then(|marks| Self::try_with_ordered_marks(marks, planned))
+        let planned = if slice.is_empty() { 0 } else { self.points.max_words };
+        try_copy_marks(slice, start, self.points.workspace)
+            .and_then(|marks| Self::try_with_ordered_marks(marks, planned, self.points.workspace))
             .unwrap_or_else(Self::failed)
     }
     fn restore_offset(&mut self, start: usize) { self.points.restore_offset(start); }
@@ -473,7 +525,8 @@ impl KernelPass {
 
     /// Run with selected snapshot row counts, without revisiting any kernel rows.
     pub fn run_marked(marks: &[usize], run: impl FnOnce(&mut States) -> Vec<f64>) -> Option<Self> {
-        Self::try_run_marked(marks, marks.len().saturating_mul(4), run).ok().flatten()
+        let planned = (volas_core::host_memory() as usize / 8).saturating_sub(marks.len().saturating_mul(3));
+        Self::try_run_marked(marks, planned, run).ok().flatten()
     }
 
     /// Fallible marked pass: pre-admits `planned_words` of snapshot storage and
@@ -483,7 +536,17 @@ impl KernelPass {
         planned_words: usize,
         run: impl FnOnce(&mut States) -> Vec<f64>,
     ) -> volas_core::Result<Option<Self>> {
-        let mut states = States::try_with_marks(try_copy_marks(marks, 0)?, planned_words)?;
+        Self::try_run_in(marks, planned_words, None, run)
+    }
+
+    /// Run a marked pass drawing storage from its directive's admitted workspace.
+    pub fn try_run_in(
+        marks: &[usize],
+        planned_words: usize,
+        workspace: Option<AdmittedWorkspace>,
+        run: impl FnOnce(&mut States) -> Vec<f64>,
+    ) -> volas_core::Result<Option<Self>> {
+        let mut states = States::try_with_workspace(try_copy_marks(marks, 0, workspace)?, planned_words, workspace)?;
         let values = run(&mut states);
         states.take_error()?;
         let (Some(after), Some(before)) = (states.after, states.before) else {
@@ -496,6 +559,46 @@ impl KernelPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_value_only_sink_has_no_capture_workspace() {
+        let mut sink = ();
+        assert!(sink.workspace().is_none());
+        sink.allocation_failed(volas_core::VolasError::Memory("unused capture workspace".into()));
+        assert_eq!(sink.output(2, -1.0).unwrap(), [-1.0, -1.0]);
+    }
+
+    #[test]
+    fn a_publication_that_exceeds_its_reserved_words_leaves_no_snapshot() {
+        let mut points = KernelPoints::try_with_budget(1, 1).unwrap();
+        assert!(matches!(points.try_capture(1, 1, |words| words.extend([1.0, 2.0])), Err(volas_core::VolasError::Memory(_))));
+        assert!(points.is_empty());
+        points.try_capture(2, 1, |words| words.push(-0.0)).unwrap();
+        let [(end, words)] = points.iter().collect::<Vec<_>>().try_into().unwrap();
+        assert_eq!(end, 2);
+        assert_eq!(words[0].to_bits(), (-0.0f64).to_bits());
+    }
+
+    #[test]
+    fn nested_stage_allocation_errors_reach_the_root_capture() {
+        use crate::raw::indicators::MaStage;
+        use volas_core::materialization::{MaterializationPlan, MemoryBudget};
+
+        let prices = [1.0, 2.0, f64::NAN, 3.0, 4.0, 5.0, 6.0];
+        let stage = MaStage::ema(2);
+        for (bytes, marks, planned) in [(8, vec![], 0), (256, vec![5], stage.state_len())] {
+            let mut plan = MaterializationPlan::new("recursive stage test", prices.len());
+            let slot = plan.push_workspace(0, bytes);
+            let mut budget = MemoryBudget::with_cap(Some(bytes as u64));
+            let mut admitted = plan.admit(&mut budget).unwrap();
+            let storage = admitted.workspace(slot);
+            admitted.finish();
+            let mut states = States::try_with_workspace(marks, planned, Some(storage)).unwrap();
+            assert!(stage.pass(&prices, 0, &mut states).is_none());
+            assert!(matches!(states.take_error(), Err(volas_core::VolasError::Memory(_))));
+            assert!(states.after.is_none() && states.before.is_none());
+        }
+    }
 
     #[test]
     fn an_unseeded_smoother_does_not_publish_terminal_states() {
@@ -611,7 +714,7 @@ mod snapshot_tests {
 
     #[test]
     fn publication_arena_keeps_opaque_words_and_discards_partial_compositions() {
-        let mut points = KernelPoints::try_with_capacity(3, 8).unwrap();
+        let mut points = KernelPoints::try_with_budget(3, 8).unwrap();
         assert!(points.is_empty());
         points.try_capture(512, 2, |out| out.extend_from_slice(&[1.0, f64::NAN])).unwrap();
         points.try_capture_if(1024, 1, |out| { out.push(99.0); false }).unwrap();
@@ -640,7 +743,7 @@ mod snapshot_tests {
     fn kernel_snapshot_admission_refuses_over_host_reservations_and_propagates_errors() {
         let over_words = usize::try_from(volas_core::host_memory() / 8).unwrap() + 1;
         assert!(matches!(
-            KernelPoints::try_with_capacity(1, over_words),
+            KernelPoints::try_with_budget(1, over_words),
             Err(volas_core::VolasError::Memory(msg)) if msg.contains("physical memory")
         ));
         let mut points = KernelPoints::default();
@@ -649,7 +752,8 @@ mod snapshot_tests {
             points.try_reserve_exact(1, over_words),
             Err(volas_core::VolasError::Memory(_))
         ));
-        let mut rows_only_grow = KernelPoints::try_with_capacity(0, 4).unwrap();
+        let mut rows_only_grow = KernelPoints::try_with_budget(1, 4).unwrap();
+        rows_only_grow.rows = Vec::new();
         rows_only_grow.try_capture(1, 1, |out| out.push(1.0)).unwrap();
         assert!(matches!(
             points.try_capture(1, over_words, |_| {}),

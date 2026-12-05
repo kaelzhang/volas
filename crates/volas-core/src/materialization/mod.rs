@@ -4,7 +4,7 @@ mod alloc;
 mod budget;
 mod plan;
 
-pub use alloc::AdmittedPlan;
+pub use alloc::{AdmittedPlan, AdmittedWorkspace, WorkspaceSlot};
 pub use budget::{BudgetScope, MemoryBudget};
 pub use plan::{
     BufferKind, Lifetime, MaterializationPlan, PlanSlot, PyObjectFootprint, ShareKey, SharingMode,

@@ -192,7 +192,7 @@ impl PyDataFrame {
                 }).map_err(pyerr)?;
                 let Some(_) = value else { break };
                 if pending == Some(self.inner.origin() + row) {
-                    self.keep_pending(name, node, row + 1, held);
+                    self.keep_pending(name, node, row + 1, held)?;
                 }
                 row += 1;
             }
@@ -327,31 +327,30 @@ impl PyDataFrame {
             let resumed = self
                 .inner
                 .computed_resume_state(name)
-                .and_then(|(state, _)| {
+                .map(|(state, _)| -> volas_core::Result<_> {
                     use volas_directive::exec::execute_resume;
                     let (mut tail, mut before, mut at) = (None, None, row);
                     if at + 1 < height {
-                        let (more, b) =
-                            execute_resume(led, node, state, at + off, height - 1 + off, since)?;
+                        let Some((more, b)) = execute_resume(led, node, state, at + off, height - 1 + off, since)? else { return Ok(None); };
                         (tail, before, at) = (Some(more), Some(b), height - 1);
                     }
-                    let (one, last) = execute_resume(
+                    let Some((one, last)) = execute_resume(
                         led,
                         node,
                         before.as_deref().unwrap_or(state),
                         at + off,
                         height + off,
                         since,
-                    )?;
+                    )? else { return Ok(None); };
                     let tail = match tail {
                         Some(mut tail) => {
-                            tail.append(&one).ok()?;
+                            tail.append(&one)?;
                             tail
                         }
                         None => one,
                     };
-                    Some((tail, last, before))
-                });
+                    Ok(Some((tail, last, before)))
+                }).transpose().map_err(pyerr)?.flatten();
             if let Some((tail, last, before)) = resumed {
                 self.inner
                     .update_computed_tail(name, row, &tail)
@@ -403,15 +402,15 @@ impl PyDataFrame {
     /// carried state now describes, for the next drop of the head (`whole`: the frame
     /// holds the history's start).
     #[inline(never)]
-    fn keep_pending(&mut self, name: &str, node: &Ast, end: usize, whole: bool) {
+    fn keep_pending(&mut self, name: &str, node: &Ast, end: usize, whole: bool) -> PyResult<()> {
         let state = self
             .inner
             .computed_resume_state(name)
             .map(|(s, _)| s.to_vec());
-        let cp = state.and_then(|s| {
-            volas_directive::exec::checkpoint(&self.inner, node, Some(s), end, whole)
-        });
+        let cp = state.map(|s| volas_directive::exec::checkpoint(&self.inner, node, Some(s), end, whole))
+            .transpose().map_err(pyerr)?.flatten();
         self.inner.set_computed_pending(name, cp);
+        Ok(())
     }
 
     /// Resume cached column `name` from its carried state over its stale rows `[from,
@@ -436,49 +435,49 @@ impl PyDataFrame {
         let resumed = self
             .inner
             .computed_resume_state(name)
-            .and_then(|(state, _)| {
+            .map(|(state, _)| -> volas_core::Result<_> {
                 // up to the pending row, when the rows pass it before the last
                 let (mut tail, mut at, mut carried, kept) = match split {
                     Some(t) => {
-                        let (head, at_t) = execute_resume(df, node, state, from, t + 1, since)?;
-                        let kept = checkpoint(df, node, Some(at_t.clone()), t + 1, whole);
+                        let Some((head, at_t)) = execute_resume(df, node, state, from, t + 1, since)? else { return Ok(None); };
+                        let kept = checkpoint(df, node, Some(at_t.clone()), t + 1, whole)?;
                         (Some(head), t + 1, Some(at_t), kept)
                     }
                     None => (None, from, None, None),
                 };
                 // then up to the last row, and the last
                 if at + 1 < height {
-                    let (more, before) = execute_resume(
+                    let Some((more, before)) = execute_resume(
                         df,
                         node,
                         carried.as_deref().unwrap_or(state),
                         at,
                         height - 1,
                         since,
-                    )?;
+                    )? else { return Ok(None); };
                     match &mut tail {
-                        Some(t) => t.append(&more).ok()?,
+                        Some(t) => t.append(&more)?,
                         None => tail = Some(more),
                     }
                     (at, carried) = (height - 1, Some(before));
                 }
-                let (one, last) = execute_resume(
+                let Some((one, last)) = execute_resume(
                     df,
                     node,
                     carried.as_deref().unwrap_or(state),
                     at,
                     height,
                     since,
-                )?;
+                )? else { return Ok(None); };
                 let tail = match tail {
                     Some(mut t) => {
-                        t.append(&one).ok()?;
+                        t.append(&one)?;
                         t
                     }
                     None => one,
                 };
-                Some((tail, last, carried, kept))
-            });
+                Ok(Some((tail, last, carried, kept)))
+            }).transpose().map_err(pyerr)?.flatten();
         let Some((tail, last, before, kept)) = resumed else {
             return Ok(false);
         };
@@ -494,7 +493,7 @@ impl PyDataFrame {
         if split.is_some() {
             self.inner.set_computed_pending(name, kept);
         } else if pending == Some(self.inner.origin() + height - 1) {
-            self.keep_pending(name, node, height, whole);
+            self.keep_pending(name, node, height, whole)?;
         }
         Ok(true)
     }

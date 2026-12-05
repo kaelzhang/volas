@@ -27,6 +27,10 @@ fn gml(a: &[ArgValue], p: usize, m: usize) -> Rows {
     Rows(ind::generic_ma_lookback(a[p].as_usize(), a[m].as_usize()))
 }
 
+fn ma_input_reach(a: &[ArgValue], p: usize, m: usize) -> Rows {
+    Rows(ind::MaStage::new(a[p].as_usize(), a[m].as_usize()).map_or(0, |stage| stage.reach()))
+}
+
 /// `ma` at a recursive MA type runs as that average's own command (`TA_MA`'s dispatch:
 /// EMA, DEMA, TEMA, KAMA, MAMA at its fixed 0.5 / 0.05 limits, T3 at its fixed 0.7
 /// volume factor), so it resumes from that command's state.
@@ -60,12 +64,14 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         ("apo" | "ppo", None) => line(const { &[p(12), p(26), matype()] }, &["close"])
             .averages(&[(0, 2), (1, 2)])
             .rows()
+            .resume_inputs(|a| ma_input_reach(a, 0, 2).max(ma_input_reach(a, 1, 2)))
             .lookback(|a| gml(a, 0, 2).max(gml(a, 1, 2))),
         // macdext: fast, fastmatype, slow, slowmatype[, signal, signalmatype]. Matypes
         // default to SMA (0), unlike macd's fixed EMA.
         ("macdext", None) => line(const { &[p(12), matype(), p(26), matype()] }, &["close"])
             .averages(&[(0, 1), (2, 3)])
             .rows()
+            .resume_inputs(|a| ma_input_reach(a, 0, 1).max(ma_input_reach(a, 2, 3)))
             .lookback(|a| gml(a, 0, 1).max(gml(a, 2, 3))),
         ("macdext", Some("signal" | "histogram")) => {
             line(const { &[p(12), matype(), p(26), matype(), p(9), matype()] }, &["close"])
@@ -302,9 +308,11 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         // (k−1) + the double EMA_d (2·(d−1)); the signal adds EMA_signal.
         ("stoch_momentum", None) => line(const { &[p(10), p(3), p(3)] }, &["high", "low", "close"])
             .recursive().rows().reads_past_lookback()
+            .resume_inputs(|a| m1(n(a, 0)))
             .lookback(|a| m1(n(a, 0)) + 2 * m1(n(a, 1))),
         ("stoch_momentum", Some("signal")) => line(const { &[p(10), p(3), p(3)] }, &["high", "low", "close"])
             .recursive().rows().reads_past_lookback()
+            .resume_inputs(|a| m1(n(a, 0)))
             .lookback(|a| m1(n(a, 0)) + 2 * m1(n(a, 1)) + m1(n(a, 2))),
         // ttm_squeeze: period, Bollinger σ-multiplier, Keltner range-multiplier. The
         // momentum's linreg over the n-bar delta (itself gated at n−1) warms up at
@@ -391,10 +399,12 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         ("stoch", Some("k")) => line(STOCH, &["high", "low", "close"])
             .averages(&[(1, 2)])
             .rows()
+            .resume_inputs(|a| m1(n(a, 0)) + ma_input_reach(a, 1, 2))
             .lookback(|a| m1(n(a, 0)) + gml(a, 1, 2)),
         ("stoch", Some("d")) => line(STOCH, &["high", "low", "close"])
             .averages(&[(1, 2), (3, 4)])
             .rows()
+            .resume_inputs(|a| m1(n(a, 0)) + ma_input_reach(a, 1, 2))
             .lookback(|a| m1(n(a, 0)) + gml(a, 1, 2) + gml(a, 3, 4)),
         // stochf: fastk_period, fastd_period, fastd_matype. %K is a pure window (its D
         // smoothing is not its input); %D averages it.
@@ -402,12 +412,13 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         ("stochf", Some("d")) => line(STOCHF, &["high", "low", "close"])
             .averages(&[(1, 2)])
             .rows()
+            .resume_inputs(|a| m1(n(a, 0)) + ma_input_reach(a, 1, 2))
             .lookback(|a| m1(n(a, 0)) + gml(a, 1, 2)),
         // stochrsi: rsi_period, fastk_period, fastd_period, fastd_matype — the RSI lookback
         // plus the %K window, then the d-line MA. Every MA type resumes.
         ("stochrsi", Some("k")) => line(STOCHRSI, &["close"])
             .recursive()
-            .resume_inputs(|a| m1(n(a, 1)).max(Rows(1)))
+            .resume_rows(1)
             .rows()
             .lookback(|a| n(a, 0) + m1(n(a, 1))),
         ("stochrsi", Some("d")) => line(STOCHRSI, &["close"])
@@ -426,7 +437,8 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         ("plus_di" | "minus_di" | "dx", None) => {
             line(const { &[p_req()] }, &["high", "low", "close"]).recursive().step().lookback(|a| n(a, 0))
         }
-        ("adx", None) => line(const { &[p_req()] }, &["high", "low", "close"]).recursive().step().lookback(|a| 2 * n(a, 0) - 1),
+        ("adx", None) => line(const { &[p_req()] }, &["high", "low", "close"])
+            .recursive().resume_rows(1).step().lookback(|a| 2 * n(a, 0) - 1),
         ("adxr", None) => line(const { &[p_req()] }, &["high", "low", "close"]).recursive().step().lookback(|a| 3 * n(a, 0) - 2),
         // aroon / aroonosc: window >= 2 — at 1 the lines are identically 100 (the extreme
         // is always "this bar"), a constant no-signal column.

@@ -762,7 +762,7 @@ left operator right
 
 指令将 `NaN` 和 `±inf` 视为缺失输入。比较有缺失操作数时返回 `volas.NA`，例如 `close > ma:20` 的预热行。穿越需要相邻两行，当前行已经排除穿越时可以直接返回 `False`。逻辑运算遵循 Kleene 三值逻辑，`False & NA = False`、`True | NA = True`，其余涉及未知真值的情况仍为 `volas.NA`。追加及刷新都会保留未知真值。`df[df['close > ma:20'].fillna(False)]` 将未知行视为不匹配。含缺失值的布尔结果在默认 NumPy 导出时会抛错，可指定 `na_value=False`、`dtype='float64'`（缺失为 `NaN`）或 `dtype='object'`（缺失为 `volas.NA`）。详见[指令运算符参考](docs/directives.md#operators)。
 
-`df[directive]` 会把结果**缓存**成真正的列，因此重复读取不再重复计算；`append` 之后再次访问时，它会自动刷新过期尾部。若只想把 directive 计算成 NumPy 数组而**不**缓存，请用 `df.exec(directive)`（见[用法](#用法)）。
+`df[directive]` 会把结果**缓存**成真正的列，因此重复读取不再重复计算；`append` 之后再次访问时，它会自动刷新过期尾部。若只想把 directive 计算成 NumPy 数组而**不**缓存，请用 `df.exec(directive)`（见[用法](#用法)）。指令计算和历史回放所需的操作数、结果或续算状态超过内存预算，或预留失败时，会抛出 `MemoryError`。
 
 ## 索引与选择
 

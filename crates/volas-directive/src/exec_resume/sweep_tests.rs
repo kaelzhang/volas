@@ -113,11 +113,11 @@ fn faults(df: &DataFrame, node: &Ast) -> Vec<String> {
     faults.extend(cached.iter().flat_map(|(col, after, before, _)| {
         [missing("execute_for_cache", col), sized("state", after.as_ref()), sized("state before", before.as_ref())]
     }).flatten());
-    let state = super::initial_state(df, node, rows);
+    let state = super::initial_state(df, node, rows).unwrap();
     faults.extend(sized("initial_state", state.as_ref()));
     // a carried state continues over one more row, by both resumes
     let longer = frame(rows + 1);
-    let resumed = state.as_ref().and_then(|state| super::execute_resume(&longer, node, state, rows, rows + 1, 0));
+    let resumed = state.as_ref().and_then(|state| super::execute_resume(&longer, node, state, rows, rows + 1, 0).unwrap());
     faults.extend(resumed.iter().flat_map(|(col, next)| [missing("execute_resume", col), sized("resumed state", Some(next))]).flatten());
     let stepped = state.as_ref().and_then(|state| super::execute_resume_step(&longer, node, state, (rows, 0), &mut state.clone(), &mut crate::exec::ResumeScratch::default()));
     faults.extend(stepped.filter(|value| unmet && rows < crate::lookback::lookback(node) && !value.is_nan()).map(|value| format!("execute_resume_step: {value} before the lookback")));
@@ -166,7 +166,7 @@ fn a_line_admits_its_own_states_and_no_admitted_alteration_panics() {
         let node = directive(name, &sub, spec.clone(), defaults(&spec));
         let Ok((_, Some(after), before)) = super::execute_with_states(&df, &node) else { continue; };
         lines += 1;
-        let sealed = super::capture(&df, &node, df.height()).and_then(|point| point.state).map(|words| words.to_vec());
+        let sealed = super::capture(&df, &node, df.height()).unwrap().and_then(|point| point.state).map(|words| words.to_vec());
         for (what, own) in [("state", Some(&after)), ("state before", before.as_ref()), ("checkpoint", sealed.as_ref())] {
             if own.is_some_and(|words| !super::admits_state(&node, words)) {
                 failures.push(format!("{name}.{sub:?}: its own {what} is refused"));
@@ -236,7 +236,7 @@ fn every_resumable_line_rejects_an_extra_or_short_kernel_word() {
             failures.push(format!("{label}: refused its own state"));
             continue;
         }
-        let is_chain = matches!(super::plan(node.node()), crate::Continuation::Chain(_));
+        let is_chain = matches!(super::continuation_for(node.node()), crate::Continuation::Chain(_));
         if is_chain {
             let n0 = after[1] as usize;
             let k = after[2] as usize;
@@ -321,7 +321,7 @@ fn mechanical_state_word_sweep_matches_admission_and_never_poisons() {
     for (label, node) in nodes {
         let Ok((_, Some(after), _)) = super::execute_with_states(&df, &node) else { continue; };
         checked_lines += 1;
-        let sealed = super::capture(&df, &node, df.height()).and_then(|point| point.state).map(|w| w.to_vec());
+        let sealed = super::capture(&df, &node, df.height()).unwrap().and_then(|point| point.state).map(|w| w.to_vec());
         let mut states = vec![("live", after)];
         if let Some(cp) = sealed {
             if cp != states[0].1 {
@@ -343,7 +343,7 @@ fn mechanical_state_word_sweep_matches_admission_and_never_poisons() {
                     let mut words = base.clone();
                     words[at] = probe;
                     let admitted = super::admits_state(&node, &words);
-                    let batch = super::execute_resume(&longer, &node, &words, 128, 129, 0);
+                    let batch = super::execute_resume(&longer, &node, &words, 128, 129, 0).unwrap();
                     let mut next = vec![sentinel; words.len()];
                     let stepped = super::execute_resume_step(&longer, &node, &words, (128, 0), &mut next, &mut scratch);
                     if !admitted {
@@ -391,7 +391,7 @@ fn mavp_boundary_layout_and_admission_share_one_owner() {
         let expr = format!("mavp:2,5,{matype}@close,volume");
         let parsed = crate::parse(&expr).unwrap();
         let node = crate::bind_frame_resolved(&parsed, &|n| df.has_column(n).then(|| n.to_string()), &expr).unwrap();
-        let point = super::capture(&df, &node, df.height()).unwrap();
+        let point = super::capture(&df, &node, df.height()).unwrap().unwrap();
         let cp = point.state.as_deref().unwrap().to_vec();
         assert!(super::admits_state(&node, &cp), "matype={matype}: own checkpoint rejected");
 
@@ -510,7 +510,7 @@ fn supertrend_infinite_bands_admit_and_resume_in_directive() {
         assert_eq!(state2[6 + 2], f64::NEG_INFINITY, "{expr}: lower band should be -inf");
         assert!(super::admits_state(&node, &state2), "{expr}: own infinite-band state rejected");
 
-        let (col, next_batch) = super::execute_resume(&df3, &node, &state2, 2, 3, 0)
+        let (col, next_batch) = super::execute_resume(&df3, &node, &state2, 2, 3, 0).unwrap()
             .unwrap_or_else(|| panic!("{expr}: execute_resume refused own infinite-band state"));
         assert_eq!(col.as_f64().unwrap(), &[expected], "{expr}: batch value");
 

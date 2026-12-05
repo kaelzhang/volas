@@ -55,7 +55,7 @@ pub struct ComputedMeta {
     /// full recompute. `None` when the directive has no resume implementation (it
     /// then falls back to the correct full recompute) or the state is unknown
     /// (e.g. after a slice that did not reach the parent's `valid_rows`).
-    pub state: Option<Arc<[f64]>>,
+    pub state: Option<StateBuffer>,
     /// The carried state as of the row before the last valid one (`valid_rows - 2`):
     /// the state that row was resumed from. When the last row is replaced in place (a
     /// row appended with the last row's label, a time-frame forming bar), it becomes
@@ -63,7 +63,7 @@ pub struct ComputedMeta {
     /// it — never re-stepping or recomputing the rows before. A resume of one new row
     /// moves the old `state` here. `None` when unknown (a replaced row then recomputes
     /// the column, capturing both states again).
-    pub state_before_last: Option<Arc<[f64]>>,
+    pub state_before_last: Option<StateBuffer>,
     /// The absolute position (see [`DataFrame::origin`]) of the first row the column's
     /// history starts at — the row its warm-up counts from. Its rows `[since, origin +
     /// valid_rows)` have been processed, so warm-up is judged on that count, never on
@@ -75,7 +75,7 @@ pub struct ComputedMeta {
     state_at: usize,
     /// A spare buffer the one-row resume writes the next state into, recycled between
     /// the two states so a live column steps with no allocation.
-    scratch: Option<Arc<[f64]>>,
+    scratch: Option<StateBuffer>,
     /// The history of a recursion before the frame's row 0, once the frame dropped the
     /// rows it started on ([`Checkpoint`]): a recompute replays from it. Shared: a
     /// checkpoint never changes once formed.
@@ -621,7 +621,7 @@ mod lead;
 mod computed;
 pub use computed::StaleComputed;
 mod state_words;
-pub use state_words::StateWords;
+pub use state_words::{StateBuffer, StateWords};
 #[doc(hidden)]
 pub use state_words::StateWordArena;
 mod history;

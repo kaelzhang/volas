@@ -38,10 +38,10 @@ fn check(d: &str, a: &Column, b: &Column) {
         vec![Column::f64((1..=12).map(f64::from).collect()), a.clone(), b.clone()], None).unwrap();
     let node = parse(d).unwrap();
     let full = execute(&df, &node);
-    let Some(prev) = initial_state(&df, &node, 11) else { assert!(full.is_err(), "no state: {d}"); return; };
+    let Some(prev) = initial_state(&df, &node, 11).unwrap() else { assert!(full.is_err(), "no state: {d}"); return; };
     let mut next = prev.clone();
     let step = execute_resume_step(&df, &node, &prev, (11, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default());
-    let vector = execute_resume(&df, &node, &prev, 11, 12, 0);
+    let vector = execute_resume(&df, &node, &prev, 11, 12, 0).unwrap();
     match full {
         Ok(full) => {
             let want = full.to_f64_vec().unwrap()[11];
@@ -78,9 +78,9 @@ fn zero_literals_keep_their_integer_or_float_sign_in_continuations() {
     for (zero, want) in [("-0.0", f64::NEG_INFINITY), ("-0", f64::INFINITY), ("-(0)", f64::INFINITY)] {
         let node = parse(&format!("ema:2/{zero}")).unwrap();
         let full = execute(&df, &node).unwrap();
-        let state = initial_state(&df, &node, 11).unwrap();
+        let state = initial_state(&df, &node, 11).unwrap().unwrap();
         let step = execute_resume_step(&df, &node, &state, (11, 0), &mut state.clone(), &mut volas_directive::exec::ResumeScratch::default()).unwrap();
-        let (vector, _) = execute_resume(&df, &node, &state, 11, 12, 0).unwrap();
+        let (vector, _) = execute_resume(&df, &node, &state, 11, 12, 0).unwrap().unwrap();
         for got in [full.get_f64(11), step, vector.get_f64(0)] {
             assert_eq!(got.to_bits(), want.to_bits(), "{zero}");
         }
@@ -93,7 +93,7 @@ fn a_scalar_resume_rejects_nonnumeric_columns_even_at_missing_rows() {
 
     let node = parse("ema:2@x").unwrap();
     let data = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![2.0; 12])], None).unwrap();
-    let state = initial_state(&data, &node, 11).unwrap();
+    let state = initial_state(&data, &node, 11).unwrap().unwrap();
     for dtype in [DType::Utf8, DType::Datetime] {
         let frame = DataFrame::new(vec!["x".into()], vec![Column::na_of(dtype, 12).unwrap()], None).unwrap();
         let got = execute_resume_step(&frame, &node, &state, (11, 0), &mut state.clone(), &mut volas_directive::exec::ResumeScratch::default());

@@ -11,6 +11,7 @@
 use std::borrow::Cow;
 use volas_compute::decode_state_count;
 use volas_core::DataFrame;
+use volas_core::materialization::AdmittedWorkspace;
 use crate::{complete::BoundCommand, operands::{Frame, Operands, Read}};
 
 /// Framed continuation snapshots share immutable word chunks. The byte layout
@@ -18,26 +19,34 @@ use crate::{complete::BoundCommand, operands::{Frame, Operands, Read}};
 pub(super) struct FramedPoints {
     rows: Vec<usize>,
     words: volas_core::dataframe::StateWordArena,
-    width: usize,
+    workspace: Option<AdmittedWorkspace>,
 }
 
 impl FramedPoints {
-    pub fn try_with_capacity(count: usize, planned_words: usize, width: usize) -> volas_core::Result<Self> {
+    pub fn try_with_plan(count: usize, planned_words: usize, workspace: Option<AdmittedWorkspace>) -> volas_core::Result<Self> {
         let bytes = (count as u128)
             .saturating_mul(std::mem::size_of::<usize>() as u128)
             .saturating_add((planned_words as u128).saturating_mul(std::mem::size_of::<f64>() as u128));
-        volas_core::admit_bytes(planned_words.max(count), bytes, "checkpoint snapshots")?;
-        let rows = volas_core::reserve_rows(count, "checkpoint snapshots")?;
-        let words = volas_core::dataframe::StateWordArena::try_with_capacity(count)?;
-        Ok(Self { rows, words, width })
+        let rows = match workspace {
+            Some(workspace) => {
+                workspace.check(planned_words.max(count), bytes)?;
+                workspace.alloc_vec(count)?
+            }
+            None => {
+                volas_core::admit_bytes(planned_words.max(count), bytes, "checkpoint snapshots")?;
+                volas_core::reserve_rows(count, "checkpoint snapshots")?
+            }
+        };
+        let words = volas_core::dataframe::StateWordArena::try_with_workspace(count, planned_words, workspace)?;
+        Ok(Self { rows, words, workspace })
     }
     pub fn iter(&self) -> impl Iterator<Item = (usize, &[f64])> {
         self.rows.iter().copied().zip(self.words.iter())
     }
     pub fn capture(&mut self, encoder: &FrameEncoder, end: usize, kernel: &[f64]) -> volas_core::Result<()> {
         let Some(layout) = encoder.layout(end, kernel) else { return Ok(()); };
-        self.words.write(layout.2, |words| {
-            encoder.write(end, layout, words)?;
+        self.words.try_write(layout.2, |words| {
+            encoder.try_write(end, layout, words)?;
             Ok(true)
         })?;
         volas_core::reserve_row_storage(self.rows.len().saturating_add(1), "checkpoint snapshots", |_| {
@@ -48,7 +57,7 @@ impl FramedPoints {
     }
     /// Append a chain already formed through this owner's chain framing helpers.
     pub fn push(&mut self, end: usize, state: &[f64]) -> volas_core::Result<()> {
-        self.words.write(state.len(), |words| {
+        self.words.try_write(state.len(), |words| {
             words.extend_from_slice(state);
             Ok(true)
         })?;
@@ -61,31 +70,25 @@ impl FramedPoints {
     /// Compose a chain while preserving this owner's wire layout.
     pub fn try_transform(
         &mut self,
-        planned_words: usize,
+        widths: Vec<usize>,
         mut write: impl FnMut(usize, &[f64], &mut Vec<f64>) -> volas_core::Result<bool>,
     ) -> volas_core::Result<()> {
+        let planned_words = widths.iter().copied().fold(0usize, usize::saturating_add);
         let prev_bytes = (self.words.allocated_words() as u128).saturating_mul(8);
         let next_bytes = (planned_words as u128).saturating_mul(8).saturating_add(
             (self.rows.len() as u128).saturating_mul(std::mem::size_of::<usize>() as u128),
         );
-        volas_core::admit_bytes(
-            planned_words.max(self.rows.len()),
-            prev_bytes.saturating_add(next_bytes),
-            "checkpoint snapshots",
-        )?;
-        let previous = std::mem::replace(self, Self { rows: Vec::new(), words: Default::default(), width: 0 });
-        let mut next = Self::try_with_capacity(previous.rows.len(), planned_words, previous.width)?;
-        for (end, state) in previous.rows.into_iter().zip(previous.words.iter()) {
-            let mut width = 0;
-            if next.words.write(next.width, |words| {
-                let start = words.len();
-                let ok = write(end, state, words)?;
-                width = words.len() - start;
-                Ok(ok)
-            })? {
+        let count = planned_words.max(self.rows.len());
+        let bytes = prev_bytes.saturating_add(next_bytes);
+        match self.workspace {
+            Some(workspace) => workspace.check(count, bytes)?,
+            None => volas_core::admit_bytes(count, bytes, "checkpoint snapshots")?,
+        }
+        let mut next = Self::try_with_plan(self.rows.len(), planned_words, self.workspace)?;
+        for ((end, state), width) in self.iter().zip(widths) {
+            if width == 0 { continue; }
+            if next.words.try_write(width, |words| write(end, state, words))? {
                 next.rows.push(end);
-                // Width is stable once the chain has seeded; warm states may vary.
-                next.width = width;
             }
         }
         *self = next;
@@ -94,7 +97,10 @@ impl FramedPoints {
     pub fn finish(self) -> volas_core::Result<Vec<(usize, volas_core::StateWords)>> {
         if self.rows.is_empty() { return Ok(Vec::new()); }
         let states = self.words.finish()?;
-        let mut out = volas_core::reserve_rows(self.rows.len(), "checkpoint snapshots")?;
+        let mut out = match self.workspace {
+            Some(workspace) => workspace.alloc_vec(self.rows.len())?,
+            None => volas_core::reserve_rows(self.rows.len(), "checkpoint snapshots")?,
+        };
         out.extend(self.rows.into_iter().zip(states));
         Ok(out)
     }
@@ -137,7 +143,14 @@ impl NodeHeader {
             self.reach <= crate::lookback::warm_span(cmd.spec.lookback_of(cmd.args))
                 && self.count < self.reach
         } else {
-            self.reach == kept_from(cmd, recursive) && self.count == self.reach
+            let reach = kept_from(cmd, recursive);
+            let legacy = recursive
+                && matches!(cmd.name, "apo" | "ppo" | "macdext" | "stoch" | "stochf" | "stoch_momentum")
+                && self.reach == cmd.spec.lookback_of(cmd.args).saturating_add(1);
+            let legacy_adx = recursive && cmd.name == "adx" && self.reach == 0;
+            let legacy_stochrsi = cmd.name == "stochrsi" && cmd.sub == Some("k")
+                && self.reach == cmd.args[1].as_usize().saturating_sub(1).max(1);
+            (self.reach == reach || legacy || legacy_adx || legacy_stochrsi) && self.count == self.reach
         };
         framed && self.mask == (1 << cmd.spec.series.len()) - 1
     }
@@ -438,15 +451,32 @@ fn kernel_admits(cmd: &BoundCommand, kernel: &[f64]) -> bool {
     }
 }
 
-pub(super) fn capture(df: Frame<'_>, cmd: &BoundCommand, end: usize, kernel: Vec<f64>, recursive: bool) -> Option<Vec<f64>> {
+/// A periodic anchor must represent a seeded recursion at every chain stage.
+pub(crate) fn seeded(node: &crate::types::Ast, words: &[f64]) -> bool {
+    use crate::types::Continuation;
+    match node.continuation() {
+        Continuation::None => false,
+        Continuation::Own(cmd) => {
+            !super::recursive(cmd) || Node::read(words).is_some_and(|node| !node.kernel.is_empty())
+        }
+        Continuation::Chain(plan) => {
+            let Some(span) = chain_span(words) else { return false; };
+            let mut at = 1;
+            plan.nodes.iter().all(|child| chain_node(words, &mut at, span)
+                .is_some_and(|(words, _)| seeded(child, words)))
+        }
+    }
+}
+
+pub(super) fn capture(df: Frame<'_>, cmd: &BoundCommand, end: usize, kernel: Vec<f64>, recursive: bool) -> volas_core::Result<Option<Vec<f64>>> {
     let ops = Operands::rows(df, cmd.series, 0, end);
     ops.probe();
     if recursive {
-        let _ = super::initial_state::state_of(&ops, cmd);
+        super::initial_state::state_of(&ops, cmd)?;
     } else {
-        for (slot, default) in cmd.spec.series.iter().enumerate() { ops.f64(slot, default).ok()?; }
+        for (slot, default) in cmd.spec.series.iter().enumerate() { continued!(super::propagate_memory(ops.f64(slot, default))?); }
     }
-    if ops.failed() { return None; }
+    continued!(super::propagate_memory(ops.check_failed())?);
     capture_read(&ops, cmd, end, kernel, recursive)
 }
 
@@ -468,8 +498,8 @@ pub(super) fn kept(ops: &Operands, cmd: &BoundCommand) -> bool {
 }
 
 /// Frame the states published by a kernel using its already-resolved input reads.
-pub(super) fn capture_read(ops: &Operands, cmd: &BoundCommand, end: usize, kernel: impl AsRef<[f64]>, recursive: bool) -> Option<Vec<f64>> {
-    FrameEncoder::new(ops, cmd, recursive, None).with_kernel(kernel.as_ref()).capture(end, kernel.as_ref())
+pub(super) fn capture_read(ops: &Operands, cmd: &BoundCommand, end: usize, kernel: impl AsRef<[f64]>, recursive: bool) -> volas_core::Result<Option<Vec<f64>>> {
+    FrameEncoder::new(ops, cmd, recursive, None)?.with_kernel(kernel.as_ref()).try_capture(end, kernel.as_ref())
 }
 
 type FrameLayout<'k> = (usize, usize, usize, [f64; 6], &'k [f64]);
@@ -485,22 +515,29 @@ pub(super) struct FrameEncoder<'a> {
     reach: usize,
     warm_limit: usize,
     rows: Option<Cow<'a, volas_compute::missing::CompleteRows>>,
+    workspace: Option<AdmittedWorkspace>,
 }
 
 impl<'a> FrameEncoder<'a> {
-    pub fn new(ops: &'a Operands, cmd: &BoundCommand, recursive: bool, rows: Option<&'a volas_compute::missing::CompleteRows>) -> Self {
+    pub fn new(ops: &'a Operands, cmd: &BoundCommand, recursive: bool, rows: Option<&'a volas_compute::missing::CompleteRows>) -> volas_core::Result<Self> {
         let mut reads = [&[][..]; 8];
         let mut mask = 0;
         let mut slots = 0;
         for (slot, read) in ops.reads() { reads[slots] = read.view(); slots += 1; mask |= 1 << slot; }
-        let rows = recursive.then(|| rows.map_or_else(|| {
-            let inputs: Vec<_> = ops.reads().map(|(_, r)| volas_compute::missing::Input::known(r.view(), r.has_nonfinite())).collect();
-            Cow::Owned(volas_compute::missing::CompleteRows::of(&inputs))
-        }, Cow::Borrowed));
+        let rows = if recursive {
+            Some(match rows {
+                Some(rows) => Cow::Borrowed(rows),
+                None => {
+                    let inputs: Vec<_> = ops.reads().map(|(_, r)| volas_compute::missing::Input::known(r.view(), r.has_nonfinite())).collect();
+                    Cow::Owned(ops.frame().complete_rows(&inputs)?)
+                }
+            })
+        } else { None };
         let reach = kept_from(cmd, recursive);
-        Self { reads, slots, header: [0.0, reach as f64, mask as f64, reach as f64, reach.saturating_add(1) as f64, ops.origin() as f64],
+        Ok(Self { reads, slots, header: [0.0, reach as f64, mask as f64, reach as f64, reach.saturating_add(1) as f64, ops.origin() as f64],
             size: reach.saturating_mul(2).saturating_add(1).saturating_mul(slots).saturating_add(6), kernel_len: 0, reach,
-            warm_limit: crate::lookback::warm_span(cmd.spec.lookback_of(cmd.args)), rows }
+            warm_limit: crate::lookback::warm_span(cmd.spec.lookback_of(cmd.args)), rows,
+            workspace: ops.frame().storage().copied() })
     }
 
     /// All seeded publications use the producing kernel's fixed wire width.
@@ -549,123 +586,165 @@ impl<'a> FrameEncoder<'a> {
     pub fn try_capture(&self, end: usize, kernel: &[f64]) -> volas_core::Result<Option<Vec<f64>>> {
         let Some(layout) = self.layout(end, kernel) else { return Ok(None); };
         let mut words = Vec::new();
-        self.write(end, layout, &mut words)?;
+        self.try_write(end, layout, &mut words)?;
         Ok(Some(words))
     }
 
-    pub fn capture(&self, end: usize, kernel: &[f64]) -> Option<Vec<f64>> {
-        self.try_capture(end, kernel).ok().flatten()
+    /// Put the framing around an owned terminal kernel without a second snapshot.
+    pub fn try_capture_owned(&self, end: usize, mut kernel: Vec<f64>) -> volas_core::Result<Option<Vec<f64>>> {
+        let Some((reach, count, size, header, used)) = self.layout(end, &kernel) else { return Ok(None); };
+        let width = used.len();
+        kernel.truncate(width);
+        self.reserve_words(&mut kernel, size - width)?;
+        kernel.resize(header.len() + width, 0.0);
+        kernel.copy_within(..width, header.len());
+        kernel[..header.len()].copy_from_slice(&header);
+        self.write_tails(end, reach, count, size, &mut kernel);
+        Ok(Some(kernel))
     }
 
-    fn write(&self, end: usize, (reach, count, size, header, kernel): FrameLayout<'_>, words: &mut Vec<f64>) -> volas_core::Result<()> {
+    fn reserve_words(&self, words: &mut Vec<f64>, size: usize) -> volas_core::Result<()> {
+        match self.workspace {
+            Some(workspace) => workspace.reserve(words, size, 0),
+            None => {
+                let total = words.len().saturating_add(size);
+                volas_core::admit_storage::<f64>(total, "checkpoint snapshots")?;
+                volas_core::reserve_row_storage(total, "checkpoint snapshots", |_| words.try_reserve_exact(size))
+            }
+        }
+    }
+
+    fn try_write(&self, end: usize, (reach, count, size, header, kernel): FrameLayout<'_>, words: &mut Vec<f64>) -> volas_core::Result<()> {
+        let total = words.len().saturating_add(size);
+        self.reserve_words(words, size)?;
+        words.extend_from_slice(&header);
+        words.extend_from_slice(kernel);
+        self.write_tails(end, reach, count, total, words);
+        Ok(())
+    }
+
+    fn write_tails(&self, end: usize, reach: usize, count: usize, total: usize, words: &mut Vec<f64>) {
         let available = self.count_at(end);
         let rows = match self.rows.as_deref() {
             Some(volas_compute::missing::CompleteRows::Kept(rows)) => Some(&rows[available - count..available]),
             _ => None,
         };
-        let start = words.len();
-        let total = start.saturating_add(size);
-        volas_core::admit_storage::<f64>(total, "checkpoint snapshots")?;
-        volas_core::reserve_row_storage(total, "checkpoint snapshots", |_| words.try_reserve(size))?;
-        words.extend_from_slice(&header);
-        words.extend_from_slice(kernel);
         for read in &self.reads[..self.slots] {
             if count < reach { words.extend(std::iter::repeat_n(f64::NAN, reach - count)); }
             if let Some(rows) = rows { words.extend(rows.iter().map(|&row| read[row])); }
             else { words.extend_from_slice(&read[end - count..end]); }
         }
         // The fixed layout already includes every slot's zeroed scratch span.
-        words.resize(start + size, 0.0);
-        Ok(())
+        words.resize(total, 0.0);
     }
 
 }
 
 /// Gather only the carried complete tail and complete *new* rows. Never look behind
 /// the operand window, even after an arbitrarily long run of missing rows.
-fn gathered<'a>(df: Frame<'a>, cmd: &'a BoundCommand, ops: &Operands, prev: &Node, from: usize) -> Option<(Operands<'a>, Vec<usize>)> {
+fn gathered<'a>(
+    df: Frame<'a>, cmd: &'a BoundCommand, ops: &Operands, prev: &Node, from: usize,
+) -> volas_core::Result<Option<(Operands<'a>, Vec<usize>)>> {
     let recursive = cmd.spec.history(cmd.args) == crate::spec::History::Recursive;
-    let rows: Vec<usize> = (from..ops.len()).filter(|&i| !recursive || ops.reads().all(|(_, r)| !volas_compute::missing::is_missing(r.view()[i]))).collect();
+    let keep = |&i: &usize| !recursive || ops.reads().all(|(_, r)| !volas_compute::missing::is_missing(r.view()[i]));
+    let retained = (from..ops.len()).filter(keep).count();
+    let mut rows = df.alloc(retained, "directive complete rows")?;
+    rows.extend((from..ops.len()).filter(keep));
     let mut views = (0..8).map(|_| None).collect::<Vec<_>>();
     for (slot, r) in ops.reads() {
-        let mut values = prev.tail(slot)?.to_vec();
+        let tail = continued!(prev.tail(slot));
+        let mut values = df.alloc(tail.len().saturating_add(retained), "directive operand values")?;
+        values.extend_from_slice(tail);
         values.extend(rows.iter().map(|&i| r.view()[i]));
         views[slot] = Some(Read::prepared(Cow::Owned(values), None));
     }
-    // the carried tail's first row: a state counting more rows than its series has
-    // before `from` names none, and is declined
-    let origin = if prev.kernel.is_empty() { prev.origin } else { (df.origin() + ops.start() + from).checked_sub(prev.count)? };
-    Some((Operands::over(df, cmd.series, ops.start(), views).with_origin(origin), rows))
+    let origin = if prev.kernel.is_empty() { prev.origin }
+        else { continued!((df.origin() + ops.start() + from).checked_sub(prev.count)) };
+    Ok(Some((Operands::over(df, cmd.series, ops.start(), views).with_origin(origin), rows)))
 }
 
-fn resize_nan(out: &mut Vec<f64>, at: usize, added: usize) -> Option<()> {
-    let total = at.checked_add(added)?;
-    volas_core::admit_storage::<f64>(total, "directive output values").ok()?;
-    volas_core::reserve_row_storage(added, "directive output values", |n| out.try_reserve(n)).ok()?;
+fn resize_nan(df: Frame<'_>, out: &mut Vec<f64>, at: usize, added: usize) -> volas_core::Result<()> {
+    let total = at.saturating_add(added);
+    df.reserve(out, added, "directive output values")?;
     out.resize(total, f64::NAN);
-    Some(())
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resume(
     df: Frame<'_>, cmd: &BoundCommand, start: usize, words: &[f64], from: usize, end: usize,
-    out: &mut Vec<f64>, raw_tail: bool, run: impl Fn(&Operands, &[f64], usize, &mut Vec<f64>) -> Option<Vec<f64>>,
-) -> Option<Vec<f64>> {
-    let prev = Node::read(words)?;
+    out: &mut Vec<f64>, raw_tail: bool,
+    run: impl Fn(&Operands, &[f64], usize, &mut Vec<f64>) -> volas_core::Result<Option<Vec<f64>>>,
+) -> volas_core::Result<Option<Vec<f64>>> {
+    let prev = continued!(Node::read(words));
     let recursive = cmd.spec.history(cmd.args) == crate::spec::History::Recursive;
     if !prev.header_of(cmd, recursive) || (recursive && !prev.kernel.is_empty() && !kernel_admits(cmd, prev.kernel)) {
-        return None;
+        return Ok(None);
     }
     let added = end - from;
     let at = out.len();
-    volas_core::admit_storage::<f64>(at.checked_add(added)?, "directive output values").ok()?;
     let ops = Operands::rows(df, cmd.series, start, end);
     let local = from - start;
-    // The state describes the carried tail, not an arbitrary raw frame window.
-    // Resolve its recorded inputs before choosing the rows to slide: a speculative
-    // run across a missing row can evict a value the kernel never accumulated.
-    prev.record(&ops, cmd)?;
-    let mut next = words.to_vec();
+    // Choose how to slide only after resolving every recorded input.
+    let recorded = prev.record(&ops, cmd);
+    continued!(super::propagate_memory(ops.check_failed())?);
+    continued!(recorded);
+    if cmd.name == "adx" && prev.reach == 0
+        && local.checked_sub(1).is_none_or(|prior| ops.reads().any(|(_, read)| {
+            volas_compute::missing::is_missing(read.view()[prior])
+        }))
+    {
+        return Ok(None);
+    }
+    let mut next = df.alloc(words.len(), "continuation state")?;
+    next.extend_from_slice(words);
     if recursive && prev.kernel.is_empty() {
-        let (gather, rows) = gathered(df, cmd, &ops, &prev, local)?;
+        let (gather, rows) = continued!(gathered(df, cmd, &ops, &prev, local)?);
         if rows.is_empty() {
-            if !prev.complete_tail() { return None; }
-            resize_nan(out, at, added)?;
-            return Some(next);
+            if !prev.complete_tail() { return Ok(None); }
+            resize_nan(df, out, at, added)?;
+            return Ok(Some(next));
         }
-        let values = crate::complete::into_f64(crate::exec::execute_inputs(&gather, cmd).ok()?).ok()?;
-        let kernel = super::initial_state::state_of(&gather, cmd).unwrap_or_default();
-        let next = capture_read(&gather, cmd, gather.len(), kernel, true)?;
-        resize_nan(out, at, added)?;
+        let column = continued!(super::propagate_memory(crate::exec::execute_inputs(&gather, cmd))?);
+        let values = continued!(super::propagate_memory(crate::complete::into_f64(column))?);
+        let kernel = super::initial_state::state_of(&gather, cmd)?.unwrap_or_default();
+        continued!(super::propagate_memory(gather.check_failed())?);
+        let next = continued!(FrameEncoder::new(&gather, cmd, true, None)?
+            .with_kernel(&kernel)
+            .try_capture(gather.len(), &kernel)?);
+        resize_nan(df, out, at, added)?;
         for (row, value) in rows.into_iter().zip(values.iter().skip(prev.count)) { out[at + row - local] = *value; }
-        return Some(next);
+        return Ok(Some(next));
     }
     let kernel = if raw_tail && prev.in_place(&ops, local, ops.len(), recursive) {
-        run(&ops, prev.kernel, local, out)?
+        continued!(run(&ops, prev.kernel, local, out)?)
     } else {
-        let (gather, rows) = gathered(df, cmd, &ops, &prev, local)?;
+        let (gather, rows) = continued!(gathered(df, cmd, &ops, &prev, local)?);
         let mut values = Vec::new();
         let kernel = if rows.is_empty() {
-            // An empty tail still goes through the command's kernel admission.
-            // Keep the original cursor since no complete row was consumed.
-            validate_idle_batch(df, cmd, &prev, gather.origin())?;
-            resize_nan(out, at, added)?;
-            return Some(next);
+            // An empty tail must still admit the kernel before keeping its cursor.
+            continued!(validate_idle_batch(df, cmd, &prev, gather.origin())?);
+            resize_nan(df, out, at, added)?;
+            return Ok(Some(next));
         } else {
-            run(&gather, prev.kernel, prev.count, &mut values)?
+            continued!(run(&gather, prev.kernel, prev.count, &mut values)?)
         };
-        resize_nan(out, at, added)?;
+        resize_nan(df, out, at, added)?;
         for (row, value) in rows.into_iter().zip(values) { out[at + row - local] = value; }
         kernel
     };
-    prev.advance(&ops, local, ops.len(), recursive, &mut next)?;
+    continued!(prev.advance(&ops, local, ops.len(), recursive, &mut next));
     if kernel.len() == prev.kernel.len() {
         prev.kernel_mut(&mut next).copy_from_slice(&kernel);
     } else {
+        let extra = kernel.len().saturating_sub(prev.kernel.len());
+        volas_core::reserve_row_storage(next.len().saturating_add(extra), "continuation state", |_| {
+            next.try_reserve_exact(extra)
+        })?;
         next[0] = kernel.len() as f64;
         next.splice(6..6 + prev.kernel.len(), kernel);
     }
-    Some(next)
+    Ok(Some(next))
 }
 
 pub(super) fn try_push_chain(
@@ -673,24 +752,31 @@ pub(super) fn try_push_chain(
     state: &[f64],
     ring_len: usize,
     ring: impl Iterator<Item = f64>,
+    storage: Option<&AdmittedWorkspace>,
 ) -> volas_core::Result<()> {
     let extra = 1usize.saturating_add(state.len()).saturating_add(ring_len);
-    let total = chain.len().saturating_add(extra);
-    volas_core::admit_storage::<f64>(total, "checkpoint snapshots")?;
-    volas_core::reserve_row_storage(total, "checkpoint snapshots", |_| chain.try_reserve(extra))?;
+    if let Some(storage) = storage {
+        storage.reserve(chain, extra, 0)?;
+    } else {
+        let total = chain.len().saturating_add(extra);
+        volas_core::admit_storage::<f64>(total, "checkpoint snapshots")?;
+        volas_core::reserve_row_storage(total, "checkpoint snapshots", |_| chain.try_reserve_exact(extra))?;
+    }
     chain.push(state.len() as f64);
     chain.extend_from_slice(state);
     chain.extend(ring);
     Ok(())
 }
 
-pub(super) fn map_kernel(mut words: Vec<f64>, map: impl FnOnce(&[f64]) -> Option<Vec<f64>>) -> Option<Vec<f64>> {
-    let node = Node::read(&words)?;
+pub(super) fn map_kernel(
+    mut words: Vec<f64>, map: impl FnOnce(&[f64]) -> volas_core::Result<Option<Vec<f64>>>,
+) -> volas_core::Result<Option<Vec<f64>>> {
+    let node = continued!(Node::read(&words));
     let end = 6 + node.kernel.len();
-    let kernel = map(node.kernel)?;
+    let kernel = continued!(map(node.kernel)?);
     words[0] = kernel.len() as f64;
     words.splice(6..end, kernel);
-    Some(words)
+    Ok(Some(words))
 }
 
 /// The span of output rows a chain's rings retain: its first word, a count.
@@ -767,15 +853,14 @@ pub(super) fn planned_step(
 // Use the same decoder as a normal continuation without advancing the recurrence.
 #[cold]
 #[inline(never)]
-fn validate_idle_batch(df: Frame<'_>, cmd: &BoundCommand, prev: &Node<'_>, origin: usize) -> Option<()> {
-    if !prev.complete_tail() { return None; }
+fn validate_idle_batch(df: Frame<'_>, cmd: &BoundCommand, prev: &Node<'_>, origin: usize) -> volas_core::Result<Option<()>> {
+    if !prev.complete_tail() { return Ok(None); }
     if cmd.name == "mavp" {
-        return kernel_admits(cmd, prev.kernel).then_some(());
+        return Ok(kernel_admits(cmd, prev.kernel).then_some(()));
     }
     let views = std::array::from_fn(|slot| prev.tail(slot));
     let ops = Operands::borrowed(df, cmd.series, 0, views).with_origin(origin);
-    super::resume::resume_rows(&ops, cmd, prev.kernel, prev.count, &mut Vec::new(), origin, super::prefix::Use::Values)?;
-    Some(())
+    Ok(super::resume::resume_rows(&ops, cmd, prev.kernel, prev.count, &mut Vec::new(), origin, super::prefix::Use::Values)?.map(|_| ()))
 }
 
 impl Node<'_> {
@@ -819,173 +904,5 @@ pub(super) fn chain_part_mut(words: &mut [f64], state_len: usize, span: usize) -
 }
 
 #[cfg(test)]
-mod framing_tests {
-    use super::*;
-
-    #[test]
-    fn an_unseeded_atr_tail_is_admitted_and_resumes_across_its_first_seed() {
-        let series = |value| volas_core::Column::f64(vec![value, f64::NAN, value, value, value, value]);
-        let df = DataFrame::new(
-            vec!["high".into(), "low".into(), "close".into()],
-            vec![series(3.0), series(1.0), series(2.0)],
-            None,
-        ).unwrap();
-        let ast = crate::parse("atr:3").unwrap();
-        let from = 2;
-        let (_, state, _) = crate::exec::execute_with_states(&df.slice_data(0, from).unwrap(), &ast).unwrap();
-        let state = state.expect("the warm prefix carries a tail");
-        let node = Node::read(&state).unwrap();
-        assert!(node.kernel.is_empty());
-        assert_eq!(node.count, 1);
-        assert!(admits(&ast, &state));
-
-        let (resumed, seeded) = crate::exec::execute_resume(&df, &ast, &state, from, df.height(), 0).unwrap();
-        let full = crate::exec::execute(&df, &ast).unwrap();
-        let resumed = resumed.as_f64().unwrap();
-        let bits = |values: &[f64]| values.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-        assert_eq!(bits(resumed), bits(&full.as_f64().unwrap()[from..]));
-        assert!(resumed[..2].iter().all(|x| x.is_nan()));
-        assert_eq!(bits(&resumed[2..]), [2.0_f64.to_bits(); 2]);
-        assert!(!Node::read(&seeded).unwrap().kernel.is_empty());
-        assert!(admits(&ast, &seeded));
-    }
-
-    /// A header that keeps the total length but moves words from the scratch into the
-    /// kernel — a scratch shorter than a tail row and its new row — is not a node: a
-    /// step would slice the scratch by the tail it does not hold.
-    #[test]
-    fn a_header_whose_scratch_is_not_one_row_past_its_tail_is_refused() {
-        let df = DataFrame::new(vec!["close".into()], vec![volas_core::Column::f64((0..40).map(f64::from).collect())], None).unwrap();
-        let node = crate::parse("ema:5").unwrap();
-        let (_, Some(state), _) = crate::exec::execute_with_states(&df.slice_data(0, 39).unwrap(), &node).unwrap() else { panic!("a carried state") };
-        assert!(admits(&node, &state));
-        let read = Node::read(&state).unwrap();
-        let (reach, slots) = (read.reach, read.mask.count_ones() as usize);
-        let mut moved = state.clone();
-        moved[4] = 0.0; // no scratch: its words counted into the kernel instead
-        moved[0] += ((reach + 1) * slots) as f64;
-        assert!(Node::read(&moved).is_none() && !admits(&node, &moved));
-        assert_eq!(crate::exec::execute_resume_step(&df, &node, &moved, (39, 0), &mut moved.clone(), &mut crate::exec::ResumeScratch::default()), None);
-        // a chain: its span at most the plan's, each node a state of its own, nothing after
-        let chain = crate::parse("ema:3 - ema:5").unwrap();
-        assert!(matches!(chain.continuation(), crate::types::Continuation::Chain(_)));
-        let (_, Some(words), _) = crate::exec::execute_with_states(&df, &chain).unwrap() else { panic!("a carried chain") };
-        assert!(admits(&chain, &words));
-        for bad in [[&[1e300][..], &words[1..]].concat(), [&words[..], &[0.0][..]].concat(), state.clone()] {
-            assert!(!admits(&chain, &bad));
-        }
-        // a line without a continuation carries no state
-        let stateless = crate::parse("close + 1").unwrap();
-        assert!(matches!(stateless.continuation(), crate::types::Continuation::None) && !admits(&stateless, &state));
-        // every header word is a count: no fraction, sign, NaN or 2^53 and past
-        for (at, word) in [(5, f64::NAN), (5, -1.0), (5, 0.5), (5, 1e300), (2, f64::NAN)] {
-            let mut bad = state.clone();
-            bad[at] = word;
-            assert!(Node::read(&bad).is_none(), "{at}: {word}");
-        }
-    }
-
-    /// A state counting more complete rows than its history has before the resumed row
-    /// (a pickle's, over a frame whose series starts at position 0) names a seed before
-    /// the series: declined, never a position wrapped below zero.
-    #[test]
-    fn a_tail_counting_rows_before_the_series_is_declined() {
-        let rows = |n: usize| {
-            let line = |k: f64| volas_core::Column::f64((0..n).map(|i| 100.0 + k + (i % 7) as f64).collect());
-            DataFrame::new(vec!["high".into(), "low".into(), "close".into()], vec![line(9.0), line(-9.0), line(0.0)], None).unwrap()
-        };
-        // a recursion reading the row before each of its own: its tail carries complete rows
-        let node = crate::parse("atr:5").unwrap();
-        let (_, Some(state), _) = crate::exec::execute_with_states(&rows(40), &node).unwrap() else { panic!("a carried state") };
-        let count = Node::read(&state).unwrap().count;
-        assert!(count > 0 && admits(&node, &state));
-        // resumed from the series' first row: no row before it carries anything
-        let short = rows(3);
-        assert!(crate::exec::execute_resume(&short, &node, &state, 0, 3, 0).is_none());
-    }
-
-    /// A chain's first word is the span of output rows it retains, a count: a word that is
-    /// not one (a fraction, a sign, a NaN) is no chain of the directive, declined by both
-    /// continuations — never read as the count it truncates to.
-    #[test]
-    fn a_chain_span_word_that_is_no_count_is_declined() {
-        let df = DataFrame::new(vec!["close".into()], vec![volas_core::Column::f64((0..40).map(|i| 100.0 + (i as f64 * 0.3).sin()).collect())], None).unwrap();
-        let chain = crate::parse("ema:3 - ema:5").unwrap();
-        let (_, Some(words), _) = crate::exec::execute_with_states(&df.slice_data(0, 39).unwrap(), &chain).unwrap() else { panic!("a carried chain") };
-        let span = decode_state_count(words[0]).unwrap();
-        assert!(span > 0 && admits(&chain, &words));
-        assert!(crate::exec::execute_resume_step(&df, &chain, &words, (39, 0), &mut words.clone(), &mut crate::exec::ResumeScratch::default()).is_some());
-        assert!(crate::exec::execute_resume(&df, &chain, &words, 39, 40, 0).is_some());
-        for word in [span as f64 + 0.5, span as f64 - 0.5, -(span as f64), f64::NAN] {
-            let mut bad = words.clone();
-            bad[0] = word;
-            assert!(!admits(&chain, &bad), "{word}");
-            assert_eq!(crate::exec::execute_resume_step(&df, &chain, &bad, (39, 0), &mut bad.clone(), &mut crate::exec::ResumeScratch::default()), None, "{word}");
-            assert!(crate::exec::execute_resume(&df, &chain, &bad, 39, 40, 0).is_none(), "{word}");
-        }
-    }
-
-    /// A node reads every input slot of its command, and a recursion's tail carries its
-    /// complete rows — finite — after any warm-up padding: a state reading fewer slots, or
-    /// carrying a row that is not complete, is no state of its line.
-    #[test]
-    fn a_node_reading_other_slots_or_carrying_an_incomplete_row_is_refused() {
-        let line = |k: f64| volas_core::Column::f64((0..40).map(|i| 100.0 + k + (i % 7) as f64).collect());
-        let df = DataFrame::new(vec!["high".into(), "low".into(), "close".into()], vec![line(9.0), line(-9.0), line(0.0)], None).unwrap();
-        let node = crate::parse("atr:5").unwrap();
-        let (_, Some(state), _) = crate::exec::execute_with_states(&df, &node).unwrap() else { panic!("a carried state") };
-        let own = Node::read(&state).unwrap();
-        assert!(own.mask == 0b111 && own.count == own.reach && admits(&node, &state));
-        let tails = 6 + own.kernel.len();
-        // the header and kernel alone, reading no slot
-        let mut none = state[..tails].to_vec();
-        none[2] = 0.0;
-        assert!(Node::read(&none).is_some() && !admits(&node, &none));
-        for word in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut bad = state.clone();
-            bad[tails] = word;
-            assert!(!admits(&node, &bad), "{word}");
-        }
-        // a warm recursion's padding is its own
-        let (_, Some(warm), _) = crate::exec::execute_with_states(&df.slice_data(0, 2).unwrap(), &node).unwrap() else { panic!("a warm tail") };
-        let read = Node::read(&warm).unwrap();
-        assert!(read.kernel.is_empty() && read.count < read.reach && admits(&node, &warm));
-    }
-
-    #[test]
-    fn prepared_layout_preserves_opaque_kernel_words_and_raw_finite_tails() {
-        let df = DataFrame::new(vec!["close".into()], vec![volas_core::Column::f64(vec![1.0, f64::NAN, 3.0])], None).unwrap();
-        let ast = crate::parse("ma:2").unwrap();
-        let crate::types::Continuation::Own(cmd) = ast.continuation() else { panic!("finite command owner") };
-        let cmd = super::super::bound(cmd);
-        let ops = Operands::new(&df, cmd.series);
-        ops.f64(0, "close").unwrap();
-        let encoder = FrameEncoder::new(&ops, &cmd, false, None).with_kernel(&[10.0, 11.0]);
-        assert!(encoder.unseeded_kernel(1).is_none());
-        assert!(encoder.capture(1, &[10.0, 11.0]).is_none());
-        // Framing owns lengths and tails, not the kernel's opaque word contents.
-        for kernel in [&[10.0, 11.0][..], &[12.0][..]] {
-            let words = encoder.capture(3, kernel).unwrap();
-            let node = Node::read(&words).unwrap();
-            assert_eq!(node.kernel, kernel);
-            let tail = node.tail(0).unwrap();
-            assert!(volas_compute::missing::is_missing(tail[0]));
-            assert_eq!(tail[1], 3.0);
-            assert!(words[words.len() - node.stride..].iter().all(|&v| v == 0.0));
-        }
-    }
-
-    #[test]
-    fn framed_points_and_resize_refuse_over_host_reservations() {
-        let over_words = usize::try_from(volas_core::host_memory() / 8).unwrap() + 1;
-        assert!(matches!(FramedPoints::try_with_capacity(1usize << 53, 1, 1), Err(volas_core::VolasError::Memory(_))));
-        let mut pts = FramedPoints::try_with_capacity(1, 2, 1).unwrap();
-        pts.push(1, &[1.0]).unwrap();
-        assert!(matches!(pts.try_transform(over_words, |_, _, _| Ok(true)), Err(volas_core::VolasError::Memory(_))));
-        let mut chain = vec![1.0];
-        assert!(matches!(try_push_chain(&mut chain, &[1.0], over_words, std::iter::empty()), Err(volas_core::VolasError::Memory(_))));
-        let mut out = vec![1.0];
-        assert!(resize_nan(&mut out, 1, 1usize << 53).is_none());
-        assert_eq!(out, vec![1.0]);
-    }
-}
+#[path = "state_tests.rs"]
+mod framing_tests;

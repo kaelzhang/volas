@@ -20,9 +20,9 @@ fn an_unseeded_mavp_checkpoint_keeps_only_the_rows_read() {
     df.set_column("p", Column::f64(periods.collect())).unwrap();
     let node = parse("mavp:2,32,3@close,p").unwrap();
     let end = 10;
-    let checkpoint = capture(&df, &node, end).unwrap();
+    let checkpoint = capture(&df, &node, end).unwrap().unwrap();
     let huge = parse("mavp:2,100000,3@close,p").unwrap();
-    let huge_checkpoint = capture(&df, &huge, end).unwrap();
+    let huge_checkpoint = capture(&df, &huge, end).unwrap().unwrap();
     for point in [&checkpoint, &huge_checkpoint] {
         let state = point.state.as_ref().expect("a short prefix has a state checkpoint");
         assert!(point.raw.is_empty());
@@ -31,9 +31,9 @@ fn an_unseeded_mavp_checkpoint_keeps_only_the_rows_read() {
 
     let warm_end = end + 3;
     let (warm, advanced) = replay(&df, &node, &checkpoint, warm_end, 0).unwrap().unwrap();
-    assert_eq!(advanced, capture(&df, &node, warm_end).unwrap());
+    assert_eq!(advanced, capture(&df, &node, warm_end).unwrap().unwrap());
     let (warm_live, live, _) = replay_live(&df, &node, &checkpoint, warm_end, 0).unwrap().unwrap();
-    assert_eq!(live, volas_directive::exec::initial_state(&df, &node, warm_end));
+    assert_eq!(live, volas_directive::exec::initial_state(&df, &node, warm_end).unwrap());
     for values in [warm, warm_live] {
         assert_eq!(values.len(), warm_end - end);
         assert!(values.to_f64_vec().unwrap().iter().all(|x| x.is_nan()));
@@ -63,14 +63,14 @@ fn a_replay_gives_the_states_a_full_computation_ends_with() {
     df.set_column("ema:5", execute(&df, &node).unwrap()).unwrap();
     df.set_computed("ema:5", std::sync::Arc::new((*node).clone()), volas_directive::lookback::reach(&node)).unwrap();
     let ends = volas_directive::states_at(&df, "ema:5", 20).unwrap();
-    let carried = volas_directive::resume_states(&df.slice_data(0, 20).unwrap(), &node);
+    let carried = volas_directive::resume_states(&df.slice_data(0, 20).unwrap(), &node).unwrap();
     assert_eq!(ends, Some((carried.state.unwrap(), carried.before)));
     // a selection's first row: replayed over its lead, with no state before it
     let sub = df.rows(10, 30, &Replayer).unwrap();
-    let first = volas_directive::resume_states(&df.slice_data(0, 11).unwrap(), &node).state;
+    let first = volas_directive::resume_states(&df.slice_data(0, 11).unwrap(), &node).unwrap().state;
     assert_eq!(volas_directive::states_at(&sub, "ema:5", 1).unwrap(), Some((first.unwrap(), None)));
     let boundary = Replayer.boundary(&df, "ema:5", 7).unwrap().unwrap();
-    assert_eq!((boundary.at, boundary.state.map(|state| state.to_vec())), (6, volas_directive::resume_states(&df.slice_data(0, 7).unwrap(), &node).state));
+    assert_eq!((boundary.at, boundary.state.map(|state| state.to_vec())), (6, volas_directive::resume_states(&df.slice_data(0, 7).unwrap(), &node).unwrap().state));
     assert_eq!(Replayer.boundary(&df, "ema:5", 0).unwrap(), None); // no row before the first
     // states farther than the anchor spacing from the nearest point the frame keeps (a
     // history with no anchors) are not replayed
@@ -95,28 +95,28 @@ fn a_computation_over_a_long_history_keeps_its_anchors() {
     let df = closes(n);
     for text in ["ema:5", "ema:5@(ma:3)"] {
         let node = parse(text).unwrap();
-        let carried = volas_directive::resume_states(&df, &node);
+        let carried = volas_directive::resume_states(&df, &node).unwrap();
         let rows: Vec<usize> = carried.anchors.iter().map(|cp| cp.at).collect();
         assert_eq!(rows, vec![S - 1, 2 * S - 1, 3 * S - 1], "{text}");
         for cp in &carried.anchors {
-            assert_eq!(Some(cp), capture(&df, &node, cp.at + 1).as_ref(), "{text}");
+            assert_eq!(Some(cp), capture(&df, &node, cp.at + 1).unwrap().as_ref(), "{text}");
         }
-        assert_eq!(carried.state, initial_state(&df, &node, n), "{text}");
-        assert_eq!(carried.before, initial_state(&df, &node, n - 1), "{text}");
+        assert_eq!(carried.state, initial_state(&df, &node, n).unwrap(), "{text}");
+        assert_eq!(carried.before, initial_state(&df, &node, n - 1).unwrap(), "{text}");
     }
     let node = parse("ema:5").unwrap();
     let later = df.slice_data(10, n).unwrap();
-    let rows: Vec<usize> = volas_directive::resume_states(&later, &node).anchors.iter().map(|cp| cp.at).collect();
+    let rows: Vec<usize> = volas_directive::resume_states(&later, &node).unwrap().anchors.iter().map(|cp| cp.at).collect();
     assert_eq!(rows, vec![S - 1, 2 * S - 1, 3 * S - 1]);
     let finite = parse("ma:5").unwrap();
-    assert!(volas_directive::resume_states(&df, &finite).anchors.is_empty());
+    assert!(volas_directive::resume_states(&df, &finite).unwrap().anchors.is_empty());
     assert_eq!(volas_directive::exec::execute_with_states_and_anchors(&df, &finite).unwrap().3.len(), 3);
     // an anchor at the row before the last: the state before the last is the anchor's
     let short = closes(S + 1);
-    let carried = volas_directive::resume_states(&short, &node);
+    let carried = volas_directive::resume_states(&short, &node).unwrap();
     assert_eq!(carried.anchors.iter().map(|cp| cp.at).collect::<Vec<_>>(), vec![S - 1]);
-    assert_eq!(carried.before, initial_state(&short, &node, S));
-    assert_eq!(carried.state, initial_state(&short, &node, S + 1));
+    assert_eq!(carried.before, initial_state(&short, &node, S).unwrap());
+    assert_eq!(carried.state, initial_state(&short, &node, S + 1).unwrap());
 }
 
 /// Every checkpoint carries the same framed state as a full prefix, including chains
@@ -148,11 +148,11 @@ fn same_pass_anchors_match_prefix_continuations() {
                 assert_eq!(anchors.len(), 3, "{text}, origin {origin}, missing {missing}");
                 for cp in anchors {
                     let end = cp.at + 1 - origin;
-                    let want = initial_state(&df, &node, end).unwrap();
+                    let want = initial_state(&df, &node, end).unwrap().unwrap();
                     assert_eq!(format!("{:?}", cp.state.unwrap()), format!("{want:?}"), "{text} row {} origin {origin}, missing {missing}", cp.at);
                 }
-                assert_eq!(format!("{state:?}"), format!("{:?}", initial_state(&df, &node, n)), "{text}");
-                assert_eq!(format!("{before:?}"), format!("{:?}", initial_state(&df, &node, n - 1)), "{text}");
+                assert_eq!(format!("{state:?}"), format!("{:?}", initial_state(&df, &node, n).unwrap()), "{text}");
+                assert_eq!(format!("{before:?}"), format!("{:?}", initial_state(&df, &node, n - 1).unwrap()), "{text}");
             }
         }
     }
@@ -188,11 +188,11 @@ fn replay_starts_from_the_newest_available_checkpoint() {
     let node = parse("ema:5").unwrap();
     df.set_column("ema:5", execute(&df, &node).unwrap()).unwrap();
     df.set_computed("ema:5", std::sync::Arc::new((*node).clone()), volas_directive::lookback::reach(&node)).unwrap();
-    df.keep_computed_anchors("ema:5", vec![capture(&df, &node, 512).unwrap()]);
-    df.set_computed_checkpoint("ema:5", Ok(capture(&df, &node, 901).unwrap()));
+    df.keep_computed_anchors("ema:5", vec![capture(&df, &node, 512).unwrap().unwrap()]);
+    df.set_computed_checkpoint("ema:5", Ok(capture(&df, &node, 901).unwrap().unwrap()));
     let (state, before) = Replayer.continuation(&df, "ema:5", 1101).unwrap().unwrap();
-    assert_eq!(Some(state), initial_state(&df, &node, 1101));
-    assert_eq!(before, initial_state(&df, &node, 1100));
+    assert_eq!(Some(state), initial_state(&df, &node, 1101).unwrap());
+    assert_eq!(before, initial_state(&df, &node, 1100).unwrap());
 }
 
 /// Checkpoints keep kernel inputs, while raw operands still retain the prefix needed
@@ -213,8 +213,8 @@ fn checkpoint_replay_keeps_stateless_operand_prefix_rows() {
         df.keep_computed_anchors(text,anchors);
         let part=df.rows(900,1100,&Replayer).unwrap();
         let got=Replayer.continuation(&part,text,part.height()).unwrap().unwrap();
-        assert_eq!(format!("{:?}",Some(got.0)),format!("{:?}",initial_state(&df,&node,1100)),"{text}");
-        assert_eq!(format!("{:?}",got.1),format!("{:?}",initial_state(&df,&node,1099)),"{text}");
+        assert_eq!(format!("{:?}",Some(got.0)),format!("{:?}",initial_state(&df,&node,1100).unwrap()),"{text}");
+        assert_eq!(format!("{:?}",got.1),format!("{:?}",initial_state(&df,&node,1099).unwrap()),"{text}");
     }
 }
 
@@ -248,13 +248,13 @@ fn persisted_anchor_states_share_one_framed_word_pool() {
         let cp=anchors[0].clone();
         drop(anchors);
         let (_,replayed)=volas_directive::exec::replay(&df,&node,&cp,1200,df.origin()).unwrap().unwrap();
-        let expected=volas_directive::exec::initial_state(&df,&node,1200).unwrap();
+        let expected=volas_directive::exec::initial_state(&df,&node,1200).unwrap().unwrap();
         assert_eq!(format!("{:?}",replayed.state.unwrap()),format!("{expected:?}"),"{text}");
     }
 }
 
-/// Every raw anchor boundary keeps partial seed rows even before a long recursive
-/// kernel can publish a state. Derived frames resume from that same opaque wire.
+/// Periodic anchors start at the first seeded boundary. Slices before it still
+/// carry the partial seed needed to resume.
 #[test]
 fn anchor_boundaries_before_a_long_seed_remain_resumable() {
     use volas_directive::exec::{execute_with_states_and_anchors, execute_resume, initial_state};
@@ -266,13 +266,18 @@ fn anchor_boundaries_before_a_long_seed_remain_resumable() {
                 else { 100.0 + (i as f64 * 0.7).sin() }
             }).collect();
             let source = DataFrame::new(vec!["close".into()], vec![Column::f64(close)], None).unwrap().with_origin(origin).unwrap();
-            for text in ["ema:1000", "rsi:1000", "crsi:3,2,1000", "crsi:1000,2,100"] {
+            for (text, spacing) in [("ema:1000", 512), ("rsi:1000", 512),
+                ("crsi:3,2,1000", 2139), ("crsi:1000,2,100", 2137)] {
                 let node = parse(text).unwrap();
                 let (column, state, before, anchors) = execute_with_states_and_anchors(&source, &node).unwrap();
-                let ends: Vec<_> = (512 - origin % 512..n).step_by(512).collect();
+                let seed = volas_directive::lookback::lookback(&node) + 1;
+                let ends: Vec<_> = (spacing - origin % spacing..n).step_by(spacing)
+                    .filter(|&end| source.column("close").unwrap().as_f64().unwrap()[..end]
+                        .iter().filter(|x| x.is_finite()).count() >= seed)
+                    .collect();
                 assert_eq!(anchors.iter().map(|cp| cp.at + 1 - origin).collect::<Vec<_>>(), ends, "{text}, {mode}, origin{origin}");
                 for cp in &anchors {
-                    let expected = initial_state(&source, &node, cp.at + 1 - origin).unwrap();
+                    let expected = initial_state(&source, &node, cp.at + 1 - origin).unwrap().unwrap();
                     assert_eq!(format!("{:?}", cp.state.as_ref().unwrap()), format!("{expected:?}"), "{text}, {mode}, origin{origin}, at{}", cp.at);
                 }
                 let expected = execute(&source, &node).unwrap().to_f64_vec().unwrap();
@@ -283,12 +288,12 @@ fn anchor_boundaries_before_a_long_seed_remain_resumable() {
                 cached.keep_computed_anchors(text, anchors);
                 let mut part = cached.rows(600, 900, &Replayer).unwrap();
                 let (carried, _) = Replayer.continuation(&part, text, part.height()).unwrap().unwrap();
-                assert_eq!(format!("{carried:?}"), format!("{:?}", initial_state(&source, &node, 900).unwrap()), "derived {text}, {mode}, origin{origin}");
+                assert_eq!(format!("{carried:?}"), format!("{:?}", initial_state(&source, &node, 900).unwrap().unwrap()), "derived {text}, {mode}, origin{origin}");
                 let rows = DataFrame::new(vec!["close".into()], vec![source.column("close").unwrap().slice(900, 1800).unwrap()], None).unwrap();
                 part.append(&rows).unwrap();
-                let (tail, next) = execute_resume(&part, &node, &carried, 300, part.height(), part.origin()).unwrap();
+                let (tail, next) = execute_resume(&part, &node, &carried, 300, part.height(), part.origin()).unwrap().unwrap();
                 assert!(tail.to_f64_vec().unwrap().iter().zip(&expected[900..1800]).all(|(a,b)| a.to_bits()==b.to_bits() || a.is_nan() && b.is_nan()), "append {text}, {mode}, origin{origin}");
-                assert_eq!(format!("{next:?}"), format!("{:?}", initial_state(&source, &node, 1800).unwrap()), "append state {text}, {mode}, origin{origin}");
+                assert_eq!(format!("{next:?}"), format!("{:?}", initial_state(&source, &node, 1800).unwrap().unwrap()), "append state {text}, {mode}, origin{origin}");
             }
         }
     }
@@ -306,8 +311,9 @@ fn a_short_first_anchor_replays_when_the_frame_holds_its_nonzero_history_start()
     let node = parse(text).unwrap();
     assert_eq!(node.resume_rows(), 4);
     let (column, state, before, anchors) = execute_for_cache(&frame, &node).unwrap();
-    assert_eq!(anchors[0].at, frame.origin());
-    assert!(anchors[0].state.is_some());
+    assert_eq!(anchors[0].at, 1023);
+    let seed = initial_state(&frame, &node, 1024 - frame.origin()).unwrap().unwrap();
+    assert_eq!(anchors[0].state.as_deref(), Some(seed.as_slice()));
     frame.set_column(text, column).unwrap();
     frame.set_computed(text, std::sync::Arc::new((*node).clone()), volas_directive::lookback::reach(&node)).unwrap();
     frame.set_computed_states(text, state, before);
@@ -315,8 +321,8 @@ fn a_short_first_anchor_replays_when_the_frame_holds_its_nonzero_history_start()
 
     let end = 17;
     let absolute = frame.origin() + end - 1;
-    let want = initial_state(&frame, &node, end).unwrap();
-    let want_before = initial_state(&frame, &node, end - 1).unwrap();
+    let want = initial_state(&frame, &node, end).unwrap().unwrap();
+    let want_before = initial_state(&frame, &node, end - 1).unwrap().unwrap();
     let boundary = Replayer.boundary(&frame, text, end).unwrap().expect("the frame holds the start of the history");
     assert_eq!(boundary.at, absolute);
     assert_eq!(boundary.state.unwrap().to_vec(), want);

@@ -9,13 +9,12 @@
 //! binds a command's arguments and inputs to them. The commands composed of moving
 //! averages here (`apo`, `ppo`, `bias`, `dma`, `macdext`, `ma`) compose
 //! [`MaStage`] stages, as their dispatch arms compose `ma_typed`; `mavp`'s stages are
-//! [`Mavp`]'s.
+//! MAVP's.
 
 use crate::exec::{arg_f64, arg_usize, hv_annualization};
 use crate::operands::Operands;
 use crate::complete::BoundCommand;
 use crate::types::ArgValue;
-use super::mavp::Mavp;
 use volas_compute::raw::indicators::{self as ind, BollLine, MaStage, LinregLine};
 use volas_numeric::wide::Wide;
 
@@ -113,11 +112,6 @@ pub(crate) fn state(ops: &Operands, cmd: &BoundCommand) -> Option<Vec<f64>> {
             if !kept { return None; }
             let (stages, k) = stoch_stages(name, sub, args);
             ind::stoch_state(&h, &l, &c, p(0), &stages[..k], ops.origin())
-        }
-        ("mavp", _) => {
-            let (real, periods) = (close()?, ops.f64_required(1).ok()?);
-            if !kept { return None; }
-            Mavp::new(args).state(&real, &periods, ops.origin())
         }
         ("apo" | "ppo" | "bias" | "dma" | "macdext", _) => {
             let rows = close()?.len();

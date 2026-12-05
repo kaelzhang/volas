@@ -441,6 +441,23 @@ def test_sma_warmup_keeps_the_recursive_chain_checkpoint():
     frame = DataFrame({'close': [np.nan] * 520 + [4.] * 40})
     directive = 'ema:5@(ma:5)'
     frame[directive]
-    [column] = state_of(frame.iloc[530:])['computed']
+    tail = frame.iloc[530:]
+    [column] = state_of(tail)['computed']
     assert column['checkpoint'] is not None
-    assert column['checkpoint']['at'] == 511
+    assert column['checkpoint']['at'] == 529
+    tail.append({'close': 9.})
+    frame.append({'close': 9.})
+    np.testing.assert_array_equal(tail[directive].to_numpy().view(np.uint64),
+                                  frame.exec(directive)[530:].view(np.uint64))
+
+
+def test_sliced_chain_can_resume_with_a_ring_longer_than_its_visible_rows():
+    close = 100.0 + np.arange(1032, dtype=np.float64) / 256
+    frame = DataFrame({'close': close[:-1]})
+    directive = 'ma:7@(ema:768)'
+    frame[directive]
+    tail = frame.iloc[1030:]
+    tail.append({'close': close[-1]})
+    frame.append({'close': close[-1]})
+    np.testing.assert_array_equal(tail[directive].to_numpy().view(np.uint64),
+                                  frame.exec(directive)[1030:].view(np.uint64))

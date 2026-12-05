@@ -20,7 +20,7 @@ use std::sync::Arc;
 use crate::column::Column;
 use crate::error::{Result, VolasError};
 
-use super::{ComputedMeta, DataFrame, StateWords};
+use super::{ComputedMeta, DataFrame, StateBuffer, StateWords};
 
 mod role;
 
@@ -871,8 +871,8 @@ impl DataFrame {
         // a state describes the last row: a frame without rows carries none
         let last = meta.last_valid(origin);
         meta.state_at = last.unwrap_or(origin);
-        meta.state_before_last = before_last.filter(|_| height > 1 && state.is_some()).map(Arc::from);
-        meta.state = state.filter(|_| last.is_some()).map(Arc::from);
+        meta.state_before_last = before_last.filter(|_| height > 1 && state.is_some()).map(StateBuffer::from);
+        meta.state = state.filter(|_| last.is_some()).map(StateBuffer::from);
         #[cfg(debug_assertions)]
         self.debug_check();
         Ok(())

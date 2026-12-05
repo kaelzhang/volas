@@ -47,9 +47,9 @@ fn resume_matches_full(df: &DataFrame, directive: &str, from: usize) {
     let node = parse(directive).unwrap();
     let head = df.slice_data(0, from).unwrap();
     execute(&head, &node).unwrap();
-    let state = initial_state(&head, &node, usize::MAX)
+    let state = initial_state(&head, &node, usize::MAX).unwrap()
         .unwrap_or_else(|| panic!("no initial state for {directive}"));
-    let (tail, _) = execute_resume(df, &node, &state, from, df.height(), 0)
+    let (tail, _) = execute_resume(df, &node, &state, from, df.height(), 0).unwrap()
         .unwrap_or_else(|| panic!("no resume for {directive}"));
     let full = execute(df, &node).unwrap().to_f64_vec().unwrap();
     assert_f64_same(&tail.to_f64_vec().unwrap(), &full[from..]);
@@ -59,7 +59,7 @@ fn resume_matches_full(df: &DataFrame, directive: &str, from: usize) {
 fn step(df: &DataFrame, directive: &str, row: usize) -> Option<f64> {
     let node = parse(directive).unwrap();
     let head = df.slice_data(0, row).unwrap();
-    let state = initial_state(&head, &node, usize::MAX)?;
+    let state = initial_state(&head, &node, usize::MAX).unwrap()?;
     let mut next = state.clone();
     execute_resume_step(df, &node, &state, (row, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default())
 }
@@ -98,10 +98,10 @@ fn a_row_formula_resumes_its_tail_like_its_kernel() {
     ] {
         let node = parse(directive).unwrap();
         let from = volas_directive::lookback::lookback(&node);
-        let seed = initial_state(&df, &node, from).unwrap();
-        let (tail, state) = execute_resume(&df, &node, &seed, from, usize::MAX, 0)
+        let seed = initial_state(&df, &node, from).unwrap().unwrap();
+        let (tail, state) = execute_resume(&df, &node, &seed, from, usize::MAX, 0).unwrap()
             .unwrap_or_else(|| panic!("tail resume failed for {directive}"));
-        assert_eq!(state, initial_state(&df, &node, usize::MAX).unwrap());
+        assert_eq!(state, initial_state(&df, &node, usize::MAX).unwrap().unwrap());
         assert_f64_same(&tail.to_f64_vec().unwrap(), &execute(&df, &node).unwrap().to_f64_vec().unwrap()[from..]);
     }
 }
@@ -285,8 +285,8 @@ fn recursive_moving_averages_and_kcw_continue_from_a_state() {
             let exact = |a: f64, b: f64| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
             for from in [100, 121, 159] {
                 let head = df.slice_data(0, from).unwrap();
-                let state = initial_state(&head, &node, usize::MAX).unwrap();
-                let (tail, _) = execute_resume(&df, &node, &state, from, usize::MAX, 0).unwrap();
+                let state = initial_state(&head, &node, usize::MAX).unwrap().unwrap();
+                let (tail, _) = execute_resume(&df, &node, &state, from, usize::MAX, 0).unwrap().unwrap();
                 let tail = tail.to_f64_vec().unwrap();
                 assert!(tail.iter().zip(&full[from..]).all(|(&a, &b)| exact(a, b)), "{directive} from {from}");
                 let mut next = state.clone();
@@ -301,18 +301,18 @@ fn recursive_moving_averages_and_kcw_continue_from_a_state() {
     // a period of 1 is the identity for every type: no recursion, the SMA's own state
     let node = parse("ma:1,1").unwrap();
     let head = df.slice_data(0, 50).unwrap();
-    assert!(initial_state(&head, &node, usize::MAX).is_some());
+    assert!(initial_state(&head, &node, usize::MAX).unwrap().is_some());
 }
 
 #[test]
 fn resume_decline_paths_cover_question_mark_branches() {
     let df = ohlcv(80);
     let p = |directive: &str| parse(directive).unwrap();
-    let tr = initial_state(&df, &p("tr"), 1).unwrap();
-    let mom = initial_state(&df, &p("mom:30"), 30).unwrap();
+    let tr = initial_state(&df, &p("tr"), 1).unwrap().unwrap();
+    let mom = initial_state(&df, &p("mom:30"), 30).unwrap().unwrap();
 
-    assert!(execute_resume(&df, &p("tr"), &tr, 1, df.height(), 0).is_some());
-    assert!(execute_resume(&df, &p("mom:30"), &mom, 30, df.height(), 0).is_some());
+    assert!(execute_resume(&df, &p("tr"), &tr, 1, df.height(), 0).unwrap().is_some());
+    assert!(execute_resume(&df, &p("mom:30"), &mom, 30, df.height(), 0).unwrap().is_some());
 
     for directive in [
         "kama:30",
@@ -333,7 +333,7 @@ fn resume_decline_paths_cover_question_mark_branches() {
         "supertrend:10,3",
     ] {
         assert!(
-            execute_resume(&df, &p(directive), &[0.0; 8], 0, df.height(), 0).is_none(),
+            execute_resume(&df, &p(directive), &[0.0; 8], 0, df.height(), 0).unwrap().is_none(),
             "{directive}"
         );
     }
@@ -343,10 +343,10 @@ fn resume_decline_paths_cover_question_mark_branches() {
 fn a_huge_window_does_not_allocate_its_declared_size_before_warmup() {
     let df = ohlcv(20);
     for text in ["ma:999999999999", "close-ma:999999999999+obv"] {
-        assert!(initial_state(&df, &parse(text).unwrap(), df.height()).is_none(), "{text}");
+        assert!(initial_state(&df, &parse(text).unwrap(), df.height()).unwrap().is_none(), "{text}");
     }
-    let seed = initial_state(&df, &parse("ema:999999999999").unwrap(), df.height()).unwrap();
+    let seed = initial_state(&df, &parse("ema:999999999999").unwrap(), df.height()).unwrap().unwrap();
     assert!(seed.len() < 100);
-    let chain = initial_state(&df, &parse("llv:999999999999@(ema:3)").unwrap(), df.height()).unwrap();
+    let chain = initial_state(&df, &parse("llv:999999999999@(ema:3)").unwrap(), df.height()).unwrap().unwrap();
     assert!(chain.len() < 100);
 }

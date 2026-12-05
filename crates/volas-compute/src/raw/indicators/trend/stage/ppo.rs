@@ -42,11 +42,13 @@ impl RecursivePpo {
             if data.iter().copied().any(near_decay)
                 || fast.iter().chain(&slow).copied().any(|x| near_decay(x) || x.is_infinite())
             {
+                drop((fast, slow));
                 return Some(self.wide_pass(data, origin, states));
             }
+            percent_oscillator_in_place(&mut fast, &slow, bounded);
+            drop(slow);
             let scales = self.scale_words();
             states.compose(data.len(), &[&f, &s], scales, |_, out| out.extend(std::iter::repeat_n(0.0, scales)));
-            percent_oscillator_in_place(&mut fast, &slow, bounded);
             Some(fast)
         })();
         out.unwrap_or_else(|| {

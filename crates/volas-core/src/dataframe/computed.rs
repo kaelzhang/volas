@@ -17,7 +17,7 @@ use std::sync::Arc;
 use crate::column::Column;
 use crate::error::{Result, VolasError};
 
-use super::{Anchors, ComputedMeta, DataFrame, Directive, Reach, STALE_BY_APPEND, STALE_BY_WRITE};
+use super::{Anchors, ComputedMeta, DataFrame, Directive, Reach, StateBuffer, STALE_BY_APPEND, STALE_BY_WRITE};
 
 #[cfg(test)]
 thread_local! { pub(super) static WRITE_CURSOR_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
@@ -305,8 +305,8 @@ impl DataFrame {
             match meta.last_valid(origin) {
                 Some(at) => {
                     meta.state_at = at;
-                    meta.state_before_last = before_last.filter(|_| at > origin && state.is_some()).map(Arc::from);
-                    meta.state = state.map(Arc::from);
+                    meta.state_before_last = before_last.filter(|_| at > origin && state.is_some()).map(StateBuffer::from);
+                    meta.state = state.map(StateBuffer::from);
                 }
                 None => {
                     meta.state = None;
@@ -345,14 +345,10 @@ impl DataFrame {
         let prev = meta.state.take()?;
         let mut next = match meta.scratch.take() {
             Some(next) if next.len() == prev.len() => next,
-            // The sized slice and its Arc header occupy one allocation. A successful
-            // step publishes every word, so recycled buffers need no clearing.
-            _ => std::iter::repeat_n(0.0, prev.len()).collect::<Arc<[f64]>>(),
+            // A successful step publishes every word, so recycled buffers need no clearing.
+            _ => StateBuffer::from(vec![0.0; prev.len()]),
         };
-        let out = match Arc::get_mut(&mut next) {
-            Some(writable) => step(self, &prev, origin, writable),
-            None => step(self, &prev, origin, Arc::make_mut(&mut next)),
-        };
+        let out = step(self, &prev, origin, next.make_mut());
         let meta = self.computed.get_mut(name)?;
         match out {
             // The row is written first: the states advance only past a row the column
@@ -406,7 +402,7 @@ impl DataFrame {
         if let Some(meta) = self.computed.get_mut(name) {
             let at = meta.last_valid(origin);
             // the old state is the one before only if it described the row before
-            let before = meta.state.replace(Arc::from(state));
+            let before = meta.state.replace(StateBuffer::from(state));
             meta.state_before_last = before.filter(|_| at == Some(meta.state_at + 1));
             match at {
                 Some(at) => meta.state_at = at,

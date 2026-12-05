@@ -29,6 +29,7 @@
 //! it costs one scan.
 
 use std::borrow::Cow;
+use volas_core::materialization::AdmittedWorkspace;
 
 pub use volas_core::missing::{any_missing, is_missing};
 
@@ -189,20 +190,39 @@ impl CompleteRows {
     /// Classify the rows of `inputs`: no scan at all when every input is known to be
     /// complete, else one pass over each input not known to be.
     pub fn of(inputs: &[Input]) -> CompleteRows {
+        Self::classify(inputs, |range, inputs| {
+            Ok::<_, std::convert::Infallible>(range.filter(|&i| complete(inputs, i)).collect())
+        }).unwrap()
+    }
+
+    /// Classify and reserve the sparse row map within a directive's workspace.
+    pub fn try_of(inputs: &[Input], workspace: AdmittedWorkspace) -> volas_core::Result<Self> {
+        Self::classify(inputs, |range, inputs| {
+            let keep = |&i: &usize| complete(inputs, i);
+            let mut rows = workspace.alloc_vec(range.clone().filter(keep).count())?;
+            rows.extend(range.filter(keep));
+            Ok(rows)
+        })
+    }
+
+    fn classify<E>(
+        inputs: &[Input],
+        kept: impl FnOnce(std::ops::Range<usize>, &[&[f64]]) -> Result<Vec<usize>, E>,
+    ) -> Result<Self, E> {
         if inputs.iter().all(|x| x.has_missing == Some(false)) {
-            return CompleteRows::All;
+            return Ok(CompleteRows::All);
         }
         let vals = values(inputs);
         let n = height(&vals);
         let start = (0..n).find(|&i| complete(&vals, i)).unwrap_or(n);
         if !inputs.iter().any(|x| x.any_missing_from(start)) {
-            return if start == 0 {
+            return Ok(if start == 0 {
                 CompleteRows::All
             } else {
                 CompleteRows::After(start)
-            };
+            });
         }
-        CompleteRows::Kept((start..n).filter(|&i| complete(&vals, i)).collect())
+        Ok(CompleteRows::Kept(kept(start..n, &vals)?))
     }
 
     /// `x` restricted to the complete rows (borrowed unless interior rows are dropped).
@@ -211,6 +231,17 @@ impl CompleteRows {
             CompleteRows::All => Cow::Borrowed(x),
             CompleteRows::After(start) => Cow::Borrowed(&x[*start..]),
             CompleteRows::Kept(rows) => Cow::Owned(rows.iter().map(|&i| x[i]).collect()),
+        }
+    }
+
+    /// Borrow complete slices and gather sparse inputs into admitted storage.
+    pub fn try_gather<'a>(&self, x: &'a [f64], workspace: AdmittedWorkspace) -> volas_core::Result<Cow<'a, [f64]>> {
+        if let CompleteRows::Kept(rows) = self {
+            let mut values = workspace.alloc_vec(rows.len())?;
+            values.extend(rows.iter().map(|&i| x[i]));
+            Ok(Cow::Owned(values))
+        } else {
+            Ok(self.gather(x))
         }
     }
 
@@ -251,6 +282,32 @@ impl CompleteRows {
                 full
             }
         }
+    }
+
+    /// Restore values in their existing buffer, allocating only the missing rows.
+    pub fn try_scatter(&self, n: usize, mut out: Vec<f64>, workspace: AdmittedWorkspace) -> volas_core::Result<Vec<f64>> {
+        let len = out.len();
+        match self {
+            CompleteRows::All => {}
+            CompleteRows::After(start) => {
+                workspace.reserve(&mut out, n.saturating_sub(len), 0)?;
+                out.resize(n, f64::NAN);
+                out.copy_within(..len, *start);
+                out[..*start].fill(f64::NAN);
+            }
+            CompleteRows::Kept(rows) => {
+                workspace.reserve(&mut out, n.saturating_sub(len), 0)?;
+                out.resize(n, f64::NAN);
+                let mut end = n;
+                for (i, &row) in rows.iter().take(len).enumerate().rev() {
+                    out[row + 1..end].fill(f64::NAN);
+                    out[row] = out[i];
+                    end = row;
+                }
+                out[..end].fill(f64::NAN);
+            }
+        }
+        Ok(out)
     }
 }
 
