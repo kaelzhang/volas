@@ -53,6 +53,36 @@ unsafe impl GlobalAlloc for FailReservation {
 static ALLOCATOR: FailReservation = FailReservation;
 
 #[test]
+fn lossless_cast_reports_reservation_failure() {
+    const CHILD: &str = "VOLAS_TEST_LOSSLESS_CAST_RESERVATION";
+    if std::env::var_os(CHILD).is_some() {
+        // 8,192 cells request exactly 64 KiB of f64 output. Only that
+        // output reservation runs while the test allocator rejects growth.
+        let source = Column::i64(vec![3; 8192]);
+        FAIL_LARGE.with(|n| n.set(1));
+        let result = source.convert_lossless(volas_core::DType::F64);
+        let remaining = FAIL_LARGE.with(|n| n.replace(0));
+        assert_eq!(remaining, 0);
+        assert!(matches!(result, Err(VolasError::Memory(_))), "{result:?}");
+        assert_eq!(source.as_i64().unwrap()[0], 3);
+        return;
+    }
+
+    // Catch an infallible allocation abort without ending the test runner.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "lossless_cast_reports_reservation_failure", "--nocapture"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn later_column_reservation_error_publishes_no_index_values_or_cache() {
     let mut target = DataFrame::new(vec!["a".into(), "b".into()], vec![Column::i64(vec![1]), Column::f64(vec![2.])], None).unwrap();
     target.set_computed("b", Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window }).unwrap();

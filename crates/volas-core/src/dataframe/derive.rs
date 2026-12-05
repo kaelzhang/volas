@@ -127,6 +127,54 @@ impl Reach {
 
 }
 
+/// An owned frame slice bound to the input and the planned allocations.
+pub struct FrameSlicePlan<'a> {
+    source: &'a DataFrame,
+    storage: SliceStorage<'a>,
+}
+
+impl FrameSlicePlan<'_> {
+    /// Copy the admitted slice as a new series with the given index metadata.
+    pub fn execute(self, admitted: &mut crate::AdmittedPlan, name: Option<String>, tz: crate::Tz) -> Result<DataFrame> {
+        let (columns, index) = self.storage.execute(admitted)?;
+        Ok(self.source.same_schema(columns, index.with_name(name).with_tz(tz), 0))
+    }
+}
+
+struct SliceStorage<'a> {
+    columns: &'a [Column],
+    index: &'a Index,
+    start: usize,
+    end: usize,
+    column_slots: crate::PlanSlot,
+    index_slot: crate::PlanSlot,
+    vector_slot: crate::PlanSlot,
+}
+
+impl<'a> SliceStorage<'a> {
+    fn new(columns: &'a [Column], index: &'a Index, start: usize, end: usize, mat: &mut crate::MaterializationPlan) -> Self {
+        use crate::{BufferKind, Lifetime::Persistent, SharingMode::Owned};
+        let index_slot = mat.push(index.slice_buffer_kind(start, end), Owned, Persistent);
+        let vector_slot = mat.push(BufferKind::RawWords {
+            count: columns.len(), elem_bytes: std::mem::size_of::<Column>(),
+        }, Owned, Persistent);
+        let column_slots = mat.next_slot();
+        for col in columns {
+            mat.push(col.slice_buffer_kind(start, end, 0), Owned, Persistent);
+        }
+        Self { columns, index, start, end, column_slots, index_slot, vector_slot }
+    }
+
+    fn execute(self, admitted: &mut crate::AdmittedPlan) -> Result<(Vec<Column>, Index)> {
+        let mut columns = admitted.alloc_vec(self.vector_slot, self.columns.len())?;
+        for (i, col) in self.columns.iter().enumerate() {
+            columns.push(col.slice_admitted(self.start, self.end, admitted, self.column_slots.offset(i))?);
+        }
+        let index = self.index.try_slice_admitted(self.start, self.end, admitted, self.index_slot)?;
+        Ok((columns, index))
+    }
+}
+
 impl DataFrame {
     /// Build a frame that **shares this frame's schema** (names + lookup, both
     /// `Arc`-cloned) over freshly derived `columns` / `index`, with no cached column and
@@ -260,34 +308,21 @@ impl DataFrame {
     }
 
     fn slice_columns_and_index(&self, columns: &[Column], start: usize, end: usize) -> Result<(Vec<Column>, Index)> {
-        let kept = end - start;
-        let mut budget = crate::MemoryBudget::host_default();
-        let bytes = crate::sum_column_bytes(columns, |c| c.slice_bytes(start, end))
-            .saturating_add(self.index.slice_bytes(start, end));
-        budget.check_transient(kept, bytes, "frame slice bytes")?;
-        let mut mat = crate::MaterializationPlan::new("frame slice bytes", kept);
-        let index_slot = mat.push(
-            self.index.slice_buffer_kind(start, end),
-            crate::SharingMode::Owned,
-            crate::Lifetime::Persistent,
-        );
-        let first_col_slot = mat.next_slot();
-        for c in columns {
-            mat.push(
-                c.slice_buffer_kind(start, end, 0),
-                crate::SharingMode::Owned,
-                crate::Lifetime::Persistent,
-            );
-        }
-        let mut admitted = mat.admit(&mut budget)?;
-        let columns = columns
-            .iter()
-            .enumerate()
-            .map(|(i, c)| c.slice_admitted(start, end, &mut admitted, first_col_slot.offset(i)))
-            .collect::<Result<Vec<_>>>()?;
-        let index = self.index.try_slice_admitted(start, end, &mut admitted, index_slot)?;
+        let mut mat = crate::MaterializationPlan::new("frame slice bytes", end - start);
+        let plan = SliceStorage::new(columns, &self.index, start, end, &mut mat);
+        let mut admitted = mat.admit(&mut crate::MemoryBudget::host_default())?;
+        let out = plan.execute(&mut admitted)?;
         admitted.finish();
-        Ok((columns, index))
+        Ok(out)
+    }
+
+    /// Plan an owned new-series slice inside a larger materialization.
+    pub fn plan_owned_slice<'a>(
+        &'a self, start: usize, end: usize, mat: &mut crate::MaterializationPlan,
+    ) -> FrameSlicePlan<'a> {
+        let start = start.min(self.height);
+        let end = end.max(start).min(self.height);
+        FrameSlicePlan { source: self, storage: SliceStorage::new(&self.columns, &self.index, start, end, mat) }
     }
 
     // --- selections of rows by position --------------------------------------------------

@@ -260,6 +260,11 @@ removes a missing value. A copy shares buffers until its first write; that first
 write can copy the shared raw bars. A schema or forming-value change rebuilds the
 aggregate checkpoints from the retained bars on the next fold.
 
+Batch cumulation checks the closed output, open fine bars, and both aggregate
+checkpoints together before allocating those buffers. If it cannot reserve them,
+it raises `MemoryError`. A live rollover that cannot reserve its new period row
+raises `MemoryError` before it changes the forming period.
+
 See [Live cumulation](dataframe-api.md#live-cumulation--a-tf-aware-dataframe) for the API summary.
 
 ### Every bar is complete

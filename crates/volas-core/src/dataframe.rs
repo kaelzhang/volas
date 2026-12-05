@@ -605,7 +605,7 @@ impl crate::column::F64Export for RowMajorF64<'_> {
 }
 
 mod fold_input;
-pub use fold_input::{AdmittedAppend, AdmittedBar, AdmittedBars, CheckpointFold, FoldLayout};
+pub use fold_input::{AdmittedAppend, AdmittedBar, AdmittedBars, BarReduction, CheckpointFold, FoldLayout};
 mod admit;
 mod admit_prepare;
 pub use admit::{FoldedRow, FormingFold};
@@ -614,7 +614,7 @@ mod cells;
 pub use cells::{CellWrite, CellWrites};
 mod compact;
 mod derive;
-pub use derive::{CarriedStates, Derivation, Replay};
+pub use derive::{CarriedStates, Derivation, FrameSlicePlan, Replay};
 #[doc(hidden)]
 pub use derive::CompactionCheckpoint;
 mod lead;

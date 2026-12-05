@@ -7,6 +7,7 @@
 
 pub mod agg;
 pub mod cumulate;
+mod fold_plan;
 mod raw_input;
 pub use raw_input::RawFineInput;
 pub mod open_period;

@@ -225,6 +225,12 @@ impl DataFrame {
         leads: bool,
         plan: &AppendPlan<'_>,
     ) -> Result<PreparedFrameIndex> {
+        self.prepare_plan_append_with_budget(rows, leads, plan, None)
+    }
+
+    pub(super) fn prepare_plan_append_with_budget(
+        &mut self, rows: &DataFrame, leads: bool, plan: &AppendPlan<'_>, budget: Option<&mut MemoryBudget>,
+    ) -> Result<PreparedFrameIndex> {
         let added = plan.appended();
         let replaces = plan.replaces();
         if !self.index.append_mutates(plan) {
@@ -237,7 +243,7 @@ impl DataFrame {
         if cols_ready && index_ready {
             return Ok(PreparedFrameIndex::InPlace(PreparedIndex::InPlace));
         }
-        self.prepare_plan_append_slow(rows, leads, plan, cols_ready)
+        self.prepare_plan_append_slow(rows, leads, plan, cols_ready, budget)
     }
 
     #[cold]
@@ -248,6 +254,7 @@ impl DataFrame {
         leads: bool,
         plan: &AppendPlan<'_>,
         cols_ready: bool,
+        budget: Option<&mut MemoryBudget>,
     ) -> Result<PreparedFrameIndex> {
         let added = plan.appended();
         let replaces = plan.replaces();
@@ -297,8 +304,16 @@ impl DataFrame {
             SharingMode::Owned,
             Lifetime::Persistent,
         );
-        let mut budget = MemoryBudget::host_default();
-        let mut admitted = mat.admit(&mut budget)?;
+        let mut default_budget;
+        let budget = match budget {
+            Some(budget) => budget,
+            None => {
+                default_budget = MemoryBudget::host_default();
+                &mut default_budget
+            }
+        };
+        let mut scope = budget.scope();
+        let mut admitted = mat.admit(&mut scope)?;
         if !cols_ready {
             for pos in 0..self.columns.len() {
                 if added == 0 && self.computed.contains_key(self.names[pos].as_str()) {
@@ -333,6 +348,7 @@ impl DataFrame {
         match prepared {
             Ok(prepared) => {
                 admitted.finish();
+                scope.commit();
                 Ok(prepared)
             }
             Err(error) => {

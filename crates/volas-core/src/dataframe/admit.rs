@@ -338,16 +338,23 @@ impl DataFrame {
     /// into a same-label replacement and merge into a closed row. Admitted like any row
     /// set; on an error the frame is unchanged.
     pub fn append_new(&mut self, other: &DataFrame) -> Result<()> {
+        self.append_new_with_budget(other, None)
+    }
+
+    /// Append strictly later rows and charge allocation to the enclosing operation.
+    pub fn append_new_with_budget(&mut self, other: &DataFrame, budget: Option<&mut crate::MemoryBudget>) -> Result<()> {
         let admitted = self.admit_rows(other)?;
         let rows = admitted.rows.as_ref();
         let plan = admitted.index.plan(AppendMode::NewRows)?;
-        self.push_rows(rows, admitted.leads, plan)
+        self.push_rows_with_budget(rows, admitted.leads, plan, budget)
     }
 
     /// Append admitted rows (see `admit_rows`) at the end — prepare columns and
     /// index labels together, then commit without allocating.
-    pub(super) fn push_rows(&mut self, rows: &DataFrame, leads: bool, plan: AppendPlan<'_>) -> Result<()> {
-        let prepared = self.prepare_plan_append(rows, leads, &plan)?;
+    pub(super) fn push_rows_with_budget(
+        &mut self, rows: &DataFrame, leads: bool, plan: AppendPlan<'_>, budget: Option<&mut crate::MemoryBudget>,
+    ) -> Result<()> {
+        let prepared = self.prepare_plan_append_with_budget(rows, leads, &plan, budget)?;
         self.commit_prepared_plan::<0>(rows, leads, plan, prepared);
         Ok(())
     }

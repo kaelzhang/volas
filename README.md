@@ -247,7 +247,9 @@ are snapshotted once. See the [DataFrame API](https://github.com/kaelzhang/volas
 
 [Cumulation](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md) accepts empty datetime frames and applies the
 requested aggregation rules. At the same time frame, an identical effective spec
-copies the frame's data and open fine bars; a different spec raises. Window declarations
+copies the frame's data and open fine bars; a different spec raises. Cumulation
+and live rollovers raise `MemoryError` when their buffers cannot be reserved.
+Window declarations
 also accept raw columns (`max_lookback=['close']`, lookback zero). A physical data
 column owns every equivalent directive spelling; schemas reject two labels for
 one identity (for example, `ema:2` and `EMA:02`). Column projections preserve

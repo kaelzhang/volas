@@ -2,6 +2,31 @@
 
 use super::*;
 
+/// A checked lossless cast and its slots in the caller's allocation plan.
+pub struct LosslessCast<'a> {
+    source: &'a Column,
+    to: DType,
+    slots: Option<(crate::PlanSlot, crate::PlanSlot)>,
+}
+
+impl LosslessCast<'_> {
+    /// Convert the input using the admitted output and scratch storage.
+    pub fn execute(self, admitted: &mut crate::AdmittedPlan) -> Result<Column> {
+        match self.slots {
+            Some((values, scratch)) => self.source.convert_lossless_admitted(self.to, admitted, values, scratch),
+            None => Ok(self.source.clone()),
+        }
+    }
+
+    /// Consume the optional cast's slots when the caller no longer needs its result.
+    pub fn discard(self, admitted: &mut crate::AdmittedPlan) {
+        if let Some((values, scratch)) = self.slots {
+            admitted.claim_external(values, 0);
+            admitted.claim_external(scratch, 0);
+        }
+    }
+}
+
 impl Column {
     /// Parse this column into a [`Column`] of datetime values (epoch ns). `Str` cells are
     /// parsed via [`datetime::parse_ns`]; an already-`Datetime` column is shared
@@ -313,17 +338,49 @@ impl Column {
     ///   (never a silent `inf`);
     /// - `bool` / `str` / `datetime` targets accept only their own dtype.
     pub fn convert_lossless(&self, to: DType) -> Result<Column> {
-        if self.dtype() == to {
-            return Ok(self.clone());
-        }
-        if !(self.dtype().is_numeric() || matches!(self, Column { data: ColumnData::Bool(..) }))
-            || !to.is_numeric()
-        {
-            return Err(VolasError::DType(format!(
-                "cannot store {} values in a {to} column",
-                self.dtype()
-            )));
-        }
+        if self.dtype() == to { return Ok(self.clone()); }
+        let mut mat = crate::MaterializationPlan::new("lossless cast bytes", self.len());
+        let cast = self.plan_lossless_cast(to, &mut mat, crate::Lifetime::Persistent, 0)?;
+        let mut admitted = mat.admit(&mut crate::MemoryBudget::host_default())?;
+        let out = cast.execute(&mut admitted)?;
+        admitted.finish();
+        Ok(out)
+    }
+
+    /// Plan a lossless conversion, including its intermediate integer storage.
+    pub fn plan_lossless_cast<'a>(
+        &'a self, to: DType, mat: &mut crate::MaterializationPlan, lifetime: crate::Lifetime, scratch_stage: u8,
+    ) -> Result<LosslessCast<'a>> {
+        let n = self.len();
+        let slots = if self.dtype() == to {
+            None
+        } else {
+            if !(self.dtype().is_numeric() || self.dtype() == DType::Bool) || !to.is_numeric() {
+                return Err(VolasError::DType(format!("cannot store {} values in a {to} column", self.dtype())));
+            }
+            let validity = if matches!(to, DType::I32 | DType::I64) {
+                crate::ValiditySpec::Bitmap { rows: n }
+            } else {
+                crate::ValiditySpec::None
+            };
+            let values = mat.push(
+                crate::BufferKind::FixedColumn { dtype: to, rows: n, spare: 0, validity },
+                crate::SharingMode::Owned, lifetime,
+            );
+            let scratch = if to == DType::I32 {
+                mat.push(crate::BufferKind::RawWords { count: n, elem_bytes: 8 },
+                    crate::SharingMode::Owned, crate::Lifetime::Transient { stage: scratch_stage })
+            } else {
+                values
+            };
+            Some((values, scratch))
+        };
+        Ok(LosslessCast { source: self, to, slots })
+    }
+
+    fn convert_lossless_admitted(
+        &self, to: DType, admitted: &mut crate::AdmittedPlan, values: crate::PlanSlot, scratch: crate::PlanSlot,
+    ) -> Result<Column> {
         let n = self.len();
         let inexact = |x: &dyn std::fmt::Display| {
             VolasError::DType(format!("{x} is not exactly representable as {to}"))
@@ -339,25 +396,27 @@ impl Column {
             })
         };
         Ok(match to {
-            DType::F64 => Column::f64(match self {
-                // Float targets carry NaN in-band: no validity bitmap. Preserve
-                // the conversion's canonical missing NaN, including NaN payloads.
-                Column { data: ColumnData::F32(v) } => v.iter().map(|&x| if x.is_nan() { f64::NAN } else { x as f64 }).collect(),
-                _ => {
-                    let mut out = Vec::with_capacity(n);
-                    for i in 0..n {
-                        out.push(if self.is_valid(i) {
-                            let x = self.get_i64(i);
-                            i64_to_f64_exact(x).ok_or_else(|| inexact(&x))?
-                        } else {
-                            f64::NAN
-                        });
+            DType::F64 => {
+                let mut out = admitted.alloc_vec(values, n)?;
+                match self {
+                    // Float targets carry NaN in-band, including canonicalized NaN payloads.
+                    Column { data: ColumnData::F32(v) } =>
+                        out.extend(v.iter().map(|&x| if x.is_nan() { f64::NAN } else { x as f64 })),
+                    _ => {
+                        for i in 0..n {
+                            out.push(if self.is_valid(i) {
+                                let x = self.get_i64(i);
+                                i64_to_f64_exact(x).ok_or_else(|| inexact(&x))?
+                            } else {
+                                f64::NAN
+                            });
+                        }
                     }
-                    out
                 }
-            }),
+                Column::f64(out)
+            }
             DType::F32 => {
-                let mut out = Vec::with_capacity(n);
+                let mut out = admitted.alloc_vec(values, n)?;
                 match self {
                     Column { data: ColumnData::F64(v) } => {
                         for &x in v.iter() {
@@ -381,24 +440,29 @@ impl Column {
             }
             _ => {
                 // I64 / I32 (the remaining numeric targets)
-                let valid = Validity::from_valid_iter(n, (0..n).map(|i| self.is_valid(i)))?;
-                let ints = (0..n)
-                    .map(|i| match cell(i) {
+                let valid = admitted.alloc_validity_from_iter(values, n, (0..n).map(|i| self.is_valid(i)))?;
+                let mut ints = admitted.alloc_vec(scratch, n)?;
+                let mut narrow = if to == DType::I32 {
+                    admitted.alloc_vec(values, n)?
+                } else {
+                    Vec::new()
+                };
+                for i in 0..n {
+                    ints.push(match cell(i) {
                         None => Ok(0), // placeholder under the carried validity
                         Some(Ok(x)) => Ok(x),
                         Some(Err(x)) if x.fract() == 0.0 => {
                             i64::try_from_f64(x).ok_or_else(|| out_of_range(&x))
                         }
                         Some(Err(x)) => Err(inexact(&x)),
-                    })
-                    .collect::<Result<Vec<i64>>>()?;
+                    }?);
+                }
                 if to == DType::I64 {
                     Column::i64_masked(ints, valid)
                 } else {
-                    let narrow = ints
-                        .iter()
-                        .map(|&x| i32::try_from(x).map_err(|_| out_of_range(&x)))
-                        .collect::<Result<_>>()?;
+                    for x in ints {
+                        narrow.push(i32::try_from(x).map_err(|_| out_of_range(&x))?);
+                    }
                     Column::i32_masked(narrow, valid)
                 }
             }

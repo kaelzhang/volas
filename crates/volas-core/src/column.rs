@@ -167,6 +167,7 @@ mod view;
 pub use view::ColumnView;
 mod build;
 mod cast;
+pub use cast::LosslessCast;
 mod fold;
 pub use fold::CombineOp;
 mod ops;
@@ -957,4 +958,4 @@ mod write;
 pub use write::{FoldCell, Reduction, ReductionRows};
 
 mod groups;
-pub use groups::RowGroups;
+pub use groups::{FoldPlan, RowGroups};
