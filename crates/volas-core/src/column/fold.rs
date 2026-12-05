@@ -87,7 +87,7 @@ impl Column {
             return Err(VolasError::Value("aggregation row is outside the column".into()));
         }
         if matches!(self.data, ColumnData::Str(..)) {
-            return self.endpoint_columns(op, std::iter::once(kept), 0, 0, false);
+            return self.endpoint_columns(op, std::iter::once(kept), 0, 0, false, false);
         }
         let mut out = self.take(&[*first])?;
         out.reduce_into(0, op, self, kept.iter().copied())?;
@@ -126,6 +126,7 @@ impl Column {
         groups: impl ExactSizeIterator<Item = &'a [usize]> + Clone,
         spare_rows: usize,
         spare_bytes: usize,
+        first_append_headroom: bool,
     ) -> std::result::Result<Column, (usize, VolasError)> {
         if !op.supports(self.dtype()) {
             return Err((0, op.unsupported(self.dtype())));
@@ -136,7 +137,9 @@ impl Column {
             _ => false,
         };
         if op.is_endpoint() {
-            return self.endpoint_columns(op, groups, spare_rows, spare_bytes, finite).map_err(|e| (0, e));
+            return self
+                .endpoint_columns(op, groups, spare_rows, spare_bytes, finite, first_append_headroom)
+                .map_err(|e| (0, e));
         }
         Ok(match self {
             Column { data: ColumnData::F64(s) } => Column::f64(collect_with_spare(groups.map(|r| float_reduce(op, s, r[0], r[1..].iter().copied(), finite)), spare_rows).map_err(|e| (0, e))?),
@@ -158,7 +161,7 @@ impl Column {
     /// position pass to learn the exact UTF-8 byte capacity before gathering.
     fn endpoint_columns<'a>(
         &self, op: CombineOp, groups: impl ExactSizeIterator<Item = &'a [usize]>,
-        spare: usize, bytes: usize, finite: bool,
+        spare: usize, bytes: usize, finite: bool, first_append_headroom: bool,
     ) -> Result<Column> {
         Ok(match self {
             Column { data: ColumnData::F64(s) } => {
@@ -207,7 +210,7 @@ impl Column {
                         positions.push(None);
                     }
                 }
-                Column::str_gather_optional(b, &positions, valid, data_size, spare, bytes)?
+                Column::str_gather_optional(b, &positions, valid, data_size, spare, bytes, first_append_headroom)?
             }
         })
     }
@@ -832,7 +835,7 @@ pub(super) fn reserved_capacity<T>(len: usize, spare: usize) -> usize {
 fn reserve_with_spare<T>(len: usize, spare: usize, storage: &'static str) -> Result<Vec<T>> {
     let _ = len
         .checked_add(spare)
-        .ok_or_else(|| crate::capacity::reservation_error(len, storage))?;
+        .ok_or_else(|| crate::materialization::reservation_error(len, storage))?;
     crate::reserve_rows(reserved_capacity::<T>(len, spare), storage)
 }
 

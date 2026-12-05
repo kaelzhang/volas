@@ -459,7 +459,8 @@ impl TfState {
             }
             let bytes = match held.column(name) {
                 Ok(bars) if bars.dtype() == dtype => 0,
-                _ => volas_core::dtype_storage_bytes(dtype, n),
+                Ok(bars) => volas_core::plan_column_op(bars, volas_core::ColumnOp::Astype(dtype)).persistent_bytes(),
+                Err(_) => Column::na_buffer_kind(dtype, n).bytes(),
             };
             Ok(sum.saturating_add(bytes))
         })?;

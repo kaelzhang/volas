@@ -1,0 +1,269 @@
+//! Sealed allocation token returned by [`MaterializationPlan::admit`].
+
+use crate::error::Result;
+use crate::strbuf::StrBufferBuilder;
+use crate::validity::Validity;
+
+use super::plan::PlanSlot;
+use super::reservation_error;
+
+#[cfg(debug_assertions)]
+#[derive(Debug)]
+pub(super) struct DebugSlotAudit {
+    pub(super) admitted_bytes: u128,
+    pub(super) used_bytes: u128,
+    pub(super) consumed: bool,
+    pub(super) zero_copy: bool,
+}
+
+/// Inline small-vector for debug slot auditing (`<= N` slots stay on the stack).
+#[cfg(debug_assertions)]
+pub(super) enum SmallSlots<const N: usize> {
+    Inline {
+        buf: [Option<DebugSlotAudit>; N],
+        len: usize,
+    },
+    Heap(Vec<DebugSlotAudit>),
+}
+
+#[cfg(debug_assertions)]
+impl<const N: usize> SmallSlots<N> {
+    #[inline]
+    pub(super) fn new() -> Self {
+        Self::Inline {
+            buf: [const { None }; N],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, item: DebugSlotAudit) -> bool {
+        match self {
+            Self::Inline { buf, len } if *len < N => {
+                buf[*len] = Some(item);
+                *len += 1;
+                true
+            }
+            Self::Inline { buf, len } => {
+                let mut vec = Vec::new();
+                if vec.try_reserve(*len + 1).is_err() {
+                    return false;
+                }
+                for slot in &mut buf[..*len] {
+                    vec.push(slot.take().expect("initialized inline slot"));
+                }
+                vec.push(item);
+                *self = Self::Heap(vec);
+                true
+            }
+            Self::Heap(vec) => {
+                if vec.try_reserve(1).is_err() {
+                    return false;
+                }
+                vec.push(item);
+                true
+            }
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len,
+            Self::Heap(vec) => vec.len(),
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, idx: usize) -> Option<&mut DebugSlotAudit> {
+        match self {
+            Self::Inline { buf, len } => {
+                if idx < *len {
+                    buf[idx].as_mut()
+                } else {
+                    None
+                }
+            }
+            Self::Heap(vec) => vec.get_mut(idx),
+        }
+    }
+
+    fn verify_all_consumed(&self, role: &'static str) {
+        let check = |idx: usize, entry: &DebugSlotAudit| {
+            assert!(
+                entry.consumed || entry.zero_copy || entry.admitted_bytes == 0,
+                "AdmittedPlan({role}): slot {idx} admitted {} bytes but was never consumed",
+                entry.admitted_bytes,
+            );
+        };
+        match self {
+            Self::Inline { buf, len } => {
+                for (idx, slot) in buf[..*len].iter().enumerate() {
+                    if let Some(entry) = slot {
+                        check(idx, entry);
+                    }
+                }
+            }
+            Self::Heap(vec) => {
+                for (idx, entry) in vec.iter().enumerate() {
+                    check(idx, entry);
+                }
+            }
+        }
+    }
+}
+
+/// Admitted allocation token constructed exclusively by [`MaterializationPlan::admit`].
+/// Every allocation redeemed through it is fallible; debug builds additionally
+/// assert that each slot's cumulative allocated bytes never exceed its admitted
+/// bytes and that every non-zero-cost slot is consumed before [`Self::finish`].
+pub struct AdmittedPlan {
+    role: &'static str,
+    #[cfg(debug_assertions)]
+    slots: SmallSlots<8>,
+}
+
+impl AdmittedPlan {
+    #[inline]
+    pub(super) fn new(
+        role: &'static str,
+        #[cfg(debug_assertions)] slots: SmallSlots<8>,
+    ) -> Self {
+        Self {
+            role,
+            #[cfg(debug_assertions)]
+            slots,
+        }
+    }
+
+    #[inline]
+    fn charge_slot(&mut self, slot: PlanSlot, actual_bytes: u128) {
+        #[cfg(debug_assertions)]
+        {
+            let idx = slot.0 as usize;
+            let len = self.slots.len();
+            let entry = self.slots.get_mut(idx).unwrap_or_else(|| {
+                panic!("AdmittedPlan({}): invalid PlanSlot({idx}) (len={len})", self.role)
+            });
+            assert!(
+                !entry.zero_copy || actual_bytes == 0,
+                "AdmittedPlan({}): slot {idx} was planned as ZeroCopy but attempted to allocate {actual_bytes} bytes",
+                self.role,
+            );
+            entry.used_bytes = entry.used_bytes.saturating_add(actual_bytes);
+            entry.consumed = true;
+            assert!(
+                entry.used_bytes <= entry.admitted_bytes,
+                "AdmittedPlan({}): slot {idx} overran budget: used {} bytes > admitted {} bytes",
+                self.role,
+                entry.used_bytes,
+                entry.admitted_bytes,
+            );
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            let _ = (slot, actual_bytes);
+        }
+    }
+
+    /// Redeem a fixed-width `Vec<T>` with exact capacity `capacity`.
+    #[inline]
+    pub fn alloc_vec<T>(&mut self, slot: PlanSlot, capacity: usize) -> Result<Vec<T>> {
+        let bytes = (capacity as u128).saturating_mul(std::mem::size_of::<T>() as u128);
+        self.charge_slot(slot, bytes);
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(capacity)
+            .map_err(|_| reservation_error(capacity, self.role))?;
+        Ok(values)
+    }
+
+    /// Redeem a `Vec<T>` filled with `count` copies of `value`.
+    #[inline]
+    pub fn alloc_repeat<T: Copy>(&mut self, slot: PlanSlot, value: T, count: usize) -> Result<Vec<T>> {
+        let mut values = self.alloc_vec(slot, count)?;
+        values.resize(count, value);
+        Ok(values)
+    }
+
+    /// Redeem a single-allocation [`StrBufferBuilder`] holding `rows + spare_rows`
+    /// cells and `payload_bytes + spare_bytes` UTF-8 bytes.
+    pub fn alloc_str_builder(
+        &mut self,
+        slot: PlanSlot,
+        rows: usize,
+        spare_rows: usize,
+        payload_bytes: usize,
+        spare_bytes: usize,
+    ) -> Result<StrBufferBuilder> {
+        let total_rows = rows
+            .checked_add(spare_rows)
+            .ok_or_else(|| reservation_error(rows, self.role))?;
+        let offset_entries = total_rows
+            .checked_add(1)
+            .ok_or_else(|| reservation_error(rows, self.role))?;
+        let total_payload = payload_bytes
+            .checked_add(spare_bytes)
+            .ok_or_else(|| reservation_error(rows, self.role))?;
+        let bytes = (offset_entries as u128)
+            .saturating_mul(std::mem::size_of::<i64>() as u128)
+            .saturating_add(total_payload as u128);
+        self.charge_slot(slot, bytes);
+        StrBufferBuilder::try_with_capacities_admitted(total_rows, total_payload)
+    }
+
+    /// Redeem an all-missing [`Validity`] bitmap for `len` cells.
+    pub fn alloc_validity_all_missing(&mut self, slot: PlanSlot, len: usize) -> Result<Validity> {
+        let words = if len == 0 { 0 } else { len.div_ceil(64) };
+        let storage = self.alloc_repeat::<u64>(slot, 0, words)?;
+        Ok(Validity::from_all_missing_words(storage, len))
+    }
+
+    /// Redeem a [`Validity`] bitmap built from `iter` (`true` = present) for `len` cells.
+    pub fn alloc_validity_from_iter(
+        &mut self,
+        slot: PlanSlot,
+        len: usize,
+        iter: impl IntoIterator<Item = bool>,
+    ) -> Result<Validity> {
+        let words = if len == 0 { 0 } else { len.div_ceil(64) };
+        let storage = self.alloc_repeat::<u64>(slot, 0, words)?;
+        Ok(Validity::from_valid_words_iter(storage, len, iter))
+    }
+
+    /// Fallibly reserve `additional` elements on an existing `Vec<T>` under `slot`.
+    pub fn reserve_existing<T>(
+        &mut self,
+        slot: PlanSlot,
+        vec: &mut Vec<T>,
+        additional: usize,
+    ) -> Result<()> {
+        let needed = vec
+            .len()
+            .checked_add(additional)
+            .ok_or_else(|| reservation_error(additional, self.role))?;
+        let charged = if needed > vec.capacity() {
+            (needed as u128).saturating_mul(std::mem::size_of::<T>() as u128)
+        } else {
+            0
+        };
+        self.charge_slot(slot, charged);
+        vec.try_reserve_exact(additional)
+            .map_err(|_| reservation_error(additional, self.role))
+    }
+
+    /// Account for an externally-allocated buffer (e.g., `Buffer::try_reserve_from`,
+    /// Arrow bitmaps, Python lists/arrays, formatted strings) against `slot`.
+    #[inline]
+    pub fn claim_external(&mut self, slot: PlanSlot, actual_bytes: u128) {
+        self.charge_slot(slot, actual_bytes);
+    }
+
+    /// Complete execution of the plan. Debug builds assert that every non-zero-cost
+    /// planned slot was consumed.
+    #[inline]
+    pub fn finish(self) {
+        #[cfg(debug_assertions)]
+        self.slots.verify_all_consumed(self.role);
+    }
+}

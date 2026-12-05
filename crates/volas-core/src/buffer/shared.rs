@@ -185,7 +185,7 @@ impl<T: Element> Buffer<T> {
     /// Whether this view sits at the end of its allocation with room for
     /// `additional` rows, so they would be appended in place.
     #[inline]
-    pub(super) fn has_tail(&self, additional: usize) -> bool {
+    pub(crate) fn has_tail(&self, additional: usize) -> bool {
         match &self.owner {
             Owner::Shared(alloc) => {
                 alloc.cap - self.len >= additional && alloc.tail.load(Ordering::Relaxed) == self.len
@@ -252,42 +252,6 @@ impl<T: Element> Buffer<T> {
         self.owner = Owner::Shared(Arc::new(alloc));
         if self.nan_state() == IMMUTABLE_UNKNOWN { self.set_nan_state(UNKNOWN); }
         if self.input.get() == IMMUTABLE_UNKNOWN { self.input.set(UNKNOWN); }
-    }
-
-    /// Capacity of this view's allocation when it is the sole owner (`None` if
-    /// shared with another view/export or backed by foreign storage).
-    #[inline]
-    pub(super) fn sole_capacity(&self) -> Option<usize> {
-        match &self.owner {
-            Owner::Shared(alloc) if Arc::strong_count(alloc) == 1 => Some(alloc.cap),
-            _ => None,
-        }
-    }
-
-    /// Give this view room for `additional` more rows at the end of an allocation
-    /// no other view can append to or read: in place when it is the only owner, else
-    /// in a copy with the spare a grown `Vec` would keep. Values and facts are unchanged.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn reserve_slow(&mut self, additional: usize) -> crate::Result<()> {
-        let len = self.len;
-        let needed = len.checked_add(additional).ok_or_else(crate::column::capacity::capacity_error)?;
-        if let Some(reserved) = self.with_sole_vec(|values| {
-            let cap = values.capacity();
-            if cap < needed {
-                crate::admit_storage::<T>(crate::capacity::growth_capacity(cap, needed), "column growth")?;
-            }
-            values.try_reserve(additional).map_err(crate::column::capacity::allocation_error)
-        }) {
-            return reserved;
-        }
-        let target = crate::capacity::growth_capacity(len, needed);
-        crate::admit_storage::<T>(target, "column growth")?;
-        let mut values = Vec::new();
-        values.try_reserve(target).map_err(crate::column::capacity::allocation_error)?;
-        values.extend_from_slice(self.as_slice());
-        self.replace_storage(values);
-        Ok(())
     }
 
     /// The write position for `k` more rows, won for this view alone.

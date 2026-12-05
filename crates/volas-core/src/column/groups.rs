@@ -48,15 +48,19 @@ impl<'a> RowGroups<'a> {
 
     /// Reduce into a fresh, correctly sized column.
     pub fn reduce(&self, source: &Column, op: CombineOp) -> GroupResult<Column> {
-        self.reduce_with_spare(source, op, 0, 0)
+        self.reduce_inner(source, op, 0, 0, true)
     }
 
     /// Reduce with capacity for subsequent rows and UTF-8 payload bytes.
     pub fn reduce_with_spare(&self, source: &Column, op: CombineOp, spare_rows: usize, spare_bytes: usize) -> GroupResult<Column> {
+        self.reduce_inner(source, op, spare_rows, spare_bytes, false)
+    }
+
+    fn reduce_inner(&self, source: &Column, op: CombineOp, spare_rows: usize, spare_bytes: usize, first_append_headroom: bool) -> GroupResult<Column> {
         if source.len() != self.source_len { return Err(group_error(0)); }
         match self.rows {
-            Groups::Nested(rows) => source.reduce_groups_with_spare(op, rows.iter().map(Vec::as_slice), spare_rows, spare_bytes),
-            Groups::Flat(rows, offsets) => source.reduce_groups_with_spare(op, offsets.windows(2).map(|w| &rows[w[0]..w[1]]), spare_rows, spare_bytes),
+            Groups::Nested(rows) => source.reduce_groups_with_spare(op, rows.iter().map(Vec::as_slice), spare_rows, spare_bytes, first_append_headroom),
+            Groups::Flat(rows, offsets) => source.reduce_groups_with_spare(op, offsets.windows(2).map(|w| &rows[w[0]..w[1]]), spare_rows, spare_bytes, first_append_headroom),
         }
     }
 
@@ -102,7 +106,7 @@ impl Column {
                         has_nulls = true;
                     }
                 }
-                super::order::str_gather_reserved_bytes(count, data_size, spare_rows, spare_bytes, has_nulls)
+                super::gather::str_gather_reserved_bytes(count, data_size, spare_rows, spare_bytes, has_nulls)
             }
             _ => self.fixed_reduce_bytes(count, spare_rows),
         }
@@ -119,7 +123,7 @@ impl Column {
                 } else {
                     0
                 };
-                super::order::str_gather_reserved_bytes(1, data_size, 0, 0, !present)
+                super::gather::str_gather_reserved_bytes(1, data_size, 0, 0, !present)
             }
             _ => self.fixed_reduce_bytes(1, 0),
         }
@@ -131,7 +135,17 @@ impl Column {
             _ => super::fold::reserved_capacity::<u64>(count, spare),
         };
         let nullable = matches!(self.dtype(), DType::I64 | DType::I32 | DType::Bool);
-        let valid = if nullable && self.has_missing() { count.div_ceil(8) as u128 } else { 0 };
-        crate::dtype_storage_bytes(self.dtype(), reserved).saturating_add(valid)
+        let validity = if nullable && self.has_missing() {
+            crate::ValiditySpec::Bitmap { rows: count }
+        } else {
+            crate::ValiditySpec::None
+        };
+        crate::BufferKind::FixedColumn {
+            dtype: self.dtype(),
+            rows: reserved,
+            spare: 0,
+            validity,
+        }
+        .bytes()
     }
 }

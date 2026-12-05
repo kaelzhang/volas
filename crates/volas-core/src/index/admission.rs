@@ -54,6 +54,58 @@ impl ValidatedSlice<'_> {
     }
 
     pub(super) fn to_index(&self, name: Option<String>) -> Result<Index> {
+        let mut budget = crate::MemoryBudget::host_default();
+        let (plan, slot) = crate::MaterializationPlan::single(
+            self.role(),
+            self.len(),
+            self.buffer_kind(),
+        );
+        let mut admitted = plan.admit(&mut budget)?;
+        let out = self.to_index_admitted(name, &mut admitted, slot)?;
+        admitted.finish();
+        Ok(out)
+    }
+
+    pub(super) fn role(&self) -> &'static str {
+        match &self.labels {
+            Labels::Datetime(_, _) => "datetime index labels",
+            Labels::Str(_) => "string index labels",
+            Labels::Range { .. } | Labels::Int64(_) => "integer index labels",
+        }
+    }
+
+    pub(super) fn buffer_kind(&self) -> crate::BufferKind {
+        match &self.labels {
+            Labels::Range { .. } => crate::BufferKind::IndexStorage {
+                rows: 0,
+                spare_rows: 0,
+                elem_bytes: 0,
+                str_payload: 0,
+                str_spare: 0,
+            },
+            Labels::Int64(v) | Labels::Datetime(v, _) => crate::BufferKind::IndexStorage {
+                rows: v.len(),
+                spare_rows: 0,
+                elem_bytes: std::mem::size_of::<i64>(),
+                str_payload: 0,
+                str_spare: 0,
+            },
+            Labels::Str(v) => crate::BufferKind::IndexStorage {
+                rows: v.len().saturating_add(1),
+                spare_rows: 0,
+                elem_bytes: std::mem::size_of::<i64>(),
+                str_payload: v.byte_len() as u128,
+                str_spare: 0,
+            },
+        }
+    }
+
+    pub(super) fn to_index_admitted(
+        &self,
+        name: Option<String>,
+        admitted: &mut crate::AdmittedPlan,
+        slot: crate::PlanSlot,
+    ) -> Result<Index> {
         let kind = match &self.labels {
             Labels::Range { labels, positional: true, .. } => {
                 let (start, _, len) = labels.parts();
@@ -61,16 +113,22 @@ impl ValidatedSlice<'_> {
             }
             Labels::Range { labels, positional: false, .. } => IndexKind::IntRange(*labels),
             Labels::Int64(v) => {
-                let mut out = crate::reserve_rows(v.len(), "integer index labels")?;
+                let mut out = admitted.alloc_vec::<i64>(slot, v.len())?;
                 out.extend_from_slice(v);
                 IndexKind::Int64(out.into())
             }
             Labels::Datetime(v, tz) => {
-                let mut out = crate::reserve_rows(v.len(), "datetime index labels")?;
+                let mut out = admitted.alloc_vec::<i64>(slot, v.len())?;
                 out.extend_from_slice(v);
                 IndexKind::Datetime(out.into(), (*tz).clone())
             }
-            Labels::Str(v) => IndexKind::Str(StrBuffer::try_from_slices(v.iter())?),
+            Labels::Str(v) => {
+                let mut builder = admitted.alloc_str_builder(slot, v.len(), 0, v.byte_len(), 0)?;
+                for cell in v.iter() {
+                    builder.push(cell);
+                }
+                IndexKind::Str(builder.finish())
+            }
         };
         Ok(Index::from_validated(name, ValidatedLabels { kind, order: self.order }))
     }
@@ -175,6 +233,48 @@ impl Index {
         let IndexKind::Range { len, .. } = &mut self.kind else { unreachable!("range admission binds the target kind") }; // LCOV_EXCL_LINE
         *len = step.len;
         self.order = LabelOrder::ascending(step.len);
+    }
+
+    /// Exact [`crate::BufferKind`] for slicing `[start, end)` of this index.
+    #[inline]
+    pub(crate) fn slice_buffer_kind(&self, start: usize, end: usize) -> crate::BufferKind {
+        let start = start.min(self.len());
+        let end = end.max(start).min(self.len());
+        match &self.kind {
+            IndexKind::Range { .. } | IndexKind::IntRange(_) => crate::BufferKind::IndexStorage {
+                rows: 0,
+                spare_rows: 0,
+                elem_bytes: 0,
+                str_payload: 0,
+                str_spare: 0,
+            },
+            IndexKind::Int64(_) | IndexKind::Datetime(_, _) => crate::BufferKind::IndexStorage {
+                rows: end - start,
+                spare_rows: 0,
+                elem_bytes: std::mem::size_of::<i64>(),
+                str_payload: 0,
+                str_spare: 0,
+            },
+            IndexKind::Str(v) => crate::BufferKind::IndexStorage {
+                rows: (end - start).saturating_add(1),
+                spare_rows: 0,
+                elem_bytes: std::mem::size_of::<i64>(),
+                str_payload: v.slice_payload_bytes(start, end),
+                str_spare: 0,
+            },
+        }
+    }
+
+    /// Fallible `[start, end)` slice redeemed from `admitted` under `slot`.
+    pub(crate) fn try_slice_admitted(
+        &self,
+        start: usize,
+        end: usize,
+        admitted: &mut crate::AdmittedPlan,
+        slot: crate::PlanSlot,
+    ) -> Result<Index> {
+        self.validated_slice(start, end)
+            .to_index_admitted(self.name.clone(), admitted, slot)
     }
 
     /// Fallible `[start, end)` slice, preserving name and timezone.
@@ -408,7 +508,7 @@ impl Index {
         let added = plan.appended();
         if self.materializes_range(plan) {
             let held = self.len();
-            crate::capacity::growth_capacity(held, held + added)
+            crate::materialization::growth_capacity(held, held + added)
         } else {
             self.len().saturating_add(added)
         }
@@ -428,7 +528,7 @@ impl Index {
             }
             (IndexKind::Range { .. } | IndexKind::IntRange(_), _) => {
                 let held = self.len();
-                let cap = crate::capacity::growth_capacity(held, held + added);
+                let cap = crate::materialization::growth_capacity(held, held + added);
                 Ok((cap as u128).saturating_mul(std::mem::size_of::<i64>() as u128))
             }
             _ => unreachable!("kind admitted"), // LCOV_EXCL_LINE
@@ -439,37 +539,59 @@ impl Index {
     /// will grow, without mutating labels, kind or order.
     pub(crate) fn prepare_append(&mut self, plan: &AppendPlan<'_>) -> Result<PreparedIndex> {
         let bytes = self.growth_bytes(plan)?;
-        if bytes > 0 {
-            crate::admit_bytes(self.growth_count(plan), bytes, self.growth_role())?;
-        }
+        let mut budget = crate::MemoryBudget::host_default();
+        let (mat, slot) = crate::MaterializationPlan::single(
+            self.growth_role(),
+            self.growth_count(plan),
+            crate::BufferKind::Overhead { bytes },
+        );
+        let mut admitted = mat.admit(&mut budget)?;
+        let out = self.prepare_append_admitted(plan, &mut admitted, slot)?;
+        admitted.finish();
+        Ok(out)
+    }
+
+    /// Fallibly reserve index label buffers against an already-admitted [`crate::AdmittedPlan`].
+    pub(crate) fn prepare_append_admitted(
+        &mut self,
+        plan: &AppendPlan<'_>,
+        admitted: &mut crate::AdmittedPlan,
+        slot: crate::PlanSlot,
+    ) -> Result<PreparedIndex> {
         let added = plan.appended();
         match (&mut self.kind, &plan.labels.labels) {
             (IndexKind::Range { .. }, Labels::Range { unlabelled: true, .. }) => Ok(PreparedIndex::InPlace),
             (IndexKind::Datetime(a, _), Labels::Datetime(_, _)) => {
                 if added > 0 {
-                    a.try_reserve(added)
-                        .map_err(|_| crate::capacity::reservation_error(added, "datetime index labels"))?;
+                    a.try_reserve_from_admitted(a.len(), added, admitted, slot)
+                        .map_err(|_| crate::materialization::reservation_error(added, "datetime index labels"))?;
                 }
                 Ok(PreparedIndex::InPlace)
             }
             (IndexKind::Int64(a), Labels::Int64(_))
             | (IndexKind::Int64(a), Labels::Range { .. }) => {
                 if added > 0 {
-                    a.try_reserve(added)
-                        .map_err(|_| crate::capacity::reservation_error(added, "integer index labels"))?;
+                    a.try_reserve_from_admitted(a.len(), added, admitted, slot)
+                        .map_err(|_| crate::materialization::reservation_error(added, "integer index labels"))?;
                 }
                 Ok(PreparedIndex::InPlace)
             }
             (IndexKind::Str(a), Labels::Str(b)) => {
                 if added > 0 {
-                    a.prepare_growth(added, b.byte_len(), false)
-                        .map_err(|_| crate::capacity::reservation_error(added, "string index labels"))?;
+                    a.prepare_growth_admitted(added, b.byte_len(), false, admitted, slot)
+                        .map_err(|_| crate::materialization::reservation_error(added, "string index labels"))?;
                 }
                 Ok(PreparedIndex::InPlace)
             }
             (IndexKind::Range { .. } | IndexKind::IntRange(_), _) => {
                 let held = self.range_labels().unwrap();
-                Ok(PreparedIndex::Materialized(materialize_range(held, added)?))
+                let len = held.len();
+                let cap = crate::materialization::growth_capacity(len, len + added);
+                let mut values = admitted
+                    .alloc_vec::<i64>(slot, cap)
+                    .map_err(|_| crate::materialization::reservation_error(cap, "integer index labels"))?;
+                values.extend(held.iter());
+                Ok(PreparedIndex::Materialized(values))
             }
             _ => unreachable!("kind admitted"), // LCOV_EXCL_LINE
         }
@@ -535,7 +657,9 @@ impl Index {
         }
     }
 
-    pub(super) fn take_validated(&self, idx: &[usize]) -> Result<Index> {
+    /// Validate `idx` for [`Index::take`] and return the exact [`crate::BufferKind`]
+    /// required to materialize the gathered index labels.
+    pub(crate) fn validate_take(&self, idx: &[usize]) -> Result<crate::BufferKind> {
         if idx.iter().any(|&i| i >= self.len()) {
             return Err(VolasError::Shape("index selection position out of bounds".into()));
         }
@@ -562,33 +686,86 @@ impl Index {
                 }
             }
         }
+        Ok(match &self.kind {
+            IndexKind::Range { .. } | IndexKind::IntRange(_) | IndexKind::Int64(_) | IndexKind::Datetime(_, _) => {
+                crate::BufferKind::IndexStorage {
+                    rows: idx.len(),
+                    spare_rows: 0,
+                    elem_bytes: std::mem::size_of::<i64>(),
+                    str_payload: 0,
+                    str_spare: 0,
+                }
+            }
+            IndexKind::Str(v) => {
+                let payload: u128 = idx.iter().map(|&i| v.get(i).len() as u128).sum();
+                crate::BufferKind::IndexStorage {
+                    rows: idx.len().saturating_add(1),
+                    spare_rows: 0,
+                    elem_bytes: std::mem::size_of::<i64>(),
+                    str_payload: payload,
+                    str_spare: 0,
+                }
+            }
+        })
+    }
+
+    /// Materialize an already-validated [`Self::validate_take`] selection from `admitted`.
+    pub(crate) fn take_admitted(
+        &self,
+        idx: &[usize],
+        admitted: &mut crate::AdmittedPlan,
+        slot: crate::PlanSlot,
+    ) -> Result<Index> {
         let (kind, order) = match &self.kind {
             IndexKind::Range { .. } | IndexKind::IntRange(_) => {
                 let range = self.range_labels().unwrap();
-                let mut labels = crate::reserve_rows(idx.len(), "integer index labels")?;
+                let mut labels = admitted
+                    .alloc_vec::<i64>(slot, idx.len())
+                    .map_err(|_| crate::materialization::reservation_error(idx.len(), "integer index labels"))?;
                 range.extend_at(&mut labels, idx.iter().copied());
                 let order = LabelOrder::of(labels.as_slice());
                 (IndexKind::Int64(labels.into()), order)
             }
             IndexKind::Int64(v) => {
-                let mut labels = crate::reserve_rows(idx.len(), "integer index labels")?;
+                let mut labels = admitted
+                    .alloc_vec::<i64>(slot, idx.len())
+                    .map_err(|_| crate::materialization::reservation_error(idx.len(), "integer index labels"))?;
                 labels.extend(idx.iter().map(|&i| v[i]));
                 let order = LabelOrder::of(labels.as_slice());
                 (IndexKind::Int64(labels.into()), order)
             }
             IndexKind::Datetime(v, tz) => {
-                let mut labels = crate::reserve_rows(idx.len(), "datetime index labels")?;
+                let mut labels = admitted
+                    .alloc_vec::<i64>(slot, idx.len())
+                    .map_err(|_| crate::materialization::reservation_error(idx.len(), "datetime index labels"))?;
                 labels.extend(idx.iter().map(|&i| v[i]));
                 let order = LabelOrder::ascending(labels.len());
                 (IndexKind::Datetime(labels.into(), tz.clone()), order)
             }
             IndexKind::Str(v) => {
-                let taken = StrBuffer::try_from_slices(idx.iter().map(|&i| v.get(i)))?;
+                let payload: u128 = idx.iter().map(|&i| v.get(i).len() as u128).sum();
+                let payload = usize::try_from(payload)
+                    .map_err(|_| crate::materialization::reservation_error(idx.len(), "string index labels"))?;
+                let mut builder = admitted.alloc_str_builder(slot, idx.len(), 0, payload, 0)?;
+                for &i in idx {
+                    builder.push(v.get(i));
+                }
+                let taken = builder.finish();
                 let order = LabelOrder::of(&taken.cells());
                 (IndexKind::Str(taken), order)
             }
         };
         Ok(Index::from_validated(self.name.clone(), ValidatedLabels { kind, order }))
+    }
+
+    pub(super) fn take_validated(&self, idx: &[usize]) -> Result<Index> {
+        let kind = self.validate_take(idx)?;
+        let mut budget = crate::MemoryBudget::host_default();
+        let (plan, slot) = crate::MaterializationPlan::single(self.growth_role(), idx.len(), kind);
+        let mut admitted = plan.admit(&mut budget)?;
+        let out = self.take_admitted(idx, &mut admitted, slot)?;
+        admitted.finish();
+        Ok(out)
     }
 }
 
@@ -605,10 +782,10 @@ fn has_duplicate_positions(idx: &[usize], domain: usize) -> Result<bool> {
     let total = idx.len();
     crate::admit_hashset::<usize>(total, "index selection positions")?;
     let mut seen = crate::SeededHashSet::default();
-    crate::capacity::grow_hashset(&mut seen, total, "index selection positions")?;
+    crate::materialization::grow_hashset(&mut seen, total, "index selection positions")?;
     for &i in idx {
         if seen.len() == seen.capacity() {
-            crate::capacity::grow_hashset(&mut seen, total, "index selection positions")?;
+            crate::materialization::grow_hashset(&mut seen, total, "index selection positions")?;
         }
         if !seen.insert(i) {
             return Ok(true);

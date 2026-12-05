@@ -19,11 +19,40 @@ impl PySeries {
     /// A missing cell is False (NA is not "in" anything).
     pub(crate) fn isin(&self, values: &Bound<'_, PyAny>) -> PyResult<PySeries> {
         let probe = pyany_to_column(values)?;
-        let keys: volas_core::SeededHashSet<CellKey<'_>> =
-            (0..probe.len()).filter_map(|i| cell_key(&probe, i)).collect();
-        let out: Vec<bool> = (0..self.inner.len())
-            .map(|i| cell_key(self.inner.data(), i).is_some_and(|k| keys.contains(&k)))
-            .collect();
+        let m = probe.len();
+        let mut keys: volas_core::SeededHashSet<CellKey<'_>> = Default::default();
+        let mut budget = volas_core::MemoryBudget::host_default();
+        for i in 0..m {
+            let Some(key) = cell_key(&probe, i) else { continue };
+            if !keys.contains(&key) {
+                if keys.len() == keys.capacity() {
+                    volas_core::grow_hashset_in_budget(&budget, &mut keys, m, "membership set")
+                        .map_err(pyerr)?;
+                }
+                keys.insert(key);
+            }
+        }
+        let n = self.inner.len();
+        let table_bytes = volas_core::hashset_table_bytes::<CellKey<'_>>(keys.capacity());
+        let mut mat = volas_core::MaterializationPlan::new("membership flags", n);
+        let table_slot = mat.push(
+            volas_core::BufferKind::Overhead { bytes: table_bytes },
+            volas_core::SharingMode::Owned,
+            volas_core::Lifetime::Transient { stage: 0 },
+        );
+        let out_slot = mat.push(
+            volas_core::BufferKind::RawWords {
+                count: n,
+                elem_bytes: std::mem::size_of::<bool>(),
+            },
+            volas_core::SharingMode::Owned,
+            volas_core::Lifetime::Persistent,
+        );
+        let mut admitted = mat.admit(&mut budget).map_err(pyerr)?;
+        admitted.claim_external(table_slot, table_bytes);
+        let mut out = admitted.alloc_vec::<bool>(out_slot, n).map_err(pyerr)?;
+        out.extend((0..n).map(|i| cell_key(self.inner.data(), i).is_some_and(|k| keys.contains(&k))));
+        admitted.finish();
         bool_series(&self.inner, out)
     }
 

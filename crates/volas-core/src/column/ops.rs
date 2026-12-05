@@ -305,41 +305,24 @@ impl Column {
     /// else of their supertype. Each conversion must be lossless, including
     /// integers converted to float. No parts make an empty float64 column.
     pub fn concat(parts: &[&Column]) -> Result<Column> {
-        let target = match parts.split_first() {
-            None => DType::F64,
-            Some((first, rest)) if rest.iter().all(|p| p.dtype() == first.dtype()) => first.dtype(),
-            Some(_) => parts.iter().map(|p| p.dtype()).reduce(binary_supertype).unwrap_or(DType::F64),
-        };
         let total_rows = parts
             .iter()
             .try_fold(0usize, |acc, part| acc.checked_add(part.len()))
-            .ok_or_else(|| crate::capacity::reservation_error(parts.len(), "concatenated column bytes"))?;
-        let total_bytes = if target == DType::Utf8 {
-            let offsets = (total_rows as u128).saturating_add(1).saturating_mul(8);
-            let data = parts.iter().fold(0u128, |sum, p| match &p.data {
-                ColumnData::Str(b, _) => sum.saturating_add(b.buffers().1.len() as u128),
-                _ => unreachable!("target Utf8 implies every part is Str"), // LCOV_EXCL_LINE
-            });
-            let valid = if parts.iter().any(|p| p.has_missing()) { total_rows.div_ceil(8) as u128 } else { 0 };
-            offsets.saturating_add(data).saturating_add(valid)
-        } else {
-            let nullable = matches!(target, DType::I64 | DType::I32 | DType::Bool);
-            let valid = if nullable && parts.iter().any(|p| p.has_missing()) {
-                total_rows.div_ceil(8) as u128
-            } else {
-                0
-            };
-            crate::dtype_storage_bytes(target, total_rows).saturating_add(valid)
-        };
-        crate::admit_bytes(total_rows, total_bytes, "concatenated column bytes")?;
-        let mut out = Column::na_of(target, 0)?;
-        for part in parts {
-            if part.dtype() == target {
-                out.append(part)?;
-            } else {
-                out.append(&part.convert_lossless(target)?)?;
-            }
-        }
+            .ok_or_else(|| crate::materialization::reservation_error(parts.len(), "concatenated column bytes"))?;
+        let segments: Vec<super::join::ColumnSegment<'_>> = parts
+            .iter()
+            .map(|part| super::join::ColumnSegment::Slice(part, 0..part.len()))
+            .collect();
+        let join_plan = Column::plan_join_segments(&segments, DType::F64)?;
+        let mut budget = crate::MemoryBudget::host_default();
+        let (plan, slot) = crate::MaterializationPlan::single(
+            "concatenated column bytes",
+            total_rows,
+            join_plan.buffer_kind(),
+        );
+        let mut admitted = plan.admit(&mut budget)?;
+        let out = Column::join_segments_admitted(&segments, join_plan, &mut admitted, slot)?;
+        admitted.finish();
         Ok(out)
     }
 

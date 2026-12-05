@@ -52,12 +52,16 @@ impl StrBuffer {
     }
 
     /// `count` empty string cells with zero payload bytes (used for all-NA columns),
-    /// admitted against host physical memory before reserving.
-    pub(crate) fn empty_cells(count: usize) -> Result<Self> {
+    /// redeemed from an [`crate::AdmittedPlan`] slot.
+    pub(crate) fn empty_cells_admitted(
+        count: usize,
+        admitted: &mut crate::AdmittedPlan,
+        slot: crate::PlanSlot,
+    ) -> Result<Self> {
         let offsets_len = count
             .checked_add(1)
-            .ok_or_else(|| crate::capacity::reservation_error(count, "string offsets"))?;
-        let offsets = crate::repeat_rows(0i64, offsets_len, "string offsets")?;
+            .ok_or_else(|| crate::materialization::reservation_error(count, "string offsets"))?;
+        let offsets = admitted.alloc_repeat(slot, 0i64, offsets_len)?;
         Ok(StrBuffer {
             offsets: Buffer::from_vec(offsets),
             data: Buffer::from_vec(Vec::new()),
@@ -242,16 +246,50 @@ impl StrBuffer {
         (self.offsets.as_ptr() as usize, self.data.as_ptr() as usize, self.len())
     }
 
+    /// Exact UTF-8 payload byte count across `[start, end)`.
+    #[inline]
+    pub(crate) fn slice_payload_bytes(&self, start: usize, end: usize) -> u128 {
+        let off = self.offsets.as_slice();
+        (off[end] - off[start]) as u128
+    }
+
     /// A contiguous sub-range `[start, end)` as a fresh `StrBuffer`, admitting
     /// total offset + UTF-8 bytes against host memory before reserving.
     pub fn slice(&self, start: usize, end: usize) -> Result<StrBuffer> {
+        let count = end - start;
+        let payload_bytes = self.slice_payload_bytes(start, end);
+        let mut budget = crate::MemoryBudget::host_default();
+        let (plan, slot) = crate::MaterializationPlan::single(
+            "string bytes",
+            count,
+            crate::BufferKind::StrColumn {
+                rows: count,
+                spare_rows: 0,
+                payload_bytes,
+                spare_bytes: 0,
+                validity: crate::ValiditySpec::None,
+            },
+        );
+        let mut admitted = plan.admit(&mut budget)?;
+        let out = self.slice_admitted(start, end, &mut admitted, slot)?;
+        admitted.finish();
+        Ok(out)
+    }
+
+    /// A contiguous sub-range `[start, end)` redeemed from `admitted` under `slot`.
+    pub(crate) fn slice_admitted(
+        &self,
+        start: usize,
+        end: usize,
+        admitted: &mut crate::AdmittedPlan,
+        slot: crate::PlanSlot,
+    ) -> Result<StrBuffer> {
         let off = self.offsets.as_slice();
         let count = end - start;
         let base = off[start];
         let byte_start = base as usize;
         let byte_end = off[end] as usize;
-        let data_bytes = (byte_end - byte_start) as u128;
-        let mut builder = StrBufferBuilder::try_with_total(count, data_bytes)?;
+        let mut builder = admitted.alloc_str_builder(slot, count, 0, byte_end - byte_start, 0)?;
         builder.data.extend_from_slice(&self.data.as_slice()[byte_start..byte_end]);
         builder.offsets.extend(off[start + 1..=end].iter().map(|&o| o - base));
         Ok(builder.finish())
@@ -277,18 +315,34 @@ impl StrBuffer {
         Ok(offsets.saturating_add(data))
     }
 
-    /// Reserve `rows` more cells of `bytes` more payload; with `replaces`, the last
-    /// cell (its end offset and its bytes) is prepared for an in-place rewrite too.
+    #[cfg(test)]
     pub(crate) fn prepare_growth(&mut self, rows: usize, bytes: usize, replaces: bool) -> Result<()> {
         let needed = self.growth_bytes(rows, bytes, replaces)?;
-        if needed > 0 {
-            crate::admit_bytes(self.len().saturating_add(rows), needed, "column growth")?;
-        }
+        let mut budget = crate::MemoryBudget::host_default();
+        let (plan, slot) = crate::MaterializationPlan::single(
+            "column growth",
+            self.len().saturating_add(rows),
+            crate::BufferKind::Overhead { bytes: needed },
+        );
+        let mut admitted = plan.admit(&mut budget)?;
+        self.prepare_growth_admitted(rows, bytes, replaces, &mut admitted, slot)?;
+        admitted.finish();
+        Ok(())
+    }
+
+    pub(crate) fn prepare_growth_admitted(
+        &mut self,
+        rows: usize,
+        bytes: usize,
+        replaces: bool,
+        admitted: &mut crate::AdmittedPlan,
+        slot: crate::PlanSlot,
+    ) -> Result<()> {
         let cells = self.len();
         let last = if replaces && cells > 0 { cells - 1 } else { cells };
-        self.offsets.try_reserve_from(last + 1, rows)?;
+        self.offsets.try_reserve_from_admitted(last + 1, rows, admitted, slot)?;
         let start = self.offsets.get(last).map_or(self.data.len(), |&offset| offset as usize);
-        self.data.try_reserve_from(start, bytes)
+        self.data.try_reserve_from_admitted(start, bytes, admitted, slot)
     }
 
     /// Append the cells of `items` **in place** — the offset and data buffers grow past
@@ -446,15 +500,34 @@ impl StrBufferBuilder {
     /// Admit `n` strings of `data_bytes` total UTF-8 bytes against the host's
     /// physical memory and reserve both backing buffers fallibly.
     pub fn try_with_total(n: usize, data_bytes: u128) -> Result<Self> {
+        let _offsets_len = n
+            .checked_add(1)
+            .ok_or_else(|| crate::materialization::reservation_error(n, "string offsets"))?;
+        let mut budget = crate::MemoryBudget::host_default();
+        let (plan, slot) = crate::MaterializationPlan::single(
+            "string bytes",
+            n,
+            crate::BufferKind::StrColumn {
+                rows: n,
+                spare_rows: 0,
+                payload_bytes: data_bytes,
+                spare_bytes: 0,
+                validity: crate::ValiditySpec::None,
+            },
+        );
+        let mut admitted = plan.admit(&mut budget)?;
+        let data_len = usize::try_from(data_bytes)
+            .map_err(|_| crate::materialization::reservation_error(n, "string bytes"))?;
+        let builder = admitted.alloc_str_builder(slot, n, 0, data_len, 0)?;
+        admitted.finish();
+        Ok(builder)
+    }
+
+    pub(crate) fn try_with_capacities_admitted(n: usize, data_len: usize) -> Result<Self> {
         let offsets_len = n
             .checked_add(1)
-            .ok_or_else(|| crate::capacity::reservation_error(n, "string offsets"))?;
-        let offsets_bytes = (offsets_len as u128).saturating_mul(std::mem::size_of::<i64>() as u128);
-        let total_bytes = offsets_bytes.saturating_add(data_bytes);
-        crate::admit_bytes(n, total_bytes, "string bytes")?;
-        let data_len = usize::try_from(data_bytes)
-            .map_err(|_| crate::capacity::reservation_error(n, "string bytes"))?;
-        let refused = |e| VolasError::Memory(format!("cannot reserve {n} strings of {data_bytes} bytes: {e}"));
+            .ok_or_else(|| crate::materialization::reservation_error(n, "string offsets"))?;
+        let refused = |e| VolasError::Memory(format!("cannot reserve {n} strings of {data_len} bytes: {e}"));
         let mut offsets = Vec::new();
         offsets.try_reserve_exact(offsets_len).map_err(refused)?;
         offsets.push(0);
@@ -481,7 +554,7 @@ impl StrBufferBuilder {
             .offsets
             .len()
             .checked_add(1)
-            .ok_or_else(|| crate::capacity::reservation_error(self.offsets.len(), "string offsets"))?;
+            .ok_or_else(|| crate::materialization::reservation_error(self.offsets.len(), "string offsets"))?;
         let next_data = (self.data.len() as u128).saturating_add(s.len() as u128);
         let total = (next_offsets as u128)
             .saturating_mul(std::mem::size_of::<i64>() as u128)
@@ -625,12 +698,30 @@ mod tests {
 
     #[test]
     fn empty_cells_past_host_memory_and_usize_max_are_refused() {
+        let empty_cells = |count: usize| -> Result<StrBuffer> {
+            let mut budget = crate::MemoryBudget::host_default();
+            let (plan, slot) = crate::MaterializationPlan::single(
+                "string offsets",
+                count,
+                crate::BufferKind::StrColumn {
+                    rows: count,
+                    spare_rows: 0,
+                    payload_bytes: 0,
+                    spare_bytes: 0,
+                    validity: crate::ValiditySpec::None,
+                },
+            );
+            let mut admitted = plan.admit(&mut budget)?;
+            let out = StrBuffer::empty_cells_admitted(count, &mut admitted, slot)?;
+            admitted.finish();
+            Ok(out)
+        };
         let host = crate::host_memory();
         let over = usize::try_from(host / 8).unwrap();
-        assert!(matches!(StrBuffer::empty_cells(over), Err(VolasError::Memory(m)) if m.contains("physical memory")));
-        assert!(matches!(StrBuffer::empty_cells(usize::MAX), Err(VolasError::Memory(_))));
-        assert!(StrBuffer::empty_cells(0).unwrap().is_empty());
-        assert_eq!(StrBuffer::empty_cells(2).unwrap().to_vec(), vec![String::new(), String::new()]);
+        assert!(matches!(empty_cells(over), Err(VolasError::Memory(m)) if m.contains("physical memory")));
+        assert!(matches!(empty_cells(usize::MAX), Err(VolasError::Memory(_))));
+        assert!(empty_cells(0).unwrap().is_empty());
+        assert_eq!(empty_cells(2).unwrap().to_vec(), vec![String::new(), String::new()]);
     }
 
     #[test]

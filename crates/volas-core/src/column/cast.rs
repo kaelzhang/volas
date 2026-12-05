@@ -190,55 +190,114 @@ impl Column {
             // sentinel as a literal 'NaN'/'NaT' value as a present string. The unified is_valid covers all three NA forms.
             DType::Utf8 => {
                 let n = self.len();
-                let validity = crate::column::Validity::from_valid_iter(n, (0..n).map(|i| self.is_valid(i)))?;
-                let mut builder = crate::strbuf::StrBufferBuilder::try_with_total(n, n as u128)?;
-                let mut scratch = String::new();
-                use std::fmt::Write as _;
-                match self {
-                    Column { data: ColumnData::F64(v) } => {
-                        for &x in v.iter() {
-                            scratch.clear();
-                            let _ = write!(scratch, "{x}");
-                            builder.try_push(&scratch)?;
-                        }
-                    }
-                    Column { data: ColumnData::F32(v) } => {
-                        for &x in v.iter() {
-                            scratch.clear();
-                            let _ = write!(scratch, "{x}");
-                            builder.try_push(&scratch)?;
-                        }
-                    }
-                    Column { data: ColumnData::I64(v, _) } => {
-                        for &x in v.iter() {
-                            scratch.clear();
-                            let _ = write!(scratch, "{x}");
-                            builder.try_push(&scratch)?;
-                        }
-                    }
-                    Column { data: ColumnData::I32(v, _) } => {
-                        for &x in v.iter() {
-                            scratch.clear();
-                            let _ = write!(scratch, "{x}");
-                            builder.try_push(&scratch)?;
-                        }
-                    }
-                    Column { data: ColumnData::Bool(v, _) } => {
-                        for &b in v.iter() {
-                            builder.try_push(if b { "True" } else { "False" })?;
-                        }
-                    }
-                    Column { data: ColumnData::Datetime(v) } => {
-                        for &ns in v.iter() {
-                            builder.try_push(&datetime::format_ns(ns))?;
-                        }
-                    }
-                    Column { data: ColumnData::Str(..) } => unreachable!("same-dtype returned above"), // LCOV_EXCL_LINE
-                }
-                Ok(Column { data: ColumnData::Str(builder.finish(), validity) })
+                let payload = super::plan::astype_str_payload_bytes(self);
+                let has_nulls = self.has_missing();
+                let kind = crate::BufferKind::StrColumn {
+                    rows: n,
+                    spare_rows: 0,
+                    payload_bytes: payload,
+                    spare_bytes: 0,
+                    validity: if has_nulls {
+                        crate::ValiditySpec::Bitmap { rows: n }
+                    } else {
+                        crate::ValiditySpec::None
+                    },
+                };
+                let mut budget = crate::MemoryBudget::host_default();
+                let (plan, slot) = crate::MaterializationPlan::single("cast column bytes", n, kind);
+                let mut admitted = plan.admit(&mut budget)?;
+                let out = self.cast_utf8_admitted(payload, has_nulls, &mut admitted, slot)?;
+                admitted.finish();
+                Ok(out)
             }
             DType::Datetime => self.to_datetime(),
         }
+    }
+
+    fn cast_utf8_admitted(
+        &self,
+        payload: u128,
+        has_nulls: bool,
+        admitted: &mut crate::AdmittedPlan,
+        slot: crate::PlanSlot,
+    ) -> Result<Column> {
+        let n = self.len();
+        let data_len = usize::try_from(payload)
+            .map_err(|_| crate::materialization::reservation_error(n, "cast column bytes"))?;
+        let mut builder = admitted.alloc_str_builder(slot, n, 0, data_len, 0)?;
+        let mut scratch = String::new();
+        use std::fmt::Write as _;
+        match self {
+            Column { data: ColumnData::F64(v) } => {
+                for &x in v.iter() {
+                    if x.is_nan() {
+                        builder.push("");
+                    } else {
+                        scratch.clear();
+                        let _ = write!(scratch, "{x}");
+                        builder.push(&scratch);
+                    }
+                }
+            }
+            Column { data: ColumnData::F32(v) } => {
+                for &x in v.iter() {
+                    if x.is_nan() {
+                        builder.push("");
+                    } else {
+                        scratch.clear();
+                        let _ = write!(scratch, "{x}");
+                        builder.push(&scratch);
+                    }
+                }
+            }
+            Column { data: ColumnData::I64(v, val) } => {
+                for (i, &x) in v.iter().enumerate() {
+                    if val.is_valid_in_bounds(i) {
+                        scratch.clear();
+                        let _ = write!(scratch, "{x}");
+                        builder.push(&scratch);
+                    } else {
+                        builder.push("");
+                    }
+                }
+            }
+            Column { data: ColumnData::I32(v, val) } => {
+                for (i, &x) in v.iter().enumerate() {
+                    if val.is_valid_in_bounds(i) {
+                        scratch.clear();
+                        let _ = write!(scratch, "{x}");
+                        builder.push(&scratch);
+                    } else {
+                        builder.push("");
+                    }
+                }
+            }
+            Column { data: ColumnData::Bool(v, val) } => {
+                for (i, &b) in v.iter().enumerate() {
+                    if val.is_valid_in_bounds(i) {
+                        builder.push(if b { "True" } else { "False" });
+                    } else {
+                        builder.push("");
+                    }
+                }
+            }
+            Column { data: ColumnData::Datetime(v) } => {
+                for &ns in v.iter() {
+                    if ns == datetime::NAT {
+                        builder.push("");
+                    } else {
+                        builder.push(&datetime::format_ns(ns));
+                    }
+                }
+            }
+            Column { data: ColumnData::Str(..) } => unreachable!("same-dtype returned above"), // LCOV_EXCL_LINE
+        }
+        let validity = if has_nulls {
+            admitted.alloc_validity_from_iter(slot, n, (0..n).map(|i| self.is_valid(i)))?
+        } else {
+            Validity::dense()
+        };
+        Ok(Column { data: ColumnData::Str(builder.finish(), validity) })
     }
 
     /// Convert to `to` WITHOUT changing any present value — the one lossless

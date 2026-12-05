@@ -109,46 +109,39 @@ impl DataFrame {
                 else { Cow::Owned(admitted.rows.admitted_values()) });
         }
         let rows = admitted.rows.as_ref();
-        let (mut pad_count, mut pad_bytes) = (0usize, 0u128);
+        let mut plan = crate::MaterializationPlan::new("padded frame bytes", rows.height);
+        let mut pad_slots = Vec::new();
         for (name, col) in self.names.iter().zip(&self.columns) {
-            if self.computed.contains_key(name.as_str()) || rows.column_pos(name).is_some() {
+            if self.computed.contains_key(name.as_str()) {
                 continue;
             }
-            pad_count += 1;
-            let dtype = col.dtype();
-            let val_bytes = if matches!(dtype, DType::I64 | DType::I32 | DType::Bool | DType::Utf8)
-                && rows.height > 0
-            {
-                rows.height.div_ceil(8) as u128
-            } else {
-                0
-            };
-            pad_bytes = pad_bytes
-                .saturating_add(crate::dtype_storage_bytes(dtype, rows.height))
-                .saturating_add(val_bytes);
+            if rows.column_pos(name).is_none() {
+                let slot = plan.push(
+                    Column::na_buffer_kind(col.dtype(), rows.height),
+                    crate::SharingMode::Owned,
+                    crate::Lifetime::Persistent,
+                );
+                pad_slots.push((name.as_str(), col.dtype(), slot));
+            }
         }
-        if pad_count > 0 && rows.height > 0 {
-            crate::admit_bytes(rows.height, pad_bytes, "padded frame bytes")?;
-        }
+        let mut budget = crate::MemoryBudget::host_default();
+        let mut admitted_plan = plan.admit(&mut budget)?;
         let (mut names, mut columns) = (Vec::new(), Vec::new());
-        for (name, col) in self.names.iter().zip(&self.columns) {
+        let mut next_pad = pad_slots.into_iter();
+        for (name, _col) in self.names.iter().zip(&self.columns) {
             if self.computed.contains_key(name.as_str()) {
                 continue;
             }
             columns.push(match rows.column_pos(name) {
                 Some(j) => rows.columns[j].clone(),
                 None => {
-                    let mut missing = Column::na_of(col.dtype(), 0)?;
-                    missing.prepare_growth(rows.height, None, None, false)?;
-                    missing.append_na(rows.height);
-                    // close the growth it opened: zero rows write no hole, and a
-                    // prepared mask without one is no mask
-                    missing.finish_growth();
-                    missing
-                },
+                    let (_, dtype, slot) = next_pad.next().expect("planned pad slot");
+                    Column::na_of_admitted(dtype, rows.height, &mut admitted_plan, slot)?
+                }
             });
             names.push(name.clone());
         }
+        admitted_plan.finish();
         DataFrame::new(names, columns, Some((*rows.index).clone())).map(Cow::Owned)
     }
 
@@ -221,33 +214,40 @@ impl DataFrame {
             }
             return Ok(Admitted { rows: Cow::Borrowed(rows), leads: prefix, index });
         }
-        let convert_bytes = rows.names.iter().zip(&rows.columns).fold(0u128, |sum, (name, col)| {
+        let mut plan = crate::MaterializationPlan::new("converted frame bytes", rows.height);
+        let mut conv_slots = Vec::new();
+        for (k, (name, col)) in rows.names.iter().zip(&rows.columns).enumerate() {
             let dtype = self.columns[self.name_to_idx[name]].dtype();
-            if col.dtype() == dtype {
-                sum
-            } else {
-                let val_bytes = if matches!(dtype, DType::I64 | DType::I32 | DType::Bool | DType::Utf8)
-                    && col.has_missing()
-                {
-                    rows.height.div_ceil(8) as u128
+            if col.dtype() != dtype {
+                let validity = if matches!(dtype, DType::I64 | DType::I32 | DType::Bool) && col.has_missing() {
+                    crate::ValiditySpec::Bitmap { rows: rows.height }
                 } else {
-                    0
+                    crate::ValiditySpec::None
                 };
-                sum.saturating_add(crate::dtype_storage_bytes(dtype, rows.height))
-                    .saturating_add(val_bytes)
+                let kind = crate::BufferKind::FixedColumn {
+                    dtype,
+                    rows: rows.height,
+                    spare: 0,
+                    validity,
+                };
+                let slot = plan.push(kind, crate::SharingMode::Owned, crate::Lifetime::Persistent);
+                conv_slots.push((k, dtype, kind.bytes(), slot));
             }
-        });
-        crate::admit_bytes(rows.height, convert_bytes, "converted frame bytes")?;
+        }
+        let mut budget = crate::MemoryBudget::host_default();
+        let mut admitted_plan = plan.admit(&mut budget)?;
         let mut columns = rows.columns.clone();
+        let mut next_conv = conv_slots.into_iter().peekable();
         for (k, name) in rows.names.iter().enumerate() {
-            let dtype = self.columns[self.name_to_idx[name]].dtype();
-            if columns[k].dtype() != dtype {
+            if let Some((_, dtype, expected, slot)) = next_conv.next_if(|&(idx, _, _, _)| idx == k) {
+                admitted_plan.claim_external(slot, expected);
                 columns[k] = columns[k]
                     .convert_lossless(dtype)
                     .map_err(|e| in_column(name, e))?;
             }
             self.check_lead_values(name, &columns[k], 0, columns[k].len())?;
         }
+        admitted_plan.finish();
         let mut converted = rows.same_schema(columns, (*rows.index).clone(), rows.origin);
         // `convert` already proves a dtype changed. Retire the schema here,
         // rather than re-reading every dtype on all schema-preserving derivations.
@@ -555,24 +555,45 @@ impl DataFrame {
                 if !cannot_fail(dst, from) { self.check_fold_with_lead(dst_col, dst, (0, op, false), [(from, 0)])?; }
             }
         }
-        let prep_before = if !replace { before.prepare_fold_targets(self, Some(0), ops, false)? } else { false };
-        let prep_self = match self.prepare_refold_target(replace.then_some(&*before), src, ops) {
-            Ok(()) => true,
-            Err(error) => {
-                if prep_before { before.finish_fold_targets(ops); }
-                return Err(error);
-            }
-        };
+        let (prep_before, prep_self) = self.prepare_checkpoint_pair(before, src, ops, replace)?;
+        let mut before_guard = super::admit_prepare::FoldCleanup::new(before, ops, prep_before);
+        let mut self_guard = super::admit_prepare::FoldCleanup::new(self, ops, prep_self);
+        self_guard.frame().fold_checkpoint_prepared(before_guard.frame(), src, ops, missing, replace)
+    }
+
+    pub(super) fn fold_checkpoint_prepared(
+        &mut self,
+        before: &mut DataFrame,
+        src: &DataFrame,
+        ops: &[(usize, usize, CombineOp)],
+        missing: &[bool],
+        replace: bool,
+    ) -> Result<()> {
         for &(dst_col, src_col, op) in ops {
+            if !replace {
+                if matches!(self.columns[dst_col], Column { data: ColumnData::F64(_) } | Column { data: ColumnData::F32(_) })
+                    || self.columns[dst_col].is_valid(0)
+                {
+                    before.columns[dst_col].set_last_from_admitted(0, &self.columns[dst_col], 0);
+                } else {
+                    before.columns[dst_col].set_last_na_admitted(0);
+                }
+            }
+            if replace && matches!(self.columns[dst_col].data, ColumnData::Str(_, _)) {
+                if !before.columns[dst_col].is_valid(0) || !src.columns[src_col].is_valid(0) {
+                    self.columns[dst_col].set_last_na_admitted(0);
+                } else if op == CombineOp::Keep {
+                    self.columns[dst_col].set_last_from_admitted(0, &before.columns[dst_col], 0);
+                } else {
+                    self.columns[dst_col].set_last_from_admitted(0, &src.columns[src_col], 0);
+                }
+                continue;
+            }
             if replace {
                 self.columns[dst_col].set_last_from_admitted(0, &before.columns[dst_col], 0);
-            } else {
-                before.columns[dst_col].set_last_from_admitted(0, &self.columns[dst_col], 0);
             }
             self.columns[dst_col].combine_reduced_at(0, op, &src.columns[src_col], 0, missing[src_col])?;
         }
-        if prep_before { before.finish_fold_targets(ops); }
-        if prep_self { self.finish_fold_targets(ops); }
         self.invalidate_computed_forming_row(0);
         Ok(())
     }
@@ -629,6 +650,13 @@ impl DataFrame {
     /// unused payload, as `refold_forming_row` does; floats keep the reduced NaN bits.
     pub(crate) fn write_folded_row(&mut self, src: &DataFrame, ops: &[(usize, usize, CombineOp)]) -> Result<()> {
         let prepared = self.prepare_fold_targets(src, Some(0), ops, false)?;
+        self.write_folded_row_prepared(src, ops);
+        if prepared { self.finish_fold_targets(ops); }
+        Ok(())
+    }
+
+    /// Allocation-free publication into an already-prepared forming row.
+    pub(super) fn write_folded_row_prepared(&mut self, src: &DataFrame, ops: &[(usize, usize, CombineOp)]) {
         let last = self.height - 1;
         for &(dst_col, src_col, _) in ops {
             let from = &src.columns[src_col];
@@ -638,9 +666,7 @@ impl DataFrame {
                 self.columns[dst_col].set_last_na_admitted(last);
             }
         }
-        if prepared { self.finish_fold_targets(ops); }
         self.invalidate_computed_forming_row(last);
-        Ok(())
     }
 
     /// Check, writing nothing, that re-cumulating the forming row `row` from `src`'s rows
@@ -701,13 +727,19 @@ impl DataFrame {
             }
         }
         let prepared = self.prepare_fold_targets(src, None, ops, false)?;
+        let mut guard = super::admit_prepare::FoldCleanup::new(self, ops, prepared);
+        guard.frame().refold_prepared(row, src, ops)?;
+        drop(guard);
+        #[cfg(debug_assertions)]
+        self.debug_check();
+        Ok(())
+    }
+
+    pub(super) fn refold_prepared(&mut self, row: usize, src: &DataFrame, ops: &[(usize, usize, CombineOp)]) -> Result<()> {
         for &(dst_col, src_col, op) in ops {
             self.columns[dst_col].reduce_into(row, op, &src.columns[src_col], 0..src.height)?;
         }
-        if prepared { self.finish_fold_targets(ops); }
         self.invalidate_computed_forming_row(row);
-        #[cfg(debug_assertions)]
-        self.debug_check();
         Ok(())
     }
     fn check_fold_positions(&self, row: usize, src: &DataFrame, src_row: Option<usize>, ops: &[(usize, usize, CombineOp)]) -> Result<()> {

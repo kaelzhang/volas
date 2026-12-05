@@ -218,9 +218,32 @@ impl PartialEq for Bitmap {
 pub struct Validity(Option<Arc<Bitmap>>);
 
 impl Validity {
+    #[cfg(test)]
     pub(crate) fn all_missing(len: usize) -> Result<Self> {
-        let words = crate::repeat_rows(0, words_for(len), "validity words")?;
-        Ok(Self::from_bitmap(Bitmap::from_words(words, len, len)))
+        let mut budget = crate::MemoryBudget::host_default();
+        let (plan, slot) = crate::MaterializationPlan::single(
+            "validity words",
+            len,
+            crate::BufferKind::Overhead {
+                bytes: crate::ValiditySpec::Bitmap { rows: len }.bytes(),
+            },
+        );
+        let mut admitted = plan.admit(&mut budget)?;
+        let out = admitted.alloc_validity_all_missing(slot, len)?;
+        admitted.finish();
+        Ok(out)
+    }
+
+    pub(crate) fn from_all_missing_words(words: Vec<u64>, len: usize) -> Self {
+        Self::from_bitmap(Bitmap::from_words(words, len, len))
+    }
+
+    pub(crate) fn from_valid_words_iter(
+        words: Vec<u64>,
+        len: usize,
+        valid: impl IntoIterator<Item = bool>,
+    ) -> Self {
+        Self::from_bitmap(Bitmap::filled(words, len, valid))
     }
     /// A fully-present (dense) validity — no allocation.
     pub fn dense() -> Validity {
@@ -327,9 +350,21 @@ impl Validity {
         let total = len.checked_add(added).ok_or_else(crate::column::capacity::capacity_error)?;
         let full = words_for(total).saturating_sub(1);
         if let Some(arc) = &self.0 {
-            return arc.full.growth_bytes(arc.full.len(), full.saturating_sub(arc.full.len()));
+            let cur = arc.full.len();
+            let add = full.saturating_sub(cur);
+            if Arc::strong_count(arc) > 1 {
+                // `Arc::make_mut` will clone `arc.full`, so the allocation will no longer
+                // be uniquely owned even if `arc.full` currently has a single owner.
+                if arc.full.has_tail(add) {
+                    return Ok(0);
+                }
+                let needed = cur.checked_add(add).ok_or_else(crate::column::capacity::capacity_error)?;
+                let cap = crate::materialization::growth_capacity(cur, needed);
+                return Ok((cap as u128).saturating_mul(std::mem::size_of::<u64>() as u128));
+            }
+            return arc.full.growth_bytes(cur, add);
         }
-        let target = crate::capacity::growth_capacity(words_for(len), full + 1);
+        let target = crate::materialization::growth_capacity(words_for(len), full + 1);
         Ok((target as u128).saturating_mul(std::mem::size_of::<u64>() as u128))
     }
 
@@ -340,7 +375,15 @@ impl Validity {
             return Ok(0);
         }
         if let Some(arc) = &self.0 {
-            let word = (from / 64).min(arc.full.len());
+            let cur = arc.full.len();
+            let word = (from / 64).min(cur);
+            if Arc::strong_count(arc) > 1 {
+                if word >= cur && arc.full.has_tail(0) {
+                    return Ok(0);
+                }
+                let cap = crate::materialization::growth_capacity(cur, cur);
+                return Ok((cap as u128).saturating_mul(std::mem::size_of::<u64>() as u128));
+            }
             return arc.full.growth_bytes(word, 0);
         }
         Ok((words_for(len) as u128).saturating_mul(std::mem::size_of::<u64>() as u128))
@@ -351,17 +394,38 @@ impl Validity {
     /// are made exclusive in place; when dense and `missing` is true, returns a
     /// staged all-valid `Arc<Bitmap>` ready to install in O(1) at commit.
     pub(crate) fn stage_scatter(&mut self, len: usize, from: usize, missing: bool) -> Result<Option<Arc<Bitmap>>> {
+        let bytes = self.scatter_growth_bytes(len, from, missing)?;
+        let mut budget = crate::MemoryBudget::host_default();
+        let (plan, slot) = crate::MaterializationPlan::single(
+            "validity words",
+            len,
+            crate::BufferKind::Overhead { bytes },
+        );
+        let mut admitted = plan.admit(&mut budget)?;
+        let out = self.stage_scatter_admitted(len, from, missing, &mut admitted, slot)?;
+        admitted.finish();
+        Ok(out)
+    }
+
+    pub(crate) fn stage_scatter_admitted(
+        &mut self,
+        len: usize,
+        from: usize,
+        missing: bool,
+        admitted: &mut crate::AdmittedPlan,
+        slot: crate::PlanSlot,
+    ) -> Result<Option<Arc<Bitmap>>> {
         if self.0.is_none() && !missing {
             return Ok(None);
         }
         if let Some(arc) = &mut self.0 {
             let word = (from / 64).min(arc.full.len());
             let bitmap = Arc::make_mut(arc);
-            bitmap.full.try_reserve_from(word, 0)?;
+            bitmap.full.try_reserve_from_admitted(word, 0, admitted, slot)?;
             return Ok(None);
         }
         let target = words_for(len);
-        crate::admit_storage::<u64>(target, "validity words")?;
+        admitted.claim_external(slot, (target as u128).saturating_mul(std::mem::size_of::<u64>() as u128));
         let mut words = Vec::new();
         words.try_reserve_exact(target).map_err(crate::column::capacity::allocation_error)?;
         fill_present(&mut words, len);
@@ -386,21 +450,45 @@ impl Validity {
         self.install_staged(staged);
         Ok(())
     }
+    #[cfg(test)]
+    pub(crate) fn prepare_growth(&mut self, len: usize, added: usize, missing: bool) -> Result<()> {
+        let bytes = self.growth_bytes(len, added, missing)?;
+        let mut budget = crate::MemoryBudget::host_default();
+        let (plan, slot) = crate::MaterializationPlan::single(
+            "validity words",
+            len.saturating_add(added),
+            crate::BufferKind::Overhead { bytes },
+        );
+        let mut admitted = plan.admit(&mut budget)?;
+        self.prepare_growth_admitted(len, added, missing, &mut admitted, slot)?;
+        admitted.finish();
+        Ok(())
+    }
+
     /// Reserve a possible first missing bit, keeping all existing bits intact: room
     /// for the full words `added` more bits make, past every snapshot of the mask.
     /// An all-present prepared bitmap is private to the column transaction.
-    pub(crate) fn prepare_growth(&mut self, len: usize, added: usize, missing: bool) -> Result<()> {
+    pub(crate) fn prepare_growth_admitted(
+        &mut self,
+        len: usize,
+        added: usize,
+        missing: bool,
+        admitted: &mut crate::AdmittedPlan,
+        slot: crate::PlanSlot,
+    ) -> Result<()> {
         if self.0.is_none() && !missing { return Ok(()); }
         let total = len.checked_add(added).ok_or_else(crate::column::capacity::capacity_error)?;
         let full = words_for(total).saturating_sub(1);
         if let Some(arc) = &mut self.0 {
             let bitmap = Arc::make_mut(arc);
-            bitmap.full.try_reserve(full.saturating_sub(bitmap.full.len()))?;
+            bitmap
+                .full
+                .try_reserve_from_admitted(bitmap.full.len(), full.saturating_sub(bitmap.full.len()), admitted, slot)?;
             bitmap.prepared = true;
             return Ok(());
         }
-        let target = crate::capacity::growth_capacity(words_for(len), full + 1);
-        crate::admit_storage::<u64>(target, "validity words")?;
+        let target = crate::materialization::growth_capacity(words_for(len), full + 1);
+        admitted.claim_external(slot, (target as u128).saturating_mul(std::mem::size_of::<u64>() as u128));
         let mut words = Vec::new();
         words.try_reserve(target).map_err(crate::column::capacity::allocation_error)?;
         fill_present(&mut words, len);
@@ -507,11 +595,36 @@ impl Validity {
         }
     }
 
+    pub(crate) fn take_indices_admitted(
+        &self,
+        rows: impl ExactSizeIterator<Item = usize>,
+        admitted: &mut crate::AdmittedPlan,
+        slot: crate::PlanSlot,
+    ) -> Result<Validity> {
+        match &self.0 {
+            None => Ok(Validity::dense()),
+            Some(bm) => admitted.alloc_validity_from_iter(slot, rows.len(), rows.map(|i| bm.get(i))),
+        }
+    }
+
     /// Present-flags over `[start, end)` (slicing). Dense stays dense.
     pub fn slice(&self, start: usize, end: usize) -> Result<Validity> {
         match &self.0 {
             None => Ok(Validity::dense()),
             Some(bm) => Validity::from_valid_iter(end - start, (start..end).map(|i| bm.get(i))),
+        }
+    }
+
+    pub(crate) fn slice_admitted(
+        &self,
+        start: usize,
+        end: usize,
+        admitted: &mut crate::AdmittedPlan,
+        slot: crate::PlanSlot,
+    ) -> Result<Validity> {
+        match &self.0 {
+            None => Ok(Validity::dense()),
+            Some(bm) => admitted.alloc_validity_from_iter(slot, end - start, (start..end).map(|i| bm.get(i))),
         }
     }
 }

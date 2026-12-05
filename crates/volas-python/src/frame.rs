@@ -293,7 +293,7 @@ impl PyDataFrame {
         // Compare the logical M views (zero-cost borrow when unbounded) so the
         // result and the operand both span only the visible window.
         let df = &self.data_view()?;
-        let cols: Vec<Column> = if let Some(o) = borrowed::<PyDataFrame>(other)? {
+        if let Some(o) = borrowed::<PyDataFrame>(other)? {
             let odf = &o.data_view()?;
             if df.names() != odf.names() {
                 return Err(PyValueError::new_err(
@@ -301,28 +301,23 @@ impl PyDataFrame {
                 ));
             }
             require_aligned(df.index(), odf.index())?;
-            let bytes = (df.width() as u128)
-                .saturating_mul(volas_core::dtype_storage_bytes(DType::Bool, df.height()));
-            volas_core::admit_bytes(df.height(), bytes, "compared frame bytes").map_err(pyerr)?;
-            df.columns()
-                .iter()
-                .zip(odf.columns())
-                .map(|(a, b)| a.compare(b, op))
-                .collect::<Result<_, _>>()
-                .map_err(pyerr)?
+            crate::frame_transform::apply_column_op(
+                df,
+                volas_core::ColumnOp::Compare,
+                "compared frame bytes",
+                |pos, a| a.compare(&odf.columns()[pos], op).map_err(pyerr),
+            )
         } else {
             // a scalar is broadcast and typed per column; a column whose dtype the
             // scalar cannot match is a TypeError (no silent all-False mask).
             let scalar = CellScalar::of(other)?;
-            let bytes = (df.width() as u128)
-                .saturating_mul(volas_core::dtype_storage_bytes(DType::Bool, df.height()));
-            volas_core::admit_bytes(df.height(), bytes, "compared frame bytes").map_err(pyerr)?;
-            df.columns()
-                .iter()
-                .map(|c| scalar.compare_column(c, op))
-                .collect::<PyResult<_>>()?
-        };
-        cells(df, cols)
+            crate::frame_transform::apply_column_op(
+                df,
+                volas_core::ColumnOp::Compare,
+                "compared frame bytes",
+                |_, c| scalar.compare_column(c, op),
+            )
+        }
     }
 
     /// The cells every value transform reads (`compare`, `fillna`, `where` / `mask`, the
@@ -333,22 +328,6 @@ impl PyDataFrame {
     pub(crate) fn data_view(&self) -> PyResult<DataFrame> {
         let view = self.read()?;
         view.select(view.names()).map_err(pyerr)
-    }
-
-    /// Apply a Series transform to every column -> a new frame (pandas column-wise
-    /// `df.cumsum()` etc.). Each column's own dtype rule applies; a column the op
-    /// rejects (e.g. a string column under a numeric transform) propagates its error.
-    pub(crate) fn map_cols(&self, op: impl Fn(&PySeries) -> PyResult<PySeries>) -> PyResult<PyDataFrame> {
-        let df = &self.data_view()?;
-        let cols = (0..df.width())
-            .map(|position| {
-                let s = PySeries {
-                    inner: df.series_at(position),
-                };
-                Ok(op(&s)?.inner.into_data())
-            })
-            .collect::<PyResult<Vec<_>>>()?;
-        cells(df, cols)
     }
 
     /// Reduce each reducible column ([`reduces`]) to a float64 statistic -> a Series
@@ -375,19 +354,12 @@ impl PyDataFrame {
     /// only float NaN. Backs `ffill` / `bfill`.
     pub(crate) fn fill_dir(&self, forward: bool) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
-        volas_core::admit_column_bytes(
-            df.height(),
-            df.columns(),
+        crate::frame_transform::apply_column_op(
+            df,
+            volas_core::ColumnOp::FillDir { forward },
             "filled frame bytes",
-            |c| c.fill_dir_bytes(forward),
+            |_, c| c.fill_dir(forward).map_err(pyerr),
         )
-        .map_err(pyerr)?;
-        let cols = df
-            .columns()
-            .iter()
-            .map(|c| c.fill_dir(forward).map_err(pyerr))
-            .collect::<PyResult<Vec<_>>>()?;
-        cells(df, cols)
     }
 
     /// Pairwise matrix (corr / cov) over the reducible columns ([`reduces`]); result column `j`
@@ -688,15 +660,12 @@ impl PyDataFrame {
     /// and a datetime NaT are detected, not just a float NaN.
     pub(crate) fn mask_na(&self, want_na: bool) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
-        let bytes = (df.width() as u128)
-            .saturating_mul(volas_core::dtype_storage_bytes(DType::Bool, df.height()));
-        volas_core::admit_bytes(df.height(), bytes, "missing-mask frame bytes").map_err(pyerr)?;
-        let cols = df
-            .columns()
-            .iter()
-            .map(|c| Ok(Column::bool(c.validity_mask(!want_na))))
-            .collect::<PyResult<Vec<_>>>()?;
-        cells(df, cols)
+        crate::frame_transform::apply_column_op(
+            df,
+            volas_core::ColumnOp::IsNa,
+            "missing-mask frame bytes",
+            |_, c| Ok(Column::bool(c.validity_mask(!want_na))),
+        )
     }
 
     /// Build a one-row bar frame from a scalar `dict` for `append`. The timestamp lives

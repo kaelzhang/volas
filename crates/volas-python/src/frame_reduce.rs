@@ -138,17 +138,20 @@ impl PyDataFrame {
         let view = self.read()?;
         let df = view.as_ref();
         let names: Vec<String> = df.names().to_vec();
-        let counts: Vec<i64> = df
-            .columns()
-            .iter()
-            .map(|c| {
-                let mut seen = volas_core::SeededHashSet::default();
-                (0..c.len())
-                    .filter_map(|i| crate::series::cell_key(c, i))
-                    .filter(|&k| seen.insert(k))
-                    .count() as i64
-            })
-            .collect();
+        let mut cache: volas_core::SeededHashMap<volas_core::ColumnIdentity, i64> = Default::default();
+        let mut counts = volas_core::reserve_rows(df.width(), "nunique counts").map_err(pyerr)?;
+        for c in df.columns() {
+            let id = c.storage_identity();
+            let count = match cache.get(&id) {
+                Some(&cached) => cached,
+                None => {
+                    let computed = c.nunique().map_err(pyerr)? as i64;
+                    cache.insert(id, computed);
+                    computed
+                }
+            };
+            counts.push(count);
+        }
         Ok(PySeries {
             inner: Series::new(None, Column::i64(counts), Arc::new(Index::new(None, volas_core::IndexKind::Str(names.into())).map_err(pyerr)?)).map_err(pyerr)?,
         })

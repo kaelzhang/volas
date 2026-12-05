@@ -56,6 +56,34 @@ fn exported_weak_owners_cannot_upgrade_after_capacity_admission() {
 }
 
 #[test]
+fn replacing_a_published_row_reserves_a_copy_while_a_weak_owner_exists() {
+    let mut values = Vec::with_capacity(8);
+    values.push(1.0_f64);
+    let mut buffer = Buffer::from_vec(values);
+    let exported = buffer.keepalive().downcast::<Allocation<f64>>().unwrap();
+    let weak = Arc::downgrade(&exported);
+    drop(exported);
+
+    let bytes = buffer.growth_bytes(0, 0).unwrap();
+    assert!(bytes >= std::mem::size_of::<f64>() as u128);
+    let (plan, slot) = crate::MaterializationPlan::single(
+        "buffer replacement",
+        1,
+        crate::BufferKind::Overhead { bytes },
+    );
+    let mut budget = crate::MemoryBudget::with_cap(Some(bytes as u64));
+    let mut admitted = plan.admit(&mut budget).unwrap();
+    buffer
+        .try_reserve_from_admitted(0, 0, &mut admitted, slot)
+        .unwrap();
+    admitted.finish();
+    assert!(buffer.is_reserved_from(0, 0));
+    assert!(weak.upgrade().is_none());
+    buffer.put(0, 2.0);
+    assert_eq!(buffer.as_slice(), &[2.0]);
+}
+
+#[test]
 fn borrowed_capacity_is_prepared_before_it_becomes_unique() {
     let values = Arc::new(vec![1i64, 2, 3]);
     let mut buffer = Buffer::from_shared_range(values.clone(), 1..3).unwrap();
@@ -88,13 +116,30 @@ fn shared_and_borrowed_growth_keeps_amortized_spare() {
 #[test]
 fn slice_with_spare_and_in_place_compaction_reject_overflow_and_shared_views() {
     let buffer = Buffer::from_vec(vec![1.0_f64, 2.0, 3.0, 4.0]);
+    let try_slice = |spare: usize| -> crate::Result<Buffer<f64>> {
+        let mut budget = crate::MemoryBudget::host_default();
+        let (plan, slot) = crate::MaterializationPlan::single(
+            "buffer slice values",
+            2,
+            crate::BufferKind::FixedColumn {
+                dtype: crate::DType::F64,
+                rows: 2,
+                spare,
+                validity: crate::ValiditySpec::None,
+            },
+        );
+        let mut admitted = plan.admit(&mut budget)?;
+        let out = buffer.try_slice_with_spare(0, 2, spare, &mut admitted, slot)?;
+        admitted.finish();
+        Ok(out)
+    };
     assert!(matches!(
-        buffer.slice_with_spare(0, 2, usize::MAX),
+        try_slice(usize::MAX),
         Err(crate::VolasError::Memory(_))
     ));
     let over_host = (crate::host_memory() / 8 + 2) as usize;
     assert!(matches!(
-        buffer.slice_with_spare(0, 2, over_host),
+        try_slice(over_host),
         Err(crate::VolasError::Memory(m)) if m.contains("physical memory")
     ));
     assert!(!buffer.can_compact_in_place(0, 2, usize::MAX));

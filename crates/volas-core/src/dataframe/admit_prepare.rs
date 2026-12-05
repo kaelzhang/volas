@@ -1,13 +1,16 @@
 //! Prepare phase for [`DataFrame`] row appends, last-row replacements, and
 //! forming-row folds: every column COW, validity mask, string payload, and index
-//! label reservation is admitted against physical memory and reserved fallibly
-//! here so the commit phase never allocates or fails.
+//! label reservation is admitted in a single [`MaterializationPlan`] and redeemed
+//! fallibly through [`AdmittedPlan`] so the commit phase never allocates or fails.
 
 use std::sync::Arc;
 
 use crate::column::{Column, ColumnData, CombineOp};
 use crate::error::Result;
 use crate::index::{AppendPlan, Index, PreparedIndex, RowPlan};
+use crate::materialization::{
+    AdmittedPlan, BufferKind, Lifetime, MaterializationPlan, MemoryBudget, PlanSlot, SharingMode,
+};
 
 use super::DataFrame;
 
@@ -20,9 +23,177 @@ pub(super) enum PreparedFrameIndex {
     Staged(Arc<Index>, PreparedIndex),
 }
 
+/// Distinguishes whether a fold prefix uses the target frame's column layout
+/// (`dst_col`, as `before` in `DataFrame::fold_with_checkpoint`) or the incoming
+/// source frame's layout (`src_col`, as projected snapshots in `CheckpointFold::refold`).
+#[derive(Clone, Copy)]
+pub(super) enum FoldPrefix<'a> {
+    Target(&'a DataFrame),
+    Source(&'a DataFrame),
+}
+
+impl<'a> FoldPrefix<'a> {
+    #[inline]
+    fn column(self, dst_col: usize, src_col: usize) -> &'a Column {
+        match self {
+            FoldPrefix::Target(df) => &df.columns[dst_col],
+            FoldPrefix::Source(df) => &df.columns[src_col],
+        }
+    }
+}
+
+/// Planned growth slots for one target frame in a fold / refold transaction.
+pub(super) struct FoldTargetPlan {
+    active: bool,
+    slots: Vec<Option<(usize, usize, bool, PlanSlot)>>,
+}
+
+impl FoldTargetPlan {
+    fn empty() -> Self {
+        Self {
+            active: false,
+            slots: Vec::new(),
+        }
+    }
+
+    fn plan_refold(
+        frame: &DataFrame,
+        prefix: Option<FoldPrefix<'_>>,
+        bar: &DataFrame,
+        ops: &[(usize, usize, CombineOp)],
+        replace: bool,
+        mat: &mut MaterializationPlan,
+    ) -> Result<Self> {
+        if ops.iter().all(|&(dst, _, _)| frame.columns[dst].growth_is_prepared(0, true)) {
+            return Ok(Self::empty());
+        }
+        let mut slots = Vec::with_capacity(ops.len());
+        for &(dst_col, src_col, op) in ops {
+            let dst = &frame.columns[dst_col];
+            let bar_col = &bar.columns[src_col];
+            let pre_col = prefix.map(|p| p.column(dst_col, src_col));
+            let (str_bytes, has_missing) = refold_cell_shape(pre_col, bar_col, dst, op, replace);
+            let bytes = dst.growth_bytes_with(0, str_bytes, has_missing, true)?;
+            let slot = mat.push(
+                BufferKind::Overhead { bytes },
+                SharingMode::Owned,
+                Lifetime::Persistent,
+            );
+            slots.push(Some((dst_col, str_bytes, has_missing, slot)));
+        }
+        Ok(Self { active: true, slots })
+    }
+
+    fn plan_copy_same_layout(
+        dst_frame: &DataFrame,
+        src_frame: &DataFrame,
+        ops: &[(usize, usize, CombineOp)],
+        mat: &mut MaterializationPlan,
+    ) -> Result<Self> {
+        if ops.iter().all(|&(dst, _, _)| dst_frame.columns[dst].growth_is_prepared(0, true)) {
+            return Ok(Self::empty());
+        }
+        let mut slots = Vec::with_capacity(ops.len());
+        for &(dst_col, _, _) in ops {
+            let src_col = &src_frame.columns[dst_col];
+            let (str_bytes, has_missing) =
+                fold_source_shape(src_col, Some(0), CombineOp::Replace, false);
+            let bytes = dst_frame.columns[dst_col].growth_bytes_with(0, str_bytes, has_missing, true)?;
+            let slot = mat.push(
+                BufferKind::Overhead { bytes },
+                SharingMode::Owned,
+                Lifetime::Persistent,
+            );
+            slots.push(Some((dst_col, str_bytes, has_missing, slot)));
+        }
+        Ok(Self { active: true, slots })
+    }
+
+    fn plan_fold(
+        frame: &DataFrame,
+        src: &DataFrame,
+        src_row: Option<usize>,
+        ops: &[(usize, usize, CombineOp)],
+        respect_keep: bool,
+        mat: &mut MaterializationPlan,
+    ) -> Result<Self> {
+        if ops.iter().all(|&(dst, _, _)| frame.columns[dst].growth_is_prepared(0, true)) {
+            return Ok(Self::empty());
+        }
+        let last = frame.height.saturating_sub(1);
+        let mut slots = Vec::with_capacity(ops.len());
+        for &(dst_col, src_col, op) in ops {
+            if respect_keep
+                && fold_writes_nothing(&frame.columns[dst_col], last, &src.columns[src_col], src_row, op)
+            {
+                slots.push(None);
+                continue;
+            }
+            let (str_bytes, has_missing) =
+                fold_source_shape(&src.columns[src_col], src_row, op, respect_keep);
+            let bytes = frame.columns[dst_col].growth_bytes_with(0, str_bytes, has_missing, true)?;
+            let slot = mat.push(
+                BufferKind::Overhead { bytes },
+                SharingMode::Owned,
+                Lifetime::Persistent,
+            );
+            slots.push(Some((dst_col, str_bytes, has_missing, slot)));
+        }
+        Ok(Self { active: true, slots })
+    }
+
+    fn reserve(
+        &self,
+        frame: &mut DataFrame,
+        ops: &[(usize, usize, CombineOp)],
+        admitted: &mut AdmittedPlan,
+    ) -> Result<bool> {
+        if !self.active {
+            return Ok(false);
+        }
+        for entry in self.slots.iter().flatten() {
+            let &(dst_col, str_bytes, has_missing, slot) = entry;
+            if let Err(error) =
+                frame.columns[dst_col].prepare_growth_with_admitted(0, str_bytes, has_missing, true, admitted, slot)
+            {
+                frame.finish_fold_targets(ops);
+                return Err(error);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// RAII cleanup ensuring prepared fold targets always close their temporary
+/// validity flags whether commit succeeds or an earlier reservation fails.
+pub(super) struct FoldCleanup<'a> {
+    frame: &'a mut DataFrame,
+    ops: &'a [(usize, usize, CombineOp)],
+    active: bool,
+}
+
+impl<'a> FoldCleanup<'a> {
+    pub(super) fn new(frame: &'a mut DataFrame, ops: &'a [(usize, usize, CombineOp)], active: bool) -> Self {
+        Self { frame, ops, active }
+    }
+
+    #[inline]
+    pub(super) fn frame(&mut self) -> &mut DataFrame {
+        self.frame
+    }
+}
+
+impl Drop for FoldCleanup<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.frame.finish_fold_targets(self.ops);
+        }
+    }
+}
+
 impl DataFrame {
     /// Prepare both column storage and index labels before any value or index
-    /// publication, admitting their combined growth bytes against host memory.
+    /// publication, admitting their combined growth bytes in one [`MaterializationPlan`].
     pub(super) fn prepare_row_append(
         &mut self,
         rows: &DataFrame,
@@ -66,37 +237,101 @@ impl DataFrame {
         if cols_ready && index_ready {
             return Ok(PreparedFrameIndex::InPlace(PreparedIndex::InPlace));
         }
+        self.prepare_plan_append_slow(rows, leads, plan, cols_ready)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prepare_plan_append_slow(
+        &mut self,
+        rows: &DataFrame,
+        leads: bool,
+        plan: &AppendPlan<'_>,
+        cols_ready: bool,
+    ) -> Result<PreparedFrameIndex> {
+        let added = plan.appended();
+        let replaces = plan.replaces();
         let index_bytes = self.index.growth_bytes(plan)?;
-        let col_bytes = if cols_ready {
-            0
-        } else {
-            self.columns_growth_bytes(rows, leads, added, replaces, None)?
-        };
-        let total_bytes = col_bytes.saturating_add(index_bytes);
-        if total_bytes > 0 {
-            let (count, role) = if col_bytes == 0 {
-                (self.index.growth_count(plan), self.index.growth_role())
-            } else {
-                (self.height.saturating_add(added), "column growth")
-            };
-            crate::admit_bytes(count, total_bytes, role)?;
-        }
+        let mut col_bytes = 0u128;
         if !cols_ready {
-            self.reserve_columns(rows, leads, added, replaces, None)?;
+            for pos in 0..self.columns.len() {
+                if added == 0 && self.computed.contains_key(self.names[pos].as_str()) {
+                    continue;
+                }
+                let source = Self::source_of(&self.names[pos], pos, rows, leads).map(|j| &rows.columns[j]);
+                col_bytes = col_bytes.saturating_add(self.columns[pos].growth_bytes(added, source, None, replaces)?);
+            }
+        }
+        let (count, role) = if col_bytes == 0 {
+            (self.index.growth_count(plan), self.index.growth_role())
+        } else {
+            (self.height.saturating_add(added), "column growth")
+        };
+        let mut mat = MaterializationPlan::new(role, count);
+        let first_col_slot = mat.next_slot();
+        if !cols_ready {
+            for pos in 0..self.columns.len() {
+                if added == 0 && self.computed.contains_key(self.names[pos].as_str()) {
+                    mat.push(
+                        BufferKind::Overhead { bytes: 0 },
+                        SharingMode::ZeroCopy,
+                        Lifetime::Persistent,
+                    );
+                    continue;
+                }
+                let source = Self::source_of(&self.names[pos], pos, rows, leads).map(|j| &rows.columns[j]);
+                let bytes = self.columns[pos].growth_bytes(added, source, None, replaces)?;
+                mat.push(
+                    BufferKind::Overhead { bytes },
+                    SharingMode::Owned,
+                    Lifetime::Persistent,
+                );
+            }
+        }
+        let index_slot = mat.push(
+            BufferKind::Overhead { bytes: index_bytes },
+            SharingMode::Owned,
+            Lifetime::Persistent,
+        );
+        let mut budget = MemoryBudget::host_default();
+        let mut admitted = mat.admit(&mut budget)?;
+        if !cols_ready {
+            for pos in 0..self.columns.len() {
+                if added == 0 && self.computed.contains_key(self.names[pos].as_str()) {
+                    continue;
+                }
+                let source = Self::source_of(&self.names[pos], pos, rows, leads).map(|j| &rows.columns[j]);
+                if let Err(error) = self.columns[pos].prepare_growth_admitted(
+                    added,
+                    source,
+                    None,
+                    replaces,
+                    &mut admitted,
+                    first_col_slot.offset(pos),
+                ) {
+                    for col in &mut self.columns {
+                        col.finish_growth();
+                    }
+                    return Err(error);
+                }
+            }
         }
         let prepared = if Arc::strong_count(&self.index) == 1 {
             Arc::get_mut(&mut self.index)
                 .expect("sole index owner")
-                .prepare_append(plan)
+                .prepare_append_admitted(plan, &mut admitted, index_slot)
                 .map(PreparedFrameIndex::InPlace)
         } else {
             let mut candidate = (*self.index).clone();
             candidate
-                .prepare_append(plan)
+                .prepare_append_admitted(plan, &mut admitted, index_slot)
                 .map(|p| PreparedFrameIndex::Staged(Arc::new(candidate), p))
         };
         match prepared {
-            Ok(prepared) => Ok(prepared),
+            Ok(prepared) => {
+                admitted.finish();
+                Ok(prepared)
+            }
             Err(error) => {
                 for col in &mut self.columns {
                     col.finish_growth();
@@ -119,40 +354,16 @@ impl DataFrame {
         if added == 0 && !replaces {
             return Ok(());
         }
-        // The index plan already proved the new height fits MAX_ROWS.
         crate::index::admit_origin(self.origin, self.height + added, self.first_computed.is_some())?;
-        // The live bar: every column already owns the rows it is about to take,
-        // so there is no reservation left that could fail.
         if self.columns.iter().all(|col| col.growth_is_prepared(added, replaces)) {
             return Ok(());
         }
-        let total_bytes = self.columns_growth_bytes(rows, leads, added, replaces, cell)?;
-        if total_bytes > 0 {
-            crate::admit_bytes(self.height.saturating_add(added), total_bytes, "column growth")?;
-        }
-        self.reserve_columns(rows, leads, added, replaces, cell)
+        self.prepare_columns_slow(rows, leads, added, replaces, cell)
     }
 
-    fn columns_growth_bytes(
-        &self,
-        rows: &DataFrame,
-        leads: bool,
-        added: usize,
-        replaces: bool,
-        cell: Option<usize>,
-    ) -> Result<u128> {
-        let mut total = 0u128;
-        for pos in 0..self.columns.len() {
-            if added == 0 && self.computed.contains_key(self.names[pos].as_str()) {
-                continue;
-            }
-            let source = Self::source_of(&self.names[pos], pos, rows, leads).map(|j| &rows.columns[j]);
-            total = total.saturating_add(self.columns[pos].growth_bytes(added, source, cell, replaces)?);
-        }
-        Ok(total)
-    }
-
-    fn reserve_columns(
+    #[cold]
+    #[inline(never)]
+    fn prepare_columns_slow(
         &mut self,
         rows: &DataFrame,
         leads: bool,
@@ -160,18 +371,47 @@ impl DataFrame {
         replaces: bool,
         cell: Option<usize>,
     ) -> Result<()> {
+        let mut mat = MaterializationPlan::new("column growth", self.height.saturating_add(added));
+        let first_slot = mat.next_slot();
+        for pos in 0..self.columns.len() {
+            if added == 0 && self.computed.contains_key(self.names[pos].as_str()) {
+                mat.push(
+                    BufferKind::Overhead { bytes: 0 },
+                    SharingMode::ZeroCopy,
+                    Lifetime::Persistent,
+                );
+                continue;
+            }
+            let source = Self::source_of(&self.names[pos], pos, rows, leads).map(|j| &rows.columns[j]);
+            let bytes = self.columns[pos].growth_bytes(added, source, cell, replaces)?;
+            mat.push(
+                BufferKind::Overhead { bytes },
+                SharingMode::Owned,
+                Lifetime::Persistent,
+            );
+        }
+        let mut budget = MemoryBudget::host_default();
+        let mut admitted = mat.admit(&mut budget)?;
         for pos in 0..self.columns.len() {
             if added == 0 && self.computed.contains_key(self.names[pos].as_str()) {
                 continue;
             }
             let source = Self::source_of(&self.names[pos], pos, rows, leads).map(|j| &rows.columns[j]);
-            if let Err(error) = self.columns[pos].prepare_growth(added, source, cell, replaces) {
+            if let Err(error) = self.columns[pos].prepare_growth_admitted(
+                added,
+                source,
+                cell,
+                replaces,
+                &mut admitted,
+                first_slot.offset(pos),
+            ) {
                 for col in &mut self.columns {
                     col.finish_growth();
                 }
                 return Err(error);
             }
         }
+        admitted.finish();
         Ok(())
     }
 
@@ -199,78 +439,133 @@ impl DataFrame {
         ops: &[(usize, usize, CombineOp)],
         respect_keep: bool,
     ) -> Result<()> {
-        let last = self.height.saturating_sub(1);
-        let mut total = 0u128;
-        for &(dst_col, src_col, op) in ops {
-            if respect_keep
-                && fold_writes_nothing(&self.columns[dst_col], last, &src.columns[src_col], src_row, op)
-            {
-                continue;
-            }
-            let (str_bytes, has_missing) = fold_source_shape(&src.columns[src_col], src_row, op, respect_keep);
-            total = total.saturating_add(
-                self.columns[dst_col].growth_bytes_with(0, str_bytes, has_missing, true)?,
-            );
-        }
-        if total > 0 {
-            crate::admit_bytes(self.height, total, "column write bytes")?;
-        }
-        for &(dst_col, src_col, op) in ops {
-            if respect_keep
-                && fold_writes_nothing(&self.columns[dst_col], last, &src.columns[src_col], src_row, op)
-            {
-                continue;
-            }
-            let (str_bytes, has_missing) = fold_source_shape(&src.columns[src_col], src_row, op, respect_keep);
-            if let Err(error) = self.columns[dst_col].prepare_growth_with(0, str_bytes, has_missing, true) {
-                self.finish_fold_targets(ops);
-                return Err(error);
-            }
-        }
+        let mut mat = MaterializationPlan::new("column write bytes", self.height);
+        let plan = FoldTargetPlan::plan_fold(self, src, src_row, ops, respect_keep, &mut mat)?;
+        let mut budget = MemoryBudget::host_default();
+        let mut admitted = mat.admit(&mut budget)?;
+        plan.reserve(self, ops, &mut admitted)?;
+        admitted.finish();
         Ok(())
     }
 
-    /// Prepare destination columns for [`CheckpointFold::refold`] before
-    /// checkpoint snapshots mutate, using the prefix and incoming bar to bound
-    /// each string cell and missing bit.
-    #[inline(never)]
-    pub(super) fn prepare_refold_target(
+    /// Jointly admit and prepare both `before` (if `!replace`, same layout as
+    /// `self`) and `self` for [`DataFrame::fold_with_checkpoint`] in one plan.
+    pub(super) fn prepare_checkpoint_pair(
         &mut self,
-        prefix: Option<&DataFrame>,
-        bar: &DataFrame,
+        before: &mut DataFrame,
+        src: &DataFrame,
         ops: &[(usize, usize, CombineOp)],
-    ) -> Result<()> {
-        if ops.iter().all(|&(dst, _, _)| self.columns[dst].growth_is_prepared(0, true)) {
-            return Ok(());
+        replace: bool,
+    ) -> Result<(bool, bool)> {
+        let before_ready = replace || ops.iter().all(|&(dst, _, _)| before.columns[dst].growth_is_prepared(0, true));
+        let self_ready = ops.iter().all(|&(dst, _, _)| self.columns[dst].growth_is_prepared(0, true));
+        if before_ready && self_ready {
+            return Ok((false, false));
         }
-        let shape = |src_col: usize, op: CombineOp| -> (usize, bool) {
-            let bar_col = &bar.columns[src_col];
-            let pre_col = prefix.map(|p| &p.columns[src_col]);
-            let has_missing = !bar_col.is_valid(0) || pre_col.is_some_and(|p| !p.is_valid(0));
-            let str_bytes = match (op, pre_col) {
-                (CombineOp::Keep, Some(p)) => str_cell_len(p, 0),
-                _ => str_cell_len(bar_col, 0),
-            };
-            (str_bytes, has_missing)
+        let mut mat = MaterializationPlan::new("column write bytes", self.height);
+        let before_plan = if !replace {
+            FoldTargetPlan::plan_copy_same_layout(before, self, ops, &mut mat)?
+        } else {
+            FoldTargetPlan::empty()
         };
-        let mut total = 0u128;
-        for &(dst_col, src_col, op) in ops {
-            let (str_bytes, has_missing) = shape(src_col, op);
-            total = total.saturating_add(
-                self.columns[dst_col].growth_bytes_with(0, str_bytes, has_missing, true)?,
-            );
-        }
-        if total > 0 {
-            crate::admit_bytes(self.height, total, "column write bytes")?;
-        }
-        for &(dst_col, src_col, op) in ops {
-            let (str_bytes, has_missing) = shape(src_col, op);
-            if let Err(error) = self.columns[dst_col].prepare_growth_with(0, str_bytes, has_missing, true) {
-                self.finish_fold_targets(ops);
+        let self_plan = FoldTargetPlan::plan_refold(
+            self,
+            replace.then_some(FoldPrefix::Target(&*before)),
+            src,
+            ops,
+            replace,
+            &mut mat,
+        )?;
+        let mut budget = MemoryBudget::host_default();
+        let mut admitted = mat.admit(&mut budget)?;
+        let prep_before = before_plan.reserve(before, ops, &mut admitted)?;
+        let prep_self = match self_plan.reserve(self, ops, &mut admitted) {
+            Ok(active) => active,
+            Err(error) => {
+                if prep_before {
+                    before.finish_fold_targets(ops);
+                }
                 return Err(error);
             }
+        };
+        admitted.finish();
+        Ok((prep_before, prep_self))
+    }
+
+    /// Jointly admit and prepare `target`, `before` (when `!replace`), and
+    /// `current` for [`CheckpointFold::refold`] in a single [`MaterializationPlan`].
+    /// Target is reserved first, then snapshots, so every reservation finishes
+    /// before any snapshot mutates and `target` commits with zero allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_refold_transaction(
+        target: &mut DataFrame,
+        current: &mut DataFrame,
+        before: &mut DataFrame,
+        bar: &DataFrame,
+        target_ops: &[(usize, usize, CombineOp)],
+        current_ops: &[(usize, usize, CombineOp)],
+        replace: bool,
+        has_before: bool,
+    ) -> Result<(bool, bool, bool)> {
+        let target_ready = target_ops.iter().all(|&(dst, _, _)| target.columns[dst].growth_is_prepared(0, true));
+        let before_ready = replace || current_ops.iter().all(|&(dst, _, _)| before.columns[dst].growth_is_prepared(0, true));
+        let current_ready = current_ops.iter().all(|&(dst, _, _)| current.columns[dst].growth_is_prepared(0, true));
+        if target_ready && before_ready && current_ready {
+            return Ok((false, false, false));
         }
-        Ok(())
+        let mut mat = MaterializationPlan::new("column write bytes", target.height);
+        let target_prefix = if !replace {
+            Some(FoldPrefix::Source(&*current))
+        } else if has_before {
+            Some(FoldPrefix::Source(&*before))
+        } else {
+            None
+        };
+        let target_plan =
+            FoldTargetPlan::plan_refold(target, target_prefix, bar, target_ops, true, &mut mat)?;
+        let before_plan = if !replace {
+            FoldTargetPlan::plan_copy_same_layout(before, current, current_ops, &mut mat)?
+        } else {
+            FoldTargetPlan::empty()
+        };
+        let current_plan = if replace && !has_before {
+            FoldTargetPlan::plan_fold(current, bar, None, current_ops, false, &mut mat)?
+        } else {
+            FoldTargetPlan::plan_refold(
+                current,
+                replace.then_some(FoldPrefix::Target(&*before)),
+                bar,
+                current_ops,
+                replace,
+                &mut mat,
+            )?
+        };
+        let mut budget = MemoryBudget::host_default();
+        let mut admitted = mat.admit(&mut budget)?;
+        let prep_target = target_plan.reserve(target, target_ops, &mut admitted)?;
+        let prep_before = match before_plan.reserve(before, current_ops, &mut admitted) {
+            Ok(active) => active,
+            Err(error) => {
+                if prep_target {
+                    target.finish_fold_targets(target_ops);
+                }
+                return Err(error);
+            }
+        };
+        let prep_current = match current_plan.reserve(current, current_ops, &mut admitted) {
+            Ok(active) => active,
+            Err(error) => {
+                if prep_before {
+                    before.finish_fold_targets(current_ops);
+                }
+                if prep_target {
+                    target.finish_fold_targets(target_ops);
+                }
+                return Err(error);
+            }
+        };
+        admitted.finish();
+        Ok((prep_target, prep_before, prep_current))
     }
 
     #[cold]
@@ -285,8 +580,47 @@ impl DataFrame {
 #[inline]
 fn str_cell_len(col: &Column, row: usize) -> usize {
     match &col.data {
-        ColumnData::Str(s, _) if row < s.len() => s.get(row).len(),
+        ColumnData::Str(s, _) if row < s.len() && col.is_valid(row) => s.get(row).len(),
         _ => 0,
+    }
+}
+
+/// Exact `(str_bytes, has_missing)` that a refold writes into `dst_col` row 0
+/// (or target last row) from `prefix` + `bar_col`.
+fn refold_cell_shape(
+    prefix: Option<&Column>,
+    bar_col: &Column,
+    dst_col: &Column,
+    op: CombineOp,
+    replace: bool,
+) -> (usize, bool) {
+    match prefix {
+        Some(pre) => {
+            let has_missing = !pre.is_valid(0) || !bar_col.is_valid(0);
+            let str_bytes = if has_missing {
+                0
+            } else if op == CombineOp::Keep {
+                str_cell_len(pre, 0)
+            } else {
+                str_cell_len(bar_col, 0)
+            };
+            (str_bytes, has_missing)
+        }
+        None if replace => {
+            let has_missing = !bar_col.is_valid(0);
+            let str_bytes = if has_missing { 0 } else { str_cell_len(bar_col, 0) };
+            (str_bytes, has_missing)
+        }
+        None => {
+            // Continuing in place on `dst_col` itself (`replace == false`).
+            let has_missing = !dst_col.is_valid(0) || !bar_col.is_valid(0);
+            let str_bytes = if has_missing || op == CombineOp::Keep {
+                0
+            } else {
+                str_cell_len(bar_col, 0)
+            };
+            (str_bytes, has_missing)
+        }
     }
 }
 
@@ -311,7 +645,7 @@ fn fold_source_shape(from: &Column, src_row: Option<usize>, op: CombineOp, respe
         Some(row) => !from.is_valid(row),
         None => from.has_missing(),
     };
-    let str_bytes = if respect_keep && op == CombineOp::Keep {
+    let str_bytes = if (respect_keep && op == CombineOp::Keep) || has_missing {
         0
     } else {
         match (&from.data, src_row) {

@@ -49,26 +49,76 @@ impl PyDt {
         })
     }
 
-    /// A column of one value per element, computed from the element's wall-clock
-    /// [`Civil`] view — decomposed ONCE per element, however many fields the value
-    /// reads; a NaT cell stays missing.
-    fn map_civil<T>(&self, f: impl Fn(&Civil) -> T) -> Vec<Option<T>> {
-        self.map_ns(|ns| f(&Tz::DATETIME_COLUMN.civil(ns))) // the UTC wall clock
-    }
-
-    /// As [`Self::map_civil`] for a value read from the raw instant itself.
-    fn map_ns<T>(&self, f: impl Fn(i64) -> T) -> Vec<Option<T>> {
-        self.ns().iter().map(|&ns| (ns != datetime::NAT).then(|| f(ns))).collect()
-    }
-
-    /// An int64 calendar-component column.
+    /// An int64 calendar-component column, admitted before allocating without an
+    /// intermediate `Vec<Option<i64>>`.
     fn map_i64(&self, f: impl Fn(&Civil) -> i64) -> PyResult<PySeries> {
-        self.wrap(Column::i64_from_options(self.map_civil(f)))
+        self.map_i64_ns(|ns| f(&Tz::DATETIME_COLUMN.civil(ns)))
     }
 
-    /// A bool calendar-predicate column.
+    fn map_i64_ns(&self, f: impl Fn(i64) -> i64) -> PyResult<PySeries> {
+        let ns = self.ns();
+        let n = ns.len();
+        let has_nulls = ns.contains(&datetime::NAT);
+        let kind = volas_core::BufferKind::FixedColumn {
+            dtype: volas_core::DType::I64,
+            rows: n,
+            spare: 0,
+            validity: if has_nulls {
+                volas_core::ValiditySpec::Bitmap { rows: n }
+            } else {
+                volas_core::ValiditySpec::None
+            },
+        };
+        let mut budget = volas_core::MemoryBudget::host_default();
+        let (plan, slot) = volas_core::MaterializationPlan::single("datetime component bytes", n, kind);
+        let mut admitted = plan.admit(&mut budget).map_err(pyerr)?;
+        let mut out = admitted.alloc_vec::<i64>(slot, n).map_err(pyerr)?;
+        for &x in ns {
+            out.push(if x == datetime::NAT { 0 } else { f(x) });
+        }
+        let validity = if has_nulls {
+            admitted
+                .alloc_validity_from_iter(slot, n, ns.iter().map(|&x| x != datetime::NAT))
+                .map_err(pyerr)?
+        } else {
+            Validity::dense()
+        };
+        admitted.finish();
+        self.wrap(Column::i64_with(out, validity).map_err(pyerr)?)
+    }
+
+    /// A bool calendar-predicate column, admitted before allocating without an
+    /// intermediate `Vec<Option<bool>>`.
     fn map_bool(&self, f: impl Fn(&Civil) -> bool) -> PyResult<PySeries> {
-        self.wrap(Column::bool_from_options(self.map_civil(f)))
+        let ns = self.ns();
+        let n = ns.len();
+        let has_nulls = ns.contains(&datetime::NAT);
+        let kind = volas_core::BufferKind::FixedColumn {
+            dtype: volas_core::DType::Bool,
+            rows: n,
+            spare: 0,
+            validity: if has_nulls {
+                volas_core::ValiditySpec::Bitmap { rows: n }
+            } else {
+                volas_core::ValiditySpec::None
+            },
+        };
+        let mut budget = volas_core::MemoryBudget::host_default();
+        let (plan, slot) = volas_core::MaterializationPlan::single("datetime predicate bytes", n, kind);
+        let mut admitted = plan.admit(&mut budget).map_err(pyerr)?;
+        let mut out = admitted.alloc_vec::<bool>(slot, n).map_err(pyerr)?;
+        for &x in ns {
+            out.push(x != datetime::NAT && f(&Tz::DATETIME_COLUMN.civil(x)));
+        }
+        let validity = if has_nulls {
+            admitted
+                .alloc_validity_from_iter(slot, n, ns.iter().map(|&x| x != datetime::NAT))
+                .map_err(pyerr)?
+        } else {
+            Validity::dense()
+        };
+        admitted.finish();
+        self.wrap(Column::bool_with(out, validity).map_err(pyerr)?)
     }
 
     /// A str calendar-name column.
@@ -85,19 +135,18 @@ impl PyDt {
 
     /// An int64 sub-second component column, read from the instant itself.
     fn sub_second(&self, f: impl Fn(i64) -> i64) -> PyResult<PySeries> {
-        self.wrap(Column::i64_from_options(self.map_ns(f)))
+        self.map_i64_ns(f)
     }
 
     /// A datetime column rounded on the `unit_ns` grid (the scalar kernel); a NaT
     /// cell stays NaT, an element whose result leaves the instant range raises.
     fn rounded(&self, unit_ns: i64, mode: Rounding) -> PyResult<PySeries> {
-        let out = self
-            .ns()
-            .iter()
-            .map(|&ns| {
-                if ns == datetime::NAT { Ok(ns) } else { Self::ts(ns).rounded_ns(unit_ns, mode) }
-            })
-            .collect::<PyResult<Vec<i64>>>()?;
+        let ns = self.ns();
+        let n = ns.len();
+        let mut out = volas_core::reserve_rows(n, "rounded datetime values").map_err(pyerr)?;
+        for &x in ns {
+            out.push(if x == datetime::NAT { x } else { Self::ts(x).rounded_ns(unit_ns, mode)? });
+        }
         self.wrap(Column::datetime(out))
     }
 }
@@ -299,10 +348,58 @@ impl PyDt {
     /// columns (pandas ``.dt.isocalendar()``); int64 columns, a NaT row is NA
     /// across all three.
     fn isocalendar(&self) -> PyResult<PyDataFrame> {
-        // one civil decomposition per element, read three times
-        let iso = self.map_civil(Civil::iso_calendar);
-        let part = |k: fn((i64, i64, i64)) -> i64| Column::i64_from_options(iso.iter().map(|c| c.map(k)));
-        let cols = vec![part(|c| c.0), part(|c| c.1), part(|c| c.2)];
+        let ns = self.ns();
+        let n = ns.len();
+        let has_nulls = ns.contains(&datetime::NAT);
+        let mut mat = volas_core::MaterializationPlan::new("isocalendar frame bytes", n);
+        let col_kind = volas_core::BufferKind::FixedColumn {
+            dtype: volas_core::DType::I64,
+            rows: n,
+            spare: 0,
+            validity: volas_core::ValiditySpec::None,
+        };
+        let year_slot = mat.push(col_kind, volas_core::SharingMode::Owned, volas_core::Lifetime::Persistent);
+        let week_slot = mat.push(col_kind, volas_core::SharingMode::Owned, volas_core::Lifetime::Persistent);
+        let day_slot = mat.push(col_kind, volas_core::SharingMode::Owned, volas_core::Lifetime::Persistent);
+        let valid_slot = has_nulls.then(|| {
+            mat.push(
+                volas_core::BufferKind::Overhead {
+                    bytes: volas_core::ValiditySpec::Bitmap { rows: n }.bytes(),
+                },
+                volas_core::SharingMode::Owned,
+                volas_core::Lifetime::Persistent,
+            )
+        });
+        let mut budget = volas_core::MemoryBudget::host_default();
+        let mut admitted = mat.admit(&mut budget).map_err(pyerr)?;
+        let mut years = admitted.alloc_vec::<i64>(year_slot, n).map_err(pyerr)?;
+        let mut weeks = admitted.alloc_vec::<i64>(week_slot, n).map_err(pyerr)?;
+        let mut days = admitted.alloc_vec::<i64>(day_slot, n).map_err(pyerr)?;
+        // One civil decomposition per element directly into the three output columns.
+        for &x in ns {
+            if x == datetime::NAT {
+                years.push(0);
+                weeks.push(0);
+                days.push(0);
+            } else {
+                let (y, w, d) = Tz::DATETIME_COLUMN.civil(x).iso_calendar();
+                years.push(y);
+                weeks.push(w);
+                days.push(d);
+            }
+        }
+        let validity = match valid_slot {
+            Some(slot) => admitted
+                .alloc_validity_from_iter(slot, n, ns.iter().map(|&x| x != datetime::NAT))
+                .map_err(pyerr)?,
+            None => Validity::dense(),
+        };
+        admitted.finish();
+        let cols = vec![
+            Column::i64_with(years, validity.clone()).map_err(pyerr)?,
+            Column::i64_with(weeks, validity.clone()).map_err(pyerr)?,
+            Column::i64_with(days, validity).map_err(pyerr)?,
+        ];
         let names = vec!["year".to_string(), "week".to_string(), "day".to_string()];
         let df = DataFrame::new(names, cols, Some(self.series.index().as_ref().clone()))
             .map_err(pyerr)?;

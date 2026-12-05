@@ -52,23 +52,17 @@ fn frame_window(
     for col in frame.columns() {
         col.require_numeric().map_err(pyerr)?;
     }
-    let h = frame.height();
-    volas_core::admit_column_bytes(h, frame.columns(), "windowed frame bytes", |c| match output {
-        WindowOutput::F64 => volas_core::dtype_storage_bytes(volas_core::DType::F64, h),
-        WindowOutput::I64 => volas_core::dtype_storage_bytes(volas_core::DType::I64, h)
-            .saturating_add(h.div_ceil(8) as u128),
-        WindowOutput::SameDType => {
-            let nullable = matches!(
-                c.dtype(),
-                volas_core::DType::I64 | volas_core::DType::I32 | volas_core::DType::Bool
-            );
-            volas_core::dtype_storage_bytes(c.dtype(), h)
-                .saturating_add(if nullable { h.div_ceil(8) as u128 } else { 0 })
-        }
-    })
-    .map_err(pyerr)?;
-    let wrapper = PyDataFrame::plain(frame.clone())?;
-    wrapper.map_cols(op)
+    let kind = match output {
+        WindowOutput::F64 => volas_core::WindowOutputKind::F64,
+        WindowOutput::I64 => volas_core::WindowOutputKind::I64,
+        WindowOutput::SameDType => volas_core::WindowOutputKind::SameDType,
+    };
+    crate::frame_transform::apply_column_op(
+        frame,
+        volas_core::ColumnOp::WindowAgg(kind),
+        "windowed frame bytes",
+        |pos, _| Ok(op(&PySeries { inner: frame.series_at(pos) })?.inner.into_data()),
+    )
 }
 
 impl PyRollingFrame {
