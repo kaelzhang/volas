@@ -300,13 +300,24 @@ impl DataFrame {
         state: Option<Vec<f64>>,
         before_last: Option<Vec<f64>>,
     ) {
+        self.set_computed_buffers(name, state.map(StateBuffer::from), before_last.map(StateBuffer::from));
+    }
+
+    /// Attach the endpoints of a completed continuation at the cache cursor.
+    #[doc(hidden)]
+    pub fn set_computed_buffers(
+        &mut self,
+        name: &str,
+        state: Option<StateBuffer>,
+        before_last: Option<StateBuffer>,
+    ) {
         let origin = self.origin;
         if let Some(meta) = self.computed.get_mut(name) {
             match meta.last_valid(origin) {
                 Some(at) => {
                     meta.state_at = at;
-                    meta.state_before_last = before_last.filter(|_| at > origin && state.is_some()).map(StateBuffer::from);
-                    meta.state = state.map(StateBuffer::from);
+                    meta.state_before_last = before_last.filter(|_| at > origin && state.is_some());
+                    meta.state = state;
                 }
                 None => {
                     meta.state = None;
@@ -337,40 +348,47 @@ impl DataFrame {
         step: impl FnOnce(&DataFrame, &[f64], usize, &mut [f64]) -> Option<f64>,
         finish: impl FnOnce(&mut ComputedMeta, &mut [Column], usize, usize, f64) -> Result<R>,
     ) -> Option<Result<R>> {
+        self.step_cached_buffer(name, |frame, prev, scratch| {
+            Ok(step(frame, prev, frame.origin, StateBuffer::scratch_words(scratch, prev.len())))
+        }, finish)
+    }
+
+    fn step_cached_buffer<R>(
+        &mut self,
+        name: &str,
+        step: impl FnOnce(&DataFrame, &StateBuffer, &mut Option<StateBuffer>) -> Result<Option<f64>>,
+        finish: impl FnOnce(&mut ComputedMeta, &mut [Column], usize, usize, f64) -> Result<R>,
+    ) -> Option<Result<R>> {
         let origin = self.origin;
         let meta = self.computed.get_mut(name)?;
         if !meta.resume_ready(origin) {
             return None;
         }
         let prev = meta.state.take()?;
-        let mut next = match meta.scratch.take() {
-            Some(next) if next.len() == prev.len() => next,
-            // A successful step publishes every word, so recycled buffers need no clearing.
-            _ => StateBuffer::from(vec![0.0; prev.len()]),
-        };
-        let out = step(self, &prev, origin, next.make_mut());
+        let mut next = meta.scratch.take();
+        let out = step(self, &prev, &mut next);
         let meta = self.computed.get_mut(name)?;
         match out {
             // The row is written first: the states advance only past a row the column
             // holds, so a write that fails leaves them as they were.
-            Some(value) => match finish(meta, &mut self.columns, origin, self.height, value) {
+            Ok(Some(value)) => match finish(meta, &mut self.columns, origin, self.height, value) {
                 Ok(done) => {
                     meta.scratch = meta.state_before_last.take();
                     meta.state_before_last = Some(prev);
-                    meta.state = Some(next);
+                    meta.state = next;
                     meta.state_at += 1;
                     Some(Ok(done))
                 }
                 Err(e) => {
                     meta.state = Some(prev);
-                    meta.scratch = Some(next);
+                    meta.scratch = next;
                     Some(Err(e))
                 }
             },
-            None => {
+            result => {
                 meta.state = Some(prev);
-                meta.scratch = Some(next);
-                None
+                meta.scratch = next;
+                result.err().map(Err)
             }
         }
     }
@@ -382,8 +400,20 @@ impl DataFrame {
         name: &str,
         step: impl FnOnce(&DataFrame, &[f64], usize, &mut [f64]) -> Option<f64>,
     ) -> Result<Option<f64>> {
+        self.resume_computed(name, |frame, prev, scratch| {
+            Ok(step(frame, prev, frame.origin, StateBuffer::scratch_words(scratch, prev.len())))
+        })
+    }
+
+    /// Advance resident state and publish it only after the value has been written.
+    #[doc(hidden)]
+    pub fn resume_computed(
+        &mut self,
+        name: &str,
+        step: impl FnOnce(&DataFrame, &StateBuffer, &mut Option<StateBuffer>) -> Result<Option<f64>>,
+    ) -> Result<Option<f64>> {
         let Some(pos) = self.name_to_idx.get(name).copied() else { return Ok(None); };
-        let value = self.step_cached_state(name, step, |meta, columns, origin, height, value| {
+        let value = self.step_cached_buffer(name, step, |meta, columns, origin, height, value| {
             let row = meta.valid_rows;
             write_cached_at(name, Some(meta), &mut columns[pos], (origin, height), (row, 1),
                 |column| write_scalar_value(name, column, row, value))?;
@@ -442,11 +472,17 @@ impl DataFrame {
     /// straight off the stored state instead of snapshotting a per-column copy.
     /// `None` if `name` is untracked or carries no state of its last valid row.
     pub fn computed_resume_state(&self, name: &str) -> Option<(&[f64], usize)> {
+        Some((self.computed_resume_buffer(name)?, self.origin))
+    }
+
+    /// Access the current continuation without freezing any live activity.
+    #[doc(hidden)]
+    pub fn computed_resume_buffer(&self, name: &str) -> Option<&StateBuffer> {
         let meta = self.computed.get(name)?;
         if !meta.resume_ready(self.origin) {
             return None;
         }
-        Some((meta.state.as_deref()?, self.origin))
+        meta.state.as_ref()
     }
 
     /// The absolute position of the row cached column `name`'s history starts at

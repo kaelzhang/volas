@@ -288,7 +288,7 @@ fn empty_tails_admit_state_and_missing_rows_preserve_minimum_history() {
         ("pvt", ind::pvt_resume_one(&missing, &v[..1], 0, &[1.; 3], &mut next)),
         ("nvi", ind::nvi_resume_one(&missing, &v[..1], 0, &[1.; 3], &mut next)),
         ("pvi", ind::pvi_resume_one(&missing, &v[..1], 0, &[1.; 3], &mut next)),
-        ("efi", ind::efi_resume_one(&missing, &v[..1], 5, 0, &[1.; 3], &mut next)),
+        ("efi", ind::efi_resume_one(&missing, &v[..1], 5, 0, &[1., 0., 0., 1.], &mut next)),
         ("wad", ind::wad_resume_one(&h[..1], &l[..1], &missing, 0, &[1.; 3], &mut next)),
     ] {
         if result.is_some() { rejected.push(name); }
@@ -417,9 +417,9 @@ fn raw_batch_resumes_with_invalid_extents_do_not_panic_or_append() {
             }
         }};
     }
-    declines!("ema/from", |out| raw::ema_resume(&data, 2, 3, &[3.0], &mut out));
-    declines!("ema/period", |out| raw::ema_resume(&data, 0, 1, &[3.0], &mut out));
-    declines!("smma", |out| raw::smma_resume(&data, 2, 3, &[3.0], &mut out));
+    declines!("ema/from", |out| raw::ema_resume(&data, 2, 3, &[3.0, 0.0, 0.0], &mut out));
+    declines!("ema/period", |out| raw::ema_resume(&data, 0, 1, &[3.0, 0.0, 0.0], &mut out));
+    declines!("smma", |out| raw::smma_resume(&data, 2, 3, &[3.0, 0.0, 0.0], &mut out));
     declines!("dema", |out| raw::dema_resume(&data, 0, 1, &[3.0; 2], &mut out));
     declines!("tema", |out| raw::tema_resume(&data, 0, 1, &[3.0; 3], &mut out));
     declines!("t3", |out| raw::t3_resume(&data, 0, 0.7, 1, &[3.0; 6], &mut out));
@@ -428,7 +428,7 @@ fn raw_batch_resumes_with_invalid_extents_do_not_panic_or_append() {
     declines!("trix", |out| raw::trix_resume(&data, 0, 1, &[3.0; 5], &mut out));
     declines!("nvi", |out| raw::nvi_resume(&data, &short, 1, &[3.0; 3], &mut out));
     declines!("pvi", |out| raw::pvi_resume(&data, &short, 1, &[3.0; 3], &mut out));
-    declines!("efi", |out| raw::efi_resume(&data, &short, 2, 1, &[3.0; 3], &mut out));
+    declines!("efi", |out| raw::efi_resume(&data, &short, 2, 1, &[3.0, 0.0, 0.0, 3.0], &mut out));
     declines!("asi", |out| raw::asi_resume(&short, &data, &data, &data, 2.0, 1, &[3.0; 4], &mut out));
     assert!(faults.is_empty(), "invalid extents panicked or changed output: {faults:?}");
 }

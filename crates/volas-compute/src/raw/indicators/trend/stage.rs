@@ -4,7 +4,7 @@
 use crate::guard::{ring_push, state_after, Order, Slide};
 use crate::raw::kernels;
 use super::generic::{FiniteKind, MaKind, RecursiveKind};
-use super::ma::{wma_initial, wma_row, WMA_STATE};
+use super::ma::{wma_initial, wma_row, SmoothingCodec, SmoothingState, WMA_STATE};
 
 mod bank;
 mod chained;
@@ -232,6 +232,30 @@ impl MaStage {
         state.len() == self.chained_len() && self.admits_state(&state[..self.state_len()])
     }
 
+    /// Read the activity of a seeded EMA in the stage's input units.
+    pub(crate) fn ema_activity(&self, state: &[f64]) -> Option<SmoothingState> {
+        if state.first().copied()? != self.period as f64 {
+            return None;
+        }
+        SmoothingCodec::ema(self.period).restore::<true>(state.get(1..1 + SmoothingCodec::WORDS)?)
+    }
+
+    /// Rebase a price EMA without scaling its encoded exponent or seed count.
+    pub(crate) fn rebase_ema(
+        &self,
+        state: &mut [f64],
+        from: volas_numeric::scale::ScalePower,
+        to: volas_numeric::scale::ScalePower,
+    ) -> Option<()> {
+        let end = 1 + SmoothingCodec::WORDS;
+        if state[0] == self.period as f64 {
+            let live = self.ema_activity(state)?;
+            live.shifted(to.exponent() - from.exponent()).write_snapshot(&mut state[1..end]);
+        }
+        volas_numeric::scale::rescale_slice(&mut state[end..], from, to);
+        Some(())
+    }
+
     /// Evaluate this stage's current output as a `Wide` value from its carried state,
     /// avoiding spurious `±inf` when an overshooting MA (DEMA/TEMA/T3) exceeds `f64::MAX`.
     /// Returns `None` if `state` does not have this stage's admitted shape and domain.
@@ -309,6 +333,11 @@ impl MaStage {
                     || crate::raw::indicators::hilbert::mama_within_magnitude(&state[1..end], limit);
                 kernel_ok && state[end..].iter().all(|w| w.abs() < limit)
             }
+            RecursiveKind::Ema => {
+                let end = 1 + SmoothingCodec::WORDS;
+                self.ema_activity(state).is_none_or(|live| live.value().abs() < limit)
+                    && state[end..].iter().all(|w| w.abs() < limit)
+            }
             RecursiveKind::Kama => state[1..].iter().enumerate()
                 .all(|(i, w)| (i == 2 && w.is_nan()) || w.abs() < limit),
             _ => state[1..].iter().all(|w| w.abs() < limit),
@@ -346,6 +375,9 @@ impl MaStage {
                 out[1] = volas_numeric::ieee::shift(out[1], shift);
                 out[2..4].copy_from_slice(&sum.scaled(shift).state());
                 scale(&mut out[4..own]);
+            }
+            RecursiveKind::Ema => {
+                self.rebase_ema(&mut out[..own], volas_numeric::scale::ScalePower::PLAIN, desired)?;
             }
             _ => scale(&mut out[1..own]),
         }
@@ -407,7 +439,7 @@ impl RecursiveKind {
 
     fn kernel_len(self) -> usize {
         match self {
-            Self::Ema => 1,
+            Self::Ema => SmoothingCodec::WORDS,
             Self::Dema => 2,
             Self::Tema | Self::Kama => 3,
             Self::Mama => crate::raw::indicators::MAMA_STATE_LEN,
@@ -506,7 +538,7 @@ impl RecursiveKind {
             kernel.copy_from_slice(&own[1..]);
             f64::NAN
         } else if self.is_ema_identity(p) {
-            kernel[0] = newest;
+            SmoothingState::plain(newest).write_snapshot(kernel);
             newest
         } else if seen < seed {
             self.seed(p, &rows.seed(), kernel)?
@@ -601,7 +633,7 @@ impl RecursiveKind {
         };
         let result = match self {
             Self::Ema if identity => input.to_vec(),
-            Self::Ema => kernels::sma_seeded_pass(input, p, kernels::ema_step(p), &mut raw),
+            Self::Ema => SmoothingCodec::ema(p).pass(input, &mut raw),
             Self::Dema => super::dema_pass(input, p, &mut raw),
             Self::Tema => super::tema_pass(input, p, &mut raw),
             Self::Kama => super::kama_pass(input, p, 0, &mut raw),
@@ -614,12 +646,14 @@ impl RecursiveKind {
         }
         let seed = self.seed_len(p);
         let mut kernels = raw.points.cursor();
+        let mut identity_words = [0.0; SmoothingCodec::WORDS];
         for end in requested.into_iter().chain(data.len().saturating_sub(1).max(1)..=data.len()) {
             let count = rows.before(end);
             let kernel = if count < seed {
                 None
             } else if identity {
-                Some(&input[count - 1..count])
+                SmoothingState::plain(input[count - 1]).write_snapshot(&mut identity_words);
+                Some(identity_words.as_slice())
             } else if count == input.len() {
                 Some(raw.after.as_deref()?)
             } else if count + 1 == input.len() {

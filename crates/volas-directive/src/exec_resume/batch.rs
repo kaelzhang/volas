@@ -19,7 +19,10 @@ pub(super) fn recursive_pass(df: Frame<'_>, cmd: &BoundCommand, marks: &[usize],
     }
     let complete = Operands::over(df, cmd.series, 0, views);
     if complete.len() < 2 { return Ok(None); }
-    let seed = crate::lookback::warm_span(cmd.spec.lookback_of(cmd.args)) / 2;
+    let seed = super::smoothing::codec(cmd.name, cmd.sub, cmd.args).map_or_else(
+        || crate::lookback::warm_span(cmd.spec.lookback_of(cmd.args)) / 2,
+        |codec| codec.layout().seed_rows,
+    );
     let first = if periodic { marks.partition_point(|&end| rows.before(end) < seed) } else { 0 };
     let marks = &marks[first..];
     let plan = if periodic { capture } else {
@@ -68,6 +71,12 @@ pub(super) fn compute(
     let p = |i| arg_usize(cmd.args, i);
     let close = || ops.f64(0, "close");
     let origin = ops.origin();
+    if let Some(codec) = super::smoothing::codec(cmd.name, cmd.sub, cmd.args) {
+        let prices = close()?;
+        return KernelPass::try_run_in(marks, planned_words, ops.frame().storage().copied(), |s| {
+            codec.bound_pass(&prices, s)
+        });
+    }
     match (cmd.name, cmd.sub) {
         ("rocr100", _) => {
             let values = ind::rocr100(&close()?, p(0));
@@ -83,10 +92,9 @@ pub(super) fn compute(
             let x = close()?;
             KernelPass::try_run_in(marks, planned_words, ops.frame().storage().copied(), |s| ind::cmo_pass_with(&x, p(0), ops.all_bounded(), s))
         }
-        ("ema" | "dema" | "tema" | "kama" | "t3" | "mama" | "rsi", _) => {
+        ("dema" | "tema" | "kama" | "t3" | "mama" | "rsi", _) => {
             let x = close()?;
             KernelPass::try_run_in(marks, planned_words, ops.frame().storage().copied(), |s| match cmd.name {
-                "ema" => ind::ema_pass(&x, p(0), s),
                 "dema" => ind::dema_pass(&x, p(0), s),
                 "tema" => ind::tema_pass(&x, p(0), s),
                 "kama" => ind::kama_pass(&x, p(0), origin, s),

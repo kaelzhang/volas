@@ -38,6 +38,7 @@ pub(crate) use mavp::values as mavp_values;
 pub(crate) mod prefix;
 mod resume;
 mod scalar;
+mod smoothing;
 mod states;
 mod batch;
 pub(crate) mod state;
@@ -51,6 +52,7 @@ pub(crate) use history::propagate_memory;
 pub use initial_state::initial_state;
 pub use resume::execute_resume;
 pub use scalar::{execute_resume_step, ResumeScratch};
+pub use smoothing::{resume_smoothing_cache, step_smoothing_cache, uses_smoothing_cache, SmoothingResume};
 pub use states::{capture as capture_states, execute_with_states, execute_with_states_and_anchors, execute_with_states_and_anchors_in, execute_for_cache, WithStates};
 pub(crate) use window::composite_causal_pass;
 

@@ -451,7 +451,7 @@ fn a_malformed_state_or_argument_declines() {
     // missing row too
     let mut empty: [f64; 0] = [];
     assert!(
-        volas_compute::indicators::ema_resume_one(&[f64::NAN], 3, 0, &[1.0], &mut empty).is_none()
+        volas_compute::indicators::ema_resume_one(&[f64::NAN], 3, 0, &[1.0, 0.0, 0.0], &mut empty).is_none()
     );
     // a flat window's standard deviation is zero
     let flat = [5.0; 8];

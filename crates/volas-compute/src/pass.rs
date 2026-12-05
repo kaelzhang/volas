@@ -664,7 +664,7 @@ mod snapshot_tests {
 
     #[test]
     fn captured_seeded_smoothing_preserves_sampled_rows_and_states() {
-        use crate::raw::kernels;
+        use crate::raw::indicators::SmoothingCodec;
         for mode in ["clean", "leading", "interior", "infinite"] {
             let data: Vec<_> = (0..2200).map(|i| {
                 if mode == "leading" && i < 46 || mode == "interior" && i % 19 == 0 { f64::NAN }
@@ -674,14 +674,14 @@ mod snapshot_tests {
             for view in [data.clone(), data.iter().step_by(2).copied().collect(), data.iter().rev().step_by(2).copied().collect()] {
                 for period in [0, 1, 20, 1000, 3000].map(std::hint::black_box) {
                     for wilder in [false, true] {
-                        let step = if wilder { kernels::wilder_step(period) } else { kernels::ema_step(period) };
+                        let codec = if wilder { SmoothingCodec::wilder(period) } else { SmoothingCodec::ema(period) };
                         let marks: Vec<_> = (16..view.len()).step_by(16).collect();
                         let mut states = States::with_marks(marks);
-                        let actual = kernels::sma_seeded_pass(&view, period, step, &mut states);
-                        let expected = kernels::sma_seeded_pass(&view, period, step, &mut ());
+                        let actual = codec.pass(&view, &mut states);
+                        let expected = codec.pass(&view, &mut ());
                         assert_eq!(actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{mode}, period{period}, wilder{wilder}, length{}", view.len());
                         for (end, words) in states.points.iter() {
-                            assert_eq!(words[0].to_bits(), expected[end - 1].to_bits());
+                            assert_eq!(codec.restore::<false>(words).unwrap().value().to_bits(), expected[end - 1].to_bits());
                         }
                     }
                 }

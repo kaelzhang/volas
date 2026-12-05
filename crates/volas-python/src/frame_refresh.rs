@@ -185,11 +185,21 @@ impl PyDataFrame {
             // the state as of it; the last two states are kept. Passing the row the next
             // drop of a bounded frame's head keeps, it leaves the checkpoint there.
             let pending = self.pending_row(name, node, reach, vr);
+            let smoothing = volas_directive::exec::uses_smoothing_cache(node);
+            if smoothing && height - vr > 1
+                && self.resume_smoothing(name, node, (vr, height, since, held), pending)?
+            {
+                return Ok(());
+            }
             let mut row = vr;
             while row < height {
-                let value = self.inner.resume_computed_value(name, |live, prev, _, next| {
-                    step_row(live, node, prev, (row, since), next)
-                }).map_err(pyerr)?;
+                if smoothing && pending == Some(origin + row)
+                    && self.resume_smoothing(name, node, (row, row + 1, since, held), pending)?
+                {
+                    row += 1;
+                    continue;
+                }
+                let value = self.resume_smoothing_or_step(name, node, (row, since), None, smoothing)?;
                 let Some(_) = value else { break };
                 if pending == Some(self.inner.origin() + row) {
                     self.keep_pending(name, node, row + 1, held)?;
@@ -305,17 +315,10 @@ impl PyDataFrame {
     ) -> PyResult<()> {
         let off = led.height() - height;
         let mut row = vr;
-        if warm && vr + off >= node.resume_inputs() && self.inner.computed_resume_state(name).is_some() {
+        if warm && vr + off >= node.resume_inputs() && self.inner.computed_resume_buffer(name).is_some() {
+            let smoothing = volas_directive::exec::uses_smoothing_cache(node);
             while row < height {
-                let value = self.inner.resume_computed_value(name, |_, prev, _, next| {
-                    step_row(
-                        led,
-                        node,
-                        prev,
-                        (row + off, since),
-                        next,
-                    )
-                }).map_err(pyerr)?;
+                let value = self.resume_smoothing_or_step(name, node, (row + off, since), Some(led), smoothing)?;
                 let Some(_) = value else { break };
                 row += 1;
             }
@@ -380,6 +383,27 @@ impl PyDataFrame {
             .map_err(pyerr)
     }
 
+    fn resume_smoothing_or_step(
+        &mut self,
+        name: &str,
+        node: &Ast,
+        position: (usize, usize),
+        led: Option<&DataFrame>,
+        smoothing: bool,
+    ) -> PyResult<Option<f64>> {
+        if smoothing {
+            let value = self.inner.resume_computed(name, |live, prev, next| {
+                volas_directive::exec::step_smoothing_cache(led.unwrap_or(live), node, position, prev, next)
+            }).map_err(pyerr)?;
+            if value.is_some() {
+                return Ok(value);
+            }
+        }
+        self.inner.resume_computed_value(name, |live, prev, _, next| {
+            step_row(led.unwrap_or(live), node, prev, position, next)
+        }).map_err(pyerr)
+    }
+
     /// The absolute row whose checkpoint the next drop of a bounded frame's head keeps for
     /// cached recursion `name`, when it is not kept yet: the drop keeps the
     /// frame's last `capacity` rows of twice that, so its head is `capacity` rows on.
@@ -411,6 +435,34 @@ impl PyDataFrame {
             .transpose().map_err(pyerr)?.flatten();
         self.inner.set_computed_pending(name, cp);
         Ok(())
+    }
+
+    /// Advance a block using one live recursive average, then publish its pre-admitted endpoints.
+    fn resume_smoothing(
+        &mut self,
+        name: &str,
+        node: &Ast,
+        (from, height, since, whole): (usize, usize, usize, bool),
+        pending: Option<usize>,
+    ) -> PyResult<bool> {
+        use volas_directive::exec::{checkpoint, resume_smoothing_cache};
+        let origin = self.inner.origin();
+        let Some(prior) = self.inner.computed_resume_buffer(name) else { return Ok(false); };
+        let mark = pending.and_then(|row| row.checked_sub(origin))
+            .map(|row| row + 1).filter(|&end| end > from && end <= height);
+        let Some(resumed) = resume_smoothing_cache(&self.inner, node, prior, from..height, since, mark)
+            .map_err(pyerr)? else { return Ok(false); };
+        let kept = if let Some(end) = mark {
+            checkpoint(&self.inner, node, resumed.marked, end, whole).map_err(pyerr)?
+        } else {
+            None
+        };
+        self.inner.update_computed_tail(name, from, &resumed.output).map_err(pyerr)?;
+        self.inner.set_computed_buffers(name, Some(resumed.final_state), Some(resumed.before_last));
+        if mark.is_some() {
+            self.inner.set_computed_pending(name, kept);
+        }
+        Ok(true)
     }
 
     /// Resume cached column `name` from its carried state over its stale rows `[from,

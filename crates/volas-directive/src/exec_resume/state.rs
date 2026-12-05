@@ -368,12 +368,13 @@ fn kernel_admits(cmd: &BoundCommand, kernel: &[f64]) -> bool {
     if kernel.is_empty() && cmd.spec.history(cmd.args) == crate::spec::History::Recursive {
         return true;
     }
+    if let Some(codec) = super::smoothing::codec(cmd.name, cmd.sub, cmd.args) {
+        return codec.restore_bound(kernel).is_some();
+    }
     let p = |i| arg_usize(cmd.args, i);
     match (cmd.name, cmd.sub) {
         ("avgprice" | "medprice" | "typprice" | "wclprice" | "tr" | "bop", _)
         | ("mom" | "roc" | "rocp" | "rocr" | "rocr100", _) => kernel.is_empty(),
-        ("ema", _) | ("keltner", None) => ind::ema_state_admits(kernel),
-        ("smma", _) => ind::smma_state_admits(kernel),
         ("dema", _) => ind::dema_state_admits(kernel),
         ("tema", _) => ind::tema_state_admits(kernel),
         ("t3", _) => ind::t3_state_admits(kernel),
@@ -795,12 +796,44 @@ pub(super) fn chain_node<'a>(chain: &'a [f64], at: &mut usize, span: usize) -> O
     Some((state, ring))
 }
 
+pub(super) fn smoothing_kernel<'a>(cmd: &BoundCommand, words: &'a [f64]) -> Option<&'a [f64]> {
+    let state = Node::read(words)?;
+    (state.reach == 0 && state.header_of(cmd, true)).then_some(state.kernel)
+}
+
+/// Advance one scalar average with no scratch copy of its checkpoint.
+pub(super) fn smoothing_step(
+    cmd: &BoundCommand, codec: volas_compute::raw::indicators::SmoothingCodec, words: &[f64], next: &mut [f64],
+    read: impl FnOnce() -> Option<f64>,
+) -> Option<f64> {
+    let prev = Node::read(words)?;
+    if next.len() != words.len() || !prev.header_of(cmd, true) {
+        return None;
+    }
+    let price = read()?;
+    if prev.kernel.is_empty() {
+        if !volas_compute::missing::is_missing(price) || !prev.complete_tail() {
+            return None;
+        }
+        next.copy_from_slice(words);
+        return Some(f64::NAN);
+    }
+    let after = 6 + prev.kernel.len();
+    let value = super::smoothing::step(codec, price, prev.kernel, &mut next[6..after])?;
+    next[..6].copy_from_slice(&words[..6]);
+    next[after..].fill(0.0);
+    Some(value)
+}
+
 /// Step a node directly through the plan's scalar operand reader. Scratch lives after
 /// the tails in the serialized buffer and is zeroed before publishing the new state.
 pub(super) fn planned_step(
     df: &DataFrame, cmd: &BoundCommand, words: &[f64], row: usize, next: &mut [f64],
     mut read: impl FnMut(usize, &str, usize) -> Option<f64>,
 ) -> Option<f64> {
+    if let Some(codec) = super::smoothing::codec(cmd.name, cmd.sub, cmd.args) {
+        return smoothing_step(cmd, codec, words, next, || read(0, "close", row));
+    }
     let prev = Node::read(words)?;
     let recursive = cmd.spec.history(cmd.args) == crate::spec::History::Recursive;
     if next.len() != words.len() || !prev.header_of(cmd, recursive)

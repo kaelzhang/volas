@@ -83,10 +83,10 @@ fn smma_one_skips_missing_inputs_and_resumes() {
         let mut tail = Vec::new();
         let end = ind::smma_resume(&x, 1, from, &state, &mut tail).unwrap();
         same(&tail, &want[from..]);
-        same(&end, &[-0.]);
+        same(&end, &[-0., 0., 0.]);
         let mut live = state;
         for row in from..x.len() {
-            let mut next = [0.];
+            let mut next = [0.; ind::SmoothingCodec::WORDS];
             same(&[ind::smma_resume_one(&x, 1, row, &live, &mut next).unwrap()], &want[row..=row]);
             live.copy_from_slice(&next);
         }

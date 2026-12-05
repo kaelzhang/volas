@@ -62,102 +62,42 @@ fn seed_mean_wide(data: &[f64], last: usize, period: usize) -> f64 {
     volas_numeric::algebra::wide_ordered_mean(data[..=last].iter().copied().filter(|x| !x.is_nan()), period as f64)
 }
 
-/// SMA-seeded recursive smoother — the shape TA-Lib uses for EMA / Wilder. The
-/// first output, at the `period`-th finite value, is the SMA of the first `period`
-/// finite values ([`sma_seed`]); thereafter `prev = step(prev, x)` per row. Leading `NaN`
-/// in `data` (e.g. `tr[0]`) is skipped for seeding; rows before the seed are warm-up
-/// `NaN`. The `step` is one of [`smoothing`]'s TA-Lib steps.
+/// SMA-seeded EMA used inside the MACD kernel. The compact standalone
+/// moving average carries its activity through the smoothing codec.
 #[inline]
 fn sma_seeded(data: &[f64], period: usize, step: Seeded) -> Vec<f64> {
-    sma_seeded_pass(data, period, step, &mut ())
+    if period == 0 { return vec![f64::NAN; data.len()]; }
+    if period == 1 { return data.iter().copied().map(smoothing::ema_identity).collect(); }
+    let mut out = vec![f64::NAN; data.len()];
+    let Some((seed_row, seed)) = sma_seed(data, period) else { return out; };
+    out[seed_row] = seed;
+    let mut prev = seed;
+    for (price, slot) in data[seed_row + 1..].iter().copied().zip(&mut out[seed_row + 1..]) {
+        prev = smoothing::ema_blend_plain(prev, price, step.0);
+        *slot = prev;
+    }
+    if !prev.is_finite() {
+        ema_tested(&data[seed_row + 1..], step, seed, &mut out[seed_row + 1..]);
+    }
+    out
 }
 
-/// A seeded smoother's step: the tested one ([`smoothing`]) and its plain expression.
 #[derive(Clone, Copy)]
-pub(crate) enum Seeded {
-    /// EMA by factor. A seeded pass handles unit weight before looping.
-    Ema(f64),
-    /// Wilder's average ([`smoothing::Wilder`]).
-    Wilder(smoothing::Wilder),
-}
+pub(crate) struct Seeded(f64);
 
 impl Seeded {
-    /// One step, tested ([`smoothing`]'s rescue).
     #[inline(always)]
     pub(crate) fn step(self, prev: f64, x: f64) -> f64 {
-        match self {
-            Seeded::Ema(k) => smoothing::ema_blend(prev, x, k),
-            Seeded::Wilder(w) => w.step(prev, x),
-        }
+        smoothing::ema_blend(prev, x, self.0)
     }
-
-    /// One step in plain arithmetic ([`smoothing::ema_plain`]).
-    #[inline(always)]
-    fn plain(self, prev: f64, x: f64) -> f64 {
-        match self {
-            Seeded::Ema(k) => smoothing::ema_blend_plain(prev, x, k),
-            Seeded::Wilder(w) => w.plain(prev, x),
-        }
-    }
-}
-
-/// Seeded smoother publishing its terminal states from the value loop: plain steps, and
-/// — where the final value tells an overflow on the way — the tested ones.
-pub(crate) fn sma_seeded_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, step: Seeded, states: &mut S) -> Vec<f64> {
-    if period <= 1 && matches!(step, Seeded::Ema(_)) {
-        return ema_short_pass(data, period, states);
-    }
-    let Some(mut out) = states.output(data.len(), f64::NAN) else { return Vec::new(); };
-    sma_seeded_with::<false, S>(data, period, step, states, &mut out);
-    if out.last().is_some_and(|v| !v.is_finite()) {
-        sma_seeded_tested(data, period, step, states, &mut out);
-    }
-    out
-}
-
-#[inline(never)]
-fn ema_short_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, states: &mut S) -> Vec<f64> {
-    if period == 0 { return vec![f64::NAN; data.len()]; }
-    let out: Vec<_> = data.iter().copied().map(smoothing::ema_identity).collect();
-    if S::CAPTURE {
-        if let Some(start) = data.iter().position(|x| !x.is_nan()) {
-            record_smoothing_states(&out, start, states);
-        }
-    }
-    out
 }
 
 #[cold]
 #[inline(never)]
-fn sma_seeded_tested<S: crate::pass::StateSink>(data: &[f64], period: usize, step: Seeded, states: &mut S, out: &mut [f64]) {
-    states.restart();
-    sma_seeded_with::<true, S>(data, period, step, states, out);
-}
-
-#[inline(always)]
-fn sma_seeded_with<const TESTED: bool, S: crate::pass::StateSink>(data: &[f64], period: usize, step: Seeded, states: &mut S, out: &mut [f64]) {
-    let step = |prev: f64, x: f64| if TESTED { step.step(prev, x) } else { step.plain(prev, x) };
-    let n = data.len();
-    let Some((si, seed)) = sma_seed(data, period) else { return };
-    let mut prev = seed;
-    out[si] = prev;
-    for i in (si + 1)..n {
-        prev = step(prev, data[i]);
-        out[i] = prev;
-    }
-    if S::CAPTURE {
-        // Stored recurrence values are the states of this producing pass. Publish
-        // only requested marks and seeded terminal rows, outside its numerical loop.
-        record_smoothing_states(out, si, states);
-    }
-}
-
-fn record_smoothing_states(out: &[f64], mut from: usize, states: &mut impl crate::pass::StateSink) {
-    let n = out.len();
-    while from < n {
-        let end = states.next_end(from + 1, n);
-        states.record(end - 1, n, |words| words.push(out[end - 1]));
-        from = end;
+fn ema_tested(data: &[f64], step: Seeded, mut prev: f64, out: &mut [f64]) {
+    for (price, slot) in data.iter().copied().zip(out) {
+        prev = step.step(prev, price);
+        *slot = prev;
     }
 }
 
@@ -167,24 +107,17 @@ fn record_smoothing_states(out: &[f64], mut from: usize, states: &mut impl crate
 /// bit for bit.
 pub(crate) fn sma_seeded_last(data: &[f64], period: usize, step: Seeded) -> Option<f64> {
     let (si, seed) = sma_seed(data, period)?;
-    if period == 1 && matches!(step, Seeded::Ema(_)) {
+    if period == 1 {
         return data.last().copied().map(smoothing::ema_identity);
     }
     Some(data[si + 1..].iter().fold(seed, |prev, &x| step.step(prev, x)))
-}
-
-/// Wilder's smoothing step over `period` ([`smoothing::Wilder`]) as a closure for
-/// [`sma_seeded`] / [`sma_seeded_last`].
-#[inline]
-pub(crate) fn wilder_step(period: usize) -> Seeded {
-    Seeded::Wilder(smoothing::Wilder::new(period))
 }
 
 /// The EMA step over `period` ([`smoothing::ema`]) for [`sma_seeded`] /
 /// [`sma_seeded_last`].
 #[inline]
 pub(crate) fn ema_step(period: usize) -> Seeded {
-    Seeded::Ema(smoothing::ema_k(period))
+    Seeded(smoothing::ema_k(period))
 }
 
 /// Wilder's smoothing (RMA), TA-Lib ATR / RSI / ADX arithmetic:
@@ -192,19 +125,7 @@ pub(crate) fn ema_step(period: usize) -> Seeded {
 /// SMA-seeded. The division stays on the recurrence, as in TA-Lib's source.
 #[inline]
 pub fn wilder(data: &[f64], period: usize) -> Vec<f64> {
-    if period == 1 {
-        return data.to_owned();
-    }
-    sma_seeded(data, period, wilder_step(period))
-}
-
-/// Carried state of [`wilder`], including its period-one identity before seeding
-/// arithmetic can change a negative zero. Public wrappers remove missing rows.
-pub(crate) fn wilder_last(data: &[f64], period: usize) -> Option<f64> {
-    if period == 1 {
-        return data.iter().any(|x| !x.is_nan()).then(|| *data.last().unwrap());
-    }
-    sma_seeded_last(data, period, wilder_step(period))
+    smoothing::SmoothingCodec::wilder(period).pass(data, &mut ())
 }
 
 /// Fused `ema(fast) - ema(slow)` (the MACD line) in a single pass. The two

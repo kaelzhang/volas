@@ -15,6 +15,8 @@ use volas_core::{Result, VolasError};
 use volas_time::Span;
 
 pub use crate::exec_resume::plan::DirectiveExecPlan;
+#[doc(hidden)]
+pub use crate::exec_resume::{resume_smoothing_cache, step_smoothing_cache, uses_smoothing_cache, SmoothingResume};
 
 /// Execute a directive node against `df`.
 ///

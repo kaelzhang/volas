@@ -124,15 +124,15 @@ fn a_resume_declines_a_state_of_another_length() {
         ("adosc", 5, Box::new(|s, o| pubd::adosc_resume(h, l, c, v, 3, 10, from, s, o))),
         ("asi", 4, Box::new(|s, o| pubd::asi_resume(c, h, l, c, 3.0, from, s, o))),
         ("dema", 2, Box::new(|s, o| pubd::dema_resume(c, 5, from, s, o))),
-        ("efi", 3, Box::new(|s, o| pubd::efi_resume(c, v, 5, from, s, o))),
-        ("ema", 1, Box::new(|s, o| pubd::ema_resume(c, 5, from, s, o))),
+        ("efi", 4, Box::new(|s, o| pubd::efi_resume(c, v, 5, from, s, o))),
+        ("ema", pubd::SmoothingCodec::WORDS, Box::new(|s, o| pubd::ema_resume(c, 5, from, s, o))),
         ("macd", 2, Box::new(|s, o| pubd::macd_resume(c, 3, 6, from, s, o))),
         ("macd_signal", 5, Box::new(|s, o| pubd::macd_signal_resume(c, 3, 6, 4, true, from, s, o))),
         ("nvi", 3, Box::new(|s, o| pubd::nvi_resume(c, v, from, s, o))),
         ("obv", 4, Box::new(|s, o| pubd::obv_resume(c, v, from, s, o))),
         ("pvi", 3, Box::new(|s, o| pubd::pvi_resume(c, v, from, s, o))),
         ("pvt", 4, Box::new(|s, o| pubd::pvt_resume(c, v, from, s, o))),
-        ("smma", 1, Box::new(|s, o| pubd::smma_resume(c, 5, from, s, o))),
+        ("smma", pubd::SmoothingCodec::WORDS, Box::new(|s, o| pubd::smma_resume(c, 5, from, s, o))),
         ("t3", 6, Box::new(|s, o| pubd::t3_resume(c, 5, 0.7, from, s, o))),
         ("tema", 3, Box::new(|s, o| pubd::tema_resume(c, 5, from, s, o))),
         ("trix", 5, Box::new(|s, o| pubd::trix_resume(c, 5, from, s, o))),
@@ -159,8 +159,10 @@ fn a_resume_declines_a_state_of_another_length() {
             let mut state = vec![1.0; len];
             if len == *own {
                 match *name {
+                    "ema" | "smma" => state[1..].fill(0.0),
                     "trix" => state[3..5].fill(0.0),
-                    "asi" | "efi" => state[1] = 0.0,
+                    "asi" => state[1] = 0.0,
+                    "efi" => state[1..3].fill(0.0),
                     "ad" | "obv" | "pvt" | "wad" | "plus_dm" | "minus_dm" => state[1..3].copy_from_slice(&volas_numeric::scale::ScalePower::LOWERED.encode()),
                     "adosc" | "macd_signal" | "plus_di" | "minus_di" | "dx" | "adx" | "adxr" => state[3..5].copy_from_slice(&volas_numeric::scale::ScalePower::LOWERED.encode()),
                     "tsi" => state[4..6].copy_from_slice(&volas_numeric::scale::ScalePower::LOWERED.encode()),
@@ -178,7 +180,10 @@ fn a_resume_declines_a_state_of_another_length() {
     }
     // the raw kernels of the always-resuming lines take their state as the array it is
     let mut out = Vec::new();
-    assert_eq!(ind::ema_resume(c, 5, from, &[c[from - 1]], &mut out).unwrap().len(), 1);
+    assert_eq!(
+        ind::ema_resume(c, 5, from, &[c[from - 1], 0.0, 0.0], &mut out).unwrap().len(),
+        ind::SmoothingCodec::WORDS,
+    );
     assert_eq!(ind::t3_resume(c, 5, 0.7, from, &[1.0; 6], &mut out).unwrap().len(), 6);
 }
 

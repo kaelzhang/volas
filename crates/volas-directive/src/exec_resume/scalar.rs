@@ -57,6 +57,14 @@ pub fn execute_resume_step(
         || !super::holds_operands(df, node, row, since) {
         return None;
     }
+    if let crate::types::Continuation::Own(cmd) = node.continuation() {
+        let bc = bound(cmd);
+        if let Some(codec) = super::smoothing::codec(bc.name, bc.sub, bc.args) {
+            return super::state::smoothing_step(&bc, codec, prev_state, next, || {
+                super::row::operand(df, cmd, 0, "close", row, &|_, _| None)
+            });
+        }
+    }
     let staged = scratch.staged(prev_state.len());
     let value = match node.continuation() {
         crate::types::Continuation::Chain(_) => super::chain::step(df, node, prev_state, row, staged),
@@ -88,8 +96,6 @@ pub(super) fn step_of(
     let pair = || Some((views[0]?, views[1]?));
     let hlc = || Some((views[0]?, views[1]?, views[2]?));
     match (name, sub) {
-        ("ema", _) => ind::ema_resume_one(close()?, p(0), row, prev, next),
-        ("smma", _) => ind::smma_resume_one(close()?, p(0), row, prev, next),
         ("rsi", _) => ind::rsi_resume_one(close()?, p(0), row, prev, next),
         ("cmo", _) => ind::cmo_resume_one(close()?, p(0), row, prev, next),
         ("atr" | "natr", _) => {
@@ -195,7 +201,6 @@ pub(super) fn step_of(
             ind::kcw_resume_one(c, h, l, p(0), p(1), arg_f64(args, 2), row, prev, next)
         }
         // the middle line is the EMA of close
-        ("keltner", None) => ind::ema_resume_one(close()?, p(0), row, prev, next),
         ("keltner", Some(band)) => {
             let (h, l, c) = hlc()?;
             let upper = band == "upper";

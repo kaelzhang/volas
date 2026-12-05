@@ -3,7 +3,7 @@
 use volas_numeric::scale::{ScalePower, Magnitude, ScaledState};
 use volas_numeric::wide::Wide;
 use super::{ATR_WORDS, Atr, atr_final_state, atr_fold, atr_project, atr_resume_at, atr_resume_project, kcw_value, natr_value, smoothing, tr_value};
-use super::super::ema_final_state;
+use super::super::SmoothingCodec;
 
 impl Atr {
     #[inline]
@@ -27,18 +27,8 @@ impl Atr {
 }
 
 fn ema_seed(close: &[f64], period: usize) -> Option<(usize, ScaledState<1>)> {
-    if period == 0 { return None; }
-    let lead = close.iter().take_while(|x| x.is_nan()).count();
-    let end = lead.checked_add(period)?;
-    let seed = close.get(..end)?;
-    let scale = ScalePower::PLAIN.for_step(Magnitude::ZERO, Magnitude::peak(seed));
-    let value = if scale.is_plain() {
-        ema_final_state(seed, period)?[0]
-    } else {
-        let seed: Vec<_> = seed.iter().map(|&x| scale.input(x)).collect();
-        ema_final_state(&seed, period)?[0]
-    };
-    Some((end, ScaledState::scaled([value], scale)))
+    let (row, state) = SmoothingCodec::ema(period).start(close)?;
+    Some((row + 1, state.scaled()))
 }
 
 #[inline]

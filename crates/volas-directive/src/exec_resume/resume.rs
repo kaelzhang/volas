@@ -174,6 +174,9 @@ pub(super) fn resume_rows(
     prefix: super::prefix::Use,
 ) -> Result<Option<Vec<f64>>> {
     let (name, sub, args) = (cmd.name, cmd.sub, cmd.args);
+    if let Some(codec) = super::smoothing::codec(name, sub, args) {
+        return super::smoothing::resume(codec, ops, from_row, prev_state, out);
+    }
     let close = || ops.f64(0, "close");
     Ok(match (name, sub) {
         ("mavp", _) => {
@@ -264,16 +267,6 @@ pub(super) fn resume_rows(
             let close = continued!(super::propagate_memory(ops.f64(2, "close"))?);
             ind::kcw_resume(&close, &high, &low, arg_usize(args, 0), arg_usize(args, 1),
                             arg_f64(args, 2), from_row, prev_state, out)
-        }
-        // Keltner Channels (Group B): middle resumes the EMA; bands resume the EMA + ATR pair.
-        ("keltner", None) => {
-            ind::ema_resume(
-                &continued!(super::propagate_memory(ops.f64(0, "close"))?),
-                arg_usize(args, 0),
-                from_row,
-                continued!(shape(prev_state)),
-                out,
-            )
         }
         ("keltner", Some(sub)) => {
             let high = continued!(super::propagate_memory(ops.f64(0, "high"))?);
@@ -370,26 +363,6 @@ pub(super) fn resume_rows(
             )
         }
 
-        // EMA-recursion family — resume each carried sub-EMA from its last value (skipping
-        // the SMA seed), bit-identical to the full kernel's steady-state recurrence.
-        ("ema", _) => {
-            ind::ema_resume(
-                &continued!(super::propagate_memory(close())?),
-                arg_usize(args, 0),
-                from_row,
-                continued!(shape(prev_state)),
-                out,
-            )
-        }
-        ("smma", _) => {
-            ind::smma_resume(
-                &continued!(super::propagate_memory(close())?),
-                arg_usize(args, 0),
-                from_row,
-                continued!(shape(prev_state)),
-                out,
-            )
-        }
         ("dema", _) => {
             ind::dema_resume(
                 &continued!(super::propagate_memory(close())?),

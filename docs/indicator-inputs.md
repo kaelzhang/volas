@@ -32,6 +32,15 @@ requested row. The EMA cascade step (`ema_cascade_step`) takes its period as a
 has seeded, including when a NaN delays the first stage's seed. A NaN supplied
 to an already seeded raw recursive stage participates in its IEEE arithmetic.
 
+EMA, SMMA, `ma` with EMA, and the Keltner middle line retain their activity
+as a significand and a binary exponent. Each output is a binary64 projection.
+A decay can project to signed zero while the recurrence still carries a
+nonzero value, including when it crosses an append, slice or pickle boundary.
+Ordinary values use the same unfused EMA and Wilder expressions.
+EFI uses the same EMA activity for each bar's force. A later force that
+exceeds the float64 range cannot change previously computed rows. Its Rust
+continuation stores the three EMA words followed by the previous close.
+
 State capture for a chained moving average can decline when the supplied
 history cannot hold its ring or recursive seed. Pass the available row count
 to `MaStage::initial(rows, origin)` and `MaStage::chained_initial(rows, origin)`.
