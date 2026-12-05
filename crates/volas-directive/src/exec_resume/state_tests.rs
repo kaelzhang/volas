@@ -88,14 +88,21 @@ fn a_tail_counting_rows_before_the_series_is_declined() {
         let line = |k: f64| volas_core::Column::f64((0..n).map(|i| 100.0 + k + (i % 7) as f64).collect());
         DataFrame::new(vec!["high".into(), "low".into(), "close".into()], vec![line(9.0), line(-9.0), line(0.0)], None).unwrap()
     };
-    // a recursion reading the row before each of its own: its tail carries complete rows
+    // An unseeded ATR retains the complete warm-up rows it already consumed.
     let node = crate::parse("atr:5").unwrap();
-    let (_, Some(state), _) = crate::exec::execute_with_states(&rows(40), &node).unwrap() else { panic!("a carried state") };
-    let count = Node::read(&state).unwrap().count;
-    assert!(count > 0 && admits(&node, &state));
-    // resumed from the series' first row: no row before it carries anything
+    let (_, Some(state), _) = crate::exec::execute_with_states(&rows(2), &node).unwrap() else { panic!("a carried state") };
+    let warm = Node::read(&state).unwrap();
+    assert!(warm.kernel.is_empty() && warm.count == 2 && admits(&node, &state));
+    // Resuming from the first row must decline both the warm prefix and
+    // an already-seeded state of the same directive.
     let short = rows(3);
-    assert!(crate::exec::execute_resume(&short, &node, &state, 0, 3, 0).unwrap().is_none());
+    let seeded = crate::exec::initial_state(&rows(6), &node, 6).unwrap().unwrap();
+    assert!(!Node::read(&seeded).unwrap().kernel.is_empty() && admits(&node, &seeded));
+    for prior in [&state, &seeded] {
+        assert!(crate::exec::execute_resume(&short, &node, prior, 0, 3, 0).unwrap().is_none());
+        assert!(crate::exec::execute_resume_step(&short, &node, prior, (0, 0), &mut prior.clone(),
+            &mut crate::exec::ResumeScratch::default()).is_none());
+    }
 }
 
 /// A chain's first word is the span of output rows it retains, a count: a word that is
@@ -135,15 +142,20 @@ fn a_node_reading_other_slots_or_carrying_an_incomplete_row_is_refused() {
     let mut none = state[..tails].to_vec();
     none[2] = 0.0;
     assert!(Node::read(&none).is_some() && !admits(&node, &none));
-    for word in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        let mut bad = state.clone();
-        bad[tails] = word;
-        assert!(!admits(&node, &bad), "{word}");
-    }
-    // a warm recursion's padding is its own
+    // A seeded ATR carries its prior close in the kernel. Its warm-up
+    // retains complete input rows in the frame tail.
     let (_, Some(warm), _) = crate::exec::execute_with_states(&df.slice_data(0, 2).unwrap(), &node).unwrap() else { panic!("a warm tail") };
     let read = Node::read(&warm).unwrap();
     assert!(read.kernel.is_empty() && read.count < read.reach && admits(&node, &warm));
+    let warm_close = read.offset(2).unwrap() + read.reach - 1;
+    for word in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut bad = state.clone();
+        bad[6 + 3] = word;
+        assert!(!admits(&node, &bad), "prior close: {word}");
+        let mut bad = warm.clone();
+        bad[warm_close] = word;
+        assert!(!admits(&node, &bad), "warm-up close: {word}");
+    }
 }
 
 #[test]

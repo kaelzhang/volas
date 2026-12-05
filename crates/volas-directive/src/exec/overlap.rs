@@ -15,6 +15,9 @@ pub(super) fn dispatch(
 ) -> Result<Column> {
     let close = |i| ops.f64(i, "close");
     let f64col = |v: Vec<f64>| Ok(Column::f64(v));
+    if let Some(values) = crate::exec_resume::volatility_values(ops, name, sub, args) {
+        return values;
+    }
     match (name, sub) {
         ("ma", _) => f64col(ma_typed(
             &close(0)?,
@@ -288,30 +291,11 @@ pub(super) fn dispatch(
             };
             f64col(ind::mike_with(&high, &low, &close, arg_usize(args, 0), line, ops.clean()))
         }
-        ("keltner", sub) => {
-            let ema_period = arg_usize(args, 0);
-            match sub {
-                None => {
-                    let prices = close(0)?;
-                    volas_compute::pass::ValueSink::run(ops.frame().storage(), |states| {
-                        f64col(ind::ema_pass(&prices, ema_period, states))
-                    })
-                }
-                _ => {
-                    let high = ops.f64(0, "high")?;
-                    let low = ops.f64(1, "low")?;
-                    let close = ops.f64(2, "close")?;
-                    f64col(ind::keltner_band(
-                        &close,
-                        &high,
-                        &low,
-                        ema_period,
-                        arg_usize(args, 1),
-                        arg_f64(args, 2),
-                        sub == Some("upper"),
-                    ))
-                }
-            }
+        ("keltner", None) => {
+            let prices = close(0)?;
+            volas_compute::pass::ValueSink::run(ops.frame().storage(), |states| {
+                f64col(ind::ema_pass(&prices, arg_usize(args, 0), states))
+            })
         }
         ("stoch_momentum", sub) => {
             let high = ops.f64(0, "high")?;
@@ -388,19 +372,6 @@ pub(super) fn dispatch(
             let low = ops.f64(2, "low")?;
             let close = ops.f64(3, "close")?;
             f64col(ind::asi(&open, &high, &low, &close, arg_f64(args, 0)))
-        }
-        ("supertrend", sub) => {
-            let high = ops.f64(0, "high")?;
-            let low = ops.f64(1, "low")?;
-            let close = ops.f64(2, "close")?;
-            f64col(ind::supertrend(
-                &high,
-                &low,
-                &close,
-                arg_usize(args, 0),
-                arg_f64(args, 1),
-                sub == Some("direction"),
-            ))
         }
 
         _ => super::momentum::dispatch(ops, name, sub, args),

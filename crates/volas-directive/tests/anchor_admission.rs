@@ -36,7 +36,7 @@ fn cached_ema_does_not_store_a_snapshot_before_its_seed() {
 #[test]
 fn resident_smoothing_captures_only_the_requested_endpoint() {
     use volas_core::dataframe::StateBuffer;
-    use volas_directive::exec::resume_smoothing_cache;
+    use volas_directive::exec::resume_cache;
 
     let df = DataFrame::new(
         vec!["close".into()],
@@ -47,7 +47,7 @@ fn resident_smoothing_captures_only_the_requested_endpoint() {
     let state = |end| initial_state(&df, &node, end).unwrap().unwrap();
     let base = StateBuffer::from(state(3));
     for mark in [4, 6] {
-        let result = resume_smoothing_cache(&df, &node, &base, 3..6, 0, Some(mark), 0)
+        let result = resume_cache(&df, &node, &base, 3..6, 0, Some(mark), 0)
             .unwrap().unwrap();
         assert_eq!(result.output.as_f64().unwrap(), &[6.0, 8.0, 10.0]);
         assert_eq!(&*result.before_last, state(5).as_slice());
@@ -59,7 +59,7 @@ fn resident_smoothing_captures_only_the_requested_endpoint() {
 #[test]
 fn resident_smoothing_refuses_foreign_binding_and_checkpoint_position() {
     use volas_core::dataframe::StateBuffer;
-    use volas_directive::exec::{resume_smoothing_cache, step_smoothing_cache, uses_smoothing_cache};
+    use volas_directive::exec::{resume_cache, step_resume_cache, uses_resume_cache};
 
     let df = DataFrame::new(
         vec!["close".into()],
@@ -70,20 +70,20 @@ fn resident_smoothing_refuses_foreign_binding_and_checkpoint_position() {
     let smma = parse("smma:3").unwrap();
     let rsi = parse("rsi:2").unwrap();
     let other = parse("close + 1").unwrap();
-    assert!(!uses_smoothing_cache(&other));
+    assert!(!uses_resume_cache(&other));
     let base = StateBuffer::from(initial_state(&df, &ema, 3).unwrap().unwrap());
     let mut next = None;
-    assert_eq!(step_smoothing_cache(&df, &ema, (4, 0), &base, &mut next, 0).unwrap(), None);
+    assert_eq!(step_resume_cache(&df, &ema, (4, 0), &base, &mut next, 0).unwrap(), None);
     assert!(next.is_none());
-    assert_eq!(step_smoothing_cache(&df, &ema, (3, 0), &base, &mut next, 0).unwrap(), Some(6.0));
+    assert_eq!(step_resume_cache(&df, &ema, (3, 0), &base, &mut next, 0).unwrap(), Some(6.0));
     let state = next.take().unwrap();
-    assert_eq!(step_smoothing_cache(&df, &smma, (3, 0), &state, &mut next, 0).unwrap(), None);
-    assert_eq!(step_smoothing_cache(&df, &other, (3, 0), &base, &mut next, 0).unwrap(), None);
+    assert_eq!(step_resume_cache(&df, &smma, (3, 0), &state, &mut next, 0).unwrap(), None);
+    assert_eq!(step_resume_cache(&df, &other, (3, 0), &base, &mut next, 0).unwrap(), None);
     assert!(next.is_none());
-    assert!(resume_smoothing_cache(&df, &other, &base, 3..4, 0, None, 0).unwrap().is_none());
-    assert!(resume_smoothing_cache(&df, &rsi, &base, 3..4, 0, None, 0).unwrap().is_none());
-    assert!(resume_smoothing_cache(&df, &ema, &base, 3..3, 0, None, 0).unwrap().is_none());
-    assert!(resume_smoothing_cache(&df, &ema, &base, 3..4, 0, Some(3), 0).unwrap().is_none());
+    assert!(resume_cache(&df, &other, &base, 3..4, 0, None, 0).unwrap().is_none());
+    assert!(resume_cache(&df, &rsi, &base, 3..4, 0, None, 0).unwrap().is_none());
+    assert!(resume_cache(&df, &ema, &base, 3..3, 0, None, 0).unwrap().is_none());
+    assert!(resume_cache(&df, &ema, &base, 3..4, 0, Some(3), 0).unwrap().is_none());
 }
 
 fn child_rss_bytes(pid: u32) -> u64 {

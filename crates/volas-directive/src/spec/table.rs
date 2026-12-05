@@ -187,7 +187,7 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
             .step()
             .lookback(|a| m1(n(a, 0).max(n(a, 1)).max(n(a, 2)).max(n(a, 3)))),
         ("tr", None) => line(&[], &["high", "low", "close"]).step().fixed_lookback(1),
-        ("atr", None) => line(const { &[p_req()] }, &["high", "low", "close"]).recursive().step().lookback(|a| n(a, 0)),
+        ("atr", None) => line(const { &[p_req()] }, &["high", "low", "close"]).recursive().step().resume_inputs(|_| Rows(0)).lookback(|a| n(a, 0)),
         ("llv", None) => line(const { &[p_req()] }, &["low"]).lookback(|a| m1(n(a, 0))),
         ("hhv", None) => line(const { &[p_req()] }, &["high"]).lookback(|a| m1(n(a, 0))),
         // donchian: required period — 20 (Turtle) is common, but so are 10 / 55, so no
@@ -302,6 +302,7 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
             line(const { &[p(20), p(10), mult(2.0)] }, &["high", "low", "close"])
                 .recursive()
                 .step()
+            .resume_inputs(|_| Rows(0))
                 .lookback(|a| m1(n(a, 0)).max(n(a, 1)))
         }
         // stoch_momentum: k (HH/LL), d (double-EMA smoothing), signal (EMA of SMI): HH/LL
@@ -350,6 +351,7 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         ("supertrend", None | Some("direction")) => line(const { &[p(10), mult(3.0)] }, &["high", "low", "close"])
             .recursive()
             .step()
+            .resume_inputs(|_| Rows(0))
             .lookback(|a| n(a, 0)),
         ("style", Some("bullish" | "bearish")) => line(&[], &["open", "close"]),
         // Candlestick patterns (style.<pattern> / cdl.<pattern>) — validated against the
@@ -457,7 +459,7 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
             .step()
             .lookback(|a| m1(n(a, 0))),
         ("minmax", Some("min" | "max")) => line(const { &[p_req()] }, &["close"]).lookback(|a| m1(n(a, 0))),
-        ("natr", None) => line(const { &[p_req()] }, &["high", "low", "close"]).recursive().step().lookback(|a| n(a, 0)),
+        ("natr", None) => line(const { &[p_req()] }, &["high", "low", "close"]).recursive().step().resume_inputs(|_| Rows(0)).lookback(|a| n(a, 0)),
         ("bop", None) => line(&[], &["open", "high", "low", "close"]).step(),
         // Linear-regression family: window >= 2 (the slope denominator Σ(x - x̄)² is zero
         // on a single sample — all-NaN by construction).
@@ -506,6 +508,7 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         ("kcw", None) => line(const { &[p(20), p(10), mult(2.0)] }, &["high", "low", "close"])
             .recursive()
             .step()
+            .resume_inputs(|_| Rows(0))
             .lookback(|a| m1(n(a, 0)).max(n(a, 1))),
         // fractal pivots: leftbars, rightbars (both required, >= 1) — a pivot is confirmed
         // `rightbars` after a point needing `leftbars` of history.

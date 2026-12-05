@@ -342,7 +342,7 @@ def test_the_state_states_its_format_and_type():
     df = windowed_time_frame()
     df.fulfill()
     state = state_of(df)
-    assert state['format'] == 4 and state['type'] == 'DataFrame'
+    assert state['format'] == 5 and state['type'] == 'DataFrame'
     assert state['volas'] == volas.__version__
     assert set(state) == {'format', 'type', 'volas', 'names', 'columns', 'index', 'origin',
                           'stale_by_write', 'lead_rows', 'lead', 'computed', 'time_frame', 'window'}
@@ -354,7 +354,7 @@ def test_the_state_states_its_format_and_type():
     assert state['origin'] > 0   # rows were dropped: the series position is carried
     assert {state_of(v)['type'] for v in (df['close'], df.iloc[0], Timestamp(0))} == {
         'Series', 'Row', 'Timestamp'}
-    assert all(state_of(v)['format'] == 4 for v in (df['close'], df.iloc[0], Timestamp(0)))
+    assert all(state_of(v)['format'] == 5 for v in (df['close'], df.iloc[0], Timestamp(0)))
     assert volas_rs._unpickle(state).equals(df)
 
 
@@ -457,13 +457,15 @@ def test_pickle_refuses_an_origin_with_an_unrepresentable_end():
 
 def test_other_formats_types_and_versions_are_refused():
     df = plain()
-    with pytest.raises(ValueError, match='format 1; volas .* reads format 4 only'):
+    with pytest.raises(ValueError, match='format 1; volas .* reads format 5 only'):
         volas_rs._unpickle(altered(df, format=1))
-    with pytest.raises(ValueError, match='format 2; volas .* reads format 4 only'):
+    with pytest.raises(ValueError, match='format 2; volas .* reads format 5 only'):
         volas_rs._unpickle(altered(df, format=2))
-    with pytest.raises(ValueError, match='format 3; volas .* reads format 4 only'):
+    with pytest.raises(ValueError, match='format 3; volas .* reads format 5 only'):
         volas_rs._unpickle(altered(df, format=3))
-    with pytest.raises(ValueError, match='not a volas pickle of format 4: type "Panel"'):
+    with pytest.raises(ValueError, match='format 4; volas .* reads format 5 only'):
+        volas_rs._unpickle(altered(df, format=4))
+    with pytest.raises(ValueError, match='not a volas pickle of format 5: type "Panel"'):
         volas_rs._unpickle(altered(df, type='Panel'))
     with pytest.raises(ValueError, match='no "index" entry'):
         volas_rs._unpickle({k: v for k, v in state_of(df).items() if k != 'index'})
@@ -550,7 +552,7 @@ def test_python_values_inside_a_frame_state_stay_plain():
         assert valid is None or (isinstance(valid, np.ndarray) and valid.dtype == bool)
     assert state['index'] == {'name': None, 'kind': 'str', 'labels': ['x', 'y', 'z']}
     assert state_of(Timestamp('2024-01-01', tz=zoneinfo.ZoneInfo('Asia/Tokyo'))) == {
-        'format': 4, 'type': 'Timestamp', 'ns': 1704034800000000000, 'tz': 'Asia/Tokyo'}
+        'format': 5, 'type': 'Timestamp', 'ns': 1704034800000000000, 'tz': 'Asia/Tokyo'}
     assert state_of(Timestamp(datetime.datetime(2024, 1, 1)))['tz'] is None
 
 

@@ -38,7 +38,7 @@ pub(crate) use mavp::values as mavp_values;
 pub(crate) mod prefix;
 mod resume;
 mod scalar;
-mod smoothing;
+mod recurrence;
 mod states;
 mod batch;
 pub(crate) mod state;
@@ -52,7 +52,8 @@ pub(crate) use history::propagate_memory;
 pub use initial_state::initial_state;
 pub use resume::execute_resume;
 pub use scalar::{execute_resume_step, ResumeScratch};
-pub use smoothing::{resume_smoothing_cache, step_smoothing_cache, uses_smoothing_cache, SmoothingResume};
+pub use recurrence::{resume_cache, step_resume_cache, uses_resume_cache, CacheResume};
+pub(crate) use recurrence::volatility_values;
 pub use states::{capture as capture_states, execute_with_states, execute_with_states_and_anchors, execute_with_states_and_anchors_in, execute_for_cache, WithStates};
 pub(crate) use window::composite_causal_pass;
 
@@ -134,7 +135,8 @@ fn holds_operands(df: &volas_core::DataFrame, node: &Ast, from: usize, since: us
 /// excludes recursive operands without carried state, so no resume reads from row 0
 /// merely because its inputs contain a missing row.
 fn window_start(node: &Ast, cmd: &Command<Bound>, row: usize) -> usize {
-    let compact = matches!(cmd.name.as_str(), "adx" | "apo" | "ppo" | "stoch" | "stochf" | "stoch_momentum")
+    let compact = recurrence::has_volatility(cmd.name.as_str(), cmd.sub.as_deref(), &cmd.args.values)
+        || matches!(cmd.name.as_str(), "adx" | "apo" | "ppo" | "stoch" | "stochf" | "stoch_momentum")
         || matches!((cmd.name.as_str(), cmd.sub.as_deref()), ("macdext", None) | ("stochrsi", Some("k")));
     let window = if compact && recursive(cmd)
     {

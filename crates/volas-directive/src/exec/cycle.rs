@@ -178,17 +178,6 @@ pub(super) fn dispatch(
             f64col(ind::maxindex_with(&close, arg_usize(args, 0), ops.origin(), ops.all_finite()))
         }
         }
-        ("natr", _) => {
-            let high = ops.f64(0, "high")?;
-            let low = ops.f64(1, "low")?;
-            let close = ops.f64(2, "close")?;
-            f64col(ind::natr(
-                &high,
-                &low,
-                &close,
-                arg_usize(args, 0),
-            ))
-        }
         ("bop", _) => {
             let open = ops.f64(0, "open")?;
             let high = ops.f64(1, "high")?;
@@ -263,19 +252,6 @@ pub(super) fn dispatch(
             let close = ops.f64(2, "close")?;
             let volume = ops.f64(3, "volume")?;
             f64col(ind::iii_with(&high, &low, &close, &volume, ops.input_fact()))
-        }
-        ("kcw", _) => {
-            let high = ops.f64(0, "high")?;
-            let low = ops.f64(1, "low")?;
-            let close = ops.f64(2, "close")?;
-            f64col(ind::kcw(
-                &close,
-                &high,
-                &low,
-                arg_usize(args, 0),
-                arg_usize(args, 1),
-                arg_f64(args, 2),
-            ))
         }
         ("pivothigh" | "pivotlow", _) => {
             let high = name == "pivothigh";

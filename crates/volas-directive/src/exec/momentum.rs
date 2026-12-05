@@ -131,12 +131,6 @@ pub(super) fn dispatch(
             let close = ops.f64(2, "close")?;
             f64col(ind::tr_with(&high, &low, &close, ops.clean()))
         }
-        ("atr", _) => {
-            let high = ops.f64(0, "high")?;
-            let low = ops.f64(1, "low")?;
-            let close = ops.f64(2, "close")?;
-            f64col(ind::atr_with(&high, &low, &close, arg_usize(args, 0), ops.all_bounded()))
-        }
 
         ("llv", _) => f64col(ind::llv(
             &ops.f64(0, "low")?,

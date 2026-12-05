@@ -123,7 +123,7 @@ impl DirectiveExecPlan {
         let gathered = gather_slots(df, node.node(), mode) as u128 * gather_rows as u128 * 8;
         let terminal_scratch = carried / 3;
         let retained = output.saturating_add(capture_bytes).saturating_add(carried - terminal_scratch);
-        let recurrence = smoothing_working_bytes(node.continuation(), mode);
+        let recurrence = recurrence_working_bytes(node.continuation(), mode);
         let transient = operands.saturating_add(chain_slots).saturating_add(gathered)
             .saturating_add(operator_validity).saturating_add(rolling_scratch)
             .saturating_add(capture_scratch).saturating_add(marks_bytes)
@@ -258,24 +258,20 @@ fn indicator_scratch(node: &BoundNode, rows: usize, origin: usize) -> u128 {
     }
 }
 
-fn smoothing_working_bytes(continuation: &Continuation, mode: ExecMode) -> u128 {
+fn recurrence_working_bytes(continuation: &Continuation, mode: ExecMode) -> u128 {
     match continuation {
         Continuation::None => 0,
         Continuation::Own(cmd) => {
             let cmd = super::bound(cmd);
-            super::smoothing::codec(cmd.name, cmd.sub, cmd.args).map_or(0, |codec| {
-                let layout = codec.layout();
-                let undo = if matches!(mode, ExecMode::Stateless) { 0 } else { layout.undo_bytes };
-                let cache = if matches!(mode, ExecMode::ForCache { .. } | ExecMode::WithStates) {
-                    3 * super::smoothing::CACHE_SLOT_BYTES
-                } else {
-                    0
-                };
-                layout.live_bytes as u128 + (undo + cache) as u128
+            super::recurrence::codec(cmd.name, cmd.sub, cmd.args).map_or(0, |codec| {
+                codec.working_bytes(
+                    !matches!(mode, ExecMode::Stateless),
+                    matches!(mode, ExecMode::ForCache { .. } | ExecMode::WithStates),
+                )
             })
         }
         Continuation::Chain(chain) => chain.nodes.iter().fold(0u128, |bytes, node| {
-            bytes.saturating_add(smoothing_working_bytes(node.continuation(), mode))
+            bytes.saturating_add(recurrence_working_bytes(node.continuation(), mode))
         }),
     }
 }

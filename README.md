@@ -51,7 +51,7 @@ features = df.to_numpy()
 - Linear-regression directives and CORREL retain ordinary rounding under lossless power-of-two scaling when the scaled formula resolves the result. [Centred moments](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#centred-moments) Wide CORREL recovery uses the common variance directly for equal variances.
 - ALMA retains relative weights at extreme sigma values and individual Gaussian weight contributions through multiplication, and SWMA, T3, ADOSC and KDJ preserve subnormal weighted values. RSI and CMO keep their gain/loss ratios through tiny seeds and long flat runs. PPO and BIAS recover representable percentages after an overflowing difference, and NVI and PVI retain growth after steep price drops. [Indicator arithmetic](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)
 - RSI, CMO, Connors RSI, StochRSI, TSI, SMI, Relative Vigor, BRAR and beta recover representable results from overflowing differences between finite prices. BRAR preserves subnormal remainders after cancellation. The raw Rust TSI and Mass Index start both EMA stages after the leading NaN warm-up even when a price difference overflows. RSI, IMI, ±DI and ULTOSC retain tiny percentages. AD close-location flows and EMA seeds retain small terms exposed by cancellation. Connors RSI preserves the ordering of extreme returns, and period-one EMA and EFI follow the current observation.
-- ATR retains its decaying value through long flat runs. Keltner and Supertrend apply that value before rounding their bands. Stochastic momentum, TSI, TRIX, Mass Index, Keltner width, recursive PPO and NATR retain representable ratios through long decays. [Indicator arithmetic](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)
+- ATR retains its decaying value through long flat runs. Keltner uses its active EMA and ATR to form each rail before rounding. Supertrend reads the active ATR when forming its trailing bands. Stochastic momentum, TSI, TRIX, Mass Index, Keltner width, recursive PPO and NATR retain representable ratios through long decays. [Indicator arithmetic](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)
 - Incremental refresh after `append`: **O(lookback)**, not O(n) — also while earlier
   Series or Arrow / DLPack exports of the frame are still held
   ([snapshot contract](https://github.com/kaelzhang/volas/blob/main/docs/interop.md#arrow--dlpack-interop-zero-copy))
@@ -142,7 +142,7 @@ entry below links into its guide.
 - [Quick start](https://github.com/kaelzhang/volas#quick-start)
 - [Usage](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#usage)
 - [Bounded rolling window](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#bounded-rolling-window)
-- [Copying and pickling with wire format 4](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#copying-and-pickling)
+- [Copying and pickling with wire format 5](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#copying-and-pickling)
 - [Top-level functions (`read_csv`, `to_datetime`, `tz_database`, …)](https://github.com/kaelzhang/volas/blob/main/docs/functions.md)
 - [Cumulation and DatetimeIndex](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md#cumulation-and-datetimeindex)
 - [TimeFrame](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md#timeframe)

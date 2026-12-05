@@ -734,91 +734,20 @@ pub fn ichimoku_with(
     }
 }
 
-/// Supertrend's trailing bands, trend and most recent close.
-#[derive(Clone, Copy)]
-struct Supertrend {
-    trend: f64,
-    upper: f64,
-    lower: f64,
-    close: f64,
-}
-
-impl Supertrend {
-    fn seed(mid: f64, atr: super::Atr, mult: f64, close: f64) -> Self {
-        Self { trend: -1.0, upper: super::band_value(atr, mid, mult),
-            lower: super::band_value(atr, mid, -mult), close }
-    }
-
-    /// Tighten the bands against the prior bar and flip on a close crossing.
-    #[inline]
-    fn step(self, mid: f64, atr: super::Atr, mult: f64, close: f64) -> Self {
-        let upper = super::band_value(atr, mid, mult);
-        let lower = super::band_value(atr, mid, -mult);
-        let upper = if upper < self.upper || self.close > self.upper { upper } else { self.upper };
-        let lower = if lower > self.lower || self.close < self.lower { lower } else { self.lower };
-        let trend = if self.trend < 0.0 {
-            if close > upper { 1.0 } else { -1.0 }
-        } else if close < lower {
-            -1.0
-        } else {
-            1.0
-        };
-        Self { trend, upper, lower, close }
-    }
-
-    fn value(self, want_direction: bool) -> f64 {
-        if want_direction { self.trend } else if self.trend > 0.0 { self.lower } else { self.upper }
-    }
-
-    fn state(self) -> [f64; 4] {
-        [self.trend, self.upper, self.lower, self.close]
-    }
-
-    fn from_state_in<const COMPLETE: bool>(state: &[f64]) -> Option<(Self, &[f64])> {
-        let (&[trend, upper, lower, close], atr) = state.split_first_chunk::<4>()?;
-        let valid = matches!(trend, -1.0 | 1.0)
-            && (!COMPLETE || (!upper.is_nan() && !lower.is_nan() && close.is_finite()))
-            && super::Atr::from_state_in::<COMPLETE>(atr).is_some();
-        valid.then_some((Self { trend, upper, lower, close }, atr))
-    }
-}
-
-/// Supertrend's batch/capture fold reads the ATR before it is rounded.
-fn supertrend_fold(
-    [h, l, c]: [&[f64]; 3], period: usize, mult: f64, mut emit: impl FnMut(usize, Supertrend),
-) -> Option<(Supertrend, super::Atr)> {
-    let mut prev: Option<Supertrend> = None;
-    let atr = super::atr_fold(h, l, c, period, |i, atr| {
-        let mid = volas_numeric::algebra::midpoint(h[i], l[i]);
-        let close = c[i];
-        let line = if let Some(state) = prev { state.step(mid, atr, mult, close) }
-                   else { Supertrend::seed(mid, atr, mult, close) };
-        emit(i, line);
-        prev = Some(line);
-    })?;
-    Some((prev?, atr))
-}
-
 /// Supertrend (TradingView): `hl2 ± mult·ATR` bands tightened into a trailing line.
 /// With `want_direction`, emit the `+1` or `−1` trend.
 pub fn supertrend(
     high: &[f64], low: &[f64], close: &[f64], period: usize, mult: f64, want_direction: bool,
 ) -> Vec<f64> {
-    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
-    let mut out = vec![f64::NAN; close.len()];
-    supertrend_fold([high, low, close], period, mult, |i, line| out[i] = line.value(want_direction));
-    out
+    super::VolatilityCodec::supertrend(period, mult, want_direction)
+        .pass([high, low, close], false, &mut ())
 }
 
 /// Capture the trailing bands, trend, last close and ATR continuation word.
 pub fn supertrend_final_state(
     high: &[f64], low: &[f64], close: &[f64], period: usize, mult: f64,
 ) -> Option<Vec<f64>> {
-    if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
-    let (line, atr) = supertrend_fold([high, low, close], period, mult, |_, _| {})?;
-    let mut state = line.state().to_vec();
-    state.extend(atr.words());
-    Some(state)
+    super::VolatilityCodec::supertrend(period, mult, false).raw_state([high, low, close])
 }
 
 /// Resume Supertrend from its trailing bands and ATR continuation word.
@@ -827,15 +756,8 @@ pub fn supertrend_resume(
     high: &[f64], low: &[f64], close: &[f64], period: usize, mult: f64,
     want_direction: bool, from: usize, state: &[f64], out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    let (mut line, atr) = Supertrend::from_state_in::<false>(state)?;
-    let atr = super::atr_resume_project([high, low, close], period, from, atr, out, |row, atr| {
-        let mid = volas_numeric::algebra::midpoint(high[row], low[row]);
-        line = line.step(mid, atr, mult, close[row]);
-        line.value(want_direction)
-    })?;
-    let mut state = line.state().to_vec();
-    state.extend(atr);
-    Some(state)
+    super::VolatilityCodec::supertrend(period, mult, want_direction)
+        .raw_resume([high, low, close], from, state, out)
 }
 
 
@@ -867,15 +789,8 @@ pub fn supertrend_resume_one(
     high: &[f64], low: &[f64], close: &[f64], period: usize, mult: f64,
     want_direction: bool, row: usize, state: &[f64], next: &mut [f64],
 ) -> Option<f64> {
-    let (line, _) = Supertrend::from_state_in::<false>(state)?;
-    if next.len() != 4 + super::ATR_WORDS {
-        return None;
-    }
-    let atr = super::atr_resume_at([high, low, close], period, row, &state[4..], &mut next[4..])?;
-    let mid = volas_numeric::algebra::midpoint(high[row], low[row]);
-    let line = line.step(mid, atr, mult, close[row]);
-    next[..4].copy_from_slice(&line.state());
-    Some(line.value(want_direction))
+    super::VolatilityCodec::supertrend(period, mult, want_direction)
+        .raw_step([high, low, close], row, state, next)
 }
 
 #[doc(hidden)]
@@ -884,7 +799,7 @@ pub fn wad_state_admits(state: &[f64]) -> bool {
 }
 #[doc(hidden)]
 pub fn supertrend_state_admits(state: &[f64]) -> bool {
-    Supertrend::from_state_in::<true>(state).is_some()
+    super::VolatilityCodec::supertrend(1, 0.0, false).decode::<true>(state, 0.0).is_some()
 }
 
 

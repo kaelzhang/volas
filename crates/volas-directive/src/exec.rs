@@ -16,7 +16,7 @@ use volas_time::Span;
 
 pub use crate::exec_resume::plan::DirectiveExecPlan;
 #[doc(hidden)]
-pub use crate::exec_resume::{resume_smoothing_cache, step_smoothing_cache, uses_smoothing_cache, SmoothingResume};
+pub use crate::exec_resume::{resume_cache, step_resume_cache, uses_resume_cache, CacheResume};
 
 /// Execute a directive node against `df`.
 ///

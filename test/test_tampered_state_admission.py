@@ -133,13 +133,13 @@ def test_a_state_reading_fewer_slots_than_its_line_is_refused():
     df = frame('atr:5')
     words = words_of(df)
     kernel, reach, mask, stride = (int(words[i]) for i in (0, 1, 2, 4))
-    assert mask == 0b111 and reach == 1
+    assert mask == 0b111 and reach == 0 and stride == 1
     tails = HEADER + kernel
     # no slot at all: the header and the kernel alone
     none = words[:tails].copy()
     none[2] = 0
-    # high and low without close: its tail and scratch dropped
-    two = np.concatenate([words[:tails + 2 * reach], words[tails + 3 * reach:-stride]])
+    # The seeded kernel holds the prior close. Drop the close operand's scratch slot.
+    two = words[:-stride].copy()
     two[2] = 0b011
     for bad in [none, two]:
         with pytest.raises(ValueError, match=f'{NOT_OWN}: "state" of the cached column'):
