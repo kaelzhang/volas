@@ -417,20 +417,32 @@ pub fn sarext_pass_with<S: crate::pass::StateSink>(
     ) else {
         return vec![f64::NAN; n];
     };
+    if n < 2 { return vec![f64::NAN; n]; }
+    let st = sarext_seed(high, low, start_value, &p);
+    sarext_capture_rows(high, low, st, &p, bounded, states)
+}
+
+#[inline(always)]
+fn sarext_capture_rows(
+    high: &[f64],
+    low: &[f64],
+    mut st: [f64; 7],
+    params: &SarextParams,
+    bounded: bool,
+    states: &mut impl crate::pass::StateSink,
+) -> Vec<f64> {
+    let n = high.len();
     let mut out = crate::buf::OutBuf::warmup(n, 1);
-    if n >= 2 {
-        let mut st = sarext_seed(high, low, start_value, &p);
-        let mut from = 1;
-        while from < n {
-            let end = states.next_end(from + 1, n);
-            // SAFETY: `sarext_rows` emits only rows of `high[..end]`, a prefix of the buffer's `n` rows.
-            if sarext_rows([&high[..end], &low[..end]], from, &mut st, &p, bounded, |i, value| unsafe { out.set(i, value) }).is_none() {
-                states.restart();
-                return vec![f64::NAN; n];
-            }
-            states.record(end - 1, n, |words| words.extend_from_slice(&st));
-            from = end;
+    let mut from = 1;
+    while from < n {
+        let end = states.next_end(from + 1, n);
+        // SAFETY: `sarext_rows` emits only rows of `high[..end]`, a prefix of the buffer's `n` rows.
+        if sarext_rows([&high[..end], &low[..end]], from, &mut st, params, bounded, |i, value| unsafe { out.set(i, value) }).is_none() {
+            states.restart();
+            return vec![f64::NAN; n];
         }
+        states.record(end - 1, n, |words| words.extend_from_slice(&st));
+        from = end;
     }
     out.finish()
 }
@@ -886,3 +898,24 @@ pub fn sar_state_admits(state: &[f64]) -> bool { read_sar_state_in::<true>(state
 #[doc(hidden)]
 pub fn sarext_state_admits(state: &[f64]) -> bool { read_sarext_state_in::<true>(state).is_some() }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sarext_discards_partial_values_and_states_when_a_wide_stop_cannot_be_carried() {
+        // Start at the largest encodable binary exponent with a long, negative
+        // stop. Row 1 holds it unchanged. Row 2 extends the extreme and uses
+        // acceleration 4, projecting the stop past the wire exponent bound.
+        let power = (1_u64 << 40) as f64;
+        let state = [power + 2.0, 0.0, 0.0, 1.0, -1.0, 1.0, f64::NAN];
+        let params = SarextParams::admit(0.0, 0.0, 4.0, 4.0, 0.0, 0.0, 0.0).unwrap();
+        let high = [1.0, 1.0, 2.0];
+        let low = [f64::NAN; 3];
+        let mut states = crate::pass::States::with_marks(vec![2]);
+        let values = sarext_capture_rows(&high, &low, state, &params, false, &mut states);
+        assert!(values.iter().all(|x| x.is_nan()));
+        assert!(states.before.is_none() && states.after.is_none());
+    }
+}

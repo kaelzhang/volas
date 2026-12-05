@@ -634,9 +634,6 @@ fn fold_writes_nothing(
     src_row: Option<usize>,
     op: CombineOp,
 ) -> bool {
-    if row >= dst.len() {
-        return false;
-    }
     if !dst.is_valid_in_bounds(row) {
         return true;
     }

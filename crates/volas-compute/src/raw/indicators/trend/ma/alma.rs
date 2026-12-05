@@ -154,6 +154,16 @@ mod tests {
     use super::alma;
 
     #[test]
+    fn tiny_price_scan_uses_the_plain_dot_when_each_product_is_normal() {
+        // The smallest weight is 1/4, so the first price is below the scan
+        // threshold. Its own weight is 3/4 and the resulting product is normal.
+        let low = f64::MIN_POSITIVE;
+        let values = super::tiny_prices(vec![f64::NAN; 2], &[2.0 * low, 0.0], &[0.75, 0.25], 4.0 * low);
+        assert!(values[0].is_nan());
+        assert_eq!(values[1].to_bits(), (1.5 * low).to_bits());
+    }
+
+    #[test]
     fn normalization_preserves_a_weight_whose_gaussian_is_subnormal() {
         for peak in [600.0_f64, 700.0] {
             let offset = 1.0 / (1.0 + (744.0 / peak).sqrt());

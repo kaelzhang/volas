@@ -163,25 +163,19 @@ fn classes(node: &BoundNode) -> (u8, usize) {
     }
 }
 
-/// The kernel's published resume reach plus the window of its operands. Complete
-/// input tails carry those kernel rows across missing runs and head compaction.
-fn resume_reach(node: &BoundNode) -> usize {
-    match command_of(node) {
-        Some((spec, args)) => spec.resume_reach(&args).saturating_add(operand_lookback(series_of(node))),
-        _ => 0,
-    }
-}
-
 /// The rows a cached directive column needs to be continued exactly at all — what a
 /// contiguous slice must keep for the column to stay cached: its lookback, from which a
 /// sliding sum or an extremum-position window recomputes exactly over the slice's own
 /// rows when its state cannot resume; any other command reading past its lookback (a
 /// recursion — SAR, KAMA) continues exactly only with
-/// its [`resume_reach`] rows.
+/// the kernel's published resume reach plus the window of its operands.
 fn continuation_reach(node: &BoundNode) -> usize {
+    let lookback = lookback_node(node);
     match command_of(node) {
-        Some((spec, _)) if !spec.accumulates() && !spec.emits_position() => resume_reach(node).max(lookback_node(node)),
-        _ => lookback_node(node),
+        Some((spec, args)) if !spec.accumulates() && !spec.emits_position() => {
+            spec.resume_reach(&args).saturating_add(operand_lookback(series_of(node))).max(lookback)
+        }
+        _ => lookback,
     }
 }
 

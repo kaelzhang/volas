@@ -6,6 +6,22 @@ mod moved_tests {
     use crate::window::{constant, FlatRun};
 
     #[test]
+    fn zero_wide_moment_projects_to_zero_in_native_units() {
+        use crate::window::variance_from_moment;
+        use crate::wide::Wide;
+
+        let zero = variance_from_moment(Wide::of(0.0), 2, 1, 1, &|var, _| var.sqrt());
+        assert_eq!(zero.to_bits(), 0.0_f64.to_bits());
+    }
+
+    #[test]
+    fn an_all_zero_window_needs_no_binary_shift_for_its_center() {
+        let (power, center) = crate::window::window_scaled_center([-0.0, 0.0].into_iter(), 2.0);
+        assert_eq!(power, 0);
+        assert_eq!(center.deviation(0.0).to_bits(), 0.0_f64.to_bits());
+    }
+
+    #[test]
     fn a_moment_is_trusted_from_the_lowest_up_to_infinity() {
         let lowest = 2f64.powi(-960);
         for (moment, want) in [(lowest, true), (1.0, true), (f64::MAX, true), (lowest / 2.0, false), (0.0, false), (-0.0, false),

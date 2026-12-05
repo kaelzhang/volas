@@ -168,6 +168,18 @@ def test_a_selection_of_a_stale_frame_raises_and_a_copy_proceeds():
     assert same(copy['ema:12'].to_numpy(dtype='object'), full('ema:12', history(N + 1)))
 
 
+def test_replacing_integer_slice_values_keeps_the_integer_history_for_ema():
+    frame = DataFrame({'close': np.array([2, 4, 6, 8], dtype=np.int64)})
+    frame['ema:3']
+    tail = frame.iloc[1:]
+    tail['close'] = np.array([6, 10, 12], dtype=np.int64)
+
+    assert tail.dtypes['close'] == 'int64'
+    # The retained 2 seeds the first complete window with 6 and 10.
+    # Its mean is 6, then the period-three EMA moves halfway to 12.
+    np.testing.assert_array_equal(tail['ema:3'].to_numpy(), [np.nan, 6.0, 9.0])
+
+
 # --- projections ---------------------------------------------------------------------------
 
 PROJECTIONS = {

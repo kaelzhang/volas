@@ -165,7 +165,8 @@ pub fn exact_mean_from_csum(sum: Csum, exp: i32, denom: f64) -> f64 {
 
 /// Exact 53-bit `Wide` mean `(sum * 2^exp) / denom` from an exact scaled `Csum`,
 /// normalized to `[1, 2)` before `mean_of_words` so subnormal remainders never round early.
-#[inline]
+#[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline)]
+#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
 fn wide_mean_from_csum(sum: Csum, exp: i32, denom: f64) -> Wide {
     let (hi, lo) = sum.words();
     if hi == 0.0 {

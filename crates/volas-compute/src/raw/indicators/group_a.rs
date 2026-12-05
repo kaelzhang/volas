@@ -133,6 +133,12 @@ fn dpo_span(
     slide: &mut Slide<1>, close: &[f64], n: usize, shift: usize, rows: std::ops::Range<usize>,
     wide: &mut Option<Box<SlidingWideSums<1>>>, out: &mut Vec<f64>,
 ) {
+    // On x86 Vec::extend can outline the row closure outside the FMA build.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    for i in rows {
+        out.push(dpo_row(slide, close, n, shift, i, wide));
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     out.extend(rows.map(|i| dpo_row(slide, close, n, shift, i, wide)));
 }
 }

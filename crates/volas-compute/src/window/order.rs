@@ -25,6 +25,7 @@ struct Total {
 }
 
 impl Total {
+    #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
     fn repeated(value: f64, count: usize) -> Self {
         let mut compact = Csum::default();
         compact.add_prod(value, count as f64);
@@ -221,6 +222,7 @@ impl Order {
     }
 }
 
+#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
 pub(super) fn slide<const MODE: bool, const DEV: bool>(
     data: &[f64],
     window: usize,
@@ -258,6 +260,7 @@ pub(super) fn slide<const MODE: bool, const DEV: bool>(
     out
 }
 
+volas_numeric::fma_dispatch! {
 pub(super) fn dev(data: &[f64], window: usize, minimum: usize) -> Vec<f64> {
     let mut present = Vec::new();
     let mut direct_at = |i| {
@@ -286,4 +289,5 @@ pub(super) fn dev(data: &[f64], window: usize, minimum: usize) -> Vec<f64> {
             order.dev()
         }
     })
+}
 }

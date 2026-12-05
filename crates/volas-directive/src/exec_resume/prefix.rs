@@ -108,6 +108,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_empty_zero_origin_prefix_does_not_publish_an_anchor() {
+        let df = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0])], None).unwrap();
+        let node = crate::parse("ema:2").unwrap();
+        assert!(anchors(&df, &node, &[0]).unwrap().is_empty());
+    }
+
+    #[test]
     fn explicit_checkpoints_can_replay_periods_first_selected_after_the_anchor() {
         let close: Vec<_> = (0..1600).map(|i| 40.0 + (i as f64 * 0.1).sin()).collect();
         let periods = [vec![2.0; 1100], vec![12.0; 500]].concat();
