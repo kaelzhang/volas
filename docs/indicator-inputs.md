@@ -180,8 +180,10 @@ and the mean absolute deviation used by `cci`. `cci` and `mfi` also preserve
 exact triple sums `H + L + C` without prematurely rounding `(H + L + C) / 3`
 when window deviations or adjacent typical prices lie within rounding error,
 and `stoch_momentum`, `emv` and `ttm_squeeze` keep midpoint residuals before
-subtracting. Long windows center their power, product or ordered prefix sums
-before rounding.
+subtracting. When CCI's mean absolute deviation is too small for the float64
+denominator, it uses the original bars to retain fractional parts of subnormal
+typical prices. Long windows center their power, product or ordered prefix
+sums before rounding.
 
 `var`, `stddev`, `boll`, `hv`, `correl`, `beta` and the `linearreg` family take each
 window's spread from **shifted data**; the window API's `var()` / `std()` / `sem()` from

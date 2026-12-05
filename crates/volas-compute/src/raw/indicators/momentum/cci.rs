@@ -9,9 +9,8 @@ fn cci_low_limit(period: usize) -> f64 {
 }
 
 #[inline(always)]
-fn cci_needs_rescale(center: Center, sum_dev: f64, period: usize) -> bool {
+fn cci_window_overflows(center: Center, sum_dev: f64, period: usize) -> bool {
     !((period as f64) * center.high().abs() + sum_dev).is_finite()
-        || (sum_dev != 0.0 && sum_dev < cci_low_limit(period))
 }
 
 /// Commodity Channel Index (TA-Lib CCI): `(tp − SMA(tp)) / (0.015 · meanDev)` over
@@ -239,7 +238,7 @@ fn cci_value_with(
     if !cci_parts_trusted(num, sum_dev, center, period)
         || sum_dev < cci_low_limit(period)
     {
-        if !cci_needs_rescale(center, sum_dev, period) {
+        if !cci_window_overflows(center, sum_dev, period) {
             return cci_exact_window(bars[0], bars[1], bars[2], row + 1 - period..=row);
         }
         let unit = volas_numeric::window::window_max_exp(prices.clone());
@@ -258,7 +257,9 @@ fn cci_cold(
     center: Center,
     sum_dev: f64,
 ) -> f64 {
-    if !cci_needs_rescale(center, sum_dev, period) {
+    // A small deviation can expose bits already lost in the typical prices.
+    // Recover those bits from the original bars before taking the ratio.
+    if !cci_window_overflows(center, sum_dev, period) {
         return cci_exact_window(bars[0], bars[1], bars[2], row + 1 - period..=row);
     }
     let (unit, center) = volas_numeric::window::window_scaled_center(prices.clone(), period as f64);
