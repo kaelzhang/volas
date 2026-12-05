@@ -6,7 +6,7 @@
 //! directive engine refreshes them on `append` in O(new rows) and continues them
 //! bit-exactly past a head-dropping slice (verified by `test/test_group_a_mutation.py`).
 
-use volas_numeric::window::SlidingWideSum;
+use volas_numeric::window::{SlidingQuotientSum, SlidingWideSum, SlidingWideSums};
 use crate::missing;
 use volas_numeric::scale::Total;
 use crate::guard::Slide;
@@ -121,22 +121,38 @@ pub fn dpo_pass<S: crate::pass::StateSink>(close: &[f64], n: usize, origin: usiz
     let mut from = 0;
     while from < len {
         let end = states.next_end(from + 1, len);
-        out.extend((from..end).map(|i| dpo_row(&mut slide, close, n, shift, i, &mut wide)));
-        states.record(end - 1, len, |out| slide.append_state(out));
+        dpo_span(&mut slide, close, n, shift, from..end, &mut wide, &mut out);
+        states.record_sized(end - 1, len, DPO_STATE, |out| append_dpo_state(&slide, &mut wide, out));
         from = end;
     }
     out
 }
 
+volas_numeric::fma_dispatch! {
+fn dpo_span(
+    slide: &mut Slide<1>, close: &[f64], n: usize, shift: usize, rows: std::ops::Range<usize>,
+    wide: &mut Option<Box<SlidingWideSums<1>>>, out: &mut Vec<f64>,
+) {
+    out.extend(rows.map(|i| dpo_row(slide, close, n, shift, i, wide)));
+}
+}
+
 /// One row of [`dpo`]: the displaced price less the unrounded window mean.
+#[inline(always)]
 fn dpo_row(
     slide: &mut Slide<1>, close: &[f64], n: usize, shift: usize, row: usize,
-    wide: &mut Option<SlidingWideSum>,
+    wide: &mut Option<Box<SlidingWideSums<1>>>,
 ) -> f64 {
     use crate::guard::{Order, Window};
-    match slide.row(Order::AddDrop, n, row, |j| {
+    if wide.is_some() {
+        dpo_wide_sum(wide, close, n, row);
+    }
+    match slide.row_with_recovery(Order::AddDrop, n, row, |j| {
         let x = close[j];
         ([x], !missing::is_missing(x))
+    }, |_| {
+        let wide = dpo_wide_sum(wide, close, n, row);
+        wide.csum_states()
     }) {
         Window::Partial | Window::Bad => f64::NAN,
         Window::Sums([sum]) if row >= shift => {
@@ -145,13 +161,62 @@ fn dpo_row(
                 if !value.is_finite() {
                     return f64::NAN;
                 }
-                let wide = wide.get_or_insert_with(|| SlidingWideSum::new(n));
-                wide.step(row, |i| volas_numeric::wide::Wide::of(close[i]));
-                volas_numeric::algebra::value_minus_mean(value, wide.sum(), n)
+                let wide = dpo_wide_sum(wide, close, n, row);
+                volas_numeric::algebra::value_minus_mean(value, wide.sum(0).unwrap(), n)
             })
         }
         Window::Sums(_) => f64::NAN,
     }
+}
+
+#[cold]
+#[inline(never)]
+fn dpo_wide_sum<'a>(
+    state: &'a mut Option<Box<SlidingWideSums<1>>>, close: &[f64], period: usize, row: usize,
+) -> &'a SlidingWideSums<1> {
+    let wide = state.get_or_insert_with(|| Box::new(SlidingWideSums::new(period)));
+    wide.step_values(row, |i| dpo_term(close[i]));
+    wide
+}
+
+fn dpo_term(value: f64) -> [f64; 1] {
+    [if value.is_finite() { value } else { 0.0 }]
+}
+
+const DPO_WINDOW_STATE: usize = SlidingWideSums::FINITE_CHECKPOINT_WORDS;
+const DPO_STATE: usize = Slide::<1>::STATE + DPO_WINDOW_STATE;
+
+fn write_dpo_state(slide: &Slide<1>, wide: &mut Option<Box<SlidingWideSums<1>>>, out: &mut [f64]) {
+    let (ordinary, expansion) = out.split_at_mut(Slide::<1>::STATE);
+    slide.write_state(ordinary);
+    if let Some(wide) = wide {
+        wide.write_finite_checkpoint(expansion);
+    } else {
+        expansion.fill(0.0);
+        expansion[0] = -1.0;
+    }
+}
+
+fn append_dpo_state(slide: &Slide<1>, wide: &mut Option<Box<SlidingWideSums<1>>>, out: &mut Vec<f64>) {
+    let at = out.len();
+    out.resize(at + DPO_STATE, 0.0);
+    write_dpo_state(slide, wide, &mut out[at..]);
+}
+
+fn decode_dpo_state(
+    period: usize, row: usize, words: &[f64],
+) -> Option<(Slide<1>, Option<Box<SlidingWideSums<1>>>)> {
+    let (ordinary, expansion) = words.split_at_checked(Slide::<1>::STATE)?;
+    if expansion.len() != DPO_WINDOW_STATE {
+        return None;
+    }
+    let slide = Slide::from_state_for(crate::guard::Order::AddDrop, period, ordinary)?;
+    let wide = if expansion[0] == -1.0 {
+        None
+    } else {
+        Some(Box::new(SlidingWideSums::from_finite_checkpoint(period, row, expansion)?))
+    };
+    Some((slide, wide))
 }
 
 /// CMF Chaikin Money Flow: `sum_n(MFV) / sum_n(volume)`, `MFV = ((C-L)-(H-C))/(H-L) * V`
@@ -207,34 +272,46 @@ fn cmf_recover_flows([high, low, close, volume]: [&[f64]; 4], n: usize, origin: 
 #[cold]
 #[inline(never)]
 fn cmf_unbounded(bars: [&[f64]; 4], n: usize, sum_mfv: &[f64], sum_vol: &[f64]) -> Vec<f64> {
-    (0..sum_mfv.len()).map(|i| cmf_settled(bars, n, i, sum_mfv[i], sum_vol[i])).collect()
+    let mut wide = None;
+    (0..sum_mfv.len()).map(|i| cmf_settled(bars, n, i, sum_mfv[i], sum_vol[i], &mut wide)).collect()
 }
 
 /// CMF `Σmfv / Σvolume` of the window ending at `i` from its sums, or — where finite
 /// flows or volumes carried a sum past the range — from its unrounded wide sums.
 /// A window holding a missing input keeps its IEEE ratio.
 #[inline]
-fn cmf_settled(bars: [&[f64]; 4], n: usize, i: usize, flow: f64, volume: f64) -> f64 {
-    if flow.is_finite() && volume.is_finite() || n == 0 || i + 1 < n { flow / volume } else { cmf_wide(bars, n, i, flow / volume) }
+fn cmf_settled(
+    bars: [&[f64]; 4], n: usize, i: usize, flow: f64, volume: f64,
+    wide: &mut Option<(SlidingQuotientSum<false>, SlidingWideSum)>,
+) -> f64 {
+    let value = flow / volume;
+    if flow.is_finite() && volume.is_finite() || n == 0 || i + 1 < n {
+        value
+    } else {
+        cmf_wide(bars, n, i, value, wide)
+    }
 }
 
 #[cold]
 #[inline(never)]
-fn cmf_wide([high, low, close, volume]: [&[f64]; 4], n: usize, i: usize, value: f64) -> f64 {
+fn cmf_wide(
+    [high, low, close, volume]: [&[f64]; 4], n: usize, i: usize, value: f64,
+    wide: &mut Option<(SlidingQuotientSum<false>, SlidingWideSum)>,
+) -> f64 {
     use volas_numeric::quotient::QuotientSum;
-    use volas_numeric::wide::{Wide, WideSum};
+    use volas_numeric::wide::Wide;
 
-    let rows = i + 1 - n..=i;
-    if rows.clone().any(|j| missing::any_of(&[high[j], low[j], close[j], volume[j]])) {
-        return value;
-    }
-    let mut flow = QuotientSum::default();
-    let mut total_volume = WideSum::default();
-    for j in rows {
-        super::volume::add_money_flow_quotient(&mut flow, high[j], low[j], close[j], volume[j]);
-        total_volume.add(Wide::of(volume[j]));
-    }
-    flow.divided_by_sum(total_volume)
+    let (flow, total_volume) = wide.get_or_insert_with(|| (SlidingQuotientSum::new(n), SlidingWideSum::new(n)));
+    flow.step(i, |j| {
+        if missing::any_of(&[high[j], low[j], close[j], volume[j]]) {
+            return None;
+        }
+        let mut term = QuotientSum::default();
+        super::volume::add_money_flow_quotient(&mut term, high[j], low[j], close[j], volume[j]);
+        Some(term)
+    });
+    total_volume.step(i, |j| Wide::of(volume[j]));
+    flow.divided_by(total_volume.sum()).unwrap_or(value)
 }
 
 /// CHOP Choppiness Index: `100 * log10( sum_n(TR) / (HHV_n(high) - LLV_n(low)) ) / log10(n)`.
@@ -638,24 +715,40 @@ pub fn cmf_step(
     let flow = super::sum_internal_row(n, row, |j| mfv(high, low, close, volume, j), &state[..S], n_mfv)?;
     let vol = super::sum_row(n, row, |j| volume[j], &state[S..], n_vol)?;
     next.copy_from_slice(&staged);
-    Some(cmf_settled([high, low, close, volume], n, row, flow, vol))
+    Some(cmf_settled([high, low, close, volume], n, row, flow, vol, &mut None))
 }
 
-/// [`dpo`]'s state after the rows of `close`: its SMA's.
+/// [`dpo`]'s state after the rows of `close`.
 pub fn dpo_state(close: &[f64], n: usize, origin: usize) -> Option<Vec<f64>> {
-    super::ma_state(close, n, 0, origin)
-}
-
-/// One row of [`dpo`] at `row`, from `state` into `next`.
-pub fn dpo_step(close: &[f64], n: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    if n == 0 || row >= close.len() || next.len() != kernels::SMA_STATE {
+    if n == 0 || !crate::guard::origin_in_range(origin, close.len()) {
         return None;
     }
-    let mut slide = Slide::<1>::from_state(state)?
-        .counting(crate::guard::Order::AddDrop, n, row, |j| !missing::is_missing(close[j]))?;
-    let value = dpo_row(&mut slide, close, n, n / 2 + 1, row, &mut None);
-    slide.write_state(next);
+    if n <= close.len() {
+        let mut states = crate::pass::States::default();
+        dpo_pass(close, n, origin, &mut states);
+        return states.after;
+    }
+    let mut slide = Slide::at(origin);
+    for (i, &x) in close.iter().enumerate() {
+        slide.row(crate::guard::Order::AddDrop, n, i, |_| ([x], x.is_finite()));
+    }
+    let mut state = Vec::new();
+    append_dpo_state(&slide, &mut None, &mut state);
+    Some(state)
+}
+
+volas_numeric::fma_dispatch! {
+/// One row of [`dpo`] at `row`, from `state` into `next`.
+pub fn dpo_step(close: &[f64], n: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
+    if row >= close.len() || next.len() != DPO_STATE {
+        return None;
+    }
+    let (slide, mut wide) = decode_dpo_state(n, row, state)?;
+    let mut slide = slide.counting(crate::guard::Order::AddDrop, n, row, |j| !missing::is_missing(close[j]))?;
+    let value = dpo_row(&mut slide, close, n, n / 2 + 1, row, &mut wide);
+    write_dpo_state(&slide, &mut wide, next);
     Some(value)
+}
 }
 
 /// KST's four `(rate-of-change period, SMA period)` pairs.
@@ -707,7 +800,7 @@ pub fn cmf_state_admits(n: usize, state: &[f64]) -> bool {
 }
 #[doc(hidden)]
 pub fn dpo_state_admits(n: usize, state: &[f64]) -> bool {
-    Slide::<1>::from_state_for(crate::guard::Order::AddDrop, n, state).is_some()
+    decode_dpo_state(n, 0, state).is_some()
 }
 #[doc(hidden)]
 pub fn kst_state_admits(state: &[f64]) -> bool {

@@ -2,21 +2,22 @@
 
 
 use super::{
-    SlidingShiftedSums, ExpWindow, QUAD_SPAN, ScaleChoice, charge, charge_statistic, fits_scale, pick_scale,
+    ExpWindow, QUAD_SPAN, ScaleChoice, charge, charge_statistic, fits_scale, pick_scale,
     segment_end, unbiased_exponent,
 };
 use crate::exact::{Csum, centred};
 use crate::moments;
 use crate::ieee::two_prod;
 use crate::ieee::shift;
-use crate::quotient::{CenteredQuotientSums, Quotient};
+use crate::quotient::{
+    CenteredQuotientSums, Quotient, RollingRationals, rational_comoment, rational_product, rational_ratio,
+};
 use crate::wide::{Wide, WideSum};
 
-/// Window exponent span below which `correl` preserves the ordinary shifted-sum
-/// rounding; segments allow up to `CORREL_SEG_SPAN` (100 bits of headroom) so
-/// gradual ramps still amortize.
+/// Use the anchored reader only where its scaled products remain well-conditioned.
 const CORREL_WIN_SPAN: i32 = 300;
-const CORREL_SEG_SPAN: i32 = 400;
+/// Keep the shifted sums through smaller excursions outside the read band.
+const CORREL_RETAIN_SPAN: i32 = 400;
 
 #[inline(always)]
 fn correl_terms(x: f64, y: f64, (kx, ky): (f64, f64)) -> [f64; 5] {
@@ -205,236 +206,176 @@ pub fn correl_window_recover(x: &[f64], y: &[f64], k: (f64, f64)) -> f64 {
     SlidingPairSums::from_window(x, y, 0, n - 1).correlation_with_divisor(p)
 }
 
-enum CorrelMode {
-    Scaled {
-        ex: i32,
-        ey: i32,
-        k: (f64, f64),
-        shifted: Box<SlidingShiftedSums<5>>,
-        wide: Option<Box<SlidingPairSums>>,
-    },
-    Wide(Box<SlidingPairSums>),
-}
-
-/// Amortized O(n) recovery for rolling Pearson correlation (`correl`).
+/// Sliding recovery for rolling Pearson correlation. Unshifted products survive
+/// any excursion in exponent span. The shifted sums preserve narrow-window
+/// rounding and are re-anchored only when the kernel changes its anchor.
+#[derive(Default)]
 pub struct SlidingCorrel {
-    mode: CorrelMode,
+    totals: SlidingPairSums,
+    shifted: Option<[WideSum; 3]>,
+    anchor: (f64, f64),
     exps_x: ExpWindow,
     exps_y: ExpWindow,
-    next_row: usize,
-    seg_end: usize,
-}
-
-impl Default for SlidingCorrel {
-    fn default() -> Self {
-        Self {
-            mode: CorrelMode::Scaled {
-                ex: 0,
-                ey: 0,
-                k: (0.0, 0.0),
-                shifted: Box::default(),
-                wide: None,
-            },
-            exps_x: ExpWindow::default(),
-            exps_y: ExpWindow::default(),
-            next_row: usize::MAX,
-            seg_end: 0,
-        }
-    }
+    next: Option<usize>,
 }
 
 impl SlidingCorrel {
+    #[cold]
+    #[inline(never)]
     pub fn step(
-        &mut self,
-        i: usize,
-        period: usize,
-        x: &[f64],
-        y: &[f64],
-        k: (f64, f64),
+        &mut self, i: usize, period: usize, x: &[f64], y: &[f64], k: (f64, f64),
     ) -> f64 {
-        if self.next_row < i && i - self.next_row < period {
-            for row in self.next_row..i {
-                self.advance(row, period, x, y, k);
+        if self.next != Some(i + 1) {
+            if let Some(next) = self.next.filter(|next| *next <= i && i - *next < period) {
+                for row in next..=i {
+                    self.advance(row, period, x, y, k);
+                }
+            } else {
+                let start = i + 1 - period;
+                self.totals = SlidingPairSums::from_window(x, y, start, i);
+                self.exps_x.rebuild(start, i, &|j| x[j]);
+                self.exps_y.rebuild(start, i, &|j| y[j]);
+                self.shifted = None;
+                self.anchor = k;
+                self.next = Some(i + 1);
             }
         }
-        if self.next_row != i + 1 {
-            self.advance(i, period, x, y, k);
-        }
-        self.read_current(i, period, x, y, period as f64)
+        self.read_current(i, period, x, y)
     }
 
     /// Maintain a previously activated recovery through an ordinary clean row.
     pub fn advance_passthrough(&mut self, i: usize, period: usize, x: &[f64], y: &[f64], k: (f64, f64)) {
-        if self.next_row == i {
+        if self.next == Some(i) {
             self.advance(i, period, x, y, k);
         }
     }
 
     fn advance(&mut self, i: usize, period: usize, x: &[f64], y: &[f64], k: (f64, f64)) {
-        if self.next_row == i && i < self.seg_end {
-            self.slide_one(i, period, x, y, k);
-        } else if self.next_row == i && i >= self.seg_end {
-            let next_end = segment_end(i, period, x.len());
-            let rx = |j: usize| x[j];
-            let ry = |j: usize| y[j];
-            match &self.mode {
-                CorrelMode::Scaled { ex, ey, .. }
-                    if fits_scale(*ex, CORREL_SEG_SPAN, i..next_end, &rx)
-                        && fits_scale(*ey, CORREL_SEG_SPAN, i..next_end, &ry) =>
-                {
-                    self.seg_end = next_end;
-                    self.slide_one(i, period, x, y, k);
-                }
-                CorrelMode::Wide(_) => {
-                    self.seg_end = next_end;
-                    self.slide_one(i, period, x, y, k);
-                }
-                _ => self.rebuild(i, period, x, y, k),
-            }
-        } else {
-            self.rebuild(i, period, x, y, k);
+        charge(2);
+        let old = (x[i - period], y[i - period]);
+        let new = (x[i], y[i]);
+        self.exps_x.advance(i, period, new.0);
+        self.exps_y.advance(i, period, new.1);
+        self.totals.update(old, false, true);
+        self.totals.update(new, true, true);
+        if (self.anchor.0.to_bits(), self.anchor.1.to_bits()) != (k.0.to_bits(), k.1.to_bits()) {
+            self.anchor = k;
+            self.shifted = None;
         }
-    }
-
-    fn slide_one(&mut self, i: usize, period: usize, x: &[f64], y: &[f64], k: (f64, f64)) {
-        // Callers invoke `step` only on clean windows (`bad == 0`), so consecutive
-        // calls guarantee both entering row `i` and leaving row `i - period` are finite.
-        self.exps_x.advance(i, period, x[i]);
-        self.exps_y.advance(i, period, y[i]);
-
-        let win_narrow = self.window_is_narrow();
-        match &mut self.mode {
-            CorrelMode::Scaled { ex, ey, k: cur_k, shifted, wide } => {
-                charge(1);
-                let (ex_v, ey_v) = (*ex, *ey);
-                let anchor = cur_k.0.to_bits() != k.0.to_bits() || cur_k.1.to_bits() != k.1.to_bits();
-                if anchor {
-                    *cur_k = k;
-                }
-                let ks = (shift(k.0, -ex_v), shift(k.1, -ey_v));
-                let start = i + 1 - period;
-                let leaving = Some(correl_terms(shift(x[i - period], -ex_v), shift(y[i - period], -ey_v), ks));
-                let entering = Some(correl_terms(shift(x[i], -ex_v), shift(y[i], -ey_v), ks));
-                shifted.step(anchor, true, start..=i, leaving, entering, |j| {
-                    Some(correl_terms(shift(x[j], -ex_v), shift(y[j], -ey_v), ks))
-                });
-                if let Some(wc) = wide {
-                    wc.update((x[i - period], y[i - period]), false, true);
-                    wc.update((x[i], y[i]), true, true);
-                }
-            }
-            CorrelMode::Wide(wc) => {
-                if win_narrow {
-                    // Window returned to narrow span: switch back to Scaled so
-                    // batch stays bit-identical to single-row `correl_step`.
-                    self.rebuild(i, period, x, y, k);
-                    return;
-                }
-                charge(1);
-                wc.update((x[i - period], y[i - period]), false, true);
-                wc.update((x[i], y[i]), true, true);
-            }
+        if let Some(shifted) = &mut self.shifted {
+            Self::update_shifted(shifted, old, k, -1.0);
+            Self::update_shifted(shifted, new, k, 1.0);
+        } else if self.units(CORREL_RETAIN_SPAN).is_some() {
+            self.build_shifted(i + 1 - period, i, x, y);
         }
-        self.next_row = i + 1;
+        self.next = Some(i + 1);
     }
 
-    fn window_is_narrow(&self) -> bool {
-        let narrow = |b: Option<(i32, i32)>| b.is_none_or(|(lo, hi)| hi - lo <= CORREL_WIN_SPAN);
-        narrow(self.exps_x.bounds()) && narrow(self.exps_y.bounds())
+    fn units(&self, span: i32) -> Option<(i32, i32)> {
+        let (x0, x1) = self.exps_x.bounds().unwrap_or((0, 0));
+        let (y0, y1) = self.exps_y.bounds().unwrap_or((0, 0));
+        (x1 - x0 <= span && y1 - y0 <= span).then_some((x1, y1))
     }
 
-    #[cold]
-    #[inline(never)]
-    fn rebuild(&mut self, i: usize, period: usize, x: &[f64], y: &[f64], k: (f64, f64)) {
-        let start = i + 1 - period;
-        self.exps_x.rebuild(start, i, &|j| x[j]);
-        self.exps_y.rebuild(start, i, &|j| y[j]);
-
-        if self.window_is_narrow() {
-            // Find longest prefix of `[i + 1 .. (i + period).min(n)]` staying inside
-            // a 400-bit band on each side.
-            let limit = segment_end(i, period, x.len());
-            let (mut xlo, mut xhi) = self.exps_x.bounds().unwrap_or((i32::MAX, i32::MIN));
-            let (mut ylo, mut yhi) = self.exps_y.bounds().unwrap_or((i32::MAX, i32::MIN));
-            let mut seg_end = i + 1;
-            charge(limit.saturating_sub(i + 1));
-            for j in (i + 1)..limit {
-                let mut n_xlo = xlo;
-                let mut n_xhi = xhi;
-                let mut n_ylo = ylo;
-                let mut n_yhi = yhi;
-                if x[j].is_finite() && y[j].is_finite() {
-                    if let Some(e) = unbiased_exponent(x[j]) {
-                        n_xlo = n_xlo.min(e);
-                        n_xhi = n_xhi.max(e);
-                    }
-                    if let Some(e) = unbiased_exponent(y[j]) {
-                        n_ylo = n_ylo.min(e);
-                        n_yhi = n_yhi.max(e);
-                    }
-                }
-                let x_ok = n_xlo > n_xhi || n_xhi - n_xlo <= CORREL_SEG_SPAN;
-                let y_ok = n_ylo > n_yhi || n_yhi - n_ylo <= CORREL_SEG_SPAN;
-                if !x_ok || !y_ok {
-                    break;
-                }
-                (xlo, xhi, ylo, yhi) = (n_xlo, n_xhi, n_ylo, n_yhi);
-                seg_end = j + 1;
+    fn update_shifted(shifted: &mut [WideSum; 3], (x, y): (f64, f64), (kx, ky): (f64, f64), sign: f64) {
+        if x.is_finite() && y.is_finite() && kx.is_finite() && ky.is_finite() {
+            let dx = Wide::of(x) - Wide::of(kx);
+            let dy = Wide::of(y) - Wide::of(ky);
+            for (sum, value) in shifted.iter_mut().zip([dx * dx, dy * dy, dx * dy]) {
+                sum.add_bounded(if sign > 0.0 { value } else { -value });
             }
-            let ex = if xlo <= xhi { xhi } else { 0 };
-            let ey = if ylo <= yhi { yhi } else { 0 };
-            let ks = (shift(k.0, -ex), shift(k.1, -ey));
-            let mut shifted = Box::<SlidingShiftedSums<5>>::default();
-            shifted.step(true, true, start..=i, None, None, |j| {
-                Some(correl_terms(shift(x[j], -ex), shift(y[j], -ey), ks))
-            });
-            self.mode = CorrelMode::Scaled { ex, ey, k, shifted, wide: None };
-            self.seg_end = seg_end;
-            self.next_row = i + 1;
-        } else {
-            self.promote_wide(i, period, x, y);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn promote_wide(&mut self, i: usize, period: usize, x: &[f64], y: &[f64]) {
-        let start = i + 1 - period;
-        let wc = SlidingPairSums::from_window(x, y, start, i);
-        self.mode = CorrelMode::Wide(Box::new(wc));
-        self.seg_end = segment_end(i, period, x.len());
-        self.next_row = i + 1;
+    fn build_shifted(&mut self, start: usize, i: usize, x: &[f64], y: &[f64]) {
+        charge(i + 1 - start);
+        let mut shifted = std::array::from_fn(|_| WideSum::default());
+        for j in start..=i {
+            Self::update_shifted(&mut shifted, (x[j], y[j]), self.anchor, 1.0);
+        }
+        self.shifted = Some(shifted);
     }
 
-    fn read_current(&mut self, i: usize, period: usize, x: &[f64], y: &[f64], p: f64) -> f64 {
-        let win_narrow = self.window_is_narrow();
-        match &mut self.mode {
-            CorrelMode::Scaled { ex, ey, k, shifted, wide } => {
-                if win_narrow {
-                    let sums = shifted.state_sums();
-                    if sums.iter().all(Csum::is_exact) {
-                        let ks = (shift(k.0, -*ex), shift(k.1, -*ey));
-                        if let Some(value) = correl_read_shifted(&sums, ks, p) {
-                            return value;
-                        }
+    fn read_current(&mut self, i: usize, period: usize, x: &[f64], y: &[f64]) -> f64 {
+        let p = period as f64;
+        if let Some((ex, ey)) = self.units(CORREL_WIN_SPAN) {
+            if self.shifted.is_none() {
+                self.build_shifted(i + 1 - period, i, x, y);
+            }
+            if let Some(shifted) = &self.shifted {
+                let sums = [
+                    shifted_csum(&self.totals.sx, ex),
+                    shifted_csum(&self.totals.sy, ey),
+                    shifted_csum(&shifted[0], 2 * ex),
+                    shifted_csum(&shifted[1], 2 * ey),
+                    shifted_csum(&shifted[2], ex + ey),
+                ];
+                if let [Some(sx), Some(sy), Some(xx), Some(yy), Some(xy)] = sums {
+                    let anchor = (shift(self.anchor.0, -ex), shift(self.anchor.1, -ey));
+                    if let Some(value) = correl_read_shifted(&[sx, sy, xx, yy, xy], anchor, p) {
+                        return value;
                     }
                 }
-                let wc = wide.get_or_insert_with(|| {
-                    Box::new(SlidingPairSums::from_window(x, y, i + 1 - period, i))
-                });
-                wc.correlation_with_divisor(p)
             }
-            CorrelMode::Wide(wc) => wc.correlation_with_divisor(p),
         }
+        self.totals.compress();
+        self.totals.correlation_with_divisor(p)
     }
 }
 
-// --- SlidingBeta + O(1) monotonic y_peak tracker ----------------------------
+fn shifted_csum(sum: &WideSum, exp: i32) -> Option<Csum> {
+    let (hi, lo) = sum.shifted_csum_words(exp);
+    if !hi.is_finite() || !lo.is_finite() {
+        return None;
+    }
+    let mut residual = sum.clone();
+    residual.add_bounded(Wide::new(-hi, i64::from(exp)));
+    residual.add_bounded(Wide::new(-lo, i64::from(exp)));
+    residual.is_empty().then(|| Csum::from_parts(hi, lo, true))
+}
 
-/// O(1) amortized sliding maximum of `(ry - ky)^2` over the current anchor's window.
 enum BetaMode {
     Scaled { ex: i32, ey: i32, sums: [Csum; 6] },
     Wide(Box<CenteredQuotientSums>),
+    Exact(Box<ExactPairMoments>),
+}
+
+/// A rounding ambiguity promotes the current window once; each later window
+/// updates the four exact totals from the entering and leaving returns alone.
+#[derive(Default)]
+struct ExactPairMoments {
+    sums: [RollingRationals<1>; 4],
+}
+
+impl ExactPairMoments {
+    #[cold]
+    #[inline(never)]
+    fn update(&mut self, (x, y): (Quotient, Quotient), entering: bool) {
+        let x = x.to_rational();
+        let y = y.to_rational();
+        let xx = rational_product(&x, &x);
+        let xy = rational_product(&x, &y);
+        for (sum, term) in self.sums.iter_mut().zip([x, y, xx, xy]) {
+            if entering {
+                sum.add(&term, [1]);
+            } else {
+                sum.remove(&term, [1]);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn beta(&self, count: usize) -> f64 {
+        let [x, y, xx, xy] = self.sums.each_ref().map(|sum| sum.value(0));
+        let variance = rational_comoment(xx, &x, &x, count);
+        if variance.0 == num_bigint::BigInt::ZERO {
+            return 0.0;
+        }
+        rational_ratio(rational_comoment(xy, &x, &y, count), variance)
+    }
 }
 
 #[inline(always)]
@@ -528,7 +469,7 @@ impl SlidingBeta {
                     self.seg_end = next_end;
                     self.slide_one(j, period, n_returns, plain_return, wide_return);
                 }
-                BetaMode::Wide(_) => {
+                BetaMode::Wide(_) | BetaMode::Exact(_) => {
                     self.seg_end = next_end;
                     self.slide_one(j, period, n_returns, plain_return, wide_return);
                 }
@@ -564,6 +505,8 @@ impl SlidingBeta {
         fits_scale(ex, QUAD_SPAN, range.clone(), &rx) && fits_scale(ey, QUAD_SPAN, range, &ry)
     }
 
+    #[cold]
+    #[inline(never)]
     fn slide_one(
         &mut self,
         j: usize,
@@ -597,6 +540,11 @@ impl SlidingBeta {
                 wb.add(rx, ry);
                 let (rx, ry) = wide_return(j - period);
                 wb.sub(rx, ry);
+            }
+            BetaMode::Exact(exact) => {
+                charge(2);
+                exact.update(wide_return(j - period), false);
+                exact.update(wide_return(j), true);
             }
         }
         self.next_j = j + 1;
@@ -715,11 +663,75 @@ impl SlidingBeta {
                 let cross = sxy.comoment_numerator(&sx, &sy, p);
                 cross.divided_by_exact_ref(&variance).unwrap_or(0.0)
             }
-            BetaMode::Wide(wb) => wb.try_ratio(period).unwrap_or_else(|| {
-                charge(period);
-                let start = j + 1 - period;
-                CenteredQuotientSums::exact_ratio((start..=j).map(wide_return))
-            }),
+            BetaMode::Wide(wb) => {
+                if let Some(value) = wb.try_ratio(period) {
+                    return value;
+                }
+                self.promote_exact(j, period, wide_return)
+            }
+            BetaMode::Exact(exact) => exact.beta(period),
         }
     }
+
+    #[cold]
+    #[inline(never)]
+    fn promote_exact(
+        &mut self, row: usize, period: usize, wide_return: &impl Fn(usize) -> (Quotient, Quotient),
+    ) -> f64 {
+        let mut exact = Box::<ExactPairMoments>::default();
+        charge(period);
+        for j in row + 1 - period..=row {
+            exact.update(wide_return(j), true);
+        }
+        let beta = exact.beta(period);
+        self.mode = BetaMode::Exact(exact);
+        beta
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exact::work::measure_work;
+
+    #[test]
+    fn remainder_beta_equal_nondyadic_returns_keep_exact_fallback_bounded() {
+        const N: usize = 192;
+        const W: usize = 32;
+        let mut beta = SlidingBeta::default();
+        // A constant, non-dyadic x has exactly zero variance, but its error
+        // interval overlaps zero. The overflowing plain witness selects wide mode.
+        let plain = |_| (f64::INFINITY, 1.0, true);
+        let wide = |i| (
+            Quotient::ratio_offset(Wide::of(1.0), Wide::of(3.0), 0.0),
+            Quotient::of((i % 2) as f64),
+        );
+        let ((), used) = measure_work(8 * N, || {
+            for i in W - 1..N {
+                assert_eq!(beta.step(i, W, N, &plain, &wide).to_bits(), 0.0_f64.to_bits());
+            }
+        });
+        eprintln!("Beta: {used}");
+    }
+
+    #[test]
+    fn exact_beta_updates_nondyadic_returns_after_initial_zero_variance() {
+        let x = [(1.0, 3.0), (1.0, 3.0), (1.0, 3.0), (2.0, 7.0), (-3.0, 5.0), (1.0, 11.0)];
+        let y = [(3.0, 5.0), (1.0, 7.0), (-2.0, 3.0), (5.0, 9.0), (3.0, 5.0), (-2.0, 3.0)];
+        let ratio = |(num, den)| Quotient::ratio_offset(Wide::of(num), Wide::of(den), 0.0);
+        let returns = |i: usize| (ratio(x[i]), ratio(y[i]));
+        let mut beta = SlidingBeta::default();
+        for i in 2..x.len() {
+            let got = beta.step(i, 3, x.len(), &|_| (f64::INFINITY, 1.0, true), &returns);
+            let expected = CenteredQuotientSums::exact_ratio((i - 2..=i).map(returns));
+            assert_eq!(got.to_bits(), expected.to_bits(), "row {i}");
+        }
+    }
+
+
+    #[test]
+    fn shifted_sum_declines_a_unit_that_overflows_its_words() {
+        assert!(shifted_csum(&WideSum::of(1.0), -2048).is_none());
+    }
+
 }

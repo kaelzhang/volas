@@ -13,7 +13,7 @@ pub(super) use num_bigint::{BigInt, BigUint, Sign};
 use crate::wide::{Wide, WideSum};
 
 /// Exact rational term `(num / den) · 2^exp` with `den > 0` odd.
-pub(super) type Rational = (BigInt, BigUint, i64);
+pub(crate) type Rational = (BigInt, BigUint, i64);
 
 #[inline]
 fn mul_uint(a: &BigUint, b: &BigUint) -> BigUint {
@@ -87,7 +87,7 @@ pub(super) fn wide_to_dyadic(w: Wide) -> (BigInt, i64) {
 }
 
 /// Convert a finite `WideSum` into an exact odd dyadic `(mantissa, exp)`.
-pub(super) fn wide_sum_to_dyadic(ws: &WideSum) -> (BigInt, i64) {
+pub(crate) fn wide_sum_to_dyadic(ws: &WideSum) -> (BigInt, i64) {
     let words: Vec<_> = ws
         .words_slice()
         .iter()
@@ -130,6 +130,106 @@ fn merge_rational((na, da, ea): Rational, (nb, db, eb): Rational) -> Rational {
         return (BigInt::ZERO, BigUint::from(1u64), 0);
     }
     (num, mul_uint(&da, &db), exp)
+}
+
+/// Exact removable totals with one shared denominator. Each distinct row
+/// denominator contributes one factor, which is divided out after its last
+/// row leaves. Integer word work depends on the retained denominators.
+#[derive(Debug)]
+pub(crate) struct RollingRationals<const K: usize> {
+    numerators: [(BigInt, i64); K],
+    denominator: BigUint,
+    factors: BTreeMap<BigUint, usize>,
+}
+
+impl<const K: usize> Default for RollingRationals<K> {
+    fn default() -> Self {
+        Self {
+            numerators: std::array::from_fn(|_| (BigInt::ZERO, 0)),
+            denominator: BigUint::from(1u64),
+            factors: BTreeMap::new(),
+        }
+    }
+}
+
+impl<const K: usize> RollingRationals<K> {
+    pub(crate) fn add(&mut self, (num, den, exp): &Rational, weights: [i64; K]) {
+        if num.sign() == Sign::NoSign {
+            return;
+        }
+        let count = self.factors.entry(den.clone()).or_default();
+        if *count == 0 {
+            self.denominator *= den;
+            for (value, _) in &mut self.numerators {
+                *value = mul_int_uint(value, den);
+            }
+        }
+        *count += 1;
+        self.accumulate(num, den, *exp, weights);
+    }
+
+    pub(crate) fn remove(&mut self, (num, den, exp): &Rational, weights: [i64; K]) {
+        if num.sign() == Sign::NoSign {
+            return;
+        }
+        self.accumulate(num, den, *exp, weights.map(|w| -w));
+        let count = self.factors.get_mut(den).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            self.factors.remove(den);
+            self.denominator /= den;
+            for (value, _) in &mut self.numerators {
+                *value = BigInt::from_biguint(value.sign(), value.magnitude() / den);
+            }
+        }
+    }
+
+    fn accumulate(&mut self, num: &BigInt, den: &BigUint, exp: i64, weights: [i64; K]) {
+        let scaled = mul_int_uint(num, &(&self.denominator / den));
+        for ((value, power), weight) in self.numerators.iter_mut().zip(weights) {
+            (*value, *power) = combine_shifted(std::mem::take(value), *power, &scaled * weight, exp);
+        }
+    }
+
+    pub(crate) fn subtract_channel(&mut self, from: usize, channel: usize) {
+        let (value, exp) = &self.numerators[channel];
+        let (term, term_exp) = (-value, *exp);
+        let (value, exp) = &mut self.numerators[from];
+        (*value, *exp) = combine_shifted(std::mem::take(value), *exp, term, term_exp);
+    }
+
+    pub(crate) fn value(&self, channel: usize) -> Rational {
+        let (value, exp) = &self.numerators[channel];
+        (value.clone(), self.denominator.clone(), *exp)
+    }
+}
+
+pub(crate) fn rational_product((a, da, ea): &Rational, (b, db, eb): &Rational) -> Rational {
+    (mul_int(a, b), mul_uint(da, db), ea + eb)
+}
+
+pub(crate) fn rational_comoment(
+    mut product_sum: Rational, left: &Rational, right: &Rational, count: usize,
+) -> Rational {
+    product_sum.0 *= count;
+    let (cross, den, exp) = rational_product(left, right);
+    merge_rational(product_sum, (-cross, den, exp))
+}
+
+pub(crate) fn rational_ratio(
+    (num, num_den, num_exp): Rational, (div, div_den, div_exp): Rational,
+) -> f64 {
+    if div.sign() == Sign::NoSign {
+        return match num.sign() {
+            Sign::Minus => f64::NEG_INFINITY,
+            Sign::NoSign => f64::NAN,
+            Sign::Plus => f64::INFINITY,
+        };
+    }
+    let result = round_rational_to_f64(
+        &mul_int_uint(&num, &div_den), &mul_uint(&num_den, div.magnitude()), num_exp - div_exp,
+    );
+    if div.sign() == Sign::Minus { -result } else { result }
 }
 
 /// Sum exact rationals `(n_k / d_k) · 2^e_k` (`d_k` odd and positive) into one exact rational.

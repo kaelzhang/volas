@@ -19,18 +19,20 @@ use crate::wide::{Wide, WideSum};
 mod exp;
 mod pair;
 mod power;
+mod quotient;
 mod shifted;
 mod sum;
 mod variance;
 mod weighted;
 mod wide_ring;
-pub use wide_ring::SlidingWideSum;
+pub use wide_ring::{SlidingWideSum, SlidingWideSums};
 pub use exp::{ExpWindow, LsbExpWindow, PeakWindow};
 pub use pair::{PairStatistic, SlidingBeta, SlidingCorrel, SlidingPairSums, correl_window_recover};
+pub use quotient::SlidingQuotientSum;
 pub use power::{SlidingPowerSums, read_kurt};
 pub use shifted::SlidingShiftedSums;
 pub use sum::{SlidingSum, repair_wide_means, window_scaled_center};
-pub use variance::{SlidingShiftedVariance, SlidingVariance, window_shifted_mean_std, window_shifted_var_stat};
+pub use variance::{SlidingVariance, window_shifted_mean_std, window_shifted_var_stat};
 pub use weighted::{SlidingLinear, SlidingWma};
 
 /// Max binary exponent span for linear sums (`x * 2^-e` in `[2^-900, 2)`).
@@ -261,3 +263,5 @@ pub fn constant(k: f64, rows: impl FnOnce() -> bool) -> bool {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod acceptance;

@@ -198,8 +198,7 @@ fn rolling_mean_std_careful(
     let mut bad = 0usize;
     let (mut nan_cnt, mut pos_inf, mut neg_inf) = (0usize, 0usize, 0usize);
     let mut run = FlatRun::default();
-    let mut amort = volas_numeric::window::SlidingShiftedVariance::default();
-    let mut amort_active = false;
+    let mut amort = volas_numeric::window::SlidingVariance::anchored(origin);
     let row = |j: usize| data[j];
     for i in 0..n {
         let anchor = anchors.step();
@@ -244,15 +243,12 @@ fn rolling_mean_std_careful(
             let v = data[j];
             (!crate::missing::is_missing(v)).then(|| shifted_terms(v, k))
         });
-        if amort_active && full && bad == 0 {
-            amort.step(i, period, k, &row);
+        if full && bad == 0 {
+            amort.advance_passthrough(i, period, &row);
         }
         let mut recover = || {
-            if !amort_active {
-                amort.step(i, period, k, &row);
-                amort_active = true;
-            }
-            amort.read_mean_std(period, ddof)
+            amort.step(i, period, &row);
+            amort.read_mean_std(ddof)
         };
         let (m, d) = if !full {
             (f64::NAN, f64::NAN)
