@@ -1,6 +1,5 @@
 use volas_numeric::exact::Csum;
 use crate::missing;
-use crate::range;
 use volas_numeric::wide::Wide;
 
 /// Arnaud Legoux Moving Average (TradingView `ta.alma`): a Gaussian-weighted
@@ -27,7 +26,7 @@ pub fn alma(close: &[f64], period: usize, offset: f64, sigma: f64) -> Vec<f64> {
     let raw_underflow = w.iter().any(|&weight| weight < f64::MIN_POSITIVE);
     // Even a normal sum can inherit rounding from subnormal raw weights.
     let shifted = norm < f64::MIN_POSITIVE || width == 0.0
-        || (raw_underflow && norm < range::WEIGHTED_FLOOR);
+        || (raw_underflow && norm < volas_numeric::algebra::WEIGHTED_FLOOR);
     let norm = if shifted {
         alma_shift_weights(&mut w, m, s)
     } else {
@@ -70,7 +69,7 @@ pub fn alma(close: &[f64], period: usize, offset: f64, sigma: f64) -> Vec<f64> {
         *value = dot(prices, &w);
     }
     if missing::any_missing(&out[start..]) {
-        crate::range::settle(&mut out, start, |i| alma_wide(&close[i - start..=i], &w));
+        volas_numeric::algebra::settle(&mut out, start, |i| alma_wide(&close[i - start..=i], &w));
     }
     out
 }
@@ -89,7 +88,7 @@ fn tiny_prices(mut out: Vec<f64>, close: &[f64], weights: &[f64], floor: f64) ->
     for (value, prices) in out[start..].iter_mut().zip(close.windows(weights.len())) {
         if prices.iter().any(|x| x.abs() < floor && *x != 0.0) {
             let terms = prices.iter().zip(weights);
-            if terms.clone().any(|(&p, &w)| range::product_needs_recovery(p * w, p, w)) {
+            if terms.clone().any(|(&p, &w)| volas_numeric::algebra::product_needs_recovery(p * w, p, w)) {
                 *value = weighted_window(prices, weights.iter().copied().map(Wide::of));
                 continue;
             }

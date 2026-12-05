@@ -489,6 +489,15 @@ pub(crate) fn ring_push(ring: &[f64], newest: f64, next: &mut [f64]) {
     }
 }
 
+/// A batch of plain mean read-outs is valid only if every complete window
+/// produced a finite mean. Exact accumulator words can overflow when joined,
+/// then become finite again when a large term leaves. Check the written means
+/// together to keep the per-row arithmetic free of that guard.
+#[inline(never)]
+pub(crate) fn finite_means(out: &[f64], first: usize) -> bool {
+    !volas_core::missing::any_missing(&out[first.min(out.len())..])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

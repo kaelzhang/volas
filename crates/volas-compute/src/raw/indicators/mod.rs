@@ -26,7 +26,7 @@ mod math_ops;
 mod momentum;
 mod oscillators;
 mod kdj;
-mod statistic;
+pub(crate) mod statistic;
 mod stochastic;
 mod tools;
 mod transform;

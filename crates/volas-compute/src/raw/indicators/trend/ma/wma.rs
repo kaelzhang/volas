@@ -20,7 +20,7 @@ pub(super) fn wma_careful<S: crate::pass::StateSink>(
     let pf = period as f64;
     let mut bad = 0usize;
     let (mut sum, mut wsum) = (Csum::default(), Csum::default());
-    let mut amort: Option<crate::range::amortized::AmortizedWma> = None;
+    let mut amort: Option<volas_numeric::window::SlidingWma> = None;
     let mut seeded = 0;
     if S::CAPTURE {
         let mut end = states.next_end(start + 1, len);
@@ -48,7 +48,7 @@ pub(super) fn wma_careful<S: crate::pass::StateSink>(
                        bad: usize,
                        sum: &mut Csum,
                        wsum: &mut Csum,
-                       amort: &mut Option<crate::range::amortized::AmortizedWma>|
+                       amort: &mut Option<volas_numeric::window::SlidingWma>|
      -> f64 {
         if let Some(a) = amort.as_mut() {
             a.step(i, period, data);
@@ -64,7 +64,7 @@ pub(super) fn wma_careful<S: crate::pass::StateSink>(
                 !crate::missing::is_missing(x)
             });
             if !(sum.is_exact() && wsum.is_exact()) {
-                let mut a = crate::range::amortized::AmortizedWma::default();
+                let mut a = volas_numeric::window::SlidingWma::default();
                 a.step(i, period, data);
                 *amort = Some(a);
             }
@@ -83,7 +83,7 @@ pub(super) fn wma_careful<S: crate::pass::StateSink>(
                 if m.is_finite() {
                     m
                 } else {
-                    let mut a = crate::range::amortized::AmortizedWma::default();
+                    let mut a = volas_numeric::window::SlidingWma::default();
                     a.step(i, period, data);
                     let val = a.mean(denom);
                     *amort = Some(a);

@@ -1,4 +1,3 @@
-use crate::range;
 use volas_numeric::scale::{ScalePower, ScaledState, lower, widened};
 use crate::raw::smoothing;
 
@@ -122,7 +121,7 @@ impl GainLoss {
             let [mut gain, mut loss] = self.0.words();
             let in_band = |x| x == 0.0 || (LOW..=HIGH).contains(&x);
             if self.0.scale().is_plain() && in_band(gain) && in_band(loss)
-                && range::within(&close[start..=start + tail.len()], -400, 400)
+                && volas_numeric::ieee::within(&close[start..=start + tail.len()], -400, 400)
             {
                 for (i, &current) in tail.iter().enumerate() {
                     (gain, loss) = avg.gain_loss::<true>(gain, loss, current - prior);

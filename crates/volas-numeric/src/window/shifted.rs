@@ -9,13 +9,13 @@
 
 use std::ops::RangeInclusive;
 
-use volas_numeric::exact::Csum;
-use volas_numeric::wide::{Wide, WideSum};
+use crate::exact::Csum;
+use crate::wide::{Wide, WideSum};
 
 use super::charge;
 
 #[derive(Clone, Copy, Default)]
-struct NonFinite {
+pub(super) struct NonFinite {
     nan: usize,
     pos_inf: usize,
     neg_inf: usize,
@@ -23,7 +23,7 @@ struct NonFinite {
 
 impl NonFinite {
     #[inline(always)]
-    fn add(&mut self, v: f64) {
+    pub(super) fn add(&mut self, v: f64) {
         if v.is_nan() {
             self.nan += 1;
         } else if v.is_sign_positive() {
@@ -34,7 +34,7 @@ impl NonFinite {
     }
 
     #[inline(always)]
-    fn sub(&mut self, v: f64) {
+    pub(super) fn sub(&mut self, v: f64) {
         if v.is_nan() {
             self.nan -= 1;
         } else if v.is_sign_positive() {
@@ -45,12 +45,12 @@ impl NonFinite {
     }
 
     #[inline(always)]
-    fn any(self) -> bool {
+    pub(super) fn any(self) -> bool {
         (self.nan | self.pos_inf | self.neg_inf) != 0
     }
 
     #[inline(always)]
-    fn special(self) -> f64 {
+    pub(super) fn special(self) -> f64 {
         if self.nan > 0 || (self.pos_inf > 0 && self.neg_inf > 0) {
             f64::NAN
         } else if self.pos_inf > 0 {
@@ -61,14 +61,14 @@ impl NonFinite {
     }
 }
 
-pub(crate) struct AmortizedShiftedSums<const K: usize> {
+pub struct SlidingShiftedSums<const K: usize> {
     active: bool,
     sums: [Csum; K],
     wide: [WideSum; K],
     nonfinite: [NonFinite; K],
 }
 
-impl<const K: usize> Default for AmortizedShiftedSums<K> {
+impl<const K: usize> Default for SlidingShiftedSums<K> {
     fn default() -> Self {
         Self {
             active: false,
@@ -79,13 +79,13 @@ impl<const K: usize> Default for AmortizedShiftedSums<K> {
     }
 }
 
-impl<const K: usize> AmortizedShiftedSums<K> {
+impl<const K: usize> SlidingShiftedSums<K> {
     /// Update for row `i` covering window `range`.
     ///
     /// Returns `Some(sums)` bit-identical to `Csum::of_rows` over the window's
     /// valid rows when every shifted term is finite, or `None` when at least one
     /// valid row's shifted term is non-finite (e.g. `(x - k)²` overflowed).
-    pub(crate) fn step(
+    pub fn step(
         &mut self,
         anchor: bool,
         full: bool,
@@ -98,7 +98,7 @@ impl<const K: usize> AmortizedShiftedSums<K> {
     }
 
     /// Like [`Self::step`], adding `entering` before subtracting `leaving` (`Order::AddDrop`).
-    pub(crate) fn step_add_drop(
+    pub fn step_add_drop(
         &mut self,
         anchor: bool,
         full: bool,
@@ -168,7 +168,7 @@ impl<const K: usize> AmortizedShiftedSums<K> {
 
     /// Retire a valid outgoing row after reading (for `Order::AddReadDrop` kernels
     /// like `var`/`stddev` and `beta`, whose state stores the post-drop rows).
-    pub(crate) fn retire(&mut self, leaving: [f64; K]) {
+    pub fn retire(&mut self, leaving: [f64; K]) {
         for (s, t) in self.sums.iter_mut().zip(leaving) {
             s.sub(t);
         }
@@ -179,7 +179,7 @@ impl<const K: usize> AmortizedShiftedSums<K> {
 
     /// Current per-component sums for O(1) checkpoint and terminal state publication.
     #[inline]
-    pub(crate) fn state_sums(&self) -> [Csum; K] {
+    pub fn state_sums(&self) -> [Csum; K] {
         self.sums
     }
 

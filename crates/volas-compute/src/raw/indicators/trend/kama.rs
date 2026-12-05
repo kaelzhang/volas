@@ -2,7 +2,6 @@
 
 use volas_numeric::exact::Csum;
 use volas_numeric::ieee::compensated_add;
-use crate::range;
 use volas_numeric::scale::{ScalePower, Magnitude};
 use crate::raw::smoothing;
 
@@ -158,7 +157,7 @@ fn kama_sc_wide(window: &[f64]) -> f64 {
 #[cold]
 #[inline(never)]
 fn kama_sc_wide_by(len: usize, at: impl Fn(usize) -> f64) -> f64 {
-    let scale = range::fit(2 * (len - 1));
+    let scale = volas_numeric::algebra::fit(2 * (len - 1));
     let price = |i: usize| at(i) * scale;
     let period_roc = price(len - 1) - price(0);
     let sum = Csum::of((1..len).map(|i| (price(i) - price(i - 1)).abs()));

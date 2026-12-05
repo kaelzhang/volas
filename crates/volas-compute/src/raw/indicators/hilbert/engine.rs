@@ -228,7 +228,7 @@ pub(super) struct HtCoreState {
     quiet: usize,
     /// Whether the discriminator follows its terms' magnitudes
     /// ([`HtCoreState::discriminate`]): only for prices it reads that are not all
-    /// ordinary (zero or in `[2⁻³⁸⁰, 2⁴⁸⁰]`, [`crate::range::ordinary`]).
+    /// ordinary (zero or in `[2⁻³⁸⁰, 2⁴⁸⁰]`, [`volas_numeric::ieee::slice_is_ordinary`]).
     careful: bool,
 }
 
@@ -286,7 +286,7 @@ impl HtCoreState {
             spread: ScalePower::PLAIN,
             lowered,
             quiet: if lowered.is_plain() { 0 } else { start - (last_high(&price[..start]).unwrap_or(0) + 1) },
-            careful: CAREFUL && !crate::range::ordinary(&price[..start]),
+            careful: CAREFUL && !volas_numeric::ieee::slice_is_ordinary(&price[..start]),
         }
     }
 
@@ -418,7 +418,7 @@ impl HtCoreState {
     #[inline(always)]
     pub(super) fn step(&mut self, price: &[f64], today: usize) -> HtBar {
         // two bodies, chosen once a row: the plain one is TA-Lib's expressions as they are
-        if self.careful || !crate::range::ordinary(&price[today..=today]) {
+        if self.careful || !volas_numeric::ieee::slice_is_ordinary(&price[today..=today]) {
             self.step_as::<true>(price, today)
         } else {
             self.step_as::<false>(price, today)
@@ -497,7 +497,7 @@ impl HtCoreState {
         }
 
         // Homodyne discriminator -> dominant cycle period.
-        if CAREFUL && (self.careful || !crate::range::ordinary(&price[today..=today])) {
+        if CAREFUL && (self.careful || !volas_numeric::ieee::slice_is_ordinary(&price[today..=today])) {
             self.careful = true;
             self.discriminate(i2, q2);
         } else {

@@ -86,7 +86,7 @@ impl Momentum {
             Self::Rocp => {
                 let mut out = missing::map_terms(n, period, complete, reads, |_, [c, p]| rocp_fast(c, p));
                 if missing::holds_missing(&out[period..]) {
-                    crate::range::settle(&mut out, period, |i| Self::Rocp.value(data[i], data[i - period]));
+                    volas_numeric::algebra::settle(&mut out, period, |i| Self::Rocp.value(data[i], data[i - period]));
                 }
                 out
             }
@@ -580,7 +580,7 @@ fn ultosc_row<const BOUNDED: bool>(term: impl Fn(usize) -> [f64; 2], bars: [&[f6
 #[cold]
 #[inline(never)]
 fn ultosc_wide([h, l, c]: [&[f64]; 3], rows: std::ops::RangeInclusive<usize>) -> [f64; 2] {
-    let (sums, _) = crate::range::difference_sums(rows, |i, scale| {
+    let (sums, _) = volas_numeric::algebra::difference_sums(rows, |i, scale| {
         let reads = [h[i], l[i], c[i], c[i - 1]];
         let [bp, tr] = ultosc_values(reads.map(|x| x * scale));
         ultosc_nonfinite_terms(reads[0], reads[1], reads[2], reads[3], bp, tr)
@@ -697,7 +697,7 @@ fn imi_read(open: &[f64], close: &[f64], period: usize, row: usize, [up, down]: 
 #[cold]
 #[inline(never)]
 fn imi_wide(open: &[f64], close: &[f64], rows: std::ops::RangeInclusive<usize>) -> f64 {
-    let ([up, down], _) = crate::range::difference_sums(rows, |i, scale| {
+    let ([up, down], _) = volas_numeric::algebra::difference_sums(rows, |i, scale| {
         imi_term(open[i] * scale, close[i] * scale)
     });
     imi_value(up.value(), down.value())

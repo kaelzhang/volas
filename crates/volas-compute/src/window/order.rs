@@ -86,7 +86,7 @@ impl Order {
             .collect();
         values.sort_unstable_by(|a, b| {
             #[cfg(test)]
-            super::tests::count_work(1);
+            super::tests::count_statistic_work(1);
             a.total_cmp(b)
         });
         values.dedup_by(|a, b| a.to_bits() == b.to_bits());
@@ -112,7 +112,7 @@ impl Order {
             .values
             .binary_search_by(|probe| {
                 #[cfg(test)]
-                super::tests::count_work(1);
+                super::tests::count_statistic_work(1);
                 probe.total_cmp(&key)
             })
             .expect("only present input rows update the multiset");
@@ -131,7 +131,7 @@ impl Order {
         }
         while node > 1 {
             #[cfg(test)]
-            super::tests::count_work(1);
+            super::tests::count_statistic_work(1);
             node /= 2;
             let left = 2 * node;
             let right = left + 1;
@@ -163,7 +163,7 @@ impl Order {
         let mut node = 1;
         while node < self.leaves {
             #[cfg(test)]
-            super::tests::count_work(1);
+            super::tests::count_statistic_work(1);
             node *= 2;
             let left = self.counts[node];
             if index >= left {
@@ -179,7 +179,7 @@ impl Order {
     fn prefix(&self, include: impl Fn(f64) -> bool, mut visit: impl FnMut(usize)) -> usize {
         let end = self.values.partition_point(|&x| {
             #[cfg(test)]
-            super::tests::count_work(1);
+            super::tests::count_statistic_work(1);
             include(x)
         });
         if end == self.leaves {
@@ -190,7 +190,7 @@ impl Order {
         let mut n = 0;
         while node > 1 {
             #[cfg(test)]
-            super::tests::count_work(1);
+            super::tests::count_statistic_work(1);
             if node % 2 == 1 {
                 n += self.counts[node - 1];
                 visit(node - 1);
@@ -263,7 +263,7 @@ pub(super) fn dev(data: &[f64], window: usize, minimum: usize) -> Vec<f64> {
     let mut direct_at = |i| {
         let rows = &data[win_start(i, window)..=i];
         #[cfg(test)]
-        super::tests::count_work(rows.len());
+        super::tests::count_statistic_work(rows.len());
         present.clear();
         present.extend(rows.iter().copied().filter(|&x| !is_missing(x)));
         if present.len() < minimum.max(1) {

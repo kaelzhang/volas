@@ -1,12 +1,12 @@
 //! Window statistics whose exact sums leave the `f64` range.
 //!
-//! Delegates segment-amortized sliding recovery to [`crate::range::amortized`]
+//! Delegates segment-amortized sliding recovery to [`volas_numeric::window`]
 //! so both rolling and expanding windows stay `O(n)` under extreme magnitudes
 //! and spikes without per-window rescans.
 
 use super::win_start;
-use crate::range::amortized::{AmortizedSum, AmortizedVariance, variance_from_moment};
-use crate::range::scaled;
+use volas_numeric::window::{SlidingSum, SlidingVariance, variance_from_moment};
+use volas_numeric::moments::scaled;
 
 /// The present rows of the window ending at `i`.
 fn present(data: &[f64], window: usize, i: usize) -> impl DoubleEndedIterator<Item = f64> + Clone + '_ {
@@ -22,12 +22,12 @@ pub(super) fn is_constant_window(
     window: usize,
     i: usize,
     mean: f64,
-    run: &mut crate::range::Flat,
+    run: &mut volas_numeric::window::FlatRun,
 ) -> bool {
     let start = win_start(i, window);
     let newest = present(data, window, i).next_back().unwrap_or(f64::NAN);
     let same = |j: usize| crate::missing::is_missing(data[j]) || data[j] == newest;
-    crate::range::constant(mean, || run.window(i, start, newest, same))
+    volas_numeric::window::constant(mean, || run.window(i, start, newest, same))
 }
 
 /// Finish a rolling / expanding `sum` pass from `start_i` in amortized `O(n)`.
@@ -42,7 +42,7 @@ pub(super) fn finish_sum(
 ) {
     let n = data.len();
     let row = |j: usize| data[j];
-    let mut amort = AmortizedSum::default();
+    let mut amort = SlidingSum::default();
     for i in start_i..n {
         amort.step(i, window, n, &row);
         out.push(if amort.count() >= min_periods { amort.sum_value() } else { f64::NAN });
@@ -61,7 +61,7 @@ pub(super) fn finish_mean(
 ) {
     let n = data.len();
     let row = |j: usize| data[j];
-    let mut amort = AmortizedSum::default();
+    let mut amort = SlidingSum::default();
     for i in start_i..n {
         amort.step(i, window, n, &row);
         let count = amort.count();
@@ -76,7 +76,7 @@ pub(super) fn finish_mean(
 }
 
 /// Finish a rolling / expanding `var` / `std` / `sem` pass from `start_i` in
-/// amortized `O(n)` using [`AmortizedVariance`].
+/// amortized `O(n)` using [`SlidingVariance`].
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -91,8 +91,8 @@ pub(super) fn finish_var(
 ) {
     let n = data.len();
     let row = |j: usize| data[j];
-    let mut run = crate::range::Flat::default();
-    let mut amort = AmortizedVariance::default();
+    let mut run = volas_numeric::window::FlatRun::default();
+    let mut amort = SlidingVariance::default();
     let mut last_present = f64::NAN;
     for i in start_i..n {
         if !crate::missing::is_missing(data[i]) {

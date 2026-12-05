@@ -135,21 +135,8 @@ fn recursive_ewm_keeps_constants_exact_and_uses_com_one_gap_weights() {
     }
 }
 
-thread_local! {
-    static WORK: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
-}
-
-// Charge actual window elements examined/moved or tree nodes visited. Fail on
-// the first overrun so a quadratic kernel need not finish billions of visits.
-pub(super) fn count_work(visits: usize) {
-    WORK.with(|work| {
-        if let Some((used, limit)) = work.get() {
-            let used = used + visits;
-            assert!(used <= limit, "{used} window operations exceed the limit {limit}");
-            work.set(Some((used, limit)));
-        }
-    });
-}
+use volas_numeric::exact::work::measure_statistic_work;
+pub(super) use volas_numeric::exact::work::count_statistic_work;
 
 fn bounded_window_work(
     operation: impl Fn(&[f64], &[f64], usize) -> Vec<f64>,
@@ -161,9 +148,7 @@ fn bounded_window_work(
     let x: Vec<_> = (0..N).map(|i| 1.0 + ((i * 3217) % 65521) as f64 / 65536.0).collect();
     let y: Vec<_> = x.iter().map(|&x| x * x + 0.5).collect();
     for (kind, window) in [("expanding", usize::MAX), ("rolling", N / 2)] {
-        WORK.set(Some((0, N * budget_per_row)));
-        let out = operation(&x, &y, window);
-        let (used, _) = WORK.replace(None).unwrap();
+        let (out, used) = measure_statistic_work(N * budget_per_row, || operation(&x, &y, window));
         eprintln!("{kind}: {used} operations");
         assert!(used >= N);
         assert_eq!(out.len(), N);
@@ -476,9 +461,7 @@ fn wide_span_sliding_moments_stay_within_linear_window_work() {
         ("corr", true, Box::new(|x: &[f64], y: &[f64], w| corr(x, y, w, 4).unwrap())),
     ] {
         for window in [W, usize::MAX] {
-            WORK.set(Some((0, limit)));
-            let out = op(&x, &y, window);
-            let (used, _) = WORK.replace(None).unwrap();
+            let (out, used) = measure_statistic_work(limit, || op(&x, &y, window));
             assert!(used <= limit, "{name} w={window}: {used} > {limit}");
             if finite_expected {
                 assert!(out[N - 1].is_finite(), "{name} w={window}: expected finite, got {}", out[N - 1]);
@@ -493,9 +476,7 @@ fn wide_span_sliding_moments_stay_within_linear_window_work() {
     let mut recovering = x[..W].to_vec();
     recovering.extend((0..1200).map(|i| 1.0 + ((i * 3217) % 65521) as f64 / 65536.0));
     let tail_budget = W * (4 * W) + 1200 * 25;
-    WORK.set(Some((0, tail_budget)));
-    let out = kurt(&recovering, W, 4).unwrap();
-    let (used, _) = WORK.replace(None).unwrap();
+    let (out, used) = measure_statistic_work(tail_budget, || kurt(&recovering, W, 4).unwrap());
     assert!(used <= tail_budget, "recovery work {used} > {tail_budget}");
     assert!(out.last().unwrap().is_finite());
 }

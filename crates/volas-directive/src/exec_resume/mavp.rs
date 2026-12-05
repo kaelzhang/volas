@@ -498,19 +498,25 @@ impl Mavp {
     fn recursive_resume(&self, real: &[f64], periods: &[f64], state: &[f64], from: usize, out: &mut Vec<f64>) -> Option<Vec<f64>> {
         let layout = self.recursive_layout(state)?;
         let (at, stride, mut seen) = (layout.at, layout.stride, layout.seen);
+        let appended = real.get(from..)?;
+        let tail_len = layout.tail.len();
+        let joined = if tail_len == 0 {
+            std::borrow::Cow::Borrowed(appended)
+        } else {
+            #[cfg(test)]
+            volas_numeric::exact::work::count_work(tail_len + appended.len());
+            std::borrow::Cow::Owned([layout.tail, appended].concat())
+        };
         let mut words = state.to_vec();
         let mut scratch = vec![0.0; stride - 1];
         append_atomically(out, |out| {
-            for (row, &request) in (from..).zip(periods.get(from..real.len())?) {
-                let x = real[row];
+            for (offset, &request) in periods.get(from..real.len())?.iter().enumerate() {
+                let x = appended[offset];
                 let want = (seen >= self.lookback).then(|| self.period(request)).flatten();
                 let mut value = if want == Some(1) { x + 0.0 } else { f64::NAN };
-                let (head, entries) = words.split_at_mut(at);
-                let tail = &mut head[HEADER..];
-                if let Some(last) = tail.len().checked_sub(1) {
-                    tail.copy_within(1.., 0);
-                    tail[last] = x;
-                }
+                let entries = &mut words[at..];
+                let end = offset + 1;
+                let tail = &joined[end..end + tail_len];
                 let mut found = false;
                 for entry in entries.chunks_exact_mut(stride) {
                     let period = decode_state_count(entry[0].abs())?;
@@ -530,6 +536,9 @@ impl Mavp {
                 out.push(value);
                 seen += 1;
             }
+            #[cfg(test)]
+            volas_numeric::exact::work::count_work(tail_len);
+            words[HEADER..at].copy_from_slice(&joined[appended.len()..]);
             words[0] = seen as f64;
             Some(words)
         })
@@ -686,6 +695,10 @@ fn append_atomically<T>(out: &mut Vec<f64>, append: impl FnOnce(&mut Vec<f64>) -
     if result.is_none() { out.truncate(at); }
     result
 }
+
+#[cfg(test)]
+#[path = "mavp_work_tests.rs"]
+mod work_tests;
 
 #[cfg(test)]
 mod tests {
@@ -950,42 +963,5 @@ mod tests {
 }
 
 #[cfg(test)]
-mod live_replay_cost_tests {
-    use super::BOUNDARY_ADVANCES;
-    use volas_core::{Column, DataFrame};
-
-    fn check_terminal_replay_cost(text: &str, start: usize) {
-        let node = crate::parse(text).unwrap();
-        let mut frame = DataFrame::new(vec!["close".into(), "p".into()],
-            vec![Column::f64((0..800).map(|x| 10. + f64::from(x).sin()).collect()),
-                 Column::f64(vec![2.; 800])], None).unwrap();
-        let (values, state, before, _) = crate::exec::execute_for_cache(&frame, &node).unwrap();
-        frame.set_column(text, values).unwrap();
-        frame.set_computed(text, std::sync::Arc::new((*node).clone()), crate::lookback::reach(&node)).unwrap();
-        frame.set_computed_states(text, state, before);
-
-        let slice = frame.rows(start, 700, &crate::Replayer).unwrap();
-        let work = BOUNDARY_ADVANCES.replace(0);
-        assert_eq!(work, 39 * start, "slice starting at {start}");
-        let states = crate::replay::states_at(&slice, text, slice.height()).unwrap().unwrap();
-        assert_eq!(BOUNDARY_ADVANCES.get(), 0, "terminal replay starting at {start}");
-        let expected = crate::exec::execute_with_states(&frame.slice_data(0, 700).unwrap(), &node).unwrap();
-        assert_eq!(Some(states.0), expected.1);
-        assert_eq!(states.1, expected.2);
-    }
-
-    #[test]
-    fn recovering_mavp_terminal_states_from_the_start_does_not_advance_the_boundary_bank() {
-        check_terminal_replay_cost("mavp:2,40,1@close,p", 0);
-    }
-
-    #[test]
-    fn recovering_mavp_terminal_states_from_a_checkpoint_does_not_advance_the_boundary_bank() {
-        check_terminal_replay_cost("mavp:2,40,1@close,p", 550);
-    }
-
-    #[test]
-    fn recovering_nested_mavp_terminal_states_only_advances_selected_periods() {
-        check_terminal_replay_cost("ema:3@(mavp:2,40,1@close,p)", 550);
-    }
-}
+#[path = "mavp_live_replay_tests.rs"]
+mod live_replay_cost_tests;

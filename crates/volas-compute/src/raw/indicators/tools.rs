@@ -88,7 +88,7 @@ pub fn change(data: &[f64], period: usize) -> Vec<f64> {
         std::hint::select_unpredictable(prior == 0.0, f64::NAN, relative_change_rounded(current, prior) + 0.0)
     });
     if missing::holds_missing(&result[shift..]) {
-        crate::range::settle(&mut result, shift, |i| {
+        volas_numeric::algebra::settle(&mut result, shift, |i| {
             let [current, prior] = reads(i);
             if prior == 0.0 { f64::NAN } else { missing::term(&[current, prior], relative_change(current, prior) + 0.0) }
         });

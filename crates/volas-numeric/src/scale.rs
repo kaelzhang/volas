@@ -81,7 +81,7 @@ impl ScalePower {
     }
 
     #[inline(always)]
-    pub fn exponent(self) -> i32 {
+    pub const fn exponent(self) -> i32 {
         self.0
     }
 

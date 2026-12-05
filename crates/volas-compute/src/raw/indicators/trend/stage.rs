@@ -10,6 +10,8 @@ mod bank;
 mod chained;
 mod finite_ppo;
 mod ppo;
+mod wide_mean;
+pub use wide_mean::FiniteMeanRecovery;
 pub use finite_ppo::{finite_ppo_in_place, finite_ppo_row};
 pub use ppo::RecursivePpo;
 
@@ -275,57 +277,18 @@ impl MaStage {
         wide_ring: &[f64],
         shift: i32,
     ) -> Option<volas_numeric::wide::Wide> {
-        use volas_numeric::wide::{Wide, WideSum};
-        let MaKind::Finite(kind) = self.kind else { return None; };
         if ring.len() != self.period || wide_ring.len() != self.period {
             return None;
         }
-        let term = |k: usize| -> Option<Wide> {
-            let r = ring[k];
-            if r.is_nan() {
+        let mut recovery = FiniteMeanRecovery::new(*self)?;
+        let mut value = None;
+        for (&plain, &wide) in ring.iter().zip(wide_ring) {
+            if plain.is_nan() || (plain.is_infinite() && (!wide.is_finite() || wide == 0.0)) {
                 return None;
             }
-            if r.is_infinite() {
-                let w = wide_ring[k];
-                if !w.is_finite() || w == 0.0 {
-                    return None;
-                }
-                Some(Wide::new(w, i64::from(shift)))
-            } else {
-                Some(Wide::of(r))
-            }
-        };
-        match kind {
-            FiniteKind::Sma => {
-                let mut sum = WideSum::default();
-                for k in 0..self.period {
-                    sum.add(term(k)?);
-                }
-                Some(sum.mean(self.period))
-            }
-            FiniteKind::Wma => {
-                let mut sum = WideSum::default();
-                for k in 0..self.period {
-                    sum.add_float_product(term(k)?, Wide::of((k + 1) as f64));
-                }
-                let denom = Wide::of(self.period as f64)
-                    * Wide::of((self.period + 1) as f64)
-                    * Wide::of(0.5);
-                Some(sum.mean(1) / denom)
-            }
-            FiniteKind::Trima => {
-                let (a, b) = super::cascade::trima_windows(self.period);
-                let mut outer = WideSum::default();
-                for j in 0..b {
-                    let mut inner = WideSum::default();
-                    for k in 0..a {
-                        inner.add(term(j + k)?);
-                    }
-                    outer.add(inner.mean(a));
-                }
-                Some(outer.mean(b))
-            }
+            value = recovery.push(plain, wide, shift);
         }
+        value
     }
 
     /// Whether every price-valued word in an admitted recursive stage's state lies strictly

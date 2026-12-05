@@ -102,7 +102,7 @@ fn asi_totals(open: &[f64], high: &[f64], low: &[f64], close: &[f64], t: f64, st
     // quarter weights and division by a part as large as 2^403, a nonzero
     // quotient stays normal. The running total still witnesses overflow.
     if (low_limit..=high_limit).contains(&t.abs())
-        && [open, high, low, close].into_iter().all(|x| crate::range::within(x, -400, 400))
+        && [open, high, low, close].into_iter().all(|x| volas_numeric::ieee::within(x, -400, 400))
     {
         asi_fold::<true>([open, high, low, close], t, states)
     } else {

@@ -143,13 +143,13 @@ fn beta_careful(x: &[f64], y: &[f64], period: usize, origin: usize, states: &mut
     let p = period as f64;
     states.restart();
     let mut out = crate::buf::OutBuf::warmup(n, period);
-    let mut shifted = crate::range::amortized::AmortizedShiftedSums::<4>::default();
+    let mut shifted = volas_numeric::window::SlidingShiftedSums::<4>::default();
     let mut y_peak = 0.0_f64;
     let mut bad = 0usize;
     let mut anchors = Anchors::from(origin, period);
     let mut k = beta_returns::<true>(x, y, 0);
-    let mut peak_win = crate::range::amortized::pair::PeakWindow::default();
-    let mut amort = crate::range::amortized::AmortizedBeta::default();
+    let mut peak_win = volas_numeric::window::PeakWindow::default();
+    let mut amort = volas_numeric::window::SlidingBeta::default();
     let plain_ret = |t: usize| {
         let ok = complete(x, y, t);
         if ok {
@@ -211,6 +211,9 @@ fn beta_careful(x: &[f64], y: &[f64], period: usize, origin: usize, states: &mut
             });
         }
         if full {
+            if bad == 0 {
+                amort.advance_passthrough(j, period, n_ret, &plain_ret, &wide_ret);
+            }
             let v = if bad != 0 {
                 f64::NAN
             } else if let Some(sums) = cur_sums {
@@ -292,7 +295,7 @@ fn beta_of_sums(s: &[Csum; 4], (kx, ky): (f64, f64), p: f64, y_peak: f64) -> Opt
     // The largest square observed under this anchor bounds every current
     // square. Retired rows can only make the bound more conservative.
     let bound_squared = sum_xx * (ERROR_FACTOR * ERROR_FACTOR) * p * y_peak;
-    if crate::range::trusted(cxx) && cxy * cxy > bound_squared && cxy.is_finite() {
+    if volas_numeric::ieee::trusted(cxx) && cxy * cxy > bound_squared && cxy.is_finite() {
         return Some(cxy / cxx);
     }
     if cxx.is_finite() && cxy.is_finite() && (cxx <= 0.0 || y_peak == 0.0) {

@@ -99,16 +99,16 @@ impl Weighted {
     #[inline(always)]
     pub(crate) fn underflow_checked(self, prev: f64, x: f64) -> f64 {
         let value = self.plain(prev, x);
-        if value.abs() < crate::range::WEIGHTED_FLOOR { self.small(prev, x, value) }
+        if value.abs() < volas_numeric::algebra::WEIGHTED_FLOOR { self.small(prev, x, value) }
         else { value }
     }
 
     #[cold]
     #[inline(never)]
     fn small(self, prev: f64, x: f64, value: f64) -> f64 {
-        let lost = crate::range::product_needs_recovery(self.k * x, self.k, x)
-            || crate::range::product_needs_recovery(self.rest * prev, self.rest, prev);
-        if lost { crate::range::wide_dot([(self.k, x), (self.rest, prev)]) }
+        let lost = volas_numeric::algebra::product_needs_recovery(self.k * x, self.k, x)
+            || volas_numeric::algebra::product_needs_recovery(self.rest * prev, self.rest, prev);
+        if lost { volas_numeric::algebra::wide_dot([(self.k, x), (self.rest, prev)]) }
         else { value }
     }
 
@@ -223,14 +223,14 @@ pub(crate) fn gain_loss_sums(period: usize, change: impl Fn(usize) -> f64) -> [f
 }
 
 /// [`gain_loss_seed`] where finite changes carried a side's sum past the range: both
-/// sides keep the sum's exponent ([`crate::range::wide_ordered_mean`]); a non-finite
+/// sides keep the sum's exponent ([`volas_numeric::algebra::wide_ordered_mean`]); a non-finite
 /// change keeps its IEEE sums.
 #[cold]
 #[inline(never)]
 fn gain_loss_seed_wide(period: usize, change: impl Fn(usize) -> f64) -> (f64, f64) {
     let side = |up: bool| (1..=period).map(&change).map(move |d| if (d < 0.0) != up { d.abs() } else { 0.0 });
     if (1..=period).all(|i| change(i).is_finite()) {
-        (crate::range::wide_ordered_mean(side(true), period as f64), crate::range::wide_ordered_mean(side(false), period as f64))
+        (volas_numeric::algebra::wide_ordered_mean(side(true), period as f64), volas_numeric::algebra::wide_ordered_mean(side(false), period as f64))
     } else {
         (side(true).sum::<f64>() / period as f64, side(false).sum::<f64>() / period as f64)
     }

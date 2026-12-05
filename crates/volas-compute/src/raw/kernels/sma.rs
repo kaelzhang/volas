@@ -121,7 +121,7 @@ fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S]
             // A poisoned sum can carry an input NaN's payload, including the
             // debug buffer's unwritten-slot marker. Discard that pass first.
             let out = out.finish();
-            if bounded || first >= n || crate::range::finite_means(&out, first) {
+            if bounded || first >= n || crate::guard::finite_means(&out, first) {
                 return out;
             }
         }
@@ -258,7 +258,7 @@ fn sma_careful<const INTERNAL: bool, S: crate::pass::StateSink>(data: &[f64], pe
     let mut sum = Csum::default();
     let mut bad = 0usize;
     let (mut nan_cnt, mut pos_inf, mut neg_inf) = (0usize, 0usize, 0usize);
-    let mut amort: Option<crate::range::amortized::AmortizedSum> = None;
+    let mut amort: Option<volas_numeric::window::SlidingSum> = None;
     let row = |j: usize| data[j];
     let track_bad = |x: f64, delta: isize, bad: &mut usize, nans: &mut usize, pi: &mut usize, ni: &mut usize| {
         *bad = bad.wrapping_add_signed(delta);
@@ -299,7 +299,7 @@ fn sma_careful<const INTERNAL: bool, S: crate::pass::StateSink>(data: &[f64], pe
             } else if i + 1 >= period && !sum.is_exact() {
                 sum = Csum::of(data[i + 1 - period..=i].iter().copied().filter(|&v| !crate::missing::is_missing(v)));
                 if !sum.is_exact() {
-                    let mut a = crate::range::amortized::AmortizedSum::default();
+                    let mut a = volas_numeric::window::SlidingSum::default();
                     a.step(i, period, n, &row);
                     amort = Some(a);
                 }
@@ -315,7 +315,7 @@ fn sma_careful<const INTERNAL: bool, S: crate::pass::StateSink>(data: &[f64], pe
                         if m.is_finite() {
                             m
                         } else {
-                            let mut a = crate::range::amortized::AmortizedSum::default();
+                            let mut a = volas_numeric::window::SlidingSum::default();
                             a.step(i, period, n, &row);
                             let val = a.mean_value(pf);
                             amort = Some(a);
@@ -369,7 +369,7 @@ fn sma_row_with[const INTERNAL: bool]::[INTERNAL](slide: &mut Slide<1>, period: 
         ([x], !crate::missing::is_missing(x))
     }) {
         Window::Partial => f64::NAN,
-        Window::Sums([sum]) => crate::range::mean(&sum, period as f64, || (i + 1 - period..=i).map(|j| (1.0, term(j)))),
+        Window::Sums([sum]) => volas_numeric::algebra::mean(&sum, period as f64, || (i + 1 - period..=i).map(|j| (1.0, term(j)))),
         Window::Bad if INTERNAL => crate::guard::own_sums(i + 1 - period..=i, |j| [term(j)])[0] / period as f64,
         Window::Bad => f64::NAN,
     }

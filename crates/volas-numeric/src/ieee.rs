@@ -273,6 +273,45 @@ pub fn ratio_operands_need_tail_recovery(num: f64, den: f64) -> bool {
     (num.abs() < f64::MIN_POSITIVE) | (den.abs() < f64::MIN_POSITIVE)
 }
 
+/// Whether every value of `data` is zero or of a magnitude in `[2^low, 2^high]`. Within
+/// `[2⁻³⁸⁰, 2⁴⁸⁰]` ([`ordinary`]) no square, product or sum of a window leaves the range
+/// its precision holds in, and a moment below the trusted range is a constant window's:
+/// the clean-data pass's readings are the careful pass's, bit for bit. A missing value
+/// is not ordinary. Asked once per pass, and only by a pass one of whose windows was
+/// shifted by a value below [`level`].
+#[cold]
+#[inline(never)]
+pub fn within(data: &[f64], low: i32, high: i32) -> bool {
+    let (low, high) = (power(low), power(high));
+    data.chunks(64).all(|rows| rows.iter().fold(true, |all, &x| all & within_value(x, low, high)))
+}
+
+const fn power(e: i32) -> f64 {
+    f64::from_bits(((1023 + e) as u64) << 52)
+}
+
+#[inline(always)]
+fn within_value(x: f64, low: f64, high: f64) -> bool {
+    (x == 0.0) | (low..=high).contains(&x.abs())
+}
+
+/// Whether a centred second moment read from running sums is in the trusted range
+/// `[2⁻⁹⁶⁰, +inf)` (see the module docs): one comparison; false for a zero, a
+/// negative, an infinite and a NaN moment alike.
+#[inline(always)]
+pub fn trusted(moment: f64) -> bool {
+    let lowest = MOMENT_LOWEST.to_bits();
+    moment.to_bits().wrapping_sub(lowest) < f64::INFINITY.to_bits() - lowest
+}
+
+/// Whether a window anchored at `k` is at an ordinary level, `|k| >= 2⁻³⁸⁰`: two
+/// distinct values there differ by at least `2⁻⁴³³`, whose square is far inside the
+/// trusted range — so a moment below it is the moment of a constant window.
+#[inline]
+pub fn level(k: f64) -> bool {
+    k.abs() >= ORDINARY_LOW
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

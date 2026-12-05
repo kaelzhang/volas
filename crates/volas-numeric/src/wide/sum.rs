@@ -62,6 +62,12 @@ impl WideSum {
         self.maybe_compress();
     }
 
+    /// Add an exact product of two expansions, then bound retained words.
+    pub(crate) fn add_product_bounded(&mut self, a: &Self, b: &Self, sign: f64) {
+        self.add_product(a, b, sign);
+        self.maybe_compress();
+    }
+
     /// Correctly rounded top `Wide` value of the expansion (normalized significand + power).
     pub fn rounded_wide(&self) -> Wide {
         super::rounded_wide_words(&self.0)

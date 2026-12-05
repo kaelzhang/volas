@@ -1,12 +1,12 @@
 use volas_numeric::exact::{centred, deviation, shift_row, spread, Accumulator, Anchors, Csum};
-use crate::raw::kernels::shifted_terms;
+use volas_numeric::exact::shifted_terms;
 use crate::guard::{state_after, Order, Slide, Window};
 use crate::guard::{RowGuard, Unguarded};
-use crate::range::Flat;
+use volas_numeric::window::FlatRun;
 
 mod admits;
 mod beta;
-mod linreg_recovery;
+pub(crate) mod linreg_recovery;
 
 pub use admits::*;
 pub use beta::{beta, beta_pass, beta_state, beta_state_admits, beta_step};
@@ -35,9 +35,7 @@ fn linreg_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut imp
     let mut k = data[0];
     let mut bad = 0usize;
     let (mut sum_d, mut sum_ad) = (Csum::default(), Csum::default());
-    let mut amort: Option<crate::range::amortized::AmortizedLinreg> = None;
-    let exact_line = linreg_recovery::exact_line(line);
-    let is_angle = line == LinregLine::Angle;
+    let mut amort: Option<volas_numeric::window::SlidingLinear> = None;
     for i in 0..n {
         if anchors.step() {
             k = data[i];
@@ -64,7 +62,7 @@ fn linreg_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut imp
         } else if full && !(sum_d.is_exact() && sum_ad.is_exact()) {
             (sum_d, sum_ad) = linreg_sums(rows, |y| !crate::missing::is_missing(y));
             if !(sum_d.is_exact() && sum_ad.is_exact()) {
-                let mut a = crate::range::amortized::AmortizedLinreg::default();
+                let mut a = volas_numeric::window::SlidingLinear::default();
                 a.step(i, period, data);
                 amort = Some(a);
             }
@@ -86,18 +84,11 @@ fn linreg_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut imp
                 project(fit.0, fit.1)
             } else {
                 let a = amort.get_or_insert_with(|| {
-                    let mut a = crate::range::amortized::AmortizedLinreg::default();
+                    let mut a = volas_numeric::window::SlidingLinear::default();
                     a.step(i, period, data);
                     a
                 });
-                a.read(
-                    period,
-                    k,
-                    is_angle,
-                    |ks, sy, sxy| linreg_fit_of::<false>(p, sum_x, divisor, ks, sy, sxy),
-                    project,
-                    exact_line,
-                )
+                linreg_recovery::read_sliding(a, period, line, k, sum_x, divisor, project)
             }
         };
         // SAFETY: `i < n`, the buffer's length.
@@ -348,12 +339,12 @@ fn var_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut impl c
     states.restart();
     let n = data.len();
     let p = period as f64;
-    let mut shifted = crate::range::amortized::AmortizedShiftedSums::<2>::default();
+    let mut shifted = volas_numeric::window::SlidingShiftedSums::<2>::default();
     let mut anchors = Anchors::from(origin, period);
     let mut k = data[0];
     let mut guard = crate::guard::NonFiniteRows::default();
-    let mut run = Flat::default();
-    let mut amort = crate::range::amortized::AmortizedShiftedVariance::default();
+    let mut run = FlatRun::default();
+    let mut amort = volas_numeric::window::SlidingShiftedVariance::default();
     let mut amort_active = false;
     let mut out = crate::buf::OutBuf::warmup(n, period - 1);
     let row = |j: usize| data[j];
@@ -377,11 +368,11 @@ fn var_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut impl c
             continue;
         }
         if amort_active && guard.clean() {
-            amort.step(i, period, n, k, &row);
+            amort.step(i, period, k, &row);
         }
         let mut recover = || {
             if !amort_active {
-                amort.step(i, period, n, k, &row);
+                amort.step(i, period, k, &row);
                 amort_active = true;
             }
             amort.read_var_stat(period, stddev)
@@ -390,7 +381,7 @@ fn var_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut impl c
             f64::NAN
         } else if let Some(sums) = cur_sums {
             var_of_sums(&sums, k, p, stddev, |c| {
-                if c.is_finite() && crate::range::constant(k, || run.equal(i, period, k, row)) {
+                if c.is_finite() && volas_numeric::window::constant(k, || run.equal(i, period, k, row)) {
                     var_read(c / p, stddev)
                 } else {
                     recover()
@@ -428,7 +419,7 @@ fn rolling_var_with[G: RowGuard]::[G](data: &[f64], period: usize, origin: usize
     let mut k = data[0];
     let mut finite = true;
     // the careful pass's constant-window run; whether every shift was at an ordinary level
-    let (mut run, mut level) = (Flat::default(), true);
+    let (mut run, mut level) = (FlatRun::default(), true);
     let mut out = crate::buf::OutBuf::warmup(n, period - 1);
     for i in 0..n {
         let x = data[i];
@@ -444,7 +435,7 @@ fn rolling_var_with[G: RowGuard]::[G](data: &[f64], period: usize, origin: usize
         let full = i + 1 >= period;
         let rows = &data[(i + 1).saturating_sub(period)..=i];
         if anchor || (full && !sums.iter().all(Csum::is_exact)) {
-            level &= crate::range::level(k);
+            level &= volas_numeric::ieee::level(k);
             // the fast pass stops re-summing once poisoned (see `linreg_fit_with`)
             finite &= sums.iter().all(|s| s.value().is_finite());
             if finite || !guard.counts(false) {
@@ -460,7 +451,7 @@ fn rolling_var_with[G: RowGuard]::[G](data: &[f64], period: usize, origin: usize
         let value = if !guard.clean() {
             var_read(var_of_window(rows, k, p), stddev)
         } else if guard.counts(false) {
-            // the fast pass reads every window's variance as it is (see `crate::range`)
+            // the fast pass reads every window's variance as it is (see `volas_numeric::window`)
             let (_, c) = spread(p, &sums[0], k, &sums[1]);
             finite &= c.is_finite();
             c / p
@@ -477,7 +468,7 @@ fn rolling_var_with[G: RowGuard]::[G](data: &[f64], period: usize, origin: usize
         unsafe { out.set(i, value) }; // SAFETY: `i < n`, the buffer's length.
     }
     let finite = finite && sums.iter().all(|s| s.value().is_finite());
-    (out.finish(), finite && (level || crate::range::ordinary(data)))
+    (out.finish(), finite && (level || volas_numeric::ieee::slice_is_ordinary(data)))
 }
 }
 
@@ -496,11 +487,11 @@ fn var_read(variance: f64, stddev: Option<f64>) -> f64 {
 
 /// The variance statistic ([`var_read`]) of a window of `p` rows from its exact sums
 /// `[Σx, Σ(x − k)²]` ([`shifted_terms`]): `(Σd² − (Σd)²/p) / p` where that centred sum
-/// is in the trusted range ([`crate::range`]), else whatever `doubt` settles it as.
+/// is in the trusted range ([`volas_numeric::window`]), else whatever `doubt` settles it as.
 #[inline(always)]
 fn var_of_sums([sum, sq]: &[Csum; 2], k: f64, p: f64, stddev: Option<f64>, doubt: impl FnOnce(f64) -> f64) -> f64 {
     let c = spread(p, sum, k, sq).1;
-    if crate::range::trusted(c) { var_read(c / p, stddev) } else { doubt(c) }
+    if volas_numeric::ieee::trusted(c) { var_read(c / p, stddev) } else { doubt(c) }
 }
 
 /// The population variance of a window holding a non-finite row, on its own rows: its
@@ -512,16 +503,16 @@ fn var_of_window(rows: &[f64], k: f64, p: f64) -> f64 {
 
 /// The variance statistic of the window of finite rows ending at `i` whose centred sum
 /// `c` read outside the trusted range: a constant window's reading stands; any other is
-/// read from its rows scaled into range ([`crate::range`]) and scaled back — a standard
+/// read from its rows scaled into range ([`volas_numeric::window`]) and scaled back — a standard
 /// deviation is a number wherever the variance it is the root of leaves the range.
 #[cold]
 #[inline(never)]
-fn var_doubted(data: &[f64], i: usize, period: usize, k: f64, c: f64, stddev: Option<f64>, run: &mut Flat) -> f64 {
+fn var_doubted(data: &[f64], i: usize, period: usize, k: f64, c: f64, stddev: Option<f64>, run: &mut FlatRun) -> f64 {
     let p = period as f64;
-    if c.is_finite() && crate::range::constant(k, || run.equal(i, period, k, |j| data[j])) {
+    if c.is_finite() && volas_numeric::window::constant(k, || run.equal(i, period, k, |j| data[j])) {
         return var_read(c / p, stddev);
     }
-    crate::range::amortized::window_shifted_var_stat(
+    volas_numeric::window::window_shifted_var_stat(
         data[i + 1 - period..=i].iter().copied(),
         k,
         period,
@@ -577,7 +568,7 @@ pub fn correl_pass[S: crate::pass::StateSink](x: &[f64], y: &[f64], period: usiz
     let mut anchors = Anchors::from(origin, period);
     let mut k = (x[0], y[0]);
     let mut clean = true;
-    // whether every shift so far was at an ordinary level (see `crate::range`)
+    // whether every shift so far was at an ordinary level (see `volas_numeric::window`)
     let mut level = true;
     for i in 0..n {
         let anchor = anchors.step();
@@ -594,7 +585,7 @@ pub fn correl_pass[S: crate::pass::StateSink](x: &[f64], y: &[f64], period: usiz
         }
         let full = i + 1 >= period;
         if anchor || (full && !s.iter().all(Csum::is_exact)) {
-            level &= crate::range::level(k.0) && crate::range::level(k.1);
+            level &= volas_numeric::ieee::level(k.0) && volas_numeric::ieee::level(k.1);
             clean &= s.iter().all(|a| a.value().is_finite());
             if clean {
                 let rows = (i + 1).saturating_sub(period)..i + 1;
@@ -603,7 +594,7 @@ pub fn correl_pass[S: crate::pass::StateSink](x: &[f64], y: &[f64], period: usiz
             }
         }
         if full {
-            // the fast pass reads every window as it is (see `crate::range`)
+            // the fast pass reads every window as it is (see `volas_numeric::window`)
             let (cxx, cyy) = correl_moments(&s, k, p);
             clean &= cxx.is_finite() && cyy.is_finite();
             let value = if cxx <= 0.0 || cyy <= 0.0 {
@@ -617,7 +608,7 @@ pub fn correl_pass[S: crate::pass::StateSink](x: &[f64], y: &[f64], period: usiz
         }
         states.record(i, n, |out| Slide::append_components(out, s, 0, origin + i + 1));
     }
-    if clean && s.iter().all(|a| a.value().is_finite()) && (level || (crate::range::ordinary(x) && crate::range::ordinary(y))) {
+    if clean && s.iter().all(|a| a.value().is_finite()) && (level || (volas_numeric::ieee::slice_is_ordinary(x) && volas_numeric::ieee::slice_is_ordinary(y))) {
         return out.finish();
     }
     correl_nonfinite(x, y, period, origin, states)
@@ -631,12 +622,12 @@ fn correl_nonfinite(x: &[f64], y: &[f64], period: usize, origin: usize, states: 
     states.restart();
     let p = period as f64;
     let mut out = vec![f64::NAN; n];
-    let mut shifted = crate::range::amortized::AmortizedShiftedSums::<5>::default();
+    let mut shifted = volas_numeric::window::SlidingShiftedSums::<5>::default();
     let mut anchors = Anchors::from(origin, period);
     let mut k = (x[0], y[0]);
     let mut guard = crate::guard::NonFiniteRows::default();
-    let mut runs = [Flat::default(), Flat::default()];
-    let mut amort = crate::range::amortized::AmortizedCorrel::default();
+    let mut runs = [FlatRun::default(), FlatRun::default()];
+    let mut amort = volas_numeric::window::SlidingCorrel::default();
     let is_ok = |j: usize| !crate::missing::is_missing(x[j]) && !crate::missing::is_missing(y[j]);
     for i in 0..n {
         let anchor = anchors.step();
@@ -652,12 +643,13 @@ fn correl_nonfinite(x: &[f64], y: &[f64], period: usize, origin: usize, states: 
             is_ok(j).then(|| correl_terms(x[j], y[j], k))
         });
         if full && guard.clean() {
+            amort.advance_passthrough(i, period, x, y, k);
             out[i] = if let Some(s) = cur_sums {
                 correl_of_sums(&s, k, p, |(cxx, cyy)| {
                     let [run_x, run_y] = &mut runs;
-                    let flat = |c: f64, kv: f64, data: &[f64], run: &mut Flat| {
-                        !crate::range::trusted(c)
-                            && ((c.is_finite() && crate::range::level(kv))
+                    let flat = |c: f64, kv: f64, data: &[f64], run: &mut FlatRun| {
+                        !volas_numeric::ieee::trusted(c)
+                            && ((c.is_finite() && volas_numeric::ieee::level(kv))
                                 || run.equal(i, period, kv, |j| data[j]))
                     };
                     if flat(cxx, k.0, x, run_x) || flat(cyy, k.1, y, run_y) {
@@ -691,7 +683,7 @@ fn correl_terms(x: f64, y: f64, (kx, ky): (f64, f64)) -> [f64; 5] {
 }
 
 /// Pearson's r of a window of `p` rows from its exact sums ([`correl_terms`]) where both
-/// variances' centred sums are in the trusted range ([`crate::range`]), else whatever
+/// variances' centred sums are in the trusted range ([`volas_numeric::window`]), else whatever
 /// `doubt` settles the window as (0 when either variance is exactly zero). Clamped to
 /// `[-1, 1]` as a last resort: each centred moment is within `(36p + 2)·2⁻⁵³` of exact
 /// relative to `sqrt(Cxx·Cyy)`, so Cauchy–Schwarz can only be overshot by that rounding.
@@ -699,7 +691,7 @@ fn correl_terms(x: f64, y: f64, (kx, ky): (f64, f64)) -> [f64; 5] {
 fn correl_of_sums(s: &[Csum; 5], k: (f64, f64), p: f64, doubt: impl FnOnce((f64, f64)) -> f64) -> f64 {
     let (cxx, cyy) = correl_moments(s, k, p);
     let cxy = correl_cross(s, k, p);
-    if !(crate::range::trusted(cxx) && crate::range::trusted(cyy) && cxy.is_finite()) {
+    if !(volas_numeric::ieee::trusted(cxx) && volas_numeric::ieee::trusted(cyy) && cxy.is_finite()) {
         return doubt((cxx, cyy));
     }
     correl_ratio(cxy, (cxx, cyy))
@@ -725,19 +717,19 @@ fn correl_ratio(cxy: f64, (cxx, cyy): (f64, f64)) -> f64 {
 /// Pearson's r of the window of finite rows ending at `i` one of whose variances'
 /// centred sums `(cxx, cyy)` read outside the trusted range: 0 when that side is a
 /// constant window (TA-Lib CORREL's result there); else r of the window's own rows, each
-/// side scaled into range ([`crate::range`] — r does not depend on either scale).
+/// side scaled into range ([`volas_numeric::window`] — r does not depend on either scale).
 #[cold]
 #[inline(never)]
-fn correl_doubted(x: &[f64], y: &[f64], i: usize, period: usize, (kx, ky): (f64, f64), (cxx, cyy): (f64, f64), runs: &mut [Flat; 2]) -> f64 {
+fn correl_doubted(x: &[f64], y: &[f64], i: usize, period: usize, (kx, ky): (f64, f64), (cxx, cyy): (f64, f64), runs: &mut [FlatRun; 2]) -> f64 {
     let [run_x, run_y] = runs;
-    let flat = |c: f64, k: f64, data: &[f64], run: &mut Flat| {
-        !crate::range::trusted(c)
-            && ((c.is_finite() && crate::range::level(k)) || run.equal(i, period, k, |j| data[j]))
+    let flat = |c: f64, k: f64, data: &[f64], run: &mut FlatRun| {
+        !volas_numeric::ieee::trusted(c)
+            && ((c.is_finite() && volas_numeric::ieee::level(k)) || run.equal(i, period, k, |j| data[j]))
     };
     if flat(cxx, kx, x, run_x) || flat(cyy, ky, y, run_y) {
         return 0.0;
     }
-    crate::range::amortized::correl_window_recover(&x[i + 1 - period..=i], &y[i + 1 - period..=i], (kx, ky))
+    volas_numeric::window::correl_window_recover(&x[i + 1 - period..=i], &y[i + 1 - period..=i], (kx, ky))
 }
 
 volas_numeric::fma_dispatch! {
@@ -750,7 +742,7 @@ fn correl_row(slide: &mut Slide<5>, x: &[f64], y: &[f64], period: usize, i: usiz
     let term = |j: usize| correl_terms(x[j], y[j], k);
     match slide.row_shifted(Order::DropAdd, period, i, |j| (term(j), !crate::missing::is_missing(x[j]) && !crate::missing::is_missing(y[j]))) {
         Window::Partial => f64::NAN,
-        Window::Sums(s) => correl_of_sums(&s, k, period as f64, |c| correl_doubted(x, y, i, period, k, c, &mut [Flat::default(), Flat::default()])),
+        Window::Sums(s) => correl_of_sums(&s, k, period as f64, |c| correl_doubted(x, y, i, period, k, c, &mut [FlatRun::default(), FlatRun::default()])),
         Window::Bad => f64::NAN,
     }
 }
@@ -896,7 +888,7 @@ pub fn var_step(
         (shifted_terms(x, k), !crate::missing::is_missing(x))
     }) {
         Window::Partial => f64::NAN,
-        Window::Sums(sums) => var_of_sums(&sums, k, p, stddev_nbdev, |c| var_doubted(data, row, period, k, c, stddev_nbdev, &mut Flat::default())),
+        Window::Sums(sums) => var_of_sums(&sums, k, p, stddev_nbdev, |c| var_doubted(data, row, period, k, c, stddev_nbdev, &mut FlatRun::default())),
         Window::Bad => var_read(var_of_window(&data[row + 1 - period..=row], k, p), stddev_nbdev),
     };
     slide.write_state(next);

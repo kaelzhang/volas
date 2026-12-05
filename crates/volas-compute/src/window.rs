@@ -44,7 +44,7 @@ fn per_window(
     for i in 0..n {
         buf.clear();
         #[cfg(test)]
-        tests::count_work(i + 1 - win_start(i, window));
+        tests::count_statistic_work(i + 1 - win_start(i, window));
         for &x in &data[win_start(i, window)..=i] {
             if !crate::missing::is_missing(x) {
                 buf.push(x);
@@ -96,7 +96,7 @@ pub fn count(
 /// (`math.fsum`), however long the slide — and depend on the window's values alone,
 /// not on where the series starts. Whenever a sum stays inexact (overflow or > 2 words)
 /// or `read` signals a doubted window (`None`), control hands off once to `finish`
-/// (`crate::range::amortized`), which completes the remaining rows in amortized `O(n)`.
+/// (`volas_numeric::window`), which completes the remaining rows in amortized `O(n)`.
 #[inline(always)]
 fn present_sums_at<const K: usize>(
     data: &[f64],
@@ -262,13 +262,13 @@ volas_numeric::fma_dispatch! {
 /// holds no more than `ddof` values. A function of the window's values alone (no shift
 /// by an absolute position: this API is a stateless snapshot). Amortized `O(n)` across
 /// both ordinary and extreme-magnitude inputs: windows whose sums leave the trusted
-/// range ([`crate::range`]: squares that overflowed, or underflowed) either prove
+/// range ([`volas_numeric::window`]: squares that overflowed, or underflowed) either prove
 /// constant in amortized `O(1)` or hand off to segment-amortized scaled / wide sliding
-/// sums ([`crate::range::amortized`]), rebuilding at most once per window length
+/// sums ([`volas_numeric::window`]), rebuilding at most once per window length
 /// (doubling segments for expanding windows). `read(variance, count)` is the statistic,
 /// of degree `degree` in the data (2 a variance, 1 a standard deviation or error).
 fn present_var(data: &[f64], window: usize, min_periods: usize, ddof: usize, degree: u8, read: impl Fn(f64, usize) -> f64) -> Vec<f64> {
-    let mut run = crate::range::Flat::default();
+    let mut run = volas_numeric::window::FlatRun::default();
     present_sums_at(
         data,
         window,
@@ -283,7 +283,7 @@ fn present_var(data: &[f64], window: usize, min_periods: usize, ddof: usize, deg
             let moment = variance_moment(sums, n);
             // Present rows are finite: a moment that is not a trusted number is an
             // overflowed or underflowed sum, or a constant window — never rounding noise.
-            if !crate::range::trusted(moment) {
+            if !volas_numeric::ieee::trusted(moment) {
                 if moment.is_finite() && range::is_constant_window(data, window, i, s.0 / nf, &mut run) {
                     return Some(read(0.0, n));
                 }
@@ -364,7 +364,7 @@ fn sorted_quantile(sorted: &order::Order, q: f64, interpolation: &str) -> f64 {
         "higher" => sorted.select(hi),
         // a .5 tie rounds to the EVEN index (pandas/numpy 'nearest')
         "nearest" => sorted.select(if frac > 0.5 || (frac == 0.5 && lo % 2 == 1) { hi } else { lo }),
-        "midpoint" => crate::range::midpoint(sorted.select(lo), sorted.select(hi)),
+        "midpoint" => volas_numeric::algebra::midpoint(sorted.select(lo), sorted.select(hi)),
         // "linear" (validated by the caller)
         _ => lerp(sorted.select(lo), sorted.select(hi), frac),
     }
@@ -545,14 +545,14 @@ pub fn edge_positions(
 pub fn cov(x: &[f64], y: &[f64], window: usize, min_periods: usize, ddof: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
     validate_pair(x, y)?;
-    Ok(pair::slide(x, y, window, min_periods, pair::Statistic::Covariance(ddof)))
+    Ok(pair::slide(x, y, window, min_periods, volas_numeric::window::PairStatistic::Covariance(ddof)))
 }
 
 /// Rolling / expanding Pearson correlation of two series (pandas `corr`).
 pub fn corr(x: &[f64], y: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
     validate_pair(x, y)?;
-    Ok(pair::slide(x, y, window, min_periods, pair::Statistic::Correlation))
+    Ok(pair::slide(x, y, window, min_periods, volas_numeric::window::PairStatistic::Correlation))
 }
 
 // --- exponentially weighted ----------------------------------------------------

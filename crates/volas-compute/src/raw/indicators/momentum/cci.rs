@@ -40,7 +40,7 @@ pub fn cci_pass_with(high: &[f64], low: &[f64], close: &[f64], period: usize, or
     let bars = [high, low, close];
     let prices = |i: usize| [high[i], low[i], close[i]];
     let plain = |i| typical_of(prices(i));
-    let mut tp = crate::range::compose(n, 0, bounded, plain, |i| {
+    let mut tp = volas_numeric::algebra::compose(n, 0, bounded, plain, |i| {
         typical_price_exact(prices(i))
     });
     if high.iter().chain(low).chain(close).any(|&x| x < 0.0) {
@@ -99,7 +99,7 @@ fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, origin: usize, st
     let mut out = vec![f64::NAN; n];
     let mut sum = Csum::default();
     let mut bad = 0usize;
-    let mut amort: Option<crate::range::amortized::AmortizedSum> = None;
+    let mut amort: Option<volas_numeric::window::SlidingSum> = None;
     let row = |j: usize| tp[j];
     let pf = period as f64;
     for i in 0..n {
@@ -117,7 +117,7 @@ fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, origin: usize, st
         } else if full && !sum.is_exact() {
             sum = Csum::of(tp[i + 1 - period..=i].iter().copied().filter(|&v| !crate::missing::is_missing(v)));
             if !sum.is_exact() {
-                let mut a = crate::range::amortized::AmortizedSum::default();
+                let mut a = volas_numeric::window::SlidingSum::default();
                 a.step(i, period, n, &row);
                 amort = Some(a);
             }
@@ -126,10 +126,10 @@ fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, origin: usize, st
         if full {
             if bad == 0 {
                 let prices = tp[i + 1 - period..=i].iter().copied();
-                let cur_sum = amort.as_ref().map_or(sum, crate::range::amortized::AmortizedSum::csum_state);
+                let cur_sum = amort.as_ref().map_or(sum, volas_numeric::window::SlidingSum::csum_state);
                 out[i] = cci_value_with(bars, prices, period, i, &cur_sum, |unit| {
                     let a = amort.get_or_insert_with(|| {
-                        let mut fresh = crate::range::amortized::AmortizedSum::default();
+                        let mut fresh = volas_numeric::window::SlidingSum::default();
                         fresh.step(i, period, n, &row);
                         fresh
                     });
@@ -229,7 +229,7 @@ fn cci_value_with(
 ) -> f64 {
     let center = Center::from_sum(sum.words(), period as f64);
     if !center.high().is_finite() {
-        let unit = crate::range::amortized::window_max_exp(prices.clone());
+        let unit = volas_numeric::window::window_max_exp(prices.clone());
         return cci_read_scaled(bars, prices, period, row, unit, scaled_center(unit));
     }
     let (num, sum_dev) = cci_parts(prices.clone(), center);
@@ -239,7 +239,7 @@ fn cci_value_with(
         if !cci_needs_rescale(center, sum_dev, period) {
             return cci_exact_window(bars[0], bars[1], bars[2], row + 1 - period..=row);
         }
-        let unit = crate::range::amortized::window_max_exp(prices.clone());
+        let unit = volas_numeric::window::window_max_exp(prices.clone());
         return cci_read_scaled(bars, prices, period, row, unit, scaled_center(unit));
     }
     num / (0.015 * (sum_dev / period as f64))
@@ -258,7 +258,7 @@ fn cci_cold(
     if !cci_needs_rescale(center, sum_dev, period) {
         return cci_exact_window(bars[0], bars[1], bars[2], row + 1 - period..=row);
     }
-    let (unit, center) = crate::range::amortized::window_scaled_center(prices.clone(), period as f64);
+    let (unit, center) = volas_numeric::window::window_scaled_center(prices.clone(), period as f64);
     cci_read_scaled(bars, prices, period, row, unit, center)
 }
 

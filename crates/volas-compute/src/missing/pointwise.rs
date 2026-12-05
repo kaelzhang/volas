@@ -68,7 +68,7 @@ pub(crate) fn map_terms_recover<const K: usize>(
 ) -> Vec<f64> {
     let mut out = map_terms_packed(len, 0, complete, reads, value_and_witness);
     if super::any_missing(&out) {
-        crate::range::settle(&mut out, 0, wide);
+        volas_numeric::algebra::settle(&mut out, 0, wide);
     }
     out
 }

@@ -51,7 +51,7 @@ fn efi_wide_seed(close: &[f64], volume: &[f64], forces: &[f64], last: usize, n: 
 }
 
 fn efi_forces(close: &[f64], volume: &[f64]) -> Vec<f64> {
-    crate::range::compose(close.len(), 1, false,
+    volas_numeric::algebra::compose(close.len(), 1, false,
         |i| (close[i] - close[i - 1]) * volume[i],
         |i| efi_force(close[i], close[i - 1], volume[i]))
 }

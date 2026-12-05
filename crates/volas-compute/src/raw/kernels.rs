@@ -48,7 +48,7 @@ pub(crate) fn sma_seed(data: &[f64], period: usize) -> Option<(usize, f64)> {
 
 /// The seed `sum / period` of the first `period` present values of `data`, which end at
 /// row `last`: where finite values carried the sum past the range, their mean from the
-/// values summed with a separate exponent ([`crate::range::wide_ordered_mean`]).
+/// values summed with a separate exponent ([`volas_numeric::algebra::wide_ordered_mean`]).
 #[inline]
 fn seed_mean(sum: f64, data: &[f64], last: usize, period: usize) -> f64 {
     let mean = sum / period as f64;
@@ -59,7 +59,7 @@ fn seed_mean(sum: f64, data: &[f64], last: usize, period: usize) -> f64 {
 #[cold]
 #[inline(never)]
 fn seed_mean_wide(data: &[f64], last: usize, period: usize) -> f64 {
-    crate::range::wide_ordered_mean(data[..=last].iter().copied().filter(|x| !x.is_nan()), period as f64)
+    volas_numeric::algebra::wide_ordered_mean(data[..=last].iter().copied().filter(|x| !x.is_nan()), period as f64)
 }
 
 /// SMA-seeded recursive smoother — the shape TA-Lib uses for EMA / Wilder. The
@@ -617,11 +617,11 @@ pub(crate) fn mean_std_row(
     let k = term(shift_row(i, slide.pos(), period));
     match slide.row_shifted(Order::AddDrop, period, i, |j| {
         let x = term(j);
-        (dispersion::shifted_terms(x, k), !crate::missing::is_missing(x))
+        (volas_numeric::exact::shifted_terms(x, k), !crate::missing::is_missing(x))
     }) {
         Window::Partial => (f64::NAN, f64::NAN),
         Window::Sums(sums) => dispersion::mean_std_of_sums(&sums, k, p, denom, |mean, c| {
-            let run = &mut crate::range::Flat::default();
+            let run = &mut volas_numeric::window::FlatRun::default();
             dispersion::Doubted { term: &term, i, period, k, denom, run }.mean_std(&sums[0], mean, c)
         }),
         Window::Bad => dispersion::window_mean_std_of((i + 1 - period..=i).map(&term), k, p, denom),

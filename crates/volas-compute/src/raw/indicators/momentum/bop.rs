@@ -1,6 +1,5 @@
 use crate::missing::{self, Finiteness};
 use volas_numeric::wide::Wide;
-use crate::range;
 use crate::raw::indicators::volume::range_flow_plain;
 
 /// Balance of Power: `(close − open)/(high − low)` (TA-Lib BOP). A bar with
@@ -9,7 +8,7 @@ pub fn bop(open: &[f64], high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
     if !crate::raw::indicators::same_len(&[open, high, low, close]) { return Vec::new(); }
     let prices = |i| [open[i], high[i], low[i], close[i]];
     let mut witness = Finiteness::default();
-    let mut out = range::compose_rows(close.len(), 0, |i| {
+    let mut out = volas_numeric::algebra::compose_rows(close.len(), 0, |i| {
         let [o, h, l, c] = prices(i);
         let (change, width) = (c - o, h - l);
         // Any missing price or overflowing difference makes this sum non-finite.

@@ -7,7 +7,7 @@ type Bars<'a, P> = [&'a [P]; 4];
 /// Each arithmetic pattern uses at most ten terms of up to four prices in
 /// a window sum, or at most four prices in a threshold expression. Reserve
 /// headroom for the window sum and any user-supplied penetration.
-const SUM_LIMIT: f64 = f64::MAX * crate::range::fit(40);
+const SUM_LIMIT: f64 = f64::MAX * volas_numeric::algebra::fit(40);
 // Reserve room below an input for cancellation, window means and factors.
 const PRICE_FLOOR: f64 = f64::from_bits((1023 - 950) << 52);
 

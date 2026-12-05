@@ -1,6 +1,6 @@
 //! Price transforms share the same per-row term in batch and scalar evaluation. Each is
 //! a linear form of the bar's prices — non-finite wherever a price is missing — so its
-//! values are their own witness ([`crate::range::compose`]); a bar of finite prices
+//! values are their own witness ([`volas_numeric::algebra::compose`]); a bar of finite prices
 //! whose sum overflows is formed from them scaled into range ([`volas_numeric::scale::widened`]).
 use crate::missing;
 
@@ -23,7 +23,7 @@ pub fn avgprice(open: &[f64], high: &[f64], low: &[f64], close: &[f64]) -> Vec<f
 pub fn avgprice_with(open: &[f64], high: &[f64], low: &[f64], close: &[f64], bounded: bool) -> Vec<f64> {
     if !crate::raw::indicators::same_len(&[open, high, low, close]) { return Vec::new(); }
     let reads = |i: usize| [open[i], high[i], low[i], close[i]];
-    crate::range::compose(close.len(), 0, bounded, |i| avgprice_of(reads(i)), |i| missing::term(&reads(i), volas_numeric::scale::widened(reads(i), 1, avgprice_of)))
+    volas_numeric::algebra::compose(close.len(), 0, bounded, |i| avgprice_of(reads(i)), |i| missing::term(&reads(i), volas_numeric::scale::widened(reads(i), 1, avgprice_of)))
 }
 
 /// Average price of one bar, missing when an input is missing.
@@ -51,7 +51,7 @@ pub fn medprice_with(high: &[f64], low: &[f64], bounded: bool) -> Vec<f64> {
         return high.iter().zip(low).map(|(&h, &l)| medprice_of([h, l])).collect();
     }
     let reads = |i: usize| [high[i], low[i]];
-    crate::range::compose(low.len(), 0, false, |i| medprice_of(reads(i)), |i| missing::term(&reads(i), volas_numeric::scale::widened(reads(i), 1, medprice_of)))
+    volas_numeric::algebra::compose(low.len(), 0, false, |i| medprice_of(reads(i)), |i| missing::term(&reads(i), volas_numeric::scale::widened(reads(i), 1, medprice_of)))
 }
 
 /// Median price of one bar, missing when an input is missing.
@@ -75,7 +75,7 @@ pub fn typprice(high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
 pub fn typprice_with(high: &[f64], low: &[f64], close: &[f64], bounded: bool) -> Vec<f64> {
     if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     let reads = |i: usize| [high[i], low[i], close[i]];
-    crate::range::compose(close.len(), 0, bounded, |i| typprice_of(reads(i)), |i| missing::term(&reads(i), volas_numeric::scale::widened(reads(i), 1, typprice_of)))
+    volas_numeric::algebra::compose(close.len(), 0, bounded, |i| typprice_of(reads(i)), |i| missing::term(&reads(i), volas_numeric::scale::widened(reads(i), 1, typprice_of)))
 }
 
 /// Typical price of one bar, missing when an input is missing.
@@ -99,7 +99,7 @@ pub fn wclprice(high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
 pub fn wclprice_with(high: &[f64], low: &[f64], close: &[f64], bounded: bool) -> Vec<f64> {
     if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
     let reads = |i: usize| [high[i], low[i], close[i]];
-    crate::range::compose(close.len(), 0, bounded, |i| wclprice_of(reads(i)), |i| missing::term(&reads(i), volas_numeric::scale::widened(reads(i), 1, wclprice_of)))
+    volas_numeric::algebra::compose(close.len(), 0, bounded, |i| wclprice_of(reads(i)), |i| missing::term(&reads(i), volas_numeric::scale::widened(reads(i), 1, wclprice_of)))
 }
 
 /// Weighted close of one bar, missing when an input is missing.
