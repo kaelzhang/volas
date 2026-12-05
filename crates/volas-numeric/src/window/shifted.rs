@@ -44,6 +44,10 @@ impl NonFinite {
         }
     }
 
+    pub(super) fn counts(self) -> [usize; 3] {
+        [self.nan, self.pos_inf, self.neg_inf]
+    }
+
     #[inline(always)]
     pub(super) fn any(self) -> bool {
         (self.nan | self.pos_inf | self.neg_inf) != 0

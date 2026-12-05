@@ -6,7 +6,7 @@ use volas_numeric::ieee::near_decay;
 fn initial(d: usize, signal: Option<usize>, rows: usize) -> Option<Vec<f64>> {
     let mut state = Vec::new();
     for p in std::iter::repeat_n(d, 4).chain(signal) { state.extend(MaStage::ema(p).initial(rows, 0)?); }
-    state.push(0.0); // both price cascades share a scale; the signal is unitless
+    state.extend_from_slice(&ScalePower::PLAIN.encode()); // the signal is unitless
     Some(state)
 }
 
@@ -66,18 +66,18 @@ fn step_prices(prices: [f64; 3], d: usize, signal: Option<usize>, row: usize, st
     debug_assert!(stoch_momentum_state_admits(d, signal, state) && next.len() == state.len());
     let ema = MaStage::ema(d);
     let len = ema.state_len();
-    let end = state.len() - 1;
+    let end = state.len() - ScalePower::WORDS;
     let values = differences(prices);
     let input = Magnitude::peak(&values);
     let small_input = values.iter().copied().any(near_decay);
-    if state[end] == ScalePower::LOWERED.encode() {
+    let scale = ScalePower::decode(&state[end..])?;
+    if scale == ScalePower::LOWERED {
         if d == 1 && values.iter().all(|x| x.is_finite()) {
             let desired = ScalePower::PLAIN.for_channels(Magnitude::ZERO, false, &values);
             return step_at_scale(prices, values, ema, signal, row, state, next, ScalePower::PLAIN, desired, true);
         }
         return step_lowered(prices, ema, signal, row, state, next);
     }
-    let scale = ScalePower::decode(state[end])?;
     let desired = if input.is_ordinary() && !small_input {
         ScalePower::PLAIN
     } else {
@@ -97,7 +97,7 @@ fn step_prices(prices: [f64; 3], d: usize, signal: Option<usize>, row: usize, st
         return step_lowered(prices, ema, signal, row, state, next);
     }
     let value = step_cascades(values, ema, signal, row, &state[..end], &mut next[..end])?;
-    next[end] = 0.0;
+    next[end..].copy_from_slice(&ScalePower::PLAIN.encode());
     Some(value)
 }
 
@@ -109,16 +109,16 @@ fn step_at_scale(
     state: &[f64], next: &mut [f64], scale: ScalePower, desired: ScalePower, identity: bool,
 ) -> Option<f64> {
     let len = ema.state_len();
-    let end = state.len() - 1;
+    let end = state.len() - ScalePower::WORDS;
     let mut changed;
-    let prev = if scale != desired || state[end] == ScalePower::LOWERED.encode() {
+    let prev = if scale != desired || state[end..] == ScalePower::LOWERED.encode() {
         changed = state.to_vec();
         if identity {
             changed[..4 * len].fill(0.0);
         } else {
             change_units(&mut changed[..4 * len], len, |x| desired.convert(x, scale));
         }
-        changed[end] = desired.encode();
+        changed[end..].copy_from_slice(&desired.encode());
         &changed
     } else {
         state
@@ -135,7 +135,7 @@ fn step_at_scale(
         differences(prices_at_scale)
     };
     let value = step_cascades(terms, ema, signal, row, &prev[..end], &mut next[..end])?;
-    next[end] = desired.encode();
+    next[end..].copy_from_slice(&desired.encode());
     Some(value)
 }
 
@@ -143,9 +143,9 @@ fn step_at_scale(
 #[inline(never)]
 fn step_lowered(prices: [f64; 3], ema: MaStage, signal: Option<usize>, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
     let len = ema.state_len();
-    let end = state.len() - 1;
+    let end = state.len() - ScalePower::WORDS;
     let mut lowered;
-    let state = if state[end] == 0.0 {
+    let state = if state[end..] == ScalePower::PLAIN.encode() {
         lowered = state[..end].to_vec();
         change_units(&mut lowered[..4 * len], len, volas_numeric::scale::lower);
         &lowered
@@ -160,7 +160,8 @@ fn step_lowered(prices: [f64; 3], ema: MaStage, signal: Option<usize>, row: usiz
     if back {
         change_units(price_words, len, volas_numeric::scale::raise);
     }
-    next[end] = if back { 0.0 } else { ScalePower::LOWERED.encode() };
+    let scale = if back { ScalePower::PLAIN } else { ScalePower::LOWERED };
+    next[end..].copy_from_slice(&scale.encode());
     Some(output)
 }
 
@@ -258,8 +259,8 @@ pub fn stoch_momentum_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[
         }
         if let (Some(p), Some(sig)) = (signal, s.as_mut()) {
             values = MaStage::ema(p).pass(&values, 0, sig)?;
-            states.compose(n, &[&a, &b, &c, &e, sig], 1, |_, out| out.push(0.0));
-        } else { states.compose(n, &[&a, &b, &c, &e], 1, |_, out| out.push(0.0)); }
+            states.compose(n, &[&a, &b, &c, &e, sig], ScalePower::WORDS, |_, out| out.extend_from_slice(&ScalePower::PLAIN.encode()));
+        } else { states.compose(n, &[&a, &b, &c, &e], ScalePower::WORDS, |_, out| out.extend_from_slice(&ScalePower::PLAIN.encode())); }
         Some(values)
     })();
     out.unwrap_or_else(|| {
@@ -284,15 +285,15 @@ fn wide_series(hh: &[f64], ll: &[f64], close: &[f64], d: usize, signal: Option<u
     }).collect()
 }
 
-fn stoch_momentum_scale_admits(word: f64) -> bool {
-    ScalePower::decode(word).is_some_and(|s| s == ScalePower::LOWERED || s.is_decay())
+fn stoch_momentum_scale_admits(words: &[f64]) -> bool {
+    ScalePower::decode(words).is_some_and(|s| s == ScalePower::LOWERED || s.is_decay())
 }
 
 /// Exact word length of a stochastic-momentum checkpoint state.
 #[doc(hidden)]
 pub fn stoch_momentum_state_len(d: usize, signal: Option<usize>) -> Option<usize> {
     (d > 0 && signal != Some(0))
-        .then(|| price_and_signal_words(MaStage::ema(d).state_len(), signal).checked_add(1))?
+        .then(|| price_and_signal_words(MaStage::ema(d).state_len(), signal).checked_add(ScalePower::WORDS))?
 }
 
 /// Validate the layout, stage words and common price scale of a stochastic-momentum checkpoint.
@@ -301,9 +302,9 @@ pub fn stoch_momentum_state_admits(d: usize, signal: Option<usize>, state: &[f64
     let Some(expected) = stoch_momentum_state_len(d, signal) else { return false; };
     let stage = MaStage::ema(d);
     let len = stage.state_len();
-    let end = expected - 1;
+    let end = expected - ScalePower::WORDS;
     state.len() == expected
-        && stoch_momentum_scale_admits(state[end])
+        && stoch_momentum_scale_admits(&state[end..])
         && state[..4 * len].chunks_exact(len).all(|chunk| stage.admits_state(chunk))
         && signal.is_none_or(|p| MaStage::ema(p).admits_state(&state[4 * len..end]))
 }

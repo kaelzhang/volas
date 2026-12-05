@@ -235,7 +235,7 @@ fn a_declined_mama_stage_preserves_both_ordinary_and_shared_tail_outputs() {
     let stage = ind::MaStage::new(3, 7).unwrap();
     let mut state = stage.state(data.len() - 1, 0, |i| data[i]).unwrap();
     let own_len = 1 + ind::MAMA_STATE_LEN;
-    state[own_len - 1] = 42.0; // MAMA's scale marker
+    state[own_len - 2] = 42.0; // MAMA's scale marker
     let (own, tail) = state.split_at(own_len);
     let mut next = vec![SENTINEL; state.len()];
     let full = stage.step(data.len() - 1, |i| data[i], &state, &mut next);
@@ -293,7 +293,7 @@ fn recursive_ppo_declined_step_preserves_caller_next_buffer() {
                 }
                 if matype == 6 {
                     let valid = ppo.state(&seed, 0).unwrap();
-                    let slow_decay_idx = valid.len() - 1;
+                    let slow_decay_idx = valid.len() - 2;
                     let mut pre_seed_scaled = valid;
                     pre_seed_scaled[fast_len] = 1.0;
                     pre_seed_scaled[slow_decay_idx] = 512.0;
@@ -307,7 +307,7 @@ fn recursive_ppo_declined_step_preserves_caller_next_buffer() {
             } else if matype == 7 {
                 // Reject invalid scales, scales before seeding, and a second encoded MAMA scale.
                 let valid = ppo.state(&seed, 0).unwrap();
-                let mama_scale_idx = fast_len + ind::MAMA_STATE_LEN;
+                let mama_scale_idx = fast_len + ind::MAMA_STATE_LEN - 1;
                 let mut bad_mama_scale = valid.clone();
                 bad_mama_scale[mama_scale_idx] = 42.0;
                 next.fill(SENTINEL);
@@ -325,9 +325,9 @@ fn recursive_ppo_declined_step_preserves_caller_next_buffer() {
                 }
 
                 let mut dual_scale = valid.clone();
-                dual_scale[mama_scale_idx] = -64.0;
-                dual_scale.push(512.0);
-                next.push(SENTINEL);
+                dual_scale[mama_scale_idx..mama_scale_idx + 2].copy_from_slice(&volas_numeric::scale::ScalePower::LOWERED.encode());
+                dual_scale.extend_from_slice(&[512.0, 0.0]);
+                next.extend_from_slice(&[SENTINEL; 2]);
                 assert!(!ppo.admits(&dual_scale));
                 for input in [0.0, f64::NAN] {
                     next.fill(SENTINEL);

@@ -157,7 +157,7 @@ fn vortex_wide(
     vm.step(row, |i| Wide::of(vortex_movement(high, low, i, plus, scale)));
     tr.step(row, |i| Wide::of(super::tr_scaled([high[i], low[i], close[i - 1]], scale)));
     let mean = |sum: &SlidingWideSum| {
-        let (hi, lo, exact) = sum.sum().csum_words();
+        let (hi, lo, exact) = sum.finite_expansion().expect("compact input domain").csum_words();
         volas_numeric::exact::Csum::from_parts(hi, lo, exact).mean(n as f64)
     };
     sum_ratio::<false>(mean(vm), mean(tr), n)
@@ -526,7 +526,7 @@ pub fn wad_final_state(high: &[f64], low: &[f64], close: &[f64]) -> Option<Vec<f
 fn wad_decode<const COMPLETE: bool>(state: &[f64]) -> Option<(Total, f64)> {
     if state.len() != Total::WORDS + 1 { return None; }
     let acc = Total::from_upper_state_in::<COMPLETE>(state)?;
-    let prev = state[2];
+    let prev = state[Total::WORDS];
     if COMPLETE && !prev.is_finite() { return None; }
     Some((acc, prev))
 }
@@ -539,7 +539,7 @@ pub fn wad_resume(
     low: &[f64],
     close: &[f64],
     from: usize,
-    state: &[f64; 3],
+    state: &[f64; Total::WORDS + 1],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     if from == 0 || from > close.len() || high.len() != close.len() || low.len() != close.len() { return None; }
@@ -840,7 +840,7 @@ pub fn supertrend_resume(
 
 
 /// Scalar single-row twin of [`wad_resume`]: the cumulative Williams A/D at `row`
-/// continued from `state = [wad_{row-1}, close_{row-1}]`, the state as of `row` written
+/// continued from `state = [wad_{row-1}, scale_lo, scale_hi, close_{row-1}]`, the state as of `row` written
 /// into `next` without allocation. Batch and scalar continuation use the same
 /// increment and total update. `None` at row zero, a mismatched state or an out-of-range row.
 pub fn wad_resume_one(

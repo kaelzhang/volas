@@ -38,7 +38,7 @@ fn scalar_windows(
         let mut peak = 0;
         for i in 0..n {
             sum.step(i, |j| Wide::of(data[j]));
-            peak = peak.max(sum.sum().word_count());
+            peak = peak.max(sum.finite_expansion().expect("compact input domain").word_count());
             if read {
                 emit(
                     i,

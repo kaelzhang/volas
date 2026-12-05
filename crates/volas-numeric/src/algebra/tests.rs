@@ -1,6 +1,23 @@
 use super::*;
 
 #[test]
+fn weighted_average_restores_a_subnormal_ratio_before_applying_its_factor() {
+    let scale = 2.0_f64.powi(1023);
+    let terms = [(1.0, scale, 2.0), (0.0, 0.0, 1.0), (0.0, 1.0, 1.0)];
+    assert_eq!(weighted_average_ratio_product(terms, 2.0, scale), 1.0);
+}
+
+#[test]
+fn a_checked_product_keeps_a_representable_signed_value() {
+    assert_eq!(checked_product(-2.0, 4.0), -8.0);
+}
+
+#[test]
+fn a_checked_product_marks_a_subnormal_tie_that_rounds_to_zero() {
+    assert!(checked_product(f64::from_bits(1), 0.5).is_nan());
+}
+
+#[test]
 fn weighted_ratio_recovers_across_both_multiplications() {
     let large = 2.0_f64.powi(700);
     assert_eq!(weighted_ratio_product(2.0, 4.0, 3.0, 4.0), 6.0);

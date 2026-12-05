@@ -89,7 +89,7 @@ impl RecursivePpo {
     }
 
     fn scale_words(self) -> usize {
-        usize::from(!has_own_scale(self.fast)) + usize::from(!has_own_scale(self.slow))
+        ScalePower::WORDS * (usize::from(!has_own_scale(self.fast)) + usize::from(!has_own_scale(self.slow)))
     }
 
     /// Admit both stage layouts and the scale words of a persisted PPO state.
@@ -105,7 +105,7 @@ impl RecursivePpo {
         let (fast, rest) = state.split_at_checked(lf)?;
         let (slow, scales) = rest.split_at_checked(ls)?;
         if scales.len() != self.scale_words() { return None; }
-        let mut scales = scales.iter().copied();
+        let mut scales = scales.chunks_exact(ScalePower::WORDS);
         let mut scale = |stage, state: &[f64]| {
             if has_own_scale(stage) {
                 mama_decay_scale(&state[1..1 + MAMA_STATE_LEN])
@@ -133,9 +133,9 @@ impl RecursivePpo {
         } else {
             read(fast_val, slow_val, f, s)
         };
-        let mut next_scales = next_scales.iter_mut();
+        let mut next_scales = next_scales.chunks_exact_mut(ScalePower::WORDS);
         for (stage, scale) in [(self.fast, f), (self.slow, s)] {
-            if !has_own_scale(stage) { *next_scales.next()? = scale.encode(); }
+            if !has_own_scale(stage) { next_scales.next()?.copy_from_slice(&scale.encode()); }
         }
         Some(value)
     }
@@ -324,7 +324,7 @@ fn read(fast: f64, slow: f64, f: ScalePower, s: ScalePower) -> f64 {
     if f == s || !fast.is_finite() || !slow.is_finite() || slow == 0.0 {
         return percent_oscillator::<false>(fast, slow);
     }
-    let high = if f.encode() > s.encode() { f } else { s };
+    let high = if f.exponent() > s.exponent() { f } else { s };
     let numerator = high.convert(fast, f);
     let base = high.convert(slow, s);
     if numerator.is_finite() && base.is_finite() {
@@ -343,8 +343,8 @@ mod tests {
         let ppo = RecursivePpo::new(1, 2, 1).unwrap();
         let mut state = ppo.initial(2, 0).unwrap();
         assert!(ppo.admits(&state));
-        let fast_scale = state.len() - 2;
-        state[fast_scale] = 512.0;
+        let fast_scale = state.len() - 2 * ScalePower::WORDS;
+        state[fast_scale..fast_scale + ScalePower::WORDS].copy_from_slice(&ScalePower::from_exponent(512).encode());
         let mut next = vec![42.0; state.len()];
         assert!(!ppo.admits(&state));
         assert!(ppo.step(0.0, 0, &state, &mut next).is_none());
@@ -353,13 +353,13 @@ mod tests {
 
     #[test]
     fn ppo_projects_a_denominator_below_the_numerator_units() {
-        let scale = ScalePower::decode(2048.0).unwrap();
+        let scale = ScalePower::from_exponent(2048);
         assert_eq!(read(1.0, 1.0, ScalePower::PLAIN, scale), f64::INFINITY);
     }
 
     #[test]
     fn ppo_preserves_subnormal_denominator_rounding_to_min_positive() {
-        let scale = ScalePower::decode(512.0).unwrap();
+        let scale = ScalePower::from_exponent(512);
         let fast = f64::MIN_POSITIVE - f64::from_bits(1);
         let slow = 2.0_f64.powi(-510) - 2.0_f64.powi(-563);
         let got = read(fast, slow, ScalePower::PLAIN, scale);

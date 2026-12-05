@@ -239,7 +239,8 @@ impl Atr {
     }
 
     pub(crate) fn words(self) -> [f64; ATR_WORDS] {
-        [self.stored(), self.scale().encode()]
+        let [lo, hi] = self.scale().encode();
+        [self.stored(), lo, hi]
     }
 
     /// Read a ratio before the ATR is rounded. If lowering would lose bits of the
@@ -347,7 +348,7 @@ pub fn atr_final_state(
     Some(atr_fold(high, low, close, period, |_, _| {})?.words().to_vec())
 }
 
-/// Resume [`atr`] from `state = [atr_{from-1}, scale]` over rows `[from, n)`. `None` at
+/// Resume [`atr`] from `state = [atr_{from-1}, scale_lo, scale_hi]` over rows `[from, n)`. `None` at
 /// `from == 0`. Reads only `high/low/close[from-1..]`.
 /// Appends rows `[from, n)` to `out` and returns the carried state.
 pub fn atr_resume(
@@ -383,10 +384,10 @@ pub(crate) fn atr_resume_project(
 }
 
 /// Scalar single-row twin of [`atr_resume`]: the Wilder ATR at `row` continued from
-/// `state = [atr_{row-1}, scale]`, with the state as of `row` (`[atr_row, scale]`) written into `next`
+/// `state = [atr_{row-1}, scale_lo, scale_hi]`, with the state as of `row` (`[atr_row, scale_lo, scale_hi]`) written into `next`
 /// — no allocation. Used by the single-bar append / live forming-row refresh.
 /// Bit-identical to `atr_resume` (the same step). `None` at `row == 0`, empty
-/// `state`, `next` not two words, or `row` out of range.
+/// `state`, `next` with a length other than three words, or `row` out of range.
 pub fn atr_resume_one(
     high: &[f64],
     low: &[f64],
@@ -514,7 +515,7 @@ pub(crate) fn band_value(atr: Atr, ema: f64, multiplier: f64) -> f64 {
     scale.unscale(band)
 }
 
-/// Keltner band state `[ema, atr, scale]` after a full compute, or `None` before both seed. The
+/// Keltner band state `[ema, atr, scale_lo, scale_hi]` after a full compute, or `None` before both seed. The
 /// middle line reuses `ema_final_state`. Source: StockCharts ChartSchool — Keltner Channels.
 pub fn keltner_band_final_state(
     close: &[f64],
@@ -579,10 +580,10 @@ fn keltner_resume(
 /// Scalar single-row twin of [`keltner_band_resume`]: the Keltner band at `row` =
 /// `EMA(close)_{row} + sign·mult·ATR_{row}`, composed from the EMA and ATR scalar
 /// twins — no allocation. `upper` selects the `+` band, `!upper` the `−` band. State is
-/// `[ema_{row-1}, atr_{row-1}, atr_scale]`; the state as of `row` is written into `next`.
+/// `[ema_{row-1}, atr_{row-1}, scale_lo, scale_hi]`; the state as of `row` is written into `next`.
 /// Bit-identical to `keltner_band_resume` (the same `ema_resume_one` / `atr_resume_one`
 /// steps and the same `ema + sign·mult·atr` combine). `None` at `row == 0` (the ATR twin
-/// declines), a `state` / `next` that is not three words, or out of range.
+/// declines), a `state` / `next` with a length other than four words, or out of range.
 #[allow(clippy::too_many_arguments)]
 pub fn keltner_band_resume_one(
     close: &[f64],

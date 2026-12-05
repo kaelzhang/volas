@@ -6,10 +6,10 @@ use volas_numeric::scale::ScalePower;
 use volas_numeric::wide::Wide;
 
 impl MaStage {
-    /// The binary scale word and, for KAMA, the overflow words for its raw input tail.
+    /// The binary scale and, for KAMA, the overflow words for its raw input tail.
     #[doc(hidden)]
     pub fn recursive_scale_words(self) -> usize {
-        1 + if matches!(self.kind, MaKind::Recursive(RecursiveKind::Kama)) {
+        ScalePower::WORDS + if matches!(self.kind, MaKind::Recursive(RecursiveKind::Kama)) {
             self.carried_inputs()
         } else {
             0
@@ -22,8 +22,8 @@ impl MaStage {
         if extra.len() != self.recursive_scale_words() || !self.admits_chained(state) {
             return false;
         }
-        let Some(scale) = ScalePower::decode(extra[0]) else { return false; };
-        let wide = &extra[1..];
+        let Some(scale) = ScalePower::decode(&extra[..ScalePower::WORDS]) else { return false; };
+        let wide = &extra[ScalePower::WORDS..];
         if wide.is_empty() {
             return scale.is_plain() || scale == ScalePower::LOWERED;
         }
@@ -44,8 +44,8 @@ impl MaStage {
         self, row: usize, line: Option<f64>, wide: impl FnOnce() -> Option<Wide>, histogram: bool,
         state: &[f64], extra: &[f64], next: &mut [f64], next_extra: &mut [f64],
     ) -> Option<f64> {
-        let scale = ScalePower::decode(*extra.first()?)?;
-        let tail = &extra[1..];
+        let scale = ScalePower::decode(extra.get(..ScalePower::WORDS)?)?;
+        let tail = &extra[ScalePower::WORDS..];
         if let Some(line) = line.filter(|line| {
             scale.is_plain() && !line.is_infinite() && tail.iter().all(|&w| w == 0.0)
         }) {
@@ -66,23 +66,23 @@ impl MaStage {
         extra: &[f64], next: &mut [f64], next_extra: &mut [f64],
     ) -> Option<f64> {
         if !self.admits_recursive_scale(state, extra) { return None; }
-        let from = ScalePower::decode(extra[0])?;
+        let from = ScalePower::decode(extra.get(..ScalePower::WORDS)?)?;
         let (signal, scale) = if matches!(self.kind, MaKind::Recursive(RecursiveKind::Kama)) {
-            self.step_scaled_kama(line, state, from, &extra[1..], next, &mut next_extra[1..])?
+            self.step_scaled_kama(line, state, from, &extra[ScalePower::WORDS..], next, &mut next_extra[ScalePower::WORDS..])?
         } else {
             let lowered = ScalePower::LOWERED;
             let staged;
             let state = if from.is_plain() {
-                staged = self.scale_chained_state(state, lowered.exponent())?;
+                staged = self.scale_chained_state(state, ScalePower::LOWER_BITS)?;
                 &staged
             } else {
                 state
             };
-            let word = line.at(-i64::from(lowered.exponent()));
+            let word = line.at(-lowered.exponent());
             let value = self.step_chained(row, word, state, next)?;
             let signal = lowered.to_wide(value);
             let scale = if self.recursive_within_magnitude(next, lowered.input(2.0_f64.powi(1012))) {
-                let plain = self.scale_chained_state(next, -lowered.exponent())?;
+                let plain = self.scale_chained_state(next, -ScalePower::LOWER_BITS)?;
                 next.copy_from_slice(&plain);
                 ScalePower::PLAIN
             } else {
@@ -90,7 +90,7 @@ impl MaStage {
             };
             (signal, scale)
         };
-        next_extra[0] = scale.encode();
+        next_extra[..ScalePower::WORDS].copy_from_slice(&scale.encode());
         Some(if histogram { line.combine(signal, |l, s| l - s).value() } else { signal.value() })
     }
 
@@ -120,7 +120,7 @@ impl MaStage {
         next[last] = if value.is_finite() { value } else { 0.0 };
         next_wide[..wide.len() - 1].copy_from_slice(&wide[1..]);
         next_wide[wide.len() - 1] = if value.is_finite() { 0.0 } else {
-            line.at(-i64::from(ScalePower::LOWERED.exponent()))
+            line.at(-ScalePower::LOWERED.exponent())
         };
         if seen + 1 < seed {
             return Some((Wide::of(f64::NAN), ScalePower::PLAIN));
@@ -131,7 +131,7 @@ impl MaStage {
                 (prev.value(), ScalePower::PLAIN)
             } else {
                 let scale = ScalePower::LOWERED;
-                (prev.at(-i64::from(scale.exponent())), scale)
+                (prev.at(-scale.exponent()), scale)
             }
         } else {
             (state[1], from)

@@ -131,7 +131,7 @@ fn period_one_tsi_resumes_by_the_sign_of_each_change() {
     for prior in [2.0, 2f64.powi(600)] {
         let close = [1.0, prior, 1.0, 1.0, 3.0, 2.0];
         let expected = [NAN, 100.0, -100.0, NAN, 100.0, -100.0];
-        let expected_state = [-1.0, -1.0, 1.0, 1.0, 0.0, 2.0];
+        let expected_state = [-1.0, -1.0, 1.0, 1.0, 0.0, 0.0, 2.0];
         same(&ind::tsi(&close, 1, 1), &expected);
 
         let initial = ind::tsi_final_state(&close[..2], 1, 1).unwrap();
@@ -141,7 +141,7 @@ fn period_one_tsi_resumes_by_the_sign_of_each_change() {
         same(&state, &expected_state);
 
         let mut state = initial;
-        let mut next = [0.0; 6];
+        let mut next = [0.0; 7];
         for (row, want) in expected.into_iter().enumerate().skip(2) {
             same(&[ind::tsi_resume_one(&close, 1, 1, row, &state, &mut next).unwrap()], &[want]);
             state.copy_from_slice(&next);

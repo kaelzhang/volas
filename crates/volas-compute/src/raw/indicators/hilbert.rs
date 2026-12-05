@@ -786,7 +786,7 @@ struct MamaState {
 }
 
 impl MamaState {
-    const WORDS: usize = 4;
+    const WORDS: usize = 3 + ScalePower::WORDS;
 
     #[cold]
     fn rescale(&mut self, price: f64, core_scale: ScalePower) {
@@ -816,13 +816,14 @@ impl MamaState {
     }
 
     fn words(&self) -> [f64; Self::WORDS] {
-        [self.mama, self.fama, self.phase, self.scale.encode()]
+        let [lo, hi] = self.scale.encode();
+        [self.mama, self.fama, self.phase, lo, hi]
     }
 
     fn read_in<const COMPLETE: bool>(tail: &[f64]) -> Option<Self> {
-        let &[mama, fama, phase, scale] = tail else { return None; };
+        let &[mama, fama, phase, lo, hi] = tail else { return None; };
         let finite = !COMPLETE || (mama.is_finite() && fama.is_finite() && phase.is_finite());
-        let scale = ScalePower::decode(scale)?;
+        let scale = ScalePower::decode(&[lo, hi])?;
         if !finite || !(scale.is_decay() || scale == ScalePower::LOWERED || scale == ScalePower::RAISED) { return None; }
         Some(Self { mama, fama, phase, scale })
     }

@@ -163,10 +163,10 @@ fn directional_resume_rejects_zero_period() {
     type Resume =
         fn(&[f64], &[f64], &[f64], usize, usize, &[f64], &mut Vec<f64>) -> Option<Vec<f64>>;
     for (resume, state_len) in [
-        (plus_di_resume as Resume, 4),
-        (minus_di_resume, 4),
-        (adx_resume, 5),
-        (dx_resume, 5),
+        (plus_di_resume as Resume, 5),
+        (minus_di_resume, 5),
+        (adx_resume, 6),
+        (dx_resume, 6),
     ] {
         assert!(resume(&bars, &bars, &bars, 0, 2, &vec![1.0; state_len], &mut out).is_none());
     }
@@ -176,11 +176,11 @@ fn directional_resume_rejects_zero_period() {
 #[test]
 fn directional_step_rejects_zero_period() {
     let bars = [10.0, 11.0, 12.0];
-    let mut next = [123.0; 2];
-    assert!(plus_dm_resume_one(&bars, &bars, 0, 2, &[1.0; 2], &mut next).is_none());
-    assert_eq!(next, [123.0; 2]);
+    let mut next = [123.0; 3];
+    assert!(plus_dm_resume_one(&bars, &bars, 0, 2, &[1.0, 0.0, 0.0], &mut next).is_none());
+    assert_eq!(next, [123.0; 3]);
     type Step = fn(&[f64], &[f64], &[f64], usize, usize, &[f64], &mut [f64]) -> Option<f64>;
-    for (step, len) in [(plus_di_resume_one as Step, 4), (adx_resume_one, 5)] {
+    for (step, len) in [(plus_di_resume_one as Step, 5), (adx_resume_one, 6)] {
         let mut next = vec![123.0; len];
         assert!(step(&bars, &bars, &bars, 0, 2, &vec![1.0; len], &mut next).is_none());
         assert_eq!(next, vec![123.0; len]);
@@ -191,11 +191,11 @@ fn directional_step_rejects_zero_period() {
 fn atr_rejects_zero_period_in_resume_and_step() {
     let bars = [10.0, 11.0, 12.0];
     let mut out = vec![123.0];
-    let mut next = [123.0; 2];
-    assert!(atr_resume(&bars, &bars, &bars, 0, 2, &[1.0, 0.0], &mut out).is_none());
-    assert!(atr_resume_one(&bars, &bars, &bars, 0, 2, &[1.0, 0.0], &mut next).is_none());
+    let mut next = [123.0; 3];
+    assert!(atr_resume(&bars, &bars, &bars, 0, 2, &[1.0, 0.0, 0.0], &mut out).is_none());
+    assert!(atr_resume_one(&bars, &bars, &bars, 0, 2, &[1.0, 0.0, 0.0], &mut next).is_none());
     assert_eq!(out, [123.0]);
-    assert_eq!(next, [123.0; 2]);
+    assert_eq!(next, [123.0; 3]);
 }
 
 #[test]

@@ -444,7 +444,7 @@ fn composite_finite_pass<S: volas_compute::pass::StateSink>(
     Some(values)
 }
 
-const COMPOSITE_LOWER_BITS: i32 = -volas_numeric::scale::ScalePower::LOWERED.exponent();
+const COMPOSITE_LOWER_BITS: i32 = -volas_numeric::scale::ScalePower::LOWER_BITS;
 
 fn composite_line(
     a: &Averages, n_fast: &[f64], n_slow: &[f64], f: f64, s: f64,
@@ -621,14 +621,14 @@ mod tests {
     fn recursive_composite_rejects_an_unknown_price_scale() {
         let smooth = MaStage::ema(2);
         let state = smooth.chained_initial(2, 0).unwrap();
-        let scale = [1.0]; // Neither plain nor the composite's lowered units.
+        let scale = [1.0, 0.0]; // Neither plain nor the composite's lowered units.
         let mut next = vec![3.0; state.len()];
-        let mut next_scale = [3.0];
+        let mut next_scale = [3.0; volas_numeric::scale::ScalePower::WORDS];
         assert_eq!(smooth.step_recursive_line(
             0, Some(0.0), || Some(volas_numeric::wide::Wide::of(0.0)),
             false, &state, &scale, &mut next, &mut next_scale,
         ), None);
         assert_eq!(next, vec![3.0; state.len()]);
-        assert_eq!(next_scale, [3.0]);
+        assert_eq!(next_scale, [3.0; volas_numeric::scale::ScalePower::WORDS]);
     }
 }

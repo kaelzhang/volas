@@ -74,7 +74,7 @@ def test_missing_cells_do_not_overflow():
 
     # a missing cell holding I64_MAX as its unmasked payload must never overflow
     s = volas_rs._unpickle({
-        "format": 2,
+        "format": 3,
         "type": "Series",
         "name": "a",
         "column": ("int64", np.array([I64_MAX, 1], dtype=np.int64), np.array([False, True])),

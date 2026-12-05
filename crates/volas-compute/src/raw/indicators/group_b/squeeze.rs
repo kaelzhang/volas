@@ -86,7 +86,7 @@ fn squeeze_wide_delta(
     // The input witness admits only complete finite windows. Lowered
     // recovery is requested only for differences that overflowed in those
     // same windows.
-    volas_numeric::algebra::value_minus_window_midpoint_mean_wide(close[i], hh[i], ll[i], n, sums.sum(), shift)
+    volas_numeric::algebra::value_minus_window_midpoint_mean_wide(close[i], hh[i], ll[i], n, sums.finite_expansion().expect("compact input domain"), shift)
 }
 
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]

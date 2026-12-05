@@ -160,16 +160,16 @@ def test_an_early_chain_cursor_remains_valid_at_its_own_boundary():
 
 
 @pytest.mark.parametrize(('directive', 'scales'), [
-    ('stoch_momentum:1,3', [-1]),
-    ('stoch_momentum.signal:1,3,2', [-1]),
+    ('stoch_momentum:1,3', [-2]),
+    ('stoch_momentum.signal:1,3,2', [-2]),
     ('tsi:3,3', [4]),
     ('trix:3', [3]),
     ('mass_index:25', [2]),
-    ('kcw:3,2,1', [1, 3]),
+    ('kcw:3,2,1', [1, 4]),
     ('natr:2', [1]),
-    ('ppo:3,4,1', [-2, -1]),
-    ('ppo:2,3,6', [-2, -1]),
-    ('ppo:1,5,7', [67, -1]),
+    ('ppo:3,4,1', [-4, -2]),
+    ('ppo:2,3,6', [-4, -2]),
+    ('ppo:1,5,7', [69, -2]),
 ])
 def test_a_recursive_ratio_refuses_malformed_checkpoint_scales(directive, scales):
     df = frame(directive)
@@ -178,9 +178,13 @@ def test_a_recursive_ratio_refuses_malformed_checkpoint_scales(directive, scales
     for scale in scales:
         pos = HEADER + (scale if scale >= 0 else kernel_len + scale)
         assert words[pos] == 0.0
-        for invalid in [np.nan, np.inf, -512., 1.5, 513., 2.**31]:
+        for invalid in [
+            [np.nan, 0.0], [np.inf, 0.0], [-512., 0.0], [1.5, 0.0], [513., 0.0], [2.**32, 0.0],
+            [2.**32 - 512., 2.**32 - 1.],  # Canonically encoded exponent -512.
+            [4608.0, 2.**30],  # First 512-bit block above 2**62 + 4096.
+        ]:
             bad = words.copy()
-            bad[pos] = invalid
+            bad[pos:pos + 2] = invalid
             with pytest.raises(ValueError, match=f'{NOT_OWN}: "state" of the cached column'):
                 volas_rs._unpickle(tampered(df, bad))
 
@@ -188,10 +192,10 @@ def test_a_recursive_ratio_refuses_malformed_checkpoint_scales(directive, scales
 @pytest.mark.parametrize(('directive', 'scale_slot', 'tail_kind', 'expected'), [
     ('natr:2', 1, 'flat', 0.0),
     ('kcw:3,2,1', 1, 'flat', 0.0),
-    ('ppo:3,4,1', -1, 'zero', float('inf')),
+    ('ppo:3,4,1', -2, 'zero', float('inf')),
 ])
 def test_a_maximum_scale_recursive_ratio_appends_exact_values(directive, scale_slot, tail_kind, expected):
-    """A crafted checkpoint carrying the maximum decay scale (2147483136) appends exact values.
+    """A crafted checkpoint carrying the maximum decay scale appends exact values.
 
     Deterministic O(1) shift/conversion work bounds are enforced in Rust
     (`volas_numeric::ieee` and `volas_numeric::scale`).
@@ -200,8 +204,8 @@ def test_a_maximum_scale_recursive_ratio_appends_exact_values(directive, scale_s
     words = words_of(df)
     kernel_len = int(words[0])
     pos = HEADER + (scale_slot if scale_slot >= 0 else kernel_len + scale_slot)
-    assert words[pos] == 0.0
-    words[pos] = 2_147_483_136.0
+    np.testing.assert_array_equal(words[pos:pos + 2], [0.0, 0.0])
+    words[pos:pos + 2] = [4096.0, 2.**30]
     back = volas_rs._unpickle(tampered(df, words))
 
     rows = 16
@@ -221,8 +225,8 @@ def test_a_maximum_scale_trix_scale_switch_row_is_exact():
     df = frame('trix:3')
     words = words_of(df)
     pos = HEADER + 3
-    assert words[pos] == 0.0
-    words[pos] = 2_147_483_136.0
+    np.testing.assert_array_equal(words[pos:pos + 2], [0.0, 0.0])
+    words[pos:pos + 2] = [4096.0, 2.**30]
     back = volas_rs._unpickle(tampered(df, words))
     back.append(one_more(df))
     got = back['trix:3'].to_numpy()[-1]
@@ -235,7 +239,7 @@ def test_adaptive_ppo_refuses_dual_or_pre_seed_decay_scale():
     kama_len = int(kama_words[0])
     # Fast stage is KAMA(2): [seen, kama, sum, comp, prior(4)] (8 words); slow KAMA(3) starts next.
     kama_slow_start = HEADER + 8
-    kama_slow_decay = HEADER + kama_len - 1
+    kama_slow_decay = HEADER + kama_len - 2
     assert kama_words[kama_slow_start] == 4.0 and kama_words[kama_slow_decay] == 0.0
     kama_pre_seed = kama_words.copy()
     kama_pre_seed[kama_slow_start] = 1.0
@@ -246,16 +250,16 @@ def test_adaptive_ppo_refuses_dual_or_pre_seed_decay_scale():
     df = frame('ppo:1,5,7')
     words = words_of(df)
     kernel_len = int(words[0])
-    # Fast stage is EMA(1) (4 words); slow stage is MAMA: [seen, core(59), mama, fama, phase, scale, prior(34)].
+    # Fast stage is EMA(1) (4 words); slow stage is MAMA: [seen, core(61), mama, fama, phase, scale(2), prior(34)].
     slow_start = HEADER + 4
-    mama_scale = slow_start + 1 + 62
-    fast_scale = HEADER + kernel_len - 1
+    mama_scale = slow_start + 1 + 64
+    fast_scale = HEADER + kernel_len - 2
     assert words[slow_start] == 33.0 and words[mama_scale] == 0.0 and words[fast_scale] == 0.0
 
     # The MAMA leg's scale is part of its kernel, so a second scale is refused.
-    dual = np.insert(words, fast_scale + 1, 512.0)
-    dual[0] += 1
-    dual[mama_scale] = -64.0
+    dual = np.insert(words, fast_scale + 2, [512.0, 0.0])
+    dual[0] += 2
+    dual[mama_scale:mama_scale + 2] = [2.**32 - 64., 2.**32 - 1.]
     with pytest.raises(ValueError, match=f'{NOT_OWN}: "state" of the cached column'):
         volas_rs._unpickle(tampered(df, dual))
 

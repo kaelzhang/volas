@@ -28,9 +28,9 @@ fn atr_includes_arithmetic_nan_in_its_fixed_seed() {
     let c = [2.; 5];
     assert!(raw::atr(&h, &l, &c, 2).iter().all(|v| v.is_nan()));
     // The seed exists even when its value is NaN; capture may not postpone it.
-    same(&raw::atr_final_state(&h[..3], &l[..3], &c[..3], 2).unwrap(), &[f64::NAN, 0.0]);
+    same(&raw::atr_final_state(&h[..3], &l[..3], &c[..3], 2).unwrap(), &[f64::NAN, 0.0, 0.0]);
     same(&raw::atr(&h, &l, &c, 1), &raw::tr(&h, &l, &c));
-    same(&raw::atr_final_state(&h[..2], &l[..2], &c[..2], 1).unwrap(), &[f64::NAN, 0.0]);
+    same(&raw::atr_final_state(&h[..2], &l[..2], &c[..2], 1).unwrap(), &[f64::NAN, 0.0, 0.0]);
 }
 
 #[test]
@@ -60,7 +60,7 @@ fn atr_and_natr_captures_and_both_resumes_match_full_at_every_split() {
                     same(&nend, &ind::natr_final_state(&h, &l, &c, period).unwrap());
                     let mut live = state;
                     for row in from..14 {
-                        let mut next = [0.; 2];
+                        let mut next = [0.; 3];
                         let got = ind::atr_resume_one(&h, &l, &c, period, row, &live, &mut next).unwrap();
                         same(&[got], &full[row..=row]);
                         same(&[ind::natr_value(got, c[row])], &normalized[row..=row]);

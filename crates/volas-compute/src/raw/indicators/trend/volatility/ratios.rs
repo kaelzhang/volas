@@ -102,9 +102,14 @@ pub fn kcw_final_state(close: &[f64], high: &[f64], low: &[f64], ep: usize, ap: 
     Some(kcw_words(atr, ema).to_vec())
 }
 
-fn kcw_words(atr: Atr, ema: ScaledState<1>) -> [f64; 4] {
-    let [a, scale] = atr.words();
-    [a, scale, ema.words()[0], ema.scale().encode()]
+const KCW_WORDS: usize = ATR_WORDS + ScaledState::<1>::WORDS;
+
+fn kcw_words(atr: Atr, ema: ScaledState<1>) -> [f64; KCW_WORDS] {
+    let mut words = [0.0; KCW_WORDS];
+    let (atr_words, ema_words) = words.split_at_mut(ATR_WORDS);
+    atr_words.copy_from_slice(&atr.words());
+    ema.write_state(ema_words);
+    words
 }
 
 fn kcw_read_in<const COMPLETE: bool>(state: &[f64]) -> Option<(Atr, ScaledState<1>)> {
@@ -202,7 +207,7 @@ pub fn kcw_resume_one(
 ) -> Option<f64> {
     if ep == 0 || !resume_valid([high, low, close], ap, row) || row == close.len() { return None; }
     let (atr, ema) = kcw_read_in::<false>(state)?;
-    let next: &mut [f64; 4] = next.try_into().ok()?;
+    let next: &mut [f64; KCW_WORDS] = next.try_into().ok()?;
     let atr = atr.step(smoothing::Wilder::new(ap), [high[row], low[row], close[row - 1]]);
     let ema = ema_step(ema, close[row], smoothing::ema_k(ep));
     *next = kcw_words(atr, ema);

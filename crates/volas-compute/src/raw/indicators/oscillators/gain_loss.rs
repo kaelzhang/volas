@@ -18,7 +18,7 @@ impl GainLoss {
         if state.len() != RSI_STATE { return None; }
         let values = ScaledState::<2>::from_nonneg_state_in::<COMPLETE>(state)?;
         if !values.scale().is_upper_range() &&
-            (!(1..=-LOWEST_POWER).contains(&values.scale().exponent()) || values.words().iter().any(|&x| !(0.0..=CARRIED_LIMIT).contains(&x))
+            (!(1..=-i64::from(LOWEST_POWER)).contains(&values.scale().exponent()) || values.words().iter().any(|&x| !(0.0..=CARRIED_LIMIT).contains(&x))
                 || !needs_scale(values.values(), values.words()))
         {
             return None;
@@ -55,7 +55,7 @@ impl GainLoss {
         if needs_scale(averages, sums) {
             let power = pair_power(sums, 0, 0.0);
             if power < 0 {
-                let scale = ScalePower::from_exponent(-power);
+                let scale = ScalePower::from_exponent(-i64::from(power));
                 return Self(ScaledState::scaled(sums.map(|x| scale.input(x) / period as f64), scale));
             }
         }
@@ -151,7 +151,7 @@ impl GainLoss {
     fn step_raised(&mut self, avg: smoothing::Wilder, current: f64, prior: f64, change: f64) {
         let before = self.0.words();
         let scale = self.0.scale();
-        let power = pair_power(before, -scale.exponent(), change);
+        let power = pair_power(before, i32::try_from(-scale.exponent()).expect("bounded pair scale"), change);
         if avg.is_identity() || power >= 0 || !change.is_finite() {
             let values = before.map(|x| scale.unscale(x));
             *self = Self(ScaledState::plain(values));
@@ -162,7 +162,7 @@ impl GainLoss {
     }
 
     fn set_raised(&mut self, avg: smoothing::Wilder, before: [f64; 2], old: ScalePower, change: f64, power: i32) {
-        let scale = ScalePower::from_exponent(-power);
+        let scale = ScalePower::from_exponent(-i64::from(power));
         let [gain, loss] = before.map(|x| scale.convert(x, old));
         let change = scale.input(change);
         let (gain, loss) = avg.gain_loss::<true>(gain, loss, change);
@@ -170,7 +170,7 @@ impl GainLoss {
         *self = if !needs_scale(unraised, [gain, loss]) {
             Self(ScaledState::plain(unraised))
         } else {
-            Self(ScaledState::scaled([gain, loss], ScalePower::from_exponent(-power.max(LOWEST_POWER))))
+            Self(ScaledState::scaled([gain, loss], ScalePower::from_exponent(-i64::from(power.max(LOWEST_POWER)))))
         };
     }
 

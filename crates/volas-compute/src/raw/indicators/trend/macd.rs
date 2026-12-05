@@ -119,7 +119,7 @@ pub fn macd_resume(
     Some(vec![pf, ps])
 }
 
-/// Final MACD signal/histogram state `[pf, ps, sig, scale]` ([`ScaledState`]): the line's
+/// Final MACD signal/histogram state `[pf, ps, sig, scale_lo, scale_hi]` ([`ScaledState`]): the line's
 /// fast/slow EMAs plus the signal EMA (an SMA-seeded EMA of the line) and scale flag
 /// (`0` plain, `1` lowered by `2^64`), all as of the last row. `None` if the signal never
 /// seeds. Shared by macd.signal and macd.histogram (their per-row outputs differ — `sig`
@@ -138,10 +138,10 @@ pub fn macd_signal_final_state(
     }
     let (pf, ps) = macd_emas_final(close, fast, slow)?;
     let sig = kernels::sma_seeded_last(&line, signal, kernels::ema_step(signal))?;
-    Some(vec![pf, ps, sig, 0.0])
+    Some(ScaledState::plain([pf, ps, sig]).to_vec())
 }
 
-/// Resume MACD signal/histogram from `state = [pf, ps, sig, scale]` ([`ScaledState`]) over
+/// Resume MACD signal/histogram from `state = [pf, ps, sig, scale_lo, scale_hi]` ([`ScaledState`]) over
 /// rows `[from, n)`. The `histogram` flag selects the per-row output (`line − sig` vs
 /// `sig`); both advance the same fast/slow/signal recursion, bit-identical to the full
 /// recompute. Reads only `close[from..]`.
@@ -156,7 +156,7 @@ pub fn macd_signal_resume(
     signal: usize,
     histogram: bool,
     from: usize,
-    state: &[f64; 4],
+    state: &[f64; ScaledState::<3>::WORDS],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     if fast == 0 || slow == 0 || signal == 0 || from > close.len() { return None; }
@@ -165,10 +165,10 @@ pub fn macd_signal_resume(
     let (kf, ks, ksig) = (ema_k(fast), ema_k(slow), ema_k(signal));
     let n = close.len();
     out.reserve(n.saturating_sub(from));
-    if state[3] != 0.0 {
+    if st.is_lowered() {
         return Some(macd_signal_resume_scaled(close, kf, ks, ksig, histogram, from, st, out));
     }
-    let (mut pf, mut ps, mut sig) = (state[0], state[1], state[2]);
+    let [mut pf, mut ps, mut sig] = st.words();
     for (offset, &x) in close[from..n].iter().enumerate() {
         let npf = smoothing::ema(pf, x, kf);
         let nps = smoothing::ema(ps, x, ks);
@@ -182,7 +182,7 @@ pub fn macd_signal_resume(
         (pf, ps, sig) = (npf, nps, nsig);
         out.push(if histogram { line - sig } else { sig });
     }
-    Some(vec![pf, ps, sig, 0.0])
+    Some(ScaledState::plain([pf, ps, sig]).to_vec())
 }
 
 
@@ -212,7 +212,7 @@ pub fn macd_resume_one(
 }
 
 /// Scalar single-row twin of [`macd_signal_resume`]: the MACD signal (`histogram ==
-/// false`) or histogram (`true`) at `row` from `state = [pf, ps, sig, scale]` (as of
+/// false`) or histogram (`true`) at `row` from `state = [pf, ps, sig, scale_lo, scale_hi]` (as of
 /// `row-1`), the state as of `row` written into `next`, zero-alloc, bit-identical to one
 /// Vec-kernel iteration. Reads only `close[row]`.
 #[allow(clippy::too_many_arguments)]

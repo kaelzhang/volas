@@ -114,7 +114,7 @@ fn wide_ring_retires_extreme_terms_without_growing_the_expansion() {
             _ => 1e-308,
         };
         ring.push_f64(value);
-        assert!(ring.sum().word_count() <= 64);
+        assert!(ring.finite_expansion().expect("compact input domain").word_count() <= 64);
         if i >= 5 {
             assert_eq!(ring.total(), Wide::of(2e-308));
         }
@@ -169,4 +169,18 @@ fn wide_ring_reads_a_requested_row_only_on_its_first_step() {
     ring.step(1, |i| Wide::of(if i == 0 { 1.0 } else { 3.0 }));
     ring.step(1, |_| panic!("already loaded"));
     assert_eq!(ring.mean().value().to_bits(), 2.0_f64.to_bits());
+}
+
+#[test]
+fn wide_ring_keeps_negative_zero_until_a_positive_zero_enters() {
+    use crate::window::SlidingWideSum;
+
+    let mut ring = SlidingWideSum::new(2);
+    ring.push_f64(-0.0);
+    ring.push_f64(-0.0);
+    assert_eq!(ring.total().value().to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(ring.mean().value().to_bits(), (-0.0_f64).to_bits());
+    ring.push_f64(0.0);
+    assert_eq!(ring.total().value().to_bits(), 0);
+    assert_eq!(ring.mean().value().to_bits(), 0);
 }

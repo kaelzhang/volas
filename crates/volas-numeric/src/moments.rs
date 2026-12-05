@@ -491,6 +491,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn standard_deviation_stays_finite_when_the_variance_overflows() {
+        let value = 2_f64.powi(600);
+        assert_eq!(var_ddof(&[-value, value], 0), f64::INFINITY);
+        assert_eq!(std_ddof(&[-value, value], 0), value);
+    }
+
+    #[test]
+    fn wide_covariance_rejects_an_infinite_pair() {
+        assert!(cov(&[1.0, f64::INFINITY], &[2.0, 3.0], 0).is_nan());
+    }
+
+    #[test]
     fn a_mean_past_the_range_on_the_way_is_its_own_and_a_missing_value_stays() {
         assert_eq!(mean(&[f64::MAX, f64::MAX, f64::MAX]), f64::MAX);
         assert_eq!(mean(&[1.0, 2.0]), 1.5);

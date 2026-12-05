@@ -77,7 +77,7 @@ fn raw_entries_do_not_index_past_an_input() {
     probe!("chop", 3, |input, _state| ind::chop(input[0], input[1], input[2], 3, 0));
     probe!("chop_with", 3, |input, _state| ind::chop_with(input[0], input[1], input[2], 3, 0, false));
     probe!("pvt_final_state", 2, |input, _state| ind::pvt_final_state(input[0], input[1]));
-    probe!("pvt_resume", 2, |input, _state| ind::pvt_resume(input[0], input[1], 20, &[0.0; 3], &mut Vec::new()));
+    probe!("pvt_resume", 2, |input, _state| ind::pvt_resume(input[0], input[1], 20, &[0.0; 4], &mut Vec::new()));
     probe!("nvi_final_state", 2, |input, _state| ind::nvi_final_state(input[0], input[1]));
     probe!("nvi_resume", 2, |input, _state| ind::nvi_resume(input[0], input[1], 20, &[0.0; 3], &mut Vec::new()));
     probe!("pvi_final_state", 2, |input, _state| ind::pvi_final_state(input[0], input[1]));
@@ -133,7 +133,7 @@ fn raw_entries_do_not_index_past_an_input() {
     probe!("wad", 3, |input, _state| ind::wad(input[0], input[1], input[2]));
     probe!("wad_with", 3, |input, _state| ind::wad_with(input[0], input[1], input[2], false));
     probe!("wad_final_state", 3, |input, _state| ind::wad_final_state(input[0], input[1], input[2]));
-    probe!("wad_resume", 3, |input, _state| ind::wad_resume(input[0], input[1], input[2], 20, &[0.0; 3], &mut Vec::new()));
+    probe!("wad_resume", 3, |input, _state| ind::wad_resume(input[0], input[1], input[2], 20, &[0.0; 4], &mut Vec::new()));
     probe!("mike", 3, |input, _state| ind::mike(input[0], input[1], input[2], 3, ind::MikeLine::WeakR));
     probe!("mike_with", 3, |input, _state| ind::mike_with(input[0], input[1], input[2], 3, ind::MikeLine::WeakR, false));
     probe!("stoch_momentum", 3, |input, _state| ind::stoch_momentum(input[0], input[1], input[2], 3, 3));
@@ -249,8 +249,8 @@ fn raw_entries_do_not_index_past_an_input() {
     probe!("obv_final_state", 2, |input, _state| ind::obv_final_state(input[0], input[1]));
     probe!("ad_final_state", 4, |input, _state| ind::ad_final_state(input[0], input[1], input[2], input[3]));
     probe!("adosc_final_state", 4, |input, _state| ind::adosc_final_state(input[0], input[1], input[2], input[3], 3, 3));
-    probe!("obv_resume", 2, |input, _state| ind::obv_resume(input[0], input[1], 20, &[0.0; 3], &mut Vec::new()));
-    probe!("ad_resume", 4, |input, _state| ind::ad_resume(input[0], input[1], input[2], input[3], 20, &[0.0; 2], &mut Vec::new()));
+    probe!("obv_resume", 2, |input, _state| ind::obv_resume(input[0], input[1], 20, &[0.0; 4], &mut Vec::new()));
+    probe!("ad_resume", 4, |input, _state| ind::ad_resume(input[0], input[1], input[2], input[3], 20, &[0.0; 3], &mut Vec::new()));
     probe!("adosc_resume", 4, |input, state| ind::adosc_resume(input[0], input[1], input[2], input[3], 3, 3, 20, &state, &mut Vec::new()));
     probe!("ad", 4, |input, _state| ind::ad(input[0], input[1], input[2], input[3]));
     probe!("adosc", 4, |input, _state| ind::adosc(input[0], input[1], input[2], input[3], 3, 3));

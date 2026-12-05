@@ -337,7 +337,7 @@ fn a_running_total_passes_the_range_and_comes_back() {
     assert_eq!(got[3], f64::INFINITY);
     assert_eq!(&got[4..], &[3.0 * v, 2.0 * v, v]);
     // a resume from the state past the range continues the total
-    let state: [f64; 3] = ind::obv_final_state(&real[..4], &volume[..4]).unwrap().try_into().unwrap();
+    let state: [f64; 4] = ind::obv_final_state(&real[..4], &volume[..4]).unwrap().try_into().unwrap();
     let mut tail = Vec::new();
     let _ = ind::obv_resume(&real, &volume, 4, &state, &mut tail);
     same("obv resumed past the range", &tail, &got[4..]);
@@ -345,7 +345,7 @@ fn a_running_total_passes_the_range_and_comes_back() {
     let tiny = volume.map(|_| 3e-321);
     let got = ind::obv(&real, &tiny);
     assert_eq!(got[2], 3.0 * tiny[0]); // subnormal sums are exact
-    let state: [f64; 3] = ind::obv_final_state(&real[..4], &tiny[..4]).unwrap().try_into().unwrap();
+    let state: [f64; 4] = ind::obv_final_state(&real[..4], &tiny[..4]).unwrap().try_into().unwrap();
     let mut tail = Vec::new();
     let _ = ind::obv_resume(&real, &tiny, 4, &state, &mut tail);
     same("obv of tiny volumes resumed", &tail, &got[4..]);

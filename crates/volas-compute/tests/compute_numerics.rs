@@ -140,7 +140,7 @@ fn natr_resume_can_smooth_a_lowered_atr_at_the_largest_period() {
     // Produce the encoded wide ATR through its native seed. Resume only
     // visits the supplied tail, regardless of the smoothing period.
     let state = raw::natr_final_state(&high[..2], &low[..2], &close[..2], 1).unwrap();
-    let mut next = [0.0; 2];
+    let mut next = [0.0; 3];
     let mut out = Vec::new();
     let resumed = raw::natr_resume(&high, &low, &close, usize::MAX, 2, &state, &mut out).unwrap();
     assert_same_bits(&out, &[200.0]);
