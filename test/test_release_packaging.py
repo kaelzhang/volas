@@ -3,12 +3,14 @@
 - Every build targets the baseline CPU of its platform: no Cargo configuration adds
   target features (the FMA kernels choose their instructions at run time, see
   `volas_numeric::isa`), so a wheel and a build from the sdist compile the same code.
+- Every publishable Rust crate carries the project's license text.
 - The package metadata names the platforms the extension is built for, the
   development dependencies are dependency groups (not published extras), the sdist
   carries the toolchain pin, the stub ships once, and the notices of the linked
   third-party crates ship in every distribution.
 """
 
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -59,6 +61,36 @@ def test_the_sdist_carries_the_toolchain_pin_and_the_stub_ships_once():
         {"path": "volas_rs.pyi", "format": "sdist"},
         {"path": "rust-toolchain.toml", "format": "sdist"},
     ]
+
+
+def test_every_publishable_crate_ships_the_project_license(tmp_path):
+    env = clean_env()
+    workspace = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--format-version", "1", "--locked", "--offline", "--no-deps"],
+        cwd=ROOT, env=env,
+    ))
+    packages = [
+        package for package in workspace["packages"]
+        if package["id"] in workspace["workspace_members"]
+        and (package["publish"] is None or "crates-io" in package["publish"])
+    ]
+    assert packages
+    selection = [f"--package={package['name']}" for package in packages]
+    target = tmp_path / "target"
+    subprocess.run(
+        ["cargo", "package", "--locked", "--offline", "--allow-dirty", "--no-verify",
+         "--target-dir", str(target), *selection],
+        cwd=ROOT, env=env, check=True,
+    )
+
+    license_text = (ROOT / "LICENSE").read_bytes()
+    for package in packages:
+        stem = f"{package['name']}-{package['version']}"
+        with tarfile.open(target / "package" / f"{stem}.crate") as archive:
+            license_path = f"{stem}/LICENSE"
+            assert license_path in archive.getnames(), f"{stem} is missing LICENSE"
+            assert archive.getmember(license_path).isfile(), license_path
+            assert archive.extractfile(license_path).read() == license_text, license_path
 
 
 def test_every_shipped_source_file_is_fingerprinted(tmp_path):
