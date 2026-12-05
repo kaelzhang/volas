@@ -42,6 +42,19 @@ pub(crate) fn ema_values<S: StateSink>(data: &[f64], period: usize, states: &mut
     out
 }
 
+#[inline]
+fn ema_block(mut previous: f64, factor: f64, data: &[f64], output: &mut [f64]) -> Option<f64> {
+    let mut smallest = previous.abs();
+    for (&price, result) in data.iter().zip(output) {
+        previous = ema_blend_plain(previous, price, factor);
+        smallest = smallest.min(previous.abs());
+        *result = previous;
+    }
+    // A non-finite intermediate poisons the final value. A zero may conceal
+    // an underflowed activity, so it also requires the scale-aware walk.
+    (previous.is_finite() && ScalePower::ordinary_input(smallest)).then_some(previous)
+}
+
 #[inline(never)]
 fn ema_short<S: StateSink>(data: &[f64], period: usize, states: &mut S) -> Vec<f64> {
     let Some(mut out) = states.output(data.len(), f64::NAN) else { return Vec::new(); };
@@ -332,18 +345,26 @@ impl SmoothingCodec {
     pub fn advance_block(self, live: &mut SmoothingState, data: &[f64], output: &mut [f64]) {
         assert_eq!(data.len(), output.len());
         let [previous] = live.0.words();
-        if self.period > 1
-            && live.0.scale().is_plain()
-            && super::weighted_prices_in_range(
-                std::iter::once(previous).chain(data.iter().copied()),
-            )
-        {
-            let mut prev = previous;
-            for (&price, result) in data.iter().zip(output) {
-                prev = self.plain_step(prev, price);
-                *result = prev;
+        let next = if self.period > 1 && live.0.scale().is_plain() {
+            match self.rule {
+                Rule::Ema(factor) => ema_block(previous, factor, data, output),
+                Rule::Wilder(average) if super::weighted_prices_in_range(
+                    std::iter::once(previous).chain(data.iter().copied()),
+                ) => {
+                    let mut prev = previous;
+                    for (&price, result) in data.iter().zip(output.iter_mut()) {
+                        prev = average.plain(prev, price);
+                        *result = prev;
+                    }
+                    Some(prev)
+                }
+                Rule::Wilder(_) => None,
             }
-            *live = SmoothingState::plain(prev);
+        } else {
+            None
+        };
+        if let Some(next) = next {
+            *live = SmoothingState::plain(next);
         } else {
             self.advance_checked_block(live, data, output);
         }
