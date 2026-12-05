@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 
@@ -33,7 +34,7 @@ def _child_rss_bytes(pid: int) -> int:
     return int(text) * 1024 if text.isdigit() else 0
 
 
-def _run_guarded(body: str) -> tuple[int, str, str, int, bool]:
+def _run_guarded(body: str, expected: str, reference: bool) -> tuple[int, str, str, int, bool]:
     """Run ``body`` in an isolated child with a strict RSS ceiling and no core dump."""
     host = _host_memory_bytes()
     script = (
@@ -45,6 +46,38 @@ def _run_guarded(body: str) -> tuple[int, str, str, int, bool]:
             import volas
 
             HOST_BYTES = {host}
+            EXPECTED = {expected!r}
+            REFERENCE = {reference!r}
+
+            def cached_matches_recompute(frame, expr, *, require_finite_last=False):
+                shape = frame.shape
+                columns = list(frame.columns)
+                if REFERENCE:
+                    want = frame.exec(expr)
+                    assert want.shape == (shape[0],), expr
+                    if require_finite_last:
+                        assert np.isfinite(want[-1]), expr
+                    want.view(np.uint64).tofile(EXPECTED)
+                    return
+                try:
+                    result = frame[expr]
+                except MemoryError as exc:
+                    msg = str(exc)
+                    assert "cannot reserve" in msg and "physical memory" in msg, f"{{expr}}: {{msg}}"
+                    assert frame.shape == shape
+                    assert list(frame.columns) == columns
+                    return
+
+                got = result.to_numpy().view(np.uint64)
+                assert got.shape == (shape[0],), expr
+                with open(EXPECTED, "rb") as source:
+                    for first in range(0, shape[0], 65536):
+                        stop = min(first + 65536, shape[0])
+                        np.testing.assert_array_equal(
+                            got[first:stop], np.fromfile(source, dtype=np.uint64, count=stop-first),
+                            err_msg=expr,
+                        )
+                    assert source.read(1) == b""
             if os.name == "posix":
                 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
             """
@@ -87,145 +120,102 @@ def _run_guarded(body: str) -> tuple[int, str, str, int, bool]:
     return proc.returncode, stdout, stderr, max_observed, killed_for_rss
 
 
+def _assert_guarded(body: str, case: str) -> None:
+    # Give recompute and cache execution the same RSS limit in fresh processes.
+    # Compare every cell without keeping both results and the cached states live.
+    with tempfile.TemporaryDirectory() as directory:
+        for reference in (True, False):
+            mode = "full recompute" if reference else "cache"
+            rc, stdout, stderr, peak, killed = _run_guarded(
+                body, os.path.join(directory, "values.u64"), reference
+            )
+            assert not killed, f"{case} {mode} exceeded RSS ceiling ({peak} bytes): {stderr}"
+            assert rc == 0, f"{case} {mode} failed (rc={rc}): stdout={stdout!r} stderr={stderr!r}"
+            assert peak < RSS_LIMIT_BYTES, f"{case} {mode}: peak RSS {peak} >= {RSS_LIMIT_BYTES}"
+            print(f"{case} {mode} peak RSS={peak} bytes")
+
+
 def test_cached_wide_kernel_recursive_directives_raise_memory_error() -> None:
-    body = """
-        rows_5m = 5_000_000
-        marks_5m = rows_5m // 512
-        t3_p = max(410_000, HOST_BYTES // (48 * marks_5m) + 50_000)
-        ema_p = max(2_400_000, HOST_BYTES // (8 * marks_5m) + 100_000)
-
-        df_5m = volas.DataFrame.from_pandas(pd.DataFrame(index=pd.RangeIndex(rows_5m)))
-        for expr in (
-            f"apo:2,{t3_p},8@(1)",
-            f"ppo:2,{t3_p},8@(1)",
-            f"macdext:2,1,{t3_p},8@(1)",
-            f"apo:2,{ema_p},1@(1)",
-            f"stochrsi.k:2,{ema_p}@(1)",
-            f"stoch.k:2,{t3_p},8,2,0@(1),(1),(1)",
-        ):
-            try:
-                _ = df_5m[expr]
-            except MemoryError as exc:
-                msg = str(exc)
-                assert "cannot reserve" in msg and "physical memory" in msg, f"{expr}: {msg}"
-            else:
-                raise AssertionError(f"expected MemoryError for {expr}")
-            assert df_5m.shape == (rows_5m, 0)
-
-        rows_3m = 3_000_000
-        marks_3m = rows_3m // 512
-        smi_p = max(700_000, HOST_BYTES // (32 * marks_3m) + 50_000)
-        df_3m = volas.DataFrame.from_pandas(pd.DataFrame(index=pd.RangeIndex(rows_3m)))
-        smi_expr = f"stoch_momentum:1,{smi_p}@(1),(1),(1)"
-        try:
-            _ = df_3m[smi_expr]
-        except MemoryError as exc:
-            msg = str(exc)
-            assert "cannot reserve" in msg and "physical memory" in msg, f"{smi_expr}: {msg}"
-        else:
-            raise AssertionError(f"expected MemoryError for {smi_expr}")
-        assert df_3m.shape == (rows_3m, 0)
-    """
-    rc, stdout, stderr, peak, killed = _run_guarded(body)
-    assert not killed, f"wide kernel anchors exceeded RSS ceiling ({peak} bytes): {stderr}"
-    assert rc == 0, f"failed (rc={rc}): stdout={stdout!r} stderr={stderr!r}"
-    assert peak < RSS_LIMIT_BYTES, f"peak RSS {peak} >= {RSS_LIMIT_BYTES}"
-
-
-def test_cached_unseeded_warmup_fallback_and_chain_anchors_raise_memory_error() -> None:
-    body = """
-        ema_p = max(3_000_000, math.ceil(math.sqrt(HOST_BYTES * 64)) + 50_000)
-        df_ema = volas.DataFrame.from_pandas(pd.DataFrame(index=pd.RangeIndex(2 * ema_p + 5)))
-        ema_expr = f"ema:{ema_p}@(1)"
-        try:
-            _ = df_ema[ema_expr]
-        except MemoryError as exc:
-            msg = str(exc)
-            assert "cannot reserve" in msg and "physical memory" in msg, f"{ema_expr}: {msg}"
-        else:
-            raise AssertionError(f"expected MemoryError for {ema_expr}")
-        assert df_ema.shape == (2 * ema_p + 5, 0)
-
-        adx_p = max(1_000_000, math.ceil(math.sqrt(HOST_BYTES * 64 / 12)) + 50_000)
-        df_adx = volas.DataFrame.from_pandas(pd.DataFrame(index=pd.RangeIndex(4 * adx_p + 5)))
-        adx_expr = f"adx:{adx_p}@(1),(1),(1)"
-        try:
-            _ = df_adx[adx_expr]
-        except MemoryError as exc:
-            msg = str(exc)
-            assert "cannot reserve" in msg and "physical memory" in msg, f"{adx_expr}: {msg}"
-        else:
-            raise AssertionError(f"expected MemoryError for {adx_expr}")
-        assert df_adx.shape == (4 * adx_p + 5, 0)
-
-        rows_5m = 5_000_000
-        marks_5m = rows_5m // 512
-        chain_p = max(1_000_000, HOST_BYTES // (16 * marks_5m) + 100_000)
-        df_chain = volas.DataFrame.from_pandas(pd.DataFrame(index=pd.RangeIndex(rows_5m)))
-        chain_expr = f"ema:{chain_p}@(1) + 1"
-        try:
-            _ = df_chain[chain_expr]
-        except MemoryError as exc:
-            msg = str(exc)
-            assert "cannot reserve" in msg and "physical memory" in msg, f"{chain_expr}: {msg}"
-        else:
-            raise AssertionError(f"expected MemoryError for {chain_expr}")
-        assert df_chain.shape == (rows_5m, 0)
-
-        stall_rows = 10_000_000
-        stall_marks = stall_rows // 512
-        stall_p = min(stall_rows // 4, max(1_000_000, HOST_BYTES // (16 * stall_marks) + 100_000))
-        arr = np.full(stall_rows, np.nan, dtype=np.float64)
-        arr[: stall_p - 1] = 100.0
-        arr[-16:] = 101.0
-        df_stall = volas.DataFrame({"close": arr})
-        del arr
-        stall_expr = f"ema:{stall_p}"
-        try:
-            _ = df_stall[stall_expr]
-        except MemoryError as exc:
-            msg = str(exc)
-            assert "cannot reserve" in msg and "physical memory" in msg, f"{stall_expr}: {msg}"
-        else:
-            raise AssertionError(f"expected MemoryError for {stall_expr}")
-        assert list(df_stall.columns) == ["close"]
-    """
-    rc, stdout, stderr, peak, killed = _run_guarded(body)
-    assert not killed, f"unseeded/fallback/chain anchors exceeded RSS ceiling ({peak} bytes): {stderr}"
-    assert rc == 0, f"failed (rc={rc}): stdout={stdout!r} stderr={stderr!r}"
-    assert peak < RSS_LIMIT_BYTES, f"peak RSS {peak} >= {RSS_LIMIT_BYTES}"
-
-
-def test_real_column_exec_control_and_small_recursive_cache_stay_exact() -> None:
-    body = """
+    setup = """
         rows = 5_000_000
         marks = rows // 512
         t3_p = max(410_000, HOST_BYTES // (48 * marks) + 50_000)
-        close = np.linspace(100.0, 200.0, rows, dtype=np.float64)
-        df = volas.DataFrame({"close": close})
-        del close
-
-        # Non-anchored exec carries no anchor plan charge and completes cleanly.
-        plain = df.exec(f"apo:2,{t3_p},8")
-        assert plain.shape == (rows,)
-        assert np.isfinite(plain[-1])
-        del plain
-
-        # Cached indexing requires the anchor plan and rejects over-host capture before allocating.
-        expr = f"apo:2,{t3_p},8"
-        try:
-            _ = df[expr]
-        except MemoryError as exc:
-            msg = str(exc)
-            assert "cannot reserve" in msg and "physical memory" in msg, f"{expr}: {msg}"
-        else:
-            raise AssertionError(f"expected MemoryError for {expr}")
-        assert list(df.columns) == ["close"]
+        ema_p = max(2_400_000, HOST_BYTES // (8 * marks) + 100_000)
     """
-    rc, stdout, stderr, peak, killed = _run_guarded(body)
-    assert not killed, f"real-column control exceeded RSS ceiling ({peak} bytes): {stderr}"
-    assert rc == 0, f"failed (rc={rc}): stdout={stdout!r} stderr={stderr!r}"
-    assert peak < RSS_LIMIT_BYTES, f"peak RSS {peak} >= {RSS_LIMIT_BYTES}"
+    for expr in (
+        "apo:2,{t3_p},8@(1)",
+        "ppo:2,{t3_p},8@(1)",
+        "macdext:2,1,{t3_p},8@(1)",
+        "apo:2,{ema_p},1@(1)",
+        "stochrsi.k:2,{ema_p}@(1)",
+        "stoch.k:2,{t3_p},8,2,0@(1),(1),(1)",
+    ):
+        _assert_guarded(setup + f"""
+        cached_matches_recompute(
+            volas.DataFrame.from_pandas(pd.DataFrame(index=pd.RangeIndex(rows))),
+            f"{expr}",
+        )
+        """, expr)
+    _assert_guarded("""
+        rows = 3_000_000
+        marks = rows // 512
+        smi_p = max(700_000, HOST_BYTES // (32 * marks) + 50_000)
+        cached_matches_recompute(
+            volas.DataFrame.from_pandas(pd.DataFrame(index=pd.RangeIndex(rows))),
+            f"stoch_momentum:1,{smi_p}@(1),(1),(1)",
+        )
+    """, "stochastic momentum")
+
+
+def test_cached_unseeded_warmup_fallback_and_chain_anchors_raise_memory_error() -> None:
+    _assert_guarded("""
+        p = max(3_000_000, math.ceil(math.sqrt(HOST_BYTES * 64)) + 50_000)
+        cached_matches_recompute(
+            volas.DataFrame.from_pandas(pd.DataFrame(index=pd.RangeIndex(2 * p + 5))),
+            f"ema:{p}@(1)",
+        )
+    """, "long EMA warm-up")
+    _assert_guarded("""
+        p = max(1_000_000, math.ceil(math.sqrt(HOST_BYTES * 64 / 12)) + 50_000)
+        cached_matches_recompute(
+            volas.DataFrame.from_pandas(pd.DataFrame(index=pd.RangeIndex(4 * p + 5))),
+            f"adx:{p}@(1),(1),(1)",
+        )
+    """, "ADX fallback")
+    _assert_guarded("""
+        rows = 5_000_000
+        marks = rows // 512
+        p = max(1_000_000, HOST_BYTES // (16 * marks) + 100_000)
+        cached_matches_recompute(
+            volas.DataFrame.from_pandas(pd.DataFrame(index=pd.RangeIndex(rows))),
+            f"ema:{p}@(1) + 1",
+        )
+    """, "recursive chain")
+    _assert_guarded("""
+        rows = 10_000_000
+        marks = rows // 512
+        p = min(rows // 4, max(1_000_000, HOST_BYTES // (16 * marks) + 100_000))
+        def stalled():
+            close = np.full(rows, np.nan, dtype=np.float64)
+            close[: p - 1] = 100.0
+            close[-16:] = 101.0
+            return volas.DataFrame({"close": close})
+
+        cached_matches_recompute(stalled(), f"ema:{p}")
+    """, "EMA stalled by missing rows")
+
+
+def test_real_column_exec_control_and_small_recursive_cache_stay_exact() -> None:
+    _assert_guarded("""
+        rows = 5_000_000
+        marks = rows // 512
+        t3_p = max(410_000, HOST_BYTES // (48 * marks) + 50_000)
+        def make_frame():
+            return volas.DataFrame({"close": np.linspace(100.0, 200.0, rows, dtype=np.float64)})
+
+        expr = f"apo:2,{t3_p},8"
+        cached_matches_recompute(make_frame(), expr, require_finite_last=True)
+    """, "real-column control")
 
     # Small frames keep exact values and cached continuation across all affected paths.
     n = 1600

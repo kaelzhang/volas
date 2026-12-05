@@ -17,7 +17,7 @@ use crate::column::Column;
 use crate::error::{Result, VolasError};
 
 use super::lead::{HistoryCompat, Lead};
-use super::{Anchors, Checkpoint, CheckpointRef, ComputedMeta, DataFrame, Directive, Reach, STALE_BY_APPEND, STALE_BY_WRITE};
+use super::{Anchors, Checkpoint, CheckpointRef, ComputedMeta, DataFrame, Directive, Reach, StateBuffer, STALE_BY_APPEND, STALE_BY_WRITE};
 
 /// What the directive layer admits of a restored continuation: either carried state
 /// words (`state`, `state_before_last`, `checkpoint.state`) or a whole [`Checkpoint`]
@@ -291,7 +291,7 @@ impl DataFrame {
         for (column, (directive, reach)) in computed.into_iter().zip(bound) {
             let ComputedContinuation { name, valid_rows, since, first_present, state, state_before_last, checkpoint, lost } = column;
             let (state_at, state) = match state {
-                Some((at, words)) => (at, Some(Arc::from(words))),
+                Some((at, words)) => (at, Some(StateBuffer::from(words))),
                 None => (0, None),
             };
             restored.insert(
@@ -301,7 +301,7 @@ impl DataFrame {
                     reach,
                     valid_rows,
                     state,
-                    state_before_last: state_before_last.map(Arc::from),
+                    state_before_last: state_before_last.map(StateBuffer::from),
                     since,
                     state_at,
                     scratch: None,

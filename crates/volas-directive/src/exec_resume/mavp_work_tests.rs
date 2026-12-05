@@ -13,7 +13,7 @@ fn mavp_batch_resume_carries_the_tail_once() {
     let expected = mavp.pass(&values, &requests, 0, &[]).unwrap().unwrap();
     let mut out = Vec::new();
     let (advanced, _) = measure_work(4 * N, || {
-        mavp.recursive_resume(&values, &requests, &state, FROM, &mut out).unwrap()
+        mavp.recursive_resume(&values, &requests, &state, FROM, &mut out).unwrap().unwrap()
     });
     assert_eq!(advanced, expected.after);
     assert_eq!(out, expected.values[FROM..]);

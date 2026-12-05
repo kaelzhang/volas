@@ -51,43 +51,7 @@ pub(super) fn dispatch(
             f64col(ind::t3_admitted_pass(&x, arg_usize(args, 0), arg_f64(args, 1), ops.all_bounded(), &mut ()))
         }
         ("kama", _) => f64col(ind::kama(&close(0)?, arg_usize(args, 0), ops.origin())),
-        // MA with a per-row variable period: the period for row i is the (truncated,
-        // clamped) value of the required second `periods` series. Each distinct period's
-        // MA is computed once and cached.
-        ("mavp", _) => {
-            let real = close(0)?;
-            let periods = ops.f64_required(1)?;
-            // min_p <= max_p is guaranteed by validate_cross_args (which runs
-            // before dispatch), so the period clamp cannot panic.
-            let min_p = arg_usize(args, 0);
-            let max_p = arg_usize(args, 1);
-            let matype = arg_usize(args, 2);
-            let lb = ind::generic_ma_lookback(max_p, matype);
-            let n = real.len();
-            let mut out = vec![f64::NAN; n];
-            if n <= lb { return f64col(out); }
-            // Each distinct period's MA is computed once, over the sub-slice that makes its
-            // first valid value land exactly at `lb` — i.e. TA-Lib re-seeds every period's
-            // MA at the output start (matters for recursive MAs like EMA; windowed MAs are
-            // position-independent). `cache[p] = (start, sub_ma)`; MAVP[i] = sub_ma[i-start].
-            // `cache[p] = (start, sub_ma)` indexed by the clamped period directly: `p` is a
-            // small bounded usize (`<= max_p`), so a flat Vec beats a HashMap whose per-bar
-            // hash + probe dominated this loop. Values are unchanged — only the lookup is faster.
-            let mut cache: Vec<Option<(usize, Vec<f64>)>> = vec![None; max_p + 1];
-            for i in lb..n {
-                let Some(p) = ind::mavp_period(periods[i], min_p, max_p) else {
-                    continue; // a missing period: the row is missing
-                };
-                if cache[p].is_none() {
-                    let start = lb - ind::generic_ma_lookback(p, matype);
-                    let sub = ma_typed(&real[start..], p, matype, true, ops.origin() + start);
-                    cache[p] = Some((start, sub));
-                }
-                let (start, sub) = cache[p].as_ref().unwrap();
-                out[i] = sub[i - start];
-            }
-            f64col(out)
-        }
+        ("mavp", _) => f64col(crate::exec_resume::mavp_values(ops, args)?),
         ("sar", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
@@ -121,11 +85,12 @@ pub(super) fn dispatch(
             let data = close(0)?;
             let mt = arg_usize(args, 2);
             let (fast, slow) = ((arg_usize(args, 0), mt), (arg_usize(args, 1), mt));
-            let (f, s) = oscillator_mas(&data, fast, slow, ops.origin());
+            let (mut f, s) = oscillator_mas(&data, fast, slow, ops.origin());
             if !ops.all_bounded() && (f.iter().any(|x| x.is_infinite()) || s.iter().any(|x| x.is_infinite())) {
                 return f64col(crate::exec_resume::composite_causal_pass(ops, data.len(), name, sub, args, &mut ()));
             }
-            f64col((0..data.len()).map(|i| f[i] - s[i]).collect())
+            for (fast, slow) in f.iter_mut().zip(s) { *fast -= slow; }
+            f64col(f)
         }
         // MACDEXT: a MACD whose fast/slow/signal MAs each take a configurable type
         // (matypes default to SMA, not macd's fixed EMA). The line is emitted at its
@@ -134,10 +99,10 @@ pub(super) fn dispatch(
             let data = close(0)?;
             let fast = (arg_usize(args, 0), arg_usize(args, 1));
             let slow = (arg_usize(args, 2), arg_usize(args, 3));
-            let (f, s) = oscillator_mas(&data, fast, slow, ops.origin());
+            let (mut line, s) = oscillator_mas(&data, fast, slow, ops.origin());
             let inf_leg = !ops.all_bounded()
-                && (f.iter().any(|x| x.is_infinite()) || s.iter().any(|x| x.is_infinite()));
-            let line: Vec<f64> = (0..data.len()).map(|i| f[i] - s[i]).collect();
+                && (line.iter().any(|x| x.is_infinite()) || s.iter().any(|x| x.is_infinite()));
+            for (fast, slow) in line.iter_mut().zip(s) { *fast -= slow; }
             match sub {
                 None => {
                     if inf_leg {
@@ -159,7 +124,8 @@ pub(super) fn dispatch(
                     if !hist {
                         f64col(signal)
                     } else {
-                        f64col((0..line.len()).map(|i| line[i] - signal[i]).collect())
+                        for (value, signal) in line.iter_mut().zip(signal) { *value -= signal; }
+                        f64col(line)
                     }
                 }
             }

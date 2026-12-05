@@ -19,31 +19,39 @@ use crate::lookback::lookback;
 use crate::spec::{command_spec, History, Resume};
 use crate::types::{Ast, Bound, BoundNode, Command, Node};
 
+// A declined continuation is distinct from a failed allocation.
+macro_rules! continued {
+    ($value:expr) => {{
+        let Some(value) = $value else { return Ok(None); };
+        value
+    }};
+}
+
 pub(crate) mod anchor_plan;
 mod chain;
-pub(crate) use chain::plan;
+pub(crate) mod plan;
+pub(crate) use chain::plan as continuation_for;
 pub(crate) mod history;
 mod initial_state;
 mod mavp;
+pub(crate) use mavp::values as mavp_values;
 pub(crate) mod prefix;
 mod resume;
 mod scalar;
 mod states;
 mod batch;
-mod state;
+pub(crate) mod state;
 mod row;
 mod window;
 #[cfg(test)]
 mod sweep_tests;
 
-pub use history::{admits_checkpoint, capture, checkpoint, checkpoint_raw_columns, checkpoints, replay, replay_live, replay_raw, working_bytes};
-pub(crate) use history::{propagate_memory, working_buffers};
+pub use history::{admits_checkpoint, capture, checkpoint, checkpoint_raw_columns, checkpoints, replay, replay_live, replay_raw};
+pub(crate) use history::propagate_memory;
 pub use initial_state::initial_state;
 pub use resume::execute_resume;
 pub use scalar::{execute_resume_step, ResumeScratch};
-pub use states::{capture as capture_states, execute_with_states, execute_with_states_and_anchors, execute_for_cache, WithStates};
-pub(crate) use anchor_plan::max_anchor_bytes;
-pub(crate) use states::{admit_execution, max_row_bytes};
+pub use states::{capture as capture_states, execute_with_states, execute_with_states_and_anchors, execute_with_states_and_anchors_in, execute_for_cache, WithStates};
 pub(crate) use window::composite_causal_pass;
 
 /// The command a continuation of `node` runs: a plain `Node::Command` (borrowed), or a
@@ -123,6 +131,17 @@ fn holds_operands(df: &volas_core::DataFrame, node: &Ast, from: usize, since: us
 /// The first frame row read by a continuation: a bounded operand window. Binding
 /// excludes recursive operands without carried state, so no resume reads from row 0
 /// merely because its inputs contain a missing row.
-fn window_start(node: &Ast, _cmd: &Command<Bound>, row: usize) -> usize {
-    row.saturating_sub(crate::lookback::warm_span(lookback(node)))
+fn window_start(node: &Ast, cmd: &Command<Bound>, row: usize) -> usize {
+    let compact = matches!(cmd.name.as_str(), "adx" | "apo" | "ppo" | "stoch" | "stochf" | "stoch_momentum")
+        || matches!((cmd.name.as_str(), cmd.sub.as_deref()), ("macdext", None) | ("stochrsi", Some("k")));
+    let window = if compact && recursive(cmd)
+    {
+        // These kernels carry their smoothing history. Read only the input
+        // reach and the warm-up of any re-evaluated operand.
+        let operand = cmd.series.iter().map(crate::lookback::lookback_node).max().unwrap_or(0);
+        crate::lookback::warm_span(operand).saturating_add(cmd.args.spec.resume_reach(&cmd.args))
+    } else {
+        crate::lookback::warm_span(lookback(node))
+    };
+    row.saturating_sub(window)
 }

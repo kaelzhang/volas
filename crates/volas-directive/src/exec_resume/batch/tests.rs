@@ -11,7 +11,7 @@ fn short_passes(text: &str) {
         let df = DataFrame::new(names.iter().map(|s| s.to_string()).collect(), cols, None).unwrap();
         let ops = Operands::new(&df, cmd.series);
         let marks: Vec<_> = (1..n).collect();
-        if let Some(pass) = compute(&ops, &cmd, &marks, marks.len().saturating_mul(4)).unwrap() {
+        if let Some(pass) = compute(&ops, &cmd, &marks, super::super::anchor_plan::AnchorPlan::for_command_rows(&cmd, false, &marks, None).kernel_reserve(&cmd)).unwrap() {
             let want = crate::exec::execute(&df, &node).unwrap().to_f64_vec().unwrap();
             assert_eq!(pass.values.len(), want.len());
             assert!(pass.values.iter().zip(want).all(|(a, b)| *a == b || a.is_nan() && b.is_nan()), "{text} n={n}");
@@ -114,7 +114,7 @@ fn batch_compute_and_recursive_pass_propagate_operand_memory_errors() {
     let crate::types::Continuation::Own(cmd) = ema.continuation() else { panic!("ema") };
     let bc = super::super::bound(cmd);
     assert!(matches!(
-        recursive_pass((&huge).into(), &bc, &[]),
+        recursive_pass((&huge).into(), &bc, &[], Default::default(), false),
         Err(volas_core::VolasError::Memory(_))
     ));
 }

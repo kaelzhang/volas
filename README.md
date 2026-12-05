@@ -131,6 +131,8 @@ where a **new OHLCV bar arrives and indicators must refresh now**:
 | Rust-backed kernels, no pandas at runtime | ❌ | ✅ | C | ✅ |
 | NumPy / Torch export | ✅ | ✅ | arrays | ✅ |
 
+Directive evaluation and replay raise `MemoryError` when their required buffers cannot be reserved.
+
 ## Table of Content
 
 The reference sections live in focused guides under [`docs/`](https://github.com/kaelzhang/volas/blob/main/docs/index.md); each

@@ -7,6 +7,51 @@ use crate::validity::{Validity, ValidityBuilder};
 use super::plan::PlanSlot;
 use super::reservation_error;
 
+/// A workspace registered in a materialization plan.
+pub struct WorkspaceSlot {
+    persistent: (PlanSlot, u128),
+    transient: (PlanSlot, u128),
+}
+
+impl WorkspaceSlot {
+    pub(super) fn new(persistent: (PlanSlot, u128), transient: (PlanSlot, u128)) -> Self {
+        Self { persistent, transient }
+    }
+}
+
+/// Allocation ceiling for a workspace whose simultaneous buffers were admitted
+/// together. A caller supplying multiple buffers must account for their overlap.
+#[derive(Clone, Copy)]
+pub struct AdmittedWorkspace {
+    role: &'static str,
+    bytes: u128,
+}
+
+impl AdmittedWorkspace {
+    /// Check a concurrent allocation against this workspace's admitted capacity.
+    pub fn check(self, count: usize, bytes: u128) -> Result<()> {
+        if bytes > self.bytes {
+            return Err(reservation_error(count, self.role));
+        }
+        Ok(())
+    }
+
+    /// Reserve a buffer with its sibling buffers still live in the workspace.
+    pub fn reserve<T>(self, values: &mut Vec<T>, additional: usize, live_bytes: u128) -> Result<()> {
+        let count = values.len().saturating_add(additional);
+        let bytes = (count.max(values.capacity()) as u128).saturating_mul(size_of::<T>() as u128);
+        self.check(count, live_bytes.saturating_add(bytes))?;
+        values.try_reserve_exact(additional).map_err(|_| reservation_error(count, self.role))
+    }
+
+    /// Allocate a vector with a fallible exact reservation.
+    pub fn alloc_vec<T>(self, capacity: usize) -> Result<Vec<T>> {
+        let mut values = Vec::new();
+        self.reserve(&mut values, capacity, 0)?;
+        Ok(values)
+    }
+}
+
 #[cfg(debug_assertions)]
 #[derive(Debug)]
 pub(super) struct DebugSlotAudit {
@@ -124,6 +169,14 @@ pub struct AdmittedPlan {
 }
 
 impl AdmittedPlan {
+    /// Redeem a workspace for staged reuse within the admitted working set.
+    pub fn workspace(&mut self, slot: WorkspaceSlot) -> AdmittedWorkspace {
+        let ((persistent_slot, persistent), (transient_slot, transient)) = (slot.persistent, slot.transient);
+        self.charge_slot(persistent_slot, persistent);
+        self.charge_slot(transient_slot, transient);
+        AdmittedWorkspace { role: self.role, bytes: persistent.saturating_add(transient) }
+    }
+
     #[inline]
     pub(super) fn new(
         role: &'static str,

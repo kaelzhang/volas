@@ -7,7 +7,7 @@ use crate::operands::{Frame, Operands};
 use crate::spec::Resume;
 use crate::types::Ast;
 use volas_compute::raw::indicators as ind;
-use volas_core::{Column, DataFrame};
+use volas_core::{Column, DataFrame, Result};
 
 use super::{bound, recursive, resume_of, shape, window_start};
 
@@ -38,17 +38,17 @@ pub fn execute_resume(
     from_row: usize,
     end: usize,
     since: usize,
-) -> Option<(Column, Vec<f64>)> {
+) -> Result<Option<(Column, Vec<f64>)>> {
     resume_for(df.into(), node, prev_state, from_row..end, since, super::prefix::Use::Preserve)
 }
 
 pub(super) fn resume_for(
     df: Frame<'_>, node: &Ast, prev_state: &[f64], rows: std::ops::Range<usize>, since: usize,
     prefix: super::prefix::Use,
-) -> Option<(Column, Vec<f64>)> {
-    let resumed = resume_carried(df, node, prev_state, rows.clone(), since, prefix);
+) -> Result<Option<(Column, Vec<f64>)>> {
+    let resumed = resume_carried(df, node, prev_state, rows.clone(), since, prefix)?;
     if resumed.is_some() || df.origin() != since || !super::prefix::requires_prefix_checkpoint(node) {
-        return resumed;
+        return Ok(resumed);
     }
     restart_deferred(df, node, prev_state, rows)
 }
@@ -56,33 +56,35 @@ pub(super) fn resume_for(
 pub(super) fn resume_carried(
     df: Frame<'_>, node: &Ast, prev_state: &[f64], rows: std::ops::Range<usize>, since: usize,
     prefix: super::prefix::Use,
-) -> Option<(Column, Vec<f64>)> {
-    let count = rows.end.min(df.height()).saturating_sub(rows.start);
-    if !super::holds_operands(df.data(), node, rows.start, since)
-        || volas_core::admit_bytes(count, super::working_bytes(node, count), "directive working values").is_err()
-    {
-        return None;
+) -> Result<Option<(Column, Vec<f64>)>> {
+    if !super::holds_operands(df.data(), node, rows.start, since) {
+        return Ok(None);
     }
     if super::chain::chained(node) {
-        super::chain::resume(df.data(), node, prev_state, rows, since, prefix)
+        super::chain::resume(df, node, prev_state, rows, since, prefix)
     } else {
         let mut out = Vec::new();
-        resume_into(df, node, prev_state, rows, since, prefix, &mut out)
-            .map(|state| (Column::f64(out), state))
+        let state = resume_into(df, node, prev_state, rows, since, prefix, &mut out)?;
+        Ok(state.map(|state| (Column::f64(out), state)))
     }
 }
 
 #[cold]
 #[inline(never)]
-fn restart_deferred(df: Frame<'_>, node: &Ast, state: &[f64], rows: std::ops::Range<usize>) -> Option<(Column, Vec<f64>)> {
+fn restart_deferred(df: Frame<'_>, node: &Ast, state: &[f64], rows: std::ops::Range<usize>) -> Result<Option<(Column, Vec<f64>)>> {
     let end = rows.end.min(df.height());
-    if rows.start > end || !super::state::admits(node, state) { return None; }
-    if let Some(result) = super::prefix::admit(df, node, state, rows.start..end) {
-        return Some(result);
+    if rows.start > end || !super::state::admits(node, state) { return Ok(None); }
+    let storage = df.storage().is_none().then(|| {
+        super::plan::DirectiveExecPlan::resume_storage(df, node, end, state.len())
+    }).transpose()?;
+    let df = df.with_storage(df.storage().or(storage.as_ref()));
+    if let Some(result) = super::prefix::admit(df, node, state, rows.start..end)? {
+        return Ok(Some(result));
     }
-    let prefix = df.slice_data(0, end).ok()?;
-    let (values, state, _, _) = super::states::execute_marked(df.sliced(&prefix), node, &[]).ok()?;
-    Some((values.slice(rows.start, end).ok()?, state?))
+    let prefix = df.slice_data(0, end)?;
+    let (values, state, _, _) = continued!(super::propagate_memory(super::states::execute_marked(df.sliced(&prefix), node, &[]))?);
+    let state = continued!(state);
+    Ok(Some((values.slice(rows.start, end)?, state)))
 }
 
 /// Appends rows `[from_row, end)` to `out` and returns the carried state.
@@ -95,60 +97,70 @@ pub(crate) fn resume_into(
     since: usize,
     prefix: super::prefix::Use,
     out: &mut Vec<f64>,
-) -> Option<Vec<f64>> {
+) -> Result<Option<Vec<f64>>> {
     let (from_row, end) = (rows.start, rows.end);
-    if super::chain::chained(node) {
-        return None;
-    }
-    let crate::types::Continuation::Own(cmd) = node.continuation() else { return None; };
+    let crate::types::Continuation::Own(cmd) = node.continuation() else { return Ok(None); };
     let resume = resume_of(cmd);
     let end = end.min(df.height());
     if from_row > end {
-        return None;
+        return Ok(None);
     }
     let bc = bound(cmd);
     let start = window_start(node, cmd, from_row);
-    super::states::admit_rows(df, node, end - start, 0).ok()?;
+    let storage = df.storage().is_none().then(|| {
+        super::plan::DirectiveExecPlan::resume_storage(df, node, end - start, prev_state.len())
+    }).transpose()?;
+    let df = df.with_storage(df.storage().or(storage.as_ref()));
     let recursive = recursive(cmd);
     let raw_tail = recursive || from_row >= node.resume_rows();
-    super::state::resume(df, &bc, start, prev_state, from_row, end, out, raw_tail, |ops, kernel, from, out| {
+    let at = out.len();
+    let resumed = super::state::resume(df, &bc, start, prev_state, from_row, end, out, raw_tail, |ops, kernel, from, out| {
         if !recursive && resume == Resume::Step { step_rows(ops, &bc, kernel, from, out) }
         else { resume_rows(ops, &bc, kernel, from, out, since, prefix) }
-    })
+    });
+    if !matches!(resumed, Ok(Some(_))) {
+        out.truncate(at);
+    }
+    resumed
 }
 
 /// Appends a finite-window command's rows `[from, len)` of `ops` to `out`, one step at a time.
-fn step_rows(ops: &Operands, cmd: &BoundCommand, prev_state: &[f64], from: usize, out: &mut Vec<f64>) -> Option<Vec<f64>> {
+fn step_rows(ops: &Operands, cmd: &BoundCommand, prev_state: &[f64], from: usize, out: &mut Vec<f64>) -> Result<Option<Vec<f64>>> {
     let rows = from..ops.len();
     if cmd.name == "ma" && !rows.is_empty() {
-        let values = ops.f64(0, "close").ok()?;
+        let values = continued!(super::propagate_memory(ops.f64(0, "close"))?);
         let (period, matype) = (arg_usize(cmd.args, 0), arg_usize(cmd.args, 1));
         return step_window(rows, prev_state, out, |row, prev, next| {
             ind::ma_step(&values, period, matype, row, prev, next)
         });
     }
-    step_window(rows, prev_state, out, |row, prev, next| {
+    let state = step_window(rows, prev_state, out, |row, prev, next| {
         super::window::step(ops, cmd.name, cmd.sub, cmd.args, prev, row, next)
-    })
+    })?;
+    continued!(super::propagate_memory(ops.check_failed())?);
+    Ok(state)
 }
 
 fn step_window(
     rows: std::ops::Range<usize>, prev_state: &[f64], out: &mut Vec<f64>,
     mut step: impl FnMut(usize, &[f64], &mut [f64]) -> Option<f64>,
-) -> Option<Vec<f64>> {
-    let (mut prev, mut next) = (prev_state.to_vec(), prev_state.to_vec());
+) -> Result<Option<Vec<f64>>> {
+    let mut prev = volas_core::reserve_rows(prev_state.len(), "continuation state")?;
+    let mut next = volas_core::reserve_rows(prev_state.len(), "continuation state")?;
+    prev.extend_from_slice(prev_state);
+    next.extend_from_slice(prev_state);
     let at = out.len();
-    volas_core::admit_storage::<f64>(rows.len(), "directive output values").ok()?;
-    volas_core::reserve_row_storage(rows.len(), "directive output values", |n| out.try_reserve(n)).ok()?;
+    volas_core::admit_storage::<f64>(at.saturating_add(rows.len()), "directive output values")?;
+    volas_core::reserve_row_storage(rows.len(), "directive output values", |n| out.try_reserve_exact(n))?;
     for row in rows {
         let Some(value) = step(row, &prev, &mut next) else {
             out.truncate(at);
-            return None;
+            return Ok(None);
         };
         out.push(value);
         std::mem::swap(&mut prev, &mut next);
     }
-    Some(prev)
+    Ok(Some(prev))
 }
 
 /// Appends the bound command's rows `[from_row, ops.len())` to `out` and returns its state.
@@ -160,13 +172,13 @@ pub(super) fn resume_rows(
     out: &mut Vec<f64>,
     since: usize,
     prefix: super::prefix::Use,
-) -> Option<Vec<f64>> {
+) -> Result<Option<Vec<f64>>> {
     let (name, sub, args) = (cmd.name, cmd.sub, cmd.args);
     let close = || ops.f64(0, "close");
-    match (name, sub) {
+    Ok(match (name, sub) {
         ("mavp", _) => {
-            let mavp = super::mavp::Mavp::new(args);
-            let (real, periods) = (close().ok()?, ops.f64_required(1).ok()?);
+            let mavp = super::mavp::Mavp::new(args).with_storage(ops.frame().storage().copied());
+            let (real, periods) = (continued!(super::propagate_memory(close())?), continued!(super::propagate_memory(ops.f64_required(1))?));
             if !mavp.recursive() {
                 let first_real = ops.first_real_row(0, since);
                 return mavp.resume(&real, &periods, (ops.origin(), first_real), prev_state, from_row, out);
@@ -174,30 +186,30 @@ pub(super) fn resume_rows(
             if prefix == super::prefix::Use::Preserve {
                 return mavp.resume_preserved(&real, &periods, prev_state, from_row, out);
             }
-            mavp.resume_values(&real, &periods, prev_state, from_row, out)
+            return mavp.resume_values(&real, &periods, prev_state, from_row, out);
         }
-        ("crsi", _) => ind::crsi_resume(&close().ok()?, arg_usize(args, 0), arg_usize(args, 1), arg_usize(args, 2), from_row, prev_state, out),
+        ("crsi", _) => ind::crsi_resume(&continued!(super::propagate_memory(close())?), arg_usize(args, 0), arg_usize(args, 1), arg_usize(args, 2), from_row, prev_state, out),
         ("stoch_momentum", sub) => ind::stoch_momentum_resume(
-            &ops.f64(0, "high").ok()?, &ops.f64(1, "low").ok()?, &ops.f64(2, "close").ok()?,
+            &continued!(super::propagate_memory(ops.f64(0, "high"))?), &continued!(super::propagate_memory(ops.f64(1, "low"))?), &continued!(super::propagate_memory(ops.f64(2, "close"))?),
             arg_usize(args, 0), arg_usize(args, 1), sub.map(|_| arg_usize(args, 2)), from_row, prev_state, out),
 
         ("obv", _) => {
-            let real = ops.f64(0, "close").ok()?;
-            let volume = ops.f64(1, "volume").ok()?;
-            ind::obv_resume(&real, &volume, from_row, shape(prev_state)?, out)
+            let real = continued!(super::propagate_memory(ops.f64(0, "close"))?);
+            let volume = continued!(super::propagate_memory(ops.f64(1, "volume"))?);
+            ind::obv_resume(&real, &volume, from_row, continued!(shape(prev_state)), out)
         }
         ("ad", _) => {
-            let high = ops.f64(0, "high").ok()?;
-            let low = ops.f64(1, "low").ok()?;
-            let close = ops.f64(2, "close").ok()?;
-            let volume = ops.f64(3, "volume").ok()?;
-            ind::ad_resume(&high, &low, &close, &volume, from_row, shape(prev_state)?, out)
+            let high = continued!(super::propagate_memory(ops.f64(0, "high"))?);
+            let low = continued!(super::propagate_memory(ops.f64(1, "low"))?);
+            let close = continued!(super::propagate_memory(ops.f64(2, "close"))?);
+            let volume = continued!(super::propagate_memory(ops.f64(3, "volume"))?);
+            ind::ad_resume(&high, &low, &close, &volume, from_row, continued!(shape(prev_state)), out)
         }
         ("adosc", _) => {
-            let high = ops.f64(0, "high").ok()?;
-            let low = ops.f64(1, "low").ok()?;
-            let close = ops.f64(2, "close").ok()?;
-            let volume = ops.f64(3, "volume").ok()?;
+            let high = continued!(super::propagate_memory(ops.f64(0, "high"))?);
+            let low = continued!(super::propagate_memory(ops.f64(1, "low"))?);
+            let close = continued!(super::propagate_memory(ops.f64(2, "close"))?);
+            let volume = continued!(super::propagate_memory(ops.f64(3, "volume"))?);
             let fast = arg_usize(args, 0);
             let slow = arg_usize(args, 1);
             ind::adosc_resume(
@@ -207,66 +219,66 @@ pub(super) fn resume_rows(
 
         // Group A cumulative / EMA-recursion family (volas-exclusive).
         ("pvt", _) => {
-            let close = ops.f64(0, "close").ok()?;
-            let volume = ops.f64(1, "volume").ok()?;
-            ind::pvt_resume(&close, &volume, from_row, shape(prev_state)?, out)
+            let close = continued!(super::propagate_memory(ops.f64(0, "close"))?);
+            let volume = continued!(super::propagate_memory(ops.f64(1, "volume"))?);
+            ind::pvt_resume(&close, &volume, from_row, continued!(shape(prev_state)), out)
         }
         ("nvi", _) => {
-            let close = ops.f64(0, "close").ok()?;
-            let volume = ops.f64(1, "volume").ok()?;
-            ind::nvi_resume(&close, &volume, from_row, shape(prev_state)?, out)
+            let close = continued!(super::propagate_memory(ops.f64(0, "close"))?);
+            let volume = continued!(super::propagate_memory(ops.f64(1, "volume"))?);
+            ind::nvi_resume(&close, &volume, from_row, continued!(shape(prev_state)), out)
         }
         ("pvi", _) => {
-            let close = ops.f64(0, "close").ok()?;
-            let volume = ops.f64(1, "volume").ok()?;
-            ind::pvi_resume(&close, &volume, from_row, shape(prev_state)?, out)
+            let close = continued!(super::propagate_memory(ops.f64(0, "close"))?);
+            let volume = continued!(super::propagate_memory(ops.f64(1, "volume"))?);
+            ind::pvi_resume(&close, &volume, from_row, continued!(shape(prev_state)), out)
         }
         ("efi", _) => {
-            let close = ops.f64(0, "close").ok()?;
-            let volume = ops.f64(1, "volume").ok()?;
-            ind::efi_resume(&close, &volume, arg_usize(args, 0), from_row, shape(prev_state)?, out)
+            let close = continued!(super::propagate_memory(ops.f64(0, "close"))?);
+            let volume = continued!(super::propagate_memory(ops.f64(1, "volume"))?);
+            ind::efi_resume(&close, &volume, arg_usize(args, 0), from_row, continued!(shape(prev_state)), out)
         }
         ("tsi", _) => {
             ind::tsi_resume_with(
-                &close().ok()?,
+                &continued!(super::propagate_memory(close())?),
                 arg_usize(args, 0),
                 arg_usize(args, 1),
                 from_row,
-                shape(prev_state)?,
+                continued!(shape(prev_state)),
                 ops.all_bounded(),
                 out,
             )
         }
         ("mass_index", _) => {
-            let high = ops.f64(0, "high").ok()?;
-            let low = ops.f64(1, "low").ok()?;
+            let high = continued!(super::propagate_memory(ops.f64(0, "high"))?);
+            let low = continued!(super::propagate_memory(ops.f64(1, "low"))?);
             let st =
-                ind::mass_index_resume(&high, &low, arg_usize(args, 0), from_row, prev_state, out)?;
+                continued!(ind::mass_index_resume(&high, &low, arg_usize(args, 0), from_row, prev_state, out));
             Some(st)
         }
 
         // Width continues both stages before rounding them to price units.
         ("kcw", _) => {
-            let high = ops.f64(0, "high").ok()?;
-            let low = ops.f64(1, "low").ok()?;
-            let close = ops.f64(2, "close").ok()?;
+            let high = continued!(super::propagate_memory(ops.f64(0, "high"))?);
+            let low = continued!(super::propagate_memory(ops.f64(1, "low"))?);
+            let close = continued!(super::propagate_memory(ops.f64(2, "close"))?);
             ind::kcw_resume(&close, &high, &low, arg_usize(args, 0), arg_usize(args, 1),
                             arg_f64(args, 2), from_row, prev_state, out)
         }
         // Keltner Channels (Group B): middle resumes the EMA; bands resume the EMA + ATR pair.
         ("keltner", None) => {
             ind::ema_resume(
-                &ops.f64(0, "close").ok()?,
+                &continued!(super::propagate_memory(ops.f64(0, "close"))?),
                 arg_usize(args, 0),
                 from_row,
-                shape(prev_state)?,
+                continued!(shape(prev_state)),
                 out,
             )
         }
         ("keltner", Some(sub)) => {
-            let high = ops.f64(0, "high").ok()?;
-            let low = ops.f64(1, "low").ok()?;
-            let close = ops.f64(2, "close").ok()?;
+            let high = continued!(super::propagate_memory(ops.f64(0, "high"))?);
+            let low = continued!(super::propagate_memory(ops.f64(1, "low"))?);
+            let close = continued!(super::propagate_memory(ops.f64(2, "close"))?);
             ind::keltner_band_resume(
                 &close,
                 &high,
@@ -283,16 +295,16 @@ pub(super) fn resume_rows(
 
         // Group B cumulative family (volas-exclusive): resume the running line.
         ("wad", _) => {
-            let high = ops.f64(0, "high").ok()?;
-            let low = ops.f64(1, "low").ok()?;
-            let close = ops.f64(2, "close").ok()?;
-            ind::wad_resume(&high, &low, &close, from_row, shape(prev_state)?, out)
+            let high = continued!(super::propagate_memory(ops.f64(0, "high"))?);
+            let low = continued!(super::propagate_memory(ops.f64(1, "low"))?);
+            let close = continued!(super::propagate_memory(ops.f64(2, "close"))?);
+            ind::wad_resume(&high, &low, &close, from_row, continued!(shape(prev_state)), out)
         }
         ("asi", _) => {
-            let open = ops.f64(0, "open").ok()?;
-            let high = ops.f64(1, "high").ok()?;
-            let low = ops.f64(2, "low").ok()?;
-            let close = ops.f64(3, "close").ok()?;
+            let open = continued!(super::propagate_memory(ops.f64(0, "open"))?);
+            let high = continued!(super::propagate_memory(ops.f64(1, "high"))?);
+            let low = continued!(super::propagate_memory(ops.f64(2, "low"))?);
+            let close = continued!(super::propagate_memory(ops.f64(3, "close"))?);
             ind::asi_resume(
                 &open,
                 &high,
@@ -300,14 +312,14 @@ pub(super) fn resume_rows(
                 &close,
                 arg_f64(args, 0),
                 from_row,
-                shape(prev_state)?,
+                continued!(shape(prev_state)),
                 out,
             )
         }
         ("supertrend", sub) => {
-            let high = ops.f64(0, "high").ok()?;
-            let low = ops.f64(1, "low").ok()?;
-            let close = ops.f64(2, "close").ok()?;
+            let high = continued!(super::propagate_memory(ops.f64(0, "high"))?);
+            let low = continued!(super::propagate_memory(ops.f64(1, "low"))?);
+            let close = continued!(super::propagate_memory(ops.f64(2, "close"))?);
             ind::supertrend_resume(
                 &high,
                 &low,
@@ -324,8 +336,8 @@ pub(super) fn resume_rows(
         // SAR family — resume the state machine from the carried tuple. A resume at
         // `from_row < 2` (the SAR bootstrap needs bars 0 and 1) returns `None` and falls back.
         ("sar", _) => {
-            let high = ops.f64(0, "high").ok()?;
-            let low = ops.f64(1, "low").ok()?;
+            let high = continued!(super::propagate_memory(ops.f64(0, "high"))?);
+            let low = continued!(super::propagate_memory(ops.f64(1, "low"))?);
             ind::sar_resume_with(
                 &high,
                 &low,
@@ -338,8 +350,8 @@ pub(super) fn resume_rows(
             )
         }
         ("sarext", _) => {
-            let high = ops.f64(0, "high").ok()?;
-            let low = ops.f64(1, "low").ok()?;
+            let high = continued!(super::propagate_memory(ops.f64(0, "high"))?);
+            let low = continued!(super::propagate_memory(ops.f64(1, "low"))?);
             // `start_value` (arg 0) only steers the bar-1 bootstrap, never re-run on resume.
             ind::sarext_resume_with(
                 &high,
@@ -362,63 +374,63 @@ pub(super) fn resume_rows(
         // the SMA seed), bit-identical to the full kernel's steady-state recurrence.
         ("ema", _) => {
             ind::ema_resume(
-                &close().ok()?,
+                &continued!(super::propagate_memory(close())?),
                 arg_usize(args, 0),
                 from_row,
-                shape(prev_state)?,
+                continued!(shape(prev_state)),
                 out,
             )
         }
         ("smma", _) => {
             ind::smma_resume(
-                &close().ok()?,
+                &continued!(super::propagate_memory(close())?),
                 arg_usize(args, 0),
                 from_row,
-                shape(prev_state)?,
+                continued!(shape(prev_state)),
                 out,
             )
         }
         ("dema", _) => {
             ind::dema_resume(
-                &close().ok()?,
+                &continued!(super::propagate_memory(close())?),
                 arg_usize(args, 0),
                 from_row,
-                shape(prev_state)?,
+                continued!(shape(prev_state)),
                 out,
             )
         }
         ("tema", _) => {
             ind::tema_resume(
-                &close().ok()?,
+                &continued!(super::propagate_memory(close())?),
                 arg_usize(args, 0),
                 from_row,
-                shape(prev_state)?,
+                continued!(shape(prev_state)),
                 out,
             )
         }
         ("t3", _) => {
             ind::t3_resume(
-                &close().ok()?,
+                &continued!(super::propagate_memory(close())?),
                 arg_usize(args, 0),
                 arg_f64(args, 1),
                 from_row,
-                shape(prev_state)?,
+                continued!(shape(prev_state)),
                 out,
             )
         }
         ("trix", _) => {
             ind::trix_resume(
-                &close().ok()?,
+                &continued!(super::propagate_memory(close())?),
                 arg_usize(args, 0),
                 from_row,
-                shape(prev_state)?,
+                continued!(shape(prev_state)),
                 out,
             )
         }
         // KAMA's sliding-sum resume can decline (short retained head) → None falls back.
         ("kama", _) => {
             ind::kama_resume(
-                &close().ok()?,
+                &continued!(super::propagate_memory(close())?),
                 arg_usize(args, 0),
                 from_row,
                 prev_state,
@@ -428,38 +440,38 @@ pub(super) fn resume_rows(
 
         ("macd", None) => {
             ind::macd_resume(
-                &close().ok()?,
+                &continued!(super::propagate_memory(close())?),
                 arg_usize(args, 0),
                 arg_usize(args, 1),
                 from_row,
-                shape(prev_state)?,
+                continued!(shape(prev_state)),
                 out,
             )
         }
         ("macd", Some(line @ ("signal" | "histogram"))) => {
             ind::macd_signal_resume(
-                &close().ok()?,
+                &continued!(super::propagate_memory(close())?),
                 arg_usize(args, 0),
                 arg_usize(args, 1),
                 arg_usize(args, 2),
                 line == "histogram",
                 from_row,
-                shape(prev_state)?,
+                continued!(shape(prev_state)),
                 out,
             )
         }
         ("macdfix", None) => {
-            ind::macd_resume(&close().ok()?, 12, 26, from_row, shape(prev_state)?, out)
+            ind::macd_resume(&continued!(super::propagate_memory(close())?), 12, 26, from_row, continued!(shape(prev_state)), out)
         }
         ("macdfix", Some(line @ ("signal" | "histogram"))) => {
             ind::macd_signal_resume(
-                &close().ok()?,
+                &continued!(super::propagate_memory(close())?),
                 12,
                 26,
                 arg_usize(args, 0),
                 line == "histogram",
                 from_row,
-                shape(prev_state)?,
+                continued!(shape(prev_state)),
                 out,
             )
         }
@@ -470,7 +482,7 @@ pub(super) fn resume_rows(
         // high/low(/close); RSI/CMO/ATR/NATR their named series.
         ("rsi", _) => {
             ind::rsi_resume(
-                &close().ok()?,
+                &continued!(super::propagate_memory(close())?),
                 arg_usize(args, 0),
                 from_row,
                 prev_state,
@@ -479,7 +491,7 @@ pub(super) fn resume_rows(
         }
         ("cmo", _) => {
             ind::cmo_resume(
-                &close().ok()?,
+                &continued!(super::propagate_memory(close())?),
                 arg_usize(args, 0),
                 from_row,
                 prev_state,
@@ -487,9 +499,9 @@ pub(super) fn resume_rows(
             )
         }
         ("atr", _) => {
-            let high = ops.f64(0, "high").ok()?;
-            let low = ops.f64(1, "low").ok()?;
-            let close = ops.f64(2, "close").ok()?;
+            let high = continued!(super::propagate_memory(ops.f64(0, "high"))?);
+            let low = continued!(super::propagate_memory(ops.f64(1, "low"))?);
+            let close = continued!(super::propagate_memory(ops.f64(2, "close"))?);
             ind::atr_resume(
                 &high,
                 &low,
@@ -501,9 +513,9 @@ pub(super) fn resume_rows(
             )
         }
         ("natr", _) => {
-            let high = ops.f64(0, "high").ok()?;
-            let low = ops.f64(1, "low").ok()?;
-            let close = ops.f64(2, "close").ok()?;
+            let high = continued!(super::propagate_memory(ops.f64(0, "high"))?);
+            let low = continued!(super::propagate_memory(ops.f64(1, "low"))?);
+            let close = continued!(super::propagate_memory(ops.f64(2, "close"))?);
             ind::natr_resume(
                 &high,
                 &low,
@@ -515,8 +527,8 @@ pub(super) fn resume_rows(
             )
         }
         ("plus_dm", _) => {
-            let high = ops.f64(0, "high").ok()?;
-            let low = ops.f64(1, "low").ok()?;
+            let high = continued!(super::propagate_memory(ops.f64(0, "high"))?);
+            let low = continued!(super::propagate_memory(ops.f64(1, "low"))?);
             ind::plus_dm_resume(
                 &high,
                 &low,
@@ -527,8 +539,8 @@ pub(super) fn resume_rows(
             )
         }
         ("minus_dm", _) => {
-            let high = ops.f64(0, "high").ok()?;
-            let low = ops.f64(1, "low").ok()?;
+            let high = continued!(super::propagate_memory(ops.f64(0, "high"))?);
+            let low = continued!(super::propagate_memory(ops.f64(1, "low"))?);
             ind::minus_dm_resume(
                 &high,
                 &low,
@@ -539,9 +551,9 @@ pub(super) fn resume_rows(
             )
         }
         ("plus_di", _) => {
-            let high = ops.f64(0, "high").ok()?;
-            let low = ops.f64(1, "low").ok()?;
-            let close = ops.f64(2, "close").ok()?;
+            let high = continued!(super::propagate_memory(ops.f64(0, "high"))?);
+            let low = continued!(super::propagate_memory(ops.f64(1, "low"))?);
+            let close = continued!(super::propagate_memory(ops.f64(2, "close"))?);
             ind::plus_di_resume(
                 &high,
                 &low,
@@ -553,9 +565,9 @@ pub(super) fn resume_rows(
             )
         }
         ("minus_di", _) => {
-            let high = ops.f64(0, "high").ok()?;
-            let low = ops.f64(1, "low").ok()?;
-            let close = ops.f64(2, "close").ok()?;
+            let high = continued!(super::propagate_memory(ops.f64(0, "high"))?);
+            let low = continued!(super::propagate_memory(ops.f64(1, "low"))?);
+            let close = continued!(super::propagate_memory(ops.f64(2, "close"))?);
             ind::minus_di_resume(
                 &high,
                 &low,
@@ -567,9 +579,9 @@ pub(super) fn resume_rows(
             )
         }
         ("dx", _) => {
-            let high = ops.f64(0, "high").ok()?;
-            let low = ops.f64(1, "low").ok()?;
-            let close = ops.f64(2, "close").ok()?;
+            let high = continued!(super::propagate_memory(ops.f64(0, "high"))?);
+            let low = continued!(super::propagate_memory(ops.f64(1, "low"))?);
+            let close = continued!(super::propagate_memory(ops.f64(2, "close"))?);
             ind::dx_resume(
                 &high,
                 &low,
@@ -581,9 +593,9 @@ pub(super) fn resume_rows(
             )
         }
         ("adx", _) => {
-            let high = ops.f64(0, "high").ok()?;
-            let low = ops.f64(1, "low").ok()?;
-            let close = ops.f64(2, "close").ok()?;
+            let high = continued!(super::propagate_memory(ops.f64(0, "high"))?);
+            let low = continued!(super::propagate_memory(ops.f64(1, "low"))?);
+            let close = continued!(super::propagate_memory(ops.f64(2, "close"))?);
             ind::adx_resume(
                 &high,
                 &low,
@@ -595,9 +607,9 @@ pub(super) fn resume_rows(
             )
         }
         ("adxr", _) => {
-            let high = ops.f64(0, "high").ok()?;
-            let low = ops.f64(1, "low").ok()?;
-            let close = ops.f64(2, "close").ok()?;
+            let high = continued!(super::propagate_memory(ops.f64(0, "high"))?);
+            let low = continued!(super::propagate_memory(ops.f64(1, "low"))?);
+            let close = continued!(super::propagate_memory(ops.f64(2, "close"))?);
             ind::adxr_resume(
                 &high,
                 &low,
@@ -614,11 +626,11 @@ pub(super) fn resume_rows(
         // (or, for the price-windowed trendline/trendmode, before a full dominant-cycle
         // window is visible) returns `None` and falls back to the full recompute.
         ("ht_dcperiod", _) => {
-            ind::ht_dcperiod_resume(&close().ok()?, from_row, prev_state, out)
+            ind::ht_dcperiod_resume(&continued!(super::propagate_memory(close())?), from_row, prev_state, out)
         }
         ("ht_phasor", sub) => {
             ind::ht_phasor_resume(
-                &close().ok()?,
+                &continued!(super::propagate_memory(close())?),
                 sub == Some("quadrature"),
                 from_row,
                 prev_state,
@@ -626,11 +638,11 @@ pub(super) fn resume_rows(
             )
         }
         ("ht_dcphase", _) => {
-            ind::ht_dcphase_resume(&close().ok()?, from_row, prev_state, out)
+            ind::ht_dcphase_resume(&continued!(super::propagate_memory(close())?), from_row, prev_state, out)
         }
         ("ht_sine", sub) => {
             ind::ht_sine_resume(
-                &close().ok()?,
+                &continued!(super::propagate_memory(close())?),
                 sub == Some("leadsine"),
                 from_row,
                 prev_state,
@@ -638,14 +650,14 @@ pub(super) fn resume_rows(
             )
         }
         ("ht_trendline", _) => {
-            ind::ht_trendline_resume(&close().ok()?, from_row, prev_state, out)
+            ind::ht_trendline_resume(&continued!(super::propagate_memory(close())?), from_row, prev_state, out)
         }
         ("ht_trendmode", _) => {
-            ind::ht_trendmode_resume(&close().ok()?, from_row, prev_state, out)
+            ind::ht_trendmode_resume(&continued!(super::propagate_memory(close())?), from_row, prev_state, out)
         }
         ("mama", sub) => {
             ind::mama_resume(
-                &close().ok()?,
+                &continued!(super::propagate_memory(close())?),
                 arg_f64(args, 0),
                 arg_f64(args, 1),
                 sub == Some("fama"),
@@ -659,7 +671,7 @@ pub(super) fn resume_rows(
         ("stochrsi", Some(line @ ("k" | "d"))) => {
             let is_d = line == "d";
             ind::stochrsi_resume(
-                &close().ok()?,
+                &continued!(super::propagate_memory(close())?),
                 arg_usize(args, 0),
                 arg_usize(args, 1),
                 is_d,
@@ -674,9 +686,9 @@ pub(super) fn resume_rows(
         // KDJ — resume the recursive %K (+ %D for `.d`/`.j`) from the carried state; RSV is
         // finite-memory, recomputed over the windowed high/low/close tail.
         ("kdj", Some(line @ ("k" | "d" | "j"))) => {
-            let high = ops.f64(0, "high").ok()?;
-            let low = ops.f64(1, "low").ok()?;
-            let close = ops.f64(2, "close").ok()?;
+            let high = continued!(super::propagate_memory(ops.f64(0, "high"))?);
+            let low = continued!(super::propagate_memory(ops.f64(1, "low"))?);
+            let close = continued!(super::propagate_memory(ops.f64(2, "close"))?);
             let period_rsv = arg_usize(args, 0);
             let period_k = arg_usize(args, 1);
             let kline = match line {
@@ -695,8 +707,8 @@ pub(super) fn resume_rows(
             )
         }
 
-        _ => step_rows(ops, cmd, prev_state, from_row, out),
-    }
+        _ => return step_rows(ops, cmd, prev_state, from_row, out),
+    })
 }
 
 #[cfg(test)]
@@ -717,13 +729,13 @@ mod tests {
                 open[i] = f64::NAN;
             }
             let df = frame(open);
-            let state = super::super::initial_state(&df, &node, 20).unwrap();
+            let state = super::super::initial_state(&df, &node, 20).unwrap().unwrap();
             let mut out = vec![-0.0, f64::from_bits(0x7ff8_0000_0000_1234)];
             let prefix: Vec<u64> = out.iter().map(|v| v.to_bits()).collect();
             use super::super::prefix::Use::Preserve;
-            let next = resume_into((&df).into(), &node, &state, 20..49, df.origin(), Preserve, &mut out).unwrap();
-            let last = resume_into((&df).into(), &node, &next, 49..50, df.origin(), Preserve, &mut out).unwrap();
-            let end = resume_into((&df).into(), &node, &last, 50..50, df.origin(), Preserve, &mut out).unwrap();
+            let next = resume_into((&df).into(), &node, &state, 20..49, df.origin(), Preserve, &mut out).unwrap().unwrap();
+            let last = resume_into((&df).into(), &node, &next, 49..50, df.origin(), Preserve, &mut out).unwrap().unwrap();
+            let end = resume_into((&df).into(), &node, &last, 50..50, df.origin(), Preserve, &mut out).unwrap().unwrap();
             assert_eq!(out[..2].iter().map(|v| v.to_bits()).collect::<Vec<_>>(), prefix);
             let full = crate::exec::execute(&df, &node).unwrap().to_f64_vec().unwrap();
             assert_eq!(out.len(), 32);
@@ -736,23 +748,23 @@ mod tests {
     fn a_declined_sink_keeps_its_prefix_after_an_in_place_attempt() {
         let node = crate::parse("rsi:3@open").unwrap();
         let mut open: Vec<f64> = (0..40).map(|i| 40.0 + (i as f64 * 0.3).cos()).collect();
-        let mut state = super::super::initial_state(&frame(open.clone()), &node, 20).unwrap();
+        let mut state = super::super::initial_state(&frame(open.clone()), &node, 20).unwrap().unwrap();
         state.push(0.0); // an invalid serialized state declines without touching the sink
         open[20..30].fill(f64::NAN);
         let df = frame(open).slice_data(18, 40).unwrap();
         let mut out = vec![-0.0];
         use super::super::prefix::Use::Preserve;
-        assert!(resume_into((&df).into(), &node, &state, 12..df.height(), df.origin(), Preserve, &mut out).is_none());
+        assert!(resume_into((&df).into(), &node, &state, 12..df.height(), df.origin(), Preserve, &mut out).unwrap().is_none());
         assert_eq!(out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), vec![(-0.0f64).to_bits()]);
         let chained = crate::parse("rsi:3@open > 50").unwrap();
-        assert!(resume_into((&df).into(), &chained, &state, 12..df.height(), df.origin(), Preserve, &mut out).is_none());
+        assert!(resume_into((&df).into(), &chained, &state, 12..df.height(), df.origin(), Preserve, &mut out).unwrap().is_none());
         assert_eq!(out.len(), 1);
     }
 
     #[test]
     fn step_window_refuses_over_host_row_ranges_without_modifying_sink() {
         let mut out = vec![1.0];
-        assert!(step_window(0..(1usize << 53), &[1.0], &mut out, |_, _, _| Some(0.0)).is_none());
+        assert!(step_window(0..(1usize << 53), &[1.0], &mut out, |_, _, _| Some(0.0)).is_err());
         assert_eq!(out, vec![1.0]);
     }
 }

@@ -165,7 +165,7 @@ impl<'py> RawPlan<'py> {
         if pairs.is_empty() {
             budget.charge(
                 raw_rows,
-                volas_directive::exec::working_bytes(node, raw_rows),
+                volas_directive::exec::DirectiveExecPlan::raw_replay_working_plan(node, raw_rows).peak_bytes(),
                 "checkpoint raw rows",
             )?;
             return Ok(RawPlan(Vec::new()));
@@ -186,7 +186,7 @@ impl<'py> RawPlan<'py> {
         }
         budget.check_additional(
             raw_rows,
-            volas_directive::exec::working_bytes(node, raw_rows),
+            volas_directive::exec::DirectiveExecPlan::raw_replay_working_plan(node, raw_rows).peak_bytes(),
             "checkpoint raw rows",
         )?;
         Ok(RawPlan(planned))

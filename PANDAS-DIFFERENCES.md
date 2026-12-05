@@ -785,6 +785,8 @@ df['change']          # (close - prev_close) / prev_close, first row NaN
 df.exec('change')     # same values as a raw ndarray
 ```
 
+Both directive entry points raise `MemoryError` if their required buffers cannot be reserved.
+
 Mapping notes: `change` operates on the `close` column with a 1-bar period
 (`pct_change()`'s default `periods=1`). Both leave the warm-up row missing.
 `change` subtracts the two values before dividing to retain small changes.

@@ -107,7 +107,7 @@ pub(crate) fn sma_seeded_pass<S: crate::pass::StateSink>(data: &[f64], period: u
     if period <= 1 && matches!(step, Seeded::Ema(_)) {
         return ema_short_pass(data, period, states);
     }
-    let mut out = vec![f64::NAN; data.len()];
+    let Some(mut out) = states.output(data.len(), f64::NAN) else { return Vec::new(); };
     sma_seeded_with::<false, S>(data, period, step, states, &mut out);
     if out.last().is_some_and(|v| !v.is_finite()) {
         sma_seeded_tested(data, period, step, states, &mut out);

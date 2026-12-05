@@ -5,6 +5,38 @@
 use std::fmt;
 use std::ops::{Deref, Range};
 use std::sync::Arc;
+use crate::materialization::AdmittedWorkspace;
+
+/// A whole carried state, shared on frame slices and reusable as step scratch.
+#[derive(Clone, Debug)]
+pub struct StateBuffer(Arc<Vec<f64>>);
+
+impl StateBuffer {
+    pub(super) fn make_mut(&mut self) -> &mut [f64] {
+        Arc::make_mut(&mut self.0).as_mut_slice()
+    }
+}
+
+impl From<Vec<f64>> for StateBuffer {
+    fn from(words: Vec<f64>) -> Self {
+        Self(Arc::new(words))
+    }
+}
+
+impl Deref for StateBuffer {
+    type Target = [f64];
+
+    fn deref(&self) -> &[f64] {
+        self.0.as_slice()
+    }
+}
+
+#[cfg(test)]
+impl From<Arc<Vec<f64>>> for StateBuffer {
+    fn from(words: Arc<Vec<f64>>) -> Self {
+        Self(words)
+    }
+}
 
 #[derive(Clone)]
 pub struct StateWords {
@@ -25,6 +57,7 @@ impl StateWords {
         }
         Some(Self { words, range })
     }
+
 }
 
 impl From<Arc<Vec<f64>>> for StateWords {
@@ -90,20 +123,41 @@ mod tests {
 /// A publication pass's opaque word arena. Completed chunks are immutable after
 /// `finish`; no state crosses a chunk boundary. A single wide state is its own chunk.
 #[doc(hidden)]
-#[derive(Default)]
 pub struct StateWordArena {
     chunks: Vec<Vec<f64>>,
     ranges: Vec<(usize, Range<usize>)>,
     allocated_words: usize,
+    max_states: usize,
+    max_words: usize,
+    workspace: Option<AdmittedWorkspace>,
+}
+
+impl Default for StateWordArena {
+    fn default() -> Self {
+        Self { chunks: Vec::new(), ranges: Vec::new(), allocated_words: 0, max_states: usize::MAX, max_words: usize::MAX, workspace: None }
+    }
 }
 
 impl StateWordArena {
     pub(super) const WORDS: usize = 4096;
 
-    /// Pre-admit and reserve range metadata for `states` publications.
-    pub fn try_with_capacity(states: usize) -> crate::Result<Self> {
-        let ranges = crate::reserve_rows(states, "checkpoint snapshots")?;
-        Ok(Self { chunks: Vec::new(), ranges, allocated_words: 0 })
+    /// Reserve the range table and limit the total live word capacity.
+    pub fn try_with_budget(states: usize, words: usize) -> crate::Result<Self> {
+        Self::try_with_workspace(states, words, None)
+    }
+
+    /// Publish bounded chunks using the same workspace as the producing kernel.
+    pub fn try_with_workspace(states: usize, words: usize, workspace: Option<AdmittedWorkspace>) -> crate::Result<Self> {
+        let mut arena = Self { max_states: states, max_words: words, workspace, ..Self::default() };
+        arena.ranges = arena.alloc(states)?;
+        Ok(arena)
+    }
+
+    fn alloc<T>(&self, count: usize) -> crate::Result<Vec<T>> {
+        match self.workspace {
+            Some(workspace) => workspace.alloc_vec(count),
+            None => crate::reserve_rows(count, "checkpoint snapshots"),
+        }
     }
 
     /// Total `f64` words currently held across all open and completed chunks.
@@ -119,26 +173,47 @@ impl StateWordArena {
                 (self.ranges.capacity() as u128)
                     .saturating_mul(std::mem::size_of::<(usize, Range<usize>)>() as u128),
             );
-        crate::admit_bytes(total, bytes, "checkpoint snapshots")
+        match self.workspace {
+            Some(workspace) => workspace.check(total, bytes)?,
+            None => crate::admit_bytes(total, bytes, "checkpoint snapshots")?,
+        }
+        if total > self.max_words {
+            return Err(crate::VolasError::Memory(format!("cannot reserve {total} checkpoint words in a plan for {}", self.max_words)));
+        }
+        Ok(())
     }
 
     /// Append one state into the open tail. `width` is admitted and reserved
     /// fallibly before writing; warm encodings may still grow fallibly.
     /// Returning `Ok(false)` or `Err(_)` publishes nothing and rolls back excess capacity.
-    pub fn write(
+    pub fn try_write(
         &mut self,
         width: usize,
         write: impl FnOnce(&mut Vec<f64>) -> crate::Result<bool>,
     ) -> crate::Result<bool> {
+        if self.ranges.len() == self.max_states {
+            return Err(crate::VolasError::Memory("checkpoint rows exceed the directive plan".into()));
+        }
         crate::reserve_row_storage(self.ranges.len().saturating_add(1), "checkpoint snapshots", |_| self.ranges.try_reserve(1))?;
         if self.chunks.last().is_none_or(|tail| !tail.is_empty() && tail.len().saturating_add(width) > Self::WORDS) {
             // Reserve whole frames, not padding that no complete state can use.
             // A wide state owns one chunk; ordinary chunks stay within WORDS.
             let slot_width = width.max(1);
-            let capacity = slot_width.saturating_mul((Self::WORDS / slot_width).max(1));
+            // Release padding in the preceding chunk when it would consume
+            // words needed by a subsequent state.
+            if self.max_words.saturating_sub(self.allocated_words) < slot_width {
+                if let Some(tail) = self.chunks.last_mut() {
+                    let old_cap = tail.capacity();
+                    tail.shrink_to_fit();
+                    self.allocated_words = self.allocated_words.saturating_sub(old_cap).saturating_add(tail.capacity());
+                }
+            }
+            let available = self.max_words.saturating_sub(self.allocated_words);
+            let capacity = slot_width.saturating_mul((Self::WORDS / slot_width).max(1))
+                .min(available).max(slot_width);
             self.admit_words(capacity)?;
             crate::reserve_row_storage(self.chunks.len().saturating_add(1), "checkpoint snapshots", |_| self.chunks.try_reserve(1))?;
-            let chunk = crate::reserve_rows::<f64>(capacity, "checkpoint snapshots")?;
+            let chunk = self.alloc::<f64>(capacity)?;
             self.allocated_words = self.allocated_words.saturating_add(chunk.capacity());
             self.chunks.push(chunk);
         }
@@ -151,7 +226,7 @@ impl StateWordArena {
             self.admit_words(extra)?;
             let tail = &mut self.chunks[slot];
             crate::reserve_row_storage(start.saturating_add(width), "checkpoint snapshots", |_| {
-                tail.try_reserve(width)
+                tail.try_reserve_exact(width)
             })?;
             let new_cap = tail.capacity();
             self.allocated_words = self.allocated_words.saturating_sub(cap_before).saturating_add(new_cap);
@@ -178,9 +253,23 @@ impl StateWordArena {
                 return other;
             }
         }
+        if self.allocated_words > self.max_words {
+            tail.truncate(start);
+            let old_cap = tail.capacity();
+            tail.shrink_to(cap_before_write);
+            self.allocated_words = self.allocated_words.saturating_sub(old_cap).saturating_add(tail.capacity());
+            return Err(crate::VolasError::Memory("checkpoint snapshots exceed the directive plan".into()));
+        }
         let end = tail.len();
         if end > Self::WORDS || tail.capacity() > Self::WORDS {
-            self.finish_growth(slot, start)?;
+            if let Err(error) = self.finish_growth(slot, start) {
+                let tail = &mut self.chunks[slot];
+                let old_cap = tail.capacity();
+                tail.truncate(start);
+                tail.shrink_to(cap_before_write);
+                self.allocated_words = self.allocated_words.saturating_sub(old_cap).saturating_add(tail.capacity());
+                return Err(error);
+            }
         } else {
             self.ranges.push((slot, start..end));
         }
@@ -197,7 +286,7 @@ impl StateWordArena {
             let written = end - start;
             self.admit_words(written)?;
             crate::reserve_row_storage(self.chunks.len().saturating_add(1), "checkpoint snapshots", |_| self.chunks.try_reserve(1))?;
-            let mut words = crate::reserve_rows::<f64>(written, "checkpoint snapshots")?;
+            let mut words = self.alloc::<f64>(written)?;
             let tail = &mut self.chunks[slot];
             let old_cap = tail.capacity();
             words.extend_from_slice(&tail[start..]);
@@ -233,9 +322,9 @@ impl StateWordArena {
 
     /// Seal the pass's chunks without copying any words.
     pub fn finish(self) -> crate::Result<Vec<StateWords>> {
-        let mut chunks = crate::reserve_rows::<Arc<Vec<f64>>>(self.chunks.len(), "checkpoint snapshots")?;
+        let mut chunks = self.alloc::<Arc<Vec<f64>>>(self.chunks.len())?;
+        let mut out = self.alloc::<StateWords>(self.ranges.len())?;
         chunks.extend(self.chunks.into_iter().map(Arc::new));
-        let mut out = crate::reserve_rows::<StateWords>(self.ranges.len(), "checkpoint snapshots")?;
         out.extend(self.ranges.into_iter().map(|(slot, range)| StateWords {
             words: Arc::clone(&chunks[slot]),
             range,
@@ -254,7 +343,7 @@ mod arena_tests {
         let bits = [(-0.0f64).to_bits(), 0x7ff8000000000123];
         let half = StateWordArena::WORDS / 2;
         for k in 0..5 {
-            assert!(arena.write(half, |words| {
+            assert!(arena.try_write(half, |words| {
                 words.extend((0..half).map(|i| f64::from_bits(bits[(i + k) % 2])));
                 Ok(true)
             }).unwrap());
@@ -278,9 +367,9 @@ mod arena_tests {
     fn wide_states_failed_publications_and_external_capacity_are_bounded() {
         assert!(StateWordArena::default().finish().unwrap().is_empty());
         let mut arena = StateWordArena::default();
-        assert!(!arena.write(1, |words| { words.push(99.0); Ok(false) }).unwrap());
-        assert!(arena.write(10_000, |words| { words.resize(words.len() + 10_000, 7.0); Ok(true) }).unwrap());
-        assert!(arena.write(1, |words| { words.push(-0.0); Ok(true) }).unwrap());
+        assert!(!arena.try_write(1, |words| { words.push(99.0); Ok(false) }).unwrap());
+        assert!(arena.try_write(10_000, |words| { words.resize(words.len() + 10_000, 7.0); Ok(true) }).unwrap());
+        assert!(arena.try_write(1, |words| { words.push(-0.0); Ok(true) }).unwrap());
         let states = arena.finish().unwrap();
         assert_eq!(states.len(), 2);
         assert_eq!(states[0].len(), 10_000);
@@ -300,25 +389,76 @@ mod arena_tests {
     fn arena_rejects_over_host_reservations_and_propagates_writer_errors() {
         let over_words = usize::try_from(crate::host_memory() / 8).unwrap() + 1;
         assert!(matches!(
-            StateWordArena::try_with_capacity(usize::MAX),
+            StateWordArena::try_with_budget(usize::MAX, 0),
             Err(crate::VolasError::Memory(_))
         ));
-        let mut arena = StateWordArena::try_with_capacity(4).unwrap();
+        let mut arena = StateWordArena::try_with_budget(4, usize::MAX).unwrap();
         assert!(matches!(
-            arena.write(over_words, |_| Ok(true)),
+            arena.try_write(over_words, |_| Ok(true)),
             Err(crate::VolasError::Memory(msg)) if msg.contains("physical memory")
         ));
         // Reserve-in-place growth on an existing tail and rollback on writer Err(_).
-        assert!(arena.write(1500, |words| { words.resize(words.len() + 1500, 1.0); Ok(true) }).unwrap());
-        assert!(arena.write(1500, |words| { words.resize(words.len() + 1500, 2.0); Ok(true) }).unwrap());
-        assert!(arena.write(500, |words| { words.resize(words.len() + 500, 3.0); Ok(true) }).unwrap());
-        let err = arena.write(1, |words| {
+        assert!(arena.try_write(1500, |words| { words.resize(words.len() + 1500, 1.0); Ok(true) }).unwrap());
+        assert!(arena.try_write(1500, |words| { words.resize(words.len() + 1500, 2.0); Ok(true) }).unwrap());
+        assert!(arena.try_write(500, |words| { words.resize(words.len() + 500, 3.0); Ok(true) }).unwrap());
+        let err = arena.try_write(1, |words| {
             words.reserve(100_000);
             Err(crate::VolasError::Memory("synthetic limit".into()))
         });
         assert!(matches!(err, Err(crate::VolasError::Memory(msg)) if msg == "synthetic limit"));
         let states = arena.finish().unwrap();
         assert_eq!(states.iter().map(|s| s.len()).collect::<Vec<_>>(), vec![1500, 1500, 500]);
+    }
+
+    #[test]
+    fn arena_enforces_the_admitted_word_and_row_limits_before_publication() {
+        let mut arena = StateWordArena::try_with_budget(1, 1).unwrap();
+        assert!(matches!(arena.try_write(2, |_| panic!("over-wide writer called")), Err(crate::VolasError::Memory(_))));
+        assert!(arena.try_write(1, |words| { words.push(-0.0); Ok(true) }).unwrap());
+        assert!(matches!(arena.try_write(1, |_| panic!("extra writer called")), Err(crate::VolasError::Memory(_))));
+        let only = arena.finish().unwrap();
+        assert_eq!(only.len(), 1);
+        assert_eq!(only[0][0].to_bits(), (-0.0f64).to_bits());
+    }
+
+    #[test]
+    fn arena_releases_chunk_padding_needed_by_a_wide_next_state() {
+        let mut arena = StateWordArena::try_with_budget(2, 5000).unwrap();
+        assert!(arena.try_write(1000, |words| { words.resize(1000, 1.0); Ok(true) }).unwrap());
+        assert!(arena.try_write(3500, |words| { words.resize(3500, 2.0); Ok(true) }).unwrap());
+        assert_eq!(arena.allocated_words(), 4500);
+        let states = arena.finish().unwrap();
+        assert_eq!(states.iter().map(|state| state.len()).collect::<Vec<_>>(), [1000, 3500]);
+        assert!(states[0].iter().all(|&word| word == 1.0));
+        assert!(states[1].iter().all(|&word| word == 2.0));
+    }
+
+    #[test]
+    fn arena_rolls_back_a_writer_that_grows_past_its_budget() {
+        let mut arena = StateWordArena::try_with_budget(2, 2).unwrap();
+        assert!(arena.try_write(1, |words| { words.push(-0.0); Ok(true) }).unwrap());
+        assert!(matches!(arena.try_write(1, |words| { words.resize(3, 1.0); Ok(true) }), Err(crate::VolasError::Memory(_))));
+        assert!(arena.try_write(1, |words| { words.push(2.0); Ok(true) }).unwrap());
+        let states = arena.finish().unwrap();
+        assert_eq!(states.len(), 2);
+        assert_eq!(states[0][0].to_bits(), (-0.0f64).to_bits());
+        assert_eq!(states[1][0], 2.0);
+    }
+
+    #[test]
+    fn arena_rolls_back_when_splitting_a_warm_chunk_would_exceed_its_budget() {
+        let mut arena = StateWordArena::try_with_budget(2, 7000).unwrap();
+        assert!(arena.try_write(1, |words| { words.push(-0.0); Ok(true) }).unwrap());
+        assert!(matches!(arena.try_write(1, |words| {
+            words.reserve_exact(StateWordArena::WORDS);
+            words.resize(StateWordArena::WORDS + 1, 2.0);
+            Ok(true)
+        }), Err(crate::VolasError::Memory(_))));
+        assert!(arena.try_write(1, |words| { words.push(3.0); Ok(true) }).unwrap());
+        let states = arena.finish().unwrap();
+        assert_eq!(states.len(), 2);
+        assert_eq!(states[0][0].to_bits(), (-0.0f64).to_bits());
+        assert_eq!(&*states[1], &[3.0]);
     }
 }
 
@@ -332,11 +472,11 @@ mod growing_tests {
         let scale = StateWordArena::WORDS / 4096;
         let sizes = [2400 * scale, 1200 * scale, 1200 * scale, 6000 * scale, 3600 * scale, 1];
         for width in sizes {
-            arena.write(1, |words| { words.resize(words.len() + width, -0.0); Ok(true) }).unwrap();
+            arena.try_write(1, |words| { words.resize(words.len() + width, -0.0); Ok(true) }).unwrap();
         }
         // A rejected oversized frame cannot leave excess capacity behind a
         // previous successful publication in the same tail.
-        assert!(!arena.write(1, |words| { words.reserve(100_000); Ok(false) }).unwrap());
+        assert!(!arena.try_write(1, |words| { words.reserve(100_000); Ok(false) }).unwrap());
         let states = arena.finish().unwrap();
         for state in &states {
             assert!(state.words.len() <= StateWordArena::WORDS || state.range == (0..state.words.len()));

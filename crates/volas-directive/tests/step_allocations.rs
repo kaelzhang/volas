@@ -54,7 +54,7 @@ fn allocations(d: &str, height: usize) -> usize {
         None,
     ).unwrap();
     let node = parse(d).unwrap();
-    let prev = initial_state(&df, &node, height - 1).unwrap();
+    let prev = initial_state(&df, &node, height - 1).unwrap().unwrap();
     let mut next = prev.clone();
     // the first step sizes the reused workspace; the measured steps then allocate nothing
     let mut scratch = volas_directive::exec::ResumeScratch::default();

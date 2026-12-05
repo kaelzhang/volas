@@ -4,7 +4,9 @@
 
 use crate::operands::Frame;
 use crate::types::{Ast, Continuation};
-use volas_core::{Column, DataFrame};
+use volas_core::Column;
+#[cfg(test)]
+use volas_core::DataFrame;
 
 use super::{bound, mavp::Mavp};
 
@@ -31,40 +33,48 @@ pub fn requires_prefix_checkpoint(node: &Ast) -> bool {
 }
 
 /// Recover a newly selected stage while its input still lives in the frame.
-pub(super) fn admit(df: Frame<'_>, node: &Ast, state: &[f64], rows: std::ops::Range<usize>) -> Option<(Column, Vec<f64>)> {
-    let mavp = own(node)?;
-    let Continuation::Own(cmd) = node.continuation() else { return None; };
+pub(super) fn admit(df: Frame<'_>, node: &Ast, state: &[f64], rows: std::ops::Range<usize>) -> volas_core::Result<Option<(Column, Vec<f64>)>> {
+    let mavp = continued!(own(node)).with_storage(df.storage().copied());
+    let Continuation::Own(cmd) = node.continuation() else { return Ok(None); };
     let cmd = bound(cmd);
-    let prior = crate::complete::state(df, cmd.series, rows.start, |ops| {
-        let real = ops.f64(0, "close").ok()?;
-        ops.f64_required(1).ok()?;
-        Some(real.into_owned())
-    })?;
+    let prior = continued!(crate::complete::state(df, cmd.series, rows.start, |ops| {
+        let real = continued!(super::propagate_memory(ops.f64(0, "close"))?);
+        continued!(super::propagate_memory(ops.f64_required(1))?);
+        let mut prior = df.alloc(real.len(), "mavp prefix")?;
+        prior.extend_from_slice(&real);
+        Ok(Some(prior))
+    })?);
     let mut values = Vec::new();
-    let next = super::state::resume(df, &cmd, 0, state, rows.start, rows.end, &mut values, true, |ops, words, from, out| {
-        let (real, periods) = (ops.f64(0, "close").ok()?, ops.f64_required(1).ok()?);
-        let state = mavp.admit(words, &prior, periods.get(from..)?, df.origin())?;
-        let result = mavp.resume(&real, &periods, (ops.origin(), 0), &state, from, out)?;
+    let next = continued!(super::state::resume(df, &cmd, 0, state, rows.start, rows.end, &mut values, true, |ops, words, from, out| {
+        let (real, periods) = (ops.f64(0, "close")?, ops.f64_required(1)?);
+        let state = continued!(mavp.admit(words, &prior, continued!(periods.get(from..)), df.origin())?);
+        let result = continued!(mavp.resume(&real, &periods, (ops.origin(), 0), &state, from, out)?);
         mavp.live(&result)
-    })?;
-    Some((Column::f64(values), next))
+    })?);
+    Ok(Some((Column::f64(values), next)))
 }
 
-pub(crate) fn seal(df: Frame<'_>, node: &Ast, end: usize) -> Option<Vec<f64>> {
+pub(crate) fn seal(df: Frame<'_>, node: &Ast, end: usize) -> volas_core::Result<Option<Vec<f64>>> {
+    let end = end.min(df.height());
+    let storage = df.storage().is_none().then(|| {
+        super::plan::DirectiveExecPlan::execution(df, node, end, super::plan::ExecMode::WithStates)
+    }).transpose()?;
+    let df = df.with_storage(df.storage().or(storage.as_ref()));
     if let Some(mavp) = own(node) {
         let Continuation::Own(cmd) = node.continuation() else { unreachable!() };
         let cmd = bound(cmd);
-        let kernel = crate::complete::state(df, cmd.series, end, |ops| {
-            let (real, periods) = (ops.f64(0, "close").ok()?, ops.f64_required(1).ok()?);
+        let kernel = continued!(crate::complete::state(df, cmd.series, end, |ops| {
+            let real = continued!(super::propagate_memory(ops.f64(0, "close"))?);
+            let periods = continued!(super::propagate_memory(ops.f64_required(1))?);
             if !ops.clean() && [real.as_ref(), periods.as_ref()].into_iter().any(volas_compute::missing::holds_missing) {
-                return None; // the complete-row owner will call back after gathering
+                return Ok(None); // the complete-row owner will call back after gathering
             }
-            mavp.seal(&real, &periods)
-        })?;
+            mavp.with_storage(ops.frame().storage().copied()).seal(&real, &periods)
+        })?);
         return super::state::capture(df, &cmd, end, kernel, true);
     }
     if requires_prefix_checkpoint(node) {
-        super::chain::seal(df.data(), node, end)
+        super::chain::capture(df, node, end, true)
     } else {
         super::initial_state::initial_state_in(df, node, end)
     }
@@ -72,18 +82,29 @@ pub(crate) fn seal(df: Frame<'_>, node: &Ast, end: usize) -> Option<Vec<f64>> {
 
 /// Explicit anchor requests ask for checkpoints that can replace the prefix.
 /// Carry one seed bank through their boundaries instead of recreating it.
-pub(super) fn anchors(df: &DataFrame, node: &Ast, marks: &[usize]) -> volas_core::Result<Vec<volas_core::Checkpoint>> {
-    let mut points: Vec<volas_core::Checkpoint> = volas_core::reserve_rows(marks.len(), "checkpoint anchors")?;
+pub(super) fn anchors(
+    df: Frame<'_>, node: &Ast, request: &super::plan::AdmittedDirective,
+) -> volas_core::Result<Vec<volas_core::Checkpoint>> {
+    let df = df.with_storage(Some(&request.storage));
+    let mut points: Vec<volas_core::Checkpoint> = request.storage.alloc_vec(request.marks.len())?;
     let mut held_words = 0u128;
-    for &end in marks {
-        let state = points.last().and_then(|point| {
-            let from = point.at + 1 - df.origin();
-            super::resume::resume_for(df.into(), node, point.state.as_ref()?, from..end, df.origin(), Use::Preserve)
-                .map(|(_, state)| state)
-        }).or_else(|| seal(df.into(), node, end));
-        if let Some(point) = super::history::checkpoint(df, node, state, end, true) {
+    for &end in &request.marks {
+        let state = match points.last().and_then(|point| point.state.as_ref().map(|words| (point, words))) {
+            Some((point, words)) => {
+                let from = point.at + 1 - df.origin();
+                super::resume::resume_for(df, node, words, from..end, df.origin(), Use::Preserve)?
+                    .map(|(_, state)| state)
+            }
+            None => None,
+        };
+        let state = match state { Some(state) => Some(state), None => seal(df, node, end)? };
+        if let Some(point) = super::history::checkpoint(df.data(), node, state, end, true)? {
             held_words = held_words.saturating_add(point.state.as_deref().map_or(0, <[f64]>::len) as u128);
-            volas_core::admit_bytes(points.len().saturating_add(1), held_words.saturating_mul(8), "checkpoint anchors")?;
+            let bytes = held_words.saturating_mul(8);
+            let count = points.len().saturating_add(1);
+            request.storage.check(count, bytes.saturating_add(
+                (points.capacity() as u128).saturating_mul(size_of::<volas_core::Checkpoint>() as u128),
+            ))?;
             points.push(point);
         }
     }
@@ -92,14 +113,14 @@ pub(super) fn anchors(df: &DataFrame, node: &Ast, marks: &[usize]) -> volas_core
 
 /// A replay from a sealed boundary can shed its dormant stage seeds once the
 /// caller publishes the new terminal cursor. The boundary keeps them.
-pub fn live(node: &Ast, words: Vec<f64>) -> Option<Vec<f64>> {
+pub fn live(node: &Ast, words: Vec<f64>) -> volas_core::Result<Option<Vec<f64>>> {
     if let Some(mavp) = own(node) {
         return super::state::map_kernel(words, |kernel| mavp.live(kernel));
     }
     if requires_prefix_checkpoint(node) {
         super::chain::live(node, &words)
     } else {
-        Some(words)
+        Ok(Some(words))
     }
 }
 
@@ -109,9 +130,33 @@ mod tests {
 
     #[test]
     fn an_empty_zero_origin_prefix_does_not_publish_an_anchor() {
+        use crate::exec_resume::{anchor_plan::AnchorPlan, plan::{DirectiveExecPlan, ExecMode}};
         let df = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0])], None).unwrap();
         let node = crate::parse("ema:2").unwrap();
-        assert!(anchors(&df, &node, &[0]).unwrap().is_empty());
+        let frame = Frame::from(&df);
+        let plan = DirectiveExecPlan::prepare(Some(frame), &node, df.height(), ExecMode::WithStates, AnchorPlan::for_marks(&node, &[0]), 0);
+        let request = plan.admit(&mut volas_core::MemoryBudget::host_default(), Some([0].into_iter())).unwrap();
+        assert!(anchors(frame, &node, &request).unwrap().is_empty());
+    }
+
+    #[test]
+    fn anchor_publication_charges_retained_words_and_checkpoint_metadata_together() {
+        use crate::exec_resume::{anchor_plan::AnchorPlan, plan::AdmittedDirective};
+        use volas_core::materialization::{MaterializationPlan, MemoryBudget};
+
+        let df = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0; 6])], None).unwrap();
+        let node = crate::parse("ema:2").unwrap();
+        let state = crate::exec::initial_state(&df, &node, df.height()).unwrap().unwrap();
+        let bytes = (state.len() * size_of::<f64>()).max(size_of::<volas_core::Checkpoint>());
+        let mut layout = MaterializationPlan::new("prefix checkpoint test", 1);
+        let slot = layout.push_workspace(0, bytes as u128);
+        let mut budget = MemoryBudget::with_cap(Some(bytes as u64));
+        let mut admitted = layout.admit(&mut budget).unwrap();
+        let storage = admitted.workspace(slot);
+        admitted.finish();
+        let request = AdmittedDirective { marks: vec![df.height()], capture: AnchorPlan::default(), storage };
+        assert!(matches!(anchors((&df).into(), &node, &request), Err(volas_core::VolasError::Memory(message))
+            if message == "cannot reserve 1 prefix checkpoint test"));
     }
 
     #[test]

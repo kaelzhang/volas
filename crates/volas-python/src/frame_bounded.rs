@@ -237,7 +237,7 @@ impl PyDataFrame {
             );
             self.check_kept(bound_directive(&directive), name)?;
         }
-        self.checkpoint_carried_states();
+        self.checkpoint_carried_states()?;
         let mut nodes = Vec::with_capacity(declared.len());
         for text in &declared {
             let parsed = parse(text).map_err(directive_err)?;
@@ -431,7 +431,7 @@ impl PyDataFrame {
     /// row 0 (a source frame's tail) and of which it keeps no point — no checkpoint, and
     /// not its start in its lead: its checkpoint is that state, as of its last valid row,
     /// with the inputs a resume from it reads — when the frame holds them.
-    fn checkpoint_carried_states(&mut self) {
+    fn checkpoint_carried_states(&mut self) -> PyResult<()> {
         let origin = self.inner.origin();
         let held = origin - self.inner.lead_rows(); // the first row the frame holds
         for (name, meta) in self.inner.computed_columns() {
@@ -446,7 +446,7 @@ impl PyDataFrame {
                 .inner
                 .computed_resume_state(&name)
                 .map(|(s, _)| s.to_vec());
-            let cp = state.and_then(|s| {
+            let cp = state.map(|s| {
                 volas_directive::exec::checkpoint(
                     &self.inner,
                     node,
@@ -454,9 +454,10 @@ impl PyDataFrame {
                     meta.valid_rows,
                     false,
                 )
-            });
+            }).transpose().map_err(pyerr)?.flatten();
             self.inner.set_computed_checkpoint(&name, cp.ok_or(None));
         }
+        Ok(())
     }
 }
 

@@ -626,11 +626,11 @@ A frame derived from another either **continues its series** or **starts a new o
   node output rings. Slices retain their required checkpoint and input tail rather
   than the entire raw prefix.
 
-  Cached recursions generally keep **anchors** every 512 rows. A selection can keep
-  a nearby anchor and the rows after it. When no checkpoint is close enough, the
-  selection computes a checkpoint at its boundary. Cached recursive `mavp` and
-  expressions containing it omit periodic anchors, so replay can cover more than
-  512 rows. See [directive refresh costs](directives.md#refresh-cost).
+  Cached recursions start keeping periodic **anchors** after seeding. Their spacing
+  starts at 512 rows and grows with the size of the state. A selection keeps a nearby
+  anchor and its following rows or computes a checkpoint at its boundary. Cached
+  recursive `mavp` and expressions containing it seal checkpoints only at history
+  boundaries. See [directive refresh costs](directives.md#refresh-cost).
 - A **column projection** keeps the rows and the named columns as **data columns**.
   This includes `df[[...]]`, `DataFrame(df, columns=[...])`, `df.loc[:, [...]]`, and bounded or non-unit-step column slices, even when a slice covers every column.
   A projected cached directive column keeps its values exactly as the source shows them (under

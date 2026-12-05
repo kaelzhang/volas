@@ -433,7 +433,7 @@ pub fn t3_admitted_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, 
 #[inline(always)]
 fn t3_pass_with<const TESTED: bool, const BOUNDED: bool, S: crate::pass::StateSink>(data: &[f64], period: usize, vfactor: f64, states: &mut S) -> Vec<f64> {
     let n = data.len();
-    let mut out = vec![f64::NAN; n];
+    let Some(mut out) = states.output(n, f64::NAN) else { return Vec::new(); };
     let t3 = T3::new(period, vfactor);
     let stage = t3.stage;
     // Single-pass lattice instead of six sequential passes: the six stages cascade

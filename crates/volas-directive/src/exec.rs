@@ -14,12 +14,7 @@ use volas_core::DataFrame;
 use volas_core::{Result, VolasError};
 use volas_time::Span;
 
-#[inline]
-fn admit_frame<'a>(df: Frame<'a>, node: &Ast) -> Result<Frame<'a>> {
-    volas_core::admit_bytes(df.height(), working_bytes(node, df.height()), "directive working values")?;
-    crate::exec_resume::admit_execution(df, node, 0)?;
-    Ok(df)
-}
+pub use crate::exec_resume::plan::DirectiveExecPlan;
 
 /// Execute a directive node against `df`.
 ///
@@ -29,13 +24,21 @@ fn admit_frame<'a>(df: Frame<'a>, node: &Ast) -> Result<Frame<'a>> {
 /// Booleans carry presence: a comparison with a
 /// missing operand is missing, and `~ & | ^` use Kleene logic.
 pub fn execute(df: &DataFrame, node: &Ast) -> Result<Column> {
-    execute_node(admit_frame(df.into(), node)?, node.node())
+    execute_node(df, node)
 }
 
-pub(crate) fn execute_node(df: Frame<'_>, node: &BoundNode) -> Result<Column> {
+#[inline(never)]
+fn execute_node(df: &DataFrame, node: &Ast) -> Result<Column> {
+    use crate::exec_resume::plan::ExecMode;
+    let frame = Frame::from(df);
+    let storage = DirectiveExecPlan::execution(frame, node, df.height(), ExecMode::Stateless)?;
+    evaluate_node(frame.with_storage(Some(&storage)), node.node())
+}
+
+pub(crate) fn evaluate_node(df: Frame<'_>, node: &BoundNode) -> Result<Column> {
     match node {
-        Node::Scalar(Number::Int(v)) => Ok(Column::i64(volas_core::repeat_rows(*v, df.height(), "literal values")?)),
-        Node::Scalar(Number::Float(v)) => Ok(Column::f64(volas_core::repeat_rows(*v, df.height(), "literal values")?)),
+        Node::Scalar(Number::Int(v)) => Ok(Column::i64(df.repeat(*v, df.height(), "literal values")?)),
+        Node::Scalar(Number::Float(v)) => Ok(Column::f64(df.repeat(*v, df.height(), "literal values")?)),
         Node::Data(name) => Ok(df.column(name)?.clone()),
         Node::Name(name) => {
             if name.is_empty() {
@@ -57,13 +60,13 @@ pub(crate) fn execute_node(df: Frame<'_>, node: &BoundNode) -> Result<Column> {
             None => dispatch(df, cmd),
         },
         Node::Unary { op, operand } => {
-            let c = execute_node(df, operand)?;
+            let c = evaluate_node(df, operand)?;
             require_numeric(&c)?; // a str/datetime operand can't go through the f64 funnel
             crate::element::unary_column(*op, &c)
         }
         Node::Binary { left, op, right } => {
-            let l = execute_node(df, left)?;
-            let r = execute_node(df, right)?;
+            let l = evaluate_node(df, left)?;
+            let r = evaluate_node(df, right)?;
             require_numeric(&l)?; // both operands must be numeric (or bool); no
             require_numeric(&r)?; // silent str -> NaN arithmetic / comparison
             crate::element::binary_column(*op, &l, &r)
@@ -114,9 +117,29 @@ pub(crate) fn require_numeric(col: &Column) -> Result<()> {
 
 /// An indicator input: a numeric column whose values are what float64 math reads —
 /// an int64 past 2^53 raises instead of feeding a rounded value.
-pub(crate) fn indicator_f64_values(col: &Column) -> Result<Vec<f64>> {
+pub(crate) fn indicator_f64_values(frame: Frame<'_>, col: &Column) -> Result<Vec<f64>> {
+    struct Fill(Vec<f64>);
+
+    impl volas_core::column::F64Export for Fill {
+        type Output = Vec<f64>;
+
+        fn write(mut self, values: impl ExactSizeIterator<Item = f64>) -> Self::Output {
+            self.0.extend(values);
+            self.0
+        }
+
+        fn try_write(mut self, values: impl ExactSizeIterator<Item = Result<f64>>) -> Result<Self::Output> {
+            for value in values {
+                self.0.push(value?);
+            }
+            Ok(self.0)
+        }
+    }
+
     require_numeric(col)?;
-    col.to_f64_domain("an indicator input")
+    col.check_f64_domain("an indicator input")?;
+    let values = frame.alloc(col.len(), "directive operand values")?;
+    col.export_f64(0..col.len(), None, Fill(values))
 }
 
 /// The generic moving average (TA-Lib `TA_MA`, [`ind::generic_ma`]) of `period` and
@@ -124,7 +147,7 @@ pub(crate) fn indicator_f64_values(col: &Column) -> Result<Vec<f64>> {
 /// input may be a derived line that warms up with NaN (see `volas_compute::missing`). A
 /// recursive command's own input is complete wherever its result is kept (`complete`), so
 /// it is not scanned. Shared by `ma`, `apo`, `ppo`, `macdext`, `mavp` and the stochastics.
-fn ma_typed(data: &[f64], period: usize, matype: usize, complete: bool, origin: usize) -> Vec<f64> {
+pub(crate) fn ma_typed(data: &[f64], period: usize, matype: usize, complete: bool, origin: usize) -> Vec<f64> {
     if ind::is_recursive_generic_ma(period, matype) {
         let input = if complete { Input::known(data, false) } else { Input::new(data) };
         return on_complete_rows(&[input], |x| ind::generic_ma(x[0], period, matype, origin));
@@ -161,8 +184,8 @@ pub(crate) fn execute_inputs(ops: &Operands, cmd: &crate::complete::BoundCommand
 }
 
 pub use crate::exec_resume::{
-    admits_checkpoint, admits_state, admits_state_by, capture, capture_states, checkpoint, checkpoint_raw_columns, checkpoints, execute_resume, execute_resume_step, execute_with_states, execute_with_states_and_anchors, execute_for_cache, initial_state, replay,
-    replay_live, replay_raw, working_bytes, ResumeScratch, WithStates,
+    admits_checkpoint, admits_state, admits_state_by, capture, capture_states, checkpoint, checkpoint_raw_columns, checkpoints, execute_resume, execute_resume_step, execute_with_states, execute_with_states_and_anchors, execute_with_states_and_anchors_in, execute_for_cache, initial_state, replay,
+    replay_live, replay_raw, ResumeScratch, WithStates,
 };
 pub use crate::exec_resume::prefix::requires_prefix_checkpoint;
 
@@ -640,7 +663,7 @@ mod tests {
 
     #[test]
     fn empty_name_is_an_error() {
-        assert!(execute_node((&stock()).into(), &Node::Name(String::new())).is_err());
+        assert!(evaluate_node((&stock()).into(), &Node::Name(String::new())).is_err());
     }
 
     /// `initial_state` / `execute_resume` decline (return `None`, so the engine keeps the
@@ -653,49 +676,49 @@ mod tests {
         let p = |d: &str| parse(d).unwrap();
 
         // Every StochRSI MA type now carries a state.
-        assert!(initial_state(&df, &p("stochrsi.d:14,14,3,1"), usize::MAX).is_some());
+        assert!(initial_state(&df, &p("stochrsi.d:14,14,3,1"), usize::MAX).unwrap().is_some());
 
         // execute_resume: SAR / SAREXT at from_row < 2 -> the inner `*_resume` is None, the
         // `?` propagates (exec:1095 / 1114). State contents are unread on the None path.
         let sar_state = vec![1.0, 0.02, 8.0, 6.0, 9.0, 7.0];
-        assert!(execute_resume(&df, &p("sar"), &sar_state, 1, df.height(), 0).is_none());
+        assert!(execute_resume(&df, &p("sar"), &sar_state, 1, df.height(), 0).unwrap().is_none());
         let sarext_state = vec![1.0, 0.02, 0.02, 8.0, 6.0, 9.0, 7.0];
-        assert!(execute_resume(&df, &p("sarext"), &sarext_state, 1, df.height(), 0).is_none());
+        assert!(execute_resume(&df, &p("sarext"), &sarext_state, 1, df.height(), 0).unwrap().is_none());
 
         // execute_resume: ±DI at from_row == 0 -> inner resume None, `?` propagates
         // (exec:1245 / 1254).
         let di_state = vec![0.0, 0.0];
-        assert!(execute_resume(&df, &p("plus_di:14"), &di_state, 0, df.height(), 0).is_none());
-        assert!(execute_resume(&df, &p("minus_di:14"), &di_state, 0, df.height(), 0).is_none());
+        assert!(execute_resume(&df, &p("plus_di:14"), &di_state, 0, df.height(), 0).unwrap().is_none());
+        assert!(execute_resume(&df, &p("minus_di:14"), &di_state, 0, df.height(), 0).unwrap().is_none());
 
         // execute_resume: MAMA with a too-short carried state -> mama_resume None (exec:1320).
         // `from_row` is past the HT core warm-up so the length check is what declines.
         let short_mama = vec![0.0; 10];
-        assert!(execute_resume(&df, &p("mama"), &short_mama, 20, df.height(), 0).is_none());
+        assert!(execute_resume(&df, &p("mama"), &short_mama, 20, df.height(), 0).unwrap().is_none());
 
         // execute_resume: index family below its `period - 1` warm-up -> resume None
         // (exec:1335 / 1345). period 30, from_row 5 < 29.
         let idx_state = vec![3.0, 100.0];
-        assert!(execute_resume(&df, &p("maxindex:30"), &idx_state, 5, df.height(), 0).is_none());
-        assert!(execute_resume(&df, &p("minindex:30"), &idx_state, 5, df.height(), 0).is_none());
+        assert!(execute_resume(&df, &p("maxindex:30"), &idx_state, 5, df.height(), 0).unwrap().is_none());
+        assert!(execute_resume(&df, &p("minindex:30"), &idx_state, 5, df.height(), 0).unwrap().is_none());
 
         // execute_resume: KDJ below its RSV window warm-up (from_row + 1 < period_rsv = 9) ->
         // kdj_resume None, the `?` propagates (exec:1402).
         let kdj_state = vec![50.0, 50.0];
-        assert!(execute_resume(&df, &p("kdj.j"), &kdj_state, 2, df.height(), 0).is_none());
+        assert!(execute_resume(&df, &p("kdj.j"), &kdj_state, 2, df.height(), 0).unwrap().is_none());
 
         // execute_resume: a recursive-MA StochRSI state of the wrong shape declines.
         let sr_state = vec![0.0; 20];
-        assert!(execute_resume(&df, &p("stochrsi.d:14,14,3,1"), &sr_state, 40, df.height(), 0).is_none());
+        assert!(execute_resume(&df, &p("stochrsi.d:14,14,3,1"), &sr_state, 40, df.height(), 0).unwrap().is_none());
 
         // execute_resume: stochrsi `.k` with a malformed (wrong-length) state -> the inner
         // stochrsi_resume is None, the `?` propagates (exec:1365).
         let bad_sr = vec![0.0; 3]; // not `ctx_depth + 2` for these periods
-        assert!(execute_resume(&df, &p("stochrsi.k:14,14,3"), &bad_sr, 40, df.height(), 0).is_none());
+        assert!(execute_resume(&df, &p("stochrsi.k:14,14,3"), &bad_sr, 40, df.height(), 0).unwrap().is_none());
 
         // execute_resume: a directive with no resume kernel hits the `_ => None` arm
         // (exec:1369). `llv` (lowest-low) has no incremental resume.
-        assert!(execute_resume(&df, &p("llv:5"), &[0.0], 3, df.height(), 0).is_none());
+        assert!(execute_resume(&df, &p("llv:5"), &[0.0], 3, df.height(), 0).unwrap().is_none());
 
         // execute_resume_step: a recursive directive without a single-row step
         // (`stochrsi`), a finite-memory one (`llv`), a `macd` sub-line that is no step's,
@@ -707,7 +730,7 @@ mod tests {
         assert!(execute_resume_step(&df, &p("rsi:14"), &[1.0, 1.0], (5, 0), &mut next[..1], &mut crate::exec::ResumeScratch::default()).is_none());
         // a composite average declines a state of the wrong length, and a row past the end
         assert!(execute_resume_step(&df, &p("apo"), &[1.0, 1.0], (5, 0), &mut next[..2], &mut crate::exec::ResumeScratch::default()).is_none());
-        let apo = initial_state(&df, &p("apo"), usize::MAX).unwrap();
+        let apo = initial_state(&df, &p("apo"), usize::MAX).unwrap().unwrap();
         let mut n = apo.clone();
         assert!(execute_resume_step(&df, &p("apo"), &apo, (df.height(), 0), &mut n, &mut crate::exec::ResumeScratch::default()).is_none());
     }

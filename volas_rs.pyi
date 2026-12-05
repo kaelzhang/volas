@@ -484,6 +484,7 @@ class DataFrame:
     def __setitem__(self, key: str | _BoolMask | DataFrame, value: Any, /) -> None: ...  # Rejects shadowing a command in surviving caches.
     # column name / directive -> Series; mask / slice / name-list -> sub-frame.
     # Negated comparison directives retain nullable int64 when refreshed after an append.
+    # Directive access can raise MemoryError when its computation or replay cannot reserve its buffers.
     # Cached recursive MAVP recovers intermediate overflow when continuing from checkpoints.
     @overload
     def __getitem__(self, key: str, /) -> Series: ...
@@ -505,7 +506,10 @@ class DataFrame:
     # AD close-location flows and EMA seeds retain small terms exposed by cancellation.
     # EMV keeps subnormal midpoint displacements through box division. Change subtracts prices before dividing.
     def exec(self, directive: str, dtype: str | None = ..., na_value: Any = ...) -> npt.NDArray[Any]:
-        """Evaluate a directive. Weighted mean recovery retains small terms through cancellation."""
+        """Evaluate a directive. Weighted mean recovery retains small terms through cancellation.
+
+        Raises MemoryError if the directive's required buffers cannot be reserved.
+        """
         ...
     def get_column(self, key: str) -> Series: ...
     def copy(self) -> DataFrame: ...

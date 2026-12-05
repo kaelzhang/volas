@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use volas_core::{Checkpoint, Column, DataFrame, VolasError};
 use volas_directive::exec::{
-    execute, execute_for_cache, execute_with_states_and_anchors, initial_state,
+    execute, execute_for_cache, execute_with_states_and_anchors,
+    execute_with_states_and_anchors_in, initial_state, replay,
 };
 use volas_directive::{checkpoint_at, parse};
 
@@ -16,6 +17,20 @@ const RSS_LIMIT_BYTES: u64 = 384 * 1024 * 1024;
 
 fn zero_col_frame(height: usize) -> DataFrame {
     DataFrame::from_columns(Vec::new(), Vec::new(), height).unwrap()
+}
+
+#[test]
+fn cached_ema_does_not_store_a_snapshot_before_its_seed() {
+    // The first 512-row boundary is one row before the EMA can seed.
+    let df = DataFrame::new(
+        vec!["close".into()],
+        vec![Column::f64(vec![1.0; 1028])],
+        None,
+    )
+    .unwrap();
+    let ema = parse("ema:513").unwrap();
+    let (_, _, _, anchors) = execute_for_cache(&df, &ema).unwrap();
+    assert_eq!(anchors.iter().map(|point| point.at).collect::<Vec<_>>(), [1023]);
 }
 
 fn child_rss_bytes(pid: u32) -> u64 {
@@ -28,22 +43,24 @@ fn child_rss_bytes(pid: u32) -> u64 {
         .map_or(0, |kb| kb.saturating_mul(1024))
 }
 
-fn run_in_subprocess(child_test: &str) {
+fn run_in_subprocess(child_test: &str, case: usize) {
     let exe = std::env::current_exe().expect("test binary path");
     let mut child = Command::new(exe)
         .args(["--exact", child_test, "--nocapture"])
-        .env("VOLAS_ANCHOR_ADMISSION_CHILD", "1")
+        .env("VOLAS_ANCHOR_ADMISSION_CHILD", case.to_string())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn child test");
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut killed_reason = None;
+    let mut peak = 0;
     loop {
         if child.try_wait().expect("poll child").is_some() {
             break;
         }
         let rss = child_rss_bytes(child.id());
+        peak = peak.max(rss);
         if rss > RSS_LIMIT_BYTES {
             let _ = child.kill();
             killed_reason = Some(format!("exceeded RSS ceiling ({rss} > {RSS_LIMIT_BYTES} bytes)"));
@@ -59,30 +76,54 @@ fn run_in_subprocess(child_test: &str) {
     let output = child.wait_with_output().expect("collect child output");
     if let Some(reason) = killed_reason {
         panic!(
-            "child {child_test} killed: {reason}\nstdout:\n{}\nstderr:\n{}",
+            "child {child_test}[{case}] killed: {reason}\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
     }
     assert!(
         output.status.success(),
-        "child {child_test} failed (status={:?})\nstdout:\n{}\nstderr:\n{}",
+        "child {child_test}[{case}] failed (status={:?})\nstdout:\n{}\nstderr:\n{}",
         output.status,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
+    println!("{child_test}[{case}] sampled peak RSS={peak} bytes");
 }
 
-fn assert_memory_error<T>(result: volas_core::Result<T>, context: &str) {
+fn child_case(name: &str, cases: usize) -> Option<usize> {
+    if let Ok(case) = std::env::var("VOLAS_ANCHOR_ADMISSION_CHILD") {
+        return Some(case.parse().unwrap());
+    }
+    for case in 0..cases {
+        run_in_subprocess(name, case);
+    }
+    None
+}
+
+fn assert_same_values(actual: &Column, expected: &Column, context: &str) {
+    let actual = actual.as_f64().unwrap();
+    let expected = expected.as_f64().unwrap();
+    assert_eq!(actual.len(), expected.len(), "{context}");
+    for (row, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
+        assert_eq!(actual.to_bits(), expected.to_bits(), "{context}: row {row}");
+    }
+}
+
+fn check_cache(df: &DataFrame, expr: &str, explicit: bool) {
+    let node = parse(expr).unwrap();
+    let result = if explicit { execute_with_states_and_anchors(df, &node) }
+        else { execute_for_cache(df, &node) };
     match result {
-        Err(VolasError::Memory(message)) => {
-            assert!(
-                message.contains("cannot reserve") && message.contains("physical memory"),
-                "{context}: unexpected memory error message: {message}"
-            );
+        Err(VolasError::Memory(message)) => assert!(
+            message.contains("cannot reserve") && message.contains("physical memory"),
+            "{expr}: unexpected memory error: {message}"
+        ),
+        Err(other) => panic!("{expr}: {other:?}"),
+        Ok((actual, after, before, anchors)) => {
+            drop((after, before, anchors));
+            assert_same_values(&actual, &execute(df, &node).unwrap(), expr);
         }
-        Err(other) => panic!("{context}: expected VolasError::Memory, got {other:?}"),
-        Ok(_) => panic!("{context}: expected VolasError::Memory, got Ok"),
     }
 }
 
@@ -118,53 +159,36 @@ fn unseeded_period_for_slots(slots: u128, lookback_mul: u128, min_period: usize)
 
 #[test]
 fn batch_wide_kernel_anchors_refuse_before_capture_allocation() {
-    if std::env::var_os("VOLAS_ANCHOR_ADMISSION_CHILD").is_none() {
-        run_in_subprocess("batch_wide_kernel_anchors_refuse_before_capture_allocation");
-        return;
-    }
+    let Some(case) = child_case("batch_wide_kernel_anchors_refuse_before_capture_allocation", 14) else { return; };
     let rows_5m = 5_000_000;
     let t3_p = t3_over_host_period(rows_5m);
     let ema_p = ema_stage_over_host_period(rows_5m);
-    let df_5m = zero_col_frame(rows_5m);
-    let exprs_5m = [
-        format!("apo:2,{t3_p},8@(1)"),
-        format!("ppo:2,{t3_p},8@(1)"),
-        format!("macdext:2,1,{t3_p},8@(1)"),
-        format!("apo:2,{ema_p},1@(1)"),
-        format!("stochrsi.k:2,{ema_p}@(1)"),
-        format!("stoch.k:2,{t3_p},8,2,0@(1),(1),(1)"),
-    ];
-    for expr in &exprs_5m {
-        let node = parse(expr).unwrap();
-        assert_memory_error(execute_for_cache(&df_5m, &node), expr);
-        assert_memory_error(execute_with_states_and_anchors(&df_5m, &node), expr);
-    }
-
     let rows_3m = 3_000_000;
     let smi_p = smi_over_host_period(rows_3m);
-    let df_3m = zero_col_frame(rows_3m);
-    let smi = format!("stoch_momentum:1,{smi_p}@(1),(1),(1)");
-    let smi_node = parse(&smi).unwrap();
-    assert_memory_error(execute_for_cache(&df_3m, &smi_node), &smi);
-    assert_memory_error(execute_with_states_and_anchors(&df_3m, &smi_node), &smi);
+    let exprs = [
+        (rows_5m, format!("apo:2,{t3_p},8@(1)")),
+        (rows_5m, format!("ppo:2,{t3_p},8@(1)")),
+        (rows_5m, format!("macdext:2,1,{t3_p},8@(1)")),
+        (rows_5m, format!("apo:2,{ema_p},1@(1)")),
+        (rows_5m, format!("stochrsi.k:2,{ema_p}@(1)")),
+        (rows_5m, format!("stoch.k:2,{t3_p},8,2,0@(1),(1),(1)")),
+        (rows_3m, format!("stoch_momentum:1,{smi_p}@(1),(1),(1)")),
+    ];
+    let (rows, expr) = &exprs[case / 2];
+    check_cache(&zero_col_frame(*rows), expr, case % 2 == 1);
 }
 
 #[test]
 fn unseeded_warmup_anchors_batch_and_nan_stalled_refuse_before_capture() {
-    if std::env::var_os("VOLAS_ANCHOR_ADMISSION_CHILD").is_none() {
-        run_in_subprocess("unseeded_warmup_anchors_batch_and_nan_stalled_refuse_before_capture");
+    let Some(case) = child_case("unseeded_warmup_anchors_batch_and_nan_stalled_refuse_before_capture", 3) else { return; };
+    if case < 2 {
+        let ema_p = unseeded_period_for_slots(1, 1, 3_000_000);
+        let df = zero_col_frame(2 * ema_p + 5);
+        check_cache(&df, &format!("ema:{ema_p}@(1)"), case == 1);
         return;
     }
-    // Clean recursive warm-up: unseeded anchor tails grow quadratically past host RAM.
-    let ema_p = unseeded_period_for_slots(1, 1, 3_000_000);
-    let df = zero_col_frame(2 * ema_p + 5);
-    let expr = format!("ema:{ema_p}@(1)");
-    let node = parse(&expr).unwrap();
-    assert_memory_error(execute_for_cache(&df, &node), &expr);
-    assert_memory_error(execute_with_states_and_anchors(&df, &node), &expr);
 
-    // Missing-row stall: a moderate period stalled just before seeding by a long NaN run
-    // forces every subsequent mark to stay unseeded at full warm-up width.
+    // Missing rows stall the seed until the final sixteen bars.
     let host = u128::from(volas_core::host_memory());
     let stall_rows: usize = 10_000_000;
     let stall_marks = (stall_rows / volas_core::dataframe::ANCHOR_SPACING) as u128;
@@ -173,118 +197,87 @@ fn unseeded_warmup_anchors_batch_and_nan_stalled_refuse_before_capture() {
         .max(1_000_000)
         .min(stall_rows / 4);
     let mut close = vec![f64::NAN; stall_rows];
-    for slot in &mut close[..stall_period - 1] {
-        *slot = 100.0;
-    }
-    for slot in &mut close[stall_rows - 16..] {
-        *slot = 101.0;
-    }
+    close[..stall_period - 1].fill(100.0);
+    close[stall_rows - 16..].fill(101.0);
     let stalled = DataFrame::new(vec!["close".into()], vec![Column::f64(close)], None).unwrap();
-    let stall_expr = format!("ema:{stall_period}");
-    let stall_node = parse(&stall_expr).unwrap();
-    assert_memory_error(execute_for_cache(&stalled, &stall_node), &stall_expr);
+    check_cache(&stalled, &format!("ema:{stall_period}"), false);
 }
 
 #[test]
 fn one_pass_fallback_unseeded_anchors_refuse_before_capture() {
-    if std::env::var_os("VOLAS_ANCHOR_ADMISSION_CHILD").is_none() {
-        run_in_subprocess("one_pass_fallback_unseeded_anchors_refuse_before_capture");
-        return;
-    }
-    // `adx` uses the one-pass fallback (3 input slots, lookback = 2*P - 1).
+    let Some(case) = child_case("one_pass_fallback_unseeded_anchors_refuse_before_capture", 2) else { return; };
     let adx_p = unseeded_period_for_slots(3, 2, 1_000_000);
     let df = zero_col_frame(4 * adx_p + 5);
-    let expr = format!("adx:{adx_p}@(1),(1),(1)");
-    let node = parse(&expr).unwrap();
-    assert_memory_error(execute_for_cache(&df, &node), &expr);
-    assert_memory_error(execute_with_states_and_anchors(&df, &node), &expr);
+    check_cache(&df, &format!("adx:{adx_p}@(1),(1),(1)"), case == 1);
 }
 
 #[test]
 fn chained_anchor_rings_and_explicit_mavp_anchors_refuse_before_capture() {
-    if std::env::var_os("VOLAS_ANCHOR_ADMISSION_CHILD").is_none() {
-        run_in_subprocess("chained_anchor_rings_and_explicit_mavp_anchors_refuse_before_capture");
+    let Some(case) = child_case("chained_anchor_rings_and_explicit_mavp_anchors_refuse_before_capture", 3) else { return; };
+    if case < 2 {
+        let rows_5m = 5_000_000;
+        let host = u128::from(volas_core::host_memory());
+        let marks_5m = (rows_5m / volas_core::dataframe::ANCHOR_SPACING) as u128;
+        let chain_p = usize::try_from(host / (16 * marks_5m) + 100_000)
+            .unwrap()
+            .max(1_000_000);
+        check_cache(&zero_col_frame(rows_5m), &format!("ema:{chain_p}@(1) + 1"), case == 1);
         return;
     }
-    // Chained directive: output ring per mark is end.min(warm_span), overflowing host RAM
-    // across 512-spaced anchors even though each node's own seeded state is tiny.
-    let rows_5m = 5_000_000;
-    let host = u128::from(volas_core::host_memory());
-    let marks_5m = (rows_5m / volas_core::dataframe::ANCHOR_SPACING) as u128;
-    let chain_p = usize::try_from(host / (16 * marks_5m) + 100_000)
-        .unwrap()
-        .max(1_000_000);
-    let df_5m = zero_col_frame(rows_5m);
-    let chain_expr = format!("ema:{chain_p}@(1) + 1");
-    let chain_node = parse(&chain_expr).unwrap();
-    assert_memory_error(execute_for_cache(&df_5m, &chain_node), &chain_expr);
-    assert_memory_error(execute_with_states_and_anchors(&df_5m, &chain_node), &chain_expr);
 
-    // Explicit anchor capture for recursive `mavp` seals the full period bank at every mark.
-    let mavp_rows = 10_000_000;
-    let df_10m = zero_col_frame(mavp_rows);
-    let mavp_expr = "mavp:2,100000,8@(1),(2)";
-    let mavp_node = parse(mavp_expr).unwrap();
-    assert_memory_error(execute_with_states_and_anchors(&df_10m, &mavp_node), mavp_expr);
+    // This explicit prefix still exceeds the watchdog's entire budget after
+    // sparsification. The plan must refuse it before allocating a stage table.
+    let df = zero_col_frame(10_000_000);
+    let node = parse("mavp:2,100000,8@(1),(2)").unwrap();
+    let mut budget = volas_core::MemoryBudget::with_cap(Some(RSS_LIMIT_BYTES));
+    let result = execute_with_states_and_anchors_in(&df, &node, &mut budget);
+    assert!(matches!(result, Err(VolasError::Memory(message))
+        if message.contains("cannot reserve") && message.contains("memory budget")));
+    assert_eq!(budget.committed(), 0);
 }
 
 #[test]
 fn raw_warmup_and_lazy_checkpoint_anchor_replay_refuse_over_memory_anchors() {
-    if std::env::var_os("VOLAS_ANCHOR_ADMISSION_CHILD").is_none() {
-        run_in_subprocess("raw_warmup_and_lazy_checkpoint_anchor_replay_refuse_over_memory_anchors");
-        return;
-    }
+    let Some(case) = child_case("raw_warmup_and_lazy_checkpoint_anchor_replay_refuse_over_memory_anchors", 2) else { return; };
     let rows = 5_000_000;
     let t3_p = t3_over_host_period(rows);
     let expr = format!("apo:2,{t3_p},8@(1)");
     let node = parse(&expr).unwrap();
     let reach = volas_directive::lookback::reach(&node);
 
-    // Raw warm-up checkpoint covering 10 rows followed by a 5M-row tail triggers
-    // `replay_raw_anchors` with 9,765 wide T3 anchor marks.
-    let mut tail = zero_col_frame(rows - 10).with_origin(10).unwrap();
-    tail.set_computed_column(
+    // Both an unanchored frame and a frame with a short raw warm-up checkpoint
+    // need to replay from the history's start.
+    let mut frame = zero_col_frame(rows - case * 10).with_origin(case * 10).unwrap();
+    frame.set_computed_column(
         &expr,
-        Column::f64(vec![f64::NAN; rows - 10]),
+        Column::f64(vec![f64::NAN; frame.height()]),
         Arc::new((*node).clone()),
         reach,
-    )
-    .unwrap();
-    let mut carried = tail.continuation().unwrap();
-    carried.computed[0].since = 0;
-    carried.computed[0].checkpoint = Some(Checkpoint::with_raw(9, 10, Vec::new()));
-    let base = DataFrame::new(tail.names().to_vec(), tail.columns().to_vec(), None).unwrap();
-    let raw_frame = base
-        .with_continuation(
-            carried,
-            |_| Ok((Arc::new((*node).clone()), reach)),
-            |_, _| true,
-        )
-        .unwrap();
-    assert_memory_error(
-        checkpoint_at(&raw_frame, &expr, rows - 2),
-        "raw warm-up anchor replay with wide T3 anchors",
-    );
-
-    // Unanchored frame starting at row 0 triggers `Replayed::at`'s periodic anchor loop.
-    let mut unanchored = zero_col_frame(rows);
-    unanchored
-        .set_computed_column(
-            &expr,
-            Column::f64(vec![f64::NAN; rows]),
-            Arc::new((*node).clone()),
-            reach,
-        )
-        .unwrap();
-    assert_memory_error(
-        checkpoint_at(&unanchored, &expr, rows - 2),
-        "lazy periodic anchor replay with wide T3 anchors",
-    );
+    ).unwrap();
+    if case == 1 {
+        let mut carried = frame.continuation().unwrap();
+        carried.computed[0].since = 0;
+        carried.computed[0].checkpoint = Some(Checkpoint::with_raw(9, 10, Vec::new()));
+        let base = DataFrame::new(frame.names().to_vec(), frame.columns().to_vec(), None).unwrap();
+        frame = base.with_continuation(carried, |_| Ok((Arc::new((*node).clone()), reach)), |_, _| true).unwrap();
+    }
+    match checkpoint_at(&frame, &expr, rows - 2) {
+        Err(VolasError::Memory(message)) => assert!(
+            message.contains("cannot reserve") && message.contains("physical memory"), "{expr}: {message}"
+        ),
+        Ok(Some(checkpoint)) => {
+            assert_eq!(checkpoint.at, rows - 2);
+            let (actual, _) = replay(&frame, &node, &checkpoint, frame.height(), 0).unwrap().unwrap();
+            let expected = execute(&zero_col_frame(rows), &node).unwrap().slice(rows - 1, rows).unwrap();
+            assert_same_values(&actual, &expected, &expr);
+        }
+        other => panic!("{expr}: {other:?}"),
+    }
 }
 
 #[test]
 fn small_recursive_anchors_and_non_anchored_exec_stay_exact() {
-    let n = 1600;
+    let n = 6000;
     let close: Vec<f64> = (0..n).map(|i| 100.0 + (i as f64 * 0.13).sin() * 5.0).collect();
     let high: Vec<f64> = close.iter().map(|&c| c + 1.5).collect();
     let low: Vec<f64> = close.iter().map(|&c| c - 1.5).collect();
@@ -294,13 +287,13 @@ fn small_recursive_anchors_and_non_anchored_exec_stay_exact() {
         None,
     )
     .unwrap();
-    for expr in [
-        "ema:600",
-        "adx:300",
-        "apo:2,100,8",
-        "stochrsi.k:2,600",
-        "stoch_momentum:2,100",
-        "ema:600 + 1",
+    for (expr, spacing, first) in [
+        ("ema:600", 512, 1024),
+        ("adx:300", 512, 1024),
+        ("apo:2,100,8", 625, 625),
+        ("stochrsi.k:2,600", 611, 611),
+        ("stoch_momentum:2,100", 512, 512),
+        ("ema:600 + 1", 1337, 1337),
     ] {
         let node = parse(expr).unwrap();
         let plain = execute(&df, &node).unwrap().to_f64_vec().unwrap();
@@ -312,19 +305,19 @@ fn small_recursive_anchors_and_non_anchored_exec_stay_exact() {
         );
         assert_eq!(
             anchors.iter().map(|cp| cp.at).collect::<Vec<_>>(),
-            vec![511, 1023, 1535],
-            "{expr}: anchors must preserve the 512-row grid"
+            (first..n).step_by(spacing).map(|end| end - 1).collect::<Vec<_>>(),
+            "{expr}: seeded anchors on the adaptive grid"
         );
         let bits = |words: &[f64]| words.iter().map(|w| w.to_bits()).collect::<Vec<_>>();
         for cp in &anchors {
             assert_eq!(
                 cp.state.as_deref().map(bits),
-                initial_state(&df, &node, cp.at + 1).as_deref().map(bits),
+                initial_state(&df, &node, cp.at + 1).unwrap().as_deref().map(bits),
                 "{expr}: anchor at {} must match initial_state",
                 cp.at
             );
         }
-        assert_eq!(after.as_deref().map(bits), initial_state(&df, &node, n).as_deref().map(bits), "{expr}: after state");
-        assert_eq!(before.as_deref().map(bits), initial_state(&df, &node, n - 1).as_deref().map(bits), "{expr}: before state");
+        assert_eq!(after.as_deref().map(bits), initial_state(&df, &node, n).unwrap().as_deref().map(bits), "{expr}: after state");
+        assert_eq!(before.as_deref().map(bits), initial_state(&df, &node, n - 1).unwrap().as_deref().map(bits), "{expr}: before state");
     }
 }

@@ -30,12 +30,15 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
+use std::rc::Rc;
 
 use volas_core::missing::{self as input, InputFact};
+use volas_core::materialization::AdmittedWorkspace;
+use volas_compute::missing::{CompleteRows, Input};
 use volas_core::{Column, ColumnView, DataFrame, Result, VolasError};
 
-use crate::exec::{execute_node, indicator_f64_values, operand, require_numeric};
-use crate::types::{BoundNode, Node};
+use crate::exec::{evaluate_node, indicator_f64_values, operand, require_numeric};
+use crate::types::{BoundNode, Node, Number};
 
 /// How many input slots a command can read (every command reads at most five; an arm
 /// reading past this is a bug, caught by every command's test).
@@ -45,6 +48,7 @@ const SLOTS: usize = 8;
 pub(crate) struct Read<'a> {
     /// The values (borrowed from a float64 frame column).
     values: Cow<'a, [f64]>,
+    literal: Option<(u64, Rc<Vec<f64>>)>,
     /// The frame column read whole, which remembers its numeric input fact.
     column: Option<&'a Column>,
     /// This pass's fact. A mutable borrowed column cannot remember across calls;
@@ -55,12 +59,12 @@ pub(crate) struct Read<'a> {
 impl<'a> Read<'a> {
     /// A prepared operand and any fact already established for its rows.
     pub(crate) fn prepared(values: Cow<'a, [f64]>, fact: Option<InputFact>) -> Self {
-        Self { values, column: None, known_input: Cell::new(fact) }
+        Self { values, literal: None, column: None, known_input: Cell::new(fact) }
     }
 
     /// The values as `f64`.
     pub(crate) fn view(&self) -> &[f64] {
-        &self.values
+        self.literal.as_ref().map_or(self.values.as_ref(), |(_, values)| values.as_slice())
     }
 
     /// The input fact — remembered in the column when this is its whole range.
@@ -68,7 +72,7 @@ impl<'a> Read<'a> {
         if let Some(fact) = self.known_input.get() { return fact; }
         let fact = match self.column {
             Some(c) => c.input_fact(),
-            None => input::input_fact(&self.values),
+            None => input::input_fact(self.view()),
         };
         self.known_input.set(Some(fact));
         fact
@@ -90,15 +94,15 @@ impl<'a> Read<'a> {
 
 /// The values of `col`'s rows `[start, end)` as `f64` — borrowed for a float64 column;
 /// any other is converted over those rows only.
-fn convert(col: &Column, start: usize, end: usize) -> Result<Cow<'_, [f64]>> {
+fn convert<'a>(frame: Frame<'_>, col: &'a Column, start: usize, end: usize) -> Result<Cow<'a, [f64]>> {
     if let Some(v) = col.as_f64() {
         return Ok(Cow::Borrowed(&v[start..end]));
     }
     if (start, end) == (0, col.len()) {
-        return Ok(Cow::Owned(indicator_f64_values(col)?));
+        return Ok(Cow::Owned(indicator_f64_values(frame, col)?));
     }
     let rows = col.slice(start, end)?;
-    Ok(Cow::Owned(indicator_f64_values(&rows)?))
+    Ok(Cow::Owned(indicator_f64_values(frame, &rows)?))
 }
 
 /// A read-only frame and the chain outputs available for the same rows. Slicing
@@ -108,6 +112,7 @@ pub(crate) struct Frame<'a> {
     data: &'a DataFrame,
     slots: &'a [Column],
     offset: usize,
+    storage: Option<&'a AdmittedWorkspace>,
 }
 
 impl<'a> From<&'a DataFrame> for Frame<'a> {
@@ -126,14 +131,67 @@ impl std::ops::Deref for Frame<'_> {
 
 impl<'a> Frame<'a> {
     pub(crate) fn with_slots(data: &'a DataFrame, slots: &'a [Column]) -> Self {
-        Self { data, slots, offset: 0 }
+        Self { data, slots, offset: 0, storage: None }
+    }
+
+    pub(crate) fn with_storage(mut self, storage: Option<&'a AdmittedWorkspace>) -> Self {
+        self.storage = storage;
+        self
+    }
+
+    pub(crate) fn storage(self) -> Option<&'a AdmittedWorkspace> {
+        self.storage
+    }
+
+    pub(crate) fn alloc<T>(self, count: usize, role: &'static str) -> Result<Vec<T>> {
+        match self.storage {
+            Some(workspace) => workspace.alloc_vec(count),
+            None => volas_core::reserve_rows(count, role),
+        }
+    }
+
+    pub(crate) fn repeat<T: Copy>(self, value: T, count: usize, role: &'static str) -> Result<Vec<T>> {
+        let mut values = self.alloc(count, role)?;
+        values.resize(count, value);
+        Ok(values)
+    }
+
+    pub(crate) fn reserve<T>(self, values: &mut Vec<T>, additional: usize, role: &'static str) -> Result<()> {
+        match self.storage {
+            Some(workspace) => workspace.reserve(values, additional, 0),
+            None => {
+                volas_core::admit_storage::<T>(values.len().saturating_add(additional), role)?;
+                volas_core::reserve_row_storage(additional, role, |n| values.try_reserve_exact(n))
+            }
+        }
+    }
+
+    pub(crate) fn complete_rows(self, inputs: &[Input]) -> Result<CompleteRows> {
+        match self.storage {
+            Some(workspace) => CompleteRows::try_of(inputs, *workspace),
+            None => Ok(CompleteRows::of(inputs)),
+        }
+    }
+
+    pub(crate) fn gather<'b>(self, rows: &CompleteRows, values: &'b [f64]) -> Result<Cow<'b, [f64]>> {
+        match self.storage {
+            Some(workspace) => rows.try_gather(values, *workspace),
+            None => Ok(rows.gather(values)),
+        }
+    }
+
+    pub(crate) fn scatter(self, rows: &CompleteRows, n: usize, values: Vec<f64>) -> Result<Vec<f64>> {
+        match self.storage {
+            Some(workspace) => rows.try_scatter(n, values, *workspace),
+            None => Ok(rows.scatter(n, values)),
+        }
     }
 
     pub(crate) fn sliced<'b>(self, data: &'b DataFrame) -> Frame<'b>
     where
         'a: 'b,
     {
-        Frame { data, slots: self.slots, offset: self.offset + (data.origin() - self.data.origin()) }
+        Frame { data, slots: self.slots, offset: self.offset + (data.origin() - self.data.origin()), storage: self.storage }
     }
 
     pub(crate) fn slot(self, slot: usize) -> (&'a Column, usize) {
@@ -263,6 +321,10 @@ impl<'a> Operands<'a> {
         self.len
     }
 
+    pub(crate) fn frame(&self) -> Frame<'a> {
+        self.df
+    }
+
     /// The first frame row this reads (`0` unless it reads a trailing window).
     pub(crate) fn start(&self) -> usize {
         self.start
@@ -312,13 +374,13 @@ impl<'a> Operands<'a> {
     fn read(&self, slot: usize, resolve: impl FnOnce() -> Result<Read<'a>>) -> Result<&Read<'a>> {
         let cell = &self.reads[slot];
         if let Some(read) = cell.get() {
-            self.fit(slot, read.values.len(), self.len)?;
+            self.fit(slot, read.view().len(), self.len)?;
             return Ok(read);
         }
         if self.over {
             return Err(VolasError::Value(format!("internal error: series argument #{slot} was not read before the rerun")));
         }
-        let read = resolve().and_then(|r| self.fit(slot, r.values.len(), self.len).map(|()| r));
+        let read = resolve().and_then(|r| self.fit(slot, r.view().len(), self.len).map(|()| r));
         let read = read.inspect_err(|err| { let _ = self.error.set(err.clone()); })?;
         Ok(cell.get_or_init(|| read))
     }
@@ -331,9 +393,36 @@ impl<'a> Operands<'a> {
                 let (col, offset) = self.df.slot(output);
                 self.read_column(col, offset + self.start, offset + self.end)
             },
+            Some(Node::Scalar(number)) => {
+                let value = match *number {
+                    Number::Float(value) => value,
+                    Number::Int(value) => {
+                        if !volas_core::numeric::in_f64_domain(value) {
+                            return Err(volas_core::numeric::outside_f64_domain(value, "an indicator input"));
+                        }
+                        value as f64
+                    }
+                };
+                let key = value.to_bits();
+                let existing = self.reads().find_map(|(_, read)| read.literal.as_ref()
+                    .filter(|(bits, _)| *bits == key)
+                    .map(|(_, values)| Rc::clone(values)));
+                let values = match existing {
+                    Some(values) => values,
+                    None => Rc::new(self.df.repeat(value, self.end - self.start, "literal operand values")?),
+                };
+                let literal = Some((key, values));
+                Ok(Read { literal, ..Read::prepared(Cow::Borrowed(&[]), None) })
+            }
             Some(node) => {
-                let col = execute_node(self.operand_frame()?, node)?;
-                Ok(Read::prepared(Cow::Owned(indicator_f64_values(&col)?), col.known_input_fact()))
+                let col = evaluate_node(self.operand_frame()?, node)?;
+                let fact = col.known_input_fact();
+                let values = if col.as_f64().is_some() {
+                    col.into_f64_vec()?
+                } else {
+                    indicator_f64_values(self.df, &col)?
+                };
+                Ok(Read::prepared(Cow::Owned(values), fact))
             }
             None => self.column_read(slot, default),
         }
@@ -348,9 +437,9 @@ impl<'a> Operands<'a> {
     }
 
     fn read_column(&self, col: &'a Column, start: usize, end: usize) -> Result<Read<'a>> {
-        let values = convert(col, start, end)?;
+        let values = convert(self.df, col, start, end)?;
         Ok(match (start, end) == (0, col.len()) {
-            true => Read { values, column: Some(col), known_input: Cell::new(None) },
+            true => Read { values, literal: None, column: Some(col), known_input: Cell::new(None) },
             false => Read::prepared(values, col.known_input_fact().and_then(InputFact::subrange)),
         })
     }
@@ -400,7 +489,7 @@ impl<'a> Operands<'a> {
                 let read = self.read(slot, || {
                     let node = operand(self.series, slot)
                         .ok_or_else(|| VolasError::Value("a boolean series argument is required".into()))?;
-                    let col = execute_node(self.operand_frame()?, node)?;
+                    let col = evaluate_node(self.operand_frame()?, node)?;
                     require_numeric(&col)?;
                     // Truth only distinguishes zero from nonzero, so even an int64
                     // outside the arithmetic f64 domain converts without losing truth.
@@ -492,6 +581,10 @@ impl<'a> Operands<'a> {
     /// record of what it reads, at no computing cost.
     pub(crate) fn probe(&self) {
         self.probing.set(true);
+    }
+
+    pub(crate) fn probing(&self) -> bool {
+        self.probing.get()
     }
 
     /// The inputs read, by slot.

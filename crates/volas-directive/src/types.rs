@@ -344,20 +344,14 @@ pub struct Ast {
     continuation: Continuation,
     resume_rows: usize,
     resume_inputs: usize,
-    working_buffers: usize,
-    max_row_bytes: usize,
-    max_anchor_bytes: usize,
 }
 
 impl Ast {
     // Only the binder publishes executable trees; this constructor is crate-private.
     pub(crate) fn bound(root: BoundNode) -> Self {
-        let continuation = crate::exec_resume::plan(&root);
+        let continuation = crate::exec_resume::continuation_for(&root);
         let (resume_rows, resume_inputs) = crate::lookback::resume_rows(&continuation);
-        let working_buffers = crate::exec_resume::working_buffers(&root, &continuation);
-        let max_row_bytes = crate::exec_resume::max_row_bytes(&root, &continuation);
-        let max_anchor_bytes = crate::exec_resume::max_anchor_bytes(&continuation);
-        Self { root, continuation, resume_rows, resume_inputs, working_buffers, max_row_bytes, max_anchor_bytes }
+        Self { root, continuation, resume_rows, resume_inputs }
     }
 
     /// Read the validated root. A detached clone is not an executable directive.
@@ -371,16 +365,7 @@ impl Ast {
     /// when finite-window nodes read their carried tails from state.
     pub fn resume_inputs(&self) -> usize { self.resume_inputs }
 
-    /// Simultaneous 8-byte row buffers required to evaluate or replay this directive.
-    pub(crate) fn working_buffers(&self) -> usize { self.working_buffers }
 
-    /// Worst-case newly materialized bytes per row, precomputed at binding so
-    /// admission avoids walking the AST on ordinary frames.
-    pub(crate) fn max_row_bytes(&self) -> usize { self.max_row_bytes }
-
-    /// Worst-case bytes per periodic anchor (including warm-up tails and composition peaks),
-    /// precomputed at binding so admission stays O(1) on ordinary frames.
-    pub(crate) fn max_anchor_bytes(&self) -> usize { self.max_anchor_bytes }
 }
 
 impl PartialEq for Ast {

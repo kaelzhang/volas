@@ -31,8 +31,11 @@ fn stoch_fastk_rows<const BOUNDED: bool, const COMPLETE: bool>(high: &[f64], low
     }
     // One fused pass for max(high) and min(low) instead of two separate van Herk sweeps
     // (NaN while a window holds a missing high / low).
-    let (hh, ll) = kernels::rolling_max_min(high, low, period);
-    (0..close.len()).map(|i| fastk_value::<BOUNDED>(close[i], hh[i], ll[i])).collect()
+    let (mut hh, ll) = kernels::rolling_max_min(high, low, period);
+    for ((hi, lo), &value) in hh.iter_mut().zip(ll).zip(close) {
+        *hi = fastk_value::<BOUNDED>(value, *hi, lo);
+    }
+    hh
 }
 
 /// Raw %K from a close and its window's extremes `hh` / `ll`: [`fastk`], missing when any
@@ -373,7 +376,6 @@ pub fn stochrsi_fastk_with(close: &[f64], rsi_period: usize, fastk_period: usize
 /// StochRSI's raw K from the already computed RSI line, shared with state capture.
 pub fn stochrsi_from_rsi(rsi: &[f64], fastk_period: usize) -> Vec<f64> {
     let n = rsi.len();
-    let mut fk = vec![f64::NAN; n];
     // Skip RSI's warm-up and place the stochastic values back at their original
     // rows. Finite RSI values are bounded, but the tail can still contain NaNs.
     // The generic tracker must test completeness before using its short path.
@@ -389,9 +391,15 @@ pub fn stochrsi_from_rsi(rsi: &[f64], fastk_period: usize) -> Vec<f64> {
         } else {
             stoch_fastk_rows::<true, false>(tail, tail, tail, fastk_period)
         };
-        fk[start..].copy_from_slice(&fk_tail);
+        if start == 0 {
+            return fk_tail;
+        }
+        let mut fk = Vec::with_capacity(n);
+        fk.resize(start, f64::NAN);
+        fk.extend(fk_tail);
+        return fk;
     }
-    fk
+    vec![f64::NAN; n]
 }
 
 /// Default STOCHRSI `.d` (`rsi=14, fastk=5, fastd=3, SMA`) with the stochastic
@@ -607,6 +615,14 @@ pub fn stoch_state_admits(stages: &[(usize, usize)], state: &[f64]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_already_complete_rsi_series_keeps_its_first_stochastic_window() {
+        let values = stochrsi_from_rsi(&[1.0, 2.0, 1.0], 2);
+        assert!(values[0].is_nan());
+        assert_eq!(values[1].to_bits(), 100.0f64.to_bits());
+        assert_eq!(values[2].to_bits(), 0.0f64.to_bits());
+    }
 
     fn ohlc(n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
         let close: Vec<f64> = (0..n).map(|i| 100.0 + i as f64).collect();

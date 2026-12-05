@@ -155,16 +155,16 @@ fn chain_capture_and_resume_refuse_huge_zero_col_frame() {
 
     for expr in ["ema:5@(1)", "ma:5@(1)", "avgprice@(1),(1),(1),(1)", "ma:5@(ema:5@(1))"] {
         let node = parse(expr).unwrap();
-        let state = initial_state(&small, &node, small.height()).expect("small state");
+        let state = initial_state(&small, &node, small.height()).unwrap().expect("small state");
         assert!(
-            execute_resume(&huge, &node, &state, 20, huge.height(), 0).is_none(),
+            matches!(execute_resume(&huge, &node, &state, 20, huge.height(), 0), Err(VolasError::Memory(_))),
             "{expr}: resume over huge zero-column frame must decline without aborting"
         );
     }
 
     let chain = parse("ma:5@(ema:5@(1))").unwrap();
-    assert!(initial_state(&huge, &chain, huge.height()).is_none());
-    assert_eq!(capture_states(&huge, &chain), (None, None));
+    assert!(matches!(initial_state(&huge, &chain, huge.height()), Err(VolasError::Memory(_))));
+    assert!(matches!(capture_states(&huge, &chain), Err(VolasError::Memory(_))));
 }
 
 #[test]

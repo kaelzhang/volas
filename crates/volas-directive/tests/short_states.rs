@@ -29,14 +29,15 @@ fn every_command_publishes_safe_short_history_states() {
                     values[..total - n].fill(f64::NAN);
                     sparse.set_column(name, Column::f64(values)).unwrap();
                 }
-                let (got, _, _) = execute_with_states(&sparse, &node).unwrap();
+                let (got, _, _) = execute_with_states(&sparse, &node)
+                    .unwrap_or_else(|error| panic!("sparse {text} n={n}: {error}"));
                 assert!(same(&got.to_f64_vec().unwrap(), &execute(&sparse, &node).unwrap().to_f64_vec().unwrap()), "sparse {text} n={n}");
             }
             let (got, after, _) = execute_with_states(&head, &node).unwrap();
             assert!(same(&got.to_f64_vec().unwrap(), &execute(&head, &node).unwrap().to_f64_vec().unwrap()), "{text} n={n}");
             if let Some(state) = after {
                 let next = frame(n + 1);
-                if let Some((tail, _)) = execute_resume(&next, &node, &state, n, n+1, 0) {
+                if let Some((tail, _)) = execute_resume(&next, &node, &state, n, n+1, 0).unwrap() {
                     assert!(same(&tail.to_f64_vec().unwrap(), &execute(&next, &node).unwrap().to_f64_vec().unwrap()[n..]), "{text} n={n}");
                 }
             }

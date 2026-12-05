@@ -418,6 +418,13 @@ impl MaterializationPlan {
         self.peak_bytes() == 0
     }
 
+    /// Register one reusable workspace with retained output and transient scratch.
+    pub fn push_workspace(&mut self, persistent: u128, transient: u128) -> super::WorkspaceSlot {
+        let output = self.push(BufferKind::Overhead { bytes: persistent }, SharingMode::Owned, Lifetime::Persistent);
+        let scratch = self.push(BufferKind::Overhead { bytes: transient }, SharingMode::Owned, Lifetime::Transient { stage: 0 });
+        super::WorkspaceSlot::new((output, persistent), (scratch, transient))
+    }
+
     /// Admit this plan against `budget`, committing persistent bytes only if
     /// `budget.committed() + self.peak_bytes() <= budget.limit()`.
     #[inline]
