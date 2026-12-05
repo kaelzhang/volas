@@ -225,22 +225,28 @@ impl SlidingCorrel {
     pub fn step(
         &mut self, i: usize, period: usize, x: &[f64], y: &[f64], k: (f64, f64),
     ) -> f64 {
-        if self.next != Some(i + 1) {
-            if let Some(next) = self.next.filter(|next| *next <= i && i - *next < period) {
-                for row in next..=i {
-                    self.advance(row, period, x, y, k);
+        crate::fma_dispatch! {
+        #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
+        fn step_correlation(this: &mut SlidingCorrel, i: usize, period: usize, x: &[f64], y: &[f64], k: (f64, f64)) -> f64 {
+            if this.next != Some(i + 1) {
+                if let Some(next) = this.next.filter(|next| *next <= i && i - *next < period) {
+                    for row in next..=i {
+                        this.advance(row, period, x, y, k);
+                    }
+                } else {
+                    let start = i + 1 - period;
+                    this.totals = SlidingPairSums::from_window(x, y, start, i);
+                    this.exps_x.rebuild(start, i, &|j| x[j]);
+                    this.exps_y.rebuild(start, i, &|j| y[j]);
+                    this.shifted = None;
+                    this.anchor = k;
+                    this.next = Some(i + 1);
                 }
-            } else {
-                let start = i + 1 - period;
-                self.totals = SlidingPairSums::from_window(x, y, start, i);
-                self.exps_x.rebuild(start, i, &|j| x[j]);
-                self.exps_y.rebuild(start, i, &|j| y[j]);
-                self.shifted = None;
-                self.anchor = k;
-                self.next = Some(i + 1);
             }
+            this.read_current(i, period, x, y)
         }
-        self.read_current(i, period, x, y)
+        }
+        step_correlation(self, i, period, x, y, k)
     }
 
     /// Maintain a previously activated recovery through an ordinary clean row.
@@ -298,6 +304,7 @@ impl SlidingCorrel {
         self.shifted = Some(shifted);
     }
 
+    #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
     fn read_current(&mut self, i: usize, period: usize, x: &[f64], y: &[f64]) -> f64 {
         let p = period as f64;
         if let Some((ex, ey)) = self.units(CORREL_WIN_SPAN) {
@@ -515,39 +522,45 @@ impl SlidingBeta {
         plain_return: &impl Fn(usize) -> (f64, f64, bool),
         wide_return: &impl Fn(usize) -> (Quotient, Quotient),
     ) {
-        // Callers invoke `step` only on clean windows (`bad == 0`), so consecutive
-        // calls guarantee both entering return `j` and leaving return `j - period` are complete.
-        let (ax, ay, _) = plain_return(j);
-        let (ox, oy, _) = plain_return(j - period);
-        match &mut self.mode {
-            BetaMode::Scaled { ex, ey, sums } => {
-                charge(1);
-                let (ex_v, ey_v) = (*ex, *ey);
-                for (s, t) in sums.iter_mut().zip(beta_scaled_terms(shift(ax, -ex_v), shift(ay, -ey_v))) {
-                    s.add(t);
+        crate::fma_dispatch! {
+        #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
+        fn slide_beta(this: &mut SlidingBeta, j: usize, period: usize, n_returns: usize, plain_return: &impl Fn(usize) -> (f64, f64, bool), wide_return: &impl Fn(usize) -> (Quotient, Quotient)) {
+            // Callers invoke `step` only on clean windows (`bad == 0`), so consecutive
+            // calls guarantee both entering return `j` and leaving return `j - period` are complete.
+            let (ax, ay, _) = plain_return(j);
+            let (ox, oy, _) = plain_return(j - period);
+            match &mut this.mode {
+                BetaMode::Scaled { ex, ey, sums } => {
+                    charge(1);
+                    let (ex_v, ey_v) = (*ex, *ey);
+                    for (s, t) in sums.iter_mut().zip(beta_scaled_terms(shift(ax, -ex_v), shift(ay, -ey_v))) {
+                        s.add(t);
+                    }
+                    for (s, t) in sums.iter_mut().zip(beta_scaled_terms(shift(ox, -ex_v), shift(oy, -ey_v))) {
+                        s.sub(t);
+                    }
+                    if !sums.iter().all(Csum::is_exact) {
+                        this.promote_wide(j, period, n_returns, plain_return, wide_return);
+                        return;
+                    }
                 }
-                for (s, t) in sums.iter_mut().zip(beta_scaled_terms(shift(ox, -ex_v), shift(oy, -ey_v))) {
-                    s.sub(t);
+                BetaMode::Wide(wb) => {
+                    charge(1);
+                    let (rx, ry) = wide_return(j);
+                    wb.add(rx, ry);
+                    let (rx, ry) = wide_return(j - period);
+                    wb.sub(rx, ry);
                 }
-                if !sums.iter().all(Csum::is_exact) {
-                    self.promote_wide(j, period, n_returns, plain_return, wide_return);
-                    return;
+                BetaMode::Exact(exact) => {
+                    charge(2);
+                    exact.update(wide_return(j - period), false);
+                    exact.update(wide_return(j), true);
                 }
             }
-            BetaMode::Wide(wb) => {
-                charge(1);
-                let (rx, ry) = wide_return(j);
-                wb.add(rx, ry);
-                let (rx, ry) = wide_return(j - period);
-                wb.sub(rx, ry);
-            }
-            BetaMode::Exact(exact) => {
-                charge(2);
-                exact.update(wide_return(j - period), false);
-                exact.update(wide_return(j), true);
-            }
+            this.next_j = j + 1;
         }
-        self.next_j = j + 1;
+        }
+        slide_beta(self, j, period, n_returns, plain_return, wide_return)
     }
 
     #[cold]

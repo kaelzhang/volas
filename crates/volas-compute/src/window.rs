@@ -314,14 +314,12 @@ pub fn sem(data: &[f64], window: usize, min_periods: usize, ddof: usize) -> Resu
     Ok(present_var(data, window, min_periods, ddof, 1, |v, n| (v / n as f64).sqrt()))
 }
 
-volas_numeric::fma_dispatch! {
 /// Mean absolute deviation about the window mean (TradingView `ta.dev`):
 /// `mean(|x - mean(x)|)` over the present values — the dispersion measure CCI
 /// is built on, and the one statistic missing from var/std/sem.
 pub fn dev(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
     Ok(order::dev(data, window, min_periods))
-}
 }
 
 #[inline(always)]

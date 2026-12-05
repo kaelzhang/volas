@@ -741,3 +741,31 @@ mod leading_missing_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::{MaStage, RecursiveKind, StepRows};
+
+    #[test]
+    fn a_recursive_seed_without_enough_values_leaves_the_kernel_untouched() {
+        let mut kernel = [7.0];
+        assert_eq!(RecursiveKind::Ema.seed(2, &[1.0], &mut kernel), None);
+        assert_eq!(kernel, [7.0]);
+    }
+
+    #[test]
+    fn advancing_a_stage_without_its_seeded_kernel_writes_no_words() {
+        let mut next = [7.0, 8.0];
+        let rows = StepRows::Contiguous(&[1.0, 2.0, 3.0]);
+        assert_eq!(RecursiveKind::Ema.advance(2, 2, &[2.0], rows, &mut next), None);
+        assert_eq!(next, [7.0, 8.0]);
+    }
+
+    #[test]
+    fn scaling_rejects_a_truncated_recursive_stage() {
+        let stage = MaStage::ema(2);
+        let initial = stage.initial(2, 0).unwrap();
+        assert!(stage.admits_chained(&initial));
+        assert!(stage.scale_chained_state(&initial[..initial.len() - 1], 1).is_none());
+    }
+}

@@ -35,13 +35,15 @@ impl FramedPoints {
         self.rows.iter().copied().zip(self.words.iter())
     }
     pub fn capture(&mut self, encoder: &FrameEncoder, end: usize, kernel: &[f64]) -> volas_core::Result<()> {
-        let Some(width) = encoder.encoded_size(end, kernel) else { return Ok(()); };
-        if self.words.write(width, |words| encoder.write(end, kernel, words))? {
-            volas_core::reserve_row_storage(self.rows.len().saturating_add(1), "checkpoint snapshots", |_| {
-                self.rows.try_reserve(1)
-            })?;
-            self.rows.push(end);
-        }
+        let Some(layout) = encoder.layout(end, kernel) else { return Ok(()); };
+        self.words.write(layout.2, |words| {
+            encoder.write(end, layout, words)?;
+            Ok(true)
+        })?;
+        volas_core::reserve_row_storage(self.rows.len().saturating_add(1), "checkpoint snapshots", |_| {
+            self.rows.try_reserve(1)
+        })?;
+        self.rows.push(end);
         Ok(())
     }
     /// Append a chain already formed through this owner's chain framing helpers.
@@ -544,21 +546,18 @@ impl<'a> FrameEncoder<'a> {
         }
     }
 
-    pub fn encoded_size(&self, end: usize, kernel: &[f64]) -> Option<usize> {
-        self.layout(end, kernel).map(|(_, _, size, _, _)| size)
-    }
-
     pub fn try_capture(&self, end: usize, kernel: &[f64]) -> volas_core::Result<Option<Vec<f64>>> {
+        let Some(layout) = self.layout(end, kernel) else { return Ok(None); };
         let mut words = Vec::new();
-        Ok(self.write(end, kernel, &mut words)?.then_some(words))
+        self.write(end, layout, &mut words)?;
+        Ok(Some(words))
     }
 
     pub fn capture(&self, end: usize, kernel: &[f64]) -> Option<Vec<f64>> {
         self.try_capture(end, kernel).ok().flatten()
     }
 
-    fn write(&self, end: usize, kernel: &[f64], words: &mut Vec<f64>) -> volas_core::Result<bool> {
-        let Some((reach, count, size, header, kernel)) = self.layout(end, kernel) else { return Ok(false); };
+    fn write(&self, end: usize, (reach, count, size, header, kernel): FrameLayout<'_>, words: &mut Vec<f64>) -> volas_core::Result<()> {
         let available = self.count_at(end);
         let rows = match self.rows.as_deref() {
             Some(volas_compute::missing::CompleteRows::Kept(rows)) => Some(&rows[available - count..available]),
@@ -577,7 +576,7 @@ impl<'a> FrameEncoder<'a> {
         }
         // The fixed layout already includes every slot's zeroed scratch span.
         words.resize(start + size, 0.0);
-        Ok(true)
+        Ok(())
     }
 
 }

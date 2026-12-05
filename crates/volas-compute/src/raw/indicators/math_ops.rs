@@ -1,5 +1,4 @@
 use volas_numeric::exact::Csum;
-use crate::guard::{RowGuard, Unguarded};
 use crate::pass::StateSink;
 use crate::missing;
 
@@ -80,7 +79,7 @@ fn capture_overflows<S: StateSink>(_: &S, origin: usize, rows: usize) -> bool {
 
 fn sum_pass_with_finiteness<const INTERNAL: bool>(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> (Vec<f64>, bool) {
     if capture_overflows(states, origin, data.len()) { return (vec![f64::NAN; data.len()], true); }
-    let (out, finite) = sum_with::<Unguarded, INTERNAL>(data, period, origin, states);
+    let (out, finite) = sum_with(data, period, origin, states);
     if finite {
         (out, true)
     } else {
@@ -176,50 +175,34 @@ fn sum_nonfinite<const INTERNAL: bool>(data: &[f64], period: usize, origin: usiz
 }
 
 /// The sliding sum under a row guard; also returns whether the total stayed finite.
-fn sum_with<G: RowGuard, const INTERNAL: bool>(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> (Vec<f64>, bool) {
+fn sum_with(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> (Vec<f64>, bool) {
     let n = data.len();
     let mut out = vec![f64::NAN; n];
     if period == 0 || period > n {
         return (out, true);
     }
-    let mut guard = G::default();
     let mut finite = true;
     let mut total = Csum::default();
     for (i, &x) in data[..period - 1].iter().enumerate() {
-        if guard.enter(!crate::missing::is_missing(x)) {
-            total.add(x);
-        }
-        states.record(i, n, |out| crate::guard::Slide::append_components(out, [total], guard.bad(), origin + i + 1));
+        total.add(x);
+        states.record(i, n, |out| crate::guard::Slide::append_components(out, [total], 0, origin + i + 1));
     }
     let mut trailing = 0;
     #[allow(clippy::explicit_counter_loop)] // numeric kernel: explicit counter kept for hot-path codegen stability
     for i in (period - 1)..n {
         let x = data[i];
-        if guard.enter(!crate::missing::is_missing(x)) {
-            total.add(x);
-        }
+        total.add(x);
         if !total.is_exact() {
-            // the fast pass stops re-summing once a non-finite row has poisoned it (the
-            // careful pass recomputes every row); the careful pass always re-sums
+            // Once a non-finite row poisons the sum, the caller uses the careful pass.
             finite &= total.value().is_finite();
-            if finite || !guard.counts(false) {
-                let window = data[i + 1 - period..=i].iter().copied();
-                total = Csum::of(window.filter(|&x| guard.counts(!crate::missing::is_missing(x))));
+            if finite {
+                total = Csum::of(data[i + 1 - period..=i].iter().copied());
                 finite &= total.is_exact();
             }
         }
-        out[i] = if guard.clean() {
-            total.value()
-        } else if INTERNAL {
-            data[i + 1 - period..=i].iter().sum()
-        } else {
-            f64::NAN
-        };
-        let old = data[trailing];
-        if guard.leave(!crate::missing::is_missing(old)) {
-            total.sub(old);
-        }
-        states.record(i, n, |out| crate::guard::Slide::append_components(out, [total], guard.bad(), origin + i + 1));
+        out[i] = total.value();
+        total.sub(data[trailing]);
+        states.record(i, n, |out| crate::guard::Slide::append_components(out, [total], 0, origin + i + 1));
         trailing += 1;
     }
     (out, finite && total.value().is_finite())

@@ -880,3 +880,34 @@ fn binary_ops_reject_unequal_lengths() {
     // equal lengths still pass the check
     assert_eq!(i2.binary(&i2, BinOp::Add).unwrap(), Column::i64(vec![2, 4]));
 }
+
+#[test]
+fn string_views_render_both_boolean_values() {
+    assert_eq!(Column::bool(vec![true, false]).to_string_vec(), ["True", "False"]);
+}
+
+#[test]
+fn string_views_render_the_datetime_epoch() {
+    let dt = Column::datetime(vec![0]);
+    assert_eq!(dt.to_string_vec(), ["1970-01-01 00:00:00"]);
+}
+
+#[test]
+fn history_join_admits_an_exact_integer_at_the_float_boundary() {
+    let integer = 1_i64 << 53;
+    let a = Column::i64(vec![integer]);
+    let b = Column::f64(vec![0.5]);
+    a.check_join_lossless(&b).unwrap();
+    assert_eq!(a.join_lossless(&b).unwrap().as_f64().unwrap(), [integer as f64, 0.5]);
+}
+
+#[test]
+fn history_join_rejects_the_first_inexact_integer_above_the_float_boundary() {
+    let integer = (1_i64 << 53) + 1;
+    let float = Column::f64(vec![0.5]);
+    let exact_check = float.check_join_lossless(&Column::i64(vec![integer]));
+    assert!(matches!(
+        exact_check,
+        Err(crate::VolasError::DType(message)) if message == "9007199254740993 is not exactly representable as F64",
+    ));
+}
