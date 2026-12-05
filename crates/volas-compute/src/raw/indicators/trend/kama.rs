@@ -14,7 +14,7 @@ use crate::raw::smoothing;
 /// could not hold its sum) so a window's efficiency ratio is its own however long the
 /// slide — which is also why it does not depend on `_origin`, the frame's position
 /// every kernel takes. Every path — this, [`kama_final_state`], [`kama_resume`],
-/// [`kama_resume_one`] — advances by the one [`kama_bar`].
+/// [`kama_resume_one`] — advances by the same [`kama_update`].
 pub fn kama(data: &[f64], period: usize, _origin: usize) -> Vec<f64> {
     kama_pass(data, period, _origin, &mut ())
 }
@@ -38,13 +38,24 @@ fn kama_pass_rows<const BOUNDED: bool, S: crate::pass::StateSink>(data: &[f64], 
     }
     // The caller runs KAMA on the complete rows of its input (see `crate::missing`).
     let mut k = KamaState::seed(tail, period);
-    for today in period..tail.len() {
-        out[start + today] = kama_bar::<BOUNDED>(tail, period, today, &mut k);
+    let mut record = |today, k: KamaState| {
         states.record_sized(start + today, n, KAMA_STATE, |out| {
             let at = out.len();
             out.resize(at + KAMA_STATE, 0.0);
             k.write_state(&mut out[at..]);
         });
+    };
+    out[start + period] = kama_bar::<BOUNDED>(tail, period, period, &mut k);
+    record(period, k);
+    let changes = tail.array_windows().zip(tail[period..].array_windows());
+    for (offset, ((&[old_prev, old], &[prev, price]), result)) in
+        changes.zip(&mut out[start + period + 1..]).enumerate()
+    {
+        let slide = [price_change(old_prev, old), price_change(prev, price)];
+        *result = kama_update::<BOUNDED>(&mut k, [old, price], Some(slide), || {
+            &tail[offset + 1..=offset + period + 1]
+        });
+        record(offset + period + 1, k);
     }
     out
 }
@@ -105,15 +116,23 @@ fn price_change(prev: f64, next: f64) -> f64 {
 /// `today`.
 #[inline]
 fn kama_bar<const BOUNDED: bool>(data: &[f64], period: usize, today: usize, k: &mut KamaState) -> f64 {
-    if today != period {
-        k.sum_roc1.slide(change(data, today - period), change(data, today));
-    }
-    if today == period || !k.sum_roc1.is_exact() {
-        k.sum_roc1 = volatility(data, today, period);
-    }
     let start = today - period;
-    k.kama = kama_step::<BOUNDED>(k.kama, data[today], data[start], k.sum_roc1.value(),
-        || kama_sc_wide(&data[start..=today]));
+    let slide = (start != 0).then(|| [change(data, start), change(data, today)]);
+    kama_update::<BOUNDED>(k, [data[start], data[today]], slide, || &data[start..=today])
+}
+
+// Keep the compensated sum and EMA activity in registers across the batch loop.
+#[inline(always)]
+fn kama_update<'a, const BOUNDED: bool>(
+    k: &mut KamaState, [old, price]: [f64; 2], slide: Option<[f64; 2]>, window: impl Fn() -> &'a [f64],
+) -> f64 {
+    if let Some([outgoing, incoming]) = slide {
+        k.sum_roc1.slide(outgoing, incoming);
+    }
+    if slide.is_none() || !k.sum_roc1.is_exact() {
+        k.sum_roc1 = volatility(window());
+    }
+    k.kama = kama_step::<BOUNDED>(k.kama, price, old, k.sum_roc1.value(), || kama_sc_wide(window()));
     k.kama
 }
 
@@ -143,8 +162,8 @@ fn kama_step<const BOUNDED: bool>(
     if BOUNDED { smoothing::ema_blend_plain(prev, x, sc) } else { smoothing::ema_blend(prev, x, sc) }
 }
 
-fn volatility(data: &[f64], row: usize, period: usize) -> Csum {
-    Csum::of((row + 1 - period..=row).map(|j| change(data, j)))
+fn volatility(window: &[f64]) -> Csum {
+    Csum::of(window.array_windows().map(|&[prev, price]| price_change(prev, price)))
 }
 
 /// Fit each difference and their sum before reading the scale-free efficiency.
@@ -323,7 +342,7 @@ fn repair_row(
     for (i, ((prev, sum), comp)) in averages.iter_mut().zip(sums).zip(comps).enumerate() {
         let period = lo + i;
         let total = if comp.is_nan() {
-            let v = volatility(data, row, period);
+            let v = volatility(&data[row - period..=row]);
             [*sum, *comp] = v.state();
             v.value()
         } else {
