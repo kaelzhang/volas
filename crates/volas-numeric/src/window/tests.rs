@@ -39,19 +39,6 @@ mod moved_tests {
     }
 
     #[test]
-    fn tas_zero_is_its_own_at_ordinary_levels_and_scales_below_one() {
-        // at a level of 1 or more: TA-Lib's `|x| < 1e-14`
-        for level in [1.0, -3.0, 1e300, f64::NAN] {
-            assert!(negligible(9e-15, level) && negligible(-9e-15, level) && negligible(0.0, level));
-            assert!(!negligible(1e-14, level) && !negligible(f64::NAN, level));
-        }
-        // below: relative to the level, a zero always negligible
-        assert!(!negligible(9e-15, 0.5) && negligible(4e-15, 0.5));
-        assert!(negligible(0.0, 0.0) && !negligible(1e-320, 0.0) && !negligible(1e-310, 1e-300));
-        assert!(negligible(1e-315, 1e-300));
-    }
-
-    #[test]
     fn shifts_and_exponents_scale_exactly() {
         assert_eq!(shift(3.0, 2), 12.0);
         assert_eq!(shift(1.0, 2000), f64::INFINITY);

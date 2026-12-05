@@ -731,7 +731,7 @@ fn resum_exactly<const K: usize>(sums: &mut [Csum; K], rows: impl Iterator<Item 
 // at least `u·|K|` (a double's spacing exceeds `u` times its magnitude), so `u|K| ≤ R`,
 // and a window spanning `R` has `C ≥ R²/2`: within `(36n + 2)·u` **relative**. A flat
 // window has `d = 0` and `Σd = 0` exactly: `C` is exactly `0`. A covariance is bounded
-// the same way against `sqrt(Cxx·Cyy)`. The full statement is the indicator input documentation.
+// the same way against `sqrt(Cxx·Cyy)`.
 
 /// The row (index into the rows of the series, row `i` at absolute position `pos`) whose
 /// value shifts a `period`-row window ending at row `i`: its anchor row, the one whose
@@ -800,7 +800,7 @@ const COMOMENT_FILTER: f64 = 1.0 / 1_099_511_627_776.0;
 /// exact constant `c` is `(c, 0)`), and `Σab` as the total of `sab` (the products' sums
 /// split as [`two_prod`] splits each product, or one exact sum).
 ///
-/// The raw moments cancel: at a price level of `12345` a variance of `1e-12` is lost
+/// The raw moments cancel: at a common offset of `12345` a variance of `1e-12` is lost
 /// in rounding entirely. So the difference is formed from the sums' canonical words
 /// ([`Csum::words`]): the high words' difference rounded once by FMA, plus the
 /// low-order terms — within an ulp of itself plus `~2⁻¹⁰⁴` of the terms' magnitude —

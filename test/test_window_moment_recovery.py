@@ -235,3 +235,20 @@ def test_window_256_direct_path_agrees_with_sliding_path(power):
     assert sliding_s.rolling(300, min_periods=256).skew().iloc[-1] == pytest.approx(
         direct_s.rolling(256).skew().iloc[-1], rel=1e-12, abs=1e-12
     )
+
+
+@pytest.mark.parametrize('append', [False, True])
+def test_correl_keeps_exact_self_correlation_in_wide_recovery(append):
+    # The squared spread exceeds float64, and the three distinct powers need
+    # three sum words. The final window is nonconstant and identical on both sides.
+    large, medium, small = (math.ldexp(1.0, e) for e in (600, 480, 360))
+    closes = [large, large, medium]
+    directive = 'correl:3@close,peer'
+    if append:
+        frame = DataFrame({'close': closes, 'peer': closes})
+        frame[directive]
+        frame.append({'close': small, 'peer': small})
+    else:
+        closes.append(small)
+        frame = DataFrame({'close': closes, 'peer': closes})
+    assert frame[directive].iloc[-1] == 1.0

@@ -1,4 +1,4 @@
-//! Amortized segment recovery for two-series rolling statistics (`correl`, `beta`).
+//! Amortized segment recovery for rolling correlation and regression slopes.
 
 
 use super::{
@@ -163,13 +163,14 @@ impl SlidingPairSums {
         if xx.parts().0 <= 0.0 || yy.parts().0 <= 0.0 {
             return 0.0;
         }
-        let divisor = xx.sqrt() * yy.sqrt();
+        // Avoid rounding an equal variance through two square roots and a product.
+        let divisor = if xx == yy { xx } else { xx.sqrt() * yy.sqrt() };
         self.sxy.comoment_divided_by_wide(&self.sx, &self.sy, p, divisor).clamp(-1.0, 1.0)
     }
 }
 
-/// Single-window `correl` recovery using the exact same `CORREL_WIN_SPAN` rule as
-/// [`SlidingCorrel`], so `correl_step` and batch `correl` agree bit for bit.
+/// Recover Pearson correlation over one window. The scale selection matches
+/// [`SlidingCorrel`] so that streaming and window reads agree bit for bit.
 #[cold]
 #[inline(never)]
 pub fn correl_window_recover(x: &[f64], y: &[f64], k: (f64, f64)) -> f64 {
@@ -266,7 +267,7 @@ impl SlidingCorrel {
             Self::update_shifted(shifted, old, k, -1.0);
             Self::update_shifted(shifted, new, k, 1.0);
         } else if self.units(CORREL_RETAIN_SPAN).is_some() {
-            self.build_shifted(i + 1 - period, i, x, y);
+            self.shifted = Some(Self::build_shifted(i + 1 - period, i, x, y, self.anchor));
         }
         self.next = Some(i + 1);
     }
@@ -289,34 +290,32 @@ impl SlidingCorrel {
 
     #[cold]
     #[inline(never)]
-    fn build_shifted(&mut self, start: usize, i: usize, x: &[f64], y: &[f64]) {
+    fn build_shifted(start: usize, i: usize, x: &[f64], y: &[f64], anchor: (f64, f64)) -> [WideSum; 3] {
         charge(i + 1 - start);
         let mut shifted = std::array::from_fn(|_| WideSum::default());
         for j in start..=i {
-            Self::update_shifted(&mut shifted, (x[j], y[j]), self.anchor, 1.0);
+            Self::update_shifted(&mut shifted, (x[j], y[j]), anchor, 1.0);
         }
-        self.shifted = Some(shifted);
+        shifted
     }
 
     fn read_current(&mut self, i: usize, period: usize, x: &[f64], y: &[f64]) -> f64 {
         let p = period as f64;
         if let Some((ex, ey)) = self.units(CORREL_WIN_SPAN) {
-            if self.shifted.is_none() {
-                self.build_shifted(i + 1 - period, i, x, y);
-            }
-            if let Some(shifted) = &self.shifted {
-                let sums = [
-                    shifted_csum(&self.totals.sx, ex),
-                    shifted_csum(&self.totals.sy, ey),
-                    shifted_csum(&shifted[0], 2 * ex),
-                    shifted_csum(&shifted[1], 2 * ey),
-                    shifted_csum(&shifted[2], ex + ey),
-                ];
-                if let [Some(sx), Some(sy), Some(xx), Some(yy), Some(xy)] = sums {
-                    let anchor = (shift(self.anchor.0, -ex), shift(self.anchor.1, -ey));
-                    if let Some(value) = correl_read_shifted(&[sx, sy, xx, yy, xy], anchor, p) {
-                        return value;
-                    }
+            let shifted = self.shifted.get_or_insert_with(|| {
+                Self::build_shifted(i + 1 - period, i, x, y, self.anchor)
+            });
+            let sums = [
+                shifted_csum(&self.totals.sx, ex),
+                shifted_csum(&self.totals.sy, ey),
+                shifted_csum(&shifted[0], 2 * ex),
+                shifted_csum(&shifted[1], 2 * ey),
+                shifted_csum(&shifted[2], ex + ey),
+            ];
+            if let [Some(sx), Some(sy), Some(xx), Some(yy), Some(xy)] = sums {
+                let anchor = (shift(self.anchor.0, -ex), shift(self.anchor.1, -ey));
+                if let Some(value) = correl_read_shifted(&[sx, sy, xx, yy, xy], anchor, p) {
+                    return value;
                 }
             }
         }
@@ -397,7 +396,7 @@ fn csum_pair_to_wide(s: Csum, exp: i32) -> WideSum {
     w
 }
 
-/// Amortized O(n) recovery for rolling `beta` over return indices `j`.
+/// Amortized O(n) recovery of the rolling regression slope of the second series on the first.
 pub struct SlidingBeta {
     mode: BetaMode,
     next_j: usize,
@@ -415,8 +414,8 @@ impl Default for SlidingBeta {
 }
 
 impl SlidingBeta {
-    /// Ensure recovery state covers return window `[j + 1 - period ..= j]`
-    /// and return `beta = cross / variance` (bit-identical to `beta_recover`).
+    /// Advance to window `[j + 1 - period ..= j]` and read its slope as cross-deviation
+    /// divided by the first series’ squared deviation.
     pub fn step(
         &mut self,
         j: usize,
@@ -728,6 +727,23 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn sliding_correlation_skips_nonfinite_rows_in_the_shifted_sums() {
+        let rows = [1.0, f64::INFINITY, 2.0];
+        let mut correl = SlidingCorrel::default();
+        assert_eq!(correl.step(2, 3, &rows, &rows, (1.0, 1.0)), 1.0);
+    }
+
+    #[test]
+    fn sliding_correlation_rejects_a_sum_that_needs_three_words() {
+        // All three terms fit the scale span, but no pair of f64 words can
+        // represent their sum. The exact wide covariance equals its variance.
+        let rows = [1.0, shift(1.0, -120), shift(1.0, -240)];
+        let mut correl = SlidingCorrel::default();
+        assert_eq!(correl.step(2, 3, &rows, &rows, (0.0, 0.0)), 1.0);
+        assert_eq!(correl_window_recover(&rows, &rows, (0.0, 0.0)), 1.0);
+    }
 
     #[test]
     fn shifted_sum_declines_a_unit_that_overflows_its_words() {

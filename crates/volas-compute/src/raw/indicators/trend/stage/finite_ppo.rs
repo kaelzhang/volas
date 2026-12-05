@@ -1,6 +1,7 @@
 //! Finite moving-average PPO and BIAS recovery for cancellation into
 //! subnormals and near-`MIN_POSITIVE` boundaries, amortized O(n) in batch.
 
+use volas_numeric::ieee::MOMENT_LOWEST;
 use volas_numeric::window::{SlidingSum, SlidingWideSum, SlidingWma};
 use super::{FiniteKind, MaKind, MaStage};
 use super::super::cascade::trima_windows;
@@ -8,13 +9,9 @@ use super::super::ma::wma_weight_sum;
 use super::super::{percent_oscillator, percent_oscillator_in_place};
 use volas_numeric::wide::{Wide, WideSum};
 
-/// Below `2^-960`, a finite moving average or its `mean_of_words` remainder can
-/// enter subnormal arithmetic and lose precision or round to zero / `MIN_POSITIVE`.
-const TINY_FLOOR: f64 = f64::from_bits((1023 - 960) << 52);
-
 #[inline(always)]
 fn needs_wide_ppo(fast: f64, slow: f64) -> bool {
-    !fast.is_nan() && !slow.is_nan() && (fast.abs() < TINY_FLOOR || slow.abs() < TINY_FLOOR)
+    !fast.is_nan() && !slow.is_nan() && (fast.abs() < MOMENT_LOWEST || slow.abs() < MOMENT_LOWEST)
 }
 
 /// Percentage oscillator `100 * (fast - slow) / slow` in wide arithmetic,

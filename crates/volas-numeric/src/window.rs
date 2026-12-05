@@ -6,7 +6,7 @@
 //! for the next segment of `W` rows (or doubling segments `max(i, 64)` for
 //! expanding windows), rebuilds the sliding sums once in `O(W)`, and slides
 //! `O(1)` per row for the segment. Where no common scale holds the segment
-//! (e.g. extreme spikes mixed with ordinary prices), it slides compressed
+//! (e.g. extreme spikes mixed with ordinary values), it slides compressed
 //! `WideSum` expansions whose reads combine a bounded number of top words.
 //! At most `O(1)` rebuilds occur per `W` rows, so total work is `O(n)`.
 

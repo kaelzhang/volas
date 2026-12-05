@@ -488,6 +488,11 @@ mod tests {
         assert!(mean(&[f64::INFINITY, f64::NEG_INFINITY]).is_nan());
     }
 
+    #[test]
+    fn quantile_between_equal_infinities_is_infinite() {
+        assert_eq!(sorted_quantile(&[f64::INFINITY, f64::INFINITY], 0.5), f64::INFINITY);
+    }
+
     fn nan() -> f64 {
         f64::NAN
     }

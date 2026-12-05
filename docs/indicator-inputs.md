@@ -273,7 +273,10 @@ covers every such window, on every path (full computation, resume, live append):
 So `ma`, `wma`, `trima`, `cci`, `boll` / `bbw`, `stddev`, `var`, `correl`, `beta` and the
 `linearreg` family return, for prices near `1e-200` or `1e200`, the ordinary result
 scaled by their degree; `stddev` is a number where `var` itself overflows (`inf`) or
-underflows; `correl` does not depend on either input's scale. The window API
+underflows; `correl` does not depend on either input's scale. The wide `correl`
+recovery divides by the shared variance when the two variances are equal.
+A recovered nonconstant series correlated with itself can then keep its exact 1.
+The window API
 (`rolling` / `expanding` `var` / `std` / `sem` / `skew` / `kurt`, `ewm` `var` / `std` / `cov` / `corr`)
 and the whole-column `var` / `std` / `sem` / `skew` / `kurt` / `cov` / `corr`
 follow the same rule for finite inputs. Whole-column covariance retains each
@@ -324,8 +327,8 @@ every magnitude a float holds, on every path:
 - **Sums and compositions near `1.8e308`** — a typical price `(h + l + c)/3`, a pivot or
   CDP level `2·PP − L`, an SMA seed `Σx / n`, DEMA's `2·e1 − e2`, an EMA step
   `(x − prev)·k + prev` between opposite extremes, `price · volume` in VWMA / MFI / EFI,
-  the window sums of CMF / VR / BRAR / Vortex / CHOP. The `volas-compute` range module
-  owns the numerical rules for these cases:
+  the window sums of CMF / VR / BRAR / Vortex / CHOP. The indicator kernels use
+  `volas-numeric` for shared floating-point arithmetic, scaling, and sliding sums:
   - VWMA and MFI recover from a subnormal or overflowing price-volume product
     or subtotal by carrying exponents through the ratio. A zero product from a
     zero operand keeps its ordinary interpretation.

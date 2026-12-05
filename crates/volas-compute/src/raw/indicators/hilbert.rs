@@ -13,6 +13,8 @@
 //! plain (unfused) arithmetic, so results are bit-identical to a TA-Lib 0.6.4 build that
 //! does not contract `x*y + z` into FMA, on every platform. Warm-up entries are `NaN`.
 
+use volas_numeric::ieee::MOMENT_LOWEST;
+
 mod engine;
 use engine::*;
 
@@ -789,7 +791,7 @@ impl MamaState {
     #[cold]
     fn rescale(&mut self, price: f64, core_scale: ScalePower) {
         let top = self.value(false).abs().max(self.value(true).abs()).max(price.abs());
-        let scale = if top != 0.0 && top < PRICE_LOW { ScalePower::RAISED }
+        let scale = if top != 0.0 && top < MOMENT_LOWEST { ScalePower::RAISED }
             else if !core_scale.is_plain() || top > PRICE_HIGH { ScalePower::LOWERED } else { ScalePower::PLAIN };
         if scale != self.scale {
             self.mama = scale.convert(self.mama, self.scale);
