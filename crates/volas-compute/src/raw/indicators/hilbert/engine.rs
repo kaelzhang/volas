@@ -3,14 +3,10 @@
 //! DC-phase accumulator, and the per-bar core (`ht_core`) every HT indicator
 //! derives from. Internal to the `hilbert` module (items are `pub(super)`).
 
+use volas_numeric::ieee::{MOMENT_LOWEST, ORDINARY_HIGH, ORDINARY_LOW};
 use volas_numeric::scale::ScalePower;
 use std::f64::consts::PI;
 use std::sync::OnceLock;
-
-/// The ordinary magnitudes of the discriminator's terms, `[2⁻³⁸⁰, 2⁴⁸⁰]`: their
-/// products neither overflow nor underflow (see [`HtCoreState::discriminate`]).
-const TERM_LOW: f64 = f64::from_bits((1023 - 380) << 52);
-const TERM_HIGH: f64 = f64::from_bits((1023 + 480) << 52);
 
 /// Hilbert weighting coefficients (`ta_utility.h`'s `DO_HILBERT_TRANSFORM`).
 pub(super) const A: f64 = 0.0962;
@@ -239,7 +235,6 @@ pub(super) const CORE_STATE_LEN: usize = 3 + 1 + 1 + 40 + 6 + 4 + 4;
 /// live state and its subsequent inputs, then raise each price-valued output.
 const SPREAD_LIMIT: i32 = 1100;
 pub(super) const PRICE_HIGH: f64 = f64::from_bits((1023 + 1000) << 52);
-pub(super) const PRICE_LOW: f64 = f64::from_bits((1023 - 960) << 52);
 const PRICE_HISTORY: usize = SMOOTH_PRICE_SIZE + 4;
 
 impl HtCoreState {
@@ -351,7 +346,7 @@ impl HtCoreState {
             return if self.lowered.is_plain() { self.change_scale(ScalePower::LOWERED) } else { 0 };
         }
         if self.lowered.is_plain() { return 0; }
-        if self.quiet == PRICE_HISTORY && price != 0.0 && price.abs() < PRICE_LOW {
+        if self.quiet == PRICE_HISTORY && price != 0.0 && price.abs() < MOMENT_LOWEST {
             return self.change_scale(ScalePower::PLAIN);
         }
         self.quiet = (self.quiet + 1).min(PRICE_HISTORY);
@@ -369,7 +364,7 @@ impl HtCoreState {
     #[inline(always)]
     fn discriminate(&mut self, i2: f64, q2: f64) {
         let m = i2.abs().max(q2.abs());
-        if self.spread.is_plain() && (m == 0.0 || (TERM_LOW..=TERM_HIGH).contains(&m)) {
+        if self.spread.is_plain() && (m == 0.0 || (ORDINARY_LOW..=ORDINARY_HIGH).contains(&m)) {
             self.re = (0.2 * ((i2 * self.prev_i2) + (q2 * self.prev_q2))) + (0.8 * self.re);
             self.im = (0.2 * ((i2 * self.prev_q2) - (q2 * self.prev_i2))) + (0.8 * self.im);
         } else {
@@ -385,7 +380,7 @@ impl HtCoreState {
     #[cold]
     #[inline(never)]
     fn discriminate_spread(&mut self, i2: f64, q2: f64, m: f64) {
-        let ordinary = |m: f64| m == 0.0 || (TERM_LOW..=TERM_HIGH).contains(&m) || m.is_nan();
+        let ordinary = |m: f64| m == 0.0 || (ORDINARY_LOW..=ORDINARY_HIGH).contains(&m) || m.is_nan();
         let prior = -self.spread.exponent();
         let mut spread = if ordinary(m) {
             0

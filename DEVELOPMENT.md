@@ -127,8 +127,9 @@ Pushing the tag triggers `.github/workflows/release.yml`, which:
 - builds + smoke-tests the wheels and the sdist, then publishes to **PyPI**
   (Trusted Publishing / OIDC);
 - publishes the **Rust crates** to crates.io in dependency order (the
-  `publish-crates` job runs `make cargo-publish`). `volas-python` is
-  `publish = false`; the `volas` facade goes last.
+  `publish-crates` job runs `make cargo-publish`). `volas-numeric` goes first
+  because the other workspace crates use its numeric primitives. The `volas`
+  facade goes last, and `volas-python` is marked `publish = false`.
 
 The workflow is the only publish path. It runs on a pushed tag and on no other
 event; it builds with the repository's Rust toolchain and maturin pins, installs each
@@ -145,7 +146,9 @@ make cargo-publish DRY=1    # package and verify the workspace without uploading
 ```
 
 The wheels and the sdist carry `THIRD-PARTY-LICENSES.txt`, the licence notices of the
-Rust crates the extension links. After a dependency change, regenerate it with
+third-party Rust crates the extension links, including `num-bigint` through
+`volas-numeric`. Each published workspace crate carries the project’s MIT license.
+After a dependency change, regenerate the bundled inventory with
 `python scripts/third_party_licenses.py`; the test suite fails while it is out of
 date.
 

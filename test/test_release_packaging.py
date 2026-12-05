@@ -74,7 +74,7 @@ def test_every_publishable_crate_ships_the_project_license(tmp_path):
         if package["id"] in workspace["workspace_members"]
         and (package["publish"] is None or "crates-io" in package["publish"])
     ]
-    assert packages
+    assert "volas-numeric" in {package["name"] for package in packages}
     selection = [f"--package={package['name']}" for package in packages]
     target = tmp_path / "target"
     subprocess.run(
@@ -106,6 +106,7 @@ def test_every_shipped_source_file_is_fingerprinted(tmp_path):
     with tarfile.open(next(tmp_path.glob("*.tar.gz"))) as sdist:
         sdist_inputs = {member.name.split("/", 1)[1] for member in sdist if member.isfile()}
     assert sdist_inputs - covered == {"PKG-INFO"}
+    assert {"crates/volas-numeric/" + name for name in ("Cargo.toml", "LICENSE", "src/lib.rs")} <= sdist_inputs
     stub_sources = {
         "volas_rs/__init__.pyi": "volas_rs.pyi",
         "volas/_timestamp.pyi": "volas/_timestamp.pyi",
@@ -159,7 +160,7 @@ def test_the_third_party_notices_are_current_and_shipped():
     assert "THIRD-PARTY-LICENSES.txt" in PYPROJECT["project"]["license-files"]
     subprocess.run([sys.executable, "scripts/third_party_licenses.py", "--check"], cwd=ROOT, check=True)
     text = (ROOT / "THIRD-PARTY-LICENSES.txt").read_text()
-    for crate in ("arrow-array", "pyo3", "numpy", "ndarray"):
+    for crate in ("arrow-array", "pyo3", "numpy", "ndarray", "num-bigint"):
         assert f"\n{crate} " in text, crate
     assert "\nvolas-numeric " not in text and "\nvolas-core " not in text and "\npyo3-macros " not in text
 
@@ -202,3 +203,9 @@ def test_python_metadata_matches_locked_pyo3_and_build_matrices():
     for name, job in [("ci", "test"), ("release", "build-wheels")]:
         workflow = yaml.safe_load((ROOT / ".github/workflows" / f"{name}.yml").read_text())
         assert workflow["jobs"][job]["strategy"]["matrix"]["python-version"] == expected, name
+
+
+def test_release_docs_identify_the_numeric_crate_in_the_distribution():
+    release = (ROOT / "DEVELOPMENT.md").read_text().split("### Benchmark & web report", 1)[0]
+    assert re.search(r"`volas-numeric` (?:is published|goes) first", release)
+    assert "`num-bigint`" in release

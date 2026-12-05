@@ -181,6 +181,8 @@ add `volas-numeric` as a direct dependency in `Cargo.toml`. Import floating-poin
 `volas_numeric::quotient` according to the helper you use. Import decimal
 rounding from `volas_numeric::decimal` and CPU dispatch helpers from
 `volas_numeric::isa`. The dispatch macro is `volas_numeric::fma_dispatch!`.
+Indicator policies such as the directional-movement zero threshold live in
+`volas-compute`. The `volas-numeric` crate publishes shared arithmetic and statistics.
 
 Import whole-sample statistics from `volas_numeric::moments`. Pass `ddof = 1`
 for sample variance and sample standard deviation.

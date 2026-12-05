@@ -9,7 +9,7 @@
 // evaluation order — sums, ratios and the ADX average alike — so finite values agree to
 // the last bit at ordinary magnitudes. Finite-input overflow is carried in a wider scale.
 // TA-Lib's zero guards (`TA_IS_ZERO`, |x| < 1e-14) hold too — on the TR sum relative to
-// the bar's price level below 1 ([`volas_numeric::algebra::negligible`]): ±DI is 0 on a ~0 TR sum;
+// the bar's price level below 1 ([`negligible_tr`]): ±DI is 0 on a ~0 TR sum;
 // DX keeps its previous value on a ~0 TR sum or a ~0 DI sum, and ADX leaves its average
 // untouched there. Every sum steps with Wilder's running sum ([`smoothing::wilder_sum`]);
 // ADX averages DX with Wilder's average ([`smoothing::Wilder`]) — TA-Lib's arithmetic,
@@ -150,15 +150,37 @@ pub fn minus_dm_with(high: &[f64], low: &[f64], period: usize, bounded: bool) ->
     dm::<1>(high, low, period, bounded)
 }
 
+/// TA-Lib's zero test `|x| < 1e-14` (`TA_IS_ZERO`) on a quantity `x` of the price scale
+/// at a bar whose prices are of magnitude `level` — a sum of true ranges decayed by
+/// Wilder's smoothing, which never reaches an exact zero. At levels of magnitude `>= 1`
+/// it is TA-Lib's own test, bit for bit; below, the bound scales with the level
+/// (`1e-14·|level|`), so prices scaled by a power of two below 1 are decided alike at
+/// every scale. A zero is negligible at every level, a NaN never is (TA-Lib's
+/// unordered comparison); a NaN level reads as TA-Lib's. Quantities computed exactly
+/// (a bar's range, an exact window sum) test their zero exactly instead.
+#[inline(always)]
+fn negligible_tr(x: f64, level: f64) -> bool {
+    x.abs() < TA_ZERO && negligible_tr_below(x.abs(), level)
+}
+
+/// TA-Lib's absolute zero bound, `TA_IS_ZERO`'s `0.00000000000001`.
+const TA_ZERO: f64 = 1e-14;
+
+/// [`negligible_tr`] for `|x| < 1e-14`: whether it is below the bound at `level`.
+#[cold]
+fn negligible_tr_below(x: f64, level: f64) -> bool {
+    x == 0.0 || x < TA_ZERO * level.abs().min(1.0)
+}
+
 /// `100·(dm_sm/tr_sm)` (TA-Lib's order) with its ~0-TR guard, TA-Lib's own at the bar's
 /// `level` (its high) of magnitude 1 or more and scaled with it below
-/// ([`volas_numeric::algebra::negligible`]) — one row's ±DI, the one owner of that
+/// ([`negligible_tr`]) — one row's ±DI, the one owner of that
 /// rule for the full computation and the resumes. At period 1, TA-Lib publishes zero
 /// without reading TR when there is no directional movement. Keep that branch before
 /// division too: an arithmetic NaN TR must not turn an absent movement into NaN.
 #[inline]
 pub(super) fn di_val(dm_sm: f64, tr_sm: f64, period: usize, level: f64) -> f64 {
-    if (period == 1 && dm_sm == 0.0) || volas_numeric::algebra::negligible(tr_sm, level) {
+    if (period == 1 && dm_sm == 0.0) || negligible_tr(tr_sm, level) {
         0.0
     } else {
         volas_numeric::algebra::ratio_product(dm_sm, tr_sm, 100.0)
@@ -172,14 +194,14 @@ pub(super) fn di_val(dm_sm: f64, tr_sm: f64, period: usize, level: f64) -> f64 {
 /// resumes.
 #[inline]
 pub(super) fn dx_val(sp: f64, sm: f64, st: f64, level: f64) -> Option<f64> {
-    if volas_numeric::algebra::negligible(st, level) {
+    if negligible_tr(st, level) {
         return None;
     }
     let minus_di = 100.0 * (sm / st);
     let plus_di = 100.0 * (sp / st);
     let sum = minus_di + plus_di;
     // "is zero", like TA_IS_ZERO: a NaN sum is not, and its DX is NaN
-    if sum.abs() < 1e-14 { None } else { Some(100.0 * ((minus_di - plus_di).abs() / sum)) }
+    if sum.abs() < TA_ZERO { None } else { Some(100.0 * ((minus_di - plus_di).abs() / sum)) }
 }
 
 /// Keep the price guard in the same units as the carried TR, including its cap at 1.
@@ -424,6 +446,19 @@ pub use resume::*;
 mod tests {
     use super::*;
     use crate::raw::indicators::test_support::*;
+
+    #[test]
+    fn tas_zero_is_its_own_at_ordinary_levels_and_scales_below_one() {
+        // at a level of 1 or more: TA-Lib's `|x| < 1e-14`
+        for level in [1.0, -3.0, 1e300, f64::NAN] {
+            assert!(negligible_tr(9e-15, level) && negligible_tr(-9e-15, level) && negligible_tr(0.0, level));
+            assert!(!negligible_tr(1e-14, level) && !negligible_tr(f64::NAN, level));
+        }
+        // below: relative to the level, a zero always negligible
+        assert!(!negligible_tr(9e-15, 0.5) && negligible_tr(4e-15, 0.5));
+        assert!(negligible_tr(0.0, 0.0) && !negligible_tr(1e-320, 0.0) && !negligible_tr(1e-310, 1e-300));
+        assert!(negligible_tr(1e-315, 1e-300));
+    }
 
     /// Every directional resume, fed the carried Wilder accumulator(s) of a full compute
     /// over the head, reproduces the tail of a full compute over the whole input —

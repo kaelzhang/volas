@@ -41,11 +41,11 @@ impl Magnitude {
 }
 
 /// A positive exponent means the stored word is larger than the physical
-/// value by that power of two. Zero is ordinary price units.
+/// value by that power of two. Zero keeps the input units.
 ///
 /// Scales legitimately exceed the single-`f64` exponent range (~2099 bits) on
-/// long flat/zero runs because self-ratios (TRIX, TSI, SMI, Mass Index) and
-/// paired-scale ratios (KCW, PPO) cancel their common decay to stay finite.
+/// long runs of zero inputs. Ratios of values with a common decay remain
+/// representable because the common scaling cancels.
 /// Admission and growth therefore share the `i32` block ceiling (`0..=i32::MAX`
 /// multiples of `BLOCK`); `volas_numeric::ieee::shift` owns the O(1) saturation
 /// bound when projecting back to `f64`, and `Wide` carries an `i64` exponent.
@@ -108,7 +108,7 @@ impl ScalePower {
     }
 
     /// Called before the step with the peak of the live recurrence in its
-    /// current units and the next homogeneous input in price units.
+    /// current units and the next homogeneous input in its original units.
     #[inline(always)]
     pub fn ordinary_input(input: f64) -> bool {
         Magnitude::of(input).is_ordinary()
@@ -230,8 +230,8 @@ pub fn raise(x: f64) -> f64 {
     x * RAISE
 }
 
-/// Values of the price or volume scale carried through a recursion — a running total,
-/// a line and the averages of it — whose operands are finite but whose values may pass
+/// Homogeneous values carried through a recurrence whose operands are finite
+/// but whose intermediate results may pass
 /// `1.8e308` and come back. They are carried plainly while every one is a number; from a
 /// step whose plain values left the range they are carried lowered by `2⁶⁴` together
 /// ([`lower`]), and raised again once every lowered value is below `2⁹⁵⁸` (its plain
@@ -450,7 +450,7 @@ impl<const N: usize> ScaledState<N> {
     }
 }
 
-/// A running total of the price or volume scale (OBV, AD, PVT, WAD, ASI): finite terms
+/// A running total of finite terms
 /// whose total may pass `1.8e308` and come back ([`ScaledState`]).
 pub type Total = ScaledState<1>;
 

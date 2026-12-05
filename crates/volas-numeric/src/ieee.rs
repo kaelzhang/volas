@@ -15,7 +15,8 @@ pub const ORDINARY_LOW: f64 = f64::from_bits((1023 - 380) << 52);
 /// Upper bound (`2^480`) of the unscaled recursive/window ordinary band.
 pub const ORDINARY_HIGH: f64 = f64::from_bits((1023 + 480) << 52);
 
-/// Lowest trusted second moment (`2^-960`) before subnormal / tail loss.
+/// Lower magnitude guard (`2^-960`) for arithmetic that needs
+/// headroom before the subnormal range.
 pub const MOMENT_LOWEST: f64 = f64::from_bits((1023 - 960) << 52);
 
 /// Lower bound (`2^-240`) of the scale-free second-to-fourth moment band.
@@ -126,13 +127,23 @@ pub fn unbiased_exponent(x: f64) -> Option<i32> {
     if x == 0.0 || !x.is_finite() {
         return None;
     }
-    let bits = x.to_bits();
-    let biased = ((bits >> 52) & 0x7ff) as i32;
+    let (biased, frac) = binary64_fields(x);
     if biased == 0 {
-        let frac = bits & ((1u64 << 52) - 1);
         Some(-1074 + (63 - frac.leading_zeros() as i32))
     } else {
         Some(biased - 1023)
+    }
+}
+
+/// Integer significand and exponent `(m, e)` with `abs(x) = m · 2^e`.
+/// The caller must supply a finite value. Zero has significand zero.
+#[inline(always)]
+pub fn finite_parts(x: f64) -> (u64, i32) {
+    let (exponent, fraction) = binary64_fields(x);
+    if exponent == 0 {
+        (fraction, -1074)
+    } else {
+        (fraction | (1u64 << 52), exponent - 1075)
     }
 }
 
@@ -143,18 +154,22 @@ pub fn lsb_msb_exponent(x: f64) -> Option<(i32, i32)> {
     if x == 0.0 || !x.is_finite() {
         return None;
     }
-    let bits = x.to_bits();
-    let exp = ((bits >> 52) & 0x7ff) as i32;
-    let frac = bits & ((1u64 << 52) - 1);
-    if exp == 0 {
-        let lsb = -1074 + frac.trailing_zeros() as i32;
-        let msb = -1074 + (63 - frac.leading_zeros() as i32);
+    let (exponent, fraction) = binary64_fields(x);
+    if exponent == 0 {
+        let lsb = -1074 + fraction.trailing_zeros() as i32;
+        let msb = -1074 + (63 - fraction.leading_zeros() as i32);
         Some((lsb, msb))
     } else {
-        let sig = (1u64 << 52) | frac;
-        let lsb = exp - 1075 + sig.trailing_zeros() as i32;
-        Some((lsb, exp - 1023))
+        let significand = (1u64 << 52) | fraction;
+        let lsb = exponent - 1075 + significand.trailing_zeros() as i32;
+        Some((lsb, exponent - 1023))
     }
+}
+
+#[inline(always)]
+fn binary64_fields(x: f64) -> (i32, u64) {
+    let bits = x.to_bits();
+    (((bits >> 52) & 0x7ff) as i32, bits & ((1u64 << 52) - 1))
 }
 
 /// Greatest power of two not exceeding `|magnitude|`, clamped below at

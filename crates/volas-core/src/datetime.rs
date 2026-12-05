@@ -3,6 +3,8 @@
 
 use std::cmp::Ordering;
 
+use volas_numeric::ieee::finite_parts;
+
 use crate::column::CmpOp;
 use crate::error::{Result, VolasError};
 use crate::tz::Tz;
@@ -352,11 +354,8 @@ pub fn epoch_to_ns_f64(value: f64, unit: &str) -> Result<i64> {
         return Err(VolasError::Value(format!("{value} is not a finite epoch")));
     }
     // value = ±m · 2^e exactly (IEEE-754 binary64)
-    let bits = value.to_bits();
-    let field = ((bits >> 52) & 0x7ff) as i32;
-    let frac = (bits & ((1 << 52) - 1)) as i128;
-    let (m, e) = if field == 0 { (frac, -1074) } else { (frac | 1 << 52, field - 1075) };
-    let product = m * scale; // < 2^83
+    let (significand, e) = finite_parts(value);
+    let product = i128::from(significand) * scale; // < 2^83
     let magnitude = match e {
         // a normal float this large is ≥ 2^93 ns, far past the range
         e if e > 40 => None,
@@ -364,7 +363,7 @@ pub fn epoch_to_ns_f64(value: f64, unit: &str) -> Result<i64> {
         e => Some(shr_half_even(product, -e)),
     };
     magnitude
-        .map(|v| if bits >> 63 == 1 { -v } else { v })
+        .map(|v| if value.is_sign_negative() { -v } else { v })
         .map_or(Err(out_of_range()), instant_wide)
         .map_err(|_| epoch_out_of_range(value, unit))
 }

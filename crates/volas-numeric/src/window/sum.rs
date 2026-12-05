@@ -205,7 +205,7 @@ impl SlidingSum {
     }
 
     /// Materialize the post-drop unscaled `Csum` (current window minus `leaving`)
-    /// for `Order::AddReadDrop` continuation-state publication (`sum`, `cci`).
+    /// when the continuation state drops the outgoing value after the read.
     pub fn csum_state_without(&self, leaving: f64) -> Csum {
         if !leaving.is_finite() {
             return self.csum_state();

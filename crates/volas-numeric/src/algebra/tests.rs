@@ -118,3 +118,12 @@ fn scaled_ratio_product_cancels_opposite_quotient_exponents() {
     // The two quotients would round to zero and infinity separately.
     assert_eq!(scaled_ratio_product(low, high, high, low, 1.0), 1.0);
 }
+
+#[test]
+fn symmetric_mean_cancels_opposite_pairs_after_plain_rounding() {
+    let large = 2.0_f64.powi(54);
+    let rows = [1.0, large, -large, -1.0];
+    let plain = |[a, b, c, d]: [f64; 4]| (a + 2.0 * b + 2.0 * c + d) / 6.0;
+    assert_eq!(plain(rows), -1.0 / 6.0);
+    assert_eq!(symmetric_four_mean(rows, plain, f64::is_finite).to_bits(), 0);
+}

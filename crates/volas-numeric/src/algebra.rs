@@ -547,28 +547,6 @@ pub fn mean_of(rows: impl Iterator<Item = (f64, f64)>, n: f64) -> f64 {
     sum.divided_by(Wide::of(n))
 }
 
-/// TA-Lib's zero test `|x| < 1e-14` (`TA_IS_ZERO`) on a quantity `x` of the price scale
-/// at a bar whose prices are of magnitude `level` — a sum of true ranges decayed by
-/// Wilder's smoothing, which never reaches an exact zero. At levels of magnitude `>= 1`
-/// it is TA-Lib's own test, bit for bit; below, the bound scales with the level
-/// (`1e-14·|level|`), so prices scaled by a power of two below 1 are decided alike at
-/// every scale. A zero is negligible at every level, a NaN never is (TA-Lib's
-/// unordered comparison); a NaN level reads as TA-Lib's. Quantities computed exactly
-/// (a bar's range, an exact window sum) test their zero exactly instead.
-#[inline(always)]
-pub fn negligible(x: f64, level: f64) -> bool {
-    x.abs() < TA_ZERO && negligible_below(x.abs(), level)
-}
-
-/// TA-Lib's absolute zero bound, `TA_IS_ZERO`'s `0.00000000000001`.
-const TA_ZERO: f64 = 1e-14;
-
-/// [`negligible`] for `|x| < 1e-14`: whether it is below the bound at `level`.
-#[cold]
-fn negligible_below(x: f64, level: f64) -> bool {
-    x == 0.0 || x < TA_ZERO * level.abs().min(1.0)
-}
-
 /// A pass of a composition over rows `0..n` — a linear form of its operands (an
 /// average, a pivot level, a weighted mean), non-finite wherever an operand is —
 /// missing (NaN) in the warm-up rows before `start` and `plain(i)`, its expression,

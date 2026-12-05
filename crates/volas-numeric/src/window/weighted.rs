@@ -10,7 +10,7 @@ use super::{
     wide_mean_from_csum,
 };
 
-// --- SlidingWma (raw::indicators::trend::ma::wma) ---------------------------
+// --- Linear weights in observation order ---------------------------
 
 enum WmaMode {
     Scaled { exp: i32, sum: Csum, wsum: Csum },
@@ -193,7 +193,7 @@ impl SlidingWma {
     }
 }
 
-// --- SlidingLinear (raw::indicators::statistic::linreg) ---------------------
+// --- Linear regression ---------------------
 
 enum LinregMode {
     Scaled { exp: i32, sum_y: Csum, sum_xy: Csum },

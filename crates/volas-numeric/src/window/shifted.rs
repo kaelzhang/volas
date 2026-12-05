@@ -1,5 +1,5 @@
 //! Amortized O(n) exact sliding sums for anchor-shifted kernels
-//! (`dispersion`, `var`/`stddev`, `correl`, `beta`).
+//! for centred statistical moments.
 //!
 //! While all `K` running sums stay 2-word exact, updates stay in `[Csum; K]`.
 //! When a sum loses 2-word exactness (overflow or >106-bit span across rows),
@@ -167,7 +167,7 @@ impl<const K: usize> SlidingShiftedSums<K> {
     }
 
     /// Retire a valid outgoing row after reading (for `Order::AddReadDrop` kernels
-    /// like `var`/`stddev` and `beta`, whose state stores the post-drop rows).
+    /// when the carried state stores the post-drop rows).
     pub fn retire(&mut self, leaving: [f64; K]) {
         for (s, t) in self.sums.iter_mut().zip(leaving) {
             s.sub(t);

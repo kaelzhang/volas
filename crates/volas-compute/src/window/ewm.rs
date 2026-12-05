@@ -9,13 +9,12 @@ use super::{validate_alpha, validate_pair, WindowError};
 use crate::buf::build_f64;
 use crate::missing::is_missing;
 use volas_numeric::exact::{Center, Compensated, StepWeights};
-use volas_numeric::ieee::two_sum;
+use volas_numeric::ieee::{is_ordinary, two_sum};
 use volas_numeric::wide::Wide;
 
 // The mean can carry another weight before it enters the moment update.
 const MIN_MOMENT_WEIGHT: f64 = f64::from_bits((1023 - 100) << 52);
 const MIN_MEAN_WEIGHT: f64 = f64::from_bits((1023 - 156) << 52);
-const MIN_OBSERVATION: f64 = f64::from_bits((1023 - 380) << 52);
 // The smallest nonzero 1 - alpha. The native moment guard allows for this
 // much decay of a carried moment in one update.
 const MIN_DECAY: f64 = f64::from_bits((1023 - 53) << 52);
@@ -186,16 +185,6 @@ impl From<State<f64>> for State<Wide> {
     }
 }
 
-/// An ordinary observation leaves headroom for the weighted mean and for two
-/// deviations to be multiplied. The band excludes non-finite values too.
-#[inline(always)]
-fn ordinary(value: f64) -> bool {
-    const LOW: u64 = MIN_OBSERVATION.to_bits();
-    const HIGH: u64 = (1023 + 480) << 52;
-    let magnitude = value.abs().to_bits();
-    (magnitude == 0) | (magnitude.wrapping_sub(LOW) <= HIGH - LOW)
-}
-
 volas_numeric::fma_dispatch! {
     #[inline(never)]
     fn run[const PAIRED: bool, const CORRELATION: bool, const ADJUST: bool]::[PAIRED, CORRELATION, ADJUST](
@@ -211,7 +200,7 @@ volas_numeric::fma_dispatch! {
             let mut last = f64::NAN;
             let mut start = 0;
             for (row, ((slot, &xi), &yi)) in out.iter_mut().zip(x).zip(y).enumerate() {
-                let present = if PAIRED { ordinary(xi) & ordinary(yi) } else { ordinary(xi) };
+                let present = if PAIRED { is_ordinary(xi) & is_ordinary(yi) } else { is_ordinary(xi) };
                 if present {
                     state.seed::<PAIRED>(xi, yi);
                     last = state.read::<PAIRED>(moment, w);
@@ -229,7 +218,7 @@ volas_numeric::fma_dispatch! {
             }
 
             for (offset, ((slot, &xi), &yi)) in out[start..].iter_mut().zip(&x[start..]).zip(&y[start..]).enumerate() {
-                let present = if PAIRED { ordinary(xi) & ordinary(yi) } else { ordinary(xi) };
+                let present = if PAIRED { is_ordinary(xi) & is_ordinary(yi) } else { is_ordinary(xi) };
                 if present && (w.decay.0 == 0.0 || !state.near_underflow::<CORRELATION>())
                     && state.observe::<PAIRED, CORRELATION, ADJUST>(xi, yi, w)
                 {

@@ -1,4 +1,5 @@
 //! TTM Squeeze momentum and channel containment.
+use volas_numeric::ieee::MOMENT_LOWEST;
 use volas_numeric::wide::Wide;
 use volas_numeric::window::{FlatRun, SlidingVariance, SlidingWideSum};
 use crate::raw::{indicators as ind, kernels};
@@ -213,12 +214,12 @@ pub fn ttm_squeeze_on_with(
         let bb = bb_mult * sd[i];
         let kc = kc_mult * atr[i];
         let recover_sd = sd[i].is_infinite()
-            || (sd[i] < TINY_FLOOR && !flat_close.equal(i, n, close[i] + 0.0, |j| close[j]));
+            || (sd[i] < MOMENT_LOWEST && !flat_close.equal(i, n, close[i] + 0.0, |j| close[j]));
         let needs_wide = atr[i].is_infinite()
             || recover_sd
             || !bb.is_finite()
             || !kc.is_finite()
-            || (atr[i] < TINY_FLOOR && !flat_tr.equal(i, n, 0.0, |j| tr[j]))
+            || (atr[i] < MOMENT_LOWEST && !flat_tr.equal(i, n, 0.0, |j| tr[j]))
             || (bb.abs() <= f64::MIN_POSITIVE && bb_mult != 0.0 && sd[i] != 0.0)
             || (kc.abs() <= f64::MIN_POSITIVE && kc_mult != 0.0 && atr[i] != 0.0);
         if needs_wide {
@@ -232,8 +233,6 @@ pub fn ttm_squeeze_on_with(
         }
     }).collect()
 }
-
-const TINY_FLOOR: f64 = f64::from_bits((1023 - 960) << 52);
 
 struct SqueezeWidths {
     deviation: SlidingVariance,
@@ -253,7 +252,7 @@ impl SqueezeWidths {
         } else {
             Wide::of(sd)
         };
-        let atr = if atr.is_finite() && atr >= TINY_FLOOR {
+        let atr = if atr.is_finite() && atr >= MOMENT_LOWEST {
             Wide::of(atr)
         } else {
             self.range.step(i, |j| ind::tr_wide([high[j], low[j], close[j - 1]]));
