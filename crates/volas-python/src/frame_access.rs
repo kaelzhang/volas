@@ -32,8 +32,8 @@ struct Computed {
     directive: volas_core::Directive,
     reach: volas_core::Reach,
     col: Column,
-    state: Option<Vec<f64>>,
-    before: Option<Vec<f64>>,
+    state: Option<volas_core::dataframe::StateBuffer>,
+    before: Option<volas_core::dataframe::StateBuffer>,
     /// The checkpoints of its history at the anchor rows it passed.
     anchors: Vec<volas_core::Checkpoint>,
 }
@@ -485,7 +485,7 @@ impl PyDataFrame {
     ) -> PyResult<Computed> {
         let bound = node.as_ref();
         let (col, state, before, anchors) =
-            volas_directive::exec::execute_for_cache(frame, bound)
+            volas_directive::exec::execute_for_live_cache(frame, bound)
                 .map_err(value_err)?;
         Ok(Computed {
             canonical: storage.to_string(),
@@ -515,7 +515,7 @@ impl PyDataFrame {
             anchors,
         } = new;
         self.inner.set_computed_column(&canonical, col, directive, reach).map_err(pyerr)?;
-        self.inner.set_computed_states(&canonical, state, before);
+        self.inner.set_computed_buffers(&canonical, state, before);
         // computed over the binding frame from its row 0: the anchors its history passed
         self.inner.keep_computed_anchors(&canonical, anchors);
         self.record_write();

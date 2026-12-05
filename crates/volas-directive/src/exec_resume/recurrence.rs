@@ -258,14 +258,18 @@ impl<C: Recurrence> ResumeSession<C> {
         if let Some(session) = state.live::<Self>() {
             return codec.same_binding(session.codec).then_some(*session);
         }
-        let kernel = super::state::live_kernel(cmd, state)?;
-        let header = state[..HEADER_WORDS].try_into().ok()?;
+        Self::restore(cmd, codec, state)
+    }
+
+    fn restore(cmd: &super::BoundCommand, codec: C, words: &[f64]) -> Option<Self> {
+        let kernel = super::state::live_kernel(cmd, words)?;
+        let header = words[..HEADER_WORDS].try_into().ok()?;
         Some(Self { codec, live: codec.restore(kernel)?, header })
     }
 
     fn into_buffer(self, frame: Frame<'_>, resident: u128) -> Result<StateBuffer> {
         let mut slot = None;
-        StateBuffer::stage_live_in(&mut slot, self, frame.storage(), resident)?;
+        StateBuffer::stage_live_in(&mut slot, self, |_| Ok((frame.storage(), resident)))?;
         Ok(slot.expect("staged continuation"))
     }
 
@@ -278,6 +282,39 @@ impl<C: Recurrence> ResumeSession<C> {
             self.codec.advance(&mut self.live, data, values);
         }
     }
+}
+
+pub(super) fn cache_endpoints(
+    frame: Frame<'_>, node: &Ast, after: Option<Vec<f64>>, before: Option<Vec<f64>>,
+) -> Result<[Option<StateBuffer>; 2]> {
+    if let Continuation::Own(cmd) = node.continuation() {
+        let cmd = super::bound(cmd);
+        if let Some(codec) = codec(cmd.name, cmd.sub, cmd.args) {
+            return match codec {
+                Codec::Smoothing(codec) => open_endpoints(codec, frame, &cmd, after, before),
+                Codec::Volatility(codec) => open_endpoints(codec, frame, &cmd, after, before),
+            };
+        }
+    }
+    Ok([after.map(StateBuffer::from), before.map(StateBuffer::from)])
+}
+
+fn open_endpoints<C: Recurrence>(
+    codec: C, frame: Frame<'_>, cmd: &super::BoundCommand,
+    after: Option<Vec<f64>>, before: Option<Vec<f64>>,
+) -> Result<[Option<StateBuffer>; 2]> {
+    let open = |words: Vec<f64>, resident| {
+        let Some(session) = ResumeSession::restore(cmd, codec, &words) else {
+            return Ok(StateBuffer::from(words));
+        };
+        drop(words);
+        session.into_buffer(frame, resident)
+    };
+    let before_bytes = before.as_ref().map_or(0, |words| words.capacity() as u128 * 8);
+    let after = after.map(|words| open(words, before_bytes)).transpose()?;
+    let after_bytes = after.as_ref().map_or(0, StateBuffer::allocated_bytes);
+    let before = before.map(|words| open(words, after_bytes)).transpose()?;
+    Ok([after, before])
 }
 
 /// Whether this continuation can retain its active recurrence in the cache.
@@ -317,18 +354,19 @@ fn stage_step<C: Recurrence>(
     codec: C, cmd: &super::BoundCommand, df: Frame<'_>, node: &Ast, previous: &StateBuffer,
     next: &mut Option<StateBuffer>, values: [f64; 3], undo: u128,
 ) -> Result<Option<f64>> {
-    let session = continued!(ResumeSession::open(cmd, codec, previous));
-    let resident = previous.allocated_bytes() + undo;
-    let storage = if StateBuffer::can_reuse_live::<ResumeSession<C>>(next) {
-        None
-    } else if let Some(storage) = df.storage() {
-        Some(storage)
-    } else {
-        let occupied = resident + next.as_ref().map_or(0, StateBuffer::allocated_bytes);
-        Some(super::plan::DirectiveExecPlan::resume_storage_in(df, node, 1, codec.frame_words(), occupied)?)
-    };
-    let staged = StateBuffer::stage_live_in(next, session, storage, resident)?;
-    Ok(Some(advance_row(codec, &mut staged.live, values)))
+    let mut session = continued!(ResumeSession::open(cmd, codec, previous));
+    let value = advance_row(codec, &mut session.live, values);
+    StateBuffer::stage_live_in(next, session, |replaced| {
+        let resident = previous.allocated_bytes() + undo;
+        let storage = match df.storage() {
+            Some(storage) => storage,
+            None => super::plan::DirectiveExecPlan::resume_storage_in(
+                df, node, 1, codec.frame_words(), resident + replaced,
+            )?,
+        };
+        Ok((Some(storage), resident))
+    })?;
+    Ok(Some(value))
 }
 
 /// Values and the explicitly requested checkpoints from one cache continuation.
@@ -400,8 +438,8 @@ fn resume_cache_block<C: Recurrence>(
     }
     let before = advance(rows.len() - 1);
     let last = advance(rows.len());
-    StateBuffer::stage_live_in(&mut before_last, before, frame.storage(), resident)?;
-    StateBuffer::stage_live_in(&mut final_state, last, frame.storage(), resident)?;
+    StateBuffer::stage_live_in(&mut before_last, before, |_| Ok((frame.storage(), resident)))?;
+    StateBuffer::stage_live_in(&mut final_state, last, |_| Ok((frame.storage(), resident)))?;
     if let Some(snapshot) = marked.as_mut().filter(|_| mark == Some(rows.end)) {
         snapshot.extend_from_slice(last.snapshot().as_ref());
     }

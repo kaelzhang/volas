@@ -90,46 +90,37 @@ impl StateBuffer {
         (payload + size_of::<StateStorage>() + 2 * size_of::<usize>()) as u128
     }
 
-    #[doc(hidden)]
-    pub fn can_reuse_live<T: LiveState>(slot: &mut Option<Self>) -> bool {
-        slot.as_mut().and_then(Self::live_mut::<T>).is_some()
-    }
-
     /// Stage or reuse an exclusively owned slot. A shared slot keeps its frozen
-    /// state for the frame that holds it.
-    #[doc(hidden)]
-    pub fn stage_live<T: LiveState>(slot: &mut Option<Self>, state: T) -> crate::Result<&mut T> {
-        Self::stage_live_in(slot, state, None, 0)
-    }
-
-    /// Stage an activity from the caller's workspace alongside its live buffers.
+    /// state for the frame that holds it. Compute admission only when opening storage.
     #[doc(hidden)]
     pub fn stage_live_in<T: LiveState>(
-        slot: &mut Option<Self>, state: T, workspace: Option<AdmittedWorkspace>, resident: u128,
-    ) -> crate::Result<&mut T> {
-        if !Self::can_reuse_live::<T>(slot) {
-            return Self::open_live(slot, state, workspace, resident);
+        slot: &mut Option<Self>, state: T,
+        admission: impl FnOnce(u128) -> crate::Result<(Option<AdmittedWorkspace>, u128)>,
+    ) -> crate::Result<()> {
+        if let Some(buffer) = slot.as_mut().and_then(Self::live_mut::<T>) {
+            buffer.state = state;
+            buffer.frozen.take();
+            return Ok(());
         }
-        let buffer = slot.as_mut().and_then(Self::live_mut::<T>).expect("reusable live slot");
-        buffer.state = state;
-        buffer.frozen.take();
-        Ok(&mut buffer.state)
+        Self::open_live(slot, state, admission)
     }
 
     #[cold]
     #[inline(never)]
     fn open_live<T: LiveState>(
-        slot: &mut Option<Self>, state: T, workspace: Option<AdmittedWorkspace>, resident: u128,
-    ) -> crate::Result<&mut T> {
-        let bytes = resident + Self::live_bytes::<T>() as u128
-            + slot.as_ref().map_or(0, Self::allocated_bytes);
+        slot: &mut Option<Self>, state: T,
+        admission: impl FnOnce(u128) -> crate::Result<(Option<AdmittedWorkspace>, u128)>,
+    ) -> crate::Result<()> {
+        let replaced = slot.as_ref().map_or(0, Self::allocated_bytes);
+        let (workspace, resident) = admission(replaced)?;
+        let bytes = resident + Self::live_bytes::<T>() as u128 + replaced;
         match workspace {
             Some(workspace) => workspace.check(1, bytes)?,
             None => crate::admit_bytes(1, bytes, "live continuation state")?,
         }
         let live = Box::new(LiveBuffer { state, frozen: OnceLock::new() });
-        let buffer = slot.insert(Self(Arc::new(StateStorage::Live(live))));
-        Ok(&mut buffer.live_mut::<T>().expect("new live slot").state)
+        *slot = Some(Self(Arc::new(StateStorage::Live(live))));
+        Ok(())
     }
 
     fn live_mut<T: LiveState>(&mut self) -> Option<&mut LiveBuffer<T>> {
@@ -239,8 +230,10 @@ mod tests {
         let encodes = Arc::new(AtomicUsize::new(0));
         let activity = |value| Activity(value, Arc::clone(&encodes));
         let mut slot = Some(StateBuffer::from(vec![5.0]));
-        let stage = StateBuffer::stage_live(&mut slot, activity(1.0)).unwrap();
-        let address = stage as *mut Activity;
+        let admit = |_| Ok((None, 0));
+        StateBuffer::stage_live_in(&mut slot, activity(1.0), admit).unwrap();
+        let stage = &mut slot.as_mut().unwrap().live_mut::<Activity>().unwrap().state;
+        let address = stage as *mut Activity as *const Activity;
         stage.0 = 2.0;
         assert_eq!(encodes.load(Relaxed), 0);
         assert_eq!(slot.as_ref().unwrap().live::<Activity>().unwrap().0, 2.0);
@@ -252,14 +245,15 @@ mod tests {
         assert_eq!(&*frozen, &[2.0]);
         assert_eq!(encodes.load(Relaxed), 1);
 
-        let separate = StateBuffer::stage_live(&mut slot, activity(3.0)).unwrap();
-        let separate = separate as *mut Activity;
+        StateBuffer::stage_live_in(&mut slot, activity(3.0), admit).unwrap();
+        let separate = slot.as_ref().unwrap().live::<Activity>().unwrap() as *const Activity;
         assert_ne!(address, separate);
         assert_eq!(&*frozen, &[2.0]);
         assert_eq!(encodes.load(Relaxed), 1);
         assert_eq!(slot.as_ref().unwrap()[0], 3.0);
-        let reused = StateBuffer::stage_live(&mut slot, activity(4.0)).unwrap();
-        assert_eq!(separate, reused as *mut Activity);
+        StateBuffer::stage_live_in(&mut slot, activity(4.0), |_| panic!("admission on reused slot")).unwrap();
+        let reused = slot.as_ref().unwrap().live::<Activity>().unwrap() as *const Activity;
+        assert_eq!(separate, reused);
         assert_eq!(encodes.load(Relaxed), 2);
         assert_eq!(slot.as_ref().unwrap()[0], 4.0);
         assert_eq!(encodes.load(Relaxed), 3);

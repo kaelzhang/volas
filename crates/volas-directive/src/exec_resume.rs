@@ -55,6 +55,7 @@ pub use scalar::{execute_resume_step, ResumeScratch};
 pub use recurrence::{resume_cache, step_resume_cache, uses_resume_cache, CacheResume};
 pub(crate) use recurrence::volatility_values;
 pub use states::{capture as capture_states, execute_with_states, execute_with_states_and_anchors, execute_with_states_and_anchors_in, execute_for_cache, WithStates};
+pub use states::execute_for_live_cache;
 pub(crate) use window::composite_causal_pass;
 
 /// The command a continuation of `node` runs: a plain `Node::Command` (borrowed), or a

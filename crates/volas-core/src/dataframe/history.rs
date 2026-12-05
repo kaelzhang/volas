@@ -851,6 +851,16 @@ impl DataFrame {
         state: Option<Vec<f64>>,
         before_last: Option<Vec<f64>>,
     ) -> Result<()> {
+        self.continue_computed_buffers(name, from, tail,
+            state.map(StateBuffer::from), before_last.map(StateBuffer::from))
+    }
+
+    /// Publish replayed values with their resident cache endpoints.
+    #[doc(hidden)]
+    pub fn continue_computed_buffers(
+        &mut self, name: &str, from: usize, tail: &Column,
+        state: Option<StateBuffer>, before_last: Option<StateBuffer>,
+    ) -> Result<()> {
         let pos = self
             .column_pos(name)
             .filter(|_| self.computed.contains_key(name))
@@ -871,8 +881,8 @@ impl DataFrame {
         // a state describes the last row: a frame without rows carries none
         let last = meta.last_valid(origin);
         meta.state_at = last.unwrap_or(origin);
-        meta.state_before_last = before_last.filter(|_| height > 1 && state.is_some()).map(StateBuffer::from);
-        meta.state = state.filter(|_| last.is_some()).map(StateBuffer::from);
+        meta.state_before_last = before_last.filter(|_| height > 1 && state.is_some());
+        meta.state = state.filter(|_| last.is_some());
         #[cfg(debug_assertions)]
         self.debug_check();
         Ok(())

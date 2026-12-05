@@ -279,13 +279,13 @@ impl PyDataFrame {
         // (the rows before are exact — and a head-dropped slice's carried head is not
         // reproducible from its own rows).
         let (recomputed, state, before, anchors) =
-            volas_directive::exec::execute_for_cache(df, node).map_err(value_err)?;
+            volas_directive::exec::execute_for_live_cache(df, node).map_err(value_err)?;
         let from = if warm { vr } else { 0 };
         let tail = recomputed.slice(from, recomputed.len()).map_err(pyerr)?;
         self.inner
             .update_computed_tail(name, from, &tail)
             .map_err(pyerr)?;
-        self.inner.set_computed_states(name, state, before);
+        self.inner.set_computed_buffers(name, state, before);
         if since == origin {
             // a history computed from its start: the anchors it passed
             self.inner.keep_computed_anchors(name, anchors);
@@ -371,7 +371,7 @@ impl PyDataFrame {
             return self.replay_column(name, node, (row, height, since), None);
         }
         let (recomputed, state, before, anchors) =
-            volas_directive::exec::execute_for_cache(led, node).map_err(value_err)?;
+            volas_directive::exec::execute_for_live_cache(led, node).map_err(value_err)?;
         if since == led.origin() {
             // a history computed from its start: the anchors it passed
             self.inner.keep_computed_anchors(name, anchors);
@@ -379,7 +379,7 @@ impl PyDataFrame {
         let from = if warm { row } else { 0 };
         let tail = recomputed.slice(off + from, recomputed.len()).map_err(pyerr)?;
         self.inner
-            .continue_computed(name, from, &tail, state, before)
+            .continue_computed_buffers(name, from, &tail, state, before)
             .map_err(pyerr)
     }
 

@@ -14,6 +14,7 @@
 //! resume-versus-full matrices), so the values are too.
 
 use volas_core::{Column, DataFrame, Result};
+use volas_core::dataframe::StateBuffer;
 
 use crate::complete::into_f64;
 use crate::lookback::lookback;
@@ -31,7 +32,7 @@ pub type WithStates = (Column, Option<Vec<f64>>, Option<Vec<f64>>);
 /// Values, terminal states, and same-pass framed continuation snapshots.
 pub(super) type WithAnchors = (Column, Option<Vec<f64>>, Option<Vec<f64>>, Vec<(usize, volas_core::StateWords)>);
 /// Public result with checkpoints owned by the continuation representation.
-pub type WithCheckpoints = (Column, Option<Vec<f64>>, Option<Vec<f64>>, Vec<volas_core::Checkpoint>);
+pub type WithCheckpoints<T = Vec<f64>> = (Column, Option<T>, Option<T>, Vec<volas_core::Checkpoint>);
 
 fn scheduled_marks(df: &DataFrame, node: &Ast, want_anchors: bool, budget: &mut MemoryBudget) -> Result<AdmittedDirective> {
     let stop = if want_anchors { df.height() } else { 0 };
@@ -74,13 +75,29 @@ pub fn execute_with_states_and_anchors_in(df: &DataFrame, node: &Ast, budget: &m
 /// Cache execution requests anchors only for carried recursions. Every node in a
 /// chain shares that root request and the same continuation encoder.
 pub fn execute_for_cache(df: &DataFrame, node: &Ast) -> Result<WithCheckpoints> {
+    cache_pass(df, node, |_, after, before| Ok([after, before]))
+}
+
+/// Compute a cached column and prepare both endpoints for reuse by scalar refresh.
+#[doc(hidden)]
+pub fn execute_for_live_cache(df: &DataFrame, node: &Ast) -> Result<WithCheckpoints<StateBuffer>> {
+    cache_pass(df, node, |frame, after, before| super::recurrence::cache_endpoints(frame, node, after, before))
+}
+
+fn cache_pass<T>(
+    df: &DataFrame, node: &Ast,
+    endpoints: impl FnOnce(Frame<'_>, Option<Vec<f64>>, Option<Vec<f64>>) -> Result<[Option<T>; 2]>,
+) -> Result<WithCheckpoints<T>> {
     df.check_computed_positions()?;
     let want_anchors = crate::lookback::history(node).recursive()
         && !super::prefix::requires_prefix_checkpoint(node);
     let requested = scheduled_marks(df, node, want_anchors, &mut MemoryBudget::host_default())?;
     let frame = Frame::from(df).with_storage(Some(requested.storage));
     let (column, state, before, points) = execute_planned(frame, node, &requested.marks, requested.capture, true)?;
-    Ok((column, state, before, super::history::publish_checkpoints(frame, node, points)?))
+    let resident = column.storage_bytes().saturating_add(requested.capture.peak_bytes);
+    let anchors = super::history::publish_checkpoints(frame, node, points)?;
+    let [state, before] = endpoints(frame.with_resident(resident), state, before)?;
+    Ok((column, state, before, anchors))
 }
 
 pub(super) fn execute_marked(df: Frame<'_>, node: &Ast, requested: &[usize]) -> Result<WithAnchors> {
