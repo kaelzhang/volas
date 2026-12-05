@@ -11,13 +11,13 @@ use arrow_data::ArrayData;
 use arrow_schema::{ArrowError, DataType, Field, Fields};
 use volas_core::Column;
 
-use crate::budget::ImportOptions;
+use crate::ImportOptions;
 use crate::import::column_from_validated_data;
 
 /// A column as the two owned Arrow C-Data structs (array + schema). The data buffer is
 /// shared (no copy) — the structs carry a release callback that drops the keep-alive.
 pub fn column_to_c_data(col: &Column) -> Result<(FFI_ArrowArray, FFI_ArrowSchema), ArrowError> {
-    to_ffi(&crate::export::column_to_data(col))
+    to_ffi(&crate::export::column_to_data(col)?)
 }
 
 /// Just the C-Data schema for a column (the `__arrow_c_schema__` half).
@@ -760,7 +760,7 @@ mod tests {
         ];
         for dtype in types {
             let format = FFI_ArrowSchema::try_from(&dtype).unwrap().format().to_owned();
-            let owned = |dtype| crate::chunks::Owned::plan(&[arrow_array::new_empty_array(dtype)]).and_then(|o| o.build()).is_ok();
+            let owned = |dtype| crate::column_from_arrow_with(&arrow_array::new_empty_array(dtype), ImportOptions { copy: true, max_bytes: None }).is_ok();
             let imported = owned(&dtype);
             assert_eq!(is_column_format(&format, false), imported, "{dtype:?} ({format:?})");
             let keyed = DataType::Dictionary(Box::new(DataType::Int32), Box::new(dtype.clone()));
@@ -798,7 +798,7 @@ mod tests {
             let err = unsafe { column_from_c_data_with(array, &schema, ImportOptions { copy: true, max_bytes: None }) }.unwrap_err();
             assert!(err.to_string().contains("has 3 buffers, got 0"), "{err}");
             // the empty array a real producer exports is still read
-            let whole = column_to_arrow(&Column::str(Vec::new()));
+            let whole = column_to_arrow(&Column::str(Vec::new())).unwrap();
             let (array, schema) = to_ffi(&whole.to_data()).unwrap();
             // SAFETY: a live, just-exported C-Data pair.
             assert_eq!(unsafe { column_from_c_data_with(array, &schema, ImportOptions { copy: true, max_bytes: None }) }.unwrap().len(), 0);

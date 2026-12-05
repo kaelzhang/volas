@@ -22,13 +22,12 @@ use std::panic::RefUnwindSafe;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use arrow_buffer::{ArrowNativeType, Buffer as ArrowBuffer, NullBuffer, ScalarBuffer};
-use volas_core::{Buffer, Validity};
+use arrow_buffer::{ArrowNativeType, Buffer as ArrowBuffer, ScalarBuffer};
+use volas_core::Buffer;
 
 /// Default ownership policy for all Arrow-family imports, including Python bindings.
 pub const DEFAULT_IMPORT_COPY: bool = false;
 
-mod budget;
 mod chunks;
 mod export;
 mod ffi;
@@ -37,13 +36,12 @@ mod request;
 mod rows;
 mod stream;
 
-pub use budget::ImportOptions;
 pub use export::column_to_arrow;
 pub use ffi::{
     column_from_c_capsules, column_from_c_capsules_with, column_from_c_data,
     column_from_c_data_with, column_to_c_data, column_to_c_schema,
 };
-pub use import::{column_from_arrow, column_from_arrow_with};
+pub use import::{column_from_arrow, column_from_arrow_with, ImportOptions};
 pub use request::{check_column_request, check_frame_request};
 pub use stream::{
     columns_from_c_stream, columns_from_c_stream_with, columns_to_c_stream,
@@ -53,6 +51,7 @@ pub use stream::{
 // arrow-rs directly — the bridge keeps arrow-rs entirely within this crate.
 pub use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
 pub use arrow_array::ffi_stream::FFI_ArrowArrayStream;
+pub use arrow_schema::ArrowError;
 
 /// Wraps a volas keep-alive (`Arc<dyn Any>`) so it satisfies Arrow's `Allocation`
 /// bound. The handle is only ever held to defer the drop of the backing
@@ -68,24 +67,6 @@ fn arrow_buffer_of<T: volas_core::Element + Send + Sync + 'static>(buf: &Buffer<
     // SAFETY: `ptr` covers `bytes` initialised bytes kept alive by `owner` (the
     // buffer's `Arc`); Arrow only reads them and drops `owner` when done.
     unsafe { ArrowBuffer::from_custom_allocation(ptr, bytes, Arc::new(KeepAlive(buf.keepalive()))) }
-}
-
-/// A volas [`Validity`] as an Arrow null buffer: `None` when dense (no nulls). The
-/// bitmap is rebuilt (≤ `n/8` bytes) rather than shared — volas stores it as `u64`
-/// words behind an `Arc<Bitmap>` that Arrow cannot borrow directly.
-fn null_buffer_of(validity: &Validity, len: usize) -> Option<NullBuffer> {
-    validity
-        .has_nulls()
-        .then(|| NullBuffer::from_iter((0..len).map(|i| validity.is_valid(i))))
-}
-
-/// Import an Arrow null buffer into a volas [`Validity`] (copies the bitmap; a mask the
-/// host refuses is an import error).
-fn validity_of(nulls: Option<&NullBuffer>, len: usize) -> Result<Validity, arrow_schema::ArrowError> {
-    match nulls {
-        None => Ok(Validity::dense()),
-        Some(nb) => Validity::from_valid_iter(len, (0..len).map(|i| nb.is_valid(i))).map_err(refused),
-    }
 }
 
 /// An import allocation the host refused, within the import's budget.
@@ -105,6 +86,7 @@ fn borrow_primitive<T: volas_core::Element + ArrowNativeType>(values: &ScalarBuf
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow_buffer::NullBuffer;
     use arrow_array::cast::AsArray;
     use arrow_array::types::{Float64Type, Int64Type};
     use arrow_array::{
@@ -124,7 +106,7 @@ mod tests {
         // `float_missing_exports_as_arrow_null` (import materialises, by design).
         let col = Column::f64(vec![1.0, 2.0, 3.0]);
         let src_ptr = col.as_f64().unwrap().as_ptr();
-        let arr = column_to_arrow(&col);
+        let arr = column_to_arrow(&col).unwrap();
         assert_eq!(arr.null_count(), 0);
         assert_eq!(arr.as_primitive::<Float64Type>().values().as_ptr(), src_ptr); // export shares
         let arrow_ptr = arr.as_primitive::<Float64Type>().values().as_ptr();
@@ -138,7 +120,7 @@ mod tests {
         // A missing float (in-band NaN) must cross as a real Arrow null — visible to
         // `is_null` / `null_count` — so int and float "missing" are consistent at the
         // boundary (not a NaN value that looks present to a null-aware consumer).
-        let arr = column_to_arrow(&Column::f64(vec![1.0, f64::NAN, 3.0]));
+        let arr = column_to_arrow(&Column::f64(vec![1.0, f64::NAN, 3.0])).unwrap();
         assert_eq!(arr.null_count(), 1);
         assert!(arr.is_null(1) && !arr.is_null(0));
         // and it round-trips back to NaN-as-missing
@@ -146,9 +128,9 @@ mod tests {
         assert!(back.as_f64().unwrap()[1].is_nan());
         assert_eq!(back.as_f64().unwrap()[0], 1.0);
         // dense floats stay null-free
-        assert_eq!(column_to_arrow(&Column::f64(vec![1.0, 2.0])).null_count(), 0);
+        assert_eq!(column_to_arrow(&Column::f64(vec![1.0, 2.0])).unwrap().null_count(), 0);
         // same for f32 (export null + the f32-with-nulls import branch)
-        let f32 = column_to_arrow(&Column::f32(vec![1.5, f32::NAN]));
+        let f32 = column_to_arrow(&Column::f32(vec![1.5, f32::NAN])).unwrap();
         assert_eq!(f32.null_count(), 1);
         match column_from_arrow(&f32).unwrap().view() {
             ColumnView::F32(b) => assert!(b[1].is_nan() && b[0] == 1.5),
@@ -165,12 +147,12 @@ mod tests {
     #[test]
     fn i64_with_nulls_roundtrips() {
         let col = Column::i64_with(vec![10, 0, 30], na_at(3, &[1])).unwrap();
-        let arr = column_to_arrow(&col);
+        let arr = column_to_arrow(&col).unwrap();
         assert_eq!(arr.null_count(), 1);
         assert_eq!(column_from_arrow(&arr).unwrap(), col);
         // a dense int column exports its buffer and re-imports it with no copy
         let dense = Column::i64_with(vec![7, 8], Validity::dense()).unwrap();
-        let exported = column_to_arrow(&dense);
+        let exported = column_to_arrow(&dense).unwrap();
         let arrow_ptr = exported.as_primitive::<Int64Type>().values().as_ptr();
         assert_eq!(dense.as_i64().unwrap().as_ptr(), arrow_ptr);
         assert_eq!(column_from_arrow_with(&exported, ImportOptions { copy: false, max_bytes: None }).unwrap().as_i64().unwrap().as_ptr(), arrow_ptr);
@@ -179,7 +161,7 @@ mod tests {
     #[test]
     fn bool_roundtrips_through_bitpacking() {
         let col = Column::bool_with(vec![true, false, true], na_at(3, &[2])).unwrap();
-        assert_eq!(column_from_arrow(&column_to_arrow(&col)).unwrap(), col);
+        assert_eq!(column_from_arrow(&column_to_arrow(&col).unwrap()).unwrap(), col);
     }
 
     #[test]
@@ -189,7 +171,7 @@ mod tests {
             ColumnView::Str(sb, _) => sb.buffers().1.as_ptr(),
             _ => unreachable!(), // LCOV_EXCL_LINE
         };
-        let arr = column_to_arrow(&col);
+        let arr = column_to_arrow(&col).unwrap();
         assert_eq!(arr.as_string::<i64>().value_data().as_ptr(), data_ptr);
         assert_eq!(column_from_arrow(&arr).unwrap(), col);
     }
@@ -197,7 +179,7 @@ mod tests {
     #[test]
     fn datetime_nat_roundtrips() {
         let col = Column::datetime(vec![1_000, i64::MIN, 3_000]);
-        let arr = column_to_arrow(&col);
+        let arr = column_to_arrow(&col).unwrap();
         assert_eq!(arr.null_count(), 1);
         // a column's instants are UTC, and the exported type says so
         assert_eq!(
@@ -304,6 +286,35 @@ mod tests {
             column_from_arrow(&with_null).unwrap(),
             Column::i64_with(vec![0, 9], na_at(2, &[0])).unwrap()
         );
+    }
+
+    #[test]
+    fn distinguishes_missing_keys_and_missing_values_in_numeric_dictionaries() {
+        use arrow_array::{DictionaryArray, Float32Array, Int8Array, Int32Array};
+        use arrow_array::types::Int8Type;
+        let dictionary = |values| -> ArrayRef {
+            let keys = Int8Array::from(vec![Some(0), None, Some(1)]);
+            Arc::new(DictionaryArray::<Int8Type>::try_new(keys, values).unwrap())
+        };
+        let floats = dictionary(Arc::new(Float32Array::from(vec![Some(7.0), None])));
+        let ints = dictionary(Arc::new(Int32Array::from(vec![Some(11), None])));
+        let floats = column_from_arrow(&floats).unwrap();
+        let ints = column_from_arrow(&ints).unwrap();
+        assert_eq!(floats.get_f64(0), 7.0);
+        assert_eq!(ints.get_f64(0), 11.0);
+        assert!(!floats.is_valid(1) && !floats.is_valid(2));
+        assert!(!ints.is_valid(1) && !ints.is_valid(2));
+    }
+
+    #[test]
+    fn imports_a_decimal256_mantissa_wider_than_i128() {
+        use arrow_array::Decimal256Array;
+        use arrow_buffer::i256;
+
+        let array = Decimal256Array::from(vec![i256::from_parts(0, 1)])
+            .with_precision_and_scale(39, 0).unwrap();
+        let column = column_from_arrow(&(Arc::new(array) as ArrayRef)).unwrap();
+        assert_eq!(column.get_f64(0), 2.0f64.powi(128));
     }
 
     #[test]
@@ -469,7 +480,7 @@ mod tests {
         let src: ArrayRef = Arc::new(Int64Array::from(vec![11, 22, 33]));
         let src_ptr = src.as_primitive::<Int64Type>().values().as_ptr();
         let borrowed = column_from_arrow_with(&src, ImportOptions { copy: false, max_bytes: None }).unwrap();
-        let reexported = column_to_arrow(&borrowed);
+        let reexported = column_to_arrow(&borrowed).unwrap();
         assert_eq!(reexported.as_primitive::<Int64Type>().values().as_ptr(), src_ptr);
     }
 
@@ -480,7 +491,7 @@ mod tests {
             ColumnView::F32(b) => b.as_ptr(),
             _ => unreachable!(), // LCOV_EXCL_LINE
         };
-        let arr = column_to_arrow(&col);
+        let arr = column_to_arrow(&col).unwrap();
         assert_eq!(arr.as_primitive::<arrow_array::types::Float32Type>().values().as_ptr(), src);
         let back = column_from_arrow(&arr).unwrap();
         match back.view() {
@@ -501,7 +512,7 @@ mod tests {
     #[test]
     fn i32_with_nulls_roundtrips() {
         let col = Column::i32_with(vec![1, 0, 3], na_at(3, &[1])).unwrap();
-        assert_eq!(column_from_arrow(&column_to_arrow(&col)).unwrap(), col);
+        assert_eq!(column_from_arrow(&column_to_arrow(&col).unwrap()).unwrap(), col);
     }
 
     #[test]
@@ -555,7 +566,7 @@ mod tests {
             Column::str_with(vec![], Validity::dense()).unwrap(),
             Column::datetime(vec![]),
         ] {
-            assert_eq!(column_from_arrow(&column_to_arrow(&col)).unwrap(), col);
+            assert_eq!(column_from_arrow(&column_to_arrow(&col).unwrap()).unwrap(), col);
         }
         // an externally-built empty array (whose data pointer may be null) imports cleanly
         let empty: ArrayRef = Arc::new(Float64Array::from(Vec::<f64>::new()));

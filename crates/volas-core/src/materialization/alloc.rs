@@ -2,7 +2,7 @@
 
 use crate::error::Result;
 use crate::strbuf::StrBufferBuilder;
-use crate::validity::Validity;
+use crate::validity::{Validity, ValidityBuilder};
 
 use super::plan::PlanSlot;
 use super::reservation_error;
@@ -229,6 +229,12 @@ impl AdmittedPlan {
         let words = if len == 0 { 0 } else { len.div_ceil(64) };
         let storage = self.alloc_repeat::<u64>(slot, 0, words)?;
         Ok(Validity::from_valid_words_iter(storage, len, iter))
+    }
+
+    /// Redeem a validity bitmap whose flags arrive in consecutive batches.
+    pub fn alloc_validity_builder(&mut self, slot: PlanSlot, len: usize) -> Result<ValidityBuilder> {
+        let storage = self.alloc_repeat::<u64>(slot, 0, len.div_ceil(64))?;
+        Ok(ValidityBuilder::new(storage, len))
     }
 
     /// Fallibly reserve `additional` elements on an existing `Vec<T>` under `slot`.

@@ -83,14 +83,10 @@ impl Bitmap {
     }
 
     /// The mask of `len` bits set from `valid` in `words`, the zeroed words covering it.
-    fn filled(mut words: Vec<u64>, len: usize, valid: impl IntoIterator<Item = bool>) -> Bitmap {
-        for (i, v) in valid.into_iter().enumerate().take(len) {
-            if v {
-                words[i / 64] |= 1u64 << (i % 64);
-            }
-        }
-        let nulls = len - present_bits(&words);
-        Bitmap::from_words(words, len, nulls)
+    fn filled(words: Vec<u64>, len: usize, valid: impl IntoIterator<Item = bool>) -> Bitmap {
+        let mut builder = ValidityBuilder::new(words, len);
+        builder.extend(valid);
+        builder.into_bitmap()
     }
 
     /// Number of elements.
@@ -199,6 +195,41 @@ impl PartialEq for Bitmap {
     /// high bits are always clear, so a plain word comparison is exact).
     fn eq(&self, other: &Self) -> bool {
         self.len == other.len && self.last == other.last && self.full == other.full
+    }
+}
+
+/// A bitmap under construction from consecutive batches of validity flags.
+pub struct ValidityBuilder {
+    words: Vec<u64>,
+    len: usize,
+    written: usize,
+}
+
+impl ValidityBuilder {
+    pub(crate) fn new(words: Vec<u64>, len: usize) -> Self {
+        Self { words, len, written: 0 }
+    }
+
+    /// Append validity flags up to the admitted length, as in `Validity::from_valid_iter`.
+    pub fn extend(&mut self, valid: impl IntoIterator<Item = bool>) {
+        let mut written = self.written;
+        for (i, present) in (written..self.len).zip(valid) {
+            if present {
+                self.words[i / 64] |= 1u64 << (i % 64);
+            }
+            written = i + 1;
+        }
+        self.written = written;
+    }
+
+    fn into_bitmap(self) -> Bitmap {
+        let nulls = self.len - present_bits(&self.words);
+        Bitmap::from_words(self.words, self.len, nulls)
+    }
+
+    /// Finish the mask. Any remaining entries are missing.
+    pub fn finish(self) -> Validity {
+        Validity::from_bitmap(self.into_bitmap())
     }
 }
 

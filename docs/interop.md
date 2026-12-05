@@ -166,6 +166,9 @@ constructor to share its column.
 
 **Zero-copy export contract.** Native numeric and ns-datetime columns export shared,
 read-only data buffers; strings also export zero-copy.
+Frame export repacks boolean and null bitmaps once per shared column storage.
+Export raises `MemoryError` when the new buffers and stream metadata exceed the
+host's physical memory.
 
 **A held Series or export is a snapshot.** `df['close']`, `np.from_dlpack(df['close'])`
 and `to_arrow()` share the column's storage and hold the rows the frame had at that
@@ -247,7 +250,7 @@ read: volas imports names, types and nullability only.
 no buffers at all, and a dictionary-encoded column copies its value into every cell its
 keys name. A few kilobytes of valid Arrow can declare terabytes this way, and an
 operating system that overcommits memory grants such an allocation, then kills the
-process as it is filled. So before it allocates anything, an import counts the bytes
+process as it is filled. Before it allocates column storage, an import counts the bytes
 it would materialize, over every column of every batch: 8 bytes a cell (4 for `int32`
 and `float32`, 1 for `bool`), a `str` column's text plus 8 bytes of offset a cell and
 one more, and a missing-value mask of one bit a cell, in 8-byte words, for integer,
@@ -257,6 +260,10 @@ raises `ValueError` naming the size (`the Arrow import would materialize N bytes
 …`). The budget is the host's physical memory, and `from_arrow(..., max_bytes=n)`
 lowers it to `n` bytes; a larger `n` does not raise it. An allocation within the
 budget that the host still refuses raises `ValueError` too.
+
+A multi-batch import reads and retains the producer's buffers while it computes the
+total. After admission it copies each batch directly into the final columns and
+releases that batch's producer buffers.
 
 **What the producer guarantees.** Each buffer really holds the bytes that the array's
 `length` and `offset`, its string offsets and its string view sizes declare. An array
