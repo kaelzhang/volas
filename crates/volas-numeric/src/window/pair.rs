@@ -311,19 +311,18 @@ impl SlidingCorrel {
             if self.shifted.is_none() {
                 self.build_shifted(i + 1 - period, i, x, y);
             }
-            if let Some(shifted) = &self.shifted {
-                let sums = [
-                    shifted_csum(&self.totals.sx, ex),
-                    shifted_csum(&self.totals.sy, ey),
-                    shifted_csum(&shifted[0], 2 * ex),
-                    shifted_csum(&shifted[1], 2 * ey),
-                    shifted_csum(&shifted[2], ex + ey),
-                ];
-                if let [Some(sx), Some(sy), Some(xx), Some(yy), Some(xy)] = sums {
-                    let anchor = (shift(self.anchor.0, -ex), shift(self.anchor.1, -ey));
-                    if let Some(value) = correl_read_shifted(&[sx, sy, xx, yy, xy], anchor, p) {
-                        return value;
-                    }
+            let shifted = self.shifted.as_ref().expect("shifted correlation sums are built");
+            let sums = [
+                shifted_csum(&self.totals.sx, ex),
+                shifted_csum(&self.totals.sy, ey),
+                shifted_csum(&shifted[0], 2 * ex),
+                shifted_csum(&shifted[1], 2 * ey),
+                shifted_csum(&shifted[2], ex + ey),
+            ];
+            if let [Some(sx), Some(sy), Some(xx), Some(yy), Some(xy)] = sums {
+                let anchor = (shift(self.anchor.0, -ex), shift(self.anchor.1, -ey));
+                if let Some(value) = correl_read_shifted(&[sx, sy, xx, yy, xy], anchor, p) {
+                    return value;
                 }
             }
         }
@@ -747,4 +746,11 @@ mod tests {
         assert!(shifted_csum(&WideSum::of(1.0), -2048).is_none());
     }
 
+    #[test]
+    fn correlation_recovery_excludes_a_nonfinite_pair_from_shifted_products() {
+        let x = [f64::NAN, 1.0, 2.0];
+        let y = [f64::NAN, -1.0, -2.0];
+        let recovered = SlidingCorrel::default().step(2, 3, &x, &y, (1.0, -1.0));
+        assert_eq!(recovered, -1.0);
+    }
 }
