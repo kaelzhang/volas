@@ -26,18 +26,18 @@ fn gate_rejects_overflow_and_the_sentinel() {
 #[test]
 fn rounding_is_exact_at_the_range_edges() {
     use Rounding::*;
-    assert_eq!(round_wall(MAX, 0, DAY, Floor).unwrap(), MAX - MAX % DAY);
-    assert!(overflow(round_wall(MAX, 0, DAY, Ceil)));
-    assert!(overflow(round_wall(MIN, 0, DAY, Floor)));
-    assert_eq!(round_wall(DAY, 0, DAY, Ceil).unwrap(), DAY); // on the grid
-    assert_eq!(round_wall(6 * 10_i64.pow(18), 0, 100_000 * DAY, HalfEven).unwrap(), 100_000 * DAY);
+    assert_eq!(round_wall(MAX, &Tz::Naive, DAY, Floor).unwrap(), MAX - MAX % DAY);
+    assert!(overflow(round_wall(MAX, &Tz::Naive, DAY, Ceil)));
+    assert!(overflow(round_wall(MIN, &Tz::Naive, DAY, Floor)));
+    assert_eq!(round_wall(DAY, &Tz::Naive, DAY, Ceil).unwrap(), DAY); // on the grid
+    assert_eq!(round_wall(6 * 10_i64.pow(18), &Tz::Naive, 100_000 * DAY, HalfEven).unwrap(), 100_000 * DAY);
     // ties go to the even multiple of the WALL-clock grid
-    assert_eq!(round_wall(5, 0, 10, HalfEven).unwrap(), 0);
-    assert_eq!(round_wall(15, 0, 10, HalfEven).unwrap(), 20);
-    assert_eq!(round_wall(14, 0, 10, HalfEven).unwrap(), 10);
+    assert_eq!(round_wall(5, &Tz::Naive, 10, HalfEven).unwrap(), 0);
+    assert_eq!(round_wall(15, &Tz::Naive, 10, HalfEven).unwrap(), 20);
+    assert_eq!(round_wall(14, &Tz::Naive, 10, HalfEven).unwrap(), 10);
     // +01:00: 00:30 local rounds to 00:00 local (23:00Z the day before)
     let h = 3_600 * NS_PER_SEC;
-    assert_eq!(round_wall(-h / 2, 3_600, h, HalfEven).unwrap(), -h);
+    assert_eq!(round_wall(-h / 2, &Tz::fixed(3_600).unwrap(), h, HalfEven).unwrap(), -h);
 }
 
 #[test]

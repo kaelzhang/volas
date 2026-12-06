@@ -159,6 +159,20 @@ Not provided (pandas members that conflict with volas's model): `apply` /
 `closed`, `method`, `ewm(times=...)`, `ewm.online()` — `append()` + directives
 already cover the streaming use case.
 
+### Datetime rounding
+
+`Timestamp.normalize()` returns local midnight. `floor(freq)`, `ceil(freq)`,
+and `round(freq)` select a point on the local frequency grid. `round` takes
+the nearest point and breaks ties toward the even multiple. For an aware
+timestamp, volas interprets the result in the same timezone using the rules
+at the rounded wall time. A result in a DST gap or repeated interval raises
+`ValueError`, as with pandas's default policy. Volas exposes this policy
+without `ambiguous` or `nonexistent` parameters.
+
+These methods also apply to `Timestamp` labels read from a datetime index,
+such as `df.iloc[0].name`. `Series.dt` rounds datetime column values in UTC
+and preserves missing values and the row index.
+
 ### Known pandas divergences (the `volas.NA` model)
 
 A handful of APIs diverge from pandas **by design**, because volas stores missing
