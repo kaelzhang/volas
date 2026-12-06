@@ -158,7 +158,7 @@ fn all_public_new_series_core_derivations_reset_origin_while_drop_columns_contin
     let tail = sliced_cached_frame();
     assert_eq!(tail.origin(), 2);
 
-    let dropped = tail.drop_columns(&["aux".into()]).unwrap();
+    let dropped = tail.drop_columns(&["aux".into()], |_, _| true).unwrap();
     assert_eq!((dropped.origin(), dropped.has_computed()), (2, true));
 
     let mut rename_map = HashMap::new();

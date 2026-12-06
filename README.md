@@ -149,7 +149,7 @@ entry below links into its guide.
 - [Syntax of directive](https://github.com/kaelzhang/volas/blob/main/docs/directives.md#syntax-of-directive)
 - [Recursive MAVP checkpoints and refresh cost](https://github.com/kaelzhang/volas/blob/main/docs/directives.md#refresh-cost)
 - [Indexing & selection](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#indexing--selection)
-- [Derived frames](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#derived-frames) explains whole-column slices, cached directives on empty row selections, and explicit column projections.
+- [Derived frames](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#derived-frames) explains column projections and how `drop(axis=1)` keeps a cached directive as plain data when it removes one of its inputs.
 - [Writing & assignment, including cached directive overrides](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#writing--assignment)
 - [Timezones](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md#timezones)
 - [Reproducible timezone deployment](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md#reproducible-timezone-deployment)

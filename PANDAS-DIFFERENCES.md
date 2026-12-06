@@ -568,6 +568,8 @@ Row iteration is an anti-pattern; vectorise over columns instead.
 
 ### DataFrame selections with cached directives
 
+Volas `drop(axis=1)` preserves the values of cached directive columns whose inputs it removes. Those columns become plain data, and caches with all their inputs continue.
+
 An unbounded column slice (`:` or `::1`) uses the same derivation as selecting
 rows alone. Empty selections continue cached directives. Non-contiguous row
 selections keep only data columns, and a projection that explicitly includes an

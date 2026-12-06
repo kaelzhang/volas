@@ -25,25 +25,28 @@ fn supported(node: &Ast) -> bool {
     !matches!(node.continuation(), crate::types::Continuation::None)
 }
 
-fn columns(node: &BoundNode, names: &mut Vec<String>, seen: &mut HashSet<String>) {
+fn all_columns(node: &BoundNode, accepts: &mut impl FnMut(&str) -> bool) -> bool {
     match node {
-        Node::Data(n) => {
-            if seen.insert(n.clone()) { names.push(n.clone()); }
-        }
-        Node::Name(n) if super::as_command(node).is_none() => {
-            if seen.insert(n.clone()) { names.push(n.clone()); }
-        }
+        Node::Data(n) => accepts(n),
+        Node::Name(n) if super::as_command(node).is_none() => accepts(n),
         Node::Command(_) | Node::Name(_) => {
             let cmd = super::as_command(node).expect("a bound command or a command name");
-            for (i, default) in cmd.args.spec.series.iter().enumerate() {
-                if let Some(s) = crate::exec::operand(&cmd.series, i) { columns(s, names, seen); }
-                else if seen.insert((*default).into()) { names.push((*default).into()); }
-            }
+            cmd.args.spec.series.iter().enumerate().all(|(i, default)| {
+                match crate::exec::operand(&cmd.series, i) {
+                    Some(s) => all_columns(s, accepts),
+                    None => accepts(default),
+                }
+            })
         }
-        Node::Unary { operand, .. } => columns(operand, names, seen),
-        Node::Binary { left, right, .. } => { columns(left, names, seen); columns(right, names, seen); }
-        Node::Scalar(_) => {}
+        Node::Unary { operand, .. } => all_columns(operand, accepts),
+        Node::Binary { left, right, .. } => all_columns(left, accepts) && all_columns(right, accepts),
+        Node::Scalar(_) => true,
     }
+}
+
+/// Whether the retained schema contains every physical input of the bound directive.
+pub fn inputs_present(node: &Ast, frame: &DataFrame) -> bool {
+    all_columns(node.node(), &mut |name| frame.has_column(name))
 }
 
 /// The data column names a raw (unseeded) checkpoint of `node` carries, or `None`
@@ -52,9 +55,11 @@ pub fn checkpoint_raw_columns(node: &Ast) -> Option<HashSet<String>> {
     if !supported(node) {
         return None;
     }
-    let mut names = Vec::new();
     let mut seen = HashSet::new();
-    columns(node.node(), &mut names, &mut seen);
+    all_columns(node.node(), &mut |name| {
+        seen.insert(name.to_owned());
+        true
+    });
     Some(seen)
 }
 
@@ -89,7 +94,12 @@ pub fn checkpoint(df: &DataFrame, node: &Ast, state: Option<Vec<f64>>, end: usiz
     if !whole || end == 0 { return Ok(None); }
     let mut names = Vec::new();
     let mut seen = HashSet::new();
-    columns(node.node(), &mut names, &mut seen);
+    all_columns(node.node(), &mut |name| {
+        if seen.insert(name.to_owned()) {
+            names.push(name.to_owned());
+        }
+        true
+    });
     let mut raw = volas_core::reserve_rows(names.len(), "checkpoint inputs")?;
     for name in names {
         let column = continued!(propagate_memory(df.column(&name))?);

@@ -159,7 +159,7 @@ mod tests {
         assert!(!df.is_computed_at(0));
         assert!(df.is_computed_at(15));
 
-        let dropped = df.drop_columns(&[names[1].clone(), "absent".to_string()]).unwrap();
+        let dropped = df.drop_columns(&[names[1].clone(), "absent".to_string()], |_, _| true).unwrap();
         assert_eq!(dropped.width(), 15);
         assert!(!dropped.has_column(&names[1]));
         assert!(dropped.is_computed(&names[15]));

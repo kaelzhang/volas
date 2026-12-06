@@ -15,7 +15,7 @@
 //!   continuation state; the directive layer owns that state's representation.
 //! - A **column projection** keeps the rows and the listed columns, each as data: a
 //!   listed cached column's values, never continued. A **column removal** keeps
-//!   every other column as it is, cached ones continuing.
+//!   every other column's values. Cached columns continue if all their inputs survive.
 //! - Every **other derivation** — rows not contiguous in order, a cast, a rename, a new
 //!   index, a time-zone change — starts a **new series**: its row 0 at position 0 and its
 //!   data columns only. A cached column is dropped; requested again, it is computed from
@@ -32,7 +32,7 @@ use crate::error::{Result, VolasError};
 use crate::seeded_hash::SeededHashMap;
 use crate::index::{Index, IndexKind};
 
-use super::{admit_layout, Checkpoint, ComputedMeta, DataFrame, Reach, STALE_BY_APPEND};
+use super::{admit_layout, Checkpoint, ComputedMeta, DataFrame, Directive, Reach, STALE_BY_APPEND};
 
 /// Whether a derived frame continues the source series or starts a new one.
 ///
@@ -560,12 +560,13 @@ impl DataFrame {
         self.derive_columns(names, start, end, Derivation::NewSeries)
     }
 
-    /// This frame without the columns `names` (a name that is not a column is ignored):
-    /// every other column as it is, over the same rows — a cached one still cached and
-    /// continuing, with its states, checkpoint and anchors — and the lead trimmed to what
-    /// the cached columns left read (a column removal, not a projection: continues via
-    /// [`Derivation::Continue`]).
-    pub fn drop_columns(&self, names: &[String]) -> Result<DataFrame> {
+    /// Remove the named columns, ignoring absent names, and continue the source series.
+    /// The directive owner tests `inputs_present` against the retained column values.
+    /// A cached column missing an input becomes plain data. The retained caches keep
+    /// their states, checkpoints and anchors, and the lead is trimmed to what they read.
+    pub fn drop_columns(
+        &self, names: &[String], inputs_present: impl Fn(&Directive, &DataFrame) -> bool,
+    ) -> Result<DataFrame> {
         let mut dropped = vec![false; self.names.len()];
         for name in names {
             if let Some(pos) = self.column_pos(name) {
@@ -580,7 +581,11 @@ impl DataFrame {
             .map(|(_, n)| n.clone())
             .collect();
         let mut df = self.derive_columns(&keep, 0, self.height, Derivation::Continue)?;
-        let computed = keep.iter().filter_map(|n| self.computed.get_key_value(n.as_str()).map(|(key, m)| (Arc::clone(key), m.forked(self.origin)))).collect();
+        let computed = keep.iter().filter_map(|n| {
+            self.computed.get_key_value(n.as_str())
+                .filter(|(_, meta)| inputs_present(&meta.directive, &df))
+                .map(|(name, meta)| (Arc::clone(name), meta.forked(self.origin)))
+        }).collect();
         df.replace_computed(computed);
         df.refresh_first_computed();
         if !df.computed.is_empty() {
