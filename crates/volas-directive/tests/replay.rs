@@ -6,6 +6,36 @@ use std::borrow::Cow;
 use volas_core::{Column, DataFrame, Replay};
 use volas_directive::{execute, parse, refresh_frame, Replayer};
 
+#[path = "../../volas-core/tests/support/allocation.rs"]
+mod allocation;
+
+#[test]
+fn a_replayed_boundary_allocates_no_checkpoint_reference_until_publication() {
+    use volas_core::CheckpointRef;
+    use volas_directive::exec::capture;
+
+    let mut frame = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0, 2.0, 3.0, 6.0])], None).unwrap();
+    let text = "ema:3";
+    let node = parse(text).unwrap();
+    // The fourth row advances the seeded mean from 2 to 4.
+    let seed = capture(&frame, &node, 3).unwrap().unwrap();
+    let expected = capture(&frame, &node, 4).unwrap().unwrap();
+    frame.set_computed_column(text, execute(&frame, &node).unwrap(), std::sync::Arc::new((*node).clone()),
+        volas_directive::lookback::reach(&node)).unwrap();
+    frame.set_computed_checkpoint(text, Ok(seed)).unwrap();
+    let ((result, fired), calls, bytes) = allocation::measure(|| {
+        allocation::refuse_next_layout(CheckpointRef::HEADER_BYTES, align_of::<usize>(), || {
+            volas_directive::stage_checkpoint_at(&frame, text, 3)
+        })
+    });
+    eprintln!("staging a seeded EMA boundary: {calls} allocations, {bytes} bytes");
+    assert!(!fired, "staging must keep the new checkpoint by value");
+    let (point, anchors) = result.unwrap().unwrap();
+    assert_eq!(point, expected);
+    assert!(anchors.is_empty());
+    assert_eq!(frame.computed_checkpoint(text).unwrap().at, 2);
+}
+
 fn closes(n: usize) -> DataFrame {
     let close: Vec<f64> = (0..n).map(|i| 100.0 + (i as f64 * 0.7).sin()).collect();
     DataFrame::new(vec!["close".into()], vec![Column::f64(close)], None).unwrap()

@@ -92,6 +92,54 @@ fn a_computing_pass_pools_its_points_and_selections_allocate_nothing() {
 }
 
 #[test]
+fn another_full_frame_copy_reuses_the_published_anchor_directory() {
+    let mut parent = DataFrame::new(vec!["ema".into()], vec![Column::f64(vec![1.0; 1026])], None).unwrap();
+    parent.set_computed("ema", std::sync::Arc::new(()), Reach {
+        lookback: 0, resume: 0, continuation: 0, history: History::Carried,
+    }).unwrap();
+    let (_, frame_calls, frame_bytes) = measure(|| parent.try_clone().unwrap());
+    let anchors = parent.computed_anchors_ref("ema").unwrap();
+    for (at, value) in [(511, -0.0), (1023, 2.0)] {
+        // Separate publications create two banks, the minimum heap directory.
+        anchors.keep_all(vec![Checkpoint::with_state(at, vec![value].try_into().unwrap())]).unwrap();
+    }
+    let (first, first_calls, first_bytes) = measure(|| parent.try_clone().unwrap());
+    let (second, calls, bytes) = measure(|| parent.try_clone().unwrap());
+    eprintln!("copies without anchors {frame_calls}/{frame_bytes} B, first {first_calls}/{first_bytes} B, repeat {calls}/{bytes} B");
+    assert_eq!((calls, bytes), (frame_calls, frame_bytes),
+        "another copy of the same publication must share its admitted directory");
+
+    let next = CheckpointRef::try_from(Checkpoint::with_state(1024, vec![3.0].try_into().unwrap())).unwrap();
+    // A third bank grows the two-entry directory to four descriptors.
+    // Each descriptor is a bank pointer and two positions.
+    let (declined, fired) = allocation::refuse_next_layout(12 * size_of::<usize>(), align_of::<usize>(), || {
+        anchors.keep(next.clone())
+    });
+    assert!(fired && matches!(declined, Err(volas_core::VolasError::Memory(_))));
+    assert_eq!(anchors.nearest(1024).unwrap().at, 1023);
+    let (_, calls, bytes) = measure(|| parent.try_clone().unwrap());
+    assert_eq!((calls, bytes), (frame_calls, frame_bytes),
+        "a declined append must keep sharing the original directory");
+
+    anchors.keep(next).unwrap();
+    assert_eq!(anchors.nearest(1024).unwrap().at, 1024);
+    for child in [&first, &second] {
+        let held = child.computed_anchors_ref("ema").unwrap();
+        assert_eq!(held.nearest(1024).unwrap().at, 1023);
+        assert_eq!(held.nearest(511).unwrap().state.as_ref().unwrap()[0].to_bits(), (-0.0f64).to_bits());
+    }
+
+    // When the last snapshot goes away, the publisher can write its directory in place.
+    drop(parent.try_clone().unwrap());
+    let open_bank = anchors.nearest(1024).unwrap();
+    let last = CheckpointRef::try_from(Checkpoint::with_state(1025, vec![4.0].try_into().unwrap())).unwrap();
+    let (_, calls, bytes) = measure(|| anchors.keep(last).unwrap());
+    assert_eq!((calls, bytes), (0, 0));
+    assert_eq!(open_bank.at, 1024);
+    assert_eq!(anchors.nearest(1025).unwrap().state.as_deref(), Some([4.0].as_slice()));
+}
+
+#[test]
 fn grid_publication_and_append_do_not_allocate_per_anchor_handles() {
     let anchors = Anchors::default();
     let batch = |start: usize| (start..start + 2000)

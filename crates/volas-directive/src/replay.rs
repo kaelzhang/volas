@@ -230,14 +230,15 @@ impl Replayed<'_> {
         if at < h.since || at > last_row {
             return Ok(None);
         }
-        let mut from = self.nearest(at);
+        let mut anchor = self.nearest(at);
+        let from = anchor.as_deref();
         if let Some(cp) = from.as_ref().filter(|cp| cp.state.is_none()) {
             return crate::exec_resume::history::replay_raw_anchors(
                 &self.rows, h.node, cp, at, last_row, deferred,
             );
         }
-        if let Some(point) = from.as_ref().filter(|point| point.at == at) {
-            return point.clone().into_owned().map(|point| Some((point, Vec::new())));
+        if let Some(point) = from.filter(|point| point.at == at) {
+            return point.try_clone().map(|point| Some((point, Vec::new())));
         }
         if from.is_none() && !deferred && schedule.spacing > volas_core::dataframe::ANCHOR_SPACING {
             return crate::exec_resume::history::replay_anchored_prefix(
@@ -263,10 +264,12 @@ impl Replayed<'_> {
         let frame = Frame::from(&*self.rows).with_storage(Some(&admitted.storage));
         let mut anchors = admitted.storage.alloc_vec(plan.mark_count, carried_bytes)?;
         let frame = frame.with_resident(anchors.capacity() as u128 * size_of::<volas_core::Checkpoint>() as u128);
+        let mut previous = None;
         loop {
-            let done = from.as_ref().map_or(h.since, |cp| cp.at + 1); // the next row to replay
+            let from = previous.as_ref().or(anchor.as_deref());
+            let done = from.map_or(h.since, |cp| cp.at + 1); // the next row to replay
             let stop = if deferred { at } else { schedule.next_end(h.since, done).map_or(at, |end| (end - 1).min(at)) };
-            let next = match &from {
+            let next = match from {
                 // from the history's start, which the frame's rows (or its lead's) hold
                 None => {
                     let k = stop + 1 - h.since;
@@ -289,16 +292,16 @@ impl Replayed<'_> {
                     point
                 }
             };
-            let next = volas_core::CheckpointRef::try_from(next)?;
             if !deferred && next.at < last_row && schedule.contains(h.since, next.at + 1)
                 && next.state.as_deref().is_some_and(|words| crate::exec_resume::state::seeded(h.node, words))
             {
-                anchors.push(next.clone().into_owned()?);
+                anchors.push(next.try_clone()?);
             }
             if next.at == at {
-                return Ok(Some((next.into_owned()?, anchors)));
+                return Ok(Some((next, anchors)));
             }
-            from = Some(next);
+            anchor = None;
+            previous = Some(next);
         }
     }
 
