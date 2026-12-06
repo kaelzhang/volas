@@ -1,7 +1,7 @@
 //! `DataFrame` import / export (NumPy, CSV, pandas, Arrow) and directive evaluation.
 
 
-use volas_core::ColumnView;
+use volas_core::{datetime::FractionalSeconds, ColumnView};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyDict, PyList, PyString, PyTuple};
@@ -13,7 +13,7 @@ use volas_core::{
 use volas_directive::parse;
 
 use crate::format::{
-    cell_to_csv, index_label_csv, push_csv_record, reserve_text,
+    cell_to_csv, datetime_precision, index_label_csv, push_csv_record, reserve_text,
 };
 #[allow(unused_imports)]
 use crate::*;
@@ -22,9 +22,9 @@ use crate::*;
 /// index for an `na_value` fill into an exported NumPy matrix.
 fn frame_na_mask<'py>(py: Python<'py>, df: &DataFrame) -> PyResult<Bound<'py, PyAny>> {
     let (h, w) = (df.height(), df.width());
-    crate::numpy_array::admit_shape(&[h, w], std::mem::size_of::<bool>())?;
+    let count = crate::numpy_array::admit_shape(&[h, w], std::mem::size_of::<bool>())?;
     let cols = df.columns();
-    let mut data = Vec::with_capacity(h * w);
+    let mut data = volas_core::reserve_rows::<bool>(count, "NA mask cells").map_err(pyerr)?;
     for i in 0..h {
         for c in cols {
             data.push(!c.is_valid(i));
@@ -185,7 +185,7 @@ fn fill_array<T: FillFloat + numpy::Element>(
     // cells before it is known to be the right one.
     check_fill_shape(out.shape(), rows, columns.map_or_else(|| frame.width(), FillNames::len))?;
     let Some(mut array) = out.cells() else { return Ok(()) }; // no cell to write
-    // Validate all selected integers before modifying the caller's destination.
+    // Check the float64 domain of all selected columns before writing any cell.
     visit_fill_columns(frame, columns, |_, source| {
         let (column, start) = view.cells(source);
         column.check_f64_export(start..start + rows, &frame.names()[source]).map_err(pyerr)
@@ -217,18 +217,8 @@ fn fill_na_2d<'py>(
 fn object_array<'py>(py: Python<'py>, df: &DataFrame) -> PyResult<Bound<'py, PyAny>> {
     let cols = df.columns();
     let (h, w) = (df.height(), df.width());
-    let rows = PyList::empty(py);
-    for i in 0..h {
-        let row = PyList::empty(py);
-        for col in cols {
-            row.append(scalar_to_py(py, col, i)?)?;
-        }
-        rows.append(row)?;
-    }
-    let kwargs = PyDict::new(py);
-    kwargs.set_item("dtype", "object")?;
-    let arr = py.import("numpy")?.call_method("array", (rows,), Some(&kwargs))?;
-    // An empty or single-column frame can collapse to the wrong ndim; pin (h, w).
+    let count = crate::numpy_array::admit_shape(&[h, w], std::mem::size_of::<Py<PyAny>>())?;
+    let arr = crate::numpy_array::object_1d(py, count, |i| scalar_to_py(py, &cols[i % w], i / w))?;
     arr.call_method1("reshape", ((h, w),))
 }
 
@@ -250,7 +240,10 @@ impl PyDataFrame {
     ///
     /// The result is exported exactly like ``Series.to_numpy``: a boolean result
     /// holding a missing truth (e.g. the warm-up rows of ``'close > ma:20'``) raises
-    /// unless ``dtype`` / ``na_value`` say what a missing cell is.
+    /// unless ``dtype`` / ``na_value`` say what a missing cell is. If missing integers
+    /// require default float64 export, a present integer outside ±2⁵³ raises
+    /// `TypeError` naming the column. Use `dtype='object'` for exact values and
+    /// missing cells, or `dtype='int64'` with an integer fill.
     ///
     /// Args:
     ///     directive (str): the directive, e.g. ``'macd'``, ``'boll.upper:20'``,
@@ -315,6 +308,9 @@ impl PyDataFrame {
     /// Convert to a `pandas.DataFrame`. pandas is imported lazily (only here), so
     /// volas stays pandas-free at import. A datetime column holds UTC instants and
     /// exports as `datetime64[ns, UTC]`; the index keeps its own zone.
+    /// The `'numpy'` backend promotes integers with missing values to float64
+    /// and raises `TypeError` naming the column for a present integer outside
+    /// ±2⁵³. Use `dtype_backend='numpy_nullable'` to retain exact integers and NA.
     #[pyo3(signature = (dtype_backend = "numpy"))]
     pub(crate) fn to_pandas<'py>(&self, py: Python<'py>, dtype_backend: &str) -> PyResult<Bound<'py, PyAny>> {
         let view = self.read()?;
@@ -373,10 +369,20 @@ impl PyDataFrame {
             ));
         }
         let mut out = String::new();
-        // Every record carries at least one field and a newline. Reject an
-        // impossible output before walking a possibly bufferless row axis.
-        reserve_text(&mut out, df.height() * 2, "CSV bytes")?;
-        let mut fields: Vec<String> = Vec::with_capacity(positions.len() + usize::from(index));
+        let field_count = positions.len() + usize::from(index);
+        // Each row needs a newline and one delimiter between consecutive fields.
+        let minimum = df.height() as u128 * field_count as u128;
+        volas_core::admit_bytes(df.height(), minimum, "CSV bytes").map_err(pyerr)?;
+        reserve_text(&mut out, minimum.min(usize::MAX as u128) as usize, "CSV bytes")?;
+        let mut fields = volas_core::reserve_rows::<String>(field_count, "CSV fields").map_err(pyerr)?;
+        let columns: Vec<_> = positions.iter().map(|&j| {
+            let column = &df.columns()[j];
+            let precision = match column.view() {
+                ColumnView::Datetime(values) => datetime_precision(values.iter().copied()),
+                _ => FractionalSeconds::Seconds,
+            };
+            (column, precision)
+        }).collect();
         if header {
             if index {
                 // pandas writes the index name, or an empty field for an unnamed index.
@@ -390,7 +396,7 @@ impl PyDataFrame {
             if index {
                 fields.push(index_label_csv(df.index(), i));
             }
-            fields.extend(positions.iter().map(|&j| cell_to_csv(&df.columns()[j], i, na_rep, ff)));
+            fields.extend(columns.iter().map(|&(column, precision)| cell_to_csv(column, i, na_rep, ff, precision)));
             push_csv_record(&mut out, &fields, sep)?;
         }
         match path {
@@ -452,10 +458,10 @@ impl PyDataFrame {
             .call_method1(pyo3::intern!(py, "table"), (slf,))
     }
 
-    /// The frame as a 2-D NumPy array (pandas `to_numpy`). `to_numpy` is an export
-    /// boundary — leaving volas — so an explicit `dtype` is honored per cell like
-    /// pandas (the internal no-lossy contract governs *computation*, not what the
-    /// caller asks to convert *out* to). The matrix:
+    /// The frame as a 2-D NumPy array (pandas `to_numpy`). The default numeric
+    /// float64 export raises `TypeError` naming the column if any present integer
+    /// is outside ±2⁵³. Use `dtype="int64"` or `dtype="object"` for exact values,
+    /// or request a float dtype to allow rounding. The matrix:
     ///
     /// | frame \\ dtype | `None` (default)        | `"object"`          | int / bool          | float                 |
     /// |---|---|---|---|---|
@@ -502,9 +508,12 @@ impl PyDataFrame {
     ///
     /// ``out`` must be a writeable ``float32`` or ``float64`` array of shape
     /// ``(len(df), k)`` — C or Fortran order, or any view with negative or skipping
-    /// strides that holds each cell once — where ``k`` is the number of selected columns (all numeric /
-    /// bool columns by default, or those named in ``columns=``). Each cell is the
-    /// column value cast to the array dtype; a missing cell becomes ``NaN``.
+    /// strides that holds each cell once — where ``k`` is the number of selected
+    /// columns. A missing cell becomes ``NaN``. A present integer or datetime
+    /// epoch nanosecond count outside ±2⁵³ raises `TypeError` naming the column
+    /// and leaves the array unchanged. Use `to_numpy(dtype='int64')` or
+    /// `to_numpy(dtype='object')` for exact values. A float32 destination rounds
+    /// the checked float64 value.
     ///
     /// Args:
     ///     out (numpy.ndarray): the destination, shape ``(len(df), k)``, dtype
@@ -604,9 +613,9 @@ impl PyDataFrame {
         // truncated ns and failed outright on a NaT cell.
         if cols.iter().all(|c| matches!(c.view(), ColumnView::Datetime(_))) {
             crate::numpy_array::admit_shape(&[df.height(), cols.len()], std::mem::size_of::<i64>())?;
-            let (data, h, w) = df.to_row_major_i64();
+            let (data, h, w) = df.to_row_major_i64().map_err(pyerr)?;
             let arr = crate::numpy_array::matrix_from_vec(py, data, h, w)?
-                .call_method1("astype", ("datetime64[ns]",))?;
+                .call_method1("view", ("datetime64[ns]",))?;
             return fill_na_2d(arr, mask, nv);
         }
         // Any other mix -> a lossless object array, each cell its own typed value.

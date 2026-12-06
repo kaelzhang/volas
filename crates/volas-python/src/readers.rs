@@ -39,6 +39,7 @@ pub(crate) fn csv_delimiter(sep: &str) -> PyResult<u8> {
 ///         parsed date column yields a DatetimeIndex. ``False`` (like ``None``)
 ///         keeps every column as data; ``True`` raises ``ValueError``. A file with
 ///         no data row gives an empty integer index (datetime when parsed as dates).
+///         Selecting a blank CSV header leaves the index unnamed.
 ///     na_values (str | list[str], optional): extra missing-value tokens. A token
 ///         matches a cell exactly as written: surrounding whitespace is data, so a
 ///         ``" "`` cell is the string ``" "`` unless ``" "`` is listed here.
@@ -167,21 +168,8 @@ pub fn read_csv(
         dates.retain(|(n, _)| n != name);
         dates.push((name.clone(), parse));
     }
-    let mut df = table.into_frame(&dates).map_err(pyerr)?;
-
-    if let Some(name) = index_name {
-        // A file of no record holds no label to type its index column by (inference
-        // reads it as float64, which cannot index): it is an empty integer index, as
-        // the written frame's labels are whatever their kind. A declared date column
-        // stays a datetime index.
-        if df.height() == 0 && df.has_column(&name) && !dates.iter().any(|(n, _)| *n == name) {
-            df.set_column(&name, volas_core::Column::i64(Vec::new())).map_err(pyerr)?;
-        }
-        df = df.set_index(&name).map_err(pyerr)?;
-        // the instants are already UTC; any tz (UTC included) tags the index aware
-        if let Some(tz) = tzv {
-            df = df.set_index_tz(tz).map_err(pyerr)?;
-        }
-    }
-    PyDataFrame::plain(df)
+    // Date parsing already produces UTC instants. The zone on the labels is
+    // their display zone, while the header's origin determines the index name.
+    let index = index_name.as_deref().map(|name| (name, tzv.unwrap_or_default()));
+    PyDataFrame::plain(table.into_frame(&dates, index).map_err(pyerr)?)
 }

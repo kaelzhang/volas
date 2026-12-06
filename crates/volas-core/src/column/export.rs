@@ -108,16 +108,16 @@ fn export_masked_f64<T, E: F64Export>(
 }
 
 impl Column {
-    /// Export an in-bounds row range as float64. A present int64 outside
-    /// the float64 domain raises a dtype error, using `name` to identify the column.
-    /// Bool becomes 0/1, datetime becomes epoch nanoseconds, and null / NaT or
-    /// string values become NaN.
+    /// Export an in-bounds row range as float64. An int64 or datetime epoch
+    /// nanosecond count outside the float64 domain raises a dtype error.
+    /// Bool becomes 0/1, and null / NaT or string values become NaN.
     #[inline]
     pub fn export_f64<E: F64Export>(&self, range: Range<usize>, name: Option<&str>, export: E) -> Result<E::Output> {
-        if let ColumnData::I64(v, valid) = &self.data {
-            export_i64(v, valid, range, name, export)
-        } else {
-            Ok(self.project_f64(range, export))
+        match &self.data {
+            ColumnData::I64(v, valid) => export_i64(v, valid, range, name, export),
+            ColumnData::Datetime(v) => export.try_write(v.as_slice()[range].iter()
+                .map(|&ns| export_datetime_value(ns, name))),
+            _ => Ok(self.project_f64(range, export)),
         }
     }
 
@@ -129,13 +129,21 @@ impl Column {
 
     /// Validate the float64 export domain before writing to caller-owned storage.
     pub fn check_f64_export(&self, range: Range<usize>, name: &str) -> Result<()> {
-        if let ColumnData::I64(v, valid) = &self.data {
-            let start = range.start;
-            for (i, &x) in v.as_slice()[range].iter().enumerate() {
-                if valid.is_valid(start + i) && !in_f64_domain(x) {
-                    return Err(f64_export_error(x, Some(name)));
+        match &self.data {
+            ColumnData::I64(v, valid) => {
+                let start = range.start;
+                for (i, &x) in v.as_slice()[range].iter().enumerate() {
+                    if valid.is_valid(start + i) && !in_f64_domain(x) {
+                        return Err(f64_export_error("int64 value", x, Some(name)));
+                    }
                 }
             }
+            ColumnData::Datetime(v) => {
+                for &ns in &v.as_slice()[range] {
+                    export_datetime_value(ns, Some(name))?;
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -190,15 +198,27 @@ fn export_i64_value(value: i64, name: Option<&str>) -> Result<f64> {
     if in_f64_domain(value) {
         Ok(value as f64)
     } else {
-        Err(f64_export_error(value, name))
+        Err(f64_export_error("int64 value", value, name))
+    }
+}
+
+#[inline]
+fn export_datetime_value(ns: i64, name: Option<&str>) -> Result<f64> {
+    if ns == crate::datetime::NAT {
+        Ok(f64::NAN)
+    } else if in_f64_domain(ns) {
+        Ok(ns as f64)
+    } else {
+        Err(f64_export_error("datetime epoch nanoseconds", ns, name))
     }
 }
 
 #[cold]
-fn f64_export_error(value: i64, name: Option<&str>) -> VolasError {
+fn f64_export_error(kind: &str, value: i64, name: Option<&str>) -> VolasError {
     let column = name.map_or_else(|| "unnamed column".to_owned(), |name| format!("column {name:?}"));
     VolasError::DType(format!(
-        "cannot export {column} as float64: int64 value {value} is outside the float64-exact range |x| <= 2^53. +         Use dtype='int64' or dtype='object' for exact values"
+        "cannot export {column} as float64: {kind} {value} is outside the float64-exact range |x| <= 2^53. \
+         Use dtype='int64' or dtype='object' for exact values"
     ))
 }
 

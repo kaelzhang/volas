@@ -58,7 +58,7 @@ features = df.to_numpy()
 - Bounded frames retain the rows that declared chains need for exact continuation after batch appends. `ready` requires recoverable history for every declaration. [Bounded rolling window](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#bounded-rolling-window)
 - Rust kernels, no pandas runtime dependency
 - pandas-shaped indexing: `.loc` / `.iloc` / `.at` / `read_csv` / `to_numpy`
-  - `read_csv` reserves original headers when suffixing duplicates, so `a,a,a.1` reads as `a,a.2,a.1`.
+  - `read_csv` reserves original headers when suffixing duplicates, so `a,a,a.1` reads as `a,a.2,a.1`. An index selected from a blank CSV header stays unnamed.
   - A missing `index_col` raises `KeyError`, including in files with only a header.
 - NumPy / Torch-ready output
 
@@ -245,7 +245,8 @@ preallocated float32 or float64 array, with no temporary storage that grows
 with the frame's rows or columns. With exact labels in a built-in list or tuple,
 the only export allocation registers the writable NumPy borrow. Equivalent
 directive spellings can allocate during parsing, and other supported sequences
-are snapshotted once. See the [DataFrame API](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#fill_intoout-columnsnone--write-into-a-preallocated-array).
+are snapshotted once. Integer values and datetime epoch nanoseconds outside
+`±2**53` raise before `fill_into` writes any cell. See the [DataFrame API](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#fill_intoout-columnsnone--write-into-a-preallocated-array).
 
 [Cumulation](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md) accepts empty datetime frames and applies the
 requested aggregation rules. At the same time frame, an identical effective spec

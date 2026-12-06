@@ -645,6 +645,8 @@ class DataFrame:
         or columns. It registers a writable NumPy borrow. Equivalent directive
         spellings can allocate during parsing, and a supported sequence other
         than a built-in list or tuple is snapshotted once when passed as columns.
+        An integer or datetime epoch nanosecond count outside ±2**53 raises
+        TypeError before any destination cell is written.
         """
         ...
     # A requested_schema capsule is served best-effort by the native dtypes; an
@@ -769,6 +771,7 @@ def read_csv(
     """Read a CSV, reserving original column names when suffixing duplicate headers.
 
     Validate an epoch index's date_unit even when the column has no timestamps.
+    An index selected from a blank header stays unnamed.
     """
     ...
 

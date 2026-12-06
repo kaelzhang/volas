@@ -40,7 +40,7 @@ features = df.to_numpy()
 - 比较指令取负后，追加数据时仍保留可空的 `int64` 类型。参见[指令语法与刷新](docs/directives.md)。
 - `append` 后增量刷新：**O(lookback)**，不是 O(n)——之前取出的 Series 或 Arrow / DLPack 导出仍被持有时也一样（[快照契约](docs/zh-CN/interop.md#与-arrowdlpack-互操作零拷贝)）
 - Rust 内核，运行时无 pandas 依赖
-- pandas 风格索引支持 `.loc`、`.iloc`、`.at`、`read_csv` 和 `to_numpy`。即使 CSV 只有表头，缺失的 `index_col` 也会抛出 `KeyError`。
+- pandas 风格索引支持 `.loc`、`.iloc`、`.at`、`read_csv` 和 `to_numpy`。即使 CSV 只有表头，缺失的 `index_col` 也会抛出 `KeyError`。选作索引的 CSV 表头为空时，索引保持无名。
 - 提供单列值的 NumPy 数组必须是一维。输出可直接交给 NumPy / Torch。
 
 ```sh
@@ -301,7 +301,7 @@ ValueError: cannot compute 'ema:10' on this windowed frame: each of its values d
 契约：
 
 - **只导出已存在的列**。先通过 `name = wf['atr:14'].name` 生成指标列并取得存储的确切列名，在实盘循环中用该名称或 `df.columns` 中的名称选择列。等价的 directive 写法仍指向同一列。在 `max_lookback=['atr:14']` 中声明的 directive 会在构造时缓存，`fill_into` 直接读取列的原生存储。
-- **`out`** 必须是 `float32` **或** `float64` 二维数组，形状**严格等于** `(len(df), k)`，其中 `k` 是导出的列数（尊重 strides，非连续、反向或 Fortran-order 视图也可）。形状或 dtype 不符会报错。选中列的可见整数超出 `±2**53` 时会抛出带列名的 `TypeError`，数组保持原样。`fill_into` 直接写这块数组，所以它必须可写：只读数组（`np.broadcast_to` 视图、`flags.writeable = False`）、内存不是按整元素对齐排布的数组（紧凑结构体的字段、从奇数偏移读出的缓冲区），或通过两个下标到达同一元素的数组（零步长或互相重叠的步长，`np.lib.stride_tricks.as_strided` 可造出），会抛 `ValueError`，数组保持原样。
+- **`out`** 必须是 `float32` **或** `float64` 二维数组，形状**严格等于** `(len(df), k)`，其中 `k` 是导出的列数（尊重 strides，非连续、反向或 Fortran-order 视图也可）。形状或 dtype 不符会报错。选中列的可见整数或 datetime 纪元纳秒值超出 `±2**53` 时会抛出带列名的 `TypeError`，数组保持原样。`fill_into` 直接写这块数组，所以它必须可写：只读数组（`np.broadcast_to` 视图、`flags.writeable = False`）、内存不是按整元素对齐排布的数组（紧凑结构体的字段、从奇数偏移读出的缓冲区），或通过两个下标到达同一元素的数组（零步长或互相重叠的步长，`np.lib.stride_tricks.as_strided` 可造出），会抛 `ValueError`，数组保持原样。
 - **`columns`** 按顺序选择要导出的列（默认全部列）。**字符串列没有浮点含义、会被拒绝**——在 `columns=` 里只列出数值列以排除它。
 - **缺失 / NA 单元格写为 `NaN`**。
 - `append` 之后缓存指标是脏的，所以**先 `fulfill()` 再 `fill_into()`**——带着未刷新的 directive 列导出会报错。

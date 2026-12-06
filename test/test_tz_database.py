@@ -117,7 +117,7 @@ def test_updated_local_database_facts_and_exports(key, when):
     expected_zone = oracle(key)
     got = volas.Timestamp(ns, tz=key)
     assert_facts(got, ns, expected_zone)
-    assert str(got) == got.to_pydatetime().replace(tzinfo=None).isoformat(sep=" ")
+    assert str(got) == got.to_pydatetime().isoformat(sep=" ")
     assert got.to_pydatetime() == utc_datetime(ns).astimezone(expected_zone)
     assert got.tzinfo is zoneinfo.ZoneInfo(key)
 

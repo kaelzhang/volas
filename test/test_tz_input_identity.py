@@ -27,7 +27,7 @@ def _case_foreign_key(directory, key, explicit_tz):
     # rules. A naive input with explicit tz is localized in those same rules.
     assert got.to_pydatetime() == expected
     assert got.utcoffset() == expected.utcoffset()
-    assert str(got) == expected.replace(tzinfo=None).isoformat(sep=" ")
+    assert str(got) == expected.isoformat(sep=" ")
 
 
 @pytest.mark.parametrize("key", ["UTC", "America/New_York"])

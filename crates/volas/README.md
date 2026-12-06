@@ -71,6 +71,9 @@ Column constructors: `Column::f64`, `Column::i64`, `Column::bool`,
 `Column::str`. Read values with `Column::to_f64_vec` (owned, checked float64 export), `Column::as_f64`
 (borrowed, `None` for non-`f64`), `Column::is_valid` (per-cell NA check),
 `Column::len`, and `Column::dtype`.
+Checked float64 exports reject integers or datetime epoch nanosecond counts
+outside `±2**53`. `DataFrame::to_row_major_i64` returns a `Result` and preserves
+the original epoch nanoseconds, including the NaT sentinel.
 `Column::validity_mask(true)` marks present rows in a dense boolean vector.
 Use `Column::validity_mask(false)` to mark missing rows.
 

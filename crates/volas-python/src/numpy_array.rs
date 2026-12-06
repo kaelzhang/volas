@@ -67,17 +67,26 @@ impl Drop for OwnedBuffer {
 /// Refuse a shape whose non-empty dimensions exceed `isize::MAX` bytes (the
 /// signed `npy_intp` bound NumPy enforces). Checked before allocating buffers or
 /// calling NumPy so oversized zero-column shapes fail deterministically.
-pub(crate) fn admit_shape(shape: &[usize], itemsize: usize) -> PyResult<()> {
+pub(crate) fn admit_shape(shape: &[usize], itemsize: usize) -> PyResult<usize> {
+    let stride = itemsize.max(1);
     let bytes = shape
         .iter()
         .filter(|&&d| d != 0)
-        .try_fold(itemsize, |bytes, &d| bytes.checked_mul(d));
-    if bytes.is_some_and(|bytes| bytes <= isize::MAX as usize) {
-        return Ok(());
+        .try_fold(stride, |bytes, &d| bytes.checked_mul(d));
+    if let Some(bytes) = bytes.filter(|&bytes| bytes <= isize::MAX as usize) {
+        return Ok(if shape.contains(&0) { 0 } else { bytes / stride });
     }
     Err(PyValueError::new_err(format!(
         "a {shape:?} array of {itemsize}-byte cells is more than NumPy can hold"
     )))
+}
+
+/// Admit storage owned by an export before handing its shape to NumPy.
+pub(crate) fn admit_allocation(shape: &[usize], itemsize: usize) -> PyResult<usize> {
+    let cells = admit_shape(shape, itemsize)?;
+    volas_core::admit_bytes(cells, cells as u128 * itemsize as u128, "NumPy array cells")
+        .map_err(crate::pyerr)?;
+    Ok(cells)
 }
 
 /// Allocate a C-contiguous, zero-initialized NumPy array of shape `shape`.
@@ -92,7 +101,7 @@ pub(crate) fn zeros<'py, T: Element>(
             shape.len()
         )));
     }
-    admit_shape(shape, size_of::<T>())?;
+    admit_allocation(shape, size_of::<T>())?;
     let mut dims = [0 as npy_intp; MAX_NDIM];
     for (dst, &dim) in dims.iter_mut().zip(shape) {
         *dst = dim as npy_intp;
@@ -110,7 +119,7 @@ pub(crate) fn object_1d<'py>(
     len: usize,
     mut next_cell: impl FnMut(usize) -> PyResult<Py<PyAny>>,
 ) -> PyResult<Bound<'py, PyArray1<Py<PyAny>>>> {
-    admit_shape(&[len], size_of::<Py<PyAny>>())?;
+    admit_allocation(&[len], size_of::<Py<PyAny>>())?;
     let mut dims = [len as npy_intp];
     let ptr = raw_new_from_descr(
         py,

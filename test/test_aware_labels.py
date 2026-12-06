@@ -25,7 +25,7 @@ def test_an_aware_index_exports_utc_instants():
     f = tokyo()
     assert f.index.dtype == np.dtype('datetime64[ns]')
     assert f.index[-1] == np.datetime64('2024-01-01T15:00', 'ns')  # 00:00 Tokyo is 15:00Z
-    assert repr(f.iloc[-1].name) == "Timestamp('2024-01-02 00:00:00', tz='Asia/Tokyo')"
+    assert repr(f.iloc[-1].name) == "Timestamp('2024-01-02 00:00:00+0900', tz='Asia/Tokyo')"
 
 
 def test_a_label_read_back_is_the_same_label():
@@ -54,7 +54,7 @@ def test_a_mask_over_an_aware_index_restores_its_zone():
 def test_a_raw_epoch_count_is_read_in_the_frame_zone(label):
     f = tokyo()
     f.append({'t': label, 'close': 3.0})
-    assert repr(f.iloc[-1].name) == "Timestamp('2024-01-05 09:00:00', tz='Asia/Tokyo')"
+    assert repr(f.iloc[-1].name) == "Timestamp('2024-01-05 09:00:00+0900', tz='Asia/Tokyo')"
     naive = volas.DataFrame({'t': T(['2024-01-01']), 'close': [1.0]}).set_index('t')
     naive.append({'t': label, 'close': 3.0})
     assert naive.index[-1] == np.datetime64('2024-01-05T00:00', 'ns')

@@ -268,9 +268,9 @@ Contract:
   exclude it.
 - A **missing / NA cell becomes `NaN`**. Values are read from native storage
   without a temporary float64 column. Conversion follows the float64 export:
-  booleans become 0/1 and datetimes become epoch nanoseconds. An integer outside
+  booleans become 0/1. A present integer or datetime epoch nanosecond count outside
   `±2**53` raises `TypeError` naming the column and leaves the destination untouched.
-  A float32 target rounds the float64 result after this check.
+  Use `to_numpy(dtype='int64')` or `dtype='object'` for exact export. A float32 target rounds the checked float64 value.
 - An `append` leaves the cached indicators stale, so **call `fulfill()` before
   `fill_into()`** — exporting with an unrefreshed directive column raises.
 
@@ -858,7 +858,7 @@ choose exactly what to write — e.g. the raw columns only. Like every bulk read
 `to_csv` first requires the frame to be fresh: call `fulfill()` after an `append`,
 or it raises while a cached column is stale.
 
-Every shape reads back with `read_csv` (`index_col=0` when the index is written):
+Every shape reads back with `read_csv` (`index_col=0` when the index is written, preserving a blank index name):
 every row, column and missing value, with 0, 1 or more data columns. A record of a
 single empty field — a missing value in a one-column `index=False` export, or the
 header of an unnamed index with no column — is written `""`, as pandas writes it,

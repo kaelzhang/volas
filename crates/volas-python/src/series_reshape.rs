@@ -97,7 +97,8 @@ impl PySeries {
             // an NA bucket would need an NA index label, which int/str indexes
             // forbid by design (the NA-label guard) — fail loud, not silently drop.
             return Err(PyValueError::new_err(
-                "value_counts(dropna=False) is unsupported: a volas index has no                  missing-label slot; count NA separately via isna().sum()",
+                "value_counts(dropna=False) is unsupported: a volas index has no \
+                 missing-label slot; count NA separately via isna().sum()",
             ));
         }
         let col = self.inner.data();

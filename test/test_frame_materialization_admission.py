@@ -442,7 +442,7 @@ def test_variable_strftime_html_and_row_dedup_exact_outputs():
     html = df._repr_html_()
     assert "<td>&lt;&amp;&gt;&quot;&#x27;</td>" in html
     assert "<td>&lt;NA&gt;</td>" in html
-    assert "<td>lead</td>" in html
+    assert "<td>  lead</td>" in html
     assert "<th>i&lt;0&gt;</th>" in html
     assert "<th>i&amp;1</th>" in html
     assert "<th>i&#x27;2</th>" in html

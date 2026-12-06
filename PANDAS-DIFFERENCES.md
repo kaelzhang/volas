@@ -541,8 +541,8 @@ default float64 export, or when the pandas `'numpy'` backend converts a nullable
 integer column. The pandas `'numpy_nullable'` backend preserves the integers and NA.
 
 `DataFrame.fill_into(out)` writes into a preallocated float32 or float64 matrix.
-It checks the float64 integer domain before writing to either destination dtype
-and maps missing cells to NaN. A float32 destination then rounds the float64
+It checks the float64 domain for integers and datetime epoch nanoseconds before
+writing to either destination dtype and maps missing cells to NaN. A float32 destination then rounds the float64
 result. The export uses no temporary storage that grows with the
 frame's rows or columns. See the [DataFrame API](docs/dataframe-api.md#fill_intoout-columnsnone--write-into-a-preallocated-array)
 for writable-borrow and column-selection bookkeeping.
@@ -663,6 +663,11 @@ raises rather than being truncated.
 
 `to_datetime` accepts `int32` and `float32` epochs. A datetime `astype` cast
 of one of these columns raises `TypeError`.
+
+Aware timestamps and displayed datetime index labels include their instant's
+UTC offset. Datetime data columns use UTC wall times without a zone suffix in
+text and CSV. Each column uses a common fractional precision for the rows
+exported. See the [interop guide](docs/interop.md#datetime-columns-are-utc-instants).
 
 ### `append` aligns by name; the live fold demands ordered, present timestamps
 

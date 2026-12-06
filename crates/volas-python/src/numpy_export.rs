@@ -3,12 +3,13 @@
 
 use std::cell::LazyCell;
 
+use numpy::PyArrayDescrMethods;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PySlice, PyTuple};
 use volas_core::{Buffer, Column, ColumnExport, ColumnView, StrBuffer, Validity};
 
-use crate::numpy_array::{from_vec, object_1d};
+use crate::numpy_array::{admit_allocation, from_vec, object_1d};
 use crate::{is_bool_scalar, pyerr, scalar_to_py, ExportTarget};
 
 /// Like [`column_to_numpy`] but **consumes** the column, moving its backing buffer
@@ -253,6 +254,14 @@ pub(crate) fn columns_to_numpy_with<'py>(
         }
         return Ok(output);
     }
+    let shape_2d = [height, cols.len()];
+    let shape = if frame { &shape_2d[..] } else { &shape_2d[..1] };
+    let itemsize = requested.cast::<numpy::PyArrayDescr>()?.itemsize();
+    // Zero-cell outputs need no storage. NumPy still validates their shape.
+    let has_cells = !shape.contains(&0);
+    if has_cells {
+        admit_allocation(shape, itemsize)?;
+    }
     let mut prepared = Vec::with_capacity(cols.len());
     for col in cols {
         let missing = LazyCell::new(|| col.has_missing());
@@ -309,7 +318,7 @@ pub(crate) fn columns_to_numpy_with<'py>(
     }
     // A fully specified descriptor already is the common target. Promotion
     // would normalize explicit byte order (notably unit datetime / timedelta).
-    let infer = requested.getattr("itemsize")?.extract::<usize>()? == 0
+    let infer = itemsize == 0
         || (target == ExportTarget::Temporal
             && np.call_method1("datetime_data", (&requested,))?.get_item(0)?.extract::<String>()? == "generic");
     let resolved = if infer && !prepared.is_empty() {
@@ -348,6 +357,9 @@ pub(crate) fn columns_to_numpy_with<'py>(
     } else {
         requested
     };
+    if infer && has_cells {
+        admit_allocation(shape, resolved.cast::<numpy::PyArrayDescr>()?.itemsize())?;
+    }
     let cast_kwargs = PyDict::new(py);
     cast_kwargs.set_item("copy", false)?;
     if !frame && prepared[0].missing.is_none() {
@@ -357,9 +369,8 @@ pub(crate) fn columns_to_numpy_with<'py>(
     }
     let kwargs = PyDict::new(py);
     kwargs.set_item("dtype", &resolved)?;
-    let shape = if frame { vec![height, cols.len()] } else { vec![height] };
     // NumPy expands subarray target dimensions itself; retain that descriptor.
-    let output = np.call_method("empty", (PyTuple::new(py, shape)?,), Some(&kwargs))?;
+    let output = np.call_method("empty", (PyTuple::new(py, shape.iter().copied())?,), Some(&kwargs))?;
     for (j, mut column) in prepared.into_iter().enumerate() {
         let destination = if frame {
             output.get_item((PySlice::new(py, 0, height as isize, 1), j))?
