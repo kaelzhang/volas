@@ -214,10 +214,10 @@ impl PySeries {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ewm(
         &self,
-        com: Option<f64>,
-        span: Option<f64>,
-        halflife: Option<f64>,
-        alpha: Option<f64>,
+        #[pyo3(from_py_with = crate::convert::extract_optional_real)] com: Option<f64>,
+        #[pyo3(from_py_with = crate::convert::extract_optional_real)] span: Option<f64>,
+        #[pyo3(from_py_with = crate::convert::extract_optional_real)] halflife: Option<f64>,
+        #[pyo3(from_py_with = crate::convert::extract_optional_real)] alpha: Option<f64>,
         #[pyo3(from_py_with = crate::convert::extract_integer)] min_periods: i64,
         adjust: bool,
         ignore_na: bool,
@@ -362,7 +362,7 @@ impl PySeries {
     /// Round each value to `decimals` places (any int; pandas `round`), dtype-preserving:
     /// the correctly rounded decimal for floats (Python's `round`), integer-exact for
     /// ints; NaN stays NaN.
-    #[pyo3(signature = (decimals = DecimalPlaces(0)))]
+    #[pyo3(signature = (decimals = DecimalPlaces(0)), text_signature = "($self, /, decimals=0)")]
     pub(crate) fn round(&self, decimals: DecimalPlaces) -> PyResult<PySeries> {
         let decimals = decimals.0;
         col_to_series(&self.inner, self.inner.data().round(decimals).map_err(pyerr)?)
@@ -405,17 +405,14 @@ impl PySeries {
     /// acts as absent. Bounds outside the column's dtype promote it to float64;
     /// for bool the representable bounds are 0 and 1. Missing cells stay missing.
     #[pyo3(signature = (lower = None, upper = None))]
-    pub(crate) fn clip(&self, lower: Option<f64>, upper: Option<f64>) -> PyResult<PySeries> {
-        // an inverted interval (lower > upper) is a coding error -> fail-loud
-        //, not a silent collapse-to-upper nor pandas's quiet interval swap.
-        if let (Some(lo), Some(hi)) = (lower, upper) {
-            if lo > hi {
-                return Err(PyValueError::new_err(format!(
-                    "clip lower ({lo}) must be <= upper ({hi})"
-                )));
-            }
-        }
-        col_to_series(&self.inner, self.inner.data().clip(lower, upper).map_err(pyerr)?)
+    pub(crate) fn clip(
+        &self,
+        lower: Option<crate::convert::ClipBound>,
+        upper: Option<crate::convert::ClipBound>,
+    ) -> PyResult<PySeries> {
+        let data = self.inner.data();
+        let (lower, upper) = crate::convert::clip_limits(lower, upper, || data.dtype() == volas_core::DType::Bool)?;
+        col_to_series(&self.inner, data.clip(lower, upper).map_err(pyerr)?)
     }
 
     /// pandas `Series.where`: keep self where `cond` is True, else `other`

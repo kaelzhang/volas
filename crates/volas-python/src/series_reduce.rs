@@ -30,7 +30,7 @@ impl PySeries {
     // which the API contract forbids.
 
     /// NaN-skipping mean (pandas `mean`) -> `np.float64`.
-    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false))]
+    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false), text_signature = "($self, /, axis=None, dtype=None, out=None, keepdims=False)")]
     pub(crate) fn mean(&self, py: Python<'_>, axis: Axis, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>, keepdims: bool) -> PyResult<Py<PyAny>> {
         series_args("mean", &axis, dtype, out, keepdims)?;
         self.inner.data().require_numeric().map_err(pyerr)?;
@@ -38,14 +38,14 @@ impl PySeries {
     }
     /// Sum (pandas `sum`), dtype-preserving: float -> `np.float64`, int / bool ->
     /// `np.int64` (computed natively).
-    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false))]
+    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false), text_signature = "($self, /, axis=None, dtype=None, out=None, keepdims=False)")]
     pub(crate) fn sum(&self, py: Python<'_>, axis: Axis, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>, keepdims: bool) -> PyResult<Py<PyAny>> {
         series_args("sum", &axis, dtype, out, keepdims)?;
         self.inner.data().require_numeric().map_err(pyerr)?;
         scalar_to_numpy(py, self.inner.data().sum().map_err(pyerr)?)
     }
     /// Product (pandas `prod`), dtype-preserving.
-    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false))]
+    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false), text_signature = "($self, /, axis=None, dtype=None, out=None, keepdims=False)")]
     pub(crate) fn prod(&self, py: Python<'_>, axis: Axis, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>, keepdims: bool) -> PyResult<Py<PyAny>> {
         series_args("prod", &axis, dtype, out, keepdims)?;
         self.inner.data().require_numeric().map_err(pyerr)?;
@@ -55,13 +55,13 @@ impl PySeries {
     /// numeric/bool reduce to a numpy scalar (int -> `np.int64`, exact even past
     /// 2^53), str to a Python str, datetime to `np.datetime64` — not the f64
     /// funnel. See [`extreme_value`].
-    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false))]
+    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false), text_signature = "($self, /, axis=None, dtype=None, out=None, keepdims=False)")]
     pub(crate) fn min(&self, py: Python<'_>, axis: Axis, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>, keepdims: bool) -> PyResult<Py<PyAny>> {
         series_args("min", &axis, dtype, out, keepdims)?;
         extreme_value(py, self.inner.data(), false)
     }
     /// Maximum (pandas `max`), order-based and dtype-typed. See [`extreme_value`].
-    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false))]
+    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false), text_signature = "($self, /, axis=None, dtype=None, out=None, keepdims=False)")]
     pub(crate) fn max(&self, py: Python<'_>, axis: Axis, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>, keepdims: bool) -> PyResult<Py<PyAny>> {
         series_args("max", &axis, dtype, out, keepdims)?;
         extreme_value(py, self.inner.data(), true)
@@ -69,7 +69,7 @@ impl PySeries {
     /// Variance (pandas `var`) -> `np.float64`: the squared deviations over
     /// `n - ddof` — the sample variance by default (`ddof=1`), the population one for
     /// `ddof=0` (what `np.var(s)` asks for).
-    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, ddof = 1, keepdims = false))]
+    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, ddof = 1, keepdims = false), text_signature = "($self, /, axis=None, dtype=None, out=None, ddof=1, keepdims=False)")]
     pub(crate) fn var(
         &self,
         py: Python<'_>,
@@ -86,7 +86,7 @@ impl PySeries {
     }
     /// Standard deviation (pandas `std`) -> `np.float64`: the square root of
     /// [`var`](Self::var), with the same `ddof` (`np.std(s)` asks for `ddof=0`).
-    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, ddof = 1, keepdims = false))]
+    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, ddof = 1, keepdims = false), text_signature = "($self, /, axis=None, dtype=None, out=None, ddof=1, keepdims=False)")]
     pub(crate) fn std(
         &self,
         py: Python<'_>,
@@ -182,7 +182,7 @@ impl PySeries {
     /// True if any element is truthy (NaN skipped) — pandas `any` -> `np.bool_`.
     /// A bool/numeric truthiness reduction, so str/datetime raise rather than
     /// funnel to a silent (and dtype-dependent) answer.
-    #[pyo3(signature = (axis = Axis::Cells, out = None, keepdims = false))]
+    #[pyo3(signature = (axis = Axis::Cells, out = None, keepdims = false), text_signature = "($self, /, axis=None, out=None, keepdims=False)")]
     pub(crate) fn any(&self, py: Python<'_>, axis: Axis, out: Option<&Bound<'_, PyAny>>, keepdims: bool) -> PyResult<Py<PyAny>> {
         series_args("any", &axis, None, out, keepdims)?;
         self.inner.data().require_numeric().map_err(pyerr)?;
@@ -193,7 +193,7 @@ impl PySeries {
 
     /// True if every non-missing element is truthy (empty / all-NA -> True) — pandas
     /// `all` -> `np.bool_`, default `skipna=True`. Bool/numeric only (see `any`).
-    #[pyo3(signature = (axis = Axis::Cells, out = None, keepdims = false))]
+    #[pyo3(signature = (axis = Axis::Cells, out = None, keepdims = false), text_signature = "($self, /, axis=None, out=None, keepdims=False)")]
     pub(crate) fn all(&self, py: Python<'_>, axis: Axis, out: Option<&Bound<'_, PyAny>>, keepdims: bool) -> PyResult<Py<PyAny>> {
         series_args("all", &axis, None, out, keepdims)?;
         self.inner.data().require_numeric().map_err(pyerr)?;
@@ -205,7 +205,7 @@ impl PySeries {
     /// The `q`-quantile in `[0, 1]` (linear interpolation, NaN-skipping) — pandas
     /// `quantile` -> `np.float64`.
     #[pyo3(signature = (q = 0.5))]
-    pub(crate) fn quantile(&self, py: Python<'_>, q: f64) -> PyResult<Py<PyAny>> {
+    pub(crate) fn quantile(&self, py: Python<'_>, #[pyo3(from_py_with = crate::convert::extract_real)] q: f64) -> PyResult<Py<PyAny>> {
         self.inner.data().require_numeric().map_err(pyerr)?;
         self.box_float(py, self.quantile_f64(q)?)
     }

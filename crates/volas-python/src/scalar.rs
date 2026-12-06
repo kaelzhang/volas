@@ -775,12 +775,15 @@ pub(crate) fn tz_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Tz> {
     }
     // zoneinfo.ZoneInfo carries its IANA name in `.key` (pytz in `.zone`).
     for attr in ["key", "zone"] {
-        if let Ok(key) = obj.getattr(attr).and_then(|k| k.extract::<String>()) {
-            return crate::timezone::from_object(obj, &key);
+        if let Some(value) = obj.getattr_opt(attr)? {
+            if let Ok(key) = value.extract::<String>() {
+                return crate::timezone::from_object(obj, &key);
+            }
         }
     }
     // any datetime.tzinfo: take its UTC offset (fixed-offset zones), exactly.
-    if let Ok(off) = obj.call_method1("utcoffset", (obj.py().None(),)) {
+    if let Some(utcoffset) = obj.getattr_opt("utcoffset")? {
+        let off = utcoffset.call1((obj.py().None(),))?;
         if !off.is_none() {
             return Tz::fixed(offset_secs(&off)?).map_err(pyerr);
         }

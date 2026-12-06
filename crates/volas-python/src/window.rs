@@ -329,7 +329,7 @@ impl PyRolling {
     }
     /// Rolling quantile (pandas `quantile(q, interpolation='linear')`).
     #[pyo3(signature = (q, interpolation = "linear"))]
-    fn quantile(&self, q: f64, interpolation: &str) -> PyResult<PySeries> {
+    fn quantile(&self, #[pyo3(from_py_with = crate::convert::extract_real)] q: f64, interpolation: &str) -> PyResult<PySeries> {
         self.spec.quantile(&self.series, q, interpolation)
     }
     /// Rank of each row's value within its own window (pandas `rank`).
@@ -411,7 +411,7 @@ impl PyExpanding {
     }
     /// Expanding quantile.
     #[pyo3(signature = (q, interpolation = "linear"))]
-    fn quantile(&self, q: f64, interpolation: &str) -> PyResult<PySeries> {
+    fn quantile(&self, #[pyo3(from_py_with = crate::convert::extract_real)] q: f64, interpolation: &str) -> PyResult<PySeries> {
         self.spec.quantile(&self.series, q, interpolation)
     }
     /// Expanding rank of each row's value within all history so far.

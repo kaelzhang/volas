@@ -163,7 +163,7 @@ impl Column {
             // finite float past float32's range raises instead of becoming inf).
             DType::F64 | DType::F32 => self.convert_lossless(to),
             DType::I64 => match self {
-                // F32 truncates like F64 (consistent with F32 -> I32).
+                // An explicit int64 cast truncates either float width toward zero.
                 Column { data: ColumnData::F64(_) } | Column { data: ColumnData::F32(_) } => truncate_to_i64(&self.project_f64_vec()),
                 // int/bool sources are handled by `cast_int_bool` above.
                 // The exact epoch nanoseconds; a NaT cell stays missing in the
@@ -200,13 +200,7 @@ impl Column {
             DType::I32 => self
                 .project_f64_vec()
                 .iter()
-                .map(|&x| {
-                    i32::try_from_f64(x).ok_or_else(|| {
-                        VolasError::Value(format!(
-                            "cannot convert {x} to int32 (non-finite / non-integral / out of range)"
-                        ))
-                    })
-                })
+                .map(|&x| i32::try_from_f64(x).ok_or_else(|| float_to_int32_error(x)))
                 .collect::<Result<Vec<_>>>()
                 .map(Column::i32),
             // EVERY source's missing cells stay missing in the str target —
@@ -481,7 +475,7 @@ impl Column {
                 .map(|(i, &x)| {
                     if validity.is_valid(i) {
                         i32::try_from(x).map_err(|_| {
-                            VolasError::Value(format!("cannot convert {x} to int32 (out of range)"))
+                            VolasError::Overflow(format!("{x} is out of the int32 range"))
                         })
                     } else {
                         Ok(0)
@@ -593,6 +587,18 @@ impl Column {
 fn explicit_infinity(text: &str) -> bool {
     let literal = text.strip_prefix(['+', '-']).unwrap_or(text);
     literal.eq_ignore_ascii_case("inf") || literal.eq_ignore_ascii_case("infinity")
+}
+
+#[cold]
+#[inline(never)]
+fn float_to_int32_error(value: f64) -> VolasError {
+    if !value.is_finite() {
+        VolasError::Value(format!("cannot convert non-finite {value} to int32"))
+    } else if value.fract() != 0.0 {
+        VolasError::DType(format!("{value} is not exactly representable as int32"))
+    } else {
+        VolasError::Overflow(format!("{value} is out of the int32 range"))
+    }
 }
 
 /// `astype` float -> int64: truncate toward zero (pandas `astype`), but a

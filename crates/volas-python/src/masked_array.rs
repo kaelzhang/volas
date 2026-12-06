@@ -12,7 +12,7 @@ use pyo3::prelude::*;
 use volas_core::{datetime, Buffer, Column, DType, Validity};
 
 use crate::coerce::{
-    base_ndarray, int64_overflow, ndarray_method, no_complex_dtype, no_timedelta_dtype,
+    base_ndarray, binary_numpy_dtype_error, int64_overflow, ndarray_method, no_complex_dtype, no_timedelta_dtype,
     numpy_bools, numpy_ma, numpy_time_dtype, plain_ndarray_to_column, CoerceDepth,
 };
 use crate::frame_input::ColumnBudget;
@@ -56,8 +56,8 @@ impl MaskedLayout {
             (b'u', 1) => Self::UInt8,
             (b'b', 1) => Self::Bool,
             (b'M', 8) => Self::Datetime,
-            (b'c', _) | (b'm', _) => Self::Unsupported(kind),
-            _ => Self::Fallback { itemsize, is_text: matches!(kind, b'U' | b'S') },
+            (b'c' | b'm' | b'S' | b'V', _) => Self::Unsupported(kind),
+            _ => Self::Fallback { itemsize, is_text: matches!(kind, b'U' | b'T') },
         }
     }
 
@@ -169,7 +169,8 @@ impl<'py> MaskedArrayPlan<'py> {
         self.admit_single()?;
         match self.layout {
             MaskedLayout::Unsupported(b'c') => Err(no_complex_dtype()),
-            MaskedLayout::Unsupported(_) => Err(no_timedelta_dtype()),
+            MaskedLayout::Unsupported(b'm') => Err(no_timedelta_dtype()),
+            MaskedLayout::Unsupported(_) => Err(binary_numpy_dtype_error("masked ")),
             MaskedLayout::Fallback { .. } => self.build_fallback(depth),
             layout => {
                 let mask_any = self.ma.call_method1("getmaskarray", (&self.v,))?;

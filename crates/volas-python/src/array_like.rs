@@ -183,6 +183,13 @@ pub(crate) fn is_array(v: &Bound<'_, PyAny>) -> PyResult<bool> {
     Ok(rank(v)?.is_some_and(|n| n >= 1))
 }
 
+/// Resolve an optional interop dependency only if the caller has loaded it.
+pub(crate) fn loaded_module<'py>(py: Python<'py>, name: &str) -> PyResult<Option<Bound<'py, PyModule>>> {
+    let modules = py.import("sys")?.getattr("modules")?;
+    let loaded = modules.call_method1("get", (name,))?;
+    if loaded.is_none() { Ok(None) } else { Ok(Some(loaded.cast_into()?)) }
+}
+
 /// The number of dimensions of `v`: a NumPy array's own rank, 0 for a NumPy scalar,
 /// 2 for `volas.DataFrame`, 1 for `volas.Series`, or another array-like's `ndim`,
 /// tuple `shape`, or `__array__()` result; `None` for plain Python scalars, built-in
@@ -278,7 +285,7 @@ pub(crate) fn dtype_kind(v: &Bound<'_, PyAny>) -> PyResult<Option<u8>> {
 
 /// Whether `v` is a NumPy scalar (`numpy.generic`), checked against NumPy's own type —
 /// never through `__class__`.
-fn is_numpy_scalar(v: &Bound<'_, PyAny>) -> bool {
+pub(crate) fn is_numpy_scalar(v: &Bound<'_, PyAny>) -> bool {
     let py = v.py();
     // SAFETY: NumPy's `generic` type object, checked against a live object's type; the
     // check runs no Python code.

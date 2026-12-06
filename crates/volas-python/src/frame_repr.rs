@@ -43,7 +43,7 @@ impl PyDataFrame {
     /// (`sparsify`, `index_names`, `col_space`, `justify`, `formatters`,
     /// `line_width`, `encoding`, `decimal`, `buf`) are intentionally omitted.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (columns = None, header = true, index = true, na_rep = NA_REPR, float_format = None, max_rows = None, min_rows = None, show_dimensions = false))]
+    #[pyo3(signature = (columns = None, header = true, index = true, na_rep = NA_REPR, float_format = None, max_rows = None, min_rows = None, show_dimensions = false), text_signature = "($self, /, columns=None, header=True, index=True, na_rep='<NA>', float_format=None, max_rows=None, min_rows=None, show_dimensions=False)")]
     pub(crate) fn to_string(
         &self,
         columns: Option<&Bound<'_, PyAny>>,

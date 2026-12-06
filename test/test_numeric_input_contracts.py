@@ -1,0 +1,331 @@
+"""Exact types and errors at scalar and sequence admission."""
+
+from datetime import tzinfo
+import inspect
+from pathlib import Path
+import warnings
+
+import numpy as np
+import pytest
+
+import volas
+
+
+@pytest.mark.parametrize(
+    ("dtype", "expected"),
+    [("U5", "str"), (np.dtypes.StringDType(), "str"), ("int8", "int64"), ("int16", "int64")],
+)
+@pytest.mark.parametrize("masked", [False, True])
+def test_empty_numpy_column_keeps_declared_dtype(dtype, expected, masked):
+    values = np.array([], dtype=dtype)
+    if masked:
+        values = np.ma.array(values, mask=[])
+    assert volas.DataFrame({"x": values})["x"].dtype == expected
+
+
+@pytest.mark.parametrize(("dtype", "values"), [(np.dtype((np.bytes_, 4)), []), (np.dtype((np.void, 4)), []), (np.dtype((np.void, 4)), [b"1234"])])
+def test_numpy_binary_dtype_has_no_column(dtype, values):
+    with pytest.raises(TypeError):
+        volas.DataFrame({"x": np.array(values, dtype=dtype)})
+
+
+def test_byte_memoryview_has_no_column():
+    with pytest.raises(TypeError, match="bytes have no volas dtype"):
+        volas.DataFrame({"x": memoryview(b"abc")})
+
+
+@pytest.mark.parametrize("owner", ["series", "frame"])
+@pytest.mark.parametrize("method", ["clip", "quantile", "ewm", "rolling", "expanding"])
+@pytest.mark.parametrize(
+    "invalid", [True, np.bool_(True), np.ma.array(0.5, mask=True), np.array([0.5]), np.array(True)],
+    ids=["bool", "numpy-bool", "masked", "one-dimensional", "zero-dimensional-bool"],
+)
+def test_real_parameters_reject_non_scalars_and_bools_without_warning(owner, method, invalid):
+    df = volas.DataFrame({"x": [1.0]})
+    obj = df["x"] if owner == "series" else df
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(TypeError):
+            if method == "clip":
+                obj.clip(lower=invalid)
+            elif method == "ewm":
+                obj.ewm(alpha=invalid)
+            elif method == "rolling":
+                obj.rolling(1).quantile(invalid)
+            elif method == "expanding":
+                obj.expanding().quantile(invalid)
+            else:
+                obj.quantile(invalid)
+
+
+def test_timezone_conversion_propagates_utcoffset_error():
+    class BrokenZone(tzinfo):
+        def utcoffset(self, dt):
+            raise RuntimeError("offset unavailable")
+
+    with pytest.raises(RuntimeError, match="offset unavailable"):
+        volas.Timestamp(0, tz=BrokenZone())
+
+
+def test_unsigned_numpy_timestamp_overflow_keeps_its_error_type():
+    with pytest.raises(OverflowError):
+        volas.Timestamp(np.uint64(2**63))
+
+
+@pytest.mark.parametrize("value", [np.array([5]), np.ma.array([5], mask=[True])])
+def test_fillna_rejects_non_scalar_arrays_without_warning(value):
+    col = volas.DataFrame({"x": [1, None]})["x"]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(TypeError):
+            col.fillna(value)
+
+
+@pytest.mark.parametrize("entry", ["series", "frame", "constructor"])
+@pytest.mark.parametrize(
+    ("value", "error"),
+    [(1.25, TypeError), (np.float32(-1.25), TypeError), (1e20, OverflowError),
+     (3_000_000_000, OverflowError)],
+)
+def test_int32_cast_reports_the_loss_kind(entry, value, error):
+    data = {"x": np.array([value])}
+    with pytest.raises(error):
+        if entry == "constructor":
+            volas.DataFrame(data, dtype="int32")
+        else:
+            df = volas.DataFrame(data)
+            obj = df["x"] if entry == "series" else df
+            obj.astype("int32" if entry == "series" else {"x": "int32"})
+
+
+@pytest.mark.parametrize("where", ["max_version", "dl_device"])
+@pytest.mark.parametrize("invalid", [True, np.bool_(True), np.ma.array(1, mask=True)])
+def test_dlpack_integer_pairs_reject_bool_and_masked_parts(where, invalid):
+    s = volas.DataFrame({"x": [1.0]})["x"]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(TypeError):
+            s.__dlpack__(**{where: (invalid, 0)})
+
+
+@pytest.mark.parametrize("entry", ["constructor", "index", "setitem", "series-isin", "frame-isin", "datetime"])
+def test_sequence_length_overflow_propagates(entry):
+    values = range(2**64)
+    frame = volas.DataFrame({"x": [1]})
+    actions = {
+        "constructor": lambda: volas.DataFrame({"x": values}),
+        "index": lambda: volas.DataFrame({"x": [1]}, index=values),
+        "setitem": lambda: frame.__setitem__("y", values),
+        "series-isin": lambda: frame["x"].isin(values),
+        "frame-isin": lambda: frame.isin(values),
+        "datetime": lambda: volas.to_datetime(values),
+    }
+    with pytest.raises(OverflowError):
+        actions[entry]()
+
+
+def test_big_integer_is_a_truthy_series_operand():
+    col = volas.DataFrame({"x": [True, False]})["x"]
+    assert (col & (1 << 1024)).to_list() == [True, False]
+
+
+def test_fill_reports_overflow_from_float_conversion():
+    col = volas.DataFrame({"x": [1.0, None]})["x"]
+    with pytest.raises(OverflowError):
+        col.fillna(1 << 1024)
+
+
+@pytest.mark.parametrize("owner", ["series", "frame"])
+def test_equals_with_an_unrelated_object_returns_false(owner):
+    df = volas.DataFrame({"x": [1]})
+    left, right = (df, df["x"]) if owner == "frame" else (df["x"], df)
+    assert left.equals(right) is False
+    assert left.equals(None) is False
+
+
+@pytest.mark.parametrize(
+    ("owner", "methods", "arg", "expected"),
+    [
+        ("frame", "all any count idxmax idxmin kurt max mean median min nunique prod quantile sem skew std sum var", "axis", 0),
+        ("series", "all any max mean min prod std sum var", "axis", None),
+        ("frame", "round", "decimals", 0),
+        ("series", "round", "decimals", 0),
+        ("frame", "to_string", "na_rep", "<NA>"),
+        ("series", "to_string", "na_rep", "<NA>"),
+    ],
+)
+def test_method_signature_defaults_can_be_forwarded(owner, methods, arg, expected):
+    df = volas.DataFrame({"x": [1.25, 3.75]})
+    obj = df["x"] if owner == "series" else df
+    for name in methods.split():
+        method = getattr(obj, name)
+        sig = inspect.signature(method)
+        assert sig.parameters[arg].default is expected or sig.parameters[arg].default == expected, name
+        bound = sig.bind()
+        bound.apply_defaults()
+        method(*bound.args, **bound.kwargs)
+
+
+def test_read_csv_default_header_can_be_forwarded(tmp_path):
+    sig = inspect.signature(volas.read_csv)
+    assert sig.parameters["header"].default is True
+    path = tmp_path / "one.csv"
+    path.write_text("x\n1\n")
+    bound = sig.bind(path)
+    bound.apply_defaults()
+    assert volas.read_csv(*bound.args, **bound.kwargs)["x"].to_list() == [1]
+
+
+def test_migration_guide_uses_string_export_dtypes():
+    migration = (Path(__file__).resolve().parents[1] / "docs/migration-3-to-4.md").read_text()
+    assert "or `dtype='float64'` / `'object'`" in migration
+    col = volas.DataFrame({"x": [True, None]})["x"]
+    assert col.to_numpy(dtype="float64")[0] == 1.0
+    assert col.to_numpy(dtype="object")[0] is True
+
+
+def test_migration_guide_explains_the_integer_error_message():
+    migration = (Path(__file__).resolve().parents[1] / "docs/migration-3-to-4.md").read_text()
+    with pytest.raises(TypeError, match="argument must be an integer") as err:
+        volas.DataFrame({"x": [1]}).head("bad")
+    assert "while processing 'n'" in err.value.__notes__
+    assert "`argument must be an integer`" in migration
+    assert "the exception type and the reason are unchanged" not in migration
+
+
+@pytest.mark.parametrize("target", ["projection", "loc-columns", "csv-missing-markers"])
+def test_sequence_length_overflow_propagates_during_parameter_probing(target, tmp_path):
+    path = tmp_path / "one.csv"
+    path.write_text("x\n1\n")
+    values = range(2**64)
+    df = volas.DataFrame({"x": [1]})
+    with pytest.raises(OverflowError):
+        if target == "projection":
+            df[values]
+        elif target == "loc-columns":
+            df.loc[:, values]
+        else:
+            volas.read_csv(path, na_values=values)
+
+
+@pytest.mark.parametrize("operation", ["arithmetic", "comparison"])
+def test_large_integer_overflow_keeps_its_type_in_numeric_operators(operation):
+    col = volas.DataFrame({"x": [1.0]})["x"]
+    with pytest.raises(OverflowError):
+        if operation == "arithmetic":
+            col + (1 << 1024)
+        else:
+            col == (1 << 1024)
+
+
+def test_float_int32_cast_still_rejects_non_finite_values():
+    with pytest.raises(ValueError):
+        volas.DataFrame({"x": [float("inf")]})["x"].astype("int32")
+
+
+@pytest.mark.parametrize("dtype", ["i1", ">i2"])
+def test_narrow_integer_array_respects_strides_and_byte_order(dtype):
+    values = np.array([7, -3], dtype=dtype)[::-1]
+    col = volas.DataFrame({"x": values})["x"]
+    assert col.dtype == "int64"
+    assert col.to_list() == [-3, 7]
+
+
+def test_numpy_string_dtype_reads_its_missing_sentinel():
+    values = np.array([None, "A"], dtype=np.dtypes.StringDType(na_object=None))
+    assert volas.DataFrame({"x": values})["x"].to_list() == [volas.NA, "A"]
+
+
+def test_masked_numpy_binary_array_has_no_column():
+    values = np.ma.array(np.array([b"1234"], dtype=np.dtype((np.void, 4))), mask=[True])
+    with pytest.raises(TypeError):
+        volas.DataFrame({"x": values})
+
+
+@pytest.mark.parametrize("operation", ["arithmetic", "comparison"])
+def test_integer_protocol_result_keeps_its_overflow_type(operation):
+    class LargeIndex:
+        def __index__(self):
+            return 1 << 1024
+
+    col = volas.DataFrame({"x": [1.0]})["x"]
+    with pytest.raises(OverflowError):
+        if operation == "arithmetic":
+            col + LargeIndex()
+        else:
+            col == LargeIndex()
+
+
+@pytest.mark.parametrize("operation", ["fill", "logical", "arithmetic", "comparison"])
+def test_float_protocol_overflow_is_not_a_type_mismatch(operation):
+    class TooLarge:
+        def __float__(self):
+            raise OverflowError("numeric value is out of range")
+
+    col = volas.DataFrame({"x": [1.0, None]})["x"]
+    value = TooLarge()
+    with pytest.raises(OverflowError, match="numeric value is out of range"):
+        if operation == "fill":
+            col.fillna(value)
+        elif operation == "logical":
+            col & value
+        elif operation == "arithmetic":
+            col + value
+        else:
+            col == value
+
+
+def test_mixed_frame_clip_rejects_boolean_bounds():
+    frame = volas.DataFrame({"flag": [True, False], "x": [1.0, 2.0]})
+    with pytest.raises(TypeError):
+        frame.clip(lower=True)
+
+
+def test_boolean_frame_clip_keeps_typed_boolean_bounds():
+    frame = volas.DataFrame({"flag": [False, True]})
+    clipped = frame.clip(lower=True)
+    assert clipped["flag"].dtype == "bool"
+    assert clipped["flag"].to_list() == [True, True]
+
+
+@pytest.mark.parametrize("kind", ["rolling", "expanding"])
+def test_window_quantile_accepts_a_real_probability(kind):
+    frame = volas.DataFrame({"x": [1.0, 3.0]})
+    if kind == "rolling":
+        assert frame.rolling(2).quantile(np.float32(0.5))["x"].to_list()[-1] == 2.0
+    else:
+        assert frame.expanding().quantile(np.float32(0.5))["x"].to_list() == [1.0, 2.0]
+        assert frame["x"].expanding().quantile(np.float32(0.5)).to_list() == [1.0, 2.0]
+
+
+def test_custom_numeric_protocols_preserve_their_values():
+    class Count:
+        def __index__(self):
+            return 2
+
+    class Rate:
+        def __float__(self):
+            return 0.5
+
+    col = volas.DataFrame({"x": [1]})["x"]
+    assert (col + Count()).to_list() == [3]
+    assert (col + Rate()).to_list() == [1.5]
+    with pytest.raises(TypeError, match="unsupported operand"):
+        col + object()
+
+
+def test_timezone_object_can_use_a_fixed_offset_without_a_string_key():
+    from datetime import timedelta
+
+    class FixedZone(tzinfo):
+        key = 7
+
+        def utcoffset(self, dt):
+            return timedelta(minutes=90)
+
+    assert volas.Timestamp(0, tz=FixedZone()) == volas.Timestamp(0, tz="+01:30")
+
+
+def test_column_selection_accepts_a_sequence_of_names():
+    frame = volas.DataFrame({"x": [1], "y": [2]})
+    assert frame[["y", "x"]].columns == ["y", "x"]

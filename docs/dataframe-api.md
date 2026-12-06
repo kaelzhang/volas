@@ -348,7 +348,7 @@ values, a masked array's mask): storage past the host's physical memory raises
 shows five head and five tail labels past 60 rows, with the shape in its footer.
 `to_string(max_rows=...)` uses the same truncation rules as for populated frames.
 
-- **data** the Arrow source — any object implementing `__arrow_c_stream__`.
+- **data** the Arrow source, implementing `__arrow_c_stream__`. An object without that protocol raises `TypeError`.
 - **copy** keyword-only `bool = False`. `True` takes an owned snapshot, including multi-chunk sources. `False` borrows matching numeric and dense ns-datetime buffers. Arrow data is immutable. The producer and every alias must never write borrowed memory again while any imported object or view survives. Other layouts, and multi-chunk sources, copy.
 - **max_bytes** keyword-only `SupportsIndex | None = None`. The most bytes the import may materialize, every column of every batch together (a borrowed column counts only its missing-value mask). `None` sets the budget to the host's physical memory; a larger value, however large, does not raise it. It is read by Python's integer protocol (`__index__`, whose own error propagates): a bool or a masked NumPy scalar raises `TypeError`, as does a non-integer, and a negative count raises `ValueError`.
 
@@ -359,7 +359,7 @@ df = DataFrame.from_arrow(polars_df)       # polars.DataFrame  -> DataFrame
 ```
 
 > Arrow is **not** accepted by the `DataFrame(data=...)` constructor (which takes a
-> `dict` or another `DataFrame`); use `from_arrow` for whole Arrow tables. Arrow arrays inside a `dict` are supported and copied.
+> `dict` or another `DataFrame`); use `from_arrow` for whole Arrow tables. Arrow arrays implementing `__arrow_c_array__` inside a `dict` are supported and copied.
 
 ### df.exec(directive: str, dtype=None, na_value=None) -> np.ndarray
 

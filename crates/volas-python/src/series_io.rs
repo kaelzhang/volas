@@ -106,8 +106,8 @@ impl PySeries {
         &self,
         py: Python<'py>,
         stream: Option<Py<PyAny>>,
-        max_version: Option<(i32, i32)>,
-        dl_device: Option<(i32, i32)>,
+        #[pyo3(from_py_with = crate::convert::extract_optional_i32_pair)] max_version: Option<(i32, i32)>,
+        #[pyo3(from_py_with = crate::convert::extract_optional_i32_pair)] dl_device: Option<(i32, i32)>,
         copy: Option<bool>,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::dlpack::column_to_dlpack(
@@ -159,7 +159,8 @@ impl PySeries {
 
     /// Same labels, dtype and values (NaN equals NaN); names and display zones
     /// are ignored. Naive / aware datetime indexes cannot be compared.
-    pub(crate) fn equals(&self, other: &PySeries) -> PyResult<bool> {
+    pub(crate) fn equals(&self, other: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let Some(other) = borrowed::<PySeries>(other)? else { return Ok(false) };
         Ok(indexes_equal(self.inner.index(), other.inner.index())?
             && self.inner.data().dtype() == other.inner.data().dtype()
             && self.inner.data().equals(other.inner.data()))

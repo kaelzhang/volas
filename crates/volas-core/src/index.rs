@@ -412,13 +412,19 @@ impl Index {
                 require_no_missing_labels(col, "int64")?;
                 IndexKind::Int64(v.clone())
             }
+            ColumnData::I32(v, _) => {
+                require_no_missing_labels(col, "int32")?;
+                let mut labels = crate::reserve_rows::<i64>(v.len(), "integer index labels")?;
+                labels.extend(v.iter().copied().map(i64::from));
+                IndexKind::Int64(labels.into())
+            }
             ColumnData::Str(v, _) => {
                 require_no_missing_labels(col, "str")?;
                 IndexKind::Str(v.clone())
             }
             _ => {
                 return Err(VolasError::DType(format!(
-                    "cannot use a {} column as an index (only datetime / int64 / string)",
+                    "cannot use a {} column as an index (only datetime / integer / string)",
                     col.dtype()
                 )))
             }

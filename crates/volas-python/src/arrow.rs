@@ -4,9 +4,9 @@
 
 use std::ffi::{c_void, CStr};
 
-use pyo3::exceptions::{PyMemoryError, PyValueError};
+use pyo3::exceptions::{PyMemoryError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyCapsule, PyCapsuleMethods, PyTuple};
+use pyo3::types::{PyCapsule, PyCapsuleMethods, PyDict, PyTuple};
 use volas_arrow::{
     check_column_request, check_frame_request, column_from_c_capsules_with, column_to_c_data, column_to_c_schema, frame_from_c_stream_with,
     frame_to_c_stream, ArrowError, ImportOptions,
@@ -82,7 +82,25 @@ pub(crate) fn column_c_array<'py>(
 /// Build a `Column` from any object exposing the `__arrow_c_array__` protocol
 /// (a pyarrow `Array`, a polars `Series`, …) — the import half of `from_arrow`.
 pub(crate) fn column_from_arrow_obj(obj: &Bound<'_, PyAny>, options: ImportOptions) -> PyResult<Column> {
-    let pair = obj.call_method0("__arrow_c_array__")?;
+    if let Some(method) = obj.getattr_opt("__arrow_c_array__")? {
+        return column_from_arrow_method(&method, options);
+    }
+    // Supplying a ChunkedArray as a table column only creates metadata.
+    // The stream importer budgets and materializes all its batches together.
+    if let Some(pa) = crate::array_like::loaded_module(obj.py(), "pyarrow")? {
+        if obj.is_instance(&pa.getattr("ChunkedArray")?)? {
+            let fields = PyDict::new(obj.py());
+            fields.set_item("values", obj)?;
+            let table = pa.call_method1("table", (fields,))?;
+            let (_, mut columns, _) = frame_from_arrow_obj(&table, options)?;
+            return columns.pop().ok_or_else(|| PyTypeError::new_err("expected one Arrow column"));
+        }
+    }
+    Err(PyTypeError::new_err("expected an object with __arrow_c_array__ or a pyarrow.ChunkedArray"))
+}
+
+pub(crate) fn column_from_arrow_method(method: &Bound<'_, PyAny>, options: ImportOptions) -> PyResult<Column> {
+    let pair = method.call0()?;
     let (schema_cap, array_cap) = pair.extract::<(Bound<'_, PyCapsule>, Bound<'_, PyCapsule>)>()?;
     let schema_ptr = capsule_pointer(&schema_cap, SCHEMA_NAME)?;
     let array_ptr = capsule_pointer(&array_cap, ARRAY_NAME)?;
@@ -116,9 +134,9 @@ pub(crate) fn frame_c_stream<'py>(
 /// `Table` / `RecordBatchReader`, a polars `DataFrame`, …) — the import half of the
 /// frame `from_arrow`.
 pub(crate) fn frame_from_arrow_obj(obj: &Bound<'_, PyAny>, options: ImportOptions) -> PyResult<(Vec<String>, Vec<Column>, usize)> {
-    let cap = obj
-        .call_method0("__arrow_c_stream__")?
-        .extract::<Bound<'_, PyCapsule>>()?;
+    let method = obj.getattr_opt("__arrow_c_stream__")?
+        .ok_or_else(|| PyTypeError::new_err("expected an object with __arrow_c_stream__"))?;
+    let cap = method.call0()?.extract::<Bound<'_, PyCapsule>>()?;
     let ptr = capsule_pointer(&cap, STREAM_NAME)?;
     // SAFETY: a valid, not-yet-consumed `arrow_array_stream` capsule (name checked);
     // `cap` stays alive across the call.

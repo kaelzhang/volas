@@ -425,10 +425,13 @@ impl PyDataFrame {
             None => df,
             Some((ix, plan)) => {
                 let eb = plan.budget();
-                volas_core::admit_bytes(eb.rows, used_bytes.saturating_add(eb.peak), "frame input bytes")
+                volas_core::admit_bytes(eb.rows, used_bytes.saturating_add(eb.index_peak()), "frame input bytes")
                     .map_err(pyerr)?;
-                let col = plan.build()?;
-                if !eb.borrowed {
+                let available = u128::from(volas_core::host_memory()).saturating_sub(used_bytes);
+                let col = plan.build(available as u64)?;
+                if col.dtype() == volas_core::DType::I32 {
+                    used_bytes = used_bytes.saturating_add((col.len() as u128).saturating_mul(8));
+                } else if !eb.borrowed {
                     used_bytes = used_bytes.saturating_add(col.storage_bytes());
                 }
                 let tz = crate::convert::labels_zone(ix)?.unwrap_or(Tz::Naive);

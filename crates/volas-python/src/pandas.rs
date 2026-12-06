@@ -4,10 +4,10 @@
 
 use numpy::{PyArrayDescr, PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::conversion::FromPyObjectOwned;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
-use volas_core::{Column, ColumnView, DType, DataFrame, Index, Series, Tz, Validity};
+use pyo3::types::{PyDict, PyFloat, PyList};
+use volas_core::{Column, ColumnView, DType, DataFrame, Index, IndexKind, Series, Tz, Validity};
 
 use crate::coerce::{expect_list, list_to_column, missing_flags};
 use crate::frame_input::{
@@ -160,6 +160,10 @@ pub(crate) fn index_to_pandas<'py>(
     let mut labels = if let Some((first, step, len)) = index.range_parameters() {
         let stop = first as i128 + step as i128 * len as i128;
         pd.call_method1("RangeIndex", (first, stop, step))?
+    } else if matches!(index.kind(), IndexKind::Str(_)) && index.is_empty() {
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("dtype", "str")?;
+        pd.call_method("Index", (index_values(py, index)?,), Some(&kwargs))?
     } else {
         pd.call_method1("Index", (index_values(py, index)?,))?
     };
@@ -179,11 +183,13 @@ pub(crate) fn index_to_pandas<'py>(
 /// pandas is imported lazily here, so volas stays pandas-free at import.
 pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
     let pd = py.import("pandas")?;
+    let type_error = || PyTypeError::new_err("expected a pandas.DataFrame with columns and an index");
+    let columns = pdf.getattr_opt("columns")?.ok_or_else(type_error)?;
     let ctx = PandasInspectCtx::new(&pd)?;
 
     let mut seen = std::collections::HashSet::new();
     let mut labels = Vec::new();
-    for c in crate::sequence::sequence_iter(&pdf.getattr("columns")?)? {
+    for c in crate::sequence::sequence_iter(&columns)? {
         let c = c?;
         let name = c.str()?.to_string();
         if !seen.insert(name.clone()) {
@@ -193,17 +199,16 @@ pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>) -> PyRes
         }
         labels.push((c, name));
     }
-    let idx = pdf.getattr("index")?;
+    let idx = pdf.getattr_opt("index")?.ok_or_else(type_error)?;
     let is_range = idx.is_instance(&pd.getattr("RangeIndex")?)?;
     let mut names = Vec::with_capacity(labels.len());
     let mut col_plans = Vec::with_capacity(labels.len());
     for (c, name) in labels {
         let series = pdf.get_item(&c)?;
-        col_plans.push(PandasColumnPlan::inspect(&ctx, &series)?);
+        col_plans.push(PandasColumnPlan::inspect(&ctx, &series, false)?);
         names.push(name);
     }
-    let index_plan = if is_range { None } else { Some(PandasColumnPlan::inspect(&ctx, &idx)?) };
-    let datetime_index = matches!(index_plan, Some(PandasColumnPlan::Datetime { .. }));
+    let index_plan = if is_range { None } else { Some(PandasColumnPlan::inspect(&ctx, &idx, true)?) };
     let (cols, used) = materialize_plans(col_plans, index_plan.as_ref(), None)?;
 
     // The index is built as an index directly — never routed through the column
@@ -214,36 +219,40 @@ pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>) -> PyRes
         if n.is_none() { None } else { Some(n.str()?.to_string()) }
     };
     let index = match index_plan {
-        None => {
-            let len = idx.len()?;
-            let first = idx.getattr("start")?.extract::<i64>()?;
-            let step = idx.getattr("step")?.extract::<i128>()?;
-            if (first, step) == (0, 1) {
-                Index::positional(len).map_err(pyerr)?.with_name(idx_name)
-            } else {
-                Index::integer_range(idx_name, first, step, len).map_err(pyerr)?
-            }
-        }
+        None => pandas_range_index(&idx, idx_name)?,
         Some(plan) => {
             let eb = plan.budget();
-            volas_core::admit_bytes(eb.rows, used.saturating_add(eb.peak), "frame input bytes")
+            volas_core::admit_bytes(eb.rows, used.saturating_add(eb.index_peak()), "frame input bytes")
                 .map_err(pyerr)?;
-            let col = plan.build()?;
-            Index::from_column(&col).map_err(pyerr)?.with_name(idx_name)
+            let typed_datetime = eb.dtype == Some(DType::Datetime);
+            let available = u128::from(volas_core::host_memory()).saturating_sub(used);
+            let col = plan.build(available as u64)?;
+            let zone = if typed_datetime { crate::convert::labels_zone(&idx)? } else { None };
+            Index::from_column_tz(&col, zone.unwrap_or(Tz::Naive)).map_err(pyerr)?.with_name(idx_name)
         }
     };
     // Index construction validates labels; keep the named default RangeIndex too.
-    let mut inner = DataFrame::new(names, cols, Some(index)).map_err(pyerr)?;
+    PyDataFrame::plain(DataFrame::new(names, cols, Some(index)).map_err(pyerr)?)
+}
 
-    // The imported instants are already true UTC; re-attach a tz-aware index's display
-    // zone directly (tz_convert would hit the naive-axis guard; localize would shift).
-    if datetime_index {
-        if let Some(tz) = idx.getattr("tz").ok().filter(|t| !t.is_none()) {
-            let zone = crate::scalar::tz_from_py(&tz)?;
-            inner = inner.set_index_tz(zone).map_err(pyerr)?;
-        }
+fn pandas_range_index(idx: &Bound<'_, PyAny>, name: Option<String>) -> PyResult<Index> {
+    let len = idx.len()?;
+    let first = match idx.getattr("start")?.extract::<i64>() {
+        Err(error) if len == 0 && error.is_instance_of::<PyOverflowError>(idx.py()) =>
+            return Ok(Index::positional(0).map_err(pyerr)?.with_name(name)),
+        first => first?,
+    };
+    let raw_step = idx.getattr("step")?;
+    let step = match raw_step.extract::<i128>() {
+        Err(error) if len <= 1 && error.is_instance_of::<PyOverflowError>(idx.py()) =>
+            if raw_step.lt(0)? { -1 } else { 1 },
+        step => step?,
+    };
+    if (first, step) == (0, 1) {
+        Ok(Index::positional(len).map_err(pyerr)?.with_name(name))
+    } else {
+        Index::integer_range(name, first, step, len).map_err(pyerr)
     }
-    PyDataFrame::plain(inner)
 }
 
 /// Lazily resolved pandas type-inspection handles, borrowed across all columns of one
@@ -252,6 +261,7 @@ struct PandasInspectCtx<'py> {
     types: Bound<'py, PyAny>,
     base_masked_cls: Bound<'py, PyAny>,
     sparse_dtype_cls: Bound<'py, PyAny>,
+    arrow_dtype_cls: Bound<'py, PyAny>,
 }
 
 impl<'py> PandasInspectCtx<'py> {
@@ -263,7 +273,8 @@ impl<'py> PandasInspectCtx<'py> {
             .getattr("masked")?
             .getattr("BaseMaskedArray")?;
         let sparse_dtype_cls = pd.getattr("SparseDtype")?;
-        Ok(Self { types, base_masked_cls, sparse_dtype_cls })
+        let arrow_dtype_cls = pd.getattr("ArrowDtype")?;
+        Ok(Self { types, base_masked_cls, sparse_dtype_cls, arrow_dtype_cls })
     }
 }
 
@@ -283,7 +294,7 @@ fn resolve_numpy_descr<'py>(dtype: &Bound<'py, PyAny>) -> PyResult<Option<Bound<
 }
 
 #[derive(Clone, Copy)]
-enum MaskedListKind {
+pub(crate) enum MaskedListKind {
     I32,
     I64,
     Bool,
@@ -315,7 +326,8 @@ impl MaskedListKind {
 /// Single plan for one `pandas.Series` or non-Range `pandas.Index`: inspected once,
 /// admitted before any expansion (`isna()`, `to_numpy()`, `tolist()`), and materialized
 /// directly along the planned branch.
-enum PandasColumnPlan<'py> {
+pub(crate) enum PandasColumnPlan<'py> {
+    ArrowDatetime { array: Bound<'py, PyAny>, budget: ColumnBudget },
     Datetime {
         obj: Bound<'py, PyAny>,
         budget: ColumnBudget,
@@ -334,6 +346,7 @@ enum PandasColumnPlan<'py> {
     },
     ObjectList {
         obj: Bound<'py, PyAny>,
+        empty_index: bool,
         declared: Option<usize>,
         budget: ColumnBudget,
     },
@@ -344,7 +357,26 @@ enum PandasColumnPlan<'py> {
 }
 
 impl<'py> PandasColumnPlan<'py> {
-    fn inspect(ctx: &PandasInspectCtx<'py>, obj: &Bound<'py, PyAny>) -> PyResult<Self> {
+    pub(crate) fn for_array_like(obj: &Bound<'py, PyAny>) -> PyResult<Option<Self>> {
+        let Some(dtype) = obj.getattr_opt("dtype")? else { return Ok(None) };
+        let native_dtype = dtype.cast::<PyArrayDescr>().ok();
+        if native_dtype.is_some_and(|dtype| dtype.kind() != b'O') {
+            return Ok(None);
+        }
+        let Some(pd) = crate::array_like::loaded_module(obj.py(), "pandas")? else { return Ok(None) };
+        let is_index = obj.is_instance(&pd.getattr("Index")?)?;
+        if native_dtype.is_some() && !(is_index && obj.len()? == 0) {
+            return Ok(None);
+        }
+        let extension_array = pd.getattr("api")?.getattr("extensions")?.getattr("ExtensionArray")?;
+        if is_index || obj.is_instance(&pd.getattr("Series")?)? || obj.is_instance(&extension_array)? {
+            Self::inspect(&PandasInspectCtx::new(&pd)?, obj, is_index).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn inspect(ctx: &PandasInspectCtx<'py>, obj: &Bound<'py, PyAny>, is_index: bool) -> PyResult<Self> {
         let declared = declared_cells(obj)?;
         let len = declared.unwrap_or(0);
         let n = len as u128;
@@ -354,23 +386,26 @@ impl<'py> PandasColumnPlan<'py> {
         if ctx.types.call_method1("is_datetime64_any_dtype", (&dtype,))?.extract::<bool>()? {
             let bytes = n.saturating_mul(8);
             let budget = ColumnBudget::owned(len, bytes, bytes, Some(DType::Datetime));
+            if dtype.is_instance(&ctx.arrow_dtype_cls)? {
+                let array = obj.getattr_opt("array")?.unwrap_or_else(|| obj.clone());
+                return Ok(Self::ArrowDatetime { array, budget });
+            }
             return Ok(Self::Datetime { obj: obj.clone(), budget });
         }
 
         // 2. Extension dtypes (`Int*`, `UInt*`, `Float*`, `boolean`, `string`, `Sparse`,
         //    `Categorical`, `ArrowDtype`, or nullable test doubles).
         if ctx.types.call_method1("is_extension_array_dtype", (&dtype,))?.extract::<bool>()? {
-            if let Some(arr) = obj.getattr_opt("array")? {
-                if arr.is_instance(&ctx.base_masked_cls)? {
-                    let data = arr.getattr("_data")?.cast_into::<PyUntypedArray>()?;
-                    let mask = arr.getattr("_mask")?.cast_into::<PyUntypedArray>()?;
-                    let d = data.dtype();
-                    let layout = MaskedLayout::from_dtype(d.kind(), d.itemsize());
-                    let dlen = data.len();
-                    let retained = layout.retained_bytes(dlen);
-                    let budget = ColumnBudget::owned(dlen, retained, retained, layout.output_dtype());
-                    return Ok(Self::BaseMasked { data, mask, layout, budget });
-                }
+            let arr = obj.getattr_opt("array")?.unwrap_or_else(|| obj.clone());
+            if arr.is_instance(&ctx.base_masked_cls)? {
+                let data = arr.getattr("_data")?.cast_into::<PyUntypedArray>()?;
+                let mask = arr.getattr("_mask")?.cast_into::<PyUntypedArray>()?;
+                let d = data.dtype();
+                let layout = MaskedLayout::from_dtype(d.kind(), d.itemsize());
+                let dlen = data.len();
+                let retained = layout.retained_bytes(dlen);
+                let budget = ColumnBudget::owned(dlen, retained, retained, layout.output_dtype());
+                return Ok(Self::BaseMasked { data, mask, layout, budget });
             }
 
             let is_sparse = dtype.is_instance(&ctx.sparse_dtype_cls)?;
@@ -437,9 +472,10 @@ impl<'py> PandasColumnPlan<'py> {
             } else {
                 0
             };
-            let peak = n.saturating_mul(LIST_SLOT as u128).saturating_add(retained);
-            let budget = ColumnBudget::owned(len, peak, retained, None);
-            return Ok(Self::ObjectList { obj: obj.clone(), declared, budget });
+            let peak = n.saturating_mul(2 * LIST_SLOT as u128).saturating_add(retained);
+            let empty_index = is_index && len == 0;
+            let budget = ColumnBudget::owned(len, peak, retained, empty_index.then_some(DType::Utf8));
+            return Ok(Self::ObjectList { obj: obj.clone(), declared, budget, empty_index });
         }
 
         // 4. Native NumPy dtype -> zero-copy `to_numpy()` + typed column conversion.
@@ -457,7 +493,8 @@ impl<'py> PandasColumnPlan<'py> {
 impl ColumnPlan for PandasColumnPlan<'_> {
     fn budget(&self) -> ColumnBudget {
         match self {
-            Self::Datetime { budget, .. }
+            Self::ArrowDatetime { budget, .. }
+            | Self::Datetime { budget, .. }
             | Self::BaseMasked { budget, .. }
             | Self::MaskedList { budget, .. }
             | Self::ObjectList { budget, .. }
@@ -467,7 +504,7 @@ impl ColumnPlan for PandasColumnPlan<'_> {
 
     fn admit_single(&self) -> PyResult<()> {
         match self {
-            Self::Datetime { budget, .. } | Self::ToNumpy { budget, .. } => {
+            Self::ArrowDatetime { budget, .. } | Self::Datetime { budget, .. } | Self::ToNumpy { budget, .. } => {
                 volas_core::admit_bytes(budget.rows, budget.peak, "NumPy values").map_err(pyerr)
             }
             Self::BaseMasked { budget, .. } => {
@@ -483,20 +520,61 @@ impl ColumnPlan for PandasColumnPlan<'_> {
         }
     }
 
-    fn build(self) -> PyResult<Column> {
+    fn build(self, max_bytes: u64) -> PyResult<Column> {
         self.admit_single()?;
         match self {
-            Self::Datetime { obj, .. } => pyany_to_column(&obj.getattr("values")?),
+            Self::ArrowDatetime { array, .. } => {
+                let arrow = array.call_method0("__arrow_array__")?;
+                crate::arrow::column_from_arrow_obj(
+                    &arrow, volas_arrow::ImportOptions { copy: true, max_bytes: Some(max_bytes) },
+                )
+            }
+            Self::Datetime { obj, .. } => crate::coerce::datetime_array_like_column(&obj)?
+                .ok_or_else(crate::coerce::column_value_error),
             Self::BaseMasked { data, mask, layout, .. } => read_masked_arrays(&data, &mask, layout),
             Self::MaskedList { obj, kind, .. } => masked_pandas_column(&obj, kind),
-            Self::ObjectList { obj, .. } => {
+            Self::ObjectList { obj, empty_index, .. } => {
+                if empty_index {
+                    return Ok(Column::str(Vec::new()));
+                }
                 let raw = obj.call_method0("tolist")?;
                 let list = expect_list(&raw, "pandas object column tolist()")?;
-                list_to_column(list)
+                pandas_object_column(list)
             }
             Self::ToNumpy { obj, .. } => pyany_to_column(&obj.call_method0("to_numpy")?),
         }
     }
+}
+
+/// pandas represents missing cells in object columns as scalar NaNs.
+fn pandas_object_column(list: &Bound<'_, PyList>) -> PyResult<Column> {
+    let is_nan = |item: &Bound<'_, PyAny>| -> PyResult<bool> {
+        if let Ok(value) = item.cast::<PyFloat>() {
+            return Ok(value.value().is_nan());
+        }
+        if crate::array_like::is_numpy_scalar(item)
+            && crate::array_like::numpy_dtype(item)?.is_some_and(|dtype| dtype.kind() == b'f')
+        {
+            return Ok(item.extract::<f64>()?.is_nan());
+        }
+        Ok(false)
+    };
+    let mut items = list.iter();
+    for (i, item) in items.by_ref().enumerate() {
+        if is_nan(&item)? {
+            let normalized = list.get_slice(0, i);
+            normalized.append(list.py().None())?;
+            for item in items {
+                if is_nan(&item)? {
+                    normalized.append(list.py().None())?;
+                } else {
+                    normalized.append(item)?;
+                }
+            }
+            return list_to_column(&normalized);
+        }
+    }
+    list_to_column(list)
 }
 
 /// Extract present items from a pandas `tolist()` `PyList`, writing `filler` at masked

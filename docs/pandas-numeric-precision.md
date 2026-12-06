@@ -96,7 +96,8 @@ used as a datetime cell value or compared with a datetime column.
 
 `astype('int64')` from a float still truncates toward zero (`2.7 → 2`, as pandas),
 but a value past int64 raises instead of saturating to `±2⁶³`; a float epoch past
-int64 is unconvertible for `astype('datetime64[...]')` likewise.
+int64 is unconvertible for `astype('datetime64[...]')` likewise. An explicit
+float-to-int32 cast raises `ValueError` for a non-finite value.
 Text `astype('float32')` rounds directly to float32 and raises for numeric
 overflow (`'1e400'`). A float32 column clipped with a bound outside the float32
 range returns float64. See [numeric conversions](pandas-compatibility.md).

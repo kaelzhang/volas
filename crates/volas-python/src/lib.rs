@@ -194,7 +194,7 @@ fn to_datetime(obj: &Bound<'_, PyAny>, unit: &str, format: Option<&str>) -> PyRe
                 let peak = b.peak.max(b.retained.saturating_add(output_bytes));
                 volas_core::admit_bytes(b.rows, peak, "datetime values").map_err(pyerr)?;
             }
-            let col = plan.build()?;
+            let col = plan.build(volas_core::host_memory())?;
             let n = col.len();
             (col, None, Arc::new(Index::new(None, volas_core::IndexKind::Range { start: 0, len: n }).map_err(pyerr)?))
         }

@@ -171,6 +171,15 @@ pub(crate) fn sequence_with<'py, T: Copy>(
     Ok(Some(values))
 }
 
+/// Try a sequence form, leaving length overflows and other conversion errors intact.
+pub(crate) fn probe<T>(result: PyResult<T>) -> PyResult<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if Python::attach(|py| error.is_instance_of::<PyTypeError>(py)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Two-phase string sequence intake into `Vec<String>`: sums total UTF-8 bytes
 /// (counting aliased Python `str` objects per occurrence) and admits slots plus text
 /// against host physical memory before allocating or copying any string bytes.
@@ -381,6 +390,22 @@ pub(crate) fn masked_str_column_from_list(
         Validity::dense()
     };
     Column::from_str_buffer(builder.finish(), validity).map_err(crate::pyerr)
+}
+
+/// Read NumPy Unicode storage, keeping a declared StringDType missing sentinel.
+pub(crate) fn numpy_str_column(array: &Bound<'_, numpy::PyUntypedArray>) -> PyResult<Column> {
+    use numpy::PyUntypedArrayMethods;
+    use crate::coerce::{column_value_error, expect_list, ndarray_method};
+
+    admit_cells(Some(array.len()), LIST_SLOT, "NumPy values")?;
+    let raw = ndarray_method(array.as_any(), "tolist", &[], None)?;
+    let list = expect_list(&raw, "tolist()")?;
+    if let Some(na) = array.dtype().getattr_opt("na_object")? {
+        let missing: Vec<bool> = list.iter().map(|cell| cell.is(&na)).collect();
+        masked_str_column_from_list(list, &missing)
+    } else {
+        str_column_from_list(list)?.ok_or_else(column_value_error)
+    }
 }
 
 /// Build a dense `count`-row UTF-8 [`Column`] repeating `s`, admitting total offset +

@@ -29,9 +29,9 @@ changes and what to do when upgrading.
 - Before: a binding argument of the wrong type raised `TypeError` whose message
   began with the argument name, for example `argument 'n': ...` from
   `df.head("bad")`.
-- Now: the exception type and the reason are unchanged; the argument name is
-  attached as a note (`exc.__notes__`, `while processing 'n'`), not prefixed to
-  the message.
+- Now: the binding still raises `TypeError`. For example, `df.head("bad")` has
+  the message `argument must be an integer` and includes `while processing 'n'`
+  in `exc.__notes__`.
 - To do: match on the exception type, or read `__notes__` for the argument name,
   rather than on the `argument '...':` prefix.
 
@@ -67,7 +67,7 @@ Commit `df389c3` (`fix(python)!`).
 - Before: a bool column holding `volas.NA` converted to NumPy implicitly.
 - Now: `to_numpy()`, `__array__` and `exec` raise unless `na_value=` is given or the
   requested dtype is a float or object dtype; `to_pandas()` keeps `pd.NA`.
-- To do: pass `na_value=` (for example `na_value=False`) or `dtype=float` / `object`.
+- To do: pass `na_value=` (for example `na_value=False`) or `dtype='float64'` / `'object'`.
 
 ### Choose when to copy imported data
 
