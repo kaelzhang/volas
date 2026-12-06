@@ -78,9 +78,19 @@ pub(crate) struct AdmittedDirective {
 
 impl DirectiveExecPlan {
     pub(crate) fn prepare(
-        df: Option<Frame<'_>>, node: &Ast, rows: usize, mode: ExecMode, capture: AnchorPlan,
+        df: Option<Frame<'_>>, node: &Ast, rows: usize, mode: ExecMode, mut capture: AnchorPlan,
         resident: u128,
     ) -> Self {
+        if let (ExecMode::ForCache { .. }, Some(df)) = (mode, df) {
+            if let Some((kernel, width)) = complete_smoothing(df, node, rows) {
+                capture.uniform_width = Some(width);
+                let output = rows as u128 * 8;
+                let peak = complete_smoothing_peak(capture.mark_count, kernel, width);
+                let mut layout = MaterializationPlan::new("directive working values", rows);
+                let workspace = layout.push_workspace(output, resident + peak);
+                return Self { layout, workspace, mark_count: capture.mark_count, capture };
+            }
+        }
         let (peak, output) = row_storage(df, node.node(), node.continuation());
         let height = rows as u128;
         let direct_bitmap = u128::from(output == 1);
@@ -120,14 +130,17 @@ impl DirectiveExecPlan {
             ExecMode::RawReplay { .. } => rows,
             _ => df.map_or(rows, |frame| rows.min(frame.height())),
         };
-        let gathered = gather_slots(df, node.node(), mode) as u128 * gather_rows as u128 * 8;
-        let terminal_scratch = carried / 3;
-        let retained = output.saturating_add(capture_bytes).saturating_add(carried - terminal_scratch);
+        let gathered = match (mode, df, node.continuation()) {
+            (ExecMode::ForCache { .. }, Some(df), Continuation::Own(cmd))
+                if direct_finite_inputs(df, &super::bound(cmd)) => 0,
+            _ => gather_slots(df, node.node(), mode) as u128 * gather_rows as u128 * 8,
+        };
+        let retained = output;
         let recurrence = recurrence_working_bytes(node.continuation(), mode);
         let transient = operands.saturating_add(chain_slots).saturating_add(gathered)
             .saturating_add(operator_validity).saturating_add(rolling_scratch)
             .saturating_add(capture_scratch).saturating_add(marks_bytes)
-            .saturating_add(terminal_scratch).saturating_add(recurrence);
+            .saturating_add(carried).saturating_add(capture_bytes).saturating_add(recurrence);
         let workspace = layout.push_workspace(retained, transient);
         Self { layout, workspace, mark_count: count, capture }
     }
@@ -136,6 +149,12 @@ impl DirectiveExecPlan {
     /// backing columns to the caller's materialization budget.
     pub fn raw_replay_working_plan(node: &Ast, raw_rows: usize) -> Self {
         Self::prepare(None, node, raw_rows, ExecMode::RawReplay { raw_rows }, AnchorPlan::default(), 0)
+    }
+
+    /// Byte ceiling used by explicit checkpoint capture for this frame.
+    #[doc(hidden)]
+    pub fn checkpoint_capture_peak(df: &volas_core::DataFrame, node: &Ast) -> u128 {
+        super::states::scheduled_plan(df, node, true).0.peak_bytes()
     }
 
     pub fn peak_bytes(&self) -> u128 {
@@ -148,14 +167,16 @@ impl DirectiveExecPlan {
         if marks.as_ref().is_some_and(|marks| marks.len() != self.mark_count) {
             return Err(VolasError::Memory("checkpoint marks exceed the directive plan".into()));
         }
-        let mut admitted = self.layout.admit(budget)?;
-        let storage = admitted.workspace(self.workspace);
+        let mut budget = budget.scope();
+        let mut admitted = self.layout.admit(&mut budget)?;
+        let storage = admitted.workspace_in_state_budget(self.workspace, &mut budget)?;
         let mut rows = Vec::new();
         if let Some(marks) = marks {
             rows = storage.alloc_vec(self.mark_count, 0)?;
             rows.extend(marks);
         }
         admitted.finish();
+        budget.commit();
         Ok(AdmittedDirective { marks: rows, capture: self.capture, storage })
     }
 
@@ -200,6 +221,54 @@ impl DirectiveExecPlan {
             .map(|plan| plan.storage)
     }
 
+}
+
+/// A direct float64 input can establish the seeded, allocation-free gathering path
+/// before admission. Missing, converted and computed operands use the general plan.
+fn complete_smoothing(df: Frame<'_>, node: &Ast, rows: usize) -> Option<(usize, usize)> {
+    let Continuation::Own(cmd) = node.continuation() else { return None; };
+    let cmd = super::bound(cmd);
+    let super::recurrence::Codec::Smoothing(codec) = super::recurrence::codec(cmd.name, cmd.sub, cmd.args)? else { return None; };
+    if rows < crate::lookback::warm_span(crate::lookback::lookback(node)).saturating_add(2) { return None; }
+    if !direct_finite_inputs(df, &cmd) { return None; }
+    let kernel = codec.layout().snapshot_words;
+    let width = kernel + 7 + 2 * super::state::kept_from(&cmd, true);
+    Some((kernel, width))
+}
+
+fn direct_finite_inputs(df: Frame<'_>, cmd: &super::BoundCommand<'_>) -> bool {
+    cmd.spec.series.iter().enumerate().all(|(slot, default)| {
+        let name = match crate::exec::operand(cmd.series, slot) {
+            None => *default,
+            Some(Node::Data(name)) => name,
+            _ => return false,
+        };
+        df.column(name).is_ok_and(|column| column.as_f64().is_some() && !column.has_nonfinite())
+    })
+}
+
+fn complete_smoothing_peak(count: usize, kernel: usize, width: usize) -> u128 {
+    use volas_core::{Checkpoint, StateWords, dataframe::StateWordArena};
+    let marks = count as u128 * size_of::<usize>() as u128;
+    let raw = count as u128 * kernel as u128 * 8;
+    let raw_rows = count as u128 * size_of::<(usize, std::ops::Range<usize>)>() as u128;
+    let terminals = 2 * kernel as u128 * 8;
+    let framed_terminals = 2 * width as u128 * 8;
+    let (open, sealed) = StateWordArena::uniform_bytes(count, width);
+    let states = count as u128 * size_of::<StateWords>() as u128;
+    let entries = count as u128 * size_of::<(usize, StateWords)>() as u128;
+    let points = count as u128 * size_of::<Checkpoint>() as u128;
+    // Keep the old allocation live across a moving realloc. Phases share the
+    // result values and the original marks, while the kernel marks, the open
+    // arena directory and the published checkpoint table have shorter lifetimes.
+    let kernel_pass = 2 * marks + raw_rows + raw + raw.saturating_sub(kernel as u128 * 8) + terminals;
+    let framing = 2 * marks + raw_rows + raw + terminals + open;
+    let sealing = 2 * marks + framed_terminals + (open + states).max(sealed + states + entries);
+    let publication = framed_terminals + sealed + entries + points;
+    // The two capacity ledgers and the output's shared header are small,
+    // fixed allocations outside the data-buffer workspace.
+    const HEADER_SLACK: u128 = 512;
+    marks + kernel_pass.max(framing).max(sealing).max(publication) + HEADER_SLACK
 }
 
 // Gathering holds a position map and one input copy per read. Nested commands
@@ -401,7 +470,7 @@ pub(crate) fn test_workspace(bytes: usize) -> AdmittedWorkspace {
     let mut plan = MaterializationPlan::new("test directive workspace", 1);
     let slot = plan.push_workspace(0, bytes as u128);
     let mut admitted = plan.admit(&mut MemoryBudget::with_cap(Some(bytes as u64))).unwrap();
-    let workspace = admitted.workspace(slot);
+    let workspace = admitted.workspace(slot).unwrap();
     admitted.finish();
     workspace
 }

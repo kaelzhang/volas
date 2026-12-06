@@ -404,7 +404,7 @@ impl PyDataFrame {
             let frame = &self.inner;
             let checkpoint = match self.inner.computed_checkpoint(&name) {
                 // A carried terminal state may already cover the new boundary.
-                Some(cp) if cp.at >= at => Some(cp.clone()),
+                Some(cp) if cp.at >= at => Some(cp.try_clone().map_err(pyerr)?),
                 // The history owner selects the nearest anchor, checkpoint or
                 // retained start. Re-capturing the whole seed here discards its
                 // same-pass publications and makes window construction O(seed).
@@ -444,8 +444,7 @@ impl PyDataFrame {
             let node = bound_directive(&meta.directive);
             let state = self
                 .inner
-                .computed_resume_state(&name)
-                .map(|(s, _)| s.to_vec());
+                .copy_computed_checkpoint_words(&name).map_err(pyerr)?;
             let cp = state.map(|s| {
                 volas_directive::exec::checkpoint(
                     &self.inner,
@@ -455,7 +454,7 @@ impl PyDataFrame {
                     false,
                 )
             }).transpose().map_err(pyerr)?.flatten();
-            self.inner.set_computed_checkpoint(&name, cp.ok_or(None));
+            self.inner.set_computed_checkpoint(&name, cp.ok_or(None)).map_err(pyerr)?;
         }
         Ok(())
     }
@@ -508,12 +507,12 @@ mod compact_atomicity_tests {
                 pf.window.as_mut().unwrap().declared.push(canonical);
             }
 
-            let old_ema3 = Checkpoint::with_state(1, vec![1.0]);
-            let pending_ema3 = Checkpoint::with_state(3, vec![3.0]);
-            let old_ema4 = Checkpoint::with_state(1, vec![10.0]);
-            pf.inner.set_computed_checkpoint("ema:3", Ok(old_ema3.clone()));
-            pf.inner.set_computed_pending("ema:3", Some(pending_ema3));
-            pf.inner.set_computed_checkpoint("ema:4", Ok(old_ema4.clone()));
+            let old_ema3 = Checkpoint::with_state(1, vec![1.0].try_into().unwrap());
+            let pending_ema3 = Checkpoint::with_state(3, vec![3.0].try_into().unwrap());
+            let old_ema4 = Checkpoint::with_state(1, vec![10.0].try_into().unwrap());
+            pf.inner.set_computed_checkpoint("ema:3", Ok(old_ema3.clone())).unwrap();
+            pf.inner.set_computed_pending("ema:3", Some(pending_ema3)).unwrap();
+            pf.inner.set_computed_checkpoint("ema:4", Ok(old_ema4.clone())).unwrap();
             assert!(pf.inner.has_computed_pending("ema:3", 3));
             assert_eq!(pf.inner.computed_checkpoint("ema:3"), Some(&old_ema3));
             assert_eq!(pf.inner.computed_checkpoint("ema:4"), Some(&old_ema4));
@@ -567,9 +566,9 @@ mod compact_atomicity_tests {
             let old_l3 = volas_directive::checkpoint_at(&lpf.inner, "ema:3", 4).unwrap().unwrap();
             let pending_l3 = volas_directive::checkpoint_at(&lpf.inner, "ema:3", 9).unwrap().unwrap();
             let old_l4 = volas_directive::checkpoint_at(&lpf.inner, "ema:4", 4).unwrap().unwrap();
-            lpf.inner.set_computed_checkpoint("ema:3", Ok(old_l3.clone()));
-            lpf.inner.set_computed_pending("ema:3", Some(pending_l3));
-            lpf.inner.set_computed_checkpoint("ema:4", Ok(old_l4.clone()));
+            lpf.inner.set_computed_checkpoint("ema:3", Ok(old_l3.clone())).unwrap();
+            lpf.inner.set_computed_pending("ema:3", Some(pending_l3)).unwrap();
+            lpf.inner.set_computed_checkpoint("ema:4", Ok(old_l4.clone())).unwrap();
             assert!(lpf.inner.has_computed_pending("ema:3", 9));
             assert_eq!(lpf.inner.computed_checkpoint("ema:3"), Some(&old_l3));
             assert_eq!(lpf.inner.computed_checkpoint("ema:4"), Some(&old_l4));

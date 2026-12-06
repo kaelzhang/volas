@@ -325,19 +325,19 @@
         .unwrap();
         df.set_computed("close", std::sync::Arc::new(()), Reach { lookback: 11, resume: 0, continuation: 11, history: History::Window }).unwrap();
         // A carried EMA state as of row 59.
-        df.set_computed_states("close", Some(vec![42.0]), None);
+        df.set_computed_states("close", Some(vec![42.0]), None).unwrap();
         // A slice keeping >= lookback rows AND ending at `valid_rows` carries the column
         // as continuable, threading the recursive state through (the `Some` branch).
         let keep = df.rows(40, 60, &NoReplay).unwrap(); // 20 rows >= 11, end == valid_rows (60)
         assert_eq!(keep.computed_columns().len(), 1);
         assert_eq!(keep.computed_columns()[0].1.valid_rows, 20);
-        assert_eq!(keep.computed_columns()[0].1.state.as_ref().map(|words| words.to_vec()), Some(vec![42.0]));
+        assert_eq!(keep.computed_columns()[0].1.state.as_ref().map(|words| words.words().unwrap().to_vec()), Some(vec![42.0]));
         // a TAIL slice keeps >= lookback rows but ends BEFORE `valid_rows`, so the carried
         // state (attached to a row this sub-frame no longer ends on) is dropped — the column
         // stays computed but state-less, continuable only via the full-recompute fallback.
         let tail = df.rows(0, 50, &NoReplay).unwrap(); // 50 rows >= 11, end (50) < valid_rows (60)
         assert_eq!(tail.computed_columns().len(), 1);
-        assert_eq!(tail.computed_columns()[0].1.state.as_ref().map(|words| words.to_vec()), None);
+        assert_eq!(tail.computed_columns()[0].1.state.as_ref().map(|words| words.words().unwrap().to_vec()), None);
         // A short selection keeps its cached identity and the lead its recompute reads.
         let too_short = df.rows(55, 60, &NoReplay).unwrap(); // 5 rows < 11
         assert_eq!(too_short.computed_columns().len(), 1);
@@ -374,7 +374,7 @@
         )
         .unwrap();
         df.set_computed("close", std::sync::Arc::new(()), Reach { lookback: 2, resume: 0, continuation: 2, history: History::Window }).unwrap();
-        df.set_computed_states("close", Some(vec![8.0]), Some(vec![7.0]));
+        df.set_computed_states("close", Some(vec![8.0]), Some(vec![7.0])).unwrap();
         df.append(&DataFrame::new(vec!["x".into()], vec![Column::f64(vec![9.0])], None).unwrap())
             .unwrap();
         assert_eq!((df.height(), meta(&df).valid_rows), (10, 9));
@@ -386,33 +386,33 @@
     #[test]
     fn a_step_advances_the_two_states() {
         let mut df = ten_rows();
-        assert_eq!(df.step_computed_state("close", |_, _, _, _| Some(1.0)), None); // no state
-        assert_eq!(df.step_computed_state("missing", |_, _, _, _| Some(1.0)), None);
+        assert_eq!(df.step_computed_state("close", |_, _, _, _| Some(1.0)).unwrap(), None); // no state
+        assert_eq!(df.step_computed_state("missing", |_, _, _, _| Some(1.0)).unwrap(), None);
         let mut df2 = stale_last_row();
         let got = df2.step_computed_state("close", |frame, prev, origin, next| {
             assert_eq!((frame.height(), prev, origin, next.len()), (10, &[8.0][..], 0, 1));
             next[0] = 9.0;
             Some(9.0)
-        });
+        }).unwrap();
         assert_eq!(got, Some(9.0));
         df2.update_computed_value("close", 9, 9.0).unwrap();
-        assert_eq!((meta(&df2).state.as_ref().map(|words| words.to_vec()), meta(&df2).state_before_last.as_ref().map(|words| words.to_vec())), (Some(vec![9.0]), Some(vec![8.0])));
+        assert_eq!((meta(&df2).state.as_ref().map(|words| words.words().unwrap().to_vec()), meta(&df2).state_before_last.as_ref().map(|words| words.words().unwrap().to_vec())), (Some(vec![9.0]), Some(vec![8.0])));
         // declined: untouched
-        assert_eq!(df2.step_computed_state("close", |_, _, _, _| None), None);
-        assert_eq!((meta(&df2).state.as_ref().map(|words| words.to_vec()), meta(&df2).state_before_last.as_ref().map(|words| words.to_vec())), (Some(vec![9.0]), Some(vec![8.0])));
+        assert_eq!(df2.step_computed_state("close", |_, _, _, _| None).unwrap(), None);
+        assert_eq!((meta(&df2).state.as_ref().map(|words| words.words().unwrap().to_vec()), meta(&df2).state_before_last.as_ref().map(|words| words.words().unwrap().to_vec())), (Some(vec![9.0]), Some(vec![8.0])));
         // a Vec resume of one row advances the same way
         let mut df3 = stale_last_row();
         df3.update_computed_value("close", 9, 9.0).unwrap();
-        df3.advance_computed_state("close", vec![9.0]);
-        assert_eq!((meta(&df3).state.as_ref().map(|words| words.to_vec()), meta(&df3).state_before_last.as_ref().map(|words| words.to_vec())), (Some(vec![9.0]), Some(vec![8.0])));
-        df3.advance_computed_state("missing", vec![1.0]); // no-op
-        df3.set_computed_states("close", Some(vec![1.0]), None);
-        assert_eq!(meta(&df3).state_before_last.as_ref().map(|words| words.to_vec()), None);
-        df3.set_computed_states("missing", None, None); // no-op
+        df3.advance_computed_state("close", vec![9.0]).unwrap();
+        assert_eq!((meta(&df3).state.as_ref().map(|words| words.words().unwrap().to_vec()), meta(&df3).state_before_last.as_ref().map(|words| words.words().unwrap().to_vec())), (Some(vec![9.0]), Some(vec![8.0])));
+        df3.advance_computed_state("missing", vec![1.0]).unwrap(); // no-op
+        df3.set_computed_states("close", Some(vec![1.0]), None).unwrap();
+        assert_eq!(meta(&df3).state_before_last.as_ref().map(|words| words.words().unwrap().to_vec()), None);
+        df3.set_computed_states("missing", None, None).unwrap(); // no-op
         // a column with no valid row carries no state
         df3.invalidate_computed_on_write("x").unwrap();
-        df3.set_computed_states("close", Some(vec![1.0]), Some(vec![0.0]));
-        assert_eq!((meta(&df3).state.as_ref().map(|words| words.to_vec()), meta(&df3).state_before_last.as_ref().map(|words| words.to_vec())), (None, None));
+        df3.set_computed_states("close", Some(vec![1.0]), Some(vec![0.0])).unwrap();
+        assert_eq!((meta(&df3).state.as_ref().map(|words| words.words().unwrap().to_vec()), meta(&df3).state_before_last.as_ref().map(|words| words.words().unwrap().to_vec())), (None, None));
     }
 
     /// A state is resumed only from the row it describes: one left on a row that is no
@@ -424,9 +424,9 @@
         // while the last valid row is 9
         df.update_computed_value("close", 9, 9.0).unwrap();
         assert_eq!(df.computed_resume_state("close"), None);
-        assert_eq!(df.step_computed_state("close", |_, _, _, _| Some(1.0)), None);
+        assert_eq!(df.step_computed_state("close", |_, _, _, _| Some(1.0)).unwrap(), None);
         // a later valid write with the state before it is advanced again
-        df.advance_computed_state("close", vec![9.0]);
+        df.advance_computed_state("close", vec![9.0]).unwrap();
         assert_eq!(df.computed_resume_state("close"), Some((&[9.0][..], 0)));
     }
 
@@ -436,28 +436,28 @@
     #[test]
     fn a_replaced_last_row_restores_the_state_before_it() {
         let mut df = ten_rows();
-        df.set_computed_states("close", Some(vec![9.0]), Some(vec![8.0]));
+        df.set_computed_states("close", Some(vec![9.0]), Some(vec![8.0])).unwrap();
         df.invalidate_computed_forming_row(9);
         assert_eq!(meta(&df).valid_rows, 9);
-        assert_eq!((meta(&df).state.as_ref().map(|words| words.to_vec()), meta(&df).state_before_last.as_ref().map(|words| words.to_vec())), (Some(vec![8.0]), None));
+        assert_eq!((meta(&df).state.as_ref().map(|words| words.words().unwrap().to_vec()), meta(&df).state_before_last.as_ref().map(|words| words.words().unwrap().to_vec())), (Some(vec![8.0]), None));
         assert_eq!(df.computed_resume_state("close"), Some((&[8.0][..], 0)));
         df.invalidate_computed_forming_row(9); // already stale there: unchanged
-        assert_eq!(meta(&df).state.as_ref().map(|words| words.to_vec()), Some(vec![8.0]));
+        assert_eq!(meta(&df).state.as_ref().map(|words| words.words().unwrap().to_vec()), Some(vec![8.0]));
         // the step after the replacement recycles the dropped buffer
         df.step_computed_state("close", |_, _, _, next| {
             next[0] = 9.5;
             Some(9.5)
-        });
+        }).unwrap();
         df.update_computed_value("close", 9, 9.5).unwrap();
-        assert_eq!((meta(&df).state.as_ref().map(|words| words.to_vec()), meta(&df).state_before_last.as_ref().map(|words| words.to_vec())), (Some(vec![9.5]), Some(vec![8.0])));
+        assert_eq!((meta(&df).state.as_ref().map(|words| words.words().unwrap().to_vec()), meta(&df).state_before_last.as_ref().map(|words| words.words().unwrap().to_vec())), (Some(vec![9.5]), Some(vec![8.0])));
         // a replacement without a state before it leaves none
-        df.set_computed_states("close", Some(vec![9.5]), None);
+        df.set_computed_states("close", Some(vec![9.5]), None).unwrap();
         df.invalidate_computed_forming_row(9);
-        assert_eq!(meta(&df).state.as_ref().map(|words| words.to_vec()), None);
+        assert_eq!(meta(&df).state.as_ref().map(|words| words.words().unwrap().to_vec()), None);
         df.set_column("x", Column::f64(vec![0.0; 10])).unwrap();
         df.set_computed("x", std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window }).unwrap();
         df.invalidate_computed_on_write("x").unwrap();
-        assert_eq!((meta(&df).state.as_ref().map(|words| words.to_vec()), meta(&df).state_before_last.as_ref().map(|words| words.to_vec())), (None, None));
+        assert_eq!((meta(&df).state.as_ref().map(|words| words.words().unwrap().to_vec()), meta(&df).state_before_last.as_ref().map(|words| words.words().unwrap().to_vec())), (None, None));
     }
 
     /// Both states describe rows relative to the last valid one, so a slice holding it
@@ -466,17 +466,17 @@
     #[test]
     fn a_slice_carries_both_states_together() {
         let mut df = ten_rows();
-        df.set_computed_states("close", Some(vec![9.0]), Some(vec![8.0]));
+        df.set_computed_states("close", Some(vec![9.0]), Some(vec![8.0])).unwrap();
         let tail = df.rows(5, 10, &NoReplay).unwrap();
-        assert_eq!((meta(&tail).state.as_ref().map(|words| words.to_vec()), meta(&tail).state_before_last.as_ref().map(|words| words.to_vec())), (Some(vec![9.0]), Some(vec![8.0])));
+        assert_eq!((meta(&tail).state.as_ref().map(|words| words.words().unwrap().to_vec()), meta(&tail).state_before_last.as_ref().map(|words| words.words().unwrap().to_vec())), (Some(vec![9.0]), Some(vec![8.0])));
         assert_eq!(tail.computed_resume_state("close"), Some((&[9.0][..], 5)));
         let last_two = df.rows(8, 10, &NoReplay).unwrap();
-        assert_eq!(meta(&last_two).state_before_last.as_ref().map(|words| words.to_vec()), Some(vec![8.0]));
+        assert_eq!(meta(&last_two).state_before_last.as_ref().map(|words| words.words().unwrap().to_vec()), Some(vec![8.0]));
         let last_one = ten_rows_lookback(1);
-        let last_one = { let mut d = last_one; d.set_computed_states("close", Some(vec![9.0]), Some(vec![8.0])); d.rows(9, 10, &NoReplay).unwrap() };
-        assert_eq!((meta(&last_one).state.as_ref().map(|words| words.to_vec()), meta(&last_one).state_before_last.as_ref().map(|words| words.to_vec())), (Some(vec![9.0]), None));
+        let last_one = { let mut d = last_one; d.set_computed_states("close", Some(vec![9.0]), Some(vec![8.0])).unwrap(); d.rows(9, 10, &NoReplay).unwrap() };
+        assert_eq!((meta(&last_one).state.as_ref().map(|words| words.words().unwrap().to_vec()), meta(&last_one).state_before_last.as_ref().map(|words| words.words().unwrap().to_vec())), (Some(vec![9.0]), None));
         let head = df.rows(0, 9, &NoReplay).unwrap();
-        assert_eq!((meta(&head).state.as_ref().map(|words| words.to_vec()), meta(&head).state_before_last.as_ref().map(|words| words.to_vec())), (None, None));
+        assert_eq!((meta(&head).state.as_ref().map(|words| words.words().unwrap().to_vec()), meta(&head).state_before_last.as_ref().map(|words| words.words().unwrap().to_vec())), (None, None));
         // a stale frame (valid through row 8) sliced after its last valid row: the state
         // describes a row before the slice, so it is not carried and nothing is valid
         let mut stale = stale_last_row();
@@ -484,7 +484,7 @@
             .unwrap();
         let after = stale.rows(9, 11, &NoReplay).unwrap();
         let m = after.computed_columns().into_iter().find(|(n, _)| n == "close").unwrap().1;
-        assert_eq!((m.valid_rows, m.state.as_ref().map(|words| words.to_vec()), m.state_before_last.as_ref().map(|words| words.to_vec())), (0, None, None));
+        assert_eq!((m.valid_rows, m.state.as_ref().map(|words| words.words().unwrap().to_vec()), m.state_before_last.as_ref().map(|words| words.words().unwrap().to_vec())), (0, None, None));
         // the history behind a carried column is kept: past warm-up from the first row
         assert_eq!(df.rows(9, 10, &NoReplay).unwrap().computed_columns().len(), 1);
         assert_eq!(df.rows(9, 10, &NoReplay).unwrap().lead_rows(), 3);
@@ -539,7 +539,7 @@
         )
         .unwrap();
         df.set_computed("close", std::sync::Arc::new(()), Reach { lookback: 11, resume: 0, continuation: 11, history: History::Window }).unwrap();
-        df.set_computed_states("close", Some(vec![42.0]), None);
+        df.set_computed_states("close", Some(vec![42.0]), None).unwrap();
         // slice() carries it (continuable, with the recursive state) ...
         assert_eq!(df.rows(40, 60, &NoReplay).unwrap().computed_columns().len(), 1);
         // ... slice_data() drops it (same row data, no resume carry) — and the underlying

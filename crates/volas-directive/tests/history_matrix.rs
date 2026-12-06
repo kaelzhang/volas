@@ -297,7 +297,7 @@ fn a_replay_that_cannot_run_declines() {
     let mut other = cp.clone();
     let mut malformed = other.state.take().unwrap().to_vec();
     malformed.push(0.0);
-    other.state = Some(malformed.into());
+    other.state = Some(malformed.try_into().unwrap());
     assert!(replay(&df, &ema, &other, 40, df.origin()).unwrap().is_none()); // malformed serialized state
     assert!(capture(&df, &atr, 10).unwrap().is_none());
     // A carried state includes its input tail; without a state, only whole history

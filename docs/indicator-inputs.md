@@ -15,6 +15,13 @@ A resume at the length has an empty tail. The state and its history must
 still meet the indicator's requirements, including when the current row is
 missing.
 
+A cached continuation can hold live state or frozen words. Borrow existing
+words with `StateBuffer::words`, or call `StateBuffer::snapshot` with a
+materialization budget to encode live state explicitly. The snapshot budget
+covers the resident state and the new words while both are held. An encoded
+state or checkpoint can be attached to a frame through a fallible constructor.
+See [Rust API and carried state](migration-3-to-4.md#rust-api-and-carried-state).
+
 Directive chains publish a before-last cursor only when at least one row
 precedes the last row. Recursive `mavp` can recover a newly requested stage
 from the available prefix when given an admitted state.

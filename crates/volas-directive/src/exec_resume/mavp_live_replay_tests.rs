@@ -9,7 +9,7 @@ fn check_terminal_replay_cost(text: &str, start: usize) {
     let (values, state, before, _) = crate::exec::execute_for_cache(&frame, &node).unwrap();
     frame.set_column(text, values).unwrap();
     frame.set_computed(text, std::sync::Arc::new((*node).clone()), crate::lookback::reach(&node)).unwrap();
-    frame.set_computed_states(text, state, before);
+    frame.set_computed_states(text, state, before).unwrap();
 
     let slice = frame.rows(start, 700, &crate::Replayer).unwrap();
     let work = BOUNDARY_ADVANCES.replace(0);

@@ -31,11 +31,11 @@ impl ValueSink {
 impl StateSink for ValueSink {
     const CAPTURE: bool = false;
 
-    fn workspace(&self) -> Option<AdmittedWorkspace> { self.workspace }
+    fn workspace(&self) -> Option<AdmittedWorkspace> { self.workspace.clone() }
 
     fn with_resident<T>(&mut self, bytes: u128, run: impl FnOnce(&mut Self) -> T) -> T {
-        let workspace = self.workspace;
-        self.workspace = workspace.map(|space| space.with_resident(bytes));
+        let workspace = self.workspace.take();
+        self.workspace = workspace.as_ref().map(|space| space.with_resident(bytes));
         let value = run(self);
         self.workspace = workspace;
         value
@@ -43,7 +43,7 @@ impl StateSink for ValueSink {
 
 
     fn output(&mut self, len: usize, fill: f64) -> Option<Vec<f64>> {
-        let mut values = match self.workspace {
+        let mut values = match &self.workspace {
             Some(workspace) => match workspace.alloc_vec(len, 0) {
                 Ok(values) => values,
                 Err(error) => { self.allocation_failed(error); return None; }
@@ -55,7 +55,7 @@ impl StateSink for ValueSink {
     }
 
     fn child(&self) -> Self {
-        Self { workspace: self.workspace, error: self.error.clone() }
+        Self { workspace: self.workspace.clone(), error: self.error.clone() }
     }
 
     fn allocation_failed(&mut self, error: volas_core::VolasError) {

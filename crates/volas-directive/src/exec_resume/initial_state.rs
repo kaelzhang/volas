@@ -28,7 +28,7 @@ pub(super) fn initial_state_in(df: Frame<'_>, node: &Ast, end: usize) -> volas_c
     let storage = df.storage().is_none().then(|| {
         super::plan::DirectiveExecPlan::execution(df, node, end, super::plan::ExecMode::WithStates)
     }).transpose()?;
-    let df = df.with_storage(df.storage().or(storage));
+    let df = df.with_fallback_storage(storage.as_ref());
     if super::chain::chained(node) {
         return super::chain::capture(df, node, end, false);
     }

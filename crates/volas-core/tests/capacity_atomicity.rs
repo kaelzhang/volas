@@ -86,7 +86,7 @@ fn lossless_cast_reports_reservation_failure() {
 fn later_column_reservation_error_publishes_no_index_values_or_cache() {
     let mut target = DataFrame::new(vec!["a".into(), "b".into()], vec![Column::i64(vec![1]), Column::f64(vec![2.])], None).unwrap();
     target.set_computed("b", Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window }).unwrap();
-    target.set_computed_states("b", Some(vec![7.]), None);
+    target.set_computed_states("b", Some(vec![7.]), None).unwrap();
     let before = target.clone();
     let rows = DataFrame::from_columns(vec![], vec![], 8192).unwrap();
     // The first value buffer and its first missing bitmap are prepared; the
@@ -321,7 +321,7 @@ fn datetime_index_append_and_replace_append_reservation_failure_preserves_frame(
             Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window },
         )
         .unwrap();
-    target.set_computed_states("b", Some(vec![7.]), None);
+    target.set_computed_states("b", Some(vec![7.]), None).unwrap();
     let before = target.clone();
     let stamps: Vec<i64> = (2..=8193).map(|s| s * 1_000_000_000).collect();
     let rows = DataFrame::new(

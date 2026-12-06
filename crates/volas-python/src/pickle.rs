@@ -239,21 +239,23 @@ fn error_from_state((kind, message): (String, String)) -> PyResult<VolasError> {
     Ok(ErrorKind::parse(&kind)?.into_error(message))
 }
 
-fn computed_state<'py>(py: Python<'py>, column: &ComputedContinuation) -> PyResult<Bound<'py, PyDict>> {
+fn computed_state<'py>(
+    py: Python<'py>, column: ComputedContinuation, checkpoint_words: Option<Vec<f64>>,
+) -> PyResult<Bound<'py, PyDict>> {
     let state = PyDict::new(py);
     state.set_item("name", &column.name)?;
     state.set_item("valid_rows", column.valid_rows)?;
     state.set_item("since", column.since)?;
     state.set_item("first_present", column.first_present)?;
-    let state_pair = column.state.as_ref().map(|(at, words)| Ok::<_, PyErr>((*at, from_vec(py, words.clone())?))).transpose()?;
+    let state_pair = column.state.map(|(at, words)| Ok::<_, PyErr>((at, from_vec(py, words)?))).transpose()?;
     state.set_item("state", state_pair)?;
-    let before_last = column.state_before_last.as_ref().map(|words| from_vec(py, words.clone())).transpose()?;
+    let before_last = column.state_before_last.map(|words| from_vec(py, words)).transpose()?;
     state.set_item("state_before_last", before_last)?;
     let checkpoint = match &column.checkpoint {
         Some(point) => {
             let held = PyDict::new(py);
             held.set_item("at", point.at)?;
-            let point_state = point.state.as_ref().map(|words| from_vec(py, words.to_vec())).transpose()?;
+            let point_state = checkpoint_words.map(|words| from_vec(py, words)).transpose()?;
             held.set_item("state", point_state)?;
             held.set_item("raw_rows", point.raw_rows)?;
             held.set_item("raw", named_columns(py, &point.raw)?)?;
@@ -305,44 +307,65 @@ fn pickle_frame_bytes(frame: &DataFrame) -> u128 {
     cols.saturating_add(idx).saturating_add(names)
 }
 
-fn admit_pickle_state(
+fn pickle_checkpoint_words(
     frame: &DataFrame,
     continuation: &Continuation,
     open: Option<&DataFrame>,
-) -> PyResult<()> {
-    let mut total = pickle_frame_bytes(frame);
-    total = total.saturating_add(volas_core::sum_column_bytes(
+) -> PyResult<Vec<Option<Vec<f64>>>> {
+    use volas_core::materialization::{MaterializationPlan, MemoryBudget};
+
+    let mut resident = pickle_frame_bytes(frame);
+    resident = resident.saturating_add(volas_core::sum_column_bytes(
         continuation.lead.iter().map(|(_, c)| c),
         pickle_column_bytes,
     ));
+    let count = continuation.computed.len();
+    let mut bytes = count as u128 * size_of::<Option<Vec<f64>>>() as u128;
     for c in &continuation.computed {
         if let Some((_, words)) = &c.state {
-            total = total.saturating_add((words.len() as u128).saturating_mul(8));
+            resident = resident.saturating_add(words.capacity() as u128 * 8);
         }
         if let Some(words) = &c.state_before_last {
-            total = total.saturating_add((words.len() as u128).saturating_mul(8));
+            resident = resident.saturating_add(words.capacity() as u128 * 8);
         }
         if let Some(cp) = &c.checkpoint {
             if let Some(words) = &cp.state {
-                total = total.saturating_add((words.len() as u128).saturating_mul(8));
+                bytes = bytes.saturating_add(std::mem::size_of_val(&**words) as u128);
             }
-            total = total.saturating_add(volas_core::sum_column_bytes(
+            resident = resident.saturating_add(volas_core::sum_column_bytes(
                 cp.raw.iter().map(|(_, col)| col),
                 pickle_column_bytes,
             ));
         }
     }
     if let Some(bars) = open {
-        total = total.saturating_add(pickle_frame_bytes(bars));
+        resident = resident.saturating_add(pickle_frame_bytes(bars));
     }
-    volas_core::admit_bytes(frame.height(), total, "pickle state bytes").map_err(pyerr)
+    let mut layout = MaterializationPlan::new("pickle state bytes", frame.height());
+    let slot = layout.push_workspace(0, resident.saturating_add(bytes));
+    let mut admitted = layout.admit(&mut MemoryBudget::host_default()).map_err(pyerr)?;
+    let space = admitted.workspace(slot).map_err(pyerr)?.with_resident(resident);
+    let mut copies = space.alloc_vec(count, 0).map_err(pyerr)?;
+    let mut live = copies.capacity() as u128 * size_of::<Option<Vec<f64>>>() as u128;
+    for column in &continuation.computed {
+        let words = column.checkpoint.as_ref().and_then(|cp| cp.state.as_deref());
+        let copy = if let Some(words) = words {
+            let mut copy = space.alloc_vec(words.len(), live).map_err(pyerr)?;
+            copy.extend_from_slice(words);
+            live += copy.capacity() as u128 * 8;
+            Some(copy)
+        } else { None };
+        copies.push(copy);
+    }
+    admitted.finish();
+    Ok(copies)
 }
 
 impl PyDataFrame {
     fn pickle_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let continuation = self.inner.continuation().map_err(pyerr)?;
         let open_bars = self.tf.as_ref().and_then(|tf| tf.carried().2);
-        admit_pickle_state(&self.inner, &continuation, open_bars)?;
+        let checkpoint_words = pickle_checkpoint_words(&self.inner, &continuation, open_bars)?;
         let Continuation { origin, stale_by_write, lead_rows, lead, computed } = continuation;
         let state = state_of(py, "DataFrame")?;
         state.set_item("volas", VERSION)?;
@@ -351,7 +374,7 @@ impl PyDataFrame {
         state.set_item("stale_by_write", stale_by_write)?;
         state.set_item("lead_rows", lead_rows)?;
         state.set_item("lead", named_columns(py, &lead)?)?;
-        state.set_item("computed", computed.iter().map(|c| computed_state(py, c)).collect::<PyResult<Vec<_>>>()?)?;
+        state.set_item("computed", computed.into_iter().zip(checkpoint_words).map(|(column, checkpoint)| computed_state(py, column, checkpoint)).collect::<PyResult<Vec<_>>>()?)?;
         let time_frame = match &self.tf {
             Some(tf) => {
                 let (frame, cumulators, open, refold_next) = tf.carried();
@@ -593,13 +616,13 @@ impl PyDataFrame {
 #[pymethods]
 impl PyDataFrame {
     /// `copy.copy(df)`: `df.copy()`.
-    fn __copy__(&self) -> PyDataFrame {
+    fn __copy__(&self) -> PyResult<PyDataFrame> {
         self.copy()
     }
 
     /// `copy.deepcopy(df)`: `df.copy()` — a frame's buffers are copy-on-write, so the
     /// copy is independent without duplicating them.
-    fn __deepcopy__(&self, memo: &Bound<'_, PyAny>) -> PyDataFrame {
+    fn __deepcopy__(&self, memo: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
         let _ = memo; // nothing nested to memoize: the buffers are shared, copy-on-write
         self.copy()
     }

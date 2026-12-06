@@ -21,23 +21,43 @@ impl WorkspaceSlot {
 
 /// Allocation ceiling for a workspace whose simultaneous buffers were admitted
 /// together. A caller supplying multiple buffers must account for their overlap.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct AdmittedWorkspace {
     role: &'static str,
     remaining: Option<u64>,
+    state_capacity: super::state::StateShare<super::state::Capacity>,
+    state_budget: Option<super::state::StateShare<super::state::Capacity>>,
 }
 
 impl AdmittedWorkspace {
+    pub(crate) fn capacity(&self) -> u128 {
+        self.remaining.map_or(0, u128::from)
+    }
+
+    pub(super) fn state_capacity(&self) -> &super::state::StateShare<super::state::Capacity> {
+        &self.state_capacity
+    }
+
+    pub(super) fn state_budget(&self) -> Option<&super::state::StateShare<super::state::Capacity>> {
+        self.state_budget.as_ref()
+    }
+
+    /// Reserve a disjoint, single-use state allocation grant.
+    #[doc(hidden)]
+    pub fn state_credit(&self, role: &'static str, resident: u128, bytes: u128) -> Result<super::StateCredit> {
+        super::StateCredit::reserve(role, resident, bytes, self)
+    }
+
     /// Pass the remaining workspace to an operation while these bytes are live.
-    pub fn with_resident(self, live_bytes: u128) -> Self {
+    pub fn with_resident(&self, live_bytes: u128) -> Self {
         let remaining = self.remaining.and_then(|remaining| {
             u128::from(remaining).checked_sub(live_bytes).map(|bytes| bytes as u64)
         });
-        Self { remaining, ..self }
+        Self { remaining, ..self.clone() }
     }
 
     /// Check a concurrent allocation against this workspace's admitted capacity.
-    pub fn check(self, count: usize, bytes: u128) -> Result<()> {
+    pub fn check(&self, count: usize, bytes: u128) -> Result<()> {
         if self.remaining.is_none_or(|remaining| bytes > u128::from(remaining)) {
             return Err(reservation_error(count, self.role));
         }
@@ -45,7 +65,7 @@ impl AdmittedWorkspace {
     }
 
     /// Reserve a buffer with its sibling buffers still live in the workspace.
-    pub fn reserve<T>(self, values: &mut Vec<T>, additional: usize, live_bytes: u128) -> Result<()> {
+    pub fn reserve<T>(&self, values: &mut Vec<T>, additional: usize, live_bytes: u128) -> Result<()> {
         let count = values.len().saturating_add(additional);
         let bytes = (count.max(values.capacity()) as u128).saturating_mul(size_of::<T>() as u128);
         self.check(count, live_bytes.saturating_add(bytes))?;
@@ -53,7 +73,7 @@ impl AdmittedWorkspace {
     }
 
     /// Allocate a vector with a fallible exact reservation.
-    pub fn alloc_vec<T>(self, capacity: usize, live_bytes: u128) -> Result<Vec<T>> {
+    pub fn alloc_vec<T>(&self, capacity: usize, live_bytes: u128) -> Result<Vec<T>> {
         let mut values = Vec::new();
         self.reserve(&mut values, capacity, live_bytes)?;
         Ok(values)
@@ -178,14 +198,27 @@ pub struct AdmittedPlan {
 
 impl AdmittedPlan {
     /// Redeem a workspace for staged reuse within the admitted working set.
-    pub fn workspace(&mut self, slot: WorkspaceSlot) -> AdmittedWorkspace {
+    pub fn workspace(&mut self, slot: WorkspaceSlot) -> Result<AdmittedWorkspace> {
         let ((persistent_slot, persistent), (transient_slot, transient)) = (slot.persistent, slot.transient);
+        let capacity = u64::try_from(persistent.saturating_add(transient)).expect("admitted within host memory");
+        let state_capacity = super::state::StateShare::try_new(
+            super::state::Capacity::new(capacity, 0), None, self.role,
+        )?;
         self.charge_slot(persistent_slot, persistent);
         self.charge_slot(transient_slot, transient);
-        AdmittedWorkspace {
-            role: self.role,
-            remaining: Some(u64::try_from(persistent.saturating_add(transient)).expect("admitted within host memory")),
-        }
+        Ok(AdmittedWorkspace { role: self.role, remaining: Some(capacity), state_capacity, state_budget: None })
+    }
+
+    /// Account for state allocations as they materialize in this workspace.
+    /// The plan bills their upper bound as transient, so persistent charges
+    /// come solely from the physical state owners.
+    #[doc(hidden)]
+    pub fn workspace_in_state_budget(
+        &mut self, slot: WorkspaceSlot, budget: &mut super::MemoryBudget,
+    ) -> Result<AdmittedWorkspace> {
+        let mut workspace = self.workspace(slot)?;
+        workspace.state_budget = Some(budget.state_capacity(self.role)?);
+        Ok(workspace)
     }
 
     #[inline]
@@ -228,6 +261,11 @@ impl AdmittedPlan {
         {
             let _ = (slot, actual_bytes);
         }
+    }
+
+    pub(crate) fn share<T>(&mut self, slot: PlanSlot, value: T) -> Result<super::state::StateShare<T>> {
+        self.charge_slot(slot, super::state::share_bytes::<T>() as u128);
+        super::state::StateShare::try_new(value, None, self.role)
     }
 
     /// Redeem a fixed-width `Vec<T>` with exact capacity `capacity`.

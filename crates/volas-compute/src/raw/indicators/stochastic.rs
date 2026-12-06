@@ -198,7 +198,7 @@ fn stoch_d_sma_in<const STAGES: usize>(
     if high.len() != n || low.len() != n || n < 5 {
         return Ok(None);
     }
-    let mut out = match workspace {
+    let mut out = match &workspace {
         Some(workspace) => workspace.alloc_vec(n, live_bytes)?,
         None => volas_core::reserve_rows(n, "stochastic D values")?,
     };
@@ -404,7 +404,7 @@ pub fn try_stochrsi_from_rsi(
 
 fn stochrsi_k(rsi: &[f64], period: usize, workspace: Option<AdmittedWorkspace>, live_bytes: u128) -> volas_core::Result<Vec<f64>> {
     let n = rsi.len();
-    let mut out = match workspace {
+    let mut out = match &workspace {
         Some(workspace) => workspace.alloc_vec(n, live_bytes)?,
         None => volas_core::reserve_rows(n, "stochastic RSI values")?,
     };

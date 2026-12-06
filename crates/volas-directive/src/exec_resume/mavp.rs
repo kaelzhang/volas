@@ -25,7 +25,7 @@ use volas_core::materialization::AdmittedWorkspace;
 use volas_core::{reserve_rows, Result};
 
 /// `mavp`'s bound limits and average type, and the facts every path derives from them.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Mavp {
     lo: usize,
     hi: usize,
@@ -78,13 +78,12 @@ impl Mavp {
         Self { lo, hi, matype, lookback: ind::generic_ma_lookback(hi, matype), storage: None }
     }
 
-    pub(super) fn with_storage(mut self, storage: Option<AdmittedWorkspace>) -> Self {
-        self.storage = storage;
-        self
+    pub(super) fn with_storage(&self, storage: Option<AdmittedWorkspace>) -> Self {
+        Self { storage, ..self.clone() }
     }
 
     fn alloc<T>(&self, count: usize, role: &'static str, live: u128) -> Result<Vec<T>> {
-        match self.storage {
+        match &self.storage {
             Some(storage) => storage.alloc_vec(count, live),
             None => reserve_rows(count, role),
         }
@@ -97,7 +96,7 @@ impl Mavp {
     }
 
     fn reserve(&self, words: &mut Vec<f64>, additional: usize, role: &'static str, live: u128) -> Result<()> {
-        match self.storage {
+        match &self.storage {
             Some(storage) => storage.reserve(words, additional, live),
             None => volas_core::reserve_row_storage(words.len().saturating_add(additional), role, |_| words.try_reserve_exact(additional)),
         }
@@ -325,7 +324,7 @@ impl Mavp {
             let stage = self.stage(period);
             let start = self.start(stage);
             let input = prior.get(start..).unwrap_or_default();
-            let mut states = States::try_with_workspace(Vec::new(), 0, self.storage)?;
+            let mut states = States::try_with_workspace(Vec::new(), 0, self.storage.clone())?;
             let values = stage.pass(input, origin + start, &mut states);
             states.take_error()?;
             continued!(values);
@@ -394,7 +393,7 @@ impl Mavp {
         let real = continued!(real.get(from..));
         let seen = history.len() + real.len();
         self.reserve(out, real.len(), "directive output values", state.len() as u128 * 8)?;
-        let resumed = self.with_storage(self.storage.map(|storage| storage.with_resident(buffer_bytes(out))));
+        let resumed = self.with_storage(self.storage.as_ref().map(|storage| storage.with_resident(buffer_bytes(out))));
         if seen < self.lookback {
             let next = match mode {
                 super::prefix::Use::Preserve => resumed.warm_checkpoint(history, real)?,
@@ -414,14 +413,14 @@ impl Mavp {
         let mut requests = resumed.alloc(seen, "mavp checkpoint periods", state.len() as u128 * 8 + buffer_bytes(&joined))?;
         requests.resize(history.len(), 0.0);
         requests.extend_from_slice(periods);
-        let resumed = resumed.with_storage(resumed.storage.map(|storage| storage.with_resident(
+        let resumed = resumed.with_storage(resumed.storage.as_ref().map(|storage| storage.with_resident(
             state.len() as u128 * 8 + buffer_bytes(&joined) + buffer_bytes(&requests),
         )));
         let pass = continued!(resumed.recursive_pass(&joined, &requests, 0, &[])?);
         let next = match mode {
             super::prefix::Use::Preserve => {
                 let live = buffer_bytes(&pass.values) + buffer_bytes(&pass.after) + buffer_bytes(&pass.before) + pass.points.allocated_bytes();
-                let boundary = resumed.with_storage(resumed.storage.map(|storage| storage.with_resident(live)));
+                let boundary = resumed.with_storage(resumed.storage.as_ref().map(|storage| storage.with_resident(live)));
                 continued!(boundary.advance_boundary(&joined, &requests, None)?)
             }
             super::prefix::Use::Values => pass.after,
@@ -534,7 +533,7 @@ impl Mavp {
         let terminal_width = stages.clone().filter(|rows| rows[0].0 != 1).fold(head_width, |words, rows| {
             words.saturating_add(1 + Self::own_len(self.stage(rows[0].0)))
         });
-        let mut points = KernelPoints::try_with_workspace(marks.len(), marks.len().saturating_mul(head_width), self.storage.map(|storage| storage.with_resident(live)))?;
+        let mut points = KernelPoints::try_with_workspace(marks.len(), marks.len().saturating_mul(head_width), self.storage.as_ref().map(|storage| storage.with_resident(live)))?;
         for &end in marks { points.try_capture(end, head_width, |words| head(end, words))?; }
         let live = live + points.allocated_bytes();
         let mut after = self.alloc(terminal_width, "mavp terminal state", live)?;
@@ -555,7 +554,7 @@ impl Mavp {
                 + buffer_bytes(&result.before) + buffer_bytes(&selected) + size_of_val(marks) as u128;
             let mut own_marks = self.alloc(marks.len(), "mavp stage marks", live)?;
             own_marks.extend(marks.iter().filter_map(|&end| end.checked_sub(start).filter(|&end| end > 0)));
-            let mut states = States::try_with_workspace(own_marks, marks.len().saturating_mul(stage.state_len()), self.storage.map(|storage| storage.with_resident(live)))?;
+            let mut states = States::try_with_workspace(own_marks, marks.len().saturating_mul(stage.state_len()), self.storage.as_ref().map(|storage| storage.with_resident(live)))?;
             let values = stage.pass(real.get(start..).unwrap_or_default(), origin + start, &mut states);
             states.take_error()?;
             let Some(values) = values else { return Ok(None); };
@@ -679,7 +678,7 @@ impl Mavp {
         let n = real.len();
         let Some(width) = MaStage::new(self.hi, self.matype).map(|s| s.state_len()) else { return Ok(None); };
         let Some(before_row) = n.checked_sub(1) else { return Ok(None); };
-        let mut points = KernelPoints::try_with_workspace(marks.len(), marks.len(), self.storage)?;
+        let mut points = KernelPoints::try_with_workspace(marks.len(), marks.len(), self.storage.clone())?;
         for &end in marks {
             points.try_capture(end, 1, |words| words.push(end as f64))?;
         }
@@ -712,7 +711,7 @@ impl Mavp {
                 .filter_map(selected_end).map(|end| end - start));
             own_marks.dedup();
             let own_words = own_marks.len().saturating_mul(width);
-            let mut states = States::try_with_workspace(own_marks, own_words, self.storage.map(|storage| storage.with_resident(live)))?;
+            let mut states = States::try_with_workspace(own_marks, own_words, self.storage.as_ref().map(|storage| storage.with_resident(live)))?;
             let values = real.get(start..).and_then(|slice| stage.pass(slice, origin + start, &mut states));
             states.take_error()?;
             let Some(values) = values else { return Ok(None); };
@@ -812,7 +811,7 @@ impl Mavp {
         if !present {
             self.reserve(words, stride, "mavp stage state", live)?;
         }
-        let storage = self.storage.map(|storage| storage.with_resident(live + buffer_bytes(words)));
+        let storage = self.storage.as_ref().map(|storage| storage.with_resident(live + buffer_bytes(words)));
         let (value, state) = continued!(restart_finite(stage, real, origin, row, offset, storage)?);
         if present {
             words[at + 1] = (seen + 1) as f64;
@@ -830,7 +829,7 @@ impl Mavp {
 fn restart_finite(stage: MaStage, real: &[f64], origin: usize, row: usize, offset: usize, storage: Option<AdmittedWorkspace>) -> Result<Option<(f64, Vec<f64>)>> {
     let start = if offset <= row { row - offset } else { continued!(row.checked_sub(stage.reach())) };
     let input = &real[start..=row];
-    if let Some(storage) = storage {
+    if let Some(storage) = &storage {
         storage.check(input.len(), (input.len() as u128 + 2 * stage.state_len() as u128) * 8)?;
     }
     let mut state = States::try_with_workspace(Vec::new(), 0, storage)?;

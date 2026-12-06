@@ -584,8 +584,9 @@ impl DataFrame {
         let computed = keep.iter().filter_map(|n| {
             self.computed.get_key_value(n.as_str())
                 .filter(|(_, meta)| inputs_present(&meta.directive, &df))
-                .map(|(name, meta)| (Arc::clone(name), meta.forked(self.origin)))
-        }).collect();
+        })
+            .map(|(key, meta)| Ok((Arc::clone(key), meta.forked(self.origin)?)))
+            .collect::<Result<_>>()?;
         df.replace_computed(computed);
         df.refresh_first_computed();
         if !df.computed.is_empty() {

@@ -96,6 +96,13 @@ pub struct ComputedMeta {
 }
 
 impl ComputedMeta {
+    fn state_bytes(&self) -> u128 {
+        StateBuffer::resident_bytes([self.state.as_ref(), self.state_before_last.as_ref(), self.scratch.as_ref()])
+    }
+}
+
+
+impl ComputedMeta {
     /// Keep the history's first present position only when it precedes the selection's
     /// exclusive end. It can precede the selection's start when the head was dropped.
     fn first_present_before(&self, end: usize) -> Option<usize> {
@@ -199,17 +206,28 @@ pub struct DataFrame {
 
 impl Clone for DataFrame {
     fn clone(&self) -> Self {
-        // Copies share their immutable prefix, never future publications.
-        let computed = self.computed.iter().map(|(name, meta)| {
-            (Arc::clone(name), meta.forked(self.origin))
-        }).collect();
-        Self {
-            names: Arc::clone(&self.names), columns: self.columns.clone(),
+        self.try_clone().expect("copied frame")
+    }
+}
+
+impl DataFrame {
+    /// Copy the frame and freeze its current anchor directories.
+    pub fn try_clone(&self) -> Result<Self> {
+        let mut computed = crate::SeededHashMap::default();
+        crate::reserve_row_storage(self.computed.len(), "cached columns",
+            |count| computed.try_reserve(count))?;
+        for (name, meta) in &self.computed {
+            computed.insert(Arc::clone(name), meta.forked(self.origin)?);
+        }
+        let mut columns = crate::reserve_rows(self.columns.len(), "frame columns")?;
+        columns.extend_from_slice(&self.columns);
+        Ok(Self {
+            names: Arc::clone(&self.names), columns,
             name_to_idx: Arc::clone(&self.name_to_idx), index: Arc::clone(&self.index),
             height: self.height, computed, first_computed: self.first_computed,
             origin: self.origin, stale_by: self.stale_by, lead: self.lead.clone(),
             raw_checkpoints: self.raw_checkpoints,
-        }
+        })
     }
 }
 
@@ -620,10 +638,12 @@ pub use derive::CompactionCheckpoint;
 mod lead;
 mod computed;
 pub use computed::StaleComputed;
+mod state_buffer;
 mod state_words;
-pub use state_words::{LiveState, StateBuffer, StateWords};
+pub use state_buffer::{LiveState, StateBuffer, StateSnapshot};
+pub use state_words::StateWords;
 #[doc(hidden)]
-pub use state_words::StateWordArena;
+pub use state_words::{StateWordArena, StateWordWriter};
 mod history;
 pub use history::{Anchors, Checkpoint, CheckpointRef, History, ANCHOR_SPACING};
 mod snapshot;

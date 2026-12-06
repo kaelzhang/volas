@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 
 use volas_compute::{missing::CompleteRows, raw::indicators as ind};
+use volas_core::dataframe::StateWordWriter;
 use volas_core::{Result, StateWords};
 
 use crate::{complete::BoundCommand, operands::Operands};
@@ -63,9 +64,9 @@ pub(super) fn frame_average_pair(
             encoder.unseeded_kernel(end).map(<[f64]>::len)
         }
     };
-    let write = |end, words: &mut Vec<f64>| {
-        for stage in &pass.states { stage.write(encoder.count_at(end), words); }
-        words.extend(std::iter::repeat_n(0.0, pass.scale_words));
+    let write = |end, words: &mut StateWordWriter<'_>| {
+        for stage in &pass.states { stage.write(encoder.count_at(end), words)?; }
+        words.resize(words.len() + pass.scale_words, 0.0)
     };
     for &end in marks {
         let Some(width) = width_at(end) else { return Ok(None); };

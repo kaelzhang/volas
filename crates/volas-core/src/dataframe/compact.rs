@@ -327,7 +327,7 @@ impl DataFrame {
                     None => (None, false, None),
                 }
             }
-            Some(CompactionCheckpoint::Set(Ok(cp))) => (Some(Some(CheckpointRef::from(cp))), false, Some(None)),
+            Some(CompactionCheckpoint::Set(Ok(cp))) => (Some(Some(CheckpointRef::try_from(cp)?)), false, Some(None)),
             Some(CompactionCheckpoint::Set(Err(why))) => (Some(None), false, Some(why)),
         };
         let effective_cp: Option<&CheckpointRef> = match &override_cp {
@@ -355,16 +355,16 @@ impl DataFrame {
             first,
             last.saturating_sub(1),
             boundary_needed.then(|| first - 1),
-        );
+        )?;
         let lazy = match carried && kept.is_none() {
             true => self.nearest_history(meta, effective_cp, first, nearest),
             false => None,
         };
         let boundary = match boundary_needed && lazy.is_none() {
             true => {
-                let boundary = replay.boundary(self, name, start)?.map(CheckpointRef::from);
+                let boundary = replay.boundary(self, name, start)?.map(CheckpointRef::try_from).transpose()?;
                 // A distant replay may publish new anchors on the selected rows.
-                anchors = meta.anchors.bounded(first, last.saturating_sub(1));
+                anchors = meta.anchors.bounded(first, last.saturating_sub(1))?;
                 boundary
             }
             false => None,

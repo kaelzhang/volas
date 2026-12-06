@@ -27,6 +27,7 @@ pub(crate) struct AnchorPlan {
     pub(crate) kernel_words: u128,
     pub(crate) framed_words: u128,
     pub(crate) peak_bytes: u128,
+    pub(super) uniform_width: Option<usize>,
 }
 
 /// Upper bound on valid kernel words for `cmd`, shared by external state admission
@@ -211,7 +212,7 @@ fn own_plan_from_totals(
     let peak_bytes = peak_words
         .saturating_mul(8)
         .saturating_add((mark_count as u128).saturating_mul(MARK_METADATA_BYTES));
-    AnchorPlan { mark_count, kernel_words, framed_words, peak_bytes }
+    AnchorPlan { mark_count, kernel_words, framed_words, peak_bytes, uniform_width: None }
 }
 
 fn mavp_prefix_grid_plan(cmd: &BoundCommand, first: u128, step: u128, count: usize) -> Option<AnchorPlan> {
@@ -239,7 +240,7 @@ fn mavp_prefix_grid_plan(cmd: &BoundCommand, first: u128, step: u128, count: usi
         .saturating_add(scratch_words)
         .saturating_mul(8)
         .saturating_add(n.saturating_mul(MARK_METADATA_BYTES));
-    Some(AnchorPlan { mark_count: count, kernel_words: 0, framed_words, peak_bytes })
+    Some(AnchorPlan { mark_count: count, kernel_words: 0, framed_words, peak_bytes, uniform_width: None })
 }
 
 impl AnchorPlan {
@@ -258,7 +259,7 @@ impl AnchorPlan {
             Continuation::Own(_) => kernel_words.saturating_add(framed_words),
             Continuation::Chain(_) => framed_words.saturating_mul(3).saturating_add(kernel_words),
         };
-        Self { mark_count: count, kernel_words, framed_words,
+        Self { mark_count: count, kernel_words, framed_words, uniform_width: None,
             peak_bytes: peak_words.saturating_mul(8).saturating_add(n.saturating_mul(MARK_METADATA_BYTES)),
         }
     }
@@ -295,6 +296,7 @@ impl AnchorPlan {
                 mark_count: count,
                 kernel_words: 0,
                 framed_words: 0,
+                uniform_width: None,
                 peak_bytes: count_u.saturating_mul(std::mem::size_of::<usize>() as u128),
             },
             Continuation::Own(cmd) => {
@@ -359,7 +361,7 @@ impl AnchorPlan {
                         .max(acc_bytes.saturating_add(child_framed_bytes).saturating_add(next_bytes));
                     acc_words = next_words;
                 }
-                Self { mark_count: count, kernel_words: 0, framed_words: acc_words, peak_bytes }
+                Self { mark_count: count, kernel_words: 0, framed_words: acc_words, peak_bytes, uniform_width: None }
             }
         }
     }
@@ -374,6 +376,7 @@ impl AnchorPlan {
                 mark_count: marks.len(),
                 kernel_words: 0,
                 framed_words: 0,
+                uniform_width: None,
                 peak_bytes: (marks.len() as u128).saturating_mul(std::mem::size_of::<usize>() as u128),
             },
             Continuation::Own(cmd) => {
@@ -401,7 +404,7 @@ impl AnchorPlan {
                         .max(acc_bytes.saturating_add(child_framed_bytes).saturating_add(next_bytes));
                     acc_words = next_words;
                 }
-                Self { mark_count: marks.len(), kernel_words: 0, framed_words: acc_words, peak_bytes }
+                Self { mark_count: marks.len(), kernel_words: 0, framed_words: acc_words, peak_bytes, uniform_width: None }
             }
         }
     }

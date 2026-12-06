@@ -8,7 +8,8 @@ use crate::types::{ArgValue, Ast, Continuation};
 use volas_compute::missing::{any_missing, is_missing};
 use volas_compute::raw::indicators::{SmoothingCodec, SmoothingState, VolatilityCodec, VolatilityState};
 use volas_core::dataframe::{LiveState, StateBuffer};
-use volas_core::{Column, DataFrame, Result};
+use volas_core::materialization::StateWorkspace;
+use volas_core::{Column, DataFrame, MemoryBudget, Result};
 
 #[derive(Clone, Copy)]
 pub(super) enum Codec {
@@ -96,7 +97,6 @@ const HEADER_WORDS: usize = 6;
 
 trait Recurrence: Copy + Send + Sync + 'static {
     type State: Copy + Send + Sync;
-    type Buffer: AsRef<[f64]> + AsMut<[f64]> + Default + Send + Sync;
 
     const INPUTS: &'static [&'static str];
 
@@ -115,7 +115,6 @@ trait Recurrence: Copy + Send + Sync + 'static {
 
 impl Recurrence for SmoothingCodec {
     type State = SmoothingState;
-    type Buffer = [f64; HEADER_WORDS + SmoothingCodec::BOUND_WORDS + 1];
 
     const INPUTS: &'static [&'static str] = &["close"];
 
@@ -132,7 +131,6 @@ impl Recurrence for SmoothingCodec {
 
 impl Recurrence for VolatilityCodec {
     type State = VolatilityState;
-    type Buffer = [f64; HEADER_WORDS + VolatilityCodec::MAX_BOUND_WORDS + 3];
 
     const INPUTS: &'static [&'static str] = &["high", "low", "close"];
 
@@ -231,25 +229,16 @@ struct ResumeSession<C: Recurrence> {
     header: [f64; HEADER_WORDS],
 }
 
-struct Snapshot<B> {
-    words: B,
-    len: usize,
-}
-
-impl<B: AsRef<[f64]>> AsRef<[f64]> for Snapshot<B> {
-    fn as_ref(&self) -> &[f64] { &self.words.as_ref()[..self.len] }
-}
-
 impl<C: Recurrence> LiveState for ResumeSession<C> {
-    type Snapshot = Snapshot<C::Buffer>;
+    type Item = ();
 
-    fn snapshot(&self) -> Self::Snapshot {
-        let len = self.codec.frame_words();
-        let mut words = C::Buffer::default();
-        let output = words.as_mut();
+    fn snapshot_len(&self) -> usize {
+        self.codec.frame_words()
+    }
+
+    fn write_snapshot(&self, _: &[()], output: &mut [f64]) {
         output[..HEADER_WORDS].copy_from_slice(&self.header);
         self.codec.write(self.live, &mut output[HEADER_WORDS..HEADER_WORDS + self.codec.words()]);
-        Snapshot { words, len }
     }
 }
 
@@ -258,19 +247,13 @@ impl<C: Recurrence> ResumeSession<C> {
         if let Some(session) = state.live::<Self>() {
             return codec.same_binding(session.codec).then_some(*session);
         }
-        Self::restore(cmd, codec, state)
+        Self::restore(cmd, codec, state.words()?)
     }
 
     fn restore(cmd: &super::BoundCommand, codec: C, words: &[f64]) -> Option<Self> {
         let kernel = super::state::live_kernel(cmd, words)?;
         let header = words[..HEADER_WORDS].try_into().ok()?;
         Some(Self { codec, live: codec.restore(kernel)?, header })
-    }
-
-    fn into_buffer(self, frame: Frame<'_>, resident: u128) -> Result<StateBuffer> {
-        let mut slot = None;
-        StateBuffer::stage_live_in(&mut slot, self, |_| Ok((frame.storage(), resident)))?;
-        Ok(slot.expect("staged continuation"))
     }
 
     fn advance(&mut self, data: [&[f64]; 3], values: &mut [f64]) {
@@ -284,37 +267,64 @@ impl<C: Recurrence> ResumeSession<C> {
     }
 }
 
+enum Endpoint {
+    Words(Vec<f64>),
+    Smoothing(ResumeSession<SmoothingCodec>),
+    Volatility(ResumeSession<VolatilityCodec>),
+}
+
+// The existing terminal-word allowance covers the fallback payloads.
+pub(super) const CACHE_ENDPOINT_HEADERS: u128 = 2 * {
+    let smoothing = StateBuffer::live_bytes::<ResumeSession<SmoothingCodec>>();
+    let volatility = StateBuffer::live_bytes::<ResumeSession<VolatilityCodec>>();
+    if smoothing > volatility { smoothing } else { volatility }
+} as u128;
+
+impl Endpoint {
+    fn bytes(&self) -> u128 {
+        match self {
+            Self::Words(words) => StateBuffer::FROZEN_HEADER_BYTES as u128 + words.capacity() as u128 * 8,
+            Self::Smoothing(_) => StateBuffer::live_bytes::<ResumeSession<SmoothingCodec>>() as u128,
+            Self::Volatility(_) => StateBuffer::live_bytes::<ResumeSession<VolatilityCodec>>() as u128,
+        }
+    }
+
+    fn materialize(self, workspace: &mut StateWorkspace) -> Result<StateBuffer> {
+        let mut slot = None;
+        match self {
+            Self::Words(words) => return StateBuffer::from_words_in(words, workspace),
+            Self::Smoothing(session) => { StateBuffer::stage_live(&mut slot, 0, workspace, |_| session)?; }
+            Self::Volatility(session) => { StateBuffer::stage_live(&mut slot, 0, workspace, |_| session)?; }
+        }
+        Ok(slot.expect("staged continuation"))
+    }
+}
+
 pub(super) fn cache_endpoints(
     frame: Frame<'_>, node: &Ast, after: Option<Vec<f64>>, before: Option<Vec<f64>>,
 ) -> Result<[Option<StateBuffer>; 2]> {
-    if let Continuation::Own(cmd) = node.continuation() {
-        let cmd = super::bound(cmd);
-        if let Some(codec) = codec(cmd.name, cmd.sub, cmd.args) {
-            return match codec {
-                Codec::Smoothing(codec) => open_endpoints(codec, frame, &cmd, after, before),
-                Codec::Volatility(codec) => open_endpoints(codec, frame, &cmd, after, before),
-            };
+    let bound = match node.continuation() {
+        Continuation::Own(cmd) => {
+            let cmd = super::bound(cmd);
+            codec(cmd.name, cmd.sub, cmd.args).map(|codec| (cmd, codec))
         }
-    }
-    Ok([after.map(StateBuffer::from), before.map(StateBuffer::from)])
-}
-
-fn open_endpoints<C: Recurrence>(
-    codec: C, frame: Frame<'_>, cmd: &super::BoundCommand,
-    after: Option<Vec<f64>>, before: Option<Vec<f64>>,
-) -> Result<[Option<StateBuffer>; 2]> {
-    let open = |words: Vec<f64>, resident| {
-        let Some(session) = ResumeSession::restore(cmd, codec, &words) else {
-            return Ok(StateBuffer::from(words));
-        };
-        drop(words);
-        session.into_buffer(frame, resident)
+        _ => None,
     };
-    let before_bytes = before.as_ref().map_or(0, |words| words.capacity() as u128 * 8);
-    let after = after.map(|words| open(words, before_bytes)).transpose()?;
-    let after_bytes = after.as_ref().map_or(0, StateBuffer::allocated_bytes);
-    let before = before.map(|words| open(words, after_bytes)).transpose()?;
-    Ok([after, before])
+    let endpoints = [after, before].map(|words| words.map(|words| {
+        let live = match &bound {
+            Some((cmd, Codec::Smoothing(codec))) => ResumeSession::restore(cmd, *codec, &words).map(Endpoint::Smoothing),
+            Some((cmd, Codec::Volatility(codec))) => ResumeSession::restore(cmd, *codec, &words).map(Endpoint::Volatility),
+            None => None,
+        };
+        live.unwrap_or(Endpoint::Words(words))
+    }));
+    let bytes = endpoints.iter().flatten().map(Endpoint::bytes).sum();
+    if bytes == 0 { return Ok([None, None]); }
+    let storage = frame.storage().expect("cache execution is admitted");
+    let mut workspace = StateWorkspace::admit_in(&mut storage.state_credit("cache endpoints", 0, bytes)?)?;
+    let [after, before] = endpoints;
+    let mut materialize = |endpoint: Option<Endpoint>| endpoint.map(|endpoint| endpoint.materialize(&mut workspace)).transpose();
+    Ok([materialize(after)?, materialize(before)?])
 }
 
 /// Whether this continuation can retain its active recurrence in the cache.
@@ -344,29 +354,42 @@ pub fn step_resume_cache(
         values[slot] = continued!(super::row::operand(df, cmd, slot, name, row, &|_, _| None));
     }
     match codec {
-        Codec::Smoothing(codec) => stage_step(codec, &bc, df.into(), node, previous, next, values, undo),
-        Codec::Volatility(codec) => stage_step(codec, &bc, df.into(), node, previous, next, values, undo),
+        Codec::Smoothing(codec) => stage_step(codec, &bc, df.into(), previous, next, values, undo),
+        Codec::Volatility(codec) => stage_step(codec, &bc, df.into(), previous, next, values, undo),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn stage_step<C: Recurrence>(
-    codec: C, cmd: &super::BoundCommand, df: Frame<'_>, node: &Ast, previous: &StateBuffer,
+    codec: C, cmd: &super::BoundCommand, df: Frame<'_>, previous: &StateBuffer,
     next: &mut Option<StateBuffer>, values: [f64; 3], undo: u128,
 ) -> Result<Option<f64>> {
-    let mut session = continued!(ResumeSession::open(cmd, codec, previous));
-    let value = advance_row(codec, &mut session.live, values);
-    StateBuffer::stage_live_in(next, session, |replaced| {
-        let resident = previous.allocated_bytes() + undo;
-        let storage = match df.storage() {
-            Some(storage) => storage,
-            None => super::plan::DirectiveExecPlan::resume_storage_in(
-                df, node, 1, codec.frame_words(), resident + replaced,
-            )?,
-        };
-        Ok((Some(storage), resident))
-    })?;
-    Ok(Some(value))
+    let session = continued!(ResumeSession::open(cmd, codec, previous));
+    let resident = previous.allocated_bytes() + undo;
+    let workspace = df.storage();
+    if workspace.is_none() {
+        let budget = MemoryBudget::host_default();
+        if let Some(staged) = StateBuffer::reuse_fixed::<ResumeSession<C>>(next, resident, &budget)? {
+            *staged = session;
+            return Ok(Some(advance_row(codec, &mut staged.live, values)));
+        }
+    }
+    stage_step_cold(session, next, workspace, resident, values)
+}
+
+#[cold]
+#[inline(never)]
+fn stage_step_cold<C: Recurrence>(
+    session: ResumeSession<C>, next: &mut Option<StateBuffer>,
+    workspace: Option<volas_core::materialization::AdmittedWorkspace>, resident: u128, values: [f64; 3],
+) -> Result<Option<f64>> {
+    let bytes = StateBuffer::stage_bytes::<ResumeSession<C>>(next, 0)?;
+    let mut storage = match workspace {
+        Some(workspace) => StateWorkspace::admit_in(&mut workspace.state_credit("live continuation state", resident, bytes)?)?,
+        None => StateWorkspace::admit("live continuation state", resident, bytes, &mut MemoryBudget::host_default())?,
+    };
+    let staged = StateBuffer::stage_live(next, 0, &mut storage, |_| session)?;
+    Ok(Some(advance_row(session.codec, &mut staged.live, values)))
 }
 
 /// Values and the explicitly requested checkpoints from one cache continuation.
@@ -412,7 +435,7 @@ fn resume_cache_block<C: Recurrence>(
     let resident = resident + previous.allocated_bytes();
     let words = codec.frame_words();
     let storage = super::plan::DirectiveExecPlan::resume_storage_in(df, node, rows.end - start, words, resident)?;
-    let frame = df.with_storage(Some(storage)).with_resident(resident);
+    let frame = df.with_storage(Some(&storage)).with_resident(resident);
     let operands = Operands::rows(frame, cmd.series, start, rows.end);
     let data = continued!(super::propagate_memory(inputs(C::INPUTS, &operands))?);
     let data = data.each_ref().map(|v| v.get(rows.start - start..).unwrap_or_default());
@@ -422,10 +445,15 @@ fn resume_cache_block<C: Recurrence>(
     let values_bytes = values.capacity() as u128 * 8;
     let mut marked = mark.map(|_| frame.alloc(words, "recurrence checkpoint", values_bytes)).transpose()?;
     let resident = values_bytes + marked.as_ref().map_or(0, |words| words.capacity() as u128 * 8);
-    let before = session.into_buffer(frame, resident)?;
-    let resident = resident + before.allocated_bytes();
-    let mut before_last = Some(before);
-    let mut final_state = Some(session.into_buffer(frame, resident)?);
+    let bytes = 2 * StateBuffer::live_bytes::<ResumeSession<C>>() as u128;
+    let storage = frame.storage().expect("block continuation is admitted");
+    let mut workspace = StateWorkspace::admit_in(&mut storage.state_credit("live continuation state", resident, bytes)?)?;
+    // Provision both slots before entering the recurrence. Both are exclusive
+    // to this operation, so updating their headers never redeems another slot.
+    let mut before_last = None;
+    let mut final_state = None;
+    let before_slot = StateBuffer::stage_live(&mut before_last, 0, &mut workspace, |_| session)?;
+    let final_slot = StateBuffer::stage_live(&mut final_state, 0, &mut workspace, |_| session)?;
     let mut position = 0;
     let mut advance = |end: usize| {
         session.advance(data.map(|v| v.get(position..end).unwrap_or_default()), &mut values[position..end]);
@@ -434,14 +462,16 @@ fn resume_cache_block<C: Recurrence>(
     };
     if let (Some(end), Some(snapshot)) = (mark.filter(|&end| end < rows.end), &mut marked)
     {
-        snapshot.extend_from_slice(advance(end - rows.start).snapshot().as_ref());
+        snapshot.resize(words, 0.0);
+        advance(end - rows.start).write_snapshot(&[], snapshot);
     }
     let before = advance(rows.len() - 1);
     let last = advance(rows.len());
-    StateBuffer::stage_live_in(&mut before_last, before, |_| Ok((frame.storage(), resident)))?;
-    StateBuffer::stage_live_in(&mut final_state, last, |_| Ok((frame.storage(), resident)))?;
+    *before_slot = before;
+    *final_slot = last;
     if let Some(snapshot) = marked.as_mut().filter(|_| mark == Some(rows.end)) {
-        snapshot.extend_from_slice(last.snapshot().as_ref());
+        snapshot.resize(words, 0.0);
+        last.write_snapshot(&[], snapshot);
     }
     Ok(Some(CacheResume {
         output: Column::f64(values),
@@ -464,7 +494,7 @@ mod tests {
             codec.snapshot_bound(codec.capture(&prices[..2]).unwrap(), &mut snapshot);
             let bytes = (2 * snapshot.len() + 1) * size_of::<f64>();
             let workspace = super::super::plan::test_workspace(bytes);
-            let ops = Operands::new(Frame::from(&df).with_storage(Some(workspace)), &[]);
+            let ops = Operands::new(Frame::from(&df).with_storage(Some(&workspace)), &[]);
             let mut output = vec![-0.0_f64];
             assert!(matches!(resume(codec, &ops, 2, &snapshot, &mut output, 0), Err(volas_core::VolasError::Memory(_))));
             assert_eq!(output.len(), 1);
@@ -478,13 +508,16 @@ mod tests {
         let node = crate::parse("ema:2").unwrap();
         let Continuation::Own(cmd) = node.continuation() else { panic!("expected a command"); };
         let cmd = super::super::bound(cmd);
-        let state = super::super::initial_state(&df, &node, 2).unwrap().unwrap().into();
+        let state = StateBuffer::try_from(super::super::initial_state(&df, &node, 2).unwrap().unwrap()).unwrap();
         let live = ResumeSession::open(&cmd, SmoothingCodec::ema(2), &state).unwrap();
         let workspace = super::super::plan::test_workspace(2 * StateBuffer::live_bytes::<ResumeSession<SmoothingCodec>>() - 1);
-        let frame = Frame::from(&df).with_storage(Some(workspace));
-        let before = live.into_buffer(frame, 0).unwrap();
-        assert!(matches!(live.into_buffer(frame, before.allocated_bytes()), Err(volas_core::VolasError::Memory(_))));
-        assert_eq!(&*before, &*state);
+        let size = StateBuffer::live_bytes::<ResumeSession<SmoothingCodec>>() as u128;
+        let mut admitted = StateWorkspace::admit_in(&mut workspace.state_credit("test endpoints", 0, 2 * size - 1).unwrap()).unwrap();
+        let mut before = None;
+        StateBuffer::stage_live(&mut before, 0, &mut admitted, |_| live).unwrap();
+        let mut after = None;
+        assert!(matches!(StateBuffer::stage_live(&mut after, 0, &mut admitted, |_| live), Err(volas_core::VolasError::Memory(_))));
+        assert_eq!(before.unwrap().snapshot(0, &mut MemoryBudget::host_default()).unwrap().as_ref(), state.words().unwrap());
     }
 
     #[test]
@@ -510,7 +543,7 @@ mod tests {
         let name = "atr:2";
         let (values, last, before, _) = crate::exec::execute_for_cache(&df, &node).unwrap();
         df.set_computed_column(name, values, std::sync::Arc::new(()), crate::lookback::reach(&node)).unwrap();
-        df.set_computed_states(name, last, before);
+        df.set_computed_states(name, last, before).unwrap();
         let old_value = df.column(name).unwrap().get_f64(3);
         assert_eq!(old_value, 5.5);
         // Replace the still-forming bar. The previous complete ATR was 3,
@@ -526,7 +559,7 @@ mod tests {
             let required = occupied + StateBuffer::live_bytes::<ResumeSession<VolatilityCodec>>() as u128;
             let workspace = super::super::plan::test_workspace(required as usize - 1);
             checked = true;
-            stage_step(codec, &cmd, Frame::from(df).with_storage(Some(workspace)), &node,
+            stage_step(codec, &cmd, Frame::from(df).with_storage(Some(&workspace)),
                 previous, next, [12.0; 3], undo)
         });
         assert!(checked);

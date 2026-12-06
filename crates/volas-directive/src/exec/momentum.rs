@@ -342,12 +342,12 @@ pub(super) fn dispatch(
             // the type the generic MA runs (the identity at period 1 runs as the SMA)
             let fastd_matype = ind::generic_ma_type(fastd_period, arg_usize(args, 3));
             let workspace = ops.frame().storage();
-            let rsi = volas_compute::pass::ValueSink::run(workspace, |sink| {
+            let rsi = volas_compute::pass::ValueSink::run(workspace.clone(), |sink| {
                 Ok(ind::rsi_pass_with(&close, rsi_period, bounded, sink))
             })?;
             let resident = rsi.capacity() as u128 * 8;
             if line == "d" && rsi_period == 14 && fastk_period == 5 && fastd_period == 3 && fastd_matype == 0 {
-                if let Some(workspace) = workspace {
+                if let Some(workspace) = &workspace {
                     workspace.check(rsi.len(), resident + rsi.len() as u128 * 8)?;
                 }
                 if let Some(out) = ind::stochrsi_d_default_from_rsi(&rsi) {
@@ -408,10 +408,12 @@ fn default_stochastic_rsi_d_refuses_output_when_only_rsi_fits() {
     let data = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2.0])], None).unwrap();
     let ast = crate::parse("stochrsi.d").unwrap();
     let frame = crate::operands::Frame::from(&data);
-    let short = frame.with_storage(Some(test_workspace(size_of::<f64>())));
+    let workspace = test_workspace(size_of::<f64>());
+    let short = frame.with_storage(Some(&workspace));
     assert!(matches!(evaluate_node(short, ast.node()), Err(VolasError::Memory(message))
         if message == "cannot reserve 1 test directive workspace"));
-    let exact = frame.with_storage(Some(test_workspace(2 * size_of::<f64>())));
+    let workspace = test_workspace(2 * size_of::<f64>());
+    let exact = frame.with_storage(Some(&workspace));
     let values = evaluate_node(exact, ast.node()).unwrap();
     assert_eq!(values.len(), 1);
     assert!(values.as_f64().unwrap()[0].is_nan());

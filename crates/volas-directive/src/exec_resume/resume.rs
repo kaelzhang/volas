@@ -77,7 +77,7 @@ fn restart_deferred(df: Frame<'_>, node: &Ast, state: &[f64], rows: std::ops::Ra
     let storage = df.storage().is_none().then(|| {
         super::plan::DirectiveExecPlan::resume_storage(df, node, end, state.len())
     }).transpose()?;
-    let df = df.with_storage(df.storage().or(storage));
+    let df = df.with_fallback_storage(storage.as_ref());
     if let Some(result) = super::prefix::admit(df, node, state, rows.start..end)? {
         return Ok(Some(result));
     }
@@ -115,7 +115,7 @@ pub(crate) fn resume_into(
     let storage = df.storage().is_none().then(|| {
         super::plan::DirectiveExecPlan::resume_storage_for(df, node, end - start, prev_state, 0)
     }).transpose()?;
-    let df = df.with_storage(df.storage().or(storage));
+    let df = df.with_fallback_storage(storage.as_ref());
     let recursive = recursive(cmd);
     let raw_tail = recursive || from_row >= node.resume_rows();
     let at = out.len();
@@ -672,7 +672,7 @@ mod tests {
         let df = DataFrame::new(vec!["open".into()], vec![Column::i64_from_options(cells)], None).unwrap();
         let state = super::super::initial_state(&df, &node, 4).unwrap().unwrap();
         let storage = super::super::plan::test_workspace(100 * size_of::<f64>());
-        let frame = Frame::from(&df).with_storage(Some(storage));
+        let frame = Frame::from(&df).with_storage(Some(&storage));
         let mut out = vec![-0.0_f64];
         let result = resume_into(frame, &node, &state, 4..36, 0, super::super::prefix::Use::Preserve, &mut out);
         assert!(matches!(result, Err(volas_core::VolasError::Memory(_))), "{result:?}");
@@ -704,7 +704,7 @@ mod tests {
         let cmd = bound(cmd);
         let df = frame(vec![1.0, 2.0, 3.0]);
         let storage = super::super::plan::test_workspace(9 * size_of::<f64>());
-        let ops = Operands::new(Frame::from(&df).with_storage(Some(storage)), cmd.series);
+        let ops = Operands::new(Frame::from(&df).with_storage(Some(&storage)), cmd.series);
         let pass = volas_compute::pass::KernelPass::run(|states| {
             volas_compute::raw::kernels::sma_pass(&[1.0, 2.0], 2, 0, states)
         }).unwrap();
@@ -724,7 +724,7 @@ mod tests {
         let state = ind::stochrsi_final_state(&close[..7], 2, 5, false, 3, 0, 0).unwrap();
         let df = frame(close.to_vec());
         let storage = super::super::plan::test_workspace(5 * size_of::<f64>());
-        let ops = Operands::new(Frame::from(&df).with_storage(Some(storage)), cmd.series);
+        let ops = Operands::new(Frame::from(&df).with_storage(Some(&storage)), cmd.series);
         let mut out = vec![-0.0_f64];
         let result = resume_rows(&ops, &cmd, &state, 7, &mut out, 0, super::super::prefix::Use::Preserve, 0);
         assert!(matches!(result, Err(volas_core::VolasError::Memory(_))), "{result:?}");

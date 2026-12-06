@@ -464,7 +464,7 @@ fn a_child_plan_with_failed_metadata_cannot_redeem_the_workspace() {
     let mut parent = MaterializationPlan::new("parent", 1);
     let slot = parent.push_workspace(0, 8);
     let mut admitted = parent.admit(&mut MemoryBudget::with_cap(Some(8))).unwrap();
-    let workspace = admitted.workspace(slot);
+    let workspace = admitted.workspace(slot).unwrap();
     admitted.finish();
 
     let mut child = MaterializationPlan::new("child plan", 1);
