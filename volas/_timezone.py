@@ -87,6 +87,7 @@ def _zone_data(key: str, data: bytes) -> bytes:
 
 
 def _pin(key: str) -> zoneinfo.ZoneInfo:
-    zone = zoneinfo.ZoneInfo(key)
-    _zones[key] = zone
+    zone = _zones.get(key)
+    if zone is None:
+        zone = _zones.setdefault(key, zoneinfo.ZoneInfo(key))
     return zone

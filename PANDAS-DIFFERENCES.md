@@ -589,6 +589,8 @@ a per-frame timezone that governs display and matching while storage stays UTC.
 Partial-date label slices and standalone year or month keys on a DatetimeIndex
 require both period endpoints to fit in `datetime64[ns]`. An out-of-range
 endpoint raises `OverflowError` in volas. See [indexing and selection](docs/pandas-compatibility.md#indexing--selection).
+An hourly slice bound in a DST gap or fold raises `TypeError` with the wall-clock
+reason, as a minute-precision bound in the same interval does.
 
 The timezone lives on the **DatetimeIndex only** — a datetime **column** holds UTC
 instants and stores no zone (pandas attaches one to every datetime column). Every
@@ -612,6 +614,10 @@ restore the zone as for a column: `mask.tz_localize('UTC').tz_convert(zone)`. La
 given as `index=` keep the one zone their aware timestamps carry, including a
 pandas Series whose datetime dtype carries a zone. Aware and naive timestamps,
 or two zones, in one index raise.
+
+A naive `Timestamp`, Python datetime or string used as a label on an aware
+index is interpreted in that index's zone. A gap or fold is a missing label
+with its reason in the `KeyError`.
 
 Named-zone `Timestamp` rounding follows pandas's default policy: a rounded
 wall time in a gap or repeated interval raises `ValueError`. Volas omits
@@ -650,6 +656,9 @@ even) — pandas' result for `s` / `ms` / `us`, while pandas truncates a fractio
 (pandas reads the wall clock in the host's local zone), and `%z` / `isoformat()` keep
 a second-precision offset (`+05:21:10`); a `tzinfo` offset with a sub-second part
 raises rather than being truncated.
+
+`to_datetime` accepts `int32` and `float32` epochs. A datetime `astype` cast
+of one of these columns raises `TypeError`.
 
 ### `append` aligns by name; the live fold demands ordered, present timestamps
 

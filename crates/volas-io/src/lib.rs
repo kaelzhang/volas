@@ -107,6 +107,9 @@ impl CsvTable {
 
 /// A declared date column from its raw tokens (see [`CsvTable::into_frame`]).
 fn date_column(cells: &StrBuffer, parse: &DateParse, na: &HashSet<String>) -> Result<Column> {
+    if let DateParse::Epoch(unit) = parse {
+        datetime::validate_epoch_unit(unit)?;
+    }
     cells
         .iter()
         .map(|cell| {

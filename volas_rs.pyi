@@ -731,14 +731,19 @@ def read_csv(
     tz: _Zone | None = ...,
     date_unit: str | None = ...,
 ) -> DataFrame:
-    """Read a CSV, reserving original column names when suffixing duplicate headers."""
+    """Read a CSV, reserving original column names when suffixing duplicate headers.
+
+    Validate an epoch index's date_unit even when the column has no timestamps.
+    """
     ...
 
 def to_datetime(
     obj: Any,
     unit: str = ...,
     format: str | None = ...,
-) -> Series: ...
+) -> Series:
+    """Convert numeric epochs or datetime text to nanosecond timestamps."""
+    ...
 # Commands and sub-commands use ASCII case folding. Leading-dot zeros canonicalize as .0 -> 0 and -.0 -> -0.0.
 def directive_stringify(directive: str) -> str: ...
 def directive_lookback(directive: str) -> int: ...

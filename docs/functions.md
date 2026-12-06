@@ -47,7 +47,8 @@ dtypes — a fast, pandas-subset CSV reader.
 - **date_unit?** `str | None = None` read `index_col` as an epoch number in this unit,
   exactly from its text (absolute UTC, a fractional epoch kept to the nearest
   nanosecond; `tz` then only sets the display zone). One of `'s'` (seconds), `'ms'`
-  (milliseconds), `'us'` (microseconds) and `'ns'` (nanoseconds).
+  (milliseconds), `'us'` (microseconds) and `'ns'` (nanoseconds). An invalid
+  unit raises `ValueError` even if the index column has no timestamps.
 
 A file the operating system refuses raises the matching `OSError` subclass, as
 `open` does — `FileNotFoundError` for a missing file, `PermissionError`,
@@ -72,18 +73,25 @@ A top-level function that converts epoch numbers or datetime strings to a
 datetime `Series`, mirroring `pandas.to_datetime`. `obj` may be a `Series`, a 1-D
 NumPy array, a list, or a datetime-valued pandas Series or DatetimeIndex. A **missing**
 input (a float `NaN` or a `volas.NA` in an int column) becomes `NaT`, like `pd.to_datetime`.
+Use `to_datetime` for `int32` and `float32` epochs. A datetime `astype`
+cast from either of these dtypes raises `TypeError`.
 
-- **obj** the values to convert — numeric epochs, datetime strings, or an
+- **obj** the values to convert — integer or floating-point epochs (32- or
+  64-bit), datetime strings, or an
   already-datetime `Series` (returned unchanged).
 - **unit?** `str = 'ns'` the epoch unit for **numeric** input (sub-unit fractions are
   preserved, like `pd.to_datetime`). One of `'s'` (seconds), `'ms'` (milliseconds),
-  `'us'` (microseconds) and `'ns'` (nanoseconds, the default).
+  `'us'` (microseconds) and `'ns'` (nanoseconds, the default). An invalid unit
+  raises `ValueError` even for empty or all-missing numeric input.
 - **format?** `str | None = None` an explicit datetime format for **string** input
   (pandas `format=`, e.g. `'%Y-%m-%d %H:%M:%S'`) — faster and unambiguous; ignored for
   numeric input. Any `strftime`/`strptime` directive string; `None` auto-infers. Every
-  parsed field is honored: an offset (`%z` / `%:z`) makes the value an absolute instant,
-  exactly like an offset-aware string without `format`; time fields the format omits
-  are zero. `%f` reads a fraction of a second of one to nine digits (`.5` is half a
+  parsed field is honored. An offset (`%z` / `%:z`) makes the value an absolute
+  instant and accepts `Z` for UTC. It can directly precede another field, as in
+  `%z%Y-%m-%d`. Omitted calendar fields default to those of `1900-01-01`,
+  omitted time fields default to zero, and `%I` without `%p` uses AM.
+  Two-digit years follow the `strptime` split at 69. `%s` reads signed epoch
+  seconds. `%f` reads a fraction of a second of one to nine digits (`.5` is half a
   second, as in Python and pandas) — the text `strftime('%f')` writes parses back to
   the same instant. `%Z` (a zone *name*) raises `ValueError` — use a numeric offset.
 

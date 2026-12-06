@@ -45,6 +45,8 @@ fn native_explicit_parse_resolves_dates_and_checks_redundant_fields() {
         ("19 99-12-31", "%C %y-%m-%d", "1999-12-31"),
         ("70-01-01", "%y-%m-%d", "1970-01-01"),
         ("2024-01-07 15 03 PM", "%F %H %I %p", "2024-01-07 15:00"),
+        ("2024-01-07 03", "%F %I", "2024-01-07 03:00"),
+        ("2024", "%Y", "2024-01-01"),
         (
             "2024-01-07 00 123456789",
             "%F %S %f",
@@ -80,12 +82,12 @@ fn native_explicit_parse_resolves_dates_and_checks_redundant_fields() {
     for (text, fmt) in [
         ("2023 366", "%Y %j"),
         ("2021-W53-1", "%G-W%V-%u"),
+        ("2024 01 1", "%Y %V %u"),
         ("2024-01-07 2", "%F %q"),
         ("2024-01-07 8", "%F %u"),
         ("2024-01-07 7", "%F %w"),
         ("2024-01-07 8", "%F %d"),
         ("2024-01-07 AM", "%F %p"),
-        ("2024-01-07 03", "%F %I"),
         ("2024-01-07 15 03 AM", "%F %H %I %p"),
         ("2024-01-07 24", "%F %H"),
         ("2024-01-07 61", "%F %S"),
@@ -104,7 +106,6 @@ fn native_explicit_parse_resolves_dates_and_checks_redundant_fields() {
         ("2024-01-07 noon", "%F %p"),
         ("2024-01-07 trailing", "%F"),
         ("2024-01-07", "%Q"),
-        ("2024", "%Y"),
         ("2024-02-30", "%F"),
         ("9223372036854775807+0100", "%s%z"),
     ] {
@@ -215,7 +216,8 @@ fn native_text_helpers_keep_fraction_groups_nat_and_zone_parts() {
     let end = Civil::from_epoch_seconds(i64::MAX, 0);
     let text = format!("+{}-{:02}-{:02} {:02}:{:02}:{:02}", end.year(), end.month(), end.day(), end.hour(), end.minute(), end.second() + 1);
     assert!(parse_ns_format(&text, "%F %T").is_err());
-    for (text, fmt) in [("-1", "%s"), ("2024-01-07 123456", "%F %6f"), ("2024-01-07 13:45:00.001", "%F %T%.6f")] {
+    assert_eq!(parse_ns_format("-1", "%s").unwrap(), -1_000_000_000);
+    for (text, fmt) in [("2024-01-07 123456", "%F %6f"), ("2024-01-07 13:45:00.001", "%F %T%.6f")] {
         assert!(parse_ns_format(text, fmt).is_err());
     }
 }

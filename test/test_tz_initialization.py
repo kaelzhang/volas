@@ -32,3 +32,23 @@ def test_failed_first_load_can_retry(tmp_path, invalid):
     (tmp_path / "valid.tzif").write_bytes(local_tzif("Etc/GMT-3"))
     run_isolated_case("_case_failed_first_load_can_retry", str(tmp_path),
                       tzpath=[tmp_path], module=__name__)
+
+
+def _case_exports_keep_the_first_zone_after_cache_clear(directory):
+    directory = Path(directory)
+    key = "Local/Pinned"
+    stamp = volas.Timestamp("2024-01-01 12:00", tz=key)
+    frame = volas.DataFrame({"close": [1]}, index=[stamp])
+    pinned = stamp.tzinfo
+    (directory / key).unlink()
+    zoneinfo.ZoneInfo.clear_cache(only_keys=[key])
+    assert stamp.tzinfo is pinned
+    assert stamp.to_pydatetime().utcoffset() == dt.timedelta(hours=3)
+    assert frame.to_pandas().index.tz is pinned
+    assert frame["close"].to_pandas().index.tz is pinned
+
+
+def test_exports_keep_the_first_zone_after_cache_clear(tmp_path):
+    write_zone(tmp_path, "Local/Pinned", local_tzif("Etc/GMT-3"))
+    run_isolated_case("_case_exports_keep_the_first_zone_after_cache_clear", str(tmp_path),
+                      tzpath=[tmp_path], module=__name__)

@@ -135,17 +135,8 @@ impl PyDt {
 
     /// Round a datetime column on the UTC grid. NaT stays NaT.
     fn rounded(&self, unit_ns: i64, mode: Rounding) -> PyResult<PySeries> {
-        let ns = self.ns();
-        let n = ns.len();
-        let mut out = volas_core::reserve_rows(n, "rounded datetime values").map_err(pyerr)?;
-        for &x in ns {
-            let rounded = if x == datetime::NAT {
-                x
-            } else {
-                datetime::round_wall(x, &Tz::DATETIME_COLUMN, unit_ns, mode).map_err(pyerr)?
-            };
-            out.push(rounded);
-        }
+        let out = datetime::round_wall_values(self.ns(), &Tz::DATETIME_COLUMN, unit_ns, mode)
+            .map_err(pyerr)?;
         self.wrap(Column::datetime(out))
     }
 }

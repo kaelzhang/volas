@@ -27,6 +27,12 @@ impl LosslessCast<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum EpochConversion {
+    Cast,
+    Ingest,
+}
+
 impl Column {
     /// Parse this column into a [`Column`] of datetime values (epoch ns). `Str` cells are
     /// parsed via [`datetime::parse_ns`]; an already-`Datetime` column is shared
@@ -63,14 +69,14 @@ impl Column {
         }
     }
 
-    /// Interpret a numeric (epoch) column as a UTC `Datetime` column, scaling by
+    /// Cast an int64 or float64 epoch column to a UTC `Datetime` column, scaling by
     /// `unit` (`"s"` / `"ms"` / `"us"` / `"ns"`). Float epochs are **truncated** to
     /// the whole `unit` (matching a NumPy / pandas `astype('datetime64[unit]')`
     /// cast). The robust ingestion path for exchange APIs that return numeric
     /// timestamps.
     pub fn epoch_to_datetime(&self, unit: &str) -> Result<Column> {
         // a float epoch past the int64 range is unconvertible, never saturated
-        self.epoch_to_datetime_with(unit, |x| match i64::try_from_f64(x.trunc()) {
+        self.epoch_to_datetime_with(unit, EpochConversion::Cast, |x| match i64::try_from_f64(x.trunc()) {
             Some(whole) => datetime::epoch_to_ns(whole, unit),
             None => datetime::epoch_to_ns_f64(x.trunc(), unit),
         })
@@ -78,9 +84,10 @@ impl Column {
 
     /// Like [`epoch_to_datetime`](Self::epoch_to_datetime) but **rounds** float
     /// epochs to the nearest nanosecond, preserving sub-`unit` fractions (matching
-    /// `pandas.to_datetime(..., unit=...)`). Identical for integer columns.
+    /// `pandas.to_datetime(..., unit=...)`). Ingestion accepts 32- and 64-bit
+    /// integers and floats.
     pub fn epoch_to_datetime_rounded(&self, unit: &str) -> Result<Column> {
-        self.epoch_to_datetime_with(unit, |x| datetime::epoch_to_ns_f64(x, unit))
+        self.epoch_to_datetime_with(unit, EpochConversion::Ingest, |x| datetime::epoch_to_ns_f64(x, unit))
     }
 
     /// Shared epoch → `Datetime` conversion; `f64_to_ns` chooses how float epochs
@@ -88,14 +95,16 @@ impl Column {
     fn epoch_to_datetime_with(
         &self,
         unit: &str,
+        conversion: EpochConversion,
         f64_to_ns: impl Fn(f64) -> Result<i64>,
     ) -> Result<Column> {
-        match self {
-            // A missing input maps to `NaT`, not 1970 / an error: read the i64
+        datetime::validate_epoch_unit(unit)?;
+        match (self, conversion) {
+            // A missing input maps to `NaT`, not 1970 / an error: read the integer
             // validity bit, and treat a float `NaN` as missing. Every present value
             // passes the instant gate (an unknown unit or an out-of-range instant
             // raises — never saturates or lands on `NaT`).
-            Column { data: ColumnData::I64(v, val) } => v
+            (Column { data: ColumnData::I64(v, val) }, _) => v
                 .iter()
                 .enumerate()
                 .map(|(i, &x)| {
@@ -103,15 +112,34 @@ impl Column {
                 })
                 .collect::<Result<Vec<_>>>()
                 .map(Column::datetime),
-            Column { data: ColumnData::F64(v) } => v
+            (Column { data: ColumnData::I32(v, val) }, EpochConversion::Ingest) => v
+                .iter()
+                .enumerate()
+                .map(|(i, &x)| {
+                    if val.is_valid(i) { datetime::epoch_to_ns(i64::from(x), unit) } else { Ok(datetime::NAT) }
+                })
+                .collect::<Result<Vec<_>>>()
+                .map(Column::datetime),
+            (Column { data: ColumnData::F64(v) }, _) => v
                 .iter()
                 .map(|&x| if x.is_nan() { Ok(datetime::NAT) } else { f64_to_ns(x) })
                 .collect::<Result<Vec<_>>>()
                 .map(Column::datetime),
-            other => Err(VolasError::DType(format!(
-                "cannot read a {} column as an epoch timestamp (need int64 / float64)",
-                other.dtype()
-            ))),
+            (Column { data: ColumnData::F32(v) }, EpochConversion::Ingest) => v
+                .iter()
+                .map(|&x| if x.is_nan() { Ok(datetime::NAT) } else { f64_to_ns(f64::from(x)) })
+                .collect::<Result<Vec<_>>>()
+                .map(Column::datetime),
+            (other, conversion) => {
+                let expected = match conversion {
+                    EpochConversion::Cast => "int64 / float64",
+                    EpochConversion::Ingest => "int32 / int64 / float32 / float64",
+                };
+                Err(VolasError::DType(format!(
+                    "cannot read a {} column as an epoch timestamp (need {expected})",
+                    other.dtype()
+                )))
+            }
         }
     }
 

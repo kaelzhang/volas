@@ -46,8 +46,8 @@ struct UtcSpan { start: i64, kind: usize }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Local {
     Unique(i32),
-    /// The larger offset names the earliest instant in a fold.
-    Fold(i32),
+    /// Offset at the earliest and latest instants of a repeated wall clock.
+    Fold { first: i32, last: i32 },
     /// The first real instant after a local gap, in UTC seconds.
     Gap(i64),
 }
@@ -223,8 +223,15 @@ fn local_index(utc: &[UtcSpan], types: &[TimeType], end: i64) -> Vec<LocalSpan> 
                 .filter(|e| e.1).map(|e| utc[e.2].start).min().expect("a bounded gap has an end");
             Local::Gap(end)
         } else {
-            let offset = active.iter().map(|&i| types[utc[i].kind].offset).max().expect("nonempty interval");
-            if active.len() == 1 { Local::Unique(offset) } else { Local::Fold(offset) }
+            // The ordered span indices are ordered instants. For a wall clock
+            // they cover, the first span has the largest participating offset.
+            let offset = |i: &usize| types[utc[*i].kind].offset;
+            let first = offset(active.first().expect("nonempty interval"));
+            if active.len() == 1 {
+                Local::Unique(first)
+            } else {
+                Local::Fold { first, last: offset(active.last().expect("nonempty interval")) }
+            }
         };
         if local.last().is_none_or(|s| s.kind != kind) { local.push(LocalSpan { start, kind }); }
     }

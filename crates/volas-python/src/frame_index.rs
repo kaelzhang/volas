@@ -708,19 +708,20 @@ fn label_bounds<'py>(
                 }
             }
             Some(tz) if text => {
-                let ns = match tz.period_of_text(&obj.extract::<String>()?, 6).map_err(pyerr)? {
-                    Some((start, end, _)) => if stop { end - 1 } else { start },
-                    // A string naming no instant cannot bound a datetime slice.
-                    None => match crate::convert::parse_ts_in_tz(&obj, tz) {
-                        Ok(ns) => ns,
-                        Err(e) if e.is_instance_of::<PyValueError>(obj.py()) => {
-                            return Err(crate::array_like::DeferredError::InvalidDatetimeSliceBound {
-                                obj,
-                                cause: e,
-                            });
-                        }
-                        Err(e) => return Err(e.into()),
-                    },
+                let parsed = tz.period_of_text(&obj.extract::<String>()?, 6).map_err(pyerr)
+                    .and_then(|period| match period {
+                        Some((start, end, _)) => Ok(if stop { end - 1 } else { start }),
+                        None => crate::convert::parse_ts_in_tz(&obj, tz),
+                    });
+                let ns = match parsed {
+                    Ok(ns) => ns,
+                    Err(e) if e.is_instance_of::<PyValueError>(obj.py()) => {
+                        return Err(crate::array_like::DeferredError::InvalidDatetimeSliceBound {
+                            obj,
+                            cause: e,
+                        });
+                    }
+                    Err(e) => return Err(e.into()),
                 };
                 Label::I64(ns)
             }

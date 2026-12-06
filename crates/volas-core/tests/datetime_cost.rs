@@ -5,6 +5,40 @@ use allocation::measure;
 use volas_core::{datetime, Tz};
 
 #[test]
+fn an_exact_float_epoch_does_not_allocate() {
+    let (ns, calls, bytes) = measure(|| datetime::epoch_to_ns_f64(1.25, "s").unwrap());
+    assert_eq!(ns, 1_250_000_000);
+    assert_eq!(calls, 0, "{bytes} bytes allocated");
+}
+
+#[test]
+fn decimal_epoch_parsing_allocates_only_the_combined_digits() {
+    let (ns, calls, bytes) = measure(|| datetime::epoch_text_to_ns("1.25", "s").unwrap());
+    assert_eq!(ns, 1_250_000_000);
+    assert_eq!(calls, 1, "{bytes} bytes allocated");
+}
+
+#[test]
+fn equivalent_offset_prefixes_do_not_repeat_the_same_parse() {
+    let groups = 8;
+    // +00 / 1 and +0 / 01 produce identical offset and minute fields.
+    let parser_format = format!("{}X", "%#z%M".repeat(groups));
+    let input = format!("{}Y", "+001".repeat(groups));
+    let parser = datetime::Strptime::new(&parser_format);
+    let (result, calls, _) = measure(|| parser.parse(&input));
+    assert!(matches!(result, Err(volas_core::VolasError::Value(_))));
+    assert!(calls <= groups * 10 + 8, "{calls} allocations for {groups} equivalent groups");
+}
+
+#[test]
+fn a_minutes_offset_before_a_separator_is_parsed_once() {
+    let parser = datetime::Strptime::new("%z %F");
+    let (ns, calls, _) = measure(|| parser.parse("+0100 1970-01-01").unwrap());
+    assert_eq!(ns, -3_600_000_000_000);
+    assert_eq!(calls, 1);
+}
+
+#[test]
 fn numeric_formatting_has_no_field_allocations() {
     let (out, calls, bytes) = measure(|| datetime::strftime(0, &Tz::Utc, "%F %T").unwrap());
     assert_eq!(out, "1970-01-01 00:00:00");

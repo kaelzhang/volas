@@ -97,3 +97,22 @@ fn civil_parts_never_wrap_at_the_edges() {
     let minus8 = Tz::parse("-08:00").unwrap();
     assert_eq!(minus8.civil_parts(MIN).0, 1677);
 }
+#[test]
+fn wall_rounding_rejects_a_zero_step() {
+    assert!(matches!(round_wall(1, &Tz::Naive, 0, Rounding::Floor), Err(VolasError::Value(_))));
+}
+
+#[test]
+fn wall_rounding_rejects_negative_steps() {
+    for (ns, step, mode) in [(1, -10, Rounding::Ceil), (0, i64::MIN, Rounding::HalfEven)] {
+        assert!(matches!(round_wall(ns, &Tz::Naive, step, mode), Err(VolasError::Value(_))));
+    }
+}
+
+#[test]
+fn wall_rounding_validates_the_grid_even_without_present_values() {
+    for values in [&[][..], &[NAT][..]] {
+        assert!(matches!(round_wall_values(values, &Tz::Utc, 0, Rounding::Floor), Err(VolasError::Value(_))));
+    }
+    assert_eq!(round_wall_values(&[NAT, 11], &Tz::Utc, 10, Rounding::Floor).unwrap(), [NAT, 10]);
+}
