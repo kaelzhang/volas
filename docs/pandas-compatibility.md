@@ -241,8 +241,13 @@ anything but an `int` raises `TypeError`.
 
 `DataFrame.equals` and `Series.equals` compare index labels, ignoring index names
 and display zones; a naive / aware datetime pair raises. Different labels return
-`False`. Series equality also requires the same dtype and values; Series names
-are ignored.
+`False`. An object of a different type also compares unequal. Series equality
+requires the same dtype and values and ignores Series names.
+
+`clip` bounds, `quantile` probabilities and `ewm` decay parameters require
+real scalars. A boolean Series or an all-boolean DataFrame can also take
+boolean `clip` bounds. Masked NumPy scalars and arrays with one or more
+dimensions raise `TypeError`.
 
 Column names in `loc`, `at` and export selections resolve equivalent directive
 spellings to the stored physical label; these reads never materialize a missing

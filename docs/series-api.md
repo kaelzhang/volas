@@ -75,12 +75,13 @@ t.dt.floor('15min')        # datetime Series aligned to the 15-minute bar
 `Series.from_arrow(data, name=None, *, copy=False, max_bytes=None) -> Series`
 
 A **volas-specific static method** that builds a `Series` from any object exposing the
-Arrow **C-Data** array protocol (`__arrow_c_array__`) — a `pyarrow.Array`, a polars
-`Series`, etc. Imports borrow matching buffers by default (`copy=False`), with a fresh
-`RangeIndex`. A malformed array raises `ValueError`, exactly as in
-[`DataFrame.from_arrow`](dataframe-api.md#dataframefrom_arrow).
+Arrow **C-Data** array protocol (`__arrow_c_array__`) or from a
+`pyarrow.ChunkedArray`. Imports borrow matching buffers by default (`copy=False`),
+with a fresh `RangeIndex`. Multiple chunks materialize into one column within
+the import budget. Unsupported input types raise `TypeError`. Malformed Arrow
+data raises `ValueError`, as in [`DataFrame.from_arrow`](dataframe-api.md#dataframefrom_arrow).
 
-- **data** the Arrow source — any object implementing `__arrow_c_array__`.
+- **data** an object implementing `__arrow_c_array__`, or a `pyarrow.ChunkedArray`.
 - **name?** `str | None = None` the name for the resulting `Series`.
 - **copy** keyword-only `bool = False`. `True` takes an owned snapshot. Arrow data is immutable: the producer and every alias must never write borrowed memory while imported objects or views survive. Conversion layouts still copy.
 - **max_bytes** keyword-only `SupportsIndex | None = None`. The most bytes the import may materialize, read and bounded as in [`DataFrame.from_arrow`](dataframe-api.md#dataframefrom_arrow).

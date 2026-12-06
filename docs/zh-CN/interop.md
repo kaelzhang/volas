@@ -6,7 +6,7 @@
 
 ### DataFrame.from_pandas(pdf) -> DataFrame
 
-**volas 独有的静态方法**——从 `pandas.DataFrame`（`pdf`）构造 volas `DataFrame`，是 `df.to_pandas()` 的逆操作。pandas 仅在此处惰性 import（所以 `import volas` 保持 pandas-free）。nullable 列保留其 dtype + `volas.NA`，合法的 `DatetimeIndex`（含带时区）可往返；导入时检查 datetime 标签严格递增且不含 NaT，整数和字符串标签唯一，无效标签立即抛出 `ValueError`。索引始终作为索引、保留自己的名字（无名索引保持无名），与列相互独立——与索引同名的列照样作为列保留。参见[与 pandas 互操作](#与-pandas-互操作)。
+**volas 独有的静态方法**——从 `pandas.DataFrame`（`pdf`）构造 volas `DataFrame`，是 `df.to_pandas()` 的逆操作。pandas 仅在此处惰性 import（所以 `import volas` 保持 pandas-free）。可空列保留缺失值，无符号整数在可表示时拓宽为 int64。pandas 的 `object` 列先把标量 NaN 视为缺失，再从有效值推断类型。空字符串及空 `object` 索引导入为字符串索引。Arrow 时间戳和日期列导入为 UTC 瞬时，带时区的时间索引保留其显示时区；导入时检查 datetime 标签严格递增且不含 NaT，整数和字符串标签唯一，无效标签立即抛出 `ValueError`。索引始终作为索引、保留自己的名字（无名索引保持无名），与列相互独立——与索引同名的列照样作为列保留。参见[与 pandas 互操作](#与-pandas-互操作)。
 
 <!-- doc-example: setup
 pandas_df = df.to_pandas()
@@ -30,7 +30,7 @@ df = DataFrame.from_arrow(pa_table)        # pyarrow.Table     -> DataFrame
 df = DataFrame.from_arrow(polars_df)       # polars.DataFrame  -> DataFrame
 ```
 
-> `DataFrame(data=...)` **构造函数**不接受 Arrow（它只接受 `dict` 或另一个 `DataFrame`）；从 Arrow 对象构造请用 `from_arrow`。
+> 整张 Arrow 表通过 `DataFrame.from_arrow` 导入。构造字典中的 Arrow 数组会复制为列。
 
 ### df.to_numpy(dtype=None, na_value=...) -> np.ndarray
 
@@ -175,9 +175,9 @@ t.dt.floor('15min')        # 对齐到 15 分钟 bar
 
 `Series.from_arrow(data, name=None, *, copy=False, max_bytes=None) -> Series`
 
-**volas 独有的静态方法**——从任何实现 Arrow **C-Data** 数组协议（`__arrow_c_array__`）的对象构造 `Series`：`pyarrow.Array`、polars `Series` 等。默认 `copy=False` 借用匹配的数值与密集 ns-datetime 缓冲区，结果带一个全新的 `RangeIndex`；`copy=True` 创建 owned 快照。Arrow 数据不可变；在任何导入对象或视图存活期间，生产方及所有别名都不得再写借用内存。需转换的布局仍会复制。格式错误的数组抛出 `ValueError`，与 [`DataFrame.from_arrow`](#dataframefrom_arrow) 相同。
+**volas 独有的静态方法**——从任何实现 Arrow **C-Data** 数组协议（`__arrow_c_array__`）的对象构造 `Series`，例如 `pyarrow.Array`、polars `Series`，也接受 `pyarrow.ChunkedArray`。多个 chunk 在导入预算内物化为一列。默认 `copy=False` 借用匹配的数值与密集 ns-datetime 缓冲区，结果带一个全新的 `RangeIndex`；`copy=True` 创建 owned 快照。Arrow 数据不可变；在任何导入对象或视图存活期间，生产方及所有别名都不得再写借用内存。需转换的布局仍会复制。格式错误的数组抛出 `ValueError`，与 [`DataFrame.from_arrow`](#dataframefrom_arrow) 相同。
 
-- **data** Arrow 来源——任何实现 `__arrow_c_array__` 的对象。
+- **data** 实现 `__arrow_c_array__` 的对象或 `pyarrow.ChunkedArray`。输入类型不满足要求时抛出 `TypeError`。
 - **name?** `str | None = None` 结果 `Series` 的名字。
 - **max_bytes** 仅限关键字的 `SupportsIndex | None = None`：导入最多可物化的字节数，读取与取值范围与 [`DataFrame.from_arrow`](#dataframefrom_arrow) 相同。
 

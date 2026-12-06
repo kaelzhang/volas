@@ -210,10 +210,10 @@ impl PyDataFrame {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ewm(
         &self,
-        com: Option<f64>,
-        span: Option<f64>,
-        halflife: Option<f64>,
-        alpha: Option<f64>,
+        #[pyo3(from_py_with = crate::convert::extract_optional_real)] com: Option<f64>,
+        #[pyo3(from_py_with = crate::convert::extract_optional_real)] span: Option<f64>,
+        #[pyo3(from_py_with = crate::convert::extract_optional_real)] halflife: Option<f64>,
+        #[pyo3(from_py_with = crate::convert::extract_optional_real)] alpha: Option<f64>,
         #[pyo3(from_py_with = crate::convert::extract_integer)] min_periods: i64,
         adjust: bool,
         ignore_na: bool,
@@ -351,7 +351,7 @@ impl PyDataFrame {
 
     /// Round each numeric column to `decimals` places (any int): floats to the correctly
     /// rounded decimal (Python's `round`), ints integer-exact; other columns unchanged.
-    #[pyo3(signature = (decimals = DecimalPlaces(0)))]
+    #[pyo3(signature = (decimals = DecimalPlaces(0)), text_signature = "($self, /, decimals=0)")]
     pub(crate) fn round(&self, decimals: DecimalPlaces) -> PyResult<PyDataFrame> {
         let decimals = decimals.0;
         let df = &self.data_view()?;
@@ -408,21 +408,21 @@ impl PyDataFrame {
     /// Column-wise clip into `[lower, upper]`, promoting columns whose dtype
     /// cannot hold a bound to float64 (including bool bounds outside 0 and 1).
     #[pyo3(signature = (lower = None, upper = None))]
-    pub(crate) fn clip(&self, lower: Option<f64>, upper: Option<f64>) -> PyResult<PyDataFrame> {
-        // inverted interval (lower > upper) -> fail-loud, not silent.
-        if let (Some(lo), Some(hi)) = (lower, upper) {
-            if lo > hi {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "clip lower ({lo}) must be <= upper ({hi})"
-                )));
-            }
-        }
+    pub(crate) fn clip(
+        &self,
+        lower: Option<crate::convert::ClipBound>,
+        upper: Option<crate::convert::ClipBound>,
+    ) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
+        let (lower, upper) = crate::convert::clip_limits(lower, upper, || {
+            let columns = df.columns();
+            !columns.is_empty() && columns.iter().all(|col| col.dtype() == DType::Bool)
+        })?;
         apply_column_op(
             df,
             volas_core::ColumnOp::Clip { lower, upper },
             "clipped frame bytes",
-            |position, _| Ok(PySeries { inner: df.series_at(position) }.clip(lower, upper)?.inner.into_data()),
+            |_, col| col.clip(lower, upper).map_err(pyerr),
         )
     }
     /// Column-wise discrete difference (pandas `diff`), dtype-preserving; the gap

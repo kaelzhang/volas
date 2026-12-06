@@ -320,9 +320,8 @@ enum FillKind {
 
 /// A scalar fill: the shared typed-scalar rule of the Series and the (per-column)
 /// DataFrame `where` / `mask` / `fillna` surfaces. The value is read once: a value of
-/// none of the fill kinds is a `TypeError` whatever the data, and only `TypeError` /
-/// `OverflowError` mean "not this kind" ([`applies`]) — an error the value's own
-/// conversion raises (`__float__`, `__index__`) propagates. Per column ([`column`])
+/// none of the fill kinds is a `TypeError` whatever the data. Errors from the
+/// value's numeric conversion protocols propagate. Per column ([`column`])
 /// a str scalar fills a str column, an instant or a datetime string a datetime column,
 /// a bool / number a numeric-family column; an incompatible scalar (a number into a
 /// str or datetime column) is a `TypeError` — never a silent numeric -> non-numeric
@@ -367,10 +366,13 @@ impl<'a, 'py> FillScalar<'a, 'py> {
             FillKind::Instant
         } else if let Some(b) = scalar.bool_value() {
             FillKind::Bool(b)
-        } else if let Some(i) = applies(value.extract::<i64>())? {
-            FillKind::Int(i)
-        } else if applies(value.extract::<f64>())?.is_some() {
-            FillKind::Float(scalar.write(DType::F64)?.get_f64(0))
+        } else if let Some(integer) = crate::convert::index_integer(value)? {
+            match integer.extract::<i64>() {
+                Ok(i) => FillKind::Int(i),
+                Err(_) => FillKind::Float(crate::cell_scalar::scalar_to_column(integer.as_any(), DType::F64)?.get_f64(0)),
+            }
+        } else if let Some(number) = crate::cell_scalar::float_operand(value)? {
+            FillKind::Float(number)
         } else {
             return Err(invalid()?);
         };
@@ -546,7 +548,9 @@ pub(crate) fn series_logical(s: &Series, other: &Bound<'_, PyAny>, op: BoolOp) -
             Column::bool(vec![b; n])
         } else {
             let value = scalar.numeric_operand()?;
-            if let Some(x) = applies(value.extract::<f64>())? {
+            if let Some(integer) = crate::convert::index_integer(value)? {
+                Column::bool(vec![integer.is_truthy()?; n])
+            } else if let Some(x) = crate::cell_scalar::float_operand(value)? {
                 Column::bool(vec![x != 0.0; n])
             } else {
                 return Err(PyTypeError::new_err("unsupported operand for a Series logical op"));

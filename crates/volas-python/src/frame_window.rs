@@ -156,7 +156,7 @@ impl PyRollingFrame {
     }
     /// Per-column rolling quantile.
     #[pyo3(signature = (q, interpolation = "linear"))]
-    fn quantile(&self, q: f64, interpolation: &str) -> PyResult<PyDataFrame> {
+    fn quantile(&self, #[pyo3(from_py_with = crate::convert::extract_real)] q: f64, interpolation: &str) -> PyResult<PyDataFrame> {
         self.agg(WindowOutput::F64, |w, s| w.quantile(s, q, interpolation))
     }
     /// Per-column rolling rank of the current value within its window.
@@ -232,7 +232,7 @@ impl PyExpandingFrame {
     }
     /// Per-column expanding quantile.
     #[pyo3(signature = (q, interpolation = "linear"))]
-    fn quantile(&self, q: f64, interpolation: &str) -> PyResult<PyDataFrame> {
+    fn quantile(&self, #[pyo3(from_py_with = crate::convert::extract_real)] q: f64, interpolation: &str) -> PyResult<PyDataFrame> {
         self.agg(WindowOutput::F64, |w, s| w.quantile(s, q, interpolation))
     }
     /// Per-column expanding rank.

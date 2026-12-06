@@ -546,7 +546,8 @@ impl PyDataFrame {
     }
 
     /// Value equality (same columns + index + values, `NaN == NaN`).
-    pub(crate) fn equals(&self, other: &PyDataFrame) -> PyResult<bool> {
+    pub(crate) fn equals(&self, other: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let Some(other) = borrowed::<PyDataFrame>(other)? else { return Ok(false) };
         let (a, b) = (self.read()?, other.read()?);
         require_comparable_indexes(a.index(), b.index())?;
         Ok(a.equals(&b))

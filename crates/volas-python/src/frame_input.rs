@@ -41,6 +41,15 @@ impl ColumnBudget {
     pub(crate) fn owned(rows: usize, peak: u128, retained: u128, dtype: Option<DType>) -> Self {
         Self { rows, peak: peak.max(retained), retained, dtype, borrowed: false }
     }
+
+    pub(crate) fn index_peak(self) -> u128 {
+        let widening = self.index_widening_bytes();
+        self.peak.max(self.retained.saturating_add(widening))
+    }
+
+    pub(crate) fn index_widening_bytes(self) -> u128 {
+        if self.dtype == Some(DType::I32) { (self.rows as u128).saturating_mul(8) } else { 0 }
+    }
 }
 
 /// One planned column / index input: inspected once, admitted before any allocation, and
@@ -53,17 +62,17 @@ pub(crate) trait ColumnPlan: Sized {
     fn admit_single(&self) -> PyResult<()>;
 
     /// Materialize the column following the exact plan inspected at construction.
-    fn build(self) -> PyResult<Column>;
+    fn build(self, max_bytes: u64) -> PyResult<Column>;
 }
 
 /// Retained byte footprint of a typed 1-D array with NumPy dtype `(kind, itemsize)`.
 pub(crate) fn numpy_kind_bytes(kind: u8, itemsize: usize, len: usize) -> u128 {
     let n = len as u128;
     match kind {
-        b'c' | b'm' => 0,
+        b'c' | b'm' | b'S' | b'V' => 0,
         b'f' | b'i' => n.saturating_mul(if itemsize == 4 { 4 } else { 8 }),
         b'u' | b'M' => n.saturating_mul(8),
-        b'U' | b'S' => n
+        b'U' | b'T' => n
             .saturating_add(1)
             .saturating_mul(8)
             .saturating_add(n.saturating_mul(itemsize as u128)),
@@ -80,7 +89,7 @@ pub(crate) fn numpy_kind_dtype(kind: u8, itemsize: usize) -> Option<DType> {
         (b'i', _) | (b'u', _) => Some(DType::I64),
         (b'b', _) => Some(DType::Bool),
         (b'M', _) => Some(DType::Datetime),
-        (b'U', _) | (b'S', _) => Some(DType::Utf8),
+        (b'U' | b'T', _) => Some(DType::Utf8),
         _ => None,
     }
 }
@@ -144,6 +153,8 @@ pub(crate) fn object_array_min_bytes(array: &Bound<'_, PyUntypedArray>, len: usi
 pub(crate) enum PyColumnPlan<'py> {
     Borrowed(Column),
     Masked(MaskedArrayPlan<'py>),
+    Pandas(crate::pandas::PandasColumnPlan<'py>),
+    Arrow { method: Bound<'py, PyAny>, rows: usize },
     Range {
         v: Bound<'py, PyAny>,
         len: usize,
@@ -186,7 +197,7 @@ impl<'py> PyColumnPlan<'py> {
             let (retained, list_slot) = if kind == b'O' {
                 (object_array_min_bytes(array, len)?, true)
             } else {
-                let is_listed = matches!(kind, b'U' | b'S') || (kind == b'f' && itemsize != 4 && itemsize != 8);
+                let is_listed = matches!(kind, b'U' | b'T') || (kind == b'f' && itemsize != 4 && itemsize != 8);
                 (numpy_kind_bytes(kind, itemsize, len), is_listed)
             };
             let list_bytes = if list_slot { (len as u128).saturating_mul(LIST_SLOT as u128) } else { 0 };
@@ -205,6 +216,12 @@ impl<'py> PyColumnPlan<'py> {
         if v.is_instance_of::<PyRange>() {
             let len = declared_len(v)?.unwrap_or(0);
             return Ok(Self::Range { v: v.clone(), len });
+        }
+        if let Some(method) = v.getattr_opt("__arrow_c_array__")? {
+            return Ok(Self::Arrow { method, rows: declared_cells(v)?.unwrap_or(0) });
+        }
+        if let Some(plan) = crate::pandas::PandasColumnPlan::for_array_like(v)? {
+            return Ok(Self::Pandas(plan));
         }
         if let Some(len) = declared_cells(v)? {
             if let Some(kind) = crate::array_like::dtype_kind(v)? {
@@ -241,6 +258,8 @@ impl ColumnPlan for PyColumnPlan<'_> {
                 borrowed: true,
             },
             Self::Masked(plan) => plan.budget(),
+            Self::Pandas(plan) => plan.budget(),
+            Self::Arrow { rows, .. } => ColumnBudget { rows: *rows, ..ColumnBudget::ZERO },
             Self::Range { len, .. } => {
                 let bytes = (*len as u128).saturating_mul(8);
                 ColumnBudget::owned(*len, bytes, bytes, Some(DType::I64))
@@ -254,6 +273,7 @@ impl ColumnPlan for PyColumnPlan<'_> {
     fn admit_single(&self) -> PyResult<()> {
         match self {
             Self::Masked(plan) => plan.admit_single(),
+            Self::Pandas(plan) => plan.admit_single(),
             Self::Range { len, .. } => admit_cells(Some(*len), 8, "int64 values"),
             Self::PlainNdarray { len, list_slot, budget, .. } => {
                 if *list_slot {
@@ -267,17 +287,21 @@ impl ColumnPlan for PyColumnPlan<'_> {
                 }
                 volas_core::admit_bytes(*len, budget.peak, "NumPy values").map_err(pyerr)
             }
-            Self::Borrowed(_) | Self::Generic { .. } => {
+            Self::Borrowed(_) | Self::Generic { .. } | Self::Arrow { .. } => {
                 let b = self.budget();
                 volas_core::admit_bytes(b.rows, b.peak, "column values").map_err(pyerr)
             }
         }
     }
 
-    fn build(self) -> PyResult<Column> {
+    fn build(self, max_bytes: u64) -> PyResult<Column> {
         match self {
             Self::Borrowed(col) => Ok(col),
             Self::Masked(plan) => plan.build(CoerceDepth::ROOT),
+            Self::Pandas(plan) => plan.build(max_bytes),
+            Self::Arrow { method, .. } => crate::arrow::column_from_arrow_method(
+                &method, volas_arrow::ImportOptions { copy: true, max_bytes: Some(max_bytes) },
+            ),
             Self::Range { v, .. }
             | Self::PlainNdarray { v, .. }
             | Self::ArrayLike { v, .. }
@@ -322,7 +346,7 @@ pub(crate) fn materialize_plans<P: ColumnPlan, E: ColumnPlan>(
                 item.admit_single()?;
             }
             max_rows = max_rows.max(eb.rows);
-            (eb.peak, eb.retained)
+            (eb.index_peak(), eb.retained.max(eb.index_widening_bytes()))
         }
         None => (0, 0),
     };
@@ -369,7 +393,8 @@ pub(crate) fn materialize_plans<P: ColumnPlan, E: ColumnPlan>(
         remaining = remaining.saturating_sub(b.retained);
         volas_core::admit_bytes(b.rows, used.saturating_add(b.peak), "frame input bytes")
             .map_err(pyerr)?;
-        let col = plan.build()?;
+        let available = host.saturating_sub(used.saturating_add(remaining).saturating_add(extra_retained));
+        let col = plan.build(available as u64)?;
         if !b.borrowed {
             used = used.saturating_add(col.storage_bytes());
             volas_core::admit_bytes(

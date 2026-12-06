@@ -75,7 +75,7 @@ pub(crate) fn csv_delimiter(sep: &str) -> PyResult<u8> {
     keep_default_na = true,
     tz = None,
     date_unit = None,
-))]
+), text_signature = "(path, sep=None, delimiter=None, header=True, parse_dates=None, index_col=None, na_values=None, keep_default_na=True, tz=None, date_unit=None)")]
 #[allow(clippy::too_many_arguments)]
 pub fn read_csv(
     path: std::path::PathBuf,
@@ -98,7 +98,7 @@ pub fn read_csv(
         Some(obj) => {
             if let Ok(s) = obj.extract::<String>() {
                 vec![s]
-            } else if let Some(v) = crate::coerce::applies(crate::sequence::string_items(&obj, "missing-value markers"))? {
+            } else if let Some(v) = crate::sequence::probe(crate::sequence::string_items(&obj, "missing-value markers"))? {
                 v
             } else {
                 return Err(PyTypeError::new_err(

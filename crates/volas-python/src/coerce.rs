@@ -1,14 +1,11 @@
 //! Coerce Python objects into volas columns / dtypes for construction.
 
-
 use numpy::{Element, PyArray1, PyArray2, PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray1, PyReadwriteArray2, PyUntypedArray, PyUntypedArrayMethods};
 
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyList;
-use volas_core::{
-    datetime, Column, DType,
-};
+use volas_core::{datetime, Column, DType};
 
 #[allow(unused_imports)]
 use crate::*;
@@ -53,8 +50,8 @@ macro_rules! bits {
     )*};
 }
 
-bits!(i64, i32, u64, u32, u16, u8);
-plain!(f64 => b'f', f32 => b'f', i64 => b'i', i32 => b'i', u64 => b'u', u32 => b'u', u16 => b'u', u8 => b'u');
+bits!(i64, i32, i16, i8, u64, u32, u16, u8);
+plain!(f64 => b'f', f32 => b'f', i64 => b'i', i32 => b'i', i16 => b'i', i8 => b'i', u64 => b'u', u32 => b'u', u16 => b'u', u8 => b'u');
 
 /// A 1-D NumPy array admitted into Rust as `T` values: the only way NumPy data reaches
 /// a Rust slice in this crate ([`numpy_input`]). Its values are a contiguous, aligned
@@ -333,7 +330,7 @@ fn datetime_array_column(values: &Bound<'_, PyUntypedArray>) -> PyResult<Column>
     Ok(Column::datetime(ns))
 }
 
-fn datetime_array_like_column(obj: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
+pub(crate) fn datetime_array_like_column(obj: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
     if crate::array_like::dtype_kind(obj)? != Some(b'M') {
         return Ok(None);
     }
@@ -345,7 +342,8 @@ fn datetime_array_like_column(obj: &Bound<'_, PyAny>) -> PyResult<Option<Column>
         // A pandas DatetimeArray also implements NumPy's array protocol.
         // Its base dtype carries the native unit without the display zone.
         admit_cells(declared_cells(obj)?, 8, "NumPy values")?;
-        let base = obj.getattr("dtype")?.getattr("base")?;
+        let base = obj.getattr("dtype")?.getattr_opt("base")?
+            .ok_or_else(column_value_error)?;
         obj.py().import("numpy")?.call_method1("asarray", (obj, base))?
             .cast_into::<PyUntypedArray>()?
     };
@@ -587,6 +585,14 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     if rank.is_some_and(|r| r != 1) {
         return Err(column_rank_error());
     }
+    if let Some(method) = v.getattr_opt("__arrow_c_array__")? {
+        return crate::arrow::column_from_arrow_method(
+            &method, volas_arrow::ImportOptions { copy: true, max_bytes: None },
+        );
+    }
+    if let Some(plan) = crate::pandas::PandasColumnPlan::for_array_like(v)? {
+        return crate::frame_input::ColumnPlan::build(plan, volas_core::host_memory());
+    }
     if let Some(col) = datetime_array_like_column(v)? {
         return Ok(col);
     }
@@ -597,13 +603,15 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     // `__getitem__`) lowers once into a plain list; `range` reads integers directly.
     if crate::sequence::is_sequence(v)? {
         if v.is_instance_of::<pyo3::types::PyRange>() {
-            if let Some(values) = applies(sequence_items::<i64>(v, "int64 values"))? {
-                return Ok(if values.is_empty() { Column::f64(Vec::new()) } else { Column::i64(values) });
-            }
+            // A real range's length can overflow independently of its values.
+            // Read the length outside numeric probing so that error propagates.
+            let len = v.len()?;
+            let values = sequence_items::<i64>(v, "int64 values").map_err(|error| {
+                if error.is_instance_of::<PyOverflowError>(v.py()) { int64_overflow() } else { error }
+            })?;
+            return Ok(if len == 0 { Column::f64(Vec::new()) } else { Column::i64(values) });
         }
-        if let Some(list) = applies(listed(v))? {
-            return list_to_column_at(&list, depth.descend()?);
-        }
+        return list_to_column_at(&listed(v)?, depth.descend()?);
     }
     Err(column_value_error())
 }
@@ -631,6 +639,10 @@ pub(crate) fn plain_ndarray_to_column(array: &Bound<'_, PyUntypedArray>, depth: 
             list_to_column_at(expect_list(&raw, "tolist()")?, depth.descend()?)
         }
         b'u' => unsigned_ndarray_column(array),
+        b'i' if array.dtype().itemsize() == 1 => narrow_signed_column::<i8>(array),
+        b'i' if array.dtype().itemsize() == 2 => narrow_signed_column::<i16>(array),
+        b'S' | b'V' => Err(binary_numpy_dtype_error("")),
+        b'U' | b'T' => crate::sequence::numpy_str_column(array),
         _ => list_to_column_at(&listed(v)?, depth.descend()?),
     }
 }
@@ -778,6 +790,18 @@ fn native_numeric_column(v: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
         return Ok(Some(Column::i32(a.into_vec()?)));
     }
     Ok(None)
+}
+
+/// Widen a signed NumPy dtype narrower than volas's smallest integer column.
+fn narrow_signed_column<T: Plain + Into<i64>>(array: &Bound<'_, PyUntypedArray>) -> PyResult<Column> {
+    let input = numpy_input::<T>(array.as_any())?.ok_or_else(column_value_error)?;
+    let mut values = volas_core::reserve_rows::<i64>(array.len(), "NumPy values").map_err(pyerr)?;
+    values.extend(input.values().iter().copied().map(Into::into));
+    Ok(Column::i64(values))
+}
+
+pub(crate) fn binary_numpy_dtype_error(context: &str) -> PyErr {
+    PyTypeError::new_err(format!("{context}NumPy byte-string and void arrays have no volas dtype"))
 }
 
 /// Widen a 1-D unsigned NumPy array (`uint8`/`uint16`/`uint32`/`uint64`) into an

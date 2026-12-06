@@ -78,6 +78,71 @@ where
     if key.is_none() { Ok(None) } else { extract_integer(key).map(Some) }
 }
 
+/// A real scalar argument with Python's numeric conversion protocol.
+pub(crate) fn extract_real(key: &Bound<'_, PyAny>) -> PyResult<f64> {
+    if let Ok(float) = key.cast_exact::<pyo3::types::PyFloat>() {
+        return Ok(float.value());
+    }
+    if is_bool_scalar(key)
+        || key.cast::<PyUntypedArray>().is_ok_and(|array| array.dtype().kind() == b'b')
+        || crate::array_like::rank(key)?.is_some_and(|ndim| ndim != 0)
+        || crate::coerce::is_masked_numpy_scalar(key)?
+    {
+        return Err(PyTypeError::new_err("expected a real scalar without a mask or boolean dtype"));
+    }
+    key.extract()
+}
+
+pub(crate) fn extract_optional_real(key: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
+    if key.is_none() { Ok(None) } else { extract_real(key).map(Some) }
+}
+
+/// Boolean clip bounds name values in a boolean column.
+pub(crate) enum ClipBound {
+    Bool(bool),
+    Real(f64),
+}
+
+impl<'py> FromPyObject<'_, 'py> for ClipBound {
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        if is_bool_scalar(&ob) {
+            return ob.extract().map(Self::Bool);
+        }
+        extract_real(&ob).map(Self::Real)
+    }
+}
+
+pub(crate) fn clip_limits(
+    lower: Option<ClipBound>, upper: Option<ClipBound>, allow_bool: impl FnOnce() -> bool,
+) -> PyResult<(Option<f64>, Option<f64>)> {
+    if (matches!(lower, Some(ClipBound::Bool(_))) || matches!(upper, Some(ClipBound::Bool(_))))
+        && !allow_bool()
+    {
+        return Err(PyTypeError::new_err("boolean clip bounds require boolean columns"));
+    }
+    let value = |bound| match bound {
+        ClipBound::Bool(value) => f64::from(value),
+        ClipBound::Real(value) => value,
+    };
+    let (lower, upper) = (lower.map(value), upper.map(value));
+    if let (Some(lo), Some(hi)) = (lower, upper) {
+        if lo > hi {
+            return Err(PyValueError::new_err(format!("clip lower ({lo}) must be <= upper ({hi})")));
+        }
+    }
+    Ok((lower, upper))
+}
+
+pub(crate) fn extract_optional_i32_pair(key: &Bound<'_, PyAny>) -> PyResult<Option<(i32, i32)>> {
+    if key.is_none() {
+        return Ok(None);
+    }
+    let (first, second) = key.extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>()?;
+    Ok(Some((extract_integer(&first)?, extract_integer(&second)?)))
+}
+
 /// A key as an integer row position: `None` when it is not an integer (a slice, a
 /// label, a mask — the caller's other forms), a `TypeError` for a bool
 /// ([`is_bool_scalar`]): `s[True]` is not "row 1" — and for a masked NumPy scalar,
@@ -444,9 +509,12 @@ pub(crate) fn labels_zone(labels: &Bound<'_, PyAny>) -> PyResult<Option<Tz>> {
         }
         return Ok(None);
     }
-    let dtype = labels.getattr_opt("dtype")?;
-    if let Some(tz) = dtype.as_ref().map(|d| d.getattr_opt("tz")).transpose()?.flatten() {
-        if !tz.is_none() {
+    if let Some(dtype) = labels.getattr_opt("dtype")? {
+        let tz = match dtype.getattr_opt("pyarrow_dtype")? {
+            Some(arrow) => arrow.getattr_opt("tz")?,
+            None => dtype.getattr_opt("tz")?,
+        };
+        if let Some(tz) = tz.filter(|tz| !tz.is_none()) {
             return Ok(Some(crate::scalar::tz_from_py(&tz)?));
         }
     }

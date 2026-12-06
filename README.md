@@ -285,9 +285,11 @@ pa_array = pa.array([1.0, 2.0, 3.0])
 ```py
 Series.from_arrow(pa_array, name='close')              # borrows matching buffers
 Series.from_arrow(pa_array, name='close', copy=True)   # owned snapshot
+Series.from_arrow(pa.chunked_array([pa_array]))       # accepts a pyarrow.ChunkedArray
 Series.from_arrow(pa_array, max_bytes=1 << 30)          # materialize at most 1 GiB
 ```
 
+Arrow arrays passed as values in a constructor dict are copied into columns.
 Direct NumPy imports copy. Each NumPy array that supplies a single column must
 be one-dimensional. See the
 [interop contract](https://github.com/kaelzhang/volas/blob/main/docs/interop.md#arrow--dlpack-interop-zero-copy).

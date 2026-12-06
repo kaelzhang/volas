@@ -24,7 +24,7 @@ impl PySeries {
 
     /// Render the whole series as text (pandas `Series.to_string`): no truncation
     /// by default and no `Name/dtype` footer; `max_rows` truncates.
-    #[pyo3(signature = (na_rep = NA_REPR, float_format = None, max_rows = None))]
+    #[pyo3(signature = (na_rep = NA_REPR, float_format = None, max_rows = None), text_signature = "($self, /, na_rep='<NA>', float_format=None, max_rows=None)")]
     pub(crate) fn to_string(
         &self,
         na_rep: &str,

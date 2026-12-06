@@ -257,12 +257,15 @@ impl<'a, 'py> CellScalar<'a, 'py> {
             return numpy_numeric_column(self, &dtype, n, true)?
                 .ok_or_else(|| PyTypeError::new_err(unsupported));
         }
-        if let Some(i) = applies(v.extract::<i64>())? {
-            Ok(Column::i64(vec![i; n]))
-        } else if applies(v.extract::<f64>())?.is_some() {
-            broadcast(&self.write(DType::F64)?, n)
-        } else {
-            Err(PyTypeError::new_err(unsupported))
+        if let Some(integer) = crate::convert::index_integer(v)? {
+            return match integer.extract::<i64>() {
+                Ok(i) => Ok(Column::i64(vec![i; n])),
+                Err(_) => broadcast(&number_column(integer.as_any(), DType::F64)?, n),
+            };
+        }
+        match float_operand(v)? {
+            Some(x) => Ok(Column::f64(vec![x; n])),
+            None => Err(PyTypeError::new_err(unsupported)),
         }
     }
 
@@ -493,9 +496,18 @@ fn number_column(v: &Bound<'_, PyAny>, target: DType) -> PyResult<Column> {
         }
         return Ok(Column::f64(vec![f]));
     }
-    // a float-like value: an error its own `__float__` raises is the caller's, not "no number"
-    match crate::coerce::applies(v.extract::<f64>())? {
+    match float_operand(v)? {
         Some(x) => Ok(Column::f64(vec![x])),
         None => Err(PyTypeError::new_err("expected a number")),
+    }
+}
+
+/// Read a float-like operand after integer admission, propagating its conversion errors.
+pub(crate) fn float_operand(value: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
+    match value.extract() {
+        Ok(number) => Ok(Some(number)),
+        Err(error) if error.is_instance_of::<PyTypeError>(value.py())
+            && !value.get_type().hasattr("__float__")? => Ok(None),
+        Err(error) => Err(error),
     }
 }
