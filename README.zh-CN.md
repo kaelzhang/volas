@@ -531,7 +531,7 @@ df = read_csv('data.tsv', sep='\t', header=False,  # 无表头 -> '0'..'n-1'
 
 ### to_datetime(obj, unit='ns', format=None) -> Series
 
-顶层函数，把 epoch 数字或 datetime 字符串转换成 datetime `Series`，行为对齐 `pandas.to_datetime`。`obj` 可以是 `Series`、一维 NumPy 数组或 list。**缺失**输入（float `NaN`，或 int 列里的 `volas.NA`）会变成 `NaT`，和 `pd.to_datetime` 一样。
+顶层函数，把 32 位或 64 位整数、浮点数表示的 epoch 或 datetime 字符串转换成 datetime `Series`。`obj` 可以是 `Series`、一维 NumPy 数组或 list。**缺失**输入（float `NaN`，或 int 列里的 `volas.NA`）会变成 `NaT`。非法 epoch 单位抛出 `ValueError`，空的或全缺失的数值输入及 CSV 索引列也会校验单位。请用 `to_datetime` 读取 `int32` 与 `float32` epoch，`astype` 将这两种 dtype 转成 datetime 时会抛出 `TypeError`。
 
 - **obj** 要转换的值：数值 epoch、datetime 字符串，或已经是 datetime 的 `Series`（原样返回）。
 - **unit?** `str = 'ns'` 用于**数值**输入的 epoch 单位（亚单位的小数部分会被保留，和 `pd.to_datetime` 一样）。为以下之一：
@@ -539,7 +539,7 @@ df = read_csv('data.tsv', sep='\t', header=False,  # 无表头 -> '0'..'n-1'
   - `'ms'`——毫秒
   - `'us'`——微秒
   - `'ns'`——纳秒（默认）
-- **format?** `str | None = None` 用于**字符串**输入的显式 datetime 格式（pandas 的 `format=`，例如 `'%Y-%m-%d %H:%M:%S'`）——更快且无歧义；对数值输入忽略。任何 `strftime`/`strptime` 指令字符串；`None` 时自动推断。解析出的每个字段都会生效：偏移量（`%z` / `%:z`）使值成为绝对时刻，与不带 `format` 的带偏移字符串完全一致；格式未给出的时间字段取零。`%f` 读取一到九位的秒的小数部分（`.5` 是半秒，与 Python 和 pandas 一致）——`strftime('%f')` 写出的文本会解析回同一瞬时。`%Z`（时区*名字*）抛出 `ValueError`——请改用数字偏移量。
+- **format?** `str | None = None` 为**字符串**输入指定 `strftime` / `strptime` 格式，`None` 时自动推断。偏移量（`%z` / `%:z`）使值成为绝对时刻，可用 `Z` 表示 UTC，也可以直接接下一个格式字段。省略的日期字段取 `1900-01-01` 的对应值，省略的时间字段取零，`%I` 未配 `%p` 时按上午解析。两位年份在 69 处分界。`%s` 读取有符号的 epoch 秒，`%f` 读取一到九位的秒的小数部分（`.5` 为半秒），`strftime('%f')` 的结果可解析回同一瞬时。`%Z`（时区*名字*）抛出 `ValueError`，请改用数字偏移量。
 
 Naive 字符串按 UTC 解析，带偏移（`…+08:00`）的字符串表示绝对瞬时；偏移可以跟在时间之后，也可以直接跟在日期之后（`2024-01-01+08:00`）。若要把结果索引*显示*在某个时区，请先设为索引，再用 `tz_localize` / `tz_convert` 打上时区标记（参见[时区](#时区)）。
 
@@ -847,7 +847,7 @@ df.loc[df['close'] > df['open'], 'signal'] = 1.0   # 掩码列赋值
 
 ## 时区
 
-`volas.tz_database()` 返回指定 key 首次使用时的数据来源和 IANA 版本；未使用的 key 会在查询时初始化。同一进程内，每个具名时区在首次初始化时确定规则，后续对象共享同一份规则。多主机部署应在 lockfile 中固定 `tzdata`，在首次使用前设置 `PYTHONTZPATH=""`，更新数据后重启进程；详见[时区数据与部署](docs/cumulation.md#reproducible-timezone-deployment)。
+`volas.tz_database()` 返回指定 key 首次使用时的数据来源和 IANA 版本，未使用的 key 会在查询时初始化。同一进程内，每个具名时区在首次初始化时确定规则和导出用的 `ZoneInfo` 对象，清除标准库缓存后也会继续复用该对象。无时区的 `Timestamp` 以构造参数或索引的时区定位墙钟时间。`Timestamp.replace()` 和 `time()` 保留重复时段的 `fold`。多主机部署应在 lockfile 中固定 `tzdata`，在首次使用前设置 `PYTHONTZPATH=""`，更新数据后重启进程。详见[时区数据与部署](docs/cumulation.md#reproducible-timezone-deployment)。
 
 底层统一使用 **UTC 纪元纳秒**存储。用不带时区的时间标签构造 `DatetimeIndex` 时，默认无时区（naive，`tz=None`）。使用带时区的标签或显式本地化时，索引可携带一个**frame 级时区**，决定瞬时如何显示、裸字符串标签如何匹配，以及 `cumulate` 如何对齐日线及更粗周期。时区可以是**固定偏移**（如 `'+08:00'`，成本低，适合 A 股 / 港股），也可以是**具名 IANA 时区**（如 `'America/New_York'`，由 volas 读取当前 Python 的 TZif 数据并支持 DST，适合美股 / 欧洲）。所有 `tz` 参数（`Timestamp(..., tz=)`，`Timestamp`、`DataFrame`、`Series` 的 `tz_localize` / `tz_convert`，以及 `read_csv(tz=)`）都接受时区名、`zoneinfo.ZoneInfo` 或任意 `tzinfo`；具名 IANA 时区键必须在所选数据源中与规范拼写精确区分大小写匹配（在大小写不敏感文件系统上同样拒绝 `'america/new_york'`、`'AMERICA/NEW_YORK'` 等大小写别名，各平台与 `tzdata` 部署行为一致），不是有效时区的名字（拼写错误、大小写别名、像 `'America'` 这样的时区目录、时区文件旁边的其它文件）抛出 `ValueError: unknown timezone ...`。
 

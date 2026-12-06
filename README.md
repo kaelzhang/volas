@@ -259,7 +259,10 @@ labels and values and start a new computation series. See
 [derived frames](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#derived-frames). NumPy bool masks on either
 indexing axis respect positive and negative strides.
 DatetimeIndex partial-date selections raise `OverflowError` if either period
-endpoint is outside the nanosecond range. See [date label slicing](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#indexing--selection).
+endpoint is outside the nanosecond range. A slice bound in a skipped or
+repeated local hour reports the DST reason. See [date label slicing](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#indexing--selection).
+`to_datetime` accepts 32- and 64-bit numeric epochs and explicit formats with
+omitted calendar fields or signed epoch seconds. See [datetime conversion](https://github.com/kaelzhang/volas/blob/main/docs/functions.md#to_datetimeobj-unitns-formatnone---series).
 Zero-column frames retain their row count. Range-based slicing keeps labels implicit,
 and operations that require row storage raise `MemoryError` if it cannot be reserved.
 A length an input declares without memory behind it — a `range`, a zero-stride NumPy

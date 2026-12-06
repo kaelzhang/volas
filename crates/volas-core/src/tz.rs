@@ -129,15 +129,15 @@ impl Tz {
     fn resolve_local(&self, wall_ns: i128, local: rules::Local, earliest: bool) -> Result<i64> {
         let off = match local {
             rules::Local::Unique(off) => off,
-            rules::Local::Fold(off) if earliest => off,
+            rules::Local::Fold { first, .. } if earliest => first,
             rules::Local::Gap(at) if earliest => return datetime::instant_wide(at as i128 * 1_000_000_000),
             kind => {
                 let wall = Civil::from_epoch_seconds((wall_ns.div_euclid(1_000_000_000)) as i64, wall_ns.rem_euclid(1_000_000_000) as u32);
                 let reason = match kind {
-                    rules::Local::Fold(_) => "is ambiguous",
+                    rules::Local::Fold { .. } => "is ambiguous",
                     _ => "does not exist",
                 };
-                let anomaly = if matches!(kind, rules::Local::Fold(_)) { "fold" } else { "gap" };
+                let anomaly = if matches!(kind, rules::Local::Fold { .. }) { "fold" } else { "gap" };
                 return Err(VolasError::Value(format!("wall clock {wall} {reason} in {} (a DST {anomaly})", self.name())));
             }
         };
@@ -156,22 +156,34 @@ impl Tz {
         }).collect()
     }
 
+    /// Replace civil fields, keeping the side of a fold when the destination
+    /// repeats. A gap still has no instant.
     pub fn replace_civil(&self, ns: i64, fields: [Option<i64>; 6]) -> Result<i64> {
         let wall = self.wall(ns);
         let keep = [wall.year(), wall.month(), wall.day(), wall.hour(), wall.minute(), wall.second()];
-        self.localize_fields(std::array::from_fn(|i| fields[i].unwrap_or(keep[i])), wall.nanosecond())
+        let target = std::array::from_fn(|i| fields[i].unwrap_or(keep[i]));
+        if target == keep && ns != datetime::NAT {
+            return Ok(ns);
+        }
+        let target = civil_fields(target, wall.nanosecond())?;
+        if let Tz::Named(rules) = self {
+            let local = rules.local(target.epoch_seconds());
+            let wide = target.epoch_nanoseconds();
+            if let rules::Local::Fold { first, last } = local {
+                let later = matches!(
+                    rules.local(wall.epoch_seconds()),
+                    rules::Local::Fold { first, .. } if self.offset_secs_at(ns) != first
+                );
+                let off = if later { last } else { first };
+                return datetime::instant_wide(wide - i128::from(off) * 1_000_000_000);
+            }
+            return self.resolve_local(wide, local, false);
+        }
+        self.localize(target)
     }
 
     pub fn localize_fields(&self, fields: [i64; 6], nanosecond: u32) -> Result<i64> {
-        let [y, m, d, h, mi, s] = fields;
-        // Keep the public field domain independent of the wider internal
-        // calendar; arbitrary giant years are invalid user fields.
-        if i32::try_from(y).is_err() {
-            return Err(VolasError::Value(format!("civil field {y} is out of range")));
-        }
-        let wall = Civil::new(y, m, d, h, mi, s, nanosecond)
-            .ok_or_else(|| VolasError::Value(format!("{fields:?} is not a valid wall clock")))?;
-        self.localize(wall)
+        self.localize(civil_fields(fields, nanosecond)?)
     }
 
     pub fn zone_name_at(&self, ns: i64) -> String {
@@ -212,7 +224,7 @@ impl Tz {
     /// `[start, end)` instants and how many fields the text gives (1 for a year … 6 for a
     /// second). A day or longer starts like a calendar period ([`Tz::day_start`]); an
     /// hour, a minute or a second names a wall clock, which must be one real instant —
-    /// a DST gap or fold is no period. `Ok(None)` also covers other text and text
+    /// a DST gap or fold is a `Value` error. `Ok(None)` covers other text and text
     /// with more than `max_fields` fields. A period endpoint outside the
     /// datetime64[ns] range returns an `Overflow` error.
     pub fn period_of_text(&self, text: &str, max_fields: usize) -> Result<Option<(i64, i64, usize)>> {
@@ -221,11 +233,7 @@ impl Tz {
         };
         let first = match given {
             1..=3 => self.localize_earliest(start)?,
-            _ => match self.localize(start) {
-                Ok(ns) => ns,
-                Err(VolasError::Value(_)) => return Ok(None), // DST gap or fold
-                Err(err) => return Err(err),
-            },
+            _ => self.localize(start)?,
         };
         Ok(Some((first, self.localize_earliest(end)?, given)))
     }
@@ -313,6 +321,16 @@ pub(crate) fn parse_offset_seconds(s: &str) -> Option<i32> {
     }
     let [h, m, sec] = parts;
     (h < 24 && m < 60 && sec < 60).then_some(sign * (h * 3600 + m * 60 + sec))
+}
+
+fn civil_fields(fields: [i64; 6], nanosecond: u32) -> Result<Civil> {
+    let [y, m, d, h, mi, s] = fields;
+    // Keep the public field domain independent of the wider internal calendar.
+    if i32::try_from(y).is_err() {
+        return Err(VolasError::Value(format!("civil field {y} is out of range")));
+    }
+    Civil::new(y, m, d, h, mi, s, nanosecond)
+        .ok_or_else(|| VolasError::Value(format!("{fields:?} is not a valid wall clock")))
 }
 
 fn civil_period_of_text(text: &str, max_fields: usize) -> Option<(Civil, Civil, usize)> {

@@ -173,6 +173,10 @@ These methods also apply to `Timestamp` labels read from a datetime index,
 such as `df.iloc[0].name`. `Series.dt` rounds datetime column values in UTC
 and preserves missing values and the row index.
 
+A `Timestamp.replace()` call with no changes preserves the instant. When the
+replacement lands in a repeated wall-clock interval, it keeps the timestamp's
+fold. `Timestamp.time()` returns a `datetime.time` with that same fold.
+
 ### Known pandas divergences (the `volas.NA` model)
 
 A handful of APIs diverge from pandas **by design**, because volas stores missing

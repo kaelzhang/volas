@@ -389,10 +389,13 @@ runtime dependency. The first successful initialization establishes one immutabl
 rules object per named key and process. All later timestamps, frames, and open cumulation
 periods using that key share the same immutable rules without reading files or
 recompiling. Named Python exports use the interpreter's standard `ZoneInfo(key)`;
-volas retains that object so its identity remains stable for pandas interop.
+volas retains that object so its identity remains stable for pandas interop,
+including when the standard library's cache is cleared.
 A supplied keyed tzinfo selects these canonical key rules, including an object
 constructed with `ZoneInfo.from_file`; its private rule table is not imported.
 An aware datetime still supplies its own UTC offset when determining its instant.
+A naive `Timestamp` passed to `Timestamp(value, tz=...)` is interpreted as a
+wall clock in `tz`. An aware `Timestamp` keeps its instant.
 For an unkeyed tzinfo passed as `tz=`, volas uses its whole-second
 `utcoffset(None)` as a fixed offset. An aware datetime uses that fixed offset
 when available; if its unkeyed tzinfo provides no fixed offset, volas captures

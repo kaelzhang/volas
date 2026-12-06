@@ -320,14 +320,13 @@ impl PyTimestamp {
         let c = self.civil();
         py.import("datetime")?.getattr("date")?.call1((c.year(), c.month(), c.day()))
     }
-    /// The wall-clock time-of-day as a python `datetime.time` (pandas `time()`).
+    /// The wall-clock time-of-day as a Python `datetime.time`, with its fold.
     fn time<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let c = self.civil();
-        let fields = (c.hour(), c.minute(), c.second(), self.microsecond());
-        py.import("datetime")?.getattr("time")?.call1(fields)
+        self.to_pydatetime(py)?.call_method0("time")
     }
     /// A new Timestamp with the given wall-clock components replaced (pandas
-    /// `replace`); unspecified components are kept. The zone is unchanged.
+    /// `replace`); unspecified components and the zone are kept. A repeated
+    /// destination wall clock uses this Timestamp's fold.
     #[pyo3(signature = (year = None, month = None, day = None, hour = None, minute = None, second = None))]
     fn replace(
         &self,
@@ -744,8 +743,8 @@ fn datetime_wall(value: &Bound<'_, PyAny>) -> PyResult<Civil> {
         .ok_or_else(|| PyValueError::new_err(format!("{fields:?} is not a valid wall clock")))
 }
 
-/// Read a Python datetime/date at its own offset, or localize a naive wall clock.
-pub(crate) fn datetime_instant(value: &Bound<'_, PyAny>, tz: &Tz) -> PyResult<i64> {
+/// Read a Python datetime/date and its own offset, if supplied.
+pub(crate) fn datetime_wall_and_offset(value: &Bound<'_, PyAny>) -> PyResult<(Civil, Option<i32>)> {
     if is_pandas_nat(value)? {
         return Err(PyValueError::new_err("NaT is not a valid timestamp; a missing instant is volas.NA"));
     }
@@ -753,11 +752,10 @@ pub(crate) fn datetime_instant(value: &Bound<'_, PyAny>, tz: &Tz) -> PyResult<i6
     if value.is_instance_of::<pyo3::types::PyDateTime>() {
         let offset = value.call_method0("utcoffset")?;
         if !offset.is_none() {
-            let offset = i128::from(offset_secs(&offset)?) * 1_000_000_000;
-            return datetime::instant_wide(wall.epoch_nanoseconds() - offset).map_err(pyerr);
+            return Ok((wall, Some(offset_secs(&offset)?)));
         }
     }
-    tz.localize(wall).map_err(pyerr)
+    Ok((wall, None))
 }
 
 /// Parse a Python timestamp (datetime string or epoch-ns integer) to UTC ns,

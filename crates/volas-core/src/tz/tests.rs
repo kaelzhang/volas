@@ -207,10 +207,10 @@ fn a_partial_date_text_names_its_period() {
         "2024-01-02-03", "2024-01-02-03-04", "2024-01-02-03 10"] {
         assert_eq!(period(t), None, "{t}");
     }
-    // a wall clock in a DST gap or fold names no instant, so no period; a day does
+    // A period with an anomalous wall-clock start reports the reason; a day still starts.
     let ny = Tz::parse("America/New_York").unwrap();
-    assert_eq!(ny.period_of_text("2024-03-10 02:30", 6).unwrap(), None);
-    assert_eq!(ny.period_of_text("2024-11-03 01:30", 6).unwrap(), None);
+    assert!(ny.period_of_text("2024-03-10 02:30", 6).unwrap_err().to_string().contains("DST gap"));
+    assert!(ny.period_of_text("2024-11-03 01:30", 6).unwrap_err().to_string().contains("DST fold"));
     assert!(ny.period_of_text("2024-03-10", 6).unwrap().is_some());
 }
 

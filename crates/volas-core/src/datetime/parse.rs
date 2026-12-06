@@ -9,6 +9,7 @@ use super::{
 use crate::{
     error::{Result, VolasError},
     tz::parse_offset_seconds,
+    SeededHashSet,
 };
 
 /// Text may use leap-second notation. Keep its extra second outside the civil
@@ -89,7 +90,7 @@ fn fraction(text: &str) -> Option<u32> {
     Some(n * 10u32.pow(9 - text.len().min(9) as u32))
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, Hash, PartialEq, Eq)]
 struct Fields {
     year: Option<i64>,
     century: Option<i64>,
@@ -112,6 +113,10 @@ struct Fields {
     nano: Option<i64>,
     timestamp: Option<i64>,
     offset: Option<i64>,
+}
+
+fn expand_year(year: i64, century: Option<i64>) -> i64 {
+    century.unwrap_or(if year < 69 { 20 } else { 19 }) * 100 + year
 }
 
 fn put(field: &mut Option<i64>, value: i64) -> Option<()> {
@@ -166,13 +171,7 @@ impl Fields {
     }
 
     fn year(&self) -> Option<i64> {
-        self.year.or_else(|| {
-            self.year2.map(|y| {
-                self.century
-                    .map_or(if y < 70 { 2000 } else { 1900 }, |c| c * 100)
-                    + y
-            })
-        })
+        self.year.or_else(|| self.year2.map(|y| expand_year(y, self.century)))
     }
 
     fn wall(&self) -> Option<ParsedWall> {
@@ -188,41 +187,46 @@ impl Fields {
         let date = if let Some(ts) = self.timestamp {
             Civil::from_epoch_seconds(ts.checked_add(self.offset.unwrap_or(0))?, nano)
         } else {
-            let date = if let Some((y, (m, d))) = self.year().zip(self.month.zip(self.day)) {
+            let year = self.year();
+            let y = year.unwrap_or(1900);
+            let iso_date = self.iso_year
+                .or_else(|| self.iso_year2.map(|y| expand_year(y, None)))
+                .zip(self.iso_week.zip(self.weekday));
+            // A complete ISO date supplies the calendar year for any
+            // redundant month, day or ordinal when no calendar year was read.
+            let calendar_year = year.is_some() || iso_date.is_none();
+            let date = if let Some((m, d)) = self.month.zip(self.day).filter(|_| calendar_year) {
                 Civil::new(y, m, d, 0, 0, 0, 0)?
-            } else if let Some((y, ordinal)) = self.year().zip(self.ordinal) {
+            } else if let Some(ordinal) = self.ordinal.filter(|_| calendar_year) {
                 if ordinal > if civil::is_leap_year(y) { 366 } else { 365 } {
                     return None;
                 }
                 from_days(civil::checked_days_from_civil(y, 1, 1)?.checked_add(ordinal - 1)?)?
-            } else if let Some((y, (week, weekday))) = self
-                .iso_year
-                .or_else(|| {
-                    self.iso_year2
-                        .map(|y| if y < 70 { y + 2000 } else { y + 1900 })
-                })
-                .zip(self.iso_week.zip(self.weekday))
-            {
+            } else if let Some((y, (week, weekday))) = iso_date {
                 // checked: a year at the edge of the calendar is no instant, never a wrap
                 let jan4 = civil::checked_days_from_civil(y, 1, 4)?;
                 let monday = jan4.checked_sub(jan4.checked_add(3)?.rem_euclid(7))?;
                 from_days(monday.checked_add((week - 1).checked_mul(7)?)?.checked_add(weekday)?)?
-            } else if let Some((y, weekday)) = self.year().zip(self.weekday) {
+            } else if let Some((weekday, week)) = self.weekday.zip(self.week_sun.or(self.week_mon)) {
                 let jan1 = civil::checked_days_from_civil(y, 1, 1)?;
-                let (week, jan_weekday, weekday) = if let Some(week) = self.week_sun {
-                    (week, jan1.checked_add(4)?.rem_euclid(7), (weekday + 1) % 7)
+                let (jan_weekday, weekday) = if self.week_sun.is_some() {
+                    (jan1.checked_add(4)?.rem_euclid(7), (weekday + 1) % 7)
                 } else {
-                    (self.week_mon?, jan1.checked_add(3)?.rem_euclid(7), weekday)
+                    (jan1.checked_add(3)?.rem_euclid(7), weekday)
                 };
                 let first = jan1.checked_add((7 - jan_weekday) % 7)?;
                 from_days(first.checked_add((week - 1).checked_mul(7)?)?.checked_add(weekday)?)?
-            } else {
+            } else if self.iso_year.is_some() || self.iso_year2.is_some() || self.iso_week.is_some()
+                || self.week_sun.is_some() || self.week_mon.is_some()
+            {
                 return None;
+            } else {
+                Civil::new(y, self.month.unwrap_or(1), self.day.unwrap_or(1), 0, 0, 0, 0)?
             };
             let hour = if let Some(hour) = self.hour {
                 hour
             } else if self.hour12.is_some() || self.pm.is_some() {
-                self.hour12? % 12 + self.pm? * 12
+                self.hour12? % 12 + self.pm.unwrap_or(0) * 12
             } else {
                 0
             };
@@ -291,30 +295,27 @@ fn read_name(text: &mut &str, names: &[&str], full: bool) -> Option<i64> {
     Some(n as i64)
 }
 
-fn read_offset(text: &mut &str, spec: Spec) -> Option<i64> {
-    if spec.alternate && text.starts_with(['Z', 'z']) {
-        *text = &text[1..];
-        return Some(0);
-    }
-    let end = text
-        .bytes()
-        .enumerate()
-        .take_while(|&(i, b)| {
-            (i == 0 && matches!(b, b'+' | b'-')) || (i > 0 && (b.is_ascii_digit() || b == b':'))
-        })
-        .count();
-    let offset = parse_offset_seconds(&text[..end])?;
-    let digits = text[..end].bytes().filter(u8::is_ascii_digit).count();
-    if digits < 4 && !spec.alternate && spec.colons != 3 {
-        return None;
-    }
-    *text = &text[end..];
-    Some(offset as i64)
+/// Every legal numeric offset fits within `+HH:MM:SS`. Try the longest valid
+/// prefix first while letting the remaining format decide where it ends.
+fn offsets(text: &str, short: bool, terminal: bool) -> impl Iterator<Item = (&str, i64)> {
+    let utc = text.strip_prefix(['Z', 'z']).filter(|rest| !terminal || rest.is_empty())
+        .map(|rest| (rest, 0));
+    let end = text.bytes().take(9).enumerate().take_while(|&(i, byte)| {
+        if i == 0 { matches!(byte, b'+' | b'-') } else { byte.is_ascii_digit() || byte == b':' }
+    }).count();
+    let first = if terminal { text.len().max(2) } else { 2 };
+    utc.into_iter().chain((first..=end).rev().filter_map(move |end| {
+        let prefix = text.get(..end)?;
+        if !short && prefix.bytes().filter(u8::is_ascii_digit).count() < 4 {
+            return None;
+        }
+        Some((&text[end..], i64::from(parse_offset_seconds(prefix)?)))
+    }))
 }
 
 /// The established `%+` form: RFC3339 with optional component padding,
 /// case-insensitive T/Z/UTC, and whitespace around separators.
-fn read_rfc3339(text: &mut &str, p: &mut Fields) -> Option<()> {
+fn read_rfc3339_wall(text: &mut &str, p: &mut Fields) -> Option<()> {
     for (code, separator) in [('Y', None), ('m', Some('-')), ('d', Some('-'))] {
         if let Some(separator) = separator {
             *text = text.trim_start().strip_prefix(separator)?;
@@ -343,33 +344,15 @@ fn read_rfc3339(text: &mut &str, p: &mut Fields) -> Option<()> {
         *text = &rest[count..];
     }
     *text = text.trim_start();
-    if text.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("UTC")) {
-        *text = &text[3..];
-        put(&mut p.offset, 0)
-    } else {
-        read_field(
-            text,
-            p,
-            Spec {
-                code: 'z',
-                pad: None,
-                digits: 0,
-                dot: false,
-                colons: 1,
-                alternate: true,
-            },
-        )
-    }
+    Some(())
 }
 
 fn read_field(text: &mut &str, p: &mut Fields, spec: Spec) -> Option<()> {
     let code = spec.code;
     match code {
-        '+' => read_rfc3339(text, p),
         'a' | 'A' => put(&mut p.weekday, read_name(text, &WEEKDAYS, code == 'A')?),
         'b' | 'B' | 'h' => put(&mut p.month, read_name(text, &MONTHS, code == 'B')? + 1),
         'p' | 'P' => put(&mut p.pm, read_name(text, &["AM", "PM"], true)?),
-        'z' => put(&mut p.offset, read_offset(text, spec)?),
         // A fraction of a second is left-aligned (`.5` is half a second): `%.f`, a
         // fixed-width `%3f` / `%6f` / `%9f`, and the plain `%f` of Python and pandas,
         // which reads one to nine digits. Only a padded `%-f` / `%_f` / `%0f` — the
@@ -407,8 +390,77 @@ fn read_field(text: &mut &str, p: &mut Fields, spec: Spec) -> Option<()> {
                 'q' | 'u' | 'w' => 1,
                 _ => 2,
             };
-            p.numeric(code, read_number(text, width, matches!(code, 'Y' | 'G'))?)
+            p.numeric(code, read_number(text, width, matches!(code, 'Y' | 'G' | 's'))?)
         }
+    }
+}
+
+/// A numeric offset can have several valid prefixes. Resume at the next token
+/// with the next candidate after a mismatch, using a stack independent of the
+/// call stack for arbitrarily long formats.
+fn read_tokens(mut text: &str, mut tokens: &[Token<'_>]) -> Result<Option<i64>> {
+    let mut fields = Fields::default();
+    let mut alternatives = Vec::new();
+    let mut explored = None;
+    let mut overflow = None;
+    loop {
+        let parsed = (|| {
+            while let Some((token, tail)) = tokens.split_first() {
+                tokens = tail;
+                match token {
+                    Token::Literal(literal) => text = text.strip_prefix(literal)?,
+                    Token::Space(_) => text = text.trim_start(),
+                    Token::Field(spec) if matches!(spec.code, 'z' | '+') => {
+                        if spec.code == '+' {
+                            read_rfc3339_wall(&mut text, &mut fields)?;
+                            if text.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("UTC")) {
+                                text = &text[3..];
+                                put(&mut fields.offset, 0)?;
+                                continue;
+                            }
+                        }
+                        let short = spec.code == '+' || spec.alternate || spec.colons == 3;
+                        let mut candidates = offsets(text, short, tokens.is_empty())
+                            .filter(|&(_, offset)| fields.offset.is_none_or(|previous| previous == offset));
+                        let (rest, offset) = candidates.next()?;
+                        if let Some(second) = candidates.next() {
+                            // Earlier alternatives can converge here. The lengths
+                            // identify suffixes of the original inputs, and the
+                            // fields capture everything read before this offset.
+                            if (!alternatives.is_empty() || explored.is_some())
+                                && !explored.get_or_insert_with(SeededHashSet::default)
+                                    .insert((text.len(), tokens.len(), fields.clone()))
+                            {
+                                return None;
+                            }
+                            let start = alternatives.len();
+                            for (rest, offset) in std::iter::once(second).chain(candidates) {
+                                let mut option = fields.clone();
+                                option.offset = Some(offset);
+                                alternatives.push((rest, tokens, option));
+                            }
+                            alternatives[start..].reverse();
+                        }
+                        text = rest;
+                        fields.offset = Some(offset);
+                    }
+                    Token::Field(spec) => read_field(&mut text, &mut fields, *spec)?,
+                }
+            }
+            if !text.is_empty() {
+                return None;
+            }
+            Some(fields.wall()?.instant(fields.offset.unwrap_or(0) as i32))
+        })();
+        match parsed {
+            Some(Ok(ns)) => return Ok(Some(ns)),
+            Some(Err(err)) => overflow = Some(err),
+            None => {},
+        }
+        let Some(alternative) = alternatives.pop() else {
+            return overflow.map_or(Ok(None), Err);
+        };
+        (text, tokens, fields) = alternative;
     }
 }
 
@@ -438,21 +490,8 @@ impl<'a> Strptime<'a> {
                  offset (%z / %:z), or parse without format= and localize"
             )));
         }
-        let mut rest = s;
-        let mut p = Fields::default();
-        for token in tokens {
-            match token {
-                Token::Literal(text) => rest = rest.strip_prefix(text).ok_or_else(mismatch)?,
-                Token::Space(_) => rest = rest.trim_start(),
-                Token::Field(spec) => read_field(&mut rest, &mut p, *spec).ok_or_else(mismatch)?,
-            }
-        }
-        if !rest.is_empty() {
-            return Err(mismatch());
-        }
-        let local = p.wall().ok_or_else(mismatch)?;
-        local
-            .instant(p.offset.unwrap_or(0) as i32)
-            .map_err(|_| VolasError::Overflow(format!("\"{s}\" is outside the datetime64[ns] range")))
+        read_tokens(s, tokens)
+            .map_err(|_| VolasError::Overflow(format!("\"{s}\" is outside the datetime64[ns] range")))?
+            .ok_or_else(mismatch)
     }
 }

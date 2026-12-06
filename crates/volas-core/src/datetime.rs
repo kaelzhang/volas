@@ -68,13 +68,35 @@ pub enum Rounding {
 }
 
 /// Round the instant `ns` on the local `unit_ns` grid, then resolve the rounded
-/// wall clock in `tz`. Reject a gap, fold, or result outside the instant range.
-// Let datetime columns specialize the calculation for their constant UTC zone.
-#[inline(always)]
+/// wall clock in `tz`. Reject a nonpositive step, a gap or fold, or a result
+/// outside the instant range.
 pub fn round_wall(ns: i64, tz: &Tz, unit_ns: i64, mode: Rounding) -> Result<i64> {
+    round_on_grid(ns, tz, wall_step(unit_ns)?, mode)
+}
+
+/// Round a column on one grid, preserving NaT and validating the step once.
+// Let datetime columns specialize the calculation for their constant UTC zone.
+#[inline]
+pub fn round_wall_values(values: &[i64], tz: &Tz, unit_ns: i64, mode: Rounding) -> Result<Vec<i64>> {
+    let unit = wall_step(unit_ns)?;
+    let mut out = crate::reserve_rows(values.len(), "rounded datetime values")?;
+    for &ns in values {
+        out.push(if ns == NAT { ns } else { round_on_grid(ns, tz, unit, mode)? });
+    }
+    Ok(out)
+}
+
+fn wall_step(unit_ns: i64) -> Result<i128> {
+    if unit_ns <= 0 {
+        return Err(VolasError::Value("a wall-clock rounding step must be positive".into()));
+    }
+    Ok(i128::from(unit_ns))
+}
+
+#[inline(always)]
+fn round_on_grid(ns: i64, tz: &Tz, unit: i128, mode: Rounding) -> Result<i64> {
     let off = tz.offset_secs_at(ns) as i128 * NS_PER_SEC as i128;
     let wall = ns as i128 + off;
-    let unit = unit_ns as i128;
     let floor = wall.div_euclid(unit) * unit;
     let rounded = match mode {
         Rounding::Floor => floor,
@@ -315,8 +337,8 @@ pub fn timedelta64_to_ns(value: i64, unit: &str, count: i64) -> Result<i64> {
 }
 
 /// The epoch units [`epoch_to_ns`] / [`epoch_to_ns_f64`] accept.
-fn epoch_unit(unit: &str) -> Result<&str> {
-    epoch_scale(unit).map(|_| unit)
+pub fn validate_epoch_unit(unit: &str) -> Result<()> {
+    epoch_scale(unit).map(|_| ())
 }
 
 /// The nanoseconds in one epoch `unit` (`"s"` / `"ms"` / `"us"` / `"ns"`).
@@ -337,7 +359,7 @@ fn epoch_scale(unit: &str) -> Result<i128> {
 /// numeric timestamp. An unknown unit is a `Value` error; an instant outside the
 /// datetime64[ns] range (or on the `NaT` sentinel) an `Overflow` error.
 pub fn epoch_to_ns(value: i64, unit: &str) -> Result<i64> {
-    instant_wide(fixed_unit_ns(value, epoch_unit(unit)?, 1)?)
+    instant_wide(i128::from(value) * epoch_scale(unit)?)
         .map_err(|_| epoch_out_of_range(value, unit))
 }
 
@@ -370,7 +392,8 @@ pub fn epoch_to_ns_f64(value: f64, unit: &str) -> Result<i64> {
     };
     magnitude
         .map(|v| if value.is_sign_negative() { -v } else { v })
-        .map_or(Err(out_of_range()), instant_wide)
+        .ok_or_else(out_of_range)
+        .and_then(instant_wide)
         .map_err(|_| epoch_out_of_range(value, unit))
 }
 
@@ -422,7 +445,8 @@ pub fn epoch_text_to_ns(text: &str, unit: &str) -> Result<i64> {
     };
     magnitude
         .map(|v| if neg { -v } else { v })
-        .map_or(Err(out_of_range()), instant_wide)
+        .ok_or_else(out_of_range)
+        .and_then(instant_wide)
         .map_err(|_| epoch_out_of_range(t, unit))
 }
 
