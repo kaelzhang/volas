@@ -509,7 +509,7 @@ mod tests {
     #[test]
     fn dropping_a_directive_or_renaming_its_raw_input_restores_the_resulting_series() {
         let df = continued();
-        let dropped = df.drop_columns(&["m".into()]).unwrap();
+        let dropped = df.drop_columns(&["m".into()], |_, _| true).unwrap();
         let saved = round_trip_role_change(&dropped);
         assert_eq!((dropped.names(), saved.origin, saved.lead_rows), (&["x".to_string()][..], 4, 0));
         assert!(saved.computed.is_empty());

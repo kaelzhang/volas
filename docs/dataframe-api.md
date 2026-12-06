@@ -641,9 +641,9 @@ A frame derived from another either **continues its series** or **starts a new o
   history before its rows. New directives start at computation position zero on the
   projection's own rows; index labels are preserved. A failed projection leaves the
   source frame, including its caches and freshness, unchanged.
-- A **column removal** — `drop(axis=1)` — removes the columns it names and keeps everything
-  else as it is: the remaining cached columns stay cached and continue, and the rows only
-  the removed ones read before the first row are released.
+- A **column removal** (`drop(axis=1)`) keeps the other columns' values. A cached directive
+  whose input is removed becomes plain data, including if that input is later added back.
+  Caches with all their inputs keep continuing and only their required history is retained.
 - **Every other derivation is a new series**: a selection of rows that are not consecutive
   or not in order (a mask with gaps, `iloc[[0, 2, 5]]`, a valid descending integer/string index,
   `nlargest`), `astype`, `rename`, `set_index` / `reset_index`, a new `index=` or `dtype=`,

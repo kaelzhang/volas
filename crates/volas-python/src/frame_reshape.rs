@@ -183,6 +183,7 @@ impl PyDataFrame {
 
     /// Drop rows by index label (`axis=0`) or columns by name (`axis=1`) —
     /// returns a new DataFrame. Row labels are parsed against the index kind.
+    /// A retained cached directive whose input column is removed becomes plain data.
     #[pyo3(signature = (labels, axis = 0, errors = "raise"))]
     pub(crate) fn drop<'py>(
         slf: &Bound<'py, Self>,
@@ -223,8 +224,9 @@ impl PyDataFrame {
                         Err(_) => return Err(PyKeyError::new_err(format!("[{n:?}] not found in axis")).into()),
                     }
                 }
-                // a column removal: continues the source series, remaining cached ones continuing
-                let inner = view.derive_data(Derivation::Continue)?.drop_columns(&drop_names).map_err(pyerr)?;
+                let inner = view.derive_data(Derivation::Continue)?.drop_columns(&drop_names, |directive, retained| {
+                    volas_directive::inputs_present(crate::bound_directive(directive), retained)
+                }).map_err(pyerr)?;
                 return Ok(pf.derive_frame(inner, Derivation::Continue, TfDerivation::Project)?);
             }
             let index = df.index();

@@ -314,8 +314,8 @@ in the index's time zone. An out-of-range endpoint raises `OverflowError` for
 A **column** selection
 (`df[['close', 'ma:5']]`, `df.loc[:, cols]`) and a value transform (`fillna`, `abs`,
 `where`, …) give plain data columns, as pandas does: a cached directive column becomes
-its values and is never continued afterwards. `drop(axis=1)` only removes the columns it
-names: the remaining cached columns keep continuing.
+its values and is never continued afterwards. With `drop(axis=1)`, a retained cached
+directive becomes plain data when an input is removed. Caches with all their inputs continue.
 
 Datetime labels must strictly increase and contain no NaT at every construction
 entry, including `index=`, `set_index`, `read_csv(index_col=...)` and `from_pandas`.

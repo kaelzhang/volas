@@ -66,7 +66,7 @@ fn a_multi_column_float_lead_keeps_copied_history_after_writes_and_drops() {
         df.set_column("open", Column::f64(vec![0.0; 100])).unwrap();
         drop(df);
         tail.set_column("open", Column::f64(vec![7.0; rows])).unwrap();
-        let dropped = tail.drop_columns(&["close".into()]).unwrap();
+        let dropped = tail.drop_columns(&["close".into()], |_, _| true).unwrap();
         assert_eq!(lead_of(&dropped, "open"), vec![1087.0, 1088.0, 1089.0]);
         assert_eq!(dropped.column("open").unwrap().to_f64_vec().unwrap(), vec![7.0; rows]);
     }
@@ -241,7 +241,7 @@ fn a_lead_shrinks_with_the_columns_that_read_it() {
     let tail = df.rows(90, 100, &NoReplay).unwrap();
     assert_eq!(tail.lead_rows(), 90);
     // a column removal keeps the others cached, its lead trimmed to what they read
-    let dropped = tail.drop_columns(&["kcw".to_string(), "nope".to_string()]).unwrap();
+    let dropped = tail.drop_columns(&["kcw".to_string(), "nope".to_string()], |_, _| true).unwrap();
     assert_eq!((dropped.lead_rows(), dropped.is_computed("ema"), dropped.has_column("kcw")), (3, true, false));
     assert_eq!(lead(&dropped), vec![87.0, 88.0, 89.0]);
     assert_eq!(dropped.computed_checkpoint("ema").map(|cp| cp.at), Some(89));

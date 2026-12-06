@@ -16,6 +16,7 @@ pub mod types;
 
 pub use bind::{bind_command, bind_form, bind_frame, bind_frame_resolved, canonical_data_name, check_bare, is_bare_command, uses_bare_command, uses_command_shadow};
 pub use exec::execute;
+pub use exec_resume::inputs_present;
 pub use parser::{parse, parse_cst};
 pub use replay::{checkpoint_at, refresh_frame, resume_states, states_at, uses_default_series, Replayer, ResumeStates};
 pub use stringify::stringify;

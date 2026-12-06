@@ -87,7 +87,7 @@ fn lead_trimmed_continuation_and_led_return_memory_errors_atomically() {
     assert_eq!(sub.lead_rows(), full_lead);
 
     // drop_columns triggers Lead::trimmed(3) -> MemoryError, no panic.
-    assert!(matches!(sub.drop_columns(&["ma_long".to_string()]), Err(VolasError::Memory(_))));
+    assert!(matches!(sub.drop_columns(&["ma_long".to_string()], |_, _| true), Err(VolasError::Memory(_))));
 
     // set_column on ma_long triggers Lead::trimmed(3) -> MemoryError, frame unchanged.
     assert!(matches!(sub.set_column("ma_long", Column::f64(vec![9.0])), Err(VolasError::Memory(_))));

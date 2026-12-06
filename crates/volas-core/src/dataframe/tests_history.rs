@@ -754,11 +754,11 @@ fn raw_checkpoint_count_tracks_every_transition_removal_copy_and_restore() {
     assert!(guarded(&restored));
 
     // drop_columns: dropping state column or one of two raw columns keeps guard; dropping the last lifts it.
-    let drop_s = df.drop_columns(&["s".into()]).unwrap();
+    let drop_s = df.drop_columns(&["s".into()], |_, _| true).unwrap();
     assert!(guarded(&drop_s));
-    let drop_a = drop_s.drop_columns(&["a".into()]).unwrap();
+    let drop_a = drop_s.drop_columns(&["a".into()], |_, _| true).unwrap();
     assert!(guarded(&drop_a));
-    let drop_b = drop_a.drop_columns(&["b".into()]).unwrap();
+    let drop_b = drop_a.drop_columns(&["b".into()], |_, _| true).unwrap();
     assert!(!guarded(&drop_b));
 
     // Removing raw columns via invalidate_computed_on_write, set_column, cell write, and set_computed overwrite.

@@ -594,7 +594,8 @@ class DataFrame:
         adjust: bool = ...,
         ignore_na: bool = ...,
     ) -> EwmFrame: ...
-    def drop(self, labels: list[Any], axis: SupportsIndex = ..., errors: str = ...) -> DataFrame: ...
+    def drop(self, labels: list[Any], axis: SupportsIndex = ..., errors: str = ...) -> DataFrame:
+        """Drop rows or columns. A retained cache missing an input becomes plain data."""
     # A frame with cached directives raises OverflowError if its new absolute end exceeds 2**53.
     # A rejected time_frame batch or same-period MemoryError leaves the frame and open period unchanged.
     # Dicts on an integer index supply an int64 label via __index__, with bools excluded.
