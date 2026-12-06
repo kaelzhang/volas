@@ -19,7 +19,16 @@ use volas_core::{Column, ColumnView, Series};
 
 use crate::series::PySeries;
 
-fn window_err(err: w::WindowError) -> PyErr { PyValueError::new_err(err.to_string()) }
+pub(crate) fn validate_ewm_sum(adjust: bool) -> PyResult<()> {
+    if !adjust {
+        return Err(PyValueError::new_err(
+            "ewm sum is not implemented with adjust=False (pandas raises too)",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn window_err(err: w::WindowError) -> PyErr { PyValueError::new_err(err.to_string()) }
 
 /// Resolve pandas's four exclusive EW decay spellings to the smoothing factor.
 pub(crate) fn resolve_alpha(
@@ -487,11 +496,7 @@ impl PyEwm {
     /// Exponentially-weighted (un-normalized) sum; like pandas, only defined
     /// for `adjust=True`.
     pub(crate) fn sum(&self) -> PyResult<PySeries> {
-        if !self.adjust {
-            return Err(PyValueError::new_err(
-                "ewm sum is not implemented with adjust=False (pandas raises too)",
-            ));
-        }
+        validate_ewm_sum(self.adjust)?;
         self.wrap(w::ewm_sum(
             &self.data()?,
             self.alpha,

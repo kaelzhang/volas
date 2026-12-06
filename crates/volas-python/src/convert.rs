@@ -89,10 +89,7 @@ pub(crate) fn position_key(key: &Bound<'_, PyAny>) -> PyResult<Option<isize>> {
         return saturated_integer(key);
     }
     if is_bool_scalar(key) {
-        return Err(PyTypeError::new_err(
-            "a boolean is not a row position; select rows with an integer or a boolean mask \
-             (a list, array or Series of bools)",
-        ));
+        return Err(boolean_position_error("row"));
     }
     if crate::coerce::is_masked_numpy_scalar(key)? {
         return Err(masked_position());
@@ -237,6 +234,25 @@ impl<'py> FromPyObject<'_, 'py> for Position {
                 ob.get_type().name()?
             ))),
         }
+    }
+}
+
+pub(crate) fn boolean_position_error(axis: &str) -> PyErr {
+    PyTypeError::new_err(format!(
+        "a boolean is not a {axis} position; use an integer or a boolean mask (a list, array or Series of bools)"
+    ))
+}
+
+pub(crate) struct ColumnPosition(pub(crate) isize);
+
+impl<'py> FromPyObject<'_, 'py> for ColumnPosition {
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        if is_bool_scalar(&ob) {
+            return Err(boolean_position_error("column"));
+        }
+        Position::extract(ob).map(|p| Self(p.0))
     }
 }
 

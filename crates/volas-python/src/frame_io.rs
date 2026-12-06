@@ -205,7 +205,7 @@ fn fill_na_2d<'py>(
     na_value: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     if let (Some(m), Some(nv)) = (mask, na_value) {
-        arr.set_item(m, nv)?;
+        crate::numpy_export::set_numpy_missing(&arr, m, nv)?;
     }
     Ok(arr)
 }

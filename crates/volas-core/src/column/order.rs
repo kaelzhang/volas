@@ -624,6 +624,9 @@ impl Column {
     /// before allocating, leaving `self` unchanged on refusal.
     pub(crate) fn scatter_assignable(&mut self, positions: &[usize], src: &Column) -> Result<()> {
         if let (Column { data: ColumnData::Str(v, val) }, Column { data: ColumnData::Str(s, sv) }) = (&*self, src) {
+            if positions.is_empty() {
+                return Ok(());
+            }
             let (rebuilt, next_val) = scatter_str(v, val, positions, s, sv)?;
             *self = Column { data: ColumnData::Str(rebuilt, next_val) };
             return Ok(());

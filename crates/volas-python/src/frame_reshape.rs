@@ -78,9 +78,8 @@ impl PyDataFrame {
             inner: Series::new(None, Column::bool(dup), Arc::clone(df.index())).map_err(pyerr)?,
         })
     }
-    /// The first (smallest-position) mode of each column, as a 1-row frame.
-    /// (pandas pads multi-modal columns into extra rows; volas keeps the single
-    /// deterministic first mode per column — documented divergence.)
+    /// The mode of each column as a one-row frame, choosing the smallest value
+    /// among tied modes.
     pub(crate) fn mode(&self) -> PyResult<PyDataFrame> {
         let view = self.read()?;
         let df = view.as_ref();

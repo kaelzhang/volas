@@ -437,15 +437,15 @@ fn clip_preserves_dtype_or_promotes() {
     use DType::{F64, I64};
     // f64: both bounds, lo-only, hi-only, no bounds, NaN passthrough
     assert!(Column::f64(vec![-1.0, 1.0, 3.0, f64::NAN])
-        .clip(Some(0.0), Some(2.0))
+        .clip(Some(ClipBound::Float(0.0)), Some(ClipBound::Float(2.0)))
         .unwrap()
         .equals(&Column::f64(vec![0.0, 1.0, 2.0, f64::NAN])));
     assert_eq!(
-        Column::f64(vec![-1.0, 5.0]).clip(Some(0.0), None).unwrap(),
+        Column::f64(vec![-1.0, 5.0]).clip(Some(ClipBound::Float(0.0)), None).unwrap(),
         Column::f64(vec![0.0, 5.0])
     );
     assert_eq!(
-        Column::f64(vec![-1.0, 5.0]).clip(None, Some(2.0)).unwrap(),
+        Column::f64(vec![-1.0, 5.0]).clip(None, Some(ClipBound::Float(2.0))).unwrap(),
         Column::f64(vec![-1.0, 2.0])
     );
     assert_eq!(
@@ -455,31 +455,31 @@ fn clip_preserves_dtype_or_promotes() {
     // i64 with integral bounds stays int
     assert_eq!(
         Column::i64(vec![1, 5, 9])
-            .clip(Some(2.0), Some(8.0))
+            .clip(Some(ClipBound::Float(2.0)), Some(ClipBound::Float(8.0)))
             .unwrap(),
         Column::i64(vec![2, 5, 8])
     );
     // i64 with a non-integral bound promotes to float (pandas)
-    let p = Column::i64(vec![1, 5, 9]).clip(Some(2.5), None).unwrap();
+    let p = Column::i64(vec![1, 5, 9]).clip(Some(ClipBound::Float(2.5)), None).unwrap();
     assert_eq!(p.dtype(), F64);
     assert_eq!(p, Column::f64(vec![2.5, 5.0, 9.0]));
     let _ = I64;
     // bool stays bool: clip(F,T) no-op, clip(T,T) forces true, clip(F,F) forces false
     assert_eq!(
         Column::bool(vec![true, false])
-            .clip(Some(0.0), Some(1.0))
+            .clip(Some(ClipBound::Float(0.0)), Some(ClipBound::Float(1.0)))
             .unwrap(),
         Column::bool(vec![true, false])
     );
     assert_eq!(
         Column::bool(vec![true, false])
-            .clip(Some(1.0), Some(1.0))
+            .clip(Some(ClipBound::Float(1.0)), Some(ClipBound::Float(1.0)))
             .unwrap(),
         Column::bool(vec![true, true])
     );
     assert_eq!(
         Column::bool(vec![true, false])
-            .clip(Some(0.0), Some(0.0))
+            .clip(Some(ClipBound::Float(0.0)), Some(ClipBound::Float(0.0)))
             .unwrap(),
         Column::bool(vec![false, false])
     );
@@ -620,10 +620,10 @@ fn f32_i32_columns() {
     );
     assert_eq!(i.round(-1).unwrap().dtype(), DType::I32);
     assert_eq!(
-        f.clip(Some(2.0), Some(3.0)).unwrap(),
+        f.clip(Some(ClipBound::Float(2.0)), Some(ClipBound::Float(3.0))).unwrap(),
         Column::f32(vec![2.0, 2.5, 3.0])
     );
-    assert_eq!(i.clip(Some(2.0), Some(3.0)).unwrap().dtype(), DType::I32);
+    assert_eq!(i.clip(Some(ClipBound::Float(2.0)), Some(ClipBound::Float(3.0))).unwrap().dtype(), DType::I32);
     // binary: same-dtype preserves
     assert_eq!(
         f.binary(&f, BinOp::Add).unwrap(),

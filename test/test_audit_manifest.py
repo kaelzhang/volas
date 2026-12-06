@@ -39,7 +39,7 @@ CLASSIFICATION: dict[str, dict[str, str]] = {
         **_ops(_COMPARE, subject="binary operations"),
         "__new__": "construction", "__getitem__": "indexing", "__setitem__": "indexing",
         "__hash__": "ignore:object identity", "__bool__": "metadata", "__len__": "metadata",
-        "__contains__": "metadata", "__iter__": "metadata", "__repr__": "metadata", "__str__": "metadata",
+        "__contains__": "metadata", "__iter__": "metadata", "__array_priority__": "binary operations", "__repr__": "metadata", "__str__": "metadata",
         "_repr_html_": "metadata", "to_string": "metadata",
         "abs": "elementwise", "round": "elementwise", "clip": "elementwise", "cumsum": "elementwise", "cummax": "elementwise",
         "cummin": "elementwise", "cumprod": "elementwise", "shift": "elementwise", "diff": "elementwise", "ffill": "elementwise", "bfill": "elementwise",
@@ -80,7 +80,8 @@ CLASSIFICATION: dict[str, dict[str, str]] = {
         **_ops(_COMPARE, _ARITH, _LOGIC, subject="binary operations"),
         "__new__": "ignore:no public Series constructor", "__getitem__": "indexing", "__setitem__": "indexing",
         "__hash__": "ignore:object identity", "__bool__": "metadata", "__len__": "metadata",
-        "__array__": "conversion and interchange", "__repr__": "metadata", "__str__": "metadata", "to_string": "metadata",
+        "__array__": "conversion and interchange", "__array_priority__": "binary operations",
+        "__contains__": "indexing", "__iter__": "metadata", "__reversed__": "metadata", "__repr__": "metadata", "__str__": "metadata", "to_string": "metadata",
         "abs": "elementwise", "round": "elementwise", "clip": "elementwise", "cumsum": "elementwise", "cummax": "elementwise",
         "cummin": "elementwise", "cumprod": "elementwise", "shift": "elementwise", "diff": "elementwise", "ffill": "elementwise", "bfill": "elementwise",
         "acos": "elementwise", "asin": "elementwise", "atan": "elementwise", "ceil": "elementwise", "cos": "elementwise", "cosh": "elementwise",
@@ -116,11 +117,14 @@ CLASSIFICATION: dict[str, dict[str, str]] = {
     },
     "Row": {
         "__new__": "ignore:no public Row constructor",
-        "__getitem__": "Row", "name": "Row", "to_numpy": "Row", "to_dict": "Row",
+        **{m: "Row" for m in ("__eq__", "__ne__", "__len__", "__iter__", "__contains__", "get", "keys", "values", "items")},
+        **_ops(_COMPARE - {"__eq__", "__ne__"}, subject="ignore:Row ordering is unsupported"),
+        "__hash__": "ignore:unhashable mapping", "__getitem__": "Row", "name": "Row", "to_numpy": "Row", "to_dict": "Row",
         "__repr__": "metadata", "__str__": "metadata", "to_string": "metadata",
     },
     "Timestamp": {
         **_ops(_COMPARE, subject="datetime scalars"),
+        "__array_priority__": "datetime scalars",
         "__add__": "datetime scalars", "__sub__": "datetime scalars", "__radd__": "datetime scalars", "__rsub__": "datetime scalars",
         "__new__": "construction", "__hash__": "datetime scalars", "__repr__": "metadata", "__str__": "metadata",
         "year": "datetime scalars", "month": "datetime scalars", "day": "datetime scalars", "hour": "datetime scalars", "minute": "datetime scalars",
@@ -152,8 +156,10 @@ CLASSIFICATION: dict[str, dict[str, str]] = {
     "DataFrameLoc": {"__getitem__": "indexing", "__setitem__": "indexing", "__new__": "ignore:accessor"},
     "DataFrameIat": {"__getitem__": "indexing", "__setitem__": "indexing", "__new__": "ignore:accessor"},
     "DataFrameAt": {"__getitem__": "indexing", "__setitem__": "indexing", "__new__": "ignore:accessor"},
-    "SeriesILoc": {"__getitem__": "indexing", "__new__": "ignore:accessor"},
-    "SeriesLoc": {"__getitem__": "indexing", "__new__": "ignore:accessor"},
+    "SeriesILoc": {"__getitem__": "indexing", "__setitem__": "indexing", "__new__": "ignore:accessor"},
+    "SeriesLoc": {"__getitem__": "indexing", "__setitem__": "indexing", "__new__": "ignore:accessor"},
+    "SeriesIat": {"__getitem__": "indexing", "__setitem__": "indexing", "__new__": "ignore:accessor"},
+    "SeriesAt": {"__getitem__": "indexing", "__setitem__": "indexing", "__new__": "ignore:accessor"},
     # window aggregator results (like the indexers: in the stub for typing, not
     # in the runtime __all__ — reached only through rolling()/expanding()/ewm()).
     "Rolling": {**{m: "window methods" for m in ("count", "nunique", "sum", "mean", "median", "min", "max", "var", "std", "sem", "skew", "kurt", "quantile", "rank", "first", "last")},
@@ -191,7 +197,7 @@ TOPLEVEL = {
 
 _DUNDER_KEEP = set(_COMPARE) | set(_ARITH) | set(_LOGIC) | {
     "__getitem__", "__setitem__", "__bool__", "__len__", "__contains__", "__iter__",
-    "__array__", "__hash__", "__repr__", "__str__", "__new__",
+    "__array__", "__array_priority__", "__reversed__", "__hash__", "__repr__", "__str__", "__new__",
     # Arrow PyCapsule protocol — public interop surface, audited like __array__.
     "__arrow_c_array__", "__arrow_c_schema__", "__arrow_c_stream__",
     # DLPack protocol — zero-copy numeric export, audited like __array__.

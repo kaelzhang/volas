@@ -599,7 +599,8 @@ impl PyDataFrame {
             )));
         }
         let rows: Vec<usize> = mask.iter().enumerate().filter_map(|(i, &m)| m.then_some(i)).collect();
-        let writes = if rows.is_empty() {
+        let writes = if rows.is_empty() || self.inner.width() == 0 {
+            CellScalar::of(value)?.require_supported()?;
             Vec::new()
         } else {
             let pos_bytes = (self.inner.width() as u128)
@@ -664,6 +665,9 @@ impl PyDataFrame {
                 ));
             }
             total_true = total_true.saturating_add(vals.iter().filter(|&&m| m).count() as u128);
+        }
+        if total_true == 0 {
+            CellScalar::of(value)?.require_supported()?;
         }
         let pos_bytes = total_true.saturating_mul(std::mem::size_of::<usize>() as u128);
         volas_core::admit_bytes(self.inner.width(), pos_bytes, "cell-write positions")

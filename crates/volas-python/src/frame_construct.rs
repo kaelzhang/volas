@@ -337,8 +337,13 @@ impl PyDataFrame {
     }
 
     /// `name in df` — whether a column exists (exact name or equivalent directive spelling).
-    pub(crate) fn __contains__(&self, key: &str) -> bool {
-        Self::column_position(&self.inner, key).is_ok()
+    pub(crate) fn __contains__(&self, key: &Bound<'_, PyAny>) -> bool {
+        key.extract::<&str>().is_ok_and(|name| Self::column_position(&self.inner, name).is_ok())
+    }
+
+    #[classattr]
+    fn __array_priority__() -> f64 {
+        1000.0
     }
 
     /// `for x in df` — iterate the column names (pandas semantics).

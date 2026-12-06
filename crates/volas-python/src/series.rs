@@ -3,9 +3,8 @@
 use volas_core::ColumnView;
 use std::sync::Arc;
 
-use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PySlice;
 use volas_core::{Column, DType, Series};
 use volas_numeric::moments;
 
@@ -33,6 +32,13 @@ use crate::*;
 #[pyclass(name = "Series", module = "volas_rs")]
 pub struct PySeries {
     pub(crate) inner: Series,
+}
+
+pub(crate) fn validate_quantile(q: f64) -> PyResult<()> {
+    if !(0.0..=1.0).contains(&q) {
+        return Err(PyValueError::new_err("quantile: q must be in [0, 1]"));
+    }
+    Ok(())
 }
 
 impl PySeries {
@@ -100,9 +106,6 @@ impl PySeries {
     }
     /// The `q`-quantile as a raw f64 (linear interpolation, NaN-skipping).
     pub(crate) fn quantile_f64(&self, q: f64) -> PyResult<f64> {
-        if !(0.0..=1.0).contains(&q) {
-            return Err(PyValueError::new_err("quantile: q must be in [0, 1]"));
-        }
         let mut v = non_nan(self.inner.data(), "quantile")?;
         if v.is_empty() {
             return Ok(f64::NAN);
@@ -182,28 +185,6 @@ impl PySeries {
     /// dtype (int / bool / str / datetime / float). Shared by `ffill` / `bfill`.
     pub(crate) fn fill_dir(&self, forward: bool) -> PyResult<PySeries> {
         col_to_series(&self.inner, self.inner.data().fill_dir(forward).map_err(pyerr)?)
-    }
-}
-
-/// `series.iloc[...]` positional indexer.
-#[pyclass(module = "volas_rs")]
-pub struct SeriesILoc {
-    pub(crate) inner: Series,
-}
-
-#[pymethods]
-impl SeriesILoc {
-    pub(crate) fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        if let Some(i) = position_key(key)? {
-            let i = norm_idx(i, self.inner.len())?;
-            return np_scalar_to_py(py, self.inner.data(), i);
-        }
-        if let Ok(slice) = key.cast::<PySlice>() {
-            return Ok(Py::new(py, slice_series(&self.inner, slice)?)?.into_any());
-        }
-        Err(PyIndexError::new_err(
-            "iloc key must be an integer or slice",
-        ))
     }
 }
 

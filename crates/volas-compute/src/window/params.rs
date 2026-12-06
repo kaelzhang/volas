@@ -48,7 +48,8 @@ pub(super) fn validate_pair(x: &[f64], y: &[f64]) -> Result<(), WindowError> {
     Ok(())
 }
 
-pub(super) fn validate_quantile(q: f64, interpolation: &str) -> Result<(), WindowError> {
+/// Validate the quantile arguments independently of the data.
+pub fn validate_quantile(q: f64, interpolation: &str) -> Result<(), WindowError> {
     if !matches!(interpolation, "linear" | "lower" | "higher" | "nearest" | "midpoint") {
         return Err(WindowError::Interpolation(interpolation.into()));
     }
@@ -56,7 +57,8 @@ pub(super) fn validate_quantile(q: f64, interpolation: &str) -> Result<(), Windo
     Ok(())
 }
 
-pub(super) fn validate_rank(method: &str) -> Result<(), WindowError> {
+/// Validate the rank arguments independently of the data.
+pub fn validate_rank(method: &str) -> Result<(), WindowError> {
     if !matches!(method, "average" | "min" | "max") { return Err(WindowError::Rank(method.into())); }
     Ok(())
 }

@@ -17,8 +17,8 @@ mod params;
 mod range;
 mod ewm;
 pub use ewm::{ewm_corr, ewm_cov, ewm_mean, ewm_std, ewm_var};
-pub use params::{validate_alpha, validate_window, WindowError};
-use params::{validate_pair, validate_quantile, validate_rank};
+pub use params::{validate_alpha, validate_quantile, validate_rank, validate_window, WindowError};
+use params::validate_pair;
 
 use volas_numeric::exact::Center;
 use volas_numeric::exact::{comoment, square_terms, Csum};

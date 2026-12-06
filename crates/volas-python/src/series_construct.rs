@@ -58,7 +58,7 @@ impl PySeries {
 
     /// Positional (integer-location) accessor: ``s.iloc[i]`` returns the i-th
     /// value (negative indices count from the end); ``s.iloc[a:b]`` returns a
-    /// sub-series. Read-only.
+    /// sub-series. Selections also support assignment.
     ///
     /// Usage::
     ///
@@ -66,24 +66,20 @@ impl PySeries {
     ///     s.iloc[-1]     # last value
     ///     s.iloc[1:4]    # a sub-series
     #[getter]
-    pub(crate) fn iloc(&self) -> SeriesILoc {
-        SeriesILoc {
-            inner: self.inner.clone(),
-        }
+    pub(crate) fn iloc(slf: Bound<'_, Self>) -> SeriesILoc {
+        SeriesILoc { parent: slf.unbind() }
     }
 
     /// Label-based accessor: ``s.loc[label]`` returns the value at an index
-    /// label; ``s.loc[a:b]`` returns the (stop-inclusive) label slice. Read-only.
+    /// label; ``s.loc[a:b]`` returns the (stop-inclusive) label slice. Selections also support assignment.
     ///
     /// Usage::
     ///
     ///     s.loc[20210104]              # by integer label
     ///     s.loc['2021-01-04':'2021-02-01']  # inclusive datetime slice
     #[getter]
-    pub(crate) fn loc(&self) -> SeriesLoc {
-        SeriesLoc {
-            inner: self.inner.clone(),
-        }
+    pub(crate) fn loc(slf: Bound<'_, Self>) -> SeriesLoc {
+        SeriesLoc { parent: slf.unbind() }
     }
 
     /// The shape as a 1-tuple `(len,)` (pandas `Series.shape`).
@@ -154,26 +150,26 @@ impl PySeries {
 
     /// Scalar positional accessor (pandas `iat`): `s.iat[i]` == `s.iloc[i]`.
     #[getter]
-    pub(crate) fn iat(&self) -> SeriesILoc {
-        SeriesILoc { inner: self.inner.clone() }
+    pub(crate) fn iat(slf: Bound<'_, Self>) -> SeriesIat {
+        SeriesIat { parent: slf.unbind() }
     }
 
     /// Scalar label accessor (pandas `at`): `s.at[label]` == `s.loc[label]`.
     #[getter]
-    pub(crate) fn at(&self) -> SeriesLoc {
-        SeriesLoc { inner: self.inner.clone() }
+    pub(crate) fn at(slf: Bound<'_, Self>) -> SeriesAt {
+        SeriesAt { parent: slf.unbind() }
     }
 
     /// The datetime accessor (pandas `Series.dt`): per-element calendar
     /// components / predicates / names / floor-ceil-round, on a
     /// `datetime64[ns]` Series only.
     #[getter]
-    pub(crate) fn dt(&self) -> PyResult<crate::dt::PyDt> {
-        if !matches!(self.inner.data().view(), ColumnView::Datetime(_)) {
+    pub(crate) fn dt(slf: Bound<'_, Self>) -> PyResult<crate::dt::PyDt> {
+        if !matches!(slf.try_borrow()?.inner.data().view(), ColumnView::Datetime(_)) {
             return Err(pyo3::exceptions::PyAttributeError::new_err(
                 "Can only use .dt accessor with datetimelike values",
             ));
         }
-        Ok(crate::dt::PyDt { series: self.inner.clone() })
+        Ok(crate::dt::PyDt { parent: slf.unbind() })
     }
 }

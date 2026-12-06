@@ -4,6 +4,92 @@
 use super::*;
 use volas_numeric::decimal;
 
+/// Numeric clip bound with its integer origin preserved until the output dtype is known.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ClipBound {
+    Integer(i64),
+    Float(f64),
+    /// The exact float64 encoding of an integer outside int64.
+    WideInteger(f64),
+}
+
+impl std::fmt::Display for ClipBound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Integer(i) => i.fmt(f),
+            Self::Float(x) | Self::WideInteger(x) => x.fmt(f),
+        }
+    }
+}
+
+impl ClipBound {
+    fn is_nan(self) -> bool {
+        matches!(self, Self::Float(x) if x.is_nan())
+    }
+
+    fn compare(self, other: Self) -> Option<std::cmp::Ordering> {
+        match (self, other) {
+            (Self::Integer(a), Self::Integer(b)) => Some(a.cmp(&b)),
+            (Self::Integer(a), Self::Float(b) | Self::WideInteger(b)) => cmp_i64_f64(a, b),
+            (Self::Float(a) | Self::WideInteger(a), Self::Integer(b)) => cmp_i64_f64(b, a).map(std::cmp::Ordering::reverse),
+            (Self::Float(a) | Self::WideInteger(a), Self::Float(b) | Self::WideInteger(b)) => a.partial_cmp(&b),
+        }
+    }
+
+    fn integer(self) -> Option<i64> {
+        match self {
+            Self::Integer(i) => Some(i),
+            Self::Float(x) if fits(DType::I64, x) => Some(x as i64),
+            _ => None,
+        }
+    }
+
+    fn float(self) -> Result<f64> {
+        match self {
+            Self::Integer(i) => i64_to_f64_exact(i).ok_or_else(|| {
+                VolasError::DType(format!("{i} is not exactly representable as float64"))
+            }),
+            Self::Float(x) | Self::WideInteger(x) => Ok(x),
+        }
+    }
+
+    fn fits_dtype(self, dtype: DType) -> bool {
+        if self.is_nan() {
+            return true;
+        }
+        match dtype {
+            DType::Bool => matches!(self.integer(), Some(0 | 1)),
+            DType::I32 => self.integer().is_some_and(|i| i32::try_from(i).is_ok()),
+            DType::I64 => self.integer().is_some(),
+            DType::F32 => match self {
+                Self::Integer(i) => i64_to_f32_exact(i).is_some(),
+                Self::Float(x) => f64_to_f32_in_range(x).is_some(),
+                Self::WideInteger(x) => x as f32 as f64 == x,
+            },
+            _ => true,
+        }
+    }
+
+    /// The admitted output dtype for clipping, or `None` for text and datetime.
+    pub fn output_dtype(dtype: DType, lower: Option<Self>, upper: Option<Self>) -> Option<DType> {
+        match dtype {
+            DType::Utf8 | DType::Datetime => None,
+            _ if lower.into_iter().chain(upper).all(|b| b.fits_dtype(dtype)) => Some(dtype),
+            _ => Some(DType::F64),
+        }
+    }
+
+    /// Validate the interval even when there will be no columns to clip.
+    pub fn validate_interval(lower: Option<Self>, upper: Option<Self>) -> Result<()> {
+        if let (Some(lo), Some(hi)) = (lower, upper) {
+            if lo.compare(hi) == Some(std::cmp::Ordering::Greater) {
+                return Err(VolasError::Value(format!("clip lower ({lo}) must be <= upper ({hi})")));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Column {
     /// Cumulative sum (pandas `cumsum`, skipna), dtype-preserving (`bool` -> int64
     /// counting trues). Missing values are skipped and stay missing (NA in → NA out).
@@ -148,44 +234,45 @@ impl Column {
     /// A `NaN` bound is no bound (pandas). A float32 column keeps its dtype only while
     /// every bound lies in the float32 range: a finite bound past it would clamp
     /// finite values to `±inf`, so the result is float64.
-    pub fn clip(&self, lower: Option<f64>, upper: Option<f64>) -> Result<Column> {
-        let (lower, upper) = (lower.filter(|x| !x.is_nan()), upper.filter(|x| !x.is_nan()));
-        match self {
-            Column { data: ColumnData::Bool(v, val) } => {
-                let fits_bool = |bound: Option<f64>| bound.is_none_or(|x| x == 0.0 || x == 1.0);
-                if fits_bool(lower) && fits_bool(upper) {
-                    let force_true = lower == Some(1.0);
-                    let force_false = upper == Some(0.0);
-                    let clipped = v.iter().map(|&b| !force_false && (force_true || b)).collect();
-                    return Ok(Column::bool_masked(clipped, val.clone()));
-                }
-            }
-            Column { data: ColumnData::F64(_) } | Column { data: ColumnData::F32(_) } | Column { data: ColumnData::I64(_, _) } | Column { data: ColumnData::I32(_, _) } => {}
-            other => {
-                return Err(VolasError::DType(format!(
-                    "cannot clip a {} column",
-                    other.dtype()
-                )))
-            }
-        }
-        let bound_fits = |b: Option<f64>| {
-            b.is_none_or(|x| match self.dtype() {
-                DType::F32 => crate::numeric::f64_to_f32_in_range(x).is_some(),
-                dtype => fits(dtype, x),
-            })
+    pub fn clip(&self, lower: Option<ClipBound>, upper: Option<ClipBound>) -> Result<Column> {
+        ClipBound::validate_interval(lower, upper)?;
+        let lower = lower.filter(|b| !b.is_nan());
+        let upper = upper.filter(|b| !b.is_nan());
+        let dtype = self.dtype();
+        let output = ClipBound::output_dtype(dtype, lower, upper).ok_or_else(|| {
+            VolasError::DType(format!("cannot clip a {dtype} column"))
+        })?;
+        let as_int = |b: ClipBound| b.integer().expect("bounds fit the output dtype");
+        let float_bounds = || -> Result<_> {
+            Ok((lower.map(ClipBound::float).transpose()?, upper.map(ClipBound::float).transpose()?))
         };
-        // Stay in dtype when every present bound fits it (float64 always; float32 a
-        // bound in its range; an integer dtype an integral bound it holds); otherwise
-        // the result is float64.
-        let stay = bound_fits(lower) && bound_fits(upper);
-        if stay {
-            let validity = self.validity().cloned().unwrap_or_default();
-            numeric_dispatch!(self, v => Numeric::into_column(clip_vec(v, lower, upper)))
-                .map(|c| c.with_validity(validity))
-        } else {
-            // Promotion maps missing values to NaN before clipping.
-            Ok(Column::f64(clip_vec(&self.to_f64_domain("clip")?, lower, upper)))
-        }
+        Ok(match (&self.data, output) {
+            (ColumnData::Bool(v, validity), DType::Bool) => {
+                let force_true = lower.map(as_int) == Some(1);
+                let force_false = upper.map(as_int) == Some(0);
+                let clipped = v.iter().map(|&b| !force_false && (force_true || b)).collect();
+                Column::bool_masked(clipped, validity.clone())
+            }
+            (ColumnData::I64(v, validity), DType::I64) => {
+                Column::i64_masked(clip_vec(v, lower.map(as_int), upper.map(as_int)), validity.clone())
+            }
+            (ColumnData::I32(v, validity), DType::I32) => {
+                let narrow = |b| as_int(b) as i32;
+                Column::i32_masked(clip_vec(v, lower.map(narrow), upper.map(narrow)), validity.clone())
+            }
+            (ColumnData::F32(v), DType::F32) => {
+                let (lo, hi) = float_bounds()?;
+                Column::f32(clip_vec(v, lo.map(|b| b as f32), hi.map(|b| b as f32)))
+            }
+            (ColumnData::F64(v), _) => {
+                let (lo, hi) = float_bounds()?;
+                Column::f64(clip_vec(v, lo, hi))
+            }
+            _ => {
+                let (lo, hi) = float_bounds()?;
+                Column::f64(clip_vec(&self.to_f64_domain("clip")?, lo, hi))
+            }
+        })
     }
 
     /// Shift values by `n` periods (pandas `shift`), dtype-preserving for every

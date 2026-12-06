@@ -329,9 +329,11 @@ def test_documented_differences():
         df["Zzz"]
     assert "Directive" in type(ei.value).__name__ or isinstance(ei.value, KeyError)
 
-    # (2) a Series from a frame is a read-only projection.
-    with pytest.raises(TypeError):
-        df["A"].iloc[0] = 9.0
+    # (2) a Series edited through its indexer is independent of the source frame.
+    series = df["A"]
+    series.iloc[0] = 9.0
+    assert series.to_list() == [9, 2, 3]
+    assert df["A"].to_list() == [1, 2, 3]
 
     # (3) iloc/loc assignment is single-column; a multi-column block raises.
     with pytest.raises(Exception):

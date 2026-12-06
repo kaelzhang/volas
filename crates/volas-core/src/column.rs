@@ -175,6 +175,7 @@ mod gather;
 pub(crate) mod join;
 mod order;
 mod transform;
+pub use transform::ClipBound;
 
 impl Column {
     pub(crate) fn extent(&self) -> ColumnExtent { ColumnExtent { len: self.len() } }
@@ -772,11 +773,8 @@ fn cum<T: Numeric>(
 }
 
 /// Clamp each element to `[lo, hi]` (either optional); missing passes through.
-/// Bounds are narrowed to `T` losslessly (the caller only stays in an int dtype
-/// when the bounds fit it).
-fn clip_vec<T: Numeric>(v: &[T], lo: Option<f64>, hi: Option<f64>) -> Vec<T> {
-    let lo = lo.and_then(T::try_from_f64);
-    let hi = hi.and_then(T::try_from_f64);
+/// Bounds have already been checked and converted to the column's output dtype.
+fn clip_vec<T: Numeric>(v: &[T], lo: Option<T>, hi: Option<T>) -> Vec<T> {
     v.iter()
         .map(|&x| {
             if x.is_missing() {
@@ -947,7 +945,7 @@ pub use capacity::{admit_column_bytes, na_storage_bytes, sum_column_bytes, Colum
 
 pub mod plan;
 pub use plan::{
-    astype_str_payload_bytes, clip_output_dtype, plan_column_op, AdmittedColumnOps, ColumnOp,
+    astype_str_payload_bytes, plan_column_op, AdmittedColumnOps, ColumnOp,
     ColumnOpAction, ColumnOpPlan, WindowOutputKind,
 };
 

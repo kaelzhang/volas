@@ -10,6 +10,11 @@ use volas_numeric::moments;
 use crate::*;
 use crate::reduction::{self, Axis, NumpyArgs, Of, Over};
 
+pub(crate) fn column_truth(col: &Column, want_any: bool) -> bool {
+    let mut truth = (0..col.len()).filter_map(|i| col.truth_at(i));
+    if want_any { truth.any(|t| t) } else { truth.all(|t| t) }
+}
+
 #[pymethods]
 impl PyDataFrame {
 
@@ -111,6 +116,7 @@ impl PyDataFrame {
     #[pyo3(signature = (q = 0.5, axis = Axis::Index))]
     pub(crate) fn quantile(&self, q: f64, axis: Axis) -> PyResult<PySeries> {
         per_column("quantile", &axis)?;
+        validate_quantile(q)?;
         self.try_reduce_with(|s| s.quantile_f64(q))
     }
     /// Minimum (pandas `df.min()`; numeric columns), in the columns' own dtype: an
@@ -160,7 +166,7 @@ impl PyDataFrame {
     #[pyo3(signature = (axis = Axis::Index, out = None, keepdims = false))]
     pub(crate) fn any(&self, py: Python<'_>, axis: Axis, out: Option<&Bound<'_, PyAny>>, keepdims: bool) -> PyResult<Py<PyAny>> {
         match every_cell("any", &axis, NumpyArgs { dtype: None, out, keepdims })? {
-            Over::EveryCell => self.whole()?.any(py, Axis::Cells, None, false),
+            Over::EveryCell => np_bool(py, self.whole_truth(true)?),
             Over::EachColumn => boxed(py, Self::bool_reduce(&self.read()?, true)?),
         }
     }
@@ -168,7 +174,7 @@ impl PyDataFrame {
     #[pyo3(signature = (axis = Axis::Index, out = None, keepdims = false))]
     pub(crate) fn all(&self, py: Python<'_>, axis: Axis, out: Option<&Bound<'_, PyAny>>, keepdims: bool) -> PyResult<Py<PyAny>> {
         match every_cell("all", &axis, NumpyArgs { dtype: None, out, keepdims })? {
-            Over::EveryCell => self.whole()?.all(py, Axis::Cells, None, false),
+            Over::EveryCell => np_bool(py, self.whole_truth(false)?),
             Over::EachColumn => boxed(py, Self::bool_reduce(&self.read()?, false)?),
         }
     }
@@ -323,6 +329,16 @@ impl PyDataFrame {
         })
     }
 
+    fn whole_truth(&self, want_any: bool) -> PyResult<bool> {
+        let view = self.read()?;
+        let mut cols = view.columns().iter().filter(|c| crate::frame::reduces(c));
+        Ok(if want_any {
+            cols.any(|col| column_truth(col, true))
+        } else {
+            cols.all(|col| column_truth(col, false))
+        })
+    }
+
     /// Per-column truthiness any/all over the numeric / bool columns (a str /
     /// datetime column has no truth value, as `Series.any` raises for it), NA
     /// skipped — the same core truth owner as the Series surface.
@@ -330,9 +346,8 @@ impl PyDataFrame {
         let (mut names, mut vals) = (Vec::new(), Vec::new());
         for (name, c) in df.names().iter().zip(df.columns()) {
             if crate::frame::reduces(c) {
-                let mut truth = (0..c.len()).filter_map(|i| c.truth_at(i));
                 names.push(name.clone());
-                vals.push(if want_any { truth.any(|t| t) } else { truth.all(|t| t) });
+                vals.push(column_truth(c, want_any));
             }
         }
         Ok(PySeries {

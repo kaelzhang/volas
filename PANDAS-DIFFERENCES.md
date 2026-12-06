@@ -564,7 +564,11 @@ squeezed `object` Series:
 `row['col']` and `row.to_dict()` read each cell in its own dtype. A `Row` never
 gains cross-column arithmetic or reductions (those would force the `object`/`float`
 collapse that `iterrows` suffers) — the computation surface is always the column.
-Row iteration is an anti-pattern; vectorise over columns instead.
+A Row is a read-only mapping. Iteration yields column names in frame order.
+`len(row)`, membership and `keys()` use those names, and `dict(row)`,
+`values()` and `items()` expose its typed cells. Equality compares column names
+and cell values independently of the row label. The smallest value among tied
+modes is used in each column of `DataFrame.mode()`.
 
 ### DataFrame selections with cached directives
 
