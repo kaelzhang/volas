@@ -5,6 +5,21 @@ use super::*;
 use crate::tz::{format_offset, parse_offset_seconds};
 
 #[test]
+fn civil_display_propagates_a_writer_error() {
+    use std::fmt::{self, Write};
+
+    struct RefusingWriter;
+    impl Write for RefusingWriter {
+        fn write_str(&mut self, _: &str) -> fmt::Result {
+            Err(fmt::Error)
+        }
+    }
+
+    let stamp = Civil::from_epoch_ns(0);
+    assert_eq!(write!(RefusingWriter, "{stamp}"), Err(fmt::Error));
+}
+
+#[test]
 fn one_strict_offset_grammar() {
     let ok = [("+8", 28_800), ("-08", -28_800), ("+0530", 19_800), ("+052110", 19_270),
         ("+05:30", 19_800), ("-05:21:10", -19_270), ("+8:30", 30_600), ("+23:59:59", 86_399)];

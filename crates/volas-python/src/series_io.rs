@@ -16,7 +16,10 @@ impl PySeries {
     /// The values as a typed NumPy array; `dtype` casts (e.g. `'float32'`). Tracks
     /// `pandas.Series.to_numpy`: an integer `dtype` over missing values **raises** (an
     /// NA has no integer representation) unless `na_value` is given, in which case each
-    /// missing cell is filled with it (the values stay exact for an explicit dtype).
+    /// missing cell is filled with it. When missing integers require default float64
+    /// export, a present integer outside ±2⁵³ raises `TypeError` naming the column.
+    /// Use `dtype='object'` for exact values and missing cells, or `dtype='int64'`
+    /// with an integer fill. An explicit float dtype allows rounding.
     #[pyo3(signature = (dtype = None, na_value = None))]
     pub(crate) fn to_numpy<'py>(
         &self,
@@ -78,6 +81,9 @@ impl PySeries {
     /// `DataFrame.to_pandas`, with the same `dtype_backend` (`'numpy'` /
     /// `'numpy_nullable'`): the values as that method exports a column, the index in
     /// its own zone and the name carried. pandas is imported lazily, here only.
+    /// The `'numpy'` backend promotes integers with missing values to float64
+    /// and raises `TypeError` for a present integer outside ±2⁵³. Use
+    /// `dtype_backend='numpy_nullable'` for exact integers and missing values.
     #[pyo3(signature = (dtype_backend = "numpy"))]
     pub(crate) fn to_pandas<'py>(&self, py: Python<'py>, dtype_backend: &str) -> PyResult<Bound<'py, PyAny>> {
         let nullable = crate::pandas::nullable_backend(dtype_backend)?;

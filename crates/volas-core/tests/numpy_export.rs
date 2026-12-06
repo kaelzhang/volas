@@ -47,6 +47,18 @@ fn row_major_export_ignores_out_of_range_missing_payload() {
 }
 
 #[test]
+fn checked_float_exports_reject_out_of_domain_datetime_nanoseconds() {
+    let epoch = (1 << 53) + 1;
+    let column = Column::datetime(vec![epoch]);
+    assert!(matches!(column.to_f64_vec(), Err(VolasError::DType(_))));
+    assert!(matches!(column.clone().into_f64_vec(), Err(VolasError::DType(_))));
+    let df = DataFrame::new(vec!["when".into()], vec![column], None).unwrap();
+    assert!(matches!(df.to_row_major_f64(), Err(VolasError::DType(message))
+        if message.contains("when") && message.contains(&epoch.to_string())));
+    assert_eq!(df.to_row_major_i64().unwrap(), (vec![epoch], 1, 1));
+}
+
+#[test]
 fn row_major_export_keeps_layout_missing_and_float_bits() {
     let cols = vec![
         Column::f64(vec![-0., f64::from_bits(0xfff8_0000_0000_0024), 1.]),

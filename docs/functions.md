@@ -31,7 +31,8 @@ dtypes — a fast, pandas-subset CSV reader.
   pandas spelling); `True` raises `ValueError`. An absent column name raises `KeyError`,
   including when the file contains only a header. A file with no data row has no label
   to type the index by: its index is an empty integer index (an empty datetime
-  index when the column is parsed as dates).
+  index when the column is parsed as dates). An index selected from a blank
+  header is unnamed. A literal header such as `Unnamed: 0` stays the index name.
 - **na_values?** `str | list[str] | None = None` extra missing-value tokens. A token
   matches a cell exactly as it is written, as in pandas: surrounding whitespace is
   data, so a `" "` cell is the string `" "` (and makes its column text) unless `' '`

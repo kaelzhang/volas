@@ -313,7 +313,10 @@ def test_fill_into_unbounded_frame():
     assert same_exact(out[:, 0], data['close'])
 
 
-@pytest.mark.parametrize('source', ['float64', 'float32', 'int64', 'int64-outside-domain', 'int32', 'bool', 'datetime64[ns]'])
+@pytest.mark.parametrize('source', [
+    'float64', 'float32', 'int64', 'int64-outside-domain', 'int32', 'bool',
+    'datetime64[ns]', 'datetime64[ns]-outside-domain',
+])
 @pytest.mark.parametrize('dest, bits', [(np.float32, np.uint32), (np.float64, np.uint64)])
 @pytest.mark.parametrize('missing', [False, True])
 @pytest.mark.parametrize('window', [None, 3])
@@ -325,20 +328,21 @@ def test_fill_into_native_values_match_float64_export(source, dest, bits, missin
         'int64-outside-domain': [10, -(2**63), 2**62 + 2**38 + 1, 2**63 - 1],
         'int32': [10, -(2**31), 2**24 + 1, 2**31 - 1],
         'bool': [False, True, False, True],
-        'datetime64[ns]': [10, -1, 2**62 + 2**38 + 1, 2**63 - 1],
+        'datetime64[ns]': [10, -(2**53), 2**52 + 2**28 + 1, 2**53],
+        'datetime64[ns]-outside-domain': [10, -1, 2**62 + 2**38 + 1, 2**63 - 1],
     }[source]
-    if source == 'datetime64[ns]':
-        values = np.array(values, dtype=source)
+    dtype = source.removesuffix('-outside-domain')
+    if dtype == 'datetime64[ns]':
+        values = np.array(values, dtype=dtype)
         if missing:
             values[2] = np.datetime64('NaT', 'ns')
     elif missing:
         values[2] = None
-    dtype = 'int64' if source == 'int64-outside-domain' else source
     df = DataFrame({'x': values, 'y': values}, dtype=dtype, window=window,
                    max_lookback=1 if window else None)
     assert df['x'].dtype == dtype
     out = np.full(df.shape, -1, dtype=dest, order='F')[::-1, ::-1]
-    if source == 'int64-outside-domain':
+    if source.endswith('-outside-domain'):
         with pytest.raises(TypeError, match='column "x".*outside the float64-exact range'):
             df.fill_into(out)
         np.testing.assert_array_equal(out, -1)

@@ -550,20 +550,16 @@ impl PyTimestamp {
     }
 
     fn __repr__(&self) -> String {
+        let stamp = datetime::format_timestamp(self.ns, &self.tz, true);
         match &self.tz {
-            Tz::Naive => format!("Timestamp('{}')", datetime::format_ns(self.ns)),
-            other => format!(
-                "Timestamp('{}', tz='{}')",
-                datetime::format_ns_tz(self.ns, other),
-                other.name()
-            ),
+            Tz::Naive => format!("Timestamp('{stamp}')"),
+            other => format!("Timestamp('{stamp}', tz='{}')", other.name()),
         }
     }
 
-    /// The readable wall-clock string (pandas `str(Timestamp)` form) — the
-    /// object form stays in `repr`.
+    /// The wall-clock string, with its UTC offset when timezone-aware.
     fn __str__(&self) -> String {
-        datetime::format_ns_tz(self.ns, &self.tz)
+        datetime::format_timestamp(self.ns, &self.tz, false)
     }
 
     /// Compare with another instant (a Timestamp, a `datetime` / `pd.Timestamp` or

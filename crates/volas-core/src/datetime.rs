@@ -463,48 +463,72 @@ pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
     civil::civil_from_days(days)
 }
 
-/// The `.fff` / `.ffffff` / `.fffffffff` fractional-second suffix for a
-/// sub-second remainder, empty for a whole second. Digits come in groups of
-/// three (ms / µs / ns), pandas-style, so a 123 ms value prints `.123` and a
-/// 123 ns value prints `.000000123` — text output never silently drops
-/// sub-second precision the storage still has.
-fn subsec_suffix(nsub: u32) -> String {
-    if nsub == 0 {
-        String::new()
-    } else if nsub.is_multiple_of(1_000_000) {
-        format!(".{:03}", nsub / 1_000_000)
-    } else if nsub.is_multiple_of(1_000) {
-        format!(".{:06}", nsub / 1_000)
-    } else {
-        format!(".{nsub:09}")
+/// Decimal groups used to display epoch nanoseconds without rounding.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FractionalSeconds {
+    /// Whole seconds, with no fractional suffix.
+    Seconds,
+    /// Three fractional digits.
+    Milliseconds,
+    /// Six fractional digits.
+    Microseconds,
+    /// Nine fractional digits.
+    Nanoseconds,
+}
+
+impl FractionalSeconds {
+    /// The smallest display precision preserving `ns`. NaT has no fraction.
+    pub fn for_instant(ns: i64) -> Self {
+        if ns == NAT || ns % NS_PER_SEC == 0 {
+            Self::Seconds
+        } else if ns % 1_000_000 == 0 {
+            Self::Milliseconds
+        } else if ns % 1_000 == 0 {
+            Self::Microseconds
+        } else {
+            Self::Nanoseconds
+        }
+    }
+
+    fn write(self, formatter: &mut impl std::fmt::Write, nsub: u32) -> std::fmt::Result {
+        match self {
+            Self::Seconds => Ok(()),
+            Self::Milliseconds => write!(formatter, ".{:03}", nsub / 1_000_000),
+            Self::Microseconds => write!(formatter, ".{:06}", nsub / 1_000),
+            Self::Nanoseconds => write!(formatter, ".{nsub:09}"),
+        }
     }
 }
 
 /// Format epoch nanoseconds as `YYYY-MM-DD HH:MM:SS[.fff[fff[fff]]]` (UTC,
-/// naive). Sub-second precision is preserved (see [`subsec_suffix`]).
+/// naive). Sub-second precision is preserved.
 pub fn format_ns(ns: i64) -> String {
-    if ns == i64::MIN {
-        return "NaT".to_string(); // missing instant — not a real 1677 civil date
+    format_wall(ns, 0, FractionalSeconds::for_instant(ns))
+}
+
+/// Format UTC wall time using at least the requested column precision.
+pub fn format_ns_with_fraction(ns: i64, precision: FractionalSeconds) -> String {
+    format_wall(ns, 0, precision.max(FractionalSeconds::for_instant(ns)))
+}
+
+fn format_wall(ns: i64, offset: i32, precision: FractionalSeconds) -> String {
+    if ns == NAT {
+        return "NaT".to_owned();
     }
-    Civil::from_epoch_ns(ns).to_string()
+    let civil = Civil::from_epoch_seconds(
+        ns.div_euclid(NS_PER_SEC) + i64::from(offset),
+        ns.rem_euclid(NS_PER_SEC) as u32,
+    );
+    let mut text = String::with_capacity(35);
+    civil.write_wall(&mut text, precision).expect("writing to a String");
+    text
 }
 
 /// Format epoch nanoseconds as the wall-clock
 /// `YYYY-MM-DD HH:MM:SS[.fff[fff[fff]]]` in `tz` (the human/string form; bulk
 /// numpy export stays UTC). Sub-second precision is preserved like [`format_ns`].
 pub fn format_ns_tz(ns: i64, tz: &Tz) -> String {
-    if ns == i64::MIN {
-        return "NaT".to_string();
-    }
-    if tz.is_utc() {
-        return format_ns(ns);
-    }
-    let (y, mo, d, h, mi, s) = tz.civil_parts(ns);
-    let nsub = ns.rem_euclid(1_000_000_000) as u32;
-    format!(
-        "{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}{}",
-        subsec_suffix(nsub)
-    )
+    format_wall(ns, tz.offset_secs_at(ns), FractionalSeconds::for_instant(ns))
 }
 
 /// The wall-clock civil parts `(year, month, day, hour, minute, second)` of the
@@ -518,11 +542,26 @@ pub fn civil_parts_tz(ns: i64, tz: &Tz) -> (i64, i64, i64, i64, i64, i64) {
 /// identifies the instant on its own (a DST-repeated wall clock stays two distinct
 /// rows), as pandas writes an aware index to CSV. A naive `tz` has no suffix.
 pub fn format_ns_offset(ns: i64, tz: &Tz) -> String {
-    let wall = format_ns_tz(ns, tz);
-    if ns == NAT || !tz.is_aware() {
-        return wall;
+    format_offset_wall(ns, tz, FractionalSeconds::for_instant(ns), ":")
+}
+
+/// Format a scalar timestamp with six or nine fractional digits when needed.
+/// Aware text includes its UTC offset, compact for the object representation.
+pub fn format_timestamp(ns: i64, tz: &Tz, compact_offset: bool) -> String {
+    let precision = match FractionalSeconds::for_instant(ns) {
+        FractionalSeconds::Milliseconds => FractionalSeconds::Microseconds,
+        other => other,
+    };
+    format_offset_wall(ns, tz, precision, if compact_offset { "" } else { ":" })
+}
+
+fn format_offset_wall(ns: i64, tz: &Tz, precision: FractionalSeconds, separator: &str) -> String {
+    let offset = tz.offset_secs_at(ns);
+    let mut wall = format_wall(ns, offset, precision);
+    if ns != NAT && tz.is_aware() {
+        wall.push_str(&crate::tz::format_offset(offset, separator));
     }
-    wall + &crate::tz::format_offset(tz.offset_secs_at(ns), ":")
+    wall
 }
 
 /// Format the instant `ns` as its wall clock in `tz` with a Python / pandas

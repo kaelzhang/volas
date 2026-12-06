@@ -278,18 +278,25 @@ fn iso_weeks(year: i64) -> i64 {
     }
 }
 
-impl fmt::Display for Civil {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Civil {
+    pub(super) fn write_wall(&self, f: &mut impl fmt::Write, precision: super::FractionalSeconds) -> fmt::Result {
         write!(
             f,
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}{}",
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
             self.year,
             self.month,
             self.day,
             self.hour,
             self.minute,
-            self.second,
-            super::subsec_suffix(self.nanosecond)
-        )
+            self.second
+        )?;
+        precision.write(f, self.nanosecond)
+    }
+}
+
+impl fmt::Display for Civil {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let precision = super::FractionalSeconds::for_instant(i64::from(self.nanosecond));
+        self.write_wall(f, precision)
     }
 }

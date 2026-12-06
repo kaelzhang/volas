@@ -533,11 +533,12 @@ impl DataFrame {
 
     /// Flatten to a row-major (C-order) 2-D `f64` buffer for NumPy export,
     /// returning `(data, height, width)`. Missing cells become NaN. A present
-    /// int64 outside the float64 domain raises a dtype error naming the column.
+    /// int64 or datetime epoch nanosecond count outside the float64 domain
+    /// raises a dtype error naming the column.
     pub fn to_row_major_f64(&self) -> Result<(Vec<f64>, usize, usize)> {
         let h = self.height;
         let w = self.columns.len();
-        let mut out = vec![0.0f64; h * w];
+        let mut out = reserve_matrix(0.0f64, h, w)?;
         for (j, c) in self.columns.iter().enumerate() {
             if let Some(col) = c.as_f64() {
                 for (i, &value) in col.iter().enumerate() {
@@ -552,16 +553,15 @@ impl DataFrame {
 
     /// Flatten to a row-major (C-order) 2-D `i64` buffer for an **exact** integer
     /// (or `datetime64[ns]`) NumPy export, returning `(data, height, width)`. A
-    /// datetime column contributes its raw epoch-ns — so sub-2⁵³ ns and `NaT`
-    /// (which stays `i64::MIN`, the datetime64 sentinel) survive, unlike the
-    /// `to_row_major_f64` channel — and an `i64` column its exact value (no
+    /// datetime column contributes its raw epoch-ns, including `NaT`
+    /// (the `i64::MIN` datetime64 sentinel), and an `i64` column its exact value (no
     /// float round-trip past 2⁵³). A float column truncates toward zero. A `str`
     /// column has no integer meaning; the export boundary rejects it before
     /// calling this, so it contributes a `0` placeholder it never reaches.
-    pub fn to_row_major_i64(&self) -> (Vec<i64>, usize, usize) {
+    pub fn to_row_major_i64(&self) -> Result<(Vec<i64>, usize, usize)> {
         let h = self.height;
         let w = self.columns.len();
-        let mut out = vec![0i64; h * w];
+        let mut out = reserve_matrix(0i64, h, w)?;
         for (j, c) in self.columns.iter().enumerate() {
             for i in 0..h {
                 out[i * w + j] = match c {
@@ -575,8 +575,15 @@ impl DataFrame {
                 };
             }
         }
-        (out, h, w)
+        Ok((out, h, w))
     }
+}
+
+fn reserve_matrix<T: Copy>(value: T, height: usize, width: usize) -> Result<Vec<T>> {
+    let cells = height.checked_mul(width).ok_or_else(|| {
+        VolasError::Memory(format!("cannot reserve matrix cells for shape ({height}, {width})"))
+    })?;
+    crate::repeat_rows(value, cells, "matrix cells")
 }
 
 struct RowMajorF64<'a> {

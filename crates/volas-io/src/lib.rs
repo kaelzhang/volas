@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::path::Path;
 
-use volas_core::{datetime, Column, DataFrame, Result, StrBuffer, StrBufferBuilder, Tz, Validity, VolasError};
+use volas_core::{datetime, Column, DataFrame, Index, Result, StrBuffer, StrBufferBuilder, Tz, Validity, VolasError};
 use volas_core::numeric::i64_to_f64_exact;
 
 /// pandas's default missing-value tokens (`STR_NA_VALUES`). A numeric column
@@ -51,7 +51,7 @@ impl Default for ReadCsvOptions {
 /// Read a CSV file into a [`DataFrame`], inferring each column's dtype
 /// (`i64` -> `f64` -> `bool` -> `str`).
 pub fn read_csv(path: impl AsRef<Path>, opts: &ReadCsvOptions) -> Result<DataFrame> {
-    read_csv_table(path, opts)?.into_frame(&[])
+    read_csv_table(path, opts)?.into_frame(&[], None)
 }
 
 /// How a column declared as dates is read from its text tokens.
@@ -70,6 +70,7 @@ pub enum DateParse {
 /// from their own tokens, every other column by inference.
 pub struct CsvTable {
     headers: Vec<String>,
+    blank_headers: Vec<bool>,
     cells: Vec<StrBuffer>,
     na: HashSet<String>,
 }
@@ -84,15 +85,20 @@ impl CsvTable {
     /// column parsed from its tokens (an NA or blank token is `NaT`) BEFORE any
     /// inference could reinterpret it (an all-missing date column as float64, an
     /// epoch token through float64); every other column is inferred. An unknown
-    /// date column name is a `ColumnNotFound` error.
-    pub fn into_frame(self, dates: &[(String, DateParse)]) -> Result<DataFrame> {
+    /// date column name is a `ColumnNotFound` error. An optional index selects
+    /// one column as labels. A blank header gives the index no name.
+    pub fn into_frame(
+        mut self,
+        dates: &[(String, DateParse)],
+        index: Option<(&str, Tz)>,
+    ) -> Result<DataFrame> {
         for (name, _) in dates {
             if !self.headers.contains(name) {
                 return Err(VolasError::ColumnNotFound(name.clone()));
             }
         }
         let na = self.na;
-        let columns = self
+        let mut columns = self
             .headers
             .iter()
             .zip(self.cells)
@@ -101,7 +107,20 @@ impl CsvTable {
                 None => infer_column(cells, &na),
             })
             .collect::<Result<Vec<Column>>>()?;
-        DataFrame::new(self.headers, columns, None)
+        let index = index.map(|(name, tz)| {
+            let pos = self.headers.iter().position(|header| header == name)
+                .ok_or_else(|| VolasError::ColumnNotFound(name.to_owned()))?;
+            let header = self.headers.remove(pos);
+            let labels = columns.remove(pos);
+            let labels = if labels.is_empty() && !dates.iter().any(|(n, _)| n == name) {
+                Column::i64(Vec::new())
+            } else {
+                labels
+            };
+            let name = if self.blank_headers.get(pos) == Some(&true) { None } else { Some(header) };
+            Ok::<_, VolasError>(Index::from_column_tz(&labels, tz)?.with_name(name))
+        }).transpose()?;
+        DataFrame::new(self.headers, columns, index)
     }
 }
 
@@ -140,10 +159,11 @@ pub fn read_csv_table(path: impl AsRef<Path>, opts: &ReadCsvOptions) -> Result<C
 
     // Resolve the header / column count up front so a data-less file still
     // yields the right number of (empty) columns.
-    let mut headers: Vec<String> = if opts.has_header {
-        csv_column_names(rdr.headers().map_err(|e| csv_error(e, path, "bad CSV header"))?)
+    let (mut headers, blank_headers) = if opts.has_header {
+        let record = rdr.headers().map_err(|e| csv_error(e, path, "bad CSV header"))?;
+        (csv_column_names(record), record.iter().map(str::is_empty).collect())
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     let mut ncol = headers.len();
     let mut raw: Vec<StrBufferBuilder> = (0..ncol)
@@ -164,7 +184,7 @@ pub fn read_csv_table(path: impl AsRef<Path>, opts: &ReadCsvOptions) -> Result<C
     if !opts.has_header {
         headers = (0..ncol).map(|i| i.to_string()).collect();
     }
-    Ok(CsvTable { headers, cells: raw.into_iter().map(StrBufferBuilder::finish).collect(), na: na_set })
+    Ok(CsvTable { headers, blank_headers, cells: raw.into_iter().map(StrBufferBuilder::finish).collect(), na: na_set })
 }
 
 /// Disambiguate repeated names while preserving each explicit name's first column.
@@ -587,7 +607,7 @@ mod tests {
             ("t".to_string(), DateParse::Text(Tz::Naive)),
             ("e".to_string(), DateParse::Epoch("ns".into())),
         ];
-        let df = table.into_frame(&dates).unwrap();
+        let df = table.into_frame(&dates, None).unwrap();
         // an all-missing date column is NaT, epoch tokens are exact
         assert_eq!(df.column("t").unwrap().as_datetime().unwrap(), &[datetime::NAT; 2]);
         assert_eq!(
@@ -595,10 +615,10 @@ mod tests {
             &[1_704_067_200_000_000_001, 1_704_067_200_000_000_500]
         );
         let missing = [("nope".to_string(), DateParse::Text(Tz::Utc))];
-        let err = read_csv_table(&path, &ReadCsvOptions::default()).unwrap().into_frame(&missing);
+        let err = read_csv_table(&path, &ReadCsvOptions::default()).unwrap().into_frame(&missing, None);
         assert!(matches!(err, Err(VolasError::ColumnNotFound(_))));
         let text = [("x".to_string(), DateParse::Text(Tz::Utc))];
-        assert!(read_csv_table(&path, &ReadCsvOptions::default()).unwrap().into_frame(&text).is_err());
+        assert!(read_csv_table(&path, &ReadCsvOptions::default()).unwrap().into_frame(&text, None).is_err());
         std::fs::remove_file(&path).ok();
     }
 

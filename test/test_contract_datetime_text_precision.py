@@ -1,8 +1,8 @@
 """Datetime formatting retains nanoseconds (repr / str / to_csv /
 astype('str')) preserves sub-second precision instead of truncating to whole
 seconds, and parsing accepts the same fractional spelling so text output
-round-trips at full nanosecond precision. Digits come in pandas-style groups of
-three (.fff ms / .ffffff µs / .fffffffff ns); a whole second prints bare."""
+round-trips at full nanosecond precision. Scalars use six or nine fractional
+digits; a whole second prints bare."""
 
 import os
 import tempfile
@@ -14,7 +14,7 @@ from volas import DataFrame, Timestamp
 NS = 1609459200000000123          # 2021-01-01 00:00:00.000000123 UTC
 
 
-# --- formatting: 3/6/9-digit groups, whole seconds bare ----------------------
+# --- formatting: 6/9-digit groups, whole seconds bare ------------------------
 
 def test_repr_str_show_nanoseconds():
     ts = Timestamp(NS)
@@ -23,14 +23,14 @@ def test_repr_str_show_nanoseconds():
 
 
 def test_fraction_digit_groups():
-    assert str(Timestamp(1609459200123000000)) == "2021-01-01 00:00:00.123"      # ms
+    assert str(Timestamp(1609459200123000000)) == "2021-01-01 00:00:00.123000"   # ms
     assert str(Timestamp(1609459200000123000)) == "2021-01-01 00:00:00.000123"   # us
     assert str(Timestamp(1609459200000000123)) == "2021-01-01 00:00:00.000000123"  # ns
     assert str(Timestamp(1609459200000000000)) == "2021-01-01 00:00:00"          # whole
 
 
 def test_tz_formatting_keeps_fraction():
-    assert str(Timestamp(NS, tz="+08:00")) == "2021-01-01 08:00:00.000000123"
+    assert str(Timestamp(NS, tz="+08:00")) == "2021-01-01 08:00:00.000000123+08:00"
 
 
 def test_astype_str_keeps_fraction():

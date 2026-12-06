@@ -10,7 +10,7 @@
 
 use pyo3::PyResult;
 use volas_core::ColumnView;
-use volas_core::{datetime, Column, DataFrame, Index, IndexKind, Series, Tz};
+use volas_core::{datetime::{self, FractionalSeconds}, Column, DataFrame, Index, IndexKind, Series, Tz};
 
 /// The console display for *any* missing value, regardless of dtype — the single
 /// `volas.NA` symbol. A float `NaN`, an int / bool / str NA, and a datetime `NaT`
@@ -28,6 +28,7 @@ pub(crate) fn cell_to_csv(
     i: usize,
     na_rep: &str,
     ff: Option<(Option<usize>, char)>,
+    precision: FractionalSeconds,
 ) -> String {
     // A missing cell (float NaN, int/bool NA, datetime NaT) renders as `na_rep`.
     if !col.is_valid(i) {
@@ -48,7 +49,7 @@ pub(crate) fn cell_to_csv(
         ColumnView::I64(v, _) => v[i].to_string(),
         ColumnView::I32(v, _) => v[i].to_string(),
         ColumnView::Str(v, _) => v.get(i).to_string(),
-        ColumnView::Datetime(v) => datetime::format_ns(v[i]),
+        ColumnView::Datetime(v) => datetime::format_ns_with_fraction(v[i], precision),
     }
 }
 
@@ -90,7 +91,16 @@ pub(crate) fn push_csv_record<S: AsRef<str>>(out: &mut String, fields: &[S], sep
 }
 
 pub(crate) fn reserve_text(out: &mut String, bytes: usize, role: &'static str) -> PyResult<()> {
-    volas_core::reserve_row_storage(bytes, role, |n| out.try_reserve(n)).map_err(crate::pyerr)
+    let capacity = out.capacity();
+    if bytes <= capacity - out.len() {
+        return Ok(());
+    }
+    let needed = out.len() as u128 + bytes as u128;
+    volas_core::admit_bytes(bytes, needed, role).map_err(crate::pyerr)?;
+    let limit = (volas_core::host_memory() as u128).min(isize::MAX as u128);
+    let capacity = (2 * capacity as u128).min(limit).max(needed);
+    let additional = capacity.saturating_sub(out.len() as u128).min(usize::MAX as u128) as usize;
+    volas_core::reserve_row_storage(additional, role, |n| out.try_reserve_exact(n)).map_err(crate::pyerr)
 }
 
 /// Format the `i`-th index label as a CSV field. An aware datetime label carries
@@ -119,7 +129,13 @@ pub(crate) fn parse_float_format(fmt: &str) -> Option<(Option<usize>, char)> {
         return None;
     }
     let prec = match body.strip_prefix('.') {
-        Some(rest) => Some(rest[..rest.len() - 1].parse().ok().filter(|p| *p <= MAX_FLOAT_PRECISION)?),
+        Some(rest) => {
+            let digits = &rest[..rest.len() - 1];
+            if !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(digits.parse().ok().filter(|p| *p <= MAX_FLOAT_PRECISION)?)
+        }
         None if body.len() == 1 => None,
         None => return None,
     };
@@ -309,8 +325,8 @@ fn fmt_date(ns: i64, tz: &Tz) -> String {
     format!("{y:04}-{mo:02}-{d:02}")
 }
 
-/// Format the index labels at `rows` (a datetime index renders date-only when
-/// every displayed instant is midnight, else the full timestamp).
+/// Format the index labels at `rows`. A naive datetime index renders date-only
+/// when every displayed instant is midnight.
 fn index_cells(index: &Index, rows: &[usize]) -> Vec<String> {
     match index.kind() {
         IndexKind::Range { .. } | IndexKind::IntRange(_) =>
@@ -318,13 +334,13 @@ fn index_cells(index: &Index, rows: &[usize]) -> Vec<String> {
         IndexKind::Int64(v) => rows.iter().map(|&i| v[i].to_string()).collect(),
         IndexKind::Str(v) => rows.iter().map(|&i| v.get(i).to_owned()).collect(),
         IndexKind::Datetime(v, tz) => {
-            let all_midnight = rows.iter().all(|&i| is_midnight(v[i], tz));
+            let all_midnight = !tz.is_aware() && rows.iter().all(|&i| is_midnight(v[i], tz));
             rows.iter()
                 .map(|&i| {
                     if all_midnight {
                         fmt_date(v[i], tz)
                     } else {
-                        datetime::format_ns_tz(v[i], tz)
+                        datetime::format_ns_offset(v[i], tz)
                     }
                 })
                 .collect()
@@ -335,9 +351,9 @@ fn index_cells(index: &Index, rows: &[usize]) -> Vec<String> {
 /// The number of fractional digits to show for a float column: the max needed
 /// (after rounding to 6 places and trimming trailing zeros) over the finite
 /// values, clamped to `[1, 6]` — pandas's default column-uniform float format.
-fn float_decimals(vals: &[f64]) -> usize {
+fn float_decimals(values: impl Iterator<Item = f64>) -> usize {
     let mut d = 1usize;
-    for &x in vals {
+    for x in values {
         if x.is_finite() {
             // "{:.6}" always emits exactly six fractional digits.
             let s = format!("{x:.6}");
@@ -387,16 +403,16 @@ fn column_cell_bytes(col: &Column, rows: &[usize], na_rep: &str) -> u128 {
     present_bytes.saturating_add(missing.saturating_mul(na_rep.len() as u128))
 }
 
-fn float_cells(
-    values: &[f64],
+fn float_cells<T: Copy + Into<f64>>(
+    values: &[T],
     rows: &[usize],
     na_rep: &str,
     ff: Option<(Option<usize>, char)>,
 ) -> Vec<String> {
-    let d = float_decimals(values);
+    let d = if ff.is_none() { float_decimals(rows.iter().map(|&i| values[i].into())) } else { 0 };
     rows.iter()
         .map(|&i| {
-            let x = values[i];
+            let x: f64 = values[i].into();
             if x.is_nan() {
                 na_rep.to_string()
             } else {
@@ -408,6 +424,18 @@ fn float_cells(
             }
         })
         .collect()
+}
+
+/// Common fractional precision for the selected values of a datetime column.
+pub(crate) fn datetime_precision(values: impl Iterator<Item = i64>) -> FractionalSeconds {
+    let mut precision = FractionalSeconds::Seconds;
+    for ns in values {
+        precision = precision.max(FractionalSeconds::for_instant(ns));
+        if precision == FractionalSeconds::Nanoseconds {
+            break;
+        }
+    }
+    precision
 }
 
 /// Format a data column's cells at `rows`, pandas-style: per-column float
@@ -424,10 +452,7 @@ fn data_cells(
         .map_err(crate::pyerr)?;
     Ok(match col.view() {
         ColumnView::F64(v) => float_cells(v, rows, na_rep, ff),
-        ColumnView::F32(v) => {
-            let asf: Vec<f64> = v.iter().map(|&x| x as f64).collect();
-            float_cells(&asf, rows, na_rep, ff)
-        }
+        ColumnView::F32(v) => float_cells(v, rows, na_rep, ff),
         // Every dtype renders a missing cell as `na_rep` (the `volas.NA` symbol
         // `<NA>` by default), uniform with the float arms above.
         ColumnView::I64(v, val) => rows
@@ -459,6 +484,7 @@ fn data_cells(
                 .iter()
                 .filter(|&&i| v[i] != i64::MIN)
                 .all(|&i| is_midnight(v[i], &Tz::Utc));
+            let precision = datetime_precision(rows.iter().map(|&i| v[i]));
             rows.iter()
                 .map(|&i| {
                     if v[i] == i64::MIN {
@@ -466,7 +492,7 @@ fn data_cells(
                     } else if all_midnight {
                         fmt_date(v[i], &Tz::Utc)
                     } else {
-                        datetime::format_ns(v[i])
+                        datetime::format_ns_with_fraction(v[i], precision)
                     }
                 })
                 .collect()
@@ -494,7 +520,7 @@ fn empty_frame(df: &DataFrame, col_pos: &[usize], opts: &DisplayOpts) -> PyResul
     if opts.truncate.is_some() { push("...")?; }
     for i in tail { push(&index_label_csv(df.index(), i))?; }
     out.push(']');
-    frame_dimensions(&mut out, opts.dimensions, opts.truncate.is_some(), df.height(), df.width());
+    frame_dimensions(&mut out, opts.dimensions, opts.truncate.is_some(), df.height(), col_pos.len());
     Ok(out)
 }
 
@@ -583,7 +609,7 @@ pub(crate) fn render_frame(df: &DataFrame, col_pos: &[usize], opts: &DisplayOpts
         0
     };
     let iname_utf8_extra = if show_iname { (iname.len() - iname_chars) as u128 } else { 0 };
-    let footer = dimensions_footer(opts.dimensions, truncated, n, df.width());
+    let footer = dimensions_footer(opts.dimensions, truncated, n, col_pos.len());
     let total_bytes = (total_lines as u128)
         .saturating_mul(row_chars)
         .saturating_add(header_utf8_extra)
@@ -807,7 +833,7 @@ fn column_html_cell_bytes(col: &Column, rows: &[usize]) -> u128 {
         ColumnView::Str(v, val) => {
             let mut sum = 0u128;
             for &i in rows {
-                let text = if val.is_valid(i) { v.get(i).trim_start() } else { NA_REPR };
+                let text = if val.is_valid(i) { v.get(i) } else { NA_REPR };
                 sum = sum.saturating_add(html_escaped_len(text)).saturating_add(CELL_TAG_BYTES);
             }
             sum
@@ -871,11 +897,11 @@ pub(crate) fn render_frame_html(df: &DataFrame) -> PyResult<String> {
                 Some(k) if r == k => "...",
                 Some(k) if r > k => {
                     let i = rows[r - 1];
-                    if val.is_valid(i) { v.get(i).trim_start() } else { NA_REPR }
+                    if val.is_valid(i) { v.get(i) } else { NA_REPR }
                 }
                 _ => {
                     let i = rows[r];
-                    if val.is_valid(i) { v.get(i).trim_start() } else { NA_REPR }
+                    if val.is_valid(i) { v.get(i) } else { NA_REPR }
                 }
             },
         }

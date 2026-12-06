@@ -46,11 +46,15 @@ inside a list of column values must be zero-dimensional. NumPy Unicode and
 columns, including when empty. NumPy byte-string and void arrays raise `TypeError`.
 
 CSV escapes every field, including index labels, index names and column headers.
-The supported printf float formats `%f`, `%e`, `%g` (and their `.precision` forms)
+The supported printf float formats `%f`, `%e`, `%g` (and their unsigned decimal precision forms)
 apply to CSV and `to_string`; `%g` counts significant digits and uses scientific
 notation when its rounded exponent is below −4 or at least the precision.
 `to_string(max_rows=..., min_rows=...)` clamps `min_rows` to `max_rows`; a zero
 `max_rows` means no explicit truncation.
+Text dimensions use the selected column count. The displayed rows determine the
+default float precision, and HTML preserves the source whitespace in string cells.
+CSV and text exports raise `MemoryError` when their output exceeds the host's
+physical-memory budget. NumPy exports check the budget before matrix allocation.
 
 ### Datetime columns are UTC instants
 
@@ -69,7 +73,11 @@ Every column export that can state a zone states **UTC**:
 | `s.to_list()` / `to_dict()` / `items()`, cells, `to_numpy(dtype='object')` | `Timestamp(..., tz='UTC')` (`volas.NA` for `NaT`) |
 | `s.dt.tz` | `'UTC'` (`.dt` fields read the UTC wall clock) |
 | `to_numpy()` / `__array__` | `datetime64[ns]` of the same UTC instants (NumPy has no zone) |
-| `s.dtype` / `df.dtypes`, `repr`, `to_csv` | unchanged: the dtype is still `datetime64[ns]` (no tz in the dtype name), and repr / CSV text show the UTC wall clock without an offset |
+| `s.dtype` / `df.dtypes`, `repr`, `to_csv` | `datetime64[ns]` (no tz in the dtype name). Text shows the UTC wall clock and uses the same 0, 3, 6 or 9 fractional digits for each present cell of a column, according to the precision needed by the rows being written. |
+
+Text and HTML displays include the UTC offset of each aware index label.
+`str(Timestamp)` and `repr(Timestamp)` also include the offset for an aware value.
+Scalar fractions use six or nine digits when present.
 
 So the instant is never ambiguous, but the **source column's zone is not stored**: a
 pandas `datetime64[ns, Asia/Shanghai]` column comes back `datetime64[ns, UTC]` (the

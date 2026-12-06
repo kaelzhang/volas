@@ -30,7 +30,7 @@ _STRS = ["2021-01-04 09:31:30", None, "2024-02-29 23:59:59.123456789",
 
 def _pair():
     v = volas.to_datetime(volas.DataFrame({"t": _STRS})["t"])
-    p = pd.Series(pd.to_datetime(_STRS, format="mixed"))
+    p = pd.Series(pd.to_datetime(_STRS, format="mixed", utc=True))
     return v, p
 
 

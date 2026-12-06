@@ -17,6 +17,12 @@
     }
 
     #[test]
+    fn matrix_shape_overflow_is_refused_before_allocation() {
+        let error = reserve_matrix(0i64, usize::MAX, 2).unwrap_err();
+        assert!(matches!(error, VolasError::Memory(message) if message.contains("matrix cells")));
+    }
+
+    #[test]
     fn build_and_access() {
         let df = sample();
         assert_eq!(df.height(), 3);
@@ -193,7 +199,7 @@
             None,
         )
         .unwrap();
-        let (data, h, w) = df.to_row_major_i64();
+        let (data, h, w) = df.to_row_major_i64().unwrap();
         assert_eq!((h, w), (2, 7));
         // row 0: datetime 123 (exact), i64 2^60+1 (exact), i32 5, bool->1, f64 2.9->2, f32 1.9->1, str->0
         assert_eq!(&data[0..7], &[123, big, 5, 1, 2, 1, 0]);
