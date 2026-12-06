@@ -67,12 +67,12 @@ pub enum Rounding {
     HalfEven,
 }
 
-/// Round the instant `ns` to a multiple of `unit_ns` on the wall clock that is
-/// `offset_secs` east of UTC, returning the instant of that wall-clock grid point
-/// (read back with the same offset). Exact wide arithmetic; a result outside the
-/// instant range raises.
-pub fn round_wall(ns: i64, offset_secs: i32, unit_ns: i64, mode: Rounding) -> Result<i64> {
-    let off = offset_secs as i128 * NS_PER_SEC as i128;
+/// Round the instant `ns` on the local `unit_ns` grid, then resolve the rounded
+/// wall clock in `tz`. Reject a gap, fold, or result outside the instant range.
+// Let datetime columns specialize the calculation for their constant UTC zone.
+#[inline(always)]
+pub fn round_wall(ns: i64, tz: &Tz, unit_ns: i64, mode: Rounding) -> Result<i64> {
+    let off = tz.offset_secs_at(ns) as i128 * NS_PER_SEC as i128;
     let wall = ns as i128 + off;
     let unit = unit_ns as i128;
     let floor = wall.div_euclid(unit) * unit;
@@ -90,7 +90,13 @@ pub fn round_wall(ns: i64, offset_secs: i32, unit_ns: i64, mode: Rounding) -> Re
             }
         }
     };
-    instant_wide(rounded - off)
+    if let Tz::Named(_) = tz {
+        let seconds = rounded.div_euclid(NS_PER_SEC as i128) as i64;
+        let nanoseconds = rounded.rem_euclid(NS_PER_SEC as i128) as u32;
+        tz.localize(Civil::from_epoch_seconds(seconds, nanoseconds))
+    } else {
+        instant_wide(rounded - off)
+    }
 }
 
 /// Parse a timestamp string to **UTC** epoch nanoseconds. An **offset-aware**

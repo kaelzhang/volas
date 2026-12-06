@@ -345,6 +345,7 @@ impl PyTimestamp {
 
     /// Floor to a frequency boundary in the timestamp's wall-clock:
     /// `'D' 'h' 'min' 's' 'ms' 'us' 'ns'` with an optional multiple (`'15min'`).
+    /// A boundary skipped or repeated in the timestamp's zone raises `ValueError`.
     pub(crate) fn floor(&self, freq: &str) -> PyResult<Self> {
         self.rounded(parse_freq_ns(freq)?, Rounding::Floor)
     }
@@ -352,11 +353,11 @@ impl PyTimestamp {
     pub(crate) fn ceil(&self, freq: &str) -> PyResult<Self> {
         self.rounded(parse_freq_ns(freq)?, Rounding::Ceil)
     }
-    /// Round to the nearest frequency boundary, ties to even (pandas `round`).
+    /// Round to the nearest frequency boundary (see `floor`), ties to even.
     pub(crate) fn round(&self, freq: &str) -> PyResult<Self> {
         self.rounded(parse_freq_ns(freq)?, Rounding::HalfEven)
     }
-    /// Midnight of the timestamp's wall-clock day (pandas `normalize`).
+    /// Midnight of the timestamp's wall-clock day (see `floor`).
     pub(crate) fn normalize(&self) -> PyResult<Self> {
         self.floor("D")
     }
@@ -973,16 +974,9 @@ impl PyTimestamp {
         }
     }
 
-    /// Round the instant to a `unit_ns` grid of the WALL clock at its offset (so
-    /// a daily floor lands on the local midnight for an anchored zone) — the one
-    /// kernel behind scalar and `.dt` `floor` / `ceil` / `round` / `normalize`;
-    /// a result outside the instant range raises `OverflowError`.
-    pub(crate) fn rounded_ns(&self, unit_ns: i64, mode: Rounding) -> PyResult<i64> {
-        datetime::round_wall(self.ns, self.tz.offset_secs_at(self.ns), unit_ns, mode).map_err(pyerr)
-    }
-
     fn rounded(&self, unit_ns: i64, mode: Rounding) -> PyResult<Self> {
-        Ok(PyTimestamp { ns: self.rounded_ns(unit_ns, mode)?, tz: self.tz.clone() })
+        let ns = datetime::round_wall(self.ns, &self.tz, unit_ns, mode).map_err(pyerr)?;
+        Ok(PyTimestamp { ns, tz: self.tz.clone() })
     }
 
     /// The wall-clock calendar view of this instant in its zone — decomposed once

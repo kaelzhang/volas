@@ -611,6 +611,11 @@ given as `index=` keep the one zone their aware timestamps carry, including a
 pandas Series whose datetime dtype carries a zone. Aware and naive timestamps,
 or two zones, in one index raise.
 
+Named-zone `Timestamp` rounding follows pandas's default policy: a rounded
+wall time in a gap or repeated interval raises `ValueError`. Volas omits
+the `ambiguous` and `nonexistent` options. `Series.dt` rounds column values in
+UTC. See [Datetime rounding](docs/pandas-compatibility.md#datetime-rounding).
+
 Two `Timestamp` objects of the same awareness compare by instant. For equality
 with an aware `datetime` (including `pd.Timestamp` at whole-microsecond precision),
 volas uses the UTC `datetime` corresponding to the instant. An ambiguous local

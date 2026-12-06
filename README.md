@@ -312,6 +312,8 @@ A naive `Timestamp` compares with NumPy datetime64 scalars and arrays by exact
 instant, even beyond the datetime64[ns] storage range. A NaT scalar (`pd.NaT`,
 `np.datetime64('NaT')`) is a missing cell value.
 For equality and hashing, a whole-microsecond aware `Timestamp` uses its UTC `datetime` equivalent. Both folds of an ambiguous local datetime compare unequal. [Timestamp comparison](https://github.com/kaelzhang/volas/blob/main/PANDAS-DIFFERENCES.md#datetime-is-i64-utc-epoch-nanoseconds)
+`Timestamp` rounds in its own timezone and raises `ValueError` for a skipped or
+repeated local result. Datetime columns round in UTC. [Datetime rounding](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#datetime-rounding)
 Equality compares labels and rejects naive / aware datetime pairs. Constructor
 `columns=` shares directive projection with `df[[...]]`. If an `index=` callback
 writes to the source, the constructor preserves those writes. [Constructor arguments](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#usage)

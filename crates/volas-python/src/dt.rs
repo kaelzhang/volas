@@ -1,8 +1,7 @@
 //! ``Series.dt`` — the datetime accessor (pandas-aligned, Series-only by owner
 //! ruling 2026-06-12: no ``DataFrame.dt``).
 //!
-//! Every member maps the scalar [`PyTimestamp`] kernel over the column, so a
-//! component read on a column and on a scalar can never disagree. A ``NaT``
+//! Component reads and rounding share their kernels with the scalar API. A ``NaT``
 //! cell stays missing in the result (int64/bool/str validity, datetime ``NaT``), matching pandas-nullable semantics.
 //!
 //! pandas members deliberately NOT exposed (contract waivers):
@@ -20,7 +19,7 @@ use volas_core::datetime::{Civil, Rounding};
 use volas_core::{datetime, Column, DataFrame, Series, StrBufferBuilder, Tz, Validity};
 
 use crate::frame::PyDataFrame;
-use crate::scalar::{day_name, month_name, PyTimestamp};
+use crate::scalar::{day_name, month_name};
 use crate::series::PySeries;
 use crate::pyerr;
 
@@ -37,10 +36,6 @@ impl PyDt {
             ColumnView::Datetime(v) => v,
             _ => unreachable!("the .dt getter guards the dtype"), // LCOV_EXCL_LINE
         }
-    }
-
-    fn ts(ns: i64) -> PyTimestamp {
-        PyTimestamp { ns, tz: Tz::DATETIME_COLUMN } // a column holds UTC instants
     }
 
     fn wrap(&self, data: Column) -> PyResult<PySeries> {
@@ -138,14 +133,18 @@ impl PyDt {
         self.map_i64_ns(f)
     }
 
-    /// A datetime column rounded on the `unit_ns` grid (the scalar kernel); a NaT
-    /// cell stays NaT, an element whose result leaves the instant range raises.
+    /// Round a datetime column on the UTC grid. NaT stays NaT.
     fn rounded(&self, unit_ns: i64, mode: Rounding) -> PyResult<PySeries> {
         let ns = self.ns();
         let n = ns.len();
         let mut out = volas_core::reserve_rows(n, "rounded datetime values").map_err(pyerr)?;
         for &x in ns {
-            out.push(if x == datetime::NAT { x } else { Self::ts(x).rounded_ns(unit_ns, mode)? });
+            let rounded = if x == datetime::NAT {
+                x
+            } else {
+                datetime::round_wall(x, &Tz::DATETIME_COLUMN, unit_ns, mode).map_err(pyerr)?
+            };
+            out.push(rounded);
         }
         self.wrap(Column::datetime(out))
     }
