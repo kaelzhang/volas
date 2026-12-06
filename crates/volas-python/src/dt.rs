@@ -27,12 +27,20 @@ use crate::pyerr;
 /// ``datetime64[ns]``.
 #[pyclass(name = "DatetimeAccessor", module = "volas_rs")]
 pub struct PyDt {
-    pub(crate) series: Series,
+    pub(crate) parent: Py<PySeries>,
 }
 
 impl PyDt {
+    fn column<'py>(&'py self, py: Python<'py>) -> PyResult<pyo3::PyRef<'py, PySeries>> {
+        Ok(self.parent.try_borrow(py)?)
+    }
+}
+
+struct DatetimeColumn<'a>(&'a Series);
+
+impl DatetimeColumn<'_> {
     fn ns(&self) -> &[i64] {
-        match self.series.data().view() {
+        match self.0.data().view() {
             ColumnView::Datetime(v) => v,
             _ => unreachable!("the .dt getter guards the dtype"), // LCOV_EXCL_LINE
         }
@@ -40,7 +48,7 @@ impl PyDt {
 
     fn wrap(&self, data: Column) -> PyResult<PySeries> {
         Ok(PySeries {
-            inner: Series::new(self.series.name().map(str::to_owned), data, Arc::clone(self.series.index())).map_err(pyerr)?,
+            inner: Series::new(self.0.name().map(str::to_owned), data, Arc::clone(self.0.index())).map_err(pyerr)?,
         })
     }
 
@@ -154,136 +162,138 @@ impl PyDt {
 impl PyDt {
     /// Calendar year per element (pandas ``.dt.year``); int64, NaT -> NA.
     #[getter]
-    fn year(&self) -> PyResult<PySeries> {
-        self.map_i64(Civil::year)
+    fn year(&self, py: Python<'_>) -> PyResult<PySeries> {
+        DatetimeColumn(&self.column(py)?.inner).map_i64(Civil::year)
     }
     /// Calendar month, 1..=12 (pandas ``.dt.month``).
     #[getter]
-    fn month(&self) -> PyResult<PySeries> {
-        self.map_i64(Civil::month)
+    fn month(&self, py: Python<'_>) -> PyResult<PySeries> {
+        DatetimeColumn(&self.column(py)?.inner).map_i64(Civil::month)
     }
     /// Day of month, 1..=31 (pandas ``.dt.day``).
     #[getter]
-    fn day(&self) -> PyResult<PySeries> {
-        self.map_i64(Civil::day)
+    fn day(&self, py: Python<'_>) -> PyResult<PySeries> {
+        DatetimeColumn(&self.column(py)?.inner).map_i64(Civil::day)
     }
     /// Hour, 0..=23 (pandas ``.dt.hour``).
     #[getter]
-    fn hour(&self) -> PyResult<PySeries> {
-        self.map_i64(Civil::hour)
+    fn hour(&self, py: Python<'_>) -> PyResult<PySeries> {
+        DatetimeColumn(&self.column(py)?.inner).map_i64(Civil::hour)
     }
     /// Minute, 0..=59 (pandas ``.dt.minute``).
     #[getter]
-    fn minute(&self) -> PyResult<PySeries> {
-        self.map_i64(Civil::minute)
+    fn minute(&self, py: Python<'_>) -> PyResult<PySeries> {
+        DatetimeColumn(&self.column(py)?.inner).map_i64(Civil::minute)
     }
     /// Second, 0..=59 (pandas ``.dt.second``).
     #[getter]
-    fn second(&self) -> PyResult<PySeries> {
-        self.map_i64(Civil::second)
+    fn second(&self, py: Python<'_>) -> PyResult<PySeries> {
+        DatetimeColumn(&self.column(py)?.inner).map_i64(Civil::second)
     }
     /// Microsecond component, 0..=999_999 (pandas ``.dt.microsecond``).
     #[getter]
-    fn microsecond(&self) -> PyResult<PySeries> {
-        self.sub_second(|ns| ns.rem_euclid(1_000_000_000) / 1_000)
+    fn microsecond(&self, py: Python<'_>) -> PyResult<PySeries> {
+        DatetimeColumn(&self.column(py)?.inner).sub_second(|ns| ns.rem_euclid(1_000_000_000) / 1_000)
     }
     /// Nanosecond component, 0..=999 (pandas ``.dt.nanosecond``).
     #[getter]
-    fn nanosecond(&self) -> PyResult<PySeries> {
-        self.sub_second(|ns| ns.rem_euclid(1_000))
+    fn nanosecond(&self, py: Python<'_>) -> PyResult<PySeries> {
+        DatetimeColumn(&self.column(py)?.inner).sub_second(|ns| ns.rem_euclid(1_000))
     }
     /// Day of week, Monday=0 .. Sunday=6 (pandas ``.dt.dayofweek``).
     #[getter]
-    fn dayofweek(&self) -> PyResult<PySeries> {
-        self.map_i64(Civil::weekday)
+    fn dayofweek(&self, py: Python<'_>) -> PyResult<PySeries> {
+        DatetimeColumn(&self.column(py)?.inner).map_i64(Civil::weekday)
     }
     /// Alias of ``dayofweek`` (pandas keeps both spellings).
     #[getter]
-    fn day_of_week(&self) -> PyResult<PySeries> {
-        self.map_i64(Civil::weekday)
+    fn day_of_week(&self, py: Python<'_>) -> PyResult<PySeries> {
+        DatetimeColumn(&self.column(py)?.inner).map_i64(Civil::weekday)
     }
     /// Alias of ``dayofweek`` (a property here, like pandas ``.dt.weekday``).
     #[getter]
-    fn weekday(&self) -> PyResult<PySeries> {
-        self.map_i64(Civil::weekday)
+    fn weekday(&self, py: Python<'_>) -> PyResult<PySeries> {
+        DatetimeColumn(&self.column(py)?.inner).map_i64(Civil::weekday)
     }
     /// Ordinal day of the year, 1..=366 (pandas ``.dt.dayofyear``).
     #[getter]
-    fn dayofyear(&self) -> PyResult<PySeries> {
-        self.map_i64(Civil::day_of_year)
+    fn dayofyear(&self, py: Python<'_>) -> PyResult<PySeries> {
+        DatetimeColumn(&self.column(py)?.inner).map_i64(Civil::day_of_year)
     }
     /// Alias of ``dayofyear``.
     #[getter]
-    fn day_of_year(&self) -> PyResult<PySeries> {
-        self.map_i64(Civil::day_of_year)
+    fn day_of_year(&self, py: Python<'_>) -> PyResult<PySeries> {
+        DatetimeColumn(&self.column(py)?.inner).map_i64(Civil::day_of_year)
     }
     /// Quarter of the year, 1..=4 (pandas ``.dt.quarter``).
     #[getter]
-    fn quarter(&self) -> PyResult<PySeries> {
-        self.map_i64(Civil::quarter)
+    fn quarter(&self, py: Python<'_>) -> PyResult<PySeries> {
+        DatetimeColumn(&self.column(py)?.inner).map_i64(Civil::quarter)
     }
     /// Days in the element's month, 28..=31 (pandas ``.dt.days_in_month``).
     #[getter]
-    fn days_in_month(&self) -> PyResult<PySeries> {
-        self.map_i64(Civil::days_in_month)
+    fn days_in_month(&self, py: Python<'_>) -> PyResult<PySeries> {
+        DatetimeColumn(&self.column(py)?.inner).map_i64(Civil::days_in_month)
     }
     /// Alias of ``days_in_month``.
     #[getter]
-    fn daysinmonth(&self) -> PyResult<PySeries> {
-        self.map_i64(Civil::days_in_month)
+    fn daysinmonth(&self, py: Python<'_>) -> PyResult<PySeries> {
+        DatetimeColumn(&self.column(py)?.inner).map_i64(Civil::days_in_month)
     }
 
     /// Whether the element is the first day of its month (pandas
     /// ``.dt.is_month_start``); bool, NaT -> NA.
     #[getter]
-    fn is_month_start(&self) -> PyResult<PySeries> {
-        self.map_bool(Civil::is_month_start)
+    fn is_month_start(&self, py: Python<'_>) -> PyResult<PySeries> {
+        DatetimeColumn(&self.column(py)?.inner).map_bool(Civil::is_month_start)
     }
     /// Whether the element is the last day of its month.
     #[getter]
-    fn is_month_end(&self) -> PyResult<PySeries> {
-        self.map_bool(Civil::is_month_end)
+    fn is_month_end(&self, py: Python<'_>) -> PyResult<PySeries> {
+        DatetimeColumn(&self.column(py)?.inner).map_bool(Civil::is_month_end)
     }
     /// Whether the element is the first day of its quarter.
     #[getter]
-    fn is_quarter_start(&self) -> PyResult<PySeries> {
-        self.map_bool(Civil::is_quarter_start)
+    fn is_quarter_start(&self, py: Python<'_>) -> PyResult<PySeries> {
+        DatetimeColumn(&self.column(py)?.inner).map_bool(Civil::is_quarter_start)
     }
     /// Whether the element is the last day of its quarter.
     #[getter]
-    fn is_quarter_end(&self) -> PyResult<PySeries> {
-        self.map_bool(Civil::is_quarter_end)
+    fn is_quarter_end(&self, py: Python<'_>) -> PyResult<PySeries> {
+        DatetimeColumn(&self.column(py)?.inner).map_bool(Civil::is_quarter_end)
     }
     /// Whether the element is January 1st.
     #[getter]
-    fn is_year_start(&self) -> PyResult<PySeries> {
-        self.map_bool(Civil::is_year_start)
+    fn is_year_start(&self, py: Python<'_>) -> PyResult<PySeries> {
+        DatetimeColumn(&self.column(py)?.inner).map_bool(Civil::is_year_start)
     }
     /// Whether the element is December 31st.
     #[getter]
-    fn is_year_end(&self) -> PyResult<PySeries> {
-        self.map_bool(Civil::is_year_end)
+    fn is_year_end(&self, py: Python<'_>) -> PyResult<PySeries> {
+        DatetimeColumn(&self.column(py)?.inner).map_bool(Civil::is_year_end)
     }
     /// Whether the element's year is a leap year.
     #[getter]
-    fn is_leap_year(&self) -> PyResult<PySeries> {
-        self.map_bool(Civil::is_leap_year)
+    fn is_leap_year(&self, py: Python<'_>) -> PyResult<PySeries> {
+        DatetimeColumn(&self.column(py)?.inner).map_bool(Civil::is_leap_year)
     }
 
     /// The English day name per element, e.g. ``"Monday"`` (pandas
     /// ``.dt.day_name()``); str, NaT -> NA.
-    fn day_name(&self) -> PyResult<PySeries> {
-        self.map_str(day_name)
+    fn day_name(&self, py: Python<'_>) -> PyResult<PySeries> {
+        DatetimeColumn(&self.column(py)?.inner).map_str(day_name)
     }
     /// The English month name per element, e.g. ``"June"``.
-    fn month_name(&self) -> PyResult<PySeries> {
-        self.map_str(month_name)
+    fn month_name(&self, py: Python<'_>) -> PyResult<PySeries> {
+        DatetimeColumn(&self.column(py)?.inner).map_str(month_name)
     }
     /// Format each element with a ``strftime`` pattern (pandas
     /// ``.dt.strftime``); str, NaT -> NA.
-    fn strftime(&self, fmt: &str) -> PyResult<PySeries> {
+    fn strftime(&self, py: Python<'_>, fmt: &str) -> PyResult<PySeries> {
         let formatter = datetime::Strftime::new(fmt);
-        let ns = self.ns();
+        let series = self.column(py)?;
+        let column = DatetimeColumn(&series.inner);
+        let ns = column.ns();
         let n = ns.len();
         let present = ns.iter().filter(|&&x| x != datetime::NAT).count();
         let total_bytes = if present == 0 {
@@ -320,34 +330,36 @@ impl PyDt {
         }
         let validity = Validity::from_valid_iter(n, ns.iter().map(|&x| x != datetime::NAT)).map_err(pyerr)?;
         let col = Column::from_str_buffer(builder.finish(), validity).map_err(pyerr)?;
-        self.wrap(col)
+        column.wrap(col)
     }
 
     /// Midnight of each element's day (pandas ``.dt.normalize()``); datetime,
     /// NaT stays NaT.
-    fn normalize(&self) -> PyResult<PySeries> {
-        self.rounded(86_400_000_000_000, Rounding::Floor)
+    fn normalize(&self, py: Python<'_>) -> PyResult<PySeries> {
+        DatetimeColumn(&self.column(py)?.inner).rounded(86_400_000_000_000, Rounding::Floor)
     }
     /// Floor each element to a frequency boundary (``'D' 'h' '15min' …``,
     /// pandas ``.dt.floor``).
-    fn floor(&self, freq: &str) -> PyResult<PySeries> {
-        self.rounded(crate::scalar::parse_freq_ns(freq)?, Rounding::Floor)
+    fn floor(&self, py: Python<'_>, freq: &str) -> PyResult<PySeries> {
+        DatetimeColumn(&self.column(py)?.inner).rounded(crate::scalar::parse_freq_ns(freq)?, Rounding::Floor)
     }
     /// Ceil each element to a frequency boundary (see ``floor``).
-    fn ceil(&self, freq: &str) -> PyResult<PySeries> {
-        self.rounded(crate::scalar::parse_freq_ns(freq)?, Rounding::Ceil)
+    fn ceil(&self, py: Python<'_>, freq: &str) -> PyResult<PySeries> {
+        DatetimeColumn(&self.column(py)?.inner).rounded(crate::scalar::parse_freq_ns(freq)?, Rounding::Ceil)
     }
     /// Round each element to the nearest frequency boundary, ties to even
     /// (pandas ``.dt.round``).
-    fn round(&self, freq: &str) -> PyResult<PySeries> {
-        self.rounded(crate::scalar::parse_freq_ns(freq)?, Rounding::HalfEven)
+    fn round(&self, py: Python<'_>, freq: &str) -> PyResult<PySeries> {
+        DatetimeColumn(&self.column(py)?.inner).rounded(crate::scalar::parse_freq_ns(freq)?, Rounding::HalfEven)
     }
 
     /// The ISO calendar as a DataFrame with ``year`` / ``week`` / ``day``
     /// columns (pandas ``.dt.isocalendar()``); int64 columns, a NaT row is NA
     /// across all three.
-    fn isocalendar(&self) -> PyResult<PyDataFrame> {
-        let ns = self.ns();
+    fn isocalendar(&self, py: Python<'_>) -> PyResult<PyDataFrame> {
+        let series = self.column(py)?;
+        let column = DatetimeColumn(&series.inner);
+        let ns = column.ns();
         let n = ns.len();
         let has_nulls = ns.contains(&datetime::NAT);
         let mut mat = volas_core::MaterializationPlan::new("isocalendar frame bytes", n);
@@ -400,7 +412,7 @@ impl PyDt {
             Column::i64_with(days, validity).map_err(pyerr)?,
         ];
         let names = vec!["year".to_string(), "week".to_string(), "day".to_string()];
-        let df = DataFrame::new(names, cols, Some(self.series.index().as_ref().clone()))
+        let df = DataFrame::new(names, cols, Some(series.inner.index().as_ref().clone()))
             .map_err(pyerr)?;
         PyDataFrame::plain(df)
     }

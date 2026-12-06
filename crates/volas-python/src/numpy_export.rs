@@ -103,6 +103,22 @@ fn object_cells<'py>(
     Ok(array.into_any())
 }
 
+/// Fill NumPy holes, preserving a Timestamp's UTC nanoseconds for datetime64.
+pub(crate) fn set_numpy_missing<'py>(
+    destination: &Bound<'py, PyAny>,
+    mask: &Bound<'py, PyAny>,
+    value: &Bound<'py, PyAny>,
+) -> PyResult<()> {
+    if let Some(stamp) = crate::borrowed::<crate::PyTimestamp>(value)? {
+        if destination.getattr("dtype")?.getattr("kind")?.extract::<&str>()? == "M" {
+            let py = destination.py();
+            let scalar = py.import("numpy")?.call_method1("datetime64", (stamp.ns, "ns"))?;
+            return destination.set_item(mask, scalar);
+        }
+    }
+    destination.set_item(mask, value)
+}
+
 /// The column values as a **native-dtype** NumPy array with no NA collapse (int stays
 /// int, datetime stays `datetime64`) — the base for every explicit cast. Missing
 /// payloads are unspecified; the owner separates them when representation changes.
@@ -159,7 +175,7 @@ pub(crate) fn column_to_numpy_with<'py>(
         };
     }
     let base = column_to_numpy(py, col, name)?;
-    base.set_item(na_mask(py, col)?, nv)?;
+    set_numpy_missing(&base, &na_mask(py, col)?.into_any(), nv)?;
     Ok(base)
 }
 
@@ -232,7 +248,7 @@ pub(crate) fn columns_to_numpy_with<'py>(
         if let Some(fill) = na_value {
             for (j, col) in cols.iter().enumerate().filter(|(_, col)| col.has_missing()) {
                 let destination = if frame { output.get_item((PySlice::full(py), j))? } else { output.clone() };
-                destination.set_item(na_mask(py, col)?, fill)?;
+                set_numpy_missing(&destination, &na_mask(py, col)?.into_any(), fill)?;
             }
         }
         return Ok(output);
@@ -357,7 +373,7 @@ pub(crate) fn columns_to_numpy_with<'py>(
                 Some(nv) => nv.clone(),
                 None => column.default_missing.unwrap().call_method1("astype", (&resolved,))?,
             };
-            destination.set_item(mask, fill)?;
+            set_numpy_missing(&destination, &mask.into_any(), &fill)?;
         } else {
             destination.set_item(PySlice::new(py, 0, height as isize, 1), converted)?;
         }

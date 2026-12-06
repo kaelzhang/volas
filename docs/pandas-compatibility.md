@@ -131,7 +131,7 @@ A float32 column clipped to a bound outside the float32 range gives float64.
 Text `astype('float32')` rounds directly to float32. Numeric text that overflows
 raises `ValueError`, while signed or unsigned `inf` and `infinity` literals are
 accepted case-insensitively. `rank(na_option='top'|'bottom')` treats missing cells as one tie group,
-including percentile ranks. `DataFrame.mode()` keeps one mode per column; a
+including percentile ranks. `DataFrame.mode()` keeps the smallest value among tied modes in each column; a
 missing-only column is padded with NA when another column has a mode, and a frame
 with only missing values returns zero rows.
 
@@ -349,6 +349,15 @@ the same row twice raises `ValueError` for every index kind. On a datetime index
 reverse slicing, `sort_index(ascending=False)`, and value sorting raise if their
 result no longer strictly increases; the source remains unchanged. Integer and string labels can
 be reversed or otherwise reordered while they remain unique.
+
+`s.iloc` accepts positions, slices, position lists and boolean masks.
+`s.loc` accepts labels, slices, label sequences and boolean masks. `s.iat` and
+`s.at` select one cell. All four support assignment. A Series assigned through
+`.loc` or `.iloc` must match the selected row labels in order. A saved
+Series indexer or `.dt` accessor reads from the current Series.
+
+Series iteration yields the same Python values as `to_list()`. Membership on a
+Series checks its index labels. Membership on a DataFrame checks column names.
 
 ### Differences from pandas (vs pandas)
 

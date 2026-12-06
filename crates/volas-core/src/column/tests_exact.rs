@@ -64,7 +64,7 @@ fn float64_math_guard() {
     assert!(overflow_err(big.div(&Column::i64(vec![1, 1]))));
     assert!(overflow_err(big.floordiv(&Column::i64(vec![0, 1]))));
     assert!(overflow_err(big.binary(&Column::f64(vec![0.5, 0.5]), BinOp::Add)));
-    assert!(overflow_err(big.clip(Some(0.5), None)));
+    assert!(overflow_err(big.clip(Some(ClipBound::Float(0.5)), None)));
 }
 
 #[test]

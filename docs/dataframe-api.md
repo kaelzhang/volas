@@ -925,8 +925,8 @@ row.to_dict()          # {column: value}
 row.to_numpy()         # the numeric cells as a 1-D ndarray
 ```
 
-`Row.to_numpy()` raises `TypeError` for an integer outside `±2**53`. Read the
-exact value with `row[column]` or `row.to_dict()`.
+Row iteration yields column names in frame order. Use the read-only mapping through `dict(row)`, `get`, `keys`, `values` or `items`. Equality compares the names and Python values of the cells.
+`Row.to_numpy()` rejects integers outside `±2**53`. Read exact values with `row[column]` or `row.to_dict()`.
 
 ### Live cumulation — a tf-aware DataFrame
 

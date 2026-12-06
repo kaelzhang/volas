@@ -288,6 +288,27 @@ def test_boolean_frame_clip_keeps_typed_boolean_bounds():
     assert clipped["flag"].to_list() == [True, True]
 
 
+@pytest.mark.parametrize("owner", ["series", "frame"])
+def test_clip_probes_scalar_bound_shape_once(owner):
+    class ScalarBound:
+        def __init__(self):
+            self.array_calls = 0
+
+        def __array__(self):
+            self.array_calls += 1
+            return np.array(2.0)
+
+        def __float__(self):
+            return 2.0
+
+    frame = volas.DataFrame({"x": [1.0, 3.0]})
+    bound = ScalarBound()
+    obj = frame["x"] if owner == "series" else frame
+    clipped = obj.clip(lower=bound)
+    assert (clipped if owner == "series" else clipped["x"]).to_list() == [2.0, 3.0]
+    assert bound.array_calls == 1
+
+
 @pytest.mark.parametrize("kind", ["rolling", "expanding"])
 def test_window_quantile_accepts_a_real_probability(kind):
     frame = volas.DataFrame({"x": [1.0, 3.0]})

@@ -684,7 +684,7 @@ frame 的 `nlargest(n, column)` 与 Series 的 `nlargest(n)`（以及 `nsmallest
 
 整列 `corr` 在任一侧的离差平方和接近下溢时按比例缩放。整列 `quantile` 保留无穷端点；插值区间跨越正负无穷时返回 `NaN`。
 
-标量 `replace` 只匹配同类的列，所以 `df.replace(0, 1)` 可以用在同时含有文本列和 datetime 列的 frame 上：`str` 列只匹配文本；datetime 列匹配瞬时（`Timestamp`、`datetime`、`np.datetime64`）或可以读作 datetime 的文本，从不匹配数字；数值列和 bool 列既不匹配文本也不匹配瞬时。`Series.mode()` 把并列的众数按升序列出。`clip` 把 `NaN` 边界视为没有边界；float32 列在边界超出 float32 范围时结果为 float64（有限值不会变成 `inf`）；文本 `astype('float32')` 遇到超出 float32 范围的数字会报错。bool 列以 `0` 和 `1` 比较边界，只要有一个边界不是 `0` 或 `1`，结果就为 float64，缺失值以 `NaN` 表示。
+标量 `replace` 只匹配同类的列，所以 `df.replace(0, 1)` 可以用在同时含有文本列和 datetime 列的 frame 上：`str` 列只匹配文本；datetime 列匹配瞬时（`Timestamp`、`datetime`、`np.datetime64`）或可以读作 datetime 的文本，从不匹配数字；数值列和 bool 列既不匹配文本也不匹配瞬时。`Series.mode()` 按值升序列出并列众数，`DataFrame.mode()` 每列取值最小的众数。Series 的索引访问器支持赋值并读取原 Series 的当前值，`.loc` 和 `.iloc` 赋入的 Series 必须与所选行的标签及顺序一致。单行选择返回保留列类型的只读映射。`clip` 精确保留整数边界，把 `NaN` 边界视为没有边界。float32 列遇到超出其范围的浮点边界或无法精确表示的整数边界时会尝试提升为 float64。文本 `astype('float32')` 遇到超出 float32 范围的数字会报错。bool 列以 `0` 和 `1` 比较边界，只要有一个边界不是 `0` 或 `1`，结果就为 float64，缺失值以 `NaN` 表示。
 
 完整背景——volas 的类型系统为何如此设计、pandas 的问题在哪里、迁移时有哪些坑——参见 [volas vs pandas ——类型系统](PANDAS-DIFFERENCES.md)。
 

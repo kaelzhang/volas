@@ -83,14 +83,23 @@ pub(crate) fn extract_real(key: &Bound<'_, PyAny>) -> PyResult<f64> {
     if let Ok(float) = key.cast_exact::<pyo3::types::PyFloat>() {
         return Ok(float.value());
     }
+    require_real_scalar(key)?;
+    key.extract()
+}
+
+fn require_real_scalar(key: &Bound<'_, PyAny>) -> PyResult<()> {
     if is_bool_scalar(key)
-        || key.cast::<PyUntypedArray>().is_ok_and(|array| array.dtype().kind() == b'b')
+        || is_boolean_array(key)
         || crate::array_like::rank(key)?.is_some_and(|ndim| ndim != 0)
         || crate::coerce::is_masked_numpy_scalar(key)?
     {
         return Err(PyTypeError::new_err("expected a real scalar without a mask or boolean dtype"));
     }
-    key.extract()
+    Ok(())
+}
+
+fn is_boolean_array(key: &Bound<'_, PyAny>) -> bool {
+    key.cast::<PyUntypedArray>().is_ok_and(|array| array.dtype().kind() == b'b')
 }
 
 pub(crate) fn extract_optional_real(key: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
@@ -100,7 +109,7 @@ pub(crate) fn extract_optional_real(key: &Bound<'_, PyAny>) -> PyResult<Option<f
 /// Boolean clip bounds name values in a boolean column.
 pub(crate) enum ClipBound {
     Bool(bool),
-    Real(f64),
+    Real(volas_core::ClipBound),
 }
 
 impl<'py> FromPyObject<'_, 'py> for ClipBound {
@@ -110,29 +119,26 @@ impl<'py> FromPyObject<'_, 'py> for ClipBound {
         if is_bool_scalar(&ob) {
             return ob.extract().map(Self::Bool);
         }
-        extract_real(&ob).map(Self::Real)
+        if is_boolean_array(&ob) {
+            return Err(PyTypeError::new_err("expected a real scalar without a boolean dtype"));
+        }
+        crate::cell_scalar::clip_bound(&ob).map(Self::Real)
     }
 }
 
 pub(crate) fn clip_limits(
     lower: Option<ClipBound>, upper: Option<ClipBound>, allow_bool: impl FnOnce() -> bool,
-) -> PyResult<(Option<f64>, Option<f64>)> {
+) -> PyResult<(Option<volas_core::ClipBound>, Option<volas_core::ClipBound>)> {
     if (matches!(lower, Some(ClipBound::Bool(_))) || matches!(upper, Some(ClipBound::Bool(_))))
         && !allow_bool()
     {
         return Err(PyTypeError::new_err("boolean clip bounds require boolean columns"));
     }
     let value = |bound| match bound {
-        ClipBound::Bool(value) => f64::from(value),
+        ClipBound::Bool(value) => volas_core::ClipBound::Integer(i64::from(value)),
         ClipBound::Real(value) => value,
     };
-    let (lower, upper) = (lower.map(value), upper.map(value));
-    if let (Some(lo), Some(hi)) = (lower, upper) {
-        if lo > hi {
-            return Err(PyValueError::new_err(format!("clip lower ({lo}) must be <= upper ({hi})")));
-        }
-    }
-    Ok((lower, upper))
+    Ok((lower.map(value), upper.map(value)))
 }
 
 pub(crate) fn extract_optional_i32_pair(key: &Bound<'_, PyAny>) -> PyResult<Option<(i32, i32)>> {
@@ -154,10 +160,7 @@ pub(crate) fn position_key(key: &Bound<'_, PyAny>) -> PyResult<Option<isize>> {
         return saturated_integer(key);
     }
     if is_bool_scalar(key) {
-        return Err(PyTypeError::new_err(
-            "a boolean is not a row position; select rows with an integer or a boolean mask \
-             (a list, array or Series of bools)",
-        ));
+        return Err(boolean_position_error("row"));
     }
     if crate::coerce::is_masked_numpy_scalar(key)? {
         return Err(masked_position());
@@ -302,6 +305,25 @@ impl<'py> FromPyObject<'_, 'py> for Position {
                 ob.get_type().name()?
             ))),
         }
+    }
+}
+
+pub(crate) fn boolean_position_error(axis: &str) -> PyErr {
+    PyTypeError::new_err(format!(
+        "a boolean is not a {axis} position; use an integer or a boolean mask (a list, array or Series of bools)"
+    ))
+}
+
+pub(crate) struct ColumnPosition(pub(crate) isize);
+
+impl<'py> FromPyObject<'_, 'py> for ColumnPosition {
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        if is_bool_scalar(&ob) {
+            return Err(boolean_position_error("column"));
+        }
+        Position::extract(ob).map(|p| Self(p.0))
     }
 }
 

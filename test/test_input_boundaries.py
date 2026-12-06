@@ -382,7 +382,8 @@ def test_self_referential_writes_never_leak_borrow_error(case):
             sb_true[sb_true] = sb_true
         assert sb_true.to_list() == [True, False]
         sb_false = DataFrame({'p': [False, False]})['p']
-        sb_false[sb_false] = sb_false
+        with pytest.raises(TypeError, match='a cell takes one value'):
+            sb_false[sb_false] = sb_false
         assert sb_false.to_list() == [False, False]
     elif case == 'frame-col':
         df = DataFrame({'a': [1.0, 2.0], 'b': [3.0, 4.0]})

@@ -332,6 +332,10 @@ These missing representations are converted into the requested target;
 A Frame containing strings rejects numeric / temporal targets (even all-NA
 strings). These policies take precedence over plain NumPy casts.
 
+For a `datetime64` result, a volas `Timestamp` used as `na_value` supplies its
+UTC epoch nanoseconds. NumPy converts that instant to the exported unit. Object
+exports keep the `Timestamp` object.
+
 With an explicit NumPy dtype and `na_value`, only valid slots are converted, and `na_value`
 is filled in the target array. Missing payloads cannot cause conversion errors
 or warnings, including in an all-missing column. For example:

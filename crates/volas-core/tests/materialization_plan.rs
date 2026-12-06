@@ -2,7 +2,7 @@
 //! and `volas_core::column::plan`.
 
 use volas_core::{
-    astype_str_payload_bytes, clip_output_dtype, grow_hashmap, grow_hashmap_in_budget,
+    astype_str_payload_bytes, ClipBound, grow_hashmap, grow_hashmap_in_budget,
     grow_hashset, grow_hashset_in_budget, grow_vec_with_base, plan_column_op, AdmittedPlan,
     BufferKind, Column, ColumnOp, ColumnOpAction, ColumnOpPlan, DType, Lifetime,
     MaterializationPlan, MemoryBudget, PyObjectFootprint, ShareKey, SharingMode, Validity,
@@ -302,24 +302,24 @@ fn column_op_plan_exact_dtypes_zero_copy_and_tight_caps() {
     adm.finish();
 
     // Clip output dtype rules match Column::clip for all dtypes and NaN bounds.
-    assert_eq!(clip_output_dtype(DType::Bool, Some(0.0), Some(1.0)), Some(DType::Bool));
-    assert_eq!(clip_output_dtype(DType::Bool, Some(0.5), None), Some(DType::F64));
-    assert_eq!(clip_output_dtype(DType::Bool, Some(f64::NAN), Some(1.0)), Some(DType::Bool));
-    assert_eq!(clip_output_dtype(DType::F32, Some(1.0), Some(2.0)), Some(DType::F32));
-    assert_eq!(clip_output_dtype(DType::F32, Some(1e300), None), Some(DType::F64));
-    assert_eq!(clip_output_dtype(DType::I64, Some(1.0), Some(10.0)), Some(DType::I64));
-    assert_eq!(clip_output_dtype(DType::I64, Some(1.5), None), Some(DType::F64));
-    assert_eq!(clip_output_dtype(DType::I32, Some(1.0), Some(10.0)), Some(DType::I32));
-    assert_eq!(clip_output_dtype(DType::I32, Some(1e12), None), Some(DType::F64));
-    assert_eq!(clip_output_dtype(DType::F64, Some(0.0), None), Some(DType::F64));
-    assert_eq!(clip_output_dtype(DType::Utf8, Some(0.0), None), None);
-    assert_eq!(clip_output_dtype(DType::Datetime, Some(0.0), None), None);
+    assert_eq!(ClipBound::output_dtype(DType::Bool, Some(ClipBound::Float(0.0)), Some(ClipBound::Float(1.0))), Some(DType::Bool));
+    assert_eq!(ClipBound::output_dtype(DType::Bool, Some(ClipBound::Float(0.5)), None), Some(DType::F64));
+    assert_eq!(ClipBound::output_dtype(DType::Bool, Some(ClipBound::Float(f64::NAN)), Some(ClipBound::Float(1.0))), Some(DType::Bool));
+    assert_eq!(ClipBound::output_dtype(DType::F32, Some(ClipBound::Float(1.0)), Some(ClipBound::Float(2.0))), Some(DType::F32));
+    assert_eq!(ClipBound::output_dtype(DType::F32, Some(ClipBound::Float(1e300)), None), Some(DType::F64));
+    assert_eq!(ClipBound::output_dtype(DType::I64, Some(ClipBound::Float(1.0)), Some(ClipBound::Float(10.0))), Some(DType::I64));
+    assert_eq!(ClipBound::output_dtype(DType::I64, Some(ClipBound::Float(1.5)), None), Some(DType::F64));
+    assert_eq!(ClipBound::output_dtype(DType::I32, Some(ClipBound::Float(1.0)), Some(ClipBound::Float(10.0))), Some(DType::I32));
+    assert_eq!(ClipBound::output_dtype(DType::I32, Some(ClipBound::Float(1e12)), None), Some(DType::F64));
+    assert_eq!(ClipBound::output_dtype(DType::F64, Some(ClipBound::Float(0.0)), None), Some(DType::F64));
+    assert_eq!(ClipBound::output_dtype(DType::Utf8, Some(ClipBound::Float(0.0)), None), None);
+    assert_eq!(ClipBound::output_dtype(DType::Datetime, Some(ClipBound::Float(0.0)), None), None);
 
     // Clip promoting bool -> F64 bills 8*n persistent + 8*n transient.
     let clip_plan = ColumnOpPlan::for_columns(
         std::slice::from_ref(&bool_col),
         ColumnOp::Clip {
-            lower: Some(0.5),
+            lower: Some(ClipBound::Float(0.5)),
             upper: None,
         },
         "clip",
@@ -329,7 +329,7 @@ fn column_op_plan_exact_dtypes_zero_copy_and_tight_caps() {
     let mut adm = clip_plan
         .admit(&mut MemoryBudget::with_cap(Some((n * 16) as u64)))
         .unwrap();
-    let clipped = bool_col.clip(Some(0.5), None).unwrap();
+    let clipped = bool_col.clip(Some(ClipBound::Float(0.5)), None).unwrap();
     adm.record_output(0, &bool_col, &clipped);
     adm.finish();
 

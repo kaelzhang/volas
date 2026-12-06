@@ -69,6 +69,11 @@ def test_every_other_read_of_a_stale_frame_raises(read):
         read(df)
 
 
+def test_clip_rejects_an_inverted_exact_interval_before_reading_columns():
+    with pytest.raises(ValueError, match="clip lower.*must be <= upper"):
+        stale().clip(lower=2**53 + 1, upper=2**53)
+
+
 def test_a_stale_operand_raises():
     fresh = frame(0, N + 1)
     fresh['ema:3']

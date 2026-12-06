@@ -14,7 +14,7 @@ use crate::materialization::{
     AdmittedPlan, AdmittedWorkspace, BufferKind, Lifetime, MaterializationPlan, MemoryBudget, PlanSlot, SharingMode,
     ValiditySpec,
 };
-use crate::numeric::{f64_to_f32_in_range, fits};
+use super::ClipBound;
 
 /// Output storage class for a frame-level window aggregation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,7 +37,7 @@ pub enum ColumnOp {
     CumProd,
     CumMax,
     CumMin,
-    Clip { lower: Option<f64>, upper: Option<f64> },
+    Clip { lower: Option<ClipBound>, upper: Option<ClipBound> },
     Diff { n: isize },
     Shift { n: isize },
     FillDir { forward: bool },
@@ -81,43 +81,6 @@ impl ColumnOpAction {
             Self::ZeroCopy => 0,
             Self::Materialize { transient, .. } => transient,
         }
-    }
-}
-
-/// Single-source output dtype rule for [`Column::clip`]: returns `None` for
-/// unsupported non-numeric dtypes (`Utf8`, `Datetime`), the input dtype when
-/// every non-NaN bound fits losslessly, or `DType::F64` on promotion.
-#[inline]
-pub fn clip_output_dtype(dtype: DType, lower: Option<f64>, upper: Option<f64>) -> Option<DType> {
-    let lower = lower.filter(|x| !x.is_nan());
-    let upper = upper.filter(|x| !x.is_nan());
-    match dtype {
-        DType::Bool => {
-            let fits_bool = |b: Option<f64>| b.is_none_or(|x| x == 0.0 || x == 1.0);
-            if fits_bool(lower) && fits_bool(upper) {
-                Some(DType::Bool)
-            } else {
-                Some(DType::F64)
-            }
-        }
-        DType::F64 => Some(DType::F64),
-        DType::F32 => {
-            let fits_f32 = |b: Option<f64>| b.is_none_or(|x| f64_to_f32_in_range(x).is_some());
-            if fits_f32(lower) && fits_f32(upper) {
-                Some(DType::F32)
-            } else {
-                Some(DType::F64)
-            }
-        }
-        DType::I64 | DType::I32 => {
-            let fits_int = |b: Option<f64>| b.is_none_or(|x| fits(dtype, x));
-            if fits_int(lower) && fits_int(upper) {
-                Some(dtype)
-            } else {
-                Some(DType::F64)
-            }
-        }
-        DType::Utf8 | DType::Datetime => None,
     }
 }
 
@@ -282,7 +245,7 @@ pub fn plan_column_op(col: &Column, op: ColumnOp) -> ColumnOpAction {
         },
         ColumnOp::CumMax => plan_cum_extreme(col, true),
         ColumnOp::CumMin => plan_cum_extreme(col, false),
-        ColumnOp::Clip { lower, upper } => match clip_output_dtype(dtype, lower, upper) {
+        ColumnOp::Clip { lower, upper } => match ClipBound::output_dtype(dtype, lower, upper) {
             None => ColumnOpAction::ZeroCopy,
             Some(out_dtype) => {
                 let transient = if out_dtype == DType::F64 && dtype != DType::F64 {

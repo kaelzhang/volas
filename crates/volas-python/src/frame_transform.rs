@@ -131,8 +131,10 @@ impl PyDataFrame {
     /// Element-wise membership in `values` -> a boolean frame (pandas `isin`).
     pub(crate) fn isin(&self, values: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
+        let probe = pyany_to_column(values)?;
+        let keys = crate::series_transform::membership_keys(&probe)?;
         apply_column_op(df, volas_core::ColumnOp::IsIn, "membership frame bytes", |position, _| {
-            Ok(PySeries { inner: df.series_at(position) }.isin(values)?.inner.into_data())
+            Ok(PySeries { inner: df.series_at(position) }.isin_keys(&keys)?.inner.into_data())
         })
     }
     /// Replace cells equal to `to_replace` with `value`, per column,
@@ -145,6 +147,8 @@ impl PyDataFrame {
         let df = &self.data_view()?;
         let operand = CellScalar::of(to_replace)?;
         let replacement = CellScalar::of(value)?;
+        operand.require_supported()?;
+        replacement.require_supported()?;
         let total = sum_column_bytes_checked(df.columns(), |c| {
             replace_column_bytes(c, &operand, &replacement)
         })?;
@@ -289,6 +293,9 @@ impl PyDataFrame {
         // the fill is read once, whatever the data: a value that is no fill raises even
         // on a frame without holes
         let fill = FillScalar::of_frame(value)?;
+        if limit == Some(0) {
+            return cells(&view, view.columns().to_vec());
+        }
         let total_bytes = sum_column_bytes_checked(view.columns(), |c| {
             if !c.has_missing() {
                 return Ok(0);
@@ -413,11 +420,12 @@ impl PyDataFrame {
         lower: Option<crate::convert::ClipBound>,
         upper: Option<crate::convert::ClipBound>,
     ) -> PyResult<PyDataFrame> {
-        let df = &self.data_view()?;
         let (lower, upper) = crate::convert::clip_limits(lower, upper, || {
-            let columns = df.columns();
+            let columns = self.inner.columns();
             !columns.is_empty() && columns.iter().all(|col| col.dtype() == DType::Bool)
         })?;
+        volas_core::ClipBound::validate_interval(lower, upper).map_err(pyerr)?;
+        let df = &self.data_view()?;
         apply_column_op(
             df,
             volas_core::ColumnOp::Clip { lower, upper },
@@ -447,8 +455,9 @@ impl PyDataFrame {
     #[pyo3(signature = (method = "average", ascending = true, pct = false, na_option = "keep"))]
     pub(crate) fn rank(&self, method: &str, ascending: bool, pct: bool, na_option: &str) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
-        apply_column_op(df, volas_core::ColumnOp::Rank, "ranked frame bytes", |position, _| {
-            Ok(PySeries { inner: df.series_at(position) }.rank(method, ascending, pct, na_option)?.inner.into_data())
+        let (method, na) = crate::series_transform::rank_options(method, na_option)?;
+        apply_column_op(df, volas_core::ColumnOp::Rank, "ranked frame bytes", |_, col| {
+            Ok(Column::f64(col.rank_with_na(method, ascending, pct, na)))
         })
     }
 

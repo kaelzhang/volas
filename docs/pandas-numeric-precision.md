@@ -135,3 +135,9 @@ per cell. volas accepts `N` up to 1074 — the decimal places of the smallest fl
 which no value has a digit — and raises `ValueError` beyond it.
 
 [Type-system comparison](https://github.com/kaelzhang/volas/blob/main/PANDAS-DIFFERENCES.md)
+
+`clip` compares bounds before converting to a column dtype. An integer bound keeps
+its value when clipping an integer column. If clipping requires floating storage,
+an integer bound must fit the output dtype exactly. A typed Series operand in
+`fillna`, `where`, or `mask` uses the numeric supertype for mixed dtypes. With
+`limit=0`, `fillna` validates its argument and preserves the dtype and values.

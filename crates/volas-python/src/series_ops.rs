@@ -12,6 +12,26 @@ use volas_core::{
 #[allow(unused_imports)]
 use crate::*;
 
+/// Iteration keeps the column snapshot alive and boxes only the next scalar.
+#[pyclass(module = "volas_rs")]
+struct SeriesValues {
+    data: Column,
+    positions: std::ops::Range<usize>,
+    reverse: bool,
+}
+
+#[pymethods]
+impl SeriesValues {
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        let pos = if self.reverse { self.positions.next_back() } else { self.positions.next() };
+        pos.map(|i| scalar_to_py(py, &self.data, i)).transpose()
+    }
+}
+
 #[pymethods]
 impl PySeries {
 
@@ -92,6 +112,23 @@ impl PySeries {
     /// `-s`: element-wise negation, dtype-preserving ([`Column::neg`]).
     pub(crate) fn __neg__(&self) -> PyResult<PySeries> {
         col_to_series(&self.inner, self.inner.data().neg().map_err(pyerr)?)
+    }
+
+    fn __contains__(&self, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let index = self.inner.index();
+        match parse_label(key, index) {
+            Ok(label) => Ok(index.position_of(&label).is_some()),
+            Err(crate::scalar::LabelError::Missing(_)) => Ok(false),
+            Err(crate::scalar::LabelError::Conversion(err)) => Err(err),
+        }
+    }
+
+    fn __iter__(&self, py: Python<'_>) -> PyResult<Py<SeriesValues>> {
+        Py::new(py, SeriesValues { data: self.inner.data().clone(), positions: 0..self.inner.len(), reverse: false })
+    }
+
+    fn __reversed__(&self, py: Python<'_>) -> PyResult<Py<SeriesValues>> {
+        Py::new(py, SeriesValues { data: self.inner.data().clone(), positions: 0..self.inner.len(), reverse: true })
     }
 
     /// NumPy defers a binary operator whose LEFT operand is an array or a NumPy
@@ -181,9 +218,6 @@ impl PySeries {
         // string, None/NaN): convert to a typed single-cell column for this dtype
         // and scatter it — identical rules to the DataFrame indexers and mask
         // assignment (keep dtype, update validity, lossy values error).
-        if positions.is_empty() {
-            return Ok(());
-        }
         let values = scalar_to_column(value, this.inner.dtype())?;
         this.inner.scatter(&positions, &values).map_err(pyerr)
     }

@@ -156,12 +156,18 @@ impl PyRollingFrame {
     }
     /// Per-column rolling quantile.
     #[pyo3(signature = (q, interpolation = "linear"))]
-    fn quantile(&self, #[pyo3(from_py_with = crate::convert::extract_real)] q: f64, interpolation: &str) -> PyResult<PyDataFrame> {
+    fn quantile(
+        &self,
+        #[pyo3(from_py_with = crate::convert::extract_real)] q: f64,
+        interpolation: &str,
+    ) -> PyResult<PyDataFrame> {
+        volas_compute::window::validate_quantile(q, interpolation).map_err(crate::window::window_err)?;
         self.agg(WindowOutput::F64, |w, s| w.quantile(s, q, interpolation))
     }
     /// Per-column rolling rank of the current value within its window.
     #[pyo3(signature = (method = "average", ascending = true, pct = false))]
     fn rank(&self, method: &str, ascending: bool, pct: bool) -> PyResult<PyDataFrame> {
+        volas_compute::window::validate_rank(method).map_err(crate::window::window_err)?;
         self.agg(WindowOutput::F64, |w, s| w.rank(s, method, ascending, pct))
     }
     /// Per-column first present value per window, dtype-preserving.
@@ -232,12 +238,18 @@ impl PyExpandingFrame {
     }
     /// Per-column expanding quantile.
     #[pyo3(signature = (q, interpolation = "linear"))]
-    fn quantile(&self, #[pyo3(from_py_with = crate::convert::extract_real)] q: f64, interpolation: &str) -> PyResult<PyDataFrame> {
+    fn quantile(
+        &self,
+        #[pyo3(from_py_with = crate::convert::extract_real)] q: f64,
+        interpolation: &str,
+    ) -> PyResult<PyDataFrame> {
+        volas_compute::window::validate_quantile(q, interpolation).map_err(crate::window::window_err)?;
         self.agg(WindowOutput::F64, |w, s| w.quantile(s, q, interpolation))
     }
     /// Per-column expanding rank.
     #[pyo3(signature = (method = "average", ascending = true, pct = false))]
     fn rank(&self, method: &str, ascending: bool, pct: bool) -> PyResult<PyDataFrame> {
+        volas_compute::window::validate_rank(method).map_err(crate::window::window_err)?;
         self.agg(WindowOutput::F64, |w, s| w.rank(s, method, ascending, pct))
     }
     /// Per-column first present value so far, dtype-preserving.
@@ -267,6 +279,7 @@ impl PyEwmFrame {
     }
     /// Per-column exponentially-weighted sum (`adjust=True` only).
     fn sum(&self) -> PyResult<PyDataFrame> {
+        crate::window::validate_ewm_sum(self.adjust)?;
         frame_window(&self.frame, WindowOutput::F64, |s| {
             crate::window::PyEwm {
                 series: s.inner.clone(),

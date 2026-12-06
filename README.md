@@ -320,6 +320,10 @@ Equality compares labels and rejects naive / aware datetime pairs. Constructor
 `columns=` shares directive projection with `df[[...]]`. If an `index=` callback
 writes to the source, the constructor preserves those writes. [Constructor arguments](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#usage)
 
+Series indexers support assignment and read the current Series after mutation. A
+Series assigned through `.loc` or `.iloc` must have the same labels as the selected
+rows, in order. Single-row selection yields a typed, read-only mapping.
+
 Explicit NumPy `na_value` fills use the requested dtype, with each source column retaining its time unit
 and native representation until the common target is resolved. See [selection](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#indexing--selection)
 and [interop](https://github.com/kaelzhang/volas/blob/main/docs/interop.md).

@@ -188,7 +188,7 @@ impl PySeries {
         self.inner.data().require_numeric().map_err(pyerr)?;
         // skipna: only a *present* true counts (the core validity-aware truth rule)
         let c = self.inner.data();
-        np_bool(py, (0..c.len()).any(|i| c.truth_at(i) == Some(true)))
+        np_bool(py, crate::frame_reduce::column_truth(c, true))
     }
 
     /// True if every non-missing element is truthy (empty / all-NA -> True) — pandas
@@ -199,7 +199,7 @@ impl PySeries {
         self.inner.data().require_numeric().map_err(pyerr)?;
         // skipna: a NA is ignored (vacuously satisfies), only a present false fails.
         let c = self.inner.data();
-        np_bool(py, (0..c.len()).all(|i| c.truth_at(i) != Some(false)))
+        np_bool(py, crate::frame_reduce::column_truth(c, false))
     }
 
     /// The `q`-quantile in `[0, 1]` (linear interpolation, NaN-skipping) — pandas
@@ -207,6 +207,7 @@ impl PySeries {
     #[pyo3(signature = (q = 0.5))]
     pub(crate) fn quantile(&self, py: Python<'_>, #[pyo3(from_py_with = crate::convert::extract_real)] q: f64) -> PyResult<Py<PyAny>> {
         self.inner.data().require_numeric().map_err(pyerr)?;
+        validate_quantile(q)?;
         self.box_float(py, self.quantile_f64(q)?)
     }
 

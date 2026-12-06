@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PySlice, PyString};
+use pyo3::types::{PyInt, PySlice, PyString};
 use volas_core::{
     fits, BinOp, BoolOp, CmpOp, Column, DType, Index, Series,
 };
@@ -292,7 +292,7 @@ impl<'a, 'py> Fill<'a, 'py> {
             Fill::Na => col.select(keep, &Column::na_of(kd, col.len()).map_err(pyerr)?, kd).map_err(pyerr),
             Fill::Series(other) => {
                 let odt = other.dtype();
-                let target = if kd.is_float() || kd == odt { kd } else { volas_core::binary_supertype(kd, odt) };
+                let target = if kd == odt { kd } else { volas_core::binary_supertype(kd, odt) };
                 col.select(keep, other, target).map_err(pyerr)
             }
             Fill::Scalar(scalar) => scalar.apply(col, keep),
@@ -307,15 +307,16 @@ enum FillTarget {
 }
 
 /// What a scalar fill is, decided by the value alone ([`FillScalar::of_series`] / [`FillScalar::of_frame`]).
-enum FillKind {
+enum FillKind<'py> {
     Text(String),
     /// A `Timestamp`, `datetime` / `date` or `np.datetime64`, parsed for the datetime
     /// column it fills.
     Instant,
     Bool(bool),
     Int(i64),
-    /// A float, or an integer past int64 that float64 holds exactly.
     Float(f64),
+    /// The exact float64 encoding of an integer outside int64.
+    WideInt { integer: Bound<'py, PyInt>, exact: f64 },
 }
 
 /// A scalar fill: the shared typed-scalar rule of the Series and the (per-column)
@@ -330,7 +331,7 @@ enum FillKind {
 /// [`column`]: FillScalar::column
 pub(crate) struct FillScalar<'a, 'py> {
     scalar: CellScalar<'a, 'py>,
-    kind: FillKind,
+    kind: FillKind<'py>,
     target: FillTarget,
 }
 
@@ -345,7 +346,7 @@ impl<'a, 'py> FillScalar<'a, 'py> {
 
     fn admit(value: &'a Bound<'py, PyAny>, target: FillTarget) -> PyResult<Option<Self>> {
         let scalar = CellScalar::of(value)?;
-        if scalar.is_na()? {
+        if scalar.is_missing_symbol() {
             return Ok(None);
         }
         let value = scalar.value();
@@ -366,13 +367,18 @@ impl<'a, 'py> FillScalar<'a, 'py> {
             FillKind::Instant
         } else if let Some(b) = scalar.bool_value() {
             FillKind::Bool(b)
-        } else if let Some(integer) = crate::convert::index_integer(value)? {
-            match integer.extract::<i64>() {
-                Ok(i) => FillKind::Int(i),
-                Err(_) => FillKind::Float(crate::cell_scalar::scalar_to_column(integer.as_any(), DType::F64)?.get_f64(0)),
+        } else if let Some(integer) = index_integer(value)? {
+            if let Some(i) = applies(integer.extract::<i64>())? {
+                FillKind::Int(i)
+            } else {
+                let exact = crate::cell_scalar::wide_integer_as_float(&integer, DType::F64)?;
+                FillKind::WideInt { integer, exact }
             }
-        } else if let Some(number) = crate::cell_scalar::float_operand(value)? {
-            FillKind::Float(number)
+        } else if let Some(x) = crate::cell_scalar::float_operand(value)? {
+            if x.is_nan() {
+                return Ok(None);
+            }
+            FillKind::Float(x)
         } else {
             return Err(invalid()?);
         };
@@ -424,6 +430,8 @@ impl<'a, 'py> FillScalar<'a, 'py> {
             (DType::Bool, _) => return Err(PyTypeError::new_err("fill for a bool column must be a bool (or 0/1)")),
             (_, FillKind::Bool(_)) => DType::Bool,
             (_, FillKind::Int(i)) => if dtype == DType::I32 && i32::try_from(*i).is_ok() { DType::I32 } else { DType::I64 },
+            (DType::F32, FillKind::WideInt { .. }) => return Ok(DType::F32),
+            (_, FillKind::WideInt { .. }) => DType::F64,
             (_, FillKind::Float(x)) => match dtype {
                 DType::I32 if fits(DType::I32, *x) => DType::I32,
                 _ if fits(DType::I64, *x) => DType::I64,
@@ -461,6 +469,16 @@ impl<'a, 'py> FillScalar<'a, 'py> {
                 let dt = if dtype == DType::I32 && i32::try_from(*i).is_ok() { DType::I32 } else { DType::I64 };
                 Ok((Column::i64(vec![*i; n]), dt))
             }
+            (DType::F32, FillKind::WideInt { integer, exact }) => {
+                let narrow = *exact as f32;
+                if narrow as f64 != *exact {
+                    return Err(PyTypeError::new_err(format!(
+                        "{integer} is not exactly representable as float32"
+                    )));
+                }
+                Ok((Column::f32(vec![narrow; n]), DType::F32))
+            }
+            (_, FillKind::WideInt { exact, .. }) => Ok((Column::f64(vec![*exact; n]), DType::F64)),
             (_, FillKind::Float(x)) => {
                 let dt = match dtype {
                     DType::I32 if fits(DType::I32, *x) => DType::I32,

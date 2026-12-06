@@ -71,6 +71,17 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         })
     }
 
+    pub(crate) fn require_supported(&self) -> PyResult<()> {
+        let value = self.value();
+        if matches!(self.source, Source::Other)
+            && (crate::array_like::is_array(value)?
+                || !(value.get_type().hasattr("__index__")? || value.get_type().hasattr("__float__")?))
+        {
+            return Err(PyTypeError::new_err("expected a numeric, text, datetime or missing scalar"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn value(&self) -> &Bound<'py, PyAny> {
         &self.value
     }
@@ -461,13 +472,29 @@ pub(crate) fn scalar_to_column(v: &Bound<'_, PyAny>, target: DType) -> PyResult<
     CellScalar::of(v)?.write(target)
 }
 
+/// Read a clip bound without rounding an integer to float64.
+pub(crate) fn clip_bound(value: &Bound<'_, PyAny>) -> PyResult<volas_core::ClipBound> {
+    use volas_core::ClipBound;
+    let scalar = CellScalar::of(value)?;
+    if let Some(b) = scalar.bool_value() {
+        return Ok(ClipBound::Integer(i64::from(b)));
+    }
+    let value = scalar.numeric_operand()?;
+    if crate::array_like::is_array(value)? || scalar.is_missing_symbol() || scalar.is_text() {
+        return Err(PyTypeError::new_err("clip bound must be a numeric scalar or None"));
+    }
+    if let Some(integer) = crate::convert::index_integer(value)? {
+        if let Ok(i) = integer.extract::<i64>() {
+            return Ok(ClipBound::Integer(i));
+        }
+        return Ok(ClipBound::WideInteger(wide_integer_as_float(&integer, DType::F64)?));
+    }
+    Ok(ClipBound::Float(value.extract::<f64>()?))
+}
+
 /// A Python number as its natural 1-cell column, before any conversion: an integer
 /// (a Python `int` or a NumPy integer, via the integer protocol `operator.index`)
 /// -> `I64`, a float -> `F64`. Booleans are already classified as [`Source::Bool`].
-/// An integer past int64 has no column of its own: it may still land in a float
-/// `target` when float64 holds it exactly (and float32 too, for a float32 target),
-/// checked by Python's exact int / float comparison; otherwise it raises — never a
-/// rounded or saturated value.
 fn number_column(v: &Bound<'_, PyAny>, target: DType) -> PyResult<Column> {
     if v.is_exact_instance_of::<pyo3::types::PyInt>() {
         if let Ok(i) = v.extract::<i64>() {
@@ -480,21 +507,7 @@ fn number_column(v: &Bound<'_, PyAny>, target: DType) -> PyResult<Column> {
         if let Ok(i) = idx.extract::<i64>() {
             return Ok(Column::i64(vec![i]));
         }
-        if !target.is_float() {
-            return Err(PyOverflowError::new_err(format!(
-                "{idx} is out of the {target} range"
-            )));
-        }
-        let f = idx
-            .extract::<f64>()
-            .map_err(|_| PyOverflowError::new_err(format!("{idx} is out of the {target} range")))?;
-        let narrow_ok = target == DType::F64 || (f as f32) as f64 == f;
-        if !(narrow_ok && crate::array_like::py_int_equals_f64(&idx, f)?) {
-            return Err(PyTypeError::new_err(format!(
-                "{idx} is not exactly representable as {target}"
-            )));
-        }
-        return Ok(Column::f64(vec![f]));
+        return Ok(Column::f64(vec![wide_integer_as_float(&idx, target)?]));
     }
     match float_operand(v)? {
         Some(x) => Ok(Column::f64(vec![x])),
@@ -510,4 +523,22 @@ pub(crate) fn float_operand(value: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
             && !value.get_type().hasattr("__float__")? => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// An integer past int64 has no column of its own: it may still land in a float
+/// `target` when float64 holds it exactly (and float32 too, for a float32 target),
+/// checked by Python's exact int / float comparison; otherwise it raises — never a
+/// rounded or saturated value.
+pub(crate) fn wide_integer_as_float(idx: &Bound<'_, PyInt>, target: DType) -> PyResult<f64> {
+    if !target.is_float() {
+        return Err(PyOverflowError::new_err(format!("{idx} is out of the {target} range")));
+    }
+    let f = idx
+        .extract::<f64>()
+        .map_err(|_| PyOverflowError::new_err(format!("{idx} is out of the {target} range")))?;
+    let narrow_ok = target == DType::F64 || (f as f32) as f64 == f;
+    if !(narrow_ok && crate::array_like::py_int_equals_f64(idx, f)?) {
+        return Err(PyTypeError::new_err(format!("{idx} is not exactly representable as {target}")));
+    }
+    Ok(f)
 }

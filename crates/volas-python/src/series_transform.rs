@@ -12,6 +12,23 @@ use volas_core::{
 #[allow(unused_imports)]
 use crate::*;
 
+pub(crate) fn rank_options(method: &str, na_option: &str) -> PyResult<(stats::RankMethod, Option<bool>)> {
+    if !matches!(na_option, "keep" | "top" | "bottom") {
+        return Err(PyValueError::new_err(format!(
+            "rank: na_option must be 'keep', 'top' or 'bottom', got {na_option:?}"
+        )));
+    }
+    let method = match method {
+        "average" => stats::RankMethod::Average,
+        "min" => stats::RankMethod::Min,
+        "max" => stats::RankMethod::Max,
+        "first" => stats::RankMethod::First,
+        "dense" => stats::RankMethod::Dense,
+        other => return Err(PyValueError::new_err(format!("rank: unknown method '{other}'"))),
+    };
+    Ok((method, match na_option { "top" => Some(true), "bottom" => Some(false), _ => None }))
+}
+
 #[pymethods]
 impl PySeries {
 
@@ -19,19 +36,30 @@ impl PySeries {
     /// A missing cell is False (NA is not "in" anything).
     pub(crate) fn isin(&self, values: &Bound<'_, PyAny>) -> PyResult<PySeries> {
         let probe = pyany_to_column(values)?;
-        let m = probe.len();
-        let mut keys: volas_core::SeededHashSet<CellKey<'_>> = Default::default();
-        let mut budget = volas_core::MemoryBudget::host_default();
-        for i in 0..m {
-            let Some(key) = cell_key(&probe, i) else { continue };
-            if !keys.contains(&key) {
-                if keys.len() == keys.capacity() {
-                    volas_core::grow_hashset_in_budget(&budget, &mut keys, m, "membership set")
-                        .map_err(pyerr)?;
-                }
-                keys.insert(key);
+        self.isin_keys(&membership_keys(&probe)?)
+    }
+}
+
+pub(crate) fn membership_keys(probe: &Column) -> PyResult<volas_core::SeededHashSet<CellKey<'_>>> {
+    let m = probe.len();
+    let mut keys: volas_core::SeededHashSet<CellKey<'_>> = Default::default();
+    let budget = volas_core::MemoryBudget::host_default();
+    for i in 0..m {
+        let Some(key) = cell_key(probe, i) else { continue };
+        if !keys.contains(&key) {
+            if keys.len() == keys.capacity() {
+                volas_core::grow_hashset_in_budget(&budget, &mut keys, m, "membership set")
+                    .map_err(pyerr)?;
             }
+            keys.insert(key);
         }
+    }
+    Ok(keys)
+}
+
+impl PySeries {
+    pub(crate) fn isin_keys(&self, keys: &volas_core::SeededHashSet<CellKey<'_>>) -> PyResult<PySeries> {
+        let mut budget = volas_core::MemoryBudget::host_default();
         let n = self.inner.len();
         let table_bytes = volas_core::hashset_table_bytes::<CellKey<'_>>(keys.capacity());
         let mut mat = volas_core::MaterializationPlan::new("membership flags", n);
@@ -56,6 +84,10 @@ impl PySeries {
         bool_series(&self.inner, out)
     }
 
+}
+
+#[pymethods]
+impl PySeries {
     /// Range membership -> bool Series (pandas `between`); `inclusive` selects
     /// which bounds are closed (`'both'` | `'left'` | `'right'` | `'neither'`).
     /// A missing cell is False.
@@ -101,6 +133,8 @@ impl PySeries {
         let dtype = self.inner.data().dtype();
         let operand = CellScalar::of(to_replace)?;
         let replacement = CellScalar::of(value)?;
+        operand.require_supported()?;
+        replacement.require_supported()?;
         let unchanged = || col_to_series(&self.inner, self.inner.data().clone());
         let old = if operand.is_na()? {
             Column::na_of(dtype, 1).map_err(pyerr)?
@@ -373,27 +407,11 @@ impl PySeries {
     /// returns ranks scaled to (0, 1].
     #[pyo3(signature = (method = "average", ascending = true, pct = false, na_option = "keep"))]
     pub(crate) fn rank(&self, method: &str, ascending: bool, pct: bool, na_option: &str) -> PyResult<PySeries> {
-        if !matches!(na_option, "keep" | "top" | "bottom") {
-            return Err(PyValueError::new_err(format!(
-                "rank: na_option must be 'keep', 'top' or 'bottom', got {na_option:?}"
-            )));
-        }
+        let (method, na) = rank_options(method, na_option)?;
         // rank is order-based, so it serves any ordered dtype (str lexically,
         // datetime by raw i64) — not the f64 funnel, which loses sub-256ns
         // datetime order. The rank VALUES are always float64 (pandas).
-        let m = match method {
-            "average" => stats::RankMethod::Average,
-            "min" => stats::RankMethod::Min,
-            "max" => stats::RankMethod::Max,
-            "first" => stats::RankMethod::First,
-            "dense" => stats::RankMethod::Dense,
-            other => return Err(PyValueError::new_err(format!("rank: unknown method '{other}'"))),
-        };
-        let ranks = self.inner.data().rank_with_na(
-            m, ascending, pct,
-            match na_option { "top" => Some(true), "bottom" => Some(false), _ => None },
-        );
-        f64_series(&self.inner, ranks)
+        f64_series(&self.inner, self.inner.data().rank_with_na(method, ascending, pct, na))
     }
 
     /// Element-wise absolute value (pandas `abs`), dtype-preserving.

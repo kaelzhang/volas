@@ -127,6 +127,7 @@ mod frame_window;
 mod scalar;
 mod sequence;
 mod series;
+mod series_index;
 mod series_construct;
 mod series_io;
 mod series_ops;
@@ -153,6 +154,7 @@ pub(crate) use frame_tf::{TfState, TfWrite};
 pub(crate) use frame_window::{PyEwmFrame, PyExpandingFrame, PyRollingFrame};
 pub(crate) use scalar::*;
 pub(crate) use series::*;
+pub(crate) use series_index::*;
 pub(crate) use series_support::*;
 pub(crate) use volas_directive::Replayer;
 
@@ -371,6 +373,8 @@ factory_only!(
     DataFrameAt,
     SeriesILoc,
     SeriesLoc,
+    SeriesIat,
+    SeriesAt,
     window::PyRolling,
     window::PyExpanding,
     window::PyEwm,
@@ -386,6 +390,8 @@ fn volas_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDataFrame>()?;
     m.add_class::<PySeries>()?;
     m.add_class::<PyRow>()?;
+    m.py().import("collections.abc")?.getattr("Mapping")?
+        .call_method1("register", (m.py().get_type::<PyRow>(),))?;
     m.add_class::<PyTimestamp>()?;
     m.add_class::<dt::PyDt>()?;
     m.add_class::<DataFrameILoc>()?;
@@ -394,6 +400,8 @@ fn volas_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<DataFrameAt>()?;
     m.add_class::<SeriesILoc>()?;
     m.add_class::<SeriesLoc>()?;
+    m.add_class::<SeriesIat>()?;
+    m.add_class::<SeriesAt>()?;
     m.add_class::<window::PyRolling>()?;
     m.add_class::<window::PyExpanding>()?;
     m.add_class::<window::PyEwm>()?;

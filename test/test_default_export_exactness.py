@@ -22,7 +22,8 @@ def test_frame_float64_exports_reject_out_of_range_integers(entry, missing, valu
         "fill-f64": lambda: df.fill_into(out, columns=["quantity", "trade_id"]),
     }[entry]
 
-    with pytest.raises(TypeError, match=f"trade_id.*{value}.*dtype='int64'.*dtype='object'"):
+    remedy = r"row.to_dict\(\)" if entry == "row" else "dtype='int64'.*dtype='object'"
+    with pytest.raises(TypeError, match=rf"trade_id.*{value}.*{remedy}"):
         export()
     np.testing.assert_array_equal(out, -1)
 

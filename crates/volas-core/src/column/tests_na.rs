@@ -129,13 +129,13 @@ fn na_elementwise_propagate() {
     );
     assert_na(
         &na_i64(&[1, 0, 9], &[true, false, true])
-            .clip(Some(2.0), Some(8.0))
+            .clip(Some(ClipBound::Float(2.0)), Some(ClipBound::Float(8.0)))
             .unwrap(),
         &[2.0, f64::NAN, 8.0],
     );
     // a non-integral bound promotes int -> float; NA stays NA (NaN)
     let promoted = na_i64(&[1, 0, 9], &[true, false, true])
-        .clip(Some(2.5), None)
+        .clip(Some(ClipBound::Float(2.5)), None)
         .unwrap();
     assert_eq!(promoted.dtype(), DType::F64);
     assert_na(&promoted, &[2.5, f64::NAN, 9.0]);
@@ -652,4 +652,16 @@ fn na_of_and_repeat_first_admit_combined_bytes_across_all_dtypes() {
     // Valid-scalar broadcast still retains dtype and value across numeric arms.
     assert_eq!(Column::i64(vec![9]).repeat_first(2).unwrap(), Column::i64(vec![9, 9]));
     assert_eq!(Column::f64(vec![1.5]).repeat_first(2).unwrap(), Column::f64(vec![1.5, 1.5]));
+}
+
+#[test]
+fn empty_string_scatter_preserves_destination_storage() {
+    let mut column = Column::str(vec!["original".to_owned()]);
+    let values = Column::str(vec!["replacement".to_owned()]);
+    let storage = column.storage_identity();
+
+    column.scatter(&[], &values).unwrap();
+
+    assert_eq!(column.storage_identity(), storage);
+    assert!(column.equals(&Column::str(vec!["original".to_owned()])));
 }

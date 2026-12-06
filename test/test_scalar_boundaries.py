@@ -122,10 +122,12 @@ def test_a_bool_is_not_a_row_position(flag):
     s = series([10, 20])
     df = DataFrame({'a': [10, 20], 'b': [1, 2]})
     reads = [lambda: s[flag], lambda: s.iloc[flag], lambda: s.iat[flag],
-             lambda: df.iat[flag, 0], lambda: df.iat[0, flag]]
+             lambda: df.iat[flag, 0]]
     for read in reads:
         with pytest.raises(TypeError, match='a boolean is not a row position'):
             read()
+    with pytest.raises(TypeError, match='a boolean is not a column position'):
+        df.iat[0, flag]
     with pytest.raises(TypeError, match='a boolean is not a row position'):
         s[flag] = 5
     with pytest.raises(TypeError, match='a boolean is not a row position'):
@@ -141,7 +143,7 @@ def test_integer_positions_still_work():
     assert df.iat[0, 1] == 7
     with pytest.raises(TypeError, match='a position must be an integer, got str'):
         df.iat['x', 0]
-    with pytest.raises(IndexError):
+    with pytest.raises(TypeError, match='iloc row selector'):
         s.iloc['x']
 
 
