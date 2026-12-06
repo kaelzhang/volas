@@ -17,7 +17,7 @@ fn frame(rows: usize) -> DataFrame {
 }
 
 fn checkpoint(at: usize) -> Checkpoint {
-    Checkpoint { at, state: Some(vec![at as f64].into()), raw_rows: 2, raw: vec![("close".into(), Column::f64(vec![1.0, 2.0]))] }
+    Checkpoint { at, state: Some(vec![at as f64].try_into().unwrap()), raw_rows: 2, raw: vec![("close".into(), Column::f64(vec![1.0, 2.0]))] }
 }
 
 #[test]
@@ -27,10 +27,10 @@ fn publishing_terminal_states_keeps_the_admitted_allocations() {
     let before = vec![6.0];
     let state_ptr = state.as_ptr();
     let before_ptr = before.as_ptr();
-    df.set_computed_states("ema", Some(state), Some(before));
+    df.set_computed_states("ema", Some(state), Some(before)).unwrap();
     let meta = &df.computed["ema"];
-    assert_eq!(meta.state.as_ref().unwrap().as_ptr(), state_ptr);
-    assert_eq!(meta.state_before_last.as_ref().unwrap().as_ptr(), before_ptr);
+    assert_eq!(meta.state.as_ref().and_then(StateBuffer::words).unwrap().as_ptr(), state_ptr);
+    assert_eq!(meta.state_before_last.as_ref().and_then(StateBuffer::words).unwrap().as_ptr(), before_ptr);
 }
 
 #[test]
@@ -46,9 +46,9 @@ fn a_recursion_is_any_history_but_a_window() {
 fn a_checkpoint_moves_with_the_window_drop_only() {
     let mut df = frame(10);
     assert_eq!(df.computed_checkpoint("ema"), None);
-    df.set_computed_checkpoint("ema", Ok(checkpoint(5)));
-    df.set_computed_checkpoint("close", Ok(checkpoint(5))); // not cached: no-op
-    df.keep_computed_anchors("close", vec![checkpoint(5)]); // likewise
+    df.set_computed_checkpoint("ema", Ok(checkpoint(5))).unwrap();
+    df.set_computed_checkpoint("close", Ok(checkpoint(5))).unwrap(); // not cached: no-op
+    df.keep_computed_anchors("close", vec![checkpoint(5)]).unwrap(); // likewise
     assert_eq!(df.computed_checkpoint("close"), None);
     assert_eq!(df.computed_checkpoint("ema"), Some(&checkpoint(5)));
     assert_eq!(df.retain_tail(4, &NoReplay).unwrap().computed_checkpoint("ema"), Some(&checkpoint(5)));
@@ -62,10 +62,10 @@ fn a_checkpoint_moves_with_the_window_drop_only() {
     // a write stales the column but keeps its history's checkpoint
     df.invalidate_computed_on_write("close").unwrap();
     assert_eq!(df.computed_checkpoint("ema"), Some(&checkpoint(5)));
-    df.set_computed_checkpoint("ema", Err(None));
+    df.set_computed_checkpoint("ema", Err(None)).unwrap();
     assert_eq!((df.computed_checkpoint("ema"), df.computed_history_lost("ema")), (None, None));
     let why = VolasError::Value("an input past 2^53".into());
-    df.set_computed_checkpoint("ema", Err(Some(why.clone())));
+    df.set_computed_checkpoint("ema", Err(Some(why.clone()))).unwrap();
     assert_eq!(df.retain_tail(4, &NoReplay).unwrap().computed_history_lost("ema"), Some(&why));
     assert_eq!(df.rows(6, 10, &NoReplay).unwrap().computed_history_lost("ema"), Some(&why));
     assert_eq!(df.computed_history_lost("close"), None);
@@ -83,13 +83,13 @@ fn a_replay_continues_the_column() {
         .unwrap();
     let meta = df.computed_columns().into_iter().find(|(n, _)| n == "ema").unwrap().1;
     assert_eq!((meta.valid_rows, meta.since), (6, since));
-    assert_eq!((meta.state.as_ref().map(|words| words.to_vec()), meta.state_before_last.as_ref().map(|words| words.to_vec())), (Some(vec![10.0]), Some(vec![9.0])));
+    assert_eq!((meta.state.as_ref().map(|words| words.words().unwrap().to_vec()), meta.state_before_last.as_ref().map(|words| words.words().unwrap().to_vec())), (Some(vec![10.0]), Some(vec![9.0])));
     assert_eq!(df.computed_resume_state("ema"), Some((&[10.0][..], 4)));
     assert_eq!(df.column("ema").unwrap().to_f64_vec().unwrap(), vec![4.0, 5.0, 7.0, 8.0, 9.0, 10.0]);
     // a replay ending inside the warm-up carries no state
     df.continue_computed("ema", 5, &Column::f64(vec![1.0]), None, Some(vec![0.5])).unwrap();
     let meta = df.computed_columns().into_iter().find(|(n, _)| n == "ema").unwrap().1;
-    assert_eq!((meta.state.as_ref().map(|words| words.to_vec()), meta.state_before_last.as_ref().map(|words| words.to_vec())), (None, None));
+    assert_eq!((meta.state.as_ref().map(|words| words.words().unwrap().to_vec()), meta.state_before_last.as_ref().map(|words| words.words().unwrap().to_vec())), (None, None));
 }
 
 /// A replay must end on the last row of a cached column; anything else writes nothing.
@@ -108,7 +108,7 @@ fn a_replay_that_does_not_reach_the_last_row_is_refused() {
     let mut one = frame(1);
     one.continue_computed("ema", 0, &Column::f64(vec![3.0]), Some(vec![3.0]), Some(vec![2.0])).unwrap();
     let meta = one.computed_columns()[0].1.clone();
-    assert_eq!((meta.state.as_ref().map(|words| words.to_vec()), meta.state_before_last.as_ref().map(|words| words.to_vec())), (Some(vec![3.0]), None));
+    assert_eq!((meta.state.as_ref().map(|words| words.words().unwrap().to_vec()), meta.state_before_last.as_ref().map(|words| words.words().unwrap().to_vec())), (Some(vec![3.0]), None));
 }
 
 /// Scalar truth writes preserve the Boolean dtype and move its validity cursor,
@@ -151,29 +151,29 @@ fn computed_scalar_rejects_an_integer_column_without_writing_or_advancing() {
 #[test]
 fn an_empty_derived_memo_is_lazy_and_shares_later_publication_with_its_copies() {
     let parent = Anchors::default();
-    let selected = parent.bounded(0, 2000);
+    let selected = parent.bounded(0, 2000).unwrap();
     assert_eq!(selected.len(), 0);
     assert!(selected.nearest(1000).is_none());
     // A handle taken before first publication continues to observe this frame's
     // memo, while its parent owns a different lifetime.
     let handle = selected.clone();
-    selected.keep(checkpoint(511));
+    selected.keep(checkpoint(511)).unwrap();
     assert_eq!(handle.nearest(1000).unwrap().at, 511);
     assert!(parent.nearest(1000).is_none());
-    let empty = selected.bounded(1000, 1500);
+    let empty = selected.bounded(1000, 1500).unwrap();
     assert_eq!(empty.len(), 0);
-    assert_eq!(empty.bounded(1000, 1200).len(), 0);
+    assert_eq!(empty.bounded(1000, 1200).unwrap().len(), 0);
     assert_eq!(empty, empty);
-    assert_ne!(empty, selected.bounded(1000, 1500));
-    assert_ne!(empty, handle.bounded(0, 1500));
+    assert_ne!(empty, selected.bounded(1000, 1500).unwrap());
+    assert_ne!(empty, handle.bounded(0, 1500).unwrap());
 }
 
 #[test]
 fn derived_history_shares_checkpoint_and_word_chunks() {
     let anchors = Anchors::default();
-    anchors.keep_all((0..32).map(|i| checkpoint((i + 1) * 512 - 1)).collect());
+    anchors.keep_all((0..32).map(|i| checkpoint((i + 1) * 512 - 1)).collect()).unwrap();
     let original = anchors.nearest(8191).unwrap();
-    let selected = anchors.bounded(8000, 9000);
+    let selected = anchors.bounded(8000, 9000).unwrap();
     let derived = selected.nearest(8191).unwrap();
     assert!(std::ptr::eq(&*original, &*derived));
     assert_eq!(original.state.as_ref().unwrap().as_ptr(), derived.state.as_ref().unwrap().as_ptr());
@@ -184,28 +184,28 @@ fn chunk_selections_merge_later_publications_without_pinning_the_parent() {
     for sparse in [false, true] {
         let parent = Anchors::default();
         let row = |i: usize| if sparse { i * 513 + 11 } else { (i + 1) * 512 - 1 };
-        parent.keep_all((0..80).map(|i| checkpoint(row(i))).collect());
-        let selected = parent.bounded(row(8), row(32));
+        parent.keep_all((0..80).map(|i| checkpoint(row(i))).collect()).unwrap();
+        let selected = parent.bounded(row(8), row(32)).unwrap();
         let original = parent.nearest(row(9)).unwrap();
         assert!(std::ptr::eq(&*original, &*selected.nearest(row(9)).unwrap()));
-        selected.keep(checkpoint(row(9))); // a frozen duplicate retains its original
-        selected.keep_all(vec![checkpoint(row(8)), checkpoint(row(9))]);
-        selected.keep(checkpoint(row(9) + 1)); // interleave a sparse publication
-        selected.keep_all(vec![checkpoint(row(10)), checkpoint(row(31) + 1)]);
-        selected.keep(checkpoint(row(7) + 1));
+        selected.keep(checkpoint(row(9))).unwrap(); // a frozen duplicate retains its original
+        selected.keep_all(vec![checkpoint(row(8)), checkpoint(row(9))]).unwrap();
+        selected.keep(checkpoint(row(9) + 1)).unwrap(); // interleave a sparse publication
+        selected.keep_all(vec![checkpoint(row(10)), checkpoint(row(31) + 1)]).unwrap();
+        selected.keep(checkpoint(row(7) + 1)).unwrap();
         assert_eq!(selected.nearest(row(7) + 1).unwrap().at, row(7) + 1);
-        let nested = selected.bounded(row(8), row(32));
+        let nested = selected.bounded(row(8), row(32)).unwrap();
         assert_eq!(nested.nearest(row(31) + 1).unwrap().at, row(31) + 1);
         assert_eq!(nested.nearest(row(9) + 1).unwrap().at, row(9) + 1);
         assert!(std::ptr::eq(&*original, &*nested.nearest(row(9)).unwrap()));
         // Once the parent goes, an append after a clipped bank's logical end must
         // not make its hidden suffix visible again.
-        let clipped = parent.bounded(row(0), row(3));
+        let clipped = parent.bounded(row(0), row(3)).unwrap();
         drop(parent);
-        clipped.keep(checkpoint(row(6) + 1));
+        clipped.keep(checkpoint(row(6) + 1)).unwrap();
         assert_eq!(clipped.nearest(row(5)).unwrap().at, row(2));
         assert_eq!(clipped.nearest(row(6) + 1).unwrap().at, row(6) + 1);
-        assert_eq!(clipped.bounded(row(0), row(7)).nearest(row(6) + 1).unwrap().at, row(6) + 1);
+        assert_eq!(clipped.bounded(row(0), row(7)).unwrap().nearest(row(6) + 1).unwrap().at, row(6) + 1);
     }
 }
 
@@ -221,19 +221,19 @@ fn selection_keeps_the_boundary_and_only_its_rows_from_one_history_snapshot() {
     for sparse in [false, true] {
         let parent = Anchors::default();
         let row = |i: usize| if sparse { i * 513 + 11 } else { (i + 1) * 512 - 1 };
-        parent.keep_all((0..300).map(|i| checkpoint(row(i))).collect());
-        let selected = parent.bounded(row(8), row(180));
-        selected.keep(checkpoint(row(181)));
-        selected.keep(checkpoint(row(7) + 1));
+        parent.keep_all((0..300).map(|i| checkpoint(row(i))).collect()).unwrap();
+        let selected = parent.bounded(row(8), row(180)).unwrap();
+        selected.keep(checkpoint(row(181))).unwrap();
+        selected.keep(checkpoint(row(7) + 1)).unwrap();
         for (first, upto) in [(row(9), row(12)), (row(179), row(183)), (row(182), row(184)), (row(0), row(300))] {
-            let (range, boundary) = selected.selection(first, upto, Some(first - 1));
+            let (range, boundary) = selected.selection(first, upto, Some(first - 1)).unwrap();
             assert_eq!(boundary, selected.nearest(first - 1));
-            assert_eq!(range.len(), selected.bounded(first, upto).len());
+            assert_eq!(range.len(), selected.bounded(first, upto).unwrap().len());
             for at in [first - 1, first, upto - 1, upto] {
-                assert_eq!(range.nearest(at), selected.bounded(first, upto).nearest(at));
+                assert_eq!(range.nearest(at), selected.bounded(first, upto).unwrap().nearest(at));
             }
         }
-        let (empty, boundary) = selected.selection(0, 1, Some(0));
+        let (empty, boundary) = selected.selection(0, 1, Some(0)).unwrap();
         assert_eq!(empty.len(), 0);
         assert!(boundary.is_none());
     }
@@ -247,16 +247,16 @@ fn regular_chunk_lookup_survives_clipping_and_irregular_later_publications() {
             let row = |i: usize| if sparse { i * 513 + 11 } else { (i + 1) * 512 - 1 };
             let point = |i: usize| {
                 let mut cp = checkpoint(row(i));
-                cp.state = Some(vec![i as f64; if growing && i >= 128 { 4097 } else { 1 }].into());
+                cp.state = Some(vec![i as f64; if growing && i >= 128 { 4097 } else { 1 }].try_into().unwrap());
                 cp
             };
-            parent.keep_all((0..300).map(point).collect());
+            parent.keep_all((0..300).map(point).collect()).unwrap();
             // Sharing a partial tail forces a new chunk on the next publication;
             // the row index must still find both old and newly published checkpoints.
-            let clipped = parent.bounded(row(64), row(300));
-            parent.keep(point(300));
-            parent.keep_all((301..310).map(point).collect());
-            let nested = clipped.bounded(row(96), row(290));
+            let clipped = parent.bounded(row(64), row(300)).unwrap();
+            parent.keep(point(300)).unwrap();
+            parent.keep_all((301..310).map(point).collect()).unwrap();
+            let nested = clipped.bounded(row(96), row(290)).unwrap();
             for i in 0..310 {
                 assert_eq!(parent.nearest(row(i)).unwrap().state.as_ref().unwrap()[0], i as f64);
                 let expected = (i >= 96).then_some(i.min(289));
@@ -279,7 +279,7 @@ fn a_publication_identity_differs_from_an_unopened_independent_owner() {
 #[test]
 fn promoting_a_pending_boundary_preserves_its_checkpoint_owner() {
     let mut df = frame(3).rows(1, 3, &NoReplay).unwrap();
-    df.set_computed_pending("ema", Some(checkpoint(0)));
+    df.set_computed_pending("ema", Some(checkpoint(0))).unwrap();
     let before = std::ptr::from_ref(&**df.computed.get("ema").unwrap().pending.as_ref().unwrap());
     assert!(!df.promote_computed_pending("ema", 1));
     assert!(df.has_computed_pending("ema", 0));
@@ -293,7 +293,7 @@ fn promoting_a_pending_boundary_preserves_its_checkpoint_owner() {
 fn stale_snapshots_vouch_for_the_exact_carried_cursor_without_owning_its_state() {
     for rows in [0, 5] {
         let mut df = frame(rows);
-        df.set_computed_states("ema", Some(vec![10.0]), Some(vec![9.0]));
+        df.set_computed_states("ema", Some(vec![10.0]), Some(vec![9.0])).unwrap();
         let row = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![3.0])], None).unwrap();
         df.append(&row).unwrap();
         let snapshot = df.shared_stale_computed_columns(Some("ema")).next().unwrap();
@@ -304,7 +304,7 @@ fn stale_snapshots_vouch_for_the_exact_carried_cursor_without_owning_its_state()
         assert!(!df.shared_stale_computed_columns(Some("ema")).next().unwrap().state_ready);
         assert!(df.computed_resume_state("ema").is_none());
         assert_eq!(snapshot.state_ready, rows > 0, "a snapshot survives subsequent writes");
-        df.set_computed_states("ema", None, None);
+        df.set_computed_states("ema", None, None).unwrap();
         assert!(!df.shared_stale_computed_columns(Some("ema")).next().unwrap().state_ready);
         df.invalidate_computed_on_write("close").unwrap();
         assert!(!df.shared_stale_computed_columns(Some("ema")).next().unwrap().state_ready);
@@ -314,7 +314,7 @@ fn stale_snapshots_vouch_for_the_exact_carried_cursor_without_owning_its_state()
 #[test]
 fn a_resumed_value_commits_through_its_already_borrowed_cursor() {
     let mut df = frame(5);
-    df.set_computed_states("ema", Some(vec![10.0]), Some(vec![9.0]));
+    df.set_computed_states("ema", Some(vec![10.0]), Some(vec![9.0])).unwrap();
     let row = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![3.0])], None).unwrap();
     df.append(&row).unwrap();
     super::computed::WRITE_CURSOR_LOOKUPS.with(|lookups| lookups.set(0));
@@ -371,7 +371,7 @@ fn rewriting_a_cached_column_from_row_zero_restarts_its_first_present_position()
 struct StateAt;
 impl Replay for StateAt {
     fn boundary(&self, frame: &DataFrame, _name: &str, start: usize) -> Result<Option<Checkpoint>> {
-        Ok(Some(Checkpoint::with_state(frame.origin() + start - 1, vec![1.0])))
+        Ok(Some(Checkpoint::with_state(frame.origin() + start - 1, vec![1.0].try_into().unwrap())))
     }
     fn continuation(&self, _: &DataFrame, _: &str, _: usize) -> Result<Option<crate::CarriedStates>> { Ok(None) }
 }
@@ -442,7 +442,7 @@ fn lead_before_and_led_return_errors_instead_of_panicking_on_mismatched_history(
     // Inject a mismatched raw checkpoint directly (bypassing with_continuation): lead_before returns Err, never panics.
     frame.set_computed_checkpoint("full", Ok(Checkpoint::with_raw(
         529, 530, vec![("close".into(), Column::f64(vec![1.0; 530]))],
-    )));
+    ))).unwrap();
     assert!(matches!(frame.rows(520, 580, &StateAt), Err(VolasError::DType(_))));
 
     // `led` returns Err on insufficient origin or incompatible column, and preserves height on 0-column frames.
@@ -522,14 +522,14 @@ fn zero_origin_raw_checkpoint_guards_cell_append_replace_and_fold_writes() {
 
     // Promoting a state pending checkpoint clears the raw-checkpoint guard; promoting a raw pending enables it.
     let mut f_promote = frame.clone();
-    f_promote.set_computed_pending("ema", Some(Checkpoint::with_state(1, vec![1.0])));
+    f_promote.set_computed_pending("ema", Some(Checkpoint::with_state(1, vec![1.0].try_into().unwrap()))).unwrap();
     assert!(f_promote.promote_computed_pending("ema", 1));
     assert!(f_promote.append(&incoming).is_ok());
     f_promote.set_computed_pending("ema", Some(Checkpoint::with_raw(
         1,
         2,
         vec![("x".into(), Column::f64(vec![1.0, 2.0]))],
-    )));
+    ))).unwrap();
     assert!(f_promote.promote_computed_pending("ema", 1));
     assert!(matches!(f_promote.append(&incoming), Err(VolasError::DType(_))));
 
@@ -577,8 +577,8 @@ fn raw_checkpoint_maintenance_scales_linearly_across_compaction_and_updates() {
         let mut df = build_cached(count, 0, 6);
         for i in 0..count {
             let name = format!("c{i}");
-            df.set_computed_checkpoint(&name, Ok(Checkpoint::with_state(1, vec![1.0])));
-            df.set_computed_pending(&name, Some(Checkpoint::with_state(2, vec![2.0])));
+            df.set_computed_checkpoint(&name, Ok(Checkpoint::with_state(1, vec![1.0].try_into().unwrap()))).unwrap();
+            df.set_computed_pending(&name, Some(Checkpoint::with_state(2, vec![2.0].try_into().unwrap()))).unwrap();
         }
         take_checks();
         for i in 0..count {
@@ -599,11 +599,11 @@ fn raw_checkpoint_maintenance_scales_linearly_across_compaction_and_updates() {
         // 2. Compaction replacing existing state checkpoints via set_computed_checkpoint.
         let mut df_set = build_cached(count, 0, 6);
         for i in 0..count {
-            df_set.set_computed_checkpoint(&format!("c{i}"), Ok(Checkpoint::with_state(1, vec![1.0])));
+            df_set.set_computed_checkpoint(&format!("c{i}"), Ok(Checkpoint::with_state(1, vec![1.0].try_into().unwrap()))).unwrap();
         }
         take_checks();
         for i in 0..count {
-            df_set.set_computed_checkpoint(&format!("c{i}"), Ok(Checkpoint::with_state(2, vec![2.0])));
+            df_set.set_computed_checkpoint(&format!("c{i}"), Ok(Checkpoint::with_state(2, vec![2.0].try_into().unwrap()))).unwrap();
         }
         let replace_checks = take_checks();
         assert!(
@@ -621,7 +621,7 @@ fn raw_checkpoint_maintenance_scales_linearly_across_compaction_and_updates() {
         let mut df_init = build_cached(count, 0, 6);
         take_checks();
         for i in 0..count {
-            df_init.set_computed_checkpoint(&format!("c{i}"), Ok(Checkpoint::with_state(2, vec![2.0])));
+            df_init.set_computed_checkpoint(&format!("c{i}"), Ok(Checkpoint::with_state(2, vec![2.0].try_into().unwrap()))).unwrap();
         }
         let init_checks = take_checks();
         assert!(
@@ -635,7 +635,7 @@ fn raw_checkpoint_maintenance_scales_linearly_across_compaction_and_updates() {
         let mut carried = shifted_seed.continuation().unwrap();
         for meta in &mut carried.computed {
             meta.since = 0;
-            meta.checkpoint = Some(Checkpoint::with_state(1, vec![1.0]));
+            meta.checkpoint = Some(Checkpoint::with_state(1, vec![1.0].try_into().unwrap()));
         }
         carried.computed[count].checkpoint = Some(Checkpoint::with_raw(
             1,
@@ -658,13 +658,13 @@ fn raw_checkpoint_maintenance_scales_linearly_across_compaction_and_updates() {
         // 5. Removing or overwriting one cached column adjusts raw count in O(1) without rescanning.
         let mut df_inv = build_cached(count + 1, 0, 3);
         for i in 0..count {
-            df_inv.set_computed_checkpoint(&format!("c{i}"), Ok(Checkpoint::with_state(1, vec![1.0])));
+            df_inv.set_computed_checkpoint(&format!("c{i}"), Ok(Checkpoint::with_state(1, vec![1.0].try_into().unwrap()))).unwrap();
         }
         df_inv.set_computed_checkpoint(&raw_name, Ok(Checkpoint::with_raw(
             1,
             2,
             vec![("x".into(), Column::f64(vec![1.0, 2.0]))],
-        )));
+        ))).unwrap();
         let mut df_col = df_inv.clone();
         let mut df_rec = df_inv.clone();
 
@@ -700,7 +700,7 @@ fn raw_checkpoint_count_tracks_every_transition_removal_copy_and_restore() {
     let incoming = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![inexact])], None).unwrap();
     let reach = Reach { lookback: 9, resume: 10, continuation: 9, history: History::Carried };
     let raw_cp = || Checkpoint::with_raw(1, 2, vec![("x".into(), Column::f64(vec![1.0, 2.0]))]);
-    let state_cp = || Checkpoint::with_state(1, vec![1.0]);
+    let state_cp = || Checkpoint::with_state(1, vec![1.0].try_into().unwrap());
     let guarded = |frame: &DataFrame| matches!(frame.clone().append(&incoming), Err(VolasError::DType(_)));
 
     let mut df = DataFrame::new(
@@ -711,33 +711,33 @@ fn raw_checkpoint_count_tracks_every_transition_removal_copy_and_restore() {
     for name in ["a", "b", "s"] {
         df.set_computed(name, std::sync::Arc::new(()), reach).unwrap();
     }
-    df.set_computed_checkpoint("s", Ok(state_cp()));
+    df.set_computed_checkpoint("s", Ok(state_cp())).unwrap();
     assert!(!guarded(&df));
 
     // State -> raw (0 -> 1), pending state -> raw (1 -> 2), raw -> raw (2 -> 2).
-    df.set_computed_checkpoint("a", Ok(raw_cp()));
+    df.set_computed_checkpoint("a", Ok(raw_cp())).unwrap();
     assert!(guarded(&df));
-    df.set_computed_pending("b", Some(raw_cp()));
+    df.set_computed_pending("b", Some(raw_cp())).unwrap();
     assert!(df.promote_computed_pending("b", 1));
     assert!(guarded(&df));
-    df.set_computed_checkpoint("a", Ok(raw_cp()));
+    df.set_computed_checkpoint("a", Ok(raw_cp())).unwrap();
     assert!(guarded(&df));
 
     // Raw -> state on one column leaves the second raw checkpoint active (2 -> 1).
-    df.set_computed_checkpoint("a", Ok(state_cp()));
+    df.set_computed_checkpoint("a", Ok(state_cp())).unwrap();
     assert!(guarded(&df));
     // Clearing the last raw checkpoint via Err(None) or Err(Some) lifts the guard (1 -> 0).
     let mut cleared_none = df.clone();
-    cleared_none.set_computed_checkpoint("b", Err(None));
+    cleared_none.set_computed_checkpoint("b", Err(None)).unwrap();
     assert!(!guarded(&cleared_none));
     let mut cleared_err = df.clone();
-    cleared_err.set_computed_checkpoint("b", Err(Some(VolasError::Value("lost".into()))));
+    cleared_err.set_computed_checkpoint("b", Err(Some(VolasError::Value("lost".into())))).unwrap();
     assert!(!guarded(&cleared_err));
     // Original frame is unaffected by clearing the clones.
     assert!(guarded(&df));
 
     // Re-enable raw on "a" (now count = 2 across "a" and "b").
-    df.set_computed_checkpoint("a", Ok(raw_cp()));
+    df.set_computed_checkpoint("a", Ok(raw_cp())).unwrap();
 
     // Clone, forming_fold_probe, and continuation round-trip all preserve the exact count.
     let delta = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![(1_i64 << 53) - 2])], None).unwrap();

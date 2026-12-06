@@ -193,17 +193,19 @@ impl PyDataFrame {
             }
             let mut row = vr;
             while row < height {
-                if live_recurrence && pending == Some(origin + row)
+                let pending_here = pending == Some(origin + row);
+                if live_recurrence && pending_here
                     && self.resume_cached(name, node, (row, row + 1, since, held), pending)?
                 {
                     row += 1;
                     continue;
                 }
-                let value = self.resume_cached_or_step(name, node, (row, since), None, live_recurrence)?;
+                let value = if pending_here {
+                    self.step_with_pending(name, node, row, since, held)?
+                } else {
+                    self.resume_cached_or_step(name, node, (row, since), None, live_recurrence)?
+                };
                 let Some(_) = value else { break };
-                if pending == Some(self.inner.origin() + row) {
-                    self.keep_pending(name, node, row + 1, held)?;
-                }
                 row += 1;
             }
             if row == height {
@@ -226,7 +228,7 @@ impl PyDataFrame {
             &volas_directive::Replayer, &self.inner, name, end,
         )
         .map_err(pyerr)? else { return Ok(false); };
-        self.inner.set_computed_states(name, Some(state), before);
+        self.inner.set_computed_states(name, Some(state), before).map_err(pyerr)?;
         Ok(true)
     }
 
@@ -270,7 +272,7 @@ impl PyDataFrame {
             // The rows the recursion started on are gone: replay its checkpoint.
             // Replay may pass rows before the stale tail.
             let pending = self.pending_row(name, node, reach, 0);
-            return self.replay_column(name, node, (vr, height, since), pending);
+            return self.replay_column(name, node, (vr, height, since), pending, &mut volas_core::MemoryBudget::host_default());
         }
         // Cold / warm-up / no resume: recompute the column and capture both states.
         // Inside warm-up (`vr < lb`) the whole column is rewritten, re-applying the
@@ -282,14 +284,10 @@ impl PyDataFrame {
             volas_directive::exec::execute_for_cache(df, node).map_err(value_err)?;
         let from = if warm { vr } else { 0 };
         let tail = recomputed.slice(from, recomputed.len()).map_err(pyerr)?;
-        self.inner
-            .update_computed_tail(name, from, &tail)
-            .map_err(pyerr)?;
-        self.inner.set_computed_states(name, state, before);
-        if since == origin {
-            // a history computed from its start: the anchors it passed
-            self.inner.keep_computed_anchors(name, anchors);
-        }
+        let anchors = if since == origin { anchors } else { Vec::new() };
+        self.inner.update_computed_anchors_with(name, anchors, |frame| {
+            frame.update_computed_word_tail(name, from, &tail, state, before, false)
+        }).map_err(pyerr)?;
         Ok(())
     }
 
@@ -329,18 +327,18 @@ impl PyDataFrame {
             // to the row before the last, then the last, so both states are left.
             let resumed = self
                 .inner
-                .computed_resume_state(name)
+                .snapshot_computed_state(name).map_err(pyerr)?
                 .map(|(state, _)| -> volas_core::Result<_> {
                     use volas_directive::exec::execute_resume;
                     let (mut tail, mut before, mut at) = (None, None, row);
                     if at + 1 < height {
-                        let Some((more, b)) = execute_resume(led, node, state, at + off, height - 1 + off, since)? else { return Ok(None); };
+                        let Some((more, b)) = execute_resume(led, node, &state, at + off, height - 1 + off, since)? else { return Ok(None); };
                         (tail, before, at) = (Some(more), Some(b), height - 1);
                     }
                     let Some((one, last)) = execute_resume(
                         led,
                         node,
-                        before.as_deref().unwrap_or(state),
+                        before.as_deref().unwrap_or(&state),
                         at + off,
                         height + off,
                         since,
@@ -355,32 +353,22 @@ impl PyDataFrame {
                     Ok(Some((tail, last, before)))
                 }).transpose().map_err(pyerr)?.flatten();
             if let Some((tail, last, before)) = resumed {
-                self.inner
-                    .update_computed_tail(name, row, &tail)
-                    .map_err(pyerr)?;
-                match before {
-                    None => self.inner.advance_computed_state(name, last),
-                    Some(before) => self
-                        .inner
-                        .set_computed_states(name, Some(last), Some(before)),
-                }
+                self.inner.update_computed_word_tail(name, row, &tail, Some(last), before, true).map_err(pyerr)?;
                 return Ok(());
             }
         }
         if reach.history.recursive() && since < led.origin() {
-            return self.replay_column(name, node, (row, height, since), None);
+            return self.replay_column(name, node, (row, height, since), None, &mut volas_core::MemoryBudget::host_default());
         }
         let (recomputed, state, before, anchors) =
             volas_directive::exec::execute_for_cache(led, node).map_err(value_err)?;
-        if since == led.origin() {
-            // a history computed from its start: the anchors it passed
-            self.inner.keep_computed_anchors(name, anchors);
-        }
         let from = if warm { row } else { 0 };
         let tail = recomputed.slice(off + from, recomputed.len()).map_err(pyerr)?;
-        self.inner
-            .continue_computed(name, from, &tail, state, before)
-            .map_err(pyerr)
+        let anchors = if since == led.origin() { anchors } else { Vec::new() };
+        self.inner.update_computed_anchors_with(name, anchors, |frame| {
+            frame.continue_computed(name, from, &tail, state, before)
+        }).map_err(pyerr)?;
+        Ok(())
     }
 
     fn resume_cached_or_step(
@@ -422,19 +410,29 @@ impl PyDataFrame {
         (!self.inner.has_computed_pending(name, at)).then_some(at)
     }
 
-    /// Keep the checkpoint of cached recursion `name` as of row `end - 1`, which its
-    /// carried state now describes, for the next drop of the head (`whole`: the frame
-    /// holds the history's start).
+    /// Stage a marked scalar step and its checkpoint before publishing either.
     #[inline(never)]
-    fn keep_pending(&mut self, name: &str, node: &Ast, end: usize, whole: bool) -> PyResult<()> {
-        let state = self
-            .inner
-            .computed_resume_state(name)
-            .map(|(s, _)| s.to_vec());
-        let cp = state.map(|s| volas_directive::exec::checkpoint(&self.inner, node, Some(s), end, whole))
-            .transpose().map_err(pyerr)?.flatten();
-        self.inner.set_computed_pending(name, cp);
-        Ok(())
+    fn step_with_pending(&mut self, name: &str, node: &Ast, row: usize, since: usize, whole: bool) -> PyResult<Option<f64>> {
+        let mut checkpoint = None;
+        let mut failure = None;
+        let value = self.inner.resume_computed_value(name, |frame, previous, _, next| {
+            let value = step_row(frame, node, previous, (row, since), next)?;
+            let candidate = (|| -> volas_core::Result<_> {
+                let mut words = volas_core::reserve_rows(next.len(), "pending checkpoint state")?;
+                words.extend_from_slice(next);
+                volas_directive::exec::checkpoint(frame, node, Some(words), row + 1, whole)?
+                    .map(volas_core::CheckpointRef::try_from).transpose()
+            })();
+            match candidate {
+                Ok(point) => { checkpoint = point; Some(value) }
+                Err(error) => { failure = Some(error); None }
+            }
+        }).map_err(pyerr)?;
+        if let Some(error) = failure { return Err(pyerr(error)); }
+        if value.is_some() {
+            self.inner.set_computed_pending_ref(name, checkpoint);
+        }
+        Ok(value)
     }
 
     /// Advance a block using one live recurrence, then publish its pre-admitted endpoints.
@@ -459,10 +457,11 @@ impl PyDataFrame {
         } else {
             None
         };
+        let kept = kept.map(volas_core::CheckpointRef::try_from).transpose().map_err(pyerr)?;
         self.inner.update_computed_tail(name, from, &resumed.output).map_err(pyerr)?;
         self.inner.set_computed_buffers(name, Some(resumed.final_state), Some(resumed.before_last));
         if mark.is_some() {
-            self.inner.set_computed_pending(name, kept);
+            self.inner.set_computed_pending_ref(name, kept);
         }
         Ok(true)
     }
@@ -488,12 +487,12 @@ impl PyDataFrame {
             .filter(|&t| t >= from && t + 1 < height);
         let resumed = self
             .inner
-            .computed_resume_state(name)
+            .snapshot_computed_state(name).map_err(pyerr)?
             .map(|(state, _)| -> volas_core::Result<_> {
                 // up to the pending row, when the rows pass it before the last
                 let (mut tail, mut at, mut carried, kept) = match split {
                     Some(t) => {
-                        let Some((head, at_t)) = execute_resume(df, node, state, from, t + 1, since)? else { return Ok(None); };
+                        let Some((head, at_t)) = execute_resume(df, node, &state, from, t + 1, since)? else { return Ok(None); };
                         let kept = checkpoint(df, node, Some(at_t.clone()), t + 1, whole)?;
                         (Some(head), t + 1, Some(at_t), kept)
                     }
@@ -504,7 +503,7 @@ impl PyDataFrame {
                     let Some((more, before)) = execute_resume(
                         df,
                         node,
-                        carried.as_deref().unwrap_or(state),
+                        carried.as_deref().unwrap_or(&state),
                         at,
                         height - 1,
                         since,
@@ -518,7 +517,7 @@ impl PyDataFrame {
                 let Some((one, last)) = execute_resume(
                     df,
                     node,
-                    carried.as_deref().unwrap_or(state),
+                    carried.as_deref().unwrap_or(&state),
                     at,
                     height,
                     since,
@@ -535,19 +534,18 @@ impl PyDataFrame {
         let Some((tail, last, before, kept)) = resumed else {
             return Ok(false);
         };
-        self.inner
-            .update_computed_tail(name, from, &tail)
-            .map_err(pyerr)?;
-        match before {
-            None => self.inner.advance_computed_state(name, last),
-            Some(before) => self
-                .inner
-                .set_computed_states(name, Some(last), Some(before)),
-        }
-        if split.is_some() {
-            self.inner.set_computed_pending(name, kept);
-        } else if pending == Some(self.inner.origin() + height - 1) {
-            self.keep_pending(name, node, height, whole)?;
+        let at_last = pending == Some(self.inner.origin() + height - 1);
+        let kept = if split.is_none() && at_last {
+            let mut words = volas_core::reserve_rows(last.len(), "pending checkpoint state").map_err(pyerr)?;
+            words.extend_from_slice(&last);
+            volas_directive::exec::checkpoint(&self.inner, node, Some(words), height, whole).map_err(pyerr)?
+        } else {
+            kept
+        };
+        let kept = kept.map(volas_core::CheckpointRef::try_from).transpose().map_err(pyerr)?;
+        self.inner.update_computed_word_tail(name, from, &tail, Some(last), before, true).map_err(pyerr)?;
+        if split.is_some() || at_last {
+            self.inner.set_computed_pending_ref(name, kept);
         }
         Ok(true)
     }
@@ -568,6 +566,7 @@ impl PyDataFrame {
         node: &Ast,
         (vr, height, since): (usize, usize, usize),
         pending: Option<usize>,
+        budget: &mut volas_core::MemoryBudget,
     ) -> PyResult<()> {
         let lost = || {
             PyValueError::new_err(format!(
@@ -598,18 +597,20 @@ impl PyDataFrame {
         };
         let origin = self.inner.origin();
         let vouched = vr.max(self.logical_range().0);
-        let checkpoint = match self
+        let (checkpoint, anchors) = match self
             .inner
             .computed_checkpoint(name)
             .filter(|cp| cp.at < origin + vouched)
         {
-            Some(cp) if cp.at + 1 >= origin => cp.clone(),
+            Some(cp) if cp.at + 1 >= origin => (Cow::Borrowed(cp), Vec::new()),
             // the nearest point of the history before row 0 a selection keeps (a checkpoint,
             // or the history's start, with the rows after it in its lead): replayed to the
             // row before row 0
-            _ => volas_directive::checkpoint_at(&self.inner, name, origin - 1)
-                .map_err(pyerr)?
-                .ok_or_else(fail)?,
+            _ => {
+                let (point, anchors) = volas_directive::stage_checkpoint_at(&self.inner, name, origin - 1)
+                    .map_err(pyerr)?.ok_or_else(fail)?;
+                (Cow::Owned(point), anchors)
+            }
         };
         // the frame's first row the replay writes (the rows before it keep their values)
         let from = (checkpoint.at + 1).checked_sub(origin).ok_or_else(fail)?;
@@ -618,33 +619,33 @@ impl PyDataFrame {
                 volas_directive::exec::replay_live(df, node, &checkpoint, df.height(), since)
                     .map_err(pyerr)?
                     .ok_or_else(fail)?;
-            return self.inner.continue_computed(name, from, &tail, after, before).map_err(pyerr);
+            return self.inner.update_computed_anchors_with(name, anchors, |frame| {
+                frame.continue_computed(name, from, &tail, after, before)
+            }).map_err(pyerr);
         }
         if checkpoint.state.is_none() {
             let (tail, last, before, kept) =
                 volas_directive::exec::replay_raw(df, node, &checkpoint, pending)
                     .map_err(pyerr)?
                     .ok_or_else(fail)?;
-            self.inner
-                .continue_computed(name, from, &tail, last, before)
-                .map_err(pyerr)?;
-            if kept.is_some() {
-                self.inner.set_computed_pending(name, kept);
-            }
-            return Ok(());
+            let kept = kept.map(volas_core::CheckpointRef::try_from).transpose().map_err(pyerr)?;
+            return self.inner.update_computed_anchors_with(name, anchors, |frame| {
+                frame.continue_computed(name, from, &tail, last, before)?;
+                if kept.is_some() { frame.set_computed_pending_ref(name, kept); }
+                Ok(())
+            }).map_err(pyerr);
         }
         // the replay's stops, in `df`'s rows: the pending row's, the row before the last, the last
         let stop = pending
             .and_then(|p| p.checked_sub(df.origin()))
             .filter(|&t| t >= from + off && t + 2 < df.height());
-        let mut ends: Vec<usize> = stop.map(|t| t + 1).into_iter().collect();
-        ends.extend([df.height() - 1, df.height()]);
         let mut tail: Option<volas_core::Column> = None;
-        let mut points = Vec::with_capacity(ends.len());
-        let mut at = checkpoint.clone();
-        for end in ends {
+        let mut points = [None, None, None];
+        let ends = [stop.map(|t| t + 1), Some(df.height() - 1), Some(df.height())];
+        for (slot, end) in ends.into_iter().enumerate().filter_map(|(slot, end)| Some((slot, end?))) {
+            let at = slot.checked_sub(1).and_then(|prev| points[prev].as_ref()).unwrap_or(checkpoint.as_ref());
             let (part, next) =
-                volas_directive::exec::replay(df, node, &at, end, since)
+                volas_directive::exec::replay(df, node, at, end, since)
                     .map_err(pyerr)?
                     .ok_or_else(fail)?;
             if !part.is_empty() {
@@ -653,26 +654,120 @@ impl PyDataFrame {
                     None => tail = Some(part),
                 }
             }
-            points.push(next.clone());
-            at = next;
+            points[slot] = Some(next);
         }
-        let kept = pending.and_then(|p| points.iter().find(|cp| cp.at == p).cloned());
-        let (last, before) = (
-            points.pop().expect("the last row"),
-            points.pop().expect("the row before"),
-        );
-        self.inner
-            .continue_computed(
-                name,
-                from,
-                &tail.expect("a replay advances rows"),
-                last.state.map(|state| state.to_vec()),
-                before.state.map(|state| state.to_vec()),
-            )
-            .map_err(pyerr)?;
-        if kept.is_some() {
-            self.inner.set_computed_pending(name, kept);
-        }
-        Ok(())
+        let kept = pending.and_then(|p| points.iter().flatten().find(|cp| cp.at == p));
+        let [_, before, last] = &points;
+        let states = [last, before].map(|point| point.as_ref().and_then(|point| point.state.as_ref()));
+        let tail = tail.expect("a replay advances rows");
+        self.inner.update_computed_anchors_with(name, anchors, |frame| {
+            frame.continue_computed_replay(name, from, &tail, states, kept, budget)
+        }).map_err(pyerr)
+    }
+}
+
+#[cfg(test)]
+mod replay_publication_tests {
+    use pyo3::exceptions::PyMemoryError;
+    use volas_core::{Checkpoint, CheckpointRef, Column, MemoryBudget, Reach, dataframe::History};
+
+    use super::*;
+
+    const NAME: &str = "ema:3";
+
+    fn cached_frame() -> (PyDataFrame, Ast) {
+        let mut frame = DataFrame::new(vec!["close".into()], vec![Column::f64((1..=8).map(f64::from).collect())], None).unwrap();
+        let parsed = volas_directive::parse(NAME).unwrap();
+        let node = PyDataFrame::bind(&frame, &parsed, NAME).unwrap();
+        let state = volas_directive::exec::initial_state(&frame, &node, 3).unwrap().unwrap();
+        frame.set_computed_column(NAME, Column::f64(vec![-10.0; 8]), std::sync::Arc::new(node.clone()),
+            Reach { lookback: 2, resume: 0, continuation: 2, history: History::Carried }).unwrap();
+        frame.set_computed_states(NAME, Some(vec![12.0]), Some(vec![11.0])).unwrap();
+        frame.set_computed_checkpoint(NAME, Ok(Checkpoint::with_state(2, state.try_into().unwrap()))).unwrap();
+        frame.set_computed_pending(NAME, Some(Checkpoint::with_state(1, vec![10.0].try_into().unwrap()))).unwrap();
+        (PyDataFrame::plain(frame).unwrap(), node)
+    }
+
+    #[test]
+    fn a_declined_replay_publication_is_a_python_memory_error() {
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let (mut frame, node) = cached_frame();
+            let before = frame.inner.continuation().unwrap();
+            let values = frame.inner.column(NAME).unwrap().clone();
+            let mut budget = MemoryBudget::with_cap(Some(0));
+            let error = frame.replay_column(NAME, &node, (3, 8, 0), Some(4), &mut budget).unwrap_err();
+            assert!(error.is_instance_of::<PyMemoryError>(py));
+            assert_eq!(budget.committed(), 0);
+            assert_eq!(frame.inner.continuation().unwrap(), before);
+            assert_eq!(*frame.inner.column(NAME).unwrap(), values);
+            assert!(frame.inner.has_computed_pending(NAME, 1));
+            assert!(!frame.inner.has_computed_pending(NAME, 4));
+        });
+    }
+
+    #[test]
+    fn replay_header_failure_rolls_back_the_terminal_pair_tail_and_pending_point() {
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let (mut frame, node) = cached_frame();
+            let before = frame.inner.continuation().unwrap();
+            let values = frame.inner.column(NAME).unwrap().clone();
+            let mut budget = MemoryBudget::host_default();
+            let (result, fired) = crate::entry_budget::refuse_next_layout(CheckpointRef::HEADER_BYTES, align_of::<usize>(), || {
+                frame.replay_column(NAME, &node, (3, 8, 0), Some(4), &mut budget)
+            });
+            assert!(fired);
+            assert!(result.unwrap_err().is_instance_of::<PyMemoryError>(py));
+            assert_eq!(budget.committed(), 0);
+            assert_eq!(frame.inner.continuation().unwrap(), before);
+            assert_eq!(*frame.inner.column(NAME).unwrap(), values);
+            assert!(frame.inner.has_computed_pending(NAME, 1));
+            assert!(!frame.inner.has_computed_pending(NAME, 4));
+
+            frame.replay_column(NAME, &node, (3, 8, 0), Some(4), &mut budget).unwrap();
+            assert_eq!(frame.inner.column(NAME).unwrap().as_f64().unwrap(), &[-10., -10., -10., 3., 4., 5., 6., 7.]);
+            assert!(frame.inner.has_computed_pending(NAME, 4));
+            assert_ne!(frame.inner.continuation().unwrap(), before);
+        });
+    }
+
+    #[test]
+    fn a_declined_replay_cannot_publish_anchors_from_its_lead() {
+        use volas_core::dataframe::{ComputedContinuation, Continuation};
+
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let mut inner = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0; 8])], None).unwrap();
+            let node = PyDataFrame::bind(&inner, &volas_directive::parse(NAME).unwrap(), NAME).unwrap();
+            inner.set_column(NAME, Column::f64(vec![-10.0; 8])).unwrap();
+            let continuation = Continuation {
+                origin: 600, stale_by_write: true, lead_rows: 600,
+                lead: vec![("close".into(), Column::f64(vec![1.0; 600]))],
+                computed: vec![ComputedContinuation {
+                    name: NAME.into(), valid_rows: 0, since: 0, first_present: None,
+                    state: None, state_before_last: None, checkpoint: None, lost: None,
+                }],
+            };
+            let bind = |_: &str| -> volas_core::Result<(volas_core::Directive, Reach)> {
+                Ok((std::sync::Arc::new(node.clone()), Reach { lookback: 2, resume: 0, continuation: 2, history: History::Carried }))
+            };
+            let inner = inner.with_continuation(continuation, bind, |_, _| true).unwrap();
+            let mut frame = PyDataFrame::plain(inner).unwrap();
+            let before = frame.inner.continuation().unwrap();
+            let mut budget = MemoryBudget::with_cap(Some(0));
+            let error = frame.replay_column(NAME, &node, (0, 8, 0), Some(603), &mut budget).unwrap_err();
+            assert!(error.is_instance_of::<PyMemoryError>(py));
+            assert!(error.to_string().contains("checkpoint replay publication"));
+            assert_eq!(frame.inner.continuation().unwrap(), before);
+            assert!(frame.inner.computed_anchors_ref(NAME).unwrap().nearest(599).is_none());
+            assert!(!frame.inner.has_computed_pending(NAME, 603));
+            assert_eq!(frame.inner.column(NAME).unwrap().as_f64().unwrap(), &[-10.0; 8]);
+
+            frame.replay_column(NAME, &node, (0, 8, 0), Some(603), &mut MemoryBudget::host_default()).unwrap();
+            assert_eq!(frame.inner.column(NAME).unwrap().as_f64().unwrap(), &[1.0; 8]);
+            assert_eq!(frame.inner.computed_anchors_ref(NAME).unwrap().nearest(599).unwrap().at, 511);
+            assert!(frame.inner.has_computed_pending(NAME, 603));
+        });
     }
 }

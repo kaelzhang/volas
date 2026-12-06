@@ -8,8 +8,10 @@ use std::collections::{HashMap, HashSet};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
+use volas_core::dataframe::StateBuffer;
 use volas_core::{Checkpoint, Column, ComputedContinuation, DType, StateWords, VolasError};
 
+use crate::pyerr;
 use crate::pickle::{entry, malformed, ErrorKind};
 use crate::pickle_admit::{materialize_plain, ColumnPlan, NumpyView, PickleBudget};
 use crate::sequence::sequence_iter;
@@ -47,12 +49,13 @@ impl<'py> StateWordsPlan<'py> {
         node: &volas_directive::Ast,
         field: &str,
         column: &str,
+        holder_bytes: u128,
         budget: &mut PickleBudget,
     ) -> PyResult<Self> {
         let view = NumpyView::<f64>::inspect(&array)?
             .ok_or_else(|| malformed("the state words are not a 1-D float64 array"))?;
         let len = view.len();
-        let bytes = len as u128 * 8;
+        let bytes = len as u128 * 8 + holder_bytes;
         budget.check_additional(len, bytes, "NumPy values")?;
         let admitted = match view.as_slice() {
             Some(slice) => volas_directive::exec::admits_state(node, slice),
@@ -338,11 +341,12 @@ impl<'py> ComputedPlan<'py> {
             return Err(field("first_present"));
         }
 
+        let holder = StateBuffer::FROZEN_HEADER_BYTES as u128;
         let carried = carried_raw
-            .map(|(at, arr)| Ok::<_, PyErr>((at, StateWordsPlan::admit(arr, node, "state", &name, budget)?)))
+            .map(|(at, arr)| Ok::<_, PyErr>((at, StateWordsPlan::admit(arr, node, "state", &name, holder, budget)?)))
             .transpose()?;
         let state_before_last = has_before
-            .then(|| StateWordsPlan::admit(before_raw, node, "state_before_last", &name, budget))
+            .then(|| StateWordsPlan::admit(before_raw, node, "state_before_last", &name, holder, budget))
             .transpose()?;
 
         let checkpoint = match entry(state, "checkpoint")? {
@@ -358,7 +362,7 @@ impl<'py> ComputedPlan<'py> {
                 }
                 let cp_state_obj = entry(point, "state")?;
                 let cp_state = (!cp_state_obj.is_none())
-                    .then(|| StateWordsPlan::admit(cp_state_obj, node, "checkpoint.state", &name, budget))
+                    .then(|| StateWordsPlan::admit(cp_state_obj, node, "checkpoint.state", &name, StateWords::OWNED_HEADER_BYTES, budget))
                     .transpose()?;
                 let raw_rows: usize = entry(point, "raw_rows")?.extract()?;
                 let raw = RawPlan::admit(
@@ -399,7 +403,8 @@ impl<'py> ComputedPlan<'py> {
         let checkpoint = self
             .checkpoint
             .map(|cp| {
-                let state = cp.state.map(StateWordsPlan::materialize).transpose()?.map(StateWords::from);
+                let state = cp.state.map(StateWordsPlan::materialize).transpose()?
+                    .map(StateWords::try_from).transpose().map_err(pyerr)?;
                 let raw = cp.raw.materialize()?;
                 Ok::<_, PyErr>(Checkpoint { at: cp.at, state, raw_rows: cp.raw_rows, raw })
             })

@@ -165,7 +165,7 @@ if kind == 'stale':
                     .as_any()
                     .extract::<PyRefMut<PyDataFrame>>()
                     .unwrap()
-                    .copy()
+                    .copy().unwrap()
             });
             assert!(
                 calls > 0 && bytes > 0,
@@ -173,7 +173,7 @@ if kind == 'stale':
             );
             let (_, twice_calls, twice_bytes) = allocation::measure(|| {
                 let source = source.as_any().extract::<PyRefMut<PyDataFrame>>().unwrap();
-                (source.copy(), source.copy())
+                (source.copy().unwrap(), source.copy().unwrap())
             });
             assert!(
                 twice_calls > calls && twice_bytes > bytes,

@@ -1,6 +1,8 @@
 //! Unified memory budgets, materialization plans, and fallible allocation tokens.
 
 mod alloc;
+pub(crate) mod state;
+pub use state::{StateCredit, StateWorkspace};
 mod budget;
 mod plan;
 

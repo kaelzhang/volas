@@ -45,13 +45,13 @@ fn resident_smoothing_captures_only_the_requested_endpoint() {
     ).unwrap();
     let node = parse("ema:3").unwrap();
     let state = |end| initial_state(&df, &node, end).unwrap().unwrap();
-    let base = StateBuffer::from(state(3));
+    let base = StateBuffer::try_from(state(3)).unwrap();
     for mark in [4, 6] {
         let result = resume_cache(&df, &node, &base, 3..6, 0, Some(mark), 0)
             .unwrap().unwrap();
         assert_eq!(result.output.as_f64().unwrap(), &[6.0, 8.0, 10.0]);
-        assert_eq!(&*result.before_last, state(5).as_slice());
-        assert_eq!(&*result.final_state, state(6).as_slice());
+        assert_eq!(result.before_last.snapshot(0, &mut volas_core::MemoryBudget::host_default()).unwrap().as_ref(), state(5).as_slice());
+        assert_eq!(result.final_state.snapshot(0, &mut volas_core::MemoryBudget::host_default()).unwrap().as_ref(), state(6).as_slice());
         assert_eq!(result.marked.unwrap(), state(mark));
     }
 }
@@ -71,7 +71,7 @@ fn resident_smoothing_refuses_foreign_binding_and_checkpoint_position() {
     let rsi = parse("rsi:2").unwrap();
     let other = parse("close + 1").unwrap();
     assert!(!uses_resume_cache(&other));
-    let base = StateBuffer::from(initial_state(&df, &ema, 3).unwrap().unwrap());
+    let base = StateBuffer::try_from(initial_state(&df, &ema, 3).unwrap().unwrap()).unwrap();
     let mut next = None;
     assert_eq!(step_resume_cache(&df, &ema, (4, 0), &base, &mut next, 0).unwrap(), None);
     assert!(next.is_none());
@@ -350,6 +350,7 @@ fn small_recursive_anchors_and_non_anchored_exec_stay_exact() {
     ] {
         let node = parse(expr).unwrap();
         let plain = execute(&df, &node).unwrap().to_f64_vec().unwrap();
+        measure_anchor_capture(&df, &node, expr);
         let (cached, after, before, anchors) = execute_for_cache(&df, &node).unwrap();
         let got = cached.to_f64_vec().unwrap();
         assert!(
@@ -373,4 +374,89 @@ fn small_recursive_anchors_and_non_anchored_exec_stay_exact() {
         assert_eq!(after.as_deref().map(bits), initial_state(&df, &node, n).unwrap().as_deref().map(bits), "{expr}: after state");
         assert_eq!(before.as_deref().map(bits), initial_state(&df, &node, n - 1).unwrap().as_deref().map(bits), "{expr}: before state");
     }
+}
+
+
+#[derive(Clone, Copy, Default)]
+struct MeasuredHeap {
+    live: isize,
+    peak: usize,
+    largest: usize,
+}
+
+thread_local! {
+    static MEASURED_HEAP: std::cell::Cell<Option<MeasuredHeap>> = const { std::cell::Cell::new(None) };
+}
+
+struct MeasuringAllocator;
+
+// SAFETY: all operations delegate to System with their original layouts.
+// Measurement uses a thread-local scalar and never allocates.
+unsafe impl std::alloc::GlobalAlloc for MeasuringAllocator {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        use std::alloc::System;
+        let pointer = unsafe { System.alloc(layout) };
+        if !pointer.is_null() {
+            MEASURED_HEAP.with(|cell| {
+                if let Some(mut usage) = cell.get() {
+                    usage.live += layout.size() as isize;
+                    usage.peak = usage.peak.max(usage.live.max(0) as usize);
+                    usage.largest = usage.largest.max(layout.size());
+                    cell.set(Some(usage));
+                }
+            });
+        }
+        pointer
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: std::alloc::Layout) {
+        use std::alloc::System;
+        MEASURED_HEAP.with(|cell| {
+            if let Some(mut usage) = cell.get() {
+                usage.live -= layout.size() as isize;
+                cell.set(Some(usage));
+            }
+        });
+        unsafe { System.dealloc(pointer, layout) };
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: MeasuringAllocator = MeasuringAllocator;
+
+#[test]
+fn ema_200000_plan_covers_co_resident_allocations() {
+    for rows in [400_005, 401_025] {
+        let frame = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0; rows])], None).unwrap();
+        let node = parse("ema:200000").unwrap();
+        let (result, peak, usage) = measure_anchor_capture(&frame, &node, "ema:200000");
+        let (column, state, before, points) = result;
+        assert_eq!(column.len(), rows);
+        assert!(state.is_some() && before.is_some());
+        assert_eq!(points.iter().map(|point| point.at).collect::<Vec<_>>(), (200_192..rows).step_by(512).map(|end| end - 1).collect::<Vec<_>>());
+        assert!(usage.largest < usage.peak, "co-resident allocations must exceed any single allocation");
+        assert!(peak - usage.peak as u128 <= 512, "admission exceeds the fixed header allowance");
+    }
+}
+
+type Capture = (Column, Option<Vec<f64>>, Option<Vec<f64>>, Vec<Checkpoint>);
+
+fn measure_anchor_capture(
+    frame: &DataFrame, node: &volas_directive::types::Ast, expr: &str,
+) -> (Capture, u128, MeasuredHeap) {
+    use volas_core::MemoryBudget;
+    use volas_directive::exec::DirectiveExecPlan;
+
+    let peak = DirectiveExecPlan::checkpoint_capture_peak(frame, node);
+    let mut one_short = MemoryBudget::with_cap(Some(u64::try_from(peak).unwrap() - 1));
+    assert!(matches!(execute_with_states_and_anchors_in(frame, node, &mut one_short), Err(VolasError::Memory(_))));
+    assert_eq!(one_short.committed(), 0);
+
+    let mut exact = MemoryBudget::with_cap(Some(peak as u64));
+    MEASURED_HEAP.set(Some(MeasuredHeap::default()));
+    let result = execute_with_states_and_anchors_in(frame, node, &mut exact);
+    let usage = MEASURED_HEAP.replace(None).unwrap();
+    println!("{expr} rows={} plan_peak={peak} max_single_allocation={} measured_live_peak={}", frame.height(), usage.largest, usage.peak);
+    assert!(usage.peak as u128 <= peak, "{expr}: measured peak {} exceeds the plan {peak}", usage.peak);
+    (result.unwrap(), peak, usage)
 }

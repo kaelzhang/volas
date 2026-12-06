@@ -11,94 +11,116 @@
 use std::borrow::Cow;
 use volas_compute::decode_state_count;
 use volas_core::DataFrame;
-use volas_core::materialization::AdmittedWorkspace;
+use volas_core::dataframe::{StateWordArena, StateWordWriter};
+use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan, MemoryBudget};
 use crate::{complete::BoundCommand, operands::{Frame, Operands, Read}};
 
 /// Framed continuation snapshots share immutable word chunks. The byte layout
 /// is exactly this module's ordinary node/chain wire format; core stores only slices.
 pub(super) struct FramedPoints {
     rows: Vec<usize>,
-    words: volas_core::dataframe::StateWordArena,
-    workspace: Option<AdmittedWorkspace>,
+    words: StateWordArena,
+    workspace: AdmittedWorkspace,
 }
 
 impl FramedPoints {
-    pub fn try_with_plan(count: usize, planned_words: usize, workspace: Option<AdmittedWorkspace>) -> volas_core::Result<Self> {
-        let bytes = (count as u128)
-            .saturating_mul(std::mem::size_of::<usize>() as u128)
-            .saturating_add((planned_words as u128).saturating_mul(std::mem::size_of::<f64>() as u128));
-        let rows = match workspace {
+    pub fn try_with_plan(
+        count: usize, planned_words: usize, workspace: Option<AdmittedWorkspace>,
+    ) -> volas_core::Result<Self> {
+        Self::try_with_layout(count, planned_words, None, workspace)
+    }
+
+    pub fn try_with_layout(
+        count: usize, planned_words: usize, uniform_width: Option<usize>, workspace: Option<AdmittedWorkspace>,
+    ) -> volas_core::Result<Self> {
+        let row_bytes = count as u128 * size_of::<usize>() as u128;
+        let arena = uniform_width.map_or_else(|| StateWordArena::metadata_bytes(count)
+            + count as u128 * size_of::<(usize, volas_core::StateWords)>() as u128 + planned_words as u128 * 8,
+            |width| StateWordArena::uniform_bytes(count, width).0);
+        let bytes = row_bytes + arena;
+        let workspace = match workspace {
             Some(workspace) => {
-                workspace.check(planned_words.max(count), bytes)?;
-                workspace.alloc_vec(count, 0)?
+                workspace.check(count, bytes)?;
+                workspace
             }
             None => {
-                volas_core::admit_bytes(planned_words.max(count), bytes, "checkpoint snapshots")?;
-                volas_core::reserve_rows(count, "checkpoint snapshots")?
+                let mut plan = MaterializationPlan::new("checkpoint snapshots", count);
+                let slot = plan.push_workspace(0, bytes);
+                let mut admitted = plan.admit(&mut MemoryBudget::host_default())?;
+                let workspace = admitted.workspace(slot)?;
+                admitted.finish();
+                workspace
             }
         };
-        let words = volas_core::dataframe::StateWordArena::try_with_workspace(count, planned_words, workspace.map(|space| {
-            space.with_resident(rows.capacity() as u128 * size_of::<usize>() as u128)
-        }))?;
+        let rows = workspace.alloc_vec(count, 0)?;
+        let arena_workspace = workspace.with_resident(row_bytes);
+        let words = match uniform_width {
+            Some(width) => StateWordArena::try_with_uniform_workspace(count, width, arena_workspace)?,
+            None => StateWordArena::try_with_workspace(count, planned_words, arena_workspace)?,
+        };
         Ok(Self { rows, words, workspace })
     }
+
     pub fn iter(&self) -> impl Iterator<Item = (usize, &[f64])> {
         self.rows.iter().copied().zip(self.words.iter())
     }
+
     pub fn capture(&mut self, encoder: &FrameEncoder, end: usize, kernel: &[f64]) -> volas_core::Result<()> {
         let Some(layout) = encoder.layout(end, kernel) else { return Ok(()); };
         self.words.try_write(layout.2, |words| {
-            encoder.write(end, layout, words);
+            encoder.write(end, layout, words)?;
             Ok(true)
         })?;
         self.rows.push(end);
         Ok(())
     }
+
     /// Append a chain already formed through this owner's chain framing helpers.
     pub fn push(&mut self, end: usize, state: &[f64]) -> volas_core::Result<()> {
         self.words.try_write(state.len(), |words| {
-            words.extend_from_slice(state);
+            words.extend_from_slice(state)?;
             Ok(true)
         })?;
         self.rows.push(end);
         Ok(())
     }
+
     /// Compose a chain while preserving this owner's wire layout.
     pub fn try_transform(
         &mut self,
         widths: Vec<usize>,
-        mut write: impl FnMut(usize, &[f64], &mut Vec<f64>) -> volas_core::Result<bool>,
+        mut write: impl FnMut(usize, &[f64], &mut StateWordWriter<'_>) -> volas_core::Result<bool>,
     ) -> volas_core::Result<()> {
         let planned_words = widths.iter().copied().fold(0usize, usize::saturating_add);
-        let prev_bytes = (self.words.allocated_words() as u128).saturating_mul(8);
-        let next_bytes = (planned_words as u128).saturating_mul(8).saturating_add(
-            (self.rows.len() as u128).saturating_mul(std::mem::size_of::<usize>() as u128),
-        );
-        let count = planned_words.max(self.rows.len());
-        let bytes = prev_bytes.saturating_add(next_bytes);
-        match self.workspace {
-            Some(workspace) => workspace.check(count, bytes)?,
-            None => volas_core::admit_bytes(count, bytes, "checkpoint snapshots")?,
-        }
-        let mut next = Self::try_with_plan(self.rows.len(), planned_words, self.workspace)?;
+        let resident = (self.rows.capacity() + widths.capacity()) as u128 * size_of::<usize>() as u128;
+        let workspace = self.workspace.with_resident(resident);
+        let mut next = Self::try_with_plan(self.rows.len(), planned_words, Some(workspace))?;
         for ((end, state), width) in self.iter().zip(widths) {
             if width == 0 { continue; }
             if next.words.try_write(width, |words| write(end, state, words))? {
                 next.rows.push(end);
             }
         }
+        next.workspace = self.workspace.clone();
         *self = next;
         Ok(())
     }
+
     pub fn finish(self) -> volas_core::Result<Vec<(usize, volas_core::StateWords)>> {
+        self.finish_in(None)
+    }
+
+    pub fn finish_in(self, workspace: Option<AdmittedWorkspace>) -> volas_core::Result<Vec<(usize, volas_core::StateWords)>> {
         if self.rows.is_empty() { return Ok(Vec::new()); }
-        let states = self.words.finish()?;
-        let mut out = match self.workspace {
-            Some(workspace) => workspace.alloc_vec(self.rows.len(), self.rows.capacity() as u128 * size_of::<usize>() as u128
-                + states.capacity() as u128 * size_of::<volas_core::StateWords>() as u128
-                + states.iter().map(|state| size_of_val(state.as_ref()) as u128).sum::<u128>())?,
-            None => volas_core::reserve_rows(self.rows.len(), "checkpoint snapshots")?,
+        let retained = self.words.retained_bytes();
+        let rows = self.rows.capacity() as u128 * size_of::<usize>() as u128;
+        let (states, workspace) = match workspace {
+            Some(workspace) => (self.words.finish_in(&workspace.with_resident(rows))?, workspace),
+            None => (self.words.finish()?, self.workspace),
         };
+        let live = retained + rows
+            + states.capacity() as u128 * size_of::<volas_core::StateWords>() as u128;
+        let mut out = workspace.alloc_vec(self.rows.len(), live)?;
         out.extend(self.rows.into_iter().zip(states));
         Ok(out)
     }
@@ -585,7 +607,7 @@ impl<'a> FrameEncoder<'a> {
         let Some(layout) = self.layout(end, kernel) else { return Ok(None); };
         let mut words = Vec::new();
         self.reserve_words(&mut words, layout.2, size_of_val(kernel) as u128)?;
-        self.write(end, layout, &mut words);
+        self.write(end, layout, &mut StateWordWriter::new(&mut words, layout.2)?)?;
         Ok(Some(words))
     }
 
@@ -598,12 +620,13 @@ impl<'a> FrameEncoder<'a> {
         kernel.resize(header.len() + width, 0.0);
         kernel.copy_within(..width, header.len());
         kernel[..header.len()].copy_from_slice(&header);
-        self.write_tails(end, reach, count, size, &mut kernel);
+        let prefix = header.len() + width;
+        self.write_tails(end, reach, count, size - prefix, &mut StateWordWriter::new(&mut kernel, size - prefix)?)?;
         Ok(Some(kernel))
     }
 
     fn reserve_words(&self, words: &mut Vec<f64>, size: usize, live: u128) -> volas_core::Result<()> {
-        match self.workspace {
+        match &self.workspace {
             Some(workspace) => workspace.reserve(words, size, live),
             None => {
                 let total = words.len().saturating_add(size);
@@ -613,26 +636,29 @@ impl<'a> FrameEncoder<'a> {
         }
     }
 
-    fn write(&self, end: usize, (reach, count, size, header, kernel): FrameLayout<'_>, words: &mut Vec<f64>) {
-        let total = words.len().saturating_add(size);
-        words.extend_from_slice(&header);
-        words.extend_from_slice(kernel);
-        self.write_tails(end, reach, count, total, words);
+    fn write(
+        &self, end: usize, (reach, count, size, header, kernel): FrameLayout<'_>, words: &mut StateWordWriter<'_>,
+    ) -> volas_core::Result<()> {
+        words.extend_from_slice(&header)?;
+        words.extend_from_slice(kernel)?;
+        self.write_tails(end, reach, count, size, words)
     }
 
-    fn write_tails(&self, end: usize, reach: usize, count: usize, total: usize, words: &mut Vec<f64>) {
+    fn write_tails(
+        &self, end: usize, reach: usize, count: usize, total: usize, words: &mut StateWordWriter<'_>,
+    ) -> volas_core::Result<()> {
         let available = self.count_at(end);
         let rows = match self.rows.as_deref() {
             Some(volas_compute::missing::CompleteRows::Kept(rows)) => Some(&rows[available - count..available]),
             _ => None,
         };
         for read in &self.reads[..self.slots] {
-            if count < reach { words.extend(std::iter::repeat_n(f64::NAN, reach - count)); }
-            if let Some(rows) = rows { words.extend(rows.iter().map(|&row| read[row])); }
-            else { words.extend_from_slice(&read[end - count..end]); }
+            if count < reach { words.extend(std::iter::repeat_n(f64::NAN, reach - count))?; }
+            if let Some(rows) = rows { words.extend(rows.iter().map(|&row| read[row]))?; }
+            else { words.extend_from_slice(&read[end - count..end])?; }
         }
         // The fixed layout already includes every slot's zeroed scratch span.
-        words.resize(total, 0.0);
+        words.resize(total, 0.0)
     }
 
 }

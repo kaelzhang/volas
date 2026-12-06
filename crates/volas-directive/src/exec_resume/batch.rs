@@ -45,7 +45,7 @@ pub(super) fn recursive_pass(df: Frame<'_>, cmd: &BoundCommand, marks: &[usize],
     let n = df.height();
     let last_missing = ops.reads().any(|(_, r)| volas_compute::missing::is_missing(r.view()[n - 1]));
     let storage = complete.frame().with_resident(counts.capacity() as u128 * 8 + pass.allocated_bytes()).storage();
-    let mut points = super::state::FramedPoints::try_with_plan(marks.len(), plan.framed_reserve(), storage)?;
+    let mut points = super::state::FramedPoints::try_with_layout(marks.len(), plan.framed_reserve(), plan.uniform_width, storage)?;
     let mut kernels = pass.points.cursor();
     for &end in marks {
         let count = encoder.count_at(end);
@@ -64,7 +64,12 @@ pub(super) fn recursive_pass(df: Frame<'_>, cmd: &BoundCommand, marks: &[usize],
     };
     let after = encoder.try_capture_owned(n, pass.after)?;
     let (Some(after), Some(before)) = (after, before) else { return Ok(None); };
-    let points = points.finish()?;
+    let points = if plan.uniform_width.is_some() {
+        points.finish_in(df.with_resident(mark_bytes + counts.capacity() as u128 * 8 + pass.values.capacity() as u128 * 8
+            + (after.capacity() as u128 + before.capacity() as u128) * 8).storage())?
+    } else {
+        points.finish()?
+    };
     drop(complete);
     drop(ops);
     Ok(Some((volas_core::Column::f64(df.scatter(&rows, n, pass.values)?), Some(after), Some(before), points)))
@@ -557,7 +562,7 @@ mod workspace_tests {
         let crate::types::Continuation::Own(cmd) = node.continuation() else { panic!("expected a command"); };
         let cmd = super::super::bound(cmd);
         let storage = super::super::plan::test_workspace(112 * size_of::<f64>());
-        let ops = Operands::new(crate::operands::Frame::from(&df).with_storage(Some(storage)), cmd.series);
+        let ops = Operands::new(crate::operands::Frame::from(&df).with_storage(Some(&storage)), cmd.series);
         assert!(matches!(stochrsi(&ops, &cmd, &[]), Err(VolasError::Memory(_))));
     }
 }
@@ -580,7 +585,8 @@ mod reservation_tests {
     fn command_refuses(text: &str, bytes: usize) {
         let df = frame();
         let node = crate::parse(text).unwrap();
-        let frame = Frame::from(&df).with_storage(Some(test_workspace(bytes)));
+        let workspace = test_workspace(bytes);
+        let frame = Frame::from(&df).with_storage(Some(&workspace));
         assert!(matches!(crate::exec::evaluate_node(frame, node.node()), Err(VolasError::Memory(_))), "{text}");
         unchanged(&df);
     }
@@ -605,7 +611,8 @@ mod reservation_tests {
         let node = crate::parse("macdext.histogram:2,0,3,0,3,0").unwrap();
         let crate::types::Continuation::Own(cmd) = node.continuation() else { panic!("expected a command"); };
         let cmd = super::super::bound(cmd);
-        let frame = Frame::from(&df).with_storage(Some(test_workspace(bytes)));
+        let workspace = test_workspace(bytes);
+        let frame = Frame::from(&df).with_storage(Some(&workspace));
         let ops = Operands::new(frame, cmd.series);
         let result = volas_compute::pass::ValueSink::run(frame.storage(), |sink| {
             Ok(super::super::window::composite_causal_pass(&ops, df.height(), cmd.name, cmd.sub, cmd.args, sink))
@@ -646,7 +653,8 @@ mod reservation_tests {
         let node = crate::parse("crsi:3,2,5").unwrap();
         let crate::types::Continuation::Own(cmd) = node.continuation() else { panic!("expected a command"); };
         let cmd = super::super::bound(cmd);
-        let frame = Frame::from(&df).with_storage(Some(test_workspace(64 * 8 - 1)));
+        let workspace = test_workspace(64 * 8 - 1);
+        let frame = Frame::from(&df).with_storage(Some(&workspace));
         let ops = Operands::new(frame, cmd.series);
         assert!(matches!(super::super::initial_state::state_of(&ops, &cmd), Err(VolasError::Memory(_))));
         unchanged(&df);
@@ -669,7 +677,8 @@ mod reservation_tests {
         let node = crate::parse(text).unwrap();
         let crate::types::Continuation::Own(cmd) = node.continuation() else { panic!("expected a command"); };
         let cmd = super::super::bound(cmd);
-        let frame = Frame::from(&df).with_storage(Some(test_workspace(bytes)));
+        let workspace = test_workspace(bytes);
+        let frame = Frame::from(&df).with_storage(Some(&workspace));
         let result = compute(&Operands::new(frame, cmd.series), &cmd, &[], 0);
         assert!(matches!(result, Err(VolasError::Memory(_))), "{text}");
         unchanged(&df);
@@ -698,7 +707,8 @@ mod reservation_tests {
         };
         // The first terminal extension fits. The second must count the enlarged first buffer.
         let bytes = size_of_val(&values) + pass.allocated_bytes() as usize + 2 * size_of::<f64>();
-        let frame = Frame::from(&df).with_storage(Some(test_workspace(bytes)))
+        let workspace = test_workspace(bytes);
+        let frame = Frame::from(&df).with_storage(Some(&workspace))
             .with_resident(size_of_val(&values) as u128);
         assert!(matches!(append_tails(frame, &mut pass, &values, 2), Err(VolasError::Memory(_))));
         assert_eq!(pass.after, [1.0]);

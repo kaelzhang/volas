@@ -72,7 +72,7 @@ fn a_single_shared_stale_snapshot_allocates_nothing() {
 #[test]
 fn a_live_checkpoint_allocates_one_shared_owner() {
     let point = Checkpoint::with_raw(7, 0, vec![]);
-    let (shared, calls, _) = measure(|| CheckpointRef::from(point));
+    let (shared, calls, _) = measure(|| CheckpointRef::try_from(point).unwrap());
     assert_eq!(shared.at, 7);
     assert_eq!(calls, 1, "a live checkpoint needs no intermediate one-element Vec");
 }
@@ -118,7 +118,7 @@ fn first_publication_has_one_lazy_owner_and_one_chunk_index() {
     let platform_lock = std::sync::Mutex::new(());
     let (_, platform_calls, _) = measure(|| drop(platform_lock.lock().unwrap()));
     let anchors = Anchors::default();
-    let point = CheckpointRef::from(Checkpoint::with_raw(511, 0, vec![]));
+    let point = CheckpointRef::try_from(Checkpoint::with_raw(511, 0, vec![])).unwrap();
     let (_, calls, _) = measure(|| anchors.keep(point));
     assert!(calls <= platform_calls + 2,
         "first publication needs only its owner and chunk index beyond the platform lock: {calls} allocations, platform {platform_calls}");
@@ -132,10 +132,10 @@ fn promoting_a_pending_boundary_allocates_nothing_and_clears_only_its_loss() {
         lookback: 0, resume: 0, continuation: 0, history: History::Carried,
     }).unwrap();
     let mut frame = frame.rows(1, 2, &NoReplay).unwrap();
-    frame.set_computed_checkpoint("ema", Err(Some(volas_core::VolasError::DType("old loss".into()))));
-    let state = volas_core::StateWords::from(vec![-0.0, f64::from_bits(0x7ff8000000000123)]);
+    frame.set_computed_checkpoint("ema", Err(Some(volas_core::VolasError::DType("old loss".into())))).unwrap();
+    let state = volas_core::StateWords::try_from(vec![-0.0, f64::from_bits(0x7ff8000000000123)]).unwrap();
     let words = state.as_ptr();
-    frame.set_computed_pending("ema", Some(Checkpoint::with_state(0, state)));
+    frame.set_computed_pending("ema", Some(Checkpoint::with_state(0, state))).unwrap();
     assert!(!frame.promote_computed_pending("missing", 0));
     assert!(!frame.promote_computed_pending("ema", 1));
     assert!(frame.computed_history_lost("ema").is_some());
@@ -179,8 +179,8 @@ fn a_compacted_float_window_owns_writable_columns_until_its_next_drop() {
             vec![raw(32, 1.0), Column::f64(vec![2.0; 32])], None).unwrap();
         frame.set_computed("ema", std::sync::Arc::new(()),
             Reach { lookback: 11, resume: 0, continuation: 11, history: History::Carried }).unwrap();
-        frame.set_computed_states("ema", Some(vec![1.0]), Some(vec![1.0]));
-        frame.set_computed_checkpoint("ema", Ok(Checkpoint::with_state(15, vec![1.0])));
+        frame.set_computed_states("ema", Some(vec![1.0]), Some(vec![1.0])).unwrap();
+        frame.set_computed_checkpoint("ema", Ok(Checkpoint::with_state(15, vec![1.0].try_into().unwrap()))).unwrap();
         let (mut kept, retain_calls, retain_bytes) = measure(|| frame.retain_tail(16, &NoReplay).unwrap());
         let borrowed = ["close", "ema"].iter().filter(|name| {
             matches!(kept.column(name).unwrap().view(), volas_core::ColumnView::F64(values) if values.is_borrowed())
@@ -205,19 +205,19 @@ fn live_retention_keeps_the_recycled_resume_buffer() {
         vec![Column::f64(vec![1.0; 32]); 2], None).unwrap();
     frame.set_computed("ema", std::sync::Arc::new(()),
         Reach { lookback: 0, resume: 0, continuation: 0, history: History::Carried }).unwrap();
-    frame.set_computed_states("ema", Some(vec![2.0]), Some(vec![1.0]));
+    frame.set_computed_states("ema", Some(vec![2.0]), Some(vec![1.0])).unwrap();
     let row = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![3.0])], None).unwrap();
     let step = |_: &DataFrame, old: &[f64], _: usize, next: &mut [f64]| {
         next[0] = old[0] + 1.0;
         Some(next[0])
     };
     frame.append(&row).unwrap();
-    let value = frame.step_computed_state("ema", step).unwrap();
+    let value = frame.step_computed_state("ema", step).unwrap().unwrap();
     frame.update_computed_value("ema", 32, value).unwrap();
     let mut kept = frame.retain_tail(16, &NoReplay).unwrap();
     drop(frame); // compaction replaces its source, making the recycled buffer unique
     kept.append(&row).unwrap();
-    let (value, calls, bytes) = measure(|| kept.step_computed_state("ema", step).unwrap());
+    let (value, calls, bytes) = measure(|| kept.step_computed_state("ema", step).unwrap().unwrap());
     assert_eq!(value, 4.0);
     assert_eq!((calls, bytes), (0, 0), "retention must not discard the live resume scratch");
 }

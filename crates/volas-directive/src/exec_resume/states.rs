@@ -33,13 +33,22 @@ pub(super) type WithAnchors = (Column, Option<Vec<f64>>, Option<Vec<f64>>, Vec<(
 /// Public result with checkpoints owned by the continuation representation.
 pub type WithCheckpoints = (Column, Option<Vec<f64>>, Option<Vec<f64>>, Vec<volas_core::Checkpoint>);
 
-fn scheduled_marks(df: &DataFrame, node: &Ast, want_anchors: bool, budget: &mut MemoryBudget) -> Result<AdmittedDirective> {
+pub(super) fn scheduled_plan<'a>(
+    df: &'a DataFrame, node: &'a Ast, want_anchors: bool,
+) -> (DirectiveExecPlan, impl ExactSizeIterator<Item = usize> + 'a) {
     let stop = if want_anchors { df.height() } else { 0 };
     let (marks, capture) = AnchorSchedule::new(node).range(
         node, df.origin(), df.origin(), df.origin(), stop, super::prefix::requires_prefix_checkpoint(node),
     );
-    DirectiveExecPlan::prepare(Some(df.into()), node, df.height(), ExecMode::ForCache { anchors: want_anchors }, capture, 0)
-        .admit(budget, Some(marks))
+    let plan = DirectiveExecPlan::prepare(
+        Some(df.into()), node, df.height(), ExecMode::ForCache { anchors: want_anchors }, capture, 0,
+    );
+    (plan, marks)
+}
+
+fn scheduled_marks(df: &DataFrame, node: &Ast, want_anchors: bool, budget: &mut MemoryBudget) -> Result<AdmittedDirective> {
+    let (plan, marks) = scheduled_plan(df, node, want_anchors);
+    plan.admit(budget, Some(marks))
 }
 
 /// The full computation of `node` over `df` and its carried states: the state as of the
@@ -58,7 +67,7 @@ pub fn execute_with_states_and_anchors(df: &DataFrame, node: &Ast) -> Result<Wit
 pub fn execute_with_states_and_anchors_in(df: &DataFrame, node: &Ast, budget: &mut MemoryBudget) -> Result<WithCheckpoints> {
     let mut scope = budget.scope();
     let requested = scheduled_marks(df, node, true, &mut scope)?;
-    let frame = Frame::from(df).with_storage(Some(requested.storage));
+    let frame = Frame::from(df).with_storage(Some(&requested.storage));
     let result = if super::prefix::requires_prefix_checkpoint(node) {
         let (column, state, before, _) = execute_marked(frame, node, &[])?;
         let anchors = super::prefix::anchors(df.into(), node, &requested)?;
@@ -78,7 +87,7 @@ pub fn execute_for_cache(df: &DataFrame, node: &Ast) -> Result<WithCheckpoints> 
     let want_anchors = crate::lookback::history(node).recursive()
         && !super::prefix::requires_prefix_checkpoint(node);
     let requested = scheduled_marks(df, node, want_anchors, &mut MemoryBudget::host_default())?;
-    let frame = Frame::from(df).with_storage(Some(requested.storage));
+    let frame = Frame::from(df).with_storage(Some(&requested.storage));
     let (column, state, before, points) = execute_planned(frame, node, &requested.marks, requested.capture, true)?;
     Ok((column, state, before, super::history::publish_checkpoints(frame, node, points)?))
 }
@@ -90,7 +99,7 @@ pub(super) fn execute_marked(df: Frame<'_>, node: &Ast, requested: &[usize]) -> 
     }
     let plan = DirectiveExecPlan::prepare(Some(df), node, df.height(), ExecMode::WithStates, capture, 0)
         .admit(&mut MemoryBudget::host_default(), None::<std::iter::Empty<usize>>)?;
-    execute_planned(df.with_storage(Some(plan.storage)), node, requested, capture, false)
+    execute_planned(df.with_storage(Some(&plan.storage)), node, requested, capture, false)
 }
 
 pub(super) fn execute_planned(df: Frame<'_>, node: &Ast, requested: &[usize], capture: AnchorPlan, periodic: bool) -> Result<WithAnchors> {
@@ -110,7 +119,7 @@ pub(super) fn execute_planned(df: Frame<'_>, node: &Ast, requested: &[usize], ca
 pub fn capture(df: &DataFrame, node: &Ast) -> Result<TerminalStates> {
     let frame = Frame::from(df);
     let storage = DirectiveExecPlan::execution(frame, node, df.height(), ExecMode::WithStates)?;
-    capture_in(frame.with_storage(Some(storage)), node)
+    capture_in(frame.with_storage(Some(&storage)), node)
 }
 
 fn capture_in(df: Frame<'_>, node: &Ast) -> Result<TerminalStates> {

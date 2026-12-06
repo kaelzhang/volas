@@ -253,7 +253,7 @@ impl DataFrame {
             if meta.checkpoint.iter().chain(&meta.pending).any(|point| point.reads_raw_column(name)) {
                 return Err(refuse());
             }
-            let anchors = meta.anchors.frozen_without_raw_column(name).ok_or_else(refuse)?;
+            let anchors = meta.anchors.frozen_without_raw_column(name)?.ok_or_else(refuse)?;
             if keep_anchors {
                 frozen.push((Arc::clone(cached), anchors));
             }
@@ -299,8 +299,13 @@ impl DataFrame {
         name: &str,
         state: Option<Vec<f64>>,
         before_last: Option<Vec<f64>>,
-    ) {
-        self.set_computed_buffers(name, state.map(StateBuffer::from), before_last.map(StateBuffer::from));
+    ) -> Result<()> {
+        let Some(meta) = self.computed.get(name) else { return Ok(()); };
+        let last = meta.last_valid(self.origin);
+        let before_last = before_last.filter(|_| state.is_some() && last.is_some_and(|at| at > self.origin));
+        let [state, before_last] = StateBuffer::word_pair([state.filter(|_| last.is_some()), before_last], meta.state_bytes())?;
+        self.set_computed_buffers(name, state, before_last);
+        Ok(())
     }
 
     /// Attach the endpoints of a completed continuation at the cache cursor.
@@ -338,8 +343,8 @@ impl DataFrame {
         &mut self,
         name: &str,
         step: impl FnOnce(&DataFrame, &[f64], usize, &mut [f64]) -> Option<f64>,
-    ) -> Option<f64> {
-        self.step_cached_state(name, step, |_, _, _, _, value| Ok(value)).and_then(Result::ok)
+    ) -> Result<Option<f64>> {
+        self.step_cached_state(name, step, |_, _, _, _, value| Ok(value)).transpose()
     }
 
     fn step_cached_state<R>(
@@ -348,8 +353,8 @@ impl DataFrame {
         step: impl FnOnce(&DataFrame, &[f64], usize, &mut [f64]) -> Option<f64>,
         finish: impl FnOnce(&mut ComputedMeta, &mut [Column], usize, usize, f64) -> Result<R>,
     ) -> Option<Result<R>> {
-        self.step_cached_buffer(name, |frame, prev, scratch, _| {
-            Ok(step(frame, prev, frame.origin, StateBuffer::scratch_words(scratch, prev.len())))
+        self.step_cached_buffer(name, |frame, prev, scratch, undo| {
+            Self::step_word_buffer(frame, prev, scratch, undo, step)
         }, finish)
     }
 
@@ -401,9 +406,25 @@ impl DataFrame {
         name: &str,
         step: impl FnOnce(&DataFrame, &[f64], usize, &mut [f64]) -> Option<f64>,
     ) -> Result<Option<f64>> {
-        self.resume_computed(name, |frame, prev, scratch, _| {
-            Ok(step(frame, prev, frame.origin, StateBuffer::scratch_words(scratch, prev.len())))
+        self.resume_computed(name, |frame, prev, scratch, undo| {
+            Self::step_word_buffer(frame, prev, scratch, undo, step)
         })
+    }
+
+    fn step_word_buffer(
+        frame: &DataFrame, prev: &StateBuffer, scratch: &mut Option<StateBuffer>, undo: u128,
+        step: impl FnOnce(&DataFrame, &[f64], usize, &mut [f64]) -> Option<f64>,
+    ) -> Result<Option<f64>> {
+        let scratch_bytes = scratch.as_ref().map_or(0, StateBuffer::allocated_bytes);
+        let snapshot;
+        let (words, encoded) = if let Some(words) = prev.words() {
+            (words, 0)
+        } else {
+            snapshot = prev.copy_snapshot(undo + scratch_bytes, &mut crate::MemoryBudget::host_default())?;
+            (snapshot.as_ref(), size_of_val(snapshot.as_ref()) as u128)
+        };
+        let next = StateBuffer::scratch_words(scratch, words.len(), prev.allocated_bytes() + undo + encoded)?;
+        Ok(step(frame, words, frame.origin, next))
     }
 
     /// Advance resident state and publish it only after the value has been written.
@@ -428,18 +449,20 @@ impl DataFrame {
     /// The states after a resume of ONE new row produced `state` (the state as of that
     /// row, now the last valid one): the old state becomes the state before it. No-op
     /// if `name` is untracked.
-    pub fn advance_computed_state(&mut self, name: &str, state: Vec<f64>) {
+    pub fn advance_computed_state(&mut self, name: &str, state: Vec<f64>) -> Result<()> {
         let origin = self.origin;
         if let Some(meta) = self.computed.get_mut(name) {
             let at = meta.last_valid(origin);
             // the old state is the one before only if it described the row before
-            let before = meta.state.replace(StateBuffer::from(state));
+            let [state, _] = StateBuffer::word_pair([Some(state), None], meta.state_bytes())?;
+            let before = std::mem::replace(&mut meta.state, state);
             meta.state_before_last = before.filter(|_| at == Some(meta.state_at + 1));
             match at {
                 Some(at) => meta.state_at = at,
                 None => meta.state = None, // LCOV_EXCL_LINE (called after a written row)
             }
         }
+        Ok(())
     }
 
     /// Whether this frame carries any cached directive column.
@@ -467,13 +490,31 @@ impl DataFrame {
         self.has_stale_computed().then_some(self.stale_by)
     }
 
-    /// Borrow a cached column's carried resume state and the frame's origin — the
+    /// Borrow a cached column's already frozen resume state and the frame's origin — the
     /// `(&[f64], usize)` the resume kernels read — **without cloning** the state
     /// `Vec`. Lets the live refresh / rollover-finalize loops continue the recursion
     /// straight off the stored state instead of snapshotting a per-column copy.
     /// `None` if `name` is untracked or carries no state of its last valid row.
     pub fn computed_resume_state(&self, name: &str) -> Option<(&[f64], usize)> {
-        Some((self.computed_resume_buffer(name)?, self.origin))
+        Some((self.computed_resume_buffer(name)?.words()?, self.origin))
+    }
+
+    /// Explicitly encode the current continuation if it is live.
+    #[doc(hidden)]
+    pub fn snapshot_computed_state(&self, name: &str) -> Result<Option<(super::StateSnapshot<'_>, usize)>> {
+        self.computed_resume_buffer(name).map(|state| {
+            let resident = self.computed_resume_resident(name);
+            state.snapshot(resident, &mut crate::MemoryBudget::host_default()).map(|words| (words, self.origin))
+        }).transpose()
+    }
+
+    /// Copy the current words for a checkpoint while its source is still resident.
+    #[doc(hidden)]
+    pub fn copy_computed_checkpoint_words(&self, name: &str) -> Result<Option<Vec<f64>>> {
+        self.computed_resume_buffer(name).map(|state| {
+            let resident = self.computed_resume_resident(name) + super::StateWords::OWNED_HEADER_BYTES;
+            state.copy_snapshot(resident, &mut crate::MemoryBudget::host_default()).map(super::StateSnapshot::into_owned)
+        }).transpose()
     }
 
     /// Access the current continuation without freezing any live activity.
@@ -490,8 +531,7 @@ impl DataFrame {
     #[doc(hidden)]
     pub fn computed_resume_resident(&self, name: &str) -> u128 {
         self.computed.get(name).map_or(0, |meta| {
-            meta.state_before_last.iter().chain(&meta.scratch)
-                .map(StateBuffer::allocated_bytes).sum()
+            StateBuffer::resident_bytes([meta.state_before_last.as_ref(), meta.scratch.as_ref()])
         })
     }
 
@@ -615,6 +655,25 @@ impl DataFrame {
                 other => other,
             })
         })
+    }
+
+    /// Prepare the frozen endpoints before writing any of the resumed values.
+    #[doc(hidden)]
+    pub fn update_computed_word_tail(
+        &mut self, name: &str, from: usize, tail: &Column, state: Option<Vec<f64>>,
+        before: Option<Vec<f64>>, carry_previous: bool,
+    ) -> Result<()> {
+        let meta = self.computed.get(name).ok_or_else(|| VolasError::ColumnNotFound(name.to_owned()))?;
+        let [state, before] = StateBuffer::word_pair([state, before], meta.state_bytes())?;
+        let before = before.or_else(|| {
+            let advances_one = meta.last_valid(self.origin).is_some_and(|at| {
+                at == meta.state_at && at.checked_add(2) == from.checked_add(tail.len()).and_then(|end| self.origin.checked_add(end))
+            });
+            (carry_previous && advances_one).then(|| meta.state.clone()).flatten()
+        });
+        self.update_computed_tail(name, from, tail)?;
+        self.set_computed_buffers(name, state, before);
+        Ok(())
     }
 
     /// Overwrite one numeric or boolean computed value and mark the column valid through that row,

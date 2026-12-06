@@ -7,7 +7,7 @@ fn limited_workspace(bytes: usize) -> AdmittedWorkspace {
     let slot = plan.push_workspace(0, bytes as u128);
     let mut budget = MemoryBudget::with_cap(Some(bytes as u64));
     let mut admitted = plan.admit(&mut budget).unwrap();
-    let workspace = admitted.workspace(slot);
+    let workspace = admitted.workspace(slot).unwrap();
     admitted.finish();
     workspace
 }
@@ -97,7 +97,7 @@ fn an_empty_mavp_stage_bank_needs_no_stage_scratch() {
     let slot = plan.push_workspace(0, 16);
     let mut budget = MemoryBudget::with_cap(Some(16));
     let mut admitted = plan.admit(&mut budget).unwrap();
-    let workspace = admitted.workspace(slot);
+    let workspace = admitted.workspace(slot).unwrap();
     admitted.finish();
 
     let mavp = Mavp::new(&[2, 10, 7].map(ArgValue::Usize)).with_storage(Some(workspace));

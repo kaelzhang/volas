@@ -580,7 +580,9 @@ impl DataFrame {
             .map(|(_, n)| n.clone())
             .collect();
         let mut df = self.derive_columns(&keep, 0, self.height, Derivation::Continue)?;
-        let computed = keep.iter().filter_map(|n| self.computed.get_key_value(n.as_str()).map(|(key, m)| (Arc::clone(key), m.forked(self.origin)))).collect();
+        let computed = keep.iter().filter_map(|n| self.computed.get_key_value(n.as_str()))
+            .map(|(key, meta)| Ok((Arc::clone(key), meta.forked(self.origin)?)))
+            .collect::<Result<_>>()?;
         df.replace_computed(computed);
         df.refresh_first_computed();
         if !df.computed.is_empty() {
