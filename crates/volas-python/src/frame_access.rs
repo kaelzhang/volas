@@ -484,12 +484,19 @@ impl PyDataFrame {
         storage: &str,
     ) -> PyResult<Computed> {
         let bound = node.as_ref();
-        let (col, state, before, anchors) =
-            volas_directive::exec::execute_for_live_cache(frame, bound)
+        let reach = volas_directive::lookback::reach(bound);
+        let start = if reach.history == volas_core::History::Window { self.retained_start() } else { 0 };
+        let retained = (start > 0).then(|| frame.slice_data(start, frame.height())).transpose().map_err(pyerr)?;
+        let (mut col, state, before, anchors) =
+            volas_directive::exec::execute_for_live_cache(retained.as_ref().unwrap_or(frame), bound)
                 .map_err(value_err)?;
+        if start > 0 {
+            let prefix = Column::na_of(col.dtype(), start).map_err(pyerr)?;
+            col = Column::concat(&[&prefix, &col]).map_err(pyerr)?;
+        }
         Ok(Computed {
             canonical: storage.to_string(),
-            reach: volas_directive::lookback::reach(bound),
+            reach,
             directive: node.clone(),
             col,
             state,
@@ -583,7 +590,14 @@ impl PyDataFrame {
     ) -> PyResult<Column> {
         let bound = Self::bind(frame, node, directive)?;
         self.admit_bound(&bound, directive)?;
-        execute(frame, &bound).map_err(value_err)
+        let start = self.retained_start();
+        let retained = (start > 0).then(|| frame.slice_data(start, frame.height())).transpose().map_err(pyerr)?;
+        let col = execute(retained.as_ref().unwrap_or(frame), &bound).map_err(value_err)?;
+        let (visible_start, len) = self.logical_range();
+        if self.window.is_some() {
+            return col.slice(visible_start - start, visible_start - start + len).map_err(pyerr);
+        }
+        Ok(col)
     }
 
     /// Bind a new directive (`directive` as written, parsed to `node`) against `frame`:

@@ -202,10 +202,9 @@ impl<'a> Node<'a> {
         .of(cmd, recursive)
     }
 
-    fn of(&self, cmd: &BoundCommand) -> bool {
-        let recursive = cmd.spec.history(cmd.args) == crate::spec::History::Recursive;
-        self.header_of(cmd, recursive) && kernel_admits(cmd, self.kernel)
-            && (!recursive || self.complete_tail())
+    fn admits(&self, cmd: &BoundCommand, recursive: bool) -> bool {
+        self.header_of(cmd, recursive) && (!recursive || self.complete_tail())
+            && kernel_admits(cmd, self.kernel)
     }
     pub(super) fn unseeded_rows(&self) -> Option<usize> {
         self.kernel.is_empty().then_some(self.count)
@@ -271,7 +270,7 @@ impl<'a> Node<'a> {
 pub(super) fn admits(node: &crate::types::Ast, words: &[f64]) -> bool {
     use crate::types::Continuation;
     match node.continuation() {
-        Continuation::Own(cmd) => Node::read(words).is_some_and(|own| own.of(&super::bound(cmd))),
+        Continuation::Own(cmd) => Node::read(words).is_some_and(|own| own.admits(&super::bound(cmd), super::recursive(cmd))),
         Continuation::Chain(plan) => {
             let Some(span) = chain_span(words).filter(|span| (1..=plan.span).contains(span)) else { return false; };
             let mut at = 1;
@@ -699,7 +698,7 @@ pub(super) fn resume(
 ) -> volas_core::Result<Option<Vec<f64>>> {
     let prev = continued!(Node::read(words));
     let recursive = cmd.spec.history(cmd.args) == crate::spec::History::Recursive;
-    if !prev.header_of(cmd, recursive) || (recursive && !prev.kernel.is_empty() && !kernel_admits(cmd, prev.kernel)) {
+    if !prev.admits(cmd, recursive) {
         return Ok(None);
     }
     let added = end - from;
@@ -724,7 +723,6 @@ pub(super) fn resume(
         let gather_frame = frame.with_resident(saved_bytes + output_bytes);
         let (mut gather, rows) = continued!(gathered(gather_frame, cmd, &ops, &prev, local)?);
         if rows.is_empty() {
-            if !prev.complete_tail() { return Ok(None); }
             drop(gather);
             let mut next = frame.alloc(words.len(), "continuation state", saved_bytes + output_bytes)?;
             next.extend_from_slice(words);
@@ -755,8 +753,7 @@ pub(super) fn resume(
     } else {
         let (gather, rows) = continued!(gathered(gather_frame, cmd, &ops, &prev, local)?);
         if rows.is_empty() {
-            // An empty tail must still admit the kernel before keeping its cursor.
-            continued!(validate_idle_batch(df, cmd, &prev, gather.origin())?);
+            // The state was admitted before gathering, including on an empty range.
             drop(gather);
             let mut next = frame.alloc(words.len(), "continuation state", saved_bytes + out.capacity() as u128 * 8)?;
             next.extend_from_slice(words);
@@ -886,9 +883,7 @@ pub(super) fn planned_step(
     }
     let prev = Node::read(words)?;
     let recursive = cmd.spec.history(cmd.args) == crate::spec::History::Recursive;
-    if next.len() != words.len() || !prev.header_of(cmd, recursive)
-        || (recursive && !prev.kernel.is_empty() && !kernel_admits(cmd, prev.kernel))
-    {
+    if next.len() != words.len() || !prev.admits(cmd, recursive) {
         return None;
     }
     let count = prev.count;
@@ -933,19 +928,6 @@ pub(super) fn planned_step(
     Some(value)
 }
 
-// Use the same decoder as a normal continuation without advancing the recurrence.
-#[cold]
-#[inline(never)]
-fn validate_idle_batch(df: Frame<'_>, cmd: &BoundCommand, prev: &Node<'_>, origin: usize) -> volas_core::Result<Option<()>> {
-    if !prev.complete_tail() { return Ok(None); }
-    if cmd.name == "mavp" {
-        return Ok(kernel_admits(cmd, prev.kernel).then_some(()));
-    }
-    let views = std::array::from_fn(|slot| prev.tail(slot));
-    let ops = Operands::borrowed(df, cmd.series, 0, views).with_origin(origin);
-    Ok(super::resume::resume_rows(&ops, cmd, prev.kernel, prev.count, &mut Vec::new(), origin, super::prefix::Use::Values, 0)?.map(|_| ()))
-}
-
 impl Node<'_> {
     #[inline]
     fn step_views<'b>(&self, scratch: &'b [f64]) -> [Option<&'b [f64]>; 8] {
@@ -964,7 +946,6 @@ impl Node<'_> {
 #[cold]
 #[inline(never)]
 fn missing_step(cmd: &BoundCommand, prev: &Node<'_>, stored: &mut [f64], scratch: &mut [f64]) -> Option<f64> {
-    if !prev.complete_tail() { return None; }
     if !prev.kernel.is_empty() {
         // The scalar decoder is allocation-free. Repeat the last complete input
         // in scratch, then discard the trial update: a missing row advances nothing.

@@ -394,6 +394,9 @@ fn replay_for(
     let Some(next) = cp.at.checked_add(1) else { return Ok(None); };
     let Some(first) = next.checked_sub(df.origin()) else { return Ok(None); };
     if first > end || end > df.height() { return Ok(None); }
+    if cp.state.is_none() && cp.raw_span() != Some((since, next)) {
+        return Ok(None);
+    }
     let for_copy = |input: Frame<'_>, rows, state: &[f64]| {
         if input.storage().is_some() || prefix == super::prefix::Use::Preserve {
             return Ok(input.storage());

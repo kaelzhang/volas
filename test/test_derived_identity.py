@@ -310,7 +310,11 @@ def test_failed_tf_projection_preserves_source_freshness(form):
     idx = np.datetime64('2026-01-01', 'ns') + np.arange(4) * np.timedelta64(5, 'm')
     seed = DataFrame({'open': [0., 0., 0.], 'close': [1., 2., 3.]}, index=idx[:3])
     seed['close>open']
-    f = DataFrame(seed, time_frame='5m', cumulators={'close>open': 'sum'})
+    restore, (legacy,) = DataFrame(seed, time_frame='5m').__reduce__()
+    # Earlier versions could write a cumulator for a cached column. Its
+    # restored metadata still makes this projection fail atomically.
+    legacy['time_frame']['cumulators'].append(('close>open', 'sum'))
+    f = restore(legacy)
     f.append(DataFrame({'open': [0.], 'close': [4.]}, index=idx[3:]))
     with pytest.raises(ValueError, match='stale'):
         f.to_numpy()

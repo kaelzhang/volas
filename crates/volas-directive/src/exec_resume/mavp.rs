@@ -299,6 +299,18 @@ impl Mavp {
         Ok(requested)
     }
 
+    /// Whether complete new rows request a stage that the live cursor does not keep.
+    pub(super) fn needs_stage(&self, words: &[f64], real: &[f64], periods: &[f64]) -> bool {
+        let Some(layout) = self.recursive_layout(words) else { return false; };
+        if self.is_warm_checkpoint(words) { return false; }
+        real.iter().zip(periods)
+            .filter(|(x, period)| x.is_finite() && period.is_finite())
+            .skip(self.lookback.saturating_sub(layout.seen))
+            .filter_map(|(_, &period)| self.period(period))
+            .any(|period| period > 1 && !layout.entries.chunks_exact(layout.stride)
+                .any(|entry| entry[0].abs() as usize == period))
+    }
+
     /// Add newly requested stages directly to the admitted wire buffer. Existing
     /// stages are already sorted and retain their cursors.
     pub(super) fn admit(&self, words: &[f64], prior: &[f64], periods: &[f64], origin: usize) -> Result<Option<Vec<f64>>> {

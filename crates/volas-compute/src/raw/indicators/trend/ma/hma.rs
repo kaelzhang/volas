@@ -33,7 +33,7 @@ fn hma_parts(period: usize) -> (usize, usize) {
 /// The length of [`hma`]'s state.
 #[doc(hidden)]
 pub fn hma_state_len(period: usize) -> usize {
-    3 * WMA_STATE + hma_parts(period).1
+    if period == 1 { 0 } else { 3 * WMA_STATE + hma_parts(period).1 }
 }
 
 /// Recover a single HMA row whose intermediate `2·WMA(n/2) − WMA(n)` blend exceeded
@@ -89,6 +89,13 @@ pub fn hma_pass<S: crate::pass::StateSink>(
     // period 1 is degenerate (half = 0 → `wma(close, 0)` is all-NaN); like the rest of
     // the MA family at period 1, keep finite inputs and publish missing otherwise.
     if period == 1 {
+        if S::CAPTURE {
+            let mut end = 0;
+            while end < n {
+                end = states.next_end(end + 1, n);
+                states.record_sized(end - 1, n, 0, |_| {});
+            }
+        }
         return close.iter().map(|&v| missing::term(&[v], v)).collect();
     }
     let (half, sq) = hma_parts(period);
@@ -112,7 +119,8 @@ pub fn hma_pass<S: crate::pass::StateSink>(
 
 /// [`hma`]'s state after the rows of `close` (row 0 at absolute position `origin`).
 pub fn hma_state(close: &[f64], period: usize, _origin: usize) -> Option<Vec<f64>> {
-    if period < 2 || hma_parts(period).1 > close.len() {
+    if period == 1 { return (!close.is_empty()).then(Vec::new); }
+    if period == 0 || hma_parts(period).1 > close.len() {
         return None;
     }
     let mut init = [wma_initial(), wma_initial(), wma_initial()].concat();
@@ -128,9 +136,10 @@ pub fn hma_step(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if period < 2 || row >= close.len() || state.len() != hma_state_len(period) || next.len() != state.len() {
+    if period == 0 || row >= close.len() || state.len() != hma_state_len(period) || next.len() != state.len() {
         return None;
     }
+    if period == 1 { return Some(missing::term(&close[row..row + 1], close[row])); }
     let (half, sq) = hma_parts(period);
     let c = |j: usize| close[j];
     let (s_half, rest) = state.split_at(WMA_STATE);
@@ -156,7 +165,8 @@ pub fn hma_step(
 
 #[doc(hidden)]
 pub fn hma_state_admits(period: usize, state: &[f64]) -> bool {
-    if period < 2 || state.len() != hma_state_len(period) {
+    if period == 1 { return state.is_empty(); }
+    if period == 0 || state.len() != hma_state_len(period) {
         return false;
     }
     let (half, sq) = hma_parts(period);

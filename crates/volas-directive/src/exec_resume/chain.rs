@@ -260,6 +260,7 @@ pub(super) fn resume(
     rows: std::ops::Range<usize>,
     since: usize,
     prefix: super::prefix::Use,
+    rebuild: bool,
 ) -> volas_core::Result<Option<(Column, Vec<f64>)>> {
     let (from, end) = (rows.start, rows.end);
     let plan = chain_plan(node);
@@ -273,6 +274,7 @@ pub(super) fn resume(
     let total = continued!(held.checked_add(new));
     let needed = plan.input_span.min((df.origin() + from).saturating_sub(since));
     if held < needed { return Ok(None); }
+    let prefix_frame = df;
     let storage = df.storage().is_none().then(|| {
         super::plan::DirectiveExecPlan::resume_storage(df, node, total, chain.len())
     }).transpose()?;
@@ -286,7 +288,17 @@ pub(super) fn resume(
     for own in &plan.nodes {
         let (state, ring) = continued!(super::state::chain_node(chain, &mut at, l));
         let frame = Frame::with_slots(&win, &slots).with_storage(df.storage());
-        let (col, state) = continued!(super::resume::resume_for(frame, own, state, held..total, since, prefix)?);
+        let Some((col, state)) = super::resume::resume_for(frame, own, state, held..total, since, prefix)? else {
+            if rebuild && df.origin() == since && super::state::admits(node, chain)
+                && super::prefix::needs_stage(frame, own, state, held..total)?
+            {
+                drop(next);
+                drop(slots);
+                drop(win);
+                return super::resume::restart_deferred(prefix_frame, node, from..end, prefix);
+            }
+            return Ok(None);
+        };
         // the node's values over the window: those remembered, then the new rows'
         let appended = continued!(super::propagate_memory(into_f64(col))?);
         let resident = (next.capacity() as u128 + appended.capacity() as u128 + state.capacity() as u128) * 8;

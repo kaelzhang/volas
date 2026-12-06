@@ -154,9 +154,9 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         // boll: period[, deviation multiplier (sign-free, TA-Lib nbdev)].
         ("boll", None) => line(const { &[p(20)] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0))),
         ("boll", Some("upper" | "lower")) => {
-            line(const { &[p(20), mult(2.0)] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0)))
+            line(const { &[p2(20), mult(2.0)] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0)))
         }
-        ("bbw", None) => line(const { &[p(20)] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0))),
+        ("bbw", None) => line(const { &[p2(20)] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0))),
         ("accbands", None) => line(const { &[p(20)] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0))),
         ("accbands", Some("upper" | "lower")) => {
             line(const { &[p(20)] }, &["high", "low"]).accumulating().step().lookback(|a| m1(n(a, 0)))

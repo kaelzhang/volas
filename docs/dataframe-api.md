@@ -91,11 +91,12 @@ Which gets the 2-period simple moving average on column `"close"`.
   **tf-aware** (cumulating) DataFrame at this bar interval: the given rows are bars
   at that frame, each labelled with its **period start**, and the last one is the
   **forming** bar — a later `append` of a finer bar in its period folds into it
-  (the last row must not already contain that bar). Requires a `DatetimeIndex`. See
-  [Live cumulation](#live-cumulation--a-tf-aware-dataframe).
+  (the last row must not already contain that bar). Requires a `DatetimeIndex` whose
+  labels are distinct period starts. Use `df.cumulate(tf)` to resample finer rows.
+  See [Live cumulation](#live-cumulation--a-tf-aware-dataframe).
 - **cumulators** `Optional[dict[str, str]] = None` Per-column aggregator overrides
-  used when folding (e.g. `{'amount': 'sum'}`), only meaningful together with
-  `time_frame`. Defaults to OHLCV semantics (`open`=first, `high`=max, `low`=min,
+  used when folding (e.g. `{'amount': 'sum'}`). Overrides name data columns and
+  require `time_frame`. Defaults to OHLCV semantics (`open`=first, `high`=max, `low`=min,
   `close`=last, `volume`=sum; any other column `last`). Each dict **value** is one of:
   - `'first'` — the first value in the bucket
   - `'last'` — the last value in the bucket
@@ -230,14 +231,14 @@ checkpoint and lead retain the history needed to replay a visible write exactly.
 `ready` (a property) is `True` only when every declared directive is past its warm-up
 on every visible row, counting the rows it reads complete (non-missing): the first value
 of each declared column is at or before the first visible row. It is `False` if any
-declared column has lost the history it needs to resume exactly. It is updated in O(1)
-per append. An assignment that turns a declared column into data removes its declaration.
-With no declarations left, `ready` is always `True`. Call `fulfill()` to refresh values.
+declared column has lost its history. Appends alone can advance readiness. Checking a
+still-warming declaration can evaluate its unrefreshed tail. Assigning over a declaration
+removes it. With no declarations left, `ready` is `True`. Use `fulfill()` to refresh values.
 
 ```py
 wf = DataFrame(seed, time_frame='15m', window=30, max_lookback=['atr:14'])
 wf.ready          # False — atr:14 has no value yet at the first visible row
-...               # append (and fulfill) until warmed
+...               # append until warmed
 wf.ready          # True  — every visible row has an atr:14 value
 ```
 
@@ -986,11 +987,10 @@ for bar in stream:            # each `bar` is a finer DataFrame
     df.iloc[-1]               # the live, still-forming bar
 ```
 
-volas cannot tell how your rows were produced, so it relies on two conventions and
-does **not** check them:
+The constructor checks the period grid. Callers supply each bar's timing and contents.
 
 - **A bar is labelled with its period start** — `17:00` for the `17:00`–`17:14:59`
-  `15m` bar, never the period end. Shift data labelled by its end time first.
+  `15m` bar. Shift end-labelled data first because both timestamps can fall on the grid.
 - **The last constructed row must not already contain the finer bars appended
   after it.** A `15m` snapshot fetched at `17:09:30` followed by the `17:05` 1m
   bar counts that minute twice. To continue an unclosed bar with finer bars,

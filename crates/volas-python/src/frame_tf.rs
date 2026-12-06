@@ -156,11 +156,21 @@ impl TfState {
     /// into it (it must not already hold the finer bars appended after it). Every data
     /// column's aggregator is checked against its dtype first.
     pub(crate) fn seeded(time_frame: TimeFrame, cumulators: AggSpec, frame: &DataFrame) -> PyResult<TfState> {
-        if datetime_index_slice(frame.index()).is_none() {
+        let Some((tz, labels)) = datetime_index_slice(frame.index()) else {
             return Err(PyValueError::new_err(
                 "time_frame requires a DatetimeIndex \
                  (build one with to_datetime(df[col]) then df.set_index(col))",
             ));
+        };
+        let mut periods = time_frame.period_cursor(tz);
+        for &ns in labels {
+            if periods.period_start(ns).map_err(pyerr)? != ns {
+                let label = volas_core::datetime::format_ns_offset(ns, tz);
+                let interval = time_frame.label();
+                return Err(PyValueError::new_err(format!(
+                    "time_frame {interval}: label {label} is not a period start; use df.cumulate('{interval}')"
+                )));
+            }
         }
         let data = frame.derive_data(0, frame.height(), Derivation::NewSeries).map_err(pyerr)?;
         cumulators.check(&data).map_err(pyerr)?; // dtype x aggregator, before the state exists
@@ -187,6 +197,7 @@ impl TfState {
     /// turns into data enters the bars as missing.
     pub(crate) fn projected(&self, inner: &DataFrame) -> PyResult<TfState> {
         let mut t = self.clone();
+        t.cumulators.retain_columns(inner);
         let row = forming_row(inner)?;
         t.follow(row.as_ref(), row.as_ref())?; // every kept value is unchanged
         Ok(t)

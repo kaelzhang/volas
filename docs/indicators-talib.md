@@ -19,7 +19,7 @@ a fusing build changes).
 `3=DEMA`, `4=TEMA`, `5=TRIMA`, `6=KAMA`, `7=MAMA`, and `8=T3`. Multi-output
 indicators also accept short aliases where documented by the parser, for example
 `macd.s` for `macd.signal`, `boll.u` for `boll.upper`, `aroon.d` for
-`aroon.down`, and `style.<pattern>` as an alias for `cdl.<pattern>`.
+`aroon.down`, and `cdl.<pattern>` as an alias for `style.<pattern>`. Cached candle columns use `style.<pattern>`.
 
 <!-- doc-example: setup
 df['periods'] = np.full(len(df), 10.0)

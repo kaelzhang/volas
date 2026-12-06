@@ -117,10 +117,16 @@ impl AggSpec {
     /// column keeps the aggregator it had under its old name.
     pub fn renamed(&self, mapping: &HashMap<String, String>) -> AggSpec {
         let mut spec = self.clone();
+        spec.by_name.retain(|name, _| !mapping.contains_key(name));
         for (old, new) in mapping {
             spec.set(new.clone(), self.agg_for(old));
         }
         spec
+    }
+
+    /// Keep per-column assignments for data columns that survive a projection.
+    pub fn retain_columns(&mut self, frame: &DataFrame) {
+        self.by_name.retain(|name, _| frame.has_column(name) && !frame.is_computed(name));
     }
 
     /// The aggregator for a column (the default if unset).

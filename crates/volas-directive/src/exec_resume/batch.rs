@@ -180,6 +180,7 @@ pub(super) fn compute(
             let kind = if cmd.name == "ma" { p(1) } else if cmd.name == "wma" { 2 } else { 5 };
             KernelPass::try_run_in(marks, planned_words, ops.frame().storage(), |s| {
                 if cmd.name == "sum" { ind::sum_pass(&x, p(0), origin, s) }
+                else if kind == 2 && p(0) == 1 { kernels::sma_pass(&x, p(0), origin, s) }
                 else if kind == 2 { ind::wma_pass(&x, p(0), origin, s) }
                 else { ind::trima_pass(&x, p(0), origin, s) }
             })

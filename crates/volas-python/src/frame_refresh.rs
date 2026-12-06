@@ -123,6 +123,17 @@ impl PyDataFrame {
         mut has_state: bool,
     ) -> PyResult<()> {
         let origin = self.inner.origin();
+        if self.window.is_some()
+            && matches!(reach.history, volas_core::History::Window | volas_core::History::Accumulator)
+        {
+            let retained = self.retained_start();
+            if since < origin + retained && vr < retained.saturating_add(reach.lead()) {
+                // The stale cursor still refers to rows before the retained margin.
+                // Restart finite windows at that margin. Discarded rows cannot
+                // poison any value the frame is still able to show or continue.
+                return self.refresh_retained_window(name, node, vr, retained, height);
+            }
+        }
         // The snapshot already checked this cursor while borrowing its metadata.
         // Only a replay or step needs to borrow the state words again.
         let can_resume = warm && vr >= node.resume_inputs();
@@ -215,6 +226,21 @@ impl PyDataFrame {
             }
         }
         self.recompute_stale(name, node, Stale { reach, vr, since, warm }, height)
+    }
+
+    fn refresh_retained_window(&mut self, name: &str, node: &Ast, vr: usize, start: usize, height: usize) -> PyResult<()> {
+        let retained = self.inner.slice_data(start, height).map_err(pyerr)?;
+        let (mut values, state, before, _) =
+            volas_directive::exec::execute_for_live_cache(&retained, node).map_err(value_err)?;
+        if vr < start {
+            let prefix = Column::na_of(values.dtype(), start - vr).map_err(pyerr)?;
+            values = Column::concat(&[&prefix, &values]).map_err(pyerr)?;
+        } else {
+            values = values.slice(vr - start, values.len()).map_err(pyerr)?;
+        }
+        self.inner.update_computed_tail(name, vr, &values).map_err(pyerr)?;
+        self.inner.set_computed_buffers(name, state, before);
+        Ok(())
     }
 
     // A lazy selection recovers its state once. Its replay buffers must not

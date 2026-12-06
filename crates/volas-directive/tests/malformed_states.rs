@@ -294,3 +294,79 @@ fn an_invalid_variable_period_cursor_cannot_restart_from_the_origin() {
         assert!(execute_resume(&frame, &node, &state, CUT, ROWS, frame.origin()).unwrap().is_none(), "{text}");
     }
 }
+
+#[test]
+fn an_idle_finite_window_accepts_missing_tail_rows() {
+    let mut frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
+    let mut close = frame.column("close").unwrap().to_f64_vec().unwrap();
+    close[19] = f64::NAN;
+    frame.set_column("close", volas_core::Column::f64(close)).unwrap();
+    let node = parse("ma:5").unwrap();
+    let state = initial_state(&frame, &node, 20).unwrap().unwrap();
+    let empty = frame.slice_data(20, 20).unwrap();
+    assert!(volas_directive::exec::admits_state(&node, &state));
+    assert!(execute_resume(&empty, &node, &state, 0, 0, 0).unwrap().is_some());
+}
+
+#[test]
+fn an_idle_step_admits_only_its_own_kernel() {
+    let frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
+    let node = parse("wma:5").unwrap();
+    let state = initial_state(&frame, &node, CUT).unwrap().unwrap();
+    assert!(execute_resume(&frame, &node, &state, CUT, CUT, 0).unwrap().is_some());
+    let unrelated = reshaped(&state, 1, 999.0).unwrap();
+    assert!(!volas_directive::exec::admits_state(&node, &unrelated));
+    assert!(execute_resume(&frame, &node, &unrelated, CUT, CUT, 0).unwrap().is_none());
+}
+
+#[test]
+fn a_stateless_kernel_never_carries_kernel_words() {
+    let frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
+    for text in ["avgprice", "medprice", "typprice", "wclprice", "tr", "bop",
+                 "mom:3", "roc:3", "rocp:3", "rocr:3", "rocr100:3"] {
+        let node = parse(text).unwrap();
+        let state = initial_state(&frame, &node, CUT).unwrap().unwrap();
+        assert!(volas_directive::exec::admits_state(&node, &state), "{text}");
+        let unrelated = reshaped(&state, 1, 0.0).unwrap();
+        assert!(!volas_directive::exec::admits_state(&node, &unrelated), "{text}");
+        assert!(execute_resume(&frame, &node, &unrelated, CUT, CUT + 1, 0).unwrap().is_none(), "{text}");
+    }
+}
+
+#[test]
+fn an_early_mavp_chain_cursor_cannot_restart_a_later_suffix() {
+    let frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
+    let node = parse("llv:20@(mavp:2,10,1@close,periods)").unwrap();
+    let early = initial_state(&frame, &node, 5).unwrap().unwrap();
+    assert!(execute_resume(&frame, &node, &early, 5, 6, 0).unwrap().is_some());
+    assert!(execute_resume(&frame, &node, &early, CUT, ROWS, 0).unwrap().is_none());
+}
+
+#[test]
+fn raw_checkpoint_replay_requires_the_full_prefix_even_with_an_empty_tail() {
+    let frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
+    let node = parse("ema:5").unwrap();
+    let raw = frame.column("close").unwrap().clone();
+    let valid = volas_core::Checkpoint::with_raw(19, 20, vec![("close".into(), raw.slice(0, 20).unwrap())]);
+    assert!(replay(&frame, &node, &valid, 21, 0).unwrap().is_some());
+    let short = volas_core::Checkpoint::with_raw(19, 4, vec![("close".into(), raw.slice(16, 20).unwrap())]);
+    for end in [20, 21] {
+        assert!(replay(&frame, &node, &short, end, 0).unwrap().is_none(), "{end}");
+    }
+}
+
+#[test]
+fn a_rebuilt_mavp_chain_keeps_seeds_for_later_periods() {
+    let mut frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
+    let mut periods = vec![2.0; ROWS];
+    periods[90..100].fill(4.0);
+    periods[100..].fill(8.0);
+    frame.set_column("periods", volas_core::Column::f64(periods)).unwrap();
+    let node = parse("mavp:2,10,1@close,periods+ema:3").unwrap();
+    let early = initial_state(&frame, &node, 90).unwrap().unwrap();
+    let (_, boundary) = execute_resume(&frame, &node, &early, 90, 100, 0).unwrap().unwrap();
+    let retained = frame.slice_data(90, ROWS).unwrap();
+    let (tail, _) = execute_resume(&retained, &node, &boundary, 10, retained.height(), 0).unwrap().unwrap();
+    let full = volas_directive::exec::execute(&frame, &node).unwrap();
+    assert_eq!(tail.to_f64_vec().unwrap(), full.to_f64_vec().unwrap()[100..]);
+}

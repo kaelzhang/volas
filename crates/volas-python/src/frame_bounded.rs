@@ -352,11 +352,31 @@ impl PyDataFrame {
         }
     }
 
-    /// Whether each declaration still has recoverable history and first emitted at or
-    /// before the first visible row. O(declared columns).
+    /// The physical start of the currently retained window and margin.
+    pub(crate) fn retained_start(&self) -> usize {
+        self.window.as_ref().map_or(0, |w| self.inner.height().saturating_sub(w.window_and_margin()))
+    }
+
+    /// A cold declaration may have crossed its warm-up in the unrefreshed tail.
+    /// Probe it on shared input buffers so asking about readiness leaves the frame's
+    /// value freshness and continuation states alone.
     pub(crate) fn warmed(&self, w: &WindowState) -> bool {
         let first_visible = self.inner.origin() + self.logical_range().0;
-        w.declared.iter().all(|name| self.inner.computed_warmed_at(name, first_visible))
+        let mut probe = None;
+        w.declared.iter().all(|name| {
+            if self.inner.computed_warmed_at(name, first_visible) {
+                return true;
+            }
+            let since = self.inner.computed_since(name).expect("a declared column");
+            let directive = self.inner.computed_directive(name).expect("a declared column");
+            let lookback = volas_directive::lookback::lookback(bound_directive(directive));
+            if self.inner.computed_first_present(name).is_some() || first_visible < since.saturating_add(lookback) {
+                return false;
+            }
+            let probe = probe.get_or_insert_with(|| self.copy());
+            probe.refresh_computed(Some(name)).is_ok()
+                && probe.inner.computed_warmed_at(name, first_visible)
+        })
     }
 
     /// After rows were added: once the physical rows reach the drop bound, drop the head

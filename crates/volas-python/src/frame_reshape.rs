@@ -208,11 +208,10 @@ impl PyDataFrame {
         let pf = slf.try_borrow()?;
         let out: Result<PyDataFrame, crate::array_like::DeferredError<'py>> = (|| {
             let pf = pf;
-            let view = pf.read()?;
-            let df = view.as_ref();
             // Each label is converted as it is read — a name, or the row it labels — so no
             // Python object is kept per label.
             if axis == 1 {
+                let df = &pf.inner;
                 // a column may be named by exact label or any equivalent directive spelling
                 let labels = crate::sequence::argument_strings(labels, "labels", "labels")?;
                 let mut drop_names = Vec::with_capacity(labels.len());
@@ -223,11 +222,25 @@ impl PyDataFrame {
                         Err(_) => return Err(PyKeyError::new_err(format!("[{n:?}] not found in axis")).into()),
                     }
                 }
-                let inner = view.derive_data(Derivation::Continue)?.drop_columns(&drop_names, |directive, retained| {
+                if !drop_names.iter().any(|name| df.is_computed(name)) {
+                    pf.require_fresh()?;
+                }
+                let mut next = pf.copy();
+                // Refresh retained caches before removing their inputs. The result owns
+                // those refreshes, and the dropped caches never have to run.
+                for stale in next.inner.shared_stale_computed_columns(None) {
+                    if !drop_names.iter().any(|name| name == stale.name.as_ref()) {
+                        next.refresh_computed(Some(&stale.name))?;
+                    }
+                }
+                next.inner = next.inner.drop_columns(&drop_names, |directive, retained| {
                     volas_directive::inputs_present(crate::bound_directive(directive), retained)
                 }).map_err(pyerr)?;
+                let inner = next.read()?.derive_data(Derivation::Continue)?;
                 return Ok(pf.derive_frame(inner, Derivation::Continue, TfDerivation::Project)?);
             }
+            let view = pf.read()?;
+            let df = view.as_ref();
             let index = df.index();
             // every label must exist in the index, else KeyError — unless errors='ignore'.
             let mut pending: Option<crate::array_like::DeferredError<'py>> = None;

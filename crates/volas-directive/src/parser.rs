@@ -466,7 +466,7 @@ impl<'a> Parser<'a> {
         if self.peek() == Some(b':') {
             self.bump();
             has_args = true;
-            args = self.read_args();
+            args = self.read_args()?;
             // `cmd:` — a colon with nothing after it names no arguments, not one empty one.
             if args == [None] {
                 args.clear();
@@ -509,14 +509,25 @@ impl<'a> Parser<'a> {
     fn is_sign_in_number(&self, start: usize) -> bool {
         let i = self.i;
         let opens_number = || matches!(self.peek2(), Some(c) if c.is_ascii_digit() || c == b'.');
+        let numeric_mantissa = |mantissa: &[u8]| {
+            let digits = match mantissa {
+                [b'+' | b'-', digits @ ..] => digits,
+                digits => digits,
+            };
+            let mut parts = digits.splitn(2, |&c| c == b'.');
+            let whole = parts.next().unwrap_or_default();
+            let fraction = parts.next().unwrap_or_default();
+            (!whole.is_empty() || !fraction.is_empty())
+                && whole.iter().chain(fraction).all(u8::is_ascii_digit)
+        };
         matches!(self.s[i], b'+' | b'-')
             && ((i == start && opens_number())
                 || (i >= start + 2
                     && matches!(self.s[i - 1], b'e' | b'E')
-                    && self.s[i - 2].is_ascii_digit()))
+                    && numeric_mantissa(&self.s[start..i - 1])))
     }
 
-    fn read_args(&mut self) -> Vec<Option<String>> {
+    fn read_args(&mut self) -> Result<Vec<Option<String>>> {
         let mut args = Vec::new();
         loop {
             self.skip_ws();
@@ -535,6 +546,9 @@ impl<'a> Parser<'a> {
                 self.bump();
             }
             let text = String::from_utf8_lossy(&self.s[start..self.i]).into_owned();
+            if !args.is_empty() && text.is_empty() && self.peek().is_some_and(is_operator_char) {
+                return Err(self.err("missing argument after `,`; parenthesize a series expression after `@`"));
+            }
             args.push(if text.is_empty() { None } else { Some(text) });
             self.skip_ws();
             if self.peek() == Some(b',') {
@@ -543,7 +557,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        args
+        Ok(args)
     }
 
     /// The `@` series operands and the height of the tallest one.
@@ -561,8 +575,10 @@ impl<'a> Parser<'a> {
             } else if matches!(self.peek(), Some(c) if is_ident_start(c)) {
                 let name = self.read_ident();
                 self.node(Node::Name(name), 1)?
-            } else {
+            } else if self.peek().is_none_or(|c| matches!(c, b',' | b')')) {
                 self.node(Node::Name(String::new()), 1)?
+            } else {
+                return Err(self.err("missing series operand after `@` or `,`; write `@(-close)`"));
             };
             height = height.max(h);
             series.push(node);
@@ -828,5 +844,43 @@ mod tests {
                 assert_eq!(m.slots[&e.key], i);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod ledger_b6_tests {
+    use super::*;
+
+    #[test]
+    fn empty_slots_before_operators_need_explicit_operands() {
+        for op in ["-", "+", "*", "/", ">", "//", "|", "^", "\\", "<", "=", "!=", "&"] {
+            for head in ["ema:3@", "mavp:2,5@close,", "ma:3,"] {
+                let directive = format!("{head}{op}close");
+                assert!(
+                    matches!(parse_cst(&directive), Err(VolasError::Parse(_))),
+                    "{directive}"
+                );
+            }
+        }
+        assert!(parse_cst("ema:3@(-close)").is_ok());
+        assert!(parse_cst("mavp:2,5@,periods").is_ok());
+        assert!(parse_cst("obv:+ma:3").is_ok());
+    }
+
+    #[test]
+    fn signed_exponents_preserve_the_whole_numeric_argument() {
+        let scaled = format!("1{}.e-400", "0".repeat(400));
+        for value in ["1.e-5", "1.E+5", ".5e-3", "1e-5", "+1.e-5", scaled.as_str()] {
+            let directive = format!("sar:0.02,{value}");
+            assert!(
+                matches!(parse_cst(&directive).unwrap(), Node::Command(command)
+                    if command.args[1].as_deref() == Some(value)),
+                "{directive}"
+            );
+            assert!(parse(&directive).is_ok(), "{directive}");
+        }
+        for invalid in ["1.e", "1..e-5", "1e1e-5"] {
+            assert!(parse(&format!("sar:0.02,{invalid}")).is_err(), "{invalid}");
+        }
     }
 }
