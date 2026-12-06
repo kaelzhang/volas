@@ -84,7 +84,7 @@ pub fn capture(df: &DataFrame, node: &Ast, end: usize) -> Result<Option<Checkpoi
 pub fn checkpoint(df: &DataFrame, node: &Ast, state: Option<Vec<f64>>, end: usize, whole: bool) -> Result<Option<Checkpoint>> {
     if !supported(node) || end > df.height() || (df.origin() == 0 && end == 0) { return Ok(None); }
     if let Some(state) = state {
-        return Ok(Some(Checkpoint::with_state(df.origin() + end - 1, state)));
+        return Ok(Some(Checkpoint::with_state(df.origin() + end - 1, state.try_into()?)));
     }
     if !whole || end == 0 { return Ok(None); }
     let mut names = Vec::new();
@@ -144,7 +144,7 @@ fn replay_live_in(df: Frame<'_>, node: &Ast, cp: &Checkpoint, end: usize, since:
         };
         let state = match replayed.point.state {
             Some(words) => {
-                let frame = df.with_storage(replayed.copy_workspace);
+                let frame = df.with_storage(replayed.copy_workspace.as_ref());
                 Some(continued!(super::prefix::live(frame, node, &words)?))
             }
             None => None,
@@ -228,7 +228,7 @@ fn join_raw(df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize, marks: RawM
     for (n, c) in &cp.raw {
         let Ok(frame_col) = df.column(n) else { return Ok(None); };
         let tail = frame_col.slice(first, end)?;
-        let Some(col) = propagate_memory(c.clone().join_lossless_in(&tail, admitted.storage, resident))? else { return Ok(None); };
+        let Some(col) = propagate_memory(c.clone().join_lossless_in(&tail, admitted.storage.clone(), resident))? else { return Ok(None); };
         let mut name = admitted.storage.alloc_vec(n.len(), resident + col.storage_bytes())?;
         name.extend_from_slice(n.as_bytes());
         resident += col.storage_bytes() + name.capacity() as u128;
@@ -257,7 +257,7 @@ pub fn replay_raw(
         join_raw(df, node, cp, df.height(), RawMarks::Pending(pending), 0)?
     else { return Ok(None); };
     let deferred = super::prefix::requires_prefix_checkpoint(node);
-    let frame = Frame::from(&joined).with_storage(Some(admitted.storage));
+    let frame = Frame::from(&joined).with_storage(Some(&admitted.storage));
     let Some((values, last, before, snapshots)) =
         propagate_memory(super::states::execute_planned(frame, node, &admitted.marks, admitted.capture, false))?
     else { return Ok(None); };
@@ -303,7 +303,7 @@ pub(crate) fn replay_raw_anchors(
     let marks = if deferred { RawMarks::Seal } else { RawMarks::Periodic { at, last_row } };
     let Some(RawInputs { frame: joined, admitted, .. }) = join_raw(df, node, cp, end, marks, 0)?
     else { return Ok(None); };
-    let frame = Frame::from(&joined).with_storage(Some(admitted.storage));
+    let frame = Frame::from(&joined).with_storage(Some(&admitted.storage));
     if deferred {
         let state = super::prefix::seal(frame, node, joined.height())?;
         return Ok(checkpoint(&joined, node, state, joined.height(), true)?.map(|pt| (pt, Vec::new())));
@@ -335,7 +335,7 @@ pub(crate) fn replay_raw_states(
     let Some(RawInputs { frame: joined, admitted, .. }) =
         join_raw(df, node, cp, last + 1 - df.origin(), RawMarks::None, 0)?
     else { return Ok(None); };
-    let frame = Frame::from(&joined).with_storage(Some(admitted.storage));
+    let frame = Frame::from(&joined).with_storage(Some(&admitted.storage));
     let Some((_, after, before, _)) = propagate_memory(super::states::execute_marked(frame, node, &[]))?
     else { return Ok(None); };
     Ok(after.map(|after| (after, before.filter(|_| keep_before))))
@@ -356,7 +356,7 @@ pub(crate) fn replay_anchored_prefix(
     let admitted = DirectiveExecPlan::prepare(Some((&prefix).into()), node, prefix.height(),
         ExecMode::WithStates, capture, 0,
     ).admit(&mut MemoryBudget::host_default(), Some(marks))?;
-    let frame = Frame::from(&prefix).with_storage(Some(admitted.storage));
+    let frame = Frame::from(&prefix).with_storage(Some(&admitted.storage));
     let (_, after, _, states) = super::states::execute_planned(frame, node, &admitted.marks, admitted.capture, true)?;
     let mut anchors = publish_checkpoints(frame, node, states)?;
     let Some(point) = checkpoint(&prefix, node, after, prefix.height(), true)? else { return Ok(None); };
@@ -395,10 +395,10 @@ fn replay_for(
         let empty = df.slice_data(first, first)?;
         let frame = df.sliced(&empty);
         let workspace = for_copy(frame, 0, cp.state.as_deref().unwrap_or_default())?;
-        let frame = frame.with_storage(workspace).with_resident(live_bytes);
+        let frame = frame.with_storage(workspace.as_ref()).with_resident(live_bytes);
         let values = continued!(propagate_memory(crate::exec::evaluate_node(frame, node.node()))?);
         let copy_workspace = frame.with_resident(values.storage_bytes()).storage();
-        return Ok(Some(Replayed { values, point: cp.clone(), copy_workspace }));
+        return Ok(Some(Replayed { values, point: cp.try_clone()?, copy_workspace }));
     }
     if let Some(state) = &cp.state {
         // A lead kept by another directive may predate this history. Those rows
@@ -418,17 +418,17 @@ fn replay_for(
             rows.len() + rows.start.min(span)
         };
         let workspace = for_copy(input, working_rows, state)?;
-        let input = input.with_storage(workspace).with_resident(live_bytes);
+        let input = input.with_storage(workspace.as_ref()).with_resident(live_bytes);
         let Some((values, state)) = super::resume::resume_for(input, node, state, rows, since, prefix)? else {
             return Ok(None);
         };
         let copy_workspace = input.with_resident(values.storage_bytes()).storage();
-        let point = Checkpoint::with_state(df.origin() + end - 1, state);
+        let point = Checkpoint::with_state(df.origin() + end - 1, state.try_into()?);
         return Ok(Some(Replayed { values, point, copy_workspace }));
     }
     let Some(RawInputs { frame: joined, held, admitted, .. }) = join_raw(df.data(), node, cp, end, RawMarks::None, live_bytes)?
     else { return Ok(None); };
-    let frame = Frame::from(&joined).with_storage(Some(admitted.storage)).with_resident(live_bytes);
+    let frame = Frame::from(&joined).with_storage(Some(&admitted.storage)).with_resident(live_bytes);
     let Some((values, mut state, _, _)) = propagate_memory(super::states::execute_marked(frame, node, &[]))?
     else { return Ok(None); };
     if prefix == super::prefix::Use::Preserve && super::prefix::requires_prefix_checkpoint(node) {
@@ -448,9 +448,9 @@ mod tests {
         let df = DataFrame::new(vec!["close".into()], vec![Column::f64((1..=12).map(f64::from).collect())], None).unwrap();
         let node = crate::parse("ema:3").unwrap();
         let state = super::super::initial_state(&df, &node, 8).unwrap().unwrap();
-        let checkpoint = Checkpoint::with_state(7, state.clone());
+        let checkpoint = Checkpoint::with_state(7, state.clone().try_into().unwrap());
         let cap = super::super::plan::test_workspace(size_of_val(state.as_slice()) * 2 - 1);
-        let frame = Frame::from(&df).with_storage(Some(cap));
+        let frame = Frame::from(&df).with_storage(Some(&cap));
         let replayed = replay_for(frame, &node, &checkpoint, 8, 0, super::super::prefix::Use::Values, 0).unwrap().unwrap();
         assert!(replayed.values.is_empty());
         assert_eq!(replayed.point.state.as_deref(), Some(state.as_slice()));
@@ -464,10 +464,10 @@ mod tests {
         let df = DataFrame::new(vec!["close".into()], vec![Column::f64((1..=32).map(f64::from).collect())], None).unwrap();
         let node = crate::parse("ema:3@(ma:2)").unwrap();
         let state = super::super::initial_state(&df, &node, df.height()).unwrap().unwrap();
-        let checkpoint = Checkpoint::with_state(df.height() - 1, state.clone());
+        let checkpoint = Checkpoint::with_state(df.height() - 1, state.clone().try_into().unwrap());
         let words = checkpoint.state.as_deref().unwrap();
         let cap = super::super::plan::test_workspace(size_of_val(words) + size_of::<f64>());
-        let frame = Frame::from(&df).with_storage(Some(cap));
+        let frame = Frame::from(&df).with_storage(Some(&cap));
         assert!(matches!(super::super::chain::live(frame, &node, words), Err(VolasError::Memory(_))));
         assert_eq!(words, state.as_slice());
         assert_eq!(df.column("close").unwrap().as_f64().unwrap()[31], 32.0);
@@ -555,7 +555,7 @@ mod tests {
             raw: vec![("close".into(), col())],
             ..sealed.clone()
         }));
-        assert!(!admits_checkpoint(&ema, &Checkpoint::with_state(3, vec![99.0])));
+        assert!(!admits_checkpoint(&ema, &Checkpoint::with_state(3, vec![99.0].try_into().unwrap())));
         assert!(admits_checkpoint(&ema, &Checkpoint::with_raw(2, 3, vec![("close".into(), col())])));
         assert!(!admits_checkpoint(&ema, &Checkpoint::with_raw(2, 0, Vec::new())));
         assert!(!admits_checkpoint(&ema, &Checkpoint::with_raw(2, 3, vec![("close".into(), col()), ("extra".into(), col())])));
@@ -591,7 +591,7 @@ mod tests {
 
         // Reject unsupported directives and state checkpoints
         assert!(replay_raw(&tail_short, &crate::parse("close + 1").unwrap(), &raw_cp, None).unwrap().is_none());
-        let seeded_cp = Checkpoint::with_state(549, vec![1.0]);
+        let seeded_cp = Checkpoint::with_state(549, vec![1.0].try_into().unwrap());
         assert!(replay_raw(&tail_short, &node, &seeded_cp, None).unwrap().is_none());
 
         // Pending before height-1 (both fallback and same-pass snapshot), at height-2, and at height-1
@@ -714,7 +714,7 @@ mod tests {
                 assert_eq!((cp.at, cp.raw_rows, cp.raw.len()), (origin + 519, 520, 0));
                 assert!(admits_checkpoint(&node, &cp));
                 assert!(!admits_checkpoint(&node, &Checkpoint::with_raw(origin + 519, 0, vec![])));
-                assert!(!admits_checkpoint(&node, &Checkpoint { at: origin + 519, state: Some(vec![1.0].into()), raw_rows: 1, raw: vec![] }));
+                assert!(!admits_checkpoint(&node, &Checkpoint { at: origin + 519, state: Some(vec![1.0].try_into().unwrap()), raw_rows: 1, raw: vec![] }));
 
                 let tail = full.slice_data(520, 560).unwrap();
                 let (vals, next) = replay(&tail, &node, &cp, tail.height(), origin).unwrap().unwrap();
@@ -795,7 +795,7 @@ mod tests {
         let small = DataFrame::from_columns(vec![], vec![], 10).unwrap();
         let state = super::super::initial_state(&small, &ema, 1).unwrap().unwrap();
         assert!(matches!(super::super::execute_resume(&huge, &ema, &state, 1, over_work, 0), Err(VolasError::Memory(_))));
-        let state_cp = Checkpoint::with_state(0, state);
+        let state_cp = Checkpoint::with_state(0, state.try_into().unwrap());
         assert!(matches!(replay(&huge, &ema, &state_cp, over_work, 0), Err(VolasError::Memory(_))));
 
         // Semantic failures in join_raw / replay still decline cleanly as Ok(None).

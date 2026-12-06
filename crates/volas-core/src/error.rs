@@ -89,6 +89,12 @@ impl fmt::Display for VolasError {
 
 impl std::error::Error for VolasError {}
 
+impl From<std::convert::Infallible> for VolasError {
+    fn from(error: std::convert::Infallible) -> Self {
+        match error {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

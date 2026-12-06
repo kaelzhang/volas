@@ -101,15 +101,15 @@ pub fn efi_final_state(close: &[f64], volume: &[f64], n: usize) -> Option<Vec<f6
 #[doc(hidden)]
 pub fn try_efi_final_state(close: &[f64], volume: &[f64], n: usize, workspace: Option<AdmittedWorkspace>) -> Result<Option<Vec<f64>>> {
     if close.len() != volume.len() || close.len() <= n || n == 0 { return Ok(None); }
-    let mut forces = reserve(close.len(), workspace, 0)?;
+    let mut forces = reserve(close.len(), workspace.as_ref(), 0)?;
     let Some(ema) = efi_run(close, volume, n, &mut forces, |_, _| {}) else { return Ok(None); };
     drop(forces);
-    let mut state = reserve(STATE, workspace, 0)?;
+    let mut state = reserve(STATE, workspace.as_ref(), 0)?;
     efi_state(ema, close[close.len() - 1], &mut state);
     Ok(Some(state))
 }
 
-fn reserve(count: usize, workspace: Option<AdmittedWorkspace>, live: u128) -> Result<Vec<f64>> {
+fn reserve(count: usize, workspace: Option<&AdmittedWorkspace>, live: u128) -> Result<Vec<f64>> {
     match workspace {
         Some(workspace) => workspace.alloc_vec(count, live),
         None => volas_core::reserve_rows(count, "EFI buffer"),
@@ -149,7 +149,7 @@ pub fn try_efi_resume(
     let Some((mut ema, mut prev)) = efi_decode::<false>(state) else { return Ok(None); };
     let codec = SmoothingCodec::ema(n);
     let live = size_of_val(state) as u128;
-    let mut next = reserve(STATE, workspace, live + out.capacity() as u128 * 8)?;
+    let mut next = reserve(STATE, workspace.as_ref(), live + out.capacity() as u128 * 8)?;
     let additional = close.len() - from;
     if let Some(workspace) = workspace {
         workspace.reserve(out, additional, live + next.capacity() as u128 * 8)?;

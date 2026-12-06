@@ -117,22 +117,32 @@ impl DataFrame {
             }
             _ => (0, Vec::new()),
         };
+        let states = self.computed.values().flat_map(|meta| meta.state.iter().chain(&meta.state_before_last));
+        let checkpoint_bytes = self.computed.values().filter_map(|meta| meta.checkpoint.as_ref())
+            .map(|point| point.raw_copy_bytes()).sum::<u128>();
+        let snapshot_bytes = states.clone().map(StateBuffer::snapshot_bytes).sum::<u128>() + checkpoint_bytes;
+        let resident = self.computed.values().map(ComputedMeta::state_bytes).sum::<u128>();
+        let mut workspace = crate::materialization::StateWorkspace::admit(
+            "continuation snapshots", resident, snapshot_bytes, &mut crate::MemoryBudget::host_default(),
+        )?;
         // in column order, so the same frame always gives the same continuation
         let computed = self
             .names
             .iter()
             .filter_map(|name| Some((name, self.computed.get(name.as_str())?)))
-            .map(|(name, meta)| ComputedContinuation {
-                name: name.clone(),
-                valid_rows: meta.valid_rows,
-                since: meta.since,
-                first_present: meta.first_present,
-                state: meta.state.as_ref().map(|state| (meta.state_at, state.to_vec())),
-                state_before_last: meta.state_before_last.as_ref().map(|state| state.to_vec()),
-                checkpoint: meta.checkpoint.clone().map(CheckpointRef::into_owned),
-                lost: meta.lost.clone(),
+            .map(|(name, meta)| -> Result<_> {
+                Ok(ComputedContinuation {
+                    name: name.clone(),
+                    valid_rows: meta.valid_rows,
+                    since: meta.since,
+                    first_present: meta.first_present,
+                    state: meta.state.as_ref().map(|state| state.snapshot_vec(&mut workspace).map(|words| (meta.state_at, words.into_owned()))).transpose()?,
+                    state_before_last: meta.state_before_last.as_ref().map(|state| state.snapshot_vec(&mut workspace).map(super::StateSnapshot::into_owned)).transpose()?,
+                    checkpoint: meta.checkpoint.as_ref().map(|point| point.copy_in(&mut workspace)).transpose()?,
+                    lost: meta.lost.clone(),
+                })
             })
-            .collect();
+            .collect::<Result<_>>()?;
         Ok(Continuation { origin: self.origin, stale_by_write: self.stale_by == STALE_BY_WRITE, lead_rows, lead, computed })
     }
 
@@ -291,9 +301,10 @@ impl DataFrame {
         for (column, (directive, reach)) in computed.into_iter().zip(bound) {
             let ComputedContinuation { name, valid_rows, since, first_present, state, state_before_last, checkpoint, lost } = column;
             let (state_at, state) = match state {
-                Some((at, words)) => (at, Some(StateBuffer::from(words))),
+                Some((at, words)) => (at, Some(words)),
                 None => (0, None),
             };
+            let [state, state_before_last] = StateBuffer::word_pair([state, state_before_last], 0)?;
             restored.insert(
                 Arc::from(name.as_str()),
                 ComputedMeta {
@@ -301,11 +312,11 @@ impl DataFrame {
                     reach,
                     valid_rows,
                     state,
-                    state_before_last: state_before_last.map(StateBuffer::from),
+                    state_before_last,
                     since,
                     state_at,
                     scratch: None,
-                    checkpoint: checkpoint.map(CheckpointRef::from),
+                    checkpoint: checkpoint.map(CheckpointRef::try_from).transpose()?,
                     pending: None,
                     anchors: Anchors::default(),
                     lost,
@@ -349,7 +360,7 @@ mod tests {
         )
         .unwrap();
         df.set_computed("m", directive(), reach(2)).unwrap();
-        df.set_computed_states("m", Some(vec![1.0, 2.0]), Some(vec![0.5]));
+        df.set_computed_states("m", Some(vec![1.0, 2.0]), Some(vec![0.5])).unwrap();
         df.rows(4, 8, &NoReplay).unwrap()
     }
 
@@ -444,9 +455,9 @@ mod tests {
     fn a_pending_raw_operand_cannot_become_computed_before_its_checkpoint_is_published() {
         let mut df = continued();
         let point = Checkpoint::with_raw(3, 2, vec![("x".into(), Column::f64(vec![2.0, 3.0]))]);
-        df.set_computed_pending("m", Some(point.clone()));
+        df.set_computed_pending("m", Some(point.clone())).unwrap();
         let rejected = df.set_computed("x", directive(), reach(2));
-        assert_eq!(df.take_computed_pending("m", 3), Some(point));
+        assert_eq!(df.take_computed_pending("m", 3).unwrap(), Some(point));
         assert!(matches!(rejected, Err(VolasError::Value(_))));
         round_trip_role_change(&df);
     }
@@ -462,9 +473,9 @@ mod tests {
         let mut df = anchored_role_frame();
         let point = Checkpoint::with_raw(1, 2, vec![("x".into(), Column::f64(vec![4.0, 5.0]))]);
         let anchors = df.computed_anchors("m").unwrap();
-        anchors.keep(Checkpoint::with_state(0, vec![4.0]));
+        anchors.keep(Checkpoint::with_state(0, vec![4.0].try_into().unwrap())).unwrap();
         let first_bank = anchors.nearest(0).unwrap();
-        anchors.keep(point.clone());
+        anchors.keep(point.clone()).unwrap();
         assert_eq!(first_bank.at, 0);
         let rejected = df.set_computed("x", directive(), reach(2));
         let slice = df.rows(2, 4, &NoReplay).unwrap();
@@ -477,11 +488,11 @@ mod tests {
     fn marking_a_computed_role_keeps_existing_anchors_and_detaches_later_publications() {
         let mut df = anchored_role_frame();
         let publisher = df.computed_anchors("m").unwrap();
-        let state = Checkpoint::with_state(0, vec![4.0]);
-        publisher.keep(state.clone());
+        let state = Checkpoint::with_state(0, vec![4.0].try_into().unwrap());
+        publisher.keep(state.clone()).unwrap();
         df.set_computed("x", directive(), reach(2)).unwrap();
         // A different owner of the old history can still publish a raw checkpoint.
-        publisher.keep(Checkpoint::with_raw(1, 2, vec![("x".into(), Column::f64(vec![4.0, 5.0]))]));
+        publisher.keep(Checkpoint::with_raw(1, 2, vec![("x".into(), Column::f64(vec![4.0, 5.0]))])).unwrap();
         let slice = df.rows(2, 4, &NoReplay).unwrap();
         round_trip_role_change(&slice);
         assert_eq!(slice.computed_checkpoint("m"), Some(&state));
@@ -667,7 +678,7 @@ mod tests {
         let df = continued();
         let bind = |_: &str| Ok((directive(), reach(2)));
         let mut carried = df.continuation().unwrap();
-        carried.computed[0].checkpoint = Some(Checkpoint::with_state(5, vec![3.0]));
+        carried.computed[0].checkpoint = Some(Checkpoint::with_state(5, vec![3.0].try_into().unwrap()));
         // the directive layer refuses words holding a 3, here
         let admits = |_: &Directive, carried: Carried<'_>| !matches!(carried, Carried::State(words) if words.contains(&3.0));
         assert!(rebuilt(&df).with_continuation(carried.clone(), bind, admit).is_ok());
@@ -703,7 +714,7 @@ mod tests {
         let df = continued();
         let bind = |_: &str| Ok((directive(), reach(2)));
         let mut carried = df.continuation().unwrap();
-        carried.computed[0].checkpoint = Some(Checkpoint::with_state(5, vec![1.0]));
+        carried.computed[0].checkpoint = Some(Checkpoint::with_state(5, vec![1.0].try_into().unwrap()));
         carried.computed[0].lost = Some(VolasError::Value("gone".into()));
         let error = rebuilt(&df).with_continuation(carried.clone(), bind, admit).unwrap_err();
         assert!(matches!(&error, VolasError::Value(why) if why.contains("\"lost\" of")), "{error}");
@@ -799,14 +810,14 @@ mod tests {
         let cp = restored.computed_checkpoint("m").unwrap();
         assert_eq!((cp.at, cp.raw_rows, cp.raw.len()), (3, 4, 0));
         assert_eq!(cp.raw_span(), Some((0, 4)));
-        assert!(Checkpoint::with_state(3, vec![1.0]).raw_span().is_none());
+        assert!(Checkpoint::with_state(3, vec![1.0].try_into().unwrap()).raw_span().is_none());
         assert!(Checkpoint::with_raw(3, 0, vec![]).raw_span().is_none());
 
         // Zero extent, oversized extent, state+raw_rows, and column length mismatch are all refused.
         for bad in [
             Checkpoint::with_raw(3, 0, vec![]),
             Checkpoint::with_raw(3, 5, vec![]),
-            Checkpoint { at: 3, state: Some(vec![1.0].into()), raw_rows: 1, raw: vec![] },
+            Checkpoint { at: 3, state: Some(vec![1.0].try_into().unwrap()), raw_rows: 1, raw: vec![] },
             Checkpoint::with_raw(3, 3, vec![("x".into(), Column::f64(vec![1.0; 2]))]),
         ] {
             let error = read(bad).unwrap_err();

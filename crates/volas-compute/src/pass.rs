@@ -47,14 +47,14 @@ impl KernelPoints {
     }
 
     fn alloc<T>(&self, count: usize, live: u128) -> volas_core::Result<Vec<T>> {
-        match self.workspace {
+        match &self.workspace {
             Some(workspace) => workspace.alloc_vec(count, live),
             None => volas_core::reserve_rows(count, "kernel snapshots"),
         }
     }
 
     fn check(&self, count: usize, bytes: u128) -> volas_core::Result<()> {
-        match self.workspace {
+        match &self.workspace {
             Some(workspace) => workspace.check(count, bytes),
             None => volas_core::admit_bytes(count, bytes, "kernel snapshots"),
         }
@@ -98,7 +98,7 @@ impl KernelPoints {
         if total_rows > self.max_rows || total_words > self.max_words {
             return Err(volas_core::VolasError::Memory("kernel snapshots exceed the directive plan".into()));
         }
-        if let Some(workspace) = self.workspace {
+        if let Some(workspace) = &self.workspace {
             workspace.reserve(&mut self.rows, rows, self.words.capacity() as u128 * 8)?;
             workspace.reserve(&mut self.words, words, Self::storage_bytes(self.rows.capacity(), 0))?;
         } else {
@@ -165,7 +165,7 @@ impl KernelPoints {
         planned_words: usize,
         write: impl FnMut(usize, &[f64], &mut Vec<f64>) -> bool,
     ) -> volas_core::Result<()> {
-        self.try_transform_in(self.workspace, planned_words, write)
+        self.try_transform_in(self.workspace.clone(), planned_words, write)
     }
 
     /// Transform while using the workspace remaining after the caller's live buffers.
@@ -180,18 +180,18 @@ impl KernelPoints {
         let total_bytes = self
             .allocated_bytes()
             .saturating_add(Self::storage_bytes(count, planned_words));
-        if let Some(workspace) = workspace {
+        if let Some(workspace) = &workspace {
             workspace.check(planned_words.max(count), total_bytes)?;
         } else {
             volas_core::admit_bytes(planned_words.max(count), total_bytes, "kernel snapshots")?;
         }
-        let scratch = workspace.map(|space| space.with_resident(self.allocated_bytes()));
+        let scratch = workspace.as_ref().map(|space| space.with_resident(self.allocated_bytes()));
         let mut next = Self::try_with_workspace(count, planned_words, scratch)?;
         next.try_reserve_exact(count, planned_words)?;
         for (end, state) in self.iter() {
             next.try_capture_if(end, 0, |words| write(end, state, words))?;
         }
-        next.workspace = self.workspace;
+        next.workspace = self.workspace.take();
         *self = next;
         Ok(())
     }
@@ -362,7 +362,7 @@ impl States {
 
     fn try_with_ordered_marks(marks: Vec<usize>, planned_words: usize, workspace: Option<AdmittedWorkspace>) -> volas_core::Result<Self> {
         let resident = marks.capacity() as u128 * size_of::<usize>() as u128;
-        let points = KernelPoints::try_with_workspace(marks.len(), planned_words, workspace.map(|space| space.with_resident(resident)))?;
+        let points = KernelPoints::try_with_workspace(marks.len(), planned_words, workspace.as_ref().map(|space| space.with_resident(resident)))?;
         Ok(Self { points, marks, workspace, ..Self::default() })
     }
 
@@ -406,8 +406,8 @@ impl States {
             }
         } else if self.marks.get(self.next_mark) == Some(&end) {
             let live = self.allocated_bytes() - self.points.allocated_bytes();
-            let workspace = self.points.workspace;
-            self.points.workspace = workspace.map(|space| space.with_resident(live));
+            let workspace = self.points.workspace.take();
+            self.points.workspace = workspace.as_ref().map(|space| space.with_resident(live));
             let width = if width == 0 { 128.min(self.points.max_words.saturating_sub(self.points.words_len())) } else { width };
             let capture = self.points.try_capture(end, width, state);
             self.points.workspace = workspace;
@@ -450,8 +450,8 @@ impl States {
         let composed_bytes = KernelPoints::storage_bytes(mark_count, mark_words);
         let live = self.allocated_bytes() - self.points.allocated_bytes() + stages_bytes;
         self.points.check(mark_words.max(mark_count), live.saturating_add(composed_bytes))?;
-        let workspace = self.points.workspace;
-        self.points.workspace = workspace.map(|space| space.with_resident(live));
+        let workspace = self.points.workspace.take();
+        self.points.workspace = workspace.as_ref().map(|space| space.with_resident(live));
         let reserved = self.points.try_reserve_exact(mark_count, mark_words);
         self.points.workspace = workspace;
         reserved?;
@@ -486,15 +486,15 @@ impl States {
 
 impl StateSink for States {
     const CAPTURE: bool = true;
-    fn workspace(&self) -> Option<AdmittedWorkspace> { self.workspace }
+    fn workspace(&self) -> Option<AdmittedWorkspace> { self.workspace.clone() }
     fn resident_bytes(&self) -> u128 {
         self.allocated_bytes() + self.marks.capacity() as u128 * size_of::<usize>() as u128
     }
 
     fn with_resident<T>(&mut self, bytes: u128, run: impl FnOnce(&mut Self) -> T) -> T {
-        let (workspace, points_workspace) = (self.workspace, self.points.workspace);
-        self.workspace = workspace.map(|space| space.with_resident(bytes));
-        self.points.workspace = points_workspace.map(|space| space.with_resident(bytes));
+        let (workspace, points_workspace) = (self.workspace.take(), self.points.workspace.take());
+        self.workspace = workspace.as_ref().map(|space| space.with_resident(bytes));
+        self.points.workspace = points_workspace.as_ref().map(|space| space.with_resident(bytes));
         let value = run(self);
         self.workspace = workspace;
         self.points.workspace = points_workspace;
@@ -545,8 +545,8 @@ impl StateSink for States {
     fn child(&self) -> Self {
         if let Some(err) = self.points.error() { return Self::failed(err.clone()); }
         let planned = if self.marks.is_empty() { 0 } else { self.points.max_words };
-        try_copy_marks(&self.marks, 0, self.workspace)
-            .and_then(|marks| Self::try_with_ordered_marks(marks, planned, self.workspace))
+        try_copy_marks(&self.marks, 0, self.workspace.clone())
+            .and_then(|marks| Self::try_with_ordered_marks(marks, planned, self.workspace.clone()))
             .unwrap_or_else(Self::failed)
     }
     fn shifted(&self, start: usize) -> Self {
@@ -554,8 +554,8 @@ impl StateSink for States {
         let first = self.marks.partition_point(|&end| end <= start);
         let slice = &self.marks[first..];
         let planned = if slice.is_empty() { 0 } else { self.points.max_words };
-        try_copy_marks(slice, start, self.workspace)
-            .and_then(|marks| Self::try_with_ordered_marks(marks, planned, self.workspace))
+        try_copy_marks(slice, start, self.workspace.clone())
+            .and_then(|marks| Self::try_with_ordered_marks(marks, planned, self.workspace.clone()))
             .unwrap_or_else(Self::failed)
     }
     fn restore_offset(&mut self, start: usize) { self.points.restore_offset(start); }
@@ -631,8 +631,8 @@ impl KernelPass {
         workspace: Option<AdmittedWorkspace>,
         run: impl FnOnce(&mut States) -> Vec<f64>,
     ) -> volas_core::Result<Option<Self>> {
-        let requested = try_copy_marks(marks, 0, workspace)?;
-        let workspace = workspace.map(|space| space.with_resident(size_of_val(marks) as u128));
+        let requested = try_copy_marks(marks, 0, workspace.clone())?;
+        let workspace = workspace.as_ref().map(|space| space.with_resident(size_of_val(marks) as u128));
         let mut states = States::try_with_workspace(requested, planned_words, workspace)?;
         let values = run(&mut states);
         states.take_error()?;
@@ -653,6 +653,17 @@ mod tests {
         assert!(sink.workspace().is_none());
         sink.allocation_failed(volas_core::VolasError::Memory("unused capture workspace".into()));
         assert_eq!(sink.output(2, -1.0).unwrap(), [-1.0, -1.0]);
+    }
+
+    #[test]
+    fn a_shifted_capture_removes_marks_before_its_prefix() {
+        let sink = States::try_with_marks(vec![2, 5, 7], 3).unwrap();
+        let mut shifted = sink.shifted(3);
+        assert_eq!(shifted.marks(), &[2, 4]);
+        shifted.record_sized(1, 6, 1, |state| state.push(-0.0));
+        shifted.restore_offset(3);
+        assert_eq!(shifted.points.at(5).unwrap()[0].to_bits(), (-0.0f64).to_bits());
+        assert!(sink.points.is_empty());
     }
 
     #[test]
@@ -678,7 +689,7 @@ mod tests {
             let slot = plan.push_workspace(0, bytes);
             let mut budget = MemoryBudget::with_cap(Some(bytes as u64));
             let mut admitted = plan.admit(&mut budget).unwrap();
-            let storage = admitted.workspace(slot);
+            let storage = admitted.workspace(slot).unwrap();
             admitted.finish();
             let mut states = States::try_with_workspace(marks, planned, Some(storage)).unwrap();
             assert!(stage.pass(&prices, 0, &mut states).is_none());
@@ -948,50 +959,4 @@ mod schedule_tests {
 }
 
 #[cfg(test)]
-mod publication_cost {
-    use super::*;
-    #[derive(Default)]
-    struct Calls(usize);
-    impl super::sealed::Sealed for Calls {}
-    impl StateSink for Calls {
-        const CAPTURE: bool = true;
-        fn next_end(&self, start: usize, len: usize) -> usize {
-            if start < len { len - 1 } else { len }
-        }
-        fn record(&mut self, _: usize, _: usize, _: impl FnOnce(&mut Vec<f64>)) { self.0 += 1; }
-        fn compose(&mut self, _: usize, _: &[&Self], _: usize, _: impl Fn(usize, &mut Vec<f64>)) { self.0 += 1; }
-    }
-    #[test]
-    fn a_seeded_smoother_publishes_only_its_terminal_rows() {
-        for n in [100, 10_000] {
-            let data = vec![100.0; n];
-            let mut calls = Calls::default();
-            crate::raw::indicators::ema_pass(&data, 20, &mut calls);
-            assert_eq!(calls.0, 2, "n={n}");
-        }
-    }
-    #[test]
-    fn a_composite_uses_one_publication_envelope() {
-        for n in [100, 10_000] {
-            let data = vec![100.0; n];
-            let mut calls = Calls::default();
-            let values = crate::raw::indicators::bbi_pass(&data, 2, 3, 5, 20, 0, &mut calls);
-            assert_eq!(values.len(), n);
-            assert_eq!(values[n - 1], 100.0);
-            assert_eq!(calls.0, 1, "n={n}");
-        }
-    }
-
-    #[test]
-    fn mfi_publishes_outside_its_numerical_spans() {
-        use crate::raw::indicators::{mfi, mfi_pass};
-        for n in [100, 10_000] {
-            let data: Vec<_> = (0..n).map(|i| 100.0 + (i as f64 / 7.0).sin()).collect();
-            let mut calls = Calls::default();
-            let captured = mfi_pass(&data, &data, &data, &data, 14, 0, &mut calls);
-            let plain = mfi(&data, &data, &data, &data, 14, 0);
-            assert!(captured.iter().zip(plain).all(|(a, b)| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan()));
-            assert_eq!(calls.0, 3, "n{n}");
-        }
-    }
-}
+mod publication_cost;

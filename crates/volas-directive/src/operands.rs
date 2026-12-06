@@ -112,7 +112,8 @@ pub(crate) struct Frame<'a> {
     data: &'a DataFrame,
     slots: &'a [Column],
     offset: usize,
-    storage: Option<AdmittedWorkspace>,
+    storage: Option<&'a AdmittedWorkspace>,
+    resident: u128,
 }
 
 impl<'a> From<&'a DataFrame> for Frame<'a> {
@@ -131,24 +132,35 @@ impl std::ops::Deref for Frame<'_> {
 
 impl<'a> Frame<'a> {
     pub(crate) fn with_slots(data: &'a DataFrame, slots: &'a [Column]) -> Self {
-        Self { data, slots, offset: 0, storage: None }
+        Self { data, slots, offset: 0, storage: None, resident: 0 }
     }
 
-    pub(crate) fn with_storage(mut self, storage: Option<AdmittedWorkspace>) -> Self {
-        self.storage = storage;
-        self
+    pub(crate) fn with_storage<'b>(self, storage: Option<&'b AdmittedWorkspace>) -> Frame<'b>
+    where 'a: 'b {
+        Frame { data: self.data, slots: self.slots, offset: self.offset, storage, resident: 0 }
+    }
+
+    pub(crate) fn inherit_storage<'b>(self, source: Frame<'b>) -> Frame<'b>
+    where 'a: 'b {
+        self.with_storage(source.storage).with_resident(source.resident)
+    }
+
+    pub(crate) fn with_fallback_storage<'b>(self, storage: Option<&'b AdmittedWorkspace>) -> Frame<'b>
+    where 'a: 'b {
+        if self.storage.is_some() { self } else { self.with_storage(storage) }
     }
 
     pub(crate) fn storage(self) -> Option<AdmittedWorkspace> {
-        self.storage
+        self.storage.map(|storage| storage.with_resident(self.resident))
     }
 
-    pub(crate) fn with_resident(self, bytes: u128) -> Self {
-        self.with_storage(self.storage.map(|storage| storage.with_resident(bytes)))
+    pub(crate) fn with_resident(mut self, bytes: u128) -> Self {
+        self.resident = self.resident.saturating_add(bytes);
+        self
     }
 
     pub(crate) fn alloc<T>(self, count: usize, role: &'static str, live_bytes: u128) -> Result<Vec<T>> {
-        match self.storage {
+        match self.storage() {
             Some(workspace) => workspace.alloc_vec(count, live_bytes),
             None => {
                 if live_bytes != 0 {
@@ -166,7 +178,7 @@ impl<'a> Frame<'a> {
     }
 
     pub(crate) fn reserve<T>(self, values: &mut Vec<T>, additional: usize, role: &'static str, live_bytes: u128) -> Result<()> {
-        match self.storage {
+        match self.storage() {
             Some(workspace) => workspace.reserve(values, additional, live_bytes),
             None => {
                 let count = values.len().saturating_add(additional);
@@ -178,21 +190,21 @@ impl<'a> Frame<'a> {
     }
 
     pub(crate) fn complete_rows(self, inputs: &[Input]) -> Result<CompleteRows> {
-        match self.storage {
+        match self.storage() {
             Some(workspace) => CompleteRows::try_of(inputs, workspace),
             None => Ok(CompleteRows::of(inputs)),
         }
     }
 
     pub(crate) fn gather<'b>(self, rows: &CompleteRows, values: &'b [f64]) -> Result<Cow<'b, [f64]>> {
-        match self.storage {
+        match self.storage() {
             Some(workspace) => rows.try_gather(values, workspace),
             None => Ok(rows.gather(values)),
         }
     }
 
     pub(crate) fn scatter(self, rows: &CompleteRows, n: usize, values: Vec<f64>) -> Result<Vec<f64>> {
-        match self.storage {
+        match self.storage() {
             Some(workspace) => rows.try_scatter(n, values, workspace),
             None => Ok(rows.scatter(n, values)),
         }
@@ -202,7 +214,7 @@ impl<'a> Frame<'a> {
     where
         'a: 'b,
     {
-        Frame { data, slots: self.slots, offset: self.offset + (data.origin() - self.data.origin()), storage: self.storage }
+        Frame { data, slots: self.slots, offset: self.offset + (data.origin() - self.data.origin()), storage: self.storage, resident: self.resident }
     }
 
     pub(crate) fn slot(self, slot: usize) -> (&'a Column, usize) {
@@ -441,7 +453,7 @@ impl<'a> Operands<'a> {
                 Ok(Read { literal, ..Read::prepared(Cow::Borrowed(&[]), None) })
             }
             Some(node) => {
-                let col = evaluate_node(self.operand_frame()?.with_storage(self.frame().storage()), node)?;
+                let col = evaluate_node(self.operand_frame()?.inherit_storage(self.frame()), node)?;
                 let fact = col.known_input_fact();
                 let values = if col.as_f64().is_some() {
                     col.into_f64_vec()?
@@ -515,7 +527,7 @@ impl<'a> Operands<'a> {
                 let read = self.read(slot, || {
                     let node = operand(self.series, slot)
                         .ok_or_else(|| VolasError::Value("a boolean series argument is required".into()))?;
-                    let col = evaluate_node(self.operand_frame()?.with_storage(self.frame().storage()), node)?;
+                    let col = evaluate_node(self.operand_frame()?.inherit_storage(self.frame()), node)?;
                     require_numeric(&col)?;
                     // Truth only distinguishes zero from nonzero, so even an int64
                     // outside the arithmetic f64 domain converts without losing truth.

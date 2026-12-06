@@ -172,7 +172,7 @@ pub(super) fn evaluate(df: Frame<'_>, node: &Ast, marks: &[usize], seal: bool, p
     let mut points = super::state::FramedPoints::try_with_plan(marks.len(), marks.len(), df.storage())?;
     for &end in marks { points.push(end, &[end.min(plan.span) as f64])?; }
     for own in &plan.nodes {
-        let frame = Frame::with_slots(df.data(), &slots).with_storage(df.storage());
+        let frame = Frame::with_slots(df.data(), &slots).inherit_storage(df);
         let child = if periodic {
             super::anchor_plan::AnchorPlan::for_periodic(own, marks.len())
         } else {
@@ -211,15 +211,15 @@ pub(super) fn evaluate(df: Frame<'_>, node: &Ast, marks: &[usize], seal: bool, p
             // The transform visits only the nonzero widths planned by state_at.
             let state = state_at(end, &mut snapshot_at).expect("planned checkpoint state");
             let span = end.min(plan.span);
-            words.extend_from_slice(chain);
-            words.push(state.len() as f64);
-            words.extend_from_slice(state);
-            words.extend(tail(&values, end, span));
+            words.extend_from_slice(chain)?;
+            words.push(state.len() as f64)?;
+            words.extend_from_slice(state)?;
+            words.extend(tail(&values, end, span))?;
             Ok(true)
         })?;
         slots.push(Column::f64(values));
     }
-    let top = crate::exec::evaluate_node(Frame::with_slots(df.data(), &slots).with_storage(df.storage()), &plan.top)?;
+    let top = crate::exec::evaluate_node(Frame::with_slots(df.data(), &slots).inherit_storage(df), &plan.top)?;
     Ok((top, after, before, points.finish()?))
 }
 
@@ -276,7 +276,7 @@ pub(super) fn resume(
     let storage = df.storage().is_none().then(|| {
         super::plan::DirectiveExecPlan::resume_storage(df, node, total, chain.len())
     }).transpose()?;
-    let df = df.with_storage(df.storage().or(storage));
+    let df = df.with_fallback_storage(storage.as_ref());
     let win = continued!(super::propagate_memory(df.slice_data(from - held, end))?);
     let mut slots = df.alloc(plan.nodes.len(), "chain slots", 0)?;
     let df = df.with_resident(slots.capacity() as u128 * size_of::<Column>() as u128);
@@ -285,7 +285,7 @@ pub(super) fn resume(
     let mut at = 1;
     for own in &plan.nodes {
         let (state, ring) = continued!(super::state::chain_node(chain, &mut at, l));
-        let frame = Frame::with_slots(&win, &slots).with_storage(df.storage());
+        let frame = Frame::with_slots(&win, &slots).inherit_storage(df);
         let (col, state) = continued!(super::resume::resume_for(frame, own, state, held..total, since, prefix)?);
         // the node's values over the window: those remembered, then the new rows'
         let appended = continued!(super::propagate_memory(into_f64(col))?);
@@ -300,7 +300,7 @@ pub(super) fn resume(
     if at != chain.len() {
         return Ok(None);
     }
-    let top = continued!(super::propagate_memory(crate::exec::evaluate_node(Frame::with_slots(&win, &slots).with_storage(df.storage()), &plan.top))?);
+    let top = continued!(super::propagate_memory(crate::exec::evaluate_node(Frame::with_slots(&win, &slots).inherit_storage(df), &plan.top))?);
     Ok(Some((top.slice(held, held + new)?, next)))
 }
 

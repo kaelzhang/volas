@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 
+use volas_core::dataframe::StateWordWriter;
 use volas_core::materialization::AdmittedWorkspace;
 use volas_core::Result;
 
@@ -50,10 +51,10 @@ impl RecursiveKind {
         workspace: Option<AdmittedWorkspace>,
     ) -> Result<(Vec<f64>, MaSnapshots<'a>)> {
         let reads = [Input::new(data)];
-        let (rows, input) = match workspace {
+        let (rows, input) = match &workspace {
             Some(space) => {
-                let rows = CompleteRows::try_of(&reads, space)?;
-                let input = rows.try_gather(data, space)?;
+                let rows = CompleteRows::try_of(&reads, space.clone())?;
+                let input = rows.try_gather(data, space.clone())?;
                 (rows, input)
             }
             None => {
@@ -67,13 +68,13 @@ impl RecursiveKind {
             Cow::Owned(values) => values.capacity() as u128 * 8,
         };
         let terminal = data.len().saturating_sub(1);
-        let mut requested = reserve(marks.len(), workspace, retained)?;
+        let mut requested = reserve(marks.len(), workspace.as_ref(), retained)?;
         requested.extend(marks.iter().copied().filter(|&end| end > 0 && end < terminal));
         let space = workspace.map(|space| space.with_resident(retained + requested.capacity() as u128 * 8));
-        let mut raw = sink(requested.iter().map(|&end| rows.before(end)), self.kernel_len(), space)?;
+        let mut raw = sink(requested.iter().map(|&end| rows.before(end)), self.kernel_len(), space.clone())?;
         let values = match self {
             Self::Ema if self.is_ema_identity(period) => {
-                let mut values = reserve(input.len(), space, raw.resident_bytes())?;
+                let mut values = reserve(input.len(), space.as_ref(), raw.resident_bytes())?;
                 values.extend_from_slice(&input);
                 values
             }
@@ -93,7 +94,7 @@ impl RecursiveKind {
     }
 }
 
-fn reserve<T>(count: usize, workspace: Option<AdmittedWorkspace>, live: u128) -> Result<Vec<T>> {
+fn reserve<T>(count: usize, workspace: Option<&AdmittedWorkspace>, live: u128) -> Result<Vec<T>> {
     match workspace {
         Some(workspace) => workspace.alloc_vec(count, live),
         None => volas_core::reserve_rows(count, "moving average snapshots"),
@@ -103,7 +104,7 @@ fn reserve<T>(count: usize, workspace: Option<AdmittedWorkspace>, live: u128) ->
 fn sink(
     marks: impl ExactSizeIterator<Item = usize>, width: usize, workspace: Option<AdmittedWorkspace>,
 ) -> Result<States> {
-    let mut requested = reserve(marks.len(), workspace, 0)?;
+    let mut requested = reserve(marks.len(), workspace.as_ref(), 0)?;
     requested.extend(marks);
     let planned = requested.len().saturating_mul(width);
     States::try_with_workspace(requested, planned, workspace)
@@ -131,28 +132,27 @@ impl MaSnapshots<'_> {
     }
 
     /// Append a previously checked state in the usual stage wire format.
-    pub fn write(&self, end: usize, out: &mut Vec<f64>) {
+    pub fn write(&self, end: usize, out: &mut StateWordWriter<'_>) -> Result<()> {
         let Some(kind) = self.recursive else {
-            out.extend_from_slice(self.raw.snapshot(end, self.height).expect("finite stage snapshot"));
-            return;
+            return out.extend_from_slice(self.raw.snapshot(end, self.height).expect("finite stage snapshot"));
         };
         let seed = kind.seed_len(self.period);
         let count = self.rows.before(end);
         if count >= seed {
-            out.push(seed as f64);
+            out.push(seed as f64)?;
             if kind.is_ema_identity(self.period) {
                 let mut words = [0.0; SmoothingCodec::WORDS];
                 SmoothingState::plain(self.input[count - 1]).write_snapshot(&mut words);
-                out.extend_from_slice(&words);
+                out.extend_from_slice(&words)?;
             } else {
-                out.extend_from_slice(self.raw.snapshot(count, self.input.len()).expect("recursive stage snapshot"));
+                out.extend_from_slice(self.raw.snapshot(count, self.input.len()).expect("recursive stage snapshot"))?;
             }
-            out.extend(std::iter::repeat_n(0.0, (seed + 1).saturating_sub(count)));
-            out.extend_from_slice(&self.input[count.saturating_sub(seed + 1)..count]);
+            out.resize(out.len() + (seed + 1).saturating_sub(count), 0.0)?;
+            out.extend_from_slice(&self.input[count.saturating_sub(seed + 1)..count])
         } else {
-            out.push(count as f64);
-            out.extend(std::iter::repeat_n(0.0, kind.state_len(self.period) - 1 - count));
-            out.extend_from_slice(&self.input[..count]);
+            out.push(count as f64)?;
+            out.resize(out.len() + kind.state_len(self.period) - 1 - count, 0.0)?;
+            out.extend_from_slice(&self.input[..count])
         }
     }
 }

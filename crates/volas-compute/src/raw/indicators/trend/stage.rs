@@ -665,7 +665,12 @@ impl RecursiveKind {
         for end in requested.chain(terminal.max(1)..=data.len()) {
             if !snapshots.has(end) { return None; }
             states.with_resident(values.capacity() as u128 * 8 + snapshots.allocated_bytes(), |states| {
-                states.record_sized(end - 1, data.len(), width, |out| snapshots.write(end, out));
+                let mut result = Ok(());
+                states.record_sized(end - 1, data.len(), width, |out| {
+                    result = volas_core::dataframe::StateWordWriter::new(out, width)
+                        .and_then(|mut writer| snapshots.write(end, &mut writer));
+                });
+                if let Err(err) = result { states.allocation_failed(err); }
             });
         }
         // The freshly scattered output is already in original row coordinates.

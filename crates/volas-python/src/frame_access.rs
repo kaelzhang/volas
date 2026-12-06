@@ -62,13 +62,13 @@ impl PyDataFrame {
         // below borrows exclusively — snapshot it first (sharing its buffers).
         let py = slf.py();
         let own_key = match slf.is(key) {
-            true => Some(Py::new(py, slf.try_borrow()?.copy())?),
+            true => Some(Py::new(py, slf.try_borrow()?.copy()?)?),
             false => None,
         };
         let own_value = match slf.is(value) {
             true => Some(match &own_key {
                 Some(copy) => copy.clone_ref(py),
-                None => Py::new(py, slf.try_borrow()?.copy())?,
+                None => Py::new(py, slf.try_borrow()?.copy()?)?,
             }),
             false => None,
         };
@@ -121,7 +121,7 @@ impl PyDataFrame {
         // period follows the forming cell it leaves, or the write is refused unchanged.
         match this.tf.as_mut() {
             Some(tfs) => {
-                let mut next = this.inner.clone(); // shares every buffer the write keeps
+                let mut next = this.inner.try_clone().map_err(pyerr)?; // shares every buffer the write keeps
                 next.set_column(&name, col).map_err(pyerr)?;
                 tfs.write(TfWrite::Frame {
                     inner: &mut this.inner,
@@ -485,7 +485,7 @@ impl PyDataFrame {
     ) -> PyResult<Computed> {
         let bound = node.as_ref();
         let (col, state, before, anchors) =
-            volas_directive::exec::execute_for_live_cache(frame, bound)
+            volas_directive::exec::execute_for_live_cache(frame, bound, 0)
                 .map_err(value_err)?;
         Ok(Computed {
             canonical: storage.to_string(),
@@ -514,10 +514,12 @@ impl PyDataFrame {
             before,
             anchors,
         } = new;
+        let history = volas_core::dataframe::Anchors::default();
+        history.keep_all(anchors).map_err(pyerr)?;
         self.inner.set_computed_column(&canonical, col, directive, reach).map_err(pyerr)?;
         self.inner.set_computed_buffers(&canonical, state, before);
         // computed over the binding frame from its row 0: the anchors its history passed
-        self.inner.keep_computed_anchors(&canonical, anchors);
+        self.inner.install_computed_anchors(&canonical, history);
         self.record_write();
         Ok(CachedColumn::Frame(canonical))
     }
@@ -529,7 +531,7 @@ impl PyDataFrame {
     pub(crate) fn project(&mut self, list: &[String]) -> PyResult<PyDataFrame> {
         // Stage refresh and cache writes on shared buffers; publish only after every
         // bound storage name, selection and schema invariant has succeeded.
-        let mut next = self.copy();
+        let mut next = self.copy()?;
         let data = next.project_staged(list)?;
         let result = next.derive_frame(data, Derivation::NewSeries, TfDerivation::Project)?;
         if let Some(cache) = next.into_projection_cache() {

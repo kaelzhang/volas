@@ -188,7 +188,7 @@ pub fn stochrsi_resume_in(
     let input_end = RSI_STATE + c;
     let Some(mut pair) = GainLoss::from_state_in::<false>(&state[..RSI_STATE]) else { return Ok(None); };
     let appended = close.len() - from;
-    let allocate = |count, resident| match workspace {
+    let allocate = |count, resident| match &workspace {
         Some(workspace) => workspace.alloc_vec(count, resident),
         None => volas_core::reserve_rows(count, "stochrsi continuation"),
     };
@@ -203,13 +203,13 @@ pub fn stochrsi_resume_in(
     next.extend_from_slice(&buf[buf.len() - c..]);
     let resident = out_bytes + (buf.capacity() as u128 + next.capacity() as u128) * 8;
     let fk = match workspace {
-        Some(workspace) => super::try_stoch_fastk_with(&buf, &buf, &buf, fastk_period, false, workspace, resident)?,
+        Some(ref workspace) => super::try_stoch_fastk_with(&buf, &buf, &buf, fastk_period, false, workspace.clone(), resident)?,
         None => stoch_fastk(&buf, &buf, &buf, fastk_period),
     };
     drop(buf);
     let resident = (fk.capacity() as u128 + next.capacity() as u128) * 8;
     let at = out.len();
-    if let Some(workspace) = workspace {
+    if let Some(workspace) = &workspace {
         workspace.reserve(out, appended, resident)?;
     } else {
         volas_core::reserve_row_storage(at.saturating_add(appended), "stochrsi continuation values", |_| out.try_reserve_exact(appended))?;

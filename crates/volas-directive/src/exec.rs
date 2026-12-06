@@ -34,7 +34,7 @@ fn execute_node(df: &DataFrame, node: &Ast) -> Result<Column> {
     use crate::exec_resume::plan::ExecMode;
     let frame = Frame::from(df);
     let storage = DirectiveExecPlan::execution(frame, node, df.height(), ExecMode::Stateless)?;
-    evaluate_node(frame.with_storage(Some(storage)), node.node())
+    evaluate_node(frame.with_storage(Some(&storage)), node.node())
 }
 
 pub(crate) fn evaluate_node(df: Frame<'_>, node: &BoundNode) -> Result<Column> {
@@ -173,7 +173,7 @@ pub(crate) fn ma_typed(data: &[f64], period: usize, matype: usize, complete: boo
 pub(crate) fn ma_complete(frame: Frame<'_>, data: &[f64], period: usize, matype: usize, origin: usize) -> Result<Vec<f64>> {
     let workspace = frame.storage();
     let len = data.len();
-    let values = volas_compute::pass::ValueSink::run(workspace, |states| {
+    let values = volas_compute::pass::ValueSink::run(workspace.clone(), |states| {
         use volas_compute::pass::StateSink;
 
         // Some primitives write their own output, whose size is proved here.
@@ -805,12 +805,12 @@ mod workspace_tests {
         let df = DataFrame::new(vec!["close".into()], vec![Column::f64(values.to_vec())], None).unwrap();
         let frame = Frame::from(&df);
         let short = crate::exec_resume::plan::test_workspace(16);
-        assert!(matches!(ma_complete(frame.with_storage(Some(short)), &values, 2, 99, 0), Err(VolasError::Memory(_))));
+        assert!(matches!(ma_complete(frame.with_storage(Some(&short)), &values, 2, 99, 0), Err(VolasError::Memory(_))));
 
         let expected = ind::generic_ma(&values, 2, 99, 0);
         let plain = ma_complete(frame, &values, 2, 99, 0).unwrap();
         let workspace = crate::exec_resume::plan::test_workspace(24);
-        let admitted = ma_complete(frame.with_storage(Some(workspace)), &values, 2, 99, 0).unwrap();
+        let admitted = ma_complete(frame.with_storage(Some(&workspace)), &values, 2, 99, 0).unwrap();
         assert_eq!(plain.len(), expected.len());
         assert_eq!(admitted.len(), expected.len());
         assert!(plain.into_iter().zip(admitted).zip(expected).all(|((plain, admitted), expected)| {
@@ -822,7 +822,7 @@ mod workspace_tests {
     fn directive_operators_refuse_output_when_the_root_has_no_room() {
         let df = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0, f64::NAN])], None).unwrap();
         let storage = crate::exec_resume::plan::test_workspace(0);
-        let frame = Frame::from(&df).with_storage(Some(storage));
+        let frame = Frame::from(&df).with_storage(Some(&storage));
         for text in ["-close", "~close", "close + close", "close == close"] {
             let node = crate::parse(text).unwrap();
             assert!(matches!(evaluate_node(frame, node.node()), Err(VolasError::Memory(_))), "{text}");

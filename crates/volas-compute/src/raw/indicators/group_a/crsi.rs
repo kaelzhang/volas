@@ -75,7 +75,7 @@ fn crsi_reports_when_only_one_rsi_line_fits() {
     let mut plan = MaterializationPlan::new("CRSI working lines", close.len());
     let slot = plan.push_workspace(0, u128::from(bytes));
     let mut admitted = plan.admit(&mut MemoryBudget::with_cap(Some(bytes))).unwrap();
-    let workspace = admitted.workspace(slot);
+    let workspace = admitted.workspace(slot).unwrap();
     admitted.finish();
 
     let result = ValueSink::run(Some(workspace), |sink| {
@@ -163,18 +163,18 @@ pub fn try_crsi_final_state(
     if rp == 0 || sp == 0 || rank == 0 || close.len() <= rp.max(sp).max(rank.saturating_add(1)) {
         return Ok(None);
     }
-    let mut streak = reserve(close.len(), workspace, live_bytes)?;
+    let mut streak = reserve(close.len(), workspace.as_ref(), live_bytes)?;
     streak.resize(close.len(), 0.0);
     for i in 1..close.len() { streak[i] = streak_next(close[i - 1], close[i], streak[i - 1]); }
     let Some(a) = gain_loss_final_pair(close, rp) else { return Ok(None); };
     let Some(b) = gain_loss_final_pair(&streak, sp) else { return Ok(None); };
-    let mut state = reserve(STREAK + 1, workspace, live_bytes + streak.capacity() as u128 * 8)?;
+    let mut state = reserve(STREAK + 1, workspace.as_ref(), live_bytes + streak.capacity() as u128 * 8)?;
     state.resize(STREAK + 1, 0.0);
     CrsiState { close: a, streak_rsi: b, streak: streak[streak.len() - 1] }.write(&mut state);
     Ok(Some(state))
 }
 
-fn reserve(count: usize, workspace: Option<AdmittedWorkspace>, live_bytes: u128) -> Result<Vec<f64>> {
+fn reserve(count: usize, workspace: Option<&AdmittedWorkspace>, live_bytes: u128) -> Result<Vec<f64>> {
     match workspace {
         Some(workspace) => workspace.alloc_vec(count, live_bytes),
         None => volas_core::reserve_rows(count, "CRSI buffer"),
@@ -265,7 +265,7 @@ pub fn try_crsi_resume(
     let Some(mut crsi) = CrsiState::from_state_in::<false>(state) else { return Ok(None); };
     let live = live_bytes + size_of_val(state) as u128;
     let additional = close.len() - from;
-    let mut next = reserve(STREAK + 1, workspace, live + out.capacity() as u128 * 8)?;
+    let mut next = reserve(STREAK + 1, workspace.as_ref(), live + out.capacity() as u128 * 8)?;
     if let Some(workspace) = workspace {
         workspace.reserve(out, additional, live + next.capacity() as u128 * 8)?;
     } else {

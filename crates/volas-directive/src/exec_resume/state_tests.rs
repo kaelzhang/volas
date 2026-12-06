@@ -30,11 +30,11 @@ fn reframing_refuses_a_new_state_when_the_old_frame_and_kernel_are_live() {
     let map = |_: Frame<'_>, kernel: &[f64]| Ok(Some(kernel.to_vec()));
     let short = super::super::plan::test_workspace(bytes - 1);
     let frame = Frame::from(&df);
-    assert!(matches!(map_kernel(frame.with_storage(Some(short)), &words, map),
+    assert!(matches!(map_kernel(frame.with_storage(Some(&short)), &words, map),
         Err(volas_core::VolasError::Memory(message))
         if message == format!("cannot reserve {} test directive workspace", words.len())));
     let exact = super::super::plan::test_workspace(bytes);
-    assert_eq!(map_kernel(frame.with_storage(Some(exact)), &words, map).unwrap().unwrap(), old);
+    assert_eq!(map_kernel(frame.with_storage(Some(&exact)), &words, map).unwrap().unwrap(), old);
     assert_eq!(words, old);
 }
 

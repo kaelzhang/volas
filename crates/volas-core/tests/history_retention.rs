@@ -35,19 +35,19 @@ fn retained(rows: usize, middle: bool, chunked: bool) -> isize {
     let count = rows / 512 - 1;
     let width = 1200;
     if chunked {
-        let mut arena = volas_core::dataframe::StateWordArena::default();
+        let mut arena = volas_core::dataframe::StateWordArena::try_with_budget(count, count * width).unwrap();
         for _ in 0..count {
-            arena.try_write(width, |words| { words.resize(words.len() + width, 1.0); Ok(true) }).unwrap();
+            arena.try_write(width, |words| { words.resize(words.len() + width, 1.0)?; Ok(true) }).unwrap();
         }
         parent.keep_computed_anchors("ema", arena.finish().unwrap().into_iter().enumerate().map(|(k, state)| {
             Checkpoint::with_state((k + 1) * 512 - 1, state)
-        }).collect());
+        }).collect()).unwrap();
     } else {
         let words = Arc::new(vec![1.0; count * width]);
         parent.keep_computed_anchors("ema", (0..count).map(|k| Checkpoint::with_state(
             (k + 1) * 512 - 1,
-            StateWords::from_shared(Arc::clone(&words), k * width..(k + 1) * width).unwrap(),
-        )).collect());
+            StateWords::from_shared(Arc::clone(&words), k * width..(k + 1) * width).unwrap().unwrap(),
+        )).collect()).unwrap();
         drop(words);
     }
     let end = if middle { rows / 2 + 100 } else { rows };

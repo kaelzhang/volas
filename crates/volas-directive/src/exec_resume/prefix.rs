@@ -59,7 +59,7 @@ pub(crate) fn seal(df: Frame<'_>, node: &Ast, end: usize) -> volas_core::Result<
     let storage = df.storage().is_none().then(|| {
         super::plan::DirectiveExecPlan::execution(df, node, end, super::plan::ExecMode::WithStates)
     }).transpose()?;
-    let df = df.with_storage(df.storage().or(storage));
+    let df = df.with_fallback_storage(storage.as_ref());
     if let Some(mavp) = own(node) {
         let Continuation::Own(cmd) = node.continuation() else { unreachable!() };
         let cmd = bound(cmd);
@@ -85,7 +85,7 @@ pub(crate) fn seal(df: Frame<'_>, node: &Ast, end: usize) -> volas_core::Result<
 pub(super) fn anchors(
     df: Frame<'_>, node: &Ast, request: &super::plan::AdmittedDirective,
 ) -> volas_core::Result<Vec<volas_core::Checkpoint>> {
-    let df = df.with_storage(Some(request.storage));
+    let df = df.with_storage(Some(&request.storage));
     let mut points: Vec<volas_core::Checkpoint> = request.storage.alloc_vec(request.marks.len(), request.marks.capacity() as u128 * size_of::<usize>() as u128)?;
     let mut held_words = 0u128;
     for &end in &request.marks {
@@ -138,7 +138,7 @@ mod tests {
         let words = crate::exec::initial_state(&df, &node, df.height()).unwrap().unwrap();
         let frame = Frame::from(&df);
         let workspace = super::super::plan::test_workspace(2 * size_of_val(words.as_slice()));
-        let mut live_words = live(frame.with_storage(Some(workspace)), &node, &words).unwrap().unwrap();
+        let mut live_words = live(frame.with_storage(Some(&workspace)), &node, &words).unwrap().unwrap();
         assert_eq!(live_words, words);
         live_words[0] = -1.0;
         assert_ne!(live_words[0], words[0]);
@@ -158,7 +158,7 @@ mod tests {
         let bytes = (word_bytes + size_of::<f64>()).max(size_of::<Checkpoint>() + size_of::<usize>());
         assert!(bytes < size_of::<Checkpoint>() + word_bytes);
         let storage = test_workspace(bytes);
-        assert_eq!(seal(frame.with_storage(Some(storage)), &node, marks[0]).unwrap().unwrap(), words);
+        assert_eq!(seal(frame.with_storage(Some(&storage)), &node, marks[0]).unwrap().unwrap(), words);
         assert!(storage.alloc_vec::<Checkpoint>(1, size_of::<usize>() as u128).is_ok());
         let request = AdmittedDirective { marks, capture: AnchorPlan::default(), storage };
         assert!(matches!(anchors(frame, &node, &request), Err(VolasError::Memory(message))
@@ -189,7 +189,7 @@ mod tests {
         let slot = layout.push_workspace(0, bytes as u128);
         let mut budget = MemoryBudget::with_cap(Some(bytes as u64));
         let mut admitted = layout.admit(&mut budget).unwrap();
-        let storage = admitted.workspace(slot);
+        let storage = admitted.workspace(slot).unwrap();
         admitted.finish();
         let request = AdmittedDirective { marks: vec![df.height()], capture: AnchorPlan::default(), storage };
         let actual = anchors((&df).into(), &node, &request);

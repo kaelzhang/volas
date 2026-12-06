@@ -414,7 +414,7 @@ fn a_fold_that_overflows_changes_nothing() {
     // `high` (max) folds fine, `volume` (sum) overflows: neither is written
     let ops = [(0, 0, CombineOp::Max), (1, 1, CombineOp::Sum)];
     let mut df = ints(&["high", "volume"], &[vec![1, 1], vec![10, i64::MAX - 5]]);
-    df.set_computed_states("x", None, None); // untracked: a no-op
+    df.set_computed_states("x", None, None).unwrap(); // untracked: a no-op
     let before = snapshot(&df);
     let bar = ints(&["high", "volume"], &[vec![50, 6]]);
     assert!(matches!(
@@ -461,7 +461,7 @@ fn refolding_the_forming_row_is_the_period_reduce() {
     )
     .unwrap();
     df.set_computed("sum", std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window }).unwrap();
-    df.set_computed_states("sum", Some(vec![1.0]), Some(vec![0.5]));
+    df.set_computed_states("sum", Some(vec![1.0]), Some(vec![0.5])).unwrap();
     let period = DataFrame::new(
         vec!["first".into(), "max".into(), "sum".into()],
         vec![

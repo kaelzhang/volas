@@ -4,6 +4,8 @@ use std::ops::{Deref, DerefMut};
 
 use crate::{host_memory, Result, VolasError};
 
+use super::state::{Capacity, StateShare};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CapSource {
     HostPhysical(u64),
@@ -17,6 +19,7 @@ pub struct MemoryBudget {
     limit: u128,
     committed: u128,
     cap_source: CapSource,
+    state_capacity: Option<StateShare<Capacity>>,
 }
 
 /// Rollback guard for a multi-step operation sharing one [`MemoryBudget`].
@@ -37,6 +40,7 @@ impl MemoryBudget {
         Self {
             limit: u128::from(host),
             committed: 0,
+                state_capacity: None,
             cap_source: CapSource::HostPhysical(host),
         }
     }
@@ -50,11 +54,13 @@ impl MemoryBudget {
             Some(cap) if cap < host => Self {
                 limit: u128::from(cap),
                 committed: 0,
+                state_capacity: None,
                 cap_source: CapSource::ExplicitCap { cap, host },
             },
             _ => Self {
                 limit: u128::from(host),
                 committed: 0,
+                state_capacity: None,
                 cap_source: CapSource::HostPhysical(host),
             },
         }
@@ -69,13 +75,26 @@ impl MemoryBudget {
     /// Persistent bytes currently committed in this budget.
     #[inline]
     pub fn committed(&self) -> u128 {
-        self.committed
+        self.state_capacity.as_ref().map_or(self.committed, |capacity| u128::from(capacity.get().used()))
+    }
+
+    pub(super) fn state_capacity(&mut self, role: &'static str) -> Result<StateShare<Capacity>> {
+        if self.state_capacity.is_none() {
+            self.state_capacity = Some(StateShare::try_new(
+                Capacity::new(self.limit as u64, self.committed as u64), None, role,
+            )?);
+        }
+        Ok(self.state_capacity.as_ref().expect("initialized capacity").clone())
+    }
+
+    pub(crate) fn owns_state<T>(&self, share: &StateShare<T>) -> bool {
+        self.state_capacity.as_ref().is_some_and(|capacity| share.is_charged_to(capacity))
     }
 
     /// Remaining bytes available before hitting [`Self::limit`].
     #[inline]
     pub fn remaining(&self) -> u128 {
-        self.limit.saturating_sub(self.committed)
+        self.limit.saturating_sub(self.committed())
     }
 
     /// Begin a rollback-protected nested scope on this budget.
@@ -105,7 +124,7 @@ impl MemoryBudget {
     /// Internal dynamic-role variant used by legacy-signature single-shot checks.
     #[inline]
     pub(crate) fn check_transient_str(&self, count: usize, bytes: u128, role: &str) -> Result<()> {
-        let total = self.committed.saturating_add(bytes);
+        let total = self.committed().saturating_add(bytes);
         if total <= self.limit {
             Ok(())
         } else {
@@ -122,9 +141,14 @@ impl MemoryBudget {
         persistent: u128,
         role: &'static str,
     ) -> Result<()> {
-        let total_peak = self.committed.saturating_add(peak);
-        if total_peak > self.limit {
-            return Err(self.over_limit(count, role, total_peak));
+        if peak > self.limit {
+            return Err(self.over_limit(count, role, self.committed().saturating_add(peak)));
+        }
+        if let Some(capacity) = &self.state_capacity {
+            capacity.get().reserve(peak as u64, persistent as u64)
+                .map_err(|used| self.over_limit(count, role, u128::from(used) + peak))?;
+        } else {
+            self.check_transient(count, peak, role)?;
         }
         self.committed = self.committed.saturating_add(persistent);
         Ok(())
@@ -176,6 +200,9 @@ impl Drop for BudgetScope<'_> {
     #[inline]
     fn drop(&mut self) {
         if !self.committed {
+            if let Some(capacity) = &self.budget.state_capacity {
+                capacity.get().refund((self.budget.committed - self.checkpoint) as u64);
+            }
             self.budget.committed = self.checkpoint;
         }
     }

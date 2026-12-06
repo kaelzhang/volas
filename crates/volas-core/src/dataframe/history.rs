@@ -19,10 +19,16 @@ use std::sync::Arc;
 
 use crate::column::Column;
 use crate::error::{Result, VolasError};
+use crate::materialization::{
+    state::{share_bytes, StateReservation, StateShare}, BufferKind, Lifetime, MaterializationPlan, MemoryBudget, SharingMode, StateWorkspace,
+};
 
 use super::{ComputedMeta, DataFrame, StateBuffer, StateWords};
 
+mod anchors;
 mod role;
+
+pub use anchors::{Anchors, ANCHOR_CHUNK_POINTS, ANCHOR_SPACING};
 
 /// How a cached column's values depend on the rows before them: its history class and,
 /// for class 3, how a frame keeps it (see the module docs).
@@ -85,7 +91,7 @@ pub struct Checkpoint {
 /// A frame derivation bounds its retained point and words through this owner.
 #[derive(Clone)]
 pub struct CheckpointRef {
-    points: Arc<CheckpointBank>,
+    points: StateShare<CheckpointBank>,
     slot: usize,
     cached_position: usize,
 }
@@ -98,8 +104,8 @@ enum CheckpointBank {
 
 impl Checkpoint {
     /// A seeded state checkpoint as of absolute row `at`.
-    pub fn with_state(at: usize, state: impl Into<StateWords>) -> Self {
-        Self { at, state: Some(state.into()), raw_rows: 0, raw: Vec::new() }
+    pub fn with_state(at: usize, state: StateWords) -> Self {
+        Self { at, state: Some(state), raw_rows: 0, raw: Vec::new() }
     }
 
     /// A raw warm-up checkpoint covering `raw_rows` rows through absolute row `at`.
@@ -137,6 +143,40 @@ impl Checkpoint {
         self.raw.iter().fold(self.state.as_ref().map_or(0, |state| state.len()),
             |words, (_, column)| words.saturating_add(column.len()))
     }
+
+    pub(super) fn raw_copy_bytes(&self) -> u128 {
+        self.raw.len() as u128 * size_of::<(String, Column)>() as u128
+            + self.raw.iter().map(|(name, _)| name.len() as u128).sum::<u128>()
+    }
+
+    /// Copy raw names and slots while sharing the underlying values and state words.
+    #[doc(hidden)]
+    pub fn try_clone(&self) -> Result<Self> {
+        self.try_clone_in(&mut MemoryBudget::host_default())
+    }
+
+    fn try_clone_in(&self, budget: &mut MemoryBudget) -> Result<Self> {
+        if self.raw.is_empty() {
+            return Ok(self.clone());
+        }
+        let mut workspace = StateWorkspace::admit("raw checkpoint metadata", 0, self.raw_copy_bytes(), budget)?;
+        self.copy_in(&mut workspace)
+    }
+
+    pub(super) fn copy_in(&self, workspace: &mut StateWorkspace) -> Result<Self> {
+        let mut reservation = workspace.claim(self.raw.len(), self.raw_copy_bytes())?;
+        self.copy_reserved(&mut reservation)
+    }
+
+    fn copy_reserved(&self, reservation: &mut StateReservation<'_>) -> Result<Self> {
+        let mut raw = reservation.alloc_vec(self.raw.len())?;
+        for (source, column) in &self.raw {
+            let mut name = reservation.alloc_vec(source.len())?;
+            name.extend_from_slice(source.as_bytes());
+            raw.push((String::from_utf8(name).expect("copied a UTF-8 name"), column.clone()));
+        }
+        Ok(Self { at: self.at, state: self.state.clone(), raw_rows: self.raw_rows, raw })
+    }
 }
 
 impl CheckpointBank {
@@ -153,31 +193,65 @@ impl CheckpointBank {
 }
 
 impl CheckpointRef {
+    /// Size of an individually owned checkpoint header.
+    #[doc(hidden)]
+    pub const HEADER_BYTES: usize = share_bytes::<CheckpointBank>();
+
     /// Immutable row metadata, usable without touching the cold checkpoint bank.
     pub(super) fn position(&self) -> usize { self.cached_position }
 
     /// Obtain an owned checkpoint, sharing its opaque state words.
-    pub fn into_owned(self) -> Checkpoint {
-        match Arc::try_unwrap(self.points) {
-            Ok(CheckpointBank::One(point)) => point,
-            Ok(CheckpointBank::Many { mut points, .. }) => points.swap_remove(self.slot),
-            Err(points) => match points.as_ref() {
-                CheckpointBank::One(point) => point.clone(),
-                CheckpointBank::Many { points, .. } => points[self.slot].clone(),
-            },
+    pub fn into_owned(self) -> Result<Checkpoint> {
+        self.into_owned_in(&mut MemoryBudget::host_default())
+    }
+
+    /// Transfer an exclusive checkpoint or admit the metadata of a shared copy.
+    #[doc(hidden)]
+    pub fn into_owned_in(self, budget: &mut MemoryBudget) -> Result<Checkpoint> {
+        self.take_owned_in(budget).map_err(|(error, _)| error)
+    }
+
+    fn take_owned_in(self, budget: &mut MemoryBudget) -> std::result::Result<Checkpoint, (VolasError, Self)> {
+        match self.points.try_unwrap() {
+            Ok(CheckpointBank::One(point)) => Ok(point),
+            Ok(CheckpointBank::Many { mut points, .. }) => Ok(points.swap_remove(self.slot)),
+            Err(points) => points.get().point(self.slot).try_clone_in(budget)
+                .map_err(|error| (error, Self { points, ..self })),
         }
     }
 }
 
-impl From<Checkpoint> for CheckpointRef {
-    fn from(point: Checkpoint) -> Self {
-        Self { cached_position: point.at, points: Arc::new(CheckpointBank::One(point)), slot: 0 }
+impl TryFrom<Checkpoint> for CheckpointRef {
+    type Error = VolasError;
+
+    fn try_from(point: Checkpoint) -> Result<Self> {
+        let resident = point.state.as_ref().map_or(0, StateWords::allocated_bytes)
+            + crate::sum_column_bytes(point.raw.iter().map(|(_, column)| column), Column::storage_bytes);
+        let mut plan = MaterializationPlan::new("checkpoint reference", 1);
+        let existing = plan.push(
+            BufferKind::Overhead { bytes: resident }, SharingMode::Owned, Lifetime::Transient { stage: 0 },
+        );
+        let header = plan.push(
+            BufferKind::Overhead { bytes: Self::HEADER_BYTES as u128 },
+            SharingMode::Owned, Lifetime::Persistent,
+        );
+        let mut admitted = plan.admit(&mut MemoryBudget::host_default())?;
+        admitted.claim_external(existing, resident);
+        let at = point.at;
+        let points = admitted.share(header, CheckpointBank::One(point))?;
+        admitted.finish();
+        Ok(Self { cached_position: at, points, slot: 0 })
     }
 }
 
-impl From<Arc<Checkpoint>> for CheckpointRef {
-    fn from(point: Arc<Checkpoint>) -> Self {
-        Self::from(Arc::unwrap_or_clone(point))
+impl TryFrom<Arc<Checkpoint>> for CheckpointRef {
+    type Error = VolasError;
+
+    fn try_from(point: Arc<Checkpoint>) -> Result<Self> {
+        Self::try_from(match Arc::try_unwrap(point) {
+            Ok(point) => point,
+            Err(point) => point.try_clone()?,
+        })
     }
 }
 
@@ -192,7 +266,7 @@ impl std::ops::Deref for CheckpointRef {
     fn deref(&self) -> &Checkpoint {
         #[cfg(test)]
         BANK_READS.with(|reads| reads.set(reads.get() + 1));
-        self.points.point(self.slot)
+        self.points.get().point(self.slot)
     }
 }
 
@@ -205,514 +279,6 @@ impl std::fmt::Debug for CheckpointRef {
 impl PartialEq for CheckpointRef {
     fn eq(&self, other: &Self) -> bool {
         std::ops::Deref::deref(self) == std::ops::Deref::deref(other)
-    }
-}
-
-/// The spacing of a recursion's [`Anchors`]: one every this many rows.
-pub const ANCHOR_SPACING: usize = 512;
-/// Maximum checkpoints retained by one shared bank.
-pub const ANCHOR_CHUNK_POINTS: usize = 128;
-const ANCHOR_CHUNK_WORDS: usize = 2 * super::StateWordArena::WORDS;
-
-/// Checkpoints of a recursion's history at regular rows (absolute rows `k ·
-/// ANCHOR_SPACING - 1`), formed by the computation or the replay that passes them and kept
-/// with the column: a later replay of its history to a row starts at the nearest one
-/// before it, so a selection's boundary costs at most the spacing however long the
-/// history is. A memo of the history's inputs: a write to them drops every anchor;
-/// anchors are never formed at a frame's last row, the one a re-sent row replaces.
-///
-/// A frame copy or row selection owns only the anchors on its rows, before its
-/// last valid row, sharing only the immutable chunks intersecting that range.
-/// Anchor handles of that same frame share its later publications.
-/// Its boundary checkpoint separately owns the history before its first row.
-#[derive(Debug, Default)]
-pub struct Anchors {
-    held: std::sync::OnceLock<Arc<std::sync::Mutex<AnchorStore>>>,
-    frozen: Option<AnchorSnapshot>,
-}
-
-/// Immutable batches have one shared bank, not one Arc handle per point. The
-/// grid bound and chunk ends are published together under the store lock.
-#[derive(Clone, Debug)]
-struct AnchorChunk {
-    points: Arc<CheckpointBank>,
-    start: usize,
-    end: usize,
-}
-
-/// Dense and sparse histories have the same chunk ownership. Only their row
-/// lookup differs: a proved regular grid uses arithmetic; sparse rows use binary search.
-#[derive(Clone, Debug, Default)]
-struct AnchorStore {
-    grid: Option<usize>,
-    chunks: Vec<AnchorChunk>,
-    len: usize,
-    /// Points per full chunk; zero when the layout is not proved uniform.
-    stride: u8,
-}
-
-impl AnchorStore {
-    fn index(&self) -> AnchorIndex<'_> { AnchorIndex { grid: self.grid, chunks: &self.chunks, len: self.len, stride: self.stride } }
-    fn selected(&self, slot: usize) -> CheckpointRef { self.index().selected(slot) }
-    fn position(&self, slot: usize) -> usize { self.index().position(slot) }
-    fn before(&self, at: usize) -> usize { self.index().before(at) }
-
-    fn append(&mut self, point: CheckpointRef) {
-        let first = point.position();
-        self.grid = if self.len == 0 {
-            (first % ANCHOR_SPACING == ANCHOR_SPACING - 1).then_some(first)
-        } else {
-            self.grid.filter(|old| self.len.checked_mul(ANCHOR_SPACING).and_then(|d| old.checked_add(d)) == Some(first))
-        };
-        let base = self.chunks.len().checked_sub(2).map_or(0, |i| self.chunks[i].end);
-        if let Some(last) = self.chunks.last_mut().filter(|last| last.start == 0) {
-            if let Some(bank) = Arc::get_mut(&mut last.points) {
-                let physical = bank.slice().len();
-                let weight = point.words();
-                if physical == last.end - base && physical < ANCHOR_CHUNK_POINTS
-                    && bank.words().saturating_add(weight) <= ANCHOR_CHUNK_WORDS
-                {
-                    if let CheckpointBank::One(_) = bank {
-                        let words = bank.words();
-                        let capacity = (ANCHOR_CHUNK_WORDS / words.max(1)).clamp(2, ANCHOR_CHUNK_POINTS);
-                        let old = std::mem::replace(bank, CheckpointBank::Many { points: Vec::with_capacity(capacity), words });
-                        if let (CheckpointBank::One(old), CheckpointBank::Many { points, .. }) = (old, &mut *bank) { points.push(old); }
-                    }
-                    if let CheckpointBank::Many { points, words } = bank {
-                        *words = words.saturating_add(weight);
-                        points.push(point.into_owned());
-                    }
-                    if physical + 1 > self.stride as usize { self.stride = 0; }
-                    self.len += 1;
-                    last.end = self.len;
-                    return;
-                }
-            }
-        }
-        if self.stride != 0 && !self.len.is_multiple_of(self.stride as usize) { self.stride = 0; }
-        self.len += 1;
-        self.chunks.push(AnchorChunk { points: point.points, start: point.slot, end: self.len });
-    }
-
-    fn from_points(points: Vec<Checkpoint>) -> Self {
-        let grid = dense_grid(&points);
-        let len = points.len();
-        let mut chunks = Vec::new();
-        let mut source = points.into_iter().peekable();
-        let mut end = 0;
-        while let Some(first) = source.next() {
-            let mut words = first.words();
-            let remaining = source.len() + 1;
-            let (bank, count) = if remaining == 1 || words > ANCHOR_CHUNK_WORDS {
-                (CheckpointBank::One(first), 1)
-            } else {
-                let capacity = (ANCHOR_CHUNK_WORDS / words.max(1)).clamp(1, ANCHOR_CHUNK_POINTS).min(remaining);
-                let mut points = Vec::with_capacity(capacity);
-                points.push(first);
-                while points.len() < ANCHOR_CHUNK_POINTS {
-                    let Some(next) = source.peek() else { break; };
-                    let weight = next.words();
-                    if words.saturating_add(weight) > ANCHOR_CHUNK_WORDS { break; }
-                    words = words.saturating_add(weight);
-                    points.push(source.next().expect("peeked"));
-                }
-                let count = points.len();
-                (CheckpointBank::Many { points, words }, count)
-            };
-            end += count;
-            chunks.push(AnchorChunk { points: Arc::new(bank), start: 0, end });
-        }
-        // Inspect only this newly published pass. Every non-tail chunk must
-        // have the same span before an index may replace search with division.
-        let width = chunks.first().map_or(0, |chunk| chunk.end);
-        let regular = chunks.iter().enumerate().all(|(i, chunk)| chunk.end == ((i + 1) * width).min(len));
-        let stride = if regular { width as u8 } else { 0 };
-        Self { grid, chunks, len, stride }
-    }
-
-    /// Re-index an overlapping sparse merge without copying checkpoints or words.
-    fn from_handles(points: Vec<CheckpointRef>) -> Self {
-        let mut store = Self::default();
-        for point in points {
-            let first = point.position();
-            store.grid = if store.len == 0 {
-                (first % ANCHOR_SPACING == ANCHOR_SPACING - 1).then_some(first)
-            } else { store.grid.filter(|old| store.len.checked_mul(ANCHOR_SPACING).and_then(|d| old.checked_add(d)) == Some(first)) };
-            let base = store.chunks.len().checked_sub(2).map_or(0, |i| store.chunks[i].end);
-            if let Some(last) = store.chunks.last_mut() {
-                if Arc::ptr_eq(&last.points, &point.points) && last.start + last.end - base == point.slot {
-                    store.len += 1;
-                    last.end = store.len;
-                    continue;
-                }
-            }
-            store.len += 1;
-            store.chunks.push(AnchorChunk { points: point.points, start: point.slot, end: store.len });
-        }
-        store
-    }
-
-    fn extend(&mut self, mut incoming: Self) {
-        if self.len == 0 { *self = incoming; return; }
-        if self.stride != 0 && (!self.len.is_multiple_of(self.stride as usize)
-            || incoming.stride != self.stride && !(incoming.chunks.len() == 1 && incoming.len <= self.stride as usize))
-        { self.stride = 0; }
-        self.grid = self.grid.filter(|first| self.len.checked_mul(ANCHOR_SPACING).and_then(|d| first.checked_add(d)).is_some_and(|next| incoming.grid == Some(next)));
-        for chunk in &mut incoming.chunks { chunk.end += self.len; }
-        self.len += incoming.len;
-        self.chunks.append(&mut incoming.chunks);
-    }
-
-}
-
-/// A single-bank selection needs only an Arc and two checked byte offsets.
-/// Larger immutable indices stay behind one Arc, never inside every cached meta.
-#[derive(Clone, Debug)]
-struct BankRange {
-    points: Arc<CheckpointBank>,
-    start: u8,
-    len: u8,
-}
-
-impl BankRange {
-    fn points(&self) -> &[Checkpoint] {
-        &self.points.slice()[self.start as usize..self.start as usize + self.len as usize]
-    }
-}
-
-#[derive(Clone, Debug)]
-enum AnchorSnapshot {
-    Dense(BankRange),
-    Sparse(BankRange),
-    Many(Arc<AnchorStore>),
-}
-
-impl AnchorSnapshot {
-    fn one(dense: bool, points: Arc<CheckpointBank>, start: usize, len: usize) -> Self {
-        debug_assert!(start + len <= ANCHOR_CHUNK_POINTS && len > 0);
-        let range = BankRange { points, start: start as u8, len: len as u8 };
-        if dense { Self::Dense(range) } else { Self::Sparse(range) }
-    }
-
-    fn from_store(mut store: AnchorStore) -> Self {
-        if store.chunks.len() == 1 {
-            let chunk = store.chunks.pop().expect("one chunk");
-            Self::one(store.grid.is_some(), chunk.points, chunk.start, store.len)
-        } else { Self::Many(Arc::new(store)) }
-    }
-
-    fn len(&self) -> usize {
-        match self { Self::Dense(r) | Self::Sparse(r) => r.len as usize, Self::Many(store) => store.len }
-    }
-    fn position(&self, slot: usize) -> usize {
-        match self {
-            Self::Dense(r) => r.points()[0].at + slot * ANCHOR_SPACING,
-            Self::Sparse(r) => r.points()[slot].at,
-            Self::Many(store) => store.position(slot),
-        }
-    }
-    fn before(&self, at: usize) -> usize {
-        match self {
-            Self::Dense(r) => at.saturating_sub(r.points()[0].at).div_ceil(ANCHOR_SPACING).min(r.len as usize),
-            Self::Sparse(r) => r.points().partition_point(|point| point.at < at),
-            Self::Many(store) => store.before(at),
-        }
-    }
-    fn nearest(&self, at: usize) -> Option<CheckpointRef> {
-        if let Self::Many(store) = self { return store.index().nearest(at); }
-        let after = if at == usize::MAX { self.len() } else { self.before(at + 1) };
-        let slot = after.checked_sub(1)?;
-        let (Self::Dense(range) | Self::Sparse(range)) = self else { unreachable!() };
-        Some(CheckpointRef { points: Arc::clone(&range.points), slot: range.start as usize + slot, cached_position: self.position(slot) })
-    }
-    fn bounded(&self, first: usize, upto: usize) -> Option<Self> {
-        if let Self::Many(store) = self {
-            return if first <= store.position(0) && upto > store.position(store.len - 1) {
-                Some(self.clone())
-            } else { store.index().range(first, upto) };
-        }
-        let start = self.before(first);
-        let end = self.before(upto).max(start);
-        if start == end { return None; }
-        let (Self::Dense(range) | Self::Sparse(range)) = self else { unreachable!() };
-        let range = BankRange { points: Arc::clone(&range.points), start: (range.start as usize + start) as u8, len: (end - start) as u8 };
-        Some(if matches!(self, Self::Dense(_)) { Self::Dense(range) } else { Self::Sparse(range) })
-    }
-    fn into_store(self) -> AnchorStore {
-        let dense = matches!(&self, Self::Dense(_));
-        match self {
-            Self::Many(store) => Arc::unwrap_or_clone(store),
-            Self::Dense(range) | Self::Sparse(range) => {
-                let first = range.points()[0].at;
-                let len = range.len as usize;
-                let grid = dense.then_some(first);
-                AnchorStore { grid, len, stride: 0, chunks: vec![AnchorChunk { points: range.points, start: range.start as usize, end: len }] }
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct AnchorIndex<'a> {
-    grid: Option<usize>,
-    chunks: &'a [AnchorChunk],
-    len: usize,
-    /// Points per full chunk; zero when the layout is not proved uniform.
-    stride: u8,
-}
-
-#[cfg(test)]
-thread_local! { static TAIL_INDEX_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
-
-impl AnchorIndex<'_> {
-    fn locate(&self, slot: usize) -> (&AnchorChunk, usize) {
-        // A proved uniform span identifies the bank without reading an unrelated
-        // tail descriptor. Irregular live tails keep their constant-time check.
-        if self.stride != 0 {
-            let at = slot / self.stride as usize;
-            let chunk = &self.chunks[at];
-            return (chunk, chunk.start + slot - at * self.stride as usize);
-        }
-        // Live tails read the newest checkpoint. Chunking must not turn that
-        // lookup into a search through every earlier publication chunk.
-        #[cfg(test)]
-        TAIL_INDEX_READS.with(|reads| reads.set(reads.get() + 1));
-        let last = self.chunks.len() - 1;
-        let base = last.checked_sub(1).map_or(0, |i| self.chunks[i].end);
-        if slot >= base {
-            let chunk = &self.chunks[last];
-            return (chunk, chunk.start + slot - base);
-        }
-        let at = self.chunks.partition_point(|chunk| chunk.end <= slot);
-        let base = at.checked_sub(1).map_or(0, |i| self.chunks[i].end);
-        let chunk = &self.chunks[at];
-        (chunk, chunk.start + slot - base)
-    }
-
-    #[inline]
-    fn position(&self, slot: usize) -> usize {
-        if let Some(first) = self.grid { return first + slot * ANCHOR_SPACING; }
-        self.sparse_position(slot)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn sparse_position(&self, slot: usize) -> usize {
-        let (chunk, slot) = self.locate(slot);
-        chunk.points.point(slot).at
-    }
-
-    #[inline]
-    fn selected(&self, slot: usize) -> CheckpointRef {
-        let (chunk, local) = self.locate(slot);
-        CheckpointRef { points: Arc::clone(&chunk.points), slot: local, cached_position: self.position(slot) }
-    }
-
-    fn before(&self, at: usize) -> usize {
-        if let Some(first) = self.grid {
-            return at.saturating_sub(first).div_ceil(ANCHOR_SPACING).min(self.len);
-        }
-        let (mut low, mut high) = (0, self.len);
-        while low < high {
-            let mid = low + (high - low) / 2;
-            if self.position(mid) < at { low = mid + 1; } else { high = mid; }
-        }
-        low
-    }
-
-    fn range(&self, first: usize, upto: usize) -> Option<AnchorSnapshot> {
-        let start = self.before(first);
-        let end = self.before(upto).max(start);
-        if start == end { return None; }
-        Some(self.range_slots(start, end))
-    }
-
-    fn range_slots(&self, start: usize, end: usize) -> AnchorSnapshot {
-        debug_assert!(start < end);
-        let (begin, finish) = if self.stride != 0 {
-            (start / self.stride as usize, (end - 1) / self.stride as usize + 1)
-        } else {
-            (self.chunks.partition_point(|chunk| chunk.end <= start), self.chunks.partition_point(|chunk| chunk.end < end) + 1)
-        };
-        let mut base = begin.checked_sub(1).map_or(0, |i| self.chunks[i].end);
-        if finish == begin + 1 {
-            let chunk = &self.chunks[begin];
-            return AnchorSnapshot::one(self.grid.is_some(), Arc::clone(&chunk.points),
-                chunk.start + start - base, end - start);
-        }
-        let chunks = self.chunks[begin..finish].iter().map(|chunk| {
-            let selected = AnchorChunk { points: Arc::clone(&chunk.points),
-                start: chunk.start + start.saturating_sub(base), end: chunk.end.min(end) - start };
-            base = chunk.end;
-            selected
-        }).collect();
-        AnchorSnapshot::from_store(AnchorStore {
-            grid: self.grid.map(|first| first + start * ANCHOR_SPACING), chunks, len: end - start,
-            stride: if self.stride != 0 && start.is_multiple_of(self.stride as usize) { self.stride } else { 0 },
-        })
-    }
-
-    fn nearest(&self, at: usize) -> Option<CheckpointRef> {
-        let after = if at == usize::MAX { self.len } else { self.before(at + 1) };
-        after.checked_sub(1).map(|slot| self.selected(slot))
-    }
-}
-
-/// Combining the immutable selection and later publications is normally an
-/// ordered concatenation of chunks. Only overlapping sparse public writes merge.
-#[inline]
-fn combine(a: Option<AnchorSnapshot>, b: Option<AnchorSnapshot>) -> Option<AnchorSnapshot> {
-    let (a, b) = match (a, b) { (Some(a), Some(b)) => (a, b), (a, b) => return a.or(b) };
-    Some(merge_snapshots(a, b))
-}
-
-#[cold]
-#[inline(never)]
-fn merge_snapshots(a: AnchorSnapshot, b: AnchorSnapshot) -> AnchorSnapshot {
-    let mut left = a.into_store();
-    let right = b.into_store();
-    if left.position(left.len - 1) < right.position(0) {
-        left.extend(right);
-    } else {
-        let mut points: Vec<_> = (0..left.len).map(|slot| left.selected(slot)).chain((0..right.len).map(|slot| right.selected(slot))).collect();
-        points.sort_by_key(CheckpointRef::position);
-        points.dedup_by_key(|point| point.position());
-        left = AnchorStore::from_handles(points);
-    }
-    AnchorSnapshot::from_store(left)
-}
-
-fn dense_grid(points: &[Checkpoint]) -> Option<usize> {
-    let first = points.first()?.at;
-    (first % ANCHOR_SPACING == ANCHOR_SPACING - 1
-        && points.windows(2).all(|pair| pair[0].at.checked_add(ANCHOR_SPACING) == Some(pair[1].at)))
-        .then_some(first)
-}
-
-impl Clone for Anchors {
-    fn clone(&self) -> Self {
-        // A handle obtained before first publication must still observe it. Keep
-        // this memo shared for copies; empty row derivations need no allocation.
-        Self { held: std::sync::OnceLock::from(Arc::clone(self.held.get_or_init(Arc::default))), frozen: self.frozen.clone() }
-    }
-}
-
-impl Anchors {
-    /// The anchor at the latest row at or before absolute row `at`.
-    pub fn nearest(&self, at: usize) -> Option<CheckpointRef> {
-        let frozen = self.frozen.as_ref().and_then(|snapshot| snapshot.nearest(at));
-        let Some(store) = self.held.get() else { return frozen; };
-        let held = store.lock().expect("anchors lock");
-        let published = held.index().nearest(at);
-        match (frozen, published) {
-            (Some(a), Some(b)) => Some(if a.position() >= b.position() { a } else { b }),
-            (a, b) => a.or(b),
-        }
-    }
-
-    /// Keep a checkpoint. Ordered live appends touch only the open tail chunk.
-    pub fn keep(&self, checkpoint: impl Into<CheckpointRef>) {
-        let point = checkpoint.into();
-        if self.frozen_contains(point.position()) { return; }
-        let mut held = self.held.get_or_init(Arc::default).lock().expect("anchors lock");
-        let slot = held.before(point.position());
-        if slot == held.len { held.append(point); return; }
-        if held.position(slot) == point.position() { return; }
-        let mut points: Vec<_> = (0..held.len).map(|slot| held.selected(slot)).collect();
-        points.insert(slot, point);
-        *held = AnchorStore::from_handles(points);
-    }
-
-    /// Publish one pass in bounded chunks. Regular and sparse ordered appends
-    /// never scan old history; only overlapping writes merge their sorted points.
-    pub fn keep_all(&self, checkpoints: Vec<Checkpoint>) {
-        let mut incoming = checkpoints;
-        if incoming.is_empty() { return; }
-        if !incoming.windows(2).all(|pair| pair[0].at <= pair[1].at) { incoming.sort_by_key(|cp| cp.at); }
-        incoming.dedup_by_key(|cp| cp.at);
-        if self.frozen.as_ref().is_some_and(|snapshot| snapshot.position(snapshot.len() - 1) >= incoming[0].at) {
-            incoming.retain(|point| !self.frozen_contains(point.at));
-            if incoming.is_empty() { return; }
-        }
-        if incoming.len() == 1 { self.keep(incoming.pop().expect("one checkpoint")); return; }
-        let incoming = AnchorStore::from_points(incoming);
-        let mut held = self.held.get_or_init(Arc::default).lock().expect("anchors lock");
-        if held.len == 0 || held.position(held.len - 1) < incoming.position(0) {
-            held.extend(incoming);
-            return;
-        }
-        let mut merged = Vec::with_capacity(held.len + incoming.len);
-        let mut old = (0..held.len).peekable();
-        let mut new = (0..incoming.len).peekable();
-        while let (Some(&a), Some(&b)) = (old.peek(), new.peek()) {
-            match held.position(a).cmp(&incoming.position(b)) {
-                std::cmp::Ordering::Less => { merged.push(held.selected(a)); old.next(); }
-                std::cmp::Ordering::Greater => { merged.push(incoming.selected(b)); new.next(); }
-                std::cmp::Ordering::Equal => { merged.push(held.selected(a)); old.next(); new.next(); }
-            }
-        }
-        merged.extend(old.map(|slot| held.selected(slot)));
-        merged.extend(new.map(|slot| incoming.selected(slot)));
-        *held = AnchorStore::from_handles(merged);
-    }
-
-    fn frozen_contains(&self, at: usize) -> bool {
-        self.frozen.as_ref().is_some_and(|snapshot| {
-            let slot = snapshot.before(at);
-            slot < snapshot.len() && snapshot.position(slot) == at
-        })
-    }
-
-    /// Select only intersecting immutable chunks. Publication stays lazy: a
-    /// short selection needs neither a new mutex nor a heap chunk index.
-    pub(super) fn bounded(&self, first: usize, upto: usize) -> Anchors {
-        self.selection(first, upto, None).0
-    }
-
-    /// A row derivation reads its boundary and retained range from one publication
-    /// snapshot, under one lock. It need not reopen the same history for each.
-    #[inline(always)]
-    pub(super) fn selection(&self, first: usize, upto: usize, at: Option<usize>) -> (Anchors, Option<CheckpointRef>) {
-        let frozen = self.frozen.as_ref().and_then(|snapshot| snapshot.bounded(first, upto));
-        let mut nearest = at.and_then(|at| self.frozen.as_ref().and_then(|snapshot| snapshot.nearest(at)));
-        let published = self.held.get().and_then(|store| {
-            let held = store.lock().expect("anchors lock");
-            let index = held.index();
-            let start = index.before(first);
-            let boundary = at.and_then(|at| {
-                if first.checked_sub(1) == Some(at) {
-                    start.checked_sub(1).map(|slot| index.selected(slot))
-                } else { index.nearest(at) }
-            });
-            if let Some(point) = boundary {
-                if nearest.as_ref().is_none_or(|old| old.position() < point.position()) { nearest = Some(point); }
-            }
-            // No second position lookup when there is no anchor on the selected
-            // rows. This is the usual short-tail / short-interior derivation.
-            let end = if start == index.len || index.position(start) >= upto { start }
-                else { index.before(upto).max(start) };
-            (start < end).then(|| index.range_slots(start, end))
-        });
-        (Anchors { held: Default::default(), frozen: combine(frozen, published) }, nearest)
-    }
-
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        let frozen = self.frozen.as_ref().map_or(0, |snapshot| snapshot.len());
-        let Some(store) = self.held.get() else { return frozen; };
-        let held = store.lock().expect("anchors lock");
-        frozen + held.len
-    }
-
-}
-
-impl PartialEq for Anchors {
-    fn eq(&self, other: &Anchors) -> bool {
-        match (self.held.get(), other.held.get()) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => std::ptr::eq(self, other),
-            _ => false,
-        }
     }
 }
 
@@ -736,9 +302,9 @@ impl ComputedMeta {
     }
 
     /// Frame copies share today's immutable prefix and publish independently.
-    pub(super) fn forked(&self, origin: usize) -> Self {
+    pub(super) fn forked(&self, origin: usize) -> Result<Self> {
         let upto = origin.saturating_add(self.valid_rows).saturating_sub(1);
-        self.with_anchors(self.anchors.bounded(0, upto))
+        Ok(self.with_anchors(self.anchors.bounded(0, upto)?))
     }
 }
 
@@ -762,10 +328,11 @@ impl DataFrame {
     /// Keep `anchors` as anchors of cached column `name`'s history ([`Anchors`]): the
     /// checkpoints a computation over its whole history passed. No-op for an untracked
     /// column.
-    pub fn keep_computed_anchors(&self, name: &str, anchors: Vec<Checkpoint>) {
+    pub fn keep_computed_anchors(&self, name: &str, anchors: Vec<Checkpoint>) -> Result<()> {
         if let Some(meta) = self.computed.get(name) {
-            meta.anchors.keep_all(anchors);
+            meta.anchors.keep_all(anchors)?;
         }
+        Ok(())
     }
 
     /// The checkpoint of cached column `name`'s history, if it keeps one.
@@ -783,12 +350,14 @@ impl DataFrame {
     /// formed, the error that prevented it, if any (`Err`). A checkpoint covers rows before
     /// the ones the frame keeps after the coming drop, so it is set before it. No-op for an
     /// untracked column.
-    pub fn set_computed_checkpoint(&mut self, name: &str, checkpoint: std::result::Result<Checkpoint, Option<VolasError>>) {
+    pub fn set_computed_checkpoint(&mut self, name: &str, checkpoint: std::result::Result<Checkpoint, Option<VolasError>>) -> Result<()> {
         if let Some(meta) = self.computed.get_mut(name) {
             let is_raw = checkpoint.as_ref().is_ok_and(Checkpoint::has_raw_rows);
-            let was_raw = meta.record_checkpoint(checkpoint.map(CheckpointRef::from));
+            let checkpoint = match checkpoint { Ok(point) => Ok(point.try_into()?), Err(error) => Err(error) };
+            let was_raw = meta.record_checkpoint(checkpoint);
             self.adjust_raw_checkpoints(was_raw, is_raw);
         }
+        Ok(())
     }
 
     /// Why cached column `name` keeps no checkpoint of its history, if an error prevented
@@ -800,17 +369,51 @@ impl DataFrame {
     /// Keep `checkpoint` as the one cached column `name`'s history will need at the next
     /// drop of the head (see [`take_computed_pending`](Self::take_computed_pending)); a
     /// change to the rows it covers drops it. No-op for an untracked column.
-    pub fn set_computed_pending(&mut self, name: &str, checkpoint: Option<Checkpoint>) {
+    pub fn set_computed_pending(&mut self, name: &str, checkpoint: Option<Checkpoint>) -> Result<()> {
         if let Some(meta) = self.computed.get_mut(name) {
-            meta.pending = checkpoint.map(CheckpointRef::from);
+            meta.pending = checkpoint.map(CheckpointRef::try_from).transpose()?;
         }
+        Ok(())
+    }
+
+    /// Install an already materialized pending checkpoint.
+    #[doc(hidden)]
+    pub fn set_computed_pending_ref(&mut self, name: &str, checkpoint: Option<CheckpointRef>) {
+        if let Some(meta) = self.computed.get_mut(name) {
+            meta.pending = checkpoint;
+        }
+    }
+
+    /// Replace the empty anchors of a newly installed cached column.
+    #[doc(hidden)]
+    pub fn install_computed_anchors(&mut self, name: &str, anchors: Anchors) {
+        if let Some(meta) = self.computed.get_mut(name) {
+            meta.anchors = anchors;
+        }
+    }
+
+    /// Publish anchors only after committing their cached values and endpoints.
+    #[doc(hidden)]
+    pub fn update_computed_anchors_with<T>(
+        &mut self, name: &str, anchors: Vec<Checkpoint>, commit: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        if anchors.is_empty() { return commit(self); }
+        let owner = self.computed.get(name).ok_or_else(|| VolasError::ColumnNotFound(name.to_owned()))?.anchors.try_share()?;
+        owner.keep_all_after(anchors, || commit(self))
     }
 
     /// The pending checkpoint of cached column `name` as of absolute row `at`, taken out,
     /// if it has one there; one as of another row stays.
-    pub fn take_computed_pending(&mut self, name: &str, at: usize) -> Option<Checkpoint> {
-        let meta = self.computed.get_mut(name)?;
-        meta.pending.take_if(|p| p.position() == at).map(CheckpointRef::into_owned)
+    pub fn take_computed_pending(&mut self, name: &str, at: usize) -> Result<Option<Checkpoint>> {
+        let Some(meta) = self.computed.get_mut(name) else { return Ok(None); };
+        let Some(point) = meta.pending.take_if(|point| point.position() == at) else { return Ok(None); };
+        match point.take_owned_in(&mut MemoryBudget::host_default()) {
+            Ok(point) => Ok(Some(point)),
+            Err((error, point)) => {
+                meta.pending = Some(point);
+                Err(error)
+            }
+        }
     }
 
     /// Promote the captured boundary at `at` into retained history.
@@ -851,15 +454,63 @@ impl DataFrame {
         state: Option<Vec<f64>>,
         before_last: Option<Vec<f64>>,
     ) -> Result<()> {
-        self.continue_computed_buffers(name, from, tail,
-            state.map(StateBuffer::from), before_last.map(StateBuffer::from))
+        let before_last = before_last.filter(|_| self.height > 1 && state.is_some());
+        let state = state.filter(|_| self.height > 0);
+        self.continue_computed_with(name, from, tail, |resident| {
+            Ok((StateBuffer::word_pair([state, before_last], resident)?, None))
+        })
     }
 
-    /// Publish replayed values with their resident cache endpoints.
+    /// Publish a continued tail with its already admitted cache endpoints.
     #[doc(hidden)]
     pub fn continue_computed_buffers(
         &mut self, name: &str, from: usize, tail: &Column,
         state: Option<StateBuffer>, before_last: Option<StateBuffer>,
+    ) -> Result<()> {
+        let before_last = before_last.filter(|_| self.height > 1 && state.is_some());
+        let state = state.filter(|_| self.height > 0);
+        self.continue_computed_with(name, from, tail, |_| Ok(([state, before_last], None)))
+    }
+
+    /// Stage both terminal copies and the pending checkpoint together before writing the tail.
+    #[doc(hidden)]
+    pub fn continue_computed_replay(
+        &mut self, name: &str, from: usize, tail: &Column, states: [Option<&StateWords>; 2],
+        pending: Option<&Checkpoint>, budget: &mut MemoryBudget,
+    ) -> Result<()> {
+        let [state, before] = states;
+        let before = before.filter(|_| self.height > 1 && state.is_some());
+        let state = state.filter(|_| self.height > 0);
+        let sources = [state, before, pending.and_then(|point| point.state.as_ref())];
+        let sources_bytes = sources.iter().enumerate().filter_map(|(i, words)| {
+            let words = (*words)?;
+            (!sources[..i].iter().flatten().any(|prior| prior.identity() == words.identity()))
+                .then(|| words.allocated_bytes())
+        }).sum::<u128>();
+        let copies = sources[..2].iter().flatten().map(|words| {
+            StateBuffer::FROZEN_HEADER_BYTES as u128 + words.len() as u128 * 8
+        }).sum::<u128>();
+        let raw = pending.map_or(0, Checkpoint::raw_copy_bytes);
+        let header = pending.map_or(0, |_| CheckpointRef::HEADER_BYTES as u128);
+        self.continue_computed_with(name, from, tail, |resident| {
+            let resident = resident + sources_bytes + tail.storage_bytes() + raw;
+            let mut workspace = StateWorkspace::admit("checkpoint replay publication", resident, copies + raw + header, budget)?;
+            let mut copy = |words: Option<&[f64]>| words.map(|words| StateBuffer::copy_words_in(words, &mut workspace)).transpose();
+            let states = [copy(state.map(|words| &**words))?, copy(before.map(|words| &**words))?];
+            let pending = pending.map(|point| {
+                let at = point.at;
+                let mut reservation = workspace.claim(1, raw + header)?;
+                let point = point.copy_reserved(&mut reservation)?;
+                let points = reservation.share(CheckpointBank::One(point))?;
+                Ok::<_, VolasError>(CheckpointRef { points, slot: 0, cached_position: at })
+            }).transpose()?;
+            Ok((states, pending))
+        })
+    }
+
+    fn continue_computed_with(
+        &mut self, name: &str, from: usize, tail: &Column,
+        stage: impl FnOnce(u128) -> Result<([Option<StateBuffer>; 2], Option<CheckpointRef>)>,
     ) -> Result<()> {
         let pos = self
             .column_pos(name)
@@ -872,6 +523,7 @@ impl DataFrame {
                 self.height
             )));
         }
+        let ([state, before_last], pending) = stage(self.computed[name].state_bytes())?;
         self.columns[pos].write_rows(from, tail)?;
         let origin = self.origin;
         let height = self.height;
@@ -881,95 +533,12 @@ impl DataFrame {
         // a state describes the last row: a frame without rows carries none
         let last = meta.last_valid(origin);
         meta.state_at = last.unwrap_or(origin);
-        meta.state_before_last = before_last.filter(|_| height > 1 && state.is_some());
-        meta.state = state.filter(|_| last.is_some());
+        meta.state_before_last = before_last;
+        meta.state = state;
+        if let Some(point) = pending { meta.pending = Some(point); }
         #[cfg(debug_assertions)]
         self.debug_check();
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod chunk_index_tests {
-    use super::*;
-    fn point(i: usize, width: usize) -> Checkpoint {
-        Checkpoint::with_state((i + 1) * ANCHOR_SPACING - 1, vec![i as f64; width])
-    }
-
-    #[test]
-    fn a_uniform_index_does_not_read_an_unrelated_tail_to_locate_a_bank() {
-        let store = AnchorStore::from_points((0..300).map(|i| point(i, 1)).collect());
-        assert_ne!(store.stride, 0);
-        TAIL_INDEX_READS.with(|reads| reads.set(0));
-        for slot in [0, 127, 128, 299] {
-            assert_eq!(store.selected(slot).state.as_ref().unwrap()[0], slot as f64);
-        }
-        assert_eq!(TAIL_INDEX_READS.with(std::cell::Cell::get), 0,
-            "the cached uniform span already identifies the target bank");
-    }
-
-    #[test]
-    fn uniform_chunks_cache_their_span_and_shared_partial_tails_invalidate_it() {
-        let mut store = AnchorStore::from_points((0..300).map(|i| point(i, 1)).collect());
-        assert_eq!(store.stride as usize, ANCHOR_CHUNK_POINTS);
-        assert_eq!(store.index().stride, store.stride);
-        let held = store.selected(299);
-        store.append(point(300, 1).into());
-        assert_eq!(store.stride, 0);
-        assert_eq!(held.state.as_ref().unwrap()[0], 299.);
-        assert_eq!(store.selected(300).state.as_ref().unwrap()[0], 300.);
-    }
-
-    #[test]
-    fn variable_widths_clipping_and_partial_batch_extensions_invalidate_the_span() {
-        assert_eq!(AnchorStore::from_points(vec![]).stride, 0);
-        let mixed = AnchorStore::from_points((0..300).map(|i| point(i, if i < 128 { 1 } else { 4097 })).collect());
-        assert_eq!(mixed.stride, 0);
-        let mut store = AnchorStore::from_points((0..256).map(|i| point(i, 1)).collect());
-        store.extend(AnchorStore::from_points((256..300).map(|i| point(i, 1)).collect()));
-        assert_eq!(store.stride as usize, ANCHOR_CHUNK_POINTS);
-        let AnchorSnapshot::Many(clipped) = store.index().range_slots(96, 290) else { panic!("multiple chunks") };
-        assert_eq!(clipped.stride, 0);
-        assert_eq!(clipped.selected(0).state.as_ref().unwrap()[0], 96.);
-        store.extend(AnchorStore::from_points((300..344).map(|i| point(i, 1)).collect()));
-        assert_eq!(store.stride, 0);
-        assert_eq!(store.selected(343).state.as_ref().unwrap()[0], 343.);
-    }
-}
-
-#[cfg(test)]
-mod storage_edge_tests {
-    use super::*;
-
-    fn point(i: usize, width: usize, sparse: bool) -> Checkpoint {
-        Checkpoint::with_state(if sparse { i * 513 + 11 } else { (i + 1) * ANCHOR_SPACING - 1 },
-            vec![i as f64; width])
-    }
-
-    #[test]
-    fn an_unshared_full_tail_opens_a_new_bank_at_both_capacity_limits() {
-        for (count, width) in [(ANCHOR_CHUNK_POINTS, 1), (6, 1200)] {
-            let mut store = AnchorStore::from_points((0..count).map(|i| point(i, width, false)).collect());
-            let old = std::ptr::from_ref(store.chunks[0].points.point(count - 1));
-            store.append(point(count, width, false).into());
-            assert_eq!(store.chunks.len(), 2);
-            assert_eq!(std::ptr::from_ref(&*store.selected(count - 1)), old);
-            assert_eq!(store.selected(count).state.as_ref().unwrap()[0], count as f64);
-        }
-    }
-
-    #[test]
-    fn collapsing_a_single_bank_index_preserves_its_offset_and_identity() {
-        for sparse in [false, true] {
-            let parent = AnchorStore::from_points((0..8).map(|i| point(i, 1, sparse)).collect());
-            let first = parent.selected(3);
-            let selected = AnchorStore::from_handles((3..5).map(|i| parent.selected(i)).collect());
-            let snapshot = AnchorSnapshot::from_store(selected);
-            assert_eq!(snapshot.len(), 2);
-            assert!(snapshot.nearest(first.position() - 1).is_none());
-            assert!(std::ptr::eq(&*snapshot.nearest(first.position()).unwrap(), &*first));
-            assert_eq!(snapshot.nearest(usize::MAX).unwrap().position(), parent.position(4));
-        }
     }
 }
 
@@ -983,7 +552,7 @@ mod pending_read_cost_tests {
         frame.set_computed("ema", Arc::new(()), super::super::Reach {
             lookback: 2, resume: 0, continuation: 2, history: History::Carried,
         }).unwrap();
-        frame.set_computed_pending("ema", Some(Checkpoint::with_state(2, vec![42.0])));
+        frame.set_computed_pending("ema", Some(Checkpoint::with_state(2, vec![42.0].try_into().unwrap()))).unwrap();
         BANK_READS.with(|reads| reads.set(0));
         assert!(frame.has_computed_pending("ema", 2));
         assert!(!frame.has_computed_pending("ema", 3));

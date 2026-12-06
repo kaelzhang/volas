@@ -114,7 +114,7 @@ impl PyDataFrame {
                 if index.is_some() || dtype.is_some() || window.is_some() || time_frame.is_some() {
                     source.read()?;
                 }
-                (source.revision(), source.copy())
+                (source.revision(), source.copy()?)
             };
             let inner = staged.project_staged(&cols)?;
             let (projected_inner, projected_tf) = if time_frame.is_some() || index.is_some() || dtype.is_some() {
@@ -147,7 +147,7 @@ impl PyDataFrame {
             {
                 // `DataFrame(other)` takes exactly one snapshot, including
                 // window, staleness and time-frame continuation state.
-                return Ok(source.copy());
+                return source.copy();
             }
             let df = if index.is_some() || dtype.is_some() {
                 // Re-labelled or re-typed: a new series of the visible rows' data columns.
@@ -164,7 +164,7 @@ impl PyDataFrame {
                     // Re-windowing or re-framing an unbounded source reads its rows.
                     source.read()?;
                 }
-                source.inner.clone()
+                source.inner.try_clone().map_err(pyerr)?
             };
             (df, if time_frame.is_some() { None } else { source.tf.clone() })
         };

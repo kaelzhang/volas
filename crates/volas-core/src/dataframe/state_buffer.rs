@@ -1,0 +1,340 @@
+//! Physical storage for a carried state, including its share and heap capacity.
+
+use std::alloc::Layout;
+use std::any::Any;
+use std::fmt;
+
+use crate::materialization::{
+    state::{share_bytes, StateCharge, StateShare}, MemoryBudget, StateWorkspace,
+};
+use crate::{Result, VolasError};
+
+/// A carried state, shared on frame slices and reusable as step scratch.
+#[derive(Clone)]
+pub struct StateBuffer(StateShare<StateStorage>);
+
+enum StateStorage {
+    Words(Vec<f64>),
+    Live { buffer: Box<dyn ErasedState>, bytes: u128 },
+}
+
+/// A borrowed or explicitly materialized snapshot.
+pub struct StateSnapshot<'a>(SnapshotWords<'a>);
+
+enum SnapshotWords<'a> {
+    Borrowed(&'a [f64]),
+    Owned { words: Vec<f64>, _charge: StateCharge },
+}
+
+impl std::ops::Deref for StateSnapshot<'_> {
+    type Target = [f64];
+
+    fn deref(&self) -> &[f64] {
+        match &self.0 {
+            SnapshotWords::Borrowed(words) => words,
+            SnapshotWords::Owned { words, .. } => words,
+        }
+    }
+}
+
+impl AsRef<[f64]> for StateSnapshot<'_> {
+    fn as_ref(&self) -> &[f64] { self }
+}
+
+impl StateSnapshot<'_> {
+    /// Transfer the result to a consumer that manages its own memory budget.
+    pub fn into_owned(self) -> Vec<f64> {
+        match self.0 {
+            SnapshotWords::Borrowed(words) => words.to_vec(),
+            SnapshotWords::Owned { words, .. } => words,
+        }
+    }
+}
+
+impl fmt::Debug for StateBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0.get() {
+            StateStorage::Words(words) => f.debug_tuple("StateBuffer").field(words).finish(),
+            StateStorage::Live { .. } => f.write_str("StateBuffer(live continuation state)"),
+        }
+    }
+}
+
+/// A fixed-size header for directive activity. Its owned heap storage is
+/// provided by core and cannot grow through the slice given to the initializer.
+#[doc(hidden)]
+pub trait LiveState: Copy + Send + Sync + 'static {
+    type Item: Copy + Default + Send + Sync;
+
+    fn snapshot_len(&self) -> usize;
+    fn write_snapshot(&self, storage: &[Self::Item], output: &mut [f64]);
+}
+
+trait ErasedState: Any + Send + Sync {
+    fn snapshot_len(&self) -> usize;
+    fn write_snapshot(&self, output: &mut [f64]);
+}
+
+struct LiveBuffer<T: LiveState> {
+    state: Option<T>,
+    storage: Vec<T::Item>,
+}
+
+fn vec_bytes<T>(values: &Vec<T>) -> u128 {
+    values.capacity() as u128 * size_of::<T>() as u128
+}
+
+impl<T: LiveState> ErasedState for LiveBuffer<T> {
+    fn snapshot_len(&self) -> usize { self.state.expect("initialized state").snapshot_len() }
+    fn write_snapshot(&self, output: &mut [f64]) { self.state.expect("initialized state").write_snapshot(&self.storage, output); }
+}
+
+impl StateBuffer {
+    /// Allocation layout of the frozen state holder, separate from its payload.
+    #[doc(hidden)]
+    pub const FROZEN_HEADER_BYTES: usize = share_bytes::<StateStorage>();
+
+    /// The frozen words already resident in this buffer.
+    pub fn words(&self) -> Option<&[f64]> {
+        match self.0.get() {
+            StateStorage::Words(words) => Some(words),
+            StateStorage::Live { .. } => None,
+        }
+    }
+
+    /// Explicitly encode a live state, borrowing existing frozen words.
+    pub fn snapshot(&self, resident: u128, budget: &mut MemoryBudget) -> Result<StateSnapshot<'_>> {
+        if let Some(words) = self.words() {
+            return Ok(StateSnapshot(SnapshotWords::Borrowed(words)));
+        }
+        self.copy_snapshot(resident, budget)
+    }
+
+    pub(super) fn copy_snapshot(&self, resident: u128, budget: &mut MemoryBudget) -> Result<StateSnapshot<'static>> {
+        let bytes = self.snapshot_bytes();
+        let accounted = budget.owns_state(&self.0);
+        let resident = resident.saturating_add(if accounted { 0 } else { self.allocated_bytes() });
+        let mut workspace = StateWorkspace::admit("continuation snapshot", resident, bytes, budget)?;
+        self.snapshot_vec(&mut workspace)
+    }
+
+    pub(crate) fn snapshot_vec(&self, workspace: &mut StateWorkspace) -> Result<StateSnapshot<'static>> {
+        let len = match self.0.get() {
+            StateStorage::Words(words) => words.len(),
+            StateStorage::Live { buffer, .. } => buffer.snapshot_len(),
+        };
+        let mut reservation = workspace.claim(len, len as u128 * 8)?;
+        let mut words = reservation.alloc_vec(len)?;
+        words.resize(len, 0.0);
+        match self.0.get() {
+            StateStorage::Words(source) => words.copy_from_slice(source),
+            StateStorage::Live { buffer, .. } => buffer.write_snapshot(&mut words),
+        }
+        Ok(StateSnapshot(SnapshotWords::Owned { words, _charge: reservation.charge() }))
+    }
+
+    pub(crate) fn snapshot_bytes(&self) -> u128 {
+        let len = match self.0.get() {
+            StateStorage::Words(words) => words.len(),
+            StateStorage::Live { buffer, .. } => buffer.snapshot_len(),
+        };
+        len as u128 * 8
+    }
+
+    #[doc(hidden)]
+    pub fn word_pair(
+        words: [Option<Vec<f64>>; 2], resident: u128,
+    ) -> Result<[Option<Self>; 2]> {
+        Self::word_pair_in_budget(words, resident, &mut MemoryBudget::host_default())
+    }
+
+    /// Adopt already reserved words into the budget of their frozen owners.
+    #[doc(hidden)]
+    pub fn word_pair_in_budget(
+        words: [Option<Vec<f64>>; 2], resident: u128, budget: &mut MemoryBudget,
+    ) -> Result<[Option<Self>; 2]> {
+        let bytes = words.iter().flatten().map(|words| Self::FROZEN_HEADER_BYTES as u128 + vec_bytes(words)).sum();
+        let mut workspace = StateWorkspace::admit("frozen continuation state", resident, bytes, budget)?;
+        let [state, before] = words;
+        Ok([
+            state.map(|words| Self::from_words_in(words, &mut workspace)).transpose()?,
+            before.map(|words| Self::from_words_in(words, &mut workspace)).transpose()?,
+        ])
+    }
+
+    /// Attach already reserved words to a charged owner in the same workspace.
+    #[doc(hidden)]
+    pub fn from_words_in(words: Vec<f64>, workspace: &mut StateWorkspace) -> Result<Self> {
+        let mut reservation = workspace.claim(words.len(), Self::FROZEN_HEADER_BYTES as u128 + vec_bytes(&words))?;
+        reservation.adopt_vec(&words)?;
+        let state = reservation.share(StateStorage::Words(words))?;
+        Ok(Self(state))
+    }
+
+    pub(super) fn copy_words_in(words: &[f64], workspace: &mut StateWorkspace) -> Result<Self> {
+        let mut reservation = workspace.claim(words.len(), Self::FROZEN_HEADER_BYTES as u128 + size_of_val(words) as u128)?;
+        let mut copy = reservation.alloc_vec(words.len())?;
+        copy.extend_from_slice(words);
+        reservation.share(StateStorage::Words(copy)).map(Self)
+    }
+
+    pub(super) fn scratch_words(
+        slot: &mut Option<Self>, len: usize, resident: u128,
+    ) -> Result<&mut [f64]> {
+        let prior = slot.as_ref().map_or(0, Self::allocated_bytes);
+        let reusable = slot.as_mut().and_then(Self::words_mut).is_some_and(|words| words.len() == len);
+        let resident = resident.saturating_add(prior);
+        if reusable {
+            MemoryBudget::host_default().check_transient(len, resident, "continuation scratch")?;
+        } else {
+            *slot = Some(Self::make_scratch_words(len, resident)?);
+        }
+        Ok(slot.as_mut().and_then(Self::words_mut).expect("exclusive word scratch"))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn make_scratch_words(len: usize, resident: u128) -> Result<Self> {
+        let bytes = Self::FROZEN_HEADER_BYTES as u128 + len as u128 * 8;
+        let mut workspace = StateWorkspace::admit(
+            "continuation scratch", resident, bytes, &mut MemoryBudget::host_default(),
+        )?;
+        let mut reservation = workspace.claim(len, bytes)?;
+        let mut words = reservation.alloc_vec(len)?;
+        words.resize(len, 0.0);
+        let state = reservation.share(StateStorage::Words(words))?;
+        Ok(Self(state))
+    }
+
+    fn words_mut(&mut self) -> Option<&mut [f64]> {
+        match self.0.get_mut()? {
+            StateStorage::Words(words) => Some(words),
+            StateStorage::Live { .. } => None,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn live<T: LiveState>(&self) -> Option<&T> {
+        let StateStorage::Live { buffer, .. } = self.0.get() else { return None; };
+        (buffer.as_ref() as &dyn Any).downcast_ref::<LiveBuffer<T>>()?.state.as_ref()
+    }
+
+    /// Bytes in the holder and the inline header of a fixed-size activity.
+    #[doc(hidden)]
+    pub const fn live_bytes<T: LiveState>() -> usize {
+        Self::FROZEN_HEADER_BYTES + size_of::<LiveBuffer<T>>()
+    }
+
+    /// Complete reserved capacity, including a heap-backed activity's storage.
+    #[doc(hidden)]
+    pub fn allocated_bytes(&self) -> u128 {
+        match self.0.get() {
+            StateStorage::Words(words) => Self::FROZEN_HEADER_BYTES as u128 + vec_bytes(words),
+            StateStorage::Live { bytes, .. } => *bytes,
+        }
+    }
+
+    /// The total for physically distinct holders. Repeated references are free.
+    #[doc(hidden)]
+    pub fn resident_bytes<const N: usize>(states: [Option<&Self>; N]) -> u128 {
+        states.iter().enumerate().filter_map(|(i, state)| {
+            let state = (*state)?;
+            (!states[..i].iter().flatten().any(|prior| {
+                prior.0.identity() == state.0.identity()
+            })).then(|| state.allocated_bytes())
+        }).sum()
+    }
+
+    /// Peak slot cost including the previous allocation during a COW write.
+    #[doc(hidden)]
+    pub fn stage_bytes<T: LiveState>(slot: &mut Option<Self>, count: usize) -> Result<u128> {
+        let prior = slot.as_ref().map_or(0, Self::allocated_bytes);
+        if Self::reusable::<T>(slot, count) {
+            return Ok(prior);
+        }
+        let heap = Layout::array::<T::Item>(count)
+            .map_err(|_| VolasError::Memory("continuation state capacity overflows".into()))?;
+        Ok(prior + Self::live_bytes::<T>() as u128 + heap.size() as u128)
+    }
+
+    fn reusable<T: LiveState>(slot: &mut Option<Self>, count: usize) -> bool {
+        slot.as_mut().and_then(Self::live_mut::<T>).is_some_and(|buffer| buffer.storage.len() == count)
+    }
+
+    /// Borrow already admitted fixed storage for a warm step. No capacity is
+    /// acquired, and the current budget must still cover the resident peak.
+    #[doc(hidden)]
+    #[inline]
+    pub fn reuse_fixed<'a, T: LiveState<Item = ()>>(
+        slot: &'a mut Option<Self>, resident: u128, budget: &MemoryBudget,
+    ) -> Result<Option<&'a mut T>> {
+        let Some(state) = slot else { return Ok(None); };
+        let occupied = if budget.owns_state(&state.0) { 0 } else { state.allocated_bytes() };
+        let Some(buffer) = state.live_mut::<T>().filter(|buffer| buffer.storage.is_empty()) else { return Ok(None); };
+        budget.check_transient(1, resident.saturating_add(occupied), "live continuation state")?;
+        Ok(buffer.state.as_mut())
+    }
+
+    /// Initialize an admitted activity. The callback cannot acquire or replace
+    /// the storage. A refusal or failed allocation leaves the old slot intact.
+    #[doc(hidden)]
+    pub fn stage_live<'a, T: LiveState>(
+        slot: &'a mut Option<Self>, count: usize, workspace: &mut StateWorkspace, init: impl FnOnce(&mut [T::Item]) -> T,
+    ) -> Result<&'a mut T> {
+        let bytes = Self::stage_bytes::<T>(slot, count)?;
+        let prior = slot.as_ref().map_or(0, Self::allocated_bytes);
+        let resident = slot.as_ref().filter(|state| !workspace.owns(&state.0)).map_or(0, Self::allocated_bytes);
+        let mut reservation = workspace.claim_with_resident(count, bytes - prior, resident)?;
+        if !Self::reusable::<T>(slot, count) {
+            let mut storage = reservation.alloc_vec(count)?;
+            storage.resize(count, T::Item::default());
+
+            // Allocate both holders before running the initializer. The
+            // temporary header cannot escape uninitialized.
+            let bytes = Self::live_bytes::<T>() as u128 + vec_bytes(&storage);
+            let buffer = reservation.alloc_box(LiveBuffer { state: None::<T>, storage })?;
+            let state = reservation.share(StateStorage::Live { buffer, bytes })?;
+            let mut candidate = Self(state);
+            let buffer = candidate.live_mut::<T>().expect("new exclusive state slot");
+            buffer.state = Some(init(&mut buffer.storage));
+            *slot = Some(candidate);
+        } else {
+            let buffer = slot.as_mut().and_then(Self::live_mut::<T>).expect("exclusive state slot");
+            buffer.state = Some(init(&mut buffer.storage));
+        }
+        let buffer = slot.as_mut().and_then(Self::live_mut::<T>).expect("initialized state slot");
+        Ok(buffer.state.as_mut().expect("initialized state"))
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_released(&self) -> impl Fn() -> bool + use<> {
+        self.0.is_released()
+    }
+
+    fn live_mut<T: LiveState>(&mut self) -> Option<&mut LiveBuffer<T>> {
+        let StateStorage::Live { buffer, .. } = self.0.get_mut()? else { return None; };
+        (buffer.as_mut() as &mut dyn Any).downcast_mut()
+    }
+}
+
+impl TryFrom<Vec<f64>> for StateBuffer {
+    type Error = VolasError;
+
+    fn try_from(words: Vec<f64>) -> Result<Self> {
+        let mut budget = MemoryBudget::host_default();
+        let mut workspace = StateWorkspace::admit(
+            "frozen continuation state", 0, Self::FROZEN_HEADER_BYTES as u128 + vec_bytes(&words), &mut budget,
+        )?;
+        Self::from_words_in(words, &mut workspace)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_declined_scratch_request_keeps_the_snapshot_slot_empty() {
+    let mut scratch = None;
+    let resident = MemoryBudget::host_default().limit();
+    let result = StateBuffer::scratch_words(&mut scratch, 1, resident);
+    assert!(matches!(result, Err(VolasError::Memory(_))));
+    assert!(scratch.is_none());
+}

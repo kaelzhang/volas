@@ -115,6 +115,27 @@ impl Replay for NoReplay {
 }
 
 #[test]
+fn a_declined_anchor_directory_leaves_compaction_unpublished() {
+    let count = volas_core::dataframe::ANCHOR_CHUNK_POINTS + 4;
+    let mut frame = DataFrame::new(vec!["cache".into()], vec![Column::f64(vec![1.0; count])], None).unwrap();
+    let reach = Reach { lookback: 0, resume: 0, continuation: 0, history: History::Carried };
+    frame.set_computed("cache", Arc::new(()), reach).unwrap();
+    let points = (0..count - 1).map(|at| Checkpoint::with_state(at, vec![1.0].try_into().unwrap())).collect();
+    frame.keep_computed_anchors("cache", points).unwrap();
+    let before = frame.continuation().unwrap();
+
+    // The computed map reserves first, then the selected directory's workspace.
+    let (result, fired) = fail_alloc(1, 1, || frame.compact_tail(count - 1, &NoReplay));
+    assert!(fired);
+    assert!(matches!(result, Err(VolasError::Memory(message)) if message.contains("selected anchor directory")));
+    assert_eq!(frame.continuation().unwrap(), before);
+    assert_eq!(frame.height(), count);
+    assert_eq!(frame.computed_anchors_ref("cache").unwrap().nearest(count - 2).unwrap().at, count - 2);
+    frame.compact_tail(count - 1, &NoReplay).unwrap();
+    assert_eq!(frame.height(), count - 1);
+}
+
+#[test]
 fn compact_tail_mid_column_alloc_failure_leaves_frame_and_columns_unchanged() {
     let sole_f64_vals: Vec<f64> = (0..8).map(|i| i as f64).collect();
     let sole_f32_vals: Vec<f32> = (0..8).map(|i| (i * 2) as f32).collect();
@@ -308,23 +329,23 @@ fn compact_tail_with_checkpoints_atomicity_and_transitions() {
     for name in ["ema_promote", "ema_set", "ema_lost", "ema_mismatch"] {
         frame.set_computed(name, Arc::new(()), reach).unwrap();
     }
-    let old_promote = Checkpoint::with_state(1, vec![1.0]);
-    let pending_state = volas_core::StateWords::from(vec![30.0]);
+    let old_promote = Checkpoint::with_state(1, vec![1.0].try_into().unwrap());
+    let pending_state = volas_core::StateWords::try_from(vec![30.0]).unwrap();
     let pending_ptr = pending_state.as_ptr();
-    let old_set = Checkpoint::with_state(1, vec![2.0]);
-    let old_lost = Checkpoint::with_state(1, vec![3.0]);
-    let old_mismatch = Checkpoint::with_state(1, vec![4.0]);
+    let old_set = Checkpoint::with_state(1, vec![2.0].try_into().unwrap());
+    let old_lost = Checkpoint::with_state(1, vec![3.0].try_into().unwrap());
+    let old_mismatch = Checkpoint::with_state(1, vec![4.0].try_into().unwrap());
 
-    frame.set_computed_checkpoint("ema_promote", Ok(old_promote.clone()));
-    frame.set_computed_pending("ema_promote", Some(Checkpoint::with_state(3, pending_state)));
-    frame.set_computed_checkpoint("ema_set", Ok(old_set.clone()));
-    frame.set_computed_checkpoint("ema_lost", Ok(old_lost.clone()));
-    frame.set_computed_checkpoint("ema_mismatch", Ok(old_mismatch.clone()));
+    frame.set_computed_checkpoint("ema_promote", Ok(old_promote.clone())).unwrap();
+    frame.set_computed_pending("ema_promote", Some(Checkpoint::with_state(3, pending_state))).unwrap();
+    frame.set_computed_checkpoint("ema_set", Ok(old_set.clone())).unwrap();
+    frame.set_computed_checkpoint("ema_lost", Ok(old_lost.clone())).unwrap();
+    frame.set_computed_checkpoint("ema_mismatch", Ok(old_mismatch.clone())).unwrap();
 
     let updates = || {
         vec![
             ("ema_promote".into(), CompactionCheckpoint::PromotePending { at: 3 }),
-            ("ema_set".into(), CompactionCheckpoint::Set(Ok(Checkpoint::with_state(3, vec![20.0])))),
+            ("ema_set".into(), CompactionCheckpoint::Set(Ok(Checkpoint::with_state(3, vec![20.0].try_into().unwrap())))),
             (
                 "ema_lost".into(),
                 CompactionCheckpoint::Set(Err(Some(VolasError::Value("lost history".into())))),
@@ -370,7 +391,7 @@ fn compact_tail_with_checkpoints_atomicity_and_transitions() {
     let promoted = frame.computed_checkpoint("ema_promote").unwrap();
     assert_eq!(promoted.at, 3);
     assert_eq!(promoted.state.as_ref().unwrap().as_ptr(), pending_ptr);
-    assert_eq!(frame.computed_checkpoint("ema_set"), Some(&Checkpoint::with_state(3, vec![20.0])));
+    assert_eq!(frame.computed_checkpoint("ema_set"), Some(&Checkpoint::with_state(3, vec![20.0].try_into().unwrap())));
     assert!(frame.computed_checkpoint("ema_lost").is_none());
     assert_eq!(
         frame.computed_history_lost("ema_lost"),
@@ -571,8 +592,8 @@ fn lead_before_bytes_covers_older_lead_missing_cols_and_raw_checkpoints() {
             6,
             &NoReplay,
             vec![
-                ("ema_pad".into(), CompactionCheckpoint::Set(Ok(Checkpoint::with_state(7, vec![1.0])))),
-                ("ema_exact".into(), CompactionCheckpoint::Set(Ok(Checkpoint::with_state(7, vec![1.0])))),
+                ("ema_pad".into(), CompactionCheckpoint::Set(Ok(Checkpoint::with_state(7, vec![1.0].try_into().unwrap())))),
+                ("ema_exact".into(), CompactionCheckpoint::Set(Ok(Checkpoint::with_state(7, vec![1.0].try_into().unwrap())))),
             ],
         )
         .unwrap();
