@@ -4,7 +4,7 @@ use publish::Publish as _;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use volas_core::dataframe::{LiveState, StateBuffer, StateWordArena};
+use volas_core::dataframe::{CachePublication, CacheStates, LiveState, StateBuffer, StateWordArena};
 use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan, MemoryBudget, StateWorkspace};
 use volas_core::{Result, VolasError};
 
@@ -343,21 +343,27 @@ fn failed_anchor_reservations_do_not_commit_values_or_the_directory() {
         frame
     };
     let new_anchors = || vec![Checkpoint::with_raw(1, 0, Vec::new()), Checkpoint::with_raw(2, 0, Vec::new())];
+    let tail = Column::f64(vec![9.0]);
+    let publish = |frame: &mut DataFrame, anchors| frame.publish_computed("ema", CachePublication::Rows {
+        from: 3, tail: &tail, continues: false, states: CacheStates::Unchanged, anchors, pending: None,
+    });
     let mut measured = make_frame();
     let points = new_anchors();
     ALLOCATIONS.set(Allocations::default());
-    measured.update_computed_anchors_with("ema", points, | _ | Ok(())).unwrap();
+    publish(&mut measured, points).unwrap();
     let steps = ALLOCATIONS.replace(Allocations::default()).count;
     assert!(steps >= 4);
+    assert_eq!(measured.computed_anchors_ref("ema").unwrap().nearest(2).unwrap().at, 2);
 
     for fail_at in 1..=steps {
         let mut frame = make_frame();
         let points = new_anchors();
         ALLOCATIONS.set(Allocations { fail_at, ..Allocations::default() });
-        let result = frame.update_computed_anchors_with("ema", points, |_| panic!("cache update ran before reservation"));
+        let result = publish(&mut frame, points);
         ALLOCATIONS.set(Allocations::default());
-        assert!(matches!(result, Err::<(), _>(VolasError::Memory(_))));
+        assert!(matches!(result, Err(VolasError::Memory(_))));
         assert_eq!(frame.computed_anchors_ref("ema").unwrap().nearest(2).unwrap().at, 0);
+        assert_eq!(frame.column("ema").unwrap().get_f64(3), 2.0, "no value is written before the anchors are reserved");
     }
 }
 
@@ -463,7 +469,11 @@ fn a_cached_word_step_snapshots_the_live_state_until_publication() {
     let mut frame = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2.0; 2])], None).unwrap();
     frame.set_computed_column("ema", Column::f64(vec![2.0; 2]), std::sync::Arc::new(()),
         Reach { lookback: 0, resume: 0, continuation: 0, history: History::Carried }).unwrap();
-    frame.set_computed_buffers("ema", Some(make_queue(1, 2.0)), Some(make_queue(1, 1.0)));
+    let tail = Column::f64(Vec::new());
+    frame.publish_computed("ema", CachePublication::Rows {
+        from: 2, tail: &tail, continues: false, states: CacheStates::Endpoints([Some(make_queue(1, 2.0)), Some(make_queue(1, 1.0))]),
+        anchors: Vec::new(), pending: None,
+    }).unwrap();
     assert_eq!(frame.copy_computed_checkpoint_words("ema").unwrap(), Some(vec![2.0]));
     let bar = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![3.0])], None).unwrap();
     frame.replace_last_row(&bar, 0).unwrap();
@@ -549,7 +559,13 @@ fn continuation_export_and_frozen_adoption_propagate_a_declined_workspace() {
     ALLOCATIONS.set(Allocations::default());
     assert!(matches!(result, Err(VolasError::Memory(_))));
 
-    frame.set_computed_buffers("unknown", Some(StateBuffer::try_from(vec![2.0]).unwrap()), None);
+    // A name that is not a cached column carries no state to export.
+    let tail = Column::f64(Vec::new());
+    let refused = frame.publish_computed("unknown", CachePublication::Rows {
+        from: 0, tail: &tail, continues: false, states: CacheStates::Endpoints([Some(StateBuffer::try_from(vec![2.0]).unwrap()), None]),
+        anchors: Vec::new(), pending: None,
+    });
+    assert!(matches!(refused, Err(VolasError::ColumnNotFound(_))));
     frame.set_computed_pending("unknown", None).unwrap();
     ALLOCATIONS.set(Allocations { fail_at: 1, ..Allocations::default() });
     let result = frame.continuation();
@@ -572,4 +588,41 @@ fn shared_raw_anchor_copy_failure_keeps_the_open_bank_and_index() {
     assert_eq!(anchors.nearest(1).unwrap().at, 0);
     anchors.keep(next.clone()).unwrap();
     assert_eq!(*anchors.nearest(1).unwrap(), *next);
+}
+
+/// State words advance in a live word session. Every allocation of its first copy is
+/// refused in turn: the step reports the refusal, and the cached column, its cursor
+/// and both endpoints stay exactly as they were.
+#[test]
+fn a_refused_word_session_copy_keeps_the_cached_column() {
+    use volas_core::{Column, DataFrame, Reach, dataframe::History};
+
+    let make = || {
+        let mut frame = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2.0; 2])], None).unwrap();
+        frame.set_computed_column("ema", Column::f64(vec![2.0; 2]), std::sync::Arc::new(()),
+            Reach { lookback: 0, resume: 0, continuation: 0, history: History::Carried }).unwrap();
+        frame.set_computed_states("ema", Some(vec![2.0; 37]), Some(vec![1.0; 37])).unwrap();
+        frame.append(&DataFrame::new(vec!["close".into()], vec![Column::f64(vec![3.0])], None).unwrap()).unwrap();
+        frame
+    };
+    let step = |_: &DataFrame, prior: &[f64], _: usize, next: &mut [f64]| {
+        next.copy_from_slice(prior);
+        next[0] += 1.0;
+        Some(next[0])
+    };
+    let mut measured = make();
+    ALLOCATIONS.set(Allocations::default());
+    assert_eq!(measured.resume_computed_value("ema", step).unwrap(), Some(3.0));
+    let steps = ALLOCATIONS.replace(Allocations::default()).count;
+    assert!(steps >= 2, "the first step copies the frozen words once: {steps}");
+    for fail_at in 1..=steps {
+        let mut frame = make();
+        let before = format!("{:?}", frame.continuation().unwrap());
+        ALLOCATIONS.set(Allocations { fail_at, ..Allocations::default() });
+        let result = frame.resume_computed_value("ema", step);
+        ALLOCATIONS.set(Allocations::default());
+        assert!(matches!(result, Err(VolasError::Memory(_))), "allocation {fail_at}: {result:?}");
+        assert_eq!(format!("{:?}", frame.continuation().unwrap()), before, "allocation {fail_at}");
+        assert!(frame.has_stale_computed());
+    }
 }

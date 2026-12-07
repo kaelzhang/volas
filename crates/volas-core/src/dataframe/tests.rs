@@ -394,7 +394,8 @@
     fn a_step_advances_the_two_states() {
         let mut df = ten_rows();
         assert_eq!(df.resume_computed_value("close", |_, _, _, _| Some(1.0)).unwrap(), None); // no state
-        assert_eq!(df.resume_computed_value("missing", |_, _, _, _| Some(1.0)).unwrap(), None);
+        let missing = df.resume_computed_value("missing", |_, _, _, _| Some(1.0));
+        assert!(matches!(missing, Err(VolasError::ColumnNotFound(_))));
         let mut df2 = stale_last_row();
         let got = df2.resume_computed_value("close", |frame, prev, origin, next| {
             assert_eq!((frame.height(), prev, origin, next.len()), (10, &[8.0][..], 0, 1));
@@ -414,7 +415,8 @@
         assert_eq!(meta(&df3).valid_rows, 9);
         df3.set_computed_states("close", Some(vec![1.0]), None).unwrap();
         assert_eq!(meta(&df3).state_before_last.as_ref().map(|words| words.words().unwrap().to_vec()), None);
-        df3.set_computed_states("missing", None, None).unwrap(); // no-op
+        // an untracked column: the publication is refused
+        assert!(matches!(df3.set_computed_states("missing", None, None), Err(VolasError::ColumnNotFound(_))));
         // a column with no valid row carries no state
         df3.invalidate_computed_on_write("x").unwrap();
         df3.set_computed_states("close", Some(vec![1.0]), Some(vec![0.0])).unwrap();

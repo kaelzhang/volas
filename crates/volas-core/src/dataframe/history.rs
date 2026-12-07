@@ -295,7 +295,7 @@ impl ComputedMeta {
         Self {
             directive: Arc::clone(&self.directive), reach: self.reach, valid_rows: self.valid_rows,
             state: self.state.clone(), state_before_last: self.state_before_last.clone(),
-            since: self.since, state_at: self.state_at, scratch: self.scratch.clone(),
+            since: self.since, state_at: self.state_at,
             checkpoint: self.checkpoint.clone(), pending: self.pending.clone(), anchors,
             lost: self.lost.clone(), first_present: self.first_present,
         }
@@ -376,25 +376,15 @@ impl DataFrame {
         Ok(())
     }
 
-    /// Install an already materialized pending checkpoint.
-    #[doc(hidden)]
-    pub fn set_computed_pending_ref(&mut self, name: &str, checkpoint: Option<CheckpointRef>) {
-        if let Some(meta) = self.computed.get_mut(name) {
-            meta.pending = checkpoint;
-        }
-    }
-
     /// Replace the empty anchors of a newly installed cached column.
-    #[doc(hidden)]
-    pub fn install_computed_anchors(&mut self, name: &str, anchors: Anchors) {
+    pub(super) fn install_computed_anchors(&mut self, name: &str, anchors: Anchors) {
         if let Some(meta) = self.computed.get_mut(name) {
             meta.anchors = anchors;
         }
     }
 
     /// Publish anchors only after committing their cached values and endpoints.
-    #[doc(hidden)]
-    pub fn update_computed_anchors_with<T>(
+    pub(super) fn update_computed_anchors_with<T>(
         &mut self, name: &str, anchors: Vec<Checkpoint>, commit: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
         if anchors.is_empty() { return commit(self); }

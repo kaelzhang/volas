@@ -8,6 +8,9 @@ use volas_directive::{execute, parse, refresh_frame, Replayer};
 
 #[path = "../../volas-core/tests/support/allocation.rs"]
 mod allocation;
+#[path = "../../volas-core/tests/support/publish.rs"]
+mod publish;
+use publish::Publish as _;
 
 #[test]
 fn a_replayed_boundary_allocates_no_checkpoint_reference_until_publication() {

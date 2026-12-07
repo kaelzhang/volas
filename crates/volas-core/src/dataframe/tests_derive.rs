@@ -656,34 +656,6 @@ fn a_selection_shares_immutable_states_and_continues_independently() {
 }
 
 #[test]
-fn state_scratch_reuse_handles_unique_shared_and_weak_owners() {
-    for sharing in 0..3 {
-        for success in [false, true] {
-            let mut df = frame(4);
-            let scratch = StateBuffer::try_from(vec![71.0]).unwrap();
-            let original = scratch.words().unwrap().as_ptr();
-            let held = (sharing == 1).then(|| scratch.clone());
-            let weak = (sharing == 2).then(|| scratch.is_released());
-            df.computed.get_mut("ema").unwrap().scratch = Some(scratch);
-            df.append(&DataFrame::new(vec!["close".into()], vec![Column::f64(vec![5.0])], None).unwrap()).unwrap();
-            let output = df.resume_computed_value("ema", |_, prior, _, next| {
-                assert_eq!(prior, &[3.0]);
-                if sharing == 0 { assert_eq!(next.as_ptr(), original); }
-                next[0] = 4.0;
-                success.then_some(4.0)
-            }).unwrap();
-            assert_eq!(output, success.then_some(4.0));
-            let metadata = df.computed.get("ema").unwrap();
-            assert_eq!(metadata.state.as_ref().map(|state| state.words().unwrap()), Some(if success { &[4.0][..] } else { &[3.0][..] }));
-            assert_eq!(metadata.state_before_last.as_ref().map(|state| state.words().unwrap()), Some(if success { &[3.0][..] } else { &[2.0][..] }));
-            assert_eq!(metadata.state_at, if success { 4 } else { 3 });
-            if let Some(held) = held { assert_eq!(held.words().unwrap(), &[71.0]); }
-            if let Some(weak) = weak { assert!(weak()); }
-        }
-    }
-}
-
-#[test]
 fn shared_stale_snapshots_match_owned_snapshots_and_survive_refresh_writes() {
     let mut df = frame(4).rows(2, 4, &NoReplay).unwrap();
     for invalidated in [false, true] {

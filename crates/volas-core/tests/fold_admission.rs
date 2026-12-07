@@ -1,6 +1,10 @@
 //! A bar carries its checked schema through displayed and checkpoint updates.
 use volas_core::{Column, CombineOp, DataFrame, FoldLayout, Index, IndexKind, Tz, History, Reach, MAX_ROWS};
 use std::sync::Arc;
+
+#[path = "support/publish.rs"]
+mod publish;
+use publish::Publish;
 fn frame(values: Vec<f64>) -> DataFrame {
     let n = values.len();
     DataFrame::new(vec!["x".into()], vec![Column::f64(values)], Some(Index::new(None, IndexKind::Datetime((0..n as i64).collect(), Tz::Utc)).unwrap())).unwrap()

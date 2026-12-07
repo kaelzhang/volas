@@ -9,7 +9,7 @@ use crate::materialization::{
 };
 use crate::{Result, VolasError};
 
-/// A carried state, shared on frame slices and reusable as step scratch.
+/// A carried state, shared on frame slices.
 ///
 /// A live session that keeps its last-row undo record also serves the state one
 /// row earlier: [`previous`](Self::previous) projects the same allocation at that
@@ -120,16 +120,75 @@ impl<T: LiveState> ErasedState for LiveBuffer<T> {
     fn has_previous(&self) -> bool { self.state.is_some_and(|state| state.previous().is_some()) }
 }
 
+/// Frozen-format state words held live: one half of the storage holds the words of
+/// the last row, the other those of the row before when `previous`. A step writes the
+/// next row's words into the other half and flips, so the words advance in place and
+/// the row before stays the session's own record. They read as words
+/// ([`StateBuffer::words`]) like frozen ones.
+#[derive(Clone, Copy)]
+pub(crate) struct WordSession {
+    len: usize,
+    second: bool,
+    previous: bool,
+}
+
+impl WordSession {
+    /// A session holding `words` (in the first half of `storage`, twice their length).
+    pub(crate) fn seed(words: &[f64], storage: &mut [f64]) -> Self {
+        storage[..words.len()].copy_from_slice(words);
+        Self { len: words.len(), second: false, previous: false }
+    }
+
+    fn at(self) -> usize {
+        if self.second { self.len } else { 0 }
+    }
+
+    fn current(self, storage: &[f64]) -> &[f64] {
+        &storage[self.at()..self.at() + self.len]
+    }
+
+    /// The last row's words and the other half, which a step writes the next row into.
+    pub(crate) fn halves(self, storage: &mut [f64]) -> (&[f64], &mut [f64]) {
+        let (first, second) = storage.split_at_mut(self.len);
+        if self.second { (second, first) } else { (first, second) }
+    }
+
+    /// The other half now holds the last row; the former last row is its record.
+    pub(crate) fn advance(&mut self) {
+        (self.second, self.previous) = (!self.second, true);
+    }
+}
+
+impl LiveState for WordSession {
+    type Item = f64;
+
+    fn snapshot_len(&self) -> usize {
+        self.len
+    }
+
+    fn write_snapshot(&self, storage: &[f64], output: &mut [f64]) {
+        output.copy_from_slice(self.current(storage));
+    }
+
+    fn previous(&self) -> Option<Self> {
+        self.previous.then_some(Self { second: !self.second, previous: false, ..*self })
+    }
+}
+
 impl StateBuffer {
     /// Allocation layout of the frozen state holder, separate from its payload.
     #[doc(hidden)]
     pub const FROZEN_HEADER_BYTES: usize = share_bytes::<StateStorage>();
 
-    /// The frozen words already resident in this buffer.
+    /// The words already resident in this buffer: frozen words, or the words of this
+    /// handle's row in a live word session. `None` for any other live activity.
     pub fn words(&self) -> Option<&[f64]> {
         match self.0.get() {
             StateStorage::Words(words) => Some(words),
-            StateStorage::Live { .. } => None,
+            StateStorage::Live { buffer, .. } => {
+                let words = (buffer.as_ref() as &dyn Any).downcast_ref::<LiveBuffer<WordSession>>()?;
+                Some(words.at(self.1)?.current(&words.storage))
+            }
         }
     }
 
@@ -219,39 +278,6 @@ impl StateBuffer {
         reservation.share(StateStorage::Words(copy)).map(|state| Self(state, Row::Last))
     }
 
-    pub(super) fn scratch_words(
-        slot: &mut Option<Self>, len: usize, resident: u128,
-    ) -> Result<&mut [f64]> {
-        let prior = slot.as_ref().map_or(0, Self::allocated_bytes);
-        let reusable = slot.as_mut().and_then(Self::words_mut).is_some_and(|words| words.len() == len);
-        let resident = resident.saturating_add(prior);
-        if reusable {
-            MemoryBudget::host_default().check_transient(len, resident, "continuation scratch")?;
-        } else {
-            *slot = Some(Self::make_scratch_words(len, resident)?);
-        }
-        Ok(slot.as_mut().and_then(Self::words_mut).expect("exclusive word scratch"))
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn make_scratch_words(len: usize, resident: u128) -> Result<Self> {
-        let bytes = Self::FROZEN_HEADER_BYTES as u128 + len as u128 * 8;
-        let mut workspace = StateWorkspace::admit_host("continuation scratch", resident, bytes)?;
-        let mut reservation = workspace.claim(len, bytes)?;
-        let mut words = reservation.alloc_vec(len)?;
-        words.resize(len, 0.0);
-        let state = reservation.share(StateStorage::Words(words))?;
-        Ok(Self(state, Row::Last))
-    }
-
-    fn words_mut(&mut self) -> Option<&mut [f64]> {
-        match self.0.get_mut()? {
-            StateStorage::Words(words) => Some(words),
-            StateStorage::Live { .. } => None,
-        }
-    }
-
     /// The live activity at the row this handle describes.
     #[doc(hidden)]
     pub fn live<T: LiveState>(&self) -> Option<T> {
@@ -273,7 +299,7 @@ impl StateBuffer {
 
     /// Place `session` in this exclusive allocation as its last row. Returns the
     /// prior contents and row so a failed transaction can restore them exactly.
-    pub(crate) fn enter_live<T: LiveState<Item = ()>>(&mut self, session: T) -> Option<(T, bool)> {
+    pub(crate) fn enter_live<T: LiveState>(&mut self, session: T) -> Option<(T, bool)> {
         let previous = self.1 == Row::Previous;
         let slot = self.live_mut::<T>()?.state.as_mut()?;
         let prior = std::mem::replace(slot, session);
@@ -282,7 +308,7 @@ impl StateBuffer {
     }
 
     /// Undo [`enter_live`](Self::enter_live) after a failed transaction.
-    pub(crate) fn restore_live<T: LiveState<Item = ()>>(&mut self, (prior, previous): (T, bool)) {
+    pub(crate) fn restore_live<T: LiveState>(&mut self, (prior, previous): (T, bool)) {
         *self.live_mut::<T>().and_then(|buffer| buffer.state.as_mut()).expect("entered live state") = prior;
         self.1 = if previous { Row::Previous } else { Row::Last };
     }
@@ -300,9 +326,10 @@ impl StateBuffer {
         Ok(())
     }
 
-    /// The session this transaction advances in place.
-    pub(crate) fn live_slot<T: LiveState<Item = ()>>(&mut self) -> &mut T {
-        self.live_mut::<T>().and_then(|buffer| buffer.state.as_mut()).expect("entered live state")
+    /// The session this transaction advances in place and its storage.
+    pub(crate) fn live_parts<T: LiveState>(&mut self) -> (&mut T, &mut [T::Item]) {
+        let buffer = self.live_mut::<T>().expect("entered live state");
+        (buffer.state.as_mut().expect("entered live state"), &mut buffer.storage)
     }
 
     /// Bytes in the holder and the inline header of a fixed-size activity.
@@ -400,14 +427,4 @@ impl TryFrom<Vec<f64>> for StateBuffer {
         )?;
         Self::from_words_in(words, &mut workspace)
     }
-}
-
-#[cfg(test)]
-#[test]
-fn a_declined_scratch_request_keeps_the_snapshot_slot_empty() {
-    let mut scratch = None;
-    let resident = MemoryBudget::host_default().limit();
-    let result = StateBuffer::scratch_words(&mut scratch, 1, resident);
-    assert!(matches!(result, Err(VolasError::Memory(_))));
-    assert!(scratch.is_none());
 }

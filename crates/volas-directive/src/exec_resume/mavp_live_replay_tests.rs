@@ -9,7 +9,11 @@ fn check_terminal_replay_cost(text: &str, start: usize) {
     let (values, state, before, _) = crate::exec::execute_for_cache(&frame, &node).unwrap();
     frame.set_column(text, values).unwrap();
     frame.set_computed(text, std::sync::Arc::new((*node).clone()), crate::lookback::reach(&node)).unwrap();
-    frame.set_computed_states(text, state, before).unwrap();
+    let tail = Column::f64(Vec::new());
+    frame.publish_computed(text, volas_core::dataframe::CachePublication::Rows {
+        from: frame.height(), tail: &tail, continues: false,
+        states: volas_core::dataframe::CacheStates::Words([state, before]), anchors: Vec::new(), pending: None,
+    }).unwrap();
 
     let slice = frame.rows(start, 700, &crate::Replayer).unwrap();
     let work = BOUNDARY_ADVANCES.replace(0);

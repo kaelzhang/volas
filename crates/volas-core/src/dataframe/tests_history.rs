@@ -334,7 +334,8 @@ fn a_resumed_value_commits_through_its_already_borrowed_cursor() {
     assert!(df.column("ema").unwrap().as_f64().unwrap()[6].is_nan());
     assert!(df.has_stale_computed());
     for name in ["missing", "close"] {
-        assert_eq!(df.resume_computed_value(name, |_, _, _, _| panic!("not a cached column")).unwrap(), None);
+        let refused = df.resume_computed_value(name, |_, _, _, _| panic!("not a cached column"));
+        assert!(matches!(refused, Err(VolasError::ColumnNotFound(_))), "{name}");
     }
 }
 

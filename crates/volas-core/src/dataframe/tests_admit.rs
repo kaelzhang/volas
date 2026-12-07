@@ -3,6 +3,7 @@
 //! every dtype; every rejected row set leaves the frame exactly as it was.
 
 use super::*;
+use crate::dataframe::test_publish::Publish;
 use crate::tz::Tz;
 use crate::{Column, DType, History, Index, Reach};
 
@@ -414,7 +415,8 @@ fn a_fold_that_overflows_changes_nothing() {
     // `high` (max) folds fine, `volume` (sum) overflows: neither is written
     let ops = [(0, 0, CombineOp::Max), (1, 1, CombineOp::Sum)];
     let mut df = ints(&["high", "volume"], &[vec![1, 1], vec![10, i64::MAX - 5]]);
-    df.set_computed_states("x", None, None).unwrap(); // untracked: a no-op
+    // untracked: the publication is refused and changes nothing
+    assert!(matches!(df.set_computed_states("x", None, None), Err(VolasError::ColumnNotFound(_))));
     let before = snapshot(&df);
     let bar = ints(&["high", "volume"], &[vec![50, 6]]);
     assert!(matches!(

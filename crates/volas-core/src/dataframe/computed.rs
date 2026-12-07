@@ -219,7 +219,6 @@ impl DataFrame {
                 state_before_last: None,
                 since: self.origin,
                 state_at: 0,
-                scratch: None,
                 checkpoint: None,
                 pending: None,
                 anchors: Anchors::default(),
@@ -236,27 +235,8 @@ impl DataFrame {
         self.refresh_first_computed();
     }
 
-    /// Attach (or replace) both carried states of a cached column: `state` as of its
-    /// last valid row and `before_last` as of the row before it (see [`ComputedMeta`]).
-    /// A column with no valid row carries none; one with a single valid row no state
-    /// before it. No-op if `name` is not a tracked computed column.
-    pub fn set_computed_states(
-        &mut self,
-        name: &str,
-        state: Option<Vec<f64>>,
-        before_last: Option<Vec<f64>>,
-    ) -> Result<()> {
-        let Some(meta) = self.computed.get(name) else { return Ok(()); };
-        let last = meta.last_valid(self.origin);
-        let before_last = before_last.filter(|_| state.is_some() && last.is_some_and(|at| at > self.origin));
-        let [state, before_last] = StateBuffer::word_pair([state.filter(|_| last.is_some()), before_last], meta.state_bytes())?;
-        self.set_computed_buffers(name, state, before_last);
-        Ok(())
-    }
-
     /// Attach the endpoints of a completed continuation at the cache cursor.
-    #[doc(hidden)]
-    pub fn set_computed_buffers(
+    pub(super) fn set_computed_buffers(
         &mut self,
         name: &str,
         state: Option<StateBuffer>,
@@ -268,26 +248,10 @@ impl DataFrame {
         }
     }
 
-    /// Capacity of the old endpoints and scratch that coexist with a recompute.
+    /// Capacity of the old endpoints that coexist with a recompute.
     #[doc(hidden)]
     pub fn computed_state_bytes(&self, name: &str) -> u128 {
         self.computed.get(name).map_or(0, |meta| meta.state_bytes())
-    }
-
-    pub(super) fn step_word_buffer(
-        frame: &DataFrame, prev: &StateBuffer, scratch: &mut Option<StateBuffer>, undo: u128,
-        step: impl FnOnce(&DataFrame, &[f64], usize, &mut [f64]) -> Option<f64>,
-    ) -> Result<Option<f64>> {
-        let scratch_bytes = scratch.as_ref().map_or(0, StateBuffer::allocated_bytes);
-        let snapshot;
-        let (words, encoded) = if let Some(words) = prev.words() {
-            (words, 0)
-        } else {
-            snapshot = prev.copy_snapshot(undo + scratch_bytes, &mut crate::MemoryBudget::host_default())?;
-            (snapshot.as_ref(), size_of_val(snapshot.as_ref()) as u128)
-        };
-        let next = StateBuffer::scratch_words(scratch, words.len(), prev.allocated_bytes() + undo + encoded)?;
-        Ok(step(frame, words, frame.origin, next))
     }
 
     /// Whether this frame carries any cached directive column.
@@ -343,7 +307,7 @@ impl DataFrame {
         meta.state.as_ref()
     }
 
-    /// Bytes of undo and scratch states held beside the resume state during a
+    /// Bytes of the undo state held beside the resume state during a
     /// block refresh. A projection of the resume state's own session is free.
     #[doc(hidden)]
     pub fn computed_resume_resident(&self, name: &str) -> u128 {
@@ -427,11 +391,14 @@ impl DataFrame {
         })
     }
 
-    /// Stale cached columns with no first output yet, in no particular order. Checks
-    /// without allocating while every cached column has one or is fresh.
+    /// Stale cached columns with no first output yet, in no particular order. A column
+    /// whose history before the frame is lost never computes again and is left out.
+    /// Checks without allocating while every cached column has one or is fresh.
     #[doc(hidden)]
     pub fn cold_stale_computed_names(&self) -> Vec<Arc<str>> {
-        let cold = |meta: &ComputedMeta| meta.first_present.is_none() && meta.valid_rows < self.height;
+        let cold = |meta: &ComputedMeta| {
+            meta.first_present.is_none() && meta.valid_rows < self.height && meta.lost.is_none()
+        };
         if !self.computed.values().any(cold) {
             return Vec::new();
         }
@@ -464,12 +431,9 @@ impl DataFrame {
             }
             if meta.valid_rows > last_row {
                 meta.valid_rows = last_row;
-                let replaced = std::mem::replace(&mut meta.state, meta.state_before_last.take());
-                if let Some(buf) = replaced {
-                    // A live session's earlier row is a projection of the same
-                    // allocation: no second handle may keep it shared.
-                    let projected = meta.state.as_ref().is_some_and(|state| state.same_allocation(&buf));
-                    meta.scratch = (!projected).then_some(buf);
+                // A live session's earlier row is a projection of the same allocation:
+                // the replaced row's handle is dropped, so the session stays exclusive.
+                if std::mem::replace(&mut meta.state, meta.state_before_last.take()).is_some() {
                     meta.state_at = meta.state_at.saturating_sub(1);
                 }
             }

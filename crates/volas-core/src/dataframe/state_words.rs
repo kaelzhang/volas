@@ -484,7 +484,7 @@ mod tests {
         let state = slot.as_mut().unwrap();
         let (prior, previous) = state.enter_live(Activity(4.0)).unwrap();
         assert_eq!((prior.0, previous), (3.0, false));
-        let reused = state.live_slot::<Activity>() as *mut Activity;
+        let reused = state.live_parts::<Activity>().0 as *mut Activity;
         assert_eq!(separate, reused);
         assert_eq!(encodes(), 2);
         assert_eq!(snapshot(slot.as_ref().unwrap())[0], 4.0);

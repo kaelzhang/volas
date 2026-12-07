@@ -11,11 +11,13 @@ pub(super) trait Publish {
     fn continue_computed(
         &mut self, name: &str, from: usize, tail: &Column, state: Option<Vec<f64>>, before: Option<Vec<f64>>,
     ) -> Result<()>;
-    /// Advance the column's state words by its next row and publish the value.
+    /// Publish both carried endpoint words at the column's cursor, writing no row.
+    fn set_computed_states(&mut self, name: &str, state: Option<Vec<f64>>, before: Option<Vec<f64>>) -> Result<()>;
+    /// Advance the column's state words by its next row through the one-row entry.
     fn resume_computed_value(
         &mut self, name: &str, step: impl FnOnce(&DataFrame, &[f64], usize, &mut [f64]) -> Option<f64>,
     ) -> Result<Option<f64>>;
-    /// Advance the column's live session by its next row and publish the value.
+    /// Advance the column's live session by its next row through the one-row entry.
     fn advance_computed_live<T: LiveState<Item = ()>>(
         &mut self, name: &str, open: impl FnOnce(&StateBuffer) -> Option<T>,
         step: impl FnOnce(&DataFrame, &mut T) -> Result<Option<f64>>,
@@ -49,30 +51,24 @@ impl Publish for DataFrame {
         })
     }
 
+    fn set_computed_states(&mut self, name: &str, state: Option<Vec<f64>>, before: Option<Vec<f64>>) -> Result<()> {
+        let from = self.computed.get(name).map_or(0, |meta| meta.valid_rows);
+        let tail = self.column(name)?.slice(from, from)?;
+        self.publish_computed(name, CachePublication::Rows {
+            from, tail: &tail, continues: false, states: CacheStates::Words([state, before]), anchors: Vec::new(), pending: None,
+        })
+    }
+
     fn resume_computed_value(
         &mut self, name: &str, step: impl FnOnce(&DataFrame, &[f64], usize, &mut [f64]) -> Option<f64>,
     ) -> Result<Option<f64>> {
-        let Some(mut session) = self.open_computed_session(name) else { return Ok(None) };
-        match session.step_words(self, step) {
-            Ok(Some(value)) => self.publish_computed(name, CachePublication::Next { value, session }).map(|()| Some(value)),
-            other => {
-                self.abort_computed_session(name, session);
-                other
-            }
-        }
+        self.advance_computed(name, |frame, session| session.step_words(frame, step).map(drop))
     }
 
     fn advance_computed_live<T: LiveState<Item = ()>>(
         &mut self, name: &str, open: impl FnOnce(&StateBuffer) -> Option<T>,
         step: impl FnOnce(&DataFrame, &mut T) -> Result<Option<f64>>,
     ) -> Result<Option<f64>> {
-        let Some(mut session) = self.open_computed_session(name) else { return Ok(None) };
-        match session.step_live(self, open, step) {
-            Ok(Some(value)) => self.publish_computed(name, CachePublication::Next { value, session }).map(|()| Some(value)),
-            other => {
-                self.abort_computed_session(name, session);
-                other
-            }
-        }
+        self.advance_computed(name, |frame, session| session.step_live(frame, open, step).map(drop))
     }
 }

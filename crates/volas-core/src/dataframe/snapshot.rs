@@ -315,7 +315,6 @@ impl DataFrame {
                     state_before_last,
                     since,
                     state_at,
-                    scratch: None,
                     checkpoint: checkpoint.map(CheckpointRef::try_from).transpose()?,
                     pending: None,
                     anchors: Anchors::default(),
@@ -340,6 +339,7 @@ impl DataFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dataframe::test_publish::Publish;
     use crate::dataframe::{History, NoReplay};
 
     fn reach(lookback: usize) -> Reach {

@@ -97,7 +97,7 @@ impl Codec {
 
 const HEADER_WORDS: usize = 6;
 
-trait Recurrence: Copy + Send + Sync + 'static {
+pub(crate) trait Recurrence: Copy + Send + Sync + 'static {
     type State: Copy + Send + Sync;
 
     const INPUTS: &'static [&'static str];
@@ -227,7 +227,7 @@ fn advance_row<C: Recurrence>(codec: C, live: &mut C::State, row: [f64; 3]) -> R
 /// One cached recurrence: its activity at the last row and the short record of
 /// the row before, which a replaced last row or an export of that row reads.
 #[derive(Clone, Copy)]
-struct ResumeSession<C: Recurrence> {
+pub(crate) struct ResumeSession<C: Recurrence> {
     codec: C,
     live: C::State,
     undo: Option<C::State>,
@@ -373,38 +373,52 @@ pub fn uses_resume_cache(node: &Ast) -> bool {
     codec(bc.name, bc.sub, bc.args).is_some()
 }
 
-/// Advance a cached column's lent continuation `session` by row `row` in its live
-/// session, reading operands from `df` (the frame, or the frame preceded by its
-/// lead). `None` declines without a change.
-#[doc(hidden)]
-pub fn advance_cached_session(
-    df: &DataFrame, node: &Ast, (row, since): (usize, usize), session: &mut volas_core::dataframe::CacheSession,
-) -> Result<Option<f64>> {
-    let Continuation::Own(cmd) = node.continuation() else { return Ok(None); };
-    let bc = super::bound(cmd);
-    let codec = continued!(codec(bc.name, bc.sub, bc.args));
-    if row >= df.height() || !super::holds_operands(df, node, row, since) { return Ok(None); }
-    if let Codec::Volatility(codec) = codec {
-        if !enough_rows(df.origin(), row, since, codec.seed_rows()) { return Ok(None); }
+/// One row of a cached recurrence, read before its continuation is lent: the live
+/// session of its codec advances by these operands
+/// ([`crate::frame_runtime::advance_cached`]).
+pub(crate) enum LiveRow<'a> {
+    Smoothing(LiveStep<'a, SmoothingCodec>),
+    Volatility(LiveStep<'a, VolatilityCodec>),
+}
+
+/// The bound command, codec and operands of one live row.
+pub(crate) struct LiveStep<'a, C> {
+    cmd: super::BoundCommand<'a>,
+    codec: C,
+    values: [f64; 3],
+}
+
+impl<C: Recurrence> LiveStep<'_, C> {
+    /// The committed session of this binding, or one restored from its words.
+    pub(crate) fn open(&self, state: &StateBuffer) -> Option<ResumeSession<C>> {
+        ResumeSession::open(&self.cmd, self.codec, state)
     }
-    let mut values = [0.0; 3];
-    for (slot, &name) in bc.spec.series.iter().enumerate() {
-        values[slot] = continued!(super::row::operand(df, cmd, slot, name, row, &|_, _| None));
-    }
-    match codec {
-        Codec::Smoothing(codec) => advance_session(df, session, codec, &bc, values),
-        Codec::Volatility(codec) => advance_session(df, session, codec, &bc, values),
+
+    /// Advance the session by the row, keeping the row before as its record.
+    pub(crate) fn advance(&self, session: &mut ResumeSession<C>) -> Result<Option<f64>> {
+        session.advance_one(self.values).map(Some)
     }
 }
 
-fn advance_session<C: Recurrence>(
-    df: &DataFrame, session: &mut volas_core::dataframe::CacheSession, codec: C, cmd: &super::BoundCommand, values: [f64; 3],
-) -> Result<Option<f64>> {
-    session.step_live(
-        df,
-        |state| ResumeSession::open(cmd, codec, state),
-        |_, session: &mut ResumeSession<C>| session.advance_one(values).map(Some),
-    )
+/// Row `row` of `node` as its live session advances it, reading operands from `df`
+/// (the frame, or the frame preceded by its lead). `None` when the node has no live
+/// session or the row cannot advance one.
+pub(crate) fn live_row<'a>(df: &DataFrame, node: &'a Ast, (row, since): (usize, usize)) -> Option<LiveRow<'a>> {
+    let Continuation::Own(cmd) = node.continuation() else { return None; };
+    let bc = super::bound(cmd);
+    let codec = codec(bc.name, bc.sub, bc.args)?;
+    if row >= df.height() || !super::holds_operands(df, node, row, since) { return None; }
+    if let Codec::Volatility(codec) = codec {
+        if !enough_rows(df.origin(), row, since, codec.seed_rows()) { return None; }
+    }
+    let mut values = [0.0; 3];
+    for (slot, &name) in bc.spec.series.iter().enumerate() {
+        values[slot] = super::row::operand(df, cmd, slot, name, row, &|_, _| None)?;
+    }
+    Some(match codec {
+        Codec::Smoothing(codec) => LiveRow::Smoothing(LiveStep { cmd: bc, codec, values }),
+        Codec::Volatility(codec) => LiveRow::Volatility(LiveStep { cmd: bc, codec, values }),
+    })
 }
 
 /// Values and the explicitly requested checkpoints from one cache continuation.

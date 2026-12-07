@@ -69,8 +69,9 @@ fn cached_after_append(name: &str) -> DataFrame {
     let mut df = frame(vec![2.0, 4.0, 6.0]);
     let node = parse(name).unwrap();
     let (values, state, before, _) = volas_directive::exec::execute_for_live_cache(&df, &node, 0).unwrap();
-    df.set_computed_column(name, values, Arc::new(()), volas_directive::lookback::reach(&node)).unwrap();
-    df.set_computed_buffers(name, state, before);
+    df.publish_computed(name, volas_core::dataframe::CachePublication::Install {
+        values, directive: Arc::new(()), reach: volas_directive::lookback::reach(&node), states: [state, before], anchors: Vec::new(),
+    }).unwrap();
     df.append(&frame(vec![8.0])).unwrap();
     df
 }

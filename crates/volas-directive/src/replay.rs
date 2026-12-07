@@ -368,7 +368,11 @@ mod cache_policy_tests {
                 assert!(anchors.is_empty());
                 cached.set_column(text, column).unwrap();
                 cached.set_computed(text, std::sync::Arc::new((*node).clone()), crate::lookback::reach(&node)).unwrap();
-                cached.set_computed_states(text, state, before).unwrap();
+                let tail = cached.column(text).unwrap().slice(1600, 1600).unwrap();
+                cached.publish_computed(text, volas_core::dataframe::CachePublication::Rows {
+                    from: 1600, tail: &tail, continues: false,
+                    states: volas_core::dataframe::CacheStates::Words([state, before]), anchors: Vec::new(), pending: None,
+                }).unwrap();
                 let mut part = cached.rows(600, 1600, &Replayer).unwrap();
                 let carried = part.computed_resume_state(text).unwrap().0.to_vec();
                 let rows = DataFrame::new(vec!["close".into()], vec![source.column("close").unwrap().slice(1600, 1700).unwrap()], None).unwrap();
