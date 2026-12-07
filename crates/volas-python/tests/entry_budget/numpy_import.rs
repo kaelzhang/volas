@@ -11,7 +11,7 @@ use pyo3::types::{PyDict, PyModule};
 use volas_core::Column;
 
 use super::{allocation, initialize};
-use crate::frame_input::{ColumnPlan, PyColumnPlan};
+use crate::frame_input::PyColumnPlan;
 
 const ROWS: usize = 1_000_000;
 

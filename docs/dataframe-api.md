@@ -59,7 +59,7 @@ Which gets the 2-period simple moving average on column `"close"`.
 - **data** `dict[str, list | np.ndarray] | DataFrame` the column data, one of:
   - a **dict** mapping each column name to an equal-length list or NumPy array
     (`float`, `int`, `bool`, `datetime64`, or `string`); a NumPy **masked array**'s
-    masked cells become `volas.NA`;
+    masked cells become `volas.NA`. See [how a frame admits its inputs](frame-input-admission.md);
   - another volas **`DataFrame`**, which is then copied (like `pandas.DataFrame(df)`):
     `DataFrame(df)` is `df.copy()` — its cached directive columns, a bounded window and
     a time-frame state included. Re-labelled (`index=`) or re-typed (`dtype=`), it is a

@@ -350,6 +350,9 @@ def test_index_dtype_can_explicitly_declare_no_timezone():
         dtype = NaiveDtype()
         values = dates
 
+        def __len__(self):
+            return len(dates)
+
     df = vl.DataFrame({"a": [1, 2]}, index=NaiveLabels())
     assert df.tz is None
     np.testing.assert_array_equal(df.index, dates)

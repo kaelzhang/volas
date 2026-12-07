@@ -80,15 +80,13 @@ impl PyDataFrame {
                 }
             };
             let cast_target = dtype.map(CastTarget::parse).transpose()?;
-            let col_plans = raw_values
-                .iter()
-                .map(crate::frame_input::PyColumnPlan::inspect)
-                .collect::<PyResult<Vec<_>>>()?;
-            let index_plan = index.map(crate::frame_input::PyColumnPlan::inspect).transpose()?;
-            let (vcols, used) = crate::frame_input::materialize_plans(
+            // every input is planned within the frame's budget: what a plan holds until its
+            // column is built counts while every input before it is built
+            let (col_plans, index_plan) = crate::frame_budget::FrameBudget::plan(&raw_values, index)?;
+            let (vcols, labels, used) = crate::frame_budget::materialize_plans(
                 col_plans,
-                index_plan.as_ref(),
-                cast_target,
+                index_plan,
+                cast_target.map(crate::frame_budget::Rewrite::Astype),
             )?;
             // Fresh columns have no source to stage: the frame is built once, in
             // the place it is returned in.
@@ -96,7 +94,7 @@ impl PyDataFrame {
             return Self::assemble_planned(
                 df,
                 None,
-                index.zip(index_plan),
+                index.zip(labels),
                 cast_target,
                 used,
                 time_frame,
@@ -391,32 +389,42 @@ impl PyDataFrame {
         cumulators: Option<&Bound<'_, PyDict>>,
         bounds: Option<crate::frame_bounded::Bounds>,
     ) -> PyResult<Self> {
-        let index_plan = index.map(crate::frame_input::PyColumnPlan::inspect).transpose()?;
+        let (_, index_plan) = crate::frame_budget::FrameBudget::plan(&[], index)?;
         let cast_target = dtype.map(CastTarget::parse).transpose()?;
+        let (_, labels, used) = crate::frame_budget::materialize_plans(
+            Vec::<crate::frame_input::PyColumnPlan<'_>>::new(),
+            index_plan,
+            None,
+        )?;
         Self::assemble_planned(
             df,
             tf,
-            index.zip(index_plan),
+            index.zip(labels),
             cast_target,
-            0,
+            used,
             time_frame,
             cumulators,
             bounds,
         )
     }
 
+    /// The frame of `df` (with a source's time-frame state `tf`) given its `index=`
+    /// labels, built within the frame's budget ([`materialize_plans`]: `used_bytes` the
+    /// bytes its columns and labels use), and the constructor's `dtype` / `time_frame` /
+    /// window arguments.
+    ///
+    /// [`materialize_plans`]: crate::frame_budget::materialize_plans
     #[allow(clippy::too_many_arguments)]
     fn assemble_planned(
         df: DataFrame,
         tf: Option<Box<TfState>>,
-        index: Option<(&Bound<'_, PyAny>, crate::frame_input::PyColumnPlan<'_>)>,
+        index: Option<(&Bound<'_, PyAny>, Column)>,
         cast_target: Option<CastTarget>,
-        mut used_bytes: u128,
+        used_bytes: u128,
         time_frame: Option<&Bound<'_, PyAny>>,
         cumulators: Option<&Bound<'_, PyDict>>,
         bounds: Option<crate::frame_bounded::Bounds>,
     ) -> PyResult<Self> {
-        use crate::frame_input::ColumnPlan;
         let has_index = index.is_some();
         // an explicit `index=` attaches row labels at construction (pandas
         // `DataFrame(data, index=...)`): a list / array of int64, str or datetime labels,
@@ -425,18 +433,7 @@ impl PyDataFrame {
         // zone.
         let df = match index {
             None => df,
-            Some((ix, plan)) => {
-                let eb = plan.budget();
-                eb.check_index()?;
-                volas_core::admit_bytes(eb.rows, used_bytes.saturating_add(eb.index_peak()), "frame input bytes")
-                    .map_err(pyerr)?;
-                let available = u128::from(volas_core::host_memory()).saturating_sub(used_bytes);
-                let col = plan.build(available as u64)?;
-                if col.dtype() == volas_core::DType::I32 {
-                    used_bytes = used_bytes.saturating_add((col.len() as u128).saturating_mul(8));
-                } else if !eb.borrowed {
-                    used_bytes = used_bytes.saturating_add(col.storage_bytes());
-                }
+            Some((ix, col)) => {
                 let tz = crate::convert::labels_zone(ix)?.unwrap_or(Tz::Naive);
                 if df.width() == 0 && df.height() == 0 {
                     // a frame of no columns is as tall as its index (pandas

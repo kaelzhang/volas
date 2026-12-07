@@ -1,0 +1,306 @@
+"""A ``DataFrame`` build executes the route its plan decided for every input.
+
+Planning an input decides how it is read — the conversion route (a NumPy array read in
+place, an array-like's declared dtype, a list, a pandas route, an Arrow import), its rows
+and the bytes it is priced at. Building the column only executes that route: it never
+looks at the input again to pick another one (an Arrow array, a masked array, a pandas
+object or ``to_numpy()`` result it has grown or turned into since). An input whose type
+changed after it was planned, or a ``to_numpy()`` handing back something other than the
+NumPy array the route reads, is refused with a ``ValueError`` before anything is
+allocated from it.
+
+Besides:
+
+- pricing reads a string's UTF-8 length from its code points: no UTF-8 copy is made (and
+  cached on the string) before the frame is admitted;
+- a sequence is read once, before any column is built: the column is built from the items read;
+- every element kind volas has no dtype for is refused with one text, whatever the entry.
+
+Each probe runs in a child process; none allocates host-sized memory.
+"""
+
+import re
+
+import pytest
+
+from test.test_frame_budget_bounds_built_bytes import BUDGET, N, SPARE, outcome, text_bytes
+from test.test_string_materialization_admission import _host_memory_bytes
+
+
+def budget(setup):
+    """`setup` beside a zero-stride float64 column `filler` leaving the frame `SPARE` bytes."""
+    rows = (_host_memory_bytes() - SPARE) // 8
+    return BUDGET.format(filler_rows=rows, setup=setup).replace('def change(): pass\n', ''), \
+        _host_memory_bytes() - 8 * rows
+
+
+def left_out(rows, built, left):
+    return (f"MemoryError: cannot reserve {rows} str values: {built} bytes exceed the {left} bytes "
+            "the frame's other inputs leave of the host's physical memory")
+
+
+def held_to_budget(refused, built, left):
+    """Whether `refused` is the refusal of a six-row string column of `built` bytes
+    before it is copied, within at most the `left` bytes the filler leaves the frame (the
+    six-row index takes its share)."""
+    found = re.fullmatch(left_out(N, built, r'(\d+)'), refused)
+    return found is not None and int(found.group(1)) <= left
+
+
+# -- an input that grows another route after it was planned --------------------------------
+
+GROWS_ARROW = '''
+arrow_calls = 0
+class Grows:
+    """A float64 array-like that grows an Arrow array of `arrow_rows` long strings once it
+    was planned."""
+    dtype = np.dtype("float64")
+    ndim = 1
+    def __init__(self, items, arrow_rows):
+        self.items = items
+        self.arrow_rows = arrow_rows
+        self.grown = False
+    def __len__(self):
+        return n
+    def __getitem__(self, i):
+        return self.items[i]
+    def __getattr__(self, name):
+        global arrow_calls
+        if name == "__arrow_c_array__" and self.grown:
+            arrow_calls += 1
+            return pa.array(["x" * 10_000] * self.arrow_rows).__arrow_c_array__
+        raise AttributeError(name)
+'''
+
+
+@pytest.mark.parametrize('arrow_rows', [N, 3 * N], ids=['same-rows', 'more-rows'])
+def test_an_array_like_growing_an_arrow_array_is_built_as_it_was_planned(arrow_rows):
+    setup = GROWS_ARROW + f'col = Grows([float(i) for i in range(n)], {arrow_rows})\ndef change(): col.grown = True'
+    assert outcome(setup, after='print("arrow", arrow_calls)') == "built 6 {'a': 'float64'}\narrow 0"
+
+
+def test_an_array_like_growing_an_arrow_array_stays_within_the_frame_budget():
+    # the planned route reads the items: their text is held to what the frame leaves it
+    setup, left = budget(GROWS_ARROW + 'col = Grows(["y" * 10_000] * n, n)')
+    setup += 'def change(): col.grown = True\n'
+    refused, arrow = outcome(setup, 'volas.DataFrame({"a": col, "b": filler}, index=Later(n))',
+                             after='print("arrow", arrow_calls)').splitlines()
+    assert held_to_budget(refused, text_bytes(10_000), left), refused
+    assert arrow == 'arrow 0'
+
+
+TURNS_PANDAS = '''
+isna_calls = 0
+class Turns:
+    """A six-row pandas-string array-like that claims to be a `pandas.Series` once it was
+    planned."""
+    dtype = pd.StringDtype("python")
+    ndim = 1
+    turned = False
+    def __len__(self):
+        return n
+    def __getitem__(self, i):
+        if i >= n:
+            raise IndexError(i)
+        return "y" * 10_000
+    def isna(self):
+        global isna_calls
+        isna_calls += 1
+        return np.zeros(n, bool)
+    def tolist(self):
+        return ["y" * 10_000] * n
+    @property
+    def __class__(self):
+        return pd.Series if self.turned else Turns
+col = Turns()
+'''
+
+
+def test_an_array_like_turning_into_a_pandas_series_stays_within_the_frame_budget():
+    setup, left = budget(TURNS_PANDAS)
+    setup += 'def change(): Turns.turned = True\n'
+    refused, isna = outcome(setup, 'volas.DataFrame({"a": col, "b": filler}, index=Later(n))',
+                            after='print("isna", isna_calls)').splitlines()
+    assert held_to_budget(refused, text_bytes(10_000), left), refused
+    assert isna == 'isna 0'
+
+
+SUBCLASS = 'class Sub(np.ndarray):\n    pass\n'
+
+
+@pytest.mark.parametrize(('setup', 'source'), [
+    (SUBCLASS + 'col = np.array(["a"] * n, dtype=object).view(Sub)\n'
+     'def change():\n    col[:] = "bb"\n    col.__class__ = np.ma.MaskedArray', 'NumPy array'),
+    (SUBCLASS + 'col = np.arange(n, dtype=float).view(Sub)\n'
+     'def change(): col.__class__ = np.ma.MaskedArray', 'NumPy array'),
+    (SUBCLASS + 'col = np.ma.array(np.array(["a"] * n, dtype=object))\n'
+     'def change(): col.__class__ = Sub', 'NumPy masked array'),
+], ids=['object-array-to-masked', 'float-array-to-masked', 'masked-to-array'])
+def test_a_numpy_array_whose_type_changed_after_admission_is_refused(setup, source):
+    assert outcome(setup) == f'ValueError: {source} changed type after admission'
+
+
+def test_an_array_like_whose_type_changed_after_admission_is_refused():
+    setup = ('class Values:\n'
+             '    dtype = np.dtype("float64")\n'
+             '    ndim = 1\n'
+             '    def __len__(self):\n        return n\n'
+             '    def __getitem__(self, i):\n        return ([0.0] * n)[i]\n'
+             'class Other(Values):\n    pass\n'
+             'col = Values()\n'
+             'def change(): col.__class__ = Other')
+    assert outcome(setup) == 'ValueError: array-like changed type after admission'
+
+
+def test_a_pandas_series_whose_type_changed_after_admission_is_refused():
+    setup = ('class Other(pd.Series):\n    pass\n'
+             'col = pd.Series(["a"] * n, dtype="string[python]")\n'
+             'def change(): col.__class__ = Other')
+    assert outcome(setup) == 'ValueError: pandas Series changed type after admission'
+
+
+TO_NUMPY = '''
+class Hands(pd.Series):
+    """A categorical Series whose `to_numpy()` hands back {result}."""
+    @property
+    def _constructor(self):
+        return Hands
+    def to_numpy(self, *args, **kwargs):
+        return {result}
+col = Hands(pd.Categorical(["a"] * n))
+def change(): pass
+'''
+
+
+@pytest.mark.parametrize(('result', 'returned'), [
+    ('pa.array(["x" * 10_000] * n)', 'pyarrow.lib.StringArray'),
+    ('np.ma.array(np.array(["x" * 10_000] * n, dtype=object))', 'numpy.ma.MaskedArray'),
+    ('["x" * 10_000] * n', 'list'),
+], ids=['arrow', 'masked', 'list'])
+def test_a_to_numpy_result_other_than_a_numpy_array_is_refused(result, returned):
+    setup = TO_NUMPY.format(result=result)
+    assert outcome(setup, 'volas.DataFrame({"a": col})') == (
+        f'ValueError: pandas Series to_numpy() returned a {returned}, not the NumPy array it was admitted as')
+
+
+def test_a_two_dimensional_to_numpy_array_is_refused():
+    setup = TO_NUMPY.format(result='np.zeros((n, 2))')
+    assert outcome(setup, 'volas.DataFrame({"a": col})') == 'TypeError: column values must be a 1-D array'
+
+
+def test_a_to_numpy_numpy_array_is_built():
+    setup = TO_NUMPY.format(result='np.array(["x"] * n, dtype=object)')
+    assert outcome(setup, 'volas.DataFrame({"a": col})') == "built 6 {'a': 'str'}"
+
+
+# -- pricing makes no UTF-8 copy of a string -------------------------------------------------
+
+UTF8 = '''
+import sys
+cells = ["é" * 1000 + str(i) for i in range(n - 2)] + ["中" * 1000, "😀" * 1000]
+sizes = [sys.getsizeof(cell) for cell in cells]
+'''
+
+
+@pytest.mark.parametrize('source', [
+    'cells', 'tuple(cells)', 'collections.UserList(cells)', 'np.array(cells, dtype=object)',
+    'pd.Series(cells, dtype=object)', 'pd.Series(cells, dtype="string[python]")',
+    'np.ma.array(np.array(cells, dtype=object))',
+], ids=['list', 'tuple', 'sequence', 'object-array', 'pandas-object', 'pandas-python-string', 'masked-object'])
+def test_pricing_strings_makes_no_utf8_copy_of_them(source):
+    setup, _ = budget(UTF8 + f'col = {source}')
+    setup += 'def change(): pass\n'
+    refused = outcome(setup, 'volas.DataFrame({"a": col, "b": filler})',
+                      after='print("copied", [sys.getsizeof(c) - s for c, s in zip(cells, sizes)])')
+    first, copied = refused.splitlines()
+    assert first.startswith('MemoryError: cannot reserve '), first
+    assert copied == 'copied [0, 0, 0, 0, 0, 0]'
+
+
+def test_strings_of_every_width_are_priced_at_their_utf8_bytes():
+    # one-, two-, three- and four-byte characters, priced from their code points
+    cells = ['a', 'é', '\x80', '中', '😀', 'aé中😀']
+    data = sum(len(cell.encode()) for cell in cells)
+    setup = f'col = {cells!r}\ndef change(): col[:] = [c + "z" for c in col]'
+    assert outcome(setup) == (f'ValueError: Python list values changed from {text_bytes(0) + data} '
+                              f'to {text_bytes(1) + data} bytes after admission')
+
+
+def test_a_long_string_held_many_times_is_priced_at_each_occurrence():
+    # a long string is read once and counted at every occurrence; a long ASCII one by
+    # its length
+    for cell in ('"é" * 1000', '"中" * 1000', '"x" * 1000'):
+        setup = f'col = [{cell}] * n\ndef change(): col[:] = [c + "z" for c in col]'
+        size = len(eval(cell).encode())
+        assert outcome(setup) == (f'ValueError: Python list values changed from {text_bytes(size)} '
+                                  f'to {text_bytes(size + 1)} bytes after admission')
+
+
+# -- a sequence is read once ---------------------------------------------------------------
+
+ONE_SHOT = '''
+class OneShot:
+    """A sequence whose iteration runs once."""
+    def __init__(self, items):
+        self.items = items
+        self.iterated = 0
+    def __len__(self):
+        return len(self.items)
+    def __getitem__(self, i):
+        return self.items[i]
+    def __iter__(self):
+        self.iterated += 1
+        return iter(self.items if self.iterated == 1 else ())
+'''
+
+
+@pytest.mark.parametrize(('items', 'dtype'), [('["a", "b", "c", "d", "e", "f"]', 'str'), ('list(range(n))', 'int64')],
+                         ids=['strings', 'numbers'])
+def test_a_sequence_iterating_once_is_built(items, dtype):
+    setup = ONE_SHOT + f'col = OneShot({items})\ndef change(): pass'
+    assert outcome(setup, after='print("iterated", col.iterated)') == f"built 6 {{'a': '{dtype}'}}\niterated 1"
+
+
+# -- one refusal for every element kind volas has no dtype for -----------------------------
+
+COMPLEX = 'TypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'
+BYTES = 'TypeError: NumPy byte-string and void values hold bytes, and bytes have no volas dtype'
+TIMEDELTA = ("TypeError: timedelta values have no volas dtype; convert them explicitly, e.g. "
+             "arr / np.timedelta64(1, 's') for float seconds or arr.astype('int64') for integer counts "
+             "of the array's unit")
+
+ARRAY_LIKE = '''
+class Values:
+    """A six-row array-like of dtype {dtype!r}, read by the sequence protocol."""
+    dtype = np.dtype({dtype!r})
+    ndim = 1
+    def __len__(self):
+        return n
+    def __getitem__(self, i):
+        if i >= n:
+            raise IndexError(i)
+        return np.zeros(1, {dtype!r})[0]
+col = Values()
+df = volas.DataFrame({{"a": list(range(n))}})
+def change(): pass
+'''
+
+
+@pytest.mark.parametrize(('dtype', 'refused'), [
+    ('S2', BYTES), ('u1,u1', BYTES), ('c16', COMPLEX), ('m8[s]', TIMEDELTA),
+])
+@pytest.mark.parametrize('build', [
+    'volas.DataFrame({"a": col})', 'df.__setitem__("b", col) or df', 'df.isin(col)',
+], ids=['planned', 'assigned', 'membership'])
+def test_an_array_like_of_an_unsupported_kind_is_refused_wherever_it_is_read(dtype, refused, build):
+    assert outcome(ARRAY_LIKE.format(dtype=dtype), build) == refused
+
+
+@pytest.mark.parametrize(('dtype', 'refused'), [
+    ('S2', 'TypeError: masked NumPy byte-string and void values hold bytes, and bytes have no volas dtype'),
+    ('c16', COMPLEX), ('m8[s]', TIMEDELTA),
+])
+@pytest.mark.parametrize('build', ['volas.DataFrame({"a": col})', 'df.isin(col)'], ids=['planned', 'membership'])
+def test_a_masked_array_of_an_unsupported_kind_is_refused_wherever_it_is_read(dtype, refused, build):
+    setup = f'col = np.ma.array(np.zeros(n, {dtype!r}))\ndf = volas.DataFrame({{"a": list(range(n))}})\ndef change(): pass'
+    assert outcome(setup, build) == refused
