@@ -29,6 +29,7 @@
 mod state;
 pub(crate) use state::ema_values;
 pub use state::{SmoothingCodec, SmoothingLayout, SmoothingState};
+pub(crate) use state::Smoothed;
 
 /// TA-Lib's EMA factor `PER_TO_K(period) = 2 / (period + 1)`.
 #[inline(always)]

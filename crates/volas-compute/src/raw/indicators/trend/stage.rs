@@ -4,7 +4,7 @@
 use crate::guard::{ring_push, state_after, Order, Slide};
 use crate::raw::kernels;
 use super::generic::{FiniteKind, MaKind, RecursiveKind};
-use super::ma::{wma_initial, wma_row, SmoothingCodec, SmoothingState, WMA_STATE};
+use super::ma::{wma_initial, wma_row, SmoothingCodec, Smoothed, WMA_STATE};
 
 mod bank;
 mod chained;
@@ -270,7 +270,7 @@ impl MaStage {
     }
 
     /// Read the activity of a seeded EMA in the stage's input units.
-    pub(crate) fn ema_activity(&self, state: &[f64]) -> Option<SmoothingState> {
+    pub(crate) fn ema_activity(&self, state: &[f64]) -> Option<Smoothed> {
         if state.first().copied()? != self.period as f64 {
             return None;
         }
@@ -575,7 +575,7 @@ impl RecursiveKind {
             kernel.copy_from_slice(&own[1..]);
             f64::NAN
         } else if self.is_ema_identity(p) {
-            SmoothingState::plain(newest).write_snapshot(kernel);
+            Smoothed::plain(newest).write_snapshot(kernel);
             newest
         } else if seen < seed {
             self.seed(p, &rows.seed(), kernel)?

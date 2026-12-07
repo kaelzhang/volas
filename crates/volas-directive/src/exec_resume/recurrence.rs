@@ -123,7 +123,7 @@ impl Recurrence for SmoothingCodec {
     fn capture(self, data: [&[f64]; 3]) -> Option<Self::State> { self.capture(data[0]) }
     fn restore(self, snapshot: &[f64]) -> Option<Self::State> { self.restore_bound(snapshot) }
     fn write(self, state: Self::State, words: &mut [f64]) -> Result<()> { self.write_bound(state, words) }
-    fn step(self, state: &mut Self::State, row: [f64; 3]) -> Result<f64> { Ok(self.advance(state, row[0])) }
+    fn step(self, state: &mut Self::State, row: [f64; 3]) -> Result<f64> { self.advance(state, row[0]) }
     fn advance(self, state: &mut Self::State, data: [&[f64]; 3], values: &mut [f64]) -> Result<()> {
         self.advance_block(state, data[0], values)
     }
@@ -494,7 +494,7 @@ mod tests {
         let df = DataFrame::new(vec!["close".into()], vec![Column::f64(prices.clone())], None).unwrap();
         for codec in [SmoothingCodec::ema(2), SmoothingCodec::wilder(2)] {
             let mut snapshot = Vec::new();
-            codec.snapshot_bound(codec.capture(&prices[..2]).unwrap(), &mut snapshot);
+            codec.snapshot_bound(codec.capture(&prices[..2]).unwrap(), &mut snapshot).unwrap();
             let bytes = (2 * snapshot.len() + 1) * size_of::<f64>();
             let workspace = super::super::plan::test_workspace(bytes);
             let ops = Operands::new(Frame::from(&df).with_storage(Some(&workspace)), &[]);

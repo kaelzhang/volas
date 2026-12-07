@@ -204,3 +204,78 @@ fn codec_words(codec: VolatilityCodec, state: VolatilityState) -> Vec<f64> {
     codec.snapshot_bound(state, &mut words).unwrap();
     words
 }
+
+// Codecs of the owner's kind whose rule, period or multiplier differ, and
+// codecs whose period is invalid.
+fn other_parameters(kind: &str) -> Vec<VolatilityCodec> {
+    match kind {
+        "range" => vec![VolatilityCodec::natr(1), VolatilityCodec::atr(2), VolatilityCodec::atr(0)],
+        "channel" => vec![
+            VolatilityCodec::keltner(1, 1, 2.0, false),
+            VolatilityCodec::keltner(2, 1, 2.0, true),
+            VolatilityCodec::keltner(1, 2, 2.0, true),
+            VolatilityCodec::keltner(1, 1, 3.0, true),
+            VolatilityCodec::keltner(0, 1, 2.0, true),
+            VolatilityCodec::keltner(1, 0, 2.0, true),
+            VolatilityCodec::width(1, 1, 2.0),
+        ],
+        _ => vec![
+            VolatilityCodec::supertrend(1, 1.0, true),
+            VolatilityCodec::supertrend(2, 1.0, false),
+            VolatilityCodec::supertrend(1, 2.0, false),
+            VolatilityCodec::supertrend(0, 1.0, false),
+        ],
+    }
+}
+
+fn other_parameters_invalid() -> [VolatilityCodec; 5] {
+    [
+        VolatilityCodec::atr(0),
+        VolatilityCodec::natr(0),
+        VolatilityCodec::keltner(0, 1, 2.0, true),
+        VolatilityCodec::width(1, 0, 2.0),
+        VolatilityCodec::supertrend(0, 1.0, false),
+    ]
+}
+
+#[test]
+fn activity_of_other_parameters_is_rejected_by_every_entry_without_writing() {
+    // No codec with an invalid period captures or restores an activity, even
+    // from a snapshot bound to that period: [ATR, prior, tag, ATR period, ...].
+    let prices = [1.0, 2.0, 4.0];
+    for codec in other_parameters_invalid() {
+        assert!(codec.capture([&prices[..]; 3]).is_none());
+    }
+    let mut words = Vec::new();
+    VolatilityCodec::atr(1).snapshot_bound(seeded_range(), &mut words).unwrap();
+    let period = words.len() - 3;
+    words[period] = 0.0;
+    assert!(VolatilityCodec::atr(0).restore_bound(&words).is_none());
+    for (kind, owner, seeded) in owners() {
+        let before = bits(owner, seeded);
+        for codec in other_parameters(kind) {
+            let mut state = seeded;
+            let scalar = codec.advance(&mut state, [8.0; 3]);
+            assert!(matches!(scalar, Err(VolasError::Value(_))), "{kind}: scalar step");
+            assert_eq!(bits(owner, state), before, "{kind}: scalar step");
+
+            for rows in [&[8.0, 16.0][..], &[][..]] {
+                let mut out = vec![SENTINEL; rows.len()];
+                let block = codec.advance_block(&mut state, [rows; 3], &mut out);
+                assert!(matches!(block, Err(VolasError::Value(_))), "{kind}: block of {}", rows.len());
+                assert_eq!(out, vec![SENTINEL; rows.len()], "{kind}: block of {}", rows.len());
+                assert_eq!(bits(owner, state), before, "{kind}: block of {}", rows.len());
+            }
+
+            let mut words = vec![SENTINEL; codec.bound_words()];
+            let written = codec.write_bound(state, &mut words);
+            assert!(matches!(written, Err(VolasError::Value(_))), "{kind}: write");
+            assert_eq!(words, vec![SENTINEL; codec.bound_words()], "{kind}: write");
+
+            let mut snapshot = vec![SENTINEL];
+            let appended = codec.snapshot_bound(state, &mut snapshot);
+            assert!(matches!(appended, Err(VolasError::Value(_))), "{kind}: snapshot");
+            assert_eq!(snapshot, [SENTINEL], "{kind}: snapshot");
+        }
+    }
+}

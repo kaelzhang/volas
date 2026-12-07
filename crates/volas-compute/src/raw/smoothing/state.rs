@@ -100,7 +100,28 @@ pub struct SmoothingLayout {
 
 /// Active recurrence. Projection to a result row never changes this state.
 #[derive(Clone, Copy)]
-pub struct SmoothingState(ScaledState<1>);
+pub(crate) struct Smoothed(ScaledState<1>);
+
+/// An active recurrence bound to the rule and period that captured or restored
+/// it. A codec of another rule or period rejects it at every entry, and no
+/// codec with an invalid period captures or restores one.
+#[derive(Clone, Copy)]
+pub struct SmoothingState {
+    codec: SmoothingCodec,
+    pub(crate) live: Smoothed,
+}
+
+impl SmoothingState {
+    #[inline(always)]
+    pub fn value(self) -> f64 {
+        self.live.value()
+    }
+
+    /// Append the activity's unbound words.
+    pub fn snapshot_into(self, words: &mut Vec<f64>) {
+        self.live.snapshot_into(words);
+    }
+}
 
 impl SmoothingCodec {
     pub fn ema(period: usize) -> Self {
@@ -143,8 +164,8 @@ impl SmoothingCodec {
         }
     }
 
-    pub fn restore<const COMPLETE: bool>(self, words: &[f64]) -> Option<SmoothingState> {
-        SmoothingState::decode::<COMPLETE>(words).filter(|_| self.period != 0)
+    pub(crate) fn restore<const COMPLETE: bool>(self, words: &[f64]) -> Option<Smoothed> {
+        Smoothed::decode::<COMPLETE>(words).filter(|_| self.period != 0)
     }
 
     /// Restore the state of the same bound operation. The activity is validated
@@ -154,25 +175,42 @@ impl SmoothingCodec {
         (binding == self.binding())
             .then(|| self.restore::<true>(activity))
             .flatten()
+            .map(|live| SmoothingState { codec: self, live })
     }
 
-    pub fn snapshot_bound(self, live: SmoothingState, words: &mut Vec<f64>) {
+    /// Append the bound snapshot. Activity of another rule or period is
+    /// rejected before any word is appended.
+    pub fn snapshot_bound(self, state: SmoothingState, words: &mut Vec<f64>) -> Result<()> {
+        self.admit(&state)?;
+        self.append_bound(state.live, words);
+        Ok(())
+    }
+
+    fn append_bound(self, live: Smoothed, words: &mut Vec<f64>) {
         live.snapshot_into(words);
         words.extend(self.binding());
     }
 
     /// Write the bound snapshot into exactly [`Self::BOUND_WORDS`] words.
-    /// Another width is rejected before any word is written.
-    pub fn write_bound(self, live: SmoothingState, words: &mut [f64]) -> Result<()> {
+    /// Another width or activity of another rule or period is rejected before
+    /// any word is written.
+    pub fn write_bound(self, state: SmoothingState, words: &mut [f64]) -> Result<()> {
         if words.len() != Self::BOUND_WORDS {
             return Err(VolasError::Shape(format!(
                 "a bound smoothing snapshot has {} words, not {}", Self::BOUND_WORDS, words.len()
             )));
         }
+        self.admit(&state)?;
         let (activity, binding) = words.split_at_mut(Self::WORDS);
-        live.write_snapshot(activity);
+        state.live.write_snapshot(activity);
         binding.copy_from_slice(&self.binding());
         Ok(())
+    }
+
+    /// Activity this codec's rule and period captured, or a typed rejection.
+    #[inline(always)]
+    fn admit(self, state: &SmoothingState) -> Result<()> {
+        if state.codec.same_binding(self) { Ok(()) } else { Err(foreign_activity()) }
     }
 
     fn binding(self) -> [f64; 2] {
@@ -180,7 +218,7 @@ impl SmoothingCodec {
     }
 
     /// Seed from the first `period` present values, in their input order.
-    pub fn start(self, data: &[f64]) -> Option<(usize, SmoothingState)> {
+    pub(crate) fn start(self, data: &[f64]) -> Option<(usize, Smoothed)> {
         let (row, mean) = sma_seed(data, self.period)?;
         let value = if self.period == 1 {
             self.identity(data[row])
@@ -193,23 +231,31 @@ impl SmoothingCodec {
 
     /// Capture after advancing over the input. No output column is needed.
     pub fn capture(self, data: &[f64]) -> Option<SmoothingState> {
-        let (row, mut state) = self.start(data)?;
+        let (row, mut live) = self.start(data)?;
         for &price in &data[row + 1..] {
-            self.advance(&mut state, price);
+            self.step(&mut live, price);
         }
-        Some(state)
+        Some(SmoothingState { codec: self, live })
     }
 
-    /// Advance the active state and project the current row.
+    /// Advance the activity and project the current row. Activity of another
+    /// rule or period is rejected before it changes.
     #[inline]
-    pub fn advance(self, state: &mut SmoothingState, price: f64) -> f64 {
+    pub fn advance(self, state: &mut SmoothingState, price: f64) -> Result<f64> {
+        self.admit(state)?;
+        Ok(self.step(&mut state.live, price))
+    }
+
+    /// Advance the live recurrence and project the current row.
+    #[inline]
+    pub(crate) fn step(self, state: &mut Smoothed, price: f64) -> f64 {
         let [prev] = state.0.words();
         if self.period == 1 {
-            *state = SmoothingState::plain(self.identity(price));
+            *state = Smoothed::plain(self.identity(price));
         } else if state.0.scale().is_plain() && !near_decay(prev) && !near_decay(price) {
             let next = self.plain_step(prev, price);
             if next.is_finite() && !near_decay(next) {
-                *state = SmoothingState::plain(next);
+                *state = Smoothed::plain(next);
             } else {
                 *state = self.advance_wide(*state, price);
             }
@@ -237,29 +283,29 @@ impl SmoothingCodec {
 
     #[cold]
     #[inline(never)]
-    fn advance_wide(self, state: SmoothingState, price: f64) -> SmoothingState {
+    fn advance_wide(self, state: Smoothed, price: f64) -> Smoothed {
         self.wide_step(state, Wide::of(price))
     }
 
     /// Advance with a derived input whose exponent cannot be projected to f64.
     #[cold]
     #[inline(never)]
-    pub(crate) fn advance_extended(self, state: &mut SmoothingState, price: Wide) -> f64 {
+    pub(crate) fn advance_extended(self, state: &mut Smoothed, price: Wide) -> f64 {
         *state = if self.period == 1 {
-            SmoothingState::from_wide(price)
+            Smoothed::from_wide(price)
         } else {
             self.wide_step(*state, price)
         };
         state.value()
     }
 
-    fn wide_step(self, state: SmoothingState, price: Wide) -> SmoothingState {
+    fn wide_step(self, state: Smoothed, price: Wide) -> Smoothed {
         let [prev] = state.0.wide_values();
         let next = match self.rule {
             Rule::Ema(k) => (price - prev) * k + prev,
             Rule::Wilder(average) => average.step_wide(prev, price),
         };
-        SmoothingState::from_wide(next)
+        Smoothed::from_wide(next)
     }
 
     /// Compute values and explicitly requested snapshots in the same pass.
@@ -303,7 +349,7 @@ impl SmoothingCodec {
         states: &mut S,
         row: usize,
         len: usize,
-        live: SmoothingState,
+        live: Smoothed,
     ) {
         let width = if BOUND {
             Self::BOUND_WORDS
@@ -312,7 +358,7 @@ impl SmoothingCodec {
         };
         states.record_sized(row, len, width, |words| {
             if BOUND {
-                self.snapshot_bound(live, words);
+                self.append_bound(live, words);
             } else {
                 live.snapshot_into(words);
             }
@@ -336,7 +382,7 @@ impl SmoothingCodec {
                         states,
                         end - 1,
                         data.len(),
-                        SmoothingState::plain(output[end - 1]),
+                        Smoothed::plain(output[end - 1]),
                     );
                     from = end;
                 }
@@ -345,21 +391,22 @@ impl SmoothingCodec {
         output
     }
 
-    /// Advance consecutive rows with one live value and one caller-owned output span.
-    /// An output of another length than `data` is rejected before the activity
-    /// or any output row changes.
-    pub fn advance_block(self, live: &mut SmoothingState, data: &[f64], output: &mut [f64]) -> Result<()> {
+    /// Advance consecutive rows with one activity and one caller-owned output span.
+    /// An output of another length than `data` or activity of another rule or
+    /// period is rejected before the activity or any output row changes.
+    pub fn advance_block(self, state: &mut SmoothingState, data: &[f64], output: &mut [f64]) -> Result<()> {
         if data.len() != output.len() {
             return Err(VolasError::Shape(format!(
                 "{} smoothing rows cannot fill an output of {} rows", data.len(), output.len()
             )));
         }
-        self.advance_rows(live, data, output);
+        self.admit(state)?;
+        self.advance_rows(&mut state.live, data, output);
         Ok(())
     }
 
     /// [`Self::advance_block`] over an output its caller has paired with `data`.
-    pub(crate) fn advance_rows(self, live: &mut SmoothingState, data: &[f64], output: &mut [f64]) {
+    pub(crate) fn advance_rows(self, live: &mut Smoothed, data: &[f64], output: &mut [f64]) {
         let [previous] = live.0.words();
         let next = if self.period > 1 && live.0.scale().is_plain() {
             match self.rule {
@@ -380,7 +427,7 @@ impl SmoothingCodec {
             None
         };
         if let Some(next) = next {
-            *live = SmoothingState::plain(next);
+            *live = Smoothed::plain(next);
         } else {
             self.advance_checked_block(live, data, output);
         }
@@ -388,22 +435,27 @@ impl SmoothingCodec {
 
     #[cold]
     #[inline(never)]
-    fn advance_checked_block(self, live: &mut SmoothingState, data: &[f64], output: &mut [f64]) {
+    fn advance_checked_block(self, live: &mut Smoothed, data: &[f64], output: &mut [f64]) {
         for (&price, result) in data.iter().zip(output) {
-            *result = self.advance(live, price);
+            *result = self.step(live, price);
         }
     }
 }
 
-fn seeded_state(data: &[f64], period: usize, row: usize, value: f64) -> SmoothingState {
+#[cold]
+fn foreign_activity() -> VolasError {
+    VolasError::Value("the smoothing activity was captured by a codec of another rule or period".into())
+}
+
+fn seeded_state(data: &[f64], period: usize, row: usize, value: f64) -> Smoothed {
     if period > 1 && (value == 0.0 || near_decay(value)) {
         seed_near_zero(&data[..=row], period, value)
     } else {
-        SmoothingState::plain(value)
+        Smoothed::plain(value)
     }
 }
 
-impl SmoothingState {
+impl Smoothed {
     #[inline(always)]
     pub(crate) fn plain(value: f64) -> Self {
         Self(ScaledState::plain([value]))
@@ -463,16 +515,16 @@ impl SmoothingState {
     }
 
     #[inline(always)]
-    pub fn value(self) -> f64 {
+    pub(crate) fn value(self) -> f64 {
         let [value] = self.0.words();
         self.0.scale().unscale(value)
     }
 
-    pub fn snapshot_into(self, words: &mut Vec<f64>) {
+    pub(crate) fn snapshot_into(self, words: &mut Vec<f64>) {
         self.0.state(words);
     }
 
-    pub fn write_snapshot(self, words: &mut [f64]) -> bool {
+    pub(crate) fn write_snapshot(self, words: &mut [f64]) -> bool {
         self.0.encode_into(words)
     }
 
@@ -488,7 +540,7 @@ impl SmoothingState {
 
 #[cold]
 #[inline(never)]
-fn seed_near_zero(prices: &[f64], period: usize, plain: f64) -> SmoothingState {
+fn seed_near_zero(prices: &[f64], period: usize, plain: f64) -> Smoothed {
     let sum = prices
         .iter()
         .copied()
@@ -496,8 +548,8 @@ fn seed_near_zero(prices: &[f64], period: usize, plain: f64) -> SmoothingState {
         .fold(Wide::of(0.0), |sum, price| sum + Wide::of(price));
     let mean = sum / period as f64;
     if mean.is_zero() {
-        SmoothingState::plain(plain)
+        Smoothed::plain(plain)
     } else {
-        SmoothingState::from_wide(mean)
+        Smoothed::from_wide(mean)
     }
 }
