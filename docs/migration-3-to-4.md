@@ -242,6 +242,8 @@ assert_eq!(std_ddof(values, 1), 2.0);
     that instant, and rounds an int32, int64, float32 or float64 epoch in `unit`
     to the nearest nanosecond. `col.to_datetime_tz(tz)` becomes
     `col.astype(CastTarget::Ingest { unit: "ns", format: None, tz: &tz })`.
+    It reads two inputs 3.0.4's `to_datetime_tz` refused: an int column, as
+    nanoseconds since the epoch, and the text `"NaT"`, as NaT.
     `DataFrame::cast_columns` and `ColumnOpPlan::for_astype` take
     `(position, CastTarget)` pairs and cast several columns under one admission.
   - `plan_replace(hit, value)` counts the rows to replace, and its `run` admits
