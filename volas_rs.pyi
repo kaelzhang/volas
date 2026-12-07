@@ -35,8 +35,9 @@ _MaskedScalar: TypeAlias = "np.ma.MaskedArray[Any, np.dtype[np.generic]]"
 # On datetime columns, use datetime values or datetime text. On numeric
 # columns, use Python/NumPy numbers. Decimal, complex and timedelta are rejected.
 _FillScalar: TypeAlias = "_Scalar | _MaskedScalar | datetime.date | np.datetime64 | None"
-# NumPy array rank, masks and object contents are checked at runtime. Bool's
-# numeric protocols are visible to type checkers, but only clip admits bool values.
+# NumPy array rank, masks and object contents are checked at runtime. The numeric
+# protocols also cover types checked at runtime, including Decimal and bool.
+# Decimal is rejected, and only clip admits boolean values for boolean columns.
 _RealParameter: TypeAlias = "SupportsFloat | SupportsIndex | npt.NDArray[np.floating[Any] | np.integer[Any] | np.object_]"
 _ClipBound: TypeAlias = "_RealParameter | np.bool_ | npt.NDArray[np.bool_]"
 # Boolean Series keys require axis-label alignment; masked unknown signals raise.

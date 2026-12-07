@@ -7,7 +7,7 @@ use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyComplex, PyDict, PyFloat, PyInt, PyList, PySlice, PyString};
+use pyo3::types::{PyBool, PyComplex, PyDict, PyFloat, PyInt, PyList, PySlice, PyTime};
 use volas_core::{
     datetime, Column, ColumnView, DType, Index,
     IndexKind, Scalar, Tz,
@@ -122,8 +122,14 @@ fn real_parameter<'a, 'py>(
             _ => Err(invalid()),
         };
     }
-    if value.is_instance_of::<PyComplex>()
-        || value.is_instance_of::<PyString>()
+    if value.is_instance_of::<PyComplex>() || value.is_instance_of::<PyTime>() {
+        return Err(invalid());
+    }
+    // The normalized value still has to satisfy the cell scalar's type rules.
+    // A numeric protocol on a temporal, Decimal or missing scalar cannot change its type.
+    let scalar = crate::CellScalar::of(&value)?;
+    scalar.numeric_operand()?;
+    if scalar.is_text() || scalar.is_missing_symbol()
         || crate::array_like::is_array(&value)?
     {
         return Err(invalid());
@@ -181,12 +187,7 @@ impl<'py> FromPyObject<'_, 'py> for ClipBound {
                     )?),
                 }
             }
-            RealParameter::Float(value) => {
-                if !value.is_exact_instance_of::<PyFloat>() {
-                    crate::cell_scalar::reject_decimal(&value)?;
-                }
-                BoundValue::Float(value.extract()?)
-            }
+            RealParameter::Float(value) => BoundValue::Float(value.extract()?),
         };
         Ok(Self::Real(value))
     }

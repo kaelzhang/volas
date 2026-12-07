@@ -1,12 +1,13 @@
 """Exact types and errors at scalar and sequence admission."""
 
-from datetime import tzinfo
+from datetime import date, datetime, time, timedelta, tzinfo
 from decimal import Decimal
 import inspect
 from pathlib import Path
 import warnings
 
 import numpy as np
+import pandas as pd
 import pytest
 
 import volas
@@ -122,6 +123,67 @@ def test_real_parameter_classifies_the_unwrapped_scalar(owner, method, arg, valu
 
 
 @pytest.mark.parametrize("owner", ["series", "frame"])
+@pytest.mark.parametrize("method, arg", [(method, arg) for method, arg, *_ in _REAL_PARAMETERS])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["bare", "object-scalar"])
+@pytest.mark.parametrize(
+    "value",
+    [date(2024, 1, 1), datetime(2024, 1, 1), time(1), timedelta(seconds=1),
+     Decimal("1"), volas.Timestamp(0), volas.NA, pd.NaT, pd.NA,
+     pd.Timestamp("2024-01-01"), pd.Timedelta(seconds=1), _object_scalar(None)],
+    ids=["date", "datetime", "time", "timedelta", "decimal", "volas-timestamp",
+         "volas-na", "pandas-nat", "pandas-na", "pandas-timestamp", "pandas-timedelta", "stored-none"],
+)
+@pytest.mark.filterwarnings("error")
+def test_real_parameters_reject_temporal_decimal_and_missing_values(owner, method, arg, wrapped, value):
+    df = volas.DataFrame({"x": [0.0, 8.0]})
+    obj = df["x"] if owner == "series" else df
+    match = "Decimal has no exact volas dtype" if isinstance(value, Decimal) else None
+    with pytest.raises(TypeError, match=match):
+        _call_real_parameter(obj, method, arg, _object_scalar(value) if wrapped else value)
+
+
+@pytest.mark.parametrize("owner", ["series", "frame"])
+@pytest.mark.parametrize("method, arg", [(method, arg) for method, arg, *_ in _REAL_PARAMETERS])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["bare", "object-scalar"])
+@pytest.mark.parametrize("protocol", ["__index__", "__float__"])
+@pytest.mark.parametrize(
+    "base, args, attrs",
+    [pytest.param(date, (2024, 1, 1), {}, id="date"),
+     pytest.param(datetime, (2024, 1, 1), {}, id="datetime"),
+     pytest.param(time, (1,), {}, id="time"),
+     pytest.param(timedelta, (0, 1), {}, id="timedelta"),
+     pytest.param(Decimal, ("1",), {}, id="decimal"),
+     pytest.param(complex, (1, 2), {}, id="complex"),
+     pytest.param(str, ("1",), {}, id="text"),
+     pytest.param(list, ([1],), {}, id="list"),
+     pytest.param(tuple, ([1],), {}, id="tuple"),
+     pytest.param(object, (), {"dtype": np.dtype("complex128")}, id="declared-complex"),
+     pytest.param(object, (), {"dtype": np.dtype("timedelta64[ns]")}, id="declared-timedelta"),
+     pytest.param(type("NAType", (), {}), (), {}, id="na-type")],
+)
+@pytest.mark.filterwarnings("error")
+def test_real_parameters_reject_non_real_types_before_numeric_hooks(owner, method, arg, wrapped, protocol, base, args, attrs):
+    calls = []
+    numeric_value = 1 if protocol == "__index__" else 1.0
+
+    def convert(self):
+        calls.append(protocol)
+        return numeric_value
+
+    value = type(base.__name__, (base,), {**attrs, protocol: convert})(*args)
+    assert getattr(value, protocol)() == numeric_value
+    assert calls == [protocol]
+    calls.clear()
+
+    df = volas.DataFrame({"x": [0.0, 8.0]})
+    obj = df["x"] if owner == "series" else df
+    match = "Decimal has no exact volas dtype" if base is Decimal else None
+    with pytest.raises(TypeError, match=match):
+        _call_real_parameter(obj, method, arg, _object_scalar(value) if wrapped else value)
+    assert calls == []
+
+
+@pytest.mark.parametrize("owner", ["series", "frame"])
 @pytest.mark.parametrize(("method", "arg", "stored", "override", "expected"), _REAL_PARAMETERS)
 @pytest.mark.parametrize("wrapper", ["array", "scalar"])
 def test_real_parameter_reads_numpy_value_before_float_conversion(owner, method, arg, stored, override, expected, wrapper):
@@ -188,7 +250,7 @@ def test_real_parameter_propagates_a_numeric_protocol_error(method):
 
 def test_clip_keeps_the_explicit_conversion_requirement_for_decimal_bounds():
     s = volas.DataFrame({"x": [0.0, 8.0]})["x"]
-    assert s.quantile(Decimal("0.25")) == 2.0
+    assert s.quantile(float(Decimal("0.25"))) == 2.0
     with pytest.raises(TypeError, match="Decimal has no exact volas dtype"):
         s.clip(lower=Decimal("0.25"))
 

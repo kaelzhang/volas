@@ -415,7 +415,7 @@ fn source_type(item: &Bound<'_, PyAny>) -> PyResult<Source> {
     Ok(Source::Other)
 }
 
-pub(crate) fn reject_decimal(item: &Bound<'_, PyAny>) -> PyResult<()> {
+fn reject_decimal(item: &Bound<'_, PyAny>) -> PyResult<()> {
     static DECIMAL: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
     let py = item.py();
     let decimal = DECIMAL.get_or_try_init(py, || {
