@@ -39,9 +39,14 @@ def footprint():
 """
 
 # The arrow type of each input and the statements that build its ROWS values in
-# place (no temporary array raises the peak before the measured operation).
+# place (no temporary array raises the peak before the measured operation). The
+# "nan float" input has every seventh value missing; its plan is read from the
+# same past-host mapping as the "float" one. (An Arrow validity bitmap cannot be
+# past the host without reading it: its plan is checked in the volas-core
+# admission tests, on both masked and unmasked fixtures.)
 INPUTS = {
     "float": ("pa.float64()", "vals = np.arange(N, dtype=np.float64); vals *= 0.5"),
+    "nan float": ("pa.float64()", "vals = np.arange(N, dtype=np.float64); vals *= 0.5; vals[3::7] = np.nan"),
     "int": ("pa.int64()", "vals = np.arange(N, dtype=np.int64)"),
     "big int": ("pa.int64()", "vals = np.arange(N, dtype=np.int64); vals += 1 << 61"),
     "datetime": ("pa.timestamp('ns')", "vals = np.arange(N, dtype=np.int64); vals *= 1_000_000_007"),
@@ -86,6 +91,13 @@ CASES = [
     ("float", "s.__dlpack__()"),
     ("float", "s.to_list()"),
     ("float", "s.items()"),
+    # an input with missing values
+    ("nan float", "s // 3"),
+    ("nan float", "s * 2"),
+    ("nan float", "s + s"),
+    ("nan float", "s.astype('datetime64[ns]')"),
+    ("nan float", "volas.to_datetime(s, unit='s')"),
+    ("nan float", "s.to_list()"),
 ]
 
 
@@ -121,13 +133,19 @@ def _planned_bytes_per_row(kind: str, operation: str) -> float:
     return int(planned.group(1)) / int(rows)
 
 
-def _peak_bytes(kind: str, operation: str) -> int:
+def _input_setup(kind: str) -> str:
+    """One line building the ROWS-row Series of an ``INPUTS`` kind in place."""
     arrow_type, values = INPUTS[kind]
+    return (
+        f"N = {ROWS}; {values}; "
+        f"s = volas.Series.from_arrow(pa.Array.from_buffers({arrow_type}, N, [None, pa.py_buffer(vals)]), copy=False)"
+    )
+
+
+def _peak_bytes(kind: str, operation: str) -> int:
     out = _run(PEAK + textwrap.dedent(f"""
         import gc, numpy as np, pyarrow as pa, volas
-        N = {ROWS}
-        {values}
-        s = volas.Series.from_arrow(pa.Array.from_buffers({arrow_type}, N, [None, pa.py_buffer(vals)]), copy=False)
+        {_input_setup(kind)}
         s.iloc[0:2].to_list()
         gc.collect()
         gc.disable()
@@ -145,85 +163,115 @@ def test_an_admitted_series_operation_plans_its_peak(kind, operation):
     assert within_plan(peak, plan), (operation, plan, peak, peak / plan)
 
 
-def _dict_table(log2: int, entry: int) -> int:
-    """CPython's dict table: a 32-byte header, an index per slot, an entry per usable slot."""
-    index = 1 if log2 < 8 else 2 if log2 < 16 else 4 if log2 < 32 else 8
-    return 32 + (1 << log2) * index + entry * ((2 << log2) // 3)
+# The object exports and the statement each runs. Their plan is the one each
+# admits (``Series._export_plan``); their peak is measured on a real export, so
+# the plan is checked against what the running allocator really takes, never
+# against a second model of it.
+OBJECT_EXPORTS = {
+    "to_list": "s.to_list()",
+    "items": "s.items()",
+    "to_dict": "s.to_dict()",
+    "to_numpy": "s.to_numpy()",
+}
 
 
-def _dict_plan(rows: int, objects: int, entry: int = 24) -> int:
-    """Every object, the final table and every replaced one (see ``dict_peak``)."""
-    log2, replaced = 3, 0
-    while rows > (2 << log2) // 3:
-        replaced += _dict_table(log2, entry)
-        log2 = ((((2 << log2) // 3 * 3) | 8) - 1 | 7).bit_length()
-    return objects + _dict_table(log2, entry) + replaced
+def _dict_within_plan(peak: float, plan: float) -> bool:
+    """A dict export's plan holds every table it replaced, which the allocator
+    may or may not keep resident (macOS returns a freed medium block to the
+    system only now and then): only the upper bound applies, a documented
+    over-pricing."""
+    return peak <= plan * 1.01
+
+
+def _export_plan_and_peak(setup: str, export: str) -> tuple[int, int]:
+    """The plan ``export`` admits and the most it holds at once, on the Series
+    ``setup`` (one line) builds."""
+    out = _run(PEAK + textwrap.dedent(f"""
+        import gc, numpy as np, pyarrow as pa, volas
+        {setup}
+        plan = s._export_plan({export!r})
+        s.iloc[0:2].to_list()
+        gc.collect()
+        gc.disable()
+        base, _ = footprint()
+        out = {OBJECT_EXPORTS[export]}
+        print(plan, footprint()[1] - base)
+    """))
+    plan, peak = out.split()
+    return int(plan), int(peak)
+
+
+@pytest.fixture(scope="module")
+def arrow_column(tmp_path_factory):
+    """``make(name, rows, cell)``: one line borrowing a column of ``rows`` cells
+    (``cell`` is an expression of the row ``i``) from an Arrow IPC file written
+    by another process, so building the values never raises the measured peak."""
+    files = {}
+
+    def make(name: str, rows: int, cell: str) -> str:
+        if name not in files:
+            path = tmp_path_factory.mktemp("columns") / f"{len(files)}.arrow"
+            _run(textwrap.dedent(f"""
+                import pyarrow as pa
+                table = pa.table({{"x": pa.array([{cell} for i in range({rows})])}})
+                with pa.OSFile({str(path)!r}, "wb") as sink, pa.ipc.new_file(sink, table.schema) as writer:
+                    writer.write_table(table)
+            """))
+            files[name] = path
+        return (
+            f"s = volas.Series.from_arrow(pa.ipc.open_file(pa.memory_map({str(files[name])!r}))"
+            ".read_all().column('x').combine_chunks(), copy=False)"
+        )
+
+    return make
+
+
+# Text lengths across the allocator's regimes: pymalloc's classes (to its 512-byte
+# threshold), the system allocator's fine quantum past it, its coarse one from
+# about 1 KiB (where a 1041-byte object takes a 1536-byte block) and large blocks.
+STR_LENGTHS = [40, 450, 500, 600, 1000, 1100, 1250, 1500, 2000, 5000, 20000]
+
+
+@pytest.mark.parametrize("export", OBJECT_EXPORTS)
+@pytest.mark.parametrize("length", STR_LENGTHS)
+def test_a_text_export_plans_the_allocators_blocks(arrow_column, length, export):
+    rows = min(200_000, 60_000_000 // length)
+    setup = arrow_column(f"text {length}", rows, f"'%0{length}d' % i")
+    plan, peak = _export_plan_and_peak(setup, export)
+    assert _dict_within_plan(peak, plan) if export == "to_dict" else within_plan(peak, plan), (
+        length, export, plan, peak, peak / plan,
+    )
+
+
+# Columns of mixed boxed values (the source of a list), repeated to ROWS cells:
+# text of every width (shared singletons included), ints of one to three digits
+# beside cached small ones, and floats.
+MIXED = {
+    "text": repr(["ab", "x" * 23, "abcdefg", "\xe9a", "\u4e2d\u6587", "\U0001f600\U0001f600", "a", "", "\xe9", "z" * 600]),
+    "int": repr([257, -6, 2**30 - 1, 2**30, 2**60 - 1, 2**60, -(2**63), 2**63 - 1, 0, -5]),
+    "float": "[0.5, -1e300, float('inf')]",
+}
+
+
+@pytest.mark.parametrize("export", ["to_list", "items"])
+@pytest.mark.parametrize("column", MIXED)
+def test_a_mixed_object_export_plans_its_peak(arrow_column, column, export):
+    values = MIXED[column]
+    setup = arrow_column(f"mixed {column}", ROWS, f"{values}[i % len({values})]")
+    plan, peak = _export_plan_and_peak(setup, export)
+    assert within_plan(peak, plan), (column, export, plan, peak, peak / plan)
+
+
+@pytest.mark.parametrize("kind", ["big int", "datetime"])
+def test_an_object_export_plans_each_boxed_value(kind):
+    # An int of three 30-bit digits (from 2**60) and a Timestamp beside a list pointer.
+    plan, peak = _export_plan_and_peak(_input_setup(kind), "to_list")
+    assert within_plan(peak, plan), (kind, plan, peak, peak / plan)
 
 
 def test_to_dict_plans_its_table_growth():
-    # A float cell and an int label are 32-byte objects each (the cached small
-    # ints aside): the refusal on the past-host Series is that layout exactly,
-    # and the same layout at ROWS is the peak of a real export.
-    rows_past = int(_run(textwrap.dedent("""
-        import os
-        print((os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")) // 8 + 1)
-    """)))
-    labels = lambda rows: 32 * max(rows - 257, 0)
-    planned_past = _planned_bytes_per_row("float", "s.to_dict()") * rows_past
-    assert planned_past == pytest.approx(_dict_plan(rows_past, 32 * rows_past + labels(rows_past)), rel=1e-9)
-    plan = _dict_plan(ROWS, 32 * ROWS + labels(ROWS))
-    peak = _peak_bytes("float", "s.to_dict()")
-    # The plan holds every replaced table, which the allocator may or may not
-    # keep resident: only the upper bound applies (a documented over-pricing).
-    assert peak <= plan * 1.01, (plan, peak, peak / plan)
-
-
-def _size_class(nbytes: int) -> int:
-    """pymalloc's 16-byte size class."""
-    return -(-nbytes // 16) * 16
-
-
-def _object_heap(value) -> int:
-    """The heap this interpreter gives ``value``: ``sys.getsizeof`` in its 16-byte
-    class, or nothing for a shared singleton (a small int, a bool, an empty or a
-    one-character Latin-1 string)."""
-    if isinstance(value, int) and -5 <= value <= 256:
-        return 0
-    if isinstance(value, str) and (value == "" or (len(value) == 1 and ord(value) < 256)):
-        return 0
-    return _size_class(sys.getsizeof(value))
-
-
-def test_object_prices_come_from_the_running_interpreter():
-    # Every boxed cell is priced as this interpreter lays it out (CPython 3.11
-    # strings carry a wider header than 3.12's): the export's own objects,
-    # measured here with sys.getsizeof, add up to the price it admits. The
-    # labels are a range of cached small ints, so only the cells are priced.
-    import pyarrow as pa
-    import volas
-
-    columns = [
-        ["ab", "x" * 23, "abcdefg", "\xe9a", "\u4e2d\u6587", "\U0001f600\U0001f600", "a", "", "\xe9", "z" * 600],
-        [257, -6, 2**30 - 1, 2**30, 2**60 - 1, 2**60, -(2**63), 2**63 - 1, 0, -5],
-        [0.5, -1e300, float("inf")],
-    ]
-    for values in columns:
-        s = volas.Series.from_arrow(pa.array(values))
-        expected = sum(_object_heap(value) for value in s.to_list())
-        assert s._object_heap == expected, (values, s._object_heap, expected)
-
-
-def test_object_exports_price_each_value_by_its_size_class():
-    # An int of three 30-bit digits (from 2**60) and a Timestamp are priced at
-    # this interpreter's object size in a 16-byte class, beside a list pointer.
-    big_int = _object_heap(1 << 61)
-    big = _peak_bytes("big int", "s.to_list()")
-    assert within_plan(big, ROWS * (big_int + 8)), (big / ROWS, big_int)
-    timestamp = int(_run(textwrap.dedent("""
-        import sys, numpy as np, pyarrow as pa, volas
-        t = volas.Series.from_arrow(pa.array(np.array([0], dtype="datetime64[ns]"))).to_list()[0]
-        print(-(-sys.getsizeof(t) // 16) * 16)
-    """)))
-    stamps = _peak_bytes("datetime", "s.to_list()")
-    plan = ROWS * (timestamp + 8)
-    assert within_plan(stamps, plan), (stamps / ROWS, timestamp)
+    # A float cell and an int label per entry, in a table grown by doubling: the
+    # past-host export is refused, and a real one never passes its plan.
+    assert _planned_bytes_per_row("float", "s.to_dict()") > 0
+    plan, peak = _export_plan_and_peak(_input_setup("float"), "to_dict")
+    assert _dict_within_plan(peak, plan), (plan, peak, peak / plan)

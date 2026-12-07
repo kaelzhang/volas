@@ -134,9 +134,7 @@ impl PySeries {
     /// `{label: value}` (pandas `to_dict`); a missing value is `volas.NA`.
     pub(crate) fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let n = self.inner.len();
-        let objects = self.labelled_objects(py)?;
-        let unicode = matches!(self.inner.index().kind(), volas_core::IndexKind::Str(_));
-        crate::pyheap::admit_objects(n, crate::pyheap::dict_peak(py, n, objects, unicode)?, "dict cells")?;
+        crate::pyheap::admit_objects(n, self.dict_plan(py)?, "dict cells")?;
         let d = PyDict::new(py);
         for i in 0..n {
             d.set_item(
@@ -150,9 +148,7 @@ impl PySeries {
     /// `[(label, value), ...]` (pandas `items()`, materialised).
     pub(crate) fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let n = self.inner.len();
-        // The labels, the values, a `(label, value)` tuple per row and the list.
-        let containers = n as u128 * (crate::pyheap::tuple_pair(py)? + crate::pyheap::POINTER);
-        crate::pyheap::admit_objects(n, self.labelled_objects(py)? + containers, "item cells")?;
+        crate::pyheap::admit_objects(n, self.items_plan(py)?, "item cells")?;
         let list = placeholder_list(py, n)?;
         for i in 0..n {
             let pair = (label_to_py(py, self.inner.index(), i)?, scalar_to_py(py, self.inner.data(), i)?);
@@ -162,8 +158,7 @@ impl PySeries {
     }
 
     pub(crate) fn to_list<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        // The cell objects and the list's one pointer per cell.
-        admit_cell_objects(py, self.inner.data(), 1, "list cells")?;
+        crate::pyheap::admit_objects(self.inner.len(), self.list_plan(py)?, "list cells")?;
         let list = placeholder_list(py, self.inner.len())?;
         for i in 0..self.inner.len() {
             list.set_item(i, scalar_to_py(py, self.inner.data(), i)?)?;
@@ -171,12 +166,21 @@ impl PySeries {
         Ok(list)
     }
 
-    /// The heap an export of every label and value boxes, as admitted before it
-    /// runs; exposed so the test suite can check each object against the running
-    /// interpreter's `sys.getsizeof`.
-    #[getter]
-    pub(crate) fn _object_heap(&self, py: Python<'_>) -> PyResult<u128> {
-        self.labelled_objects(py)
+    /// The bytes an object export admits before its first object exists:
+    /// `"to_list"`, `"items"`, `"to_dict"` or `"to_numpy"` (a text column's object
+    /// array). Exposed so the test suite can measure each plan against the real
+    /// export's peak.
+    pub(crate) fn _export_plan(&self, py: Python<'_>, export: &str) -> PyResult<u128> {
+        match export {
+            "to_list" => self.list_plan(py),
+            "items" => self.items_plan(py),
+            "to_dict" => self.dict_plan(py),
+            "to_numpy" => match self.inner.data().view() {
+                volas_core::ColumnView::Str(v, valid) => crate::numpy_export::string_array_plan(py, v, valid),
+                _ => Err(PyValueError::new_err("only a text column exports objects to NumPy")),
+            },
+            other => Err(PyValueError::new_err(format!("unknown object export {other:?}"))),
+        }
     }
 
     /// Same labels, dtype and values (NaN equals NaN); names and display zones
@@ -193,6 +197,26 @@ impl PySeries {
     /// The heap of boxing every label and every cell.
     fn labelled_objects(&self, py: Python<'_>) -> PyResult<u128> {
         Ok(crate::pyheap::label_objects(py, self.inner.index())? + crate::pyheap::cell_objects(py, self.inner.data())?)
+    }
+
+    /// [`to_list`](Self::to_list)'s plan: the cell objects and the list's one
+    /// pointer per cell.
+    fn list_plan(&self, py: Python<'_>) -> PyResult<u128> {
+        crate::pyheap::cell_objects_plan(py, self.inner.data(), 1)
+    }
+
+    /// [`items`](Self::items)'s plan: the labels, the values, a `(label, value)`
+    /// tuple per row and the list.
+    fn items_plan(&self, py: Python<'_>) -> PyResult<u128> {
+        let n = self.inner.len();
+        let containers = crate::pyheap::tuple_pairs(py, n)? + n as u128 * crate::pyheap::POINTER;
+        Ok(self.labelled_objects(py)? + containers)
+    }
+
+    /// [`to_dict`](Self::to_dict)'s plan: the labels, the values and the table.
+    fn dict_plan(&self, py: Python<'_>) -> PyResult<u128> {
+        let unicode = matches!(self.inner.index().kind(), volas_core::IndexKind::Str(_));
+        crate::pyheap::dict_peak(py, self.inner.len(), self.labelled_objects(py)?, unicode)
     }
 }
 

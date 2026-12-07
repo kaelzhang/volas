@@ -141,7 +141,7 @@ mod window;
 pub(crate) use cell_scalar::{scalar_to_column, CellScalar};
 pub(crate) use coerce::*;
 pub(crate) use convert::*;
-pub(crate) use pyheap::{admit_cell_objects, admit_str_objects};
+pub(crate) use pyheap::admit_cell_objects;
 pub(crate) use export_target::ExportTarget;
 pub(crate) use numpy_export::{
     column_into_numpy, column_to_numpy, column_to_numpy_with, columns_to_numpy_with,
@@ -196,12 +196,10 @@ fn to_datetime(obj: &Bound<'_, PyAny>, unit: &str, format: Option<&str>) -> PyRe
                 plan.admit_single()?;
             }
             // Refuse an input whose built column and converted rows together pass
-            // the host before building either.
-            if b.dtype != Some(volas_core::DType::Datetime) {
-                let output_bytes = (b.rows as u128).saturating_mul(8);
-                let peak = b.peak.max(b.retained.saturating_add(output_bytes));
-                volas_core::admit_bytes(b.rows, peak, "datetime values").map_err(pyerr)?;
-            }
+            // the host before building either, by the plan the conversion admits.
+            let output = volas_core::plan_ingest_datetime(b.dtype, b.rows).map_err(pyerr)?.persistent_bytes();
+            let peak = b.peak.max(b.retained.saturating_add(output));
+            volas_core::admit_bytes(b.rows, peak, volas_core::ColumnOp::IngestDatetime.role()).map_err(pyerr)?;
             let col = plan.build(volas_core::host_memory())?;
             // The built input stays live beside the converted column.
             budget.charge_persistent(col.len(), b.retained, "datetime input values").map_err(pyerr)?;
@@ -209,7 +207,7 @@ fn to_datetime(obj: &Bound<'_, PyAny>, unit: &str, format: Option<&str>) -> PyRe
             (col, None, Arc::new(Index::new(None, volas_core::IndexKind::Range { start: 0, len: n }).map_err(pyerr)?))
         }
     };
-    let target = volas_core::CastTarget::Ingest { unit, format };
+    let target = volas_core::CastTarget::Ingest { unit, format, tz: &volas_core::Tz::Utc };
     let converted = col.astype_in_budget(target, &mut budget).map_err(pyerr)?;
     Ok(PySeries {
         inner: Series::new(name, converted, index).map_err(pyerr)?,

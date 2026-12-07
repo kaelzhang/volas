@@ -141,7 +141,7 @@ fn column_values_native<'py>(py: Python<'py>, col: &Column) -> PyResult<Bound<'p
             crate::admit_cell_objects(py, col, 2, "NumPy object cells")?;
             let kwargs = PyDict::new(py);
             kwargs.set_item("dtype", "object")?;
-            let values = PyList::new(py, (0..v.len()).map(|i| v.get(i)))?;
+            let values = PyList::new(py, (0..v.len()).map(|i| crate::pyheap::text_object(py, v.get(i))).collect::<PyResult<Vec<_>>>()?)?;
             py.import("numpy")?.call_method("array", (values,), Some(&kwargs))?
         }
         ColumnView::Datetime(v) => datetime_from_slice(py, v)?,
@@ -447,14 +447,17 @@ fn owned<T: volas_core::Element + Clone>(values: Buffer<T>) -> PyResult<Vec<T>> 
     Ok(values.into_vec())
 }
 
+/// [`string_array`]'s plan: the item vector, the list and the object array each
+/// hold one pointer per cell, beside the string objects themselves.
+pub(crate) fn string_array_plan(py: Python<'_>, v: &StrBuffer, valid: &Validity) -> PyResult<u128> {
+    crate::pyheap::str_objects_plan(py, v, valid, 3)
+}
+
 pub(crate) fn string_array<'py>(py: Python<'py>, v: &StrBuffer, valid: &Validity) -> PyResult<Bound<'py, PyAny>> {
-    // The item vector, the list and the object array each hold one pointer per
-    // cell, beside the string objects themselves.
-    crate::admit_str_objects(py, v, valid, 3, "NumPy object cells")?;
-    let items: Vec<Bound<'_, PyAny>> = (0..v.len()).map(|i| {
-        if valid.is_valid(i) { v.get(i).into_pyobject(py).unwrap().into_any() }
-        else { py.None().into_bound(py) }
-    }).collect();
+    crate::pyheap::admit_objects(v.len(), string_array_plan(py, v, valid)?, "NumPy object cells")?;
+    let items = (0..v.len())
+        .map(|i| if valid.is_valid(i) { crate::pyheap::text_object(py, v.get(i)) } else { Ok(py.None().into_bound(py)) })
+        .collect::<PyResult<Vec<_>>>()?;
     let list = PyList::new(py, items)?;
     let kwargs = PyDict::new(py);
     kwargs.set_item("dtype", "object")?;

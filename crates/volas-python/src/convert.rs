@@ -408,7 +408,7 @@ pub(crate) fn scalar_to_py(py: Python<'_>, col: &Column, i: usize) -> PyResult<P
         ColumnView::Bool(v, val) if val.is_valid(i) => {
             v[i].into_pyobject(py).unwrap().to_owned().into_any().unbind()
         }
-        ColumnView::Str(v, val) if val.is_valid(i) => v.get(i).into_pyobject(py).unwrap().into_any().unbind(),
+        ColumnView::Str(v, val) if val.is_valid(i) => crate::pyheap::text_object(py, v.get(i))?.unbind(),
         ColumnView::I64(..) | ColumnView::I32(..) | ColumnView::Bool(..) | ColumnView::Str(..) => na(py),
         // a datetime cell is a volas.Timestamp (matching the index-label
         // scalar type and pandas); a NaT cell is volas.NA (the unified missing
@@ -542,7 +542,7 @@ pub(crate) fn label_to_py(py: Python<'_>, index: &Index, i: usize) -> PyResult<P
         IndexKind::Int64(v) => v[i].into_pyobject(py).unwrap().into_any().unbind(),
         IndexKind::Range { start, .. } => (start + i as i64).into_pyobject(py).unwrap().into_any().unbind(),
         IndexKind::IntRange(_) => index.label_at(i).as_i64().unwrap().into_pyobject(py).unwrap().into_any().unbind(),
-        IndexKind::Str(v) => v.get(i).into_pyobject(py).unwrap().into_any().unbind(),
+        IndexKind::Str(v) => crate::pyheap::text_object(py, v.get(i))?.unbind(),
     })
 }
 
