@@ -25,7 +25,7 @@ fn equivalent_offset_prefixes_do_not_repeat_the_same_parse() {
     let parser_format = format!("{}X", "%#z%M".repeat(groups));
     let input = format!("{}Y", "+001".repeat(groups));
     let parser = datetime::Strptime::new(&parser_format);
-    let (result, calls, _) = measure(|| parser.parse(&input));
+    let (result, calls, _) = measure(|| parser.parse(&input, &Tz::Utc));
     assert!(matches!(result, Err(volas_core::VolasError::Value(_))));
     assert!(calls <= groups * 10 + 8, "{calls} allocations for {groups} equivalent groups");
 }
@@ -33,7 +33,7 @@ fn equivalent_offset_prefixes_do_not_repeat_the_same_parse() {
 #[test]
 fn a_minutes_offset_before_a_separator_is_parsed_once() {
     let parser = datetime::Strptime::new("%z %F");
-    let (ns, calls, _) = measure(|| parser.parse("+0100 1970-01-01").unwrap());
+    let (ns, calls, _) = measure(|| parser.parse("+0100 1970-01-01", &Tz::Utc).unwrap());
     assert_eq!(ns, -3_600_000_000_000);
     assert_eq!(calls, 1);
 }
@@ -52,7 +52,7 @@ fn compiled_formats_allocate_only_final_text_and_parsing_allocates_nothing() {
     for ns in [0, 1_234_000_000, i64::MAX, i64::MIN + 1_000_000_000] {
         let (text, calls, _) = measure(|| formatter.format(ns, &Tz::Utc).unwrap());
         assert_eq!(calls, 1, "{text}");
-        let (got, calls, _) = measure(|| parser.parse(&text).unwrap());
+        let (got, calls, _) = measure(|| parser.parse(&text, &Tz::Utc).unwrap());
         assert_eq!(got, datetime::parse_ns_format(&text, "%F %T").unwrap());
         assert_eq!(calls, 0);
     }

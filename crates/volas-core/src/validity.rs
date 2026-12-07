@@ -291,10 +291,39 @@ impl Validity {
         }
     }
 
-    /// Build from an iterator of `valid` flags; dense when all are present.
-    /// Admitted against host physical memory before allocating.
+    /// Build from an iterator of `valid` flags (a flag past its end is missing);
+    /// dense when all are present. Nothing is allocated until the first missing
+    /// flag: a mask without a hole never exists, so a result with no missing value
+    /// holds no bitmap at any point. The words are admitted against host physical
+    /// memory before allocating.
     pub fn from_valid_iter(len: usize, valid: impl IntoIterator<Item = bool>) -> Result<Validity> {
-        Ok(Validity::from_bitmap(Bitmap::from_valid_iter(len, valid)?))
+        let mut valid = valid.into_iter();
+        let mut present = 0;
+        let mut exhausted = false;
+        while present < len {
+            match valid.next() {
+                Some(true) => present += 1,
+                Some(false) => break,
+                None => {
+                    exhausted = true;
+                    break;
+                }
+            }
+        }
+        if present == len {
+            return Ok(Validity::dense());
+        }
+        // Rows `..present` are present and row `present` is the first hole.
+        let mut words = crate::repeat_rows(0, words_for(len), "validity words")?;
+        words[..present / 64].fill(u64::MAX);
+        if !present.is_multiple_of(64) {
+            words[present / 64] = (1u64 << (present % 64)) - 1;
+        }
+        let mut builder = ValidityBuilder { words, len, written: present + 1 };
+        if !exhausted {
+            builder.extend(valid);
+        }
+        Ok(builder.finish())
     }
 
     /// Whether element `i` is present. A standalone dense mask has no length

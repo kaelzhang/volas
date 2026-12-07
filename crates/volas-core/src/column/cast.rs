@@ -27,6 +27,53 @@ impl LosslessCast<'_> {
     }
 }
 
+/// What `astype` casts a column to: a dtype; a datetime read from a text or
+/// datetime column (parsed / shared) or from an int64 / float64 epoch counted in
+/// `unit` (`"s"` / `"ms"` / `"us"` / `"ns"`) and truncated to it
+/// (`astype('datetime64[unit]')`); or a datetime ingested as `pandas.to_datetime`
+/// reads it: text parsed (by the strptime `format` when one is given) with a
+/// zone-less wall clock read in `tz` (`&Tz::Utc` for UTC) and an offset-aware one
+/// absolute, a datetime shared, and an int32 / int64 / float32 / float64 epoch in
+/// `unit` rounded to the nearest nanosecond.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CastTarget<'a> {
+    DType(DType),
+    Datetime { unit: &'a str },
+    Ingest { unit: &'a str, format: Option<&'a str>, tz: &'a crate::tz::Tz },
+}
+
+impl CastTarget<'_> {
+    /// The dtype every cast column has.
+    pub fn dtype(self) -> DType {
+        match self {
+            Self::DType(dtype) => dtype,
+            Self::Datetime { .. } | Self::Ingest { .. } => DType::Datetime,
+        }
+    }
+
+    /// The planned operation whose storage the cast admits.
+    pub fn op(self) -> ColumnOp {
+        match self {
+            Self::Ingest { .. } => ColumnOp::IngestDatetime,
+            target => ColumnOp::Astype(target.dtype()),
+        }
+    }
+
+    /// Whether this cast takes a column of `dtype`, decided by the dtype alone — the
+    /// rules the cast applies before reading a value ([`DType::check_cast`], the epoch
+    /// read of [`DType::check_epoch_cast`]), for a caller to refuse a cast before it
+    /// reads (or materializes) a value. Text and datetime columns parse or pass through
+    /// a datetime target; any other column is read as epoch numbers.
+    pub fn check(self, dtype: DType) -> Result<()> {
+        match self {
+            Self::DType(to) => dtype.check_cast(to),
+            Self::Datetime { .. } | Self::Ingest { .. } if matches!(dtype, DType::Datetime | DType::Utf8) => Ok(()),
+            Self::Datetime { .. } => dtype.check_epoch_cast(),
+            Self::Ingest { .. } => dtype.check_epoch(EpochConversion::Ingest),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum EpochConversion {
     Cast,
@@ -62,7 +109,7 @@ impl DType {
             (DType::Utf8 | DType::Datetime, DType::Bool) => {
                 Err(VolasError::DType(format!("cannot cast a {self} column to bool")))
             }
-            // only text parses as a datetime ([`Column::to_datetime`])
+            // only text parses as a datetime ([`Column::to_datetime_in`])
             (DType::Utf8, DType::Datetime) => Ok(()),
             (_, DType::Datetime) => {
                 Err(VolasError::DType(format!("cannot parse a {self} column as datetime")))
@@ -81,32 +128,31 @@ impl DType {
     fn check_epoch(self, conversion: EpochConversion) -> Result<()> {
         match (self, conversion) {
             (DType::I64 | DType::F64, _) | (DType::I32 | DType::F32, EpochConversion::Ingest) => Ok(()),
-            (other, conversion) => {
-                let expected = match conversion {
-                    EpochConversion::Cast => "int64 / float64",
-                    EpochConversion::Ingest => "int32 / int64 / float32 / float64",
-                };
-                Err(VolasError::DType(format!(
-                    "cannot read a {other} column as an epoch timestamp (need {expected})"
-                )))
-            }
+            (other, conversion) => Err(unreadable_epoch(other, conversion)),
         }
     }
 }
 
-impl Column {
-    /// Parse this column into a [`Column`] of datetime values (epoch ns). `Str` cells are
-    /// parsed via [`datetime::parse_cell_ns_in_tz`]; an already-`Datetime` column is shared
-    /// back (cheap). Errors on an unparseable cell or an unsupported dtype.
-    pub fn to_datetime(&self) -> Result<Column> {
-        self.to_datetime_tz(crate::tz::Tz::Utc)
-    }
+/// The error of an epoch conversion over a `dtype` column it cannot read.
+fn unreadable_epoch(dtype: DType, conversion: EpochConversion) -> VolasError {
+    let expected = match conversion {
+        EpochConversion::Cast => "int64 / float64",
+        EpochConversion::Ingest => "int32 / int64 / float32 / float64",
+    };
+    VolasError::DType(format!("cannot read a {dtype} column as an epoch timestamp (need {expected})"))
+}
 
-    /// Parse a string column to a UTC `Datetime` column, interpreting **naive**
-    /// strings in `tz` (offset-aware strings are absolute; an existing `Datetime`
-    /// column is already UTC and returned as-is). The tz is then attached to the
-    /// *index* (storage stays UTC).
-    pub fn to_datetime_tz(&self, tz: crate::tz::Tz) -> Result<Column> {
+/// The error of a `pandas.to_datetime` ingestion of a `dtype` column it cannot read.
+pub(super) fn unreadable_ingestion(dtype: DType) -> VolasError {
+    unreadable_epoch(dtype, EpochConversion::Ingest)
+}
+
+impl Column {
+    /// Parse this column into a [`Column`] of datetime values (epoch ns, UTC). `Str`
+    /// cells are parsed via [`datetime::parse_cell_ns_in_tz`] (a naive string is read
+    /// in `tz`, an offset-aware one is absolute); an already-`Datetime` column is
+    /// shared back (cheap). Errors on an unparseable cell or an unsupported dtype.
+    pub(crate) fn to_datetime_in(&self, tz: &crate::tz::Tz) -> Result<Column> {
         self.dtype().check_cast(DType::Datetime)?;
         match self {
             Column { data: ColumnData::Str(v, val) } => {
@@ -119,7 +165,7 @@ impl Column {
                         out.push(datetime::NAT);
                         continue;
                     }
-                    out.push(datetime::parse_cell_ns_in_tz(s, &tz)?);
+                    out.push(datetime::parse_cell_ns_in_tz(s, tz)?);
                 }
                 Ok(Column::datetime(out))
             }
@@ -128,12 +174,31 @@ impl Column {
         }
     }
 
+    /// Parse a text column by the explicit strptime `format` (pandas `format=`):
+    /// faster and unambiguous. A missing, blank or NaT-word cell is `NaT`; any other
+    /// cell must match the format, a zone-less one read in `tz`. Each row is written
+    /// into one exactly sized buffer.
+    fn to_datetime_formatted(&self, format: &str, tz: &crate::tz::Tz) -> Result<Column> {
+        let Column { data: ColumnData::Str(v, val) } = self else {
+            return self.to_datetime_in(tz);
+        };
+        let parser = datetime::Strptime::new(format);
+        stats::try_collect(v.len(), v.iter().enumerate().map(|(i, s)| {
+            if !val.is_valid(i) || s.trim().is_empty() || datetime::is_nat_text(s) {
+                Ok(datetime::NAT)
+            } else {
+                parser.parse(s, tz)
+            }
+        }))
+        .map(Column::datetime)
+    }
+
     /// Cast an int64 or float64 epoch column to a UTC `Datetime` column, scaling by
     /// `unit` (`"s"` / `"ms"` / `"us"` / `"ns"`). Float epochs are **truncated** to
     /// the whole `unit` (matching a NumPy / pandas `astype('datetime64[unit]')`
     /// cast). The robust ingestion path for exchange APIs that return numeric
     /// timestamps.
-    pub fn epoch_to_datetime(&self, unit: &str) -> Result<Column> {
+    pub(crate) fn epoch_to_datetime(&self, unit: &str) -> Result<Column> {
         // a float epoch past the int64 range is unconvertible, never saturated
         self.epoch_to_datetime_with(unit, EpochConversion::Cast, |x| match i64::try_from_f64(x.trunc()) {
             Some(whole) => datetime::epoch_to_ns(whole, unit),
@@ -145,7 +210,7 @@ impl Column {
     /// epochs to the nearest nanosecond, preserving sub-`unit` fractions (matching
     /// `pandas.to_datetime(..., unit=...)`). Ingestion accepts 32- and 64-bit
     /// integers and floats.
-    pub fn epoch_to_datetime_rounded(&self, unit: &str) -> Result<Column> {
+    pub(crate) fn epoch_to_datetime_rounded(&self, unit: &str) -> Result<Column> {
         self.epoch_to_datetime_with(unit, EpochConversion::Ingest, |x| datetime::epoch_to_ns_f64(x, unit))
     }
 
@@ -164,39 +229,57 @@ impl Column {
             // validity bit, and treat a float `NaN` as missing. Every present value
             // passes the instant gate (an unknown unit or an out-of-range instant
             // raises — never saturates or lands on `NaT`).
-            (Column { data: ColumnData::I64(v, val) }, _) => v
-                .iter()
-                .enumerate()
-                .map(|(i, &x)| {
-                    if val.is_valid(i) { datetime::epoch_to_ns(x, unit) } else { Ok(datetime::NAT) }
-                })
-                .collect::<Result<Vec<_>>>()
-                .map(Column::datetime),
-            (Column { data: ColumnData::I32(v, val) }, EpochConversion::Ingest) => v
-                .iter()
-                .enumerate()
-                .map(|(i, &x)| {
-                    if val.is_valid(i) { datetime::epoch_to_ns(i64::from(x), unit) } else { Ok(datetime::NAT) }
-                })
-                .collect::<Result<Vec<_>>>()
-                .map(Column::datetime),
-            (Column { data: ColumnData::F64(v) }, _) => v
-                .iter()
-                .map(|&x| if x.is_nan() { Ok(datetime::NAT) } else { f64_to_ns(x) })
-                .collect::<Result<Vec<_>>>()
-                .map(Column::datetime),
-            (Column { data: ColumnData::F32(v) }, EpochConversion::Ingest) => v
-                .iter()
-                .map(|&x| if x.is_nan() { Ok(datetime::NAT) } else { f64_to_ns(f64::from(x)) })
-                .collect::<Result<Vec<_>>>()
-                .map(Column::datetime),
+            // Every arm collects into one exactly sized buffer (the admitted plan's
+            // slot), never a doubling `collect` of a `Result` iterator.
+            (Column { data: ColumnData::I64(v, val) }, _) => stats::try_collect(v.len(), v.iter().enumerate().map(|(i, &x)| {
+                if val.is_valid(i) { datetime::epoch_to_ns(x, unit) } else { Ok(datetime::NAT) }
+            }))
+            .map(Column::datetime),
+            (Column { data: ColumnData::I32(v, val) }, EpochConversion::Ingest) => stats::try_collect(v.len(), v.iter().enumerate().map(|(i, &x)| {
+                if val.is_valid(i) { datetime::epoch_to_ns(i64::from(x), unit) } else { Ok(datetime::NAT) }
+            }))
+            .map(Column::datetime),
+            (Column { data: ColumnData::F64(v) }, _) => {
+                stats::try_collect(v.len(), v.iter().map(|&x| if x.is_nan() { Ok(datetime::NAT) } else { f64_to_ns(x) }))
+                    .map(Column::datetime)
+            }
+            (Column { data: ColumnData::F32(v) }, EpochConversion::Ingest) => {
+                stats::try_collect(v.len(), v.iter().map(|&x| if x.is_nan() { Ok(datetime::NAT) } else { f64_to_ns(f64::from(x)) }))
+                    .map(Column::datetime)
+            }
             _ => unreachable!("refused by DType::check_epoch"), // LCOV_EXCL_LINE
+        }
+    }
+
+    /// Cast to `target` (pandas `astype`, `pandas.to_datetime`) after admitting the
+    /// cast column against `budget`; a refused plan allocates nothing. The one
+    /// entry of every dtype conversion.
+    pub fn astype_in_budget(&self, target: CastTarget<'_>, budget: &mut crate::MemoryBudget) -> Result<Column> {
+        self.admitted(target.op(), budget, |col| col.cast_to(target))
+    }
+
+    /// [`astype_in_budget`](Self::astype_in_budget) against the host's physical memory.
+    pub fn astype(&self, target: CastTarget<'_>) -> Result<Column> {
+        self.astype_in_budget(target, &mut crate::MemoryBudget::host_default())
+    }
+
+    /// The cast kernel of [`astype`](Self::astype), run inside an admission.
+    pub(crate) fn cast_to(&self, target: CastTarget<'_>) -> Result<Column> {
+        match (target, &self.data) {
+            (CastTarget::DType(dtype), _) => self.cast(dtype),
+            (CastTarget::Datetime { .. }, ColumnData::Datetime(_) | ColumnData::Str(..)) => self.to_datetime_in(&crate::tz::Tz::Utc),
+            (CastTarget::Ingest { format: None, tz, .. }, ColumnData::Datetime(_) | ColumnData::Str(..)) => self.to_datetime_in(tz),
+            (CastTarget::Ingest { format: Some(format), tz, .. }, ColumnData::Datetime(_) | ColumnData::Str(..)) => {
+                self.to_datetime_formatted(format, tz)
+            }
+            (CastTarget::Datetime { unit }, _) => self.epoch_to_datetime(unit),
+            (CastTarget::Ingest { unit, .. }, _) => self.epoch_to_datetime_rounded(unit),
         }
     }
 
     /// Cast to another dtype (best-effort, pandas `astype`-like). A no-op when
     /// already the target dtype.
-    pub fn cast(&self, to: DType) -> Result<Column> {
+    pub(crate) fn cast(&self, to: DType) -> Result<Column> {
         if self.dtype() == to {
             return Ok(self.clone());
         }
@@ -224,7 +307,8 @@ impl Column {
             DType::F64 | DType::F32 => self.convert_lossless(to),
             DType::I64 => match self {
                 // An explicit int64 cast truncates either float width toward zero.
-                Column { data: ColumnData::F64(_) } | Column { data: ColumnData::F32(_) } => truncate_to_i64(&self.project_f64_vec()),
+                // A float64 column is read in place, a float32 one widened once.
+                Column { data: ColumnData::F64(_) } | Column { data: ColumnData::F32(_) } => truncate_to_i64(&self.f64_domain("astype")?),
                 // int/bool sources are handled by `cast_int_bool` above.
                 // The exact epoch nanoseconds; a NaT cell stays missing in the
                 // int64 validity instead of surfacing the i64::MIN sentinel
@@ -253,12 +337,10 @@ impl Column {
                 // str / datetime sources are refused by `check_cast`
                 _ => unreachable!("refused by DType::check_cast"), // LCOV_EXCL_LINE
             },
-            DType::I32 => self
-                .project_f64_vec()
-                .iter()
-                .map(|&x| i32::try_from_f64(x).ok_or_else(|| float_to_int32_error(x)))
-                .collect::<Result<Vec<_>>>()
-                .map(Column::i32),
+            DType::I32 => {
+                let v = self.f64_domain("astype")?;
+                stats::try_collect(v.len(), v.iter().map(|&x| i32::try_from_f64(x).ok_or_else(|| float_to_int32_error(x)))).map(Column::i32)
+            }
             // EVERY source's missing cells stay missing in the str target —
             // including the in-band sentinels (float NaN, datetime NaT), which the
             // raw bitmap doesn't cover. Without this, stringify materialises the
@@ -285,7 +367,7 @@ impl Column {
                 admitted.finish();
                 Ok(out)
             }
-            DType::Datetime => self.to_datetime(),
+            DType::Datetime => self.to_datetime_in(&crate::tz::Tz::Utc),
         }
     }
 
@@ -361,7 +443,9 @@ impl Column {
                     if ns == datetime::NAT {
                         builder.push("");
                     } else {
-                        builder.push(&datetime::format_ns(ns));
+                        scratch.clear();
+                        let _ = datetime::write_ns(&mut scratch, ns);
+                        builder.push(&scratch);
                     }
                 }
             }
@@ -526,18 +610,13 @@ impl Column {
     fn cast_int_bool(&self, to: DType) -> Result<Column> {
         let validity = self.validity().cloned().unwrap_or_default();
         let narrow_i32 = |v: &[i64]| -> Result<Vec<i32>> {
-            v.iter()
-                .enumerate()
-                .map(|(i, &x)| {
-                    if validity.is_valid(i) {
-                        i32::try_from(x).map_err(|_| {
-                            VolasError::Overflow(format!("{x} is out of the int32 range"))
-                        })
-                    } else {
-                        Ok(0)
-                    }
-                })
-                .collect()
+            stats::try_collect(v.len(), v.iter().enumerate().map(|(i, &x)| {
+                if validity.is_valid(i) {
+                    i32::try_from(x).map_err(|_| VolasError::Overflow(format!("{x} is out of the int32 range")))
+                } else {
+                    Ok(0)
+                }
+            }))
         };
         match (self, to) {
             (Column { data: ColumnData::I64(v, _) }, DType::I32) => Ok(Column::i32_masked(narrow_i32(v)?, validity)),
@@ -618,17 +697,9 @@ impl Column {
                     }
                 }
                 if to == DType::I32 {
-                    let narrowed = out
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &x)| {
-                            if parse_me[i] {
-                                i32::try_from(x).map_err(|_| bad(i, "int32"))
-                            } else {
-                                Ok(0)
-                            }
-                        })
-                        .collect::<Result<Vec<i32>>>()?;
+                    let narrowed = stats::try_collect(out.len(), out.iter().enumerate().map(|(i, &x)| {
+                        if parse_me[i] { i32::try_from(x).map_err(|_| bad(i, "int32")) } else { Ok(0) }
+                    }))?;
                     Ok(Column::i32_masked(narrowed, validity))
                 } else {
                     Ok(Column::i64_masked(out, validity))
@@ -661,8 +732,7 @@ fn float_to_int32_error(value: f64) -> VolasError {
 /// non-finite value or one past the int64 range raises instead of saturating to
 /// `i64::MAX` / `i64::MIN` (pandas raises on NaN / inf only).
 fn truncate_to_i64(v: &[f64]) -> Result<Column> {
-    v.iter()
-        .map(|&x| {
+    stats::try_collect(v.len(), v.iter().map(|&x| {
             if !x.is_finite() {
                 return Err(VolasError::Value(format!(
                     "cannot convert non-finite value ({x}) to int64 (NaN / inf); \
@@ -672,7 +742,6 @@ fn truncate_to_i64(v: &[f64]) -> Result<Column> {
             i64::try_from_f64(x.trunc()).ok_or_else(|| {
                 VolasError::Overflow(format!("{x} is out of the int64 range (astype)"))
             })
-        })
-        .collect::<Result<Vec<i64>>>()
+        }))
         .map(Column::i64)
 }

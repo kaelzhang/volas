@@ -9,10 +9,10 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::PyTypeInfo;
 use pyo3::types::{PyBool, PyComplex, PyDate, PyDelta, PyFloat, PyInt, PyString};
-use volas_core::{datetime::NAT, CmpOp, Column, DType};
+use volas_core::{datetime::NAT, CmpOp, Column, DType, Operand};
 
 use crate::array_like::NumpyKind;
-use crate::{applies, broadcast, na, parse_ts, pyerr, scalar::is_pandas_nat, PyTimestamp};
+use crate::{applies, na, parse_ts, pyerr, scalar::is_pandas_nat, PyTimestamp};
 
 fn missing_comparison() -> PyErr {
     PyTypeError::new_err(
@@ -267,20 +267,21 @@ impl<'a, 'py> CellScalar<'a, 'py> {
     }
 
     /// Compare a column against this scalar. String columns compare directly
-    /// against the borrowed `&str` with O(1) extra memory instead of broadcasting
-    /// the scalar across every row.
+    /// against the borrowed `&str`; every other column reads the one typed cell
+    /// in place, so the scalar is never repeated across the rows.
     pub(crate) fn compare_column(&self, col: &Column, op: CmpOp) -> PyResult<Column> {
         if col.dtype() == DType::Utf8 {
             if let Some(text) = self.text()? {
                 return col.compare_str_scalar(&text.to_cow()?, op).map_err(pyerr);
             }
         }
-        col.compare(&self.comparison(col.dtype(), col.len())?, op).map_err(pyerr)
+        let cell = self.comparison(col.dtype())?;
+        col.compare(Operand::Cell { cell: &cell, reflected: false }, op).map_err(pyerr)
     }
 
-    /// Broadcast a comparison operand by its own numeric dtype, or parse a
-    /// string/instant for the corresponding column type.
-    pub(crate) fn comparison(&self, dtype: DType, n: usize) -> PyResult<Column> {
+    /// The one-row comparison operand: a number by its own numeric dtype, or a
+    /// parsed string / instant for the corresponding column type.
+    pub(crate) fn comparison(&self, dtype: DType) -> PyResult<Column> {
         if self.is_missing_symbol() {
             return Err(missing_comparison());
         }
@@ -289,64 +290,64 @@ impl<'a, 'py> CellScalar<'a, 'py> {
                 let text = self.text()?.ok_or_else(|| {
                     PyTypeError::new_err("cannot compare a str column with a non-string scalar")
                 })?;
-                crate::sequence::repeated_str_column(text, n, None)
+                crate::sequence::repeated_str_column(text, 1, None)
             }
             DType::Datetime => {
                 let instant = self.datetime()?;
                 if instant == NAT {
                     return Err(missing_comparison());
                 }
-                Ok(Column::datetime(vec![instant; n]))
+                Ok(Column::datetime(vec![instant]))
             }
             _ => {
                 if let Some(b) = self.bool_value() {
-                    return Ok(Column::bool(vec![b; n]));
+                    return Ok(Column::bool(vec![b]));
                 }
-                self.numeric_broadcast(n, "unsupported operand for a comparison")
+                self.numeric_cell("unsupported operand for a comparison")
             }
         }
     }
 
-    /// Broadcast a scalar operand for Series arithmetic (`+ - * / //`), preserving
+    /// The one-row operand of Series arithmetic (`+ - * / //`), preserving
     /// NumPy `int32` / `float32` width and rejecting inexact integers past `i64`.
-    pub(crate) fn arithmetic_operand(&self, series_dtype: DType, n: usize) -> PyResult<Column> {
+    pub(crate) fn arithmetic_operand(&self, series_dtype: DType) -> PyResult<Column> {
         if self.is_missing_symbol() {
             self.require_missing_operand_dtype(series_dtype)?;
             // A missing operand propagates with the Series' dtype.
-            return Column::na_of(series_dtype, n).map_err(pyerr);
+            return Column::na_of(series_dtype, 1).map_err(pyerr);
         }
         if let Some(b) = self.bool_value() {
-            return Ok(Column::bool(vec![b; n]));
+            return Ok(Column::bool(vec![b]));
         }
-        self.numeric_broadcast(n, "unsupported operand for a Series operation")
+        self.numeric_cell("unsupported operand for a Series operation")
     }
 
-    /// Broadcast a non-missing, non-bool numeric scalar to `n` rows, preserving
-    /// NumPy `int32` / `float32` width and rejecting inexact integers past `i64`.
+    /// A non-missing, non-bool numeric scalar as one cell, preserving NumPy
+    /// `int32` / `float32` width and rejecting inexact integers past `i64`.
     /// Shared by Series arithmetic and numeric comparisons.
-    fn numeric_broadcast(&self, n: usize, unsupported: &'static str) -> PyResult<Column> {
+    fn numeric_cell(&self, unsupported: &'static str) -> PyResult<Column> {
         if let Source::Float(x) = self.source {
-            return Ok(Column::f64(vec![x; n]));
+            return Ok(Column::f64(vec![x]));
         }
         let v = self.numeric_operand()?.ok_or_else(|| PyTypeError::new_err(unsupported))?;
         if v.is_exact_instance_of::<PyInt>() {
             return match v.extract::<i64>() {
-                Ok(i) => Ok(Column::i64(vec![i; n])),
-                Err(_) => broadcast(&self.write(DType::F64)?, n),
+                Ok(i) => Ok(Column::i64(vec![i])),
+                Err(_) => self.write(DType::F64),
             };
         }
         if let Some(dtype) = crate::array_like::numpy_dtype(v)? {
-            return numpy_numeric_column(self, &dtype, n, true)?
+            return numpy_numeric_column(self, &dtype, true)?
                 .ok_or_else(|| PyTypeError::new_err(unsupported));
         }
         if let Some(integer) = crate::convert::index_integer(v)? {
             return match integer.extract::<i64>() {
-                Ok(i) => Ok(Column::i64(vec![i; n])),
-                Err(_) => broadcast(&number_column(integer.as_any(), DType::F64)?, n),
+                Ok(i) => Ok(Column::i64(vec![i])),
+                Err(_) => number_column(integer.as_any(), DType::F64),
             };
         }
         match float_operand(v)? {
-            Some(x) => Ok(Column::f64(vec![x; n])),
+            Some(x) => Ok(Column::f64(vec![x])),
             None => Err(PyTypeError::new_err(unsupported)),
         }
     }
@@ -397,7 +398,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
                     ));
                 }
                 if let Some(dtype) = crate::array_like::numpy_dtype(v)? {
-                    return numpy_numeric_column(&scalar, &dtype, 1, false)?
+                    return numpy_numeric_column(&scalar, &dtype, false)?
                         .ok_or_else(crate::coerce::column_value_error)
                         .map(Some);
                 }
@@ -520,20 +521,19 @@ fn reject_decimal(item: &Bound<'_, PyAny>) -> PyResult<()> {
 fn numpy_numeric_column(
     scalar: &CellScalar<'_, '_>,
     dtype: &Bound<'_, numpy::PyArrayDescr>,
-    n: usize,
     exact_f64_fallback: bool,
 ) -> PyResult<Option<Column>> {
     let item = scalar.value();
     match (NumpyKind::of_dtype(dtype), dtype.itemsize()) {
-        (NumpyKind::Signed, 4) => Ok(Some(Column::i32(vec![item.extract::<i32>()?; n]))),
-        (NumpyKind::Signed, _) => Ok(Some(Column::i64(vec![item.extract::<i64>()?; n]))),
+        (NumpyKind::Signed, 4) => Ok(Some(Column::i32(vec![item.extract::<i32>()?]))),
+        (NumpyKind::Signed, _) => Ok(Some(Column::i64(vec![item.extract::<i64>()?]))),
         (NumpyKind::Unsigned, _) => match item.extract::<i64>() {
-            Ok(i) => Ok(Some(Column::i64(vec![i; n]))),
-            Err(_) if exact_f64_fallback => broadcast(&scalar.write(DType::F64)?, n).map(Some),
+            Ok(i) => Ok(Some(Column::i64(vec![i]))),
+            Err(_) if exact_f64_fallback => scalar.write(DType::F64).map(Some),
             Err(_) => Err(crate::coerce::int64_overflow()),
         },
-        (NumpyKind::Float, 4) => Ok(Some(Column::f32(vec![item.extract::<f32>()?; n]))),
-        (NumpyKind::Float, _) => Ok(Some(Column::f64(vec![item.extract::<f64>()?; n]))),
+        (NumpyKind::Float, 4) => Ok(Some(Column::f32(vec![item.extract::<f32>()?]))),
+        (NumpyKind::Float, _) => Ok(Some(Column::f64(vec![item.extract::<f64>()?]))),
         _ => Ok(None),
     }
 }

@@ -9,6 +9,7 @@ use volas_core::{
 
 #[allow(unused_imports)]
 use crate::*;
+use crate::export_plan::{Buffer as Planned, ExportPlan};
 
 #[pymethods]
 impl PySeries {
@@ -133,35 +134,79 @@ impl PySeries {
 
     /// `{label: value}` (pandas `to_dict`); a missing value is `volas.NA`.
     pub(crate) fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let n = self.inner.len();
+        let mut build = self.dict_plan(py)?.admit("dict cells")?;
+        build.take(Planned::Objects(n))?;
+        build.take(Planned::Objects(n))?;
+        build.take(Planned::Tables(n))?;
         let d = PyDict::new(py);
-        for i in 0..self.inner.len() {
+        for i in 0..n {
             d.set_item(
                 label_to_py(py, self.inner.index(), i)?,
                 scalar_to_py(py, self.inner.data(), i)?,
             )?;
         }
+        build.finish()?;
         Ok(d)
     }
 
     /// `[(label, value), ...]` (pandas `items()`, materialised).
     pub(crate) fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let pairs: Vec<(Py<PyAny>, Py<PyAny>)> = (0..self.inner.len())
-            .map(|i| {
-                Ok((
-                    label_to_py(py, self.inner.index(), i)?,
-                    scalar_to_py(py, self.inner.data(), i)?,
-                ))
-            })
-            .collect::<PyResult<_>>()?;
-        PyList::new(py, pairs)
+        let n = self.inner.len();
+        let mut build = self.items_plan(py)?.admit("item cells")?;
+        let list = build.list(py, n)?;
+        build.take(Planned::Objects(n))?;
+        build.take(Planned::Objects(n))?;
+        build.take(Planned::Pairs(n))?;
+        for i in 0..n {
+            let pair = (label_to_py(py, self.inner.index(), i)?, scalar_to_py(py, self.inner.data(), i)?);
+            list.set_item(i, pair)?;
+        }
+        build.finish()?;
+        Ok(list)
     }
 
     /// Return the values in order as a Python list. Index labels are omitted.
     pub(crate) fn to_list<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let items: Vec<Py<PyAny>> = (0..self.inner.len())
-            .map(|i| scalar_to_py(py, self.inner.data(), i))
-            .collect::<PyResult<_>>()?;
-        PyList::new(py, items)
+        let n = self.inner.len();
+        let mut build = self.list_plan(py)?.admit("list cells")?;
+        let list = build.list(py, n)?;
+        build.take(Planned::Objects(n))?;
+        for i in 0..n {
+            list.set_item(i, scalar_to_py(py, self.inner.data(), i)?)?;
+        }
+        build.finish()?;
+        Ok(list)
+    }
+
+    /// The bytes the export named `export` admits before its first buffer
+    /// exists: its plan's peak, `na_value` as the export takes it. One of
+    /// [`_export_catalog`] (`to_list`, `items`, `to_dict`, `to_numpy`,
+    /// `to_numpy_object`, `index`); a plan raises what its export raises.
+    /// Exposed so the test suite can measure each plan against the real
+    /// export's peak.
+    #[pyo3(signature = (export, na_value = None))]
+    pub(crate) fn _export_plan(&self, py: Python<'_>, export: &str, na_value: Option<Bound<'_, PyAny>>) -> PyResult<u128> {
+        use crate::export_plan::{Catalog, SeriesExport};
+        let col = self.inner.data();
+        let plan = match SeriesExport::named(export, na_value.is_some())? {
+            SeriesExport::List => self.list_plan(py)?,
+            SeriesExport::Items => self.items_plan(py)?,
+            SeriesExport::Dict => self.dict_plan(py)?,
+            SeriesExport::Numpy => crate::numpy_export::default_plan(py, col, na_value.as_ref())?,
+            SeriesExport::NumpyObject => {
+                crate::numpy_export::object_export_plan(py, std::slice::from_ref(col), col.len(), false, na_value.is_some())?
+            }
+            SeriesExport::Index => crate::convert::index_plan(py, self.inner.index())?,
+        };
+        Ok(plan.peak())
+    }
+
+    /// The exports [`_export_plan`] names.
+    #[staticmethod]
+    pub(crate) fn _export_catalog() -> Vec<&'static str> {
+        use crate::export_plan::{Catalog, SeriesExport};
+        SeriesExport::names()
     }
 
     /// Same labels, dtype and values (NaN equals NaN); names and display zones
@@ -171,5 +216,47 @@ impl PySeries {
         Ok(indexes_equal(self.inner.index(), other.inner.index())?
             && self.inner.data().dtype() == other.inner.data().dtype()
             && self.inner.data().equals(other.inner.data()))
+    }
+}
+
+impl PySeries {
+    /// [`to_list`](Self::to_list)'s buffers: the list's pointer per cell, then
+    /// the cell objects.
+    fn list_plan(&self, py: Python<'_>) -> PyResult<ExportPlan> {
+        let n = self.inner.len();
+        let mut plan = ExportPlan::new(n);
+        plan.hold(Planned::Pointers(n));
+        plan.priced(Planned::Objects(n), crate::pyheap::cell_objects(py, self.inner.data(), false)?);
+        Ok(plan)
+    }
+
+    /// [`items`](Self::items)'s buffers: the list, the labels, the values and a
+    /// `(label, value)` tuple per row.
+    fn items_plan(&self, py: Python<'_>) -> PyResult<ExportPlan> {
+        let n = self.inner.len();
+        let mut plan = ExportPlan::new(n);
+        plan.hold(Planned::Pointers(n));
+        self.labelled_objects(py, &mut plan)?;
+        plan.priced(Planned::Pairs(n), crate::pyheap::tuple_pairs(py, n)?);
+        Ok(plan)
+    }
+
+    /// [`to_dict`](Self::to_dict)'s buffers: the labels, the values and the
+    /// dict's tables.
+    fn dict_plan(&self, py: Python<'_>) -> PyResult<ExportPlan> {
+        let n = self.inner.len();
+        let mut plan = ExportPlan::new(n);
+        self.labelled_objects(py, &mut plan)?;
+        let unicode = matches!(self.inner.index().kind(), volas_core::IndexKind::Str(_));
+        plan.priced(Planned::Tables(n), crate::pyheap::dict_peak(py, n, 0, unicode)?);
+        Ok(plan)
+    }
+
+    /// List every label's object, then every cell's.
+    fn labelled_objects(&self, py: Python<'_>, plan: &mut ExportPlan) -> PyResult<()> {
+        let n = self.inner.len();
+        plan.priced(Planned::Objects(n), crate::pyheap::label_objects(py, self.inner.index())?);
+        plan.priced(Planned::Objects(n), crate::pyheap::cell_objects(py, self.inner.data(), false)?);
+        Ok(())
     }
 }

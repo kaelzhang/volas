@@ -101,8 +101,8 @@ impl PySeries {
         Ok(moments::sorted_median(&v))
     }
     /// The values as `f64` for the float64 operation `op` (raises past 2^53).
-    pub(crate) fn f64_domain(&self, op: &str) -> PyResult<Vec<f64>> {
-        self.inner.data().to_f64_domain(op).map_err(pyerr)
+    pub(crate) fn f64_domain(&self, op: &str) -> PyResult<std::borrow::Cow<'_, [f64]>> {
+        self.inner.data().f64_domain(op).map_err(pyerr)
     }
     /// The `q`-quantile as a raw f64 (linear interpolation, NaN-skipping).
     pub(crate) fn quantile_f64(&self, q: f64) -> PyResult<f64> {

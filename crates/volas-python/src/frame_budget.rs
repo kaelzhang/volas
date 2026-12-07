@@ -4,9 +4,8 @@
 //! (`to_datetime`) rewrites the columns built ([`Rewrite`]).
 
 use pyo3::prelude::*;
-use volas_core::{Column, DType};
+use volas_core::{CastTarget, Column, DType};
 
-use crate::coerce::CastTarget;
 use crate::frame_input::{ColumnBudget, ColumnPlan, Inspected, PyColumnPlan};
 use crate::pyerr;
 
@@ -33,9 +32,10 @@ pub(crate) enum Rewrite {
     /// ([`volas_core::ColumnOpPlan::for_astype_unbuilt`]), the one a built frame's cast
     /// is admitted by; a column dtype the cast does not take is refused first
     /// ([`ColumnBudget::check_column`]).
-    Astype(CastTarget),
-    /// Converted to datetime values (`to_datetime`): each column not of datetime values
-    /// makes a datetime column of its rows.
+    Astype(CastTarget<'static>),
+    /// Converted to datetime values (`to_datetime`): what each column's conversion makes
+    /// is the core's one ingest plan's ([`volas_core::plan_ingest_datetime`]), and a
+    /// column dtype it does not read is refused first.
     ToDatetime,
 }
 
@@ -89,16 +89,15 @@ impl FrameBudget {
         let columns: Vec<_> = self.columns.iter().map(|b| (b.dtype(), b.rows)).collect();
         match rewrite {
             Rewrite::Astype(target) => {
-                volas_core::ColumnOpPlan::for_astype_unbuilt(&columns, target.target_dtype(), live, STORAGE)
+                volas_core::ColumnOpPlan::for_astype_unbuilt(&columns, target.dtype(), live, STORAGE)
                     .peak_bytes()
             }
-            Rewrite::ToDatetime => {
-                let converted = columns.iter().filter(|&&(dtype, _)| dtype != Some(DType::Datetime));
-                converted.fold(live, |peak, &(_, rows)| {
-                    let datetimes = volas_core::ColumnOpPlan::for_fixed_output(DType::Datetime, rows, false, STORAGE);
-                    peak.saturating_add(datetimes.peak_bytes())
-                })
-            }
+            // the core's one ingest plan prices each conversion; a dtype it refuses was
+            // refused before the frame was admitted ([`materialize_plans`])
+            Rewrite::ToDatetime => columns.iter().fold(live, |peak, &(dtype, rows)| {
+                let converted = volas_core::plan_ingest_datetime(dtype, rows).map_or(0, |action| action.persistent_bytes());
+                peak.saturating_add(converted)
+            }),
         }
     }
 
@@ -261,7 +260,7 @@ pub(crate) fn materialize_plans<P: ColumnPlan, E: ColumnPlan>(
 ) -> PyResult<(Vec<Column>, Option<Column>, u128)> {
     // Refusals the dtypes alone decide come before any admission or value: an input
     // with no volas dtype, an index dtype that labels no row, a column dtype the cast
-    // does not take.
+    // does not take or the conversion does not read.
     if let Some(index) = &index {
         index.budget().check_index()?;
     }
@@ -270,7 +269,11 @@ pub(crate) fn materialize_plans<P: ColumnPlan, E: ColumnPlan>(
         Some(Rewrite::ToDatetime) | None => None,
     };
     for plan in &plans {
-        plan.budget().check_column(cast)?;
+        let b = plan.budget();
+        b.check_column(cast)?;
+        if matches!(rewrite, Some(Rewrite::ToDatetime)) {
+            volas_core::plan_ingest_datetime(b.dtype(), b.rows).map_err(pyerr)?;
+        }
     }
     let mut build = FrameBudget::admit(&plans, index.as_ref(), rewrite)?;
     let mut cols = Vec::with_capacity(plans.len());

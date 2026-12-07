@@ -84,9 +84,13 @@ pub(crate) fn admit_shape(shape: &[usize], itemsize: usize) -> PyResult<usize> {
 /// Admit storage owned by an export before handing its shape to NumPy.
 pub(crate) fn admit_allocation(shape: &[usize], itemsize: usize) -> PyResult<usize> {
     let cells = admit_shape(shape, itemsize)?;
-    volas_core::admit_bytes(cells, cells as u128 * itemsize as u128, "NumPy array cells")
-        .map_err(crate::pyerr)?;
+    admit_copy(cells, itemsize, "NumPy array cells")?;
     Ok(cells)
+}
+
+/// Admit an export's copy of `cells` values of `itemsize` bytes against the host.
+pub(crate) fn admit_copy(cells: usize, itemsize: usize, role: &str) -> PyResult<()> {
+    volas_core::admit_bytes(cells, cells as u128 * itemsize as u128, role).map_err(crate::pyerr)
 }
 
 /// Allocate a C-contiguous, zero-initialized NumPy array of shape `shape`.
@@ -114,12 +118,13 @@ pub(crate) fn zeros<'py, T: Element>(
 /// Allocate a 1-D NumPy `object` array of length `len` and populate each slot
 /// from `next_cell`. On error mid-fill, remaining slots stay NULL (NumPy
 /// zero-initializes `NPY_OBJECT` buffers), so dropping the partial array is safe.
+/// The caller admits the export, the objects `next_cell` boxes included.
 pub(crate) fn object_1d<'py>(
     py: Python<'py>,
     len: usize,
     mut next_cell: impl FnMut(usize) -> PyResult<Py<PyAny>>,
 ) -> PyResult<Bound<'py, PyArray1<Py<PyAny>>>> {
-    admit_allocation(&[len], size_of::<Py<PyAny>>())?;
+    admit_shape(&[len], size_of::<Py<PyAny>>())?;
     let mut dims = [len as npy_intp];
     let ptr = raw_new_from_descr(
         py,

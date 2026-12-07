@@ -38,9 +38,8 @@ impl Route {
         // Native floats and datetimes already carry their default NA in-band.
         // Mask only when a fill or a different missing representation needs it.
         let separate = filled
-            || (target != ExportTarget::Object
-                && (matches!(col.view(), ColumnView::I64(..) | ColumnView::I32(..) | ColumnView::Bool(..) | ColumnView::Str(..))
-                    || (target == ExportTarget::Float && matches!(col.view(), ColumnView::Datetime(_)))));
+            || matches!(col.view(), ColumnView::I64(..) | ColumnView::I32(..) | ColumnView::Bool(..) | ColumnView::Str(..))
+            || (target == ExportTarget::Float && matches!(col.view(), ColumnView::Datetime(_)));
         let masked = separate && missing();
         let kept = if masked { col.len() - col.null_count() } else { col.len() };
         // The cells are read, not the missing fact: a conversion teaches the
@@ -56,12 +55,9 @@ impl Route {
 }
 
 /// The NumPy dtype of the cells a column converts from: its typed cells, or
-/// Python objects for text and for an object target. The export owner builds
-/// its source arrays in exactly this representation.
-pub(crate) fn source_dtype<'py>(py: Python<'py>, col: &Column, target: ExportTarget) -> Bound<'py, PyArrayDescr> {
-    if target == ExportTarget::Object {
-        return numpy::dtype::<Py<PyAny>>(py);
-    }
+/// Python objects for text. The export owner builds its source arrays in
+/// exactly this representation.
+pub(crate) fn source_dtype<'py>(py: Python<'py>, col: &Column) -> Bound<'py, PyArrayDescr> {
     match col.view() {
         ColumnView::F64(_) => numpy::dtype::<f64>(py),
         ColumnView::F32(_) => numpy::dtype::<f32>(py),
@@ -124,7 +120,7 @@ pub(crate) fn resolve<'py>(
     let mut descriptors = Descriptors(Vec::new());
     for (col, route) in cols.iter().zip(routes) {
         // An empty array of the source dtype carries NumPy's own minimum.
-        let empty = np.call_method1("empty", (0, source_dtype(py, col, target)))?;
+        let empty = np.call_method1("empty", (0, source_dtype(py, col)))?;
         descriptors.add(converted(&empty, requested)?);
         let ColumnView::Str(text, valid) = col.view() else { continue };
         // A masked column converts only its present cells; an unmasked one
@@ -184,14 +180,15 @@ fn sum(parts: &[Option<u128>]) -> Option<u128> {
 /// written. A column holds its missing mask throughout, its source cells and
 /// NumPy's infinity mask or converted cells while it converts, and the
 /// converted cells and the inverted mask while it writes. It releases them
-/// before the next column begins. A `direct` export returns the conversion of
-/// its only column, which then is the destination.
+/// before the next column begins. A text column's source cells are its kept
+/// cells boxed as str objects ([`crate::pyheap::text_objects`]) and the object
+/// array holding them. A `direct` export returns the conversion of its only
+/// column, which then is the destination.
 pub(crate) fn admit(
     shape: &[usize],
     resolved: &Bound<'_, PyArrayDescr>,
     cols: &[Column],
     routes: &[Route],
-    target: ExportTarget,
     direct: bool,
 ) -> PyResult<()> {
     let itemsize = resolved.itemsize();
@@ -205,16 +202,19 @@ pub(crate) fn admit(
     let mut workspace = Some(0u128);
     for (col, route) in cols.iter().zip(routes) {
         let mask = (if route.masked { col.len() } else { 0 }) as u128;
-        let source = bytes(route.kept, source_dtype(py, col, target).itemsize());
+        // A text column keeps only its present cells, so its boxes are theirs.
+        let boxes = match col.view() {
+            ColumnView::Str(text, valid) => crate::pyheap::text_objects(py, text, valid)?,
+            _ => 0,
+        };
+        let source = sum(&[bytes(route.kept, source_dtype(py, col).itemsize()), Some(boxes)]);
         let infinities = (if route.unbounded { route.kept } else { 0 }) as u128;
-        // An object target keeps the boxed source cells as its conversion.
-        let conversion = if target == ExportTarget::Object { Some(0) } else { bytes(route.kept, itemsize) };
-        let written = if target == ExportTarget::Object { source } else { conversion };
+        let conversion = bytes(route.kept, itemsize);
         let inverted = mask;
         let peak = [
             sum(&[source, Some(infinities)]),
             sum(&[source, conversion]),
-            sum(&[written, Some(inverted)]),
+            sum(&[conversion, Some(inverted)]),
         ]
         .into_iter()
         .try_fold(0u128, |peak, phase| Some(peak.max(phase?)));

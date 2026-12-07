@@ -174,6 +174,22 @@ Commit `df389c3` (`fix(python)!`).
   change a column's values while the frame is being built. See
   [How a frame admits its inputs](frame-input-admission.md).
 
+### Python-object exports refuse an allocator they cannot price
+
+- Before: `to_list()`, `items()`, `to_dict()`, `to_numpy(dtype='object')`, a text
+  column's or a mixed frame's default `to_numpy()` and a string `index` built their
+  Python objects without checking the memory they take, under any allocator.
+- Now: each checks the objects it creates against the host's physical memory
+  first, priced as the allocator the interpreter runs at that moment lays them
+  out: pymalloc or the system allocator, with or without the debug hooks
+  (`-X dev`, `PYTHONMALLOC=debug`, `PYTHONMALLOC=malloc_debug`). Under any other
+  allocator they raise `RuntimeError` ("cannot price Python objects from the
+  interpreter's custom allocator"): while `tracemalloc` traces (started by
+  `tracemalloc.start()`, `-X tracemalloc` or `PYTHONTRACEMALLOC`, at any point in
+  the process), or under `PYTHONMALLOC=mimalloc` (3.13 and later).
+- To do: stop `tracemalloc` (`tracemalloc.stop()`) around these exports, and run
+  them under the default allocator, the system one or the debug hooks.
+
 ### Bounded frames keep every computed column equal to the unbounded history
 
 Commits `d671412` and `7d944b3` (`fix(window)!`).
@@ -251,6 +267,63 @@ assert_eq!(std_ddof(values, 1), 2.0);
   match on `.view()` and its `ColumnView` variants to read the values. Build
   series with `Series::new` and propagate or handle the error. Replace field
   reads with `name()`, `data()` and `index()`.
+
+### Column operations are fallible and admitted
+
+- Before: several `volas-core` `Column` operations returned their result
+  directly: `not() -> Column`, `logical(..) -> Column`, `shift(n) -> Column`,
+  `fill_dir(forward) -> Column`, `to_f64_vec() -> Vec<f64>` and
+  `rank(method, ascending, pct) -> Vec<f64>`. `binary`, `div`, `floordiv`,
+  `compare` and `logical` took `&Column` as the right operand. `clip` took
+  `Option<f64>` bounds. Nothing checked an output's size against memory.
+- Now: every row-sized `Column` operation prices its output and scratch,
+  reserves them against the host's physical memory before allocating and returns
+  `Result`. These signatures changed:
+  - `not() -> Result<Column>`, `logical(..) -> Result<Column>`,
+    `shift(n) -> Result<Column>`, `fill_dir(forward) -> Result<Column>` and
+    `to_f64_vec() -> Result<Vec<f64>>`.
+  - `rank(method, ascending, pct)` and `rank_with_na(method, ascending, pct, na_top)`
+    return `Result<Column>`, a float64 column, instead of `Vec<f64>`.
+  - `binary`, `div`, `floordiv`, `compare` and `logical` take
+    `rhs: impl Into<Operand>`. `&Column` converts into `Operand::Column`, so
+    existing calls compile unchanged. `Operand::Cell { cell, reflected }` applies
+    a one-row column to every row without repeating it.
+  - `clip` takes `Option<ClipBound>` bounds (`ClipBound::Integer`, `Float` or
+    `WideInteger`).
+  - `astype(CastTarget)` is the one conversion entry, admitted before it
+    allocates. `cast`, `to_datetime`, `to_datetime_tz`, `epoch_to_datetime` and
+    `epoch_to_datetime_rounded` are no longer public. `CastTarget::DType(dtype)`
+    replaces `cast(dtype)`. `CastTarget::Datetime { unit }` replaces
+    `to_datetime()` on text and `epoch_to_datetime(unit)`: it parses text, or
+    truncates an int64 / float64 epoch counted in `unit`. `CastTarget::Ingest
+    { unit, format, tz }` replaces `to_datetime_tz(tz)`,
+    `epoch_to_datetime_rounded(unit)` and `pandas.to_datetime`-style parsing: it
+    parses text (by the strptime `format` when given), reading a wall clock
+    without an offset in `tz` (`&Tz::Utc` for UTC) and one with an offset as
+    that instant, and rounds an int32, int64, float32 or float64 epoch in `unit`
+    to the nearest nanosecond. `col.to_datetime_tz(tz)` becomes
+    `col.astype(CastTarget::Ingest { unit: "ns", format: None, tz: &tz })`.
+    It reads two inputs 3.0.4's `to_datetime_tz` refused: an int column, as
+    nanoseconds since the epoch, and the text `"NaT"`, as NaT.
+    `DataFrame::cast_columns` and `ColumnOpPlan::for_astype` take
+    `(position, CastTarget)` pairs and cast several columns under one admission.
+  - `plan_replace(hit, value)` counts the rows to replace, and its `run` admits
+    the rewritten column before writing it. `DataFrame::replace_cells` replaces
+    across a frame under one admission.
+  - `ColumnOp`, the operation a plan prices, has the variants `Unary(UnaryOp)`,
+    `Arith { op: ArithOp, rhs: OperandShape }`, `Compare`, `Logical`,
+    `Astype(DType)`, `IngestDatetime`, `Interpolate`, `IsIn`,
+    `WindowAgg(WindowOutputKind)` and `Replace { matched, payload, missing }`.
+    `Column::arith_op(rhs, op)` gives the planned arithmetic operation, and every
+    `*_in_budget` method takes an explicit `MemoryBudget`.
+  - `PyObjectFootprint` and `BufferKind::PyExport` are removed: the Python
+    bindings price their own object exports.
+- To do: propagate the error with `?`. An output past the host's physical memory
+  is `Err(VolasError::Memory(..))`, returned before anything is allocated. Read
+  ranks with `.as_f64()` on the returned column. Wrap float bounds as
+  `Some(ClipBound::Float(x))`. Replace `col.cast(dtype)` with
+  `col.astype(CastTarget::DType(dtype))` and the datetime conversions with the
+  matching `CastTarget`.
 
 ### Named time zones use loaded TZif rules
 

@@ -443,56 +443,14 @@ impl PyDataFrame {
                     "astype: conflicting keys {prev:?} and {name:?} both name column {actual:?}"
                 )));
             }
-            targets.push((pos, CastTarget::parse(&dt)?));
+            targets.push((pos, parse_cast_target(&dt)?));
         }
-        let inner = Self::cast_columns(&base, &targets)?;
+        let inner = base.cast_columns(&targets, 0).map_err(pyerr)?;
         self.derive_frame(inner, Derivation::NewSeries, TfDerivation::Relabel)
     }
 }
 
 impl PyDataFrame {
-    /// Admit cumulative materialized cast bytes across all targeted columns of `df`
-    /// and build a fresh new-series `DataFrame` holding the cast columns (shared by
-    /// `DataFrame.astype` and `DataFrame(..., dtype=...)`).
-    pub(crate) fn cast_columns(df: &DataFrame, targets: &[(usize, CastTarget)]) -> PyResult<DataFrame> {
-        Self::cast_columns_with_used(df, targets, 0)
-    }
-
-    pub(crate) fn cast_columns_with_used(
-        df: &DataFrame,
-        targets: &[(usize, CastTarget)],
-        base_used: u128,
-    ) -> PyResult<DataFrame> {
-        // every column's dtype is checked before any column is cast
-        for &(pos, target) in targets {
-            target.check(df.columns()[pos].dtype())?;
-        }
-        let dtype_targets: Vec<(usize, volas_core::DType)> = targets
-            .iter()
-            .map(|&(pos, target)| (pos, target.target_dtype()))
-            .collect();
-        let plan = volas_core::ColumnOpPlan::for_astype(
-            df.columns(),
-            &dtype_targets,
-            base_used,
-            "cast frame bytes",
-        );
-        let mut budget = volas_core::MemoryBudget::host_default();
-        let mut admitted = plan.admit(&mut budget).map_err(pyerr)?;
-        if targets.is_empty() {
-            admitted.finish();
-            return df.derive_data(0, df.height(), Derivation::NewSeries).map_err(pyerr);
-        }
-        let mut columns = df.columns().to_vec();
-        for (idx, &(pos, target)) in targets.iter().enumerate() {
-            let converted = target.cast(&columns[pos])?;
-            admitted.record_output(idx, &columns[pos], &converted);
-            columns[pos] = converted;
-        }
-        admitted.finish();
-        df.derive_new_series_columns(columns).map_err(pyerr)
-    }
-
     /// The `n` extreme rows by `column` (ascending for nsmallest).
     fn extreme_rows(&self, df: &Fresh<'_>, n: usize, column: &str, ascending: bool) -> PyResult<PyDataFrame> {
         let pos = Self::column_position(df, column)?;

@@ -106,7 +106,7 @@ impl PySeries {
         series_logical(&self.inner, other, BoolOp::Xor)
     }
     pub(crate) fn __invert__(&self) -> PyResult<PySeries> {
-        col_to_series(&self.inner, self.inner.data().not())
+        col_to_series(&self.inner, self.inner.data().not().map_err(pyerr)?)
     }
 
     /// `-s`: element-wise negation, dtype-preserving ([`Column::neg`]).

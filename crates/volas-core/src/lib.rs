@@ -10,7 +10,7 @@ pub use materialization::{
     grow_hashmap_in_budget, grow_hashmap_with_base, grow_hashset, grow_hashset_in_budget,
     grow_hashset_with_base, grow_vec_with_base, hashmap_table_bytes, hashset_table_bytes,
     repeat_rows, reserve_row_storage, reserve_rows, AdmittedPlan, BudgetScope, BufferKind,
-    Lifetime, MaterializationPlan, MemoryBudget, PlanSlot, PyObjectFootprint, ShareKey,
+    Lifetime, MaterializationPlan, MemoryBudget, PlanSlot, ShareKey,
     SharingMode, ValiditySpec,
 };
 pub mod column;
@@ -35,10 +35,12 @@ pub mod validity;
 pub use buffer::{Buffer, Element, Float, NanFact};
 pub use strbuf::{StrBuffer, StrBufferBuilder};
 pub use column::{
-    admit_column_bytes, astype_str_cell_max, astype_str_payload_bytes, plan_astype_unbuilt, ClipBound,
-    na_storage_bytes, plan_column_op, sum_column_bytes, AdmittedColumnOps, BinOp, BoolOp, CmpOp, Column,
+    admit_column_bytes, astype_str_cell_max, astype_str_payload_bytes, plan_astype_unbuilt, CastTarget,
+    CellReplacement, ClipBound, na_storage_bytes, plan_column_op, plan_ingest_datetime, sum_column_bytes,
+    AdmittedColumnOps, ArithOp, BinOp, BoolOp, CmpOp, Column,
     ColumnBorrowExport, ColumnExport, ColumnIdentity, ColumnOp, ColumnOpAction, ColumnOpPlan,
-    ColumnView, CombineOp, FoldPlan, LosslessCast, RowGroups, Scalar, WindowOutputKind,
+    ColumnView, CombineOp, FoldPlan, LosslessCast, Operand, OperandShape, RowGroups, Scalar,
+    UnaryOp, WindowOutputKind,
 };
 pub use numeric::{binary_supertype, fits, Numeric};
 pub use validity::{Bitmap, Validity, ValidityBuilder};

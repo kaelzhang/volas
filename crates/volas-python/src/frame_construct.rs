@@ -79,7 +79,7 @@ impl PyDataFrame {
                     (cols.clone(), values)
                 }
             };
-            let cast_target = dtype.map(CastTarget::parse).transpose()?;
+            let cast_target = dtype.map(parse_cast_target).transpose()?;
             // every input is planned within the frame's budget: what a plan holds until its
             // column is built counts while every input before it is built
             let (col_plans, index_plan) = crate::frame_budget::FrameBudget::plan(&raw_values, index)?;
@@ -390,7 +390,7 @@ impl PyDataFrame {
         bounds: Option<crate::frame_bounded::Bounds>,
     ) -> PyResult<Self> {
         let (_, index_plan) = crate::frame_budget::FrameBudget::plan(&[], index)?;
-        let cast_target = dtype.map(CastTarget::parse).transpose()?;
+        let cast_target = dtype.map(parse_cast_target).transpose()?;
         let (_, labels, used) = crate::frame_budget::materialize_plans(
             Vec::<crate::frame_input::PyColumnPlan<'_>>::new(),
             index_plan,
@@ -419,7 +419,7 @@ impl PyDataFrame {
         df: DataFrame,
         tf: Option<Box<TfState>>,
         index: Option<(&Bound<'_, PyAny>, Column)>,
-        cast_target: Option<CastTarget>,
+        cast_target: Option<volas_core::CastTarget<'static>>,
         used_bytes: u128,
         time_frame: Option<&Bound<'_, PyAny>>,
         cumulators: Option<&Bound<'_, PyDict>>,
@@ -451,8 +451,8 @@ impl PyDataFrame {
             Some(target) => {
                 // a new series: its data columns cast (a cached one is not carried)
                 let base = df.derive_data(0, df.height(), Derivation::NewSeries).map_err(pyerr)?;
-                let targets: Vec<(usize, CastTarget)> = (0..base.width()).map(|pos| (pos, target)).collect();
-                Self::cast_columns_with_used(&base, &targets, used_bytes)?
+                let targets: Vec<(usize, volas_core::CastTarget)> = (0..base.width()).map(|pos| (pos, target)).collect();
+                base.cast_columns(&targets, used_bytes).map_err(pyerr)?
             }
         };
         // A `time_frame` makes this a cumulating frame: the given rows are bars at that

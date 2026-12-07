@@ -27,16 +27,24 @@ fn running<T: Numeric>(
     name: &str,
 ) -> Result<Vec<T>> {
     let mut acc = seed;
-    v.iter()
-        .map(|&x| {
-            if x.is_missing() {
-                Ok(x)
-            } else {
-                acc = op(acc, x).ok_or_else(|| overflow(T::DTYPE, name))?;
-                Ok(acc)
-            }
-        })
-        .collect()
+    try_collect(v.len(), v.iter().map(|&x| {
+        if x.is_missing() {
+            Ok(x)
+        } else {
+            acc = op(acc, x).ok_or_else(|| overflow(T::DTYPE, name))?;
+            Ok(acc)
+        }
+    }))
+}
+
+/// Collect `n` fallible values into an exactly sized buffer (a `Result` collect
+/// cannot see the length, so it would grow its buffer by doubling).
+pub(crate) fn try_collect<T>(n: usize, items: impl Iterator<Item = Result<T>>) -> Result<Vec<T>> {
+    let mut out = Vec::with_capacity(n);
+    for item in items {
+        out.push(item?);
+    }
+    Ok(out)
 }
 
 /// Cumulative maximum (pandas `cummax`, skipna=True), dtype-preserving.
@@ -72,15 +80,13 @@ fn cum_extreme<T: Numeric>(v: &[T], want_max: bool) -> Vec<T> {
 /// passes through. `abs(i64::MIN)` has no `i64` result, so it is an overflow error
 /// (pandas / NumPy return `i64::MIN` itself).
 pub fn abs<T: Numeric>(v: &[T]) -> Result<Vec<T>> {
-    v.iter()
-        .map(|&x| {
-            if x.is_missing() {
-                Ok(x)
-            } else {
-                x.checked_abs().ok_or_else(|| overflow(T::DTYPE, "abs"))
-            }
-        })
-        .collect()
+    try_collect(v.len(), v.iter().map(|&x| {
+        if x.is_missing() {
+            Ok(x)
+        } else {
+            x.checked_abs().ok_or_else(|| overflow(T::DTYPE, "abs"))
+        }
+    }))
 }
 
 /// Cumulative product (pandas `cumprod`, skipna=True), dtype-preserving; an
@@ -211,7 +217,7 @@ pub fn select<T: Numeric>(cond: &[bool], a: &[T], b: &[T]) -> Vec<T> {
 }
 
 /// How tied values share ranks (pandas `rank(method=)`).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RankMethod {
     /// Mean of the tied positions (pandas default).
     Average,
@@ -252,7 +258,8 @@ pub fn rank_by(
     ascending: bool,
     pct: bool,
 ) -> Vec<f64> {
-    let mut idx: Vec<usize> = (0..n).filter(|&i| is_valid(i)).collect();
+    let mut idx: Vec<usize> = Vec::with_capacity(n);
+    idx.extend((0..n).filter(|&i| is_valid(i)));
     let cnt = idx.len();
     // Sort surviving positions by value (stable, so `First` keeps input order).
     idx.sort_by(|&a, &b| {
@@ -335,7 +342,7 @@ mod tests {
 
     #[test]
     fn floating_sum_and_cumsum_admit_the_co_resident_peak() {
-        use crate::{Column, ColumnOp, ColumnOpPlan, VolasError};
+        use crate::{Column, ColumnOp, ColumnOpPlan, UnaryOp, VolasError};
 
         let separated: Vec<_> = (0..17).map(|i| 2f64.powi(60 * i)).collect();
         let huge = 2f64.powi(1023);
@@ -345,7 +352,7 @@ mod tests {
             let scratch = size_of::<SliceSum>() as u64;
             let output = (values.len() * size_of::<f64>()) as u64;
             let cap = |bytes| MemoryBudget::with_cap(Some(bytes));
-            let plan = || ColumnOpPlan::for_columns(std::slice::from_ref(&input), ColumnOp::CumSum, "cumsum");
+            let plan = || ColumnOpPlan::for_columns(std::slice::from_ref(&input), ColumnOp::Unary(UnaryOp::CumSum), "cumsum");
 
             assert_eq!(float_sum(&values, &cap(scratch)), Ok(expected));
             assert!(matches!(float_sum(&values, &cap(scratch - 1)), Err(VolasError::Memory(_))));

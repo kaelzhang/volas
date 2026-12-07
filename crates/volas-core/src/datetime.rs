@@ -547,7 +547,19 @@ impl FractionalSeconds {
 /// Format epoch nanoseconds as `YYYY-MM-DD HH:MM:SS[.fff[fff[fff]]]` (UTC,
 /// naive). Sub-second precision is preserved.
 pub fn format_ns(ns: i64) -> String {
-    format_wall(ns, 0, FractionalSeconds::for_instant(ns))
+    let mut text = String::with_capacity(35);
+    write_ns(&mut text, ns).expect("writing to a String");
+    text
+}
+
+/// Write [`format_ns`]'s text for `ns` into `f`, allocating nothing of its own
+/// (a payload count or a reused buffer).
+pub fn write_ns(f: &mut impl std::fmt::Write, ns: i64) -> std::fmt::Result {
+    if ns == NAT {
+        return f.write_str("NaT");
+    }
+    let civil = Civil::from_epoch_seconds(ns.div_euclid(NS_PER_SEC), ns.rem_euclid(NS_PER_SEC) as u32);
+    civil.write_wall(f, FractionalSeconds::for_instant(ns))
 }
 
 /// Format UTC wall time using at least the requested column precision.
@@ -627,7 +639,7 @@ pub fn strftime(ns: i64, tz: &Tz, fmt: &str) -> Result<String> {
 /// silently skipped — an abbreviation does not identify a zone. A `Value` error when `s` does not
 /// match `fmt`.
 pub fn parse_ns_format(s: &str, fmt: &str) -> Result<i64> {
-    Strptime::new(fmt).parse(s)
+    Strptime::new(fmt).parse(s, &Tz::Utc)
 }
 
 #[cfg(test)]

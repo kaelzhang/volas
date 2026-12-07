@@ -327,21 +327,21 @@ fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
     );
 
     // Streaming Column::cast(DType::Utf8) across every dtype + missing cells.
-    let f_cast = Column::f64(vec![1.5, f64::NAN]).cast(DType::Utf8).unwrap();
+    let f_cast = Column::f64(vec![1.5, f64::NAN]).astype(volas_core::CastTarget::DType(DType::Utf8)).unwrap();
     assert!(f_cast.is_valid(0) && !f_cast.is_valid(1));
     assert_eq!(f_cast.str_at(0).unwrap(), "1.5");
-    let i_cast = m1.cast(DType::Utf8).unwrap();
+    let i_cast = m1.astype(volas_core::CastTarget::DType(DType::Utf8)).unwrap();
     assert!(i_cast.is_valid(0) && !i_cast.is_valid(1));
     assert_eq!(i_cast.str_at(0).unwrap(), "1");
     let b_cast = Column::bool_with(vec![true, false], Validity::from_valid_iter(2, [true, false]).unwrap())
         .unwrap()
-        .cast(DType::Utf8)
+        .astype(volas_core::CastTarget::DType(DType::Utf8))
         .unwrap();
     assert_eq!(b_cast.str_at(0).unwrap(), "True");
     assert!(!b_cast.is_valid(1));
-    let dt_cast = Column::datetime(vec![0, NAT]).cast(DType::Utf8).unwrap();
+    let dt_cast = Column::datetime(vec![0, NAT]).astype(volas_core::CastTarget::DType(DType::Utf8)).unwrap();
     assert!(dt_cast.is_valid(0) && !dt_cast.is_valid(1));
-    assert_eq!(s.cast(DType::Utf8).unwrap(), s);
+    assert_eq!(s.astype(volas_core::CastTarget::DType(DType::Utf8)).unwrap(), s);
 
     // Oversized shared-column DataFrame operations refuse before allocating.
     let big = "x".repeat(4_000_000);
