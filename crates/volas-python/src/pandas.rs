@@ -2,7 +2,7 @@
 //! (`to_pandas`), and a `pandas.DataFrame` as a volas frame (`from_pandas`). pandas is
 //! imported lazily by the callers, so volas stays pandas-free at import.
 
-use numpy::{PyArrayDescr, PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
+use numpy::{PyArrayDescr, PyArrayDescrMethods, PyUntypedArray};
 use pyo3::conversion::FromPyObjectOwned;
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -14,7 +14,7 @@ use crate::frame_input::{
     materialize_plans, numpy_kind_bytes, numpy_kind_dtype, object_array_min_bytes, ColumnBudget,
     ColumnPlan,
 };
-use crate::masked_array::{read_masked_arrays, MaskedLayout};
+use crate::masked_array::MaskedPair;
 use crate::sequence::{admit_cells, declared_cells, masked_str_column_from_list, LIST_SLOT};
 #[allow(unused_imports)]
 use crate::*;
@@ -333,9 +333,7 @@ pub(crate) enum PandasColumnPlan<'py> {
         budget: ColumnBudget,
     },
     BaseMasked {
-        data: Bound<'py, PyUntypedArray>,
-        mask: Bound<'py, PyUntypedArray>,
-        layout: MaskedLayout,
+        pair: MaskedPair<'py>,
         budget: ColumnBudget,
     },
     MaskedList {
@@ -400,12 +398,10 @@ impl<'py> PandasColumnPlan<'py> {
             if arr.is_instance(&ctx.base_masked_cls)? {
                 let data = arr.getattr("_data")?.cast_into::<PyUntypedArray>()?;
                 let mask = arr.getattr("_mask")?.cast_into::<PyUntypedArray>()?;
-                let d = data.dtype();
-                let layout = MaskedLayout::from_dtype(d.kind(), d.itemsize());
-                let dlen = data.len();
-                let retained = layout.retained_bytes(dlen);
-                let budget = ColumnBudget::owned(dlen, retained, retained, layout.output_dtype());
-                return Ok(Self::BaseMasked { data, mask, layout, budget });
+                let pair = MaskedPair::admit(data, mask, declared)?;
+                let retained = pair.retained_bytes();
+                let budget = ColumnBudget::owned(pair.len(), retained, retained, Some(pair.output_dtype()));
+                return Ok(Self::BaseMasked { pair, budget });
             }
 
             let is_sparse = dtype.is_instance(&ctx.sparse_dtype_cls)?;
@@ -531,7 +527,7 @@ impl ColumnPlan for PandasColumnPlan<'_> {
             }
             Self::Datetime { obj, .. } => crate::coerce::datetime_array_like_column(&obj)?
                 .ok_or_else(crate::coerce::column_value_error),
-            Self::BaseMasked { data, mask, layout, .. } => read_masked_arrays(&data, &mask, layout),
+            Self::BaseMasked { pair, .. } => pair.read(),
             Self::MaskedList { obj, kind, .. } => masked_pandas_column(&obj, kind),
             Self::ObjectList { obj, empty_index, .. } => {
                 if empty_index {

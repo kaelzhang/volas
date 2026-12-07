@@ -884,7 +884,7 @@ pub(crate) fn int64_overflow() -> PyErr {
     )
 }
 
-fn column_rank_error() -> PyErr {
+pub(crate) fn column_rank_error() -> PyErr {
     PyTypeError::new_err("column values must be a 1-D array")
 }
 
