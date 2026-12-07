@@ -948,9 +948,12 @@ impl PyTimestamp {
                 let counts = crate::coerce::numpy_time_counts(array)?;
                 crate::sequence::admit_cells(cells, 8, "NumPy values")?;
                 let flat = crate::coerce::ndarray_method(&counts, "ravel", &[], None)?;
-                let raw = crate::coerce::numpy_input::<i64>(&flat)?
+                let raw = crate::numpy_input::numpy_input::<i64>(&flat)?
                     .ok_or_else(|| PyTypeError::new_err("datetime64 counts must read as a flat int64 array"))?;
-                let cells = grid.compare_values(raw.values(), cmp);
+                let cells = match raw.values() {
+                    crate::numpy_input::NumpyValues::Regular(values) => grid.compare_values(values.iter().copied(), cmp),
+                    crate::numpy_input::NumpyValues::Strided(values) => grid.compare_values(values, cmp),
+                };
                 Ok(crate::numpy_array::from_vec(py, cells)?.call_method1("reshape", (&shape,))?.unbind())
             }
             b'O' => {

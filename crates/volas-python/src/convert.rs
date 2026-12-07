@@ -270,12 +270,10 @@ fn masked_position() -> PyErr {
 /// layout, without a Python object per element.
 pub(crate) fn position_list(key: &Bound<'_, PyAny>) -> PyResult<Option<Vec<isize>>> {
     if key.is_exact_instance_of::<numpy::PyUntypedArray>() {
-        if let Some(a) = crate::coerce::numpy_input::<i64>(key)? {
+        if let Some(a) = crate::numpy_input::numpy_input::<i64>(key)? {
             // a position past `isize` saturates: it is out of range, as `norm_idx` says
             let saturate = |i: i64| isize::try_from(i).unwrap_or(if i < 0 { isize::MIN } else { isize::MAX });
-            let mut positions = volas_core::reserve_rows(a.values().len(), "row positions").map_err(crate::pyerr)?;
-            positions.extend(a.values().iter().map(|&i| saturate(i)));
-            return Ok(Some(positions));
+            return a.map("row positions", saturate).map(Some);
         }
     }
     // Each item is converted as it is read: no Python object is kept per position. An

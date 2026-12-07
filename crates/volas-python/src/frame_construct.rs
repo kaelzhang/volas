@@ -88,7 +88,7 @@ impl PyDataFrame {
             let (vcols, used) = crate::frame_input::materialize_plans(
                 col_plans,
                 index_plan.as_ref(),
-                cast_target.map(CastTarget::target_dtype),
+                cast_target,
             )?;
             // Fresh columns have no source to stage: the frame is built once, in
             // the place it is returned in.
@@ -430,6 +430,7 @@ impl PyDataFrame {
             None => df,
             Some((ix, plan)) => {
                 let eb = plan.budget();
+                eb.check_label()?;
                 volas_core::admit_bytes(eb.rows, used_bytes.saturating_add(eb.index_peak()), "frame input bytes")
                     .map_err(pyerr)?;
                 let available = u128::from(volas_core::host_memory()).saturating_sub(used_bytes);

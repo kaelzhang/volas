@@ -155,7 +155,10 @@ def test_from_pandas_extension_and_index_over_host_refused_before_allocating(cas
         setup_code + "run(lambda: volas.DataFrame.from_pandas(pdf))\n",
         rss_limit_mib=512,
     )
-    assert out.startswith("RAISED MemoryError:"), f"{case_name}: {out}"
+    # a float64 index is refused by its dtype before any admission or value
+    float_index = case_name in ("sparse_float64_index_only", "floating_array_index_only")
+    refusal = "RAISED TypeError: cannot use a float64 column as an index" if float_index else "RAISED MemoryError:"
+    assert out.startswith(refusal), f"{case_name}: {out}"
 
 
 def test_from_pandas_sparse_integer_and_other_extension_columns_roundtrip():

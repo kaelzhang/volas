@@ -203,9 +203,7 @@ def test_a_count_past_the_address_space_is_refused_like_any_other():
     ("outcome(lambda: DataFrame({'a': zero_stride('bool')}))", 1),
     ("outcome(lambda: DataFrame({'a': [1.]}, index=B))", 8),
     ("outcome(lambda: DataFrame({'a': [1.]}, index=zero_stride('M8[ns]')))", 8),
-    ("outcome(lambda: df.iloc[B])", 8),
     ("outcome(lambda: df[M])", 1),
-    ("outcome(lambda: df.iloc.__setitem__((B, 0), 1.0))", 8),
     ("outcome(lambda: df.iloc.__setitem__((M, 0), 1.0))", 1),
     ("outcome(lambda: df.__setitem__('c', F))", 8),
     ("outcome(lambda: s.isin(F))", 8),
@@ -213,6 +211,16 @@ def test_a_count_past_the_address_space_is_refused_like_any_other():
 ])
 def test_a_zero_stride_array_past_the_host_is_refused_before_it_is_read(code, size):
     _refused(code, 2**45, size, "NumPy values")
+
+
+# Int64 positions are read where the array holds them, straight into the positions they
+# name: the one buffer admitted (and refused) is the positions' own.
+@pytest.mark.parametrize("code", [
+    "outcome(lambda: df.iloc[B])",
+    "outcome(lambda: df.iloc.__setitem__((B, 0), 1.0))",
+])
+def test_zero_stride_positions_past_the_host_are_refused_before_they_are_read(code):
+    _refused(code, 2**45, 8, "row positions")
 
 
 # A non-integral float64 array holds no integer labels of `loc`, and an int64 array is no

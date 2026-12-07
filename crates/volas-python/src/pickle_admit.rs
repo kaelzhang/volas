@@ -18,7 +18,8 @@ use volas_core::{
     Validity, VolasError,
 };
 
-use crate::coerce::{numpy_bools, numpy_input, parse_dtype, Plain};
+use crate::coerce::parse_dtype;
+use crate::numpy_input::{numpy_bools, numpy_input, Plain};
 use crate::pickle::{entry, malformed, tz_from_state};
 use crate::sequence::{declared_len, sequence_iter};
 use crate::{pyerr, TfState};

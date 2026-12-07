@@ -3,6 +3,8 @@
 mod allocation;
 pub(crate) use allocation::refuse_next_layout;
 
+mod numpy_import;
+
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyModule};
 use volas_core::{Column, ColumnView};

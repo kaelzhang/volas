@@ -463,6 +463,10 @@ impl PyDataFrame {
         targets: &[(usize, CastTarget)],
         base_used: u128,
     ) -> PyResult<DataFrame> {
+        // every column's dtype is checked before any column is cast
+        for &(pos, target) in targets {
+            target.check(df.columns()[pos].dtype())?;
+        }
         let dtype_targets: Vec<(usize, volas_core::DType)> = targets
             .iter()
             .map(|&(pos, target)| (pos, target.target_dtype()))

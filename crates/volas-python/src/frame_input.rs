@@ -11,7 +11,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyFloat, PyInt, PyList, PyRange, PyString, PyTuple};
 use volas_core::{Column, DType};
 
-use crate::coerce::{ndarray_method, normalize_list_cell, pyany_to_column, CoerceDepth};
+use crate::coerce::{ndarray_method, normalize_list_cell, pyany_to_column, CastTarget, CoerceDepth};
 use crate::masked_array::MaskedArrayPlan;
 use crate::sequence::{
     admit_cells, declared_cells, declared_len, inspect_str_iter_bytes, is_sequence,
@@ -45,6 +45,12 @@ impl ColumnBudget {
     pub(crate) fn index_peak(self) -> u128 {
         let widening = self.index_widening_bytes();
         self.peak.max(self.retained.saturating_add(widening))
+    }
+
+    /// Refuse an index input whose known dtype can label no row ([`DType::check_label`]),
+    /// before a value of it is read.
+    pub(crate) fn check_label(self) -> PyResult<()> {
+        self.dtype.map_or(Ok(()), |dtype| dtype.check_label().map_err(pyerr))
     }
 
     pub(crate) fn index_widening_bytes(self) -> u128 {
@@ -311,7 +317,8 @@ impl ColumnPlan for PyColumnPlan<'_> {
 }
 
 /// Two-phase cumulative admission and materialization across all planned columns, an
-/// optional planned index (`extra`), and an optional target `dtype=` cast:
+/// optional planned index (`extra`), and an optional target `dtype=` cast — after the
+/// refusals the known dtypes decide ([`ColumnBudget::check_label`], [`CastTarget::check`]):
 /// - Phase 1 admits any single over-host input via its own zero-allocation `admit_single`,
 ///   then computes and admits the exact sequential peak across building each column,
 ///   building `extra`, and casting to `cast_target` before column 0 allocates.
@@ -320,8 +327,19 @@ impl ColumnPlan for PyColumnPlan<'_> {
 pub(crate) fn materialize_plans<P: ColumnPlan, E: ColumnPlan>(
     plans: Vec<P>,
     extra: Option<&E>,
-    cast_target: Option<DType>,
+    cast_target: Option<CastTarget>,
 ) -> PyResult<(Vec<Column>, u128)> {
+    // Refusals the dtypes alone decide come before any admission or value: an index
+    // dtype that labels no row, a column dtype the cast does not take.
+    if let Some(item) = extra {
+        item.budget().check_label()?;
+    }
+    if let Some(target) = cast_target {
+        for plan in &plans {
+            plan.budget().dtype.map_or(Ok(()), |dtype| target.check(dtype))?;
+        }
+    }
+    let cast_target = cast_target.map(CastTarget::target_dtype);
     let host = u128::from(volas_core::host_memory());
     let mut budgets = Vec::with_capacity(plans.len());
     let mut max_rows = 0usize;

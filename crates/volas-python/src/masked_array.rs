@@ -13,9 +13,10 @@ use volas_core::{datetime, Buffer, Column, DType, Validity};
 
 use crate::coerce::{
     base_ndarray, binary_numpy_dtype_error, int64_overflow, ndarray_method, no_complex_dtype, no_timedelta_dtype,
-    numpy_bools, numpy_ma, numpy_time_dtype, plain_ndarray_to_column, CoerceDepth,
+    numpy_ma, numpy_time_dtype, plain_ndarray_to_column, CoerceDepth,
 };
 use crate::frame_input::ColumnBudget;
+use crate::numpy_input::numpy_bools;
 use crate::pyerr;
 use crate::sequence::LIST_SLOT;
 
