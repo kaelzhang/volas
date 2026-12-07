@@ -470,7 +470,7 @@ fn stochrsi(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> volas_core::
     // the RSI ring, where each saved state may be almost as wide as the input.
     let live = rsi.allocated_bytes() + size_of_val(marks) as u128;
     let raw = match ops.frame().storage() {
-        Some(workspace) => ind::try_stochrsi_from_rsi(&rsi.values, p(1), workspace, live)?,
+        Some(workspace) => ind::try_stochrsi_cache_values(&rsi.values, p(1), workspace, live)?,
         None => ind::stochrsi_from_rsi(&rsi.values, p(1)),
     };
     let df = ops.frame().with_resident(size_of_val(marks) as u128);

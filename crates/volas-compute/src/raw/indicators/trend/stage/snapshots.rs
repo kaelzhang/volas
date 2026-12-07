@@ -25,6 +25,15 @@ pub struct MaSnapshots<'a> {
 }
 
 impl MaStage {
+    /// Checkpoint width before a recursive stage writes its input tail.
+    #[doc(hidden)]
+    pub fn capture_kernel_words(self) -> usize {
+        match self.kind {
+            MaKind::Recursive(kind) => kind.kernel_len(),
+            MaKind::Finite(_) => self.state_len(),
+        }
+    }
+
     /// Compute values and keep the snapshots unexpanded for a composite writer.
     #[doc(hidden)]
     pub fn capture_pass<'a>(
@@ -35,7 +44,7 @@ impl MaStage {
             if !kind.can_capture(self.period, data.len()) { return Ok(None); }
             return kind.capture_pass(data, self.period, marks, workspace).map(Some);
         }
-        let mut raw = sink(marks.iter().copied(), self.state_len(), workspace)?;
+        let mut raw = sink(marks.iter().copied(), self.capture_kernel_words(), workspace)?;
         let values = self.pass(data, origin, &mut raw);
         raw.take_error()?;
         Ok(values.map(|values| (values, MaSnapshots {

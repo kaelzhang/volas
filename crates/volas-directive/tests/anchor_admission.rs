@@ -378,16 +378,8 @@ fn raw_warmup_and_lazy_checkpoint_anchor_replay_refuse_over_memory_anchors() {
 
 #[test]
 fn small_recursive_anchors_and_non_anchored_exec_stay_exact() {
-    let n = 6000;
-    let close: Vec<f64> = (0..n).map(|i| 100.0 + (i as f64 * 0.13).sin() * 5.0).collect();
-    let high: Vec<f64> = close.iter().map(|&c| c + 1.5).collect();
-    let low: Vec<f64> = close.iter().map(|&c| c - 1.5).collect();
-    let df = DataFrame::new(
-        vec!["high".into(), "low".into(), "close".into()],
-        vec![Column::f64(high), Column::f64(low), Column::f64(close)],
-        None,
-    )
-    .unwrap();
+    let df = finite_anchor_frame(6000);
+    let n = df.height();
     for (expr, spacing, first) in [
         ("ema:600", 512, 1024),
         ("adx:300", 512, 1024),
@@ -423,6 +415,43 @@ fn small_recursive_anchors_and_non_anchored_exec_stay_exact() {
         assert_eq!(before.as_deref().map(bits), initial_state(&df, &node, n - 1).unwrap().as_deref().map(bits), "{expr}: before state");
     }
 }
+
+fn finite_anchor_frame(rows: usize) -> DataFrame {
+    let close: Vec<f64> = (0..rows).map(|i| 100.0 + (i as f64 * 0.13).sin() * 5.0).collect();
+    let high: Vec<f64> = close.iter().map(|&c| c + 1.5).collect();
+    let low: Vec<f64> = close.iter().map(|&c| c - 1.5).collect();
+    DataFrame::new(
+        vec!["high".into(), "low".into(), "close".into()],
+        vec![Column::f64(high), Column::f64(low), Column::f64(close)],
+        None,
+    ).unwrap()
+}
+
+fn assert_capture_precision(expr: &str) {
+    for rows in [6000, 400_000] {
+        let df = finite_anchor_frame(rows);
+        let node = parse(expr).unwrap();
+        let ((_, after, before, points), plan, measured) = measure_anchor_capture(&df, &node, expr);
+        assert!(after.is_some() && before.is_some() && !points.is_empty(), "{expr}");
+        assert!(plan * 10 <= measured.peak as u128 * 11,
+            "{expr}: plan {plan} exceeds 110% of measured peak {}", measured.peak);
+    }
+}
+
+#[test]
+fn checkpoint_plan_tracks_adx_fallback_peak() { assert_capture_precision("adx:300"); }
+
+#[test]
+fn checkpoint_plan_tracks_apo_pair_peak() { assert_capture_precision("apo:2,100,8"); }
+
+#[test]
+fn checkpoint_plan_tracks_stochrsi_k_peak() { assert_capture_precision("stochrsi.k:2,600"); }
+
+#[test]
+fn checkpoint_plan_tracks_stochastic_momentum_peak() { assert_capture_precision("stoch_momentum:2,100"); }
+
+#[test]
+fn checkpoint_plan_tracks_ema_chain_peak() { assert_capture_precision("ema:600 + 1"); }
 
 
 #[derive(Clone, Copy, Default)]

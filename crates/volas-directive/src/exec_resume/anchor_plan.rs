@@ -96,7 +96,7 @@ fn is_composed_batch(cmd: &BoundCommand) -> bool {
     )
 }
 
-fn framed_seeded_words(cmd: &BoundCommand, recursive: bool, kernel_words: u128) -> u128 {
+pub(super) fn framed_seeded_words(cmd: &BoundCommand, recursive: bool, kernel_words: u128) -> u128 {
     let slots = cmd.spec.series.len() as u128;
     let reach = super::state::kept_from(cmd, recursive) as u128;
     6u128

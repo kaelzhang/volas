@@ -455,17 +455,28 @@ pub(super) fn rolling_max_min_into(
     high: &[f64], low: &[f64], period: usize, hh: &mut [f64], ll: &mut [f64],
     suffix: &mut [(f64, f64)],
 ) {
+    rolling_extrema(high, low, period, suffix, |row, max, min| {
+        hh[row] = max;
+        ll[row] = min;
+    });
+    missing::blank_windows(hh, high, period);
+    missing::blank_windows(ll, low, period);
+}
+
+/// Visit each full window's extrema before the caller applies its missing-value rule.
+pub(super) fn rolling_extrema(
+    high: &[f64], low: &[f64], period: usize, suffix: &mut [(f64, f64)],
+    mut emit: impl FnMut(usize, f64, f64),
+) {
     let identity = (f64::NEG_INFINITY, f64::INFINITY);
     let merge = |(max, min): (f64, f64), (h, l)| (max.max(h), min.min(l));
     // At a block's last row the window lies entirely in that block.
     // The final suffix slot stays at the identity to cover that case.
     let mut previous = (&high[..period], &low[..period]);
     let (max, min) = previous.0.iter().copied().zip(previous.1.iter().copied()).fold(identity, merge);
-    hh[period - 1] = canonical_zero(max);
-    ll[period - 1] = canonical_zero(min);
-    for ((high, low), (hh, ll)) in high[period..].chunks(period).zip(low[period..].chunks(period))
-        .zip(hh[period..].chunks_mut(period).zip(ll[period..].chunks_mut(period)))
-    {
+    emit(period - 1, canonical_zero(max), canonical_zero(min));
+    let mut row = period;
+    for (high, low) in high[period..].chunks(period).zip(low[period..].chunks(period)) {
         let preceding = previous.0[1..].iter().copied().zip(previous.1[1..].iter().copied());
         let mut running = identity;
         for (slot, prices) in suffix[..period - 1].iter_mut().zip(preceding).rev() {
@@ -474,16 +485,14 @@ pub(super) fn rolling_max_min_into(
         }
         let mut prefix = identity;
         let prices = high.iter().copied().zip(low.iter().copied());
-        for (((h, l), &suffix), prices) in hh.iter_mut().zip(ll).zip(suffix.iter()).zip(prices) {
+        for (&suffix, prices) in suffix.iter().zip(prices) {
             prefix = merge(prefix, prices);
             let (max, min) = merge(prefix, suffix);
-            *h = canonical_zero(max);
-            *l = canonical_zero(min);
+            emit(row, canonical_zero(max), canonical_zero(min));
+            row += 1;
         }
         previous = (high, low);
     }
-    missing::blank_windows(hh, high, period);
-    missing::blank_windows(ll, low, period);
 }
 
 /// A rolling extremum (`reduce` / its identity `ident`) over `period`: the O(n) van Herk

@@ -55,7 +55,8 @@ pub(super) fn frame_average_pair(
     let encoder = FrameEncoder::new(ops, cmd, true, Some(rows))?.with_kernel_width(pass.width);
     let live = pass.values.capacity() as u128 * 8 + rows.allocated_bytes() + size_of_val(marks) as u128
         + pass.states.iter().map(ind::MaSnapshots::allocated_bytes).sum::<u128>();
-    let mut points = FramedPoints::try_with_plan(marks.len(), plan.framed_reserve(), ops.frame().with_resident(live).storage())?;
+    let workspace = ops.frame().with_resident(live).storage();
+    let mut points = FramedPoints::try_with_layout(marks.len(), plan.framed_reserve(), plan.uniform_width, workspace)?;
     let width_at = |end| {
         let count = encoder.count_at(end);
         if pass.states.iter().all(|stage| stage.has(count)) {
