@@ -59,7 +59,7 @@ Which gets the 2-period simple moving average on column `"close"`.
 - **data** `dict[str, list | np.ndarray] | DataFrame` the column data, one of:
   - a **dict** mapping each column name to an equal-length list or NumPy array
     (`float`, `int`, `bool`, `datetime64`, or `string`); a NumPy **masked array**'s
-    masked cells become `volas.NA`. A column, like an `index=`, has a length: an array-like or sequence without `len()` raises `TypeError`, as does an element kind volas has no dtype for, before any column is built. Every column (and the index) is priced first and the frame admitted as a whole; a source that changes in between — another input's `__len__` or conversion runs Python — raises `ValueError` naming it: rows other than those admitted (an iteration yielding past them stops at the first extra item), another dtype, or, for cells read while pricing (a list, a tuple, a sequence, an `object` array, a pandas `object` or `string[python]` column), text longer than was priced. Text that exists only once a conversion makes it (`tolist()`, a NumPy `StringDType` array) may take what the frame's other inputs leave of the host's physical memory, and more raises `MemoryError` before it is copied;
+    masked cells become `volas.NA`. See [how a frame admits its inputs](frame-input-admission.md);
   - another volas **`DataFrame`**, which is then copied (like `pandas.DataFrame(df)`):
     `DataFrame(df)` is `df.copy()` — its cached directive columns, a bounded window and
     a time-frame state included. Re-labelled (`index=`) or re-typed (`dtype=`), it is a

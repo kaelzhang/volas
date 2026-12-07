@@ -14,6 +14,7 @@ the frame's peak before any column is allocated. Three ways past that budget are
   taken and priced while planning;
 - a sequence (or array-like read by the sequence protocol) is read item by item, at most
   to the rows it was admitted at: the first item past them is refused before it is kept.
+  A sequence is read once, while it is planned, and its column built from the items read.
 
 Each probe runs in a child process and prints its outcome; none allocates host-sized
 memory.
@@ -94,9 +95,11 @@ def test_a_list_of_numbers_given_strings_after_admission_is_refused():
     assert outcome(setup) == changed('Python list', 8 * N, text_bytes(1))
 
 
-def test_a_sequence_given_longer_strings_after_admission_is_refused():
+def test_a_sequence_given_longer_strings_after_it_was_read_is_built_from_the_cells_read():
+    # a sequence is read once, while it is planned: the column holds the cells admitted
     setup = 'col = collections.UserList(["a"] * n)\ndef change(): col.data[:] = ["bb"] * n'
-    assert outcome(setup) == changed('sequence', text_bytes(1), text_bytes(2))
+    assert outcome(setup, after='print(df["a"].to_list())') == \
+        "built 6 {'a': 'str'}\n['a', 'a', 'a', 'a', 'a', 'a']"
 
 
 def test_an_object_array_given_longer_strings_after_admission_is_refused():
@@ -372,9 +375,9 @@ def more(source):
 
 
 @pytest.mark.parametrize(('setup', 'source', 'read'), [
-    # pricing reads the sequence's first item, a number (no string column), then building
-    # reads it again up to the first extra item
-    (ENDLESS + 'col = Endless(range(n))', 'sequence', 1 + N + 1),
+    # planning reads the sequence once, up to the first extra item; building reads what
+    # planning read
+    (ENDLESS + 'col = Endless(range(n))', 'sequence', N + 1),
     # pricing reads every item, text, up to the first extra one
     (ENDLESS.replace('yield i', 'yield str(i)') + 'col = Endless(range(n))', 'sequence', N + 1),
     (UNSIGNED_ENDLESS + 'col = Endless()', 'array-like', N + 1),

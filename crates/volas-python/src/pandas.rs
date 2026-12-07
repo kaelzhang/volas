@@ -6,13 +6,16 @@ use numpy::{PyArrayDescr, PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMet
 use pyo3::conversion::FromPyObjectOwned;
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyFloat, PyList};
+use pyo3::types::{PyDict, PyFloat, PyList, PyType};
 use volas_core::{Column, ColumnView, DType, DataFrame, Index, IndexKind, Series, Tz, Validity};
 
-use crate::coerce::{expect_list, list_to_column, missing_flags, pyany_to_column_planned, unsupported_kind_error};
+use crate::coerce::{
+    column_rank_error, expect_list, list_to_column, missing_flags, plain_ndarray_to_column, unsupported_kind_error,
+    CoerceDepth,
+};
 use crate::frame_input::{
-    materialize_plans, numpy_kind_bytes, numpy_kind_dtype, object_array_bytes, object_values, ColumnBudget,
-    ColumnPlan, Extent, Planned, PlannedSource,
+    check_type, materialize_plans, numpy_kind_bytes, numpy_kind_dtype, object_array_bytes, object_values,
+    ColumnBudget, ColumnPlan, Extent, Planned, PlannedSource,
 };
 use crate::masked_array::{MaskedPair, PANDAS_MASKED};
 use crate::sequence::{admit_cells, declared_cells, masked_str_column_from_list, LIST_SLOT};
@@ -331,6 +334,8 @@ impl MaskedListKind {
 /// checked against the planned rows before volas allocates from it.
 pub(crate) struct PandasColumnPlan<'py> {
     obj: Bound<'py, PyAny>,
+    /// The object's type when it was planned: the route [`PandasRead`] reads that type.
+    ty: Bound<'py, PyType>,
     /// What the object is called in a refusal: `pandas Index`, `pandas Series` or
     /// `pandas array`.
     source: &'static str,
@@ -380,7 +385,7 @@ impl<'py> PandasColumnPlan<'py> {
             "pandas array"
         };
         let (budget, read, text) = Self::inspect_read(ctx, obj, is_index)?;
-        Ok(Self { obj: obj.clone(), source, budget, text, read })
+        Ok(Self { obj: obj.clone(), ty: obj.get_type(), source, budget, text, read })
     }
 
     fn inspect_read(
@@ -458,7 +463,7 @@ impl<'py> PandasColumnPlan<'py> {
             // to `int64`, so integer subtypes allocate 8 B/elem in both buffers.
             let (src_bytes, retained, out_dt) = match resolve_numpy_descr(&dtype)? {
                 Some(descr) => {
-                    if let Some(refused) = unsupported_kind_error(descr.kind()) {
+                    if let Some(refused) = unsupported_kind_error(descr.kind(), "") {
                         return Err(refused);
                     }
                     let widen_sparse_int = is_sparse && matches!(descr.kind(), b'i' | b'u');
@@ -497,7 +502,7 @@ impl<'py> PandasColumnPlan<'py> {
         }
 
         // 4. Native NumPy dtype -> zero-copy `to_numpy()` + typed column conversion.
-        if let Some(refused) = unsupported_kind_error(descr.kind()) {
+        if let Some(refused) = unsupported_kind_error(descr.kind(), "") {
             return Err(refused);
         }
         let retained = numpy_kind_bytes(descr.kind(), descr.itemsize(), len);
@@ -541,9 +546,10 @@ impl ColumnPlan for PandasColumnPlan<'_> {
         }
     }
 
-    /// The object's own length still the planned rows; a masked array's two buffers
-    /// still the admitted pair.
+    /// The object still of the planned type; its own length still the planned rows; a
+    /// masked array's two buffers still the admitted pair.
     fn check_source(&self) -> PyResult<()> {
+        check_type(self.source, &self.obj, &self.ty)?;
         match &self.read {
             PandasRead::BaseMasked { pair } => pair.check(),
             _ => self.extent().check_rows(self.source, declared_cells(&self.obj)?.unwrap_or(0)),
@@ -562,8 +568,7 @@ impl ColumnPlan for PandasColumnPlan<'_> {
                     &arrow, volas_arrow::ImportOptions { copy: true, max_bytes: Some(max_bytes) },
                 )
             }
-            PandasRead::Datetime => crate::coerce::datetime_array_like_column(&self.obj, planned)?
-                .ok_or_else(crate::coerce::column_value_error),
+            PandasRead::Datetime => crate::coerce::datetime_array_like_column(&self.obj, planned),
             PandasRead::BaseMasked { pair } => pair.read(),
             PandasRead::MaskedList { kind, .. } => masked_pandas_column(&self.obj, kind, planned),
             PandasRead::ObjectList { empty_index, .. } => {
@@ -577,11 +582,28 @@ impl ColumnPlan for PandasColumnPlan<'_> {
             }
             PandasRead::ToNumpy => {
                 let values = self.obj.call_method0("to_numpy")?;
-                extent.check_rows(source, declared_cells(&values)?.unwrap_or(0))?;
-                pyany_to_column_planned(&values, planned)
+                let array = to_numpy_array(source, &values)?;
+                if array.ndim() != 1 {
+                    return Err(column_rank_error());
+                }
+                extent.check_rows(source, array.len())?;
+                plain_ndarray_to_column(array, CoerceDepth::ROOT.descend()?, planned)
             }
         }
     }
+}
+
+/// The NumPy array `to_numpy()` of the pandas object `source` names handed back — the
+/// route its plan decided reads a NumPy `ndarray` (never a subclass, a masked array, an
+/// Arrow array or a list): anything else is a `ValueError` naming what it returned.
+fn to_numpy_array<'a, 'py>(source: &str, values: &'a Bound<'py, PyAny>) -> PyResult<&'a Bound<'py, PyUntypedArray>> {
+    if values.is_exact_instance_of::<PyUntypedArray>() {
+        return Ok(values.cast::<PyUntypedArray>()?);
+    }
+    Err(PyValueError::new_err(format!(
+        "{source} to_numpy() returned a {}, not the NumPy array it was admitted as",
+        values.get_type().fully_qualified_name()?
+    )))
 }
 
 /// The cells of a pandas `string[python]` array (`StringArray`): its `object` NumPy

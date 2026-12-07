@@ -9,13 +9,14 @@
 use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::PyType;
 use volas_core::{datetime, Buffer, Column, DType, Validity};
 
 use crate::coerce::{
-    base_ndarray, binary_numpy_dtype_error, column_rank_error, int64_overflow, ndarray_method, no_complex_dtype,
-    no_timedelta_dtype, numpy_bools, numpy_ma, numpy_time_dtype, plain_ndarray_to_column, CoerceDepth,
+    base_ndarray, column_rank_error, int64_overflow, ndarray_method, numpy_bools, numpy_ma, numpy_time_dtype,
+    plain_ndarray_to_column, unsupported_kind_error, CoerceDepth,
 };
-use crate::frame_input::{object_array_bytes, ColumnBudget, Extent, PlannedSource};
+use crate::frame_input::{check_type, object_array_bytes, ColumnBudget, Extent, PlannedSource};
 use crate::pyerr;
 use crate::sequence::LIST_SLOT;
 
@@ -86,6 +87,9 @@ impl MaskedLayout {
     /// The layout of values of NumPy dtype `(kind, itemsize)`; an element kind volas
     /// has no dtype for is refused.
     pub(crate) fn from_dtype(kind: u8, itemsize: usize) -> PyResult<Self> {
+        if let Some(refused) = unsupported_kind_error(kind, "masked ") {
+            return Err(refused);
+        }
         let direct = match (kind, itemsize) {
             (b'f', 8) => DirectLayout::Float64,
             (b'f', 4) => DirectLayout::Float32,
@@ -100,7 +104,6 @@ impl MaskedLayout {
             (b'u', 1) => DirectLayout::UInt8,
             (b'b', 1) => DirectLayout::Bool,
             (b'M', 8) => DirectLayout::Datetime,
-            (b'c' | b'm' | b'S' | b'V', _) => return Err(unsupported_kind_error(kind)),
             _ => return Ok(Self::Fallback { itemsize, is_text: matches!(kind, b'U' | b'T') }),
         };
         Ok(Self::Direct(direct))
@@ -160,6 +163,8 @@ pub(crate) const PANDAS_MASKED: &str = "pandas masked array";
 /// Planned 1-D NumPy `MaskedArray` input, shared by `coerce` and `frame_input`.
 pub(crate) struct MaskedArrayPlan<'py> {
     v: Bound<'py, PyUntypedArray>,
+    /// The array's type when it was planned: the route reads a masked array.
+    ty: Bound<'py, PyType>,
     ma: Bound<'py, PyModule>,
     extent: Extent,
     layout: MaskedLayout,
@@ -188,7 +193,7 @@ impl<'py> MaskedArrayPlan<'py> {
             b'U' => extent = extent.with_text(retained),
             _ => {}
         }
-        Ok(Some(Self { v: array.clone(), ma, extent, layout }))
+        Ok(Some(Self { v: array.clone(), ty: array.get_type(), ma, extent, layout }))
     }
 
     /// The bytes the column is priced at: its layout's, or the text its cells hold.
@@ -203,8 +208,10 @@ impl<'py> MaskedArrayPlan<'py> {
         self.layout.peak_bytes(self.extent.row_count(), true).saturating_add(self.retained() - layout)
     }
 
-    /// Refuse the array once it is no longer 1-D of the planned length and layout.
+    /// Refuse the array once it is no longer the masked array of the planned type, 1-D
+    /// length and layout.
     pub(crate) fn check_source(&self) -> PyResult<()> {
+        check_type(NUMPY_MASKED, self.v.as_any(), &self.ty)?;
         self.extent.check_array(NUMPY_MASKED, &self.v)
     }
 
@@ -271,15 +278,6 @@ impl<'py> MaskedArrayPlan<'py> {
 }
 
 const MASK_NOT_BOOL: &str = "a masked array's mask must be a 1-D bool array";
-
-/// The refusal for a masked array whose element kind volas has no dtype for.
-fn unsupported_kind_error(kind: u8) -> PyErr {
-    match kind {
-        b'c' => no_complex_dtype(),
-        b'm' => no_timedelta_dtype(),
-        _ => binary_numpy_dtype_error("masked "),
-    }
-}
 
 /// A `(values, missing)` NumPy array pair admitted for a direct read: both 1-D, of one
 /// length, the missing flags `bool`, the values of a [`DirectLayout`]. Shared by NumPy

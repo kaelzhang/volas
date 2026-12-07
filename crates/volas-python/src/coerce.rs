@@ -204,11 +204,8 @@ fn datetime_array_column(values: &Bound<'_, PyUntypedArray>) -> PyResult<Column>
 }
 
 /// A datetime array-like's column, read from its `datetime64` values once they are the
-/// `planned` rows ([`Extent::check_planned`]); `None` for another dtype.
-pub(crate) fn datetime_array_like_column(obj: &Bound<'_, PyAny>, planned: Planned) -> PyResult<Option<Column>> {
-    if crate::array_like::dtype_kind(obj)? != Some(b'M') {
-        return Ok(None);
-    }
+/// `planned` rows ([`Extent::check_planned`]).
+pub(crate) fn datetime_array_like_column(obj: &Bound<'_, PyAny>, planned: Planned) -> PyResult<Column> {
     let values = if let Some(values) = obj.getattr_opt("values")?
         .and_then(|values| values.cast_into::<PyUntypedArray>().ok())
     {
@@ -223,7 +220,7 @@ pub(crate) fn datetime_array_like_column(obj: &Bound<'_, PyAny>, planned: Planne
             .cast_into::<PyUntypedArray>()?
     };
     Extent::check_planned(planned, values.len())?;
-    datetime_array_column(&values).map(Some)
+    datetime_array_column(&values)
 }
 
 /// What `numpy.asarray` converts `obj` from: `obj` itself when NumPy reads it through an
@@ -449,20 +446,16 @@ pub(crate) fn applies<T>(converted: PyResult<T>) -> PyResult<Option<T>> {
 }
 
 /// Stage 0: convert any accepted Python column input into a [`Column`] through a
-/// finite, monotone staged pipeline (Stage 0 → Stage 1 ndarray/array-like → Stage 2 list).
+/// finite, monotone staged pipeline (Stage 0 → Stage 1 ndarray/array-like → Stage 2 list),
+/// its route decided by what the input is now. A planned input never comes here: its
+/// build executes the route its plan decided ([`crate::frame_input::PyColumnPlan`]).
 pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
-    pyany_to_column_planned(v, None)
-}
-
-/// [`pyany_to_column`] whose array-like or sequence conversion (`.values`, `tolist()`,
-/// `numpy.asarray`, iteration) hands back the `planned` rows before a column is built.
-pub(crate) fn pyany_to_column_planned(v: &Bound<'_, PyAny>, planned: Planned) -> PyResult<Column> {
     let depth = CoerceDepth::ROOT;
     if let Ok(list) = v.cast_exact::<PyList>() {
-        return list_to_column_at(list, depth.descend()?, planned);
+        return list_to_column_at(list, depth.descend()?, None);
     }
     if let Ok(t) = v.cast_exact::<pyo3::types::PyTuple>() {
-        return list_to_column_at(&PyList::new(v.py(), t)?, depth.descend()?, planned);
+        return list_to_column_at(&PyList::new(v.py(), t)?, depth.descend()?, None);
     }
     // A volas Series clones its Column directly (preserving dtype + volas.NA).
     if let Some(s) = borrowed::<PySeries>(v)? {
@@ -480,11 +473,14 @@ pub(crate) fn pyany_to_column_planned(v: &Bound<'_, PyAny>, planned: Planned) ->
                 return Ok(col);
             }
         }
-        return plain_ndarray_to_column(array, depth.descend()?, planned);
+        return plain_ndarray_to_column(array, depth.descend()?, None);
     }
     let rank = crate::array_like::rank(v)?;
     if rank.is_some_and(|r| r != 1) {
         return Err(column_rank_error());
+    }
+    if v.is_instance_of::<pyo3::types::PyRange>() {
+        return range_column(v);
     }
     if let Some(method) = v.getattr_opt("__arrow_c_array__")? {
         return crate::arrow::column_from_arrow_method(
@@ -494,29 +490,98 @@ pub(crate) fn pyany_to_column_planned(v: &Bound<'_, PyAny>, planned: Planned) ->
     if let Some(plan) = crate::pandas::PandasColumnPlan::for_array_like(v)? {
         return crate::frame_input::ColumnPlan::build(plan, volas_core::host_memory());
     }
-    if let Some(col) = datetime_array_like_column(v, planned)? {
-        return Ok(col);
+    match ValuesRoute::of(v, rank)? {
+        Some(route) => route.read(v, depth, None),
+        None => Err(column_value_error()),
     }
-    if let Some(col) = array_like_kind_column(v, rank, depth, planned)? {
-        return Ok(col);
-    }
-    // Any other 1-D sequence (`deque`, `range`, pandas object, list subclass, custom
-    // `__getitem__`) lowers once into a plain list; `range` reads integers directly.
-    if crate::sequence::is_sequence(v)? {
-        if v.is_instance_of::<pyo3::types::PyRange>() {
-            // A real range's length can overflow independently of its values.
-            // Read the length outside numeric probing so that error propagates.
-            let len = v.len()?;
-            let values = sequence_items::<i64>(v, "int64 values").map_err(|error| {
-                if error.is_instance_of::<PyOverflowError>(v.py()) { int64_overflow() } else { error }
-            })?;
-            return Ok(if len == 0 { Column::f64(Vec::new()) } else { Column::i64(values) });
+}
+
+/// A `range`'s integers, read directly (an empty one is an empty float64 column).
+pub(crate) fn range_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
+    // A real range's length can overflow independently of its values.
+    // Read the length outside numeric probing so that error propagates.
+    let len = v.len()?;
+    let values = sequence_items::<i64>(v, "int64 values").map_err(|error| {
+        if error.is_instance_of::<PyOverflowError>(v.py()) { int64_overflow() } else { error }
+    })?;
+    Ok(if len == 0 { Column::f64(Vec::new()) } else { Column::i64(values) })
+}
+
+/// How the values of an array-like or a sequence — no NumPy array, Arrow array, pandas
+/// object or `range` — are read, decided once from the dtype it declares: an unplanned
+/// conversion decides and reads at once; a plan decides when it is made and its build
+/// reads by the route decided, whatever the input has become since.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ValuesRoute {
+    /// `datetime64` values, read through `.values` or `numpy.asarray`.
+    Datetime,
+    /// `object` values, listed by `tolist()`.
+    Objects,
+    /// Unsigned values, converted by `numpy.asarray` and widened.
+    Unsigned,
+    /// The items, read by the sequence protocol.
+    Listed,
+}
+
+impl ValuesRoute {
+    /// The route `v` of array-like rank `rank` is read by (an element kind volas has no
+    /// dtype for refused); `None` when `v` is neither an array-like nor a sequence volas
+    /// reads. A declared `object` or unsigned dtype is read by its conversion only when
+    /// it declares an item size (a NumPy dtype does); otherwise, like any other dtype,
+    /// the items are read.
+    pub(crate) fn of(v: &Bound<'_, PyAny>, rank: Option<usize>) -> PyResult<Option<Self>> {
+        let kind = crate::array_like::dtype_kind(v)?;
+        if let Some(refused) = kind.and_then(|kind| unsupported_kind_error(kind, "")) {
+            return Err(refused);
         }
-        let list = listed(v, planned)?;
-        Extent::check_planned(planned, list.len())?;
-        return list_to_column_at(&list, depth.descend()?, planned);
+        let converted = match kind {
+            Some(b'M') => return Ok(Some(Self::Datetime)),
+            Some(kind @ (b'O' | b'u')) if v.getattr("dtype")?.getattr_opt("itemsize")?.is_some() => Some(kind),
+            _ => None,
+        };
+        match converted {
+            Some(b'O') if rank != Some(1) => Err(column_rank_error()),
+            Some(b'O') => Ok(Some(Self::Objects)),
+            Some(_) => Ok(Some(Self::Unsigned)),
+            None if is_sequence(v)? => Ok(Some(Self::Listed)),
+            None => Ok(None),
+        }
     }
-    Err(column_value_error())
+
+    /// Read `v` by this route into a [`Column`], every conversion's result checked
+    /// against the `planned` rows and a string column against the `planned` bytes.
+    pub(crate) fn read(self, v: &Bound<'_, PyAny>, depth: CoerceDepth, planned: Planned) -> PyResult<Column> {
+        match self {
+            Self::Datetime => datetime_array_like_column(v, planned),
+            Self::Objects => {
+                admit_cells(declared_cells(v)?, LIST_SLOT, "NumPy values")?;
+                let raw = v.call_method0("tolist")?;
+                let list = expect_list(&raw, "tolist()")?;
+                Extent::check_planned(planned, list.len())?;
+                list_to_column_at(list, depth.descend()?, planned)
+            }
+            Self::Unsigned => {
+                admit_cells(declared_cells(v)?, 8, "NumPy values")?;
+                let raw = v.py().import("numpy")?.call_method1("asarray", (asarray_source(v, planned)?,))?;
+                let array = raw.cast::<PyUntypedArray>()?;
+                if array.ndim() != 1 {
+                    return Err(column_rank_error());
+                }
+                if array.dtype().kind() != b'u' {
+                    return Err(PyTypeError::new_err(
+                        "unsigned array-like must convert to a 1-D unsigned NumPy array",
+                    ));
+                }
+                Extent::check_planned(planned, array.len())?;
+                unsigned_ndarray_column(array)
+            }
+            Self::Listed => {
+                let list = listed(v, planned)?;
+                Extent::check_planned(planned, list.len())?;
+                list_to_column_at(&list, depth.descend()?, planned)
+            }
+        }
+    }
 }
 
 /// Stage 1: convert a 1-D NumPy ndarray (never a MaskedArray) into a [`Column`], a
@@ -529,10 +594,10 @@ pub(crate) fn plain_ndarray_to_column(
     let v = array.as_any();
     if let Some(col) = native_numeric_column(v)? { return Ok(col); }
     if let Some(bits) = numpy_bools(v)? { return Ok(Column::bool(bits)); }
-    if array.dtype().kind() == b'M' { return datetime_array_column(array); }
-    match array.dtype().kind() {
-        b'c' => Err(no_complex_dtype()),
-        b'm' => Err(no_timedelta_dtype()),
+    let kind = array.dtype().kind();
+    if kind == b'M' { return datetime_array_column(array); }
+    if let Some(refused) = unsupported_kind_error(kind, "") { return Err(refused); }
+    match kind {
         b'O' => {
             admit_cells(Some(array.len()), LIST_SLOT, "NumPy values")?;
             if array.len() > 1 && array.strides()[0] == 0 {
@@ -549,7 +614,6 @@ pub(crate) fn plain_ndarray_to_column(
         b'u' => unsigned_ndarray_column(array),
         b'i' if array.dtype().itemsize() == 1 => narrow_signed_column::<i8>(array),
         b'i' if array.dtype().itemsize() == 2 => narrow_signed_column::<i16>(array),
-        b'S' | b'V' => Err(binary_numpy_dtype_error("")),
         b'U' | b'T' => crate::sequence::numpy_str_column(array, planned),
         _ => list_to_column_at(&listed(v, planned)?, depth.descend()?, planned),
     }
@@ -709,17 +773,17 @@ fn narrow_signed_column<T: Plain + Into<i64>>(array: &Bound<'_, PyUntypedArray>)
     Ok(Column::i64(values))
 }
 
-pub(crate) fn binary_numpy_dtype_error(context: &str) -> PyErr {
-    PyTypeError::new_err(format!("{context}NumPy byte-string and void arrays have no volas dtype"))
-}
-
-/// The refusal of values of the NumPy element kind `kind` when volas has no dtype for
-/// it (complex, timedelta, byte-string, void); `None` for any other kind.
-pub(crate) fn unsupported_kind_error(kind: u8) -> Option<PyErr> {
+/// The refusal of values of the NumPy element kind `kind` volas has no dtype for —
+/// complex, timedelta, byte-string, void — wherever values are read (a NumPy array, a
+/// masked array, an array-like's or pandas column's declared dtype); `context` prefixes
+/// the byte-string refusal (`"masked "`). `None` for any other kind.
+pub(crate) fn unsupported_kind_error(kind: u8, context: &str) -> Option<PyErr> {
     match kind {
         b'c' => Some(no_complex_dtype()),
         b'm' => Some(no_timedelta_dtype()),
-        b'S' | b'V' => Some(binary_numpy_dtype_error("")),
+        b'S' | b'V' => Some(PyTypeError::new_err(format!(
+            "{context}NumPy byte-string and void arrays have no volas dtype"
+        ))),
         _ => None,
     }
 }
@@ -749,43 +813,6 @@ fn unsigned_ndarray_column(array: &Bound<'_, PyUntypedArray>) -> PyResult<Column
         }
     }
     Ok(Column::i64(values))
-}
-
-/// Non-ndarray array-like objects exposing a `dtype` attribute (`pandas.Series` /
-/// `Index`, custom array-likes): complex and timedelta raise, 1-D `object` lowers once
-/// via an exact `PyList` from `tolist()` into Stage 2, and unsigned array-likes convert
-/// once via `numpy.asarray` to a 1-D unsigned ndarray widened by [`unsigned_ndarray_column`].
-fn array_like_kind_column(v: &Bound<'_, PyAny>, rank: Option<usize>, depth: CoerceDepth, planned: Planned) -> PyResult<Option<Column>> {
-    let Some(kind) = crate::array_like::dtype_kind(v)? else { return Ok(None) };
-    let Some(_size) = v.getattr("dtype")?.getattr_opt("itemsize")? else { return Ok(None) };
-    match kind {
-        b'c' => Err(no_complex_dtype()),
-        b'm' => Err(no_timedelta_dtype()),
-        b'O' if rank != Some(1) => Err(column_rank_error()),
-        b'O' => {
-            admit_cells(declared_cells(v)?, LIST_SLOT, "NumPy values")?;
-            let raw = v.call_method0("tolist")?;
-            let list = expect_list(&raw, "tolist()")?;
-            Extent::check_planned(planned, list.len())?;
-            list_to_column_at(list, depth.descend()?, planned).map(Some)
-        }
-        b'u' => {
-            admit_cells(declared_cells(v)?, 8, "NumPy values")?;
-            let raw = v.py().import("numpy")?.call_method1("asarray", (asarray_source(v, planned)?,))?;
-            let array = raw.cast::<PyUntypedArray>()?;
-            if array.ndim() != 1 {
-                return Err(column_rank_error());
-            }
-            if array.dtype().kind() != b'u' {
-                return Err(PyTypeError::new_err(
-                    "unsigned array-like must convert to a 1-D unsigned NumPy array",
-                ));
-            }
-            Extent::check_planned(planned, array.len())?;
-            unsigned_ndarray_column(array).map(Some)
-        }
-        _ => Ok(None),
-    }
 }
 
 pub(crate) fn no_complex_dtype() -> PyErr {

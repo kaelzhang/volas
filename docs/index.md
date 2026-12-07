@@ -11,6 +11,7 @@ methodology, and supported pandas behavior.
 | Goal | Read |
 | --- | --- |
 | Look up the `DataFrame` / `Series` / `Row` API and the top-level functions | [DataFrame API](dataframe-api.md), [Series API](series-api.md), [Top-level functions](functions.md) |
+| See what building a frame refuses, and when | [How a frame admits its inputs](frame-input-admission.md) |
 | Copy a frame, pickle it or send it to another process | [Copying and pickling](dataframe-api.md#copying-and-pickling) |
 | Cumulate bars, stream a live time frame, handle timezones | [Cumulation, time frames and timezones](cumulation.md) |
 | Write indicator directives and handle directive errors | [Directives](directives.md) |
@@ -38,6 +39,7 @@ The complete indicator index and pandas-subset contract remain in
 :maxdepth: 2
 
 dataframe-api
+frame-input-admission
 series-api
 functions
 cumulation

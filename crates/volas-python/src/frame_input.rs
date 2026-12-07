@@ -9,16 +9,17 @@
 use numpy::{PyArray1, PyArrayDescrMethods, PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyMemoryError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyFloat, PyInt, PyList, PyRange, PyString, PyTuple};
+use pyo3::types::{PyFloat, PyInt, PyList, PyRange, PyString, PyTuple, PyType};
 use volas_arrow::ArrowInput;
 use volas_core::{Column, DType};
 
 use crate::coerce::{
-    column_rank_error, column_value_error, pyany_to_column, pyany_to_column_planned, unsupported_kind_error,
+    column_rank_error, column_value_error, list_to_column, plain_ndarray_to_column, range_column,
+    unsupported_kind_error, CoerceDepth, ValuesRoute,
 };
 use crate::masked_array::MaskedArrayPlan;
 use crate::sequence::{
-    admit_cells, bounded_items, declared_cells, declared_len, is_binary_scalar, is_sequence, TextCells, LIST_SLOT,
+    admit_cells, declared_cells, declared_len, is_binary_scalar, is_sequence, listed_rows, TextCells, LIST_SLOT,
 };
 use crate::{borrowed, pyerr, PySeries};
 
@@ -136,6 +137,17 @@ impl Extent {
             )));
         }
         Ok(())
+    }
+}
+
+/// Refuse `v`, planned as the type `planned` (the route its plan decided reads that
+/// type), once it is of another type: a `ValueError` naming `source`. The type is the
+/// object's own (`type(v)`), never what its `__class__` attribute claims.
+pub(crate) fn check_type(source: &str, v: &Bound<'_, PyAny>, planned: &Bound<'_, PyType>) -> PyResult<()> {
+    if v.get_type().is(planned) {
+        Ok(())
+    } else {
+        Err(PyValueError::new_err(format!("{source} changed type after admission")))
     }
 }
 
@@ -328,7 +340,20 @@ pub(crate) fn object_values<'py>(v: &Bound<'py, PyAny>, len: usize) -> PyResult<
         .filter(|values| values.ndim() == 1 && values.dtype().kind() == b'O' && values.len() == len))
 }
 
-/// Planned Python column or index input for `DataFrame(dict)` and `to_datetime`.
+/// The cells of a planned sequence column: the caller's list (mutable: checked when it is
+/// built), a tuple, or the list its items were read into while it was planned — a
+/// sequence is read once, and its column is built from the items read.
+pub(crate) enum SequenceCells<'py> {
+    List(Bound<'py, PyList>),
+    Tuple(Bound<'py, PyTuple>),
+    Read(Bound<'py, PyList>),
+}
+
+/// Planned Python column or index input for `DataFrame(dict)` and `to_datetime`: the
+/// route each input is read by is decided while it is planned, and its build executes
+/// that route — never looking at the input again to pick another (an Arrow array, a
+/// masked array or a pandas object it may have grown or turned into since). An input
+/// read in place keeps the type it was planned as ([`check_type`]).
 pub(crate) enum PyColumnPlan<'py> {
     Borrowed(Column),
     Masked(MaskedArrayPlan<'py>),
@@ -340,20 +365,27 @@ pub(crate) enum PyColumnPlan<'py> {
         v: Bound<'py, PyAny>,
         len: usize,
     },
+    /// A NumPy array (never a masked one) read in place by its element kind.
     PlainNdarray {
         array: Bound<'py, PyUntypedArray>,
+        ty: Bound<'py, PyType>,
         extent: Extent,
         list_slot: bool,
         budget: ColumnBudget,
     },
+    /// An array-like declaring a dtype, read by the [`ValuesRoute`] that dtype decided
+    /// (none for an array-like volas cannot read: refused when it is built, once the
+    /// frame was admitted).
     ArrayLike {
         v: Bound<'py, PyAny>,
+        ty: Bound<'py, PyType>,
+        route: Option<ValuesRoute>,
         extent: Extent,
         budget: ColumnBudget,
     },
     /// A list, tuple or other 1-D sequence of declared length, its cells read.
     Sequence {
-        v: Bound<'py, PyAny>,
+        cells: SequenceCells<'py>,
         source: &'static str,
         extent: Extent,
         budget: ColumnBudget,
@@ -394,7 +426,7 @@ impl<'py> PyColumnPlan<'py> {
             let dtype = array.dtype();
             let kind = dtype.kind();
             let itemsize = dtype.itemsize();
-            if let Some(refused) = unsupported_kind_error(kind) {
+            if let Some(refused) = unsupported_kind_error(kind, "") {
                 return Err(refused);
             }
             let mut extent = Extent::of_array(array);
@@ -413,16 +445,17 @@ impl<'py> PyColumnPlan<'py> {
             let list_bytes = if list_slot { (len as u128).saturating_mul(LIST_SLOT as u128) } else { 0 };
             let peak = retained.saturating_add(list_bytes);
             let budget = ColumnBudget::owned(len, peak, retained, numpy_kind_dtype(kind, itemsize));
-            return Ok(Self::PlainNdarray { array: array.clone(), extent, list_slot, budget });
+            let ty = array.get_type();
+            return Ok(Self::PlainNdarray { array: array.clone(), ty, extent, list_slot, budget });
         }
         if let Ok(list) = v.cast_exact::<PyList>() {
             let (budget, read) = sequence_budget(list.len(), list.get_item(0).ok(), list.iter(), 0)?;
-            return Ok(Self::sequence(v, "Python list", budget, read));
+            return Ok(Self::sequence(SequenceCells::List(list.clone()), "Python list", budget, read));
         }
         if let Ok(tuple) = v.cast_exact::<PyTuple>() {
             let slots = (tuple.len() as u128).saturating_mul(LIST_SLOT as u128);
             let (budget, read) = sequence_budget(tuple.len(), tuple.get_item(0).ok(), tuple.iter(), slots)?;
-            return Ok(Self::sequence(v, "Python tuple", budget, read));
+            return Ok(Self::sequence(SequenceCells::Tuple(tuple.clone()), "Python tuple", budget, read));
         }
         if v.is_instance_of::<PyRange>() {
             let len = declared_len(v)?.unwrap_or(0);
@@ -439,10 +472,12 @@ impl<'py> PyColumnPlan<'py> {
         let Some(len) = declared_cells(v)? else {
             return Err(unplannable(v)?);
         };
+        let rank = crate::array_like::rank(v)?;
+        if rank.is_some_and(|rank| rank != 1) {
+            return Err(column_rank_error());
+        }
         if let Some((kind, itemsize)) = array_like_layout(v)? {
-            if let Some(refused) = unsupported_kind_error(kind) {
-                return Err(refused);
-            }
+            let route = ValuesRoute::of(v, rank)?;
             let mut extent = Extent::new(len, Some((kind, itemsize)));
             let (peak, retained) = if kind == b'O' {
                 // `tolist()` holds a slot a cell; the cells of its `object` values (a
@@ -459,28 +494,24 @@ impl<'py> PyColumnPlan<'py> {
                 (retained, retained)
             };
             let budget = ColumnBudget::owned(len, peak, retained, numpy_kind_dtype(kind, itemsize));
-            return Ok(Self::ArrayLike { v: v.clone(), extent, budget });
+            return Ok(Self::ArrayLike { v: v.clone(), ty: v.get_type(), route, extent, budget });
         }
         if is_sequence(v)? {
-            // listing the sequence holds a slot a cell; its cells are read here, at most
-            // the `len` it declares, and priced like a list's
-            let slots = (len as u128).saturating_mul(LIST_SLOT as u128);
-            admit_cells(Some(len), LIST_SLOT, "column values")?;
-            let mut items = bounded_items(v, len, "sequence")?;
-            let first = items.next().transpose()?;
-            let text = TextCells::read(first.clone().map(Ok).into_iter().chain(items))?;
-            let price = cells_bytes(len, first.as_ref(), text);
-            let budget = ColumnBudget::owned(len, price.bytes.saturating_add(slots), price.bytes, price.dtype);
-            return Ok(Self::sequence(v, "sequence", budget, price.read));
+            // the sequence is read here, once, at most the `len` it declares, into the
+            // list its column is built from (a slot a cell), its cells priced like a list's
+            let list = listed_rows(v, Some(len), "sequence")?;
+            let slots = (list.len() as u128).saturating_mul(LIST_SLOT as u128);
+            let (budget, read) = sequence_budget(list.len(), list.get_item(0).ok(), list.iter(), slots)?;
+            return Ok(Self::sequence(SequenceCells::Read(list), "sequence", budget, read));
         }
         Err(unplannable(v)?)
     }
 
     /// A sequence plan whose cells `budget` priced (their text too, when `read`).
-    fn sequence(v: &Bound<'py, PyAny>, source: &'static str, budget: ColumnBudget, read: bool) -> Self {
+    fn sequence(cells: SequenceCells<'py>, source: &'static str, budget: ColumnBudget, read: bool) -> Self {
         let extent = Extent::rows(budget.rows);
         let extent = if read { extent.with_text(budget.retained) } else { extent };
-        Self::Sequence { v: v.clone(), source, extent, budget }
+        Self::Sequence { cells, source, extent, budget }
     }
 }
 
@@ -550,19 +581,26 @@ impl ColumnPlan for PyColumnPlan<'_> {
         }
     }
 
-    /// A volas `Series`, a `range`, a tuple and an Arrow array cannot change (a tuple's
-    /// cells are checked as they are built, by the bytes they were priced at).
+    /// A volas `Series`, a `range`, a tuple, a sequence's list read while planning and an
+    /// Arrow array cannot change (a tuple's cells are checked as they are built, by the
+    /// bytes they were priced at).
     fn check_source(&self) -> PyResult<()> {
         match self {
             Self::Masked(plan) => plan.check_source(),
             Self::Pandas(plan) => plan.check_source(),
-            Self::PlainNdarray { array, extent, .. } => extent.check_array("NumPy array", array),
-            Self::ArrayLike { v, extent, .. } => {
+            Self::PlainNdarray { array, ty, extent, .. } => {
+                check_type("NumPy array", array.as_any(), ty)?;
+                extent.check_array("NumPy array", array)
+            }
+            Self::ArrayLike { v, ty, extent, .. } => {
+                check_type("array-like", v, ty)?;
                 let now = Extent::new(declared_cells(v)?.unwrap_or(0), array_like_layout(v)?);
                 extent.check("array-like", now)
             }
-            Self::Sequence { v, source, extent, .. } => extent.check_rows(source, declared_cells(v)?.unwrap_or(0)),
-            Self::Borrowed(_) | Self::Arrow { .. } | Self::Range { .. } => Ok(()),
+            Self::Sequence { cells: SequenceCells::List(list), source, extent, .. } => {
+                extent.check_rows(source, list.len())
+            }
+            Self::Sequence { .. } | Self::Borrowed(_) | Self::Arrow { .. } | Self::Range { .. } => Ok(()),
         }
     }
 
@@ -575,15 +613,21 @@ impl ColumnPlan for PyColumnPlan<'_> {
                 .into_column(volas_arrow::ImportOptions { copy: true, max_bytes: Some(max_bytes) })
                 .map_err(crate::arrow::arrow_err),
             Self::PlainNdarray { array, extent, .. } => {
-                pyany_to_column_planned(array.as_any(), Some(PlannedSource::new("NumPy array", extent, max_bytes)))
+                let planned = Some(PlannedSource::new("NumPy array", extent, max_bytes));
+                plain_ndarray_to_column(&array, CoerceDepth::ROOT.descend()?, planned)
             }
-            Self::ArrayLike { v, extent, .. } => {
-                pyany_to_column_planned(&v, Some(PlannedSource::new("array-like", extent, max_bytes)))
+            Self::ArrayLike { v, route, extent, .. } => {
+                let route = route.ok_or_else(column_value_error)?;
+                route.read(&v, CoerceDepth::ROOT, Some(PlannedSource::new("array-like", extent, max_bytes)))
             }
-            Self::Sequence { v, source, extent, .. } => {
-                pyany_to_column_planned(&v, Some(PlannedSource::new(source, extent, max_bytes)))
+            Self::Sequence { cells, source, extent, .. } => {
+                let planned = Some(PlannedSource::new(source, extent, max_bytes));
+                match cells {
+                    SequenceCells::List(list) | SequenceCells::Read(list) => list_to_column(&list, planned),
+                    SequenceCells::Tuple(tuple) => list_to_column(&PyList::new(tuple.py(), tuple)?, planned),
+                }
             }
-            Self::Range { v, .. } => pyany_to_column(&v),
+            Self::Range { v, .. } => range_column(&v),
         }
     }
 }

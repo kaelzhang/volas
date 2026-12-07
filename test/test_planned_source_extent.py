@@ -143,9 +143,10 @@ def test_a_list_grown_in_place_is_refused():
     assert outcome(setup) == grown('Python list')
 
 
-def test_a_sequence_grown_in_place_is_refused():
+def test_a_sequence_grown_in_place_after_it_was_read_is_built_from_the_items_read():
+    # a sequence is read once, while it is planned: growing it afterwards adds no row
     setup = 'col = collections.UserList(range(n))\ndef change(): col.extend(range(N - n))'
-    assert outcome(setup) == grown('sequence')
+    assert outcome(setup, 'volas.DataFrame({"a": col}, index=Later(n))') == f'built {N}'
 
 
 ARRAY_LIKE = '''

@@ -143,9 +143,16 @@ Commit `df389c3` (`fix(python)!`).
   `object` or `string[python]` column) raises `ValueError` ("… values changed from P to
   B bytes after admission") when its text outgrew the price, and a source yielding past
   its admitted rows raises `ValueError` ("… changed from N to more than N rows after
-  admission") at the first extra item.
+  admission") at the first extra item. A build executes the route its plan decided: an
+  input read in place whose type changed meanwhile (an array whose `__class__` was
+  reassigned) raises `ValueError` ("… changed type after admission"), as does a pandas
+  column whose `to_numpy()` hands back anything but a NumPy array; an Arrow array,
+  masked array or pandas object an input turned into is not read. A sequence (other
+  than a list or a tuple) is read once, while the frame is planned: an iteration that
+  runs only once builds, and changes made to it afterwards are not seen.
 - To do: give a column a length (`list(values)` or `numpy.asarray(values)`), and do not
-  change a column's values while the frame is being built.
+  change a column's values while the frame is being built. See
+  [How a frame admits its inputs](frame-input-admission.md).
 
 ### Bounded frames keep every computed column equal to the unbounded history
 
