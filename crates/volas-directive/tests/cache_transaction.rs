@@ -181,3 +181,90 @@ fn a_declined_replay_publication_keeps_the_cached_column() {
     assert_eq!(df.column(name).unwrap().as_f64().unwrap(), &[-10., -10., -10., 3., 4., 5., 6., 7.]);
     assert!(df.has_computed_pending(name, 4));
 }
+
+/// A recurrence whose warm-up has not seeded it yet keeps one live session: the first
+/// cache holds it live, a row with a missing input advances that session in place, and
+/// it never becomes state words. Each row equals a fresh compute bit for bit, the
+/// carried words equal a fresh capture, and every step allocates nothing.
+#[test]
+fn an_unseeded_recurrence_keeps_one_live_session() {
+    for name in ["ema:5", "atr:5"] {
+        let node = parse(name).unwrap();
+        let mut closes = vec![2.0, 4.0, 6.0];
+        let mut df = bars(closes.clone());
+        cache(&mut df, name);
+        assert!(df.computed_resume_buffer(name).unwrap().words().is_none(), "{name}: the first cache holds a live session");
+        for row in 3..6 {
+            closes.push(f64::NAN);
+            df.append(&bars(vec![f64::NAN])).unwrap();
+            let (stepped, calls, _) = allocation::measure(|| advance_cached_session(&mut df, None, name, &node, (row, 0)));
+            let expected = volas_directive::execute(&bars(closes.clone()), &node).unwrap().get_f64(row);
+            assert_eq!(stepped.unwrap().map(f64::to_bits), Some(expected.to_bits()), "{name} row {row}");
+            assert_eq!(calls, 0, "{name} row {row}: an unseeded step allocates nothing");
+            let state = df.computed_resume_buffer(name).unwrap();
+            assert!(state.words().is_none(), "{name} row {row}: one live session");
+            assert_eq!(df.computed_state_bytes(name), state.allocated_bytes(), "{name}: the row before is its record");
+        }
+        let continuation = df.continuation().unwrap();
+        let column = &continuation.computed[0];
+        let fresh = |end| volas_directive::exec::initial_state(&bars(closes.clone()), &node, end).unwrap().unwrap();
+        let bits = |words: &[f64]| words.iter().map(|word| word.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&column.state.as_ref().unwrap().1), bits(&fresh(6)), "{name}");
+        assert_eq!(column.state_before_last.as_deref().map(bits), Some(bits(&fresh(5))), "{name}");
+    }
+}
+
+/// Through the frame runtime's refresh, a recurrence keeps one live session from its
+/// warm-up through its seed, with missing inputs on either side; once seeded, a step
+/// (a missing input included) allocates nothing.
+#[test]
+fn a_recurrence_keeps_one_live_session_through_its_warm_up() {
+    use volas_directive::frame_runtime::{refresh_cached, PreparedCache};
+    let closes: Vec<f64> = (0..24).map(|i| if i % 4 == 3 { f64::NAN } else { 100.0 + f64::from(i % 7) }).collect();
+    for name in ["ema:5", "atr:5"] {
+        let mut df = bars(closes[..3].to_vec());
+        let node = Arc::new(volas_directive::bind_frame(&parse(name).unwrap(), &|column| ["high", "low", "close"].contains(&column), name).unwrap());
+        PreparedCache::prepare(&df, &node, name, 0).unwrap().publish(&mut df).unwrap();
+        for row in 3..24 {
+            df.append(&bars(vec![closes[row]])).unwrap();
+            let ((published, result), calls, _) = allocation::measure(|| refresh_cached(&mut df, Some(name), None));
+            result.unwrap();
+            assert!(published && !df.has_stale_computed(), "{name} row {row}");
+            let expected = volas_directive::execute(&bars(closes[..=row].to_vec()), &node).unwrap().get_f64(row);
+            assert_eq!(df.column(name).unwrap().get_f64(row).to_bits(), expected.to_bits(), "{name} row {row}");
+            let state = df.computed_resume_buffer(name).unwrap();
+            assert!(state.words().is_none(), "{name} row {row}: one live session");
+            if row >= 12 {
+                assert_eq!(calls, 0, "{name} row {row}: a seeded step allocates nothing");
+            }
+        }
+    }
+}
+
+/// A recurrence carried as frozen words, as a replay or an unpickled frame leaves it,
+/// becomes one live session at its first step, seeded or in its warm-up; its next step
+/// advances that session in place and allocates nothing.
+#[test]
+fn frozen_recurrence_words_become_one_live_session_at_the_first_step() {
+    for (name, mut closes) in [("ema:3", vec![2.0, 4.0, 6.0, 8.0]), ("ema:5", vec![2.0, 4.0, 6.0])] {
+        let node = parse(name).unwrap();
+        let mut df = bars(closes.clone());
+        cache(&mut df, name);
+        let rows = closes.len();
+        let words = |end| volas_directive::exec::initial_state(&df, &node, end).unwrap().unwrap();
+        let (state, before) = (words(rows), words(rows - 1));
+        df.set_computed_states(name, Some(state), Some(before)).unwrap();
+        assert!(df.computed_resume_buffer(name).unwrap().words().is_some(), "{name}: frozen words");
+        for row in rows..rows + 2 {
+            closes.push(f64::NAN);
+            df.append(&bars(vec![f64::NAN])).unwrap();
+            let (stepped, calls, _) = allocation::measure(|| advance_cached_session(&mut df, None, name, &node, (row, 0)));
+            let expected = volas_directive::execute(&bars(closes.clone()), &node).unwrap().get_f64(row);
+            assert_eq!(stepped.unwrap().map(f64::to_bits), Some(expected.to_bits()), "{name} row {row}");
+            assert!(df.computed_resume_buffer(name).unwrap().words().is_none(), "{name} row {row}: one live session");
+            if row > rows {
+                assert_eq!(calls, 0, "{name} row {row}: the live session steps in place");
+            }
+        }
+    }
+}

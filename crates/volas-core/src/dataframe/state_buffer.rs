@@ -84,16 +84,30 @@ pub trait LiveState: Copy + Send + Sync + 'static {
     fn previous(&self) -> Option<Self> {
         None
     }
+
+    /// The storage this activity keeps beside its header: none by default.
+    fn storage_len(&self) -> usize {
+        0
+    }
+
+    /// Fill a new copy's storage from the words of the state this activity was opened
+    /// from, when that state is not a session of this type.
+    fn seed_storage(&self, _words: &[f64], _storage: &mut [Self::Item]) {}
 }
 
 trait ErasedState: Any + Send + Sync {
     fn snapshot_len(&self) -> usize;
     fn write_snapshot(&self, row: Row, output: &mut [f64]);
     fn has_previous(&self) -> bool;
+    fn commit_staged(&mut self) -> bool;
+    fn discard_staged(&mut self);
 }
 
+/// A live activity: its header at the last row, the header a step decided for the next
+/// row (committed only when the row is published), and its storage.
 struct LiveBuffer<T: LiveState> {
     state: Option<T>,
+    staged: Option<T>,
     storage: Vec<T::Item>,
 }
 
@@ -118,44 +132,73 @@ impl<T: LiveState> ErasedState for LiveBuffer<T> {
         self.at(row).expect("projected state").write_snapshot(&self.storage, output);
     }
     fn has_previous(&self) -> bool { self.state.is_some_and(|state| state.previous().is_some()) }
+    fn commit_staged(&mut self) -> bool {
+        let Some(next) = self.staged.take() else { return false };
+        self.state = Some(next);
+        true
+    }
+    fn discard_staged(&mut self) { self.staged = None; }
 }
 
-/// Frozen-format state words held live: one half of the storage holds the words of
-/// the last row, the other those of the row before when `previous`. A step writes the
-/// next row's words into the other half and flips, so the words advance in place and
-/// the row before stays the session's own record. They read as words
-/// ([`StateBuffer::words`]) like frozen ones.
+/// An exclusive live session open for one step: its activity at the row its handle
+/// describes, its storage, and the slot the step stages the next row's activity in.
+pub(crate) struct Staging<'a, T: LiveState> {
+    pub(crate) session: T,
+    pub(crate) storage: &'a mut [T::Item],
+    pub(crate) staged: &'a mut Option<T>,
+}
+
+/// Frozen-format state words held live in three regions of one storage: the last
+/// row's words, the words of the row before when the session keeps that record, and a
+/// spare region. A step writes the next row's words into the spare region only, so a
+/// step that declines leaves both rows as they were; once the row is published the
+/// spare region holds the last row and the former last row is its record. They read as
+/// words ([`StateBuffer::words`]) like frozen ones.
 #[derive(Clone, Copy)]
 pub(crate) struct WordSession {
     len: usize,
-    second: bool,
-    previous: bool,
+    current: u8,
+    previous: Option<u8>,
 }
 
 impl WordSession {
-    /// A session holding `words` (in the first half of `storage`, twice their length).
+    /// The regions of one session's storage.
+    pub(crate) const REGIONS: usize = 3;
+
+    /// A session holding `words` (in the first region of `storage`, three times their length).
     pub(crate) fn seed(words: &[f64], storage: &mut [f64]) -> Self {
         storage[..words.len()].copy_from_slice(words);
-        Self { len: words.len(), second: false, previous: false }
+        Self { len: words.len(), current: 0, previous: None }
     }
 
-    fn at(self) -> usize {
-        if self.second { self.len } else { 0 }
+    fn at(self, region: u8) -> usize {
+        usize::from(region) * self.len
     }
 
     fn current(self, storage: &[f64]) -> &[f64] {
-        &storage[self.at()..self.at() + self.len]
+        &storage[self.at(self.current)..self.at(self.current) + self.len]
     }
 
-    /// The last row's words and the other half, which a step writes the next row into.
-    pub(crate) fn halves(self, storage: &mut [f64]) -> (&[f64], &mut [f64]) {
-        let (first, second) = storage.split_at_mut(self.len);
-        if self.second { (second, first) } else { (first, second) }
+    /// The region that is neither the last row nor its record.
+    fn spare(self) -> u8 {
+        (0..).find(|&region| region != self.current && Some(region) != self.previous).expect("three regions")
     }
 
-    /// The other half now holds the last row; the former last row is its record.
-    pub(crate) fn advance(&mut self) {
-        (self.second, self.previous) = (!self.second, true);
+    /// The last row's words and the spare region, which a step writes the next row into.
+    pub(crate) fn split(self, storage: &mut [f64]) -> (&[f64], &mut [f64]) {
+        let (current, spare) = (self.at(self.current), self.at(self.spare()));
+        if current < spare {
+            let (head, tail) = storage.split_at_mut(spare);
+            (&head[current..current + self.len], &mut tail[..self.len])
+        } else {
+            let (head, tail) = storage.split_at_mut(current);
+            (&tail[..self.len], &mut head[spare..spare + self.len])
+        }
+    }
+
+    /// The session once the spare region holds the next row: the last row becomes its record.
+    pub(crate) fn advanced(self) -> Self {
+        Self { current: self.spare(), previous: Some(self.current), ..self }
     }
 }
 
@@ -171,7 +214,7 @@ impl LiveState for WordSession {
     }
 
     fn previous(&self) -> Option<Self> {
-        self.previous.then_some(Self { second: !self.second, previous: false, ..*self })
+        self.previous.map(|current| Self { current, previous: None, ..*self })
     }
 }
 
@@ -297,39 +340,62 @@ impl StateBuffer {
         self.0.identity() == other.0.identity()
     }
 
-    /// Place `session` in this exclusive allocation as its last row. Returns the
-    /// prior contents and row so a failed transaction can restore them exactly.
-    pub(crate) fn enter_live<T: LiveState>(&mut self, session: T) -> Option<(T, bool)> {
-        let previous = self.1 == Row::Previous;
-        let slot = self.live_mut::<T>()?.state.as_mut()?;
-        let prior = std::mem::replace(slot, session);
-        self.1 = Row::Last;
-        Some((prior, previous))
+    /// An exclusive live session of type `T`, open for a step to stage its next row.
+    /// `None` when the state is shared, frozen or another activity.
+    pub(crate) fn staging<T: LiveState>(&mut self) -> Option<Staging<'_, T>> {
+        let row = self.1;
+        let buffer = self.live_mut::<T>()?;
+        let session = buffer.at(row)?;
+        Some(Staging { session, storage: &mut buffer.storage, staged: &mut buffer.staged })
     }
 
-    /// Undo [`enter_live`](Self::enter_live) after a failed transaction.
-    pub(crate) fn restore_live<T: LiveState>(&mut self, (prior, previous): (T, bool)) {
-        *self.live_mut::<T>().and_then(|buffer| buffer.state.as_mut()).expect("entered live state") = prior;
-        self.1 = if previous { Row::Previous } else { Row::Last };
+    /// Commit a staged activity as the last row. `false` when none was staged.
+    pub(crate) fn commit_staged(&mut self) -> bool {
+        let committed = self.erased_mut().is_some_and(|buffer| buffer.commit_staged());
+        if committed {
+            self.1 = Row::Last;
+        }
+        committed
     }
 
-    /// Copy a session that is shared or frozen into a new exclusive slot, admitted
-    /// with the committed state still resident.
+    /// Drop a staged activity: the session stays at the row it described.
+    pub(crate) fn discard_staged(&mut self) {
+        if let Some(buffer) = self.erased_mut() {
+            buffer.discard_staged();
+        }
+    }
+
+    /// The storage of a live session of type `T`, shared or not.
+    pub(crate) fn live_storage<T: LiveState>(&self) -> Option<&[T::Item]> {
+        let StateStorage::Live { buffer, .. } = self.0.get() else { return None; };
+        Some(&(buffer.as_ref() as &dyn Any).downcast_ref::<LiveBuffer<T>>()?.storage)
+    }
+
+    /// Copy `session`, opened from a state that is shared, frozen or another activity,
+    /// into a new exclusive slot admitted with that state still resident. Its storage
+    /// is the shared session's own, or is seeded from the state's words.
     #[cold]
     #[inline(never)]
-    pub(crate) fn stage_shared_copy<T: LiveState<Item = ()>>(
-        slot: &mut Option<Self>, session: T, resident: u128,
-    ) -> Result<()> {
-        let bytes = Self::stage_bytes::<T>(slot, 0)?;
-        let mut workspace = StateWorkspace::admit_host("live continuation state", resident, bytes)?;
-        Self::stage_live(slot, 0, &mut workspace, |_| session)?;
+    pub(crate) fn stage_copy<T: LiveState>(slot: &mut Option<Self>, session: T, source: &Self, resident: u128) -> Result<()> {
+        let count = session.storage_len();
+        let bytes = Self::stage_bytes::<T>(slot, count)?;
+        let words = match source.live_storage::<T>() {
+            Some(_) => None,
+            None if count == 0 => None,
+            // A state of another form encodes its words for the new session's storage.
+            None => Some(source.snapshot(resident, &mut MemoryBudget::host_default())?),
+        };
+        let encoded = words.as_ref().map_or(0, |words| if source.words().is_some() { 0 } else { words.len() as u128 * 8 });
+        let mut workspace = StateWorkspace::admit_host("live continuation state", resident + encoded, bytes)?;
+        Self::stage_live(slot, count, &mut workspace, |storage| {
+            match (source.live_storage::<T>(), &words) {
+                (Some(shared), _) => storage.copy_from_slice(shared),
+                (None, Some(words)) => session.seed_storage(words, storage),
+                (None, None) => {}
+            }
+            session
+        })?;
         Ok(())
-    }
-
-    /// The session this transaction advances in place and its storage.
-    pub(crate) fn live_parts<T: LiveState>(&mut self) -> (&mut T, &mut [T::Item]) {
-        let buffer = self.live_mut::<T>().expect("entered live state");
-        (buffer.state.as_mut().expect("entered live state"), &mut buffer.storage)
     }
 
     /// Bytes in the holder and the inline header of a fixed-size activity.
@@ -391,7 +457,7 @@ impl StateBuffer {
             // Allocate both holders before running the initializer. The
             // temporary header cannot escape uninitialized.
             let bytes = Self::live_bytes::<T>() as u128 + vec_bytes(&storage);
-            let buffer = reservation.alloc_box(LiveBuffer { state: None::<T>, storage })?;
+            let buffer = reservation.alloc_box(LiveBuffer { state: None::<T>, staged: None, storage })?;
             let state = reservation.share(StateStorage::Live { buffer, bytes })?;
             let mut candidate = Self(state, Row::Last);
             let buffer = candidate.live_mut::<T>().expect("new exclusive state slot");
@@ -401,6 +467,7 @@ impl StateBuffer {
             let state = slot.as_mut().expect("exclusive state slot");
             state.1 = Row::Last;
             let buffer = state.live_mut::<T>().expect("exclusive state slot");
+            buffer.staged = None;
             buffer.state = Some(init(&mut buffer.storage));
         }
         let buffer = slot.as_mut().and_then(Self::live_mut::<T>).expect("initialized state slot");
@@ -412,9 +479,19 @@ impl StateBuffer {
         self.0.is_released()
     }
 
+    /// The address of this allocation, observed without holding it.
+    #[cfg(test)]
+    pub(super) fn identity(&self) -> usize {
+        self.0.identity()
+    }
+
     fn live_mut<T: LiveState>(&mut self) -> Option<&mut LiveBuffer<T>> {
+        (self.erased_mut()? as &mut dyn Any).downcast_mut()
+    }
+
+    fn erased_mut(&mut self) -> Option<&mut dyn ErasedState> {
         let StateStorage::Live { buffer, .. } = self.0.get_mut()? else { return None; };
-        (buffer.as_mut() as &mut dyn Any).downcast_mut()
+        Some(buffer.as_mut())
     }
 }
 

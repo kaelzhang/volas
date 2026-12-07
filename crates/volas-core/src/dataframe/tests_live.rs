@@ -2,6 +2,7 @@
 //! before as its own record; every refusal restores the column and both endpoints.
 
 use super::*;
+use super::publish::CacheSession;
 use super::test_publish::Publish;
 use crate::materialization::StateWorkspace;
 
@@ -112,11 +113,11 @@ fn the_one_row_entry_refuses_a_name_that_is_not_a_cached_column() {
     }
 }
 
-/// A lent session advances by at most one row, and only its step decides what is
-/// published: a second step declines, a failure before the step hands the session
-/// back unchanged, and a failure after it still publishes the stepped row.
+/// A lent session advances by at most one row, and the entry publishes it only when
+/// the closure succeeds: a second step declines, and a failure before or after the
+/// step hands the session back unchanged, so the next advance resumes in place.
 #[test]
-fn a_session_advances_one_row_and_its_step_decides_the_publication() {
+fn a_session_advances_one_row_and_publishes_only_when_the_closure_succeeds() {
     let mut df = replaced(Column::f64(vec![1.0, 3.0, 7.0]));
     let published = df.advance_computed("c", |frame, session| {
         assert_eq!(session.step_live(frame, |state| state.live::<Total>(), add)?, Some(8.0));
@@ -134,13 +135,82 @@ fn a_session_advances_one_row_and_its_step_decides_the_publication() {
     assert_eq!(carried(&df), before);
 
     let after = df.advance_computed("c", |frame, session| {
-        session.step_live(frame, |state| state.live::<Total>(), add)?;
+        assert_eq!(session.step_live(frame, |state| state.live::<Total>(), add)?, Some(8.0));
         Err(VolasError::Value("after the step".into()))
     });
     assert!(matches!(after, Err(VolasError::Value(_))));
-    assert_eq!(df.column("c").unwrap().as_f64().unwrap(), &[1.0, 3.0, 8.0]);
-    assert!(!df.has_stale_computed());
+    assert_eq!(carried(&df), before, "an error publishes nothing");
+    assert!(df.has_stale_computed());
+    let identity = df.computed["c"].state.as_ref().unwrap().identity();
+    assert_eq!(df.advance_computed_live("c", |state| state.live::<Total>(), add).unwrap(), Some(8.0));
+    assert_eq!(df.computed["c"].state.as_ref().unwrap().identity(), identity, "the handed-back session advances in place");
     assert_eq!(df.computed_resume_buffer("c").unwrap().live::<Total>(), Some(Total { sum: 8.0, undo: Some(3.0) }));
+
+    // State words: a closure failing after its step leaves the words and their record.
+    let mut df = ema_words();
+    let append = |df: &mut DataFrame| {
+        df.append(&DataFrame::new(vec!["close".into()], vec![Column::f64(vec![5.0])], None).unwrap()).unwrap();
+    };
+    append(&mut df);
+    let step = |_: &DataFrame, prior: &[f64], _: usize, next: &mut [f64]| { next[0] = prior[0] + 1.0; Some(next[0]) };
+    assert_eq!(df.resume_computed_value("ema", step).unwrap(), Some(4.0));
+    append(&mut df);
+    let before = carried_words(&df);
+    let after = df.advance_computed("ema", |frame, session| {
+        assert_eq!(session.step_words(frame, step)?, Some(5.0));
+        Err(VolasError::Value("after the step".into()))
+    });
+    assert!(matches!(after, Err(VolasError::Value(_))));
+    assert_eq!(carried_words(&df), before, "an error publishes nothing");
+    assert_eq!(df.resume_computed_value("ema", step).unwrap(), Some(5.0));
+    assert_eq!(carried_words(&df), "Some([5.0]) Some([4.0]) 5 [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]");
+}
+
+/// A closure that panics, before or after its step, hands the lent session back
+/// unchanged: the column keeps its continuation and the next advance resumes in place.
+#[test]
+fn a_panicking_closure_hands_the_session_back_unchanged() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    for after_step in [false, true] {
+        let mut df = replaced(Column::f64(vec![1.0, 3.0, 7.0]));
+        let before = carried(&df);
+        let identity = df.computed["c"].state.as_ref().unwrap().identity();
+        // Each closure ends in its panic: no line of it runs after that.
+        let advance = |frame: &DataFrame, session: &mut CacheSession<'_>| -> Result<()> {
+            if after_step { session.step_live(frame, |state| state.live::<Total>(), add)?; } panic!("the closure panics") };
+        let unwound = catch_unwind(AssertUnwindSafe(|| df.advance_computed("c", advance)));
+        assert!(unwound.is_err());
+        assert_eq!(carried(&df), before, "after_step={after_step}");
+        assert_eq!(df.advance_computed_live("c", |state| state.live::<Total>(), add).unwrap(), Some(8.0));
+        assert_eq!(df.computed["c"].state.as_ref().unwrap().identity(), identity, "after_step={after_step}: the next advance resumes in place");
+
+        let mut df = ema_words();
+        let append = |df: &mut DataFrame| {
+            df.append(&DataFrame::new(vec!["close".into()], vec![Column::f64(vec![5.0])], None).unwrap()).unwrap();
+        };
+        append(&mut df);
+        let step = |_: &DataFrame, prior: &[f64], _: usize, next: &mut [f64]| { next[0] = prior[0] + 1.0; Some(next[0]) };
+        assert_eq!(df.resume_computed_value("ema", step).unwrap(), Some(4.0));
+        append(&mut df);
+        let before = carried_words(&df);
+        let identity = df.computed["ema"].state.as_ref().unwrap().identity();
+        let advance = |frame: &DataFrame, session: &mut CacheSession<'_>| -> Result<()> {
+            if after_step { session.step_words(frame, step)?; } panic!("the closure panics") };
+        let unwound = catch_unwind(AssertUnwindSafe(|| df.advance_computed("ema", advance)));
+        assert!(unwound.is_err());
+        assert_eq!(carried_words(&df), before, "after_step={after_step}");
+        assert_eq!(df.resume_computed_value("ema", step).unwrap(), Some(5.0));
+        assert_eq!(df.computed["ema"].state.as_ref().unwrap().identity(), identity, "after_step={after_step}: the next advance resumes in place");
+    }
+}
+
+/// The carried words of `ema`, their row and the column.
+fn carried_words(df: &DataFrame) -> String {
+    let meta = &df.computed["ema"];
+    let words = |state: &Option<StateBuffer>| {
+        state.as_ref().map(|state| state.snapshot(0, &mut crate::MemoryBudget::host_default()).unwrap().to_vec())
+    };
+    format!("{:?} {:?} {} {:?}", words(&meta.state), words(&meta.state_before_last), meta.state_at, df.column("ema").unwrap().as_f64().unwrap())
 }
 
 #[test]
@@ -165,7 +235,8 @@ fn ema_words() -> DataFrame {
 /// State words advance in a live word session: the first step copies the frozen words
 /// once, and the row before stays the session's own record. A later step copies the
 /// session again only when another owner holds it (a test observer counts as one); that
-/// owner keeps its own words. A declined step leaves both endpoints as they were.
+/// owner keeps its own words. A step writes the next row into spare words, never over
+/// the row before: one that writes and then declines leaves both endpoints as they were.
 #[test]
 fn a_word_session_is_copied_only_while_another_owner_holds_it() {
     let words = |state: &Option<StateBuffer>| {
@@ -194,9 +265,12 @@ fn a_word_session_is_copied_only_while_another_owner_holds_it() {
             add_row(&mut df);
             let output = df.resume_computed_value("ema", |_, prior, _, next| {
                 assert_eq!(prior, &[4.0]);
-                // An exclusive session writes the next row over its record in place.
-                assert_eq!(std::ptr::eq(next.as_ptr(), record), sharing == 0);
-                success.then(|| { next[0] = 5.0; 5.0 })
+                // An exclusive session writes the next row beside its record, in place.
+                assert!(!std::ptr::eq(next.as_ptr(), record), "the row before is never the step's buffer");
+                let offset = (next.as_ptr() as usize).abs_diff(record as usize);
+                assert_eq!(offset <= 2 * size_of::<f64>(), sharing == 0, "an exclusive session has no copy");
+                next[0] = 5.0;
+                success.then_some(5.0)
             }).unwrap();
             assert_eq!(output, success.then_some(5.0));
             let metadata = df.computed.get("ema").unwrap();

@@ -479,16 +479,59 @@ mod tests {
         assert_eq!(encodes(), 1);
         assert_eq!(snapshot(slot.as_ref().unwrap())[0], 3.0);
         let held = slot.as_ref().unwrap().clone();
-        assert!(slot.as_mut().unwrap().enter_live(Activity(9.0)).is_none(), "a shared session is not entered");
+        assert!(slot.as_mut().unwrap().staging::<Activity>().is_none(), "a shared session is not staged in place");
         drop(held);
-        let state = slot.as_mut().unwrap();
-        let (prior, previous) = state.enter_live(Activity(4.0)).unwrap();
-        assert_eq!((prior.0, previous), (3.0, false));
-        let reused = state.live_parts::<Activity>().0 as *mut Activity;
-        assert_eq!(separate, reused);
+        let crate::dataframe::state_buffer::Staging { session: prior, staged, .. } = slot.as_mut().unwrap().staging::<Activity>().unwrap();
+        assert_eq!(prior.0, 3.0);
+        let staged_at = std::ptr::from_mut(staged);
+        *staged = Some(Activity(4.0));
         assert_eq!(encodes(), 2);
-        assert_eq!(snapshot(slot.as_ref().unwrap())[0], 4.0);
+        assert_eq!(snapshot(slot.as_ref().unwrap())[0], 3.0, "a staged activity is not the last row yet");
+        slot.as_mut().unwrap().discard_staged();
+        assert!(!slot.as_mut().unwrap().commit_staged(), "a discarded activity is not committed");
+        *slot.as_mut().unwrap().staging::<Activity>().unwrap().staged = Some(Activity(4.0));
+        assert!(slot.as_mut().unwrap().commit_staged());
+        let reused = std::ptr::from_mut(slot.as_mut().unwrap().staging::<Activity>().unwrap().staged);
+        assert_eq!(staged_at, reused, "the activity is committed in its own allocation");
         assert_eq!(encodes(), 3);
+        assert_eq!(snapshot(slot.as_ref().unwrap())[0], 4.0);
+        assert_eq!(encodes(), 4);
+    }
+
+    /// An activity that keeps storage beside its header and seeds it from no words.
+    #[derive(Clone, Copy)]
+    struct Tape;
+
+    impl LiveState for Tape {
+        type Item = f64;
+
+        fn snapshot_len(&self) -> usize { 2 }
+
+        fn write_snapshot(&self, storage: &[f64], output: &mut [f64]) { output.copy_from_slice(storage); }
+
+        fn storage_len(&self) -> usize { 2 }
+    }
+
+    /// A copied session takes the storage of the shared session it copies; one opened
+    /// from a state of another form seeds it from that state's words (by default, not at
+    /// all: it starts at its default).
+    #[test]
+    fn a_copied_session_takes_its_storage_from_its_source() {
+        let snapshot = |state: &StateBuffer| state.snapshot(0, &mut MemoryBudget::host_default()).unwrap().into_owned();
+        let mut shared = None;
+        let bytes = StateBuffer::stage_bytes::<Tape>(&mut shared, 2).unwrap();
+        let mut workspace = StateWorkspace::admit("tape", 0, bytes, &mut MemoryBudget::host_default()).unwrap();
+        StateBuffer::stage_live(&mut shared, 2, &mut workspace, |storage| { storage.copy_from_slice(&[5.0, 6.0]); Tape }).unwrap();
+        let shared = shared.unwrap();
+        let held = shared.clone();
+        let mut copy = None;
+        StateBuffer::stage_copy(&mut copy, Tape, &held, 0).unwrap();
+        assert_eq!(snapshot(copy.as_ref().unwrap()), [5.0, 6.0]);
+        assert!(!copy.unwrap().same_allocation(&shared));
+        let frozen = StateBuffer::try_from(vec![1.0, 2.0]).unwrap();
+        let mut copy = None;
+        StateBuffer::stage_copy(&mut copy, Tape, &frozen, 0).unwrap();
+        assert_eq!(snapshot(copy.as_ref().unwrap()), [0.0, 0.0]);
     }
 
     #[test]

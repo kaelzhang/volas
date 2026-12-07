@@ -145,9 +145,10 @@ pub struct CacheWindow {
 /// Advance cached column `name` of `frame` by its next row, `position` (the row and
 /// where its history starts, in `led`'s rows when given: the frame preceded by rows
 /// of its lead). The core lends the column's continuation for this one call
-/// ([`DataFrame::advance_computed`]): a recurrence advances its live session in
-/// place, any other continuation its state words in place, and the row is published
-/// with it. `None` when the column has no row to advance or the step declines.
+/// ([`DataFrame::advance_computed`]): a recurrence advances its live session (a
+/// warm-up included), any other continuation its state words, each in place, and the
+/// row is published with it. `None` when the column has no row to advance or the
+/// step declines.
 #[doc(hidden)]
 pub fn advance_cached(
     frame: &mut DataFrame, name: &str, node: &Ast, position: (usize, usize), led: Option<&DataFrame>,
@@ -157,15 +158,15 @@ pub fn advance_cached(
     frame.advance_computed(name, |frame, session| {
         work(1);
         let input = led.unwrap_or(frame);
-        let stepped = match &live {
-            Some(crate::exec::LiveRow::Smoothing(row)) => session.step_live(input, |state| row.open(state), |_, live| row.advance(live))?,
-            Some(crate::exec::LiveRow::Volatility(row)) => session.step_live(input, |state| row.open(state), |_, live| row.advance(live))?,
-            None => None,
-        };
-        if stepped.is_none() {
-            session.step_words(input, |input, prev, _, next| step_row(input, node, prev, position, next))?;
+        // One step, and nothing after it: a recurrence advances its live session alone
+        // (a warm-up included), any other continuation its state words.
+        match &live {
+            Some(crate::exec::LiveRow::Smoothing(row)) => session.step_live(input, |state| row.open(state), |_, live| row.advance(live)),
+            Some(crate::exec::LiveRow::Volatility(row)) => session.step_live(input, |state| row.open(state), |_, live| row.advance(live)),
+            Some(crate::exec::LiveRow::Unavailable) => Ok(None),
+            None => session.step_words(input, |input, prev, _, next| step_row(input, node, prev, position, next)),
         }
-        Ok(())
+        .map(drop)
     })
 }
 
@@ -690,7 +691,13 @@ fn prepare_resume(
             pending = Some(checkpoint_from_words(input, node, &state, from, whole)?);
         }
     }
-    let states = StateBuffer::word_pair([Some(state), Some(before)], resident + output.storage_bytes())?;
+    // A recurrence keeps its live session whichever way it resumed.
+    let resident = resident + output.storage_bytes();
+    let states = if live {
+        crate::exec::resumed_endpoints(node, state, before, resident)?
+    } else {
+        StateBuffer::word_pair([Some(state), Some(before)], resident)?
+    };
     Ok(Some(PreparedResume { output, states, pending }))
 }
 

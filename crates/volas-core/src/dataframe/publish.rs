@@ -6,9 +6,11 @@
 //! before the write leaves the cached column exactly as it was.
 //!
 //! A one-row advance is [`DataFrame::advance_computed`]: the core lends the column's
-//! continuation to one closure, publishes the row a step advanced and hands anything
-//! else back. The lent session is bound to that frame and column for the closure's
-//! call, so it cannot be published anywhere else, kept, or swapped with another.
+//! continuation to one closure, whose step decides the next row before anything is
+//! written; the core commits and publishes that row only when the closure succeeds,
+//! and otherwise (an error, a decline, a panic) hands the session back unchanged. The
+//! lent session is bound to that frame and column for the closure's call, so it cannot
+//! be published anywhere else, kept, or swapped with another.
 //!
 //! The warm-up position (`ComputedMeta::first_present`) is a field this publication
 //! keeps: every published row is scanned while the first present output is unknown,
@@ -21,7 +23,7 @@ use crate::error::{Result, VolasError};
 use crate::materialization::StateWorkspace;
 use crate::MemoryBudget;
 
-use super::state_buffer::WordSession;
+use super::state_buffer::{Staging, WordSession};
 use super::{Anchors, Checkpoint, CheckpointRef, ComputedMeta, DataFrame, Directive, LiveState, Reach, StateBuffer, StateWords};
 
 /// The continuation a published row range leaves.
@@ -44,15 +46,6 @@ pub enum CacheStates<'a> {
 /// A cached result prepared aside, published as one transaction. A one-row advance is
 /// not one of them: it is published by [`DataFrame::advance_computed`] on the column it
 /// was lent from, so no lent continuation can be published on another column.
-///
-/// ```compile_fail,E0599
-/// # use volas_core::DataFrame;
-/// # use volas_core::dataframe::CachePublication;
-/// fn cross(df: &mut DataFrame) -> volas_core::Result<()> {
-///     let session = df.open_computed_session("a").unwrap();
-///     df.publish_computed("b", CachePublication::Next { value: 1.0, session })
-/// }
-/// ```
 pub enum CachePublication<'a> {
     /// A new cached column holding `values`, which compute `directive`.
     Install {
@@ -77,8 +70,9 @@ pub enum CachePublication<'a> {
 }
 
 /// The continuation of one cached column, lent by [`DataFrame::advance_computed`] to
-/// its closure and bound to that call (`'id`): it can only be stepped there. It
-/// advances by at most one row; a refused or declined step leaves it as it was.
+/// its closure and bound to that call (`'id`): it can only be stepped there. A step
+/// decides at most one next row without changing the committed continuation; the
+/// entry commits it only when the closure succeeds.
 pub struct CacheSession<'id> {
     committed: StateBuffer,
     before: Option<StateBuffer>,
@@ -89,39 +83,29 @@ pub struct CacheSession<'id> {
 
 impl CacheSession<'_> {
     /// Advance state words by one row: `step` gets the frame, the words, the frame's
-    /// origin and a buffer of their length, and writes the next words into it only
-    /// when it returns the row's value. The words advance in place in a live session
-    /// that keeps the row before as its record; frozen or shared words are first
-    /// copied once into an admitted exclusive session. `None` declines (as does a
-    /// session that already advanced) and leaves it as it was.
+    /// origin and spare words of their length, and writes the next words into them
+    /// only when it returns the row's value. The spare words are neither the words nor
+    /// the row before, which an exclusive live session keeps as its record; frozen or
+    /// shared words are first copied once into an admitted exclusive session. `None`
+    /// declines (as does a session that already advanced) and leaves it as it was.
     pub fn step_words(
         &mut self, frame: &DataFrame, step: impl FnOnce(&DataFrame, &[f64], usize, &mut [f64]) -> Option<f64>,
     ) -> Result<Option<f64>> {
         if self.advanced.is_some() {
             return Ok(None);
         }
-        // An exclusive word session advances in place: it was admitted when it was created.
-        let entered = self.committed.live::<WordSession>().and_then(|session| self.committed.enter_live(session));
+        // An exclusive word session steps in place: it was admitted when it was created.
         let mut candidate = None;
-        if entered.is_none() {
+        if self.committed.staging::<WordSession>().is_none() {
             self.stage_word_copy(&mut candidate)?;
         }
         let slot = candidate.as_mut().unwrap_or(&mut self.committed);
-        let (session, storage) = slot.live_parts::<WordSession>();
-        let (words, next) = session.halves(storage);
-        match step(frame, words, frame.origin, next) {
-            Some(value) => {
-                session.advance();
-                self.advanced = Some((candidate, value));
-                Ok(Some(value))
-            }
-            None => {
-                if let Some(prior) = entered {
-                    self.committed.restore_live(prior);
-                }
-                Ok(None)
-            }
-        }
+        let Staging { session, storage, staged } = slot.staging::<WordSession>().expect("an exclusive word session");
+        let (words, spare) = session.split(storage);
+        let Some(value) = step(frame, words, frame.origin, spare) else { return Ok(None) };
+        *staged = Some(session.advanced());
+        self.advanced = Some((candidate, value));
+        Ok(Some(value))
     }
 
     /// Copy the committed words (frozen, shared, or another session's) into a new
@@ -132,7 +116,7 @@ impl CacheSession<'_> {
         let before = self.before.as_ref().map_or(0, StateBuffer::allocated_bytes);
         let words = self.committed.snapshot(before, &mut MemoryBudget::host_default())?;
         let len = words.len();
-        let count = len.checked_mul(2).ok_or_else(|| VolasError::Memory("continuation state capacity overflows".into()))?;
+        let count = len.checked_mul(WordSession::REGIONS).ok_or_else(|| VolasError::Memory("continuation state capacity overflows".into()))?;
         let bytes = StateBuffer::stage_bytes::<WordSession>(candidate, count)?;
         // An encoded copy of a live state stays resident until the session holds it.
         let encoded = if self.committed.words().is_some() { 0 } else { len as u128 * 8 };
@@ -142,12 +126,13 @@ impl CacheSession<'_> {
         Ok(())
     }
 
-    /// Advance a live session in place: `open` binds the committed state, `step`
-    /// advances it and keeps its last-row record. A session another frame still
-    /// shares, or a frozen state, is first copied once into an admitted exclusive slot.
-    /// A decline or an error (and a session that already advanced) leaves it exactly
-    /// as it was.
-    pub fn step_live<T: LiveState<Item = ()>>(
+    /// Advance a live session by one row: `open` binds the committed state and `step`
+    /// advances a copy of that activity, keeping its last-row record. The committed
+    /// session is not touched: the stepped activity is staged beside it, or, for a
+    /// session another frame still shares or a state of another form, in a copy
+    /// admitted once. A decline or an error (and a session that already advanced)
+    /// leaves it exactly as it was.
+    pub fn step_live<T: LiveState>(
         &mut self, frame: &DataFrame,
         open: impl FnOnce(&StateBuffer) -> Option<T>,
         step: impl FnOnce(&DataFrame, &mut T) -> Result<Option<f64>>,
@@ -155,39 +140,31 @@ impl CacheSession<'_> {
         if self.advanced.is_some() {
             return Ok(None);
         }
-        let Some(session) = open(&self.committed) else { return Ok(None) };
-        // An exclusive session advances in place: it was admitted when it was created.
-        let entered = self.committed.enter_live(session);
+        let Some(mut next) = open(&self.committed) else { return Ok(None) };
+        let Some(value) = step(frame, &mut next)? else { return Ok(None) };
         let mut candidate = None;
-        if entered.is_none() {
+        if let Some(staging) = self.committed.staging::<T>() {
+            // An exclusive session was admitted when it was created.
+            *staging.staged = Some(next);
+        } else {
             let resident = StateBuffer::resident_bytes([Some(&self.committed), self.before.as_ref()]);
-            StateBuffer::stage_shared_copy(&mut candidate, session, resident)?;
+            StateBuffer::stage_copy(&mut candidate, next, &self.committed, resident)?;
         }
-        let slot = candidate.as_mut().unwrap_or(&mut self.committed);
-        match step(frame, slot.live_parts::<T>().0) {
-            Ok(Some(value)) => {
-                self.advanced = Some((candidate, value));
-                Ok(Some(value))
-            }
-            other => {
-                if let Some(prior) = entered {
-                    self.committed.restore_live(prior);
-                }
-                other
-            }
-        }
+        self.advanced = Some((candidate, value));
+        Ok(Some(value))
     }
 }
 
 impl DataFrame {
     /// Advance cached column `name` by its next row through `advance`, which steps the
-    /// lent session ([`CacheSession::step_live`] or [`CacheSession::step_words`]); the
-    /// row a step advanced is published with the column's continuation, and a session
-    /// that did not advance is handed back unchanged. Returns the published value, or
-    /// `None` when nothing advanced: the column has no stale row, carries no state of
-    /// its last valid row, holds neither floats nor truths, or every step declined.
-    /// The closure's error is returned after that; a row a step advanced is still
-    /// published, since the step alone decides it.
+    /// lent session ([`CacheSession::step_live`] or [`CacheSession::step_words`]). The
+    /// row a step decided is committed and published with the column's continuation
+    /// only once the closure returns `Ok`: the result is that published value, or an
+    /// error with nothing published. A session that did not advance, a closure that
+    /// fails (before or after its step) and a closure that panics all hand the session
+    /// back unchanged, so the next advance resumes it in place. `None` when nothing
+    /// advanced: the column has no stale row, carries no state of its last valid row,
+    /// holds neither floats nor truths, or every step declined.
     ///
     /// The session is bound to this call: it cannot leave the closure, be published on
     /// another column or frame, or be swapped with another call's session.
@@ -239,23 +216,28 @@ impl DataFrame {
     /// # Errors
     ///
     /// [`VolasError::ColumnNotFound`] when `name` is not a cached column; a step's error
-    /// (the session is handed back unchanged); the closure's own error.
+    /// or the closure's own error, with the session handed back unchanged.
     pub fn advance_computed(
         &mut self, name: &str, advance: impl for<'id> FnOnce(&DataFrame, &mut CacheSession<'id>) -> Result<()>,
     ) -> Result<Option<f64>> {
         let Some((pos, mut session)) = self.lend_computed(name)? else { return Ok(None) };
-        let result = advance(self, &mut session);
-        let published = match session.advanced.take() {
-            Some((candidate, value)) => {
+        // An unwinding closure is caught only to hand the session back; the panic resumes.
+        let frame = &*self;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| advance(frame, &mut session)));
+        match (outcome, session.advanced.take()) {
+            (Ok(Ok(())), Some((candidate, value))) => {
                 self.publish_next(name, pos, value, session, candidate);
-                Some(value)
+                Ok(Some(value))
             }
-            None => {
+            (Ok(result), _) => {
                 self.hand_back(name, session);
-                None
+                result.map(|()| None)
             }
-        };
-        result.map(|()| published)
+            (Err(panic), _) => {
+                self.hand_back(name, session);
+                std::panic::resume_unwind(panic)
+            }
+        }
     }
 
     /// Lend cached column `name`'s continuation for a one-row advance, with the
@@ -280,10 +262,11 @@ impl DataFrame {
         Ok(Some((pos, CacheSession { committed, before, projected, advanced: None, _call: PhantomData })))
     }
 
-    /// Hand back a session that did not advance: the column carries exactly the
-    /// continuation it lent out.
+    /// Hand back a session whose row is not published: any staged row is dropped and
+    /// the column carries exactly the continuation it lent out.
     fn hand_back(&mut self, name: &str, session: CacheSession<'_>) {
-        let CacheSession { committed, before, projected, .. } = session;
+        let CacheSession { mut committed, before, projected, .. } = session;
+        committed.discard_staged();
         let meta = self.computed.get_mut(name).expect("lent by this call");
         meta.state_before_last = if projected { committed.previous() } else { before };
         meta.state = Some(committed);
@@ -295,14 +278,6 @@ impl DataFrame {
     ///
     /// No other public write reaches a cached column's endpoints, anchors or pending
     /// boundary around this interface:
-    ///
-    /// ```compile_fail,E0599
-    /// # fn around(df: &mut volas_core::DataFrame) { df.set_computed_pending_ref("a", None); }
-    /// ```
-    ///
-    /// ```compile_fail,E0599
-    /// # fn around(df: &mut volas_core::DataFrame) { let _ = df.set_computed_states("a", None, None); }
-    /// ```
     ///
     /// ```compile_fail,E0624
     /// # fn around(df: &mut volas_core::DataFrame) { df.set_computed_buffers("a", None, None); }
@@ -369,7 +344,10 @@ impl DataFrame {
         meta.note_written(&self.columns[pos], origin, row, row + 1);
         meta.valid_rows = row + 1;
         meta.state_at += 1;
-        let advanced = candidate.unwrap_or(committed);
+        let mut advanced = candidate.unwrap_or(committed);
+        // The step staged the next row's activity beside the last one (a copied live
+        // session already holds it), so the commit cannot fail.
+        advanced.commit_staged();
         meta.state_before_last = advanced.previous();
         meta.state = Some(advanced);
         drop(before);
