@@ -3,6 +3,7 @@
 use super::{ATR_WORDS, Atr, atr_fold_with, atr_walk, band_value};
 use crate::pass::StateSink;
 use crate::raw::smoothing::{SmoothingCodec, SmoothingState, Wilder};
+use volas_core::{Result, VolasError};
 use volas_numeric::algebra::midpoint;
 
 #[derive(Clone, Copy)]
@@ -155,7 +156,11 @@ impl VolatilityCodec {
             output[i] = value;
             if S::CAPTURE && i + 1 == next {
                 let state = VolatilityState { atr, prior: bars[2][i], observer };
-                sink.record_sized(i, n, width, |words| self.snapshot_bound(state, words));
+                sink.record_sized(i, n, width, |words| {
+                    // The fold produced this activity, so the codec owns it.
+                    let recorded = self.snapshot_bound(state, words);
+                    debug_assert!(recorded.is_ok());
+                });
                 next = sink.next_end(i + 2, n);
             }
         });
@@ -240,7 +245,8 @@ impl VolatilityCodec {
         });
     }
 
-    fn observe(self, state: &mut VolatilityState, atr: Atr, [high, low, close]: [f64; 3]) -> f64 {
+    /// Project one row, or `None` before any change when another codec owns the activity.
+    fn observe(self, state: &mut VolatilityState, atr: Atr, [high, low, close]: [f64; 3]) -> Option<f64> {
         let value = match (self.projection, &mut state.observer) {
             (Projection::Atr, Observer::Range) => atr.value(),
             (Projection::Natr, Observer::Range) => atr.natr(close),
@@ -256,28 +262,39 @@ impl VolatilityCodec {
                 *bands = bands.advance(atr, midpoint(high, low), mult, state.prior, close);
                 bands.value(direction)
             }
-            _ => unreachable!("the codec owns the observer"),
+            _ => return None,
         };
         state.atr = atr;
         state.prior = close;
-        value
+        Some(value)
     }
 
-    pub fn advance(self, state: &mut VolatilityState, row: [f64; 3]) -> f64 {
+    /// Advance the activity by one bar. Activity captured by a codec of another
+    /// kind (range, channel or trailing bands) is rejected before it changes.
+    pub fn advance(self, state: &mut VolatilityState, row: [f64; 3]) -> Result<f64> {
         let atr = state.atr.step(Wilder::new(self.atr_period), [row[0], row[1], state.prior]);
-        self.observe(state, atr, row)
+        self.observe(state, atr, row).ok_or_else(foreign_activity)
     }
 
-    pub fn advance_block(self, state: &mut VolatilityState, bars: [&[f64]; 3], sink: &mut [f64]) {
+    /// Advance the activity over paired high, low and close rows into an output
+    /// of the same length. Unpaired columns, another output length or activity
+    /// of another kind are rejected before the activity or any output row changes.
+    pub fn advance_block(self, state: &mut VolatilityState, bars: [&[f64]; 3], sink: &mut [f64]) -> Result<()> {
+        if !aligned(bars) || sink.len() != bars[2].len() {
+            return Err(VolasError::Shape(format!(
+                "high, low and close of {:?} rows cannot fill an output of {} rows",
+                bars.map(<[f64]>::len), sink.len()
+            )));
+        }
         let prior = state.prior;
-        self.advance_rows(state, bars, prior, |i, value| sink[i] = value);
+        if self.advance_rows(state, bars, prior, |i, value| sink[i] = value) { Ok(()) } else { Err(foreign_activity()) }
     }
 
+    /// Whether the activity belonged to this codec; it is unchanged when not.
     fn advance_rows(
         self, state: &mut VolatilityState, bars @ [high, low, close]: [&[f64]; 3], prior: f64,
         mut emit: impl FnMut(usize, f64),
-    ) {
-        let Some(&last) = close.last() else { return; };
+    ) -> bool {
         state.atr = match (self.projection, &mut state.observer) {
             (Projection::Atr, Observer::Range) => {
                 self.walk_atr(bars, prior, state.atr, |i, atr| emit(i, atr.value()))
@@ -308,9 +325,12 @@ impl VolatilityCodec {
                     emit(i, bands.value(direction));
                 })
             }
-            _ => unreachable!("the codec owns the observer"),
+            _ => return false,
         };
-        state.prior = last;
+        if let Some(&last) = close.last() {
+            state.prior = last;
+        }
+        true
     }
 
     #[inline]
@@ -318,8 +338,9 @@ impl VolatilityCodec {
         self, bars @ [high, low, _]: [&[f64]; 3], prior: f64, initial: Atr,
         mut emit: impl FnMut(usize, Atr),
     ) -> Atr {
+        let (Some(&high_0), Some(&low_0)) = (high.first(), low.first()) else { return initial; };
         let average = Wilder::new(self.atr_period);
-        let atr = initial.step(average, [high[0], low[0], prior]);
+        let atr = initial.step(average, [high_0, low_0, prior]);
         emit(0, atr);
         atr_walk::<false>(bars, 1, average, atr, emit)
     }
@@ -337,16 +358,25 @@ impl VolatilityCodec {
         prior.is_finite().then(|| self.decode::<true>(payload, prior)).flatten()
     }
 
-    pub fn snapshot_bound(self, state: VolatilityState, words: &mut Vec<f64>) {
-        let start = words.len();
-        words.resize(start + self.bound_words(), 0.0);
-        self.write_bound(state, &mut words[start..]);
+    /// Append the bound snapshot. A rejected activity leaves `words` untouched.
+    pub fn snapshot_bound(self, state: VolatilityState, words: &mut Vec<f64>) -> Result<()> {
+        let mut bound = [0.0; Self::MAX_BOUND_WORDS];
+        let bound = &mut bound[..self.bound_words()];
+        self.write_bound(state, bound)?;
+        words.extend_from_slice(bound);
+        Ok(())
     }
 
-    pub fn write_bound(self, state: VolatilityState, words: &mut [f64]) -> bool {
-        if words.len() != self.bound_words() { return false; }
+    /// Write the bound snapshot into exactly [`Self::bound_words`] words.
+    /// Another width or activity of another kind is rejected before any word is written.
+    pub fn write_bound(self, state: VolatilityState, words: &mut [f64]) -> Result<()> {
+        if words.len() != self.bound_words() {
+            return Err(VolasError::Shape(format!(
+                "a bound volatility snapshot has {} words, not {}", self.bound_words(), words.len()
+            )));
+        }
         let (payload, tail) = words.split_at_mut(self.word_len());
-        self.encode(state, payload);
+        if !self.encode(state, payload) { return Err(foreign_activity()); }
         let binding = if self.needs_prior() {
             tail[0] = state.prior;
             &mut tail[1..]
@@ -354,7 +384,7 @@ impl VolatilityCodec {
             tail
         };
         binding.copy_from_slice(&self.binding());
-        true
+        Ok(())
     }
 
     pub(in crate::raw::indicators) fn decode<const COMPLETE: bool>(self, words: &[f64], prior: f64) -> Option<VolatilityState> {
@@ -384,25 +414,29 @@ impl VolatilityCodec {
         Some(VolatilityState { atr: Atr::from_state_in::<COMPLETE>(atr)?, prior, observer })
     }
 
-    fn encode(self, state: VolatilityState, words: &mut [f64]) {
-        let atr = match state.observer {
-            Observer::Range => words,
-            Observer::Channel(ema) => {
-                let (atr, ema_words) = if matches!(self.projection, Projection::Band(..)) {
-                    let (ema_words, atr) = words.split_at_mut(SmoothingCodec::WORDS);
-                    (atr, ema_words)
-                } else {
-                    words.split_at_mut(ATR_WORDS)
-                };
+    /// Encode into [`Self::word_len`] words, or write nothing and return `false`
+    /// when another codec owns the activity.
+    fn encode(self, state: VolatilityState, words: &mut [f64]) -> bool {
+        let atr = match (self.projection, state.observer) {
+            (Projection::Atr | Projection::Natr, Observer::Range) => words,
+            (Projection::Band(..), Observer::Channel(ema)) => {
+                let (ema_words, atr) = words.split_at_mut(SmoothingCodec::WORDS);
                 ema.write_snapshot(ema_words);
                 atr
             }
-            Observer::Trend(bands) => {
+            (Projection::Width(_), Observer::Channel(ema)) => {
+                let (atr, ema_words) = words.split_at_mut(ATR_WORDS);
+                ema.write_snapshot(ema_words);
+                atr
+            }
+            (Projection::Trend(..), Observer::Trend(bands)) => {
                 words[..4].copy_from_slice(&[bands.direction, bands.upper, bands.lower, state.prior]);
                 &mut words[4..]
             }
+            _ => return false,
         };
         atr.copy_from_slice(&state.atr.words());
+        true
     }
 
     pub(in crate::raw::indicators) fn raw_state(self, bars: [&[f64]; 3]) -> Option<Vec<f64>> {
@@ -410,9 +444,11 @@ impl VolatilityCodec {
         Some(self.raw_snapshot(live))
     }
 
+    /// The unbound words of activity this codec decoded or captured itself.
     fn raw_snapshot(self, state: VolatilityState) -> Vec<f64> {
         let mut words = vec![0.0; self.word_len()];
-        self.encode(state, &mut words);
+        let encoded = self.encode(state, &mut words);
+        debug_assert!(encoded);
         words
     }
 
@@ -423,8 +459,8 @@ impl VolatilityCodec {
         let prior = bars[2][from - 1];
         let mut live = self.decode::<false>(words, prior)?;
         out.reserve(bars[2].len() - from);
-        self.advance_rows(&mut live, bars.map(|values| &values[from..]), prior, |_, value| out.push(value));
-        Some(self.raw_snapshot(live))
+        self.advance_rows(&mut live, bars.map(|values| &values[from..]), prior, |_, value| out.push(value))
+            .then(|| self.raw_snapshot(live))
     }
 
     pub(in crate::raw::indicators) fn raw_step(
@@ -438,9 +474,8 @@ impl VolatilityCodec {
         let prior = close[row - 1];
         let mut live = self.decode::<false>(words, prior)?;
         let atr = live.atr.step(Wilder::new(self.atr_period), [high[row], low[row], prior]);
-        let value = self.observe(&mut live, atr, [high[row], low[row], close[row]]);
-        self.encode(live, next);
-        Some(value)
+        let value = self.observe(&mut live, atr, [high[row], low[row], close[row]])?;
+        self.encode(live, next).then_some(value)
     }
 }
 
@@ -458,6 +493,11 @@ fn channel_band(atr: Atr, ema: SmoothingState, multiplier: f64) -> f64 {
 fn channel_band_scaled(atr: Atr, ema: SmoothingState, multiplier: f64) -> f64 {
     let [mid] = ema.scaled().wide_values();
     (mid + atr.wide() * volas_numeric::wide::Wide::of(multiplier)).value()
+}
+
+#[cold]
+fn foreign_activity() -> VolasError {
+    VolasError::Value("the volatility activity was captured by a codec of another kind".into())
 }
 
 fn aligned([high, low, close]: [&[f64]; 3]) -> bool {

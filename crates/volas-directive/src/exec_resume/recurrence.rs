@@ -104,9 +104,9 @@ trait Recurrence: Copy + Send + Sync + 'static {
     fn same_binding(self, other: Self) -> bool;
     fn capture(self, data: [&[f64]; 3]) -> Option<Self::State>;
     fn restore(self, snapshot: &[f64]) -> Option<Self::State>;
-    fn write(self, state: Self::State, words: &mut [f64]) -> bool;
-    fn step(self, state: &mut Self::State, row: [f64; 3]) -> f64;
-    fn advance(self, state: &mut Self::State, data: [&[f64]; 3], values: &mut [f64]);
+    fn write(self, state: Self::State, words: &mut [f64]) -> Result<()>;
+    fn step(self, state: &mut Self::State, row: [f64; 3]) -> Result<f64>;
+    fn advance(self, state: &mut Self::State, data: [&[f64]; 3], values: &mut [f64]) -> Result<()>;
 
     fn frame_words(self) -> usize {
         HEADER_WORDS + self.words() + Self::INPUTS.len()
@@ -122,10 +122,10 @@ impl Recurrence for SmoothingCodec {
     fn same_binding(self, other: Self) -> bool { self.same_binding(other) }
     fn capture(self, data: [&[f64]; 3]) -> Option<Self::State> { self.capture(data[0]) }
     fn restore(self, snapshot: &[f64]) -> Option<Self::State> { self.restore_bound(snapshot) }
-    fn write(self, state: Self::State, words: &mut [f64]) -> bool { self.write_bound(state, words) }
-    fn step(self, state: &mut Self::State, row: [f64; 3]) -> f64 { self.advance(state, row[0]) }
-    fn advance(self, state: &mut Self::State, data: [&[f64]; 3], values: &mut [f64]) {
-        self.advance_block(state, data[0], values);
+    fn write(self, state: Self::State, words: &mut [f64]) -> Result<()> { self.write_bound(state, words) }
+    fn step(self, state: &mut Self::State, row: [f64; 3]) -> Result<f64> { Ok(self.advance(state, row[0])) }
+    fn advance(self, state: &mut Self::State, data: [&[f64]; 3], values: &mut [f64]) -> Result<()> {
+        self.advance_block(state, data[0], values)
     }
 }
 
@@ -138,10 +138,10 @@ impl Recurrence for VolatilityCodec {
     fn same_binding(self, other: Self) -> bool { self.same_binding(other) }
     fn capture(self, data: [&[f64]; 3]) -> Option<Self::State> { self.capture(data) }
     fn restore(self, snapshot: &[f64]) -> Option<Self::State> { self.restore_bound(snapshot) }
-    fn write(self, state: Self::State, words: &mut [f64]) -> bool { self.write_bound(state, words) }
-    fn step(self, state: &mut Self::State, row: [f64; 3]) -> f64 { self.advance(state, row) }
-    fn advance(self, state: &mut Self::State, data: [&[f64]; 3], values: &mut [f64]) {
-        self.advance_block(state, data, values);
+    fn write(self, state: Self::State, words: &mut [f64]) -> Result<()> { self.write_bound(state, words) }
+    fn step(self, state: &mut Self::State, row: [f64; 3]) -> Result<f64> { self.advance(state, row) }
+    fn advance(self, state: &mut Self::State, data: [&[f64]; 3], values: &mut [f64]) -> Result<()> {
+        self.advance_block(state, data, values)
     }
 }
 
@@ -185,7 +185,7 @@ fn capture<C: Recurrence>(codec: C, ops: &Operands) -> Result<Option<Vec<f64>>> 
     let live = continued!(codec.capture(data.each_ref().map(Cow::as_ref)));
     let mut words = ops.frame().alloc(codec.words(), "recurrence snapshot", 0)?;
     words.resize(codec.words(), 0.0);
-    codec.write(live, &mut words);
+    codec.write(live, &mut words)?;
     Ok(Some(words))
 }
 
@@ -202,21 +202,21 @@ fn resume<C: Recurrence>(
     let row = out.len();
     frame.reserve(out, values[0].len(), "directive output values", resident + next.capacity() as u128 * 8)?;
     out.resize(row + values[0].len(), 0.0);
-    codec.advance(&mut live, values, &mut out[row..]);
+    codec.advance(&mut live, values, &mut out[row..])?;
     next.resize(codec.words(), 0.0);
-    codec.write(live, &mut next);
+    codec.write(live, &mut next)?;
     Ok(Some(next))
 }
 
 fn step<C: Recurrence>(codec: C, snapshot: &[f64], next: &mut [f64], row: [f64; 3]) -> Option<f64> {
     let mut live = codec.restore(snapshot)?;
-    let value = advance_row(codec, &mut live, row);
-    codec.write(live, next).then_some(value)
+    let value = advance_row(codec, &mut live, row).ok()?;
+    codec.write(live, next).ok().map(|()| value)
 }
 
-fn advance_row<C: Recurrence>(codec: C, live: &mut C::State, row: [f64; 3]) -> f64 {
+fn advance_row<C: Recurrence>(codec: C, live: &mut C::State, row: [f64; 3]) -> Result<f64> {
     if row[..C::INPUTS.len()].iter().copied().any(is_missing) {
-        f64::NAN
+        Ok(f64::NAN)
     } else {
         codec.step(live, row)
     }
@@ -238,7 +238,9 @@ impl<C: Recurrence> LiveState for ResumeSession<C> {
 
     fn write_snapshot(&self, _: &[()], output: &mut [f64]) {
         output[..HEADER_WORDS].copy_from_slice(&self.header);
-        self.codec.write(self.live, &mut output[HEADER_WORDS..HEADER_WORDS + self.codec.words()]);
+        // The session restored its activity with this codec and sized the output for it.
+        self.codec.write(self.live, &mut output[HEADER_WORDS..HEADER_WORDS + self.codec.words()])
+            .expect("a resume session owns its activity");
     }
 }
 
@@ -256,13 +258,14 @@ impl<C: Recurrence> ResumeSession<C> {
         Some(Self { codec, live: codec.restore(kernel)?, header })
     }
 
-    fn advance(&mut self, data: [&[f64]; 3], values: &mut [f64]) {
+    fn advance(&mut self, data: [&[f64]; 3], values: &mut [f64]) -> Result<()> {
         if data[..C::INPUTS.len()].iter().any(|&v| any_missing(v)) {
             for (i, value) in values.iter_mut().enumerate() {
-                *value = advance_row(self.codec, &mut self.live, data.map(|v| v.get(i).copied().unwrap_or(0.0)));
+                *value = advance_row(self.codec, &mut self.live, data.map(|v| v.get(i).copied().unwrap_or(0.0)))?;
             }
+            Ok(())
         } else {
-            self.codec.advance(&mut self.live, data, values);
+            self.codec.advance(&mut self.live, data, values)
         }
     }
 }
@@ -371,7 +374,7 @@ fn stage_step<C: Recurrence>(
         let budget = MemoryBudget::host_default();
         if let Some(staged) = StateBuffer::reuse_fixed::<ResumeSession<C>>(next, resident, &budget)? {
             *staged = session;
-            return Ok(Some(advance_row(codec, &mut staged.live, values)));
+            return advance_row(codec, &mut staged.live, values).map(Some);
         }
     }
     stage_step_cold(session, next, workspace, resident, values)
@@ -389,7 +392,7 @@ fn stage_step_cold<C: Recurrence>(
         None => StateWorkspace::admit("live continuation state", resident, bytes, &mut MemoryBudget::host_default())?,
     };
     let staged = StateBuffer::stage_live(next, 0, &mut storage, |_| session)?;
-    Ok(Some(advance_row(session.codec, &mut staged.live, values)))
+    advance_row(session.codec, &mut staged.live, values).map(Some)
 }
 
 /// Values and the explicitly requested checkpoints from one cache continuation.
@@ -455,18 +458,18 @@ fn resume_cache_block<C: Recurrence>(
     let before_slot = StateBuffer::stage_live(&mut before_last, 0, &mut workspace, |_| session)?;
     let final_slot = StateBuffer::stage_live(&mut final_state, 0, &mut workspace, |_| session)?;
     let mut position = 0;
-    let mut advance = |end: usize| {
-        session.advance(data.map(|v| v.get(position..end).unwrap_or_default()), &mut values[position..end]);
+    let mut advance = |end: usize| -> Result<ResumeSession<C>> {
+        session.advance(data.map(|v| v.get(position..end).unwrap_or_default()), &mut values[position..end])?;
         position = end;
-        session
+        Ok(session)
     };
     if let (Some(end), Some(snapshot)) = (mark.filter(|&end| end < rows.end), &mut marked)
     {
         snapshot.resize(words, 0.0);
-        advance(end - rows.start).write_snapshot(&[], snapshot);
+        advance(end - rows.start)?.write_snapshot(&[], snapshot);
     }
-    let before = advance(rows.len() - 1);
-    let last = advance(rows.len());
+    let before = advance(rows.len() - 1)?;
+    let last = advance(rows.len())?;
     *before_slot = before;
     *final_slot = last;
     if let Some(snapshot) = marked.as_mut().filter(|_| mark == Some(rows.end)) {

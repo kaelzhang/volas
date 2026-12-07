@@ -4,6 +4,8 @@ use volas_numeric::ieee::near_decay;
 use volas_numeric::scale::{ScalePower, ScaledState};
 use volas_numeric::wide::Wide;
 
+use volas_core::{Result, VolasError};
+
 use crate::pass::StateSink;
 use crate::raw::kernels::sma_seed;
 
@@ -159,16 +161,18 @@ impl SmoothingCodec {
         words.extend(self.binding());
     }
 
-    pub fn write_bound(self, live: SmoothingState, words: &mut [f64]) -> bool {
-        let Some((activity, binding)) = words.split_at_mut_checked(Self::WORDS) else {
-            return false;
-        };
-        if binding.len() != 2 {
-            return false;
+    /// Write the bound snapshot into exactly [`Self::BOUND_WORDS`] words.
+    /// Another width is rejected before any word is written.
+    pub fn write_bound(self, live: SmoothingState, words: &mut [f64]) -> Result<()> {
+        if words.len() != Self::BOUND_WORDS {
+            return Err(VolasError::Shape(format!(
+                "a bound smoothing snapshot has {} words, not {}", Self::BOUND_WORDS, words.len()
+            )));
         }
+        let (activity, binding) = words.split_at_mut(Self::WORDS);
         live.write_snapshot(activity);
         binding.copy_from_slice(&self.binding());
-        true
+        Ok(())
     }
 
     fn binding(self) -> [f64; 2] {
@@ -285,7 +289,7 @@ impl SmoothingCodec {
         let mut from = seed + 1;
         while from < data.len() {
             let end = states.next_end(from + 1, data.len());
-            self.advance_block(&mut live, &data[from..end], &mut output[from..end]);
+            self.advance_rows(&mut live, &data[from..end], &mut output[from..end]);
             if S::CAPTURE {
                 self.record::<BOUND, S>(states, end - 1, data.len(), live);
             }
@@ -342,8 +346,20 @@ impl SmoothingCodec {
     }
 
     /// Advance consecutive rows with one live value and one caller-owned output span.
-    pub fn advance_block(self, live: &mut SmoothingState, data: &[f64], output: &mut [f64]) {
-        assert_eq!(data.len(), output.len());
+    /// An output of another length than `data` is rejected before the activity
+    /// or any output row changes.
+    pub fn advance_block(self, live: &mut SmoothingState, data: &[f64], output: &mut [f64]) -> Result<()> {
+        if data.len() != output.len() {
+            return Err(VolasError::Shape(format!(
+                "{} smoothing rows cannot fill an output of {} rows", data.len(), output.len()
+            )));
+        }
+        self.advance_rows(live, data, output);
+        Ok(())
+    }
+
+    /// [`Self::advance_block`] over an output its caller has paired with `data`.
+    pub(crate) fn advance_rows(self, live: &mut SmoothingState, data: &[f64], output: &mut [f64]) {
         let [previous] = live.0.words();
         let next = if self.period > 1 && live.0.scale().is_plain() {
             match self.rule {

@@ -73,7 +73,7 @@ fn continue_smoothing(codec: SmoothingCodec, data: &[f64], state: &[f64], out: &
     let mut live = codec.restore::<false>(state)?;
     let start = out.len();
     out.resize(start + data.len(), 0.0);
-    codec.advance_block(&mut live, data, &mut out[start..]);
+    codec.advance_rows(&mut live, data, &mut out[start..]);
     let mut snapshot = Vec::with_capacity(SmoothingCodec::WORDS);
     live.snapshot_into(&mut snapshot);
     Some(snapshot)

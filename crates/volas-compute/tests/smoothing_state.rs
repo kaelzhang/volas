@@ -59,7 +59,7 @@ fn bound_checkpoint_refuses_wrong_output_width_without_writing() {
     let state = codec.capture(&[1.0, 3.0]).unwrap();
     for len in [SmoothingCodec::WORDS - 1, SmoothingCodec::BOUND_WORDS - 1] {
         let mut out = vec![42.0; len];
-        assert!(!codec.write_bound(state, &mut out));
+        assert!(matches!(codec.write_bound(state, &mut out), Err(volas_core::VolasError::Shape(_))));
         assert_eq!(out, vec![42.0; len]);
     }
 }
@@ -117,4 +117,28 @@ fn efi_restores_a_force_wider_than_one_lowered_block() {
     assert_eq!(tail[0].to_bits(), 0);
     assert_eq!(tail[0].to_bits(), full[3].to_bits());
     assert_eq!(end, efi_final_state(&close, &volume, 1).unwrap());
+}
+
+#[test]
+fn block_step_rejects_an_unpaired_output_without_advancing() {
+    // EMA(3) seeds at the mean 2 of 1, 2, 3. Its weight 2 / (3 + 1) = 1/2
+    // moves it halfway to each price of 4: to 3, then 3.5.
+    let codec = SmoothingCodec::ema(3);
+    let seeded = codec.capture(&[1.0, 2.0, 3.0]).unwrap();
+    let mut before = Vec::new();
+    seeded.snapshot_into(&mut before);
+    for len in [0, 1, 3] {
+        let mut live = seeded;
+        let mut out = vec![42.0; len];
+        let result = codec.advance_block(&mut live, &[4.0, 4.0], &mut out);
+        assert!(matches!(result, Err(volas_core::VolasError::Shape(_))), "an output of {len}");
+        assert_eq!(out, vec![42.0; len]);
+        let mut after = Vec::new();
+        live.snapshot_into(&mut after);
+        assert_eq!(after, before);
+    }
+    let mut live = seeded;
+    let mut out = [42.0; 2];
+    codec.advance_block(&mut live, &[4.0, 4.0], &mut out).unwrap();
+    assert_eq!(out, [3.0, 3.5]);
 }

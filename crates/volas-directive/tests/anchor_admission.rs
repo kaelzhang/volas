@@ -86,6 +86,42 @@ fn resident_smoothing_refuses_foreign_binding_and_checkpoint_position() {
     assert!(resume_cache(&df, &ema, &base, 3..4, 0, Some(3), 0).unwrap().is_none());
 }
 
+#[test]
+fn a_resident_step_reuses_its_staged_slot() {
+    use volas_core::dataframe::StateBuffer;
+    use volas_directive::exec::step_resume_cache;
+
+    // EMA(3) seeds at the mean 4 of 2, 4, 6; with weight 1/2 the price 8
+    // moves it to 6. Stepping the same row again into the staged slot reuses
+    // that slot and gives the same value.
+    let df = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2.0, 4.0, 6.0, 8.0])], None).unwrap();
+    let ema = parse("ema:3").unwrap();
+    let base = StateBuffer::try_from(initial_state(&df, &ema, 3).unwrap().unwrap()).unwrap();
+    let mut next = None;
+    assert_eq!(step_resume_cache(&df, &ema, (3, 0), &base, &mut next, 0).unwrap(), Some(6.0));
+    assert!(next.is_some());
+    assert_eq!(step_resume_cache(&df, &ema, (3, 0), &base, &mut next, 0).unwrap(), Some(6.0));
+}
+
+#[test]
+fn a_resident_block_passes_a_missing_close_without_advancing() {
+    use volas_core::dataframe::StateBuffer;
+    use volas_directive::exec::resume_cache;
+
+    // From the seed 4 of 2, 4, 6: the close 8 moves EMA(3) to 6, the missing
+    // close leaves it there and yields NaN, and the close 12 moves it to 9.
+    let df = DataFrame::new(
+        vec!["close".into()], vec![Column::f64(vec![2.0, 4.0, 6.0, 8.0, f64::NAN, 12.0])], None,
+    ).unwrap();
+    let ema = parse("ema:3").unwrap();
+    let base = StateBuffer::try_from(initial_state(&df, &ema, 3).unwrap().unwrap()).unwrap();
+    let result = resume_cache(&df, &ema, &base, 3..6, 0, None, 0).unwrap().unwrap();
+    let values = result.output.as_f64().unwrap();
+    assert_eq!(values[0], 6.0);
+    assert!(values[1].is_nan());
+    assert_eq!(values[2], 9.0);
+}
+
 fn child_rss_bytes(pid: u32) -> u64 {
     Command::new("ps")
         .args(["-o", "rss=", "-p", &pid.to_string()])
