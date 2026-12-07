@@ -155,7 +155,15 @@ Commit `df389c3` (`fix(python)!`).
   values changed dtype after admission"); an Arrow array,
   masked array or pandas object an input turned into is not read. A sequence (other
   than a list or a tuple) is read once, before any column is built: an iteration that
-  runs only once builds, and changes made to it afterwards are not seen.
+  runs only once builds, and changes made to it afterwards are not seen. Each of its
+  items is decided a cell as it is read: one no column holds (a tuple, a list, an object
+  that is no number, text, instant or missing value) raises then, and any other is held
+  as the cell its column reads (a `str` subclass as a `str` copy, without its
+  attributes); the column is the one its items build as a list. A pandas `Interval`
+  column raises `TypeError` from its dtype. A `dtype=` cast is admitted with the frame,
+  each cell priced at the most text its dtype writes (327 bytes for `float64`), so
+  `dtype=str` of a frame the host cannot hold so cast raises `MemoryError` before any
+  column is built.
 - To do: give a column a length (`list(values)` or `numpy.asarray(values)`), and do not
   change a column's values while the frame is being built. See
   [How a frame admits its inputs](frame-input-admission.md).

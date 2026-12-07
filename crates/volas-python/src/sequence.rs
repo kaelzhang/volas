@@ -5,7 +5,6 @@
 //! [`str_column_from_list`]), and the one snapshot reader for Python dicts
 //! ([`dict_items`]).
 
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 
@@ -14,7 +13,7 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::string::PyStringData;
-use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PySequence, PyString, PyTuple, PyType};
+use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PySequence, PyString, PyTuple};
 use pyo3::PyTypeInfo;
 use volas_core::{Column, StrBufferBuilder, Validity};
 
@@ -93,12 +92,14 @@ fn listed_rows<'py>(v: &Bound<'py, PyAny>, rows: Option<usize>, source: &str) ->
 
 /// The items of the sequence `v` a plan reads — exactly the `rows` it was priced at: an
 /// item past them, or an iteration ending before them, is a `ValueError` naming `source`
-/// — into the list the plan holds until its column is built, with the bytes it holds: a
-/// slot a row ([`admit_cells`] first, refused as a list of that count is), and each item
-/// at its whole size on the Python heap ([`ObjectSizes`]), whether the iteration made it
-/// or anything else refers to it too (an item priced past what it adds is safe; one
-/// priced below is not). Each is passed to `hold` — the total the plan holds — before
-/// it is kept, which refuses what the frame's budget cannot hold.
+/// — into the list of cells the plan holds until its column is built, with the bytes it
+/// holds: a slot a row ([`admit_cells`] first, refused as a list of that count is), and
+/// each item decided a cell the moment it is read ([`held_cell`]: an item no column
+/// holds refused then, any other held as the exact cell its column reads, priced at its
+/// own size). The total is passed to `hold` before each cell is kept, which refuses what
+/// the frame's budget cannot hold.
+///
+/// [`held_cell`]: crate::cell_scalar::held_cell
 pub(crate) fn held_rows<'py>(
     v: &Bound<'py, PyAny>,
     rows: usize,
@@ -109,12 +110,11 @@ pub(crate) fn held_rows<'py>(
     let mut held = (rows as u128).saturating_mul(LIST_SLOT as u128);
     hold(held)?;
     let list = PyList::empty(v.py());
-    let mut sizes = ObjectSizes::default();
     for item in bounded_items(v, rows, source)? {
-        let item = item?;
-        held = held.saturating_add(sizes.of(&item)?);
+        let (cell, bytes) = crate::cell_scalar::held_cell(item?)?;
+        held = held.saturating_add(bytes);
         hold(held)?;
-        list.append(item)?;
+        list.append(cell)?;
     }
     if list.len() != rows {
         return Err(PyValueError::new_err(format!(
@@ -123,53 +123,6 @@ pub(crate) fn held_rows<'py>(
         )));
     }
     Ok((list, held))
-}
-
-/// The bytes an object takes on the Python heap, as `sys.getsizeof` counts them — its
-/// type's `__sizeof__` and, for a type the garbage collector tracks, the header before it
-/// (counted at the most CPython puts there) — read by the builtin type its type's layout
-/// derives from: a class's own `__sizeof__`, which could report less, never runs. A
-/// type's builtin base is looked up once.
-#[derive(Default)]
-struct ObjectSizes<'py> {
-    by_type: HashMap<usize, (Bound<'py, PyType>, Bound<'py, PyAny>, u128)>,
-}
-
-/// The most bytes CPython keeps before an object the garbage collector tracks: its
-/// collector links and, for a class instance, its managed `__dict__` and weak references.
-const GC_HEADER: u128 = 4 * std::mem::size_of::<usize>() as u128;
-
-impl<'py> ObjectSizes<'py> {
-    /// The bytes `item` takes on the Python heap.
-    fn of(&mut self, item: &Bound<'py, PyAny>) -> PyResult<u128> {
-        let ty = item.get_type();
-        let (_, sizeof, header) = match self.by_type.entry(ty.as_ptr() as usize) {
-            Entry::Occupied(known) => known.into_mut(),
-            Entry::Vacant(new) => {
-                let (base, gc) = builtin_base(&ty);
-                let header = if gc { GC_HEADER } else { 0 };
-                new.insert((ty, base.getattr("__sizeof__")?, header))
-            }
-        };
-        Ok((sizeof.call1((item,))?.extract::<usize>()? as u128).saturating_add(*header))
-    }
-}
-
-/// The builtin type (no class statement made it) the layout of `ty` derives from, its
-/// `tp_base` chain followed in place; whether the garbage collector tracks `ty`'s objects.
-fn builtin_base<'py>(ty: &Bound<'py, PyType>) -> (Bound<'py, PyType>, bool) {
-    use pyo3::ffi;
-    // SAFETY: `ty` is a live type, borrowed for the call; its flags and its `tp_base`
-    // chain (types kept alive by the types deriving from them, ending at `object`, a
-    // builtin type) are read in place, running no Python code.
-    unsafe {
-        let mut base = ty.as_type_ptr();
-        let gc = ffi::PyType_GetFlags(base) & ffi::Py_TPFLAGS_HAVE_GC != 0;
-        while ffi::PyType_GetFlags(base) & ffi::Py_TPFLAGS_HEAPTYPE != 0 && !(*base).tp_base.is_null() {
-            base = (*base).tp_base;
-        }
-        (Bound::from_borrowed_ptr(ty.py(), base.cast()).cast_into_unchecked(), gc)
-    }
 }
 
 /// The items `v` yields, at most the `rows` it was admitted at: the first item past

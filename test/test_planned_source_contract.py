@@ -8,19 +8,20 @@ already holds. Before the build allocates anything from the source it checks the
 source against the whole contract: any divergence is a ``ValueError`` naming the source.
 
 What a plan holds counts in the frame's budget: a sequence (no list, tuple, array or
-pandas object) is read into a list once every input of the frame was priced, and that
-list — its slots and the objects the iteration made — is refused before it holds what
-the frame's budget cannot.
+pandas object) is read into a list once every input of the frame was priced, each item
+decided the moment it is read by the one owner of what a cell is — an object no column
+holds refused then, any other held as the exact cell value its column is built from —
+and that list, its slots and the cells, is refused before it holds what the frame's
+budget cannot.
 
-Each probe runs in a child process; none allocates host-sized memory.
+Each probe runs in a child process under an RSS watchdog (``run_probe``); none
+allocates host-sized memory: a probe filler declares host-sized values it never holds
+and is refused when its column is built, so a pricing regression fails by that refusal.
 """
-
-import subprocess
-import sys
 
 import pytest
 
-from test.test_frame_budget_bounds_built_bytes import N, ROOT, outcome
+from test.test_frame_budget_bounds_built_bytes import N, outcome, run_probe
 from test.test_frame_build_follows_plan import BYTES, COMPLEX, TIMEDELTA
 from test.test_string_materialization_admission import _host_memory_bytes
 
@@ -131,6 +132,10 @@ col = Cells()
 
 MASK = 'np.ma.array(col.cells, mask=[1] + [0] * (n - 1))'
 
+# `CELLS` of `str` subclass instances and of instants: held as the exact cells they are
+TAGGED_CELLS = 'class Tagged(str):\n    pass\n' + CELLS.replace('list(range(n))', '[Tagged("é" * i) for i in range(n)]')
+INSTANT_CELLS = 'import datetime\n' + CELLS.replace('list(range(n))', '[datetime.datetime(2020, 1, i + 1) for i in range(n)]')
+
 ARROW_STAMPS = 'col = pd.Series(pd.array(pd.date_range("2020-01-01", periods=n), dtype=pd.ArrowDtype(pa.timestamp("ns"))))\n'
 
 
@@ -180,6 +185,9 @@ CONTRACT_CHANGES = {
     'sequence-rows-shrunk': (CELLS + 'def change(): col.cells.pop()', shrunk('sequence')),
     'sequence-rows-grown': (CELLS + 'def change(): col.cells.append(0)',
                             f'ValueError: sequence changed from {N} to more than {N} rows after admission'),
+    'sequence-str-subclass-rows': (TAGGED_CELLS + 'def change(): col.cells.pop()', shrunk('sequence')),
+    'sequence-instants-rows': (INSTANT_CELLS + 'def change(): col.cells.append(col.cells[0])',
+                               f'ValueError: sequence changed from {N} to more than {N} rows after admission'),
     # a list, read in place
     'list-rows': ('col = list(range(n))\ndef change(): col.append(0)', grown('Python list')),
     'list-text': ('col = ["a"] * n\ndef change(): col[:] = ["bb"] * n',
@@ -290,9 +298,7 @@ def test_a_sequence_yielding_fewer_rows_than_it_declared_is_refused(build):
 
 # -- the layouts pandas' to_numpy() may produce for an extension dtype price it --------------------
 
-PRECISION = r'''
-import numpy as np, pandas as pd, pyarrow as pa, volas
-host, n = {host}, 1000
+UNREADABLE = '''
 class Unreadable:
     """A float64 array-like of `rows` rows priced at eight bytes a row, refused (nothing
     allocated: no sequence of values) when its column is built — a filler leaving the
@@ -303,6 +309,12 @@ class Unreadable:
         self.rows = rows
     def __len__(self):
         return self.rows
+'''
+
+PRECISION = r'''
+import numpy as np, pandas as pd, pyarrow as pa, volas
+host, n = {host}, 1000
+{unreadable}
 col = pd.Series({values})
 def admitted(spare):
     try:
@@ -333,10 +345,8 @@ print(high, col.to_numpy().dtype)
     ('pd.arrays.SparseArray(np.zeros(n, np.float32))', 16, 'float32'),
 ], ids=['sparse-bool', 'categorical-float32', 'arrow-float32', 'sparse-int8', 'categorical-int8', 'sparse-float32'])
 def test_an_extension_column_is_priced_at_the_widest_layout_pandas_may_produce_for_its_dtype(values, peak, produced):
-    probe = PRECISION.format(host=_host_memory_bytes(), values=values)
-    done = subprocess.run([sys.executable, '-c', probe], capture_output=True, text=True, timeout=300, cwd=ROOT)
-    assert done.returncode == 0, (done.returncode, done.stderr[-800:])
-    assert done.stdout.split() == [str(peak * 1000), produced]
+    probe = PRECISION.format(host=_host_memory_bytes(), values=values, unreadable=UNREADABLE)
+    assert run_probe(probe).split() == [str(peak * 1000), produced]
 
 
 # -- an unplanned datetime array-like's values ---------------------------------------------------
@@ -372,45 +382,57 @@ def test_an_assigned_datetime_array_like_is_built():
 # -- what a plan holds counts in the frame's budget ----------------------------------------------
 
 HELD = r'''
-import tracemalloc, numpy as np, volas
+import decimal, tracemalloc, numpy as np, volas
 host, rows, spare = {host}, {rows}, {spare}
 made = {made!r}
+{unreadable}
+{setup}
 class Seq:
     """A sequence of `rows` rows: `True`, or with `made` an object its iteration makes
-    for each item."""
+    for each item; `Seq.read` counts the items read."""
+    read = 0
     def __len__(self):
         return rows
     def __getitem__(self, i):
         if i >= rows:
             raise IndexError(i)
+        Seq.read += 1
         return eval(made) if made else True
 class Gen(Seq):
     """`Seq` whose iteration keeps the item it made in a local until it makes the next."""
     def __iter__(self):
         for i in range(rows):
+            Seq.read += 1
             item = eval(made) if made else True
             yield item
-filler = np.broadcast_to(np.float64(0), ((host - spare) // 8,))
+filler = Unreadable((host - spare) // 8)
 tracemalloc.start()
 try:
     {build}
-except (MemoryError, ValueError) as refused:
+except (MemoryError, ValueError, TypeError) as refused:
     print(type(refused).__name__ + ":", str(refused)[:60])
 else:
     print("built")
+print("read", Seq.read)
 print("peak", tracemalloc.get_traced_memory()[1])
 '''
 
 
-def held(build, rows, spare, made=''):
-    probe = HELD.format(host=_host_memory_bytes(), rows=rows, spare=spare, made=made, build=build)
-    done = subprocess.run([sys.executable, '-c', probe], capture_output=True, text=True, timeout=300, cwd=ROOT)
-    assert done.returncode == 0, (done.returncode, done.stderr[-800:])
-    refused, peak = done.stdout.strip().splitlines()
-    return refused, int(peak.split()[1])
+def held(build, rows, spare, made='', setup=''):
+    """What building `build` beside a filler leaving the frame `spare` bytes does: its
+    refusal (or `built`), the items its sequences read, and the Python heap's peak."""
+    probe = HELD.format(host=_host_memory_bytes(), rows=rows, spare=spare, made=made, build=build,
+                        unreadable=UNREADABLE, setup=setup)
+    refused, read, peak = run_probe(probe).strip().splitlines()
+    return refused, int(read.split()[1]), int(peak.split()[1])
 
 
 MIB = 1 << 20
+
+# A refusal as `held` prints it: what refusing a cell no column holds says, and what the
+# filler says once its column is built (the frame was admitted).
+COLUMN_VALUES = 'TypeError: ' + 'column values must be a 1-D numeric array, a list of numbers, or a list of strings'[:60]
+DECIMAL = 'TypeError: ' + 'Decimal has no exact volas dtype (no object dtype); convert explicitly'[:60]
 
 
 @pytest.mark.parametrize('build', [
@@ -421,8 +443,9 @@ MIB = 1 << 20
 def test_sequences_the_frame_cannot_hold_are_refused_before_they_are_read(build):
     # twenty two-million-row sequences would hold 320 MiB of list slots with the
     # frame leaving 1000 bytes: refused before the first is read
-    refused, peak = held(build, rows=2_000_000, spare=1000)
+    refused, read, peak = held(build, rows=2_000_000, spare=1000)
     assert refused.startswith('MemoryError: cannot reserve '), refused
+    assert read == 0
     assert peak < MIB, peak
 
 
@@ -432,17 +455,168 @@ def test_the_objects_a_sequence_makes_are_held_to_the_frame_budget(seq):
     # the frame leaves room for half the floats, refused once they are made — whatever
     # else (a generator's local) still refers to each
     rows = 1_000_000
-    refused, peak = held(f'volas.DataFrame({{"f": filler, "s": {seq}()}})', rows=rows,
-                         spare=rows + 8 * rows + 12 * rows, made='float(i)')
+    refused, read, peak = held(f'volas.DataFrame({{"f": filler, "s": {seq}()}})', rows=rows,
+                               spare=rows + 8 * rows + 12 * rows, made='float(i)')
     assert refused.startswith('MemoryError: cannot reserve '), refused
+    assert read < rows
     assert peak < 24 * MIB, peak
 
 
 @pytest.mark.parametrize('made', ['float(i)', '"é" + str(i)', '"中" + str(i)', '"😀" + str(i)', '10 ** 15 + i'],
                          ids=['float', 'latin', 'two-byte', 'four-byte', 'int'])
 def test_sequences_the_frame_holds_are_built(made):
-    refused, _ = held('volas.DataFrame({f"s{k}": Seq() for k in range(3)})', rows=1000, spare=0, made=made)
+    refused, _, _ = held('volas.DataFrame({f"s{k}": Seq() for k in range(3)})', rows=1000, spare=0, made=made)
     assert refused == 'built'
+
+
+# Objects each referring to ten kilobytes only they hold.
+REFERRING = '''
+class Tagged(str):
+    pass
+def tagged(i):
+    cell = Tagged("s" + str(i))
+    cell.payload = "x" * 10_000 + str(i)
+    return cell
+class Box:
+    def __init__(self, i):
+        self.payload = "x" * 10_000 + str(i)
+'''
+PAYLOAD = '"x" * 10_000 + str(i)'
+SEQUENCES = pytest.mark.parametrize('seq', ['Seq', 'Gen'], ids=['getitem', 'generator-local'])
+
+
+@SEQUENCES
+@pytest.mark.parametrize(('made', 'refusal'), [
+    (f'({PAYLOAD},)', COLUMN_VALUES), (f'[{PAYLOAD}]', COLUMN_VALUES), ('Box(i)', COLUMN_VALUES),
+    ('decimal.Decimal("9" * 10_000 + str(i))', DECIMAL),
+], ids=['tuple', 'list', 'object', 'decimal'])
+def test_an_item_no_column_holds_is_refused_when_it_is_read(seq, made, refusal):
+    # ten thousand such items would hold 100 MiB with the frame leaving 2 MiB: the first
+    # is refused as its column's build refuses it, never held
+    refused, read, peak = held(f'volas.DataFrame({{"f": filler, "s": {seq}()}})', rows=10_000,
+                               spare=2 * MIB, made=made, setup=REFERRING)
+    assert (refused, read) == (refusal, 1)
+    assert peak < 2 * MIB, peak
+
+
+@SEQUENCES
+def test_a_str_subclass_item_is_held_as_the_exact_str_its_column_reads(seq):
+    # its attributes (ten kilobytes an item) are never held: the frame leaving 2 MiB is
+    # admitted holding the ten thousand short strings, and its filler refused when built
+    refused, read, peak = held(f'volas.DataFrame({{"f": filler, "s": {seq}()}})', rows=10_000,
+                               spare=2 * MIB, made='tagged(i)', setup=REFERRING)
+    assert (refused, read) == (COLUMN_VALUES, 10_000)
+    assert peak < 2 * MIB, peak
+
+
+# -- a sequence's cells build the column they build as a list --------------------------------
+
+SEQUENCE_OF = '''
+import datetime, decimal, enum, fractions
+class Tagged(str):
+    pass
+class Level(enum.IntEnum):
+    HIGH = 3
+class Real(float):
+    pass
+class Cells:
+    """A sequence (no list or tuple) of `cells`."""
+    def __init__(self, cells):
+        self.cells = cells
+    def __len__(self):
+        return len(self.cells)
+    def __getitem__(self, i):
+        return self.cells[i]
+cells = {cells}
+col = {col}
+def frame():
+    try:
+        return volas.DataFrame({{"a": col}}, index=Later(n))
+    except OverflowError as refused:
+        raise ValueError("OverflowError: " + str(refused)) from None
+def change(): pass
+'''
+
+CELL_KINDS = {
+    'ints': 'list(range(n))',
+    'bools': '[True, False] * 3',
+    'str-and-none': '["a", None] * 3',
+    'str-subclass': '[Tagged("é" * i) for i in range(n)]',
+    'numpy-str': '[np.str_("a" * i) for i in range(n)]',
+    'numpy-numbers': '[np.float32(1.5), np.int64(2), np.float16(3), np.uint8(4), np.int32(5), np.float64(6.5)]',
+    'numpy-ints': '[np.int64(i) for i in range(n)]',
+    'numpy-bools': '[np.bool_(i % 2) for i in range(n)]',
+    'int-subclass': '[Level.HIGH] * n',
+    'float-subclass': '[Real(i / 2) for i in range(n)]',
+    'fraction': '[fractions.Fraction(i, 2) for i in range(n)]',
+    'zero-d-arrays': '[np.array(i) for i in range(n)]',
+    'zero-d-object-arrays': '[np.array(i / 2, dtype=object) for i in range(n)]',
+    'masked': '[np.ma.masked, 1.0, 2.0, 3.0, 4.0, 5.0]',
+    'missing': '[None, pd.NA, volas.NA, float("nan"), 1.0, 2.0]',
+    'instants': '[datetime.datetime(2020, 1, i + 1) for i in range(n)]',
+    'aware-instants': '[pd.Timestamp("2020-01-01", tz="Asia/Tokyo")] * n',
+    'dates': '[datetime.date(2020, 1, i + 1) for i in range(n)]',
+    'mixed-instants': ('[datetime.datetime(2020, 1, 1), pd.Timestamp(1), np.datetime64(1, "s"), pd.NaT, '
+                       'np.datetime64("NaT"), None]'),
+    'volas-instants': '[volas.Timestamp("2020-01-01", tz="UTC")] * n',
+    'numpy-instant-and-floats': '[np.datetime64(1, "ns"), 1.5, 2.5, 3.5, 4.5, 5.5]',
+    'instant-and-text': '[datetime.datetime(2020, 1, 1), "a", "b", "c", "d", "e"]',
+    'nat-and-floats': '[pd.NaT, 1.0, 2.0, 3.0, 4.0, 5.0]',
+    'wide-int': '[2 ** 70] + [1] * (n - 1)',
+    'wide-numpy-uint': '[np.uint64(2 ** 63)] * n',
+    'bytes': '[b"a"] * n',
+    'decimal': '[decimal.Decimal(1)] * n',
+    'complex': '[1j] * n',
+    'nested': '[[1.0]] * n',
+}
+
+
+@pytest.mark.parametrize('cells', CELL_KINDS)
+def test_a_sequence_builds_the_column_its_cells_build_as_a_list(cells):
+    """Each item of a sequence is decided a cell when it is read and held as the exact
+    value its column reads: the column — or the refusal — is the one its cells make as a
+    list (read in place)."""
+    after = 'if "df" in globals(): print(df["a"].to_list())'
+    as_read = outcome(SEQUENCE_OF.format(cells=CELL_KINDS[cells], col='Cells(cells)'), 'frame()', after)
+    assert as_read == outcome(SEQUENCE_OF.format(cells=CELL_KINDS[cells], col='cells'), 'frame()', after)
+
+
+# -- an Interval column is refused from its dtype -------------------------------------------------
+
+INTERVALS = '''
+cells = pd.arrays.IntervalArray.from_breaks(np.arange(n + 1, dtype="{subtype}"))
+col = pd.Series(cells)
+pdf = pd.DataFrame({{"a": col}})
+def converted(*args, **kwargs):
+    raise AssertionError("an Interval column was converted")
+pd.arrays.IntervalArray.to_numpy = pd.arrays.IntervalArray.__array__ = converted
+def change(): pass
+'''
+
+
+@pytest.mark.parametrize('subtype', ['int64', 'uint64', 'float64'])
+@pytest.mark.parametrize('build', ['volas.DataFrame({"a": col})', 'volas.DataFrame({"a": cells})',
+                                   'volas.DataFrame.from_pandas(pdf)'], ids=['series', 'array', 'from-pandas'])
+def test_an_interval_column_is_refused_from_its_dtype_before_any_conversion(subtype, build):
+    assert outcome(INTERVALS.format(subtype=subtype), build) == (
+        'TypeError: column values must be a 1-D numeric array, a list of numbers, or a list of strings')
+
+
+# -- a frame's dtype= cast is admitted with the frame, before its first column is built ---------
+
+@pytest.mark.parametrize(('dtype', 'share'), [('str', 40), ('int64', 20)])
+def test_a_frame_its_cast_cannot_hold_is_refused_before_its_first_column_is_built(dtype, share):
+    # a filler of a fifth (a str cast) or two fifths (an int64 cast: float64 values
+    # read once more meanwhile) of the host's memory: its cast to `dtype` cannot be held
+    # beside it, refused with the frame — its filler, refused when built, never is
+    setup = f'host = {_host_memory_bytes()}\n' + UNREADABLE + 'def change(): pass'
+    refused = outcome(setup, f'volas.DataFrame({{"f": Unreadable(host // {share})}}, dtype="{dtype}")')
+    assert refused.startswith('MemoryError: cannot reserve '), refused
+
+
+def test_a_frame_its_cast_holds_is_built():
+    assert outcome('def change(): pass', 'volas.DataFrame({"a": [0.1] * n, "b": list(range(n))}, dtype="str")') == (
+        "built 6 {'a': 'str', 'b': 'str'}")
 
 
 # -- a cell of an element kind volas has no dtype for: its array's refusal -------------------
@@ -487,9 +661,7 @@ print("copied", [sys.getsizeof(s) - size for s, size in zip(strings, sizes)])
 
 
 def test_unpickling_prices_strings_without_a_utf8_copy_of_them():
-    done = subprocess.run([sys.executable, '-c', PICKLED], capture_output=True, text=True, timeout=300, cwd=ROOT)
-    assert done.returncode == 0, (done.returncode, done.stderr[-800:])
-    refused, copied = done.stdout.strip().splitlines()
+    refused, copied = run_probe(PICKLED).strip().splitlines()
     assert refused.startswith('ValueError: '), refused
     assert copied == 'copied [0, 0, 0, 0, 0, 0, 0]'
 

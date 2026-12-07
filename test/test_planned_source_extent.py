@@ -10,15 +10,9 @@ change is refused with a ``ValueError`` naming the kind of source, never built a
 size nobody admitted. Each probe runs in a child process and prints its outcome.
 """
 
-import subprocess
-import sys
-from pathlib import Path
-
 import pytest
 
-from test.test_frame_budget_bounds_built_bytes import TRIGGER
-
-ROOT = Path(__file__).resolve().parents[1]
+from test.test_frame_budget_bounds_built_bytes import TRIGGER, run_probe
 
 N, GROW = 6, 1000
 
@@ -55,10 +49,7 @@ else:
 
 
 def outcome(setup, build='volas.DataFrame({"a": col}, index=Later(N))'):
-    probe = LATER.format(n=N, big=N * GROW, setup=setup, build=build)
-    done = subprocess.run([sys.executable, '-c', probe], capture_output=True, text=True, timeout=300, cwd=ROOT)
-    assert done.returncode == 0, (done.returncode, done.stderr[-800:])
-    return done.stdout.strip()
+    return run_probe(LATER.format(n=N, big=N * GROW, setup=setup, build=build)).strip()
 
 
 def grown(source):

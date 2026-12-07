@@ -39,9 +39,8 @@ pub(crate) struct ColumnBudget {
     /// Bytes retained by the materialized [`Column`] (`0` when borrowed from a `Series`).
     pub(crate) retained: u128,
     /// Bytes the plan already holds: allocated while it was made and kept until its
-    /// input is built (the list a sequence was read into, and the objects its iteration
-    /// made). They are part of `peak`, and alive while every input before this one is
-    /// built.
+    /// input is built (the list of cells a sequence was read into). They are part of
+    /// `peak`, and alive while every input before this one is built.
     pub(crate) held: u128,
     /// Known output [`DType`] when determinable without expanding the input.
     pub(crate) dtype: Option<DType>,
@@ -504,11 +503,11 @@ impl<'py> Inspected<'py> {
         }
     }
 
-    /// The input's plan: a pending sequence read, once, into the list its column is built
-    /// from — exactly the rows it declared (other rows refused as rows changed after
-    /// admission), a slot a cell and each item at its whole size, each refused before it
-    /// is kept once the frame's `peak` with them exceeds the host's memory
-    /// ([`held_rows`]) — its cells priced like a list's.
+    /// The input's plan: a pending sequence read, once, into the list of cells its column
+    /// is built from — exactly the rows it declared (other rows refused as rows changed
+    /// after admission), each item decided a cell when it is read, a slot and the cell's
+    /// own bytes each, refused before it is kept once the frame's `peak` with them exceeds
+    /// the host's memory ([`held_rows`]) — its cells priced like a list's.
     pub(crate) fn read(self, peak: impl FnOnce() -> HeldPeak) -> PyResult<PyColumnPlan<'py>> {
         match self {
             Self::Planned(plan) => Ok(*plan),

@@ -16,19 +16,44 @@ the frame's peak before any column is allocated. Three ways past that budget are
   to the rows it was admitted at: the first item past them is refused before it is kept.
   A sequence is read once, before any column is built, and its column built from the items read.
 
-Each probe runs in a child process and prints its outcome; none allocates host-sized
-memory.
+Each probe runs in a child process and prints its outcome, under an RSS watchdog
+([`run_probe`]); none allocates host-sized memory.
 """
 
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
-from test.test_string_materialization_admission import _host_memory_bytes
+from test.test_string_materialization_admission import _child_rss_bytes, _host_memory_bytes
 
 ROOT = Path(__file__).resolve().parents[1]
+
+# The most a probe may hold resident: past it the probe is killed and fails, so a pricing
+# regression never makes the host hold what the probe's frame was refused.
+RSS_CEILING = 4 << 30
+
+
+def run_probe(script, timeout=300):
+    """The output of the Python `script` run in a child process, watched: a child resident
+    past [`RSS_CEILING`] or running past `timeout` seconds is killed, failing the probe."""
+    child = subprocess.Popen([sys.executable, '-c', script], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, cwd=ROOT)
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            out, err = child.communicate(timeout=0.05)
+            break
+        except subprocess.TimeoutExpired:
+            rss = _child_rss_bytes(child.pid)
+            if rss > RSS_CEILING or time.monotonic() > deadline:
+                child.kill()
+                child.communicate()
+                raise AssertionError(f'probe killed at {rss} bytes resident') from None
+    assert child.returncode == 0, (child.returncode, err[-800:])
+    return out
 
 N = 6
 
@@ -66,10 +91,7 @@ else:
 
 
 def outcome(setup, build='volas.DataFrame({"a": col}, index=Later(n))', after=''):
-    probe = PROBE.format(n=N, setup=setup, build=build, after=after)
-    done = subprocess.run([sys.executable, '-c', probe], capture_output=True, text=True, timeout=300, cwd=ROOT)
-    assert done.returncode == 0, (done.returncode, done.stderr[-800:])
-    return done.stdout.strip()
+    return run_probe(PROBE.format(n=N, setup=setup, build=build, after=after)).strip()
 
 
 def text_bytes(cell_bytes, nulls=False, rows=N):

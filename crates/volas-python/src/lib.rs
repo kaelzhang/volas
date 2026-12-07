@@ -178,7 +178,7 @@ fn parse_ff(float_format: Option<&str>) -> PyResult<Option<(Option<usize>, char)
 #[pyfunction]
 #[pyo3(signature = (obj, unit = "ns", format = None))]
 fn to_datetime(obj: &Bound<'_, PyAny>, unit: &str, format: Option<&str>) -> PyResult<PySeries> {
-    use crate::frame_budget::{materialize_plans, FrameBudget};
+    use crate::frame_budget::{materialize_plans, FrameBudget, Rewrite};
     let (col, name, index) = match borrowed::<PySeries>(obj)? {
         Some(s) => (
             s.inner.data().clone(),
@@ -189,7 +189,7 @@ fn to_datetime(obj: &Bound<'_, PyAny>, unit: &str, format: Option<&str>) -> PyRe
             // the input planned, admitted and built as a frame's one column converted to
             // datetime values: the frame's budget holds the conversion's output beside it
             let (plans, index) = FrameBudget::plan(std::slice::from_ref(obj), None)?;
-            let (mut cols, _, _) = materialize_plans(plans, index, Some(volas_core::DType::Datetime))?;
+            let (mut cols, _, _) = materialize_plans(plans, index, Some(Rewrite::ToDatetime))?;
             let col = cols.pop().expect("one input, one column");
             let n = col.len();
             (col, None, Arc::new(Index::new(None, volas_core::IndexKind::Range { start: 0, len: n }).map_err(pyerr)?))

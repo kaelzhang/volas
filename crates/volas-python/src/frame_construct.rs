@@ -86,7 +86,7 @@ impl PyDataFrame {
             let (vcols, labels, used) = crate::frame_budget::materialize_plans(
                 col_plans,
                 index_plan,
-                cast_target.map(CastTarget::target_dtype),
+                cast_target.map(|target| crate::frame_budget::Rewrite::Astype(target.target_dtype())),
             )?;
             // Fresh columns have no source to stage: the frame is built once, in
             // the place it is returned in.

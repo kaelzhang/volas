@@ -261,6 +261,7 @@ struct PandasInspectCtx<'py> {
     base_masked_cls: Bound<'py, PyAny>,
     sparse_dtype_cls: Bound<'py, PyAny>,
     categorical_dtype_cls: Bound<'py, PyAny>,
+    interval_dtype_cls: Bound<'py, PyAny>,
     arrow_dtype_cls: Bound<'py, PyAny>,
     series_cls: Bound<'py, PyAny>,
     pd: Bound<'py, PyModule>,
@@ -276,6 +277,7 @@ impl<'py> PandasInspectCtx<'py> {
             .getattr("BaseMaskedArray")?;
         let sparse_dtype_cls = pd.getattr("SparseDtype")?;
         let categorical_dtype_cls = pd.getattr("CategoricalDtype")?;
+        let interval_dtype_cls = pd.getattr("IntervalDtype")?;
         let arrow_dtype_cls = pd.getattr("ArrowDtype")?;
         let series_cls = pd.getattr("Series")?;
         Ok(Self {
@@ -283,6 +285,7 @@ impl<'py> PandasInspectCtx<'py> {
             base_masked_cls,
             sparse_dtype_cls,
             categorical_dtype_cls,
+            interval_dtype_cls,
             arrow_dtype_cls,
             series_cls,
             pd: pd.clone(),
@@ -306,23 +309,23 @@ fn resolve_numpy_descr<'py>(dtype: &Bound<'py, PyAny>) -> PyResult<Option<Bound<
 }
 
 /// The NumPy layouts pandas' `to_numpy()` hands back for values of the extension dtype
-/// `dtype`, asked of pandas itself: without a filled or missing cell (an empty array of the
-/// dtype), and with one (a sparse array of its fill value, a categorical of its missing
-/// code, another array of its missing value) — an `int8` categorical is `int8`, or
-/// `float64` with a missing cell.
+/// `dtype`, asked of pandas itself through its public constructors: without a filled or
+/// missing cell (an empty array of the dtype), and with one (a sparse array of its fill
+/// value, a categorical of its missing code, another array of its missing value) — an
+/// `int8` categorical is `int8`, or `float64` with a missing cell.
 fn to_numpy_layouts(ctx: &PandasInspectCtx<'_>, dtype: &Bound<'_, PyAny>) -> PyResult<((u8, usize), (u8, usize))> {
     let py = dtype.py();
     let kwargs = PyDict::new(py);
     kwargs.set_item("dtype", dtype)?;
-    let array_type = dtype.call_method0("construct_array_type")?;
-    let empty = array_type.call_method("_from_sequence", (PyList::empty(py),), Some(&kwargs))?;
+    let array = ctx.pd.getattr("array")?;
+    let empty = array.call((PyList::empty(py),), Some(&kwargs))?;
     let filled = if dtype.is_instance(&ctx.sparse_dtype_cls)? {
         let cells = PyList::new(py, [dtype.getattr("fill_value")?])?;
         ctx.pd.getattr("arrays")?.getattr("SparseArray")?.call((cells,), Some(&kwargs))?
     } else if dtype.is_instance(&ctx.categorical_dtype_cls)? {
         ctx.pd.getattr("Categorical")?.call_method("from_codes", (PyList::new(py, [-1])?,), Some(&kwargs))?
     } else {
-        array_type.call_method("_from_sequence", (PyList::new(py, [py.None()])?,), Some(&kwargs))?
+        array.call((PyList::new(py, [py.None()])?,), Some(&kwargs))?
     };
     let layout = |array: Bound<'_, PyAny>| -> PyResult<(u8, usize)> {
         let values = array.call_method0("to_numpy")?.cast_into::<PyUntypedArray>()?;
@@ -465,8 +468,12 @@ impl<'py> PandasColumnPlan<'py> {
         }
 
         // 2. Extension dtypes (`Int*`, `UInt*`, `Float*`, `boolean`, `string`, `Sparse`,
-        //    `Categorical`, `ArrowDtype`, or nullable test doubles).
+        //    `Categorical`, `ArrowDtype`, or nullable test doubles). An `Interval` one, of
+        //    any subtype, has no volas dtype: refused from its dtype, never converted.
         if ctx.types.call_method1("is_extension_array_dtype", (dtype,))?.extract::<bool>()? {
+            if dtype.is_instance(&ctx.interval_dtype_cls)? {
+                return Err(crate::coerce::column_value_error());
+            }
             let arr = obj.getattr_opt("array")?.unwrap_or_else(|| obj.clone());
             if arr.is_instance(&ctx.base_masked_cls)? {
                 let data = arr.getattr("_data")?.cast_into::<PyUntypedArray>()?;

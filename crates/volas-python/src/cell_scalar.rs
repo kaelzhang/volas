@@ -6,6 +6,7 @@ use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyOverflowError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
+use pyo3::PyTypeInfo;
 use pyo3::types::{PyBool, PyComplex, PyDate, PyDelta, PyFloat, PyInt, PyString};
 use volas_core::{datetime::NAT, CmpOp, Column, DType};
 
@@ -494,6 +495,129 @@ impl<'py> FromPyObject<'_, 'py> for ListInt {
         }
         ob.extract::<i64>().map(Self)
     }
+}
+
+/// The cell a sequence's `item` is, decided the moment the item is read — before anything
+/// holds it — and the bytes holding that cell takes. A plan holds the cells its sequence
+/// was read into until its column is built from them
+/// ([`list_to_column`](crate::coerce::list_to_column)), and only exact cell values, none
+/// referring to another object:
+/// - an exact `float`, `str`, `int` (of int64), `bool` or `None`, or a NumPy `datetime64`,
+///   as it is;
+/// - any other item as the value its column reads of it ([`exact_cell`]);
+/// - an item no column holds refused as its column's build refuses it: an element kind
+///   volas has no dtype for, a `Decimal`, an integer past int64, a container or any
+///   other object that is no number, text, instant or missing value.
+///
+/// The bytes are the cell's own, as `sys.getsizeof` counts them ([`exact_bytes`]).
+#[inline]
+pub(crate) fn held_cell(item: Bound<'_, PyAny>) -> PyResult<(Bound<'_, PyAny>, u128)> {
+    let exact = item.is_exact_instance_of::<PyFloat>()
+        || item.is_exact_instance_of::<PyString>()
+        || item.is_exact_instance_of::<PyInt>()
+        || item.is_none()
+        || item.is_exact_instance_of::<PyBool>();
+    let cell = if exact { item } else { exact_cell(item)? };
+    let bytes = exact_bytes(&cell)?;
+    Ok((cell, bytes))
+}
+
+/// The exact value a column reads of `item`, an item no exact cell type holds: a 0-d
+/// NumPy array as its scalar (a masked one missing), then by its [`CellScalar`] source —
+/// a `str` subclass as a `str` copy of its text, a bool (`numpy.bool_`) as `True` or
+/// `False`, a missing value as `None` and a missing instant as NumPy's `NaT` (one shared
+/// cell), a NumPy `datetime64` as it is, any other instant as a volas `Timestamp` of its
+/// UTC nanoseconds,
+/// a number as the `int` its integer protocol gives, or else the `float` its float
+/// protocol gives — or the refusal its column's build makes of it.
+#[cold]
+#[inline(never)]
+fn exact_cell(item: Bound<'_, PyAny>) -> PyResult<Bound<'_, PyAny>> {
+    let py = item.py();
+    let item = crate::coerce::normalize_list_cell(&item)?.unwrap_or(item);
+    let source = CellScalar::of(&item)?.source;
+    let datetime64 = crate::array_like::numpy_dtype(&item)?.is_some_and(|dtype| dtype.kind() == b'M');
+    match source {
+        // only an exact `float` is of this source
+        Source::Float(_) => Ok(item),
+        Source::Bool(flag) => Ok(PyBool::new(py, flag).to_owned().into_any()),
+        Source::Missing => Ok(py.None().into_bound(py)),
+        Source::Text => {
+            // SAFETY: `item` is a live `str` (a subclass instance); `PyUnicode_FromObject`
+            // returns a new reference to an exact `str` copy of its text, or NULL with the
+            // error set.
+            unsafe { Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyUnicode_FromObject(item.as_ptr())) }
+        }
+        // NumPy makes no instance of a subclass of its scalar types: a `datetime64` is one
+        Source::Instant | Source::MissingInstant if datetime64 => Ok(item),
+        Source::MissingInstant => numpy_nat(py).cloned(),
+        Source::Instant => Ok(Bound::new(py, PyTimestamp { ns: parse_ts(&item)?, tz: volas_core::Tz::Naive })?.into_any()),
+        Source::Other => {
+            if let Some(integer) = crate::convert::index_integer(&item)? {
+                return Ok(integer.into_any());
+            }
+            match float_operand(&item)? {
+                Some(x) => Ok(PyFloat::new(py, x).into_any()),
+                None => Err(crate::coerce::column_value_error()),
+            }
+        }
+    }
+}
+
+/// NumPy's missing instant, `numpy.datetime64("NaT")`.
+fn numpy_nat(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
+    static NAT_CELL: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    NAT_CELL
+        .get_or_try_init(py, || py.import("numpy")?.getattr("datetime64")?.call1(("NaT",)).map(Bound::unbind))
+        .map(|nat| nat.bind(py))
+}
+
+/// The bytes the exact cell `cell` ([`held_cell`]) takes, as `sys.getsizeof` counts them:
+/// an `int` its header and 30-bit digits (refused past int64, which no column holds), a
+/// `str` its own count ([`str_bytes`]), any other its type's fixed size and, for a type
+/// the garbage collector tracks, the collector's header.
+fn exact_bytes(cell: &Bound<'_, PyAny>) -> PyResult<u128> {
+    use pyo3::ffi;
+    if cell.is_exact_instance_of::<PyFloat>() {
+        return Ok(std::mem::size_of::<ffi::PyFloatObject>() as u128);
+    }
+    if let Ok(text) = cell.cast_exact::<PyString>() {
+        return str_bytes(text);
+    }
+    if let Ok(integer) = cell.cast_exact::<PyInt>() {
+        return integer.extract::<i64>().map(int_bytes).map_err(|_| crate::coerce::int64_overflow());
+    }
+    if let Ok(flag) = cell.cast_exact::<PyBool>() {
+        return Ok(int_bytes(i64::from(flag.is_true())));
+    }
+    // SAFETY: `cell` is a live object, borrowed for the call; its type's size and flags
+    // are read in place, running no Python code.
+    let (size, flags) = unsafe {
+        let ty = ffi::Py_TYPE(cell.as_ptr());
+        ((*ty).tp_basicsize as u128, ffi::PyType_GetFlags(ty))
+    };
+    let collected = if flags & ffi::Py_TPFLAGS_HAVE_GC != 0 { 2 * std::mem::size_of::<usize>() as u128 } else { 0 };
+    Ok(size + collected)
+}
+
+/// The bytes of an `int` of value `value`: its header (an object's and its size field),
+/// then the 30-bit digits of its magnitude, one at least.
+fn int_bytes(value: i64) -> u128 {
+    let digits = (u64::BITS - value.unsigned_abs().leading_zeros()).div_ceil(30).max(1);
+    (std::mem::size_of::<pyo3::ffi::PyObject>() + std::mem::size_of::<usize>()) as u128 + 4 * u128::from(digits)
+}
+
+/// The bytes of the `str` `text`, as `str.__sizeof__` counts them — its header, its code
+/// points at its kind's width, and the UTF-8 copy it may cache — asked of the exact `str`
+/// type's own method (an interpreter's string layout is its own).
+fn str_bytes(text: &Bound<'_, PyString>) -> PyResult<u128> {
+    static SIZEOF: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    let py = text.py();
+    let sizeof = SIZEOF.get_or_try_init(py, || PyString::type_object(py).getattr("__sizeof__").map(Bound::unbind))?;
+    // SAFETY: `sizeof` (`str.__sizeof__`) and `text` are live; the call returns a new
+    // reference, or NULL with the error set.
+    let bytes = unsafe { Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyObject_CallOneArg(sizeof.as_ptr(), text.as_ptr())) }?;
+    Ok(bytes.extract::<usize>()? as u128)
 }
 
 /// The shared length-one conversion for cell writes and dict append values.
