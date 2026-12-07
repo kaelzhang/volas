@@ -1,7 +1,7 @@
 //! A cast priced before its column is built — from the column's rows and its dtype when
 //! known — never needs less than the same cast of the column once built.
 use volas_core::{
-    astype_str_cell_max, astype_str_payload_bytes, plan_astype_unbuilt, plan_column_op, Column, ColumnOp,
+    astype_str_cell_max, astype_str_payload_bytes, plan_astype_unbuilt, plan_column_op, CastTarget, Column, ColumnOp,
     ColumnOpPlan, DType,
 };
 
@@ -84,7 +84,7 @@ fn a_cast_priced_before_its_column_is_built_needs_no_less_than_once_it_is() {
 fn a_frame_cast_priced_before_its_columns_are_built_needs_no_less_than_once_they_are() {
     let cols = built();
     for target in DType::ALL {
-        let targets: Vec<(usize, DType)> = (0..cols.len()).map(|pos| (pos, target)).collect();
+        let targets: Vec<(usize, CastTarget)> = (0..cols.len()).map(|pos| (pos, CastTarget::DType(target))).collect();
         let cast = ColumnOpPlan::for_astype(&cols, &targets, 100, "cast frame bytes");
         for known in [true, false] {
             let unbuilt: Vec<_> = cols.iter().map(|col| (known.then(|| col.dtype()), col.len())).collect();

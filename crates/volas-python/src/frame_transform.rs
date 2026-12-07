@@ -4,7 +4,7 @@
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use volas_core::{Column, ColumnIdentity, ColumnView, DType};
+use volas_core::{Column, ColumnIdentity, DType, UnaryOp};
 
 #[allow(unused_imports)]
 use crate::*;
@@ -34,81 +34,16 @@ fn sum_column_bytes_checked(
     Ok(total)
 }
 
-/// Exact output bytes for replacing the matched cells of `col` (0 when no cell
-/// matches), validating the replacement when matched.
-fn replace_column_bytes(col: &Column, cells: &mut ReplacedCells<'_, '_, '_>) -> PyResult<u128> {
-    let n = col.len();
-    let dtype = col.dtype();
-    let Some(old) = cells.matched(dtype)? else {
-        return Ok(0);
-    };
-    let old_key = cell_key(&old, 0);
-    let mut matched = 0usize;
-    for i in 0..n {
-        if cell_key(col, i) == old_key {
-            matched += 1;
-        }
-    }
-    if matched == 0 {
-        return Ok(0);
-    }
-    let newc = cells.written(dtype)?;
-    if let ColumnView::Str(buf, validity) = col.view() {
-        let new_len = match newc.view() {
-            ColumnView::Str(nb, nv) if nv.is_valid(0) => nb.get(0).len() as u128,
-            _ => 0,
-        };
-        let (off, _) = buf.buffers();
-        let off = off.as_slice();
-        let mut payload = 0u128;
-        for i in 0..n {
-            if cell_key(col, i) == old_key {
-                payload = payload.saturating_add(new_len);
-            } else if validity.is_valid(i) {
-                payload = payload.saturating_add((off[i + 1] - off[i]) as u128);
-            }
-        }
-        return Ok(volas_core::BufferKind::StrColumn {
-            rows: n,
-            spare_rows: 0,
-            payload_bytes: payload,
-            spare_bytes: 0,
-            validity: volas_core::ValiditySpec::Bitmap { rows: n },
-        }
-        .bytes());
-    }
-    let nullable = matches!(dtype, DType::I64 | DType::I32 | DType::Bool);
-    Ok(volas_core::BufferKind::FixedColumn {
-        dtype,
-        rows: n,
-        spare: 0,
-        validity: if nullable && (col.has_missing() || !newc.is_valid(0)) {
-            volas_core::ValiditySpec::Bitmap { rows: n }
-        } else {
-            volas_core::ValiditySpec::None
-        },
-    }
-    .bytes())
-}
-
-/// Admit a column-wise operation across `df` with a single [`volas_core::ColumnOpPlan`]
-/// and audit every produced output column against its planned slot.
+/// Apply a column-wise operation across `df`. The frame owns the admission
+/// ([`volas_core::DataFrame::map_columns`]): every column's planned output is
+/// reserved at once before the first column is produced.
 pub(crate) fn apply_column_op(
     df: &volas_core::DataFrame,
     op: volas_core::ColumnOp,
     role: &'static str,
-    mut apply: impl FnMut(usize, &Column) -> PyResult<Column>,
+    apply: impl FnMut(usize, &Column) -> PyResult<Column>,
 ) -> PyResult<PyDataFrame> {
-    let plan = volas_core::ColumnOpPlan::for_columns(df.columns(), op, role);
-    let mut budget = volas_core::MemoryBudget::host_default();
-    let mut admitted = plan.admit(&mut budget).map_err(pyerr)?;
-    let mut cols = Vec::with_capacity(df.width());
-    for (pos, col) in df.columns().iter().enumerate() {
-        let out = apply(pos, col)?;
-        admitted.record_output(pos, col, &out);
-        cols.push(out);
-    }
-    admitted.finish();
+    let cols = df.map_columns(op, role, apply).map_err(pyerr)??;
     cells(df, cols)
 }
 
@@ -137,16 +72,18 @@ impl PyDataFrame {
         operand.require_supported()?;
         replacement.require_supported()?;
         let mut replaced = ReplacedCells::new(&operand, &replacement);
-        let total = sum_column_bytes_checked(df.columns(), |c| replace_column_bytes(c, &mut replaced))?;
-        volas_core::admit_bytes(df.height(), total, "replaced frame bytes").map_err(pyerr)?;
-        let cols = (0..df.width())
-            .map(|position| {
-                Ok(PySeries { inner: df.series_at(position) }
-                    .replace_cells(&mut replaced)?
-                    .inner
-                    .into_data())
-            })
+        let olds = df
+            .columns()
+            .iter()
+            .map(|c| replaced.matched(c.dtype()))
             .collect::<PyResult<Vec<_>>>()?;
+        let keys: Vec<_> = olds.iter().map(|old| old.as_ref().map(|o| cell_key(o, 0))).collect();
+        let cols = df
+            .replace_cells(|pos, col| {
+                let key = &keys[pos];
+                col.plan_replace(move |i| key.as_ref().is_some_and(|k| cell_key(col, i) == *k), || replaced.written(col.dtype()))
+            })
+            .map_err(pyerr)??;
         cells(df, cols)
     }
     /// Linear interpolation per numeric column. Leading and trailing gaps stay missing.
@@ -350,7 +287,7 @@ impl PyDataFrame {
         let df = &self.data_view()?;
         // Round numeric columns dtype-preservingly; leave bool / str / datetime
         // untouched, like pandas df.round.
-        apply_column_op(df, volas_core::ColumnOp::Round { decimals }, "rounded frame bytes", |_, c| {
+        apply_column_op(df, volas_core::ColumnOp::Unary(UnaryOp::Round { decimals }), "rounded frame bytes", |_, c| {
             if c.dtype().is_numeric() {
                 c.round(decimals).map_err(pyerr)
             } else {
@@ -366,35 +303,35 @@ impl PyDataFrame {
     /// Column-wise cumulative sum (pandas `cumsum`), dtype-preserving.
     pub(crate) fn cumsum(&self) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
-        apply_column_op(df, volas_core::ColumnOp::CumSum, "cumulative frame bytes", |position, _| {
+        apply_column_op(df, volas_core::ColumnOp::Unary(UnaryOp::CumSum), "cumulative frame bytes", |position, _| {
             Ok(PySeries { inner: df.series_at(position) }.cumsum()?.inner.into_data())
         })
     }
     /// Column-wise cumulative maximum (pandas `cummax`).
     pub(crate) fn cummax(&self) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
-        apply_column_op(df, volas_core::ColumnOp::CumMax, "cumulative frame bytes", |position, _| {
+        apply_column_op(df, volas_core::ColumnOp::Unary(UnaryOp::CumMax), "cumulative frame bytes", |position, _| {
             Ok(PySeries { inner: df.series_at(position) }.cummax()?.inner.into_data())
         })
     }
     /// Column-wise cumulative minimum (pandas `cummin`).
     pub(crate) fn cummin(&self) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
-        apply_column_op(df, volas_core::ColumnOp::CumMin, "cumulative frame bytes", |position, _| {
+        apply_column_op(df, volas_core::ColumnOp::Unary(UnaryOp::CumMin), "cumulative frame bytes", |position, _| {
             Ok(PySeries { inner: df.series_at(position) }.cummin()?.inner.into_data())
         })
     }
     /// Column-wise cumulative product (pandas `cumprod`).
     pub(crate) fn cumprod(&self) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
-        apply_column_op(df, volas_core::ColumnOp::CumProd, "cumulative frame bytes", |position, _| {
+        apply_column_op(df, volas_core::ColumnOp::Unary(UnaryOp::CumProd), "cumulative frame bytes", |position, _| {
             Ok(PySeries { inner: df.series_at(position) }.cumprod()?.inner.into_data())
         })
     }
     /// Column-wise absolute value (pandas `abs`), dtype-preserving.
     pub(crate) fn abs(&self) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
-        apply_column_op(df, volas_core::ColumnOp::Abs, "absolute frame bytes", |position, _| {
+        apply_column_op(df, volas_core::ColumnOp::Unary(UnaryOp::Abs), "absolute frame bytes", |position, _| {
             Ok(PySeries { inner: df.series_at(position) }.abs()?.inner.into_data())
         })
     }
@@ -414,7 +351,7 @@ impl PyDataFrame {
         let df = &self.data_view()?;
         apply_column_op(
             df,
-            volas_core::ColumnOp::Clip { lower, upper },
+            volas_core::ColumnOp::Unary(UnaryOp::Clip { lower, upper }),
             "clipped frame bytes",
             |_, col| col.clip(lower, upper).map_err(pyerr),
         )
@@ -424,7 +361,7 @@ impl PyDataFrame {
     #[pyo3(signature = (n = 1))]
     pub(crate) fn diff(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] n: isize) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
-        apply_column_op(df, volas_core::ColumnOp::Diff { n }, "differenced frame bytes", |position, _| {
+        apply_column_op(df, volas_core::ColumnOp::Unary(UnaryOp::Diff { n }), "differenced frame bytes", |position, _| {
             Ok(PySeries { inner: df.series_at(position) }.diff(n)?.inner.into_data())
         })
     }
@@ -433,7 +370,7 @@ impl PyDataFrame {
     #[pyo3(signature = (n = 1))]
     pub(crate) fn shift(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] n: isize) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
-        apply_column_op(df, volas_core::ColumnOp::Shift { n }, "shifted frame bytes", |_, c| {
+        apply_column_op(df, volas_core::ColumnOp::Unary(UnaryOp::Shift { n }), "shifted frame bytes", |_, c| {
             c.shift(n).map_err(pyerr)
         })
     }
@@ -442,8 +379,9 @@ impl PyDataFrame {
     pub(crate) fn rank(&self, method: &str, ascending: bool, pct: bool, na_option: &str) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
         let (method, na) = crate::series_transform::rank_options(method, na_option)?;
-        apply_column_op(df, volas_core::ColumnOp::Rank, "ranked frame bytes", |_, col| {
-            Ok(Column::f64(col.rank_with_na(method, ascending, pct, na)))
+        let op = UnaryOp::Rank { method, ascending, pct, na_top: na };
+        apply_column_op(df, volas_core::ColumnOp::Unary(op), "ranked frame bytes", |_, col| {
+            col.unary(op).map_err(pyerr)
         })
     }
 

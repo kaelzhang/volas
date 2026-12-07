@@ -101,7 +101,7 @@ fn float_casts_normalize_missing_and_keep_signed_zero_and_range_errors() {
         f32::from_bits(1) as f64,
     ];
     let c = Column::f64(xs.to_vec());
-    let out = c.cast(DType::F32).unwrap();
+    let out = c.astype(volas_core::CastTarget::DType(DType::F32)).unwrap();
     for (&x, &y) in xs.iter().zip(&out.to_f32_vec()) {
         assert_eq!(
             y.to_bits(),
@@ -115,7 +115,7 @@ fn float_casts_normalize_missing_and_keep_signed_zero_and_range_errors() {
         f32::INFINITY,
         f32::from_bits(1),
     ];
-    let out = Column::f32(xs.to_vec()).cast(DType::F64).unwrap();
+    let out = Column::f32(xs.to_vec()).astype(volas_core::CastTarget::DType(DType::F64)).unwrap();
     for (&x, &y) in xs.iter().zip(out.as_f64().unwrap()) {
         assert_eq!(
             y.to_bits(),
@@ -124,7 +124,7 @@ fn float_casts_normalize_missing_and_keep_signed_zero_and_range_errors() {
     }
     let c = Column::f64(vec![f64::NAN, 1e300, -1e300]);
     let before: Vec<_> = c.as_f64().unwrap().iter().map(|x| x.to_bits()).collect();
-    assert!(matches!(c.cast(DType::F32), Err(VolasError::Overflow(s)) if !s.starts_with('-')));
+    assert!(matches!(c.astype(volas_core::CastTarget::DType(DType::F32)), Err(VolasError::Overflow(s)) if !s.starts_with('-')));
     assert_eq!(
         c.as_f64()
             .unwrap()
@@ -136,12 +136,12 @@ fn float_casts_normalize_missing_and_keep_signed_zero_and_range_errors() {
     for dtype in [DType::F64, DType::F32] {
         let c = Column::i64_from_options([None, Some((1 << 24) + 1)]);
         if dtype == DType::F32 {
-            assert!(matches!(c.cast(dtype), Err(VolasError::DType(_))));
+            assert!(matches!(c.astype(volas_core::CastTarget::DType(dtype)), Err(VolasError::DType(_))));
         } else {
-            assert!(c.cast(dtype).unwrap().get_f64(0).is_nan());
+            assert!(c.astype(volas_core::CastTarget::DType(dtype)).unwrap().get_f64(0).is_nan());
         }
         let b = Column::bool_from_options([None, Some(true), Some(false)])
-            .cast(dtype)
+            .astype(volas_core::CastTarget::DType(dtype))
             .unwrap();
         assert!(b.get_f64(0).is_nan());
         assert_eq!((b.get_f64(1), b.get_f64(2)), (1., 0.));

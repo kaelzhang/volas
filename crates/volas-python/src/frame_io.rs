@@ -212,14 +212,61 @@ fn fill_na_2d<'py>(
 
 /// A lossless 2-D `object` NumPy array of `df`: each cell its own typed Python value
 /// (`volas.Timestamp` / `volas.NA` / str / number) via `scalar_to_py`. Backs the
-/// default mixed-frame export and `to_numpy(dtype="object")` — taking a `&DataFrame`
-/// so a windowed frame passes its logical M view.
-fn object_array<'py>(py: Python<'py>, df: &DataFrame) -> PyResult<Bound<'py, PyAny>> {
+/// default mixed-frame export — taking a `&DataFrame` so a windowed frame passes
+/// its logical M view — built by [`default_matrix_plan`].
+fn object_array<'py>(py: Python<'py>, build: &mut crate::export_plan::Build, df: &DataFrame) -> PyResult<Bound<'py, PyAny>> {
     let cols = df.columns();
     let (h, w) = (df.height(), df.width());
-    let count = crate::numpy_array::admit_shape(&[h, w], std::mem::size_of::<Py<PyAny>>())?;
-    let arr = crate::numpy_array::object_1d(py, count, |i| scalar_to_py(py, &cols[i % w], i / w))?;
+    let arr = build.object_array(py, h * w, |i| scalar_to_py(py, &cols[i % w], i / w))?;
     arr.call_method1("reshape", ((h, w),))
+}
+
+/// The buffers a frame's default export builds: with a fill over a missing
+/// cell, its 2-D NA mask first; then the matrix, typed ([`DefaultExport::Float`],
+/// [`DefaultExport::Datetime`]) or every cell boxed into an object array.
+fn default_matrix_plan(py: Python<'_>, df: &DataFrame, filled: bool) -> PyResult<crate::export_plan::ExportPlan> {
+    use crate::export_plan::{Buffer, ExportPlan};
+    let cells = crate::numpy_array::admit_shape(&[df.height(), df.width()], std::mem::size_of::<f64>())?;
+    let mut plan = ExportPlan::new(cells);
+    if filled && df.columns().iter().any(Column::has_missing) {
+        plan.hold(Buffer::Mask(cells));
+    }
+    match DefaultExport::of(df.columns()) {
+        DefaultExport::Float | DefaultExport::Datetime => {
+            plan.hold(Buffer::Values { cells, itemsize: 8 });
+        }
+        DefaultExport::Objects => {
+            let objects = df.columns().iter().map(|col| crate::pyheap::cell_objects(py, col, false)).sum::<PyResult<u128>>()?;
+            plan.object_array(cells, objects);
+        }
+    }
+    Ok(plan)
+}
+
+/// The array a frame's default export (no dtype) builds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DefaultExport {
+    /// A checked `float64` matrix: every column numeric or bool (an empty frame
+    /// counts — `all` over no columns is true, checked first).
+    Float,
+    /// A `datetime64[ns]` matrix: every column a datetime.
+    Datetime,
+    /// A lossless object matrix ([`object_array`]): any other mix.
+    Objects,
+}
+
+impl DefaultExport {
+    fn of(cols: &[Column]) -> Self {
+        if cols.iter().all(|c| {
+            matches!(c.view(), ColumnView::F64(_) | ColumnView::F32(_) | ColumnView::I64(..) | ColumnView::I32(..) | ColumnView::Bool(..))
+        }) {
+            Self::Float
+        } else if cols.iter().all(|c| matches!(c.view(), ColumnView::Datetime(_))) {
+            Self::Datetime
+        } else {
+            Self::Objects
+        }
+    }
 }
 
 #[pymethods]
@@ -479,6 +526,44 @@ impl PyDataFrame {
         self.export_numpy(py, dtype.as_ref(), na_value)
     }
 
+    /// The bytes the export named `export` of the visible rows admits before its
+    /// first buffer exists: its plan's peak (`na_value` as the export takes it;
+    /// `directive` for `"exec"` / `"exec_object"`). One of [`_export_catalog`]
+    /// (`to_numpy`, `to_numpy_object`, `index`, `exec`, `exec_object`); a plan
+    /// raises what its export raises. Exposed so the test suite can measure
+    /// each plan against the real export's peak.
+    #[pyo3(signature = (export, na_value = None, directive = None))]
+    pub(crate) fn _export_plan(&self, py: Python<'_>, export: &str, na_value: Option<Bound<'_, PyAny>>, directive: Option<&str>) -> PyResult<u128> {
+        use crate::export_plan::{Catalog, FrameExport};
+        let export = FrameExport::named(export, na_value.is_some())?;
+        let view = self.read()?;
+        let df = view.as_ref();
+        let fill = na_value.as_ref();
+        let plan = match export {
+            FrameExport::Numpy => default_matrix_plan(py, df, fill.is_some())?,
+            FrameExport::NumpyObject => crate::numpy_export::object_export_plan(py, df.columns(), df.height(), true, fill.is_some())?,
+            FrameExport::Index => crate::convert::index_plan(py, &self.meta().labels().index())?,
+            FrameExport::Exec | FrameExport::ExecObject => {
+                let directive = directive.ok_or_else(|| PyValueError::new_err("an exec plan needs its directive"))?;
+                let node = parse(directive).map_err(directive_err)?;
+                let col = self.evaluate(&*self.binding_frame()?, &node, directive)?;
+                if export == FrameExport::Exec {
+                    crate::numpy_export::default_plan(py, &col, fill)?
+                } else {
+                    crate::numpy_export::object_export_plan(py, std::slice::from_ref(&col), col.len(), false, fill.is_some())?
+                }
+            }
+        };
+        Ok(plan.peak())
+    }
+
+    /// The exports [`_export_plan`] names.
+    #[staticmethod]
+    pub(crate) fn _export_catalog() -> Vec<&'static str> {
+        use crate::export_plan::{Catalog, FrameExport};
+        FrameExport::names()
+    }
+
     /// NumPy array protocol. Exports the same 2-D values as `to_numpy`.
     #[pyo3(signature = (dtype = None, copy = None))]
     pub(crate) fn __array__<'py>(
@@ -578,40 +663,41 @@ impl PyDataFrame {
         // `na_value` fill plumbing: with a value AND any missing cell, build the 2-D NA
         // mask once and substitute `na_value` into the holes of whichever array is built.
         let nv = na_value.as_ref();
-        let mask = (nv.is_some() && cols.iter().any(Column::has_missing))
-            .then(|| frame_na_mask(py, df))
+        let masked = nv.is_some() && cols.iter().any(Column::has_missing);
+        let role = match (DefaultExport::of(cols), masked) {
+            (DefaultExport::Objects, false) => "NumPy object array cells",
+            (DefaultExport::Objects, true) => "NumPy object array and NA mask cells",
+            (_, false) => "NumPy matrix cells",
+            (_, true) => "NumPy matrix and NA mask cells",
+        };
+        let mut build = default_matrix_plan(py, df, nv.is_some())?.admit(role)?;
+        let (h, w) = (df.height(), cols.len());
+        let mask = masked
+            .then(|| -> PyResult<_> {
+                build.take(crate::export_plan::Buffer::Mask(h * w))?;
+                frame_na_mask(py, df)
+            })
             .transpose()?;
         let mask = mask.as_ref();
-
-        // Default (no dtype): a numeric/bool frame uses a checked f64 matrix (an
-        // empty frame counts — `all` over no columns is true, checked first).
-        let all_numeric = cols.iter().all(|c| {
-            matches!(c.view(),
-                ColumnView::F64(_)
-                    | ColumnView::F32(_)
-                    | ColumnView::I64(..)
-                    | ColumnView::I32(..)
-                    | ColumnView::Bool(..)
-            )
-        });
-        if all_numeric {
-            crate::numpy_array::admit_shape(&[df.height(), cols.len()], std::mem::size_of::<f64>())?;
-            let (data, h, w) = df.to_row_major_f64().map_err(pyerr)?;
-            let arr = crate::numpy_array::matrix_from_vec(py, data, h, w)?.into_any();
-            return fill_na_2d(arr, mask, nv);
-        }
-        // A datetime-only frame -> a 2-D `datetime64[ns]` built DIRECTLY from the
-        // raw i64 ns buffer (ns-exact, NaT = i64::MIN native). The old path boxed
-        // each cell into a Python `Timestamp` then let NumPy re-coerce it, which
-        // truncated ns and failed outright on a NaT cell.
-        if cols.iter().all(|c| matches!(c.view(), ColumnView::Datetime(_))) {
-            crate::numpy_array::admit_shape(&[df.height(), cols.len()], std::mem::size_of::<i64>())?;
-            let (data, h, w) = df.to_row_major_i64().map_err(pyerr)?;
-            let arr = crate::numpy_array::matrix_from_vec(py, data, h, w)?
-                .call_method1("view", ("datetime64[ns]",))?;
-            return fill_na_2d(arr, mask, nv);
-        }
-        // Any other mix -> a lossless object array, each cell its own typed value.
-        fill_na_2d(object_array(py, df)?, mask, nv)
+        let matrix = crate::export_plan::Buffer::Values { cells: h * w, itemsize: 8 };
+        let arr = match DefaultExport::of(cols) {
+            DefaultExport::Float => {
+                build.take(matrix)?;
+                let (data, h, w) = df.to_row_major_f64().map_err(pyerr)?;
+                crate::numpy_array::matrix_from_vec(py, data, h, w)?.into_any()
+            }
+            // Built DIRECTLY from the raw i64 ns buffer (ns-exact, NaT = i64::MIN
+            // native). The old path boxed each cell into a Python `Timestamp` then
+            // let NumPy re-coerce it, which truncated ns and failed outright on a
+            // NaT cell.
+            DefaultExport::Datetime => {
+                build.take(matrix)?;
+                let (data, h, w) = df.to_row_major_i64().map_err(pyerr)?;
+                crate::numpy_array::matrix_from_vec(py, data, h, w)?.call_method1("view", ("datetime64[ns]",))?
+            }
+            DefaultExport::Objects => object_array(py, &mut build, df)?,
+        };
+        build.finish()?;
+        fill_na_2d(arr, mask, nv)
     }
 }

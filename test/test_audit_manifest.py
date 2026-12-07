@@ -69,6 +69,8 @@ CLASSIFICATION: dict[str, dict[str, str]] = {
         "columns": "metadata", "shape": "metadata", "index": "metadata", "dtypes": "metadata",
         "is_computed": "metadata", "ready": "metadata",
         "_physical_height": "ignore:windowed-internal (memory-bound test hook)",
+        "_export_plan": "ignore:export-internal (export plan test hook)",
+        "_export_catalog": "ignore:export-internal (export plan catalog test hook)",
         "head": "ordering", "tail": "ordering",
         # get_column is the
         # compute-free safe accessor — df[name] EXECUTES a directive when the
@@ -97,6 +99,8 @@ CLASSIFICATION: dict[str, dict[str, str]] = {
         "sort_values": "ordering", "rank": "ordering", "unique": "ordering", "head": "ordering", "tail": "ordering",
         "iloc": "indexing", "loc": "indexing",
         "to_numpy": "conversion and interchange", "to_list": "conversion and interchange", "astype": "conversion and interchange", "to_pandas": "conversion and interchange",
+        "_export_plan": "ignore:export-internal (export plan test hook)",
+        "_export_catalog": "ignore:export-internal (export plan catalog test hook)",
         "to_arrow": "conversion and interchange", "from_arrow": "conversion and interchange",
         "__arrow_c_array__": "conversion and interchange", "__arrow_c_schema__": "conversion and interchange",
         "__dlpack__": "conversion and interchange", "__dlpack_device__": "conversion and interchange",

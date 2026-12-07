@@ -101,8 +101,8 @@ impl PySeries {
         Ok(moments::sorted_median(&v))
     }
     /// The values as `f64` for the float64 operation `op` (raises past 2^53).
-    pub(crate) fn f64_domain(&self, op: &str) -> PyResult<Vec<f64>> {
-        self.inner.data().to_f64_domain(op).map_err(pyerr)
+    pub(crate) fn f64_domain(&self, op: &str) -> PyResult<std::borrow::Cow<'_, [f64]>> {
+        self.inner.data().f64_domain(op).map_err(pyerr)
     }
     /// The `q`-quantile as a raw f64 (linear interpolation, NaN-skipping).
     pub(crate) fn quantile_f64(&self, q: f64) -> PyResult<f64> {
@@ -175,7 +175,9 @@ impl PySeries {
     /// (datetime), which the contract forbids, so it raises here.
     pub(crate) fn map_f64(&self, f: impl Fn(f64) -> f64) -> PyResult<PySeries> {
         self.inner.data().require_numeric().map_err(pyerr)?;
-        let data = Column::f64(self.f64_domain("a math transform")?.iter().map(|&x| f(x)).collect());
+        let data = crate::admit_op(self.inner.data(), volas_core::ColumnOp::FloatMap, |c| {
+            Ok(Column::f64(c.f64_domain("a math transform").map_err(pyerr)?.iter().map(|&x| f(x)).collect()))
+        })?;
         Ok(PySeries {
             inner: Series::new(self.inner.name().map(str::to_owned), data, Arc::clone(self.inner.index())).map_err(pyerr)?,
         })

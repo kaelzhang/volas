@@ -119,7 +119,9 @@ else:
         return original(name, *args, **kwargs)
     builtins.__import__ = importing
 try:
-    s.to_numpy() if BOUNDARY == 'array' else s.sum()
+    # A text column's default export boxes its cells straight into an object
+    # array; a text dtype still converts them through np.array.
+    s.to_numpy(dtype='U') if BOUNDARY == 'array' else s.sum()
 except (MemoryError, AttributeError) as exc:
     assert 'boundary sentinel' in str(exc) or BOUNDARY == 'lookup'
 else:

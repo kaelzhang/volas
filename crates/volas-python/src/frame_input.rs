@@ -15,12 +15,12 @@ use pyo3::exceptions::{PyMemoryError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyFloat, PyInt, PyList, PyRange, PyString, PyTuple, PyType};
 use volas_arrow::ArrowInput;
-use volas_core::{Column, DType};
+use volas_core::{CastTarget, Column, DType};
 
 use crate::array_like::NumpyKind;
 use crate::coerce::{
-    column_rank_error, column_value_error, list_to_column, plain_ndarray_to_column, range_column, CastTarget,
-    CoerceDepth, ValuesRoute,
+    column_rank_error, column_value_error, list_to_column, plain_ndarray_to_column, range_column, CoerceDepth,
+    ValuesRoute,
 };
 use crate::frame_budget::HeldPeak;
 use crate::masked_array::MaskedArrayPlan;
@@ -79,10 +79,10 @@ impl ColumnBudget {
 
     /// Refuse a column input that has no volas dtype, or whose dtype `cast` does not
     /// take ([`CastTarget::check`]), before a value of it is read.
-    pub(crate) fn check_column(self, cast: Option<CastTarget>) -> PyResult<()> {
+    pub(crate) fn check_column(self, cast: Option<CastTarget<'_>>) -> PyResult<()> {
         self.materializes.refuse()?;
         match (cast, self.dtype()) {
-            (Some(target), Some(dtype)) => target.check(dtype),
+            (Some(target), Some(dtype)) => target.check(dtype).map_err(pyerr),
             _ => Ok(()),
         }
     }

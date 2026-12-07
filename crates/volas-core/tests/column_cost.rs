@@ -7,8 +7,8 @@ use volas_core::{BinOp, CmpOp, Column, DType};
 #[test]
 fn homogeneous_float_arithmetic_allocates_only_its_output() {
     for dtype in [DType::F64, DType::F32] {
-        let a = Column::f64(vec![1.; 30_000]).cast(dtype).unwrap();
-        let b = Column::f64(vec![2.; 30_000]).cast(dtype).unwrap();
+        let a = Column::f64(vec![1.; 30_000]).astype(volas_core::CastTarget::DType(dtype)).unwrap();
+        let b = Column::f64(vec![2.; 30_000]).astype(volas_core::CastTarget::DType(dtype)).unwrap();
         for op in [Some(BinOp::Add), Some(BinOp::Sub), Some(BinOp::Mul), None] {
             let (out, calls, bytes) = measure(|| match op {
                 Some(op) => a.binary(&b, op).unwrap(),
@@ -23,8 +23,8 @@ fn homogeneous_float_arithmetic_allocates_only_its_output() {
 #[test]
 fn same_float_select_allocates_only_its_output() {
     for dtype in [DType::F64, DType::F32] {
-        let a = Column::f64(vec![1.; 30_000]).cast(dtype).unwrap();
-        let b = Column::f64(vec![2.; 30_000]).cast(dtype).unwrap();
+        let a = Column::f64(vec![1.; 30_000]).astype(volas_core::CastTarget::DType(dtype)).unwrap();
+        let b = Column::f64(vec![2.; 30_000]).astype(volas_core::CastTarget::DType(dtype)).unwrap();
         let cond = vec![true; a.len()];
         let (out, calls, _) = measure(|| a.select(&cond, &b, dtype).unwrap());
         assert!(out.equals(&a));
@@ -35,8 +35,8 @@ fn same_float_select_allocates_only_its_output() {
 #[test]
 fn float_comparison_allocates_only_its_output() {
     for dtype in [DType::F64, DType::F32] {
-        let a = Column::f64(vec![1.; 30_000]).cast(dtype).unwrap();
-        let b = Column::f64(vec![2.; 30_000]).cast(dtype).unwrap();
+        let a = Column::f64(vec![1.; 30_000]).astype(volas_core::CastTarget::DType(dtype)).unwrap();
+        let b = Column::f64(vec![2.; 30_000]).astype(volas_core::CastTarget::DType(dtype)).unwrap();
         let (out, calls, _) = measure(|| a.compare(&b, CmpOp::Lt).unwrap());
         assert!(out.as_bool().unwrap().iter().all(|&x| x));
         assert!(calls <= 2, "{dtype}: {calls} allocations");
@@ -49,8 +49,8 @@ fn float_comparison_allocates_only_its_output() {
 #[test]
 fn float_cast_preallocates_the_output_without_a_validity_mask() {
     for (from, to) in [(DType::F64, DType::F32), (DType::F32, DType::F64)] {
-        let a = Column::f64(vec![1.; 30_000]).cast(from).unwrap();
-        let (out, calls, _) = measure(|| a.cast(to).unwrap());
+        let a = Column::f64(vec![1.; 30_000]).astype(volas_core::CastTarget::DType(from)).unwrap();
+        let (out, calls, _) = measure(|| a.astype(volas_core::CastTarget::DType(to)).unwrap());
         assert_eq!(out.dtype(), to);
         assert_eq!(out.len(), a.len());
         assert!(calls <= 2, "{from} -> {to}: {calls} allocations");
@@ -61,7 +61,7 @@ fn float_cast_preallocates_the_output_without_a_validity_mask() {
 fn dense_fills_learn_the_buffer_fact_and_share_storage() {
     for dtype in [DType::F64, DType::F32] {
         for forward in [None, Some(true), Some(false)] {
-            let c = Column::f64(vec![1.; 30_000]).cast(dtype).unwrap();
+            let c = Column::f64(vec![1.; 30_000]).astype(volas_core::CastTarget::DType(dtype)).unwrap();
             assert_eq!(c.known_has_nan(), None);
             let (out, calls, _) = measure(|| match forward {
                 None => c.fillna(2.).unwrap(),

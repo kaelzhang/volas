@@ -608,3 +608,19 @@ run(lambda: volas.to_datetime(b_over))
 
     parsed = volas.to_datetime(["2025-01-01", None], format="%Y-%m-%d")
     assert parsed.dtype == "datetime64[ns]" and parsed.isna().to_list() == [False, True]
+
+
+def test_to_datetime_prices_an_input_by_the_core_plan_at_any_size():
+    # volas-core plans the conversion from the input's dtype and rows before the
+    # input column is built: a dtype no conversion reads is the same TypeError
+    # small and past the host, and a readable one past the host is refused.
+    body = """
+for rows in (2, H // 9 + 1000):
+    run(lambda: volas.to_datetime(np.broadcast_to(np.True_, (rows,))))
+run(lambda: volas.to_datetime(np.broadcast_to(np.float32(1), (H // 12 + 1000,)), unit="s"))
+"""
+    out, _ = _run_guarded(body, rss_limit_mib=420)
+    lines = out.splitlines()
+    assert len(lines) == 3, out
+    assert all(line.startswith("RAISED TypeError: cannot read a bool column") for line in lines[:2]), out
+    assert lines[2].startswith("RAISED MemoryError:"), out

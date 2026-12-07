@@ -84,9 +84,13 @@ pub(crate) fn admit_shape(shape: &[usize], itemsize: usize) -> PyResult<usize> {
 /// Admit storage owned by an export before handing its shape to NumPy.
 pub(crate) fn admit_allocation(shape: &[usize], itemsize: usize) -> PyResult<usize> {
     let cells = admit_shape(shape, itemsize)?;
-    volas_core::admit_bytes(cells, cells as u128 * itemsize as u128, "NumPy array cells")
-        .map_err(crate::pyerr)?;
+    admit_copy(cells, itemsize, "NumPy array cells")?;
     Ok(cells)
+}
+
+/// Admit an export's copy of `cells` values of `itemsize` bytes against the host.
+pub(crate) fn admit_copy(cells: usize, itemsize: usize, role: &str) -> PyResult<()> {
+    volas_core::admit_bytes(cells, cells as u128 * itemsize as u128, role).map_err(crate::pyerr)
 }
 
 /// Allocate a C-contiguous, zero-initialized NumPy array of shape `shape`.
@@ -114,12 +118,13 @@ pub(crate) fn zeros<'py, T: Element>(
 /// Allocate a 1-D NumPy `object` array of length `len` and populate each slot
 /// from `next_cell`. On error mid-fill, remaining slots stay NULL (NumPy
 /// zero-initializes `NPY_OBJECT` buffers), so dropping the partial array is safe.
+/// The caller admits the export, the objects `next_cell` boxes included.
 pub(crate) fn object_1d<'py>(
     py: Python<'py>,
     len: usize,
     mut next_cell: impl FnMut(usize) -> PyResult<Py<PyAny>>,
 ) -> PyResult<Bound<'py, PyArray1<Py<PyAny>>>> {
-    admit_allocation(&[len], size_of::<Py<PyAny>>())?;
+    admit_shape(&[len], size_of::<Py<PyAny>>())?;
     let mut dims = [len as npy_intp];
     let ptr = raw_new_from_descr(
         py,
@@ -139,6 +144,23 @@ pub(crate) fn object_1d<'py>(
         unsafe { data.add(slot).write(cell) };
     }
     Ok(array)
+}
+
+/// Copy `values` into a new 1-D NumPy array, admitting the copy against the
+/// host before it is allocated.
+pub(crate) fn from_slice<'py, T: Element + Copy + Send + Sync>(
+    py: Python<'py>,
+    values: &[T],
+) -> PyResult<Bound<'py, PyArray1<T>>> {
+    admit_allocation(&[values.len()], size_of::<T>())?;
+    from_vec(py, values.to_vec())
+}
+
+/// Epoch nanoseconds as a `datetime64[ns]` array: the int64 copy and NumPy's
+/// converted array are both live during the conversion, so both are admitted.
+pub(crate) fn datetime_from_slice<'py>(py: Python<'py>, values: &[i64]) -> PyResult<Bound<'py, PyAny>> {
+    admit_allocation(&[2, values.len()], size_of::<i64>())?;
+    from_vec(py, values.to_vec())?.call_method1("astype", ("datetime64[ns]",))
 }
 
 /// Move a `Vec<T>` into a 1-D writeable C-contiguous NumPy array without copying.

@@ -231,7 +231,7 @@ fn parse_ns_format_preserves_a_fixed_width_fraction_without_seconds() {
 #[test]
 fn strptime_preserves_a_fraction_when_only_hours_and_minutes_are_given() {
     assert_eq!(
-        Strptime::new("%H:%M.%f").parse("09:30.123456").unwrap(),
+        Strptime::new("%H:%M.%f").parse("09:30.123456", &crate::tz::Tz::Utc).unwrap(),
         -2_208_954_599_876_544_000
     );
 }

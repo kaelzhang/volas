@@ -42,19 +42,19 @@ fn datetime_append_same_dtype_only() {
 #[test]
 fn to_datetime_parses_strings() {
     let c = Column::str(vec!["2020-01-01".into(), "2020-01-02 03:04:05".into()]);
-    let dt = c.to_datetime().unwrap();
+    let dt = c.to_datetime_in(&crate::tz::Tz::Utc).unwrap();
     assert_eq!(dt.dtype(), DType::Datetime);
     assert_eq!(dt.len(), 2);
     // idempotent on an already-datetime column
-    assert_eq!(dt.to_datetime().unwrap(), dt);
+    assert_eq!(dt.to_datetime_in(&crate::tz::Tz::Utc).unwrap(), dt);
 }
 
 #[test]
 fn to_datetime_errors() {
     assert!(Column::str(vec!["not-a-date".into()])
-        .to_datetime()
+        .to_datetime_in(&crate::tz::Tz::Utc)
         .is_err());
-    assert!(Column::i64(vec![1, 2]).to_datetime().is_err());
+    assert!(Column::i64(vec![1, 2]).to_datetime_in(&crate::tz::Tz::Utc).is_err());
 }
 
 #[test]

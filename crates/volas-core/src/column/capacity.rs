@@ -112,16 +112,18 @@ impl Column {
 
     /// Exact newly allocated bytes of `output` relative to `self`: `0` when
     /// `output` shares `self`'s full storage identity, and excludes shared
-    /// `Arc`-cloned validity words when `output` reuses `self`'s validity mask.
-    #[inline]
-    pub(crate) fn newly_allocated_bytes(&self, output: &Column) -> u128 {
+    /// `Arc`-cloned validity words when `output` reuses the validity mask of
+    /// `self` or of `operand` (a binary operation's right column, whose mask a
+    /// dense left side passes through).
+    pub(crate) fn newly_allocated_bytes(&self, operand: Option<&Column>, output: &Column) -> u128 {
         let in_id = self.storage_identity();
         let out_id = output.storage_identity();
         if in_id == out_id {
             return 0;
         }
         let total = output.storage_bytes();
-        if in_id.3.is_some() && in_id.3 == out_id.3 {
+        let shares_mask = |id: ColumnIdentity| id.3.is_some() && id.3 == out_id.3;
+        if shares_mask(in_id) || operand.is_some_and(|o| shares_mask(o.storage_identity())) {
             total.saturating_sub(crate::ValiditySpec::Bitmap { rows: output.len() }.bytes())
         } else {
             total

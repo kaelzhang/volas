@@ -35,7 +35,7 @@ fn check_cast_refuses_what_cast_refuses_by_dtype() {
             assert_eq!(rule, dtype_error(sample(from).cast(to)), "{from} -> {to}");
         }
         let parse = from.check_cast(DType::Datetime).err().map(|e| e.to_string());
-        assert_eq!(parse, dtype_error(sample(from).to_datetime()), "{from} parsed as datetime");
+        assert_eq!(parse, dtype_error(sample(from).to_datetime_in(&crate::tz::Tz::Utc)), "{from} parsed as datetime");
     }
     // one refusal of each kind, by its exact wording
     assert_eq!(

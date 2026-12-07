@@ -732,6 +732,7 @@ dependencies = [
 name = "volas-python"
 version = "3.0.4"
 dependencies = [
+ "libc",
  "ndarray",
  "numpy",
  "pyo3",

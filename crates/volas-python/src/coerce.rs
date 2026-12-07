@@ -5,7 +5,7 @@ use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyList;
-use volas_core::{datetime, Column, DType};
+use volas_core::{datetime, CastTarget, Column, DType};
 
 #[allow(unused_imports)]
 use crate::*;
@@ -205,55 +205,14 @@ pub(crate) fn datetime_unit_of(s: &str) -> Option<&'static str> {
     }
 }
 
-/// The single column-cast dtype owner shared by `Series.astype`, `DataFrame.astype`,
-/// and `DataFrame(..., dtype=...)`: datetime targets carry their epoch unit so
-/// numeric columns scale by unit while text / datetime columns parse or pass through.
-#[derive(Clone, Copy)]
-pub(crate) enum CastTarget {
-    Datetime(&'static str),
-    DType(DType),
-}
-
-impl CastTarget {
-    pub(crate) fn parse(s: &str) -> PyResult<Self> {
-        match datetime_unit_of(s) {
-            Some(unit) => Ok(Self::Datetime(unit)),
-            None => Ok(Self::DType(parse_dtype(s)?)),
-        }
+/// Parse a pandas-style `astype` dtype string into the core cast target shared by
+/// `Series.astype`, `DataFrame.astype` and `DataFrame(..., dtype=...)`: a
+/// `datetime64[...]` spelling carries its epoch unit.
+pub(crate) fn parse_cast_target(s: &str) -> PyResult<CastTarget<'static>> {
+    match datetime_unit_of(s) {
+        Some(unit) => Ok(CastTarget::Datetime { unit }),
+        None => Ok(CastTarget::DType(parse_dtype(s)?)),
     }
-
-    pub(crate) fn target_dtype(self) -> DType {
-        match self {
-            Self::Datetime(_) => DType::Datetime,
-            Self::DType(dt) => dt,
-        }
-    }
-
-    /// Whether this cast takes a column of `dtype`, decided by the dtype alone — the
-    /// rules [`Self::cast`] applies through its core owners ([`DType::check_cast`],
-    /// [`DType::check_epoch_cast`]), for a caller to refuse a cast before it reads (or
-    /// materializes) a value.
-    pub(crate) fn check(self, dtype: DType) -> PyResult<()> {
-        match self {
-            Self::Datetime(_) if parses_as_datetime(dtype) => Ok(()),
-            Self::Datetime(_) => dtype.check_epoch_cast().map_err(pyerr),
-            Self::DType(to) => dtype.check_cast(to).map_err(pyerr),
-        }
-    }
-
-    pub(crate) fn cast(self, col: &Column) -> PyResult<Column> {
-        match self {
-            Self::Datetime(_) if parses_as_datetime(col.dtype()) => col.to_datetime().map_err(pyerr),
-            Self::Datetime(unit) => col.epoch_to_datetime(unit).map_err(pyerr),
-            Self::DType(dt) => col.cast(dt).map_err(pyerr),
-        }
-    }
-}
-
-/// A datetime cast passes a datetime column through and parses text; it reads any other
-/// column as epoch numbers of its unit.
-fn parses_as_datetime(dtype: DType) -> bool {
-    matches!(dtype, DType::Datetime | DType::Utf8)
 }
 
 /// The NumPy mask API for a genuine MaskedArray, including `np.ma.masked`.

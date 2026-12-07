@@ -78,7 +78,13 @@ type DlParts = PyResult<(*mut c_void, DLDataType, usize, Arc<dyn Any + Send + Sy
 impl DlExport {
     fn parts<T: Element + Clone + Send + Sync + 'static>(self, buffer: &Buffer<T>, code: u8, bits: u8) -> DlParts {
         let owned;
-        let b = if self.copy { owned = Buffer::from_vec(buffer.to_vec()); &owned } else { buffer };
+        let b = if self.copy {
+            crate::numpy_array::admit_copy(buffer.len(), size_of::<T>(), "DLPack copy cells")?;
+            owned = Buffer::from_vec(buffer.to_vec());
+            &owned
+        } else {
+            buffer
+        };
         let data = if b.is_empty() { ptr::null_mut() } else { b.as_ptr() as *mut c_void };
         Ok((data, DLDataType { code, bits, lanes: 1 }, b.len(), b.keepalive()))
     }

@@ -25,3 +25,4 @@ volas-arrow = { workspace = true }
 pyo3 = { version = "0.30.1", features = ["extension-module", "multiple-pymethods"] }
 numpy = "0.30"
 ndarray = "0.16"
+libc = "0.2"

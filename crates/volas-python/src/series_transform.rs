@@ -6,7 +6,7 @@ use std::sync::Arc;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use volas_core::{
-    stats, CmpOp, Column, Series,
+    stats, BoolOp, CmpOp, Column, Series,
 };
 
 #[allow(unused_imports)]
@@ -90,30 +90,11 @@ impl PySeries {
         admitted.finish();
         bool_series(&self.inner, out)
     }
-
-    /// [`PySeries::replace`] with its cells built once per dtype ([`ReplacedCells`]), so
-    /// a frame builds them once for all of its columns.
-    pub(crate) fn replace_cells(&self, cells: &mut ReplacedCells<'_, '_, '_>) -> PyResult<PySeries> {
-        let data = self.inner.data();
-        let Some(old) = cells.matched(data.dtype())? else {
-            return col_to_series(&self.inner, data.clone());
-        };
-        let old_key = cell_key(&old, 0);
-        let positions: Vec<usize> = (0..data.len()).filter(|&i| cell_key(data, i) == old_key).collect();
-        if positions.is_empty() {
-            return col_to_series(&self.inner, data.clone());
-        }
-        let newc = cells.written(data.dtype())?;
-        let mut out = data.clone();
-        out.scatter(&positions, &newc).map_err(pyerr)?;
-        col_to_series(&self.inner, out)
-    }
 }
 
 /// A scalar `replace`'s two cells per column dtype — the cell `operand` matches
 /// ([`replaced_cell`]) and the cell `replacement` writes — each built the first time a
-/// column of that dtype needs it, so a frame's budget and its replacement share one
-/// build per dtype. The written cell is built only for a column with a match: a
+/// column of that dtype needs it, so a frame's columns share one build per dtype. The written cell is built only for a column with a match: a
 /// replacement a matched column cannot hold raises, an unmatched column never asks.
 pub(crate) struct ReplacedCells<'s, 'a, 'py> {
     operand: &'s CellScalar<'a, 'py>,
@@ -165,7 +146,7 @@ pub(crate) fn replaced_cell(operand: &CellScalar<'_, '_>, dtype: volas_core::DTy
     if operand.is_instant() || (dtype == volas_core::DType::Utf8) != operand.is_text() {
         return Ok(None);
     }
-    operand.comparison(dtype, 1).map(Some)
+    operand.comparison(dtype).map(Some)
 }
 
 #[pymethods]
@@ -196,8 +177,8 @@ impl PySeries {
         // missing cell compares false on both sides
         let above = series_cmp(&self.inner, left, lo)?;
         let below = series_cmp(&self.inner, right, hi)?;
-        let (a, b) = (above.inner.data().as_bool().expect("bool"), below.inner.data().as_bool().expect("bool"));
-        bool_series(&self.inner, a.iter().zip(b).map(|(&x, &y)| x && y).collect())
+        let both = above.inner.data().logical(below.inner.data(), BoolOp::And).map_err(pyerr)?;
+        col_to_series(&self.inner, both)
     }
 
     /// Replace every cell equal to `to_replace` with `value`, dtype-preserving
@@ -213,29 +194,39 @@ impl PySeries {
         let replacement = CellScalar::of(value)?;
         operand.require_supported()?;
         replacement.require_supported()?;
-        self.replace_cells(&mut ReplacedCells::new(&operand, &replacement))
+        let mut cells = ReplacedCells::new(&operand, &replacement);
+        let col = self.inner.data();
+        let Some(old) = cells.matched(col.dtype())? else {
+            return col_to_series(&self.inner, col.clone());
+        };
+        let key = cell_key(&old, 0);
+        let planned = col.plan_replace(|i| cell_key(col, i) == key, || cells.written(col.dtype()))?;
+        col_to_series(&self.inner, planned.run().map_err(pyerr)?)
     }
 
     /// Linear interpolation across interior missing values (pandas
     /// `interpolate(method='linear')`); leading/trailing gaps stay missing.
     pub(crate) fn interpolate(&self) -> PyResult<PySeries> {
         self.inner.data().require_numeric().map_err(pyerr)?;
-        let v = self.f64_domain("interpolate")?;
-        let n = v.len();
-        let valid: Vec<bool> = (0..n).map(|i| self.inner.data().is_valid(i)).collect();
-        let mut out = v.clone();
-        let mut last: Option<usize> = None;
-        for i in 0..n {
-            if valid[i] {
-                if let Some(l) = last {
-                    if i > l + 1 {
-                        volas_numeric::quotient::interpolate_linear_gap(v[l], v[i], &mut out[l + 1..i]);
+        let out = crate::admit_op(self.inner.data(), volas_core::ColumnOp::Interpolate, |c| {
+            let v = c.f64_domain("interpolate").map_err(pyerr)?;
+            let n = v.len();
+            let valid: Vec<bool> = (0..n).map(|i| c.is_valid(i)).collect();
+            let mut out = v.to_vec();
+            let mut last: Option<usize> = None;
+            for i in 0..n {
+                if valid[i] {
+                    if let Some(l) = last {
+                        if i > l + 1 {
+                            volas_numeric::quotient::interpolate_linear_gap(v[l], v[i], &mut out[l + 1..i]);
+                        }
                     }
+                    last = Some(i);
                 }
-                last = Some(i);
             }
-        }
-        col_to_series(&self.inner, Column::f64(out))
+            Ok(Column::f64(out))
+        })?;
+        col_to_series(&self.inner, out)
     }
 
     /// A fixed-window rolling aggregator (pandas `rolling(window, min_periods,
@@ -397,14 +388,12 @@ impl PySeries {
     /// Boolean mask of missing (`volas.NA`) values, across every dtype (a float
     /// `NaN`, an int/bool validity hole, a datetime `NaT`).
     pub(crate) fn isna(&self) -> PyResult<PySeries> {
-        let c = self.inner.data();
-        bool_series(&self.inner, c.validity_mask(false))
+        col_to_series(&self.inner, self.inner.data().na_mask(false).map_err(pyerr)?)
     }
 
     /// Boolean mask of present (non-missing) values.
     pub(crate) fn notna(&self) -> PyResult<PySeries> {
-        let c = self.inner.data();
-        bool_series(&self.inner, c.validity_mask(true))
+        col_to_series(&self.inner, self.inner.data().na_mask(true).map_err(pyerr)?)
     }
 
     /// Drop missing (NaN) elements (carries their index labels with them).
@@ -421,7 +410,7 @@ impl PySeries {
     /// Cast to a dtype (`'float64'` / `'int64'` / `'bool'` / `'str'` /
     /// `'datetime64[ns]'` / ...), pandas `astype`.
     pub(crate) fn astype(&self, dtype: &str) -> PyResult<PySeries> {
-        let col = CastTarget::parse(dtype)?.cast(self.inner.data())?;
+        let col = self.inner.data().astype(parse_cast_target(dtype)?).map_err(pyerr)?;
         Ok(PySeries {
             inner: Series::new(self.inner.name().map(str::to_owned), col, Arc::clone(self.inner.index())).map_err(pyerr)?,
         })
@@ -465,7 +454,7 @@ impl PySeries {
         // rank is order-based, so it serves any ordered dtype (str lexically,
         // datetime by raw i64) — not the f64 funnel, which loses sub-256ns
         // datetime order. The rank VALUES are always float64 (pandas).
-        f64_series(&self.inner, self.inner.data().rank_with_na(method, ascending, pct, na))
+        col_to_series(&self.inner, self.inner.data().rank_with_na(method, ascending, pct, na).map_err(pyerr)?)
     }
 
     /// Element-wise absolute value (pandas `abs`), dtype-preserving.

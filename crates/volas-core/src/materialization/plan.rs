@@ -71,34 +71,6 @@ impl ValiditySpec {
     }
 }
 
-/// Pure-data descriptor for Python object export overhead so `volas-core` models
-/// CPython heap allocations without depending on PyO3.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PyObjectFootprint {
-    /// Per-object CPython header and alignment bytes for non-interned objects.
-    pub per_object_header: u16,
-    /// Number of non-interned objects to materialize.
-    pub object_count: usize,
-    /// Total raw payload bytes across the exported objects.
-    pub payload_bytes: u128,
-    /// Number of pointer slots per container copy.
-    pub pointer_slots: usize,
-    /// Number of simultaneously resident pointer-slot containers (e.g. list + array).
-    pub slot_copies: u8,
-}
-
-impl PyObjectFootprint {
-    /// Exact modeled byte footprint of the Python export.
-    #[inline]
-    pub const fn bytes(self) -> u128 {
-        let headers = (self.object_count as u128).saturating_mul(self.per_object_header as u128);
-        let pointers = (self.pointer_slots as u128)
-            .saturating_mul(std::mem::size_of::<usize>() as u128)
-            .saturating_mul(self.slot_copies as u128);
-        headers.saturating_add(self.payload_bytes).saturating_add(pointers)
-    }
-}
-
 /// Typed description of every buffer materialized under a [`MaterializationPlan`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BufferKind {
@@ -140,8 +112,6 @@ pub enum BufferKind {
     },
     /// Formatted text output plus optional intermediate `Vec<String>` cell slots.
     TextBuffer { text_bytes: u128, cell_slots: usize },
-    /// Python object export footprint.
-    PyExport(PyObjectFootprint),
     /// Fixed per-batch or container metadata overhead.
     Overhead { bytes: u128 },
 }
@@ -237,7 +207,6 @@ impl BufferKind {
             } => text_bytes.saturating_add(
                 (cell_slots as u128).saturating_mul(std::mem::size_of::<String>() as u128),
             ),
-            BufferKind::PyExport(fp) => fp.bytes(),
             BufferKind::Overhead { bytes } => bytes,
         }
     }
