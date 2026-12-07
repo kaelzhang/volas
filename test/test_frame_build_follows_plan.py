@@ -52,11 +52,11 @@ def held_to_budget(refused, built, left):
 GROWS_ARROW = '''
 arrow_calls = 0
 class Grows:
-    """A float64 array-like that grows an Arrow array of `arrow_rows` long strings once it
-    was planned."""
-    dtype = np.dtype("float64")
+    """An array-like of dtype `dtype` (float64 by default) that grows an Arrow array of
+    `arrow_rows` long strings once it was planned."""
     ndim = 1
-    def __init__(self, items, arrow_rows):
+    def __init__(self, items, arrow_rows, dtype="float64"):
+        self.dtype = np.dtype(dtype)
         self.items = items
         self.arrow_rows = arrow_rows
         self.grown = False
@@ -80,8 +80,10 @@ def test_an_array_like_growing_an_arrow_array_is_built_as_it_was_planned(arrow_r
 
 
 def test_an_array_like_growing_an_arrow_array_stays_within_the_frame_budget():
-    # the planned route reads the items: their text is held to what the frame leaves it
-    setup, left = budget(GROWS_ARROW + 'col = Grows(["y" * 10_000] * n, n)')
+    # the planned route reads the items: their text is held to what the frame leaves it.
+    # The declared dtype decides the column, so the long strings are declared text (a
+    # one-character width, which bounds nothing the items hold)
+    setup, left = budget(GROWS_ARROW + 'col = Grows(["y" * 10_000] * n, n, "U1")')
     setup += 'def change(): col.grown = True\n'
     refused, arrow = outcome(setup, 'volas.DataFrame({"a": col, "b": filler}, index=Later(n))',
                              after='print("arrow", arrow_calls)').splitlines()

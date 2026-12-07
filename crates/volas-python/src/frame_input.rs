@@ -461,9 +461,10 @@ pub(crate) enum PyColumnPlan<'py> {
         contract: PlannedSource<'py>,
         list_slot: bool,
     },
-    /// An array-like whose declared dtype decides its read ([`Materializes::array_like`]),
-    /// read by the [`ValuesRoute`] that dtype decided (none for an array-like volas cannot
-    /// read: refused when it is built, once the frame was admitted).
+    /// An array-like declaring a dtype, read by the [`ValuesRoute`] that dtype decided
+    /// ([`Materializes::array_like`]; the sequence protocol when it decides nothing) —
+    /// none for an array-like volas cannot read: refused when it is built, once the frame
+    /// was admitted.
     ArrayLike {
         v: Bound<'py, PyAny>,
         route: Option<ValuesRoute>,
@@ -611,12 +612,16 @@ impl<'py> PyColumnPlan<'py> {
         if rank.is_some_and(|rank| rank != 1) {
             return Err(column_rank_error());
         }
-        // an array-like whose declared dtype decides its read ([`Materializes::array_like`])
-        if let Some(materializes) = Materializes::array_like(v)? {
-            let route = ValuesRoute::decided(v, materializes, rank)?;
-            let (kind, itemsize) = array_like_layout(v)?.ok_or_else(column_value_error)?;
+        if let Some((kind, itemsize)) = array_like_layout(v)? {
+            // an array-like is read by the route its declared dtype decides
+            // ([`Materializes::array_like`]); a dtype that decides nothing (no item size, a
+            // kind read as a plain sequence) has its items read by the sequence protocol
+            let (route, materializes) = match Materializes::array_like(v)? {
+                Some(materializes) => (ValuesRoute::decided(v, materializes, rank)?, materializes),
+                None => (is_sequence(v)?.then_some(ValuesRoute::Listed), Materializes::Undecided),
+            };
             let mut text = None;
-            let (peak, retained) = if materializes == Materializes::Undecided {
+            let (peak, retained) = if kind == NumpyKind::Object {
                 // `tolist()` holds a slot a cell; the cells of its `object` values (a
                 // pandas `object` Series' or Index's) are read in place
                 let slots = (len as u128).saturating_mul(LIST_SLOT as u128);
@@ -627,7 +632,10 @@ impl<'py> PyColumnPlan<'py> {
                 }
                 (retained.saturating_add(slots), retained)
             } else {
-                let retained = materializes.retained_bytes(itemsize, len);
+                // the column its dtype decided, or — when its values decide — what values of
+                // its declared layout hold
+                let priced = if materializes.dtype().is_some() { materializes } else { Materializes::numpy(kind, itemsize) };
+                let retained = priced.retained_bytes(itemsize, len);
                 (retained, retained)
             };
             let budget = ColumnBudget::owned(len, peak, retained, materializes);
