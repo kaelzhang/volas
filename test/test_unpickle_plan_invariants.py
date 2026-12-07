@@ -416,15 +416,17 @@ def test_time_frame_toctou_str_column_pass2_mutation_rejected():
         volas_rs._unpickle(state)
 
 
-def test_time_frame_toctou_window_declared_mutation_rejected():
+@pytest.mark.parametrize('mutate_open', [False, True])
+def test_time_frame_toctou_window_declared_mutation_rejected(mutate_open):
     main_ts = np.array([0, HOUR_NS], dtype=np.int64)
     open_ts = np.array([HOUR_NS, HOUR_NS + 1], dtype=np.int64)
 
     def mutate_both():
         main_ts[0] = 123
-        main_ts[1] = 456
-        open_ts[0] = 999 * DAY_NS
-        open_ts[1] = 999 * DAY_NS + 1
+        if mutate_open:
+            main_ts[1] = 456
+            open_ts[0] = 999 * DAY_NS
+            open_ts[1] = 999 * DAY_NS + 1
 
     df = volas.DataFrame(
         {'close': [10.0, 20.0]},
@@ -450,7 +452,8 @@ def test_time_frame_toctou_window_declared_mutation_rejected():
             'declared': _MutatingStrSeq(['ema:2'], 1, mutate_both),
         },
     }
-    with pytest.raises(ValueError, match='"open" holds other bars than the forming period'):
+    error = '"open" holds other bars than the forming period' if mutate_open else 'not a period start'
+    with pytest.raises(ValueError, match=error):
         volas_rs._unpickle(state)
 
 

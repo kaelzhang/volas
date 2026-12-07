@@ -169,6 +169,82 @@ def test_time_frame_aggregators_follow_column_membership(operation):
         assert resampled['renamed'].to_list() == [1., 2.]
 
 
+@pytest.mark.parametrize('operation', ['getitem', 'loc', 'iloc', 'constructor', 'drop', 'rename'])
+@pytest.mark.parametrize(('name', 'values', 'expected'), [
+    ('open', (10., 20.), 10.), ('high', (20., 10.), 20.),
+    ('low', (10., 20.), 10.), ('close', (10., 20.), 20.),
+    ('volume', (10., 20.), 30.),
+])
+@pytest.mark.parametrize('override', [False, True])
+def test_reintroduced_ohlcv_columns_use_the_default_on_append(operation, name, values, expected, override):
+    frame = DataFrame({'keep': [1.], name: [10.]}, index=_timestamps(0), time_frame='5m',
+                      cumulators={name: 'first'} if override else None)
+    if operation == 'getitem':
+        frame = frame[['keep']]
+    elif operation == 'loc':
+        frame = frame.loc[:, ['keep']]
+    elif operation == 'iloc':
+        frame = frame.iloc[:, [0]]
+    elif operation == 'constructor':
+        frame = DataFrame(frame, columns=['keep'])
+    elif operation == 'drop':
+        frame = frame.drop([name], axis=1)
+    else:
+        frame = frame.rename({name: 'renamed'})
+    frame[name] = [10.]
+    for minute, value in zip((5, 6), values):
+        bar = {'keep': [2.], name: [value]}
+        if operation == 'rename':
+            bar['renamed'] = [value]
+        frame.append(DataFrame(bar, index=_timestamps(minute)))
+    assert frame[name].to_list() == [10., expected]
+    if operation == 'rename':
+        assert frame['renamed'].to_list() == [10., values[0] if override else expected]
+
+
+@pytest.mark.parametrize('saved_volume', [[], [('volume', 'last')]])
+def test_legacy_time_frame_restore_preserves_live_aggregators_until_columns_are_renamed(saved_volume):
+    source = DataFrame({'volume': [1.]}, index=_timestamps(0), time_frame='5m')
+    restore, (state,) = source.__reduce__()
+    state['time_frame']['cumulators'] = saved_volume + [('a', 'sum')]
+    frame = restore(state).rename({'volume': 'renamed'})
+    frame['volume'] = [1.]
+    frame['a'] = [1.]
+    for minute, value in [(5, 10.), (6, 20.)]:
+        frame.append(DataFrame({name: [value] for name in frame.columns}, index=_timestamps(minute)))
+    assert frame['volume'].to_list() == [1., 30.]
+    assert frame['renamed'].to_list() == [1., 20.]
+    assert frame['a'].to_list() == [1., 20.]
+
+
+@pytest.mark.parametrize('dtype', [None, 'float64'])
+@pytest.mark.parametrize('with_index', [False, True])
+def test_constructor_projection_reseeds_without_removed_column_overrides(dtype, with_index):
+    index = _timestamps(0, 5)
+    source = DataFrame({'a': [1., 2.], 'b': [3., 4.]}, index=index,
+                       time_frame='5m', cumulators={'a': 'sum', 'b': 'first'})
+    frame = DataFrame(source, columns=['b'], dtype=dtype, index=index if with_index else None)
+    labels = frame.copy()
+    frame['a'] = [10., 20.]
+    frame.append(DataFrame({'a': [100.], 'b': [10.]}, index=_timestamps(10)))
+    frame.append(DataFrame({'a': [5.], 'b': [20.]}, index=_timestamps(11)))
+    assert frame['a'].to_list() == [10., 20., 5.]
+    assert frame['b'].to_list() == [3., 4., 10.]
+    labels['a'] = ['one', 'two']
+    assert labels['a'].to_list() == ['one', 'two']
+
+
+def test_moving_a_column_into_the_index_discards_its_aggregator_override():
+    index = _timestamps(0, 5)
+    source = DataFrame({'a': index, 'b': [1., 2.]}, index=index, time_frame='5m',
+                       cumulators={'a': 'first'})
+    frame = source.set_index('a')
+    frame['a'] = [10., 20.]
+    frame.append(DataFrame({'a': [100.], 'b': [3.]}, index=_timestamps(10)))
+    frame.append(DataFrame({'a': [5.], 'b': [4.]}, index=_timestamps(11)))
+    assert frame['a'].to_list() == [10., 20., 5.]
+
+
 def test_time_frame_constructor_rejects_cached_cumulators():
     src = DataFrame({'close': [1., 2.]}, index=_timestamps(0, 5))
     src['ema:2']
@@ -185,6 +261,15 @@ def test_time_frame_constructor_rejects_labels_off_its_grid(minutes):
     rebuilt = DataFrame(bars, time_frame='5m')
     np.testing.assert_array_equal(rebuilt.index, bars.index)
     assert rebuilt['close'].to_list() == bars['close'].to_list()
+
+
+@pytest.mark.parametrize('minutes', [(0, 1), (1, 5)])
+def test_time_frame_restore_rejects_any_label_off_its_grid(minutes):
+    source = DataFrame({'close': [1., 2.]}, index=_timestamps(*minutes), time_frame='1m')
+    restore, (state,) = source.__reduce__()
+    state['time_frame']['label'] = '5m'
+    with pytest.raises(ValueError, match=r'00:01.*cumulate'):
+        restore(state)
 
 
 def test_window_exec_respects_the_class_two_history_rule():

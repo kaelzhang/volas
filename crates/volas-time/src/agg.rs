@@ -71,25 +71,28 @@ impl Agg {
 #[derive(Clone, Debug)]
 pub struct AggSpec {
     default: Agg,
+    ohlcv_defaults: bool,
+    // Effective assignments keep folding to a single map lookup. The OHLCV
+    // baseline is independent of the column identities in this map.
     by_name: HashMap<String, Agg>,
 }
+
+const OHLCV_DEFAULTS: [(&str, Agg); 5] = [
+    ("open", Agg::First), ("high", Agg::Max), ("low", Agg::Min),
+    ("close", Agg::Last), ("volume", Agg::Sum),
+];
 
 impl AggSpec {
     /// The OHLCV defaults: open=first, high=max, low=min, close=last, volume=sum;
     /// every other column falls back to `last`.
     pub fn ohlcv() -> Self {
         let mut by_name = HashMap::new();
-        for (name, agg) in [
-            ("open", Agg::First),
-            ("high", Agg::Max),
-            ("low", Agg::Min),
-            ("close", Agg::Last),
-            ("volume", Agg::Sum),
-        ] {
+        for (name, agg) in OHLCV_DEFAULTS {
             by_name.insert(name.to_string(), agg);
         }
         AggSpec {
             default: Agg::Last,
+            ohlcv_defaults: true,
             by_name,
         }
     }
@@ -97,7 +100,23 @@ impl AggSpec {
     /// The spec with this default aggregator and these per-column ones — the inverse
     /// of [`assignments`](Self::assignments).
     pub fn from_assignments(default: Agg, by_name: impl IntoIterator<Item = (String, Agg)>) -> Self {
-        AggSpec { default, by_name: by_name.into_iter().collect() }
+        AggSpec { default, ohlcv_defaults: false, by_name: by_name.into_iter().collect() }
+    }
+
+    /// Restore a flattened Python time-frame spec with its OHLCV baseline.
+    /// Keep the saved effective rule for every existing data column, including
+    /// names that previously fell back to the saved default.
+    pub fn from_saved_ohlcv(
+        default: Agg, by_name: impl IntoIterator<Item = (String, Agg)>, data: &DataFrame,
+    ) -> Self {
+        let mut spec = Self::from_assignments(default, by_name);
+        spec.ohlcv_defaults = true;
+        spec.retain_columns(data);
+        for (name, agg) in OHLCV_DEFAULTS {
+            let fallback = if data.has_column(name) { default } else { agg };
+            spec.by_name.entry(name.to_string()).or_insert(fallback);
+        }
+        spec
     }
 
     /// The default aggregator and every per-column one, by column name in order: the
@@ -113,11 +132,16 @@ impl AggSpec {
         self.by_name.insert(name.into(), agg);
     }
 
+    /// Whether this name has a per-name assignment in the effective map.
+    pub fn has_assignment(&self, name: &str) -> bool {
+        self.by_name.contains_key(name)
+    }
+
     /// This spec for columns renamed by `mapping` (old name -> new name): each renamed
     /// column keeps the aggregator it had under its old name.
     pub fn renamed(&self, mapping: &HashMap<String, String>) -> AggSpec {
         let mut spec = self.clone();
-        spec.by_name.retain(|name, _| !mapping.contains_key(name));
+        spec.retain_overrides(|name| !mapping.contains_key(name));
         for (old, new) in mapping {
             spec.set(new.clone(), self.agg_for(old));
         }
@@ -126,7 +150,22 @@ impl AggSpec {
 
     /// Keep per-column assignments for data columns that survive a projection.
     pub fn retain_columns(&mut self, frame: &DataFrame) {
-        self.by_name.retain(|name, _| frame.has_column(name) && !frame.is_computed(name));
+        self.retain_overrides(|name| frame.has_column(name) && !frame.is_computed(name));
+    }
+
+    fn retain_overrides(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.by_name.retain(|name, agg| {
+            if keep(name) {
+                return true;
+            }
+            if self.ohlcv_defaults {
+                if let Some((_, baseline)) = OHLCV_DEFAULTS.iter().find(|(key, _)| *key == name) {
+                    *agg = *baseline;
+                    return true;
+                }
+            }
+            false
+        });
     }
 
     /// The aggregator for a column (the default if unset).

@@ -217,11 +217,7 @@ pub(crate) fn build_agg_spec_for(
                 ))
             })?;
             let actual = frame.names()[pos].as_str();
-            if frame.is_computed(actual) {
-                return Err(PyValueError::new_err(format!(
-                    "cumulators: {name:?} names a cached directive column"
-                )));
-            }
+            admit_cumulator_column(&name, frame.is_computed(actual))?;
             if let Some(prev) = seen.insert(pos, name.clone()) {
                 return Err(PyValueError::new_err(format!(
                     "cumulators: conflicting keys {prev:?} and {name:?} both name column {actual:?}"
@@ -234,4 +230,13 @@ pub(crate) fn build_agg_spec_for(
         }
     }
     Ok(spec)
+}
+
+pub(crate) fn admit_cumulator_column(name: &str, is_cached: bool) -> PyResult<()> {
+    if is_cached {
+        return Err(PyValueError::new_err(format!(
+            "cumulators: {name:?} names a cached directive column"
+        )));
+    }
+    Ok(())
 }

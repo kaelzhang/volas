@@ -490,19 +490,21 @@ impl PyDataFrame {
                             "the time_frame state is not the frame's own: duplicate cumulator for {col_str:?}"
                         )));
                     }
+                    crate::timeframe::admit_cumulator_column(col_str, computed_names.contains(col_str))?;
                     by_name.push((col_str.to_owned(), agg(agg_py.to_str()?)?));
                 }
                 let default_py: Bound<'_, PyString> = entry(held, "default")?.extract()?;
-                let cumulators = volas_time::AggSpec::from_assignments(
+                let cumulators = volas_time::AggSpec::from_saved_ohlcv(
                     agg(default_py.to_str()?)?,
                     by_name,
+                    &empty,
                 );
                 let label_py: Bound<'_, PyString> = entry(held, "label")?.extract()?;
                 let tf_frame = volas_time::TimeFrame::from_label(label_py.to_str()?).map_err(pyerr)?;
                 let refold_next: bool = entry(held, "refold_next")?.extract()?;
                 let open_obj = entry(held, "open")?;
                 let has_open = !open_obj.is_none();
-                let (main_tz, main_last_ns) = match frame_plan.index().datetime_meta() {
+                let (main_tz, main_last_ns) = match frame_plan.index().admit_tf_labels(tf_frame)? {
                     Some((tz, last)) => (Some(tz), last),
                     None => (None, None),
                 };

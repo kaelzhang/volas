@@ -162,16 +162,7 @@ impl TfState {
                  (build one with to_datetime(df[col]) then df.set_index(col))",
             ));
         };
-        let mut periods = time_frame.period_cursor(tz);
-        for &ns in labels {
-            if periods.period_start(ns).map_err(pyerr)? != ns {
-                let label = volas_core::datetime::format_ns_offset(ns, tz);
-                let interval = time_frame.label();
-                return Err(PyValueError::new_err(format!(
-                    "time_frame {interval}: label {label} is not a period start; use df.cumulate('{interval}')"
-                )));
-            }
-        }
+        Self::admit_labels(time_frame, tz, labels.iter().copied())?;
         let data = frame.derive_data(0, frame.height(), Derivation::NewSeries).map_err(pyerr)?;
         cumulators.check(&data).map_err(pyerr)?; // dtype x aggregator, before the state exists
         let open = match frame.height() {
@@ -189,7 +180,9 @@ impl TfState {
     /// This state's time frame and aggregators over the rows of `frame` (a re-labelled or
     /// re-typed copy): [`seeded`](Self::seeded) anew.
     pub(crate) fn reseeded(&self, frame: &DataFrame) -> PyResult<TfState> {
-        TfState::seeded(self.time_frame, self.cumulators.clone(), frame)
+        let mut cumulators = self.cumulators.clone();
+        cumulators.retain_columns(frame);
+        TfState::seeded(self.time_frame, cumulators, frame)
     }
 
     /// This state for `inner`, a column projection of its frame (the same rows): the open
@@ -283,6 +276,26 @@ impl TfState {
         (self.time_frame, &self.cumulators, self.open.as_ref().map(OpenPeriod::bars), self.refold_next)
     }
 
+    /// Main-frame bars are labelled by exact period starts. Return the final
+    /// period start after checking every label of the strict datetime index.
+    pub(crate) fn admit_labels(
+        time_frame: TimeFrame, tz: &volas_core::Tz, labels: impl Iterator<Item = i64>,
+    ) -> PyResult<Option<i64>> {
+        let mut periods = time_frame.period_cursor(tz);
+        let mut last = None;
+        for ns in labels {
+            if periods.period_start(ns).map_err(pyerr)? != ns {
+                let label = volas_core::datetime::format_ns_offset(ns, tz);
+                let interval = time_frame.label();
+                return Err(PyValueError::new_err(format!(
+                    "time_frame {interval}: label {label} is not a period start; use df.cumulate('{interval}')"
+                )));
+            }
+            last = Some(ns);
+        }
+        Ok(last)
+    }
+
     /// Validate the frame-level invariants of a restored time-frame state before
     /// materializing any open-period columns: strict datetime index, aggregator-dtype
     /// compatibility over `empty_data`, and open-period presence matching `has_rows`.
@@ -360,6 +373,11 @@ impl TfState {
                 data.names(), &data_dtypes, tz, time_frame, forming,
                 bars.names(), &open_dtypes, open_tz, open_ts.iter().copied(),
             )?;
+        }
+        let (tz, labels) = main_dt.expect("admit_restored_header required a strict DatetimeIndex");
+        Self::admit_labels(time_frame, tz, labels.iter().copied())?;
+        for name in frame.names().iter().filter(|name| frame.is_computed(name)) {
+            crate::timeframe::admit_cumulator_column(name, cumulators.has_assignment(name))?;
         }
         let open = open.map(OpenPeriod::new).transpose().map_err(pyerr)?;
         Ok(TfState { time_frame, cumulators, open, open_key: None, aggregate: None, fold_plan: None, refold_next })

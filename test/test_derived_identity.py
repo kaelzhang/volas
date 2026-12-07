@@ -308,20 +308,28 @@ def test_column_mask_scalar_assignment_uses_write_transaction(accessor):
 @pytest.mark.parametrize('form', ['getitem', 'constructor'])
 def test_failed_tf_projection_preserves_source_freshness(form):
     idx = np.datetime64('2026-01-01', 'ns') + np.arange(4) * np.timedelta64(5, 'm')
-    seed = DataFrame({'open': [0., 0., 0.], 'close': [1., 2., 3.]}, index=idx[:3])
-    seed['close>open']
-    restore, (legacy,) = DataFrame(seed, time_frame='5m').__reduce__()
-    # Earlier versions could write a cumulator for a cached column. Its
-    # restored metadata still makes this projection fail atomically.
-    legacy['time_frame']['cumulators'].append(('close>open', 'sum'))
-    f = restore(legacy)
-    f.append(DataFrame({'open': [0.], 'close': [4.]}, index=idx[3:]))
+    f = DataFrame({'open': [0., 0., 0.], 'close': [1., 2., 3.], 'volume': [1, 1, 1]},
+                  index=idx[:3], time_frame='5m')
+    f['close>open']
+    f['obv']
+    f.append(DataFrame({'open': [0.], 'close': [4.], 'volume': [2**53 + 1]}, index=idx[3:]))
     with pytest.raises(ValueError, match='stale'):
         f.to_numpy()
-    with pytest.raises(TypeError, match='cannot sum the bool'):
+    # The first staged refresh succeeds; the second cannot convert volume losslessly.
+    with pytest.raises(OverflowError):
         if form == 'getitem':
-            f[['close>open']]
+            f[['close>open', 'obv']]
         else:
-            DataFrame(f, columns=['close>open'])
+            DataFrame(f, columns=['close>open', 'obv'])
     with pytest.raises(ValueError, match='stale'):
         f.to_numpy()
+
+
+def test_time_frame_restore_rejects_legacy_cached_cumulator():
+    idx = np.datetime64('2026-01-01', 'ns') + np.arange(3) * np.timedelta64(5, 'm')
+    f = DataFrame({'open': [0., 0., 0.], 'close': [1., 2., 3.]}, index=idx, time_frame='5m')
+    f['close>open']
+    restore, (legacy,) = f.__reduce__()
+    legacy['time_frame']['cumulators'].append(('close>open', 'sum'))
+    with pytest.raises(ValueError, match=r'cumulators.*close>open.*cached directive'):
+        restore(legacy)
