@@ -939,6 +939,8 @@ mod tests_fold;
 mod tests_layout;
 #[cfg(test)]
 mod tests_arithmetic_bits;
+#[cfg(test)]
+mod tests_dtype_rules;
 
 pub(crate) mod capacity;
 pub use capacity::{admit_column_bytes, na_storage_bytes, sum_column_bytes, ColumnIdentity};

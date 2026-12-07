@@ -1,6 +1,7 @@
 //! Index: the row labels shared by a frame and the series drawn from it.
 
 use crate::column::{Column, ColumnData};
+use crate::dtype::DType;
 use crate::datetime::NAT;
 use crate::error::{Result, VolasError};
 use crate::strbuf::{StrBuffer, StrCells};
@@ -292,6 +293,21 @@ impl SliceBound {
     }
 }
 
+impl DType {
+    /// Whether a column of this dtype can label rows — datetime, integer and string
+    /// labels; float and bool values are no labels. The one rule
+    /// [`Index::from_column_tz`] applies, published so that a caller planning an index
+    /// refuses it by its dtype before reading a value.
+    pub fn check_label(self) -> Result<()> {
+        match self {
+            DType::Datetime | DType::I64 | DType::I32 | DType::Utf8 => Ok(()),
+            other => Err(VolasError::DType(format!(
+                "cannot use a {other} column as an index (only datetime / integer / string)"
+            ))),
+        }
+    }
+}
+
 impl Index {
     /// Construct an index after validating every label invariant.
     /// Datetime labels are present and strictly increasing; integer and string
@@ -406,6 +422,7 @@ impl Index {
     /// each NA into its physical placeholder (`0` / `""`) — an ordinary label a
     /// `.loc` lookup can match. Datetime labels cannot contain `NaT`.
     pub fn from_column_tz(col: &Column, tz: Tz) -> Result<Index> {
+        col.dtype().check_label()?;
         let kind = match &col.data {
             ColumnData::Datetime(v) => IndexKind::Datetime(v.clone(), tz),
             ColumnData::I64(v, _) => {
@@ -422,12 +439,7 @@ impl Index {
                 require_no_missing_labels(col, "str")?;
                 IndexKind::Str(v.clone())
             }
-            _ => {
-                return Err(VolasError::DType(format!(
-                    "cannot use a {} column as an index (only datetime / integer / string)",
-                    col.dtype()
-                )))
-            }
+            _ => unreachable!("refused by DType::check_label"), // LCOV_EXCL_LINE
         };
         Index::new(None, kind)
     }
