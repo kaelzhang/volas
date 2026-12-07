@@ -140,19 +140,26 @@ make bump TYPE={major|minor|patch}   # bump the workspace version, commit, tag, 
 Pushing the tag triggers `.github/workflows/release.yml`, which:
 
 - verifies the tag matches the `Cargo.toml` version;
-- builds + smoke-tests the wheels and the sdist, then publishes to **PyPI**
-  (Trusted Publishing / OIDC);
+- builds the wheels and the sdist, runs the smoke checks below, then publishes
+  to **PyPI** (Trusted Publishing / OIDC);
 - publishes the **Rust crates** to crates.io in dependency order (the
   `publish-crates` job runs `make cargo-publish`). `volas-numeric` goes first
   because the other workspace crates use its numeric primitives. The `volas`
   facade goes last, and `volas-python` is marked `publish = false`.
 
-The workflow is the only publish path. It runs on a pushed tag and on no other
-event; it builds with the repository's Rust toolchain and maturin pins, installs each
-wheel it built (never one from the index) for the smoke test, and checks every wheel
-and the sdist for build-machine paths (`scripts/release_artifacts.py`: rustc remaps
-the workspace and the Cargo home, the SBOM names the remapped workspace) before
-anything is uploaded. Locally, `make publish` and `make upload` refuse, and
+The workflow is the only publish path. It runs only on a pushed tag and uses
+the repository's Rust toolchain and maturin pins. The artifact checks in
+`scripts/release_artifacts.py` scan every wheel and the sdist for build-machine
+paths before upload. The wheel builds remap the workspace and Cargo home paths,
+and the SBOM records the remapped workspace.
+
+The wheel smoke tests install Volas from each job's local wheel. The
+`linux-aarch64` wheels are cross-compiled on x86_64 runners, which cannot run them.
+The sdist job builds a wheel from the checked source archive, installs Volas
+from that wheel in a fresh virtual environment with the package index disabled,
+and runs the release smoke test before uploading the archive.
+
+Locally, `make publish` and `make upload` refuse, and
 `make cargo-publish` uploads only inside the workflow. The local dry run verifies
 the publishable workspace crates together, so dependencies between them can use the
 packages from the same run before the new version reaches crates.io.
