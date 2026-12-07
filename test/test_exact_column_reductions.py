@@ -161,6 +161,15 @@ def test_float32_sum_rounds_once_at_a_midpoint(container, sign):
         assert_exact_case("cumsum", values, container)
 
 
+@pytest.mark.parametrize("container", ["series", "frame", "whole"])
+def test_float64_sum_preserves_subnormal_residuals_after_cancellation(container):
+    high, tiny = 2.0**1023, math.ulp(0.0)
+    values = np.array([high, high, -high, -high, tiny, -2 * tiny], dtype=np.float64)
+    assert_exact_case("sum", values, container)
+    if container != "whole":
+        assert_exact_case("cumsum", values, container)
+
+
 @pytest.mark.parametrize("dtype,exponent", DTYPES)
 @pytest.mark.parametrize("container", ["series", "frame"])
 def test_real_infinities_follow_ieee_rules(dtype, exponent, container):

@@ -109,6 +109,28 @@ fn fail_alloc<T>(min_size: usize, skip: usize, f: impl FnOnce() -> T) -> (T, boo
     (out, FIRED.with(Cell::get))
 }
 
+#[test]
+fn exact_column_sums_allocate_no_expansion_storage() {
+    let separated: Vec<_> = (0..17).map(|i| 2f64.powi(60 * i)).collect();
+    let huge = 2f64.powi(1023);
+    for (values, expected) in [(separated, 2f64.powi(960)), (vec![huge; 2], f64::INFINITY)] {
+        let col = Column::f64(values.clone());
+        let (sum, sum_calls, sum_bytes, _) = measure_allocs(|| col.sum());
+        let (cumulative, cum_calls, cum_bytes, _) = measure_allocs(|| col.cumsum());
+        let (_, output_calls, output_bytes, _) = measure_allocs(|| Column::f64(values.clone()));
+        assert!(matches!(sum.unwrap(), volas_core::Scalar::F64(value) if value == expected));
+        assert_eq!(cumulative.unwrap().get_f64(values.len() - 1), expected);
+        assert_eq!((sum_calls, sum_bytes), (0, 0), "{} rows", values.len());
+        assert_eq!((cum_calls, cum_bytes), (output_calls, output_bytes), "{} rows", values.len());
+
+        let (result, fired) = fail_alloc(1, 0, || col.cumsum());
+        assert!(fired);
+        assert!(matches!(result, Err(VolasError::Memory(_))));
+        assert_eq!(col.to_f64_vec().unwrap(), values);
+        assert_eq!(col.cumsum().unwrap().get_f64(values.len() - 1), expected);
+    }
+}
+
 struct NoReplay;
 impl Replay for NoReplay {
     fn boundary(&self, _: &DataFrame, _: &str, _: usize) -> Result<Option<Checkpoint>> {

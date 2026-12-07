@@ -51,18 +51,20 @@
 //! state holds its next row's position, so a resume anchors where a full computation
 //! does — every path of a kernel does the same arithmetic on the same rows.
 
+mod bounded;
 mod center;
+pub use bounded::SliceSum;
 pub use center::{Center, Compensated, ExactDeviation, StepWeights};
 
 #[cfg(any(test, feature = "test-work"))]
 #[doc(hidden)]
 pub mod work;
 
-use crate::ieee::{compensated_add, mean_of_words, shift, two_prod, two_sum};
+use crate::ieee::{compensated_add, mean_of_words, shift, shift_wide_exp, two_prod, two_sum};
 use crate::partials::Partials;
 use crate::wide::{
-    Wide, grow_product, grow_wide, quotient_at_midpoint, quotient_estimate,
-    rounded_wide_words, wide_csum_words,
+    Wide, expansion_power, grow_product, grow_wide, normalized_wide_words,
+    quotient_at_midpoint, quotient_estimate, rounded_wide_words, wide_csum_words,
 };
 
 /// An exact sum of any number of `f64` terms: a nonoverlapping expansion (Shewchuk's
@@ -93,22 +95,26 @@ impl Exact {
     /// Sum rounded directly to float32, including ties broken by a residual
     /// beyond the precision of the float64 result.
     pub fn total_f32(&self) -> f32 {
-        let (hi, rest) = if self.special != 0.0 || self.wide.is_some() {
-            let (hi, lo, _) = self.csum_words();
-            (hi, lo)
+        if self.special != 0.0 {
+            return self.special as f32;
+        }
+        let (hi, rest, power) = if let Some(words) = &self.wide {
+            let power = expansion_power(words);
+            let (hi, rest) = normalized_wide_words(words, power);
+            (hi, rest, power)
         } else {
             let (hi, _, rest) = Self::round(&self.partials);
-            (hi, rest)
+            (hi, rest, 0)
         };
         // Every float32 midpoint has an even float64 significand. Give an
-        // inexact even result an odd significand on the side of the residual
-        // so conversion preserves which side of a midpoint the exact sum lies on.
+        // inexact even result an odd significand on the side of the residual,
+        // before restoring the exponent could erase that residual's sign.
         let odd = if hi.to_bits() & 1 == 0 && rest != 0.0 {
             if rest > 0.0 { hi.next_up() } else { hi.next_down() }
         } else {
             hi
         };
-        odd as f32
+        shift_wide_exp(odd, power) as f32
     }
 
     /// Rounded sum with an extended exponent, including totals beyond `f64::MAX`.

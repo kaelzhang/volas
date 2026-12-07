@@ -239,7 +239,7 @@ pub fn plan_column_op(col: &Column, op: ColumnOp) -> ColumnOpAction {
             },
             DType::F64 | DType::F32 | DType::I64 | DType::I32 => ColumnOpAction::Materialize {
                 persistent: fixed_dense(dtype, n),
-                transient: 0,
+                transient: if op == ColumnOp::CumSum { crate::stats::sum_scratch_bytes(dtype, n) } else { 0 },
             },
             DType::Utf8 | DType::Datetime => ColumnOpAction::ZeroCopy,
         },
