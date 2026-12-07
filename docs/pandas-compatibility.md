@@ -262,10 +262,13 @@ and display zones; a naive / aware datetime pair raises. Different labels return
 `False`. An object of a different type also compares unequal. Series equality
 requires the same dtype and values and ignores Series names.
 
-`clip` bounds, `quantile` probabilities and `ewm` decay parameters require
-real scalars. A boolean Series or an all-boolean DataFrame can also take
-boolean `clip` bounds. Masked NumPy scalars and arrays with one or more
-dimensions raise `TypeError`.
+`clip` bounds, `quantile` probabilities (including rolling and expanding
+quantiles) and `ewm` decay parameters require real scalars. NumPy scalars
+and zero-dimensional arrays are read from their stored value, including
+object arrays that contain a scalar. Complex, masked and other non-real
+values raise `TypeError`, as do nested arrays and arrays with one or more
+dimensions. A boolean Series or an all-boolean DataFrame also accepts boolean
+`clip` bounds, including booleans stored in zero-dimensional arrays.
 
 Column names in `loc`, `at` and export selections resolve equivalent directive
 spellings to the stored physical label; these reads never materialize a missing

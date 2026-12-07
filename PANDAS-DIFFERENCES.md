@@ -465,6 +465,11 @@ their common dtype, exactly:
 np.float64(5.0)
 ```
 
+Real parameters to `quantile`, `ewm` and `clip` reject complex numbers,
+masked values and nested arrays with `TypeError`. Boolean `clip` bounds,
+including those stored in zero-dimensional arrays, require boolean columns.
+[Scalar parameter rules](docs/pandas-compatibility.md#indexing--selection)
+
 ### Value-returning methods stay Series, not arrays
 
 ```py
