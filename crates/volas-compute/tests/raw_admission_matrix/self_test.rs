@@ -88,12 +88,60 @@ fn seeded_failures() -> Vec<String> {
     probe.run("seeded::unreachable", Shape { block: true, ..Shape::default() }, |_| Some(true));
     // An entry with paired columns but no output must also get past its checks.
     probe.run("seeded::unreachable_columns", Shape { columns: 2, ..Shape::default() }, |_| Some(true));
+
+    let predicate = Shape {
+        state: true,
+        state_predicate: true,
+        seed: Some(|input| indicators::nvi_final_state(input.prefix(0), input.prefix(1))),
+        ..Shape::default()
+    };
+    probe.run("seeded::false_predicate", predicate, |case| {
+        Some(!case.input.state().first().is_some_and(|word| *word == f64::NEG_INFINITY))
+    });
+    assert_eq!(probe.accepted, 0);
+    probe.run("seeded::true_predicate", predicate, |case| {
+        Some(!indicators::volume_index_state_admits(case.input.state()))
+    });
+    assert!(probe.accepted > 0);
+    let unobserved = probe.no_admission_cases;
+    probe.run("seeded::true_property", Shape { total: true, no_admission: true, ..Shape::default() }, |_| {
+        assert!(indicators::RecursivePpo::new(3, 5, 1).unwrap().needs_wide(&[], &[f64::INFINITY], &[]));
+        None
+    });
+    assert_eq!(probe.accepted, 0);
+    assert!(probe.no_admission_cases > unobserved);
+
     // A writer that accepts every boundary, and one that refuses exactly the
     // boundaries it holds no state for.
+    let held: [(SnapshotStage, &[usize]); 5] = [
+        (SnapshotStage::Sma, &[4, 7, 8]),
+        (SnapshotStage::Ema, &[0, 1, 2, 4, 7, 8]),
+        (SnapshotStage::Dema, &[0, 1, 2, 3, 4, 7, 8]),
+        (SnapshotStage::SmaOne, &[4, 7, 8]),
+        (SnapshotStage::EmaOne, &[0, 1, 2, 3, 4, 5, 6, 7, 8]),
+    ];
     probe.run("seeded::any_boundary", Shape { boundary: true, ..Shape::default() }, |_| Some(false));
     probe.run("seeded::held_boundary", Shape { boundary: true, ..Shape::default() }, |case| {
+        let (_, ends) = held.iter().find(|(stage, _)| *stage == case.input.snapshot).unwrap();
+        Some(!ends.contains(&case.input.end))
+    });
+    probe.run("seeded::missing_identity_boundary", Shape { boundary: true, ..Shape::default() }, |case| {
+        let (_, ends) = held.iter().find(|(stage, _)| *stage == case.input.snapshot).unwrap();
+        Some(!ends.contains(&case.input.end) || (case.input.snapshot == SnapshotStage::EmaOne && case.input.end == 5))
+    });
+    probe.run("seeded::snapshot_agreement", Shape { boundary: true, writer: true, ..Shape::default() }, |case| {
+        // Use enough writer capacity to compare availability with the write verdict.
         let end = case.input.end;
-        Some(end > SNAPSHOT_ROWS || end == SNAPSHOT_MARK + 1)
+        let (_, snapshots) = case.input.snapshot_stage()
+            .capture_pass(&[1.0; SNAPSHOT_ROWS], 0, &[SNAPSHOT_MARK], None).unwrap().unwrap();
+        let has = snapshots.has(end);
+        let written = snapshots.write(end, &mut StateWordWriter::new(&mut case.writer, WORDS).unwrap());
+        assert_eq!(has, written.is_ok(), "{:?}, end={end}", case.input.snapshot);
+        if !has {
+            assert_eq!(case.writer.len(), 1);
+            assert_eq!(case.writer[0].to_bits(), SENTINEL.to_bits());
+        }
+        Some(!has)
     });
     probe.run(
         "seeded::appended",
@@ -128,7 +176,16 @@ fn the_matrix_reports_seeded_extent_and_rewrite_defects() {
     }
     expected.push("seeded::unreachable: fixture never reaches the entry".to_owned());
     expected.push("seeded::unreachable_columns: fixture never reaches the entry".to_owned());
-    expected.push("seeded::any_boundary: snapshot boundary: accepted invalid extent".to_owned());
+    expected.push("seeded::false_predicate: fixture never reaches the entry".to_owned());
+    for stage in SnapshotStage::ALL {
+        for end in [SNAPSHOT_ROWS + 1, usize::MAX] {
+            expected.push(format!("seeded::any_boundary: snapshot boundary: accepted invalid extent ({stage:?}, end={end})"));
+        }
+        if stage != SnapshotStage::EmaOne {
+            expected.push(format!("seeded::any_boundary: snapshot boundary: accepted invalid extent ({stage:?}, end=5)"));
+        }
+    }
+    expected.push("seeded::missing_identity_boundary: snapshot boundary: rejected a valid fixture (EmaOne, end=5)".to_owned());
     for prefix in &expected {
         assert!(reported(prefix), "missing {prefix:?} in {failures:#?}");
     }
@@ -141,4 +198,8 @@ fn the_matrix_reports_seeded_extent_and_rewrite_defects() {
     assert!(!reported("seeded::sound"), "{failures:#?}");
     assert!(!reported("seeded::appended"), "{failures:#?}");
     assert!(!reported("seeded::held_boundary"), "{failures:#?}");
+    assert!(!reported("seeded::snapshot_agreement"), "{failures:#?}");
+    assert!(!reported("seeded::any_boundary: snapshot boundary: accepted invalid extent (EmaOne, end=5)"), "{failures:#?}");
+    assert!(!reported("seeded::true_predicate"), "{failures:#?}");
+    assert!(!reported("seeded::true_property"), "{failures:#?}");
 }

@@ -318,7 +318,9 @@ def test_raw_block_codec_maps_independent_input_and_output_lengths(path, inputs,
     # Total functions answer for every extent; the matrix does not expect a rejection.
     ("indicators::RecursivePpo::needs_wide",
      [("self", {"generic": "Self"}), ("data", raw_slice("f64")), ("fast", raw_slice("f64")),
-      ("slow", raw_slice("f64"))], {"primitive": "bool"}, 3, {"total"}, "{ let _ = "),
+      ("slow", raw_slice("f64"))], {"primitive": "bool"}, 3, {"total"},
+     "{ let _ = indicators::RecursivePpo::new(3, 5, 1).unwrap().needs_wide("
+     "case.input.column(0), case.input.column(1), case.input.column(2)); None }"),
     # A recursive stage steps its carried inputs, the last of them the current row.
     ("indicators::MaStage::step_over",
      [("self", {"generic": "Self"}), ("own", raw_slice("f64")), ("tail", raw_slice("f64")),
@@ -353,13 +355,14 @@ def test_raw_block_codec_maps_independent_input_and_output_lengths(path, inputs,
       ("end", {"primitive": "usize"}),
       ("out", {"borrowed_ref": {"is_mutable": True, "type": raw_path("StateWordWriter")}})],
      raw_path("Result", {"tuple": []}), 0, {"writer", "boundary"},
-     ".capture_pass(&[1.0; SNAPSHOT_ROWS], 0, &[SNAPSHOT_MARK], None).unwrap().unwrap().1"
+     "Some(case.input.snapshot_stage().capture_pass(&[1.0; SNAPSHOT_ROWS], 0, &[SNAPSHOT_MARK], None).unwrap().unwrap().1"
      ".write(case.input.end, &mut StateWordWriter::new(&mut case.writer, case.input.width).unwrap()).is_err())"),
     ("indicators::MaSnapshots::has",
      [("self", {"borrowed_ref": {"is_mutable": False, "type": {"generic": "Self"}}}),
       ("end", {"primitive": "usize"})],
      {"primitive": "bool"}, 0, {"boundary"},
-     "Some(!case.input.stage(case.input.period(0)).capture_pass("),
+     "Some(!case.input.snapshot_stage().capture_pass(&[1.0; SNAPSHOT_ROWS], 0, &[SNAPSHOT_MARK], None).unwrap().unwrap().1"
+     ".has(case.input.end))"),
     # A stage averages a window of its own period.
     ("indicators::MaStage::wide_finite_mean",
      [("self", {"borrowed_ref": {"is_mutable": False, "type": {"generic": "Self"}}}),
@@ -395,11 +398,15 @@ def test_raw_block_codec_maps_independent_input_and_output_lengths(path, inputs,
      "Some(!indicators::SmoothingState::write_snapshot(&mut case.next[..case.input.width]))"),
 ])
 def test_raw_admission_keeps_every_mutable_object_in_the_case(path, inputs, output, expected, fields, fragment):
-    from scripts.test_raw_admission import call_for
+    from scripts.test_raw_admission import call_for, probe_fields
 
-    columns, _, found, expression = call_for(path, raw_signature(*inputs, output=output))
+    signature = raw_signature(*inputs, output=output)
+    columns, _, found, expression = call_for(path, signature)
     assert columns == expected and found == fields
     assert fragment in expression
+    if path in {"indicators::RecursivePpo::needs_wide", "indicators::FiniteMeanRecovery::push"}:
+        assert "no_admission" in probe_fields(path, signature, found)
+        assert expression.endswith("; None }")
     # A temporary buffer would leave the rejection check without its object.
     assert ".to_vec()" not in expression and "&mut [0.0;" not in expression
 
@@ -462,7 +469,8 @@ def test_raw_admission_supplies_explicit_const_arguments(parameters, expected):
                 "output": {"primitive": "f64"}},
         "generics": {"params": parameters},
     }
-    assert call_for(name, signature) == (0, 0, set(), expected + ".is_nan().then_some(true)")
+    # A value with no rejection channel is a query: the matrix observes no verdict.
+    assert call_for(name, signature) == (0, 0, set(), "{ let _ = " + expected + "; None }")
 
 
 @pytest.mark.parametrize("use_configuration", [False, True])

@@ -9,13 +9,14 @@
 // evaluation order — sums, ratios and the ADX average alike — so finite values agree to
 // the last bit at ordinary magnitudes. Finite-input overflow is carried in a wider scale.
 // TA-Lib's zero guards (`TA_IS_ZERO`, |x| < 1e-14) hold too — on the TR sum relative to
-// the bar's price level below 1 ([`negligible_tr`]): ±DI is 0 on a ~0 TR sum;
+// the bar's price level below 1 ([`negligible_scaled_tr`]): ±DI is 0 on a ~0 TR sum;
 // DX keeps its previous value on a ~0 TR sum or a ~0 DI sum, and ADX leaves its average
 // untouched there. Every sum steps with Wilder's running sum ([`smoothing::wilder_sum`]);
 // ADX averages DX with Wilder's average ([`smoothing::Wilder`]) — TA-Lib's arithmetic,
 // owned there.
 
-use volas_numeric::scale::ScaledState;
+use volas_numeric::scale::{ScalePower, ScaledState};
+use volas_numeric::wide::Wide;
 use crate::raw::smoothing;
 
 /// The larger positive move wins. A tie admits neither move.
@@ -74,37 +75,25 @@ fn dm_fold<const LINE: usize>(
     bars: [&[f64]; 2], period: usize, bounded: bool, row: impl FnMut(usize, ScaledState<1>),
 ) -> Option<ScaledState<1>> {
     if !crate::raw::indicators::same_len(&bars) { return None; }
-    if bounded { dm_walk::<LINE, true>(bars, period, row) }
-    else { dm_walk::<LINE, false>(bars, period, row) }
+    dm_walk::<LINE>(bars, period, bounded, row)
 }
 
-fn dm_walk<const LINE: usize, const BOUNDED: bool>(
-    bars: [&[f64]; 2], period: usize, mut row: impl FnMut(usize, ScaledState<1>),
+fn dm_walk<const LINE: usize>(
+    bars: [&[f64]; 2], period: usize, bounded: bool, mut row: impl FnMut(usize, ScaledState<1>),
 ) -> Option<ScaledState<1>> {
     let n = bars[0].len();
     let seed = wilder_seed_bar(period).filter(|&s| s < n)?;
-    if BOUNDED {
-        let mut sum = 0.0;
-        for i in 1..=seed {
-            sum += dm_at::<true>(bars, i, 1.0)[LINE];
-        }
-        row(seed, ScaledState::plain([sum]));
-        with_wilder_step!(period, |step| {
-            for i in seed + 1..n {
-                sum = step(sum, dm_at::<true>(bars, i, 1.0)[LINE]);
-                row(i, ScaledState::plain([sum]));
-            }
-        });
-        return Some(ScaledState::plain([sum]));
-    }
     let mut sum = ScaledState::plain([0.0]);
     for i in 1..=seed {
-        sum.advance(|[s], scale| [s + dm_at::<false>(bars, i, scale)[LINE]]);
+        wilder_advance(
+            &mut sum, [dm_term::<LINE>(bars, i, bounded)],
+            |units| [dm_at::<false>(bars, i, units)[LINE]], |s, term| s + term,
+        );
     }
     row(seed, sum);
     with_wilder_step!(period, |step| {
         for i in seed + 1..n {
-            dm_step::<LINE>(&mut sum, bars, i, period, step);
+            dm_step::<LINE>(&mut sum, bars, i, period, bounded, step);
             row(i, sum);
         }
     });
@@ -113,13 +102,42 @@ fn dm_walk<const LINE: usize, const BOUNDED: bool>(
 
 #[inline(always)]
 fn dm_step<const LINE: usize>(
-    sum: &mut ScaledState<1>, bars: [&[f64]; 2], i: usize, period: usize, step: impl Fn(f64, f64) -> f64,
+    sum: &mut ScaledState<1>, bars: [&[f64]; 2], i: usize, period: usize, bounded: bool, step: impl Fn(f64, f64) -> f64,
 ) {
     if period == 1 {
         // The identity step reads only the current term, down to subnormal precision.
         *sum = ScaledState::plain([0.0]);
     }
-    sum.advance(|[prev], scale| [step(prev, dm_at::<false>(bars, i, scale)[LINE])]);
+    wilder_advance(
+        sum, [dm_term::<LINE>(bars, i, bounded)],
+        |units| [dm_at::<false>(bars, i, units)[LINE]], step,
+    );
+}
+
+#[inline(always)]
+fn dm_term<const LINE: usize>(bars: [&[f64]; 2], i: usize, bounded: bool) -> f64 {
+    if bounded { dm_at::<true>(bars, i, 1.0)[LINE] } else { dm_at::<false>(bars, i, 1.0)[LINE] }
+}
+
+#[inline]
+fn wilder_advance<const N: usize>(
+    carry: &mut ScaledState<N>, terms: [f64; N], rebuild: impl Fn(f64) -> [f64; N],
+    step: impl Fn(f64, f64) -> f64,
+) {
+    carry.adopt_scale(carry.decay_step_scale(&terms), &terms);
+    let scale = carry.scale();
+    if scale.is_upper_range() {
+        carry.advance(|words, units| {
+            let terms = if units == 1.0 { terms } else { rebuild(units) };
+            std::array::from_fn(|i| step(words[i], terms[i]))
+        });
+    } else {
+        let words = carry.words();
+        *carry = ScaledState::scaled(
+            std::array::from_fn(|i| step(words[i], scale.input(terms[i]))),
+            scale,
+        );
+    }
 }
 
 fn dm<const LINE: usize>(high: &[f64], low: &[f64], period: usize, bounded: bool) -> Vec<f64> {
@@ -150,74 +168,64 @@ pub fn minus_dm_with(high: &[f64], low: &[f64], period: usize, bounded: bool) ->
     dm::<1>(high, low, period, bounded)
 }
 
-/// TA-Lib's zero test `|x| < 1e-14` (`TA_IS_ZERO`) on a quantity `x` of the price scale
-/// at a bar whose prices are of magnitude `level` — a sum of true ranges decayed by
-/// Wilder's smoothing, which never reaches an exact zero. At levels of magnitude `>= 1`
-/// it is TA-Lib's own test, bit for bit; below, the bound scales with the level
-/// (`1e-14·|level|`), so prices scaled by a power of two below 1 are decided alike at
-/// every scale. A zero is negligible at every level, a NaN never is (TA-Lib's
-/// unordered comparison); a NaN level reads as TA-Lib's. Quantities computed exactly
-/// (a bar's range, an exact window sum) test their zero exactly instead.
+/// TA-Lib tests the TR in price units, with the bound scaled by the bar's
+/// level while that level is below one. Keep the comparison in the sum's units
+/// until either operand would round outside the normal range.
 #[inline(always)]
-fn negligible_tr(x: f64, level: f64) -> bool {
-    x.abs() < TA_ZERO && negligible_tr_below(x.abs(), level)
+fn negligible_scaled_tr(tr: f64, level: f64, scale: ScalePower) -> bool {
+    if tr == 0.0 {
+        return true;
+    }
+    let level = level.abs().min(1.0);
+    let limit = scale.input(level) * TA_ZERO;
+    if limit.is_normal() {
+        tr.abs() < limit
+    } else {
+        scale.to_wide(tr.abs()) < Wide::product(level, TA_ZERO)
+    }
+}
+
+#[cfg(test)]
+fn negligible_tr(tr: f64, level: f64) -> bool {
+    negligible_scaled_tr(tr, level, ScalePower::PLAIN)
 }
 
 /// TA-Lib's absolute zero bound, `TA_IS_ZERO`'s `0.00000000000001`.
 const TA_ZERO: f64 = 1e-14;
 
-/// [`negligible_tr`] for `|x| < 1e-14`: whether it is below the bound at `level`.
-#[cold]
-fn negligible_tr_below(x: f64, level: f64) -> bool {
-    x == 0.0 || x < TA_ZERO * level.abs().min(1.0)
-}
-
-/// `100·(dm_sm/tr_sm)` (TA-Lib's order) with its ~0-TR guard, TA-Lib's own at the bar's
-/// `level` (its high) of magnitude 1 or more and scaled with it below
-/// ([`negligible_tr`]) — one row's ±DI, the one owner of that
-/// rule for the full computation and the resumes. At period 1, TA-Lib publishes zero
-/// without reading TR when there is no directional movement. Keep that branch before
-/// division too: an arithmetic NaN TR must not turn an absent movement into NaN.
-#[inline]
-pub(super) fn di_val(dm_sm: f64, tr_sm: f64, period: usize, level: f64) -> f64 {
-    if (period == 1 && dm_sm == 0.0) || negligible_tr(tr_sm, level) {
+#[inline(always)]
+fn di_read<const LINE: usize>(sums: ScaledState<3>, period: usize, level: f64) -> f64 {
+    let words = sums.words();
+    let (dm, tr) = (words[LINE], words[2]);
+    if (period == 1 && dm == 0.0) || negligible_scaled_tr(tr, level, sums.scale()) {
         0.0
     } else {
-        volas_numeric::algebra::ratio_product(dm_sm, tr_sm, 100.0)
+        volas_numeric::algebra::ratio_product(dm, tr, 100.0)
     }
 }
 
-/// One bar's DX from the +DM / −DM / TR sums in TA-Lib's order
-/// `100·(|−DI − +DI| / (−DI + +DI))`; `None` where TA-Lib's guards stop it — a ~0 TR
-/// sum at the bar's `level` (see [`di_val`]) or a ~0 DI sum (DI is scale-free, so that
-/// constant is TA-Lib's at every scale). The one owner of that rule for the full computation and the
-/// resumes.
-#[inline]
-pub(super) fn dx_val(sp: f64, sm: f64, st: f64, level: f64) -> Option<f64> {
-    if negligible_tr(st, level) {
+/// Preserve the two ratios and TA-Lib's evaluation order on ordinary rows.
+#[inline(always)]
+fn dx_read(sums: ScaledState<3>, level: f64) -> Option<f64> {
+    let [plus, minus, tr] = sums.words();
+    if negligible_scaled_tr(tr, level, sums.scale()) {
         return None;
     }
-    let minus_di = 100.0 * (sm / st);
-    let plus_di = 100.0 * (sp / st);
+    let minus_di = 100.0 * (minus / tr);
+    let plus_di = 100.0 * (plus / tr);
     let sum = minus_di + plus_di;
-    // "is zero", like TA_IS_ZERO: a NaN sum is not, and its DX is NaN
+    if !sum.is_finite() && plus.is_finite() && minus.is_finite() && tr.is_finite() {
+        return Some(dx_without_di(plus, minus));
+    }
     if sum.abs() < TA_ZERO { None } else { Some(100.0 * ((minus_di - plus_di).abs() / sum)) }
 }
 
-/// Keep the price guard in the same units as the carried TR, including its cap at 1.
-#[inline(always)]
-fn guard_level(level: f64, lowered: bool) -> f64 {
-    if lowered { volas_numeric::scale::lower(level.abs().min(1.0)) } else { level }
-}
-
-#[inline(always)]
-fn di_read<const LINE: usize>(sums: ScaledState<3>, period: usize, level: f64) -> f64 {
-    sums.read_scale_free(|s, lowered| di_val(s[LINE], s[2], period, guard_level(level, lowered)))
-}
-
-#[inline(always)]
-fn dx_read(sums: ScaledState<3>, level: f64) -> Option<f64> {
-    sums.read_scale_free(|[sp, sm, st], lowered| dx_val(sp, sm, st, guard_level(level, lowered)))
+/// An overflowing DI sum already passes the dimensionless zero test. The
+/// common TR cancels, and the wide DM sum cannot overflow.
+#[cold]
+fn dx_without_di(plus: f64, minus: f64) -> f64 {
+    let (p, m) = (Wide::of(plus), Wide::of(minus));
+    ((p - m).abs() / (p + m) * 100.0).value()
 }
 
 /// A guarded bar keeps the previous DX (zero on the first row).
@@ -245,48 +253,25 @@ fn dm_tr_fold(
     row: impl FnMut(usize, ScaledState<3>),
 ) -> Option<ScaledState<3>> {
     if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
-    let bars = [high, low, close];
-    if bounded { dm_tr_walk::<true>(bars, period, row) }
-    else { dm_tr_walk::<false>(bars, period, row) }
+    dm_tr_walk([high, low, close], period, bounded, row)
 }
 
-fn dm_tr_walk<const BOUNDED: bool>(
-    [high, low, close]: [&[f64]; 3], period: usize, mut row: impl FnMut(usize, ScaledState<3>),
+fn dm_tr_walk(
+    [high, low, close]: [&[f64]; 3], period: usize, bounded: bool,
+    mut row: impl FnMut(usize, ScaledState<3>),
 ) -> Option<ScaledState<3>> {
     let n = high.len();
     if period == 0 || period >= n {
         return None;
     }
     let bars = [high, &low[..n], &close[..n - 1]];
-    if BOUNDED {
-        let [mut p, mut m, mut t] = [0.0; 3];
-        for i in 1..period {
-            let [dp, dm, tr] = dm_tr_at::<true>(bars, i, 1.0);
-            p += dp;
-            m += dm;
-            t += tr;
-        }
-        with_wilder_step!(period, |step| {
-            for i in period..n {
-                let [dp, dm, tr] = dm_tr_at::<true>(bars, i, 1.0);
-                p = step(p, dp);
-                m = step(m, dm);
-                t = step(t, tr);
-                row(i, ScaledState::plain([p, m, t]));
-            }
-        });
-        return Some(ScaledState::plain([p, m, t]));
-    }
     let mut sums = ScaledState::plain([0.0; 3]);
     for i in 1..period {
-        sums.advance(|[p, m, t], scale| {
-            let [dp, dm, tr] = dm_tr_at::<false>(bars, i, scale);
-            [p + dp, m + dm, t + tr]
-        });
+        wilder_advance(&mut sums, dm_tr_term(bars, i, bounded), |units| dm_tr_at::<false>(bars, i, units), |s, x| s + x);
     }
     with_wilder_step!(period, |step| {
         for i in period..n {
-            dm_tr_step(&mut sums, bars, i, period, step);
+            dm_tr_step(&mut sums, bars, i, period, bounded, step);
             row(i, sums);
         }
     });
@@ -295,16 +280,18 @@ fn dm_tr_walk<const BOUNDED: bool>(
 
 #[inline(always)]
 fn dm_tr_step(
-    sums: &mut ScaledState<3>, bars: [&[f64]; 3], i: usize, period: usize,
+    sums: &mut ScaledState<3>, bars: [&[f64]; 3], i: usize, period: usize, bounded: bool,
     step: impl Fn(f64, f64) -> f64,
 ) {
     if period == 1 {
         *sums = ScaledState::plain([0.0; 3]);
     }
-    sums.advance(|[p, m, t], scale| {
-        let [dp, dm, tr] = dm_tr_at::<false>(bars, i, scale);
-        [step(p, dp), step(m, dm), step(t, tr)]
-    });
+    wilder_advance(sums, dm_tr_term(bars, i, bounded), |units| dm_tr_at::<false>(bars, i, units), step);
+}
+
+#[inline(always)]
+fn dm_tr_term(bars: [&[f64]; 3], i: usize, bounded: bool) -> [f64; 3] {
+    if bounded { dm_tr_at::<true>(bars, i, 1.0) } else { dm_tr_at::<false>(bars, i, 1.0) }
 }
 
 /// +DI (TA-Lib PLUS_DI). Lookback `period`.
@@ -362,32 +349,14 @@ fn adx_fold(
     close: &[f64],
     period: usize,
     bounded: bool,
-    row: impl FnMut(usize, ScaledState<3>, f64),
-) {
-    if bounded {
-        adx_walk::<true>([high, low, close], period, row);
-    } else {
-        adx_walk::<false>([high, low, close], period, row);
-    }
-}
-
-fn adx_walk<const BOUNDED: bool>(
-    bars: [&[f64]; 3],
-    period: usize,
     mut row: impl FnMut(usize, ScaledState<3>, f64),
 ) {
-    // saturating: a first row past `usize` is one no series reaches
+    // Saturating: a first row past `usize` is one no series reaches.
     let (pf, first) = (period as f64, period.saturating_mul(2).saturating_sub(1));
     let average = smoothing::Wilder::new(period);
     let (mut sum, mut avg) = (0.0, 0.0);
-    dm_tr_walk::<BOUNDED>(bars, period, |i, sums| {
-        let level = bars[0][i];
-        let dx = if BOUNDED {
-            let [plus, minus, tr] = sums.values();
-            dx_val(plus, minus, tr, level)
-        } else {
-            dx_read(sums, level)
-        };
+    dm_tr_walk([high, low, close], period, bounded, |i, sums| {
+        let dx = dx_read(sums, high[i]);
         if i > first {
             avg = adx_next(avg, average, dx);
         } else {

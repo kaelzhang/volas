@@ -12,7 +12,9 @@
 //! missing row a single-row resume is asked for is NaN — its state does not advance
 //! (keep the state passed in; for the `*_resume_one` whose value is the next state,
 //! do not take a NaN as one). With no row missing, the inputs and the outputs pass
-//! through uncopied.
+//! through uncopied. Recursive entries require equal input lengths before dropping
+//! any rows. Unequal lengths return an empty series (or pair of series) or `None`
+//! according to the return type, without modifying output or next-state buffers.
 
 pub use crate::raw::indicators::*;
 

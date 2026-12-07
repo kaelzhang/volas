@@ -9,6 +9,7 @@
 use volas_numeric::window::{SlidingQuotientSum, SlidingWideSum, SlidingWideSums};
 use crate::missing;
 use volas_numeric::scale::Total;
+use volas_numeric::wide::Wide;
 use crate::guard::Slide;
 use crate::guard::state_after;
 use crate::raw::kernels;
@@ -44,8 +45,7 @@ pub fn pvt(close: &[f64], volume: &[f64]) -> Vec<f64> {
 
 /// PVT's batch pass and its total as of the last row ([`volas_numeric::scale::totals`]).
 fn pvt_totals(close: &[f64], volume: &[f64]) -> (Vec<f64>, Total) {
-    use volas_numeric::algebra::relative_change_rounded;
-    volas_numeric::scale::totals(close.len(), 0.0, false, |i| relative_change_rounded(close[i], close[i - 1]) * volume[i],
+    volas_numeric::scale::totals(close.len(), 0.0, false, |i| pvt_term(close[i], close[i - 1], volume[i], 1.0),
         |acc, i| pvt_add(acc, close[i], close[i - 1], volume[i]))
 }
 
@@ -63,41 +63,40 @@ pub fn pvi(close: &[f64], volume: &[f64]) -> Vec<f64> {
 
 /// Shared NVI / PVI engine. `on_down` selects the negative (volume-falling) variant.
 fn volume_index(close: &[f64], volume: &[f64], on_down: bool) -> Vec<f64> {
-    let out = volume_index_pass::<false>(close, volume, on_down);
-    if out.last().is_some_and(|x| !x.is_finite()) {
-        return volume_index_wide(close, volume, on_down);
-    }
-    out
-}
-
-// The plain pass marks a quotient that loses precision with NaN. Any non-finite
-// index then propagates through subsequent updates and is visible at the end.
-#[cold]
-#[inline(never)]
-fn volume_index_wide(close: &[f64], volume: &[f64], on_down: bool) -> Vec<f64> {
-    volume_index_pass::<true>(close, volume, on_down)
-}
-
-fn volume_index_pass<const RECOVER: bool>(close: &[f64], volume: &[f64], on_down: bool) -> Vec<f64> {
-    if close.len() != volume.len() { return Vec::new(); }
-    const BASE: f64 = 1000.0;
-    if close.is_empty() {
+    if close.len() != volume.len() || close.is_empty() {
         return Vec::new();
     }
+    let mut state = VolumeIndex::seed(close[0], volume[0]);
     let mut out = Vec::with_capacity(close.len());
-    let mut index = BASE;
-    out.push(index);
-    out.extend((1..close.len()).map(|i| {
-        let triggered = if on_down { volume[i] < volume[i - 1] } else { volume[i] > volume[i - 1] };
-        let (c, p) = (close[i], close[i - 1]);
-        if RECOVER {
-            if triggered { index = index_advance(index, c, p); }
-        } else {
-            index = std::hint::select_unpredictable(triggered, volas_numeric::algebra::checked_ratio_product(c, p, index), index);
-        }
-        index
-    }));
+    out.push(state.index.value());
+    out.extend(close[1..].iter().zip(&volume[1..]).map(|(&c, &v)| state.step(c, v, on_down)));
     out
+}
+
+struct VolumeIndex {
+    index: Wide,
+    close: f64,
+    volume: f64,
+}
+
+impl VolumeIndex {
+    fn seed(close: f64, volume: f64) -> Self {
+        Self { index: Wide::of(1000.0), close, volume }
+    }
+
+    fn step(&mut self, close: f64, volume: f64, on_down: bool) -> f64 {
+        if (on_down && volume < self.volume) || (!on_down && volume > self.volume) {
+            self.index = index_advance(self.index, close, self.close);
+        }
+        self.close = close;
+        self.volume = volume;
+        self.index.value()
+    }
+
+    fn words(&self) -> [f64; 5] {
+        let [significand, lo, hi] = self.index.state_words();
+        [significand, lo, hi, self.close, self.volume]
+    }
 }
 
 /// DPO Detrended Price Oscillator: `Price[(n/2 + 1) ago] - SMA_n`.
@@ -239,63 +238,30 @@ pub fn cmf_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f
 
 /// Batch pass using the caller's remembered all-finite input fact.
 #[allow(clippy::too_many_arguments)]
-pub fn cmf_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], n: usize, origin: usize, complete: bool, states: &mut S) -> Vec<f64> {
+pub fn cmf_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], n: usize, origin: usize, _complete: bool, states: &mut S) -> Vec<f64> {
     if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return Vec::new(); }
-    let mut mfv = missing::map_terms_packed(close.len(), 0, complete, |i| [high[i], low[i], close[i]],
-        |i, [h, l, c]| super::volume::money_flow_volume_parts(h, l, c, volume[i]));
+    let bars = [high, low, close, volume];
+    let mfv: Vec<_> = (0..close.len()).map(|i| mfv(high, low, close, volume, i)).collect();
     let (mut a, mut b) = (states.child(), states.child());
     let (sum_vol, volume_finite) = super::sum_source_pass_with_finiteness(volume, n, origin, &mut b);
-    // The denominator already reads every volume and detects a non-finite sum.
-    // Reuse that result; repair before the numerator publishes continuation state
-    // so a no-flow bar with missing volume has exactly the scalar owner's state.
-    if !complete && !volume_finite {
-        missing::repair_terms(&mut mfv, 0, |i| [high[i], low[i], close[i], volume[i]]);
-    }
     let (sum_mfv, flow_finite) = super::sum_internal_pass_with_finiteness(&mfv, n, origin, &mut a);
-    let (sum_mfv, flow_finite) = if flow_finite { (sum_mfv, flow_finite) } else {
-        cmf_recover_flows([high, low, close, volume], n, origin, &mut mfv, &mut a)
-    };
     states.compose(close.len(), &[&a, &b], 0, |_, _| {});
-    // Both sum passes know whether every window's sum stayed finite: only where one
-    // did not can a window of finite rows have carried its sum past the range.
-    if volume_finite && flow_finite {
-        return (0..close.len()).map(|i| sum_mfv[i] / sum_vol[i]).collect();
-    }
-    cmf_unbounded([high, low, close, volume], n, &sum_mfv, &sum_vol)
-}
-
-/// A non-finite sum witnesses any exceptional term. Reuse it to keep the
-/// ordinary flow loop free of range checks, then republish the repaired state.
-#[cold]
-#[inline(never)]
-fn cmf_recover_flows([high, low, close, volume]: [&[f64]; 4], n: usize, origin: usize, mfv: &mut [f64], states: &mut impl crate::pass::StateSink) -> (Vec<f64>, bool) {
-    volas_numeric::algebra::settle(mfv, 0, |i| super::volume::money_flow_volume(high[i], low[i], close[i], volume[i]));
-    states.restart();
-    super::sum_internal_pass_with_finiteness(mfv, n, origin, states)
-}
-
-/// CMF's ratios where a window's sum was not finite ([`cmf_settled`]).
-#[cold]
-#[inline(never)]
-fn cmf_unbounded(bars: [&[f64]; 4], n: usize, sum_mfv: &[f64], sum_vol: &[f64]) -> Vec<f64> {
     let mut wide = None;
-    (0..sum_mfv.len()).map(|i| cmf_settled(bars, n, i, sum_mfv[i], sum_vol[i], &mut wide)).collect()
-}
-
-/// CMF `Σmfv / Σvolume` of the window ending at `i` from its sums, or — where finite
-/// flows or volumes carried a sum past the range — from its unrounded wide sums.
-/// A window holding a missing input keeps its IEEE ratio.
-#[inline]
-fn cmf_settled(
-    bars: [&[f64]; 4], n: usize, i: usize, flow: f64, volume: f64,
-    wide: &mut Option<(SlidingQuotientSum<false>, SlidingWideSum)>,
-) -> f64 {
-    let value = flow / volume;
-    if flow.is_finite() && volume.is_finite() || n == 0 || i + 1 < n {
-        value
-    } else {
-        cmf_wide(bars, n, i, value, wide)
-    }
+    let mut doubtful_row = None;
+    (0..close.len()).map(|i| {
+        if super::volume::money_flow_needs_recovery(bars.map(|col| col[i])) {
+            doubtful_row = Some(i);
+        }
+        let value = sum_mfv[i] / sum_vol[i];
+        if n > 0 && i + 1 >= n && (doubtful_row.is_some_and(|j| i - j < n)
+            || (!volume_finite && sum_vol[i].is_infinite())
+            || (!flow_finite && sum_mfv[i].is_infinite()))
+        {
+            cmf_wide(bars, n, i, value, &mut wide)
+        } else {
+            value
+        }
+    }).collect()
 }
 
 #[cold]
@@ -471,7 +437,7 @@ pub use crsi::*;
 pub use efi::*;
 pub use mass_index::*;
 pub use tsi::*;
-use trends::{index_advance, pvt_add};
+use trends::{index_advance, pvt_add, pvt_term};
 
 // --- state-carry (append O(new rows) + bit-exact slice continuation) ----------
 //
@@ -502,10 +468,11 @@ fn pvt_decode<const COMPLETE: bool>(state: &[f64]) -> Option<(Total, f64)> {
     Some((acc, prev))
 }
 
-fn volume_index_decode<const COMPLETE: bool>(state: &[f64]) -> Option<[f64; 3]> {
-    let &[val, prev_c, prev_v] = state else { return None };
-    if COMPLETE && (!prev_c.is_finite() || !prev_v.is_finite()) { return None; }
-    Some([val, prev_c, prev_v])
+fn volume_index_decode<const COMPLETE: bool>(state: &[f64]) -> Option<VolumeIndex> {
+    let &[significand, lo, hi, close, volume] = state else { return None };
+    if COMPLETE && (!close.is_finite() || !volume.is_finite()) { return None; }
+    let index = Wide::from_state_words([significand, lo, hi])?;
+    Some(VolumeIndex { index, close, volume })
 }
 
 /// Resume [`pvt`] from `[pvt_{from-1}, close_{from-1}]` over `[from, n)`, bit-identical to a
@@ -529,49 +496,32 @@ pub fn pvt_resume(
     Some(acc.state_with(&[prev]))
 }
 
-/// `[index, prev_close, prev_volume]` after a full [`volume_index`]. `None` for an empty
-/// series. `on_down` selects the NVI (volume-falling) variant, matching the kernel.
+/// Capture the wide index and prior inputs after the last row.
 fn volume_index_final_state<const ON_DOWN: bool>(close: &[f64], volume: &[f64]) -> Option<Vec<f64>> {
     if close.len() != volume.len() { return None; }
     let (&first_close, close) = close.split_first()?;
     let (&first_volume, volume) = volume.split_first()?;
-    let mut val = 1000.0; // BASE
-    let (mut prev_c, mut prev_v) = (first_close, first_volume);
+    let mut state = VolumeIndex::seed(first_close, first_volume);
     for (&c, &v) in close.iter().zip(volume) {
-        let triggered = if ON_DOWN { v < prev_v } else { v > prev_v };
-        if triggered {
-            val = index_advance(val, c, prev_c);
-        }
-        prev_c = c;
-        prev_v = v;
+        state.step(c, v, ON_DOWN);
     }
-    Some(vec![val, prev_c, prev_v])
+    Some(state.words().to_vec())
 }
 
-/// Resume [`volume_index`] from `[index_{from-1}, close_{from-1}, volume_{from-1}]` over
-/// `[from, n)`, bit-identical to a full recompute.
 fn volume_index_resume<const ON_DOWN: bool>(
     close: &[f64],
     volume: &[f64],
     from: usize,
-    state: &[f64; 3],
+    state: &[f64; 5],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     if from == 0 || from > close.len() || close.len() != volume.len() { return None; }
-    let [mut val, mut prev_c, mut prev_v] = volume_index_decode::<false>(state)?;
-    out.extend(close[from..].iter().zip(&volume[from..]).map(|(&c, &v)| {
-        let triggered = if ON_DOWN { v < prev_v } else { v > prev_v };
-        if triggered {
-            val = index_advance(val, c, prev_c);
-        }
-        prev_c = c;
-        prev_v = v;
-        val
-    }));
-    Some(vec![val, prev_c, prev_v])
+    let mut state = volume_index_decode::<false>(state)?;
+    out.extend(close[from..].iter().zip(&volume[from..]).map(|(&c, &v)| state.step(c, v, ON_DOWN)));
+    Some(state.words().to_vec())
 }
 
-/// `[nvi, prev_close, prev_volume]` after a full [`nvi`].
+/// The wide index and prior inputs after a full [`nvi`].
 pub fn nvi_final_state(close: &[f64], volume: &[f64]) -> Option<Vec<f64>> {
     volume_index_final_state::<true>(close, volume)
 }
@@ -583,13 +533,13 @@ pub fn nvi_resume(
     close: &[f64],
     volume: &[f64],
     from: usize,
-    state: &[f64; 3],
+    state: &[f64; 5],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     volume_index_resume::<true>(close, volume, from, state, out)
 }
 
-/// `[pvi, prev_close, prev_volume]` after a full [`pvi`].
+/// The wide index and prior inputs after a full [`pvi`].
 pub fn pvi_final_state(close: &[f64], volume: &[f64]) -> Option<Vec<f64>> {
     volume_index_final_state::<false>(close, volume)
 }
@@ -601,7 +551,7 @@ pub fn pvi_resume(
     close: &[f64],
     volume: &[f64],
     from: usize,
-    state: &[f64; 3],
+    state: &[f64; 5],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     volume_index_resume::<false>(close, volume, from, state, out)
@@ -638,14 +588,13 @@ fn volume_index_resume_one(
     next: &mut [f64],
     on_down: bool,
 ) -> Option<f64> {
-    if row == 0 || next.len() != 3 || row >= close.len() || close.len() != volume.len() {
+    if row == 0 || next.len() != 5 || row >= close.len() || close.len() != volume.len() {
         return None;
     }
-    let [val, prev_c, prev_v] = volume_index_decode::<false>(state)?;
-    let triggered = if on_down { volume[row] < prev_v } else { volume[row] > prev_v };
-    let val = if triggered { index_advance(val, close[row], prev_c) } else { val };
-    next.copy_from_slice(&[val, close[row], volume[row]]);
-    Some(val)
+    let mut state = volume_index_decode::<false>(state)?;
+    let result = state.step(close[row], volume[row], on_down);
+    next.copy_from_slice(&state.words());
+    Some(result)
 }
 
 /// Scalar single-row twin of [`nvi_resume`].
@@ -679,8 +628,7 @@ pub fn pvi_resume_one(
 /// One bar's money-flow volume, as [`cmf`] sums it: AD's own term.
 #[inline]
 fn mfv(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], i: usize) -> f64 {
-    missing::term(&[high[i], low[i], close[i], volume[i]],
-        super::volume::money_flow_volume(high[i], low[i], close[i], volume[i]))
+    super::volume::money_flow_volume(high[i], low[i], close[i], volume[i])
 }
 
 /// [`cmf`]'s state after the rows: its two sums' states.
@@ -721,7 +669,11 @@ pub fn cmf_step(
     let flow = super::sum_internal_row(n, row, |j| mfv(high, low, close, volume, j), &state[..S], n_mfv)?;
     let vol = super::sum_row(n, row, |j| volume[j], &state[S..], n_vol)?;
     next.copy_from_slice(&staged);
-    Some(cmf_settled([high, low, close, volume], n, row, flow, vol, &mut None))
+    let value = flow / vol;
+    let bars = [high, low, close, volume];
+    let recover = n > 0 && row + 1 >= n && (flow.is_infinite() || vol.is_infinite()
+        || (row + 1 - n..=row).any(|j| super::volume::money_flow_needs_recovery(bars.map(|col| col[j]))));
+    Some(if recover { cmf_wide(bars, n, row, value, &mut None) } else { value })
 }
 
 /// [`dpo`]'s state after the rows of `close`.

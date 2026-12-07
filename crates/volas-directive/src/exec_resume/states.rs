@@ -16,9 +16,9 @@
 use volas_core::{Column, DataFrame, Result};
 use volas_core::dataframe::StateBuffer;
 
-use crate::complete::into_f64;
+use crate::complete::{BoundCommand, into_f64};
 use crate::lookback::lookback;
-use crate::operands::Frame;
+use crate::operands::{Frame, Operands};
 use crate::types::{Ast, Continuation};
 use super::anchor_plan::AnchorPlan;
 use super::plan::{AdmittedDirective, AnchorSchedule, DirectiveExecPlan, ExecMode};
@@ -44,8 +44,8 @@ fn cache_plan<'a>(
     df: &'a DataFrame, node: &'a Ast, want_anchors: bool, extra: u128,
 ) -> (DirectiveExecPlan, impl ExactSizeIterator<Item = usize> + 'a) {
     let stop = if want_anchors { df.height() } else { 0 };
-    let (marks, capture) = AnchorSchedule::new(node).range(
-        node, df.origin(), df.origin(), df.origin(), stop, super::prefix::requires_prefix_checkpoint(node),
+    let (marks, capture) = AnchorSchedule::new(node).cache_range(
+        df.into(), node, stop, super::prefix::requires_prefix_checkpoint(node),
     );
     let plan = DirectiveExecPlan::prepare(
         Some(df.into()), node, df.height(), ExecMode::ForCache { anchors: want_anchors }, capture, extra,
@@ -194,12 +194,11 @@ fn one_pass(df: Frame<'_>, node: &Ast, marks: &[usize], capture: AnchorPlan, per
         }
     }
     if short { return Ok(None); }
-    let head = marks.first().copied().filter(|&mark| mark < head).unwrap_or(head);
+    let head = prefix_end(head, marks.first().copied());
     let Some(mut state) = super::initial_state::initial_state_in(df, node, head)? else { return Ok(None); };
     use super::prefix::Use::Preserve;
     // the head's values in front of the resumed rows, the last row after them
-    let head_values = if cmd.name == "adx" && super::plan::direct_finite_inputs(df, &bc) {
-        let inputs = crate::operands::Operands::rows(df, bc.series, 0, head);
+    let head_values = if let Some(inputs) = borrowed_prefix(df, &bc, head) {
         crate::exec::execute_inputs(&inputs, &bc)?
     } else {
         let head_frame = df.slice_data(0, head)?;
@@ -220,4 +219,14 @@ fn one_pass(df: Frame<'_>, node: &Ast, marks: &[usize], capture: AnchorPlan, per
     if marks.contains(&(h - 1)) && (!periodic || super::state::seeded(node, &before)) { points.push(h - 1, &before)?; }
     let Some(after) = super::resume::resume_into(df, node, &before, h - 1..h, df.origin(), Preserve, &mut values)? else { return Ok(None); };
     Ok(Some((Column::f64(values), Some(after), Some(before), points.finish()?)))
+}
+
+pub(super) fn prefix_end(warm_span: usize, first_mark: Option<usize>) -> usize {
+    first_mark.map_or(warm_span, |mark| mark.min(warm_span))
+}
+
+pub(super) fn borrowed_prefix<'a>(df: Frame<'a>, cmd: &BoundCommand<'a>, end: usize) -> Option<Operands<'a>> {
+    // Position-producing commands use the sliced frame's dispatch check.
+    (!cmd.spec.emits_position() && super::anchor_plan::direct_finite_inputs(df, cmd))
+        .then(|| Operands::rows(df, cmd.series, 0, end))
 }

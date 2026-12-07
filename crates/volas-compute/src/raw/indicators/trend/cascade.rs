@@ -2,6 +2,7 @@
 //! [`kernels::cascade_warmup`] and the cascade lattice resume.
 
 use volas_numeric::exact::Csum;
+use volas_numeric::wide::{Wide, WideSum};
 use crate::guard::Slide;
 use crate::raw::kernels;
 use crate::raw::smoothing::{self, ema_k, Weighted};
@@ -69,7 +70,7 @@ fn dema_pass_with<const TESTED: bool, const IDENTITY: bool, S: crate::pass::Stat
 /// result is a number is formed from the stages scaled into range
 /// ([`volas_numeric::scale::widened`]).
 #[inline(always)]
-fn dema_of(e1: f64, e2: f64) -> f64 {
+pub(super) fn dema_of(e1: f64, e2: f64) -> f64 {
     let value = 2.0 * e1 - e2;
     if value.is_finite() { value } else { dema_wide(e1, e2) }
 }
@@ -82,7 +83,7 @@ fn dema_wide(e1: f64, e2: f64) -> f64 {
 
 /// TEMA's combine `3·e1 − 3·e2 + e3` of its three stages (see [`dema_of`]).
 #[inline(always)]
-fn tema_of(e1: f64, e2: f64, e3: f64) -> f64 {
+pub(super) fn tema_of(e1: f64, e2: f64, e3: f64) -> f64 {
     let value = 3.0 * e1 - 3.0 * e2 + e3;
     if value.is_finite() { value } else { tema_wide(e1, e2, e3) }
 }
@@ -334,6 +335,7 @@ fn trima_delayed(j: usize, b: usize, term: impl Fn(usize) -> f64) -> f64 {
 struct T3 {
     stage: Weighted,
     c: [f64; 4],
+    vfactor: f64,
 }
 
 impl T3 {
@@ -343,7 +345,7 @@ impl T3 {
         let c2 = 3.0 * (v2 - c1);
         let c3 = -6.0 * v2 - 3.0 * (vfactor - c1);
         let c4 = 1.0 + 3.0 * vfactor - c1 + 3.0 * v2;
-        T3 { stage: t3_stage(period), c: [c1, c2, c3, c4] }
+        T3 { stage: t3_stage(period), c: [c1, c2, c3, c4], vfactor }
     }
 
     /// `c1·e6 + c2·e5 + c3·e4 + c4·e3` over the stages `e = [e1..e6]`.
@@ -351,31 +353,79 @@ impl T3 {
     fn combine(&self, e: &[f64; 6]) -> f64 {
         let [c1, c2, c3, c4] = self.c;
         let value = c1 * e[5] + c2 * e[4] + c3 * e[3] + c4 * e[2];
-        // a combine of finite stages past the range is formed from them scaled into it
-        // (the stages by value: the hot loop keeps them in registers)
-        if value.abs() < volas_numeric::algebra::WEIGHTED_FLOOR {
-            volas_numeric::algebra::wide_dot([(c1, e[5]), (c2, e[4]), (c3, e[3]), (c4, e[2])])
-        } else if value.is_finite() {
-            value
+        if value.is_finite() {
+            self.settle(e, value)
         } else {
-            self.wide([e[2], e[3], e[4], e[5]])
+            self.wide(e, value)
         }
     }
 
+    /// The combine of finite stages whose plain arithmetic left the range: the same
+    /// rule on the stages scaled into it, so its rounding is the in-range read's.
     #[cold]
     #[inline(never)]
-    fn wide(&self, stages: [f64; 4]) -> f64 {
-        let [c1, c2, c3, c4] = self.c;
-        volas_numeric::scale::widened(stages, 1, |[e3, e4, e5, e6]| c1 * e6 + c2 * e5 + c3 * e4 + c4 * e3)
+    fn wide(&self, e: &[f64; 6], value: f64) -> f64 {
+        if !self.vfactor.is_finite() || !e[2..].iter().all(|word| word.is_finite()) {
+            return value;
+        }
+        volas_numeric::scale::rescaled([e[2], e[3], e[4], e[5]], 1, |[e3, e4, e5, e6]| {
+            let scaled = [0.0, 0.0, e3, e4, e5, e6];
+            let [c1, c2, c3, c4] = self.c;
+            self.settle(&scaled, c1 * e6 + c2 * e5 + c3 * e4 + c4 * e3)
+        })
+    }
+
+    /// A finite combine, or the polynomial from the original factor where a tiny
+    /// factor, a cancellation or a tiny result lost the rounded coefficients' bits.
+    #[inline(always)]
+    fn settle(&self, e: &[f64; 6], value: f64) -> f64 {
+        let peak = e[2].abs().max(e[3].abs()).max(e[4].abs()).max(e[5].abs());
+        let cancellation = peak != 0.0 && value.abs() <= peak * f64::from_bits((1023 - 44) << 52);
+        if self.vfactor.is_finite()
+            && (!t3_factor_in_range(self.vfactor) || !value.is_finite() || cancellation
+                || (value != 0.0 && value.abs() < volas_numeric::algebra::WEIGHTED_FLOOR))
+            && e[2..].iter().all(|word| word.is_finite())
+        {
+            self.polynomial(e).value()
+        } else {
+            value
+        }
+    }
+
+    /// The linear, quadratic and cubic terms are differences of EMA stages.
+    /// Keep their exact expansions through multiplication by the original v.
+    #[cold]
+    #[inline(never)]
+    fn polynomial(&self, e: &[f64; 6]) -> Wide {
+        let [_, _, e3, e4, e5, e6] = *e;
+        let v = self.vfactor;
+        let mut cubic = WideSum::of(e3);
+        cubic.add_float_product(Wide::of(e4), Wide::of(-3.0));
+        cubic.add_float_product(Wide::of(e5), Wide::of(3.0));
+        cubic.add_f64(-e6);
+        let mut quadratic = cubic.scaled(v);
+        quadratic.add_float_product(Wide::of(e3), Wide::of(3.0));
+        quadratic.add_float_product(Wide::of(e4), Wide::of(-6.0));
+        quadratic.add_float_product(Wide::of(e5), Wide::of(3.0));
+        let mut linear = quadratic.scaled(v);
+        linear.add_float_product(Wide::of(e3), Wide::of(3.0));
+        linear.add_float_product(Wide::of(e4), Wide::of(-3.0));
+        let mut result = linear.scaled(v);
+        result.add_f64(e3);
+        result.mean(1)
     }
 }
 
 #[cold]
 #[inline(never)]
-pub(super) fn t3_wide_value(period: usize, vfactor: f64, e: &[f64; 6]) -> volas_numeric::wide::Wide {
-    let [c1, c2, c3, c4] = T3::new(period, vfactor).c;
-    let s = 0.0625;
-    volas_numeric::wide::Wide::new(c1 * (e[5] * s) + c2 * (e[4] * s) + c3 * (e[3] * s) + c4 * (e[2] * s), 4)
+pub(super) fn t3_wide_value(period: usize, vfactor: f64, e: &[f64; 6]) -> Wide {
+    // The combine's own rule on the stages lowered by `2⁶⁴` (an exact scaling), so a
+    // read past the range rounds as the same stages read in range.
+    Wide::new(T3::new(period, vfactor).combine(&e.map(volas_numeric::scale::lower)), 64)
+}
+
+pub(super) fn t3_seed_value(period: usize, e: &[f64; 6]) -> f64 {
+    T3::new(period, 0.7).combine(e)
 }
 
 impl T3 {
@@ -388,14 +438,13 @@ impl T3 {
         self.combine(e)
     }
 
-    /// [`Self::advance`] with the stages' plain steps ([`Weighted::plain`]) and the plain
-    /// combine: a pass of them follows its values to tell an overflow.
+    /// [`Self::advance`] with the stages' plain steps ([`Weighted::plain`]) for a
+    /// proven input range.
     #[inline(always)]
     fn advance_plain(&self, e: &mut [f64; 6], x: f64) -> f64 {
         let stage = self.stage;
         kernels::cascade_step(e, x, move |prev: f64, x: f64| stage.plain(prev, x));
-        let [c1, c2, c3, c4] = self.c;
-        c1 * e[5] + c2 * e[4] + c3 * e[3] + c4 * e[2]
+        self.combine(e)
     }
 }
 
@@ -709,7 +758,7 @@ pub(crate) fn trima_row(
 /// The inner mean of the window ending at row `j` read from a slide over it: missing for a
 /// window holding a missing row, else the mean of its exact sum (re-summed by the slide if
 /// carried inexact; see [`trima_row`]).
-#[inline]
+#[inline(always)]
 fn trima_window_mean(slide: Slide<1>, a: usize, j: usize, term: &impl Fn(usize) -> f64) -> f64 {
     let rows = j + 1 - a..=j;
     match slide.window(rows.clone(), |k| [term(k)]) {

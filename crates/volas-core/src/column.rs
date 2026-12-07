@@ -174,6 +174,7 @@ mod ops;
 mod gather;
 pub(crate) mod join;
 mod order;
+pub mod selection;
 mod transform;
 pub use transform::ClipBound;
 

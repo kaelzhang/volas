@@ -1,10 +1,11 @@
 //! Binding a batch kernel that publishes its own terminal continuation states.
 use crate::{complete::BoundCommand, exec::{arg_f64, arg_usize}, operands::{Frame, Operands, Read}};
-use volas_compute::{pass::{KernelPass, StateSink}, raw::{indicators as ind, kernels}};
+use volas_compute::{pass::{KernelPass, KernelPoints, StateSink}, raw::{indicators as ind, kernels}};
 use volas_core::missing::InputFact;
 
 mod average_pair;
 use average_pair::{deferred_average_pair, frame_average_pair};
+pub(super) use average_pair::apo_capture_plan;
 
 /// Run recursive batch kernels once, over exactly the recorded complete inputs.
 pub(super) fn recursive_pass(df: Frame<'_>, cmd: &BoundCommand, marks: &[usize], capture: super::anchor_plan::AnchorPlan, periodic: bool) -> volas_core::Result<Option<super::states::WithAnchors>> {
@@ -49,6 +50,23 @@ pub(super) fn recursive_pass(df: Frame<'_>, cmd: &BoundCommand, marks: &[usize],
         drop(complete);
         drop(ops);
         return Ok(Some((volas_core::Column::f64(df.scatter(&rows, df.height(), values)?), after, before, points)));
+    }
+    if cmd.name == "stochrsi" && cmd.sub == Some("k") && arg_usize(cmd.args, 1) > 8 {
+        let Some((mut values, after, before, points)) =
+            frame_stochrsi_k(&ops, &complete, &rows, cmd, marks, &counts, plan)?
+        else { return Ok(None); };
+        drop(complete);
+        drop(ops);
+        let live = size_of_val(marks) as u128 + counts.capacity() as u128 * 8
+            + rows.allocated_bytes() + values.capacity() as u128 * 8
+            + (after.capacity() as u128 + before.capacity() as u128) * 8
+            + points.capacity() as u128 * size_of::<(usize, volas_core::StateWords)>() as u128
+            + points.iter().map(|(_, state)| size_of_val(&**state) as u128
+                + volas_core::StateWords::OWNED_HEADER_BYTES).sum::<u128>();
+        let frame = df.with_resident(live);
+        ind::stochrsi_k_in_place(&mut values, arg_usize(cmd.args, 1), frame.storage(), 0)?;
+        let frame = df.with_resident(live - values.capacity() as u128 * 8);
+        return Ok(Some((volas_core::Column::f64(frame.scatter(&rows, df.height(), values)?), Some(after), Some(before), points)));
     }
     let Some(pass) = compute(&complete, cmd, &counts, plan.kernel_reserve(cmd))? else { return Ok(None); };
     let encoder = super::state::FrameEncoder::new(&ops, cmd, true, Some(&rows))?.with_kernel(&pass.after);
@@ -459,10 +477,107 @@ fn stochastic(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> volas_core
     Ok(Some(result))
 }
 
-fn stochrsi(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> volas_core::Result<Option<KernelPass>> {
+/// Wide K writes the RSI tails into the final frames, then reuses the RSI values.
+pub(super) fn stochrsi_k_capture_plan(
+    cmd: &BoundCommand, rows: usize, period: usize, marks: usize,
+) -> Option<super::anchor_plan::AnchorPlan> {
+    use super::anchor_plan::{AnchorPlan, checkpoint_storage, mark_bytes, seeded_width};
+    let (rsi, suffix) = ind::stochrsi_capture_layout(rows, period, marks);
+    let reach = period.saturating_sub(1);
+    let kernel = rsi.kernel_words.saturating_add(reach);
+    let width = seeded_width(cmd, kernel)?;
+    let (open, seal) = checkpoint_storage(marks, width);
+    let word = size_of::<f64>() as u128;
+    let values = (rows as u128).saturating_mul(word);
+    let endpoints = (width as u128).saturating_mul(word).saturating_mul(2);
+    let peak = if period > 8 {
+        let framing = rsi.retained_bytes.saturating_add(open).saturating_add(endpoints);
+        let rolling = values.saturating_add(seal).saturating_add(endpoints).saturating_add(suffix);
+        rsi.peak_bytes.max(framing).max(rolling)
+    } else {
+        let ring = (reach as u128).saturating_mul(word);
+        let rsi_terminal = (rsi.kernel_words as u128).saturating_mul(word);
+        let (arena, transform_peak) = KernelPoints::reserved_capture_bytes(marks, kernel);
+        let rolling = rsi.retained_bytes.saturating_add(values);
+        let terminal_growth = rolling.saturating_add(ring.saturating_mul(2)).saturating_add(rsi_terminal);
+        let transform = rolling.saturating_add(ring.saturating_mul(2)).saturating_add(transform_peak);
+        let retained = values.saturating_add(arena).saturating_add((kernel as u128).saturating_mul(word).saturating_mul(2));
+        let endpoint_growth = values.saturating_add(open).saturating_add(endpoints)
+            .saturating_add((kernel as u128).saturating_mul(word));
+        rsi.peak_bytes.max(rolling.saturating_add(suffix)).max(terminal_growth).max(transform)
+            .max(retained.saturating_add(open)).max(endpoint_growth)
+            .max(values.saturating_add(seal).saturating_add(endpoints))
+    };
+    Some(AnchorPlan::uniform(marks, kernel, width, peak.saturating_add(mark_bytes(marks).saturating_mul(2))))
+}
+
+fn capture_rsi(ops: &Operands, period: usize, marks: &[usize]) -> volas_core::Result<Option<KernelPass>> {
     let x = ops.f64(0, "close")?;
+    let rsi_words = ind::stochrsi_state_len(1, false, 0, 0).expect("RSI state width");
+    KernelPass::try_run_in(marks, marks.len().saturating_mul(rsi_words), ops.frame().storage(),
+        |s| ind::rsi_pass_with(&x, period, ops.all_bounded(), s))
+}
+
+type FramedStochRsi = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<(usize, volas_core::StateWords)>);
+
+fn frame_stochrsi_k(
+    ops: &Operands, complete: &Operands, rows: &volas_compute::missing::CompleteRows,
+    cmd: &BoundCommand, marks: &[usize], counts: &[usize], plan: super::anchor_plan::AnchorPlan,
+) -> volas_core::Result<Option<FramedStochRsi>> {
+    use super::state::{FrameEncoder, FramedPoints};
+    use volas_core::dataframe::StateWordWriter;
+
+    let reach = arg_usize(cmd.args, 1) - 1;
+    let Some(rsi) = capture_rsi(complete, arg_usize(cmd.args, 0), counts)? else { return Ok(None); };
+    if tails(&rsi.values, reach).is_none() { return Ok(None); }
+    let encoder = FrameEncoder::new(ops, cmd, true, Some(rows))?.with_kernel_width(rsi.after.len() + reach);
+    let overhead = size_of_val(marks) as u128 + size_of_val(counts) as u128 + rows.allocated_bytes();
+    let live = overhead + rsi.allocated_bytes();
+    let mut points = FramedPoints::try_with_layout(marks.len(), plan.framed_reserve(), plan.uniform_width,
+        ops.frame().with_resident(live).storage())?;
+    let last = ops.len();
+    let end_count = rsi.values.len();
+    let ring_at = |end: usize| {
+        let count = encoder.count_at(end);
+        count.checked_sub(reach).map(|start| &rsi.values[start..count])
+    };
+    let write = |words: &mut StateWordWriter<'_>, kernel: &[f64], ring: &[f64]| {
+        words.extend_from_slice(kernel)?;
+        words.extend_from_slice(ring)
+    };
+    let mut cursor = rsi.points.cursor();
+    for &end in marks {
+        let count = encoder.count_at(end);
+        let kernel = if count == end_count { Some(rsi.after.as_slice()) }
+            else if count + 1 == end_count { Some(rsi.before.as_slice()) }
+            else { cursor.seek(count) };
+        if let Some((kernel, ring)) = kernel.zip(ring_at(end)) {
+            points.capture_with(&encoder, end, kernel.len() + reach, |words| write(words, kernel, ring))?;
+        } else if let Some(kernel) = encoder.unseeded_kernel(end) {
+            points.capture(&encoder, end, kernel)?;
+        } else {
+            return Ok(None);
+        }
+    }
+    let live = live + points.allocated_bytes();
+    let capture = |end, resident, kernel: &[f64]| {
+        let ring = ring_at(end).expect("validated RSI tails");
+        encoder.try_capture_with(end, kernel.len() + reach, resident, |words| write(words, kernel, ring))
+    };
+    let before_kernel = if encoder.count_at(last - 1) == end_count { &rsi.after } else { &rsi.before };
+    let Some(before) = capture(last - 1, live, before_kernel)? else { return Ok(None); };
+    let Some(after) = capture(last, live + before.capacity() as u128 * 8, &rsi.after)? else { return Ok(None); };
+    drop(rsi.points);
+    drop(rsi.before);
+    drop(rsi.after);
+    let resident = overhead + (rsi.values.capacity() as u128 + before.capacity() as u128 + after.capacity() as u128) * 8;
+    let points = points.finish_in(ops.frame().with_resident(resident).storage())?;
+    Ok(Some((rsi.values, after, before, points)))
+}
+
+fn stochrsi(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> volas_core::Result<Option<KernelPass>> {
     let p = |i| arg_usize(cmd.args, i);
-    let Some(mut rsi) = KernelPass::try_run_in(marks, marks.len().saturating_mul(128), ops.frame().storage(), |s| ind::rsi_pass_with(&x, p(0), ops.all_bounded(), s))? else { return Ok(None); };
+    let Some(mut rsi) = capture_rsi(ops, p(0), marks)? else { return Ok(None); };
     let c = p(1) - 1;
     // The RSI kernel can seed before the stochastic input ring is complete.
     if tails(&rsi.values, c).is_none() { return Ok(None); }
@@ -470,7 +585,7 @@ fn stochrsi(ops: &Operands, cmd: &BoundCommand, marks: &[usize]) -> volas_core::
     // the RSI ring, where each saved state may be almost as wide as the input.
     let live = rsi.allocated_bytes() + size_of_val(marks) as u128;
     let raw = match ops.frame().storage() {
-        Some(workspace) => ind::try_stochrsi_cache_values(&rsi.values, p(1), workspace, live)?,
+        Some(workspace) => ind::try_stochrsi_from_rsi(&rsi.values, p(1), workspace, live)?,
         None => ind::stochrsi_from_rsi(&rsi.values, p(1)),
     };
     let df = ops.frame().with_resident(size_of_val(marks) as u128);

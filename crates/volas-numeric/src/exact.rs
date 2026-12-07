@@ -55,12 +55,14 @@ mod bounded;
 mod center;
 pub use bounded::SliceSum;
 pub use center::{Center, Compensated, ExactDeviation, StepWeights};
+mod running;
+pub use running::{Anchors, StreamMean, anchors_at};
 
 #[cfg(any(test, feature = "test-work"))]
 #[doc(hidden)]
 pub mod work;
 
-use crate::ieee::{compensated_add, mean_of_words, shift, shift_wide_exp, two_prod, two_sum};
+use crate::ieee::{compensated_add, mean_of_words, product_error_lost, shift, shift_wide_exp, two_prod, two_sum};
 use crate::partials::Partials;
 use crate::wide::{
     Wide, expansion_power, grow_product, grow_wide, normalized_wide_words,
@@ -404,6 +406,11 @@ impl Accumulator for Csum {
     }
 
     #[inline(always)]
+    fn add_prod(&mut self, a: f64, b: f64) {
+        Csum::add_prod(self, a, b);
+    }
+
+    #[inline(always)]
     fn total(&self) -> f64 {
         self.value()
     }
@@ -554,7 +561,9 @@ impl Csum {
     /// Add the exact product `a·b` (see [`Accumulator::add_prod`]).
     #[inline(always)]
     pub fn add_prod(&mut self, a: f64, b: f64) {
-        Accumulator::add_prod(self, a, b);
+        let (product, error) = two_prod(a, b);
+        self.exact &= !product_error_lost(product, a, b);
+        self.add_pair((product, error));
     }
 
     /// Subtract the exact product `a·b`.
@@ -679,6 +688,8 @@ impl CsumPair {
     pub fn add_prod(&mut self, [a, b]: [f64; 2], [c, d]: [f64; 2]) {
         let (ac, ac_error) = two_prod(a, c);
         let (bd, bd_error) = two_prod(b, d);
+        self.inexact[0] |= u64::MAX * u64::from(product_error_lost(ac, a, c));
+        self.inexact[1] |= u64::MAX * u64::from(product_error_lost(bd, b, d));
         self.add([ac, bd]);
         self.add([ac_error, bd_error]);
     }
@@ -888,95 +899,19 @@ impl Accumulator for Exact {
         Exact::add(self, x);
     }
 
+    #[inline]
+    fn add_prod(&mut self, a: f64, b: f64) {
+        let (product, error) = two_prod(a, b);
+        if product_error_lost(product, a, b) || (product.is_infinite() && a.is_finite() && b.is_finite()) {
+            self.add_product(a, b);
+        } else {
+            self.add(product);
+            self.add(error);
+        }
+    }
+
     fn total(&self) -> f64 {
         Exact::total(self)
-    }
-}
-
-/// Whether the row at absolute position `pos` re-anchors a running sum over a window
-/// of `period` rows: its position is a multiple of the window length.
-#[inline(always)]
-pub fn anchors_at(pos: usize, period: usize) -> bool {
-    period != 0 && pos.is_multiple_of(period)
-}
-
-/// The re-anchoring schedule of a running sum over `period`-row windows, row by row
-/// from a given absolute position — [`anchors_at`] without a division per row.
-#[derive(Clone, Copy, Debug)]
-pub struct Anchors {
-    period: usize,
-    left: usize,
-}
-
-impl Anchors {
-    /// The schedule for rows from absolute position `pos` on (`period > 0`).
-    #[inline]
-    pub fn from(pos: usize, period: usize) -> Self {
-        let r = pos % period;
-        Anchors { period, left: if r == 0 { 0 } else { period - r } }
-    }
-
-    /// Advance one row: whether it re-anchors ([`anchors_at`] of its position).
-    #[inline(always)]
-    pub fn step(&mut self) -> bool {
-        let hit = self.left == 0;
-        self.left = if hit { self.period - 1 } else { self.left - 1 };
-        hit
-    }
-}
-
-/// A compensated sliding mean over a series that arrives one value at a time from its
-/// first finite value on — for fused kernels that smooth a line they produce
-/// themselves. A `W`-row window: add the new value, drop the one `W` back, re-sum the
-/// window where the sum went inexact, and read the mean once `W` values are in.
-/// Bit-identical to `sma` over the same series.
-#[derive(Clone, Copy, Debug)]
-pub struct StreamMean<const W: usize> {
-    ring: [f64; W],
-    count: usize,
-    sum: Csum,
-    clean: bool,
-}
-
-impl<const W: usize> Default for StreamMean<W> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<const W: usize> StreamMean<W> {
-    /// No values yet.
-    pub fn new() -> Self {
-        StreamMean { ring: [0.0; W], count: 0, sum: Csum::default(), clean: true }
-    }
-
-    /// Take the next value. The mean once the window is full.
-    #[inline(always)]
-    pub fn push(&mut self, x: f64) -> Option<f64> {
-        let slot = self.count % W;
-        self.sum.add(x);
-        if self.count >= W {
-            self.sum.sub(self.ring[slot]);
-        }
-        self.ring[slot] = x;
-        self.count += 1;
-        if !self.sum.is_exact() {
-            self.clean &= self.sum.value().is_finite();
-            let m = self.count.min(W);
-            self.sum = Csum::of((0..m).map(|k| self.ring[(self.count - m + k) % W]));
-        }
-        self.mean()
-    }
-
-    /// The current mean once the window is full.
-    #[inline(always)]
-    pub fn mean(&self) -> Option<f64> {
-        (self.count >= W).then(|| self.sum.mean(W as f64))
-    }
-
-    /// Whether the sum never went non-finite (the fast path's validity).
-    pub fn finite(&self) -> bool {
-        self.clean && self.sum.value().is_finite()
     }
 }
 

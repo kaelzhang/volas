@@ -1,6 +1,7 @@
 //! ASI, Wilder's Accumulative Swing Index: the swing increment and its running total.
 
 use crate::pass::StateSink;
+use volas_numeric::algebra::ratio_needs_recovery;
 use volas_numeric::wide::{Wide, WideSum};
 
 /// One Wilder Swing Index increment: `SI = 50·(N/R)·(K/T)`, or zero where R is zero.
@@ -27,8 +28,7 @@ fn asi_si<const WITHIN_BAND: bool>(bars: [f64; 6], t: f64) -> f64 {
         };
     }
     let (nr, kt) = (n / r, k / t);
-    if !r.is_finite() || (nr.abs() < f64::MIN_POSITIVE && n != 0.0)
-        || (kt.abs() < f64::MIN_POSITIVE && k != 0.0)
+    if !r.is_finite() || ratio_needs_recovery(nr, n, r) || ratio_needs_recovery(kt, k, t)
     {
         f64::NAN
     } else {

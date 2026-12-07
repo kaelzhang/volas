@@ -3,6 +3,7 @@
 
 use volas_numeric::exact::{shifted_terms, spread, Anchors, Csum};
 use crate::guard::Slide;
+use volas_numeric::wide::Wide;
 use volas_numeric::window::FlatRun;
 
 /// Rolling standard deviation with `ddof` degrees of freedom; row 0 is at absolute
@@ -109,6 +110,38 @@ pub fn rolling_dispersion_pass(data: &[f64], period: usize, ddof: usize, origin:
     let mut out = vec![project(f64::NAN, f64::NAN); data.len()];
     rolling_mean_std_each(data, period, ddof, origin, states, |i, m, d| out[i] = project(m, d));
     out
+}
+
+/// Apply a dispersion projection while the input window is available for recovery.
+pub(crate) fn rolling_dispersion_projected(
+    data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink,
+    project: impl Fn(f64, f64) -> f64,
+    needs_wide: impl Fn(f64, f64) -> bool,
+    project_wide: impl Fn(Wide, Wide) -> f64,
+) -> Vec<f64> {
+    let mut out = vec![project(f64::NAN, f64::NAN); data.len()];
+    let mut variance = None;
+    rolling_mean_std_each(data, period, 0, origin, states, |i, mean, std| {
+        out[i] = if needs_wide(mean, std) {
+            project_dispersion_wide(data, period, i, &mut variance, &project_wide)
+        } else {
+            project(mean, std)
+        };
+    });
+    out
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn project_dispersion_wide(
+    data: &[f64], period: usize, row: usize,
+    variance: &mut Option<volas_numeric::window::SlidingVariance>,
+    project: impl FnOnce(Wide, Wide) -> f64,
+) -> f64 {
+    let variance = variance.get_or_insert_with(|| volas_numeric::window::SlidingVariance::new(data.len()));
+    variance.step(row, period, &|i| data[i]);
+    let (mean, moment) = variance.mean_and_moment();
+    project(mean, moment.sqrt() / Wide::of(period as f64))
 }
 
 volas_numeric::fma_dispatch! {

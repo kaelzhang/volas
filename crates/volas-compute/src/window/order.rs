@@ -3,11 +3,14 @@
 //! children. Updating, selecting and reading a prefix visit one tree level
 //! at a time. Empty leaves cannot win a selection or a mode.
 
-use super::{abs_dev, range, win_start};
+use super::{abs_dev, win_start};
+use volas_core::Result;
+use volas_core::materialization::AdmittedWorkspace;
 use volas_numeric::exact::Csum;
 use crate::missing::is_missing;
 use volas_numeric::wide::{Wide, WideSum};
 
+#[derive(Default)]
 pub(super) struct Order {
     values: Vec<f64>,
     leaves: usize,
@@ -78,32 +81,43 @@ impl Total {
 }
 
 impl Order {
-    fn new<const MODE: bool, const DEV: bool>(data: &[f64]) -> Self {
-        let mut values: Vec<_> = data
-            .iter()
-            .copied()
-            .filter(|&x| !is_missing(x))
-            .map(|x| if MODE { x + 0.0 } else { x })
-            .collect();
-        values.sort_unstable_by(|a, b| {
+    fn load<const MODE: bool, const DEV: bool>(&mut self, data: &[f64]) {
+        self.values.clear();
+        self.values.extend(data.iter().copied().filter(|&x| !is_missing(x))
+            .map(|x| if MODE { x + 0.0 } else { x }));
+        self.values.sort_unstable_by(|a, b| {
             #[cfg(test)]
             super::tests::count_statistic_work(1);
             a.total_cmp(b)
         });
-        values.dedup_by(|a, b| a.to_bits() == b.to_bits());
-        let leaves = values.len().next_power_of_two();
-        let size = 2 * leaves;
-        Self {
-            values,
-            leaves,
-            counts: vec![0; size],
-            modes: if MODE { vec![0; size] } else { Vec::new() },
-            sums: if DEV {
-                (0..size).map(|_| Total::default()).collect()
-            } else {
-                Vec::new()
-            },
+        self.values.dedup_by(|a, b| a.to_bits() == b.to_bits());
+        self.leaves = self.values.len().next_power_of_two();
+        let size = 2 * self.leaves;
+        self.counts.clear();
+        self.counts.resize(size, 0);
+        if MODE {
+            self.modes.clear();
+            self.modes.resize(size, 0);
         }
+        if DEV {
+            self.sums.clear();
+            self.sums.resize_with(size, Total::default);
+        }
+    }
+
+    pub(super) fn admitted(
+        rows: usize, window: usize, mode: bool, workspace: &AdmittedWorkspace, live: u128,
+    ) -> Result<Self> {
+        let (coordinates, nodes) = scratch_sizes(rows, window);
+        let values = workspace.alloc_vec(coordinates, live)?;
+        let live = live + bytes::<f64>(coordinates);
+        let counts = workspace.alloc_vec(nodes, live)?;
+        let modes = if mode {
+            workspace.alloc_vec(nodes, live + bytes::<usize>(nodes))?
+        } else {
+            Vec::new()
+        };
+        Ok(Self { values, counts, modes, ..Self::default() })
     }
 
     #[inline(always)]
@@ -257,22 +271,53 @@ impl Order {
     }
 }
 
+fn block_size(rows: usize, window: usize) -> usize {
+    window.saturating_mul(2).min(rows).max(256)
+}
+
+fn scratch_sizes(rows: usize, window: usize) -> (usize, usize) {
+    if rows == 0 {
+        return (0, 0);
+    }
+    let coordinates = rows.min(block_size(rows, window).saturating_add(window - 1));
+    (coordinates, coordinates.next_power_of_two() * 2)
+}
+
+fn bytes<T>(len: usize) -> u128 {
+    len as u128 * size_of::<T>() as u128
+}
+
+pub(super) fn scratch_bytes(rows: usize, window: usize, mode: bool) -> u128 {
+    let (coordinates, nodes) = scratch_sizes(rows, window);
+    bytes::<f64>(coordinates) + bytes::<usize>(nodes) * (1 + u128::from(mode))
+}
+
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
 pub(super) fn slide<const MODE: bool, const DEV: bool>(
     data: &[f64],
     window: usize,
     minimum: usize,
-    mut read: impl FnMut(&Order, usize) -> f64,
+    read: impl FnMut(&Order, usize) -> f64,
 ) -> Vec<f64> {
-    let mut out = Vec::with_capacity(data.len());
+    slide_into::<MODE, DEV>(data, window, minimum, read, Vec::with_capacity(data.len()), Order::default())
+}
+
+#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
+pub(super) fn slide_into<const MODE: bool, const DEV: bool>(
+    data: &[f64],
+    window: usize,
+    minimum: usize,
+    mut read: impl FnMut(&Order, usize) -> f64,
+    mut out: Vec<f64>,
+    mut order: Order,
+) -> Vec<f64> {
     let minimum = minimum.max(1);
-    // Compress a block and its overlap. Each rolling coordinate universe
-    // is bounded by the period, even on a series with millions of rows.
-    let block_size = window.saturating_mul(2).min(data.len()).max(256);
+    // Reuse the coordinate and tree buffers across blocks, including overlap.
+    let block_size = block_size(data.len(), window);
     for start in (0..data.len()).step_by(block_size) {
         let end = start.saturating_add(block_size).min(data.len());
         let first = win_start(start, window);
-        let mut order = Order::new::<MODE, DEV>(&data[first..end]);
+        order.load::<MODE, DEV>(&data[first..end]);
         for &x in &data[first..start] {
             if !is_missing(x) {
                 order.update::<MODE, DEV>(x, true);
@@ -307,12 +352,7 @@ pub(super) fn dev(data: &[f64], window: usize, minimum: usize) -> Vec<f64> {
         if present.len() < minimum.max(1) {
             return f64::NAN;
         }
-        let value = abs_dev(&present);
-        if (f64::MIN_POSITIVE..=f64::MAX).contains(&value) {
-            value
-        } else {
-            range::abs_dev_of(&present)
-        }
+        abs_dev(&present)
     };
     if window.min(data.len()) <= super::moments::DIRECT_ROWS {
         return (0..data.len()).map(direct_at).collect();

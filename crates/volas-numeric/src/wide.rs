@@ -186,12 +186,13 @@ impl Wide {
     }
 
     /// Encode all bits of the normalized significand and the signed exponent.
-    pub(crate) fn state_words(self) -> [f64; 3] {
+    pub fn state_words(self) -> [f64; 3] {
         let [lo, hi] = crate::state_words::encode_u64(self.power as u64);
         [self.significand, lo, hi]
     }
 
-    pub(crate) fn from_state_words([significand, lo, hi]: [f64; 3]) -> Option<Self> {
+    /// Decode a normalized significand and a signed exponent from two limbs.
+    pub fn from_state_words([significand, lo, hi]: [f64; 3]) -> Option<Self> {
         let power = crate::state_words::decode_u64([lo, hi])? as i64;
         let canonical = if significand == 0.0 || !significand.is_finite() {
             power == 0

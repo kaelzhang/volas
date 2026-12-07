@@ -152,9 +152,17 @@ impl PyDataFrame {
     /// Linear interpolation per numeric column. Leading and trailing gaps stay missing.
     pub(crate) fn interpolate(&self) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
-        apply_column_op(df, volas_core::ColumnOp::Interpolate, "interpolated frame bytes", |position, _| {
-            Ok(PySeries { inner: df.series_at(position) }.interpolate()?.inner.into_data())
-        })
+        let plan = volas_core::ColumnOpPlan::for_columns(
+            df.columns(), volas_core::ColumnOp::Interpolate, "interpolated frame bytes",
+        );
+        let mut budget = volas_core::MemoryBudget::host_default();
+        let mut admitted = plan.admit(&mut budget).map_err(pyerr)?;
+        let cols = df.columns().iter().enumerate().map(|(pos, col)| {
+            let slot = admitted.slot(pos);
+            col.interpolate_admitted(admitted.plan_mut(), slot).map_err(pyerr)
+        }).collect::<PyResult<Vec<_>>>()?;
+        admitted.finish();
+        cells(df, cols)
     }
     /// A fixed-window rolling aggregator over every numeric column (pandas
     /// `df.rolling(window, min_periods, center)`). Compatibility surface —
@@ -282,53 +290,20 @@ impl PyDataFrame {
         if limit == Some(0) {
             return cells(&view, view.columns().to_vec());
         }
+        let keep = volas_core::column::selection::Keep::ValidOrBeyondLimit { limit };
         let total_bytes = sum_column_bytes_checked(view.columns(), |c| {
             if !c.has_missing() {
                 return Ok(0);
             }
-            let mut budget = limit.unwrap_or(usize::MAX);
-            crate::series_support::select_output_bytes(c, fill.as_ref(), |i| {
-                if c.is_valid(i) {
-                    true
-                } else if budget > 0 {
-                    budget -= 1;
-                    false
-                } else {
-                    true
-                }
-            })
+            crate::series_support::select_output_bytes(c, fill.as_ref(), keep.predicate(c))
         })?;
         volas_core::admit_bytes(view.height(), total_bytes, "filled frame bytes").map_err(pyerr)?;
-        let cols = view
-            .columns()
-            .iter()
-            .map(|c| -> PyResult<Column> {
-                if !c.has_missing() {
-                    return Ok(c.clone());
-                }
-                let n = c.len();
-                let kd = c.dtype();
-                // `limit` caps how many leading holes are filled, PER COLUMN
-                // (pandas semantics); a hole beyond the budget stays missing.
-                let mut budget = limit.unwrap_or(usize::MAX);
-                let keep: Vec<bool> = (0..n)
-                    .map(|i| {
-                        if c.is_valid(i) {
-                            true
-                        } else if budget > 0 {
-                            budget -= 1;
-                            false
-                        } else {
-                            true
-                        }
-                    })
-                    .collect();
-                match &fill {
-                    Some(fill) => fill.apply(c, &keep),
-                    None => c.select(&keep, &Column::na_of(kd, n).map_err(pyerr)?, kd).map_err(pyerr),
-                }
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        let cols = view.columns().iter().map(|c| {
+            match &fill {
+                Some(fill) if c.has_missing() => fill.apply_keep(c, keep),
+                _ => Ok(c.clone()),
+            }
+        }).collect::<PyResult<Vec<_>>>()?;
         cells(&view, cols)
     }
 

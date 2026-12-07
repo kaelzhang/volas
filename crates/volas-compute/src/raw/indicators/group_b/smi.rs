@@ -1,13 +1,70 @@
 //! Stochastic momentum's two double-EMA cascades and optional signal EMA.
 use volas_numeric::scale::{ScalePower, Magnitude};
 use crate::raw::indicators::{MaStage, SmoothingCodec};
+use crate::pass::{KernelCaptureLayout, KernelCursor, KernelPoints, capture_arena_bytes};
 
 use volas_numeric::ieee::near_decay;
 fn initial(d: usize, signal: Option<usize>, rows: usize) -> Option<Vec<f64>> {
     let mut state = Vec::new();
-    for p in std::iter::repeat_n(d, 4).chain(signal) { state.extend(MaStage::ema(p).initial(rows, 0)?); }
+    for p in std::iter::repeat_n(d, PRICE_STAGES).chain(signal) { state.extend(MaStage::ema(p).initial(rows, 0)?); }
     state.extend_from_slice(&ScalePower::PLAIN.encode()); // the signal is unitless
     Some(state)
+}
+
+const PRICE_STAGES: usize = 4;
+
+/// Complete-input stochastic momentum capture, including the wide recovery path.
+pub fn stoch_momentum_capture_layout(rows: usize, k: usize, d: usize, marks: usize) -> KernelCaptureLayout {
+    let output = (rows as u128).saturating_mul(size_of::<f64>() as u128);
+    let Some(kernel_words) = stoch_momentum_state_len(d, None).filter(|_| k > 0) else {
+        return KernelCaptureLayout { kernel_words: 0, retained_bytes: output, peak_bytes: output };
+    };
+    let mark_copy = (marks as u128).saturating_mul(size_of::<usize>() as u128);
+    let word = size_of::<f64>() as u128;
+    let stage_words = MaStage::ema(d).state_len();
+    let stage_terminals = (stage_words as u128).saturating_mul(word).saturating_mul(2);
+    let kernel_bytes = (kernel_words as u128).saturating_mul(word);
+    let (arena, compose_growth) = KernelPoints::reserved_capture_bytes(marks, kernel_words);
+    let initial_width = kernel_words.min(KernelPoints::INITIAL_WORDS_PER_MARK);
+    let initial_sink = mark_copy.saturating_add(capture_arena_bytes(marks, initial_width).0);
+    let (child_arena, child_growth) = KernelPoints::reserved_capture_bytes(marks, stage_words);
+    let child_final = child_arena.saturating_add(mark_copy).saturating_add(stage_terminals);
+
+    let extrema = output.saturating_mul(2);
+    // Each of the four EMA calls has an input and the other price lane live
+    // alongside both extrema. The compact EMA owns its short output and scatter.
+    let live_inputs = extrema.saturating_add(output.saturating_mul(2));
+    let first = k.saturating_sub(1);
+    let second = first.saturating_add(d.saturating_sub(1));
+    let mut peak = live_inputs;
+    let mut children = initial_sink.saturating_mul(PRICE_STAGES as u128);
+    let leading_rows: [usize; PRICE_STAGES] = [first, second, first, second];
+    for leading in leading_rows {
+        children = children.saturating_sub(initial_sink);
+        let stage = mark_copy.saturating_add(child_growth).max(
+            child_final.saturating_add(MaStage::ema_snapshot_peak(rows, leading, marks)),
+        );
+        peak = peak.max(live_inputs.saturating_add(initial_sink).saturating_add(children).saturating_add(stage));
+        children = children.saturating_add(child_final);
+    }
+
+    let endpoints = kernel_bytes.saturating_mul(2);
+    let retained_bytes = output.saturating_add(arena).saturating_add(endpoints);
+    let cursors = size_of::<[KernelCursor<'_>; PRICE_STAGES]>() as u128;
+    let compose = children.saturating_add(cursors)
+        .saturating_add(mark_copy).saturating_add(output)
+        .saturating_add(compose_growth.max(arena.saturating_add(endpoints)));
+
+    // A decay detected at any child can restart the line with its snapshots
+    // still live. Only the borrowed prices and the extrema feed the wide loop.
+    // The initial carry can have spare capacity, and a step can rebase and lower a copy.
+    let (_, wide_growth) = capture_arena_bytes(marks, kernel_words);
+    let carry = kernel_bytes.saturating_mul(3);
+    let step_scratch = kernel_bytes.saturating_mul(2);
+    let wide_states = wide_growth.max(arena.saturating_add(endpoints).saturating_add(step_scratch));
+    let wide = extrema.saturating_add(children).saturating_add(mark_copy).saturating_add(output)
+        .saturating_add(carry).saturating_add(wide_states);
+    KernelCaptureLayout { kernel_words, retained_bytes, peak_bytes: peak.max(compose).max(wide) }
 }
 
 /// Capture by feeding the identical HH/LL-derived inputs from row `k-1`. Each EMA
@@ -59,7 +116,7 @@ fn midpoint_deltas<const BOUNDED: bool>(close: &[f64], high: &[f64], low: &[f64]
 }
 
 fn price_and_signal_words(price_stage: usize, signal: Option<usize>) -> usize {
-    price_stage.saturating_mul(4).saturating_add(signal.map_or(0, |p| MaStage::ema(p).state_len()))
+    price_stage.saturating_mul(PRICE_STAGES).saturating_add(signal.map_or(0, |p| MaStage::ema(p).state_len()))
 }
 
 fn step_prices(prices: [f64; 3], d: usize, signal: Option<usize>, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
@@ -240,6 +297,7 @@ pub fn stoch_momentum_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[
     if (!bounded && (rdiff.iter().any(|x| x.is_infinite()) || diff.iter().any(|x| x.is_infinite())))
         || diff.iter().chain(&rdiff).copied().any(near_decay)
     {
+        drop((rdiff, diff));
         if d > n || signal.is_some_and(|p| p > n) {
             return vec![f64::NAN; n];
         }
@@ -253,21 +311,25 @@ pub fn stoch_momentum_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[
         let a_values = ema.pass(&rdiff, 0, &mut a)?;
         drop(rdiff);
         if needs_wide(&a_values) {
+            drop((a_values, diff));
             return Some(wide_series(&hh, &ll, close, d, signal, states));
         }
         let mut values = ema.pass(&a_values, 0, &mut b)?;
         drop(a_values);
         if needs_wide(&values) {
+            drop((values, diff));
             return Some(wide_series(&hh, &ll, close, d, signal, states));
         }
         let c_values = ema.pass(&diff, 0, &mut c)?;
         drop(diff);
         if needs_wide(&c_values) {
+            drop((values, c_values));
             return Some(wide_series(&hh, &ll, close, d, signal, states));
         }
         let denominator = ema.pass(&c_values, 0, &mut e)?;
         drop(c_values);
         if needs_wide(&denominator) {
+            drop((values, denominator));
             return Some(wide_series(&hh, &ll, close, d, signal, states));
         }
         drop((hh, ll));

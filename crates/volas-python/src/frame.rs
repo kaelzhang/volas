@@ -440,104 +440,45 @@ impl PyDataFrame {
                 "where/mask: `cond` must have the same shape as the frame",
             ));
         }
-        // a DataFrame condition pairs with columns by NAME, never by
-        // position — a same-set/different-order cond is reordered to match, and
-        // a different name set is an error (silently mis-applying a mask to the
-        // wrong column is the worst failure mode for signal filtering).
-        let cond_inner = if cond_df.names() == base.names() {
-            cond_df.clone()
-        } else {
-            let mut sorted_a: Vec<&String> = base.names().iter().collect();
-            let mut sorted_b: Vec<&String> = cond_df.names().iter().collect();
-            sorted_a.sort();
-            sorted_b.sort();
-            if sorted_a != sorted_b {
-                return Err(PyValueError::new_err(
-                    "where/mask: `cond` columns must match the frame's columns by name",
-                ));
-            }
-            cond_df.project(base.names(), 0, cond_df.height()).map_err(pyerr)?
-        };
-        // and the row labels must agree (the one alignment rule) — a cond built on a
-        // different index would silently filter the wrong rows.
-        require_aligned(base.index(), cond_inner.index())?;
-        let cond = &PyDataFrame::plain(cond_inner)?;
-        // the condition must be boolean — a numeric mask is rejected (pandas-shaped)
-        if let Some(cc) = cond
-            .inner
-            .columns()
-            .iter()
-            .find(|c| !matches!(c.view(), ColumnView::Bool(..)))
-        {
+        // Match conditions by name while borrowing the original boolean buffers.
+        if base.names().iter().any(|name| !cond_df.has_column(name)) {
+            return Err(PyValueError::new_err(
+                "where/mask: `cond` columns must match the frame's columns by name",
+            ));
+        }
+        require_aligned(base.index(), cond_df.index())?;
+        let conditions = || base.names().iter().map(move |name| {
+            cond_df.column(name).expect("condition names were validated")
+        });
+        if let Some(cc) = conditions().find(|c| !matches!(c.view(), ColumnView::Bool(..))) {
             return Err(PyTypeError::new_err(format!(
                 "where/mask: `cond` must be a boolean frame, got a {} column",
                 cc.dtype()
             )));
         }
-        // a missing `other` (default) or an explicit NA / NaN fill is a dtype-
-        // preserving all-NA fill — the typed scalar (str / Timestamp / number /
-        // bool) path runs per column otherwise, mirroring the Series surface.
-        // The fill is read once, whatever the data: a value that is no fill raises even
-        // where every cell is kept.
         let fill = other.map(FillScalar::of_frame).transpose()?.flatten();
-        // Admit cumulative output bytes across all modified columns before any
-        // column allocates, deduplicating Arc-shared (data, cond) pairs.
-        let mut cache: [Option<((volas_core::ColumnIdentity, volas_core::ColumnIdentity), u128)>; 4] =
-            [None; 4];
-        let mut next_slot = 0usize;
-        let mut total_bytes = 0u128;
-        for (keep_col, cond_col) in base.columns().iter().zip(cond.inner.columns()) {
-            let key = (keep_col.storage_identity(), cond_col.storage_identity());
-            let bytes = if let Some((_, cached)) = cache.iter().flatten().find(|&&(k, _)| k == key) {
-                *cached
-            } else {
-                let ColumnView::Bool(vals, validity) = cond_col.view() else {
-                    unreachable!("validated boolean frame above"); // LCOV_EXCL_LINE
-                };
-                if validity.has_nulls() {
-                    return Err(PyValueError::new_err(
-                        "boolean mask/condition contains volas.NA; an unknown signal is not \
-                         treated as False — fill or drop the NA before masking",
-                    ));
-                }
-                let computed = if vals.iter().all(|&b| b == is_where) {
-                    0
-                } else {
-                    crate::series_support::select_output_bytes(
-                        keep_col,
-                        fill.as_ref(),
-                        |i| vals[i] == is_where,
-                    )?
-                };
-                cache[next_slot] = Some((key, computed));
-                next_slot = (next_slot + 1) & 3;
-                computed
-            };
-            total_bytes = total_bytes.saturating_add(bytes);
-        }
-        volas_core::admit_bytes(base.height(), total_bytes, "masked frame bytes").map_err(pyerr)?;
-        let cols = base
-            .columns()
-            .iter()
-            .zip(cond.inner.columns())
-            .map(|(keep_col, cond_col)| -> PyResult<Column> {
-                let mut c = bool_mask_vec(cond_col)?;
-                if !is_where {
-                    c.iter_mut().for_each(|b| *b = !*b);
-                }
-                // Lazy: a column whose cells are all kept is returned unchanged, so an
-                // all-keep column never type-checks a fill it does not use (parity with
-                // Series.select_with).
-                if c.iter().all(|&b| b) {
-                    return Ok(keep_col.clone());
-                }
-                let kd = keep_col.dtype();
-                match &fill {
-                    Some(fill) => fill.apply(keep_col, &c),
-                    None => keep_col.select(&c, &Column::na_of(kd, keep_col.len()).map_err(pyerr)?, kd).map_err(pyerr),
-                }
+        let keeps = || conditions().map(move |condition| {
+            bool_mask_slice(condition).map(|values| volas_core::column::selection::Keep::Condition {
+                values,
+                keep_on_true: is_where,
             })
-            .collect::<PyResult<Vec<_>>>()?;
+        });
+        let mut total_bytes = 0u128;
+        for (col, keep) in base.columns().iter().zip(keeps()) {
+            let keep = keep?;
+            if !(0..col.len()).all(keep.predicate(col)) {
+                total_bytes = total_bytes.saturating_add(crate::series_support::select_output_bytes(
+                    col,
+                    fill.as_ref(),
+                    keep.predicate(col),
+                )?);
+            }
+        }
+        let mut budget = volas_core::MemoryBudget::host_default();
+        budget.check_transient(base.height(), total_bytes, "masked frame bytes").map_err(pyerr)?;
+        let cols = base.columns().iter().zip(keeps()).map(|(col, keep)| {
+            crate::series_support::select_with_budget(col, keep?, fill.as_ref(), &mut budget)
+        }).collect::<PyResult<Vec<_>>>()?;
         cells(base, cols)
     }
 

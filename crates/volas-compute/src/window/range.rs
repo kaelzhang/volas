@@ -6,7 +6,7 @@
 
 use super::win_start;
 use volas_numeric::window::{SlidingSum, SlidingVariance, variance_from_moment};
-use volas_numeric::moments::scaled;
+use volas_numeric::wide::{Wide, WideSum};
 
 /// The present rows of the window ending at `i`.
 fn present(data: &[f64], window: usize, i: usize) -> impl DoubleEndedIterator<Item = f64> + Clone + '_ {
@@ -117,13 +117,25 @@ pub(super) fn finish_var(
     }
 }
 
-/// An absolute deviation can overflow before the mean of the deviations is read.
+/// Recover the exact center and its deviations from the original values.
 #[cold]
 #[inline(never)]
 pub(super) fn abs_dev_of(rows: &[f64]) -> f64 {
     if super::is_constant(rows) {
         return 0.0;
     }
-    let (rows, scale) = scaled(rows.iter().copied());
-    super::abs_dev(&rows) * scale
+    let mut total = WideSum::default();
+    for &value in rows {
+        total.add(Wide::of(value));
+    }
+    let floor = total.mean_floor(rows.len());
+    let mut prefix = WideSum::default();
+    let mut below = 0;
+    for &value in rows {
+        if value <= floor {
+            prefix.add(Wide::of(value));
+            below += 1;
+        }
+    }
+    total.mean_abs_deviation(rows.len(), &prefix, below)
 }

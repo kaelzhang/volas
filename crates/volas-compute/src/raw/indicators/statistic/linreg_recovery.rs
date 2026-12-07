@@ -37,7 +37,7 @@ pub(super) fn read_sliding(
     )
 }
 
-fn exact_projection(rows: &[f64], line: LinregLine) -> f64 {
+pub(super) fn exact_projection(rows: &[f64], line: LinregLine) -> f64 {
     let period = rows.len();
     let (mut sum_y, mut sum_xy) = (WideSum::default(), WideSum::default());
     for (j, &value) in rows.iter().enumerate() {
@@ -67,7 +67,7 @@ pub(super) fn linreg_recover_read(
         let (sy, sxy) = scaled_sums(s);
         let (m, b) = fit(shift(k, -s), &sy, &sxy);
         if is_angle {
-            if m.abs() > f64::EPSILON {
+            if m.abs() > f64::EPSILON && shift(m, s).abs() > f64::MIN_POSITIVE {
                 return project(shift(m, s), shift(b, s));
             }
         } else {
@@ -88,10 +88,20 @@ pub(crate) fn linreg_exact_from_wide(
     period: usize,
     line: LinregLine,
 ) -> f64 {
+    linreg_exact_with_unit(sum_y, sum_xy, period, line, 1.0)
+}
+
+pub(crate) fn linreg_exact_with_unit(
+    sum_y: &WideSum,
+    sum_xy: &WideSum,
+    period: usize,
+    line: LinregLine,
+    unit_divisor: f64,
+) -> f64 {
     let n = period as f64;
     let span = n - 1.0;
     let square = span * (n + 1.0);
-    let denom = n * square;
+    let denom = n * square * unit_divisor;
     let add_i128_scaled = |acc: &mut WideSum, src: &WideSum, coeff: i128| {
         let hi = coeff as f64;
         let lo = (coeff - hi as i128) as f64;
@@ -116,8 +126,8 @@ pub(crate) fn linreg_exact_from_wide(
                 return slope;
             }
             let degrees = 180.0 / std::f64::consts::PI;
-            if slope.abs() < f64::MIN_POSITIVE {
-                num.divided_by_wide(Wide::of(denom / degrees))
+            if slope.abs() <= f64::MIN_POSITIVE {
+                num.scaled(degrees).divided_by_wide(Wide::of(denom))
             } else {
                 slope.atan() * degrees
             }

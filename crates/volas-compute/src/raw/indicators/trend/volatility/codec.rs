@@ -4,7 +4,9 @@ use super::{ATR_WORDS, Atr, atr_fold_with, atr_walk, band_value};
 use crate::pass::StateSink;
 use crate::raw::smoothing::{SmoothingCodec, Smoothed, Wilder};
 use volas_core::{Result, VolasError};
+use std::cmp::Ordering;
 use volas_numeric::algebra::midpoint;
+use volas_numeric::wide::{Wide, WideSum};
 
 #[derive(Clone, Copy)]
 enum Projection {
@@ -58,29 +60,69 @@ pub struct VolatilityState {
 }
 
 #[derive(Clone, Copy)]
+struct Threshold {
+    rounded: f64,
+    side: Ordering,
+}
+
+impl Threshold {
+    fn new(atr: Atr, [high, low]: [f64; 2], mult: f64) -> Self {
+        let width = atr.wide();
+        if !high.is_finite() || !low.is_finite() || !width.is_finite() || !mult.is_finite() {
+            return Self { rounded: band_value(atr, midpoint(high, low), mult), side: Ordering::Equal };
+        }
+        let mut exact = WideSum::default();
+        exact.add(Wide::new(high, -1));
+        exact.add(Wide::new(low, -1));
+        exact.add_float_product(width, Wide::of(mult));
+        let estimate = exact.rounded_value();
+        let rounded = if estimate.abs() <= f64::MIN_POSITIVE {
+            exact.divided_by_wide(Wide::of(1.0))
+        } else {
+            estimate
+        };
+        let side = if rounded.is_finite() {
+            exact.add_f64(-rounded);
+            exact.cmp_zero()
+        } else {
+            Ordering::Equal
+        };
+        Self { rounded, side }
+    }
+
+    fn compare(self, other: Self) -> Option<Ordering> {
+        Some(self.rounded.partial_cmp(&other.rounded)?.then(self.side.cmp(&other.side)))
+    }
+
+    fn price(self, price: f64) -> Option<Ordering> {
+        self.compare(Self { rounded: price, side: Ordering::Equal })
+    }
+}
+
+#[derive(Clone, Copy)]
 struct TrailingBands {
     direction: f64,
-    upper: f64,
-    lower: f64,
+    upper: Threshold,
+    lower: Threshold,
 }
 
 impl TrailingBands {
-    fn new(atr: Atr, mid: f64, mult: f64) -> Self {
+    fn new(atr: Atr, extremes: [f64; 2], mult: f64) -> Self {
         Self {
             direction: -1.0,
-            upper: band_value(atr, mid, mult),
-            lower: band_value(atr, mid, -mult),
+            upper: Threshold::new(atr, extremes, mult),
+            lower: Threshold::new(atr, extremes, -mult),
         }
     }
 
-    fn advance(self, atr: Atr, mid: f64, mult: f64, prior: f64, close: f64) -> Self {
-        let upper = band_value(atr, mid, mult);
-        let lower = band_value(atr, mid, -mult);
-        let upper = if upper < self.upper || prior > self.upper { upper } else { self.upper };
-        let lower = if lower > self.lower || prior < self.lower { lower } else { self.lower };
+    fn advance(self, atr: Atr, extremes: [f64; 2], mult: f64, prior: f64, close: f64) -> Self {
+        let upper = Threshold::new(atr, extremes, mult);
+        let lower = Threshold::new(atr, extremes, -mult);
+        let upper = if upper.compare(self.upper) == Some(Ordering::Less) || self.upper.price(prior) == Some(Ordering::Less) { upper } else { self.upper };
+        let lower = if lower.compare(self.lower) == Some(Ordering::Greater) || self.lower.price(prior) == Some(Ordering::Greater) { lower } else { self.lower };
         let direction = if self.direction < 0.0 {
-            if close > upper { 1.0 } else { -1.0 }
-        } else if close < lower {
+            if upper.price(close) == Some(Ordering::Less) { 1.0 } else { -1.0 }
+        } else if lower.price(close) == Some(Ordering::Greater) {
             -1.0
         } else {
             1.0
@@ -88,9 +130,31 @@ impl TrailingBands {
         Self { direction, upper, lower }
     }
 
+    /// Encode the two relations in the low bits of the direction magnitude.
+    fn direction_word(self) -> f64 {
+        let code = |side| match side {
+            Ordering::Equal => 0,
+            Ordering::Less => 1,
+            Ordering::Greater => 2,
+        };
+        f64::from_bits(1.0_f64.to_bits() + code(self.upper.side) * 3 + code(self.lower.side))
+            .copysign(self.direction)
+    }
+
+    fn from_words(direction: f64, upper: f64, lower: f64) -> Option<Self> {
+        let sides = [Ordering::Equal, Ordering::Less, Ordering::Greater];
+        let code = direction.abs().to_bits().wrapping_sub(1.0_f64.to_bits());
+        if code >= 9 { return None; }
+        Some(Self {
+            direction: 1.0_f64.copysign(direction),
+            upper: Threshold { rounded: upper, side: sides[(code / 3) as usize] },
+            lower: Threshold { rounded: lower, side: sides[(code % 3) as usize] },
+        })
+    }
+
     #[inline]
     fn value(self, direction: bool) -> f64 {
-        if direction { self.direction } else if self.direction > 0.0 { self.lower } else { self.upper }
+        if direction { self.direction } else if self.direction > 0.0 { self.lower.rounded } else { self.upper.rounded }
     }
 }
 
@@ -229,10 +293,10 @@ impl VolatilityCodec {
             Projection::Trend(mult, direction) => {
                 let mut trailing: Option<(TrailingBands, f64)> = None;
                 self.fold_atr(bars, bounded, |i, atr| {
-                    let mid = midpoint(high[i], low[i]);
+                    let extremes = [high[i], low[i]];
                     let bands = match trailing {
-                        Some((previous, prior)) => previous.advance(atr, mid, mult, prior, close[i]),
-                        None => TrailingBands::new(atr, mid, mult),
+                        Some((previous, prior)) => previous.advance(atr, extremes, mult, prior, close[i]),
+                        None => TrailingBands::new(atr, extremes, mult),
                     };
                     trailing = Some((bands, close[i]));
                     emit(i, atr, Live::Trend(mult, direction, bands), if PROJECT { bands.value(direction) } else { 0.0 });
@@ -347,12 +411,10 @@ impl VolatilityCodec {
             }
             Projection::Trend(mult, direction) => {
                 let [direction_word, upper, lower, close, ..] = *words else { return None; };
-                if !matches!(direction_word, -1.0 | 1.0)
-                    || (COMPLETE && (upper.is_nan() || lower.is_nan() || !close.is_finite()))
-                {
+                if COMPLETE && (upper.is_nan() || lower.is_nan() || !close.is_finite()) {
                     return None;
                 }
-                let bands = TrailingBands { direction: direction_word, upper, lower };
+                let bands = TrailingBands::from_words(direction_word, upper, lower)?;
                 (&words[4..], Live::Trend(mult, direction, bands), close)
             }
         };
@@ -412,7 +474,7 @@ impl VolatilityState {
                 atr.kcw(average.scaled(), *mult)
             }
             Live::Trend(mult, direction, bands) => {
-                *bands = bands.advance(atr, midpoint(high, low), *mult, self.prior, close);
+                *bands = bands.advance(atr, [high, low], *mult, self.prior, close);
                 bands.value(*direction)
             }
         };
@@ -449,7 +511,7 @@ impl VolatilityState {
                 let (mult, direction) = (*mult, *direction);
                 let mut before = self.prior;
                 walk_atr(average, bars, prior, initial, |i, atr| {
-                    *bands = bands.advance(atr, midpoint(high[i], low[i]), mult, before, close[i]);
+                    *bands = bands.advance(atr, [high[i], low[i]], mult, before, close[i]);
                     before = close[i];
                     emit(i, bands.value(direction));
                 })
@@ -475,7 +537,7 @@ impl VolatilityState {
                 atr
             }
             Live::Trend(_, _, bands) => {
-                words[..4].copy_from_slice(&[bands.direction, bands.upper, bands.lower, self.prior]);
+                words[..4].copy_from_slice(&[bands.direction_word(), bands.upper.rounded, bands.lower.rounded, self.prior]);
                 &mut words[4..]
             }
         };

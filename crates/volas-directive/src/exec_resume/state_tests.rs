@@ -54,7 +54,8 @@ fn adx_checkpoint_without_a_tail_declines_a_missing_predecessor() {
     let mut words = vec![kernel.len() as f64, 0.0, 7.0, 0.0, 1.0, 0.0];
     words.extend_from_slice(kernel);
     words.extend_from_slice(&[0.0; 3]);
-    assert!(admits(&ast, &words));
+    // A tail-less ADX node is the previous seeded reach: it is refused.
+    assert!(!admits(&ast, &words));
     let incomplete = frame(vec![3.0, 4.0, 5.0, f64::NAN, 7.0]);
     let mut out = vec![-0.0];
     let crate::types::Continuation::Own(command) = ast.continuation() else { panic!("ADX owns its state") };
@@ -253,7 +254,7 @@ fn framed_points_and_resize_refuse_over_host_reservations() {
 }
 
 #[test]
-fn checkpoints_with_previous_seeded_input_reaches_still_resume() {
+fn checkpoints_refuse_previous_seeded_input_reaches() {
     let n = 64;
     let close: Vec<_> = (0..n).map(|row| 42.0 + (row as f64 * 0.2).sin()).collect();
     let df = DataFrame::new(
@@ -277,8 +278,10 @@ fn checkpoints_with_previous_seeded_input_reaches_still_resume() {
             legacy.extend_from_slice(&close[end - reach..end]);
             legacy.extend(std::iter::repeat_n(0.0, reach + 1));
         }
-        assert!(crate::exec::admits_state(&ast, &legacy), "{expr}");
-        let (got, _) = crate::exec::execute_resume(&df, &ast, &legacy, end, n, 0).unwrap().unwrap();
+        assert!(!crate::exec::admits_state(&ast, &legacy), "{expr}");
+        assert!(crate::exec::execute_resume(&df, &ast, &legacy, end, n, 0).unwrap().is_none(), "{expr}");
+        assert!(crate::exec::admits_state(&ast, &state), "{expr}");
+        let (got, _) = crate::exec::execute_resume(&df, &ast, &state, end, n, 0).unwrap().unwrap();
         let want = crate::exec::execute(&df, &ast).unwrap();
         for (actual, expected) in got.as_f64().unwrap().iter().zip(&want.as_f64().unwrap()[end..]) {
             assert_eq!(actual.to_bits(), expected.to_bits(), "{expr}");

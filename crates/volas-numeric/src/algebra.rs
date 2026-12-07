@@ -288,23 +288,24 @@ pub fn compare_sum3(cur: [f64; 3], prev: [f64; 3]) -> Option<Ordering> {
 #[inline(always)]
 pub fn product_ratio(value: f64, factor: f64, divisor: f64) -> f64 {
     let product = factor * value;
-    if product.is_infinite() && value.is_finite() && factor.is_finite() {
-        ratio_product(value, divisor, factor)
+    if product_needs_recovery(product, value, factor) {
+        ratio_product_wide(value, divisor, factor, product / divisor)
     } else {
         product / divisor
     }
 }
 
-/// The product `(a / b) * c`, retaining the ordinary rounding unless the
-/// quotient is outside the normal range. A zero divisor or a non-finite input
-/// keeps its IEEE value.
+/// The product `(a / b) * c`, retaining the ordinary order while the
+/// quotient and product stay in range. A genuine zero divisor or a non-finite
+/// input keeps its IEEE value.
 #[inline(always)]
 pub fn ratio_product(a: f64, b: f64, c: f64) -> f64 {
     let ratio = a / b;
-    if ratio.abs() < f64::MIN_POSITIVE || (ratio.is_infinite() && c.abs() < 1.0) {
-        ratio_product_wide(a, b, c, ratio)
+    let product = ratio * c;
+    if ratio_needs_recovery(ratio, a, b) || product_needs_recovery(product, ratio, c) {
+        ratio_product_wide(a, b, c, product)
     } else {
-        ratio * c
+        product
     }
 }
 
@@ -315,7 +316,7 @@ pub fn ratio_product(a: f64, b: f64, c: f64) -> f64 {
 pub fn weighted_ratio_product(num: f64, den: f64, weight: f64, factor: f64) -> f64 {
     let ratio = num / den;
     let term = ratio * weight;
-    if ratio.is_normal() && term.is_normal() {
+    if !ratio_needs_recovery(ratio, num, den) && !product_needs_recovery(term, ratio, weight) {
         term * factor
     } else {
         (wide_weighted_ratio(num, den, weight) * Wide::of(factor)).value()
@@ -340,8 +341,9 @@ pub fn weighted_average_ratio_product(
     for (a, b, weight) in terms {
         if b != 0.0 {
             let ratio = a / b;
-            tiny |= (ratio.abs() < f64::MIN_POSITIVE) & (a != 0.0);
-            sum += weight * ratio;
+            let term = weight * ratio;
+            tiny |= ratio_needs_recovery(ratio, a, b) || product_needs_recovery(term, weight, ratio);
+            sum += term;
         }
     }
     if tiny {
@@ -370,8 +372,9 @@ fn wide_weighted_average_ratio_product(
 #[inline(always)]
 pub fn checked_ratio_product(a: f64, b: f64, c: f64) -> f64 {
     let ratio = a / b;
-    let lost_precision = (ratio.abs() < f64::MIN_POSITIVE) & (a != 0.0);
-    std::hint::select_unpredictable(lost_precision, f64::NAN, ratio * c)
+    let product = ratio * c;
+    let lost_precision = ratio_needs_recovery(ratio, a, b) || product_needs_recovery(product, ratio, c);
+    std::hint::select_unpredictable(lost_precision, f64::NAN, product)
 }
 
 /// A percentage with the zero-denominator convention used by RSV and ROCR100.
@@ -482,24 +485,31 @@ fn repair_ratio_product_block<const TRACK_BOUND: bool>(
     bounded
 }
 
-/// Carry a tiny quotient's exponent until after multiplication. For an
-/// overflowing quotient |b| < 1, so dividing c first cannot underflow. If
-/// both quotients overflow, multiplying first cannot underflow either.
+/// Divide the exact numerator in extended units and round only the final result.
 #[cold]
 #[inline(never)]
-fn ratio_product_wide(a: f64, b: f64, c: f64, ratio: f64) -> f64 {
+fn ratio_product_wide(a: f64, b: f64, c: f64, ieee: f64) -> f64 {
     if a == 0.0 || b == 0.0 || !a.is_finite() || !b.is_finite() || !c.is_finite() {
-        return ratio * c;
+        return ieee;
     }
-    if !ratio.is_infinite() {
-        return ((Wide::of(a) / Wide::of(b)) * Wide::of(c)).value();
+    if c == 0.0 {
+        return if a.is_sign_negative() ^ b.is_sign_negative() { -c } else { c };
     }
-    let scaled = c / b;
-    if scaled.is_finite() {
-        a * scaled
-    } else {
-        (a * c) / b
-    }
+    let mut numerator = crate::exact::Exact::default();
+    numerator.add_product(a, if b.is_sign_negative() { -c } else { c });
+    numerator.divided_by(Wide::of(b.abs()))
+}
+
+/// A finite nonzero quotient can lose bits even when it rounds up to MIN_POSITIVE.
+#[inline(always)]
+pub fn ratio_needs_recovery(ratio: f64, num: f64, den: f64) -> bool {
+    loses_normal_range(ratio, num, den)
+}
+
+#[inline(always)]
+fn loses_normal_range(result: f64, a: f64, b: f64) -> bool {
+    (result.abs() <= f64::MIN_POSITIVE || result.is_infinite())
+        && a != 0.0 && b != 0.0 && a.is_finite() && b.is_finite()
 }
 
 /// Recover `factor · (a / b) · (c / d)` when quotient arithmetic left the
@@ -625,6 +635,31 @@ fn midpoint_halves(a: f64, b: f64) -> f64 {
     a * 0.5 + b * 0.5
 }
 
+/// The center of two ranges, with the four extrema in the same units.
+#[inline]
+pub fn mean_of_four_extrema([a, b, c, d]: [f64; 4]) -> f64 {
+    let (a_hi, a_lo) = two_sum(a, b);
+    let (b_hi, b_lo) = two_sum(c, d);
+    let (hi, lo) = two_sum(a_hi, b_hi);
+    if a_lo == 0.0 && b_lo == 0.0 && lo == 0.0 && hi.is_finite() {
+        return hi * 0.25;
+    }
+    if ![a, b, c, d].iter().all(|x| x.is_finite()) {
+        return midpoint(midpoint(a, b), midpoint(c, d));
+    }
+    exact_mean_of_four(a, b, c, d)
+}
+
+#[cold]
+#[inline(never)]
+fn exact_mean_of_four(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    let mut sum = WideSum::default();
+    for value in [a, b, c, d] {
+        sum.add(Wide::of(value));
+    }
+    sum.divided_by_wide(Wide::of(4.0))
+}
+
 /// Mean of an ordered sum that exceeded float64. Carry the exponent of
 /// each subtotal so a cancellation can expose a small subsequent input.
 #[cold]
@@ -665,10 +700,10 @@ pub fn checked_product(a: f64, b: f64) -> f64 {
     }
 }
 
-/// Whether a subnormal or rounded-to-zero product needs its original factors.
+/// Whether finite nonzero factors need recovery at either exponent boundary.
 #[inline(always)]
 pub fn product_needs_recovery(product: f64, a: f64, b: f64) -> bool {
-    product.abs() < f64::MIN_POSITIVE && a != 0.0 && b != 0.0
+    loses_normal_range(product, a, b)
 }
 
 /// Above this binade, even the largest subnormal term is less than half an ulp.

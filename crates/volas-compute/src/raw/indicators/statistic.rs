@@ -1,8 +1,8 @@
-use volas_numeric::exact::{centred, deviation, shift_row, spread, Accumulator, Anchors, Csum};
+use volas_numeric::exact::{deviation, shift_row, spread, Accumulator, Anchors, Csum};
 use volas_numeric::exact::shifted_terms;
 use crate::guard::{state_after, Order, Slide, Window};
 use crate::guard::RowGuard;
-use volas_numeric::window::FlatRun;
+use volas_numeric::window::{FlatRun, SlidingCorrel, correl_read_shifted, correl_window_recover};
 
 mod admits;
 mod beta;
@@ -17,8 +17,8 @@ pub use beta::{beta, beta_pass, beta_state, beta_state_admits, beta_step};
 
 /// Compute only the requested regression line, using the shared exact sliding fit.
 fn linreg_fit_pass<const BOUNDED: bool>(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, line: LinregLine, project: impl Fn(f64, f64) -> f64) -> Vec<f64> {
-    let (out, finite) = linreg_fit_with::<BOUNDED>(data, period, origin, states, &project);
-    if BOUNDED || finite { out } else {
+    let (out, finite) = linreg_fit_with::<BOUNDED>(data, period, origin, states, line, &project);
+    if finite { out } else {
         linreg_nonfinite(data, period, origin, states, line, &project)
     }
 }
@@ -80,15 +80,20 @@ fn linreg_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut imp
         } else {
             let (sd, sad) = amort.as_ref().map_or((sum_d, sum_ad), |a| a.csum_states());
             let fit = linreg_fit_of::<false>(p, sum_x, divisor, k, &sd, &sad);
-            if fit_is_finite(fit) {
-                project(fit.0, fit.1)
+            let projected = project(fit.0, fit.1);
+            if linreg_projection_fits(fit, projected, line, period, k, &sd, &sad) {
+                projected
             } else {
                 let a = amort.get_or_insert_with(|| {
                     let mut a = volas_numeric::window::SlidingLinear::default();
                     a.step(i, period, data);
                     a
                 });
-                linreg_recovery::read_sliding(a, period, line, k, sum_x, divisor, project)
+                if fit_is_finite(fit) {
+                    a.with_sums(|sy, sxy| linreg_recovery::linreg_exact_from_wide(sy, sxy, period, line))
+                } else {
+                    linreg_recovery::read_sliding(a, period, line, k, sum_x, divisor, project)
+                }
             }
         };
         // SAFETY: `i < n`, the buffer's length.
@@ -104,7 +109,7 @@ volas_numeric::fma_dispatch! {
 /// removes `period·leaving` before updating `Σy`. The fit shifts both at the
 /// window anchor ([`linreg_fit_of`]) to preserve the trend through cancellation.
 /// The pass also reports whether its running sums and fits stayed finite.
-fn linreg_fit_with[const BOUNDED: bool]::[BOUNDED](data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, project: &impl Fn(f64, f64) -> f64) -> (Vec<f64>, bool) {
+fn linreg_fit_with[const BOUNDED: bool]::[BOUNDED](data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, line: LinregLine, project: &impl Fn(f64, f64) -> f64) -> (Vec<f64>, bool) {
     let n = data.len();
     if period == 0 || period > n || origin.checked_add(n).is_none() {
         return (vec![project(f64::NAN, f64::NAN); n], true);
@@ -142,17 +147,12 @@ fn linreg_fit_with[const BOUNDED: bool]::[BOUNDED](data: &[f64], period: usize, 
         if !full {
             continue;
         }
-        let value = if BOUNDED {
-            let (m, b) = linreg_fit_of::<true>(p, sum_x, divisor, k, &sum_d, &sum_ad);
-            project(m, b)
-        } else {
-            let fit = linreg_fit_of::<false>(p, sum_x, divisor, k, &sum_d, &sum_ad);
-            finite &= fit_is_finite(fit);
-            project(fit.0, fit.1)
-        };
+        let fit = linreg_fit_of::<BOUNDED>(p, sum_x, divisor, k, &sum_d, &sum_ad);
+        let value = project(fit.0, fit.1);
+        finite &= linreg_projection_fits(fit, value, line, period, k, &sum_d, &sum_ad);
         unsafe { out.set(i, value) }; // SAFETY: `i < n`, the buffer's length.
     }
-    let finite = BOUNDED || (finite && sum_d.value().is_finite() && sum_ad.value().is_finite());
+    let finite = finite && sum_d.value().is_finite() && sum_ad.value().is_finite();
     (out.finish(), finite)
 }
 }
@@ -221,6 +221,38 @@ fn fit_is_finite(fit: (f64, f64)) -> bool {
     // Self-subtraction is zero exactly for a finite value.
     #[allow(clippy::eq_op)]
     { (fit.0 - fit.0 == 0.0) & (fit.1 - fit.1 == 0.0) }
+}
+
+#[inline(always)]
+fn linreg_projection_fits(
+    fit: (f64, f64), value: f64, line: LinregLine, period: usize, k: f64,
+    sum: &Csum, weighted: &Csum,
+) -> bool {
+    if period == 1 {
+        return true;
+    }
+    if !fit_is_finite(fit) || !value.is_finite() || !sum.is_exact() || !weighted.is_exact() {
+        return false;
+    }
+    let (m, b) = fit;
+    let n = period as f64;
+    // Only a window of exact zeros is level zero: a tiny sum can underflow its
+    // per-row level to zero although the fit it implies does not vanish.
+    if k == 0.0 && sum.value() == 0.0 && weighted.value() == 0.0 {
+        return true;
+    }
+    let level = k.abs().max(sum.value().abs() / n)
+        .max(weighted.value().abs() / (n * n));
+    if level <= volas_numeric::ieee::MOMENT_LOWEST {
+        return false;
+    }
+    // A projection involving nearly opposite fit terms inherits their errors.
+    let noise = level * (32.0 * f64::EPSILON);
+    match line {
+        LinregLine::Slope | LinregLine::Angle => m.abs() > noise / n,
+        LinregLine::Intercept => b.abs() > noise,
+        LinregLine::Value | LinregLine::Forecast => value.abs() > noise,
+    }
 }
 
 #[cold]
@@ -539,6 +571,7 @@ pub fn correl_pass[S: crate::pass::StateSink](x: &[f64], y: &[f64], period: usiz
     let mut anchors = Anchors::from(origin, period);
     let mut k = (x[0], y[0]);
     let mut clean = true;
+    let mut recovery = SlidingCorrel::default();
     // whether every shift so far was at an ordinary level (see `volas_numeric::window`)
     let mut level = true;
     for i in 0..n {
@@ -565,16 +598,8 @@ pub fn correl_pass[S: crate::pass::StateSink](x: &[f64], y: &[f64], period: usiz
             }
         }
         if full {
-            // the fast pass reads every window as it is (see `volas_numeric::window`)
-            let (cxx, cyy) = correl_moments(&s, k, p);
-            clean &= cxx.is_finite() && cyy.is_finite();
-            let value = if cxx <= 0.0 || cyy <= 0.0 {
-                0.0
-            } else {
-                let cxy = correl_cross(&s, k, p);
-                clean &= cxy.is_finite();
-                correl_ratio(cxy, (cxx, cyy))
-            };
+            let value = correl_read_shifted(&s, k, p)
+                .unwrap_or_else(|| recovery.step(i, period, x, y, k));
             unsafe { out.set(i, value) }; // SAFETY: `i < n`, the buffer's length.
         }
         states.record(i, n, |out| Slide::append_components(out, s, 0, origin + i + 1));
@@ -597,8 +622,7 @@ fn correl_nonfinite(x: &[f64], y: &[f64], period: usize, origin: usize, states: 
     let mut anchors = Anchors::from(origin, period);
     let mut k = (x[0], y[0]);
     let mut guard = crate::guard::NonFiniteRows::default();
-    let mut runs = [FlatRun::default(), FlatRun::default()];
-    let mut amort = volas_numeric::window::SlidingCorrel::default();
+    let mut recovery = SlidingCorrel::default();
     let is_ok = |j: usize| !crate::missing::is_missing(x[j]) && !crate::missing::is_missing(y[j]);
     for i in 0..n {
         let anchor = anchors.step();
@@ -614,29 +638,8 @@ fn correl_nonfinite(x: &[f64], y: &[f64], period: usize, origin: usize, states: 
             is_ok(j).then(|| correl_terms(x[j], y[j], k))
         });
         if full && guard.clean() {
-            amort.advance_passthrough(i, period, x, y, k);
-            out[i] = if let Some(s) = cur_sums {
-                correl_of_sums(&s, k, p, |(cxx, cyy)| {
-                    let [run_x, run_y] = &mut runs;
-                    let flat = |c: f64, kv: f64, data: &[f64], run: &mut FlatRun| {
-                        !volas_numeric::ieee::trusted(c)
-                            && ((c.is_finite() && volas_numeric::ieee::level(kv))
-                                || run.equal(i, period, kv, |j| data[j]))
-                    };
-                    if flat(cxx, k.0, x, run_x) || flat(cyy, k.1, y, run_y) {
-                        0.0
-                    } else {
-                        amort.step(i, period, x, y, k)
-                    }
-                })
-            } else {
-                let [run_x, run_y] = &mut runs;
-                if run_x.equal(i, period, k.0, |j| x[j]) || run_y.equal(i, period, k.1, |j| y[j]) {
-                    0.0
-                } else {
-                    amort.step(i, period, x, y, k)
-                }
-            };
+            out[i] = cur_sums.and_then(|s| correl_read_shifted(&s, k, p))
+                .unwrap_or_else(|| recovery.step(i, period, x, y, k));
         }
         states.record(i, n, |buf| {
             Slide::append_components(buf, shifted.state_sums(), guard.bad(), origin + i + 1);
@@ -653,56 +656,6 @@ fn correl_terms(x: f64, y: f64, (kx, ky): (f64, f64)) -> [f64; 5] {
     [x, y, dx * dx, dy * dy, dx * dy]
 }
 
-/// Pearson's r of a window of `p` rows from its exact sums ([`correl_terms`]) where both
-/// variances' centred sums are in the trusted range ([`volas_numeric::window`]), else whatever
-/// `doubt` settles the window as (0 when either variance is exactly zero). Clamped to
-/// `[-1, 1]` as a last resort: each centred moment is within `(36p + 2)·2⁻⁵³` of exact
-/// relative to `sqrt(Cxx·Cyy)`, so Cauchy–Schwarz can only be overshot by that rounding.
-#[inline]
-fn correl_of_sums(s: &[Csum; 5], k: (f64, f64), p: f64, doubt: impl FnOnce((f64, f64)) -> f64) -> f64 {
-    let (cxx, cyy) = correl_moments(s, k, p);
-    let cxy = correl_cross(s, k, p);
-    if !(volas_numeric::ieee::trusted(cxx) && volas_numeric::ieee::trusted(cyy) && cxy.is_finite()) {
-        return doubt((cxx, cyy));
-    }
-    correl_ratio(cxy, (cxx, cyy))
-}
-
-/// The two variances' centred sums `(Cxx, Cyy)` of a window from its exact sums.
-#[inline(always)]
-fn correl_moments(s: &[Csum; 5], (kx, ky): (f64, f64), p: f64) -> (f64, f64) {
-    (centred(p, (&s[0], kx), (&s[0], kx), &s[2]), centred(p, (&s[1], ky), (&s[1], ky), &s[3]))
-}
-
-#[inline(always)]
-fn correl_cross(s: &[Csum; 5], (kx, ky): (f64, f64), p: f64) -> f64 {
-    centred(p, (&s[0], kx), (&s[1], ky), &s[4])
-}
-
-/// `Cxy / sqrt(Cxx·Cyy)` for positive variances' sums, clamped to `[-1, 1]`.
-#[inline(always)]
-fn correl_ratio(cxy: f64, (cxx, cyy): (f64, f64)) -> f64 {
-    (cxy / (cxx.sqrt() * cyy.sqrt())).clamp(-1.0, 1.0)
-}
-
-/// Pearson's r of the window of finite rows ending at `i` one of whose variances'
-/// centred sums `(cxx, cyy)` read outside the trusted range: 0 when that side is a
-/// constant window (TA-Lib CORREL's result there); else r of the window's own rows, each
-/// side scaled into range ([`volas_numeric::window`] — r does not depend on either scale).
-#[cold]
-#[inline(never)]
-fn correl_doubted(x: &[f64], y: &[f64], i: usize, period: usize, (kx, ky): (f64, f64), (cxx, cyy): (f64, f64), runs: &mut [FlatRun; 2]) -> f64 {
-    let [run_x, run_y] = runs;
-    let flat = |c: f64, k: f64, data: &[f64], run: &mut FlatRun| {
-        !volas_numeric::ieee::trusted(c)
-            && ((c.is_finite() && volas_numeric::ieee::level(k)) || run.equal(i, period, k, |j| data[j]))
-    };
-    if flat(cxx, kx, x, run_x) || flat(cyy, ky, y, run_y) {
-        return 0.0;
-    }
-    volas_numeric::window::correl_window_recover(&x[i + 1 - period..=i], &y[i + 1 - period..=i], (kx, ky))
-}
-
 volas_numeric::fma_dispatch! {
 /// One row of [`correl`] at `i`, resumed from `slide` (drop, then add) — the careful
 /// slide, which the fast loop follows on clean windows. A window holding a missing
@@ -713,7 +666,10 @@ fn correl_row(slide: &mut Slide<5>, x: &[f64], y: &[f64], period: usize, i: usiz
     let term = |j: usize| correl_terms(x[j], y[j], k);
     match slide.row_shifted(Order::DropAdd, period, i, |j| (term(j), !crate::missing::is_missing(x[j]) && !crate::missing::is_missing(y[j]))) {
         Window::Partial => f64::NAN,
-        Window::Sums(s) => correl_of_sums(&s, k, period as f64, |c| correl_doubted(x, y, i, period, k, c, &mut [FlatRun::default(), FlatRun::default()])),
+        Window::Sums(s) => correl_read_shifted(&s, k, period as f64).unwrap_or_else(|| {
+            let start = i + 1 - period;
+            correl_window_recover(&x[start..=i], &y[start..=i], k)
+        }),
         Window::Bad => f64::NAN,
     }
 }
@@ -816,8 +772,14 @@ pub fn linreg_step(
             LinregLine::Angle => m.atan() * (180.0 / std::f64::consts::PI),
             LinregLine::Forecast => linreg_point(m, b, p),
         };
-        if fit_is_finite(fit) { project(fit.0, fit.1) }
-        else { linreg_recovery::read(rows, line, k, sum_x, divisor, project) }
+        let value = project(fit.0, fit.1);
+        if linreg_projection_fits(fit, value, line, period, k, &sum_d, &sum_ad) {
+            value
+        } else if fit_is_finite(fit) {
+            linreg_recovery::exact_projection(rows, line)
+        } else {
+            linreg_recovery::read(rows, line, k, sum_x, divisor, project)
+        }
     };
     next[..2].copy_from_slice(&sum_d.state());
     next[2..4].copy_from_slice(&sum_ad.state());

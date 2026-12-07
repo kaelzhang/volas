@@ -82,6 +82,8 @@ SMOOTHING_CODEC = "indicators::SmoothingCodec::ema(3)"
 VOLATILITY_CODEC = "indicators::VolatilityCodec::atr(3)"
 # Entries that only run a recursive stage reach their writes under EMA.
 RECURSIVE_ONLY = {
+    "indicators::MaStage::admits_own",
+    "indicators::MaStage::admits_recursive_scale",
     "indicators::MaStage::advance_periods",
     "indicators::MaStage::scale_chained_state",
     "indicators::MaStage::step_over",
@@ -90,11 +92,119 @@ RECURSIVE_ONLY = {
 # Total functions without a rejection channel: every extent has a defined
 # answer, so the matrix judges only panics, allocation and caller-owned objects.
 TOTAL = {
+    "indicators::is_recursive_generic_ma",
+    "indicators::MaStage::recursive_within_magnitude",
     "indicators::RecursivePpo::needs_wide",  # a predicate over any three lengths
+    "indicators::VolatilityCodec::same_binding",
+    "smoothing::SmoothingCodec::same_binding",
 }
-# A resumed entry reaches its writes only from a state its own kernel captured
-# over the rows before the resume position.
+QUERIES_AND_ACTIONS = {
+    "indicators::FiniteMeanRecovery::push",  # warm-up returns no mean yet
+    "indicators::MaStage::initial_width",
+    "indicators::MaStage::t3_capture_layout",
+    "indicators::adx_fallback_layout",
+    "indicators::stoch_momentum_capture_layout",
+    "indicators::stochrsi_capture_layout",
+    "indicators::wilder_seed_bar",
+}
+ADMISSION_PREDICATES = {
+    "indicators::MaSnapshots::has",
+    "indicators::SmoothingState::write_snapshot",
+    "smoothing::SmoothingState::write_snapshot",
+}
+NAN_REJECTS = {"indicators::Momentum::at", "indicators::stoch_fastk_at", "indicators::tr_at"}
+
+
+def state_capture(name, slots, *parameters):
+    args = [*(f"input.prefix({slot})" for slot in slots), *parameters]
+    return f"indicators::{name}({', '.join(args)})"
+
+
+# Each predicate uses the producer for its ordinary stage, periods and options.
+# Price inputs are ordered as (open, high, low, close, volume) where applicable.
+STATE_PREDICATE_CAPTURES = {
+    "accbands_band": ("accbands_band_state", (2, 0), "input.period(0)", "false", "0"),
+    "ad": ("ad_final_state", (2, 0, 1, 3)),
+    "adosc": ("adosc_final_state", (2, 0, 1, 3), "3", "5"),
+    "adxr": ("adxr_final_state", (2, 0, 1), "input.period(0)"),
+    "asi": ("asi_final_state", (1, 2, 0, 1), "0.5"),
+    "atr": ("atr_final_state", (2, 0, 1), "3"),
+    "bbi": ("bbi_state", (0,), "input.period(0)", "input.period(1)", "input.period(2)", "input.period(3)", "0"),
+    "beta": ("beta_state", (0, 1), "input.period(0)", "0"),
+    "boll_band": ("boll_band_state", (0,), "input.period(0)", "0"),
+    "cci": ("cci_state", (2, 0, 1), "input.period(0)", "0"),
+    "cmf": ("cmf_state", (2, 0, 1, 3), "input.period(0)", "0"),
+    "cog": ("cog_state", (0,), "input.period(0)", "0"),
+    "coppock": ("coppock_state", (0,), "input.period(0)", "4", "2", "0"),
+    "correl": ("correl_state", (0, 1), "input.period(0)", "0"),
+    "crsi": ("crsi_final_state", (0,), "3", "3", "3"),
+    "dema": ("dema_final_state", (0,), "3"),
+    "di": ("plus_di_final_state", (2, 0, 1), "3"),
+    "dkx": ("dkx_state", (1, 2, 0, 1), "Some(input.period(0))", "0"),
+    "dm": ("plus_dm_final_state", (2, 0), "3"),
+    "dpo": ("dpo_state", (0,), "input.period(0)", "0"),
+    "dx": ("dx_final_state", (2, 0, 1), "3"),
+    "efi": ("efi_final_state", (0, 1), "3"),
+    "ema": ("ema_final_state", (0,), "3"),
+    "emv": ("emv_state", (2, 0, 3), "input.period(0)", "0"),
+    "hma": ("hma_state", (0,), "input.period(0)", "0"),
+    "ht_core": ("ht_core_state", (0,)),
+    "ht_dcphase": ("ht_dcphase_state", (0,)),
+    "ht_trendline": ("ht_trendline_state", (0,)),
+    "ht_trendmode": ("ht_trendmode_state", (0,)),
+    "hv": ("hv_state", (0,), "input.period(0)", "0"),
+    "imi": ("imi_state", (0, 1), "input.period(0)", "0"),
+    "index": ("maxindex_final_state", (0,), "3", "0"),
+    "kama": ("kama_final_state", (0,), "3", "0"),
+    "kcw": ("kcw_final_state", (1, 2, 0), "3", "3"),
+    "kdj": ("kdj_final_state", (2, 0, 1), "3", "3", "3", "0.5", "input.switch"),
+    "keltner_band": ("keltner_band_final_state", (1, 2, 0), "3", "3"),
+    "kst": ("kst_state", (0,), "0"),
+    "linreg": ("linreg_state", (0,), "input.period(0)", "0"),
+    "ma": ("ma_state", (0,), "input.period(0)", "input.matype", "0"),
+    "macd": ("macd_final_state", (0,), "3", "5"),
+    "macd_signal": ("macd_signal_final_state", (0,), "3", "5", "3"),
+    "mama": ("mama_state", (0,), "0.5", "0.5"),
+    "mass_index": ("mass_index_final_state", (2, 0), "input.period(0)", "0"),
+    "mfi": ("mfi_state", (2, 0, 1, 3), "input.period(0)", "0"),
+    "natr": ("natr_final_state", (2, 0, 1), "3"),
+    "obv": ("obv_final_state", (0, 1)),
+    "pvt": ("pvt_final_state", (0, 1)),
+    "relative_vigor": ("relative_vigor_state", (1, 2, 0, 1), "input.period(0)", "input.switch", "0"),
+    "rsi": ("rsi_final_state", (0,), "3"),
+    "sar": ("sar_final_state", (2, 0), "0.5", "0.5"),
+    "sarext": ("sarext_final_state", (2, 0), "0.0", "0.0", "0.5", "0.5", "0.5", "0.5", "0.5", "0.5"),
+    "smma": ("smma_final_state", (0,), "3"),
+    "stoch": ("stoch_state", (2, 0, 1), "3", "&[(input.period(0), input.matype), (input.period(1), input.matype)]", "0"),
+    "stoch_momentum": ("stoch_momentum_final_state", (2, 0, 1), "3", "input.period(0)", "Some(input.period(1))"),
+    "stochrsi": ("stochrsi_final_state", (0,), "3", "input.period(0)", "input.switch", "input.period(1)", "input.matype", "0"),
+    "sum": ("sum_state", (0,), "input.period(0)", "0"),
+    "supertrend": ("supertrend_final_state", (2, 0, 1), "3", "0.5"),
+    "t3": ("t3_final_state", (0,), "3"),
+    "tema": ("tema_final_state", (0,), "3"),
+    "trima": ("trima_state", (0,), "input.period(0)", "0"),
+    "trix": ("trix_final_state", (0,), "3"),
+    "tsi": ("tsi_final_state", (0,), "3", "3"),
+    "ultosc": ("ultosc_state", (2, 0, 1), "input.period(0)", "input.period(1)", "input.period(2)", "0"),
+    "var": ("var_state", (0,), "input.period(0)", "0"),
+    "volume_index": ("nvi_final_state", (0, 1)),
+    "vr": ("vr_state", (0, 1), "input.period(0)", "0"),
+    "vwma": ("vwma_state", (0, 1), "input.period(0)", "0"),
+    "wad": ("wad_final_state", (2, 0, 1)),
+    "wvad": ("wvad_state", (1, 2, 0, 1, 3), "input.period(0)", "0"),
+}
+# State predicates and resumed entries use words captured before the ordinary position.
 STATE_SOURCES = {
+    **{f"indicators::{name}_state_admits": state_capture(*source)
+       for name, source in STATE_PREDICATE_CAPTURES.items()},
+    "indicators::MaStage::admits_own": (
+        "{ let stage = input.stage(input.period(0)); let mut words = input.stage_state()?; "
+        "words.truncate(stage.state_len() - stage.carried_inputs()); Some(words) }"
+    ),
+    "indicators::MaStage::admits_state": "input.stage_state()",
+    "indicators::MaStage::admits_chained": "input.chained_stage_state()",
+    "indicators::MaStage::admits_recursive_scale": "input.chained_stage_state()",
+    "indicators::RecursivePpo::admits": "indicators::RecursivePpo::new(3, 5, 1)?.state(input.prefix(0), 0)",
     **{f"indicators::{name}": "indicators::ht_core_state(input.prefix(0))" for name in (
         "ht_dcperiod_resume", "ht_dcperiod_resume_one", "ht_phasor_resume")},
     **{f"indicators::{name}": "indicators::ht_dcphase_state(input.prefix(0))" for name in (
@@ -119,9 +229,8 @@ STATE_SOURCES = {
 
 RECEIVER_FIXTURES = {
     "FiniteMeanRecovery": "indicators::FiniteMeanRecovery::new(indicators::MaStage::new(3, 0).unwrap()).unwrap()",
-    # The stage of the case's first period and type over the capture rows.
     "MaSnapshots": (
-        "case.input.stage(case.input.period(0))"
+        "case.input.snapshot_stage()"
         ".capture_pass(&[1.0; SNAPSHOT_ROWS], 0, &[SNAPSHOT_MARK], None).unwrap().unwrap().1"
     ),
     "Momentum": "indicators::Momentum::Roc",
@@ -138,6 +247,29 @@ WORKSPACE = (
 )
 
 
+def observation(path, result):
+    name = path.split("::")[-1]
+    if path in TOTAL:
+        return "none"
+    if result == "bool":
+        if path in ADMISSION_PREDICATES or name == "admits" or name.startswith("admits_") or name.endswith("_state_admits"):
+            return "predicate"
+        raise ValueError(f"{path} has an unclassified boolean return")
+    if path in QUERIES_AND_ACTIONS or (result == "Option<usize>" and name.endswith(("_state_len", "_state_len_for"))):
+        return "none"
+    if result == "f64" and path in NAN_REJECTS:
+        return "nan"
+    value = result[len("Result<"):-1] if result.startswith("Result<") else result
+    if value.startswith(("Option<", "Vec<")) or value == "(Vec<f64>, Vec<f64>)":
+        return "value"
+    return "error" if result.startswith("Result<") else "none"
+
+
+def probe_fields(path, function, fields):
+    result = type_name(function["sig"]["output"])
+    return fields | {"no_admission"} if observation(path, result) == "none" else fields
+
+
 def call_for(path, function):
     name = path.split("::")[-1]
     owner = path.split("::")[1] if path.count("::") == 2 else None
@@ -150,6 +282,8 @@ def call_for(path, function):
     receiver_period = None
     if path in RECURSIVE_ONLY:
         fields.add("matype: 1")
+    if path == "indicators::MaStage::t3_capture_layout":
+        fields.add("matype: 8")
     if path in TOTAL:
         fields.add("total")
     if path in STATE_SOURCES:
@@ -190,7 +324,12 @@ def call_for(path, function):
             fields.add("state")
             arg = "case.input.state()"
         elif kind.startswith("&[f64; "):
-            arg = f"&[0.0; {kind.split('; ')[1][:-1]}]"
+            if name in {"nvi_resume", "pvi_resume"}:
+                if kind != "&[f64; 5]":
+                    raise ValueError(f"{path} requires a five-word volume index state, found {kind}")
+                arg = "&[1.0, 0.0, 0.0, 1.0, 1.0]"
+            else:
+                arg = f"&[0.0; {kind.split('; ')[1][:-1]}]"
         elif kind == "&mut [f64]" and name == "finite_ppo_in_place" and argname == "fast":
             fields.add(f"fast: Some({columns})")
             arg = f"&mut case.fast[..case.input.column_len({columns})]"
@@ -339,16 +478,21 @@ def call_for(path, function):
     generic = f"::<{', '.join(generic_args)}>" if any(arg != "_" for arg in generic_args) else ""
     call = f"{target}{generic}({', '.join(args)})"
     result = type_name(function["sig"]["output"])
-    if path == "indicators::MaSnapshots::has":
-        # A boundary without a state is the writer's rejection.
+    verdict = observation(path, result)
+    if verdict == "predicate":
+        if "state" in fields:
+            if path not in STATE_SOURCES:
+                raise ValueError(f"{path} has no state capture for its admission predicate")
+            fields.add("state_predicate")
+        if path == "indicators::volume_index_state_admits":
+            fields.add("exact_state_width: Some(5)")
         return columns, periods, fields, f"Some(!{call})"
-    if owner == "FiniteMeanRecovery" and name in {"push", "try_push"}:
-        # A successful warm-up push returns no mean yet.
-        expression = f"Some({call}.is_err())" if name == "try_push" else f"{{ let _ = {call}; None }}"
-        return columns, periods, fields, expression
-    if result in ("Result<()>", "Result<f64>", "Result<bool>") or (result == "bool" and fields & {"next", "out"}):
-        rejected = f"{call}.is_err()" if result.startswith("Result<") else f"!{call}"
-        return columns, periods, fields, f"Some({rejected})"
+    if verdict == "error" or (owner == "FiniteMeanRecovery" and name == "try_push"):
+        return columns, periods, fields, f"Some({call}.is_err())"
+    if verdict == "none":
+        return columns, periods, fields, f"{{ let _ = {call}; None }}"
+    if verdict == "nan":
+        return columns, periods, fields, f"Some({call}.is_nan())"
     if result.startswith("Result<"):
         result = result[len("Result<"):-1]
         if result.startswith("Option<"):
@@ -357,12 +501,7 @@ def call_for(path, function):
             call = f"{call}.unwrap_or_default()"
     if result == "Option<Vec<f64>>" and ("state" in name or name.endswith(("_resume", "initial"))):
         fields.add("state_result")
-    if result.startswith("Option<") or result.startswith("Vec<") or result == "(Vec<f64>, Vec<f64>)":
-        expression = f"rejection({call})"
-    elif result == "f64":
-        expression = f"{call}.is_nan().then_some(true)"
-    else:
-        expression = f"{{ let _ = {call}; None }}"
+    expression = f"rejection({call})"
     if path == "indicators::candle_pattern_with_input_fact":
         expression = f"case.input.recognize({call})"
         columns = 4
@@ -390,7 +529,9 @@ def generate(document, work, repo):
     lines = []
     inventory = []
     for path, item in entries:
-        columns, periods, fields, expression = call_for(path, item["inner"]["function"])
+        function = item["inner"]["function"]
+        columns, periods, fields, expression = call_for(path, function)
+        fields = probe_fields(path, function, fields)
         settings = [field if ":" in field else f"{field}: true" for field in sorted(fields)]
         settings = ", ".join([f"columns: {columns}", f"periods: {periods}", *settings])
         receiver = "case" if "case." in expression else "_case"
@@ -400,6 +541,7 @@ def generate(document, work, repo):
         span = item["span"]
         inventory.append(f"{path}\t{span['filename']}:{span['begin'][0]}\t{settings}")
     (source / "entries.rs").write_text(
+        f"const ENTRY_COUNT: usize = {len(names)};\n"
         "fn exercise(p: &mut Probe) {\n" + "\n".join(lines) + "\n}\n"
     )
     (work / "entries.tsv").write_text("entry\tsource\tinputs\n" + "\n".join(inventory) + "\n")

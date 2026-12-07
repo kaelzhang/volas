@@ -234,78 +234,60 @@ pub(super) fn range_flow_plain(location: f64, range: f64, volume: f64) -> f64 {
     std::hint::select_unpredictable(range > 0.0, location / range * volume, 0.0)
 }
 
+/// The rounded flow and whether its original inputs require recovery.
 #[inline(always)]
-fn money_flow_location(high: f64, low: f64, close: f64) -> f64 {
-    let location = money_flow_location_plain(high, low, close);
-    if location == 0.0 && close != 0.0 { money_flow_location_wide(high, low, close).value() }
-    else { location }
-}
-
-#[inline(always)]
-fn money_flow_location_plain(high: f64, low: f64, close: f64) -> f64 {
-    (close - low) - (high - close)
-}
-
-/// Combine the original prices so a cancellation of the high and low can
-/// expose a close that rounded away in both distances.
-#[cold]
-#[inline(never)]
-fn money_flow_location_wide(high: f64, low: f64, close: f64) -> volas_numeric::wide::Wide {
-    use volas_numeric::wide::{wide_mean, Wide};
-    let twice_close = Wide::new(close, 1);
-    wide_mean([twice_close, Wide::of(-high), Wide::of(-low)], 1)
-}
-
-/// Money flow before recovery, and the close location used as a witness for
-/// missing prices. Form the differences unscaled, preserving subnormal inputs.
-#[inline(always)]
-pub(super) fn money_flow_volume_parts(high: f64, low: f64, close: f64, volume: f64) -> (f64, f64) {
-    let location = money_flow_location(high, low, close);
+fn money_flow_checked(high: f64, low: f64, close: f64, volume: f64) -> (f64, bool) {
+    use volas_numeric::algebra::{product_needs_recovery, ratio_needs_recovery};
+    if missing::any_of(&[high, low, close, volume]) {
+        return (f64::NAN, false);
+    }
+    if high <= low {
+        return (0.0, false);
+    }
+    let left = close - low;
+    let right = high - close;
+    let location = left - right;
     let range = high - low;
-    let flow = volas_numeric::algebra::checked_ratio_product(location, range, volume);
-    let flow = std::hint::select_unpredictable(range > 0.0, flow, 0.0);
-    // An overflowing range can also hide a recoverable flow by rounding it to zero.
-    (std::hint::select_unpredictable(range == f64::INFINITY, f64::NAN, flow), location)
+    let ratio = location / range;
+    let flow = ratio * volume;
+    let bound = left.abs().max(right.abs()) * (4.0 * f64::EPSILON);
+    let cancellation = location.abs() <= bound && (left != 0.0 || right != 0.0);
+    // A zero volume times an overflowed location quotient is a signed zero, not NaN.
+    let doubtful = !range.is_finite() || !location.is_finite()
+        || (volume == 0.0 && ratio.is_infinite())
+        || (volume != 0.0 && (cancellation || ratio_needs_recovery(ratio, location, range)
+            || product_needs_recovery(flow, ratio, volume)));
+    (flow, doubtful)
 }
 
-/// Money flow for a running total's first pass. A non-finite flow leaves the
-/// total non-finite, so the ordinary loop needs no check on its quotient.
-#[inline(always)]
-fn money_flow_plain(high: f64, low: f64, close: f64, volume: f64) -> f64 {
-    let range = high - low;
-    // A positive finite result has a bit pattern in 1..INFINITY. A single
-    // unsigned comparison excludes both signed zeros and non-finite ranges.
-    if range.to_bits().wrapping_sub(1) < f64::INFINITY.to_bits() - 1 {
-        volas_numeric::algebra::ratio_product(money_flow_location(high, low, close), range, volume)
+/// Whether CMF must retain this term's numerator and denominator.
+#[inline]
+pub(super) fn money_flow_needs_recovery([high, low, close, volume]: [f64; 4]) -> bool {
+    money_flow_checked(high, low, close, volume).1
+}
+
+/// One close-location flow, shared by AD, ADOSC, III and CMF.
+#[inline]
+pub(super) fn money_flow_volume(high: f64, low: f64, close: f64, volume: f64) -> f64 {
+    let (value, doubtful) = money_flow_checked(high, low, close, volume);
+    if doubtful {
+        if volume == 0.0 {
+            return if exact_flow_location(high, low, close).is_negative() { -volume } else { volume };
+        }
+        let mut term = volas_numeric::quotient::QuotientSum::default();
+        add_money_flow_quotient(&mut term, high, low, close, volume);
+        term.divided_by(volas_numeric::wide::Wide::of(1.0))
     } else {
-        money_flow_exception(high, low, close, volume, range)
+        value
     }
 }
 
-#[cold]
-#[inline(never)]
-fn money_flow_exception(high: f64, low: f64, close: f64, volume: f64, range: f64) -> f64 {
-    if range == f64::INFINITY { f64::NAN } else { missing::term(&[high, low, close, volume], 0.0) }
-}
-
-/// Money flow for a continuation or for the repair of a non-finite batch term.
-#[inline]
-pub(super) fn money_flow_volume(high: f64, low: f64, close: f64, volume: f64) -> f64 {
-    let value = money_flow_plain(high, low, close, volume);
-    if value.is_finite() { value } else { money_flow_wide(high, low, close, volume).value() }
-}
-
-/// Recompute the close location and range independently, keeping their
-/// exponents through division and volume scaling.
-#[cold]
-#[inline(never)]
-pub(super) fn money_flow_wide(high: f64, low: f64, close: f64, volume: f64) -> volas_numeric::wide::Wide {
-    use volas_numeric::wide::Wide;
-
-    if missing::any_of(&[high, low, close, volume]) { return Wide::of(f64::NAN); }
-    if high <= low { return Wide::of(0.0); }
-    let range = Wide::difference(high, low);
-    (money_flow_location_wide(high, low, close) / range) * Wide::of(volume)
+fn exact_flow_location(high: f64, low: f64, close: f64) -> volas_numeric::wide::WideSum {
+    use volas_numeric::wide::{Wide, WideSum};
+    let mut location = WideSum::from_wide(Wide::new(close, 1));
+    location.add_f64(-high);
+    location.add_f64(-low);
+    location
 }
 
 /// Accumulate one bar's exact money-flow quotient `((2C − H − L) · V) / (H − L)`
@@ -323,13 +305,9 @@ pub(super) fn add_money_flow_quotient(
     if high <= low || volume == 0.0 {
         return;
     }
-    let mut location = WideSum::default();
-    location.add(Wide::new(close, 1));
-    location.add(Wide::of(-high));
-    location.add(Wide::of(-low));
-    let mut range = WideSum::default();
-    range.add(Wide::of(high));
-    range.add(Wide::of(-low));
+    let location = exact_flow_location(high, low, close);
+    let mut range = WideSum::of(high);
+    range.add_f64(-low);
     sum.add_weighted_sum_ratio(location, range, Wide::of(volume));
 }
 
@@ -349,7 +327,7 @@ fn ad_totals(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> (Vec<f
     let flow = |i: usize| money_flow_volume(high[i], low[i], close[i], volume[i]);
     // the line starts from zero (`0 + flow` — a `-0.0` flow reads `+0.0`, as TA-Lib's)
     volas_numeric::scale::totals(close.len(), 0.0 + flow(0), false,
-        |i| money_flow_plain(high[i], low[i], close[i], volume[i]), |ad, i| ad.add(flow(i)))
+        flow, |ad, i| ad.add(flow(i)))
 }
 
 /// Chaikin A/D Oscillator (TA-Lib ADOSC): `fastEMA - slowEMA` of the A/D line.
@@ -386,7 +364,7 @@ pub fn adosc(
         out.push(f - s);
     }
     let mut step = |[h, l, c, v]: [f64; 4]| {
-        line += money_flow_plain(h, l, c, v);
+        line += money_flow_volume(h, l, c, v);
         f = fastk.underflow_checked(f, line);
         s = slowk.underflow_checked(s, line);
         f - s
@@ -470,31 +448,9 @@ pub fn iii(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64>
 }
 
 /// Intraday intensity with the common numeric fact of its input columns.
-pub fn iii_with(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], fact: Option<volas_core::missing::InputFact>) -> Vec<f64> {
+pub fn iii_with(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], _fact: Option<volas_core::missing::InputFact>) -> Vec<f64> {
     if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return Vec::new(); }
-    use volas_core::missing::InputFact;
-    if fact.is_some_and(InputFact::is_bounded) {
-        return iii_bounded(high, low, close, volume);
-    }
-    let reads = |i: usize| [high[i], low[i], close[i], volume[i]];
-    missing::map_terms_recover(close.len(), fact == Some(InputFact::Finite), reads, |_, [h, l, c, v]| {
-        let (flow, location) = money_flow_volume_parts(h, l, c, v);
-        (flow, location + v)
-    }, |i| money_flow_volume(high[i], low[i], close[i], volume[i]))
-}
-
-/// Keep the bounded calculation vectorizable. The volume bound identifies
-/// outputs that could have come from a rounded tiny quotient. Zero may also
-/// conceal a cancelled close location, so repair from the original OHLCV.
-#[inline(never)]
-fn iii_bounded(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64> {
-    let n = close.len();
-    let mut out: Vec<_> = high[..n].iter().zip(&low[..n]).zip(close).zip(&volume[..n])
-        .map(|(((&h, &l), &c), &v)| range_flow_plain(money_flow_location_plain(h, l, c), h - l, v))
-        .collect();
-    volas_numeric::algebra::repair_ratio_products::<false>(&mut out, 0, volas_core::missing::INPUT_MAGNITUDE_LIMIT,
-        |i, _| money_flow_volume(high[i], low[i], close[i], volume[i]));
-    out
+    (0..close.len()).map(|i| money_flow_volume(high[i], low[i], close[i], volume[i])).collect()
 }
 
 /// Single-row OBV resume: the value at `row` from `state = [running_obv,

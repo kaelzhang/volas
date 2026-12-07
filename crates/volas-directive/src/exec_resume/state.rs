@@ -55,14 +55,7 @@ impl NodeHeader {
             self.reach <= crate::lookback::warm_span(cmd.spec.lookback_of(cmd.args))
                 && self.count < self.reach
         } else {
-            let reach = kept_from(cmd, recursive);
-            let legacy = recursive
-                && matches!(cmd.name, "apo" | "ppo" | "macdext" | "stoch" | "stochf" | "stoch_momentum")
-                && self.reach == cmd.spec.lookback_of(cmd.args).saturating_add(1);
-            let legacy_adx = recursive && cmd.name == "adx" && self.reach == 0;
-            let legacy_stochrsi = cmd.name == "stochrsi" && cmd.sub == Some("k")
-                && self.reach == cmd.args[1].as_usize().saturating_sub(1).max(1);
-            (self.reach == reach || legacy || legacy_adx || legacy_stochrsi) && self.count == self.reach
+            self.reach == kept_from(cmd, recursive) && self.count == self.reach
         };
         framed && self.mask == (1 << cmd.spec.series.len()) - 1
     }

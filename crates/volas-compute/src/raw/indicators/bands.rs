@@ -1,6 +1,7 @@
 
 use crate::guard::{state_after, Order, Slide};
 use crate::raw::kernels;
+use volas_numeric::wide::Wide;
 
 // ---------------------------------------------------------------------------
 // Support / resistance
@@ -21,19 +22,37 @@ pub fn boll_lower(close: &[f64], period: usize, times: f64, origin: usize) -> Ve
     boll_band_pass(close, period, times, BollLine::Lower, origin, &mut ())
 }
 
-#[inline(always)]
-fn boll_edge(mean: f64, std: f64, multiplier: f64) -> f64 {
-    let width = multiplier * std;
-    if width.is_infinite() { boll_edge_wide(mean, std, multiplier, width) } else { mean + width }
+fn boll_project(mean: f64, std: f64, times: f64, line: BollLine) -> f64 {
+    match line {
+        BollLine::Upper => mean + times * std,
+        BollLine::Lower => mean + (-times) * std,
+        BollLine::Width => bbw_value(mean, std),
+    }
 }
 
-#[cold]
-#[inline(never)]
-fn boll_edge_wide(mean: f64, std: f64, multiplier: f64, width: f64) -> f64 {
-    if mean.is_finite() && std.is_finite() && multiplier.is_finite() {
-        multiplier.mul_add(std, mean)
-    } else {
-        mean + width
+fn boll_needs_wide(mean: f64, std: f64, times: f64, line: BollLine) -> bool {
+    if mean.is_nan() || std.is_nan() || (!matches!(line, BollLine::Width) && !times.is_finite()) {
+        return false;
+    }
+    if !std.is_finite() || !mean.is_finite() || std < volas_numeric::ieee::MOMENT_LOWEST
+        || mean.abs() <= f64::MIN_POSITIVE
+    {
+        return true;
+    }
+    if matches!(line, BollLine::Width) {
+        return false;
+    }
+    let width = times * std;
+    let edge = boll_project(mean, std, times, line);
+    volas_numeric::algebra::product_needs_recovery(width, times, std)
+        || edge.abs() <= mean.abs().max(width.abs()) * (4.0 * f64::EPSILON)
+}
+
+fn boll_project_wide(mean: Wide, std: Wide, times: f64, line: BollLine) -> f64 {
+    match line {
+        BollLine::Upper => std.mul_add(Wide::of(times), mean).value(),
+        BollLine::Lower => std.mul_add(Wide::of(-times), mean).value(),
+        BollLine::Width => ((std * 4.0) / mean).value(),
     }
 }
 
@@ -44,11 +63,12 @@ pub fn bbw(close: &[f64], period: usize, origin: usize) -> Vec<f64> {
 
 /// Bollinger band projection with optional continuation-state publication.
 pub fn boll_band_pass(close: &[f64], period: usize, times: f64, line: BollLine, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
-    match line {
-        BollLine::Upper => kernels::rolling_dispersion_pass(close, period, 0, origin, states, |m, s| boll_edge(m, s, times)),
-        BollLine::Lower => kernels::rolling_dispersion_pass(close, period, 0, origin, states, |m, s| boll_edge(m, s, -times)),
-        BollLine::Width => kernels::rolling_dispersion_pass(close, period, 0, origin, states, bbw_value),
-    }
+    kernels::rolling_dispersion_projected(
+        close, period, origin, states,
+        |m, s| boll_project(m, s, times, line),
+        |m, s| boll_needs_wide(m, s, times, line),
+        |m, s| boll_project_wide(m, s, times, line),
+    )
 }
 
 /// Bollinger Band Width from a window's mean and standard deviation.
@@ -87,7 +107,13 @@ fn accbands_raw<const BOUNDED: bool>(high: &[f64], low: &[f64], upper: bool) -> 
 
 #[inline(always)]
 fn accband_base_factor<const BOUNDED: bool>(high: f64, low: f64, upper: bool) -> (f64, f64) {
-    let [h, l] = if BOUNDED { [high, low] } else { volas_numeric::algebra::fitted::<2, _>([high, low]) };
+    let [h, l] = if BOUNDED {
+        [high, low]
+    } else if [high, low].iter().any(|x| *x != 0.0 && x.abs() < 2.0 * f64::MIN_POSITIVE) {
+        return accband_small_pair(high, low, upper);
+    } else {
+        volas_numeric::algebra::fitted::<2, _>([high, low])
+    };
     let sum = h + l;
     let factor = if BOUNDED {
         if sum == 0.0 { 0.0 } else { 4.0 * (h - l) / sum }
@@ -97,6 +123,14 @@ fn accband_base_factor<const BOUNDED: bool>(high: f64, low: f64, upper: bool) ->
         volas_numeric::algebra::product_ratio(h - l, 4.0, sum)
     };
     if upper { (high, 1.0 + factor) } else { (low, 1.0 - factor) }
+}
+
+#[cold]
+#[inline(never)]
+fn accband_small_pair(high: f64, low: f64, upper: bool) -> (f64, f64) {
+    let sum = Wide::of(high) + Wide::of(low);
+    let width = if sum.is_zero() { 0.0 } else { ((Wide::difference(high, low) * 4.0) / sum).value() };
+    if upper { (high, 1.0 + width) } else { (low, 1.0 - width) }
 }
 
 #[cold]
@@ -204,10 +238,11 @@ pub fn boll_band_step(
     let mut slide = Slide::<2>::from_state(state)?.counting(Order::AddDrop, period, row, |j| !crate::missing::is_missing(close[j]))?;
     let (ma, std) = kernels::mean_std_row(&mut slide, period, 0, row, |j| close[j]);
     slide.write_state(next);
-    Some(match line {
-        BollLine::Upper => boll_edge(ma, std, times),
-        BollLine::Lower => boll_edge(ma, std, -times),
-        BollLine::Width => bbw_value(ma, std),
+    Some(if boll_needs_wide(ma, std, times, line) {
+        kernels::project_dispersion_wide(close, period, row, &mut None,
+            |m, s| boll_project_wide(m, s, times, line))
+    } else {
+        boll_project(ma, std, times, line)
     })
 }
 

@@ -1,5 +1,5 @@
 //! Connors RSI: two Wilder pairs, the signed streak and a finite ROC rank window.
-use volas_numeric::wide::Wide;
+use volas_numeric::ieee::finite_parts;
 use crate::raw::{indicators::oscillators::{GainLoss, RSI_STATE, gain_loss_final_pair}, smoothing};
 use volas_core::{Result, materialization::AdmittedWorkspace};
 
@@ -226,26 +226,47 @@ pub fn crsi_resume_one(close: &[f64], rp: usize, sp: usize, rank: usize, row: us
     Some(value)
 }
 
-/// PercentRank depends on the order of the ratios, independently of the ROC
-/// display transformation. Only a tie at an extreme exponent needs a wide quotient.
+/// A rounded strict ordering is reliable. Equal projections can conceal
+/// different finite ratios, including at zero and infinity.
 #[inline(always)]
 fn percent_rank(close: &[f64], row: usize, rank: usize, current: f64, history: impl Iterator<Item = f64>) -> f64 {
-    let below = if current.abs() < f64::MIN_POSITIVE || current.is_infinite() {
-        count_wide_ratios(close, row, rank, current, history)
-    } else {
-        history.filter(|&prior| prior < current).count()
-    };
+    let [p, x] = [close[row - 1], close[row]];
+    let below = history.zip(close[row - rank - 1..row].array_windows())
+        .filter(|&(prior, &[q, y])| prior < current || (prior == current && ratio_tie_below(y, q, x, p, current)))
+        .count();
     below as f64 / rank as f64 * 100.0
 }
 
 #[cold]
 #[inline(never)]
-fn count_wide_ratios(close: &[f64], row: usize, rank: usize, current: f64, history: impl Iterator<Item = f64>) -> usize {
-    let quotient = |previous, value| Wide::of(value) / Wide::of(previous);
-    let wide = quotient(close[row - 1], close[row]);
-    history.zip(close[row - rank - 1..row].array_windows())
-        .filter(|&(prior, &[p, x])| prior < current || prior == current && quotient(p, x) < wide)
-        .count()
+fn ratio_tie_below(a: f64, b: f64, c: f64, d: f64, rounded: f64) -> bool {
+    let finite_ratio = |num: f64, den: f64| num.is_finite() && den.is_finite() && den != 0.0;
+    let (left, right) = (finite_ratio(a, b), finite_ratio(c, d));
+    if !left || !right {
+        if rounded.is_infinite() {
+            return if rounded.is_sign_negative() { !left && right } else { left && !right };
+        }
+        // An infinite denominator denotes an exact signed zero.
+        if rounded == 0.0 {
+            return (left && a != 0.0 && (a.is_sign_negative() ^ b.is_sign_negative()))
+                || (right && c != 0.0 && !(c.is_sign_negative() ^ d.is_sign_negative()));
+        }
+        return false;
+    }
+    let negative_left = a != 0.0 && (a.is_sign_negative() ^ b.is_sign_negative());
+    let negative_right = c != 0.0 && (c.is_sign_negative() ^ d.is_sign_negative());
+    if negative_left != negative_right { return negative_left; }
+
+    let product = |x, y| {
+        let (m, e) = finite_parts(x);
+        let (n, f) = finite_parts(y);
+        let sig = u128::from(m) * u128::from(n);
+        if sig == 0 { return (i32::MIN, 0); }
+        let shift = sig.leading_zeros();
+        (e + f - shift as i32, sig << shift)
+    };
+    let (ad, bc) = (product(a, d), product(c, b));
+    if negative_left { ad > bc } else { ad < bc }
 }
 
 /// Append CRSI's new rows and return the same state.

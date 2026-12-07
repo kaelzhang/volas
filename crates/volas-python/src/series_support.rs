@@ -2,13 +2,15 @@
 //! resolution, the typed-scalar fill, slicing, and small constructors).
 
 use volas_core::ColumnView;
+use volas_core::column::selection::{Keep, Replacement, Selection, selection_peak_bytes};
+use volas_core::materialization::MemoryBudget;
 use std::sync::Arc;
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PySlice, PyString};
 use volas_core::{
-    fits, BinOp, BoolOp, CmpOp, Column, DType, Index, Series,
+    BinOp, BoolOp, CmpOp, Column, DType, Index, Series,
 };
 
 #[allow(unused_imports)]
@@ -193,6 +195,10 @@ pub(crate) fn argext(col: &Column, want_max: bool) -> PyResult<usize> {
 /// `mask`) exactly like a deliberate negative, which in a live system turns a
 /// data gap into a trade signal. The user must fill or drop the NA first.
 pub(crate) fn bool_mask_vec(col: &Column) -> PyResult<Vec<bool>> {
+    Ok(bool_mask_slice(col)?.to_vec())
+}
+
+pub(crate) fn bool_mask_slice(col: &Column) -> PyResult<&[bool]> {
     let ColumnView::Bool(values, validity) = col.view() else {
         return Err(PyTypeError::new_err("boolean mask/condition must be a boolean column"));
     };
@@ -202,7 +208,7 @@ pub(crate) fn bool_mask_vec(col: &Column) -> PyResult<Vec<bool>> {
              treated as False — fill or drop the NA before masking",
         ));
     }
-    Ok(values.to_vec())
+    Ok(values)
 }
 
 /// A recognized boolean-mask key's values. A NumPy bool array is read by value
@@ -281,21 +287,14 @@ impl<'a, 'py> Fill<'a, 'py> {
         }
     }
 
-    /// Apply this fill to `col` wherever `keep[i]` is false, preserving or
-    /// promoting `col`'s dtype. String scalar fills charge only replaced cells.
-    pub(crate) fn apply(&self, col: &Column, keep: &[bool]) -> PyResult<Column> {
-        let kd = col.dtype();
+    pub(crate) fn apply_keep(&self, col: &Column, keep: Keep<'_>) -> PyResult<Column> {
+        if (0..col.len()).all(keep.predicate(col)) {
+            return Ok(col.clone());
+        }
         match self {
-            // the default fill is a dtype-preserving all-NA column (str -> NA str,
-            // datetime -> NaT, int/bool -> their NA), so a str/datetime `where` keeps
-            // its kept values instead of funneling them to NaN.
-            Fill::Na => col.select(keep, &Column::na_of(kd, col.len()).map_err(pyerr)?, kd).map_err(pyerr),
-            Fill::Series(other) => {
-                let odt = other.dtype();
-                let target = if kd == odt { kd } else { volas_core::binary_supertype(kd, odt) };
-                col.select(keep, other, target).map_err(pyerr)
-            }
-            Fill::Scalar(scalar) => scalar.apply(col, keep),
+            Fill::Na => apply_selection(col, keep, Replacement::Missing),
+            Fill::Series(other) => apply_selection(col, keep, Replacement::Aligned(other)),
+            Fill::Scalar(scalar) => scalar.apply_keep(col, keep),
         }
     }
 }
@@ -323,13 +322,11 @@ enum FillKind<'py> {
 /// A scalar fill: the shared typed-scalar rule of the Series and the (per-column)
 /// DataFrame `where` / `mask` / `fillna` surfaces. The value is read once: a value of
 /// none of the fill kinds is a `TypeError` whatever the data. Errors from the
-/// value's numeric conversion protocols propagate. Per column ([`column`])
+/// value's numeric conversion protocols propagate. Per column
 /// a str scalar fills a str column, an instant or a datetime string a datetime column,
 /// a bool / number a numeric-family column; an incompatible scalar (a number into a
 /// str or datetime column) is a `TypeError` — never a silent numeric -> non-numeric
 /// coercion.
-///
-/// [`column`]: FillScalar::column
 pub(crate) struct FillScalar<'a, 'py> {
     scalar: CellScalar<'a, 'py>,
     kind: FillKind<'py>,
@@ -400,163 +397,88 @@ impl<'a, 'py> FillScalar<'a, 'py> {
         })
     }
 
-    /// Apply this scalar fill to `col` wherever `keep[i]` is false. A string
-    /// scalar fills only the replaced slots directly (never broadcasting across
-    /// kept cells) and admits total bytes before allocating.
-    pub(crate) fn apply(&self, col: &Column, keep: &[bool]) -> PyResult<Column> {
-        let kd = col.dtype();
-        if kd == DType::Utf8 {
-            if let Some(text) = self.text()? {
-                return col.select_str_scalar(keep, &text).map_err(pyerr);
-            }
+    pub(crate) fn apply_keep(&self, col: &Column, keep: Keep<'_>) -> PyResult<Column> {
+        self.with_replacement(col.dtype(), |replacement| apply_selection(col, keep, replacement))
+    }
+
+    fn with_replacement<T>(
+        &self,
+        dtype: DType,
+        apply: impl FnOnce(Replacement<'_>) -> PyResult<T>,
+    ) -> PyResult<T> {
+        if dtype == DType::Utf8 {
+            let text = self.text()?.ok_or_else(|| PyTypeError::new_err("fill for a str column must be a string"))?;
+            return apply(Replacement::Text(&text));
         }
-        let (other_col, odt) = self.non_text_column(kd, col.len())?;
-        // a float column absorbs any fill; a same-dtype fill keeps that
-        // dtype; a mixed numeric fill promotes by the supertype.
-        let target = if kd.is_float() || kd == odt {
-            kd
-        } else {
-            volas_core::binary_supertype(kd, odt)
-        };
-        col.select(keep, &other_col, target).map_err(pyerr)
-    }
-
-    /// Validate that this scalar can fill `dtype` and return the resulting
-    /// target dtype when applied to a column of `dtype`.
-    pub(crate) fn target_dtype(&self, dtype: DType) -> PyResult<DType> {
-        let odt = match (dtype, &self.kind) {
-            (DType::Utf8, FillKind::Text) => return Ok(DType::Utf8),
-            (DType::Utf8, _) => return Err(PyTypeError::new_err("fill for a str column must be a string")),
-            (DType::Datetime, _) => {
-                self.scalar.datetime_candidate().ok_or_else(|| PyTypeError::new_err(
-                    "fill for a datetime column must be a Timestamp, a datetime or a datetime string, not a number",
-                ))??;
-                return Ok(DType::Datetime);
-            }
-            (_, FillKind::Text | FillKind::Instant) => return Err(self.not_numeric_err()),
-            (DType::Bool, FillKind::Bool(_)) => return Ok(DType::Bool),
-            (DType::Bool, FillKind::Int(i)) if *i == 0 || *i == 1 => return Ok(DType::Bool),
-            (DType::Bool, FillKind::Float(x)) if *x == 0.0 || *x == 1.0 => return Ok(DType::Bool),
-            (DType::Bool, _) => return Err(PyTypeError::new_err("fill for a bool column must be a bool (or 0/1)")),
-            (_, FillKind::Bool(_)) => DType::Bool,
-            (_, FillKind::Int(i)) => if dtype == DType::I32 && i32::try_from(*i).is_ok() { DType::I32 } else { DType::I64 },
-            (DType::F32, FillKind::WideInt { .. }) => return Ok(DType::F32),
-            (_, FillKind::WideInt { .. }) => DType::F64,
-            (_, FillKind::Float(x)) => match dtype {
-                DType::I32 if fits(DType::I32, *x) => DType::I32,
-                _ if fits(DType::I64, *x) => DType::I64,
-                _ => DType::F64,
-            },
-        };
-        Ok(if dtype.is_float() || dtype == odt { dtype } else { volas_core::binary_supertype(dtype, odt) })
-    }
-
-    /// Broadcast a non-(Utf8, Text) scalar fill to `n` rows for a `dtype` column,
-    /// plus the dtype it contributes.
-    fn non_text_column(&self, dtype: DType, n: usize) -> PyResult<(Column, DType)> {
-        match (dtype, &self.kind) {
-            (DType::Utf8, _) => Err(PyTypeError::new_err("fill for a str column must be a string")),
+        let cell = match (dtype, &self.kind) {
             (DType::Datetime, _) => {
                 let instant = self.scalar.datetime_candidate().ok_or_else(|| PyTypeError::new_err(
                     "fill for a datetime column must be a Timestamp, a datetime or a datetime string, not a number",
                 ))??;
-                Ok((Column::datetime(vec![instant; n]), DType::Datetime))
+                Column::datetime(vec![instant])
             }
-            (_, FillKind::Text | FillKind::Instant) => Err(self.not_numeric_err()),
-            // a bool column stays bool — a bool or 0/1 fills it; any
-            // other number is an error, never a silent promotion to float.
-            (DType::Bool, FillKind::Bool(b)) => Ok((Column::bool(vec![*b; n]), DType::Bool)),
-            (DType::Bool, FillKind::Int(i)) if *i == 0 || *i == 1 => Ok((Column::bool(vec![*i == 1; n]), DType::Bool)),
-            (DType::Bool, FillKind::Float(x)) if *x == 0.0 || *x == 1.0 => Ok((Column::bool(vec![*x != 0.0; n]), DType::Bool)),
-            (DType::Bool, _) => Err(PyTypeError::new_err("fill for a bool column must be a bool (or 0/1)")),
-            // a numeric column with a bool fill contributes bool (value-based promotion).
-            (_, FillKind::Bool(b)) => Ok((Column::bool(vec![*b; n]), DType::Bool)),
-            // an integer fill is carried as int64, exactly (never via
-            // float64, so 2**53 + 1 stays itself); the select converts it losslessly.
-            // it contributes the narrowest int width that fits, so an i32 column
-            // filled with an integer stays int32, not widened to int64.
-            (_, FillKind::Int(i)) => {
-                let dt = if dtype == DType::I32 && i32::try_from(*i).is_ok() { DType::I32 } else { DType::I64 };
-                Ok((Column::i64(vec![*i; n]), dt))
-            }
+            (_, FillKind::Text | FillKind::Instant) => return Err(self.not_numeric_err()),
+            (DType::Bool, FillKind::Bool(b)) => Column::bool(vec![*b]),
+            (DType::Bool, FillKind::Int(i)) if *i == 0 || *i == 1 => Column::bool(vec![*i == 1]),
+            (DType::Bool, FillKind::Float(x)) if *x == 0.0 || *x == 1.0 => Column::bool(vec![*x != 0.0]),
+            (DType::Bool, _) => return Err(PyTypeError::new_err("fill for a bool column must be a bool (or 0/1)")),
+            (_, FillKind::Bool(b)) => Column::bool(vec![*b]),
+            (_, FillKind::Int(i)) => Column::i64(vec![*i]),
             (DType::F32, FillKind::WideInt { integer, exact }) => {
                 let narrow = *exact as f32;
-                if narrow as f64 != *exact {
+                if f64::from(narrow) != *exact {
                     return Err(PyTypeError::new_err(format!(
                         "{integer} is not exactly representable as float32"
                     )));
                 }
-                Ok((Column::f32(vec![narrow; n]), DType::F32))
+                Column::f32(vec![narrow])
             }
-            (_, FillKind::WideInt { exact, .. }) => Ok((Column::f64(vec![*exact; n]), DType::F64)),
-            (_, FillKind::Float(x)) => {
-                let dt = match dtype {
-                    DType::I32 if fits(DType::I32, *x) => DType::I32,
-                    _ if fits(DType::I64, *x) => DType::I64,
-                    _ => DType::F64,
-                };
-                Ok((Column::f64(vec![*x; n]), dt))
-            }
-        }
+            (_, FillKind::WideInt { exact, .. }) => Column::f64(vec![*exact]),
+            (_, FillKind::Float(x)) => Column::f64(vec![*x]),
+        };
+        apply(Replacement::Cell(&cell))
     }
 }
 
-/// Exact output bytes for selecting `col` with a per-row predicate `keep_at(i)`
-/// and optional scalar `fill` (or NA when `fill` is `None`), without allocating.
+fn apply_selection(col: &Column, keep: Keep<'_>, replacement: Replacement<'_>) -> PyResult<Column> {
+    execute_selection(col, keep, replacement, &mut MemoryBudget::host_default())
+}
+
+fn execute_selection(
+    col: &Column, keep: Keep<'_>, replacement: Replacement<'_>, budget: &mut MemoryBudget,
+) -> PyResult<Column> {
+    Selection::new(col, keep, replacement)
+        .and_then(|selection| selection.execute(budget))
+        .map_err(pyerr)
+}
+
+pub(crate) fn select_with_budget(
+    col: &Column, keep: Keep<'_>, fill: Option<&FillScalar<'_, '_>>, budget: &mut MemoryBudget,
+) -> PyResult<Column> {
+    if (0..col.len()).all(keep.predicate(col)) {
+        return Ok(col.clone());
+    }
+    match fill {
+        Some(fill) => fill.with_replacement(col.dtype(), |replacement| {
+            execute_selection(col, keep, replacement, budget)
+        }),
+        None => execute_selection(col, keep, Replacement::Missing, budget),
+    }
+}
+
+/// Exact output storage for the frame caller's cumulative admission.
 pub(crate) fn select_output_bytes(
     col: &Column,
     fill: Option<&FillScalar<'_, '_>>,
     mut keep_at: impl FnMut(usize) -> bool,
 ) -> PyResult<u128> {
-    let n = col.len();
-    let target = match fill {
-        Some(f) => f.target_dtype(col.dtype())?,
-        None => col.dtype(),
-    };
-    if let ColumnView::Str(buf, validity) = col.view() {
-        let fill_bytes = match fill {
-            Some(fill) => fill.text()?.map_or(0, |text| text.len() as u128),
-            None => 0,
-        };
-        let (off, _) = buf.buffers();
-        let off = off.as_slice();
-        let mut payload = 0u128;
-        let mut replaced = 0u128;
-        for i in 0..n {
-            if keep_at(i) {
-                if validity.is_valid(i) {
-                    payload = payload.saturating_add((off[i + 1] - off[i]) as u128);
-                }
-            } else {
-                replaced += 1;
-            }
-        }
-        payload = payload.saturating_add(replaced.saturating_mul(fill_bytes));
-        return Ok(volas_core::BufferKind::StrColumn {
-            rows: n,
-            spare_rows: 0,
-            payload_bytes: payload,
-            spare_bytes: 0,
-            validity: if validity.has_nulls() || fill.is_none() {
-                volas_core::ValiditySpec::Bitmap { rows: n }
-            } else {
-                volas_core::ValiditySpec::None
-            },
-        }
-        .bytes());
+    if let Some(fill) = fill {
+        fill.with_replacement(col.dtype(), |replacement| {
+            selection_peak_bytes(col, &replacement, &mut keep_at).map_err(pyerr)
+        })
+    } else {
+        selection_peak_bytes(col, &Replacement::Missing, &mut keep_at).map_err(pyerr)
     }
-    let nullable = matches!(target, DType::I64 | DType::I32 | DType::Bool);
-    Ok(volas_core::BufferKind::FixedColumn {
-        dtype: target,
-        rows: n,
-        spare: 0,
-        validity: if nullable && (col.has_missing() || fill.is_none()) {
-            volas_core::ValiditySpec::Bitmap { rows: n }
-        } else {
-            volas_core::ValiditySpec::None
-        },
-    }
-    .bytes())
 }
 
 /// Element-wise boolean logic -> bool Series (both operands coerced to bool).

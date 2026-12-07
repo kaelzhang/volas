@@ -1,12 +1,12 @@
 //! Admission for evaluation, carried states, and checkpoint replay.
 
 use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan, MemoryBudget, WorkspaceSlot};
-use volas_core::{Checkpoint, Result, StateWords, VolasError, dataframe::StateWordArena};
+use volas_core::{Result, VolasError};
 
 use crate::operands::Frame;
 use crate::types::{Ast, Bound, BoundNode, Command, Continuation, Node, UnaryOp};
 
-use super::anchor_plan::AnchorPlan;
+use super::anchor_plan::{AnchorPlan, direct_finite_inputs};
 
 #[derive(Clone, Copy)]
 pub(crate) enum ExecMode {
@@ -48,8 +48,7 @@ impl AnchorSchedule {
     pub(crate) fn range(
         self, node: &Ast, origin: usize, since: usize, done: usize, stop: usize, explicit: bool,
     ) -> (impl ExactSizeIterator<Item = usize>, AnchorPlan) {
-        let first = self.next_end(since, done).unwrap_or(usize::MAX).saturating_sub(origin);
-        let ends = (first..stop).step_by(self.spacing);
+        let (first, ends) = self.grid(origin, since, done, stop);
         let capture = if explicit {
             AnchorPlan::for_grid(node, first, self.spacing, ends.len(), true)
         } else {
@@ -58,6 +57,26 @@ impl AnchorSchedule {
         debug_assert!(explicit
             || capture.framed_words <= (ends.len() as u128).saturating_mul(self.max_framed_words as u128));
         (ends, capture)
+    }
+
+    pub(super) fn cache_range(
+        self, df: Frame<'_>, node: &Ast, stop: usize, explicit: bool,
+    ) -> (impl ExactSizeIterator<Item = usize> + use<>, AnchorPlan) {
+        let origin = df.origin();
+        let (first, ends) = self.grid(origin, origin, origin, stop);
+        let count = ends.len();
+        let capture = AnchorPlan::for_complete(df, node, count, ends.clone().next()).unwrap_or_else(|| {
+            if explicit { AnchorPlan::for_grid(node, first, self.spacing, count, true) }
+            else { AnchorPlan::for_periodic(node, count) }
+        });
+        debug_assert!(explicit
+            || capture.framed_words <= (count as u128).saturating_mul(self.max_framed_words as u128));
+        (ends, capture)
+    }
+
+    fn grid(self, origin: usize, since: usize, done: usize, stop: usize) -> (usize, std::iter::StepBy<std::ops::Range<usize>>) {
+        let first = self.next_end(since, done).unwrap_or(usize::MAX).saturating_sub(origin);
+        (first, (first..stop).step_by(self.spacing))
     }
 }
 
@@ -78,16 +97,14 @@ pub(crate) struct AdmittedDirective {
 
 impl DirectiveExecPlan {
     pub(crate) fn prepare(
-        df: Option<Frame<'_>>, node: &Ast, rows: usize, mode: ExecMode, mut capture: AnchorPlan,
+        df: Option<Frame<'_>>, node: &Ast, rows: usize, mode: ExecMode, capture: AnchorPlan,
         resident: u128,
     ) -> Self {
-        if let (ExecMode::ForCache { .. }, Some(df)) = (mode, df) {
-            if let Some(peak) = complete_capture_peak(df, node, rows, &mut capture) {
-                let output = rows as u128 * 8;
-                let mut layout = MaterializationPlan::new("directive working values", rows);
-                let workspace = layout.push_workspace(output, resident + peak - output);
-                return Self { layout, workspace, mark_count: capture.mark_count, capture };
-            }
+        if let Some(peak) = capture.complete_peak() {
+            let output = (rows as u128).saturating_mul(size_of::<f64>() as u128);
+            let mut layout = MaterializationPlan::new("directive working values", rows);
+            let workspace = layout.push_workspace(output, resident.saturating_add(peak.saturating_sub(output)));
+            return Self { layout, workspace, mark_count: capture.mark_count, capture };
         }
         let (peak, output) = row_storage(df, node.node(), node.continuation());
         let height = rows as u128;
@@ -225,192 +242,6 @@ impl DirectiveExecPlan {
             .map(|plan| plan.storage)
     }
 
-}
-
-/// A direct float64 input can establish the seeded, allocation-free gathering path
-/// before admission. Missing, converted and computed operands use the general plan.
-fn complete_smoothing(df: Frame<'_>, node: &Ast, rows: usize) -> Option<(usize, usize)> {
-    let Continuation::Own(cmd) = node.continuation() else { return None; };
-    let cmd = super::bound(cmd);
-    let super::recurrence::Codec::Smoothing(codec) = super::recurrence::codec(cmd.name, cmd.sub, cmd.args)? else { return None; };
-    if rows < crate::lookback::warm_span(crate::lookback::lookback(node)).saturating_add(2) { return None; }
-    if !direct_finite_inputs(df, &cmd) { return None; }
-    let kernel = codec.layout().snapshot_words;
-    let width = kernel + 7 + 2 * super::state::kept_from(&cmd, true);
-    Some((kernel, width))
-}
-
-fn direct_inputs(df: Frame<'_>, cmd: &super::BoundCommand<'_>, accept: impl Fn(&volas_core::Column) -> bool) -> bool {
-    cmd.spec.series.iter().enumerate().all(|(slot, default)| {
-        let name = match crate::exec::operand(cmd.series, slot) {
-            None => *default,
-            Some(Node::Data(name)) => name,
-            _ => return false,
-        };
-        df.column(name).is_ok_and(|column| column.as_f64().is_some() && accept(column))
-    })
-}
-
-pub(super) fn direct_finite_inputs(df: Frame<'_>, cmd: &super::BoundCommand<'_>) -> bool {
-    direct_inputs(df, cmd, |column| !column.has_nonfinite())
-}
-
-enum CaptureKernel {
-    AdxFallback,
-    T3Pair,
-    StochRsi,
-    StochMomentum,
-}
-
-/// The complete-input paths can bound the simultaneously live buffers of each
-/// phase. Other input layouts use the general plan (conversion, gather, scatter).
-fn complete_capture_peak(df: Frame<'_>, node: &Ast, rows: usize, capture: &mut AnchorPlan) -> Option<u128> {
-    let values = rows as u128 * 8;
-    let count = capture.mark_count;
-    let marks = count as u128 * 8;
-    if let Some((kernel, width)) = complete_smoothing(df, node, rows) {
-        capture.uniform_width = Some(width);
-        return Some(values + complete_smoothing_peak(count, kernel, width));
-    }
-    if let Continuation::Chain(chain) = node.continuation() {
-        return complete_smoothing_chain_peak(df, rows, count, chain);
-    }
-    let Continuation::Own(cmd) = node.continuation() else { return None; };
-    let cmd = super::bound(cmd);
-    let owner = match (cmd.name, cmd.sub) {
-        ("adx", None) => CaptureKernel::AdxFallback,
-        ("apo", None) if cmd.args[2].as_usize() == 8 && cmd.args[..2].iter().all(|p| p.as_usize() > 1) => CaptureKernel::T3Pair,
-        ("stochrsi", Some("k")) => CaptureKernel::StochRsi,
-        ("stoch_momentum", None) => CaptureKernel::StochMomentum,
-        _ => return None,
-    };
-    let head = crate::lookback::warm_span(crate::lookback::lookback(node));
-    if rows < head.saturating_add(2) || !direct_finite_inputs(df, &cmd) { return None; }
-    use volas_compute::raw::indicators::MaStage;
-    use volas_numeric::scale::ScaledState;
-    let kernel = match owner {
-        CaptureKernel::AdxFallback => ScaledState::<3>::WORDS + 1,
-        _ => super::anchor_plan::kernel_max_len(&cmd)?,
-    };
-    let width = usize::try_from(super::anchor_plan::framed_seeded_words(&cmd, true, kernel as u128)).ok()?;
-    let framed = width as u128 * 8;
-    let kernel = kernel as u128 * 8;
-    let (open, seal) = checkpoint_storage(count, width);
-    let raw = count as u128 * (kernel + kernel_row_bytes());
-    let working = match owner {
-        CaptureKernel::AdxFallback => {
-            // The finite-input fallback borrows the head inputs. Its short
-            // output can coexist with the resized output, before the arena opens.
-            let resize = head as u128 * 8 + framed;
-            resize.max(open + 3 * framed + kernel).max(seal + 3 * framed)
-        }
-        CaptureKernel::T3Pair => {
-            if !direct_inputs(df, &cmd, |column| column.input_fact().is_bounded()) { return None; }
-            let pair = super::window::averages(cmd.name, cmd.sub, cmd.args)?;
-            let fast = compact_ma_capture(count, pair.fast.capture_kernel_words());
-            let slow = compact_ma_capture(count, pair.slow.capture_kernel_words());
-            let stages = fast + slow;
-            // Both T3 passes produce their values in a single traversal. The
-            // slow stage reads alongside the fast output, then subtraction
-            // leaves just the result and two compact snapshot sinks.
-            marks + stages + values.max(open.max(seal) + 2 * framed)
-        }
-        CaptureKernel::StochRsi => {
-            let kernel_rsi = ScaledState::<2>::WORDS as u128 * 8;
-            let rsi_raw = count as u128 * (kernel_row_bytes() + kernel_rsi.max(32));
-            let suffix = cmd.args[1].as_usize() as u128 * 16;
-            let rolling = values + suffix + rsi_raw + 2 * kernel_rsi;
-            // The transformed arena grows from its initial four words per
-            // mark while the old RSI arena is still live.
-            let append_ring = values + 2 * kernel + rsi_raw + raw + count as u128 * 32;
-            let framing = raw + open + 2 * kernel;
-            marks + rolling.max(append_ring).max(framing).max(seal + 2 * framed)
-        }
-        CaptureKernel::StochMomentum => {
-            let stage = MaStage::ema(cmd.args[1].as_usize());
-            let stage_words = stage.state_len() as u128 * 8;
-            let compact = compact_ma_capture(count, stage.capture_kernel_words());
-            let stages = 4 * (count as u128 * (stage_words + kernel_row_bytes() + 8) + 2 * stage_words);
-            // Both extrema and the lagging series stay live while a stage
-            // scatters its short output into a full-sized allocation.
-            let compute = 5 * values + stages + compact + count as u128 * (kernel_row_bytes() + 40);
-            let compose = stages + 2 * raw + 2 * kernel;
-            let framing = raw + open + 2 * kernel;
-            marks + compute.max(compose).max(framing).max(seal + 2 * framed)
-        }
-    };
-    capture.uniform_width = Some(width);
-    Some(values + marks + working + 512)
-}
-
-fn kernel_row_bytes() -> u128 {
-    size_of::<(usize, std::ops::Range<usize>)>() as u128
-}
-
-fn compact_ma_capture(count: usize, width: usize) -> u128 {
-    // The previous raw word allocation may still live during an arena growth.
-    (count as u128 + 2) * width as u128 * 8
-        + count as u128 * (kernel_row_bytes() + 16)
-        + count as u128 * width as u128 * 8
-}
-
-/// Arena live while writing, and peak while sealing or publishing it.
-fn checkpoint_storage(count: usize, width: usize) -> (u128, u128) {
-    let n = count as u128;
-    let (open, sealed) = StateWordArena::uniform_bytes(count, width);
-    let rows = n * 8;
-    let handles = n * size_of::<StateWords>() as u128;
-    let entries = n * size_of::<(usize, StateWords)>() as u128;
-    let points = n * size_of::<Checkpoint>() as u128;
-    (open + rows, (open + rows + handles)
-        .max(sealed + rows + handles + entries).max(sealed + entries + points))
-}
-
-fn complete_smoothing_chain_peak(df: Frame<'_>, rows: usize, count: usize, chain: &crate::types::ChainPlan) -> Option<u128> {
-    let [own] = chain.nodes.as_slice() else { return None; };
-    let (kernel, child_width) = complete_smoothing(df, own, rows)?;
-    let Node::Binary { left, op, right } = chain.top.as_ref() else { return None; };
-    let slot = |node: &BoundNode| matches!(node, Node::Command(cmd) if cmd.args.slot == Some(0));
-    let scalar = |node: &BoundNode| matches!(node, Node::Scalar(_));
-    if !op.is_arithmetic() || !(slot(left) && scalar(right) || scalar(left) && slot(right)) { return None; }
-    let values = rows as u128 * 8;
-    let marks = count as u128 * 8;
-    let width = chain.span + child_width + 2;
-    let endpoints = 2 * width as u128 * 8;
-    let (initial, _) = checkpoint_storage(count, 1);
-    let (open, seal) = checkpoint_storage(count, width);
-    let (_, child_seal) = checkpoint_storage(count, child_width);
-    let (_, child_retained) = StateWordArena::uniform_bytes(count, child_width);
-    let entries = count as u128 * size_of::<(usize, StateWords)>() as u128;
-    let child = complete_smoothing_peak(count, kernel, child_width).max(child_seal + 2 * child_width as u128 * 8);
-    let compose = initial + child_retained + entries + marks + open + endpoints;
-    // The final expression creates a slot copy, the literal column and output.
-    let top = 3 * values + open + endpoints;
-    Some(values + marks + child.max(compose).max(top).max(seal + endpoints)
-        + size_of::<volas_core::Column>() as u128 + 512)
-}
-
-fn complete_smoothing_peak(count: usize, kernel: usize, width: usize) -> u128 {
-    let marks = count as u128 * size_of::<usize>() as u128;
-    let raw = count as u128 * kernel as u128 * 8;
-    let raw_rows = count as u128 * size_of::<(usize, std::ops::Range<usize>)>() as u128;
-    let terminals = 2 * kernel as u128 * 8;
-    let framed_terminals = 2 * width as u128 * 8;
-    let (open, sealed) = StateWordArena::uniform_bytes(count, width);
-    let states = count as u128 * size_of::<StateWords>() as u128;
-    let entries = count as u128 * size_of::<(usize, StateWords)>() as u128;
-    let points = count as u128 * size_of::<Checkpoint>() as u128;
-    // Keep the old allocation live across a moving realloc. Phases share the
-    // result values and the original marks, while the kernel marks, the open
-    // arena directory and the published checkpoint table have shorter lifetimes.
-    let kernel_pass = 2 * marks + raw_rows + raw + raw.saturating_sub(kernel as u128 * 8) + terminals;
-    let framing = 2 * marks + raw_rows + raw + terminals + open;
-    let sealing = 2 * marks + framed_terminals + (open + states).max(sealed + states + entries);
-    let publication = framed_terminals + sealed + entries + points;
-    // The two capacity ledgers and the output's shared header are small,
-    // fixed allocations outside the data-buffer workspace.
-    const HEADER_SLACK: u128 = 512;
-    marks + kernel_pass.max(framing).max(sealing).max(publication) + HEADER_SLACK
 }
 
 // Gathering holds a position map and one input copy per read. Nested commands

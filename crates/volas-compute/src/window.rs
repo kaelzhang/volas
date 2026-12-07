@@ -6,17 +6,17 @@
 //! once the window holds at least `min_periods` present values — exactly
 //! pandas's window model. `window == usize::MAX` is an expanding window.
 //!
-//! All kernels take `&[f64]` (the python layer funnels int/bool, and routes the
-//! dtype-preserving members `first` / `last` / `count` / `nunique` through the
-//! position / count kernels instead).
+//! Slice kernels are shared with the admitted column requests.
 
 mod moments;
+mod operation;
 mod order;
 mod pair;
 mod params;
 mod range;
 mod ewm;
-pub use ewm::{ewm_corr, ewm_cov, ewm_mean, ewm_std, ewm_var};
+pub use ewm::{EwmMetric, ewm_corr, ewm_cov, ewm_mean, ewm_std, ewm_sum, ewm_var};
+pub use operation::{WindowMetric, WindowRequest};
 pub use params::{validate_alpha, validate_quantile, validate_rank, validate_window, WindowError};
 use params::validate_pair;
 
@@ -105,11 +105,11 @@ fn present_sums_at<const K: usize>(
     terms: impl Fn(f64) -> [f64; K],
     mut read: impl FnMut(usize, &[Csum; K], usize) -> Option<f64>,
     finish: impl FnOnce(usize, &mut Vec<f64>),
+    mut out: Vec<f64>,
 ) -> Vec<f64> {
     let rolling = window != usize::MAX;
     let mut sums = [Csum::default(); K];
     let mut count = 0usize;
-    let mut out = Vec::with_capacity(data.len());
     for i in 0..data.len() {
         if rolling && i >= window {
             let x = data[i - window];
@@ -154,22 +154,31 @@ fn present_sums_at<const K: usize>(
 /// finite ones; missing inputs are skipped.
 pub fn sum(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
-    Ok(present_sums_at(
+    Ok(sum_into(data, window, min_periods, Vec::with_capacity(data.len())))
+}
+
+fn sum_into(data: &[f64], window: usize, min_periods: usize, out: Vec<f64>) -> Vec<f64> {
+    present_sums_at(
         data,
         window,
         min_periods,
         |x| [x],
         |_, [s], _| Some(s.value()),
         |start, out| range::finish_sum(data, window, min_periods, start, out),
-    ))
+        out,
+    )
 }
 
-volas_numeric::fma_dispatch! {
 /// Rolling / expanding mean of the present values (pandas `mean`): the exact sum over
 /// the count ([`Csum::mean`] — a flat window has its value as mean).
 pub fn mean(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
-    Ok(present_sums_at(
+    Ok(mean_into(data, window, min_periods, Vec::with_capacity(data.len())))
+}
+
+volas_numeric::fma_dispatch! {
+fn mean_into(data: &[f64], window: usize, min_periods: usize, out: Vec<f64>) -> Vec<f64> {
+    present_sums_at(
         data,
         window,
         min_periods,
@@ -180,16 +189,23 @@ pub fn mean(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>,
             mean.is_finite().then_some(mean)
         },
         |start, out| range::finish_mean(data, window, min_periods, start, out),
-    ))
+        out,
+    )
 }
 }
 
 // --- min / max (monotonic deque, O(n)) ---------------------------------------
 
-fn extremum(data: &[f64], window: usize, min_periods: usize, is_min: bool) -> Vec<f64> {
+fn extremum(
+    data: &[f64],
+    window: usize,
+    min_periods: usize,
+    is_min: bool,
+    mut out: Vec<f64>,
+    mut deque: std::collections::VecDeque<usize>,
+) -> Vec<f64> {
     let n = data.len();
-    let mut out = vec![f64::NAN; n];
-    let mut deque: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    out.resize(n, f64::NAN);
     let better = |a: f64, b: f64| if is_min { a <= b } else { a >= b };
     let mut nobs = 0usize;
     for i in 0..n {
@@ -224,13 +240,13 @@ fn extremum(data: &[f64], window: usize, min_periods: usize, is_min: bool) -> Ve
 /// Rolling / expanding minimum (pandas `min`).
 pub fn min(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
-    Ok(extremum(data, window, min_periods, true))
+    Ok(extremum(data, window, min_periods, true, Vec::with_capacity(data.len()), Default::default()))
 }
 
 /// Rolling / expanding maximum (pandas `max`).
 pub fn max(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
-    Ok(extremum(data, window, min_periods, false))
+    Ok(extremum(data, window, min_periods, false, Vec::with_capacity(data.len()), Default::default()))
 }
 
 // --- dispersion / moments -----------------------------------------------------
@@ -267,7 +283,7 @@ volas_numeric::fma_dispatch! {
 /// sums ([`volas_numeric::window`]), rebuilding at most once per window length
 /// (doubling segments for expanding windows). `read(variance, count)` is the statistic,
 /// of degree `degree` in the data (2 a variance, 1 a standard deviation or error).
-fn present_var(data: &[f64], window: usize, min_periods: usize, ddof: usize, degree: u8, read: impl Fn(f64, usize) -> f64) -> Vec<f64> {
+fn present_var(data: &[f64], window: usize, min_periods: usize, ddof: usize, degree: u8, read: impl Fn(f64, usize) -> f64, out: Vec<f64>) -> Vec<f64> {
     let mut run = volas_numeric::window::FlatRun::default();
     present_sums_at(
         data,
@@ -292,6 +308,7 @@ fn present_var(data: &[f64], window: usize, min_periods: usize, ddof: usize, deg
             Some(read(moment / (nf * (n - ddof) as f64), n))
         },
         |start, out| range::finish_var(data, window, min_periods, (ddof, degree), start, &read, out),
+        out,
     )
 }
 }
@@ -299,19 +316,19 @@ fn present_var(data: &[f64], window: usize, min_periods: usize, ddof: usize, deg
 /// Rolling / expanding sample variance (pandas `var`, default ddof=1).
 pub fn var(data: &[f64], window: usize, min_periods: usize, ddof: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
-    Ok(present_var(data, window, min_periods, ddof, 2, |v, _| v))
+    Ok(present_var(data, window, min_periods, ddof, 2, |v, _| v, Vec::with_capacity(data.len())))
 }
 
 /// Rolling / expanding standard deviation (pandas `std`).
 pub fn std(data: &[f64], window: usize, min_periods: usize, ddof: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
-    Ok(present_var(data, window, min_periods, ddof, 1, |v, _| v.sqrt()))
+    Ok(present_var(data, window, min_periods, ddof, 1, |v, _| v.sqrt(), Vec::with_capacity(data.len())))
 }
 
 /// Standard error of the mean (pandas `sem`): `std(ddof) / sqrt(count)`.
 pub fn sem(data: &[f64], window: usize, min_periods: usize, ddof: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
-    Ok(present_var(data, window, min_periods, ddof, 1, |v, n| (v / n as f64).sqrt()))
+    Ok(present_var(data, window, min_periods, ddof, 1, |v, n| (v / n as f64).sqrt(), Vec::with_capacity(data.len())))
 }
 
 /// Mean absolute deviation about the window mean (TradingView `ta.dev`):
@@ -324,8 +341,42 @@ pub fn dev(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, 
 
 #[inline(always)]
 fn abs_dev(rows: &[f64]) -> f64 {
-    let center = window_center(rows);
-    rows.iter().map(|&x| center.deviation(x).abs()).sum::<f64>() / rows.len() as f64
+    let count = rows.len() as f64;
+    let total = Csum::of(rows.iter().copied());
+    if !total.is_exact() {
+        return range::abs_dev_of(rows);
+    }
+    let center = Center::from_sum(total.words(), count);
+    checked_absolute_deviations(rows.iter().copied(), center)
+        .map_or_else(|| range::abs_dev_of(rows), |s| s.mean(count))
+}
+
+/// Sum absolute deviations from a two-word mean. Carry both subtraction
+/// residuals and reject bounds that can affect the final rounded mean.
+pub(crate) fn checked_absolute_deviations(
+    values: impl Iterator<Item = f64>,
+    center: Center,
+) -> Option<Csum> {
+    use volas_numeric::ieee::two_diff;
+
+    let mut sum = Csum::default();
+    let mut count = 0usize;
+    for value in values {
+        let (diff, err) = two_diff(value, center.high());
+        let (deviation, tail) = two_diff(diff, center.low());
+        let (deviation, residual) = two_diff(deviation, -err);
+        let sign = 1.0_f64.copysign(if deviation == 0.0 { tail + residual } else { deviation });
+        sum.add(sign * deviation);
+        sum.add(sign * residual);
+        sum.add(sign * tail);
+        count += 1;
+    }
+    let total = sum.value();
+    // The remaining rounding of the center's low word contributes at most
+    // one ulp of that word per term, by the Lipschitz bound for |x - center|.
+    let bound = (center.low().abs().next_up() - center.low().abs()) * count as f64;
+    (sum.is_exact() && total.is_normal() && bound <= (total.next_up() - total) * 0.125)
+        .then_some(sum)
 }
 
 /// Rolling mode (TradingView `ta.mode`): the most frequent present value; ties
@@ -439,27 +490,30 @@ pub fn rank_padded(
     validate_rank(method)?;
     if data_len > data.len() || (data_len == 0 && !data.is_empty()) { return Err(WindowError::Padding); }
     Ok(order::slide::<false, false>(data, window, min_periods, |s, i| {
-        let x = data[i.min(data_len.saturating_sub(1))];
-        if crate::missing::is_missing(x) {
-            return f64::NAN;
-        }
-        let (below, through) = s.ranks(x);
-        let (lo, hi) = if ascending {
-            (below + 1, through)
-        } else {
-            (s.len() - through + 1, s.len() - below)
-        };
-        let r = match method {
-            "min" => lo as f64,
-            "max" => hi as f64,
-            _ => (lo + hi) as f64 / 2.0, // "average" (validated by the caller)
-        };
-        if pct {
-            r / s.len() as f64
-        } else {
-            r
-        }
+        rank_value(s, data[i.min(data_len.saturating_sub(1))], method, ascending, pct)
     }))
+}
+
+fn rank_value(s: &order::Order, x: f64, method: &str, ascending: bool, pct: bool) -> f64 {
+    if crate::missing::is_missing(x) {
+        return f64::NAN;
+    }
+    let (below, through) = s.ranks(x);
+    let (lo, hi) = if ascending {
+        (below + 1, through)
+    } else {
+        (s.len() - through + 1, s.len() - below)
+    };
+    let r = match method {
+        "min" => lo as f64,
+        "max" => hi as f64,
+        _ => (lo + hi) as f64 / 2.0, // "average" (validated by the caller)
+    };
+    if pct {
+        r / s.len() as f64
+    } else {
+        r
+    }
 }
 
 /// The hash key of a present value under NUMERIC equality: `0.0` and `-0.0` are
@@ -476,35 +530,38 @@ fn value_key(x: f64) -> u64 {
 /// Count of distinct present values per window (pandas `nunique`).
 pub fn nunique(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
-    Ok({
-        let n = data.len();
-        let mut out = vec![f64::NAN; n];
-        let mut counts: HashMap<u64, usize> = HashMap::new();
-        let mut nobs = 0usize;
-        for i in 0..n {
-            if window != usize::MAX && i >= window {
-                let leaving = data[i - window];
-                if !crate::missing::is_missing(leaving) {
-                    nobs -= 1;
-                    let k = value_key(leaving);
-                    let c = counts.get_mut(&k).expect("leaving value was inserted");
-                    *c -= 1;
-                    if *c == 0 {
-                        counts.remove(&k);
-                    }
+    Ok(nunique_into(data, window, min_periods, Vec::with_capacity(data.len()), HashMap::new()))
+}
+
+fn nunique_into(
+    data: &[f64], window: usize, min_periods: usize, mut out: Vec<f64>, mut counts: HashMap<u64, usize>,
+) -> Vec<f64> {
+    let n = data.len();
+    out.resize(n, f64::NAN);
+    let mut nobs = 0usize;
+    for i in 0..n {
+        if window != usize::MAX && i >= window {
+            let leaving = data[i - window];
+            if !crate::missing::is_missing(leaving) {
+                nobs -= 1;
+                let k = value_key(leaving);
+                let c = counts.get_mut(&k).expect("leaving value was inserted");
+                *c -= 1;
+                if *c == 0 {
+                    counts.remove(&k);
                 }
             }
-            let x = data[i];
-            if !crate::missing::is_missing(x) {
-                nobs += 1;
-                *counts.entry(value_key(x)).or_insert(0) += 1;
-            }
-            if nobs >= min_periods {
-                out[i] = counts.len() as f64;
-            }
         }
-        out
-    })
+        let x = data[i];
+        if !crate::missing::is_missing(x) {
+            nobs += 1;
+            *counts.entry(value_key(x)).or_insert(0) += 1;
+        }
+        if nobs >= min_periods {
+            out[i] = counts.len() as f64;
+        }
+    }
+    out
 }
 
 /// Position of the first / last PRESENT value in each window (`None` below
@@ -549,74 +606,6 @@ pub fn corr(x: &[f64], y: &[f64], window: usize, min_periods: usize) -> Result<V
     validate_window(window, min_periods)?;
     validate_pair(x, y)?;
     Ok(pair::slide(x, y, window, min_periods, volas_numeric::window::PairStatistic::Correlation))
-}
-
-// --- exponentially weighted ----------------------------------------------------
-
-/// pandas `ewm(...).sum()` — the un-normalized weighted sum
-/// (`adjust=True` only; pandas raises for `adjust=False`, and so does the caller).
-pub fn ewm_sum(data: &[f64], alpha: f64, ignore_na: bool, min_periods: usize) -> Result<Vec<f64>, WindowError> {
-    validate_alpha(alpha)?;
-    let decay = 1.0 - alpha;
-    let minimum = min_periods.max(1);
-    let mut s = f64::NAN;
-    let mut nobs = 0usize;
-    let mut out: Vec<_> = data.iter().map(|&x| {
-        let is_obs = !crate::missing::is_missing(x);
-        nobs += is_obs as usize;
-        if !s.is_nan() {
-            if is_obs || !ignore_na {
-                s *= decay;
-                if is_obs {
-                    s += x;
-                }
-            }
-        } else if is_obs {
-            s = x;
-        }
-        if nobs >= minimum { s } else { f64::NAN }
-    }).collect();
-    // Nonzero decay cannot clear a plain infinity. Zero decay cannot create one.
-    if s.is_infinite() {
-        ewm_sum_recover(data, decay, ignore_na, minimum, &mut out);
-    }
-    Ok(out)
-}
-
-#[cold]
-#[inline(never)]
-fn ewm_sum_recover(data: &[f64], decay: f64, ignore_na: bool, minimum: usize, out: &mut [f64]) {
-    use volas_numeric::wide::Wide;
-
-    let wide_decay = Wide::of(decay);
-    let mut wide = Wide::of(0.0);
-    let mut sum = f64::NAN;
-    let mut nobs = 0;
-    for (&x, slot) in data.iter().zip(out) {
-        let is_obs = !crate::missing::is_missing(x);
-        nobs += is_obs as usize;
-        if is_obs || !ignore_na {
-            if sum.is_infinite() {
-                wide = wide * wide_decay;
-                if is_obs {
-                    wide = wide + Wide::of(x);
-                }
-                sum = wide.value();
-            } else if !sum.is_nan() {
-                sum *= decay;
-                if is_obs {
-                    let next = sum + x;
-                    if next.is_infinite() {
-                        wide = Wide::of(sum) + Wide::of(x);
-                    }
-                    sum = next;
-                }
-            } else if is_obs {
-                sum = x;
-            }
-        }
-        *slot = if nobs >= minimum { sum } else { f64::NAN };
-    }
 }
 
 #[cfg(test)]

@@ -5,7 +5,8 @@ use std::sync::Arc;
 use crate::column::Column;
 use crate::dtype::DType;
 use crate::error::{Result, VolasError};
-use crate::index::Index;
+use crate::index::{Index, IndexKind};
+use crate::materialization::{BufferKind, Lifetime, MaterializationPlan, MemoryBudget, SharingMode};
 
 /// A one-dimensional, named, indexed column with opaque structure.
 ///
@@ -90,6 +91,50 @@ impl Series {
         self.data.scatter(positions, values)
     }
 
+    /// Drop missing values and preserve the labels at the retained positions.
+    pub fn drop_missing(&self, budget: &mut MemoryBudget) -> Result<Self> {
+        let positions = || (0..self.len()).filter(|&i| self.data.is_valid(i));
+        let count = positions().count();
+        if count == self.len() {
+            return Ok(self.clone());
+        }
+        let rows = RetainedRows { positions: positions(), remaining: count };
+        let data_kind = self.data.optional_gather_kind(rows.clone().map(Some));
+        let (index_rows, payload) = match self.index.kind() {
+            IndexKind::Str(values) => (count + 1, positions().map(|i| values.get(i).len() as u128).sum()),
+            _ => (count, 0),
+        };
+        let index_kind = BufferKind::IndexStorage {
+            rows: index_rows,
+            spare_rows: 0,
+            elem_bytes: size_of::<i64>(),
+            str_payload: payload,
+            str_spare: 0,
+        };
+        let mut plan = MaterializationPlan::new("drop missing series bytes", count);
+        let data_slot = plan.push(data_kind, SharingMode::Owned, Lifetime::Persistent);
+        let index_slot = plan.push(index_kind, SharingMode::Owned, Lifetime::Persistent);
+        let position_slot = plan.push(
+            BufferKind::RawWords { count, elem_bytes: size_of::<usize>() },
+            SharingMode::Owned,
+            Lifetime::Transient { stage: 0 },
+        );
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
+        let mut retained = admitted.alloc_vec(position_slot, count)?;
+        retained.extend(rows);
+        let checked_index_kind = self.index.validate_take(&retained)?;
+        debug_assert_eq!(checked_index_kind, index_kind);
+        let index = self.index.take_admitted(&retained, &mut admitted, index_slot)?;
+        let data = self.data.optional_gather_admitted(
+            retained.iter().copied().map(Some), data_kind, &mut admitted, data_slot,
+        )?;
+        admitted.finish();
+        let result = Self::new(self.name.clone(), data, Arc::new(index))?;
+        scope.commit();
+        Ok(result)
+    }
+
     /// Rows where `mask` is `true`, as a new Series (pandas `s[bool_mask]`).
     /// Surviving index labels are preserved (a `RangeIndex` becomes `Int64`).
     pub fn filter_mask(&self, mask: &[bool]) -> Result<Series> {
@@ -109,6 +154,28 @@ impl Series {
         Series::new(self.name.clone(), self.data.take(&idx)?, index)
     }
 }
+
+#[derive(Clone)]
+struct RetainedRows<I> {
+    positions: I,
+    remaining: usize,
+}
+
+impl<I: Iterator<Item = usize>> Iterator for RetainedRows<I> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        let position = self.positions.next()?;
+        self.remaining -= 1;
+        Some(position)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl<I: Iterator<Item = usize>> ExactSizeIterator for RetainedRows<I> {}
 
 /// Formatting an invalid shape must not enlarge the successful constructor path.
 #[cold]

@@ -586,14 +586,16 @@ fn paired_entry_guards_match_across_raw_and_complete_wrappers() {
     // 5. raw::*_resume rejects from == 0 and complete::*_resume_one rejects [NaN, NaN] at row 1
     let missing2 = [f64::NAN, f64::NAN];
     let vol2 = [100.0, 100.0];
-    let mut next3 = [42.0; 3];
+    let mut index_next = [42.0; 5];
     let mut next4 = [42.0; 4];
     let mut next7 = [42.0; 7];
     let mut out = Vec::new();
     assert!(raw::efi_resume(&xs, &xs, 2, 0, &[1.0, 0.0, 0.0, 10.0], &mut out).is_none());
-    assert!(raw::nvi_resume(&xs, &xs, 0, &[1000.0, 10.0, 10.0], &mut out).is_none());
+    assert!(raw::nvi_resume(&xs, &xs, 0, &[1.953125, 9.0, 0.0, 10.0, 10.0], &mut out).is_none());
+    assert!(out.is_empty());
     assert!(raw::obv_resume(&xs, &xs, 0, &[0.0, 0.0, 0.0, 10.0], &mut out).is_none());
-    assert!(raw::pvi_resume(&xs, &xs, 0, &[1000.0, 10.0, 10.0], &mut out).is_none());
+    assert!(raw::pvi_resume(&xs, &xs, 0, &[1.953125, 9.0, 0.0, 10.0, 10.0], &mut out).is_none());
+    assert!(out.is_empty());
     assert!(raw::pvt_resume(&xs, &xs, 0, &[0.0, 0.0, 0.0, 10.0], &mut out).is_none());
     assert!(raw::tsi_resume(&xs, 2, 2, 0, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0], &mut out).is_none());
     assert!(raw::wad_resume(&xs, &xs, &xs, 0, &[0.0, 0.0, 0.0, 10.0], &mut out).is_none());
@@ -601,9 +603,11 @@ fn paired_entry_guards_match_across_raw_and_complete_wrappers() {
     assert!(raw::asi_resume_one(&xs, &xs, &xs, &xs, 3.0, 0, &[0.0, 0.0, 10.0, 10.0], &mut next4).is_none());
 
     assert!(complete::efi_resume_one(&missing2, &vol2, 2, 1, &[1.0, 0.0, 0.0, 10.0], &mut next4).is_none());
-    assert!(complete::nvi_resume_one(&missing2, &vol2, 1, &[1000.0, 10.0, 10.0], &mut next3).is_none());
+    assert!(complete::nvi_resume_one(&missing2, &vol2, 1, &[1.953125, 9.0, 0.0, 10.0, 10.0], &mut index_next).is_none());
+    assert_eq!(index_next, [42.0; 5]);
     assert!(complete::obv_resume_one(&missing2, &vol2, 1, &[0.0, 0.0, 0.0, 10.0], &mut next4).is_none());
-    assert!(complete::pvi_resume_one(&missing2, &vol2, 1, &[1000.0, 10.0, 10.0], &mut next3).is_none());
+    assert!(complete::pvi_resume_one(&missing2, &vol2, 1, &[1.953125, 9.0, 0.0, 10.0, 10.0], &mut index_next).is_none());
+    assert_eq!(index_next, [42.0; 5]);
     assert!(complete::pvt_resume_one(&missing2, &vol2, 1, &[0.0, 0.0, 0.0, 10.0], &mut next4).is_none());
     assert!(complete::tsi_resume_one(&missing2, 2, 2, 1, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0], &mut next7).is_none());
     assert!(complete::wad_resume_one(&missing2, &missing2, &missing2, 1, &[0.0, 0.0, 0.0, 10.0], &mut next4).is_none());

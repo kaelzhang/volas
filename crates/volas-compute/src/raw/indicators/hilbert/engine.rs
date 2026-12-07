@@ -3,8 +3,9 @@
 //! DC-phase accumulator, and the per-bar core (`ht_core`) every HT indicator
 //! derives from. Internal to the `hilbert` module (items are `pub(super)`).
 
-use volas_numeric::ieee::{MOMENT_LOWEST, ORDINARY_HIGH, ORDINARY_LOW};
+use volas_numeric::ieee::{BinaryScale, MOMENT_LOWEST, below_floor, is_ordinary, shift};
 use volas_numeric::scale::ScalePower;
+use volas_numeric::wide::Wide;
 use std::f64::consts::PI;
 use std::sync::OnceLock;
 
@@ -54,10 +55,10 @@ impl HilbertVar {
         self.prev_in_even = shift(self.prev_in_even);
     }
 
-    fn within(&self, limit: f64) -> bool {
+    fn words_fit(&self, fits: impl Fn(f64) -> bool) -> bool {
         self.odd.into_iter().chain(self.even)
             .chain([self.prev_odd, self.prev_even, self.prev_in_odd, self.prev_in_even])
-            .all(|w| w.abs() < limit)
+            .all(fits)
     }
 
     /// Transform `input` for the current bar, updating this channel's state in
@@ -175,7 +176,7 @@ pub(super) struct HtBar {
     /// Quadrature component `Q1`.
     pub(super) q1: f64,
     /// Units of the price-valued fields, and whether this bar changed those units.
-    pub(super) lowered: ScalePower,
+    pub(super) price_units: ScalePower,
     pub(super) scale_change: i32,
 }
 
@@ -190,7 +191,7 @@ pub(super) struct HtBar {
 /// Layout for [`HtCoreState::serialize`] / [`HtCoreState::deserialize`]
 /// (`CORE_STATE_LEN` words): `sub sum trailing | hilbert_idx even | detrender(10)
 /// q1v(10) ji(10) jq(10) | period smooth_period prev_i2 prev_q2 re im |
-/// i1_odd_prev3 i1_even_prev3 i1_odd_prev2 i1_even_prev2 | quiet careful spread(2) lowered(2)`. The WMA's price index is
+/// i1_odd_prev3 i1_even_prev3 i1_odd_prev2 i1_even_prev2 | quiet spread_present spread(2) price_scale(2)`. The WMA's price index is
 /// reconstructed from `today` (`price[today-3]`), never stored, so it stays correct
 /// after a head-dropping slice rebases the price array. The even/odd alternation is
 /// carried (`even`), not read off `today`: it counts the series' own bars, so the
@@ -217,52 +218,33 @@ pub(super) struct HtCoreState {
     /// The power of two `re` / `im` are carried scaled down by, `2^(2·spread)` (see
     /// [`HtCoreState::discriminate`]): `0` while the transform's terms are ordinary.
     spread: ScalePower,
-    /// The power of two the prices this core reads are lowered by — `0`, or
-    /// [`ScalePower::LOWERED`] after the first price above `2^1000`.
-    lowered: ScalePower,
-    /// Consecutive bars inside the upper bound in the lowered state.
+    /// Signed units of the live WMA and delay channels.
+    price_units: ScalePower,
+    /// Consecutive bars whose prices can be lifted without overflowing the phase history.
     quiet: usize,
-    /// Whether the discriminator follows its terms' magnitudes
-    /// ([`HtCoreState::discriminate`]): only for prices it reads that are not all
-    /// ordinary (zero or in `[2⁻³⁸⁰, 2⁴⁸⁰]`, [`volas_numeric::ieee::slice_is_ordinary`]).
-    careful: bool,
 }
 
 /// Number of words in a serialized core (see the layout on [`HtCoreState`]).
 const CORE_SCALE_OFFSET: usize = 3 + 1 + 1 + 40 + 6 + 4 + 2;
 pub(super) const CORE_STATE_LEN: usize = CORE_SCALE_OFFSET + 2 * ScalePower::WORDS;
 
-/// A price above `2^1000` can overflow the smoother, channels or DFT. Lower the
-/// live state and its subsequent inputs, then raise each price-valued output.
 const SPREAD_LIMIT: i32 = 1100;
-pub(super) const PRICE_HIGH: f64 = f64::from_bits((1023 + 1000) << 52);
+/// Reserve headroom for the smoother, delay channels and phase sums.
+const PRICE_HIGH: f64 = f64::from_bits((1023 + 1000) << 52);
 const PRICE_HISTORY: usize = SMOOTH_PRICE_SIZE + 4;
+const SMALL_PRICE_SCALE: ScalePower = ScalePower::from_exponent(512);
+const LIFT_LIMIT: f64 = f64::from_bits((1023 + 1000 - 512) << 52);
 
 impl HtCoreState {
     /// Seed the core from the first `start` bars (the WMA unrolled warm-up: 3 priming
     /// bars, then `start - 3` discarded pushes), leaving the state positioned to
     /// [`step`](Self::step) bar `start` — [`PERIOD_START`] or [`PHASE_START`], as the
     /// TA-Lib function of the family primes it. Requires `price.len() > start`.
-    pub(super) fn seed<const CAREFUL: bool>(price: &[f64], start: usize) -> Self {
-        let last_high = |rows: &[f64]| rows.iter().rposition(|x| x.abs() > PRICE_HIGH);
-        let mut lowered = if CAREFUL && last_high(&price[..3]).is_some() { ScalePower::LOWERED } else { ScalePower::PLAIN };
-        // WMA price-smoother seed (mirrors TA_WMA's unrolled initialisation).
-        let [x, y, z] = [price[0], price[1], price[2]].map(|x| lowered.input(x));
-        let mut wma = PriceWma {
-            sub: (x + y) + z,
-            sum: (x + y * 2.0) + z * 3.0,
-            trailing: 0.0,
-        };
-        // The discarded warm-up pushes (bars `3..start`); each loads `price[bar-3]`.
-        for bar in 3..start {
-            if CAREFUL && lowered.is_plain() && price[bar].abs() > PRICE_HIGH {
-                wma.rescale(volas_numeric::scale::lower);
-                lowered = ScalePower::LOWERED;
-            }
-            let _ = wma.push(lowered.input(price[bar]), lowered.input(price[bar - 3]));
-        }
-        HtCoreState {
-            wma,
+    // The const selector remains on the private test seam. Both values run
+    // the same causal transition.
+    pub(super) fn seed<const _CAREFUL: bool>(price: &[f64], start: usize) -> Self {
+        let mut core = HtCoreState {
+            wma: PriceWma { sub: 0.0, sum: 0.0, trailing: 0.0 },
             hilbert_idx: 0,
             even: start.is_multiple_of(2),
             detrender: HilbertVar::default(),
@@ -280,36 +262,42 @@ impl HtCoreState {
             i1_odd_prev2: 0.0,
             i1_even_prev2: 0.0,
             spread: ScalePower::PLAIN,
-            lowered,
-            quiet: if lowered.is_plain() { 0 } else { start - (last_high(&price[..start]).unwrap_or(0) + 1) },
-            careful: CAREFUL && !volas_numeric::ieee::slice_is_ordinary(&price[..start]),
+            price_units: ScalePower::PLAIN,
+            quiet: PRICE_HISTORY,
+        };
+        core.price_scale([price[0], price[1], price[2], 0.0]);
+        let [x, y, z] = [price[0], price[1], price[2]].map(|x| core.price_units.input(x));
+        core.wma.sub = (x + y) + z;
+        core.wma.sum = (x + y * 2.0) + z * 3.0;
+        for bar in 3..start {
+            core.smooth(price, bar);
         }
+        core
     }
 
-    /// Whether `spread` lies inside the admitted range for `lowered` (`0` or [`ScalePower::LOWERED`]).
     #[inline]
-    fn valid_spread(spread: i64, lowered: ScalePower) -> bool {
-        (-i64::from(SPREAD_LIMIT)..=i64::from(SPREAD_LIMIT) - lowered.exponent()).contains(&spread)
+    fn valid_spread(spread: i64, price_scale: ScalePower) -> bool {
+        let scale = price_scale.exponent();
+        (-i64::from(SPREAD_LIMIT) - scale.max(0)..=i64::from(SPREAD_LIMIT) - scale.min(0)).contains(&spread)
     }
 
     /// Transfer the live, price-valued state to new units. Re-tag the
     /// discriminator's quadratic state so it retains its range and precision.
-    /// Returns `None` without modifying `self` if `spread + change` overflows
-    /// or leaves the admitted range.
+    /// Returns `None` without modifying `self` if the adjusted moment scale
+    /// leaves the admitted range.
     #[cold]
     #[inline(never)]
     pub(super) fn rescale_units(&mut self, change: i32) -> Option<()> {
         let next_spread = self.spread.exponent().checked_sub(i64::from(change))?;
-        if !Self::valid_spread(next_spread, self.lowered) {
+        if !Self::valid_spread(next_spread, self.price_units) {
             return None;
         }
         self.apply_rescale(change, next_spread);
-        self.careful |= next_spread != 0;
         Some(())
     }
 
     fn apply_rescale(&mut self, change: i32, next_spread: i64) {
-        let scale = |word| volas_numeric::ieee::shift(word, change);
+        let scale = |word| shift(word, change);
         self.wma.rescale(scale);
         for channel in [&mut self.detrender, &mut self.q1v, &mut self.ji, &mut self.jq] {
             channel.rescale(scale);
@@ -323,88 +311,141 @@ impl HtCoreState {
 
     /// Whether every stored price-valued word in the core lies below `limit`.
     pub(super) fn within_magnitude(&self, limit: f64) -> bool {
-        let limit = self.lowered.input(limit);
+        let limit = self.price_units.input(limit);
+        self.price_words_fit(|w| w.abs() < limit)
+    }
+
+    fn price_words_fit(&self, fits: impl Fn(f64) -> bool) -> bool {
         [self.wma.sub, self.wma.sum, self.wma.trailing, self.prev_i2, self.prev_q2,
             self.i1_odd_prev3, self.i1_even_prev3, self.i1_odd_prev2, self.i1_even_prev2]
-            .into_iter().all(|w| w.abs() < limit)
-            && [&self.detrender, &self.q1v, &self.ji, &self.jq].into_iter().all(|c| c.within(limit))
+            .into_iter().all(&fits)
+            && [&self.detrender, &self.q1v, &self.ji, &self.jq].into_iter().all(|c| c.words_fit(&fits))
     }
 
     #[cold]
     #[inline(never)]
     fn change_scale(&mut self, new_scale: ScalePower) -> i32 {
-        let change = new_scale.exponent() - self.lowered.exponent();
+        let change = new_scale.exponent() - self.price_units.exponent();
         self.apply_rescale(change as i32, self.spread.exponent() - change);
-        self.lowered = new_scale;
+        self.price_units = new_scale;
         self.quiet = 0;
         change as i32
     }
 
+    /// Choose units using the new price, its WMA tail, and every live channel
+    /// before moving those channels. Delay a lift while a large value is live.
     #[inline]
-    fn price_scale(&mut self, price: f64) -> i32 {
-        if price.abs() > PRICE_HIGH {
+    fn price_scale(&mut self, tail: [f64; 4]) -> i32 {
+        let peak = tail.into_iter().fold(0.0_f64, |peak, x| peak.max(x.abs()));
+        if peak > PRICE_HIGH {
             self.quiet = 0;
-            return if self.lowered.is_plain() { self.change_scale(ScalePower::LOWERED) } else { 0 };
+            return if self.price_units == ScalePower::LOWERED { 0 } else { self.change_scale(ScalePower::LOWERED) };
         }
-        if self.lowered.is_plain() { return 0; }
-        if self.quiet == PRICE_HISTORY && price != 0.0 && price.abs() < MOMENT_LOWEST {
-            return self.change_scale(ScalePower::PLAIN);
+        // The dominant-cycle window no longer contains the extreme. Return to
+        // input units as soon as the remaining Hilbert words fit, so a later
+        // subnormal price reaches the trendline average at full precision.
+        if self.price_units == ScalePower::LOWERED {
+            self.quiet = (self.quiet + 1).min(PRICE_HISTORY);
+            if self.quiet == PRICE_HISTORY {
+                return self.change_small_price_scale(ScalePower::PLAIN, &tail);
+            }
+            return 0;
+        }
+        if peak > LIFT_LIMIT {
+            self.quiet = 0;
+            return if self.price_units == SMALL_PRICE_SCALE {
+                self.change_small_price_scale(ScalePower::PLAIN, &tail)
+            } else {
+                0
+            };
         }
         self.quiet = (self.quiet + 1).min(PRICE_HISTORY);
+        let small = |word| below_floor(word, MOMENT_LOWEST);
+        if self.price_units != SMALL_PRICE_SCALE && self.quiet == PRICE_HISTORY
+            && (tail.into_iter().any(|word| small(self.price_units.input(word)))
+                || peak == 0.0 && [self.wma.sum, self.prev_i2, self.prev_q2].into_iter().any(small))
+        {
+            return self.change_small_price_scale(SMALL_PRICE_SCALE, &tail);
+        }
         0
     }
 
-    /// The homodyne discriminator's step `re = 0.2·(i2·i2' + q2·q2') + 0.8·re`, `im =
-    /// 0.2·(i2·q2' − q2·i2') + 0.8·im` — TA-Lib's expressions. `re` and `im` are
-    /// second-degree in the prices: squares of terms beyond `2⁴⁸⁰` overflow and those of
-    /// terms below `2⁻³⁸⁰` underflow, although only their ratio is read. While the terms
-    /// are ordinary (or zero) they are stepped as they are; otherwise out of line, on
-    /// the terms scaled by `2^-spread` with `re` / `im` carried scaled by `2^(-2·spread)`
-    /// ([`Self::discriminate_spread`]) — the same ratio, bit for bit, wherever the plain
-    /// arithmetic held.
-    #[inline(always)]
-    fn discriminate(&mut self, i2: f64, q2: f64) {
-        let m = i2.abs().max(q2.abs());
-        if self.spread.is_plain() && (m == 0.0 || (ORDINARY_LOW..=ORDINARY_HIGH).contains(&m)) {
-            self.re = (0.2 * ((i2 * self.prev_i2) + (q2 * self.prev_q2))) + (0.8 * self.re);
-            self.im = (0.2 * ((i2 * self.prev_q2) - (q2 * self.prev_i2))) + (0.8 * self.im);
+    #[cold]
+    #[inline(never)]
+    fn change_small_price_scale(&mut self, desired: ScalePower, tail: &[f64; 4]) -> i32 {
+        let change = (desired.exponent() - self.price_units.exponent()) as i32;
+        let live_fits = self.price_words_fit(|word| {
+            let moved = shift(word, change);
+            moved.abs() <= PRICE_HIGH && shift(moved, -change).to_bits() == word.to_bits()
+        });
+        let input_fits = tail.iter().all(|&word| self.price_units.input(word).abs() <= PRICE_HIGH);
+        let spread = self.spread.exponent() - i64::from(change);
+        if Self::valid_spread(spread, desired) && (live_fits || !input_fits && desired.is_plain()) {
+            self.change_scale(desired)
         } else {
-            self.discriminate_spread(i2, q2, m);
+            0
         }
     }
 
-    /// [`Self::discriminate`] for terms outside the ordinary magnitudes, or a carried
-    /// spread: choose the spread that brings the larger term into `[1, 2)` (kept while
-    /// it stays ordinary, `0` again once the plain terms are) — never so low that the
-    /// carried `re` / `im` would overflow — rescale `re` / `im` to it, then step on the
-    /// scaled terms.
+    #[inline(always)]
+    fn smooth(&mut self, price: &[f64], today: usize) -> (f64, i32) {
+        let change = self.price_scale([price[today], price[today - 1], price[today - 2], price[today - 3]]);
+        let s = self.price_units;
+        (self.wma.push(s.input(price[today]), s.input(price[today - 3])), change)
+    }
+
+    /// The ordinary discriminator and its extended-exponent twin both use
+    /// TA-Lib's multiply, add or subtract, then weighted blend order.
+    #[inline(always)]
+    fn discriminate(&mut self, i2: f64, q2: f64) {
+        let operands = [i2, q2, self.prev_i2, self.prev_q2];
+        let moment_fits = |x: f64| x == 0.0 || (MOMENT_LOWEST..=PRICE_HIGH).contains(&x.abs());
+        if self.spread.is_plain() && operands.into_iter().all(is_ordinary)
+            && [self.re, self.im].into_iter().all(moment_fits)
+        {
+            self.re = (0.2 * ((i2 * self.prev_i2) + (q2 * self.prev_q2))) + (0.8 * self.re);
+            self.im = (0.2 * ((i2 * self.prev_q2) - (q2 * self.prev_i2))) + (0.8 * self.im);
+        } else {
+            self.discriminate_spread(operands);
+        }
+    }
+
     #[cold]
     #[inline(never)]
-    fn discriminate_spread(&mut self, i2: f64, q2: f64, m: f64) {
-        let ordinary = |m: f64| m == 0.0 || (ORDINARY_LOW..=ORDINARY_HIGH).contains(&m) || m.is_nan();
-        let prior = -self.spread.exponent() as i32;
-        let mut spread = if ordinary(m) {
-            0
-        } else if ordinary(self.spread.input(m)) {
-            prior
+    fn discriminate_spread(&mut self, operands: [f64; 4]) {
+        let [i, q, prev_i, prev_q] = operands;
+        let current = BinaryScale::from_peak(i.abs().max(q.abs()));
+        let previous = BinaryScale::from_peak(prev_i.abs().max(prev_q.abs()));
+        let pair_power = i64::from(current.product(previous).exp());
+        let normalized = [current.down(i), current.down(q), previous.down(prev_i), previous.down(prev_q)];
+        let [dot, cross] = if normalized.into_iter().zip(operands)
+            .all(|(word, raw)| is_ordinary(word) && (word != 0.0 || raw == 0.0))
+        {
+            let [i, q, prev_i, prev_q] = normalized;
+            [Wide::new(i * prev_i + q * prev_q, pair_power), Wide::new(i * prev_q - q * prev_i, pair_power)]
         } else {
-            volas_numeric::ieee::unbiased_exponent(m).unwrap_or(0)
+            // If one component cannot share its pair's units, form each
+            // product with both of its own exponents intact.
+            let [i, q, prev_i, prev_q] = operands.map(Wide::of);
+            [i * prev_i + q * prev_q, i * prev_q - q * prev_i]
         };
-        let carried = self.re.abs().max(self.im.abs());
-        if spread < prior && carried > 0.0 && carried.is_finite() {
-            // `re` / `im` grow by `2^(2·(old − new))`: keep them below `2⁹⁶⁰`
-            spread = spread.max(prior - (960 - volas_numeric::ieee::unbiased_exponent(carried).unwrap_or(-1023)).div_euclid(2));
-        }
-        if spread != prior {
-            let by = 2 * (prior - spread);
-            self.re = volas_numeric::ieee::shift(self.re, by);
-            self.im = volas_numeric::ieee::shift(self.im, by);
-            self.spread = ScalePower::from_exponent(-i64::from(spread));
-        }
-        let s = |x: f64| self.spread.input(x);
-        let (i2, q2, pi2, pq2) = (s(i2), s(q2), s(self.prev_i2), s(self.prev_q2));
-        self.re = (0.2 * ((i2 * pi2) + (q2 * pq2))) + (0.8 * self.re);
-        self.im = (0.2 * ((i2 * pq2) - (q2 * pi2))) + (0.8 * self.im);
+        let power = -2 * self.spread.exponent();
+        let re = dot * 0.2 + Wide::new(self.re, power) * 0.8;
+        let im = cross * 0.2 + Wide::new(self.im, power) * 0.8;
+        let moment_fits = |word: Wide| word.exponent().is_none_or(|exp| (-960..=1000).contains(&exp));
+        let spread = if [re, im].into_iter().all(moment_fits) {
+            0
+        } else {
+            let peak = [re, im].into_iter().filter_map(Wide::exponent).max().unwrap_or(0);
+            let scale = self.price_units.exponent();
+            (-peak.div_euclid(2)).clamp(
+                -i64::from(SPREAD_LIMIT) - scale.max(0),
+                i64::from(SPREAD_LIMIT) - scale.min(0),
+            )
+        };
+        self.spread = ScalePower::from_exponent(spread);
+        self.re = re.at(-2 * spread);
+        self.im = im.at(-2 * spread);
     }
 
     /// Advance the core by one bar `today` (`>= start`), returning its
@@ -413,30 +454,6 @@ impl HtCoreState {
     /// bit-identical continuation.
     #[inline(always)]
     pub(super) fn step(&mut self, price: &[f64], today: usize) -> HtBar {
-        // two bodies, chosen once a row: the plain one is TA-Lib's expressions as they are
-        if self.careful || !volas_numeric::ieee::slice_is_ordinary(&price[today..=today]) {
-            self.step_as::<true>(price, today)
-        } else {
-            self.step_as::<false>(price, today)
-        }
-    }
-
-    /// [`Self::step_as`] over the bars `bars`, each bar's [`HtBar`] handed to `each`.
-    /// The span is checked once against `price`, so its per-bar reads stay unchecked.
-    #[inline(always)]
-    pub(super) fn steps<const CAREFUL: bool>(&mut self, price: &[f64], bars: std::ops::Range<usize>, mut each: impl FnMut(&Self, usize, HtBar)) {
-        assert!(bars.start >= 3 && bars.end <= price.len(), "Hilbert span {bars:?} outside {} bars", price.len());
-        for today in bars {
-            let bar = self.step_as::<CAREFUL>(price, today);
-            each(self, today, bar);
-        }
-    }
-
-    /// [`Self::step`] with a careful discriminator (`CAREFUL`) or the plain one — a full
-    /// pass chooses it once ([`crate::raw::indicators::hilbert`]'s `ht_pass!`), so a pass
-    /// of ordinary prices compiles to the plain body alone.
-    #[inline(always)]
-    pub(super) fn step_as<const CAREFUL: bool>(&mut self, price: &[f64], today: usize) -> HtBar {
         // TA-Lib's C source, expression by expression, in plain IEEE arithmetic — no fused
         // multiply-add: the same value on every platform, bit-identical to a TA-Lib build
         // that does not contract `x*y + z` (x86-64 without FMA, as the manylinux wheels
@@ -444,14 +461,8 @@ impl HtCoreState {
         // once instead of twice and differs in the last bits; where the discriminator
         // works on rounding noise (flat or step prices) its phase may then differ.
         let adj = (0.075 * self.period) + 0.54;
-        // All callers keep `today` inside the input slice; this is the innermost
-        // loop for every Hilbert-derived indicator.
-        let today_value = unsafe { *price.get_unchecked(today) };
-        // The recurrence starts no earlier than bar 12.
-        let trailing = unsafe { *price.get_unchecked(today - 3) };
-        let scale_change = if CAREFUL { self.price_scale(today_value) } else { 0 };
-        let lowered = if CAREFUL { self.lowered } else { ScalePower::PLAIN };
-        let smoothed = self.wma.push(lowered.input(today_value), lowered.input(trailing));
+        let (smoothed, scale_change) = self.smooth(price, today);
+        let price_units = self.price_units;
         let even = self.even;
         self.even = !even;
 
@@ -493,13 +504,7 @@ impl HtCoreState {
         }
 
         // Homodyne discriminator -> dominant cycle period.
-        if CAREFUL && (self.careful || !volas_numeric::ieee::slice_is_ordinary(&price[today..=today])) {
-            self.careful = true;
-            self.discriminate(i2, q2);
-        } else {
-            self.re = (0.2 * ((i2 * self.prev_i2) + (q2 * self.prev_q2))) + (0.8 * self.re);
-            self.im = (0.2 * ((i2 * self.prev_q2) - (q2 * self.prev_i2))) + (0.8 * self.im);
-        }
+        self.discriminate(i2, q2);
         self.prev_q2 = q2;
         self.prev_i2 = i2;
         let prev_period = self.period;
@@ -530,8 +535,20 @@ impl HtCoreState {
             smoothed,
             i1,
             q1,
-            lowered,
+            price_units,
             scale_change,
+        }
+    }
+
+    /// Traverse a checked span using the same transition as one-row resume.
+    #[inline(always)]
+    pub(super) fn steps<const _CAREFUL: bool>(
+        &mut self, price: &[f64], bars: std::ops::Range<usize>, mut each: impl FnMut(&Self, usize, HtBar),
+    ) {
+        assert!(bars.start >= 3 && bars.end <= price.len(), "Hilbert span {bars:?} outside {} bars", price.len());
+        for today in bars {
+            let bar = self.step(price, today);
+            each(self, today, bar);
         }
     }
 
@@ -560,10 +577,10 @@ impl HtCoreState {
         v[45..CORE_SCALE_OFFSET].copy_from_slice(&[self.period, self.smooth_period,
             self.prev_i2, self.prev_q2, self.re, self.im, self.i1_odd_prev3,
             self.i1_even_prev3, self.i1_odd_prev2, self.i1_even_prev2,
-            self.quiet as f64, u8::from(self.careful) as f64]);
-        let (spread, lowered) = v[CORE_SCALE_OFFSET..].split_at_mut(ScalePower::WORDS);
+            self.quiet as f64, u8::from(!self.spread.is_plain()) as f64]);
+        let (spread, price_units) = v[CORE_SCALE_OFFSET..].split_at_mut(ScalePower::WORDS);
         spread.copy_from_slice(&self.spread.encode());
-        lowered.copy_from_slice(&self.lowered.encode());
+        price_units.copy_from_slice(&self.price_units.encode());
     }
 
     /// Reconstruct the fixed-size core written by [`serialize`](Self::serialize).
@@ -601,16 +618,14 @@ impl HtCoreState {
             return None;
         }
         let quiet = ring_index(s[off + 10], PRICE_HISTORY + 1)?;
-        let careful = match s[off + 11] {
-            0.0 => false,
-            1.0 => true,
-            _ => return None,
-        };
-        let (spread, lowered) = s[CORE_SCALE_OFFSET..].split_at(ScalePower::WORDS);
-        let (spread, lowered) = if spread.iter().chain(lowered).all(|word| word.to_bits() == 0) {
+        if !matches!(s[off + 11], 0.0 | 1.0) {
+            return None;
+        }
+        let (spread, price_units) = s[CORE_SCALE_OFFSET..].split_at(ScalePower::WORDS);
+        let (spread, price_units) = if spread.iter().chain(price_units).all(|word| word.to_bits() == 0) {
             (ScalePower::PLAIN, ScalePower::PLAIN)
         } else {
-            Self::decode_scale(spread, lowered)?
+            Self::decode_scale(spread, price_units)?
         };
         Some(HtCoreState {
             wma,
@@ -631,21 +646,20 @@ impl HtCoreState {
             i1_odd_prev2: s[off + 8],
             i1_even_prev2: s[off + 9],
             spread,
-            lowered,
+            price_units,
             quiet,
-            careful,
         })
     }
 
     /// Validate the scale words carried only by extreme-magnitude histories.
     #[cold]
     #[inline(never)]
-    fn decode_scale(spread: &[f64], lowered: &[f64]) -> Option<(ScalePower, ScalePower)> {
-        let (spread, lowered) = (ScalePower::decode(spread)?, ScalePower::decode(lowered)?);
-        if !lowered.is_upper_range() {
+    fn decode_scale(spread: &[f64], price_units: &[f64]) -> Option<(ScalePower, ScalePower)> {
+        let (spread, price_units) = (ScalePower::decode(spread)?, ScalePower::decode(price_units)?);
+        if !price_units.is_upper_range() && price_units != SMALL_PRICE_SCALE {
             return None;
         }
-        Self::valid_spread(spread.exponent(), lowered).then_some((spread, lowered))
+        Self::valid_spread(spread.exponent(), price_units).then_some((spread, price_units))
     }
 }
 
@@ -729,8 +743,8 @@ impl DcPhase {
     }
 
     #[inline(always)]
-    pub(super) fn bar<const CAREFUL: bool>(&mut self, bar: HtBar) -> f64 {
-        if CAREFUL && bar.scale_change != 0 {
+    pub(super) fn bar(&mut self, bar: HtBar) -> f64 {
+        if bar.scale_change != 0 {
             self.smooth_price = self.smooth_price.map(|x| volas_numeric::ieee::shift(x, bar.scale_change));
         }
         self.push(bar.smoothed, bar.smooth_period)
@@ -815,12 +829,12 @@ pub(super) const DCPHASE_STATE_LEN: usize = 2 + SMOOTH_PRICE_SIZE;
 
 /// DC phase per bar (degrees) over a [`PHASE_START`] core; index `< PHASE_START` holds
 /// the pre-loop state `0.0` so `phase[i-1]` is valid at `i == PHASE_START`.
-pub(super) fn dcphase_all<const CAREFUL: bool>(core: &[HtBar]) -> Vec<f64> {
+pub(super) fn dcphase_all(core: &[HtBar]) -> Vec<f64> {
     let n = core.len();
     let mut out = vec![0.0f64; n];
     let mut dc = DcPhase::new();
     for i in PHASE_START..n {
-        out[i] = dc.bar::<CAREFUL>(core[i]);
+        out[i] = dc.bar(core[i]);
     }
     out
 }
@@ -833,7 +847,7 @@ pub(super) fn dcphase_all<const CAREFUL: bool>(core: &[HtBar]) -> Vec<f64> {
 /// from the rescan in the last bits). `DCPeriod <= SMOOTH_PRICE_SIZE`, so the rescan
 /// is bounded.
 #[inline]
-fn trendline_avg(price: &[f64], today: usize, smooth_period: f64, lowered: ScalePower) -> f64 {
+fn trendline_avg(price: &[f64], today: usize, smooth_period: f64, price_units: ScalePower) -> f64 {
     let dc_period_int = (smooth_period + 0.5) as usize;
     if dc_period_int == 0 {
         return 0.0;
@@ -841,10 +855,10 @@ fn trendline_avg(price: &[f64], today: usize, smooth_period: f64, lowered: Scale
     // Newest to oldest, one add at a time: TA-Lib's order (rows before 0 add nothing).
     let lo = (today + 1).saturating_sub(dc_period_int);
     let rows = price[lo..=today].iter().rev();
-    let sum = if lowered.is_plain() {
+    let sum = if price_units.is_plain() {
         rows.fold(0.0f64, |s, &x| s + x)
     } else {
-        rows.fold(0.0f64, |s, &x| s + volas_numeric::scale::lower(x))
+        rows.fold(0.0f64, |s, &x| s + price_units.input(x))
     };
     sum / dc_period_int as f64
 }
@@ -866,11 +880,11 @@ impl ITrend {
     /// The trendline at bar `today`, advancing the recurrence: TA-Lib's
     /// `(4·avg + 3·it1 + 2·it2 + it3)/10`, left to right.
     #[inline]
-    pub(super) fn push<const CAREFUL: bool>(&mut self, price: &[f64], today: usize, bar: HtBar) -> f64 {
-        if CAREFUL && bar.scale_change != 0 {
+    pub(super) fn push(&mut self, price: &[f64], today: usize, bar: HtBar) -> f64 {
+        if bar.scale_change != 0 {
             [self.it1, self.it2, self.it3] = self.words().map(|x| volas_numeric::ieee::shift(x, bar.scale_change));
         }
-        let avg = trendline_avg(price, today, bar.smooth_period, if CAREFUL { bar.lowered } else { ScalePower::PLAIN });
+        let avg = trendline_avg(price, today, bar.smooth_period, bar.price_units);
         let value = (4.0 * avg + 3.0 * self.it1 + 2.0 * self.it2 + self.it3) / 10.0;
         self.it3 = self.it2;
         self.it2 = self.it1;

@@ -1,0 +1,165 @@
+"""Admission and precision at the Series and Frame window entry points."""
+
+import math
+import pickle
+from fractions import Fraction
+
+import pytest
+
+from test.batch01_host_cap import run_capped
+from volas import DataFrame
+
+
+_SELECTION = """
+import numpy as np
+import pyarrow as pa
+
+n = cap // 8 + 1024
+data = np.ones(n, dtype=np.float64)
+data[1] = np.nan
+s = volas.Series.from_arrow(pa.array(data), copy=False, max_bytes=0)
+mask = np.arange(n) % 2 == 0
+cond = volas.Series.from_arrow(pa.array(mask))
+operations = {
+    "where": lambda: s.where(cond, 3.0),
+    "mask": lambda: s.mask(cond, 3.0),
+    "fillna": lambda: s.fillna(3.0),
+    "dropna": s.dropna,
+}
+for name, run in operations.items():
+    try:
+        run()
+    except MemoryError as exc:
+        assert "physical memory" in str(exc), (name, exc)
+        if name == "dropna":
+            assert "drop missing series bytes" in str(exc), exc
+        print("REFUSED " + name)
+    else:
+        print("ACCEPTED " + name)
+"""
+
+_FRAME_SELECTION = """
+import numpy as np
+import pyarrow as pa
+
+n = cap // 12
+values = np.arange(n, dtype=np.float64)
+df = volas.DataFrame.from_arrow(pa.table({"a": values, "b": values.copy()}), copy=False, max_bytes=0)
+mask = np.arange(n) % 2 == 0
+cond = volas.DataFrame({"b": ~mask, "a": mask})
+for name, run in (("where", df.where), ("mask", df.mask)):
+    try:
+        run(cond)
+    except MemoryError as exc:
+        assert "physical memory" in str(exc) and "masked frame bytes" in str(exc), (name, exc)
+        print("REFUSED " + name)
+    else:
+        print("ACCEPTED " + name)
+"""
+
+_WINDOWS = """
+import numpy as np
+import pyarrow as pa
+
+n = cap // 16
+df = volas.DataFrame.from_arrow(pa.table({"x": np.arange(n, dtype=np.float64)}), copy=False, max_bytes=0)
+operations = {}
+for name, data in (("series", df["x"]), ("frame", df)):
+    operations[name + ".median"] = data.expanding().median
+    operations[name + ".nunique"] = data.expanding().nunique
+    operations[name + ".rank"] = data.rolling(n, min_periods=1, center=True).rank
+for name, run in operations.items():
+    try:
+        run()
+    except MemoryError as exc:
+        assert "physical memory" in str(exc), (name, exc)
+        print("REFUSED " + name)
+    else:
+        print("ACCEPTED " + name)
+"""
+
+_TRANSFORMS = """
+import numpy as np
+import pyarrow as pa
+
+n = cap // 8 + 1024
+values = np.full(n, 4.0)
+positive = volas.Series.from_arrow(pa.array(values), copy=False, max_bytes=0)
+gapped_values = values.copy()
+gapped_values[n // 2] = np.nan
+gapped = volas.Series.from_arrow(pa.array(gapped_values), copy=False, max_bytes=0)
+for name, run in (("interpolate", gapped.interpolate), ("sqrt", positive.sqrt)):
+    try:
+        run()
+    except MemoryError as exc:
+        assert "physical memory" in str(exc), (name, exc)
+        print("REFUSED " + name)
+    else:
+        print("ACCEPTED " + name)
+"""
+
+
+def _check_capped(body, refusals):
+    pytest.importorskip("pyarrow")
+    code, stdout, stderr, peak, killed = run_capped(body)
+    assert code == 0 and not killed, (code, stdout, stderr, peak)
+    assert peak < 256 * 1024 * 1024, peak
+    assert [line for line in stdout.splitlines() if line.startswith("REFUSED ")] == [
+        f"REFUSED {name}" for name in refusals
+    ], stdout
+
+
+def test_series_selection_refuses_before_allocating_results_or_positions():
+    _check_capped(_SELECTION, ("where", "mask", "fillna", "dropna"))
+
+
+def test_frame_selection_admits_all_default_missing_results_together():
+    _check_capped(_FRAME_SELECTION, ("where", "mask"))
+
+
+def test_window_admission_includes_order_tables_and_centered_staging():
+    _check_capped(_WINDOWS, (
+        "series.median", "series.nunique", "series.rank",
+        "frame.median", "frame.nunique", "frame.rank",
+    ))
+
+
+def test_series_interpolation_and_math_outputs_are_admitted():
+    _check_capped(_TRANSFORMS, ("interpolate", "sqrt"))
+
+
+def _deviation_reference(name, values):
+    cells = list(map(Fraction, values))
+    mean = sum(cells) / len(cells)
+    mad = sum(abs(cell - mean) for cell in cells) / len(cells)
+    return float(mad if name == "dev" else (cells[-1] - mean) / (Fraction(0.015) * mad))
+
+
+@pytest.mark.parametrize(
+    ("name", "window_size", "outlier"),
+    (("dev", 185, math.nextafter(1.0, math.inf)), ("cci", 8000, 2.0)),
+)
+@pytest.mark.parametrize("scale", (0, 400))
+@pytest.mark.parametrize("expired", (False, True))
+def test_absolute_deviation_sum_matches_fraction_through_cache_and_pickle(
+    name, window_size, outlier, scale, expired
+):
+    values = [outlier] + [1.0] * (window_size - 1)
+    sample = ([3.0] if expired else []) + values
+    sample = [math.ldexp(value, scale) for value in sample]
+    columns = ("close",) if name == "dev" else ("high", "low", "close")
+    command = f"{name}:{window_size}"
+    want = _deviation_reference(name, sample[-window_size:])
+
+    frame = DataFrame(dict.fromkeys(columns, sample))
+    batch = float(frame.exec(command)[-1])
+    cached = float(frame[command].iloc[-1])
+    live = DataFrame(dict.fromkeys(columns, sample[:-1]))
+    live[command]
+    live.append(dict.fromkeys(columns, sample[-1]))
+    appended = float(live[command].iloc[-1])
+    restored = pickle.loads(pickle.dumps(live))
+    roundtripped = float(restored[command].iloc[-1])
+
+    assert abs(batch - want) <= math.ulp(want), (batch.hex(), want.hex())
+    assert cached.hex() == appended.hex() == roundtripped.hex() == batch.hex()

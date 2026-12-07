@@ -33,7 +33,7 @@ pub(crate) fn map_terms<const K: usize>(
     reads: impl Fn(usize) -> [f64; K],
     value: impl Fn(usize, [f64; K]) -> f64,
 ) -> Vec<f64> {
-    map_terms_impl::<false, K>(len, warmup, complete, reads, |i, inputs| {
+    map_terms_impl(len, warmup, complete, reads, |i, inputs| {
         // Any NaN or infinity makes this witness non-finite. Finite inputs
         // may overflow it too: the cold check distinguishes that and preserves
         // the IEEE value. Its additions vectorise with the maths.
@@ -42,39 +42,8 @@ pub(crate) fn map_terms<const K: usize>(
     })
 }
 
-/// Shared-arithmetic witnesses reduced in packed upper words. This retains the
-/// same exact cold repair while avoiding per-lane boolean masks in the value loop.
 #[inline(always)]
-pub(crate) fn map_terms_packed<const K: usize>(
-    len: usize,
-    warmup: usize,
-    complete: bool,
-    reads: impl Fn(usize) -> [f64; K],
-    value_and_witness: impl Fn(usize, [f64; K]) -> (f64, f64),
-) -> Vec<f64> {
-    map_terms_impl::<true, K>(len, warmup, complete, reads, value_and_witness)
-}
-
-/// Recover non-finite outputs after the pointwise pass. The output scan uses the
-/// shared SIMD finiteness check, leaving the complete-input value loop unencumbered.
-/// `wide` reads the original row and applies its missing rule.
-#[inline(always)]
-pub(crate) fn map_terms_recover<const K: usize>(
-    len: usize,
-    complete: bool,
-    reads: impl Fn(usize) -> [f64; K],
-    value_and_witness: impl Fn(usize, [f64; K]) -> (f64, f64),
-    wide: impl Fn(usize) -> f64,
-) -> Vec<f64> {
-    let mut out = map_terms_packed(len, 0, complete, reads, value_and_witness);
-    if super::any_missing(&out) {
-        volas_numeric::algebra::settle(&mut out, 0, wide);
-    }
-    out
-}
-
-#[inline(always)]
-fn map_terms_impl<const PACKED: bool, const K: usize>(
+fn map_terms_impl<const K: usize>(
     len: usize,
     warmup: usize,
     complete: bool,
@@ -89,25 +58,16 @@ fn map_terms_impl<const PACKED: bool, const K: usize>(
     let mut out = Vec::with_capacity(len);
     out.extend(std::iter::repeat_n(f64::NAN, start));
     let mut missing = false;
-    let mut packed = Finiteness::default();
     if complete {
         out.extend((start..len).map(|i| value_and_witness(i, reads(i)).0));
     } else {
         out.extend((start..len).map(|i| {
             let (value, witness) = value_and_witness(i, reads(i));
-            if PACKED {
-                packed.record(witness);
-            } else {
-                missing |= !witness.is_finite();
-            }
+            missing |= !witness.is_finite();
             value
         }));
     }
-    if if PACKED {
-        !packed.all_finite()
-    } else {
-        missing
-    } {
+    if missing {
         repair_terms(&mut out, start, reads);
     }
     out
@@ -115,7 +75,7 @@ fn map_terms_impl<const PACKED: bool, const K: usize>(
 
 #[cold]
 #[inline(never)]
-pub(crate) fn repair_terms<const K: usize>(
+fn repair_terms<const K: usize>(
     out: &mut [f64],
     start: usize,
     reads: impl Fn(usize) -> [f64; K],

@@ -96,15 +96,44 @@ struct Shape {
     matype: usize,
     // A total function: every extent has a defined answer and none is rejected.
     total: bool,
+    // The return value does not report admission.
+    no_admission: bool,
     // An output boundary of a moving-average capture.
     boundary: bool,
     // The state the entry's own kernel captured over the rows before the
     // ordinary position; the state words start with it.
     seed: Option<Seed>,
+    state_predicate: bool,
+    exact_state_width: Option<usize>,
 }
 
 // A state captured from the ordinary call's input.
 type Seed = fn(&Input<'_>) -> Option<Vec<f64>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapshotStage {
+    Sma,
+    Ema,
+    Dema,
+    SmaOne,
+    EmaOne,
+}
+
+impl SnapshotStage {
+    const ALL: [Self; 5] = [Self::Sma, Self::Ema, Self::Dema, Self::SmaOne, Self::EmaOne];
+
+    fn holds(self, end: usize) -> bool {
+        if end > SNAPSHOT_ROWS {
+            return false;
+        }
+        match self {
+            Self::EmaOne => true,
+            Self::Ema if end < 3 => true,
+            Self::Dema if end < 5 => true,
+            _ => [SNAPSHOT_MARK, SNAPSHOT_ROWS - 1, SNAPSHOT_ROWS].contains(&end),
+        }
+    }
+}
 
 struct Fixture {
     bars: [[f64; ROWS + 1]; 5],
@@ -129,6 +158,7 @@ struct Input<'a> {
     recovery_period: usize,
     allowance: Option<usize>,
     end: usize,
+    snapshot: SnapshotStage,
 }
 
 impl<'a> Input<'a> {
@@ -150,6 +180,7 @@ impl<'a> Input<'a> {
             recovery_period: 3,
             allowance: None,
             end: SNAPSHOT_MARK,
+            snapshot: SnapshotStage::Sma,
         }
     }
 
@@ -211,6 +242,29 @@ impl<'a> Input<'a> {
     fn stage(&self, period: usize) -> indicators::MaStage {
         indicators::MaStage::new(period, self.matype)
             .unwrap_or_else(|| indicators::MaStage::ema(period))
+    }
+
+    fn snapshot_stage(&self) -> indicators::MaStage {
+        match self.snapshot {
+            SnapshotStage::Sma => indicators::MaStage::new(3, 0).unwrap(),
+            SnapshotStage::Ema => indicators::MaStage::ema(3),
+            SnapshotStage::Dema => indicators::MaStage::new(3, 3).unwrap(),
+            SnapshotStage::SmaOne => indicators::MaStage::new(1, 1).unwrap(),
+            SnapshotStage::EmaOne => indicators::MaStage::ema(1),
+        }
+    }
+
+    fn stage_state(&self) -> Option<Vec<f64>> {
+        let prefix = self.prefix(0);
+        self.stage(self.period(0)).state(prefix.len(), 0, |row| prefix[row])
+    }
+
+    fn chained_stage_state(&self) -> Option<Vec<f64>> {
+        let mut state = self.stage_state()?;
+        let prefix = self.prefix(0);
+        let start = prefix.len().checked_sub(self.stage(self.period(0)).reach())?;
+        state.extend_from_slice(&prefix[start..]);
+        Some(state)
     }
 
     fn recognize(&self, pattern: Option<(indicators::CandlePattern, usize)>) -> Option<bool> {
@@ -358,6 +412,9 @@ const LENGTH_LABELS: [&str; 6] = [
 #[derive(Default)]
 struct Probe {
     entries: usize,
+    admission_entries: usize,
+    no_admission_entries: usize,
+    no_admission_cases: usize,
     cases: usize,
     lengths: usize,
     accepted: usize,
@@ -368,6 +425,8 @@ impl Probe {
     fn run(&mut self, name: &str, shape: Shape, call: impl Fn(&mut Case<'_>) -> Option<bool>) {
         self.entries += 1;
         let (cases, lengths) = (self.cases, self.lengths);
+        let no_admission_cases = self.no_admission_cases;
+        let first_failure = self.failures.len();
         self.accepted = 0;
         let mut fixture = Fixture {
             bars: std::array::from_fn(|slot| {
@@ -376,16 +435,27 @@ impl Probe {
             state: [0.0; WORDS],
             truth: [Some(true); ROWS + 1],
         };
-        if let Some(seed) = shape.seed {
-            let words = seed(&Input::baseline(&fixture, shape.matype)).expect("the seed kernel captures a state");
-            fixture.state[..words.len()].copy_from_slice(&words);
+        let seeded_width = shape.seed.and_then(|seed| {
+            let words = seed(&Input::baseline(&fixture, shape.matype))?;
+            fixture.state.get_mut(..words.len())?.copy_from_slice(&words);
+            Some(words.len())
+        });
+        if (shape.seed.is_some() || shape.state_predicate) && seeded_width.is_none() {
+            self.failures.push(format!("{name}: the seed kernel did not capture a state within the fixture"));
+        }
+        if let Some(expected) = shape.exact_state_width
+            && seeded_width != Some(expected)
+        {
+            self.failures.push(format!("{name}: captured state width {seeded_width:?}, expected {expected}"));
         }
         let baseline = Input::baseline(&fixture, shape.matype);
-        let first_failure = self.failures.len();
-        let mut trial = |label, input, marks, reject| {
-            self.trial(name, label, shape, input, marks, reject, &call)
+        let mut trial = |label, input, marks, expected| {
+            self.trial(name, label, shape, input, marks, expected, &call)
         };
-        trial("ordinary", baseline, vec![], false);
+        trial("ordinary", baseline, vec![], None);
+        if let Some(width) = seeded_width.filter(|_| shape.state_predicate) {
+            trial("captured state", Input { width, ..baseline }, vec![], Some(false));
+        }
         let widths = if shape.state || shape.next || shape.out || shape.writer || shape.next_extra {
             WORDS
         } else {
@@ -398,13 +468,14 @@ impl Probe {
                 let input = Input { width, ..input };
                 if widths > 0 {
                     // State and output words are sized apart from the rows.
-                    trial("word width", input, vec![], false);
+                    let expected = shape.exact_state_width.map(|expected| width != expected);
+                    trial("word width", input, vec![], expected);
                 }
                 if shape.columns > 1 {
                     for column in 0..shape.columns {
                         for size in [0, ROWS - 1, ROWS + 1] {
                             let mismatch = Some((column, size));
-                            trial("unequal lengths", Input { mismatch, ..input }, vec![], true);
+                            trial("unequal lengths", Input { mismatch, ..input }, vec![], Some(true));
                         }
                         let short = Input {
                             len: 0,
@@ -412,13 +483,13 @@ impl Probe {
                             mismatch: Some((column, 1)),
                             ..input
                         };
-                        trial("only one column has rows", short, vec![], true);
+                        trial("only one column has rows", short, vec![], Some(true));
                     }
                 }
                 if shape.next_extra {
                     for extra in [0, 1, WORDS] {
                         let input = Input { extra_width: Some(extra), ..input };
-                        trial("extra width", input, vec![], false);
+                        trial("extra width", input, vec![], None);
                     }
                 }
                 if shape.position {
@@ -428,7 +499,7 @@ impl Probe {
                             "position bounds",
                             Input { position, ..input },
                             vec![],
-                            reject,
+                            reject.then_some(true),
                         );
                     }
                 }
@@ -436,21 +507,21 @@ impl Probe {
             if shape.block {
                 for output in [0, ROWS - 1, ROWS + 1] {
                     let input = Input { output: Some(output), ..input };
-                    trial("output length", input, vec![], true);
+                    trial("output length", input, vec![], Some(true));
                 }
             }
             if shape.stages {
                 for stages_len in [0, 1, 3] {
-                    trial("stage count", Input { stages_len, ..input }, vec![], false);
+                    trial("stage count", Input { stages_len, ..input }, vec![], None);
                 }
             }
             if shape.marks {
-                let expected = trial("ordered marks", input, vec![2, 5], false);
+                let expected = trial("ordered marks", input, vec![2, 5], None);
                 let actual = trial(
                     "unordered marks",
                     input,
                     vec![5, 2, 5, 0, usize::MAX],
-                    false,
+                    None,
                 );
                 wrong_marks |= expected != actual;
             }
@@ -461,18 +532,14 @@ impl Probe {
                     origin: usize::MAX - 1,
                     ..input
                 };
-                trial("overflowing origin", input, vec![2], false);
+                trial("overflowing origin", input, vec![2], None);
             }
         }
         if shape.boundary {
-            // Every stage holds its state at the requested and the last two
-            // boundaries, none at an unrequested interior boundary of its
-            // seeded rows, and none past the captured rows.
-            for (period, matype) in [(3, 0), (3, 1), (3, 3), (1, 1)] {
-                for end in [0, 1, SNAPSHOT_MARK, SNAPSHOT_MARK + 1, SNAPSHOT_ROWS - 1, SNAPSHOT_ROWS, SNAPSHOT_ROWS + 1, usize::MAX] {
-                    let input = Input { end, matype, period: Some((0, period)), width: WORDS, ..baseline };
-                    let foreign = end > SNAPSHOT_ROWS || end == SNAPSHOT_MARK + 1;
-                    trial("snapshot boundary", input, vec![], foreign);
+            for snapshot in SnapshotStage::ALL {
+                for end in (0..=SNAPSHOT_ROWS + 1).chain([usize::MAX]) {
+                    let input = Input { end, snapshot, width: WORDS, ..baseline };
+                    trial("snapshot boundary", input, vec![], Some(!snapshot.holds(end)));
                 }
             }
         }
@@ -491,7 +558,7 @@ impl Probe {
                     for switch in [false, true] {
                         let allowance = Some(storage.max(ALLOCATION_LIMIT));
                         let input = Input { switch, allowance, ..input };
-                        trial("bounded recovery window", input, vec![], false);
+                        trial("bounded recovery window", input, vec![], None);
                     }
                 }
                 if shape.capped_recovery {
@@ -503,7 +570,7 @@ impl Probe {
                             allowance: Some(ALLOCATION_LIMIT),
                             ..baseline
                         };
-                        trial("capped recovery window", input, vec![], true);
+                        trial("capped recovery window", input, vec![], Some(true));
                     }
                 }
             }
@@ -529,7 +596,7 @@ impl Probe {
                             "period bounds",
                             input,
                             vec![1, 2],
-                            period == 0 && shape.state_result && !zero_period_is_valid(name, slot),
+                            (period == 0 && shape.state_result && !zero_period_is_valid(name, slot)).then_some(true),
                         );
                     }
                 }
@@ -539,14 +606,19 @@ impl Probe {
             self.failures
                 .push(format!("{name}: unordered marks changed the snapshots"));
         }
-        // Every entry must accept some call, or the matrix never reached the
-        // code past its first check.
-        if self.accepted == 0 {
+        let unobserved = self.no_admission_cases - no_admission_cases;
+        if shape.no_admission && unobserved == 0 {
+            self.failures.push(format!("{name}: no case executed without an admission verdict"));
+        } else if shape.no_admission {
+            self.no_admission_entries += 1;
+        } else if self.accepted == 0 {
             self.failures
                 .push(format!("{name}: fixture never reaches the entry: every call was rejected"));
+        } else {
+            self.admission_entries += 1;
         }
         eprintln!(
-            "raw-count\t{name}\t{}\t{}\t{}",
+            "raw-count\t{name}\t{}\t{}\t{}\t{unobserved}",
             self.cases - cases,
             self.lengths - lengths,
             self.accepted
@@ -564,7 +636,7 @@ impl Probe {
         shape: Shape,
         input: Input<'_>,
         marks: Vec<usize>,
-        reject: bool,
+        expected: Option<bool>,
         call: &impl Fn(&mut Case<'_>) -> Option<bool>,
     ) -> Vec<u64> {
         self.cases += 1;
@@ -580,12 +652,16 @@ impl Probe {
         MEASURING.store(false, Relaxed);
         let request = MAX_REQUEST.load(Relaxed);
         let refused = REFUSED.load(Relaxed);
-        if matches!(result, Ok(Some(false) | None)) {
+        if !shape.no_admission && matches!(result, Ok(Some(false))) {
             self.accepted += 1;
         }
-        let reject = reject && !shape.total;
+        if shape.no_admission && matches!(result, Ok(None)) {
+            self.no_admission_cases += 1;
+        }
+        let expected = expected.filter(|_| !shape.total && !shape.no_admission);
         let changed = matches!(result, Ok(Some(true)))
             && (case.observe() != before
+                || shape.boundary && case.writer.len() != 1
                 || shape.mean && !same_recovery(case.mean.as_mut().unwrap()));
         let limit = input.allowance.unwrap_or(if input.len <= SHORT {
             ALLOCATION_LIMIT
@@ -595,8 +671,10 @@ impl Probe {
         let failure = match result {
             Err(_) => Some("panicked"),
             Ok(_) if refused => Some("requested a block beyond the allocation guard"),
-            Ok(result) if reject && result != Some(true) => Some("accepted invalid extent"),
+            Ok(result) if expected == Some(true) && result != expected => Some("accepted invalid extent"),
+            Ok(result) if expected == Some(false) && result != expected => Some("rejected a valid fixture"),
             Ok(_) if changed => Some("changed a caller-owned buffer on rejection"),
+            Ok(result) if result.is_none() != shape.no_admission => Some("unexpected admission observation"),
             _ if request > limit && input.allowance.is_some() => {
                 Some("allocation beyond the declared storage")
             }
@@ -604,7 +682,10 @@ impl Probe {
             _ => None,
         };
         if let Some(failure) = failure {
-            let prefix = format!("{name}: {label}: {failure}");
+            let mut prefix = format!("{name}: {label}: {failure}");
+            if label == "snapshot boundary" {
+                prefix.push_str(&format!(" ({:?}, end={})", input.snapshot, input.end));
+            }
             if !self
                 .failures
                 .iter()
@@ -643,11 +724,16 @@ fn every_published_raw_function_admits_its_inputs() {
     let mut probe = Probe::default();
     exercise(&mut probe);
     eprintln!(
-        "{} published raw functions, {} calls, {} length calls, {} failures",
+        "{} published raw functions, {} admission entries, {} total/query/action entries, {} calls, {} length calls, {} calls without an admission verdict, {} failures",
         probe.entries,
+        probe.admission_entries,
+        probe.no_admission_entries,
         probe.cases,
         probe.lengths,
+        probe.no_admission_cases,
         probe.failures.len()
     );
     assert!(probe.failures.is_empty(), "{}", probe.failures.join("\n"));
+    assert_eq!(probe.entries, ENTRY_COUNT);
+    assert_eq!(probe.admission_entries + probe.no_admission_entries, ENTRY_COUNT);
 }

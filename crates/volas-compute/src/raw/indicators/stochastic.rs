@@ -3,6 +3,7 @@
 use volas_numeric::exact::StreamMean;
 use volas_core::materialization::AdmittedWorkspace;
 use crate::missing;
+use crate::pass::KernelCaptureLayout;
 use crate::raw::indicators::MaStage;
 use crate::raw::kernels::{self, canonical_zero};
 
@@ -392,56 +393,117 @@ pub fn stochrsi_fastk_with(close: &[f64], rsi_period: usize, fastk_period: usize
 
 /// StochRSI's raw K from the already computed RSI line, shared with state capture.
 pub fn stochrsi_from_rsi(rsi: &[f64], fastk_period: usize) -> Vec<f64> {
-    stochrsi_k(rsi, fastk_period, None, 0, false).expect("unchecked stochastic storage")
+    stochrsi_k(rsi, fastk_period, None, 0).expect("unchecked stochastic storage")
 }
 
 /// Compute raw K with buffers redeemed from the directive that owns the RSI line.
-pub fn try_stochrsi_from_rsi(
-    rsi: &[f64], fastk_period: usize, workspace: AdmittedWorkspace, live_bytes: u128,
-) -> volas_core::Result<Vec<f64>> {
-    stochrsi_k(rsi, fastk_period, Some(workspace), live_bytes, false)
+pub fn try_stochrsi_from_rsi(rsi: &[f64], fastk_period: usize, workspace: AdmittedWorkspace, live_bytes: u128) -> volas_core::Result<Vec<f64>> {
+    stochrsi_k(rsi, fastk_period, Some(workspace), live_bytes)
 }
 
-/// Compute K while the cache still holds RSI values and checkpoint words.
-/// Write K directly from each window to avoid keeping a second extrema column.
-#[doc(hidden)]
-pub fn try_stochrsi_cache_values(
-    rsi: &[f64], period: usize, workspace: AdmittedWorkspace, live_bytes: u128,
-) -> volas_core::Result<Vec<f64>> {
-    stochrsi_k(rsi, period, Some(workspace), live_bytes, true)
+type ExtremaPair = (f64, f64);
+
+fn stochrsi_suffix_rows(rows: usize, period: usize) -> usize {
+    if period <= rows { period } else { 0 }
+}
+
+/// The RSI pass and rolling scratch are priced separately for deferred K capture.
+pub fn stochrsi_capture_layout(rows: usize, period: usize, marks: usize) -> (KernelCaptureLayout, u128) {
+    let suffix = (stochrsi_suffix_rows(rows, period) as u128)
+        .saturating_mul(size_of::<ExtremaPair>() as u128);
+    (super::oscillators::rsi_capture_layout(rows, marks), suffix)
 }
 
 fn stochrsi_k(
     rsi: &[f64], period: usize, workspace: Option<AdmittedWorkspace>, live_bytes: u128,
-    capture: bool,
 ) -> volas_core::Result<Vec<f64>> {
     let n = rsi.len();
     let mut out = match &workspace {
         Some(workspace) => workspace.alloc_vec(n, live_bytes)?,
         None => volas_core::reserve_rows(n, "stochastic RSI values")?,
     };
+    if period > 8 {
+        out.extend_from_slice(rsi);
+        let live = live_bytes.saturating_add(out.capacity() as u128 * size_of::<f64>() as u128);
+        stochrsi_k_in_place(&mut out, period, workspace, live)?;
+        return Ok(out);
+    }
     out.resize(n, f64::NAN);
     let start = rsi.iter().position(|&x| !missing::is_missing(x)).unwrap_or(n);
     let tail = &rsi[start..];
-    if period == 0 || period > tail.len() {
+    let suffix_rows = stochrsi_suffix_rows(tail.len(), period);
+    if suffix_rows == 0 {
         return Ok(out);
     }
     if period <= 8 && stoch_fastk_same_series_small_window(tail, period, &mut out[start..]) {
         return Ok(out);
     }
-    let capacity = out.capacity();
-    if let Some(workspace) = workspace.as_ref().filter(|_| capture) {
-        let mut suffix = workspace.alloc_vec(period, live_bytes + capacity as u128 * 8)?;
-        suffix.resize(period, (f64::NEG_INFINITY, f64::INFINITY));
-        let out_tail = &mut out[start..];
-        kernels::rolling_extrema(tail, tail, period, &mut suffix, |row, max, min| {
-            out_tail[row] = fastk_value::<true>(tail[row], max, min);
-        });
-        missing::blank_windows(out_tail, tail, period);
-    } else {
-        fill_stoch_from_extrema::<true>([tail, tail, tail], period, &mut out[start..], capacity, workspace, live_bytes)?;
-    }
+    let mut suffix = match workspace {
+        Some(workspace) => workspace.alloc_vec::<ExtremaPair>(
+            suffix_rows, live_bytes.saturating_add((out.capacity() as u128).saturating_mul(size_of::<f64>() as u128)),
+        )?,
+        None => volas_core::reserve_rows::<ExtremaPair>(suffix_rows, "stochastic RSI extrema")?,
+    };
+    suffix.resize(suffix_rows, (f64::NEG_INFINITY, f64::INFINITY));
+    let out_tail = &mut out[start..];
+    kernels::rolling_extrema(tail, tail, period, &mut suffix, |row, max, min| {
+        out_tail[row] = fastk_value::<true>(tail[row], max, min);
+    });
+    missing::blank_windows(out_tail, tail, period);
     Ok(out)
+}
+
+/// Project K into the owned RSI column after the checkpoints have read it.
+pub fn stochrsi_k_in_place(
+    rsi: &mut [f64], period: usize, workspace: Option<AdmittedWorkspace>, live_bytes: u128,
+) -> volas_core::Result<()> {
+    let start = rsi.iter().position(|&x| !missing::is_missing(x)).unwrap_or(rsi.len());
+    let (warmup, tail) = rsi.split_at_mut(start);
+    warmup.fill(f64::NAN);
+    if period == 0 || period > tail.len() {
+        tail.fill(f64::NAN);
+        return Ok(());
+    }
+    let mut prefix = match workspace {
+        Some(workspace) => workspace.alloc_vec::<ExtremaPair>(period, live_bytes)?,
+        None => volas_core::reserve_rows::<ExtremaPair>(period, "stochastic RSI extrema")?,
+    };
+    let identity = (f64::NEG_INFINITY, f64::INFINITY);
+    prefix.resize(period, identity);
+    let include = |(high, low): ExtremaPair, x| {
+        if missing::is_missing(x) || high.is_nan() {
+            (f64::NAN, f64::NAN)
+        } else {
+            (high.max(x), low.min(x))
+        }
+    };
+    // Read each block's prefixes before overwriting it. Going backwards
+    // keeps the preceding block intact for the other half of every window.
+    for block in (1..tail.len().div_ceil(period)).rev() {
+        let (earlier, rest) = tail.split_at_mut(block * period);
+        let previous = &earlier[earlier.len() - period..];
+        let width = rest.len().min(period);
+        let current = &mut rest[..width];
+        let mut head = identity;
+        for (slot, &x) in prefix.iter_mut().zip(current.iter()) {
+            head = include(head, x);
+            *slot = head;
+        }
+        let mut suffix = previous[width..].iter().copied().fold(identity, include);
+        for i in (0..width).rev() {
+            let (high, low) = prefix[i];
+            current[i] = if high.is_nan() || suffix.0.is_nan() {
+                f64::NAN
+            } else {
+                fastk::<true>(current[i], high.max(suffix.0), low.min(suffix.1))
+            };
+            suffix = include(suffix, previous[i]);
+        }
+    }
+    let (high, low) = tail[..period].iter().copied().fold(identity, include);
+    tail[period - 1] = fastk_value::<true>(tail[period - 1], high, low);
+    tail[..period - 1].fill(f64::NAN);
+    Ok(())
 }
 
 /// Compute raw stochastic K over separate series within an admitted workspace.

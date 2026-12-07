@@ -283,11 +283,13 @@ fn empty_tails_admit_state_and_missing_rows_preserve_minimum_history() {
     assert_eq!(out, [42.0]);
     let missing = [f64::NAN];
     let mut next = [42.0; 3];
+    let mut index_next = [42.0; 5];
+    let index_state = [1.0, 0.0, 0.0, 3.0, 3.0];
     for (name, result) in [
         ("obv", ind::obv_resume_one(&missing, &v[..1], 0, &[1.; 3], &mut next)),
         ("pvt", ind::pvt_resume_one(&missing, &v[..1], 0, &[1.; 3], &mut next)),
-        ("nvi", ind::nvi_resume_one(&missing, &v[..1], 0, &[1.; 3], &mut next)),
-        ("pvi", ind::pvi_resume_one(&missing, &v[..1], 0, &[1.; 3], &mut next)),
+        ("nvi", ind::nvi_resume_one(&missing, &v[..1], 0, &index_state, &mut index_next)),
+        ("pvi", ind::pvi_resume_one(&missing, &v[..1], 0, &index_state, &mut index_next)),
         ("efi", ind::efi_resume_one(&missing, &v[..1], 5, 0, &[1., 0., 0., 1.], &mut next)),
         ("wad", ind::wad_resume_one(&h[..1], &l[..1], &missing, 0, &[1.; 3], &mut next)),
     ] {
@@ -297,6 +299,7 @@ fn empty_tails_admit_state_and_missing_rows_preserve_minimum_history() {
         rejected.push("tsi");
     }
     assert!(rejected.is_empty(), "invalid empty-tail or missing-row inputs accepted: {rejected:?}");
+    assert_eq!(index_next, [42.0; 5]);
     assert_eq!(next, [42.0; 3]);
 }
 
@@ -426,8 +429,8 @@ fn raw_batch_resumes_with_invalid_extents_do_not_panic_or_append() {
     declines!("macd", |out| raw::macd_resume(&data, 2, 0, 1, &[3.0; 2], &mut out));
     declines!("macd_signal", |out| raw::macd_signal_resume(&data, 2, 3, 0, true, 1, &[3.0, 3.0, 3.0, 0.0, 0.0], &mut out));
     declines!("trix", |out| raw::trix_resume(&data, 0, 1, &[3.0; 5], &mut out));
-    declines!("nvi", |out| raw::nvi_resume(&data, &short, 1, &[3.0; 3], &mut out));
-    declines!("pvi", |out| raw::pvi_resume(&data, &short, 1, &[3.0; 3], &mut out));
+    declines!("nvi", |out| raw::nvi_resume(&data, &short, 1, &[1.0, 0.0, 0.0, 3.0, 3.0], &mut out));
+    declines!("pvi", |out| raw::pvi_resume(&data, &short, 1, &[1.0, 0.0, 0.0, 3.0, 3.0], &mut out));
     declines!("efi", |out| raw::efi_resume(&data, &short, 2, 1, &[3.0, 0.0, 0.0, 3.0], &mut out));
     declines!("asi", |out| raw::asi_resume(&short, &data, &data, &data, 2.0, 1, &[3.0; 4], &mut out));
     assert!(faults.is_empty(), "invalid extents panicked or changed output: {faults:?}");
@@ -446,9 +449,16 @@ fn raw_scalar_resumes_decline_unaligned_inputs_before_writing() {
         ("pvi", Box::new(|s, n| raw::pvi_resume_one(&data, &short, 1, s, n))),
         ("asi", Box::new(|s, n| raw::asi_resume_one(&short, &data, &data, &data, 2.0, 1, s, n))),
     ] {
-        let width = if name == "asi" { 4 } else { 3 };
+        let index = matches!(name, "nvi" | "pvi");
+        let width = if index { 5 } else if name == "asi" { 4 } else { 3 };
         let mut next = vec![42.0; width];
-        let result = catch_unwind(AssertUnwindSafe(|| step(&vec![0.0; width], &mut next)));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            if index {
+                step(&[1.0, 0.0, 0.0, 3.0, 3.0], &mut next)
+            } else {
+                step(&vec![0.0; width], &mut next)
+            }
+        }));
         if !matches!(result, Ok(None)) || next != vec![42.0; width] {
             faults.push(name);
         }

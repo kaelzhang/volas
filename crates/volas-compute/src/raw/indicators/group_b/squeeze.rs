@@ -18,6 +18,9 @@ pub fn ttm_squeeze_momentum_with(high: &[f64], low: &[f64], close: &[f64], n: us
     if n == 0 || n > len || origin.checked_add(len).is_none() { return vec![f64::NAN; len]; }
     let hh = ind::hhv(high, n);
     let ll = ind::llv(low, n);
+    let unusual = |j: usize| [high[j], low[j], close[j]].iter()
+        .any(|&x| x.is_finite() && x != 0.0 && !volas_numeric::ieee::is_ordinary(x));
+    let first_unusual = if n > 1 { (0..len).find(|&j| unusual(j)) } else { None };
     let warmup = n - 1;
     let (mut delta, start, bounded) = if bounded && n >= 2 {
         // Extrema and means stay within the prices' 2^400 bound. The difference
@@ -28,50 +31,83 @@ pub fn ttm_squeeze_momentum_with(high: &[f64], low: &[f64], close: &[f64], n: us
         squeeze_delta_checked(close, &hh, &ll, n)
     };
     if start < len {
-        let rows = &delta[start..];
-        let sub = if !bounded && rows.iter().any(|x| x.is_infinite()) {
-            repair_regression(rows, n, origin + start, |j, sums| {
-                let i = start + j;
-                squeeze_wide_delta(close, [&hh, &ll], n, i, -64, sums)
-            })
-        } else {
-            ind::linreg_pass_with(rows, n, ind::LinregLine::Value, origin + start, bounded, &mut ())
-        };
+        let sub = ind::linreg_pass_with(&delta[start..], n, ind::LinregLine::Value, origin + start, bounded, &mut ());
         delta[start..].copy_from_slice(&sub);
+    }
+    if let Some(first) = first_unusual {
+        settle_unusual_windows(&mut delta, close, &hh, &ll, n, first, unusual);
     }
     delta
 }
 }
 
+/// A momentum whose rows (its residual windows and their regression, `2n - 1`
+/// rows) hold a price outside the ordinary range is read exactly. Every other
+/// row keeps the ordinary read, so a later extreme price leaves the published
+/// prefix unchanged.
 #[cold]
 #[inline(never)]
-fn repair_regression(
-    delta: &[f64], n: usize, origin: usize,
-    mut wide_delta: impl FnMut(usize, &mut SlidingWideSum) -> f64,
-) -> Vec<f64> {
-    let mut out = vec![f64::NAN; delta.len()];
-    let mut from = 0;
-    // A full window outside the affected region is wholly in one of these slices.
-    // Pass the absolute origin through so its fitting anchor is unchanged.
-    for end in (0..delta.len()).filter(|&i| delta[i].is_infinite()).chain(std::iter::once(delta.len())) {
-        if end - from >= n {
-            let plain = ind::linreg_pass_with(&delta[from..end], n, ind::LinregLine::Value, origin + from, false, &mut ());
-            out[from..end].copy_from_slice(&plain);
+fn settle_unusual_windows(
+    delta: &mut [f64], close: &[f64], hh: &[f64], ll: &[f64], n: usize, first: usize,
+    unusual: impl Fn(usize) -> bool,
+) {
+    let wide = squeeze_momentum_wide(close, hh, ll, n);
+    let reach = 2 * n - 1;
+    let mut last = None;
+    for i in first..delta.len() {
+        if unusual(i) {
+            last = Some(i);
         }
-        from = end + 1;
+        if last.is_some_and(|j| i - j < reach) {
+            delta[i] = wide[i];
+        }
     }
-    let mut sums = SlidingWideSum::new(n);
-    let lowered: Vec<_> = delta.iter().enumerate().map(|(i, &value)| {
-        if value.is_infinite() { wide_delta(i, &mut sums) } else { volas_numeric::scale::lower(value) }
-    }).collect();
-    let fit = ind::linreg_pass_with(&lowered, n, ind::LinregLine::Value, origin, false, &mut ());
-    let mut last_wide = None;
-    for (i, value) in out.iter_mut().enumerate() {
-        if delta[i].is_infinite() {
-            last_wide = Some(i);
+}
+
+/// Fit the residual numerators before dividing by their common 4n unit.
+#[cold]
+#[inline(never)]
+fn squeeze_momentum_wide(close: &[f64], hh: &[f64], ll: &[f64], n: usize) -> Vec<f64> {
+    use std::collections::VecDeque;
+    use crate::raw::indicators::statistic::linreg_recovery::linreg_exact_with_unit;
+    use volas_numeric::wide::WideSum;
+
+    let mut out = vec![f64::NAN; close.len()];
+    let mut close_sum = SlidingWideSum::new(n);
+    let mut residuals = VecDeque::<Option<WideSum>>::new();
+    let (mut total, mut ages) = (WideSum::default(), WideSum::default());
+    let mut missing = 0;
+    let n_float = n as f64;
+    for i in n - 1..close.len() {
+        close_sum.step(i, |j| Wide::of(close[j]));
+        let residual = if [close[i], hh[i], ll[i]].iter().all(|x| x.is_finite()) && close_sum.total().is_finite() {
+            let mut residual = WideSum::default();
+            residual.add_float_product_bounded(Wide::of(close[i]), Wide::of(4.0 * n_float));
+            residual.add_float_product_bounded(Wide::of(hh[i]), Wide::of(-n_float));
+            residual.add_float_product_bounded(Wide::of(ll[i]), Wide::of(-n_float));
+            residual.add_scaled_bounded(close_sum.finite_expansion().expect("compact input domain"), -2.0);
+            Some(residual)
+        } else {
+            None
+        };
+        ages.add_scaled_bounded(&total, 1.0);
+        if residuals.len() == n {
+            match residuals.pop_front().unwrap() {
+                Some(old) => {
+                    ages.add_scaled_bounded(&old, -n_float);
+                    total.add_scaled_bounded(&old, -1.0);
+                }
+                None => missing -= 1,
+            }
         }
-        if i + 1 >= n && last_wide.is_some_and(|j| i - j < n) {
-            *value = volas_numeric::scale::raise(fit[i]);
+        if let Some(value) = &residual {
+            total.add_scaled_bounded(value, 1.0);
+        } else {
+            missing += 1;
+        }
+        residuals.push_back(residual);
+        if residuals.len() == n && missing == 0 {
+            out[i] = linreg_exact_with_unit(&total, &ages, n, ind::LinregLine::Value, 4.0 * n_float);
         }
     }
     out
@@ -80,13 +116,11 @@ fn repair_regression(
 #[cold]
 #[inline(never)]
 fn squeeze_wide_delta(
-    close: &[f64], [hh, ll]: [&[f64]; 2], n: usize, i: usize, shift: i32, sums: &mut SlidingWideSum,
+    close: &[f64], [hh, ll]: [&[f64]; 2], n: usize, i: usize, sums: &mut SlidingWideSum,
 ) -> f64 {
     sums.step(i, |j| Wide::of(close[j]));
-    // The input witness admits only complete finite windows. Lowered
-    // recovery is requested only for differences that overflowed in those
-    // same windows.
-    volas_numeric::algebra::value_minus_window_midpoint_mean_wide(close[i], hh[i], ll[i], n, sums.finite_expansion().expect("compact input domain"), shift)
+    // The input witness admits only complete finite source windows.
+    volas_numeric::algebra::value_minus_window_midpoint_mean_wide(close[i], hh[i], ll[i], n, sums.finite_expansion().expect("compact input domain"), 0)
 }
 
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
@@ -110,7 +144,7 @@ fn squeeze_delta_bounded(close: &[f64], hh: &[f64], ll: &[f64], n: usize) -> Vec
             }
             volas_numeric::algebra::value_minus_window_midpoint_mean(
                 close[$i], hh[$i], ll[$i], &sum, n,
-                || squeeze_wide_delta(close, [hh, ll], n, $i, 0, &mut wide),
+                || squeeze_wide_delta(close, [hh, ll], n, $i, &mut wide),
             )
         }};
     }
@@ -152,7 +186,7 @@ fn squeeze_delta_checked(close: &[f64], hh: &[f64], ll: &[f64], n: usize) -> (Ve
         // completed window's sum words even after wide promotion.
         let [sum] = slide.state_sums();
         let value = volas_numeric::algebra::value_minus_window_midpoint_mean(
-            close[i], hh[i], ll[i], &sum, n, || squeeze_wide_delta(close, [hh, ll], n, i, 0, &mut wide));
+            close[i], hh[i], ll[i], &sum, n, || squeeze_wide_delta(close, [hh, ll], n, i, &mut wide));
         maximum = maximum.max(value.abs().to_bits());
         value
     }).collect();

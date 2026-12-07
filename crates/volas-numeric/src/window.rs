@@ -27,7 +27,7 @@ mod weighted;
 mod wide_ring;
 pub use wide_ring::{SlidingWideSum, SlidingWideSums, WideWindowError, WideWindowReset, WideWindowResetUndo, WideWindowUndo};
 pub use exp::{ExpWindow, LsbExpWindow, PeakWindow};
-pub use pair::{PairStatistic, SlidingBeta, SlidingCorrel, SlidingPairSums, correl_window_recover};
+pub use pair::{PairStatistic, SlidingBeta, SlidingCorrel, SlidingPairSums, correl_read_shifted, correl_window_recover};
 pub use quotient::SlidingQuotientSum;
 pub use power::{SlidingPowerSums, read_kurt};
 pub use shifted::SlidingShiftedSums;
@@ -147,6 +147,15 @@ fn fits_scale(exp: i32, max_span: i32, range: Range<usize>, row: &impl Fn(usize)
         }
     }
     true
+}
+
+/// Bound rounding from the shifted row terms and the centering subtraction.
+#[inline(always)]
+pub fn cross_moment_is_doubtful(cross: f64, product_sum: f64, correction: f64, xx: f64, yy: f64, count: f64) -> bool {
+    let row_bound = xx.sqrt() * yy.sqrt();
+    let scale = product_sum.abs().max(correction.abs()).max(row_bound);
+    let error = scale * ((12.0 * count + 16.0) * f64::EPSILON);
+    !cross.is_finite() || cross.abs() <= error
 }
 
 /// Exact correctly-rounded quotient `(sum * 2^exp) / denom` from an exact scaled `Csum`.

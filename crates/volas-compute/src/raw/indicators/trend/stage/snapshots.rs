@@ -9,7 +9,7 @@ use volas_core::materialization::AdmittedWorkspace;
 use volas_core::{Result, VolasError};
 
 use crate::missing::{CompleteRows, Input};
-use crate::pass::{StateSink, States};
+use crate::pass::{KernelCaptureLayout, StateSink, States, capture_arena_bytes};
 
 use super::{MaKind, MaStage, RecursiveKind, SmoothingCodec, Smoothed};
 
@@ -25,6 +25,33 @@ pub struct MaSnapshots<'a> {
 }
 
 impl MaStage {
+    /// Compact T3 capture over a borrowed, complete input column.
+    pub fn t3_capture_layout(self, rows: usize, marks: usize) -> Option<KernelCaptureLayout> {
+        let MaKind::Recursive(RecursiveKind::T3) = self.kind else { return None; };
+        if !self.can_capture(rows) { return None; }
+        let (retained, peak) = compact_capture_bytes(marks, self.capture_kernel_words());
+        let output = (rows as u128).saturating_mul(size_of::<f64>() as u128);
+        Some(KernelCaptureLayout {
+            kernel_words: self.state_len(),
+            retained_bytes: output.saturating_add(retained),
+            peak_bytes: output.saturating_add(peak),
+        })
+    }
+
+    /// An EMA child borrows the finite suffix and expands its output in place.
+    /// The short allocation can still be live if the scatter realloc moves it.
+    pub(in crate::raw::indicators) fn ema_snapshot_peak(rows: usize, leading: usize, marks: usize) -> u128 {
+        let (retained, peak) = compact_capture_bytes(marks, RecursiveKind::Ema.kernel_len());
+        let word = size_of::<f64>() as u128;
+        let short = (rows.saturating_sub(leading) as u128).saturating_mul(word);
+        let full = (rows as u128).saturating_mul(word);
+        if leading == 0 {
+            peak.saturating_add(full)
+        } else {
+            peak.saturating_add(short).max(retained.saturating_add(short).saturating_add(full))
+        }
+    }
+
     /// Checkpoint width before a recursive stage writes its input tail.
     #[doc(hidden)]
     pub fn capture_kernel_words(self) -> usize {
@@ -52,6 +79,15 @@ impl MaStage {
             input: Cow::Borrowed(data), rows: CompleteRows::All, requested: Vec::new(),
         })))
     }
+}
+
+fn compact_capture_bytes(marks: usize, width: usize) -> (u128, u128) {
+    let (retained, peak) = capture_arena_bytes(marks, width);
+    // Both the original row counts and the mapped sink counts stay in MaSnapshots.
+    let mark_lists = (marks as u128).saturating_mul(2 * size_of::<usize>() as u128);
+    let terminals = (width as u128).saturating_mul(2 * size_of::<f64>() as u128);
+    let fixed = mark_lists.saturating_add(terminals);
+    (retained.saturating_add(fixed), peak.saturating_add(fixed))
 }
 
 impl RecursiveKind {

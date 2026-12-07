@@ -7,8 +7,28 @@ use volas_compute::{missing::CompleteRows, raw::indicators as ind};
 use volas_core::dataframe::StateWordWriter;
 use volas_core::{Result, StateWords};
 
-use crate::{complete::BoundCommand, operands::Operands};
-use super::super::{anchor_plan::AnchorPlan, state::{FrameEncoder, FramedPoints}, window};
+use crate::{complete::BoundCommand, operands::{Frame, Operands}};
+use super::super::{anchor_plan::{self, AnchorPlan}, state::{FrameEncoder, FramedPoints}, window};
+
+pub(in crate::exec_resume) fn apo_capture_plan(
+    df: Frame<'_>, cmd: &BoundCommand<'_>, rows: usize, marks: usize,
+) -> Option<AnchorPlan> {
+    let pair = window::averages(cmd.name, cmd.sub, cmd.args)?;
+    let fast = pair.fast.t3_capture_layout(rows, marks)?;
+    let slow = pair.slow.t3_capture_layout(rows, marks)?;
+    if !anchor_plan::direct_inputs(df, cmd, |column| column.input_fact().is_bounded()) { return None; }
+    let kernel = fast.kernel_words.saturating_add(slow.kernel_words);
+    let width = anchor_plan::seeded_width(cmd, kernel)?;
+    let (open, seal) = anchor_plan::checkpoint_storage(marks, width);
+    let output = (rows as u128).saturating_mul(size_of::<f64>() as u128);
+    let endpoints = (width as u128).saturating_mul(2 * size_of::<f64>() as u128);
+    let framing = fast.retained_bytes.saturating_add(slow.retained_bytes.saturating_sub(output))
+        .saturating_add(open.max(seal)).saturating_add(endpoints);
+    let peak = fast.peak_bytes.max(fast.retained_bytes.saturating_add(slow.peak_bytes)).max(framing);
+    // Both the frame's marks and the complete-row counts outlive the two passes.
+    let mark_bytes = anchor_plan::mark_bytes(marks).saturating_mul(2);
+    Some(AnchorPlan::uniform(marks, kernel, width, peak.saturating_add(mark_bytes)))
+}
 
 pub(super) struct AveragePair<'a> {
     values: Vec<f64>,

@@ -258,6 +258,18 @@ pub fn rsi_pass_with<S: crate::pass::StateSink>(close: &[f64], period: usize, bo
     }
 }
 
+pub(super) fn rsi_capture_layout(rows: usize, marks: usize) -> crate::pass::KernelCaptureLayout {
+    let (arena, peak) = crate::pass::capture_arena_bytes(marks, RSI_STATE);
+    let values = (rows as u128).saturating_mul(size_of::<f64>() as u128);
+    let terminals = size_of::<[f64; RSI_STATE]>() as u128 * 2;
+    let marks = (marks as u128).saturating_mul(size_of::<usize>() as u128);
+    crate::pass::KernelCaptureLayout {
+        kernel_words: RSI_STATE,
+        retained_bytes: values.saturating_add(terminals).saturating_add(arena),
+        peak_bytes: values.saturating_add(terminals).saturating_add(peak).saturating_add(marks),
+    }
+}
+
 /// Chande Momentum Oscillator (TA-Lib CMO): `100·((avgGain−avgLoss)/(avgGain+avgLoss))`
 /// over the same Wilder-averaged gains and losses as RSI ([`GainLoss`]); a flat window
 /// (gain + loss = 0) yields 0. Lookback `period`. (Algebraically `2·RSI − 100`; computed

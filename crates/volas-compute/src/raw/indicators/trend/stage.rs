@@ -293,6 +293,50 @@ impl MaStage {
         Some(())
     }
 
+    /// Seed a recursive PPO leg in common units selected from the completed
+    /// activities. Its input tail remains in price units until seeding.
+    #[cold]
+    fn seed_wide_ppo(
+        self, kind: RecursiveKind, prior: &[f64], input: f64, kernel: &mut [f64],
+    ) -> Option<(f64, volas_numeric::scale::ScalePower)> {
+        use volas_numeric::scale::{ScaledState, wide_ema_seed};
+        use volas_numeric::wide::Wide;
+
+        let inputs = prior.iter().copied().chain(std::iter::once(input)).map(Wide::of);
+        let p = self.period;
+        Some(match kind {
+            RecursiveKind::Ema => {
+                let (_, values) = wide_ema_seed(inputs, [p], false)?;
+                let seeded = ScaledState::from_wide_decay(values);
+                let [value] = seeded.words();
+                Smoothed::plain(value).write_snapshot(kernel);
+                (value, seeded.scale())
+            }
+            RecursiveKind::Dema => {
+                let (_, values) = wide_ema_seed(inputs, [p; 2], false)?;
+                let seeded = ScaledState::from_wide_decay(values);
+                let [a, b] = seeded.words();
+                kernel.copy_from_slice(&[a, b]);
+                (super::cascade::dema_of(a, b), seeded.scale())
+            }
+            RecursiveKind::Tema => {
+                let (_, values) = wide_ema_seed(inputs, [p; 3], false)?;
+                let seeded = ScaledState::from_wide_decay(values);
+                let [a, b, c] = seeded.words();
+                kernel.copy_from_slice(&[a, b, c]);
+                (super::cascade::tema_of(a, b, c), seeded.scale())
+            }
+            RecursiveKind::T3 => {
+                let (_, values) = wide_ema_seed(inputs, [p; 6], true)?;
+                let seeded = ScaledState::from_wide_decay(values);
+                let words = seeded.words();
+                kernel.copy_from_slice(&words);
+                (super::cascade::t3_seed_value(p, &words), seeded.scale())
+            }
+            _ => return None,
+        })
+    }
+
     /// Evaluate this stage's current output as a `Wide` value from its carried state,
     /// avoiding spurious `±inf` when an overshooting MA (DEMA/TEMA/T3) exceeds `f64::MAX`.
     /// Returns `None` if `state` does not have this stage's admitted shape and domain.

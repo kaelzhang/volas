@@ -1,0 +1,264 @@
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::ptr;
+
+use volas_compute::window::{self as w, EwmMetric, WindowMetric, WindowRequest};
+use volas_core::{Column, DataFrame, DType, MemoryBudget, VolasError};
+use volas_numeric::wide::{Wide, WideSum};
+
+thread_local! {
+    static LIVE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+}
+
+struct MeasureLive;
+
+#[global_allocator]
+static ALLOCATOR: MeasureLive = MeasureLive;
+
+fn allocated(bytes: usize) {
+    let _ = LIVE.try_with(|state| {
+        if let Some((live, peak)) = state.get() {
+            let live = live + bytes;
+            state.set(Some((live, live.max(peak))));
+        }
+    });
+}
+
+fn freed(bytes: usize) {
+    let _ = LIVE.try_with(|state| {
+        if let Some((live, peak)) = state.get() {
+            state.set(Some((live - bytes, peak)));
+        }
+    });
+}
+
+unsafe impl GlobalAlloc for MeasureLive {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: forward the allocator's layout to System.
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() {
+            allocated(layout.size());
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        freed(layout.size());
+        // SAFETY: ptr was allocated by System with this layout.
+        unsafe { System.dealloc(ptr, layout) };
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // Count concurrent old and new blocks for a moving reallocation.
+        let Ok(replacement) = Layout::from_size_align(size, layout.align()) else {
+            return ptr::null_mut();
+        };
+        // SAFETY: the new layout carries the original alignment.
+        let next = unsafe { self.alloc(replacement) };
+        if !next.is_null() {
+            // SAFETY: the blocks are disjoint and the copy fits both layouts.
+            unsafe {
+                ptr::copy_nonoverlapping(ptr, next, layout.size().min(size));
+                self.dealloc(ptr, layout);
+            }
+        }
+        next
+    }
+}
+
+fn measure<T>(work: impl FnOnce() -> T) -> (T, u128) {
+    LIVE.with(|state| assert!(state.replace(Some((0, 0))).is_none()));
+    let value = work();
+    let (_, peak) = LIVE.with(|state| state.replace(None)).unwrap();
+    (value, peak as u128)
+}
+
+fn check(
+    request: WindowRequest<'_>, x: &Column, y: Option<&Column>, expected: &[f64], dtype: DType,
+) {
+    let peak = request.peak_bytes(x, y).unwrap();
+    let cap = u64::try_from(peak).unwrap();
+    let mut short = MemoryBudget::with_cap(Some(cap - 1));
+    let (refused, refusal_peak) = measure(|| request.run(x, y, &mut short));
+    assert!(matches!(refused, Err(VolasError::Memory(_))));
+    assert_eq!(short.committed(), 0);
+    assert!(refusal_peak < 4096, "refusal allocated {refusal_peak} bytes");
+
+    let mut exact = MemoryBudget::with_cap(Some(cap));
+    let (output, measured) = measure(|| request.run(x, y, &mut exact));
+    let output = output.unwrap();
+    assert!(measured <= peak && peak * 10 <= measured * 11, "peak {peak}, measured {measured}");
+    assert_eq!(output.dtype(), dtype);
+    for (i, (&actual, &want)) in output.to_f64_vec().unwrap().iter().zip(expected).enumerate() {
+        assert_eq!(output.is_valid(i), !want.is_nan(), "validity at row {i}");
+        assert!(actual.is_nan() && want.is_nan() || actual.to_bits() == want.to_bits(), "row {i}: {actual} vs {want}");
+    }
+    assert_eq!(output.len(), expected.len());
+}
+
+#[test]
+fn trailing_windows_admit_result_and_kernel_workspace_at_the_measured_peak() {
+    const N: usize = 65536;
+    let mut values = (0..N).map(|i| ((i * 97) % N) as f64).collect::<Vec<_>>();
+    values[9] = f64::NAN;
+    let others = (0..N).map(|i| (i % 37) as f64).collect::<Vec<_>>();
+    let x = Column::f64(values.clone());
+    let y = Column::f64(others.clone());
+    let window = 32;
+    let minimum = 4;
+    use WindowMetric::*;
+    let unpaired = [
+        (Count, w::count(&values, window, minimum, false), DType::I64),
+        (Sum, w::sum(&values, window, minimum), DType::F64),
+        (Mean, w::mean(&values, window, minimum), DType::F64),
+        (Var(1), w::var(&values, window, minimum, 1), DType::F64),
+        (Std(1), w::std(&values, window, minimum, 1), DType::F64),
+        (Sem(1), w::sem(&values, window, minimum, 1), DType::F64),
+        (Min, w::min(&values, window, minimum), DType::F64),
+        (Max, w::max(&values, window, minimum), DType::F64),
+        (Skew, w::skew(&values, window, minimum), DType::F64),
+        (Kurt, w::kurt(&values, window, minimum), DType::F64),
+        (Median, w::median(&values, window, minimum), DType::F64),
+        (Mode, w::mode(&values, window, minimum), DType::F64),
+        (Nunique, w::nunique(&values, window, minimum), DType::I64),
+        (
+            Quantile { q: 0.3, interpolation: "linear" },
+            w::quantile(&values, window, minimum, 0.3, "linear"), DType::F64,
+        ),
+    ];
+    for (metric, expected, dtype) in unpaired {
+        let request = WindowRequest::Trailing { window, min_periods: minimum, center: false, metric };
+        check(request, &x, None, &expected.unwrap(), dtype);
+    }
+    let valid = values.iter().map(|v| v.is_finite()).collect::<Vec<_>>();
+    for (metric, last) in [(First, false), (Last, true)] {
+        let positions = w::edge_positions(&valid, window, minimum, last).unwrap();
+        let expected = positions.into_iter().map(|i| i.map_or(f64::NAN, |i| values[i])).collect::<Vec<_>>();
+        let request = WindowRequest::Trailing { window, min_periods: minimum, center: false, metric };
+        check(request, &x, None, &expected, DType::F64);
+    }
+    let pairs = [
+        (Cov(1), w::cov(&values, &others, window, minimum, 1)),
+        (Corr, w::corr(&values, &others, window, minimum)),
+    ];
+    for (metric, expected) in pairs {
+        let request = WindowRequest::Trailing { window, min_periods: minimum, center: false, metric };
+        check(request, &x, Some(&y), &expected.unwrap(), DType::F64);
+    }
+
+    let mut padded = values.clone();
+    let forward = N - N / 2 - 1;
+    padded.resize(N + forward, f64::NAN);
+    let rank = w::rank_padded(&padded, N, minimum, "average", true, false, N).unwrap();
+    let request = WindowRequest::Trailing {
+        window: N, center: true, min_periods: minimum,
+        metric: Rank { method: "average", ascending: true, pct: false },
+    };
+    check(request, &x, None, &rank[forward..], DType::F64);
+    for (metric, expected, dtype) in [
+        (Median, w::median(&values, usize::MAX, minimum), DType::F64),
+        (Nunique, w::nunique(&values, usize::MAX, minimum), DType::I64),
+    ] {
+        let request = WindowRequest::Trailing { window: usize::MAX, min_periods: minimum, center: false, metric };
+        check(request, &x, None, &expected.unwrap(), dtype);
+    }
+}
+
+#[test]
+fn ewm_admits_an_output_and_only_the_needed_conversions() {
+    let narrow = (0..8192).map(|i| if i == 4 { f32::NAN } else { (i % 97) as f32 }).collect::<Vec<_>>();
+    let values = narrow.iter().copied().map(f64::from).collect::<Vec<_>>();
+    let x = Column::f32(narrow);
+    let y = Column::f64(values.clone());
+    let alpha = 0.15;
+    let minimum = 3;
+    let metrics = [
+        (EwmMetric::Sum, None, w::ewm_sum(&values, alpha, true, minimum)),
+        (EwmMetric::Mean, None, w::ewm_mean(&values, alpha, true, true, minimum)),
+        (EwmMetric::Var { bias: false }, None, w::ewm_var(&values, alpha, true, true, false, minimum)),
+        (EwmMetric::Std { bias: true }, None, w::ewm_std(&values, alpha, true, true, true, minimum)),
+        (EwmMetric::Cov { bias: true }, Some(&y), w::ewm_cov(&values, &values, alpha, true, true, true, minimum)),
+        (EwmMetric::Corr, Some(&y), w::ewm_corr(&values, &values, alpha, true, true, minimum)),
+    ];
+    for (metric, other, expected) in metrics {
+        let request = WindowRequest::Ewm { alpha, adjust: true, ignore_na: true, min_periods: minimum, metric };
+        check(request, &x, other, &expected.unwrap(), DType::F64);
+    }
+}
+
+#[test]
+fn frame_admission_counts_all_results_before_materializing_a_column() {
+    let rows = 8192;
+    let source = Column::f64((0..rows).map(|i| i as f64).collect());
+    let frame = DataFrame::new(vec!["x".into(), "y".into()], vec![source.clone(), source.clone()], None).unwrap();
+    let request = WindowRequest::Trailing {
+        window: usize::MAX, min_periods: 1, center: false, metric: WindowMetric::Median,
+    };
+    let single = request.peak_bytes(&source, None).unwrap() as u64;
+    let mut budget = MemoryBudget::with_cap(Some(single));
+    let (refusal, allocated) = measure(|| request.run_frame(&frame, &mut budget));
+    assert!(matches!(refusal, Err(VolasError::Memory(_))));
+    assert_eq!(budget.committed(), 0);
+    assert!(allocated < 4096, "allocated {allocated} bytes before refusal");
+
+    let cap = single + (rows * size_of::<f64>() + 1024) as u64;
+    let output = request.run_frame(&frame, &mut MemoryBudget::with_cap(Some(cap))).unwrap();
+    assert_eq!(output.columns()[0], output.columns()[1]);
+}
+
+#[test]
+fn exponent_spread_and_normalized_recovery_fit_the_admitted_workspace() {
+    let x = (-1000..=1000).step_by(57).map(|e| 2.0_f64.powi(e)).collect::<Vec<_>>();
+    let y = x.iter().rev().copied().collect::<Vec<_>>();
+    let source = Column::f64(x.clone());
+    let other = Column::f64(y.clone());
+    let window = usize::MAX;
+    let minimum = 4;
+    use WindowMetric::*;
+
+    for (metric, right, expected) in [
+        (Sum, None, w::sum(&x, window, minimum)),
+        (Mean, None, w::mean(&x, window, minimum)),
+        (Std(1), None, w::std(&x, window, minimum, 1)),
+        (Skew, None, w::skew(&x, window, minimum)),
+        (Kurt, None, w::kurt(&x, window, minimum)),
+        (Cov(1), Some(&other), w::cov(&x, &y, window, minimum, 1)),
+        (Corr, Some(&other), w::corr(&x, &y, window, minimum)),
+    ] {
+        let request = WindowRequest::Trailing { window, min_periods: minimum, center: false, metric };
+        let peak = request.peak_bytes(&source, right).unwrap();
+        let short = &mut MemoryBudget::with_cap(Some(peak as u64 - 1));
+        assert!(matches!(request.run(&source, right, short), Err(VolasError::Memory(_))));
+        assert_eq!(short.committed(), 0);
+        let exact = &mut MemoryBudget::with_cap(Some(peak as u64));
+        let (actual, measured) = measure(|| request.run(&source, right, exact));
+        assert!(measured <= peak, "measured {measured}, admitted {peak}");
+        for (actual, expected) in actual.unwrap().as_f64().unwrap().iter().zip(expected.unwrap()) {
+            assert!(actual.is_nan() && expected.is_nan() || actual.to_bits() == expected.to_bits());
+        }
+    }
+}
+
+#[test]
+fn spill_grant_covers_clones_and_releases_finished_expansions() {
+    let words = WideSum::INLINE_WORDS + 1;
+    let initial_spill = 2 * WideSum::INLINE_WORDS * size_of::<Wide>();
+    let copy = words * size_of::<Wide>();
+    let kernel = || {
+        let build = || {
+            let mut sum = WideSum::default();
+            for i in 0..words {
+                sum.add(Wide::new(1.0, i as i64 * 60));
+            }
+            sum
+        };
+        {
+            let sum = build();
+            let cloned = sum.clone();
+            assert_eq!(cloned.word_count(), words);
+        }
+        build().word_count()
+    };
+    assert_eq!(WideSum::with_spill_workspace((initial_spill + copy - 1) as u128, kernel), None);
+    assert_eq!(WideSum::with_spill_workspace((initial_spill + copy) as u128, kernel), Some(words));
+}

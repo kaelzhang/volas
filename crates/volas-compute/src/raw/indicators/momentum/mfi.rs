@@ -71,7 +71,7 @@ fn mfi_pass_rows<const BANDED: bool, S: crate::pass::StateSink>(high: &[f64], lo
     let flow_span = flow_limit.to_bits() - f64::MIN_POSITIVE.to_bits();
     let mut clean = (BANDED
         || (prev_tp.is_finite()
-            && (prev_tp >= f64::MIN_POSITIVE || (h0 == 0.0 && l0 == 0.0 && c0 == 0.0))))
+            && (prev_tp > f64::MIN_POSITIVE || (h0 == 0.0 && l0 == 0.0 && c0 == 0.0))))
         && (h0 >= 0.0)
         && (l0 >= 0.0)
         && (c0 >= 0.0);
@@ -232,7 +232,7 @@ fn mfi_flow(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], j: usize) 
     }
     let now = typical_checked(cur);
     let prev_tp = typical_checked(prev);
-    let flow = if now.abs() < f64::MIN_POSITIVE && cur.iter().any(|&x| x != 0.0) {
+    let flow = if now.abs() <= f64::MIN_POSITIVE && cur.iter().any(|&x| x != 0.0) {
         if vol == 0.0 { 0.0 } else { f64::NAN }
     } else {
         volas_numeric::algebra::checked_product(now, vol)
@@ -248,13 +248,15 @@ fn observed_flow<const BANDED: bool>(h: f64, l: f64, c: f64, tp: f64, volume: f6
     let flow = tp * volume;
     if !BANDED {
         let min = f64::MIN_POSITIVE.to_bits();
-        if (flow.abs().to_bits().wrapping_sub(min) > flow_span) | (tp.to_bits() < min) {
+        if (flow.abs().to_bits().wrapping_sub(min) > flow_span) | (tp.abs().to_bits() <= min)
+            | volas_numeric::algebra::product_needs_recovery(flow, tp, volume)
+        {
             // Only an exact zero can pass outside the normal band. A nonzero
             // subnormal, an underflowed typical price or product, and an
             // overflowing flow all recover.
             let true_zero_tp = tp == 0.0 && h == 0.0 && l == 0.0 && c == 0.0;
-            *clean &= (tp.to_bits() >= min || true_zero_tp || volume == 0.0)
-                && (flow.abs().to_bits().wrapping_sub(min) <= flow_span
+            *clean &= (tp.abs().to_bits() > min || true_zero_tp || volume == 0.0)
+                && ((flow.abs().to_bits() > min && flow.abs().to_bits().wrapping_sub(min) <= flow_span)
                     || (flow == 0.0 && (true_zero_tp || volume == 0.0)));
         }
     }

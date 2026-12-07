@@ -113,7 +113,12 @@ fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S]
                 slide_row!(i, src[i], { if i > first { sum.sub(src[i - period]); } });
                 if i >= first {
                     // SAFETY: `i < n`, the buffer's length.
-                    unsafe { out.set(i, sum.mean(pf)) };
+                    let mean = if INTERNAL || bounded {
+                        sum.mean(pf)
+                    } else {
+                        volas_numeric::ieee::mean_of_ordinary_words(sum.words(), pf)
+                    };
+                    unsafe { out.set(i, mean) };
                 }
             }
         }
@@ -121,7 +126,11 @@ fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S]
             // A poisoned sum can carry an input NaN's payload, including the
             // debug buffer's unwritten-slot marker. Discard that pass first.
             let out = out.finish();
-            if bounded || first >= n || crate::guard::finite_means(&out, first) {
+            if bounded || if S::CAPTURE || INTERNAL {
+                crate::guard::finite_means(&out, first)
+            } else {
+                valid_plain_means(src, &out, first)
+            } {
                 return out;
             }
         }
@@ -132,6 +141,19 @@ fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S]
         sma_careful::<false, S>(data, period, origin, states)
     }
 }
+}
+
+/// With terms at least 2^-760, the sum lies on the 2^-812 lattice.
+/// After division by a usize, a nonzero quotient is at least 2^-876.
+/// Its 53-bit significand and a second division in the correction still
+/// leave the result above the normal floor.
+#[inline(never)]
+fn valid_plain_means(src: &[f64], out: &[f64], first: usize) -> bool {
+    const TERM_FLOOR: f64 = f64::from_bits((1023 - 760) << 52);
+    first >= out.len() || (crate::guard::finite_means(out, first)
+        && src.chunks(64).all(|block| block.iter().fold(true, |valid, &word| {
+            valid & !volas_numeric::ieee::below_floor(word, TERM_FLOOR)
+        })))
 }
 
 #[inline(always)]

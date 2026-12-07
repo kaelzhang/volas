@@ -30,8 +30,32 @@ use resume::vr_volumes;
 #[inline(always)]
 fn sum_ratio<const PERCENT: bool>(a: f64, b: f64, n: usize) -> f64 {
     let n = n as f64 * volas_numeric::algebra::fit(n);
-    let (a, b) = (a * n, b * n);
+    let [a, b] = fit_ratio_inputs([a, b], n, f64::MIN_POSITIVE);
     if PERCENT { volas_numeric::algebra::ratio_product(a, b, 100.0) } else { a / b }
+}
+
+/// Avoid reducing the precision of a shared-unit ratio before reading it.
+#[inline(always)]
+fn fit_ratio_inputs<const N: usize>(inputs: [f64; N], scale: f64, extra: f64) -> [f64; N] {
+    let fitted = inputs.map(|x| x * scale);
+    if fitted.into_iter().zip(inputs).any(|(x, source)| source != 0.0 && x.abs() <= extra) {
+        lift_ratio_inputs(inputs, scale)
+    } else {
+        fitted
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn lift_ratio_inputs<const N: usize>(inputs: [f64; N], scale: f64) -> [f64; N] {
+    use volas_numeric::ieee::{shift, unbiased_exponent};
+    let highest = inputs.into_iter().filter_map(unbiased_exponent).max().unwrap_or(0);
+    let lift = (1021 - highest).clamp(0, 100);
+    if lift == 0 {
+        inputs
+    } else {
+        inputs.map(|x| shift(x, lift) * scale)
+    }
 }
 
 /// A quotient of two normal window means needs neither overflowed terms nor a
@@ -283,7 +307,16 @@ fn vr_scale(n: usize) -> f64 {
 
 #[inline(always)]
 fn vr_parts([u, d, p]: [f64; 3], scale: f64) -> (f64, f64) {
-    let (u, d, p) = (u * scale, d * scale, p * scale);
+    let [u, d, p] = fit_ratio_inputs([u, d, p], scale, 2.0 * f64::MIN_POSITIVE);
+    if p != 0.0 && (p * 0.5).abs() <= f64::MIN_POSITIVE {
+        // Restore common headroom for the flat-volume half term.
+        let u = Wide::of(u);
+        let d = Wide::of(d);
+        let half = Wide::new(p, -1);
+        let (num, den) = (u + half, d + half);
+        let power = num.exponent().unwrap_or(0).max(den.exponent().unwrap_or(0)).min(0);
+        return (num.at(power), den.at(power));
+    }
     (u + 0.5 * p, d + 0.5 * p)
 }
 
@@ -298,7 +331,7 @@ pub(super) fn vr_of(means: [f64; 3], n: usize, row: usize, close: &[f64], volume
 #[inline(always)]
 fn vr_read(means: [f64; 3], scale: f64, n: usize, row: usize, recover: impl FnOnce() -> f64) -> f64 {
     let (num, den) = vr_parts(means, scale);
-    if ratio_operands_need_tail_recovery(num, den) && n > 0 && row >= n {
+    if (ratio_operands_need_tail_recovery(num, den) || !num.is_finite() || !den.is_finite()) && n > 0 && row >= n {
         recover()
     } else {
         volas_numeric::algebra::ratio_product(num, den, 100.0)
@@ -725,9 +758,12 @@ pub fn ichimoku_with(
         IchimokuLine::Tenkan => midpoint(tenkan),
         IchimokuLine::Kijun => midpoint(kijun),
         IchimokuLine::SenkouA => {
-            let (t, k) = (midpoint(tenkan), midpoint(kijun));
-            let raw: Vec<f64> = (0..high.len()).map(|i| volas_numeric::algebra::midpoint(t[i], k[i])).collect();
-            shift_forward(&raw, kijun)
+            let (mut th, tl) = kernels::rolling_max_min(high, low, tenkan);
+            let (kh, kl) = kernels::rolling_max_min(high, low, kijun);
+            for (i, high) in th.iter_mut().enumerate() {
+                *high = volas_numeric::algebra::mean_of_four_extrema([*high, tl[i], kh[i], kl[i]]);
+            }
+            shift_forward(&th, kijun)
         }
         IchimokuLine::SenkouB => shift_forward(&midpoint(senkou_b), kijun),
         IchimokuLine::Chikou => missing::map_terms(close.len(), 0, complete, |i| [close[i]], |_, [c]| c),

@@ -79,9 +79,9 @@ fn raw_entries_do_not_index_past_an_input() {
     probe!("pvt_final_state", 2, |input, _state| ind::pvt_final_state(input[0], input[1]));
     probe!("pvt_resume", 2, |input, _state| ind::pvt_resume(input[0], input[1], 20, &[0.0; 4], &mut Vec::new()));
     probe!("nvi_final_state", 2, |input, _state| ind::nvi_final_state(input[0], input[1]));
-    probe!("nvi_resume", 2, |input, _state| ind::nvi_resume(input[0], input[1], 20, &[0.0; 3], &mut Vec::new()));
+    probe!("nvi_resume", 2, |input, _state| ind::nvi_resume(input[0], input[1], 20, &[0.0; 5], &mut Vec::new()));
     probe!("pvi_final_state", 2, |input, _state| ind::pvi_final_state(input[0], input[1]));
-    probe!("pvi_resume", 2, |input, _state| ind::pvi_resume(input[0], input[1], 20, &[0.0; 3], &mut Vec::new()));
+    probe!("pvi_resume", 2, |input, _state| ind::pvi_resume(input[0], input[1], 20, &[0.0; 5], &mut Vec::new()));
     probe!("pvt_resume_one", 2, |input, state| ind::pvt_resume_one(input[0], input[1], 20, &state, &mut state.clone()));
     probe!("nvi_resume_one", 2, |input, state| ind::nvi_resume_one(input[0], input[1], 20, &state, &mut state.clone()));
     probe!("pvi_resume_one", 2, |input, state| ind::pvi_resume_one(input[0], input[1], 20, &state, &mut state.clone()));

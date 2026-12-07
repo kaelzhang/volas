@@ -2,11 +2,9 @@
 //! uses native floats and transfers the live state to a wider exponent range
 //! before tiny weights, out-of-band observations or decay can erase a moment.
 
-use std::mem::MaybeUninit;
 use std::ops::Div;
 
 use super::{validate_alpha, validate_pair, WindowError};
-use crate::buf::build_f64;
 use crate::missing::is_missing;
 use volas_numeric::exact::{Center, Compensated, StepWeights};
 use volas_numeric::ieee::{is_ordinary, two_sum};
@@ -66,6 +64,9 @@ enum Moment {
 struct State<T> {
     means: [Center<T>; 2],
     cov: T,
+    // Paired moments keep a correction even when their ordinary read is safe.
+    cross: (T, T),
+    cross_bound: T,
     vx: T,
     vy: T,
     weight: (T, T),
@@ -77,7 +78,8 @@ struct State<T> {
 
 impl<T: Number> State<T> {
     fn new() -> Self {
-        Self { means: [Center::default(); 2], cov: T::default(), vx: T::default(), vy: T::default(),
+        Self { means: [Center::default(); 2], cov: T::default(),
+            cross: (T::default(), T::default()), cross_bound: T::default(), vx: T::default(), vy: T::default(),
             weight: (T::from(1.0), T::default()), cross_weight: T::default(), observations: 0 }
     }
 
@@ -87,6 +89,18 @@ impl<T: Number> State<T> {
         let y = if PAIRED { T::from(y) } else { x };
         self.means = [Center::exact(x), Center::exact(y)];
         self.observations = 1;
+    }
+
+    #[inline(always)]
+    fn ratio_pair(weight: (T, T), total: (T, T), ratio: T, inv: T) -> (T, T) {
+        let residual = T::mul_add(-ratio, total.1, T::mul_add(-ratio, total.0, weight.0) + weight.1);
+        (ratio, residual * inv)
+    }
+
+    #[inline(always)]
+    fn deviation_pair(value: T, center: Center<T>) -> (T, T) {
+        let (hi, lo) = T::two_diff(value, center.high());
+        T::two_sum(hi, lo - center.low())
     }
 
     #[inline(always)]
@@ -111,7 +125,26 @@ impl<T: Number> State<T> {
         let step = StepWeights::new(old, new, total, inv, old_ratio, new_ratio, anchor_value);
         self.observations += 1;
         let factor = old_ratio * new_ratio;
-        self.cov = old_ratio * self.cov + factor * (dx * dy);
+        let weighted_prior = old_ratio * self.cov;
+        let weighted_delta = factor * (dx * dy);
+        let plain = weighted_prior + weighted_delta;
+        self.cov = plain;
+        if PAIRED {
+            let old_step = Self::ratio_pair(old, total, old_ratio, inv);
+            let new_step = Self::ratio_pair((new, T::default()), total, new_ratio, inv);
+            let pair_weight = StepWeights::mul_pair(old_step, new_step);
+            let delta = StepWeights::mul_pair(Self::deviation_pair(x, mx), Self::deviation_pair(y, my));
+            let prior = StepWeights::mul_pair(old_step, self.cross);
+            let term = StepWeights::mul_pair(pair_weight, delta);
+            let (hi, lo) = T::two_sum(prior.0, term.0);
+            self.cross = T::two_sum(hi, (lo + prior.1) + term.1);
+
+            let local = (weighted_prior.abs() + weighted_delta.abs()) * T::from(8.0 * f64::EPSILON);
+            self.cross_bound = old_ratio * self.cross_bound + local;
+            if plain.abs().le_nonneg(self.cross_bound) {
+                self.cov = self.cross.0 + self.cross.1;
+            }
+        }
         if CORRELATION {
             self.vx = old_ratio * self.vx + factor * (dx * dx);
             self.vy = old_ratio * self.vy + factor * (dy * dy);
@@ -180,6 +213,7 @@ impl<T: Number> State<T> {
 impl From<State<f64>> for State<Wide> {
     fn from(s: State<f64>) -> Self {
         Self { means: s.means.map(|c| c.map(Wide::from)), cov: s.cov.into(),
+            cross: (s.cross.0.into(), s.cross.1.into()), cross_bound: s.cross_bound.into(),
             vx: s.vx.into(), vy: s.vy.into(), weight: (s.weight.0.into(), s.weight.1.into()),
             cross_weight: s.cross_weight.into(), observations: s.observations }
     }
@@ -188,59 +222,57 @@ impl From<State<f64>> for State<Wide> {
 volas_numeric::fma_dispatch! {
     #[inline(never)]
     fn run[const PAIRED: bool, const CORRELATION: bool, const ADJUST: bool]::[PAIRED, CORRELATION, ADJUST](
-        x: &[f64], y: &[f64], w: Weights, moment: Moment,
-    ) -> Vec<f64> {
-        build_f64(x.len(), |out| {
-            if w.new < MIN_MOMENT_WEIGHT {
-                extend::<PAIRED, CORRELATION>(out, x, y, State::new(), w, moment, f64::NAN);
-                return;
-            }
+        x: &[f64], y: &[f64], w: Weights, moment: Moment, out: &mut [f64],
+    ) {
+        if w.new < MIN_MOMENT_WEIGHT {
+            extend::<PAIRED, CORRELATION>(out, x, y, State::new(), w, moment, f64::NAN);
+            return;
+        }
 
-            let mut state = State::<f64>::new();
-            let mut last = f64::NAN;
-            let mut start = 0;
-            for (row, ((slot, &xi), &yi)) in out.iter_mut().zip(x).zip(y).enumerate() {
-                let present = if PAIRED { is_ordinary(xi) & is_ordinary(yi) } else { is_ordinary(xi) };
-                if present {
-                    state.seed::<PAIRED>(xi, yi);
-                    last = state.read::<PAIRED>(moment, w);
-                    slot.write(last);
-                    start = row + 1;
-                    break;
-                }
-                if is_missing(xi) || (PAIRED && is_missing(yi)) {
-                    slot.write(f64::NAN);
-                    start = row + 1;
-                    continue;
-                }
-                extend::<PAIRED, CORRELATION>(&mut out[row..], &x[row..], &y[row..], state.into(), w, moment, f64::NAN);
-                return;
-            }
-
-            for (offset, ((slot, &xi), &yi)) in out[start..].iter_mut().zip(&x[start..]).zip(&y[start..]).enumerate() {
-                let present = if PAIRED { is_ordinary(xi) & is_ordinary(yi) } else { is_ordinary(xi) };
-                if present && (w.decay.0 == 0.0 || !state.near_underflow::<CORRELATION>())
-                    && state.observe::<PAIRED, CORRELATION, ADJUST>(xi, yi, w)
-                {
-                    last = state.read::<PAIRED>(moment, w);
-                    slot.write(last);
-                    continue;
-                }
-                if !present {
-                    if let Some((weight, cross_weight)) = skip_native_gap::<PAIRED>(
-                        xi, yi, state.weight, state.cross_weight, state.observations, w,
-                    ) {
-                        state.weight = weight;
-                        state.cross_weight = cross_weight;
-                        slot.write(last);
-                        continue;
-                    }
-                }
-                let row = start + offset;
-                extend::<PAIRED, CORRELATION>(&mut out[row..], &x[row..], &y[row..], state.into(), w, moment, last);
+        let mut state = State::<f64>::new();
+        let mut last = f64::NAN;
+        let mut start = 0;
+        for (row, ((slot, &xi), &yi)) in out.iter_mut().zip(x).zip(y).enumerate() {
+            let present = if PAIRED { is_ordinary(xi) & is_ordinary(yi) } else { is_ordinary(xi) };
+            if present {
+                state.seed::<PAIRED>(xi, yi);
+                last = state.read::<PAIRED>(moment, w);
+                *slot = last;
+                start = row + 1;
                 break;
             }
-        })
+            if is_missing(xi) || (PAIRED && is_missing(yi)) {
+                *slot = f64::NAN;
+                start = row + 1;
+                continue;
+            }
+            extend::<PAIRED, CORRELATION>(&mut out[row..], &x[row..], &y[row..], state.into(), w, moment, f64::NAN);
+            return;
+        }
+
+        for (offset, ((slot, &xi), &yi)) in out[start..].iter_mut().zip(&x[start..]).zip(&y[start..]).enumerate() {
+            let present = if PAIRED { is_ordinary(xi) & is_ordinary(yi) } else { is_ordinary(xi) };
+            if present && (w.decay.0 == 0.0 || !state.near_underflow::<CORRELATION>())
+                && state.observe::<PAIRED, CORRELATION, ADJUST>(xi, yi, w)
+            {
+                last = state.read::<PAIRED>(moment, w);
+                *slot = last;
+                continue;
+            }
+            if !present {
+                if let Some((weight, cross_weight)) = skip_native_gap::<PAIRED>(
+                    xi, yi, state.weight, state.cross_weight, state.observations, w,
+                ) {
+                    state.weight = weight;
+                    state.cross_weight = cross_weight;
+                    *slot = last;
+                    continue;
+                }
+            }
+            let row = start + offset;
+            extend::<PAIRED, CORRELATION>(&mut out[row..], &x[row..], &y[row..], state.into(), w, moment, last);
+            break;
+        }
     }
 }
 
@@ -283,13 +315,13 @@ impl State<f64> {
 #[cold]
 #[inline(never)]
 fn extend<const PAIRED: bool, const CORRELATION: bool>(
-    out: &mut [MaybeUninit<f64>], x: &[f64], y: &[f64], mut state: State<Wide>, w: Weights, moment: Moment, mut last: f64,
+    out: &mut [f64], x: &[f64], y: &[f64], mut state: State<Wide>, w: Weights, moment: Moment, mut last: f64,
 ) {
     for ((slot, &x), &y) in out.iter_mut().zip(x).zip(y) {
         if is_missing(x) || (PAIRED && is_missing(y)) {
             state.skip(w);
             // A gap preserves the previous result while the weights decay.
-            slot.write(last);
+            *slot = last;
         } else {
             if state.observations == 0 {
                 state.seed::<PAIRED>(x, y);
@@ -299,23 +331,19 @@ fn extend<const PAIRED: bool, const CORRELATION: bool>(
                 state.observe::<PAIRED, CORRELATION, false>(x, y, w);
             }
             last = state.read::<PAIRED>(moment, w);
-            slot.write(last);
+            *slot = last;
         }
     }
 }
 
-/// pandas `ewm(...).mean()` in both adjustment and missing-row modes.
-/// When gaps count, retain the decayed weight until it can be applied to the
-/// prior mean, even if the weight alone is outside the float64 range.
-pub fn ewm_mean(data: &[f64], alpha: f64, adjust: bool, ignore_na: bool, min_periods: usize) -> Result<Vec<f64>, WindowError> {
-    validate_alpha(alpha)?;
-    let w = Weights::new(alpha, adjust, ignore_na, min_periods);
+fn mean_into(data: &[f64], w: Weights, out: &mut [f64]) {
     if w.new < MIN_MEAN_WEIGHT {
-        return Ok(tiny_weight_mean(data, w));
+        tiny_weight_mean(data, w, out);
+        return;
     }
 
-    let mut out = Vec::with_capacity(data.len());
     let (mut mean, mut weight, mut observations) = (f64::NAN, 1.0, 0);
+    let mut out_value = f64::NAN;
     for (row, &x) in data.iter().enumerate() {
         if !is_missing(x) {
             observations += 1;
@@ -336,7 +364,7 @@ pub fn ewm_mean(data: &[f64], alpha: f64, adjust: bool, ignore_na: bool, min_per
                         || (nx.abs() < f64::MIN_POSITIVE && x != 0.0)
                         || (next.abs() < f64::MIN_POSITIVE && num != 0.0)
                     {
-                        extend_mean(&mut out, &data[row..], mean.into(), weight.into(), observations - 1, w);
+                        extend_mean(&mut out[row..], &data[row..], mean.into(), weight.into(), observations - 1, w, out_value);
                         break;
                     } else {
                         mean = next;
@@ -346,22 +374,20 @@ pub fn ewm_mean(data: &[f64], alpha: f64, adjust: bool, ignore_na: bool, min_per
             }
         } else if w.decays_gap(observations) {
             if !gap_fits_native(weight, observations, w) {
-                extend_mean(&mut out, &data[row..], mean.into(), weight.into(), observations, w);
+                extend_mean(&mut out[row..], &data[row..], mean.into(), weight.into(), observations, w, out_value);
                 break;
             }
             weight = w.decayed(weight);
         }
-        out.push(if observations >= w.minimum { mean } else { f64::NAN });
+        out_value = if observations >= w.minimum { mean } else { f64::NAN };
+        out[row] = out_value;
     }
-    Ok(out)
 }
 
 #[cold]
 #[inline(never)]
-fn extend_mean(out: &mut Vec<f64>, data: &[f64], mut mean: Wide, mut weight: Wide, mut observations: usize, w: Weights) {
-    // Promotion occurs on a counted gap after at least one observation.
-    let mut value = out[out.len() - 1];
-    for &x in data {
+fn extend_mean(out: &mut [f64], data: &[f64], mut mean: Wide, mut weight: Wide, mut observations: usize, w: Weights, mut value: f64) {
+    for (slot, &x) in out.iter_mut().zip(data) {
         if is_missing(x) {
             if w.decays_gap(observations) {
                 weight = w.decayed(weight);
@@ -378,66 +404,175 @@ fn extend_mean(out: &mut Vec<f64>, data: &[f64], mut mean: Wide, mut weight: Wid
             weight = if w.adjust { total } else { Wide::from(1.0) };
             value = if observations >= w.minimum { mean.to_float() } else { f64::NAN };
         }
-        out.push(value);
+        *slot = value;
     }
 }
 
 /// A recursive mean whose new weight may be too small to accumulate in float64.
 #[cold]
 #[inline(never)]
-fn tiny_weight_mean(data: &[f64], w: Weights) -> Vec<f64> {
+fn tiny_weight_mean(data: &[f64], w: Weights, out: &mut [f64]) {
     let weight = Wide::from(w.new);
     let mut mean = Wide::default();
     let mut count = 0;
-    data.iter().map(|&x| {
+    for (slot, &x) in out.iter_mut().zip(data) {
         if !is_missing(x) {
             let x = Wide::from(x);
             // The decay across any missing row rounds to 1 at this weight.
             mean = if count == 0 { x } else { mean + weight * (x - mean) };
             count += 1;
         }
-        if count >= w.minimum { mean.to_float() } else { f64::NAN }
-    }).collect()
+        *slot = if count >= w.minimum { mean.to_float() } else { f64::NAN };
+    }
 }
 
-fn moments<const PAIRED: bool>(x: &[f64], y: &[f64], alpha: f64, adjust: bool, ignore_na: bool, min_periods: usize, moment: Moment) -> Result<Vec<f64>, WindowError> {
-    validate_alpha(alpha)?;
-    if PAIRED {
-        validate_pair(x, y)?;
+fn moments_into<const PAIRED: bool>(x: &[f64], y: &[f64], w: Weights, moment: Moment, out: &mut [f64]) {
+    match (matches!(moment, Moment::Correlation), w.adjust) {
+        (true, true) => run::<PAIRED, true, true>(x, y, w, moment, out),
+        (true, false) => run::<PAIRED, true, false>(x, y, w, moment, out),
+        (false, true) => run::<PAIRED, false, true>(x, y, w, moment, out),
+        (false, false) => run::<PAIRED, false, false>(x, y, w, moment, out),
     }
+}
+
+#[derive(Clone, Copy)]
+pub enum EwmMetric {
+    Sum, Mean, Var { bias: bool }, Std { bias: bool }, Cov { bias: bool }, Corr,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ewm_into(
+    x: &[f64],
+    y: Option<&[f64]>,
+    alpha: f64,
+    adjust: bool,
+    ignore_na: bool,
+    min_periods: usize,
+    metric: EwmMetric,
+    out: &mut [f64],
+) -> Result<(), WindowError> {
+    validate_alpha(alpha)?;
+    validate_pair(x, y.unwrap_or(x))?;
+    validate_pair(x, out)?;
+    let y = y.unwrap_or(x);
     let w = Weights::new(alpha, adjust, ignore_na, min_periods);
-    Ok(match (matches!(moment, Moment::Correlation), adjust) {
-        (true, true) => run::<PAIRED, true, true>(x, y, w, moment),
-        (true, false) => run::<PAIRED, true, false>(x, y, w, moment),
-        (false, true) => run::<PAIRED, false, true>(x, y, w, moment),
-        (false, false) => run::<PAIRED, false, false>(x, y, w, moment),
-    })
+    match metric {
+        EwmMetric::Sum => sum_into(x, alpha, ignore_na, min_periods, out),
+        EwmMetric::Mean => mean_into(x, w, out),
+        EwmMetric::Var { bias } => moments_into::<false>(x, x, w, Moment::Covariance { bias }, out),
+        EwmMetric::Std { bias } => moments_into::<false>(x, x, w, Moment::Deviation { bias }, out),
+        EwmMetric::Cov { bias } => moments_into::<true>(x, y, w, Moment::Covariance { bias }, out),
+        EwmMetric::Corr => moments_into::<true>(x, y, w, Moment::Correlation, out),
+    }
+    Ok(())
+}
+
+fn ewm(
+    x: &[f64], y: Option<&[f64]>, alpha: f64, adjust: bool, ignore_na: bool,
+    min_periods: usize, metric: EwmMetric,
+) -> Result<Vec<f64>, WindowError> {
+    validate_alpha(alpha)?;
+    validate_pair(x, y.unwrap_or(x))?;
+    let mut out = vec![f64::NAN; x.len()];
+    ewm_into(x, y, alpha, adjust, ignore_na, min_periods, metric, &mut out)?;
+    Ok(out)
+}
+
+/// pandas `ewm(...).mean()` in both adjustment and missing-row modes.
+pub fn ewm_mean(data: &[f64], alpha: f64, adjust: bool, ignore_na: bool, min_periods: usize) -> Result<Vec<f64>, WindowError> {
+    ewm(data, None, alpha, adjust, ignore_na, min_periods, EwmMetric::Mean)
 }
 
 /// pandas `ewm(...).cov(other)`. `bias=false` applies the debiasing factor.
 #[allow(clippy::too_many_arguments)]
 pub fn ewm_cov(x: &[f64], y: &[f64], alpha: f64, adjust: bool, ignore_na: bool, bias: bool, min_periods: usize) -> Result<Vec<f64>, WindowError> {
-    moments::<true>(x, y, alpha, adjust, ignore_na, min_periods, Moment::Covariance { bias })
+    ewm(x, Some(y), alpha, adjust, ignore_na, min_periods, EwmMetric::Cov { bias })
 }
 
 /// pandas `ewm(...).var(bias)`.
 pub fn ewm_var(x: &[f64], alpha: f64, adjust: bool, ignore_na: bool, bias: bool, min_periods: usize) -> Result<Vec<f64>, WindowError> {
-    moments::<false>(x, x, alpha, adjust, ignore_na, min_periods, Moment::Covariance { bias })
+    ewm(x, None, alpha, adjust, ignore_na, min_periods, EwmMetric::Var { bias })
 }
 
 /// pandas `ewm(...).std(bias)`: take the root before narrowing the variance.
 pub fn ewm_std(x: &[f64], alpha: f64, adjust: bool, ignore_na: bool, bias: bool, min_periods: usize) -> Result<Vec<f64>, WindowError> {
-    moments::<false>(x, x, alpha, adjust, ignore_na, min_periods, Moment::Deviation { bias })
+    ewm(x, None, alpha, adjust, ignore_na, min_periods, EwmMetric::Std { bias })
 }
 
 /// pandas `ewm(...).corr(other)`, using biased moments on the pairwise-present rows.
 pub fn ewm_corr(x: &[f64], y: &[f64], alpha: f64, adjust: bool, ignore_na: bool, min_periods: usize) -> Result<Vec<f64>, WindowError> {
-    moments::<true>(x, y, alpha, adjust, ignore_na, min_periods, Moment::Correlation)
+    ewm(x, Some(y), alpha, adjust, ignore_na, min_periods, EwmMetric::Corr)
+}
+
+/// pandas `ewm(...).sum()` with adjustment.
+pub fn ewm_sum(data: &[f64], alpha: f64, ignore_na: bool, min_periods: usize) -> Result<Vec<f64>, WindowError> {
+    ewm(data, None, alpha, true, ignore_na, min_periods, EwmMetric::Sum)
+}
+
+fn sum_into(data: &[f64], alpha: f64, ignore_na: bool, min_periods: usize, out: &mut [f64]) {
+    let decay = 1.0 - alpha;
+    let minimum = min_periods.max(1);
+    let mut s = f64::NAN;
+    let mut nobs = 0usize;
+    for (&x, slot) in data.iter().zip(out.iter_mut()) {
+        let is_obs = !crate::missing::is_missing(x);
+        nobs += is_obs as usize;
+        if !s.is_nan() {
+            if is_obs || !ignore_na {
+                s *= decay;
+                if is_obs {
+                    s += x;
+                }
+            }
+        } else if is_obs {
+            s = x;
+        }
+        *slot = if nobs >= minimum { s } else { f64::NAN };
+    }
+    // Nonzero decay cannot clear a plain infinity. Zero decay cannot create one.
+    if s.is_infinite() {
+        ewm_sum_recover(data, decay, ignore_na, minimum, out);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn ewm_sum_recover(data: &[f64], decay: f64, ignore_na: bool, minimum: usize, out: &mut [f64]) {
+    let wide_decay = Wide::of(decay);
+    let mut wide = Wide::of(0.0);
+    let mut sum = f64::NAN;
+    let mut nobs = 0;
+    for (&x, slot) in data.iter().zip(out) {
+        let is_obs = !crate::missing::is_missing(x);
+        nobs += is_obs as usize;
+        if is_obs || !ignore_na {
+            if sum.is_infinite() {
+                wide = wide * wide_decay;
+                if is_obs {
+                    wide = wide + Wide::of(x);
+                }
+                sum = wide.value();
+            } else if !sum.is_nan() {
+                sum *= decay;
+                if is_obs {
+                    let next = sum + x;
+                    if next.is_infinite() {
+                        wide = Wide::of(sum) + Wide::of(x);
+                    }
+                    sum = next;
+                }
+            } else if is_obs {
+                sum = x;
+            }
+        }
+        *slot = if nobs >= minimum { sum } else { f64::NAN };
+    }
 }
 
 trait Number: Compensated + PartialEq + From<f64> + Div<Output = Self> {
     fn deviations_fit<const PAIRED: bool>(dx: Self, dy: Self) -> bool;
     fn le_nonneg(self, other: Self) -> bool;
+    fn abs(self) -> Self;
     fn sqrt(self) -> Self;
     fn positive(self) -> bool;
     fn to_float(self) -> f64;
@@ -454,6 +589,7 @@ impl Number for f64 {
     #[inline(always)]
     fn le_nonneg(self, other: Self) -> bool { self <= other }
 
+    fn abs(self) -> Self { self.abs() }
     fn sqrt(self) -> Self { self.sqrt() }
     fn positive(self) -> bool { self > 0.0 }
     fn to_float(self) -> f64 { self }
@@ -464,6 +600,7 @@ impl Number for Wide {
     fn deviations_fit<const PAIRED: bool>(_: Self, _: Self) -> bool { true }
 
     fn le_nonneg(self, other: Self) -> bool { self <= other }
+    fn abs(self) -> Self { Wide::abs(self) }
     fn sqrt(self) -> Self { Wide::sqrt(self) }
     fn positive(self) -> bool { self.parts().0 > 0.0 }
     fn to_float(self) -> f64 { self.value() }

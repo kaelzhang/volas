@@ -8,6 +8,18 @@ mod value;
 pub use value::ValueSink;
 pub(crate) use value::scratch;
 
+/// Storage owned by a kernel producing values and continuation snapshots.
+pub struct KernelCaptureLayout {
+    pub kernel_words: usize,
+    pub retained_bytes: u128,
+    pub peak_bytes: u128,
+}
+
+/// Retained and peak bytes for an arena filled one fixed-width mark at a time.
+pub fn capture_arena_bytes(count: usize, words_per_mark: usize) -> (u128, u128) {
+    KernelPoints::arena_bytes(count, words_per_mark, count.saturating_sub(1).saturating_mul(words_per_mark))
+}
+
 /// Transient kernel publication storage. Offsets delimit opaque kernel words; only
 /// the directive continuation owner frames them into persisted continuation states.
 pub struct KernelPoints {
@@ -26,10 +38,26 @@ impl Default for KernelPoints {
 }
 
 impl KernelPoints {
+    pub(crate) const INITIAL_WORDS_PER_MARK: usize = 4;
+
     fn storage_bytes(rows: usize, words: usize) -> u128 {
         (rows as u128)
             .saturating_mul(std::mem::size_of::<(usize, std::ops::Range<usize>)>() as u128)
             .saturating_add((words as u128).saturating_mul(std::mem::size_of::<f64>() as u128))
+    }
+
+    fn arena_bytes(count: usize, width: usize, previous_words: usize) -> (u128, u128) {
+        let words = count.saturating_mul(width);
+        let retained = Self::storage_bytes(count, words);
+        let initial = words.min(count.saturating_mul(Self::INITIAL_WORDS_PER_MARK));
+        let old = initial.max(previous_words);
+        let growth = if old < words { Self::storage_bytes(0, old) } else { 0 };
+        (retained, retained.saturating_add(growth))
+    }
+
+    /// Storage when a transform or composition reserves all words before writing.
+    pub fn reserved_capture_bytes(count: usize, words_per_mark: usize) -> (u128, u128) {
+        Self::arena_bytes(count, words_per_mark, 0)
     }
 
     /// Admit and fallibly reserve one batch's snapshot metadata and word arena.
@@ -42,7 +70,8 @@ impl KernelPoints {
         let mut points = Self { max_rows: count, max_words: words, workspace, ..Self::default() };
         points.check(words.max(count), Self::storage_bytes(count, words))?;
         points.rows = points.alloc(count, 0)?;
-        points.words = points.alloc(words.min(count.saturating_mul(4)), points.allocated_bytes())?;
+        let initial = words.min(count.saturating_mul(Self::INITIAL_WORDS_PER_MARK));
+        points.words = points.alloc(initial, points.allocated_bytes())?;
         Ok(points)
     }
 

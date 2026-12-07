@@ -8,11 +8,6 @@ fn cci_low_limit(period: usize) -> f64 {
     (f64::MIN_POSITIVE / 0.015) * period as f64
 }
 
-#[inline(always)]
-fn cci_window_overflows(center: Center, sum_dev: f64, period: usize) -> bool {
-    !((period as f64) * center.high().abs() + sum_dev).is_finite()
-}
-
 /// Commodity Channel Index (TA-Lib CCI): `(tp − SMA(tp)) / (0.015 · meanDev)` over
 /// `period`, where `tp = (high+low+close)/3` and `meanDev` is the mean absolute
 /// deviation of `tp` from its average. A zero numerator or zero deviation yields 0
@@ -208,13 +203,17 @@ fn cci_value(
     sum: &Csum,
 ) -> f64 {
     let center = Center::from_sum(sum.words(), period as f64);
-    let (num, sum_dev) = cci_parts(prices.clone(), center);
-    if !cci_parts_trusted(num, sum_dev, center, period)
-        || sum_dev < cci_low_limit(period)
-    {
-        return cci_cold(bars, prices, period, row, center, sum_dev);
+    if !center.high().is_finite() {
+        let (unit, center) = volas_numeric::window::window_scaled_center(prices.clone(), period as f64);
+        return cci_read_scaled(bars, prices, period, row, unit, center);
     }
-    num / (0.015 * (sum_dev / period as f64))
+    if sum.is_exact() {
+        if let Some(value) = cci_parts(prices.clone(), center, period) {
+            return value;
+        }
+    }
+    let scaled = |_| volas_numeric::window::window_scaled_center(prices.clone(), period as f64).1;
+    cci_settle(bars, prices.clone(), period, row, center, scaled)
 }
 
 /// Careful/amortized companion to [`cci_value`]: applies the exact same per-window
@@ -234,39 +233,38 @@ fn cci_value_with(
         let unit = volas_numeric::window::window_max_exp(prices.clone());
         return cci_read_scaled(bars, prices, period, row, unit, scaled_center(unit));
     }
-    let (num, sum_dev) = cci_parts(prices.clone(), center);
-    if !cci_parts_trusted(num, sum_dev, center, period)
-        || sum_dev < cci_low_limit(period)
-    {
-        if !cci_window_overflows(center, sum_dev, period) {
-            return cci_exact_window(bars[0], bars[1], bars[2], row + 1 - period..=row);
+    if sum.is_exact() {
+        if let Some(value) = cci_parts(prices.clone(), center, period) {
+            return value;
         }
-        let unit = volas_numeric::window::window_max_exp(prices.clone());
-        return cci_read_scaled(bars, prices, period, row, unit, scaled_center(unit));
     }
-    num / (0.015 * (sum_dev / period as f64))
+    cci_settle(bars, prices, period, row, center, scaled_center)
 }
 
+/// A window whose parts are not trusted: one near the top of the range is read
+/// in binary units of its largest price, so its rounding is the ordinary read's
+/// at every scale; any other is the exact window.
 #[cold]
 #[inline(never)]
-fn cci_cold(
+fn cci_settle(
     bars: [&[f64]; 3],
     prices: impl DoubleEndedIterator<Item = f64> + Clone,
     period: usize,
     row: usize,
     center: Center,
-    sum_dev: f64,
+    scaled_center: impl FnOnce(i32) -> Center,
 ) -> f64 {
-    // A small deviation can expose bits already lost in the typical prices.
-    // Recover those bits from the original bars before taking the ratio.
-    if !cci_window_overflows(center, sum_dev, period) {
-        return cci_exact_window(bars[0], bars[1], bars[2], row + 1 - period..=row);
+    let peak = prices.clone().fold(0.0_f64, |peak, price| peak.max(price.abs()));
+    if !((period as f64) * (peak + center.high().abs())).is_finite() {
+        let unit = volas_numeric::window::window_max_exp(prices.clone());
+        return cci_read_scaled(bars, prices, period, row, unit, scaled_center(unit));
     }
-    let (unit, center) = volas_numeric::window::window_scaled_center(prices.clone(), period as f64);
-    cci_read_scaled(bars, prices, period, row, unit, center)
+    cci_exact_window(bars[0], bars[1], bars[2], row + 1 - period..=row)
 }
 
-#[inline]
+/// A window near the top of the range read in binary units of its largest price.
+#[cold]
+#[inline(never)]
 fn cci_read_scaled(
     bars: [&[f64]; 3],
     prices: impl DoubleEndedIterator<Item = f64> + Clone,
@@ -275,34 +273,23 @@ fn cci_read_scaled(
     unit: i32,
     center: Center,
 ) -> f64 {
-    let (num, sum_dev) = cci_parts(prices.map(|p| volas_numeric::ieee::shift(p, -unit)), center);
-    cci_finish_scaled(bars, period, row, center, num, sum_dev)
+    cci_parts(prices.map(|p| volas_numeric::ieee::shift(p, -unit)), center, period)
+        .unwrap_or_else(|| cci_exact_window(bars[0], bars[1], bars[2], row + 1 - period..=row))
 }
 
-#[inline]
-fn cci_finish_scaled(
-    bars: [&[f64]; 3],
-    period: usize,
-    row: usize,
-    center: Center,
-    num: f64,
-    sum_dev: f64,
-) -> f64 {
-    if !cci_parts_trusted(num, sum_dev, center, period)
-        || sum_dev < cci_low_limit(period)
-    {
-        cci_exact_window(bars[0], bars[1], bars[2], row + 1 - period..=row)
-    } else {
-        num / (0.015 * (sum_dev / period as f64))
-    }
-}
-
-/// CCI's numerator and the summed absolute deviations of a nonempty window.
+/// Project CCI when both the centered numerator and deviation sum are trustworthy.
 #[inline(always)]
-fn cci_parts(mut prices: impl DoubleEndedIterator<Item = f64>, center: Center) -> (f64, f64) {
-    let num = center.deviation(prices.next_back().unwrap());
-    let earlier: f64 = prices.map(|price| center.deviation(price).abs()).sum();
-    (num, earlier + num.abs())
+fn cci_parts(
+    prices: impl DoubleEndedIterator<Item = f64> + Clone, center: Center, period: usize,
+) -> Option<f64> {
+    let num = center.exact_deviation(prices.clone().next_back().unwrap()).value();
+    let sum = crate::window::checked_absolute_deviations(prices, center)?;
+    let total = sum.value();
+    if cci_parts_trusted(num, total, center, period) && total >= cci_low_limit(period) {
+        Some(num / (0.015 * sum.mean(period as f64)))
+    } else {
+        None
+    }
 }
 
 /// [`cci`]'s state after the rows: the [`Slide`] of the typical-price sum.
@@ -366,8 +353,10 @@ fn cci_parts_trusted(num: f64, sum_dev: f64, center: Center, period: usize) -> b
     // below `~1e-9` and prevents sign flips or false zeros on wide windows
     // whose last bar lies near the mean.
     const TRUST_RATIO: f64 = f64::from_bits((1023 - 20) << 52);
+    // Scaled before the sum, so the bound of a window near the top of the
+    // range is itself finite.
     let n = period as f64;
-    let bound = TRUST_RATIO * (n * center.high().abs() + sum_dev);
+    let bound = TRUST_RATIO * n * center.high().abs() + TRUST_RATIO * sum_dev;
     sum_dev > bound && n * num.abs() > bound
 }
 

@@ -67,6 +67,16 @@ pub fn compensated_add(high: f64, low: f64, term: f64) -> (f64, f64, bool) {
     (sum, correction, (correction - low == error) & (correction - error == low))
 }
 
+/// Compensated mean when the quotient and its correction cannot underflow.
+#[doc(hidden)]
+#[inline(always)]
+pub fn mean_of_ordinary_words((hi, lo): (f64, f64), divisor: f64) -> f64 {
+    let inv = 1.0 / divisor;
+    let q = hi * inv;
+    let r = (-q).mul_add(divisor, hi) + lo;
+    q + r * inv
+}
+
 /// The quotient of a sum's canonical words `(hi, lo)` by `divisor`: the
 /// quotient of `hi`, corrected by the exact remainder (FMA) and the low word.
 #[inline(always)]
@@ -74,7 +84,58 @@ pub fn mean_of_words((hi, lo): (f64, f64), divisor: f64) -> f64 {
     let inv = 1.0 / divisor;
     let q = hi * inv;
     let r = (-q).mul_add(divisor, hi) + lo;
-    q + r * inv
+    let correction = r * inv;
+    // A remainder that cancels the low word exactly leaves `q` exact unless the
+    // high word is below the exact-remainder range (`2⁻⁹⁶⁸`, here scaled by `2⁻⁵⁴`
+    // to the normal floor). One comparison on the ordinary path; the rest of the
+    // decision is out of line.
+    const REMAINDER_FLOOR: f64 = f64::from_bits((1023 - 54) << 52);
+    let edge = if r == 0.0 { hi.abs() * REMAINDER_FLOOR } else { correction.abs() };
+    if edge.min(q.abs()) <= f64::MIN_POSITIVE {
+        mean_of_words_settle(hi, lo, divisor, q, r, correction)
+    } else {
+        q + correction
+    }
+}
+
+/// A quotient or correction at the bottom of the normal range: read exactly where
+/// the rounded pair can have lost bits.
+#[cold]
+#[inline(never)]
+fn mean_of_words_settle(hi: f64, lo: f64, divisor: f64, q: f64, r: f64, correction: f64) -> f64 {
+    if (hi != 0.0 || lo != 0.0) && divisor.is_finite() && divisor > 0.0
+        && hi.is_finite() && lo.is_finite()
+        // A remainder that cancels the low word exactly (`r == 0`) leaves `q`
+        // exact unless the quotient or the high word is below the exact-remainder range.
+        && (r != 0.0 || q.abs() <= f64::MIN_POSITIVE
+            || hi.abs() < f64::from_bits((1023 - 968) << 52))
+    {
+        mean_of_words_exact(hi, lo, divisor)
+    } else {
+        q + correction
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn mean_of_words_exact(hi: f64, lo: f64, divisor: f64) -> f64 {
+    let mut sum = crate::exact::Exact::default();
+    sum.add(hi);
+    sum.add(lo);
+    sum.divided_by(crate::wide::Wide::of(divisor))
+}
+
+/// Whether the exact product reaches below the float64 lattice.
+#[inline(always)]
+pub(crate) fn product_error_lost(product: f64, a: f64, b: f64) -> bool {
+    const FLOOR: f64 = f64::from_bits((1023 - 968) << 52);
+    if product.abs() > FLOOR {
+        return false;
+    }
+    match (lsb_msb_exponent(a), lsb_msb_exponent(b)) {
+        (Some((a, _)), Some((b, _))) => a + b < -1074,
+        _ => false,
+    }
 }
 
 /// `x·2^exp`, exact for every IEEE-754 `f64` and `exp` in O(1) work (including

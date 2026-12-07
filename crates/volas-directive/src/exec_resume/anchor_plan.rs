@@ -6,12 +6,15 @@
 //! snapshot buffer is reserved.
 
 use volas_compute::missing::CompleteRows;
+use volas_compute::pass::{KernelCaptureLayout, capture_arena_bytes};
 use volas_compute::raw::indicators as ind;
+use volas_core::{Checkpoint, StateWords, dataframe::StateWordArena};
 
 use crate::complete::BoundCommand;
 use crate::exec::arg_usize;
+use crate::operands::Frame;
 use crate::spec::History;
-use crate::types::{Ast, Continuation};
+use crate::types::{Ast, BoundNode, Continuation, Node};
 
 /// Fixed stack ceiling covering every constant-size kernel state (`ht_trendmode` is 118 words).
 pub(super) const KERNEL_STACK_CAP: usize = 128;
@@ -19,6 +22,8 @@ pub(super) const KERNEL_STACK_CAP: usize = 128;
 /// Conservative per-anchor metadata bytes across mark vectors, row tables, arena ranges,
 /// and `Checkpoint` wrappers.
 const MARK_METADATA_BYTES: u128 = 256;
+// Admission's capacity ledgers and the output's shared header are fixed allocations.
+const HEADER_SLACK: u128 = 512;
 
 /// Planned anchor and snapshot storage for one execution or replay pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,6 +33,7 @@ pub(crate) struct AnchorPlan {
     pub(crate) framed_words: u128,
     pub(crate) peak_bytes: u128,
     pub(super) uniform_width: Option<usize>,
+    complete: bool,
 }
 
 /// Upper bound on valid kernel words for `cmd`, shared by external state admission
@@ -201,6 +207,137 @@ fn stochrsi_d_stage_words(cmd: &BoundCommand) -> u128 {
     }
 }
 
+pub(super) fn direct_inputs(df: Frame<'_>, cmd: &BoundCommand<'_>, accept: impl Fn(&volas_core::Column) -> bool) -> bool {
+    cmd.spec.series.iter().enumerate().all(|(slot, default)| {
+        let name = match crate::exec::operand(cmd.series, slot) {
+            None => *default,
+            Some(Node::Data(name)) => name,
+            _ => return false,
+        };
+        df.column(name).is_ok_and(|column| column.as_f64().is_some() && accept(column))
+    })
+}
+
+pub(super) fn direct_finite_inputs(df: Frame<'_>, cmd: &BoundCommand<'_>) -> bool {
+    direct_inputs(df, cmd, |column| !column.has_nonfinite())
+}
+
+fn complete_smoothing(df: Frame<'_>, node: &Ast, rows: usize) -> Option<(usize, usize)> {
+    let Continuation::Own(cmd) = node.continuation() else { return None; };
+    let cmd = super::bound(cmd);
+    let super::recurrence::Codec::Smoothing(codec) = super::recurrence::codec(cmd.name, cmd.sub, cmd.args)? else { return None; };
+    if rows < crate::lookback::warm_span(crate::lookback::lookback(node)).saturating_add(2) { return None; }
+    if !direct_finite_inputs(df, &cmd) { return None; }
+    let kernel = codec.layout().snapshot_words;
+    Some((kernel, seeded_width(&cmd, kernel)?))
+}
+
+pub(super) fn seeded_width(cmd: &BoundCommand<'_>, kernel_words: usize) -> Option<usize> {
+    usize::try_from(framed_seeded_words(cmd, true, kernel_words as u128)).ok()
+}
+
+pub(super) fn mark_bytes(count: usize) -> u128 {
+    (count as u128).saturating_mul(size_of::<usize>() as u128)
+}
+
+fn word_bytes(words: usize) -> u128 {
+    (words as u128).saturating_mul(size_of::<f64>() as u128)
+}
+
+/// Arena live while writing, and peak while sealing or publishing it.
+pub(super) fn checkpoint_storage(count: usize, width: usize) -> (u128, u128) {
+    let n = count as u128;
+    let (open, sealed) = StateWordArena::uniform_bytes(count, width);
+    let rows = mark_bytes(count);
+    let handles = n.saturating_mul(size_of::<StateWords>() as u128);
+    let entries = n.saturating_mul(size_of::<(usize, StateWords)>() as u128);
+    let points = n.saturating_mul(size_of::<Checkpoint>() as u128);
+    let writing = open.saturating_add(rows);
+    let sealing = writing.saturating_add(handles)
+        .max(sealed.saturating_add(rows).saturating_add(handles).saturating_add(entries));
+    (writing, sealing.max(sealed.saturating_add(entries).saturating_add(points)))
+}
+
+fn smoothing_capture_peak(count: usize, kernel: usize, width: usize) -> u128 {
+    let n = count as u128;
+    let marks = mark_bytes(count);
+    let (raw, raw_peak) = capture_arena_bytes(count, kernel);
+    let terminals = word_bytes(kernel).saturating_mul(2);
+    let framed_terminals = word_bytes(width).saturating_mul(2);
+    // The arena alone: the kernel marks below already hold its row table.
+    let (open, sealed) = StateWordArena::uniform_bytes(count, width);
+    let states = n.saturating_mul(size_of::<StateWords>() as u128);
+    let entries = n.saturating_mul(size_of::<(usize, StateWords)>() as u128);
+    let points = n.saturating_mul(size_of::<Checkpoint>() as u128);
+    // Phases share the result values and the original marks; the kernel marks, the
+    // open arena directory and the published checkpoint table live shorter.
+    let inner_marks = marks.saturating_mul(2);
+    let kernel_pass = inner_marks.saturating_add(raw_peak).saturating_add(terminals);
+    let framing = inner_marks.saturating_add(raw).saturating_add(terminals).saturating_add(open);
+    let sealing = inner_marks.saturating_add(framed_terminals)
+        .saturating_add(open.saturating_add(states).max(sealed.saturating_add(states).saturating_add(entries)));
+    let publication = framed_terminals.saturating_add(sealed).saturating_add(entries).saturating_add(points);
+    marks.saturating_add(kernel_pass.max(framing).max(sealing).max(publication))
+}
+
+fn smoothing_chain_plan(df: Frame<'_>, count: usize, chain: &crate::types::ChainPlan) -> Option<AnchorPlan> {
+    let [own] = chain.nodes.as_slice() else { return None; };
+    let rows = df.height();
+    let (kernel, child_width) = complete_smoothing(df, own, rows)?;
+    let Node::Binary { left, op, right } = chain.top.as_ref() else { return None; };
+    let slot = |node: &BoundNode| matches!(node, Node::Command(cmd) if cmd.args.slot == Some(0));
+    let scalar = |node: &BoundNode| matches!(node, Node::Scalar(_));
+    if !op.is_arithmetic() || !(slot(left) && scalar(right) || scalar(left) && slot(right)) { return None; }
+    let values = word_bytes(rows);
+    let marks = mark_bytes(count);
+    let width = chain.span.checked_add(child_width)?.checked_add(2)?;
+    let endpoints = word_bytes(width).saturating_mul(2);
+    let (initial, _) = checkpoint_storage(count, 1);
+    let (open, seal) = checkpoint_storage(count, width);
+    let (_, child_seal) = checkpoint_storage(count, child_width);
+    let (_, child_retained) = StateWordArena::uniform_bytes(count, child_width);
+    let entries = (count as u128).saturating_mul(size_of::<(usize, StateWords)>() as u128);
+    let child = smoothing_capture_peak(count, kernel, child_width)
+        .max(child_seal.saturating_add(word_bytes(child_width).saturating_mul(2)));
+    let compose = initial.saturating_add(child_retained).saturating_add(entries).saturating_add(marks)
+        .saturating_add(open).saturating_add(endpoints);
+    // The final expression creates a slot copy, the literal column and output.
+    let top = values.saturating_mul(3).saturating_add(open).saturating_add(endpoints);
+    let peak = values.saturating_add(marks).saturating_add(child.max(compose).max(top).max(seal.saturating_add(endpoints)))
+        .saturating_add(size_of::<volas_core::Column>() as u128).saturating_add(HEADER_SLACK);
+    Some(AnchorPlan {
+        mark_count: count, complete: true, peak_bytes: peak,
+        framed_words: (count as u128).saturating_mul(width as u128), ..AnchorPlan::default()
+    })
+}
+
+fn fallback_prefix_plan(cmd: &BoundCommand<'_>, rows: usize, count: usize, layout: KernelCaptureLayout) -> Option<AnchorPlan> {
+    let kernel = layout.kernel_words;
+    let width = seeded_width(cmd, kernel)?;
+    let (open, seal) = checkpoint_storage(count, width);
+    let values = word_bytes(rows);
+    let endpoint = word_bytes(width);
+    let resize = values.saturating_add(layout.retained_bytes).saturating_add(endpoint);
+    let live_states = endpoint.saturating_mul(3);
+    let resume = values.saturating_add(open).saturating_add(live_states).saturating_add(word_bytes(kernel));
+    let publish = values.saturating_add(seal).saturating_add(live_states);
+    let peak = layout.peak_bytes.saturating_add(endpoint).max(resize).max(resume).max(publish);
+    Some(AnchorPlan::uniform(count, kernel, width, mark_bytes(count).saturating_add(peak)))
+}
+
+fn batch_capture_plan(cmd: &BoundCommand<'_>, rows: usize, count: usize, layout: KernelCaptureLayout) -> Option<AnchorPlan> {
+    let kernel = layout.kernel_words;
+    let width = seeded_width(cmd, kernel)?;
+    let (open, seal) = checkpoint_storage(count, width);
+    let values = word_bytes(rows);
+    let endpoints = word_bytes(width).saturating_mul(2);
+    let framing = layout.retained_bytes.saturating_add(open);
+    let endpoint_growth = values.saturating_add(open).saturating_add(endpoints).saturating_add(word_bytes(kernel));
+    let publish = values.saturating_add(seal).saturating_add(endpoints);
+    let peak = layout.peak_bytes.max(framing).max(endpoint_growth).max(publish);
+    Some(AnchorPlan::uniform(count, kernel, width, mark_bytes(count).saturating_mul(2).saturating_add(peak)))
+}
+
 fn own_plan_from_totals(
     cmd: &BoundCommand,
     mark_count: usize,
@@ -212,7 +349,7 @@ fn own_plan_from_totals(
     let peak_bytes = peak_words
         .saturating_mul(8)
         .saturating_add((mark_count as u128).saturating_mul(MARK_METADATA_BYTES));
-    AnchorPlan { mark_count, kernel_words, framed_words, peak_bytes, uniform_width: None }
+    AnchorPlan { mark_count, kernel_words, framed_words, peak_bytes, ..AnchorPlan::default() }
 }
 
 fn mavp_prefix_grid_plan(cmd: &BoundCommand, first: u128, step: u128, count: usize) -> Option<AnchorPlan> {
@@ -240,10 +377,59 @@ fn mavp_prefix_grid_plan(cmd: &BoundCommand, first: u128, step: u128, count: usi
         .saturating_add(scratch_words)
         .saturating_mul(8)
         .saturating_add(n.saturating_mul(MARK_METADATA_BYTES));
-    Some(AnchorPlan { mark_count: count, kernel_words: 0, framed_words, peak_bytes, uniform_width: None })
+    Some(AnchorPlan { mark_count: count, framed_words, peak_bytes, ..AnchorPlan::default() })
 }
 
 impl AnchorPlan {
+    /// Select a complete-input route before building any general capture estimate.
+    pub(super) fn for_complete(df: Frame<'_>, node: &Ast, count: usize, first_mark: Option<usize>) -> Option<Self> {
+        let rows = df.height();
+        if let Some((kernel, width)) = complete_smoothing(df, node, rows) {
+            let peak = word_bytes(rows).saturating_add(smoothing_capture_peak(count, kernel, width));
+            return Some(Self::uniform(count, kernel, width, peak));
+        }
+        let cmd = match node.continuation() {
+            Continuation::Chain(chain) => return smoothing_chain_plan(df, count, chain),
+            Continuation::Own(cmd) => super::bound(cmd),
+            Continuation::None => return None,
+        };
+        let warm_span = crate::lookback::warm_span(crate::lookback::lookback(node));
+        if rows < warm_span.saturating_add(2) { return None; }
+        let p = |i| arg_usize(cmd.args, i);
+        let layout = match (cmd.name, cmd.sub) {
+            ("adx", None) => {
+                let end = super::states::prefix_end(warm_span, first_mark);
+                let prefix = super::states::borrowed_prefix(df, &cmd, end)?;
+                return fallback_prefix_plan(&cmd, rows, count, ind::adx_fallback_layout(prefix.len()));
+            }
+            ("apo", None) => return super::batch::apo_capture_plan(df, &cmd, rows, count),
+            ("stochrsi", Some("k")) if direct_finite_inputs(df, &cmd) => {
+                return super::batch::stochrsi_k_capture_plan(&cmd, rows, p(1), count);
+            }
+            ("stoch_momentum", None) if direct_finite_inputs(df, &cmd) => {
+                ind::stoch_momentum_capture_layout(rows, p(0), p(1), count)
+            }
+            _ => return None,
+        };
+        batch_capture_plan(&cmd, rows, count, layout)
+    }
+
+    pub(super) fn uniform(count: usize, kernel: usize, width: usize, peak_bytes: u128) -> Self {
+        let n = count as u128;
+        Self {
+            mark_count: count,
+            kernel_words: n.saturating_mul(kernel as u128),
+            framed_words: n.saturating_mul(width as u128),
+            peak_bytes: peak_bytes.saturating_add(HEADER_SLACK),
+            uniform_width: Some(width),
+            complete: true,
+        }
+    }
+
+    pub(super) fn complete_peak(&self) -> Option<u128> {
+        self.complete.then_some(self.peak_bytes)
+    }
+
     /// Every retained periodic point must be seeded. Plan for the widest such
     /// point, including the simultaneous stages of a composition.
     pub(super) fn for_periodic(node: &Ast, count: usize) -> Self {
@@ -259,8 +445,9 @@ impl AnchorPlan {
             Continuation::Own(_) => kernel_words.saturating_add(framed_words),
             Continuation::Chain(_) => framed_words.saturating_mul(3).saturating_add(kernel_words),
         };
-        Self { mark_count: count, kernel_words, framed_words, uniform_width: None,
+        Self { mark_count: count, kernel_words, framed_words,
             peak_bytes: peak_words.saturating_mul(8).saturating_add(n.saturating_mul(MARK_METADATA_BYTES)),
+            ..Self::default()
         }
     }
 
@@ -294,10 +481,8 @@ impl AnchorPlan {
         match node.continuation() {
             Continuation::None => Self {
                 mark_count: count,
-                kernel_words: 0,
-                framed_words: 0,
-                uniform_width: None,
                 peak_bytes: count_u.saturating_mul(std::mem::size_of::<usize>() as u128),
+                ..Self::default()
             },
             Continuation::Own(cmd) => {
                 let bc = super::bound(cmd);
@@ -361,7 +546,7 @@ impl AnchorPlan {
                         .max(acc_bytes.saturating_add(child_framed_bytes).saturating_add(next_bytes));
                     acc_words = next_words;
                 }
-                Self { mark_count: count, kernel_words: 0, framed_words: acc_words, peak_bytes, uniform_width: None }
+                Self { mark_count: count, framed_words: acc_words, peak_bytes, ..Self::default() }
             }
         }
     }
@@ -374,10 +559,8 @@ impl AnchorPlan {
         match node.continuation() {
             Continuation::None => Self {
                 mark_count: marks.len(),
-                kernel_words: 0,
-                framed_words: 0,
-                uniform_width: None,
                 peak_bytes: (marks.len() as u128).saturating_mul(std::mem::size_of::<usize>() as u128),
+                ..Self::default()
             },
             Continuation::Own(cmd) => {
                 let bc = super::bound(cmd);
@@ -404,7 +587,7 @@ impl AnchorPlan {
                         .max(acc_bytes.saturating_add(child_framed_bytes).saturating_add(next_bytes));
                     acc_words = next_words;
                 }
-                Self { mark_count: marks.len(), kernel_words: 0, framed_words: acc_words, peak_bytes, uniform_width: None }
+                Self { mark_count: marks.len(), framed_words: acc_words, peak_bytes, ..Self::default() }
             }
         }
     }
@@ -462,7 +645,8 @@ impl AnchorPlan {
 
     /// Each intermediate stage draws from the same per-command kernel width.
     pub(super) fn kernel_reserve(&self, cmd: &BoundCommand) -> usize {
-        let words = (self.mark_count as u128).saturating_mul(kernel_words_bound(cmd));
+        let words = if self.complete { self.kernel_words }
+            else { (self.mark_count as u128).saturating_mul(kernel_words_bound(cmd)) };
         usize::try_from(words).unwrap_or(usize::MAX)
     }
 

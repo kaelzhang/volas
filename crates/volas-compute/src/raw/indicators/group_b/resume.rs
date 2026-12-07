@@ -106,7 +106,14 @@ pub(super) fn wvad_term(open: &[f64], high: &[f64], low: &[f64], close: &[f64], 
 pub(super) fn wvad_wide([o, h, l, c, v]: [f64; 5]) -> f64 {
     use volas_numeric::wide::Wide;
     if missing::any_of(&[o, h, l, c, v]) { return f64::NAN; }
-    ((Wide::difference(c, o) / Wide::difference(h, l)) * Wide::of(v)).value()
+    if h <= l { return 0.0; }
+    let mut term = volas_numeric::quotient::QuotientSum::default();
+    let mut location = volas_numeric::wide::WideSum::of(c);
+    let mut range = volas_numeric::wide::WideSum::of(h);
+    location.add_f64(-o);
+    range.add_f64(-l);
+    term.add_weighted_sum_ratio(location, range, Wide::of(v));
+    term.divided_by(Wide::of(1.0))
 }
 
 /// VR's per-bar `(up, down, flat)` volumes at `i` (NaN at the first bar). They read the

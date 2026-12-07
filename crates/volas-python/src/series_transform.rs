@@ -3,8 +3,10 @@
 
 use std::sync::Arc;
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use volas_core::column::selection::Keep;
+use volas_core::materialization::MemoryBudget;
 use volas_core::{
     stats, CmpOp, Column, Series,
 };
@@ -219,23 +221,7 @@ impl PySeries {
     /// Linear interpolation across interior missing values (pandas
     /// `interpolate(method='linear')`); leading/trailing gaps stay missing.
     pub(crate) fn interpolate(&self) -> PyResult<PySeries> {
-        self.inner.data().require_numeric().map_err(pyerr)?;
-        let v = self.f64_domain("interpolate")?;
-        let n = v.len();
-        let valid: Vec<bool> = (0..n).map(|i| self.inner.data().is_valid(i)).collect();
-        let mut out = v.clone();
-        let mut last: Option<usize> = None;
-        for i in 0..n {
-            if valid[i] {
-                if let Some(l) = last {
-                    if i > l + 1 {
-                        volas_numeric::quotient::interpolate_linear_gap(v[l], v[i], &mut out[l + 1..i]);
-                    }
-                }
-                last = Some(i);
-            }
-        }
-        col_to_series(&self.inner, Column::f64(out))
+        col_to_series(&self.inner, self.inner.data().interpolate(&mut MemoryBudget::host_default()).map_err(pyerr)?)
     }
 
     /// A fixed-window rolling aggregator (pandas `rolling(window, min_periods,
@@ -365,23 +351,7 @@ impl PySeries {
         #[pyo3(from_py_with = crate::convert::extract_optional_integer)] limit: Option<i64>,
     ) -> PyResult<PySeries> {
         let limit = limit.map(|l| non_negative("limit", l)).transpose()?;
-        // fillna keeps present cells and fills missing ones, so it is `where` over
-        // the validity mask — reusing the same typed-fill resolution. `limit`
-        // caps how many leading missing cells are filled (pandas).
-        let mut budget = limit.unwrap_or(usize::MAX);
-        let keep: Vec<bool> = (0..self.inner.len())
-            .map(|i| {
-                if self.inner.data().is_valid(i) {
-                    true
-                } else if budget > 0 {
-                    budget -= 1;
-                    false                       // fill this one
-                } else {
-                    true                        // budget spent: keep it missing
-                }
-            })
-            .collect();
-        self.select_with(&keep, Some(value))
+        self.apply_fill(Keep::ValidOrBeyondLimit { limit }, Some(value))
     }
 
     /// Forward-fill NaN cells from the last valid value (pandas `ffill`).
@@ -409,13 +379,7 @@ impl PySeries {
 
     /// Drop missing (NaN) elements (carries their index labels with them).
     pub(crate) fn dropna(&self) -> PyResult<PySeries> {
-        let c = self.inner.data();
-        let keep: Vec<usize> = (0..c.len()).filter(|&i| c.is_valid(i)).collect();
-        let index = Arc::new(self.inner.index().take(&keep).map_err(pyerr)?);
-        let data = self.inner.data().take(&keep).map_err(pyerr)?;
-        Ok(PySeries {
-            inner: Series::new(self.inner.name().map(str::to_owned), data, index).map_err(pyerr)?,
-        })
+        Ok(PySeries { inner: self.inner.drop_missing(&mut MemoryBudget::host_default()).map_err(pyerr)? })
     }
 
     /// Cast to a dtype (`'float64'` / `'int64'` / `'bool'` / `'str'` /
@@ -492,14 +456,14 @@ impl PySeries {
     /// (same-index) Series.
     #[pyo3(name = "where", signature = (cond, other = None))]
     pub(crate) fn where_(&self, cond: &PySeries, other: Option<&Bound<'_, PyAny>>) -> PyResult<PySeries> {
-        self.select_where(cond, other, false)
+        self.apply_condition(cond, other, true)
     }
 
     /// pandas `Series.mask`: the inverse of `where` — replace with `other` where
     /// `cond` is True, keep self elsewhere.
     #[pyo3(signature = (cond, other = None))]
     pub(crate) fn mask(&self, cond: &PySeries, other: Option<&Bound<'_, PyAny>>) -> PyResult<PySeries> {
-        self.select_where(cond, other, true)
+        self.apply_condition(cond, other, false)
     }
 
     // --- TA-Lib "Math Transform" group: element-wise, NaN-preserving (a NaN or an
@@ -507,62 +471,90 @@ impl PySeries {
     // NaN, matching TA-Lib). Implemented as Series methods, not directives.
     /// Element-wise arc cosine (TA-Lib ACOS).
     pub(crate) fn acos(&self) -> PyResult<PySeries> {
-        self.map_f64(f64::acos)
+        self.math_transform(f64::acos)
     }
     /// Element-wise arc sine (TA-Lib ASIN).
     pub(crate) fn asin(&self) -> PyResult<PySeries> {
-        self.map_f64(f64::asin)
+        self.math_transform(f64::asin)
     }
     /// Element-wise arc tangent (TA-Lib ATAN).
     pub(crate) fn atan(&self) -> PyResult<PySeries> {
-        self.map_f64(f64::atan)
+        self.math_transform(f64::atan)
     }
     /// Element-wise ceiling (TA-Lib CEIL).
     pub(crate) fn ceil(&self) -> PyResult<PySeries> {
-        self.map_f64(f64::ceil)
+        self.math_transform(f64::ceil)
     }
     /// Element-wise cosine (TA-Lib COS).
     pub(crate) fn cos(&self) -> PyResult<PySeries> {
-        self.map_f64(f64::cos)
+        self.math_transform(f64::cos)
     }
     /// Element-wise hyperbolic cosine (TA-Lib COSH).
     pub(crate) fn cosh(&self) -> PyResult<PySeries> {
-        self.map_f64(f64::cosh)
+        self.math_transform(f64::cosh)
     }
     /// Element-wise base-e exponential (TA-Lib EXP).
     pub(crate) fn exp(&self) -> PyResult<PySeries> {
-        self.map_f64(f64::exp)
+        self.math_transform(f64::exp)
     }
     /// Element-wise floor (TA-Lib FLOOR).
     pub(crate) fn floor(&self) -> PyResult<PySeries> {
-        self.map_f64(f64::floor)
+        self.math_transform(f64::floor)
     }
     /// Element-wise natural logarithm (TA-Lib LN).
     pub(crate) fn ln(&self) -> PyResult<PySeries> {
-        self.map_f64(f64::ln)
+        self.math_transform(f64::ln)
     }
     /// Element-wise base-10 logarithm (TA-Lib LOG10).
     pub(crate) fn log10(&self) -> PyResult<PySeries> {
-        self.map_f64(f64::log10)
+        self.math_transform(f64::log10)
     }
     /// Element-wise sine (TA-Lib SIN).
     pub(crate) fn sin(&self) -> PyResult<PySeries> {
-        self.map_f64(f64::sin)
+        self.math_transform(f64::sin)
     }
     /// Element-wise hyperbolic sine (TA-Lib SINH).
     pub(crate) fn sinh(&self) -> PyResult<PySeries> {
-        self.map_f64(f64::sinh)
+        self.math_transform(f64::sinh)
     }
     /// Element-wise square root (TA-Lib SQRT).
     pub(crate) fn sqrt(&self) -> PyResult<PySeries> {
-        self.map_f64(f64::sqrt)
+        self.math_transform(f64::sqrt)
     }
     /// Element-wise tangent (TA-Lib TAN).
     pub(crate) fn tan(&self) -> PyResult<PySeries> {
-        self.map_f64(f64::tan)
+        self.math_transform(f64::tan)
     }
     /// Element-wise hyperbolic tangent (TA-Lib TANH).
     pub(crate) fn tanh(&self) -> PyResult<PySeries> {
-        self.map_f64(f64::tanh)
+        self.math_transform(f64::tanh)
+    }
+}
+
+impl PySeries {
+    fn apply_condition(&self, cond: &PySeries, other: Option<&Bound<'_, PyAny>>, keep_on_true: bool) -> PyResult<PySeries> {
+        if !matches!(cond.inner.data().view(), volas_core::ColumnView::Bool(..)) {
+            return Err(PyTypeError::new_err(format!(
+                "where/mask: `cond` must be a boolean Series, got {}", cond.inner.data().dtype()
+            )));
+        }
+        let values = bool_mask_slice(cond.inner.data())?;
+        if values.len() != self.inner.len() {
+            return Err(PyValueError::new_err(format!(
+                "Array conditional must be same shape as self ({} != {})", values.len(), self.inner.len()
+            )));
+        }
+        require_aligned(self.inner.index(), cond.inner.index())?;
+        self.apply_fill(Keep::Condition { values, keep_on_true }, other)
+    }
+
+    fn apply_fill(&self, keep: Keep<'_>, other: Option<&Bound<'_, PyAny>>) -> PyResult<PySeries> {
+        let fill = Fill::of(other, &self.inner)?;
+        col_to_series(&self.inner, fill.apply_keep(self.inner.data(), keep)?)
+    }
+
+    fn math_transform(&self, map: impl Fn(f64) -> f64) -> PyResult<PySeries> {
+        let data = self.inner.data().math_transform(map, &mut MemoryBudget::host_default()).map_err(pyerr)?;
+        col_to_series(&self.inner, data)
     }
 }

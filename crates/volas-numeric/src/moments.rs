@@ -181,11 +181,17 @@ pub fn skew(v: &[f64]) -> f64 {
     skew_present(&xs)
 }
 
-crate::fma_dispatch! {
 /// Sample skewness of a NaN-free slice (`len >= 3`), shared by whole-column
 /// [`skew`] and direct windows. Finite constants return `0.0`; infinities return `NaN`.
 #[doc(hidden)]
 pub fn skew_present(xs: &[f64]) -> f64 {
+    skew_present_with_scratch(xs, &mut Vec::new())
+}
+
+crate::fma_dispatch! {
+/// Read skewness with reusable storage for a normalized sample.
+#[doc(hidden)]
+pub fn skew_present_with_scratch(xs: &[f64], normalized: &mut Vec<f64>) -> f64 {
     let n = xs.len();
     if n < 3 {
         return f64::NAN;
@@ -196,13 +202,13 @@ pub fn skew_present(xs: &[f64]) -> f64 {
     if is_moment_safe(m2) && trusted_third_moment(sum3, magnitude) {
         return read_skew_moments(nf, m2, sum3 / nf);
     }
-    recover_skew(xs, m2)
+    recover_skew(xs, m2, normalized)
 }
 }
 
 #[cold]
 #[inline(never)]
-fn recover_skew(xs: &[f64], m2: f64) -> f64 {
+fn recover_skew(xs: &[f64], m2: f64, normalized: &mut Vec<f64>) -> f64 {
     if xs.iter().any(|x| !x.is_finite()) {
         return f64::NAN;
     }
@@ -211,9 +217,10 @@ fn recover_skew(xs: &[f64], m2: f64) -> f64 {
     }
     if !is_moment_safe(m2) {
         let scale = BinaryScale::of(xs.iter().copied());
-        let scaled: Vec<_> = xs.iter().map(|&x| scale.down(x)).collect();
-        let nf = scaled.len() as f64;
-        let (sum2, sum3, magnitude) = Center::of(scaled.iter().copied()).third_powers(&scaled);
+        normalized.clear();
+        normalized.extend(xs.iter().map(|&x| scale.down(x)));
+        let nf = normalized.len() as f64;
+        let (sum2, sum3, magnitude) = Center::of(normalized.iter().copied()).third_powers(normalized);
         if trusted_third_moment(sum3, magnitude) {
             return read_skew_moments(nf, sum2 / nf, sum3 / nf);
         }
@@ -362,10 +369,17 @@ pub fn covariance_from(sum: f64, dof: usize, exact_zero: bool, recover: impl FnO
 #[inline(never)]
 #[doc(hidden)]
 pub fn recover_covariance(pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize, dof: usize) -> f64 {
-    let x = BinaryScale::of(pairs.clone().map(|(x, _)| x));
-    let y = BinaryScale::of(pairs.clone().map(|(_, y)| y));
-    let rows: Vec<_> = pairs.clone().map(|(a, b)| (x.down(a), y.down(b))).collect();
-    let sum = deviation_products(rows.iter().copied());
+    recover_covariance_with_scratch(pairs, n, dof, &mut Vec::new())
+}
+
+#[cold]
+#[inline(never)]
+#[doc(hidden)]
+pub fn recover_covariance_with_scratch(
+    pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize, dof: usize, normalized: &mut Vec<(f64, f64)>,
+) -> f64 {
+    let (x, y) = normalize_pairs(pairs.clone(), normalized);
+    let sum = deviation_products(normalized.iter().copied());
     if trusted_cross(sum) {
         return x.product(y).restore(sum / dof as f64, 1);
     }
@@ -432,7 +446,7 @@ pub fn deviation_sums(pairs: impl Iterator<Item = (f64, f64)> + Clone) -> [f64; 
 }
 
 #[inline(always)]
-fn read_correlation([sxx, syy, sxy]: [f64; 3], exact_zero: bool) -> Option<f64> {
+pub(crate) fn read_correlation([sxx, syy, sxy]: [f64; 3], exact_zero: bool) -> Option<f64> {
     let product = sxx * syy;
     if product.is_normal() && sxx.min(syy) >= MOMENT_LOWEST && (exact_zero || trusted_cross(sxy)) {
         // The product under one root also preserves exact self-correlation.
@@ -454,13 +468,30 @@ pub fn correlation_from(sums: [f64; 3], exact_zero: bool, recover: impl FnOnce()
 #[inline(never)]
 #[doc(hidden)]
 pub fn recover_correlation(pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize) -> f64 {
-    let x = BinaryScale::of(pairs.clone().map(|(x, _)| x));
-    let y = BinaryScale::of(pairs.clone().map(|(_, y)| y));
-    let rows: Vec<_> = pairs.clone().map(|(a, b)| (x.down(a), y.down(b))).collect();
-    if let Some(result) = read_correlation(deviation_sums(rows.iter().copied()), false) {
+    recover_correlation_with_scratch(pairs, n, &mut Vec::new())
+}
+
+#[cold]
+#[inline(never)]
+#[doc(hidden)]
+pub fn recover_correlation_with_scratch(
+    pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize, normalized: &mut Vec<(f64, f64)>,
+) -> f64 {
+    normalize_pairs(pairs.clone(), normalized);
+    if let Some(result) = read_correlation(deviation_sums(normalized.iter().copied()), false) {
         return result;
     }
     correlation_wide(wide_comoments::<true>(pairs, n))
+}
+
+fn normalize_pairs(
+    pairs: impl Iterator<Item = (f64, f64)> + Clone, normalized: &mut Vec<(f64, f64)>,
+) -> (BinaryScale, BinaryScale) {
+    let x = BinaryScale::of(pairs.clone().map(|(x, _)| x));
+    let y = BinaryScale::of(pairs.clone().map(|(_, y)| y));
+    normalized.clear();
+    normalized.extend(pairs.map(|(a, b)| (x.down(a), y.down(b))));
+    (x, y)
 }
 
 /// Read an already recovered set of centered moments.
@@ -472,11 +503,21 @@ pub fn correlation_wide([sxx, syy, sxy]: [Wide; 3]) -> f64 {
 /// `rows` divided by the binade of their largest magnitude (which lands in `[1, 2)`),
 /// and that power of two.
 pub fn scaled(rows: impl Iterator<Item = f64>) -> (Vec<f64>, f64) {
-    let rows: Vec<f64> = rows.collect();
+    let mut normalized: Vec<f64> = rows.collect();
+    let scale = scale_in_place(&mut normalized);
+    (normalized, scale)
+}
+
+/// Normalize an already staged sample by its largest binade.
+#[doc(hidden)]
+pub fn scale_in_place(rows: &mut [f64]) -> f64 {
     #[cfg(any(test, feature = "test-work"))]
     crate::exact::work::count_work(rows.len());
-    let scale = crate::moments::sample_scale(rows.iter().copied());
-    (rows.iter().map(|x| x / scale).collect(), scale)
+    let scale = sample_scale(rows.iter().copied());
+    for row in rows {
+        *row /= scale;
+    }
+    scale
 }
 
 #[cfg(test)]

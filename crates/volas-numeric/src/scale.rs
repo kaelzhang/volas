@@ -4,6 +4,10 @@ use crate::ieee::{DECAY_EDGE, near_decay, shift_wide_exp};
 use crate::state_words::{HALF_WORDS, decode_u64, encode_u64};
 use crate::wide::Wide;
 
+mod decay;
+use decay::decay_units;
+pub use decay::wide_ema_seed;
+
 const BLOCK: i32 = 512;
 const HEADROOM: f64 = f64::from_bits((1023 + 900) << 52);
 const GROUP_LIMIT: f64 = f64::from_bits((1023 + 900 - BLOCK as u64) << 52);
@@ -55,6 +59,8 @@ pub struct ScalePower(i64);
 impl ScalePower {
     pub const PLAIN: Self = Self(0);
     pub const BLOCK: i32 = BLOCK;
+    const FINE_BLOCK: i64 = 16;
+    const FINE_MIN: i64 = 2 * BLOCK as i64;
     pub const LOWER_BITS: i32 = -64;
     pub const LOWERED: Self = Self(Self::LOWER_BITS as i64);
     pub const RAISED: Self = Self(64);
@@ -81,6 +87,13 @@ impl ScalePower {
     #[inline(always)]
     pub fn is_decay(self) -> bool {
         self.0 >= 0 && self.0 % i64::from(BLOCK) == 0
+    }
+
+    /// Whether this is a whole or finer decay block. The dedicated price lift
+    /// remains a separate encoding in callers that carry it.
+    #[inline(always)]
+    pub fn is_fine_decay(self) -> bool {
+        self.is_decay() || (self.0 >= Self::FINE_MIN && self.0 % Self::FINE_BLOCK == 0)
     }
 
     #[inline(always)]
@@ -312,6 +325,32 @@ impl<const N: usize> ScaledState<N> {
         self.words.map(|word| self.scale.to_wide(word))
     }
 
+    /// Choose common units from the seeded activities, after their warm-up
+    /// sums and weights have been evaluated in an extended exponent range.
+    pub fn from_wide_decay(words: [Wide; N]) -> Self {
+        let scale = decay_units(ScalePower::PLAIN, words, false);
+        Self::scaled(words.map(|w| w.at(-scale.exponent())), scale)
+    }
+
+    /// The binary exponent of `x` as stored in these units; `None` for a zero or a
+    /// non-finite `x`.
+    fn stored_exponent(&self, x: f64) -> Option<i64> {
+        Wide::of(x).exponent().map(|e| e.saturating_add(self.scale.exponent()))
+    }
+
+    /// Adopt `desired` units: forced when an input cannot be carried at the
+    /// current units, otherwise only when every carried word makes the round trip.
+    pub fn adopt_scale(&mut self, desired: ScalePower, input: &[f64]) {
+        if desired == self.scale {
+            return;
+        }
+        if input.iter().any(|&x| self.input_exceeds_scale(x)) {
+            self.rescale_to(desired);
+        } else {
+            self.try_rescale_to(desired);
+        }
+    }
+
     /// Write exactly one state frame without allocating or modifying a wrong-size output.
     pub fn encode_into(&self, out: &mut [f64]) -> bool {
         if out.len() != Self::WORDS {
@@ -434,6 +473,13 @@ impl<const N: usize> ScaledState<N> {
         f(self.words)
     }
 
+    /// A new term may force a shared scale change even after its old carry
+    /// has decayed below the range that the new input can share.
+    pub fn input_exceeds_scale(&self, input: f64) -> bool {
+        !self.scale.is_upper_range()
+            && (input.is_infinite() || self.stored_exponent(input).is_some_and(|e| e > 1023))
+    }
+
     /// Append the state words: the values as carried, then their binary scale.
     pub fn state(&self, out: &mut Vec<f64>) {
         out.extend_from_slice(&self.words);
@@ -502,6 +548,7 @@ impl<const N: usize> ScaledState<N> {
         Self::from_state_in::<COMPLETE>(state).filter(|s| s.scale == ScalePower::LOWERED || s.scale.is_decay())
     }
 }
+
 
 /// A running total of finite terms
 /// whose total may pass `1.8e308` and come back ([`ScaledState`]).

@@ -3,9 +3,21 @@
 //! also carry their latest output. ADXR carries the trailing ADX window.
 
 use super::*;
+use crate::pass::KernelCaptureLayout;
 
 const DM_WORDS: usize = ScaledState::<1>::WORDS;
 const DM_TR_WORDS: usize = ScaledState::<3>::WORDS;
+const DX_WORDS: usize = DM_TR_WORDS + 1;
+
+/// ADX fallback allocates a prefix output before the terminal kernel is framed.
+pub fn adx_fallback_layout(head_rows: usize) -> KernelCaptureLayout {
+    let output_bytes = (head_rows as u128).saturating_mul(std::mem::size_of::<f64>() as u128);
+    KernelCaptureLayout {
+        kernel_words: DX_WORDS,
+        retained_bytes: output_bytes,
+        peak_bytes: output_bytes,
+    }
+}
 
 macro_rules! dm_resume {
     ($capture:ident, $capture_with:ident, $resume:ident, $one:ident, $line:literal) => {
@@ -31,7 +43,7 @@ macro_rules! dm_resume {
             out.reserve(high.len().saturating_sub(from));
             with_wilder_step!(period, |step| {
                 for i in from..high.len() {
-                    dm_step::<$line>(&mut sum, [high, low], i, period, step);
+                    dm_step::<$line>(&mut sum, [high, low], i, period, false, step);
                     out.push(sum.value());
                 }
             });
@@ -46,7 +58,7 @@ macro_rules! dm_resume {
                 return None;
             }
             let mut sum = dm_decode::<false>(state)?;
-            dm_step::<$line>(&mut sum, [high, low], row, period, |s, term| {
+            dm_step::<$line>(&mut sum, [high, low], row, period, false, |s, term| {
                 smoothing::wilder_sum(s, period as f64, term)
             });
             sum.write_state(next);
@@ -82,7 +94,7 @@ macro_rules! di_resume {
             out.reserve(high.len().saturating_sub(from));
             with_wilder_step!(period, |step| {
                 for i in from..high.len() {
-                    dm_tr_step(&mut sums, [high, low, close], i, period, step);
+                    dm_tr_step(&mut sums, [high, low, close], i, period, false, step);
                     out.push(di_read::<$line>(sums, period, high[i]));
                 }
             });
@@ -110,8 +122,8 @@ di_resume!(minus_di_final_state, minus_di_final_state_with, minus_di_resume, min
 #[inline(always)]
 fn resume_sums(bars: [&[f64]; 3], period: usize, row: usize, state: &[f64]) -> Option<ScaledState<3>> {
     if !crate::raw::indicators::same_len(&bars) { return None; }
-    let mut sums = ScaledState::from_nonneg_upper_state_in::<false>(state)?;
-    dm_tr_step(&mut sums, bars, row, period, |s, term| smoothing::wilder_sum(s, period as f64, term));
+    let mut sums = directional_sums::<3, false>(state)?;
+    dm_tr_step(&mut sums, bars, row, period, false, |s, term| smoothing::wilder_sum(s, period as f64, term));
     Some(sums)
 }
 
@@ -157,7 +169,7 @@ macro_rules! dx_resume {
             out.reserve(high.len().saturating_sub(from));
             with_wilder_step!($period, |step| {
                 for i in from..high.len() {
-                    dm_tr_step(&mut sums, [high, low, close], i, $period, step);
+                    dm_tr_step(&mut sums, [high, low, close], i, $period, false, step);
                     prev = read(prev, sums, high[i]);
                     out.push(prev);
                 }
@@ -230,7 +242,7 @@ pub fn adxr_resume(
     out.reserve(high.len().saturating_sub(from));
     with_wilder_step!(period, |step| {
         for i in from..high.len() {
-            dm_tr_step(&mut sums, [high, low, close], i, period, step);
+            dm_tr_step(&mut sums, [high, low, close], i, period, false, step);
             adx = adx_next(adx, average, dx_read(sums, high[i]));
             #[cfg(test)]
             volas_numeric::exact::work::count_work(1);
@@ -259,21 +271,26 @@ pub fn adxr_resume_one(
     Some((adx + next[DM_TR_WORDS]) / 2.0)
 }
 
+fn directional_sums<const N: usize, const COMPLETE: bool>(state: &[f64]) -> Option<ScaledState<N>> {
+    ScaledState::from_nonneg_state_in::<COMPLETE>(state)
+        .filter(|s| s.scale().is_decay() || s.scale() == ScalePower::LOWERED)
+}
+
 fn dm_decode<const COMPLETE: bool>(state: &[f64]) -> Option<ScaledState<1>> {
-    (state.len() == DM_WORDS).then(|| ScaledState::<1>::from_nonneg_upper_state_in::<COMPLETE>(state))?
+    (state.len() == DM_WORDS).then(|| directional_sums::<1, COMPLETE>(state))?
 }
 fn di_decode<const COMPLETE: bool>(state: &[f64]) -> Option<ScaledState<3>> {
-    (state.len() == DM_TR_WORDS).then(|| ScaledState::<3>::from_nonneg_upper_state_in::<COMPLETE>(state))?
+    (state.len() == DM_TR_WORDS).then(|| directional_sums::<3, COMPLETE>(state))?
 }
 fn dx_decode<const COMPLETE: bool>(state: &[f64]) -> Option<(ScaledState<3>, f64)> {
-    if state.len() != DM_TR_WORDS + 1 { return None; }
-    let sums = ScaledState::<3>::from_nonneg_upper_state_in::<COMPLETE>(state)?;
+    if state.len() != DX_WORDS { return None; }
+    let sums = directional_sums::<3, COMPLETE>(state)?;
     let prev = state[DM_TR_WORDS];
     ((0.0..=100.0).contains(&prev) || (!COMPLETE && prev.is_nan())).then_some((sums, prev))
 }
 fn adxr_decode<const COMPLETE: bool>(period: usize, state: &[f64]) -> Option<(ScaledState<3>, &[f64])> {
     if adxr_state_len(period) != Some(state.len()) { return None; }
-    let sums = ScaledState::<3>::from_nonneg_upper_state_in::<COMPLETE>(state)?;
+    let sums = directional_sums::<3, COMPLETE>(state)?;
     let win = &state[DM_TR_WORDS..];
     win.iter().all(|w| (0.0..=100.0).contains(w) || (!COMPLETE && w.is_nan())).then_some((sums, win))
 }

@@ -5,7 +5,7 @@ use super::{
     ExpWindow, QUAD_SPAN, ScaleChoice, charge, charge_statistic, fits_scale, pick_scale,
     segment_end, unbiased_exponent,
 };
-use crate::exact::{Csum, centred};
+use crate::exact::{Csum, centred, deviation};
 use crate::moments;
 use crate::ieee::two_prod;
 use crate::ieee::shift;
@@ -25,16 +25,35 @@ fn correl_terms(x: f64, y: f64, (kx, ky): (f64, f64)) -> [f64; 5] {
     [x, y, dx * dx, dy * dy, dx * dy]
 }
 
+/// Read ordinary shifted sums only when both variances and the cross term are resolved.
 #[inline(always)]
-fn correl_read_shifted(s: &[Csum; 5], (kx, ky): (f64, f64), p: f64) -> Option<f64> {
-    let cxx = centred(p, (&s[0], kx), (&s[0], kx), &s[2]);
-    let cyy = centred(p, (&s[1], ky), (&s[1], ky), &s[3]);
-    if cxx <= 0.0 || cyy <= 0.0 {
+pub fn correl_read_shifted(s: &[Csum; 5], (kx, ky): (f64, f64), p: f64) -> Option<f64> {
+    use crate::ieee::{level, trusted};
+    let xx = centred(p, (&s[0], kx), (&s[0], kx), &s[2]);
+    let yy = centred(p, (&s[1], ky), (&s[1], ky), &s[3]);
+    if (xx == 0.0 && s[2].value() == 0.0 && level(kx))
+        || (yy == 0.0 && s[3].value() == 0.0 && level(ky))
+    {
         return Some(0.0);
     }
-    let cxy = centred(p, (&s[0], kx), (&s[1], ky), &s[4]);
-    let value = (cxy / (cxx.sqrt() * cyy.sqrt())).clamp(-1.0, 1.0);
-    (value.abs() > f64::EPSILON).then_some(value)
+    if !trusted(xx) || !trusted(yy) || !s.iter().all(Csum::is_exact) {
+        return None;
+    }
+    let product_sum = s[4].value();
+    let correction = deviation(&s[0], p, kx) * deviation(&s[1], p, ky) / p;
+    let cross = product_sum - correction;
+    if super::cross_moment_is_doubtful(cross, product_sum, correction, xx, yy, p) {
+        None
+    } else {
+        // The shared correlation read: one root of the product, formed as the wide
+        // read forms it, at each moment's own even binary units (exact scalings),
+        // so the value is the same at every scale and the product cannot overflow.
+        use crate::ieee::{shift, unbiased_exponent};
+        let half = |moment: f64| unbiased_exponent(moment).map_or(0, |e| e.div_euclid(2));
+        let (hx, hy) = (half(xx), half(yy));
+        let units = [shift(xx, -2 * hx), shift(yy, -2 * hy), shift(cross, -(hx + hy))];
+        moments::read_correlation(units, false)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -157,15 +176,9 @@ impl SlidingPairSums {
         self.sxy.compress();
     }
 
-    fn correlation_with_divisor(&self, p: f64) -> f64 {
-        let xx = self.sxx.comoment_wide_bounded(&self.sx, &self.sx, p);
-        let yy = self.syy.comoment_wide_bounded(&self.sy, &self.sy, p);
-        if xx.parts().0 <= 0.0 || yy.parts().0 <= 0.0 {
-            return 0.0;
-        }
-        // Avoid rounding an equal variance through two square roots and a product.
-        let divisor = if xx == yy { xx } else { xx.sqrt() * yy.sqrt() };
-        self.sxy.comoment_divided_by_wide(&self.sx, &self.sy, p, divisor).clamp(-1.0, 1.0)
+    fn directive_correlation(&self) -> f64 {
+        let value = self.read(PairStatistic::Correlation);
+        if value.is_nan() { 0.0 } else { value }
     }
 }
 
@@ -204,7 +217,7 @@ pub fn correl_window_recover(x: &[f64], y: &[f64], k: (f64, f64)) -> f64 {
             }
         }
     }
-    SlidingPairSums::from_window(x, y, 0, n - 1).correlation_with_divisor(p)
+    SlidingPairSums::from_window(x, y, 0, n - 1).directive_correlation()
 }
 
 /// Sliding recovery for rolling Pearson correlation. Unshifted products survive
@@ -327,7 +340,7 @@ impl SlidingCorrel {
             }
         }
         self.totals.compress();
-        self.totals.correlation_with_divisor(p)
+        self.totals.directive_correlation()
     }
 }
 

@@ -3,7 +3,7 @@
 use volas_core::ColumnView;
 use std::sync::Arc;
 
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use volas_core::{Column, DType, Series};
 use volas_numeric::moments;
@@ -112,73 +112,6 @@ impl PySeries {
         }
         v.sort_by(|a, b| a.partial_cmp(b).unwrap());
         Ok(moments::sorted_quantile(&v, q))
-    }
-
-    /// The boolean mask for a `where` / `mask` condition, validating it matches
-    /// this series' length (pandas requires equal-shape conditionals).
-    pub(crate) fn cond_mask(&self, cond: &PySeries) -> PyResult<Vec<bool>> {
-        if !matches!(cond.inner.data().view(), ColumnView::Bool(..)) {
-            return Err(PyTypeError::new_err(format!(
-                "where/mask: `cond` must be a boolean Series, got {}",
-                cond.inner.data().dtype()
-            )));
-        }
-        let c = bool_mask_vec(cond.inner.data())?;
-        if c.len() != self.inner.len() {
-            return Err(PyValueError::new_err(format!(
-                "Array conditional must be same shape as self ({} != {})",
-                c.len(),
-                self.inner.len()
-            )));
-        }
-        // the condition pairs with `self` by position, so its labels must align
-        require_aligned(self.inner.index(), cond.inner.index())?;
-        Ok(c)
-    }
-
-    /// `where` (`invert = false`) / `mask` (`invert = true`) shared core: pick
-    /// `self` where the (possibly inverted) condition holds, else `other`, in the
-    /// promoted dtype. `mask` is `where(!cond)`.
-    pub(crate) fn select_where(
-        &self,
-        cond: &PySeries,
-        other: Option<&Bound<'_, PyAny>>,
-        invert: bool,
-    ) -> PyResult<PySeries> {
-        let mut c = self.cond_mask(cond)?;
-        if invert {
-            c.iter_mut().for_each(|b| *b = !*b);
-        }
-        self.select_with(&c, other)
-    }
-
-    /// Keep `self` where `keep[i]` is true, else take the resolved `other` (the
-    /// typed-scalar / Series / default-NA fill). The shared core of `where` /
-    /// `mask` / `fillna`, so all three resolve a fill the same dtype-typed way
-    /// (str scalar, parsed timestamp, NA-preserving) instead of funnelling to f64.
-    pub(crate) fn select_with(&self, keep: &[bool], other: Option<&Bound<'_, PyAny>>) -> PyResult<PySeries> {
-        // The fill is read first, whatever the data ([`Fill::of`]): a value that is no
-        // fill, or a misaligned Series, raises even when every cell is kept.
-        let fill = Fill::of(other, &self.inner)?;
-        // Lazy: if every cell is kept, no fill is applied, so whether the fill suits
-        // the dtype is irrelevant — return self unchanged (dtype intact), matching the
-        // per-column DataFrame surface.
-        if keep.iter().all(|&b| b) {
-            return Ok(PySeries { inner: self.inner.clone() });
-        }
-        col_to_series(&self.inner, fill.apply(self.inner.data(), keep)?)
-    }
-
-    /// Apply an element-wise `f64 -> f64` map, preserving name and index. The single
-    /// guard for the whole Math Transform family: a `str` / `datetime` column would
-    /// funnel through `to_f64_vec` to silent `NaN` (str) or `sin(epoch-as-f64)`
-    /// (datetime), which the contract forbids, so it raises here.
-    pub(crate) fn map_f64(&self, f: impl Fn(f64) -> f64) -> PyResult<PySeries> {
-        self.inner.data().require_numeric().map_err(pyerr)?;
-        let data = Column::f64(self.f64_domain("a math transform")?.iter().map(|&x| f(x)).collect());
-        Ok(PySeries {
-            inner: Series::new(self.inner.name().map(str::to_owned), data, Arc::clone(self.inner.index())).map_err(pyerr)?,
-        })
     }
 
     /// Directional fill (`forward` = ffill, else bfill), dtype-aware over every

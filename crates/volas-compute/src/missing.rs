@@ -31,10 +31,12 @@
 use std::borrow::Cow;
 use volas_core::materialization::AdmittedWorkspace;
 
+use crate::raw::indicators::same_len;
+
 pub use volas_core::missing::{any_missing, is_missing};
 
 mod pointwise;
-pub(crate) use pointwise::{map_terms, map_terms_packed, map_terms_recover, repair_slots, repair_terms, Finiteness};
+pub(crate) use pointwise::{map_terms, repair_slots, Finiteness};
 
 /// Whether any of `reads` — the inputs one per-row term reads — is missing.
 /// Branch-free, so a term's check compiles to a select.
@@ -356,15 +358,24 @@ fn views<'a>(gathered: &'a [Cow<[f64]>]) -> Vec<&'a [f64]> {
 /// Run `kernel` on the complete rows of `inputs` and scatter its output back: the
 /// whole rule for one full computation. An input known complete is not scanned, and
 /// with every row complete the inputs and the output pass through uncopied.
-pub fn on_complete_rows<T: Scatter>(inputs: &[Input], kernel: impl FnOnce(&[&[f64]]) -> T) -> T {
+/// Unequal input lengths return the output type's default without running `kernel`.
+pub fn on_complete_rows<T: Scatter + Default>(inputs: &[Input], kernel: impl FnOnce(&[&[f64]]) -> T) -> T {
+    let vals = values(inputs);
+    if !same_len(&vals) {
+        return T::default();
+    }
     let rows = CompleteRows::of(inputs);
-    let gathered = gather(&rows, &values(inputs));
-    kernel(&views(&gathered)).scatter(&rows, height(&values(inputs)))
+    let gathered = gather(&rows, &vals);
+    kernel(&views(&gathered)).scatter(&rows, vals.first().map_or(0, |x| x.len()))
 }
 
 /// Run `capture` — a carried-state capture — on the complete rows of `inputs`, so the
-/// state it returns describes the last complete row.
-pub fn state_on_complete_rows<T>(inputs: &[&[f64]], capture: impl FnOnce(&[&[f64]]) -> T) -> T {
+/// state it returns describes the last complete row. Unequal input lengths return the
+/// state type's default without running `capture`.
+pub fn state_on_complete_rows<T: Default>(inputs: &[&[f64]], capture: impl FnOnce(&[&[f64]]) -> T) -> T {
+    if !same_len(inputs) {
+        return T::default();
+    }
     let rows = CompleteRows::of(&unknown(inputs));
     capture(&views(&gather(&rows, inputs)))
 }
@@ -374,7 +385,8 @@ pub fn state_on_complete_rows<T>(inputs: &[&[f64]], capture: impl FnOnce(&[&[f64
 /// is every complete row before `from`, a missing new row is NaN, and with no complete
 /// new row the state stays `state`. `resume(inputs, from, out)` appends rows `[from, n)` to `out`
 /// and returns the state after them. Scans the whole history once (a resume reads a bounded
-/// reach of it, which this layer does not know).
+/// reach of it, which this layer does not know). Unequal input lengths return `None`
+/// without appending to `out`.
 pub fn resume_on_complete_rows(
     inputs: &[&[f64]],
     from: usize,
@@ -382,8 +394,8 @@ pub fn resume_on_complete_rows(
     out: &mut Vec<f64>,
     resume: impl FnOnce(&[&[f64]], usize, &mut Vec<f64>) -> Option<Vec<f64>>,
 ) -> Option<Vec<f64>> {
-    let n = height(inputs);
-    if from > n { return None; }
+    let n = inputs.first().map_or(0, |x| x.len());
+    if !same_len(inputs) || from > n { return None; }
     let rows = CompleteRows::of(&unknown(inputs));
     let at = out.len();
     if rows == CompleteRows::All {
@@ -411,14 +423,18 @@ pub fn resume_on_complete_rows(
 /// Run `step` — a single-row resume at `row` from the state as of the last complete
 /// row before it — on the complete rows of `inputs` up to `row`. A missing `row` is
 /// `missing()` (its value NaN, the state not advanced); a `row` past the end is left
-/// to `step`, which declines it.
+/// to `step`, which declines it. Unequal input lengths return `None` without calling
+/// either closure.
 pub fn step_on_complete_rows<T>(
     inputs: &[&[f64]],
     row: usize,
     missing: impl FnOnce() -> Option<T>,
     step: impl FnOnce(&[&[f64]], usize) -> Option<T>,
 ) -> Option<T> {
-    if row >= height(inputs) {
+    if !same_len(inputs) {
+        return None;
+    }
+    if row >= inputs.first().map_or(0, |x| x.len()) {
         return step(inputs, row);
     }
     if !complete(inputs, row) {

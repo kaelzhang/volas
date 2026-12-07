@@ -445,6 +445,65 @@ impl Column {
         })
     }
 
+    /// Interpolate between present neighbors in one admitted float buffer.
+    pub fn interpolate(&self, budget: &mut crate::MemoryBudget) -> Result<Column> {
+        self.require_numeric()?;
+        self.check_f64_domain("interpolate")?;
+        let plan = super::ColumnOpPlan::for_columns(
+            std::slice::from_ref(self), super::ColumnOp::Interpolate, "interpolated column bytes",
+        );
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
+        let slot = admitted.slot(0);
+        let output = self.interpolate_admitted(admitted.plan_mut(), slot)?;
+        admitted.finish();
+        scope.commit();
+        Ok(output)
+    }
+
+    /// Interpolate into storage admitted by a cumulative column plan.
+    #[doc(hidden)]
+    pub fn interpolate_admitted(&self, admitted: &mut crate::AdmittedPlan, slot: crate::PlanSlot) -> Result<Column> {
+        self.require_numeric()?;
+        self.check_f64_domain("interpolate")?;
+        let mut out = admitted.alloc_vec(slot, self.len())?;
+        let in_band = self.dtype().is_float();
+        out.extend((0..self.len()).map(|i| {
+            if in_band || self.is_valid(i) { self.get_f64(i) } else { f64::NAN }
+        }));
+        let mut previous = None;
+        for i in 0..out.len() {
+            if !out[i].is_nan() {
+                if let Some(left) = previous {
+                    if i > left + 1 {
+                        let (a, b) = (out[left], out[i]);
+                        volas_numeric::quotient::interpolate_linear_gap(a, b, &mut out[left + 1..i]);
+                    }
+                }
+                previous = Some(i);
+            }
+        }
+        Ok(Column::f64(out))
+    }
+
+    /// Evaluate a float-domain transform directly in its admitted result buffer.
+    pub fn math_transform(&self, map: impl Fn(f64) -> f64, budget: &mut crate::MemoryBudget) -> Result<Column> {
+        self.require_numeric()?;
+        self.check_f64_domain("a math transform")?;
+        let plan = super::ColumnOpPlan::for_fixed_output(DType::F64, self.len(), false, "math transform bytes");
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
+        let slot = admitted.slot(0);
+        let mut out = admitted.plan_mut().alloc_vec(slot, self.len())?;
+        let in_band = self.dtype().is_float();
+        out.extend((0..self.len()).map(|i| {
+            map(if in_band || self.is_valid(i) { self.get_f64(i) } else { f64::NAN })
+        }));
+        admitted.finish();
+        scope.commit();
+        Ok(Column::f64(out))
+    }
+
     /// `where` / `mask` core: pick `self` where `cond` is true, else `other`,
     /// producing `target` dtype (the caller resolves keep-vs-promote so the fill's
     /// value/type is accounted for). Picks i64 natively when `target` is `I64`

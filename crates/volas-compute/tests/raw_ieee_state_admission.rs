@@ -734,14 +734,15 @@ fn volume_cumulative_oscillator_and_wide_families_raw_ieee_states_resume() {
     assert!(complete::pvt_resume(&c, &v, from, &s, &mut vec![SENTINEL]).is_none());
     assert!(raw::pvt_resume(&c, &v, from, &[0.0, 2.0, 0.0, 1.0], &mut vec![SENTINEL]).is_none());
 
-    for (name, full, s, res, step, comp) in [
+    for (name, full, s, res, step, comp, comp_step) in [
         (
             "nvi",
             raw::nvi(&c, &v),
             raw::nvi_final_state(&c[..from], &v[..from]).unwrap(),
-            raw::nvi_resume as fn(&[f64], &[f64], usize, &[f64; 3], &mut Vec<f64>) -> Option<Vec<f64>>,
+            raw::nvi_resume as fn(&[f64], &[f64], usize, &[f64; 5], &mut Vec<f64>) -> Option<Vec<f64>>,
             raw::nvi_resume_one as fn(&[f64], &[f64], usize, &[f64], &mut [f64]) -> Option<f64>,
             complete::nvi_resume as fn(&[f64], &[f64], usize, &[f64], &mut Vec<f64>) -> Option<Vec<f64>>,
+            complete::nvi_resume_one as fn(&[f64], &[f64], usize, &[f64], &mut [f64]) -> Option<f64>,
         ),
         (
             "pvi",
@@ -750,18 +751,26 @@ fn volume_cumulative_oscillator_and_wide_families_raw_ieee_states_resume() {
             raw::pvi_resume,
             raw::pvi_resume_one,
             complete::pvi_resume,
+            complete::pvi_resume_one,
         ),
     ] {
+        assert_eq!(s.len(), 5, "{name}: captured width");
         assert!(!raw::volume_index_state_admits(&s));
         let mut out = vec![SENTINEL];
         let ns = res(&c, &v, from, s.as_slice().try_into().unwrap(), &mut out).expect(name);
+        assert_eq!(ns.len(), 5, "{name}: bulk state width");
+        assert_bits(&out[..1], &[SENTINEL], name);
         assert_bits(&out[1..], &full[from..], name);
-        let mut next = [SENTINEL; 3];
+        let mut next = [SENTINEL; 5];
         assert_bits_scalar(step(&c, &v, from, &s, &mut next).unwrap(), full[from], name);
         assert_bits(&next, &ns, name);
-        assert!(comp(&c, &v, from, &s, &mut vec![SENTINEL]).is_none());
+        let mut refused = vec![SENTINEL];
+        assert!(comp(&c, &v, from, &s, &mut refused).is_none());
+        assert_bits(&refused, &[SENTINEL], name);
+        let mut refused_next = [SENTINEL; 5];
+        assert!(comp_step(&c, &v, from, &s, &mut refused_next).is_none());
+        assert_bits(&refused_next, &[SENTINEL; 5], name);
     }
-    assert!(complete::pvi_resume_one(&c, &v, from, &raw::pvi_final_state(&c[..from], &v[..from]).unwrap(), &mut [SENTINEL; 3]).is_none());
 
     // KDJ
     for (want_d, line, full) in [

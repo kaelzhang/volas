@@ -3,11 +3,11 @@
 
 use volas_numeric::ieee::near_decay;
 use crate::pass::StateSink;
-use volas_numeric::scale::{ScalePower, Magnitude};
+use volas_numeric::scale::{ScalePower, ScaledState};
 use crate::raw::indicators::hilbert::{
     MAMA_LOOKBACK, MAMA_STATE_LEN, mama_decay_scale, mama_seed_scaled, mama_step_one_scaled,
 };
-use super::{MaKind, MaStage, RecursiveKind};
+use super::{MaKind, MaStage, RecursiveKind, StepRows};
 use super::super::kama::{KAMA_STATE, kama_seed_scaled, kama_step_one_scaled};
 use super::super::generic::percent_oscillator_rows;
 use super::super::{oscillator_order, percent_oscillator};
@@ -168,17 +168,15 @@ fn has_own_scale(stage: MaStage) -> bool {
 }
 
 fn admits_stage(stage: MaStage, state: &[f64], scale: ScalePower) -> bool {
-    if !scale.is_decay() || !stage.admits_chained(state) { return false; }
-    if stage.period == 1 { return scale == ScalePower::PLAIN; }
-    match stage.kind {
-        MaKind::Recursive(RecursiveKind::Kama) if scale != ScalePower::PLAIN => {
-            RecursiveKind::Kama.seen(stage.period, state[0]) == Some(RecursiveKind::Kama.seed_len(stage.period))
-        }
-        MaKind::Recursive(RecursiveKind::Mama) if scale != ScalePower::PLAIN => {
-            RecursiveKind::Mama.seen(stage.period, state[0]) == Some(MAMA_LOOKBACK + 1)
-        }
-        _ => true,
+    if !stage.admits_chained(state) { return false; }
+    let MaKind::Recursive(kind) = stage.kind else { return false; };
+    let seen = kind.seen(stage.period, state[0]);
+    if stage.period == 1 || seen != Some(kind.seed_len(stage.period)) {
+        return scale == ScalePower::PLAIN;
     }
+    // MAMA carries its scale inside the stage codec, validated by admits_chained.
+    kind == RecursiveKind::Mama || scale.is_decay()
+        || (kind != RecursiveKind::Kama && scale == ScalePower::LOWERED)
 }
 
 #[inline(never)]
@@ -199,48 +197,58 @@ fn advance(
     if kind == RecursiveKind::Mama {
         return advance_mama(stage, row, input, state, scale, next, after);
     }
-    if scale == ScalePower::PLAIN && ScalePower::ordinary_input(input) {
+    let seed = kind.seed_len(stage.period);
+    let count = kind.seen(stage.period, state[0])?;
+    if crate::missing::is_missing(input) || count + 1 < seed {
         return stage.step_then(row, |_| input, state, next, |value| finish(value, scale, after));
     }
-    let count = kind.seen(stage.period, state[0])?;
-    if crate::missing::is_missing(input) {
-        let result = finish(f64::NAN, scale, after)?;
-        next.copy_from_slice(state);
+    let (own, prior) = state.split_at(1 + kind.kernel_len());
+    if count < seed {
+        let warmup = &prior[2..];
+        if !near_decay(input) && !warmup.iter().copied().any(near_decay) {
+            return stage.step_then(row, |_| input, state, next, |value| finish(value, scale, after));
+        }
+        let mut staged = [0.0; 7];
+        let staged = &mut staged[..own.len()];
+        let (value, desired) = stage.seed_wide_ppo(kind, warmup, input, &mut staged[1..])?;
+        staged[0] = seed as f64;
+        let result = finish(value, desired, after)?;
+        write_stage(next, staged, prior, input);
         return Some(result);
     }
-    let carried = if kind == RecursiveKind::Ema && count == kind.seed_len(stage.period) {
-        Magnitude::of(stage.ema_activity(state)?.value())
+    let mut words = [0.0; 6];
+    if kind == RecursiveKind::Ema {
+        words[0] = stage.ema_activity(state)?.value();
     } else {
-        let end = if count == kind.seed_len(stage.period) { 1 + kind.kernel_len() } else { state.len() };
-        Magnitude::peak(&state[1..end])
-    };
-    let desired = scale.for_step(carried, Magnitude::of(input));
-    if desired == scale {
-        return stage.step_then(row, |_| scale.input(input), state, next, |value| finish(value, scale, after));
+        words[..kind.kernel_len()].copy_from_slice(&own[1..]);
     }
-    advance_scaled(stage, row, input, count, state, scale, desired, next, after)
+    let mut carry = ScaledState::scaled(words, scale);
+    carry.adopt_scale(carry.decay_step_scale(&[input]), &[input]);
+    let desired = carry.scale();
+    if desired == ScalePower::PLAIN && scale == desired {
+        return stage.step_then(row, |_| input, state, next, |value| finish(value, scale, after));
+    }
+    let mut converted = [0.0; 7];
+    let converted = &mut converted[..own.len()];
+    converted.copy_from_slice(own);
+    if kind == RecursiveKind::Ema {
+        stage.rebase_ema(converted, scale, desired)?;
+    } else {
+        converted[1..].copy_from_slice(&carry.words()[..kind.kernel_len()]);
+    }
+    let mut staged = [0.0; 7];
+    let staged = &mut staged[..own.len()];
+    let value = kind.advance(stage.period, count, converted, StepRows::Append(&prior[1..], desired.input(input)), staged)?;
+    let result = finish(value, desired, after)?;
+    write_stage(next, staged, prior, input);
+    Some(result)
 }
 
-#[cold]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn advance_scaled(
-    stage: MaStage, row: usize, input: f64, count: usize,
-    state: &[f64], scale: ScalePower, desired: ScalePower, next: &mut [f64],
-    after: After<'_>,
-) -> Option<(f64, f64, ScalePower, ScalePower)> {
-    let MaKind::Recursive(kind) = stage.kind else { return None; };
-    let mut converted = state.to_vec();
-    let active_end = if count == kind.seed_len(stage.period) { 1 + kind.kernel_len() } else { converted.len() };
-    converted[active_end..].fill(0.0);
-    if kind == RecursiveKind::Ema {
-        stage.rebase_ema(&mut converted, scale, desired)?;
-    } else {
-        for value in &mut converted[1..active_end] {
-            *value = desired.convert(*value, scale);
-        }
-    }
-    stage.step_then(row, |_| desired.input(input), &converted, next, |value| finish(value, desired, after))
+fn write_stage(next: &mut [f64], own: &[f64], prior: &[f64], input: f64) {
+    let (head, tail) = next.split_at_mut(own.len());
+    head.copy_from_slice(own);
+    tail[..prior.len() - 1].copy_from_slice(&prior[1..]);
+    tail[prior.len() - 1] = input;
 }
 
 #[inline(never)]
@@ -294,19 +302,11 @@ fn advance_mama(
     let (own, prior) = state.split_at(head_len);
     let mut staged = [0.0; 1 + MAMA_STATE_LEN];
     let (value, next_scale) = if count < seed {
-        if scale == ScalePower::PLAIN
-            && ScalePower::ordinary_input(input)
-            && !prior[2..].iter().copied().any(near_decay)
-        {
-            return stage.step_then(row, |_| input, state, next, |value| finish(value, scale, after));
-        }
         let mut prices = [0.0; MAMA_LOOKBACK + 1];
         prices[..MAMA_LOOKBACK].copy_from_slice(&prior[2..]);
         prices[MAMA_LOOKBACK] = input;
         let kernel: &mut [f64; MAMA_STATE_LEN] = (&mut staged[1..]).try_into().unwrap();
         mama_seed_scaled(&prices, 0.5, 0.05, kernel)
-    } else if scale == ScalePower::PLAIN && ScalePower::ordinary_input(input) {
-        return stage.step_then(row, |_| input, state, next, |value| finish(value, scale, after));
     } else {
         let mut prices = [0.0; MAMA_LOOKBACK + 2];
         prices[..seed].copy_from_slice(&prior[1..]);
