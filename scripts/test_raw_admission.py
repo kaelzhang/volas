@@ -26,7 +26,8 @@ def type_name(spec):
     if kind == "resolved_path":
         base = value["path"].split("::")[-1]
         args = (value["args"] or {}).get("angle_bracketed", {}).get("args", [])
-        return base + ("<" + ", ".join(type_name(arg["type"]) for arg in args) + ">" if args else "")
+        types = [type_name(arg["type"]) for arg in args if "lifetime" not in arg]
+        return base + ("<" + ", ".join(types) + ">" if types else "")
     if kind == "impl_trait":
         return "impl " + value[0]["trait_bound"]["trait"]["path"].split("::")[-1]
     return value
@@ -72,6 +73,24 @@ ENUM_FIXTURES = {
 }
 NUMERIC_PERIOD_EXCEPTIONS = {"origin", "_origin", "row", "from", "i", "ddof", "matype"}
 
+SMOOTHING_CODEC = "indicators::SmoothingCodec::ema(3)"
+VOLATILITY_CODEC = "indicators::VolatilityCodec::atr(3)"
+RECEIVER_FIXTURES = {
+    "FiniteMeanRecovery": "indicators::FiniteMeanRecovery::new(indicators::MaStage::new(3, 0).unwrap()).unwrap()",
+    "MaSnapshots": "indicators::MaStage::ema(3).capture_pass(&[1.0; 8], 0, &[4], None).unwrap().unwrap().1",
+    "Momentum": "indicators::Momentum::Roc",
+    "RecursivePpo": "indicators::RecursivePpo::new(3, 5, 1).unwrap()",
+    "SmoothingCodec": SMOOTHING_CODEC,
+    "SmoothingState": f"{SMOOTHING_CODEC}.capture(&[1.0; 8]).unwrap()",
+    "VolatilityCodec": VOLATILITY_CODEC,
+}
+WORKSPACE = (
+    "{ let mut plan = volas_core::materialization::MaterializationPlan::new(\"raw probe\", ROWS); "
+    "let slot = plan.push_workspace(0, ALLOCATION_LIMIT as u128); "
+    "let mut budget = volas_core::materialization::MemoryBudget::with_cap(Some(ALLOCATION_LIMIT as u64)); "
+    "plan.admit(&mut budget).unwrap().workspace(slot).unwrap() }"
+)
+
 
 def call_for(path, function):
     name = path.split("::")[-1]
@@ -93,11 +112,14 @@ def call_for(path, function):
         columns += 1
         return result
 
-    target = path
+    # Rustdoc uses canonical definition paths even for re-exported public items.
+    target = path.replace("smoothing::", "indicators::", 1) if path.startswith("smoothing::") else path
     for argname, arg_type in function["sig"]["inputs"]:
         kind = type_name(arg_type)
-        if kind == "&[f64]" and argname not in {"state", "own"}:
+        if kind == "&[f64]" and argname not in {"state", "own", "words", "snapshot"}:
             arg = "case.input.tail()" if argname == "tail" else column()
+        elif path == "indicators::VolatilityCodec::advance_block" and kind == "[&[f64]; 3]":
+            arg = "std::array::from_fn(|i| &case.input.fixture.bars[i][..case.input.len])"
         elif kind.startswith("[&[f64]; "):
             arg = "[" + ", ".join(column() for _ in range(int(kind.split("; ")[1][:-1]))) + "]"
         elif kind == "&[f64]":
@@ -105,6 +127,12 @@ def call_for(path, function):
             arg = "case.input.state()"
         elif kind.startswith("&[f64; "):
             arg = f"&[0.0; {kind.split('; ')[1][:-1]}]"
+        elif kind == "&mut [f64]" and name == "finite_ppo_in_place" and argname == "fast":
+            arg = "&mut " + column() + ".to_vec()"
+        elif kind == "&mut [f64]" and name == "advance_block":
+            arg = "&mut [0.0; ROWS + 1][..case.input.len]"
+        elif kind == "&mut [f64]" and argname == "next_extra":
+            arg = "&mut [0.0; WORDS][..case.input.width]"
         elif kind == "&mut [f64]":
             fields.add("next")
             arg = "&mut case.next[..case.input.width]"
@@ -114,6 +142,11 @@ def call_for(path, function):
         elif kind in ("&mut S", "&mut impl StateSink"):
             fields.add("marks")
             arg = "&mut case.marks"
+        elif kind == "&[usize]":
+            fields.add("marks")
+            arg = "volas_compute::pass::StateSink::marks(&case.marks)"
+        elif kind == "&mut StateWordWriter":
+            arg = "&mut volas_core::dataframe::StateWordWriter::new(&mut Vec::with_capacity(WORDS), WORDS).unwrap()"
         elif kind == "usize" and argname in ("from", "row", "i"):
             fields.add("position")
             arg = "case.input.position"
@@ -122,9 +155,12 @@ def call_for(path, function):
             arg = "case.input.origin"
         elif kind == "usize" and owner == "MaStage" and argname in ("n", "rows"):
             arg = "case.input.len"
+        elif kind == "usize" and owner == "MaSnapshots" and argname == "end":
+            # The writer requires the same boundary requested at capture.
+            arg = "4"
         elif kind == "usize" and argname not in NUMERIC_PERIOD_EXCEPTIONS:
             arg = period()
-        elif kind in ("usize", "i32"):
+        elif kind in ("usize", "i32", "u128"):
             arg = "0"
         elif kind == "Option<usize>":
             if argname == "cursor":
@@ -132,8 +168,9 @@ def call_for(path, function):
                 arg = "Some(case.input.position)"
             else:
                 arg = f"Some({period()})"
-        elif kind == "[usize; 3]":
-            arg = f"[{period()}, {period()}, {period()}]"
+        elif kind in ("[usize; 3]", "[usize; 4]"):
+            length = 3 if kind == "[usize; 3]" else 4
+            arg = "[" + ", ".join(period() for _ in range(length)) + "]"
         elif kind == "&[(usize, usize)]":
             arg = f"&[({period()}, case.input.matype), ({period()}, case.input.matype)]"
         elif kind == "(usize, T)":
@@ -146,6 +183,8 @@ def call_for(path, function):
             arg = "0.5"
         elif kind == "[f64; 2]":
             arg = "[0.5, 0.5]"
+        elif kind == "[f64; 3]":
+            arg = "[1.5, 0.5, 1.0]"
         elif kind == "Option<f64>":
             arg = "Some(0.5)"
         elif kind == "Option<bool>":
@@ -158,17 +197,29 @@ def call_for(path, function):
             arg = "case.input.truth()"
         elif kind == "impl Fn":
             arg = "|x, _| x" if argname == "project" else "|i| i as f64"
+        elif kind == "impl FnOnce" and argname == "wide":
+            arg = "|| None"
         elif kind == "&mut [f64; S]":
             arg = "&mut [0.0; 3]"
-        elif kind in ("Self", "&Self"):
-            if owner == "MaStage":
-                receiver = f"case.input.stage({period()})"
-            elif owner == "Momentum":
-                receiver = "indicators::Momentum::Roc"
-            else:
+        elif kind in ("Self", "&Self", "&mut Self"):
+            arg = f"case.input.stage({period()})" if owner == "MaStage" else RECEIVER_FIXTURES.get(owner)
+            if arg is None:
                 raise ValueError(f"new receiver {path}")
-            target = f"{receiver}.{name}"
-            continue
+            if argname == "self":
+                target = f"{arg}.{name}"
+                continue
+        elif kind == "MaStage":
+            arg = f"case.input.stage({period()})"
+        elif kind in ("VolatilityState", "&mut VolatilityState"):
+            state = f"{VOLATILITY_CODEC}.capture([&[1.5; 8], &[0.5; 8], &[1.0; 8]]).unwrap()"
+            arg = "&mut " + state if kind.startswith("&mut ") else state
+        elif kind in ("SmoothingState", "&mut SmoothingState"):
+            state = RECEIVER_FIXTURES["SmoothingState"]
+            arg = "&mut " + state if kind.startswith("&mut ") else state
+        elif kind == "AdmittedWorkspace":
+            arg = WORKSPACE
+        elif kind == "Option<AdmittedWorkspace>":
+            arg = f"case.input.switch.then(|| {WORKSPACE})"
         elif kind in ENUM_FIXTURES:
             arg = f"indicators::{kind}::{ENUM_FIXTURES[kind]}"
         else:
@@ -191,11 +242,19 @@ def call_for(path, function):
             generic_args.append("true")
         elif const_type == "usize" and name.startswith("ema_cascade"):
             generic_args.append("3")
+        elif const_type == "usize" and name == "try_stoch_d_default_sma" and param["name"] == "STAGES":
+            generic_args.append("2")
         else:
             raise ValueError(f"{path} has an unhandled const generic {param['name']}: {const_type}")
     generic = f"::<{', '.join(generic_args)}>" if any(arg != "_" for arg in generic_args) else ""
     call = f"{target}{generic}({', '.join(args)})"
     result = type_name(function["sig"]["output"])
+    if result.startswith("Result<"):
+        result = result[len("Result<"):-1]
+        if result.startswith("Option<"):
+            call = f"{call}.ok().flatten()"
+        elif result.startswith("Vec<"):
+            call = f"{call}.unwrap_or_default()"
     if result == "Option<Vec<f64>>" and ("state" in name or name.endswith(("_resume", "initial"))):
         fields.add("state_result")
     if result.startswith("Option<") or result.startswith("Vec<") or result == "(Vec<f64>, Vec<f64>)":

@@ -83,7 +83,7 @@ def test_local_build_refuses_a_wheel_missing_any_typing_file(tmp_path, monkeypat
     monkeypatch.setattr(build_release, "run", build_wheel)
     monkeypatch.setattr(build_release, "validate_argv", lambda *args: None)
     monkeypatch.setattr(build_release, "install", install)
-    identity = {"configuration": {"flags": [], "tools": {"linker": {"path": "cc"}}}}
+    identity = {"configuration": {"flags": [], "tools": {"linker": {"path": str(tmp_path / "cc")}}}}
     with pytest.raises(ValueError, match=re.escape(missing)):
         build_release.build(ROOT, tmp_path / "artifacts", "normal", "test-target", identity)
 

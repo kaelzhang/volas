@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -95,10 +96,56 @@ def msvc_tools(tmp_path, monkeypatch):
     bin_dir.mkdir(parents=True)
     for name in ("rustc.exe", "cargo.exe"):
         (bin_dir / name).write_text(name)
+    installer = tmp_path / "programs" / "Microsoft Visual Studio" / "Installer"
+    installer.mkdir(parents=True)
+    vswhere = installer / "vswhere.exe"
+    vswhere.touch()
+    vs = tmp_path / "Visual Studio"
+    devcmd = vs / "Common7" / "Tools" / "VsDevCmd.bat"
+    devcmd.parent.mkdir(parents=True)
+    devcmd.touch()
+    vc = vs / "VC"
+    vc_bin = vc / "bin"
+    vc_bin.mkdir(parents=True)
+    (vc_bin / "link.exe").write_text("linker A")
+    sdk = tmp_path / "Windows Kits" / "10"
+    version = "10.0.26100.0"
+    libraries = []
+    for component, library in (("ucrt", "ucrt.lib"), ("um", "kernel32.lib")):
+        directory = sdk / "Lib" / version / component / "x64"
+        directory.mkdir(parents=True)
+        (directory / library).write_text("SDK A")
+        libraries.append(directory)
     monkeypatch.setattr(build_config.sys, "platform", "win32")
-    monkeypatch.setattr(build_config.shutil, "which", lambda _: None)
+    monkeypatch.setenv("ProgramFiles(x86)", str(tmp_path / "programs"))
+    monkeypatch.setenv("COMSPEC", str(tmp_path / "cmd.exe"))
+    monkeypatch.setenv("LIB", "ambient must not reach the build")
+
+    def which(name, *, path=None):
+        assert name == "link.exe"
+        assert str(vc_bin) in path.split(os.pathsep)
+        linker = vc_bin / name
+        return str(linker) if linker.is_file() else None
+
+    monkeypatch.setattr(build_config.shutil, "which", which)
 
     def tool_output(command, **kwargs):
+        if command[0] == vswhere:
+            return str(vs) if vs.is_dir() else ""
+        if command[0] == os.environ["COMSPEC"]:
+            assert kwargs["cwd"] == devcmd.parent
+            assert "LIB" not in build_config.build_environment()
+            assert "LIB" not in kwargs["owned"]
+            assert "-arch=x64 -host_arch=x64" in command[-1]
+            return "\n".join([
+                f"Path={vc_bin}", f"LIB={os.pathsep.join(map(str, libraries))}",
+                f"VCINSTALLDIR={vc}", f"VSINSTALLDIR={vs}", "VSCMD_ARG_TGT_ARCH=x64",
+                f"WindowsSdkDir={sdk}", f"WindowsSDKVersion={version}\\",
+            ])
+        if command[0] == vc_bin / "link.exe":
+            return (vc_bin / "link-version.txt").read_text()
+        if command[:2] == ["cargo", "tree"]:
+            return "volas-python 3.0.4|"
         if command[1:] == ["--print", "sysroot"]:
             return str(root)
         if command[1:] == ["-Vv"]:
@@ -106,6 +153,7 @@ def msvc_tools(tmp_path, monkeypatch):
         assert command[1:] == ["-V"]
         return "cargo 1.96.0"
 
+    (vc_bin / "link-version.txt").write_text("Microsoft (R) Incremental Linker Version 14.44.35207.1")
     monkeypatch.setattr(build_config, "out", tool_output)
     return bin_dir
 
@@ -118,16 +166,83 @@ def test_windows_identity_uses_the_installed_executables(msvc_tools):
         assert info[name]["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def test_msvc_uses_rustcs_default_linker_without_cc(msvc_tools):
-    # Include the undecorated names so the linker assertion reproduces even if
-    # earlier tool discovery still omits the executable suffix.
-    for name in ("rustc", "cargo"):
-        (msvc_tools / name).write_text(name)
-    tools = build_config.tools()
-    assert tools["linker"] == {"path": None, "driver": "link.exe"}
-    assert not any(flag.startswith("linker=") for flag in build_config.trace_codegen(
-        "normal", True, "x86_64-pc-windows-msvc", {"tools": tools},
-    ))
+def test_msvc_binds_the_explicit_linker_and_sdk_without_cc(msvc_tools, tmp_path):
+    target = "x86_64-pc-windows-msvc"
+    info = build_config.tools(target)
+    linker = tmp_path / "Visual Studio" / "VC" / "bin" / "link.exe"
+    sdk = tmp_path / "Windows Kits" / "10"
+    assert info["linker"] == {
+        "path": str(linker), "version": "14.44.35207.1",
+        "sha256": hashlib.sha256(b"linker A").hexdigest(),
+    }
+    assert info["sdk"]["path"] == str(sdk)
+    assert info["sdk"]["version"] == "10.0.26100.0"
+    config = {"flags": [], "tools": info}
+    env = build_config.tool_environment(config)
+    assert str(sdk / "Lib" / "10.0.26100.0" / "um" / "x64") in env["LIB"].split(os.pathsep)
+    assert "SDKROOT" not in env
+    trace = tmp_path / "argv.jsonl"
+    argv = [str(msvc_tools / "rustc.exe"), "--crate-name", "volas_rs", "--target", target]
+    trace.write_text(json.dumps([*argv, f"-Clinker={linker}"]) + "\n")
+    build_config.validate_argv(trace, "normal", target, config=config)
+
+
+@pytest.mark.parametrize("key", ["linker", "sdk"])
+def test_msvc_identity_changes_when_tool_contents_change(msvc_tools, tmp_path, key):
+    before = build_config.tools()
+    path = (
+        tmp_path / "Visual Studio" / "VC" / "bin" / "link.exe"
+        if key == "linker"
+        else tmp_path / "Windows Kits" / "10" / "Lib" / "10.0.26100.0" / "um" / "x64" / "kernel32.lib"
+    )
+    path.write_text("B")
+    after = build_config.tools()
+    assert before[key] != after[key]
+    assert before == {**after, key: before[key]}
+
+
+def test_msvc_argv_refuses_an_unresolved_linker(msvc_tools, tmp_path):
+    target = "x86_64-pc-windows-msvc"
+    rustc = msvc_tools / "rustc.exe"
+    config = {"flags": [], "tools": {"rustc": {"path": str(rustc)}, "linker": {"path": None}}}
+    trace = tmp_path / "argv.jsonl"
+    trace.write_text(json.dumps([str(rustc), "--crate-name", "volas_rs", "--target", target]) + "\n")
+    with pytest.raises(ValueError, match="unresolved linker"):
+        build_config.validate_argv(trace, "normal", target, config=config)
+
+
+@pytest.mark.parametrize(("missing", "message"), [
+    ("installer", "cannot locate Visual Studio installer"),
+    ("developer tools", "cannot locate Visual Studio developer tools"),
+    ("linker", "unresolved linker"),
+    ("linker version", "cannot determine linker version"),
+    ("sdk metadata", "unresolved Windows SDK path or version"),
+    ("sdk library", "unresolved Windows SDK libraries"),
+])
+def test_msvc_identity_refuses_incomplete_toolchains(msvc_tools, tmp_path, monkeypatch, missing, message):
+    vs = tmp_path / "Visual Studio"
+    files = {
+        "installer": tmp_path / "programs" / "Microsoft Visual Studio" / "Installer" / "vswhere.exe",
+        "developer tools": vs / "Common7" / "Tools" / "VsDevCmd.bat",
+        "linker": vs / "VC" / "bin" / "link.exe",
+        "sdk library": tmp_path / "Windows Kits" / "10" / "Lib" / "10.0.26100.0" / "um" / "x64" / "kernel32.lib",
+    }
+    if missing == "linker version":
+        (vs / "VC" / "bin" / "link-version.txt").write_text("version missing")
+    elif missing == "sdk metadata":
+        out = build_config.out
+        monkeypatch.setattr(build_config, "out", lambda command, **kwargs: "\n".join(
+            line for line in out(command, **kwargs).splitlines() if not line.startswith("WindowsSDKVersion=")
+        ))
+    else:
+        files[missing].unlink()
+    with pytest.raises(ValueError, match=message):
+        build_config.tools()
+
+
+def test_msvc_identity_refuses_unsupported_architecture(msvc_tools):
+    with pytest.raises(ValueError, match="cannot resolve MSVC tools"):
+        build_config.tools("riscv64-pc-windows-msvc")
 
 
 @pytest.mark.parametrize(("parameters", "expected"), [
@@ -148,12 +263,16 @@ def test_raw_admission_supplies_explicit_const_arguments(parameters, expected):
     assert call_for(name, signature) == (0, 0, set(), expected + ".is_nan().then_some(true)")
 
 
-def test_windows_flag_probe_uses_the_same_host_executables(msvc_tools, tmp_path, monkeypatch):
+@pytest.mark.parametrize("use_configuration", [False, True])
+def test_windows_flag_probe_uses_the_same_host_executables(msvc_tools, tmp_path, monkeypatch, use_configuration):
     target = "x86_64-pc-windows-msvc"
 
     def record_query(command, *, env, **kwargs):
         assert Path(command[0]) == msvc_tools / "cargo.exe"
         assert Path(env["RUSTC"]) == msvc_tools / "rustc.exe"
+        if use_configuration:
+            assert "Windows Kits" in env["LIB"]
+            assert env["VSCMD_ARG_TGT_ARCH"] == "x64"
         suffix = ["--target", target]
         for kind in ("bin", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"):
             suffix += ["--crate-type", kind]
@@ -165,7 +284,27 @@ def test_windows_flag_probe_uses_the_same_host_executables(msvc_tools, tmp_path,
         Path(env["VOLAS_RUSTC_TRACE"]).write_text(json.dumps(query) + "\n")
 
     monkeypatch.setattr(build_config, "run_child", record_query)
-    assert build_config.resolved_flags(ROOT, target, [], tmp_path / "flags.log") == []
+    if use_configuration:
+        from scripts import build_release
+
+        config = build_config.configuration(ROOT, target, tmp_path / "flags.log")
+        assert config["flags"] == []
+
+        def record_build(command, log, root, env):
+            assert command[2:4] == ["maturin", "build"]
+            assert root == ROOT and env["LIB"] == config["tools"]["msvc_environment"]["LIB"]
+            linker = config["tools"]["linker"]["path"]
+            encoded = env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
+            assert f"-Clinker={linker}" in encoded
+            argv = [env["RUSTC"], "--crate-name", "volas_rs", "--target", target, *encoded]
+            Path(env["VOLAS_RUSTC_TRACE"]).write_text(json.dumps(argv) + "\n")
+            log.write_text("")
+
+        monkeypatch.setattr(build_release, "run", record_build)
+        with pytest.raises(ValueError, match="expected exactly one wheel"):
+            build_release.build(ROOT, tmp_path / "build", "normal", target, {"configuration": config})
+    else:
+        assert build_config.resolved_flags(ROOT, target, [], tmp_path / "flags.log") == []
 
 
 def test_windows_trace_uses_a_command_launcher(tmp_path, monkeypatch):

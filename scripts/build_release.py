@@ -230,7 +230,8 @@ def build(root, artifacts, mode, target, ident, profile=None):
     ]
     config = ident["configuration"]
     # Re-resolve to catch configuration changes after identity collection.
-    base = resolved_flags(root, target, [], stage / "flags.log")
+    options = {"config": config} if "msvc_environment" in config["tools"] else {}
+    base = resolved_flags(root, target, [], stage / "flags.log", **options)
     if base != config["flags"]:
         raise ValueError("effective configuration changed before build")
     feedback = (
