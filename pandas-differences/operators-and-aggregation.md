@@ -65,7 +65,7 @@ A `DataFrame` reduction reads its numeric and bool columns and skips the rest, p
 column (`axis=0`) and over every cell (`axis=None`, what `np.sum(df)` asks for)
 alike. pandas 3 reduces a frame's `str` or `datetime` column under `axis=None` too
 (and so raises, or concatenates); volas pools only the columns `df.sum()` reads, in
-their common dtype, exactly:
+their common dtype:
 
 ```py
 >>> np.sum(volas.DataFrame({'qty': [1, 2], 'sym': ['a', 'b'], 'px': [0.5, 1.5]}))
@@ -83,6 +83,20 @@ A reduction with no surviving value returns `np.float64(nan)` (reductions return
 numpy scalars, and numpy int has no missing representation) — pandas's
 numpy-backed behaviour. pandas's *nullable* backend returns `pd.NA` instead;
 volas deliberately keeps the numpy-scalar boundary.
+
+## Whole-column floating-point sums and products
+
+NumPy array sums may use partial pairwise summation, which still rounds
+intermediate sums. volas `sum()` and `cumsum()` round the exact total or prefix
+once to the result dtype. For example, summing `[2.0**60, 1.0, -(2.0**60)]`
+as a float64 Series returns `1.0`. This also applies when NumPy calls the
+volas methods, such as `np.sum(series)`.
+
+Float `prod()` and `cumprod()` keep a separate binary exponent. The last
+prefix of `[2.0**1023, 2.0**1023, 2.0**-1023]` is `2.0**1023` even though
+the second prefix rounds to infinity. See the
+[Series API](../docs/series-api.md#floating-point-sums-and-products) for the
+rounding bound and range behavior.
 
 ## Window aggregations (`rolling` / `expanding`): deliberate divergences
 

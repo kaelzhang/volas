@@ -2,12 +2,18 @@
 
 use std::cmp::Ordering;
 
+use volas_numeric::{exact::Exact, product::ScaledProduct};
+
+use crate::dtype::DType;
 use crate::error::Result;
 use crate::numeric::{overflow, Numeric};
 
 /// Cumulative sum (pandas `cumsum`, skipna=True), dtype-preserving; an integer
 /// overflow is an error.
 pub fn cumsum<T: Numeric>(v: &[T]) -> Result<Vec<T>> {
+    if T::DTYPE.is_float() {
+        return Ok(float_running(v, Exact::default(), Exact::add, sum_value::<T>));
+    }
     running(v, T::ZERO, T::checked_add, "cumsum")
 }
 
@@ -79,19 +85,64 @@ pub fn abs<T: Numeric>(v: &[T]) -> Result<Vec<T>> {
 /// Cumulative product (pandas `cumprod`, skipna=True), dtype-preserving; an
 /// integer overflow is an error.
 pub fn cumprod<T: Numeric>(v: &[T]) -> Result<Vec<T>> {
+    if T::DTYPE.is_float() {
+        return Ok(float_running(v, ScaledProduct::default(), ScaledProduct::multiply, product_value::<T>));
+    }
     running(v, T::ONE, T::checked_mul, "cumprod")
 }
 
 /// Missing-skipping sum (`0` when empty / all-missing, matching pandas),
 /// dtype-preserving (i64 sums in i64); an integer overflow is an error.
 pub fn sum<T: Numeric>(v: &[T]) -> Result<T> {
+    if T::DTYPE.is_float() {
+        return Ok(float_fold(v, Exact::default(), Exact::add, sum_value::<T>));
+    }
     fold(v.iter().copied().filter(|x| !x.is_missing()), T::ZERO, T::checked_add, "sum")
 }
 
 /// Missing-skipping product (`1` when empty / all-missing, matching pandas),
 /// dtype-preserving; an integer overflow is an error.
 pub fn prod<T: Numeric>(v: &[T]) -> Result<T> {
+    if T::DTYPE.is_float() {
+        return Ok(float_fold(v, ScaledProduct::default(), ScaledProduct::multiply, product_value::<T>));
+    }
     fold(v.iter().copied().filter(|x| !x.is_missing()), T::ONE, T::checked_mul, "prod")
+}
+
+fn float_fold<T: Numeric, A>(
+    v: &[T],
+    mut acc: A,
+    advance: impl Fn(&mut A, f64),
+    read: impl Fn(&A) -> f64,
+) -> T {
+    for &x in v.iter().filter(|x| !x.is_missing()) {
+        advance(&mut acc, x.to_f64());
+    }
+    T::try_from_f64(read(&acc)).expect("a floating result fits its own dtype")
+}
+
+fn float_running<T: Numeric, A>(
+    v: &[T],
+    mut acc: A,
+    advance: impl Fn(&mut A, f64),
+    read: impl Fn(&A) -> f64,
+) -> Vec<T> {
+    v.iter().map(|&x| {
+        if x.is_missing() {
+            x
+        } else {
+            advance(&mut acc, x.to_f64());
+            T::try_from_f64(read(&acc)).expect("a floating result fits its own dtype")
+        }
+    }).collect()
+}
+
+fn sum_value<T: Numeric>(sum: &Exact) -> f64 {
+    if T::DTYPE == DType::F32 { f64::from(sum.total_f32()) } else { sum.total() }
+}
+
+fn product_value<T: Numeric>(product: &ScaledProduct) -> f64 {
+    if T::DTYPE == DType::F32 { f64::from(product.total_f32()) } else { product.total() }
 }
 
 /// The checked reduction behind `sum` / `prod`, over already-present values (the

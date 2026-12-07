@@ -6,13 +6,13 @@
 from volas import DataFrame, Series, read_csv, to_datetime, TimeFrame, Timestamp
 ```
 
-The sub-sections below follow volas's public surface in order: the `DataFrame`
-class, then its instance methods, its static methods and the other classes. The
-top-level package functions (`read_csv`, `to_datetime`, `directive_stringify`,
-`directive_lookback`) have [their own page](functions.md), and the rest of the
-**pandas-compatible** API that behaves exactly as it does in pandas is listed in
-[pandas-compatible API](pandas-compatibility.md). (A top-level name imported from
-`volas`, such as `read_csv`, is written without a `volas.` prefix.)
+See [top-level functions](functions.md) and the [pandas-compatible API](pandas-compatibility.md)
+for the rest of the public surface.
+
+`df.sum()` and `df.prod()` reduce each numeric or boolean column by default (`axis=0`).
+With `axis=None` they reduce those cells in column order in their common dtype.
+`df.cumsum()` and `df.cumprod()` run per column. The [Series floating-point rules](series-api.md#floating-point-sums-and-products)
+apply to all four methods, including exact sums and exponent-scaled products.
 
 ### DataFrame(data, columns=None, index=None, time_frame=None, cumulators=None, dtype=None, window=None, max_lookback=None)
 

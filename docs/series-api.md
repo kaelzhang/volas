@@ -70,6 +70,31 @@ t.dt.dayofweek             # Monday=0 .. Sunday=6
 t.dt.floor('15min')        # datetime Series aligned to the 15-minute bar
 ```
 
+## Floating-point sums and products
+
+For a `float32` or `float64` Series, `sum()` and each prefix of `cumsum()`
+round the exact sum directly to the column dtype, with ties to even. A small
+term survives cancellation even if an earlier prefix rounded to infinity.
+These operations share the arithmetic used by [exact window sums](indicator-inputs.md#exact-window-sums).
+
+`prod()` and each prefix of `cumprod()` keep a separate binary exponent
+and round the magnitude to the column dtype at output. For `n` finite nonzero
+factors and `u = 2⁻⁶³`, the internal magnitude bounds are at least
+`(1 − u)ⁿ` and at most `(1 + u)ⁿ` times the exact magnitude. The output
+rounds the lower bound to nearest, ties to even, using the upper bound if the
+lower bound rounds to zero. Thus the pre-output relative error is at most
+`(1 + u)ⁿ − 1`, plus the destination rounding error of at most half a step
+of its floating-point grid at the rounded bound. A finite nonzero product
+rounds to zero or infinity only when the bounds certify that the exact
+product rounds out of range. If the bounds straddle a range threshold, the
+result stays finite and nonzero within the same error bound.
+
+All four methods skip NaN. The cumulative methods emit NaN at those positions
+and resume at the next present value. Input infinities follow IEEE arithmetic,
+so adding opposite infinities or multiplying infinity by zero produces NaN.
+An empty or all-missing sum returns zero, and an empty or all-missing product
+returns one. Integer arithmetic keeps its checked overflow behavior.
+
 ## Series.from_arrow
 
 `Series.from_arrow(data, name=None, *, copy=False, max_bytes=None) -> Series`

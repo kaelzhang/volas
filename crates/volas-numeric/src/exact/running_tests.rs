@@ -120,6 +120,16 @@ fn terms(seed: u64, n: usize) -> Vec<f64> {
 }
 
 #[test]
+fn float32_total_keeps_the_tie_breaker_after_widening() {
+    let mut sum = Exact::default();
+    for value in [f64::MAX, f64::MAX, -f64::MAX, -f64::MAX, 1.0, 2f64.powi(-24), 2f64.powi(-100)] {
+        sum.add(value);
+    }
+    assert_eq!(sum.total(), 1.0 + 2f64.powi(-24));
+    assert_eq!(sum.total_f32(), 1.0_f32.next_up());
+}
+
+#[test]
 fn exact_sums_are_correctly_rounded() {
     for seed in 0..400 {
         let t = terms(seed, 1 + (seed as usize % 37));

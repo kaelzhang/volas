@@ -83,7 +83,32 @@ pub struct Exact {
 impl Exact {
     /// Correctly rounded sum of the terms already added.
     pub fn total(&self) -> f64 {
-        self.csum_words().0
+        if self.special != 0.0 || self.wide.is_some() {
+            self.csum_words().0
+        } else {
+            Self::round(&self.partials).0
+        }
+    }
+
+    /// Sum rounded directly to float32, including ties broken by a residual
+    /// beyond the precision of the float64 result.
+    pub fn total_f32(&self) -> f32 {
+        let (hi, rest) = if self.special != 0.0 || self.wide.is_some() {
+            let (hi, lo, _) = self.csum_words();
+            (hi, lo)
+        } else {
+            let (hi, _, rest) = Self::round(&self.partials);
+            (hi, rest)
+        };
+        // Every float32 midpoint has an even float64 significand. Give an
+        // inexact even result an odd significand on the side of the residual
+        // so conversion preserves which side of a midpoint the exact sum lies on.
+        let odd = if hi.to_bits() & 1 == 0 && rest != 0.0 {
+            if rest > 0.0 { hi.next_up() } else { hi.next_down() }
+        } else {
+            hi
+        };
+        odd as f32
     }
 
     /// Rounded sum with an extended exponent, including totals beyond `f64::MAX`.
