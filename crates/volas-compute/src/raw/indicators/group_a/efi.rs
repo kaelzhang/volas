@@ -1,7 +1,7 @@
 //! EFI (Elder Force Index): the EMA of each bar's force, with continuation state.
 use crate::pass::StateSink;
 use volas_core::{Result, materialization::AdmittedWorkspace};
-use crate::raw::smoothing::{SmoothingCodec, SmoothingState};
+use crate::raw::smoothing::{SmoothingCodec, Smoothed};
 use volas_numeric::wide::Wide;
 
 const STATE: usize = SmoothingCodec::WORDS + 1;
@@ -24,7 +24,7 @@ pub fn efi_pass(close: &[f64], volume: &[f64], n: usize, sink: &mut impl StateSi
 
 /// Seed and advance with the same state carried by resumed rows. Only the
 /// current force can select extended arithmetic after the seed.
-fn efi_run(close: &[f64], volume: &[f64], n: usize, forces: &mut Vec<f64>, mut each: impl FnMut(usize, f64)) -> Option<SmoothingState> {
+fn efi_run(close: &[f64], volume: &[f64], n: usize, forces: &mut Vec<f64>, mut each: impl FnMut(usize, f64)) -> Option<Smoothed> {
     let codec = SmoothingCodec::ema(n);
     let mut maximum = 0;
     forces.resize(1.min(close.len()), f64::NAN);
@@ -49,14 +49,14 @@ fn efi_run(close: &[f64], volume: &[f64], n: usize, forces: &mut Vec<f64>, mut e
 
 #[cold]
 #[inline(never)]
-fn efi_wide_seed(close: &[f64], volume: &[f64], forces: &[f64], n: usize) -> SmoothingState {
+fn efi_wide_seed(close: &[f64], volume: &[f64], forces: &[f64], n: usize) -> Smoothed {
     let mut sum = Wide::of(0.0);
     for (i, &force) in forces.iter().enumerate().skip(1) {
         if !force.is_nan() {
             sum = sum + efi_wide_force(close[i], close[i - 1], volume[i], force);
         }
     }
-    SmoothingState::from_wide(sum / n as f64)
+    Smoothed::from_wide(sum / n as f64)
 }
 
 #[inline(always)]
@@ -79,17 +79,17 @@ fn efi_wide_force(close: f64, prev: f64, volume: f64, force: f64) -> Wide {
 }
 
 #[inline]
-fn efi_step(codec: SmoothingCodec, ema: &mut SmoothingState, close: f64, prev: f64, volume: f64, force: f64) -> f64 {
+fn efi_step(codec: SmoothingCodec, ema: &mut Smoothed, close: f64, prev: f64, volume: f64, force: f64) -> f64 {
     if force.is_infinite() {
         efi_step_wide(codec, ema, close, prev, volume, force)
     } else {
-        codec.advance(ema, force)
+        codec.step(ema, force)
     }
 }
 
 #[cold]
 #[inline(never)]
-fn efi_step_wide(codec: SmoothingCodec, ema: &mut SmoothingState, close: f64, prev: f64, volume: f64, force: f64) -> f64 {
+fn efi_step_wide(codec: SmoothingCodec, ema: &mut Smoothed, close: f64, prev: f64, volume: f64, force: f64) -> f64 {
     codec.advance_extended(ema, efi_wide_force(close, prev, volume, force))
 }
 
@@ -116,15 +116,15 @@ fn reserve(count: usize, workspace: Option<&AdmittedWorkspace>, live: u128) -> R
     }
 }
 
-fn efi_state(ema: SmoothingState, prev: f64, state: &mut Vec<f64>) {
+fn efi_state(ema: Smoothed, prev: f64, state: &mut Vec<f64>) {
     ema.snapshot_into(state);
     state.push(prev);
 }
 
-fn efi_decode<const COMPLETE: bool>(state: &[f64]) -> Option<(SmoothingState, f64)> {
+fn efi_decode<const COMPLETE: bool>(state: &[f64]) -> Option<(Smoothed, f64)> {
     let (&prev, ema) = state.split_last()?;
     if COMPLETE && !prev.is_finite() { return None; }
-    Some((SmoothingState::decode_in::<COMPLETE, true>(ema)?, prev))
+    Some((Smoothed::decode_in::<COMPLETE, true>(ema)?, prev))
 }
 
 /// Resume [`efi`] over `[from, close.len())` from its carried state.

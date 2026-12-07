@@ -92,19 +92,24 @@ cast from either of these dtypes raises `TypeError`.
   `%z%Y-%m-%d`. Omitted calendar fields default to those of `1900-01-01`,
   omitted time fields default to zero, and `%I` without `%p` uses AM.
   Two-digit years follow the `strptime` split at 69. `%s` reads signed epoch
-  seconds. `%f` reads one to nine fractional digits (`.5` is half a second).
-  The fraction is preserved when the whole second defaults to zero. The text `strftime('%f')` writes parses back to
-  the same instant. `%Z` (a zone *name*) raises `ValueError` — use a numeric offset.
+  seconds. `%f` reads a fraction of a second of one to nine digits (`.5` is half a
+  second, as in Python and pandas); the fraction is preserved when the whole second
+  defaults to zero. Formatting with `%f` writes six digits and truncates
+  sub-microsecond precision. To preserve nanoseconds, use `%9f` or `%.f` with the full
+  date, time and any required offset. `%Z` (a zone *name*) raises `ValueError`. Use a
+  numeric offset.
 
 Empty, blank and missing string cells and case-insensitive `NaT` text become
 `NaT` before format validation.
 An empty or all-missing string input therefore does not raise for an invalid
 format. Otherwise errors follow input order and name the first failing text.
 
-Naive strings parse as UTC and offset-aware strings (`…+08:00`) are absolute; the
-offset may follow a time or a bare date (`2024-01-01+08:00`). To
-*display* the resulting index in a zone, make it the index and tag the zone with
-`tz_localize` / `tz_convert` (see [Timezones](cumulation.md#timezones)).
+Numeric epochs and offset-aware strings (`…+08:00`) represent absolute instants.
+The offset may follow a time or a bare date (`2024-01-01+08:00`). After
+setting the index, anchor it with `tz_localize('UTC')` and use `tz_convert`
+to select the display zone. Strings without an offset preserve their wall-clock
+fields. Use `tz_localize(zone)` directly when those fields are local times.
+See [Timezones](cumulation.md#timezones).
 
 <!-- doc-example: setup
 df = DataFrame({'time': [1704187800, 1704187860], 'close': [100.0, 100.5]})
@@ -115,7 +120,7 @@ from volas import to_datetime
 # parse an epoch-seconds column to datetime, then make it the index
 df['time'] = to_datetime(df['time'], unit='s')
 df = df.set_index('time')                       # -> DatetimeIndex
-df = df.tz_localize('America/New_York')         # tag the display zone (see Timezones)
+df = df.tz_localize('UTC').tz_convert('America/New_York')  # keep instants, change display zone
 ```
 
 For an in-place, **truncating** cast (the NumPy / pandas `astype` idiom), use

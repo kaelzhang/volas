@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 use volas_compute::pass::States;
 use volas_compute::raw::{indicators, kernels};
+use volas_core::dataframe::StateWordWriter;
 use volas_core::missing::InputFact;
 
 const ROWS: usize = 96;
@@ -11,33 +12,45 @@ const WORDS: usize = 192;
 const SENTINEL: f64 = 123.25;
 const SHORT: usize = 3;
 const ALLOCATION_LIMIT: usize = 32 * 1024;
+// A moving-average capture over this many rows requests one interior boundary.
+const SNAPSHOT_ROWS: usize = 8;
+const SNAPSHOT_MARK: usize = 4;
+static ZEROS: [f64; WORDS] = [0.0; WORDS];
 
 struct MeasuringAllocator;
 
 static MEASURING: AtomicBool = AtomicBool::new(false);
 static MAX_REQUEST: AtomicUsize = AtomicUsize::new(0);
+static REFUSED: AtomicBool = AtomicBool::new(false);
+const GUARD: usize = 16 * 1024 * 1024;
 
-fn record_allocation(size: usize) {
+// Refuse a giant block instead of asking the OS for it. Fallible reservations
+// then report their failure and the matrix records the trial and continues.
+fn admit_allocation(size: usize) -> bool {
     if MEASURING.load(Relaxed) {
         MAX_REQUEST.fetch_max(size, Relaxed);
-        // If a new case regresses, stop before asking the OS for a giant block.
-        if size > 16 * 1024 * 1024 {
-            MEASURING.store(false, Relaxed);
-            eprintln!("raw admission requested an allocation of {size} bytes");
-            std::process::exit(72);
+        if size > GUARD {
+            REFUSED.store(true, Relaxed);
+            eprintln!("raw admission refused an allocation of {size} bytes");
+            return false;
         }
     }
+    true
 }
 
 // Wrap the system allocator and count allocated lengths during one single-threaded test.
 unsafe impl GlobalAlloc for MeasuringAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record_allocation(layout.size());
+        if !admit_allocation(layout.size()) {
+            return std::ptr::null_mut();
+        }
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record_allocation(layout.size());
+        if !admit_allocation(layout.size()) {
+            return std::ptr::null_mut();
+        }
         unsafe { System.alloc_zeroed(layout) }
     }
 
@@ -46,7 +59,9 @@ unsafe impl GlobalAlloc for MeasuringAllocator {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        record_allocation(size);
+        if !admit_allocation(size) {
+            return std::ptr::null_mut();
+        }
         unsafe { System.realloc(ptr, layout, size) }
     }
 }
@@ -65,12 +80,36 @@ struct Shape {
     next: bool,
     out: bool,
     state_result: bool,
+    // Caller-owned objects a call can change. Each lives in the case and is compared after a rejection.
+    block: bool,
+    next_extra: bool,
+    fast: Option<usize>,
+    writer: bool,
+    mean: bool,
+    smoothing: bool,
+    volatility: bool,
+    stages: bool,
+    // Constructors that reserve period-sized windows before they read any rows.
+    recovery: bool,
+    capped_recovery: bool,
+    // The moving-average type of the ordinary calls.
+    matype: usize,
+    // A total function: every extent has a defined answer and none is rejected.
+    total: bool,
+    // An output boundary of a moving-average capture.
+    boundary: bool,
+    // The state the entry's own kernel captured over the rows before the
+    // ordinary position; the state words start with it.
+    seed: Option<Seed>,
 }
+
+// A state captured from the ordinary call's input.
+type Seed = fn(&Input<'_>) -> Option<Vec<f64>>;
 
 struct Fixture {
     bars: [[f64; ROWS + 1]; 5],
     state: [f64; WORDS],
-    truth: [Option<bool>; ROWS],
+    truth: [Option<bool>; ROWS + 1],
 }
 
 #[derive(Clone, Copy)]
@@ -84,23 +123,74 @@ struct Input<'a> {
     origin: usize,
     matype: usize,
     switch: bool,
+    output: Option<usize>,
+    extra_width: Option<usize>,
+    stages_len: usize,
+    recovery_period: usize,
+    allowance: Option<usize>,
+    end: usize,
 }
 
-impl Input<'_> {
-    fn column(&self, slot: usize) -> &[f64] {
-        let len = match self.mismatch {
+impl<'a> Input<'a> {
+    // The ordinary call: every column of the full length, the position halfway.
+    fn baseline(fixture: &'a Fixture, matype: usize) -> Self {
+        Input {
+            fixture,
+            len: ROWS,
+            width: 0,
+            mismatch: None,
+            period: None,
+            position: ROWS / 2,
+            origin: 0,
+            matype,
+            switch: false,
+            output: None,
+            extra_width: None,
+            stages_len: 2,
+            recovery_period: 3,
+            allowance: None,
+            end: SNAPSHOT_MARK,
+        }
+    }
+
+    fn column_len(&self, slot: usize) -> usize {
+        match self.mismatch {
             Some((changed, len)) if changed == slot => len,
             _ => self.len,
-        };
-        &self.fixture.bars[slot][..len]
+        }
     }
 
-    fn tail(&self) -> &[f64] {
-        self.column(0)
+    fn column(&self, slot: usize) -> &[f64] {
+        &self.fixture.bars[slot][..self.column_len(slot)]
     }
 
-    fn truth(&self) -> &[Option<bool>] {
-        &self.fixture.truth[..self.len]
+    // The last `period` rows of an ordinary column, the window a stage of that
+    // period averages. A column of another length keeps its difference.
+    fn window(&self, slot: usize, period: usize) -> &[f64] {
+        let column = self.column(slot);
+        &column[self.len.saturating_sub(period).min(column.len())..]
+    }
+
+    // The column's rows before the position.
+    fn prefix(&self, slot: usize) -> &[f64] {
+        let column = self.column(slot);
+        &column[..self.position.min(column.len())]
+    }
+
+    fn zeros(&self, len: usize) -> &'static [f64] {
+        &ZEROS[..len.min(WORDS)]
+    }
+
+    fn truth(&self, slot: usize) -> &[Option<bool>] {
+        &self.fixture.truth[..self.column_len(slot)]
+    }
+
+    fn output_len(&self) -> usize {
+        self.output.unwrap_or(self.len)
+    }
+
+    fn extra_width(&self, ordinary: usize) -> usize {
+        self.extra_width.unwrap_or(ordinary).min(WORDS)
     }
 
     fn state(&self) -> &[f64] {
@@ -135,11 +225,99 @@ impl Input<'_> {
     }
 }
 
+fn volatility_codec() -> indicators::VolatilityCodec {
+    indicators::VolatilityCodec::atr(3)
+}
+
+fn volatility_state() -> indicators::VolatilityState {
+    volatility_codec()
+        .capture([&[1.5; 8], &[0.5; 8], &[1.0; 8]])
+        .unwrap()
+}
+
+fn smoothing_state() -> indicators::SmoothingState {
+    indicators::SmoothingCodec::ema(3).capture(&[1.0; 8]).unwrap()
+}
+
+fn recovery_fixture() -> indicators::FiniteMeanRecovery {
+    indicators::FiniteMeanRecovery::new(indicators::MaStage::new(3, 0).unwrap()).unwrap()
+}
+
+// The recovery windows have no public reader: equal replies to the same pushes
+// from a fresh accumulator show that a rejected call left the state unchanged.
+fn same_recovery(live: &mut indicators::FiniteMeanRecovery) -> bool {
+    let mut fresh = recovery_fixture();
+    (1..=4).all(|i| {
+        let x = f64::from(i);
+        format!("{:?}", live.push(x, x, 0)) == format!("{:?}", fresh.push(x, x, 0))
+    })
+}
+
 struct Case<'a> {
     input: Input<'a>,
     marks: States,
     out: Vec<f64>,
     next: [f64; WORDS],
+    block: [f64; ROWS + 1],
+    next_extra: [f64; WORDS],
+    fast: [f64; ROWS + 1],
+    writer: Vec<f64>,
+    cascade: [f64; 3],
+    mean: Option<indicators::FiniteMeanRecovery>,
+    smoothing: Option<indicators::SmoothingState>,
+    volatility: Option<indicators::VolatilityState>,
+}
+
+impl<'a> Case<'a> {
+    fn new(input: Input<'a>, shape: Shape, marks: Vec<usize>) -> Self {
+        // Earlier words in the writer's vector belong to the caller as well.
+        let mut writer = Vec::with_capacity(WORDS + 1);
+        writer.push(SENTINEL);
+        Case {
+            input,
+            marks: States::with_marks(marks),
+            out: vec![SENTINEL],
+            next: [SENTINEL; WORDS],
+            block: [SENTINEL; ROWS + 1],
+            next_extra: [SENTINEL; WORDS],
+            fast: shape
+                .fast
+                .map_or([SENTINEL; ROWS + 1], |slot| input.fixture.bars[slot]),
+            writer,
+            cascade: [SENTINEL; 3],
+            mean: shape.mean.then(recovery_fixture),
+            smoothing: shape.smoothing.then(smoothing_state),
+            volatility: shape.volatility.then(volatility_state),
+        }
+    }
+
+    // Every caller-owned word a call can reach, in comparable form.
+    fn observe(&self) -> Vec<u64> {
+        let mut live = Vec::new();
+        if let Some(state) = self.smoothing {
+            state.snapshot_into(&mut live);
+        }
+        if let Some(state) = self.volatility {
+            volatility_codec().snapshot_bound(state, &mut live).unwrap();
+        }
+        // A writer owns the words it appends; its owner discards them after a
+        // failure. The caller owns the words before it and the reservation.
+        let mut words = vec![self.writer.capacity() as u64];
+        for buffer in [
+            &self.out[..],
+            &self.next,
+            &self.block,
+            &self.next_extra,
+            &self.fast,
+            &self.writer[..1],
+            &self.cascade,
+            &live,
+        ] {
+            words.push(buffer.len() as u64);
+            words.extend(buffer.iter().map(|x| x.to_bits()));
+        }
+        words
+    }
 }
 
 trait Rejects {
@@ -168,39 +346,47 @@ fn rejection(result: impl Rejects) -> Option<bool> {
     Some(result.rejected())
 }
 
+const LENGTH_LABELS: [&str; 6] = [
+    "word width",
+    "unequal lengths",
+    "only one column has rows",
+    "output length",
+    "extra width",
+    "stage count",
+];
+
 #[derive(Default)]
 struct Probe {
     entries: usize,
     cases: usize,
+    lengths: usize,
+    accepted: usize,
     failures: Vec<String>,
 }
 
 impl Probe {
     fn run(&mut self, name: &str, shape: Shape, call: impl Fn(&mut Case<'_>) -> Option<bool>) {
         self.entries += 1;
-        let fixture = Fixture {
+        let (cases, lengths) = (self.cases, self.lengths);
+        self.accepted = 0;
+        let mut fixture = Fixture {
             bars: std::array::from_fn(|slot| {
                 std::array::from_fn(|row| 100.0 + slot as f64 * 4.0 + (row % 17) as f64 / 8.0)
             }),
             state: [0.0; WORDS],
-            truth: [Some(true); ROWS],
+            truth: [Some(true); ROWS + 1],
         };
-        let baseline = Input {
-            fixture: &fixture,
-            len: ROWS,
-            width: 0,
-            mismatch: None,
-            period: None,
-            position: ROWS / 2,
-            origin: 0,
-            matype: 0,
-            switch: false,
-        };
+        if let Some(seed) = shape.seed {
+            let words = seed(&Input::baseline(&fixture, shape.matype)).expect("the seed kernel captures a state");
+            fixture.state[..words.len()].copy_from_slice(&words);
+        }
+        let baseline = Input::baseline(&fixture, shape.matype);
         let first_failure = self.failures.len();
-        let mut trial =
-            |label, input, marks, reject| self.trial(name, label, input, marks, reject, &call);
+        let mut trial = |label, input, marks, reject| {
+            self.trial(name, label, shape, input, marks, reject, &call)
+        };
         trial("ordinary", baseline, vec![], false);
-        let widths = if shape.state || shape.next || shape.out {
+        let widths = if shape.state || shape.next || shape.out || shape.writer || shape.next_extra {
             WORDS
         } else {
             0
@@ -210,6 +396,10 @@ impl Probe {
             let input = Input { switch, ..baseline };
             for width in 0..=widths {
                 let input = Input { width, ..input };
+                if widths > 0 {
+                    // State and output words are sized apart from the rows.
+                    trial("word width", input, vec![], false);
+                }
                 if shape.columns > 1 {
                     for column in 0..shape.columns {
                         for size in [0, ROWS - 1, ROWS + 1] {
@@ -225,6 +415,12 @@ impl Probe {
                         trial("only one column has rows", short, vec![], true);
                     }
                 }
+                if shape.next_extra {
+                    for extra in [0, 1, WORDS] {
+                        let input = Input { extra_width: Some(extra), ..input };
+                        trial("extra width", input, vec![], false);
+                    }
+                }
                 if shape.position {
                     for position in [0, ROWS, ROWS + 1, usize::MAX] {
                         let reject = position > ROWS && shape.columns > 0;
@@ -235,6 +431,17 @@ impl Probe {
                             reject,
                         );
                     }
+                }
+            }
+            if shape.block {
+                for output in [0, ROWS - 1, ROWS + 1] {
+                    let input = Input { output: Some(output), ..input };
+                    trial("output length", input, vec![], true);
+                }
+            }
+            if shape.stages {
+                for stages_len in [0, 1, 3] {
+                    trial("stage count", Input { stages_len, ..input }, vec![], false);
                 }
             }
             if shape.marks {
@@ -255,6 +462,50 @@ impl Probe {
                     ..input
                 };
                 trial("overflowing origin", input, vec![2], false);
+            }
+        }
+        if shape.boundary {
+            // Every stage holds its state at the requested and the last two
+            // boundaries, none at an unrequested interior boundary of its
+            // seeded rows, and none past the captured rows.
+            for (period, matype) in [(3, 0), (3, 1), (3, 3), (1, 1)] {
+                for end in [0, 1, SNAPSHOT_MARK, SNAPSHOT_MARK + 1, SNAPSHOT_ROWS - 1, SNAPSHOT_ROWS, SNAPSHOT_ROWS + 1, usize::MAX] {
+                    let input = Input { end, matype, period: Some((0, period)), width: WORDS, ..baseline };
+                    let foreign = end > SNAPSHOT_ROWS || end == SNAPSHOT_MARK + 1;
+                    trial("snapshot boundary", input, vec![], foreign);
+                }
+            }
+        }
+        if shape.recovery || shape.capped_recovery {
+            // A constructor reserves its windows from the period alone, so the
+            // row count says nothing about it: judge each reservation by the
+            // storage the constructor declares, and refuse extreme windows only
+            // under an explicitly capped workspace.
+            for matype in [0, 1, 2, 5] {
+                for recovery_period in [0, 1, 3, 64] {
+                    let input = Input { matype, recovery_period, ..baseline };
+                    let storage = indicators::FiniteMeanRecovery::storage_bytes(
+                        input.stage(recovery_period),
+                    )
+                    .map_or(0, |bytes| usize::try_from(bytes).unwrap_or(usize::MAX));
+                    for switch in [false, true] {
+                        let allowance = Some(storage.max(ALLOCATION_LIMIT));
+                        let input = Input { switch, allowance, ..input };
+                        trial("bounded recovery window", input, vec![], false);
+                    }
+                }
+                if shape.capped_recovery {
+                    for recovery_period in [8_192, 100_000, usize::MAX] {
+                        let input = Input {
+                            matype,
+                            recovery_period,
+                            switch: true,
+                            allowance: Some(ALLOCATION_LIMIT),
+                            ..baseline
+                        };
+                        trial("capped recovery window", input, vec![], true);
+                    }
+                }
             }
         }
         for slot in 0..shape.periods {
@@ -288,47 +539,68 @@ impl Probe {
             self.failures
                 .push(format!("{name}: unordered marks changed the snapshots"));
         }
+        // Every entry must accept some call, or the matrix never reached the
+        // code past its first check.
+        if self.accepted == 0 {
+            self.failures
+                .push(format!("{name}: fixture never reaches the entry: every call was rejected"));
+        }
+        eprintln!(
+            "raw-count\t{name}\t{}\t{}\t{}",
+            self.cases - cases,
+            self.lengths - lengths,
+            self.accepted
+        );
         if self.failures.len() > first_failure {
-            eprintln!(
-                "{}",
-                self.failures[first_failure..].join(
-                    "
-"
-                )
-            );
+            eprintln!("{}", self.failures[first_failure..].join("\n"));
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn trial(
         &mut self,
         name: &str,
         label: &str,
+        shape: Shape,
         input: Input<'_>,
         marks: Vec<usize>,
         reject: bool,
         call: &impl Fn(&mut Case<'_>) -> Option<bool>,
     ) -> Vec<u64> {
         self.cases += 1;
-        let mut case = Case {
-            input,
-            marks: States::with_marks(marks),
-            out: vec![SENTINEL],
-            next: [SENTINEL; WORDS],
-        };
+        if LENGTH_LABELS.contains(&label) {
+            self.lengths += 1;
+        }
+        let mut case = Case::new(input, shape, marks);
+        let before = case.observe();
         MAX_REQUEST.store(0, Relaxed);
+        REFUSED.store(false, Relaxed);
         MEASURING.store(true, Relaxed);
         let result = catch_unwind(AssertUnwindSafe(|| call(&mut case)));
         MEASURING.store(false, Relaxed);
         let request = MAX_REQUEST.load(Relaxed);
+        let refused = REFUSED.load(Relaxed);
+        if matches!(result, Ok(Some(false) | None)) {
+            self.accepted += 1;
+        }
+        let reject = reject && !shape.total;
+        let changed = matches!(result, Ok(Some(true)))
+            && (case.observe() != before
+                || shape.mean && !same_recovery(case.mean.as_mut().unwrap()));
+        let limit = input.allowance.unwrap_or(if input.len <= SHORT {
+            ALLOCATION_LIMIT
+        } else {
+            usize::MAX
+        });
         let failure = match result {
             Err(_) => Some("panicked"),
+            Ok(_) if refused => Some("requested a block beyond the allocation guard"),
             Ok(result) if reject && result != Some(true) => Some("accepted invalid extent"),
-            Ok(Some(true)) if case.out != [SENTINEL] || case.next != [SENTINEL; WORDS] => {
-                Some("changed a caller-owned buffer on rejection")
+            Ok(_) if changed => Some("changed a caller-owned buffer on rejection"),
+            _ if request > limit && input.allowance.is_some() => {
+                Some("allocation beyond the declared storage")
             }
-            _ if input.len <= SHORT && request > ALLOCATION_LIMIT => {
-                Some("period-sized allocation")
-            }
+            _ if request > limit => Some("period-sized allocation"),
             _ => None,
         };
         if let Some(failure) = failure {
@@ -339,8 +611,8 @@ impl Probe {
                 .any(|message| message.starts_with(&prefix))
             {
                 self.failures.push(format!(
-                    "{prefix} (rows={}, mismatch={:?}, position={}, width={}, period={:?}, allocation={request})",
-                    input.len, input.mismatch, input.position, input.width, input.period
+                    "{prefix} (rows={}, mismatch={:?}, output={:?}, position={}, width={}, period={:?}, recovery_period={}, allocation={request})",
+                    input.len, input.mismatch, input.output, input.position, input.width, input.period, input.recovery_period
                 ));
             }
         }
@@ -363,6 +635,7 @@ fn zero_period_is_valid(name: &str, slot: usize) -> bool {
 }
 
 include!("entries.rs");
+include!("self_test.rs");
 
 #[test]
 fn every_published_raw_function_admits_its_inputs() {
@@ -370,17 +643,11 @@ fn every_published_raw_function_admits_its_inputs() {
     let mut probe = Probe::default();
     exercise(&mut probe);
     eprintln!(
-        "{} published raw functions, {} calls, {} failures",
+        "{} published raw functions, {} calls, {} length calls, {} failures",
         probe.entries,
         probe.cases,
+        probe.lengths,
         probe.failures.len()
     );
-    assert!(
-        probe.failures.is_empty(),
-        "{}",
-        probe.failures.join(
-            "
-"
-        )
-    );
+    assert!(probe.failures.is_empty(), "{}", probe.failures.join("\n"));
 }

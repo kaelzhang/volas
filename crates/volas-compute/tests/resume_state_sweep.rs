@@ -455,3 +455,17 @@ fn raw_scalar_resumes_decline_unaligned_inputs_before_writing() {
     }
     assert!(faults.is_empty(), "unaligned inputs panicked or changed output: {faults:?}");
 }
+
+#[test]
+fn stochrsi_declines_an_invalid_carried_rsi_with_an_empty_tail() {
+    use volas_compute::raw::indicators as raw;
+
+    // The final snapshot retains one RSI value for fast K. Its domain is 0..=100.
+    let close = [1.0, 2.0, 1.0, 2.0];
+    let mut state = raw::stochrsi_final_state(&close, 2, 2, false, 1, 0, 0).unwrap();
+    let mut output = vec![42.0];
+    assert!(raw::stochrsi_resume(&close, 2, 2, false, 1, 0, close.len(), &state, &mut output).is_some());
+    *state.last_mut().unwrap() = 101.0;
+    assert!(raw::stochrsi_resume(&close, 2, 2, false, 1, 0, close.len(), &state, &mut output).is_none());
+    assert_eq!(output, [42.0]);
+}

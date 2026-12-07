@@ -52,7 +52,7 @@ def test_clean_install_dry_run_selects_pinned_tools():
     assert "--component llvm-tools-preview" in dry
     assert f'{sys.executable} -m pip install "maturin==1.13.3"' in dry
     assert "scripts/check_toolchain.py --rust-only" in dry
-    assert "scripts/check_toolchain.py\n" in dry
+    assert "scripts/check_toolchain.py --cargo-llvm-cov\n" in dry
     assert "--no-build-isolation" in dry
     rust = subprocess.check_output(
         ["make", "-n", "install-rust", f"PYTHON={sys.executable}"],

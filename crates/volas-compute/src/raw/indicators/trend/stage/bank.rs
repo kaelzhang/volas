@@ -1,9 +1,9 @@
 //! State-only capture of a bank of recursive moving averages over one series.
 
 use super::{MaKind, MaStage, RecursiveKind};
-use crate::raw::indicators::{SmoothingCodec, SmoothingState};
+use crate::raw::indicators::SmoothingCodec;
 use crate::raw::kernels;
-use crate::raw::smoothing::{self, Weighted};
+use crate::raw::smoothing::{self, Smoothed, Weighted};
 
 impl MaStage {
     /// Advance the kernel words of all periods from `lo` through this stage's period.
@@ -89,13 +89,13 @@ fn ema_bank(
     if bounded && (cursor.is_none() || lanes().all(|snapshot| snapshot[1..] == [0.0, 0.0]))
         && smoothing::weighted_prices_in_range(
         data.iter().copied().chain(lanes().filter_map(|snapshot| {
-            cursor.and_then(|_| SmoothingCodec::ema(lo).restore::<true>(snapshot).map(SmoothingState::value))
+            cursor.and_then(|_| SmoothingCodec::ema(lo).restore::<true>(snapshot).map(Smoothed::value))
         })),
     ) {
         let mut values: Vec<_> = lanes().map(|state| state[0]).collect();
         cascade::<1, false>(lo, lookback, data, cursor, true, &mut values);
         for (snapshot, value) in states.chunks_exact_mut(SmoothingCodec::WORDS).zip(values) {
-            SmoothingState::plain(value).write_snapshot(snapshot);
+            Smoothed::plain(value).write_snapshot(snapshot);
         }
         return;
     }
@@ -105,11 +105,11 @@ fn ema_bank(
         let live = if let Some(from) = cursor {
             let Some(mut live) = codec.restore::<true>(snapshot) else { continue; };
             for &price in &data[from..] {
-                codec.advance(&mut live, price);
+                codec.step(&mut live, price);
             }
             Some(live)
         } else {
-            codec.capture(&data[lookback + 1 - period..])
+            codec.capture(&data[lookback + 1 - period..]).map(|state| state.live)
         };
         if let Some(live) = live {
             live.write_snapshot(snapshot);

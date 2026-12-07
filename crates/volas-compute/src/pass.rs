@@ -422,6 +422,11 @@ impl States {
         } else { len };
     }
 
+    /// The state after the last row, or the one before it.
+    fn terminal(&self, last: bool) -> Option<&[f64]> {
+        if last { self.after.as_deref() } else { self.before.as_deref() }
+    }
+
     fn compose_checked(
         &mut self,
         len: usize,
@@ -472,12 +477,16 @@ impl States {
             self.points.try_capture_if(end, 0, |words| write(end, words))?;
         }
         for end in len.saturating_sub(1).max(1)..=len {
-            let terminal_words = stages.iter().map(|stage| {
-                if end == len { stage.after.as_deref() } else { stage.before.as_deref() }
-                    .map_or(0, <[f64]>::len)
-            }).fold(tail_words, usize::saturating_add);
-            let mut out = self.points.alloc(terminal_words, self.allocated_bytes().saturating_add(stages_bytes))?;
-            let state = write(end, &mut out).then_some(out);
+            // A stage without this terminal state leaves none to compose; its
+            // tail is not reserved, so an unseeded stage allocates nothing.
+            let state = if stages.iter().all(|stage| stage.terminal(end == len).is_some()) {
+                let terminal_words = stages.iter().filter_map(|stage| stage.terminal(end == len))
+                    .map(<[f64]>::len).fold(tail_words, usize::saturating_add);
+                let mut out = self.points.alloc(terminal_words, self.allocated_bytes().saturating_add(stages_bytes))?;
+                write(end, &mut out).then_some(out)
+            } else {
+                None
+            };
             if end == len { self.after = state; } else { self.before = state; }
         }
         Ok(())

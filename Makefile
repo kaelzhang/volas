@@ -14,19 +14,20 @@ BUILD_ENV = $(PYTHON) "$(BUILD_DRIVER)" --
 PY_PREFIX = $(shell $(PYTHON) -c "import sys; print(sys.prefix)")
 MATURIN_DEVELOP_ENV = VIRTUAL_ENV="$(PY_PREFIX)" CONDA_PREFIX="$(PY_PREFIX)"
 
-.PHONY: release help install install-rust build build-pkg build-ext clean test test-quick count-indicators coverage coverage-html audit-harness audit-harness-release audit-harness-checked docs benchmark perf-ab asm-diff asm-diff-update hot-asm hot-asm-check hot-asm-update x86-fma-check anime-fonts anime lint fix fmt check cargo-test cargo-publish upload publish bump dev ci
+.PHONY: release help install install-rust build build-pkg build-ext clean test test-quick count-indicators coverage coverage-html audit-harness audit-harness-release audit-harness-checked docs benchmark perf-ab asm-diff asm-diff-update hot-asm hot-asm-check hot-asm-update x86-fma-check anime-fonts anime lint types fix fmt check cargo-test cargo-publish upload publish bump dev ci
 
 # Both local provisioning and CI read the repository pins through one reader.
 RUST_TOOLCHAIN = $(shell $(PYTHON) scripts/check_toolchain.py --value rust)
 LLVM_COMPONENTS = $(shell $(PYTHON) scripts/check_toolchain.py --value components)
 MATURIN_VERSION = $(shell $(PYTHON) scripts/check_toolchain.py --value maturin)
 PIP_MINIMUM = $(shell $(PYTHON) scripts/check_toolchain.py --value pip)
+CARGO_LLVM_COV = $(shell $(PYTHON) scripts/check_toolchain.py --value cargo-llvm-cov)
 
 install: install-rust
 	@$(BUILD_ENV) $(PIP) install "maturin==$(MATURIN_VERSION)" "pip>=$(PIP_MINIMUM)"
-	@$(BUILD_ENV) cargo install cargo-llvm-cov --locked
+	@$(BUILD_ENV) cargo install cargo-llvm-cov --version $(CARGO_LLVM_COV) --locked
 	@$(BUILD_ENV) $(PIP) install --no-build-isolation -e . --group dev
-	@$(PYTHON) scripts/check_toolchain.py
+	@$(PYTHON) scripts/check_toolchain.py --cargo-llvm-cov
 
 # rustup selects rust-toolchain.toml automatically for every repo cargo/rustc.
 install-rust:
@@ -118,7 +119,7 @@ docs:
 	@$(PYTHON) -m sphinx -W --keep-going -b html docs docs/_build/html
 
 # Run the multi-library performance benchmark (pandas / stock-pandas / polars /
-# TA-Lib / DuckDB / volas), for both batch indicator computation and the
+# TA-Lib / pandas-ta / volas), for both batch indicator computation and the
 # incremental "append one bar" path. Depends on `build` so the volas extension is
 # compiled in release mode, then installs the `dev` + `benchmark` dependency groups
 # (pyproject.toml, so the list stays single-sourced; the volas extension itself is
@@ -361,9 +362,9 @@ ci: lint test
 
 # Show the main verification commands and the release performance protocol.
 help:
-	@echo "make test       Full correctness suite and 100% combined Rust coverage"
+	@echo "make test       Full correctness suite and 100% Rust line coverage, including Python bindings"
 	@echo "make x86-fma-check  Check runtime-dispatched x86-64 release assembly"
-	@echo "make lint       Source size, ruff, mypy and clippy checks"
+	@echo "make lint       Source size, ruff, mypy, clippy and sequence extraction checks"
 	@echo "make docs       Strict Sphinx documentation build"
 	@echo "make perf-ab BASE=<ref>   All volas sections + original release cost bounds"
 	@echo "  Six balanced AB/BA pairs; geomean <=1.10, item <=1.60; sub-5us rows summed by section"

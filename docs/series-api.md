@@ -70,6 +70,12 @@ t.dt.dayofweek             # Monday=0 .. Sunday=6
 t.dt.floor('15min')        # datetime Series aligned to the 15-minute bar
 ```
 
+Integer subscripts on a Series read and write by position. Use `series.loc[k]`
+to address an integer label. Linear `series.interpolate()` fills interior
+gaps and leaves leading and trailing gaps missing. For pandas' default
+trailing fill, use `series.interpolate().ffill()`. See
+[Differences from pandas](https://github.com/kaelzhang/volas/blob/main/PANDAS-DIFFERENCES.md#at-a-glance).
+
 ## Series.from_arrow
 
 `Series.from_arrow(data, name=None, *, copy=False, max_bytes=None) -> Series`

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -26,6 +27,7 @@ RELEASE_DRIVER_INPUTS = (
     "scripts/release_smoke.py",
     "scripts/release_artifacts.py",
     "scripts/rustc_record.py",
+    "scripts/rustc_record.cmd",
     "scripts/pgo_diagnostics.py",
     "scripts/pgo_dependencies.py",
     "scripts/pgo_validation.py",
@@ -258,18 +260,112 @@ def check_cargo_config(root):
             raise ValueError(f"unbound Cargo configuration rejected: {path}: {table}")
 
 
-def tools():
+def rust_executables():
+    """Resolve executables from the rustup-selected host sysroot."""
+    if __package__:
+        from .toolchain import executable_name
+    else:
+        from toolchain import executable_name
     sysroot = Path(out(["rustc", "--print", "sysroot"]))
-    rustc, cargo = sysroot / "bin/rustc", sysroot / "bin/cargo"
+    version = out(["rustc", "-Vv"])
+    host = next(line.split(": ", 1)[1] for line in version.splitlines()
+                if line.startswith("host: "))
+    return host, {name: sysroot / "bin" / executable_name(name, host)
+                  for name in ("rustc", "cargo")}
+
+
+def msvc_tools(host, target):
+    """Resolve Visual Studio's developer environment and hash its SDK link inputs."""
+    arches = {"i686": "x86", "x86_64": "x64", "aarch64": "arm64"}
+    host_arch = arches.get(host.split("-")[0])
+    target_arch = arches.get(target.split("-")[0])
+    if sys.platform != "win32" or not host_arch or not target_arch:
+        raise ValueError(f"cannot resolve MSVC tools for {host} -> {target}")
+
+    setup_env = {key: os.environ[key] for key in (
+        "ProgramFiles(x86)", "ProgramFiles", "ProgramW6432", "ProgramData",
+        "PROCESSOR_ARCHITECTURE", "USERPROFILE",
+    ) if key in os.environ}
+    program_files = setup_env.get("ProgramFiles(x86)") or setup_env.get("ProgramFiles", "")
+    installer = Path(program_files) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+    cmd = os.environ.get("COMSPEC", "")
+    if not installer.is_absolute() or not installer.is_file() or not Path(cmd).is_absolute():
+        raise ValueError("cannot locate Visual Studio installer or cmd.exe")
+    component = ("Microsoft.VisualStudio.Component.VC.Tools.ARM64" if target_arch == "arm64"
+                 else "Microsoft.VisualStudio.Component.VC.Tools.x86.x64")
+    installation = Path(out([
+        installer, "-latest", "-products", "*", "-requires", component,
+        "-utf8", "-property", "installationPath",
+    ], encoding="utf-8", owned=setup_env))
+    setup = installation / "Common7" / "Tools"
+    if not installation.is_absolute() or not (setup / "VsDevCmd.bat").is_file():
+        raise ValueError(f"cannot locate Visual Studio developer tools for {target}")
+    variables = out(
+        [cmd, "/d", "/u", "/s", "/c",
+         f"call VsDevCmd.bat -no_logo -arch={target_arch} -host_arch={host_arch} >nul && set"],
+        cwd=setup, encoding="utf-16-le", owned=setup_env,
+    )
+    pairs = (line.partition("=") for line in variables.splitlines())
+    values = {key.upper(): value for key, sep, value in pairs if key and sep}
+    vc = Path(values.get("VCINSTALLDIR", ""))
+    linker_path = shutil.which("link.exe", path=values.get("PATH", ""))
+    if (not vc.is_absolute() or not linker_path or
+            not Path(linker_path).resolve().is_relative_to(vc.resolve()) or
+            values.get("VSCMD_ARG_TGT_ARCH") != target_arch):
+        raise ValueError(f"unresolved linker for {target}")
+    linker = Path(linker_path).resolve()
+    # rustc's MSVC discovery honours a matching developer environment.
+    environment = {key: values[key] for key in (
+        "PATH", "LIB", "INCLUDE", "LIBPATH", "VCINSTALLDIR", "VSINSTALLDIR",
+        "VSCMD_ARG_TGT_ARCH", "WINDOWSSDKDIR", "WINDOWSSDKVERSION",
+    ) if values.get(key)}
+    sdk = windows_sdk(environment, target_arch)
+    banner = out([linker, "/?"], owned={**environment, "VSLANG": "1033"})
+    version = re.search(r"\bLinker Version (\d+(?:\.\d+)+)\b", banner)
+    if not version:
+        raise ValueError(f"cannot determine linker version: {linker}")
+    return {
+        "linker": {"path": str(linker), "version": version[1], "sha256": sha(linker)},
+        "sdk": sdk,
+        "msvc_environment": environment,
+    }
+
+
+def windows_sdk(environment, arch):
+    root = Path(environment.get("WINDOWSSDKDIR", ""))
+    version = environment.get("WINDOWSSDKVERSION", "").rstrip("\\/")
+    if not root.is_absolute() or not re.fullmatch(r"\d+(?:\.\d+)+", version):
+        raise ValueError("unresolved Windows SDK path or version")
+    root = root.resolve()
+    search = [Path(path).resolve() for path in environment.get("LIB", "").split(os.pathsep) if path]
+    libraries = [path for path in search if path.is_relative_to(root)]
+    lib = root / "Lib" / version
+    required = (lib / "ucrt" / arch / "ucrt.lib", lib / "um" / arch / "kernel32.lib")
+    if (any(path.parent not in libraries or not path.is_file() for path in required)
+            or any(not path.is_relative_to(lib) or not path.is_dir() for path in libraries)):
+        raise ValueError(f"unresolved Windows SDK libraries for {arch}: {lib}")
+    digest = hashlib.sha256()
+    for directory in libraries:
+        for path in sorted(directory.glob("*.lib")):
+            with path.open("rb") as stream:
+                digest.update(os.fsencode(path.relative_to(root).as_posix()) + b"\0")
+                digest.update(hashlib.file_digest(stream, "sha256").digest())
+    return {"path": str(root), "version": version, "sha256": digest.hexdigest()}
+
+
+def tools(target=None):
+    host, executables = rust_executables()
     result = {
         name: {
             "path": str(path.resolve()),
             "sha256": sha(path),
             "version": out([path, "-Vv" if name == "rustc" else "-V"]),
         }
-        for name, path in [("rustc", rustc), ("cargo", cargo)]
+        for name, path in executables.items()
     }
-    if sys.platform == "darwin":
+    if (target or host).endswith("-windows-msvc"):
+        result.update(msvc_tools(host, target or host))
+    elif sys.platform == "darwin":
         linker = Path(out(["xcrun", "--find", "clang"])).resolve()
         ld = Path(out(["xcrun", "--find", "ld"])).resolve()
         sdk = Path(out(["xcrun", "--show-sdk-path"])).resolve()
@@ -300,21 +396,25 @@ def tools():
 def tool_environment(config):
     t = config["tools"]
     env = dict(build_environment(), RUSTC=t["rustc"]["path"], CARGO=t["cargo"]["path"])
-    env["PATH"] = str(Path(t["cargo"]["path"]).parent) + os.pathsep + env["PATH"]
-    if t["sdk"]:
+    if "msvc_environment" in t:
+        env.update(t["msvc_environment"])
+    elif t["sdk"]:
         env["SDKROOT"] = t["sdk"]["path"]
+    env["PATH"] = str(Path(t["cargo"]["path"]).parent) + os.pathsep + env["PATH"]
     return env
 
 
 def trace_environment(env, trace):
-    return dict(
-        env,
-        RUSTC_WRAPPER=str(Path(__file__).with_name("rustc_record.py")),
-        VOLAS_RUSTC_TRACE=str(trace),
-    )
+    windows = sys.platform == "win32"
+    launcher = "rustc_record.cmd" if windows else "rustc_record.py"
+    traced = dict(env, RUSTC_WRAPPER=str(Path(__file__).with_name(launcher)),
+                  VOLAS_RUSTC_TRACE=str(trace))
+    if windows:
+        traced["VOLAS_RUSTC_TRACE_PYTHON"] = sys.executable
+    return traced
 
 
-def resolved_flags(root, target, flags, log):
+def resolved_flags(root, target, flags, log, *, config=None):
     """Read Cargo's target-info probe, whose middle is the complete ordered flags.
 
     Validate the pinned Cargo query grammar; unknown forms fail rather than losing
@@ -331,12 +431,16 @@ def resolved_flags(root, target, flags, log):
         )
         (probe / "src/main.rs").write_text("fn main() {}\n")
         trace = probe / "argv.jsonl"
-        compiler_bin = Path(out(["rustc", "--print", "sysroot"])) / "bin"
-        env = trace_environment(
-            dict(build_environment(), RUSTC=str(compiler_bin / "rustc")), trace
-        )
+        if config is None:
+            _, executables = rust_executables()
+            cargo = str(executables["cargo"])
+            env = dict(build_environment(), RUSTC=str(executables["rustc"]))
+        else:
+            env = tool_environment(config)
+            cargo = env["CARGO"]
+        env = trace_environment(env, trace)
         cmd = [
-            str(compiler_bin / "cargo"),
+            cargo,
             "build",
             "--manifest-path",
             str(probe / "Cargo.toml"),
@@ -438,6 +542,14 @@ def validate_flags(flags, mode, feedback=None, owned_codegen=()):
         raise ValueError("unbound codegen override rejected")
 
 
+def linker_flags(config):
+    """Arguments for a build whose linker is explicitly pinned."""
+    path = config["tools"].get("linker", {}).get("path")
+    if not path or not Path(path).is_absolute():
+        raise ValueError("unresolved linker in release configuration")
+    return [f"linker={path}"]
+
+
 def trace_codegen(mode, is_target, target, config):
     """Only Cargo's pinned release profile and the build owners may set overrides."""
     owned = []
@@ -452,7 +564,7 @@ def trace_codegen(mode, is_target, target, config):
         if mode == "use":
             owned.append("llvm-args=-pgo-warn-missing-function")
         if config:
-            owned.append(f"linker={config['tools']['linker']['path']}")
+            owned.extend(linker_flags(config))
         if target.endswith("apple-darwin"):
             owned += ["link-arg=-undefined", "link-arg=dynamic_lookup"]
             owned.append(
@@ -508,7 +620,9 @@ def maturin_options(pyproject):
 
 
 def configuration(root, target, log):
-    flags = resolved_flags(root, target, [], log)
+    toolchain = tools(target)
+    options = {"config": {"tools": toolchain}} if "msvc_environment" in toolchain else {}
+    flags = resolved_flags(root, target, [], log, **options)
     validate_flags(flags, "normal")
     manifests = tomllib.loads((root / "Cargo.toml").read_text())
     profile = manifests["profile"]["release"]
@@ -519,7 +633,7 @@ def configuration(root, target, log):
         "flags": flags,
         "release": profile,
         "workspace_features": workspace_features(root, target),
-        "tools": tools(),
+        "tools": toolchain,
         "deployment_target": os.environ.get("MACOSX_DEPLOYMENT_TARGET"),
     }
 
@@ -554,7 +668,7 @@ def validate_argv(trace, mode, target, feedback=None, config=None):
             flags = config["flags"]
             if flags and not any(a[n : n + len(flags)] == flags for n in range(len(a))):
                 raise ValueError("actual resolved flags mismatch")
-            if f"linker={config['tools']['linker']['path']}" not in codegen_flags(a):
+            if not set(linker_flags(config)).issubset(codegen_flags(a)):
                 raise ValueError("actual linker mismatch")
         if "volas_rs" in a and target.endswith("apple-darwin"):
             if not {"link-arg=dynamic_lookup", "link-arg=-undefined"} <= set(

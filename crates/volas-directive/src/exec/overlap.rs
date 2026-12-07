@@ -163,7 +163,7 @@ pub(super) fn dispatch(
             let within_band = ops.input_fact_with_floor() == Some(volas_core::missing::InputFact::WithinBand);
             let fs = ind::MaStage::new(fp, fm).expect("validated fast MA stage");
             let ss = ind::MaStage::new(sp, sm).expect("validated slow MA stage");
-            ind::finite_ppo_in_place(&data, &mut f, &s, fs, ss, ops.all_bounded(), within_band);
+            ind::finite_ppo_in_place(&data, &mut f, &s, fs, ss, ops.all_bounded(), within_band)?;
             f64col(f)
         }
 
@@ -177,7 +177,7 @@ pub(super) fn dispatch(
             let within_band = ops.input_fact_with_floor() == Some(volas_core::missing::InputFact::WithinBand);
             let fs = ind::MaStage::new(1, 0).expect("validated fast SMA stage");
             let ss = ind::MaStage::new(sp, 0).expect("validated slow SMA stage");
-            ind::finite_ppo_in_place(&data, &mut f, &s, fs, ss, ops.all_bounded(), within_band);
+            ind::finite_ppo_in_place(&data, &mut f, &s, fs, ss, ops.all_bounded(), within_band)?;
             f64col(f)
         }
         // dma's DDD line = SMA(fast) − SMA(slow), positional as 通达信 (≡ apo:fast,slow,0 for

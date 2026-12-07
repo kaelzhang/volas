@@ -29,6 +29,8 @@ own type system.
 | Stochastic momentum, TSI, TRIX, Mass Index, Keltner width, recursive PPO and NATR | no built-in indicators | keep recurrence terms in binary units through long decays so representable ratios survive. [Indicator arithmetic](docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way) |
 | ALMA, SWMA, T3, ADOSC, KDJ, RSI, CMO, PPO, BIAS, NVI and PVI | no built-in indicators | preserve representable weighted values, percentages and volume-index growth across extreme input scales. [Indicator arithmetic](docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way) |
 | KST and CHOP | no built-in indicators | preserve representable results when a rate of change exceeds float64 before averaging or when CHOP's quotient leaves the normal range before taking its logarithm. [Indicator arithmetic](docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way) |
+| Linear `interpolate()` with a trailing gap | fills the gap with the last value | keeps the gap missing on Series and DataFrame. Chain `.ffill()` for pandas' default trailing fill |
+| `Series[int]` on an integer index | reads or writes by label | reads or writes by position. Use `s.loc[k]` for a label |
 | A `timedelta64` array as a column | a `timedelta64[ns]` column | raises `TypeError` — there is no timedelta dtype |
 
 ---

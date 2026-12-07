@@ -88,6 +88,19 @@ fn directional_capture_allocates_only_the_terminal_state() {
     }
 }
 #[test]
+fn an_unseeded_signal_line_publishes_no_period_sized_terminal_state() {
+    // Three bars cannot seed an 8192-row signal average, so the composed
+    // terminal state does not exist. Its 8192-word input ring alone would
+    // take 64 KiB; nothing the pass keeps is near that size.
+    let bars = [100.0, 101.0, 102.0];
+    let mut states = volas_compute::pass::States::with_marks(vec![1, 2]);
+    let (values, _, bytes) = counted(|| ind::dkx_ma_pass(&bars, &bars, &bars, &bars, 8192, 0, &mut states));
+    assert_eq!(values.len(), 3);
+    assert!(values.iter().all(|value| value.is_nan()));
+    assert!(states.after.is_none() && states.before.is_none());
+    assert!(bytes < 8192 * 8, "{bytes} bytes for three rows");
+}
+#[test]
 fn single_output_kernels_allocate_one_column() {
     let c = prices(10_000);
     for (name, kernel) in [

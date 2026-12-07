@@ -579,7 +579,7 @@ fn composite_step(
     let f = a.fast.step(row, term, &prev[..lf], n_fast)?;
     let s = a.slow.step(row, term, &prev[lf..lf + ls], n_slow)?;
     Some(match (name, a.smooth) {
-        ("ppo" | "bias", _) => ind::finite_ppo_row(&data, row, a.fast, a.slow, f, s),
+        ("ppo" | "bias", _) => ind::finite_ppo_row(&data, row, a.fast, a.slow, f, s).ok()?,
         (_, None) => {
             if (f.is_infinite() || s.is_infinite()) && !f.is_nan() && !s.is_nan() {
                 composite_wide_diff(a.fast, a.slow, n_fast, n_slow, f, s)?.value()

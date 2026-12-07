@@ -192,8 +192,6 @@ impl PyDataFrame {
         self.derive_frame(inner, Derivation::NewSeries, TfDerivation::Rezone(&|bars| bars.tz_localize(tzv.clone())))
     }
 
-    /// Change the index display / matching tz without moving any instant (pandas
-    /// `tz_convert`). Returns a new frame.
     /// Tag the index's zone directly (interop-internal): `from_pandas` imports a
     /// tz-aware pandas index whose instants are ALREADY true UTC, so the zone is
     /// attached without the naive-guard that protects user-facing `tz_convert`.
@@ -202,6 +200,8 @@ impl PyDataFrame {
         self.derive_frame(self.read()?.set_index_tz(tzv).map_err(pyerr)?, Derivation::NewSeries, TfDerivation::Drop)
     }
 
+    /// Change the index display / matching tz without moving any instant (pandas
+    /// `tz_convert`). Returns a new frame.
     pub(crate) fn tz_convert(&self, tz: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
         let tzv = tz_from_py(tz)?;
         let inner = self.read()?.tz_convert(tzv.clone()).map_err(pyerr)?;

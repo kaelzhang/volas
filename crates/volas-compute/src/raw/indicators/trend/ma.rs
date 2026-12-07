@@ -23,6 +23,7 @@ pub fn ma(close: &[f64], period: usize, origin: usize) -> Vec<f64> {
 }
 
 pub use crate::raw::smoothing::{SmoothingCodec, SmoothingLayout, SmoothingState};
+pub(crate) use crate::raw::smoothing::Smoothed;
 
 /// Exponential moving average (TA-Lib: SMA-seeded, `k = 2/(period+1)`).
 pub fn ema(close: &[f64], period: usize) -> Vec<f64> {
@@ -73,7 +74,7 @@ fn continue_smoothing(codec: SmoothingCodec, data: &[f64], state: &[f64], out: &
     let mut live = codec.restore::<false>(state)?;
     let start = out.len();
     out.resize(start + data.len(), 0.0);
-    codec.advance_block(&mut live, data, &mut out[start..]);
+    codec.advance_rows(&mut live, data, &mut out[start..]);
     let mut snapshot = Vec::with_capacity(SmoothingCodec::WORDS);
     live.snapshot_into(&mut snapshot);
     Some(snapshot)
@@ -91,7 +92,7 @@ pub fn smma_resume_one(data: &[f64], period: usize, row: usize, state: &[f64], n
 
 fn step_smoothing(codec: SmoothingCodec, price: f64, state: &[f64], next: &mut [f64]) -> Option<f64> {
     let mut live = codec.restore::<false>(state)?;
-    let value = codec.advance(&mut live, price);
+    let value = codec.step(&mut live, price);
     live.write_snapshot(next).then_some(value)
 }
 

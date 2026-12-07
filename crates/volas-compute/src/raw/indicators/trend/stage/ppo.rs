@@ -9,7 +9,8 @@ use crate::raw::indicators::hilbert::{
 };
 use super::{MaKind, MaStage, RecursiveKind};
 use super::super::kama::{KAMA_STATE, kama_seed_scaled, kama_step_one_scaled};
-use super::super::{oscillator_order, percent_oscillator, percent_oscillator_in_place};
+use super::super::generic::percent_oscillator_rows;
+use super::super::{oscillator_order, percent_oscillator};
 
 /// The PPO of two recursive MA stages whose decays can leave the price range.
 #[doc(hidden)]
@@ -43,7 +44,7 @@ impl RecursivePpo {
                 drop((fast, slow));
                 return Some(self.wide_pass(data, origin, states));
             }
-            percent_oscillator_in_place(&mut fast, &slow, bounded);
+            percent_oscillator_rows(&mut fast, &slow, bounded);
             drop(slow);
             let scales = self.scale_words();
             states.compose(data.len(), &[&f, &s], scales, |_, out| out.extend(std::iter::repeat_n(0.0, scales)));

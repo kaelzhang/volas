@@ -8,12 +8,12 @@ from pathlib import Path
 import sys
 import subprocess
 
-from toolchain import RUST, MATURIN, COMPONENTS, PIP, llvm_tool
-
 if __package__:
     from . import build_config as processes
+    from .toolchain import CARGO_LLVM_COV, MYPY_REQUIREMENT, RUST, MATURIN, COMPONENTS, PIP, llvm_tool
 else:
     import build_config as processes
+    from toolchain import CARGO_LLVM_COV, MYPY_REQUIREMENT, RUST, MATURIN, COMPONENTS, PIP, llvm_tool
 
 
 def check_pip():
@@ -71,8 +71,8 @@ def check(rust_only=False, cargo_llvm_cov=False):
             raise ValueError(
                 f"install cargo-llvm-cov (same selector as the coverage job): {error.output}"
             ) from None
-        if not version.startswith("cargo-llvm-cov "):
-            raise ValueError(f"invalid cargo-llvm-cov version: {version}")
+        if version != f"cargo-llvm-cov {CARGO_LLVM_COV}":
+            raise ValueError(f"requires cargo-llvm-cov {CARGO_LLVM_COV}: {version}")
         print(version)
     print(f"rustc {RUST}; {cargo}; {maturin}")
 
@@ -89,12 +89,12 @@ def main():
     )
     ap.add_argument("--pip", action="store_true",
                     help="check only the pip that maturin develop uses")
-    ap.add_argument("--value", choices=["rust", "maturin", "components", "pip"])
+    ap.add_argument("--value", choices=["rust", "maturin", "components", "pip", "cargo-llvm-cov", "mypy"])
     ap.add_argument("--cargo-llvm-cov", action="store_true",
                     help="also check the Cargo plugin required by collected tests")
     args = ap.parse_args()
     values = {"rust": RUST, "maturin": MATURIN, "components": ",".join(COMPONENTS),
-              "pip": PIP}
+              "pip": PIP, "cargo-llvm-cov": CARGO_LLVM_COV, "mypy": MYPY_REQUIREMENT}
     if args.value:
         print(values[args.value])
         return

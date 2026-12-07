@@ -200,7 +200,7 @@ impl<'a> Meta<'a> {
 ///         the last ``window`` rows (see above). Requires ``max_lookback``.
 ///     max_lookback (int | list[str], optional): REQUIRED with ``window`` (and valid only
 ///         with it). A **list of directives** declares them: the hidden margin
-///         is the largest of their lookbacks (e.g. ``['atr:14', 'ma:50']`` -> margin 49),
+///         covers both lookback and resume reach (e.g. ``['atr:14', 'ma:50']`` -> margin 50),
 ///         and each is computed at construction over all the given rows and cached — a
 ///         recursion (EMA, Wilder smoothing, a cumulative line, …) can only be computed
 ///         this way, including nested and combined recursions. An **int** is the margin
