@@ -25,18 +25,7 @@ pub(crate) enum CachedColumn {
     Detached(String, Column),
 }
 
-/// A new directive computed over the binding frame, not yet cached.
-struct Computed {
-    canonical: String,
-    /// The directive bound against the binding frame (what a refresh continues).
-    directive: volas_core::Directive,
-    reach: volas_core::Reach,
-    col: Column,
-    state: Option<volas_core::dataframe::StateBuffer>,
-    before: Option<volas_core::dataframe::StateBuffer>,
-    /// The checkpoints of its history at the anchor rows it passed.
-    anchors: Vec<volas_core::Checkpoint>,
-}
+use volas_directive::frame_runtime::PreparedCache;
 
 /// A value assigned to a whole column as a broadcast scalar, through [`CellScalar`].
 fn scalar_cell(value: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
@@ -474,63 +463,24 @@ impl PyDataFrame {
         Ok(Resolved::New(name.to_string(), std::sync::Arc::new(bound), storage))
     }
 
-    /// Compute a new directive over `frame` (the binding frame) — writing nothing — with
-    /// the resume states as of its last row and the row before, so a later append
-    /// continues in O(new rows) and a replaced last row recomputes in one step.
     fn compute_new(
         &self,
         frame: &DataFrame,
         node: &std::sync::Arc<volas_directive::Ast>,
         storage: &str,
-    ) -> PyResult<Computed> {
-        let bound = node.as_ref();
-        let reach = volas_directive::lookback::reach(bound);
-        let start = if reach.history == volas_core::History::Window { self.retained_start() } else { 0 };
-        let retained = (start > 0).then(|| frame.slice_data_for_execution(start, frame.height(), None, 0))
-            .transpose().map_err(pyerr)?;
-        let (input, resident) = retained.as_ref().map_or((frame, 0), |(input, bytes)| (input, *bytes));
-        let (mut col, state, before, anchors) =
-            volas_directive::exec::execute_for_live_cache(input, bound, resident).map_err(value_err)?;
-        drop(retained);
-        if start > 0 {
-            let endpoints = [&state, &before].into_iter().flatten().map(|state| state.allocated_bytes()).sum();
-            col = col.prepend_missing(start, endpoints).map_err(pyerr)?;
-        }
-        Ok(Computed {
-            canonical: storage.to_string(),
-            reach,
-            directive: node.clone(),
-            col,
-            state,
-            before,
-            anchors,
-        })
+    ) -> PyResult<PreparedCache> {
+        PreparedCache::prepare(frame, node, storage, self.retained_start()).map_err(value_err)
     }
 
-    /// Cache a computed directive and return its publication identity or detached values. A
-    /// column already owning that canonical identity keeps it: the directive's values are
-    /// returned detached, never installed alongside a colliding owner.
-    fn cache(&mut self, new: Computed) -> PyResult<CachedColumn> {
-        if Self::identity_owner(&self.inner, &new.canonical).is_some() {
-            return Ok(CachedColumn::Detached(new.canonical, new.col));
+    /// A column already owning the canonical identity keeps it.
+    fn cache(&mut self, new: PreparedCache) -> PyResult<CachedColumn> {
+        if Self::identity_owner(&self.inner, new.name()).is_some() {
+            let (name, col) = new.into_values();
+            return Ok(CachedColumn::Detached(name, col));
         }
-        let Computed {
-            canonical,
-            directive,
-            reach,
-            col,
-            state,
-            before,
-            anchors,
-        } = new;
-        let history = volas_core::dataframe::Anchors::default();
-        history.keep_all(anchors).map_err(pyerr)?;
-        self.inner.set_computed_column(&canonical, col, directive, reach).map_err(pyerr)?;
-        self.inner.set_computed_buffers(&canonical, state, before);
-        // computed over the binding frame from its row 0: the anchors its history passed
-        self.inner.install_computed_anchors(&canonical, history);
+        let name = new.publish(&mut self.inner).map_err(value_err)?;
         self.record_write();
-        Ok(CachedColumn::Frame(canonical))
+        Ok(CachedColumn::Frame(name))
     }
 
     /// `df[[...]]` (and the constructor's `columns=`): the named columns / directives
@@ -566,13 +516,13 @@ impl PyDataFrame {
             Resolved::Column(name) | Resolved::New(_, _, name) => name.clone(),
         }).collect();
         Self::validate_data_names(names.iter().map(String::as_str))?;
-        let mut computed: Vec<Computed> = Vec::new();
+        let mut computed: Vec<PreparedCache> = Vec::new();
         {
             let frame = self.binding_frame()?;
             for r in &resolved {
                 if let Resolved::New(text, node, storage) = r {
                     self.admit_bound(node, text)?;
-                    if !computed.iter().any(|c| &c.canonical == storage) {
+                    if !computed.iter().any(|c| c.name() == storage) {
                         computed.push(self.compute_new(&frame, node, storage)?);
                     }
                 }

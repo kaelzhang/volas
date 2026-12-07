@@ -62,7 +62,9 @@ pub struct ComputedMeta {
     /// [`state`](Self::state) again, so the replacement is recomputed in one step from
     /// it — never re-stepping or recomputing the rows before. A resume of one new row
     /// moves the old `state` here. `None` when unknown (a replaced row then recomputes
-    /// the column, capturing both states again).
+    /// the column, capturing both states again). For a live session this is the
+    /// session's own last-row record ([`StateBuffer::previous`]): one allocation
+    /// serves both rows, and a replaced last row resumes from that record in place.
     pub state_before_last: Option<StateBuffer>,
     /// The absolute position (see [`DataFrame::origin`]) of the first row the column's
     /// history starts at — the row its warm-up counts from. Its rows `[since, origin +
@@ -73,8 +75,9 @@ pub struct ComputedMeta {
     /// before it for `state_before_last`). A state is only ever resumed from that
     /// row: one whose recorded row is not the last valid row is refused.
     state_at: usize,
-    /// A spare buffer the one-row resume writes the next state into, recycled between
-    /// the two states so a live column steps with no allocation.
+    /// A spare buffer the one-row resume of frozen state words writes the next state
+    /// into, recycled between the two states so such a column steps with no
+    /// allocation. A live session advances in place and keeps none.
     scratch: Option<StateBuffer>,
     /// The history of a recursion before the frame's row 0, once the frame dropped the
     /// rows it started on ([`Checkpoint`]): a recompute replays from it. Shared: a
@@ -671,3 +674,5 @@ mod tests_cells;
 mod tests_history;
 #[cfg(test)]
 mod tests_derive;
+#[cfg(test)]
+mod tests_live;

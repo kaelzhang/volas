@@ -6,6 +6,8 @@ mod complete;
 mod operands;
 mod replay;
 pub mod exec;
+#[doc(hidden)]
+pub mod frame_runtime;
 mod exec_resume;
 mod element;
 pub mod lookback;

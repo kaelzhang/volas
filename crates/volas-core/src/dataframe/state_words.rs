@@ -464,6 +464,9 @@ mod tests {
         let shared = slot.as_ref().unwrap().clone();
         assert_eq!(format!("{shared:?}"), "StateBuffer(live continuation state)");
         assert_eq!(format!("{:?}", StateBuffer::try_from(vec![5.0]).unwrap()), "StateBuffer([5.0])");
+        // Neither frozen words nor an activity without a last-row record project an earlier row.
+        assert!(StateBuffer::try_from(vec![5.0]).unwrap().previous().is_none());
+        assert!(shared.previous().is_none());
         assert_eq!(encodes(), 0);
         let frozen = snapshot(&shared);
         assert_eq!(&*frozen, &[2.0]);
@@ -475,14 +478,13 @@ mod tests {
         assert_eq!(&*frozen, &[2.0]);
         assert_eq!(encodes(), 1);
         assert_eq!(snapshot(slot.as_ref().unwrap())[0], 3.0);
-        let capacity = slot.as_ref().unwrap().allocated_bytes() as u64;
-        let short = MemoryBudget::with_cap(Some(capacity - 1));
-        assert!(matches!(StateBuffer::reuse_fixed::<Activity>(&mut slot, 0, &short), Err(VolasError::Memory(_))));
-        assert_eq!(slot.as_ref().unwrap().live::<Activity>().unwrap().0, 3.0);
-        let exact = MemoryBudget::with_cap(Some(capacity));
-        let reused = StateBuffer::reuse_fixed::<Activity>(&mut slot, 0, &exact).unwrap().unwrap();
-        reused.0 = 4.0;
-        let reused = reused as *mut Activity;
+        let held = slot.as_ref().unwrap().clone();
+        assert!(slot.as_mut().unwrap().enter_live(Activity(9.0)).is_none(), "a shared session is not entered");
+        drop(held);
+        let state = slot.as_mut().unwrap();
+        let (prior, previous) = state.enter_live(Activity(4.0)).unwrap();
+        assert_eq!((prior.0, previous), (3.0, false));
+        let reused = state.live_slot::<Activity>() as *mut Activity;
         assert_eq!(separate, reused);
         assert_eq!(encodes(), 2);
         assert_eq!(snapshot(slot.as_ref().unwrap())[0], 4.0);
