@@ -122,8 +122,8 @@ impl DataFrame {
             .map(|point| point.raw_copy_bytes()).sum::<u128>();
         let snapshot_bytes = states.clone().map(StateBuffer::snapshot_bytes).sum::<u128>() + checkpoint_bytes;
         let resident = self.computed.values().map(ComputedMeta::state_bytes).sum::<u128>();
-        let mut workspace = crate::materialization::StateWorkspace::admit(
-            "continuation snapshots", resident, snapshot_bytes, &mut crate::MemoryBudget::host_default(),
+        let mut workspace = crate::materialization::StateWorkspace::admit_host(
+            "continuation snapshots", resident, snapshot_bytes,
         )?;
         // in column order, so the same frame always gives the same continuation
         let computed = self

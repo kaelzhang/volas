@@ -117,6 +117,13 @@ impl StateWorkspace {
         })
     }
 
+    /// Admit a standalone operation whose state owners only share this ledger.
+    /// The caller includes existing allocations that coexist with the workspace.
+    pub fn admit_host(role: &'static str, resident: u128, bytes: u128) -> Result<Self> {
+        MemoryBudget::host_default().check_transient(1, resident.saturating_add(bytes), role)?;
+        Self::new(role, bytes, None, None)
+    }
+
     /// Admit the simultaneous peak. The budget is charged as buffers are allocated.
     pub fn admit(role: &'static str, resident: u128, bytes: u128, budget: &mut MemoryBudget) -> Result<Self> {
         budget.check_transient(1, resident.saturating_add(bytes), role)?;

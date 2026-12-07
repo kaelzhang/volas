@@ -145,7 +145,9 @@ impl StateBuffer {
     pub fn word_pair(
         words: [Option<Vec<f64>>; 2], resident: u128,
     ) -> Result<[Option<Self>; 2]> {
-        Self::word_pair_in_budget(words, resident, &mut MemoryBudget::host_default())
+        Self::place_word_pair(words, |bytes| {
+            StateWorkspace::admit_host("frozen continuation state", resident, bytes)
+        })
     }
 
     /// Adopt already reserved words into the budget of their frozen owners.
@@ -153,8 +155,16 @@ impl StateBuffer {
     pub fn word_pair_in_budget(
         words: [Option<Vec<f64>>; 2], resident: u128, budget: &mut MemoryBudget,
     ) -> Result<[Option<Self>; 2]> {
+        Self::place_word_pair(words, |bytes| {
+            StateWorkspace::admit("frozen continuation state", resident, bytes, budget)
+        })
+    }
+
+    fn place_word_pair(
+        words: [Option<Vec<f64>>; 2], admit: impl FnOnce(u128) -> Result<StateWorkspace>,
+    ) -> Result<[Option<Self>; 2]> {
         let bytes = words.iter().flatten().map(|words| Self::FROZEN_HEADER_BYTES as u128 + vec_bytes(words)).sum();
-        let mut workspace = StateWorkspace::admit("frozen continuation state", resident, bytes, budget)?;
+        let mut workspace = admit(bytes)?;
         let [state, before] = words;
         Ok([
             state.map(|words| Self::from_words_in(words, &mut workspace)).transpose()?,
@@ -196,9 +206,7 @@ impl StateBuffer {
     #[inline(never)]
     fn make_scratch_words(len: usize, resident: u128) -> Result<Self> {
         let bytes = Self::FROZEN_HEADER_BYTES as u128 + len as u128 * 8;
-        let mut workspace = StateWorkspace::admit(
-            "continuation scratch", resident, bytes, &mut MemoryBudget::host_default(),
-        )?;
+        let mut workspace = StateWorkspace::admit_host("continuation scratch", resident, bytes)?;
         let mut reservation = workspace.claim(len, bytes)?;
         let mut words = reservation.alloc_vec(len)?;
         words.resize(len, 0.0);
@@ -321,9 +329,8 @@ impl TryFrom<Vec<f64>> for StateBuffer {
     type Error = VolasError;
 
     fn try_from(words: Vec<f64>) -> Result<Self> {
-        let mut budget = MemoryBudget::host_default();
-        let mut workspace = StateWorkspace::admit(
-            "frozen continuation state", 0, Self::FROZEN_HEADER_BYTES as u128 + vec_bytes(&words), &mut budget,
+        let mut workspace = StateWorkspace::admit_host(
+            "frozen continuation state", 0, Self::FROZEN_HEADER_BYTES as u128 + vec_bytes(&words),
         )?;
         Self::from_words_in(words, &mut workspace)
     }
