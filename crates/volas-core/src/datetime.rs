@@ -161,7 +161,11 @@ pub fn parse_ns_in_tz(s: &str, tz: &Tz) -> Result<i64> {
         let wall = today.with_time(h, mi, sec.min(59), nano).expect("a parsed time is valid");
         return tz.localize_with_carry(wall, i64::from(sec == 60) * NS_PER_SEC);
     }
-    Err(VolasError::Value(format!("could not parse datetime {s:?}")))
+    let (preview, suffix) = match s.char_indices().nth(64) {
+        Some((end, _)) => (&s[..end], "..."),
+        None => (s, ""),
+    };
+    Err(VolasError::Value(format!("could not parse datetime {preview:?}{suffix}")))
 }
 
 /// The instant of the wall clock `wall` read at the fixed offset `offset_secs`

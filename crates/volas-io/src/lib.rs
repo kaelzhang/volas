@@ -1,15 +1,25 @@
-//! File readers for volas. Currently a high-performance CSV reader built on the
-//! `csv` crate, with per-column type inference.
+//! Streaming CSV reader with per-column type inference.
 
-#[cfg(test)]
-use volas_core::ColumnView;
-use std::cell::Cell;
+mod records;
+
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
-use volas_core::{datetime, Column, DataFrame, Index, Result, StrBuffer, StrBufferBuilder, Tz, Validity, VolasError};
 use volas_core::numeric::i64_to_f64_exact;
+use volas_core::{
+    datetime, Column, ColumnView, DataFrame, Index, MemoryBudget, Result, StrBuffer,
+    StrBufferBuilder, Tz, Validity, VolasError,
+};
+
+use records::{map_bytes, na_bytes, na_tokens, set_bytes, vec_bytes, Live, Records};
+
+// Each shared Buffer wraps its Vec allocation with ownership and tail metadata.
+const BUFFER_OWNER: u128 = (6 * size_of::<usize>()) as u128;
+// The nullable layout holds a shared bitmap in addition to its word buffer.
+const VALIDITY_OWNER: u128 = (16 * size_of::<usize>()) as u128;
 
 /// pandas's default missing-value tokens (`STR_NA_VALUES`). A numeric column
 /// with any of these (trimmed) entries upcasts to `f64` with `NaN`, exactly as
@@ -71,8 +81,9 @@ pub enum DateParse {
 pub struct CsvTable {
     headers: Vec<String>,
     blank_headers: Vec<bool>,
-    cells: Vec<StrBuffer>,
+    cells: Vec<StrBufferBuilder>,
     na: HashSet<String>,
+    live: Live,
 }
 
 impl CsvTable {
@@ -81,300 +92,340 @@ impl CsvTable {
         &self.headers
     }
 
+    /// Charge a caller-owned option that will remain live through typing.
+    #[doc(hidden)]
+    pub fn charge_option_bytes(&mut self, count: usize, bytes: u128, role: &'static str) -> Result<()> {
+        self.live.check(count, bytes, role)?;
+        self.live.budget.charge_persistent(count, bytes, role)
+    }
+
     /// Type the table into a frame: each `(name, parse)` in `dates` is a datetime
-    /// column parsed from its tokens (an NA or blank token is `NaT`) BEFORE any
-    /// inference could reinterpret it (an all-missing date column as float64, an
-    /// epoch token through float64); every other column is inferred. An unknown
-    /// date column name is a `ColumnNotFound` error. An optional index selects
-    /// one column as labels. A blank header gives the index no name.
+    /// column parsed from its tokens (an NA or blank token is `NaT`) before
+    /// inference. An optional index selects a column as labels. A blank header
+    /// gives the index no name.
     pub fn into_frame(
         mut self,
         dates: &[(String, DateParse)],
         index: Option<(&str, Tz)>,
     ) -> Result<DataFrame> {
+        let live = &mut self.live;
         for (name, _) in dates {
             if !self.headers.contains(name) {
-                return Err(VolasError::ColumnNotFound(name.clone()));
+                return Err(VolasError::ColumnNotFound(live.copy(name, "CSV date label")?));
             }
         }
-        let na = self.na;
-        let mut columns = self
-            .headers
-            .iter()
-            .zip(self.cells)
-            .map(|(name, cells)| match dates.iter().find(|(n, _)| n == name) {
-                Some((_, parse)) => date_column(&cells, parse, &na),
-                None => infer_column(cells, &na),
-            })
-            .collect::<Result<Vec<Column>>>()?;
-        let index = index.map(|(name, tz)| {
-            let pos = self.headers.iter().position(|header| header == name)
-                .ok_or_else(|| VolasError::ColumnNotFound(name.to_owned()))?;
+        let mut columns = live.vec(self.headers.len(), "CSV typed columns")?;
+        let builders_bytes = vec_bytes(&self.cells);
+        for (name, builder) in self.headers.iter().zip(self.cells) {
+            live.retain(2, 2 * BUFFER_OWNER, "CSV string buffer owners")?;
+            let raw_bytes = builder.capacity_bytes() + 2 * BUFFER_OWNER;
+            let cells = builder.finish();
+            let column = match dates.iter().find(|(n, _)| n == name) {
+                Some((_, parse)) => {
+                    let column = date_column(&cells, parse, &self.na, live)?;
+                    drop(cells);
+                    live.release(raw_bytes);
+                    column
+                }
+                None if cells.is_empty() && index.as_ref().is_some_and(|(n, _)| *n == name.as_str()) => {
+                    drop(cells);
+                    live.release(raw_bytes);
+                    live.retain(1, BUFFER_OWNER, "CSV empty index labels")?;
+                    Column::i64(Vec::new())
+                }
+                None => infer_column_in_budget(cells, &self.na, live, raw_bytes)?,
+            };
+            columns.push(column);
+        }
+        live.release(builders_bytes + na_bytes(&self.na));
+        drop(self.na);
+
+        let index = if let Some((name, tz)) = index {
+            let pos = match self.headers.iter().position(|header| header == name) {
+                Some(pos) => pos,
+                None => return Err(VolasError::ColumnNotFound(live.copy(name, "CSV index label")?)),
+            };
             let header = self.headers.remove(pos);
             let labels = columns.remove(pos);
-            let labels = if labels.is_empty() && !dates.iter().any(|(n, _)| n == name) {
-                Column::i64(Vec::new())
+            admit_index(&labels, live)?;
+            let mut index = Index::from_column_tz(&labels, tz)?;
+            if self.blank_headers.get(pos) == Some(&true) {
+                live.release(header.capacity() as u128);
             } else {
-                labels
-            };
-            let name = if self.blank_headers.get(pos) == Some(&true) { None } else { Some(header) };
-            Ok::<_, VolasError>(Index::from_column_tz(&labels, tz)?.with_name(name))
-        }).transpose()?;
+                index = index.with_name(Some(header));
+            }
+            Some(index)
+        } else {
+            None
+        };
+        live.release(vec_bytes(&self.blank_headers));
+        drop(self.blank_headers);
+
+        // DataFrame::new takes the existing vectors and index. Its fresh
+        // allocations are the schema lookup, copies of its keys, and Arc owners.
+        let width = self.headers.len();
+        let key_bytes = self.headers.iter().map(|name| name.len() as u128).sum::<u128>();
+        let owners = size_of::<Vec<String>>() + size_of::<HashMap<String, usize>>()
+            + size_of::<Index>() + 6 * size_of::<usize>();
+        live.check(width, map_bytes::<String, usize>(width) + key_bytes + owners as u128, "CSV frame schema")?;
         DataFrame::new(self.headers, columns, index)
     }
 }
 
+/// An unordered index needs both the current uniqueness table and the next
+/// table during a rehash. Ordered labels share the admitted column storage.
+fn admit_index(labels: &Column, live: &Live) -> Result<()> {
+    fn unordered<T: Ord>(mut pairs: impl Iterator<Item = (T, T)> + Clone) -> bool {
+        !pairs.clone().all(|(a, b)| a < b) && !pairs.all(|(a, b)| a > b)
+    }
+
+    let n = labels.len();
+    let bytes = match labels.view() {
+        ColumnView::I64(values, validity) if !validity.has_nulls() => {
+            unordered(values.windows(2).map(|w| (w[0], w[1]))).then(|| set_bytes::<&i64>(n))
+        }
+        ColumnView::Str(values, validity) if !validity.has_nulls() => {
+            let pairs = (1..n).map(|i| (values.get(i - 1), values.get(i)));
+            unordered(pairs).then(|| set_bytes::<&str>(n))
+        }
+        ColumnView::Datetime(values) if !values.contains(&datetime::NAT) => {
+            unordered(values.windows(2).map(|w| (w[0], w[1]))).then(|| set_bytes::<&i64>(n))
+        }
+        _ => None,
+    };
+    if let Some(bytes) = bytes {
+        live.check(n, bytes + bytes / 2 + 16, "CSV index label uniqueness")?;
+    }
+    Ok(())
+}
+
 /// A declared date column from its raw tokens (see [`CsvTable::into_frame`]).
-fn date_column(cells: &StrBuffer, parse: &DateParse, na: &HashSet<String>) -> Result<Column> {
+fn date_column(cells: &StrBuffer, parse: &DateParse, na: &HashSet<String>, live: &mut Live) -> Result<Column> {
     if let DateParse::Epoch(unit) = parse {
         datetime::validate_epoch_unit(unit)?;
     }
-    cells
-        .iter()
-        .map(|cell| {
-            // a missing-value token matches the cell as written; a blank cell is no date
-            let t = cell.trim();
-            if t.is_empty() || na.contains(cell) {
-                return Ok(datetime::NAT);
-            }
+    let mut values = live.vec(cells.len(), "CSV datetime values")?;
+    for cell in cells.iter() {
+        // Missing markers match the cell as written. Blank cells are also NaT.
+        let t = cell.trim();
+        let ns = if t.is_empty() || na.contains(cell) {
+            datetime::NAT
+        } else {
             match parse {
-                DateParse::Text(tz) => datetime::parse_cell_ns_in_tz(t, tz),
-                DateParse::Epoch(unit) => datetime::epoch_text_to_ns(t, unit),
+                DateParse::Text(tz) => datetime::parse_cell_ns_in_tz(t, tz)?,
+                DateParse::Epoch(unit) => datetime::epoch_text_to_ns(t, unit)?,
             }
-        })
-        .collect::<Result<Vec<i64>>>()
-        .map(Column::datetime)
+        };
+        values.push(ns);
+    }
+    live.retain(1, BUFFER_OWNER, "CSV datetime buffer owner")?;
+    Ok(Column::datetime(values))
 }
 
 /// Read a CSV file into a [`CsvTable`] (header + raw tokens), to be typed by
 /// [`CsvTable::into_frame`].
 pub fn read_csv_table(path: impl AsRef<Path>, opts: &ReadCsvOptions) -> Result<CsvTable> {
-    if !is_csv_delimiter(opts.delimiter) {
-        return Err(VolasError::Value("CSV delimiter must be a byte other than a quote or a line break".into()));
-    }
+    check_delimiter(opts.delimiter)?;
     let path = path.as_ref();
-    let na_set = build_na_set(opts);
-    let mut rdr = csv::ReaderBuilder::new()
-        .delimiter(opts.delimiter)
-        .has_headers(opts.has_header)
-        .from_path(path)
-        .map_err(|e| csv_error(e, path, &format!("cannot open CSV {path:?}")))?;
+    let reader = File::open(path).map_err(|error| VolasError::io(&error, path))?;
+    read_csv_table_at(reader, path, opts, MemoryBudget::host_default())
+}
 
-    // Resolve the header / column count up front so a data-less file still
-    // yields the right number of (empty) columns.
-    let (mut headers, blank_headers) = if opts.has_header {
-        let record = rdr.headers().map_err(|e| csv_error(e, path, "bad CSV header"))?;
-        (csv_column_names(record), record.iter().map(str::is_empty).collect())
+/// Read CSV from a stream using the same budget for decoding and typing.
+pub fn read_csv_table_from_reader(reader: impl std::io::Read, opts: &ReadCsvOptions, budget: MemoryBudget) -> Result<CsvTable> {
+    check_delimiter(opts.delimiter)?;
+    read_csv_table_at(reader, Path::new("<CSV stream>"), opts, budget)
+}
+
+fn check_delimiter(delimiter: u8) -> Result<()> {
+    if is_csv_delimiter(delimiter) {
+        return Ok(());
+    }
+    Err(VolasError::Value("CSV delimiter must be a byte other than a quote or a line break".into()))
+}
+
+fn read_csv_table_at(
+    reader: impl Read,
+    path: &Path,
+    opts: &ReadCsvOptions,
+    budget: MemoryBudget,
+) -> Result<CsvTable> {
+    let mut live = Live { budget, bytes: 0 };
+    let na = na_tokens(opts, &mut live)?;
+    let mut records = Records::new(reader, path, opts.delimiter, &mut live)?;
+    let context = if opts.has_header { "bad CSV header" } else { "bad CSV record" };
+    let (headers, blank_headers, cells) = if let Some(first) = records.next(&mut live, context)? {
+        let width = first.len();
+        let (headers, blanks) = if opts.has_header {
+            records::column_names(&first, &mut live)?
+        } else {
+            (records::positional_names(width, &mut live)?, Vec::new())
+        };
+        let mut cells = live.vec(width, "CSV raw columns")?;
+        live.check(width, width as u128 * size_of::<i64>() as u128, "CSV initial string offsets")?;
+        for _ in 0..width {
+            let builder = StrBufferBuilder::try_with_capacities(0, 0)?;
+            live.bytes += builder.capacity_bytes();
+            cells.push(builder);
+        }
+        if !opts.has_header {
+            append_record(&first, &mut cells, &mut live)?;
+        }
+        while let Some(record) = records.next(&mut live, "bad CSV record")? {
+            append_record(&record, &mut cells, &mut live)?;
+        }
+        (headers, blanks, cells)
     } else {
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), Vec::new())
     };
-    let mut ncol = headers.len();
-    let mut raw: Vec<StrBufferBuilder> = (0..ncol)
-        .map(|_| StrBufferBuilder::with_capacity(0)).collect();
-    let mut rec = csv::StringRecord::new();
-    while rdr.read_record(&mut rec)
-        .map_err(|e| csv_error(e, path, "bad CSV record"))?
-    {
-        if raw.is_empty() {
-            ncol = rec.len();
-            raw = (0..ncol).map(|_| StrBufferBuilder::with_capacity(0)).collect();
-        }
-        for (j, cells) in raw.iter_mut().enumerate() {
-            cells.push(rec.get(j).unwrap_or(""));
-        }
-    }
-
-    if !opts.has_header {
-        headers = (0..ncol).map(|i| i.to_string()).collect();
-    }
-    Ok(CsvTable { headers, blank_headers, cells: raw.into_iter().map(StrBufferBuilder::finish).collect(), na: na_set })
+    records.finish(&mut live);
+    Ok(CsvTable { headers, blank_headers, cells, na, live })
 }
 
-/// Disambiguate repeated names while preserving each explicit name's first column.
-fn csv_column_names(record: &csv::StringRecord) -> Vec<String> {
-    let suffixes: HashMap<_, _> = record
-        .iter()
-        .filter(|name| !name.is_empty())
-        .map(|name| (name, Cell::new(0)))
-        .collect();
-    let suffix_duplicate = |name: &str| {
-        let next = suffixes.get(name)?;
-        let mut suffix = next.get();
-        if suffix == 0 {
-            next.set(1);
-            return None;
-        }
-        // The final dot separates the base and suffix. Advancing each
-        // base's counter also keeps generated names unique.
-        loop {
-            let candidate = format!("{name}.{suffix}");
-            suffix += 1;
-            if !suffixes.contains_key(candidate.as_str()) {
-                next.set(suffix);
-                return Some(candidate);
-            }
-        }
-    };
-
-    let mut names: Vec<_> = record
-        .iter()
-        .map(|name| suffix_duplicate(name).unwrap_or_else(|| name.to_owned()))
-        .collect();
-    // Assign placeholders after explicit names, as pandas does. Each
-    // placeholder base is distinct and has no dot.
-    for (i, name) in names.iter_mut().enumerate() {
-        if name.is_empty() {
-            let placeholder = format!("Unnamed: {i}");
-            *name = suffix_duplicate(&placeholder).unwrap_or(placeholder);
-        }
+fn append_record(record: &records::Record<'_>, cells: &mut [StrBufferBuilder], live: &mut Live) -> Result<()> {
+    if record.len() != cells.len() {
+        return Err(VolasError::Value(format!(
+            "bad CSV record: found {} fields, expected {}", record.len(), cells.len()
+        )));
     }
-    names
+    for (builder, token) in cells.iter_mut().zip(record.iter()) {
+        let before = builder.capacity_bytes();
+        builder.try_push_in_budget(token, &live.budget, live.bytes)?;
+        live.bytes += builder.capacity_bytes() - before;
+    }
+    Ok(())
 }
 
-/// A CSV reader failure on `path`: the operating system's refusal of the file
-/// (missing, unreadable, a directory) is an I/O error carrying its error number; any
-/// other failure (malformed content) is a bad value, described by `what`.
-fn csv_error(error: csv::Error, path: &Path, what: &str) -> VolasError {
-    match error.kind() {
-        csv::ErrorKind::Io(io) => VolasError::io(io, path),
-        _ => VolasError::Value(format!("{what}: {error}")),
-    }
-}
-
-/// The effective set of missing-value tokens for these options.
-fn build_na_set(opts: &ReadCsvOptions) -> HashSet<String> {
-    let mut set = HashSet::new();
-    if opts.keep_default_na {
-        set.extend(DEFAULT_NA_VALUES.iter().map(|s| s.to_string()));
-    }
-    set.extend(opts.na_values.iter().cloned());
-    set
-}
-
-/// Parsed values for the still-possible column dtype. Only an integer prefix
-/// needs promotion; each token is parsed once for its chosen numeric candidate.
-/// Raw tokens stay in the compact string buffer for dates and late text fallback.
 enum Inferred {
     Pending,
-    Int(Vec<i64>),
-    Float(Vec<f64>),
-    Bool(Vec<bool>),
+    Int { float_exact: bool },
+    Float,
+    Bool,
     Text,
 }
 
-impl Inferred {
-    fn missing(&mut self) {
-        match self {
-            Self::Int(v) => v.push(0),
-            Self::Float(v) => v.push(f64::NAN),
-            Self::Bool(v) => v.push(false),
-            Self::Pending | Self::Text => {}
+fn decide_type(cells: &StrBuffer, na: &HashSet<String>, live: &mut Live) -> Result<(Inferred, bool, usize)> {
+    // The integer spelling of any finite f64 is at most 309 decimal digits.
+    let mut exact = live.string(309, "CSV float token scratch")?;
+    let mut inferred = Inferred::Pending;
+    let mut missing = false;
+    let mut dropped_bytes = 0;
+    for cell in cells.iter() {
+        if na.contains(cell) {
+            missing = true;
+            dropped_bytes += cell.len();
+            continue;
         }
+        let t = cell.trim();
+        inferred = match inferred {
+            Inferred::Pending | Inferred::Int { .. } => {
+                let prefix_exact = !matches!(inferred, Inferred::Int { float_exact: false });
+                if let Ok(value) = t.parse::<i64>() {
+                    Inferred::Int { float_exact: prefix_exact && i64_to_f64_exact(value).is_some() }
+                } else if prefix_exact && float_token(t, &mut exact).is_some() {
+                    Inferred::Float
+                } else if matches!(inferred, Inferred::Pending) && boolean_token(t).is_some() {
+                    Inferred::Bool
+                } else {
+                    Inferred::Text
+                }
+            }
+            Inferred::Float if float_token(t, &mut exact).is_some() => Inferred::Float,
+            Inferred::Bool if boolean_token(t).is_some() => Inferred::Bool,
+            _ => Inferred::Text,
+        };
+    }
+    live.release(exact.capacity() as u128);
+    Ok((inferred, missing, dropped_bytes))
+}
+
+fn boolean_token(t: &str) -> Option<bool> {
+    if t.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if t.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
     }
 }
 
-/// Promote parsed integers without reparsing their tokens. An integer the float
-/// cannot hold instead selects text; a negative zero token keeps its float sign.
-fn float_prefix(ints: &[i64], cells: &StrBuffer, valid: &Validity) -> Option<Vec<f64>> {
-    let mut out = Vec::with_capacity(cells.len());
-    for (i, &x) in ints.iter().enumerate() {
-        out.push(if !valid.is_valid(i) {
-            f64::NAN
-        } else if x == 0 && cells.get(i).trim().starts_with('-') {
-            -0.0
-        } else {
-            i64_to_f64_exact(x)?
-        });
+fn token_validity(cells: &StrBuffer, na: &HashSet<String>, missing: bool, live: &mut Live) -> Result<Validity> {
+    if !missing {
+        return Ok(Validity::dense());
     }
-    Some(out)
+    let n = cells.len();
+    let bytes = n.div_ceil(64) as u128 * size_of::<u64>() as u128 + BUFFER_OWNER + VALIDITY_OWNER;
+    live.retain(n, bytes, "CSV validity")?;
+    Validity::from_valid_iter(n, cells.iter().map(|cell| !na.contains(cell)))
 }
 
-/// Infer i64 -> f64 -> bool -> str, preserving the original untrimmed strings
-/// on fallback. The final numeric vector is built as the tokens are inspected;
-/// no validation pass followed by a second parse of every token.
-fn infer_column(cells: StrBuffer, na: &HashSet<String>) -> Result<Column> {
+/// Decide from the raw tokens before allocating the winning buffer. Text is
+/// transferred unchanged unless missing tokens have payloads to remove.
+fn infer_column_in_budget(
+    cells: StrBuffer, na: &HashSet<String>, live: &mut Live, raw_bytes: u128,
+) -> Result<Column> {
     let n = cells.len();
     if n == 0 {
         return Column::from_str_buffer(cells, Validity::dense());
     }
-    let mut inferred = Inferred::Pending;
-    let mut valid = Validity::dense();
-    let mut exact = String::new();
-    for (i, cell) in cells.iter().enumerate() {
-        // A missing-value token matches the cell as written (pandas): whitespace is
-        // data, so `" "` is a string, and only a number / bool is read trimmed.
-        let t = cell.trim();
-        if na.contains(cell) {
-            valid.set(i, n, false)?;
-            inferred.missing();
-            continue;
+    let (inferred, missing, dropped_bytes) = decide_type(&cells, na, live)?;
+    let column = match inferred {
+        Inferred::Int { .. } => {
+            let valid = token_validity(&cells, na, missing, live)?;
+            let mut values = live.vec(n, "CSV integer values")?;
+            values.extend(cells.iter().enumerate().map(|(i, cell)| {
+                if valid.is_valid(i) { cell.trim().parse().expect("classified integer") } else { 0 }
+            }));
+            live.retain(1, BUFFER_OWNER, "CSV integer buffer owner")?;
+            Column::i64_with(values, valid)?
         }
-        let boolean = || {
-            if t.eq_ignore_ascii_case("true") { Some(true) }
-            else if t.eq_ignore_ascii_case("false") { Some(false) }
-            else { None }
-        };
-        inferred = match inferred {
-            Inferred::Pending => {
-                if let Ok(x) = t.parse::<i64>() {
-                    let mut v = Vec::with_capacity(n);
-                    v.resize(i, 0);
-                    v.push(x);
-                    Inferred::Int(v)
-                } else if let Some(x) = float_token(t, &mut exact) {
-                    let mut v = Vec::with_capacity(n);
-                    v.resize(i, f64::NAN);
-                    v.push(x);
-                    Inferred::Float(v)
-                } else if let Some(b) = boolean() {
-                    let mut v = Vec::with_capacity(n);
-                    v.resize(i, false);
-                    v.push(b);
-                    Inferred::Bool(v)
-                } else {
-                    Inferred::Text
-                }
-            }
-            Inferred::Int(mut v) => {
-                if let Ok(x) = t.parse::<i64>() {
-                    v.push(x);
-                    Inferred::Int(v)
-                } else if let Some(x) = float_token(t, &mut exact) {
-                    match float_prefix(&v, &cells, &valid) {
-                        Some(mut floats) => { floats.push(x); Inferred::Float(floats) }
-                        None => Inferred::Text,
-                    }
-                } else {
-                    Inferred::Text
-                }
-            }
-            Inferred::Float(mut v) => match float_token(t, &mut exact) {
-                Some(x) => { v.push(x); Inferred::Float(v) }
-                None => Inferred::Text,
-            },
-            Inferred::Bool(mut v) => match boolean() {
-                Some(x) => { v.push(x); Inferred::Bool(v) }
-                None => Inferred::Text,
-            },
-            Inferred::Text => Inferred::Text,
-        };
-    }
-    match inferred {
-        Inferred::Int(v) => Column::i64_with(v, valid),
-        Inferred::Pending => Ok(Column::f64(vec![f64::NAN; n])),
-        Inferred::Float(v) => Ok(Column::f64(v)),
-        Inferred::Bool(v) => Column::bool_with(v, valid),
+        Inferred::Float | Inferred::Pending => {
+            let mut values = live.vec(n, "CSV float values")?;
+            values.extend(cells.iter().map(|cell| {
+                if na.contains(cell) { f64::NAN } else { cell.trim().parse().expect("classified float") }
+            }));
+            live.retain(1, BUFFER_OWNER, "CSV float buffer owner")?;
+            Column::f64(values)
+        }
+        Inferred::Bool => {
+            let valid = token_validity(&cells, na, missing, live)?;
+            let mut values = live.vec(n, "CSV boolean values")?;
+            values.extend(cells.iter().enumerate().map(|(i, cell)| {
+                valid.is_valid(i) && boolean_token(cell.trim()).expect("classified boolean")
+            }));
+            live.retain(1, BUFFER_OWNER, "CSV boolean buffer owner")?;
+            Column::bool_with(values, valid)?
+        }
         Inferred::Text => {
-            // Keep the original text, but normalize missing payloads to the same
-            // empty spans as the nullable string constructor.
-            let cells = if valid.has_nulls() {
-                cells.iter().enumerate().map(|(i, s)| if valid.is_valid(i) { s } else { "" }).collect()
-            } else {
-                cells
-            };
-            Column::from_str_buffer(cells, valid)
+            let valid = token_validity(&cells, na, missing, live)?;
+            if dropped_bytes == 0 {
+                return Column::from_str_buffer(cells, valid);
+            }
+            let payload = cells.buffers().1.len() - dropped_bytes;
+            let bytes = (n as u128 + 1) * size_of::<i64>() as u128 + payload as u128 + 2 * BUFFER_OWNER;
+            live.retain(n, bytes, "CSV rewritten text")?;
+            let mut rewritten = StrBufferBuilder::try_with_capacities(n, payload)?;
+            for (i, cell) in cells.iter().enumerate() {
+                rewritten.push(if valid.is_valid(i) { cell } else { "" });
+            }
+            Column::from_str_buffer(rewritten.finish(), valid)?
         }
-    }
+    };
+    drop(cells);
+    live.release(raw_bytes);
+    Ok(column)
+}
+
+#[cfg(test)]
+fn build_na_set(opts: &ReadCsvOptions) -> HashSet<String> {
+    na_tokens(opts, &mut Live { budget: MemoryBudget::host_default(), bytes: 0 }).unwrap()
+}
+
+#[cfg(test)]
+fn infer_column(cells: StrBuffer, na: &HashSet<String>) -> Result<Column> {
+    let raw_bytes = cells.storage_bytes() + 2 * BUFFER_OWNER;
+    let mut live = Live { budget: MemoryBudget::host_default(), bytes: raw_bytes + na_bytes(na) };
+    infer_column_in_budget(cells, na, &mut live, raw_bytes)
 }
 
 /// A present cell as the float64 it denotes, or `None` when it is not a number

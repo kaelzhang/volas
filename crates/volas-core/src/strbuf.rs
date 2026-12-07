@@ -565,12 +565,53 @@ impl StrBufferBuilder {
         self.push(s);
         Ok(())
     }
+
+    /// Bytes reserved for the offsets and UTF-8 data, including spare capacity.
+    pub fn capacity_bytes(&self) -> u128 {
+        self.offsets.capacity() as u128 * std::mem::size_of::<i64>() as u128
+            + self.data.capacity() as u128
+    }
+
+    /// Grow into a caller's streaming budget. `live_bytes` includes the
+    /// builder's current capacities and all other live working buffers.
+    pub fn try_push_in_budget(
+        &mut self,
+        s: &str,
+        budget: &crate::MemoryBudget,
+        live_bytes: u128,
+    ) -> Result<()> {
+        let before = self.capacity_bytes();
+        reserve_streaming(&mut self.offsets, 1, budget, live_bytes, "string offsets")?;
+        let live_bytes = live_bytes + (self.capacity_bytes() - before);
+        reserve_streaming(&mut self.data, s.len(), budget, live_bytes, "string bytes")?;
+        self.push(s);
+        Ok(())
+    }
+
     pub fn finish(self) -> StrBuffer {
         StrBuffer {
             offsets: Buffer::from_vec(self.offsets),
             data: Buffer::from_vec(self.data),
         }
     }
+}
+
+fn reserve_streaming<T>(
+    values: &mut Vec<T>,
+    additional: usize,
+    budget: &crate::MemoryBudget,
+    live_bytes: u128,
+    role: &'static str,
+) -> Result<()> {
+    let len = values.len();
+    let required = len.checked_add(additional)
+        .ok_or_else(|| crate::materialization::reservation_error(additional, role))?;
+    if required > values.capacity() {
+        let target = required.max(values.capacity().saturating_mul(2));
+        budget.check_transient(target, live_bytes + target as u128 * std::mem::size_of::<T>() as u128, role)?;
+        crate::reserve_row_storage(target - len, role, |n| values.try_reserve_exact(n))?;
+    }
+    Ok(())
 }
 
 impl PartialEq for StrBuffer {
