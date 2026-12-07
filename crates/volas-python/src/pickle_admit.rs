@@ -131,7 +131,13 @@ enum NumpyHold<'py, T: Plain> {
 }
 
 /// Zero-copy read-only view over a 1-D NumPy array of `T` (native regular,
-/// strided, unaligned, or byte-swapped). Safe to read while no Python code runs.
+/// strided, unaligned, or byte-swapped).
+///
+/// Invariant: while a view is alive, nothing may call an API that can run Python code —
+/// a dict lookup (`PyDict_GetItem` runs a colliding key's `__eq__` / `__hash__`),
+/// `extract`, `getattr`, a method call. Python code can reallocate the array's buffer
+/// (`ndarray.resize(..., refcheck=False)`), which the NumPy borrow does not prevent:
+/// read every Python input first, then take the view, read it, and drop it.
 pub(crate) struct NumpyView<'py, T: Plain> {
     _hold: NumpyHold<'py, T>,
     data: *const u8,
@@ -633,13 +639,20 @@ impl<'py> IndexPlan<'py> {
                 Ok(IndexPlan(IndexPlanKind::Str { name, scan }))
             }
             "datetime" => {
+                // A dict lookup can run a colliding key's `__eq__`, and parsing a zone runs
+                // Python: both happen while no view of the labels' buffer is alive. The
+                // labels are charged before the zone is parsed, then viewed again to scan.
                 let array = entry(state, "labels")?;
-                let view = NumpyView::<i64>::inspect(&array)?
-                    .ok_or_else(|| malformed("the index labels are not a 1-D int64 array"))?;
-                let len = view.len();
+                let tz_state = entry(state, "tz")?;
+                let len = NumpyView::<i64>::inspect(&array)?
+                    .ok_or_else(|| malformed("the index labels are not a 1-D int64 array"))?
+                    .len();
                 budget.charge(len, len as u128 * 8, "NumPy values")?;
                 volas_core::admit_rows(len).map_err(pyerr)?;
-                let tz = tz_from_state(state.py(), &entry(state, "tz")?)?;
+                let tz = tz_from_state(state.py(), &tz_state)?;
+                let view = NumpyView::<i64>::inspect(&array)?
+                    .ok_or_else(|| malformed("the index labels are not a 1-D int64 array"))?;
+                require_unchanged(view.len(), len)?;
                 let bad = match view.as_slice() {
                     Some(labels) => first_invalid_datetime(labels.iter().copied()),
                     None => first_invalid_datetime(view.iter()),

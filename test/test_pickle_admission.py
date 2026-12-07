@@ -790,3 +790,53 @@ def test_lead_rows_admission_rejects_invalid_and_mismatched_extents():
 
 
 
+
+
+# --- a state lookup that runs Python while the index labels are viewed ----------------
+
+COLLIDING_TZ_KEY = r'''
+import numpy as np, pandas as pd, volas_rs
+from volas import DataFrame
+rows = 100_000
+frame = DataFrame.from_pandas(pd.DataFrame(
+    {{'close': np.zeros(rows)}}, index=pd.date_range('2024-01-01', periods=rows, freq='s')))
+state = dict(frame.__reduce__()[1][0])
+labels = np.array(state['index']['labels'], copy=True)     # owns its buffer
+compared = []
+
+class Colliding:
+    """A key hashing like "tz": looking "tz" up compares it, running `__eq__`."""
+    def __hash__(self):
+        return hash('tz')
+    def __eq__(self, other):
+        compared.append(other)
+        if len(compared) == {fire_at}:
+            labels.resize({new_rows}, refcheck=False)    # frees the buffer the labels were in
+        return False
+
+index = {{Colliding(): 0}}
+index.update((key, labels if key == 'labels' else value) for key, value in state['index'].items())
+try:
+    back = volas_rs._unpickle({{**state, 'index': index}})
+except ValueError as refused:
+    print('refused:', refused)
+else:
+    print('read:', len(back), 'rows')
+'''
+
+
+SHRUNK = 'refused: column "close" has length 100000 but frame height is 1'
+# grown by NumPy's resize: the new labels are zeros (1970-01-01) after the 2024 instants
+GROWN = ('refused: a DatetimeIndex must be strictly increasing (monotonic, time-sorted); '
+         'sort the rows by time first')
+
+
+@pytest.mark.parametrize(('fire_at', 'new_rows', 'outcome'), [(1, 1, SHRUNK), (2, 1, SHRUNK), (2, 4_000_000, GROWN)])
+def test_a_state_lookup_that_reallocates_the_index_labels_never_reads_the_freed_buffer(fire_at, new_rows, outcome):
+    # The datetime index labels must not be viewed while the "tz" entry is looked up: the
+    # colliding key's `__eq__` shrinks or grows them, moving their buffer. Viewed across
+    # that lookup the process reads the freed buffer or aborts on NumPy's borrow table.
+    probe = COLLIDING_TZ_KEY.format(fire_at=fire_at, new_rows=new_rows)
+    done = subprocess.run([sys.executable, '-c', probe], capture_output=True, text=True, timeout=300, cwd=ROOT)
+    assert done.returncode == 0, (done.returncode, done.stderr[-400:])
+    assert done.stdout.strip() == outcome
