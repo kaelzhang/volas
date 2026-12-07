@@ -386,7 +386,7 @@ fn stage_step_cold<C: Recurrence>(
     let bytes = StateBuffer::stage_bytes::<ResumeSession<C>>(next, 0)?;
     let mut storage = match workspace {
         Some(workspace) => StateWorkspace::admit_in(&mut workspace.state_credit("live continuation state", resident, bytes)?)?,
-        None => StateWorkspace::admit("live continuation state", resident, bytes, &mut MemoryBudget::host_default())?,
+        None => StateWorkspace::admit_host("live continuation state", resident, bytes)?,
     };
     let staged = StateBuffer::stage_live(next, 0, &mut storage, |_| session)?;
     Ok(Some(advance_row(session.codec, &mut staged.live, values)))

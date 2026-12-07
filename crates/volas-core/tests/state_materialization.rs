@@ -297,6 +297,19 @@ fn frozen_words_keep_their_full_charge_until_the_last_owner_drops() {
 }
 
 #[test]
+fn frozen_endpoints_without_a_caller_budget_share_one_account() {
+    let words = [Some(vec![-0.0]), Some(vec![2.0])];
+    ALLOCATIONS.set(Allocations::default());
+    let pair = StateBuffer::word_pair(words, 0).unwrap();
+    let measured = ALLOCATIONS.replace(Allocations::default());
+    let [after, before] = pair;
+    assert_eq!(after.unwrap().words().unwrap()[0].to_bits(), (-0.0f64).to_bits());
+    assert_eq!(before.unwrap().words(), Some(&[2.0][..]));
+    // Two state holders and their shared account. The payloads already exist.
+    assert_eq!(measured.count, 3);
+}
+
+#[test]
 fn failed_checkpoint_header_allocation_does_not_replace_the_old_checkpoint() {
     use volas_core::{Checkpoint, Column, DataFrame, Reach};
     use volas_core::dataframe::History;
@@ -488,10 +501,14 @@ fn an_external_checkpoint_pair_borrows_one_backing_block_during_the_copy() {
     let values = Arc::new(vec![1.0, -0.0, 3.0]);
     let after = StateWords::from_shared(values.clone(), 1..3).unwrap().unwrap();
     let before = StateWords::from_shared(values, 0..1).unwrap().unwrap();
+    ALLOCATIONS.set(Allocations::default());
     let (after, before) = StateWords::copy_pair(&after, Some(&before)).unwrap();
+    let measured = ALLOCATIONS.replace(Allocations::default());
     assert_eq!(after[0].to_bits(), (-0.0f64).to_bits());
     assert_eq!(after[1], 3.0);
     assert_eq!(before, Some(vec![1.0]));
+    // Only the two returned vectors outlive the call.
+    assert_eq!(measured.count, 2);
 }
 
 #[test]

@@ -5,7 +5,8 @@ use std::ops::{Deref, Range};
 use std::sync::Arc;
 
 use crate::materialization::{
-    state::{share_bytes, StateCharge, StateReservation, StateShare}, AdmittedWorkspace, MemoryBudget, StateWorkspace,
+    state::{share_bytes, StateCharge, StateReservation, StateShare}, AdmittedWorkspace, BufferKind, Lifetime,
+    MaterializationPlan, MemoryBudget, SharingMode, StateWorkspace,
 };
 use crate::{Result, VolasError};
 
@@ -62,8 +63,8 @@ impl StateWords {
         }
         let count = range.len();
         let bytes = count as u128 * 8 + Self::OWNED_HEADER_BYTES;
-        let mut workspace = StateWorkspace::admit(
-            "checkpoint snapshots", words.capacity() as u128 * 8, bytes, &mut MemoryBudget::host_default(),
+        let mut workspace = StateWorkspace::admit_host(
+            "checkpoint snapshots", words.capacity() as u128 * 8, bytes,
         )?;
         let mut reservation = workspace.claim(count, bytes)?;
         let mut copy = reservation.alloc_vec(count)?;
@@ -79,17 +80,31 @@ impl StateWords {
     /// Copy two checkpoint endpoints for a caller that owns the returned vectors.
     #[doc(hidden)]
     pub fn copy_pair(after: &Self, before: Option<&Self>) -> Result<(Vec<f64>, Option<Vec<f64>>)> {
+        const ROLE: &str = "checkpoint replay words";
         let resident = after.allocated_bytes() + before.filter(|words| words.identity() != after.identity())
             .map_or(0, Self::allocated_bytes);
-        let bytes = (after.len() as u128 + before.map_or(0, |words| words.len()) as u128) * 8;
-        let mut workspace = StateWorkspace::admit("checkpoint replay words", resident, bytes, &mut MemoryBudget::host_default())?;
-        let mut reservation = workspace.claim(2, bytes)?;
-        let mut copy = |source: &Self| -> Result<Vec<f64>> {
-            let mut words = reservation.alloc_vec(source.len())?;
+        let mut plan = MaterializationPlan::new(ROLE, 1);
+        let mut plan_copy = |source: &Self| {
+            plan.push(
+                BufferKind::RawWords { count: source.len(), elem_bytes: size_of::<f64>() },
+                SharingMode::Owned,
+                Lifetime::Persistent,
+            )
+        };
+        let after_slot = plan_copy(after);
+        let before_slot = before.map(&mut plan_copy);
+        let mut budget = MemoryBudget::host_default();
+        budget.charge_persistent(1, resident, ROLE)?;
+        let mut admitted = plan.admit(&mut budget)?;
+        let mut copy = |source: &Self, slot| -> Result<Vec<f64>> {
+            let mut words = admitted.alloc_vec(slot, source.len())?;
             words.extend_from_slice(source);
             Ok(words)
         };
-        Ok((copy(after)?, before.map(copy).transpose()?))
+        let after = copy(after, after_slot)?;
+        let before = before.zip(before_slot).map(|(source, slot)| copy(source, slot)).transpose()?;
+        admitted.finish();
+        Ok((after, before))
     }
 }
 
@@ -101,8 +116,8 @@ impl TryFrom<Vec<f64>> for StateWords {
             let len = words.len();
             // Move the payload only into an admitted block of its used size.
             let bytes = len as u128 * 8 + Self::OWNED_HEADER_BYTES;
-            let mut workspace = StateWorkspace::admit(
-                "checkpoint snapshots", words.capacity() as u128 * 8, bytes, &mut MemoryBudget::host_default(),
+            let mut workspace = StateWorkspace::admit_host(
+                "checkpoint snapshots", words.capacity() as u128 * 8, bytes,
             )?;
             let mut reservation = workspace.claim(len, bytes)?;
             let mut copy = reservation.alloc_vec(len)?;
@@ -112,9 +127,7 @@ impl TryFrom<Vec<f64>> for StateWords {
         }
         let len = words.len();
         let bytes = Self::OWNED_HEADER_BYTES + words.capacity() as u128 * 8;
-        let mut workspace = StateWorkspace::admit(
-            "checkpoint snapshots", 0, bytes, &mut MemoryBudget::host_default(),
-        )?;
+        let mut workspace = StateWorkspace::admit_host("checkpoint snapshots", 0, bytes)?;
         let mut reservation = workspace.claim(len, bytes)?;
         reservation.adopt_vec(&words)?;
         let point = Self::owned(reservation.share(words)?, 0..len);
