@@ -2,12 +2,19 @@
 
 use std::cmp::Ordering;
 
+use volas_numeric::{exact::SliceSum, product::ScaledProduct};
+
+use crate::dtype::DType;
 use crate::error::Result;
+use crate::materialization::{reserve_row_storage, MemoryBudget};
 use crate::numeric::{overflow, Numeric};
 
 /// Cumulative sum (pandas `cumsum`, skipna=True), dtype-preserving; an integer
 /// overflow is an error.
 pub fn cumsum<T: Numeric>(v: &[T]) -> Result<Vec<T>> {
+    if T::DTYPE.is_float() {
+        return float_cumsum(v, &MemoryBudget::host_default());
+    }
     running(v, T::ZERO, T::checked_add, "cumsum")
 }
 
@@ -79,19 +86,90 @@ pub fn abs<T: Numeric>(v: &[T]) -> Result<Vec<T>> {
 /// Cumulative product (pandas `cumprod`, skipna=True), dtype-preserving; an
 /// integer overflow is an error.
 pub fn cumprod<T: Numeric>(v: &[T]) -> Result<Vec<T>> {
+    if T::DTYPE.is_float() {
+        return Ok(float_running(v, ScaledProduct::default(), ScaledProduct::multiply, product_value::<T>).collect());
+    }
     running(v, T::ONE, T::checked_mul, "cumprod")
 }
 
 /// Missing-skipping sum (`0` when empty / all-missing, matching pandas),
 /// dtype-preserving (i64 sums in i64); an integer overflow is an error.
 pub fn sum<T: Numeric>(v: &[T]) -> Result<T> {
+    if T::DTYPE.is_float() {
+        return float_sum(v, &MemoryBudget::host_default());
+    }
     fold(v.iter().copied().filter(|x| !x.is_missing()), T::ZERO, T::checked_add, "sum")
+}
+
+/// One exact floating accumulator lives beside the output while the column runs.
+pub(crate) fn sum_scratch_bytes(dtype: DType, rows: usize) -> u128 {
+    if dtype.is_float() && rows != 0 { size_of::<SliceSum>() as u128 } else { 0 }
+}
+
+fn float_sum<T: Numeric>(v: &[T], budget: &MemoryBudget) -> Result<T> {
+    if v.is_empty() {
+        return Ok(T::ZERO);
+    }
+    budget.check_transient(v.len(), sum_scratch_bytes(T::DTYPE, v.len()), "floating sum bytes")?;
+    Ok(float_fold(v, SliceSum::default(), SliceSum::add, sum_value::<T>))
+}
+
+fn float_cumsum<T: Numeric>(v: &[T], budget: &MemoryBudget) -> Result<Vec<T>> {
+    let mut out = Vec::new();
+    let rows = v.len();
+    if rows == 0 {
+        return Ok(out);
+    }
+    let bytes = (rows as u128).saturating_mul(size_of::<T>() as u128);
+    budget.check_transient(rows, bytes.saturating_add(sum_scratch_bytes(T::DTYPE, rows)), "floating cumsum bytes")?;
+    reserve_row_storage(rows, "floating cumsum rows", |n| out.try_reserve_exact(n))?;
+    out.extend(float_running(v, SliceSum::default(), SliceSum::add, sum_value::<T>));
+    Ok(out)
 }
 
 /// Missing-skipping product (`1` when empty / all-missing, matching pandas),
 /// dtype-preserving; an integer overflow is an error.
 pub fn prod<T: Numeric>(v: &[T]) -> Result<T> {
+    if T::DTYPE.is_float() {
+        return Ok(float_fold(v, ScaledProduct::default(), ScaledProduct::multiply, product_value::<T>));
+    }
     fold(v.iter().copied().filter(|x| !x.is_missing()), T::ONE, T::checked_mul, "prod")
+}
+
+fn float_fold<T: Numeric, A>(
+    v: &[T],
+    mut acc: A,
+    advance: impl Fn(&mut A, f64),
+    read: impl Fn(&A) -> f64,
+) -> T {
+    for &x in v.iter().filter(|x| !x.is_missing()) {
+        advance(&mut acc, x.to_f64());
+    }
+    T::try_from_f64(read(&acc)).expect("a floating result fits its own dtype")
+}
+
+fn float_running<'a, T: Numeric, A: 'a>(
+    v: &'a [T],
+    mut acc: A,
+    advance: impl Fn(&mut A, f64) + 'a,
+    read: impl Fn(&A) -> f64 + 'a,
+) -> impl Iterator<Item = T> + 'a {
+    v.iter().map(move |&x| {
+        if x.is_missing() {
+            x
+        } else {
+            advance(&mut acc, x.to_f64());
+            T::try_from_f64(read(&acc)).expect("a floating result fits its own dtype")
+        }
+    })
+}
+
+fn sum_value<T: Numeric>(sum: &SliceSum) -> f64 {
+    if T::DTYPE == DType::F32 { f64::from(sum.total_f32()) } else { sum.total() }
+}
+
+fn product_value<T: Numeric>(product: &ScaledProduct) -> f64 {
+    if T::DTYPE == DType::F32 { f64::from(product.total_f32()) } else { product.total() }
 }
 
 /// The checked reduction behind `sum` / `prod`, over already-present values (the
@@ -253,6 +331,40 @@ mod tests {
         assert!(abs(&[i64::MIN]).is_err());
         assert_eq!(abs(&[-2_i64, 3]).unwrap(), vec![2, 3]);
         assert!(eq(&abs(&[-2.0, nan()]).unwrap(), &[2.0, nan()]));
+    }
+
+    #[test]
+    fn floating_sum_and_cumsum_admit_the_co_resident_peak() {
+        use crate::{Column, ColumnOp, ColumnOpPlan, VolasError};
+
+        let separated: Vec<_> = (0..17).map(|i| 2f64.powi(60 * i)).collect();
+        let huge = 2f64.powi(1023);
+        for (values, expected) in [(separated, 2f64.powi(960)), (vec![huge; 2], f64::INFINITY)] {
+            let input = Column::f64(values.clone());
+            let before = input.clone();
+            let scratch = size_of::<SliceSum>() as u64;
+            let output = (values.len() * size_of::<f64>()) as u64;
+            let cap = |bytes| MemoryBudget::with_cap(Some(bytes));
+            let plan = || ColumnOpPlan::for_columns(std::slice::from_ref(&input), ColumnOp::CumSum, "cumsum");
+
+            assert_eq!(float_sum(&values, &cap(scratch)), Ok(expected));
+            assert!(matches!(float_sum(&values, &cap(scratch - 1)), Err(VolasError::Memory(_))));
+            assert_eq!(plan().peak_bytes(), u128::from(scratch + output));
+            let mut too_small = cap(scratch + output - 1);
+            assert!(matches!(plan().admit(&mut too_small), Err(VolasError::Memory(_))));
+            assert!(matches!(float_cumsum(&values, &too_small), Err(VolasError::Memory(_))));
+            assert_eq!(too_small.committed(), 0);
+
+            let mut exact = cap(scratch + output);
+            let mut admitted = plan().admit(&mut exact).unwrap();
+            let result = Column::f64(float_cumsum(&values, &cap(scratch + output)).unwrap());
+            admitted.record_output(0, &input, &result);
+            admitted.finish();
+            assert_eq!(exact.committed(), u128::from(output));
+            assert_eq!(result.get_f64(values.len() - 1), expected);
+            assert_eq!(before.to_f64_vec(), input.to_f64_vec());
+            assert_eq!(input.to_f64_vec().unwrap(), values);
+        }
     }
 
     #[test]

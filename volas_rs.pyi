@@ -189,6 +189,8 @@ class Series:
     # (float32 for a float32 column); a datetime column's min / max is a Timestamp.
     # `axis` / `dtype` / `out` are what NumPy's functions pass (`np.sum(s)`); `ddof`
     # is the delta degrees of freedom (`np.std(s)` passes 0).
+    # Float sum/cumsum round exact totals. Float prod/cumprod retain their
+    # binary exponent through intermediate overflow and underflow.
     # Whole-column central moments keep the mean's residual. Variance and
     # covariance recover out-of-range intermediates. A retained infinity yields NaN.
     def mean(self, axis: _Axis = ..., dtype: None = ..., out: None = ..., keepdims: Literal[False] = ...) -> np.float64 | np.float32: ...

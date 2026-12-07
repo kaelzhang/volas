@@ -120,6 +120,123 @@ fn terms(seed: u64, n: usize) -> Vec<f64> {
 }
 
 #[test]
+fn float32_total_keeps_the_tie_breaker_after_widening() {
+    let mut sum = Exact::default();
+    for value in [f64::MAX, f64::MAX, -f64::MAX, -f64::MAX, 1.0, 2f64.powi(-24), 2f64.powi(-100)] {
+        sum.add(value);
+    }
+    assert_eq!(sum.total(), 1.0 + 2f64.powi(-24));
+    assert_eq!(sum.total_f32(), 1.0_f32.next_up());
+}
+
+#[test]
+fn float32_wide_midpoints_keep_residuals_below_binary64() {
+    let tiny = f64::from_bits(1);
+    for (lower_bits, midpoint) in [
+        (0x3f00_0000, 0.5 + 2f64.powi(-25)),
+        (0x3d80_0001, 2f64.powi(-4) + 3.0 * 2f64.powi(-28)),
+        (0x0080_0000, 2f64.powi(-126) + 2f64.powi(-150)),
+        (0, 2f64.powi(-150)),
+    ] {
+        for sign in [1.0, -1.0] {
+            for residual in [-1.0, 0.0, 1.0] {
+                let nearest = match residual {
+                    -1.0 => lower_bits,
+                    1.0 => lower_bits + 1,
+                    _ => lower_bits + (lower_bits & 1),
+                };
+                let expected = f32::from_bits(nearest).copysign(sign as f32);
+
+                let mut added = Exact::default();
+                for x in [f64::MAX, f64::MAX, -f64::MAX, -f64::MAX, midpoint * sign, tiny * residual * sign] {
+                    added.add(x);
+                }
+                assert_eq!(added.total_f32().to_bits(), expected.to_bits(), "add {midpoint} {sign} {residual}");
+
+                let mut product = Exact::default();
+                product.add_product(midpoint, sign);
+                product.add_product(tiny, tiny * residual * sign);
+                assert_eq!(product.total_f32().to_bits(), expected.to_bits(), "product {midpoint} {sign} {residual}");
+
+                let mut wide = Exact::default();
+                wide.add_wide_product(Wide::of(midpoint), Wide::of(sign));
+                wide.add_wide_product(Wide::new(residual * sign, -4096), Wide::of(1.0));
+                assert_eq!(wide.total_f32().to_bits(), expected.to_bits(), "wide product {midpoint} {sign} {residual}");
+            }
+        }
+    }
+}
+
+#[test]
+fn float32_total_rounds_narrow_and_special_sums() {
+    let mut sum = Exact::default();
+    sum.add(1.0 + 2f64.powi(-24));
+    sum.add(f64::from_bits(1));
+    assert_eq!(sum.total_f32(), 1.0f32.next_up());
+    sum.add(f64::INFINITY);
+    assert_eq!(sum.total_f32(), f32::INFINITY);
+    sum.add(f64::NEG_INFINITY);
+    assert!(sum.total_f32().is_nan());
+}
+
+#[test]
+fn slice_sums_round_both_precisions_at_their_boundaries() {
+    let tiny = f64::from_bits(1);
+    for sign in [1.0, -1.0] {
+        for residual in [-1.0, 0.0, 1.0] {
+            let mut sum = SliceSum::default();
+            for value in [f64::MAX, f64::MAX, -f64::MAX, -f64::MAX, 1.0, 2f64.powi(-53), tiny * residual] {
+                sum.add(value * sign);
+            }
+            let expected = if residual > 0.0 { 1.0f64.next_up() } else { 1.0 };
+            assert_eq!(sum.total(), expected * sign);
+
+            let overflow_midpoint = 2f64.powi(128) - 2f64.powi(103);
+            for (lower, midpoint) in [(0.0_f32, 2f64.powi(-150)), (f32::MAX, overflow_midpoint)] {
+                let mut sum = SliceSum::default();
+                sum.add(midpoint * sign);
+                sum.add(tiny * residual * sign);
+                let expected = if residual >= 0.0 && (residual > 0.0 || lower == f32::MAX) {
+                    lower.next_up()
+                } else {
+                    lower
+                };
+                assert_eq!(sum.total_f32().to_bits(), expected.copysign(sign as f32).to_bits());
+            }
+        }
+        let mut sum = SliceSum::default();
+        for value in [f64::MAX, 2f64.powi(970), -tiny] {
+            sum.add(sign * value);
+        }
+        assert_eq!(sum.total(), sign * f64::MAX);
+        sum.add(sign * tiny);
+        assert_eq!(sum.total(), sign * f64::INFINITY);
+    }
+}
+
+#[test]
+fn slice_sums_preserve_exact_zero_signs() {
+    let mut slice = SliceSum::default();
+    let mut exact = Exact::default();
+    for x in [-0.0, -0.0, 0.0, 1.0, -1.0, -0.0] {
+        slice.add(x);
+        exact.add(x);
+        assert_eq!(slice.total().to_bits(), exact.total().to_bits());
+        assert_eq!(slice.total_f32().to_bits(), exact.total_f32().to_bits());
+    }
+}
+
+#[test]
+fn slice_sums_accumulate_infinities_separately() {
+    let mut slice = SliceSum::default();
+    slice.add(f64::INFINITY);
+    slice.add(-f64::MAX);
+    assert_eq!(slice.total(), f64::INFINITY);
+    slice.add(f64::NEG_INFINITY);
+    assert!(slice.total_f32().is_nan());
+}
+
+#[test]
 fn exact_sums_are_correctly_rounded() {
     for seed in 0..400 {
         let t = terms(seed, 1 + (seed as usize % 37));
