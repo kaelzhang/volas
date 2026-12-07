@@ -380,7 +380,7 @@ impl PyDataFrame {
         let df = &self.data_view()?;
         crate::frame_transform::apply_column_op(
             df,
-            volas_core::ColumnOp::FillDir { forward },
+            volas_core::ColumnOp::Unary(volas_core::UnaryOp::FillDir { forward }),
             "filled frame bytes",
             |_, c| c.fill_dir(forward).map_err(pyerr),
         )
@@ -695,9 +695,9 @@ impl PyDataFrame {
         let df = &self.data_view()?;
         crate::frame_transform::apply_column_op(
             df,
-            volas_core::ColumnOp::IsNa,
+            volas_core::ColumnOp::Unary(volas_core::UnaryOp::NaMask { present: !want_na }),
             "missing-mask frame bytes",
-            |_, c| Ok(Column::bool(c.validity_mask(!want_na))),
+            |_, c| c.na_mask(!want_na).map_err(pyerr),
         )
     }
 

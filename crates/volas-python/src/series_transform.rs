@@ -6,7 +6,7 @@ use std::sync::Arc;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use volas_core::{
-    stats, CmpOp, Column, Series,
+    stats, BoolOp, CmpOp, Column, Series,
 };
 
 #[allow(unused_imports)]
@@ -121,8 +121,8 @@ impl PySeries {
         // missing cell compares false on both sides
         let above = series_cmp(&self.inner, left, lo)?;
         let below = series_cmp(&self.inner, right, hi)?;
-        let (a, b) = (above.inner.data().as_bool().expect("bool"), below.inner.data().as_bool().expect("bool"));
-        bool_series(&self.inner, a.iter().zip(b).map(|(&x, &y)| x && y).collect())
+        let both = above.inner.data().logical(below.inner.data(), BoolOp::And).map_err(pyerr)?;
+        col_to_series(&self.inner, both)
     }
 
     /// Replace every cell equal to `to_replace` with `value`, dtype-preserving
@@ -154,7 +154,7 @@ impl PySeries {
         } else if operand.is_instant() || (dtype == volas_core::DType::Utf8) != operand.is_text() {
             return unchanged();
         } else {
-            operand.comparison(dtype, 1)?
+            operand.comparison(dtype)?
         };
         let old_key = cell_key(&old, 0);
         let positions: Vec<usize> = (0..n)
@@ -173,22 +173,25 @@ impl PySeries {
     /// `interpolate(method='linear')`); leading/trailing gaps stay missing.
     pub(crate) fn interpolate(&self) -> PyResult<PySeries> {
         self.inner.data().require_numeric().map_err(pyerr)?;
-        let v = self.f64_domain("interpolate")?;
-        let n = v.len();
-        let valid: Vec<bool> = (0..n).map(|i| self.inner.data().is_valid(i)).collect();
-        let mut out = v.clone();
-        let mut last: Option<usize> = None;
-        for i in 0..n {
-            if valid[i] {
-                if let Some(l) = last {
-                    if i > l + 1 {
-                        volas_numeric::quotient::interpolate_linear_gap(v[l], v[i], &mut out[l + 1..i]);
+        let out = crate::admit_op(self.inner.data(), volas_core::ColumnOp::Interpolate, |c| {
+            let v = c.f64_domain("interpolate").map_err(pyerr)?;
+            let n = v.len();
+            let valid: Vec<bool> = (0..n).map(|i| c.is_valid(i)).collect();
+            let mut out = v.to_vec();
+            let mut last: Option<usize> = None;
+            for i in 0..n {
+                if valid[i] {
+                    if let Some(l) = last {
+                        if i > l + 1 {
+                            volas_numeric::quotient::interpolate_linear_gap(v[l], v[i], &mut out[l + 1..i]);
+                        }
                     }
+                    last = Some(i);
                 }
-                last = Some(i);
             }
-        }
-        col_to_series(&self.inner, Column::f64(out))
+            Ok(Column::f64(out))
+        })?;
+        col_to_series(&self.inner, out)
     }
 
     /// A fixed-window rolling aggregator (pandas `rolling(window, min_periods,
@@ -350,14 +353,12 @@ impl PySeries {
     /// Boolean mask of missing (`volas.NA`) values, across every dtype (a float
     /// `NaN`, an int/bool validity hole, a datetime `NaT`).
     pub(crate) fn isna(&self) -> PyResult<PySeries> {
-        let c = self.inner.data();
-        bool_series(&self.inner, c.validity_mask(false))
+        col_to_series(&self.inner, self.inner.data().na_mask(false).map_err(pyerr)?)
     }
 
     /// Boolean mask of present (non-missing) values.
     pub(crate) fn notna(&self) -> PyResult<PySeries> {
-        let c = self.inner.data();
-        bool_series(&self.inner, c.validity_mask(true))
+        col_to_series(&self.inner, self.inner.data().na_mask(true).map_err(pyerr)?)
     }
 
     /// Drop missing (NaN) elements (carries their index labels with them).
@@ -418,7 +419,7 @@ impl PySeries {
         // rank is order-based, so it serves any ordered dtype (str lexically,
         // datetime by raw i64) — not the f64 funnel, which loses sub-256ns
         // datetime order. The rank VALUES are always float64 (pandas).
-        f64_series(&self.inner, self.inner.data().rank_with_na(method, ascending, pct, na))
+        col_to_series(&self.inner, self.inner.data().rank_with_na(method, ascending, pct, na).map_err(pyerr)?)
     }
 
     /// Element-wise absolute value (pandas `abs`), dtype-preserving.

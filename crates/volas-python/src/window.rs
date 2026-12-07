@@ -15,7 +15,7 @@ use crate::{non_negative, pyerr};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use volas_compute::window as w;
-use volas_core::{Column, ColumnView, Series};
+use volas_core::{Column, ColumnOp, ColumnView, DType, Series, WindowOutputKind};
 
 use crate::series::PySeries;
 
@@ -92,10 +92,48 @@ impl WinSpec {
         if fwd == 0 {
             return k(data, window).map_err(window_err);
         }
-        let mut padded = data.to_vec();
-        padded.extend(std::iter::repeat_n(f64::NAN, fwd));
-        let out = k(&padded, window).map_err(window_err)?;
+        let out = k(&padded(data, fwd), window).map_err(window_err)?;
         Ok(out[fwd..fwd + n].to_vec())
+    }
+
+    /// The admitted plan of this window over `n` rows producing `output`, with a
+    /// pairwise statistic's `other` operand.
+    pub(crate) fn op(&self, n: usize, output: WindowOutputKind, other: Option<DType>) -> ColumnOp {
+        ColumnOp::WindowAgg { output, pad: self.pad(n), other }
+    }
+
+    /// The forward padding rows a centered window adds to `n` rows.
+    pub(crate) fn pad(&self, n: usize) -> usize {
+        self.geometry(n).1
+    }
+
+    /// A float64 aggregation of `s`, admitted before its input copy, kernel
+    /// output or result exists.
+    fn f64_window(
+        &self,
+        s: &Series,
+        op: &str,
+        k: impl FnOnce(&[f64], usize) -> Result<Vec<f64>, w::WindowError>,
+    ) -> PyResult<PySeries> {
+        w::validate_window(self.window, self.min_periods).map_err(window_err)?;
+        let out = crate::admit_op(s.data(), self.op(s.len(), WindowOutputKind::F64, None), |c| {
+            Ok(Column::f64(self.run(&window_input(c, op)?, k)?))
+        })?;
+        series_like(s, out)
+    }
+
+    /// An int64 count-like aggregation of `s` (`nunique`), admitted first.
+    fn i64_window(
+        &self,
+        s: &Series,
+        op: &str,
+        k: impl FnOnce(&[f64], usize) -> Result<Vec<f64>, w::WindowError>,
+    ) -> PyResult<PySeries> {
+        w::validate_window(self.window, self.min_periods).map_err(window_err)?;
+        let out = crate::admit_op(s.data(), self.op(s.len(), WindowOutputKind::I64, None), |c| {
+            Ok(counts(&self.run(&window_input(c, op)?, k)?))
+        })?;
+        series_like(s, out)
     }
 
     /// Keep the declared window and bound its forward padding by `n`. Reaching
@@ -110,129 +148,105 @@ impl WinSpec {
         (self.window, fwd.min(n))
     }
 
-    /// A float64 aggregation result carrying the source's name + index.
-    fn f64_series(&self, s: &Series, out: Vec<f64>) -> PyResult<PySeries> {
-        Ok(PySeries {
-            inner: Series::new(s.name().map(str::to_owned), Column::f64(out), Arc::clone(s.index())).map_err(pyerr)?,
-        })
-    }
-
-    /// An int64 count-like result (`count` / `nunique`): NaN cells become NA.
-    fn i64_series(&self, s: &Series, out: Vec<f64>) -> PyResult<PySeries> {
-        // a count is a small non-negative integer, exact in float64
-        let cells = out.iter().map(|&x| (!x.is_nan()).then_some(x as i64));
-        Ok(PySeries {
-            inner: Series::new(s.name().map(str::to_owned), Column::i64_from_options(cells), Arc::clone(s.index())).map_err(pyerr)?,
-        })
-    }
-
-    /// The window input for the float64 aggregation `op`: an int64 past 2^53
-    /// raises instead of aggregating rounded values.
-    fn data(&self, s: &Series, op: &str) -> PyResult<Vec<f64>> {
-        s.data().to_f64_domain(op).map_err(crate::pyerr)
-    }
-
     pub(crate) fn count(&self, s: &Series) -> PyResult<PySeries> {
         // count gates on window COVERAGE (see the kernel), so it handles
         // `center` itself instead of going through the NaN-padding `run`.
-        let values = if let ColumnView::I64(v, valid) = s.data().view() {
-            // The count only needs presence. Every valid int64 is present.
-            (0..v.len()).map(|i| if valid.is_valid(i) { 0.0 } else { f64::NAN }).collect()
-        } else {
-            s.data().to_f64_vec().map_err(crate::pyerr)?
-        };
-        let out = w::count(&values, self.window, self.min_periods, self.center).map_err(window_err)?;
-        self.i64_series(s, out)
+        w::validate_window(self.window, self.min_periods).map_err(window_err)?;
+        let out = crate::admit_op(s.data(), self.op(s.len(), WindowOutputKind::I64, None), |c| {
+            let values = match c.view() {
+                // The count only needs presence. Every valid int64 is present.
+                ColumnView::I64(v, valid) => Cow::Owned((0..v.len()).map(|i| if valid.is_valid(i) { 0.0 } else { f64::NAN }).collect()),
+                ColumnView::F64(v) => Cow::Borrowed(v.as_slice()),
+                _ => Cow::Owned(c.to_f64_vec().map_err(crate::pyerr)?),
+            };
+            Ok(counts(&w::count(&values, self.window, self.min_periods, self.center).map_err(window_err)?))
+        })?;
+        series_like(s, out)
     }
     pub(crate) fn nunique(&self, s: &Series) -> PyResult<PySeries> {
-        let out = self.run(&self.data(s, "nunique")?, |d, win| w::nunique(d, win, self.min_periods))?;
-        self.i64_series(s, out)
+        self.i64_window(s, "nunique", |d, win| w::nunique(d, win, self.min_periods))
     }
     pub(crate) fn sum(&self, s: &Series) -> PyResult<PySeries> {
-        let out = self.run(&self.data(s, "sum")?, |d, win| w::sum(d, win, self.min_periods))?;
-        self.f64_series(s, out)
+        self.f64_window(s, "sum", |d, win| w::sum(d, win, self.min_periods))
     }
     pub(crate) fn mean(&self, s: &Series) -> PyResult<PySeries> {
-        let out = self.run(&self.data(s, "mean")?, |d, win| w::mean(d, win, self.min_periods))?;
-        self.f64_series(s, out)
+        self.f64_window(s, "mean", |d, win| w::mean(d, win, self.min_periods))
     }
     pub(crate) fn median(&self, s: &Series) -> PyResult<PySeries> {
-        let out = self.run(&self.data(s, "median")?, |d, win| w::median(d, win, self.min_periods))?;
-        self.f64_series(s, out)
+        self.f64_window(s, "median", |d, win| w::median(d, win, self.min_periods))
     }
     pub(crate) fn min(&self, s: &Series) -> PyResult<PySeries> {
-        let out = self.run(&self.data(s, "min")?, |d, win| w::min(d, win, self.min_periods))?;
-        self.f64_series(s, out)
+        self.f64_window(s, "min", |d, win| w::min(d, win, self.min_periods))
     }
     pub(crate) fn max(&self, s: &Series) -> PyResult<PySeries> {
-        let out = self.run(&self.data(s, "max")?, |d, win| w::max(d, win, self.min_periods))?;
-        self.f64_series(s, out)
+        self.f64_window(s, "max", |d, win| w::max(d, win, self.min_periods))
     }
     pub(crate) fn var(&self, s: &Series, ddof: usize) -> PyResult<PySeries> {
-        let out = self.run(&self.data(s, "var")?, |d_, win| w::var(d_, win, self.min_periods, ddof))?;
-        self.f64_series(s, out)
+        self.f64_window(s, "var", |d, win| w::var(d, win, self.min_periods, ddof))
     }
     pub(crate) fn std(&self, s: &Series, ddof: usize) -> PyResult<PySeries> {
-        let out = self.run(&self.data(s, "std")?, |d_, win| w::std(d_, win, self.min_periods, ddof))?;
-        self.f64_series(s, out)
+        self.f64_window(s, "std", |d, win| w::std(d, win, self.min_periods, ddof))
     }
     pub(crate) fn sem(&self, s: &Series, ddof: usize) -> PyResult<PySeries> {
-        let out = self.run(&self.data(s, "sem")?, |d_, win| w::sem(d_, win, self.min_periods, ddof))?;
-        self.f64_series(s, out)
+        self.f64_window(s, "sem", |d, win| w::sem(d, win, self.min_periods, ddof))
     }
     pub(crate) fn skew(&self, s: &Series) -> PyResult<PySeries> {
-        let out = self.run(&self.data(s, "skew")?, |d, win| w::skew(d, win, self.min_periods))?;
-        self.f64_series(s, out)
+        self.f64_window(s, "skew", |d, win| w::skew(d, win, self.min_periods))
     }
     pub(crate) fn kurt(&self, s: &Series) -> PyResult<PySeries> {
-        let out = self.run(&self.data(s, "kurt")?, |d, win| w::kurt(d, win, self.min_periods))?;
-        self.f64_series(s, out)
+        self.f64_window(s, "kurt", |d, win| w::kurt(d, win, self.min_periods))
     }
     pub(crate) fn quantile(&self, s: &Series, q: f64, interpolation: &str) -> PyResult<PySeries> {
-        let out = self.run(&self.data(s, "quantile")?, |d, win| {
-            w::quantile(d, win, self.min_periods, q, interpolation)
-        })?;
-        self.f64_series(s, out)
+        self.f64_window(s, "quantile", |d, win| w::quantile(d, win, self.min_periods, q, interpolation))
     }
     pub(crate) fn rank(&self, s: &Series, method: &str, ascending: bool, pct: bool) -> PyResult<PySeries> {
         // a centered window ending in the padding ranks its last DATA row
         let n = s.len();
-        let out = self.run(&self.data(s, "rank")?, |d, win| {
-            w::rank_padded(d, win, self.min_periods, method, ascending, pct, n)
-        })?;
-        self.f64_series(s, out)
+        self.f64_window(s, "rank", |d, win| w::rank_padded(d, win, self.min_periods, method, ascending, pct, n))
     }
     /// `first` / `last` preserve the source dtype: gather the edge positions.
     pub(crate) fn edge(&self, s: &Series, last: bool) -> PyResult<PySeries> {
         let n = s.len();
-        let mut valid: Vec<bool> = match s.data().view() {
-            volas_core::ColumnView::F64(v) => v.iter().map(|&x| !volas_core::missing::is_missing(x)).collect(),
-            volas_core::ColumnView::F32(v) => v.iter().map(|&x| !volas_core::missing::is_missing(x as f64)).collect(),
-            _ => (0..n).map(|i| s.data().is_valid(i)).collect(),
-        };
-        // the same pad-and-relabel trick as `run` (padding is never valid, so it
-        // is never selected as an edge position).
         w::validate_window(self.window, self.min_periods).map_err(window_err)?;
-        let (window, fwd) = self.geometry(n);
-        valid.extend(std::iter::repeat_n(false, fwd));
-        let pos = w::edge_positions(&valid, window, self.min_periods, last).map_err(window_err)?[fwd..fwd + n].to_vec();
-        Ok(PySeries {
-            inner: Series::new(
-                s.name().map(str::to_owned),
-                s.data().take_optional(&pos).map_err(pyerr)?,
-                Arc::clone(s.index()),
-            ).map_err(pyerr)?,
-        })
+        let out = crate::admit_op(s.data(), self.op(n, WindowOutputKind::SameDType, None), |c| {
+            // the same pad-and-relabel trick as `run` (padding is never valid, so
+            // it is never selected as an edge position).
+            let (window, fwd) = self.geometry(n);
+            let mut valid = Vec::with_capacity(n + fwd);
+            match c.view() {
+                ColumnView::F64(v) => valid.extend(v.iter().map(|&x| !volas_core::missing::is_missing(x))),
+                ColumnView::F32(v) => valid.extend(v.iter().map(|&x| !volas_core::missing::is_missing(x as f64))),
+                _ => valid.extend((0..n).map(|i| c.is_valid(i))),
+            }
+            valid.extend(std::iter::repeat_n(false, fwd));
+            let pos = w::edge_positions(&valid, window, self.min_periods, last).map_err(window_err)?[fwd..fwd + n].to_vec();
+            c.take_optional(&pos).map_err(pyerr)
+        })?;
+        series_like(s, out)
     }
     pub(crate) fn corr(&self, s: &Series, other: &PySeries) -> PyResult<PySeries> {
-        let [x, y] = pair(s, other)?;
-        let out = self.run2(&x, &y, |a, b, win| w::corr(a, b, win, self.min_periods))?;
-        self.f64_series(s, out)
+        self.pairwise(s, other, |a, b, win| w::corr(a, b, win, self.min_periods))
     }
     pub(crate) fn cov(&self, s: &Series, other: &PySeries, ddof: usize) -> PyResult<PySeries> {
-        let [x, y] = pair(s, other)?;
-        let out = self.run2(&x, &y, |a, b, win| w::cov(a, b, win, self.min_periods, ddof))?;
-        self.f64_series(s, out)
+        self.pairwise(s, other, |a, b, win| w::cov(a, b, win, self.min_periods, ddof))
+    }
+
+    /// A pairwise statistic against `other`, admitted before either operand is
+    /// converted or padded.
+    fn pairwise(
+        &self,
+        s: &Series,
+        other: &PySeries,
+        k: impl FnOnce(&[f64], &[f64], usize) -> Result<Vec<f64>, w::WindowError>,
+    ) -> PyResult<PySeries> {
+        let other = paired(s, other)?;
+        w::validate_window(self.window, self.min_periods).map_err(window_err)?;
+        let op = self.op(s.len(), WindowOutputKind::F64, Some(other.dtype()));
+        let out = crate::admit_op(s.data(), op, |c| {
+            let [x, y] = pair_values(c, other)?;
+            Ok(Column::f64(self.run2(&x, &y, k)?))
+        })?;
+        series_like(s, out)
     }
 
     /// Two-series variant of `run` (corr / cov under `center=True`).
@@ -248,10 +262,7 @@ impl WinSpec {
         if fwd == 0 {
             return k(x, y, window).map_err(window_err);
         }
-        let (mut xp, mut yp) = (x.to_vec(), y.to_vec());
-        xp.extend(std::iter::repeat_n(f64::NAN, fwd));
-        yp.extend(std::iter::repeat_n(f64::NAN, fwd));
-        Ok(k(&xp, &yp, window).map_err(window_err)?[fwd..fwd + n].to_vec())
+        Ok(k(&padded(x, fwd), &padded(y, fwd), window).map_err(window_err)?[fwd..fwd + n].to_vec())
     }
 }
 
@@ -448,110 +459,100 @@ impl PyExpanding {
 }
 
 impl PyEwm {
-    /// The ewm input: float64 math, so an int64 past 2^53 raises.
-    fn data(&self) -> PyResult<Cow<'_, [f64]>> {
-        window_input(self.series.data(), "ewm")
+    /// An exponentially-weighted statistic admitted before its input copy or
+    /// output exists (float64 math, so an int64 past 2^53 raises).
+    fn admitted(&self, other: Option<&Column>, k: impl FnOnce(&[f64], Option<&[f64]>) -> Result<Vec<f64>, w::WindowError>) -> PyResult<PySeries> {
+        let op = ColumnOp::WindowAgg { output: WindowOutputKind::F64, pad: 0, other: other.map(Column::dtype) };
+        let out = crate::admit_op(self.series.data(), op, |c| {
+            let x = window_input(c, "ewm")?;
+            let y = other.map(|o| window_input(o, "ewm")).transpose()?;
+            Ok(Column::f64(k(&x, y.as_deref()).map_err(window_err)?))
+        })?;
+        series_like(&self.series, out)
     }
+}
 
-    fn wrap(&self, out: Vec<f64>) -> PyResult<PySeries> {
-        Ok(PySeries {
-            inner: Series::new(
-                self.series.name().map(str::to_owned),
-                Column::f64(out),
-                Arc::clone(self.series.index()),
-            ).map_err(pyerr)?,
-        })
-    }
+/// A float64 aggregation result carrying the source's name + index.
+fn series_like(s: &Series, data: Column) -> PyResult<PySeries> {
+    Ok(PySeries {
+        inner: Series::new(s.name().map(str::to_owned), data, Arc::clone(s.index())).map_err(pyerr)?,
+    })
+}
+
+/// An int64 count-like result (`count` / `nunique`): NaN cells become NA. A
+/// count is a small non-negative integer, exact in float64.
+fn counts(out: &[f64]) -> Column {
+    Column::i64_from_options(out.iter().map(|&x| (!x.is_nan()).then_some(x as i64)))
+}
+
+/// `data` followed by `fwd` missing rows, in one exactly sized buffer.
+fn padded(data: &[f64], fwd: usize) -> Vec<f64> {
+    let mut out = Vec::with_capacity(data.len() + fwd);
+    out.extend_from_slice(data);
+    out.extend(std::iter::repeat_n(f64::NAN, fwd));
+    out
 }
 
 fn window_input<'a>(column: &'a Column, op: &str) -> PyResult<Cow<'a, [f64]>> {
-    if let Some(data) = column.as_f64() {
-        return Ok(Cow::Borrowed(data));
-    }
-    column.to_f64_domain(op).map(Cow::Owned).map_err(crate::pyerr)
+    column.f64_domain(op).map_err(crate::pyerr)
 }
 
-/// The two operands of a pairwise window statistic (`corr` / `cov`), paired by
+/// The other operand of a pairwise window statistic (`corr` / `cov`), paired by
 /// position under the shared alignment rule ([`crate::require_aligned`]): equal
 /// labels or an error, never a silent positional pairing of different labels.
-fn pair<'a>(s: &'a Series, other: &'a PySeries) -> PyResult<[Cow<'a, [f64]>; 2]> {
+fn paired<'a>(s: &Series, other: &'a PySeries) -> PyResult<&'a Column> {
     crate::require_aligned(s.index(), other.inner.index())?;
     other.inner.data().require_numeric().map_err(crate::pyerr)?;
+    Ok(other.inner.data())
+}
+
+/// Both operands of a pairwise statistic as float64 rows.
+fn pair_values<'a>(x: &'a Column, y: &'a Column) -> PyResult<[Cow<'a, [f64]>; 2]> {
     let op = "a pairwise window statistic";
-    Ok([window_input(s.data(), op)?, window_input(other.inner.data(), op)?])
+    Ok([window_input(x, op)?, window_input(y, op)?])
 }
 
 #[pymethods]
 impl PyEwm {
     /// Exponentially-weighted mean (pandas `ewm(...).mean()`).
     pub(crate) fn mean(&self) -> PyResult<PySeries> {
-        self.wrap(w::ewm_mean(
-            &self.data()?,
-            self.alpha,
-            self.adjust,
-            self.ignore_na,
-            self.min_periods,
-        ).map_err(window_err)?)
+        self.admitted(None, |x, _| w::ewm_mean(x, self.alpha, self.adjust, self.ignore_na, self.min_periods))
     }
     /// Exponentially-weighted (un-normalized) sum; like pandas, only defined
     /// for `adjust=True`.
     pub(crate) fn sum(&self) -> PyResult<PySeries> {
         validate_ewm_sum(self.adjust)?;
-        self.wrap(w::ewm_sum(
-            &self.data()?,
-            self.alpha,
-            self.ignore_na,
-            self.min_periods,
-        ).map_err(window_err)?)
+        self.admitted(None, |x, _| w::ewm_sum(x, self.alpha, self.ignore_na, self.min_periods))
     }
     /// Exponentially-weighted variance (pandas `var(bias=False)`).
     #[pyo3(signature = (bias = false))]
     pub(crate) fn var(&self, bias: bool) -> PyResult<PySeries> {
-        self.wrap(w::ewm_var(
-            &self.data()?,
-            self.alpha,
-            self.adjust,
-            self.ignore_na,
-            bias,
-            self.min_periods.max(1),
-        ).map_err(window_err)?)
+        self.admitted(None, |x, _| {
+            w::ewm_var(x, self.alpha, self.adjust, self.ignore_na, bias, self.min_periods.max(1))
+        })
     }
     /// Exponentially-weighted standard deviation.
     #[pyo3(signature = (bias = false))]
     pub(crate) fn std(&self, bias: bool) -> PyResult<PySeries> {
-        self.wrap(w::ewm_std(
-            &self.data()?,
-            self.alpha,
-            self.adjust,
-            self.ignore_na,
-            bias,
-            self.min_periods.max(1),
-        ).map_err(window_err)?)
+        self.admitted(None, |x, _| {
+            w::ewm_std(x, self.alpha, self.adjust, self.ignore_na, bias, self.min_periods.max(1))
+        })
     }
     /// Exponentially-weighted covariance against another series.
     #[pyo3(signature = (other, bias = false))]
     fn cov(&self, other: &PySeries, bias: bool) -> PyResult<PySeries> {
-        let [x, y] = pair(&self.series, other)?;
-        self.wrap(w::ewm_cov(
-            &x,
-            &y,
-            self.alpha,
-            self.adjust,
-            self.ignore_na,
-            bias,
-            self.min_periods.max(1),
-        ).map_err(window_err)?)
+        let other = paired(&self.series, other)?;
+        self.admitted(Some(other), |x, y| {
+            let y = y.expect("a pairwise operand");
+            w::ewm_cov(x, y, self.alpha, self.adjust, self.ignore_na, bias, self.min_periods.max(1))
+        })
     }
     /// Exponentially-weighted correlation against another series.
     fn corr(&self, other: &PySeries) -> PyResult<PySeries> {
-        let [x, y] = pair(&self.series, other)?;
-        self.wrap(w::ewm_corr(
-            &x,
-            &y,
-            self.alpha,
-            self.adjust,
-            self.ignore_na,
-            self.min_periods.max(1),
-        ).map_err(window_err)?)
+        let other = paired(&self.series, other)?;
+        self.admitted(Some(other), |x, y| {
+            let y = y.expect("a pairwise operand");
+            w::ewm_corr(x, y, self.alpha, self.adjust, self.ignore_na, self.min_periods.max(1))
+        })
     }
 }

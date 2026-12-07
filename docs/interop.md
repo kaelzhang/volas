@@ -54,7 +54,9 @@ notation when its rounded exponent is below −4 or at least the precision.
 Text dimensions use the selected column count. The displayed rows determine the
 default float precision, and HTML preserves the source whitespace in string cells.
 CSV and text exports raise `MemoryError` when their output exceeds the host's
-physical-memory budget. NumPy exports check the budget before matrix allocation.
+physical-memory budget. NumPy exports check the budget before allocating: a
+frame's matrix, a Series' 1-D copy, and a DLPack copy. `to_list`, `to_dict` and
+`items` check the Python objects they create first.
 
 ### Datetime columns are UTC instants
 

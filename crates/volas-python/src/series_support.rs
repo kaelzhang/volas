@@ -8,7 +8,7 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PySlice, PyString};
 use volas_core::{
-    fits, BinOp, BoolOp, CmpOp, Column, DType, Index, Series,
+    fits, ArithOp, BinOp, BoolOp, CmpOp, Column, DType, Index, Operand, Series,
 };
 
 #[allow(unused_imports)]
@@ -25,22 +25,46 @@ pub(crate) fn slice_series(s: &Series, slice: &Bound<'_, PySlice>) -> PyResult<P
     })
 }
 
-/// The right-hand operand of a Series arithmetic op as a length-aligned column.
-/// A Series must share the index; a scalar broadcasts with a *type-based* dtype
+/// The right-hand operand of a Series arithmetic op: a length-aligned column, or
+/// one cell. A Series must share the index; a scalar is one cell of a *type-based* dtype
 /// (Python `bool` / `np.bool_` -> bool, `np.int32` -> i32, `int` / other NumPy
 /// ints -> i64, `np.float32` -> f32, `float` / other NumPy floats -> f64) so
 /// `bool_series + True -> bool`, `int32_series + np.int32(1) -> int32`,
 /// `float32_series + np.float32(1) -> float32`, `int_series + 2 -> int64` and
 /// `+ 2.0 -> float64`, matching pandas / NumPy promotion. Anything else raises.
-pub(crate) fn series_rhs_col(s: &Series, other: &Bound<'_, PyAny>) -> PyResult<Column> {
+pub(crate) fn series_rhs(s: &Series, other: &Bound<'_, PyAny>) -> PyResult<Rhs> {
     if let Some(o) = borrowed::<PySeries>(other)? {
         require_aligned(s.index(), o.inner.index())?;
-        return Ok(o.inner.data().clone());
+        return Ok(Rhs::Column(o.inner.data().clone()));
     }
     if let Some(values) = array_operand(s, other)? {
-        return Ok(values);
+        return Ok(Rhs::Column(values));
     }
-    CellScalar::of(other)?.arithmetic_operand(s.data().dtype(), s.len())
+    Ok(Rhs::Cell(CellScalar::of(other)?.arithmetic_operand(s.data().dtype())?))
+}
+
+/// The right operand of a Series binary operator: a same-length column, or a
+/// scalar's one typed cell that every row reads in place.
+pub(crate) enum Rhs {
+    Column(Column),
+    Cell(Column),
+}
+
+impl Rhs {
+    /// Apply `op` with `left` on the left, or on the right when `swap` (the
+    /// reflected `__radd__` etc.).
+    fn apply(&self, left: &Column, swap: bool, op: ArithOp) -> PyResult<Column> {
+        match self {
+            Rhs::Column(rhs) if swap => rhs.arith_in_budget(Operand::Column(left), op, &mut host()),
+            Rhs::Column(rhs) => left.arith_in_budget(Operand::Column(rhs), op, &mut host()),
+            Rhs::Cell(cell) => left.arith_in_budget(Operand::Cell { cell, reflected: swap }, op, &mut host()),
+        }
+        .map_err(pyerr)
+    }
+}
+
+fn host() -> volas_core::MemoryBudget {
+    volas_core::MemoryBudget::host_default()
 }
 
 /// An array operand of a Series binary operator (arithmetic, comparison, logic) — a
@@ -91,19 +115,22 @@ pub(crate) fn indexes_equal(a: &Index, b: &Index) -> PyResult<bool> {
     Ok(std::ptr::eq(a, b) || a.label_eq(b))
 }
 
-/// A new F64 `Series` carrying `s`'s name and index.
-pub(crate) fn f64_series(s: &Series, out: Vec<f64>) -> PyResult<PySeries> {
-    Ok(PySeries {
-        inner: Series::new(s.name().map(str::to_owned), Column::f64(out), Arc::clone(s.index())).map_err(pyerr)?,
-    })
-}
-
 /// A new `Series` carrying `s`'s name and index over an already-built column.
 /// Used by the dtype-preserving transforms (the typed Column ops decide dtype).
 pub(crate) fn col_to_series(s: &Series, data: Column) -> PyResult<PySeries> {
     Ok(PySeries {
         inner: Series::new(s.name().map(str::to_owned), data, Arc::clone(s.index())).map_err(pyerr)?,
     })
+}
+
+/// Run an operation computed in this crate under `op`'s plan for `col`, which
+/// volas-core admits against the host before `kernel` allocates anything.
+pub(crate) fn admit_op(
+    col: &Column,
+    op: volas_core::ColumnOp,
+    kernel: impl FnOnce(&Column) -> PyResult<Column>,
+) -> PyResult<Column> {
+    col.admit_op(op, kernel).map_err(pyerr)?
 }
 
 /// The pandas `describe` row labels (the index of a describe result).
@@ -130,24 +157,18 @@ pub(crate) fn series_arith(
     op: BinOp,
     swap: bool,
 ) -> PyResult<PySeries> {
-    let rhs = series_rhs_col(s, other)?;
-    let (lhs, rhs) = if swap { (&rhs, s.data()) } else { (s.data(), &rhs) };
-    col_to_series(s, lhs.binary(rhs, op).map_err(pyerr)?)
+    col_to_series(s, series_rhs(s, other)?.apply(s.data(), swap, ArithOp::Bin(op))?)
 }
 
 /// A Series `/` op (always float). `swap` reflects it (`__rtruediv__`).
 pub(crate) fn series_div(s: &Series, other: &Bound<'_, PyAny>, swap: bool) -> PyResult<PySeries> {
-    let rhs = series_rhs_col(s, other)?;
-    let (lhs, rhs) = if swap { (&rhs, s.data()) } else { (s.data(), &rhs) };
-    col_to_series(s, lhs.div(rhs).map_err(pyerr)?)
+    col_to_series(s, series_rhs(s, other)?.apply(s.data(), swap, ArithOp::Div)?)
 }
 
 /// A Series `//` op (floor division, dtype-preserving). `swap` reflects it
 /// (`__rfloordiv__`).
 pub(crate) fn series_floordiv(s: &Series, other: &Bound<'_, PyAny>, swap: bool) -> PyResult<PySeries> {
-    let rhs = series_rhs_col(s, other)?;
-    let (lhs, rhs) = if swap { (&rhs, s.data()) } else { (s.data(), &rhs) };
-    col_to_series(s, lhs.floordiv(rhs).map_err(pyerr)?)
+    col_to_series(s, series_rhs(s, other)?.apply(s.data(), swap, ArithOp::FloorDiv)?)
 }
 
 /// Element-wise comparison -> bool Series (positional), dtype-aware via
@@ -171,11 +192,6 @@ pub(crate) fn series_cmp(s: &Series, other: &Bound<'_, PyAny>, op: CmpOp) -> PyR
 /// `op` (an int64 past 2^53 raises).
 pub(crate) fn non_nan(col: &Column, op: &str) -> PyResult<Vec<f64>> {
     Ok(col.to_f64_domain(op).map_err(pyerr)?.into_iter().filter(|x| !x.is_nan()).collect())
-}
-
-/// A 1-row column repeated to `n` rows through the checked admission owner.
-pub(crate) fn broadcast(cell: &Column, n: usize) -> PyResult<Column> {
-    cell.repeat_first(n).map_err(pyerr)
 }
 
 /// The position of the first maximum (`want_max`) or minimum present value,
@@ -551,31 +567,32 @@ pub(crate) fn select_output_bytes(
 
 /// Element-wise boolean logic -> bool Series (both operands coerced to bool).
 pub(crate) fn series_logical(s: &Series, other: &Bound<'_, PyAny>, op: BoolOp) -> PyResult<PySeries> {
-    let n = s.data().len();
-    let rhs: Column = if let Some(o) = borrowed::<PySeries>(other)? {
+    let (rhs, cell) = if let Some(o) = borrowed::<PySeries>(other)? {
         require_aligned(s.index(), o.inner.index())?;
-        o.inner.data().clone()
+        (o.inner.data().clone(), false)
     } else if let Some(values) = array_operand(s, other)? {
-        values
+        (values, false)
     } else {
         let scalar = CellScalar::of(other)?;
-        if scalar.is_na()? {
+        let truth = if scalar.is_na()? {
             scalar.require_missing_operand_dtype(s.data().dtype())?;
             // A missing scalar supplies the unknown truth value in Kleene logic.
-            Column::na_of(DType::Bool, n).map_err(pyerr)?
+            None
         } else if let Some(b) = scalar.bool_value() {
-            Column::bool(vec![b; n])
+            Some(b)
         } else {
             let value = scalar.numeric_operand()?;
             if let Some(integer) = crate::convert::index_integer(value)? {
-                Column::bool(vec![integer.is_truthy()?; n])
+                Some(integer.is_truthy()?)
             } else if let Some(x) = crate::cell_scalar::float_operand(value)? {
-                Column::bool(vec![x != 0.0; n])
+                Some(x != 0.0)
             } else {
                 return Err(PyTypeError::new_err("unsupported operand for a Series logical op"));
             }
-        }
+        };
+        (Column::bool_from_options([truth]), true)
     };
+    let operand = if cell { Operand::Cell { cell: &rhs, reflected: false } } else { Operand::Column(&rhs) };
     // Kleene three-valued logic, propagating volas.NA.
-    col_to_series(s, s.data().logical(&rhs, op).map_err(pyerr)?)
+    col_to_series(s, s.data().logical(operand, op).map_err(pyerr)?)
 }
