@@ -73,7 +73,7 @@ On our reproducible benchmark suite, **volas** is faster than pandas, polars, st
 - **pandas-shaped API.** The same `.loc` / `.iloc` / `.at`, `read_csv`,
   `to_numpy` and resampling — for OHLCV workflows, change the import and keep
   your code. It is **not** a general-purpose pandas replacement. (See
-  [what's not covered](https://github.com/kaelzhang/volas/blob/main/PANDAS-DIFFERENCES.md#index-limitations))
+  [what's not covered](https://github.com/kaelzhang/volas/blob/main/pandas-differences/indexing-and-assignment.md#index-limitations))
 - **Fast on live OHLCV indicator workloads**, with reproducible benchmarks —
   see the always-current [live benchmark report](https://volas.ost.ai).
   - On the current published report, volas beats TA-Lib on **139 / 157**
@@ -310,7 +310,7 @@ result to `float64`. A missing dividend paired with zero stays missing.
 Floating-point floor division follows NumPy at rounded integer boundaries, for
 example `1.0 // 0.1` yields `9.0`.
 Integer counts, sizes and axes use Python's `__index__` protocol. Python and NumPy
-bools and masked NumPy scalars raise `TypeError`. [Integer arguments](https://github.com/kaelzhang/volas/blob/main/PANDAS-DIFFERENCES.md#integer-arguments)
+bools and masked NumPy scalars raise `TypeError`. [Integer arguments](https://github.com/kaelzhang/volas/blob/main/pandas-differences/construction-and-dtypes.md#integer-arguments)
 An empty time-frame frame needs indexed rows via `append`. A first column that
 populates a range-indexed windowed frame compacts its history immediately.
 Datetime cells take datetime values or datetime text. Comparisons and writes
@@ -323,7 +323,7 @@ Datetime cell text accepts `NaT` without regard to case. A NaT scalar raises
 `TypeError` in arithmetic or logical operations with non-datetime columns.
 `isin` matches missing cells with missing probes and treats bool as `0` or `1`.
 [Missing values](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#missing-values-volasna)
-For equality and hashing, a whole-microsecond aware `Timestamp` uses its UTC `datetime` equivalent. Both folds of an ambiguous local datetime compare unequal. [Timestamp comparison](https://github.com/kaelzhang/volas/blob/main/PANDAS-DIFFERENCES.md#datetime-is-i64-utc-epoch-nanoseconds)
+For equality and hashing, a whole-microsecond aware `Timestamp` uses its UTC `datetime` equivalent. Both folds of an ambiguous local datetime compare unequal. [Timestamp comparison](https://github.com/kaelzhang/volas/blob/main/pandas-differences/time-and-time-zones.md#datetime-is-i64-utc-epoch-nanoseconds)
 `Timestamp` rounds in its own timezone and raises `ValueError` for a skipped or
 repeated local result. Datetime columns round in UTC. [Datetime rounding](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#datetime-rounding)
 Equality compares labels and rejects naive / aware datetime pairs. Constructor

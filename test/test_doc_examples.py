@@ -61,6 +61,7 @@ _RAN = "_doc_example_try_body_ran"
 def doc_pages():
     """Every public Markdown page, found by location so a new page is covered."""
     pages = sorted(_REPO.glob("*.md"))
+    pages += sorted((_REPO / "pandas-differences").glob("*.md"))
     pages += sorted(p for p in (_REPO / "docs").rglob("*.md") if "_build" not in p.parts)
     pages += sorted((_REPO / "crates").glob("*/README*.md"))
     pages += [_REPO / "examples" / "README.md", _REPO / "benchmarks" / "README.md"]
@@ -217,6 +218,8 @@ def test_every_documentation_page_and_language_is_covered():
         assert page in pages
     tracked = {p.relative_to(_REPO).as_posix() for p in (_REPO / "docs").rglob("*.md")
                if "_build" not in p.parts}
+    tracked.update(p.relative_to(_REPO).as_posix()
+                   for p in (_REPO / "pandas-differences").glob("*.md"))
     assert tracked <= set(pages)
 
 
