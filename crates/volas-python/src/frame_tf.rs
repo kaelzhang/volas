@@ -297,8 +297,8 @@ impl TfState {
     }
 
     /// Validate the frame-level invariants of a restored time-frame state before
-    /// materializing any open-period columns: strict datetime index, aggregator-dtype
-    /// compatibility over `empty_data`, and open-period presence matching `has_rows`.
+    /// materializing any open-period columns: strict datetime index, cumulator overrides
+    /// and dtypes belonging to `empty_data`, and open-period presence matching `has_rows`.
     /// Returns the forming period's start instant when `has_rows` holds.
     pub(crate) fn admit_restored_header(
         has_rows: bool,
@@ -313,6 +313,9 @@ impl TfState {
         let Some(tz) = main_tz else {
             return Err(refuse("its frame has no DatetimeIndex (without NaT, in time order)"));
         };
+        for name in cumulators.override_names() {
+            crate::timeframe::require_cumulator_column(name, empty_data.column_pos(name))?;
+        }
         cumulators.check(empty_data).map_err(pyerr)?;
         if has_open != has_rows {
             return Err(refuse("\"open\" must hold the forming period's bars exactly when the frame has rows"));

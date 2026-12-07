@@ -211,11 +211,7 @@ pub(crate) fn build_agg_spec_for(
         for entry in items {
             let (k, v) = entry?;
             let name: String = k.extract()?;
-            let pos = crate::PyDataFrame::column_position(frame, &name).map_err(|_| {
-                PyValueError::new_err(format!(
-                    "cumulators: column {name:?} does not exist in the frame"
-                ))
-            })?;
+            let pos = require_cumulator_column(&name, crate::PyDataFrame::column_position(frame, &name).ok())?;
             let actual = frame.names()[pos].as_str();
             admit_cumulator_column(&name, frame.is_computed(actual))?;
             if let Some(prev) = seen.insert(pos, name.clone()) {
@@ -230,6 +226,12 @@ pub(crate) fn build_agg_spec_for(
         }
     }
     Ok(spec)
+}
+
+pub(crate) fn require_cumulator_column(name: &str, position: Option<usize>) -> PyResult<usize> {
+    position.ok_or_else(|| {
+        PyValueError::new_err(format!("cumulators: column {name:?} does not exist in the frame"))
+    })
 }
 
 pub(crate) fn admit_cumulator_column(name: &str, is_cached: bool) -> PyResult<()> {

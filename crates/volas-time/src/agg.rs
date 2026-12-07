@@ -135,6 +135,18 @@ impl AggSpec {
         self.by_name.contains_key(name)
     }
 
+    /// Column names with assignments other than the built-in OHLCV baseline.
+    /// In a literal spec, every named assignment is an override.
+    pub fn override_names(&self) -> impl Iterator<Item = &str> {
+        self.by_name.iter().filter_map(|(name, &agg)| {
+            if self.ohlcv_defaults && OHLCV_DEFAULTS.contains(&(name.as_str(), agg)) {
+                None
+            } else {
+                Some(name.as_str())
+            }
+        })
+    }
+
     /// This spec for columns renamed by `mapping` (old name -> new name): each renamed
     /// column keeps the aggregator it had under its old name.
     pub fn renamed(&self, mapping: &HashMap<String, String>) -> AggSpec {

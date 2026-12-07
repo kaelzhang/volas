@@ -218,9 +218,33 @@ def test_time_frame_restore_rejects_incomplete_aggregator_snapshots(missing, err
         restore(state)
 
 
+@pytest.mark.parametrize(('name', 'agg'), [('a', 'sum'), ('a', 'last'), ('volume', 'first')])
+def test_time_frame_restore_rejects_overrides_for_absent_columns(name, agg):
+    source = DataFrame({'keep': [1.]}, index=_timestamps(0), time_frame='5m')
+    restore, (state,) = source.__reduce__()
+    held = state['time_frame']
+    # The snapshot already contains the five OHLCV defaults.
+    held['cumulators'] = [(col, rule) for col, rule in held['cumulators'] if col != name]
+    held['cumulators'].append((name, agg))
+    message = rf'cumulators: column "{name}" does not exist in the frame'
+    with pytest.raises(ValueError, match=message):
+        DataFrame({'keep': [1.]}, index=_timestamps(0), time_frame='5m', cumulators={name: agg})
+    with pytest.raises(ValueError, match=message):
+        restore(state)
+
+
+def test_time_frame_restore_rejects_absent_baseline_name_in_literal_policy():
+    source = DataFrame({'keep': [1.]}, index=_timestamps(0), time_frame='5m')
+    restore, (state,) = source.__reduce__()
+    state['time_frame']['ohlcv_defaults'] = False
+    state['time_frame']['cumulators'] = [('volume', 'sum')]
+    with pytest.raises(ValueError, match=r'cumulators: column "volume" does not exist in the frame'):
+        restore(state)
+
+
 def test_time_frame_restore_preserves_explicit_volume_last_until_renamed():
-    source = DataFrame({'volume': [1.]}, index=_timestamps(0), time_frame='5m',
-                       cumulators={'volume': 'last'})
+    source = DataFrame({'volume': [1.], 'amount': [1.]}, index=_timestamps(0), time_frame='5m',
+                       cumulators={'volume': 'last', 'amount': 'sum'})
     frame = pickle.loads(pickle.dumps(source)).rename({'volume': 'renamed'})
     frame['volume'] = [1.]
     frame['a'] = [1.]
@@ -229,6 +253,7 @@ def test_time_frame_restore_preserves_explicit_volume_last_until_renamed():
     assert frame['volume'].to_list() == [1., 30.]
     assert frame['renamed'].to_list() == [1., 20.]
     assert frame['a'].to_list() == [1., 20.]
+    assert frame['amount'].to_list() == [1., 30.]
 
 
 @pytest.mark.parametrize('dtype', [None, 'float64'])
