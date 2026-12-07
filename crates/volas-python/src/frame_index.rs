@@ -476,29 +476,15 @@ impl DataFrameILoc {
 
 /// Per-dtype cache so multi-column scalar assignment converts one Python scalar
 /// at most once per distinct dtype rather than allocating per column.
-pub(crate) struct CachedScalar([Option<Column>; 7]);
+pub(crate) struct CachedScalar(crate::cell_scalar::PerDType<Column>);
 
 impl CachedScalar {
     pub(crate) fn new() -> Self {
-        Self([None, None, None, None, None, None, None])
+        Self(crate::cell_scalar::PerDType::new())
     }
 
     pub(crate) fn get(&mut self, value: &Bound<'_, PyAny>, dtype: DType) -> PyResult<Column> {
-        let slot = match dtype {
-            DType::F64 => 0,
-            DType::F32 => 1,
-            DType::I64 => 2,
-            DType::I32 => 3,
-            DType::Bool => 4,
-            DType::Utf8 => 5,
-            DType::Datetime => 6,
-        };
-        if let Some(col) = &self.0[slot] {
-            return Ok(col.clone());
-        }
-        let col = scalar_to_column(value, dtype)?;
-        self.0[slot] = Some(col.clone());
-        Ok(col)
+        self.0.get_or_try_init(dtype, || scalar_to_column(value, dtype)).cloned()
     }
 }
 

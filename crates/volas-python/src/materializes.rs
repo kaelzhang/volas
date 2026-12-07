@@ -10,8 +10,7 @@
 use pyo3::prelude::*;
 use volas_core::DType;
 
-use crate::array_like::NumpyKind;
-use crate::coerce::{binary_numpy_dtype_error, no_complex_dtype, no_timedelta_dtype};
+use crate::array_like::{NoDType, NumpyKind};
 
 /// What a column input materializes to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,34 +24,15 @@ pub(crate) enum Materializes {
     Refused(NoDType),
 }
 
-/// A NumPy dtype kind no volas dtype holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NoDType {
-    Complex,
-    Timedelta,
-    /// Byte strings and void records, named with the reader's context (`"masked "`).
-    Binary(&'static str),
-}
-
-impl NoDType {
-    pub(crate) fn error(self) -> PyErr {
-        match self {
-            Self::Complex => no_complex_dtype(),
-            Self::Timedelta => no_timedelta_dtype(),
-            Self::Binary(context) => binary_numpy_dtype_error(context),
-        }
-    }
-}
-
 impl Materializes {
     /// A 1-D NumPy array of dtype `(kind, itemsize)`, read as NumPy holds it: float32
     /// and int32 keep their width, every other integer (signed or unsigned) reads as
     /// int64 and every other float as float64.
     pub(crate) fn numpy(kind: NumpyKind, itemsize: usize) -> Self {
+        if let Some(no) = kind.no_dtype() {
+            return Self::Refused(no);
+        }
         match (kind, itemsize) {
-            (NumpyKind::Complex, _) => Self::Refused(NoDType::Complex),
-            (NumpyKind::Duration, _) => Self::Refused(NoDType::Timedelta),
-            (NumpyKind::Binary, _) => Self::Refused(NoDType::Binary("")),
             (NumpyKind::Float, 4) => Self::To(DType::F32),
             (NumpyKind::Float, _) => Self::To(DType::F64),
             (NumpyKind::Signed, 4) => Self::To(DType::I32),
@@ -61,7 +41,7 @@ impl Materializes {
             (NumpyKind::Instant, _) => Self::To(DType::Datetime),
             (NumpyKind::Text, _) => Self::To(DType::Utf8),
             // `object` (and any kind NumPy adds): its values decide
-            (NumpyKind::Object | NumpyKind::Other, _) => Self::Undecided,
+            _ => Self::Undecided,
         }
     }
 
@@ -97,16 +77,20 @@ impl Materializes {
             let empty = crate::sequence::declared_cells(v)? == Some(0);
             Ok(Some(Self::To(if empty { DType::F64 } else { dtype })))
         };
+        // a byte-string or void array-like is read as the plain sequence it is
+        if kind != NumpyKind::Binary {
+            if let Some(no) = kind.no_dtype() {
+                return Ok(Some(Self::Refused(no)));
+            }
+        }
         match kind {
-            NumpyKind::Complex => Ok(Some(Self::Refused(NoDType::Complex))),
-            NumpyKind::Duration => Ok(Some(Self::Refused(NoDType::Timedelta))),
             NumpyKind::Unsigned => Ok(Some(Self::To(DType::I64))),
             NumpyKind::Object => Ok(Some(Self::Undecided)),
             NumpyKind::Signed => by_items(DType::I64),
             NumpyKind::Float => by_items(DType::F64),
             NumpyKind::Bool => by_items(DType::Bool),
             NumpyKind::Text => by_items(DType::Utf8),
-            NumpyKind::Instant | NumpyKind::Binary | NumpyKind::Other => Ok(None),
+            _ => Ok(None),
         }
     }
 

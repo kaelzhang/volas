@@ -19,6 +19,8 @@ import pytest
 
 from volas import NA, DataFrame, Timestamp, to_datetime
 
+from .common import BYTES_REFUSAL
+
 
 class _DifferentValue(np.ndarray):
     """Subclass whose Python numeric hooks lie about the array's element."""
@@ -372,13 +374,13 @@ def test_zero_dim_masked_and_void_subclasses_keep_semantics():
 
     # Void 0-d subclass with fake numeric hooks is rejected everywhere
     fake_void = np.array((1, 2), dtype=[("a", "i4"), ("b", "i4")]).view(_DifferentValue)
-    with pytest.raises(TypeError):
+    with pytest.raises(TypeError, match=BYTES_REFUSAL):
         DataFrame({"x": [fake_void]})
-    with pytest.raises(TypeError):
+    with pytest.raises(TypeError, match=BYTES_REFUSAL):
         DataFrame({"x": [1]}).iat.__setitem__((0, 0), fake_void)
-    with pytest.raises(TypeError):
+    with pytest.raises(TypeError, match=BYTES_REFUSAL):
         _ = DataFrame({"x": [1]})["x"] + fake_void
-    with pytest.raises(TypeError):
+    with pytest.raises(TypeError, match=BYTES_REFUSAL):
         DataFrame({"x": [1]}).__setitem__("v", fake_void)
 
 

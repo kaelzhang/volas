@@ -308,7 +308,8 @@ Python selection preserves boolean Series labels and NumPy masked-array validity
 Whole-column assignment broadcasts a zero-dimensional NumPy masked array with
 its dtype and mask intact. Masked cells and arithmetic operands are missing
 values. A masked scalar raises when used in a comparison, as a position or
-as a timestamp.
+as a timestamp, and wherever its kind has no volas dtype (complex,
+`timedelta64`, byte strings or void), as an unmasked one does.
 With integer operands, Series floor division (`//`) keeps the integer supertype
 unless a present dividend has a present zero divisor. That pair promotes the
 result to `float64`. A missing dividend paired with zero stays missing.

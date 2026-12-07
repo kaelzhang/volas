@@ -263,15 +263,18 @@ def test_replace_checks_replacement_source_even_without_a_match():
 
 
 class _CountedNumber:
-    """A float-protocol number that counts how often its source type is read.
+    """A float-protocol number that counts how often its source type is read and how
+    often it is converted.
 
-    Classifying a cell operand looks up its `dtype` once; the count is how many times
-    the operand was classified.
+    Classifying a cell operand looks up its `dtype` once, so `reads` is how many times
+    the operand was classified; `conversions` counts its `__float__` calls, a fixed
+    number for every cell built from it.
     """
 
     def __init__(self, value):
         self.value = value
         self.reads = 0
+        self.conversions = 0
 
     @property
     def dtype(self):
@@ -279,6 +282,7 @@ class _CountedNumber:
         return None
 
     def __float__(self):
+        self.conversions += 1
         return self.value
 
 
@@ -289,6 +293,28 @@ def test_frame_replace_classifies_its_operands_once_for_every_column():
     out = df.replace(old, new)
     assert [out[name].to_list() for name in "abc"] == [[9.0, 2.0], [9.0, 3.0], [4.0, 9.0]]
     assert (old.reads, new.reads) == (1, 1)
+
+
+def _conversions_of_one_replaced_column(values):
+    old, new = _CountedNumber(1.0), _CountedNumber(9.0)
+    DataFrame({"x": values})["x"].replace(old, new)
+    return old.conversions, new.conversions
+
+
+def test_frame_replace_builds_its_cells_once_per_column_dtype():
+    # Two float64 and two int64 columns with 1 in each, so every column is replaced:
+    # the cell 1 matches and the cell 9 writes are built once for float64 and once for
+    # int64, and the budget and the replacement share them — the conversions of one
+    # replaced float64 column plus those of one replaced int64 column, never one build
+    # per column and phase.
+    df = DataFrame({"a": [1.0, 2.0], "b": [3.0, 1.0], "i": [1, 2], "j": [2, 1]})
+    old, new = _CountedNumber(1.0), _CountedNumber(9.0)
+    out = df.replace(old, new)
+    assert [out[name].to_list() for name in "abij"] == [[9.0, 2.0], [3.0, 9.0], [9, 2], [2, 9]]
+    float_old, float_new = _conversions_of_one_replaced_column([1.0, 2.0])
+    int_old, int_new = _conversions_of_one_replaced_column([1, 2])
+    assert float_old > 0 and int_old > 0
+    assert (old.conversions, new.conversions) == (float_old + int_old, float_new + int_new)
 
 
 def test_missing_type_name_does_not_admit_a_decimal_subclass():

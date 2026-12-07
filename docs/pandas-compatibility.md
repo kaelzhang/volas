@@ -445,7 +445,9 @@ as a datetime column, and `None` / `volas.NA` as a float64 column of `NaN`.
 A zero-dimensional NumPy `MaskedArray` broadcasts with its dtype and mask
 intact, so `df['x'] = np.ma.array(42, mask=True)` creates an all-missing int64
 column. A masked scalar used as a cell value, replacement, or fill is missing in
-the target dtype. In a list of cells — or any other sequence of cells, such as a
+the target dtype, unless its kind has no volas dtype (complex, `timedelta64`,
+byte strings or void): that raises the `TypeError` an unmasked one raises,
+before its mask is read. In a list of cells — or any other sequence of cells, such as a
 `tuple` or a `collections.deque` — it is treated like `None`. As an arithmetic
 operand it is `volas.NA`; comparing with it raises `TypeError`, as comparing with
 `None` or `volas.NA` does; it is never a position, a slice bound or a timestamp.

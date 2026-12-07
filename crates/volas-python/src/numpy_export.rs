@@ -231,7 +231,7 @@ pub(crate) fn columns_to_numpy_with<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let np = py.import("numpy")?;
     let requested = np.call_method1("dtype", (dtype,))?;
-    let target = ExportTarget::of(&requested)?;
+    let target = ExportTarget::of(requested.cast()?);
     if frame && matches!(target, ExportTarget::Float | ExportTarget::Integer | ExportTarget::Bool | ExportTarget::Temporal)
         && cols.iter().any(|c| matches!(c.view(), ColumnView::Str(..)))
     {

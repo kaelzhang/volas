@@ -5,11 +5,11 @@ values hold raw bytes, and bytes have no volas dtype, so every cell-write and
 list-inference entry refuses them the way a 1-D byte-string or void array is
 refused. Text (`U`, `StringDType`) is a text cell and is never parsed as a number.
 A refusal decided by the kind happens before the value is unboxed, so its memory
-peak does not grow with the payload.
+peak does not grow with the payload. Complex and timedelta values have no volas dtype
+either: like bytes, a masked one is refused by its kind before its mask is read.
 """
 
 import gc
-import re
 import tracemalloc
 
 import numpy as np
@@ -17,9 +17,7 @@ import pytest
 
 import volas
 
-# The whole message, anchored: Python `bytes` have a message of their own that shares
-# its tail, so a NumPy value routed to that branch must not pass.
-BYTES_REFUSAL = "^" + re.escape("NumPy byte-string and void values hold bytes, and bytes have no volas dtype") + "$"
+from .common import BYTES_REFUSAL, COMPLEX_REFUSAL, TIMEDELTA_REFUSAL
 
 # b"1.5" is valid float text: before the kind was read, `float()` parsed these
 # bytes and wrote 1.5 into the numeric column.
@@ -94,6 +92,7 @@ _NUMERIC_CELL_ENTRIES = {
     "frame-iloc": _set_frame_indexer("iloc", (0, 0)),
     "frame-loc": _set_frame_indexer("loc", (0, "a")),
     "frame-iat": _set_frame_indexer("iat", (0, 0)),
+    "frame-at": _set_frame_indexer("at", (0, "a")),
     "frame-rows": _set_frame_rows([True, False, False]),
     "frame-no-rows": _set_frame_rows([False, False, False]),
     "frame-cells": lambda v: _set_frame_rows(volas.DataFrame({"a": _FALSE_TRUE_FALSE, "i": _FALSE_TRUE_FALSE}))(v),
@@ -129,6 +128,52 @@ def test_numpy_bytes_and_void_are_refused_by_a_text_column(value):
         s[0] = _BINARY_VALUES[value]()
     with pytest.raises(TypeError, match=BYTES_REFUSAL):
         s.fillna(_BINARY_VALUES[value]())
+
+
+# A masked 0-d value of a kind no volas dtype holds: its hidden value (1j, one second)
+# was once never looked at, and the cell entries wrote a missing cell for it while a
+# whole-column write and a 1-D masked array of the same kind refused it.
+_NO_DTYPE_MASKED_VALUES = {
+    "masked-complex-0d": (lambda: np.ma.array(np.array(1j), mask=True), COMPLEX_REFUSAL),
+    "masked-timedelta-0d": (lambda: np.ma.array(np.array(np.timedelta64(1, "s")), mask=True), TIMEDELTA_REFUSAL),
+}
+
+
+@pytest.mark.parametrize("entry", list(_NUMERIC_CELL_ENTRIES))
+@pytest.mark.parametrize("value", list(_NO_DTYPE_MASKED_VALUES))
+def test_masked_complex_and_timedelta_are_refused_on_every_cell_entry(entry, value):
+    make, refusal = _NO_DTYPE_MASKED_VALUES[value]
+    with pytest.raises(TypeError, match=refusal):
+        _NUMERIC_CELL_ENTRIES[entry](make())
+
+
+@pytest.mark.parametrize("value", list(_NO_DTYPE_MASKED_VALUES))
+def test_masked_complex_and_timedelta_are_refused_by_text_and_datetime_columns(value):
+    make, refusal = _NO_DTYPE_MASKED_VALUES[value]
+    s = volas.DataFrame({"s": ["a", None]})["s"]
+    t = volas.DataFrame({"t": volas.to_datetime(["2024-01-02", None])})["t"]
+    for column in (s, t):
+        with pytest.raises(TypeError, match=refusal):
+            column[0] = make()
+        with pytest.raises(TypeError, match=refusal):
+            column.fillna(make())
+
+
+# The 1-D masked path refuses the same kinds with the same refusal, the mask unread.
+@pytest.mark.parametrize(
+    ("values", "refusal"),
+    [
+        (np.ma.array(np.array([1j]), mask=[True]), COMPLEX_REFUSAL),
+        (np.ma.array(np.array([np.timedelta64(1, "s")]), mask=[True]), TIMEDELTA_REFUSAL),
+    ],
+    ids=["complex", "timedelta"],
+)
+def test_masked_complex_and_timedelta_arrays_are_refused_as_columns(values, refusal):
+    with pytest.raises(TypeError, match=refusal):
+        volas.DataFrame({"a": values})
+    df = _frame()
+    with pytest.raises(TypeError, match=refusal):
+        df["b"] = np.ma.array(np.ma.getdata(values).repeat(3), mask=[True] * 3)
 
 
 def test_numpy_bytes_refusal_names_no_payload():
