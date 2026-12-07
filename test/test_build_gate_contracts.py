@@ -245,6 +245,157 @@ def test_msvc_identity_refuses_unsupported_architecture(msvc_tools):
         build_config.tools("riscv64-pc-windows-msvc")
 
 
+def test_windows_release_guidance_names_the_required_tools_and_explicit_linker():
+    text = (ROOT / "DEVELOPMENT.md").read_text()
+    guidance = text.split("On Windows MSVC,", 1)[1].split("\n\n", 1)[0]
+    for term in ("vswhere.exe", "VsDevCmd.bat", "Windows SDK", "link.exe", "-Clinker", "absolute"):
+        assert term in guidance
+
+
+def raw_signature(*inputs, output=None):
+    return {"sig": {"inputs": list(inputs), "output": output}, "generics": {"params": []}}
+
+
+def raw_slice(name, mutable=False):
+    return {"borrowed_ref": {"is_mutable": mutable, "type": {"slice": {"primitive": name}}}}
+
+
+def raw_path(name, *args, mutable=None):
+    generic = {"angle_bracketed": {"args": [{"type": arg} for arg in args]}} if args else None
+    path = {"resolved_path": {"path": name, "args": generic}}
+    return path if mutable is None else {"borrowed_ref": {"is_mutable": mutable, "type": path}}
+
+
+def test_raw_recovery_constructors_have_distinct_storage_probes():
+    from scripts.test_raw_admission import call_for
+
+    stage = raw_path("MaStage")
+    optional = raw_path("Option", raw_path("AdmittedWorkspace"))
+    for name, inputs, field in (
+        ("new", [("stage", stage)], "recovery"),
+        ("try_new_in", [("stage", stage), ("workspace", optional), ("live", {"primitive": "u128"})],
+         "capped_recovery"),
+    ):
+        output = raw_path("Result", raw_path("Option", raw_path("Self")))
+        _, periods, fields, expression = call_for(
+            f"indicators::FiniteMeanRecovery::{name}", raw_signature(*inputs, output=output))
+        # The window comes from the recovery fixture, not the generic period sweep.
+        assert periods == 0 and fields == {field}
+        assert "case.input.stage(case.input.recovery_period)" in expression
+        assert expression.startswith("rejection(")
+
+
+@pytest.mark.parametrize(("path", "inputs", "columns", "state"), [
+    ("smoothing::SmoothingCodec::advance_block",
+     (("data", raw_slice("f64")), ("output", raw_slice("f64", True))), 1, "smoothing"),
+    ("indicators::VolatilityCodec::advance_block",
+     (("bars", {"array": {"len": "3", "type": raw_slice("f64")}}),
+      ("sink", raw_slice("f64", True))), 3, "volatility"),
+])
+def test_raw_block_codec_maps_independent_input_and_output_lengths(path, inputs, columns, state):
+    from scripts.test_raw_admission import call_for
+
+    live = raw_path(state.title() + "State", mutable=True)
+    width, _, fields, expression = call_for(path, raw_signature(("live", live), *inputs))
+    assert width == columns
+    assert fields == {"block", state}
+    assert "&mut case.block[..case.input.output_len()]" in expression
+    assert f"(case.{state}.as_mut().unwrap()," in expression
+    assert all(f"case.input.column({slot})" in expression for slot in range(columns))
+
+
+@pytest.mark.parametrize(("path", "inputs", "output", "expected", "fields", "fragment"), [
+    ("indicators::finite_ppo_in_place",
+     [("data", raw_slice("f64")), ("fast", raw_slice("f64", True)), ("slow", raw_slice("f64"))],
+     None, 3, {"fast: Some(1)"}, "&mut case.fast[..case.input.column_len(1)], case.input.column(2)"),
+    ("indicators::MaStage::step_recursive_line",
+     [("extra", raw_slice("f64")), ("next", raw_slice("f64", True)), ("next_extra", raw_slice("f64", True))],
+     None, 1, {"next", "next_extra"}, "&mut case.next_extra[..case.input.extra_width()]"),
+    ("indicators::MaSnapshots::write",
+     [("out", {"borrowed_ref": {"is_mutable": True, "type": raw_path("StateWordWriter")}})],
+     raw_path("Result", {"tuple": []}), 0, {"writer"},
+     "Some(indicators::MaSnapshots::write(&mut StateWordWriter::new(&mut case.writer, case.input.width).unwrap()).is_err())"),
+    ("indicators::stoch_state_len_for",
+     [("stages", {"borrowed_ref": {"is_mutable": False, "type": {"slice": {"tuple": [
+         {"primitive": "usize"}, {"primitive": "usize"}]}}}})],
+     raw_path("Option", {"primitive": "usize"}), 0, {"stages"},
+     "[..case.input.stages_len]"),
+    ("indicators::all_of_last",
+     [("truth", {"borrowed_ref": {"is_mutable": False, "type": {"slice": raw_path(
+         "Option", {"primitive": "bool"})}}}), ("tail", raw_slice("f64"))],
+     None, 2, set(), "(case.input.truth(0), case.input.column(1))"),
+    ("indicators::FiniteMeanRecovery::push",
+     [("self", {"borrowed_ref": {"is_mutable": True, "type": {"generic": "Self"}}})],
+     raw_path("Option", raw_path("Wide")), 0, {"mean"},
+     "{ let _ = case.mean.as_mut().unwrap().push(); None }"),
+    ("indicators::FiniteMeanRecovery::try_push",
+     [("self", {"borrowed_ref": {"is_mutable": True, "type": {"generic": "Self"}}})],
+     raw_path("Result", raw_path("Option", raw_path("Wide"))), 0, {"mean"},
+     "Some(case.mean.as_mut().unwrap().try_push().is_err())"),
+    ("indicators::VolatilityCodec::advance",
+     [("state", raw_path("VolatilityState", mutable=True)), ("prior", raw_path("VolatilityState"))],
+     None, 0, {"volatility"}, "(case.volatility.as_mut().unwrap(), volatility_state())"),
+    ("smoothing::SmoothingCodec::advance",
+     [("state", raw_path("SmoothingState", mutable=True)), ("prior", raw_path("SmoothingState"))],
+     None, 0, {"smoothing"},
+     "(case.smoothing.as_mut().unwrap(), indicators::SmoothingCodec::ema(3).capture(&[1.0; 8]).unwrap())"),
+    ("indicators::SmoothingState::write_snapshot",
+     [("words", raw_slice("f64", True))], {"primitive": "bool"}, 0, {"next"},
+     "Some(!indicators::SmoothingState::write_snapshot(&mut case.next[..case.input.width]))"),
+])
+def test_raw_admission_keeps_every_mutable_object_in_the_case(path, inputs, output, expected, fields, fragment):
+    from scripts.test_raw_admission import call_for
+
+    columns, _, found, expression = call_for(path, raw_signature(*inputs, output=output))
+    assert columns == expected and found == fields
+    assert fragment in expression
+    # A temporary buffer would leave the rejection check without its object.
+    assert ".to_vec()" not in expression and "&mut [0.0;" not in expression
+
+
+def test_raw_admission_refuses_an_unregistered_mutable_receiver():
+    from scripts.test_raw_admission import call_for
+
+    receiver = ("self", {"borrowed_ref": {"is_mutable": True, "type": {"generic": "Self"}}})
+    with pytest.raises(ValueError, match="new mutable receiver indicators::RecursivePpo::reset"):
+        call_for("indicators::RecursivePpo::reset", raw_signature(receiver))
+
+
+def test_raw_admission_default_run_builds_and_runs_the_whole_matrix(tmp_path, monkeypatch):
+    from scripts import test_raw_admission
+
+    summary = {"path": ["volas_compute", "raw", "kernels", "probe"], "kind": "function"}
+    item = {"inner": {"function": raw_signature(("data", raw_slice("f64")), output=raw_path(
+        "Vec", {"primitive": "f64"}))}, "span": {"filename": "probe.rs", "begin": [7, 0]}}
+    document = tmp_path / "raw.json"
+    document.write_text(json.dumps({"index": {"1": item}, "paths": {"1": summary}}))
+    commands = []
+
+    def record(command, cwd):
+        commands.append((command, cwd))
+        return subprocess.CompletedProcess(command, 3)
+
+    monkeypatch.setattr(test_raw_admission.subprocess, "run", record)
+    work = tmp_path / "matrix"
+    monkeypatch.setattr(sys, "argv", ["test_raw_admission.py", str(document), str(work), "--generate-only"])
+    assert test_raw_admission.main() == 0 and commands == []
+    monkeypatch.setattr(sys, "argv", ["test_raw_admission.py", str(document), str(work)])
+    assert test_raw_admission.main() == 3
+    assert commands == [(["cargo", "test", "--offline", "--manifest-path", str(work / "Cargo.toml"),
+                          "--", "--nocapture", "--test-threads=1"], ROOT)]
+    matrix = ROOT / "crates/volas-compute/tests/raw_admission_matrix"
+    assert (work / "src/self_test.rs").read_text() == (matrix / "self_test.rs").read_text()
+    assert (work / "src/lib.rs").read_text().endswith((matrix / "support.rs").read_text())
+    assert 'p.run("kernels::probe", Shape { columns: 1, periods: 0, ..Shape::default() }' in (
+        work / "src/entries.rs").read_text()
+    import runpy
+
+    monkeypatch.setattr(sys, "argv", ["test_raw_admission.py", str(document), str(work), "--generate-only"])
+    with pytest.raises(SystemExit) as exit_status:
+        runpy.run_path(str(ROOT / "scripts/test_raw_admission.py"), run_name="__main__")
+    assert exit_status.value.code == 0
+
+
 @pytest.mark.parametrize(("parameters", "expected"), [
     ([{"name": "BOUNDED", "kind": {"const": {"type": {"primitive": "bool"}, "default": None}}}],
      "indicators::percent_oscillator::<true>(0.5, 0.5)"),
@@ -265,6 +416,9 @@ def test_raw_admission_supplies_explicit_const_arguments(parameters, expected):
 
 @pytest.mark.parametrize("use_configuration", [False, True])
 def test_windows_flag_probe_uses_the_same_host_executables(msvc_tools, tmp_path, monkeypatch, use_configuration):
+    # Import before patching: build_release binds run_child when it is first imported.
+    from scripts import build_release
+
     target = "x86_64-pc-windows-msvc"
 
     def record_query(command, *, env, **kwargs):
@@ -285,8 +439,6 @@ def test_windows_flag_probe_uses_the_same_host_executables(msvc_tools, tmp_path,
 
     monkeypatch.setattr(build_config, "run_child", record_query)
     if use_configuration:
-        from scripts import build_release
-
         config = build_config.configuration(ROOT, target, tmp_path / "flags.log")
         assert config["flags"] == []
 
@@ -353,7 +505,7 @@ def test_raw_admission_keeps_the_cascade_probe_width():
         "generics": {"params": [{"name": "'a", "kind": {"lifetime": {}}}, const]},
     }
     assert call_for("kernels::ema_cascade_step", signature)[-1] == (
-        "{ let _ = kernels::ema_cascade_step::<3>(&mut [0.0; 3]); None }"
+        "{ let _ = kernels::ema_cascade_step::<3>(&mut case.cascade); None }"
     )
     signature["generics"]["params"] = [const]
     with pytest.raises(ValueError, match="unhandled const generic S: usize"):

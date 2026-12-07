@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Generate the executable raw Rust admission matrix from public rustdoc JSON.
+"""Generate and run the raw Rust admission matrix from public rustdoc JSON.
 
 Produce the input with cargo +nightly rustdoc -p volas-compute --lib --
--Z unstable-options --output-format json --document-hidden-items. Build the generated crate offline.
-Run its test binary under the release executor's memory guard.
+-Z unstable-options --output-format json --document-hidden-items.
+The generated crate runs offline with an allocation guard and one test thread.
 """
 
 import argparse
 import json
 from pathlib import Path
+import subprocess
 
 
 def type_name(spec):
@@ -99,6 +100,7 @@ def call_for(path, function):
     fields = set()
     columns = 0
     periods = 0
+    recovery = owner == "FiniteMeanRecovery" and name in {"new", "try_new_in"}
 
     def period():
         nonlocal periods
@@ -117,9 +119,7 @@ def call_for(path, function):
     for argname, arg_type in function["sig"]["inputs"]:
         kind = type_name(arg_type)
         if kind == "&[f64]" and argname not in {"state", "own", "words", "snapshot"}:
-            arg = "case.input.tail()" if argname == "tail" else column()
-        elif path == "indicators::VolatilityCodec::advance_block" and kind == "[&[f64]; 3]":
-            arg = "std::array::from_fn(|i| &case.input.fixture.bars[i][..case.input.len])"
+            arg = column()
         elif kind.startswith("[&[f64]; "):
             arg = "[" + ", ".join(column() for _ in range(int(kind.split("; ")[1][:-1]))) + "]"
         elif kind == "&[f64]":
@@ -128,11 +128,15 @@ def call_for(path, function):
         elif kind.startswith("&[f64; "):
             arg = f"&[0.0; {kind.split('; ')[1][:-1]}]"
         elif kind == "&mut [f64]" and name == "finite_ppo_in_place" and argname == "fast":
-            arg = "&mut " + column() + ".to_vec()"
+            fields.add(f"fast: Some({columns})")
+            arg = f"&mut case.fast[..case.input.column_len({columns})]"
+            columns += 1
         elif kind == "&mut [f64]" and name == "advance_block":
-            arg = "&mut [0.0; ROWS + 1][..case.input.len]"
+            fields.add("block")
+            arg = "&mut case.block[..case.input.output_len()]"
         elif kind == "&mut [f64]" and argname == "next_extra":
-            arg = "&mut [0.0; WORDS][..case.input.width]"
+            fields.add("next_extra")
+            arg = "&mut case.next_extra[..case.input.extra_width()]"
         elif kind == "&mut [f64]":
             fields.add("next")
             arg = "&mut case.next[..case.input.width]"
@@ -146,7 +150,8 @@ def call_for(path, function):
             fields.add("marks")
             arg = "volas_compute::pass::StateSink::marks(&case.marks)"
         elif kind == "&mut StateWordWriter":
-            arg = "&mut volas_core::dataframe::StateWordWriter::new(&mut Vec::with_capacity(WORDS), WORDS).unwrap()"
+            fields.add("writer")
+            arg = "&mut StateWordWriter::new(&mut case.writer, case.input.width).unwrap()"
         elif kind == "usize" and argname in ("from", "row", "i"):
             fields.add("position")
             arg = "case.input.position"
@@ -172,7 +177,8 @@ def call_for(path, function):
             length = 3 if kind == "[usize; 3]" else 4
             arg = "[" + ", ".join(period() for _ in range(length)) + "]"
         elif kind == "&[(usize, usize)]":
-            arg = f"&[({period()}, case.input.matype), ({period()}, case.input.matype)]"
+            fields.add("stages")
+            arg = f"&[({period()}, case.input.matype), ({period()}, case.input.matype), (3, 0)][..case.input.stages_len]"
         elif kind == "(usize, T)":
             arg = f"({period()}, 0_u8)"
         elif kind == "NonZeroUsize":
@@ -194,28 +200,41 @@ def call_for(path, function):
         elif kind == "&str":
             arg = '"doji"' if "candle" in name else '"roc"'
         elif kind == "&[Option<bool>]":
-            arg = "case.input.truth()"
+            arg = f"case.input.truth({columns})"
+            columns += 1
         elif kind == "impl Fn":
             arg = "|x, _| x" if argname == "project" else "|i| i as f64"
         elif kind == "impl FnOnce" and argname == "wide":
             arg = "|| None"
         elif kind == "&mut [f64; S]":
-            arg = "&mut [0.0; 3]"
+            arg = "&mut case.cascade"
         elif kind in ("Self", "&Self", "&mut Self"):
             arg = f"case.input.stage({period()})" if owner == "MaStage" else RECEIVER_FIXTURES.get(owner)
             if arg is None:
                 raise ValueError(f"new receiver {path}")
+            if kind == "&mut Self":
+                if owner != "FiniteMeanRecovery":
+                    raise ValueError(f"new mutable receiver {path}")
+                fields.add("mean")
+                arg = "case.mean.as_mut().unwrap()"
             if argname == "self":
                 target = f"{arg}.{name}"
                 continue
+        elif kind == "MaStage" and recovery:
+            fields.add("recovery" if name == "new" else "capped_recovery")
+            arg = "case.input.stage(case.input.recovery_period)"
         elif kind == "MaStage":
             arg = f"case.input.stage({period()})"
-        elif kind in ("VolatilityState", "&mut VolatilityState"):
-            state = f"{VOLATILITY_CODEC}.capture([&[1.5; 8], &[0.5; 8], &[1.0; 8]]).unwrap()"
-            arg = "&mut " + state if kind.startswith("&mut ") else state
-        elif kind in ("SmoothingState", "&mut SmoothingState"):
-            state = RECEIVER_FIXTURES["SmoothingState"]
-            arg = "&mut " + state if kind.startswith("&mut ") else state
+        elif kind == "&mut VolatilityState":
+            fields.add("volatility")
+            arg = "case.volatility.as_mut().unwrap()"
+        elif kind == "VolatilityState":
+            arg = "volatility_state()"
+        elif kind == "&mut SmoothingState":
+            fields.add("smoothing")
+            arg = "case.smoothing.as_mut().unwrap()"
+        elif kind == "SmoothingState":
+            arg = RECEIVER_FIXTURES["SmoothingState"]
         elif kind == "AdmittedWorkspace":
             arg = WORKSPACE
         elif kind == "Option<AdmittedWorkspace>":
@@ -249,6 +268,13 @@ def call_for(path, function):
     generic = f"::<{', '.join(generic_args)}>" if any(arg != "_" for arg in generic_args) else ""
     call = f"{target}{generic}({', '.join(args)})"
     result = type_name(function["sig"]["output"])
+    if owner == "FiniteMeanRecovery" and name in {"push", "try_push"}:
+        # A successful warm-up push returns no mean yet.
+        expression = f"Some({call}.is_err())" if name == "try_push" else f"{{ let _ = {call}; None }}"
+        return columns, periods, fields, expression
+    if result == "Result<()>" or (result == "bool" and fields & {"next", "out"}):
+        rejected = f"{call}.is_err()" if result == "Result<()>" else f"!{call}"
+        return columns, periods, fields, f"Some({rejected})"
     if result.startswith("Result<"):
         result = result[len("Result<"):-1]
         if result.startswith("Option<"):
@@ -270,7 +296,7 @@ def call_for(path, function):
 
 
 def generate(document, work, repo):
-    support = repo / "crates/volas-compute/tests/raw_admission_matrix/support.rs"
+    matrix = repo / "crates/volas-compute/tests/raw_admission_matrix"
     source = work / "src"
     source.mkdir(parents=True, exist_ok=True)
     manifest = (
@@ -280,7 +306,8 @@ def generate(document, work, repo):
         f'volas-core = {{ path = {json.dumps(str(repo / "crates/volas-core"))} }}\n'
     )
     (work / "Cargo.toml").write_text(manifest)
-    (source / "lib.rs").write_text("#![cfg(test)]\n" + support.read_text())
+    (source / "lib.rs").write_text("#![cfg(test)]\n" + (matrix / "support.rs").read_text())
+    (source / "self_test.rs").write_text((matrix / "self_test.rs").read_text())
 
     entries = sorted(raw_functions(document))
     names = [path for path, _ in entries]
@@ -288,10 +315,9 @@ def generate(document, work, repo):
         raise ValueError("rustdoc did not provide a unique, nonempty public raw inventory")
     lines = []
     inventory = []
-    flags = ["position", "origin", "marks", "state", "next", "out", "state_result"]
     for path, item in entries:
         columns, periods, fields, expression = call_for(path, item["inner"]["function"])
-        settings = [f"{field}: true" for field in flags if field in fields]
+        settings = [field if ":" in field else f"{field}: true" for field in sorted(fields)]
         settings = ", ".join([f"columns: {columns}", f"periods: {periods}", *settings])
         receiver = "case" if "case." in expression else "_case"
         lines.append(
@@ -311,9 +337,18 @@ def main():
     parser.add_argument("rustdoc_json", type=Path)
     parser.add_argument("scratch", type=Path)
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent)
+    parser.add_argument("--generate-only", action="store_true")
     args = parser.parse_args()
-    generate(json.loads(args.rustdoc_json.read_text()), args.scratch.resolve(), args.repo.resolve())
+    work, repo = args.scratch.resolve(), args.repo.resolve()
+    generate(json.loads(args.rustdoc_json.read_text()), work, repo)
+    if not args.generate_only:
+        return subprocess.run(
+            ["cargo", "test", "--offline", "--manifest-path", str(work / "Cargo.toml"),
+             "--", "--nocapture", "--test-threads=1"],
+            cwd=repo,
+        ).returncode
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

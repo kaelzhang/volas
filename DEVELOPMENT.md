@@ -40,9 +40,15 @@ installation (`--no-build-isolation`), and runs the full prerequisite check.
 Neither target updates a floating stable toolchain. Continue passing the same
 `PYTHON` to each make command, or export `VOLAS_PYTHON` once.
 
-On Windows MSVC, the release build uses the Rust toolchain's Visual Studio
-linker discovery. Build metrics record wall time on every platform. Child CPU
-time and peak RSS are available on hosts that provide `getrusage`.
+On Windows MSVC, the release driver requires the Visual Studio installer
+(`vswhere.exe`), `cmd.exe`, the Visual C++ tools for the target architecture,
+and a matching Windows SDK with its libraries. It runs `VsDevCmd.bat` to
+resolve `link.exe` and the SDK environment, records the linker's version and
+content hash and the SDK identity, and passes the absolute linker path to
+rustc with `-Clinker`. Incomplete toolchains fail before compilation.
+
+Build metrics record wall time on every platform. Child CPU time and peak RSS
+are available on hosts that provide `getrusage`.
 
 The release build owner reads runtime requirements from `pyproject.toml` and
 installs them into a fresh artifact-local directory before the final native
