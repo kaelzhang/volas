@@ -163,7 +163,7 @@ impl PyDataFrame {
             .collect::<PyResult<Vec<_>>>()?;
         cells(df, cols)
     }
-    /// Linear interpolation per numeric column (pandas `interpolate`).
+    /// Linear interpolation per numeric column. Leading and trailing gaps stay missing.
     pub(crate) fn interpolate(&self) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
         apply_column_op(df, volas_core::ColumnOp::Interpolate, "interpolated frame bytes", |position, _| {

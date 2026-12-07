@@ -20,13 +20,17 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Read build tool versions
+        id: toolchain
+        run: python scripts/check_toolchain.py --versions >> "$GITHUB_OUTPUT"
+
       # numpy is required for type ANALYSIS, not just runtime: volas_rs.pyi types
       # boolean masks as `npt.NDArray[np.bool_]`. Without numpy installed,
       # `ignore_missing_imports` silently degrades those annotations to Any, which
       # widens the first `.loc` __getitem__ overload until mypy (correctly) flags
       # the narrower ones as unreachable [overload-cannot-match].
       - name: Install ruff, mypy and numpy
-        run: python -m pip install ruff mypy numpy
+        run: python -m pip install ruff "${{ steps.toolchain.outputs.mypy }}" numpy
 
       - name: Check handwritten file line counts
         run: python scripts/check_line_count.py
@@ -36,10 +40,6 @@ jobs:
 
       - name: mypy (package)
         run: mypy volas
-
-      - name: Read build tool versions
-        id: toolchain
-        run: python scripts/check_toolchain.py --versions >> "$GITHUB_OUTPUT"
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -55,6 +55,9 @@ jobs:
 
       - name: cargo clippy (warnings are errors)
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Check Python sequence extraction
+        run: python scripts/check_sequence_extraction.py
 
       - name: Cargo.lock is in sync (release builds pass --locked)
         run: cargo metadata --locked --format-version 1 > /dev/null
@@ -92,7 +95,7 @@ jobs:
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
-          tool: cargo-llvm-cov
+          tool: cargo-llvm-cov@${{ steps.toolchain.outputs['cargo-llvm-cov'] }}
 
       - name: Create virtual environment
         run: |
@@ -153,7 +156,7 @@ jobs:
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
-          tool: cargo-llvm-cov
+          tool: cargo-llvm-cov@${{ steps.toolchain.outputs['cargo-llvm-cov'] }}
 
       - name: Create virtual environment
         run: |
@@ -167,7 +170,7 @@ jobs:
           python -m pip install --no-build-isolation -e . --group dev
 
       - name: Check build prerequisites
-        run: python scripts/check_toolchain.py
+        run: python scripts/check_toolchain.py --cargo-llvm-cov
 
       # Runs the cargo unit tests and the pytest suite (against the instrumented
       # extension) and writes their per-line union to target/volas-cov/union.lcov.

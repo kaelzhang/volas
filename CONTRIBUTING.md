@@ -19,10 +19,10 @@ volas is a Rust workspace exposed to Python via PyO3 / maturin.
 ```bash
 make install     # dev install (the dev dependency group) + build the extension
 make build       # rebuild the compiled extension
-make test        # full suite: cargo ∪ pytest, 100% coverage gate (debug, overflow-checked)
-make lint        # ruff + mypy (package) + cargo clippy
+make test        # full suite: cargo ∪ pytest, 100% Rust line coverage, including Python bindings
+make lint        # file sizes, ruff, mypy, clippy and sequence extraction
 make types       # stub == runtime, public API fully typed
-make benchmark   # reproduce the benchmark vs pandas / polars / stock-pandas / TA-Lib
+make benchmark   # reproduce the benchmark vs pandas / polars / stock-pandas / TA-Lib / pandas-ta
 ```
 
 A change is ready when `make test` and `make types` are green. CI runs the same

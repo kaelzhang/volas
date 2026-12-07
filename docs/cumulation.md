@@ -6,8 +6,13 @@ Suppose we have a csv file containing kline data of a stock in the 1-minute time
 frame:
 
 <!-- doc-example: setup
-minutes = [0, 1, 2, 3, 4, 4, *range(5, 20)]
-rows = [f'2020-01-01 00:{m:02d}:00,329.4,331.6,327.6,328.8,14202519' for m in minutes]
+rows = """2020-01-01 00:00:00,329.4,331.6,327.6,328.8,14202519
+2020-01-01 00:01:00,330.0,332.0,328.0,331.0,13953191
+2020-01-01 00:02:00,332.8,332.8,328.4,331.0,10339120
+2020-01-01 00:03:00,332.0,334.2,330.2,331.0,9904468
+2020-01-01 00:04:00,329.6,330.2,324.9,324.9,13947162
+2020-01-01 00:04:00,329.6,330.2,324.8,324.8,13947163
+2020-01-01 00:05:00,325.0,327.8,324.8,327.6,10448427""".splitlines()
 csv_path = 'kline_1m.csv'
 open(csv_path, 'w').write('\n'.join(['date,open,high,low,close,volume', *rows]) + '\n')
 -->
@@ -18,17 +23,17 @@ print(csv)
 ```
 
 ```
-                   date   open   high    low  close    volume
-0   2020-01-01 00:00:00  329.4  331.6  327.6  328.8  14202519
-1   2020-01-01 00:01:00  330.0  332.0  328.0  331.0  13953191
-2   2020-01-01 00:02:00  332.8  332.8  328.4  331.0  10339120
-3   2020-01-01 00:03:00  332.0  334.2  330.2  331.0   9904468
-4   2020-01-01 00:04:00  329.6  330.2  324.9  324.9  13947162
-5   2020-01-01 00:04:00  329.6  330.2  324.8  324.8  13947163    <- an update of
-                                                                    2020-01-01 00:04:00
-...
-19  2020-01-01 00:19:00  327.0  327.2  322.0  323.0  15086985
+                  date   open   high    low  close    volume
+0  2020-01-01 00:00:00  329.4  331.6  327.6  328.8  14202519
+1  2020-01-01 00:01:00  330.0  332.0  328.0  331.0  13953191
+2  2020-01-01 00:02:00  332.8  332.8  328.4  331.0  10339120
+3  2020-01-01 00:03:00  332.0  334.2  330.2  331.0   9904468
+4  2020-01-01 00:04:00  329.6  330.2  324.9  324.9  13947162
+5  2020-01-01 00:04:00  329.6  330.2  324.8  324.8  13947163
+6  2020-01-01 00:05:00  325.0  327.8  324.8  327.6  10448427
 ```
+
+The second row stamped `00:04` supersedes the first.
 
 Datetime row labels must strictly increase and contain no NaT. A plain frame
 cannot hold these duplicate timestamps. Normalize the raw rows before promoting
@@ -60,10 +65,13 @@ print(df)
 
 ```
                       open   high    low  close    volume
+date
 2020-01-01 00:00:00  329.4  331.6  327.6  328.8  14202519
 2020-01-01 00:01:00  330.0  332.0  328.0  331.0  13953191
-...
-2020-01-01 00:19:00  327.0  327.2  322.0  323.0  15086985
+2020-01-01 00:02:00  332.8  332.8  328.4  331.0  10339120
+2020-01-01 00:03:00  332.0  334.2  330.2  331.0   9904468
+2020-01-01 00:04:00  329.6  330.2  324.8  324.8  13947163
+2020-01-01 00:05:00  325.0  327.8  324.8  327.6  10448427
 ```
 
 You must have figured it out that the data frame now has a
@@ -80,11 +88,10 @@ print(df_5m)
 Now we get a 5-minute kline:
 
 ```
-                      open   high    low  close      volume
-2020-01-01 00:00:00  329.4  334.2  324.8  324.8  62346461.0
-2020-01-01 00:05:00  325.0  327.8  316.2  322.0  82176419.0
-2020-01-01 00:10:00  323.0  327.8  314.6  327.6  74409815.0
-2020-01-01 00:15:00  330.0  335.2  322.0  323.0  82452902.0
+                      open   high    low  close    volume
+date
+2020-01-01 00:00:00  329.4  334.2  324.8  324.8  62346461
+2020-01-01 00:05:00  325.0  327.8  324.8  327.6  10448427
 ```
 
 An empty DatetimeIndex input returns an empty time-frame-aware result with the
@@ -102,11 +109,10 @@ Unknown columns or aggregator names raise on every target.
 column that should be summed, such as a turnover (`amount`) column that would
 otherwise default to `last`:
 
-<!-- doc-example: setup
-df['amount'] = df['close'] * df['volume']
--->
 ```py
-df.cumulate('1h', cumulators={'amount': 'sum'})
+with_amount = df.copy()
+with_amount['amount'] = with_amount['close'] * with_amount['volume']
+with_amount.cumulate('1h', cumulators={'amount': 'sum'})
 ```
 
 The supported aggregators are `first`, `max`, `min`, `last` and `sum`. Each keeps
@@ -198,8 +204,9 @@ print(cum)
 ```
 
 ```
-                      open   high    low  close      volume
-2020-01-01 00:00:00  329.4  332.0  327.6  331.0  28155710.0
+             open   high    low  close    volume
+date
+2020-01-01  329.4  332.0  327.6  331.0  28155710
 ```
 
 Fold in `00:02`, `00:03` and `00:04` and the window fills up. That single forming
@@ -214,8 +221,9 @@ print(cum)
 ```
 
 ```
-                      open   high    low  close      volume
-2020-01-01 00:00:00  329.4  334.2  324.8  324.8  62346461.0
+             open   high    low  close    volume
+date
+2020-01-01  329.4  334.2  324.8  324.8  62346461
 ```
 
 Now fold in `00:05`. It opens the **next** window, so the `00:00` bar is finalized
@@ -229,9 +237,10 @@ print(cum)
 ```
 
 ```
-                      open   high    low  close      volume
-2020-01-01 00:00:00  329.4  334.2  324.8  324.8  62346461.0   <- finalized
-2020-01-01 00:05:00  325.0  327.8  324.8  327.6  10448427.0   <- still forming
+                      open   high    low  close    volume
+date
+2020-01-01 00:00:00  329.4  334.2  324.8  324.8  62346461
+2020-01-01 00:05:00  325.0  327.8  324.8  327.6  10448427
 ```
 
 Two properties make this safe for a live feed:

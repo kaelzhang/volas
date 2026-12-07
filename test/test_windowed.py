@@ -83,7 +83,7 @@ def test_window_without_lookback_rejected():
 
 
 def test_max_lookback_int_and_list_equivalent():
-    # max_lookback=N and max_lookback=[directives whose largest lookback is N] size the
+    # max_lookback=N and a directive list with maximum lookback or resume reach N size the
     # retained margin (window + N) identically — the list form just derives the int.
     data = _ohlcv(100)
     by_int = _windowed(data, 100, window=30, max_lookback=14)

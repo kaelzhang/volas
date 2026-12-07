@@ -539,9 +539,9 @@ df = read_csv('data.tsv', sep='\t', header=False,  # 无表头 -> '0'..'n-1'
   - `'ms'`——毫秒
   - `'us'`——微秒
   - `'ns'`——纳秒（默认）
-- **format?** `str | None = None` 为**字符串**输入指定 `strftime` / `strptime` 格式，`None` 时自动推断。偏移量（`%z` / `%:z`）使值成为绝对时刻，可用 `Z` 表示 UTC，也可以直接接下一个格式字段。省略的日期字段取 `1900-01-01` 的对应值，省略的时间字段取零，`%I` 未配 `%p` 时按上午解析。两位年份在 69 处分界。`%s` 读取有符号的 epoch 秒，`%f` 读取一到九位的秒的小数部分（`.5` 为半秒），`strftime('%f')` 的结果可解析回同一瞬时。`%Z`（时区*名字*）抛出 `ValueError`，请改用数字偏移量。
+- **format?** `str | None = None` 为**字符串**输入指定 `strftime` / `strptime` 格式，`None` 时自动推断。偏移量（`%z` / `%:z`）使值成为绝对时刻，可用 `Z` 表示 UTC，也可以直接接下一个格式字段。省略的日期字段取 `1900-01-01` 的对应值，省略的时间字段取零，`%I` 未配 `%p` 时按上午解析。两位年份在 69 处分界。`%s` 读取有符号的 epoch 秒，`%f` 读取一到九位的秒的小数部分（`.5` 为半秒），`%f` 格式化时只输出六位，会截去亚微秒部分。要保留纳秒，请在完整日期、时间及所需的时区偏移格式中使用 `%9f` 或 `%.f`。`%Z`（时区*名字*）抛出 `ValueError`，请改用数字偏移量。
 
-Naive 字符串按 UTC 解析，带偏移（`…+08:00`）的字符串表示绝对瞬时；偏移可以跟在时间之后，也可以直接跟在日期之后（`2024-01-01+08:00`）。若要把结果索引*显示*在某个时区，请先设为索引，再用 `tz_localize` / `tz_convert` 打上时区标记（参见[时区](#时区)）。
+带偏移（`…+08:00`）的字符串和数字 epoch 表示绝对瞬时。偏移可以跟在时间或日期之后（`2024-01-01+08:00`）。设为索引后，先用 `tz_localize('UTC')` 锚定瞬时，再用 `tz_convert` 选择显示时区。无偏移的字符串保留原挂钟字段，需要按当地挂钟时间解读时可直接使用 `tz_localize(zone)`。参见[时区](#时区)。
 
 <!-- doc-example: setup
 df = DataFrame({'time': [1704187800, 1704187860], 'close': [100.0, 100.5]})
@@ -552,7 +552,7 @@ from volas import to_datetime
 # 把 epoch 秒列解析成 datetime，再设为索引
 df['time'] = to_datetime(df['time'], unit='s')
 df = df.set_index('time')                       # -> DatetimeIndex
-df = df.tz_localize('America/New_York')         # 打上显示时区标记（见“时区”）
+df = df.tz_localize('UTC').tz_convert('America/New_York')  # 保留瞬时，调整显示时区
 ```
 
 如果想做一次就地、**截断式** cast（NumPy / pandas 的 `astype` 惯用法），请改用 `df.astype({'time': 'datetime64[s]'})`。
@@ -766,7 +766,7 @@ left operator right
 
 ## 索引与选择
 
-volas 提供 pandas 兼容的标签 / 位置访问子集。行索引可以是 range、`DatetimeIndex`、整数索引，或**字符串索引**。二维索引的全列切片 `:` 和 `::1` 沿用选行结果，空选行视为连续并保留缓存指令列。显式列投影将选中的缓存列转为数据列。`drop(axis=1)` 删除缓存指令的输入列时，保留该指令列的现有值并将它转为普通数据列。详见[派生帧](docs/dataframe-api.md#derived-frames)。
+volas 提供 pandas 兼容的标签 / 位置访问子集。行索引可以是 range、`DatetimeIndex`、整数索引，或**字符串索引**。二维索引的全列切片 `:` 和 `::1` 沿用选行结果，连续选行保留缓存指令及其续算状态，空选行也视为连续。显式列投影将选中的缓存列转为数据列，值变换从结果行开始新序列。一个物理数据列占有同一指令身份的所有等价拼写，同一 frame 拒绝 `ema:2` 和 `EMA:02` 这样的重复标签。`drop(axis=1)` 删除缓存指令的输入列时，保留该指令列的现有值并将它转为普通数据列。详见[派生帧](docs/dataframe-api.md#derived-frames)。
 
 <!-- doc-example: setup
 df = sample_bars()
@@ -973,8 +973,7 @@ Python 选择会检查布尔 Series 的索引对齐，并读取 NumPy MaskedArra
 
 `relative_vigor` 在批量计算和追加续算中都会恢复一侧或两侧加权均值因抵消而舍入为零的比值。`iii` 在中间商下溢时仍保留可表示的资金流，BRAR 保留溢出价差抵消后的次正规余项。Rust 原始 TSI 与 Mass Index 的价差溢出时，双层 EMA 仍从前导 NaN 之后开始预热。[指标数值运算](docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)
 
-有限输入处于极端量级时，通道中点、加权价格、资金流比值、基于 ATR 的通道宽度及方向与波幅类指标仍返回可表示的结果。EFI、EMV、ASI、WAD、加速带、SAR 和 SAREXT 的中间项超出范围时，仍可恢复可表示的结果。EMV 在计算箱体比率时保留次正规成交量的精度，在除以箱体比率时保留次正规中点差的精度。`change` 先求价差再相除，以保留微小的涨跌幅。ATR 在长时间横盘时保留衰减尾数，Keltner 用仍在递推的 EMA 和 ATR 形成上下轨，再舍入到 float64。Supertrend 用仍在递推的 ATR 形成跟踪轨。Keltner 通道宽度支持翻倍时会溢出的有限倍数。WVAD 和使用 AD 收盘位置的指标保留次正规价差。WVAD 的商下溢时会保留指数，直到乘上成交量后再读出结果。详见[指标数值运算](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)。
-BOP、CHOP、MIKE 和 BBI 保留次正规价格贡献。CHOP 可对超出 float64 范围的比值取对数，KST 在平滑超量程的单根变化率时保留其指数。VR、Vortex、BRAR 和 Relative Vigor 在比值一侧舍入为零时也会恢复可表示的结果。RSI、IMI、±DI 和 ULTOSC 保留可表示的微小百分比。窗口求和、CMF、Relative Vigor、SWMA 和 DKX 可恢复溢出中间项抵消后显露的小量。WMA（含 MA 与 MAVP 类型 2）、窗口均值、布林带均值、线性回归指令、CORREL、BETA 和窗口偏度在恢复中间溢出时保留可表示的小项。AD 收盘位置资金流和 EMA 种子也保留抵消后显露的小项。布林带、ALMA 和带倍率的标准差同样支持极端量级。
+有限输入处于极端量级时，通道中点、加权价格、资金流比值、基于 ATR 的通道宽度及方向与波幅类指标仍返回可表示的结果。EFI、EMV、ASI、WAD、加速带、SAR 和 SAREXT 的中间项超出范围时，仍可恢复可表示的结果。EMV 在计算箱体比率时保留次正规成交量的精度，在除以箱体比率时保留次正规中点差的精度。`change` 先求价差再相除，以保留微小的涨跌幅。ATR 在长时间横盘时保留衰减尾数，Keltner 用仍在递推的 EMA 和 ATR 形成上下轨，再舍入到 float64。Supertrend 用仍在递推的 ATR 形成跟踪轨。Keltner 通道宽度支持翻倍时会溢出的有限倍数。WVAD 和使用 AD 收盘位置的指标保留次正规价差。WVAD 的商下溢时会保留指数，直到乘上成交量后再读出结果。详见[指标数值运算](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)。BOP、CHOP、MIKE 和 BBI 保留次正规价格贡献。CHOP 可对超出 float64 范围的比值取对数，KST 在平滑超量程的单根变化率时保留其指数。VR、Vortex、BRAR 和 Relative Vigor 在比值一侧舍入为零时也会恢复可表示的结果。RSI、IMI、±DI 和 ULTOSC 保留可表示的微小百分比。窗口求和、CMF、Relative Vigor、SWMA 和 DKX 可恢复溢出中间项抵消后显露的小量。WMA（含 MA 与 MAVP 类型 2）、窗口均值、布林带均值、线性回归指令、CORREL、BETA 和窗口偏度在恢复中间溢出时保留可表示的小项。AD 收盘位置资金流和 EMA 种子也保留抵消后显露的小项。布林带、ALMA 和带倍率的标准差同样支持极端量级。
 
 有限输入的中间量超出范围时，整列方差和协方差仍可恢复可表示的结果。协方差和相关系数保留大项抵消后显露的小交叉乘积。整列和窗口中心矩、`dev` 及 `cci` 保留均值的低位信息，适用于相差一个 float64 间距的输入。二次幂无损缩放且缩放后的算式能在工作精度内分辨结果时，线性回归指令和 CORREL 保留普通算式的舍入。参见[中心矩](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#centred-moments)。 CORREL 宽指数回退遇到相同方差时，直接用共同方差作分母。
 

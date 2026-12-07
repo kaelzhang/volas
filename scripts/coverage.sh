@@ -88,7 +88,8 @@ restore() {
 trap restore EXIT
 
 # The exporter metadata owner has a Python-free native allocation test binary.
-# Run it separately because coverage excludes the binding crate.
+# Run it separately because the Cargo coverage run excludes the extension crate;
+# its binding lines enter the union from the instrumented pytest run.
 "$PYTHON" scripts/build_env.py --set MallocPreScribble=1 --set MALLOC_PERTURB_=170 -- cargo test -p volas-python --test dlpack_metadata --quiet
 
 # --- 1. cargo test side ----------------------------------------------------
@@ -134,7 +135,7 @@ LLVM_PROFILE_FILE="$PWD/$PROF_DIR/pytest-%p-%m.profraw" \
 
 "$PYTHON" scripts/build_env.py -- "$PROFDATA" merge -sparse "$PROF_DIR"/pytest-*.profraw -o "$PROF_DIR/pytest.profdata"
 "$PYTHON" scripts/build_env.py -- "$COV" export --format=lcov --instr-profile="$PROF_DIR/pytest.profdata" "$SO" \
-    --ignore-filename-regex '/\.cargo/|/rustc/|library/(core|std|alloc)|volas-python' \
+    --ignore-filename-regex '/\.cargo/|/rustc/|library/(core|std|alloc)' \
     > "$PROF_DIR/pytest.lcov"
 
 # --- 3. union + report -----------------------------------------------------

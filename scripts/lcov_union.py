@@ -23,7 +23,6 @@ source line remains uncovered.
 import os
 import sys
 
-EXCLUDE = "volas-python"  # the pyo3 glue: pytest-only, reported behaviourally
 MARK = "crates/"          # only workspace-library sources are in scope
 
 
@@ -63,7 +62,7 @@ def parse(path):
         for line in fh:
             if line.startswith("SF:"):
                 raw = line[3:].strip()
-                cur = normalize(raw) if (MARK in raw and EXCLUDE not in raw) else None
+                cur = normalize(raw) if MARK in raw else None
                 if cur is not None:
                     files.setdefault(cur, {})
             elif line.startswith("DA:") and cur is not None:

@@ -69,7 +69,7 @@ Changelog = "https://github.com/kaelzhang/volas/blob/main/docs/migration-3-to-4.
 # includes pandas / stock-pandas because the parity tests use them as oracles;
 # they are test-time only, NOT runtime dependencies (volas is pandas-independent).
 dev = [
-  "coverage",
+  "coverage==7.14.1",
   "ruff",
   "pytest",
   "pytest-cov",
@@ -100,8 +100,8 @@ dev = [
   # short derandomized profile `make test` runs), so an upgrade is an explicit commit.
   "hypothesis==6.169.0",
   "numpy>=2.0.0",
-  "mypy",
-  "pyright",
+  "mypy==2.1.0",
+  "pyright==1.1.410",
 ]
 # `benchmark` is the extra comparison libraries used ONLY by the benchmark, never
 # by the test suite. Principle: a library needed only at benchmark time belongs

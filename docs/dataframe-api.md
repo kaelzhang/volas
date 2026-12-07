@@ -211,8 +211,8 @@ ValueError: cannot compute 'ma:5' on this windowed frame: it carries a running a
 ```
 
 A frame copied into a window (`DataFrame(df, window=..., max_lookback=...)`) keeps the
-cached columns it carries only when their lookbacks fit the margin; otherwise the
-construction raises.
+cached columns it carries only when their lookback fits the margin. Recursive caches
+must also fit their resume reach. Construction raises if either reach exceeds the margin.
 
 Assigning a whole column (`wf['x'] = values`, a scalar, an array or a Series of the
 visible rows) writes the visible rows only: the hidden margin keeps the history it

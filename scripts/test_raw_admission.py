@@ -177,11 +177,23 @@ def call_for(path, function):
             arg = "case.input.matype"
         args.append(arg)
 
-    generic = ""
-    if any(param["name"] == "MAX" for param in function["generics"]["params"]):
-        generic = "::<true, _>"
-    elif name.startswith("ema_cascade") and name != "ema_cascade_step":
-        generic = "::<3>"
+    parameters = function["generics"]["params"]
+    generic_args = []
+    for param in parameters:
+        kind = param["kind"]
+        if "lifetime" in kind:
+            continue
+        if "type" in kind:
+            generic_args.append("_")
+            continue
+        const_type = type_name(kind["const"]["type"])
+        if const_type == "bool":
+            generic_args.append("true")
+        elif const_type == "usize" and name.startswith("ema_cascade"):
+            generic_args.append("3")
+        else:
+            raise ValueError(f"{path} has an unhandled const generic {param['name']}: {const_type}")
+    generic = f"::<{', '.join(generic_args)}>" if any(arg != "_" for arg in generic_args) else ""
     call = f"{target}{generic}({', '.join(args)})"
     result = type_name(function["sig"]["output"])
     if result == "Option<Vec<f64>>" and ("state" in name or name.endswith(("_resume", "initial"))):

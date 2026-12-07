@@ -26,6 +26,7 @@ RELEASE_DRIVER_INPUTS = (
     "scripts/release_smoke.py",
     "scripts/release_artifacts.py",
     "scripts/rustc_record.py",
+    "scripts/rustc_record.cmd",
     "scripts/pgo_diagnostics.py",
     "scripts/pgo_dependencies.py",
     "scripts/pgo_validation.py",
@@ -258,16 +259,29 @@ def check_cargo_config(root):
             raise ValueError(f"unbound Cargo configuration rejected: {path}: {table}")
 
 
-def tools():
+def rust_executables():
+    """Resolve executables from the rustup-selected host sysroot."""
+    if __package__:
+        from .toolchain import executable_name
+    else:
+        from toolchain import executable_name
     sysroot = Path(out(["rustc", "--print", "sysroot"]))
-    rustc, cargo = sysroot / "bin/rustc", sysroot / "bin/cargo"
+    version = out(["rustc", "-Vv"])
+    host = next(line.split(": ", 1)[1] for line in version.splitlines()
+                if line.startswith("host: "))
+    return host, {name: sysroot / "bin" / executable_name(name, host)
+                  for name in ("rustc", "cargo")}
+
+
+def tools(target=None):
+    host, executables = rust_executables()
     result = {
         name: {
             "path": str(path.resolve()),
             "sha256": sha(path),
             "version": out([path, "-Vv" if name == "rustc" else "-V"]),
         }
-        for name, path in [("rustc", rustc), ("cargo", cargo)]
+        for name, path in executables.items()
     }
     if sys.platform == "darwin":
         linker = Path(out(["xcrun", "--find", "clang"])).resolve()
@@ -286,6 +300,10 @@ def tools():
             "version": out(["xcrun", "--show-sdk-version"]),
             "settings_sha256": sha(settings),
         }
+    elif (target or host).endswith("-windows-msvc"):
+        # rustc discovers the Visual Studio linker and its SDK environment.
+        result["linker"] = {"path": None, "driver": "link.exe"}
+        result["sdk"] = None
     else:
         linker = Path(shutil.which("cc")).resolve()
         result["linker"] = {
@@ -307,11 +325,13 @@ def tool_environment(config):
 
 
 def trace_environment(env, trace):
-    return dict(
-        env,
-        RUSTC_WRAPPER=str(Path(__file__).with_name("rustc_record.py")),
-        VOLAS_RUSTC_TRACE=str(trace),
-    )
+    windows = sys.platform == "win32"
+    launcher = "rustc_record.cmd" if windows else "rustc_record.py"
+    traced = dict(env, RUSTC_WRAPPER=str(Path(__file__).with_name(launcher)),
+                  VOLAS_RUSTC_TRACE=str(trace))
+    if windows:
+        traced["VOLAS_RUSTC_TRACE_PYTHON"] = sys.executable
+    return traced
 
 
 def resolved_flags(root, target, flags, log):
@@ -331,12 +351,12 @@ def resolved_flags(root, target, flags, log):
         )
         (probe / "src/main.rs").write_text("fn main() {}\n")
         trace = probe / "argv.jsonl"
-        compiler_bin = Path(out(["rustc", "--print", "sysroot"])) / "bin"
+        _, executables = rust_executables()
         env = trace_environment(
-            dict(build_environment(), RUSTC=str(compiler_bin / "rustc")), trace
+            dict(build_environment(), RUSTC=str(executables["rustc"])), trace
         )
         cmd = [
-            str(compiler_bin / "cargo"),
+            str(executables["cargo"]),
             "build",
             "--manifest-path",
             str(probe / "Cargo.toml"),
@@ -438,6 +458,12 @@ def validate_flags(flags, mode, feedback=None, owned_codegen=()):
         raise ValueError("unbound codegen override rejected")
 
 
+def linker_flags(config):
+    """Arguments for a build whose linker is explicitly pinned."""
+    path = config["tools"]["linker"]["path"]
+    return [f"linker={path}"] if path is not None else []
+
+
 def trace_codegen(mode, is_target, target, config):
     """Only Cargo's pinned release profile and the build owners may set overrides."""
     owned = []
@@ -452,7 +478,7 @@ def trace_codegen(mode, is_target, target, config):
         if mode == "use":
             owned.append("llvm-args=-pgo-warn-missing-function")
         if config:
-            owned.append(f"linker={config['tools']['linker']['path']}")
+            owned.extend(linker_flags(config))
         if target.endswith("apple-darwin"):
             owned += ["link-arg=-undefined", "link-arg=dynamic_lookup"]
             owned.append(
@@ -519,7 +545,7 @@ def configuration(root, target, log):
         "flags": flags,
         "release": profile,
         "workspace_features": workspace_features(root, target),
-        "tools": tools(),
+        "tools": tools(target),
         "deployment_target": os.environ.get("MACOSX_DEPLOYMENT_TARGET"),
     }
 
@@ -554,7 +580,7 @@ def validate_argv(trace, mode, target, feedback=None, config=None):
             flags = config["flags"]
             if flags and not any(a[n : n + len(flags)] == flags for n in range(len(a))):
                 raise ValueError("actual resolved flags mismatch")
-            if f"linker={config['tools']['linker']['path']}" not in codegen_flags(a):
+            if not set(linker_flags(config)).issubset(codegen_flags(a)):
                 raise ValueError("actual linker mismatch")
         if "volas_rs" in a and target.endswith("apple-darwin"):
             if not {"link-arg=dynamic_lookup", "link-arg=-undefined"} <= set(

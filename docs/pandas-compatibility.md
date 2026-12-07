@@ -131,7 +131,10 @@ A float32 column clipped to a bound outside the float32 range gives float64.
 Text `astype('float32')` rounds directly to float32. Numeric text that overflows
 raises `ValueError`, while signed or unsigned `inf` and `infinity` literals are
 accepted case-insensitively. `rank(na_option='top'|'bottom')` treats missing cells as one tie group,
-including percentile ranks. `DataFrame.mode()` keeps the smallest value among tied modes in each column; a
+including percentile ranks. `Series.interpolate()` and `DataFrame.interpolate()`
+fill interior gaps by linear interpolation. Leading and trailing gaps stay
+missing. Chain `.ffill()` to carry the final value through trailing gaps as
+pandas does by default. `DataFrame.mode()` keeps the smallest value among tied modes in each column; a
 missing-only column is padded with NA when another column has a mode, and a frame
 with only missing values returns zero rows.
 
@@ -255,7 +258,8 @@ position-based entries (`.iloc`, `.iat`, integer positions, slice steps), cell
 values, and `append(dict)` integer index labels use Python's `__index__` protocol
 (with bools excluded) and propagate conversion errors; an `append(dict)` integer
 label outside int64 raises `OverflowError`, and a cell `__index__` returning
-anything but an `int` raises `TypeError`.
+anything but an `int` raises `TypeError`. Integer subscripts on a Series read
+and write by position. Use `s.loc[k]` to access an integer label as in pandas.
 
 `DataFrame.equals` and `Series.equals` compare index labels, ignoring index names
 and display zones; a naive / aware datetime pair raises. Different labels return
@@ -344,8 +348,7 @@ Datetime labels must strictly increase and contain no NaT at every construction
 entry, including `index=`, `set_index`, `read_csv(index_col=...)` and `from_pandas`.
 Duplicates, decreasing order and missing labels raise `ValueError` immediately;
 there is no invalid datetime index to repair later with Timestamp bounds or sorting.
-A slice bound of an incomparable type (such as a string or float against an
-integer index, any non-string against a string index, or an incomparable object
+A slice bound of an incomparable type (such as a string against an integer index, any non-string against a string index, or an incomparable object
 against a datetime index) raises `TypeError`.
 
 A DataFrame or Series derivation must preserve those label invariants. Selecting

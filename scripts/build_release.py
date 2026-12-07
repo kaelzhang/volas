@@ -7,7 +7,6 @@ import argparse
 import hashlib
 import json
 import os
-import resource
 import subprocess
 from pathlib import Path
 import sys
@@ -34,6 +33,7 @@ from scripts.build_config import (  # noqa: E402
     child_output,
     environment_record,
     configuration,
+    linker_flags,
     resolved_flags,
     tool_environment,
     trace_environment,
@@ -119,9 +119,19 @@ def write(path, value):
     Path(path).write_text(json.dumps(value, indent=2) + "\n")
 
 
+def child_usage():
+    """Cumulative child CPU and peak RSS when the host exposes getrusage."""
+    if sys.platform == "win32":
+        return None, None
+    import resource
+
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return usage.ru_utime + usage.ru_stime, usage.ru_maxrss
+
+
 def run(cmd, log, root, env=None, timeout=None):
     start = time.monotonic()
-    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    before, _ = child_usage()
     ambient = dict(os.environ, PYTHONOPTIMIZE="0")
     child = (build_environment(ambient, owned={"PYTHONOPTIMIZE": "0"})
              if env is None else dict(env, PYTHONOPTIMIZE="0"))
@@ -138,17 +148,14 @@ def run(cmd, log, root, env=None, timeout=None):
             check=True,
             timeout=timeout,
         )
-    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    after, peak_rss = child_usage()
     elapsed = time.monotonic() - start
     write(
         Path(log).with_suffix(".metrics.json"),
         {
             "wall_s": elapsed,
-            "cpu_s": after.ru_utime
-            + after.ru_stime
-            - before.ru_utime
-            - before.ru_stime,
-            "children_maxrss": after.ru_maxrss,
+            "cpu_s": after - before if before is not None else None,
+            "children_maxrss": peak_rss,
         },
     )
     print(f"{Path(log).name}: {elapsed:.2f}s", flush=True)
@@ -238,7 +245,7 @@ def build(root, artifacts, mode, target, ident, profile=None):
         feedback,
         ["llvm-args=-pgo-warn-missing-function"] if mode == "use" else (),
     )
-    resolved += [f"-Clinker={config['tools']['linker']['path']}"]
+    resolved.extend(f"-C{flag}" for flag in linker_flags(config))
     env = flag_environment(resolved)
     env.update(tool_environment(config))
     env = trace_environment(env, stage / "rustc-argv.jsonl")

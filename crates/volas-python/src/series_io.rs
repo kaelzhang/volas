@@ -156,6 +156,7 @@ impl PySeries {
         PyList::new(py, pairs)
     }
 
+    /// Return the values in order as a Python list. Index labels are omitted.
     pub(crate) fn to_list<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let items: Vec<Py<PyAny>> = (0..self.inner.len())
             .map(|i| scalar_to_py(py, self.inner.data(), i))
