@@ -18,7 +18,7 @@ use volas_core::{
 use crate::coerce::parse_dtype;
 use crate::numpy_input::{numpy_bools, numpy_input, Plain};
 use crate::pickle::{entry, malformed, tz_from_state};
-use crate::sequence::{declared_len, sequence_iter};
+use crate::sequence::{declared_len, sequence_iter, Utf8Counter};
 use crate::{pyerr, TfState};
 
 /// Cumulative byte budget for one `_unpickle` call, bounded by the host's physical
@@ -57,7 +57,7 @@ fn budgeted_borrowed_items<'py, T>(
     storage: &'static str,
     slot: u128,
     budget: &mut PickleBudget,
-    extract: impl Fn(Bound<'py, PyAny>) -> PyResult<(T, usize)>,
+    mut extract: impl FnMut(Bound<'py, PyAny>) -> PyResult<(T, usize)>,
 ) -> PyResult<Vec<T>> {
     let mut iter = sequence_iter(obj)?;
     let Some(first) = iter.next() else {
@@ -85,25 +85,30 @@ fn budgeted_borrowed_items<'py, T>(
     Ok(out)
 }
 
-/// Read Python `str` items into borrowed handles without copying UTF-8 bytes yet.
+/// Read Python `str` items into borrowed handles without copying UTF-8 bytes yet: each
+/// priced at its UTF-8 bytes from its code points ([`Utf8Counter`]), no UTF-8 copy made
+/// (and cached on the string) before it is admitted.
 pub(crate) fn budgeted_str_items<'py>(
     obj: &Bound<'py, PyAny>,
     storage: &'static str,
     budget: &mut PickleBudget,
 ) -> PyResult<Vec<Bound<'py, PyString>>> {
+    let mut utf8 = Utf8Counter::default();
     budgeted_borrowed_items(obj, storage, std::mem::size_of::<String>() as u128, budget, |item| {
         let s: Bound<'py, PyString> = item.extract()?;
-        let len = s.to_str()?.len();
+        let len = utf8.count(&s)?;
         Ok((s, len))
     })
 }
 
-/// Read Python `(str, str)` pairs into borrowed handles without copying UTF-8 bytes yet.
+/// Read Python `(str, str)` pairs into borrowed handles without copying UTF-8 bytes yet,
+/// priced as [`budgeted_str_items`] prices them.
 pub(crate) fn budgeted_str_pairs<'py>(
     obj: &Bound<'py, PyAny>,
     storage: &'static str,
     budget: &mut PickleBudget,
 ) -> PyResult<Vec<(Bound<'py, PyString>, Bound<'py, PyString>)>> {
+    let mut utf8 = Utf8Counter::default();
     budgeted_borrowed_items(
         obj,
         storage,
@@ -111,7 +116,7 @@ pub(crate) fn budgeted_str_pairs<'py>(
         budget,
         |item| {
             let (a, b): (Bound<'py, PyString>, Bound<'py, PyString>) = item.extract()?;
-            let len = a.to_str()?.len().saturating_add(b.to_str()?.len());
+            let len = utf8.count(&a)?.saturating_add(utf8.count(&b)?);
             Ok(((a, b), len))
         },
     )
@@ -129,7 +134,13 @@ enum NumpyHold<'py, T: Plain> {
 }
 
 /// Zero-copy read-only view over a 1-D NumPy array of `T` (native regular,
-/// strided, unaligned, or byte-swapped). Safe to read while no Python code runs.
+/// strided, unaligned, or byte-swapped).
+///
+/// Invariant: while a view is alive, nothing may call an API that can run Python code —
+/// a dict lookup (`PyDict_GetItem` runs a colliding key's `__eq__` / `__hash__`),
+/// `extract`, `getattr`, a method call. Python code can reallocate the array's buffer
+/// (`ndarray.resize(..., refcheck=False)`), which the NumPy borrow does not prevent:
+/// read every Python input first, then take the view, read it, and drop it.
 pub(crate) struct NumpyView<'py, T: Plain> {
     _hold: NumpyHold<'py, T>,
     data: *const u8,
@@ -327,8 +338,11 @@ fn scan_str_sequence<'py>(
         budget.charge(1, sentinel, storage)?;
         return Ok((StrScan { seq: obj, len: 0, data_bytes: 0 }, LabelScan::Monotonic));
     };
+    // each string priced from its code points, compared by them (UTF-8 orders as they
+    // do): no UTF-8 copy made before the labels are admitted
+    let mut utf8 = Utf8Counter::default();
     let first = first?.cast_into::<PyString>()?;
-    let first_bytes = first.to_str()?.len();
+    let first_bytes = utf8.count(&first)?;
     if declared > 0 {
         let declared_bytes = (declared as u128)
             .saturating_mul(sentinel)
@@ -343,12 +357,11 @@ fn scan_str_sequence<'py>(
     let (mut inc, mut dec, mut adj_dup) = (true, true, false);
     for item in &mut iter {
         let item = item?.cast_into::<PyString>()?;
-        let text = item.to_str()?;
-        let cell_bytes = text.len();
+        let cell_bytes = utf8.count(&item)?;
         budget.charge(len + 1, sentinel + cell_bytes as u128, storage)?;
         if let Some(p) = &prev {
             if !adj_dup && (inc || dec) {
-                match p.to_str()?.cmp(text) {
+                match code_point_order(p, &item) {
                     Ordering::Equal => adj_dup = true,
                     Ordering::Less => dec = false,
                     Ordering::Greater => inc = false,
@@ -367,6 +380,16 @@ fn scan_str_sequence<'py>(
         LabelScan::Unordered
     };
     Ok((StrScan { seq: obj, len, data_bytes }, order))
+}
+
+/// The order of the strings `a` and `b` by their code points — the order of their UTF-8
+/// bytes — read in place (`PyUnicode_Compare`: no UTF-8 copy, no `__lt__` of a `str`
+/// subclass).
+fn code_point_order(a: &Bound<'_, PyString>, b: &Bound<'_, PyString>) -> Ordering {
+    // SAFETY: two live `str` objects borrowed for the call; the comparison runs no
+    // Python code.
+    let order = unsafe { pyo3::ffi::PyUnicode_Compare(a.as_ptr(), b.as_ptr()) };
+    order.cmp(&0)
 }
 
 fn materialize_str_buffer(scan: StrScan<'_>) -> PyResult<StrBuffer> {
@@ -555,7 +578,7 @@ impl<'py> IndexPlan<'py> {
         let state = state.cast::<PyDict>()?;
         let name: Option<Bound<'py, PyString>> = entry(state, "name")?.extract()?;
         if let Some(n) = &name {
-            budget.charge(1, n.to_str()?.len() as u128, "index name")?;
+            budget.charge(1, Utf8Counter::default().count(n)? as u128, "index name")?;
         }
         let kind_py: Bound<'py, PyString> = entry(state, "kind")?.extract()?;
         match kind_py.to_str()? {
@@ -625,13 +648,20 @@ impl<'py> IndexPlan<'py> {
                 Ok(IndexPlan(IndexPlanKind::Str { name, scan }))
             }
             "datetime" => {
+                // A dict lookup can run a colliding key's `__eq__`, and parsing a zone runs
+                // Python: both happen while no view of the labels' buffer is alive. The
+                // labels are charged before the zone is parsed, then viewed again to scan.
                 let array = entry(state, "labels")?;
-                let view = NumpyView::<i64>::inspect(&array)?
-                    .ok_or_else(|| malformed("the index labels are not a 1-D int64 array"))?;
-                let len = view.len();
+                let tz_state = entry(state, "tz")?;
+                let len = NumpyView::<i64>::inspect(&array)?
+                    .ok_or_else(|| malformed("the index labels are not a 1-D int64 array"))?
+                    .len();
                 budget.charge(len, len as u128 * 8, "NumPy values")?;
                 volas_core::admit_rows(len).map_err(pyerr)?;
-                let tz = tz_from_state(state.py(), &entry(state, "tz")?)?;
+                let tz = tz_from_state(state.py(), &tz_state)?;
+                let view = NumpyView::<i64>::inspect(&array)?
+                    .ok_or_else(|| malformed("the index labels are not a 1-D int64 array"))?;
+                require_unchanged(view.len(), len)?;
                 let bad = match view.as_slice() {
                     Some(labels) => first_invalid_datetime(labels.iter().copied()),
                     None => first_invalid_datetime(view.iter()),

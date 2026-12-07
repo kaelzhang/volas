@@ -233,9 +233,9 @@ def make_case(source, dest, windowed, rows, width):
                             fill.call1(args).unwrap();
                             let (_, borrow_calls, borrow_bytes) = allocation::measure(|| {
                                 if dest == "float32" {
-                                    drop(crate::coerce::numpy_output::<f32>(&out, "out").unwrap().unwrap());
+                                    drop(crate::numpy_output::numpy_output::<f32>(&out, "out").unwrap().unwrap());
                                 } else {
-                                    drop(crate::coerce::numpy_output::<f64>(&out, "out").unwrap().unwrap());
+                                    drop(crate::numpy_output::numpy_output::<f64>(&out, "out").unwrap().unwrap());
                                 }
                             });
                             let (result, calls, bytes) = allocation::measure(|| fill.call1(args));

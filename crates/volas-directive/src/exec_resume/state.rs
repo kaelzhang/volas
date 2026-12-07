@@ -747,6 +747,13 @@ pub(super) fn live_kernel<'a>(cmd: &BoundCommand, words: &'a [f64]) -> Option<&'
     (state.reach == 0 && state.header_of(cmd, true)).then_some(state.kernel)
 }
 
+/// The complete rows a recursion's warm-up carries before its seed, when `words` are
+/// such a state of `cmd` (one [`recurrence_step`] advances past a missing input).
+pub(super) fn warm_up_rows(cmd: &BoundCommand, words: &[f64]) -> Option<usize> {
+    let state = Node::read(words)?;
+    (state.kernel.is_empty() && state.header_of(cmd, true) && state.complete_tail()).then_some(state.count)
+}
+
 /// Advance a seeded recurrence with no scratch copy of its checkpoint.
 pub(super) fn recurrence_step(
     cmd: &BoundCommand, codec: super::recurrence::Codec, words: &[f64], next: &mut [f64],

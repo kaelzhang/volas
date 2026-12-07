@@ -91,7 +91,7 @@ impl<'py> LostPlan<'py> {
             return Ok(None);
         };
         let kind = ErrorKind::parse(kind_py.to_str()?)?;
-        let msg_bytes = message.to_str()?.len() as u128;
+        let msg_bytes = crate::sequence::Utf8Counter::default().count(&message)? as u128;
         let bytes = std::mem::size_of::<VolasError>() as u128 + msg_bytes;
         budget.charge(1, bytes, "lost error")?;
         Ok(Some(Self { kind, message }))
@@ -337,7 +337,7 @@ impl<'py> ComputedPlan<'py> {
         if !(described && earlier) {
             return Err(refuse(format!("the carried state of \"{name}\"")));
         }
-        if first_present.is_some_and(|at| at < since || at >= held_end) {
+        if first_present.is_some_and(|at| at >= held_end) {
             return Err(field("first_present"));
         }
 

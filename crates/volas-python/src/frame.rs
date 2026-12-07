@@ -526,6 +526,9 @@ impl PyDataFrame {
         if converts_cached_columns {
             self.prune_window_declarations();
         }
+        if has_rows {
+            self.observe_warmup();
+        }
         Ok(())
     }
 

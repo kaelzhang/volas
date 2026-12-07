@@ -425,22 +425,57 @@ pub unsafe fn column_from_c_capsules_with(
     schema: *const c_void,
     options: ImportOptions,
 ) -> Result<Column, ArrowError> {
-    let (array, schema) = (array.cast::<FFI_ArrowArray>(), schema.cast::<FFI_ArrowSchema>());
-    aligned_struct(array, "array")?;
-    // A capsule pair may already have been consumed (by volas or another library):
-    // a released struct's pointers dangle, so check `release` before reading either.
-    if array.is_null() || (*array).is_released() {
-        return Err(released("array"));
+    ArrowInput::from_c_capsules(array, schema)?.into_column(options)
+}
+
+/// An Arrow array taken out of the two PyCapsule payload pointers of the
+/// `__arrow_c_array__` protocol and validated, nothing of it materialized yet. Arrow
+/// data is immutable, so what a copying import of it materializes
+/// ([`ArrowInput::owned_bytes`]) is known, exactly, before anything is allocated.
+pub struct ArrowInput(ArrayData);
+
+impl ArrowInput {
+    /// Move the array out of its capsule — leaving an empty (already-released) struct
+    /// so the capsule's own destructor becomes a no-op — reading the schema, which its
+    /// capsule still owns, and validate it.
+    ///
+    /// # Safety
+    /// Payloads must satisfy `column_from_c_capsules`'s safety condition.
+    pub unsafe fn from_c_capsules(array: *mut c_void, schema: *const c_void) -> Result<Self, ArrowError> {
+        let (array, schema) = (array.cast::<FFI_ArrowArray>(), schema.cast::<FFI_ArrowSchema>());
+        aligned_struct(array, "array")?;
+        // A capsule pair may already have been consumed (by volas or another library):
+        // a released struct's pointers dangle, so check `release` before reading either.
+        if array.is_null() || (*array).is_released() {
+            return Err(released("array"));
+        }
+        check_schema(schema, SchemaKind::Column)?;
+        let (at, to) = (array as usize, schema as usize);
+        if at < to.saturating_add(size_of::<FFI_ArrowSchema>()) && to < at.saturating_add(size_of::<FFI_ArrowArray>()) {
+            return Err(ArrowError::CDataInterface("the Arrow array and schema structs overlap".into()));
+        }
+        // The array capsule is marked consumed only once the import has read the
+        // schema: no write of volas's lands under a schema node while it is still read.
+        let _consumed = Consumed(array);
+        let array = std::ptr::read(array);
+        check_array(&array, &*schema)?;
+        Ok(Self(validate_imported(from_ffi(array, &*schema)?)?))
     }
-    check_schema(schema, SchemaKind::Column)?;
-    let (at, to) = (array as usize, schema as usize);
-    if at < to.saturating_add(size_of::<FFI_ArrowSchema>()) && to < at.saturating_add(size_of::<FFI_ArrowArray>()) {
-        return Err(ArrowError::CDataInterface("the Arrow array and schema structs overlap".into()));
+
+    /// The array's rows.
+    pub fn rows(&self) -> usize {
+        self.0.len()
     }
-    // The array capsule is marked consumed only once the import has read everything:
-    // no write of volas's lands under a schema node while it is still being read.
-    let _consumed = Consumed(array);
-    import_c_array(std::ptr::read(array), &*schema, options)
+
+    /// The bytes an import taking an owned snapshot ([`ImportOptions::copy`]) materializes.
+    pub fn owned_bytes(&self) -> Result<u128, ArrowError> {
+        crate::import::owned_bytes(&self.0)
+    }
+
+    /// Import the array, under the crate's ownership contract for `options.copy`.
+    pub fn into_column(self, options: ImportOptions) -> Result<Column, ArrowError> {
+        column_from_validated_data(self.0, options)
+    }
 }
 
 /// Marks an array capsule consumed — an empty, released struct, so the capsule's own

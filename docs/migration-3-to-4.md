@@ -135,6 +135,45 @@ Commit `df389c3` (`fix(python)!`).
 - To do: match such inputs by `MemoryError`, `TypeError` or `KeyError`, not by the
   storage named in the message; nothing changes for a sequence whose items exist.
 
+### Frame inputs are built as they were priced
+
+- Before: `DataFrame(dict)` built an array-like or sequence without `len()` (an object
+  with a `dtype` and `.values`, `__array__` or `tolist()`, a class with only
+  `__getitem__`) as whatever converting it produced, outside the frame's memory
+  admission; a list or array whose strings were replaced by longer ones after the frame
+  was priced was built at the new size; and a sequence was listed in full, however far
+  its iteration ran past its length, before its row count was checked.
+- Now: such a column or `index=` (and `to_datetime`'s input) raises `TypeError`
+  ("column values must have a length …") before any column is built. A source whose
+  cells were read while pricing (a list, a tuple, a sequence, an `object` array, a pandas
+  `object` or `string[python]` column) raises `ValueError` ("… values changed from P to
+  B bytes after admission") when its text outgrew the price, and a source yielding past
+  its admitted rows raises `ValueError` ("… changed from N to more than N rows after
+  admission") at the first extra item; a sequence yielding fewer rows than it declared
+  raises `ValueError` ("sequence changed from N to M rows after admission") when it is
+  read. A build executes the route its plan decided: an
+  input read in place whose type changed meanwhile (an array whose `__class__` was
+  reassigned) raises `ValueError` ("… changed type after admission"), as does a pandas
+  column whose `to_numpy()` (or a datetime input whose `.values`, or an array-like whose
+  `__array__`) hands back anything but a NumPy array (a masked array included), a pandas
+  Arrow datetime column whose `__arrow_array__()` hands back another type than planned,
+  and an input or conversion result of another dtype than planned ("…
+  values changed dtype after admission"); an Arrow array,
+  masked array or pandas object an input turned into is not read. A sequence (other
+  than a list or a tuple) is read once, before any column is built: an iteration that
+  runs only once builds, and changes made to it afterwards are not seen. Each of its
+  items is decided a cell as it is read: one no column holds (a tuple, a list, an object
+  that is no number, text, instant or missing value) raises then, and any other is held
+  as the cell its column reads (a `str` subclass as a `str` copy, without its
+  attributes); the column is the one its items build as a list. A pandas `Interval`
+  column raises `TypeError` from its dtype. A `dtype=` cast is admitted with the frame,
+  each cell priced at the most text its dtype writes (327 bytes for `float64`), so
+  `dtype=str` of a frame the host cannot hold so cast raises `MemoryError` before any
+  column is built.
+- To do: give a column a length (`list(values)` or `numpy.asarray(values)`), and do not
+  change a column's values while the frame is being built. See
+  [How a frame admits its inputs](frame-input-admission.md).
+
 ### Bounded frames keep every computed column equal to the unbounded history
 
 Commits `d671412` and `7d944b3` (`fix(window)!`).

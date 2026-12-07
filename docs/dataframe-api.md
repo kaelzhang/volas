@@ -59,7 +59,7 @@ Which gets the 2-period simple moving average on column `"close"`.
 - **data** `dict[str, list | np.ndarray] | DataFrame` the column data, one of:
   - a **dict** mapping each column name to an equal-length list or NumPy array
     (`float`, `int`, `bool`, `datetime64`, or `string`); a NumPy **masked array**'s
-    masked cells become `volas.NA`;
+    masked cells become `volas.NA`. See [how a frame admits its inputs](frame-input-admission.md);
   - another volas **`DataFrame`**, which is then copied (like `pandas.DataFrame(df)`):
     `DataFrame(df)` is `df.copy()` — its cached directive columns, a bounded window and
     a time-frame state included. Re-labelled (`index=`) or re-typed (`dtype=`), it is a
@@ -228,18 +228,17 @@ checkpoint and lead retain the history needed to replay a visible write exactly.
 
 #### `ready` — has the window warmed up?
 
-`ready` (a property) is `True` only when every declared directive is past its warm-up
-on every visible row, counting the rows it reads complete (non-missing): the first value
-of each declared column is at or before the first visible row. It is `False` if any
-declared column has lost its history. Appends alone can advance readiness. Checking a
-still-warming declaration can evaluate its unrefreshed tail. Assigning over a declaration
-removes it. With no declarations left, `ready` is `True`. Use `fulfill()` to refresh values.
+`ready` (a property) is `True` only when every declared directive is past its warm-up on every visible row, counting the rows it reads complete (non-missing): the first value of each declared column is at or before the first visible row. It is `False` if any declared column has lost its history.
+The frame records each cached column's first value when an append or an assignment produces it, whether or not the column is read, so `ready` depends on the data alone. The record survives compaction and later missing values; rewriting the row that produced it withdraws it.
+Until its first value, a cached column of a bounded frame is refreshed as rows arrive, at a cost bounded by the rows added; after it, appends leave the column lazy and `ready` is O(1).
+An input the column cannot read (an int64 past 2^53) is raised by its next read, and the values before that row still count.
+Assigning over a declaration removes it. With no declarations left, `ready` is `True`. Use `fulfill()` to refresh values.
 
 ```py
 wf = DataFrame(seed, time_frame='15m', window=30, max_lookback=['atr:14'])
 wf.ready          # False — atr:14 has no value yet at the first visible row
 ...               # append until warmed
-wf.ready          # True  — every visible row has an atr:14 value
+wf.ready          # True  — the window starts at or after the first atr:14 value
 ```
 
 An **unbounded** frame (no `window=`) has no warm-up contract and is **always `True`**.

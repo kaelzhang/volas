@@ -295,7 +295,7 @@ impl ComputedMeta {
         Self {
             directive: Arc::clone(&self.directive), reach: self.reach, valid_rows: self.valid_rows,
             state: self.state.clone(), state_before_last: self.state_before_last.clone(),
-            since: self.since, state_at: self.state_at, scratch: self.scratch.clone(),
+            since: self.since, state_at: self.state_at,
             checkpoint: self.checkpoint.clone(), pending: self.pending.clone(), anchors,
             lost: self.lost.clone(), first_present: self.first_present,
         }
@@ -376,25 +376,15 @@ impl DataFrame {
         Ok(())
     }
 
-    /// Install an already materialized pending checkpoint.
-    #[doc(hidden)]
-    pub fn set_computed_pending_ref(&mut self, name: &str, checkpoint: Option<CheckpointRef>) {
-        if let Some(meta) = self.computed.get_mut(name) {
-            meta.pending = checkpoint;
-        }
-    }
-
     /// Replace the empty anchors of a newly installed cached column.
-    #[doc(hidden)]
-    pub fn install_computed_anchors(&mut self, name: &str, anchors: Anchors) {
+    pub(super) fn install_computed_anchors(&mut self, name: &str, anchors: Anchors) {
         if let Some(meta) = self.computed.get_mut(name) {
             meta.anchors = anchors;
         }
     }
 
     /// Publish anchors only after committing their cached values and endpoints.
-    #[doc(hidden)]
-    pub fn update_computed_anchors_with<T>(
+    pub(super) fn update_computed_anchors_with<T>(
         &mut self, name: &str, anchors: Vec<Checkpoint>, commit: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
         if anchors.is_empty() { return commit(self); }
@@ -438,108 +428,37 @@ impl DataFrame {
     pub fn has_computed_pending(&self, name: &str, at: usize) -> bool {
         self.computed.get(name).and_then(|m| m.pending.as_ref()).is_some_and(|p| p.position() == at)
     }
+}
 
-    /// A replay continued cached column `name` from its checkpoint: rows `[from,
-    /// from + tail.len())` — through the last row — take `tail`, the column is valid
-    /// through the last row and carries `state` (as of the last row; none inside the
-    /// warm-up) and `before_last` (as of the row before). The history still starts where it did: the rows before
-    /// `from` belong to it and keep their values (a bounded frame's hidden history, which
-    /// it never shows). An untracked column, or a tail that does not end on the last row,
-    /// is an error and nothing is written.
-    pub fn continue_computed(
-        &mut self,
-        name: &str,
-        from: usize,
-        tail: &Column,
-        state: Option<Vec<f64>>,
-        before_last: Option<Vec<f64>>,
-    ) -> Result<()> {
-        let before_last = before_last.filter(|_| self.height > 1 && state.is_some());
-        let state = state.filter(|_| self.height > 0);
-        self.continue_computed_with(name, from, tail, |resident| {
-            Ok((StateBuffer::word_pair([state, before_last], resident)?, None))
-        })
-    }
-
-    /// Publish a continued tail with its already admitted cache endpoints.
-    #[doc(hidden)]
-    pub fn continue_computed_buffers(
-        &mut self, name: &str, from: usize, tail: &Column,
-        state: Option<StateBuffer>, before_last: Option<StateBuffer>,
-    ) -> Result<()> {
-        let before_last = before_last.filter(|_| self.height > 1 && state.is_some());
-        let state = state.filter(|_| self.height > 0);
-        self.continue_computed_with(name, from, tail, |_| Ok(([state, before_last], None)))
-    }
-
-    /// Stage both terminal copies and the pending checkpoint together before writing the tail.
-    #[doc(hidden)]
-    pub fn continue_computed_replay(
-        &mut self, name: &str, from: usize, tail: &Column, states: [Option<&StateWords>; 2],
-        pending: Option<&Checkpoint>, budget: &mut MemoryBudget,
-    ) -> Result<()> {
-        let [state, before] = states;
-        let before = before.filter(|_| self.height > 1 && state.is_some());
-        let state = state.filter(|_| self.height > 0);
-        let sources = [state, before, pending.and_then(|point| point.state.as_ref())];
-        let sources_bytes = sources.iter().enumerate().filter_map(|(i, words)| {
-            let words = (*words)?;
-            (!sources[..i].iter().flatten().any(|prior| prior.identity() == words.identity()))
-                .then(|| words.allocated_bytes())
-        }).sum::<u128>();
-        let copies = sources[..2].iter().flatten().map(|words| {
-            StateBuffer::FROZEN_HEADER_BYTES as u128 + words.len() as u128 * 8
-        }).sum::<u128>();
-        let raw = pending.map_or(0, Checkpoint::raw_copy_bytes);
-        let header = pending.map_or(0, |_| CheckpointRef::HEADER_BYTES as u128);
-        self.continue_computed_with(name, from, tail, |resident| {
-            let resident = resident + sources_bytes + tail.storage_bytes() + raw;
-            let mut workspace = StateWorkspace::admit("checkpoint replay publication", resident, copies + raw + header, budget)?;
-            let mut copy = |words: Option<&[f64]>| words.map(|words| StateBuffer::copy_words_in(words, &mut workspace)).transpose();
-            let states = [copy(state.map(|words| &**words))?, copy(before.map(|words| &**words))?];
-            let pending = pending.map(|point| {
-                let at = point.at;
-                let mut reservation = workspace.claim(1, raw + header)?;
-                let point = point.copy_reserved(&mut reservation)?;
-                let points = reservation.share(CheckpointBank::One(point))?;
-                Ok::<_, VolasError>(CheckpointRef { points, slot: 0, cached_position: at })
-            }).transpose()?;
-            Ok((states, pending))
-        })
-    }
-
-    fn continue_computed_with(
-        &mut self, name: &str, from: usize, tail: &Column,
-        stage: impl FnOnce(u128) -> Result<([Option<StateBuffer>; 2], Option<CheckpointRef>)>,
-    ) -> Result<()> {
-        let pos = self
-            .column_pos(name)
-            .filter(|_| self.computed.contains_key(name))
-            .ok_or_else(|| VolasError::ColumnNotFound(name.to_string()))?;
-        if from.checked_add(tail.len()) != Some(self.height) {
-            return Err(VolasError::Shape(format!(
-                "a replay of \"{name}\" from row {from} wrote {} rows of {}",
-                tail.len(),
-                self.height
-            )));
-        }
-        let ([state, before_last], pending) = stage(self.computed[name].state_bytes())?;
-        self.columns[pos].write_rows(from, tail)?;
-        let origin = self.origin;
-        let height = self.height;
-        let meta = self.computed.get_mut(name).expect("tracked above");
-        meta.note_written(&self.columns[pos], origin, from, height);
-        meta.valid_rows = height;
-        // a state describes the last row: a frame without rows carries none
-        let last = meta.last_valid(origin);
-        meta.state_at = last.unwrap_or(origin);
-        meta.state_before_last = before_last;
-        meta.state = state;
-        if let Some(point) = pending { meta.pending = Some(point); }
-        #[cfg(debug_assertions)]
-        self.debug_check();
-        Ok(())
-    }
+/// Copy frozen replay endpoints and the pending boundary the replay passed under
+/// `budget`, before a publication writes anything. `resident` is the cached column's
+/// own endpoints and the published tail, which coexist with the copies.
+pub(super) fn stage_replay(
+    [state, before]: [Option<&StateWords>; 2], pending: Option<&Checkpoint>, resident: u128, budget: &mut MemoryBudget,
+) -> Result<([Option<StateBuffer>; 2], Option<CheckpointRef>)> {
+    let sources = [state, before, pending.and_then(|point| point.state.as_ref())];
+    let sources_bytes = sources.iter().enumerate().filter_map(|(i, words)| {
+        let words = (*words)?;
+        (!sources[..i].iter().flatten().any(|prior| prior.identity() == words.identity()))
+            .then(|| words.allocated_bytes())
+    }).sum::<u128>();
+    let copies = sources[..2].iter().flatten().map(|words| {
+        StateBuffer::FROZEN_HEADER_BYTES as u128 + words.len() as u128 * 8
+    }).sum::<u128>();
+    let raw = pending.map_or(0, Checkpoint::raw_copy_bytes);
+    let header = pending.map_or(0, |_| CheckpointRef::HEADER_BYTES as u128);
+    let resident = resident + sources_bytes + raw;
+    let mut workspace = StateWorkspace::admit("checkpoint replay publication", resident, copies + raw + header, budget)?;
+    let mut copy = |words: Option<&[f64]>| words.map(|words| StateBuffer::copy_words_in(words, &mut workspace)).transpose();
+    let states = [copy(state.map(|words| &**words))?, copy(before.map(|words| &**words))?];
+    let pending = pending.map(|point| {
+        let at = point.at;
+        let mut reservation = workspace.claim(1, raw + header)?;
+        let point = point.copy_reserved(&mut reservation)?;
+        let points = reservation.share(CheckpointBank::One(point))?;
+        Ok::<_, VolasError>(CheckpointRef { points, slot: 0, cached_position: at })
+    }).transpose()?;
+    Ok((states, pending))
 }
 
 #[cfg(test)]

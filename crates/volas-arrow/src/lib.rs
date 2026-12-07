@@ -38,7 +38,7 @@ mod stream;
 
 pub use export::column_to_arrow;
 pub use ffi::{
-    column_from_c_capsules, column_from_c_capsules_with, column_from_c_data,
+    ArrowInput, column_from_c_capsules, column_from_c_capsules_with, column_from_c_data,
     column_from_c_data_with, column_to_c_data, column_to_c_schema,
 };
 pub use import::{column_from_arrow, column_from_arrow_with, ImportOptions};

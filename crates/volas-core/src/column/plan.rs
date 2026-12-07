@@ -338,8 +338,15 @@ fn plan_cum_extreme(col: &Column, want_max: bool) -> ColumnOpAction {
 }
 
 fn plan_astype(col: &Column, target: DType) -> ColumnOpAction {
-    let dtype = col.dtype();
-    let n = col.len();
+    astype_action(col.dtype(), col.len(), target, col.has_missing(), || astype_str_payload_bytes(col))
+}
+
+/// The storage casting a column of `rows` rows of `dtype` to `target` needs — the one
+/// rule of an `astype`'s cost, for a built column ([`plan_astype`]) and an unbuilt one
+/// ([`plan_astype_unbuilt`]) alike: `missing` whether a cell may be missing, `payload`
+/// the UTF-8 bytes its cells format to (asked only of a cast to [`DType::Utf8`]).
+fn astype_action(dtype: DType, rows: usize, target: DType, missing: bool, payload: impl FnOnce() -> u128) -> ColumnOpAction {
+    let n = rows;
     if dtype == target {
         return ColumnOpAction::ZeroCopy;
     }
@@ -348,9 +355,9 @@ fn plan_astype(col: &Column, target: DType) -> ColumnOpAction {
             persistent: BufferKind::StrColumn {
                 rows: n,
                 spare_rows: 0,
-                payload_bytes: astype_str_payload_bytes(col),
+                payload_bytes: payload(),
                 spare_bytes: 0,
-                validity: if col.has_missing() {
+                validity: if missing {
                     ValiditySpec::Bitmap { rows: n }
                 } else {
                     ValiditySpec::None
@@ -364,7 +371,7 @@ fn plan_astype(col: &Column, target: DType) -> ColumnOpAction {
             transient: 0,
         },
         (DType::I64, DType::Datetime) => ColumnOpAction::Materialize {
-            persistent: fixed_maybe_masked(DType::I64, n, col.has_missing()),
+            persistent: fixed_maybe_masked(DType::I64, n, missing),
             transient: 0,
         },
         (DType::I64 | DType::I32, DType::F32 | DType::F64) => ColumnOpAction::Materialize {
@@ -381,11 +388,49 @@ fn plan_astype(col: &Column, target: DType) -> ColumnOpAction {
             transient: 0,
         },
         (DType::Bool, DType::F32 | DType::F64) => ColumnOpAction::Materialize {
-            persistent: fixed_maybe_masked(DType::Bool, n, col.has_missing()),
+            persistent: fixed_maybe_masked(DType::Bool, n, missing),
             transient: 0,
         },
         _ => ColumnOpAction::ZeroCopy,
     }
+}
+
+/// The most UTF-8 bytes casting one cell of `dtype` to [`DType::Utf8`] writes (the
+/// formatting [`astype_str_payload_bytes`] counts): a float's shortest round-trip digits
+/// written without an exponent — a sign, `0.` and at most 324 (`f64`) or 45 (`f32`)
+/// fractional digits, the last one no finer than the type's least subnormal, or at most
+/// 309 / 39 integer digits — an integer's sign and digits, `False`, a datetime's
+/// `YYYY-MM-DD HH:MM:SS.fffffffff` (years 1677–2262), and a string's own bytes (no cast).
+pub const fn astype_str_cell_max(dtype: DType) -> u128 {
+    match dtype {
+        DType::F64 => 1 + 2 + 324,
+        DType::F32 => 1 + 2 + 45,
+        DType::I64 => 20,
+        DType::I32 => 11,
+        DType::Bool => 5,
+        DType::Datetime => 29,
+        DType::Utf8 => 0,
+    }
+}
+
+/// The most storage casting a column not yet built to `target` needs, by the rule a
+/// built column's cast is planned by ([`astype_action`]), from what is known before its
+/// cells exist: its `rows`, and its dtype when known — with none known, the most any
+/// dtype's cast keeps and the most any needs meanwhile. Any cell may be missing, and each
+/// formats to the most text its dtype writes ([`astype_str_cell_max`]), so the cast of
+/// the column once built never needs more of either.
+pub fn plan_astype_unbuilt(dtype: Option<DType>, rows: usize, target: DType) -> ColumnOpAction {
+    let unbuilt = |dtype: DType| {
+        let payload = (rows as u128).saturating_mul(astype_str_cell_max(dtype));
+        astype_action(dtype, rows, target, true, || payload)
+    };
+    if let Some(dtype) = dtype {
+        return unbuilt(dtype);
+    }
+    let (persistent, transient) = DType::ALL.into_iter().map(unbuilt).fold((0u128, 0u128), |(p, t), action| {
+        (p.max(action.persistent_bytes()), t.max(action.transient_bytes()))
+    });
+    ColumnOpAction::Materialize { persistent: BufferKind::Overhead { bytes: persistent }, transient }
 }
 
 /// Multi-column materialization plan for a frame-level column operation.
@@ -443,6 +488,26 @@ impl ColumnOpPlan {
             base_bytes: 0,
             max_col_transient,
         }
+    }
+
+    /// Plan casting columns not yet built, each `(dtype, rows)` of `columns` (its dtype
+    /// when known), to `target` — at the most their cast needs once they are built
+    /// ([`plan_astype_unbuilt`]) — while `base_bytes` stay live: what admitting their
+    /// cast before any of them is built is admitted at.
+    pub fn for_astype_unbuilt(
+        columns: &[(Option<DType>, usize)],
+        target: DType,
+        base_bytes: u128,
+        role: &'static str,
+    ) -> Self {
+        let rows = columns.iter().map(|&(_, rows)| rows).max().unwrap_or(0);
+        let mut plan = MaterializationPlan::new(role, rows);
+        let first_col_slot = plan.next_slot();
+        let mut max_col_transient = 0u128;
+        for &(dtype, rows) in columns {
+            push_action(&mut plan, plan_astype_unbuilt(dtype, rows, target), &mut max_col_transient);
+        }
+        Self { plan, first_col_slot, base_bytes, max_col_transient }
     }
 
     /// Plan casting the columns named by `(pos, target)` in `cols`.

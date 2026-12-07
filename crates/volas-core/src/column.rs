@@ -948,7 +948,7 @@ pub use capacity::{admit_column_bytes, na_storage_bytes, sum_column_bytes, Colum
 
 pub mod plan;
 pub use plan::{
-    astype_str_payload_bytes, plan_column_op, AdmittedColumnOps, ColumnOp,
+    astype_str_cell_max, astype_str_payload_bytes, plan_astype_unbuilt, plan_column_op, AdmittedColumnOps, ColumnOp,
     ColumnOpAction, ColumnOpPlan, WindowOutputKind,
 };
 
