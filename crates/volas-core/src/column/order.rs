@@ -211,17 +211,8 @@ impl Column {
         Ok(out)
     }
 
-    /// Order-based rank (pandas `rank`, 1-based, missing -> `NaN`), dtype-aware
-    /// via [`cmp_at`](Self::cmp_at): numeric by value, `str` lexically, `datetime`
-    /// by raw `i64`, `bool` by `false < true`. The result is always `f64` (ties
-    /// can average to `x.5`), so rank is order-based, not a numeric-arithmetic op.
-    pub fn rank(&self, method: stats::RankMethod, ascending: bool, pct: bool) -> Vec<f64> {
-        self.rank_with_na(method, ascending, pct, None)
-    }
-
-    /// Rank missing cells as one tie group, at the top (`Some(true)`) or bottom
-    /// (`Some(false)`) independent of sort direction, or keep them missing.
-    pub fn rank_with_na(&self, method: stats::RankMethod, ascending: bool, pct: bool, na_top: Option<bool>) -> Vec<f64> {
+    /// The ranks behind [`Column::rank_with_na`], run inside its admitted plan.
+    pub(super) fn rank_kernel(&self, method: stats::RankMethod, ascending: bool, pct: bool, na_top: Option<bool>) -> Vec<f64> {
         stats::rank_by(
             self.len(),
             |i| na_top.is_some() || self.is_valid(i),

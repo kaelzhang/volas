@@ -91,10 +91,7 @@ impl ClipBound {
 }
 
 impl Column {
-    /// Cumulative sum (pandas `cumsum`, skipna), dtype-preserving (`bool` -> int64
-    /// counting trues). Missing values are skipped and stay missing (NA in → NA out).
-    /// An integer overflow is an error.
-    pub fn cumsum(&self) -> Result<Column> {
+    pub(super) fn cumsum_kernel(&self) -> Result<Column> {
         match self {
             Column { data: ColumnData::Bool(v, val) } => cum(&widen_i64(v), val, stats::cumsum, i64::checked_add, "cumsum"),
             Column { data: ColumnData::I64(v, val) } => cum(v, val, stats::cumsum, i64::checked_add, "cumsum"),
@@ -103,9 +100,7 @@ impl Column {
         }
     }
 
-    /// Cumulative maximum (pandas `cummax`), dtype-preserving (`bool` running OR).
-    /// Missing values are skipped and stay missing.
-    pub fn cummax(&self) -> Result<Column> {
+    pub(super) fn cummax_kernel(&self) -> Result<Column> {
         match self {
             Column { data: ColumnData::Bool(v, val) } => {
                 let out = if val.has_nulls() {
@@ -124,9 +119,7 @@ impl Column {
         }
     }
 
-    /// Cumulative minimum (pandas `cummin`), dtype-preserving (`bool` running AND).
-    /// Missing values are skipped and stay missing.
-    pub fn cummin(&self) -> Result<Column> {
+    pub(super) fn cummin_kernel(&self) -> Result<Column> {
         match self {
             Column { data: ColumnData::Bool(v, val) } => {
                 let out = if val.has_nulls() {
@@ -143,9 +136,7 @@ impl Column {
         }
     }
 
-    /// Cumulative product (pandas `cumprod`), dtype-preserving (`bool` -> int64).
-    /// Missing values are skipped and stay missing. An integer overflow is an error.
-    pub fn cumprod(&self) -> Result<Column> {
+    pub(super) fn cumprod_kernel(&self) -> Result<Column> {
         match self {
             Column { data: ColumnData::Bool(v, val) } => cum(&widen_i64(v), val, stats::cumprod, i64::checked_mul, "cumprod"),
             Column { data: ColumnData::I64(v, val) } => cum(v, val, stats::cumprod, i64::checked_mul, "cumprod"),
@@ -154,11 +145,7 @@ impl Column {
         }
     }
 
-    /// Element-wise absolute value (pandas `abs`), dtype-preserving. `abs` of a
-    /// missing value stays missing; `abs(i64::MIN)` has no int64 result, so it is an
-    /// overflow error (pandas returns `i64::MIN`); a `bool` column is
-    /// unchanged (`abs(bool) == bool`).
-    pub fn abs(&self) -> Result<Column> {
+    pub(super) fn abs_kernel(&self) -> Result<Column> {
         match self {
             Column { data: ColumnData::Bool(_, _) } => Ok(self.clone()),
             Column { data: ColumnData::I64(v, val) } => Ok(Column::i64_masked(
@@ -173,11 +160,7 @@ impl Column {
         }
     }
 
-    /// Element-wise negation (unary `-`), dtype-preserving: a float flips its sign
-    /// (`0.0` gives `-0.0`; a missing value stays missing), and `-i64::MIN` has no
-    /// int64 result, so it is an overflow error. A bool, str or
-    /// datetime column has no negation (pandas raises for all three).
-    pub fn neg(&self) -> Result<Column> {
+    pub(super) fn neg_kernel(&self) -> Result<Column> {
         match self {
             Column { data: ColumnData::F64(v) } => Ok(Column::f64(v.iter().map(|&x| -x).collect())),
             Column { data: ColumnData::F32(v) } => Ok(Column::f32(v.iter().map(|&x| -x).collect())),
@@ -196,12 +179,7 @@ impl Column {
         }
     }
 
-    /// Round to `decimals` places (pandas `round`), dtype-preserving: for floats the
-    /// correctly rounded decimal ([`decimal::round`]: half-to-even on the exact value,
-    /// Python's `round`), and for ints an identity at `decimals >= 0` or a banker's round
-    /// to the nearest power-of-ten multiple at negative `decimals`. A result past the
-    /// dtype's range is an overflow.
-    pub fn round(&self, decimals: i32) -> Result<Column> {
+    pub(super) fn round_kernel(&self, decimals: i32) -> Result<Column> {
         match self {
             Column { data: ColumnData::F64(v) } => Ok(Column::f64(round_floats(v, decimals)?)),
             Column { data: ColumnData::F32(v) } => Ok(Column::f32(round_floats(v, decimals)?)),
@@ -227,14 +205,7 @@ impl Column {
         }
     }
 
-    /// Clamp to `[lower, upper]` (either bound optional), pandas `clip`. Stays in
-    /// the column dtype when every present bound fits it losslessly. Other bounds
-    /// promote the column to float64. A bool has numeric values 0 and 1.
-    ///
-    /// A `NaN` bound is no bound (pandas). A float32 column keeps its dtype only while
-    /// every bound lies in the float32 range: a finite bound past it would clamp
-    /// finite values to `±inf`, so the result is float64.
-    pub fn clip(&self, lower: Option<ClipBound>, upper: Option<ClipBound>) -> Result<Column> {
+    pub(super) fn clip_kernel(&self, lower: Option<ClipBound>, upper: Option<ClipBound>) -> Result<Column> {
         ClipBound::validate_interval(lower, upper)?;
         let lower = lower.filter(|b| !b.is_nan());
         let upper = upper.filter(|b| !b.is_nan());
@@ -275,11 +246,7 @@ impl Column {
         })
     }
 
-    /// Shift values by `n` periods (pandas `shift`), dtype-preserving for every
-    /// dtype (`str` included). Vacated cells become missing (`NaN` for float,
-    /// `volas.NA` for int/bool/str, `NaT` for datetime); a shifted-in value keeps
-    /// its own missingness.
-    pub fn shift(&self, n: isize) -> Result<Column> {
+    pub(super) fn shift_kernel(&self, n: isize) -> Result<Column> {
         let len = self.len();
         // Validity of the result: a cell is present when its source cell exists and
         // was itself present. Only the nullable (int/bool) variants build it; the
@@ -306,27 +273,25 @@ impl Column {
         })
     }
 
-    /// Discrete difference `x[i] - x[i-n]` (pandas `diff`), dtype-preserving: the
-    /// first `n` cells (the shift gap) are missing. `diff` **is** subtraction, so it
-    /// inherits [`binary`](Self::binary)'s rules: int stays int (NA gap), bool-bool
-    /// subtraction is unsupported, and `str` / `datetime` raise — a datetime
-    /// difference requires a timedelta dtype.
-    pub fn diff(&self, n: isize) -> Result<Column> {
+    pub(super) fn diff_kernel(&self, n: isize) -> Result<Column> {
         match self {
             Column { data: ColumnData::F64(v) } => Ok(Column::f64(diff_kernel(v, n, f64::NAN))),
             Column { data: ColumnData::F32(v) } => Ok(Column::f32(diff_kernel(v, n, f32::NAN))),
-            // int -> int diff; bool -> "bool subtraction unsupported"; str/datetime
-            // -> require_numeric error (all enforced by `binary`).
-            _ => self.binary(&self.shift(n)?, BinOp::Sub),
+            // int -> int diff; bool subtraction is unsupported and str / datetime
+            // are not numeric: both refused before the shifted copy exists.
+            _ => {
+                self.require_numeric()?;
+                if let ColumnData::Bool(..) = self.data {
+                    return Err(VolasError::DType(
+                        "the `-` operator is not supported for bool columns (use `^`)".into(),
+                    ));
+                }
+                self.arith_kernel(Operand::Column(&self.shift_kernel(n)?), ArithOp::Bin(BinOp::Sub))
+            }
         }
     }
 
-    /// Replace missing cells with the constant `value` (pandas `fillna`),
-    /// dtype-preserving when `value` fits the dtype, else promoting an int column
-    /// to float (a non-integral fill). A float32 column takes the fill through the
-    /// lossless conversion ([`convert_lossless`](Self::convert_lossless)): rounded to
-    /// float32, a finite value past its range an `Overflow` error.
-    pub fn fillna(&self, value: f64) -> Result<Column> {
+    pub(super) fn fillna_kernel(&self, value: f64) -> Result<Column> {
         if !self.has_missing() {
             return Ok(self.clone());
         }
@@ -351,7 +316,7 @@ impl Column {
                 ),
                 // a fractional fill promotes to float64 losslessly: an int past
                 // 2^53 raises rather than rounding
-                None => return self.convert_lossless(DType::F64)?.fillna(value),
+                None => return self.convert_lossless(DType::F64)?.fillna_kernel(value),
             },
             Column { data: ColumnData::I32(v, val) } => match i32::try_from_f64(value) {
                 Some(iv) => Column::i32(
@@ -392,10 +357,7 @@ impl Column {
         })
     }
 
-    /// Forward-fill (`forward = true`, pandas `ffill`) or backward-fill (`bfill`)
-    /// missing cells from the nearest present value in that direction,
-    /// dtype-preserving; leading / trailing cells with no source stay missing.
-    pub fn fill_dir(&self, forward: bool) -> Result<Column> {
+    pub(super) fn fill_dir_kernel(&self, forward: bool) -> Result<Column> {
         if !self.has_missing() {
             return Ok(self.clone());
         }

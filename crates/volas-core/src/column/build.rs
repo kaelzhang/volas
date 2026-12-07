@@ -272,7 +272,8 @@ where
     T: Clone,
 {
     let cells = cells.into_iter();
-    let (mut values, mut valid) = (Vec::with_capacity(cells.size_hint().0), Vec::new());
+    let rows = cells.size_hint().0;
+    let (mut values, mut valid) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
     for cell in cells {
         valid.push(cell.is_some());
         values.push(cell.unwrap_or_else(|| placeholder.clone()));

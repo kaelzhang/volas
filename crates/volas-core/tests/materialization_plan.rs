@@ -6,7 +6,7 @@ use volas_core::{
     grow_hashset, grow_hashset_in_budget, grow_vec_with_base, plan_column_op, AdmittedPlan,
     BufferKind, Column, ColumnOp, ColumnOpAction, ColumnOpPlan, DType, Lifetime,
     MaterializationPlan, MemoryBudget, PyObjectFootprint, ShareKey, SharingMode, Validity,
-    ValiditySpec, VolasError, WindowOutputKind,
+    ValiditySpec, VolasError, WindowOutputKind, UnaryOp, stats::RankMethod,
 };
 
 #[test]
@@ -272,13 +272,13 @@ fn column_op_plan_exact_dtypes_zero_copy_and_tight_caps() {
     let str_col = Column::str(vec!["hello".into(); n]);
 
     // Bool abs & round are ZeroCopy (0 B), admitted even under a 0-byte cap.
-    assert_eq!(plan_column_op(&bool_col, ColumnOp::Abs), ColumnOpAction::ZeroCopy);
+    assert_eq!(plan_column_op(&bool_col, ColumnOp::Unary(UnaryOp::Abs)), ColumnOpAction::ZeroCopy);
     assert_eq!(
-        plan_column_op(&bool_col, ColumnOp::Round { decimals: 2 }),
+        plan_column_op(&bool_col, ColumnOp::Unary(UnaryOp::Round { decimals: 2 })),
         ColumnOpAction::ZeroCopy
     );
     let mut zero_budget = MemoryBudget::with_cap(Some(0));
-    let abs_plan = ColumnOpPlan::for_columns(&[bool_col.clone(), bool_col.clone()], ColumnOp::Abs, "abs");
+    let abs_plan = ColumnOpPlan::for_columns(&[bool_col.clone(), bool_col.clone()], ColumnOp::Unary(UnaryOp::Abs), "abs");
     assert_eq!(abs_plan.peak_bytes(), 0);
     let mut adm = abs_plan.admit(&mut zero_budget).unwrap();
     let out = bool_col.abs().unwrap();
@@ -287,11 +287,11 @@ fn column_op_plan_exact_dtypes_zero_copy_and_tight_caps() {
     adm.finish();
 
     // Bool cumsum widens to I64 (8*n persistent + 8*n transient = 16*n).
-    let cs_plan = ColumnOpPlan::for_columns(std::slice::from_ref(&bool_col), ColumnOp::CumSum, "cumsum");
+    let cs_plan = ColumnOpPlan::for_columns(std::slice::from_ref(&bool_col), ColumnOp::Unary(UnaryOp::CumSum), "cumsum");
     assert_eq!(cs_plan.persistent_bytes(), (n * 8) as u128);
     assert_eq!(cs_plan.peak_bytes(), (n * 16) as u128);
     assert!(matches!(
-        ColumnOpPlan::for_columns(std::slice::from_ref(&bool_col), ColumnOp::CumSum, "cumsum")
+        ColumnOpPlan::for_columns(std::slice::from_ref(&bool_col), ColumnOp::Unary(UnaryOp::CumSum), "cumsum")
             .admit(&mut MemoryBudget::with_cap(Some((n * 16 - 1) as u64))),
         Err(VolasError::Memory(_))
     ));
@@ -318,10 +318,10 @@ fn column_op_plan_exact_dtypes_zero_copy_and_tight_caps() {
     // Clip promoting bool -> F64 bills 8*n persistent + 8*n transient.
     let clip_plan = ColumnOpPlan::for_columns(
         std::slice::from_ref(&bool_col),
-        ColumnOp::Clip {
+        ColumnOp::Unary(UnaryOp::Clip {
             lower: Some(ClipBound::Float(0.5)),
             upper: None,
-        },
+        }),
         "clip",
     );
     assert_eq!(clip_plan.persistent_bytes(), (n * 8) as u128);
@@ -334,46 +334,46 @@ fn column_op_plan_exact_dtypes_zero_copy_and_tight_caps() {
     adm.finish();
 
     // Diff on nullable I64 includes validity words + transient shift buffer.
-    let diff_action = plan_column_op(&i64_col, ColumnOp::Diff { n: 1 });
+    let diff_action = plan_column_op(&i64_col, ColumnOp::Unary(UnaryOp::Diff { n: 1 }));
     assert_eq!(
         diff_action.persistent_bytes(),
         (n * 8) as u128 + ValiditySpec::Bitmap { rows: n }.bytes()
     );
     assert!(diff_action.transient_bytes() >= (n * 8) as u128);
-    assert_eq!(plan_column_op(&bool_col, ColumnOp::Diff { n: 1 }), ColumnOpAction::ZeroCopy);
-    assert_eq!(plan_column_op(&f64_col, ColumnOp::Diff { n: 1 }).transient_bytes(), 0);
+    assert_eq!(plan_column_op(&bool_col, ColumnOp::Unary(UnaryOp::Diff { n: 1 })), ColumnOpAction::ZeroCopy);
+    assert_eq!(plan_column_op(&f64_col, ColumnOp::Unary(UnaryOp::Diff { n: 1 })).transient_bytes(), 0);
 
     // FillDir on dense column is ZeroCopy; on masked column bills values + transient.
     assert_eq!(
-        plan_column_op(&f64_col, ColumnOp::FillDir { forward: true }),
+        plan_column_op(&f64_col, ColumnOp::Unary(UnaryOp::FillDir { forward: true })),
         ColumnOpAction::ZeroCopy
     );
-    assert!(plan_column_op(&i64_col, ColumnOp::FillDir { forward: true }).persistent_bytes() > 0);
+    assert!(plan_column_op(&i64_col, ColumnOp::Unary(UnaryOp::FillDir { forward: true })).persistent_bytes() > 0);
 
     // CumMax / CumMin, Shift, Interpolate, Rank, IsNa, Compare, IsIn, WindowAgg.
-    assert!(plan_column_op(&str_col, ColumnOp::CumMax).persistent_bytes() > 0);
-    assert!(plan_column_op(&dt_col, ColumnOp::CumMin).transient_bytes() > 0);
-    assert_eq!(plan_column_op(&f32_col, ColumnOp::CumMax).transient_bytes(), 0);
+    assert!(plan_column_op(&str_col, ColumnOp::Unary(UnaryOp::CumMax)).persistent_bytes() > 0);
+    assert!(plan_column_op(&dt_col, ColumnOp::Unary(UnaryOp::CumMin)).transient_bytes() > 0);
+    assert_eq!(plan_column_op(&f32_col, ColumnOp::Unary(UnaryOp::CumMax)).transient_bytes(), 0);
     assert_eq!(plan_column_op(&str_col, ColumnOp::Interpolate), ColumnOpAction::ZeroCopy);
     assert_eq!(plan_column_op(&i32_col, ColumnOp::Interpolate).persistent_bytes(), (n * 8) as u128);
-    assert_eq!(plan_column_op(&f64_col, ColumnOp::Rank).persistent_bytes(), (n * 8) as u128);
-    assert_eq!(plan_column_op(&f64_col, ColumnOp::IsNa).persistent_bytes(), n as u128);
+    assert_eq!(plan_column_op(&f64_col, ColumnOp::Unary(UnaryOp::Rank { method: RankMethod::Average, ascending: true, pct: false, na_top: None })).persistent_bytes(), (n * 8) as u128);
+    assert_eq!(plan_column_op(&f64_col, ColumnOp::Unary(UnaryOp::NaMask { present: false })).persistent_bytes(), n as u128);
     assert_eq!(plan_column_op(&f64_col, ColumnOp::Compare).persistent_bytes(), n as u128);
     assert_eq!(plan_column_op(&f64_col, ColumnOp::IsIn).persistent_bytes(), n as u128);
-    assert_eq!(plan_column_op(&str_col, ColumnOp::Shift { n: 1 }).persistent_bytes(), str_col.shift_bytes(1));
+    assert_eq!(plan_column_op(&str_col, ColumnOp::Unary(UnaryOp::Shift { n: 1 })).persistent_bytes(), str_col.shift_bytes(1));
     assert_eq!(
-        plan_column_op(&f64_col, ColumnOp::WindowAgg(WindowOutputKind::F64)).persistent_bytes(),
+        plan_column_op(&f64_col, ColumnOp::WindowAgg { output: WindowOutputKind::F64, pad: 0, other: None }).persistent_bytes(),
         (n * 8) as u128
     );
     assert_eq!(
-        plan_column_op(&f64_col, ColumnOp::WindowAgg(WindowOutputKind::I64)).persistent_bytes(),
+        plan_column_op(&f64_col, ColumnOp::WindowAgg { output: WindowOutputKind::I64, pad: 0, other: None }).persistent_bytes(),
         (n * 8) as u128 + ValiditySpec::Bitmap { rows: n }.bytes()
     );
     assert_eq!(
-        plan_column_op(&i32_col, ColumnOp::WindowAgg(WindowOutputKind::SameDType)).persistent_bytes(),
+        plan_column_op(&i32_col, ColumnOp::WindowAgg { output: WindowOutputKind::SameDType, pad: 0, other: None }).persistent_bytes(),
         (n * 4) as u128 + ValiditySpec::Bitmap { rows: n }.bytes()
     );
-    assert_eq!(plan_column_op(&str_col, ColumnOp::CumProd), ColumnOpAction::ZeroCopy);
+    assert_eq!(plan_column_op(&str_col, ColumnOp::Unary(UnaryOp::CumProd)), ColumnOpAction::ZeroCopy);
 }
 
 #[test]

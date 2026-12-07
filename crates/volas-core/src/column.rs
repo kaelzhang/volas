@@ -176,6 +176,10 @@ pub(crate) mod join;
 mod order;
 mod transform;
 pub use transform::ClipBound;
+mod admitted;
+pub use admitted::Operand;
+mod pair;
+use pair::{CellSide, Pair};
 
 impl Column {
     pub(crate) fn extent(&self) -> ColumnExtent { ColumnExtent { len: self.len() } }
@@ -452,7 +456,13 @@ impl Column {
     /// Materialize the default float64 export. An int64 outside the float64
     /// domain raises. See [`export_f64`](Self::export_f64) for the projection rules.
     pub fn to_f64_vec(&self) -> Result<Vec<f64>> {
+        self.admit_f64_copy()?;
         self.export_f64(0..self.len(), None, export::CollectF64)
+    }
+
+    /// Admit a row-sized float64 copy of this column against the host.
+    fn admit_f64_copy(&self) -> Result<()> {
+        crate::admit_bytes(self.len(), (self.len() as u128).saturating_mul(8), "float64 values")
     }
 
     fn project_f64_vec(&self) -> Vec<f64> {
@@ -470,6 +480,7 @@ impl Column {
     /// int32 / bool / float inputs always fit; missing cells read as `NaN`.
     pub fn to_f64_domain(&self, op: &str) -> Result<Vec<f64>> {
         self.check_f64_domain(op)?;
+        self.admit_f64_copy()?;
         Ok(self.project_f64_vec())
     }
 
@@ -697,16 +708,13 @@ fn map_present<T: Numeric>(
     op: &str,
 ) -> Result<Vec<T>> {
     let dense = !val.has_nulls();
-    v.iter()
-        .enumerate()
-        .map(|(i, &x)| {
-            if dense || val.is_valid(i) {
-                f(x).ok_or_else(|| overflow(T::DTYPE, op))
-            } else {
-                Ok(x)
-            }
-        })
-        .collect()
+    stats::try_collect(v.len(), v.iter().enumerate().map(|(i, &x)| {
+        if dense || val.is_valid(i) {
+            f(x).ok_or_else(|| overflow(T::DTYPE, op))
+        } else {
+            Ok(x)
+        }
+    }))
 }
 
 /// Min / max of the present values (skip `volas.NA`); `None` when none present.
@@ -737,21 +745,20 @@ fn cum_valid<T: Copy>(
     op: impl Fn(T, T) -> Option<T>,
 ) -> Option<Vec<T>> {
     let mut acc: Option<T> = None;
-    v.iter()
-        .enumerate()
-        .map(|(i, &x)| {
-            if val.is_valid(i) {
-                let next = match acc {
-                    None => x,
-                    Some(a) => op(a, x)?,
-                };
-                acc = Some(next);
-                Some(next)
-            } else {
-                Some(placeholder)
-            }
-        })
-        .collect()
+    let mut out = Vec::with_capacity(v.len());
+    for (i, &x) in v.iter().enumerate() {
+        out.push(if val.is_valid(i) {
+            let next = match acc {
+                None => x,
+                Some(a) => op(a, x)?,
+            };
+            acc = Some(next);
+            next
+        } else {
+            placeholder
+        });
+    }
+    Some(out)
 }
 
 /// Dtype-preserving cumulative for a numeric column: the dense kernel when fully
@@ -874,11 +881,6 @@ fn bool_running(v: &[bool], or: bool) -> Vec<bool> {
         .collect()
 }
 
-/// Mixed-dtype arithmetic retains the original checked-kernel path.
-fn float_kernel<T: Numeric>(a: &[T], b: &[T], op: BinOp) -> Vec<T> {
-    binary_kernel(a, b, op, &Validity::dense()).expect("float arithmetic never overflows")
-}
-
 /// Dispatch once, then write IEEE arithmetic directly into the final buffer.
 fn float_slice_kernel<T>(a: &[T], b: &[T], op: BinOp) -> Vec<T>
 where
@@ -902,7 +904,12 @@ fn float_output<T: Copy, U>(a: &[T], b: &[T], f: impl Fn(T, T) -> U) -> Vec<U> {
 /// marks present: checked, so an integer overflow at a present position is an
 /// error; a missing position holds a `0` placeholder (masked by the
 /// result validity) and is never computed, so its payload cannot raise.
-fn binary_kernel<T: Numeric>(a: &[T], b: &[T], op: BinOp, valid: &Validity) -> Result<Vec<T>> {
+fn binary_kernel<T: Numeric>(
+    n: usize,
+    pairs: impl Iterator<Item = (T, T)>,
+    op: BinOp,
+    valid: &Validity,
+) -> Result<Vec<T>> {
     type Op<T> = fn(T, T) -> Option<T>;
     let (f, name): (Op<T>, &str) = match op {
         BinOp::Add => (T::checked_add, "`+`"),
@@ -910,17 +917,13 @@ fn binary_kernel<T: Numeric>(a: &[T], b: &[T], op: BinOp, valid: &Validity) -> R
         BinOp::Mul => (T::checked_mul, "`*`"),
     };
     let dense = !valid.has_nulls();
-    a.iter()
-        .zip(b)
-        .enumerate()
-        .map(|(i, (&x, &y))| {
-            if dense || valid.is_valid(i) {
-                f(x, y).ok_or_else(|| overflow(T::DTYPE, name))
-            } else {
-                Ok(T::ZERO)
-            }
-        })
-        .collect()
+    stats::try_collect(n, pairs.enumerate().map(|(i, (x, y))| {
+        if dense || valid.is_valid(i) {
+            f(x, y).ok_or_else(|| overflow(T::DTYPE, name))
+        } else {
+            Ok(T::ZERO)
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -945,8 +948,8 @@ pub use capacity::{admit_column_bytes, na_storage_bytes, sum_column_bytes, Colum
 
 pub mod plan;
 pub use plan::{
-    astype_str_payload_bytes, plan_column_op, AdmittedColumnOps, ColumnOp,
-    ColumnOpAction, ColumnOpPlan, WindowOutputKind,
+    astype_str_payload_bytes, plan_column_op, AdmittedColumnOps, ArithOp, ColumnOp,
+    ColumnOpAction, ColumnOpPlan, OperandShape, UnaryOp, WindowOutputKind,
 };
 
 mod export;

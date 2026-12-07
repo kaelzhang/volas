@@ -179,7 +179,8 @@ fn default_rank_keeps_missing_and_orders_large_integers_exactly() {
         (stats::RankMethod::Average, true, false, [2.5_f64, f64::NAN, 1.0, 2.5]),
         (stats::RankMethod::Dense, false, true, [0.5, f64::NAN, 1.0, 0.5]),
     ] {
-        for (actual, expected) in col.rank(method, ascending, pct).into_iter().zip(expected) {
+        let ranks = col.rank(method, ascending, pct).unwrap();
+        for (&actual, expected) in ranks.as_f64().unwrap().iter().zip(expected) {
             if expected.is_nan() {
                 assert!(actual.is_nan());
             } else {

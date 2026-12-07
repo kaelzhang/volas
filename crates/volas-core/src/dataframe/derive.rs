@@ -683,6 +683,33 @@ impl DataFrame {
         DataFrame::new_series(names, columns, (*self.index).clone())
     }
 
+    /// Apply one column operation to every column after admitting `op`'s planned
+    /// output for the whole frame at once against the host, so a frame whose
+    /// outputs together exceed physical memory is refused before any column is
+    /// produced; each produced column is audited against its planned slot. The
+    /// outer result is the admission; the inner one is `apply`'s.
+    pub fn map_columns<E>(
+        &self,
+        op: crate::ColumnOp,
+        role: &'static str,
+        mut apply: impl FnMut(usize, &Column) -> std::result::Result<Column, E>,
+    ) -> Result<std::result::Result<Vec<Column>, E>> {
+        let plan = crate::ColumnOpPlan::for_columns(self.columns(), op, role);
+        let mut admitted = plan.admit(&mut crate::MemoryBudget::host_default())?;
+        let mut columns = Vec::with_capacity(self.width());
+        for (pos, col) in self.columns().iter().enumerate() {
+            match apply(pos, col) {
+                Ok(out) => {
+                    admitted.record_output(pos, col, &out);
+                    columns.push(out);
+                }
+                Err(error) => return Ok(Err(error)),
+            }
+        }
+        admitted.finish();
+        Ok(Ok(columns))
+    }
+
     /// Move data column `name` into the row index (pandas `set_index`) — a new series of
     /// the other data columns labelled by it ([`with_labels`](Self::with_labels)). The index
     /// records the column's name (pandas keeps it, so `reset_index` restores the column

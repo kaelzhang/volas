@@ -3,7 +3,7 @@
 use super::*;
 
 #[inline]
-fn float_floordiv(x: f64, y: f64) -> f64 {
+pub(super) fn float_floordiv(x: f64, y: f64) -> f64 {
     let quotient = x / y;
     let floor = quotient.floor();
     if quotient != floor { floor } else { floor_from_remainder(x, y, quotient) }
@@ -11,7 +11,7 @@ fn float_floordiv(x: f64, y: f64) -> f64 {
 
 // Keep one batch kernel for both borrowed and converted operands.
 #[inline(never)]
-fn float_floordiv_slice(a: &[f64], b: &[f64]) -> Vec<f64> {
+pub(super) fn float_floordiv_slice(a: &[f64], b: &[f64]) -> Vec<f64> {
     const BLOCK: usize = 16;
     if a.len() < BLOCK {
         return float_output(a, b, float_floordiv);
@@ -92,14 +92,6 @@ impl Column {
         }
     }
 
-    /// Combined validity of `self` and `other` (present only where both are) —
-    /// the missing-value rule for a dtype-preserving binary op.
-    fn combined_nulls(&self, other: &Column) -> Result<Validity> {
-        let a = self.validity().cloned().unwrap_or_default();
-        let b = other.validity().cloned().unwrap_or_default();
-        a.and(&b)
-    }
-
     /// Error if this column is not numeric (`float` / `int` / `bool` — bool acts as
     /// 0/1). The guard for the numeric-only operations (arithmetic, reductions): a
     /// `Str` / `Datetime` column would funnel through `to_f64_vec` to `NaN` (str) or
@@ -116,154 +108,41 @@ impl Column {
         }
     }
 
-    /// Binary `+ - *` against `other`, dtype-preserving via [`binary_supertype`]
-    /// (`int ∘ int → i64`, else f64). `bool ∘ bool` is logical, matching pandas:
-    /// `+` is OR, `*` is AND, `-` is an error (numpy disallows bool subtraction);
-    /// `bool ∘ number` promotes (bool acts as 0/1). Integer ops are checked: an
-    /// overflow is a [`VolasError::Overflow`] (pandas wraps). Unequal
-    /// lengths are a [`VolasError::Shape`] error.
-    pub fn binary(&self, other: &Column, op: BinOp) -> Result<Column> {
-        self.require_same_len(other)?;
-        self.require_numeric()?;
-        other.require_numeric()?;
-        match (self, other) {
-            (Column { data: ColumnData::F64(a) }, Column { data: ColumnData::F64(b) }) => return Ok(Column::f64(float_slice_kernel(a, b, op))),
-            (Column { data: ColumnData::F32(a) }, Column { data: ColumnData::F32(b) }) => return Ok(Column::f32(float_slice_kernel(a, b, op))),
-            _ => {}
-        }
-        if let (Column { data: ColumnData::Bool(a, av) }, Column { data: ColumnData::Bool(b, bv) }) = (self, other) {
-            let nulls = av.and(bv)?;
-            return match op {
-                BinOp::Add => Ok(Column::bool_masked(
-                    a.iter().zip(b.iter()).map(|(&x, &y)| x || y).collect(),
-                    nulls,
-                )),
-                BinOp::Mul => Ok(Column::bool_masked(
-                    a.iter().zip(b.iter()).map(|(&x, &y)| x && y).collect(),
-                    nulls,
-                )),
-                BinOp::Sub => Err(VolasError::DType(
-                    "the `-` operator is not supported for bool columns (use `^`)".into(),
-                )),
-            };
-        }
-        match binary_supertype(self.dtype(), other.dtype()) {
-            DType::I64 => {
-                let nulls = self.combined_nulls(other)?;
-                let out = binary_kernel(&self.as_i64_vec()?, &other.as_i64_vec()?, op, &nulls)?;
-                Ok(Column::i64_masked(out, nulls))
+    /// The arithmetic behind [`Column::binary`] / [`Column::div`] /
+    /// [`Column::floordiv`], run inside its admitted plan. A cell operand is read
+    /// once per row in place; it is never repeated into a row-sized column.
+    pub(super) fn arith_kernel(&self, rhs: Operand<'_>, op: ArithOp) -> Result<Column> {
+        let pair = Pair::of(self, rhs);
+        let (left, right) = (pair.left, pair.right);
+        if op == ArithOp::FloorDiv {
+            if let (ColumnData::F64(a), ColumnData::F64(b)) = (&left.data, &right.data) {
+                return Ok(Column::f64(pair.floats(a, b, float_floordiv_slice, float_floordiv)));
             }
-            DType::I32 => {
-                let nulls = self.combined_nulls(other)?;
-                let out = binary_kernel(&self.as_i32_vec()?, &other.as_i32_vec()?, op, &nulls)?;
-                Ok(Column::i32_masked(out, nulls))
-            }
-            _ => Ok(Column::f64(float_kernel(
-                &self.to_f64_domain("arithmetic")?,
-                &other.to_f64_domain("arithmetic")?,
-                op,
-            ))),
+        }
+        left.require_numeric()?;
+        right.require_numeric()?;
+        let both_bool = matches!((&left.data, &right.data), (ColumnData::Bool(..), ColumnData::Bool(..)));
+        match op {
+            ArithOp::Bin(op) => pair.binary(op, both_bool),
+            ArithOp::Div => pair.div(both_bool),
+            ArithOp::FloorDiv => pair.floordiv(both_bool),
         }
     }
 
-    /// True division `self / other` (pandas `/`): always float. `bool / bool` is
-    /// an error, matching pandas (division is not defined on bool).
-    pub fn div(&self, other: &Column) -> Result<Column> {
-        self.require_same_len(other)?;
-        self.require_numeric()?;
-        other.require_numeric()?;
-        match (self, other) {
-            (Column { data: ColumnData::F64(a) }, Column { data: ColumnData::F64(b) }) => {
-                return Ok(Column::f64(float_output(a, b, |x, y| x / y)));
-            }
-            (Column { data: ColumnData::F32(a) }, Column { data: ColumnData::F32(b) }) => {
-                // True division has always widened BOTH operands before dividing.
-                return Ok(Column::f64(float_output(a, b, |x, y| x as f64 / y as f64)));
-            }
-            _ => {}
-        }
-        if matches!((self, other), (Column { data: ColumnData::Bool(_, _) }, Column { data: ColumnData::Bool(_, _) })) {
-            return Err(VolasError::DType(
-                "division is not supported between two bool columns".into(),
-            ));
-        }
-        let (a, b) = (self.to_f64_domain("`/`")?, other.to_f64_domain("`/`")?);
-        Ok(Column::f64(
-            a.iter().zip(&b).map(|(&x, &y)| x / y).collect(),
-        ))
-    }
-
-    /// Floor division `self // other` (pandas `//`), dtype-preserving like pandas:
-    /// `int // int` stays integer (the supertype, exact even past 2^53) **unless** a
-    /// present dividend has a present zero divisor. That pair promotes the whole
-    /// result to float64 (`inf` / `-inf` / `nan`). Anything involving a float is
-    /// float64. NA in either operand propagates. `bool // bool` is an error, like
-    /// true division.
-    pub fn floordiv(&self, other: &Column) -> Result<Column> {
-        let n = self.require_same_len(other)?;
-        if let (ColumnData::F64(a), ColumnData::F64(b)) = (&self.data, &other.data) {
-            return Ok(Column::f64(float_floordiv_slice(a, b)));
-        }
-        self.require_numeric()?;
-        other.require_numeric()?;
-        if matches!((self, other), (Column { data: ColumnData::Bool(_, _) }, Column { data: ColumnData::Bool(_, _) })) {
-            return Err(VolasError::DType(
-                "floor division is not supported between two bool columns".into(),
-            ));
-        }
-        let st = binary_supertype(self.dtype(), other.dtype());
-        let int_path = matches!(st, DType::I64 | DType::I32) && !(0..n).any(|i| {
-            // A zero divisor only promotes the result where the dividend is present.
-            other.is_valid_in_bounds(i) && other.get_i64(i) == 0 && self.is_valid_in_bounds(i)
-        });
-        if int_path {
-            let (a, b) = (self.as_i64_vec()?, other.as_i64_vec()?);
-            let present = |i: usize| self.is_valid(i) && other.is_valid(i);
-            // exact i64 floor division (the divisor is non-zero where present);
-            // NA positions hold a 0 placeholder, masked by the result validity.
-            // `MIN // -1` overflows its dtype, at i64 or at i32.
-            let fail = || overflow(st, "`//`");
-            let out: Vec<i64> = (0..n)
-                .map(|i| if present(i) { ifloordiv(a[i], b[i]).ok_or_else(fail) } else { Ok(0) })
-                .collect::<Result<_>>()?;
-            let val = Validity::from_valid_iter(n, (0..n).map(present))?;
-            // i32 // i32 stays i32; any i64 operand widens to i64.
-            Ok(if st == DType::I32 {
-                let narrow = out.iter().map(|&x| i32::try_from(x).map_err(|_| fail()));
-                Column::i32_masked(narrow.collect::<Result<_>>()?, val)
-            } else {
-                Column::i64_masked(out, val)
-            })
-        } else {
-            let (a, b) = (self.to_f64_domain("`//`")?, other.to_f64_domain("`//`")?);
-            Ok(Column::f64(float_floordiv_slice(&a, &b)))
-        }
-    }
-
-    /// Element-wise comparison (pandas `== != < <= > >=`) producing a **non-nullable
-    /// bool** mask: `str` / `datetime` / `bool` compare by their native
-    /// value (NOT through the `to_f64_vec` funnel, which maps `str` to `NaN` and
-    /// loses `datetime` precision), numeric kinds compare exactly. A missing slot
-    /// (either side NA) follows IEEE — `!=` is `true`, every other op `false`,
-    /// matching the existing numeric comparison. Comparing two incompatible kinds
-    /// (e.g. `str` vs a number) is a [`VolasError::DType`]; unequal lengths are a
-    /// [`VolasError::Shape`].
-    pub fn compare(&self, other: &Column, op: CmpOp) -> Result<Column> {
-        match (self, other) {
-            (Column { data: ColumnData::F64(a) }, Column { data: ColumnData::F64(b) }) => {
-                self.require_same_len(other)?;
-                Ok(Column::bool(compare_floats(a, b, op)))
-            }
-            (Column { data: ColumnData::F32(a) }, Column { data: ColumnData::F32(b) }) => {
-                self.require_same_len(other)?;
-                Ok(Column::bool(compare_floats(a, b, op)))
-            }
-            _ => self.map_order_rows(other, |o| op.matches_optional(o)).map(Column::bool),
+    /// The comparison behind [`Column::compare`], run inside its admitted plan.
+    pub(super) fn compare_kernel(&self, rhs: Operand<'_>, op: CmpOp) -> Result<Column> {
+        let pair = Pair::of(self, rhs);
+        match (&pair.left.data, &pair.right.data, pair.cell) {
+            (ColumnData::F64(a), ColumnData::F64(b), None) => Ok(Column::bool(compare_floats(a, b, op))),
+            (ColumnData::F32(a), ColumnData::F32(b), None) => Ok(Column::bool(compare_floats(a, b, op))),
+            (ColumnData::F64(a), ColumnData::F64(b), Some(CellSide::Right)) => Ok(Column::bool(compare_float_cell(a, b[0], op))),
+            (ColumnData::F32(a), ColumnData::F32(b), Some(CellSide::Right)) => Ok(Column::bool(compare_float_cell(a, b[0], op))),
+            _ => pair.map_order_rows(|o| op.matches_optional(o)).map(Column::bool),
         }
     }
 
     /// Element-wise comparison of a `Str` column against one scalar `&str`,
-    /// without broadcasting the scalar across rows.
+    /// without broadcasting the scalar across rows; the mask is admitted first.
     pub fn compare_str_scalar(&self, target: &str, op: CmpOp) -> Result<Column> {
         let Column { data: ColumnData::Str(a, av) } = self else {
             return Err(VolasError::DType(format!(
@@ -272,10 +151,12 @@ impl Column {
             )));
         };
         let n = a.len();
-        Ok(Column::bool(mapped_orders(n, &|o| op.matches_optional(o), |i| {
-            // SAFETY: `i < n == a.len()`.
-            av.is_valid(i).then(|| unsafe { a.get_unchecked(i).cmp(target) })
-        })))
+        self.admitted(ColumnOp::Compare, &mut crate::MemoryBudget::host_default(), |_| {
+            Ok(Column::bool(mapped_orders(n, &|o| op.matches_optional(o), |i| {
+                // SAFETY: `i < n == a.len()`.
+                av.is_valid(i).then(|| unsafe { a.get_unchecked(i).cmp(target) })
+            })))
+        })
     }
 
     /// The exact order of `self[i]` against `other[i]` for every row, `None` where
@@ -288,52 +169,7 @@ impl Column {
     /// truth. Two incompatible kinds are a [`VolasError::DType`];
     /// unequal lengths a [`VolasError::Shape`].
     pub fn order_rows(&self, other: &Column) -> Result<Vec<Option<Ordering>>> {
-        self.map_order_rows(other, |o| o)
-    }
-
-    /// Dispatch the comparison once and write its final representation directly.
-    /// Both IEEE masks and nullable directive orders use this comparison owner.
-    fn map_order_rows<T>(&self, other: &Column, map: impl Fn(Option<Ordering>) -> T) -> Result<Vec<T>> {
-        let n = self.require_same_len(other)?;
-        let numeric_like = |c: &Column| c.dtype().is_numeric() || matches!(c, Column { data: ColumnData::Bool(..) });
-        Ok(match (self, other) {
-            (Column { data: ColumnData::F64(a) }, Column { data: ColumnData::F64(b) }) => mapped_orders(n, &map, |i| a[i].partial_cmp(&b[i])),
-            (Column { data: ColumnData::F32(a) }, Column { data: ColumnData::F32(b) }) => mapped_orders(n, &map, |i| a[i].partial_cmp(&b[i])),
-            (Column { data: ColumnData::Str(a, av) }, Column { data: ColumnData::Str(b, bv) }) => mapped_orders(n, &map, |i| {
-                // SAFETY: `i < n` and `require_same_len` proved both columns have length `n`.
-                (av.is_valid(i) && bv.is_valid(i))
-                    .then(|| unsafe { a.get_unchecked(i).cmp(b.get_unchecked(i)) })
-            }),
-            (Column { data: ColumnData::Datetime(a) }, Column { data: ColumnData::Datetime(b) }) => {
-                mapped_orders(n, &map, |i| (a[i] != i64::MIN && b[i] != i64::MIN).then(|| a[i].cmp(&b[i])))
-            }
-            (Column { data: ColumnData::Bool(a, av) }, Column { data: ColumnData::Bool(b, bv) }) => {
-                mapped_orders(n, &map, |i| (av.is_valid(i) && bv.is_valid(i)).then(|| a[i].cmp(&b[i])))
-            }
-            (a, b) if numeric_like(a) && numeric_like(b) => match (a.is_float_like(), b.is_float_like()) {
-                (true, true) => {
-                    mapped_orders(n, &map, |i| a.get_f64(i).partial_cmp(&b.get_f64(i)))
-                }
-                (false, false) => mapped_orders(n, &map, |i| {
-                    (a.is_valid(i) && b.is_valid(i)).then(|| a.get_i64(i).cmp(&b.get_i64(i)))
-                }),
-                (false, true) => {
-                    mapped_orders(n, &map, |i| a.is_valid(i).then(|| cmp_i64_f64(a.get_i64(i), b.get_f64(i))).flatten())
-                }
-                (true, false) => mapped_orders(n, &map, |i| {
-                    b.is_valid(i)
-                        .then(|| cmp_i64_f64(b.get_i64(i), a.get_f64(i)).map(Ordering::reverse))
-                        .flatten()
-                }),
-            },
-            _ => {
-                return Err(VolasError::DType(format!(
-                    "cannot compare a {} column with a {} column",
-                    self.dtype(),
-                    other.dtype()
-                )))
-            }
-        })
+        Pair::of(self, Operand::Column(other)).map_order_rows(|o| o)
     }
 
     /// A column of per-column reduction results (a DataFrame `sum` / `min` / …),
@@ -389,11 +225,6 @@ impl Column {
         Ok(out)
     }
 
-    /// Whether the values are floats (`F64` / `F32`) rather than integer-like.
-    fn is_float_like(&self) -> bool {
-        self.dtype().is_float()
-    }
-
     /// Whether the values are monotonically non-decreasing (`increasing`) or
     /// non-increasing (pandas `is_monotonic_*`), by each dtype's own order through
     /// [`compare`](Self::compare) — exact for int64, lexical for str, by instant for
@@ -410,28 +241,23 @@ impl Column {
         (1..n).all(|i| op.matches(self.cmp_at(i, i - 1)))
     }
 
-    /// Three-valued logical `and` / `or` / `xor` (pandas `&` / `|` / `^`), Kleene
-    /// semantics over [`truth_at`](Self::truth_at): a present `false` makes `and`
-    /// false and a present `true` makes `or` true even when the other side is
-    /// missing; otherwise a missing operand (a NaN, an int / bool NA) yields NA —
-    /// never a present value. Unequal lengths are a
-    /// [`VolasError::Shape`] error.
-    pub fn logical(&self, other: &Column, op: BoolOp) -> Result<Column> {
-        let n = self.require_same_len(other)?;
-        Ok(Column::bool_from_options(
-            (0..n).map(|i| match (op, self.truth_at(i), other.truth_at(i)) {
-                (BoolOp::And, Some(false), _) | (BoolOp::And, _, Some(false)) => Some(false),
-                (BoolOp::Or, Some(true), _) | (BoolOp::Or, _, Some(true)) => Some(true),
-                (BoolOp::And, Some(a), Some(b)) => Some(a && b),
-                (BoolOp::Or, Some(a), Some(b)) => Some(a || b),
-                (BoolOp::Xor, Some(a), Some(b)) => Some(a ^ b),
-                _ => None,
-            }),
-        ))
+    /// The Kleene logic behind [`Column::logical`], run inside its admitted plan.
+    pub(super) fn logical_kernel(&self, rhs: Operand<'_>, op: BoolOp) -> Column {
+        let pair = Pair::of(self, rhs);
+        let (l, r) = (pair.left, pair.right);
+        let (li, ri) = (pair.left_row(), pair.right_row());
+        Column::bool_from_options((0..pair.rows).map(|i| match (op, l.truth_at(li(i)), r.truth_at(ri(i))) {
+            (BoolOp::And, Some(false), _) | (BoolOp::And, _, Some(false)) => Some(false),
+            (BoolOp::Or, Some(true), _) | (BoolOp::Or, _, Some(true)) => Some(true),
+            (BoolOp::And, Some(a), Some(b)) => Some(a && b),
+            (BoolOp::Or, Some(a), Some(b)) => Some(a || b),
+            (BoolOp::Xor, Some(a), Some(b)) => Some(a ^ b),
+            _ => None,
+        }))
     }
 
-    /// Logical NOT (pandas `~`) over [`truth_at`](Self::truth_at): NA in -> NA out.
-    pub fn not(&self) -> Column {
+    /// Logical NOT over [`truth_at`](Self::truth_at), run inside its admitted plan.
+    pub(super) fn not_kernel(&self) -> Column {
         let n = self.len();
         Column::bool_from_options((0..n).map(|i| self.truth_at(i).map(|a| !a)))
     }
@@ -519,7 +345,7 @@ impl Column {
 /// Keep both closures statically dispatched so homogeneous comparisons can
 /// vectorize, without an indirect call per cell or an intermediate order vector.
 #[inline]
-fn mapped_orders<T>(
+pub(super) fn mapped_orders<T>(
     n: usize,
     map: &impl Fn(Option<Ordering>) -> T,
     key: impl Fn(usize) -> Option<Ordering>,
@@ -539,5 +365,18 @@ fn compare_floats<T: PartialOrd>(a: &[T], b: &[T], op: CmpOp) -> Vec<bool> {
         CmpOp::Le => pairs().map(|(x, y)| x <= y).collect(),
         CmpOp::Gt => pairs().map(|(x, y)| x > y).collect(),
         CmpOp::Ge => pairs().map(|(x, y)| x >= y).collect(),
+    }
+}
+
+/// [`compare_floats`] of every row against one cell `y`.
+fn compare_float_cell<T: PartialOrd + Copy>(a: &[T], y: T, op: CmpOp) -> Vec<bool> {
+    let rows = || a.iter();
+    match op {
+        CmpOp::Eq => rows().map(|&x| x == y).collect(),
+        CmpOp::Ne => rows().map(|&x| x != y).collect(),
+        CmpOp::Lt => rows().map(|&x| x < y).collect(),
+        CmpOp::Le => rows().map(|&x| x <= y).collect(),
+        CmpOp::Gt => rows().map(|&x| x > y).collect(),
+        CmpOp::Ge => rows().map(|&x| x >= y).collect(),
     }
 }
