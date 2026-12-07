@@ -800,8 +800,12 @@ fn narrow_signed_column<T: Plain + Into<i64>>(array: &Bound<'_, PyUntypedArray>)
     Ok(Column::i64(values))
 }
 
+/// The refusal of a NumPy byte-string or void value (`context` names a masked array),
+/// array or scalar alike; it names the kind only, never the stored bytes.
 pub(crate) fn binary_numpy_dtype_error(context: &str) -> PyErr {
-    PyTypeError::new_err(format!("{context}NumPy byte-string and void arrays have no volas dtype"))
+    PyTypeError::new_err(format!(
+        "{context}NumPy byte-string and void values hold bytes, and bytes have no volas dtype"
+    ))
 }
 
 /// Widen a 1-D unsigned NumPy array (`uint8`/`uint16`/`uint32`/`uint64`) into an

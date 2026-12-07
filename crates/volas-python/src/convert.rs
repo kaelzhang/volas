@@ -15,6 +15,7 @@ use volas_core::{
 
 #[allow(unused_imports)]
 use crate::*;
+use crate::cell_scalar::NumpyKind;
 
 /// Whether `v` is a NumPy bool scalar (`numpy.bool_`).
 fn type_is_numpy_bool(v: &Bound<'_, PyAny>) -> bool {
@@ -39,13 +40,13 @@ pub(crate) fn index_integer<'py>(key: &Bound<'py, PyAny>) -> PyResult<Option<Bou
         return Ok(Some(integer.clone()));
     }
     if is_bool_scalar(key)
-        || crate::array_like::numpy_dtype(key)?.is_some_and(|dtype| !matches!(dtype.kind(), b'i' | b'u'))
+        || crate::array_like::numpy_dtype(key)?.is_some_and(|dtype| NumpyKind::of(dtype.kind()) != NumpyKind::Integer)
         || crate::coerce::is_masked_numpy_scalar(key)?
     {
         return Ok(None);
     }
     let target = if let Ok(array) = key.cast::<PyUntypedArray>() {
-        if array.ndim() != 0 || !matches!(array.dtype().kind(), b'i' | b'u') {
+        if array.ndim() != 0 {
             return Ok(None);
         }
         Cow::Owned(crate::cell_scalar::normalize_numpy_scalar(array)?)
@@ -100,7 +101,7 @@ fn real_parameter<'a, 'py>(
     use RealParameter::{Bool, Float, Integer};
     let value = match key.cast::<PyUntypedArray>() {
         // Reject from metadata before unboxing can copy a variable-width value.
-        Ok(array) if array.ndim() == 0 && matches!(array.dtype().kind(), b'b' | b'i' | b'u' | b'f' | b'O') => {
+        Ok(array) if array.ndim() == 0 && NumpyKind::of(array.dtype().kind()).is_real_candidate() => {
             Cow::Owned(crate::cell_scalar::normalize_numpy_scalar(array)?)
         }
         Ok(_) => return Err(invalid()),
@@ -118,10 +119,10 @@ fn real_parameter<'a, 'py>(
     if let Some(dtype) = crate::array_like::numpy_dtype(&value)? {
         // The dtype must be checked before unboxing: datetime64[ns], for example,
         // unboxes to a Python int. Base generic.item bypasses scalar subclass hooks.
-        return match dtype.kind() {
-            b'b' => crate::array_like::numpy_scalar_item(&value)?.extract().map(Bool),
-            b'i' | b'u' => Ok(Integer(Cow::Owned(crate::array_like::numpy_scalar_item(&value)?))),
-            b'f' => Ok(Float(Cow::Owned(crate::array_like::numpy_scalar_item(&value)?))),
+        return match NumpyKind::of(dtype.kind()) {
+            NumpyKind::Bool => crate::array_like::numpy_scalar_item(&value)?.extract().map(Bool),
+            NumpyKind::Integer => Ok(Integer(Cow::Owned(crate::array_like::numpy_scalar_item(&value)?))),
+            NumpyKind::Float => Ok(Float(Cow::Owned(crate::array_like::numpy_scalar_item(&value)?))),
             _ => Err(invalid()),
         };
     }
@@ -131,8 +132,7 @@ fn real_parameter<'a, 'py>(
     // The normalized value still has to satisfy the cell scalar's type rules.
     // A numeric protocol on a temporal, Decimal or missing scalar cannot change its type.
     let scalar = crate::CellScalar::of(&value)?;
-    scalar.numeric_operand()?;
-    if scalar.is_text() || scalar.is_missing_symbol()
+    if scalar.numeric_operand()?.is_none() || scalar.is_missing_symbol()
         || crate::array_like::is_array(&value)?
     {
         return Err(invalid());

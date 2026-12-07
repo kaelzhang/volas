@@ -308,7 +308,8 @@ enum FillTarget {
 
 /// What a scalar fill is, decided by the value alone ([`FillScalar::of_series`] / [`FillScalar::of_frame`]).
 enum FillKind<'py> {
-    Text(String),
+    /// Text, read once and only by a str column it fills.
+    Text(std::cell::OnceCell<String>),
     /// A `Timestamp`, `datetime` / `date` or `np.datetime64`, parsed for the datetime
     /// column it fills.
     Instant,
@@ -362,7 +363,7 @@ impl<'a, 'py> FillScalar<'a, 'py> {
             return Err(invalid()?);
         }
         let kind = if scalar.is_text() {
-            FillKind::Text(value.extract::<String>()?)
+            FillKind::Text(std::cell::OnceCell::new())
         } else if scalar.is_instant() {
             FillKind::Instant
         } else if let Some(b) = scalar.bool_value() {
@@ -385,6 +386,17 @@ impl<'a, 'py> FillScalar<'a, 'py> {
         Ok(Some(FillScalar { scalar, kind, target }))
     }
 
+    /// The fill text, `None` for any other fill: read from the scalar the first time a
+    /// str column takes it, so a fill no str column takes is never copied.
+    fn text(&self) -> PyResult<Option<&str>> {
+        let FillKind::Text(text) = &self.kind else { return Ok(None) };
+        if let Some(text) = text.get() {
+            return Ok(Some(text));
+        }
+        let read = self.scalar.text()?.expect("a text fill has text").extract::<String>()?;
+        Ok(Some(text.get_or_init(|| read)))
+    }
+
     fn not_numeric_err(&self) -> PyErr {
         PyTypeError::new_err(match self.target {
             FillTarget::Series => "fill must be a number, a matching-dtype scalar, or a Series",
@@ -397,8 +409,10 @@ impl<'a, 'py> FillScalar<'a, 'py> {
     /// kept cells) and admits total bytes before allocating.
     pub(crate) fn apply(&self, col: &Column, keep: &[bool]) -> PyResult<Column> {
         let kd = col.dtype();
-        if let (DType::Utf8, FillKind::Text(text)) = (kd, &self.kind) {
-            return col.select_str_scalar(keep, text).map_err(pyerr);
+        if kd == DType::Utf8 {
+            if let Some(text) = self.text()? {
+                return col.select_str_scalar(keep, text).map_err(pyerr);
+            }
         }
         let (other_col, odt) = self.non_text_column(kd, col.len())?;
         // a float column absorbs any fill; a same-dtype fill keeps that
@@ -505,8 +519,8 @@ pub(crate) fn select_output_bytes(
     };
     if let ColumnView::Str(buf, validity) = col.view() {
         let fill_bytes = match fill {
-            Some(FillScalar { kind: FillKind::Text(s), .. }) => s.len() as u128,
-            _ => 0,
+            Some(fill) => fill.text()?.map_or(0, |text| text.len() as u128),
+            None => 0,
         };
         let (off, _) = buf.buffers();
         let off = off.as_slice();
@@ -566,13 +580,14 @@ pub(crate) fn series_logical(s: &Series, other: &Bound<'_, PyAny>, op: BoolOp) -
         } else if let Some(b) = scalar.bool_value() {
             Column::bool(vec![b; n])
         } else {
-            let value = scalar.numeric_operand()?;
+            let unsupported = || PyTypeError::new_err("unsupported operand for a Series logical op");
+            let value = scalar.numeric_operand()?.ok_or_else(unsupported)?;
             if let Some(integer) = crate::convert::index_integer(value)? {
                 Column::bool(vec![integer.is_truthy()?; n])
             } else if let Some(x) = crate::cell_scalar::float_operand(value)? {
                 Column::bool(vec![x != 0.0; n])
             } else {
-                return Err(PyTypeError::new_err("unsupported operand for a Series logical op"));
+                return Err(unsupported());
             }
         }
     };

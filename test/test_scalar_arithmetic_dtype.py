@@ -196,16 +196,16 @@ def test_empty_32bit_series_and_unsupported_numpy_scalars():
     assert (empty_f32 + np.float32(1.0)).dtype == "float32"
 
     s = DataFrame({"x": np.array([1, 2], dtype="int32")})["x"]
-    for bad in (
-        np.bytes_(b"ab"),
-        np.str_("ab"),
-        np.void((1,), dtype=[("a", "i4")]),
-        "ab",
-        object(),
+    for bad, message in (
+        (np.bytes_(b"ab"), "bytes have no volas dtype"),
+        (np.str_("ab"), "unsupported operand"),
+        (np.void((1,), dtype=[("a", "i4")]), "bytes have no volas dtype"),
+        ("ab", "unsupported operand"),
+        (object(), "unsupported operand"),
     ):
-        with pytest.raises(TypeError, match="unsupported operand"):
+        with pytest.raises(TypeError, match=message):
             _ = s + bad
-        with pytest.raises(TypeError, match="unsupported operand"):
+        with pytest.raises(TypeError, match=message):
             _ = s == bad
 
     # Large uint64 keeps exact float64 fallback or raises TypeError when inexact

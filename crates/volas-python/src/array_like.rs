@@ -13,6 +13,7 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyFloat, PyInt, PyList, PyString, PyTuple};
 
+use crate::cell_scalar::NumpyKind;
 use crate::PySeries;
 
 /// `2^63` as `f64` — exact power of two in every binary floating-point format
@@ -314,7 +315,7 @@ pub(crate) fn label_integer<'py>(key: &Bound<'py, PyAny>) -> PyResult<Option<Bou
     let Some(dtype) = numpy_dtype(key)? else {
         return Ok(None);
     };
-    if !matches!(dtype.kind(), b'i' | b'u') {
+    if NumpyKind::of(dtype.kind()) != NumpyKind::Integer {
         return Ok(None);
     }
     let item = if let Ok(array) = key.cast::<PyUntypedArray>() {
@@ -397,7 +398,7 @@ pub(crate) fn integer_index_label(key: &Bound<'_, PyAny>) -> PyResult<Option<Num
     let Some(dtype) = numpy_dtype(key)? else {
         return Ok(None);
     };
-    if dtype.kind() != b'f' {
+    if NumpyKind::of(dtype.kind()) != NumpyKind::Float {
         return Ok(None);
     }
     let item = if let Ok(array) = key.cast::<PyUntypedArray>() {

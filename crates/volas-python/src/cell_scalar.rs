@@ -61,19 +61,36 @@ impl<'a, 'py> CellScalar<'a, 'py> {
     fn of_other(value: &'a Bound<'py, PyAny>) -> PyResult<Self> {
         if let Ok(array) = value.cast::<PyUntypedArray>() {
             if array.ndim() == 0 {
-                let item = normalize_numpy_scalar(array)?;
-                // `normalize_numpy_scalar` already refused nested arrays; classify directly
-                // without re-entering `CellScalar::of`.
-                let source = classify_scalar(&item)?;
-                return Ok(Self {
-                    value: Cow::Owned(item),
-                    source,
-                });
+                return Self::of_zero_dim(array);
             }
         }
         Ok(Self {
             value: Cow::Borrowed(value),
             source: source_type(value)?,
+        })
+    }
+
+    /// A 0-d array is classified by its stored dtype before its value is read: bytes
+    /// are refused unread, and text stays boxed until a text target reads it, so a
+    /// refusal never copies the payload.
+    fn of_zero_dim(array: &'a Bound<'py, PyUntypedArray>) -> PyResult<Self> {
+        let dtype = array.dtype();
+        if NumpyKind::of(dtype.kind()) == NumpyKind::Text
+            && dtype.getattr_opt("na_object")?.is_none()
+            && !crate::coerce::is_masked_numpy_scalar(array.as_any())?
+        {
+            return Ok(Self {
+                value: Cow::Borrowed(array.as_any()),
+                source: Source::Text,
+            });
+        }
+        let item = normalize_numpy_scalar(array)?;
+        // `normalize_numpy_scalar` already refused nested arrays; classify directly
+        // without re-entering `CellScalar::of`.
+        let source = classify_scalar(&item)?;
+        Ok(Self {
+            value: Cow::Owned(item),
+            source,
         })
     }
 
@@ -105,6 +122,19 @@ impl<'a, 'py> CellScalar<'a, 'py> {
 
     pub(crate) fn is_text(&self) -> bool {
         self.source == Source::Text
+    }
+
+    /// The text of a text scalar; `None` for any other source. A 0-d NumPy text array
+    /// is unboxed here, by the target that reads its text, and nowhere else.
+    pub(crate) fn text(&self) -> PyResult<Option<Bound<'py, PyString>>> {
+        if !self.is_text() {
+            return Ok(None);
+        }
+        let value = self.value();
+        if let Ok(text) = value.cast::<PyString>() {
+            return Ok(Some(text.clone()));
+        }
+        Ok(Some(crate::coerce::ndarray_method(value, "item", &[], None)?.cast_into()?))
     }
 
     pub(crate) fn is_missing_symbol(&self) -> bool {
@@ -153,8 +183,9 @@ impl<'a, 'py> CellScalar<'a, 'py> {
     /// opt into parsing bare epoch numbers through the separate label protocol.
     pub(crate) fn datetime_candidate(&self) -> Option<PyResult<i64>> {
         if self.is_text() {
-            return Some(self.value.cast::<PyString>().expect("text source").to_cow().and_then(|text| {
-                volas_core::datetime::parse_cell_ns_in_tz(&text, &volas_core::tz::Tz::Naive).map_err(pyerr)
+            return Some(self.text().and_then(|text| {
+                let text = text.expect("a text source has text");
+                volas_core::datetime::parse_cell_ns_in_tz(&text.to_cow()?, &volas_core::tz::Tz::Naive).map_err(pyerr)
             }));
         }
         self.is_instant().then(|| parse_ts(self.value()))
@@ -170,13 +201,15 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         )))
     }
 
-    pub(crate) fn numeric_operand(&self) -> PyResult<&Bound<'py, PyAny>> {
+    /// The value a numeric protocol may read: `None` for text, which is never read as a
+    /// number; an instant is refused.
+    pub(crate) fn numeric_operand(&self) -> PyResult<Option<&Bound<'py, PyAny>>> {
         if self.is_instant() {
             return Err(PyTypeError::new_err(
                 "a datetime scalar requires a datetime column",
             ));
         }
-        Ok(self.value())
+        Ok((!self.is_text()).then(|| self.value()))
     }
 
     /// Assignment/append conversion with a fixed target dtype.
@@ -197,7 +230,10 @@ impl<'a, 'py> CellScalar<'a, 'py> {
                 let source = match self.source {
                     Source::Float(number) => Column::f64(vec![number]),
                     Source::Bool(b) => Column::bool(vec![b]),
-                    _ => number_column(self.numeric_operand()?, target)?,
+                    _ => match self.numeric_operand()? {
+                        Some(number) => number_column(number, target)?,
+                        None => return Err(PyTypeError::new_err("expected a number")),
+                    },
                 };
                 source.convert_lossless(target).map_err(pyerr)
             }
@@ -209,10 +245,8 @@ impl<'a, 'py> CellScalar<'a, 'py> {
                 }
             },
             DType::Utf8 => {
-                let s = v
-                    .cast::<PyString>()
-                    .map_err(|_| PyTypeError::new_err("expected a string"))?;
-                crate::sequence::repeated_str_column(s, 1)
+                let s = self.text()?.ok_or_else(|| PyTypeError::new_err("expected a string"))?;
+                crate::sequence::repeated_str_column(&s, 1)
             }
             DType::Datetime => Ok(Column::datetime(vec![self.datetime()?])),
         }
@@ -222,9 +256,10 @@ impl<'a, 'py> CellScalar<'a, 'py> {
     /// against the borrowed `&str` with O(1) extra memory instead of broadcasting
     /// the scalar across every row.
     pub(crate) fn compare_column(&self, col: &Column, op: CmpOp) -> PyResult<Column> {
-        if col.dtype() == DType::Utf8 && self.is_text() {
-            let text = self.value.cast::<PyString>()?.to_cow()?;
-            return col.compare_str_scalar(&text, op).map_err(pyerr);
+        if col.dtype() == DType::Utf8 {
+            if let Some(text) = self.text()? {
+                return col.compare_str_scalar(&text.to_cow()?, op).map_err(pyerr);
+            }
         }
         col.compare(&self.comparison(col.dtype(), col.len())?, op).map_err(pyerr)
     }
@@ -237,12 +272,10 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         }
         match dtype {
             DType::Utf8 => {
-                if !self.is_text() {
-                    return Err(PyTypeError::new_err(
-                        "cannot compare a str column with a non-string scalar",
-                    ));
-                }
-                crate::sequence::repeated_str_column(self.value.cast::<PyString>()?, n)
+                let text = self.text()?.ok_or_else(|| {
+                    PyTypeError::new_err("cannot compare a str column with a non-string scalar")
+                })?;
+                crate::sequence::repeated_str_column(&text, n)
             }
             DType::Datetime => {
                 let instant = self.datetime()?;
@@ -281,7 +314,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         if let Source::Float(x) = self.source {
             return Ok(Column::f64(vec![x; n]));
         }
-        let v = self.numeric_operand()?;
+        let v = self.numeric_operand()?.ok_or_else(|| PyTypeError::new_err(unsupported))?;
         if v.is_exact_instance_of::<PyInt>() {
             return match v.extract::<i64>() {
                 Ok(i) => Ok(Column::i64(vec![i; n])),
@@ -325,7 +358,9 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         match scalar.source {
             Source::Float(x) => Ok(Some(Column::f64(vec![x]))),
             Source::Bool(b) => Ok(Some(Column::bool(vec![b]))),
-            Source::Text => crate::sequence::repeated_str_column(v.cast::<PyString>()?, 1).map(Some),
+            Source::Text => {
+                crate::sequence::repeated_str_column(&scalar.text()?.expect("a text source has text"), 1).map(Some)
+            }
             Source::Instant => Ok(Some(Column::datetime(vec![parse_ts(v)?]))),
             Source::MissingInstant => Ok(Some(Column::datetime(vec![NAT]))),
             Source::Missing => Ok(Some(Column::f64(vec![f64::NAN]))),
@@ -359,15 +394,20 @@ impl<'a, 'py> CellScalar<'a, 'py> {
 /// Unwrap a 0-d NumPy array into its scalar once through NumPy's base class so
 /// every path (list inference, scalar read/write/arithmetic, index-zone detection
 /// and whole-column broadcast) classifies the same underlying value without
-/// calling any `ndarray` subclass overrides.
+/// calling any `ndarray` subclass overrides. Bytes are refused from the dtype alone,
+/// masked or not, before any value is read.
 pub(crate) fn normalize_numpy_scalar<'py>(
     array: &Bound<'py, PyUntypedArray>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let kind = NumpyKind::of(array.dtype().kind());
+    if kind == NumpyKind::Binary {
+        return Err(crate::coerce::binary_numpy_dtype_error(""));
+    }
     if crate::coerce::is_masked_numpy_scalar(array.as_any())? {
         return Ok(array.py().None().into_bound(array.py()));
     }
-    match array.dtype().kind() {
-        b'O' => {
+    match kind {
+        NumpyKind::Object => {
             let item = crate::coerce::ndarray_method(array.as_any(), "item", &[], None)?;
             if crate::array_like::is_array(&item)? || item.is_instance_of::<PyUntypedArray>() {
                 return Err(PyTypeError::new_err(
@@ -376,17 +416,59 @@ pub(crate) fn normalize_numpy_scalar<'py>(
             }
             Ok(item)
         }
-        b'b' | b'U' | b'S' => {
+        NumpyKind::Bool | NumpyKind::Text => {
             crate::coerce::ndarray_method(array.as_any(), "item", &[], None)
         }
         _ => {
-            // Read via base `ndarray.__getitem__(())` so numeric, temporal and void
+            // Read via base `ndarray.__getitem__(())` so numeric and temporal
             // dtypes produce a plain NumPy scalar keeping width (`int32`, `float32`),
             // datetime unit, NaT sentinel and native byte order, bypassing subclass
             // `__index__` / `__float__` overrides.
             let empty = pyo3::types::PyTuple::empty(array.py()).into_any();
             crate::coerce::ndarray_method(array.as_any(), "__getitem__", &[empty], None)
         }
+    }
+}
+
+/// What a NumPy dtype kind stores, read from the dtype alone and never from the value:
+/// the one classification every cell, list and parameter reader uses before it unboxes
+/// a NumPy value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NumpyKind {
+    Bool,
+    /// Signed or unsigned integers.
+    Integer,
+    Float,
+    Complex,
+    Instant,
+    Duration,
+    /// Fixed-width Unicode (`U`) or variable-width `StringDType` (`T`).
+    Text,
+    /// Byte strings (`S`) and void (`V`): raw bytes, which have no volas dtype.
+    Binary,
+    /// Objects, and any dtype volas does not know: the unboxed scalar decides.
+    Object,
+}
+
+impl NumpyKind {
+    pub(crate) fn of(kind: u8) -> Self {
+        match kind {
+            b'b' => Self::Bool,
+            b'i' | b'u' => Self::Integer,
+            b'f' => Self::Float,
+            b'c' => Self::Complex,
+            b'M' => Self::Instant,
+            b'm' => Self::Duration,
+            b'U' | b'T' => Self::Text,
+            b'S' | b'V' => Self::Binary,
+            _ => Self::Object,
+        }
+    }
+
+    /// Whether a 0-d array of this kind may hold a real parameter: a bool or a number,
+    /// or an object whose unboxed scalar decides.
+    pub(crate) fn is_real_candidate(self) -> bool {
+        matches!(self, Self::Bool | Self::Integer | Self::Float | Self::Object)
     }
 }
 
@@ -412,16 +494,19 @@ fn source_type(item: &Bound<'_, PyAny>) -> PyResult<Source> {
     if crate::convert::is_bool_scalar(item) {
         return Ok(Source::Bool(item.extract::<bool>()?));
     }
-    let kind = crate::array_like::dtype_kind(item)?;
-    if kind == Some(b'c') || item.is_instance_of::<PyComplex>() {
+    let kind = crate::array_like::dtype_kind(item)?.map(NumpyKind::of);
+    if kind == Some(NumpyKind::Binary) {
+        return Err(crate::coerce::binary_numpy_dtype_error(""));
+    }
+    if kind == Some(NumpyKind::Complex) || item.is_instance_of::<PyComplex>() {
         return Err(crate::coerce::no_complex_dtype());
     }
-    if kind == Some(b'm') || item.is_instance_of::<PyDelta>() {
+    if kind == Some(NumpyKind::Duration) || item.is_instance_of::<PyDelta>() {
         return Err(crate::coerce::no_timedelta_dtype());
     }
     reject_decimal(item)?;
     // NaT is how pandas and NumPy spell a missing instant: a missing cell, never an instant.
-    if kind == Some(b'M') {
+    if kind == Some(NumpyKind::Instant) {
         if let Some(value) = crate::coerce::numpy_time_value(item, "M") {
             return Ok(if value?.2 == NAT { Source::MissingInstant } else { Source::Instant });
         }
