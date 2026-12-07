@@ -146,9 +146,11 @@ Commit `df389c3` (`fix(python)!`).
   admission") at the first extra item. A build executes the route its plan decided: an
   input read in place whose type changed meanwhile (an array whose `__class__` was
   reassigned) raises `ValueError` ("… changed type after admission"), as does a pandas
-  column whose `to_numpy()` hands back anything but a NumPy array; an Arrow array,
+  column whose `to_numpy()` (or a datetime input whose `.values`) hands back anything but
+  a NumPy array, and an input or conversion result of another dtype than planned ("…
+  values changed dtype after admission"); an Arrow array,
   masked array or pandas object an input turned into is not read. A sequence (other
-  than a list or a tuple) is read once, while the frame is planned: an iteration that
+  than a list or a tuple) is read once, before any column is built: an iteration that
   runs only once builds, and changes made to it afterwards are not seen.
 - To do: give a column a length (`list(values)` or `numpy.asarray(values)`), and do not
   change a column's values while the frame is being built. See

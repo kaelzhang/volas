@@ -9,14 +9,13 @@
 use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyType;
 use volas_core::{datetime, Buffer, Column, DType, Validity};
 
 use crate::coerce::{
     base_ndarray, column_rank_error, int64_overflow, ndarray_method, numpy_bools, numpy_ma, numpy_time_dtype,
     plain_ndarray_to_column, unsupported_kind_error, CoerceDepth,
 };
-use crate::frame_input::{check_type, object_array_bytes, ColumnBudget, Extent, PlannedSource};
+use crate::frame_input::{object_array_bytes, ColumnBudget, Layout, PlannedSource};
 use crate::pyerr;
 use crate::sequence::LIST_SLOT;
 
@@ -163,10 +162,9 @@ pub(crate) const PANDAS_MASKED: &str = "pandas masked array";
 /// Planned 1-D NumPy `MaskedArray` input, shared by `coerce` and `frame_input`.
 pub(crate) struct MaskedArrayPlan<'py> {
     v: Bound<'py, PyUntypedArray>,
-    /// The array's type when it was planned: the route reads a masked array.
-    ty: Bound<'py, PyType>,
     ma: Bound<'py, PyModule>,
-    extent: Extent,
+    /// The array's type (the route reads a masked array), length, layout and price.
+    contract: PlannedSource<'py>,
     layout: MaskedLayout,
 }
 
@@ -179,56 +177,45 @@ impl<'py> MaskedArrayPlan<'py> {
         let array = v.cast::<PyUntypedArray>()?;
         let dtype = array.dtype();
         let layout = MaskedLayout::from_dtype(dtype.kind(), dtype.itemsize())?;
-        let mut extent = Extent::of_array(array);
-        let retained = layout.retained_bytes(extent.row_count());
-        match dtype.kind() {
+        let rows = array.len();
+        let layout_bytes = layout.retained_bytes(rows);
+        // the column is priced at its layout's bytes, or the text its cells hold
+        let text = match dtype.kind() {
             // a masked cell is built missing: the column then has a validity bitmap
             b'O' => {
-                let validity = (extent.row_count().div_ceil(64) as u128) * 8;
+                let validity = (rows.div_ceil(64) as u128) * 8;
                 let price = object_array_bytes(array)?;
-                if price.read {
-                    extent = extent.with_text(price.bytes.saturating_add(validity).max(retained));
-                }
+                price.read.then(|| price.bytes.saturating_add(validity).max(layout_bytes))
             }
-            b'U' => extent = extent.with_text(retained),
-            _ => {}
-        }
-        Ok(Some(Self { v: array.clone(), ty: array.get_type(), ma, extent, layout }))
-    }
-
-    /// The bytes the column is priced at: its layout's, or the text its cells hold.
-    fn retained(&self) -> u128 {
-        let layout = self.layout.retained_bytes(self.extent.row_count());
-        self.extent.text().map_or(layout, |text| text.max(layout))
-    }
-
-    /// The peak bytes building the column holds, its priced bytes among them.
-    fn peak(&self) -> u128 {
-        let layout = self.layout.retained_bytes(self.extent.row_count());
-        self.layout.peak_bytes(self.extent.row_count(), true).saturating_add(self.retained() - layout)
+            b'U' => Some(layout_bytes),
+            _ => None,
+        };
+        let retained = text.unwrap_or(layout_bytes);
+        // the peak building it holds, its priced bytes among them
+        let peak = layout.peak_bytes(rows, true).saturating_add(retained - layout_bytes);
+        let budget = ColumnBudget::owned(rows, peak, retained, layout.output_dtype());
+        let contract = PlannedSource::of_array(NUMPY_MASKED, array, budget);
+        let contract = match text {
+            Some(text) => contract.with_text(text),
+            None => contract,
+        };
+        Ok(Some(Self { v: array.clone(), ma, contract, layout }))
     }
 
     /// Refuse the array once it is no longer the masked array of the planned type, 1-D
     /// length and layout.
     pub(crate) fn check_source(&self) -> PyResult<()> {
-        check_type(NUMPY_MASKED, self.v.as_any(), &self.ty)?;
-        self.extent.check_array(NUMPY_MASKED, &self.v)
+        self.contract.check_source_array(&self.v)
     }
 
     pub(crate) fn budget(&self) -> ColumnBudget {
-        ColumnBudget {
-            rows: self.extent.row_count(),
-            peak: self.peak(),
-            retained: self.retained(),
-            dtype: self.layout.output_dtype(),
-            borrowed: false,
-        }
+        self.contract.budget()
     }
 
     pub(crate) fn admit_single(&self) -> PyResult<()> {
-        let peak = self.peak();
-        if peak > 0 {
-            volas_core::admit_bytes(self.extent.row_count(), peak, "NumPy values").map_err(pyerr)?;
+        let budget = self.budget();
+        if budget.peak > 0 {
+            volas_core::admit_bytes(budget.rows, budget.peak, "NumPy values").map_err(pyerr)?;
         }
         Ok(())
     }
@@ -248,7 +235,7 @@ impl<'py> MaskedArrayPlan<'py> {
                     .cast_into::<PyUntypedArray>()
                     .map_err(|_| PyTypeError::new_err(MASK_NOT_BOOL))?;
                 let data = base_ndarray(self.v.as_any())?.cast_into::<PyUntypedArray>()?;
-                MaskedPair::admit(NUMPY_MASKED, data, mask, self.extent)?.read()
+                MaskedPair::admit(NUMPY_MASKED, data, mask, &self.contract)?.read()
             }
         }
     }
@@ -258,9 +245,9 @@ impl<'py> MaskedArrayPlan<'py> {
         let mask = self.ma.call_method1("getmaskarray", (&self.v,))?;
         let missing = numpy_bools(&mask)?
             .ok_or_else(|| PyTypeError::new_err(MASK_NOT_BOOL))?;
-        Column::check_missing_mask(self.extent.row_count(), &missing).map_err(pyerr)?;
+        Column::check_missing_mask(self.contract.rows(), &missing).map_err(pyerr)?;
         let mut data = base_ndarray(self.v.as_any())?;
-        self.extent.check_array(NUMPY_MASKED, data.cast()?)?;
+        self.contract.check_array(data.cast()?)?;
         if missing.contains(&true) {
             data = ndarray_method(&data, "copy", &[], None)?;
             let dtype = data.cast::<PyUntypedArray>()?.dtype();
@@ -270,8 +257,8 @@ impl<'py> MaskedArrayPlan<'py> {
             };
             data.set_item(&mask, hole)?;
         }
-        let planned = Some(PlannedSource::new(NUMPY_MASKED, self.extent, max_bytes));
-        let col = plain_ndarray_to_column(data.cast::<PyUntypedArray>()?, depth.descend()?, planned)?;
+        let planned = self.contract.within(max_bytes);
+        let col = plain_ndarray_to_column(data.cast::<PyUntypedArray>()?, depth.descend()?, Some(&planned))?;
         drop(data);
         col.with_missing_mask(&missing).map_err(pyerr)
     }
@@ -284,25 +271,25 @@ const MASK_NOT_BOOL: &str = "a masked array's mask must be a 1-D bool array";
 /// `MaskedArray` and pandas `BaseMaskedArray` (whose `_data` / `_mask` are plain,
 /// writable attributes), so no element is read before every check has passed.
 pub(crate) struct MaskedPair<'py> {
-    source: &'static str,
     data: Bound<'py, PyUntypedArray>,
     mask: Bound<'py, PyUntypedArray>,
     layout: DirectLayout,
-    extent: Extent,
+    /// The values' rows and element layout as admitted.
+    contract: PlannedSource<'py>,
 }
 
 impl<'py> MaskedPair<'py> {
     /// Admit `data` and `mask` of the masked array `source` names in a refusal, whose
-    /// owner priced them at the `planned` extent — the rows and value layout, which
+    /// owner priced them by the `planned` contract — the rows and value layout, which
     /// must still hold (a `ValueError` otherwise) — before [`MaskedPair::admit_declared`].
     pub(crate) fn admit(
         source: &'static str,
         data: Bound<'py, PyUntypedArray>,
         mask: Bound<'py, PyUntypedArray>,
-        planned: Extent,
+        planned: &PlannedSource<'_>,
     ) -> PyResult<Self> {
-        planned.check_array(source, &data)?;
-        Self::admit_declared(source, data, mask, Some(planned.row_count()))
+        planned.check_array(&data)?;
+        Self::admit_declared(source, data, mask, Some(planned.rows()))
     }
 
     /// Admit `data` and `mask` of the masked array `source` names in a refusal, which
@@ -316,12 +303,13 @@ impl<'py> MaskedPair<'py> {
         declared: Option<usize>,
     ) -> PyResult<Self> {
         let layout = checked_layout(source, &data, &mask, declared)?;
-        let extent = Extent::of_array(&data);
-        Ok(Self { source, data, mask, layout, extent })
+        let budget = ColumnBudget::owned(data.len(), 0, 0, Some(layout.output_dtype()));
+        let contract = PlannedSource::new(source, Layout::of(&data.dtype()), budget);
+        Ok(Self { data, mask, layout, contract })
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.extent.row_count()
+        self.contract.rows()
     }
 
     pub(crate) fn output_dtype(&self) -> DType {
@@ -354,8 +342,8 @@ impl<'py> MaskedPair<'py> {
     /// Refuse the pair once its values are no longer 1-D of the admitted length and
     /// layout, or its mask no longer 1-D bools of that length.
     pub(crate) fn check(&self) -> PyResult<()> {
-        self.extent.check_array(self.source, &self.data)?;
-        checked_layout(self.source, &self.data, &self.mask, Some(self.len())).map(drop)
+        self.contract.check_array(&self.data)?;
+        checked_layout(self.contract.source(), &self.data, &self.mask, Some(self.len())).map(drop)
     }
 }
 

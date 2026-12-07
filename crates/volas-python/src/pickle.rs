@@ -723,7 +723,7 @@ pub(crate) fn _unpickle(py: Python<'_>, state: &Bound<'_, PyDict>) -> PyResult<P
         "Series" => {
             let name_py: Option<Bound<'_, PyString>> = entry(state, "name")?.extract()?;
             if let Some(n) = &name_py {
-                budget.charge(1, n.to_str()?.len() as u128, "series name")?;
+                budget.charge(1, crate::sequence::Utf8Counter::default().count(n)? as u128, "series name")?;
             }
             let index_plan = IndexPlan::admit(&entry(state, "index")?, &mut budget)?;
             let col_plan = ColumnPlan::inspect(&entry(state, "column")?, &mut budget)?;

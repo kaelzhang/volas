@@ -70,7 +70,7 @@ pub(crate) fn listed<'py>(v: &Bound<'py, PyAny>, planned: Planned) -> PyResult<B
 
 /// [`listed`] at most `rows` items (as they are read when `None`), the first past them a
 /// `ValueError` naming `source`.
-pub(crate) fn listed_rows<'py>(v: &Bound<'py, PyAny>, rows: Option<usize>, source: &str) -> PyResult<Bound<'py, PyList>> {
+fn listed_rows<'py>(v: &Bound<'py, PyAny>, rows: Option<usize>, source: &str) -> PyResult<Bound<'py, PyList>> {
     let storage = if v.is_instance_of::<numpy::PyUntypedArray>() { "NumPy values" } else { "column values" };
     admit_cells(rows, LIST_SLOT, storage)?;
     let list = PyList::empty(v.py());
@@ -88,6 +88,67 @@ pub(crate) fn listed_rows<'py>(v: &Bound<'py, PyAny>, rows: Option<usize>, sourc
         }
     }
     Ok(list)
+}
+
+/// The items of the sequence `v` a plan reads, at most `rows` (the first past them a
+/// `ValueError` naming `source`), into the list the plan holds until its column is built,
+/// with the bytes it holds: a slot a row ([`admit_cells`] first, refused as a list of
+/// that count is), and the objects its iteration made ([`made_bytes`]). Each is passed
+/// to `hold` — the total the plan holds — before it is kept, which refuses what the
+/// frame's budget cannot hold.
+pub(crate) fn held_rows<'py>(
+    v: &Bound<'py, PyAny>,
+    rows: usize,
+    source: &str,
+    mut hold: impl FnMut(u128) -> PyResult<()>,
+) -> PyResult<(Bound<'py, PyList>, u128)> {
+    admit_cells(Some(rows), LIST_SLOT, "column values")?;
+    let mut held = (rows as u128).saturating_mul(LIST_SLOT as u128);
+    hold(held)?;
+    let list = PyList::empty(v.py());
+    for item in bounded_items(v, rows, source)? {
+        let item = item?;
+        let made = made_bytes(&item);
+        if made > 0 {
+            held = held.saturating_add(made);
+            hold(held)?;
+        }
+        list.append(item)?;
+    }
+    Ok((list, held))
+}
+
+/// The bytes the object `item` holds when the reference read is its only one — an
+/// object a sequence's iteration made for it (an object held elsewhere too, like an
+/// interned or immortal one, holds nothing new): its type's base size, a string's code
+/// points and a variable-size object's items past it.
+fn made_bytes(item: &Bound<'_, PyAny>) -> u128 {
+    let ptr = item.as_ptr();
+    // SAFETY: `item` is a live object borrowed for the call: its reference count and its
+    // type's sizes are read in place, running no Python code.
+    let (refs, basic, itemsize) = unsafe {
+        let ty = pyo3::ffi::Py_TYPE(ptr);
+        (pyo3::ffi::Py_REFCNT(ptr), (*ty).tp_basicsize, (*ty).tp_itemsize)
+    };
+    if refs != 1 {
+        return 0;
+    }
+    let items = if let Ok(s) = item.cast::<PyString>() {
+        // SAFETY: as above; the string's code points are read in place.
+        unsafe { s.data() }.map_or(0, |data| match data {
+            PyStringData::Ucs1(units) => units.len() as u128,
+            PyStringData::Ucs2(units) => units.len() as u128 * 2,
+            PyStringData::Ucs4(units) => units.len() as u128 * 4,
+        })
+    } else if itemsize != 0 {
+        // SAFETY: a type of non-zero item size lays out a variable-size object, whose
+        // `ob_size` field is read.
+        let size = unsafe { pyo3::ffi::Py_SIZE(ptr) };
+        size.unsigned_abs() as u128 * itemsize.unsigned_abs() as u128
+    } else {
+        0
+    };
+    basic.unsigned_abs() as u128 + items
 }
 
 /// The items `v` yields, at most the `rows` it was admitted at: the first item past

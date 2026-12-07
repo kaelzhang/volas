@@ -412,12 +412,18 @@ fn source_type(item: &Bound<'_, PyAny>) -> PyResult<Source> {
     if crate::convert::is_bool_scalar(item) {
         return Ok(Source::Bool(item.extract::<bool>()?));
     }
-    let kind = crate::array_like::dtype_kind(item)?;
-    if kind == Some(b'c') || item.is_instance_of::<PyComplex>() {
-        return Err(crate::coerce::no_complex_dtype());
-    }
-    if kind == Some(b'm') || item.is_instance_of::<PyDelta>() {
-        return Err(crate::coerce::no_timedelta_dtype());
+    // a Python complex or duration is of the NumPy kind its NumPy scalar is: one
+    // refusal for every element kind volas has no dtype for (a NumPy byte string or void
+    // is no value of any operation, refused as a column's cell by `cell_kind_error`)
+    let kind = if item.is_instance_of::<PyComplex>() {
+        Some(b'c')
+    } else if item.is_instance_of::<PyDelta>() {
+        Some(b'm')
+    } else {
+        crate::array_like::dtype_kind(item)?
+    };
+    if let Some(refused) = kind.filter(|kind| !matches!(kind, b'S' | b'V')).and_then(|kind| crate::coerce::unsupported_kind_error(kind, "")) {
+        return Err(refused);
     }
     static DECIMAL: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
     let decimal = DECIMAL.get_or_try_init(py, || {

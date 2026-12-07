@@ -80,11 +80,9 @@ impl PyDataFrame {
                 }
             };
             let cast_target = dtype.map(CastTarget::parse).transpose()?;
-            let col_plans = raw_values
-                .iter()
-                .map(crate::frame_input::PyColumnPlan::inspect)
-                .collect::<PyResult<Vec<_>>>()?;
-            let index_plan = index.map(crate::frame_input::PyColumnPlan::inspect).transpose()?;
+            // every input is planned within the frame's budget: what a plan holds until its
+            // column is built counts while every input before it is built
+            let (col_plans, index_plan) = crate::frame_input::FrameBudget::plan(&raw_values, index)?;
             let (vcols, used) = crate::frame_input::materialize_plans(
                 col_plans,
                 index_plan.as_ref(),
@@ -394,7 +392,7 @@ impl PyDataFrame {
         cumulators: Option<&Bound<'_, PyDict>>,
         bounds: Option<crate::frame_bounded::Bounds>,
     ) -> PyResult<Self> {
-        let index_plan = index.map(crate::frame_input::PyColumnPlan::inspect).transpose()?;
+        let (_, index_plan) = crate::frame_input::FrameBudget::plan(&[], index)?;
         let cast_target = dtype.map(CastTarget::parse).transpose()?;
         Self::assemble_planned(
             df,

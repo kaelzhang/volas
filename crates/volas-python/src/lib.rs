@@ -178,7 +178,7 @@ fn parse_ff(float_format: Option<&str>) -> PyResult<Option<(Option<usize>, char)
 #[pyfunction]
 #[pyo3(signature = (obj, unit = "ns", format = None))]
 fn to_datetime(obj: &Bound<'_, PyAny>, unit: &str, format: Option<&str>) -> PyResult<PySeries> {
-    use crate::frame_input::{ColumnPlan, PyColumnPlan};
+    use crate::frame_input::{ColumnPlan, FrameBudget};
     let (col, name, index) = match borrowed::<PySeries>(obj)? {
         Some(s) => (
             s.inner.data().clone(),
@@ -186,7 +186,8 @@ fn to_datetime(obj: &Bound<'_, PyAny>, unit: &str, format: Option<&str>) -> PyRe
             Arc::clone(s.inner.index()),
         ),
         None => {
-            let plan = PyColumnPlan::inspect(obj)?;
+            let (mut plans, _) = FrameBudget::plan(std::slice::from_ref(obj), None)?;
+            let plan = plans.pop().expect("one input, one plan");
             let b = plan.budget();
             if b.peak > u128::from(volas_core::host_memory()) {
                 plan.admit_single()?;

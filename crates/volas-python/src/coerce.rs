@@ -9,7 +9,7 @@ use volas_core::{datetime, Column, DType};
 
 #[allow(unused_imports)]
 use crate::*;
-use crate::frame_input::{Extent, Planned};
+use crate::frame_input::{check_planned, Planned};
 use crate::sequence::{admit_cells, declared_cells, is_sequence, listed, sequence_items, LIST_SLOT};
 
 /// A NumPy element type every bit pattern of which is a value of the type — what Rust
@@ -203,24 +203,44 @@ fn datetime_array_column(values: &Bound<'_, PyUntypedArray>) -> PyResult<Column>
     Ok(Column::datetime(ns))
 }
 
-/// A datetime array-like's column, read from its `datetime64` values once they are the
-/// `planned` rows ([`Extent::check_planned`]).
+/// A datetime array-like's column, read from its `datetime64` values: its `.values`
+/// NumPy array, or else what `numpy.asarray` makes of it. The values must be a NumPy
+/// `ndarray` itself (a masked array's mask would be dropped) of the `planned` layout and
+/// rows ([`PlannedSource::check_values`]) — of a `datetime64` dtype without a plan (a
+/// `ValueError` otherwise: a duration read as an instant is no instant).
+///
+/// [`PlannedSource::check_values`]: crate::frame_input::PlannedSource::check_values
 pub(crate) fn datetime_array_like_column(obj: &Bound<'_, PyAny>, planned: Planned) -> PyResult<Column> {
-    let values = if let Some(values) = obj.getattr_opt("values")?
-        .and_then(|values| values.cast_into::<PyUntypedArray>().ok())
-    {
-        values
-    } else {
-        // A pandas DatetimeArray also implements NumPy's array protocol.
-        // Its base dtype carries the native unit without the display zone.
-        admit_cells(declared_cells(obj)?, 8, "NumPy values")?;
-        let base = obj.getattr("dtype")?.getattr_opt("base")?
-            .ok_or_else(column_value_error)?;
-        obj.py().import("numpy")?.call_method1("asarray", (asarray_source(obj, planned)?, base))?
-            .cast_into::<PyUntypedArray>()?
+    let (values, conversion) = match obj.getattr_opt("values")?.filter(|values| values.is_instance_of::<PyUntypedArray>()) {
+        Some(values) => (values, ".values"),
+        None => {
+            // A pandas DatetimeArray also implements NumPy's array protocol.
+            // Its base dtype carries the native unit without the display zone.
+            admit_cells(declared_cells(obj)?, 8, "NumPy values")?;
+            let base = obj.getattr("dtype")?.getattr_opt("base")?
+                .ok_or_else(column_value_error)?;
+            (obj.py().import("numpy")?.call_method1("asarray", (asarray_source(obj, planned)?, base))?, "numpy.asarray()")
+        }
     };
-    Extent::check_planned(planned, values.len())?;
-    datetime_array_column(&values)
+    let values = match planned {
+        Some(planned) => planned.check_values(conversion, &values)?,
+        None => datetime_values(conversion, &values)?,
+    };
+    datetime_array_column(values)
+}
+
+/// The `datetime64` NumPy array the conversion `conversion` of an unplanned datetime
+/// array-like handed back: a `ValueError` for anything else.
+fn datetime_values<'a, 'py>(conversion: &str, values: &'a Bound<'py, PyAny>) -> PyResult<&'a Bound<'py, PyUntypedArray>> {
+    let array = values.cast::<PyUntypedArray>()?;
+    if values.is_exact_instance_of::<PyUntypedArray>() && array.dtype().kind() == b'M' {
+        return Ok(array);
+    }
+    Err(PyValueError::new_err(format!(
+        "a datetime64 array-like's {conversion} returned a {} of dtype {}, not a datetime64 NumPy array",
+        values.get_type().fully_qualified_name()?,
+        array.dtype().str()?
+    )))
 }
 
 /// What `numpy.asarray` converts `obj` from: `obj` itself when NumPy reads it through an
@@ -557,7 +577,7 @@ impl ValuesRoute {
                 admit_cells(declared_cells(v)?, LIST_SLOT, "NumPy values")?;
                 let raw = v.call_method0("tolist")?;
                 let list = expect_list(&raw, "tolist()")?;
-                Extent::check_planned(planned, list.len())?;
+                check_planned(planned, list.len())?;
                 list_to_column_at(list, depth.descend()?, planned)
             }
             Self::Unsigned => {
@@ -572,12 +592,14 @@ impl ValuesRoute {
                         "unsigned array-like must convert to a 1-D unsigned NumPy array",
                     ));
                 }
-                Extent::check_planned(planned, array.len())?;
+                if let Some(planned) = planned {
+                    planned.check_array(array)?;
+                }
                 unsigned_ndarray_column(array)
             }
             Self::Listed => {
                 let list = listed(v, planned)?;
-                Extent::check_planned(planned, list.len())?;
+                check_planned(planned, list.len())?;
                 list_to_column_at(&list, depth.descend()?, planned)
             }
         }
@@ -788,6 +810,17 @@ pub(crate) fn unsupported_kind_error(kind: u8, context: &str) -> Option<PyErr> {
     }
 }
 
+/// The refusal of a column's cell `item` that is a NumPy scalar of an element kind volas
+/// has no dtype for ([`unsupported_kind_error`]), as its array is refused; a NumPy byte
+/// string is a `bytes`, refused as bytes are. `None` for any other cell.
+fn cell_kind_error(item: &Bound<'_, PyAny>) -> PyResult<Option<PyErr>> {
+    if !crate::array_like::is_numpy_scalar(item) {
+        return Ok(None);
+    }
+    let kind = crate::array_like::numpy_dtype(item)?.map(|dtype| dtype.kind());
+    Ok(kind.filter(|&kind| kind != b'S').and_then(|kind| unsupported_kind_error(kind, "")))
+}
+
 /// The refusal of a `bytes`, `bytearray` or `memoryview` given as column values.
 pub(crate) fn binary_column_error() -> PyErr {
     PyTypeError::new_err("bytes have no volas dtype; decode them to str, or pass a list of integers")
@@ -815,14 +848,14 @@ fn unsigned_ndarray_column(array: &Bound<'_, PyUntypedArray>) -> PyResult<Column
     Ok(Column::i64(values))
 }
 
-pub(crate) fn no_complex_dtype() -> PyErr {
+fn no_complex_dtype() -> PyErr {
     PyTypeError::new_err("complex values have no volas dtype; take .real / .imag / abs() explicitly")
 }
 
 /// The error for a duration (`np.timedelta64`, `datetime.timedelta`) given as a
 /// column value: volas has no timedelta dtype, and a duration is never read as a
 /// bare number of its unit.
-pub(crate) fn no_timedelta_dtype() -> PyErr {
+fn no_timedelta_dtype() -> PyErr {
     PyTypeError::new_err(
         "timedelta values have no volas dtype; convert them explicitly, e.g. \
          arr / np.timedelta64(1, 's') for float seconds or arr.astype('int64') for \
@@ -864,6 +897,9 @@ fn list_special_cases(list: &Bound<'_, PyList>) -> PyResult<(Option<Column>, Vec
             continue;
         }
         if !item.is_exact_instance_of::<pyo3::types::PyInt>() {
+            if let Some(refused) = cell_kind_error(&item)? {
+                return Err(refused);
+            }
             let scalar = CellScalar::of(&item)?;
             if scalar.is_missing_symbol() || scalar.is_float_nan()? {
                 // Only NaT carries datetime dtype evidence among missing cells.

@@ -14,7 +14,7 @@ the frame's peak before any column is allocated. Three ways past that budget are
   taken and priced while planning;
 - a sequence (or array-like read by the sequence protocol) is read item by item, at most
   to the rows it was admitted at: the first item past them is refused before it is kept.
-  A sequence is read once, while it is planned, and its column built from the items read.
+  A sequence is read once, before any column is built, and its column built from the items read.
 
 Each probe runs in a child process and prints its outcome; none allocates host-sized
 memory.
@@ -95,11 +95,26 @@ def test_a_list_of_numbers_given_strings_after_admission_is_refused():
     assert outcome(setup) == changed('Python list', 8 * N, text_bytes(1))
 
 
+TRIGGER = '''
+class Trigger:
+    """A six-row object array-like whose conversion, run as its column is built (after
+    every input was planned and every sequence read), runs `change`."""
+    dtype = np.dtype(object)
+    ndim = 1
+    def __len__(self):
+        return n
+    def tolist(self):
+        change()
+        return [str(i) for i in range(n)]
+'''
+
+
 def test_a_sequence_given_longer_strings_after_it_was_read_is_built_from_the_cells_read():
-    # a sequence is read once, while it is planned: the column holds the cells admitted
-    setup = 'col = collections.UserList(["a"] * n)\ndef change(): col.data[:] = ["bb"] * n'
-    assert outcome(setup, after='print(df["a"].to_list())') == \
-        "built 6 {'a': 'str'}\n['a', 'a', 'a', 'a', 'a', 'a']"
+    # a sequence is read once, before any column is built: the column holds the cells
+    # read, whatever a column built before it changes
+    setup = TRIGGER + 'col = collections.UserList(["a"] * n)\ndef change(): col.data[:] = ["bb"] * n'
+    assert outcome(setup, 'volas.DataFrame({"t": Trigger(), "a": col})', after='print(df["a"].to_list())') == \
+        "built 6 {'t': 'str', 'a': 'str'}\n['a', 'a', 'a', 'a', 'a', 'a']"
 
 
 def test_an_object_array_given_longer_strings_after_admission_is_refused():

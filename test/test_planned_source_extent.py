@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+from test.test_frame_budget_bounds_built_bytes import TRIGGER
+
 ROOT = Path(__file__).resolve().parents[1]
 
 N, GROW = 6, 1000
@@ -144,9 +146,10 @@ def test_a_list_grown_in_place_is_refused():
 
 
 def test_a_sequence_grown_in_place_after_it_was_read_is_built_from_the_items_read():
-    # a sequence is read once, while it is planned: growing it afterwards adds no row
-    setup = 'col = collections.UserList(range(n))\ndef change(): col.extend(range(N - n))'
-    assert outcome(setup, 'volas.DataFrame({"a": col}, index=Later(n))') == f'built {N}'
+    # a sequence is read once, before any column is built: growing it afterwards (as a
+    # column built before it converts) adds no row
+    setup = TRIGGER + 'col = collections.UserList(range(n))\ndef change(): col.extend(range(N - n))'
+    assert outcome(setup, 'volas.DataFrame({"t": Trigger(), "a": col})') == f'built {N}'
 
 
 ARRAY_LIKE = '''

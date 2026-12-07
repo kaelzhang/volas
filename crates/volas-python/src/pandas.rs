@@ -6,16 +6,16 @@ use numpy::{PyArrayDescr, PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMet
 use pyo3::conversion::FromPyObjectOwned;
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyFloat, PyList, PyType};
+use pyo3::types::{PyDict, PyFloat, PyList};
 use volas_core::{Column, ColumnView, DType, DataFrame, Index, IndexKind, Series, Tz, Validity};
 
 use crate::coerce::{
-    column_rank_error, expect_list, list_to_column, missing_flags, plain_ndarray_to_column, unsupported_kind_error,
+    expect_list, list_to_column, missing_flags, plain_ndarray_to_column, unsupported_kind_error,
     CoerceDepth,
 };
 use crate::frame_input::{
-    check_type, materialize_plans, numpy_kind_bytes, numpy_kind_dtype, object_array_bytes, object_values,
-    ColumnBudget, ColumnPlan, Extent, Planned, PlannedSource,
+    check_planned, materialize_plans, numpy_kind_bytes, numpy_kind_dtype, object_array_bytes, object_values,
+    ColumnBudget, ColumnPlan, Layout, Planned, PlannedSource,
 };
 use crate::masked_array::{MaskedPair, PANDAS_MASKED};
 use crate::sequence::{admit_cells, declared_cells, masked_str_column_from_list, LIST_SLOT};
@@ -330,19 +330,17 @@ impl MaskedListKind {
 
 /// Single plan for one `pandas.Series`, non-Range `pandas.Index` or pandas array:
 /// inspected once, admitted before any expansion (`isna()`, `to_numpy()`, `tolist()`),
-/// and materialized directly along the planned branch, every conversion's result
-/// checked against the planned rows before volas allocates from it.
+/// and materialized directly along the planned branch, the object and every
+/// conversion's result checked against the plan's contract before volas allocates from
+/// it.
 pub(crate) struct PandasColumnPlan<'py> {
     obj: Bound<'py, PyAny>,
-    /// The object's type when it was planned: the route [`PandasRead`] reads that type.
-    ty: Bound<'py, PyType>,
-    /// What the object is called in a refusal: `pandas Index`, `pandas Series` or
-    /// `pandas array`.
-    source: &'static str,
-    budget: ColumnBudget,
-    /// The bytes the plan priced the column at when it read the object's cells (an
-    /// `object` column's, a `string[python]` array's), [`Extent::with_text`].
-    text: Option<u128>,
+    /// The object's dtype when it was planned: the route [`PandasRead`] reads that dtype.
+    dtype: Bound<'py, PyAny>,
+    /// The object's type (the route reads that type), rows, the layout of what its
+    /// conversion hands back, and price; its name in a refusal is `pandas Index`,
+    /// `pandas Series` or `pandas array`.
+    contract: PlannedSource<'py>,
     read: PandasRead<'py>,
 }
 
@@ -384,34 +382,45 @@ impl<'py> PandasColumnPlan<'py> {
         } else {
             "pandas array"
         };
-        let (budget, read, text) = Self::inspect_read(ctx, obj, is_index)?;
-        Ok(Self { obj: obj.clone(), ty: obj.get_type(), source, budget, text, read })
+        let dtype = obj.getattr("dtype")?;
+        let (budget, read, text, layout) = Self::inspect_read(ctx, obj, &dtype, is_index)?;
+        let contract = PlannedSource::new(source, layout, budget).typed(obj);
+        let contract = match text {
+            Some(text) => contract.with_text(text),
+            None => contract,
+        };
+        Ok(Self { obj: obj.clone(), dtype, contract, read })
     }
 
+    /// The price of `obj` of dtype `dtype`, how it is read, the bytes of the column built
+    /// from its cells when they were read, and the layout of what its conversion hands
+    /// back.
+    #[allow(clippy::type_complexity)]
     fn inspect_read(
         ctx: &PandasInspectCtx<'py>,
         obj: &Bound<'py, PyAny>,
+        dtype: &Bound<'py, PyAny>,
         is_index: bool,
-    ) -> PyResult<(ColumnBudget, PandasRead<'py>, Option<u128>)> {
+    ) -> PyResult<(ColumnBudget, PandasRead<'py>, Option<u128>, Layout)> {
         let declared = declared_cells(obj)?;
         let len = declared.unwrap_or(0);
         let n = len as u128;
-        let dtype = obj.getattr("dtype")?;
 
         // 1. datetime (naive or tz-aware) -> UTC instants via `.values`.
-        if ctx.types.call_method1("is_datetime64_any_dtype", (&dtype,))?.extract::<bool>()? {
+        if ctx.types.call_method1("is_datetime64_any_dtype", (dtype,))?.extract::<bool>()? {
             let bytes = n.saturating_mul(8);
             let budget = ColumnBudget::owned(len, bytes, bytes, Some(DType::Datetime));
             if dtype.is_instance(&ctx.arrow_dtype_cls)? {
                 let array = obj.getattr_opt("array")?.unwrap_or_else(|| obj.clone());
-                return Ok((budget, PandasRead::ArrowDatetime { array }, None));
+                return Ok((budget, PandasRead::ArrowDatetime { array }, None, Layout::Any));
             }
-            return Ok((budget, PandasRead::Datetime, None));
+            // `.values` is the instants' `datetime64` array, whatever their zone
+            return Ok((budget, PandasRead::Datetime, None, Layout::Exact(b'M', 8)));
         }
 
         // 2. Extension dtypes (`Int*`, `UInt*`, `Float*`, `boolean`, `string`, `Sparse`,
         //    `Categorical`, `ArrowDtype`, or nullable test doubles).
-        if ctx.types.call_method1("is_extension_array_dtype", (&dtype,))?.extract::<bool>()? {
+        if ctx.types.call_method1("is_extension_array_dtype", (dtype,))?.extract::<bool>()? {
             let arr = obj.getattr_opt("array")?.unwrap_or_else(|| obj.clone());
             if arr.is_instance(&ctx.base_masked_cls)? {
                 let data = arr.getattr("_data")?.cast_into::<PyUntypedArray>()?;
@@ -419,17 +428,17 @@ impl<'py> PandasColumnPlan<'py> {
                 let pair = MaskedPair::admit_declared(PANDAS_MASKED, data, mask, declared)?;
                 let retained = pair.retained_bytes();
                 let budget = ColumnBudget::owned(pair.len(), retained, retained, Some(pair.output_dtype()));
-                return Ok((budget, PandasRead::BaseMasked { pair }, None));
+                return Ok((budget, PandasRead::BaseMasked { pair }, None, Layout::Any));
             }
 
             let is_sparse = dtype.is_instance(&ctx.sparse_dtype_cls)?;
             if !is_sparse {
-                let is_int = ctx.types.call_method1("is_integer_dtype", (&dtype,))?.extract::<bool>()?;
-                let is_bool = ctx.types.call_method1("is_bool_dtype", (&dtype,))?.extract::<bool>()?;
-                let is_str = ctx.types.call_method1("is_string_dtype", (&dtype,))?.extract::<bool>()?;
+                let is_int = ctx.types.call_method1("is_integer_dtype", (dtype,))?.extract::<bool>()?;
+                let is_bool = ctx.types.call_method1("is_bool_dtype", (dtype,))?.extract::<bool>()?;
+                let is_str = ctx.types.call_method1("is_string_dtype", (dtype,))?.extract::<bool>()?;
                 if is_int || is_bool || is_str {
                     let kind = if is_int {
-                        let is_i32 = resolve_numpy_descr(&dtype)?
+                        let is_i32 = resolve_numpy_descr(dtype)?
                             .is_some_and(|d| d.kind() == b'i' && d.itemsize() == 4);
                         if is_i32 { MaskedListKind::I32 } else { MaskedListKind::I64 }
                     } else if is_bool {
@@ -453,39 +462,33 @@ impl<'py> PandasColumnPlan<'py> {
                         .saturating_mul(2u128.saturating_add(LIST_SLOT as u128))
                         .saturating_add(retained);
                     let budget = ColumnBudget::owned(len, peak, retained, Some(kind.dtype()));
-                    return Ok((budget, PandasRead::MaskedList { declared, kind }, text));
+                    return Ok((budget, PandasRead::MaskedList { declared, kind }, text, Layout::Any));
                 }
             }
 
             // Sparse, Categorical, ArrowDtype(float), or any other extension dtype ->
-            // `to_numpy()` allocates a dense NumPy array alongside the output column.
-            // Note: pandas `SparseArray.to_numpy()` widens narrow/i32 integer subtypes
-            // to `int64`, so integer subtypes allocate 8 B/elem in both buffers.
-            let (src_bytes, retained, out_dt) = match resolve_numpy_descr(&dtype)? {
+            // `to_numpy()` allocates a dense NumPy array alongside the output column. Its
+            // layout is the array's values' widened by its missing cells (pandas widens a
+            // sparse integer subtype to `int64`, an integer categorical with a missing
+            // cell to `float64`, a bool one to `object`): any of at most the values' item
+            // size or eight bytes a cell, priced at that width in both buffers. Only a
+            // `datetime64` one keeps its dtype (a missing instant is `NaT`).
+            let (src_bytes, retained, out_dt, layout) = match resolve_numpy_descr(dtype)? {
                 Some(descr) => {
-                    if let Some(refused) = unsupported_kind_error(descr.kind(), "") {
+                    let (kind, itemsize) = (descr.kind(), descr.itemsize());
+                    if let Some(refused) = unsupported_kind_error(kind, "") {
                         return Err(refused);
                     }
-                    let widen_sparse_int = is_sparse && matches!(descr.kind(), b'i' | b'u');
-                    let src_width = if widen_sparse_int { 8 } else { descr.itemsize().max(1) };
-                    let src = n.saturating_mul(src_width as u128);
-                    let (ret, out_dt) = if widen_sparse_int {
-                        (n.saturating_mul(8), Some(DType::I64))
-                    } else if descr.kind() == b'O' {
-                        (n.saturating_mul(LIST_SLOT as u128), None)
-                    } else {
-                        (
-                            numpy_kind_bytes(descr.kind(), descr.itemsize(), len),
-                            numpy_kind_dtype(descr.kind(), descr.itemsize()),
-                        )
-                    };
-                    (src, ret, out_dt)
+                    let width = itemsize.max(LIST_SLOT);
+                    let retained = numpy_kind_bytes(kind, itemsize, len).max(n.saturating_mul(width as u128));
+                    let out_dt = if kind == b'M' { Some(DType::Datetime) } else { None };
+                    (n.saturating_mul(width as u128), retained, out_dt, Layout::AtMost(width))
                 }
-                None => (n.saturating_mul(8), n.saturating_mul(8), None),
+                None => (n.saturating_mul(8), n.saturating_mul(8), None, Layout::Any),
             };
             let peak = src_bytes.saturating_add(retained);
             let budget = ColumnBudget::owned(len, peak, retained, out_dt);
-            return Ok((budget, PandasRead::ToNumpy, None));
+            return Ok((budget, PandasRead::ToNumpy, None, layout));
         }
 
         // 3. Plain `object` dtype -> `tolist()` + `list_to_column`, the cells of its
@@ -498,7 +501,7 @@ impl<'py> PandasColumnPlan<'py> {
             let peak = n.saturating_mul(2 * LIST_SLOT as u128).saturating_add(retained);
             let empty_index = is_index && len == 0;
             let budget = ColumnBudget::owned(len, peak, retained, empty_index.then_some(DType::Utf8));
-            return Ok((budget, PandasRead::ObjectList { empty_index, declared }, text));
+            return Ok((budget, PandasRead::ObjectList { empty_index, declared }, text, Layout::Any));
         }
 
         // 4. Native NumPy dtype -> zero-copy `to_numpy()` + typed column conversion.
@@ -512,23 +515,18 @@ impl<'py> PandasColumnPlan<'py> {
             retained,
             numpy_kind_dtype(descr.kind(), descr.itemsize()),
         );
-        Ok((budget, PandasRead::ToNumpy, None))
-    }
-
-    /// The rows this plan priced its object at, and the bytes when it read its cells.
-    fn extent(&self) -> Extent {
-        let rows = Extent::rows(self.budget.rows);
-        self.text.map_or(rows, |text| rows.with_text(text))
+        // a NumPy-backed object's `to_numpy()` is its own values
+        Ok((budget, PandasRead::ToNumpy, None, Layout::of(descr)))
     }
 }
 
 impl ColumnPlan for PandasColumnPlan<'_> {
     fn budget(&self) -> ColumnBudget {
-        self.budget
+        self.contract.budget()
     }
 
     fn admit_single(&self) -> PyResult<()> {
-        let budget = &self.budget;
+        let budget = &self.contract.budget();
         match &self.read {
             PandasRead::ArrowDatetime { .. } | PandasRead::Datetime | PandasRead::ToNumpy => {
                 volas_core::admit_bytes(budget.rows, budget.peak, "NumPy values").map_err(pyerr)
@@ -546,24 +544,27 @@ impl ColumnPlan for PandasColumnPlan<'_> {
         }
     }
 
-    /// The object still of the planned type; its own length still the planned rows; a
-    /// masked array's two buffers still the admitted pair.
+    /// The object still of the planned type and dtype; its own length still the planned
+    /// rows; a masked array's two buffers still the admitted pair.
     fn check_source(&self) -> PyResult<()> {
-        check_type(self.source, &self.obj, &self.ty)?;
-        match &self.read {
-            PandasRead::BaseMasked { pair } => pair.check(),
-            _ => self.extent().check_rows(self.source, declared_cells(&self.obj)?.unwrap_or(0)),
+        self.contract.check_type(&self.obj)?;
+        if !self.obj.getattr("dtype")?.eq(&self.dtype)? {
+            return Err(self.contract.changed_dtype());
         }
+        if let PandasRead::BaseMasked { pair } = &self.read {
+            pair.check()?;
+        }
+        self.contract.check_rows(declared_cells(&self.obj)?.unwrap_or(0))
     }
 
     fn materialize(self, max_bytes: u64) -> PyResult<Column> {
         self.admit_single()?;
-        let (extent, source) = (self.extent(), self.source);
-        let planned = Some(PlannedSource::new(source, extent, max_bytes));
+        let contract = self.contract.within(max_bytes);
+        let planned = Some(&contract);
         match self.read {
             PandasRead::ArrowDatetime { array } => {
                 let arrow = array.call_method0("__arrow_array__")?;
-                extent.check_rows(source, declared_cells(&arrow)?.unwrap_or(0))?;
+                contract.check_rows(declared_cells(&arrow)?.unwrap_or(0))?;
                 crate::arrow::column_from_arrow_obj(
                     &arrow, volas_arrow::ImportOptions { copy: true, max_bytes: Some(max_bytes) },
                 )
@@ -577,33 +578,18 @@ impl ColumnPlan for PandasColumnPlan<'_> {
                 }
                 let raw = self.obj.call_method0("tolist")?;
                 let list = expect_list(&raw, "pandas object column tolist()")?;
-                extent.check_rows(source, list.len())?;
+                contract.check_rows(list.len())?;
                 pandas_object_column(list, planned)
             }
             PandasRead::ToNumpy => {
+                // the route reads a NumPy `ndarray` (never a subclass, a masked array, an
+                // Arrow array or a list) of the planned layout and rows
                 let values = self.obj.call_method0("to_numpy")?;
-                let array = to_numpy_array(source, &values)?;
-                if array.ndim() != 1 {
-                    return Err(column_rank_error());
-                }
-                extent.check_rows(source, array.len())?;
+                let array = contract.check_values("to_numpy()", &values)?;
                 plain_ndarray_to_column(array, CoerceDepth::ROOT.descend()?, planned)
             }
         }
     }
-}
-
-/// The NumPy array `to_numpy()` of the pandas object `source` names handed back — the
-/// route its plan decided reads a NumPy `ndarray` (never a subclass, a masked array, an
-/// Arrow array or a list): anything else is a `ValueError` naming what it returned.
-fn to_numpy_array<'a, 'py>(source: &str, values: &'a Bound<'py, PyAny>) -> PyResult<&'a Bound<'py, PyUntypedArray>> {
-    if values.is_exact_instance_of::<PyUntypedArray>() {
-        return Ok(values.cast::<PyUntypedArray>()?);
-    }
-    Err(PyValueError::new_err(format!(
-        "{source} to_numpy() returned a {}, not the NumPy array it was admitted as",
-        values.get_type().fully_qualified_name()?
-    )))
 }
 
 /// The cells of a pandas `string[python]` array (`StringArray`): its `object` NumPy
@@ -681,7 +667,7 @@ fn masked_pandas_column(
     let masked = missing_flags(&mask)?;
     let raw = s.call_method0("tolist")?;
     let list = expect_list(&raw, "pandas column tolist()")?;
-    Extent::check_planned(planned, list.len())?;
+    check_planned(planned, list.len())?;
     Column::check_missing_mask(list.len(), &masked).map_err(pyerr)?;
     let dense = match kind {
         MaskedListKind::I32 => Column::i32(masked_list_items(list, &masked, || 0i32, "int32 values")?),

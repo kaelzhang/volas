@@ -13,7 +13,7 @@ Besides:
 
 - pricing reads a string's UTF-8 length from its code points: no UTF-8 copy is made (and
   cached on the string) before the frame is admitted;
-- a sequence is read once, while it is planned: the column is built from the items read;
+- a sequence is read once, before any column is built: the column is built from the items read;
 - every element kind volas has no dtype for is refused with one text, whatever the entry.
 
 Each probe runs in a child process; none allocates host-sized memory.
