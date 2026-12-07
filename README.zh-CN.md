@@ -51,7 +51,7 @@ pip install volas
 
 ## 为什么选 volas
 
-- **pandas 风格 API** `.loc` / `.iloc` / `.at`、`read_csv`、`to_numpy` 和重采样都按熟悉的方式使用——面向 OHLCV 工作流，换一个 import 代码基本不动。它**不是**通用 pandas 替代品。（参见[哪些不在覆盖范围内](PANDAS-DIFFERENCES.md#index-limitations)）
+- **pandas 风格 API** `.loc` / `.iloc` / `.at`、`read_csv`、`to_numpy` 和重采样都按熟悉的方式使用——面向 OHLCV 工作流，换一个 import 代码基本不动。它**不是**通用 pandas 替代品。（参见[哪些不在覆盖范围内](pandas-differences/indexing-and-assignment.md#index-limitations)）
 - **在实时 OHLCV 指标计算上很快**，且 benchmark 可复现——具体结果以持续更新的[实时 benchmark 报告](https://volas.ost.ai)为准。
   - 按当前已发布报告的默认口径，在 **139 / 157** 个覆盖指标上胜过 TA-Lib——可通过 `make benchmark` 复现。
   - 在增量更新（每来一根新 bar）计算中，volas 在**所有**指标上都是**所有**类库中最快的——比 TA-Lib 快 **~5×**，比 pandas 最高快约 **~360×**。
@@ -843,7 +843,7 @@ df.loc[df['close'] > df['open'], 'signal'] = 1.0   # 掩码列赋值
 
 零维 NumPy `MaskedArray` 整列广播时保留 dtype 和掩码。掩蔽标量在单元格写入、替换和填充时按缺失值处理；作为运算操作数、位置或时间戳时也绝不读取其被屏蔽的值。
 
-把小数写入整数列时会报错，写入 `volas.NA` / `None` 时保留 int dtype 并将单元格标为缺失。写入已缓存的 directive 列会将其转为数据列。如果新数据列的名称会遮蔽本次写入后仍由其他缓存 directive 使用的内建命令，则整次写入抛出 `ValueError`。同一批写入可以同时把命令列和使用它的缓存列转为数据列。 空时间帧通过 `append` 接收带索引的首批行；空 RangeIndex 窗口帧通过整列赋值增加行时会立即压实超出的历史。计数、大小和轴参数遵循 Python 的 `__index__` 协议，Python 或 NumPy 的 bool 值和被遮蔽的 NumPy 标量会抛出 `TypeError`。参见[整数参数](https://github.com/kaelzhang/volas/blob/main/PANDAS-DIFFERENCES.md#integer-arguments)。
+把小数写入整数列时会报错，写入 `volas.NA` / `None` 时保留 int dtype 并将单元格标为缺失。写入已缓存的 directive 列会将其转为数据列。如果新数据列的名称会遮蔽本次写入后仍由其他缓存 directive 使用的内建命令，则整次写入抛出 `ValueError`。同一批写入可以同时把命令列和使用它的缓存列转为数据列。 空时间帧通过 `append` 接收带索引的首批行；空 RangeIndex 窗口帧通过整列赋值增加行时会立即压实超出的历史。计数、大小和轴参数遵循 Python 的 `__index__` 协议，Python 或 NumPy 的 bool 值和被遮蔽的 NumPy 标量会抛出 `TypeError`。参见[整数参数](https://github.com/kaelzhang/volas/blob/main/pandas-differences/construction-and-dtypes.md#integer-arguments)。
 
 ## 时区
 

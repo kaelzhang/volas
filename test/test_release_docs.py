@@ -130,11 +130,23 @@ def test_migration_guide_describes_current_rust_continuation_calls(area, details
     assert not (missing := [detail for detail in details if detail not in row]), missing
 
 
-def test_pandas_differences_links_to_docs_relative_to_the_repository_root():
-    page = DOCS.parent / "PANDAS-DIFFERENCES.md"
-    links = re.findall(r"\]\(([^/: #]+(?:/[^/: #]+)*\.md)(?:#[^)]*)?\)", page.read_text())
-    assert links
-    assert not (broken := sorted({link for link in links if not (page.parent / link).is_file()})), broken
+def test_pandas_differences_indexes_every_topic():
+    entry = DOCS.parent / "PANDAS-DIFFERENCES.md"
+    topics = set((entry.parent / "pandas-differences").glob("*.md"))
+    indexed = re.findall(r"\]\((pandas-differences/[^/# )]+\.md)(?:#[^)]*)?\)", entry.read_text())
+    assert topics
+    assert {entry.parent / link for link in indexed} == topics
+
+
+def test_pandas_differences_links_resolve_relative_to_each_page():
+    root = DOCS.parent
+    pages = [root / "PANDAS-DIFFERENCES.md", *sorted((root / "pandas-differences").glob("*.md"))]
+    for page in pages:
+        links = re.findall(r"\]\(([^/: #]+(?:/[^/: #]+)*\.md)(?:#[^)]*)?\)", page.read_text())
+        assert links, page.name
+        assert not (broken := sorted({link for link in links if not (page.parent / link).is_file()})), (
+            page.name, broken
+        )
 
 
 @pytest.mark.parametrize(("page", "details"), [
