@@ -1,4 +1,7 @@
 """Construction commits and inferred NumPy text widths include the whole request."""
+import sys
+import textwrap
+
 import numpy as np
 import pytest
 
@@ -124,30 +127,39 @@ def test_failed_constructor_preserves_source_staleness_as_well_as_schema():
     assert df.equals(before)
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='measures the macOS or Linux footprint')
 @pytest.mark.parametrize('entry', ['frame', 'series'])
 @pytest.mark.parametrize('source', ['float64', 'datetime64[ns]', 'int64'])
 def test_filled_object_export_never_builds_cells_for_filled_slots(entry, source):
     # A fill replaces every missing slot, so no Python cell may be created for
-    # one: the export of an all-missing column holds only the output array.
-    import tracemalloc
+    # one: the export of an all-missing column holds only the output array and
+    # the column's missing mask and its inverse. Measured in a fresh process by
+    # the footprint, whatever the interpreter's allocator hooks.
+    from .test_export_plans import INTERVAL
+    from .test_series_admission_plans import _run
 
-    length = 200_000
-    if source == 'int64':
-        frame = DataFrame({'x': np.zeros(length, dtype='int64')})
-        frame['x'] = frame['x'].where(frame['x'] != 0)
-        assert frame['x'].isna().all()
-    else:
-        missing = np.nan if source == 'float64' else np.datetime64('NaT')
-        frame = DataFrame({'x': np.full(length, missing, dtype=source)})
-    obj = frame if entry == 'frame' else frame['x']
-    obj.to_numpy(dtype='object', na_value=0)  # imports and caches outside the trace
-    tracemalloc.start()
-    try:
+    length = 2_000_000
+    out = _run(INTERVAL + textwrap.dedent(f"""
+        import gc, numpy as np
+        from volas import DataFrame
+        length, source = {length}, {source!r}
+        if source == 'int64':
+            frame = DataFrame({{'x': np.zeros(length, dtype='int64')}})
+            frame['x'] = frame['x'].where(frame['x'] != 0)
+            assert frame['x'].isna().all()
+        else:
+            missing = np.nan if source == 'float64' else np.datetime64('NaT')
+            frame = DataFrame({{'x': np.full(length, missing, dtype=source)}})
+        obj = frame if {entry!r} == 'frame' else frame['x']
+        obj.iloc[0:2].to_numpy(dtype='object', na_value=0)
+        gc.collect()
+        base = reset()
         got = obj.to_numpy(dtype='object', na_value=0)
-        peak = tracemalloc.get_traced_memory()[1]
-    finally:
-        tracemalloc.stop()
-    assert got.dtype == object and got.shape[0] == length and (got == 0).all()
+        peak = usage()[1] - base
+        assert got.dtype == object and got.shape[0] == length and (got == 0).all()
+        print(peak)
+    """))
+    peak = int(out.split()[-1])
     # The output holds one pointer per slot; a second pointer per slot (a list
     # or an intermediate array of discarded cells) fails this budget.
     assert peak < 1.5 * 8 * length, peak

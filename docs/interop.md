@@ -55,8 +55,16 @@ Text dimensions use the selected column count. The displayed rows determine the
 default float precision, and HTML preserves the source whitespace in string cells.
 CSV and text exports raise `MemoryError` when their output exceeds the host's
 physical-memory budget. NumPy exports check the budget before allocating: a
-frame's matrix, a Series' 1-D copy, and a DLPack copy. `to_list`, `to_dict` and
-`items` check the Python objects they create first.
+frame's matrix, a Series' 1-D copy, an `index` array, the missing-value masks a
+`na_value` fill writes through, and a DLPack copy. `to_list`, `to_dict`,
+`items`, `to_numpy(dtype='object')`, a text column's or a mixed frame's default
+`to_numpy()` and a string `index` check the Python objects they create first,
+priced as the interpreter's allocator lays them out. That allocator is read at
+each export: pymalloc and the system allocator, with or without the debug hooks
+(`-X dev`, `PYTHONMALLOC=debug` or `malloc_debug`). Any other allocator raises
+`RuntimeError` from these exports instead of guessing: while `tracemalloc` is
+tracing (`tracemalloc.start()`, `-X tracemalloc`, `PYTHONTRACEMALLOC`), or under
+`PYTHONMALLOC=mimalloc`.
 
 ### Datetime columns are UTC instants
 

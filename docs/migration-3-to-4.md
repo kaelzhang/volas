@@ -129,6 +129,22 @@ Commit `df389c3` (`fix(python)!`).
 - To do: match such inputs by `MemoryError`, `TypeError` or `KeyError`; nothing
   changes for a sequence whose items exist.
 
+### Python-object exports refuse an allocator they cannot price
+
+- Before: `to_list()`, `items()`, `to_dict()`, `to_numpy(dtype='object')`, a text
+  column's or a mixed frame's default `to_numpy()` and a string `index` built their
+  Python objects without checking the memory they take, under any allocator.
+- Now: each checks the objects it creates against the host's physical memory
+  first, priced as the allocator the interpreter runs at that moment lays them
+  out: pymalloc or the system allocator, with or without the debug hooks
+  (`-X dev`, `PYTHONMALLOC=debug`, `PYTHONMALLOC=malloc_debug`). Under any other
+  allocator they raise `RuntimeError` ("cannot price Python objects from the
+  interpreter's custom allocator"): while `tracemalloc` traces (started by
+  `tracemalloc.start()`, `-X tracemalloc` or `PYTHONTRACEMALLOC`, at any point in
+  the process), or under `PYTHONMALLOC=mimalloc` (3.13 and later).
+- To do: stop `tracemalloc` (`tracemalloc.stop()`) around these exports, and run
+  them under the default allocator, the system one or the debug hooks.
+
 ### Bounded frames keep every computed column equal to the unbounded history
 
 Commits `d671412` and `7d944b3` (`fix(window)!`).

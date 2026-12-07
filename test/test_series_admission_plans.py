@@ -371,17 +371,19 @@ def test_to_dict_plans_its_table_growth():
 
 
 def test_an_export_plan_names_an_object_export():
-    # Only an export that boxes objects has a plan: a numeric or datetime frame's
-    # default export is a native matrix, and an unknown name is refused.
+    # Every catalog export has a plan, a native one included (a numeric or
+    # datetime frame's default export is its matrix); an unknown name, or an
+    # export of the other owner, is refused.
     import numpy as np
     import pyarrow as pa
     import volas
 
     s = volas.Series.from_arrow(pa.array([0.5, float("nan"), 2.5]))
-    assert s._export_plan("to_numpy_object") > 0
+    assert s._export_plan("to_numpy_object") > 0 and s._export_plan("to_numpy") == 3 * 8
     numeric = volas.DataFrame({"x": np.array([0.5, 1.5])})
     mixed = volas.DataFrame({"x": np.array([0.5, 1.5]), "t": np.array(["a", "b"], dtype=object)})
     assert mixed._export_plan("to_numpy") > 0 and numeric._export_plan("to_numpy_object") > 0
-    for owner, export in [(s, "to_numpy"), (s, "to_numpy_objects"), (numeric, "to_numpy"), (numeric, "to_list")]:
+    assert numeric._export_plan("to_numpy") == 2 * 8
+    for owner, export in [(s, "to_numpy_objects"), (numeric, "to_list"), (numeric, "items")]:
         with pytest.raises(ValueError):
             owner._export_plan(export)

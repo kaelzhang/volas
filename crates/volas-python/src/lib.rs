@@ -107,6 +107,7 @@ mod dlpack;
 mod dlpack_tensor;
 mod dt;
 mod pyheap;
+mod export_plan;
 mod export_target;
 mod frame;
 mod frame_access;

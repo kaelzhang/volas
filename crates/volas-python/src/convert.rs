@@ -7,7 +7,7 @@ use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyComplex, PyDict, PyFloat, PyInt, PyList, PySlice, PyTime};
+use pyo3::types::{PyBool, PyComplex, PyFloat, PyInt, PySlice, PyTime};
 use volas_core::{
     datetime, Column, ColumnView, DType, Index,
     IndexKind, Scalar, Tz,
@@ -791,25 +791,41 @@ pub(crate) fn parse_label_in_tz<'py>(key: &Bound<'py, PyAny>, tz: &Tz) -> Result
 /// The `.index` row labels as a NumPy array. A DatetimeIndex exports its **UTC**
 /// instants as `datetime64[ns]` (NumPy has no zone slot, the rule for datetime data
 /// at the NumPy boundary; such a label read back is the same instant, see
-/// [`Zone::Unzoned`]); a string index becomes an object array.
+/// [`Zone::Unzoned`]); a string index becomes an object array. Built by
+/// [`index_plan`].
 pub(crate) fn index_values<'py>(py: Python<'py>, index: &Index) -> PyResult<Bound<'py, PyAny>> {
-    match index.kind() {
-        IndexKind::Datetime(v, _) => {
-            let arr = crate::numpy_array::from_vec(py, v.to_vec())?;
-            Ok(arr.call_method1("astype", ("datetime64[ns]",))?)
-        }
+    let n = index.len();
+    let role = match index.kind() {
+        IndexKind::Datetime(..) => "datetime index labels",
+        IndexKind::Str(_) => "string index labels",
+        _ => "integer index labels",
+    };
+    let mut build = index_plan(py, index)?.admit(role)?;
+    let out = match index.kind() {
+        IndexKind::Datetime(v, _) => build.values(py, || Ok(v.to_vec()), n)?.call_method1("view", ("datetime64[ns]",))?,
         IndexKind::Int64(_) | IndexKind::Range { .. } | IndexKind::IntRange(_) => {
-            Ok(crate::numpy_array::from_vec(py, index.to_i64_labels().map_err(pyerr)?)?.into_any())
+            build.values(py, || index.to_i64_labels().map_err(pyerr), n)?
         }
-        IndexKind::Str(v) => {
-            let list = PyList::new(py, v.iter())?;
-            let kwargs = PyDict::new(py);
-            kwargs.set_item("dtype", "object")?;
-            Ok(py
-                .import("numpy")?
-                .call_method("array", (list,), Some(&kwargs))?)
+        IndexKind::Str(v) => build.object_array(py, n, |i| Ok(crate::pyheap::text_object(py, v.get(i))?.unbind()))?,
+    };
+    build.finish()?;
+    Ok(out)
+}
+
+/// [`index_values`]'s buffers: the labels as an `int64` / `datetime64[ns]`
+/// array, or a string index's labels boxed into an object array.
+pub(crate) fn index_plan(py: Python<'_>, index: &Index) -> PyResult<crate::export_plan::ExportPlan> {
+    let n = index.len();
+    let mut plan = crate::export_plan::ExportPlan::new(n);
+    match index.kind() {
+        IndexKind::Str(_) => {
+            plan.object_array(n, crate::pyheap::label_objects(py, index)?);
+        }
+        _ => {
+            plan.hold(crate::export_plan::Buffer::Values { cells: n, itemsize: 8 });
         }
     }
+    Ok(plan)
 }
 
 /// The `[start, end)` row window of pandas `head` / `tail` over `len` rows.
