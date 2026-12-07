@@ -97,34 +97,32 @@ impl AggSpec {
         }
     }
 
-    /// The spec with this default aggregator and these per-column ones — the inverse
-    /// of [`assignments`](Self::assignments).
-    pub fn from_assignments(default: Agg, by_name: impl IntoIterator<Item = (String, Agg)>) -> Self {
+    /// A literal spec with a default aggregator and per-column overrides.
+    pub fn new(default: Agg, by_name: impl IntoIterator<Item = (String, Agg)>) -> Self {
         AggSpec { default, ohlcv_defaults: false, by_name: by_name.into_iter().collect() }
     }
 
-    /// Restore a flattened Python time-frame spec with its OHLCV baseline.
-    /// Keep the saved effective rule for every existing data column, including
-    /// names that previously fell back to the saved default.
-    pub fn from_saved_ohlcv(
-        default: Agg, by_name: impl IntoIterator<Item = (String, Agg)>, data: &DataFrame,
-    ) -> Self {
-        let mut spec = Self::from_assignments(default, by_name);
-        spec.ohlcv_defaults = true;
-        spec.retain_columns(data);
-        for (name, agg) in OHLCV_DEFAULTS {
-            let fallback = if data.has_column(name) { default } else { agg };
-            spec.by_name.entry(name.to_string()).or_insert(fallback);
+    /// Restore the snapshot returned by [`assignments`](Self::assignments).
+    /// An OHLCV snapshot must include an effective assignment for each OHLCV name.
+    pub fn from_assignments(snapshot: (Agg, bool, Vec<(String, Agg)>)) -> Result<Self> {
+        let (default, ohlcv_defaults, by_name) = snapshot;
+        let by_name: HashMap<_, _> = by_name.into_iter().collect();
+        if ohlcv_defaults {
+            for (name, _) in OHLCV_DEFAULTS {
+                if !by_name.contains_key(name) {
+                    return Err(VolasError::Value(format!("cumulators: missing OHLCV assignment for {name:?}")));
+                }
+            }
         }
-        spec
+        Ok(AggSpec { default, ohlcv_defaults, by_name })
     }
 
-    /// The default aggregator and every per-column one, by column name in order: the
-    /// spec as plain data.
-    pub fn assignments(&self) -> (Agg, Vec<(String, Agg)>) {
+    /// The complete snapshot: the fallback aggregator, whether removed OHLCV names
+    /// revert to the OHLCV baseline, and effective assignments sorted by column name.
+    pub fn assignments(&self) -> (Agg, bool, Vec<(String, Agg)>) {
         let mut by_name: Vec<(String, Agg)> = self.by_name.iter().map(|(name, agg)| (name.clone(), *agg)).collect();
         by_name.sort_by(|a, b| a.0.cmp(&b.0));
-        (self.default, by_name)
+        (self.default, self.ohlcv_defaults, by_name)
     }
 
     /// Override (or add) a column's aggregator.
@@ -216,6 +214,38 @@ mod tests {
         assert_eq!(spec.agg_for("anything"), Agg::Last);
         spec.set("volume", Agg::Last);
         assert_eq!(spec.agg_for("volume"), Agg::Last);
+    }
+
+    #[test]
+    fn assignments_round_trip_preserves_rename_and_projection() {
+        let names = ["open", "high", "low", "close", "volume", "custom"];
+        for baseline in [AggSpec::ohlcv(), AggSpec::new(Agg::First, [])] {
+            for agg in [Agg::First, Agg::Max, Agg::Min, Agg::Last, Agg::Sum] {
+                let mut original = baseline.clone();
+                for name in names {
+                    original.set(name, agg);
+                }
+                let restored = AggSpec::from_assignments(original.assignments()).unwrap();
+                assert_eq!(restored.assignments(), original.assignments());
+                for dropped in names {
+                    let mapping = HashMap::from([(dropped.to_owned(), "renamed".to_owned())]);
+                    let kept = names.into_iter().filter(|&name| name != dropped);
+                    let frame = DataFrame::new(
+                        kept.map(str::to_owned).collect(), vec![Column::f64(vec![0.]); names.len() - 1], None,
+                    ).unwrap();
+                    let (mut original_projected, mut restored_projected) = (original.clone(), restored.clone());
+                    original_projected.retain_columns(&frame);
+                    restored_projected.retain_columns(&frame);
+                    for name in names.into_iter().chain(["renamed", "unlisted"]) {
+                        assert_eq!(restored_projected.agg_for(name), original_projected.agg_for(name), "project {dropped}: {name}");
+                    }
+                    let (original_renamed, restored_renamed) = (original.renamed(&mapping), restored.renamed(&mapping));
+                    for name in names.into_iter().chain(["renamed", "unlisted"]) {
+                        assert_eq!(restored_renamed.agg_for(name), original_renamed.agg_for(name), "rename {dropped}: {name}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

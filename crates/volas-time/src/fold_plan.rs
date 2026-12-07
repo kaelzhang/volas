@@ -119,7 +119,7 @@ mod tests {
         let groups = RowGroups::single(&[0], 1).unwrap();
         let mut mat = MaterializationPlan::new(ROLE, 1);
         assert!(matches!(
-            FrameFold::new(&mut mat, &source, groups, &AggSpec::from_assignments(Agg::Last, []), usize::MAX, 0..1),
+            FrameFold::new(&mut mat, &source, groups, &AggSpec::new(Agg::Last, []), usize::MAX, 0..1),
             Err(VolasError::Memory(_))
         ));
     }

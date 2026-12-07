@@ -1,4 +1,6 @@
 """Regression tests for projection identity and continuation boundaries."""
+import pickle
+
 import numpy as np
 import pytest
 from volas import DataFrame
@@ -313,6 +315,7 @@ def test_failed_tf_projection_preserves_source_freshness(form):
     f['close>open']
     f['obv']
     f.append(DataFrame({'open': [0.], 'close': [4.], 'volume': [2**53 + 1]}, index=idx[3:]))
+    before = pickle.dumps(f.__reduce__()[1][0])
     with pytest.raises(ValueError, match='stale'):
         f.to_numpy()
     # The first staged refresh succeeds; the second cannot convert volume losslessly.
@@ -321,6 +324,14 @@ def test_failed_tf_projection_preserves_source_freshness(form):
             f[['close>open', 'obv']]
         else:
             DataFrame(f, columns=['close>open', 'obv'])
+    assert pickle.dumps(f.__reduce__()[1][0]) == before
+    with pytest.raises(ValueError, match='stale'):
+        f.to_numpy()
+
+    # Negative control: publishing the first column changes the full state,
+    # even though the second column still makes whole-frame reads fail.
+    f['close>open']
+    assert pickle.dumps(f.__reduce__()[1][0]) != before
     with pytest.raises(ValueError, match='stale'):
         f.to_numpy()
 

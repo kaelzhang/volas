@@ -202,12 +202,26 @@ def test_reintroduced_ohlcv_columns_use_the_default_on_append(operation, name, v
         assert frame['renamed'].to_list() == [10., values[0] if override else expected]
 
 
-@pytest.mark.parametrize('saved_volume', [[], [('volume', 'last')]])
-def test_legacy_time_frame_restore_preserves_live_aggregators_until_columns_are_renamed(saved_volume):
+@pytest.mark.parametrize(('missing', 'error'), [
+    ('ohlcv_defaults', r'no "ohlcv_defaults" entry'),
+    ('volume', r'cumulators.*missing OHLCV assignment.*volume'),
+])
+def test_time_frame_restore_rejects_incomplete_aggregator_snapshots(missing, error):
     source = DataFrame({'volume': [1.]}, index=_timestamps(0), time_frame='5m')
     restore, (state,) = source.__reduce__()
-    state['time_frame']['cumulators'] = saved_volume + [('a', 'sum')]
-    frame = restore(state).rename({'volume': 'renamed'})
+    held = state['time_frame']
+    if missing == 'ohlcv_defaults':
+        held.pop('ohlcv_defaults', None)
+    else:
+        held['cumulators'] = [(name, agg) for name, agg in held['cumulators'] if name != missing]
+    with pytest.raises(ValueError, match=error):
+        restore(state)
+
+
+def test_time_frame_restore_preserves_explicit_volume_last_until_renamed():
+    source = DataFrame({'volume': [1.]}, index=_timestamps(0), time_frame='5m',
+                       cumulators={'volume': 'last'})
+    frame = pickle.loads(pickle.dumps(source)).rename({'volume': 'renamed'})
     frame['volume'] = [1.]
     frame['a'] = [1.]
     for minute, value in [(5, 10.), (6, 20.)]:

@@ -867,7 +867,7 @@ mod tests {
             )
             .unwrap();
             let tf = TimeFrame::from_label("1h").unwrap();
-            let spec = AggSpec::from_assignments(volas_time::Agg::Last, Vec::new());
+            let spec = AggSpec::new(volas_time::Agg::Last, Vec::new());
             assert!(TfState::restored(&plain, tf, spec, None, false).is_err());
         });
     }
