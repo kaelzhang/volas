@@ -206,7 +206,7 @@ pub(crate) fn bool_mask_vec(col: &Column) -> PyResult<Vec<bool>> {
 }
 
 /// A recognized boolean-mask key's values. A NumPy bool array is read by value
-/// ([`crate::coerce::numpy_bools`]): its bytes are never seen as Rust `bool`s.
+/// ([`crate::numpy_input::numpy_bools`]): its bytes are never seen as Rust `bool`s.
 pub(crate) struct BoolMask(Vec<bool>);
 
 impl BoolMask {
@@ -242,7 +242,7 @@ pub(crate) fn bool_mask_key<'a>(
             _ => None,
         });
     }
-    if let Some(bits) = crate::coerce::numpy_bools(key)? {
+    if let Some(bits) = crate::numpy_input::numpy_bools(key)? {
         // MaskedArray is an ndarray subclass: its validity is read with its buffer.
         if let Some(col) = crate::coerce::masked_array_column(key)? {
             return Ok(Some(BoolMask(bool_mask_vec(&col)?)));

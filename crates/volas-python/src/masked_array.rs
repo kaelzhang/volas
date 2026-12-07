@@ -9,13 +9,14 @@
 use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use volas_core::{datetime, Buffer, Column, DType, Validity};
+use volas_core::{datetime, Buffer, Column, Validity};
 
 use crate::coerce::{
-    base_ndarray, binary_numpy_dtype_error, int64_overflow, ndarray_method, no_complex_dtype, no_timedelta_dtype,
-    numpy_bools, numpy_ma, numpy_time_dtype, plain_ndarray_to_column, CoerceDepth,
+    base_ndarray, int64_overflow, ndarray_method, numpy_ma, numpy_time_dtype, plain_ndarray_to_column, CoerceDepth,
 };
 use crate::frame_input::ColumnBudget;
+use crate::materializes::Materializes;
+use crate::numpy_input::numpy_bools;
 use crate::pyerr;
 use crate::sequence::LIST_SLOT;
 
@@ -36,7 +37,7 @@ pub(crate) enum MaskedLayout {
     UInt8,
     Bool,
     Datetime,
-    Unsupported(u8),
+    Unsupported,
     Fallback { itemsize: usize, is_text: bool },
 }
 
@@ -56,27 +57,8 @@ impl MaskedLayout {
             (b'u', 1) => Self::UInt8,
             (b'b', 1) => Self::Bool,
             (b'M', 8) => Self::Datetime,
-            (b'c' | b'm' | b'S' | b'V', _) => Self::Unsupported(kind),
+            (b'c' | b'm' | b'S' | b'V', _) => Self::Unsupported,
             _ => Self::Fallback { itemsize, is_text: matches!(kind, b'U' | b'T') },
-        }
-    }
-
-    pub(crate) fn output_dtype(self) -> Option<DType> {
-        match self {
-            Self::Float64 | Self::Float16 => Some(DType::F64),
-            Self::Float32 => Some(DType::F32),
-            Self::Int32 => Some(DType::I32),
-            Self::Int64
-            | Self::Int16
-            | Self::Int8
-            | Self::UInt64
-            | Self::UInt32
-            | Self::UInt16
-            | Self::UInt8 => Some(DType::I64),
-            Self::Bool => Some(DType::Bool),
-            Self::Datetime => Some(DType::Datetime),
-            Self::Fallback { is_text: true, .. } => Some(DType::Utf8),
-            Self::Unsupported(_) | Self::Fallback { is_text: false, .. } => None,
         }
     }
 
@@ -96,7 +78,7 @@ impl MaskedLayout {
             | Self::UInt8 => n.saturating_mul(8).saturating_add(valid),
             Self::Int32 => n.saturating_mul(4).saturating_add(valid),
             Self::Bool => n.saturating_add(valid),
-            Self::Unsupported(_) => 0,
+            Self::Unsupported => 0,
             Self::Fallback { itemsize, is_text: true } => n
                 .saturating_add(1)
                 .saturating_mul(8)
@@ -114,7 +96,7 @@ impl MaskedLayout {
         let mask = if mask_alloc { n } else { 0 };
         let retained = self.retained_bytes(len);
         match self {
-            Self::Unsupported(_) => 0,
+            Self::Unsupported => 0,
             Self::Fallback { itemsize, .. } => {
                 // getmaskarray (n) + missing Vec<bool> (n) + data.copy() (itemsize*n)
                 // + tolist()/listed() (LIST_SLOT*n) + output column (retained).
@@ -136,6 +118,7 @@ pub(crate) struct MaskedArrayPlan<'py> {
     ma: Bound<'py, PyModule>,
     len: usize,
     layout: MaskedLayout,
+    materializes: Materializes,
 }
 
 impl<'py> MaskedArrayPlan<'py> {
@@ -144,7 +127,8 @@ impl<'py> MaskedArrayPlan<'py> {
         let array = v.cast::<PyUntypedArray>()?;
         let dtype = array.dtype();
         let layout = MaskedLayout::from_dtype(dtype.kind(), dtype.itemsize());
-        Ok(Some(Self { v: v.clone(), ma, len: array.len(), layout }))
+        let materializes = Materializes::masked(dtype.kind(), dtype.itemsize());
+        Ok(Some(Self { v: v.clone(), ma, len: array.len(), layout, materializes }))
     }
 
     pub(crate) fn budget(&self) -> ColumnBudget {
@@ -152,7 +136,7 @@ impl<'py> MaskedArrayPlan<'py> {
             rows: self.len,
             peak: self.layout.peak_bytes(self.len, true),
             retained: self.layout.retained_bytes(self.len),
-            dtype: self.layout.output_dtype(),
+            materializes: self.materializes,
             borrowed: false,
         }
     }
@@ -167,10 +151,8 @@ impl<'py> MaskedArrayPlan<'py> {
 
     pub(crate) fn build(self, depth: CoerceDepth) -> PyResult<Column> {
         self.admit_single()?;
+        self.materializes.refuse()?;
         match self.layout {
-            MaskedLayout::Unsupported(b'c') => Err(no_complex_dtype()),
-            MaskedLayout::Unsupported(b'm') => Err(no_timedelta_dtype()),
-            MaskedLayout::Unsupported(_) => Err(binary_numpy_dtype_error("masked ")),
             MaskedLayout::Fallback { .. } => self.build_fallback(depth),
             layout => {
                 let mask_any = self.ma.call_method1("getmaskarray", (&self.v,))?;
@@ -370,7 +352,7 @@ pub(crate) fn read_masked_arrays(
             }
             Ok(Column::datetime(out))
         }
-        MaskedLayout::Unsupported(_) | MaskedLayout::Fallback { .. } => {
+        MaskedLayout::Unsupported | MaskedLayout::Fallback { .. } => {
             unreachable!("read_masked_arrays only handles direct fixed-width layouts") // LCOV_EXCL_LINE
         }
     }

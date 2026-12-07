@@ -33,6 +33,67 @@ enum EpochConversion {
     Ingest,
 }
 
+impl DType {
+    /// Whether [`Column::cast`] takes a column of this dtype to `to`, decided by the
+    /// dtypes alone — the one rule the cast applies before reading a value, published
+    /// so that a caller planning a cast refuses it before materializing the column.
+    /// A value can still refuse an accepted cast (a float past the int32 range).
+    pub fn check_cast(self, to: DType) -> Result<()> {
+        match (self, to) {
+            (from, to) if from == to => Ok(()),
+            // a datetime -> float cast is a lossy reinterpret of the i64 epoch-ns
+            // (values past 2^53 quantize to ~256ns), so reject it (pandas does too).
+            // `astype('int64')` gives the exact ns; an explicit `to_numpy(dtype=...)`
+            // export is the deliberate opt-in lossy channel.
+            (DType::Datetime, DType::F64 | DType::F32) => Err(VolasError::DType(
+                "cannot cast a datetime column to float (lossy past 2^53 ns); \
+                 use astype('int64') for the exact epoch nanoseconds"
+                    .to_string(),
+            )),
+            // Epoch nanoseconds never fit int32 (except meaningless near-1970
+            // instants), so a datetime -> int32 cast is rejected like the float one.
+            (DType::Datetime, DType::I32) => Err(VolasError::DType(
+                "cannot cast a datetime column to int32 (epoch nanoseconds do not fit); \
+                 use astype('int64') for the exact epoch nanoseconds"
+                    .to_string(),
+            )),
+            // str -> bool has no parse policy (owner ruling: error), and a datetime
+            // has no truthiness.
+            (DType::Utf8 | DType::Datetime, DType::Bool) => {
+                Err(VolasError::DType(format!("cannot cast a {self} column to bool")))
+            }
+            // only text parses as a datetime ([`Column::to_datetime`])
+            (DType::Utf8, DType::Datetime) => Ok(()),
+            (_, DType::Datetime) => {
+                Err(VolasError::DType(format!("cannot parse a {self} column as datetime")))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether [`Column::epoch_to_datetime`] reads a column of this dtype as epoch
+    /// numbers (int64 / float64), decided by the dtype alone — the rule that cast
+    /// applies first, published for a caller planning it.
+    pub fn check_epoch_cast(self) -> Result<()> {
+        self.check_epoch(EpochConversion::Cast)
+    }
+
+    fn check_epoch(self, conversion: EpochConversion) -> Result<()> {
+        match (self, conversion) {
+            (DType::I64 | DType::F64, _) | (DType::I32 | DType::F32, EpochConversion::Ingest) => Ok(()),
+            (other, conversion) => {
+                let expected = match conversion {
+                    EpochConversion::Cast => "int64 / float64",
+                    EpochConversion::Ingest => "int32 / int64 / float32 / float64",
+                };
+                Err(VolasError::DType(format!(
+                    "cannot read a {other} column as an epoch timestamp (need {expected})"
+                )))
+            }
+        }
+    }
+}
+
 impl Column {
     /// Parse this column into a [`Column`] of datetime values (epoch ns). `Str` cells are
     /// parsed via [`datetime::parse_cell_ns_in_tz`]; an already-`Datetime` column is shared
@@ -46,8 +107,8 @@ impl Column {
     /// column is already UTC and returned as-is). The tz is then attached to the
     /// *index* (storage stays UTC).
     pub fn to_datetime_tz(&self, tz: crate::tz::Tz) -> Result<Column> {
+        self.dtype().check_cast(DType::Datetime)?;
         match self {
-            Column { data: ColumnData::Datetime(_) } => Ok(self.clone()),
             Column { data: ColumnData::Str(v, val) } => {
                 let mut out = Vec::with_capacity(v.len());
                 for (i, s) in v.iter().enumerate() {
@@ -62,10 +123,8 @@ impl Column {
                 }
                 Ok(Column::datetime(out))
             }
-            other => Err(VolasError::DType(format!(
-                "cannot parse a {} column as datetime",
-                other.dtype()
-            ))),
+            // a datetime column: the rule above admits nothing else
+            _ => Ok(self.clone()),
         }
     }
 
@@ -99,6 +158,7 @@ impl Column {
         f64_to_ns: impl Fn(f64) -> Result<i64>,
     ) -> Result<Column> {
         datetime::validate_epoch_unit(unit)?;
+        self.dtype().check_epoch(conversion)?;
         match (self, conversion) {
             // A missing input maps to `NaT`, not 1970 / an error: read the integer
             // validity bit, and treat a float `NaN` as missing. Every present value
@@ -130,16 +190,7 @@ impl Column {
                 .map(|&x| if x.is_nan() { Ok(datetime::NAT) } else { f64_to_ns(f64::from(x)) })
                 .collect::<Result<Vec<_>>>()
                 .map(Column::datetime),
-            (other, conversion) => {
-                let expected = match conversion {
-                    EpochConversion::Cast => "int64 / float64",
-                    EpochConversion::Ingest => "int32 / int64 / float32 / float64",
-                };
-                Err(VolasError::DType(format!(
-                    "cannot read a {} column as an epoch timestamp (need {expected})",
-                    other.dtype()
-                )))
-            }
+            _ => unreachable!("refused by DType::check_epoch"), // LCOV_EXCL_LINE
         }
     }
 
@@ -149,6 +200,7 @@ impl Column {
         if self.dtype() == to {
             return Ok(self.clone());
         }
+        self.dtype().check_cast(to)?;
         // An int/bool source to an int/bool target keeps its missing cells and
         // converts present values exactly (no f64 round-trip; range-checked).
         if matches!(self, Column { data: ColumnData::I64(..) } | Column { data: ColumnData::I32(..) } | Column { data: ColumnData::Bool(..) })
@@ -164,26 +216,6 @@ impl Column {
             if matches!(to, DType::F64 | DType::F32 | DType::I64 | DType::I32) {
                 return Self::cast_str_to_numeric(v, val, to);
             }
-        }
-        // a datetime -> float cast is a lossy reinterpret of the i64 epoch-ns
-        // (values past 2^53 quantize to ~256ns), so reject it (pandas does too).
-        // `astype('int64')` gives the exact ns; an explicit `to_numpy(dtype=...)`
-        // export is the deliberate opt-in lossy channel.
-        if matches!(self, Column { data: ColumnData::Datetime(_) }) && matches!(to, DType::F64 | DType::F32) {
-            return Err(VolasError::DType(
-                "cannot cast a datetime column to float (lossy past 2^53 ns); \
-                 use astype('int64') for the exact epoch nanoseconds"
-                    .to_string(),
-            ));
-        }
-        // Epoch nanoseconds never fit int32 (except meaningless near-1970
-        // instants), so a datetime -> int32 cast is rejected like the float one.
-        if matches!(self, Column { data: ColumnData::Datetime(_) }) && to == DType::I32 {
-            return Err(VolasError::DType(
-                "cannot cast a datetime column to int32 (epoch nanoseconds do not fit); \
-                 use astype('int64') for the exact epoch nanoseconds"
-                    .to_string(),
-            ));
         }
         match to {
             // a numeric / bool source to a float target: the lossless conversion
@@ -218,12 +250,8 @@ impl Column {
                     v.iter().map(|&x| x != 0.0).collect(),
                     Validity::from_valid_iter(v.len(), v.iter().map(|x| !x.is_nan()))?,
                 )),
-                // str -> bool has no parse policy (owner ruling: error), and a
-                // datetime has no truthiness.
-                other => Err(VolasError::DType(format!(
-                    "cannot cast a {} column to bool",
-                    other.dtype()
-                ))),
+                // str / datetime sources are refused by `check_cast`
+                _ => unreachable!("refused by DType::check_cast"), // LCOV_EXCL_LINE
             },
             DType::I32 => self
                 .project_f64_vec()

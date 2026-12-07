@@ -159,7 +159,7 @@ fn a_time_unit_count_past_the_wide_range_is_an_overflow_not_a_wrapped_instant() 
         assert!(overflow(datetime64_to_ns(value, unit, count)), "{value} {count}{unit}");
     }
     assert!(overflow(timedelta64_to_ns(i64::MAX, "W", 1_000_000)));
-    assert!(overflow(datetime64_values_to_ns(&[0, i64::MAX], "W", 1_000_000).map(|v| v[0])));
+    assert!(overflow(datetime64_values_to_ns([0, i64::MAX].into_iter(), "W", 1_000_000).map(|v| v[0])));
     // a unit multiple is positive
     for count in [0, -1] {
         for unit in ["s", "Y", "M"] {

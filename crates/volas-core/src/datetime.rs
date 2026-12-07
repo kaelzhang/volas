@@ -299,35 +299,40 @@ impl Datetime64Comparison {
 
     /// Compare the stored instant with every count. Resolve the predicate once
     /// so the element loops contain only integer tests and boolean stores.
-    pub fn compare_values(&self, counts: &[i64], op: CmpOp) -> Vec<bool> {
+    /// The counts are read once, in order, where they are (no copy of them is made).
+    pub fn compare_values(&self, counts: impl ExactSizeIterator<Item = i64>, op: CmpOp) -> Vec<bool> {
         use CmpOp::*;
         let floor = self.floor;
         let on_floor = op.matches(self.on_floor);
         match op {
-            Eq if on_floor => counts.iter().map(|&raw| raw == floor).collect(),
+            Eq if on_floor => counts.map(|raw| raw == floor).collect(),
             Eq => vec![false; counts.len()],
             Ne if on_floor => vec![true; counts.len()],
-            Ne => counts.iter().map(|&raw| raw != floor).collect(),
-            Lt | Le if on_floor => counts.iter().map(|&raw| raw >= floor).collect(),
-            Lt | Le => counts.iter().map(|&raw| raw > floor).collect(),
-            Gt | Ge if on_floor => counts.iter().map(|&raw| raw != NAT && raw <= floor).collect(),
-            Gt | Ge => counts.iter().map(|&raw| raw != NAT && raw < floor).collect(),
+            Ne => counts.map(|raw| raw != floor).collect(),
+            Lt | Le if on_floor => counts.map(|raw| raw >= floor).collect(),
+            Lt | Le => counts.map(|raw| raw > floor).collect(),
+            Gt | Ge if on_floor => counts.map(|raw| raw != NAT && raw <= floor).collect(),
+            Gt | Ge => counts.map(|raw| raw != NAT && raw < floor).collect(),
         }
     }
 }
 
-/// A NumPy `datetime64[count unit]` array's raw values as a `Datetime` column's
-/// instants: `NaT` stays the missing value, every other value passes
-/// [`datetime64_to_ns`]. A nanosecond array is a plain copy.
+/// A NumPy `datetime64[count unit]` array's raw values, read once in order, as a
+/// `Datetime` column's instants written into one buffer admitted against the host's
+/// memory first ([`crate::reserve_rows`]): `NaT` stays the missing value, every other
+/// value passes [`datetime64_to_ns`]. A nanosecond array is a plain copy. The values
+/// are read where they are — a caller never gathers them into a buffer of its own.
 #[inline(never)] // Keep the per-value scaling loop independent of binding register pressure.
-pub fn datetime64_values_to_ns(values: &[i64], unit: &str, count: i64) -> Result<Vec<i64>> {
+pub fn datetime64_values_to_ns(values: impl ExactSizeIterator<Item = i64>, unit: &str, count: i64) -> Result<Vec<i64>> {
+    let mut out = crate::reserve_rows(values.len(), "NumPy values")?;
     if unit == "ns" && count == 1 {
-        return Ok(values.to_vec());
+        out.extend(values);
+        return Ok(out);
     }
-    values
-        .iter()
-        .map(|&v| if v == NAT { Ok(NAT) } else { datetime64_to_ns(v, unit, count) })
-        .collect()
+    for v in values {
+        out.push(if v == NAT { NAT } else { datetime64_to_ns(v, unit, count)? });
+    }
+    Ok(out)
 }
 
 /// A NumPy `timedelta64[count unit]` value as a nanosecond duration. Its `NaT`
@@ -667,7 +672,7 @@ mod tests {
                 let expected: Vec<bool> = values.iter().map(|&raw| {
                     grid.compare(raw).map_or(op == Ne, |order| op.matches(order))
                 }).collect();
-                assert_eq!(grid.compare_values(&values, op), expected);
+                assert_eq!(grid.compare_values(values.into_iter(), op), expected);
             }
         }
     }
