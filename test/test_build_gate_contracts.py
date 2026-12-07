@@ -426,7 +426,7 @@ def test_raw_admission_default_run_builds_and_runs_the_whole_matrix(tmp_path, mo
         commands.append((command, cwd))
         return subprocess.CompletedProcess(command, 3)
 
-    monkeypatch.setattr(test_raw_admission.subprocess, "run", record)
+    monkeypatch.setattr(test_raw_admission.processes, "run_child", record)
     work = tmp_path / "matrix"
     monkeypatch.setattr(sys, "argv", ["test_raw_admission.py", str(document), str(work), "--generate-only"])
     assert test_raw_admission.main() == 0 and commands == []

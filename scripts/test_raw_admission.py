@@ -9,7 +9,11 @@ The generated crate runs offline with an allocation guard and one test thread.
 import argparse
 import json
 from pathlib import Path
-import subprocess
+
+if __package__:
+    from . import build_config as processes
+else:
+    import build_config as processes
 
 
 def type_name(spec):
@@ -412,7 +416,7 @@ def main():
     work, repo = args.scratch.resolve(), args.repo.resolve()
     generate(json.loads(args.rustdoc_json.read_text()), work, repo)
     if not args.generate_only:
-        return subprocess.run(
+        return processes.run_child(
             ["cargo", "test", "--offline", "--manifest-path", str(work / "Cargo.toml"),
              "--", "--nocapture", "--test-threads=1"],
             cwd=repo,
