@@ -1,11 +1,13 @@
 //! Boundary marshalling between volas scalars, positions, timestamps, and
 //! index labels at the Python / NumPy boundary.
 
+use std::borrow::Cow;
+
 use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDict, PyInt, PyList, PySlice};
+use pyo3::types::{PyBool, PyComplex, PyDict, PyFloat, PyInt, PyList, PySlice, PyTime};
 use volas_core::{
     datetime, Column, ColumnView, DType, Index,
     IndexKind, Scalar, Tz,
@@ -46,16 +48,22 @@ pub(crate) fn index_integer<'py>(key: &Bound<'py, PyAny>) -> PyResult<Option<Bou
         if array.ndim() != 0 || !matches!(array.dtype().kind(), b'i' | b'u') {
             return Ok(None);
         }
-        std::borrow::Cow::Owned(crate::cell_scalar::normalize_numpy_scalar(array)?)
+        Cow::Owned(crate::cell_scalar::normalize_numpy_scalar(array)?)
     } else if !key.get_type().hasattr("__index__")? {
         return Ok(None);
     } else {
-        std::borrow::Cow::Borrowed(key)
+        Cow::Borrowed(key)
     };
+    read_index(&target).map(Some)
+}
+
+fn read_index<'py>(target: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyInt>> {
     // SAFETY: `target` is a live object; `PyNumber_Index` (what `operator.index` runs)
     // returns a new reference, or NULL with the Python error set.
-    let integer = unsafe { Bound::from_owned_ptr_or_err(key.py(), pyo3::ffi::PyNumber_Index(target.as_ptr())) }?;
-    Ok(Some(integer.cast_into()?))
+    let integer = unsafe {
+        Bound::from_owned_ptr_or_err(target.py(), pyo3::ffi::PyNumber_Index(target.as_ptr()))
+    }?;
+    Ok(integer.cast_into()?)
 }
 
 /// Require an integer argument before applying the caller's range or unit rules.
@@ -78,28 +86,80 @@ where
     if key.is_none() { Ok(None) } else { extract_integer(key).map(Some) }
 }
 
+enum RealParameter<'a, 'py> {
+    Bool(bool),
+    Integer(Cow<'a, Bound<'py, PyAny>>),
+    Float(Cow<'a, Bound<'py, PyAny>>),
+}
+
+/// Classify the stored scalar before invoking any numeric conversion protocol.
+fn real_parameter<'a, 'py>(
+    key: &'a Bound<'py, PyAny>,
+    invalid: fn() -> PyErr,
+) -> PyResult<RealParameter<'a, 'py>> {
+    use RealParameter::{Bool, Float, Integer};
+    let value = match key.cast::<PyUntypedArray>() {
+        // Reject from metadata before unboxing can copy a variable-width value.
+        Ok(array) if array.ndim() == 0 && matches!(array.dtype().kind(), b'b' | b'i' | b'u' | b'f' | b'O') => {
+            Cow::Owned(crate::cell_scalar::normalize_numpy_scalar(array)?)
+        }
+        Ok(_) => return Err(invalid()),
+        Err(_) => Cow::Borrowed(key),
+    };
+    if let Ok(flag) = value.cast_exact::<PyBool>() {
+        return Ok(Bool(flag.is_true()));
+    }
+    if value.is_exact_instance_of::<PyInt>() {
+        return Ok(Integer(value));
+    }
+    if value.is_exact_instance_of::<PyFloat>() {
+        return Ok(Float(value));
+    }
+    if let Some(dtype) = crate::array_like::numpy_dtype(&value)? {
+        // The dtype must be checked before unboxing: datetime64[ns], for example,
+        // unboxes to a Python int. Base generic.item bypasses scalar subclass hooks.
+        return match dtype.kind() {
+            b'b' => crate::array_like::numpy_scalar_item(&value)?.extract().map(Bool),
+            b'i' | b'u' => Ok(Integer(Cow::Owned(crate::array_like::numpy_scalar_item(&value)?))),
+            b'f' => Ok(Float(Cow::Owned(crate::array_like::numpy_scalar_item(&value)?))),
+            _ => Err(invalid()),
+        };
+    }
+    if value.is_instance_of::<PyComplex>() || value.is_instance_of::<PyTime>() {
+        return Err(invalid());
+    }
+    // The normalized value still has to satisfy the cell scalar's type rules.
+    // A numeric protocol on a temporal, Decimal or missing scalar cannot change its type.
+    let scalar = crate::CellScalar::of(&value)?;
+    scalar.numeric_operand()?;
+    if scalar.is_text() || scalar.is_missing_symbol()
+        || crate::array_like::is_array(&value)?
+    {
+        return Err(invalid());
+    }
+    let ty = value.get_type();
+    if ty.hasattr("__index__")? {
+        Ok(Integer(value))
+    } else if ty.hasattr("__float__")? {
+        Ok(Float(value))
+    } else {
+        Err(invalid())
+    }
+}
+
+fn expected_real_scalar() -> PyErr {
+    PyTypeError::new_err("expected a real scalar without a mask or boolean dtype")
+}
+
 /// A real scalar argument with Python's numeric conversion protocol.
 pub(crate) fn extract_real(key: &Bound<'_, PyAny>) -> PyResult<f64> {
-    if let Ok(float) = key.cast_exact::<pyo3::types::PyFloat>() {
+    if let Ok(float) = key.cast_exact::<PyFloat>() {
         return Ok(float.value());
     }
-    require_real_scalar(key)?;
-    key.extract()
-}
-
-fn require_real_scalar(key: &Bound<'_, PyAny>) -> PyResult<()> {
-    if is_bool_scalar(key)
-        || is_boolean_array(key)
-        || crate::array_like::rank(key)?.is_some_and(|ndim| ndim != 0)
-        || crate::coerce::is_masked_numpy_scalar(key)?
-    {
-        return Err(PyTypeError::new_err("expected a real scalar without a mask or boolean dtype"));
+    match real_parameter(key, expected_real_scalar)? {
+        RealParameter::Bool(_) => Err(expected_real_scalar()),
+        RealParameter::Integer(value) | RealParameter::Float(value) => value.extract(),
     }
-    Ok(())
-}
-
-fn is_boolean_array(key: &Bound<'_, PyAny>) -> bool {
-    key.cast::<PyUntypedArray>().is_ok_and(|array| array.dtype().kind() == b'b')
 }
 
 pub(crate) fn extract_optional_real(key: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
@@ -116,13 +176,23 @@ impl<'py> FromPyObject<'_, 'py> for ClipBound {
     type Error = PyErr;
 
     fn extract(ob: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
-        if is_bool_scalar(&ob) {
-            return ob.extract().map(Self::Bool);
-        }
-        if is_boolean_array(&ob) {
-            return Err(PyTypeError::new_err("expected a real scalar without a boolean dtype"));
-        }
-        crate::cell_scalar::clip_bound(&ob).map(Self::Real)
+        use volas_core::ClipBound as BoundValue;
+        let value = match real_parameter(&ob, || {
+            PyTypeError::new_err("clip bound must be a numeric scalar or None")
+        })? {
+            RealParameter::Bool(flag) => return Ok(Self::Bool(flag)),
+            RealParameter::Integer(value) => {
+                let integer = read_index(&value)?;
+                match integer.extract::<i64>() {
+                    Ok(value) => BoundValue::Integer(value),
+                    Err(_) => BoundValue::WideInteger(crate::cell_scalar::wide_integer_as_float(
+                        &integer, DType::F64,
+                    )?),
+                }
+            }
+            RealParameter::Float(value) => BoundValue::Float(value.extract()?),
+        };
+        Ok(Self::Real(value))
     }
 }
 

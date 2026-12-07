@@ -72,6 +72,11 @@ their common dtype, exactly:
 np.float64(5.0)
 ```
 
+Real parameters to `quantile`, `ewm` and `clip` reject complex numbers,
+masked values and nested arrays with `TypeError`. Boolean `clip` bounds,
+including those stored in zero-dimensional arrays, require boolean columns.
+[Scalar parameter rules](../docs/pandas-compatibility.md#indexing--selection)
+
 ## int `min` / `max` over an all-NA column
 
 A reduction with no surviving value returns `np.float64(nan)` (reductions return

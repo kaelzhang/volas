@@ -1,11 +1,15 @@
 """Exact types and errors at scalar and sequence admission."""
 
-from datetime import tzinfo
+from datetime import date, datetime, time, timedelta, tzinfo
+from decimal import Decimal
+import gc
 import inspect
 from pathlib import Path
+import tracemalloc
 import warnings
 
 import numpy as np
+import pandas as pd
 import pytest
 
 import volas
@@ -56,6 +60,251 @@ def test_real_parameters_reject_non_scalars_and_bools_without_warning(owner, met
                 obj.expanding().quantile(invalid)
             else:
                 obj.quantile(invalid)
+
+
+_REAL_PARAMETERS = [
+    ("quantile", "q", 0.25, 0.75, 2.0),
+    ("rolling", "q", 0.25, 0.75, 2.0),
+    ("expanding", "q", 0.25, 0.75, 2.0),
+    ("ewm", "com", 1.0, 3.0, 4.0),
+    ("ewm", "span", 3.0, 7.0, 4.0),
+    ("ewm", "halflife", 1.0, 2.0, 4.0),
+    ("ewm", "alpha", 0.5, 0.25, 4.0),
+    ("clip", "lower", 0.25, 0.75, 0.25),
+    ("clip", "upper", 0.25, 0.75, 0.25),
+]
+
+
+def _call_real_parameter(obj, method, arg, value):
+    if method == "rolling":
+        return obj.rolling(2).quantile(value)
+    if method == "expanding":
+        return obj.expanding().quantile(value)
+    if method == "ewm":
+        return obj.ewm(adjust=False, **{arg: value}).mean()
+    return getattr(obj, method)(**{arg: value})
+
+
+def _object_scalar(value):
+    wrapped = np.empty((), dtype=object)
+    wrapped[()] = value
+    return wrapped
+
+
+@pytest.mark.parametrize("owner", ["series", "frame"])
+@pytest.mark.parametrize("method, arg", [(method, arg) for method, arg, *_ in _REAL_PARAMETERS])
+@pytest.mark.parametrize("dtype", ["U", "S", "V", "StringDType"])
+@pytest.mark.parametrize("size", [64 * 1024, 256 * 1024], ids=["64KiB", "256KiB"])
+def test_real_parameter_rejects_array_dtype_with_constant_peak(owner, method, arg, dtype, size):
+    df = volas.DataFrame({"x": [0.0, 8.0]})
+    obj = df["x"] if owner == "series" else df
+    if dtype == "V":
+        value = np.zeros((), dtype=f"V{size}")
+    elif dtype == "StringDType":
+        value = np.array("a" * size, dtype=np.dtypes.StringDType())
+    else:
+        content = "a" * size if dtype == "U" else b"a" * size
+        value = np.array(content, dtype=f"{dtype}{size}")
+
+    gc.collect()
+    with pytest.raises(TypeError):
+        tracemalloc.start()
+        try:
+            _call_real_parameter(obj, method, arg, value)
+        finally:
+            _, peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+
+    # Both sizes share a fixed allowance for call dispatch and the exception.
+    assert peak < 8 * 1024, f"{dtype} with {size} bytes of payload peaked at {peak} bytes"
+
+
+@pytest.mark.parametrize("dtype", [np.int32, np.uint64, object])
+def test_real_parameter_admits_numeric_arrays_using_stored_dtype(dtype):
+    class ArrayWithDtypeProperty(np.ndarray):
+        @property
+        def dtype(self):
+            raise AssertionError("read the array's own dtype descriptor")
+
+    value = np.array(1, dtype=dtype).view(ArrayWithDtypeProperty)
+    with pytest.raises(AssertionError, match="own dtype descriptor"):
+        value.dtype
+    s = volas.DataFrame({"x": [0, 8]})["x"]
+    assert s.quantile(value) == 8.0
+    assert s.clip(lower=value).to_list() == [1, 8]
+
+
+class _ComplexWithFloat(complex):
+    def __float__(self):
+        return 1.0
+
+
+@pytest.mark.parametrize("owner", ["series", "frame"])
+@pytest.mark.parametrize(
+    ("method", "arg"), [(method, arg) for method, arg, *_ in _REAL_PARAMETERS],
+)
+@pytest.mark.parametrize(
+    "value",
+    [np.complex64(1 + 2j), np.complex128(1 + 2j), _ComplexWithFloat(1 + 2j),
+     _object_scalar(True), _object_scalar(np.bool_(True)), _object_scalar(np.array([1.0])),
+     _object_scalar(np.array(1.0)), np.ma.array(1.0, mask=True), np.timedelta64(1, "ns"),
+     np.datetime64(1, "ns"), "1"],
+    ids=["complex64", "complex128", "complex-with-float", "object-bool", "object-numpy-bool",
+         "nested-vector", "nested-scalar-array", "masked", "timedelta", "datetime", "text"],
+)
+@pytest.mark.filterwarnings("error")
+def test_real_parameter_classifies_the_unwrapped_scalar(owner, method, arg, value):
+    # A real part of one is valid for every parameter and would hide the invalid type.
+    if isinstance(value, _ComplexWithFloat):
+        assert float(value) == 1.0
+    df = volas.DataFrame({"x": [0.0, 8.0]})
+    obj = df["x"] if owner == "series" else df
+    match = "boolean clip bounds require boolean columns" if (
+        method == "clip" and isinstance(value, np.ndarray) and value.dtype == object
+        and isinstance(value.item(), (bool, np.bool_))
+    ) else None
+    with pytest.raises(TypeError, match=match):
+        _call_real_parameter(obj, method, arg, value)
+
+
+@pytest.mark.parametrize("owner", ["series", "frame"])
+@pytest.mark.parametrize("method, arg", [(method, arg) for method, arg, *_ in _REAL_PARAMETERS])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["bare", "object-scalar"])
+@pytest.mark.parametrize(
+    "value",
+    [date(2024, 1, 1), datetime(2024, 1, 1), time(1), timedelta(seconds=1),
+     Decimal("1"), volas.Timestamp(0), volas.NA, pd.NaT, pd.NA,
+     pd.Timestamp("2024-01-01"), pd.Timedelta(seconds=1), _object_scalar(None)],
+    ids=["date", "datetime", "time", "timedelta", "decimal", "volas-timestamp",
+         "volas-na", "pandas-nat", "pandas-na", "pandas-timestamp", "pandas-timedelta", "stored-none"],
+)
+@pytest.mark.filterwarnings("error")
+def test_real_parameters_reject_temporal_decimal_and_missing_values(owner, method, arg, wrapped, value):
+    df = volas.DataFrame({"x": [0.0, 8.0]})
+    obj = df["x"] if owner == "series" else df
+    match = "Decimal has no exact volas dtype" if isinstance(value, Decimal) else None
+    with pytest.raises(TypeError, match=match):
+        _call_real_parameter(obj, method, arg, _object_scalar(value) if wrapped else value)
+
+
+@pytest.mark.parametrize("owner", ["series", "frame"])
+@pytest.mark.parametrize("method, arg", [(method, arg) for method, arg, *_ in _REAL_PARAMETERS])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["bare", "object-scalar"])
+@pytest.mark.parametrize("protocol", ["__index__", "__float__"])
+@pytest.mark.parametrize(
+    "base, args, attrs",
+    [pytest.param(date, (2024, 1, 1), {}, id="date"),
+     pytest.param(datetime, (2024, 1, 1), {}, id="datetime"),
+     pytest.param(time, (1,), {}, id="time"),
+     pytest.param(timedelta, (0, 1), {}, id="timedelta"),
+     pytest.param(Decimal, ("1",), {}, id="decimal"),
+     pytest.param(complex, (1, 2), {}, id="complex"),
+     pytest.param(str, ("1",), {}, id="text"),
+     pytest.param(list, ([1],), {}, id="list"),
+     pytest.param(tuple, ([1],), {}, id="tuple"),
+     pytest.param(object, (), {"dtype": np.dtype("complex128")}, id="declared-complex"),
+     pytest.param(object, (), {"dtype": np.dtype("timedelta64[ns]")}, id="declared-timedelta"),
+     pytest.param(type("NAType", (), {}), (), {}, id="na-type")],
+)
+@pytest.mark.filterwarnings("error")
+def test_real_parameters_reject_non_real_types_before_numeric_hooks(owner, method, arg, wrapped, protocol, base, args, attrs):
+    calls = []
+    numeric_value = 1 if protocol == "__index__" else 1.0
+
+    def convert(self):
+        calls.append(protocol)
+        return numeric_value
+
+    value = type(base.__name__, (base,), {**attrs, protocol: convert})(*args)
+    assert getattr(value, protocol)() == numeric_value
+    assert calls == [protocol]
+    calls.clear()
+
+    df = volas.DataFrame({"x": [0.0, 8.0]})
+    obj = df["x"] if owner == "series" else df
+    match = "Decimal has no exact volas dtype" if base is Decimal else None
+    with pytest.raises(TypeError, match=match):
+        _call_real_parameter(obj, method, arg, _object_scalar(value) if wrapped else value)
+    assert calls == []
+
+
+@pytest.mark.parametrize("owner", ["series", "frame"])
+@pytest.mark.parametrize(("method", "arg", "stored", "override", "expected"), _REAL_PARAMETERS)
+@pytest.mark.parametrize("wrapper", ["array", "scalar"])
+def test_real_parameter_reads_numpy_value_before_float_conversion(owner, method, arg, stored, override, expected, wrapper):
+    class OverriddenArrayFloat(np.ndarray):
+        def __float__(self):
+            return override
+
+    class OverriddenScalarFloat(np.float32):
+        def __float__(self):
+            return override
+
+    # On [0, 8], q=1/4 yields 2 and each stored EWM decay gives alpha=1/2.
+    df = volas.DataFrame({"x": [0.0, 8.0]})
+    obj = df["x"] if owner == "series" else df
+    value = np.array(stored).view(OverriddenArrayFloat) if wrapper == "array" else OverriddenScalarFloat(stored)
+    assert float(value) == override
+    result = _call_real_parameter(obj, method, arg, value)
+    if method == "quantile":
+        actual = result if owner == "series" else result["x"]
+    else:
+        values = (result if owner == "series" else result["x"]).to_list()
+        actual = values[0] if arg == "lower" else values[-1]
+    assert actual == expected
+
+
+@pytest.mark.parametrize("owner", ["series", "frame"])
+@pytest.mark.parametrize(("arg", "flag"), [("lower", True), ("upper", False)])
+@pytest.mark.parametrize("wrap", [np.array, _object_scalar])
+def test_clip_retains_the_boolean_identity_of_zero_dimensional_bounds(owner, arg, flag, wrap):
+    df = volas.DataFrame({"x": [False, True]})
+    obj = df["x"] if owner == "series" else df
+    clipped = obj.clip(**{arg: wrap(flag)})
+    result = clipped if owner == "series" else clipped["x"]
+    assert result.dtype == "bool"
+    assert result.to_list() == [flag, flag]
+
+
+def test_real_magnitude_parameters_keep_their_numeric_protocols():
+    class Bound:
+        def __index__(self):
+            return 1
+
+        def __float__(self):
+            return 0.25
+
+    s = volas.DataFrame({"x": [0, 8]})["x"]
+    assert s.quantile(Bound()) == 2.0
+    assert s.clip(lower=Bound()).to_list() == [1, 8]
+
+
+@pytest.mark.parametrize("method", ["quantile", "clip"])
+def test_real_parameter_propagates_a_numeric_protocol_error(method):
+    class Unavailable:
+        def __float__(self):
+            raise RuntimeError("numeric value unavailable")
+
+    s = volas.DataFrame({"x": [0, 8]})["x"]
+    arg = "q" if method == "quantile" else "lower"
+    with pytest.raises(RuntimeError) as failure:
+        _call_real_parameter(s, method, arg, Unavailable())
+    assert str(failure.value) == "numeric value unavailable"
+    assert failure.value.__notes__ == [f"while processing '{arg}'"]
+
+
+def test_clip_keeps_the_explicit_conversion_requirement_for_decimal_bounds():
+    s = volas.DataFrame({"x": [0.0, 8.0]})["x"]
+    assert s.quantile(float(Decimal("0.25"))) == 2.0
+    with pytest.raises(TypeError, match="Decimal has no exact volas dtype"):
+        s.clip(lower=Decimal("0.25"))
+
+
+def test_clip_refuses_an_inexact_unsigned_bound_past_int64():
+    # The first odd integer above int64 fits uint64 but rounds down in float64.
+    s = volas.DataFrame({"x": [0.0]})["x"]
+    with pytest.raises(TypeError, match="9223372036854775809 is not exactly representable as float64"):
+        s.clip(lower=np.uint64(2**63 + 1))
 
 
 def test_timezone_conversion_propagates_utcoffset_error():
