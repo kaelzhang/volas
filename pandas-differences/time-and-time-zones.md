@@ -81,7 +81,8 @@ a second-precision offset (`+05:21:10`); a `tzinfo` offset with a sub-second par
 raises rather than being truncated.
 
 `to_datetime` accepts `int32` and `float32` epochs. A datetime `astype` cast
-of one of these columns raises `TypeError`.
+of one of these columns raises `TypeError`. As in pandas, `to_datetime(format="%f")`
+defaults omitted whole seconds to zero.
 
 Aware timestamps and displayed datetime index labels include their instant's
 UTC offset. Datetime data columns use UTC wall times without a zone suffix in
