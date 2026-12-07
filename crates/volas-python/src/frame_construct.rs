@@ -430,7 +430,7 @@ impl PyDataFrame {
             None => df,
             Some((ix, plan)) => {
                 let eb = plan.budget();
-                eb.check_label()?;
+                eb.check_index()?;
                 volas_core::admit_bytes(eb.rows, used_bytes.saturating_add(eb.index_peak()), "frame input bytes")
                     .map_err(pyerr)?;
                 let available = u128::from(volas_core::host_memory()).saturating_sub(used_bytes);

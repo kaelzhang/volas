@@ -9,6 +9,7 @@ use volas_core::{datetime, Column, DType};
 
 #[allow(unused_imports)]
 use crate::*;
+use crate::materializes::Materializes;
 use crate::numpy_input::{numpy_bools, numpy_input, NumpyValues, Plain};
 use crate::sequence::{admit_cells, declared_cells, listed, sequence_items, LIST_SLOT};
 
@@ -442,11 +443,8 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     if let Some(plan) = crate::pandas::PandasColumnPlan::for_array_like(v)? {
         return crate::frame_input::ColumnPlan::build(plan, volas_core::host_memory());
     }
-    if let Some(col) = datetime_array_like_column(v)? {
-        return Ok(col);
-    }
-    if let Some(col) = array_like_kind_column(v, rank, depth)? {
-        return Ok(col);
+    if let Some(read) = Materializes::array_like(v)? {
+        return array_like_column(v, read, rank, depth);
     }
     // Any other 1-D sequence (`deque`, `range`, pandas object, list subclass, custom
     // `__getitem__`) lowers once into a plain list; `range` reads integers directly.
@@ -458,23 +456,36 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
             let values = sequence_items::<i64>(v, "int64 values").map_err(|error| {
                 if error.is_instance_of::<PyOverflowError>(v.py()) { int64_overflow() } else { error }
             })?;
-            return Ok(if len == 0 { Column::f64(Vec::new()) } else { Column::i64(values) });
+            return Ok(match Materializes::range(len) {
+                Materializes::To(DType::I64) => Column::i64(values),
+                _ => Column::f64(Vec::new()),
+            });
         }
         return list_to_column_at(&listed(v)?, depth.descend()?);
     }
     Err(column_value_error())
 }
 
-/// Stage 1: convert a 1-D NumPy ndarray (never a MaskedArray) into a [`Column`].
+/// Stage 1: convert a 1-D NumPy ndarray (never a MaskedArray) into a [`Column`] of the
+/// dtype [`Materializes::numpy`] decides for its dtype.
 pub(crate) fn plain_ndarray_to_column(array: &Bound<'_, PyUntypedArray>, depth: CoerceDepth) -> PyResult<Column> {
     let v = array.as_any();
-    if let Some(col) = native_numeric_column(v)? { return Ok(col); }
-    if let Some(bits) = numpy_bools(v)? { return Ok(Column::bool(bits)); }
-    if array.dtype().kind() == b'M' { return datetime_array_column(array); }
-    match array.dtype().kind() {
-        b'c' => Err(no_complex_dtype()),
-        b'm' => Err(no_timedelta_dtype()),
-        b'O' => {
+    let (kind, itemsize) = (array.dtype().kind(), array.dtype().itemsize());
+    match Materializes::numpy(kind, itemsize) {
+        Materializes::Refused(no) => Err(no.error()),
+        Materializes::To(DType::Datetime) => datetime_array_column(array),
+        Materializes::To(DType::Utf8) => crate::sequence::numpy_str_column(array),
+        Materializes::To(DType::Bool) => numpy_bools(v)?.map(Column::bool).ok_or_else(column_value_error),
+        Materializes::To(DType::I64) if kind == b'u' => unsigned_ndarray_column(array),
+        Materializes::To(DType::I64) if itemsize == 1 => narrow_signed_column::<i8>(array),
+        Materializes::To(DType::I64) if itemsize == 2 => narrow_signed_column::<i16>(array),
+        // a width NumPy holds natively is copied through its layout; any other (a
+        // float16, a longdouble) is read item by item
+        Materializes::To(dtype) => match native_numeric_column(v, dtype)? {
+            Some(col) => Ok(col),
+            None => items_column(v, dtype),
+        },
+        Materializes::Undecided => {
             admit_cells(Some(array.len()), LIST_SLOT, "NumPy values")?;
             if array.len() > 1 && array.strides()[0] == 0 {
                 let idx = 0usize.into_pyobject(v.py())?.into_any();
@@ -487,12 +498,68 @@ pub(crate) fn plain_ndarray_to_column(array: &Bound<'_, PyUntypedArray>, depth: 
             let raw = ndarray_method(v, "tolist", &[], None)?;
             list_to_column_at(expect_list(&raw, "tolist()")?, depth.descend()?)
         }
-        b'u' => unsigned_ndarray_column(array),
-        b'i' if array.dtype().itemsize() == 1 => narrow_signed_column::<i8>(array),
-        b'i' if array.dtype().itemsize() == 2 => narrow_signed_column::<i16>(array),
-        b'S' | b'V' => Err(binary_numpy_dtype_error("")),
-        b'U' | b'T' => crate::sequence::numpy_str_column(array),
-        _ => list_to_column_at(&listed(v)?, depth.descend()?),
+    }
+}
+
+/// Stage 1 for a 1-D array-like that is not a NumPy array, read as its dtype decides
+/// ([`Materializes::array_like`]): an `object` one lowers once via an exact `PyList`
+/// from `tolist()` into Stage 2, an unsigned one converts once via `numpy.asarray` to a
+/// 1-D unsigned ndarray widened by [`unsigned_ndarray_column`], and an integer, float,
+/// bool or text one is read item by item as the dtype decided.
+fn array_like_column(
+    v: &Bound<'_, PyAny>,
+    read: Materializes,
+    rank: Option<usize>,
+    depth: CoerceDepth,
+) -> PyResult<Column> {
+    let unsigned = crate::array_like::dtype_kind(v)? == Some(b'u');
+    match read {
+        Materializes::Refused(no) => Err(no.error()),
+        Materializes::Undecided if rank != Some(1) => Err(column_rank_error()),
+        Materializes::Undecided => {
+            admit_cells(declared_cells(v)?, LIST_SLOT, "NumPy values")?;
+            let raw = v.call_method0("tolist")?;
+            let list = expect_list(&raw, "tolist()")?;
+            list_to_column_at(list, depth.descend()?)
+        }
+        Materializes::To(DType::Datetime) => datetime_array_like_column(v)?.ok_or_else(column_value_error),
+        Materializes::To(_) if unsigned => {
+            admit_cells(declared_cells(v)?, 8, "NumPy values")?;
+            let raw = v.py().import("numpy")?.call_method1("asarray", (v,))?;
+            let array = raw.cast::<PyUntypedArray>()?;
+            if array.ndim() != 1 {
+                return Err(column_rank_error());
+            }
+            if array.dtype().kind() != b'u' {
+                return Err(PyTypeError::new_err(
+                    "unsigned array-like must convert to a 1-D unsigned NumPy array",
+                ));
+            }
+            unsigned_ndarray_column(array)
+        }
+        Materializes::To(dtype) => items_column(v, dtype),
+    }
+}
+
+/// The items of the 1-D sequence `v` read as `dtype` (int64, float64, bool or str): an
+/// input whose dtype decides its column but whose values NumPy does not hold in a
+/// layout volas reads directly.
+fn items_column(v: &Bound<'_, PyAny>, dtype: DType) -> PyResult<Column> {
+    if !crate::sequence::is_sequence(v)? {
+        return Err(column_value_error());
+    }
+    let listed = listed(v)?;
+    let list = normalize_list_scalars(&listed)?.unwrap_or(listed);
+    let items = list.as_any();
+    match dtype {
+        DType::I64 => {
+            let values = sequence_items::<crate::cell_scalar::ListInt>(items, "int64 values")?;
+            Ok(Column::i64(values.into_iter().map(|x| x.0).collect()))
+        }
+        DType::F64 => Ok(Column::f64(sequence_items::<f64>(items, "float64 values")?)),
+        DType::Bool => Ok(Column::bool(sequence_items::<bool>(items, "bool values")?)),
+        DType::Utf8 => crate::sequence::str_column_from_list(&list)?.ok_or_else(column_value_error),
+        _ => unreachable!("an item-by-item read is int64, float64, bool or str"), // LCOV_EXCL_LINE
     }
 }
 
@@ -624,21 +691,17 @@ pub(crate) fn missing_flags(v: &Bound<'_, PyAny>) -> PyResult<Vec<bool>> {
     }
 }
 
-/// Copy a supported native numeric dtype through the checked NumPy layout.
-fn native_numeric_column(v: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
-    if let Some(a) = numpy_input::<f64>(v)? {
-        return Ok(Some(Column::f64(a.into_vec()?)));
-    }
-    if let Some(a) = numpy_input::<f32>(v)? {
-        return Ok(Some(Column::f32(a.into_vec()?)));
-    }
-    if let Some(a) = numpy_input::<i64>(v)? {
-        return Ok(Some(Column::i64(a.into_vec()?)));
-    }
-    if let Some(a) = numpy_input::<i32>(v)? {
-        return Ok(Some(Column::i32(a.into_vec()?)));
-    }
-    Ok(None)
+/// Copy a NumPy array of a width volas holds (float64, float32, int64, int32) into a
+/// column of `dtype` through the checked NumPy layout; `None` when the array does not
+/// hold `dtype` natively.
+fn native_numeric_column(v: &Bound<'_, PyAny>, dtype: DType) -> PyResult<Option<Column>> {
+    Ok(match dtype {
+        DType::F64 => numpy_input::<f64>(v)?.map(|a| a.into_vec().map(Column::f64)).transpose()?,
+        DType::F32 => numpy_input::<f32>(v)?.map(|a| a.into_vec().map(Column::f32)).transpose()?,
+        DType::I64 => numpy_input::<i64>(v)?.map(|a| a.into_vec().map(Column::i64)).transpose()?,
+        DType::I32 => numpy_input::<i32>(v)?.map(|a| a.into_vec().map(Column::i32)).transpose()?,
+        _ => unreachable!("a NumPy-native width is float64, float32, int64 or int32"), // LCOV_EXCL_LINE
+    })
 }
 
 /// Widen a signed NumPy dtype narrower than volas's smallest integer column.
@@ -668,41 +731,6 @@ fn unsigned_ndarray_column(array: &Bound<'_, PyUntypedArray>) -> PyResult<Column
         a.try_map("NumPy values", |x| i64::try_from(x).map_err(|_| int64_overflow()))?
     };
     Ok(Column::i64(values))
-}
-
-/// Non-ndarray array-like objects exposing a `dtype` attribute (`pandas.Series` /
-/// `Index`, custom array-likes): complex and timedelta raise, 1-D `object` lowers once
-/// via an exact `PyList` from `tolist()` into Stage 2, and unsigned array-likes convert
-/// once via `numpy.asarray` to a 1-D unsigned ndarray widened by [`unsigned_ndarray_column`].
-fn array_like_kind_column(v: &Bound<'_, PyAny>, rank: Option<usize>, depth: CoerceDepth) -> PyResult<Option<Column>> {
-    let Some(kind) = crate::array_like::dtype_kind(v)? else { return Ok(None) };
-    let Some(_size) = v.getattr("dtype")?.getattr_opt("itemsize")? else { return Ok(None) };
-    match kind {
-        b'c' => Err(no_complex_dtype()),
-        b'm' => Err(no_timedelta_dtype()),
-        b'O' if rank != Some(1) => Err(column_rank_error()),
-        b'O' => {
-            admit_cells(declared_cells(v)?, LIST_SLOT, "NumPy values")?;
-            let raw = v.call_method0("tolist")?;
-            let list = expect_list(&raw, "tolist()")?;
-            list_to_column_at(list, depth.descend()?).map(Some)
-        }
-        b'u' => {
-            admit_cells(declared_cells(v)?, 8, "NumPy values")?;
-            let raw = v.py().import("numpy")?.call_method1("asarray", (v,))?;
-            let array = raw.cast::<PyUntypedArray>()?;
-            if array.ndim() != 1 {
-                return Err(column_rank_error());
-            }
-            if array.dtype().kind() != b'u' {
-                return Err(PyTypeError::new_err(
-                    "unsigned array-like must convert to a 1-D unsigned NumPy array",
-                ));
-            }
-            unsigned_ndarray_column(array).map(Some)
-        }
-        _ => Ok(None),
-    }
 }
 
 pub(crate) fn no_complex_dtype() -> PyErr {

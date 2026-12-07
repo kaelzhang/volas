@@ -142,6 +142,18 @@ def _run_guarded(body: str, *, rss_limit_mib: int = 512, timeout: float = 60.0) 
             "pdf = pd.DataFrame(index=pd.Index(fa, copy=False))\n",
         ),
         (
+            "sparse_int64_index_only",
+            "n = H // 8 + 1000\n"
+            "sa = pd.arrays.SparseArray(np.empty(0, dtype=np.int64), sparse_index=IntIndex(n, np.empty(0, dtype=np.int32)), fill_value=0)\n"
+            "pdf = pd.DataFrame(index=pd.Index(sa))\n",
+        ),
+        (
+            "integer_array_index_only",
+            "n = H // 8 + 1000\n"
+            "ia = pd.arrays.IntegerArray(np.broadcast_to(np.int64(1), (n,)), np.broadcast_to(False, (n,)))\n"
+            "pdf = pd.DataFrame(index=pd.Index(ia, copy=False))\n",
+        ),
+        (
             "sparse_column_plus_broadcast_index",
             "n = int(H * 0.08)\n"
             "sa = pd.arrays.SparseArray(np.empty(0, dtype=np.float64), sparse_index=IntIndex(n, np.empty(0, dtype=np.int32)), fill_value=0.0)\n"
@@ -159,6 +171,40 @@ def test_from_pandas_extension_and_index_over_host_refused_before_allocating(cas
     float_index = case_name in ("sparse_float64_index_only", "floating_array_index_only")
     refusal = "RAISED TypeError: cannot use a float64 column as an index" if float_index else "RAISED MemoryError:"
     assert out.startswith(refusal), f"{case_name}: {out}"
+
+
+# An index that can label rows but alone exceeds the host is refused by admission before
+# it is read, on both frame paths.
+_LABEL_INDEX_OVER_HOST = {
+    "sparse_int64": "sa = pd.arrays.SparseArray(np.empty(0, dtype=np.int64), "
+    "sparse_index=IntIndex(H // 8 + 1000, np.empty(0, dtype=np.int32)), fill_value=0)\n"
+    "idx = pd.Index(sa)\n",
+    "integer_array": "n = H // 8 + 1000\n"
+    "idx = pd.Index(pd.arrays.IntegerArray(np.broadcast_to(np.int64(1), (n,)), np.broadcast_to(False, (n,))), copy=False)\n",
+}
+
+
+@pytest.mark.parametrize("case_name", sorted(_LABEL_INDEX_OVER_HOST))
+@pytest.mark.parametrize("call", [
+    "volas.DataFrame.from_pandas(pd.DataFrame(index=idx))",
+    "volas.DataFrame({}, index=idx)",
+])
+def test_a_label_index_alone_over_host_is_refused_before_allocating(case_name, call):
+    out, _ = _run_guarded(_LABEL_INDEX_OVER_HOST[case_name] + f"run(lambda: {call})\n", rss_limit_mib=512)
+    assert out.startswith("RAISED MemoryError:"), f"{case_name}: {out}"
+
+
+# A column no volas dtype holds is refused from its dtype before the columns ahead of it
+# are read: none of the 1 GiB first column is ever written.
+@pytest.mark.parametrize("refused", ["np.zeros(2, 'c16')", "np.zeros(2, 'm8[s]')", "np.zeros(2, 'S1')", "np.zeros(2, 'V4')"])
+def test_a_column_with_no_volas_dtype_is_refused_before_earlier_columns_are_read(refused):
+    body = (
+        "first = np.broadcast_to(np.float64(1.0), (2**27,))\n"
+        f"run(lambda: volas.DataFrame({{'a': first, 'b': {refused}}}))\n"
+    )
+    out, peak = _run_guarded(body, rss_limit_mib=512)
+    assert out.startswith("RAISED TypeError:"), out
+    assert peak < 512 << 20
 
 
 def test_from_pandas_sparse_integer_and_other_extension_columns_roundtrip():

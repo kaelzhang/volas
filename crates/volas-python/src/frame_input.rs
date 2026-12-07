@@ -13,6 +13,7 @@ use volas_core::{Column, DType};
 
 use crate::coerce::{ndarray_method, normalize_list_cell, pyany_to_column, CastTarget, CoerceDepth};
 use crate::masked_array::MaskedArrayPlan;
+use crate::materializes::Materializes;
 use crate::sequence::{
     admit_cells, declared_cells, declared_len, inspect_str_iter_bytes, is_sequence,
     str_column_bytes, LIST_SLOT,
@@ -28,18 +29,23 @@ pub(crate) struct ColumnBudget {
     pub(crate) peak: u128,
     /// Bytes retained by the materialized [`Column`] (`0` when borrowed from a `Series`).
     pub(crate) retained: u128,
-    /// Known output [`DType`] when determinable without expanding the input.
-    pub(crate) dtype: Option<DType>,
+    /// What the input materializes to, decided before any value is read.
+    pub(crate) materializes: Materializes,
     /// `true` when the input shares an existing `volas.Series` buffer.
     pub(crate) borrowed: bool,
 }
 
 impl ColumnBudget {
     pub(crate) const ZERO: Self =
-        Self { rows: 0, peak: 0, retained: 0, dtype: None, borrowed: false };
+        Self { rows: 0, peak: 0, retained: 0, materializes: Materializes::Undecided, borrowed: false };
 
-    pub(crate) fn owned(rows: usize, peak: u128, retained: u128, dtype: Option<DType>) -> Self {
-        Self { rows, peak: peak.max(retained), retained, dtype, borrowed: false }
+    pub(crate) fn owned(rows: usize, peak: u128, retained: u128, materializes: Materializes) -> Self {
+        Self { rows, peak: peak.max(retained), retained, materializes, borrowed: false }
+    }
+
+    /// The dtype the input materializes to, when decided before reading it.
+    pub(crate) fn dtype(self) -> Option<DType> {
+        self.materializes.dtype()
     }
 
     pub(crate) fn index_peak(self) -> u128 {
@@ -47,14 +53,25 @@ impl ColumnBudget {
         self.peak.max(self.retained.saturating_add(widening))
     }
 
-    /// Refuse an index input whose known dtype can label no row ([`DType::check_label`]),
-    /// before a value of it is read.
-    pub(crate) fn check_label(self) -> PyResult<()> {
-        self.dtype.map_or(Ok(()), |dtype| dtype.check_label().map_err(pyerr))
+    /// Refuse an index input that has no volas dtype, or whose dtype can label no row
+    /// ([`DType::check_label`]), before a value of it is read.
+    pub(crate) fn check_index(self) -> PyResult<()> {
+        self.materializes.refuse()?;
+        self.dtype().map_or(Ok(()), |dtype| dtype.check_label().map_err(pyerr))
+    }
+
+    /// Refuse a column input that has no volas dtype, or whose dtype `cast` does not
+    /// take ([`CastTarget::check`]), before a value of it is read.
+    pub(crate) fn check_column(self, cast: Option<CastTarget>) -> PyResult<()> {
+        self.materializes.refuse()?;
+        match (cast, self.dtype()) {
+            (Some(target), Some(dtype)) => target.check(dtype),
+            _ => Ok(()),
+        }
     }
 
     pub(crate) fn index_widening_bytes(self) -> u128 {
-        if self.dtype == Some(DType::I32) { (self.rows as u128).saturating_mul(8) } else { 0 }
+        if self.dtype() == Some(DType::I32) { (self.rows as u128).saturating_mul(8) } else { 0 }
     }
 }
 
@@ -69,35 +86,6 @@ pub(crate) trait ColumnPlan: Sized {
 
     /// Materialize the column following the exact plan inspected at construction.
     fn build(self, max_bytes: u64) -> PyResult<Column>;
-}
-
-/// Retained byte footprint of a typed 1-D array with NumPy dtype `(kind, itemsize)`.
-pub(crate) fn numpy_kind_bytes(kind: u8, itemsize: usize, len: usize) -> u128 {
-    let n = len as u128;
-    match kind {
-        b'c' | b'm' | b'S' | b'V' => 0,
-        b'f' | b'i' => n.saturating_mul(if itemsize == 4 { 4 } else { 8 }),
-        b'u' | b'M' => n.saturating_mul(8),
-        b'U' | b'T' => n
-            .saturating_add(1)
-            .saturating_mul(8)
-            .saturating_add(n.saturating_mul(itemsize as u128)),
-        _ => n,
-    }
-}
-
-/// Known volas [`DType`] produced by a NumPy dtype `(kind, itemsize)`.
-pub(crate) fn numpy_kind_dtype(kind: u8, itemsize: usize) -> Option<DType> {
-    match (kind, itemsize) {
-        (b'f', 4) => Some(DType::F32),
-        (b'f', _) => Some(DType::F64),
-        (b'i', 4) => Some(DType::I32),
-        (b'i', _) | (b'u', _) => Some(DType::I64),
-        (b'b', _) => Some(DType::Bool),
-        (b'M', _) => Some(DType::Datetime),
-        (b'U' | b'T', _) => Some(DType::Utf8),
-        _ => None,
-    }
 }
 
 /// Guaranteed lower-bound retained bytes for a sequence of `len` Python objects given its
@@ -128,11 +116,11 @@ fn sequence_budget<'py>(
 ) -> PyResult<ColumnBudget> {
     let (bytes, dtype) = if first.as_ref().is_some_and(|x| x.is_none() || x.is_instance_of::<PyString>()) {
         match inspect_str_iter_bytes(len, items)? {
-            Some(str_bytes) => (str_bytes, Some(DType::Utf8)),
-            None => (sequence_min_bytes(len, first.as_ref()), None),
+            Some(str_bytes) => (str_bytes, Materializes::To(DType::Utf8)),
+            None => (sequence_min_bytes(len, first.as_ref()), Materializes::Undecided),
         }
     } else {
-        (sequence_min_bytes(len, first.as_ref()), None)
+        (sequence_min_bytes(len, first.as_ref()), Materializes::Undecided)
     };
     Ok(ColumnBudget::owned(len, bytes, bytes, dtype))
 }
@@ -200,15 +188,16 @@ impl<'py> PyColumnPlan<'py> {
             let dtype = array.dtype();
             let kind = dtype.kind();
             let itemsize = dtype.itemsize();
+            let materializes = Materializes::numpy(kind, itemsize);
             let (retained, list_slot) = if kind == b'O' {
                 (object_array_min_bytes(array, len)?, true)
             } else {
                 let is_listed = matches!(kind, b'U' | b'T') || (kind == b'f' && itemsize != 4 && itemsize != 8);
-                (numpy_kind_bytes(kind, itemsize, len), is_listed)
+                (materializes.retained_bytes(itemsize, len), is_listed)
             };
             let list_bytes = if list_slot { (len as u128).saturating_mul(LIST_SLOT as u128) } else { 0 };
             let peak = retained.saturating_add(list_bytes);
-            let budget = ColumnBudget::owned(len, peak, retained, numpy_kind_dtype(kind, itemsize));
+            let budget = ColumnBudget::owned(len, peak, retained, materializes);
             return Ok(Self::PlainNdarray { v: v.clone(), len, list_slot, budget });
         }
         if let Ok(list) = v.cast_exact::<PyList>() {
@@ -230,23 +219,23 @@ impl<'py> PyColumnPlan<'py> {
             return Ok(Self::Pandas(plan));
         }
         if let Some(len) = declared_cells(v)? {
-            if let Some(kind) = crate::array_like::dtype_kind(v)? {
-                let itemsize = v
-                    .getattr("dtype")?
-                    .getattr_opt("itemsize")?
-                    .and_then(|s| s.extract::<usize>().ok())
-                    .unwrap_or(8);
-                let retained = if kind == b'O' {
+            if let Some(materializes) = Materializes::array_like(v)? {
+                let retained = if materializes == Materializes::Undecided {
                     (len as u128).saturating_mul(LIST_SLOT as u128)
                 } else {
-                    numpy_kind_bytes(kind, itemsize, len)
+                    let itemsize = v
+                        .getattr("dtype")?
+                        .getattr_opt("itemsize")?
+                        .and_then(|s| s.extract::<usize>().ok())
+                        .unwrap_or(8);
+                    materializes.retained_bytes(itemsize, len)
                 };
-                let budget = ColumnBudget::owned(len, retained, retained, numpy_kind_dtype(kind, itemsize));
+                let budget = ColumnBudget::owned(len, retained, retained, materializes);
                 return Ok(Self::ArrayLike { v: v.clone(), len, budget });
             }
             if is_sequence(v)? {
                 let bytes = len as u128;
-                return Ok(Self::Generic { v: v.clone(), budget: ColumnBudget::owned(len, bytes, bytes, None) });
+                return Ok(Self::Generic { v: v.clone(), budget: ColumnBudget::owned(len, bytes, bytes, Materializes::Undecided) });
             }
         }
         Ok(Self::Generic { v: v.clone(), budget: ColumnBudget::ZERO })
@@ -260,7 +249,7 @@ impl ColumnPlan for PyColumnPlan<'_> {
                 rows: col.len(),
                 peak: 0,
                 retained: 0,
-                dtype: Some(col.dtype()),
+                materializes: Materializes::To(col.dtype()),
                 borrowed: true,
             },
             Self::Masked(plan) => plan.budget(),
@@ -268,7 +257,7 @@ impl ColumnPlan for PyColumnPlan<'_> {
             Self::Arrow { rows, .. } => ColumnBudget { rows: *rows, ..ColumnBudget::ZERO },
             Self::Range { len, .. } => {
                 let bytes = (*len as u128).saturating_mul(8);
-                ColumnBudget::owned(*len, bytes, bytes, Some(DType::I64))
+                ColumnBudget::owned(*len, bytes, bytes, Materializes::range(*len))
             }
             Self::PlainNdarray { budget, .. }
             | Self::ArrayLike { budget, .. }
@@ -318,7 +307,7 @@ impl ColumnPlan for PyColumnPlan<'_> {
 
 /// Two-phase cumulative admission and materialization across all planned columns, an
 /// optional planned index (`extra`), and an optional target `dtype=` cast — after the
-/// refusals the known dtypes decide ([`ColumnBudget::check_label`], [`CastTarget::check`]):
+/// refusals the dtypes decide ([`ColumnBudget::check_index`], [`ColumnBudget::check_column`]):
 /// - Phase 1 admits any single over-host input via its own zero-allocation `admit_single`,
 ///   then computes and admits the exact sequential peak across building each column,
 ///   building `extra`, and casting to `cast_target` before column 0 allocates.
@@ -329,15 +318,14 @@ pub(crate) fn materialize_plans<P: ColumnPlan, E: ColumnPlan>(
     extra: Option<&E>,
     cast_target: Option<CastTarget>,
 ) -> PyResult<(Vec<Column>, u128)> {
-    // Refusals the dtypes alone decide come before any admission or value: an index
-    // dtype that labels no row, a column dtype the cast does not take.
+    // Refusals the dtypes alone decide come before any admission or value: an input
+    // with no volas dtype, an index dtype that labels no row, a column dtype the cast
+    // does not take.
     if let Some(item) = extra {
-        item.budget().check_label()?;
+        item.budget().check_index()?;
     }
-    if let Some(target) = cast_target {
-        for plan in &plans {
-            plan.budget().dtype.map_or(Ok(()), |dtype| target.check(dtype))?;
-        }
+    for plan in &plans {
+        plan.budget().check_column(cast_target)?;
     }
     let cast_target = cast_target.map(CastTarget::target_dtype);
     let host = u128::from(volas_core::host_memory());
@@ -373,7 +361,7 @@ pub(crate) fn materialize_plans<P: ColumnPlan, E: ColumnPlan>(
     if let Some(target) = cast_target {
         let mut cast_live = prefix_retained.saturating_add(extra_retained);
         for b in &budgets {
-            if b.dtype != Some(target) {
+            if b.dtype() != Some(target) {
                 let target_bytes = if target == volas_core::DType::Utf8 {
                     volas_core::BufferKind::StrColumn {
                         rows: b.rows,

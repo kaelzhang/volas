@@ -10,11 +10,9 @@ use pyo3::types::{PyDict, PyFloat, PyList};
 use volas_core::{Column, ColumnView, DType, DataFrame, Index, IndexKind, Series, Tz, Validity};
 
 use crate::coerce::{expect_list, list_to_column, missing_flags};
-use crate::frame_input::{
-    materialize_plans, numpy_kind_bytes, numpy_kind_dtype, object_array_min_bytes, ColumnBudget,
-    ColumnPlan,
-};
+use crate::frame_input::{materialize_plans, object_array_min_bytes, ColumnBudget, ColumnPlan};
 use crate::masked_array::{read_masked_arrays, MaskedLayout};
+use crate::materializes::Materializes;
 use crate::sequence::{admit_cells, declared_cells, masked_str_column_from_list, LIST_SLOT};
 #[allow(unused_imports)]
 use crate::*;
@@ -224,7 +222,7 @@ pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>) -> PyRes
             let eb = plan.budget();
             volas_core::admit_bytes(eb.rows, used.saturating_add(eb.index_peak()), "frame input bytes")
                 .map_err(pyerr)?;
-            let typed_datetime = eb.dtype == Some(DType::Datetime);
+            let typed_datetime = eb.dtype() == Some(DType::Datetime);
             let available = u128::from(volas_core::host_memory()).saturating_sub(used);
             let col = plan.build(available as u64)?;
             let zone = if typed_datetime { crate::convert::labels_zone(&idx)? } else { None };
@@ -385,7 +383,7 @@ impl<'py> PandasColumnPlan<'py> {
         // 1. datetime (naive or tz-aware) -> UTC instants via `.values`.
         if ctx.types.call_method1("is_datetime64_any_dtype", (&dtype,))?.extract::<bool>()? {
             let bytes = n.saturating_mul(8);
-            let budget = ColumnBudget::owned(len, bytes, bytes, Some(DType::Datetime));
+            let budget = ColumnBudget::owned(len, bytes, bytes, Materializes::To(DType::Datetime));
             if dtype.is_instance(&ctx.arrow_dtype_cls)? {
                 let array = obj.getattr_opt("array")?.unwrap_or_else(|| obj.clone());
                 return Ok(Self::ArrowDatetime { array, budget });
@@ -404,7 +402,7 @@ impl<'py> PandasColumnPlan<'py> {
                 let layout = MaskedLayout::from_dtype(d.kind(), d.itemsize());
                 let dlen = data.len();
                 let retained = layout.retained_bytes(dlen);
-                let budget = ColumnBudget::owned(dlen, retained, retained, layout.output_dtype());
+                let budget = ColumnBudget::owned(dlen, retained, retained, Materializes::numpy(d.kind(), d.itemsize()));
                 return Ok(Self::BaseMasked { data, mask, layout, budget });
             }
 
@@ -428,7 +426,7 @@ impl<'py> PandasColumnPlan<'py> {
                     let peak = n
                         .saturating_mul(2u128.saturating_add(LIST_SLOT as u128))
                         .saturating_add(retained);
-                    let budget = ColumnBudget::owned(len, peak, retained, Some(kind.dtype()));
+                    let budget = ColumnBudget::owned(len, peak, retained, Materializes::To(kind.dtype()));
                     return Ok(Self::MaskedList { obj: obj.clone(), declared, kind, budget });
                 }
             }
@@ -437,27 +435,25 @@ impl<'py> PandasColumnPlan<'py> {
             // `to_numpy()` allocates a dense NumPy array alongside the output column.
             // Note: pandas `SparseArray.to_numpy()` widens narrow/i32 integer subtypes
             // to `int64`, so integer subtypes allocate 8 B/elem in both buffers.
-            let (src_bytes, retained, out_dt) = match resolve_numpy_descr(&dtype)? {
+            let (src_bytes, retained, out) = match resolve_numpy_descr(&dtype)? {
                 Some(descr) => {
                     let widen_sparse_int = is_sparse && matches!(descr.kind(), b'i' | b'u');
                     let src_width = if widen_sparse_int { 8 } else { descr.itemsize().max(1) };
                     let src = n.saturating_mul(src_width as u128);
-                    let (ret, out_dt) = if widen_sparse_int {
-                        (n.saturating_mul(8), Some(DType::I64))
+                    let (ret, out) = if widen_sparse_int {
+                        (n.saturating_mul(8), Materializes::To(DType::I64))
                     } else if descr.kind() == b'O' {
-                        (n.saturating_mul(LIST_SLOT as u128), None)
+                        (n.saturating_mul(LIST_SLOT as u128), Materializes::Undecided)
                     } else {
-                        (
-                            numpy_kind_bytes(descr.kind(), descr.itemsize(), len),
-                            numpy_kind_dtype(descr.kind(), descr.itemsize()),
-                        )
+                        let out = Materializes::numpy(descr.kind(), descr.itemsize());
+                        (out.retained_bytes(descr.itemsize(), len), out)
                     };
-                    (src, ret, out_dt)
+                    (src, ret, out)
                 }
-                None => (n.saturating_mul(8), n.saturating_mul(8), None),
+                None => (n.saturating_mul(8), n.saturating_mul(8), Materializes::Undecided),
             };
             let peak = src_bytes.saturating_add(retained);
-            let budget = ColumnBudget::owned(len, peak, retained, out_dt);
+            let budget = ColumnBudget::owned(len, peak, retained, out);
             return Ok(Self::ToNumpy { obj: obj.clone(), budget });
         }
 
@@ -474,18 +470,15 @@ impl<'py> PandasColumnPlan<'py> {
             };
             let peak = n.saturating_mul(2 * LIST_SLOT as u128).saturating_add(retained);
             let empty_index = is_index && len == 0;
-            let budget = ColumnBudget::owned(len, peak, retained, empty_index.then_some(DType::Utf8));
+            let out = if empty_index { Materializes::To(DType::Utf8) } else { Materializes::Undecided };
+            let budget = ColumnBudget::owned(len, peak, retained, out);
             return Ok(Self::ObjectList { obj: obj.clone(), declared, budget, empty_index });
         }
 
         // 4. Native NumPy dtype -> zero-copy `to_numpy()` + typed column conversion.
-        let retained = numpy_kind_bytes(descr.kind(), descr.itemsize(), len);
-        let budget = ColumnBudget::owned(
-            len,
-            retained,
-            retained,
-            numpy_kind_dtype(descr.kind(), descr.itemsize()),
-        );
+        let out = Materializes::numpy(descr.kind(), descr.itemsize());
+        let retained = out.retained_bytes(descr.itemsize(), len);
+        let budget = ColumnBudget::owned(len, retained, retained, out);
         Ok(Self::ToNumpy { obj: obj.clone(), budget })
     }
 }

@@ -188,10 +188,11 @@ fn to_datetime(obj: &Bound<'_, PyAny>, unit: &str, format: Option<&str>) -> PyRe
         None => {
             let plan = PyColumnPlan::inspect(obj)?;
             let b = plan.budget();
+            b.materializes.refuse()?;
             if b.peak > u128::from(volas_core::host_memory()) {
                 plan.admit_single()?;
             }
-            if b.dtype != Some(volas_core::DType::Datetime) {
+            if b.dtype() != Some(volas_core::DType::Datetime) {
                 let output_bytes = (b.rows as u128).saturating_mul(8);
                 let peak = b.peak.max(b.retained.saturating_add(output_bytes));
                 volas_core::admit_bytes(b.rows, peak, "datetime values").map_err(pyerr)?;
@@ -462,6 +463,7 @@ fn volas_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 mod frame_input;
 mod masked_array;
+mod materializes;
 mod numpy_array;
 mod numpy_input;
 mod numpy_export;
