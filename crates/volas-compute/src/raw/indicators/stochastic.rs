@@ -392,17 +392,29 @@ pub fn stochrsi_fastk_with(close: &[f64], rsi_period: usize, fastk_period: usize
 
 /// StochRSI's raw K from the already computed RSI line, shared with state capture.
 pub fn stochrsi_from_rsi(rsi: &[f64], fastk_period: usize) -> Vec<f64> {
-    stochrsi_k(rsi, fastk_period, None, 0).expect("unchecked stochastic storage")
+    stochrsi_k(rsi, fastk_period, None, 0, false).expect("unchecked stochastic storage")
 }
 
 /// Compute raw K with buffers redeemed from the directive that owns the RSI line.
 pub fn try_stochrsi_from_rsi(
     rsi: &[f64], fastk_period: usize, workspace: AdmittedWorkspace, live_bytes: u128,
 ) -> volas_core::Result<Vec<f64>> {
-    stochrsi_k(rsi, fastk_period, Some(workspace), live_bytes)
+    stochrsi_k(rsi, fastk_period, Some(workspace), live_bytes, false)
 }
 
-fn stochrsi_k(rsi: &[f64], period: usize, workspace: Option<AdmittedWorkspace>, live_bytes: u128) -> volas_core::Result<Vec<f64>> {
+/// Compute K while the cache still holds RSI values and checkpoint words.
+/// Write K directly from each window to avoid keeping a second extrema column.
+#[doc(hidden)]
+pub fn try_stochrsi_cache_values(
+    rsi: &[f64], period: usize, workspace: AdmittedWorkspace, live_bytes: u128,
+) -> volas_core::Result<Vec<f64>> {
+    stochrsi_k(rsi, period, Some(workspace), live_bytes, true)
+}
+
+fn stochrsi_k(
+    rsi: &[f64], period: usize, workspace: Option<AdmittedWorkspace>, live_bytes: u128,
+    capture: bool,
+) -> volas_core::Result<Vec<f64>> {
     let n = rsi.len();
     let mut out = match &workspace {
         Some(workspace) => workspace.alloc_vec(n, live_bytes)?,
@@ -418,7 +430,17 @@ fn stochrsi_k(rsi: &[f64], period: usize, workspace: Option<AdmittedWorkspace>, 
         return Ok(out);
     }
     let capacity = out.capacity();
-    fill_stoch_from_extrema::<true>([tail, tail, tail], period, &mut out[start..], capacity, workspace, live_bytes)?;
+    if let Some(workspace) = workspace.as_ref().filter(|_| capture) {
+        let mut suffix = workspace.alloc_vec(period, live_bytes + capacity as u128 * 8)?;
+        suffix.resize(period, (f64::NEG_INFINITY, f64::INFINITY));
+        let out_tail = &mut out[start..];
+        kernels::rolling_extrema(tail, tail, period, &mut suffix, |row, max, min| {
+            out_tail[row] = fastk_value::<true>(tail[row], max, min);
+        });
+        missing::blank_windows(out_tail, tail, period);
+    } else {
+        fill_stoch_from_extrema::<true>([tail, tail, tail], period, &mut out[start..], capacity, workspace, live_bytes)?;
+    }
     Ok(out)
 }
 

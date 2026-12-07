@@ -98,6 +98,7 @@ def _run_guarded(
                             err_msg=expr,
                         )
                     assert source.read(1) == b""
+                print("CACHE_MATCHES")
             if os.name == "posix":
                 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
             """
@@ -143,6 +144,7 @@ def _run_guarded(
 
 def _assert_guarded(
     env: dict[str, str], body: str, case: str, *, max_cache_extra: int | None = None,
+    cache_margin_percent: int = 0,
 ) -> None:
     # Give recompute and cache execution the same RSS limit in fresh processes.
     # Compare every cell without keeping both results and the cached states live.
@@ -151,7 +153,7 @@ def _assert_guarded(
         for reference in (True, False):
             mode = "full recompute" if reference else "cache"
             rc, stdout, stderr, peak, killed = _run_guarded(
-                body, os.path.join(directory, "values.u64"), reference, env
+                body, os.path.join(directory, "values.u64"), reference, env,
             )
             assert not killed, f"{case} {mode} exceeded RSS ceiling ({peak} bytes): {stderr}"
             assert rc == 0, f"{case} {mode} failed (rc={rc}): stdout={stdout!r} stderr={stderr!r}"
@@ -159,10 +161,17 @@ def _assert_guarded(
             print(f"{case} {mode} peak RSS={peak} bytes")
             if reference:
                 recompute_peak = peak
-            elif max_cache_extra is not None:
-                assert peak <= recompute_peak + max_cache_extra, (
-                    f"{case}: cache peak {peak} > recompute peak {recompute_peak} + {max_cache_extra}"
-                )
+            else:
+                if cache_margin_percent:
+                    assert "CACHE_MATCHES" in stdout.splitlines(), f"{case}: cache did not materialize"
+                    assert peak * 100 <= RSS_LIMIT_BYTES * (100 - cache_margin_percent), (
+                        f"{case}: cache peak {peak} leaves less than {cache_margin_percent}% "
+                        f"below the {RSS_LIMIT_BYTES}-byte ceiling"
+                    )
+                if max_cache_extra is not None:
+                    assert peak <= recompute_peak + max_cache_extra, (
+                        f"{case}: cache peak {peak} > recompute peak {recompute_peak} + {max_cache_extra}"
+                    )
 
 
 def test_cached_wide_kernel_recursive_directives_raise_memory_error(
@@ -187,7 +196,7 @@ def test_cached_wide_kernel_recursive_directives_raise_memory_error(
             volas.DataFrame.from_pandas(pd.DataFrame(index=pd.RangeIndex(rows))),
             f"{expr}",
         )
-        """, expr)
+        """, expr, cache_margin_percent=5 if expr.startswith("stochrsi.k:") else 0)
     _assert_guarded(watchdog_environment, """
         rows = 3_000_000
         marks = rows // 512

@@ -198,12 +198,17 @@ fn one_pass(df: Frame<'_>, node: &Ast, marks: &[usize], capture: AnchorPlan, per
     let Some(mut state) = super::initial_state::initial_state_in(df, node, head)? else { return Ok(None); };
     use super::prefix::Use::Preserve;
     // the head's values in front of the resumed rows, the last row after them
-    let head_frame = df.slice_data(0, head)?;
-    let head_values = crate::exec::evaluate_node(df.sliced(&head_frame), node.node())?;
+    let head_values = if cmd.name == "adx" && super::plan::direct_finite_inputs(df, &bc) {
+        let inputs = crate::operands::Operands::rows(df, bc.series, 0, head);
+        crate::exec::execute_inputs(&inputs, &bc)?
+    } else {
+        let head_frame = df.slice_data(0, head)?;
+        crate::exec::evaluate_node(df.sliced(&head_frame), node.node())?
+    };
     let mut values = into_f64(head_values)?;
     df.reserve(&mut values, h - head, "directive output values", size_of_val(marks) as u128)?;
     let mut from = head;
-    let mut points = super::state::FramedPoints::try_with_plan(marks.len(), capture.framed_reserve(), df.storage())?;
+    let mut points = super::state::FramedPoints::try_with_layout(marks.len(), capture.framed_reserve(), capture.uniform_width, df.storage())?;
     if marks.contains(&head) && (!periodic || super::state::seeded(node, &state)) { points.push(head, &state)?; }
     for end in marks.iter().copied().filter(|&end| end > head && end < h - 1) {
         let Some(next) = super::resume::resume_into(df, node, &state, from..end, df.origin(), Preserve, &mut values)? else { return Ok(None); };
