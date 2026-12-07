@@ -43,7 +43,9 @@ A NumPy array that supplies one column must be one-dimensional. Contiguous array
 are read directly and other strides are copied in logical order. A NumPy array
 inside a list of column values must be zero-dimensional. NumPy Unicode and
 `StringDType` arrays give string columns, and int8 and int16 arrays give int64
-columns, including when empty. NumPy byte-string and void arrays raise `TypeError`.
+columns, including when empty. NumPy byte-string and void arrays raise `TypeError`,
+and so do byte-string and void scalars, zero-dimensional arrays included, wherever
+a cell value is read.
 
 CSV escapes every field, including index labels, index names and column headers.
 The supported printf float formats `%f`, `%e`, `%g` (and their unsigned decimal precision forms)

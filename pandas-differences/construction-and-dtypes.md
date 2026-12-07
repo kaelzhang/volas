@@ -142,9 +142,12 @@ first — `arr / np.timedelta64(1, 's')` for float seconds, `arr.astype('int64')
 integer counts. A `Timestamp` still adds and subtracts a duration
 (`np.timedelta64`, `datetime.timedelta`, an integer nanosecond count), and the
 difference of two timestamps is an `np.timedelta64` scalar. NumPy byte-string
-and void arrays also raise `TypeError`, including when empty. Unicode and
-`StringDType` arrays keep their string type when empty, and int8 and int16
-arrays widen to int64.
+and void arrays also raise `TypeError`, including when empty, and so do their
+scalars (`np.bytes_`, `np.void` and zero-dimensional arrays, masked or not) as
+cells, fills, replacements, list values and operands. Unicode and `StringDType` arrays keep their
+string type when empty, and int8 and int16 arrays widen to int64.
+Zero-dimensional Unicode and `StringDType` arrays are text cells and are never
+read as numbers.
 
 ## Integer arguments
 
