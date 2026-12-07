@@ -199,7 +199,6 @@ def test_empty_32bit_series_and_unsupported_numpy_scalars():
     for bad in (
         np.bytes_(b"ab"),
         np.str_("ab"),
-        np.void((1,), dtype=[("a", "i4")]),
         "ab",
         object(),
     ):
@@ -207,6 +206,12 @@ def test_empty_32bit_series_and_unsupported_numpy_scalars():
             _ = s + bad
         with pytest.raises(TypeError, match="unsupported operand"):
             _ = s == bad
+    # a void scalar is of an element kind volas has no dtype for: refused as its array is
+    void = np.void((1,), dtype=[("a", "i4")])
+    with pytest.raises(TypeError, match="^NumPy byte-string and void arrays have no volas dtype$"):
+        _ = s + void
+    with pytest.raises(TypeError, match="^NumPy byte-string and void arrays have no volas dtype$"):
+        _ = s == void
 
     # Large uint64 keeps exact float64 fallback or raises TypeError when inexact
     s_i64 = DataFrame({"x": [0]})["x"]

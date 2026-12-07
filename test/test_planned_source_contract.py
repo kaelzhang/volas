@@ -35,6 +35,14 @@ def grown(source):
     return f'ValueError: {source} changed from {N} to {GROWN} rows after admission'
 
 
+def shrunk(source):
+    return f'ValueError: {source} changed from {N} to {N - 1} rows after admission'
+
+
+def converted(source, conversion, returned):
+    return f'ValueError: {source} {conversion} returned a {returned}, not the {"Arrow" if conversion == "__arrow_array__()" else "NumPy"} array it was admitted as'
+
+
 def retyped(source):
     return f'ValueError: {source} values changed dtype after admission'
 
@@ -95,6 +103,37 @@ col = Counts()
 '''
 
 
+STAMPS_LIKE = '''
+class Stamps:
+    """A six-row datetime64 array-like without `.values`, converted by `numpy.asarray`."""
+    dtype = np.dtype("M8[ns]")
+    ndim = 1
+    def __init__(self):
+        self.cells = np.arange(n).astype("M8[ns]")
+    def __len__(self):
+        return n
+    def __array__(self, dtype=None, copy=None):
+        return self.cells
+col = Stamps()
+'''
+
+CELLS = '''
+class Cells:
+    """A six-row sequence (no list or tuple): read once every input was priced."""
+    def __init__(self):
+        self.cells = list(range(n))
+    def __len__(self):
+        return len(self.cells)
+    def __getitem__(self, i):
+        return self.cells[i]
+col = Cells()
+'''
+
+MASK = 'np.ma.array(col.cells, mask=[1] + [0] * (n - 1))'
+
+ARROW_STAMPS = 'col = pd.Series(pd.array(pd.date_range("2020-01-01", periods=n), dtype=pd.ArrowDtype(pa.timestamp("ns"))))\n'
+
+
 def swapped(make, other):
     """A pandas object `make` whose backing manager becomes `other`'s once it was planned:
     the same object, of the same type."""
@@ -133,6 +172,14 @@ CONTRACT_CHANGES = {
     # an array-like's conversion: what `numpy.asarray` makes of it
     'array-like-converted-dtype': (UNSIGNED_LIKE + 'def change(): col.cells = np.arange(n, dtype="u8")',
                                    retyped('array-like')),
+    'array-like-converted-mask': (UNSIGNED_LIKE + f'def change(): col.cells = {MASK}',
+                                  converted('array-like', 'numpy.asarray()', 'numpy.ma.MaskedArray')),
+    'array-like-datetime-converted-mask': (STAMPS_LIKE + f'def change(): col.cells = {MASK}',
+                                           converted('array-like', 'numpy.asarray()', 'numpy.ma.MaskedArray')),
+    # a sequence read into the list its plan holds: the rows it was priced at
+    'sequence-rows-shrunk': (CELLS + 'def change(): col.cells.pop()', shrunk('sequence')),
+    'sequence-rows-grown': (CELLS + 'def change(): col.cells.append(0)',
+                            f'ValueError: sequence changed from {N} to more than {N} rows after admission'),
     # a list, read in place
     'list-rows': ('col = list(range(n))\ndef change(): col.append(0)', grown('Python list')),
     'list-text': ('col = ["a"] * n\ndef change(): col[:] = ["bb"] * n',
@@ -165,6 +212,15 @@ CONTRACT_CHANGES = {
                              grown('pandas Series')),
     'pandas-datetime-type': (OTHER_SERIES + 'col = pd.Series(pd.date_range("2020-01-01", periods=n, tz="UTC"))\n'
                              'def change(): col.__class__ = Other', typed('pandas Series')),
+    # a pandas Arrow datetime object read by `__arrow_array__()`
+    'pandas-arrow-datetime-dtype': (ARROW_STAMPS + 'def change(): col.array._pa_array = pa.chunked_array([pa.array(range(n))])',
+                                    retyped('pandas Series')),
+    'pandas-arrow-datetime-to-text': (ARROW_STAMPS + 'def change(): col.array._pa_array = pa.chunked_array([pa.array(["x" * 1000] * n)])',
+                                      retyped('pandas Series')),
+    'pandas-arrow-datetime-type': (ARROW_STAMPS + 'def change(): col.array._pa_array = col.array._pa_array.combine_chunks()',
+                                   converted('pandas Series', '__arrow_array__()', 'pyarrow.lib.TimestampArray')),
+    'pandas-arrow-datetime-rows': (ARROW_STAMPS + 'def change(): col.array._pa_array = pa.chunked_array([pa.array(range(n + 1), pa.timestamp("ns"))])',
+                                   grown('pandas Series')),
     # a pandas masked array read as its (values, mask) pair
     'pandas-masked-dtype': (swapped('pd.Series(pd.array([True] * n, dtype="boolean"))',
                                     'pd.Series(pd.array(list(range(n)), dtype="Int64"))'), retyped('pandas Series')),
@@ -210,6 +266,79 @@ def test_a_to_numpy_layout_its_missing_cells_decide_is_built(values, dtype):
     assert outcome(setup) == f"built 6 {{'a': '{dtype}'}}"
 
 
+# -- a sequence yields the rows it was priced at --------------------------------------------------
+
+SHORT = '''
+class Short:
+    """A sequence declaring six rows whose iteration yields five."""
+    def __len__(self):
+        return n
+    def __getitem__(self, i):
+        return i
+    def __iter__(self):
+        return iter(range(n - 1))
+def change(): pass
+'''
+
+
+@pytest.mark.parametrize('build', ['volas.DataFrame({"a": Short(), "b": list(range(n))})', 'volas.DataFrame({"a": volas.to_datetime(Short())})'],
+                         ids=['frame', 'to_datetime'])
+def test_a_sequence_yielding_fewer_rows_than_it_declared_is_refused(build):
+    # refused when it is read, before any column is built
+    assert outcome(SHORT, build) == shrunk('sequence')
+
+
+# -- the layouts pandas' to_numpy() may produce for an extension dtype price it --------------------
+
+PRECISION = r'''
+import numpy as np, pandas as pd, pyarrow as pa, volas
+host, n = {host}, 1000
+class Unreadable:
+    """A float64 array-like of `rows` rows priced at eight bytes a row, refused (nothing
+    allocated: no sequence of values) when its column is built — a filler leaving the
+    frame `spare` bytes."""
+    dtype = np.dtype("float64")
+    ndim = 1
+    def __init__(self, rows):
+        self.rows = rows
+    def __len__(self):
+        return self.rows
+col = pd.Series({values})
+def admitted(spare):
+    try:
+        volas.DataFrame({{"f": Unreadable((host - spare) // 8), "a": col}})
+    except MemoryError:
+        return False
+    except TypeError:
+        return True
+    raise AssertionError("the filler is never built")
+low, high = 0, 1 << 20
+while high - low > 8:
+    mid = (low + high) // 2 // 8 * 8
+    low, high = (low, mid) if admitted(mid) else (mid, high)
+print(high, col.to_numpy().dtype)
+'''
+
+
+@pytest.mark.parametrize(('values', 'peak', 'produced'), [
+    # bool either way: one byte a cell for the values, one for the bool column
+    ('pd.arrays.SparseArray(np.zeros(n, bool))', 2, 'bool'),
+    # float32 either way (a missing cell is NaN): four bytes a cell, twice
+    ('pd.Categorical(np.arange(n, dtype=np.float32) % 3)', 8, 'float32'),
+    ('pd.array(np.arange(n, dtype=np.float32), dtype=pd.ArrowDtype(pa.float32()))', 8, 'float32'),
+    # int8, or int64 / float64 once a cell is filled or missing: eight bytes a cell, twice
+    ('pd.arrays.SparseArray(np.zeros(n, np.int8))', 16, 'int64'),
+    ('pd.Categorical(np.arange(n, dtype=np.int8) % 3)', 16, 'int8'),
+    # float32, or float64 once a cell is filled
+    ('pd.arrays.SparseArray(np.zeros(n, np.float32))', 16, 'float32'),
+], ids=['sparse-bool', 'categorical-float32', 'arrow-float32', 'sparse-int8', 'categorical-int8', 'sparse-float32'])
+def test_an_extension_column_is_priced_at_the_widest_layout_pandas_may_produce_for_its_dtype(values, peak, produced):
+    probe = PRECISION.format(host=_host_memory_bytes(), values=values)
+    done = subprocess.run([sys.executable, '-c', probe], capture_output=True, text=True, timeout=300, cwd=ROOT)
+    assert done.returncode == 0, (done.returncode, done.stderr[-800:])
+    assert done.stdout.split() == [str(peak * 1000), produced]
+
+
 # -- an unplanned datetime array-like's values ---------------------------------------------------
 
 @pytest.mark.parametrize(('values', 'returned'), [
@@ -221,6 +350,18 @@ def test_an_assigned_datetime_array_like_whose_values_are_no_datetime64_array_is
     setup = DATETIME_LIKE + f'col.values = {values}\ndf = volas.DataFrame({{"a": list(range(n))}})\ndef change(): pass'
     assert outcome(setup, 'df.__setitem__("b", col) or df') == (
         f"ValueError: a datetime64 array-like's .values returned {returned}, not a datetime64 NumPy array")
+
+
+@pytest.mark.parametrize(('like', 'refused'), [
+    (STAMPS_LIKE, "ValueError: a datetime64 array-like's numpy.asarray() returned a numpy.ma.MaskedArray of dtype "
+                  "datetime64[ns], not a datetime64 NumPy array"),
+    (UNSIGNED_LIKE, "ValueError: an unsigned array-like's numpy.asarray() returned a numpy.ma.MaskedArray of dtype "
+                    "uint32, not an unsigned NumPy array"),
+], ids=['datetime', 'unsigned'])
+def test_an_assigned_array_like_whose_array_is_masked_is_refused(like, refused):
+    # NumPy's `asarray` would drop the mask: refused as a masked `.values` is
+    setup = like + f'col.cells = {MASK}\ndf = volas.DataFrame({{"a": list(range(n))}})\ndef change(): pass'
+    assert outcome(setup, 'df.__setitem__("b", col) or df') == refused
 
 
 def test_an_assigned_datetime_array_like_is_built():
@@ -243,6 +384,12 @@ class Seq:
         if i >= rows:
             raise IndexError(i)
         return eval(made) if made else True
+class Gen(Seq):
+    """`Seq` whose iteration keeps the item it made in a local until it makes the next."""
+    def __iter__(self):
+        for i in range(rows):
+            item = eval(made) if made else True
+            yield item
 filler = np.broadcast_to(np.float64(0), ((host - spare) // 8,))
 tracemalloc.start()
 try:
@@ -279,12 +426,14 @@ def test_sequences_the_frame_cannot_hold_are_refused_before_they_are_read(build)
     assert peak < MIB, peak
 
 
-def test_the_objects_a_sequence_makes_are_held_to_the_frame_budget():
+@pytest.mark.parametrize('seq', ['Seq', 'Gen'], ids=['getitem', 'generator-local'])
+def test_the_objects_a_sequence_makes_are_held_to_the_frame_budget(seq):
     # a million floats the iteration makes (24 bytes each) beside a million list slots:
-    # the frame leaves room for half the floats, refused once they are made
+    # the frame leaves room for half the floats, refused once they are made — whatever
+    # else (a generator's local) still refers to each
     rows = 1_000_000
-    refused, peak = held('volas.DataFrame({"f": filler, "s": Seq()})', rows=rows, spare=rows + 8 * rows + 12 * rows,
-                         made='float(i)')
+    refused, peak = held(f'volas.DataFrame({{"f": filler, "s": {seq}()}})', rows=rows,
+                         spare=rows + 8 * rows + 12 * rows, made='float(i)')
     assert refused.startswith('MemoryError: cannot reserve '), refused
     assert peak < 24 * MIB, peak
 
@@ -306,6 +455,13 @@ def test_sequences_the_frame_holds_are_built(made):
 ], ids=['void', 'numpy-complex', 'complex', 'numpy-timedelta', 'timedelta'])
 def test_a_cell_of_an_unsupported_kind_is_refused_as_its_array_is(cells, refused):
     assert outcome(f'col = {cells}\ndef change(): pass') == refused
+
+
+@pytest.mark.parametrize('call', ['s.fillna(v)', 'df.fillna(v)', 's.replace(1.0, v)', 'df.replace(1.0, v)'])
+def test_a_void_scalar_is_refused_as_its_array_is(call):
+    setup = ('v = np.zeros(1, np.dtype((np.void, 2)))[0]\ndf = volas.DataFrame({"a": [1.0, None, 3.0, 4.0, 5.0, 6.0]})\n'
+             's = df["a"]\ndef change(): pass')
+    assert outcome(setup, call) == BYTES
 
 
 # -- unpickling prices strings without a UTF-8 copy of them ---------------------------------------
@@ -341,3 +497,12 @@ def test_unpickling_prices_strings_without_a_utf8_copy_of_them():
 def test_an_assigned_unsigned_array_like_is_built():
     setup = UNSIGNED_LIKE + 'df = volas.DataFrame({"a": list(range(n))})\ndef change(): pass'
     assert outcome(setup, 'df.__setitem__("b", col) or df') == "built 6 {'a': 'int64', 'b': 'int64'}"
+
+
+def test_an_index_given_to_a_built_frame_is_built_within_its_budget():
+    # a frame's `index=` is planned and built by the frame's budget, its build refusal
+    # propagated: an array-like declaring float64 that holds no values
+    setup = ('class Unreadable:\n    dtype = np.dtype("float64")\n    ndim = 1\n    def __len__(self):\n        return n\n'
+             'df = volas.DataFrame({"a": list(range(n))})\ndef change(): pass')
+    assert outcome(setup, 'volas.DataFrame(df, index=Unreadable())') == (
+        'TypeError: column values must be a 1-D numeric array, a list of numbers, or a list of strings')

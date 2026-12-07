@@ -7,6 +7,8 @@
 //! ([`FrameBudget`]: including temporary expansions, what plans hold, index
 //! construction, and any requested `dtype=` cast) before allocating, and then
 //! materializes directly from that same plan, its source verified against the contract.
+//!
+//! [`FrameBudget`]: crate::frame_budget::FrameBudget
 
 use numpy::{PyArray1, PyArrayDescr, PyArrayDescrMethods, PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyMemoryError, PyTypeError, PyValueError};
@@ -19,6 +21,7 @@ use crate::coerce::{
     column_rank_error, column_value_error, list_to_column, plain_ndarray_to_column, range_column,
     unsupported_kind_error, CoerceDepth, ValuesRoute,
 };
+use crate::frame_budget::HeldPeak;
 use crate::masked_array::MaskedArrayPlan;
 use crate::sequence::{
     admit_cells, declared_cells, declared_len, held_rows, is_binary_scalar, is_sequence, TextCells, LIST_SLOT,
@@ -64,6 +67,12 @@ impl ColumnBudget {
     pub(crate) fn index_widening_bytes(self) -> u128 {
         if self.dtype == Some(DType::I32) { (self.rows as u128).saturating_mul(8) } else { 0 }
     }
+
+    /// What an index of this budget retains once built: its labels, widened when they
+    /// are `int32`.
+    pub(crate) fn index_retained(self) -> u128 {
+        self.retained.max(self.index_widening_bytes())
+    }
 }
 
 /// The element layout a plan priced the values its route reads at, as NumPy
@@ -75,10 +84,10 @@ pub(crate) enum Layout {
     /// Exactly this layout: a NumPy array read in place, an array-like's declared dtype,
     /// what a conversion of a known dtype hands back.
     Exact(u8, usize),
-    /// Any layout of at most this item size: what a pandas extension array's
-    /// `to_numpy()` hands back, whose layout its missing cells decide (an integer
-    /// categorical with a missing cell is `float64`).
-    AtMost(usize),
+    /// Either layout: what a pandas extension array's `to_numpy()` hands back, the first
+    /// without a filled or missing cell, the second with one (an `int8` categorical with
+    /// a missing cell is `float64`).
+    Either((u8, usize), (u8, usize)),
 }
 
 impl Layout {
@@ -92,7 +101,7 @@ impl Layout {
         match self {
             Self::Any => true,
             Self::Exact(kind, itemsize) => now == Some((kind, itemsize)),
-            Self::AtMost(width) => now.is_some_and(|(_, itemsize)| itemsize <= width),
+            Self::Either(plain, filled) => now == Some(plain) || now == Some(filled),
         }
     }
 }
@@ -237,15 +246,21 @@ impl<'py> PlannedSource<'py> {
         values: &'a Bound<'v, PyAny>,
     ) -> PyResult<&'a Bound<'v, PyUntypedArray>> {
         if !values.is_exact_instance_of::<PyUntypedArray>() {
-            return Err(PyValueError::new_err(format!(
-                "{} {conversion} returned a {}, not the NumPy array it was admitted as",
-                self.source,
-                values.get_type().fully_qualified_name()?
-            )));
+            return Err(self.returned_other(conversion, values, "NumPy")?);
         }
         let array = values.cast::<PyUntypedArray>()?;
         self.check_array(array)?;
         Ok(array)
+    }
+
+    /// The refusal of what the conversion `conversion` of the source handed back,
+    /// `values`, once it is not the `kind` (`NumPy`, `Arrow`) array the contract reads.
+    pub(crate) fn returned_other(&self, conversion: &str, values: &Bound<'_, PyAny>, kind: &str) -> PyResult<PyErr> {
+        Ok(PyValueError::new_err(format!(
+            "{} {conversion} returned a {}, not the {kind} array it was admitted as",
+            self.source,
+            values.get_type().fully_qualified_name()?
+        )))
     }
 
     /// Admit a string column of `rows` rows holding `bytes` (offsets, text, validity),
@@ -277,117 +292,6 @@ pub(crate) type Planned<'a> = Option<&'a PlannedSource<'a>>;
 /// at another count; nothing to check without a plan.
 pub(crate) fn check_planned(planned: Planned, rows: usize) -> PyResult<()> {
     planned.map_or(Ok(()), |planned| planned.check_rows(rows))
-}
-
-/// The frame's budget — the one owner of its peak, the most bytes building it holds at
-/// once — and of what its plans may hold. Building a column holds what the columns built
-/// before it retain, its own peak, and what every input after it already holds
-/// ([`ColumnBudget::held`]: the list a sequence was read into lives from its planning to
-/// its build); building the index (after the columns) holds what every column retains
-/// and its own peak.
-pub(crate) struct FrameBudget {
-    columns: Vec<ColumnBudget>,
-    index: Option<ColumnBudget>,
-}
-
-/// The frame's peak as a plan being read holds `h` bytes: `max(with + h, without)` —
-/// the most bytes building an input holds while the plan holds them, and building any
-/// other.
-#[derive(Clone, Copy)]
-struct HeldPeak {
-    with: u128,
-    without: u128,
-    /// The frame's most rows (the count a refusal names).
-    rows: usize,
-}
-
-impl FrameBudget {
-    /// The budget of the frame of `columns` and `index`.
-    pub(crate) fn new(columns: Vec<ColumnBudget>, index: Option<ColumnBudget>) -> Self {
-        Self { columns, index }
-    }
-
-    /// The bytes building each column holds, then the index's.
-    fn terms(&self) -> (Vec<u128>, u128) {
-        let index_held = self.index.map_or(0, |index| index.held);
-        let mut later = self.columns.iter().fold(index_held, |held, b| held.saturating_add(b.held));
-        let mut built = 0u128;
-        let mut terms = Vec::with_capacity(self.columns.len());
-        for b in &self.columns {
-            later = later.saturating_sub(b.held);
-            terms.push(built.saturating_add(b.peak).saturating_add(later));
-            built = built.saturating_add(b.retained);
-        }
-        (terms, self.index.map_or(0, |index| built.saturating_add(index.index_peak())))
-    }
-
-    /// The frame's peak.
-    pub(crate) fn peak(&self) -> u128 {
-        let (terms, index) = self.terms();
-        terms.into_iter().fold(index, u128::max)
-    }
-
-    /// The bytes the columns retain once built.
-    pub(crate) fn retained(&self) -> u128 {
-        self.columns.iter().fold(0, |bytes, b| bytes.saturating_add(b.retained))
-    }
-
-    /// The most rows of an input (the count a refusal names).
-    pub(crate) fn rows(&self) -> usize {
-        self.columns.iter().chain(&self.index).map(|b| b.rows).max().unwrap_or(0)
-    }
-
-    /// Plan the frame of the columns `values` and the index `index`: every input is
-    /// priced first; then each sequence (no list, tuple, array or pandas object) is read
-    /// into the list its plan holds, refused — before it holds past them — once the
-    /// frame's peak with what it holds exceeds the host's physical memory (a
-    /// `MemoryError`, as the frame's own admission refuses it).
-    pub(crate) fn plan<'py>(
-        values: &[Bound<'py, PyAny>],
-        index: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<(Vec<PyColumnPlan<'py>>, Option<PyColumnPlan<'py>>)> {
-        let inspected = values.iter().map(PyColumnPlan::inspect).collect::<PyResult<Vec<_>>>()?;
-        let index = index.map(PyColumnPlan::inspect).transpose()?;
-        let mut frame = Self::new(
-            inspected.iter().map(Inspected::budget).collect(),
-            index.as_ref().map(Inspected::budget),
-        );
-        let mut columns = Vec::with_capacity(inspected.len());
-        for (at, input) in inspected.into_iter().enumerate() {
-            let plan = input.read(|| frame.held_peak(Some(at)))?;
-            frame.columns[at] = plan.budget();
-            columns.push(plan);
-        }
-        let index = index.map(|input| input.read(|| frame.held_peak(None))).transpose()?;
-        Ok((columns, index))
-    }
-
-    /// The frame's peak as the plan of column `at` (the index for `None`), not yet read,
-    /// holds what it reads: priced at the least it holds besides ([`HeldPeak`]).
-    fn held_peak(&self, at: Option<usize>) -> HeldPeak {
-        let mut frame = Self::new(self.columns.clone(), self.index);
-        let pending = match at {
-            Some(at) => &mut frame.columns[at],
-            None => frame.index.as_mut().expect("a pending index is planned"),
-        };
-        *pending = ColumnBudget { held: 0, peak: pending.retained, ..*pending };
-        let (terms, index) = frame.terms();
-        let most = |terms: &[u128]| terms.iter().copied().fold(0, u128::max);
-        let rows = self.rows();
-        match at {
-            // building it and every column before it, while it holds what it read
-            Some(at) => HeldPeak { with: most(&terms[..=at]), without: most(&terms[at + 1..]).max(index), rows },
-            None => HeldPeak { with: most(&terms).max(index), without: 0, rows },
-        }
-    }
-}
-
-impl HeldPeak {
-    /// Refuse the frame's peak as the plan holds `held` bytes.
-    fn hold(self, held: u128) -> PyResult<()> {
-        let bytes = self.with.saturating_add(held).max(self.without);
-        volas_core::admit_bytes(self.rows, bytes, "frame input bytes").map_err(pyerr)
-    }
 }
 
 /// One planned column / index input: inspected once, admitted before any allocation, and
@@ -578,16 +482,18 @@ pub(crate) enum PyColumnPlan<'py> {
 /// An input inspected while its frame is planned: its plan, or a sequence of declared
 /// rows — no list, tuple, array or pandas object — read only once every input of the
 /// frame was priced ([`FrameBudget::plan`]).
-enum Inspected<'py> {
+///
+/// [`FrameBudget::plan`]: crate::frame_budget::FrameBudget::plan
+pub(crate) enum Inspected<'py> {
     Planned(Box<PyColumnPlan<'py>>),
-    /// A sequence and the rows it declared.
+    /// A sequence and the rows it declared: the rows its contract holds it to.
     Pending(Bound<'py, PyAny>, usize),
 }
 
 impl<'py> Inspected<'py> {
     /// What the input is priced at: a pending sequence at the least it holds, a list
     /// slot a row.
-    fn budget(&self) -> ColumnBudget {
+    pub(crate) fn budget(&self) -> ColumnBudget {
         match self {
             Self::Planned(plan) => plan.budget(),
             Self::Pending(_, rows) => {
@@ -598,11 +504,12 @@ impl<'py> Inspected<'py> {
         }
     }
 
-    /// The input's plan: a pending sequence read, once, at most the rows it declares,
-    /// into the list its column is built from — a slot a cell, and the objects its
-    /// iteration made, each refused before it is kept once the frame's `peak` with them
-    /// exceeds the host's memory — its cells priced like a list's.
-    fn read(self, peak: impl FnOnce() -> HeldPeak) -> PyResult<PyColumnPlan<'py>> {
+    /// The input's plan: a pending sequence read, once, into the list its column is built
+    /// from — exactly the rows it declared (other rows refused as rows changed after
+    /// admission), a slot a cell and each item at its whole size, each refused before it
+    /// is kept once the frame's `peak` with them exceeds the host's memory
+    /// ([`held_rows`]) — its cells priced like a list's.
+    pub(crate) fn read(self, peak: impl FnOnce() -> HeldPeak) -> PyResult<PyColumnPlan<'py>> {
         match self {
             Self::Planned(plan) => Ok(*plan),
             Self::Pending(v, rows) => {
@@ -633,8 +540,8 @@ impl<'py> PyColumnPlan<'py> {
     /// whose extent is unknown before it is read (an array-like or sequence without a
     /// length: a column is a list or array of declared, equal length). A sequence is
     /// planned pending, priced at the least it holds — a list slot a row — until it is
-    /// read ([`PyColumnPlan::read_pending`]).
-    fn inspect(v: &Bound<'py, PyAny>) -> PyResult<Inspected<'py>> {
+    /// read ([`Inspected::read`]).
+    pub(crate) fn inspect(v: &Bound<'py, PyAny>) -> PyResult<Inspected<'py>> {
         Self::inspect_planned(v).map(|plan| match plan {
             Ok(plan) => Inspected::Planned(Box::new(plan)),
             Err(rows) => Inspected::Pending(v.clone(), rows),
@@ -859,105 +766,4 @@ impl ColumnPlan for PyColumnPlan<'_> {
             Self::Range { v, .. } => range_column(&v),
         }
     }
-}
-
-/// Two-phase cumulative admission and materialization across all planned columns, an
-/// optional planned index (`extra`), and an optional target `dtype=` cast:
-/// - Phase 1 admits any single over-host input via its own zero-allocation `admit_single`,
-///   then admits the frame's peak ([`FrameBudget`]: building each column while the
-///   inputs planned after it hold what they hold, building `extra`, casting to
-///   `cast_target`) before column 0 allocates.
-/// - Phase 2 materializes each column from its plan, tracking exact cumulative `used`
-///   bytes (returned for downstream index materialization and dtype casting); each
-///   column may take what the frame leaves it: the host's memory less what the columns
-///   built retain, what the columns after it are priced at, and what they and `extra`
-///   hold.
-pub(crate) fn materialize_plans<P: ColumnPlan, E: ColumnPlan>(
-    plans: Vec<P>,
-    extra: Option<&E>,
-    cast_target: Option<DType>,
-) -> PyResult<(Vec<Column>, u128)> {
-    let host = u128::from(volas_core::host_memory());
-    let mut budgets = Vec::with_capacity(plans.len());
-    for plan in &plans {
-        let b = plan.budget();
-        if b.peak > host {
-            plan.admit_single()?;
-        }
-        budgets.push(b);
-    }
-    let eb = match extra {
-        Some(item) => {
-            let eb = item.budget();
-            if eb.peak > host {
-                item.admit_single()?;
-            }
-            Some(eb)
-        }
-        None => None,
-    };
-    let (extra_held, extra_retained) = eb.map_or((0, 0), |eb| (eb.held, eb.retained.max(eb.index_widening_bytes())));
-    let frame = FrameBudget::new(budgets, eb);
-    let prefix_retained = frame.retained();
-    let mut max_peak = frame.peak();
-    let frame_rows = frame.rows();
-    let budgets = frame.columns;
-
-    if let Some(target) = cast_target {
-        let mut cast_live = prefix_retained.saturating_add(extra_retained);
-        for b in &budgets {
-            if b.dtype != Some(target) {
-                let target_bytes = if target == volas_core::DType::Utf8 {
-                    volas_core::BufferKind::StrColumn {
-                        rows: b.rows,
-                        spare_rows: 0,
-                        payload_bytes: b.rows as u128,
-                        spare_bytes: 0,
-                        validity: volas_core::ValiditySpec::None,
-                    }
-                    .bytes()
-                } else {
-                    volas_core::BufferKind::FixedColumn {
-                        dtype: target,
-                        rows: b.rows,
-                        spare: 0,
-                        validity: volas_core::ValiditySpec::None,
-                    }
-                    .bytes()
-                };
-                max_peak = max_peak.max(cast_live.saturating_add(target_bytes));
-                cast_live = if b.borrowed {
-                    cast_live.saturating_add(target_bytes)
-                } else {
-                    cast_live.saturating_sub(b.retained).saturating_add(target_bytes)
-                };
-            }
-        }
-    }
-
-    volas_core::admit_bytes(frame_rows, max_peak, "frame input bytes").map_err(pyerr)?;
-
-    let mut remaining = prefix_retained;
-    let mut held_later = budgets.iter().fold(extra_held, |held, b| held.saturating_add(b.held));
-    let mut used = 0u128;
-    let mut cols = Vec::with_capacity(plans.len());
-    for (plan, b) in plans.into_iter().zip(budgets) {
-        remaining = remaining.saturating_sub(b.retained);
-        held_later = held_later.saturating_sub(b.held);
-        volas_core::admit_bytes(b.rows, used.saturating_add(b.peak).saturating_add(held_later), "frame input bytes")
-            .map_err(pyerr)?;
-        let others = used.saturating_add(remaining).saturating_add(held_later).saturating_add(extra_retained);
-        let col = plan.build(host.saturating_sub(others) as u64)?;
-        if !b.borrowed {
-            used = used.saturating_add(col.storage_bytes());
-            volas_core::admit_bytes(
-                col.len(),
-                used.saturating_add(remaining).saturating_add(held_later).saturating_add(extra_retained),
-                "frame input bytes",
-            )
-            .map_err(pyerr)?;
-        }
-        cols.push(col);
-    }
-    Ok((cols, used))
 }

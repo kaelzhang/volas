@@ -143,11 +143,15 @@ Commit `df389c3` (`fix(python)!`).
   `object` or `string[python]` column) raises `ValueError` ("… values changed from P to
   B bytes after admission") when its text outgrew the price, and a source yielding past
   its admitted rows raises `ValueError` ("… changed from N to more than N rows after
-  admission") at the first extra item. A build executes the route its plan decided: an
+  admission") at the first extra item; a sequence yielding fewer rows than it declared
+  raises `ValueError` ("sequence changed from N to M rows after admission") when it is
+  read. A build executes the route its plan decided: an
   input read in place whose type changed meanwhile (an array whose `__class__` was
   reassigned) raises `ValueError` ("… changed type after admission"), as does a pandas
-  column whose `to_numpy()` (or a datetime input whose `.values`) hands back anything but
-  a NumPy array, and an input or conversion result of another dtype than planned ("…
+  column whose `to_numpy()` (or a datetime input whose `.values`, or an array-like whose
+  `__array__`) hands back anything but a NumPy array (a masked array included), a pandas
+  Arrow datetime column whose `__arrow_array__()` hands back another type than planned,
+  and an input or conversion result of another dtype than planned ("…
   values changed dtype after admission"); an Arrow array,
   masked array or pandas object an input turned into is not read. A sequence (other
   than a list or a tuple) is read once, before any column is built: an iteration that

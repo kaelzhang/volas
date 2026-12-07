@@ -178,7 +178,7 @@ fn parse_ff(float_format: Option<&str>) -> PyResult<Option<(Option<usize>, char)
 #[pyfunction]
 #[pyo3(signature = (obj, unit = "ns", format = None))]
 fn to_datetime(obj: &Bound<'_, PyAny>, unit: &str, format: Option<&str>) -> PyResult<PySeries> {
-    use crate::frame_input::{ColumnPlan, FrameBudget};
+    use crate::frame_budget::{materialize_plans, FrameBudget};
     let (col, name, index) = match borrowed::<PySeries>(obj)? {
         Some(s) => (
             s.inner.data().clone(),
@@ -186,18 +186,11 @@ fn to_datetime(obj: &Bound<'_, PyAny>, unit: &str, format: Option<&str>) -> PyRe
             Arc::clone(s.inner.index()),
         ),
         None => {
-            let (mut plans, _) = FrameBudget::plan(std::slice::from_ref(obj), None)?;
-            let plan = plans.pop().expect("one input, one plan");
-            let b = plan.budget();
-            if b.peak > u128::from(volas_core::host_memory()) {
-                plan.admit_single()?;
-            }
-            if b.dtype != Some(volas_core::DType::Datetime) {
-                let output_bytes = (b.rows as u128).saturating_mul(8);
-                let peak = b.peak.max(b.retained.saturating_add(output_bytes));
-                volas_core::admit_bytes(b.rows, peak, "datetime values").map_err(pyerr)?;
-            }
-            let col = plan.build(volas_core::host_memory())?;
+            // the input planned, admitted and built as a frame's one column converted to
+            // datetime values: the frame's budget holds the conversion's output beside it
+            let (plans, index) = FrameBudget::plan(std::slice::from_ref(obj), None)?;
+            let (mut cols, _, _) = materialize_plans(plans, index, Some(volas_core::DType::Datetime))?;
+            let col = cols.pop().expect("one input, one column");
             let n = col.len();
             (col, None, Arc::new(Index::new(None, volas_core::IndexKind::Range { start: 0, len: n }).map_err(pyerr)?))
         }
@@ -461,6 +454,7 @@ fn volas_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
+mod frame_budget;
 mod frame_input;
 mod masked_array;
 mod numpy_array;

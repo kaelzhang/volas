@@ -204,10 +204,10 @@ fn datetime_array_column(values: &Bound<'_, PyUntypedArray>) -> PyResult<Column>
 }
 
 /// A datetime array-like's column, read from its `datetime64` values: its `.values`
-/// NumPy array, or else what `numpy.asarray` makes of it. The values must be a NumPy
-/// `ndarray` itself (a masked array's mask would be dropped) of the `planned` layout and
-/// rows ([`PlannedSource::check_values`]) — of a `datetime64` dtype without a plan (a
-/// `ValueError` otherwise: a duration read as an instant is no instant).
+/// NumPy array, or else what its array protocol makes of it ([`asarray`]). The values
+/// must be a NumPy `ndarray` itself (a masked array's mask would be dropped) of the
+/// `planned` layout and rows ([`PlannedSource::check_values`]) — of a `datetime64` dtype
+/// without a plan (a `ValueError` otherwise: a duration read as an instant is no instant).
 ///
 /// [`PlannedSource::check_values`]: crate::frame_input::PlannedSource::check_values
 pub(crate) fn datetime_array_like_column(obj: &Bound<'_, PyAny>, planned: Planned) -> PyResult<Column> {
@@ -219,25 +219,46 @@ pub(crate) fn datetime_array_like_column(obj: &Bound<'_, PyAny>, planned: Planne
             admit_cells(declared_cells(obj)?, 8, "NumPy values")?;
             let base = obj.getattr("dtype")?.getattr_opt("base")?
                 .ok_or_else(column_value_error)?;
-            (obj.py().import("numpy")?.call_method1("asarray", (asarray_source(obj, planned)?, base))?, "numpy.asarray()")
+            (asarray(obj, Some(&base), planned)?, ASARRAY)
         }
     };
     let values = match planned {
         Some(planned) => planned.check_values(conversion, &values)?,
-        None => datetime_values(conversion, &values)?,
+        None => converted_values(conversion, &values, b'M', "a datetime64")?,
     };
     datetime_array_column(values)
 }
 
-/// The `datetime64` NumPy array the conversion `conversion` of an unplanned datetime
-/// array-like handed back: a `ValueError` for anything else.
-fn datetime_values<'a, 'py>(conversion: &str, values: &'a Bound<'py, PyAny>) -> PyResult<&'a Bound<'py, PyUntypedArray>> {
+/// What a conversion by NumPy's array protocol is called in a refusal.
+const ASARRAY: &str = "numpy.asarray()";
+
+/// What NumPy's array protocol makes of the array-like `obj` (of `dtype` when given), its
+/// items read at most to the `planned` rows ([`asarray_source`]) — an `ndarray` subclass
+/// its `__array__` hands back (a masked array) kept, never stripped of its mask, so the
+/// route refuses it ([`converted_values`], [`PlannedSource::check_values`]).
+///
+/// [`PlannedSource::check_values`]: crate::frame_input::PlannedSource::check_values
+fn asarray<'py>(obj: &Bound<'py, PyAny>, dtype: Option<&Bound<'py, PyAny>>, planned: Planned) -> PyResult<Bound<'py, PyAny>> {
+    let source = asarray_source(obj, planned)?;
+    obj.py().import("numpy")?.call_method1("asanyarray", (source, dtype))
+}
+
+/// The NumPy array of element kind `kind` the conversion `conversion` of an unplanned
+/// array-like (`what`: `a datetime64`, `an unsigned`) handed back: a `ValueError` for
+/// anything else — another kind, or no `ndarray` itself (a masked array's mask would be
+/// dropped).
+fn converted_values<'a, 'py>(
+    conversion: &str,
+    values: &'a Bound<'py, PyAny>,
+    kind: u8,
+    what: &str,
+) -> PyResult<&'a Bound<'py, PyUntypedArray>> {
     let array = values.cast::<PyUntypedArray>()?;
-    if values.is_exact_instance_of::<PyUntypedArray>() && array.dtype().kind() == b'M' {
+    if values.is_exact_instance_of::<PyUntypedArray>() && array.dtype().kind() == kind {
         return Ok(array);
     }
     Err(PyValueError::new_err(format!(
-        "a datetime64 array-like's {conversion} returned a {} of dtype {}, not a datetime64 NumPy array",
+        "{what} array-like's {conversion} returned a {} of dtype {}, not {what} NumPy array",
         values.get_type().fully_qualified_name()?,
         array.dtype().str()?
     )))
@@ -582,19 +603,21 @@ impl ValuesRoute {
             }
             Self::Unsigned => {
                 admit_cells(declared_cells(v)?, 8, "NumPy values")?;
-                let raw = v.py().import("numpy")?.call_method1("asarray", (asarray_source(v, planned)?,))?;
-                let array = raw.cast::<PyUntypedArray>()?;
-                if array.ndim() != 1 {
+                let raw = asarray(v, None, planned)?;
+                let converted = raw.cast::<PyUntypedArray>()?;
+                if converted.ndim() != 1 {
                     return Err(column_rank_error());
                 }
-                if array.dtype().kind() != b'u' {
+                if converted.dtype().kind() != b'u' {
                     return Err(PyTypeError::new_err(
                         "unsigned array-like must convert to a 1-D unsigned NumPy array",
                     ));
                 }
-                if let Some(planned) = planned {
-                    planned.check_array(array)?;
-                }
+                // an unsigned `ndarray` itself: never a masked array, whose mask is dropped
+                let array = match planned {
+                    Some(planned) => planned.check_values(ASARRAY, &raw)?,
+                    None => converted_values(ASARRAY, &raw, b'u', "an unsigned")?,
+                };
                 unsigned_ndarray_column(array)
             }
             Self::Listed => {
@@ -810,17 +833,6 @@ pub(crate) fn unsupported_kind_error(kind: u8, context: &str) -> Option<PyErr> {
     }
 }
 
-/// The refusal of a column's cell `item` that is a NumPy scalar of an element kind volas
-/// has no dtype for ([`unsupported_kind_error`]), as its array is refused; a NumPy byte
-/// string is a `bytes`, refused as bytes are. `None` for any other cell.
-fn cell_kind_error(item: &Bound<'_, PyAny>) -> PyResult<Option<PyErr>> {
-    if !crate::array_like::is_numpy_scalar(item) {
-        return Ok(None);
-    }
-    let kind = crate::array_like::numpy_dtype(item)?.map(|dtype| dtype.kind());
-    Ok(kind.filter(|&kind| kind != b'S').and_then(|kind| unsupported_kind_error(kind, "")))
-}
-
 /// The refusal of a `bytes`, `bytearray` or `memoryview` given as column values.
 pub(crate) fn binary_column_error() -> PyErr {
     PyTypeError::new_err("bytes have no volas dtype; decode them to str, or pass a list of integers")
@@ -897,9 +909,8 @@ fn list_special_cases(list: &Bound<'_, PyList>) -> PyResult<(Option<Column>, Vec
             continue;
         }
         if !item.is_exact_instance_of::<pyo3::types::PyInt>() {
-            if let Some(refused) = cell_kind_error(&item)? {
-                return Err(refused);
-            }
+            // a cell of an element kind volas has no dtype for is refused by the one
+            // scalar owner, as its array is
             let scalar = CellScalar::of(&item)?;
             if scalar.is_missing_symbol() || scalar.is_float_nan()? {
                 // Only NaT carries datetime dtype evidence among missing cells.
