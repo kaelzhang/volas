@@ -91,12 +91,21 @@ fn replay_boundary_declines_a_start_past_the_frame() {
 /// replayed, or that point is more than `ANCHOR_SPACING` rows before them (the rows a
 /// write left without anchors: the column is recomputed in one pass instead).
 pub fn states_at(frame: &DataFrame, name: &str, end: usize) -> volas_core::Result<Option<volas_core::CarriedStates>> {
+    let Some((words, anchors)) = stage_states_at(frame, name, end)? else { return Ok(None); };
+    frame.keep_computed_anchors(name, anchors)?;
+    Ok(Some(words))
+}
+
+type StagedStates = (volas_core::CarriedStates, Vec<volas_core::Checkpoint>);
+
+/// Recover a slice's continuation and collect its anchors without publishing them.
+pub(crate) fn stage_states_at(frame: &DataFrame, name: &str, end: usize) -> volas_core::Result<Option<StagedStates>> {
     if end == 0 || end > frame.height() { return Ok(None); }
     let Some(last) = (frame.origin() + end).checked_sub(1) else { return Ok(None); };
     replayed(frame, name, |history| {
         let node = history.history.node;
         if crate::exec::requires_prefix_checkpoint(node) {
-            return history.live_at(last, end > 1);
+            return Ok(history.live_at(last, end > 1)?.map(|words| (words, Vec::new())));
         }
         let nearest = history.nearest(last);
         let from = nearest.as_ref().map_or(history.history.since, |cp| cp.at + 1);
@@ -104,7 +113,8 @@ pub fn states_at(frame: &DataFrame, name: &str, end: usize) -> volas_core::Resul
             return Ok(None);
         }
         if let Some(cp) = nearest.as_ref().filter(|cp| cp.state.is_none()) {
-            return crate::exec_resume::history::replay_raw_states(&history.rows, node, cp, last, end > 1);
+            return Ok(crate::exec_resume::history::replay_raw_states(&history.rows, node, cp, last, end > 1)?
+                .map(|words| (words, Vec::new())));
         }
         let (before, mut anchors) = if end > 1 {
             history.stage_at(last - 1)?.map_or((None, Vec::new()), |(point, anchors)| (Some(point), anchors))
@@ -118,8 +128,7 @@ pub fn states_at(frame: &DataFrame, name: &str, end: usize) -> volas_core::Resul
         };
         let Some(state) = at.state.as_ref() else { return Ok(None); };
         let words = volas_core::StateWords::copy_pair(state, before.as_ref().and_then(|point| point.state.as_ref()))?;
-        history.history.anchors.keep_all(anchors)?;
-        Ok(Some(words))
+        Ok(Some((words, anchors)))
     })
 }
 
