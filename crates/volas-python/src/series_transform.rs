@@ -33,19 +33,26 @@ pub(crate) fn rank_options(method: &str, na_option: &str) -> PyResult<(stats::Ra
 impl PySeries {
 
     /// Element-wise membership in `values` -> bool Series (pandas `isin`).
-    /// A missing cell is False (NA is not "in" anything).
+    /// Missing cells match missing values; bool compares as numeric 0 / 1.
     pub(crate) fn isin(&self, values: &Bound<'_, PyAny>) -> PyResult<PySeries> {
         let probe = pyany_to_column(values)?;
         self.isin_keys(&membership_keys(&probe)?)
     }
 }
 
-pub(crate) fn membership_keys(probe: &Column) -> PyResult<volas_core::SeededHashSet<CellKey<'_>>> {
+fn membership_key(col: &Column, i: usize) -> Option<CellKey<'_>> {
+    match cell_key(col, i) {
+        Some(CellKey::Bool(flag)) => Some(CellKey::Int(i64::from(flag))),
+        key => key,
+    }
+}
+
+pub(crate) fn membership_keys(probe: &Column) -> PyResult<volas_core::SeededHashSet<Option<CellKey<'_>>>> {
     let m = probe.len();
-    let mut keys: volas_core::SeededHashSet<CellKey<'_>> = Default::default();
+    let mut keys = volas_core::SeededHashSet::default();
     let budget = volas_core::MemoryBudget::host_default();
     for i in 0..m {
-        let Some(key) = cell_key(probe, i) else { continue };
+        let key = membership_key(probe, i);
         if !keys.contains(&key) {
             if keys.len() == keys.capacity() {
                 volas_core::grow_hashset_in_budget(&budget, &mut keys, m, "membership set")
@@ -58,10 +65,10 @@ pub(crate) fn membership_keys(probe: &Column) -> PyResult<volas_core::SeededHash
 }
 
 impl PySeries {
-    pub(crate) fn isin_keys(&self, keys: &volas_core::SeededHashSet<CellKey<'_>>) -> PyResult<PySeries> {
+    pub(crate) fn isin_keys(&self, keys: &volas_core::SeededHashSet<Option<CellKey<'_>>>) -> PyResult<PySeries> {
         let mut budget = volas_core::MemoryBudget::host_default();
         let n = self.inner.len();
-        let table_bytes = volas_core::hashset_table_bytes::<CellKey<'_>>(keys.capacity());
+        let table_bytes = volas_core::hashset_table_bytes::<Option<CellKey<'_>>>(keys.capacity());
         let mut mat = volas_core::MaterializationPlan::new("membership flags", n);
         let table_slot = mat.push(
             volas_core::BufferKind::Overhead { bytes: table_bytes },
@@ -79,7 +86,7 @@ impl PySeries {
         let mut admitted = mat.admit(&mut budget).map_err(pyerr)?;
         admitted.claim_external(table_slot, table_bytes);
         let mut out = admitted.alloc_vec::<bool>(out_slot, n).map_err(pyerr)?;
-        out.extend((0..n).map(|i| cell_key(self.inner.data(), i).is_some_and(|k| keys.contains(&k))));
+        out.extend((0..n).map(|i| keys.contains(&membership_key(self.inner.data(), i))));
         admitted.finish();
         bool_series(&self.inner, out)
     }

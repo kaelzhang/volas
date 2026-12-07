@@ -1,7 +1,9 @@
 //! Whole-sample floating-point moments and sorted order statistics.
 
 use crate::exact::Center;
-use crate::ieee::{binade, is_moment_safe, shift, BinaryScale, MOMENT_LOWEST};
+use crate::ieee::{binade, is_moment_safe, BinaryScale, MOMENT_LOWEST};
+#[cfg(test)]
+use crate::ieee::shift;
 use crate::wide::{Wide, WideSum};
 
 /// The present (non-NaN) values, in order.
@@ -33,18 +35,10 @@ pub fn sorted_quantile(sorted: &[f64], q: f64) -> f64 {
 /// (`[1e308, 1e308]` has median `1e308`).
 pub fn sorted_median(sorted: &[f64]) -> f64 {
     let n = sorted.len();
-    if n == 0 {
-        return f64::NAN;
-    }
-    if n % 2 == 1 {
-        return sorted[n / 2];
-    }
-    let (a, b) = (sorted[n / 2 - 1], sorted[n / 2]);
-    let sum = a + b;
-    if sum.is_finite() || !(a.is_finite() && b.is_finite()) {
-        sum / 2.0
-    } else {
-        a / 2.0 + b / 2.0
+    match n {
+        0 => f64::NAN,
+        n if n % 2 == 1 => sorted[n / 2],
+        n => crate::algebra::midpoint(sorted[n / 2 - 1], sorted[n / 2]),
     }
 }
 
@@ -94,9 +88,8 @@ fn scaled_variance(xs: &[f64], dof: f64) -> (f64, f64) {
 
 /// The mean of the present values `v` in their order (pandas `mean`; NaN when there are
 /// none): `Σv / n`, and — where finite values carry the sum past the `f64` range
-/// although their mean is a number — the values scaled by `2⁻⁶⁴` (exact) summed in the
-/// same order and the mean scaled back: the plain sum's own roundings, in a range that
-/// holds it. An infinite value keeps the IEEE mean.
+/// although their mean is a number — a separate exponent carries each subtotal
+/// in the same order. An infinite value keeps the IEEE mean.
 pub fn mean(v: &[f64]) -> f64 {
     let mean = v.iter().sum::<f64>() / v.len() as f64;
     if mean.is_finite() || v.is_empty() { mean } else { mean_wide(v, mean) }
@@ -109,7 +102,7 @@ fn mean_wide(v: &[f64], mean: f64) -> f64 {
     if v.iter().any(|x| !x.is_finite()) {
         return mean;
     }
-    shift(v.iter().map(|&x| shift(x, -64)).sum::<f64>() / v.len() as f64, 64)
+    crate::algebra::wide_ordered_mean(v.iter().copied(), v.len() as f64)
 }
 
 /// Standard deviation with `ddof` delta degrees of freedom: the root of [`var_ddof`],

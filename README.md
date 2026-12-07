@@ -307,6 +307,8 @@ as a timestamp.
 With integer operands, Series floor division (`//`) keeps the integer supertype
 unless a present dividend has a present zero divisor. That pair promotes the
 result to `float64`. A missing dividend paired with zero stays missing.
+Floating-point floor division follows NumPy at rounded integer boundaries, for
+example `1.0 // 0.1` yields `9.0`.
 Integer counts, sizes and axes use Python's `__index__` protocol. Python and NumPy
 bools and masked NumPy scalars raise `TypeError`. [Integer arguments](https://github.com/kaelzhang/volas/blob/main/PANDAS-DIFFERENCES.md#integer-arguments)
 An empty time-frame frame needs indexed rows via `append`. A first column that
@@ -317,6 +319,10 @@ values and durations before numeric conversion. [Numeric precision](https://gith
 A naive `Timestamp` compares with NumPy datetime64 scalars and arrays by exact
 instant, even beyond the datetime64[ns] storage range. A NaT scalar (`pd.NaT`,
 `np.datetime64('NaT')`) is a missing cell value.
+Datetime cell text accepts `NaT` without regard to case. A NaT scalar raises
+`TypeError` in arithmetic or logical operations with non-datetime columns.
+`isin` matches missing cells with missing probes and treats bool as `0` or `1`.
+[Missing values](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#missing-values-volasna)
 For equality and hashing, a whole-microsecond aware `Timestamp` uses its UTC `datetime` equivalent. Both folds of an ambiguous local datetime compare unequal. [Timestamp comparison](https://github.com/kaelzhang/volas/blob/main/PANDAS-DIFFERENCES.md#datetime-is-i64-utc-epoch-nanoseconds)
 `Timestamp` rounds in its own timezone and raises `ValueError` for a skipped or
 repeated local result. Datetime columns round in UTC. [Datetime rounding](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#datetime-rounding)
@@ -332,6 +338,10 @@ Explicit NumPy `na_value` fills use the requested dtype, with each source column
 and native representation until the common target is resolved. See [selection](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#indexing--selection)
 and [interop](https://github.com/kaelzhang/volas/blob/main/docs/interop.md).
 
+Whole-column means retain small terms exposed by cancellation after a finite sum
+overflows. Rolling, expanding and whole-column medians average the middle pair
+when the count is even.
+`DataFrame.describe()` includes bool columns as `0` and `1`.
 EWM means and unbiased moments hold their last result across missing rows.
 When `ignore_na=False`, the next observation uses the decayed weights even
 if the weights alone fall below float64 range. Whole-column

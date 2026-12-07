@@ -900,24 +900,19 @@ fn list_special_cases(list: &Bound<'_, PyList>) -> PyResult<(Option<Column>, Vec
     let mut all_datetime = !list.is_empty();
     let mut any_present = false;
     let mut ints = Vec::new();
-    // Missing cells other than `None`: a NaT is a present datetime kind, any other
-    // missing symbol (`volas.NA`, `pandas.NA`) decides no dtype, like `None`.
-    let mut missing = Vec::new();
-    for (i, item) in list.iter().enumerate() {
+    for item in list.iter() {
         if item.is_none() {
             continue;
         }
-        if item.is_exact_instance_of::<pyo3::types::PyFloat>()
-            || item.is_exact_instance_of::<pyo3::types::PyString>()
-        {
+        if item.is_exact_instance_of::<pyo3::types::PyString>() {
             any_present = true;
             all_datetime = false;
             continue;
         }
         if !item.is_exact_instance_of::<pyo3::types::PyInt>() {
             let scalar = CellScalar::of(&item)?;
-            if scalar.is_missing_symbol() {
-                missing.push(i);
+            if scalar.is_missing_symbol() || scalar.is_float_nan()? {
+                // Only NaT carries datetime dtype evidence among missing cells.
                 any_present |= scalar.is_missing_instant();
                 continue;
             }
@@ -940,8 +935,9 @@ fn list_special_cases(list: &Bound<'_, PyList>) -> PyResult<(Option<Column>, Vec
         // volas.Timestamp, np.datetime64) infers a datetime column, like pandas.
         // Every missing cell becomes the NaT slot.
         let mut ns = Vec::with_capacity(list.len());
-        for (i, item) in list.iter().enumerate() {
-            if item.is_none() || missing.binary_search(&i).is_ok() {
+        for item in list.iter() {
+            let scalar = CellScalar::of(&item)?;
+            if scalar.is_missing_symbol() || scalar.is_float_nan()? {
                 ns.push(i64::MIN);
             } else {
                 ns.push(crate::scalar::parse_ts(&item)?);

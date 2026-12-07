@@ -11,6 +11,12 @@ use volas_core::{datetime::NAT, CmpOp, Column, DType};
 
 use crate::{applies, broadcast, na, parse_ts, pyerr, scalar::is_pandas_nat, PyTimestamp};
 
+fn missing_comparison() -> PyErr {
+    PyTypeError::new_err(
+        "cannot compare with a missing value (None, volas.NA or a masked scalar); test cells with isna()",
+    )
+}
+
 #[derive(PartialEq)]
 enum Source {
     Float(f64),
@@ -110,6 +116,24 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         self.source == Source::MissingInstant
     }
 
+    pub(crate) fn require_missing_operand_dtype(&self, dtype: DType) -> PyResult<()> {
+        if self.is_missing_instant() && dtype != DType::Datetime {
+            return Err(PyTypeError::new_err("a datetime scalar requires a datetime column"));
+        }
+        Ok(())
+    }
+
+    /// A floating NaN carries no dtype evidence when inferring a datetime list.
+    pub(crate) fn is_float_nan(&self) -> PyResult<bool> {
+        if let Source::Float(x) = self.source {
+            return Ok(x.is_nan());
+        }
+        let value = self.value();
+        Ok(self.source == Source::Other
+            && (value.is_instance_of::<PyFloat>() || crate::array_like::dtype_kind(value)? == Some(b'f'))
+            && value.extract::<f64>()?.is_nan())
+    }
+
     /// NaN belongs to the numeric domain. In particular, never run a time
     /// scalar through a numeric protocol while checking for a missing cell.
     #[inline]
@@ -128,7 +152,12 @@ impl<'a, 'py> CellScalar<'a, 'py> {
     /// Source admission for datetime columns. A constructor or index label can
     /// opt into parsing bare epoch numbers through the separate label protocol.
     pub(crate) fn datetime_candidate(&self) -> Option<PyResult<i64>> {
-        (self.is_instant() || self.is_text()).then(|| parse_ts(self.value()))
+        if self.is_text() {
+            return Some(self.value.cast::<PyString>().expect("text source").to_cow().and_then(|text| {
+                volas_core::datetime::parse_cell_ns_in_tz(&text, &volas_core::tz::Tz::Naive).map_err(pyerr)
+            }));
+        }
+        self.is_instant().then(|| parse_ts(self.value()))
     }
 
     fn datetime(&self) -> PyResult<i64> {
@@ -193,17 +222,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
     /// against the borrowed `&str` with O(1) extra memory instead of broadcasting
     /// the scalar across every row.
     pub(crate) fn compare_column(&self, col: &Column, op: CmpOp) -> PyResult<Column> {
-        if self.is_missing_symbol() {
-            return Err(PyTypeError::new_err(
-                "cannot compare with a missing value (None, volas.NA or a masked scalar); test cells with isna()",
-            ));
-        }
-        if col.dtype() == DType::Utf8 {
-            if !self.is_text() {
-                return Err(PyTypeError::new_err(
-                    "cannot compare a str column with a non-string scalar",
-                ));
-            }
+        if col.dtype() == DType::Utf8 && self.is_text() {
             let text = self.value.cast::<PyString>()?.to_cow()?;
             return col.compare_str_scalar(&text, op).map_err(pyerr);
         }
@@ -214,9 +233,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
     /// string/instant for the corresponding column type.
     pub(crate) fn comparison(&self, dtype: DType, n: usize) -> PyResult<Column> {
         if self.is_missing_symbol() {
-            return Err(PyTypeError::new_err(
-                "cannot compare with a missing value (None, volas.NA or a masked scalar); test cells with isna()",
-            ));
+            return Err(missing_comparison());
         }
         match dtype {
             DType::Utf8 => {
@@ -227,7 +244,13 @@ impl<'a, 'py> CellScalar<'a, 'py> {
                 }
                 crate::sequence::repeated_str_column(self.value.cast::<PyString>()?, n)
             }
-            DType::Datetime => Ok(Column::datetime(vec![self.datetime()?; n])),
+            DType::Datetime => {
+                let instant = self.datetime()?;
+                if instant == NAT {
+                    return Err(missing_comparison());
+                }
+                Ok(Column::datetime(vec![instant; n]))
+            }
             _ => {
                 if let Some(b) = self.bool_value() {
                     return Ok(Column::bool(vec![b; n]));
@@ -241,6 +264,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
     /// NumPy `int32` / `float32` width and rejecting inexact integers past `i64`.
     pub(crate) fn arithmetic_operand(&self, series_dtype: DType, n: usize) -> PyResult<Column> {
         if self.is_missing_symbol() {
+            self.require_missing_operand_dtype(series_dtype)?;
             // A missing operand propagates with the Series' dtype.
             return Column::na_of(series_dtype, n).map_err(pyerr);
         }

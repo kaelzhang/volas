@@ -109,7 +109,7 @@ impl PyDataFrame {
     pub(crate) fn median(&self, py: Python<'_>, axis: Axis) -> PyResult<Py<PyAny>> {
         match every_cell("median", &axis, NumpyArgs::default())? {
             Over::EveryCell => self.whole()?.median(py),
-            Over::EachColumn => boxed(py, self.try_reduce_with(|s| s.quantile_f64(0.5))?),
+            Over::EachColumn => boxed(py, self.try_reduce_with(PySeries::median_f64)?),
         }
     }
     /// Per-column `q`-quantile (pandas `df.quantile(q)`).
@@ -218,7 +218,7 @@ impl PyDataFrame {
         }
     }
 
-    /// Per-column summary statistics over the numeric columns (pandas `describe`):
+    /// Per-column summary over numeric and bool columns (bool counts as 0 / 1):
     /// a frame indexed by `count / mean / std / min / 25% / 50% / 75% / max`.
     pub(crate) fn describe(&self) -> PyResult<PyDataFrame> {
         let view = self.read()?;
@@ -226,7 +226,7 @@ impl PyDataFrame {
         let mut names = Vec::new();
         let mut cols = Vec::new();
         for (position, (name, col)) in df.names().iter().zip(df.columns()).enumerate() {
-            if col.dtype().is_numeric() {
+            if reduces(col) {
                 let s = PySeries {
                     inner: df.series_at(position),
                 };

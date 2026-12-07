@@ -531,7 +531,7 @@ df = read_csv('data.tsv', sep='\t', header=False,  # 无表头 -> '0'..'n-1'
 
 ### to_datetime(obj, unit='ns', format=None) -> Series
 
-顶层函数，把 32 位或 64 位整数、浮点数表示的 epoch 或 datetime 字符串转换成 datetime `Series`。`obj` 可以是 `Series`、一维 NumPy 数组或 list。**缺失**输入（float `NaN`，或 int 列里的 `volas.NA`）会变成 `NaT`。非法 epoch 单位抛出 `ValueError`，空的或全缺失的数值输入及 CSV 索引列也会校验单位。请用 `to_datetime` 读取 `int32` 与 `float32` epoch，`astype` 将这两种 dtype 转成 datetime 时会抛出 `TypeError`。
+ 顶层函数，把 32 位或 64 位整数、浮点数表示的 epoch 或 datetime 字符串转换成 datetime `Series`，行为对齐 `pandas.to_datetime`。`obj` 可以是 `Series`、一维 NumPy 数组或 list。**缺失**输入（float `NaN`、int 列里的 `volas.NA` 或忽略大小写的文本 `NaT`）会变成 `NaT`，和 `pd.to_datetime` 一样。非法 epoch 单位抛出 `ValueError`，空的或全缺失的数值输入及 CSV 索引列也会校验单位。请用 `to_datetime` 读取 `int32` 与 `float32` epoch，`astype` 将这两种 dtype 转成 datetime 时会抛出 `TypeError`。
 
 - **obj** 要转换的值：数值 epoch、datetime 字符串，或已经是 datetime 的 `Series`（原样返回）。
 - **unit?** `str = 'ns'` 用于**数值**输入的 epoch 单位（亚单位的小数部分会被保留，和 `pd.to_datetime` 一样）。为以下之一：
@@ -678,7 +678,7 @@ s.ewm(com=|span=|halflife=|alpha=, min_periods=0, adjust=True, ignore_na=False) 
 
 NumPy 的归约函数就是 Series 的同名方法：`np.sum(s)`、`np.mean(s)`、`np.min(s)`、`np.max(s)`、`np.prod(s)`、`np.any(s)`、`np.all(s)` 与 `s.sum()` 等一样跳过缺失值，`np.std(s)` / `np.var(s)` 是总体形式 `s.std(ddof=0)` / `s.var(ddof=0)`（NumPy 的默认 `ddof`；方法本身默认样本形式 `ddof=1`）。这些方法接受 NumPy 传入的 `axis=None` 或 `0`、`dtype=None`、`out=None`、`keepdims=False`，其它取值会报错。二元运算符的任意一侧都可以是等长的一维数组、list 或 tuple（按位置配对），结果是 `Series`：`s + arr`、`arr + s`、`s > arr`、`np.float64(2) * s`；按名字调用的 ufunc（`np.sqrt(s)`、`np.isnan(s)`）取出数值并返回数组。`series.to_pandas(dtype_backend='numpy')` 导出为 `pandas.Series`，与 `df.to_pandas` 对该列的导出一致。
 
-`DataFrame` 的归约（`sum` `prod` `mean` `median` `var` `std` `sem` `skew` `kurt` `min` `max` `any` `all`）默认对每一列归约（`axis=0`：结果是以列名为索引的 Series），`axis=None` 则像 pandas 3 一样把所有单元格归约成一个标量，所以 NumPy 的归约函数可以作用于 frame：`np.sum(df)` 是所有单元格之和，`np.std(df)` 是所有单元格的总体标准差（`df.std(axis=None, ddof=0)`）。两种形式读取同样的列——数值列和 bool 列，跳过文本列和 datetime 列；`axis=None` 在这些列的公共 dtype 中精确地归约它们的单元格：整数求和保持 `int64`（溢出会报错），float64 无法精确容纳的整数会报错。`count`、`nunique`、`idxmax`、`idxmin` 和 `quantile` 与 pandas 一样只接受 `axis=0`；不支持按行归约（`axis=1`）。与 Series 的归约一样，它们接受 NumPy 以默认值传入的参数（`dtype=None`、`out=None`、`keepdims=False`），其它取值会报错。
+`DataFrame` 的归约（`sum` `prod` `mean` `median` `var` `std` `sem` `skew` `kurt` `min` `max` `any` `all`）默认对每一列归约（`axis=0`：结果是以列名为索引的 Series），`axis=None` 则像 pandas 3 一样把所有单元格归约成一个标量，所以 NumPy 的归约函数可以作用于 frame：`np.sum(df)` 是所有单元格之和，`np.std(df)` 是所有单元格的总体标准差（`df.std(axis=None, ddof=0)`）。两种形式读取同样的列——数值列和 bool 列，跳过文本列和 datetime 列；`axis=None` 在这些列的公共 dtype 中精确地归约它们的单元格：整数求和保持 `int64`（溢出会报错），float64 无法精确容纳的整数会报错。`count`、`nunique`、`idxmax`、`idxmin` 和 `quantile` 与 pandas 一样只接受 `axis=0`；不支持按行归约（`axis=1`）。与 Series 的归约一样，它们接受 NumPy 以默认值传入的参数（`dtype=None`、`out=None`、`keepdims=False`），其它取值会报错。`DataFrame.describe()` 将 bool 列按 `0` 和 `1` 纳入数值摘要。整列均值在有限值的中间和溢出后仍能保留抵消留下的小项。整列、滚动和扩展中位数对中间的两个值取平均。浮点整除在商舍入到整数的边界遵循 NumPy 语义，例如 `1.0 // 0.1` 得 `9.0`。
 
 frame 的 `nlargest(n, column)` 与 Series 的 `nlargest(n)`（以及 `nsmallest`）选出同样的行：并列的值按位置顺序，缺失值排在所有非缺失值之后、按位置顺序，从不被丢弃（与 pandas 3.0.3 一致）。
 
@@ -932,7 +932,7 @@ volas.DataFrame({'a': [10, 20, 30]})['a'].shift(1).to_list()   # [<NA>, 10, 20]
 ```
 
 - **产生 NA** ——构造函数 list 中的 `None`（或 `volas.NA`）、`shift` / `diff` 的空缺，以及 `where` / `mask` 的默认填充。
-- **消费 NA** ——归约（`sum` / `mean` / `min` / …）和 `count` 跳过它；算术传播它（`x ∘ NA = NA`）；`~` / `&` / `|` / `^` 用 Kleene 三值逻辑（`NA & False = False`、`NA | True = True`）；`cumsum` / `abs` / `round` / `clip` / 索引把它带过去；`isna` / `notna` / `dropna` / `fillna` / `ffill` / `bfill` 在每一种 dtype 上都有效。
+- **消费 NA** ——归约（`sum` / `mean` / `min` / …）和 `count` 跳过它；算术传播它（`x ∘ NA = NA`）；`~` / `&` / `|` / `^` 用 Kleene 三值逻辑（`NA & False = False`、`NA | True = True`）；`cumsum` / `abs` / `round` / `clip` / 索引把它带过去；`isna` / `notna` / `dropna` / `fillna` / `ffill` / `bfill` 在每一种 dtype 上都有效。`isin` 在候选包含缺失值时匹配缺失单元格，并让 bool 以数值 `0` 或 `1` 参与匹配。NaT 标量与非 datetime 列参与算术或逻辑运算时抛出 `TypeError`。datetime 单元格接受忽略大小写的文本 `NaT`，datetime 列表推断会把浮点 `NaN` 视为缺失。
 - **比较与逻辑**：直接比较 Series 或 DataFrame 的缺失值时，结果为 `False`，其中 `!=` 为 `True`。指令比较中的未知结果为 `volas.NA`，指令逻辑运算遵循 [Kleene 三值逻辑](#运算符)。
 
 [PDEP-16]: https://github.com/pandas-dev/pandas/pull/58988

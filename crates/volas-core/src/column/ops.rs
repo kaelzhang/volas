@@ -2,6 +2,67 @@
 
 use super::*;
 
+#[inline]
+fn float_floordiv(x: f64, y: f64) -> f64 {
+    let quotient = x / y;
+    let floor = quotient.floor();
+    if quotient != floor { floor } else { floor_from_remainder(x, y, quotient) }
+}
+
+// Keep one batch kernel for both borrowed and converted operands.
+#[inline(never)]
+fn float_floordiv_slice(a: &[f64], b: &[f64]) -> Vec<f64> {
+    const BLOCK: usize = 16;
+    if a.len() < BLOCK {
+        return float_output(a, b, float_floordiv);
+    }
+    let mut out = vec![0.0; a.len()];
+    for ((xs, ys), floors) in a.chunks(BLOCK).zip(b.chunks(BLOCK)).zip(out.chunks_mut(BLOCK)) {
+        let mut boundary = false;
+        for ((&x, &y), floor) in xs.iter().zip(ys).zip(&mut *floors) {
+            let quotient = x / y;
+            *floor = quotient.floor();
+            // An ordinary quotient can cross an integer boundary only if it
+            // rounded to that integer. Reduce across the block without branching.
+            boundary |= quotient == *floor;
+        }
+        if boundary {
+            repair_float_floordiv(xs, ys, floors);
+        }
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+fn repair_float_floordiv(xs: &[f64], ys: &[f64], floors: &mut [f64]) {
+    for ((&x, &y), floor) in xs.iter().zip(ys).zip(floors) {
+        if x / y == *floor {
+            *floor = floor_from_remainder(x, y, *floor);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn floor_from_remainder(x: f64, y: f64, quotient: f64) -> f64 {
+    if y == 0.0 {
+        return quotient;
+    }
+    let rem = x % y;
+    let mut divided = (x - rem) / y;
+    if rem != 0.0 && (rem < 0.0) != (y < 0.0) {
+        divided -= 1.0;
+    }
+    if divided == 0.0 {
+        return 0.0_f64.copysign(quotient);
+    }
+    // The remainder makes the exact intermediate quotient integral. Round
+    // away its last-bit error before returning it.
+    let floor = divided.floor();
+    if divided - floor > 0.5 { floor + 1.0 } else { floor }
+}
+
 impl Scalar {
     /// The dtype the value is carried in.
     pub fn dtype(&self) -> DType {
@@ -140,6 +201,9 @@ impl Column {
     /// true division.
     pub fn floordiv(&self, other: &Column) -> Result<Column> {
         let n = self.require_same_len(other)?;
+        if let (ColumnData::F64(a), ColumnData::F64(b)) = (&self.data, &other.data) {
+            return Ok(Column::f64(float_floordiv_slice(a, b)));
+        }
         self.require_numeric()?;
         other.require_numeric()?;
         if matches!((self, other), (Column { data: ColumnData::Bool(_, _) }, Column { data: ColumnData::Bool(_, _) })) {
@@ -172,9 +236,7 @@ impl Column {
             })
         } else {
             let (a, b) = (self.to_f64_domain("`//`")?, other.to_f64_domain("`//`")?);
-            Ok(Column::f64(
-                a.iter().zip(&b).map(|(&x, &y)| (x / y).floor()).collect(),
-            ))
+            Ok(Column::f64(float_floordiv_slice(&a, &b)))
         }
     }
 

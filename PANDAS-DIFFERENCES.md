@@ -78,6 +78,8 @@ With integer operands, Series floor division (`//`) retains the integer supertyp
 unless a row has a present dividend and a present zero divisor. That row promotes
 the result to `float64`. A missing dividend paired with zero stays missing, and
 integer quotients on other rows stay exact when no row requires promotion.
+Floating-point operands follow NumPy floor division at integer rounding
+boundaries, underflow, signed zero and infinity.
 
 Whole-column assignment preserves the mask and dtype of a zero-dimensional NumPy
 `MaskedArray`. A masked scalar in a list of cells is treated like `None`, so its
@@ -90,6 +92,13 @@ infers its dtype. Comparing with `None`, `volas.NA`, `pd.NA`, a NaT or a
 masked scalar raises `TypeError`. A masked position or positional slice bound
 raises `TypeError` and an integer or datetime label or instant raises `ValueError`.
 NumPy can hand the hidden value to `__index__` / `__float__`.
+
+NaT scalars raise `TypeError` in arithmetic and logical operations with
+non-datetime columns. Floating NaN does not supply dtype evidence when a list
+contains datetime values or a NaT scalar. A list of only floating NaNs is still
+floating-point. Datetime cell text recognizes `NaT` without regard to case.
+`isin` treats all missing probes as one missing value and matches bool with
+numeric `0` or `1`. Scalar `replace` keeps bool and numbers distinct.
 
 ### Every `Series` is a single dtype; there is no `object`
 

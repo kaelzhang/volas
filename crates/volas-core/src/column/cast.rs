@@ -35,7 +35,7 @@ enum EpochConversion {
 
 impl Column {
     /// Parse this column into a [`Column`] of datetime values (epoch ns). `Str` cells are
-    /// parsed via [`datetime::parse_ns`]; an already-`Datetime` column is shared
+    /// parsed via [`datetime::parse_cell_ns_in_tz`]; an already-`Datetime` column is shared
     /// back (cheap). Errors on an unparseable cell or an unsupported dtype.
     pub fn to_datetime(&self) -> Result<Column> {
         self.to_datetime_tz(crate::tz::Tz::Utc)
@@ -58,7 +58,7 @@ impl Column {
                         out.push(datetime::NAT);
                         continue;
                     }
-                    out.push(datetime::parse_ns_in_tz(s, &tz)?);
+                    out.push(datetime::parse_cell_ns_in_tz(s, &tz)?);
                 }
                 Ok(Column::datetime(out))
             }

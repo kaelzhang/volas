@@ -155,7 +155,7 @@ impl PySeries {
             self.std_f64()?,
             stats::extreme(&v, false).unwrap_or(f64::NAN),
             self.quantile_f64(0.25)?,
-            self.quantile_f64(0.5)?,
+            self.median_f64()?,
             self.quantile_f64(0.75)?,
             stats::extreme(&v, true).unwrap_or(f64::NAN),
         ];
