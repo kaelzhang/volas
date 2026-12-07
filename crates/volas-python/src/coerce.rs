@@ -9,6 +9,7 @@ use volas_core::{datetime, Column, DType};
 
 #[allow(unused_imports)]
 use crate::*;
+use crate::array_like::NumpyKind;
 use crate::materializes::Materializes;
 use crate::numpy_input::{numpy_bools, numpy_input, NumpyValues, Plain};
 use crate::sequence::{admit_cells, declared_cells, listed, sequence_items, LIST_SLOT};
@@ -167,7 +168,7 @@ fn datetime_array_column(values: &Bound<'_, PyUntypedArray>) -> PyResult<Column>
 }
 
 pub(crate) fn datetime_array_like_column(obj: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
-    if crate::array_like::dtype_kind(obj)? != Some(b'M') {
+    if crate::array_like::dtype_kind(obj)? != Some(NumpyKind::Instant) {
         return Ok(None);
     }
     let values = if let Some(values) = obj.getattr_opt("values")?
@@ -470,13 +471,13 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
 /// dtype [`Materializes::numpy`] decides for its dtype.
 pub(crate) fn plain_ndarray_to_column(array: &Bound<'_, PyUntypedArray>, depth: CoerceDepth) -> PyResult<Column> {
     let v = array.as_any();
-    let (kind, itemsize) = (array.dtype().kind(), array.dtype().itemsize());
+    let (kind, itemsize) = (NumpyKind::of_dtype(&array.dtype()), array.dtype().itemsize());
     match Materializes::numpy(kind, itemsize) {
         Materializes::Refused(no) => Err(no.error()),
         Materializes::To(DType::Datetime) => datetime_array_column(array),
         Materializes::To(DType::Utf8) => crate::sequence::numpy_str_column(array),
         Materializes::To(DType::Bool) => numpy_bools(v)?.map(Column::bool).ok_or_else(column_value_error),
-        Materializes::To(DType::I64) if kind == b'u' => unsigned_ndarray_column(array),
+        Materializes::To(DType::I64) if kind == NumpyKind::Unsigned => unsigned_ndarray_column(array),
         Materializes::To(DType::I64) if itemsize == 1 => narrow_signed_column::<i8>(array),
         Materializes::To(DType::I64) if itemsize == 2 => narrow_signed_column::<i16>(array),
         // a width NumPy holds natively is copied through its layout; any other (a
@@ -512,7 +513,7 @@ fn array_like_column(
     rank: Option<usize>,
     depth: CoerceDepth,
 ) -> PyResult<Column> {
-    let unsigned = crate::array_like::dtype_kind(v)? == Some(b'u');
+    let unsigned = crate::array_like::dtype_kind(v)? == Some(NumpyKind::Unsigned);
     match read {
         Materializes::Refused(no) => Err(no.error()),
         Materializes::Undecided if rank != Some(1) => Err(column_rank_error()),
@@ -530,7 +531,7 @@ fn array_like_column(
             if array.ndim() != 1 {
                 return Err(column_rank_error());
             }
-            if array.dtype().kind() != b'u' {
+            if NumpyKind::of_dtype(&array.dtype()) != NumpyKind::Unsigned {
                 return Err(PyTypeError::new_err(
                     "unsigned array-like must convert to a 1-D unsigned NumPy array",
                 ));

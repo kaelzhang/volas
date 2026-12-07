@@ -6,22 +6,23 @@
 use numpy::{Element, PyArray1, PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray1, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 
+use crate::array_like::NumpyKind;
 use crate::pyerr;
 
 /// A NumPy element type every bit pattern of which is a value of the type — what Rust
 /// may read out of a foreign buffer as it is. `bool` is not one (a byte other than 0 /
 /// 1 is no Rust `bool`): bool arrays are read by byte value ([`numpy_bools`]).
 pub(crate) trait Plain: Element + Copy {
-    /// The NumPy kind character of the type (`f`, `i`, `u`).
-    const KIND: u8;
+    /// The NumPy kind of the type.
+    const KIND: NumpyKind;
     /// The value whose bytes are this one's in reverse order.
     fn swapped(self) -> Self;
 }
 
 macro_rules! plain {
-    ($($t:ty => $kind:literal),* $(,)?) => {$(
+    ($($t:ty => $kind:ident),* $(,)?) => {$(
         impl Plain for $t {
-            const KIND: u8 = $kind;
+            const KIND: NumpyKind = NumpyKind::$kind;
             #[inline]
             fn swapped(self) -> Self {
                 <$t>::from_bits(self.to_bits().swap_bytes())
@@ -48,7 +49,7 @@ macro_rules! bits {
 }
 
 bits!(i64, i32, i16, i8, u64, u32, u16, u8);
-plain!(f64 => b'f', f32 => b'f', i64 => b'i', i32 => b'i', i16 => b'i', i8 => b'i', u64 => b'u', u32 => b'u', u16 => b'u', u8 => b'u');
+plain!(f64 => Float, f32 => Float, i64 => Signed, i32 => Signed, i16 => Signed, i8 => Signed, u64 => Unsigned, u32 => Unsigned, u16 => Unsigned, u8 => Unsigned);
 
 /// A 1-D NumPy array admitted into Rust as `T` values: the only way NumPy data reaches
 /// Rust in this crate ([`numpy_input`]). Its values are read **where NumPy says they
@@ -216,7 +217,7 @@ pub(crate) fn numpy_input<'py, T: Plain>(v: &Bound<'py, PyAny>) -> PyResult<Opti
     let dtype = array.dtype();
     let other_order = if cfg!(target_endian = "little") { b'>' } else { b'<' };
     let swapped = array.ndim() == 1
-        && dtype.kind() == T::KIND
+        && NumpyKind::of_dtype(&dtype) == T::KIND
         && dtype.itemsize() == std::mem::size_of::<T>()
         && dtype.byteorder() == other_order;
     if !swapped {

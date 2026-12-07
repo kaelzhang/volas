@@ -10,6 +10,7 @@
 use pyo3::prelude::*;
 use volas_core::DType;
 
+use crate::array_like::NumpyKind;
 use crate::coerce::{binary_numpy_dtype_error, no_complex_dtype, no_timedelta_dtype};
 
 /// What a column input materializes to.
@@ -47,26 +48,26 @@ impl Materializes {
     /// A 1-D NumPy array of dtype `(kind, itemsize)`, read as NumPy holds it: float32
     /// and int32 keep their width, every other integer (signed or unsigned) reads as
     /// int64 and every other float as float64.
-    pub(crate) fn numpy(kind: u8, itemsize: usize) -> Self {
+    pub(crate) fn numpy(kind: NumpyKind, itemsize: usize) -> Self {
         match (kind, itemsize) {
-            (b'c', _) => Self::Refused(NoDType::Complex),
-            (b'm', _) => Self::Refused(NoDType::Timedelta),
-            (b'S' | b'V', _) => Self::Refused(NoDType::Binary("")),
-            (b'f', 4) => Self::To(DType::F32),
-            (b'f', _) => Self::To(DType::F64),
-            (b'i', 4) => Self::To(DType::I32),
-            (b'i' | b'u', _) => Self::To(DType::I64),
-            (b'b', _) => Self::To(DType::Bool),
-            (b'M', _) => Self::To(DType::Datetime),
-            (b'U' | b'T', _) => Self::To(DType::Utf8),
+            (NumpyKind::Complex, _) => Self::Refused(NoDType::Complex),
+            (NumpyKind::Duration, _) => Self::Refused(NoDType::Timedelta),
+            (NumpyKind::Binary, _) => Self::Refused(NoDType::Binary("")),
+            (NumpyKind::Float, 4) => Self::To(DType::F32),
+            (NumpyKind::Float, _) => Self::To(DType::F64),
+            (NumpyKind::Signed, 4) => Self::To(DType::I32),
+            (NumpyKind::Signed | NumpyKind::Unsigned, _) => Self::To(DType::I64),
+            (NumpyKind::Bool, _) => Self::To(DType::Bool),
+            (NumpyKind::Instant, _) => Self::To(DType::Datetime),
+            (NumpyKind::Text, _) => Self::To(DType::Utf8),
             // `object` (and any kind NumPy adds): its values decide
-            _ => Self::Undecided,
+            (NumpyKind::Object | NumpyKind::Other, _) => Self::Undecided,
         }
     }
 
     /// A NumPy masked array of dtype `(kind, itemsize)`: its data read as NumPy holds
     /// it ([`Self::numpy`]), a refusal naming the array as masked.
-    pub(crate) fn masked(kind: u8, itemsize: usize) -> Self {
+    pub(crate) fn masked(kind: NumpyKind, itemsize: usize) -> Self {
         match Self::numpy(kind, itemsize) {
             Self::Refused(NoDType::Binary(_)) => Self::Refused(NoDType::Binary("masked ")),
             read => read,
@@ -86,7 +87,7 @@ impl Materializes {
             return Ok(None);
         }
         let Some(kind) = crate::array_like::dtype_kind(v)? else { return Ok(None) };
-        if kind == b'M' {
+        if kind == NumpyKind::Instant {
             return Ok(Some(Self::To(DType::Datetime)));
         }
         if v.getattr("dtype")?.getattr_opt("itemsize")?.is_none() {
@@ -97,15 +98,15 @@ impl Materializes {
             Ok(Some(Self::To(if empty { DType::F64 } else { dtype })))
         };
         match kind {
-            b'c' => Ok(Some(Self::Refused(NoDType::Complex))),
-            b'm' => Ok(Some(Self::Refused(NoDType::Timedelta))),
-            b'u' => Ok(Some(Self::To(DType::I64))),
-            b'O' => Ok(Some(Self::Undecided)),
-            b'i' => by_items(DType::I64),
-            b'f' => by_items(DType::F64),
-            b'b' => by_items(DType::Bool),
-            b'U' | b'T' => by_items(DType::Utf8),
-            _ => Ok(None),
+            NumpyKind::Complex => Ok(Some(Self::Refused(NoDType::Complex))),
+            NumpyKind::Duration => Ok(Some(Self::Refused(NoDType::Timedelta))),
+            NumpyKind::Unsigned => Ok(Some(Self::To(DType::I64))),
+            NumpyKind::Object => Ok(Some(Self::Undecided)),
+            NumpyKind::Signed => by_items(DType::I64),
+            NumpyKind::Float => by_items(DType::F64),
+            NumpyKind::Bool => by_items(DType::Bool),
+            NumpyKind::Text => by_items(DType::Utf8),
+            NumpyKind::Instant | NumpyKind::Binary | NumpyKind::Other => Ok(None),
         }
     }
 

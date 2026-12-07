@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
+use numpy::{PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -15,7 +15,7 @@ use volas_core::{
 
 #[allow(unused_imports)]
 use crate::*;
-use crate::cell_scalar::NumpyKind;
+use crate::array_like::NumpyKind;
 
 /// Whether `v` is a NumPy bool scalar (`numpy.bool_`).
 fn type_is_numpy_bool(v: &Bound<'_, PyAny>) -> bool {
@@ -40,7 +40,7 @@ pub(crate) fn index_integer<'py>(key: &Bound<'py, PyAny>) -> PyResult<Option<Bou
         return Ok(Some(integer.clone()));
     }
     if is_bool_scalar(key)
-        || crate::array_like::numpy_dtype(key)?.is_some_and(|dtype| NumpyKind::of(dtype.kind()) != NumpyKind::Integer)
+        || crate::array_like::numpy_dtype(key)?.is_some_and(|dtype| !NumpyKind::of_dtype(&dtype).is_integer())
         || crate::coerce::is_masked_numpy_scalar(key)?
     {
         return Ok(None);
@@ -101,7 +101,7 @@ fn real_parameter<'a, 'py>(
     use RealParameter::{Bool, Float, Integer};
     let value = match key.cast::<PyUntypedArray>() {
         // Reject from metadata before unboxing can copy a variable-width value.
-        Ok(array) if array.ndim() == 0 && NumpyKind::of(array.dtype().kind()).is_real_candidate() => {
+        Ok(array) if array.ndim() == 0 && NumpyKind::of_dtype(&array.dtype()).is_real_candidate() => {
             Cow::Owned(crate::cell_scalar::normalize_numpy_scalar(array)?)
         }
         Ok(_) => return Err(invalid()),
@@ -119,9 +119,9 @@ fn real_parameter<'a, 'py>(
     if let Some(dtype) = crate::array_like::numpy_dtype(&value)? {
         // The dtype must be checked before unboxing: datetime64[ns], for example,
         // unboxes to a Python int. Base generic.item bypasses scalar subclass hooks.
-        return match NumpyKind::of(dtype.kind()) {
+        return match NumpyKind::of_dtype(&dtype) {
             NumpyKind::Bool => crate::array_like::numpy_scalar_item(&value)?.extract().map(Bool),
-            NumpyKind::Integer => Ok(Integer(Cow::Owned(crate::array_like::numpy_scalar_item(&value)?))),
+            NumpyKind::Signed | NumpyKind::Unsigned => Ok(Integer(Cow::Owned(crate::array_like::numpy_scalar_item(&value)?))),
             NumpyKind::Float => Ok(Float(Cow::Owned(crate::array_like::numpy_scalar_item(&value)?))),
             _ => Err(invalid()),
         };
@@ -590,7 +590,7 @@ pub(crate) fn labels_zone(labels: &Bound<'_, PyAny>) -> PyResult<Option<Tz>> {
         return Ok(None);
     }
     // A NumPy array (by its own dtype) can carry zones only in its object elements.
-    if labels.cast::<PyUntypedArray>().is_ok_and(|array| array.dtype().kind() != b'O') {
+    if labels.cast::<PyUntypedArray>().is_ok_and(|array| NumpyKind::of_dtype(&array.dtype()) != NumpyKind::Object) {
         return Ok(None);
     }
     if let Ok(tz) = labels.getattr("tz") {
@@ -608,7 +608,7 @@ pub(crate) fn labels_zone(labels: &Bound<'_, PyAny>) -> PyResult<Option<Tz>> {
             return Ok(Some(crate::scalar::tz_from_py(&tz)?));
         }
     }
-    let raw = crate::array_like::dtype_kind(labels)?.is_some_and(|kind| kind != b'O');
+    let raw = crate::array_like::dtype_kind(labels)?.is_some_and(|kind| kind != NumpyKind::Object);
     if raw {
         return Ok(None);
     }

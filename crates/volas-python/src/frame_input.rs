@@ -11,6 +11,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyFloat, PyInt, PyList, PyRange, PyString, PyTuple};
 use volas_core::{Column, DType};
 
+use crate::array_like::NumpyKind;
 use crate::coerce::{ndarray_method, normalize_list_cell, pyany_to_column, CastTarget, CoerceDepth};
 use crate::masked_array::MaskedArrayPlan;
 use crate::materializes::Materializes;
@@ -186,13 +187,14 @@ impl<'py> PyColumnPlan<'py> {
             }
             let len = array.len();
             let dtype = array.dtype();
-            let kind = dtype.kind();
+            let kind = NumpyKind::of_dtype(&dtype);
             let itemsize = dtype.itemsize();
             let materializes = Materializes::numpy(kind, itemsize);
-            let (retained, list_slot) = if kind == b'O' {
+            let (retained, list_slot) = if kind == NumpyKind::Object {
                 (object_array_min_bytes(array, len)?, true)
             } else {
-                let is_listed = matches!(kind, b'U' | b'T') || (kind == b'f' && itemsize != 4 && itemsize != 8);
+                let is_listed =
+                    kind == NumpyKind::Text || (kind == NumpyKind::Float && itemsize != 4 && itemsize != 8);
                 (materializes.retained_bytes(itemsize, len), is_listed)
             };
             let list_bytes = if list_slot { (len as u128).saturating_mul(LIST_SLOT as u128) } else { 0 };

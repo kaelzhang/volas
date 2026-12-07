@@ -9,6 +9,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyFloat, PyList};
 use volas_core::{Column, ColumnView, DType, DataFrame, Index, IndexKind, Series, Tz, Validity};
 
+use crate::array_like::NumpyKind;
 use crate::coerce::{expect_list, list_to_column, missing_flags};
 use crate::frame_input::{materialize_plans, object_array_min_bytes, ColumnBudget, ColumnPlan};
 use crate::masked_array::{read_masked_arrays, MaskedLayout};
@@ -358,7 +359,7 @@ impl<'py> PandasColumnPlan<'py> {
     pub(crate) fn for_array_like(obj: &Bound<'py, PyAny>) -> PyResult<Option<Self>> {
         let Some(dtype) = obj.getattr_opt("dtype")? else { return Ok(None) };
         let native_dtype = dtype.cast::<PyArrayDescr>().ok();
-        if native_dtype.is_some_and(|dtype| dtype.kind() != b'O') {
+        if native_dtype.is_some_and(|dtype| NumpyKind::of_dtype(dtype) != NumpyKind::Object) {
             return Ok(None);
         }
         let Some(pd) = crate::array_like::loaded_module(obj.py(), "pandas")? else { return Ok(None) };
@@ -399,10 +400,11 @@ impl<'py> PandasColumnPlan<'py> {
                 let data = arr.getattr("_data")?.cast_into::<PyUntypedArray>()?;
                 let mask = arr.getattr("_mask")?.cast_into::<PyUntypedArray>()?;
                 let d = data.dtype();
-                let layout = MaskedLayout::from_dtype(d.kind(), d.itemsize());
+                let layout = MaskedLayout::from_dtype(&d);
                 let dlen = data.len();
                 let retained = layout.retained_bytes(dlen);
-                let budget = ColumnBudget::owned(dlen, retained, retained, Materializes::numpy(d.kind(), d.itemsize()));
+                let budget =
+                    ColumnBudget::owned(dlen, retained, retained, Materializes::numpy(NumpyKind::of_dtype(&d), d.itemsize()));
                 return Ok(Self::BaseMasked { data, mask, layout, budget });
             }
 
@@ -414,7 +416,7 @@ impl<'py> PandasColumnPlan<'py> {
                 if is_int || is_bool || is_str {
                     let kind = if is_int {
                         let is_i32 = resolve_numpy_descr(&dtype)?
-                            .is_some_and(|d| d.kind() == b'i' && d.itemsize() == 4);
+                            .is_some_and(|d| NumpyKind::of_dtype(&d) == NumpyKind::Signed && d.itemsize() == 4);
                         if is_i32 { MaskedListKind::I32 } else { MaskedListKind::I64 }
                     } else if is_bool {
                         MaskedListKind::Bool
@@ -437,15 +439,16 @@ impl<'py> PandasColumnPlan<'py> {
             // to `int64`, so integer subtypes allocate 8 B/elem in both buffers.
             let (src_bytes, retained, out) = match resolve_numpy_descr(&dtype)? {
                 Some(descr) => {
-                    let widen_sparse_int = is_sparse && matches!(descr.kind(), b'i' | b'u');
+                    let kind = NumpyKind::of_dtype(&descr);
+                    let widen_sparse_int = is_sparse && kind.is_integer();
                     let src_width = if widen_sparse_int { 8 } else { descr.itemsize().max(1) };
                     let src = n.saturating_mul(src_width as u128);
                     let (ret, out) = if widen_sparse_int {
                         (n.saturating_mul(8), Materializes::To(DType::I64))
-                    } else if descr.kind() == b'O' {
+                    } else if kind == NumpyKind::Object {
                         (n.saturating_mul(LIST_SLOT as u128), Materializes::Undecided)
                     } else {
-                        let out = Materializes::numpy(descr.kind(), descr.itemsize());
+                        let out = Materializes::numpy(kind, descr.itemsize());
                         (out.retained_bytes(descr.itemsize(), len), out)
                     };
                     (src, ret, out)
@@ -459,7 +462,8 @@ impl<'py> PandasColumnPlan<'py> {
 
         // 3. Plain `object` dtype -> `tolist()` + `list_to_column`.
         let descr = dtype.cast::<PyArrayDescr>()?;
-        if descr.kind() == b'O' {
+        let kind = NumpyKind::of_dtype(descr);
+        if kind == NumpyKind::Object {
             let retained = if len > 0 {
                 match obj.getattr_opt("values")?.and_then(|v| v.cast_into::<PyUntypedArray>().ok()) {
                     Some(array) => object_array_min_bytes(&array, len)?,
@@ -476,7 +480,7 @@ impl<'py> PandasColumnPlan<'py> {
         }
 
         // 4. Native NumPy dtype -> zero-copy `to_numpy()` + typed column conversion.
-        let out = Materializes::numpy(descr.kind(), descr.itemsize());
+        let out = Materializes::numpy(kind, descr.itemsize());
         let retained = out.retained_bytes(descr.itemsize(), len);
         let budget = ColumnBudget::owned(len, retained, retained, out);
         Ok(Self::ToNumpy { obj: obj.clone(), budget })
@@ -546,7 +550,7 @@ fn pandas_object_column(list: &Bound<'_, PyList>) -> PyResult<Column> {
             return Ok(value.value().is_nan());
         }
         if crate::array_like::is_numpy_scalar(item)
-            && crate::array_like::numpy_dtype(item)?.is_some_and(|dtype| dtype.kind() == b'f')
+            && crate::array_like::numpy_dtype(item)?.is_some_and(|dtype| NumpyKind::of_dtype(&dtype) == NumpyKind::Float)
         {
             return Ok(item.extract::<f64>()?.is_nan());
         }

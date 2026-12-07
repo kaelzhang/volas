@@ -168,7 +168,7 @@ impl<'py, T: Plain> NumpyView<'py, T> {
         let dtype = array.dtype();
         let other_order = if cfg!(target_endian = "little") { b'>' } else { b'<' };
         let swapped = array.ndim() == 1
-            && dtype.kind() == T::KIND
+            && crate::array_like::NumpyKind::of_dtype(&dtype) == T::KIND
             && dtype.itemsize() == std::mem::size_of::<T>()
             && dtype.byteorder() == other_order;
         if !swapped {

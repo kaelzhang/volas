@@ -190,3 +190,36 @@ def test_an_object_claiming_to_be_an_array_is_no_array():
     assert isinstance(forged, np.ndarray)
     assert (Timestamp("2020-01-01") == forged) is False
     assert (Timestamp("2020-01-01") != forged) is True
+
+
+class _KindedArrayLike:
+    """A non-NumPy 1-D array-like whose `dtype` names only a kind character."""
+
+    def __init__(self, values, kind):
+        self.values = list(values)
+        self.dtype = type("Dtype", (), {"kind": kind, "itemsize": 8})()
+        self.ndim = 1
+        self.shape = (len(self.values),)
+
+    def __len__(self):
+        return len(self.values)
+
+    # Marks the object as a sequence; the column is read through `tolist()`, not this.
+    __getitem__ = lambda self, position: self.values[position]  # noqa: E731
+
+    def tolist(self):
+        return list(self.values)
+
+
+@pytest.mark.parametrize(("kind", "message"), [
+    ("c", "complex values have no volas dtype"),
+    ("m", "timedelta values have no volas dtype"),
+])
+def test_array_like_kind_without_a_volas_dtype_is_refused(kind, message):
+    with pytest.raises(TypeError, match=message):
+        DataFrame({"a": _KindedArrayLike([1.0, 2.0], kind)})
+
+
+def test_array_like_of_an_unknown_kind_is_read_through_its_values():
+    # "X" is no NumPy kind: the array-like's own values decide the column.
+    assert DataFrame({"a": _KindedArrayLike([1.0, 2.0], "X")})["a"].to_list() == [1.0, 2.0]

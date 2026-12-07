@@ -91,6 +91,49 @@ impl PySeries {
         bool_series(&self.inner, out)
     }
 
+    /// [`PySeries::replace`] with its operands already classified, so a frame classifies
+    /// them once for all of its columns.
+    pub(crate) fn replace_cells(
+        &self,
+        operand: &CellScalar<'_, '_>,
+        replacement: &CellScalar<'_, '_>,
+    ) -> PyResult<PySeries> {
+        let data = self.inner.data();
+        let Some(old) = replaced_cell(operand, data.dtype())? else {
+            return col_to_series(&self.inner, data.clone());
+        };
+        let old_key = cell_key(&old, 0);
+        let positions: Vec<usize> = (0..data.len()).filter(|&i| cell_key(data, i) == old_key).collect();
+        if positions.is_empty() {
+            return col_to_series(&self.inner, data.clone());
+        }
+        let newc = replacement.write(data.dtype())?;
+        let mut out = data.clone();
+        out.scatter(&positions, &newc).map_err(pyerr)?;
+        col_to_series(&self.inner, out)
+    }
+}
+
+/// The one cell `operand` matches in a `dtype` column, or `None` when it can match no
+/// cell there: a `str` column matches text only; a datetime column an instant
+/// (`Timestamp`, `datetime`, `np.datetime64`) or text that reads as a datetime, never a
+/// number; any other column neither text nor an instant. A missing operand matches the
+/// column's missing cells.
+pub(crate) fn replaced_cell(operand: &CellScalar<'_, '_>, dtype: volas_core::DType) -> PyResult<Option<Column>> {
+    if operand.is_na()? {
+        return Column::na_of(dtype, 1).map(Some).map_err(pyerr);
+    }
+    if dtype == volas_core::DType::Datetime {
+        return match operand.datetime_candidate() {
+            None => Ok(None),
+            Some(Err(_)) if operand.is_text() => Ok(None),
+            Some(instant) => Ok(Some(Column::datetime(vec![instant?]))),
+        };
+    }
+    if operand.is_instant() || (dtype == volas_core::DType::Utf8) != operand.is_text() {
+        return Ok(None);
+    }
+    operand.comparison(dtype, 1).map(Some)
 }
 
 #[pymethods]
@@ -127,46 +170,18 @@ impl PySeries {
 
     /// Replace every cell equal to `to_replace` with `value`, dtype-preserving
     /// (pandas scalar `replace`). A `to_replace` of another kind than the column
-    /// matches no cell, so the column is unchanged: a `str` column matches text only;
-    /// a datetime column an instant (`Timestamp`, `datetime`, `np.datetime64`) or
-    /// text that reads as a datetime, never a number; any other column neither text
-    /// nor an instant. A matched replacement that cannot be stored raises.
+    /// matches no cell, so the column is unchanged ([`replaced_cell`]). A matched
+    /// replacement that cannot be stored raises.
     pub(crate) fn replace(
         &self,
         to_replace: &Bound<'_, PyAny>,
         value: &Bound<'_, PyAny>,
     ) -> PyResult<PySeries> {
-        let n = self.inner.len();
-        let dtype = self.inner.data().dtype();
         let operand = CellScalar::of(to_replace)?;
         let replacement = CellScalar::of(value)?;
         operand.require_supported()?;
         replacement.require_supported()?;
-        let unchanged = || col_to_series(&self.inner, self.inner.data().clone());
-        let old = if operand.is_na()? {
-            Column::na_of(dtype, 1).map_err(pyerr)?
-        } else if dtype == volas_core::DType::Datetime {
-            match operand.datetime_candidate() {
-                None => return unchanged(),
-                Some(Err(_)) if operand.is_text() => return unchanged(),
-                Some(instant) => Column::datetime(vec![instant?]),
-            }
-        } else if operand.is_instant() || (dtype == volas_core::DType::Utf8) != operand.is_text() {
-            return unchanged();
-        } else {
-            operand.comparison(dtype, 1)?
-        };
-        let old_key = cell_key(&old, 0);
-        let positions: Vec<usize> = (0..n)
-            .filter(|&i| cell_key(self.inner.data(), i) == old_key)
-            .collect();
-        if positions.is_empty() {
-            return col_to_series(&self.inner, self.inner.data().clone());
-        }
-        let newc = replacement.write(dtype)?;
-        let mut data = self.inner.data().clone();
-        data.scatter(&positions, &newc).map_err(pyerr)?;
-        col_to_series(&self.inner, data)
+        self.replace_cells(&operand, &replacement)
     }
 
     /// Linear interpolation across interior missing values (pandas

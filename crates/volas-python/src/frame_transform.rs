@@ -42,18 +42,8 @@ fn replace_column_bytes(
 ) -> PyResult<u128> {
     let n = col.len();
     let dtype = col.dtype();
-    let old = if operand.is_na()? {
-        Column::na_of(dtype, 1).map_err(pyerr)?
-    } else if dtype == DType::Datetime {
-        match operand.datetime_candidate() {
-            None => return Ok(0),
-            Some(Err(_)) if operand.is_text() => return Ok(0),
-            Some(instant) => Column::datetime(vec![instant?]),
-        }
-    } else if operand.is_instant() || (dtype == DType::Utf8) != operand.is_text() {
+    let Some(old) = crate::series_transform::replaced_cell(operand, dtype)? else {
         return Ok(0);
-    } else {
-        operand.comparison(dtype, 1)?
     };
     let old_key = cell_key(&old, 0);
     let mut matched = 0usize;
@@ -156,7 +146,7 @@ impl PyDataFrame {
         let cols = (0..df.width())
             .map(|position| {
                 Ok(PySeries { inner: df.series_at(position) }
-                    .replace(to_replace, value)?
+                    .replace_cells(&operand, &replacement)?
                     .inner
                     .into_data())
             })
