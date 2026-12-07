@@ -9,7 +9,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyCapsuleMethods, PyDict, PyTuple};
 use volas_arrow::{
     check_column_request, check_frame_request, column_from_c_capsules_with, column_to_c_data, column_to_c_schema, frame_from_c_stream_with,
-    frame_to_c_stream, ArrowError, ImportOptions,
+    frame_to_c_stream, ArrowError, ArrowInput, ImportOptions,
 };
 use volas_core::Column;
 
@@ -40,7 +40,7 @@ impl<'py> FromPyObject<'_, 'py> for MaxBytes {
     }
 }
 
-fn arrow_err(e: impl std::fmt::Display) -> PyErr {
+pub(crate) fn arrow_err(e: impl std::fmt::Display) -> PyErr {
     PyValueError::new_err(format!("Arrow C-Data interface error: {e}"))
 }
 
@@ -100,15 +100,35 @@ pub(crate) fn column_from_arrow_obj(obj: &Bound<'_, PyAny>, options: ImportOptio
 }
 
 pub(crate) fn column_from_arrow_method(method: &Bound<'_, PyAny>, options: ImportOptions) -> PyResult<Column> {
+    with_capsules(method, |array, schema| {
+        // SAFETY: as `with_capsules` passes them.
+        unsafe { column_from_c_capsules_with(array, schema, options) }
+    })
+}
+
+/// The Arrow array the `__arrow_c_array__` method `method` exports, taken out of its
+/// capsules and validated, nothing of it materialized yet.
+pub(crate) fn arrow_input(method: &Bound<'_, PyAny>) -> PyResult<ArrowInput> {
+    with_capsules(method, |array, schema| {
+        // SAFETY: as `with_capsules` passes them.
+        unsafe { ArrowInput::from_c_capsules(array, schema) }
+    })
+}
+
+/// `import` of the payload pointers of the `(schema, array)` capsule pair the
+/// `__arrow_c_array__` method `method` exports: a valid, not-yet-consumed C-Data pair
+/// (their names checked), the capsules alive across the call.
+fn with_capsules<T>(
+    method: &Bound<'_, PyAny>,
+    import: impl FnOnce(*mut c_void, *const c_void) -> Result<T, ArrowError>,
+) -> PyResult<T> {
     let pair = method.call0()?;
     let (schema_cap, array_cap) = pair.extract::<(Bound<'_, PyCapsule>, Bound<'_, PyCapsule>)>()?;
     let schema_ptr = capsule_pointer(&schema_cap, SCHEMA_NAME)?;
     let array_ptr = capsule_pointer(&array_cap, ARRAY_NAME)?;
-    // SAFETY: the capsules are a valid, not-yet-consumed C-Data pair (their names were
-    // checked); `schema_cap` / `array_cap` stay alive across the call below.
-    let col = unsafe { column_from_c_capsules_with(array_ptr, schema_ptr, options) }.map_err(arrow_err)?;
+    let imported = import(array_ptr, schema_ptr).map_err(arrow_err)?;
     drop((schema_cap, array_cap));
-    Ok(col)
+    Ok(imported)
 }
 
 /// `__arrow_c_stream__`: one `arrow_array_stream` capsule yielding the frame as a

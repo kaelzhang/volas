@@ -121,12 +121,18 @@ import numpy as np, pandas as pd, pyarrow as pa, volas
 arr = pd.array([1, 2, None, 4, 5, 6], dtype="Int64")
 
 class Later:
-    """A six-row Arrow column: reading its length runs Python after `arr` was admitted
-    and before `arr` is read."""
+    """A six-row Arrow column: planning it (its length or its Arrow array, whichever is
+    read first) runs Python after `arr` was admitted and before `arr` is read."""
+    planned = False
+    def plan(self):
+        if not self.planned:
+            self.planned = True
+            {change}
     def __len__(self):
-        {change}
+        self.plan()
         return 6
     def __arrow_c_array__(self, requested_schema=None):
+        self.plan()
         return pa.array([0.0] * 6).__arrow_c_array__(requested_schema)
 
 try:

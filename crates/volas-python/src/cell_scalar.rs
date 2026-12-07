@@ -212,7 +212,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
                 let s = v
                     .cast::<PyString>()
                     .map_err(|_| PyTypeError::new_err("expected a string"))?;
-                crate::sequence::repeated_str_column(s, 1)
+                crate::sequence::repeated_str_column(s, 1, None)
             }
             DType::Datetime => Ok(Column::datetime(vec![self.datetime()?])),
         }
@@ -242,7 +242,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
                         "cannot compare a str column with a non-string scalar",
                     ));
                 }
-                crate::sequence::repeated_str_column(self.value.cast::<PyString>()?, n)
+                crate::sequence::repeated_str_column(self.value.cast::<PyString>()?, n, None)
             }
             DType::Datetime => {
                 let instant = self.datetime()?;
@@ -325,7 +325,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         match scalar.source {
             Source::Float(x) => Ok(Some(Column::f64(vec![x]))),
             Source::Bool(b) => Ok(Some(Column::bool(vec![b]))),
-            Source::Text => crate::sequence::repeated_str_column(v.cast::<PyString>()?, 1).map(Some),
+            Source::Text => crate::sequence::repeated_str_column(v.cast::<PyString>()?, 1, None).map(Some),
             Source::Instant => Ok(Some(Column::datetime(vec![parse_ts(v)?]))),
             Source::MissingInstant => Ok(Some(Column::datetime(vec![NAT]))),
             Source::Missing => Ok(Some(Column::f64(vec![f64::NAN]))),

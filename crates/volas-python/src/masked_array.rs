@@ -15,7 +15,7 @@ use crate::coerce::{
     base_ndarray, binary_numpy_dtype_error, column_rank_error, int64_overflow, ndarray_method, no_complex_dtype,
     no_timedelta_dtype, numpy_bools, numpy_ma, numpy_time_dtype, plain_ndarray_to_column, CoerceDepth,
 };
-use crate::frame_input::{ColumnBudget, Extent};
+use crate::frame_input::{object_array_bytes, ColumnBudget, Extent, PlannedSource};
 use crate::pyerr;
 use crate::sequence::LIST_SLOT;
 
@@ -24,7 +24,6 @@ use crate::sequence::LIST_SLOT;
 #[derive(Clone, Copy)]
 pub(crate) enum MaskedLayout {
     Direct(DirectLayout),
-    Unsupported(u8),
     Fallback { itemsize: usize, is_text: bool },
 }
 
@@ -84,7 +83,9 @@ impl DirectLayout {
 }
 
 impl MaskedLayout {
-    pub(crate) fn from_dtype(kind: u8, itemsize: usize) -> Self {
+    /// The layout of values of NumPy dtype `(kind, itemsize)`; an element kind volas
+    /// has no dtype for is refused.
+    pub(crate) fn from_dtype(kind: u8, itemsize: usize) -> PyResult<Self> {
         let direct = match (kind, itemsize) {
             (b'f', 8) => DirectLayout::Float64,
             (b'f', 4) => DirectLayout::Float32,
@@ -99,17 +100,17 @@ impl MaskedLayout {
             (b'u', 1) => DirectLayout::UInt8,
             (b'b', 1) => DirectLayout::Bool,
             (b'M', 8) => DirectLayout::Datetime,
-            (b'c' | b'm' | b'S' | b'V', _) => return Self::Unsupported(kind),
-            _ => return Self::Fallback { itemsize, is_text: matches!(kind, b'U' | b'T') },
+            (b'c' | b'm' | b'S' | b'V', _) => return Err(unsupported_kind_error(kind)),
+            _ => return Ok(Self::Fallback { itemsize, is_text: matches!(kind, b'U' | b'T') }),
         };
-        Self::Direct(direct)
+        Ok(Self::Direct(direct))
     }
 
     pub(crate) fn output_dtype(self) -> Option<DType> {
         match self {
             Self::Direct(direct) => Some(direct.output_dtype()),
             Self::Fallback { is_text: true, .. } => Some(DType::Utf8),
-            Self::Unsupported(_) | Self::Fallback { is_text: false, .. } => None,
+            Self::Fallback { is_text: false, .. } => None,
         }
     }
 
@@ -119,7 +120,6 @@ impl MaskedLayout {
         let valid = len.div_ceil(8) as u128;
         match self {
             Self::Direct(direct) => direct.retained_bytes(len),
-            Self::Unsupported(_) => 0,
             Self::Fallback { itemsize, is_text: true } => n
                 .saturating_add(1)
                 .saturating_mul(8)
@@ -137,7 +137,6 @@ impl MaskedLayout {
         let mask = if mask_alloc { n } else { 0 };
         let retained = self.retained_bytes(len);
         match self {
-            Self::Unsupported(_) => 0,
             Self::Fallback { itemsize, .. } => {
                 // getmaskarray (n) + missing Vec<bool> (n) + data.copy() (itemsize*n)
                 // + tolist()/listed() (LIST_SLOT*n) + output column (retained).
@@ -167,13 +166,41 @@ pub(crate) struct MaskedArrayPlan<'py> {
 }
 
 impl<'py> MaskedArrayPlan<'py> {
+    /// Plan a NumPy masked array: an `object` array's cells (masked ones too) are read in
+    /// place and the column priced at their text when they build a string column; a
+    /// `<U` array's item size bounds its text.
     pub(crate) fn inspect(v: &Bound<'py, PyAny>) -> PyResult<Option<Self>> {
         let Some(ma) = numpy_ma(v)? else { return Ok(None) };
         let array = v.cast::<PyUntypedArray>()?;
         let dtype = array.dtype();
-        let layout = MaskedLayout::from_dtype(dtype.kind(), dtype.itemsize());
-        let extent = Extent::of_array(array);
+        let layout = MaskedLayout::from_dtype(dtype.kind(), dtype.itemsize())?;
+        let mut extent = Extent::of_array(array);
+        let retained = layout.retained_bytes(extent.row_count());
+        match dtype.kind() {
+            // a masked cell is built missing: the column then has a validity bitmap
+            b'O' => {
+                let validity = (extent.row_count().div_ceil(64) as u128) * 8;
+                let price = object_array_bytes(array)?;
+                if price.read {
+                    extent = extent.with_text(price.bytes.saturating_add(validity).max(retained));
+                }
+            }
+            b'U' => extent = extent.with_text(retained),
+            _ => {}
+        }
         Ok(Some(Self { v: array.clone(), ma, extent, layout }))
+    }
+
+    /// The bytes the column is priced at: its layout's, or the text its cells hold.
+    fn retained(&self) -> u128 {
+        let layout = self.layout.retained_bytes(self.extent.row_count());
+        self.extent.text().map_or(layout, |text| text.max(layout))
+    }
+
+    /// The peak bytes building the column holds, its priced bytes among them.
+    fn peak(&self) -> u128 {
+        let layout = self.layout.retained_bytes(self.extent.row_count());
+        self.layout.peak_bytes(self.extent.row_count(), true).saturating_add(self.retained() - layout)
     }
 
     /// Refuse the array once it is no longer 1-D of the planned length and layout.
@@ -184,15 +211,15 @@ impl<'py> MaskedArrayPlan<'py> {
     pub(crate) fn budget(&self) -> ColumnBudget {
         ColumnBudget {
             rows: self.extent.row_count(),
-            peak: self.layout.peak_bytes(self.extent.row_count(), true),
-            retained: self.layout.retained_bytes(self.extent.row_count()),
+            peak: self.peak(),
+            retained: self.retained(),
             dtype: self.layout.output_dtype(),
             borrowed: false,
         }
     }
 
     pub(crate) fn admit_single(&self) -> PyResult<()> {
-        let peak = self.layout.peak_bytes(self.extent.row_count(), true);
+        let peak = self.peak();
         if peak > 0 {
             volas_core::admit_bytes(self.extent.row_count(), peak, "NumPy values").map_err(pyerr)?;
         }
@@ -200,13 +227,13 @@ impl<'py> MaskedArrayPlan<'py> {
     }
 
     /// Build the column at the planned extent: checked before NumPy expands the mask,
-    /// and again on the values the column is read from.
-    pub(crate) fn build(self, depth: CoerceDepth) -> PyResult<Column> {
+    /// and again on the values the column is read from; a string column within the
+    /// bytes it was priced at, or else the `max_bytes` the frame's budget leaves it.
+    pub(crate) fn build(self, depth: CoerceDepth, max_bytes: u64) -> PyResult<Column> {
         self.admit_single()?;
         self.check_source()?;
         match self.layout {
-            MaskedLayout::Unsupported(kind) => Err(unsupported_kind_error(kind)),
-            MaskedLayout::Fallback { .. } => self.build_fallback(depth),
+            MaskedLayout::Fallback { .. } => self.build_fallback(depth, max_bytes),
             MaskedLayout::Direct(_) => {
                 let mask = self
                     .ma
@@ -219,7 +246,7 @@ impl<'py> MaskedArrayPlan<'py> {
         }
     }
 
-    fn build_fallback(self, depth: CoerceDepth) -> PyResult<Column> {
+    fn build_fallback(self, depth: CoerceDepth, max_bytes: u64) -> PyResult<Column> {
         let py = self.v.py();
         let mask = self.ma.call_method1("getmaskarray", (&self.v,))?;
         let missing = numpy_bools(&mask)?
@@ -236,7 +263,8 @@ impl<'py> MaskedArrayPlan<'py> {
             };
             data.set_item(&mask, hole)?;
         }
-        let col = plain_ndarray_to_column(data.cast::<PyUntypedArray>()?, depth.descend()?)?;
+        let planned = Some(PlannedSource::new(NUMPY_MASKED, self.extent, max_bytes));
+        let col = plain_ndarray_to_column(data.cast::<PyUntypedArray>()?, depth.descend()?, planned)?;
         drop(data);
         col.with_missing_mask(&missing).map_err(pyerr)
     }
@@ -345,9 +373,8 @@ fn checked_layout(
         return Err(column_rank_error());
     }
     let dtype = data.dtype();
-    let layout = match MaskedLayout::from_dtype(dtype.kind(), dtype.itemsize()) {
+    let layout = match MaskedLayout::from_dtype(dtype.kind(), dtype.itemsize())? {
         MaskedLayout::Direct(layout) => layout,
-        MaskedLayout::Unsupported(kind) => return Err(unsupported_kind_error(kind)),
         MaskedLayout::Fallback { .. } => {
             return Err(PyTypeError::new_err(format!(
                 "{source} values must have a fixed-width numeric, bool or datetime64 dtype, not {}",

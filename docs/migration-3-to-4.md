@@ -129,6 +129,24 @@ Commit `df389c3` (`fix(python)!`).
 - To do: match such inputs by `MemoryError`, `TypeError` or `KeyError`; nothing
   changes for a sequence whose items exist.
 
+### Frame inputs are built as they were priced
+
+- Before: `DataFrame(dict)` built an array-like or sequence without `len()` (an object
+  with a `dtype` and `.values`, `__array__` or `tolist()`, a class with only
+  `__getitem__`) as whatever converting it produced, outside the frame's memory
+  admission; a list or array whose strings were replaced by longer ones after the frame
+  was priced was built at the new size; and a sequence was listed in full, however far
+  its iteration ran past its length, before its row count was checked.
+- Now: such a column or `index=` (and `to_datetime`'s input) raises `TypeError`
+  ("column values must have a length …") before any column is built. A source whose
+  cells were read while pricing (a list, a tuple, a sequence, an `object` array, a pandas
+  `object` or `string[python]` column) raises `ValueError` ("… values changed from P to
+  B bytes after admission") when its text outgrew the price, and a source yielding past
+  its admitted rows raises `ValueError` ("… changed from N to more than N rows after
+  admission") at the first extra item.
+- To do: give a column a length (`list(values)` or `numpy.asarray(values)`), and do not
+  change a column's values while the frame is being built.
+
 ### Bounded frames keep every computed column equal to the unbounded history
 
 Commits `d671412` and `7d944b3` (`fix(window)!`).

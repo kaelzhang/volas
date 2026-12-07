@@ -212,6 +212,13 @@ pub(crate) fn column_from_validated_data(data: ArrayData, options: ImportOptions
 }
 
 
+/// The bytes an import of `data` taking an owned snapshot materializes: the storage
+/// [`import_batch`] admits for it with [`ImportOptions::copy`].
+pub(crate) fn owned_bytes(data: &ArrayData) -> Result<u128, ArrowError> {
+    let src = make_array(data.clone());
+    Ok(Owned::plan(src.data_type(), src.len(), [&src])?.storage().bytes())
+}
+
 pub(crate) fn admit_import(
     plan: MaterializationPlan,
     budget: &mut MemoryBudget,

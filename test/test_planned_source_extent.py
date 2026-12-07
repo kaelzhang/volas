@@ -26,14 +26,21 @@ n, N = {n}, {big}
 {setup}
 
 class Later:
-    """An Arrow input of `rows` rows: reading its length runs `change` after every
-    earlier input was planned and before any column is built."""
+    """An Arrow input of `rows` rows: planning it (its length or its Arrow array,
+    whichever is read first) runs `change` after every earlier input was planned and
+    before any column is built."""
     def __init__(self, rows):
         self.rows = rows
+        self.planned = False
+    def plan(self):
+        if not self.planned:
+            self.planned = True
+            change()
     def __len__(self):
-        change()
+        self.plan()
         return self.rows
     def __arrow_c_array__(self, requested_schema=None):
+        self.plan()
         return pa.array(list(range(self.rows)), pa.int64()).__arrow_c_array__(requested_schema)
 
 try:

@@ -1,0 +1,397 @@
+"""The cumulative frame budget bounds every byte a ``DataFrame`` build allocates.
+
+``DataFrame(dict)`` and ``DataFrame.from_pandas`` price every input from a plan and admit
+the frame's peak before any column is allocated. Three ways past that budget are closed:
+
+- a string column is built within the bytes its plan priced it at. A plan that read the
+  source's cells (a list, a tuple, a sequence, an ``object`` array, a pandas ``object`` or
+  ``string[python]`` column) priced their text, and cells changed after admission are
+  refused with a ``ValueError`` naming the source; a plan whose text exists only through
+  a conversion leaves it what the frame's budget leaves it, past which is a
+  ``MemoryError``;
+- an input no plan can price is refused while the frame is planned: an array-like or
+  sequence without a length, an element kind volas has no dtype for. An Arrow array is
+  taken and priced while planning;
+- a sequence (or array-like read by the sequence protocol) is read item by item, at most
+  to the rows it was admitted at: the first item past them is refused before it is kept.
+
+Each probe runs in a child process and prints its outcome; none allocates host-sized
+memory.
+"""
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from test.test_string_materialization_admission import _host_memory_bytes
+
+ROOT = Path(__file__).resolve().parents[1]
+
+N = 6
+
+PROBE = r'''
+import collections, numpy as np, pandas as pd, pyarrow as pa, volas
+n = {n}
+{setup}
+
+class Later:
+    """A one-row-per-cell Arrow input: planning it (its length or its Arrow array,
+    whichever is read first) runs `change` after every earlier input was planned and
+    before any column is built."""
+    def __init__(self, rows):
+        self.rows = rows
+        self.planned = False
+    def plan(self):
+        if not self.planned:
+            self.planned = True
+            change()
+    def __len__(self):
+        self.plan()
+        return self.rows
+    def __arrow_c_array__(self, requested_schema=None):
+        self.plan()
+        return pa.array(list(range(self.rows)), pa.int64()).__arrow_c_array__(requested_schema)
+
+try:
+    df = {build}
+except (TypeError, ValueError, MemoryError) as refused:
+    print(type(refused).__name__ + ": " + str(refused))
+else:
+    print("built", len(df), dict(df.dtypes))
+{after}
+'''
+
+
+def outcome(setup, build='volas.DataFrame({"a": col}, index=Later(n))', after=''):
+    probe = PROBE.format(n=N, setup=setup, build=build, after=after)
+    done = subprocess.run([sys.executable, '-c', probe], capture_output=True, text=True, timeout=300, cwd=ROOT)
+    assert done.returncode == 0, (done.returncode, done.stderr[-800:])
+    return done.stdout.strip()
+
+
+def text_bytes(cell_bytes, nulls=False, rows=N):
+    """The bytes of a `rows`-row string column of `cell_bytes` UTF-8 bytes a cell:
+    offsets, text and (with missing cells) the validity bitmap."""
+    return (rows + 1) * 8 + rows * cell_bytes + (-(-rows // 64) * 8 if nulls else 0)
+
+
+def changed(source, planned, built):
+    return f'ValueError: {source} values changed from {planned} to {built} bytes after admission'
+
+
+# -- cells the plan read: their text is what was admitted ------------------------------------
+
+def test_a_list_given_longer_strings_after_admission_is_refused():
+    setup = 'col = ["a"] * n\ndef change(): col[:] = ["bb"] * n'
+    assert outcome(setup) == changed('Python list', text_bytes(1), text_bytes(2))
+
+
+def test_a_list_of_numbers_given_strings_after_admission_is_refused():
+    # six integers are priced at their eight bytes a cell
+    setup = 'col = [1] * n\ndef change(): col[:] = ["b"] * n'
+    assert outcome(setup) == changed('Python list', 8 * N, text_bytes(1))
+
+
+def test_a_sequence_given_longer_strings_after_admission_is_refused():
+    setup = 'col = collections.UserList(["a"] * n)\ndef change(): col.data[:] = ["bb"] * n'
+    assert outcome(setup) == changed('sequence', text_bytes(1), text_bytes(2))
+
+
+def test_an_object_array_given_longer_strings_after_admission_is_refused():
+    setup = 'col = np.array(["a"] * n, dtype=object)\ndef change(): col[:] = "bb"'
+    assert outcome(setup) == changed('NumPy array', text_bytes(1), text_bytes(2))
+
+
+def test_a_zero_stride_object_array_given_a_longer_string_after_admission_is_refused():
+    setup = ('cell = np.array(["a"], dtype=object)\n'
+             'col = np.broadcast_to(cell, (n,))\n'
+             'def change(): cell[0] = "bb"')
+    assert outcome(setup) == changed('NumPy array', text_bytes(1), text_bytes(2))
+
+
+def test_a_masked_object_array_given_longer_strings_after_admission_is_refused():
+    # a masked cell is built missing: the price holds a validity bitmap
+    setup = 'col = np.ma.array(np.array(["a"] * n, dtype=object))\ndef change(): col.data[:] = "bbb"'
+    assert outcome(setup) == changed('NumPy masked array', text_bytes(1, nulls=True), text_bytes(3))
+
+
+def test_a_pandas_object_series_given_longer_strings_after_admission_is_refused():
+    # an `object` Series in a dict is an array-like: its `object` values are read in place
+    setup = 'col = pd.Series(["a"] * n, dtype=object)\ndef change(): col.iloc[:] = "bb"'
+    assert outcome(setup) == changed('array-like', text_bytes(1), text_bytes(2))
+
+
+def test_a_pandas_python_string_series_given_longer_strings_after_admission_is_refused():
+    setup = 'col = pd.Series(["a"] * n, dtype="string[python]")\ndef change(): col.iloc[:] = "bb"'
+    assert outcome(setup) == changed('pandas Series', text_bytes(1), text_bytes(2))
+
+
+LONGER = '''
+class Longer(pd.Series):
+    """A six-row pandas Series whose `tolist()` hands back longer strings."""
+    @property
+    def _constructor(self):
+        return Longer
+    @property
+    def _constructor_expanddim(self):
+        return LongerFrame
+    def tolist(self):
+        return ["bb"] * n
+
+class LongerFrame(pd.DataFrame):
+    @property
+    def _constructor(self):
+        return LongerFrame
+    @property
+    def _constructor_sliced(self):
+        return Longer
+
+frame = LongerFrame({{"a": Longer(["a"] * n, dtype={dtype!r})}})
+def change(): pass
+'''
+
+
+@pytest.mark.parametrize('dtype', ['object', 'string[python]'])
+def test_a_pandas_frame_column_whose_strings_outgrow_their_cells_is_refused(dtype):
+    setup = LONGER.format(dtype=dtype)
+    assert outcome(setup, 'volas.DataFrame.from_pandas(frame)') == \
+        changed('pandas Series', text_bytes(1), text_bytes(2))
+
+
+@pytest.mark.parametrize('setup', [
+    'col = ["a", None, np.str_("dd"), np.array("e"), pd.NA, pd.NaT]',
+    'col = ("a", "bb", None, "d", "e", "f")',
+    'col = collections.UserList(["a", None, "c", "d", "e", "ff"])',
+    'col = np.array(["a", None, pd.NA, "d", "e", "f"], dtype=object)',
+    'col = np.broadcast_to(np.array(["abc"], dtype=object), (n,))',
+    'col = np.ma.array(np.array(["a", "b", "c", "d", "e", "f"], dtype=object), mask=[0, 1, 0, 0, 0, 0])',
+    'col = np.array(["a", "bb", "c", "d", "e", "ffff"])',
+    'col = pd.Series(["a", None, "c", "d", "e", "f"], dtype=object)',
+    'col = pd.Series(["a", None, "c", "d", "e", "f"], dtype="string[python]")',
+    'col = pd.Series(["a", None, "c", "d", "e", "f"], dtype="string[pyarrow]")',
+    'col = pd.Series(pd.Categorical(["a", "bb", "a", "a", "a", "a"]))',
+    'col = np.array(["x" * 100] * n, dtype=np.dtypes.StringDType())',
+    'col = pa.array(["a", None, "c", "d", "e", "f"])',
+    # 0-d array cells: an `object` one's text is read, a `StringDType` one's only built
+    'col = ["a", np.array("bb", dtype=object), "c", "d", "e", "f"]',
+    'col = ["a", np.array("b" * 100, dtype=np.dtypes.StringDType()), "c", "d", "e", "f"]',
+], ids=['list', 'tuple', 'sequence', 'object-array', 'zero-stride', 'masked-object', 'unicode-array',
+        'pandas-object', 'pandas-python-string', 'pandas-arrow-string', 'categorical', 'string-dtype', 'arrow',
+        'object-cell', 'string-dtype-cell'])
+def test_an_unchanged_string_source_is_built(setup):
+    assert outcome(setup + '\ndef change(): pass') == "built 6 {'a': 'str'}"
+
+
+def test_unchanged_pandas_string_columns_are_built_from_pandas():
+    setup = ('frame = pd.DataFrame({"a": pd.Series(["a", None, float("nan"), "d", "e", "f"], dtype=object),\n'
+             '                      "b": pd.Series(["a", None, "c", "d", "e", "f"], dtype="string[python]"),\n'
+             '                      "c": ["a", None, "c", "d", "e", "f"]})\n'
+             'def change(): pass')
+    assert outcome(setup, 'volas.DataFrame.from_pandas(frame)') == \
+        "built 6 {'a': 'str', 'b': 'str', 'c': 'str'}"
+
+
+# -- text a conversion makes: within what the frame's budget leaves the column -------------
+
+# A zero-stride float64 column declaring all but `SPARE` bytes of the host's memory is
+# admitted (no memory backs it) and leaves the string column before it that much room; it
+# is never built: the string column is refused first.
+SPARE = 1000
+
+BUDGET = '''
+filler = np.broadcast_to(np.float64(0), ({filler_rows},))
+{setup}
+def change(): pass
+'''
+
+UNPRICED = {
+    'array-like': '''
+class Values:
+    """An object array-like whose text exists only once `tolist()` makes it."""
+    dtype = np.dtype(object)
+    ndim = 1
+    def __len__(self):
+        return n
+    def tolist(self):
+        return ["x" * 1000] * n
+col = Values()''',
+    'NumPy array': 'col = np.array(["x" * 1000] * n, dtype=np.dtypes.StringDType())',
+}
+
+
+@pytest.mark.parametrize('source', UNPRICED)
+def test_text_a_conversion_makes_past_the_frame_budget_is_refused_before_it_is_built(source):
+    filler_rows = (_host_memory_bytes() - SPARE) // 8
+    left = _host_memory_bytes() - 8 * filler_rows
+    setup = BUDGET.format(filler_rows=filler_rows, setup=UNPRICED[source])
+    built = text_bytes(1000)
+    assert outcome(setup, 'volas.DataFrame({"a": col, "b": filler})') == (
+        f"MemoryError: cannot reserve {N} str values: {built} bytes exceed the {left} bytes "
+        "the frame's other inputs leave of the host's physical memory")
+
+
+def test_an_arrow_column_is_priced_with_the_frame():
+    # the Arrow text is taken while planning and counted in the frame's admission
+    filler_rows = (_host_memory_bytes() - SPARE) // 8
+    setup = BUDGET.format(filler_rows=filler_rows, setup='col = pa.array(["x" * 1000] * n)')
+    refused = outcome(setup, 'volas.DataFrame({"a": col, "b": filler})')
+    assert refused.startswith(f'MemoryError: cannot reserve {filler_rows} frame input bytes: '), refused
+
+
+# -- inputs no plan can price: refused while the frame is planned ------------------------------
+
+LENGTHLESS = {
+    'datetime': '''
+class Col:
+    dtype = np.dtype("M8[ns]")
+    ndim = 1
+    @property
+    def values(self):
+        return np.arange(n).astype("M8[ns]")''',
+    'unsigned': '''
+class Col:
+    dtype = np.dtype("u4")
+    ndim = 1
+    def __array__(self, dtype=None, copy=None):
+        return np.arange(n, dtype="u4")''',
+    'object': '''
+class Col:
+    dtype = np.dtype(object)
+    ndim = 1
+    def tolist(self):
+        return ["a"] * n''',
+    'sequence': '''
+class Col:
+    def __getitem__(self, i):
+        if i >= n:
+            raise IndexError(i)
+        return i''',
+}
+
+NO_LENGTH = ('TypeError: column values must have a length: an array-like or sequence '
+             'without len() cannot be admitted')
+
+
+@pytest.mark.parametrize('kind', LENGTHLESS)
+@pytest.mark.parametrize('build', [
+    'volas.DataFrame({"a": Col()})',
+    'volas.DataFrame({"a": range(n)}, index=Col())',
+], ids=['column', 'index'])
+def test_a_column_without_a_length_is_refused(kind, build):
+    assert outcome(LENGTHLESS[kind] + '\ndef change(): pass', build) == NO_LENGTH
+
+
+def test_to_datetime_refuses_values_without_a_length():
+    setup = LENGTHLESS['datetime'] + '\ndef change(): pass'
+    assert outcome(setup, 'volas.DataFrame({"a": volas.to_datetime(Col())})') == NO_LENGTH
+
+
+@pytest.mark.parametrize(('setup', 'refused'), [
+    ('col = b"ab"', 'TypeError: bytes have no volas dtype; decode them to str, or pass a list of integers'),
+    ('col = np.zeros((2, 3))', 'TypeError: column values must be a 1-D array'),
+    ('col = "abc"', 'TypeError: column values must be a 1-D numeric array, a list of numbers, or a list of strings'),
+    ('col = (i for i in range(n))',
+     'TypeError: column values must be a 1-D numeric array, a list of numbers, or a list of strings'),
+    ('col = np.zeros(n, complex)', 'TypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'),
+    ('col = np.zeros(n, "S2")', 'TypeError: NumPy byte-string and void arrays have no volas dtype'),
+    ('class Complex:\n    dtype = np.dtype(complex)\n    def __len__(self):\n        return n\ncol = Complex()',
+     'TypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'),
+    ('col = pd.arrays.SparseArray(np.ones(n, complex))',
+     'TypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'),
+    ('col = np.ma.array(np.zeros(n, "m8[s]"))', 'TypeError: timedelta values have no volas dtype; convert them '
+     "explicitly, e.g. arr / np.timedelta64(1, 's') for float seconds or arr.astype('int64') for integer counts "
+     "of the array's unit"),
+], ids=['bytes', 'two-dimensional', 'str', 'generator', 'complex', 'byte-string', 'complex-array-like',
+        'complex-sparse', 'masked-timedelta'])
+def test_values_no_column_holds_keep_their_refusal(setup, refused):
+    assert outcome(setup + '\ndef change(): pass', 'volas.DataFrame({"a": col})') == refused
+
+
+def test_a_pandas_frame_column_of_an_unsupported_kind_is_refused():
+    setup = 'frame = pd.DataFrame({"a": np.ones(n, complex)})\ndef change(): pass'
+    assert outcome(setup, 'volas.DataFrame.from_pandas(frame)') == \
+        'TypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'
+
+
+@pytest.mark.parametrize('build', ['df.__setitem__("b", bytearray(b"abcdef")) or df', 'df.isin(b"ab")'],
+                         ids=['assigned', 'membership'])
+def test_bytes_read_as_column_values_outside_a_plan_keep_their_refusal(build):
+    setup = 'df = volas.DataFrame({"a": list(range(n))})\ndef change(): pass'
+    assert outcome(setup, build) == \
+        'TypeError: bytes have no volas dtype; decode them to str, or pass a list of integers'
+
+
+def test_a_half_precision_array_is_built_from_its_listed_cells():
+    setup = 'col = np.arange(n, dtype=np.float16)\ndef change(): pass'
+    assert outcome(setup, 'volas.DataFrame({"a": col})') == "built 6 {'a': 'float64'}"
+
+
+def test_an_unsupported_kind_is_refused_before_another_column_is_built():
+    # planning refuses it: the column before it, which no build accepts either, is never built
+    setup = 'col = np.zeros(n, complex)\ndef change(): pass'
+    assert outcome(setup, 'volas.DataFrame({"a": [1, "a", 2, 3, 4, 5], "b": col})') == \
+        'TypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'
+
+
+# -- reads past the admitted rows: refused at the first extra item ----------------------------
+
+ENDLESS = '''
+yielded = 0
+class Endless(collections.UserList):
+    """Declares six items and yields a thousand, counting what is read."""
+    def __iter__(self):
+        global yielded
+        for i in range(1000):
+            yielded += 1
+            yield i
+'''
+
+UNSIGNED_ENDLESS = '''
+yielded = 0
+class Endless:
+    """A uint32 array-like of six declared rows whose items run on, counting reads."""
+    dtype = np.dtype("u4")
+    def __len__(self):
+        return n
+    def __getitem__(self, i):
+        global yielded
+        if i >= 1000:
+            raise IndexError(i)
+        yielded += 1
+        return np.uint32(i)
+'''
+
+DATETIME_ENDLESS = UNSIGNED_ENDLESS.replace('np.dtype("u4")', 'np.dtype("M8[ns]")').replace(
+    'np.uint32(i)', 'np.datetime64(i, "ns")')
+
+
+def more(source):
+    return f'ValueError: {source} changed from {N} to more than {N} rows after admission'
+
+
+@pytest.mark.parametrize(('setup', 'source', 'read'), [
+    # pricing reads the sequence's first item, a number (no string column), then building
+    # reads it again up to the first extra item
+    (ENDLESS + 'col = Endless(range(n))', 'sequence', 1 + N + 1),
+    # pricing reads every item, text, up to the first extra one
+    (ENDLESS.replace('yield i', 'yield str(i)') + 'col = Endless(range(n))', 'sequence', N + 1),
+    (UNSIGNED_ENDLESS + 'col = Endless()', 'array-like', N + 1),
+    (DATETIME_ENDLESS + 'col = Endless()', 'array-like', N + 1),
+], ids=['sequence', 'text-sequence', 'unsigned-array-like', 'datetime-array-like'])
+def test_a_planned_source_yielding_past_its_rows_is_refused_at_the_first_extra_item(setup, source, read):
+    assert outcome(setup + '\ndef change(): pass', 'volas.DataFrame({"a": col})', after='print("yielded", yielded)') == \
+        f'{more(source)}\nyielded {read}'
+
+
+def test_an_assigned_sequence_yielding_past_its_length_is_refused_at_the_first_extra_item():
+    setup = ENDLESS + 'df = volas.DataFrame({"a": list(range(n))})\ndef change(): pass'
+    build = 'df.__setitem__("b", Endless(range(n))) or df'
+    assert outcome(setup, build, after='print("yielded", yielded)') == f'{more("sequence")}\nyielded {N + 1}'
+
+
+def test_a_sequence_without_a_length_is_still_read_where_one_column_is_built():
+    # assignment builds one column, admitted as its items are read
+    setup = LENGTHLESS['sequence'] + '\ndf = volas.DataFrame({"a": list(range(n))})\ndef change(): pass'
+    assert outcome(setup, 'df.__setitem__("b", Col()) or df') == "built 6 {'a': 'int64', 'b': 'int64'}"
