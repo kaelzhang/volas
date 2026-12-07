@@ -262,6 +262,35 @@ def test_replace_checks_replacement_source_even_without_a_match():
     assert df["x"].to_list() == [1]
 
 
+class _CountedNumber:
+    """A float-protocol number that counts how often its source type is read.
+
+    Classifying a cell operand looks up its `dtype` once; the count is how many times
+    the operand was classified.
+    """
+
+    def __init__(self, value):
+        self.value = value
+        self.reads = 0
+
+    @property
+    def dtype(self):
+        self.reads += 1
+        return None
+
+    def __float__(self):
+        return self.value
+
+
+def test_frame_replace_classifies_its_operands_once_for_every_column():
+    # Three float columns: 1.0 matches in each one, so every column is replaced.
+    df = DataFrame({"a": [1.0, 2.0], "b": [1.0, 3.0], "c": [4.0, 1.0]})
+    old, new = _CountedNumber(1.0), _CountedNumber(9.0)
+    out = df.replace(old, new)
+    assert [out[name].to_list() for name in "abc"] == [[9.0, 2.0], [9.0, 3.0], [4.0, 9.0]]
+    assert (old.reads, new.reads) == (1, 1)
+
+
 def test_missing_type_name_does_not_admit_a_decimal_subclass():
     class NAType(Decimal):
         pass

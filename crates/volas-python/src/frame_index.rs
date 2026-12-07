@@ -71,7 +71,7 @@ pub(crate) fn as_bool_mask<'a>(
     if let Some(bits) = bool_mask_key(sel, labels)? {
         return collect(&bits.values());
     }
-    if crate::array_like::dtype_kind(sel)? == Some(b'b') {
+    if crate::array_like::dtype_kind(sel)? == Some(crate::array_like::NumpyKind::Bool) {
         return Err(PyTypeError::new_err("boolean mask must be a one-dimensional bool array, Series or list"));
     }
     Ok(None)

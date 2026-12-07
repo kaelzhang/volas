@@ -9,22 +9,23 @@ use volas_core::{datetime, Column, DType};
 
 #[allow(unused_imports)]
 use crate::*;
+use crate::array_like::NumpyKind;
 use crate::sequence::{admit_cells, declared_cells, listed, sequence_items, LIST_SLOT};
 
 /// A NumPy element type every bit pattern of which is a value of the type — what Rust
 /// may read out of a foreign buffer as it is. `bool` is not one (a byte other than 0 /
 /// 1 is no Rust `bool`): bool arrays are read by byte value ([`numpy_bools`]).
 pub(crate) trait Plain: Element + Copy {
-    /// The NumPy kind character of the type (`f`, `i`, `u`).
-    const KIND: u8;
+    /// The NumPy kind of the type.
+    const KIND: NumpyKind;
     /// The value whose bytes are this one's in reverse order.
     fn swapped(self) -> Self;
 }
 
 macro_rules! plain {
-    ($($t:ty => $kind:literal),* $(,)?) => {$(
+    ($($t:ty => $kind:ident),* $(,)?) => {$(
         impl Plain for $t {
-            const KIND: u8 = $kind;
+            const KIND: NumpyKind = NumpyKind::$kind;
             #[inline]
             fn swapped(self) -> Self {
                 <$t>::from_bits(self.to_bits().swap_bytes())
@@ -51,7 +52,7 @@ macro_rules! bits {
 }
 
 bits!(i64, i32, i16, i8, u64, u32, u16, u8);
-plain!(f64 => b'f', f32 => b'f', i64 => b'i', i32 => b'i', i16 => b'i', i8 => b'i', u64 => b'u', u32 => b'u', u16 => b'u', u8 => b'u');
+plain!(f64 => Float, f32 => Float, i64 => Signed, i32 => Signed, i16 => Signed, i8 => Signed, u64 => Unsigned, u32 => Unsigned, u16 => Unsigned, u8 => Unsigned);
 
 /// A 1-D NumPy array admitted into Rust as `T` values: the only way NumPy data reaches
 /// a Rust slice in this crate ([`numpy_input`]). Its values are a contiguous, aligned
@@ -141,7 +142,7 @@ pub(crate) fn numpy_input<'py, T: Plain>(v: &Bound<'py, PyAny>) -> PyResult<Opti
     let dtype = array.dtype();
     let other_order = if cfg!(target_endian = "little") { b'>' } else { b'<' };
     let swapped = array.ndim() == 1
-        && dtype.kind() == T::KIND
+        && NumpyKind::of_dtype(&dtype) == T::KIND
         && dtype.itemsize() == std::mem::size_of::<T>()
         && dtype.byteorder() == other_order;
     if !swapped {
@@ -331,7 +332,7 @@ fn datetime_array_column(values: &Bound<'_, PyUntypedArray>) -> PyResult<Column>
 }
 
 pub(crate) fn datetime_array_like_column(obj: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
-    if crate::array_like::dtype_kind(obj)? != Some(b'M') {
+    if crate::array_like::dtype_kind(obj)? != Some(NumpyKind::Instant) {
         return Ok(None);
     }
     let values = if let Some(values) = obj.getattr_opt("values")?
@@ -621,11 +622,11 @@ pub(crate) fn plain_ndarray_to_column(array: &Bound<'_, PyUntypedArray>, depth: 
     let v = array.as_any();
     if let Some(col) = native_numeric_column(v)? { return Ok(col); }
     if let Some(bits) = numpy_bools(v)? { return Ok(Column::bool(bits)); }
-    if array.dtype().kind() == b'M' { return datetime_array_column(array); }
-    match array.dtype().kind() {
-        b'c' => Err(no_complex_dtype()),
-        b'm' => Err(no_timedelta_dtype()),
-        b'O' => {
+    match NumpyKind::of_dtype(&array.dtype()) {
+        NumpyKind::Instant => datetime_array_column(array),
+        NumpyKind::Complex => Err(no_complex_dtype()),
+        NumpyKind::Duration => Err(no_timedelta_dtype()),
+        NumpyKind::Object => {
             admit_cells(Some(array.len()), LIST_SLOT, "NumPy values")?;
             if array.len() > 1 && array.strides()[0] == 0 {
                 let idx = 0usize.into_pyobject(v.py())?.into_any();
@@ -638,11 +639,11 @@ pub(crate) fn plain_ndarray_to_column(array: &Bound<'_, PyUntypedArray>, depth: 
             let raw = ndarray_method(v, "tolist", &[], None)?;
             list_to_column_at(expect_list(&raw, "tolist()")?, depth.descend()?)
         }
-        b'u' => unsigned_ndarray_column(array),
-        b'i' if array.dtype().itemsize() == 1 => narrow_signed_column::<i8>(array),
-        b'i' if array.dtype().itemsize() == 2 => narrow_signed_column::<i16>(array),
-        b'S' | b'V' => Err(binary_numpy_dtype_error("")),
-        b'U' | b'T' => crate::sequence::numpy_str_column(array),
+        NumpyKind::Unsigned => unsigned_ndarray_column(array),
+        NumpyKind::Signed if array.dtype().itemsize() == 1 => narrow_signed_column::<i8>(array),
+        NumpyKind::Signed if array.dtype().itemsize() == 2 => narrow_signed_column::<i16>(array),
+        NumpyKind::Binary => Err(binary_numpy_dtype_error("")),
+        NumpyKind::Text => crate::sequence::numpy_str_column(array),
         _ => list_to_column_at(&listed(v)?, depth.descend()?),
     }
 }
@@ -838,23 +839,23 @@ fn array_like_kind_column(v: &Bound<'_, PyAny>, rank: Option<usize>, depth: Coer
     let Some(kind) = crate::array_like::dtype_kind(v)? else { return Ok(None) };
     let Some(_size) = v.getattr("dtype")?.getattr_opt("itemsize")? else { return Ok(None) };
     match kind {
-        b'c' => Err(no_complex_dtype()),
-        b'm' => Err(no_timedelta_dtype()),
-        b'O' if rank != Some(1) => Err(column_rank_error()),
-        b'O' => {
+        NumpyKind::Complex => Err(no_complex_dtype()),
+        NumpyKind::Duration => Err(no_timedelta_dtype()),
+        NumpyKind::Object if rank != Some(1) => Err(column_rank_error()),
+        NumpyKind::Object => {
             admit_cells(declared_cells(v)?, LIST_SLOT, "NumPy values")?;
             let raw = v.call_method0("tolist")?;
             let list = expect_list(&raw, "tolist()")?;
             list_to_column_at(list, depth.descend()?).map(Some)
         }
-        b'u' => {
+        NumpyKind::Unsigned => {
             admit_cells(declared_cells(v)?, 8, "NumPy values")?;
             let raw = v.py().import("numpy")?.call_method1("asarray", (v,))?;
             let array = raw.cast::<PyUntypedArray>()?;
             if array.ndim() != 1 {
                 return Err(column_rank_error());
             }
-            if array.dtype().kind() != b'u' {
+            if NumpyKind::of_dtype(&array.dtype()) != NumpyKind::Unsigned {
                 return Err(PyTypeError::new_err(
                     "unsigned array-like must convert to a 1-D unsigned NumPy array",
                 ));

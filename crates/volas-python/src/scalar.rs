@@ -11,6 +11,7 @@ use volas_core::{
     IndexKind, Label, Tz,
 };
 
+use crate::array_like::NumpyKind;
 use crate::coerce::numpy_time_value;
 
 #[allow(unused_imports)]
@@ -914,7 +915,7 @@ impl PyTimestamp {
         array: &Bound<'_, numpy::PyUntypedArray>,
         op: pyo3::basic::CompareOp,
     ) -> PyResult<Py<PyAny>> {
-        use numpy::{PyArrayDescrMethods, PyUntypedArrayMethods};
+        use numpy::PyUntypedArrayMethods;
         use pyo3::basic::CompareOp::*;
         let (name, cmp) = match op {
             Lt => ("lt", CmpOp::Lt),
@@ -933,13 +934,13 @@ impl PyTimestamp {
             Ok(np.call_method1(fun, (&shape, np.getattr("bool_")?))?.unbind())
         };
         let operator = py.import("operator")?;
-        match array.dtype().kind() {
-            b'M' if self.tz.is_aware() => match op {
+        match NumpyKind::of_dtype(&array.dtype()) {
+            NumpyKind::Instant if self.tz.is_aware() => match op {
                 Eq => fill(false),
                 Ne => fill(true),
                 _ => Err(PyTypeError::new_err("Cannot compare tz-naive and tz-aware timestamps")),
             },
-            b'M' => {
+            NumpyKind::Instant => {
                 let (unit, count) = crate::coerce::numpy_time_dtype(array.dtype().as_any())?;
                 if (unit == "ns" && count == 1) || unit == "generic" {
                     return Ok(operator.call_method1(name, (self.to_numpy(py)?, &base))?.unbind());
@@ -953,7 +954,7 @@ impl PyTimestamp {
                 let cells = grid.compare_values(raw.values(), cmp);
                 Ok(crate::numpy_array::from_vec(py, cells)?.call_method1("reshape", (&shape,))?.unbind())
             }
-            b'O' => {
+            NumpyKind::Object => {
                 let me = Py::new(py, PyTimestamp { ns: self.ns, tz: self.tz.clone() })?;
                 crate::sequence::admit_cells(cells, crate::sequence::LIST_SLOT, "NumPy values")?;
                 let flat = crate::coerce::ndarray_method(&base, "ravel", &[], None)?;

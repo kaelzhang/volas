@@ -6,11 +6,12 @@
 //! buffer copy in `with_missing_mask`. Fallback dtypes (`object`, text, `longdouble`,
 //! structured) charge their full temporary copy + conversion peak before allocating.
 
-use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
+use numpy::{PyArrayDescr, PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use volas_core::{datetime, Buffer, Column, DType, Validity};
 
+use crate::array_like::NumpyKind;
 use crate::coerce::{
     base_ndarray, binary_numpy_dtype_error, int64_overflow, ndarray_method, no_complex_dtype, no_timedelta_dtype,
     numpy_bools, numpy_ma, numpy_time_dtype, plain_ndarray_to_column, CoerceDepth,
@@ -36,28 +37,29 @@ pub(crate) enum MaskedLayout {
     UInt8,
     Bool,
     Datetime,
-    Unsupported(u8),
+    Unsupported(NumpyKind),
     Fallback { itemsize: usize, is_text: bool },
 }
 
 impl MaskedLayout {
-    pub(crate) fn from_dtype(kind: u8, itemsize: usize) -> Self {
-        match (kind, itemsize) {
-            (b'f', 8) => Self::Float64,
-            (b'f', 4) => Self::Float32,
-            (b'f', 2) => Self::Float16,
-            (b'i', 8) => Self::Int64,
-            (b'i', 4) => Self::Int32,
-            (b'i', 2) => Self::Int16,
-            (b'i', 1) => Self::Int8,
-            (b'u', 8) => Self::UInt64,
-            (b'u', 4) => Self::UInt32,
-            (b'u', 2) => Self::UInt16,
-            (b'u', 1) => Self::UInt8,
-            (b'b', 1) => Self::Bool,
-            (b'M', 8) => Self::Datetime,
-            (b'c' | b'm' | b'S' | b'V', _) => Self::Unsupported(kind),
-            _ => Self::Fallback { itemsize, is_text: matches!(kind, b'U' | b'T') },
+    pub(crate) fn from_dtype(dtype: &Bound<'_, PyArrayDescr>) -> Self {
+        let itemsize = dtype.itemsize();
+        match (NumpyKind::of_dtype(dtype), itemsize) {
+            (NumpyKind::Float, 8) => Self::Float64,
+            (NumpyKind::Float, 4) => Self::Float32,
+            (NumpyKind::Float, 2) => Self::Float16,
+            (NumpyKind::Signed, 8) => Self::Int64,
+            (NumpyKind::Signed, 4) => Self::Int32,
+            (NumpyKind::Signed, 2) => Self::Int16,
+            (NumpyKind::Signed, 1) => Self::Int8,
+            (NumpyKind::Unsigned, 8) => Self::UInt64,
+            (NumpyKind::Unsigned, 4) => Self::UInt32,
+            (NumpyKind::Unsigned, 2) => Self::UInt16,
+            (NumpyKind::Unsigned, 1) => Self::UInt8,
+            (NumpyKind::Bool, 1) => Self::Bool,
+            (NumpyKind::Instant, 8) => Self::Datetime,
+            (kind @ (NumpyKind::Complex | NumpyKind::Duration | NumpyKind::Binary), _) => Self::Unsupported(kind),
+            (kind, _) => Self::Fallback { itemsize, is_text: kind == NumpyKind::Text },
         }
     }
 
@@ -142,8 +144,7 @@ impl<'py> MaskedArrayPlan<'py> {
     pub(crate) fn inspect(v: &Bound<'py, PyAny>) -> PyResult<Option<Self>> {
         let Some(ma) = numpy_ma(v)? else { return Ok(None) };
         let array = v.cast::<PyUntypedArray>()?;
-        let dtype = array.dtype();
-        let layout = MaskedLayout::from_dtype(dtype.kind(), dtype.itemsize());
+        let layout = MaskedLayout::from_dtype(&array.dtype());
         Ok(Some(Self { v: v.clone(), ma, len: array.len(), layout }))
     }
 
@@ -168,8 +169,8 @@ impl<'py> MaskedArrayPlan<'py> {
     pub(crate) fn build(self, depth: CoerceDepth) -> PyResult<Column> {
         self.admit_single()?;
         match self.layout {
-            MaskedLayout::Unsupported(b'c') => Err(no_complex_dtype()),
-            MaskedLayout::Unsupported(b'm') => Err(no_timedelta_dtype()),
+            MaskedLayout::Unsupported(NumpyKind::Complex) => Err(no_complex_dtype()),
+            MaskedLayout::Unsupported(NumpyKind::Duration) => Err(no_timedelta_dtype()),
             MaskedLayout::Unsupported(_) => Err(binary_numpy_dtype_error("masked ")),
             MaskedLayout::Fallback { .. } => self.build_fallback(depth),
             layout => {
@@ -194,8 +195,8 @@ impl<'py> MaskedArrayPlan<'py> {
         if missing.contains(&true) {
             data = ndarray_method(&data, "copy", &[], None)?;
             let dtype = data.cast::<PyUntypedArray>()?.dtype();
-            let hole = match dtype.kind() {
-                b'O' => py.None().into_bound(py),
+            let hole = match NumpyKind::of_dtype(&dtype) {
+                NumpyKind::Object => py.None().into_bound(py),
                 _ => py.import("numpy")?.call_method1("zeros", ((), dtype))?,
             };
             data.set_item(&mask, hole)?;
@@ -214,7 +215,7 @@ pub(crate) fn read_masked_arrays(
     mask: &Bound<'_, PyUntypedArray>,
     layout: MaskedLayout,
 ) -> PyResult<Column> {
-    if mask.ndim() != 1 || mask.dtype().kind() != b'b' || mask.dtype().itemsize() != 1 {
+    if mask.ndim() != 1 || NumpyKind::of_dtype(&mask.dtype()) != NumpyKind::Bool || mask.dtype().itemsize() != 1 {
         return Err(PyTypeError::new_err("a masked array's mask must be a 1-D bool array"));
     }
     let len = data.len();

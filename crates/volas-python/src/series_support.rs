@@ -308,8 +308,8 @@ enum FillTarget {
 
 /// What a scalar fill is, decided by the value alone ([`FillScalar::of_series`] / [`FillScalar::of_frame`]).
 enum FillKind<'py> {
-    /// Text, read once and only by a str column it fills.
-    Text(std::cell::OnceCell<String>),
+    /// Text, read only by a str column it fills.
+    Text,
     /// A `Timestamp`, `datetime` / `date` or `np.datetime64`, parsed for the datetime
     /// column it fills.
     Instant,
@@ -363,7 +363,7 @@ impl<'a, 'py> FillScalar<'a, 'py> {
             return Err(invalid()?);
         }
         let kind = if scalar.is_text() {
-            FillKind::Text(std::cell::OnceCell::new())
+            FillKind::Text
         } else if scalar.is_instant() {
             FillKind::Instant
         } else if let Some(b) = scalar.bool_value() {
@@ -386,15 +386,11 @@ impl<'a, 'py> FillScalar<'a, 'py> {
         Ok(Some(FillScalar { scalar, kind, target }))
     }
 
-    /// The fill text, `None` for any other fill: read from the scalar the first time a
-    /// str column takes it, so a fill no str column takes is never copied.
-    fn text(&self) -> PyResult<Option<&str>> {
-        let FillKind::Text(text) = &self.kind else { return Ok(None) };
-        if let Some(text) = text.get() {
-            return Ok(Some(text));
-        }
-        let read = self.scalar.text()?.expect("a text fill has text").extract::<String>()?;
-        Ok(Some(text.get_or_init(|| read)))
+    /// The fill text, `None` for any other fill: read through the scalar, which unboxes
+    /// it once, the first time a str column takes it, so a fill no str column takes is
+    /// never copied.
+    fn text(&self) -> PyResult<Option<std::borrow::Cow<'_, str>>> {
+        self.scalar.text()?.map(|text| text.to_cow()).transpose()
     }
 
     fn not_numeric_err(&self) -> PyErr {
@@ -411,7 +407,7 @@ impl<'a, 'py> FillScalar<'a, 'py> {
         let kd = col.dtype();
         if kd == DType::Utf8 {
             if let Some(text) = self.text()? {
-                return col.select_str_scalar(keep, text).map_err(pyerr);
+                return col.select_str_scalar(keep, &text).map_err(pyerr);
             }
         }
         let (other_col, odt) = self.non_text_column(kd, col.len())?;
@@ -429,7 +425,7 @@ impl<'a, 'py> FillScalar<'a, 'py> {
     /// target dtype when applied to a column of `dtype`.
     pub(crate) fn target_dtype(&self, dtype: DType) -> PyResult<DType> {
         let odt = match (dtype, &self.kind) {
-            (DType::Utf8, FillKind::Text(_)) => return Ok(DType::Utf8),
+            (DType::Utf8, FillKind::Text) => return Ok(DType::Utf8),
             (DType::Utf8, _) => return Err(PyTypeError::new_err("fill for a str column must be a string")),
             (DType::Datetime, _) => {
                 self.scalar.datetime_candidate().ok_or_else(|| PyTypeError::new_err(
@@ -437,7 +433,7 @@ impl<'a, 'py> FillScalar<'a, 'py> {
                 ))??;
                 return Ok(DType::Datetime);
             }
-            (_, FillKind::Text(_) | FillKind::Instant) => return Err(self.not_numeric_err()),
+            (_, FillKind::Text | FillKind::Instant) => return Err(self.not_numeric_err()),
             (DType::Bool, FillKind::Bool(_)) => return Ok(DType::Bool),
             (DType::Bool, FillKind::Int(i)) if *i == 0 || *i == 1 => return Ok(DType::Bool),
             (DType::Bool, FillKind::Float(x)) if *x == 0.0 || *x == 1.0 => return Ok(DType::Bool),
@@ -466,7 +462,7 @@ impl<'a, 'py> FillScalar<'a, 'py> {
                 ))??;
                 Ok((Column::datetime(vec![instant; n]), DType::Datetime))
             }
-            (_, FillKind::Text(_) | FillKind::Instant) => Err(self.not_numeric_err()),
+            (_, FillKind::Text | FillKind::Instant) => Err(self.not_numeric_err()),
             // a bool column stays bool — a bool or 0/1 fills it; any
             // other number is an error, never a silent promotion to float.
             (DType::Bool, FillKind::Bool(b)) => Ok((Column::bool(vec![*b; n]), DType::Bool)),

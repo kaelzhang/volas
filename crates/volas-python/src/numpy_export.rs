@@ -111,7 +111,7 @@ pub(crate) fn set_numpy_missing<'py>(
     value: &Bound<'py, PyAny>,
 ) -> PyResult<()> {
     if let Some(stamp) = crate::borrowed::<crate::PyTimestamp>(value)? {
-        if destination.getattr("dtype")?.getattr("kind")?.extract::<&str>()? == "M" {
+        if crate::array_like::dtype_kind(destination)? == Some(crate::array_like::NumpyKind::Instant) {
             let py = destination.py();
             let scalar = py.import("numpy")?.call_method1("datetime64", (stamp.ns, "ns"))?;
             return destination.set_item(mask, scalar);
@@ -328,7 +328,7 @@ pub(crate) fn columns_to_numpy_with<'py>(
             // data twice. Object -> unsized text or generic time needs valid values
             // to resolve width / units; retain that conversion for the final write.
             let value_dependent = matches!(target, ExportTarget::UnsizedText | ExportTarget::Temporal)
-                && column.values.getattr("dtype")?.getattr("kind")?.extract::<String>()? == "O";
+                && crate::array_like::dtype_kind(&column.values)? == Some(crate::array_like::NumpyKind::Object);
             let probe = if value_dependent {
                 column.values.clone()
             } else {

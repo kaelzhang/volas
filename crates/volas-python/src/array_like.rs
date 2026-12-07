@@ -13,7 +13,6 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyFloat, PyInt, PyList, PyString, PyTuple};
 
-use crate::cell_scalar::NumpyKind;
 use crate::PySeries;
 
 /// `2^63` as `f64` — exact power of two in every binary floating-point format
@@ -252,6 +251,62 @@ pub(crate) fn rank(v: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
     Ok(None)
 }
 
+/// What a NumPy dtype kind stores, read from the dtype alone and never from the value:
+/// the one classification of a dtype kind, shared by every cell, list, parameter,
+/// column, masked-array and input-budget reader before it reads a NumPy value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NumpyKind {
+    Bool,
+    Signed,
+    Unsigned,
+    Float,
+    Complex,
+    Instant,
+    Duration,
+    /// Fixed-width Unicode (`U`) or variable-width `StringDType` (`T`).
+    Text,
+    /// Byte strings (`S`) and void (`V`): raw bytes, which have no volas dtype.
+    Binary,
+    /// Python objects (`O`): the unboxed scalar decides.
+    Object,
+    /// A kind character volas does not know (another library's dtype): read like an
+    /// object, through its unboxed values.
+    Other,
+}
+
+impl NumpyKind {
+    fn of(kind: u8) -> Self {
+        match kind {
+            b'b' => Self::Bool,
+            b'i' => Self::Signed,
+            b'u' => Self::Unsigned,
+            b'f' => Self::Float,
+            b'c' => Self::Complex,
+            b'M' => Self::Instant,
+            b'm' => Self::Duration,
+            b'U' | b'T' => Self::Text,
+            b'S' | b'V' => Self::Binary,
+            b'O' => Self::Object,
+            _ => Self::Other,
+        }
+    }
+
+    /// The kind of a NumPy descriptor.
+    pub(crate) fn of_dtype(dtype: &Bound<'_, PyArrayDescr>) -> Self {
+        Self::of(dtype.kind())
+    }
+
+    pub(crate) fn is_integer(self) -> bool {
+        matches!(self, Self::Signed | Self::Unsigned)
+    }
+
+    /// Whether a 0-d array of this kind may hold a real parameter: a bool or a number,
+    /// or an object whose unboxed scalar decides.
+    pub(crate) fn is_real_candidate(self) -> bool {
+        matches!(self, Self::Bool | Self::Signed | Self::Unsigned | Self::Float | Self::Object | Self::Other)
+    }
+}
+
 /// The dtype NumPy holds for `v`: a NumPy array's own descriptor, a NumPy scalar's;
 /// `None` for any other value (whatever `dtype` attribute it has).
 pub(crate) fn numpy_dtype<'py>(v: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyArrayDescr>>> {
@@ -269,17 +324,17 @@ pub(crate) fn numpy_dtype<'py>(v: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'
     Ok(Some(unsafe { descr.cast_into_unchecked() }))
 }
 
-/// The dtype kind of `v` (`b'f'`, `b'M'` …): NumPy's own for a NumPy array or scalar
-/// ([`numpy_dtype`]); another object's `dtype.kind` attribute; `None` for an object
-/// without a `dtype`, or whose dtype names no one-character kind.
-pub(crate) fn dtype_kind(v: &Bound<'_, PyAny>) -> PyResult<Option<u8>> {
+/// The dtype kind of `v`: NumPy's own for a NumPy array or scalar ([`numpy_dtype`]);
+/// another object's `dtype.kind` attribute; `None` for an object without a `dtype`, or
+/// whose dtype names no one-character kind.
+pub(crate) fn dtype_kind(v: &Bound<'_, PyAny>) -> PyResult<Option<NumpyKind>> {
     if let Some(dtype) = numpy_dtype(v)? {
-        return Ok(Some(dtype.kind()));
+        return Ok(Some(NumpyKind::of_dtype(&dtype)));
     }
     let Some(dtype) = v.getattr_opt("dtype")? else { return Ok(None) };
     let Some(kind) = dtype.getattr_opt("kind")? else { return Ok(None) };
     Ok(match kind.cast::<PyString>().ok().map(|kind| kind.to_str().map(str::as_bytes)).transpose()? {
-        Some(&[kind]) => Some(kind),
+        Some(&[kind]) => Some(NumpyKind::of(kind)),
         _ => None,
     })
 }
@@ -315,7 +370,7 @@ pub(crate) fn label_integer<'py>(key: &Bound<'py, PyAny>) -> PyResult<Option<Bou
     let Some(dtype) = numpy_dtype(key)? else {
         return Ok(None);
     };
-    if NumpyKind::of(dtype.kind()) != NumpyKind::Integer {
+    if !NumpyKind::of_dtype(&dtype).is_integer() {
         return Ok(None);
     }
     let item = if let Ok(array) = key.cast::<PyUntypedArray>() {
@@ -398,7 +453,7 @@ pub(crate) fn integer_index_label(key: &Bound<'_, PyAny>) -> PyResult<Option<Num
     let Some(dtype) = numpy_dtype(key)? else {
         return Ok(None);
     };
-    if NumpyKind::of(dtype.kind()) != NumpyKind::Float {
+    if NumpyKind::of_dtype(&dtype) != NumpyKind::Float {
         return Ok(None);
     }
     let item = if let Ok(array) = key.cast::<PyUntypedArray>() {

@@ -11,6 +11,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyFloat, PyInt, PyList, PyRange, PyString, PyTuple};
 use volas_core::{Column, DType};
 
+use crate::array_like::NumpyKind;
 use crate::coerce::{ndarray_method, normalize_list_cell, pyany_to_column, CoerceDepth};
 use crate::masked_array::MaskedArrayPlan;
 use crate::sequence::{
@@ -66,30 +67,30 @@ pub(crate) trait ColumnPlan: Sized {
 }
 
 /// Retained byte footprint of a typed 1-D array with NumPy dtype `(kind, itemsize)`.
-pub(crate) fn numpy_kind_bytes(kind: u8, itemsize: usize, len: usize) -> u128 {
+pub(crate) fn numpy_kind_bytes(kind: NumpyKind, itemsize: usize, len: usize) -> u128 {
     let n = len as u128;
     match kind {
-        b'c' | b'm' | b'S' | b'V' => 0,
-        b'f' | b'i' => n.saturating_mul(if itemsize == 4 { 4 } else { 8 }),
-        b'u' | b'M' => n.saturating_mul(8),
-        b'U' | b'T' => n
+        NumpyKind::Complex | NumpyKind::Duration | NumpyKind::Binary => 0,
+        NumpyKind::Float | NumpyKind::Signed => n.saturating_mul(if itemsize == 4 { 4 } else { 8 }),
+        NumpyKind::Unsigned | NumpyKind::Instant => n.saturating_mul(8),
+        NumpyKind::Text => n
             .saturating_add(1)
             .saturating_mul(8)
             .saturating_add(n.saturating_mul(itemsize as u128)),
-        _ => n,
+        NumpyKind::Bool | NumpyKind::Object | NumpyKind::Other => n,
     }
 }
 
 /// Known volas [`DType`] produced by a NumPy dtype `(kind, itemsize)`.
-pub(crate) fn numpy_kind_dtype(kind: u8, itemsize: usize) -> Option<DType> {
+pub(crate) fn numpy_kind_dtype(kind: NumpyKind, itemsize: usize) -> Option<DType> {
     match (kind, itemsize) {
-        (b'f', 4) => Some(DType::F32),
-        (b'f', _) => Some(DType::F64),
-        (b'i', 4) => Some(DType::I32),
-        (b'i', _) | (b'u', _) => Some(DType::I64),
-        (b'b', _) => Some(DType::Bool),
-        (b'M', _) => Some(DType::Datetime),
-        (b'U' | b'T', _) => Some(DType::Utf8),
+        (NumpyKind::Float, 4) => Some(DType::F32),
+        (NumpyKind::Float, _) => Some(DType::F64),
+        (NumpyKind::Signed, 4) => Some(DType::I32),
+        (NumpyKind::Signed | NumpyKind::Unsigned, _) => Some(DType::I64),
+        (NumpyKind::Bool, _) => Some(DType::Bool),
+        (NumpyKind::Instant, _) => Some(DType::Datetime),
+        (NumpyKind::Text, _) => Some(DType::Utf8),
         _ => None,
     }
 }
@@ -192,12 +193,13 @@ impl<'py> PyColumnPlan<'py> {
             }
             let len = array.len();
             let dtype = array.dtype();
-            let kind = dtype.kind();
+            let kind = NumpyKind::of_dtype(&dtype);
             let itemsize = dtype.itemsize();
-            let (retained, list_slot) = if kind == b'O' {
+            let (retained, list_slot) = if kind == NumpyKind::Object {
                 (object_array_min_bytes(array, len)?, true)
             } else {
-                let is_listed = matches!(kind, b'U' | b'T') || (kind == b'f' && itemsize != 4 && itemsize != 8);
+                let is_listed =
+                    kind == NumpyKind::Text || (kind == NumpyKind::Float && itemsize != 4 && itemsize != 8);
                 (numpy_kind_bytes(kind, itemsize, len), is_listed)
             };
             let list_bytes = if list_slot { (len as u128).saturating_mul(LIST_SLOT as u128) } else { 0 };
@@ -230,7 +232,7 @@ impl<'py> PyColumnPlan<'py> {
                     .getattr_opt("itemsize")?
                     .and_then(|s| s.extract::<usize>().ok())
                     .unwrap_or(8);
-                let retained = if kind == b'O' {
+                let retained = if kind == NumpyKind::Object {
                     (len as u128).saturating_mul(LIST_SLOT as u128)
                 } else {
                     numpy_kind_bytes(kind, itemsize, len)

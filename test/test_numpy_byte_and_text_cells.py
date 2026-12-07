@@ -9,6 +9,7 @@ peak does not grow with the payload.
 """
 
 import gc
+import re
 import tracemalloc
 
 import numpy as np
@@ -16,7 +17,9 @@ import pytest
 
 import volas
 
-BYTES_REFUSAL = "bytes have no volas dtype"
+# The whole message, anchored: Python `bytes` have a message of their own that shares
+# its tail, so a NumPy value routed to that branch must not pass.
+BYTES_REFUSAL = "^" + re.escape("NumPy byte-string and void values hold bytes, and bytes have no volas dtype") + "$"
 
 # b"1.5" is valid float text: before the kind was read, `float()` parsed these
 # bytes and wrote 1.5 into the numeric column.
@@ -29,6 +32,7 @@ _BINARY_VALUES = {
     "void-in-object-0d": lambda: np.array(_VOID, dtype=object),
     "masked-void-0d": lambda: np.ma.array(np.array(_VOID), mask=True),
     "bytes-0d": lambda: np.array(b"1.5"),
+    "masked-bytes-0d": lambda: np.ma.array(np.array(b"1.5"), mask=True),
     "bytes-scalar": lambda: np.bytes_(b"1.5"),
 }
 
