@@ -217,10 +217,10 @@ pub(super) fn dispatch(
             let q = arg_f64(args, 1);
             f64col(volas_compute::window::quantile(&close(0)?, p, p, q, "linear").map_err(|e| volas_core::VolasError::Value(e.to_string()))?)
         }
-        // percent rank of the current bar within its window, in (0, 1].
+        // Percent rank of the current bar, using the highest rank among ties.
         ("rank", _) => {
             let p = arg_usize(args, 0);
-            f64col(volas_compute::window::rank(&close(0)?, p, p, "average", true, true).map_err(|e| volas_core::VolasError::Value(e.to_string()))?)
+            f64col(volas_compute::window::rank(&close(0)?, p, p, "max", true, true).map_err(|e| volas_core::VolasError::Value(e.to_string()))?)
         }
         ("skew", _) => {
             let p = arg_usize(args, 0);

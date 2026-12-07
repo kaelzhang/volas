@@ -1,0 +1,60 @@
+import numpy as np
+import pytest
+
+import volas
+import volas_rs
+from test.exact import assert_exact
+from test.harness.inventory import _fixture, executable_lines
+from test.test_missing_rows import _production_lines
+
+
+@pytest.mark.parametrize('close,last', [([2.0] * 5, 1.0), ([1.0, 2.0, 4.0, 4.0, 2.0], 0.6)])
+def test_directive_percent_rank_uses_the_maximum_tie_rank(close, last):
+    directive = 'rank:5'
+    full = volas.DataFrame({'close': close})
+    want = np.array([np.nan] * 4 + [last])
+    rolling = full['close'].rolling(5).rank(method='max', pct=True)
+    assert_exact(rolling, want, 'rolling maximum tie rank')
+    assert_exact(full.exec(directive, dtype='float64'), rolling, 'batch')
+    assert_exact(full[directive], rolling, 'first cache')
+
+    head = volas.DataFrame({'close': close[:-1]})
+    assert_exact(head[directive], want[:-1], 'cached warm-up')
+    head.append(volas.DataFrame({'close': close[-1:]}))
+    head.fulfill()
+    assert_exact(head[directive], rolling, 'append')
+
+
+def test_rolling_percent_rank_still_defaults_to_average_ties():
+    close = volas.DataFrame({'close': [2.0] * 5})['close']
+    assert_exact(close.rolling(5).rank(pct=True), np.array([np.nan] * 4 + [0.6]))
+
+
+@pytest.mark.parametrize('inventory', [executable_lines, _production_lines])
+def test_directive_inventory_covers_every_registered_command(inventory):
+    assert {line.head.split('.', 1)[0] for line in inventory()} == set(volas_rs._directive_commands)
+
+
+@pytest.mark.parametrize('inventory', [executable_lines, _production_lines])
+@pytest.mark.parametrize('head,suffix', [
+    ('beta', '@close,open'),
+    ('correl', '@close,open'),
+    ('mavp', '@close,open'),
+    ('repeat', '@(close > open)'),
+])
+def test_inventory_explicit_operands_execute_with_the_required_kind(inventory, head, suffix):
+    by_head = {line.head: line for line in inventory()}
+    assert head in by_head
+    line = by_head[head]
+    assert '@' not in line.form
+    assert line.series_suffix == suffix
+
+    fixture = _fixture()
+    values = fixture.exec(line.form + line.series_suffix)
+    assert values.shape == (len(fixture),)
+    if head == 'repeat':
+        assert values.dtype == np.dtype('bool')
+        assert_exact(values, fixture.exec('close > open'))
+    else:
+        assert np.issubdtype(values.dtype, np.floating)
+        assert np.isfinite(values[-1])

@@ -9,8 +9,8 @@
   N argument(s)" / "argument #i is required" / "argument #i must be ..." messages
   are the spec's ``ArgBound`` rendered, so the generators stay in sync with it.
 * Binary operators: the parser's operator table (``peek_binop`` in ``parser.rs``).
-* Executability: each line is run once on a small fixture frame; a line that needs
-  an explicit second series (``correl``, ``beta``, ``mavp``) gets one.
+* Executability: each line is run on a small fixture frame, with explicit numeric
+  or boolean operands where the validator requires them.
 """
 
 from __future__ import annotations
@@ -146,7 +146,7 @@ def _args(head: str) -> tuple[ArgDomain, ...]:
         probe = filled[:i] + ['zz']
         domain = _parse_domain(_error(f"{head}:{','.join(probe)}"), i)
         given = f"{head}:{','.join(filled[:i])}" if any(filled[:i]) else head
-        required = f'argument #{i} is required' in _error(given)
+        required = _error(given).endswith(f': argument #{i} is required')
         if required:
             filled[i] = sample_value(domain, 5)
         out.append(ArgDomain(domain.kind, domain.lo, domain.hi, domain.choices, required))
@@ -154,12 +154,16 @@ def _args(head: str) -> tuple[ArgDomain, ...]:
 
 
 def default_form(head: str, args: tuple[ArgDomain, ...]) -> str:
-    """``head`` with every required argument filled in (``ma`` -> ``ma:5``)."""
+    """``head`` with the required scalar arguments and fixture operands supplied."""
     last = max((i for i, a in enumerate(args) if a.required), default=-1)
-    if last < 0:
-        return head
     vals = [sample_value(a, 5) if a.required else '' for a in args[:last + 1]]
-    return f"{head}:{','.join(vals)}"
+    form = f"{head}:{','.join(vals)}" if vals else head
+    error = _error(form)
+    if error.endswith(': series argument #1 is required'):
+        return form + '@close,open'
+    if head.lower() == 'repeat' and error.endswith(': series argument #0 is required'):
+        return form + '@(close > open)'
+    return form
 
 
 def sample_value(domain: ArgDomain, hint: int) -> str:
@@ -192,7 +196,8 @@ def lines() -> tuple[Line, ...]:
     patterns = next((names for path in sorted(COMPUTE_SRC.rglob('*.rs'))
                      if (names := _const_names(path, 'CANDLE_PATTERNS'))), [])
     heads: dict[str, list[str]] = {}
-    for cmd in commands():
+    registered = commands()
+    for cmd in registered:
         candidates = [cmd] + [f'{cmd}.{t}' for t in tokens]
         if cmd == 'style':
             candidates += [f'style.{p}' for p in patterns]
@@ -207,24 +212,29 @@ def lines() -> tuple[Line, ...]:
     for key, spellings in sorted(heads.items()):
         head = key
         args = _args(head)
-        form = default_form(head, args)
-        line = Line(head=head, canonical=_stringify(form) or form,
-                    aliases=tuple(sorted(set(spellings) - {head})), args=args, form=form)
+        complete = default_form(head, args)
+        form, at, operands = complete.partition('@')
+        suffix = at + operands
+        line = Line(head=head, canonical=_stringify(complete) or complete,
+                    aliases=tuple(sorted(set(spellings) - {head})), args=args,
+                    form=form, series_suffix=suffix)
         # The default spelling, else the first argument given explicitly (a revision
-        # may not resolve a bare default form), each with the extra series it needs.
+        # may not resolve a bare default form), both with the required operands.
         explicit = f'{head}:{sample_value(args[0], 5)}' if args else form
-        for spelling, suffix in [(f, s) for f in dict.fromkeys((form, explicit))
-                                 for s in ('', '@close,open', '@close,volume')]:
+        for spelling in dict.fromkeys((form, explicit)):
             try:
                 values = observe.exec_values(fixture, spelling + suffix)
             except Exception:
                 continue
-            line.form, line.series_suffix = spelling, suffix
+            line.form = spelling
             line.kind = 'bool' if values.dtype in (np.bool_, object) else 'num'
             break
         else:
             line.executes = False
         out.append(line)
+    missing = set(registered) - {line.head.split('.', 1)[0] for line in out if line.executes}
+    if missing:
+        raise AssertionError(f'No executable fixture for registered directives: {", ".join(sorted(missing))}')
     return tuple(out)
 
 

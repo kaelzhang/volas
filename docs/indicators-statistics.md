@@ -135,9 +135,9 @@ df['quantile:20,0.1']      # the 10th percentile (lower channel edge)
 rank:<period>@<series>
 ```
 
-The percent rank of the **current** bar within its own trailing window, in
-`(0, 1]` — "where does today sit inside the last `period` bars?" (`1.0` = the
-highest value of the window).
+The percent rank of the **current** bar within its trailing window, in `(0, 1]`.
+The directive uses the highest rank among ties, so a current bar tied for the
+window's highest value has percent rank `1.0`.
 
 - **period** `int` (required) Must be `>= 2`.
 - **series?** `str='close'` Which column or directive the calculation is based on.

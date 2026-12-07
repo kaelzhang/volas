@@ -207,22 +207,21 @@ def test_a_required_operand_left_out_is_still_an_error():
 
 @cache
 def _production_lines():
-    # Enumerate the registry, including commands requiring explicit series (mavp).
+    # Enumerate the registry, including commands requiring explicit operands.
     # Probe all sub-line tokens from the spec, never from this test's dictionaries.
     from test.harness.inventory import _args, _sub_tokens, default_form
     lines = {}
     for command in volas_rs._directive_commands:
         for head in [command] + [command + '.' + token for token in _sub_tokens()]:
             args = _args(head)
-            form = default_form(head, args)
-            for suffix in ['', '@close,periods']:
-                try:
-                    volas_rs._directive_facts(form + suffix)
-                    canonical = volas.directive_stringify(form + suffix).split(':', 1)[0].split('@', 1)[0]
-                except ValueError:
-                    continue
-                lines[canonical] = SimpleNamespace(head=canonical, form=form, series_suffix=suffix, args=args)
-                break
+            complete = default_form(head, args)
+            try:
+                volas_rs._directive_facts(complete)
+                canonical = volas.directive_stringify(complete).split(':', 1)[0].split('@', 1)[0]
+            except ValueError:
+                continue
+            form, at, operands = complete.partition('@')
+            lines[canonical] = SimpleNamespace(head=canonical, form=form, series_suffix=at + operands, args=args)
     return tuple(lines.values())
 
 
