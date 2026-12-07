@@ -75,10 +75,6 @@ pub struct ComputedMeta {
     /// before it for `state_before_last`). A state is only ever resumed from that
     /// row: one whose recorded row is not the last valid row is refused.
     state_at: usize,
-    /// A spare buffer the one-row resume of frozen state words writes the next state
-    /// into, recycled between the two states so such a column steps with no
-    /// allocation. A live session advances in place and keeps none.
-    scratch: Option<StateBuffer>,
     /// The history of a recursion before the frame's row 0, once the frame dropped the
     /// rows it started on ([`Checkpoint`]): a recompute replays from it. Shared: a
     /// checkpoint never changes once formed.
@@ -100,7 +96,7 @@ pub struct ComputedMeta {
 
 impl ComputedMeta {
     fn state_bytes(&self) -> u128 {
-        StateBuffer::resident_bytes([self.state.as_ref(), self.state_before_last.as_ref(), self.scratch.as_ref()])
+        StateBuffer::resident_bytes([self.state.as_ref(), self.state_before_last.as_ref()])
     }
 }
 
@@ -123,7 +119,6 @@ impl ComputedMeta {
             state_before_last: None,
             since: self.since,
             state_at: self.state_at,
-            scratch: None,
             checkpoint: None,
             pending: None,
             anchors: Anchors::default(),
@@ -357,7 +352,7 @@ impl DataFrame {
         for (name, meta) in &self.computed {
             assert!(self.name_to_idx.contains_key(name.as_ref()), "computed {name:?} is not a column");
             assert!(meta.since <= self.origin, "computed {name:?} history starts after row 0");
-            assert!(meta.first_present.is_none_or(|at| at >= meta.since), "computed {name:?} first value before history");
+            assert!(meta.first_present.is_none_or(|at| at < self.origin + self.height), "computed {name:?} first value after its rows");
             assert!(meta.valid_rows <= self.height, "computed {name:?} cursor past the height");
             // a carried state describes a valid row of THIS frame (never one before it)
             if meta.state.is_some() {
@@ -648,6 +643,8 @@ pub use derive::CompactionCheckpoint;
 mod lead;
 mod computed;
 pub use computed::StaleComputed;
+mod publish;
+pub use publish::{CachePublication, CacheStates};
 mod state_buffer;
 mod state_words;
 pub use state_buffer::{LiveState, StateBuffer, StateSnapshot};
@@ -676,3 +673,5 @@ mod tests_history;
 mod tests_derive;
 #[cfg(test)]
 mod tests_live;
+#[cfg(test)]
+mod test_publish;

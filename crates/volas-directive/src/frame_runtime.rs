@@ -10,8 +10,11 @@
 //!
 //! Every frame (plain or time-frame) keeps, per recursive cached column, the state as
 //! of its last valid row and the state as of the row before (`ComputedMeta`); every
-//! successful resume leaves both. A live smoothing or volatility session holds both in
-//! one allocation: the earlier row is its last-row record. A new row resumes from the
+//! successful resume leaves both. A one-row step advances one live session in place
+//! (a smoothing or volatility session, or the state words of a chain or any other
+//! line) that holds both in one allocation: the earlier row is its last-row record.
+//! Every one-row step goes through the core's one entry
+//! (`DataFrame::advance_computed`, see [`advance_cached`]). A new row resumes from the
 //! first in one step; a replaced last row first drops back to the second
 //! (`DataFrame::invalidate_computed_forming_row`) and resumes from it — so a refresh
 //! never re-steps or recomputes the rows before the stale ones.
@@ -28,7 +31,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 
 use volas_core::{Checkpoint, CheckpointRef, Column, DataFrame, DType, MemoryBudget, Result, Validity, VolasError};
-use volas_core::dataframe::StateBuffer;
+use volas_core::dataframe::{CachePublication, CacheStates, StateBuffer};
 use crate::exec::{checkpoint, execute_resume, resume_cache};
 use crate::exec::{execute_resume_step, ResumeScratch};
 use crate::types::Ast;
@@ -36,6 +39,21 @@ use crate::types::Ast;
 std::thread_local! {
     // One staging workspace per thread: a steady live refresh reuses it and allocates nothing.
     static RESUME_SCRATCH: RefCell<ResumeScratch> = RefCell::default();
+}
+
+#[cfg(test)]
+std::thread_local! {
+    // Input rows the refresh paths evaluate, for the work-bound tests.
+    static REFRESH_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // Staged prefixes the observation of a failing cold column refreshes, for the same tests.
+    static STAGED_PREFIXES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Record that a refresh path evaluates `rows` input rows (counted in tests only).
+#[inline(always)]
+fn work(_rows: usize) {
+    #[cfg(test)]
+    REFRESH_ROWS.with(|count| count.set(count.get() + _rows));
 }
 
 fn step_row(df: &DataFrame, node: &Ast, prev: &[f64], position: (usize, usize), next: &mut [f64]) -> Option<f64> {
@@ -53,6 +71,12 @@ struct Stale {
     warm: bool,
 }
 
+impl Stale {
+    fn of<Name>(stale: &volas_core::StaleComputed<Name>) -> Self {
+        Self { reach: stale.reach, vr: stale.valid_rows, since: stale.since, warm: stale.warm }
+    }
+}
+
 /// A computed result ready to install under its bound identity.
 pub struct PreparedCache {
     name: String,
@@ -64,18 +88,18 @@ pub struct PreparedCache {
 }
 
 impl PreparedCache {
-    /// Compute the values and history without touching the destination frame.
+    /// Compute the values and history without touching the destination frame. The
+    /// whole frame is read, so a first output in rows a window already hides is kept
+    /// as the column's warm-up position. A finite window whose inexact input has
+    /// expired is computed over the retained rows instead.
     pub fn prepare(input: &DataFrame, node: &std::sync::Arc<Ast>, name: &str, retained: usize) -> Result<Self> {
         let reach = crate::lookback::reach(node);
-        let start = if reach.history == volas_core::History::Window { retained } else { 0 };
-        let sliced = (start > 0).then(|| input.slice_data_for_execution(start, input.height(), None, 0)).transpose()?;
-        let (input, resident) = sliced.as_ref().map_or((input, 0), |(frame, bytes)| (frame, *bytes));
-        let (mut values, state, before, anchors) = crate::exec::execute_for_live_cache(input, node, resident)?;
-        drop(sliced);
-        if start > 0 {
-            let resident = StateBuffer::resident_bytes([state.as_ref(), before.as_ref()]);
-            values = values.prepend_missing(start, resident)?;
-        }
+        let (values, state, before, anchors) = match crate::exec::execute_for_live_cache(input, node, 0) {
+            Err(VolasError::Overflow(_)) if reach.history == volas_core::History::Window && retained > 0 => {
+                retained_cache(input, node, retained)?
+            }
+            result => result?,
+        };
         Ok(Self { name: name.to_owned(), directive: node.clone(), reach, values, states: [state, before], anchors })
     }
 
@@ -90,9 +114,23 @@ impl PreparedCache {
 
     pub fn publish(self, frame: &mut DataFrame) -> Result<String> {
         let Self { name, directive, reach, values, states, anchors } = self;
-        frame.install_computed_result(&name, values, directive, reach, states, anchors)?;
+        frame.publish_computed(&name, CachePublication::Install { values, directive, reach, states, anchors })?;
         Ok(name)
     }
+}
+
+type CachePass = (Column, Option<StateBuffer>, Option<StateBuffer>, Vec<Checkpoint>);
+
+/// The retained rows of a finite window, computed after its whole input was refused:
+/// the rows a window hides keep no value.
+#[cold]
+#[inline(never)]
+fn retained_cache(input: &DataFrame, node: &Ast, retained: usize) -> Result<CachePass> {
+    let (sliced, resident) = input.slice_data_for_execution(retained, input.height(), None, 0)?;
+    let (values, state, before, anchors) = crate::exec::execute_for_live_cache(&sliced, node, resident)?;
+    drop(sliced);
+    let resident = StateBuffer::resident_bytes([state.as_ref(), before.as_ref()]);
+    Ok((values.prepend_missing(retained, resident)?, state, before, anchors))
 }
 
 /// Row bounds of the frame's retained window, when it has one.
@@ -104,67 +142,176 @@ pub struct CacheWindow {
     pub capacity: usize,
 }
 
+/// Advance cached column `name` of `frame` by its next row, `position` (the row and
+/// where its history starts, in `led`'s rows when given: the frame preceded by rows
+/// of its lead). The core lends the column's continuation for this one call
+/// ([`DataFrame::advance_computed`]): a recurrence advances its live session (a
+/// warm-up included), any other continuation its state words, each in place, and the
+/// row is published with it. `None` when the column has no row to advance or the
+/// step declines.
+#[doc(hidden)]
+pub fn advance_cached(
+    frame: &mut DataFrame, name: &str, node: &Ast, position: (usize, usize), led: Option<&DataFrame>,
+) -> Result<Option<f64>> {
+    // The live operands are read before the frame is lent: the step does not change them.
+    let live = crate::exec::live_row(led.unwrap_or(&*frame), node, position);
+    frame.advance_computed(name, |frame, session| {
+        work(1);
+        let input = led.unwrap_or(frame);
+        // One step, and nothing after it: a recurrence advances its live session alone
+        // (a warm-up included), any other continuation its state words.
+        match &live {
+            Some(crate::exec::LiveRow::Smoothing(row)) => session.step_live(input, |state| row.open(state), |_, live| row.advance(live)),
+            Some(crate::exec::LiveRow::Volatility(row)) => session.step_live(input, |state| row.open(state), |_, live| row.advance(live)),
+            Some(crate::exec::LiveRow::Unavailable) => Ok(None),
+            None => session.step_words(input, |input, prev, _, next| step_row(input, node, prev, position, next)),
+        }
+        .map(drop)
+    })
+}
+
 /// Refresh each requested stale column. Report whether any column was published,
 /// including when a later column returns an error.
 pub fn refresh_cached(
     frame: &mut DataFrame, only: Option<&str>, window: Option<CacheWindow>,
 ) -> (bool, Result<()>) {
-    let mut runtime = CacheRefresh { inner: frame, window };
+    let mut runtime = CacheRefresh { inner: frame, window, observe: false };
     let mut published = false;
     let result = runtime.refresh(only, &mut published);
     (published, result)
 }
 
+/// Refresh each stale cached column whose first output is not known yet, so the
+/// frame records its warm-up position before a bounded window can drop the rows it
+/// read. A column that has one stays lazy. An error stays deferred to the column's
+/// next read; the valid prefix before the failing row is still published, so it is
+/// never lost. Report whether any column was published.
+pub fn observe_cold(frame: &mut DataFrame, window: Option<CacheWindow>) -> bool {
+    let mut published = false;
+    for name in frame.cold_stale_computed_names() {
+        let mut runtime = CacheRefresh { inner: frame, window, observe: true };
+        // The error is the column's own and is raised again by its next read.
+        let _ = runtime.refresh(Some(&name), &mut published);
+    }
+    published
+}
+
 struct CacheRefresh<'a> {
     inner: &'a mut DataFrame,
     window: Option<CacheWindow>,
+    /// Publish the valid prefix of a cold column whose refresh fails.
+    observe: bool,
 }
 
 impl CacheRefresh<'_> {
     fn refresh(&mut self, only: Option<&str>, published: &mut bool) -> Result<()> {
         let height = self.inner.height();
         for stale in self.inner.shared_stale_computed_columns(only) {
-            let volas_core::StaleComputed {
-                name,
-                directive,
-                reach,
-                valid_rows: vr,
-                since,
-                warm,
-                state_ready,
-            } = stale;
-            let node = directive.downcast_ref::<Ast>().expect("cached directive is bound");
-            self.refresh_column(
-                &name, node, Stale { reach, vr, since, warm }, height, state_ready,
-            )?;
-            *published = true;
+            let node = stale.directive.downcast_ref::<Ast>().expect("cached directive is bound");
+            let cold = stale.first_present.is_none();
+            // A column without a first output yet reads its whole stale range: a
+            // restart at the retained rows would skip the output that ends its warm-up.
+            let result = self.refresh_column(&stale.name, node, Stale::of(&stale), height, stale.state_ready, cold);
+            match result {
+                Ok(()) => *published = true,
+                Err(error) if cold => self.refresh_cold(&stale.name, node, height, error, published)?,
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }
 
+    /// A cold column's refresh failed at some row. Its outputs before that row depend
+    /// only on rows before it: when observing, publish that prefix. Then restart a
+    /// finite window at the retained rows, which a failing input no longer reaches.
+    #[cold]
+    #[inline(never)]
+    fn refresh_cold(
+        &mut self, name: &std::sync::Arc<str>, node: &Ast, height: usize, error: VolasError, published: &mut bool,
+    ) -> Result<()> {
+        if self.observe && self.publish_valid_prefix(name, height)? {
+            *published = true;
+        }
+        let stale = self.inner.shared_stale_computed_columns(Some(name)).next().expect("a failed column stays stale");
+        if !self.restarts_retained(Stale::of(&stale)) {
+            return Err(error);
+        }
+        self.refresh_column(name, node, Stale::of(&stale), height, stale.state_ready, false)?;
+        *published = true;
+        Ok(())
+    }
+
+    /// Publish the longest prefix of the stale range that refreshes, found by
+    /// refreshing staged prefixes of the frame: probes of 1, 2, 4, … rows from the
+    /// cursor, then a bisection of the last span. A column failing at its cursor costs
+    /// one probe of one row, however many rows the frame holds. Report whether one was
+    /// published.
+    fn publish_valid_prefix(&mut self, name: &str, height: usize) -> Result<bool> {
+        let vr = self.inner.shared_stale_computed_columns(Some(name)).next().expect("a failed column stays stale").valid_rows;
+        // `done` refreshes (or is the cursor), `failed` does not: the whole range failed.
+        let (mut done, mut failed, mut best) = (vr, height, None);
+        let mut step = 1;
+        let mut probing = true;
+        while failed - done > 1 {
+            let end = if probing { (done + step).min(failed - 1) } else { done + (failed - done) / 2 };
+            match self.refresh_prefix(name, end)? {
+                Some(staged) => {
+                    (done, best) = (end, Some(staged));
+                    step = step.saturating_mul(2);
+                }
+                None => {
+                    failed = end;
+                    probing = false;
+                }
+            }
+        }
+        let Some(staged) = best else { return Ok(false) };
+        let (tail, states) = staged.computed_tail(name, vr)?;
+        self.inner.publish_computed(name, CachePublication::Rows {
+            from: vr, tail: &tail, continues: false, states: CacheStates::Endpoints(states), anchors: Vec::new(), pending: None,
+        })?;
+        Ok(true)
+    }
+
+    /// Rows `[0, end)` staged and refreshed exactly, or `None` when that refresh fails.
+    fn refresh_prefix(&mut self, name: &str, end: usize) -> Result<Option<DataFrame>> {
+        #[cfg(test)]
+        STAGED_PREFIXES.with(|count| count.set(count.get() + 1));
+        let mut staged = self.inner.stage_prefix(name, end)?;
+        let mut runtime = CacheRefresh { inner: &mut staged, window: self.window, observe: false };
+        let stale = runtime.inner.shared_stale_computed_columns(Some(name)).next().expect("a staged prefix is stale");
+        let node = stale.directive.downcast_ref::<Ast>().expect("cached directive is bound");
+        let refreshed = runtime.refresh_column(name, node, Stale::of(&stale), end, stale.state_ready, true).is_ok();
+        Ok(refreshed.then_some(staged))
+    }
+
+    /// Whether a finite window restarts at the retained rows: its stale cursor still
+    /// refers to rows before them, whose outputs no visible or continued row reads.
+    fn restarts_retained(&self, Stale { reach, vr, since, .. }: Stale) -> bool {
+        self.window.is_some_and(|window| {
+            let retained = window.retained_start;
+            matches!(reach.history, volas_core::History::Window | volas_core::History::Accumulator)
+                && since < self.inner.origin() + retained && vr < retained.saturating_add(reach.lead())
+        })
+    }
+
     /// Refresh one cached column whose rows `[vr, height)` are stale, continuing its
-    /// bound directive `node` over the live frame.
+    /// bound directive `node` over the live frame. Unless `exact`, a finite window whose
+    /// cursor lags the retained rows restarts there.
     fn refresh_column(
         &mut self,
         name: &str,
         node: &Ast,
-        Stale {
-            reach,
-            vr,
-            since,
-            warm,
-        }: Stale,
+        stale: Stale,
         height: usize,
         mut has_state: bool,
+        exact: bool,
     ) -> Result<()> {
+        let Stale { reach, vr, since, warm } = stale;
         let origin = self.inner.origin();
-        if let Some(window) = self.window {
-            let retained = window.retained_start;
-            if matches!(reach.history, volas_core::History::Window | volas_core::History::Accumulator)
-                && since < origin + retained && vr < retained.saturating_add(reach.lead())
-            {
-                return self.refresh_retained_window(name, node, vr, retained, height);
-            }
+        if !exact && self.restarts_retained(stale) {
+            let retained = self.window.expect("a retained restart has a window").retained_start;
+            return self.refresh_retained_window(name, node, vr, retained, height);
         }
         let can_resume = warm && vr >= node.resume_inputs();
         let recovered = if can_resume && !has_state && vr > 0 && reach.history.recursive() {
@@ -188,11 +335,10 @@ impl CacheRefresh<'_> {
         let offset = led.as_ref().map_or(0, |df| df.height() - height);
         let pending = if led.is_none() { self.pending_row(name, node, reach, vr) } else { None };
         if warm && vr + offset >= node.resume_inputs() && has_state {
-            let live = crate::exec::uses_resume_cache(node);
             // One resident row can publish directly through the core scalar write.
             // A recovered slice or a pending checkpoint needs staged publication.
             if recovered.is_none() && height - vr == 1 && pending.is_none()
-                && self.resume_cached_or_step(name, node, (vr + offset, since), led.as_ref(), live)?.is_some()
+                && advance_cached(self.inner, name, node, (vr + offset, since), led.as_ref())?.is_some()
             {
                 return Ok(());
             }
@@ -208,7 +354,7 @@ impl CacheRefresh<'_> {
                 let mark = pending.map(|row| row + 1 - input.origin());
                 let span = ResumeSpan { rows, since, mark, resident };
                 let dtype = self.inner.column(name)?.dtype();
-                if let Some(prepared) = prepare_resume(input, node, &prior, span, dtype, live)? {
+                if let Some(prepared) = prepare_resume(input, node, &prior, span, dtype, crate::exec::uses_resume_cache(node))? {
                     return self.publish_tail(name, vr, &prepared.output, prepared.states, anchors, prepared.pending);
                 }
             }
@@ -224,7 +370,9 @@ impl CacheRefresh<'_> {
         &mut self, name: &str, from: usize, tail: &Column,
         states: [Option<StateBuffer>; 2], anchors: Vec<Checkpoint>, pending: Option<Option<CheckpointRef>>,
     ) -> Result<()> {
-        self.inner.publish_computed_tail(name, from, tail, states, anchors, pending)
+        self.inner.publish_computed(name, CachePublication::Rows {
+            from, tail, continues: false, states: CacheStates::Endpoints(states), anchors, pending,
+        })
     }
 
     fn refresh_retained_window(&mut self, name: &str, node: &Ast, vr: usize, start: usize, height: usize) -> Result<()> {
@@ -232,6 +380,7 @@ impl CacheRefresh<'_> {
         let retained = (start > 0).then(|| self.inner.slice_data_for_execution(start, height, None, resident))
             .transpose()?;
         let (input, bytes) = retained.as_ref().map_or((&*self.inner, 0), |(input, bytes)| (input, *bytes));
+        work(input.height());
         let (mut values, state, before, _) = crate::exec::execute_for_live_cache(input, node, resident.saturating_add(bytes))?;
         drop(retained);
         if vr < start {
@@ -240,7 +389,11 @@ impl CacheRefresh<'_> {
         } else {
             values = values.slice(vr - start, values.len())?;
         }
-        self.publish_tail(name, vr, &values, [state, before], Vec::new(), None)
+        // The column's history and its first output stay: a restart at the retained
+        // rows only leaves the rows before them without values.
+        self.inner.publish_computed(name, CachePublication::Rows {
+            from: vr, tail: &values, continues: true, states: CacheStates::Endpoints([state, before]), anchors: Vec::new(), pending: None,
+        })
     }
 
     // The vector recompute owns its large temporary frame and state buffers.
@@ -269,14 +422,15 @@ impl CacheRefresh<'_> {
         let win = crate::lookback::warm_span(lb);
         if vr > win && crate::lookback::evaluates_on_a_window(node) {
             let start = vr - win;
+            work(height - start);
             // `slice_data` skips the per-cached-column ComputedMeta clone; the window is
             // read-only and discarded.
             let windowed =
                 crate::execute(&df.slice_data(start, height)?, node)?;
             let tail = windowed.slice(vr - start, windowed.len())?;
-            self.inner
-                .update_computed_tail(name, vr, &tail)?;
-            return Ok(());
+            return self.inner.publish_computed(name, CachePublication::Rows {
+                from: vr, tail: &tail, continues: false, states: CacheStates::Unchanged, anchors: Vec::new(), pending: None,
+            });
         }
         if reach.history.recursive() && !held {
             // The rows the recursion started on are gone: replay its checkpoint.
@@ -290,6 +444,7 @@ impl CacheRefresh<'_> {
         // the resume takes over at the warm boundary; past it only the stale tail is
         // (the rows before are exact — and a head-dropped slice's carried head is not
         // reproducible from its own rows).
+        work(df.height());
         let (recomputed, state, before, anchors) =
             crate::exec::execute_for_live_cache(df, node, df.computed_state_bytes(name))?;
         let from = if warm { vr } else { 0 };
@@ -322,33 +477,14 @@ impl CacheRefresh<'_> {
         if reach.history.recursive() && since < led.origin() {
             return self.replay_column(name, node, (vr, height, since), None, &mut MemoryBudget::host_default());
         }
+        work(led.height());
         let (recomputed, state, before, anchors) =
             crate::exec::execute_for_live_cache(led, node, self.inner.computed_state_bytes(name))?;
         let from = if warm { vr } else { 0 };
         let tail = recomputed.slice(off + from, recomputed.len())?;
         let anchors = if since == led.origin() { anchors } else { Vec::new() };
-        self.inner.update_computed_anchors_with(name, anchors, |frame| {
-            frame.continue_computed_buffers(name, from, &tail, state, before)
-        })?;
-        Ok(())
-    }
-
-    fn resume_cached_or_step(
-        &mut self,
-        name: &str,
-        node: &Ast,
-        position: (usize, usize),
-        led: Option<&DataFrame>,
-        live_recurrence: bool,
-    ) -> Result<Option<f64>> {
-        if live_recurrence {
-            let value = crate::exec::advance_cached_session(self.inner, led, name, node, position)?;
-            if value.is_some() {
-                return Ok(value);
-            }
-        }
-        self.inner.resume_computed_value(name, |live, prev, _, next| {
-            step_row(led.unwrap_or(live), node, prev, position, next)
+        self.inner.publish_computed(name, CachePublication::Rows {
+            from, tail: &tail, continues: true, states: CacheStates::Endpoints([state, before]), anchors, pending: None,
         })
     }
 
@@ -405,6 +541,7 @@ impl CacheRefresh<'_> {
             .transpose()?;
         let df = led.as_ref().unwrap_or(base);
         let off = df.height() - height;
+        work(df.height());
         // an input the directive cannot read (an int64 past 2^53) is its own error — in the
         // rows the frame holds, or in those dropped without a checkpoint
         let fail = || match self.inner.computed_history_lost(name) {
@@ -436,8 +573,8 @@ impl CacheRefresh<'_> {
             let (tail, after, before) =
                 crate::exec::replay_live(df, node, &checkpoint, df.height(), since)?
                     .ok_or_else(fail)?;
-            return self.inner.update_computed_anchors_with(name, anchors, |frame| {
-                frame.continue_computed(name, from, &tail, after, before)
+            return self.inner.publish_computed(name, CachePublication::Rows {
+                from, tail: &tail, continues: true, states: CacheStates::Words([after, before]), anchors, pending: None,
             });
         }
         if checkpoint.state.is_none() {
@@ -445,10 +582,8 @@ impl CacheRefresh<'_> {
                 crate::exec::replay_raw(df, node, &checkpoint, pending)?
                     .ok_or_else(fail)?;
             let kept = kept.map(volas_core::CheckpointRef::try_from).transpose()?;
-            return self.inner.update_computed_anchors_with(name, anchors, |frame| {
-                frame.continue_computed(name, from, &tail, last, before)?;
-                if kept.is_some() { frame.set_computed_pending_ref(name, kept); }
-                Ok(())
+            return self.inner.publish_computed(name, CachePublication::Rows {
+                from, tail: &tail, continues: true, states: CacheStates::Words([last, before]), anchors, pending: kept.map(Some),
             });
         }
         // the replay's stops, in `df`'s rows: the pending row's, the row before the last, the last
@@ -475,8 +610,8 @@ impl CacheRefresh<'_> {
         let [_, before, last] = &points;
         let states = [last, before].map(|point| point.as_ref().and_then(|point| point.state.as_ref()));
         let tail = tail.expect("a replay advances rows");
-        self.inner.update_computed_anchors_with(name, anchors, |frame| {
-            frame.continue_computed_replay(name, from, &tail, states, kept, budget)
+        self.inner.publish_computed(name, CachePublication::Rows {
+            from, tail: &tail, continues: true, states: CacheStates::Replay { states, pending: kept, budget }, anchors, pending: None,
         })
     }
 }
@@ -500,6 +635,7 @@ fn prepare_resume(
     input: &DataFrame, node: &Ast, prior: &StateBuffer, span: ResumeSpan, dtype: DType, live: bool,
 ) -> Result<Option<PreparedResume>> {
     let ResumeSpan { rows, since, mark, resident } = span;
+    work(rows.len());
     let whole = since >= input.origin();
     if live {
         if let Some(done) = resume_cache(input, node, prior, rows.clone(), since, mark, resident - prior.allocated_bytes())? {
@@ -555,7 +691,13 @@ fn prepare_resume(
             pending = Some(checkpoint_from_words(input, node, &state, from, whole)?);
         }
     }
-    let states = StateBuffer::word_pair([Some(state), Some(before)], resident + output.storage_bytes())?;
+    // A recurrence keeps its live session whichever way it resumed.
+    let resident = resident + output.storage_bytes();
+    let states = if live {
+        crate::exec::resumed_endpoints(node, state, before, resident)?
+    } else {
+        StateBuffer::word_pair([Some(state), Some(before)], resident)?
+    };
     Ok(Some(PreparedResume { output, states, pending }))
 }
 
@@ -587,5 +729,128 @@ pub fn replay_cached(
     pending: Option<usize>,
     budget: &mut MemoryBudget,
 ) -> Result<()> {
-    CacheRefresh { inner: frame, window: None }.replay_column(name, node, range, pending, budget)
+    CacheRefresh { inner: frame, window: None, observe: false }.replay_column(name, node, range, pending, budget)
+}
+
+#[cfg(test)]
+mod work_tests {
+    use super::*;
+
+    fn rows_after_appends(appends: usize) -> usize {
+        let missing = || DataFrame::new(vec!["close".into()], vec![Column::f64(vec![f64::NAN])], None).unwrap();
+        let mut frame = missing();
+        let node = std::sync::Arc::new(crate::bind_frame(&crate::parse("ema:3").unwrap(), &|name| name == "close", "ema:3").unwrap());
+        PreparedCache::prepare(&frame, &node, "ema:3", 0).unwrap().publish(&mut frame).unwrap();
+        REFRESH_ROWS.with(|count| count.set(0));
+        for _ in 0..appends {
+            frame.append(&missing()).unwrap();
+            assert!(observe_cold(&mut frame, None));
+            assert!(!frame.has_stale_computed());
+            assert_eq!(frame.computed_first_present("ema:3"), None);
+        }
+        REFRESH_ROWS.with(std::cell::Cell::get)
+    }
+
+    /// An ema:3 that never sees a close never seeds. Each append continues its unseeded
+    /// state over the one new row: the work over `n` appends is linear in `n`, never a
+    /// recompute from the first row per append.
+    #[test]
+    fn a_cold_recursion_continues_over_the_appended_rows_only() {
+        let counts: Vec<usize> = [16, 32, 64, 128].map(rows_after_appends).to_vec();
+        // The first append recomputes the two rows before the warm-up ends; then one row each.
+        assert_eq!(counts, [17, 33, 65, 129]);
+    }
+
+    /// Staged prefix refreshes over `appends` appends to an ema:3 whose cursor row holds
+    /// an int64 past 2^53, after `held` more rows.
+    fn probes_while_failing_at_the_cursor(held: usize, appends: usize) -> usize {
+        let ints = |values: Vec<i64>| DataFrame::new(vec!["close".into()], vec![Column::i64(values)], None).unwrap();
+        let mut frame = ints(vec![10]);
+        let node = std::sync::Arc::new(crate::bind_frame(&crate::parse("ema:3").unwrap(), &|name| name == "close", "ema:3").unwrap());
+        PreparedCache::prepare(&frame, &node, "ema:3", 0).unwrap().publish(&mut frame).unwrap();
+        frame.append(&ints(vec![(1 << 53) + 1])).unwrap();
+        observe_cold(&mut frame, None);
+        frame.append(&ints(vec![10; held])).unwrap();
+        observe_cold(&mut frame, None);
+        STAGED_PREFIXES.with(|count| count.set(0));
+        for _ in 0..appends {
+            frame.append(&ints(vec![10])).unwrap();
+            assert!(!observe_cold(&mut frame, None));
+            assert_eq!(frame.computed_first_present("ema:3"), None);
+        }
+        STAGED_PREFIXES.with(std::cell::Cell::get)
+    }
+
+    /// A cold column that fails at its cursor row probes forward from that row: one
+    /// staged prefix per append, however many rows the frame holds after it.
+    #[test]
+    fn a_cold_column_failing_at_its_cursor_probes_once_per_append() {
+        for held in [8, 256, 4096] {
+            assert_eq!([1, 16, 64].map(|n| probes_while_failing_at_the_cursor(held, n)), [1, 16, 64], "held {held}");
+        }
+    }
+
+    /// A batch whose int64 past 2^53 sits after rows that compute: the probes from the
+    /// cursor grow until they pass the failing row, the last span is bisected, and the
+    /// valid prefix is published with its first value.
+    #[test]
+    fn a_later_failure_publishes_the_prefix_found_by_growing_probes() {
+        let ints = |values: Vec<i64>| DataFrame::new(vec!["close".into()], vec![Column::i64(values)], None).unwrap();
+        let mut frame = ints(vec![10]);
+        let node = std::sync::Arc::new(crate::bind_frame(&crate::parse("ema:3").unwrap(), &|name| name == "close", "ema:3").unwrap());
+        PreparedCache::prepare(&frame, &node, "ema:3", 0).unwrap().publish(&mut frame).unwrap();
+        let mut batch = vec![10; 12];
+        batch[9] = (1 << 53) + 1;
+        frame.append(&ints(batch)).unwrap();
+        STAGED_PREFIXES.with(|count| count.set(0));
+        assert!(observe_cold(&mut frame, None));
+        // The failing input is frame row 10. Prefixes of 2, 4 and 8 rows refresh, the
+        // probe of 12 fails, then the bisection tries 10 (refreshes) and 11 (fails): six.
+        assert_eq!(STAGED_PREFIXES.with(std::cell::Cell::get), 6);
+        let stale = frame.shared_stale_computed_columns(Some("ema:3")).next().unwrap();
+        assert_eq!((stale.valid_rows, frame.computed_first_present("ema:3")), (10, Some(2)));
+    }
+
+    /// A warm column with more than one stale row resumes them in one block from its
+    /// carried state, bit for bit as a full compute.
+    #[test]
+    fn a_warm_block_resumes_from_the_carried_state() {
+        let closes = |values: Vec<f64>| DataFrame::new(vec!["close".into()], vec![Column::f64(values)], None).unwrap();
+        let all: Vec<f64> = (0..12).map(|i| 100.0 + f64::from(i % 5)).collect();
+        for text in ["ema:3", "rsi:3", "ema:3@(rsi:3)"] {
+            let mut frame = closes(all[..9].to_vec());
+            let node = std::sync::Arc::new(crate::bind_frame(&crate::parse(text).unwrap(), &|name| name == "close", text).unwrap());
+            PreparedCache::prepare(&frame, &node, text, 0).unwrap().publish(&mut frame).unwrap();
+            frame.append(&closes(all[9..].to_vec())).unwrap();
+            REFRESH_ROWS.with(|count| count.set(0));
+            let (published, result) = refresh_cached(&mut frame, Some(text), None);
+            result.unwrap();
+            assert!(published && !frame.has_stale_computed(), "{text}");
+            assert_eq!(REFRESH_ROWS.with(std::cell::Cell::get), 3, "{text}: the three stale rows only");
+            let expected = crate::execute(&closes(all.clone()), &node).unwrap().to_f64_vec().unwrap();
+            let got = frame.column(text).unwrap().to_f64_vec().unwrap();
+            assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{text}");
+        }
+    }
+
+    /// A cold column whose history before the frame is lost never computes again: an
+    /// append neither refreshes nor probes it, and its read still raises why.
+    #[test]
+    fn a_cold_column_with_a_lost_history_is_not_observed() {
+        let missing = || DataFrame::new(vec!["close".into()], vec![Column::f64(vec![f64::NAN])], None).unwrap();
+        let mut frame = missing();
+        let node = std::sync::Arc::new(crate::bind_frame(&crate::parse("ema:3").unwrap(), &|name| name == "close", "ema:3").unwrap());
+        PreparedCache::prepare(&frame, &node, "ema:3", 0).unwrap().publish(&mut frame).unwrap();
+        let why = VolasError::Value("an input past 2^53".into());
+        frame.set_computed_checkpoint("ema:3", Err(Some(why.clone()))).unwrap();
+        REFRESH_ROWS.with(|count| count.set(0));
+        STAGED_PREFIXES.with(|count| count.set(0));
+        for _ in 0..8 {
+            frame.append(&missing()).unwrap();
+            assert!(!observe_cold(&mut frame, None));
+        }
+        assert!(frame.cold_stale_computed_names().is_empty());
+        assert_eq!((REFRESH_ROWS.with(std::cell::Cell::get), STAGED_PREFIXES.with(std::cell::Cell::get)), (0, 0));
+        assert_eq!(frame.computed_history_lost("ema:3"), Some(&why));
+    }
 }

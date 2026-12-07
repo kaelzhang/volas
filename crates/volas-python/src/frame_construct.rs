@@ -234,11 +234,8 @@ impl PyDataFrame {
     /// Returns:
     ///     bool
     #[getter]
-    pub(crate) fn ready(&self) -> PyResult<bool> {
-        match &self.window {
-            Some(w) => self.warmed(w),
-            None => Ok(true),
-        }
+    pub(crate) fn ready(&self) -> bool {
+        self.window.as_ref().is_none_or(|window| self.warmed(window))
     }
 
     /// The physical row count actually retained (at most twice the retention: the window

@@ -774,7 +774,11 @@ mod tests {
         let mut displayed = bar(0, 10., &tag);
         displayed.set_computed_column("cached", Column::f64(vec![10.]), std::sync::Arc::new(()),
             volas_core::Reach { lookback: 0, resume: 0, continuation: 0, history: volas_core::History::Window }).unwrap();
-        displayed.set_computed_states("cached", Some(vec![10.]), None).unwrap();
+        let tail = Column::f64(Vec::new());
+        displayed.publish_computed("cached", volas_core::dataframe::CachePublication::Rows {
+            from: 1, tail: &tail, continues: false,
+            states: volas_core::dataframe::CacheStates::Words([Some(vec![10.]), None]), anchors: Vec::new(), pending: None,
+        }).unwrap();
         let open = OpenPeriod::new(bar(0, 10., &tag)).unwrap();
         let frame = TimeFrame::from_label("1h").unwrap();
         let mut spec = AggSpec::ohlcv();

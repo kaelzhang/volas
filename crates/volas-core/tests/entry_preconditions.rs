@@ -1,6 +1,9 @@
 //! Public entry points at the edges of their domain: an empty frame, a write that
 //! fails after a state stepped, a date at the end of the calendar.
 
+#[path = "support/publish.rs"]
+mod publish;
+use publish::Publish as _;
 use std::sync::Arc;
 
 use volas_core::{datetime, Column, DataFrame, History, Reach};
@@ -32,12 +35,10 @@ fn continuing_a_cached_column_of_an_empty_frame_carries_no_state() {
 fn a_failed_write_of_a_stepped_row_leaves_the_states_untouched() {
     let mut df = cached(vec![1.0, 2.0, 3.0]);
     df.set_computed_states("value", Some(vec![10.0]), Some(vec![9.0])).unwrap();
-    // every row is valid: the row after the last is not a row of the frame
-    let stepped = df.resume_computed_value("value", |_, prev, _, next| {
-        next[0] = prev[0] + 1.0;
-        Some(4.0)
-    });
-    assert!(stepped.is_err(), "{stepped:?}");
+    // every row is valid: the row after the last is not a row of the frame, so the
+    // continuation is not lent and the step never runs
+    let stepped = df.resume_computed_value("value", |_, _, _, _| unreachable!("no row to advance"));
+    assert_eq!(stepped.unwrap(), None);
     let meta = &df.computed_columns()[0].1;
     assert_eq!((meta.valid_rows, meta.state.as_ref().map(|state| state.words().unwrap()), meta.state_before_last.as_ref().map(|state| state.words().unwrap())), (3, Some(&[10.0][..]), Some(&[9.0][..])));
     assert_eq!(df.column("value").unwrap().as_f64().unwrap(), &[1.0, 2.0, 3.0]);

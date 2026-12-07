@@ -138,7 +138,8 @@ widens to int64. Empty pandas string and object indexes import as string indexes
 
 An optional volas frame-level retention window also carries declared indicator history
 across batch appends. A declaration list sizes the hidden margin for both warm-up and
-continuation. `ready` requires recoverable history for every declaration.
+continuation. `ready` requires recoverable history and a recorded first value at or
+before the first visible row for every declaration.
 See [bounded rolling windows](../docs/dataframe-api.md#bounded-rolling-window).
 
 ## Assignment to cached directives

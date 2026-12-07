@@ -97,7 +97,7 @@ impl Codec {
 
 const HEADER_WORDS: usize = 6;
 
-trait Recurrence: Copy + Send + Sync + 'static {
+pub(crate) trait Recurrence: Copy + Send + Sync + 'static {
     type State: Copy + Send + Sync;
 
     const INPUTS: &'static [&'static str];
@@ -109,6 +109,12 @@ trait Recurrence: Copy + Send + Sync + 'static {
     fn write(self, state: Self::State, words: &mut [f64]) -> Result<()>;
     fn step(self, state: &mut Self::State, row: [f64; 3]) -> Result<f64>;
     fn advance(self, state: &mut Self::State, data: [&[f64]; 3], values: &mut [f64]) -> Result<()>;
+
+    /// The history rows a row needs before this recurrence advances by it once seeded:
+    /// `None` when any row advances it.
+    fn seed_gate(self) -> Option<usize> {
+        None
+    }
 
     fn frame_words(self) -> usize {
         HEADER_WORDS + self.words() + Self::INPUTS.len()
@@ -145,6 +151,7 @@ impl Recurrence for VolatilityCodec {
     fn advance(self, state: &mut Self::State, data: [&[f64]; 3], values: &mut [f64]) -> Result<()> {
         self.advance_block(state, data, values)
     }
+    fn seed_gate(self) -> Option<usize> { Some(self.seed_rows()) }
 }
 
 fn inputs<'a>(names: &[&str], ops: &'a Operands) -> Result<[Cow<'a, [f64]>; 3]> {
@@ -160,7 +167,12 @@ pub(super) fn bars<'a>(ops: &'a Operands) -> Result<[Cow<'a, [f64]>; 3]> {
 }
 
 pub(super) fn enough_rows(origin: usize, row: usize, since: usize, required: usize) -> bool {
-    origin.checked_add(row).and_then(|at| at.checked_sub(since)).is_some_and(|rows| rows >= required)
+    history_rows(origin, row, since).is_some_and(|rows| rows >= required)
+}
+
+/// The rows of a history starting at `since` through frame row `row`.
+fn history_rows(origin: usize, row: usize, since: usize) -> Option<usize> {
+    origin.checked_add(row).and_then(|at| at.checked_sub(since))
 }
 
 pub(super) fn has_volatility(name: &str, sub: Option<&str>, args: &[ArgValue]) -> bool {
@@ -227,29 +239,62 @@ fn advance_row<C: Recurrence>(codec: C, live: &mut C::State, row: [f64; 3]) -> R
 /// One cached recurrence: its activity at the last row and the short record of
 /// the row before, which a replaced last row or an export of that row reads.
 #[derive(Clone, Copy)]
-struct ResumeSession<C: Recurrence> {
+pub(crate) struct ResumeSession<C: Recurrence> {
     codec: C,
-    live: C::State,
-    undo: Option<C::State>,
+    activity: Activity<C::State>,
     header: [f64; HEADER_WORDS],
 }
 
+/// What a cached recurrence carries at its last row.
+#[derive(Clone, Copy)]
+enum Activity<S> {
+    /// A seeded recurrence and, when kept, its activity at the row before.
+    Seeded { live: S, undo: Option<S> },
+    /// A recurrence still in its warm-up: `len` words, the session's storage, that
+    /// carry `rows` complete rows, and whether the row before carried the same words.
+    Unseeded { len: usize, rows: usize, undo: bool },
+}
+
 impl<C: Recurrence> LiveState for ResumeSession<C> {
-    type Item = ();
+    type Item = f64;
 
     fn snapshot_len(&self) -> usize {
-        self.codec.frame_words()
+        match self.activity {
+            Activity::Seeded { .. } => self.codec.frame_words(),
+            Activity::Unseeded { len, .. } => len,
+        }
     }
 
-    fn write_snapshot(&self, _: &[()], output: &mut [f64]) {
-        output[..HEADER_WORDS].copy_from_slice(&self.header);
-        // The session restored its activity with this codec and sized the output for it.
-        self.codec.write(self.live, &mut output[HEADER_WORDS..HEADER_WORDS + self.codec.words()])
-            .expect("a resume session owns its activity");
+    fn write_snapshot(&self, storage: &[f64], output: &mut [f64]) {
+        match self.activity {
+            Activity::Seeded { live, .. } => {
+                output[..HEADER_WORDS].copy_from_slice(&self.header);
+                // The session restored its activity with this codec and sized the output for it.
+                self.codec.write(live, &mut output[HEADER_WORDS..HEADER_WORDS + self.codec.words()])
+                    .expect("a resume session owns its activity");
+            }
+            Activity::Unseeded { .. } => output.copy_from_slice(storage),
+        }
     }
 
     fn previous(&self) -> Option<Self> {
-        self.undo.map(|live| Self { live, undo: None, ..*self })
+        let activity = match self.activity {
+            Activity::Seeded { undo: Some(live), .. } => Activity::Seeded { live, undo: None },
+            Activity::Unseeded { len, rows, undo: true } => Activity::Unseeded { len, rows, undo: false },
+            _ => return None,
+        };
+        Some(Self { activity, ..*self })
+    }
+
+    fn storage_len(&self) -> usize {
+        match self.activity {
+            Activity::Seeded { .. } => 0,
+            Activity::Unseeded { len, .. } => len,
+        }
+    }
+
+    fn seed_storage(&self, words: &[f64], storage: &mut [f64]) {
+        storage.copy_from_slice(&words[..storage.len()]);
     }
 }
 
@@ -261,34 +306,71 @@ impl<C: Recurrence> ResumeSession<C> {
         Self::restore(cmd, codec, state.words()?)
     }
 
+    /// A session of `words`: a seeded recurrence, or the complete rows of its warm-up.
     fn restore(cmd: &super::BoundCommand, codec: C, words: &[f64]) -> Option<Self> {
-        let kernel = super::state::live_kernel(cmd, words)?;
-        let header = words[..HEADER_WORDS].try_into().ok()?;
-        Some(Self { codec, live: codec.restore(kernel)?, undo: None, header })
+        let header = words.get(..HEADER_WORDS)?.try_into().ok()?;
+        let activity = match super::state::live_kernel(cmd, words) {
+            Some(kernel) => Activity::Seeded { live: codec.restore(kernel)?, undo: None },
+            None => Activity::Unseeded { len: words.len(), rows: super::state::warm_up_rows(cmd, words)?, undo: false },
+        };
+        Some(Self { codec, activity, header })
     }
 
-    /// Advance one row, keeping the activity it leaves as the last-row record.
-    fn advance_one(&mut self, row: [f64; 3]) -> Result<f64> {
-        self.undo = Some(self.live);
-        advance_row(self.codec, &mut self.live, row)
+    /// The seeded activity, when the session has one.
+    fn seeded(self) -> Option<C::State> {
+        match self.activity {
+            Activity::Seeded { live, .. } => Some(live),
+            Activity::Unseeded { .. } => None,
+        }
     }
 
-    fn advance(&mut self, data: [&[f64]; 3], values: &mut [f64]) -> Result<()> {
-        if data[..C::INPUTS.len()].iter().any(|&v| any_missing(v)) {
-            for (i, value) in values.iter_mut().enumerate() {
-                *value = advance_row(self.codec, &mut self.live, data.map(|v| v.get(i).copied().unwrap_or(0.0)))?;
+    /// Advance one row, keeping the activity it leaves as the last-row record. A
+    /// recurrence gated by its seed rows declines a row with fewer `history` rows than
+    /// its seed (or than a warm-up carries); a warm-up advances only past a row with a
+    /// missing input, which keeps its words, and declines any other.
+    fn advance_one(&mut self, row: [f64; 3], history: Option<usize>) -> Result<Option<f64>> {
+        if let Some(seed) = self.codec.seed_gate() {
+            let required = match self.activity {
+                Activity::Seeded { .. } => seed,
+                Activity::Unseeded { rows, .. } => rows,
+            };
+            if history.is_none_or(|rows| rows < required) {
+                return Ok(None);
             }
-            Ok(())
-        } else {
-            self.codec.advance(&mut self.live, data, values)
+        }
+        match &mut self.activity {
+            Activity::Seeded { live, undo } => {
+                *undo = Some(*live);
+                advance_row(self.codec, live, row).map(Some)
+            }
+            Activity::Unseeded { undo, .. } => {
+                if !row[..C::INPUTS.len()].iter().copied().any(is_missing) {
+                    return Ok(None);
+                }
+                *undo = true;
+                Ok(Some(f64::NAN))
+            }
         }
     }
 }
 
+fn advance_block<C: Recurrence>(codec: C, live: &mut C::State, data: [&[f64]; 3], values: &mut [f64]) -> Result<()> {
+    if data[..C::INPUTS.len()].iter().any(|&v| any_missing(v)) {
+        for (i, value) in values.iter_mut().enumerate() {
+            *value = advance_row(codec, live, data.map(|v| v.get(i).copied().unwrap_or(0.0)))?;
+        }
+        Ok(())
+    } else {
+        codec.advance(live, data, values)
+    }
+}
+
+/// A cache endpoint before it is placed: frozen words, or a live session with the
+/// words it was restored from (a warm-up keeps them as its storage).
 enum Endpoint {
     Words(Vec<f64>),
-    Smoothing(ResumeSession<SmoothingCodec>),
-    Volatility(ResumeSession<VolatilityCodec>),
+    Smoothing(ResumeSession<SmoothingCodec>, Vec<f64>),
+    Volatility(ResumeSession<VolatilityCodec>, Vec<f64>),
 }
 
 // The existing terminal-word allowance covers the fallback payloads.
@@ -302,35 +384,69 @@ impl Endpoint {
     fn bytes(&self) -> u128 {
         match self {
             Self::Words(words) => StateBuffer::FROZEN_HEADER_BYTES as u128 + words.capacity() as u128 * 8,
-            Self::Smoothing(_) => StateBuffer::live_bytes::<ResumeSession<SmoothingCodec>>() as u128,
-            Self::Volatility(_) => StateBuffer::live_bytes::<ResumeSession<VolatilityCodec>>() as u128,
+            Self::Smoothing(session, _) => live_endpoint_bytes(session),
+            Self::Volatility(session, _) => live_endpoint_bytes(session),
         }
     }
 
     fn materialize(self, workspace: &mut StateWorkspace) -> Result<StateBuffer> {
-        let mut slot = None;
         match self {
-            Self::Words(words) => return StateBuffer::from_words_in(words, workspace),
-            Self::Smoothing(session) => { StateBuffer::stage_live(&mut slot, 0, workspace, |_| session)?; }
-            Self::Volatility(session) => { StateBuffer::stage_live(&mut slot, 0, workspace, |_| session)?; }
+            Self::Words(words) => StateBuffer::from_words_in(words, workspace),
+            Self::Smoothing(session, words) => place_live(session, &words, workspace),
+            Self::Volatility(session, words) => place_live(session, &words, workspace),
         }
-        Ok(slot.expect("staged continuation"))
     }
 }
 
-/// One live session at the last row. A restorable earlier row becomes its record;
-/// an earlier row that is not a seeded session stays frozen words.
+fn live_endpoint_bytes<C: Recurrence>(session: &ResumeSession<C>) -> u128 {
+    StateBuffer::live_bytes::<ResumeSession<C>>() as u128 + session.storage_len() as u128 * 8
+}
+
+fn place_live<C: Recurrence>(session: ResumeSession<C>, words: &[f64], workspace: &mut StateWorkspace) -> Result<StateBuffer> {
+    let mut slot = None;
+    StateBuffer::stage_live(&mut slot, session.storage_len(), workspace, |storage| {
+        session.seed_storage(words, storage);
+        session
+    })?;
+    Ok(slot.expect("staged continuation"))
+}
+
+/// One live session at the last row, placed as `live` with the words it was restored
+/// from. A restorable seeded earlier row becomes its record; an earlier row that is
+/// not one stays frozen words. Words no session restores stay frozen.
 fn session_pair<C: Recurrence>(
-    cmd: &super::BoundCommand, codec: C, after: &[f64], before: Option<Vec<f64>>,
-) -> (Option<ResumeSession<C>>, Option<Vec<f64>>) {
-    let Some(mut session) = ResumeSession::restore(cmd, codec, after) else { return (None, before); };
-    session.undo = before.as_deref().and_then(|words| ResumeSession::restore(cmd, codec, words)).map(|previous| previous.live);
-    (Some(session), before.filter(|_| session.undo.is_none()))
+    cmd: &super::BoundCommand, codec: C, after: Vec<f64>, before: Option<Vec<f64>>,
+    live: fn(ResumeSession<C>, Vec<f64>) -> Endpoint,
+) -> (Endpoint, Option<Vec<f64>>) {
+    let Some(mut session) = ResumeSession::restore(cmd, codec, &after) else { return (Endpoint::Words(after), before); };
+    if let Activity::Seeded { undo, .. } = &mut session.activity {
+        *undo = before.as_deref().and_then(|words| ResumeSession::restore(cmd, codec, words)).and_then(ResumeSession::seeded);
+    }
+    let before = before.filter(|_| session.previous().is_none());
+    (live(session, after), before)
 }
 
 pub(super) fn cache_endpoints(
     frame: Frame<'_>, node: &Ast, after: Option<Vec<f64>>, before: Option<Vec<f64>>,
 ) -> Result<[Option<StateBuffer>; 2]> {
+    let endpoints = endpoints(node, after, before);
+    let bytes = endpoints.iter().flatten().map(Endpoint::bytes).sum();
+    if bytes == 0 { return Ok([None, None]); }
+    let storage = frame.storage().expect("cache execution is admitted");
+    place(endpoints, &mut StateWorkspace::admit_in(&mut storage.state_credit("cache endpoints", 0, bytes)?)?)
+}
+
+/// The endpoint words a resume of `node` left, placed as its cache holds them (see
+/// [`cache_endpoints`]) and admitted on the host with `resident` bytes still held.
+pub(crate) fn resumed_endpoints(node: &Ast, after: Vec<f64>, before: Vec<f64>, resident: u128) -> Result<[Option<StateBuffer>; 2]> {
+    let endpoints = endpoints(node, Some(after), Some(before));
+    let bytes = endpoints.iter().flatten().map(Endpoint::bytes).sum();
+    place(endpoints, &mut StateWorkspace::admit_host("continuation state", resident, bytes)?)
+}
+
+/// A recurrence's words become its live session (a warm-up included) with the row
+/// before as its record; any other words stay frozen.
+fn endpoints(node: &Ast, after: Option<Vec<f64>>, before: Option<Vec<f64>>) -> [Option<Endpoint>; 2] {
     let bound = match node.continuation() {
         Continuation::Own(cmd) => {
             let cmd = super::bound(cmd);
@@ -338,25 +454,22 @@ pub(super) fn cache_endpoints(
         }
         _ => None,
     };
-    let (live, before) = match (&bound, after.as_deref()) {
+    let (after, before) = match (&bound, after) {
         (Some((cmd, Codec::Smoothing(codec))), Some(words)) => {
-            let (session, before) = session_pair(cmd, *codec, words, before);
-            (session.map(Endpoint::Smoothing), before)
+            let (after, before) = session_pair(cmd, *codec, words, before, Endpoint::Smoothing);
+            (Some(after), before)
         }
         (Some((cmd, Codec::Volatility(codec))), Some(words)) => {
-            let (session, before) = session_pair(cmd, *codec, words, before);
-            (session.map(Endpoint::Volatility), before)
+            let (after, before) = session_pair(cmd, *codec, words, before, Endpoint::Volatility);
+            (Some(after), before)
         }
-        _ => (None, before),
+        (_, after) => (after.map(Endpoint::Words), before),
     };
-    let after = live.or_else(|| after.map(Endpoint::Words));
-    let endpoints = [after, before.map(Endpoint::Words)];
-    let bytes = endpoints.iter().flatten().map(Endpoint::bytes).sum();
-    if bytes == 0 { return Ok([None, None]); }
-    let storage = frame.storage().expect("cache execution is admitted");
-    let mut workspace = StateWorkspace::admit_in(&mut storage.state_credit("cache endpoints", 0, bytes)?)?;
-    let [after, before] = endpoints;
-    let mut materialize = |endpoint: Option<Endpoint>| endpoint.map(|endpoint| endpoint.materialize(&mut workspace)).transpose();
+    [after, before.map(Endpoint::Words)]
+}
+
+fn place([after, before]: [Option<Endpoint>; 2], workspace: &mut StateWorkspace) -> Result<[Option<StateBuffer>; 2]> {
+    let mut materialize = |endpoint: Option<Endpoint>| endpoint.map(|endpoint| endpoint.materialize(workspace)).transpose();
     let after = materialize(after)?;
     let before = match materialize(before)? {
         Some(before) => Some(before),
@@ -373,39 +486,61 @@ pub fn uses_resume_cache(node: &Ast) -> bool {
     codec(bc.name, bc.sub, bc.args).is_some()
 }
 
-/// Advance cached column `name` of `frame` by one row in its live session and
-/// publish the value with the session. Operands are read from `input` (the frame
-/// itself, or the frame preceded by its lead). `None` declines without a change.
-#[doc(hidden)]
-pub fn advance_cached_session(
-    frame: &mut DataFrame, input: Option<&DataFrame>, name: &str, node: &Ast, (row, since): (usize, usize),
-) -> Result<Option<f64>> {
-    let Continuation::Own(cmd) = node.continuation() else { return Ok(None); };
-    let bc = super::bound(cmd);
-    let codec = continued!(codec(bc.name, bc.sub, bc.args));
-    let df = input.unwrap_or(frame);
-    if row >= df.height() || !super::holds_operands(df, node, row, since) { return Ok(None); }
-    if let Codec::Volatility(codec) = codec {
-        if !enough_rows(df.origin(), row, since, codec.seed_rows()) { return Ok(None); }
+/// One row of a cached recurrence, read before its continuation is lent: the live
+/// session of its codec advances by these operands
+/// ([`crate::frame_runtime::advance_cached`]).
+pub(crate) enum LiveRow<'a> {
+    Smoothing(LiveStep<'a, SmoothingCodec>),
+    Volatility(LiveStep<'a, VolatilityCodec>),
+    /// The row holds no operands a session can advance by.
+    Unavailable,
+}
+
+/// The bound command, codec and operands of one live row, and the history rows
+/// through it.
+pub(crate) struct LiveStep<'a, C> {
+    cmd: super::BoundCommand<'a>,
+    codec: C,
+    values: [f64; 3],
+    history: Option<usize>,
+}
+
+impl<C: Recurrence> LiveStep<'_, C> {
+    /// The committed session of this binding, or one restored from its words.
+    pub(crate) fn open(&self, state: &StateBuffer) -> Option<ResumeSession<C>> {
+        ResumeSession::open(&self.cmd, self.codec, state)
     }
-    let mut values = [0.0; 3];
-    for (slot, &name) in bc.spec.series.iter().enumerate() {
-        values[slot] = continued!(super::row::operand(df, cmd, slot, name, row, &|_, _| None));
-    }
-    match codec {
-        Codec::Smoothing(codec) => advance_session(frame, name, codec, &bc, values),
-        Codec::Volatility(codec) => advance_session(frame, name, codec, &bc, values),
+
+    /// Advance the session by the row, keeping the row before as its record.
+    pub(crate) fn advance(&self, session: &mut ResumeSession<C>) -> Result<Option<f64>> {
+        session.advance_one(self.values, self.history)
     }
 }
 
-fn advance_session<C: Recurrence>(
-    frame: &mut DataFrame, name: &str, codec: C, cmd: &super::BoundCommand, values: [f64; 3],
-) -> Result<Option<f64>> {
-    frame.advance_computed_live(
-        name,
-        |state| ResumeSession::open(cmd, codec, state),
-        |_, session: &mut ResumeSession<C>| session.advance_one(values).map(Some),
-    )
+/// Row `row` of `node` as its live session advances it, reading operands from `df`
+/// (the frame, or the frame preceded by its lead). `None` when the node is not a
+/// recurrence, whose continuation is its live session alone.
+pub(crate) fn live_row<'a>(df: &DataFrame, node: &'a Ast, (row, since): (usize, usize)) -> Option<LiveRow<'a>> {
+    let Continuation::Own(cmd) = node.continuation() else { return None; };
+    let bc = super::bound(cmd);
+    let codec = codec(bc.name, bc.sub, bc.args)?;
+    Some(live_values(df, node, cmd, &bc, (row, since)).map_or(LiveRow::Unavailable, |(values, history)| match codec {
+        Codec::Smoothing(codec) => LiveRow::Smoothing(LiveStep { cmd: bc, codec, values, history }),
+        Codec::Volatility(codec) => LiveRow::Volatility(LiveStep { cmd: bc, codec, values, history }),
+    }))
+}
+
+/// The operands of row `row` and the history rows through it, when the frame holds them.
+fn live_values(
+    df: &DataFrame, node: &Ast, cmd: &crate::types::Command<crate::types::Bound>, bc: &super::BoundCommand,
+    (row, since): (usize, usize),
+) -> Option<([f64; 3], Option<usize>)> {
+    if row >= df.height() || !super::holds_operands(df, node, row, since) { return None; }
+    let mut values = [0.0; 3];
+    for (slot, &name) in bc.spec.series.iter().enumerate() {
+        values[slot] = super::row::operand(df, cmd, slot, name, row, &|_, _| None)?;
+    }
+    Some((values, history_rows(df.origin(), row, since)))
 }
 
 /// Values and the explicitly requested checkpoints from one cache continuation.
@@ -447,7 +582,9 @@ fn resume_cache_block<C: Recurrence>(
     codec: C, cmd: &super::BoundCommand, df: Frame<'_>, node: &Ast, previous: &StateBuffer,
     rows: std::ops::Range<usize>, start: usize, mark: Option<usize>, resident: u128,
 ) -> Result<Option<CacheResume>> {
-    let mut session = continued!(ResumeSession::open(cmd, codec, previous));
+    // A block advances a seeded recurrence; a warm-up is replayed from its rows.
+    let session = continued!(ResumeSession::open(cmd, codec, previous));
+    let mut live = continued!(session.seeded());
     let resident = resident + previous.allocated_bytes();
     let words = codec.frame_words();
     let storage = super::plan::DirectiveExecPlan::resume_storage_in(df, node, rows.end - start, words, resident)?;
@@ -469,19 +606,19 @@ fn resume_cache_block<C: Recurrence>(
     let mut final_state = None;
     let final_slot = StateBuffer::stage_live(&mut final_state, 0, &mut workspace, |_| session)?;
     let mut position = 0;
-    let mut advance = |end: usize| -> Result<ResumeSession<C>> {
-        session.advance(data.map(|v| v.get(position..end).unwrap_or_default()), &mut values[position..end])?;
+    let mut advance = |end: usize| -> Result<C::State> {
+        advance_block(codec, &mut live, data.map(|v| v.get(position..end).unwrap_or_default()), &mut values[position..end])?;
         position = end;
-        Ok(session)
+        Ok(live)
     };
+    let seeded = |live, undo| ResumeSession { activity: Activity::Seeded { live, undo }, ..session };
     if let (Some(end), Some(snapshot)) = (mark.filter(|&end| end < rows.end), &mut marked)
     {
         snapshot.resize(words, 0.0);
-        advance(end - rows.start)?.write_snapshot(&[], snapshot);
+        seeded(advance(end - rows.start)?, None).write_snapshot(&[], snapshot);
     }
     let before = advance(rows.len() - 1)?;
-    let mut last = advance(rows.len())?;
-    last.undo = Some(before.live);
+    let last = seeded(advance(rows.len())?, Some(before));
     *final_slot = last;
     if let Some(snapshot) = marked.as_mut().filter(|_| mark == Some(rows.end)) {
         snapshot.resize(words, 0.0);
@@ -533,6 +670,27 @@ mod tests {
         let mut after = None;
         assert!(matches!(StateBuffer::stage_live(&mut after, 0, &mut admitted, |_| live), Err(volas_core::VolasError::Memory(_))));
         assert_eq!(before.unwrap().snapshot(0, &mut volas_core::MemoryBudget::host_default()).unwrap().as_ref(), state.words().unwrap());
+    }
+
+    /// A volatility session advances by a row only once the history through it holds its
+    /// seed rows, or, in its warm-up, the rows it carries: a warm-up of three rows
+    /// declines a row with two history rows, or with none known.
+    #[test]
+    fn a_volatility_session_declines_a_row_its_history_cannot_hold() {
+        let prices = vec![2.0, 4.0, 6.0];
+        let df = DataFrame::new(["high", "low", "close"].map(str::to_owned).into(), vec![Column::f64(prices); 3], None).unwrap();
+        let node = crate::parse("atr:5").unwrap();
+        let Continuation::Own(cmd) = node.continuation() else { panic!("expected a command"); };
+        let cmd = super::super::bound(cmd);
+        let Some(Codec::Volatility(codec)) = codec(cmd.name, cmd.sub, cmd.args) else { panic!("expected a volatility codec"); };
+        let words = super::super::initial_state(&df, &node, 3).unwrap().unwrap();
+        let mut session = ResumeSession::restore(&cmd, codec, &words).unwrap();
+        assert!(matches!(session.activity, Activity::Unseeded { rows: 3, undo: false, .. }));
+        let missing = [f64::NAN; 3];
+        assert_eq!(session.advance_one(missing, Some(2)).unwrap(), None);
+        assert_eq!(session.advance_one(missing, None).unwrap(), None);
+        assert!(session.advance_one(missing, Some(3)).unwrap().unwrap().is_nan());
+        assert!(matches!(session.activity, Activity::Unseeded { rows: 3, undo: true, .. }));
     }
 
     #[test]

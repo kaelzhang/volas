@@ -33,7 +33,7 @@ impl DataFrame {
         let col_index_bytes = self.slice_footprint(start, end, spare, false);
         let mut budget = crate::MemoryBudget::host_default();
         budget.check_transient(kept, col_index_bytes, "frame slice bytes")?;
-        let computed = self.continued_columns(start, end, replay, live)?;
+        let computed = self.continued_columns(start, end, replay)?;
         let use_float_slab = !live
             && end > start
             && self.width() > 1
@@ -153,9 +153,8 @@ impl DataFrame {
         start: usize,
         end: usize,
         replay: &dyn Replay,
-        live: bool,
     ) -> Result<SeededHashMap<Arc<str>, ComputedMeta>> {
-        self.continued_columns_with(start, end, replay, live, Vec::new())
+        self.continued_columns_with(start, end, replay, Vec::new())
     }
 
     fn continued_columns_with(
@@ -163,7 +162,6 @@ impl DataFrame {
         start: usize,
         end: usize,
         replay: &dyn Replay,
-        live: bool,
         checkpoints: Vec<(String, CompactionCheckpoint)>,
     ) -> Result<SeededHashMap<Arc<str>, ComputedMeta>> {
         let mut staged = if checkpoints.is_empty() {
@@ -182,13 +180,7 @@ impl DataFrame {
         }
         for (name, meta) in &self.computed {
             let update = staged.as_mut().and_then(|map| map.remove(name.as_ref()));
-            let mut continued = self.continued_with(name, meta, start, end, replay, update)?;
-            // Compaction replaces its source immediately. Preserve the recycled
-            // buffer, which becomes unique when that source is dropped, rather
-            // than allocate it again at the first resumed row of every cycle.
-            if live {
-                continued.scratch = meta.scratch.clone();
-            }
+            let continued = self.continued_with(name, meta, start, end, replay, update)?;
             computed.insert(name.clone(), continued);
         }
         Ok(computed)
@@ -248,7 +240,7 @@ impl DataFrame {
             self.debug_check();
             return Ok(());
         }
-        let computed = self.continued_columns_with(start, end, replay, true, checkpoints)?;
+        let computed = self.continued_columns_with(start, end, replay, checkpoints)?;
         let mut mat = crate::MaterializationPlan::new("frame slice bytes", kept);
         let index_slot = mat.push(
             self.index.slice_buffer_kind(start, end),
@@ -386,7 +378,6 @@ impl DataFrame {
             state_before_last: before,
             since: meta.since,
             state_at: last.saturating_sub(1),
-            scratch: None,
             checkpoint: kept.or(lazy.flatten()).or(boundary),
             // the anchors of its history before its last row, where it agrees with this frame's
             anchors,

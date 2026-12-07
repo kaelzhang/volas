@@ -243,8 +243,9 @@ impl DataFrame {
                 }
                 let (directive, reach) = bind(name)?;
                 let field = |field: &str| refuse(format!("\"{field}\" of the cached column \"{name}\""));
-                // the first present value: a row of the column's history the frame holds
-                if column.first_present.is_some_and(|at| at < column.since || at >= held_end) {
+                // the first present value: a row of the series before the frame's end (one
+                // before the history's start ended the warm-up of an earlier history)
+                if column.first_present.is_some_and(|at| at >= held_end) {
                     return Err(field("first_present"));
                 }
                 if column.state.as_ref().is_some_and(|(_, words)| !admits(&directive, Carried::State(words))) {
@@ -314,7 +315,6 @@ impl DataFrame {
                     state_before_last,
                     since,
                     state_at,
-                    scratch: None,
                     checkpoint: checkpoint.map(CheckpointRef::try_from).transpose()?,
                     pending: None,
                     anchors: Anchors::default(),
@@ -339,6 +339,7 @@ impl DataFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dataframe::test_publish::Publish;
     use crate::dataframe::{History, NoReplay};
 
     fn reach(lookback: usize) -> Reach {
@@ -592,9 +593,8 @@ mod tests {
             c.computed[0].state = None;
             c.computed[0].state_before_last = None;
         });
-        // the first present value outside the column's history and the frame's rows
+        // the first present value after the frame's rows
         refused(&|c| c.computed[0].first_present = Some(8));
-        refused(&|c| { c.computed[0].since = 3; c.computed[0].first_present = Some(2) });
         // a frame that already continues a series takes no other continuation
         assert!(df.clone().with_continuation(good.clone(), bind, admit).is_err());
         // a directive that no longer binds refuses the whole frame

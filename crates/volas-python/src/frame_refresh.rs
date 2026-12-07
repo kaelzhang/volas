@@ -76,7 +76,11 @@ mod replay_publication_tests {
         let state = volas_directive::exec::initial_state(&frame, &node, 3).unwrap().unwrap();
         frame.set_computed_column(NAME, Column::f64(vec![-10.0; 8]), std::sync::Arc::new(node.clone()),
             Reach { lookback: 2, resume: 0, continuation: 2, history: History::Carried }).unwrap();
-        frame.set_computed_states(NAME, Some(vec![12.0]), Some(vec![11.0])).unwrap();
+        let tail = Column::f64(Vec::new());
+        frame.publish_computed(NAME, volas_core::dataframe::CachePublication::Rows {
+            from: 8, tail: &tail, continues: false,
+            states: volas_core::dataframe::CacheStates::Words([Some(vec![12.0]), Some(vec![11.0])]), anchors: Vec::new(), pending: None,
+        }).unwrap();
         frame.set_computed_checkpoint(NAME, Ok(Checkpoint::with_state(2, state.try_into().unwrap()))).unwrap();
         frame.set_computed_pending(NAME, Some(Checkpoint::with_state(1, vec![10.0].try_into().unwrap()))).unwrap();
         (PyDataFrame::plain(frame).unwrap(), node)

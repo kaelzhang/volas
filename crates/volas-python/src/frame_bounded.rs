@@ -357,31 +357,28 @@ impl PyDataFrame {
         self.window.as_ref().map_or(0, |w| self.inner.height().saturating_sub(w.window_and_margin()))
     }
 
-    /// A cold declaration may have crossed its warm-up in the unrefreshed tail.
-    /// Probe it on shared input buffers so asking about readiness leaves the frame's
-    /// value freshness and continuation states alone.
-    pub(crate) fn warmed(&self, w: &WindowState) -> PyResult<bool> {
+    /// Whether every declared column's recorded first output is at or before the first
+    /// visible row, with its history still recoverable. Reads only that record, never
+    /// a column's values: the frame records it at every data change
+    /// ([`observe_warmup`](Self::observe_warmup)).
+    pub(crate) fn warmed(&self, w: &WindowState) -> bool {
         let first_visible = self.inner.origin() + self.logical_range().0;
-        let mut probe = None;
-        for name in &w.declared {
-            if self.inner.computed_warmed_at(name, first_visible) {
-                continue;
-            }
-            let since = self.inner.computed_since(name).expect("a declared column");
-            let directive = self.inner.computed_directive(name).expect("a declared column");
-            let lookback = volas_directive::lookback::lookback(bound_directive(directive));
-            if self.inner.computed_first_present(name).is_some() || first_visible < since.saturating_add(lookback) {
-                return Ok(false);
-            }
-            let probe = match &mut probe {
-                Some(probe) => probe,
-                slot @ None => slot.insert(self.copy()?),
-            };
-            if probe.refresh_computed(Some(name)).is_err() || !probe.inner.computed_warmed_at(name, first_visible) {
-                return Ok(false);
-            }
+        w.declared.iter().all(|name| self.inner.computed_warmed_at(name, first_visible))
+    }
+
+    /// After a data change of a bounded frame: refresh each cached column whose first
+    /// output is still unknown, before compaction can drop the rows it reads. Columns
+    /// that know theirs stay lazy, so a warmed frame pays nothing here.
+    pub(crate) fn observe_warmup(&mut self) {
+        let Some(w) = &self.window else { return };
+        let window = volas_directive::frame_runtime::CacheWindow {
+            retained_start: self.retained_start(),
+            visible_start: self.logical_range().0,
+            capacity: w.capacity,
+        };
+        if volas_directive::frame_runtime::observe_cold(&mut self.inner, Some(window)) {
+            self.record_write();
         }
-        Ok(true)
     }
 
     /// After rows were added: once the physical rows reach the drop bound, drop the head
