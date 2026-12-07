@@ -112,6 +112,7 @@ class _KindOnly:
 
 
 VALUE_ERROR = 'column values must be a 1-D numeric array, a list of numbers, or a list of strings'
+BINARY_ERROR = 'NumPy byte-string and void values hold bytes, and bytes have no volas dtype'
 
 
 @pytest.mark.parametrize('source, want', [
@@ -119,10 +120,10 @@ VALUE_ERROR = 'column values must be a 1-D numeric array, a list of numbers, or 
     (_SequenceArrayLike([1, 2], np.dtype('i8')), ('int64', [1, 2])),
     (_SequenceArrayLike([1.5, 2], np.dtype('f8')), ('float64', [1.5, 2.0])),
     (_SequenceArrayLike(['x', 'yz'], np.dtype('U2')), ('str', ['x', 'yz'])),
-    # a dtype with no item size, or a kind volas reads no column of, decides nothing:
-    # the values are read as any sequence's
+    # a dtype with no item size decides nothing: the values are read as any sequence's
     (_SequenceArrayLike([1, 2], _KindOnly()), ('int64', [1, 2])),
-    (_SequenceArrayLike([b'a'], np.dtype('S1')), ('TypeError', VALUE_ERROR)),
+    # a declared byte-string dtype is refused by its kind, before any item is read
+    (_SequenceArrayLike([b'a'], np.dtype('S1')), ('TypeError', BINARY_ERROR)),
     # an array-like that is no sequence holds no column values
     (_ArrayLike([1, 2], np.dtype('i8')), ('TypeError', VALUE_ERROR)),
 ], ids=['int64', 'float64', 'text', 'kind-only', 'bytes', 'not-a-sequence'])

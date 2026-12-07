@@ -59,7 +59,9 @@ impl Materializes {
     /// the read: a datetime64 one reads its instants, an unsigned one widens to int64,
     /// an `object` one reads by its values, and an integer, float, bool or text one is
     /// read item by item as int64, float64, bool or str — float64 when it declares no
-    /// item, as an empty list reads. `None` for an object whose dtype decides nothing
+    /// item, as an empty list reads. A complex, timedelta, byte-string or void one is
+    /// refused by its declared kind ([`NumpyKind::no_dtype`]) before any item is read.
+    /// `None` for an object whose dtype decides nothing
     /// (no one-character kind, no `itemsize`, a rank other than 1, or a kind read as a
     /// plain sequence).
     pub(crate) fn array_like(v: &Bound<'_, PyAny>) -> PyResult<Option<Self>> {
@@ -73,16 +75,14 @@ impl Materializes {
         if v.getattr("dtype")?.getattr_opt("itemsize")?.is_none() {
             return Ok(None);
         }
+        // the declared kind refuses before the sequence or any of its items is read
+        if let Some(no) = kind.no_dtype() {
+            return Ok(Some(Self::Refused(no)));
+        }
         let by_items = |dtype: DType| -> PyResult<Option<Self>> {
             let empty = crate::sequence::declared_cells(v)? == Some(0);
             Ok(Some(Self::To(if empty { DType::F64 } else { dtype })))
         };
-        // a byte-string or void array-like is read as the plain sequence it is
-        if kind != NumpyKind::Binary {
-            if let Some(no) = kind.no_dtype() {
-                return Ok(Some(Self::Refused(no)));
-            }
-        }
         match kind {
             NumpyKind::Unsigned => Ok(Some(Self::To(DType::I64))),
             NumpyKind::Object => Ok(Some(Self::Undecided)),
