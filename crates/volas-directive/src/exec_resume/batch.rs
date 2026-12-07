@@ -379,15 +379,7 @@ fn averages(ops: &Operands, cmd: &BoundCommand, marks: &[usize], planned_words: 
     let Some(slow) = stage(df.with_resident(fast.allocated_bytes()), origin, a.slow, &data, marks)? else { return Ok(None); };
     if matches!(cmd.name, "ppo" | "bias") {
         let within_band = ops.input_fact_with_floor() == Some(InputFact::WithinBand);
-        ind::finite_ppo_in_place(
-            &data,
-            &mut fast.values,
-            &slow.values,
-            a.fast,
-            a.slow,
-            ops.all_bounded(),
-            within_band,
-        );
+        ind::finite_ppo_in_place(&data, &mut fast.values, &slow.values, a.fast, a.slow, ops.all_bounded(), within_band)?;
         drop(slow.values);
     } else {
         if !ops.all_bounded()

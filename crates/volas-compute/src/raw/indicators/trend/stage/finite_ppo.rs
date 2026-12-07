@@ -6,7 +6,8 @@ use volas_numeric::window::{SlidingSum, SlidingWideSum, SlidingWma};
 use super::{FiniteKind, MaKind, MaStage};
 use super::super::cascade::trima_windows;
 use super::super::ma::wma_weight_sum;
-use super::super::{percent_oscillator, percent_oscillator_in_place};
+use super::super::generic::{paired_averages, percent_oscillator_rows};
+use super::super::percent_oscillator;
 use volas_numeric::wide::{Wide, WideSum};
 
 #[inline(always)]
@@ -147,7 +148,9 @@ fn finite_wide_ma_row(data: &[f64], row: usize, stage: MaStage) -> Option<Wide> 
 
 /// Replace `fast` with `100 * (fast - slow) / slow` for two finite MA stages.
 /// Inputs proven inside the magnitude band run the plain loop directly; other
-/// inputs repair rows whose means drop below `2^-960` in amortized O(n).
+/// inputs repair rows whose means drop below `2^-960` in amortized O(n), from
+/// the rows `data` holds. Averages of different lengths are rejected before
+/// any row is replaced.
 #[doc(hidden)]
 pub fn finite_ppo_in_place(
     data: &[f64],
@@ -157,17 +160,14 @@ pub fn finite_ppo_in_place(
     slow_stage: MaStage,
     bounded: bool,
     within_band: bool,
-) {
-    if within_band {
-        percent_oscillator_in_place(fast, slow, bounded);
-        return;
+) -> volas_core::Result<()> {
+    paired_averages(fast, slow)?;
+    if within_band || !fast.iter().zip(slow).any(|(&f, &s)| needs_wide_ppo(f, s)) {
+        percent_oscillator_rows(fast, slow, bounded);
+    } else {
+        finite_ppo_repair(data, fast, slow, fast_stage, slow_stage);
     }
-    let tiny = fast.iter().zip(slow).any(|(&f, &s)| needs_wide_ppo(f, s));
-    if !tiny {
-        percent_oscillator_in_place(fast, slow, bounded);
-        return;
-    }
-    finite_ppo_repair(data, fast, slow, fast_stage, slow_stage);
+    Ok(())
 }
 
 #[cold]
@@ -183,7 +183,7 @@ fn finite_ppo_repair(
         FiniteWideMa::new(fast_stage),
         FiniteWideMa::new(slow_stage),
     ) else {
-        percent_oscillator_in_place(fast, slow, false);
+        percent_oscillator_rows(fast, slow, false);
         return;
     };
     let min_row = fast_stage.lookback().max(slow_stage.lookback());
@@ -272,13 +272,13 @@ mod tests {
 
             let mut f_contig = f_init.clone();
             let (_, used) = measure_work(BUDGET, || {
-                finite_ppo_in_place(&sub_data, &mut f_contig, &s_init, fs, ss, false, false);
+                finite_ppo_in_place(&sub_data, &mut f_contig, &s_init, fs, ss, false, false).unwrap();
             });
             assert!(f_contig[N - 1].is_finite(), "matype={matype} contiguous used={used}");
 
             let mut f_sparse = alt_fast.clone();
             let (_, used) = measure_work(BUDGET, || {
-                finite_ppo_in_place(&sub_data, &mut f_sparse, &alt_slow, fs, ss, false, false);
+                finite_ppo_in_place(&sub_data, &mut f_sparse, &alt_slow, fs, ss, false, false).unwrap();
             });
             assert!(f_sparse[N - 2].is_finite(), "matype={matype} sparse used={used}");
         }
@@ -293,7 +293,7 @@ mod tests {
         // Non-finite stages fall back cleanly without panicking.
         let mut f = [0.0, 0.0, 0.0];
         let s = [0.0, 0.0, 0.0];
-        finite_ppo_in_place(&data, &mut f, &s, ema, sma, false, false);
+        finite_ppo_in_place(&data, &mut f, &s, ema, sma, false, false).unwrap();
         assert_eq!(f, [0.0, 0.0, 0.0]);
         assert_eq!(finite_ppo_row(&data, 2, ema, sma, 0.0, 0.0), 0.0);
 
@@ -305,7 +305,7 @@ mod tests {
         assert_eq!(finite_ppo_row(&data, 2, sma, sma, 2.0, 1.0), 100.0);
         let mut f_ord = [2.0, 2.0, 2.0];
         let s_ord = [1.0, 1.0, 1.0];
-        finite_ppo_in_place(&data, &mut f_ord, &s_ord, sma, sma, false, false);
+        finite_ppo_in_place(&data, &mut f_ord, &s_ord, sma, sma, false, false).unwrap();
         assert_eq!(f_ord, [100.0, 100.0, 100.0]);
     }
 }

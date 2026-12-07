@@ -36,7 +36,7 @@ pub(super) fn deferred_average_pair<'a>(
     };
     if let Some(ppo) = ppo {
         if ppo.needs_wide(data, &fast_values, &slow_values) { return Ok(None); }
-        ind::percent_oscillator_in_place(&mut fast_values, &slow_values, ops.all_bounded());
+        ind::percent_oscillator_in_place(&mut fast_values, &slow_values, ops.all_bounded())?;
     } else {
         if !ops.all_bounded() && fast_values.iter().chain(&slow_values).any(|x| x.is_infinite()) {
             return Ok(None);

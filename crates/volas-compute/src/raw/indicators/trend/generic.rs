@@ -127,10 +127,26 @@ pub fn percent_oscillator<const BOUNDED: bool>(fast: f64, slow: f64) -> f64 {
 }
 
 /// Replace the fast generic MA with the oscillator. Bounded inputs to those
-/// stages leave ample headroom for their difference.
+/// stages leave ample headroom for their difference. Averages of different
+/// lengths are rejected before any row is replaced.
 #[doc(hidden)]
+pub fn percent_oscillator_in_place(fast: &mut [f64], slow: &[f64], bounded: bool) -> volas_core::Result<()> {
+    paired_averages(fast, slow)?;
+    percent_oscillator_rows(fast, slow, bounded);
+    Ok(())
+}
+
+/// Reject a fast and slow average of different lengths.
+pub(super) fn paired_averages(fast: &[f64], slow: &[f64]) -> volas_core::Result<()> {
+    if fast.len() == slow.len() { return Ok(()); }
+    Err(volas_core::VolasError::Shape(format!(
+        "a fast average of {} rows and a slow average of {} rows do not pair", fast.len(), slow.len()
+    )))
+}
+
+/// [`percent_oscillator_in_place`] over averages its caller has paired.
 #[inline(never)]
-pub fn percent_oscillator_in_place(fast: &mut [f64], slow: &[f64], bounded: bool) {
+pub(super) fn percent_oscillator_rows(fast: &mut [f64], slow: &[f64], bounded: bool) {
     if !bounded {
         return percent_oscillators_wide(fast, slow);
     }

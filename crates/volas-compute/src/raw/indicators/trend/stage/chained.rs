@@ -38,13 +38,19 @@ impl MaStage {
     }
 
     /// Step a composed line using its plain projection when the stage permits it.
+    /// `extra` and `next_extra` hold [`recursive_scale_words`](Self::recursive_scale_words)
+    /// words and `next` as many as `state`; other widths are declined before any write.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub fn step_recursive_line(
         self, row: usize, line: Option<f64>, wide: impl FnOnce() -> Option<Wide>, histogram: bool,
         state: &[f64], extra: &[f64], next: &mut [f64], next_extra: &mut [f64],
     ) -> Option<f64> {
-        let scale = ScalePower::decode(extra.get(..ScalePower::WORDS)?)?;
+        let words = self.recursive_scale_words();
+        if extra.len() != words || next_extra.len() != words || next.len() != state.len() {
+            return None;
+        }
+        let scale = ScalePower::decode(&extra[..ScalePower::WORDS])?;
         let tail = &extra[ScalePower::WORDS..];
         if let Some(line) = line.filter(|line| {
             scale.is_plain() && !line.is_infinite() && tail.iter().all(|&w| w == 0.0)
