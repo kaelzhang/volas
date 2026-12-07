@@ -91,15 +91,11 @@ impl PySeries {
         bool_series(&self.inner, out)
     }
 
-    /// [`PySeries::replace`] with its operands already classified, so a frame classifies
-    /// them once for all of its columns.
-    pub(crate) fn replace_cells(
-        &self,
-        operand: &CellScalar<'_, '_>,
-        replacement: &CellScalar<'_, '_>,
-    ) -> PyResult<PySeries> {
+    /// [`PySeries::replace`] with its cells built once per dtype ([`ReplacedCells`]), so
+    /// a frame builds them once for all of its columns.
+    pub(crate) fn replace_cells(&self, cells: &mut ReplacedCells<'_, '_, '_>) -> PyResult<PySeries> {
         let data = self.inner.data();
-        let Some(old) = replaced_cell(operand, data.dtype())? else {
+        let Some(old) = cells.matched(data.dtype())? else {
             return col_to_series(&self.inner, data.clone());
         };
         let old_key = cell_key(&old, 0);
@@ -107,10 +103,46 @@ impl PySeries {
         if positions.is_empty() {
             return col_to_series(&self.inner, data.clone());
         }
-        let newc = replacement.write(data.dtype())?;
+        let newc = cells.written(data.dtype())?;
         let mut out = data.clone();
         out.scatter(&positions, &newc).map_err(pyerr)?;
         col_to_series(&self.inner, out)
+    }
+}
+
+/// A scalar `replace`'s two cells per column dtype — the cell `operand` matches
+/// ([`replaced_cell`]) and the cell `replacement` writes — each built the first time a
+/// column of that dtype needs it, so a frame's budget and its replacement share one
+/// build per dtype. The written cell is built only for a column with a match: a
+/// replacement a matched column cannot hold raises, an unmatched column never asks.
+pub(crate) struct ReplacedCells<'s, 'a, 'py> {
+    operand: &'s CellScalar<'a, 'py>,
+    replacement: &'s CellScalar<'a, 'py>,
+    matched: crate::cell_scalar::PerDType<Option<Column>>,
+    written: crate::cell_scalar::PerDType<Column>,
+}
+
+impl<'s, 'a, 'py> ReplacedCells<'s, 'a, 'py> {
+    pub(crate) fn new(operand: &'s CellScalar<'a, 'py>, replacement: &'s CellScalar<'a, 'py>) -> Self {
+        Self {
+            operand,
+            replacement,
+            matched: crate::cell_scalar::PerDType::new(),
+            written: crate::cell_scalar::PerDType::new(),
+        }
+    }
+
+    /// The one cell the operand matches in a `dtype` column, or `None` when it can
+    /// match no cell there.
+    pub(crate) fn matched(&mut self, dtype: volas_core::DType) -> PyResult<Option<Column>> {
+        let operand = self.operand;
+        self.matched.get_or_try_init(dtype, || replaced_cell(operand, dtype)).cloned()
+    }
+
+    /// The cell the replacement writes into a `dtype` column.
+    pub(crate) fn written(&mut self, dtype: volas_core::DType) -> PyResult<Column> {
+        let replacement = self.replacement;
+        self.written.get_or_try_init(dtype, || replacement.write(dtype)).cloned()
     }
 }
 
@@ -181,7 +213,7 @@ impl PySeries {
         let replacement = CellScalar::of(value)?;
         operand.require_supported()?;
         replacement.require_supported()?;
-        self.replace_cells(&operand, &replacement)
+        self.replace_cells(&mut ReplacedCells::new(&operand, &replacement))
     }
 
     /// Linear interpolation across interior missing values (pandas

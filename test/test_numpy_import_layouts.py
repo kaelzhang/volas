@@ -17,6 +17,8 @@ import pytest
 
 import volas
 
+from .common import BYTES_REFUSAL, COMPLEX_REFUSAL, MASKED_BYTES_REFUSAL, TIMEDELTA_REFUSAL
+
 # The extremes of every width volas widens to int64: both ends and the values next to
 # zero, so a wrong sign extension, truncation or byte order shows up as a wrong number.
 EDGES = {
@@ -223,19 +225,16 @@ def test_casting_to_the_same_dtype_or_a_column_with_no_known_dtype_is_unchanged(
 # refused from its dtype too: an over-host column, or a column whose values would raise,
 # ahead of it is never read first.
 H = os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
-COMPLEX = 'complex values have no volas dtype'
-TIMEDELTA = 'timedelta values have no volas dtype'
-BINARY = 'NumPy byte-string and void values hold bytes, and bytes have no volas dtype'
 
 
 @pytest.mark.parametrize('values, message', [
-    (np.zeros(2, 'c16'), COMPLEX),
-    (np.zeros(2, 'm8[s]'), TIMEDELTA),
-    (np.zeros(2, 'S1'), BINARY),
-    (np.zeros(2, 'V4'), BINARY),
-    (np.ma.masked_array(np.zeros(2, 'S1')), 'masked ' + BINARY),
-    (pd.Series(np.zeros(2, 'c16')), COMPLEX),
-    (pd.Series(np.zeros(2, 'm8[ns]')), TIMEDELTA),
+    (np.zeros(2, 'c16'), COMPLEX_REFUSAL),
+    (np.zeros(2, 'm8[s]'), TIMEDELTA_REFUSAL),
+    (np.zeros(2, 'S1'), BYTES_REFUSAL),
+    (np.zeros(2, 'V4'), BYTES_REFUSAL),
+    (np.ma.masked_array(np.zeros(2, 'S1')), MASKED_BYTES_REFUSAL),
+    (pd.Series(np.zeros(2, 'c16')), COMPLEX_REFUSAL),
+    (pd.Series(np.zeros(2, 'm8[ns]')), TIMEDELTA_REFUSAL),
 ], ids=['complex', 'timedelta', 'bytes', 'void', 'masked-bytes', 'series-complex', 'series-timedelta'])
 def test_a_column_with_no_volas_dtype_is_refused_before_any_column(values, message):
     over_host = np.broadcast_to(np.float64(1.0), (H // 8 + 1000,))

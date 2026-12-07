@@ -14,6 +14,8 @@ import pytest
 
 import volas
 
+from .common import BYTES_REFUSAL, MASKED_BYTES_REFUSAL
+
 
 @pytest.mark.parametrize(
     ("dtype", "expected"),
@@ -29,7 +31,7 @@ def test_empty_numpy_column_keeps_declared_dtype(dtype, expected, masked):
 
 @pytest.mark.parametrize(("dtype", "values"), [(np.dtype((np.bytes_, 4)), []), (np.dtype((np.void, 4)), []), (np.dtype((np.void, 4)), [b"1234"])])
 def test_numpy_binary_dtype_has_no_column(dtype, values):
-    with pytest.raises(TypeError):
+    with pytest.raises(TypeError, match=BYTES_REFUSAL):
         volas.DataFrame({"x": np.array(values, dtype=dtype)})
 
 
@@ -487,7 +489,7 @@ def test_numpy_string_dtype_reads_its_missing_sentinel():
 
 def test_masked_numpy_binary_array_has_no_column():
     values = np.ma.array(np.array([b"1234"], dtype=np.dtype((np.void, 4))), mask=[True])
-    with pytest.raises(TypeError):
+    with pytest.raises(TypeError, match=MASKED_BYTES_REFUSAL):
         volas.DataFrame({"x": values})
 
 

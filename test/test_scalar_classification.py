@@ -22,6 +22,8 @@ import pytest
 
 from volas import NA, DataFrame, Timestamp
 
+from .common import BYTES_REFUSAL
+
 
 # --- 0-d NumPy arrays and pd.NA share one scalar classification owner ---
 
@@ -102,13 +104,13 @@ def test_zero_dim_bytes_array_rejected_consistently_as_type_error():
     df_num = DataFrame({"a": [1.0]})
     df_str = DataFrame({"s": ["x"]})
     for raw in (np.array(b"123"), np.array(b"abc"), np.bytes_(b"123")):
-        with pytest.raises(TypeError):
+        with pytest.raises(TypeError, match=BYTES_REFUSAL):
             DataFrame({"a": [raw]})
-        with pytest.raises(TypeError):
+        with pytest.raises(TypeError, match=BYTES_REFUSAL):
             df_num.copy().iat.__setitem__((0, 0), raw)
-        with pytest.raises(TypeError):
+        with pytest.raises(TypeError, match=BYTES_REFUSAL):
             df_str.copy().iat.__setitem__((0, 0), raw)
-        with pytest.raises(TypeError, match="bytes have no volas dtype"):
+        with pytest.raises(TypeError, match=BYTES_REFUSAL):
             df_num.copy().__setitem__("b", raw)
 
 
@@ -243,9 +245,11 @@ def test_pandas_na_and_zero_dim_broadcast_edges():
         with pytest.raises(OverflowError, match="int64"):
             df.copy().__setitem__("big", big)
 
-    for bad in (np.void((1, 2), dtype="i4,i4"), np.array((1, 2), dtype="i4,i4"), np.array(object(), dtype=object)):
-        with pytest.raises(TypeError):
+    for bad in (np.void((1, 2), dtype="i4,i4"), np.array((1, 2), dtype="i4,i4")):
+        with pytest.raises(TypeError, match=BYTES_REFUSAL):
             df.copy().__setitem__("bad", bad)
+    with pytest.raises(TypeError, match="^column values must be a 1-D numeric array, a list of numbers, or a list of strings$"):
+        df.copy().__setitem__("bad", np.array(object(), dtype=object))
 
 
 # --- DataFrame(data, dtype='datetime64[...]') shares astype's dtype owner ---

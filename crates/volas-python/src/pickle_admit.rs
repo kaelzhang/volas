@@ -7,10 +7,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-use numpy::{
-    PyArray1, PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray1, PyUntypedArray,
-    PyUntypedArrayMethods,
-};
+use numpy::{PyArray1, PyArrayMethods, PyReadonlyArray1, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 use volas_core::{
@@ -165,13 +162,7 @@ impl<'py, T: Plain> NumpyView<'py, T> {
         let Ok(array) = v.cast::<PyUntypedArray>() else {
             return Ok(None);
         };
-        let dtype = array.dtype();
-        let other_order = if cfg!(target_endian = "little") { b'>' } else { b'<' };
-        let swapped = array.ndim() == 1
-            && crate::array_like::NumpyKind::of_dtype(&dtype) == T::KIND
-            && dtype.itemsize() == std::mem::size_of::<T>()
-            && dtype.byteorder() == other_order;
-        if !swapped {
+        if !T::swapped_layout(array) {
             return Ok(None);
         }
         // SAFETY: live NumPy array object; its header holds `data`, `len`, and `stride`.

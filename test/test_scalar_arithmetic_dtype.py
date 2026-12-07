@@ -10,12 +10,13 @@ float32, matching equal-value 1-D arrays of the same dtype.
 from __future__ import annotations
 
 import operator
-import re
 
 import numpy as np
 import pytest
 
 from volas import NA, DataFrame
+
+from .common import BYTES_REFUSAL
 
 
 class _LyingScalarArray(np.ndarray):
@@ -197,11 +198,10 @@ def test_empty_32bit_series_and_unsupported_numpy_scalars():
     assert (empty_f32 + np.float32(1.0)).dtype == "float32"
 
     s = DataFrame({"x": np.array([1, 2], dtype="int32")})["x"]
-    numpy_bytes = "^" + re.escape("NumPy byte-string and void values hold bytes, and bytes have no volas dtype") + "$"
     for bad, message in (
-        (np.bytes_(b"ab"), numpy_bytes),
+        (np.bytes_(b"ab"), BYTES_REFUSAL),
         (np.str_("ab"), "unsupported operand"),
-        (np.void((1,), dtype=[("a", "i4")]), numpy_bytes),
+        (np.void((1,), dtype=[("a", "i4")]), BYTES_REFUSAL),
         ("ab", "unsupported operand"),
         (object(), "unsupported operand"),
     ):

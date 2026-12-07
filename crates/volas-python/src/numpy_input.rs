@@ -3,7 +3,7 @@
 //! otherwise element by element at its byte strides and in its byte order, straight
 //! into the one output its caller admits.
 
-use numpy::{Element, PyArray1, PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray1, PyUntypedArray, PyUntypedArrayMethods};
+use numpy::{Element, PyArray1, PyArrayDescr, PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray1, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 
 use crate::array_like::NumpyKind;
@@ -17,6 +17,21 @@ pub(crate) trait Plain: Element + Copy {
     const KIND: NumpyKind;
     /// The value whose bytes are this one's in reverse order.
     fn swapped(self) -> Self;
+
+    /// Whether `array` is a 1-D array of this type stored in the other byte order:
+    /// its values are this type's with their bytes reversed ([`Self::swapped`]).
+    fn swapped_layout(array: &Bound<'_, PyUntypedArray>) -> bool {
+        let dtype = array.dtype();
+        array.ndim() == 1
+            && NumpyKind::of_dtype(&dtype) == Self::KIND
+            && dtype.itemsize() == std::mem::size_of::<Self>()
+            && is_other_byte_order(&dtype)
+    }
+}
+
+/// Whether `dtype` stores its values in the byte order other than this machine's.
+pub(crate) fn is_other_byte_order(dtype: &Bound<'_, PyArrayDescr>) -> bool {
+    dtype.byteorder() == if cfg!(target_endian = "little") { b'>' } else { b'<' }
 }
 
 macro_rules! plain {
@@ -214,13 +229,7 @@ pub(crate) fn numpy_input<'py, T: Plain>(v: &Bound<'py, PyAny>) -> PyResult<Opti
         return Ok(Some(NumpyInput { layout, _reading: Some(reading), _swapped: None }));
     }
     let Ok(array) = v.cast::<PyUntypedArray>() else { return Ok(None) };
-    let dtype = array.dtype();
-    let other_order = if cfg!(target_endian = "little") { b'>' } else { b'<' };
-    let swapped = array.ndim() == 1
-        && NumpyKind::of_dtype(&dtype) == T::KIND
-        && dtype.itemsize() == std::mem::size_of::<T>()
-        && dtype.byteorder() == other_order;
-    if !swapped {
+    if !T::swapped_layout(array) {
         return Ok(None);
     }
     // SAFETY: the data pointer of a live NumPy array object, held while its values are

@@ -305,6 +305,39 @@ impl NumpyKind {
     pub(crate) fn is_real_candidate(self) -> bool {
         matches!(self, Self::Bool | Self::Signed | Self::Unsigned | Self::Float | Self::Object | Self::Other)
     }
+
+    /// The refusal of a kind no volas dtype holds (complex, timedelta, bytes), `None`
+    /// for every other kind. It is decided by the kind alone: every reader refuses
+    /// such a value before it reads the value or its mask, so a masked one is refused
+    /// as an unmasked one is, never read as a missing cell.
+    pub(crate) fn no_dtype(self) -> Option<NoDType> {
+        match self {
+            Self::Complex => Some(NoDType::Complex),
+            Self::Duration => Some(NoDType::Timedelta),
+            Self::Binary => Some(NoDType::Binary("")),
+            _ => None,
+        }
+    }
+}
+
+/// A NumPy dtype kind no volas dtype holds ([`NumpyKind::no_dtype`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoDType {
+    Complex,
+    Timedelta,
+    /// Byte strings and void records, named with the reader's context (`"masked "`).
+    Binary(&'static str),
+}
+
+impl NoDType {
+    /// The kind's one refusal.
+    pub(crate) fn error(self) -> PyErr {
+        match self {
+            Self::Complex => crate::coerce::no_complex_dtype(),
+            Self::Timedelta => crate::coerce::no_timedelta_dtype(),
+            Self::Binary(context) => crate::coerce::binary_numpy_dtype_error(context),
+        }
+    }
 }
 
 /// The dtype NumPy holds for `v`: a NumPy array's own descriptor, a NumPy scalar's;

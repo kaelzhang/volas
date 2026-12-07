@@ -9,15 +9,19 @@
 //! / bool cell takes the target's missing value. The owner applies a caller's
 //! fill afterwards.
 use numpy::datetime::{units::Nanoseconds, Datetime};
+use numpy::npyffi::NPY_TYPES;
 use numpy::{Element, PyArrayDescr, PyArrayDescrMethods, PyArrayMethods};
 use pyo3::prelude::*;
 use volas_core::{datetime::NAT, Column, ColumnView, Validity};
 
+use crate::array_like::NumpyKind;
+
 type Instant = Datetime<Nanoseconds>;
 
-/// The family of a NumPy export `dtype`, decided by NumPy's own resolution of the
-/// spelling (`numpy.dtype(dtype).kind`) — so `'f8'`, `'d'`, `'<f8'` and `'float64'`
-/// all land in one family, never by matching the spelling.
+/// The family of a NumPy export `dtype`, decided by the kind of NumPy's own
+/// resolution of the spelling ([`NumpyKind`] of `numpy.dtype(dtype)`) — so `'f8'`,
+/// `'d'`, `'<f8'` and `'float64'` all land in one family, never by matching the
+/// spelling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExportTarget {
     /// `kind` `f` / `c`: floating or complex.
@@ -30,24 +34,28 @@ pub(crate) enum ExportTarget {
     Temporal,
     /// `kind` `O`.
     Object,
-    /// `kind` `U` / `S` with zero itemsize: text sized from the exported cells.
+    /// Text or byte strings (`U` / `S`) with zero itemsize: sized from the exported
+    /// cells. An unsized void (`V`) is a record, never sized from cells.
     UnsizedText,
     /// Any other kind (fixed-width text, records, subarrays).
     Other,
 }
 
 impl ExportTarget {
-    pub(crate) fn of(dt: &Bound<'_, PyAny>) -> PyResult<ExportTarget> {
-        let kind = dt.getattr("kind")?.extract::<String>()?;
-        Ok(match kind.as_str() {
-            "f" | "c" => ExportTarget::Float,
-            "i" | "u" => ExportTarget::Integer,
-            "b" => ExportTarget::Bool,
-            "M" | "m" => ExportTarget::Temporal,
-            "O" => ExportTarget::Object,
-            "U" | "S" if dt.getattr("itemsize")?.extract::<usize>()? == 0 => ExportTarget::UnsizedText,
-            _ => ExportTarget::Other,
-        })
+    pub(crate) fn of(dt: &Bound<'_, PyArrayDescr>) -> ExportTarget {
+        match NumpyKind::of_dtype(dt) {
+            NumpyKind::Float | NumpyKind::Complex => ExportTarget::Float,
+            NumpyKind::Signed | NumpyKind::Unsigned => ExportTarget::Integer,
+            NumpyKind::Bool => ExportTarget::Bool,
+            NumpyKind::Instant | NumpyKind::Duration => ExportTarget::Temporal,
+            NumpyKind::Object => ExportTarget::Object,
+            NumpyKind::Text | NumpyKind::Binary
+                if dt.itemsize() == 0 && dt.num() != NPY_TYPES::NPY_VOID as std::ffi::c_int =>
+            {
+                ExportTarget::UnsizedText
+            }
+            NumpyKind::Text | NumpyKind::Binary | NumpyKind::Other => ExportTarget::Other,
+        }
     }
 
     /// Whether the target has no representation for a missing value.

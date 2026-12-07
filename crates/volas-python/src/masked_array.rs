@@ -59,7 +59,7 @@ impl MaskedLayout {
             (NumpyKind::Unsigned, 1) => Self::UInt8,
             (NumpyKind::Bool, 1) => Self::Bool,
             (NumpyKind::Instant, 8) => Self::Datetime,
-            (NumpyKind::Complex | NumpyKind::Duration | NumpyKind::Binary, _) => Self::Unsupported,
+            (kind, _) if kind.no_dtype().is_some() => Self::Unsupported,
             (kind, _) => Self::Fallback { itemsize, is_text: kind == NumpyKind::Text },
         }
     }
@@ -214,8 +214,7 @@ pub(crate) fn read_masked_arrays(
     let d_stride = data.strides()[0];
     let m_ptr = unsafe { (*mask.as_array_ptr()).fields.data.cast::<u8>() };
     let m_stride = mask.strides()[0];
-    let other_order = if cfg!(target_endian = "little") { b'>' } else { b'<' };
-    let swapped = data.dtype().byteorder() == other_order;
+    let swapped = crate::numpy_input::is_other_byte_order(&data.dtype());
     let is_masked = |i: usize| -> bool {
         // SAFETY: `i < len`, and `m_ptr` + `i * m_stride` is a readable bool byte.
         unsafe { *m_ptr.offset(i as isize * m_stride) != 0 }

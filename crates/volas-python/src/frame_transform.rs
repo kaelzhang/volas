@@ -8,6 +8,7 @@ use volas_core::{Column, ColumnIdentity, ColumnView, DType};
 
 #[allow(unused_imports)]
 use crate::*;
+use crate::series_transform::ReplacedCells;
 
 /// Sum per-column output bytes with a 4-slot stack cache keyed on
 /// `ColumnIdentity`, propagating any per-column validation error.
@@ -33,16 +34,12 @@ fn sum_column_bytes_checked(
     Ok(total)
 }
 
-/// Exact output bytes for replacing cells matching `operand` with `replacement`
-/// in `col` (0 when no cell matches), validating the replacement when matched.
-fn replace_column_bytes(
-    col: &Column,
-    operand: &CellScalar<'_, '_>,
-    replacement: &CellScalar<'_, '_>,
-) -> PyResult<u128> {
+/// Exact output bytes for replacing the matched cells of `col` (0 when no cell
+/// matches), validating the replacement when matched.
+fn replace_column_bytes(col: &Column, cells: &mut ReplacedCells<'_, '_, '_>) -> PyResult<u128> {
     let n = col.len();
     let dtype = col.dtype();
-    let Some(old) = crate::series_transform::replaced_cell(operand, dtype)? else {
+    let Some(old) = cells.matched(dtype)? else {
         return Ok(0);
     };
     let old_key = cell_key(&old, 0);
@@ -55,7 +52,7 @@ fn replace_column_bytes(
     if matched == 0 {
         return Ok(0);
     }
-    let newc = replacement.write(dtype)?;
+    let newc = cells.written(dtype)?;
     if let ColumnView::Str(buf, validity) = col.view() {
         let new_len = match newc.view() {
             ColumnView::Str(nb, nv) if nv.is_valid(0) => nb.get(0).len() as u128,
@@ -139,14 +136,13 @@ impl PyDataFrame {
         let replacement = CellScalar::of(value)?;
         operand.require_supported()?;
         replacement.require_supported()?;
-        let total = sum_column_bytes_checked(df.columns(), |c| {
-            replace_column_bytes(c, &operand, &replacement)
-        })?;
+        let mut replaced = ReplacedCells::new(&operand, &replacement);
+        let total = sum_column_bytes_checked(df.columns(), |c| replace_column_bytes(c, &mut replaced))?;
         volas_core::admit_bytes(df.height(), total, "replaced frame bytes").map_err(pyerr)?;
         let cols = (0..df.width())
             .map(|position| {
                 Ok(PySeries { inner: df.series_at(position) }
-                    .replace_cells(&operand, &replacement)?
+                    .replace_cells(&mut replaced)?
                     .inner
                     .into_data())
             })

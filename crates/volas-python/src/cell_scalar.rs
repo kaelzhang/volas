@@ -361,10 +361,11 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         }
         // A masked 0-d MaskedArray keeps its own dtype and mask without inspecting
         // the hidden payload (e.g. `np.ma.array(np.int32(99), mask=True)` -> int32 NA).
-        // Bytes are refused as the cell they are, masked or not, before that.
+        // A kind no volas dtype holds is refused as the cell it is, masked or not,
+        // before that.
         if crate::coerce::is_masked_numpy_scalar(value)? {
-            if crate::array_like::dtype_kind(value)? == Some(NumpyKind::Binary) {
-                return Err(crate::coerce::binary_numpy_dtype_error(""));
+            if let Some(no) = crate::array_like::dtype_kind(value)?.and_then(NumpyKind::no_dtype) {
+                return Err(no.error());
             }
             let ma = value.py().import("numpy.ma")?;
             let one = ma.getattr("MaskedArray")?.call_method1("reshape", (value, 1))?;
@@ -411,14 +412,15 @@ impl<'a, 'py> CellScalar<'a, 'py> {
 /// Unwrap a 0-d NumPy array into its scalar once through NumPy's base class so
 /// every path (list inference, scalar read/write/arithmetic, index-zone detection
 /// and whole-column broadcast) classifies the same underlying value without
-/// calling any `ndarray` subclass overrides. Bytes are refused from the dtype alone,
-/// masked or not, before any value is read.
+/// calling any `ndarray` subclass overrides. A kind no volas dtype holds (complex,
+/// timedelta, bytes) is refused from the dtype alone, masked or not, before its mask
+/// or any value is read.
 pub(crate) fn normalize_numpy_scalar<'py>(
     array: &Bound<'py, PyUntypedArray>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let kind = NumpyKind::of_dtype(&array.dtype());
-    if kind == NumpyKind::Binary {
-        return Err(crate::coerce::binary_numpy_dtype_error(""));
+    if let Some(no) = kind.no_dtype() {
+        return Err(no.error());
     }
     if crate::coerce::is_masked_numpy_scalar(array.as_any())? {
         return Ok(array.py().None().into_bound(array.py()));
@@ -470,13 +472,13 @@ fn source_type(item: &Bound<'_, PyAny>) -> PyResult<Source> {
         return Ok(Source::Bool(item.extract::<bool>()?));
     }
     let kind = crate::array_like::dtype_kind(item)?;
-    if kind == Some(NumpyKind::Binary) {
-        return Err(crate::coerce::binary_numpy_dtype_error(""));
+    if let Some(no) = kind.and_then(NumpyKind::no_dtype) {
+        return Err(no.error());
     }
-    if kind == Some(NumpyKind::Complex) || item.is_instance_of::<PyComplex>() {
+    if item.is_instance_of::<PyComplex>() {
         return Err(crate::coerce::no_complex_dtype());
     }
-    if kind == Some(NumpyKind::Duration) || item.is_instance_of::<PyDelta>() {
+    if item.is_instance_of::<PyDelta>() {
         return Err(crate::coerce::no_timedelta_dtype());
     }
     reject_decimal(item)?;
@@ -553,6 +555,27 @@ impl<'py> FromPyObject<'_, 'py> for ListInt {
             return Ok(Self(i64::from(ob.extract::<bool>()?)));
         }
         ob.extract::<i64>().map(Self)
+    }
+}
+
+/// One value per column dtype, built the first time a column of that dtype asks for
+/// it: a cell converted from one Python value is the same cell for every column of a
+/// dtype, so a multi-column operation builds it at most once per distinct dtype.
+pub(crate) struct PerDType<T>([Option<T>; DType::ALL.len()]);
+
+impl<T> PerDType<T> {
+    pub(crate) fn new() -> Self {
+        Self(std::array::from_fn(|_| None))
+    }
+
+    /// The value for `dtype`, built by `build` on first use; a failed build is
+    /// returned and nothing is kept.
+    pub(crate) fn get_or_try_init(&mut self, dtype: DType, build: impl FnOnce() -> PyResult<T>) -> PyResult<&T> {
+        let slot = &mut self.0[dtype as usize];
+        if slot.is_none() {
+            *slot = Some(build()?);
+        }
+        Ok(slot.as_ref().expect("the slot was filled above"))
     }
 }
 
