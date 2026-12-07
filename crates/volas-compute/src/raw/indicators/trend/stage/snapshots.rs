@@ -6,12 +6,12 @@ use std::borrow::Cow;
 
 use volas_core::dataframe::StateWordWriter;
 use volas_core::materialization::AdmittedWorkspace;
-use volas_core::Result;
+use volas_core::{Result, VolasError};
 
 use crate::missing::{CompleteRows, Input};
 use crate::pass::{StateSink, States};
 
-use super::{MaKind, MaStage, RecursiveKind, SmoothingCodec, SmoothingState};
+use super::{MaKind, MaStage, RecursiveKind, SmoothingCodec, Smoothed};
 
 #[doc(hidden)]
 pub struct MaSnapshots<'a> {
@@ -123,36 +123,69 @@ impl MaSnapshots<'_> {
 
     /// Whether this stage has a state at the selected output boundary.
     pub fn has(&self, end: usize) -> bool {
-        if let Some(kind) = self.recursive {
-            let count = self.rows.before(end);
-            return count < kind.seed_len(self.period) || kind.is_ema_identity(self.period)
-                || self.raw.snapshot(count, self.input.len()).is_some();
-        }
-        self.raw.snapshot(end, self.height).is_some()
+        self.boundary(end).is_some()
     }
 
-    /// Append a previously checked state in the usual stage wire format.
+    /// Append the state at `end` in the usual stage wire format. A boundary
+    /// without a state (see [`Self::has`]) is rejected before any word is written.
     pub fn write(&self, end: usize, out: &mut StateWordWriter<'_>) -> Result<()> {
-        let Some(kind) = self.recursive else {
-            return out.extend_from_slice(self.raw.snapshot(end, self.height).expect("finite stage snapshot"));
+        let boundary = self.boundary(end).ok_or_else(|| {
+            VolasError::Value(format!("the moving-average capture holds no state at row {end}"))
+        })?;
+        let (kind, count, kernel) = match boundary {
+            Boundary::Finite(words) => return out.extend_from_slice(words),
+            Boundary::Seeding(kind, count) => {
+                out.push(count as f64)?;
+                out.resize(out.len() + kind.state_len(self.period) - 1 - count, 0.0)?;
+                return out.extend_from_slice(&self.input[..count]);
+            }
+            Boundary::Seeded(kind, count, kernel) => (kind, count, kernel),
         };
         let seed = kind.seed_len(self.period);
-        let count = self.rows.before(end);
-        if count >= seed {
-            out.push(seed as f64)?;
-            if kind.is_ema_identity(self.period) {
+        out.push(seed as f64)?;
+        match kernel {
+            Kernel::Words(words) => out.extend_from_slice(words)?,
+            Kernel::Identity => {
                 let mut words = [0.0; SmoothingCodec::WORDS];
-                SmoothingState::plain(self.input[count - 1]).write_snapshot(&mut words);
+                Smoothed::plain(self.input[count - 1]).write_snapshot(&mut words);
                 out.extend_from_slice(&words)?;
-            } else {
-                out.extend_from_slice(self.raw.snapshot(count, self.input.len()).expect("recursive stage snapshot"))?;
             }
-            out.resize(out.len() + (seed + 1).saturating_sub(count), 0.0)?;
-            out.extend_from_slice(&self.input[count.saturating_sub(seed + 1)..count])
+        }
+        out.resize(out.len() + (seed + 1).saturating_sub(count), 0.0)?;
+        out.extend_from_slice(&self.input[count.saturating_sub(seed + 1)..count])
+    }
+
+    /// The one owner of which boundaries hold a state and where it lies.
+    fn boundary(&self, end: usize) -> Option<Boundary<'_>> {
+        if end > self.height { return None; }
+        let Some(kind) = self.recursive else {
+            return self.raw.snapshot(end, self.height).map(Boundary::Finite);
+        };
+        // Complete inputs before a boundary inside the rows.
+        let count = self.rows.before(end);
+        if count < kind.seed_len(self.period) {
+            Some(Boundary::Seeding(kind, count))
+        } else if kind.is_ema_identity(self.period) {
+            Some(Boundary::Seeded(kind, count, Kernel::Identity))
         } else {
-            out.push(count as f64)?;
-            out.resize(out.len() + kind.state_len(self.period) - 1 - count, 0.0)?;
-            out.extend_from_slice(&self.input[..count])
+            let words = self.raw.snapshot(count, self.input.len())?;
+            Some(Boundary::Seeded(kind, count, Kernel::Words(words)))
         }
     }
+}
+
+/// The state a capture holds at one output boundary.
+enum Boundary<'s> {
+    /// A finite stage's own words.
+    Finite(&'s [f64]),
+    /// A recursive stage before its seed, after `count` complete inputs.
+    Seeding(RecursiveKind, usize),
+    /// A seeded recursive stage after `count` complete inputs.
+    Seeded(RecursiveKind, usize, Kernel<'s>),
+}
+
+/// A seeded recursive kernel: EMA(1) is its newest complete input.
+enum Kernel<'s> {
+    Words(&'s [f64]),
+    Identity,
 }

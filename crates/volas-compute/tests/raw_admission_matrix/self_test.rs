@@ -59,7 +59,7 @@ fn seeded_failures() -> Vec<String> {
             case.mean.as_mut().unwrap().push(9.0, 9.0, 0);
         }),
         ("smoothing", Shape { smoothing: true, ..Shape::default() }, |case| {
-            indicators::SmoothingCodec::ema(3).advance(case.smoothing.as_mut().unwrap(), 9.0);
+            indicators::SmoothingCodec::ema(3).advance(case.smoothing.as_mut().unwrap(), 9.0).unwrap();
         }),
         ("volatility", Shape { volatility: true, ..Shape::default() }, |case| {
             volatility_codec().advance(case.volatility.as_mut().unwrap(), [9.0, 8.0, 8.5]).unwrap();
@@ -81,11 +81,20 @@ fn seeded_failures() -> Vec<String> {
             }
             case.block[..len].copy_from_slice(case.input.column(0));
             let codec = indicators::SmoothingCodec::ema(3);
-            codec.advance(case.smoothing.as_mut().unwrap(), 1.0);
+            codec.advance(case.smoothing.as_mut().unwrap(), 1.0).unwrap();
             Some(false)
         },
     );
     probe.run("seeded::unreachable", Shape { block: true, ..Shape::default() }, |_| Some(true));
+    // An entry with paired columns but no output must also get past its checks.
+    probe.run("seeded::unreachable_columns", Shape { columns: 2, ..Shape::default() }, |_| Some(true));
+    // A writer that accepts every boundary, and one that refuses exactly the
+    // boundaries it holds no state for.
+    probe.run("seeded::any_boundary", Shape { boundary: true, ..Shape::default() }, |_| Some(false));
+    probe.run("seeded::held_boundary", Shape { boundary: true, ..Shape::default() }, |case| {
+        let end = case.input.end;
+        Some(end > SNAPSHOT_ROWS || end == SNAPSHOT_MARK + 1)
+    });
     probe.run(
         "seeded::appended",
         Shape { writer: true, ..Shape::default() },
@@ -118,6 +127,8 @@ fn the_matrix_reports_seeded_extent_and_rewrite_defects() {
         expected.push(format!("seeded::rewrite::{field}: "));
     }
     expected.push("seeded::unreachable: fixture never reaches the entry".to_owned());
+    expected.push("seeded::unreachable_columns: fixture never reaches the entry".to_owned());
+    expected.push("seeded::any_boundary: snapshot boundary: accepted invalid extent".to_owned());
     for prefix in &expected {
         assert!(reported(prefix), "missing {prefix:?} in {failures:#?}");
     }
@@ -129,4 +140,5 @@ fn the_matrix_reports_seeded_extent_and_rewrite_defects() {
     assert!(!reported("seeded::recovery: bounded"), "{failures:#?}");
     assert!(!reported("seeded::sound"), "{failures:#?}");
     assert!(!reported("seeded::appended"), "{failures:#?}");
+    assert!(!reported("seeded::held_boundary"), "{failures:#?}");
 }

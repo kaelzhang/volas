@@ -12,6 +12,9 @@ const WORDS: usize = 192;
 const SENTINEL: f64 = 123.25;
 const SHORT: usize = 3;
 const ALLOCATION_LIMIT: usize = 32 * 1024;
+// A moving-average capture over this many rows requests one interior boundary.
+const SNAPSHOT_ROWS: usize = 8;
+const SNAPSHOT_MARK: usize = 4;
 static ZEROS: [f64; WORDS] = [0.0; WORDS];
 
 struct MeasuringAllocator;
@@ -93,6 +96,8 @@ struct Shape {
     matype: usize,
     // A total function: every extent has a defined answer and none is rejected.
     total: bool,
+    // An output boundary of a moving-average capture.
+    boundary: bool,
     // The state the entry's own kernel captured over the rows before the
     // ordinary position; the state words start with it.
     seed: Option<Seed>,
@@ -100,14 +105,6 @@ struct Shape {
 
 // A state captured from the ordinary call's input.
 type Seed = fn(&Input<'_>) -> Option<Vec<f64>>;
-
-impl Shape {
-    // Objects the entry can write. Each such entry must accept some call.
-    fn writes(&self) -> bool {
-        self.next || self.out || self.block || self.next_extra || self.fast.is_some() || self.writer
-            || self.mean || self.smoothing || self.volatility || self.marks
-    }
-}
 
 struct Fixture {
     bars: [[f64; ROWS + 1]; 5],
@@ -131,6 +128,7 @@ struct Input<'a> {
     stages_len: usize,
     recovery_period: usize,
     allowance: Option<usize>,
+    end: usize,
 }
 
 impl<'a> Input<'a> {
@@ -151,6 +149,7 @@ impl<'a> Input<'a> {
             stages_len: 2,
             recovery_period: 3,
             allowance: None,
+            end: SNAPSHOT_MARK,
         }
     }
 
@@ -165,9 +164,11 @@ impl<'a> Input<'a> {
         &self.fixture.bars[slot][..self.column_len(slot)]
     }
 
-    // The rows of an input that is read alongside the columns but never paired with them.
-    fn rows(&self, slot: usize) -> &[f64] {
-        &self.fixture.bars[slot][..self.len]
+    // The last `period` rows of an ordinary column, the window a stage of that
+    // period averages. A column of another length keeps its difference.
+    fn window(&self, slot: usize, period: usize) -> &[f64] {
+        let column = self.column(slot);
+        &column[self.len.saturating_sub(period).min(column.len())..]
     }
 
     // The column's rows before the position.
@@ -463,6 +464,18 @@ impl Probe {
                 trial("overflowing origin", input, vec![2], false);
             }
         }
+        if shape.boundary {
+            // Every stage holds its state at the requested and the last two
+            // boundaries, none at an unrequested interior boundary of its
+            // seeded rows, and none past the captured rows.
+            for (period, matype) in [(3, 0), (3, 1), (3, 3), (1, 1)] {
+                for end in [0, 1, SNAPSHOT_MARK, SNAPSHOT_MARK + 1, SNAPSHOT_ROWS - 1, SNAPSHOT_ROWS, SNAPSHOT_ROWS + 1, usize::MAX] {
+                    let input = Input { end, matype, period: Some((0, period)), width: WORDS, ..baseline };
+                    let foreign = end > SNAPSHOT_ROWS || end == SNAPSHOT_MARK + 1;
+                    trial("snapshot boundary", input, vec![], foreign);
+                }
+            }
+        }
         if shape.recovery || shape.capped_recovery {
             // A constructor reserves its windows from the period alone, so the
             // row count says nothing about it: judge each reservation by the
@@ -526,7 +539,9 @@ impl Probe {
             self.failures
                 .push(format!("{name}: unordered marks changed the snapshots"));
         }
-        if shape.writes() && self.accepted == 0 {
+        // Every entry must accept some call, or the matrix never reached the
+        // code past its first check.
+        if self.accepted == 0 {
             self.failures
                 .push(format!("{name}: fixture never reaches the entry: every call was rejected"));
         }

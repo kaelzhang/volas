@@ -146,11 +146,12 @@ fn finite_wide_ma_row(data: &[f64], row: usize, stage: MaStage) -> Option<Wide> 
 }
 }
 
-/// Replace `fast` with `100 * (fast - slow) / slow` for two finite MA stages.
-/// Inputs proven inside the magnitude band run the plain loop directly; other
-/// inputs repair rows whose means drop below `2^-960` in amortized O(n), from
-/// the rows `data` holds. Averages of different lengths are rejected before
-/// any row is replaced.
+/// Replace `fast` with `100 * (fast - slow) / slow` for two finite MA stages
+/// over `data`. Inputs proven inside the magnitude band run the plain loop
+/// directly; other inputs repair rows whose means drop below `2^-960` in
+/// amortized O(n) from `data`. Averages of different lengths, or data of
+/// another length than the averages computed from it, are rejected before any
+/// row is replaced.
 #[doc(hidden)]
 pub fn finite_ppo_in_place(
     data: &[f64],
@@ -162,6 +163,11 @@ pub fn finite_ppo_in_place(
     within_band: bool,
 ) -> volas_core::Result<()> {
     paired_averages(fast, slow)?;
+    if data.len() != fast.len() {
+        return Err(volas_core::VolasError::Shape(format!(
+            "{} data rows do not pair with averages of {} rows", data.len(), fast.len()
+        )));
+    }
     if within_band || !fast.iter().zip(slow).any(|(&f, &s)| needs_wide_ppo(f, s)) {
         percent_oscillator_rows(fast, slow, bounded);
     } else {
@@ -189,7 +195,7 @@ fn finite_ppo_repair(
     let min_row = fast_stage.lookback().max(slow_stage.lookback());
     for (row, (f, &s)) in fast.iter_mut().zip(slow).enumerate() {
         let fv = *f;
-        *f = if needs_wide_ppo(fv, s) && row < data.len() && row >= min_row {
+        *f = if needs_wide_ppo(fv, s) && row >= min_row {
             let wf = fast_wide.step(row, data);
             let ws = slow_wide.step(row, data);
             percent_oscillator_wide(wf, ws)
@@ -199,8 +205,8 @@ fn finite_ppo_repair(
     }
 }
 
-/// One row of finite-MA PPO/BIAS, recovering precision whenever either mean
-/// falls below `2^-960`.
+/// One row of finite-MA PPO/BIAS over `data`, recovering precision whenever
+/// either mean falls below `2^-960`. A row outside `data` is rejected.
 #[doc(hidden)]
 #[inline(always)]
 pub fn finite_ppo_row(
@@ -210,12 +216,20 @@ pub fn finite_ppo_row(
     slow_stage: MaStage,
     f: f64,
     s: f64,
-) -> f64 {
-    if needs_wide_ppo(f, s) {
+) -> volas_core::Result<f64> {
+    if row >= data.len() {
+        return Err(outside_data(row, data.len()));
+    }
+    Ok(if needs_wide_ppo(f, s) {
         finite_ppo_wide_row(data, row, fast_stage, slow_stage, f, s)
     } else {
         percent_oscillator::<false>(f, s)
-    }
+    })
+}
+
+#[cold]
+fn outside_data(row: usize, rows: usize) -> volas_core::VolasError {
+    volas_core::VolasError::Index(format!("row {row} lies outside {rows} data rows"))
 }
 
 #[cold]
@@ -228,7 +242,7 @@ fn finite_ppo_wide_row(
     f: f64,
     s: f64,
 ) -> f64 {
-    if row >= data.len() || row < fast_stage.lookback().max(slow_stage.lookback()) {
+    if row < fast_stage.lookback().max(slow_stage.lookback()) {
         return percent_oscillator::<false>(f, s);
     }
     let (Some(wf), Some(ws)) = (
@@ -295,14 +309,15 @@ mod tests {
         let s = [0.0, 0.0, 0.0];
         finite_ppo_in_place(&data, &mut f, &s, ema, sma, false, false).unwrap();
         assert_eq!(f, [0.0, 0.0, 0.0]);
-        assert_eq!(finite_ppo_row(&data, 2, ema, sma, 0.0, 0.0), 0.0);
+        assert_eq!(finite_ppo_row(&data, 2, ema, sma, 0.0, 0.0).unwrap(), 0.0);
 
-        // Out-of-bounds or pre-lookback row falls back to plain percent_oscillator.
-        assert_eq!(finite_ppo_row(&data, 1, sma, sma, 0.0, 0.0), 0.0);
-        assert_eq!(finite_ppo_row(&data, 99, sma, sma, 0.0, 0.0), 0.0);
+        // A pre-lookback row falls back to plain percent_oscillator; a row
+        // outside the data is rejected.
+        assert_eq!(finite_ppo_row(&data, 1, sma, sma, 0.0, 0.0).unwrap(), 0.0);
+        assert!(matches!(finite_ppo_row(&data, 99, sma, sma, 0.0, 0.0), Err(volas_core::VolasError::Index(_))));
 
         // Empty-window exact zero and ordinary (non-tiny) rows.
-        assert_eq!(finite_ppo_row(&data, 2, sma, sma, 2.0, 1.0), 100.0);
+        assert_eq!(finite_ppo_row(&data, 2, sma, sma, 2.0, 1.0).unwrap(), 100.0);
         let mut f_ord = [2.0, 2.0, 2.0];
         let s_ord = [1.0, 1.0, 1.0];
         finite_ppo_in_place(&data, &mut f_ord, &s_ord, sma, sma, false, false).unwrap();

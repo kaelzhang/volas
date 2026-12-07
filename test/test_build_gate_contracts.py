@@ -305,16 +305,17 @@ def test_raw_block_codec_maps_independent_input_and_output_lengths(path, inputs,
 
 
 @pytest.mark.parametrize(("path", "inputs", "output", "expected", "fields", "fragment"), [
-    # The data column is read up to the averages' length but never paired with them.
+    # The data column pairs row by row with the averages computed from it.
     ("indicators::finite_ppo_in_place",
      [("data", raw_slice("f64")), ("fast", raw_slice("f64", True)), ("slow", raw_slice("f64"))],
-     raw_path("Result", {"tuple": []}), 2, {"fast: Some(0)"},
-     "Some(indicators::finite_ppo_in_place(case.input.rows(0), &mut case.fast[..case.input.column_len(0)], "
-     "case.input.column(1)).is_err())"),
-    # Total functions answer for every extent; the matrix does not expect a rejection.
+     raw_path("Result", {"tuple": []}), 3, {"fast: Some(1)"},
+     "Some(indicators::finite_ppo_in_place(case.input.column(0), &mut case.fast[..case.input.column_len(1)], "
+     "case.input.column(2)).is_err())"),
+    # A row outside the data is rejected.
     ("indicators::finite_ppo_row",
-     [("data", raw_slice("f64")), ("row", {"primitive": "usize"})], {"primitive": "f64"}, 1,
-     {"position", "total"}, "(case.input.column(0), case.input.position)"),
+     [("data", raw_slice("f64")), ("row", {"primitive": "usize"})], raw_path("Result", {"primitive": "f64"}), 1,
+     {"position"}, "Some(indicators::finite_ppo_row(case.input.column(0), case.input.position).is_err())"),
+    # Total functions answer for every extent; the matrix does not expect a rejection.
     ("indicators::RecursivePpo::needs_wide",
      [("self", {"generic": "Self"}), ("data", raw_slice("f64")), ("fast", raw_slice("f64")),
       ("slow", raw_slice("f64"))], {"primitive": "bool"}, 3, {"total"}, "{ let _ = "),
@@ -346,10 +347,25 @@ def test_raw_block_codec_maps_independent_input_and_output_lengths(path, inputs,
      [("self", {"generic": "Self"}), ("next_extra", raw_slice("f64", True))],
      None, 0, {"next_extra", "matype: 1"},
      "&mut case.next_extra[..case.input.extra_width(case.input.stage(case.input.period(0)).recursive_scale_words())]"),
+    # A capture's writer and its predicate receive every enumerated boundary.
     ("indicators::MaSnapshots::write",
-     [("out", {"borrowed_ref": {"is_mutable": True, "type": raw_path("StateWordWriter")}})],
-     raw_path("Result", {"tuple": []}), 0, {"writer"},
-     "Some(indicators::MaSnapshots::write(&mut StateWordWriter::new(&mut case.writer, case.input.width).unwrap()).is_err())"),
+     [("self", {"borrowed_ref": {"is_mutable": False, "type": {"generic": "Self"}}}),
+      ("end", {"primitive": "usize"}),
+      ("out", {"borrowed_ref": {"is_mutable": True, "type": raw_path("StateWordWriter")}})],
+     raw_path("Result", {"tuple": []}), 0, {"writer", "boundary"},
+     ".capture_pass(&[1.0; SNAPSHOT_ROWS], 0, &[SNAPSHOT_MARK], None).unwrap().unwrap().1"
+     ".write(case.input.end, &mut StateWordWriter::new(&mut case.writer, case.input.width).unwrap()).is_err())"),
+    ("indicators::MaSnapshots::has",
+     [("self", {"borrowed_ref": {"is_mutable": False, "type": {"generic": "Self"}}}),
+      ("end", {"primitive": "usize"})],
+     {"primitive": "bool"}, 0, {"boundary"},
+     "Some(!case.input.stage(case.input.period(0)).capture_pass("),
+    # A stage averages a window of its own period.
+    ("indicators::MaStage::wide_finite_mean",
+     [("self", {"borrowed_ref": {"is_mutable": False, "type": {"generic": "Self"}}}),
+      ("ring", raw_slice("f64")), ("wide_ring", raw_slice("f64")), ("shift", {"primitive": "i32"})],
+     raw_path("Option", raw_path("Wide")), 2, set(),
+     ".wide_finite_mean(case.input.window(0, case.input.period(0)), case.input.window(1, case.input.period(0)), 0))"),
     ("indicators::stoch_state_len_for",
      [("stages", {"borrowed_ref": {"is_mutable": False, "type": {"slice": {"tuple": [
          {"primitive": "usize"}, {"primitive": "usize"}]}}}})],

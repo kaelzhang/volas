@@ -87,10 +87,7 @@ RECURSIVE_ONLY = {
 # answer, so the matrix judges only panics, allocation and caller-owned objects.
 TOTAL = {
     "indicators::RecursivePpo::needs_wide",  # a predicate over any three lengths
-    "indicators::finite_ppo_row",  # a row outside the data uses the plain formula
 }
-# Inputs read only up to the paired columns' length, never paired with them.
-UNPAIRED = {("indicators::finite_ppo_in_place", "data")}
 # A resumed entry reaches its writes only from a state its own kernel captured
 # over the rows before the resume position.
 STATE_SOURCES = {
@@ -112,13 +109,17 @@ STATE_SOURCES = {
     ),
     "smoothing::SmoothingCodec::restore_bound": (
         f"{{ let mut words = Vec::new(); {SMOOTHING_CODEC}.snapshot_bound("
-        f"{SMOOTHING_CODEC}.capture(input.prefix(0))?, &mut words); Some(words) }}"
+        f"{SMOOTHING_CODEC}.capture(input.prefix(0))?, &mut words).ok()?; Some(words) }}"
     ),
 }
 
 RECEIVER_FIXTURES = {
     "FiniteMeanRecovery": "indicators::FiniteMeanRecovery::new(indicators::MaStage::new(3, 0).unwrap()).unwrap()",
-    "MaSnapshots": "indicators::MaStage::ema(3).capture_pass(&[1.0; 8], 0, &[4], None).unwrap().unwrap().1",
+    # The stage of the case's first period and type over the capture rows.
+    "MaSnapshots": (
+        "case.input.stage(case.input.period(0))"
+        ".capture_pass(&[1.0; SNAPSHOT_ROWS], 0, &[SNAPSHOT_MARK], None).unwrap().unwrap().1"
+    ),
     "Momentum": "indicators::Momentum::Roc",
     "RecursivePpo": "indicators::RecursivePpo::new(3, 5, 1).unwrap()",
     "SmoothingCodec": SMOOTHING_CODEC,
@@ -142,6 +143,7 @@ def call_for(path, function):
     periods = 0
     recovery = owner == "FiniteMeanRecovery" and name in {"new", "try_new_in"}
     receiver = None
+    receiver_period = None
     if path in RECURSIVE_ONLY:
         fields.add("matype: 1")
     if path in TOTAL:
@@ -165,8 +167,10 @@ def call_for(path, function):
     target = path.replace("smoothing::", "indicators::", 1) if path.startswith("smoothing::") else path
     for argname, arg_type in function["sig"]["inputs"]:
         kind = type_name(arg_type)
-        if (path, argname) in UNPAIRED:
-            arg = "case.input.rows(0)"
+        if kind == "&[f64]" and name == "wide_finite_mean":
+            # The stage averages a window of its own period.
+            arg = f"case.input.window({columns}, {receiver_period})"
+            columns += 1
         elif kind == "&[f64]" and argname == "extra" and owner == "MaStage":
             # The encoded plain scale is all zeros, as are KAMA's overflow words.
             arg = f"case.input.zeros({receiver}.recursive_scale_words())"
@@ -219,8 +223,8 @@ def call_for(path, function):
         elif kind == "usize" and owner == "MaStage" and argname in ("n", "rows"):
             arg = "case.input.len"
         elif kind == "usize" and owner == "MaSnapshots" and argname == "end":
-            # The writer requires the same boundary requested at capture.
-            arg = "4"
+            fields.add("boundary")
+            arg = "case.input.end"
         elif kind == "usize" and argname not in NUMERIC_PERIOD_EXCEPTIONS:
             arg = period()
         elif kind in ("usize", "i32", "u128"):
@@ -267,7 +271,11 @@ def call_for(path, function):
         elif kind == "&mut [f64; S]":
             arg = "&mut case.cascade"
         elif kind in ("Self", "&Self", "&mut Self"):
-            arg = f"case.input.stage({period()})" if owner == "MaStage" else RECEIVER_FIXTURES.get(owner)
+            if owner == "MaStage":
+                receiver_period = period()
+                arg = f"case.input.stage({receiver_period})"
+            else:
+                arg = RECEIVER_FIXTURES.get(owner)
             if arg is None:
                 raise ValueError(f"new receiver {path}")
             if kind == "&mut Self":
@@ -327,6 +335,9 @@ def call_for(path, function):
     generic = f"::<{', '.join(generic_args)}>" if any(arg != "_" for arg in generic_args) else ""
     call = f"{target}{generic}({', '.join(args)})"
     result = type_name(function["sig"]["output"])
+    if path == "indicators::MaSnapshots::has":
+        # A boundary without a state is the writer's rejection.
+        return columns, periods, fields, f"Some(!{call})"
     if owner == "FiniteMeanRecovery" and name in {"push", "try_push"}:
         # A successful warm-up push returns no mean yet.
         expression = f"Some({call}.is_err())" if name == "try_push" else f"{{ let _ = {call}; None }}"
