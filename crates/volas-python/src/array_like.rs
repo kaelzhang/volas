@@ -295,6 +295,11 @@ pub(crate) fn is_numpy_scalar(v: &Bound<'_, PyAny>) -> bool {
     }
 }
 
+/// Read a NumPy scalar's stored value through the base scalar implementation.
+pub(crate) fn numpy_scalar_item<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    numpy_scalar_ops(value.py())?.generic_item.bind(value.py()).call1((value,))
+}
+
 /// An exact integer label value matched by value equality, never through `__index__`:
 /// Python `int` (excluding `bool`), NumPy signed or unsigned integer scalars, and
 /// unmasked zero-dimensional signed or unsigned integer NumPy arrays. Callers reject
@@ -318,7 +323,7 @@ pub(crate) fn label_integer<'py>(key: &Bound<'py, PyAny>) -> PyResult<Option<Bou
         }
         crate::coerce::ndarray_method(key, "item", &[], None)?
     } else {
-        numpy_scalar_ops(key.py())?.generic_item.bind(key.py()).call1((key,))?
+        numpy_scalar_item(key)?
     };
     Ok(Some(item.cast_into()?))
 }
@@ -395,14 +400,13 @@ pub(crate) fn integer_index_label(key: &Bound<'_, PyAny>) -> PyResult<Option<Num
     if dtype.kind() != b'f' {
         return Ok(None);
     }
-    let py = key.py();
     let item = if let Ok(array) = key.cast::<PyUntypedArray>() {
         if array.ndim() != 0 {
             return Ok(None);
         }
         crate::coerce::ndarray_method(key, "item", &[], None)?
     } else {
-        numpy_scalar_ops(py)?.generic_item.bind(py).call1((key,))?
+        numpy_scalar_item(key)?
     };
     if let Ok(value) = item.cast_exact::<PyFloat>() {
         return Ok(Some(match volas_core::IntBound::from_f64(value.value()) {

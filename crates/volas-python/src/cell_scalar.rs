@@ -419,16 +419,7 @@ fn source_type(item: &Bound<'_, PyAny>) -> PyResult<Source> {
     if kind == Some(b'm') || item.is_instance_of::<PyDelta>() {
         return Err(crate::coerce::no_timedelta_dtype());
     }
-    static DECIMAL: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-    let decimal = DECIMAL.get_or_try_init(py, || {
-        py.import("decimal")?.getattr("Decimal").map(Bound::unbind)
-    })?;
-    if item.is_instance(decimal.bind(py))? {
-        return Err(PyTypeError::new_err(
-            "Decimal has no exact volas dtype (no object dtype); convert explicitly \
-             (e.g. float(x) for a float64 column) if lossy float is acceptable",
-        ));
-    }
+    reject_decimal(item)?;
     // NaT is how pandas and NumPy spell a missing instant: a missing cell, never an instant.
     if kind == Some(b'M') {
         if let Some(value) = crate::coerce::numpy_time_value(item, "M") {
@@ -446,6 +437,21 @@ fn source_type(item: &Bound<'_, PyAny>) -> PyResult<Source> {
         return Ok(Source::Missing);
     }
     Ok(Source::Other)
+}
+
+fn reject_decimal(item: &Bound<'_, PyAny>) -> PyResult<()> {
+    static DECIMAL: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    let py = item.py();
+    let decimal = DECIMAL.get_or_try_init(py, || {
+        py.import("decimal")?.getattr("Decimal").map(Bound::unbind)
+    })?;
+    if item.is_instance(decimal.bind(py))? {
+        return Err(PyTypeError::new_err(
+            "Decimal has no exact volas dtype (no object dtype); convert explicitly \
+             (e.g. float(x) for a float64 column) if lossy float is acceptable",
+        ));
+    }
+    Ok(())
 }
 
 fn numpy_numeric_column(
@@ -494,26 +500,6 @@ impl<'py> FromPyObject<'_, 'py> for ListInt {
 #[inline]
 pub(crate) fn scalar_to_column(v: &Bound<'_, PyAny>, target: DType) -> PyResult<Column> {
     CellScalar::of(v)?.write(target)
-}
-
-/// Read a clip bound without rounding an integer to float64.
-pub(crate) fn clip_bound(value: &Bound<'_, PyAny>) -> PyResult<volas_core::ClipBound> {
-    use volas_core::ClipBound;
-    let scalar = CellScalar::of(value)?;
-    if let Some(b) = scalar.bool_value() {
-        return Ok(ClipBound::Integer(i64::from(b)));
-    }
-    let value = scalar.numeric_operand()?;
-    if crate::array_like::is_array(value)? || scalar.is_missing_symbol() || scalar.is_text() {
-        return Err(PyTypeError::new_err("clip bound must be a numeric scalar or None"));
-    }
-    if let Some(integer) = crate::convert::index_integer(value)? {
-        if let Ok(i) = integer.extract::<i64>() {
-            return Ok(ClipBound::Integer(i));
-        }
-        return Ok(ClipBound::WideInteger(wide_integer_as_float(&integer, DType::F64)?));
-    }
-    Ok(ClipBound::Float(value.extract::<f64>()?))
 }
 
 /// A Python number as its natural 1-cell column, before any conversion: an integer

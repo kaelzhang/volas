@@ -349,6 +349,8 @@ correlation checks the scale of each side before forming its ratio, and quantile
 retain infinite endpoints. `clip` compares bool values as `0` and `1` and returns
 float64 for bounds outside that pair. See [pandas compatibility](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#window-operations-rolling--expanding--ewm--compatibility-only).
 
+Real parameters to `quantile`, `ewm` and `clip` use the stored scalar in a zero-dimensional NumPy array. Boolean `clip` bounds require boolean columns. [Scalar parameter rules](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#indexing--selection)
+
 ## Built-in Indicators
 
 The complete directive reference lives in [INDICATORS.md](https://github.com/kaelzhang/volas/blob/main/INDICATORS.md). It
