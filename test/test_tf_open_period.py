@@ -461,9 +461,12 @@ def test_constructor_explicit_time_frame_overrides_source_tf_state_without_old_v
     ))
     assert rows(as_str)[-1] == ["3.5", "99"]
 
+    with pytest.raises(ValueError, match=r"09:30.*cumulate"):
+        DataFrame(tf_df, time_frame="1h")
     projected_hourly = DataFrame(
         tf_df,
         columns=["close", "volume"],
+        index=np.array(["2024-01-01T07:00", "2024-01-01T08:00", "2024-01-01T09:00"], dtype="datetime64[ns]"),
         dtype="str",
         time_frame="1h",
         cumulators={"close": "last", "volume": "last"},
@@ -483,10 +486,12 @@ def test_constructor_explicit_time_frame_overrides_source_tf_state_without_old_v
     )
     assert as_bool.dtypes == {"close": "bool", "volume": "bool"}
 
-    # Projecting a cached bool column whose source cumulator was 'sum' works when overridden or cast.
+    # A projected cached bool becomes ordinary data, so it can be cast or given a cumulator.
     cached_src = DataFrame({"close": [1.0, 2.0, 3.0]}, index=idx)
     cached_src["close>1"]
-    tf_cached = DataFrame(cached_src, time_frame="5m", cumulators={"close>1": "sum"})
+    with pytest.raises(ValueError, match=r'cumulators.*close>1'):
+        DataFrame(cached_src, time_frame="5m", cumulators={"close>1": "sum"})
+    tf_cached = DataFrame(cached_src, time_frame="5m")
     overridden_proj = DataFrame(
         tf_cached,
         columns=["close", "close>1"],

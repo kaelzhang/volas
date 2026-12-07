@@ -164,8 +164,9 @@ before belongs to the new day, so bars in time order never step back a period.
 Live folding and `cumulate` bucket identically.
 
 The rows given to `DataFrame(data, time_frame=...)` follow the same rule: volas
-reads each row's label as its period start (it cannot check this), so data
-labelled by its period **end** must be shifted back one period first.
+requires each row label to fall on the period grid. Resample unaligned rows with
+`df.cumulate(tf)`. A label on the grid can denote either end of a bar, so shift
+end-labelled data back one period before construction.
 
 For **live** streaming you do not re-cumulate the whole history on every tick —
 you keep the current 5-minute bar *forming* and update it as each finer bar

@@ -26,15 +26,21 @@ pub use crate::exec_resume::{execute_for_live_cache, resume_cache, step_resume_c
 /// Booleans carry presence: a comparison with a
 /// missing operand is missing, and `~ & | ^` use Kleene logic.
 pub fn execute(df: &DataFrame, node: &Ast) -> Result<Column> {
-    execute_node(df, node)
+    execute_node(df, node, 0)
+}
+
+/// Execute while the caller's scratch input remains live.
+#[doc(hidden)]
+pub fn execute_with_resident(df: &DataFrame, node: &Ast, resident: u128) -> Result<Column> {
+    execute_node(df, node, resident)
 }
 
 #[inline(never)]
-fn execute_node(df: &DataFrame, node: &Ast) -> Result<Column> {
+fn execute_node(df: &DataFrame, node: &Ast, resident: u128) -> Result<Column> {
     use crate::exec_resume::plan::ExecMode;
     let frame = Frame::from(df);
-    let storage = DirectiveExecPlan::execution(frame, node, df.height(), ExecMode::Stateless)?;
-    evaluate_node(frame.with_storage(Some(&storage)), node.node())
+    let storage = DirectiveExecPlan::execution_with_resident(frame, node, df.height(), ExecMode::Stateless, resident)?;
+    evaluate_node(frame.with_storage(Some(&storage)).with_resident(resident), node.node())
 }
 
 pub(crate) fn evaluate_node(df: Frame<'_>, node: &BoundNode) -> Result<Column> {

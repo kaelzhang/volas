@@ -2,6 +2,9 @@
 //! reads before its first new row must be rows the frame holds. A frame holding fewer
 //! of them declines — it never computes on a window missing rows its history has.
 
+#[allow(dead_code)]
+mod matrix;
+
 use volas_core::{Column, DataFrame};
 use volas_directive::exec::{capture, execute, execute_resume, execute_resume_step, initial_state, replay};
 use volas_directive::lookback::{lookback, reach};
@@ -161,4 +164,31 @@ fn a_checkpoint_of_an_empty_or_later_history_is_none() {
         assert_eq!(volas_directive::checkpoint_at(&later, "ema:5", at).unwrap(), None, "row {at} before the history");
     }
     assert!(volas_directive::checkpoint_at(&later, "ema:5", CUT + 10).unwrap().is_some());
+}
+
+#[test]
+fn every_resume_accepts_its_declared_input_reach() {
+    const ROWS: usize = 480;
+    const CUT: usize = 360;
+    let mut df = matrix::classes(ROWS).into_iter().next().unwrap().frame;
+    df.set_column("periods", volas_core::Column::f64(vec![3.0; ROWS])).unwrap();
+    let mut tested = 0;
+    let mut failures = Vec::new();
+    let lines = matrix::lines();
+    let directives = lines.iter().flat_map(matrix::variants).chain(["adosc:1,1".into()]);
+    for text in directives {
+        let node = parse(&text).unwrap();
+        let Some(state) = initial_state(&df, &node, CUT).unwrap() else { continue; };
+        let lead = node.resume_inputs().min(CUT);
+        let view = df.slice_data(CUT - lead, ROWS).unwrap();
+        let whole = bits(&execute(&df, &node).unwrap());
+        tested += 1;
+        match execute_resume(&view, &node, &state, lead, view.height(), 0).unwrap() {
+            Some((value, _)) if bits(&value) == whole[CUT..] => {}
+            Some(_) => failures.push(format!("{text}: different values with {lead} lead rows")),
+            None => failures.push(format!("{text}: declined with its {lead} lead rows")),
+        }
+    }
+    assert!(tested > 180, "{tested} directives checked");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

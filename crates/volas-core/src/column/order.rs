@@ -241,6 +241,25 @@ impl Column {
         self.join_lossless_planned(tail, None, 0)
     }
 
+    /// Place missing rows before this column, accounting for storage held by the caller.
+    #[doc(hidden)]
+    pub fn prepend_missing(&self, rows: usize, resident: u128) -> Result<Column> {
+        let total = rows.checked_add(self.len())
+            .ok_or_else(|| crate::materialization::reservation_error(rows, "padded column bytes"))?;
+        let segments = [
+            super::join::ColumnSegment::Missing(rows),
+            super::join::ColumnSegment::Slice(self, 0..self.len()),
+        ];
+        let join_plan = Column::plan_join_segments(&segments, self.dtype())?;
+        let (plan, slot) = crate::MaterializationPlan::single("padded column bytes", total, join_plan.buffer_kind());
+        let mut budget = crate::MemoryBudget::host_default();
+        budget.charge_persistent(total, self.storage_bytes().saturating_add(resident), "padded column bytes")?;
+        let mut admitted = plan.admit(&mut budget)?;
+        let out = Column::join_segments_admitted(&segments, join_plan, &mut admitted, slot)?;
+        admitted.finish();
+        Ok(out)
+    }
+
     /// Materialize the join within the workspace of the replay that needs it.
     pub fn join_lossless_in(
         self, tail: &Column, workspace: crate::materialization::AdmittedWorkspace, live_bytes: u128,

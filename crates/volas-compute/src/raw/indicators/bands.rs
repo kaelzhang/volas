@@ -305,3 +305,16 @@ pub fn hv_state_admits(period: usize, state: &[f64]) -> bool {
 pub fn accbands_band_state_admits(period: usize, state: &[f64]) -> bool {
     Slide::<1>::from_state_for(Order::AddDrop, period, state).is_some()
 }
+
+#[cfg(test)]
+mod one_sample_tests {
+    use super::*;
+
+    #[test]
+    fn a_one_sample_lower_band_is_the_value_itself() {
+        let close: Vec<_> = (0..500).map(|row| 100.0 + f64::from(row % 17) / 7.0).collect();
+        let band = boll_lower(&close, 1, 2.0, 0);
+        assert_eq!(band.len(), close.len());
+        assert!(band.iter().zip(&close).all(|(band, close)| (band - close).abs() <= 1e-9 * close.abs()));
+    }
+}

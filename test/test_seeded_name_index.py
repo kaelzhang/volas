@@ -230,8 +230,13 @@ def test_equivalent_directive_spellings_across_all_lookup_entries():
 
     cum = d2.cumulate('5m', cumulators={'ma: 2': 'sum'})
     assert cum['ma:2'].to_list() == [10.0]
-    seeded = DataFrame(d2, time_frame='5m', cumulators={'ma: 2': 'sum'})
-    seeded.append(DataFrame({'ma:2': [5.0], 'close': [50.0]}, index=volas.to_datetime(['2024-01-01 00:04'])))
+    with pytest.raises(ValueError, match=r'00:01.*cumulate'):
+        DataFrame(d2, time_frame='5m', cumulators={'ma: 2': 'sum'})
+    aligned = volas.to_datetime([
+        '2024-01-01 00:00', '2024-01-01 00:05', '2024-01-01 00:10', '2024-01-01 00:15',
+    ])
+    seeded = DataFrame(d2, index=aligned, time_frame='5m', cumulators={'ma: 2': 'sum'})
+    seeded.append(DataFrame({'ma:2': [5.0], 'close': [50.0]}, index=volas.to_datetime(['2024-01-01 00:16'])))
     assert seeded['ma:2'].to_list() == [1.0, 3.0, 2.0, 9.0]
 
     # Conflicting equivalent keys targeting the same physical column raise ValueError.

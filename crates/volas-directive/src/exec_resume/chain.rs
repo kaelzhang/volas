@@ -225,8 +225,9 @@ pub(super) fn evaluate(df: Frame<'_>, node: &Ast, marks: &[usize], seal: bool, p
 
 /// The chain of `node` as of `df`'s row `end - 1`.
 pub(super) fn capture(df: Frame<'_>, node: &Ast, end: usize, seal: bool) -> volas_core::Result<Option<Vec<f64>>> {
-    let frame = continued!(super::propagate_memory(df.slice_data(0, end))?);
-    Ok(continued!(super::propagate_memory(evaluate(df.sliced(&frame), node, &[], seal, false))?).1)
+    let head = if end == df.height() { None } else { Some(continued!(super::propagate_memory(df.slice_data(0, end))?)) };
+    let frame = head.as_ref().map_or(df, |head| df.sliced(head));
+    Ok(continued!(super::propagate_memory(evaluate(frame, node, &[], seal, false))?).1)
 }
 
 pub(super) fn live(df: Frame<'_>, node: &Ast, words: &[f64]) -> volas_core::Result<Option<Vec<f64>>> {
@@ -260,6 +261,7 @@ pub(super) fn resume(
     rows: std::ops::Range<usize>,
     since: usize,
     prefix: super::prefix::Use,
+    rebuild: bool,
 ) -> volas_core::Result<Option<(Column, Vec<f64>)>> {
     let (from, end) = (rows.start, rows.end);
     let plan = chain_plan(node);
@@ -273,20 +275,31 @@ pub(super) fn resume(
     let total = continued!(held.checked_add(new));
     let needed = plan.input_span.min((df.origin() + from).saturating_sub(since));
     if held < needed { return Ok(None); }
+    let prefix_frame = df;
     let storage = df.storage().is_none().then(|| {
         super::plan::DirectiveExecPlan::resume_storage(df, node, total, chain.len())
     }).transpose()?;
     let df = df.with_fallback_storage(storage.as_ref());
     let win = continued!(super::propagate_memory(df.slice_data(from - held, end))?);
     let mut slots = df.alloc(plan.nodes.len(), "chain slots", 0)?;
-    let df = df.with_resident(slots.capacity() as u128 * size_of::<Column>() as u128);
+    let mut df = df.with_resident(slots.capacity() as u128 * size_of::<Column>() as u128);
     let next_l = (l + new).min(plan.span);
     let mut next = df.repeat(next_l as f64, 1, "continuation state", 0)?;
     let mut at = 1;
     for own in &plan.nodes {
         let (state, ring) = continued!(super::state::chain_node(chain, &mut at, l));
-        let frame = Frame::with_slots(&win, &slots).inherit_storage(df);
-        let (col, state) = continued!(super::resume::resume_for(frame, own, state, held..total, since, prefix)?);
+        let frame = Frame::with_slots(&win, &slots).inherit_storage(df.with_resident(next.capacity() as u128 * 8));
+        let Some((col, state)) = super::resume::resume_for(frame, own, state, held..total, since, prefix)? else {
+            if rebuild && df.origin() == since && super::state::admits(node, chain)
+                && super::prefix::needs_stage(frame, own, state, held..total)?
+            {
+                drop(next);
+                drop(slots);
+                drop(win);
+                return super::resume::restart_deferred(prefix_frame, node, from..end, prefix, chain.len());
+            }
+            return Ok(None);
+        };
         // the node's values over the window: those remembered, then the new rows'
         let appended = continued!(super::propagate_memory(into_f64(col))?);
         let resident = (next.capacity() as u128 + appended.capacity() as u128 + state.capacity() as u128) * 8;
@@ -295,12 +308,14 @@ pub(super) fn resume(
         values.extend(appended);
         let ring = ring.iter().copied().chain(values[held..].iter().copied()).skip(l + new - next_l);
         super::state::try_push_chain(&mut next, &state, next_l, ring, df.storage())?;
+        df = df.with_resident(values.capacity() as u128 * 8);
         slots.push(Column::f64(values));
     }
     if at != chain.len() {
         return Ok(None);
     }
-    let top = continued!(super::propagate_memory(crate::exec::evaluate_node(Frame::with_slots(&win, &slots).inherit_storage(df), &plan.top))?);
+    let frame = Frame::with_slots(&win, &slots).inherit_storage(df.with_resident(next.capacity() as u128 * 8));
+    let top = continued!(super::propagate_memory(crate::exec::evaluate_node(frame, &plan.top))?);
     Ok(Some((top.slice(held, held + new)?, next)))
 }
 

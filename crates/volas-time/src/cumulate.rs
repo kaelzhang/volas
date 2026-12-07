@@ -396,7 +396,7 @@ mod tests {
 
     #[test]
     fn closing_and_both_open_checkpoints_share_one_admission() {
-        let spec = AggSpec::from_assignments(crate::Agg::Last, []);
+        let spec = AggSpec::new(crate::Agg::Last, []);
         let keys = [0, 1_000_000_000, 1_000_000_001];
         let raw = DataFrame::new(
             vec!["label".into()],

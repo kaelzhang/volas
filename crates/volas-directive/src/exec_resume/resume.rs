@@ -46,11 +46,34 @@ pub(super) fn resume_for(
     df: Frame<'_>, node: &Ast, prev_state: &[f64], rows: std::ops::Range<usize>, since: usize,
     prefix: super::prefix::Use,
 ) -> Result<Option<(Column, Vec<f64>)>> {
+    if super::chain::chained(node) {
+        if !super::holds_operands(df.data(), node, rows.start, since) { return Ok(None); }
+        return super::chain::resume(df, node, prev_state, rows, since, prefix, true);
+    }
     let resumed = resume_carried(df, node, prev_state, rows.clone(), since, prefix)?;
     if resumed.is_some() || df.origin() != since || !super::prefix::requires_prefix_checkpoint(node) {
         return Ok(resumed);
     }
-    restart_deferred(df, node, prev_state, rows)
+    let end = rows.end.min(df.height());
+    if rows.start > end || !super::state::admits(node, prev_state) {
+        return Ok(None);
+    }
+    let storage = df.storage().is_none().then(|| {
+        super::plan::DirectiveExecPlan::resume_storage(df, node, end, prev_state.len())
+    }).transpose()?;
+    let df = df.with_fallback_storage(storage.as_ref());
+    if !super::prefix::needs_stage(df, node, prev_state, rows.start..end)? {
+        return Ok(None);
+    }
+    let Some((values, live)) = super::prefix::admit(df, node, prev_state, rows.start..end)? else {
+        return Ok(None);
+    };
+    if prefix == super::prefix::Use::Values {
+        return Ok(Some((values, live)));
+    }
+    drop(live);
+    let state = continued!(super::prefix::seal(df.with_resident(values.storage_bytes()), node, end)?);
+    Ok(Some((values, state)))
 }
 
 pub(super) fn resume_carried(
@@ -61,7 +84,7 @@ pub(super) fn resume_carried(
         return Ok(None);
     }
     if super::chain::chained(node) {
-        super::chain::resume(df, node, prev_state, rows, since, prefix)
+        super::chain::resume(df, node, prev_state, rows, since, prefix, false)
     } else {
         let mut out = Vec::new();
         let state = resume_into(df, node, prev_state, rows, since, prefix, &mut out)?;
@@ -71,20 +94,25 @@ pub(super) fn resume_carried(
 
 #[cold]
 #[inline(never)]
-fn restart_deferred(df: Frame<'_>, node: &Ast, state: &[f64], rows: std::ops::Range<usize>) -> Result<Option<(Column, Vec<f64>)>> {
-    let end = rows.end.min(df.height());
-    if rows.start > end || !super::state::admits(node, state) { return Ok(None); }
+pub(super) fn restart_deferred(
+    df: Frame<'_>, node: &Ast, rows: std::ops::Range<usize>, mode: super::prefix::Use,
+    carried_words: usize,
+) -> Result<Option<(Column, Vec<f64>)>> {
+    let head = (rows.end < df.height()).then(|| df.slice_data_for_execution(0, rows.end, df.storage(), 0)).transpose()?;
+    let (frame, bytes) = head.as_ref().map_or((df, 0), |(head, bytes)| (df.sliced(head), *bytes));
     let storage = df.storage().is_none().then(|| {
-        super::plan::DirectiveExecPlan::resume_storage(df, node, end, state.len())
+        super::plan::DirectiveExecPlan::resume_storage_in(frame, node, rows.end, carried_words, bytes)
     }).transpose()?;
-    let df = df.with_fallback_storage(storage.as_ref());
-    if let Some(result) = super::prefix::admit(df, node, state, rows.start..end)? {
-        return Ok(Some(result));
-    }
-    let prefix = df.slice_data(0, end)?;
-    let (values, state, _, _) = continued!(super::propagate_memory(super::states::execute_marked(df.sliced(&prefix), node, &[]))?);
-    let state = continued!(state);
-    Ok(Some((values.slice(rows.start, end)?, state)))
+    let frame = frame.with_fallback_storage(storage.as_ref()).with_resident(bytes);
+    let (values, state, _, _) = continued!(super::propagate_memory(super::states::execute_marked(frame, node, &[]))?);
+    let state = match mode {
+        super::prefix::Use::Values => state,
+        super::prefix::Use::Preserve => {
+            drop(state);
+            super::prefix::seal(frame.with_resident(values.storage_bytes()), node, rows.end)?
+        }
+    };
+    Ok(Some((values.slice(rows.start, rows.end)?, continued!(state))))
 }
 
 /// Appends rows `[from_row, end)` to `out` and returns the carried state.

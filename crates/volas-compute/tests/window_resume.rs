@@ -416,7 +416,14 @@ fn a_malformed_state_or_argument_declines() {
     assert_eq!(trima.reach(), 6);
     assert!(trima.step_chained(1, 0.0, &short, &mut n1).is_none());
     assert!(ind::vwma_step(c, v, 0, 1, &[0.0; 3], &mut big[..3]).is_none());
-    assert!(ind::hma_state(c, 1, 0).is_none());
+    assert!(ind::hma_state(c, 0, 0).is_none());
+    let identity = [-0.0_f64, f64::INFINITY, 2.5];
+    let state = ind::hma_state(&identity, 1, 0).unwrap();
+    assert!(state.is_empty());
+    assert!(ind::hma_state_admits(1, &state));
+    assert_eq!(ind::hma_step(&identity, 1, 0, &state, &mut []).unwrap().to_bits(), (-0.0_f64).to_bits());
+    assert!(ind::hma_step(&identity, 1, 1, &state, &mut []).unwrap().is_nan());
+    assert_eq!(ind::hma(&identity, 1, 0)[0].to_bits(), (-0.0_f64).to_bits());
     assert!(ind::hma_step(c, 9, 1, &short, &mut n1).is_none());
     assert!(ind::bbi_step(c, 3, 6, 12, 24, N, &[0.0; 8], &mut big[..8]).is_none());
     assert!(ind::boll_band_step(c, 0, 2.0, BollLine::Upper, 1, &[0.0; 3], &mut big[..3]).is_none());

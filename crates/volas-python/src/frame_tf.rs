@@ -156,12 +156,13 @@ impl TfState {
     /// into it (it must not already hold the finer bars appended after it). Every data
     /// column's aggregator is checked against its dtype first.
     pub(crate) fn seeded(time_frame: TimeFrame, cumulators: AggSpec, frame: &DataFrame) -> PyResult<TfState> {
-        if datetime_index_slice(frame.index()).is_none() {
+        let Some((tz, labels)) = datetime_index_slice(frame.index()) else {
             return Err(PyValueError::new_err(
                 "time_frame requires a DatetimeIndex \
                  (build one with to_datetime(df[col]) then df.set_index(col))",
             ));
-        }
+        };
+        Self::admit_labels(time_frame, tz, labels.iter().copied())?;
         let data = frame.derive_data(0, frame.height(), Derivation::NewSeries).map_err(pyerr)?;
         cumulators.check(&data).map_err(pyerr)?; // dtype x aggregator, before the state exists
         let open = match frame.height() {
@@ -179,7 +180,9 @@ impl TfState {
     /// This state's time frame and aggregators over the rows of `frame` (a re-labelled or
     /// re-typed copy): [`seeded`](Self::seeded) anew.
     pub(crate) fn reseeded(&self, frame: &DataFrame) -> PyResult<TfState> {
-        TfState::seeded(self.time_frame, self.cumulators.clone(), frame)
+        let mut cumulators = self.cumulators.clone();
+        cumulators.retain_columns(frame);
+        TfState::seeded(self.time_frame, cumulators, frame)
     }
 
     /// This state for `inner`, a column projection of its frame (the same rows): the open
@@ -187,6 +190,7 @@ impl TfState {
     /// turns into data enters the bars as missing.
     pub(crate) fn projected(&self, inner: &DataFrame) -> PyResult<TfState> {
         let mut t = self.clone();
+        t.cumulators.retain_columns(inner);
         let row = forming_row(inner)?;
         t.follow(row.as_ref(), row.as_ref())?; // every kept value is unchanged
         Ok(t)
@@ -272,9 +276,29 @@ impl TfState {
         (self.time_frame, &self.cumulators, self.open.as_ref().map(OpenPeriod::bars), self.refold_next)
     }
 
+    /// Main-frame bars are labelled by exact period starts. Return the final
+    /// period start after checking every label of the strict datetime index.
+    pub(crate) fn admit_labels(
+        time_frame: TimeFrame, tz: &volas_core::Tz, labels: impl Iterator<Item = i64>,
+    ) -> PyResult<Option<i64>> {
+        let mut periods = time_frame.period_cursor(tz);
+        let mut last = None;
+        for ns in labels {
+            if periods.period_start(ns).map_err(pyerr)? != ns {
+                let label = volas_core::datetime::format_ns_offset(ns, tz);
+                let interval = time_frame.label();
+                return Err(PyValueError::new_err(format!(
+                    "time_frame {interval}: label {label} is not a period start; use df.cumulate('{interval}')"
+                )));
+            }
+            last = Some(ns);
+        }
+        Ok(last)
+    }
+
     /// Validate the frame-level invariants of a restored time-frame state before
-    /// materializing any open-period columns: strict datetime index, aggregator-dtype
-    /// compatibility over `empty_data`, and open-period presence matching `has_rows`.
+    /// materializing any open-period columns: strict datetime index, cumulator overrides
+    /// and dtypes belonging to `empty_data`, and open-period presence matching `has_rows`.
     /// Returns the forming period's start instant when `has_rows` holds.
     pub(crate) fn admit_restored_header(
         has_rows: bool,
@@ -289,6 +313,9 @@ impl TfState {
         let Some(tz) = main_tz else {
             return Err(refuse("its frame has no DatetimeIndex (without NaT, in time order)"));
         };
+        for name in cumulators.override_names() {
+            crate::timeframe::require_cumulator_column(name, empty_data.column_pos(name))?;
+        }
         cumulators.check(empty_data).map_err(pyerr)?;
         if has_open != has_rows {
             return Err(refuse("\"open\" must hold the forming period's bars exactly when the frame has rows"));
@@ -349,6 +376,11 @@ impl TfState {
                 data.names(), &data_dtypes, tz, time_frame, forming,
                 bars.names(), &open_dtypes, open_tz, open_ts.iter().copied(),
             )?;
+        }
+        let (tz, labels) = main_dt.expect("admit_restored_header required a strict DatetimeIndex");
+        Self::admit_labels(time_frame, tz, labels.iter().copied())?;
+        for name in frame.names().iter().filter(|name| frame.is_computed(name)) {
+            crate::timeframe::admit_cumulator_column(name, cumulators.has_assignment(name))?;
         }
         let open = open.map(OpenPeriod::new).transpose().map_err(pyerr)?;
         Ok(TfState { time_frame, cumulators, open, open_key: None, aggregate: None, fold_plan: None, refold_next })
@@ -838,7 +870,7 @@ mod tests {
             )
             .unwrap();
             let tf = TimeFrame::from_label("1h").unwrap();
-            let spec = AggSpec::from_assignments(volas_time::Agg::Last, Vec::new());
+            let spec = AggSpec::new(volas_time::Agg::Last, Vec::new());
             assert!(TfState::restored(&plain, tf, spec, None, false).is_err());
         });
     }

@@ -616,6 +616,12 @@ impl DataFrame {
         })
     }
 
+    /// Names of the cached columns whose values need refreshing.
+    #[doc(hidden)]
+    pub fn stale_computed_names(&self) -> impl Iterator<Item = &str> {
+        self.stale_metadata(None).map(|(name, _)| name.as_ref())
+    }
+
     /// Write rows `[from, from + len)` of the computed column `name` through `write`,
     /// then mark it valid through the last written row. The rows must lie inside the
     /// frame and, for a tracked column, start at or before its valid rows (a write past

@@ -2,7 +2,7 @@
 //! Terminal states need only the active stages. A boundary checkpoint has to
 //! stand in for rows a future stage could need, so it materializes their seeds.
 
-use crate::operands::Frame;
+use crate::operands::{Frame, Operands};
 use crate::types::{Ast, Continuation};
 use volas_core::Column;
 #[cfg(test)]
@@ -30,6 +30,19 @@ pub fn requires_prefix_checkpoint(node: &Ast) -> bool {
         Continuation::Chain(plan) => plan.nodes.iter().any(|node| own(node).is_some()),
         _ => own(node).is_some(),
     }
+}
+
+/// A failed node can request a restart only to recover a dormant MAVP stage.
+pub(super) fn needs_stage(df: Frame<'_>, node: &Ast, state: &[f64], rows: std::ops::Range<usize>) -> volas_core::Result<bool> {
+    let Some(mavp) = own(node) else { return Ok(false); };
+    let Continuation::Own(cmd) = node.continuation() else { unreachable!() };
+    let Some(state) = super::state::Node::read(state) else { return Ok(false); };
+    let cmd = bound(cmd);
+    let ops = Operands::rows(df, cmd.series, rows.start, rows.end);
+    let input = || -> volas_core::Result<bool> {
+        Ok(mavp.needs_stage(state.kernel, &ops.f64(0, "close")?, &ops.f64_required(1)?))
+    };
+    Ok(super::propagate_memory(input())?.unwrap_or(false))
 }
 
 /// Recover a newly selected stage while its input still lives in the frame.

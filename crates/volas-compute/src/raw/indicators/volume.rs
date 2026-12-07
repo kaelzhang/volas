@@ -215,7 +215,8 @@ pub fn adosc_resume(
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
     if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return None; }
-    if fast == 0 || slow == 0 || from == 0 || from > close.len() { return None; }
+    // Only the period-one oscillator has no warm-up rows in the resumed input.
+    if fast == 0 || slow == 0 || (from == 0 && fast.max(slow) != 1) || from > close.len() { return None; }
     let state = <&[f64; ScaledState::<3>::WORDS]>::try_from(state).ok()?;
     let mut a = Adosc(ScaledState::from_upper_state_in::<false>(state)?);
     let weights = adosc_weights(fast, slow);

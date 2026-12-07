@@ -62,7 +62,7 @@ fn checkpoint_allocation_failure_is_returned_by_append() {
         Some(Index::new(None, IndexKind::Datetime(vec![0, 1].into(), Tz::Utc)).unwrap()),
     )
     .unwrap();
-    let mut cum = Cumulator::new(TimeFrame::Sec1, AggSpec::from_assignments(Agg::Last, []));
+    let mut cum = Cumulator::new(TimeFrame::Sec1, AggSpec::new(Agg::Last, []));
     FAIL_SIZE.with(|n| n.set(Some(65_536)));
     FAIL_LARGE.with(|n| n.set(1));
     let result = cum.append(&fine);

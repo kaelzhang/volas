@@ -367,6 +367,11 @@ else:
 # --- 3. TimeFrame restoration TOCTOU eliminated at single owner --------------
 
 
+def _hourly_time_frame_state():
+    frame = volas.DataFrame({'close': [10.]}, index=[volas.Timestamp(0, tz='UTC')], time_frame='1h')
+    return frame.__reduce__()[1][0]['time_frame']
+
+
 class _MutatingStrSeq(collections.abc.Sequence):
     def __init__(self, items, trigger_pass, callback):
         self._items = items
@@ -403,7 +408,7 @@ def test_time_frame_toctou_str_column_pass2_mutation_rejected():
         ],
         'origin': 0, 'stale_by_write': False, 'lead_rows': 0, 'lead': [], 'computed': [],
         'time_frame': {
-            'label': '1h', 'default': 'last', 'cumulators': [], 'refold_next': False,
+            **_hourly_time_frame_state(),
             'open': {
                 'names': ['s', 'close'],
                 'index': {'kind': 'datetime', 'name': None, 'labels': open_ts, 'tz': 'UTC'},
@@ -416,15 +421,17 @@ def test_time_frame_toctou_str_column_pass2_mutation_rejected():
         volas_rs._unpickle(state)
 
 
-def test_time_frame_toctou_window_declared_mutation_rejected():
+@pytest.mark.parametrize('mutate_open', [False, True])
+def test_time_frame_toctou_window_declared_mutation_rejected(mutate_open):
     main_ts = np.array([0, HOUR_NS], dtype=np.int64)
     open_ts = np.array([HOUR_NS, HOUR_NS + 1], dtype=np.int64)
 
     def mutate_both():
         main_ts[0] = 123
-        main_ts[1] = 456
-        open_ts[0] = 999 * DAY_NS
-        open_ts[1] = 999 * DAY_NS + 1
+        if mutate_open:
+            main_ts[1] = 456
+            open_ts[0] = 999 * DAY_NS
+            open_ts[1] = 999 * DAY_NS + 1
 
     df = volas.DataFrame(
         {'close': [10.0, 20.0]},
@@ -438,7 +445,7 @@ def test_time_frame_toctou_window_declared_mutation_rejected():
         **base_st,
         'index': {'kind': 'datetime', 'name': None, 'labels': main_ts, 'tz': 'UTC'},
         'time_frame': {
-            'label': '1h', 'default': 'last', 'cumulators': [], 'refold_next': False,
+            **_hourly_time_frame_state(),
             'open': {
                 'names': ['close'],
                 'index': {'kind': 'datetime', 'name': None, 'labels': open_ts, 'tz': 'UTC'},
@@ -450,7 +457,8 @@ def test_time_frame_toctou_window_declared_mutation_rejected():
             'declared': _MutatingStrSeq(['ema:2'], 1, mutate_both),
         },
     }
-    with pytest.raises(ValueError, match='"open" holds other bars than the forming period'):
+    error = '"open" holds other bars than the forming period' if mutate_open else 'not a period start'
+    with pytest.raises(ValueError, match=error):
         volas_rs._unpickle(state)
 
 
@@ -473,7 +481,7 @@ def test_time_frame_toctou_open_str_column_mutation_rejected():
         ],
         'origin': 0, 'stale_by_write': False, 'lead_rows': 0, 'lead': [], 'computed': [],
         'time_frame': {
-            'label': '1h', 'default': 'last', 'cumulators': [], 'refold_next': False,
+            **_hourly_time_frame_state(),
             'open': {
                 'names': ['s', 'close'],
                 'index': {'kind': 'datetime', 'name': None, 'labels': open_ts, 'tz': 'UTC'},

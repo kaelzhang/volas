@@ -564,7 +564,7 @@ fn lead_before_bytes_covers_older_lead_missing_cols_and_raw_checkpoints() {
     raw_frame.set_computed("ema_pad", Arc::new(()), reach_car).unwrap();
     raw_frame.set_computed("ema_exact", Arc::new(()), reach_car).unwrap();
     let mut cont = raw_frame.continuation().unwrap();
-    cont.computed[0].since = 0;
+    cont.computed[0].since = 2;
     cont.computed[0].checkpoint = Some(Checkpoint::with_raw(
         5,
         4,

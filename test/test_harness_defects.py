@@ -311,11 +311,16 @@ def test_a_recursive_composite_continues_across_a_slice():
                           np.asarray(_frame(cols, 0, 31)['close+kama:3@open'])[-1:])
 
 
-def test_a_one_sample_bollinger_band_is_the_value_itself():
+def test_bollinger_lower_band_requires_two_samples():
     rng = np.random.default_rng(0)
     c = 100 + np.cumsum(rng.standard_normal(500))
-    band = np.asarray(volas.DataFrame({'close': c})['boll.lower:1'], float)
-    assert np.nanmax(np.abs(band - c)) <= 1e-9 * np.max(np.abs(c))
+    frame = volas.DataFrame({'close': c})
+    with pytest.raises(volas.DirectiveValueError, match='argument #0 must be an integer >= 2'):
+        frame['boll.lower:1']
+    windows = np.lib.stride_tricks.sliding_window_view(c, 2)
+    expected = windows.mean(axis=1) - 2 * windows.std(axis=1)
+    band = np.asarray(frame['boll.lower:2'], float)
+    np.testing.assert_allclose(band[1:], expected, rtol=1e-9, atol=0)
 
 
 @pytest.mark.parametrize('directive', ['ultosc:29', 'ultosc:7,30,10', 'ultosc:20,5,3'])

@@ -35,7 +35,9 @@
 //!   reading), `valid_rows`, `since`, `first_present`, `state` (`(row, words)`),
 //!   `state_before_last`, `checkpoint` (`at`, `state`, `raw_rows`, `raw`) and `lost`: the core
 //!   frame's [`Continuation`];
-//! - `"time_frame"`: `None`, or `label`, `default` / `cumulators` (the aggregators),
+//! - `"time_frame"`: `None`, or `label`, `default`, `ohlcv_defaults` (a required bool),
+//!   `cumulators` (all effective assignments, including each OHLCV name when the
+//!   flag is true),
 //!   `open` (the open period's fine bars: `names`, `columns`, `index`) and
 //!   `refold_next`;
 //! - `"window"`: `None`, or `window`, `max_lookback` and `declared`.
@@ -378,10 +380,11 @@ impl PyDataFrame {
         let time_frame = match &self.tf {
             Some(tf) => {
                 let (frame, cumulators, open, refold_next) = tf.carried();
-                let (default, by_name) = cumulators.assignments();
+                let (default, ohlcv_defaults, by_name) = cumulators.assignments();
                 let held = PyDict::new(py);
                 held.set_item("label", frame.label())?;
                 held.set_item("default", default.name())?;
+                held.set_item("ohlcv_defaults", ohlcv_defaults)?;
                 held.set_item("cumulators", by_name.into_iter().map(|(name, agg)| (name, agg.name())).collect::<Vec<_>>())?;
                 let bars = match open {
                     Some(bars) => {
@@ -513,19 +516,20 @@ impl PyDataFrame {
                             "the time_frame state is not the frame's own: duplicate cumulator for {col_str:?}"
                         )));
                     }
+                    crate::timeframe::admit_cumulator_column(col_str, computed_names.contains(col_str))?;
                     by_name.push((col_str.to_owned(), agg(agg_py.to_str()?)?));
                 }
                 let default_py: Bound<'_, PyString> = entry(held, "default")?.extract()?;
-                let cumulators = volas_time::AggSpec::from_assignments(
-                    agg(default_py.to_str()?)?,
-                    by_name,
-                );
+                let ohlcv_defaults = entry(held, "ohlcv_defaults")?.extract()?;
+                let cumulators = volas_time::AggSpec::from_assignments((
+                    agg(default_py.to_str()?)?, ohlcv_defaults, by_name,
+                )).map_err(pyerr)?;
                 let label_py: Bound<'_, PyString> = entry(held, "label")?.extract()?;
                 let tf_frame = volas_time::TimeFrame::from_label(label_py.to_str()?).map_err(pyerr)?;
                 let refold_next: bool = entry(held, "refold_next")?.extract()?;
                 let open_obj = entry(held, "open")?;
                 let has_open = !open_obj.is_none();
-                let (main_tz, main_last_ns) = match frame_plan.index().datetime_meta() {
+                let (main_tz, main_last_ns) = match frame_plan.index().admit_tf_labels(tf_frame)? {
                     Some((tz, last)) => (Some(tz), last),
                     None => (None, None),
                 };

@@ -265,16 +265,15 @@ impl DataFrame {
                     if point.state.as_deref().is_some_and(|words| !admits(&directive, Carried::State(words))) {
                         return Err(field("checkpoint.state"));
                     }
-                    // structural checks on raw rows: alike, no more than the history up to
-                    // `point.at`, of distinct data columns, compatible with the visible column,
+                    // Structural checks on raw rows: they cover the full history up to
+                    // `point.at`, use distinct data columns and agree with the visible column,
                     // the lead, and every other retained raw checkpoint; semantic admission
                     // (state vs raw, exact columns read) lives in `admits`
                     let structural = match point.state {
                         Some(_) => point.raw_rows == 0 && point.raw.is_empty(),
                         None => {
                             let mut seen = HashSet::with_capacity(point.raw.len());
-                            point.raw_rows > 0
-                                && point.raw_rows <= point.at - column.since + 1
+                            point.raw_rows == point.at - column.since + 1
                                 && point.raw.iter().all(|(col_name, col)| {
                                     col.len() == point.raw_rows
                                         && data.contains(col_name)
@@ -400,7 +399,7 @@ mod tests {
         // The three retained rows for each input distinguish which column is released.
         let peer = Column::f64(vec![17.0, 18.0, 19.0]);
         carried.lead.push(("peer".into(), peer.clone()));
-        let checkpoint = Checkpoint::with_raw(3, 2, vec![("peer".into(), Column::f64(vec![18.0, 19.0]))]);
+        let checkpoint = Checkpoint::with_raw(3, 4, vec![("peer".into(), Column::f64(vec![16.0, 17.0, 18.0, 19.0]))]);
         carried.computed[0].checkpoint = Some(checkpoint.clone());
         let mut df = source.with_continuation(carried, |_| Ok((directive(), reach(2))), admit).unwrap();
         mark_role_change(&mut df, install).unwrap();
@@ -427,7 +426,7 @@ mod tests {
     }
 
     fn refuses_a_retained_raw_operand_atomically(install: bool) {
-        let mut carried = with_checkpoint(3, vec![("x".into(), Column::f64(vec![2.0, 3.0]))]);
+        let mut carried = with_checkpoint(3, vec![("x".into(), Column::f64(vec![0.0, 1.0, 2.0, 3.0]))]);
         // No lead can mask a failure caused by the checkpoint itself.
         carried.lead_rows = 0;
         carried.lead.clear();
@@ -625,12 +624,13 @@ mod tests {
             (8, vec![], "checkpoint.at"),
             (usize::MAX, vec![], "checkpoint.at"),
             (3, vec![("x".into(), rows(5))], "checkpoint.raw"),
-            (3, vec![("x".into(), rows(2)), ("x".into(), rows(1))], "checkpoint.raw"),
+            (3, vec![("x".into(), rows(2))], "checkpoint.raw"),
+            (3, vec![("x".into(), rows(4)), ("x".into(), rows(1))], "checkpoint.raw"),
             // the raw rows of data columns: each once, of a dtype its column continues
-            (3, vec![("x".into(), rows(2)), ("x".into(), rows(2))], "checkpoint.raw"),
-            (3, vec![("m".into(), rows(2))], "checkpoint.raw"),
-            (3, vec![("absent".into(), rows(2))], "checkpoint.raw"),
-            (3, vec![("x".into(), Column::str_with(vec!["a".to_string(); 2], crate::Validity::dense()).unwrap())], "checkpoint.raw"),
+            (3, vec![("x".into(), rows(4)), ("x".into(), rows(4))], "checkpoint.raw"),
+            (3, vec![("m".into(), rows(4))], "checkpoint.raw"),
+            (3, vec![("absent".into(), rows(4))], "checkpoint.raw"),
+            (3, vec![("x".into(), Column::str_with(vec!["a".to_string(); 4], crate::Validity::dense()).unwrap())], "checkpoint.raw"),
         ] {
             let error = read(with_checkpoint(at, raw)).unwrap_err();
             assert!(matches!(&error, VolasError::Value(why) if why.contains(&format!("\"{field}\" of the cached column \"m\""))), "{error}");
@@ -643,9 +643,9 @@ mod tests {
         let df = continued();
         let bind = |_: &str| Ok((directive(), reach(2)));
         for (raw, visible, accepted) in [
-            (Column::i64(vec![inexact; 2]), Column::f64(vec![1.; 4]), false),
-            (Column::f64(vec![1.; 2]), Column::i64(vec![inexact; 4]), false),
-            (Column::i64(vec![inexact; 2]), Column::i64(vec![inexact; 4]), true),
+            (Column::i64(vec![inexact; 4]), Column::f64(vec![1.; 4]), false),
+            (Column::f64(vec![1.; 4]), Column::i64(vec![inexact; 4]), false),
+            (Column::i64(vec![inexact; 4]), Column::i64(vec![inexact; 4]), true),
         ] {
             let mut frame = rebuilt(&df);
             frame.set_column("x", visible).unwrap();
@@ -743,28 +743,28 @@ mod tests {
 
         // Both cross-conflict directions between lead and checkpoint.raw (f64 and f32) are refused.
         for (lead_col, raw_col) in [
-            (Column::i64(vec![inexact; 2]), Column::f64(vec![1.0; 2])),
-            (Column::f64(vec![1.0; 2]), Column::i64(vec![inexact; 2])),
-            (Column::f32(vec![1.0; 2]), Column::i64(vec![inexact; 2])),
+            (Column::i64(vec![inexact; 2]), Column::f64(vec![1.0; 4])),
+            (Column::f64(vec![1.0; 2]), Column::i64(vec![inexact; 4])),
+            (Column::f32(vec![1.0; 2]), Column::i64(vec![inexact; 4])),
         ] {
             let mut bad = template.clone();
             bad.lead_rows = 2;
             bad.lead = vec![("x".into(), lead_col)];
-            bad.computed[0].checkpoint = Some(Checkpoint::with_raw(3, 2, vec![("x".into(), raw_col)]));
+            bad.computed[0].checkpoint = Some(Checkpoint::with_raw(3, 4, vec![("x".into(), raw_col)]));
             let error = base_frame().with_continuation(bad, bind, admit).unwrap_err();
             assert!(matches!(&error, VolasError::Value(why) if why.contains("\"checkpoint.raw\" of")), "{error}");
         }
 
         // Cross-conflict between two raw checkpoints on the same column (with empty lead) is refused.
         for (raw0, raw1) in [
-            (Column::i64(vec![inexact; 2]), Column::f64(vec![1.0; 2])),
-            (Column::f64(vec![1.0; 2]), Column::i64(vec![inexact; 2])),
+            (Column::i64(vec![inexact; 4]), Column::f64(vec![1.0; 4])),
+            (Column::f64(vec![1.0; 4]), Column::i64(vec![inexact; 4])),
         ] {
             let mut bad = template.clone();
             bad.lead_rows = 0;
             bad.lead.clear();
-            bad.computed[0].checkpoint = Some(Checkpoint::with_raw(3, 2, vec![("x".into(), raw0)]));
-            bad.computed[1].checkpoint = Some(Checkpoint::with_raw(3, 2, vec![("x".into(), raw1)]));
+            bad.computed[0].checkpoint = Some(Checkpoint::with_raw(3, 4, vec![("x".into(), raw0)]));
+            bad.computed[1].checkpoint = Some(Checkpoint::with_raw(3, 4, vec![("x".into(), raw1)]));
             let error = base_frame().with_continuation(bad, bind, admit).unwrap_err();
             assert!(matches!(&error, VolasError::Value(why) if why.contains("\"checkpoint.raw\" of")), "{error}");
         }
@@ -785,13 +785,13 @@ mod tests {
 
         // All-integer (with inexact i64) and exact-i64 + float combinations remain admitted.
         for (lead_col, raw_col) in [
-            (Column::i64(vec![inexact; 2]), Column::i64(vec![inexact; 2])),
-            (Column::i64(vec![1, 2]), Column::f64(vec![1.0; 2])),
+            (Column::i64(vec![inexact; 2]), Column::i64(vec![inexact; 4])),
+            (Column::i64(vec![1, 2]), Column::f64(vec![1.0; 4])),
         ] {
             let mut ok = template.clone();
             ok.lead_rows = 2;
             ok.lead = vec![("x".into(), lead_col)];
-            ok.computed[0].checkpoint = Some(Checkpoint::with_raw(3, 2, vec![("x".into(), raw_col)]));
+            ok.computed[0].checkpoint = Some(Checkpoint::with_raw(3, 4, vec![("x".into(), raw_col)]));
             assert!(base_frame().with_continuation(ok, bind, admit).is_ok());
         }
     }

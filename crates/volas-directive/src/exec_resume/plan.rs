@@ -181,7 +181,13 @@ impl DirectiveExecPlan {
     }
 
     pub(crate) fn execution(df: Frame<'_>, node: &Ast, rows: usize, mode: ExecMode) -> Result<AdmittedWorkspace> {
-        Self::prepare(Some(df), node, rows, mode, AnchorPlan::default(), 0)
+        Self::execution_with_resident(df, node, rows, mode, 0)
+    }
+
+    pub(crate) fn execution_with_resident(
+        df: Frame<'_>, node: &Ast, rows: usize, mode: ExecMode, resident: u128,
+    ) -> Result<AdmittedWorkspace> {
+        Self::prepare(Some(df), node, rows, mode, AnchorPlan::default(), resident)
             .admit(&mut MemoryBudget::host_default(), None::<std::iter::Empty<usize>>)
             .map(|plan| plan.storage)
     }

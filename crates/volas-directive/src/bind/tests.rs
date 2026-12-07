@@ -276,3 +276,24 @@ fn unchanged_data_identity_borrows_schema_label() {
         assert_eq!(canonical.as_ptr(), name.as_ptr(), "allocated unchanged identity: {name}");
     }
 }
+
+#[test]
+fn candle_argument_errors_use_the_requested_namespace() {
+    for name in ["cdl", "style"] {
+        let directive = format!("{name}.darkcloudcover:-1");
+        let error = parse(&directive).unwrap_err().to_string();
+        assert!(error.contains(&format!("{name}: argument #0")), "{error}");
+    }
+}
+
+#[test]
+fn bollinger_bands_and_width_require_at_least_two_rows() {
+    for name in ["boll.upper", "boll.lower", "bbw"] {
+        let error = parse(&format!("{name}:1")).unwrap_err().to_string();
+        assert!(error.contains("argument #0 must be an integer >= 2"), "{error}");
+        for suffix in [":2", ":20", ""] {
+            assert!(parse(&format!("{name}{suffix}")).is_ok());
+        }
+    }
+    assert!(parse("boll:1").is_ok());
+}

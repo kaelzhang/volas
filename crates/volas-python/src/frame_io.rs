@@ -269,13 +269,6 @@ impl PyDataFrame {
     ) -> PyResult<Bound<'py, PyAny>> {
         let node = parse(directive).map_err(directive_err)?;
         let col = self.evaluate(&*self.binding_frame()?, &node, directive)?;
-        let col = match &self.window {
-            Some(_) => {
-                let (start, len) = self.logical_range();
-                col.slice(start, start + len).map_err(pyerr)?
-            }
-            None => col,
-        };
         if dtype.is_none() && na_value.is_none() {
             return column_into_numpy(py, col, directive); // the fresh result, moved without a copy
         }

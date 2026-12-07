@@ -102,11 +102,10 @@ pub(crate) fn bind_command_node(
     args: &[Option<String>],
     series: &[Cst],
 ) -> Result<Command<Bound>> {
-    let name = normalize(name);
-    let name = name.as_ref();
-    let sub = canon_sub(name, sub);
+    let canonical = normalize(name);
+    let sub = canon_sub(&canonical, sub);
     let sub = sub.as_deref();
-    let spec = spec_of(name, sub)?;
+    let spec = spec_of(&canonical, sub)?;
     check_counts(name, &spec, args.len(), series.len())?;
 
     // One pass over the spec: parse-and-check a supplied token, or take the
@@ -122,14 +121,14 @@ pub(crate) fn bind_command_node(
         };
         bound.push(value);
     }
-    bind_cross_args(name, &bound)?;
+    bind_cross_args(&canonical, &bound)?;
     if let Some(i) = (0..spec.series.len()).find(|&i| spec.series[i].is_empty() && !filled(series, i)) {
         return Err(VolasError::Value(format!("{name}: series argument #{i} is required")));
     }
 
     let series = series.iter().map(bind_node).collect::<Result<Vec<_>>>()?;
     Ok(Command {
-        name: name.to_string(),
+        name: canonical.into_owned(),
         sub: sub.map(str::to_string),
         args: Bound { values: bound.into_boxed_slice(), spec, bare: None, slot: None },
         series,

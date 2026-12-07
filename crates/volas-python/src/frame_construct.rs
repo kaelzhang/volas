@@ -234,10 +234,10 @@ impl PyDataFrame {
     /// Returns:
     ///     bool
     #[getter]
-    pub(crate) fn ready(&self) -> bool {
+    pub(crate) fn ready(&self) -> PyResult<bool> {
         match &self.window {
             Some(w) => self.warmed(w),
-            None => true,
+            None => Ok(true),
         }
     }
 

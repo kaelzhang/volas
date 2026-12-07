@@ -790,3 +790,20 @@ def test_lead_rows_admission_rejects_invalid_and_mismatched_extents():
 
 
 
+
+
+@pytest.mark.parametrize('keep', [1, 5, 12])
+def test_raw_checkpoint_must_cover_the_entire_history_from_since(keep):
+    frame = DataFrame({'close': np.arange(40, dtype=float)}, window=5, max_lookback=['ema:5'])
+    frame.fulfill()
+    loader, (snapshot,) = frame.__reduce__()
+    computed = snapshot['computed'][0]
+    at = computed['checkpoint']['at']
+    assert keep < at + 1
+    computed['state'] = computed['state_before_last'] = None
+    computed['checkpoint'] = {
+        'at': at, 'state': None, 'raw_rows': keep,
+        'raw': [('close', ('float64', np.arange(at - keep + 1, at + 1, dtype=float), None))],
+    }
+    with pytest.raises(ValueError, match=r'checkpoint.raw.*ema:5'):
+        loader(snapshot)

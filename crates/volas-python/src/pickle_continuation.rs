@@ -118,7 +118,7 @@ impl<'py> RawPlan<'py> {
         has_state: bool,
         raw_rows: usize,
         column: &str,
-        max_rows: usize,
+        prefix_rows: usize,
         history_dtypes: &mut HashMap<&str, DType>,
         budget: &mut PickleBudget,
     ) -> PyResult<Self> {
@@ -140,7 +140,7 @@ impl<'py> RawPlan<'py> {
                 }
             };
         }
-        if raw_rows == 0 || raw_rows > max_rows {
+        if raw_rows != prefix_rows {
             return Err(refuse());
         }
         let Some(mut expected) = volas_directive::exec::checkpoint_raw_columns(node) else {

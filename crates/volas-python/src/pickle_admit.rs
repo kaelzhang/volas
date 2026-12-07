@@ -548,7 +548,7 @@ enum IndexPlanKind<'py> {
     Ready(Index),
     Int64 { name: Option<Bound<'py, PyString>>, array: Bound<'py, PyAny>, len: usize },
     Str { name: Option<Bound<'py, PyString>>, scan: StrScan<'py> },
-    Datetime { name: Option<Bound<'py, PyString>>, array: Bound<'py, PyAny>, len: usize, tz: Tz, last_ns: Option<i64> },
+    Datetime { name: Option<Bound<'py, PyString>>, array: Bound<'py, PyAny>, len: usize, tz: Tz },
 }
 
 fn owned_opt_str(name: Option<Bound<'_, PyString>>) -> PyResult<Option<String>> {
@@ -648,8 +648,7 @@ impl<'py> IndexPlan<'py> {
                     Index::new(None, IndexKind::Datetime(first_bad.into(), tz.clone()))
                         .map_err(pyerr)?;
                 }
-                let last_ns = len.checked_sub(1).map(|last| view.get(last));
-                Ok(IndexPlan(IndexPlanKind::Datetime { name, array, len, tz, last_ns }))
+                Ok(IndexPlan(IndexPlanKind::Datetime { name, array, len, tz }))
             }
             other => Err(malformed(&format!("index kind {other:?}"))),
         }
@@ -663,11 +662,16 @@ impl<'py> IndexPlan<'py> {
         }
     }
 
-    /// Strict datetime zone and last instant when this index is a `DatetimeIndex`.
-    pub(crate) fn datetime_meta(&self) -> Option<(&Tz, Option<i64>)> {
+    /// Validate the main frame's period labels without copying them.
+    pub(crate) fn admit_tf_labels(&self, time_frame: volas_time::TimeFrame) -> PyResult<Option<(&Tz, Option<i64>)>> {
         match &self.0 {
-            IndexPlanKind::Datetime { tz, last_ns, .. } => Some((tz, *last_ns)),
-            _ => None,
+            IndexPlanKind::Datetime { array, len, tz, .. } => {
+                let view = NumpyView::<i64>::inspect(array)?
+                    .ok_or_else(|| malformed("the index labels are not a 1-D int64 array"))?;
+                require_unchanged(view.len(), *len)?;
+                Ok(Some((tz, TfState::admit_labels(time_frame, tz, view.iter())?)))
+            }
+            _ => Ok(None),
         }
     }
 

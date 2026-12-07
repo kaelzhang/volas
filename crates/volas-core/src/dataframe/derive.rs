@@ -307,13 +307,42 @@ impl DataFrame {
         self.derive_slice(start, end, Derivation::Continue)
     }
 
+    /// Materialize scratch rows for a directive and report their cost while still live.
+    #[doc(hidden)]
+    pub fn slice_data_for_execution(
+        &self, start: usize, end: usize, workspace: Option<crate::materialization::AdmittedWorkspace>, resident: u128,
+    ) -> Result<(DataFrame, u128)> {
+        let start = start.min(self.height);
+        let end = end.max(start).min(self.height);
+        let (columns, index, bytes) = self.slice_columns_in(&self.columns, start, end, workspace, resident)?;
+        let mut frame = self.same_schema(columns, index, Derivation::Continue.origin(self, start));
+        frame.stale_by = self.stale_by;
+        Ok((frame, bytes))
+    }
+
     fn slice_columns_and_index(&self, columns: &[Column], start: usize, end: usize) -> Result<(Vec<Column>, Index)> {
+        let (columns, index, _) = self.slice_columns_in(columns, start, end, None, 0)?;
+        Ok((columns, index))
+    }
+
+    fn slice_columns_in(
+        &self, columns: &[Column], start: usize, end: usize,
+        workspace: Option<crate::materialization::AdmittedWorkspace>, resident: u128,
+    ) -> Result<(Vec<Column>, Index, u128)> {
         let mut mat = crate::MaterializationPlan::new("frame slice bytes", end - start);
         let plan = SliceStorage::new(columns, &self.index, start, end, &mut mat);
-        let mut admitted = mat.admit(&mut crate::MemoryBudget::host_default())?;
-        let out = plan.execute(&mut admitted)?;
+        let bytes = mat.peak_bytes();
+        let mut admitted = match workspace {
+            Some(workspace) => mat.admit_in_workspace(workspace, resident)?,
+            None => {
+                let mut budget = crate::MemoryBudget::host_default();
+                budget.charge_persistent(end - start, resident, "frame slice bytes")?;
+                mat.admit(&mut budget)?
+            }
+        };
+        let (columns, index) = plan.execute(&mut admitted)?;
         admitted.finish();
-        Ok(out)
+        Ok((columns, index, bytes))
     }
 
     /// Plan an owned new-series slice inside a larger materialization.

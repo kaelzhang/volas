@@ -484,12 +484,21 @@ impl PyDataFrame {
         storage: &str,
     ) -> PyResult<Computed> {
         let bound = node.as_ref();
-        let (col, state, before, anchors) =
-            volas_directive::exec::execute_for_live_cache(frame, bound, 0)
-                .map_err(value_err)?;
+        let reach = volas_directive::lookback::reach(bound);
+        let start = if reach.history == volas_core::History::Window { self.retained_start() } else { 0 };
+        let retained = (start > 0).then(|| frame.slice_data_for_execution(start, frame.height(), None, 0))
+            .transpose().map_err(pyerr)?;
+        let (input, resident) = retained.as_ref().map_or((frame, 0), |(input, bytes)| (input, *bytes));
+        let (mut col, state, before, anchors) =
+            volas_directive::exec::execute_for_live_cache(input, bound, resident).map_err(value_err)?;
+        drop(retained);
+        if start > 0 {
+            let endpoints = [&state, &before].into_iter().flatten().map(|state| state.allocated_bytes()).sum();
+            col = col.prepend_missing(start, endpoints).map_err(pyerr)?;
+        }
         Ok(Computed {
             canonical: storage.to_string(),
-            reach: volas_directive::lookback::reach(bound),
+            reach,
             directive: node.clone(),
             col,
             state,
@@ -585,7 +594,18 @@ impl PyDataFrame {
     ) -> PyResult<Column> {
         let bound = Self::bind(frame, node, directive)?;
         self.admit_bound(&bound, directive)?;
-        execute(frame, &bound).map_err(value_err)
+        let start = self.retained_start();
+        let col = if start == 0 {
+            execute(frame, &bound)
+        } else {
+            let (retained, resident) = frame.slice_data_for_execution(start, frame.height(), None, 0).map_err(pyerr)?;
+            volas_directive::exec::execute_with_resident(&retained, &bound, resident)
+        }.map_err(value_err)?;
+        let (visible_start, len) = self.logical_range();
+        if self.window.is_some() {
+            return col.slice(visible_start - start, visible_start - start + len).map_err(pyerr);
+        }
+        Ok(col)
     }
 
     /// Bind a new directive (`directive` as written, parsed to `node`) against `frame`:
@@ -604,6 +624,68 @@ impl PyDataFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_open_period_projection_does_not_publish_refreshed_columns() {
+        use pyo3::types::PyList;
+        use std::mem::{align_of, size_of};
+
+        const FINE_ROWS: usize = 137;
+        const SECOND: i64 = 1_000_000_000;
+        let bars = |times: Vec<i64>| {
+            let close = Column::f64((1..=times.len()).map(|n| n as f64).collect());
+            let index = Index::new(None, volas_core::IndexKind::Datetime(times.into(), volas_core::Tz::Utc)).unwrap();
+            DataFrame::new(vec!["close".into()], vec![close], Some(index)).unwrap()
+        };
+
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let inner = bars(vec![0, 300 * SECOND, 600 * SECOND]);
+            let tf = crate::frame_tf::TfState::seeded(
+                volas_time::TimeFrame::from_label("5m").unwrap(), volas_time::AggSpec::ohlcv(), &inner,
+            ).unwrap();
+            let mut source = PyDataFrame::from_parts(inner, Some(Box::new(tf)), None);
+            let names = ["ema:2", "close>0"];
+            source.project(&names.map(str::to_owned)).unwrap();
+            source.append_rows(&bars((0..FINE_ROWS as i64).map(|i| (900 + i) * SECOND).collect())).unwrap();
+            let inner = source.inner.clone();
+            let before = inner.continuation().unwrap();
+            assert_eq!(before.computed.iter().map(|col| col.valid_rows).collect::<Vec<_>>(), [3, 3]);
+
+            let mut control = source.copy().unwrap();
+            control.project(&names.map(str::to_owned)).unwrap();
+            assert!(control.inner.continuation().unwrap().computed.iter().all(|col| col.valid_rows == 4));
+
+            let original_open = source.tf.as_ref().unwrap().carried().2.unwrap().clone();
+            assert_eq!(original_open.height(), FINE_ROWS);
+            let keys = PyList::new(py, names).unwrap();
+            let df = Py::new(py, source).unwrap();
+            let df = df.bind(py);
+            let revision = df.borrow().revision();
+            for constructor in [false, true] {
+                // These floats are created for the EMA column in the projected open
+                // period, after both coarse columns have been refreshed.
+                let (error, fired) = crate::entry_budget::refuse_next_layout(
+                    FINE_ROWS * size_of::<f64>(), align_of::<f64>(), || {
+                        if constructor {
+                            PyDataFrame::new(df.as_any(), Some(keys.as_any()), None, None, None, None, None, None)
+                                .err().expect("constructor must refuse the allocation")
+                        } else {
+                            df.get_item(&keys).unwrap_err()
+                        }
+                    },
+                );
+                assert!(fired);
+                assert!(error.is_instance_of::<pyo3::exceptions::PyMemoryError>(py), "{error}");
+                assert!(error.to_string().contains("open period bytes"), "{error}");
+                let after = df.borrow();
+                assert_eq!(after.revision(), revision);
+                assert!(after.inner.equals(&inner));
+                assert_eq!(after.inner.continuation().unwrap(), before);
+                assert!(after.tf.as_ref().unwrap().carried().2.unwrap().equals(&original_open));
+            }
+        });
+    }
 
     #[test]
     fn cache_keeps_colliding_data_alias_detached() {

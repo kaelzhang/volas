@@ -279,10 +279,13 @@ impl PyDataFrame {
     pub(crate) fn require_fresh(&self) -> PyResult<()> {
         match self.inner.stale_cause() {
             None => Ok(()),
-            Some(cause) => Err(PyValueError::new_err(format!(
-                "frame has stale computed (directive) columns after {cause}; call fulfill() \
-                 before a bulk or positional read or write"
-            ))),
+            Some(cause) => {
+                let names = std::fmt::from_fn(|f| f.debug_list().entries(self.inner.stale_computed_names()).finish());
+                Err(PyValueError::new_err(format!(
+                    "frame has stale computed (directive) columns after {cause}: {names}; call fulfill() \
+                     before a bulk or positional read or write, or remove a failing column with drop(axis=1)"
+                )))
+            }
         }
     }
 

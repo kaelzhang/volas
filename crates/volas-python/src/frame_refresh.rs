@@ -123,6 +123,17 @@ impl PyDataFrame {
         mut has_state: bool,
     ) -> PyResult<()> {
         let origin = self.inner.origin();
+        if self.window.is_some()
+            && matches!(reach.history, volas_core::History::Window | volas_core::History::Accumulator)
+        {
+            let retained = self.retained_start();
+            if since < origin + retained && vr < retained.saturating_add(reach.lead()) {
+                // The stale cursor still refers to rows before the retained margin.
+                // Restart finite windows at that margin. Discarded rows cannot
+                // poison any value the frame is still able to show or continue.
+                return self.refresh_retained_window(name, node, vr, retained, height);
+            }
+        }
         // The snapshot already checked this cursor while borrowing its metadata.
         // Only a replay or step needs to borrow the state words again.
         let can_resume = warm && vr >= node.resume_inputs();
@@ -217,6 +228,25 @@ impl PyDataFrame {
             }
         }
         self.recompute_stale(name, node, Stale { reach, vr, since, warm }, height)
+    }
+
+    fn refresh_retained_window(&mut self, name: &str, node: &Ast, vr: usize, start: usize, height: usize) -> PyResult<()> {
+        let resident = self.inner.computed_state_bytes(name);
+        let retained = (start > 0).then(|| self.inner.slice_data_for_execution(start, height, None, resident))
+            .transpose().map_err(pyerr)?;
+        let (input, bytes) = retained.as_ref().map_or((&self.inner, 0), |(input, bytes)| (input, *bytes));
+        let (mut values, state, before, _) = volas_directive::exec::execute_for_live_cache(input, node, resident.saturating_add(bytes))
+            .map_err(value_err)?;
+        drop(retained);
+        if vr < start {
+            let endpoints: u128 = [&state, &before].into_iter().flatten().map(|state| state.allocated_bytes()).sum();
+            values = values.prepend_missing(start - vr, resident.saturating_add(endpoints)).map_err(pyerr)?;
+        } else {
+            values = values.slice(vr - start, values.len()).map_err(pyerr)?;
+        }
+        self.inner.update_computed_tail(name, vr, &values).map_err(pyerr)?;
+        self.inner.set_computed_buffers(name, state, before);
+        Ok(())
     }
 
     // A lazy selection recovers its state once. Its replay buffers must not
