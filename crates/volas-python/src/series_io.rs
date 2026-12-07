@@ -133,11 +133,12 @@ impl PySeries {
 
     /// `{label: value}` (pandas `to_dict`); a missing value is `volas.NA`.
     pub(crate) fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        // A dict entry is a hash, a key and a value pointer, kept at most two
-        // thirds full, beside one sparse index slot.
-        self.admit_labelled_objects(DICT_ENTRY, "dict cells")?;
+        let n = self.inner.len();
+        let objects = self.labelled_objects(py)?;
+        let unicode = matches!(self.inner.index().kind(), volas_core::IndexKind::Str(_));
+        crate::pyheap::admit_objects(n, crate::pyheap::dict_peak(n, objects, unicode), "dict cells")?;
         let d = PyDict::new(py);
-        for i in 0..self.inner.len() {
+        for i in 0..n {
             d.set_item(
                 label_to_py(py, self.inner.index(), i)?,
                 scalar_to_py(py, self.inner.data(), i)?,
@@ -148,26 +149,26 @@ impl PySeries {
 
     /// `[(label, value), ...]` (pandas `items()`, materialised).
     pub(crate) fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        // A `(label, value)` tuple object, its pair in the vector and the list slot.
-        self.admit_labelled_objects(TUPLE_PAIR + 2 * size_of::<usize>() as u128 + size_of::<usize>() as u128, "item cells")?;
-        let pairs: Vec<(Py<PyAny>, Py<PyAny>)> = (0..self.inner.len())
-            .map(|i| {
-                Ok((
-                    label_to_py(py, self.inner.index(), i)?,
-                    scalar_to_py(py, self.inner.data(), i)?,
-                ))
-            })
-            .collect::<PyResult<_>>()?;
-        PyList::new(py, pairs)
+        let n = self.inner.len();
+        // The labels, the values, a `(label, value)` tuple per row and the list.
+        let containers = n as u128 * (crate::pyheap::TUPLE_PAIR + crate::pyheap::POINTER);
+        crate::pyheap::admit_objects(n, self.labelled_objects(py)? + containers, "item cells")?;
+        let list = placeholder_list(py, n)?;
+        for i in 0..n {
+            let pair = (label_to_py(py, self.inner.index(), i)?, scalar_to_py(py, self.inner.data(), i)?);
+            list.set_item(i, pair)?;
+        }
+        Ok(list)
     }
 
     pub(crate) fn to_list<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        // The cell objects, the item vector and the list.
-        admit_cell_objects(self.inner.data(), 2, "list cells")?;
-        let items: Vec<Py<PyAny>> = (0..self.inner.len())
-            .map(|i| scalar_to_py(py, self.inner.data(), i))
-            .collect::<PyResult<_>>()?;
-        PyList::new(py, items)
+        // The cell objects and the list's one pointer per cell.
+        admit_cell_objects(py, self.inner.data(), 1, "list cells")?;
+        let list = placeholder_list(py, self.inner.len())?;
+        for i in 0..self.inner.len() {
+            list.set_item(i, scalar_to_py(py, self.inner.data(), i)?)?;
+        }
+        Ok(list)
     }
 
     /// Same labels, dtype and values (NaN equals NaN); names and display zones
@@ -180,18 +181,15 @@ impl PySeries {
     }
 }
 
-/// The bytes of one dict entry (see `to_dict`).
-const DICT_ENTRY: u128 = 3 * 8 * 3 / 2 + 8;
-/// The bytes of one two-item tuple object.
-const TUPLE_PAIR: u128 = 56;
-
 impl PySeries {
-    /// Admit boxing every label and cell beside `per_row` container bytes.
-    fn admit_labelled_objects(&self, per_row: u128, role: &str) -> PyResult<()> {
-        let n = self.inner.len();
-        let containers = (n as u128).saturating_mul(per_row);
-        let labels = label_object_bytes(self.inner.index());
-        let extra = containers.saturating_add(labels);
-        admit_cell_objects_with(self.inner.data(), extra, role)
+    /// The heap of boxing every label and every cell.
+    fn labelled_objects(&self, py: Python<'_>) -> PyResult<u128> {
+        Ok(crate::pyheap::label_objects(py, self.inner.index())? + crate::pyheap::cell_objects(py, self.inner.data())?)
     }
+}
+
+/// A list of `n` `None` placeholders: one exactly sized pointer array the export
+/// then fills in place, never grown by doubling.
+fn placeholder_list(py: Python<'_>, n: usize) -> PyResult<Bound<'_, PyList>> {
+    PyList::new(py, (0..n).map(|_| py.None()))
 }

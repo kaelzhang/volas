@@ -744,7 +744,10 @@ fn scatter_str(
         let src_i = pick(k);
         cells[p] = if sv.is_valid(src_i) { s.get(src_i) } else { "" };
     }
-    let rebuilt = StrBuffer::try_from_slices(cells.into_iter())?;
+    // A slice iterator: cloning it to size the payload copies nothing (a
+    // `Vec` iterator's clone would copy every cell).
+    let rebuilt = StrBuffer::try_from_slices(cells.iter().copied())?;
+    drop(cells);
     let mut next_val = val.clone();
     for (k, &p) in positions.iter().enumerate() {
         next_val.set_in_bounds(p, len, sv.is_valid(pick(k)));

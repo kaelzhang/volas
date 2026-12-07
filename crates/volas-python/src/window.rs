@@ -152,7 +152,9 @@ impl WinSpec {
         // count gates on window COVERAGE (see the kernel), so it handles
         // `center` itself instead of going through the NaN-padding `run`.
         w::validate_window(self.window, self.min_periods).map_err(window_err)?;
-        let out = crate::admit_op(s.data(), self.op(s.len(), WindowOutputKind::I64, None), |c| {
+        // The count kernel centres its window itself: nothing is padded.
+        let op = ColumnOp::WindowAgg { output: WindowOutputKind::I64, pad: 0, other: None };
+        let out = crate::admit_op(s.data(), op, |c| {
             let values = match c.view() {
                 // The count only needs presence. Every valid int64 is present.
                 ColumnView::I64(v, valid) => Cow::Owned((0..v.len()).map(|i| if valid.is_valid(i) { 0.0 } else { f64::NAN }).collect()),

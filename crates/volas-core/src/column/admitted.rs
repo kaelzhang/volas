@@ -22,14 +22,14 @@ impl<'a> From<&'a Column> for Operand<'a> {
 }
 
 impl Operand<'_> {
-    /// The operand's storage facts that decide an arithmetic plan.
-    pub fn shape(self) -> OperandShape {
+    /// The operand's own storage facts (no pairing with the left column).
+    fn shape(self) -> OperandShape {
         let (column, cell) = match self {
             Operand::Column(column) => (column, false),
             Operand::Cell { cell, .. } => (cell, true),
         };
         let dtype = column.dtype();
-        OperandShape { dtype, masked: !dtype.is_float() && column.has_missing(), cell }
+        OperandShape { dtype, masked: !dtype.is_float() && column.has_missing(), cell, zero_divisor: false }
     }
 
     /// Check the operand against a left column of `rows` rows.
@@ -133,7 +133,23 @@ impl Column {
     /// row-sized operand conversion against `budget`.
     pub fn arith_in_budget(&self, rhs: Operand<'_>, op: ArithOp, budget: &mut MemoryBudget) -> Result<Column> {
         rhs.require_rows(self.len())?;
-        self.admitted(ColumnOp::Arith { op, rhs: rhs.shape() }, budget, |col| col.arith_kernel(rhs, op))
+        let shape = self.arith_shape(rhs, op);
+        self.admitted(ColumnOp::Arith { op, rhs: shape }, budget, |col| col.arith_kernel(rhs, op, shape.zero_divisor))
+    }
+
+    /// The planned operation of arithmetic `op` with `rhs` (the operation
+    /// [`arith_in_budget`](Self::arith_in_budget) admits).
+    pub fn arith_op(&self, rhs: Operand<'_>, op: ArithOp) -> ColumnOp {
+        ColumnOp::Arith { op, rhs: self.arith_shape(rhs, op) }
+    }
+
+    /// `rhs`'s storage facts paired with this column: integer floor division also
+    /// finds whether a present zero divisor promotes the result to float64.
+    fn arith_shape(&self, rhs: Operand<'_>, op: ArithOp) -> OperandShape {
+        let mut shape = rhs.shape();
+        shape.zero_divisor =
+            op == ArithOp::FloorDiv && rhs.require_rows(self.len()).is_ok() && Pair::of(self, rhs).zero_divisor();
+        shape
     }
 
     /// Element-wise comparison with `rhs` (a non-nullable bool mask) after

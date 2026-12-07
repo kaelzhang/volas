@@ -107,6 +107,7 @@ mod convert;
 mod dlpack;
 mod dlpack_tensor;
 mod dt;
+mod pyheap;
 mod export_target;
 mod frame;
 mod frame_access;
@@ -141,6 +142,7 @@ mod window;
 pub(crate) use cell_scalar::{scalar_to_column, CellScalar};
 pub(crate) use coerce::*;
 pub(crate) use convert::*;
+pub(crate) use pyheap::{admit_cell_objects, admit_str_objects};
 pub(crate) use export_target::ExportTarget;
 pub(crate) use numpy_export::{
     column_into_numpy, column_to_numpy, column_to_numpy_with, columns_to_numpy_with,

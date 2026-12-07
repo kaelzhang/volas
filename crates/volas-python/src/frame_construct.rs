@@ -79,7 +79,7 @@ impl PyDataFrame {
                     (cols.clone(), values)
                 }
             };
-            let cast_target = dtype.map(CastTarget::parse).transpose()?;
+            let cast_target = dtype.map(parse_cast_target).transpose()?;
             let col_plans = raw_values
                 .iter()
                 .map(crate::frame_input::PyColumnPlan::inspect)
@@ -88,7 +88,7 @@ impl PyDataFrame {
             let (vcols, used) = crate::frame_input::materialize_plans(
                 col_plans,
                 index_plan.as_ref(),
-                cast_target.map(CastTarget::target_dtype),
+                cast_target.map(volas_core::CastTarget::dtype),
             )?;
             // Fresh columns have no source to stage: the frame is built once, in
             // the place it is returned in.
@@ -395,7 +395,7 @@ impl PyDataFrame {
         bounds: Option<crate::frame_bounded::Bounds>,
     ) -> PyResult<Self> {
         let index_plan = index.map(crate::frame_input::PyColumnPlan::inspect).transpose()?;
-        let cast_target = dtype.map(CastTarget::parse).transpose()?;
+        let cast_target = dtype.map(parse_cast_target).transpose()?;
         Self::assemble_planned(
             df,
             tf,
@@ -413,7 +413,7 @@ impl PyDataFrame {
         df: DataFrame,
         tf: Option<Box<TfState>>,
         index: Option<(&Bound<'_, PyAny>, crate::frame_input::PyColumnPlan<'_>)>,
-        cast_target: Option<CastTarget>,
+        cast_target: Option<volas_core::CastTarget>,
         mut used_bytes: u128,
         time_frame: Option<&Bound<'_, PyAny>>,
         cumulators: Option<&Bound<'_, PyDict>>,
@@ -456,8 +456,8 @@ impl PyDataFrame {
             Some(target) => {
                 // a new series: its data columns cast (a cached one is not carried)
                 let base = df.derive_data(0, df.height(), Derivation::NewSeries).map_err(pyerr)?;
-                let targets: Vec<(usize, CastTarget)> = (0..base.width()).map(|pos| (pos, target)).collect();
-                Self::cast_columns_with_used(&base, &targets, used_bytes)?
+                let targets: Vec<(usize, volas_core::CastTarget)> = (0..base.width()).map(|pos| (pos, target)).collect();
+                base.cast_columns(&targets, used_bytes).map_err(pyerr)?
             }
         };
         // A `time_frame` makes this a cumulating frame: the given rows are bars at that

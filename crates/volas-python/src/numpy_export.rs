@@ -138,7 +138,7 @@ fn column_values_native<'py>(py: Python<'py>, col: &Column) -> PyResult<Bound<'p
         // Variable-width string storage has an object representation; validity
         // is kept separately, so missing payloads never influence a conversion.
         ColumnView::Str(v, _) => {
-            crate::admit_cell_objects(col, 2, "NumPy object cells")?;
+            crate::admit_cell_objects(py, col, 2, "NumPy object cells")?;
             let kwargs = PyDict::new(py);
             kwargs.set_item("dtype", "object")?;
             let values = PyList::new(py, (0..v.len()).map(|i| v.get(i)))?;

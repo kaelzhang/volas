@@ -207,6 +207,45 @@ assert_eq!(std_ddof(values, 1), 2.0);
   series with `Series::new` and propagate or handle the error. Replace field
   reads with `name()`, `data()` and `index()`.
 
+### Column operations are fallible and admitted
+
+- Before: several `volas-core` `Column` operations returned their result
+  directly: `not() -> Column`, `logical(..) -> Column`, `shift(n) -> Column`,
+  `fill_dir(forward) -> Column`, `to_f64_vec() -> Vec<f64>` and
+  `rank(method, ascending, pct) -> Vec<f64>`. `binary`, `div`, `floordiv`,
+  `compare` and `logical` took `&Column` as the right operand. `clip` took
+  `Option<f64>` bounds. Nothing checked an output's size against memory.
+- Now: every row-sized `Column` operation prices its output and scratch,
+  reserves them against the host's physical memory before allocating and returns
+  `Result`. These signatures changed:
+  - `not() -> Result<Column>`, `logical(..) -> Result<Column>`,
+    `shift(n) -> Result<Column>`, `fill_dir(forward) -> Result<Column>` and
+    `to_f64_vec() -> Result<Vec<f64>>`.
+  - `rank(method, ascending, pct)` and `rank_with_na(method, ascending, pct, na_top)`
+    return `Result<Column>`, a float64 column, instead of `Vec<f64>`.
+  - `binary`, `div`, `floordiv`, `compare` and `logical` take
+    `rhs: impl Into<Operand>`. `&Column` converts into `Operand::Column`, so
+    existing calls compile unchanged. `Operand::Cell { cell, reflected }` applies
+    a one-row column to every row without repeating it.
+  - `clip` takes `Option<ClipBound>` bounds (`ClipBound::Integer`, `Float` or
+    `WideInteger`).
+  - `astype(CastTarget)` casts after admission. `CastTarget::DType(dtype)` casts
+    as `cast` does; `CastTarget::Datetime { unit }` parses text or reads an epoch
+    in `unit`. `DataFrame::cast_columns` casts several columns under one admission.
+  - `plan_replace(hit, value)` counts the rows to replace, and its `run` admits
+    the rewritten column before writing it. `DataFrame::replace_cells` replaces
+    across a frame under one admission.
+  - `ColumnOp`, the operation a plan prices, has the variants `Unary(UnaryOp)`,
+    `Arith { op: ArithOp, rhs: OperandShape }`, `Compare`, `Logical`,
+    `Astype(DType)`, `Interpolate`, `FloatMap`, `IsIn`,
+    `WindowAgg { output, pad, other }` and `Replace { matched, payload, missing }`.
+    `Column::arith_op(rhs, op)` gives the planned arithmetic operation, and every
+    `*_in_budget` method takes an explicit `MemoryBudget`.
+- To do: propagate the error with `?`. An output past the host's physical memory
+  is `Err(VolasError::Memory(..))`, returned before anything is allocated. Read
+  ranks with `.as_f64()` on the returned column. Wrap float bounds as
+  `Some(ClipBound::Float(x))`.
+
 ### Named time zones use loaded TZif rules
 
 - Before: `volas-core` depended on `chrono`, `chrono-tz` and `thiserror`.

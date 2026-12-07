@@ -286,7 +286,7 @@ impl Column {
                         "the `-` operator is not supported for bool columns (use `^`)".into(),
                     ));
                 }
-                self.arith_kernel(Operand::Column(&self.shift_kernel(n)?), ArithOp::Bin(BinOp::Sub))
+                self.arith_kernel(Operand::Column(&self.shift_kernel(n)?), ArithOp::Bin(BinOp::Sub), false)
             }
         }
     }

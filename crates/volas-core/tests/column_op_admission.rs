@@ -1,13 +1,13 @@
 //! Every row-sized `Column` operation reserves its planned output and scratch
 //! before allocating: one byte under the plan refuses it before any row-sized
-//! buffer exists, the plan itself admits it, and the plan matches what the
-//! operation allocates.
+//! buffer exists, the plan itself admits it, and the plan matches the most bytes
+//! the operation holds live at once.
 #[path = "support/allocation.rs"]
 mod allocation;
-use allocation::measure;
+use allocation::{measure, measure_peak};
 use volas_core::{
-    stats::RankMethod, ArithOp, BinOp, BoolOp, ClipBound, CmpOp, Column, ColumnOp, ColumnOpPlan, ColumnView,
-    DataFrame, MemoryBudget, Operand, UnaryOp, VolasError,
+    stats::RankMethod, ArithOp, BinOp, BoolOp, CastTarget, ClipBound, CmpOp, Column, ColumnOp, ColumnOpPlan,
+    ColumnView, DType, DataFrame, MemoryBudget, Operand, UnaryOp, VolasError,
 };
 
 /// 4096 float64 rows (32 KiB) keep every row-sized buffer far above the few
@@ -24,17 +24,48 @@ fn plan_peak(col: &Column, op: ColumnOp) -> u64 {
 }
 
 /// Refused one byte under the plan with nothing row-sized allocated; admitted at
-/// the plan, allocating within 10% of it either way.
+/// the plan, its simultaneous live peak within 10% of the plan either way.
 fn check(name: &str, peak: u64, run: impl Fn(&mut MemoryBudget) -> volas_core::Result<Column>) {
     let mut short = MemoryBudget::with_cap(Some(peak - 1));
-    let (refused, _, bytes) = measure(|| run(&mut short));
+    let (refused, bytes) = measure_peak(|| run(&mut short));
     assert!(matches!(refused, Err(VolasError::Memory(ref m)) if m.contains("memory budget")), "{name}: {refused:?}");
-    assert!(bytes < 1024, "{name}: {bytes} bytes allocated before the refusal");
+    assert!(bytes < 1024, "{name}: {bytes} bytes live before the refusal");
     let mut exact = MemoryBudget::with_cap(Some(peak));
-    let (out, _, bytes) = measure(|| run(&mut exact));
+    let (out, live) = measure_peak(|| run(&mut exact));
     assert_eq!(out.unwrap_or_else(|e| panic!("{name}: {e}")).len(), ROWS, "{name}");
-    let (plan, used) = (peak as f64, bytes as f64);
-    assert!(used <= plan * 1.10 && plan <= used * 1.10, "{name}: planned {peak} bytes, allocated {bytes}");
+    let (plan, used) = (peak as f64, live as f64);
+    assert!(used <= plan * 1.10 && plan <= used * 1.10, "{name}: planned {peak} bytes, live peak {live}");
+}
+
+/// One column of every storage kind, `ROWS` long; row 3 is missing in the
+/// nullable ones.
+fn every_kind() -> Vec<(&'static str, Column)> {
+    let present = |i: usize| i != 3;
+    vec![
+        ("f64", values()),
+        ("f32", Column::f32((0..ROWS).map(|i| if present(i) { i as f32 * 0.5 - 7.0 } else { f32::NAN }).collect())),
+        ("i64", Column::i64((0..ROWS as i64).map(|i| i - 2000).collect())),
+        ("masked i64", Column::i64_from_options((0..ROWS).map(|i| present(i).then_some(i as i64 - 2000)))),
+        ("i32", Column::i32((0..ROWS as i32).map(|i| i - 2000).collect())),
+        ("masked bool", Column::bool_from_options((0..ROWS).map(|i| present(i).then_some(i % 3 == 0)))),
+        ("datetime", Column::datetime((0..ROWS as i64).map(|i| if i == 3 { i64::MIN } else { i * 1_000_000_007 }).collect())),
+        ("str", Column::str_from_options((0..ROWS).map(|i| present(i).then(|| format!("cell-{}", i % 97))))),
+    ]
+}
+
+/// Check `run` against its plan when it succeeds on the host; one that raises
+/// must stay inside its plan (an unsupported dtype plans and allocates nothing).
+fn check_or_refused(name: &str, peak: u64, run: impl Fn(&mut MemoryBudget) -> volas_core::Result<Column>) {
+    match run(&mut MemoryBudget::host_default()) {
+        Ok(_) if peak > 0 => check(name, peak, run),
+        Ok(out) => assert!(out.len() == ROWS, "{name}: a zero plan produced {} rows", out.len()),
+        // A value error (a NaN cast to int, an overflow) is found inside the
+        // admitted plan, never past it.
+        Err(error) => {
+            let (again, live) = measure_peak(|| run(&mut MemoryBudget::host_default()));
+            assert!(again.is_err() && live as f64 <= (peak as f64 * 1.10).max(1024.0), "{name}: {error} at {live} live bytes");
+        }
+    }
 }
 
 #[test]
@@ -77,7 +108,7 @@ fn float_arithmetic_admits_its_plan_for_column_and_cell_operands() {
     let ops = [ArithOp::Bin(BinOp::Add), ArithOp::Bin(BinOp::Sub), ArithOp::Bin(BinOp::Mul), ArithOp::Div, ArithOp::FloorDiv];
     for (side, rhs) in operands {
         for op in ops {
-            let peak = plan_peak(&col, ColumnOp::Arith { op, rhs: rhs.shape() });
+            let peak = plan_peak(&col, col.arith_op(rhs, op));
             check(&format!("{op:?} {side}"), peak, |budget| col.arith_in_budget(rhs, op, budget));
         }
         let peak = plan_peak(&col, ColumnOp::Compare);
@@ -95,7 +126,7 @@ fn integer_arithmetic_plans_its_operand_conversions() {
     let wide = Column::i64((0..ROWS as i64).map(|i| i - 9).collect());
     let op = ArithOp::Bin(BinOp::Add);
     let rhs = Operand::Column(&wide);
-    let peak = plan_peak(&narrow, ColumnOp::Arith { op, rhs: rhs.shape() });
+    let peak = plan_peak(&narrow, narrow.arith_op(rhs, op));
     assert_eq!(peak, (ROWS * 8 * 2) as u64);
     check("int32 + int64", peak, |budget| narrow.arith_in_budget(rhs, op, budget));
 }
@@ -239,8 +270,189 @@ fn text_arithmetic_plans_nothing_and_raises_before_allocating() {
     let text = Column::str(vec!["a".into(), "b".into()]);
     let op = ArithOp::Bin(BinOp::Add);
     let rhs = Operand::Column(&text);
-    assert_eq!(plan_peak(&text, ColumnOp::Arith { op, rhs: rhs.shape() }), 0);
+    assert_eq!(plan_peak(&text, text.arith_op(rhs, op)), 0);
     let (out, _, bytes) = measure(|| text.arith_in_budget(rhs, op, &mut MemoryBudget::with_cap(Some(0))));
     assert!(matches!(out, Err(VolasError::DType(_))), "{out:?}");
     assert!(bytes < 1024, "{bytes}");
+}
+
+#[test]
+fn unary_operations_admit_their_plan_on_every_storage_kind() {
+    let ops = [
+        UnaryOp::Abs,
+        UnaryOp::Neg,
+        UnaryOp::Not,
+        UnaryOp::Round { decimals: -1 },
+        UnaryOp::CumSum,
+        UnaryOp::CumMax,
+        UnaryOp::CumMin,
+        UnaryOp::Clip { lower: Some(ClipBound::Float(0.5)), upper: None },
+        UnaryOp::Clip { lower: Some(ClipBound::Integer(-3)), upper: Some(ClipBound::Integer(5)) },
+        UnaryOp::Diff { n: 2 },
+        UnaryOp::Shift { n: -2 },
+        UnaryOp::FillDir { forward: false },
+        UnaryOp::FillNa { value: 1.5 },
+        UnaryOp::FillNa { value: 1.0 },
+        UnaryOp::Rank { method: RankMethod::Dense, ascending: false, pct: true, na_top: Some(true) },
+        UnaryOp::NaMask { present: true },
+    ];
+    for (kind, col) in every_kind() {
+        for op in ops {
+            let peak = plan_peak(&col, ColumnOp::Unary(op));
+            check_or_refused(&format!("{kind} {op:?}"), peak, |budget| col.unary_in_budget(op, budget));
+        }
+    }
+}
+
+#[test]
+fn binary_operations_admit_their_plan_for_every_operand_shape() {
+    // Every left dtype against every right dtype, as a column, a cell and a
+    // reflected cell, with and without a validity mask on either side.
+    let kinds = every_kind();
+    let arith = [ArithOp::Bin(BinOp::Add), ArithOp::Bin(BinOp::Sub), ArithOp::Bin(BinOp::Mul), ArithOp::Div, ArithOp::FloorDiv];
+    for (left, col) in &kinds {
+        for (right, other) in &kinds {
+            let cell = other.take(&[5]).unwrap();
+            let operands = [
+                ("column", Operand::Column(other)),
+                ("cell", Operand::Cell { cell: &cell, reflected: false }),
+                ("reflected cell", Operand::Cell { cell: &cell, reflected: true }),
+            ];
+            for (side, rhs) in operands {
+                for op in arith {
+                    let peak = plan_peak(col, col.arith_op(rhs, op));
+                    check_or_refused(&format!("{left} {op:?} {right} {side}"), peak, |budget| col.arith_in_budget(rhs, op, budget));
+                }
+                let peak = plan_peak(col, ColumnOp::Compare);
+                check_or_refused(&format!("{left} < {right} {side}"), peak, |budget| col.compare_in_budget(rhs, CmpOp::Lt, budget));
+                let peak = plan_peak(col, ColumnOp::Logical);
+                check_or_refused(&format!("{left} ^ {right} {side}"), peak, |budget| col.logical_in_budget(rhs, BoolOp::Xor, budget));
+            }
+        }
+    }
+}
+
+#[test]
+fn integer_floor_division_by_a_present_zero_admits_its_float_promotion() {
+    let ints = Column::i64_from_options((0..ROWS).map(|i| (i != 3).then_some(i as i64 - 2000)));
+    let zero = Column::i64(vec![0]);
+    let rhs = Operand::Cell { cell: &zero, reflected: false };
+    let peak = plan_peak(&ints, ints.arith_op(rhs, ArithOp::FloorDiv));
+    check("int64 // 0", peak, |budget| ints.arith_in_budget(rhs, ArithOp::FloorDiv, budget));
+}
+
+#[test]
+fn a_cast_admits_its_plan_for_every_source_and_target() {
+    let targets = [
+        CastTarget::DType(DType::F64),
+        CastTarget::DType(DType::F32),
+        CastTarget::DType(DType::I64),
+        CastTarget::DType(DType::I32),
+        CastTarget::DType(DType::Bool),
+        CastTarget::DType(DType::Utf8),
+        CastTarget::Datetime { unit: "ms" },
+    ];
+    let mut kinds = every_kind();
+    kinds.push(("numeric str", Column::str_from_options((0..ROWS).map(|i| (i != 3).then(|| (i as i64 - 2000).to_string())))));
+    for (kind, col) in kinds {
+        for target in targets {
+            let peak = plan_peak(&col, ColumnOp::Astype(target.dtype()));
+            check_or_refused(&format!("{kind} as {target:?}"), peak, |budget| col.astype_in_budget(target, budget));
+        }
+    }
+    // Text parses to datetime; an epoch column scales by its unit.
+    let stamps = Column::str_from_options((0..ROWS).map(|i| (i != 3).then(|| format!("2024-01-{:02}", i % 28 + 1))));
+    let target = CastTarget::Datetime { unit: "ns" };
+    check("str as datetime", plan_peak(&stamps, ColumnOp::Astype(DType::Datetime)), |budget| stamps.astype_in_budget(target, budget));
+    let epochs = Column::i64_from_options((0..ROWS).map(|i| (i != 3).then_some(i as i64)));
+    let target = CastTarget::Datetime { unit: "s" };
+    check("epoch as datetime", plan_peak(&epochs, ColumnOp::Astype(DType::Datetime)), |budget| epochs.astype_in_budget(target, budget));
+}
+
+#[test]
+fn a_replacement_counts_its_rows_then_admits_the_rewritten_column() {
+    // Every third row matches; the written cell is present, then missing.
+    for (kind, col) in every_kind() {
+        for missing in [false, true] {
+            let cell = if missing { Column::na_of(col.dtype(), 1).unwrap() } else { col.take(&[6]).unwrap() };
+            let hit = |i: usize| i % 3 == 1;
+            let planned = col.plan_replace(hit, || Ok::<_, VolasError>(cell.clone())).unwrap();
+            let peak = plan_peak(&col, planned.op());
+            check(&format!("{kind} replace (missing {missing})"), peak, |budget| {
+                col.plan_replace(hit, || Ok::<_, VolasError>(cell.clone())).unwrap().run_in_budget(budget)
+            });
+        }
+        // No row matches: the column is shared back and the cell never built.
+        let unmatched = col.plan_replace(|_| false, || Err::<Column, _>("never built")).unwrap();
+        assert_eq!(unmatched.op(), ColumnOp::Replace { matched: 0, payload: 0, missing: false });
+        let (out, _, bytes) = measure(|| unmatched.run());
+        assert!(out.unwrap().equals(&col) && bytes < 1024, "{kind}: {bytes}");
+        assert_eq!(col.plan_replace(|_| true, || Err::<Column, _>("value")).err(), Some("value"));
+    }
+}
+
+#[test]
+fn a_frame_replaces_and_casts_inside_one_admission() {
+    let frame = DataFrame::new(
+        vec!["a".into(), "b".into()],
+        vec![Column::f64(vec![1.0, 2.0, 1.0]), Column::str(vec!["x".into(), "y".into(), "x".into()])],
+        None,
+    )
+    .unwrap();
+    let cells = [Column::f64(vec![9.0]), Column::str(vec!["z".into()])];
+    let keys = [Column::f64(vec![1.0]), Column::str(vec!["x".into()])];
+    let out = frame
+        .replace_cells(|pos, col| {
+            let key = &keys[pos];
+            col.plan_replace(move |i| col.take(&[i]).unwrap().equals(key), || Ok::<_, VolasError>(cells[pos].clone()))
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(out[0].as_f64().unwrap(), &[9.0, 2.0, 9.0]);
+    assert!(out[1].equals(&Column::str(vec!["z".into(), "y".into(), "z".into()])));
+    let failed = frame.replace_cells(|pos, col| {
+        col.plan_replace(|_| true, || if pos == 1 { Err("second column") } else { Ok(cells[0].clone()) })
+    });
+    assert_eq!(failed.unwrap().err(), Some("second column"));
+    // A frame cast admits beside the caller's live bytes; past the host it refuses.
+    let targets = [(0, CastTarget::DType(DType::I64)), (1, CastTarget::DType(DType::Utf8))];
+    let cast = frame.cast_columns(&targets, 0).unwrap();
+    assert!(cast.columns()[0].equals(&frame.columns()[0].astype(CastTarget::DType(DType::I64)).unwrap()));
+    assert_eq!(cast.columns()[0].as_i64().unwrap(), &[1, 2, 1]);
+    assert!(frame.cast_columns(&[], 0).unwrap().columns()[1].equals(&frame.columns()[1]));
+    let past = frame.cast_columns(&targets, u128::from(volas_core::host_memory()));
+    assert!(matches!(past, Err(VolasError::Memory(ref m)) if m.contains("physical memory")), "{past:?}");
+}
+
+#[test]
+fn a_centered_window_plans_the_larger_of_its_stages() {
+    // n float64 rows, padded by 2: a single input's padded copy is released
+    // before the labelled rows are copied out (copy + kernel = 2 padded rows); a
+    // pairwise statistic keeps both copies and the kernel output while it copies
+    // the labelled rows out.
+    let n = 1000u64;
+    let col = Column::f64(vec![1.0; n as usize]);
+    let window = |output, pad, other| ColumnOp::WindowAgg { output, pad, other };
+    let f64_out = volas_core::WindowOutputKind::F64;
+    assert_eq!(plan_peak(&col, window(f64_out, 0, None)), 8 * n);
+    assert_eq!(plan_peak(&col, window(f64_out, 2, None)), 2 * 8 * (n + 2));
+    assert_eq!(plan_peak(&col, window(f64_out, 2, Some(DType::F64))), 3 * 8 * (n + 2) + 8 * n);
+    // A converted int32 operand adds one float64 row each.
+    let narrow = Column::i32(vec![1; n as usize]);
+    assert_eq!(plan_peak(&narrow, window(f64_out, 2, Some(DType::I32))), 3 * 8 * (n + 2) + 8 * n + 2 * 8 * n);
+}
+
+#[test]
+fn an_ingested_epoch_of_every_width_collects_one_exact_buffer() {
+    // The rounding ingestion reads int32 and float32 epochs too (`astype` reads
+    // only int64 / float64); each lands in one exactly sized buffer.
+    let narrow = Column::i32(vec![1, 2, 3]);
+    let single = Column::f32(vec![1.5, f32::NAN, 3.0]);
+    for (col, want) in [(narrow, [1_000_000_000, 2_000_000_000, 3_000_000_000]), (single, [1_500_000_000, i64::MIN, 3_000_000_000])] {
+        let (out, live) = measure_peak(|| col.epoch_to_datetime_rounded("s").unwrap());
+        assert!(out.equals(&Column::datetime(want.to_vec())), "{out:?}");
+        assert!(live <= 3 * 8 + 64, "{live}");
+    }
+    let flags = Column::bool(vec![true]);
+    assert!(matches!(flags.epoch_to_datetime_rounded("s"), Err(VolasError::DType(_))));
 }

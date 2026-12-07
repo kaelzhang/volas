@@ -58,6 +58,12 @@ REFUSED = [
     "s.__dlpack__()",
     "s.__dlpack__(max_version=(1, 0), copy=True)",
     "s.to_list()",
+    "s.items()",
+    "s.to_dict()",
+    "s.astype('int64')",
+    "s.astype('datetime64[ns]')",
+    "df.astype({'close': 'int64'})",
+    "volas.DataFrame({'close': s}, dtype='int64')",
 ]
 
 

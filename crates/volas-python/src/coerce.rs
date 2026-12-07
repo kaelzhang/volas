@@ -5,7 +5,7 @@ use numpy::{Element, PyArray1, PyArray2, PyArrayDescrMethods, PyArrayMethods, Py
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyList;
-use volas_core::{datetime, Column, DType};
+use volas_core::{datetime, CastTarget, Column, DType};
 
 #[allow(unused_imports)]
 use crate::*;
@@ -435,40 +435,13 @@ pub(crate) fn datetime_unit_of(s: &str) -> Option<&'static str> {
     }
 }
 
-/// The single column-cast dtype owner shared by `Series.astype`, `DataFrame.astype`,
-/// and `DataFrame(..., dtype=...)`: datetime targets carry their epoch unit so
-/// numeric columns scale by unit while text / datetime columns parse or pass through.
-#[derive(Clone, Copy)]
-pub(crate) enum CastTarget {
-    Datetime(&'static str),
-    DType(DType),
-}
-
-impl CastTarget {
-    pub(crate) fn parse(s: &str) -> PyResult<Self> {
-        match datetime_unit_of(s) {
-            Some(unit) => Ok(Self::Datetime(unit)),
-            None => Ok(Self::DType(parse_dtype(s)?)),
-        }
-    }
-
-    pub(crate) fn target_dtype(self) -> DType {
-        match self {
-            Self::Datetime(_) => DType::Datetime,
-            Self::DType(dt) => dt,
-        }
-    }
-
-    pub(crate) fn cast(self, col: &Column) -> PyResult<Column> {
-        match self {
-            Self::Datetime(unit) => match col.view() {
-                volas_core::ColumnView::Datetime(_) | volas_core::ColumnView::Str(_, _) => {
-                    col.to_datetime().map_err(pyerr)
-                }
-                _ => col.epoch_to_datetime(unit).map_err(pyerr),
-            },
-            Self::DType(dt) => col.cast(dt).map_err(pyerr),
-        }
+/// Parse a pandas-style `astype` dtype string into the core cast target shared by
+/// `Series.astype`, `DataFrame.astype` and `DataFrame(..., dtype=...)`: a
+/// `datetime64[...]` spelling carries its epoch unit.
+pub(crate) fn parse_cast_target(s: &str) -> PyResult<CastTarget> {
+    match datetime_unit_of(s) {
+        Some(unit) => Ok(CastTarget::Datetime { unit }),
+        None => Ok(CastTarget::DType(parse_dtype(s)?)),
     }
 }
 

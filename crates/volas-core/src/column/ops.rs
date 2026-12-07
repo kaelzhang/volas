@@ -111,7 +111,7 @@ impl Column {
     /// The arithmetic behind [`Column::binary`] / [`Column::div`] /
     /// [`Column::floordiv`], run inside its admitted plan. A cell operand is read
     /// once per row in place; it is never repeated into a row-sized column.
-    pub(super) fn arith_kernel(&self, rhs: Operand<'_>, op: ArithOp) -> Result<Column> {
+    pub(super) fn arith_kernel(&self, rhs: Operand<'_>, op: ArithOp, zero_divisor: bool) -> Result<Column> {
         let pair = Pair::of(self, rhs);
         let (left, right) = (pair.left, pair.right);
         if op == ArithOp::FloorDiv {
@@ -125,7 +125,7 @@ impl Column {
         match op {
             ArithOp::Bin(op) => pair.binary(op, both_bool),
             ArithOp::Div => pair.div(both_bool),
-            ArithOp::FloorDiv => pair.floordiv(both_bool),
+            ArithOp::FloorDiv => pair.floordiv(both_bool, zero_divisor),
         }
     }
 

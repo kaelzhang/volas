@@ -652,35 +652,35 @@ impl DataFrame {
     /// Cast the named data columns to new dtypes (pandas `astype`) — a new series of the
     /// data columns; a name that is not one is a [`VolasError::ColumnNotFound`].
     pub fn astype(&self, mapping: &HashMap<String, crate::dtype::DType>) -> Result<DataFrame> {
-        let mut data_pos = vec![None; self.width()];
-        let data_cap = self.width() - self.computed.len();
-        let mut names = Vec::with_capacity(data_cap);
-        let mut columns = Vec::with_capacity(data_cap);
-        for (i, (n, c)) in self.names.iter().zip(&self.columns).enumerate() {
-            if !self.is_computed_at(i) {
-                data_pos[i] = Some(columns.len());
-                names.push(n.clone());
-                columns.push(c.clone());
-            }
-        }
-        let mut resolved = Vec::with_capacity(mapping.len());
+        let base = self.derive_data(0, self.height(), Derivation::NewSeries)?;
+        let mut targets = Vec::with_capacity(mapping.len());
         for (name, dtype) in mapping {
-            let pos = self
-                .column_pos(name)
-                .and_then(|i| data_pos[i])
-                .ok_or_else(|| VolasError::ColumnNotFound(name.clone()))?;
-            resolved.push((pos, *dtype));
+            let pos = base.column_pos(name).ok_or_else(|| VolasError::ColumnNotFound(name.clone()))?;
+            targets.push((pos, crate::CastTarget::DType(*dtype)));
         }
-        let plan = crate::ColumnOpPlan::for_astype(&columns, &resolved, 0, "cast frame bytes");
-        let mut budget = crate::MemoryBudget::host_default();
-        let mut admitted = plan.admit(&mut budget)?;
-        for (idx, &(pos, dtype)) in resolved.iter().enumerate() {
-            let out = columns[pos].cast(dtype)?;
+        base.cast_columns(&targets, 0)
+    }
+
+    /// Cast the columns at `targets`' positions (pandas `astype`, `DataFrame(...,
+    /// dtype=...)`) — a new series over this frame's columns, every cast column
+    /// admitted at once beside `live_bytes` the caller already holds, before the
+    /// first one is produced. The one frame-level cast admission.
+    pub fn cast_columns(&self, targets: &[(usize, crate::CastTarget)], live_bytes: u128) -> Result<DataFrame> {
+        let dtypes: Vec<(usize, crate::dtype::DType)> = targets.iter().map(|&(pos, target)| (pos, target.dtype())).collect();
+        let plan = crate::ColumnOpPlan::for_astype(self.columns(), &dtypes, live_bytes, "cast frame bytes");
+        let mut admitted = plan.admit(&mut crate::MemoryBudget::host_default())?;
+        if targets.is_empty() {
+            admitted.finish();
+            return self.derive_data(0, self.height(), Derivation::NewSeries);
+        }
+        let mut columns = self.columns().to_vec();
+        for (idx, &(pos, target)) in targets.iter().enumerate() {
+            let out = columns[pos].cast_to(target)?;
             admitted.record_output(idx, &columns[pos], &out);
             columns[pos] = out;
         }
         admitted.finish();
-        DataFrame::new_series(names, columns, (*self.index).clone())
+        self.derive_new_series_columns(columns)
     }
 
     /// Apply one column operation to every column after admitting `op`'s planned

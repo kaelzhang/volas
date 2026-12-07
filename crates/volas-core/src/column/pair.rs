@@ -186,19 +186,35 @@ impl<'a> Pair<'a> {
 
     /// Floor division (see [`Column::floordiv`]); the float64 `F64 // F64` pair
     /// is handled by the caller before the numeric checks.
-    pub(super) fn floordiv(&self, both_bool: bool) -> Result<Column> {
+    /// Whether integer floor division of this pair meets a present zero divisor
+    /// of a present dividend, which promotes the whole result to float64. Only an
+    /// integer supertype of two numeric (or bool) operands can.
+    pub(super) fn zero_divisor(&self) -> bool {
+        let (l, r) = (self.left, self.right);
+        let numeric = |c: &Column| c.dtype().is_numeric() || c.dtype() == DType::Bool;
+        if !(numeric(l) && numeric(r) && matches!(binary_supertype(l.dtype(), r.dtype()), DType::I64 | DType::I32)) {
+            return false;
+        }
+        let n = self.rows;
+        let zero = |c: &Column, i: usize| c.is_valid_in_bounds(i) && c.get_i64(i) == 0;
+        match self.cell {
+            // A divisor cell is read once; a dividend cell once per divisor row.
+            Some(CellSide::Right) => zero(r, 0) && (0..n).any(|i| l.is_valid_in_bounds(i)),
+            Some(CellSide::Left) => l.is_valid_in_bounds(0) && (0..n).any(|i| zero(r, i)),
+            None => (0..n).any(|i| zero(r, i) && l.is_valid_in_bounds(i)),
+        }
+    }
+
+    /// Floor division; `zero_divisor` is [`zero_divisor`](Self::zero_divisor)'s
+    /// answer, found by the plan.
+    pub(super) fn floordiv(&self, both_bool: bool, zero_divisor: bool) -> Result<Column> {
         if both_bool {
             return Err(VolasError::DType("floor division is not supported between two bool columns".into()));
         }
         let (l, r) = (self.left, self.right);
         let n = self.rows;
         let st = binary_supertype(l.dtype(), r.dtype());
-        // A zero divisor only promotes the result where the dividend is present.
-        let int_path = matches!(st, DType::I64 | DType::I32)
-            && !with_rows!(self, |li, ri| (0..n).any(|i| {
-                r.is_valid_in_bounds(ri(i)) && r.get_i64(ri(i)) == 0 && l.is_valid_in_bounds(li(i))
-            }));
-        if !int_path {
+        if !matches!(st, DType::I64 | DType::I32) || zero_divisor {
             let (a, b) = (l.f64_domain("`//`")?, r.f64_domain("`//`")?);
             return Ok(Column::f64(self.floats(&a, &b, float_floordiv_slice, float_floordiv)));
         }

@@ -4,7 +4,7 @@
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use volas_core::{Column, ColumnIdentity, ColumnView, DType, UnaryOp};
+use volas_core::{Column, ColumnIdentity, DType, UnaryOp};
 
 #[allow(unused_imports)]
 use crate::*;
@@ -31,77 +31,6 @@ fn sum_column_bytes_checked(
         total = total.saturating_add(bytes);
     }
     Ok(total)
-}
-
-/// Exact output bytes for replacing cells matching `operand` with `replacement`
-/// in `col` (0 when no cell matches), validating the replacement when matched.
-fn replace_column_bytes(
-    col: &Column,
-    operand: &CellScalar<'_, '_>,
-    replacement: &CellScalar<'_, '_>,
-) -> PyResult<u128> {
-    let n = col.len();
-    let dtype = col.dtype();
-    let old = if operand.is_na()? {
-        Column::na_of(dtype, 1).map_err(pyerr)?
-    } else if dtype == DType::Datetime {
-        match operand.datetime_candidate() {
-            None => return Ok(0),
-            Some(Err(_)) if operand.is_text() => return Ok(0),
-            Some(instant) => Column::datetime(vec![instant?]),
-        }
-    } else if operand.is_instant() || (dtype == DType::Utf8) != operand.is_text() {
-        return Ok(0);
-    } else {
-        operand.comparison(dtype)?
-    };
-    let old_key = cell_key(&old, 0);
-    let mut matched = 0usize;
-    for i in 0..n {
-        if cell_key(col, i) == old_key {
-            matched += 1;
-        }
-    }
-    if matched == 0 {
-        return Ok(0);
-    }
-    let newc = replacement.write(dtype)?;
-    if let ColumnView::Str(buf, validity) = col.view() {
-        let new_len = match newc.view() {
-            ColumnView::Str(nb, nv) if nv.is_valid(0) => nb.get(0).len() as u128,
-            _ => 0,
-        };
-        let (off, _) = buf.buffers();
-        let off = off.as_slice();
-        let mut payload = 0u128;
-        for i in 0..n {
-            if cell_key(col, i) == old_key {
-                payload = payload.saturating_add(new_len);
-            } else if validity.is_valid(i) {
-                payload = payload.saturating_add((off[i + 1] - off[i]) as u128);
-            }
-        }
-        return Ok(volas_core::BufferKind::StrColumn {
-            rows: n,
-            spare_rows: 0,
-            payload_bytes: payload,
-            spare_bytes: 0,
-            validity: volas_core::ValiditySpec::Bitmap { rows: n },
-        }
-        .bytes());
-    }
-    let nullable = matches!(dtype, DType::I64 | DType::I32 | DType::Bool);
-    Ok(volas_core::BufferKind::FixedColumn {
-        dtype,
-        rows: n,
-        spare: 0,
-        validity: if nullable && (col.has_missing() || !newc.is_valid(0)) {
-            volas_core::ValiditySpec::Bitmap { rows: n }
-        } else {
-            volas_core::ValiditySpec::None
-        },
-    }
-    .bytes())
 }
 
 /// Apply a column-wise operation across `df`. The frame owns the admission
@@ -141,18 +70,18 @@ impl PyDataFrame {
         let replacement = CellScalar::of(value)?;
         operand.require_supported()?;
         replacement.require_supported()?;
-        let total = sum_column_bytes_checked(df.columns(), |c| {
-            replace_column_bytes(c, &operand, &replacement)
-        })?;
-        volas_core::admit_bytes(df.height(), total, "replaced frame bytes").map_err(pyerr)?;
-        let cols = (0..df.width())
-            .map(|position| {
-                Ok(PySeries { inner: df.series_at(position) }
-                    .replace(to_replace, value)?
-                    .inner
-                    .into_data())
-            })
+        let olds = df
+            .columns()
+            .iter()
+            .map(|c| crate::series_transform::replaced_cell(c.dtype(), &operand))
             .collect::<PyResult<Vec<_>>>()?;
+        let keys: Vec<_> = olds.iter().map(|old| old.as_ref().map(|o| cell_key(o, 0))).collect();
+        let cols = df
+            .replace_cells(|pos, col| {
+                let key = &keys[pos];
+                col.plan_replace(move |i| key.as_ref().is_some_and(|k| cell_key(col, i) == *k), || replacement.write(col.dtype()))
+            })
+            .map_err(pyerr)??;
         cells(df, cols)
     }
     /// Linear interpolation per numeric column (pandas `interpolate`).

@@ -71,6 +71,9 @@ pub struct OperandShape {
     pub masked: bool,
     /// Whether the operand is one cell applied to every row (no row-sized copy).
     pub cell: bool,
+    /// Whether integer floor division meets a present zero divisor of a present
+    /// dividend, promoting the result to float64.
+    pub zero_divisor: bool,
 }
 
 /// Column-wise operation whose output footprint and zero-copy eligibility are
@@ -90,6 +93,9 @@ pub enum ColumnOp {
     /// A window aggregation over this column (and, for `corr` / `cov`, the
     /// `other` column's dtype). `pad` is the forward padding of a centered window.
     WindowAgg { output: WindowOutputKind, pad: usize, other: Option<DType> },
+    /// A scalar replacement ([`Column::plan_replace`]) of `matched` rows, writing
+    /// a missing cell when `missing`; a text column's rewritten payload is `payload`.
+    Replace { matched: usize, payload: u128, missing: bool },
 }
 
 impl ColumnOp {
@@ -114,6 +120,7 @@ impl ColumnOp {
             Self::FloatMap => "transformed values",
             Self::IsIn => "membership values",
             Self::WindowAgg { .. } => "windowed values",
+            Self::Replace { .. } => "replaced values",
         }
     }
 }
@@ -312,39 +319,80 @@ pub fn plan_column_op(col: &Column, op: ColumnOp) -> ColumnOpAction {
             transient: n as u128,
         },
         ColumnOp::WindowAgg { output, pad, other } => plan_window(col, output, pad, other),
+        ColumnOp::Replace { matched, payload, missing } => plan_replace(col, matched, payload, missing),
+    }
+}
+
+/// A replacement copies the column once (copy-on-write of the shared values) and
+/// writes the matched rows, listed in one exactly sized position buffer; text is
+/// rebuilt from one borrowed cell per row.
+fn plan_replace(col: &Column, matched: usize, payload: u128, missing: bool) -> ColumnOpAction {
+    let n = col.len();
+    if matched == 0 {
+        return ColumnOpAction::ZeroCopy;
+    }
+    let positions = rows_of::<usize>(matched);
+    let masked = col.has_missing() || missing;
+    match col.dtype() {
+        DType::Utf8 => ColumnOpAction::Materialize {
+            persistent: BufferKind::StrColumn {
+                rows: n,
+                spare_rows: 0,
+                payload_bytes: payload,
+                spare_bytes: 0,
+                validity: if masked { ValiditySpec::Bitmap { rows: n } } else { ValiditySpec::None },
+            },
+            transient: positions.saturating_add(rows_of::<&str>(n)),
+        },
+        dtype => ColumnOpAction::Materialize {
+            persistent: fixed_maybe_masked(dtype, n, masked && matches!(dtype, DType::I64 | DType::I32 | DType::Bool)),
+            transient: positions,
+        },
     }
 }
 
 /// A window aggregation reads float64 rows (a float64 column in place, any other
-/// column converted once; with centered padding, a padded copy), the kernel writes
-/// one row per padded row, and the `n` labelled rows are kept.
+/// column converted once). An uncentered kernel writes the `n` labelled rows
+/// directly. A centered one (`pad > 0`) runs over a padded copy of each input and
+/// writes one row per padded row, from which the `n` labelled rows are copied: a
+/// single input's padded copy is released before that copy, while a pairwise
+/// statistic keeps both padded inputs until it is done. The planned peak is the
+/// largest of these stages; the transient part is that peak beyond the kept output.
 fn plan_window(col: &Column, output: WindowOutputKind, pad: usize, other: Option<DType>) -> ColumnOpAction {
     let n = col.len();
-    let padded = n.saturating_add(pad);
-    let read = |dtype: DType| {
-        let converted = if dtype == DType::F64 { 0 } else { rows_of::<f64>(n) };
-        let copy = if pad > 0 { rows_of::<f64>(padded) } else { 0 };
-        converted.saturating_add(copy)
+    let converted = |dtype: DType| if dtype == DType::F64 { 0 } else { rows_of::<f64>(n) };
+    let inputs = converted(col.dtype()).saturating_add(other.map_or(0, converted));
+    let labelled = rows_of::<f64>(n);
+    let padded = rows_of::<f64>(n.saturating_add(pad));
+    let copies = padded.saturating_mul(if other.is_some() { 2 } else { 1 });
+    let run = match (pad, other) {
+        (0, _) => labelled,
+        (_, None) => copies.saturating_add(padded).max(padded.saturating_add(labelled)),
+        (_, Some(_)) => copies.saturating_add(padded).saturating_add(labelled),
     };
-    let kernel = if pad > 0 { rows_of::<f64>(padded) } else { 0 };
-    let input = read(col.dtype()).saturating_add(other.map_or(0, read)).saturating_add(kernel);
+    let beyond = |persistent: BufferKind, peak: u128| ColumnOpAction::Materialize {
+        persistent,
+        transient: peak.saturating_sub(persistent.bytes()),
+    };
     match output {
-        WindowOutputKind::F64 => ColumnOpAction::Materialize {
-            persistent: fixed_dense(DType::F64, n),
-            transient: input,
-        },
+        // The labelled float64 rows are the output.
+        WindowOutputKind::F64 => beyond(fixed_dense(DType::F64, n), inputs.saturating_add(run)),
         // Counts come out as float64 rows, then split into values and presence flags.
-        WindowOutputKind::I64 => ColumnOpAction::Materialize {
-            persistent: fixed_maybe_masked(DType::I64, n, true),
-            transient: input.saturating_add(rows_of::<f64>(n)).saturating_add(n as u128),
-        },
+        WindowOutputKind::I64 => {
+            let persistent = fixed_maybe_masked(DType::I64, n, true);
+            // The float64 counts beside the int64 values, one presence flag per row
+            // and the validity built from them.
+            let split = labelled.saturating_add(n as u128).saturating_add(persistent.bytes());
+            beyond(persistent, inputs.saturating_add(run.max(split)))
+        }
         // `first` / `last` mark the present rows and gather each window's edge row.
         WindowOutputKind::SameDType => {
+            let rows = n.saturating_add(pad);
             let nullable = matches!(col.dtype(), DType::I64 | DType::I32 | DType::Bool);
-            let edges = rows_of::<Option<usize>>(padded).saturating_add(rows_of::<Option<usize>>(n));
+            let edges = rows_of::<Option<usize>>(rows).saturating_add(rows_of::<Option<usize>>(n));
             ColumnOpAction::Materialize {
                 persistent: fixed_maybe_masked(col.dtype(), n, nullable),
-                transient: (padded as u128).saturating_add(edges),
+                transient: (rows as u128).saturating_add(edges),
             }
         }
     }
@@ -411,11 +459,13 @@ fn plan_unary(col: &Column, op: UnaryOp) -> ColumnOpAction {
             }
         }
         UnaryOp::FillNa { value } => plan_fillna(col, value),
-        // Ranks are float64; the present positions are sorted with a stable sort
-        // whose merge scratch holds at most one position per row.
+        // Ranks are float64. The present positions are sorted with a stable sort
+        // whose merge scratch (at most one position per row) is released before
+        // the ranks are written, so the peak is the positions beside the larger of
+        // the two.
         UnaryOp::Rank { .. } => ColumnOpAction::Materialize {
             persistent: fixed_dense(DType::F64, n),
-            transient: rows_of::<usize>(n).saturating_mul(2),
+            transient: rows_of::<usize>(n),
         },
         UnaryOp::NaMask { .. } => ColumnOpAction::Materialize {
             persistent: fixed_dense(DType::Bool, n),
@@ -460,6 +510,9 @@ fn plan_arith(col: &Column, op: ArithOp, rhs: OperandShape) -> ColumnOpAction {
         return ColumnOpAction::ZeroCopy;
     }
     let masked = (!lhs.is_float() && col.has_missing()) || rhs.masked;
+    // `+ - *` keep this column's own validity when the operand has none; a masked
+    // operand's validity (or a combined one) is new to the output.
+    let fresh = rhs.masked;
     let converted = |target: DType| -> u128 {
         let bytes = fixed_dense(target, n).bytes();
         let lhs_bytes = if lhs == target { 0 } else { bytes };
@@ -476,18 +529,18 @@ fn plan_arith(col: &Column, op: ArithOp, rhs: OperandShape) -> ColumnOpAction {
         ArithOp::Bin(BinOp::Sub) if both_bool => ColumnOpAction::ZeroCopy,
         ArithOp::Div | ArithOp::FloorDiv if both_bool => ColumnOpAction::ZeroCopy,
         ArithOp::Bin(_) if same_float => output(lhs, false, 0),
-        ArithOp::Bin(_) if both_bool => output(DType::Bool, masked, 0),
+        ArithOp::Bin(_) if both_bool => output(DType::Bool, fresh, 0),
         ArithOp::Bin(_) => match crate::numeric::binary_supertype(lhs, rhs.dtype) {
-            st @ (DType::I64 | DType::I32) => output(st, masked, converted(st)),
+            st @ (DType::I64 | DType::I32) => output(st, fresh, converted(st)),
             _ => output(DType::F64, false, converted(DType::F64)),
         },
         ArithOp::Div if same_float => output(DType::F64, false, 0),
         ArithOp::Div => output(DType::F64, false, converted(DType::F64)),
         ArithOp::FloorDiv if lhs == DType::F64 && rhs.dtype == DType::F64 => output(DType::F64, false, 0),
         ArithOp::FloorDiv => match crate::numeric::binary_supertype(lhs, rhs.dtype) {
-            // A present zero divisor promotes the integer result to float64, so the
-            // slot holds either result: float64 values and the integer validity.
-            st @ (DType::I64 | DType::I32) => output(DType::F64, true, converted(st).max(converted(DType::F64))),
+            // Exact integer division reads both operands as int64 values; a present
+            // zero divisor instead promotes the whole result to float64.
+            st @ (DType::I64 | DType::I32) if !rhs.zero_divisor => output(st, masked, converted(DType::I64)),
             _ => output(DType::F64, false, converted(DType::F64)),
         },
     }
@@ -529,6 +582,11 @@ fn plan_astype(col: &Column, target: DType) -> ColumnOpAction {
             transient: 0,
         },
         (DType::F32 | DType::F64, DType::Datetime) => ColumnOpAction::ZeroCopy,
+        // Text parses beside one flag per row marking the cells to parse.
+        (DType::F32 | DType::F64, DType::Utf8) => ColumnOpAction::Materialize {
+            persistent: fixed_dense(target, n),
+            transient: n as u128,
+        },
         (DType::F32 | DType::F64, _) => ColumnOpAction::Materialize {
             persistent: fixed_dense(target, n),
             transient: 0,
@@ -537,13 +595,15 @@ fn plan_astype(col: &Column, target: DType) -> ColumnOpAction {
             persistent: fixed_maybe_masked(DType::I64, n, col.has_missing()),
             transient: 0,
         },
+        // A float64 column truncates in place; a float32 one is widened once first.
         (DType::I64 | DType::I32, DType::F32 | DType::F64) => ColumnOpAction::Materialize {
             persistent: fixed_dense(target, n),
-            transient: (n as u128).saturating_mul(std::mem::size_of::<f64>() as u128),
+            transient: if dtype == DType::F32 { rows_of::<f64>(n) } else { 0 },
         },
+        // Integers parse as int64 values (narrowed after for int32) beside the flags.
         (DType::I64 | DType::I32, DType::Utf8) => ColumnOpAction::Materialize {
             persistent: fixed_maybe_masked(target, n, true),
-            transient: 0,
+            transient: (n as u128).saturating_add(if target == DType::I32 { rows_of::<i64>(n) } else { 0 }),
         },
         (DType::I64 | DType::I32 | DType::Bool, DType::I64 | DType::I32 | DType::Bool)
         | (DType::Datetime, DType::Utf8 | DType::I64 | DType::F64) => ColumnOpAction::Materialize {
@@ -589,30 +649,12 @@ impl ColumnOpPlan {
 
     /// Plan applying one uniform [`ColumnOp`] across every column in `cols`.
     pub fn for_columns(cols: &[Column], op: ColumnOp, role: &'static str) -> Self {
-        let rows = cols.first().map_or(0, Column::len);
-        let mut plan = MaterializationPlan::new(role, rows);
-        let first_col_slot = plan.next_slot();
-        let mut cache: [Option<(ColumnIdentity, ColumnOpAction)>; 4] = [None; 4];
-        let mut next_cache = 0usize;
-        let mut max_col_transient = 0u128;
-        for col in cols {
-            let id = col.storage_identity();
-            let action = if let Some((_, cached)) = cache.iter().flatten().find(|&&(k, _)| k == id) {
-                *cached
-            } else {
-                let computed = plan_column_op(col, op);
-                cache[next_cache] = Some((id, computed));
-                next_cache = (next_cache + 1) & 3;
-                computed
-            };
-            push_action(&mut plan, action, &mut max_col_transient);
-        }
-        Self {
-            plan,
-            first_col_slot,
-            base_bytes: 0,
-            max_col_transient,
-        }
+        Self::for_targets(cols, cols.iter().enumerate().map(|(pos, _)| (pos, op)), 0, role)
+    }
+
+    /// Plan applying `ops[pos]` to `cols[pos]`, one operation per column.
+    pub fn for_ops(cols: &[Column], ops: &[ColumnOp], role: &'static str) -> Self {
+        Self::for_targets(cols, ops.iter().copied().enumerate(), 0, role)
     }
 
     /// Plan casting the columns named by `(pos, target)` in `cols`.
@@ -622,20 +664,32 @@ impl ColumnOpPlan {
         base_bytes: u128,
         role: &'static str,
     ) -> Self {
+        Self::for_targets(cols, targets.iter().map(|&(pos, target)| (pos, ColumnOp::Astype(target))), base_bytes, role)
+    }
+
+    /// One output slot per `(pos, op)` target, in order, beside `base_bytes` the
+    /// caller holds. A 4-slot stack cache plans an `Arc`-shared column under the
+    /// same operation once (every output is still billed).
+    fn for_targets(
+        cols: &[Column],
+        targets: impl Iterator<Item = (usize, ColumnOp)>,
+        base_bytes: u128,
+        role: &'static str,
+    ) -> Self {
         let rows = cols.first().map_or(0, Column::len);
         let mut plan = MaterializationPlan::new(role, rows);
         let first_col_slot = plan.next_slot();
-        let mut cache: [Option<((ColumnIdentity, DType), ColumnOpAction)>; 4] = [None; 4];
+        let mut cache: [Option<(ColumnIdentity, ColumnOp, ColumnOpAction)>; 4] = [None; 4];
         let mut next_cache = 0usize;
         let mut max_col_transient = 0u128;
-        for &(pos, target) in targets {
+        for (pos, op) in targets {
             let col = &cols[pos];
-            let key = (col.storage_identity(), target);
-            let action = if let Some((_, cached)) = cache.iter().flatten().find(|&&(k, _)| k == key) {
+            let id = col.storage_identity();
+            let action = if let Some((_, _, cached)) = cache.iter().flatten().find(|(k, o, _)| *k == id && *o == op) {
                 *cached
             } else {
-                let computed = plan_column_op(col, ColumnOp::Astype(target));
-                cache[next_cache] = Some((key, computed));
+                let computed = plan_column_op(col, op);
+                cache[next_cache] = Some((id, op, computed));
                 next_cache = (next_cache + 1) & 3;
                 computed
             };

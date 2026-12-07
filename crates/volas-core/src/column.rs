@@ -167,7 +167,7 @@ mod view;
 pub use view::ColumnView;
 mod build;
 mod cast;
-pub use cast::LosslessCast;
+pub use cast::{CastTarget, LosslessCast};
 mod fold;
 pub use fold::CombineOp;
 mod ops;
@@ -178,6 +178,8 @@ mod transform;
 pub use transform::ClipBound;
 mod admitted;
 pub use admitted::Operand;
+mod replace;
+pub use replace::CellReplacement;
 mod pair;
 use pair::{CellSide, Pair};
 
