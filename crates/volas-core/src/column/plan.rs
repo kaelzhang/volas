@@ -290,6 +290,22 @@ fn fixed_maybe_masked(dtype: DType, rows: usize, masked: bool) -> BufferKind {
     }
 }
 
+/// The storage a `pandas.to_datetime` ingestion ([`ColumnOp::IngestDatetime`]) of
+/// `rows` values of `dtype` writes, known before the input column exists: text
+/// parses and an epoch of any numeric width scales into one datetime row each, and
+/// a datetime is shared back. `None`, a dtype known only once the input is built,
+/// is planned at one row each, the most any readable input writes. A dtype no
+/// ingestion reads is the ingestion's own dtype error.
+pub fn plan_ingest_datetime(dtype: Option<DType>, rows: usize) -> Result<ColumnOpAction> {
+    match dtype {
+        None | Some(DType::Utf8 | DType::I64 | DType::I32 | DType::F64 | DType::F32) => {
+            Ok(ColumnOpAction::Materialize { persistent: fixed_dense(DType::Datetime, rows), transient: 0 })
+        }
+        Some(DType::Datetime) => Ok(ColumnOpAction::ZeroCopy),
+        Some(dtype @ DType::Bool) => Err(super::cast::unreadable_ingestion(dtype)),
+    }
+}
+
 /// Plan the exact persistent and per-column transient storage for applying `op` to `col`.
 pub fn plan_column_op(col: &Column, op: ColumnOp) -> ColumnOpAction {
     let n = col.len();
@@ -298,14 +314,8 @@ pub fn plan_column_op(col: &Column, op: ColumnOp) -> ColumnOpAction {
         ColumnOp::Unary(op) => plan_unary(col, op),
         ColumnOp::Arith { op, rhs } => plan_arith(col, op, rhs),
         ColumnOp::Astype(target) => plan_astype(col, target),
-        // Text parses and an epoch of any numeric width scales into one datetime
-        // row each; a datetime is shared back, and any other dtype raises first.
-        ColumnOp::IngestDatetime => match dtype {
-            DType::Utf8 | DType::I64 | DType::I32 | DType::F64 | DType::F32 => {
-                ColumnOpAction::Materialize { persistent: fixed_dense(DType::Datetime, n), transient: 0 }
-            }
-            DType::Datetime | DType::Bool => ColumnOpAction::ZeroCopy,
-        },
+        // A dtype no ingestion reads raises from the kernel before it allocates.
+        ColumnOp::IngestDatetime => plan_ingest_datetime(Some(dtype), n).unwrap_or(ColumnOpAction::ZeroCopy),
         // Both read float64 rows (a float64 column in place, any other column
         // converted once); interpolation also marks the present rows.
         ColumnOp::Interpolate | ColumnOp::FloatMap => {

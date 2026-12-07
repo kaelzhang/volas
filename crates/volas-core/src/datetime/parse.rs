@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     error::{Result, VolasError},
-    tz::parse_offset_seconds,
+    tz::{parse_offset_seconds, Tz},
     SeededHashSet,
 };
 
@@ -394,7 +394,7 @@ fn read_field(text: &mut &str, p: &mut Fields, spec: Spec) -> Option<()> {
 /// A numeric offset can have several valid prefixes. Resume at the next token
 /// with the next candidate after a mismatch, using a stack independent of the
 /// call stack for arbitrarily long formats.
-fn read_tokens(mut text: &str, mut tokens: &[Token<'_>]) -> Result<Option<i64>> {
+fn read_tokens(mut text: &str, mut tokens: &[Token<'_>], tz: &Tz) -> Result<Option<i64>> {
     let mut fields = Fields::default();
     let mut alternatives = Vec::new();
     let mut explored = None;
@@ -446,7 +446,12 @@ fn read_tokens(mut text: &str, mut tokens: &[Token<'_>]) -> Result<Option<i64>> 
             if !text.is_empty() {
                 return None;
             }
-            Some(fields.wall()?.instant(fields.offset.unwrap_or(0) as i32))
+            // A wall clock with neither an offset nor an epoch is read in `tz`.
+            let wall = fields.wall()?;
+            Some(match (fields.offset, fields.timestamp) {
+                (None, None) => tz.localize_with_carry(wall.civil, wall.carry),
+                (offset, _) => wall.instant(offset.unwrap_or(0) as i32),
+            })
         })();
         match parsed {
             Some(Ok(ns)) => return Ok(Some(ns)),
@@ -475,8 +480,10 @@ impl<'a> Strptime<'a> {
         Self { fmt, tokens, zone_name }
     }
 
-    /// Parse one value, retaining its text in mismatch and range errors.
-    pub fn parse(&self, s: &str) -> Result<i64> {
+    /// Parse one value, a zone-less wall clock read in `tz`, retaining its text in
+    /// mismatch and range errors; a wall clock `tz` skips or repeats is a `Value`
+    /// error.
+    pub fn parse(&self, s: &str, tz: &Tz) -> Result<i64> {
         let fmt = self.fmt;
         let mismatch = || VolasError::Value(format!("\"{s}\" does not match format \"{fmt}\""));
         let tokens = self.tokens.as_ref().ok_or_else(mismatch)?;
@@ -486,8 +493,11 @@ impl<'a> Strptime<'a> {
                  offset (%z / %:z), or parse without format= and localize"
             )));
         }
-        read_tokens(s, tokens)
-            .map_err(|_| VolasError::Overflow(format!("\"{s}\" is outside the datetime64[ns] range")))?
+        read_tokens(s, tokens, tz)
+            .map_err(|error| match error {
+                VolasError::Value(_) => error,
+                _ => VolasError::Overflow(format!("\"{s}\" is outside the datetime64[ns] range")),
+            })?
             .ok_or_else(mismatch)
     }
 }

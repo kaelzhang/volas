@@ -31,14 +31,15 @@ impl LosslessCast<'_> {
 /// datetime column (parsed / shared) or from an int64 / float64 epoch counted in
 /// `unit` (`"s"` / `"ms"` / `"us"` / `"ns"`) and truncated to it
 /// (`astype('datetime64[unit]')`); or a datetime ingested as `pandas.to_datetime`
-/// reads it: text parsed (by the strptime `format` when one is given), a datetime
-/// shared, and an int32 / int64 / float32 / float64 epoch in `unit` rounded to the
-/// nearest nanosecond.
+/// reads it: text parsed (by the strptime `format` when one is given) with a
+/// zone-less wall clock read in `tz` (`&Tz::Utc` for UTC) and an offset-aware one
+/// absolute, a datetime shared, and an int32 / int64 / float32 / float64 epoch in
+/// `unit` rounded to the nearest nanosecond.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CastTarget<'a> {
     DType(DType),
     Datetime { unit: &'a str },
-    Ingest { unit: &'a str, format: Option<&'a str> },
+    Ingest { unit: &'a str, format: Option<&'a str>, tz: &'a crate::tz::Tz },
 }
 
 impl CastTarget<'_> {
@@ -65,12 +66,26 @@ enum EpochConversion {
     Ingest,
 }
 
+/// The error of an epoch conversion over a `dtype` column it cannot read.
+fn unreadable_epoch(dtype: DType, conversion: EpochConversion) -> VolasError {
+    let expected = match conversion {
+        EpochConversion::Cast => "int64 / float64",
+        EpochConversion::Ingest => "int32 / int64 / float32 / float64",
+    };
+    VolasError::DType(format!("cannot read a {dtype} column as an epoch timestamp (need {expected})"))
+}
+
+/// The error of a `pandas.to_datetime` ingestion of a `dtype` column it cannot read.
+pub(super) fn unreadable_ingestion(dtype: DType) -> VolasError {
+    unreadable_epoch(dtype, EpochConversion::Ingest)
+}
+
 impl Column {
     /// Parse this column into a [`Column`] of datetime values (epoch ns, UTC). `Str`
-    /// cells are parsed via [`datetime::parse_cell_ns_in_tz`] (a naive string is UTC,
-    /// an offset-aware one absolute); an already-`Datetime` column is shared back
-    /// (cheap). Errors on an unparseable cell or an unsupported dtype.
-    pub(crate) fn to_datetime(&self) -> Result<Column> {
+    /// cells are parsed via [`datetime::parse_cell_ns_in_tz`] (a naive string is read
+    /// in `tz`, an offset-aware one is absolute); an already-`Datetime` column is
+    /// shared back (cheap). Errors on an unparseable cell or an unsupported dtype.
+    pub(crate) fn to_datetime_in(&self, tz: &crate::tz::Tz) -> Result<Column> {
         match self {
             Column { data: ColumnData::Datetime(_) } => Ok(self.clone()),
             Column { data: ColumnData::Str(v, val) } => {
@@ -83,7 +98,7 @@ impl Column {
                         out.push(datetime::NAT);
                         continue;
                     }
-                    out.push(datetime::parse_cell_ns_in_tz(s, &crate::tz::Tz::Utc)?);
+                    out.push(datetime::parse_cell_ns_in_tz(s, tz)?);
                 }
                 Ok(Column::datetime(out))
             }
@@ -96,17 +111,18 @@ impl Column {
 
     /// Parse a text column by the explicit strptime `format` (pandas `format=`):
     /// faster and unambiguous. A missing, blank or NaT-word cell is `NaT`; any other
-    /// cell must match the format. Each row is written into one exactly sized buffer.
-    fn to_datetime_formatted(&self, format: &str) -> Result<Column> {
+    /// cell must match the format, a zone-less one read in `tz`. Each row is written
+    /// into one exactly sized buffer.
+    fn to_datetime_formatted(&self, format: &str, tz: &crate::tz::Tz) -> Result<Column> {
         let Column { data: ColumnData::Str(v, val) } = self else {
-            return self.to_datetime();
+            return self.to_datetime_in(tz);
         };
         let parser = datetime::Strptime::new(format);
         stats::try_collect(v.len(), v.iter().enumerate().map(|(i, s)| {
             if !val.is_valid(i) || s.trim().is_empty() || datetime::is_nat_text(s) {
                 Ok(datetime::NAT)
             } else {
-                parser.parse(s)
+                parser.parse(s, tz)
             }
         }))
         .map(Column::datetime)
@@ -165,16 +181,7 @@ impl Column {
                 stats::try_collect(v.len(), v.iter().map(|&x| if x.is_nan() { Ok(datetime::NAT) } else { f64_to_ns(f64::from(x)) }))
                     .map(Column::datetime)
             }
-            (other, conversion) => {
-                let expected = match conversion {
-                    EpochConversion::Cast => "int64 / float64",
-                    EpochConversion::Ingest => "int32 / int64 / float32 / float64",
-                };
-                Err(VolasError::DType(format!(
-                    "cannot read a {} column as an epoch timestamp (need {expected})",
-                    other.dtype()
-                )))
-            }
+            (other, conversion) => Err(unreadable_epoch(other.dtype(), conversion)),
         }
     }
 
@@ -194,11 +201,10 @@ impl Column {
     pub(crate) fn cast_to(&self, target: CastTarget<'_>) -> Result<Column> {
         match (target, &self.data) {
             (CastTarget::DType(dtype), _) => self.cast(dtype),
-            (CastTarget::Datetime { .. } | CastTarget::Ingest { format: None, .. }, ColumnData::Datetime(_) | ColumnData::Str(..)) => {
-                self.to_datetime()
-            }
-            (CastTarget::Ingest { format: Some(format), .. }, ColumnData::Datetime(_) | ColumnData::Str(..)) => {
-                self.to_datetime_formatted(format)
+            (CastTarget::Datetime { .. }, ColumnData::Datetime(_) | ColumnData::Str(..)) => self.to_datetime_in(&crate::tz::Tz::Utc),
+            (CastTarget::Ingest { format: None, tz, .. }, ColumnData::Datetime(_) | ColumnData::Str(..)) => self.to_datetime_in(tz),
+            (CastTarget::Ingest { format: Some(format), tz, .. }, ColumnData::Datetime(_) | ColumnData::Str(..)) => {
+                self.to_datetime_formatted(format, tz)
             }
             (CastTarget::Datetime { unit }, _) => self.epoch_to_datetime(unit),
             (CastTarget::Ingest { unit, .. }, _) => self.epoch_to_datetime_rounded(unit),
@@ -318,7 +324,7 @@ impl Column {
                 admitted.finish();
                 Ok(out)
             }
-            DType::Datetime => self.to_datetime(),
+            DType::Datetime => self.to_datetime_in(&crate::tz::Tz::Utc),
         }
     }
 

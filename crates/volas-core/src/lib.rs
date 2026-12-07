@@ -36,7 +36,7 @@ pub use buffer::{Buffer, Element, Float, NanFact};
 pub use strbuf::{StrBuffer, StrBufferBuilder};
 pub use column::{
     admit_column_bytes, astype_str_payload_bytes, CastTarget, CellReplacement, ClipBound, na_storage_bytes,
-    plan_column_op, sum_column_bytes, AdmittedColumnOps, ArithOp, BinOp, BoolOp, CmpOp, Column,
+    plan_column_op, plan_ingest_datetime, sum_column_bytes, AdmittedColumnOps, ArithOp, BinOp, BoolOp, CmpOp, Column,
     ColumnBorrowExport, ColumnExport, ColumnIdentity, ColumnOp, ColumnOpAction, ColumnOpPlan,
     ColumnView, CombineOp, FoldPlan, LosslessCast, Operand, OperandShape, RowGroups, Scalar,
     UnaryOp, WindowOutputKind,

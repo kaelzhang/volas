@@ -630,7 +630,7 @@ pub fn strftime(ns: i64, tz: &Tz, fmt: &str) -> Result<String> {
 /// silently skipped — an abbreviation does not identify a zone. A `Value` error when `s` does not
 /// match `fmt`.
 pub fn parse_ns_format(s: &str, fmt: &str) -> Result<i64> {
-    Strptime::new(fmt).parse(s)
+    Strptime::new(fmt).parse(s, &Tz::Utc)
 }
 
 #[cfg(test)]

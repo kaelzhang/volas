@@ -235,12 +235,15 @@ assert_eq!(std_ddof(values, 1), 2.0);
     replaces `cast(dtype)`. `CastTarget::Datetime { unit }` replaces
     `to_datetime()` on text and `epoch_to_datetime(unit)`: it parses text, or
     truncates an int64 / float64 epoch counted in `unit`. `CastTarget::Ingest
-    { unit, format }` replaces `epoch_to_datetime_rounded(unit)` and
-    `pandas.to_datetime`-style parsing: it parses text (by the strptime `format`
-    when given), and rounds an int32, int64, float32 or float64 epoch in `unit` to
-    the nearest nanosecond. `DataFrame::cast_columns` and
-    `ColumnOpPlan::for_astype` take `(position, CastTarget)` pairs and cast several
-    columns under one admission.
+    { unit, format, tz }` replaces `to_datetime_tz(tz)`,
+    `epoch_to_datetime_rounded(unit)` and `pandas.to_datetime`-style parsing: it
+    parses text (by the strptime `format` when given), reading a wall clock
+    without an offset in `tz` (`&Tz::Utc` for UTC) and one with an offset as
+    that instant, and rounds an int32, int64, float32 or float64 epoch in `unit`
+    to the nearest nanosecond. `col.to_datetime_tz(tz)` becomes
+    `col.astype(CastTarget::Ingest { unit: "ns", format: None, tz: &tz })`.
+    `DataFrame::cast_columns` and `ColumnOpPlan::for_astype` take
+    `(position, CastTarget)` pairs and cast several columns under one admission.
   - `plan_replace(hit, value)` counts the rows to replace, and its `run` admits
     the rewritten column before writing it. `DataFrame::replace_cells` replaces
     across a frame under one admission.
