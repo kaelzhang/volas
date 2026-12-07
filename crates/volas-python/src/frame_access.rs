@@ -120,11 +120,12 @@ impl PyDataFrame {
             None => this.inner.set_column(&name, col).map_err(pyerr)?,
         }
         this.record_write();
-        if adds_rows {
-            this.maybe_compact()?;
-        }
         if converts_cached_column {
             this.prune_window_declarations();
+        }
+        this.observe_warmup();
+        if adds_rows {
+            this.maybe_compact()?;
         }
         Ok(())
     }
@@ -388,6 +389,7 @@ impl PyDataFrame {
         }
         if rows.height() != 0 {
             self.record_write();
+            self.observe_warmup();
         }
         self.maybe_compact()?;
         Ok(())

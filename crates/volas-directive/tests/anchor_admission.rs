@@ -2,6 +2,8 @@
 //! kernels, unseeded warm-up anchors, one-pass fallback, chains, explicit prefix
 //! anchors, and anchor replay.
 
+#[path = "support/session.rs"]
+mod session;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -76,7 +78,8 @@ fn cached_after_append(name: &str) -> DataFrame {
 #[test]
 fn resident_smoothing_refuses_foreign_binding_and_checkpoint_position() {
     use volas_core::dataframe::StateBuffer;
-    use volas_directive::exec::{advance_cached_session, resume_cache, uses_resume_cache};
+    use session::advance_cached_session;
+    use volas_directive::exec::{resume_cache, uses_resume_cache};
 
     let ema = parse("ema:3").unwrap();
     let smma = parse("smma:3").unwrap();
@@ -101,7 +104,7 @@ fn resident_smoothing_refuses_foreign_binding_and_checkpoint_position() {
 
 #[test]
 fn a_resident_step_reuses_its_staged_slot() {
-    use volas_directive::exec::advance_cached_session;
+    use session::advance_cached_session;
 
     // EMA(3) seeds at the mean 4 of 2, 4, 6; with weight 1/2 the price 8
     // moves it to 6. Replacing that bar with the same close steps the same

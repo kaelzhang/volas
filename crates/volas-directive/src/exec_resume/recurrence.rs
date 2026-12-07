@@ -373,17 +373,16 @@ pub fn uses_resume_cache(node: &Ast) -> bool {
     codec(bc.name, bc.sub, bc.args).is_some()
 }
 
-/// Advance cached column `name` of `frame` by one row in its live session and
-/// publish the value with the session. Operands are read from `input` (the frame
-/// itself, or the frame preceded by its lead). `None` declines without a change.
+/// Advance a cached column's lent continuation `session` by row `row` in its live
+/// session, reading operands from `df` (the frame, or the frame preceded by its
+/// lead). `None` declines without a change.
 #[doc(hidden)]
 pub fn advance_cached_session(
-    frame: &mut DataFrame, input: Option<&DataFrame>, name: &str, node: &Ast, (row, since): (usize, usize),
+    df: &DataFrame, node: &Ast, (row, since): (usize, usize), session: &mut volas_core::dataframe::CacheSession,
 ) -> Result<Option<f64>> {
     let Continuation::Own(cmd) = node.continuation() else { return Ok(None); };
     let bc = super::bound(cmd);
     let codec = continued!(codec(bc.name, bc.sub, bc.args));
-    let df = input.unwrap_or(frame);
     if row >= df.height() || !super::holds_operands(df, node, row, since) { return Ok(None); }
     if let Codec::Volatility(codec) = codec {
         if !enough_rows(df.origin(), row, since, codec.seed_rows()) { return Ok(None); }
@@ -393,16 +392,16 @@ pub fn advance_cached_session(
         values[slot] = continued!(super::row::operand(df, cmd, slot, name, row, &|_, _| None));
     }
     match codec {
-        Codec::Smoothing(codec) => advance_session(frame, name, codec, &bc, values),
-        Codec::Volatility(codec) => advance_session(frame, name, codec, &bc, values),
+        Codec::Smoothing(codec) => advance_session(df, session, codec, &bc, values),
+        Codec::Volatility(codec) => advance_session(df, session, codec, &bc, values),
     }
 }
 
 fn advance_session<C: Recurrence>(
-    frame: &mut DataFrame, name: &str, codec: C, cmd: &super::BoundCommand, values: [f64; 3],
+    df: &DataFrame, session: &mut volas_core::dataframe::CacheSession, codec: C, cmd: &super::BoundCommand, values: [f64; 3],
 ) -> Result<Option<f64>> {
-    frame.advance_computed_live(
-        name,
+    session.step_live(
+        df,
         |state| ResumeSession::open(cmd, codec, state),
         |_, session: &mut ResumeSession<C>| session.advance_one(values).map(Some),
     )

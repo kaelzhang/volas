@@ -337,7 +337,7 @@ impl<'py> ComputedPlan<'py> {
         if !(described && earlier) {
             return Err(refuse(format!("the carried state of \"{name}\"")));
         }
-        if first_present.is_some_and(|at| at < since || at >= held_end) {
+        if first_present.is_some_and(|at| at >= held_end) {
             return Err(field("first_present"));
         }
 

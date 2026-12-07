@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use super::derive::NoReplay;
 use super::*;
+use super::test_publish::Publish;
 use crate::tz::Tz;
 
 /// A replay that has the history: the state of a checkpoint it gives names its row.
@@ -642,14 +643,12 @@ fn a_selection_shares_immutable_states_and_continues_independently() {
     assert_eq!(tail.computed_resume_state("ema").unwrap().0.as_ptr(), source_state);
     let mut sibling = tail.clone();
     for selected in [&mut tail, &mut sibling] {
-        let row = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![10.0])], None).unwrap();
-        selected.append(&row).unwrap();
-        selected.step_computed_state("ema", |_, prior, _, next| {
+        selected.append(&DataFrame::new(vec!["close".into()], vec![Column::f64(vec![10.0])], None).unwrap()).unwrap();
+        selected.resume_computed_value("ema", |_, prior, _, next| {
             next.copy_from_slice(prior);
             next[0] += 1.0;
-            Some(next[0])
-        }).unwrap();
-        selected.update_computed_value("ema", 3, 10.0).unwrap();
+            Some(next[0]) }).unwrap();
+        assert_eq!(selected.column("ema").unwrap().as_f64().unwrap()[3], 10.0);
         assert_eq!(selected.computed_resume_state("ema").unwrap().0, &[10.0]);
     }
     assert_eq!(source.computed_resume_state("ema").unwrap().0, &[9.0]);
@@ -666,7 +665,8 @@ fn state_scratch_reuse_handles_unique_shared_and_weak_owners() {
             let held = (sharing == 1).then(|| scratch.clone());
             let weak = (sharing == 2).then(|| scratch.is_released());
             df.computed.get_mut("ema").unwrap().scratch = Some(scratch);
-            let output = df.step_computed_state("ema", |_, prior, _, next| {
+            df.append(&DataFrame::new(vec!["close".into()], vec![Column::f64(vec![5.0])], None).unwrap()).unwrap();
+            let output = df.resume_computed_value("ema", |_, prior, _, next| {
                 assert_eq!(prior, &[3.0]);
                 if sharing == 0 { assert_eq!(next.as_ptr(), original); }
                 next[0] = 4.0;

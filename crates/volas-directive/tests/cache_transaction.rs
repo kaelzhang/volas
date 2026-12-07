@@ -9,7 +9,10 @@ use std::sync::Arc;
 
 use volas_core::dataframe::StateBuffer;
 use volas_core::{Column, DataFrame, VolasError};
-use volas_directive::exec::{advance_cached_session, execute_for_live_cache};
+#[path = "support/session.rs"]
+mod session;
+use session::advance_cached_session;
+use volas_directive::exec::execute_for_live_cache;
 use volas_directive::parse;
 
 fn bars(prices: Vec<f64>) -> DataFrame {

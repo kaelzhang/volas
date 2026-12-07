@@ -4,6 +4,7 @@
 //! column already known to hold none.
 
 use super::*;
+use super::test_publish::Publish;
 use crate::CombineOp;
 
 const NAN: f64 = f64::NAN;
@@ -117,13 +118,17 @@ fn update_computed_tail_writing_a_nan() {
 }
 
 #[test]
-fn update_computed_value_writing_and_clearing_a_nan() {
+fn a_one_row_publication_writing_and_clearing_a_nan() {
     let mut df = known_clean();
-    df.update_computed_value("c", 2, NAN).unwrap();
+    df.set_computed_states("c", Some(vec![6.0]), Some(vec![5.0])).unwrap();
+    let bar = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![3.0])], None).unwrap();
+    // The replaced last row resumes from the state before it and publishes its value.
+    df.replace_last_row(&bar, 0).unwrap();
+    df.resume_computed_value("c", |_, _, _, next| { next[0] = 0.0; Some(NAN) }).unwrap();
     assert!(df.column("c").unwrap().has_nan());
-    df.update_computed_value("c", 2, 1.0).unwrap();
+    df.replace_last_row(&bar, 0).unwrap();
+    df.resume_computed_value("c", |_, _, _, next| { next[0] = 0.0; Some(1.0) }).unwrap();
     assert!(!df.column("c").unwrap().has_nan());
-    df.update_computed_value("c", 0, 2.0).unwrap();
     assert_eq!(df.column("c").unwrap().known_has_nan(), Some(false));
 }
 

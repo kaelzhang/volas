@@ -1,5 +1,6 @@
     use super::*;
     use super::derive::NoReplay;
+    use super::test_publish::Publish;
     use crate::index::IndexKind;
     use crate::CombineOp;
     use crate::DType;
@@ -392,26 +393,25 @@
     #[test]
     fn a_step_advances_the_two_states() {
         let mut df = ten_rows();
-        assert_eq!(df.step_computed_state("close", |_, _, _, _| Some(1.0)).unwrap(), None); // no state
-        assert_eq!(df.step_computed_state("missing", |_, _, _, _| Some(1.0)).unwrap(), None);
+        assert_eq!(df.resume_computed_value("close", |_, _, _, _| Some(1.0)).unwrap(), None); // no state
+        assert_eq!(df.resume_computed_value("missing", |_, _, _, _| Some(1.0)).unwrap(), None);
         let mut df2 = stale_last_row();
-        let got = df2.step_computed_state("close", |frame, prev, origin, next| {
+        let got = df2.resume_computed_value("close", |frame, prev, origin, next| {
             assert_eq!((frame.height(), prev, origin, next.len()), (10, &[8.0][..], 0, 1));
             next[0] = 9.0;
             Some(9.0)
         }).unwrap();
         assert_eq!(got, Some(9.0));
-        df2.update_computed_value("close", 9, 9.0).unwrap();
+        assert_eq!(df2.column("close").unwrap().as_f64().unwrap()[9], 9.0);
+        assert_eq!((meta(&df2).state.as_ref().map(|words| words.words().unwrap().to_vec()), meta(&df2).state_before_last.as_ref().map(|words| words.words().unwrap().to_vec())), (Some(vec![9.0]), Some(vec![8.0])));
+        // a fresh column has no row to advance: untouched
+        assert_eq!(df2.resume_computed_value("close", |_, _, _, _| Some(1.0)).unwrap(), None);
         assert_eq!((meta(&df2).state.as_ref().map(|words| words.words().unwrap().to_vec()), meta(&df2).state_before_last.as_ref().map(|words| words.words().unwrap().to_vec())), (Some(vec![9.0]), Some(vec![8.0])));
         // declined: untouched
-        assert_eq!(df2.step_computed_state("close", |_, _, _, _| None).unwrap(), None);
-        assert_eq!((meta(&df2).state.as_ref().map(|words| words.words().unwrap().to_vec()), meta(&df2).state_before_last.as_ref().map(|words| words.words().unwrap().to_vec())), (Some(vec![9.0]), Some(vec![8.0])));
-        // a Vec resume of one row advances the same way
         let mut df3 = stale_last_row();
-        df3.update_computed_value("close", 9, 9.0).unwrap();
-        df3.advance_computed_state("close", vec![9.0]).unwrap();
-        assert_eq!((meta(&df3).state.as_ref().map(|words| words.words().unwrap().to_vec()), meta(&df3).state_before_last.as_ref().map(|words| words.words().unwrap().to_vec())), (Some(vec![9.0]), Some(vec![8.0])));
-        df3.advance_computed_state("missing", vec![1.0]).unwrap(); // no-op
+        assert_eq!(df3.resume_computed_value("close", |_, _, _, _| None).unwrap(), None);
+        assert_eq!((meta(&df3).state.as_ref().map(|words| words.words().unwrap().to_vec()), meta(&df3).state_before_last.as_ref().map(|words| words.words().unwrap().to_vec())), (Some(vec![8.0]), Some(vec![7.0])));
+        assert_eq!(meta(&df3).valid_rows, 9);
         df3.set_computed_states("close", Some(vec![1.0]), None).unwrap();
         assert_eq!(meta(&df3).state_before_last.as_ref().map(|words| words.words().unwrap().to_vec()), None);
         df3.set_computed_states("missing", None, None).unwrap(); // no-op
@@ -426,13 +426,14 @@
     #[test]
     fn a_state_of_another_row_is_never_resumed() {
         let mut df = stale_last_row();
+        df.append(&DataFrame::new(vec!["x".into()], vec![Column::f64(vec![10.0])], None).unwrap()).unwrap();
         // the row is written without advancing the state: the state now describes row 8
         // while the last valid row is 9
         df.update_computed_value("close", 9, 9.0).unwrap();
         assert_eq!(df.computed_resume_state("close"), None);
-        assert_eq!(df.step_computed_state("close", |_, _, _, _| Some(1.0)).unwrap(), None);
-        // a later valid write with the state before it is advanced again
-        df.advance_computed_state("close", vec![9.0]).unwrap();
+        assert_eq!(df.resume_computed_value("close", |_, _, _, _| Some(1.0)).unwrap(), None);
+        // endpoints attached with a later write describe the last valid row again
+        df.set_computed_states("close", Some(vec![9.0]), Some(vec![8.0])).unwrap();
         assert_eq!(df.computed_resume_state("close"), Some((&[9.0][..], 0)));
     }
 
@@ -450,11 +451,10 @@
         df.invalidate_computed_forming_row(9); // already stale there: unchanged
         assert_eq!(meta(&df).state.as_ref().map(|words| words.words().unwrap().to_vec()), Some(vec![8.0]));
         // the step after the replacement recycles the dropped buffer
-        df.step_computed_state("close", |_, _, _, next| {
+        df.resume_computed_value("close", |_, _, _, next| {
             next[0] = 9.5;
             Some(9.5)
         }).unwrap();
-        df.update_computed_value("close", 9, 9.5).unwrap();
         assert_eq!((meta(&df).state.as_ref().map(|words| words.words().unwrap().to_vec()), meta(&df).state_before_last.as_ref().map(|words| words.words().unwrap().to_vec())), (Some(vec![9.5]), Some(vec![8.0])));
         // a replacement without a state before it leaves none
         df.set_computed_states("close", Some(vec![9.5]), None).unwrap();
@@ -527,9 +527,9 @@
         // an earlier rewrite keeps the cursor
         df.update_computed_value("close", 1, 7.0).unwrap();
         assert_eq!(meta(&df).valid_rows, 4);
-        // a data column has no cursor to move
-        df.update_computed_tail("x", 0, &Column::f64(vec![5.0])).unwrap();
-        assert_eq!(df.column("x").unwrap().get_f64(0), 5.0);
+        // a data column is no cache to publish into
+        assert!(matches!(df.update_computed_tail("x", 0, &Column::f64(vec![5.0])), Err(VolasError::ColumnNotFound(_))));
+        assert_eq!(df.column("x").unwrap().get_f64(0), 0.0);
     }
 
     #[test]

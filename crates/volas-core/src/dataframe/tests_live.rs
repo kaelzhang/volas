@@ -2,6 +2,7 @@
 //! before as its own record; every refusal restores the column and both endpoints.
 
 use super::*;
+use super::test_publish::Publish;
 use crate::materialization::StateWorkspace;
 
 /// A running total that remembers its value one row earlier.
@@ -83,10 +84,10 @@ fn every_refusal_restores_the_column_and_both_endpoints() {
         assert_eq!(carried(&df), before);
         assert_eq!(df.advance_computed_live("c", |state| state.live::<Total>(), add).unwrap(), Some(8.0));
     }
-    // A column whose dtype cannot hold the value refuses the write after the step.
+    // A column whose dtype cannot hold a one-row value declines before the step.
     let mut df = replaced(Column::i64(vec![1, 3, 7]));
     let before = carried(&df);
-    assert!(matches!(df.advance_computed_live("c", |state| state.live::<Total>(), add), Err(VolasError::DType(_))));
+    assert_eq!(df.advance_computed_live("c", |state| state.live::<Total>(), add).unwrap(), None);
     assert_eq!(carried(&df), before);
     // A session it cannot open is declined without a change.
     let mut df = replaced(Column::f64(vec![1.0, 3.0, 7.0]));

@@ -357,7 +357,7 @@ impl DataFrame {
         for (name, meta) in &self.computed {
             assert!(self.name_to_idx.contains_key(name.as_ref()), "computed {name:?} is not a column");
             assert!(meta.since <= self.origin, "computed {name:?} history starts after row 0");
-            assert!(meta.first_present.is_none_or(|at| at >= meta.since), "computed {name:?} first value before history");
+            assert!(meta.first_present.is_none_or(|at| at < self.origin + self.height), "computed {name:?} first value after its rows");
             assert!(meta.valid_rows <= self.height, "computed {name:?} cursor past the height");
             // a carried state describes a valid row of THIS frame (never one before it)
             if meta.state.is_some() {
@@ -648,6 +648,8 @@ pub use derive::CompactionCheckpoint;
 mod lead;
 mod computed;
 pub use computed::StaleComputed;
+mod publish;
+pub use publish::{CachePublication, CacheSession, CacheStates};
 mod state_buffer;
 mod state_words;
 pub use state_buffer::{LiveState, StateBuffer, StateSnapshot};
@@ -676,3 +678,5 @@ mod tests_history;
 mod tests_derive;
 #[cfg(test)]
 mod tests_live;
+#[cfg(test)]
+mod test_publish;

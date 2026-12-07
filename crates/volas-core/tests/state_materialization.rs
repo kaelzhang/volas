@@ -1,3 +1,6 @@
+#[path = "support/publish.rs"]
+mod publish;
+use publish::Publish as _;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 

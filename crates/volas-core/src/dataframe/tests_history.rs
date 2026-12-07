@@ -2,6 +2,7 @@
 
 use crate::column::ColumnData;
 use super::*;
+use super::test_publish::Publish;
 use super::derive::NoReplay;
 
 fn frame(rows: usize) -> DataFrame {
@@ -143,7 +144,7 @@ fn computed_scalar_rejects_an_integer_column_without_writing_or_advancing() {
     df.invalidate_computed_on_write("close").unwrap();
     let err = df.update_computed_value("integer", 0, 1.5).unwrap_err();
     assert!(matches!(err, VolasError::DType(_)));
-    assert!(err.to_string().contains("computed scalar dtype F64 does not match"));
+    assert!(err.to_string().contains("computed tail dtype float64 does not match column \"integer\" dtype int64"), "{err}");
     assert_eq!(df.column("integer").unwrap().get_i64(0), 42);
     assert_eq!(df.computed_columns()[0].1.valid_rows, 0);
 }
@@ -357,7 +358,7 @@ fn a_short_live_window_does_not_keep_a_unique_owned_seed_allocation() {
 }
 
 #[test]
-fn rewriting_a_cached_column_from_row_zero_restarts_its_first_present_position() {
+fn rewriting_a_cached_column_from_row_zero_keeps_a_first_present_position_before_it() {
     let mut source = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1., 2., 3., 4.])], None).unwrap();
     source.set_computed_column("signal", Column::f64(vec![2.; 4]), std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window }).unwrap();
     let mut frame = source.rows(2, 4, &NoReplay).unwrap();
@@ -365,7 +366,13 @@ fn rewriting_a_cached_column_from_row_zero_restarts_its_first_present_position()
     frame.update_computed_tail("signal", 0, &Column::f64(vec![f64::NAN, 7.])).unwrap();
     let continuation = frame.continuation().unwrap();
     assert_eq!(continuation.computed[0].since, 2);
-    assert_eq!(continuation.computed[0].first_present, Some(3));
+    // The output at row 0 ended the series' warm-up before this frame's rows.
+    assert_eq!(continuation.computed[0].first_present, Some(0));
+    // A restart with no earlier output records the first one it writes.
+    let mut fresh = source.rows(2, 4, &NoReplay).unwrap();
+    fresh.computed.get_mut("signal").unwrap().first_present = None;
+    fresh.update_computed_tail("signal", 0, &Column::f64(vec![f64::NAN, 7.])).unwrap();
+    assert_eq!(fresh.continuation().unwrap().computed[0].first_present, Some(3));
 }
 
 struct StateAt;

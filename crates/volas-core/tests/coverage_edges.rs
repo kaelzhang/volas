@@ -1,3 +1,6 @@
+#[path = "support/publish.rs"]
+mod publish;
+use publish::Publish as _;
 use volas_core::{Column, DataFrame, History, Reach};
 
 fn frame_with_computed_f64() -> DataFrame {

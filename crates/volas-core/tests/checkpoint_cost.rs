@@ -1,4 +1,7 @@
 //! Checkpoint lifetime sharing keeps live checkpoints and batch anchors bounded in allocations.
+#[path = "support/publish.rs"]
+mod publish;
+use publish::Publish as _;
 #[path = "support/allocation.rs"]
 mod allocation;
 use allocation::measure;
@@ -260,12 +263,11 @@ fn live_retention_keeps_the_recycled_resume_buffer() {
         Some(next[0])
     };
     frame.append(&row).unwrap();
-    let value = frame.step_computed_state("ema", step).unwrap().unwrap();
-    frame.update_computed_value("ema", 32, value).unwrap();
+    frame.resume_computed_value("ema", step).unwrap().unwrap();
     let mut kept = frame.retain_tail(16, &NoReplay).unwrap();
     drop(frame); // compaction replaces its source, making the recycled buffer unique
     kept.append(&row).unwrap();
-    let (value, calls, bytes) = measure(|| kept.step_computed_state("ema", step).unwrap().unwrap());
+    let (value, calls, bytes) = measure(|| kept.resume_computed_value("ema", step).unwrap().unwrap());
     assert_eq!(value, 4.0);
     assert_eq!((calls, bytes), (0, 0), "retention must not discard the live resume scratch");
 }
