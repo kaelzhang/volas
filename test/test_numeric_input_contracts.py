@@ -2,8 +2,10 @@
 
 from datetime import date, datetime, time, timedelta, tzinfo
 from decimal import Decimal
+import gc
 import inspect
 from pathlib import Path
+import tracemalloc
 import warnings
 
 import numpy as np
@@ -87,6 +89,49 @@ def _object_scalar(value):
     wrapped = np.empty((), dtype=object)
     wrapped[()] = value
     return wrapped
+
+
+@pytest.mark.parametrize("owner", ["series", "frame"])
+@pytest.mark.parametrize("method, arg", [(method, arg) for method, arg, *_ in _REAL_PARAMETERS])
+@pytest.mark.parametrize("dtype", ["U", "S", "V", "StringDType"])
+@pytest.mark.parametrize("size", [64 * 1024, 256 * 1024], ids=["64KiB", "256KiB"])
+def test_real_parameter_rejects_array_dtype_with_constant_peak(owner, method, arg, dtype, size):
+    df = volas.DataFrame({"x": [0.0, 8.0]})
+    obj = df["x"] if owner == "series" else df
+    if dtype == "V":
+        value = np.zeros((), dtype=f"V{size}")
+    elif dtype == "StringDType":
+        value = np.array("a" * size, dtype=np.dtypes.StringDType())
+    else:
+        content = "a" * size if dtype == "U" else b"a" * size
+        value = np.array(content, dtype=f"{dtype}{size}")
+
+    gc.collect()
+    with pytest.raises(TypeError):
+        tracemalloc.start()
+        try:
+            _call_real_parameter(obj, method, arg, value)
+        finally:
+            _, peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+
+    # Both sizes share a fixed allowance for call dispatch and the exception.
+    assert peak < 8 * 1024, f"{dtype} with {size} bytes of payload peaked at {peak} bytes"
+
+
+@pytest.mark.parametrize("dtype", [np.int32, np.uint64, object])
+def test_real_parameter_admits_numeric_arrays_using_stored_dtype(dtype):
+    class ArrayWithDtypeProperty(np.ndarray):
+        @property
+        def dtype(self):
+            raise AssertionError("read the array's own dtype descriptor")
+
+    value = np.array(1, dtype=dtype).view(ArrayWithDtypeProperty)
+    with pytest.raises(AssertionError, match="own dtype descriptor"):
+        value.dtype
+    s = volas.DataFrame({"x": [0, 8]})["x"]
+    assert s.quantile(value) == 8.0
+    assert s.clip(lower=value).to_list() == [1, 8]
 
 
 class _ComplexWithFloat(complex):

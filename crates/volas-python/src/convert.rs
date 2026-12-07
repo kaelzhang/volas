@@ -99,7 +99,10 @@ fn real_parameter<'a, 'py>(
 ) -> PyResult<RealParameter<'a, 'py>> {
     use RealParameter::{Bool, Float, Integer};
     let value = match key.cast::<PyUntypedArray>() {
-        Ok(array) if array.ndim() == 0 => Cow::Owned(crate::cell_scalar::normalize_numpy_scalar(array)?),
+        // Reject from metadata before unboxing can copy a variable-width value.
+        Ok(array) if array.ndim() == 0 && matches!(array.dtype().kind(), b'b' | b'i' | b'u' | b'f' | b'O') => {
+            Cow::Owned(crate::cell_scalar::normalize_numpy_scalar(array)?)
+        }
         Ok(_) => return Err(invalid()),
         Err(_) => Cow::Borrowed(key),
     };
