@@ -56,6 +56,8 @@ PUBLIC_TOKENS = {
     "test/test_numpy_export_matrix.py": {"V2", "V8", "V16"},
     "test/test_numpy_missing_conversion.py": {"V2"},
     "test/test_numpy_resolved_dtype.py": {"M8", "V2", "V8"},
+    "test/test_numpy_import_layouts.py": {"V4"},
+    "test/test_admission_followups.py": {"V4"},
 }
 
 

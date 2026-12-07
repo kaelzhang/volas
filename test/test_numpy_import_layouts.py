@@ -225,7 +225,7 @@ def test_casting_to_the_same_dtype_or_a_column_with_no_known_dtype_is_unchanged(
 H = os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
 COMPLEX = 'complex values have no volas dtype'
 TIMEDELTA = 'timedelta values have no volas dtype'
-BINARY = 'NumPy byte-string and void arrays have no volas dtype'
+BINARY = 'NumPy byte-string and void values hold bytes, and bytes have no volas dtype'
 
 
 @pytest.mark.parametrize('values, message', [
