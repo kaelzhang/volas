@@ -784,7 +784,10 @@ def to_datetime(
     unit: str = ...,
     format: str | None = ...,
 ) -> Series:
-    """Convert numeric epochs or datetime text to nanosecond timestamps."""
+    """Convert numeric epochs or datetime text to nanosecond timestamps.
+
+    An explicit text format preserves fractional seconds when whole seconds default to zero.
+    """
     ...
 # Commands and sub-commands use ASCII case folding. Leading-dot zeros canonicalize as .0 -> 0 and -.0 -> -0.0.
 def directive_stringify(directive: str) -> str: ...

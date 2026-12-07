@@ -1,5 +1,8 @@
 """Compiled batches retain scalar format semantics and validation timing."""
+from datetime import datetime
+
 import numpy as np
+import pandas as pd
 import pytest
 
 import volas
@@ -43,3 +46,64 @@ def test_compiled_parse_preserves_first_value_error_and_redundant_fields():
     expected = volas.to_datetime(['2024-01-07T03:04:05.123456789+05:21:10']).to_numpy()
     got = volas.to_datetime(['2024-01-07 03:04:05.123456789+05:21:10'], format='%F %T%.9f%::z')
     np.testing.assert_array_equal(got.to_numpy(), expected)
+
+
+@pytest.fixture(params=['list', 'unicode', 'object', 'series'])
+def string_input(request):
+    if request.param == 'list':
+        return list
+    if request.param == 'series':
+        return lambda values: volas.DataFrame({'t': values})['t']
+    return lambda values: np.array(values, dtype=str if request.param == 'unicode' else object)
+
+
+@pytest.fixture(params=[
+    ('%f', '123456', 123_456_000),
+    ('%.f', '.5', 500_000_000),
+    ('%3f', '123', 123_000_000),
+    ('%6f', '123456', 123_456_000),
+    ('%9f', '123456789', 123_456_789),
+    ('%.3f', '.123', 123_000_000),
+    ('%.6f', '.123456', 123_456_000),
+    ('%.9f', '.123456789', 123_456_789),
+    ('%-f', '1', 1),
+    ('%_f', '        1', 1),
+    ('%0f', '000000001', 1),
+], ids=lambda case: case[0])
+def fraction_field(request):
+    return request.param
+
+
+def test_fraction_defaults_omitted_seconds_to_zero(string_input, fraction_field):
+    fmt, text, ns = fraction_field
+    values = string_input([f'2024-01-07 {text}'])
+    assert volas.to_datetime(values, format=f'%Y-%m-%d {fmt}')[0].value == 1_704_585_600_000_000_000 + ns
+
+
+@pytest.mark.parametrize('text, fmt, expected', [
+    ('2024-01-07 123456', '%Y-%m-%d %f', 1_704_585_600_123_456_000),
+    ('123456', '%f', -2_208_988_799_876_544_000),
+    ('09:30.123456', '%H:%M.%f', -2_208_954_599_876_544_000),
+])
+def test_fraction_without_seconds_matches_pandas_and_python(text, fmt, expected):
+    assert pd.to_datetime([text], format=fmt)[0].value == expected
+    assert pd.Timestamp(datetime.strptime(text, fmt)).value == expected
+    assert volas.to_datetime([text], format=fmt)[0].value == expected
+
+
+def test_fraction_refines_explicit_wall_seconds(string_input, fraction_field):
+    fmt, text, ns = fraction_field
+    values = string_input([f'2024-01-07 07 {text}'])
+    assert volas.to_datetime(values, format=f'%Y-%m-%d %S {fmt}')[0].value == 1_704_585_607_000_000_000 + ns
+
+
+def test_fraction_refines_explicit_epoch_seconds(string_input, fraction_field):
+    fmt, text, ns = fraction_field
+    values = string_input([f'-2 {text}'])
+    assert volas.to_datetime(values, format=f'%s {fmt}')[0].value == -2_000_000_000 + ns
+
+
+@pytest.mark.parametrize('text, fmt', [('12', '%3f'), ('.1234567', '%.6f'), ('1234567890', '%f')])
+def test_invalid_fraction_width_is_rejected_without_seconds(string_input, text, fmt):
+    with pytest.raises(ValueError, match='does not match format'):
+        volas.to_datetime(string_input([text]), format=fmt)

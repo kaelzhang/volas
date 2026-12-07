@@ -175,10 +175,6 @@ impl Fields {
     }
 
     fn wall(&self) -> Option<ParsedWall> {
-        // A fraction refines a parsed second; it cannot invent a missing one.
-        if self.nano.is_some() && self.second.is_none() && self.timestamp.is_none() {
-            return None;
-        }
         let nano = self.nano.unwrap_or(0) as u32;
         let from_days = |days: i64| {
             let (y, m, d) = civil::civil_from_days(days);

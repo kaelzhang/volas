@@ -92,8 +92,8 @@ cast from either of these dtypes raises `TypeError`.
   `%z%Y-%m-%d`. Omitted calendar fields default to those of `1900-01-01`,
   omitted time fields default to zero, and `%I` without `%p` uses AM.
   Two-digit years follow the `strptime` split at 69. `%s` reads signed epoch
-  seconds. `%f` reads a fraction of a second of one to nine digits (`.5` is half a
-  second, as in Python and pandas) — the text `strftime('%f')` writes parses back to
+  seconds. `%f` reads one to nine fractional digits (`.5` is half a second).
+  The fraction is preserved when the whole second defaults to zero. The text `strftime('%f')` writes parses back to
   the same instant. `%Z` (a zone *name*) raises `ValueError` — use a numeric offset.
 
 Empty, blank and missing string cells and case-insensitive `NaT` text become

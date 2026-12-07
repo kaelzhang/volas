@@ -217,9 +217,23 @@ fn native_text_helpers_keep_fraction_groups_nat_and_zone_parts() {
     let text = format!("+{}-{:02}-{:02} {:02}:{:02}:{:02}", end.year(), end.month(), end.day(), end.hour(), end.minute(), end.second() + 1);
     assert!(parse_ns_format(&text, "%F %T").is_err());
     assert_eq!(parse_ns_format("-1", "%s").unwrap(), -1_000_000_000);
-    for (text, fmt) in [("2024-01-07 123456", "%F %6f"), ("2024-01-07 13:45:00.001", "%F %T%.6f")] {
-        assert!(parse_ns_format(text, fmt).is_err());
-    }
+    assert!(parse_ns_format("2024-01-07 13:45:00.001", "%F %T%.6f").is_err());
+}
+
+#[test]
+fn parse_ns_format_preserves_a_fixed_width_fraction_without_seconds() {
+    assert_eq!(
+        parse_ns_format("2024-01-07 123456", "%F %6f").unwrap(),
+        1_704_585_600_123_456_000
+    );
+}
+
+#[test]
+fn strptime_preserves_a_fraction_when_only_hours_and_minutes_are_given() {
+    assert_eq!(
+        Strptime::new("%H:%M.%f").parse("09:30.123456").unwrap(),
+        -2_208_954_599_876_544_000
+    );
 }
 
 #[test]
