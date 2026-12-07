@@ -76,6 +76,46 @@ NUMERIC_PERIOD_EXCEPTIONS = {"origin", "_origin", "row", "from", "i", "ddof", "m
 
 SMOOTHING_CODEC = "indicators::SmoothingCodec::ema(3)"
 VOLATILITY_CODEC = "indicators::VolatilityCodec::atr(3)"
+# Entries that only run a recursive stage reach their writes under EMA.
+RECURSIVE_ONLY = {
+    "indicators::MaStage::advance_periods",
+    "indicators::MaStage::scale_chained_state",
+    "indicators::MaStage::step_over",
+    "indicators::MaStage::step_recursive_line",
+}
+# Total functions without a rejection channel: every extent has a defined
+# answer, so the matrix judges only panics, allocation and caller-owned objects.
+TOTAL = {
+    "indicators::RecursivePpo::needs_wide",  # a predicate over any three lengths
+    "indicators::finite_ppo_row",  # a row outside the data uses the plain formula
+}
+# Inputs read only up to the paired columns' length, never paired with them.
+UNPAIRED = {("indicators::finite_ppo_in_place", "data")}
+# A resumed entry reaches its writes only from a state its own kernel captured
+# over the rows before the resume position.
+STATE_SOURCES = {
+    **{f"indicators::{name}": "indicators::ht_core_state(input.prefix(0))" for name in (
+        "ht_dcperiod_resume", "ht_dcperiod_resume_one", "ht_phasor_resume")},
+    **{f"indicators::{name}": "indicators::ht_dcphase_state(input.prefix(0))" for name in (
+        "ht_dcphase_resume", "ht_sine_resume")},
+    "indicators::ht_trendline_resume": "indicators::ht_trendline_state(input.prefix(0))",
+    "indicators::ht_trendmode_resume": "indicators::ht_trendmode_state(input.prefix(0))",
+    **{f"indicators::{name}": "indicators::mama_state(input.prefix(0), 0.5, 0.5)" for name in (
+        "mama_resume", "mama_resume_one")},
+    **{f"indicators::{name}": (
+        "indicators::supertrend_final_state(input.prefix(0), input.prefix(1), input.prefix(2), 3, 0.5)"
+    ) for name in ("supertrend_resume", "supertrend_resume_one")},
+    # A bound snapshot of the receiver fixture's own codec.
+    "indicators::VolatilityCodec::restore_bound": (
+        f"{{ let mut words = Vec::new(); {VOLATILITY_CODEC}.snapshot_bound("
+        f"{VOLATILITY_CODEC}.capture([input.prefix(0); 3])?, &mut words).ok()?; Some(words) }}"
+    ),
+    "smoothing::SmoothingCodec::restore_bound": (
+        f"{{ let mut words = Vec::new(); {SMOOTHING_CODEC}.snapshot_bound("
+        f"{SMOOTHING_CODEC}.capture(input.prefix(0))?, &mut words); Some(words) }}"
+    ),
+}
+
 RECEIVER_FIXTURES = {
     "FiniteMeanRecovery": "indicators::FiniteMeanRecovery::new(indicators::MaStage::new(3, 0).unwrap()).unwrap()",
     "MaSnapshots": "indicators::MaStage::ema(3).capture_pass(&[1.0; 8], 0, &[4], None).unwrap().unwrap().1",
@@ -101,6 +141,13 @@ def call_for(path, function):
     columns = 0
     periods = 0
     recovery = owner == "FiniteMeanRecovery" and name in {"new", "try_new_in"}
+    receiver = None
+    if path in RECURSIVE_ONLY:
+        fields.add("matype: 1")
+    if path in TOTAL:
+        fields.add("total")
+    if path in STATE_SOURCES:
+        fields.add(f"seed: Some(|input| {STATE_SOURCES[path]})")
 
     def period():
         nonlocal periods
@@ -118,7 +165,16 @@ def call_for(path, function):
     target = path.replace("smoothing::", "indicators::", 1) if path.startswith("smoothing::") else path
     for argname, arg_type in function["sig"]["inputs"]:
         kind = type_name(arg_type)
-        if kind == "&[f64]" and argname not in {"state", "own", "words", "snapshot"}:
+        if (path, argname) in UNPAIRED:
+            arg = "case.input.rows(0)"
+        elif kind == "&[f64]" and argname == "extra" and owner == "MaStage":
+            # The encoded plain scale is all zeros, as are KAMA's overflow words.
+            arg = f"case.input.zeros({receiver}.recursive_scale_words())"
+        elif kind == "&[f64]" and argname == "tail" and owner == "MaStage":
+            # The stage's carried inputs, the last of them the row being stepped.
+            arg = column()
+            arg = f"&{arg}[..{receiver}.carried_inputs().min(case.input.column_len({columns - 1}))]"
+        elif kind == "&[f64]" and argname not in {"state", "own", "words", "snapshot"}:
             arg = column()
         elif kind.startswith("[&[f64]; "):
             arg = "[" + ", ".join(column() for _ in range(int(kind.split("; ")[1][:-1]))) + "]"
@@ -136,7 +192,9 @@ def call_for(path, function):
             arg = "&mut case.block[..case.input.output_len()]"
         elif kind == "&mut [f64]" and argname == "next_extra":
             fields.add("next_extra")
-            arg = "&mut case.next_extra[..case.input.extra_width()]"
+            # The ordinary width is the receiver's own scale words.
+            words = f"{receiver}.recursive_scale_words()" if owner == "MaStage" else "case.input.width"
+            arg = f"&mut case.next_extra[..case.input.extra_width({words})]"
         elif kind == "&mut [f64]":
             fields.add("next")
             arg = "&mut case.next[..case.input.width]"
@@ -218,6 +276,7 @@ def call_for(path, function):
                 fields.add("mean")
                 arg = "case.mean.as_mut().unwrap()"
             if argname == "self":
+                receiver = arg
                 target = f"{arg}.{name}"
                 continue
         elif kind == "MaStage" and recovery:
@@ -272,8 +331,8 @@ def call_for(path, function):
         # A successful warm-up push returns no mean yet.
         expression = f"Some({call}.is_err())" if name == "try_push" else f"{{ let _ = {call}; None }}"
         return columns, periods, fields, expression
-    if result == "Result<()>" or (result == "bool" and fields & {"next", "out"}):
-        rejected = f"{call}.is_err()" if result == "Result<()>" else f"!{call}"
+    if result in ("Result<()>", "Result<f64>", "Result<bool>") or (result == "bool" and fields & {"next", "out"}):
+        rejected = f"{call}.is_err()" if result.startswith("Result<") else f"!{call}"
         return columns, periods, fields, f"Some({rejected})"
     if result.startswith("Result<"):
         result = result[len("Result<"):-1]

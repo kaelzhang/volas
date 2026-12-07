@@ -305,12 +305,47 @@ def test_raw_block_codec_maps_independent_input_and_output_lengths(path, inputs,
 
 
 @pytest.mark.parametrize(("path", "inputs", "output", "expected", "fields", "fragment"), [
+    # The data column is read up to the averages' length but never paired with them.
     ("indicators::finite_ppo_in_place",
      [("data", raw_slice("f64")), ("fast", raw_slice("f64", True)), ("slow", raw_slice("f64"))],
-     None, 3, {"fast: Some(1)"}, "&mut case.fast[..case.input.column_len(1)], case.input.column(2)"),
+     raw_path("Result", {"tuple": []}), 2, {"fast: Some(0)"},
+     "Some(indicators::finite_ppo_in_place(case.input.rows(0), &mut case.fast[..case.input.column_len(0)], "
+     "case.input.column(1)).is_err())"),
+    # Total functions answer for every extent; the matrix does not expect a rejection.
+    ("indicators::finite_ppo_row",
+     [("data", raw_slice("f64")), ("row", {"primitive": "usize"})], {"primitive": "f64"}, 1,
+     {"position", "total"}, "(case.input.column(0), case.input.position)"),
+    ("indicators::RecursivePpo::needs_wide",
+     [("self", {"generic": "Self"}), ("data", raw_slice("f64")), ("fast", raw_slice("f64")),
+      ("slow", raw_slice("f64"))], {"primitive": "bool"}, 3, {"total"}, "{ let _ = "),
+    # A recursive stage steps its carried inputs, the last of them the current row.
+    ("indicators::MaStage::step_over",
+     [("self", {"generic": "Self"}), ("own", raw_slice("f64")), ("tail", raw_slice("f64")),
+      ("next", raw_slice("f64", True))], raw_path("Option", {"primitive": "f64"}), 1,
+     {"state", "next", "matype: 1"},
+     "(case.input.state(), &case.input.column(0)[..case.input.stage(case.input.period(0)).carried_inputs()"
+     ".min(case.input.column_len(0))], &mut case.next[..case.input.width])"),
+    # A resumed entry starts from a state its own kernel captured before the position.
+    ("indicators::supertrend_resume_one",
+     [("state", raw_slice("f64")), ("next", raw_slice("f64", True))],
+     raw_path("Option", {"primitive": "f64"}), 0,
+     {"state", "next", "seed: Some(|input| indicators::supertrend_final_state(input.prefix(0), "
+      "input.prefix(1), input.prefix(2), 3, 0.5))"}, "(case.input.state(), &mut case.next"),
+    ("indicators::other_scale_step",
+     [("next_extra", raw_slice("f64", True))], None, 0, {"next_extra"},
+     "&mut case.next_extra[..case.input.extra_width(case.input.width)]"),
+    ("indicators::VolatilityCodec::advance_checked",
+     [("state", raw_path("VolatilityState", mutable=True))], raw_path("Result", {"primitive": "f64"}), 0,
+     {"volatility"}, "Some(indicators::VolatilityCodec::advance_checked(case.volatility.as_mut().unwrap()).is_err())"),
     ("indicators::MaStage::step_recursive_line",
-     [("extra", raw_slice("f64")), ("next", raw_slice("f64", True)), ("next_extra", raw_slice("f64", True))],
-     None, 1, {"next", "next_extra"}, "&mut case.next_extra[..case.input.extra_width()]"),
+     [("self", {"generic": "Self"}), ("extra", raw_slice("f64")), ("next", raw_slice("f64", True)),
+      ("next_extra", raw_slice("f64", True))],
+     None, 0, {"next", "next_extra", "matype: 1"},
+     "(case.input.zeros(case.input.stage(case.input.period(0)).recursive_scale_words()), &mut case.next"),
+    ("indicators::MaStage::step_recursive_line",
+     [("self", {"generic": "Self"}), ("next_extra", raw_slice("f64", True))],
+     None, 0, {"next_extra", "matype: 1"},
+     "&mut case.next_extra[..case.input.extra_width(case.input.stage(case.input.period(0)).recursive_scale_words())]"),
     ("indicators::MaSnapshots::write",
      [("out", {"borrowed_ref": {"is_mutable": True, "type": raw_path("StateWordWriter")}})],
      raw_path("Result", {"tuple": []}), 0, {"writer"},

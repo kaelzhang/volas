@@ -49,8 +49,8 @@ fn seeded_failures() -> Vec<String> {
         }),
         ("fast", Shape { fast: Some(1), ..Shape::default() }, |case| case.fast[0] = 0.0),
         ("writer", Shape { writer: true, ..Shape::default() }, |case| {
-            let mut writer = StateWordWriter::new(&mut case.writer, case.input.width).unwrap();
-            let _ = writer.push(0.0);
+            // The word before the writer's start belongs to its caller.
+            case.writer[0] = 0.0;
         }),
         ("cascade", Shape::default(), |case| {
             case.cascade[0] = 0.0
@@ -62,7 +62,7 @@ fn seeded_failures() -> Vec<String> {
             indicators::SmoothingCodec::ema(3).advance(case.smoothing.as_mut().unwrap(), 9.0);
         }),
         ("volatility", Shape { volatility: true, ..Shape::default() }, |case| {
-            volatility_codec().advance(case.volatility.as_mut().unwrap(), [9.0, 8.0, 8.5]);
+            volatility_codec().advance(case.volatility.as_mut().unwrap(), [9.0, 8.0, 8.5]).unwrap();
         }),
     ];
     for (field, shape, rewrite) in rewrites {
@@ -85,6 +85,19 @@ fn seeded_failures() -> Vec<String> {
             Some(false)
         },
     );
+    probe.run("seeded::unreachable", Shape { block: true, ..Shape::default() }, |_| Some(true));
+    probe.run(
+        "seeded::appended",
+        Shape { writer: true, ..Shape::default() },
+        |case| {
+            // A writer's own appended words do not belong to its caller: even
+            // widths append a word and then reject, odd widths accept.
+            let width = case.input.width;
+            let mut writer = StateWordWriter::new(&mut case.writer, width).unwrap();
+            let _ = writer.push(0.0);
+            Some(width % 2 == 0)
+        },
+    );
     probe.failures
 }
 
@@ -104,13 +117,16 @@ fn the_matrix_reports_seeded_extent_and_rewrite_defects() {
     for field in ["block", "next_extra", "fast", "writer", "cascade", "mean", "smoothing", "volatility"] {
         expected.push(format!("seeded::rewrite::{field}: "));
     }
+    expected.push("seeded::unreachable: fixture never reaches the entry".to_owned());
     for prefix in &expected {
         assert!(reported(prefix), "missing {prefix:?} in {failures:#?}");
     }
-    for failure in failures.iter().filter(|failure| failure.starts_with("seeded::rewrite::")) {
+    let rewrites = failures.iter().filter(|failure| failure.starts_with("seeded::rewrite::"));
+    for failure in rewrites.filter(|failure| !failure.contains("fixture never reaches")) {
         assert!(failure.contains("changed a caller-owned buffer on rejection"), "{failure}");
     }
     assert!(!reported("seeded::one_column: output length"), "{failures:#?}");
     assert!(!reported("seeded::recovery: bounded"), "{failures:#?}");
     assert!(!reported("seeded::sound"), "{failures:#?}");
+    assert!(!reported("seeded::appended"), "{failures:#?}");
 }

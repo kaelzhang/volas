@@ -12,6 +12,7 @@ const WORDS: usize = 192;
 const SENTINEL: f64 = 123.25;
 const SHORT: usize = 3;
 const ALLOCATION_LIMIT: usize = 32 * 1024;
+static ZEROS: [f64; WORDS] = [0.0; WORDS];
 
 struct MeasuringAllocator;
 
@@ -88,6 +89,24 @@ struct Shape {
     // Constructors that reserve period-sized windows before they read any rows.
     recovery: bool,
     capped_recovery: bool,
+    // The moving-average type of the ordinary calls.
+    matype: usize,
+    // A total function: every extent has a defined answer and none is rejected.
+    total: bool,
+    // The state the entry's own kernel captured over the rows before the
+    // ordinary position; the state words start with it.
+    seed: Option<Seed>,
+}
+
+// A state captured from the ordinary call's input.
+type Seed = fn(&Input<'_>) -> Option<Vec<f64>>;
+
+impl Shape {
+    // Objects the entry can write. Each such entry must accept some call.
+    fn writes(&self) -> bool {
+        self.next || self.out || self.block || self.next_extra || self.fast.is_some() || self.writer
+            || self.mean || self.smoothing || self.volatility || self.marks
+    }
 }
 
 struct Fixture {
@@ -114,7 +133,27 @@ struct Input<'a> {
     allowance: Option<usize>,
 }
 
-impl Input<'_> {
+impl<'a> Input<'a> {
+    // The ordinary call: every column of the full length, the position halfway.
+    fn baseline(fixture: &'a Fixture, matype: usize) -> Self {
+        Input {
+            fixture,
+            len: ROWS,
+            width: 0,
+            mismatch: None,
+            period: None,
+            position: ROWS / 2,
+            origin: 0,
+            matype,
+            switch: false,
+            output: None,
+            extra_width: None,
+            stages_len: 2,
+            recovery_period: 3,
+            allowance: None,
+        }
+    }
+
     fn column_len(&self, slot: usize) -> usize {
         match self.mismatch {
             Some((changed, len)) if changed == slot => len,
@@ -126,6 +165,21 @@ impl Input<'_> {
         &self.fixture.bars[slot][..self.column_len(slot)]
     }
 
+    // The rows of an input that is read alongside the columns but never paired with them.
+    fn rows(&self, slot: usize) -> &[f64] {
+        &self.fixture.bars[slot][..self.len]
+    }
+
+    // The column's rows before the position.
+    fn prefix(&self, slot: usize) -> &[f64] {
+        let column = self.column(slot);
+        &column[..self.position.min(column.len())]
+    }
+
+    fn zeros(&self, len: usize) -> &'static [f64] {
+        &ZEROS[..len.min(WORDS)]
+    }
+
     fn truth(&self, slot: usize) -> &[Option<bool>] {
         &self.fixture.truth[..self.column_len(slot)]
     }
@@ -134,8 +188,8 @@ impl Input<'_> {
         self.output.unwrap_or(self.len)
     }
 
-    fn extra_width(&self) -> usize {
-        self.extra_width.unwrap_or(self.width)
+    fn extra_width(&self, ordinary: usize) -> usize {
+        self.extra_width.unwrap_or(ordinary).min(WORDS)
     }
 
     fn state(&self) -> &[f64] {
@@ -243,16 +297,18 @@ impl<'a> Case<'a> {
             state.snapshot_into(&mut live);
         }
         if let Some(state) = self.volatility {
-            volatility_codec().snapshot_bound(state, &mut live);
+            volatility_codec().snapshot_bound(state, &mut live).unwrap();
         }
-        let mut words = Vec::new();
+        // A writer owns the words it appends; its owner discards them after a
+        // failure. The caller owns the words before it and the reservation.
+        let mut words = vec![self.writer.capacity() as u64];
         for buffer in [
             &self.out[..],
             &self.next,
             &self.block,
             &self.next_extra,
             &self.fast,
-            &self.writer,
+            &self.writer[..1],
             &self.cascade,
             &live,
         ] {
@@ -303,6 +359,7 @@ struct Probe {
     entries: usize,
     cases: usize,
     lengths: usize,
+    accepted: usize,
     failures: Vec<String>,
 }
 
@@ -310,29 +367,19 @@ impl Probe {
     fn run(&mut self, name: &str, shape: Shape, call: impl Fn(&mut Case<'_>) -> Option<bool>) {
         self.entries += 1;
         let (cases, lengths) = (self.cases, self.lengths);
-        let fixture = Fixture {
+        self.accepted = 0;
+        let mut fixture = Fixture {
             bars: std::array::from_fn(|slot| {
                 std::array::from_fn(|row| 100.0 + slot as f64 * 4.0 + (row % 17) as f64 / 8.0)
             }),
             state: [0.0; WORDS],
             truth: [Some(true); ROWS + 1],
         };
-        let baseline = Input {
-            fixture: &fixture,
-            len: ROWS,
-            width: 0,
-            mismatch: None,
-            period: None,
-            position: ROWS / 2,
-            origin: 0,
-            matype: 0,
-            switch: false,
-            output: None,
-            extra_width: None,
-            stages_len: 2,
-            recovery_period: 3,
-            allowance: None,
-        };
+        if let Some(seed) = shape.seed {
+            let words = seed(&Input::baseline(&fixture, shape.matype)).expect("the seed kernel captures a state");
+            fixture.state[..words.len()].copy_from_slice(&words);
+        }
+        let baseline = Input::baseline(&fixture, shape.matype);
         let first_failure = self.failures.len();
         let mut trial = |label, input, marks, reject| {
             self.trial(name, label, shape, input, marks, reject, &call)
@@ -479,10 +526,15 @@ impl Probe {
             self.failures
                 .push(format!("{name}: unordered marks changed the snapshots"));
         }
+        if shape.writes() && self.accepted == 0 {
+            self.failures
+                .push(format!("{name}: fixture never reaches the entry: every call was rejected"));
+        }
         eprintln!(
-            "raw-count\t{name}\t{}\t{}",
+            "raw-count\t{name}\t{}\t{}\t{}",
             self.cases - cases,
-            self.lengths - lengths
+            self.lengths - lengths,
+            self.accepted
         );
         if self.failures.len() > first_failure {
             eprintln!("{}", self.failures[first_failure..].join("\n"));
@@ -513,6 +565,10 @@ impl Probe {
         MEASURING.store(false, Relaxed);
         let request = MAX_REQUEST.load(Relaxed);
         let refused = REFUSED.load(Relaxed);
+        if matches!(result, Ok(Some(false) | None)) {
+            self.accepted += 1;
+        }
+        let reject = reject && !shape.total;
         let changed = matches!(result, Ok(Some(true)))
             && (case.observe() != before
                 || shape.mean && !same_recovery(case.mean.as_mut().unwrap()));
