@@ -386,9 +386,7 @@ fn lerp(a: f64, b: f64, t: f64) -> f64 {
 /// Rolling / expanding median (pandas `median`).
 pub fn median(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
-    Ok(order::slide::<false, false>(data, window, min_periods, |s, _| {
-        sorted_quantile(s, 0.5, "linear")
-    }))
+    Ok(order::slide::<false, false>(data, window, min_periods, |s, _| s.median()))
 }
 
 /// Rolling / expanding quantile (pandas `quantile(q, interpolation)`).

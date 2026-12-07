@@ -216,7 +216,7 @@ fn to_datetime(obj: &Bound<'_, PyAny>, unit: &str, format: Option<&str>) -> PyRe
                     .map(|(i, s)| {
                         // a missing (NA) or empty/blank cell -> NaT, like the
                         // default path; a non-empty value must match the format.
-                        if !val.is_valid(i) || s.trim().is_empty() {
+                        if !val.is_valid(i) || s.trim().is_empty() || datetime::is_nat_text(s) {
                             return Ok(i64::MIN);
                         }
                         parser.parse(s).map_err(pyerr)

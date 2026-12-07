@@ -107,6 +107,12 @@ not supported. Like the Series reductions, they accept the arguments NumPy passe
 their defaults (`dtype=None`, `out=None`, `keepdims=False`) and raise for anything
 else.
 
+`DataFrame.describe()` includes bool columns in the numeric summary as `0` and
+`1`, matching `Series.describe()`. Median uses the arithmetic middle pair for
+even counts, including in rolling and expanding windows and the `50%` line of
+`describe`. Whole-column means can retain a small term left by cancellation
+after a finite intermediate sum overflows.
+
 Whole-column `Series.corr` and `DataFrame.corr` recover Pearson correlation
 when either side's second moment is near underflow, even if the product of the
 moments fits. `Series.quantile` and `DataFrame.quantile` keep infinities as values.
@@ -453,6 +459,11 @@ datetime columns require a datetime scalar or datetime string. This rule also
 applies to datetime replacement values and fills. A bare number still represents
 epoch nanoseconds when passed to `Timestamp` or used as a datetime index label.
 
+Datetime cells accept `NaT` text case-insensitively. A datetime comparison
+against that text raises the missing-value `TypeError`. NaT scalars in arithmetic
+or logical operations with a non-datetime column raise `TypeError`. Floating NaN
+in a list of datetimes or NaT scalars becomes a missing datetime cell.
+
 Writing a fractional value into an integer column **raises** — the int dtype is
 kept, and a lossy write errors rather than silently widening to float (see
 [Differences from pandas](https://github.com/kaelzhang/volas/blob/main/PANDAS-DIFFERENCES.md); writing `volas.NA` / `None`
@@ -462,6 +473,9 @@ used by a cached directive that would survive the assignment, the entire write r
 `ValueError`. A single write may turn both the command column and its cached users into data.
 
 ## Missing values (`volas.NA`)
+
+`Series.isin` and `DataFrame.isin` match a missing cell when the candidates
+contain a missing value. For membership, bool values match numeric `0` and `1`.
 
 `volas.NA` is the single missing-value marker, and **every dtype supports it** —
 crucially, a missing value **never changes the column's dtype**:

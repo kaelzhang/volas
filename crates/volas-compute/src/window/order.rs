@@ -175,6 +175,41 @@ impl Order {
         self.values[node - self.leaves]
     }
 
+    pub(super) fn median(&self) -> f64 {
+        let n = self.len() - 1;
+        let mut lower = n / 2;
+        let gap = n % 2;
+        let mut node = 1;
+        while node < self.leaves {
+            #[cfg(test)]
+            super::tests::count_statistic_work(1);
+            node *= 2;
+            let left = self.counts[node];
+            if lower >= left {
+                lower -= left;
+                node += 1;
+            } else if lower + gap == left {
+                return self.midpoint_between(node);
+            }
+        }
+        // Odd windows and even windows with equal middle values reach one leaf.
+        self.values[node - self.leaves]
+    }
+
+    /// Once adjacent ranks split, take the last occupied leaf on the left and
+    /// the first occupied leaf on the right.
+    #[inline(never)]
+    fn midpoint_between(&self, left: usize) -> f64 {
+        let (mut lo, mut hi) = (left, left + 1);
+        while lo < self.leaves {
+            #[cfg(test)]
+            super::tests::count_statistic_work(2);
+            lo = 2 * lo + usize::from(self.counts[2 * lo + 1] != 0);
+            hi = 2 * hi + usize::from(self.counts[2 * hi] == 0);
+        }
+        volas_numeric::algebra::midpoint(self.values[lo - self.leaves], self.values[hi - self.leaves])
+    }
+
     /// Prefix count and, when requested, sum over the values satisfying a
     /// monotone numeric comparison. Both signs of zero compare equally.
     fn prefix(&self, include: impl Fn(f64) -> bool, mut visit: impl FnMut(usize)) -> usize {

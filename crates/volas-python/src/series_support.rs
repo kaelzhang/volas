@@ -560,6 +560,7 @@ pub(crate) fn series_logical(s: &Series, other: &Bound<'_, PyAny>, op: BoolOp) -
     } else {
         let scalar = CellScalar::of(other)?;
         if scalar.is_na()? {
+            scalar.require_missing_operand_dtype(s.data().dtype())?;
             // A missing scalar supplies the unknown truth value in Kleene logic.
             Column::na_of(DType::Bool, n).map_err(pyerr)?
         } else if let Some(b) = scalar.bool_value() {

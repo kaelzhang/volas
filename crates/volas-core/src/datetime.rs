@@ -106,6 +106,17 @@ pub fn parse_ns(s: &str) -> Result<i64> {
     parse_ns_in_tz(s, &Tz::Utc)
 }
 
+/// Whether datetime cell text spells the missing instant.
+pub fn is_nat_text(text: &str) -> bool {
+    text.trim().eq_ignore_ascii_case("NaT")
+}
+
+/// Parse datetime cell text, including NaT. A scalar instant or label uses
+/// [`parse_ns_in_tz`] because it must name a present instant.
+pub fn parse_cell_ns_in_tz(text: &str, tz: &Tz) -> Result<i64> {
+    if is_nat_text(text) { Ok(NAT) } else { parse_ns_in_tz(text, tz) }
+}
+
 /// Like [`parse_ns`], but a **naive** string is interpreted in `tz` (then stored
 /// as UTC). An **offset-aware** string is already absolute, so `tz` is ignored.
 /// A `Value` error for text that is not a datetime (or a wall clock `tz` skips /

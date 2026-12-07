@@ -24,7 +24,7 @@ dtypes — a fast, pandas-subset CSV reader.
   third column. Empty fields get `Unnamed: {position}` (zero-based) after the
   explicit names are resolved, with a suffix if needed.
 - **parse_dates?** `list[str] | None = None` column names to parse into datetime
-  columns, from their text tokens (an all-missing column is all `NaT`).
+  columns. The text `NaT` is case-insensitive and gives a missing cell.
 - **index_col?** `str | int | None = None` a column name or integer position to move
   into the row index; applied *after* `parse_dates`, so naming a parsed date column
   yields a `DatetimeIndex`. `False`, like `None`, keeps every column as data (the
@@ -87,7 +87,8 @@ input (a float `NaN` or a `volas.NA` in an int column) becomes `NaT`, like `pd.t
   second, as in Python and pandas) — the text `strftime('%f')` writes parses back to
   the same instant. `%Z` (a zone *name*) raises `ValueError` — use a numeric offset.
 
-Empty, blank and missing string cells become `NaT` before format validation.
+Empty, blank and missing string cells and case-insensitive `NaT` text become
+`NaT` before format validation.
 An empty or all-missing string input therefore does not raise for an invalid
 format. Otherwise errors follow input order and name the first failing text.
 
