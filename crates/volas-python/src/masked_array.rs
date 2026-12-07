@@ -15,7 +15,7 @@ use crate::coerce::{
     base_ndarray, binary_numpy_dtype_error, column_rank_error, int64_overflow, ndarray_method, no_complex_dtype,
     no_timedelta_dtype, numpy_bools, numpy_ma, numpy_time_dtype, plain_ndarray_to_column, CoerceDepth,
 };
-use crate::frame_input::ColumnBudget;
+use crate::frame_input::{ColumnBudget, Extent};
 use crate::pyerr;
 use crate::sequence::LIST_SLOT;
 
@@ -153,11 +153,16 @@ impl MaskedLayout {
     }
 }
 
+/// What a NumPy `MaskedArray` is called in a refusal.
+pub(crate) const NUMPY_MASKED: &str = "NumPy masked array";
+/// What a pandas `BaseMaskedArray` is called in a refusal.
+pub(crate) const PANDAS_MASKED: &str = "pandas masked array";
+
 /// Planned 1-D NumPy `MaskedArray` input, shared by `coerce` and `frame_input`.
 pub(crate) struct MaskedArrayPlan<'py> {
-    v: Bound<'py, PyAny>,
+    v: Bound<'py, PyUntypedArray>,
     ma: Bound<'py, PyModule>,
-    len: usize,
+    extent: Extent,
     layout: MaskedLayout,
 }
 
@@ -167,29 +172,38 @@ impl<'py> MaskedArrayPlan<'py> {
         let array = v.cast::<PyUntypedArray>()?;
         let dtype = array.dtype();
         let layout = MaskedLayout::from_dtype(dtype.kind(), dtype.itemsize());
-        Ok(Some(Self { v: v.clone(), ma, len: array.len(), layout }))
+        let extent = Extent::of_array(array);
+        Ok(Some(Self { v: array.clone(), ma, extent, layout }))
+    }
+
+    /// Refuse the array once it is no longer 1-D of the planned length and layout.
+    pub(crate) fn check_source(&self) -> PyResult<()> {
+        self.extent.check_array(NUMPY_MASKED, &self.v)
     }
 
     pub(crate) fn budget(&self) -> ColumnBudget {
         ColumnBudget {
-            rows: self.len,
-            peak: self.layout.peak_bytes(self.len, true),
-            retained: self.layout.retained_bytes(self.len),
+            rows: self.extent.row_count(),
+            peak: self.layout.peak_bytes(self.extent.row_count(), true),
+            retained: self.layout.retained_bytes(self.extent.row_count()),
             dtype: self.layout.output_dtype(),
             borrowed: false,
         }
     }
 
     pub(crate) fn admit_single(&self) -> PyResult<()> {
-        let peak = self.layout.peak_bytes(self.len, true);
+        let peak = self.layout.peak_bytes(self.extent.row_count(), true);
         if peak > 0 {
-            volas_core::admit_bytes(self.len, peak, "NumPy values").map_err(pyerr)?;
+            volas_core::admit_bytes(self.extent.row_count(), peak, "NumPy values").map_err(pyerr)?;
         }
         Ok(())
     }
 
+    /// Build the column at the planned extent: checked before NumPy expands the mask,
+    /// and again on the values the column is read from.
     pub(crate) fn build(self, depth: CoerceDepth) -> PyResult<Column> {
         self.admit_single()?;
+        self.check_source()?;
         match self.layout {
             MaskedLayout::Unsupported(kind) => Err(unsupported_kind_error(kind)),
             MaskedLayout::Fallback { .. } => self.build_fallback(depth),
@@ -199,8 +213,8 @@ impl<'py> MaskedArrayPlan<'py> {
                     .call_method1("getmaskarray", (&self.v,))?
                     .cast_into::<PyUntypedArray>()
                     .map_err(|_| PyTypeError::new_err(MASK_NOT_BOOL))?;
-                let data = base_ndarray(&self.v)?.cast_into::<PyUntypedArray>()?;
-                MaskedPair::admit(data, mask, None)?.read()
+                let data = base_ndarray(self.v.as_any())?.cast_into::<PyUntypedArray>()?;
+                MaskedPair::admit(NUMPY_MASKED, data, mask, self.extent)?.read()
             }
         }
     }
@@ -210,8 +224,9 @@ impl<'py> MaskedArrayPlan<'py> {
         let mask = self.ma.call_method1("getmaskarray", (&self.v,))?;
         let missing = numpy_bools(&mask)?
             .ok_or_else(|| PyTypeError::new_err(MASK_NOT_BOOL))?;
-        Column::check_missing_mask(self.len, &missing).map_err(pyerr)?;
-        let mut data = base_ndarray(&self.v)?;
+        Column::check_missing_mask(self.extent.row_count(), &missing).map_err(pyerr)?;
+        let mut data = base_ndarray(self.v.as_any())?;
+        self.extent.check_array(NUMPY_MASKED, data.cast()?)?;
         if missing.contains(&true) {
             data = ndarray_method(&data, "copy", &[], None)?;
             let dtype = data.cast::<PyUntypedArray>()?.dtype();
@@ -243,28 +258,44 @@ fn unsupported_kind_error(kind: u8) -> PyErr {
 /// `MaskedArray` and pandas `BaseMaskedArray` (whose `_data` / `_mask` are plain,
 /// writable attributes), so no element is read before every check has passed.
 pub(crate) struct MaskedPair<'py> {
+    source: &'static str,
     data: Bound<'py, PyUntypedArray>,
     mask: Bound<'py, PyUntypedArray>,
     layout: DirectLayout,
-    len: usize,
+    extent: Extent,
 }
 
 impl<'py> MaskedPair<'py> {
-    /// Admit `data` and `mask`, which `declared` rows (when the owner declares a count)
-    /// must match: a `TypeError` for a rank, mask dtype or value layout volas does not
-    /// read directly, a `ValueError` for a length mismatch.
+    /// Admit `data` and `mask` of the masked array `source` names in a refusal, whose
+    /// owner priced them at the `planned` extent — the rows and value layout, which
+    /// must still hold (a `ValueError` otherwise) — before [`MaskedPair::admit_declared`].
     pub(crate) fn admit(
+        source: &'static str,
+        data: Bound<'py, PyUntypedArray>,
+        mask: Bound<'py, PyUntypedArray>,
+        planned: Extent,
+    ) -> PyResult<Self> {
+        planned.check_array(source, &data)?;
+        Self::admit_declared(source, data, mask, Some(planned.row_count()))
+    }
+
+    /// Admit `data` and `mask` of the masked array `source` names in a refusal, which
+    /// the owner's `declared` rows (when it declares a count) must match: a `TypeError`
+    /// for a rank, mask dtype or value layout volas does not read directly, a
+    /// `ValueError` for a length mismatch.
+    pub(crate) fn admit_declared(
+        source: &'static str,
         data: Bound<'py, PyUntypedArray>,
         mask: Bound<'py, PyUntypedArray>,
         declared: Option<usize>,
     ) -> PyResult<Self> {
-        let layout = checked_layout(&data, &mask, declared)?;
-        let len = data.len();
-        Ok(Self { data, mask, layout, len })
+        let layout = checked_layout(source, &data, &mask, declared)?;
+        let extent = Extent::of_array(&data);
+        Ok(Self { source, data, mask, layout, extent })
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.len
+        self.extent.row_count()
     }
 
     pub(crate) fn output_dtype(&self) -> DType {
@@ -273,7 +304,7 @@ impl<'py> MaskedPair<'py> {
 
     /// Bytes retained by the materialized volas [`Column`].
     pub(crate) fn retained_bytes(&self) -> u128 {
-        self.layout.retained_bytes(self.len)
+        self.layout.retained_bytes(self.len())
     }
 
     /// Read the pair into a volas [`Column`] at byte strides, without `data.copy()` or a
@@ -286,18 +317,26 @@ impl<'py> MaskedPair<'py> {
             DirectLayout::Datetime => Some(numpy_time_dtype(&self.data.dtype().into_any())?),
             _ => None,
         };
-        if checked_layout(&self.data, &self.mask, Some(self.len))? != self.layout {
-            return Err(PyValueError::new_err("masked array values changed dtype after admission"));
-        }
-        // SAFETY: `checked_layout` just verified that `data` and `mask` are live 1-D NumPy
-        // ndarrays of `self.len` elements of `self.layout` and of 1-byte bools, and
-        // nothing below runs Python or mutates either buffer while their elements are read.
+        self.check()?;
+        // SAFETY: `check` just verified that `data` and `mask` are live 1-D NumPy ndarrays
+        // of `self.len()` elements of `self.layout` (the layout the admitted extent's
+        // dtype maps to) and of 1-byte bools, and nothing below runs Python or mutates
+        // either buffer while their elements are read.
         unsafe { read_direct(&self.data, &self.mask, self.layout, unit) }
+    }
+
+    /// Refuse the pair once its values are no longer 1-D of the admitted length and
+    /// layout, or its mask no longer 1-D bools of that length.
+    pub(crate) fn check(&self) -> PyResult<()> {
+        self.extent.check_array(self.source, &self.data)?;
+        checked_layout(self.source, &self.data, &self.mask, Some(self.len())).map(drop)
     }
 }
 
-/// The layout of `data` when `(data, mask)` can be read directly as `declared` rows.
+/// The layout of `data` when `(data, mask)` of the masked array `source` names can be
+/// read directly as `declared` rows.
 fn checked_layout(
+    source: &str,
     data: &Bound<'_, PyUntypedArray>,
     mask: &Bound<'_, PyUntypedArray>,
     declared: Option<usize>,
@@ -311,7 +350,7 @@ fn checked_layout(
         MaskedLayout::Unsupported(kind) => return Err(unsupported_kind_error(kind)),
         MaskedLayout::Fallback { .. } => {
             return Err(PyTypeError::new_err(format!(
-                "pandas masked array values must have a fixed-width numeric, bool or datetime64 dtype, not {}",
+                "{source} values must have a fixed-width numeric, bool or datetime64 dtype, not {}",
                 dtype.str()?
             )));
         }
@@ -327,7 +366,7 @@ fn checked_layout(
         )));
     }
     if let Some(rows) = declared.filter(|&rows| rows != len) {
-        return Err(PyValueError::new_err(format!("masked array has {len} values but declares {rows} rows")));
+        return Err(PyValueError::new_err(format!("{source} has {len} values but declares {rows} rows")));
     }
     Ok(layout)
 }

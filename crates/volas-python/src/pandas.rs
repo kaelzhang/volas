@@ -12,9 +12,9 @@ use volas_core::{Column, ColumnView, DType, DataFrame, Index, IndexKind, Series,
 use crate::coerce::{expect_list, list_to_column, missing_flags};
 use crate::frame_input::{
     materialize_plans, numpy_kind_bytes, numpy_kind_dtype, object_array_min_bytes, ColumnBudget,
-    ColumnPlan,
+    ColumnPlan, Extent,
 };
-use crate::masked_array::MaskedPair;
+use crate::masked_array::{MaskedPair, PANDAS_MASKED};
 use crate::sequence::{admit_cells, declared_cells, masked_str_column_from_list, LIST_SLOT};
 #[allow(unused_imports)]
 use crate::*;
@@ -262,6 +262,7 @@ struct PandasInspectCtx<'py> {
     base_masked_cls: Bound<'py, PyAny>,
     sparse_dtype_cls: Bound<'py, PyAny>,
     arrow_dtype_cls: Bound<'py, PyAny>,
+    series_cls: Bound<'py, PyAny>,
 }
 
 impl<'py> PandasInspectCtx<'py> {
@@ -274,7 +275,8 @@ impl<'py> PandasInspectCtx<'py> {
             .getattr("BaseMaskedArray")?;
         let sparse_dtype_cls = pd.getattr("SparseDtype")?;
         let arrow_dtype_cls = pd.getattr("ArrowDtype")?;
-        Ok(Self { types, base_masked_cls, sparse_dtype_cls, arrow_dtype_cls })
+        let series_cls = pd.getattr("Series")?;
+        Ok(Self { types, base_masked_cls, sparse_dtype_cls, arrow_dtype_cls, series_cls })
     }
 }
 
@@ -323,35 +325,27 @@ impl MaskedListKind {
     }
 }
 
-/// Single plan for one `pandas.Series` or non-Range `pandas.Index`: inspected once,
-/// admitted before any expansion (`isna()`, `to_numpy()`, `tolist()`), and materialized
-/// directly along the planned branch.
-pub(crate) enum PandasColumnPlan<'py> {
-    ArrowDatetime { array: Bound<'py, PyAny>, budget: ColumnBudget },
-    Datetime {
-        obj: Bound<'py, PyAny>,
-        budget: ColumnBudget,
-    },
-    BaseMasked {
-        pair: MaskedPair<'py>,
-        budget: ColumnBudget,
-    },
-    MaskedList {
-        obj: Bound<'py, PyAny>,
-        declared: Option<usize>,
-        kind: MaskedListKind,
-        budget: ColumnBudget,
-    },
-    ObjectList {
-        obj: Bound<'py, PyAny>,
-        empty_index: bool,
-        declared: Option<usize>,
-        budget: ColumnBudget,
-    },
-    ToNumpy {
-        obj: Bound<'py, PyAny>,
-        budget: ColumnBudget,
-    },
+/// Single plan for one `pandas.Series`, non-Range `pandas.Index` or pandas array:
+/// inspected once, admitted before any expansion (`isna()`, `to_numpy()`, `tolist()`),
+/// and materialized directly along the planned branch, every conversion's result
+/// checked against the planned rows before volas allocates from it.
+pub(crate) struct PandasColumnPlan<'py> {
+    obj: Bound<'py, PyAny>,
+    /// What the object is called in a refusal: `pandas Index`, `pandas Series` or
+    /// `pandas array`.
+    source: &'static str,
+    budget: ColumnBudget,
+    read: PandasRead<'py>,
+}
+
+/// How a planned pandas object is read.
+enum PandasRead<'py> {
+    ArrowDatetime { array: Bound<'py, PyAny> },
+    Datetime,
+    BaseMasked { pair: MaskedPair<'py> },
+    MaskedList { declared: Option<usize>, kind: MaskedListKind },
+    ObjectList { empty_index: bool, declared: Option<usize> },
+    ToNumpy,
 }
 
 impl<'py> PandasColumnPlan<'py> {
@@ -375,6 +369,22 @@ impl<'py> PandasColumnPlan<'py> {
     }
 
     fn inspect(ctx: &PandasInspectCtx<'py>, obj: &Bound<'py, PyAny>, is_index: bool) -> PyResult<Self> {
+        let source = if is_index {
+            "pandas Index"
+        } else if obj.is_instance(&ctx.series_cls)? {
+            "pandas Series"
+        } else {
+            "pandas array"
+        };
+        let (budget, read) = Self::inspect_read(ctx, obj, is_index)?;
+        Ok(Self { obj: obj.clone(), source, budget, read })
+    }
+
+    fn inspect_read(
+        ctx: &PandasInspectCtx<'py>,
+        obj: &Bound<'py, PyAny>,
+        is_index: bool,
+    ) -> PyResult<(ColumnBudget, PandasRead<'py>)> {
         let declared = declared_cells(obj)?;
         let len = declared.unwrap_or(0);
         let n = len as u128;
@@ -386,9 +396,9 @@ impl<'py> PandasColumnPlan<'py> {
             let budget = ColumnBudget::owned(len, bytes, bytes, Some(DType::Datetime));
             if dtype.is_instance(&ctx.arrow_dtype_cls)? {
                 let array = obj.getattr_opt("array")?.unwrap_or_else(|| obj.clone());
-                return Ok(Self::ArrowDatetime { array, budget });
+                return Ok((budget, PandasRead::ArrowDatetime { array }));
             }
-            return Ok(Self::Datetime { obj: obj.clone(), budget });
+            return Ok((budget, PandasRead::Datetime));
         }
 
         // 2. Extension dtypes (`Int*`, `UInt*`, `Float*`, `boolean`, `string`, `Sparse`,
@@ -398,10 +408,10 @@ impl<'py> PandasColumnPlan<'py> {
             if arr.is_instance(&ctx.base_masked_cls)? {
                 let data = arr.getattr("_data")?.cast_into::<PyUntypedArray>()?;
                 let mask = arr.getattr("_mask")?.cast_into::<PyUntypedArray>()?;
-                let pair = MaskedPair::admit(data, mask, declared)?;
+                let pair = MaskedPair::admit_declared(PANDAS_MASKED, data, mask, declared)?;
                 let retained = pair.retained_bytes();
                 let budget = ColumnBudget::owned(pair.len(), retained, retained, Some(pair.output_dtype()));
-                return Ok(Self::BaseMasked { pair, budget });
+                return Ok((budget, PandasRead::BaseMasked { pair }));
             }
 
             let is_sparse = dtype.is_instance(&ctx.sparse_dtype_cls)?;
@@ -425,7 +435,7 @@ impl<'py> PandasColumnPlan<'py> {
                         .saturating_mul(2u128.saturating_add(LIST_SLOT as u128))
                         .saturating_add(retained);
                     let budget = ColumnBudget::owned(len, peak, retained, Some(kind.dtype()));
-                    return Ok(Self::MaskedList { obj: obj.clone(), declared, kind, budget });
+                    return Ok((budget, PandasRead::MaskedList { declared, kind }));
                 }
             }
 
@@ -454,7 +464,7 @@ impl<'py> PandasColumnPlan<'py> {
             };
             let peak = src_bytes.saturating_add(retained);
             let budget = ColumnBudget::owned(len, peak, retained, out_dt);
-            return Ok(Self::ToNumpy { obj: obj.clone(), budget });
+            return Ok((budget, PandasRead::ToNumpy));
         }
 
         // 3. Plain `object` dtype -> `tolist()` + `list_to_column`.
@@ -471,7 +481,7 @@ impl<'py> PandasColumnPlan<'py> {
             let peak = n.saturating_mul(2 * LIST_SLOT as u128).saturating_add(retained);
             let empty_index = is_index && len == 0;
             let budget = ColumnBudget::owned(len, peak, retained, empty_index.then_some(DType::Utf8));
-            return Ok(Self::ObjectList { obj: obj.clone(), declared, budget, empty_index });
+            return Ok((budget, PandasRead::ObjectList { empty_index, declared }));
         }
 
         // 4. Native NumPy dtype -> zero-copy `to_numpy()` + typed column conversion.
@@ -482,31 +492,30 @@ impl<'py> PandasColumnPlan<'py> {
             retained,
             numpy_kind_dtype(descr.kind(), descr.itemsize()),
         );
-        Ok(Self::ToNumpy { obj: obj.clone(), budget })
+        Ok((budget, PandasRead::ToNumpy))
+    }
+
+    /// The rows this plan priced its object at.
+    fn extent(&self) -> Extent {
+        Extent::rows(self.budget.rows)
     }
 }
 
 impl ColumnPlan for PandasColumnPlan<'_> {
     fn budget(&self) -> ColumnBudget {
-        match self {
-            Self::ArrowDatetime { budget, .. }
-            | Self::Datetime { budget, .. }
-            | Self::BaseMasked { budget, .. }
-            | Self::MaskedList { budget, .. }
-            | Self::ObjectList { budget, .. }
-            | Self::ToNumpy { budget, .. } => *budget,
-        }
+        self.budget
     }
 
     fn admit_single(&self) -> PyResult<()> {
-        match self {
-            Self::ArrowDatetime { budget, .. } | Self::Datetime { budget, .. } | Self::ToNumpy { budget, .. } => {
+        let budget = &self.budget;
+        match &self.read {
+            PandasRead::ArrowDatetime { .. } | PandasRead::Datetime | PandasRead::ToNumpy => {
                 volas_core::admit_bytes(budget.rows, budget.peak, "NumPy values").map_err(pyerr)
             }
-            Self::BaseMasked { budget, .. } => {
+            PandasRead::BaseMasked { .. } => {
                 volas_core::admit_bytes(budget.rows, budget.peak, "column values").map_err(pyerr)
             }
-            Self::MaskedList { declared, budget, .. } | Self::ObjectList { declared, budget, .. } => {
+            PandasRead::MaskedList { declared, .. } | PandasRead::ObjectList { declared, .. } => {
                 admit_cells(*declared, LIST_SLOT, "column values")?;
                 if let Some(n) = *declared {
                     volas_core::admit_bytes(n, budget.peak, "column values").map_err(pyerr)?;
@@ -516,28 +525,44 @@ impl ColumnPlan for PandasColumnPlan<'_> {
         }
     }
 
-    fn build(self, max_bytes: u64) -> PyResult<Column> {
+    /// The object's own length still the planned rows; a masked array's two buffers
+    /// still the admitted pair.
+    fn check_source(&self) -> PyResult<()> {
+        match &self.read {
+            PandasRead::BaseMasked { pair } => pair.check(),
+            _ => self.extent().check_rows(self.source, declared_cells(&self.obj)?.unwrap_or(0)),
+        }
+    }
+
+    fn materialize(self, max_bytes: u64) -> PyResult<Column> {
         self.admit_single()?;
-        match self {
-            Self::ArrowDatetime { array, .. } => {
+        let (extent, source) = (self.extent(), self.source);
+        match self.read {
+            PandasRead::ArrowDatetime { array } => {
                 let arrow = array.call_method0("__arrow_array__")?;
+                extent.check_rows(source, declared_cells(&arrow)?.unwrap_or(0))?;
                 crate::arrow::column_from_arrow_obj(
                     &arrow, volas_arrow::ImportOptions { copy: true, max_bytes: Some(max_bytes) },
                 )
             }
-            Self::Datetime { obj, .. } => crate::coerce::datetime_array_like_column(&obj)?
+            PandasRead::Datetime => crate::coerce::datetime_array_like_column(&self.obj, Some((source, extent)))?
                 .ok_or_else(crate::coerce::column_value_error),
-            Self::BaseMasked { pair, .. } => pair.read(),
-            Self::MaskedList { obj, kind, .. } => masked_pandas_column(&obj, kind),
-            Self::ObjectList { obj, empty_index, .. } => {
+            PandasRead::BaseMasked { pair } => pair.read(),
+            PandasRead::MaskedList { kind, .. } => masked_pandas_column(&self.obj, kind, extent, source),
+            PandasRead::ObjectList { empty_index, .. } => {
                 if empty_index {
                     return Ok(Column::str(Vec::new()));
                 }
-                let raw = obj.call_method0("tolist")?;
+                let raw = self.obj.call_method0("tolist")?;
                 let list = expect_list(&raw, "pandas object column tolist()")?;
+                extent.check_rows(source, list.len())?;
                 pandas_object_column(list)
             }
-            Self::ToNumpy { obj, .. } => pyany_to_column(&obj.call_method0("to_numpy")?),
+            PandasRead::ToNumpy => {
+                let values = self.obj.call_method0("to_numpy")?;
+                extent.check_rows(source, declared_cells(&values)?.unwrap_or(0))?;
+                pyany_to_column(&values)
+            }
         }
     }
 }
@@ -591,8 +616,14 @@ fn masked_list_items<'py, T: FromPyObjectOwned<'py> + Copy>(
 /// Internal helper for `from_pandas` nullable `Int64` / `Int32` / `boolean` / `string`
 /// columns that do not expose a `BaseMaskedArray` (e.g. `StringDtype`, `ArrowDtype`, or
 /// test doubles). Callers admit declared length and peak bytes via `PandasColumnPlan`
-/// before entering here.
-fn masked_pandas_column(s: &Bound<'_, PyAny>, kind: MaskedListKind) -> PyResult<Column> {
+/// before entering here; the cells `tolist()` hands back must be the planned `extent`
+/// (`source` names the object in a refusal).
+fn masked_pandas_column(
+    s: &Bound<'_, PyAny>,
+    kind: MaskedListKind,
+    extent: Extent,
+    source: &str,
+) -> PyResult<Column> {
     let raw_mask = s.call_method0("isna")?;
     let mask = if raw_mask.is_instance_of::<PyUntypedArray>() {
         raw_mask
@@ -602,6 +633,7 @@ fn masked_pandas_column(s: &Bound<'_, PyAny>, kind: MaskedListKind) -> PyResult<
     let masked = missing_flags(&mask)?;
     let raw = s.call_method0("tolist")?;
     let list = expect_list(&raw, "pandas column tolist()")?;
+    extent.check_rows(source, list.len())?;
     Column::check_missing_mask(list.len(), &masked).map_err(pyerr)?;
     let dense = match kind {
         MaskedListKind::I32 => Column::i32(masked_list_items(list, &masked, || 0i32, "int32 values")?),

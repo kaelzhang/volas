@@ -7,11 +7,14 @@
 //! before allocating, and then materializes directly from that same plan.
 
 use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyFloat, PyInt, PyList, PyRange, PyString, PyTuple};
 use volas_core::{Column, DType};
 
-use crate::coerce::{ndarray_method, normalize_list_cell, pyany_to_column, CoerceDepth};
+use crate::coerce::{
+    column_rank_error, ndarray_method, normalize_list_cell, pyany_to_column, pyany_to_column_planned, CoerceDepth,
+};
 use crate::masked_array::MaskedArrayPlan;
 use crate::sequence::{
     admit_cells, declared_cells, declared_len, inspect_str_iter_bytes, is_sequence,
@@ -52,6 +55,82 @@ impl ColumnBudget {
     }
 }
 
+/// The extent a plan priced its source at: the rows it charged and, for a source whose
+/// element layout set each row's bytes (a NumPy array read in place, an array-like's
+/// declared dtype), that layout as NumPy `(kind, itemsize)`.
+///
+/// Python code runs between planning an input and reading it (another input's
+/// `__len__`, a conversion method), and a NumPy array's shape and dtype, a list's
+/// length and a pandas object's backing array are all mutable in it. A source is
+/// therefore checked against its extent after the last Python call and right before
+/// volas allocates from it: what is read is what was admitted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Extent {
+    rows: usize,
+    layout: Option<(u8, usize)>,
+}
+
+impl Extent {
+    pub(crate) fn new(rows: usize, layout: Option<(u8, usize)>) -> Self {
+        Self { rows, layout }
+    }
+
+    /// An extent of `rows` rows, whatever their element layout.
+    pub(crate) fn rows(rows: usize) -> Self {
+        Self { rows, layout: None }
+    }
+
+    /// The extent of a 1-D NumPy `array` read in place: its length and element layout.
+    pub(crate) fn of_array(array: &Bound<'_, PyUntypedArray>) -> Self {
+        let dtype = array.dtype();
+        Self { rows: array.len(), layout: Some((dtype.kind(), dtype.itemsize())) }
+    }
+
+    pub(crate) fn row_count(self) -> usize {
+        self.rows
+    }
+
+    /// Refuse a NumPy `array` that is no longer 1-D at this extent (its layout compared
+    /// only when the extent priced one); `source` names the input in the refusal.
+    pub(crate) fn check_array(self, source: &str, array: &Bound<'_, PyUntypedArray>) -> PyResult<()> {
+        if array.ndim() != 1 {
+            return Err(column_rank_error());
+        }
+        let now = if self.layout.is_some() { Self::of_array(array) } else { Self::rows(array.len()) };
+        self.check(source, now)
+    }
+
+    /// Refuse a source of `rows` rows when this extent priced another count.
+    pub(crate) fn check_rows(self, source: &str, rows: usize) -> PyResult<()> {
+        self.check(source, Self { rows, layout: self.layout })
+    }
+
+    /// Refuse `rows` cells a `planned` source's conversion handed back when it was
+    /// admitted at another count; nothing to check without a plan.
+    pub(crate) fn check_planned(planned: Planned, rows: usize) -> PyResult<()> {
+        planned.map_or(Ok(()), |(source, extent)| extent.check_rows(source, rows))
+    }
+
+    /// Refuse a source now at extent `now`: a `ValueError` naming `source`, the changed
+    /// element layout reported before the row count it changes with it.
+    pub(crate) fn check(self, source: &str, now: Self) -> PyResult<()> {
+        if now.layout != self.layout {
+            return Err(PyValueError::new_err(format!("{source} values changed dtype after admission")));
+        }
+        if now.rows != self.rows {
+            return Err(PyValueError::new_err(format!(
+                "{source} changed from {} to {} rows after admission",
+                self.rows, now.rows
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// A planned source converted by a shared conversion: its name in a refusal and the
+/// extent it was admitted at (`None` for an unplanned input).
+pub(crate) type Planned<'a> = Option<(&'a str, Extent)>;
+
 /// One planned column / index input: inspected once, admitted before any allocation, and
 /// materialized from the exact same plan (no second estimate).
 pub(crate) trait ColumnPlan: Sized {
@@ -61,8 +140,19 @@ pub(crate) trait ColumnPlan: Sized {
     /// `MemoryError` count and role wording.
     fn admit_single(&self) -> PyResult<()>;
 
-    /// Materialize the column following the exact plan inspected at construction.
-    fn build(self, max_bytes: u64) -> PyResult<Column>;
+    /// Refuse a source that no longer has the [`Extent`] this plan priced it at.
+    fn check_source(&self) -> PyResult<()>;
+
+    /// Materialize the column following the exact plan inspected at construction; only
+    /// reached through [`ColumnPlan::build`], once the source was checked.
+    fn materialize(self, max_bytes: u64) -> PyResult<Column>;
+
+    /// Build the column: every allocation from a planned source first checks that the
+    /// source still has the extent it was admitted at.
+    fn build(self, max_bytes: u64) -> PyResult<Column> {
+        self.check_source()?;
+        self.materialize(max_bytes)
+    }
 }
 
 /// Retained byte footprint of a typed 1-D array with NumPy dtype `(kind, itemsize)`.
@@ -160,20 +250,38 @@ pub(crate) enum PyColumnPlan<'py> {
         len: usize,
     },
     PlainNdarray {
-        v: Bound<'py, PyAny>,
-        len: usize,
+        array: Bound<'py, PyUntypedArray>,
+        extent: Extent,
         list_slot: bool,
         budget: ColumnBudget,
     },
     ArrayLike {
         v: Bound<'py, PyAny>,
-        len: usize,
+        extent: Extent,
         budget: ColumnBudget,
     },
+    /// A list, tuple or other 1-D sequence of declared length.
+    Sequence {
+        v: Bound<'py, PyAny>,
+        source: &'static str,
+        budget: ColumnBudget,
+    },
+    /// An input whose extent is not priced: converted (or refused) as it is.
     Generic {
         v: Bound<'py, PyAny>,
-        budget: ColumnBudget,
     },
+}
+
+/// An array-like's declared element layout: its `dtype.kind` and `dtype.itemsize`
+/// (`8` when it declares none).
+fn array_like_layout(v: &Bound<'_, PyAny>) -> PyResult<Option<(u8, usize)>> {
+    let Some(kind) = crate::array_like::dtype_kind(v)? else { return Ok(None) };
+    let itemsize = v
+        .getattr("dtype")?
+        .getattr_opt("itemsize")?
+        .and_then(|s| s.extract::<usize>().ok())
+        .unwrap_or(8);
+    Ok(Some((kind, itemsize)))
 }
 
 impl<'py> PyColumnPlan<'py> {
@@ -183,7 +291,7 @@ impl<'py> PyColumnPlan<'py> {
         }
         if let Ok(array) = v.cast::<PyUntypedArray>() {
             if array.ndim() != 1 {
-                return Ok(Self::Generic { v: v.clone(), budget: ColumnBudget::ZERO });
+                return Ok(Self::Generic { v: v.clone() });
             }
             if !v.is_exact_instance_of::<PyUntypedArray>() {
                 if let Some(plan) = MaskedArrayPlan::inspect(v)? {
@@ -203,15 +311,16 @@ impl<'py> PyColumnPlan<'py> {
             let list_bytes = if list_slot { (len as u128).saturating_mul(LIST_SLOT as u128) } else { 0 };
             let peak = retained.saturating_add(list_bytes);
             let budget = ColumnBudget::owned(len, peak, retained, numpy_kind_dtype(kind, itemsize));
-            return Ok(Self::PlainNdarray { v: v.clone(), len, list_slot, budget });
+            let extent = Extent::of_array(array);
+            return Ok(Self::PlainNdarray { array: array.clone(), extent, list_slot, budget });
         }
         if let Ok(list) = v.cast_exact::<PyList>() {
             let budget = sequence_budget(list.len(), list.get_item(0).ok(), list.iter())?;
-            return Ok(Self::Generic { v: v.clone(), budget });
+            return Ok(Self::Sequence { v: v.clone(), source: "Python list", budget });
         }
         if let Ok(tuple) = v.cast_exact::<PyTuple>() {
             let budget = sequence_budget(tuple.len(), tuple.get_item(0).ok(), tuple.iter())?;
-            return Ok(Self::Generic { v: v.clone(), budget });
+            return Ok(Self::Sequence { v: v.clone(), source: "Python tuple", budget });
         }
         if v.is_instance_of::<PyRange>() {
             let len = declared_len(v)?.unwrap_or(0);
@@ -224,26 +333,23 @@ impl<'py> PyColumnPlan<'py> {
             return Ok(Self::Pandas(plan));
         }
         if let Some(len) = declared_cells(v)? {
-            if let Some(kind) = crate::array_like::dtype_kind(v)? {
-                let itemsize = v
-                    .getattr("dtype")?
-                    .getattr_opt("itemsize")?
-                    .and_then(|s| s.extract::<usize>().ok())
-                    .unwrap_or(8);
+            if let Some((kind, itemsize)) = array_like_layout(v)? {
                 let retained = if kind == b'O' {
                     (len as u128).saturating_mul(LIST_SLOT as u128)
                 } else {
                     numpy_kind_bytes(kind, itemsize, len)
                 };
                 let budget = ColumnBudget::owned(len, retained, retained, numpy_kind_dtype(kind, itemsize));
-                return Ok(Self::ArrayLike { v: v.clone(), len, budget });
+                let extent = Extent::new(len, Some((kind, itemsize)));
+                return Ok(Self::ArrayLike { v: v.clone(), extent, budget });
             }
             if is_sequence(v)? {
                 let bytes = len as u128;
-                return Ok(Self::Generic { v: v.clone(), budget: ColumnBudget::owned(len, bytes, bytes, None) });
+                let budget = ColumnBudget::owned(len, bytes, bytes, None);
+                return Ok(Self::Sequence { v: v.clone(), source: "sequence", budget });
             }
         }
-        Ok(Self::Generic { v: v.clone(), budget: ColumnBudget::ZERO })
+        Ok(Self::Generic { v: v.clone() })
     }
 }
 
@@ -266,7 +372,8 @@ impl ColumnPlan for PyColumnPlan<'_> {
             }
             Self::PlainNdarray { budget, .. }
             | Self::ArrayLike { budget, .. }
-            | Self::Generic { budget, .. } => *budget,
+            | Self::Sequence { budget, .. } => *budget,
+            Self::Generic { .. } => ColumnBudget::ZERO,
         }
     }
 
@@ -275,37 +382,57 @@ impl ColumnPlan for PyColumnPlan<'_> {
             Self::Masked(plan) => plan.admit_single(),
             Self::Pandas(plan) => plan.admit_single(),
             Self::Range { len, .. } => admit_cells(Some(*len), 8, "int64 values"),
-            Self::PlainNdarray { len, list_slot, budget, .. } => {
+            Self::PlainNdarray { list_slot, budget, .. } => {
                 if *list_slot {
-                    admit_cells(Some(*len), LIST_SLOT, "NumPy values")?;
+                    admit_cells(Some(budget.rows), LIST_SLOT, "NumPy values")?;
                 }
-                volas_core::admit_bytes(*len, budget.peak, "NumPy values").map_err(pyerr)
+                volas_core::admit_bytes(budget.rows, budget.peak, "NumPy values").map_err(pyerr)
             }
-            Self::ArrayLike { len, budget, .. } => {
-                if budget.peak >= (*len as u128).saturating_mul(8) {
-                    admit_cells(Some(*len), 8, "NumPy values")?;
+            Self::ArrayLike { budget, .. } => {
+                if budget.peak >= (budget.rows as u128).saturating_mul(8) {
+                    admit_cells(Some(budget.rows), 8, "NumPy values")?;
                 }
-                volas_core::admit_bytes(*len, budget.peak, "NumPy values").map_err(pyerr)
+                volas_core::admit_bytes(budget.rows, budget.peak, "NumPy values").map_err(pyerr)
             }
-            Self::Borrowed(_) | Self::Generic { .. } | Self::Arrow { .. } => {
+            Self::Borrowed(_) | Self::Sequence { .. } | Self::Generic { .. } | Self::Arrow { .. } => {
                 let b = self.budget();
                 volas_core::admit_bytes(b.rows, b.peak, "column values").map_err(pyerr)
             }
         }
     }
 
-    fn build(self, max_bytes: u64) -> PyResult<Column> {
+    /// A volas `Series`, a `range` and a tuple cannot change; an Arrow import is bounded
+    /// by the bytes still available ([`ColumnPlan::materialize`]'s `max_bytes`).
+    fn check_source(&self) -> PyResult<()> {
+        match self {
+            Self::Masked(plan) => plan.check_source(),
+            Self::Pandas(plan) => plan.check_source(),
+            Self::PlainNdarray { array, extent, .. } => extent.check_array("NumPy array", array),
+            Self::ArrayLike { v, extent, .. } => {
+                let now = Extent::new(declared_cells(v)?.unwrap_or(0), array_like_layout(v)?);
+                extent.check("array-like", now)
+            }
+            Self::Sequence { v, source, budget } => {
+                Extent::rows(budget.rows).check_rows(source, declared_cells(v)?.unwrap_or(0))
+            }
+            Self::Borrowed(_) | Self::Arrow { .. } | Self::Range { .. } | Self::Generic { .. } => Ok(()),
+        }
+    }
+
+    fn materialize(self, max_bytes: u64) -> PyResult<Column> {
         match self {
             Self::Borrowed(col) => Ok(col),
             Self::Masked(plan) => plan.build(CoerceDepth::ROOT),
-            Self::Pandas(plan) => plan.build(max_bytes),
+            Self::Pandas(plan) => plan.materialize(max_bytes),
             Self::Arrow { method, .. } => crate::arrow::column_from_arrow_method(
                 &method, volas_arrow::ImportOptions { copy: true, max_bytes: Some(max_bytes) },
             ),
-            Self::Range { v, .. }
-            | Self::PlainNdarray { v, .. }
-            | Self::ArrayLike { v, .. }
-            | Self::Generic { v, .. } => pyany_to_column(&v),
+            Self::PlainNdarray { array, .. } => pyany_to_column(array.as_any()),
+            Self::ArrayLike { v, extent, .. } => pyany_to_column_planned(&v, Some(("array-like", extent))),
+            Self::Sequence { v, source, budget } => {
+                pyany_to_column_planned(&v, Some((source, Extent::rows(budget.rows))))
+            }
+            Self::Range { v, .. } | Self::Generic { v } => pyany_to_column(&v),
         }
     }
 }

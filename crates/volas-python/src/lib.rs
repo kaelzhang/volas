@@ -464,6 +464,7 @@ mod frame_input;
 mod masked_array;
 mod numpy_array;
 mod numpy_export;
+mod numpy_output;
 mod pandas;
 mod pickle;
 mod pickle_admit;

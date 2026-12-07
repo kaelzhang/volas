@@ -107,7 +107,7 @@ def test_buffers_shorter_than_the_declared_rows_are_refused(entry):
     made = '"pd.Series(" + INT64 + ")"'
     tamper = ('held = getattr(arr, "array", arr); '
               'held._data = np.arange(4, dtype="int64"); held._mask = np.zeros(4, bool)')
-    refusal = 'ValueError: masked array has 4 values but declares 6 rows'
+    refusal = 'ValueError: pandas masked array has 4 values but declares 6 rows'
     assert outcome(tamper, entry, made=made) == refusal
 
 
@@ -144,7 +144,7 @@ else:
     ('arr._data.resize((2, 3), refcheck=False)', RANK),
     # the 48-byte int64 buffer becomes six int32 values in 24 bytes
     ('arr._data.dtype = np.int32; arr._data.resize(6, refcheck=False)',
-     'ValueError: masked array values changed dtype after admission'),
+     'ValueError: pandas masked array values changed dtype after admission'),
 ])
 def test_buffers_changed_after_admission_are_checked_again_before_reading(change, refusal):
     probe = LATER_COLUMN.format(change=change)

@@ -177,7 +177,7 @@ impl<T: FillFloat> F64Export for FillColumn<'_, T> {
 fn fill_array<T: FillFloat + numpy::Element>(
     view: &crate::frame::Fresh<'_>,
     columns: Option<&FillNames<'_>>,
-    out: &mut crate::coerce::NumpyOutput<'_, T>,
+    out: &mut crate::numpy_output::NumpyOutput<'_, T>,
 ) -> PyResult<()> {
     let frame = view.physical();
     let rows = view.rows();
@@ -543,10 +543,10 @@ impl PyDataFrame {
             )));
         }
         // f32 first (the common NN dtype), then f64; anything else is rejected.
-        if let Some(mut arr) = crate::coerce::numpy_output::<f32>(out, "fill_into: `out`")? {
+        if let Some(mut arr) = crate::numpy_output::numpy_output::<f32>(out, "fill_into: `out`")? {
             return fill_array(&view, columns, &mut arr);
         }
-        if let Some(mut arr) = crate::coerce::numpy_output::<f64>(out, "fill_into: `out`")? {
+        if let Some(mut arr) = crate::numpy_output::numpy_output::<f64>(out, "fill_into: `out`")? {
             return fill_array(&view, columns, &mut arr);
         }
         Err(PyTypeError::new_err(
