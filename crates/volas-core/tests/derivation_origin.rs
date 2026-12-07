@@ -134,7 +134,7 @@ fn derive_new_series_columns_resets_coordinates_retires_schema_and_validates_sha
 
     let cast = base
         .derive_new_series_columns(vec![
-            base.column("close").unwrap().cast(DType::F32).unwrap(),
+            base.column("close").unwrap().astype(volas_core::CastTarget::DType(DType::F32)).unwrap(),
             base.column("aux").unwrap().clone(),
         ])
         .unwrap();

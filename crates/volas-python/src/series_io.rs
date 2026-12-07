@@ -136,7 +136,7 @@ impl PySeries {
         let n = self.inner.len();
         let objects = self.labelled_objects(py)?;
         let unicode = matches!(self.inner.index().kind(), volas_core::IndexKind::Str(_));
-        crate::pyheap::admit_objects(n, crate::pyheap::dict_peak(n, objects, unicode), "dict cells")?;
+        crate::pyheap::admit_objects(n, crate::pyheap::dict_peak(py, n, objects, unicode)?, "dict cells")?;
         let d = PyDict::new(py);
         for i in 0..n {
             d.set_item(
@@ -151,7 +151,7 @@ impl PySeries {
     pub(crate) fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let n = self.inner.len();
         // The labels, the values, a `(label, value)` tuple per row and the list.
-        let containers = n as u128 * (crate::pyheap::TUPLE_PAIR + crate::pyheap::POINTER);
+        let containers = n as u128 * (crate::pyheap::tuple_pair(py)? + crate::pyheap::POINTER);
         crate::pyheap::admit_objects(n, self.labelled_objects(py)? + containers, "item cells")?;
         let list = placeholder_list(py, n)?;
         for i in 0..n {
@@ -169,6 +169,14 @@ impl PySeries {
             list.set_item(i, scalar_to_py(py, self.inner.data(), i)?)?;
         }
         Ok(list)
+    }
+
+    /// The heap an export of every label and value boxes, as admitted before it
+    /// runs; exposed so the test suite can check each object against the running
+    /// interpreter's `sys.getsizeof`.
+    #[getter]
+    pub(crate) fn _object_heap(&self, py: Python<'_>) -> PyResult<u128> {
+        self.labelled_objects(py)
     }
 
     /// Same labels, dtype and values (NaN equals NaN); names and display zones

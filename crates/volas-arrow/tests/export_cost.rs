@@ -29,8 +29,8 @@ fn stream_export_reuses_shared_boolean_value_and_null_bitmaps() {
 fn c_data_float_export_keeps_values_and_owner() {
     for dtype in [DType::F64, DType::F32] {
         for values in [vec![-0., f64::INFINITY, f64::NEG_INFINITY], vec![1., f64::NAN, 3.]] {
-            let expected = Column::f64(values.clone()).cast(dtype).unwrap();
-            let col = Column::f64(values).cast(dtype).unwrap();
+            let expected = Column::f64(values.clone()).astype(volas_core::CastTarget::DType(dtype)).unwrap();
+            let col = Column::f64(values).astype(volas_core::CastTarget::DType(dtype)).unwrap();
             let (array, schema) = volas_arrow::column_to_c_data(&col).unwrap();
             drop(col);
             // SAFETY: the fresh C-Data pair owns its buffers even after the source drops.
@@ -45,7 +45,7 @@ fn c_data_float_export_keeps_values_and_owner() {
 #[test]
 fn dense_float_export_does_not_allocate_a_bitmap() {
     for dtype in [DType::F64, DType::F32] {
-        let c = Column::f64(vec![1.; 100_000]).cast(dtype).unwrap();
+        let c = Column::f64(vec![1.; 100_000]).astype(volas_core::CastTarget::DType(dtype)).unwrap();
         assert!(!c.has_nan());
         let (array, _, bytes) = allocation::measure(|| volas_arrow::column_to_arrow(&c).unwrap());
         assert_eq!(array.null_count(), 0);
@@ -101,10 +101,10 @@ fn the_c_schema_is_read_from_the_dtype_alone() {
     let missing_every_other = || Validity::from_valid_iter(n, (0..n).map(|i| i % 2 == 0)).unwrap();
     let columns = [
         Column::f64((0..n).map(|i| if i % 2 == 0 { f64::NAN } else { 1. }).collect()),
-        Column::f64(vec![f64::NAN; n]).cast(DType::F32).unwrap(),
+        Column::f64(vec![f64::NAN; n]).astype(volas_core::CastTarget::DType(DType::F32)).unwrap(),
         Column::from_bool_buffer(Buffer::from_vec(vec![true; n]), missing_every_other()).unwrap(),
         Column::i64_with(vec![1; n], missing_every_other()).unwrap(),
-        Column::i64_with(vec![1; n], missing_every_other()).unwrap().cast(DType::I32).unwrap(),
+        Column::i64_with(vec![1; n], missing_every_other()).unwrap().astype(volas_core::CastTarget::DType(DType::I32)).unwrap(),
         Column::from_datetime_buffer(Buffer::from_vec(vec![i64::MIN; n])),
         Column::from_str_buffer(StrBuffer::from_vec(vec!["a".to_string(); n]), missing_every_other()).unwrap(),
     ];

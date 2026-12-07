@@ -229,22 +229,35 @@ assert_eq!(std_ddof(values, 1), 2.0);
     a one-row column to every row without repeating it.
   - `clip` takes `Option<ClipBound>` bounds (`ClipBound::Integer`, `Float` or
     `WideInteger`).
-  - `astype(CastTarget)` casts after admission. `CastTarget::DType(dtype)` casts
-    as `cast` does; `CastTarget::Datetime { unit }` parses text or reads an epoch
-    in `unit`. `DataFrame::cast_columns` casts several columns under one admission.
+  - `astype(CastTarget)` is the one conversion entry, admitted before it
+    allocates. `cast`, `to_datetime`, `to_datetime_tz`, `epoch_to_datetime` and
+    `epoch_to_datetime_rounded` are no longer public. `CastTarget::DType(dtype)`
+    replaces `cast(dtype)`. `CastTarget::Datetime { unit }` replaces
+    `to_datetime()` on text and `epoch_to_datetime(unit)`: it parses text, or
+    truncates an int64 / float64 epoch counted in `unit`. `CastTarget::Ingest
+    { unit, format }` replaces `epoch_to_datetime_rounded(unit)` and
+    `pandas.to_datetime`-style parsing: it parses text (by the strptime `format`
+    when given), and rounds an int32, int64, float32 or float64 epoch in `unit` to
+    the nearest nanosecond. `DataFrame::cast_columns` and
+    `ColumnOpPlan::for_astype` take `(position, CastTarget)` pairs and cast several
+    columns under one admission.
   - `plan_replace(hit, value)` counts the rows to replace, and its `run` admits
     the rewritten column before writing it. `DataFrame::replace_cells` replaces
     across a frame under one admission.
   - `ColumnOp`, the operation a plan prices, has the variants `Unary(UnaryOp)`,
     `Arith { op: ArithOp, rhs: OperandShape }`, `Compare`, `Logical`,
-    `Astype(DType)`, `Interpolate`, `FloatMap`, `IsIn`,
+    `Astype(DType)`, `IngestDatetime`, `Interpolate`, `FloatMap`, `IsIn`,
     `WindowAgg { output, pad, other }` and `Replace { matched, payload, missing }`.
     `Column::arith_op(rhs, op)` gives the planned arithmetic operation, and every
     `*_in_budget` method takes an explicit `MemoryBudget`.
+  - `PyObjectFootprint` and `BufferKind::PyExport` are removed: the Python
+    bindings price their own object exports.
 - To do: propagate the error with `?`. An output past the host's physical memory
   is `Err(VolasError::Memory(..))`, returned before anything is allocated. Read
   ranks with `.as_f64()` on the returned column. Wrap float bounds as
-  `Some(ClipBound::Float(x))`.
+  `Some(ClipBound::Float(x))`. Replace `col.cast(dtype)` with
+  `col.astype(CastTarget::DType(dtype))` and the datetime conversions with the
+  matching `CastTarget`.
 
 ### Named time zones use loaded TZif rules
 

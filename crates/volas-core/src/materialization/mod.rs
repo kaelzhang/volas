@@ -9,7 +9,7 @@ mod plan;
 pub use alloc::{AdmittedPlan, AdmittedWorkspace, WorkspaceSlot};
 pub use budget::{BudgetScope, MemoryBudget};
 pub use plan::{
-    BufferKind, Lifetime, MaterializationPlan, PlanSlot, PyObjectFootprint, ShareKey, SharingMode,
+    BufferKind, Lifetime, MaterializationPlan, PlanSlot, ShareKey, SharingMode,
     ValiditySpec,
 };
 pub(crate) use plan::fixed_elem_bytes;

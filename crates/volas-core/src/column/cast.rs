@@ -27,21 +27,34 @@ impl LosslessCast<'_> {
     }
 }
 
-/// What `astype` casts a column to: a dtype, or a datetime read from a text or
+/// What `astype` casts a column to: a dtype; a datetime read from a text or
 /// datetime column (parsed / shared) or from an int64 / float64 epoch counted in
-/// `unit` (`"s"` / `"ms"` / `"us"` / `"ns"`).
+/// `unit` (`"s"` / `"ms"` / `"us"` / `"ns"`) and truncated to it
+/// (`astype('datetime64[unit]')`); or a datetime ingested as `pandas.to_datetime`
+/// reads it: text parsed (by the strptime `format` when one is given), a datetime
+/// shared, and an int32 / int64 / float32 / float64 epoch in `unit` rounded to the
+/// nearest nanosecond.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CastTarget {
+pub enum CastTarget<'a> {
     DType(DType),
-    Datetime { unit: &'static str },
+    Datetime { unit: &'a str },
+    Ingest { unit: &'a str, format: Option<&'a str> },
 }
 
-impl CastTarget {
+impl CastTarget<'_> {
     /// The dtype every cast column has.
     pub fn dtype(self) -> DType {
         match self {
             Self::DType(dtype) => dtype,
-            Self::Datetime { .. } => DType::Datetime,
+            Self::Datetime { .. } | Self::Ingest { .. } => DType::Datetime,
+        }
+    }
+
+    /// The planned operation whose storage the cast admits.
+    pub fn op(self) -> ColumnOp {
+        match self {
+            Self::Ingest { .. } => ColumnOp::IngestDatetime,
+            target => ColumnOp::Astype(target.dtype()),
         }
     }
 }
@@ -53,18 +66,11 @@ enum EpochConversion {
 }
 
 impl Column {
-    /// Parse this column into a [`Column`] of datetime values (epoch ns). `Str` cells are
-    /// parsed via [`datetime::parse_cell_ns_in_tz`]; an already-`Datetime` column is shared
-    /// back (cheap). Errors on an unparseable cell or an unsupported dtype.
-    pub fn to_datetime(&self) -> Result<Column> {
-        self.to_datetime_tz(crate::tz::Tz::Utc)
-    }
-
-    /// Parse a string column to a UTC `Datetime` column, interpreting **naive**
-    /// strings in `tz` (offset-aware strings are absolute; an existing `Datetime`
-    /// column is already UTC and returned as-is). The tz is then attached to the
-    /// *index* (storage stays UTC).
-    pub fn to_datetime_tz(&self, tz: crate::tz::Tz) -> Result<Column> {
+    /// Parse this column into a [`Column`] of datetime values (epoch ns, UTC). `Str`
+    /// cells are parsed via [`datetime::parse_cell_ns_in_tz`] (a naive string is UTC,
+    /// an offset-aware one absolute); an already-`Datetime` column is shared back
+    /// (cheap). Errors on an unparseable cell or an unsupported dtype.
+    pub(crate) fn to_datetime(&self) -> Result<Column> {
         match self {
             Column { data: ColumnData::Datetime(_) } => Ok(self.clone()),
             Column { data: ColumnData::Str(v, val) } => {
@@ -77,7 +83,7 @@ impl Column {
                         out.push(datetime::NAT);
                         continue;
                     }
-                    out.push(datetime::parse_cell_ns_in_tz(s, &tz)?);
+                    out.push(datetime::parse_cell_ns_in_tz(s, &crate::tz::Tz::Utc)?);
                 }
                 Ok(Column::datetime(out))
             }
@@ -88,12 +94,30 @@ impl Column {
         }
     }
 
+    /// Parse a text column by the explicit strptime `format` (pandas `format=`):
+    /// faster and unambiguous. A missing, blank or NaT-word cell is `NaT`; any other
+    /// cell must match the format. Each row is written into one exactly sized buffer.
+    fn to_datetime_formatted(&self, format: &str) -> Result<Column> {
+        let Column { data: ColumnData::Str(v, val) } = self else {
+            return self.to_datetime();
+        };
+        let parser = datetime::Strptime::new(format);
+        stats::try_collect(v.len(), v.iter().enumerate().map(|(i, s)| {
+            if !val.is_valid(i) || s.trim().is_empty() || datetime::is_nat_text(s) {
+                Ok(datetime::NAT)
+            } else {
+                parser.parse(s)
+            }
+        }))
+        .map(Column::datetime)
+    }
+
     /// Cast an int64 or float64 epoch column to a UTC `Datetime` column, scaling by
     /// `unit` (`"s"` / `"ms"` / `"us"` / `"ns"`). Float epochs are **truncated** to
     /// the whole `unit` (matching a NumPy / pandas `astype('datetime64[unit]')`
     /// cast). The robust ingestion path for exchange APIs that return numeric
     /// timestamps.
-    pub fn epoch_to_datetime(&self, unit: &str) -> Result<Column> {
+    pub(crate) fn epoch_to_datetime(&self, unit: &str) -> Result<Column> {
         // a float epoch past the int64 range is unconvertible, never saturated
         self.epoch_to_datetime_with(unit, EpochConversion::Cast, |x| match i64::try_from_f64(x.trunc()) {
             Some(whole) => datetime::epoch_to_ns(whole, unit),
@@ -105,7 +129,7 @@ impl Column {
     /// epochs to the nearest nanosecond, preserving sub-`unit` fractions (matching
     /// `pandas.to_datetime(..., unit=...)`). Ingestion accepts 32- and 64-bit
     /// integers and floats.
-    pub fn epoch_to_datetime_rounded(&self, unit: &str) -> Result<Column> {
+    pub(crate) fn epoch_to_datetime_rounded(&self, unit: &str) -> Result<Column> {
         self.epoch_to_datetime_with(unit, EpochConversion::Ingest, |x| datetime::epoch_to_ns_f64(x, unit))
     }
 
@@ -154,29 +178,36 @@ impl Column {
         }
     }
 
-    /// Cast to `target` (pandas `astype`) after admitting the cast column against
-    /// `budget`; a refused plan allocates nothing.
-    pub fn astype_in_budget(&self, target: CastTarget, budget: &mut crate::MemoryBudget) -> Result<Column> {
-        self.admitted(ColumnOp::Astype(target.dtype()), budget, |col| col.cast_to(target))
+    /// Cast to `target` (pandas `astype`, `pandas.to_datetime`) after admitting the
+    /// cast column against `budget`; a refused plan allocates nothing. The one
+    /// entry of every dtype conversion.
+    pub fn astype_in_budget(&self, target: CastTarget<'_>, budget: &mut crate::MemoryBudget) -> Result<Column> {
+        self.admitted(target.op(), budget, |col| col.cast_to(target))
     }
 
     /// [`astype_in_budget`](Self::astype_in_budget) against the host's physical memory.
-    pub fn astype(&self, target: CastTarget) -> Result<Column> {
+    pub fn astype(&self, target: CastTarget<'_>) -> Result<Column> {
         self.astype_in_budget(target, &mut crate::MemoryBudget::host_default())
     }
 
     /// The cast kernel of [`astype`](Self::astype), run inside an admission.
-    pub(crate) fn cast_to(&self, target: CastTarget) -> Result<Column> {
+    pub(crate) fn cast_to(&self, target: CastTarget<'_>) -> Result<Column> {
         match (target, &self.data) {
             (CastTarget::DType(dtype), _) => self.cast(dtype),
-            (CastTarget::Datetime { .. }, ColumnData::Datetime(_) | ColumnData::Str(..)) => self.to_datetime(),
+            (CastTarget::Datetime { .. } | CastTarget::Ingest { format: None, .. }, ColumnData::Datetime(_) | ColumnData::Str(..)) => {
+                self.to_datetime()
+            }
+            (CastTarget::Ingest { format: Some(format), .. }, ColumnData::Datetime(_) | ColumnData::Str(..)) => {
+                self.to_datetime_formatted(format)
+            }
             (CastTarget::Datetime { unit }, _) => self.epoch_to_datetime(unit),
+            (CastTarget::Ingest { unit, .. }, _) => self.epoch_to_datetime_rounded(unit),
         }
     }
 
     /// Cast to another dtype (best-effort, pandas `astype`-like). A no-op when
     /// already the target dtype.
-    pub fn cast(&self, to: DType) -> Result<Column> {
+    pub(crate) fn cast(&self, to: DType) -> Result<Column> {
         if self.dtype() == to {
             return Ok(self.clone());
         }
@@ -363,7 +394,9 @@ impl Column {
                     if ns == datetime::NAT {
                         builder.push("");
                     } else {
-                        builder.push(&datetime::format_ns(ns));
+                        scratch.clear();
+                        let _ = datetime::write_ns(&mut scratch, ns);
+                        builder.push(&scratch);
                     }
                 }
             }

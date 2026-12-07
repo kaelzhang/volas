@@ -5,14 +5,13 @@
 //! This crate is the only place pyo3 / numpy are used; all logic lives in the
 //! `volas-core` / `volas-compute` / `volas-directive` crates.
 
-use volas_core::ColumnView;
 use std::sync::Arc;
 
 use pyo3::create_exception;
 use pyo3::exceptions::{PyKeyError, PyMemoryError, PyOSError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 
-use volas_core::{datetime, Column, Index, Series, VolasError};
+use volas_core::{Column, Index, Series, VolasError};
 use volas_directive::parse;
 
 #[cfg(test)]
@@ -176,11 +175,14 @@ fn parse_ff(float_format: Option<&str>) -> PyResult<Option<(Option<usize>, char)
 
 /// Convert epoch numbers or datetime strings to a datetime `Series`, mirroring
 /// `pandas.to_datetime` (numeric epochs in `unit`, parsed strings, or a passthrough
-/// datetime input). Accepts a volas `Series`, a 1-D NumPy array, or a list.
+/// datetime input). Accepts a volas `Series`, a 1-D NumPy array, or a list. The
+/// conversion is volas-core's admitted `astype` ingestion: its output is reserved
+/// before the first row is written.
 #[pyfunction]
 #[pyo3(signature = (obj, unit = "ns", format = None))]
 fn to_datetime(obj: &Bound<'_, PyAny>, unit: &str, format: Option<&str>) -> PyResult<PySeries> {
     use crate::frame_input::{ColumnPlan, PyColumnPlan};
+    let mut budget = volas_core::MemoryBudget::host_default();
     let (col, name, index) = match borrowed::<PySeries>(obj)? {
         Some(s) => (
             s.inner.data().clone(),
@@ -193,43 +195,22 @@ fn to_datetime(obj: &Bound<'_, PyAny>, unit: &str, format: Option<&str>) -> PyRe
             if b.peak > u128::from(volas_core::host_memory()) {
                 plan.admit_single()?;
             }
+            // Refuse an input whose built column and converted rows together pass
+            // the host before building either.
             if b.dtype != Some(volas_core::DType::Datetime) {
                 let output_bytes = (b.rows as u128).saturating_mul(8);
                 let peak = b.peak.max(b.retained.saturating_add(output_bytes));
                 volas_core::admit_bytes(b.rows, peak, "datetime values").map_err(pyerr)?;
             }
             let col = plan.build(volas_core::host_memory())?;
+            // The built input stays live beside the converted column.
+            budget.charge_persistent(col.len(), b.retained, "datetime input values").map_err(pyerr)?;
             let n = col.len();
             (col, None, Arc::new(Index::new(None, volas_core::IndexKind::Range { start: 0, len: n }).map_err(pyerr)?))
         }
     };
-    let converted = match col.view() {
-        ColumnView::Datetime(_) => col,
-        ColumnView::Str(v, val) => match format {
-            // An explicit format parses faster and unambiguously (pandas `format=`).
-            // A missing (NA) cell maps to NaT, not parsed from its "" placeholder.
-            Some(fmt) => {
-                volas_core::admit_bytes(v.len(), (v.len() as u128).saturating_mul(8), "datetime values")
-                    .map_err(pyerr)?;
-                let parser = datetime::Strptime::new(fmt);
-                let ns = v
-                    .iter()
-                    .enumerate()
-                    .map(|(i, s)| {
-                        // a missing (NA) or empty/blank cell -> NaT, like the
-                        // default path; a non-empty value must match the format.
-                        if !val.is_valid(i) || s.trim().is_empty() || datetime::is_nat_text(s) {
-                            return Ok(i64::MIN);
-                        }
-                        parser.parse(s).map_err(pyerr)
-                    })
-                    .collect::<PyResult<Vec<i64>>>()?;
-                Column::datetime(ns)
-            }
-            None => col.to_datetime().map_err(pyerr)?,
-        },
-        _ => col.epoch_to_datetime_rounded(unit).map_err(pyerr)?,
-    };
+    let target = volas_core::CastTarget::Ingest { unit, format };
+    let converted = col.astype_in_budget(target, &mut budget).map_err(pyerr)?;
     Ok(PySeries {
         inner: Series::new(name, converted, index).map_err(pyerr)?,
     })

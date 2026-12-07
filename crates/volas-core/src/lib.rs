@@ -10,7 +10,7 @@ pub use materialization::{
     grow_hashmap_in_budget, grow_hashmap_with_base, grow_hashset, grow_hashset_in_budget,
     grow_hashset_with_base, grow_vec_with_base, hashmap_table_bytes, hashset_table_bytes,
     repeat_rows, reserve_row_storage, reserve_rows, AdmittedPlan, BudgetScope, BufferKind,
-    Lifetime, MaterializationPlan, MemoryBudget, PlanSlot, PyObjectFootprint, ShareKey,
+    Lifetime, MaterializationPlan, MemoryBudget, PlanSlot, ShareKey,
     SharingMode, ValiditySpec,
 };
 pub mod column;

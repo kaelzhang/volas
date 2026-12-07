@@ -665,9 +665,8 @@ impl DataFrame {
     /// dtype=...)`) — a new series over this frame's columns, every cast column
     /// admitted at once beside `live_bytes` the caller already holds, before the
     /// first one is produced. The one frame-level cast admission.
-    pub fn cast_columns(&self, targets: &[(usize, crate::CastTarget)], live_bytes: u128) -> Result<DataFrame> {
-        let dtypes: Vec<(usize, crate::dtype::DType)> = targets.iter().map(|&(pos, target)| (pos, target.dtype())).collect();
-        let plan = crate::ColumnOpPlan::for_astype(self.columns(), &dtypes, live_bytes, "cast frame bytes");
+    pub fn cast_columns(&self, targets: &[(usize, crate::CastTarget<'_>)], live_bytes: u128) -> Result<DataFrame> {
+        let plan = crate::ColumnOpPlan::for_astype(self.columns(), targets, live_bytes, "cast frame bytes");
         let mut admitted = plan.admit(&mut crate::MemoryBudget::host_default())?;
         if targets.is_empty() {
             admitted.finish();

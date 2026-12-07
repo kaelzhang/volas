@@ -85,6 +85,8 @@ pub enum ColumnOp {
     Compare,
     Logical,
     Astype(DType),
+    /// A `pandas.to_datetime` ingestion ([`CastTarget::Ingest`](crate::CastTarget::Ingest)).
+    IngestDatetime,
     /// Linear interpolation of the missing float64 rows.
     Interpolate,
     /// An element-wise float64 function (the math transforms).
@@ -116,6 +118,7 @@ impl ColumnOp {
             Self::Arith { .. } => "arithmetic values",
             Self::Compare => "compared values",
             Self::Astype(_) => "cast values",
+            Self::IngestDatetime => "datetime values",
             Self::Interpolate => "interpolated values",
             Self::FloatMap => "transformed values",
             Self::IsIn => "membership values",
@@ -251,13 +254,13 @@ pub fn astype_str_payload_bytes(col: &Column) -> u128 {
             total
         }
         ColumnData::Datetime(v) => {
-            let mut total = 0u128;
+            let mut counter = LenCounter(0);
             for &ns in v.iter() {
                 if ns != datetime::NAT {
-                    total = total.saturating_add(datetime::format_ns(ns).len() as u128);
+                    let _ = datetime::write_ns(&mut counter, ns);
                 }
             }
-            total
+            counter.0
         }
         ColumnData::Str(b, _) => b.buffers().1.len() as u128,
     }
@@ -295,6 +298,14 @@ pub fn plan_column_op(col: &Column, op: ColumnOp) -> ColumnOpAction {
         ColumnOp::Unary(op) => plan_unary(col, op),
         ColumnOp::Arith { op, rhs } => plan_arith(col, op, rhs),
         ColumnOp::Astype(target) => plan_astype(col, target),
+        // Text parses and an epoch of any numeric width scales into one datetime
+        // row each; a datetime is shared back, and any other dtype raises first.
+        ColumnOp::IngestDatetime => match dtype {
+            DType::Utf8 | DType::I64 | DType::I32 | DType::F64 | DType::F32 => {
+                ColumnOpAction::Materialize { persistent: fixed_dense(DType::Datetime, n), transient: 0 }
+            }
+            DType::Datetime | DType::Bool => ColumnOpAction::ZeroCopy,
+        },
         // Both read float64 rows (a float64 column in place, any other column
         // converted once); interpolation also marks the present rows.
         ColumnOp::Interpolate | ColumnOp::FloatMap => {
@@ -509,10 +520,12 @@ fn plan_arith(col: &Column, op: ArithOp, rhs: OperandShape) -> ColumnOpAction {
     if !numeric(lhs) || !numeric(rhs.dtype) {
         return ColumnOpAction::ZeroCopy;
     }
-    let masked = (!lhs.is_float() && col.has_missing()) || rhs.masked;
-    // `+ - *` keep this column's own validity when the operand has none; a masked
-    // operand's validity (or a combined one) is new to the output.
-    let fresh = rhs.masked;
+    let lhs_masked = !lhs.is_float() && col.has_missing();
+    let masked = lhs_masked || rhs.masked;
+    // `+ - *` share the one operand mask there is ([`Validity::and`](crate::Validity::and) with a dense
+    // side); a new mask is built only to combine two column masks, or to mark
+    // every row of a missing cell operand.
+    let fresh = rhs.masked && (rhs.cell || lhs_masked);
     let converted = |target: DType| -> u128 {
         let bytes = fixed_dense(target, n).bytes();
         let lhs_bytes = if lhs == target { 0 } else { bytes };
@@ -660,11 +673,11 @@ impl ColumnOpPlan {
     /// Plan casting the columns named by `(pos, target)` in `cols`.
     pub fn for_astype(
         cols: &[Column],
-        targets: &[(usize, DType)],
+        targets: &[(usize, crate::CastTarget<'_>)],
         base_bytes: u128,
         role: &'static str,
     ) -> Self {
-        Self::for_targets(cols, targets.iter().map(|&(pos, target)| (pos, ColumnOp::Astype(target))), base_bytes, role)
+        Self::for_targets(cols, targets.iter().map(|&(pos, target)| (pos, target.op())), base_bytes, role)
     }
 
     /// One output slot per `(pos, op)` target, in order, beside `base_bytes` the
@@ -787,7 +800,13 @@ impl AdmittedColumnOps {
     /// index into the planned column slice or target slice).
     #[inline]
     pub fn record_output(&mut self, pos: usize, input: &Column, output: &Column) {
-        let bytes = input.newly_allocated_bytes(output);
+        self.record_output_beside(pos, input, None, output);
+    }
+
+    /// [`record_output`](Self::record_output) of a binary operation whose output
+    /// may pass `operand`'s validity mask through instead of allocating one.
+    pub(crate) fn record_output_beside(&mut self, pos: usize, input: &Column, operand: Option<&Column>, output: &Column) {
+        let bytes = input.newly_allocated_bytes(operand, output);
         if bytes > 0 {
             self.inner.claim_external(self.first_col_slot.offset(pos), bytes);
         }

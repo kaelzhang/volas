@@ -62,6 +62,8 @@ REFUSED = [
     "s.to_dict()",
     "s.astype('int64')",
     "s.astype('datetime64[ns]')",
+    "volas.to_datetime(s)",
+    "volas.to_datetime(s, unit='s')",
     "df.astype({'close': 'int64'})",
     "volas.DataFrame({'close': s}, dtype='int64')",
 ]

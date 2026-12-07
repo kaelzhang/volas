@@ -97,6 +97,7 @@ CLASSIFICATION: dict[str, dict[str, str]] = {
         "sort_values": "ordering", "rank": "ordering", "unique": "ordering", "head": "ordering", "tail": "ordering",
         "iloc": "indexing", "loc": "indexing",
         "to_numpy": "conversion and interchange", "to_list": "conversion and interchange", "astype": "conversion and interchange", "to_pandas": "conversion and interchange",
+        "_object_heap": "ignore:export-internal (object-heap test hook)",
         "to_arrow": "conversion and interchange", "from_arrow": "conversion and interchange",
         "__arrow_c_array__": "conversion and interchange", "__arrow_c_schema__": "conversion and interchange",
         "__dlpack__": "conversion and interchange", "__dlpack_device__": "conversion and interchange",

@@ -10,10 +10,11 @@ use volas_core::{
     ColumnView, DType, DataFrame, MemoryBudget, Operand, UnaryOp, VolasError,
 };
 
-/// 4096 float64 rows (32 KiB) keep every row-sized buffer far above the few
-/// bytes of bookkeeping (buffer headers, an error message) beside it. Row 3 is
-/// missing so the fills and masks have work; the rest step by 0.5 from -7.
-const ROWS: usize = 4096;
+/// 65536 float64 rows (512 KiB) keep every row-sized buffer — a bool mask
+/// included (64 KiB) — so far above the few bytes of bookkeeping beside it
+/// (buffer headers, an error message) that they stay under 1% of the plan. Row
+/// 3 is missing so the fills and masks have work; the rest step by 0.5 from -7.
+const ROWS: usize = 65536;
 
 fn values() -> Column {
     Column::f64((0..ROWS).map(|i| if i == 3 { f64::NAN } else { i as f64 * 0.5 - 7.0 }).collect())
@@ -23,33 +24,48 @@ fn plan_peak(col: &Column, op: ColumnOp) -> u64 {
     ColumnOpPlan::for_columns(std::slice::from_ref(col), op, op.role()).peak_bytes() as u64
 }
 
-/// Refused one byte under the plan with nothing row-sized allocated; admitted at
-/// the plan, its simultaneous live peak within 10% of the plan either way.
+/// The coordinator's plan precision: the most bytes held at once never pass the
+/// plan by more than 1%, and the plan never passes them by more than 10%.
+fn within_plan(peak: u64, live: usize) -> bool {
+    let (plan, used) = (peak as f64, live as f64);
+    used <= plan * 1.01 && plan <= used * 1.10
+}
+
+/// Refused one byte under the plan before allocating anything row-sized (fewer
+/// than 1 KiB requested in all, freed or not); admitted at the plan, its
+/// simultaneous live peak within [`within_plan`].
 fn check(name: &str, peak: u64, run: impl Fn(&mut MemoryBudget) -> volas_core::Result<Column>) {
     let mut short = MemoryBudget::with_cap(Some(peak - 1));
-    let (refused, bytes) = measure_peak(|| run(&mut short));
+    let (refused, _, bytes) = measure(|| run(&mut short));
     assert!(matches!(refused, Err(VolasError::Memory(ref m)) if m.contains("memory budget")), "{name}: {refused:?}");
-    assert!(bytes < 1024, "{name}: {bytes} bytes live before the refusal");
+    assert!(bytes < 1024, "{name}: {bytes} bytes allocated before the refusal");
     let mut exact = MemoryBudget::with_cap(Some(peak));
     let (out, live) = measure_peak(|| run(&mut exact));
     assert_eq!(out.unwrap_or_else(|e| panic!("{name}: {e}")).len(), ROWS, "{name}");
-    let (plan, used) = (peak as f64, live as f64);
-    assert!(used <= plan * 1.10 && plan <= used * 1.10, "{name}: planned {peak} bytes, live peak {live}");
+    assert!(within_plan(peak, live), "{name}: planned {peak} bytes, live peak {live} ({:.4})", live as f64 / peak as f64);
 }
 
-/// One column of every storage kind, `ROWS` long; row 3 is missing in the
-/// nullable ones.
+/// One column of every storage kind, `ROWS` long: row 3 is missing in the
+/// nullable ones and the integers cross zero; each `dense` / `nonzero` twin has
+/// no missing cell and no zero, so the paths that build no mask are measured too.
 fn every_kind() -> Vec<(&'static str, Column)> {
     let present = |i: usize| i != 3;
     vec![
         ("f64", values()),
+        ("dense f64", Column::f64((0..ROWS).map(|i| i as f64 * 0.5 + 0.25).collect())),
         ("f32", Column::f32((0..ROWS).map(|i| if present(i) { i as f32 * 0.5 - 7.0 } else { f32::NAN }).collect())),
+        ("dense f32", Column::f32((0..ROWS).map(|i| (i % 1024) as f32 * 0.5 + 0.25).collect())),
         ("i64", Column::i64((0..ROWS as i64).map(|i| i - 2000).collect())),
+        ("nonzero i64", Column::i64((0..ROWS as i64).map(|i| i + 1).collect())),
         ("masked i64", Column::i64_from_options((0..ROWS).map(|i| present(i).then_some(i as i64 - 2000)))),
         ("i32", Column::i32((0..ROWS as i32).map(|i| i - 2000).collect())),
+        ("nonzero i32", Column::i32((0..ROWS as i32).map(|i| i + 1).collect())),
         ("masked bool", Column::bool_from_options((0..ROWS).map(|i| present(i).then_some(i % 3 == 0)))),
+        ("dense bool", Column::bool((0..ROWS).map(|i| i % 3 == 0).collect())),
         ("datetime", Column::datetime((0..ROWS as i64).map(|i| if i == 3 { i64::MIN } else { i * 1_000_000_007 }).collect())),
+        ("dense datetime", Column::datetime((0..ROWS as i64).map(|i| i * 1_000_000_007).collect())),
         ("str", Column::str_from_options((0..ROWS).map(|i| present(i).then(|| format!("cell-{}", i % 97))))),
+        ("dense str", Column::str((0..ROWS).map(|i| format!("cell-{}", i % 97)).collect())),
     ]
 }
 
@@ -63,7 +79,7 @@ fn check_or_refused(name: &str, peak: u64, run: impl Fn(&mut MemoryBudget) -> vo
         // admitted plan, never past it.
         Err(error) => {
             let (again, live) = measure_peak(|| run(&mut MemoryBudget::host_default()));
-            assert!(again.is_err() && live as f64 <= (peak as f64 * 1.10).max(1024.0), "{name}: {error} at {live} live bytes");
+            assert!(again.is_err() && live as f64 <= (peak as f64 * 1.01).max(1024.0), "{name}: {error} at {live} live bytes");
         }
     }
 }
@@ -246,6 +262,7 @@ fn an_operation_computed_elsewhere_runs_under_its_own_plan() {
     let window = ColumnOp::WindowAgg { output: volas_core::WindowOutputKind::F64, pad: 0, other: None };
     let ops = [
         (ColumnOp::Astype(volas_core::DType::F32), "cast values"),
+        (ColumnOp::IngestDatetime, "datetime values"),
         (ColumnOp::Interpolate, "interpolated values"),
         (ColumnOp::FloatMap, "transformed values"),
         (ColumnOp::IsIn, "membership values"),
@@ -351,22 +368,52 @@ fn a_cast_admits_its_plan_for_every_source_and_target() {
         CastTarget::DType(DType::Bool),
         CastTarget::DType(DType::Utf8),
         CastTarget::Datetime { unit: "ms" },
+        CastTarget::Ingest { unit: "s", format: None },
     ];
     let mut kinds = every_kind();
     kinds.push(("numeric str", Column::str_from_options((0..ROWS).map(|i| (i != 3).then(|| (i as i64 - 2000).to_string())))));
+    kinds.push(("dense numeric str", Column::str((0..ROWS).map(|i| (i as i64 - 2000).to_string()).collect())));
     for (kind, col) in kinds {
         for target in targets {
-            let peak = plan_peak(&col, ColumnOp::Astype(target.dtype()));
+            let peak = plan_peak(&col, target.op());
             check_or_refused(&format!("{kind} as {target:?}"), peak, |budget| col.astype_in_budget(target, budget));
         }
     }
-    // Text parses to datetime; an epoch column scales by its unit.
+    // Text parses to datetime (by an explicit format too); an epoch column scales by its unit.
     let stamps = Column::str_from_options((0..ROWS).map(|i| (i != 3).then(|| format!("2024-01-{:02}", i % 28 + 1))));
-    let target = CastTarget::Datetime { unit: "ns" };
-    check("str as datetime", plan_peak(&stamps, ColumnOp::Astype(DType::Datetime)), |budget| stamps.astype_in_budget(target, budget));
+    for target in [
+        CastTarget::Datetime { unit: "ns" },
+        CastTarget::Ingest { unit: "ns", format: None },
+        CastTarget::Ingest { unit: "ns", format: Some("%Y-%m-%d") },
+    ] {
+        check(&format!("str as {target:?}"), plan_peak(&stamps, target.op()), |budget| stamps.astype_in_budget(target, budget));
+    }
     let epochs = Column::i64_from_options((0..ROWS).map(|i| (i != 3).then_some(i as i64)));
-    let target = CastTarget::Datetime { unit: "s" };
-    check("epoch as datetime", plan_peak(&epochs, ColumnOp::Astype(DType::Datetime)), |budget| epochs.astype_in_budget(target, budget));
+    for target in [CastTarget::Datetime { unit: "s" }, CastTarget::Ingest { unit: "s", format: None }] {
+        check(&format!("epoch as {target:?}"), plan_peak(&epochs, target.op()), |budget| epochs.astype_in_budget(target, budget));
+    }
+}
+
+#[test]
+fn an_explicit_format_parses_into_one_exact_buffer_inside_its_admission() {
+    // The format parse writes each row into the admitted slot (no doubling
+    // collect); a mismatching cell raises from inside the plan, and an
+    // unparseable format holds nothing row-sized.
+    let stamps = Column::str_from_options((0..ROWS).map(|i| match i {
+        3 => None,
+        5 => Some(" ".to_string()),
+        7 => Some("NaT".to_string()),
+        _ => Some(format!("2024/01/{:02}", i % 28 + 1)),
+    }));
+    let target = CastTarget::Ingest { unit: "ns", format: Some("%Y/%m/%d") };
+    let peak = plan_peak(&stamps, target.op());
+    assert_eq!(peak, (ROWS * 8) as u64);
+    check("formatted str as datetime", peak, |budget| stamps.astype_in_budget(target, budget));
+    let out = stamps.astype(target).unwrap();
+    assert!([3, 5, 7].iter().all(|&i| !out.is_valid(i)) && out.is_valid(0));
+    let wrong = CastTarget::Ingest { unit: "ns", format: Some("%d.%m.%Y") };
+    check_or_refused("mismatched format", peak, |budget| stamps.astype_in_budget(wrong, budget));
+    assert!(matches!(stamps.astype(wrong), Err(VolasError::Value(_))));
 }
 
 #[test]
@@ -448,11 +495,21 @@ fn an_ingested_epoch_of_every_width_collects_one_exact_buffer() {
     // only int64 / float64); each lands in one exactly sized buffer.
     let narrow = Column::i32(vec![1, 2, 3]);
     let single = Column::f32(vec![1.5, f32::NAN, 3.0]);
+    let target = CastTarget::Ingest { unit: "s", format: None };
     for (col, want) in [(narrow, [1_000_000_000, 2_000_000_000, 3_000_000_000]), (single, [1_500_000_000, i64::MIN, 3_000_000_000])] {
-        let (out, live) = measure_peak(|| col.epoch_to_datetime_rounded("s").unwrap());
+        assert_eq!(plan_peak(&col, target.op()), 3 * 8);
+        let (out, live) = measure_peak(|| col.astype(target).unwrap());
         assert!(out.equals(&Column::datetime(want.to_vec())), "{out:?}");
         assert!(live <= 3 * 8 + 64, "{live}");
     }
+    // A datetime is shared back; a bool has no epoch and plans nothing.
+    let stamps = Column::datetime(vec![5]);
+    assert_eq!(plan_peak(&stamps, target.op()), 0);
+    assert!(stamps.astype(target).unwrap().equals(&stamps));
+    let formatted = CastTarget::Ingest { unit: "ns", format: Some("%Y") };
+    assert!(stamps.astype(formatted).unwrap().equals(&stamps));
     let flags = Column::bool(vec![true]);
-    assert!(matches!(flags.epoch_to_datetime_rounded("s"), Err(VolasError::DType(_))));
+    assert_eq!(plan_peak(&flags, target.op()), 0);
+    assert!(matches!(flags.astype(target), Err(VolasError::DType(_))));
+    assert!(matches!(Column::i64(vec![1]).astype(CastTarget::Ingest { unit: "weeks", format: None }), Err(VolasError::Value(_) | VolasError::DType(_))));
 }

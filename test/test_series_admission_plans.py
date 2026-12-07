@@ -4,7 +4,8 @@ For each case the plan is read from the operation's own refusal on a past-host
 float64 Series (``HOST_BYTES // 8 + 1`` rows borrowing a read-only anonymous
 mapping), divided by its rows, and scaled to ``ROWS``. The same operation on a
 ``ROWS``-row Series then runs in a fresh process, and the most memory it holds at
-once is compared with the plan: within 10% either way. The peak is the process's
+once is compared with the plan (``within_plan``): never more than 1% past it,
+and the plan never more than 10% past the peak. The peak is the process's
 lifetime maximum physical footprint on macOS (the kernel's own memory-pressure
 count, which includes compressed pages) and its maximum resident set elsewhere.
 """
@@ -88,6 +89,11 @@ CASES = [
 ]
 
 
+def within_plan(peak: float, plan: float) -> bool:
+    """The coordinator's plan precision: peak <= plan * 1.01 and plan <= peak * 1.10."""
+    return peak <= plan * 1.01 and plan <= peak * 1.10
+
+
 def _run(code: str) -> str:
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300)
     assert result.returncode == 0, result.stderr[-2000:]
@@ -136,7 +142,7 @@ def _peak_bytes(kind: str, operation: str) -> int:
 def test_an_admitted_series_operation_plans_its_peak(kind, operation):
     plan = _planned_bytes_per_row(kind, operation) * ROWS
     peak = _peak_bytes(kind, operation)
-    assert peak <= plan * 1.10 and plan <= peak * 1.10, (operation, plan, peak, peak / plan)
+    assert within_plan(peak, plan), (operation, plan, peak, peak / plan)
 
 
 def _dict_table(log2: int, entry: int) -> int:
@@ -167,20 +173,57 @@ def test_to_dict_plans_its_table_growth():
     assert planned_past == pytest.approx(_dict_plan(rows_past, 32 * rows_past + labels(rows_past)), rel=1e-9)
     plan = _dict_plan(ROWS, 32 * ROWS + labels(ROWS))
     peak = _peak_bytes("float", "s.to_dict()")
-    assert peak <= plan * 1.10 and plan <= peak * 1.10, (plan, peak, peak / plan)
+    # The plan holds every replaced table, which the allocator may or may not
+    # keep resident: only the upper bound applies (a documented over-pricing).
+    assert peak <= plan * 1.01, (plan, peak, peak / plan)
+
+
+def _size_class(nbytes: int) -> int:
+    """pymalloc's 16-byte size class."""
+    return -(-nbytes // 16) * 16
+
+
+def _object_heap(value) -> int:
+    """The heap this interpreter gives ``value``: ``sys.getsizeof`` in its 16-byte
+    class, or nothing for a shared singleton (a small int, a bool, an empty or a
+    one-character Latin-1 string)."""
+    if isinstance(value, int) and -5 <= value <= 256:
+        return 0
+    if isinstance(value, str) and (value == "" or (len(value) == 1 and ord(value) < 256)):
+        return 0
+    return _size_class(sys.getsizeof(value))
+
+
+def test_object_prices_come_from_the_running_interpreter():
+    # Every boxed cell is priced as this interpreter lays it out (CPython 3.11
+    # strings carry a wider header than 3.12's): the export's own objects,
+    # measured here with sys.getsizeof, add up to the price it admits. The
+    # labels are a range of cached small ints, so only the cells are priced.
+    import pyarrow as pa
+    import volas
+
+    columns = [
+        ["ab", "x" * 23, "abcdefg", "\xe9a", "\u4e2d\u6587", "\U0001f600\U0001f600", "a", "", "\xe9", "z" * 600],
+        [257, -6, 2**30 - 1, 2**30, 2**60 - 1, 2**60, -(2**63), 2**63 - 1, 0, -5],
+        [0.5, -1e300, float("inf")],
+    ]
+    for values in columns:
+        s = volas.Series.from_arrow(pa.array(values))
+        expected = sum(_object_heap(value) for value in s.to_list())
+        assert s._object_heap == expected, (values, s._object_heap, expected)
 
 
 def test_object_exports_price_each_value_by_its_size_class():
-    # An int of three 30-bit digits (from 2**60) is a 48-byte object; a
-    # Timestamp is its type's basic size and GC header in a 16-byte class.
+    # An int of three 30-bit digits (from 2**60) and a Timestamp are priced at
+    # this interpreter's object size in a 16-byte class, beside a list pointer.
+    big_int = _object_heap(1 << 61)
     big = _peak_bytes("big int", "s.to_list()")
-    assert big <= ROWS * 56 * 1.10 and ROWS * 56 <= big * 1.10, big / ROWS
+    assert within_plan(big, ROWS * (big_int + 8)), (big / ROWS, big_int)
     timestamp = int(_run(textwrap.dedent("""
-        import numpy as np, pyarrow as pa, volas
-        t = type(volas.Series.from_arrow(pa.array(np.array([0], dtype="datetime64[ns]"))).to_list()[0])
-        gc = 16 if t.__flags__ & (1 << 14) else 0
-        print(-(-(t.__basicsize__ + gc) // 16) * 16)
+        import sys, numpy as np, pyarrow as pa, volas
+        t = volas.Series.from_arrow(pa.array(np.array([0], dtype="datetime64[ns]"))).to_list()[0]
+        print(-(-sys.getsizeof(t) // 16) * 16)
     """)))
     stamps = _peak_bytes("datetime", "s.to_list()")
     plan = ROWS * (timestamp + 8)
-    assert stamps <= plan * 1.10 and plan <= stamps * 1.10, (stamps / ROWS, timestamp)
+    assert within_plan(stamps, plan), (stamps / ROWS, timestamp)

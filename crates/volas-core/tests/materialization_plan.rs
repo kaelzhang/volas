@@ -5,7 +5,7 @@ use volas_core::{
     astype_str_payload_bytes, ClipBound, grow_hashmap, grow_hashmap_in_budget,
     grow_hashset, grow_hashset_in_budget, grow_vec_with_base, plan_column_op, AdmittedPlan,
     BufferKind, Column, ColumnOp, ColumnOpAction, ColumnOpPlan, DType, Lifetime,
-    MaterializationPlan, MemoryBudget, PyObjectFootprint, ShareKey, SharingMode, Validity,
+    MaterializationPlan, MemoryBudget, ShareKey, SharingMode, Validity,
     ValiditySpec, VolasError, WindowOutputKind, UnaryOp, stats::RankMethod,
 };
 
@@ -203,17 +203,6 @@ fn buffer_kind_byte_formulas_cover_all_variants() {
         .bytes(),
         100 + 2 * (std::mem::size_of::<String>() as u128)
     );
-    let fp = PyObjectFootprint {
-        per_object_header: 48,
-        object_count: 10,
-        payload_bytes: 128,
-        pointer_slots: 10,
-        slot_copies: 2,
-    };
-    assert_eq!(
-        BufferKind::PyExport(fp).bytes(),
-        10 * 48 + 128 + 10 * (std::mem::size_of::<usize>() as u128) * 2
-    );
     assert_eq!(ValiditySpec::Bitmap { rows: 0 }.bytes(), 0);
     assert_eq!(ValiditySpec::Growth { target_words: 3 }.bytes(), 24);
 }
@@ -400,7 +389,7 @@ fn astype_str_payload_bytes_is_exact_across_all_dtypes_and_missing_cells() {
 
     for col in [&f64_c, &f32_c, &i64_c, &i32_c, &bool_c, &dt_c, &str_c] {
         let predicted = astype_str_payload_bytes(col);
-        let cast = col.cast(DType::Utf8).unwrap();
+        let cast = col.astype(volas_core::CastTarget::DType(DType::Utf8)).unwrap();
         let volas_core::ColumnView::Str(buf, _) = cast.view() else {
             unreachable!()
         };
@@ -433,14 +422,15 @@ fn astype_str_payload_bytes_is_exact_across_all_dtypes_and_missing_cells() {
         (5, DType::Datetime), // Str -> Datetime
         (5, DType::Bool),     // Str -> Bool (invalid, 0 B)
     ];
-    let plan = ColumnOpPlan::for_astype(&cols, &targets, 64, "astype test");
+    let cast_targets: Vec<_> = targets.iter().map(|&(pos, dt)| (pos, volas_core::CastTarget::DType(dt))).collect();
+    let plan = ColumnOpPlan::for_astype(&cols, &cast_targets, 64, "astype test");
     assert!(plan.peak_bytes() >= 64);
     let mut budget = MemoryBudget::with_cap(Some(plan.peak_bytes() as u64));
     let mut adm = plan.admit(&mut budget).unwrap();
     let _ = adm.slot(0);
     let _ = adm.plan_mut();
     for (i, &(pos, dt)) in targets.iter().enumerate() {
-        if let Ok(out) = cols[pos].cast(dt) {
+        if let Ok(out) = cols[pos].astype(volas_core::CastTarget::DType(dt)) {
             adm.record_output(i, &cols[pos], &out);
         }
     }

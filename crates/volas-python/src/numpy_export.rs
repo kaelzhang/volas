@@ -450,7 +450,7 @@ fn owned<T: volas_core::Element + Clone>(values: Buffer<T>) -> PyResult<Vec<T>> 
 pub(crate) fn string_array<'py>(py: Python<'py>, v: &StrBuffer, valid: &Validity) -> PyResult<Bound<'py, PyAny>> {
     // The item vector, the list and the object array each hold one pointer per
     // cell, beside the string objects themselves.
-    crate::admit_str_objects(v, valid, 3, "NumPy object cells")?;
+    crate::admit_str_objects(py, v, valid, 3, "NumPy object cells")?;
     let items: Vec<Bound<'_, PyAny>> = (0..v.len()).map(|i| {
         if valid.is_valid(i) { v.get(i).into_pyobject(py).unwrap().into_any() }
         else { py.None().into_bound(py) }

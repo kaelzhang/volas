@@ -438,7 +438,7 @@ pub(crate) fn datetime_unit_of(s: &str) -> Option<&'static str> {
 /// Parse a pandas-style `astype` dtype string into the core cast target shared by
 /// `Series.astype`, `DataFrame.astype` and `DataFrame(..., dtype=...)`: a
 /// `datetime64[...]` spelling carries its epoch unit.
-pub(crate) fn parse_cast_target(s: &str) -> PyResult<CastTarget> {
+pub(crate) fn parse_cast_target(s: &str) -> PyResult<CastTarget<'static>> {
     match datetime_unit_of(s) {
         Some(unit) => Ok(CastTarget::Datetime { unit }),
         None => Ok(CastTarget::DType(parse_dtype(s)?)),

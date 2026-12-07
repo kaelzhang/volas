@@ -53,9 +53,12 @@ impl Operand<'_> {
 impl Column {
     /// Admit `op`'s planned storage for this column against `budget`, run
     /// `kernel`, and audit the produced column against the planned slot.
+    /// `operand` is a binary operation's right column, whose validity mask the
+    /// output may share.
     fn admitted_in<E>(
         &self,
         op: ColumnOp,
+        operand: Option<&Column>,
         budget: &mut MemoryBudget,
         kernel: impl FnOnce(&Column) -> std::result::Result<Column, E>,
     ) -> Result<std::result::Result<Column, E>> {
@@ -63,7 +66,7 @@ impl Column {
         let mut admitted = plan.admit(budget)?;
         let out = kernel(self);
         if let Ok(out) = &out {
-            admitted.record_output(0, self, out);
+            admitted.record_output_beside(0, self, operand, out);
             admitted.finish();
         }
         Ok(out)
@@ -75,7 +78,7 @@ impl Column {
         budget: &mut MemoryBudget,
         kernel: impl FnOnce(&Column) -> Result<Column>,
     ) -> Result<Column> {
-        self.admitted_in(op, budget, kernel)?
+        self.admitted_in(op, None, budget, kernel)?
     }
 
     /// Run an operation computed outside this crate (a window aggregation, a
@@ -87,7 +90,7 @@ impl Column {
         op: ColumnOp,
         kernel: impl FnOnce(&Column) -> std::result::Result<Column, E>,
     ) -> Result<std::result::Result<Column, E>> {
-        self.admitted_in(op, &mut MemoryBudget::host_default(), kernel)
+        self.admitted_in(op, None, &mut MemoryBudget::host_default(), kernel)
     }
 
     /// The values as float64 for a float64 computation (`op` names it in the
@@ -134,7 +137,11 @@ impl Column {
     pub fn arith_in_budget(&self, rhs: Operand<'_>, op: ArithOp, budget: &mut MemoryBudget) -> Result<Column> {
         rhs.require_rows(self.len())?;
         let shape = self.arith_shape(rhs, op);
-        self.admitted(ColumnOp::Arith { op, rhs: shape }, budget, |col| col.arith_kernel(rhs, op, shape.zero_divisor))
+        let operand = match rhs {
+            Operand::Column(column) => Some(column),
+            Operand::Cell { .. } => None,
+        };
+        self.admitted_in(ColumnOp::Arith { op, rhs: shape }, operand, budget, |col| col.arith_kernel(rhs, op, shape.zero_divisor))?
     }
 
     /// The planned operation of arithmetic `op` with `rhs` (the operation

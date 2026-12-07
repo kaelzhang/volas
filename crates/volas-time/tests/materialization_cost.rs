@@ -25,7 +25,7 @@ fn first_append_after_materialization_retains_live_capacity() {
         let col = match dtype {
             DType::Utf8 => Column::str(vec!["bar".into(); n]),
             DType::Datetime => Column::datetime(vec![0; n]),
-            _ => Column::f64(vec![1.; n]).cast(dtype).unwrap(),
+            _ => Column::f64(vec![1.; n]).astype(volas_core::CastTarget::DType(dtype)).unwrap(),
         };
         let fine = DataFrame::new(vec!["v".into()], vec![col], Some(Index::new(None, volas_core::IndexKind::Datetime(
             (0..n).map(|i| i as i64 * 60_000_000_000).collect(), Tz::Utc,
