@@ -412,9 +412,18 @@ impl DataFrame {
         name: &str,
         step: impl FnOnce(&DataFrame, &[f64], usize, &mut [f64]) -> Option<f64>,
     ) -> Result<Option<f64>> {
-        self.resume_computed(name, |frame, prev, scratch, undo| {
+        let Some(pos) = self.name_to_idx.get(name).copied() else { return Ok(None); };
+        let value = self.step_cached_buffer(name, |frame, prev, scratch, undo| {
             Self::step_word_buffer(frame, prev, scratch, undo, step)
-        })
+        }, |meta, columns, origin, height, value| {
+            let row = meta.valid_rows;
+            write_cached_at(name, Some(meta), &mut columns[pos], (origin, height), (row, 1),
+                |column| write_scalar_value(name, column, row, value))?;
+            Ok(value)
+        }).transpose()?;
+        #[cfg(debug_assertions)]
+        self.debug_check();
+        Ok(value)
     }
 
     fn step_word_buffer(
@@ -433,23 +442,77 @@ impl DataFrame {
         Ok(step(frame, words, frame.origin, next))
     }
 
-    /// Advance resident state and publish it only after the value has been written.
+    /// Advance a cached column's live session by ONE row in place and publish the
+    /// row's value with it. `open` binds the committed state as a session at its
+    /// row; `step` advances that session, keeping its last-row undo record, and
+    /// returns the value (`None` declines). A session another frame still shares,
+    /// or a frozen state, is first copied once into an admitted exclusive slot.
+    /// A decline, a refused slot or a failed column write restores the column,
+    /// its cursor and both endpoints exactly as they were.
     #[doc(hidden)]
-    pub fn resume_computed(
+    pub fn advance_computed_live<T: super::LiveState<Item = ()>>(
         &mut self,
         name: &str,
-        step: impl FnOnce(&DataFrame, &StateBuffer, &mut Option<StateBuffer>, u128) -> Result<Option<f64>>,
+        open: impl FnOnce(&StateBuffer) -> Option<T>,
+        step: impl FnOnce(&DataFrame, &mut T) -> Result<Option<f64>>,
     ) -> Result<Option<f64>> {
         let Some(pos) = self.name_to_idx.get(name).copied() else { return Ok(None); };
-        let value = self.step_cached_buffer(name, step, |meta, columns, origin, height, value| {
-            let row = meta.valid_rows;
-            write_cached_at(name, Some(meta), &mut columns[pos], (origin, height), (row, 1),
-                |column| write_scalar_value(name, column, row, value))?;
-            Ok(value)
-        }).transpose()?;
+        let (origin, height) = (self.origin, self.height);
+        let Some(meta) = self.computed.get_mut(name).filter(|meta| meta.resume_ready(origin)) else { return Ok(None); };
+        let Some(mut committed) = meta.state.take() else { return Ok(None); };
+        let Some(session) = open(&committed) else {
+            meta.state = Some(committed);
+            return Ok(None);
+        };
+        // The previous-row handle of the same session is a projection, not a second owner.
+        let before = meta.state_before_last.take();
+        let projected = before.as_ref().is_some_and(|before| before.same_allocation(&committed));
+        let before = before.filter(|_| !projected);
+        let scratch = meta.scratch.take();
+        let restore = |meta: &mut ComputedMeta, committed: StateBuffer, before: Option<StateBuffer>, scratch| {
+            meta.state_before_last = if projected { committed.previous() } else { before };
+            meta.state = Some(committed);
+            meta.scratch = scratch;
+        };
+        // An exclusive session advances in place: it was admitted when it was created.
+        let entered = committed.enter_live(session);
+        let mut candidate = None;
+        if entered.is_none() {
+            let resident = StateBuffer::resident_bytes([Some(&committed), before.as_ref(), scratch.as_ref()]);
+            if let Err(e) = StateBuffer::stage_shared_copy(&mut candidate, session, resident) {
+                restore(meta, committed, before, scratch);
+                return Err(e);
+            }
+        }
+        let slot = candidate.as_mut().unwrap_or(&mut committed);
+        let stepped = step(self, slot.live_slot::<T>());
+        let meta = self.computed.get_mut(name).expect("the stepped column is cached");
+        let written = match stepped {
+            Ok(Some(value)) => {
+                let row = meta.valid_rows;
+                write_cached_at(name, Some(&mut *meta), &mut self.columns[pos], (origin, height), (row, 1),
+                    |column| write_scalar_value(name, column, row, value)).map(|_| Some(value))
+            }
+            other => other,
+        };
+        let value = match written {
+            Ok(Some(value)) => value,
+            failed => {
+                if let Some(prior) = entered {
+                    committed.restore_live(prior);
+                }
+                restore(meta, committed, before, scratch);
+                return failed;
+            }
+        };
+        let advanced = candidate.unwrap_or(committed);
+        meta.state_before_last = advanced.previous();
+        meta.state = Some(advanced);
+        meta.state_at += 1;
+        drop((before, scratch));
         #[cfg(debug_assertions)]
         self.debug_check();
-        Ok(value)
+        Ok(Some(value))
     }
 
     /// The states after a resume of ONE new row produced `state` (the state as of that
@@ -533,11 +596,12 @@ impl DataFrame {
         meta.state.as_ref()
     }
 
-    /// Bytes of undo and scratch states still held during a block refresh.
+    /// Bytes of undo and scratch states held beside the resume state during a
+    /// block refresh. A projection of the resume state's own session is free.
     #[doc(hidden)]
     pub fn computed_resume_resident(&self, name: &str) -> u128 {
         self.computed.get(name).map_or(0, |meta| {
-            StateBuffer::resident_bytes([meta.state_before_last.as_ref(), meta.scratch.as_ref()])
+            meta.state_bytes() - StateBuffer::resident_bytes([meta.state.as_ref()])
         })
     }
 
@@ -669,23 +733,36 @@ impl DataFrame {
         })
     }
 
-    /// Prepare the frozen endpoints before writing any of the resumed values.
+    /// Publish a new computed identity with the values and continuation it owns.
     #[doc(hidden)]
-    pub fn update_computed_word_tail(
-        &mut self, name: &str, from: usize, tail: &Column, state: Option<Vec<f64>>,
-        before: Option<Vec<f64>>, carry_previous: bool,
+    pub fn install_computed_result(
+        &mut self, name: &str, values: Column, directive: Directive, reach: Reach,
+        [state, before]: [Option<StateBuffer>; 2], anchors: Vec<super::Checkpoint>,
     ) -> Result<()> {
-        let meta = self.computed.get(name).ok_or_else(|| VolasError::ColumnNotFound(name.to_owned()))?;
-        let [state, before] = StateBuffer::word_pair([state, before], meta.state_bytes())?;
-        let before = before.or_else(|| {
-            let advances_one = meta.last_valid(self.origin).is_some_and(|at| {
-                at == meta.state_at && at.checked_add(2) == from.checked_add(tail.len()).and_then(|end| self.origin.checked_add(end))
-            });
-            (carry_previous && advances_one).then(|| meta.state.clone()).flatten()
-        });
-        self.update_computed_tail(name, from, tail)?;
+        let history = Anchors::default();
+        history.keep_all(anchors)?;
+        self.set_computed_column(name, values, directive, reach)?;
         self.set_computed_buffers(name, state, before);
+        self.install_computed_anchors(name, history);
         Ok(())
+    }
+
+    /// Publish a prepared refresh. All fallible history preparation precedes the
+    /// column write, and endpoints and the pending boundary move only after the write.
+    #[doc(hidden)]
+    pub fn publish_computed_tail(
+        &mut self, name: &str, from: usize, tail: &Column, states: [Option<StateBuffer>; 2],
+        anchors: Vec<super::Checkpoint>, pending: Option<Option<super::CheckpointRef>>,
+    ) -> Result<()> {
+        self.update_computed_anchors_with(name, anchors, |frame| {
+            frame.update_computed_tail(name, from, tail)?;
+            let [state, before] = states;
+            frame.set_computed_buffers(name, state, before);
+            if let Some(point) = pending {
+                frame.set_computed_pending_ref(name, point);
+            }
+            Ok(())
+        })
     }
 
     /// Overwrite one numeric or boolean computed value and mark the column valid through that row,
@@ -713,7 +790,10 @@ impl DataFrame {
                 meta.valid_rows = last_row;
                 let replaced = std::mem::replace(&mut meta.state, meta.state_before_last.take());
                 if let Some(buf) = replaced {
-                    meta.scratch = Some(buf);
+                    // A live session's earlier row is a projection of the same
+                    // allocation: no second handle may keep it shared.
+                    let projected = meta.state.as_ref().is_some_and(|state| state.same_allocation(&buf));
+                    meta.scratch = (!projected).then_some(buf);
                     meta.state_at = meta.state_at.saturating_sub(1);
                 }
             }

@@ -10,8 +10,19 @@ use crate::materialization::{
 use crate::{Result, VolasError};
 
 /// A carried state, shared on frame slices and reusable as step scratch.
+///
+/// A live session that keeps its last-row undo record also serves the state one
+/// row earlier: [`previous`](Self::previous) projects the same allocation at that
+/// row, so both endpoints of a cached column hold one physical session.
 #[derive(Clone)]
-pub struct StateBuffer(StateShare<StateStorage>);
+pub struct StateBuffer(StateShare<StateStorage>, Row);
+
+/// The row of a live session this handle describes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Row {
+    Last,
+    Previous,
+}
 
 enum StateStorage {
     Words(Vec<f64>),
@@ -68,11 +79,17 @@ pub trait LiveState: Copy + Send + Sync + 'static {
 
     fn snapshot_len(&self) -> usize;
     fn write_snapshot(&self, storage: &[Self::Item], output: &mut [f64]);
+
+    /// The same activity one row earlier, when it keeps that row's undo record.
+    fn previous(&self) -> Option<Self> {
+        None
+    }
 }
 
 trait ErasedState: Any + Send + Sync {
     fn snapshot_len(&self) -> usize;
-    fn write_snapshot(&self, output: &mut [f64]);
+    fn write_snapshot(&self, row: Row, output: &mut [f64]);
+    fn has_previous(&self) -> bool;
 }
 
 struct LiveBuffer<T: LiveState> {
@@ -84,9 +101,23 @@ fn vec_bytes<T>(values: &Vec<T>) -> u128 {
     values.capacity() as u128 * size_of::<T>() as u128
 }
 
+impl<T: LiveState> LiveBuffer<T> {
+    fn at(&self, row: Row) -> Option<T> {
+        let state = self.state?;
+        match row {
+            Row::Last => Some(state),
+            Row::Previous => state.previous(),
+        }
+    }
+}
+
 impl<T: LiveState> ErasedState for LiveBuffer<T> {
     fn snapshot_len(&self) -> usize { self.state.expect("initialized state").snapshot_len() }
-    fn write_snapshot(&self, output: &mut [f64]) { self.state.expect("initialized state").write_snapshot(&self.storage, output); }
+    fn write_snapshot(&self, row: Row, output: &mut [f64]) {
+        // A previous-row handle exists only while the session keeps that record.
+        self.at(row).expect("projected state").write_snapshot(&self.storage, output);
+    }
+    fn has_previous(&self) -> bool { self.state.is_some_and(|state| state.previous().is_some()) }
 }
 
 impl StateBuffer {
@@ -128,7 +159,7 @@ impl StateBuffer {
         words.resize(len, 0.0);
         match self.0.get() {
             StateStorage::Words(source) => words.copy_from_slice(source),
-            StateStorage::Live { buffer, .. } => buffer.write_snapshot(&mut words),
+            StateStorage::Live { buffer, .. } => buffer.write_snapshot(self.1, &mut words),
         }
         Ok(StateSnapshot(SnapshotWords::Owned { words, _charge: reservation.charge() }))
     }
@@ -178,14 +209,14 @@ impl StateBuffer {
         let mut reservation = workspace.claim(words.len(), Self::FROZEN_HEADER_BYTES as u128 + vec_bytes(&words))?;
         reservation.adopt_vec(&words)?;
         let state = reservation.share(StateStorage::Words(words))?;
-        Ok(Self(state))
+        Ok(Self(state, Row::Last))
     }
 
     pub(super) fn copy_words_in(words: &[f64], workspace: &mut StateWorkspace) -> Result<Self> {
         let mut reservation = workspace.claim(words.len(), Self::FROZEN_HEADER_BYTES as u128 + size_of_val(words) as u128)?;
         let mut copy = reservation.alloc_vec(words.len())?;
         copy.extend_from_slice(words);
-        reservation.share(StateStorage::Words(copy)).map(Self)
+        reservation.share(StateStorage::Words(copy)).map(|state| Self(state, Row::Last))
     }
 
     pub(super) fn scratch_words(
@@ -211,7 +242,7 @@ impl StateBuffer {
         let mut words = reservation.alloc_vec(len)?;
         words.resize(len, 0.0);
         let state = reservation.share(StateStorage::Words(words))?;
-        Ok(Self(state))
+        Ok(Self(state, Row::Last))
     }
 
     fn words_mut(&mut self) -> Option<&mut [f64]> {
@@ -221,10 +252,57 @@ impl StateBuffer {
         }
     }
 
+    /// The live activity at the row this handle describes.
     #[doc(hidden)]
-    pub fn live<T: LiveState>(&self) -> Option<&T> {
+    pub fn live<T: LiveState>(&self) -> Option<T> {
         let StateStorage::Live { buffer, .. } = self.0.get() else { return None; };
-        (buffer.as_ref() as &dyn Any).downcast_ref::<LiveBuffer<T>>()?.state.as_ref()
+        (buffer.as_ref() as &dyn Any).downcast_ref::<LiveBuffer<T>>()?.at(self.1)
+    }
+
+    /// The same session one row earlier, sharing this allocation.
+    #[doc(hidden)]
+    pub fn previous(&self) -> Option<Self> {
+        let StateStorage::Live { buffer, .. } = self.0.get() else { return None; };
+        (self.1 == Row::Last && buffer.has_previous()).then(|| Self(self.0.clone(), Row::Previous))
+    }
+
+    /// Whether both handles hold the same physical allocation.
+    pub(crate) fn same_allocation(&self, other: &Self) -> bool {
+        self.0.identity() == other.0.identity()
+    }
+
+    /// Place `session` in this exclusive allocation as its last row. Returns the
+    /// prior contents and row so a failed transaction can restore them exactly.
+    pub(crate) fn enter_live<T: LiveState<Item = ()>>(&mut self, session: T) -> Option<(T, bool)> {
+        let previous = self.1 == Row::Previous;
+        let slot = self.live_mut::<T>()?.state.as_mut()?;
+        let prior = std::mem::replace(slot, session);
+        self.1 = Row::Last;
+        Some((prior, previous))
+    }
+
+    /// Undo [`enter_live`](Self::enter_live) after a failed transaction.
+    pub(crate) fn restore_live<T: LiveState<Item = ()>>(&mut self, (prior, previous): (T, bool)) {
+        *self.live_mut::<T>().and_then(|buffer| buffer.state.as_mut()).expect("entered live state") = prior;
+        self.1 = if previous { Row::Previous } else { Row::Last };
+    }
+
+    /// Copy a session that is shared or frozen into a new exclusive slot, admitted
+    /// with the committed state still resident.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn stage_shared_copy<T: LiveState<Item = ()>>(
+        slot: &mut Option<Self>, session: T, resident: u128,
+    ) -> Result<()> {
+        let bytes = Self::stage_bytes::<T>(slot, 0)?;
+        let mut workspace = StateWorkspace::admit_host("live continuation state", resident, bytes)?;
+        Self::stage_live(slot, 0, &mut workspace, |_| session)?;
+        Ok(())
+    }
+
+    /// The session this transaction advances in place.
+    pub(crate) fn live_slot<T: LiveState<Item = ()>>(&mut self) -> &mut T {
+        self.live_mut::<T>().and_then(|buffer| buffer.state.as_mut()).expect("entered live state")
     }
 
     /// Bytes in the holder and the inline header of a fixed-size activity.
@@ -269,20 +347,6 @@ impl StateBuffer {
         slot.as_mut().and_then(Self::live_mut::<T>).is_some_and(|buffer| buffer.storage.len() == count)
     }
 
-    /// Borrow already admitted fixed storage for a warm step. No capacity is
-    /// acquired, and the current budget must still cover the resident peak.
-    #[doc(hidden)]
-    #[inline]
-    pub fn reuse_fixed<'a, T: LiveState<Item = ()>>(
-        slot: &'a mut Option<Self>, resident: u128, budget: &MemoryBudget,
-    ) -> Result<Option<&'a mut T>> {
-        let Some(state) = slot else { return Ok(None); };
-        let occupied = if budget.owns_state(&state.0) { 0 } else { state.allocated_bytes() };
-        let Some(buffer) = state.live_mut::<T>().filter(|buffer| buffer.storage.is_empty()) else { return Ok(None); };
-        budget.check_transient(1, resident.saturating_add(occupied), "live continuation state")?;
-        Ok(buffer.state.as_mut())
-    }
-
     /// Initialize an admitted activity. The callback cannot acquire or replace
     /// the storage. A refusal or failed allocation leaves the old slot intact.
     #[doc(hidden)]
@@ -302,12 +366,14 @@ impl StateBuffer {
             let bytes = Self::live_bytes::<T>() as u128 + vec_bytes(&storage);
             let buffer = reservation.alloc_box(LiveBuffer { state: None::<T>, storage })?;
             let state = reservation.share(StateStorage::Live { buffer, bytes })?;
-            let mut candidate = Self(state);
+            let mut candidate = Self(state, Row::Last);
             let buffer = candidate.live_mut::<T>().expect("new exclusive state slot");
             buffer.state = Some(init(&mut buffer.storage));
             *slot = Some(candidate);
         } else {
-            let buffer = slot.as_mut().and_then(Self::live_mut::<T>).expect("exclusive state slot");
+            let state = slot.as_mut().expect("exclusive state slot");
+            state.1 = Row::Last;
+            let buffer = state.live_mut::<T>().expect("exclusive state slot");
             buffer.state = Some(init(&mut buffer.storage));
         }
         let buffer = slot.as_mut().and_then(Self::live_mut::<T>).expect("initialized state slot");

@@ -53,7 +53,7 @@ pub use history::inputs_present;
 pub use initial_state::initial_state;
 pub use resume::execute_resume;
 pub use scalar::{execute_resume_step, ResumeScratch};
-pub use recurrence::{resume_cache, step_resume_cache, uses_resume_cache, CacheResume};
+pub use recurrence::{resume_cache, advance_cached_session, uses_resume_cache, CacheResume};
 pub(crate) use recurrence::volatility_values;
 pub use states::{capture as capture_states, execute_with_states, execute_with_states_and_anchors, execute_with_states_and_anchors_in, execute_for_cache, WithStates};
 pub use states::execute_for_live_cache;

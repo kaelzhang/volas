@@ -50,36 +50,49 @@ fn resident_smoothing_captures_only_the_requested_endpoint() {
         let result = resume_cache(&df, &node, &base, 3..6, 0, Some(mark), 0)
             .unwrap().unwrap();
         assert_eq!(result.output.as_f64().unwrap(), &[6.0, 8.0, 10.0]);
+        assert_eq!(
+            StateBuffer::resident_bytes([Some(&result.final_state), Some(&result.before_last)]),
+            result.final_state.allocated_bytes(),
+            "the previous state is a projection of the same live session",
+        );
         assert_eq!(result.before_last.snapshot(0, &mut volas_core::MemoryBudget::host_default()).unwrap().as_ref(), state(5).as_slice());
         assert_eq!(result.final_state.snapshot(0, &mut volas_core::MemoryBudget::host_default()).unwrap().as_ref(), state(6).as_slice());
         assert_eq!(result.marked.unwrap(), state(mark));
     }
 }
 
+/// A frame caching `name` over closes 2, 4, 6 with the close 8 appended after it.
+fn cached_after_append(name: &str) -> DataFrame {
+    let frame = |closes: Vec<f64>| DataFrame::new(vec!["close".into()], vec![Column::f64(closes)], None).unwrap();
+    let mut df = frame(vec![2.0, 4.0, 6.0]);
+    let node = parse(name).unwrap();
+    let (values, state, before, _) = volas_directive::exec::execute_for_live_cache(&df, &node, 0).unwrap();
+    df.set_computed_column(name, values, Arc::new(()), volas_directive::lookback::reach(&node)).unwrap();
+    df.set_computed_buffers(name, state, before);
+    df.append(&frame(vec![8.0])).unwrap();
+    df
+}
+
 #[test]
 fn resident_smoothing_refuses_foreign_binding_and_checkpoint_position() {
     use volas_core::dataframe::StateBuffer;
-    use volas_directive::exec::{resume_cache, step_resume_cache, uses_resume_cache};
+    use volas_directive::exec::{advance_cached_session, resume_cache, uses_resume_cache};
 
-    let df = DataFrame::new(
-        vec!["close".into()],
-        vec![Column::f64(vec![2.0, 4.0, 6.0, 8.0])],
-        None,
-    ).unwrap();
     let ema = parse("ema:3").unwrap();
     let smma = parse("smma:3").unwrap();
     let rsi = parse("rsi:2").unwrap();
     let other = parse("close + 1").unwrap();
     assert!(!uses_resume_cache(&other));
+    let mut df = cached_after_append("ema:3");
+    // Debug text compares NaN words by their spelling.
+    let continuation = format!("{:?}", df.continuation().unwrap());
+    assert_eq!(advance_cached_session(&mut df, None, "ema:3", &ema, (4, 0)).unwrap(), None);
+    assert_eq!(advance_cached_session(&mut df, None, "ema:3", &smma, (3, 0)).unwrap(), None);
+    assert_eq!(advance_cached_session(&mut df, None, "ema:3", &other, (3, 0)).unwrap(), None);
+    assert_eq!(format!("{:?}", df.continuation().unwrap()), continuation);
+    assert_eq!(advance_cached_session(&mut df, None, "ema:3", &ema, (3, 0)).unwrap(), Some(6.0));
+    assert!(!df.has_stale_computed());
     let base = StateBuffer::try_from(initial_state(&df, &ema, 3).unwrap().unwrap()).unwrap();
-    let mut next = None;
-    assert_eq!(step_resume_cache(&df, &ema, (4, 0), &base, &mut next, 0).unwrap(), None);
-    assert!(next.is_none());
-    assert_eq!(step_resume_cache(&df, &ema, (3, 0), &base, &mut next, 0).unwrap(), Some(6.0));
-    let state = next.take().unwrap();
-    assert_eq!(step_resume_cache(&df, &smma, (3, 0), &state, &mut next, 0).unwrap(), None);
-    assert_eq!(step_resume_cache(&df, &other, (3, 0), &base, &mut next, 0).unwrap(), None);
-    assert!(next.is_none());
     assert!(resume_cache(&df, &other, &base, 3..4, 0, None, 0).unwrap().is_none());
     assert!(resume_cache(&df, &rsi, &base, 3..4, 0, None, 0).unwrap().is_none());
     assert!(resume_cache(&df, &ema, &base, 3..3, 0, None, 0).unwrap().is_none());
@@ -88,19 +101,18 @@ fn resident_smoothing_refuses_foreign_binding_and_checkpoint_position() {
 
 #[test]
 fn a_resident_step_reuses_its_staged_slot() {
-    use volas_core::dataframe::StateBuffer;
-    use volas_directive::exec::step_resume_cache;
+    use volas_directive::exec::advance_cached_session;
 
     // EMA(3) seeds at the mean 4 of 2, 4, 6; with weight 1/2 the price 8
-    // moves it to 6. Stepping the same row again into the staged slot reuses
-    // that slot and gives the same value.
-    let df = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2.0, 4.0, 6.0, 8.0])], None).unwrap();
+    // moves it to 6. Replacing that bar with the same close steps the same
+    // row again from the session's last-row record and gives the same value.
     let ema = parse("ema:3").unwrap();
-    let base = StateBuffer::try_from(initial_state(&df, &ema, 3).unwrap().unwrap()).unwrap();
-    let mut next = None;
-    assert_eq!(step_resume_cache(&df, &ema, (3, 0), &base, &mut next, 0).unwrap(), Some(6.0));
-    assert!(next.is_some());
-    assert_eq!(step_resume_cache(&df, &ema, (3, 0), &base, &mut next, 0).unwrap(), Some(6.0));
+    let mut df = cached_after_append("ema:3");
+    assert_eq!(advance_cached_session(&mut df, None, "ema:3", &ema, (3, 0)).unwrap(), Some(6.0));
+    let replacement = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![8.0])], None).unwrap();
+    df.replace_last_row(&replacement, 0).unwrap();
+    assert_eq!(advance_cached_session(&mut df, None, "ema:3", &ema, (3, 0)).unwrap(), Some(6.0));
+    assert_eq!(df.column("ema:3").unwrap().get_f64(3), 6.0);
 }
 
 #[test]
