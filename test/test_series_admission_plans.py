@@ -10,6 +10,7 @@ lifetime maximum physical footprint on macOS (the kernel's own memory-pressure
 count, which includes compressed pages) and its maximum resident set elsewhere.
 """
 
+import os
 import re
 import subprocess
 import sys
@@ -48,6 +49,7 @@ INPUTS = {
     "float": ("pa.float64()", "vals = np.arange(N, dtype=np.float64); vals *= 0.5"),
     "nan float": ("pa.float64()", "vals = np.arange(N, dtype=np.float64); vals *= 0.5; vals[3::7] = np.nan"),
     "int": ("pa.int64()", "vals = np.arange(N, dtype=np.int64)"),
+    "two-digit int": ("pa.int64()", "vals = np.arange(N, dtype=np.int64); vals += 1 << 30"),
     "big int": ("pa.int64()", "vals = np.arange(N, dtype=np.int64); vals += 1 << 61"),
     "datetime": ("pa.timestamp('ns')", "vals = np.arange(N, dtype=np.int64); vals *= 1_000_000_007"),
 }
@@ -106,8 +108,12 @@ def within_plan(peak: float, plan: float) -> bool:
     return peak <= plan * 1.01 and plan <= peak * 1.10
 
 
-def _run(code: str) -> str:
-    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300)
+def _run(code: str, flags: tuple[str, ...] = (), env: dict[str, str] | None = None) -> str:
+    """Run ``code`` in a fresh interpreter started with ``flags`` and ``env`` added."""
+    result = subprocess.run(
+        [sys.executable, *flags, "-c", code], capture_output=True, text=True, timeout=600,
+        env={**os.environ, **(env or {})},
+    )
     assert result.returncode == 0, result.stderr[-2000:]
     return result.stdout
 
@@ -163,15 +169,19 @@ def test_an_admitted_series_operation_plans_its_peak(kind, operation):
     assert within_plan(peak, plan), (operation, plan, peak, peak / plan)
 
 
-# The object exports and the statement each runs. Their plan is the one each
-# admits (``Series._export_plan``); their peak is measured on a real export, so
-# the plan is checked against what the running allocator really takes, never
-# against a second model of it.
+# The object exports: the object that runs each (the Series ``s`` or the frame
+# ``df``), the name its ``_export_plan`` gives the plan, and the statement. Their
+# plan is the one each admits; their peak is measured on a real export, so the
+# plan is checked against what the running allocator really takes, never against
+# a second model of it.
 OBJECT_EXPORTS = {
-    "to_list": "s.to_list()",
-    "items": "s.items()",
-    "to_dict": "s.to_dict()",
-    "to_numpy": "s.to_numpy()",
+    "to_list": ("s", "to_list", "s.to_list()"),
+    "items": ("s", "items", "s.items()"),
+    "to_dict": ("s", "to_dict", "s.to_dict()"),
+    "to_numpy": ("s", "to_numpy", "s.to_numpy()"),
+    "to_numpy_object": ("s", "to_numpy_object", "s.to_numpy(dtype='object')"),
+    "frame to_numpy": ("df", "to_numpy", "df.to_numpy()"),
+    "frame to_numpy_object": ("df", "to_numpy_object", "df.to_numpy(dtype='object')"),
 }
 
 
@@ -183,20 +193,24 @@ def _dict_within_plan(peak: float, plan: float) -> bool:
     return peak <= plan * 1.01
 
 
-def _export_plan_and_peak(setup: str, export: str) -> tuple[int, int]:
+def _export_plan_and_peak(
+    setup: str, export: str, flags: tuple[str, ...] = (), env: dict[str, str] | None = None,
+) -> tuple[int, int]:
     """The plan ``export`` admits and the most it holds at once, on the Series
-    ``setup`` (one line) builds."""
+    or frame ``setup`` (one line) builds, in an interpreter started with
+    ``flags`` and ``env``."""
+    owner, name, statement = OBJECT_EXPORTS[export]
     out = _run(PEAK + textwrap.dedent(f"""
         import gc, numpy as np, pyarrow as pa, volas
         {setup}
-        plan = s._export_plan({export!r})
+        plan = {owner}._export_plan({name!r})
         s.iloc[0:2].to_list()
         gc.collect()
         gc.disable()
         base, _ = footprint()
-        out = {OBJECT_EXPORTS[export]}
+        out = {statement}
         print(plan, footprint()[1] - base)
-    """))
+    """), flags, env)
     plan, peak = out.split()
     return int(plan), int(peak)
 
@@ -232,7 +246,7 @@ def arrow_column(tmp_path_factory):
 STR_LENGTHS = [40, 450, 500, 600, 1000, 1100, 1250, 1500, 2000, 5000, 20000]
 
 
-@pytest.mark.parametrize("export", OBJECT_EXPORTS)
+@pytest.mark.parametrize("export", ["to_list", "items", "to_dict", "to_numpy", "to_numpy_object"])
 @pytest.mark.parametrize("length", STR_LENGTHS)
 def test_a_text_export_plans_the_allocators_blocks(arrow_column, length, export):
     rows = min(200_000, 60_000_000 // length)
@@ -269,9 +283,105 @@ def test_an_object_export_plans_each_boxed_value(kind):
     assert within_plan(peak, plan), (kind, plan, peak, peak / plan)
 
 
+@pytest.mark.parametrize("kind", ["float", "int", "big int", "datetime"])
+def test_an_object_numpy_export_plans_each_boxed_value(kind):
+    # An object array holds a pointer to each boxed value: the values are priced
+    # beside the pointers (a 1000-character text column is checked with the text
+    # lengths above).
+    plan, peak = _export_plan_and_peak(_input_setup(kind), "to_numpy_object")
+    assert within_plan(peak, plan), (kind, plan, peak, peak / plan)
+
+
+@pytest.mark.parametrize("export", ["frame to_numpy", "frame to_numpy_object"])
+def test_a_mixed_frame_object_export_plans_its_peak(arrow_column, export):
+    # A float, an int and a text column: the default export of a mixed frame and
+    # its explicit object export box every cell.
+    setup = "; ".join([
+        arrow_column("frame text", ROWS, "'%040d' % i"), "t = s",
+        _input_setup("int"), "i = s",
+        _input_setup("float"),
+        "df = volas.DataFrame({'f': s, 'i': i, 't': t})",
+    ])
+    plan, peak = _export_plan_and_peak(setup, export)
+    assert within_plan(peak, plan), (export, plan, peak, peak / plan)
+
+
+# The interpreter's debug memory hooks (``-X dev``, ``PYTHONMALLOC=debug`` and
+# ``PYTHONMALLOC=malloc_debug``) wrap every request of pymalloc or the system
+# allocator in their own header and trailer: an export under them is priced as
+# that allocator serves the wrapped request.
+DEBUG_HOOKS = {
+    "-X dev": (("-X", "dev"), {}),
+    "PYTHONMALLOC=debug": ((), {"PYTHONMALLOC": "debug"}),
+    "PYTHONMALLOC=malloc_debug": ((), {"PYTHONMALLOC": "malloc_debug"}),
+}
+
+
+@pytest.mark.parametrize("export", ["to_list", "items", "to_numpy", "to_numpy_object"])
+@pytest.mark.parametrize("hooks", DEBUG_HOOKS)
+def test_an_object_export_plans_the_debug_hooks(arrow_column, hooks, export):
+    flags, env = DEBUG_HOOKS[hooks]
+    setup = arrow_column("text 40", 200_000, "'%040d' % i")
+    plan, peak = _export_plan_and_peak(setup, export, flags, env)
+    assert within_plan(peak, plan), (hooks, export, plan, peak, peak / plan)
+
+
+@pytest.mark.parametrize("hooks", DEBUG_HOOKS)
+def test_a_float_export_plans_the_debug_hooks(hooks):
+    flags, env = DEBUG_HOOKS[hooks]
+    plan, peak = _export_plan_and_peak(_input_setup("float"), "to_list", flags, env)
+    assert within_plan(peak, plan), (hooks, plan, peak, peak / plan)
+
+
+def _dict_table_bytes(entries: int) -> tuple[int, int]:
+    """The least and the most bytes CPython's dict keys table for ``entries`` int
+    keys takes: the doubling slot count whose two thirds hold the entries, an
+    index of 1 to 8 bytes per slot (by the slot count) and a hash, key and value
+    pointer per usable slot; at most a 64-byte header and a page of allocator
+    rounding more."""
+    slots = 8
+    while 2 * slots // 3 < entries:
+        slots *= 2
+    index = 1 if slots <= 1 << 7 else 2 if slots <= 1 << 15 else 4 if slots <= 1 << 31 else 8
+    least = slots * index + 3 * 8 * (2 * slots // 3)
+    return least, least + 64 + 4096
+
+
 def test_to_dict_plans_its_table_growth():
-    # A float cell and an int label per entry, in a table grown by doubling: the
-    # past-host export is refused, and a real one never passes its plan.
-    assert _planned_bytes_per_row("float", "s.to_dict()") > 0
+    # A float cell and an int label per entry, in a table grown by doubling. The
+    # refusal of the past-host export is bounded by its components: every value
+    # and label object (each as a real export of the same objects measures it)
+    # and the final table, never more than every table up to the final one
+    # (whose sizes at least halve going back, so they total under two final ones).
+    rows_past = int(_run(textwrap.dedent("""
+        import os
+        print((os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")) // 8 + 1)
+    """)))
+    planned_past = _planned_bytes_per_row("float", "s.to_dict()") * rows_past
+    value = _peak_bytes("float", "s.to_list()") / ROWS - 8
+    # Labels below 2**30 take one 30-bit digit, the rest two (rows_past < 2**60).
+    one_digit = _peak_bytes("int", "s.to_list()") / ROWS - 8
+    two_digit = _peak_bytes("two-digit int", "s.to_list()") / ROWS - 8
+    labels = min(rows_past, 1 << 30) * one_digit + max(rows_past - (1 << 30), 0) * two_digit
+    objects = rows_past * value + labels
+    least, most = _dict_table_bytes(rows_past)
+    assert objects * 0.99 + least <= planned_past <= objects * 1.01 + 2 * most, (planned_past, objects, least, most)
     plan, peak = _export_plan_and_peak(_input_setup("float"), "to_dict")
     assert _dict_within_plan(peak, plan), (plan, peak, peak / plan)
+
+
+def test_an_export_plan_names_an_object_export():
+    # Only an export that boxes objects has a plan: a numeric or datetime frame's
+    # default export is a native matrix, and an unknown name is refused.
+    import numpy as np
+    import pyarrow as pa
+    import volas
+
+    s = volas.Series.from_arrow(pa.array([0.5, float("nan"), 2.5]))
+    assert s._export_plan("to_numpy_object") > 0
+    numeric = volas.DataFrame({"x": np.array([0.5, 1.5])})
+    mixed = volas.DataFrame({"x": np.array([0.5, 1.5]), "t": np.array(["a", "b"], dtype=object)})
+    assert mixed._export_plan("to_numpy") > 0 and numeric._export_plan("to_numpy_object") > 0
+    for owner, export in [(s, "to_numpy"), (s, "to_numpy_objects"), (numeric, "to_numpy"), (numeric, "to_list")]:
+        with pytest.raises(ValueError):
+            owner._export_plan(export)

@@ -9,7 +9,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PySlice, PyTuple};
 use volas_core::{Buffer, Column, ColumnExport, ColumnView, StrBuffer, Validity};
 
-use crate::numpy_array::{admit_allocation, datetime_from_slice, from_slice, from_vec, object_1d};
+use crate::numpy_array::{admit_allocation, admit_shape, datetime_from_slice, from_slice, from_vec, object_1d};
 use crate::{is_bool_scalar, pyerr, scalar_to_py, ExportTarget};
 
 /// Like [`column_to_numpy`] but **consumes** the column, moving its backing buffer
@@ -93,6 +93,26 @@ fn bool_cells<'py>(py: Python<'py>, v: &[bool], val: &Validity, fill: &Bound<'py
     let kwargs = PyDict::new(py);
     kwargs.set_item("dtype", "object")?;
     py.import("numpy")?.call_method("array", (list,), Some(&kwargs))
+}
+
+/// The bytes an object export of `cols` ([`columns_to_numpy_with`] to an object
+/// dtype) holds at once: the boxed objects of the rows each column keeps (its
+/// present rows when a fill (`filled`) replaces its missing ones), the object
+/// array each column is boxed into, and the output they are assembled into (a
+/// frame's matrix, or a filled column's array).
+pub(crate) fn object_export_plan(py: Python<'_>, cols: &[Column], height: usize, frame: bool, filled: bool) -> PyResult<u128> {
+    let mut plan = 0;
+    let mut assembled = frame;
+    for col in cols {
+        let present = filled && col.has_missing();
+        assembled |= present;
+        let rows = if present { col.len() - col.null_count() } else { col.len() };
+        plan += crate::pyheap::cell_objects(py, col, present)? + rows as u128 * crate::pyheap::POINTER;
+    }
+    if assembled {
+        plan += height as u128 * cols.len() as u128 * crate::pyheap::POINTER;
+    }
+    Ok(plan)
 }
 
 /// Box the chosen cells directly into a NumPy-owned object array.
@@ -263,7 +283,11 @@ pub(crate) fn columns_to_numpy_with<'py>(
     let itemsize = requested.cast::<numpy::PyArrayDescr>()?.itemsize();
     // Zero-cell outputs need no storage. NumPy still validates their shape.
     let has_cells = !shape.contains(&0);
-    if has_cells {
+    if has_cells && target == ExportTarget::Object {
+        let cells = admit_shape(shape, itemsize)?;
+        let plan = object_export_plan(py, cols, height, frame, na_value.is_some())?;
+        crate::pyheap::admit_objects(cells, plan, "NumPy object array cells")?;
+    } else if has_cells {
         admit_allocation(shape, itemsize)?;
     }
     let mut prepared = Vec::with_capacity(cols.len());

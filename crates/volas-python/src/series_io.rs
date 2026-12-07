@@ -167,9 +167,9 @@ impl PySeries {
     }
 
     /// The bytes an object export admits before its first object exists:
-    /// `"to_list"`, `"items"`, `"to_dict"` or `"to_numpy"` (a text column's object
-    /// array). Exposed so the test suite can measure each plan against the real
-    /// export's peak.
+    /// `"to_list"`, `"items"`, `"to_dict"`, `"to_numpy"` (a text column's object
+    /// array) or `"to_numpy_object"` (`to_numpy(dtype='object')`). Exposed so the
+    /// test suite can measure each plan against the real export's peak.
     pub(crate) fn _export_plan(&self, py: Python<'_>, export: &str) -> PyResult<u128> {
         match export {
             "to_list" => self.list_plan(py),
@@ -179,6 +179,9 @@ impl PySeries {
                 volas_core::ColumnView::Str(v, valid) => crate::numpy_export::string_array_plan(py, v, valid),
                 _ => Err(PyValueError::new_err("only a text column exports objects to NumPy")),
             },
+            "to_numpy_object" => {
+                crate::numpy_export::object_export_plan(py, std::slice::from_ref(self.inner.data()), self.inner.len(), false, false)
+            }
             other => Err(PyValueError::new_err(format!("unknown object export {other:?}"))),
         }
     }
@@ -196,7 +199,7 @@ impl PySeries {
 impl PySeries {
     /// The heap of boxing every label and every cell.
     fn labelled_objects(&self, py: Python<'_>) -> PyResult<u128> {
-        Ok(crate::pyheap::label_objects(py, self.inner.index())? + crate::pyheap::cell_objects(py, self.inner.data())?)
+        Ok(crate::pyheap::label_objects(py, self.inner.index())? + crate::pyheap::cell_objects(py, self.inner.data(), false)?)
     }
 
     /// [`to_list`](Self::to_list)'s plan: the cell objects and the list's one

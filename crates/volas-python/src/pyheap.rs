@@ -7,8 +7,11 @@
 //! fresh compact non-ASCII string, the int type's basic and digit sizes, the GC
 //! header and the dict table's header and entries. So a 3.11 string (whose header
 //! still carries `wstr`) is priced as 3.11 lays it out. Each object then takes the
-//! memory its allocator really spends on it ([`Allocator`]): pymalloc up to its
-//! small-object threshold, the system allocator past it. A small int (-5..=256), a
+//! memory its allocator really spends on it ([`Allocator`], which the interpreter
+//! names): pymalloc up to its small-object threshold, the system allocator past
+//! it, each request first widened by the debug hooks' header and trailer when
+//! they are installed (`-X dev`, `PYTHONMALLOC=debug`); an allocator this model
+//! does not know refuses the export. A small int (-5..=256), a
 //! bool, the missing singleton, the empty string and a one-character Latin-1
 //! string are shared singletons that allocate nothing. A list holds one pointer per
 //! item in an exactly sized array; a dict grows its table by doubling (see
@@ -104,15 +107,55 @@ impl Pymalloc {
 }
 
 /// The allocator boxed objects come from: pymalloc up to its threshold, the
-/// system allocator past it (or for every object when pymalloc is off).
+/// system allocator past it (or for every object when pymalloc is off). The
+/// debug hooks wrap each request in `hooks` more bytes before either serves it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Allocator {
     pymalloc: Option<Pymalloc>,
+    hooks: u128,
 }
 
 impl Allocator {
+    /// The allocator the interpreter names as active (`_PyMem_GetCurrentAllocatorName`).
+    fn read(py: Python<'_>) -> PyResult<Self> {
+        let ctypes = py.import("ctypes")?;
+        let prototype = ctypes.getattr("PYFUNCTYPE")?.call1((ctypes.getattr("c_char_p")?,))?;
+        let name: Option<Vec<u8>> = prototype
+            .call1((("_PyMem_GetCurrentAllocatorName", ctypes.getattr("pythonapi")?),))
+            .and_then(|read| read.call0()?.extract())
+            .map_err(|error| PyRuntimeError::new_err(format!("cannot read the interpreter's allocator: {error}")))?;
+        Self::named(name.as_deref().map(String::from_utf8_lossy).as_deref(), || Pymalloc::read(py))
+    }
+
+    /// The allocator `name` names: pymalloc (whose geometry `pymalloc` reads) or
+    /// the system allocator, each with or without the debug hooks, which add
+    /// three `size_t` (the request's size and its leading and trailing guard
+    /// bytes) to every request. Any other allocator (a custom one, mimalloc) is
+    /// refused: its blocks are unknown.
+    fn named(name: Option<&str>, pymalloc: impl FnOnce() -> PyResult<Option<Pymalloc>>) -> PyResult<Self> {
+        let (pooled, hooked) = match name {
+            Some("pymalloc") => (true, false),
+            Some("pymalloc_debug") => (true, true),
+            Some("malloc") => (false, false),
+            Some("malloc_debug") => (false, true),
+            other => {
+                return Err(PyRuntimeError::new_err(format!(
+                    "cannot price Python objects from the interpreter's {} allocator",
+                    other.unwrap_or("custom")
+                )))
+            }
+        };
+        let pymalloc = if pooled {
+            Some(pymalloc()?.ok_or_else(|| PyRuntimeError::new_err("pymalloc is active but sys._debugmallocstats() reports no pools"))?)
+        } else {
+            None
+        };
+        Ok(Self { pymalloc, hooks: if hooked { 3 * POINTER } else { 0 } })
+    }
+
     /// The memory, in [`SHARE`]s, an object of `request` bytes really takes.
     fn object(&self, request: u128) -> u128 {
+        let request = request + self.hooks;
         match self.pymalloc {
             Some(pymalloc) if request <= pymalloc.threshold => pymalloc.block(request),
             _ => system_block(request),
@@ -242,7 +285,7 @@ impl Layout {
         let dict_entry = (large - small - 8) / 5;
         let dict_header = small - 8 - 5 * dict_entry;
         Ok(Self {
-            alloc: Allocator { pymalloc: Pymalloc::read(py)? },
+            alloc: Allocator::read(py)?,
             float: size(PyFloat::new(py, 0.5).as_any())?,
             int_base: type_size(&int, "__basicsize__")?,
             int_digit: type_size(&int, "__itemsize__")?,
@@ -369,12 +412,17 @@ fn timestamp_object(py: Python<'_>, layout: &Layout) -> PyResult<u128> {
     Ok(layout.alloc.object(basic + gc))
 }
 
-/// The heap of boxing every cell of `col` ([`scalar_to_py`]).
-pub(crate) fn cell_objects(py: Python<'_>, col: &Column) -> PyResult<u128> {
+/// The heap of boxing the cells of `col` ([`scalar_to_py`]): every cell, or only
+/// the present ones (`present`). A missing cell of any other dtype is the shared
+/// `volas.NA`, so only a float column boxes fewer objects for its present cells.
+pub(crate) fn cell_objects(py: Python<'_>, col: &Column, present: bool) -> PyResult<u128> {
     let layout = layout(py)?;
     let n = col.len() as u128;
     Ok(whole(match col.view() {
-        ColumnView::F64(_) | ColumnView::F32(_) => n * layout.alloc.object(layout.float),
+        ColumnView::F64(_) | ColumnView::F32(_) => {
+            let boxed = if present { n - col.null_count() as u128 } else { n };
+            boxed * layout.alloc.object(layout.float)
+        }
         ColumnView::I64(v, valid) => (0..v.len()).filter(|&i| valid.is_valid(i)).map(|i| layout.int_object(v[i])).sum(),
         ColumnView::I32(v, valid) => {
             (0..v.len()).filter(|&i| valid.is_valid(i)).map(|i| layout.int_object(i64::from(v[i]))).sum()
@@ -454,7 +502,7 @@ pub(crate) fn admit_objects(n: usize, bytes: u128, role: &str) -> PyResult<()> {
 /// once (a list, an object array).
 pub(crate) fn cell_objects_plan(py: Python<'_>, col: &Column, slot_copies: u8) -> PyResult<u128> {
     let pointers = col.len() as u128 * POINTER * u128::from(slot_copies);
-    Ok(cell_objects(py, col)? + pointers)
+    Ok(cell_objects(py, col, false)? + pointers)
 }
 
 /// [`cell_objects_plan`] admitted before any object is created.
@@ -477,7 +525,7 @@ mod tests {
 
     /// The 64-bit CPython 3.12 layout, to check the pricing arithmetic.
     const CPYTHON_312: Layout = Layout {
-        alloc: Allocator { pymalloc: Some(PYMALLOC_312) },
+        alloc: Allocator { pymalloc: Some(PYMALLOC_312), hooks: 0 },
         float: 24,
         int_base: 24,
         int_digit: 4,
@@ -531,13 +579,36 @@ mod tests {
         // past the threshold the system allocator serves the object
         let long = "x".repeat(1000);
         assert_eq!(l.str_object(&long), system_block(1041));
-        let off = Layout { alloc: Allocator { pymalloc: None }, ..CPYTHON_312 };
+        let off = Layout { alloc: Allocator { pymalloc: None, hooks: 0 }, ..CPYTHON_312 };
         assert_eq!(off.str_object("ab"), system_block(43));
+        // the debug hooks add 24 bytes to each request before it is served
+        let hooked = Layout { alloc: Allocator { pymalloc: Some(PYMALLOC_312), hooks: 24 }, ..CPYTHON_312 };
+        assert_eq!([hooked.alloc.object(24), hooked.str_object("ab"), hooked.str_object(&"x".repeat(450))], [c48, pooled(80), system_block(515)]);
+        let malloc_debug = Layout { alloc: Allocator { pymalloc: None, hooks: 24 }, ..CPYTHON_312 };
+        assert_eq!(malloc_debug.str_object("ab"), system_block(67));
         // every replaced table is held beside the final one and every object
         assert_eq!(l.dict_peak(0, 0, false), 0);
         assert_eq!(l.dict_peak(5, 0, false), whole(pooled(160)));
         // tables of 32 + 8 + 16 * 5 = 120 and 32 + 16 + 16 * 10 = 208 bytes
         assert_eq!(l.dict_peak(6, 60, true), 60 + whole(pooled(128) + pooled(208)));
+    }
+
+    #[test]
+    fn the_allocator_is_the_one_the_interpreter_names() {
+        let geometry = || Ok(Some(PYMALLOC_312));
+        let named = |name| Allocator::named(Some(name), geometry).unwrap();
+        assert_eq!(named("pymalloc"), Allocator { pymalloc: Some(PYMALLOC_312), hooks: 0 });
+        assert_eq!(named("pymalloc_debug"), Allocator { pymalloc: Some(PYMALLOC_312), hooks: 3 * POINTER });
+        assert_eq!(named("malloc"), Allocator { pymalloc: None, hooks: 0 });
+        assert_eq!(named("malloc_debug"), Allocator { pymalloc: None, hooks: 3 * POINTER });
+        // an allocator the model does not know, and pymalloc without its pools, are refused
+        Python::attach(|py| {
+            for refused in [Allocator::named(Some("mimalloc"), geometry), Allocator::named(None, geometry), Allocator::named(Some("pymalloc"), || Ok(None))] {
+                assert!(refused.unwrap_err().is_instance_of::<PyRuntimeError>(py));
+            }
+            // the running interpreter's own allocator is read
+            assert_eq!(Allocator::read(py).map(|alloc| alloc.pymalloc.is_some()).ok(), Some(true));
+        });
     }
 
     #[test]

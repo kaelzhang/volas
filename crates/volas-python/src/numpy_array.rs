@@ -118,12 +118,13 @@ pub(crate) fn zeros<'py, T: Element>(
 /// Allocate a 1-D NumPy `object` array of length `len` and populate each slot
 /// from `next_cell`. On error mid-fill, remaining slots stay NULL (NumPy
 /// zero-initializes `NPY_OBJECT` buffers), so dropping the partial array is safe.
+/// The caller admits the export, the objects `next_cell` boxes included.
 pub(crate) fn object_1d<'py>(
     py: Python<'py>,
     len: usize,
     mut next_cell: impl FnMut(usize) -> PyResult<Py<PyAny>>,
 ) -> PyResult<Bound<'py, PyArray1<Py<PyAny>>>> {
-    admit_allocation(&[len], size_of::<Py<PyAny>>())?;
+    admit_shape(&[len], size_of::<Py<PyAny>>())?;
     let mut dims = [len as npy_intp];
     let ptr = raw_new_from_descr(
         py,
