@@ -3,14 +3,17 @@
 
 use std::cell::LazyCell;
 
-use numpy::PyArrayDescrMethods;
+use numpy::datetime::{units::Nanoseconds, Datetime};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PySlice, PyTuple};
 use volas_core::{Buffer, Column, ColumnExport, ColumnView, StrBuffer, Validity};
 
-use crate::numpy_array::{admit_allocation, from_vec, object_1d};
+use crate::export_target::flexible::{self, Route};
+use crate::numpy_array::{from_vec, object_1d};
 use crate::{is_bool_scalar, pyerr, scalar_to_py, ExportTarget};
+
+type Instant = Datetime<Nanoseconds>;
 
 /// Like [`column_to_numpy`] but **consumes** the column, moving its backing buffer
 /// straight into the NumPy array with no copy when the column is uniquely owned —
@@ -120,28 +123,80 @@ pub(crate) fn set_numpy_missing<'py>(
     destination.set_item(mask, value)
 }
 
-/// The column values as a **native-dtype** NumPy array with no NA collapse (int stays
-/// int, datetime stays `datetime64`) — the base for every explicit cast. Missing
-/// payloads are unspecified; the owner separates them when representation changes.
-fn column_values_native<'py>(py: Python<'py>, col: &Column) -> PyResult<Bound<'py, PyAny>> {
-    Ok(match col.view() {
-        ColumnView::F64(v) => from_vec(py, v.to_vec())?.into_any(),
-        ColumnView::F32(v) => from_vec(py, v.to_vec())?.into_any(),
-        ColumnView::I64(v, _) => from_vec(py, v.to_vec())?.into_any(),
-        ColumnView::I32(v, _) => from_vec(py, v.to_vec())?.into_any(),
-        ColumnView::Bool(v, _) => from_vec(py, v.to_vec())?.into_any(),
-        // Variable-width string storage has an object representation; validity
-        // is kept separately, so missing payloads never influence a conversion.
-        ColumnView::Str(v, _) => {
-            let kwargs = PyDict::new(py);
-            kwargs.set_item("dtype", "object")?;
-            let values = PyList::new(py, (0..v.len()).map(|i| v.get(i)))?;
-            py.import("numpy")?.call_method("array", (values,), Some(&kwargs))?
+/// The rows a route converts: every row, or only the present rows of a masked
+/// column, counted before any cell is read.
+struct KeptRows<'a> {
+    col: &'a Column,
+    masked: bool,
+    next: usize,
+    left: usize,
+}
+
+impl<'a> KeptRows<'a> {
+    fn new(col: &'a Column, route: Route) -> Self {
+        Self { col, masked: route.masked, next: 0, left: route.kept }
+    }
+}
+
+impl Iterator for KeptRows<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        if self.left == 0 {
+            return None;
         }
-        ColumnView::Datetime(v) => {
-            from_vec(py, v.to_vec())?.call_method1("astype", ("datetime64[ns]",))?
+        while self.masked && !self.col.is_valid(self.next) {
+            self.next += 1;
         }
-    })
+        let row = self.next;
+        self.next += 1;
+        self.left -= 1;
+        Some(row)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
+    }
+}
+
+impl ExactSizeIterator for KeptRows<'_> {}
+
+/// The cells of `rows`, each mapped by `cell`, in one exactly sized vector.
+fn kept<T: Copy, U>(values: &[T], rows: KeptRows<'_>, cell: impl Fn(T) -> U) -> Vec<U> {
+    let mut out = Vec::with_capacity(rows.len());
+    out.extend(rows.map(|row| cell(values[row])));
+    out
+}
+
+/// The cells a route converts, built directly in the source representation
+/// the resolution read ([`flexible::source_dtype`]) with no NA collapse (int
+/// stays int, datetime stays `datetime64[ns]`): the base for every explicit
+/// cast. A masked column keeps only its present cells, so missing payloads
+/// never reach a conversion.
+fn column_values<'py>(py: Python<'py>, col: &Column, route: Route, target: ExportTarget) -> PyResult<Bound<'py, PyAny>> {
+    let rows = KeptRows::new(col, route);
+    // Object cells are Python objects: build only the slots that survive. A
+    // masked slot receives the fill, so its cell is never created.
+    if target == ExportTarget::Object {
+        return object_cells(py, col, rows);
+    }
+    let values = match col.view() {
+        ColumnView::F64(v) => from_vec(py, kept(v, rows, |x| x))?.into_any(),
+        ColumnView::F32(v) => from_vec(py, kept(v, rows, |x| x))?.into_any(),
+        ColumnView::I64(v, _) => from_vec(py, kept(v, rows, |x| x))?.into_any(),
+        ColumnView::I32(v, _) => from_vec(py, kept(v, rows, |x| x))?.into_any(),
+        ColumnView::Bool(v, _) => from_vec(py, kept(v, rows, |x| x))?.into_any(),
+        // Variable-width text converts from its Python objects.
+        ColumnView::Str(..) => object_cells(py, col, rows)?,
+        ColumnView::Datetime(v) => from_vec(py, kept(v, rows, Instant::from))?.into_any(),
+    };
+    if route.unbounded {
+        // A float that names no instant reaches NumPy as NaN, which it casts
+        // to NaT: an infinity is never held at a range bound.
+        let infinite = py.import("numpy")?.call_method1("isinf", (&values,))?;
+        values.set_item(infinite, f64::NAN)?;
+    }
+    Ok(values)
 }
 
 /// A column as a NumPy array, honoring an optional export `dtype` and `na_value`
@@ -180,25 +235,6 @@ pub(crate) fn column_to_numpy_with<'py>(
     Ok(base)
 }
 
-/// A prepared column retains its source representation until the common target
-/// descriptor is known. A fill selects valid slots before any value conversion.
-struct ExportColumn<'py> {
-    values: Bound<'py, PyAny>,
-    missing: Option<Bound<'py, PyAny>>,
-    converted: Option<Bound<'py, PyAny>>,
-    default_missing: Option<Bound<'py, PyAny>>,
-}
-
-impl<'py> ExportColumn<'py> {
-    /// The kept values in the resolved target.
-    fn cast(&mut self, resolved: &Bound<'py, PyAny>, kwargs: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyAny>> {
-        match self.converted.take() {
-            Some(converted) => Ok(converted),
-            None => self.values.call_method("astype", (resolved,), Some(kwargs)),
-        }
-    }
-}
-
 /// Refuse a missing cell the target cannot represent when no fill replaces it.
 fn admit_missing(col: &Column, target: ExportTarget, frame: bool, filled: bool, dtype: &Bound<'_, PyAny>, missing: &dyn Fn() -> bool) -> PyResult<()> {
     if filled {
@@ -214,8 +250,11 @@ fn admit_missing(col: &Column, target: ExportTarget, frame: bool, filled: bool, 
 }
 
 /// The explicit-dtype conversion owner for Frame, Series and exec. Resolve one
-/// common NumPy target (including units and flexible itemsize), cast each column
-/// from its own source, then fill and assemble directly into the final array.
+/// common NumPy target (including units and flexible itemsize) from the kept
+/// cells and admit the destination with the largest per-column working set
+/// ([`flexible`]) before preparing any row-sized array. Then cast each column
+/// from its own source, fill and write it into the final array, and release its
+/// temporaries before the next column.
 /// Never promote source columns to a bare numeric or object matrix first.
 /// A native `float64` / `datetime64[ns]` target is written by one typed pass per
 /// column ([`crate::export_target`]); every other target converts through NumPy
@@ -256,138 +295,47 @@ pub(crate) fn columns_to_numpy_with<'py>(
     }
     let shape_2d = [height, cols.len()];
     let shape = if frame { &shape_2d[..] } else { &shape_2d[..1] };
-    let itemsize = requested.cast::<numpy::PyArrayDescr>()?.itemsize();
-    // Zero-cell outputs need no storage. NumPy still validates their shape.
-    let has_cells = !shape.contains(&0);
-    if has_cells {
-        admit_allocation(shape, itemsize)?;
-    }
-    let mut prepared = Vec::with_capacity(cols.len());
+    let mut routes = Vec::with_capacity(cols.len());
     for col in cols {
         let missing = LazyCell::new(|| col.has_missing());
         admit_missing(col, target, frame, na_value.is_some(), dtype, &|| *missing)?;
-        // Native floats and datetimes already carry their default NA in-band.
-        // Mask only when a fill or a different missing representation needs it.
-        let separate_missing = na_value.is_some()
-            || (target != ExportTarget::Object && (matches!(col.view(), ColumnView::I64(..) | ColumnView::I32(..) | ColumnView::Bool(..) | ColumnView::Str(..))
-                || (target == ExportTarget::Float && matches!(col.view(), ColumnView::Datetime(_)))));
-        let mask = (separate_missing && *missing).then(|| na_mask(py, col)).transpose()?;
-        // Object cells are Python objects: build only the slots that survive. A
-        // masked slot receives the fill, so its cell is never created.
-        let selected = target == ExportTarget::Object && mask.is_some();
-        let values = if target == ExportTarget::Object {
-            if selected {
-                let kept: Vec<usize> = (0..col.len()).filter(|&i| col.is_valid(i)).collect();
-                object_cells(py, col, kept.into_iter())?
-            } else {
-                object_cells(py, col, 0..col.len())?
-            }
-        } else {
-            let values = column_values_native(py, col)?;
-            // A float that names no instant reaches NumPy as NaN, which it casts
-            // to NaT: an infinity is never held at a range bound. The cells are
-            // read, not the missing fact: a conversion teaches the buffer nothing.
-            let unbounded = target == ExportTarget::Temporal && match col.view() {
-                ColumnView::F64(v) => v.known_has_nonfinite() != Some(false) && v.iter().any(|x| x.is_infinite()),
-                ColumnView::F32(v) => v.known_has_nonfinite() != Some(false) && v.iter().any(|x| x.is_infinite()),
-                _ => false,
-            };
-            if unbounded {
-                values.set_item(np.call_method1("isinf", (&values,))?, f64::NAN)?;
-            }
-            values
-        };
-        let default_missing = if na_value.is_none() && mask.is_some() {
-            // Convert only the chosen missing representation, never valid values
-            // through the default whole-column export (not even for text/time).
-            Some(if matches!(col.view(), ColumnView::Str(..)) {
-                let kwargs = PyDict::new(py);
-                kwargs.set_item("dtype", "object")?;
-                np.call_method("array", (PyList::new(py, [py.None()])?,), Some(&kwargs))?
-            } else {
-                from_vec(py, vec![f64::NAN])?.into_any()
-            })
-        } else {
-            None
-        };
-        let values = match &mask {
-            Some(mask) if !selected => values.get_item(mask.call_method0("__invert__")?)?,
-            _ => values,
-        };
-        prepared.push(ExportColumn { values, missing: mask, converted: None, default_missing });
+        routes.push(Route::of(col, target, na_value.is_some(), &|| *missing));
     }
-    // A fully specified descriptor already is the common target. Promotion
-    // would normalize explicit byte order (notably unit datetime / timedelta).
-    let infer = itemsize == 0
-        || (target == ExportTarget::Temporal
-            && np.call_method1("datetime_data", (&requested,))?.get_item(0)?.extract::<String>()? == "generic");
-    let resolved = if infer && !prepared.is_empty() {
-        let descriptors = PyList::empty(py);
-        for column in &mut prepared {
-            // Empty native arrays resolve units / itemsize without converting
-            // data twice. Object -> unsized text or generic time needs valid values
-            // to resolve width / units; retain that conversion for the final write.
-            let value_dependent = matches!(target, ExportTarget::UnsizedText | ExportTarget::Temporal)
-                && crate::array_like::dtype_kind(&column.values)? == Some(crate::array_like::NumpyKind::Object);
-            let probe = if value_dependent {
-                column.values.clone()
-            } else {
-                column.values.get_item(PySlice::new(py, 0, 0, 1))?
-            };
-            let converted = probe.call_method1("astype", (&requested,))?;
-            descriptors.append(converted.getattr("dtype")?)?;
-            if value_dependent {
-                column.converted = Some(converted);
-            }
-        }
-        if target == ExportTarget::UnsizedText && prepared.iter().any(|c| c.missing.is_some()) {
-            if let Some(nv) = na_value {
-                let kwargs = PyDict::new(py);
-                kwargs.set_item("dtype", &requested)?;
-                descriptors.append(np.call_method("asarray", (nv,), Some(&kwargs))?.getattr("dtype")?)?;
-            } else {
-                for column in &prepared {
-                    if let Some(holes) = &column.default_missing {
-                        descriptors.append(holes.call_method1("astype", (&requested,))?.getattr("dtype")?)?;
-                    }
-                }
-            }
-        }
-        np.call_method1("result_type", PyTuple::new(py, descriptors.iter())?)?
-    } else {
-        requested
-    };
-    if infer && has_cells {
-        admit_allocation(shape, resolved.cast::<numpy::PyArrayDescr>()?.itemsize())?;
-    }
+    // Resolve and admit the written descriptor before any row-sized array.
+    let resolved = flexible::resolve(requested.cast()?, target, cols, &routes, na_value)?;
+    // A complete 1-D result already is the output; avoid allocating and
+    // copying it again merely to assemble a single column.
+    let direct = !frame && !routes[0].masked;
+    flexible::admit(shape, &resolved, cols, &routes, target, direct)?;
     let cast_kwargs = PyDict::new(py);
     cast_kwargs.set_item("copy", false)?;
-    if !frame && prepared[0].missing.is_none() {
-        // A complete 1-D result already is the output; avoid allocating and
-        // copying it again merely to assemble a single column.
-        return prepared.remove(0).cast(&resolved, &cast_kwargs);
+    if direct {
+        return column_values(py, &cols[0], routes[0], target)?.call_method("astype", (&resolved,), Some(&cast_kwargs));
     }
     let kwargs = PyDict::new(py);
     kwargs.set_item("dtype", &resolved)?;
     // NumPy expands subarray target dimensions itself; retain that descriptor.
     let output = np.call_method("empty", (PyTuple::new(py, shape.iter().copied())?,), Some(&kwargs))?;
-    for (j, mut column) in prepared.into_iter().enumerate() {
+    for (j, (col, &route)) in cols.iter().zip(&routes).enumerate() {
         let destination = if frame {
             output.get_item((PySlice::new(py, 0, height as isize, 1), j))?
         } else {
             output.clone()
         };
-        let converted = column.cast(&resolved, &cast_kwargs)?;
-        if let Some(mask) = column.missing {
-            destination.set_item(mask.call_method0("__invert__")?, converted)?;
-            let fill = match na_value {
-                Some(nv) => nv.clone(),
-                None => column.default_missing.unwrap().call_method1("astype", (&resolved,))?,
-            };
-            set_numpy_missing(&destination, &mask.into_any(), &fill)?;
-        } else {
+        // Each column releases its mask, source and converted cells before the
+        // next one begins: the working set admitted above.
+        let mask = route.masked.then(|| na_mask(py, col)).transpose()?;
+        let converted = column_values(py, col, route, target)?.call_method("astype", (&resolved,), Some(&cast_kwargs))?;
+        let Some(mask) = mask else {
             destination.set_item(PySlice::new(py, 0, height as isize, 1), converted)?;
-        }
+            continue;
+        };
+        destination.set_item(mask.call_method0("__invert__")?, converted)?;
+        let fill = match na_value {
+            Some(nv) => nv.clone(),
+            None => flexible::default_missing(py, col)?.call_method1("astype", (&resolved,))?,
+        };
+        set_numpy_missing(&destination, &mask, &fill)?;
     }
     Ok(output)
 }

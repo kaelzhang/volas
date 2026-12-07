@@ -8,6 +8,12 @@
 //! and a float that names no instant (`NaN`, `±inf`) is `NaT`. A missing integer
 //! / bool cell takes the target's missing value. The owner applies a caller's
 //! fill afterwards.
+//!
+//! Every other target converts through NumPy. [`flexible`] routes its columns,
+//! resolves flexible width and generic units from the kept cells, and admits
+//! the conversion before the owner prepares any row-sized array.
+pub(crate) mod flexible;
+
 use numpy::datetime::{units::Nanoseconds, Datetime};
 use numpy::npyffi::NPY_TYPES;
 use numpy::{Element, PyArrayDescr, PyArrayDescrMethods, PyArrayMethods};
