@@ -116,7 +116,7 @@ fn converted<'py>(cells: &Bound<'py, PyAny>, requested: &Bound<'py, PyArrayDescr
 }
 
 pub(crate) fn generic_time_unit(dtype: &Bound<'_, PyArrayDescr>) -> PyResult<bool> {
-    if ExportTarget::of(dtype)? != ExportTarget::Temporal {
+    if ExportTarget::of(dtype) != ExportTarget::Temporal {
         return Ok(false);
     }
     let unit = dtype.py().import("numpy")?.call_method1("datetime_data", (dtype,))?.get_item(0)?;
