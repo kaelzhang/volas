@@ -211,10 +211,9 @@ def test_a_pandas_frame_column_whose_strings_outgrow_their_cells_is_refused(dtyp
         assert outcome(setup, 'volas.DataFrame.from_pandas(frame)') == \
             changed('pandas Series', text_bytes(1), text_bytes(2))
     else:
-        # a `string[python]` column is read from the backing its build checks, never from
-        # an override of its public conversion: its original rows and values
+        # The nullable string Series subclass supplies its values through its public conversion.
         assert outcome(setup, 'volas.DataFrame.from_pandas(frame)', after='print(df["a"].to_list())') == \
-            "built 6 {'a': 'str'}\n['a', 'a', 'a', 'a', 'a', 'a']"
+            "built 6 {'a': 'str'}\n['bb', 'bb', 'bb', 'bb', 'bb', 'bb']"
 
 
 @pytest.mark.parametrize('setup', [

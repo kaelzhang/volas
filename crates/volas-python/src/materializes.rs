@@ -43,7 +43,7 @@ impl Materializes {
             NumpyKind::Object | NumpyKind::Other => Self::Undecided,
             NumpyKind::Complex => Self::Refused(NoDType::Complex),
             NumpyKind::Duration => Self::Refused(NoDType::Timedelta),
-            NumpyKind::Binary => Self::Refused(NoDType::Binary),
+            NumpyKind::Bytes | NumpyKind::Void => Self::Refused(NoDType::Binary),
         }
     }
 
@@ -80,7 +80,7 @@ impl Materializes {
         let by_items = |dtype: DType| -> PyResult<Option<Self>> { Ok(Some(Self::To(dtype))) };
         // the declared kind refuses before the sequence or any of its items is read
         match kind {
-            NumpyKind::Complex | NumpyKind::Duration | NumpyKind::Binary => Ok(Some(Self::numpy(kind, 0))),
+            NumpyKind::Complex | NumpyKind::Duration | NumpyKind::Bytes | NumpyKind::Void => Ok(Some(Self::numpy(kind, 0))),
             NumpyKind::Instant => Ok(Some(Self::To(DType::Datetime))),
             NumpyKind::Unsigned => Ok(Some(Self::To(DType::I64))),
             NumpyKind::Object => Ok(Some(Self::Undecided)),
@@ -136,7 +136,8 @@ impl Materializes {
                     | NumpyKind::Complex
                     | NumpyKind::Instant
                     | NumpyKind::Duration
-                    | NumpyKind::Binary
+                    | NumpyKind::Bytes
+                    | NumpyKind::Void
                     | NumpyKind::Object
                     | NumpyKind::Other => 0,
                 };

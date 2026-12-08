@@ -679,7 +679,8 @@ impl<'py> PyColumnPlan<'py> {
                 | NumpyKind::Other
                 | NumpyKind::Complex
                 | NumpyKind::Duration
-                | NumpyKind::Binary => (retained, false, false),
+                | NumpyKind::Bytes
+                | NumpyKind::Void => (retained, false, false),
             };
             let list_bytes = if list_slot { (len as u128).saturating_mul(LIST_SLOT as u128) } else { 0 };
             let peak = retained.saturating_add(list_bytes);

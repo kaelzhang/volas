@@ -17,6 +17,7 @@ import pytest
 import volas
 from test.input_admission_fixtures import FILLER_READ, UNREADABLE
 from test.test_frame_budget_bounds_built_bytes import BUDGET, SPARE, run_probe
+from test.test_numpy_export_kinds import EXPORT_CONSUMERS, raw_descriptor_dispatches
 from test.test_string_materialization_admission import _host_memory_bytes
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -427,7 +428,7 @@ print("reads", reads, list(df.columns))
 # -- one classification of a kind --------------------------------------------------------------------
 
 CONSUMERS = ['array_like.rs', 'materializes.rs', 'masked_array.rs', 'frame_input.rs', 'coerce.rs', 'sequence.rs',
-             'sequence/cells.rs', 'cell_scalar.rs', 'numpy_input.rs', 'pandas.rs', 'pandas_buffers.rs']
+             'sequence/cells.rs', 'cell_scalar.rs', 'numpy_input.rs', 'pandas.rs', 'pandas_buffers.rs', *EXPORT_CONSUMERS]
 
 
 def _matches_on_kinds(text):
@@ -505,6 +506,7 @@ for cells, dtype in [([1, 2], "O"), ([1, 2], "i8"), ([1.5, 2], "f8"), (["x", "y"
 # -- one classification of text kinds ------------------------------------------------------------
 
 def test_fixed_and_variable_text_are_classified_once():
+    assert not raw_descriptor_dispatches(EXPORT_CONSUMERS)
     for name in CONSUMERS:
         if name == 'array_like.rs':
             continue

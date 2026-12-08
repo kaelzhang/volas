@@ -638,7 +638,8 @@ impl TextCells {
             | NumpyKind::Complex
             | NumpyKind::Instant
             | NumpyKind::Duration
-            | NumpyKind::Binary
+            | NumpyKind::Bytes
+            | NumpyKind::Void
             | NumpyKind::Other => return Ok(false),
         }
         Ok(true)

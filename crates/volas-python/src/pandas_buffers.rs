@@ -1,53 +1,80 @@
 //! The private backing of a pandas array, read only while its column is built: the
 //! checked build adapter of a planned pandas input. A plan prices a pandas object from
 //! its public dtype and length alone; only once the frame is admitted does the build
-//! look at what pandas keeps privately — a masked array's `_data` / `_mask` pair, a
-//! `string[python]` array's `_ndarray` cells — and it reads them only after checking
-//! their rank, dtype, strides, mask and rows against the plan, paying for the copy it
-//! makes from them out of what the frame's budget leaves the column. Anything else is
-//! read through pandas' public conversions.
+//! look at what pandas keeps privately. It checks the selected backing and pays for
+//! the copy out of what the frame's budget leaves the column.
 
-use numpy::{PyUntypedArray, PyUntypedArrayMethods};
+use numpy::{PyArray1, PyArrayDescrMethods, PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
-use volas_core::DType;
+use volas_core::{BufferKind, Column, DType, MemoryBudget, ValiditySpec};
 
 use crate::array_like::NumpyKind;
+use crate::frame_input::PlannedSource;
 use crate::masked_array::{MaskedPair, PANDAS_MASKED};
+use crate::pyerr;
+use crate::sequence::declared_cells;
 
-/// pandas' masked array base class (`BaseMaskedArray`), looked up once, only by a build.
-fn base_masked_class(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
-    static CLASS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-    CLASS
-        .get_or_try_init(py, || {
-            py.import("pandas")?
-                .getattr("core")?
-                .getattr("arrays")?
-                .getattr("masked")?
-                .getattr("BaseMaskedArray")
-                .map(Bound::unbind)
-        })
-        .map(|class| class.bind(py))
+/// Value bytes plus the word-aligned validity bound for a nullable fixed-width
+/// output. Floating-point columns carry missing values in-band.
+pub(crate) fn fixed_bytes(dtype: DType, rows: usize, nullable: bool) -> u128 {
+    let validity = if nullable && matches!(dtype, DType::I32 | DType::I64 | DType::Bool) {
+        ValiditySpec::Bitmap { rows }
+    } else {
+        ValiditySpec::None
+    };
+    BufferKind::FixedColumn { dtype, rows, spare: 0, validity }.bytes()
 }
 
-/// The `(values, mask)` pair a pandas masked array `arr` keeps privately, admitted for a
-/// direct read at the planned `dtype` — its values 1-D
-/// and of a fixed-width layout of that dtype, its mask 1-D bools of that length (a
-/// `TypeError` or `ValueError` otherwise). The caller checks the pair's rows against its
-/// source contract. Returns `None` for an array that is no pandas
-/// masked array.
-pub(crate) fn masked_pair<'py>(arr: &Bound<'py, PyAny>, dtype: DType) -> PyResult<Option<MaskedPair<'py>>> {
-    if !arr.is_instance(base_masked_class(arr.py())?)? {
-        return Ok(None);
-    }
-    let data = arr.getattr("_data")?.cast_into::<PyUntypedArray>()?;
-    let mask = arr.getattr("_mask")?.cast_into::<PyUntypedArray>()?;
-    let pair = MaskedPair::admit_declared(PANDAS_MASKED, data, mask, None)?;
-    if pair.output_dtype() != dtype {
+/// Copy the checked backing of a native nullable array. Missing attributes allow
+/// the caller to admit a public fallback. Present buffers must match the plan.
+pub(crate) fn read_masked(
+    arr: &Bound<'_, PyAny>, obj: &Bound<'_, PyAny>, contract: &PlannedSource<'_>,
+    dtype: DType, layout: (NumpyKind, usize), max_bytes: u64,
+) -> PyResult<Option<Column>> {
+    let Some(data) = arr.getattr_opt("_data")? else { return Ok(None) };
+    let data = data.cast_into::<PyUntypedArray>()?;
+    let Some(mask) = arr.getattr_opt("_mask")? else { return Ok(None) };
+    let mask = mask.cast_into::<PyUntypedArray>()?;
+    let pair = MaskedPair::admit_declared(PANDAS_MASKED, data.clone(), mask.clone(), None)?;
+    let descr = data.dtype();
+    if pair.output_dtype() != dtype || (NumpyKind::of_dtype(&descr), descr.itemsize()) != layout {
         return Err(PyValueError::new_err(format!("{PANDAS_MASKED} values changed dtype after admission")));
     }
-    Ok(Some(pair))
+    let rows = contract.rows();
+    contract.check_rows(declared_cells(obj)?.unwrap_or(0))?;
+    pair.check_declared_rows(rows)?;
+    pair.check()?;
+    check_stride(&data)?;
+    check_stride(&mask)?;
+
+    let budget = MemoryBudget::with_cap(Some(max_bytes));
+    budget.check_transient(rows, fixed_bytes(dtype, rows, false), "column values").map_err(pyerr)?;
+    let with_bitmap = fixed_bytes(dtype, rows, true);
+    // When even the bitmap fits, the shared reader discovers missing rows as
+    // usual. With less headroom, only the first missing row requires a charge.
+    if with_bitmap > budget.limit() && has_missing(&mask)? {
+        budget.check_transient(rows, with_bitmap, "column values").map_err(pyerr)?;
+    }
+    pair.read().map(Some)
+}
+
+fn check_stride(array: &Bound<'_, PyUntypedArray>) -> PyResult<()> {
+    let last = isize::try_from(array.len().saturating_sub(1)).ok();
+    if last.and_then(|last| last.checked_mul(array.strides()[0])).is_none() {
+        return Err(PyValueError::new_err(format!("{PANDAS_MASKED} stride exceeds the addressable range")));
+    }
+    Ok(())
+}
+
+fn has_missing(mask: &Bound<'_, PyUntypedArray>) -> PyResult<bool> {
+    let mask = mask.cast::<PyArray1<bool>>()?;
+    let _reading = mask.try_readonly()?;
+    let data = mask.data().cast::<u8>();
+    let stride = mask.strides()[0];
+    // SAFETY: the live 1-D bool ndarray was checked with its byte stride, and no
+    // Python callback runs while we read the flags as raw bytes.
+    Ok((0..mask.len()).any(|i| unsafe { *data.offset(i as isize * stride) != 0 }))
 }
 
 /// The cells a pandas `string[python]` array `arr` keeps privately — its 1-D `object`

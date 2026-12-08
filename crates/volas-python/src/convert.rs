@@ -128,7 +128,8 @@ fn real_parameter<'a, 'py>(
             | NumpyKind::Duration
             | NumpyKind::FixedText
             | NumpyKind::VarText
-            | NumpyKind::Binary
+            | NumpyKind::Bytes
+            | NumpyKind::Void
             | NumpyKind::Object
             | NumpyKind::Other => Err(invalid()),
         };

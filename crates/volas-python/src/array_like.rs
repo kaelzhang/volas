@@ -253,8 +253,8 @@ pub(crate) fn rank(v: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
 
 /// What a NumPy dtype kind stores, read from the dtype alone and never from the value:
 /// the one classification of a dtype kind, shared by every cell, list, parameter,
-/// column, masked-array and input-budget reader before it reads a NumPy value. No
-/// reader looks at a kind character itself: what each kind materializes to — a volas
+/// column, masked-array and input-budget reader, and by NumPy export. No consumer
+/// looks at a kind character itself: what each input kind materializes to — a volas
 /// dtype, a dtype its values decide, or a refusal — is [`Materializes::numpy`]'s.
 ///
 /// [`Materializes::numpy`]: crate::materializes::Materializes::numpy
@@ -271,8 +271,10 @@ pub(crate) enum NumpyKind {
     FixedText,
     /// Variable-width `StringDType` (`T`): its item size bounds no cell's text.
     VarText,
-    /// Byte strings (`S`) and void (`V`): raw bytes, which have no volas dtype.
-    Binary,
+    /// Fixed-width byte strings (`S`).
+    Bytes,
+    /// Void values (`V`), including records and subarrays.
+    Void,
     /// Python objects (`O`): the unboxed scalar decides.
     Object,
     /// A kind character volas does not know (another library's dtype): read like an
@@ -292,7 +294,8 @@ impl NumpyKind {
             b'm' => Self::Duration,
             b'U' => Self::FixedText,
             b'T' => Self::VarText,
-            b'S' | b'V' => Self::Binary,
+            b'S' => Self::Bytes,
+            b'V' => Self::Void,
             b'O' => Self::Object,
             _ => Self::Other,
         }

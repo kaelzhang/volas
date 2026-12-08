@@ -12,11 +12,13 @@
 //! dtype alone.
 use numpy::datetime::{units::Nanoseconds, Datetime};
 use numpy::{PyArrayDescr, PyArrayDescrMethods};
+use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString, PyTuple};
 use volas_core::{Column, ColumnView};
 
 use super::{ExportTarget, TextCells};
+use crate::array_like::NumpyKind;
 use crate::export_plan::{Buffer, ExportPlan};
 use crate::numpy_array::{admit_shape, from_vec, object_1d};
 
@@ -114,11 +116,28 @@ fn converted<'py>(cells: &Bound<'py, PyAny>, requested: &Bound<'py, PyArrayDescr
 }
 
 pub(crate) fn generic_time_unit(dtype: &Bound<'_, PyArrayDescr>) -> PyResult<bool> {
-    if ExportTarget::of(dtype) != ExportTarget::Temporal {
+    if ExportTarget::of(dtype)? != ExportTarget::Temporal {
         return Ok(false);
     }
     let unit = dtype.py().import("numpy")?.call_method1("datetime_data", (dtype,))?.get_item(0)?;
     Ok(unit.extract::<String>()? == "generic")
+}
+
+fn fixed_text_width<'py, 'a>(
+    requested: &Bound<'py, PyArrayDescr>, cell: &Bound<'py, PyAny>, mut kept: impl Iterator<Item = &'a str>,
+) -> PyResult<usize> {
+    match NumpyKind::of_dtype(requested) {
+        // NumPy sizes Unicode in code points, Python's `len`.
+        NumpyKind::FixedText => Ok(kept.map(|s| s.chars().count()).max().unwrap_or(0)),
+        NumpyKind::Bytes => kept.try_fold(0usize, |width, s| {
+            // NumPy decides how non-ASCII text encodes as bytes.
+            let size = if s.is_ascii() { s.len() } else { converted_text(cell, s, requested)?.itemsize() };
+            Ok(width.max(size))
+        }),
+        NumpyKind::Bool | NumpyKind::Signed | NumpyKind::Unsigned | NumpyKind::Float | NumpyKind::Complex
+        | NumpyKind::Instant | NumpyKind::Duration | NumpyKind::VarText | NumpyKind::Void | NumpyKind::Object
+        | NumpyKind::Other => Err(PyTypeError::new_err(format!("expected a fixed-width NumPy text dtype, got {requested}"))),
+    }
 }
 
 /// The descriptors whose NumPy result is the written target, each kept once.
@@ -165,19 +184,7 @@ pub(crate) fn resolve<'py>(
         let kept = text.iter().enumerate().filter(|&(i, _)| !route.masked || valid.is_valid(i)).map(|(_, s)| s);
         match target {
             ExportTarget::UnsizedText => {
-                let unicode = requested.kind() == b'U';
-                let mut width = 0usize;
-                for s in kept {
-                    width = width.max(if unicode {
-                        // NumPy sizes Unicode in code points, Python's `len`.
-                        s.chars().count()
-                    } else if s.is_ascii() {
-                        s.len()
-                    } else {
-                        // NumPy decides how a non-ASCII text encodes as bytes.
-                        converted_text(&cell, s, requested)?.itemsize()
-                    });
-                }
+                let width = fixed_text_width(requested, &cell, kept)?;
                 if width > 0 {
                     descriptors.add(probe(0, || Ok(np.call_method1("dtype", ((requested, width),))?.cast_into::<PyArrayDescr>()?))?);
                 }
