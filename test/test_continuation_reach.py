@@ -9,7 +9,7 @@ import pytest
 
 import volas
 
-from .harness.inventory import executable_lines
+from .harness.inventory import executable_lines, fixture_periods
 
 from test.exact import assert_exact, same_exact
 
@@ -18,7 +18,7 @@ N = 100
 _c = 100 + np.cumsum(rng.normal(0, 1, N + 3))
 COLS = {'open': _c + rng.normal(0, .3, N + 3), 'high': _c + 1 + rng.random(N + 3),
         'low': _c - 1 - rng.random(N + 3), 'close': _c,
-        'volume': rng.integers(1, 1000, N + 3).astype(float)}
+        'volume': rng.integers(1, 1000, N + 3).astype(float), 'periods': fixture_periods(N + 3)}
 
 LINES = executable_lines()
 

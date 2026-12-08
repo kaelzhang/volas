@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 
 import volas
-from test.harness.inventory import executable_lines, sample_value
+from test.harness.inventory import executable_lines, fixture_periods, sample_value
 
 from test.exact import same_exact
 
@@ -28,7 +28,7 @@ def _data(n=N, seed=5):
     o = c + 0.4 * rng.standard_normal(n)
     return {'open': o, 'high': np.maximum(o, c) + rng.uniform(0.1, 1.5, n),
             'low': np.minimum(o, c) - rng.uniform(0.1, 1.5, n), 'close': c,
-            'volume': rng.uniform(1, 100, n)}
+            'volume': rng.uniform(1, 100, n), 'periods': fixture_periods(n)}
 
 
 DATA = _data()

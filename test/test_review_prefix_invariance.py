@@ -5,7 +5,7 @@ import pytest
 
 from volas import DataFrame
 
-from .harness.inventory import executable_lines
+from .harness.inventory import executable_lines, fixture_form
 
 
 @pytest.mark.parametrize("kind", ["std", "var", "cov", "corr"])
@@ -113,7 +113,7 @@ def test_hilbert_prefix_survives_a_later_large_value(directive):
 def test_numeric_range_fallbacks_keep_published_prefixes(scale):
     forms = {line.form + line.series_suffix for line in executable_lines()}
     forms.update(f"ma:12,{kind}" for kind in range(9))
-    forms.update(f"mavp:2,30,{kind}@close,p" for kind in range(9))
+    forms.update(fixture_form("mavp", min_period=2, max_period=30, matype=kind) for kind in range(9))
     forms.update(f"{name}:5,12,{kind}" for name in ("apo", "ppo") for kind in range(9))
     forms.update(f"macdext.signal:4,{kind},8,{kind},5,{kind}" for kind in range(9))
 
@@ -125,9 +125,9 @@ def test_numeric_range_fallbacks_keep_published_prefixes(scale):
         "low": (close - 1 - .6 * np.sin(.49 * rows)) * scale,
         "close": close * scale,
         "volume": 5000 + 100 * (rows % 7),
-        "p": 2 + rows % 6,
+        "periods": 2 + rows % 6,
     }
-    extra = dict(open=5e307, high=1e308, low=4e307, close=8e307, volume=1e308, p=23.)
+    extra = dict(open=5e307, high=1e308, low=4e307, close=8e307, volume=1e308, periods=23.)
     short = DataFrame(values)
     long = DataFrame({key: np.r_[v, extra[key], v[-1]] for key, v in values.items()})
     for form in sorted(forms):

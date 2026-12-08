@@ -21,7 +21,7 @@ from .inventory import executable_lines
 from .ledger import Ledger, TfLedger, period_start, reference
 from .machine_base import triggers_ok
 
-OHLCV = Schema('float64', 'float64', (), 'datetime', None)
+OHLCV = Schema('float64', 'float64', (('periods', 'float64'),), 'datetime', None)
 
 
 def sweep_directives(composites: bool = True, kinds: tuple[str, ...] = ('num', 'bool')) -> list[str]:
@@ -46,9 +46,12 @@ def sweep_directives(composites: bool = True, kinds: tuple[str, ...] = ('num', '
 
 
 def rows_of(data_class: str, n: int, seed: int = 11) -> list[dict]:
-    """``n`` OHLCV rows: a walk, or a walk with NaN / +inf cells early in the history
-    (far behind any window an append refreshes) and one near the end."""
+    """``n`` OHLCV rows with period values and optional NaN / +inf cells early in the
+    history (far behind any window an append refreshes) and near the end."""
     rows = make_rows(OHLCV, ('walk', seed), n, None)
+    for i, row in enumerate(rows):
+        # The cycle still varies after taking the last value in a 5m or 15m bar.
+        row['periods'] = 2.0 + i % 7
     if data_class == 'nan':
         rows[6]['close'] = None
         rows[10]['high'] = None

@@ -19,6 +19,7 @@ NS = 1_000_000_000
 # plain Monday; aware frames are generated around both.
 EPOCHS = (1_772_953_200 * NS, 1_767_571_200 * NS)
 TIMEZONES = (None, 'UTC', 'Asia/Shanghai', 'America/New_York')
+PERIOD_COLUMN = ('periods', 'float64')
 
 
 @dataclass(frozen=True)
@@ -59,7 +60,7 @@ def schemas(draw, index: str | None = None, extras: bool = True, price_floats_on
     chosen = tuple(e for e in EXTRA_TYPES if extras and draw(st.integers(0, 3)) == 0)
     kind = index or draw(st.sampled_from(['datetime', 'datetime', 'range']))
     tz = draw(st.sampled_from(TIMEZONES)) if kind == 'datetime' else None
-    return Schema(price, volume, chosen, kind, tz)
+    return Schema(price, volume, (*chosen, PERIOD_COLUMN), kind, tz)
 
 
 REGIMES = ('walk', 'walk', 'walk', 'constant', 'zero', 'nan_one', 'nan_all', 'inf', 'extreme', 'negative',
@@ -106,13 +107,15 @@ def make_rows(schema: Schema, regime: tuple[str, int], n: int, prev_close: float
     elif name == 'tiny':
         for k in OHLC:
             cols[k] = cols[k] / base * 1e-6
+    if PERIOD_COLUMN in schema.extras:
+        cols['periods'] = 2 + (seed + np.arange(n)) % 7
     rows = []
     for i in range(n):
         row = {k: float(cols[k][i]) for k in cols}
         if name == 'nan_one':
             row[('open', 'high', 'low', 'close', 'volume')[int(rng.integers(0, 5))]] = None
         elif name == 'nan_all':
-            for k in OHLC + ('volume',):
+            for k in cols:
                 row[k] = None
         elif name == 'inf':
             row[('high', 'low', 'close', 'volume')[int(rng.integers(0, 4))]] = float(rng.choice([np.inf, -np.inf]))

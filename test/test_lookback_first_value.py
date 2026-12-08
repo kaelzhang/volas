@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 
 import volas
-from test.harness.inventory import executable_lines, sample_value
+from test.harness.inventory import executable_lines, fixture_periods, sample_value
 
 N = 400
 
@@ -28,7 +28,7 @@ def _frame() -> volas.DataFrame:
     o = c + 0.4 * rng.standard_normal(N)
     return volas.DataFrame({'open': o, 'high': np.maximum(o, c) + rng.uniform(0.1, 1.5, N),
                             'low': np.minimum(o, c) - rng.uniform(0.1, 1.5, N), 'close': c,
-                            'volume': rng.uniform(1, 100, N)})
+                            'volume': rng.uniform(1, 100, N), 'periods': fixture_periods(N)})
 
 
 FRAME = _frame()
