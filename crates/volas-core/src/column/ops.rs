@@ -76,21 +76,51 @@ impl Scalar {
     }
 }
 
+pub(super) enum BitwiseOutput {
+    Bool,
+    I32,
+    I64,
+}
+
+impl BitwiseOutput {
+    fn dtype(self) -> DType {
+        match self {
+            Self::Bool => DType::Bool,
+            Self::I32 => DType::I32,
+            Self::I64 => DType::I64,
+        }
+    }
+}
+
+pub(super) enum BitwiseOperand<'a> {
+    Bool(&'a [bool], &'a Validity),
+    I32(&'a [i32], &'a Validity),
+    I64(&'a [i64], &'a Validity),
+}
+
+fn bitwise_dtype_error() -> VolasError {
+    VolasError::DType("bitwise operands require boolean or integer dtype".into())
+}
+
 impl DType {
     /// The bitwise output dtype shared by operand admission, pricing and
     /// execution. A unary operation or untyped missing scalar passes `None`.
     pub fn bitwise_output(self, rhs: Option<Self>) -> Result<Self> {
+        self.checked_bitwise_output(rhs).map(BitwiseOutput::dtype)
+    }
+
+    pub(super) fn checked_bitwise_output(self, rhs: Option<Self>) -> Result<BitwiseOutput> {
         use DType::{Bool, I32, I64};
         match (self, rhs.unwrap_or(self)) {
-            (Bool, Bool) => Ok(Bool),
-            (I32, I32) => Ok(I32),
-            (I64, I32 | I64) | (I32, I64) => Ok(I64),
+            (Bool, Bool) => Ok(BitwiseOutput::Bool),
+            (I32, I32) => Ok(BitwiseOutput::I32),
+            (I64, I32 | I64) | (I32, I64) => Ok(BitwiseOutput::I64),
             (Bool, I32 | I64) | (I32 | I64, Bool) => Err(VolasError::DType(
                 "cannot mix boolean and integer bitwise operands. To combine them, convert explicitly \
                  with ints.astype(\"bool\") for truth or flags.astype(\"int32\") / flags.astype(\"int64\") \
                  for bit operations".into(),
             )),
-            _ => Err(VolasError::DType("bitwise operands require boolean or integer dtype".into())),
+            _ => Err(bitwise_dtype_error()),
         }
     }
 }
@@ -277,26 +307,21 @@ impl Column {
         self.dtype().bitwise_output(None).map(|_| ())
     }
 
+    pub(super) fn checked_bitwise_operand(&self) -> Result<BitwiseOperand<'_>> {
+        match &self.data {
+            ColumnData::Bool(values, valid) => Ok(BitwiseOperand::Bool(values.as_slice(), valid)),
+            ColumnData::I32(values, valid) => Ok(BitwiseOperand::I32(values.as_slice(), valid)),
+            ColumnData::I64(values, valid) => Ok(BitwiseOperand::I64(values.as_slice(), valid)),
+            _ => Err(bitwise_dtype_error()),
+        }
+    }
+
     /// Apply the bitwise operation inside its admitted output plan.
-    pub(super) fn logical_kernel(&self, rhs: Operand<'_>, op: BoolOp, output: DType) -> Result<Column> {
+    pub(super) fn logical_kernel(&self, rhs: Operand<'_>, op: BoolOp, output: BitwiseOutput) -> Result<Column> {
         let pair = Pair::of(self, rhs);
         let (l, r) = (pair.left, pair.right);
         let (li, ri) = (pair.left_row(), pair.right_row());
-        let rows = 0..pair.rows;
-        if output == DType::Bool {
-            return Ok(Column::bool_from_options(rows.map(|i| {
-                match (op, l.truth_at(li(i)), r.truth_at(ri(i))) {
-                    (BoolOp::And, Some(false), _) | (BoolOp::And, _, Some(false)) => Some(false),
-                    (BoolOp::Or, Some(true), _) | (BoolOp::Or, _, Some(true)) => Some(true),
-                    (BoolOp::And, Some(a), Some(b)) => Some(a && b),
-                    (BoolOp::Or, Some(a), Some(b)) => Some(a || b),
-                    (BoolOp::Xor, Some(a), Some(b)) => Some(a ^ b),
-                    _ => None,
-                }
-            })));
-        }
-
-        let values = rows.map(|i| {
+        let integers = (0..pair.rows).map(|i| {
             let (li, ri) = (li(i), ri(i));
             if !l.is_valid(li) || !r.is_valid(ri) {
                 return None;
@@ -309,25 +334,33 @@ impl Column {
             })
         });
         match output {
-            DType::I32 => i32_bitwise_column(pair.rows, values.map(|x| x.map(|x| x as i32))),
-            DType::I64 => Ok(Column::i64_from_options(values)),
-            _ => unreachable!("checked integer bitwise output"),
+            BitwiseOutput::Bool => Ok(Column::bool_from_options((0..pair.rows).map(|i| {
+                match (op, l.truth_at(li(i)), r.truth_at(ri(i))) {
+                    (BoolOp::And, Some(false), _) | (BoolOp::And, _, Some(false)) => Some(false),
+                    (BoolOp::Or, Some(true), _) | (BoolOp::Or, _, Some(true)) => Some(true),
+                    (BoolOp::And, Some(a), Some(b)) => Some(a && b),
+                    (BoolOp::Or, Some(a), Some(b)) => Some(a || b),
+                    (BoolOp::Xor, Some(a), Some(b)) => Some(a ^ b),
+                    _ => None,
+                }
+            }))),
+            BitwiseOutput::I32 => i32_bitwise_column(pair.rows, integers.map(|x| x.map(|x| x as i32))),
+            BitwiseOutput::I64 => Ok(Column::i64_from_options(integers)),
         }
     }
 
     /// Complement a checked boolean or integer column, carrying its validity.
-    pub(super) fn not_kernel(&self) -> Result<Column> {
-        match &self.data {
-            ColumnData::Bool(v, valid) => Ok(Column::bool_from_options(
+    pub(super) fn not_kernel(operand: BitwiseOperand<'_>) -> Result<Column> {
+        match operand {
+            BitwiseOperand::Bool(v, valid) => Ok(Column::bool_from_options(
                 (0..v.len()).map(|i| valid.is_valid(i).then(|| !v[i])),
             )),
-            ColumnData::I32(v, valid) => i32_bitwise_column(
+            BitwiseOperand::I32(v, valid) => i32_bitwise_column(
                 v.len(), (0..v.len()).map(|i| valid.is_valid(i).then(|| !v[i])),
             ),
-            ColumnData::I64(v, valid) => Ok(Column::i64_from_options(
+            BitwiseOperand::I64(v, valid) => Ok(Column::i64_from_options(
                 (0..v.len()).map(|i| valid.is_valid(i).then(|| !v[i])),
             )),
-            _ => unreachable!("checked bitwise operand"),
         }
     }
 

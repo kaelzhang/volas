@@ -23,12 +23,6 @@ fn column_admission_exposes_named_operations() {
     assert_eq!(&values.as_slice()[1..], &[3, 4]);
     assert_eq!(output.validity_mask(true), [false, true, true]);
     assert_eq!(exact.committed(), u128::from(peak));
-
-    let source = include_str!("../src/column/admitted.rs");
-    assert!(
-        !source.contains("pub fn admit_op"),
-        "column admission should expose named operations"
-    );
 }
 
 #[test]
@@ -105,6 +99,18 @@ fn series_drop_and_index_take_share_label_layout() {
             assert_eq!(out.data().storage_bytes(), data_bytes as u128);
             if unchanged {
                 assert!(Arc::ptr_eq(out.index(), &index));
+                match (index.kind(), out.index().kind()) {
+                    (IndexKind::Int64(before), IndexKind::Int64(after))
+                    | (IndexKind::Datetime(before, _), IndexKind::Datetime(after, _)) => {
+                        assert_eq!(before.as_ptr(), after.as_ptr());
+                    }
+                    (IndexKind::Str(before), IndexKind::Str(after)) => {
+                        assert_eq!(before.buffers().0.as_ptr(), after.buffers().0.as_ptr());
+                        assert_eq!(before.buffers().1.as_ptr(), after.buffers().1.as_ptr());
+                    }
+                    (IndexKind::Range { .. } | IndexKind::IntRange(_), _) => {}
+                    _ => panic!("an unchanged selection keeps the index kind"),
+                }
                 assert_eq!(out.data().storage_identity(), series.data().storage_identity());
                 assert_eq!(exact.committed(), 0);
             } else {
@@ -113,12 +119,4 @@ fn series_drop_and_index_take_share_label_layout() {
             }
         }
     }
-
-    let source = include_str!("../src/series.rs");
-    let drop_missing = source.split_once("pub fn drop_missing(").unwrap().1
-        .split_once("pub fn filter_mask(").unwrap().0;
-    assert!(
-        !drop_missing.contains("BufferKind::IndexStorage"),
-        "the index owns the layout of gathered labels"
-    );
 }

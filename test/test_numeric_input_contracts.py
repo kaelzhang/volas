@@ -375,9 +375,10 @@ def test_sequence_length_overflow_propagates(entry):
         actions[entry]()
 
 
-def test_big_integer_is_a_truthy_series_operand():
+def test_big_integer_does_not_combine_bitwise_with_a_bool_series():
     col = volas.DataFrame({"x": [True, False]})["x"]
-    assert (col & (1 << 1024)).to_list() == [True, False]
+    with pytest.raises(TypeError, match="astype"):
+        col & (1 << 1024)
 
 
 def test_fill_reports_overflow_from_float_conversion():

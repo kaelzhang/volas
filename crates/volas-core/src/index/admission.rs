@@ -45,6 +45,36 @@ enum Labels<'a> {
     Str(StrCells<'a>),
 }
 
+/// Label source and exact storage for a validated selection.
+pub(crate) struct IndexTakeLayout<'a> {
+    name: &'a Option<String>,
+    rows: usize,
+    labels: TakeLabels<'a>,
+}
+
+enum TakeLabels<'a> {
+    Range(RangeLabels),
+    Int64(&'a [i64]),
+    Datetime(&'a [i64], &'a Tz),
+    Str { values: &'a StrBuffer, payload: u128 },
+}
+
+impl IndexTakeLayout<'_> {
+    pub(crate) fn buffer_kind(&self) -> BufferKind {
+        let (rows, str_payload) = match &self.labels {
+            TakeLabels::Str { payload, .. } => (self.rows.saturating_add(1), *payload),
+            TakeLabels::Range(_) | TakeLabels::Int64(_) | TakeLabels::Datetime(..) => (self.rows, 0),
+        };
+        BufferKind::IndexStorage {
+            rows,
+            spare_rows: 0,
+            elem_bytes: size_of::<i64>(),
+            str_payload,
+            str_spare: 0,
+        }
+    }
+}
+
 impl ValidatedSlice<'_> {
     fn len(&self) -> usize {
         match &self.labels {
@@ -661,6 +691,10 @@ impl Index {
     /// Validate `idx` for [`Index::take`] and return the exact [`crate::BufferKind`]
     /// required to materialize the gathered index labels.
     pub(crate) fn validate_take(&self, idx: &[usize]) -> Result<BufferKind> {
+        Ok(self.validate_take_layout(idx)?.buffer_kind())
+    }
+
+    fn validate_take_layout(&self, idx: &[usize]) -> Result<IndexTakeLayout<'_>> {
         if idx.iter().any(|&i| i >= self.len()) {
             return Err(VolasError::Shape("index selection position out of bounds".into()));
         }
@@ -687,27 +721,24 @@ impl Index {
                 }
             }
         }
-        Ok(self.take_kind(idx.iter().copied()))
+        Ok(self.take_layout(idx.iter().copied()))
     }
 
     /// Price the output for positions already known to satisfy this index's
     /// bounds, uniqueness, and ordering rules.
-    pub(crate) fn take_kind(&self, positions: impl ExactSizeIterator<Item = usize>) -> BufferKind {
+    pub(crate) fn take_layout(&self, positions: impl ExactSizeIterator<Item = usize>) -> IndexTakeLayout<'_> {
         let rows = positions.len();
-        let (rows, str_payload) = match &self.kind {
-            IndexKind::Str(values) => (
-                rows.saturating_add(1),
-                positions.map(|i| values.get(i).len() as u128).sum(),
-            ),
-            _ => (rows, 0),
+        let labels = match &self.kind {
+            IndexKind::Range { start, len } => TakeLabels::Range(RangeLabels::unit(*start, *len)),
+            IndexKind::IntRange(range) => TakeLabels::Range(*range),
+            IndexKind::Int64(values) => TakeLabels::Int64(values.as_slice()),
+            IndexKind::Datetime(values, tz) => TakeLabels::Datetime(values.as_slice(), tz),
+            IndexKind::Str(values) => TakeLabels::Str {
+                values,
+                payload: positions.map(|i| values.get(i).len() as u128).sum(),
+            },
         };
-        BufferKind::IndexStorage {
-            rows,
-            spare_rows: 0,
-            elem_bytes: size_of::<i64>(),
-            str_payload,
-            str_spare: 0,
-        }
+        IndexTakeLayout { name: &self.name, rows, labels }
     }
 
     /// Materialize an already-validated [`Self::validate_take`] selection from `admitted`.
@@ -717,67 +748,63 @@ impl Index {
         admitted: &mut crate::AdmittedPlan,
         slot: crate::PlanSlot,
     ) -> Result<Index> {
-        self.take_prepriced_admitted(idx, self.take_kind(idx.iter().copied()), admitted, slot)
+        Self::take_prepriced_admitted(idx, self.take_layout(idx.iter().copied()), admitted, slot)
     }
 
-    /// Materialize a validated selection using its previously computed layout.
+    /// Materialize the same positions that were used to price `layout`.
     pub(crate) fn take_prepriced_admitted(
-        &self,
         idx: &[usize],
-        kind: BufferKind,
+        layout: IndexTakeLayout<'_>,
         admitted: &mut crate::AdmittedPlan,
         slot: crate::PlanSlot,
     ) -> Result<Index> {
-        let BufferKind::IndexStorage { str_payload, .. } = kind else {
-            unreachable!("index take requires an index storage layout");
-        };
-        let (kind, order) = match &self.kind {
-            IndexKind::Range { .. } | IndexKind::IntRange(_) => {
-                let range = self.range_labels().unwrap();
+        let IndexTakeLayout { name, rows, labels } = layout;
+        let (kind, order) = match labels {
+            TakeLabels::Range(range) => {
                 let mut labels = admitted
-                    .alloc_vec::<i64>(slot, idx.len())
-                    .map_err(|_| crate::materialization::reservation_error(idx.len(), "integer index labels"))?;
+                    .alloc_vec::<i64>(slot, rows)
+                    .map_err(|_| crate::materialization::reservation_error(rows, "integer index labels"))?;
                 range.extend_at(&mut labels, idx.iter().copied());
                 let order = LabelOrder::of(labels.as_slice());
                 (IndexKind::Int64(labels.into()), order)
             }
-            IndexKind::Int64(v) => {
+            TakeLabels::Int64(v) => {
                 let mut labels = admitted
-                    .alloc_vec::<i64>(slot, idx.len())
-                    .map_err(|_| crate::materialization::reservation_error(idx.len(), "integer index labels"))?;
+                    .alloc_vec::<i64>(slot, rows)
+                    .map_err(|_| crate::materialization::reservation_error(rows, "integer index labels"))?;
                 labels.extend(idx.iter().map(|&i| v[i]));
                 let order = LabelOrder::of(labels.as_slice());
                 (IndexKind::Int64(labels.into()), order)
             }
-            IndexKind::Datetime(v, tz) => {
+            TakeLabels::Datetime(v, tz) => {
                 let mut labels = admitted
-                    .alloc_vec::<i64>(slot, idx.len())
-                    .map_err(|_| crate::materialization::reservation_error(idx.len(), "datetime index labels"))?;
+                    .alloc_vec::<i64>(slot, rows)
+                    .map_err(|_| crate::materialization::reservation_error(rows, "datetime index labels"))?;
                 labels.extend(idx.iter().map(|&i| v[i]));
                 let order = LabelOrder::ascending(labels.len());
                 (IndexKind::Datetime(labels.into(), tz.clone()), order)
             }
-            IndexKind::Str(v) => {
-                let payload = usize::try_from(str_payload)
-                    .map_err(|_| crate::materialization::reservation_error(idx.len(), "string index labels"))?;
-                let mut builder = admitted.alloc_str_builder(slot, idx.len(), 0, payload, 0)?;
+            TakeLabels::Str { values, payload } => {
+                let payload = usize::try_from(payload)
+                    .map_err(|_| crate::materialization::reservation_error(rows, "string index labels"))?;
+                let mut builder = admitted.alloc_str_builder(slot, rows, 0, payload, 0)?;
                 for &i in idx {
-                    builder.push(v.get(i));
+                    builder.push(values.get(i));
                 }
                 let taken = builder.finish();
                 let order = LabelOrder::of(&taken.cells());
                 (IndexKind::Str(taken), order)
             }
         };
-        Ok(Index::from_validated(self.name.clone(), ValidatedLabels { kind, order }))
+        Ok(Index::from_validated(name.clone(), ValidatedLabels { kind, order }))
     }
 
     pub(super) fn take_validated(&self, idx: &[usize]) -> Result<Index> {
-        let kind = self.validate_take(idx)?;
+        let layout = self.validate_take_layout(idx)?;
         let mut budget = crate::MemoryBudget::host_default();
-        let (plan, slot) = crate::MaterializationPlan::single(self.growth_role(), idx.len(), kind);
+        let (plan, slot) = crate::MaterializationPlan::single(self.growth_role(), idx.len(), layout.buffer_kind());
         let mut admitted = plan.admit(&mut budget)?;
-        let out = self.take_prepriced_admitted(idx, kind, &mut admitted, slot)?;
+        let out = Self::take_prepriced_admitted(idx, layout, &mut admitted, slot)?;
         admitted.finish();
         Ok(out)
     }
