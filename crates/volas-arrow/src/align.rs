@@ -218,13 +218,13 @@ fn key_at(a: &ArrayData, key: &DataType, i: usize) -> Result<i128, ArrowError> {
     })
 }
 
-/// The text of the present rows of a string view column (or a dictionary of one),
-/// its views read where they lie: what the column it imports into holds.
+/// Price the text of a string view column, including dictionary selections,
+/// using the same checked window reads regardless of the views' alignment.
 pub(crate) fn view_text_bytes(data: &ArrayData) -> Result<u128, ArrowError> {
     let mut text = 0u128;
     for i in 0..data.len() {
         if let Some((leaf, j)) = leaf_row(data, i)?.filter(|(leaf, j)| leaf.is_valid(*j)) {
-            // a view's first four bytes, in native order, are its length
+            // The low 32 bits of a view encode its byte length.
             text = text.saturating_add(u128::from(u128::from_ne_bytes(item::<16>(leaf, j)?) as u32));
         }
     }

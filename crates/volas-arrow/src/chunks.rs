@@ -3,23 +3,19 @@
 use arrow_array::cast::AsArray;
 use arrow_array::types::*;
 use arrow_array::{Array, ArrayRef, OffsetSizeTrait};
+use arrow_buffer::i256;
+use arrow_data::ArrayData;
 use arrow_schema::{ArrowError, DataType, TimeUnit};
 use volas_core::{
     datetime, AdmittedPlan, Buffer, BufferKind, Column, DType, PlanSlot, StrBufferBuilder,
-    Validity, ValidityBuilder, ValiditySpec,
+    TextCastCell, TextCastPrice, Validity, ValidityBuilder, ValiditySpec,
 };
+use volas_numeric::decimal;
 
-use crate::import::decimal_f64;
+use crate::align;
+use crate::import::Imported;
 use crate::refused;
 use crate::rows::{cell, dtype, valid};
-
-#[derive(Clone, Copy)]
-enum FloatSource {
-    Native,
-    Decimal128(i8),
-    Decimal256(i8),
-    Null,
-}
 
 #[derive(Clone, Copy)]
 enum IntegerSource {
@@ -49,28 +45,204 @@ enum TextSource {
     View,
 }
 
+#[derive(Clone, Copy)]
 enum Source {
-    F64(FloatSource),
+    Value(CellSource),
+    Text(TextSource),
+}
+
+#[derive(Clone, Copy)]
+enum CellSource {
+    F64,
+    Decimal128(i32),
+    Decimal256(i32),
+    Null,
     F32,
     I64(IntegerSource),
     I32,
     Instant(InstantSource),
     Bool,
-    Text(TextSource),
 }
 
 impl Source {
+    fn of(source: &DataType) -> Result<Self, ArrowError> {
+        use CellSource::*;
+        Ok(Self::Value(match dtype(source) {
+            DataType::Float64 => F64,
+            DataType::Decimal128(_, scale) => Decimal128(i32::from(*scale)),
+            DataType::Decimal256(_, scale) => Decimal256(i32::from(*scale)),
+            DataType::Null => Null,
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => Instant(InstantSource::Nanoseconds),
+            DataType::Timestamp(TimeUnit::Microsecond, _) => Instant(InstantSource::Microseconds),
+            DataType::Timestamp(TimeUnit::Millisecond, _) => Instant(InstantSource::Milliseconds),
+            DataType::Timestamp(TimeUnit::Second, _) => Instant(InstantSource::Seconds),
+            DataType::Date32 => Instant(InstantSource::Date32),
+            DataType::Date64 => Instant(InstantSource::Date64),
+            DataType::Float32 => F32,
+            DataType::Int32 => I32,
+            DataType::Boolean => Bool,
+            DataType::Utf8 => return Ok(Self::Text(TextSource::Utf8)),
+            DataType::LargeUtf8 => return Ok(Self::Text(TextSource::LargeUtf8)),
+            DataType::Utf8View => return Ok(Self::Text(TextSource::View)),
+            DataType::Int8 => I64(IntegerSource::Signed8),
+            DataType::Int16 => I64(IntegerSource::Signed16),
+            DataType::Int64 => I64(IntegerSource::Signed64),
+            DataType::UInt8 => I64(IntegerSource::Unsigned8),
+            DataType::UInt16 => I64(IntegerSource::Unsigned16),
+            DataType::UInt32 => I64(IntegerSource::Unsigned32),
+            DataType::UInt64 => I64(IntegerSource::Unsigned64),
+            other => return Err(ArrowError::NotYetImplemented(format!(
+                "volas cannot import an Arrow {other:?} column"
+            ))),
+        }))
+    }
+
     fn dtype(&self) -> DType {
         match self {
-            Self::F64(_) => DType::F64,
+            Self::Value(source) => source.dtype(),
+            Self::Text(_) => DType::Utf8,
+        }
+    }
+}
+
+impl CellSource {
+    fn dtype(self) -> DType {
+        match self {
+            Self::F64 | Self::Decimal128(_) | Self::Decimal256(_) | Self::Null => DType::F64,
             Self::F32 => DType::F32,
             Self::I64(_) => DType::I64,
             Self::I32 => DType::I32,
             Self::Instant(_) => DType::Datetime,
             Self::Bool => DType::Bool,
-            Self::Text(_) => DType::Utf8,
         }
     }
+
+    fn missing(self) -> TextCastCell {
+        match self {
+            Self::F64 | Self::Decimal128(_) | Self::Decimal256(_) | Self::Null => TextCastCell::F64(f64::NAN),
+            Self::F32 => TextCastCell::F32(f32::NAN),
+            Self::Instant(_) => TextCastCell::Datetime(datetime::NAT),
+            Self::I64(_) | Self::I32 | Self::Bool => TextCastCell::Missing,
+        }
+    }
+
+    fn text_cell(self, data: &ArrayData, i: usize) -> Result<TextCastCell, ArrowError> {
+        let Some((a, i)) = align::leaf_row(data, i)?.filter(|(a, i)| a.is_valid(*i)) else {
+            return Ok(self.missing());
+        };
+        let leaf = Bytes(a, i);
+        Ok(match self {
+            Self::F64 => TextCastCell::F64(leaf.primitive::<Float64Type, 8>(f64::from_ne_bytes)?),
+            Self::F32 => TextCastCell::F32(leaf.primitive::<Float32Type, 4>(f32::from_ne_bytes)?),
+            Self::Decimal128(scale) => TextCastCell::F64(decimal128(leaf, scale)?),
+            Self::Decimal256(scale) => TextCastCell::F64(decimal256(leaf, scale)?),
+            Self::Null => self.missing(),
+            Self::I64(width) => TextCastCell::I64(width.read(leaf, || true)?),
+            Self::I32 => TextCastCell::I32(leaf.primitive::<Int32Type, 4>(i32::from_ne_bytes)?),
+            Self::Bool => TextCastCell::Bool(align::bit(a, i)?),
+            Self::Instant(unit) => TextCastCell::Datetime(unit.read(leaf)?),
+        })
+    }
+}
+
+/// The same conversion reads either a checked byte window before admission
+/// or a validated Arrow array while writing the final column.
+trait Leaf {
+    fn primitive<P: ArrowPrimitiveType, const N: usize>(
+        self, decode: impl FnOnce([u8; N]) -> P::Native,
+    ) -> Result<P::Native, ArrowError>;
+}
+
+struct Bytes<'a>(&'a ArrayData, usize);
+
+impl Leaf for Bytes<'_> {
+    fn primitive<P: ArrowPrimitiveType, const N: usize>(
+        self, decode: impl FnOnce([u8; N]) -> P::Native,
+    ) -> Result<P::Native, ArrowError> {
+        align::item(self.0, self.1).map(decode)
+    }
+}
+
+struct Validated<'a>(&'a ArrayRef, usize);
+
+impl Leaf for Validated<'_> {
+    fn primitive<P: ArrowPrimitiveType, const N: usize>(
+        self, _decode: impl FnOnce([u8; N]) -> P::Native,
+    ) -> Result<P::Native, ArrowError> {
+        Ok(self.0.as_primitive::<P>().value(self.1))
+    }
+}
+
+impl IntegerSource {
+    fn read(self, leaf: impl Leaf, present: impl FnOnce() -> bool) -> Result<i64, ArrowError> {
+        Ok(match self {
+            Self::Signed8 => i64::from(leaf.primitive::<Int8Type, 1>(i8::from_ne_bytes)?),
+            Self::Signed16 => i64::from(leaf.primitive::<Int16Type, 2>(i16::from_ne_bytes)?),
+            Self::Signed64 => leaf.primitive::<Int64Type, 8>(i64::from_ne_bytes)?,
+            Self::Unsigned8 => i64::from(leaf.primitive::<UInt8Type, 1>(u8::from_ne_bytes)?),
+            Self::Unsigned16 => i64::from(leaf.primitive::<UInt16Type, 2>(u16::from_ne_bytes)?),
+            Self::Unsigned32 => i64::from(leaf.primitive::<UInt32Type, 4>(u32::from_ne_bytes)?),
+            Self::Unsigned64 => {
+                let v = leaf.primitive::<UInt64Type, 8>(u64::from_ne_bytes)?;
+                if v > i64::MAX as u64 && present() {
+                    return Err(ArrowError::InvalidArgumentError(format!(
+                        "Arrow UInt64 value {v} exceeds i64::MAX; volas has no unsigned \
+                         64-bit column dtype — narrow it upstream first"
+                    )));
+                }
+                v as i64
+            }
+        })
+    }
+}
+
+impl InstantSource {
+    fn read(self, leaf: impl Leaf) -> Result<i64, ArrowError> {
+        let (value, unit) = match self {
+            Self::Nanoseconds => (leaf.primitive::<TimestampNanosecondType, 8>(i64::from_ne_bytes)?, "ns"),
+            Self::Microseconds => (leaf.primitive::<TimestampMicrosecondType, 8>(i64::from_ne_bytes)?, "us"),
+            Self::Milliseconds => (leaf.primitive::<TimestampMillisecondType, 8>(i64::from_ne_bytes)?, "ms"),
+            Self::Seconds => (leaf.primitive::<TimestampSecondType, 8>(i64::from_ne_bytes)?, "s"),
+            Self::Date32 => (i64::from(leaf.primitive::<Date32Type, 4>(i32::from_ne_bytes)?), "D"),
+            Self::Date64 => (leaf.primitive::<Date64Type, 8>(i64::from_ne_bytes)?, "ms"),
+        };
+        datetime::datetime64_to_ns(value, unit, 1).map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))
+    }
+}
+
+fn decimal128(leaf: impl Leaf, scale: i32) -> Result<f64, ArrowError> {
+    let mantissa = leaf.primitive::<Decimal128Type, 16>(i128::from_ne_bytes)?;
+    decimal_f64(i256::from_i128(mantissa), scale)
+}
+
+fn decimal256(leaf: impl Leaf, scale: i32) -> Result<f64, ArrowError> {
+    let mantissa = leaf.primitive::<Decimal256Type, 32>(align::decimal256)?;
+    decimal_f64(mantissa, scale)
+}
+
+fn decimal_f64(mantissa: i256, scale: i32) -> Result<f64, ArrowError> {
+    let value = match mantissa.to_i128() {
+        Some(m) => decimal::scaled_to_f64(m, scale),
+        None => decimal::scaled_text_to_f64(&mantissa.to_string(), scale),
+    };
+    value.ok_or_else(|| ArrowError::InvalidArgumentError(format!("an Arrow decimal of scale {scale} is past the float range")))
+}
+
+/// Price a cast from unmaterialized Arrow cells. Text columns are already strings.
+pub(crate) fn text_cast_price(data: &ArrayData) -> Result<Option<TextCastPrice>, ArrowError> {
+    let Source::Value(source) = Source::of(data.data_type())? else {
+        return Ok(None);
+    };
+    let mut error = None;
+    let cells = (0..data.len()).map_while(|i| match source.text_cell(data, i) {
+        Ok(cell) => Some(cell),
+        Err(e) => {
+            error = Some(e);
+            None
+        }
+    });
+    let price = volas_core::text_cast_price(cells);
+    error.map_or(Ok(Some(price)), Err)
 }
 
 /// Final storage, computed from the stream height and each batch's logical text bytes.
@@ -82,47 +254,18 @@ pub(crate) struct Owned {
 
 impl Owned {
     pub(crate) fn plan<'a>(
-        source: &DataType, rows: usize, chunks: impl IntoIterator<Item = &'a ArrayRef>,
+        dtype: &DataType, rows: usize, chunks: impl Iterator<Item = &'a Imported>,
     ) -> Result<Self, ArrowError> {
-        let source = match dtype(source) {
-            DataType::Float64 => Source::F64(FloatSource::Native),
-            DataType::Decimal128(_, scale) => Source::F64(FloatSource::Decimal128(*scale)),
-            DataType::Decimal256(_, scale) => Source::F64(FloatSource::Decimal256(*scale)),
-            DataType::Null => Source::F64(FloatSource::Null),
-            DataType::Timestamp(TimeUnit::Nanosecond, _) => Source::Instant(InstantSource::Nanoseconds),
-            DataType::Timestamp(TimeUnit::Microsecond, _) => Source::Instant(InstantSource::Microseconds),
-            DataType::Timestamp(TimeUnit::Millisecond, _) => Source::Instant(InstantSource::Milliseconds),
-            DataType::Timestamp(TimeUnit::Second, _) => Source::Instant(InstantSource::Seconds),
-            DataType::Date32 => Source::Instant(InstantSource::Date32),
-            DataType::Date64 => Source::Instant(InstantSource::Date64),
-            DataType::Float32 => Source::F32,
-            DataType::Int32 => Source::I32,
-            DataType::Boolean => Source::Bool,
-            DataType::Utf8 => Source::Text(TextSource::Utf8),
-            DataType::LargeUtf8 => Source::Text(TextSource::LargeUtf8),
-            DataType::Utf8View => Source::Text(TextSource::View),
-            DataType::Int8 => Source::I64(IntegerSource::Signed8),
-            DataType::Int16 => Source::I64(IntegerSource::Signed16),
-            DataType::Int64 => Source::I64(IntegerSource::Signed64),
-            DataType::UInt8 => Source::I64(IntegerSource::Unsigned8),
-            DataType::UInt16 => Source::I64(IntegerSource::Unsigned16),
-            DataType::UInt32 => Source::I64(IntegerSource::Unsigned32),
-            DataType::UInt64 => Source::I64(IntegerSource::Unsigned64),
-            other => return Err(ArrowError::NotYetImplemented(format!(
-                "volas cannot import an Arrow {other:?} column"
-            ))),
-        };
-        let mut text = 0;
+        let source = Source::of(dtype)?;
+        let mut text = 0u128;
         if let Source::Text(layout) = source {
             for src in chunks {
-                text += match layout {
-                    TextSource::Utf8 => string_bytes::<i32>(src)?,
-                    TextSource::LargeUtf8 => string_bytes::<i64>(src)?,
-                    TextSource::View => (0..src.len()).filter_map(|i| cell(src, i))
-                        .filter(|(a, i)| a.is_valid(*i))
-                        .map(|(a, i)| a.as_string_view().value(i).len() as u128)
-                        .sum::<u128>(),
+                let bytes = match layout {
+                    TextSource::Utf8 => string_bytes::<i32>(src.array().expect("aligned UTF-8 offsets"))?,
+                    TextSource::LargeUtf8 => string_bytes::<i64>(src.array().expect("aligned UTF-8 offsets"))?,
+                    TextSource::View => align::view_text_bytes(&src.data())?,
                 };
+                text = text.saturating_add(bytes);
             }
         }
         Ok(Self { rows, source, text })
@@ -155,18 +298,22 @@ impl Owned {
             () => { admitted.alloc_vec(slot, rows).map_err(refused)? };
         }
         let values = match self.source {
-            Source::F64(FloatSource::Null) => {
-                let out = admitted.alloc_vec(slot, rows).map_err(|error| {
-                    ArrowError::MemoryError(format!("cannot hold {rows} missing values: {error}"))
-                })?;
-                Values::F64(out, FloatSource::Null)
-            }
-            Source::F64(layout) => Values::F64(values!(), layout),
-            Source::F32 => Values::F32(values!()),
-            Source::I64(layout) => Values::I64(values!(), layout),
-            Source::I32 => Values::I32(values!()),
-            Source::Instant(layout) => Values::Instant(values!(), layout),
-            Source::Bool => Values::Bool(values!()),
+            Source::Value(source) => match source {
+                CellSource::Null => {
+                    let out = admitted.alloc_vec(slot, rows).map_err(|error| {
+                        ArrowError::MemoryError(format!("cannot hold {rows} missing values: {error}"))
+                    })?;
+                    Values::Null(out)
+                }
+                CellSource::F64 => Values::F64(values!()),
+                CellSource::Decimal128(scale) => Values::Decimal128(values!(), scale),
+                CellSource::Decimal256(scale) => Values::Decimal256(values!(), scale),
+                CellSource::F32 => Values::F32(values!()),
+                CellSource::I64(layout) => Values::I64(values!(), layout),
+                CellSource::I32 => Values::I32(values!()),
+                CellSource::Instant(layout) => Values::Instant(values!(), layout),
+                CellSource::Bool => Values::Bool(values!()),
+            },
             Source::Text(layout) => {
                 let bytes = addressable_text(rows, self.text)?;
                 let out = admitted.alloc_str_builder(slot, rows, 0, bytes, 0).map_err(refused)?;
@@ -209,7 +356,10 @@ fn string_bytes<O: OffsetSizeTrait>(s: &ArrayRef) -> Result<u128, ArrowError> {
 }
 
 enum Values {
-    F64(Vec<f64>, FloatSource),
+    F64(Vec<f64>),
+    Null(Vec<f64>),
+    Decimal128(Vec<f64>, i32),
+    Decimal256(Vec<f64>, i32),
     F32(Vec<f32>),
     I64(Vec<i64>, IntegerSource),
     I32(Vec<i32>),
@@ -260,46 +410,17 @@ impl Writer {
                 }
             }};
         }
-        macro_rules! integer {
-            ($out:ident, $ty:ty) => {
-                values!($out, $ty, |a: &arrow_array::PrimitiveArray<$ty>, i| a.value(i) as i64, 0)
-            };
-        }
-        macro_rules! instant {
-            ($out:ident, $ty:ty, $unit:expr) => {{
-                for i in 0..src.len() {
-                    $out.push(match cell(src, i) {
-                        Some((a, i)) if a.is_valid(i) => {
-                            datetime::datetime64_to_ns(a.as_primitive::<$ty>().value(i) as i64, $unit, 1)
-                                .map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))?
-                        }
-                        _ => datetime::NAT,
-                    });
-                }
-            }};
-        }
         match &mut self.values {
-            Values::F64(out, FloatSource::Native) => float!(out, Float64Type, f64::NAN),
+            Values::F64(out) => float!(out, Float64Type, f64::NAN),
             Values::F32(out) => float!(out, Float32Type, f32::NAN),
             Values::I64(out, IntegerSource::Signed64) => native!(out, Int64Type),
             Values::I32(out) => native!(out, Int32Type),
-            Values::I64(out, IntegerSource::Signed8) => integer!(out, Int8Type),
-            Values::I64(out, IntegerSource::Signed16) => integer!(out, Int16Type),
-            Values::I64(out, IntegerSource::Unsigned8) => integer!(out, UInt8Type),
-            Values::I64(out, IntegerSource::Unsigned16) => integer!(out, UInt16Type),
-            Values::I64(out, IntegerSource::Unsigned32) => integer!(out, UInt32Type),
-            Values::I64(out, IntegerSource::Unsigned64) => {
+            Values::I64(out, width) => {
                 for i in 0..src.len() {
-                    let Some((a, i)) = cell(src, i) else { out.push(0); continue; };
-                    let a = a.as_primitive::<UInt64Type>();
-                    let v = a.value(i);
-                    if a.is_valid(i) && v > i64::MAX as u64 {
-                        return Err(ArrowError::InvalidArgumentError(format!(
-                            "Arrow UInt64 value {v} exceeds i64::MAX; volas has no unsigned \
-                             64-bit column dtype — narrow it upstream first"
-                        )));
-                    }
-                    out.push(v as i64);
+                    out.push(match cell(src, i) {
+                        Some((a, i)) => width.read(Validated(a, i), || a.is_valid(i))?,
+                        None => 0,
+                    });
                 }
             }
             Values::Bool(out) => {
@@ -309,29 +430,12 @@ impl Writer {
                     out.extend(src.as_boolean().values().iter());
                 }
             }
-            Values::Instant(out, InstantSource::Nanoseconds) => instant!(out, TimestampNanosecondType, "ns"),
-            Values::Instant(out, InstantSource::Microseconds) => instant!(out, TimestampMicrosecondType, "us"),
-            Values::Instant(out, InstantSource::Milliseconds) => instant!(out, TimestampMillisecondType, "ms"),
-            Values::Instant(out, InstantSource::Seconds) => instant!(out, TimestampSecondType, "s"),
-            Values::Instant(out, InstantSource::Date32) => instant!(out, Date32Type, "D"),
-            Values::Instant(out, InstantSource::Date64) => instant!(out, Date64Type, "ms"),
-            Values::F64(out, source @ (FloatSource::Decimal128(_) | FloatSource::Decimal256(_))) => {
-                for row in 0..src.len() {
-                    let value = match cell(src, row).filter(|(a, i)| a.is_valid(*i)) {
-                        Some((a, i)) => match *source {
-                            FloatSource::Decimal128(scale) => {
-                                let mantissa = arrow_buffer::i256::from_i128(a.as_primitive::<Decimal128Type>().value(i));
-                                decimal_f64(mantissa, i32::from(scale))?
-                            }
-                            FloatSource::Decimal256(scale) => decimal_f64(a.as_primitive::<Decimal256Type>().value(i), i32::from(scale))?,
-                            FloatSource::Native | FloatSource::Null => unreachable!(),
-                        },
-                        None => f64::NAN,
-                    };
-                    out.push(value);
-                }
+            Values::Instant(out, unit) => {
+                copy_present(out, src, datetime::NAT, |leaf| unit.read(leaf))?;
             }
-            Values::F64(out, FloatSource::Null) => out.resize(out.len() + src.len(), f64::NAN),
+            Values::Decimal128(out, scale) => copy_present(out, src, f64::NAN, |leaf| decimal128(leaf, *scale))?,
+            Values::Decimal256(out, scale) => copy_present(out, src, f64::NAN, |leaf| decimal256(leaf, *scale))?,
+            Values::Null(out) => out.resize(out.len() + src.len(), f64::NAN),
             Values::Text(out, TextSource::Utf8) => strings::<i32>(out, src)?,
             Values::Text(out, TextSource::LargeUtf8) => strings::<i64>(out, src)?,
             Values::Text(out, TextSource::View) => {
@@ -353,7 +457,9 @@ impl Writer {
         let validity = self.validity.map_or_else(Validity::dense, ValidityBuilder::finish);
         // Values and validity always advance by the same number of rows, from one plan.
         match self.values {
-            Values::F64(out, _) => Column::from_f64_buffer(Buffer::from_vec(out)),
+            Values::F64(out) | Values::Null(out) | Values::Decimal128(out, _) | Values::Decimal256(out, _) => {
+                Column::from_f64_buffer(Buffer::from_vec(out))
+            }
             Values::F32(out) => Column::from_f32_buffer(Buffer::from_vec(out)),
             Values::Instant(out, _) => Column::from_datetime_buffer(Buffer::from_vec(out)),
             Values::I64(out, _) => Column::from_i64_buffer(Buffer::from_vec(out), validity).expect("planned validity"),
@@ -362,6 +468,18 @@ impl Writer {
             Values::Text(out, _) => Column::from_str_buffer(out.finish(), validity).expect("planned validity"),
         }
     }
+}
+
+fn copy_present<T: Copy>(
+    out: &mut Vec<T>, src: &ArrayRef, missing: T, mut read: impl FnMut(Validated<'_>) -> Result<T, ArrowError>,
+) -> Result<(), ArrowError> {
+    for i in 0..src.len() {
+        out.push(match cell(src, i).filter(|(a, i)| a.is_valid(*i)) {
+            Some((a, i)) => read(Validated(a, i))?,
+            None => missing,
+        });
+    }
+    Ok(())
 }
 
 fn addressable_text(len: usize, bytes: u128) -> Result<usize, ArrowError> {

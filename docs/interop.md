@@ -287,10 +287,11 @@ buffer to 8 bytes, so a memory-mapped `string_view`, `decimal128` or `decimal256
 column can start 8 bytes past a 16-byte boundary. Such a column imports, through
 `__arrow_c_array__` and `__arrow_c_stream__` alike, with `copy=False` or `copy=True`.
 volas reads its views or decimal values in place only on a 16-byte boundary, so it
-first copies the array's window of that buffer — 16 bytes a view or `decimal128`
-cell, 32 a `decimal256` cell, never the cells outside the window — counted in the
-memory budget below together with the column they convert into, and released once
-that column is built. A buffer below Arrow's alignment (`int32` keys or offsets off a
+first copies the array's window of that buffer. Each view or `decimal128` cell
+uses 16 bytes, and each `decimal256` cell uses 32 bytes. The import releases the
+alignment copies after writing the batch to the final columns. The memory budget
+includes the final column storage and the largest total of alignment copies held
+by any one batch. A buffer below Arrow's alignment (`int32` keys or offsets off a
 4-byte boundary; 8-byte items, views or decimals off an 8-byte one) is malformed:
 `ValueError` names the buffer and the rule, for example `the views buffer is not
 aligned to 8 bytes (Arrow aligns a buffer to the width of its items, at most 8 bytes)`.
@@ -311,9 +312,10 @@ raises `ValueError` naming the size (`the Arrow import would materialize N bytes
 lowers it to `n` bytes; a larger `n` does not raise it. An allocation within the
 budget that the host still refuses raises `ValueError` too.
 
-A multi-batch import reads and retains the producer's buffers while it computes the
-total. After admission it copies each batch directly into the final columns and
-releases that batch's producer buffers.
+A multi-batch import reads and retains the producer's existing buffers while it
+computes the materialization peak. Those buffers are already allocated by the
+producer. After admission the import allocates the final columns, then aligns,
+validates and writes each batch and releases its buffers before processing the next.
 
 **What the producer guarantees.** Each buffer really holds the bytes that the array's
 `length` and `offset`, its string offsets and its string view sizes declare. An array
