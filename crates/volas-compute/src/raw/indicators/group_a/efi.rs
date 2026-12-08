@@ -36,7 +36,8 @@ fn efi_run(close: &[f64], volume: &[f64], n: usize, forces: &mut Vec<f64>, mut e
     if maximum >= f64::INFINITY.to_bits() {
         volas_numeric::algebra::settle(forces, 1, |i| efi_force(close[i], close[i - 1], volume[i]));
     }
-    let (seed, mut ema) = codec.start(forces)?;
+    let (seed, mut ema) = codec.start(forces.get(1..)?)?;
+    let seed = seed + 1;
     if !ema.value().is_finite() {
         ema = efi_wide_seed(close, volume, &forces[..=seed], n);
     }
@@ -52,15 +53,13 @@ fn efi_run(close: &[f64], volume: &[f64], n: usize, forces: &mut Vec<f64>, mut e
 fn efi_wide_seed(close: &[f64], volume: &[f64], forces: &[f64], n: usize) -> Smoothed {
     let mut sum = Wide::of(0.0);
     for (i, &force) in forces.iter().enumerate().skip(1) {
-        if !force.is_nan() {
-            sum = sum + efi_wide_force(close[i], close[i - 1], volume[i], force);
-        }
+        sum = sum + efi_wide_force(close[i], close[i - 1], volume[i], force);
     }
     Smoothed::from_wide(sum / n as f64)
 }
 
 #[inline(always)]
-fn efi_force(close: f64, prev: f64, volume: f64) -> f64 {
+pub(crate) fn efi_force(close: f64, prev: f64, volume: f64) -> f64 {
     let force = (close - prev) * volume;
     if force.is_nan() && volume == 0.0 && close.is_finite() && prev.is_finite() {
         // Only a finite difference that overflowed can reach this branch.
@@ -70,7 +69,7 @@ fn efi_force(close: f64, prev: f64, volume: f64) -> f64 {
     }
 }
 
-fn efi_wide_force(close: f64, prev: f64, volume: f64, force: f64) -> Wide {
+pub(crate) fn efi_wide_force(close: f64, prev: f64, volume: f64, force: f64) -> Wide {
     if force.is_finite() || ![close, prev, volume].iter().all(|x| x.is_finite()) {
         Wide::of(force)
     } else {
@@ -124,7 +123,7 @@ fn efi_state(ema: Smoothed, prev: f64, state: &mut Vec<f64>) {
 fn efi_decode<const COMPLETE: bool>(state: &[f64]) -> Option<(Smoothed, f64)> {
     let (&prev, ema) = state.split_last()?;
     if COMPLETE && !prev.is_finite() { return None; }
-    Some((Smoothed::decode_in::<COMPLETE, true>(ema)?, prev))
+    Some((Smoothed::decode_in::<true>(ema)?, prev))
 }
 
 /// Resume [`efi`] over `[from, close.len())` from its carried state.

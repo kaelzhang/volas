@@ -29,10 +29,12 @@ use std::sync::Arc;
 
 use crate::column::Column;
 use crate::error::{Result, VolasError};
+use crate::materialization::MemoryBudget;
 use crate::seeded_hash::SeededHashMap;
 use crate::index::{Index, IndexKind};
 
 use super::{admit_layout, Checkpoint, ComputedMeta, DataFrame, Directive, Reach, STALE_BY_APPEND};
+use super::generation::SourceDirectory;
 
 /// Whether a derived frame continues the source series or starts a new one.
 ///
@@ -137,7 +139,7 @@ impl FrameSlicePlan<'_> {
     /// Copy the admitted slice as a new series with the given index metadata.
     pub fn execute(self, admitted: &mut crate::AdmittedPlan, name: Option<String>, tz: crate::Tz) -> Result<DataFrame> {
         let (columns, index) = self.storage.execute(admitted)?;
-        Ok(self.source.same_schema(columns, index.with_name(name).with_tz(tz), 0))
+        self.source.same_schema(columns, index.with_name(name).with_tz(tz), 0)
     }
 }
 
@@ -181,9 +183,19 @@ impl DataFrame {
     /// no lead — the shape every derivation starts from. Row 0 of the result is at
     /// absolute position `origin`. Slice/take/reduce retain the source dtypes;
     /// coercion retires the schema identity at its checked conversion boundary.
-    pub(super) fn same_schema(&self, columns: Vec<Column>, index: impl Into<Arc<Index>>, origin: usize) -> DataFrame {
+    pub(super) fn same_schema(&self, columns: Vec<Column>, index: impl Into<Arc<Index>>, origin: usize) -> Result<DataFrame> {
         let index = index.into();
-        let height = columns.first().map_or(index.len(), |c| c.len()); // no columns: the index
+        let height = columns.first().map_or(index.len(), Column::len);
+        let end = crate::index::admit_origin(origin, height, false)?;
+        let source = SourceDirectory::new(origin..end)?;
+        Ok(self.same_schema_from_source(columns, index, origin, source))
+    }
+
+    pub(super) fn same_schema_from_source(
+        &self, columns: Vec<Column>, index: impl Into<Arc<Index>>, origin: usize, source: SourceDirectory,
+    ) -> DataFrame {
+        let index = index.into();
+        let height = columns.first().map_or(index.len(), Column::len);
         DataFrame {
             names: Arc::clone(&self.names),
             name_to_idx: Arc::clone(&self.name_to_idx),
@@ -196,6 +208,7 @@ impl DataFrame {
             stale_by: STALE_BY_APPEND,
             lead: None,
             raw_checkpoints: 0,
+            source,
         }
     }
 
@@ -259,11 +272,18 @@ impl DataFrame {
     /// derived from: a derivation maps its rows onto this frame instead
     /// ([`rows`](Self::rows)).
     pub fn view_rows(&self, start: usize, end: usize) -> Result<DataFrame> {
+        self.view_rows_with_budget(start, end, &mut MemoryBudget::host_default())
+    }
+
+    pub(super) fn view_rows_with_budget(&self, start: usize, end: usize, budget: &mut MemoryBudget) -> Result<DataFrame> {
         let start = start.min(self.height);
         let end = end.max(start).min(self.height);
-        let (columns, index) = self.slice_columns_and_index(&self.columns, start, end)?;
+        let origin = self.origin + start;
         let held_end = self.origin + end;
-        let mut df = self.same_schema(columns, index, self.origin + start);
+        let mut scope = budget.scope();
+        let source = self.source.select(origin..held_end, std::iter::empty(), &mut scope)?;
+        let (columns, index) = self.slice_columns_in_budget(&self.columns, start, end, &mut scope)?;
+        let mut df = self.same_schema_from_source(columns, index, origin, source);
         df.stale_by = self.stale_by;
         df.computed.reserve(self.computed.len());
         for (name, meta) in &self.computed {
@@ -273,6 +293,7 @@ impl DataFrame {
             df.computed.insert(name.clone(), view);
         }
         df.first_computed = self.first_computed;
+        scope.commit();
         Ok(df)
     }
 
@@ -290,7 +311,14 @@ impl DataFrame {
             let (columns, index) = self.slice_columns_and_index(&self.columns, start, end)?;
             (columns, Arc::new(index))
         };
-        let mut df = self.same_schema(columns, index, mode.origin(self, start));
+        let mut df = match mode {
+            Derivation::Continue => {
+                let origin = self.origin + start;
+                let source = self.source.select(origin..self.origin + end, std::iter::empty(), &mut MemoryBudget::host_default())?;
+                self.same_schema_from_source(columns, index, origin, source)
+            }
+            Derivation::NewSeries => self.same_schema(columns, index, 0)?,
+        };
         df.stale_by = mode.stale_by(self);
         #[cfg(debug_assertions)]
         df.debug_check();
@@ -307,42 +335,45 @@ impl DataFrame {
         self.derive_slice(start, end, Derivation::Continue)
     }
 
-    /// Materialize scratch rows for a directive and report their cost while still live.
+    /// Materialize scratch rows for a directive and report the retained column,
+    /// index buffer, and source directory bytes while they are live.
     #[doc(hidden)]
     pub fn slice_data_for_execution(
         &self, start: usize, end: usize, workspace: Option<crate::materialization::AdmittedWorkspace>, resident: u128,
     ) -> Result<(DataFrame, u128)> {
         let start = start.min(self.height);
         let end = end.max(start).min(self.height);
-        let (columns, index, bytes) = self.slice_columns_in(&self.columns, start, end, workspace, resident)?;
-        let mut frame = self.same_schema(columns, index, Derivation::Continue.origin(self, start));
+        let mut budget = match workspace {
+            Some(workspace) => workspace.memory_budget(end - start, resident)?,
+            None => {
+                let mut budget = MemoryBudget::host_default();
+                budget.charge_persistent(end - start, resident, "frame slice bytes")?;
+                budget
+            }
+        };
+        let baseline = budget.committed();
+        let origin = self.origin + start;
+        let source = self.source.select(origin..self.origin + end, std::iter::empty(), &mut budget)?;
+        let (columns, index) = self.slice_columns_in_budget(&self.columns, start, end, &mut budget)?;
+        let mut frame = self.same_schema_from_source(columns, index, origin, source);
         frame.stale_by = self.stale_by;
-        Ok((frame, bytes))
+        Ok((frame, budget.committed() - baseline))
     }
 
     fn slice_columns_and_index(&self, columns: &[Column], start: usize, end: usize) -> Result<(Vec<Column>, Index)> {
-        let (columns, index, _) = self.slice_columns_in(columns, start, end, None, 0)?;
-        Ok((columns, index))
+        self.slice_columns_in_budget(columns, start, end, &mut MemoryBudget::host_default())
     }
 
-    fn slice_columns_in(
+    fn slice_columns_in_budget(
         &self, columns: &[Column], start: usize, end: usize,
-        workspace: Option<crate::materialization::AdmittedWorkspace>, resident: u128,
-    ) -> Result<(Vec<Column>, Index, u128)> {
+        budget: &mut MemoryBudget,
+    ) -> Result<(Vec<Column>, Index)> {
         let mut mat = crate::MaterializationPlan::new("frame slice bytes", end - start);
         let plan = SliceStorage::new(columns, &self.index, start, end, &mut mat);
-        let bytes = mat.peak_bytes();
-        let mut admitted = match workspace {
-            Some(workspace) => mat.admit_in_workspace(workspace, resident)?,
-            None => {
-                let mut budget = crate::MemoryBudget::host_default();
-                budget.charge_persistent(end - start, resident, "frame slice bytes")?;
-                mat.admit(&mut budget)?
-            }
-        };
+        let mut admitted = mat.admit(budget)?;
         let (columns, index) = plan.execute(&mut admitted)?;
         admitted.finish();
-        Ok((columns, index, bytes))
+        Ok((columns, index))
     }
 
     /// Plan an owned new-series slice inside a larger materialization.
@@ -435,7 +466,7 @@ impl DataFrame {
     pub fn take(&self, positions: &[usize]) -> Result<DataFrame> {
         let index_kind = self.index.validate_take(positions)?;
         let (columns, index) = self.gather_columns_and_index(&self.columns, positions, index_kind)?;
-        Ok(self.same_schema(columns, index, 0))
+        self.same_schema(columns, index, 0)
     }
 
     fn gather_columns_and_index(
@@ -514,6 +545,10 @@ impl DataFrame {
             stale_by: mode.stale_by(self),
             lead: None,
             raw_checkpoints: 0,
+            source: match mode {
+                Derivation::Continue => self.source.select(self.origin + start..self.origin + end, std::iter::empty(), &mut crate::MemoryBudget::host_default())?,
+                Derivation::NewSeries => SourceDirectory::new(0..end - start)?,
+            },
         };
         #[cfg(debug_assertions)]
         df.debug_check();
@@ -565,6 +600,7 @@ impl DataFrame {
             stale_by: STALE_BY_APPEND,
             lead: None,
             raw_checkpoints: 0,
+            source: SourceDirectory::new(0..self.height)?,
         };
         #[cfg(debug_assertions)]
         df.debug_check();
@@ -622,6 +658,7 @@ impl DataFrame {
             df.lead = self.lead.as_ref().map(|l| l.over(&df));
             df.retrim_lead()?;
         }
+        df.source = self.source_for_selection(&df.computed, df.origin, df.height, df.lead_rows(), &mut crate::MemoryBudget::host_default())?;
         #[cfg(debug_assertions)]
         df.debug_check();
         Ok(df)

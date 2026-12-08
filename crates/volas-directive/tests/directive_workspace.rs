@@ -97,7 +97,7 @@ fn assert_values(got: &[f64], expected: &[f64], expr: &str) {
 }
 
 fn run_with_cap(frame: &DataFrame, node: &Ast, cap: u64) -> volas_core::Result<Column> {
-    execute_with_resident(frame, node, u128::from(host_memory() - cap))
+    execute_with_resident(frame, node, Default::default(), u128::from(host_memory() - cap))
 }
 
 fn stateless_ceiling(frame: &DataFrame, node: &Ast) -> u64 {
@@ -125,7 +125,7 @@ fn borrowed_operands_do_not_consume_owned_storage() {
         "trima:5", "willr:14@high,low,close", "willr:14@high,low,(close+1)",
     ] {
         let node = parse(expr).unwrap();
-        let (values, measured) = measure(|| execute(&input, &node).unwrap());
+        let (values, measured) = measure(|| execute(&input, &node, Default::default()).unwrap());
         let ceiling = stateless_ceiling(&input, &node) as u128;
         assert!(measured.peak as u128 * 100 <= ceiling * 101, "{expr}: plan {ceiling}, measured {}", measured.peak);
         assert!(ceiling * 10 <= measured.peak as u128 * 11, "{expr}: plan {ceiling}, measured {}", measured.peak);
@@ -138,7 +138,7 @@ fn borrowed_operands_do_not_consume_owned_storage() {
     assert_eq!(converted - borrowed, 3 * rows as u64 * size_of::<f64>() as u64);
     for data in [frame(0, false, None), frame(rows, false, Some(23)), frame(rows, true, Some(23))] {
         let node = parse("ema:9@(close+1)").unwrap();
-        let owned = execute(&data, &node).unwrap();
+        let owned = execute(&data, &node, Default::default()).unwrap();
         let cap = stateless_ceiling(&data, &node);
         let admitted = run_with_cap(&data, &node, cap).unwrap();
         assert_values(admitted.as_f64().unwrap(), owned.as_f64().unwrap(), "ema with a derived operand");
@@ -198,8 +198,8 @@ fn window_directives_use_admitted_scratch() {
         let derived = parse(&format!("{expr}@(close+1)")).unwrap();
         let values = close.iter().map(|value| value + 1.0).collect();
         let shifted = DataFrame::new(vec!["close".into()], vec![Column::f64(values)], None).unwrap();
-        let expected = execute(&shifted, &node).unwrap();
-        let computed = execute(&input, &derived).unwrap();
+        let expected = execute(&shifted, &node, Default::default()).unwrap();
+        let computed = execute(&input, &derived, Default::default()).unwrap();
         assert_values(computed.as_f64().unwrap(), expected.as_f64().unwrap(), expr);
     }
 }
@@ -231,13 +231,13 @@ fn kernel_working_sets_bound_the_real_peak() {
 
         let cap = DirectiveExecPlan::checkpoint_capture_peak(&data, &node) as u64;
         let mut short = MemoryBudget::with_cap(Some(cap - 1));
-        let (failed, failed_heap) = measure(|| execute_with_states_and_anchors_in(&data, &node, &mut short));
+        let (failed, failed_heap) = measure(|| execute_with_states_and_anchors_in(&data, &node, Default::default(), &mut short));
         assert!(matches!(failed, Err(VolasError::Memory(_))), "{expression}");
         assert_eq!(short.committed(), 0, "{expression}");
         assert!(failed_heap.largest < rows * size_of::<f64>(), "{expression}");
 
         let mut exact = MemoryBudget::with_cap(Some(cap));
-        let (captured, heap) = measure(|| execute_with_states_and_anchors_in(&data, &node, &mut exact));
+        let (captured, heap) = measure(|| execute_with_states_and_anchors_in(&data, &node, Default::default(), &mut exact));
         let (values, after, before, marks) = captured.unwrap();
         assert!(after.is_some() && before.is_some() && !marks.is_empty(), "{expression}");
         assert!(heap.peak as u128 * 100 <= u128::from(cap) * 101, "{expression}: peak {}, cap {cap}", heap.peak);
@@ -264,15 +264,15 @@ fn complete_short_k_checkpoints_have_measured_bounds() {
             let node = parse(expr).unwrap();
             let ceiling = u64::try_from(DirectiveExecPlan::checkpoint_capture_peak(&data, &node)).unwrap();
             let mut short = MemoryBudget::with_cap(Some(ceiling - 1));
-            let (refused, usage) = measure(|| execute_with_states_and_anchors_in(&data, &node, &mut short));
+            let (refused, usage) = measure(|| execute_with_states_and_anchors_in(&data, &node, Default::default(), &mut short));
             assert!(matches!(refused, Err(VolasError::Memory(_))), "{expr}");
             assert_eq!(short.committed(), 0);
             assert!(usage.largest < rows * size_of::<f64>());
 
             let mut exact = MemoryBudget::with_cap(Some(ceiling));
-            let (captured, heap) = measure(|| execute_with_states_and_anchors_in(&data, &node, &mut exact));
+            let (captured, heap) = measure(|| execute_with_states_and_anchors_in(&data, &node, Default::default(), &mut exact));
             let (values, after, before, points) = captured.unwrap();
-            let expected = execute(&data, &node).unwrap();
+            let expected = execute(&data, &node, Default::default()).unwrap();
             assert_values(values.as_f64().unwrap(), expected.as_f64().unwrap(), expr);
             assert!(after.is_some() && before.is_some() && !points.is_empty(), "{expr}");
             assert!(heap.live >= values.storage_bytes() as isize);
@@ -303,12 +303,12 @@ fn nonrecursive_capture_honors_uniform_width() {
         let node = parse(expression).unwrap();
         let peak = u64::try_from(DirectiveExecPlan::checkpoint_capture_peak(&data, &node)).unwrap();
         let mut short = MemoryBudget::with_cap(Some(peak - size_of::<f64>() as u64));
-        let (result, heap) = measure(|| execute_with_states_and_anchors_in(&data, &node, &mut short));
+        let (result, heap) = measure(|| execute_with_states_and_anchors_in(&data, &node, Default::default(), &mut short));
         assert!(matches!(result, Err(VolasError::Memory(_))), "{expression}");
         assert_eq!(short.committed(), 0);
         assert!(heap.largest < data.height() * size_of::<f64>(), "{expression}");
         let mut exact = MemoryBudget::with_cap(Some(peak));
-        let (values, after, before, points) = execute_with_states_and_anchors_in(&data, &node, &mut exact).unwrap();
+        let (values, after, before, points) = execute_with_states_and_anchors_in(&data, &node, Default::default(), &mut exact).unwrap();
         let values = values.as_f64().unwrap();
         assert!(values[0].is_nan() && values.last().unwrap().is_finite(), "{expression}");
         assert!(points.len() >= 2, "{expression}");

@@ -216,7 +216,7 @@ mod tests {
             let mut stream = FFI_ArrowArrayStream::new(Box::new(reader));
             let stream: *mut FFI_ArrowArrayStream = &mut stream;
             // SAFETY: a fresh stream owned by this test.
-            let options = ImportOptions { copy, max_bytes: None };
+            let options = ImportOptions { copy, ..ImportOptions::default() };
             let imported = std::panic::catch_unwind(|| unsafe { frame_from_c_stream_with(stream.cast(), options) })
                 .expect("an error, not a panic");
             let (_, cols, height) = imported.unwrap();

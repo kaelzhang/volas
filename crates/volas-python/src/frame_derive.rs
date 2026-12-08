@@ -59,11 +59,6 @@ impl RowSel {
         Self::Stride(RowStride::new(start, end.saturating_sub(start), 1))
     }
 
-    /// The rows a boolean `mask` over the visible rows selects.
-    pub(crate) fn mask(mask: &[bool]) -> RowSel {
-        RowSel::Positions(mask.iter().enumerate().filter_map(|(i, &b)| b.then_some(i)).collect())
-    }
-
     /// The positions these rows are, in order.
     pub(crate) fn positions(&self) -> PyResult<Vec<usize>> {
         match self {
@@ -180,19 +175,6 @@ impl PyDataFrame {
         let ends_forming = range.is_some_and(|(a, b)| b > a && b == view.rows());
         let tf_rule = if ends_forming { TfDerivation::Keep } else { TfDerivation::Relabel };
         self.derive_frame(inner, mode, tf_rule)
-    }
-
-    /// The visible rows a boolean `mask` over them selects ([`derive_rows`](Self::derive_rows)).
-    pub(crate) fn masked(&self, mask: &[bool]) -> PyResult<PyDataFrame> {
-        let view = self.read()?;
-        if mask.len() != view.rows() {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "boolean mask length {} != frame height {}",
-                mask.len(),
-                view.rows()
-            )));
-        }
-        self.derive_rows(&view, &RowSel::mask(mask))
     }
 }
 

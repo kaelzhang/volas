@@ -225,8 +225,8 @@ pub(super) fn relative_vigor_row[const BOUNDED: bool]::[BOUNDED](
     let mut staged = [0.0; 2 * S];
     let (n_num, rest) = staged.split_at_mut(S);
     let n_den = rest;
-    let num = kernels::sma_internal_step(n, row, |j| swma4_at(co, j), &state[..S], n_num)?;
-    let den = kernels::sma_internal_step(n, row, |j| swma4_at(hl, j), &state[S..2 * S], n_den)?;
+    let num = kernels::sma_step(n, row, |j| swma4_at(co, j), &state[..S], n_num)?;
+    let den = kernels::sma_step(n, row, |j| swma4_at(hl, j), &state[S..2 * S], n_den)?;
     next[..2 * S].copy_from_slice(&staged);
     let rvi = super::rvi::rvi_ratio([num, den], [open, high, low, close], n, row);
     if !signal {

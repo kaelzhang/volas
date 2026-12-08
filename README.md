@@ -142,7 +142,7 @@ entry below links into its guide.
 - [Quick start](https://github.com/kaelzhang/volas#quick-start)
 - [Usage](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#usage)
 - [Bounded rolling window](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#bounded-rolling-window)
-- [Copying and pickling with wire format 5](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#copying-and-pickling)
+- [Copying and pickling](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#copying-and-pickling)
 - [Top-level functions (`read_csv`, `to_datetime`, `tz_database`, …)](https://github.com/kaelzhang/volas/blob/main/docs/functions.md)
 - [Cumulation and DatetimeIndex](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md#cumulation-and-datetimeindex)
 - [TimeFrame](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md#timeframe)
@@ -238,6 +238,9 @@ df.to_numpy()                    # 2-D ndarray (rows x columns)
 
 `np.asarray(df, dtype=...)` follows the same dtype and missing-value rules as
 `df.to_numpy()`. The NumPy export allocates, so `copy=False` raises `ValueError`.
+A bare export of nullable int or bool raises `TypeError`. An ordinary float
+array merges NA and valid NaN. `to_masked_array()` preserves the two states.
+[Import and export rules](https://github.com/kaelzhang/volas/blob/main/docs/interop.md#na-and-nan-at-import-and-export)
 The default numeric matrix is `float64` and raises `TypeError` for integers outside
 `±2**53`. Use `dtype='int64'` or `dtype='object'` to keep large integers exact.
 
@@ -307,8 +310,8 @@ be one-dimensional. See the
 Python selection preserves boolean Series labels and NumPy masked-array validity.
 Whole-column assignment broadcasts a zero-dimensional NumPy masked array with
 its dtype and mask intact. Masked cells and arithmetic operands are missing
-values. A masked scalar raises when used in a comparison, as a position or
-as a timestamp, and wherever its kind has no volas dtype (complex,
+values. A masked scalar supplies a missing cell in an admitted comparison. It raises
+when used as a position or timestamp, or wherever its kind has no volas dtype (complex,
 `timedelta64`, byte strings or void), as an unmasked one does.
 With integer operands, Series floor division (`//`) keeps the integer supertype
 unless a present dividend has a present zero divisor. That pair promotes the
@@ -328,7 +331,7 @@ instant, even beyond the datetime64[ns] storage range. A NaT scalar (`pd.NaT`,
 Datetime cell text accepts `NaT` without regard to case. A NaT scalar raises
 `TypeError` in arithmetic or bitwise operations with non-datetime columns.
 See [Series bitwise operators](https://github.com/kaelzhang/volas/blob/main/docs/series-api.md#bitwise-operators).
-`isin` matches missing cells with missing probes and treats bool as `0` or `1`.
+`isin` uses distinct keys for NA and valid NaN and treats bool as `0` or `1`.
 [Missing values](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#missing-values-volasna)
 For equality and hashing, a whole-microsecond aware `Timestamp` uses its UTC `datetime` equivalent. Both folds of an ambiguous local datetime compare unequal. [Timestamp comparison](https://github.com/kaelzhang/volas/blob/main/pandas-differences/time-and-time-zones.md#datetime-is-i64-utc-epoch-nanoseconds)
 `Timestamp` rounds in its own timezone and raises `ValueError` for a skipped or

@@ -15,6 +15,9 @@
 
 mod engine;
 use engine::*;
+mod column;
+pub use column::HilbertLine;
+pub(crate) use column::HilbertActivity;
 
 /// Serialized MAMA kernel words, owned by the Hilbert family.
 pub const MAMA_STATE_LEN: usize = CORE_STATE_LEN + MamaState::WORDS;
@@ -656,7 +659,7 @@ fn mama_step(
     average.scale = carry.scale();
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct MamaState {
     mama: f64,
     fama: f64,

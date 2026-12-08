@@ -328,8 +328,7 @@ fn failed_checkpoint_header_allocation_does_not_replace_the_old_checkpoint() {
     use volas_core::dataframe::History;
 
     let mut frame = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2.0; 4])], None).unwrap();
-    frame.set_computed_column("ema", Column::f64(vec![2.0; 4]), std::sync::Arc::new(()),
-        Reach { lookback: 0, resume: 0, continuation: 0, history: History::Carried }).unwrap();
+    frame.set_computed_column("ema", Column::f64(vec![2.0; 4]), std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Carried }, std::sync::Arc::from("ema"), Default::default()).unwrap();
     frame.set_computed_checkpoint("ema", Ok(Checkpoint::with_raw(0, 0, Vec::new()))).unwrap();
     let checkpoint = Checkpoint::with_state(2, vec![-0.0].try_into().unwrap());
 
@@ -347,8 +346,7 @@ fn failed_anchor_reservations_do_not_commit_values_or_the_directory() {
 
     let make_frame = || {
         let mut frame = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2.0; 4])], None).unwrap();
-        frame.set_computed_column("ema", Column::f64(vec![2.0; 4]), std::sync::Arc::new(()),
-            Reach { lookback: 0, resume: 0, continuation: 0, history: History::Carried }).unwrap();
+        frame.set_computed_column("ema", Column::f64(vec![2.0; 4]), std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Carried }, std::sync::Arc::from("ema"), Default::default()).unwrap();
         frame.keep_computed_anchors("ema", vec![Checkpoint::with_raw(0, 0, Vec::new())]).unwrap();
         frame
     };
@@ -440,8 +438,7 @@ fn failed_raw_name_copy_preserves_the_pending_checkpoint() {
     use volas_core::{Checkpoint, Column, DataFrame, Reach, dataframe::History};
 
     let mut frame = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2.0; 4])], None).unwrap();
-    frame.set_computed_column("ema", Column::f64(vec![2.0; 4]), std::sync::Arc::new(()),
-        Reach { lookback: 0, resume: 0, continuation: 0, history: History::Carried }).unwrap();
+    frame.set_computed_column("ema", Column::f64(vec![2.0; 4]), std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Carried }, std::sync::Arc::from("ema"), Default::default()).unwrap();
     let point = Checkpoint::with_raw(0, 1, vec![("close".into(), Column::f64(vec![2.0]))]);
     frame.set_computed_pending("ema", Some(point.clone())).unwrap();
     let alias = frame.clone();
@@ -477,8 +474,7 @@ fn a_cached_word_step_snapshots_the_live_state_until_publication() {
     use volas_core::{Column, DataFrame, Reach, dataframe::History};
 
     let mut frame = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2.0; 2])], None).unwrap();
-    frame.set_computed_column("ema", Column::f64(vec![2.0; 2]), std::sync::Arc::new(()),
-        Reach { lookback: 0, resume: 0, continuation: 0, history: History::Carried }).unwrap();
+    frame.set_computed_column("ema", Column::f64(vec![2.0; 2]), std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Carried }, std::sync::Arc::from("ema"), Default::default()).unwrap();
     let tail = Column::f64(Vec::new());
     frame.publish_computed("ema", CachePublication::Rows {
         from: 2, tail: &tail, continues: false, states: CacheStates::Endpoints([Some(make_queue(1, 2.0)), Some(make_queue(1, 1.0))]),
@@ -609,8 +605,7 @@ fn a_refused_word_session_copy_keeps_the_cached_column() {
 
     let make = || {
         let mut frame = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2.0; 2])], None).unwrap();
-        frame.set_computed_column("ema", Column::f64(vec![2.0; 2]), std::sync::Arc::new(()),
-            Reach { lookback: 0, resume: 0, continuation: 0, history: History::Carried }).unwrap();
+        frame.set_computed_column("ema", Column::f64(vec![2.0; 2]), std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Carried }, std::sync::Arc::from("ema"), Default::default()).unwrap();
         frame.set_computed_states("ema", Some(vec![2.0; 37]), Some(vec![1.0; 37])).unwrap();
         frame.append(&DataFrame::new(vec!["close".into()], vec![Column::f64(vec![3.0])], None).unwrap()).unwrap();
         frame

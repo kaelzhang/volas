@@ -3,21 +3,10 @@
 //! also carry their latest output. ADXR carries the trailing ADX window.
 
 use super::*;
-use crate::pass::KernelCaptureLayout;
 
 const DM_WORDS: usize = ScaledState::<1>::WORDS;
 const DM_TR_WORDS: usize = ScaledState::<3>::WORDS;
 const DX_WORDS: usize = DM_TR_WORDS + 1;
-
-/// ADX fallback allocates a prefix output before the terminal kernel is framed.
-pub fn adx_fallback_layout(head_rows: usize) -> KernelCaptureLayout {
-    let output_bytes = (head_rows as u128).saturating_mul(std::mem::size_of::<f64>() as u128);
-    KernelCaptureLayout {
-        kernel_words: DX_WORDS,
-        retained_bytes: output_bytes,
-        peak_bytes: output_bytes,
-    }
-}
 
 macro_rules! dm_resume {
     ($capture:ident, $capture_with:ident, $resume:ident, $one:ident, $line:literal) => {
@@ -286,13 +275,17 @@ fn dx_decode<const COMPLETE: bool>(state: &[f64]) -> Option<(ScaledState<3>, f64
     if state.len() != DX_WORDS { return None; }
     let sums = directional_sums::<3, COMPLETE>(state)?;
     let prev = state[DM_TR_WORDS];
-    ((0.0..=100.0).contains(&prev) || (!COMPLETE && prev.is_nan())).then_some((sums, prev))
+    directional_index::<COMPLETE>(prev).then_some((sums, prev))
 }
 fn adxr_decode<const COMPLETE: bool>(period: usize, state: &[f64]) -> Option<(ScaledState<3>, &[f64])> {
     if adxr_state_len(period) != Some(state.len()) { return None; }
     let sums = directional_sums::<3, COMPLETE>(state)?;
     let win = &state[DM_TR_WORDS..];
-    win.iter().all(|w| (0.0..=100.0).contains(w) || (!COMPLETE && w.is_nan())).then_some((sums, win))
+    win.iter().copied().all(directional_index::<COMPLETE>).then_some((sums, win))
+}
+
+fn directional_index<const COMPLETE: bool>(value: f64) -> bool {
+    (0.0..=100.0).contains(&value) || (!COMPLETE && value.is_nan())
 }
 
 #[doc(hidden)]

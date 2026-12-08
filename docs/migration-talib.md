@@ -73,15 +73,12 @@ part of the frame.
 
 ## Missing rows
 
-A NaN in the middle of the input is where the two libraries part ways for a
-recursive indicator (EMA, MACD, RSI, ATR, ADX, OBV, SAR, the Hilbert transform, …).
-TA-Lib carries the NaN into every later output. volas skips the row: it outputs NaN
-there and continues the recursion from the last complete row, exactly as if the row
-had been deleted. A finite-window indicator differs too: TA-Lib's MAX / MIN / WILLR /
-AROON step over a NaN inside their window, and its candlestick patterns carry one bad
-candle into every later decision; volas is NaN exactly while the window holds the bad
-row. See [Missing and non-finite inputs](indicator-inputs.md#missing-and-non-finite-inputs)
-for the full rule.
+Convert absent values to `None` or `volas.NA` to represent gaps. With the
+default observation clock, recursive indicators emit NA on gap rows and resume
+from the preceding observation. Valid NaN participates by default. A rolling
+indicator can recover when it leaves the window, and a recursive indicator can
+carry the NaN forward. Use `nan_policy="omit"` to treat valid NaN as a gap.
+[Indicator input rules](indicator-inputs.md#missing-and-non-finite-inputs)
 
 ## Sliding sums
 
@@ -127,8 +124,8 @@ it, the departure is deliberate and listed here.
   drops it).
 - **MACD / MACDEXT lines** are the clean fast-minus-slow difference from each average's
   own start; TA-Lib seeds them from an offset aligned to the signal line.
-- **Warm-up rows are NaN**, also for TA-Lib's integer outputs (HT_TRENDMODE, the
-  candlestick patterns) where TA-Lib writes 0.
+- **Warm-up rows are NA in volas.** TA-Lib emits zero during warm-up for
+  integer outputs such as HT_TRENDMODE and candlestick patterns.
 - **Stochastic %K lines start at their own first value.** TA-Lib delays %K to %D's first
   row; volas publishes `stoch.k`, `stochf.k` and `stochrsi.k` as soon as they are known —
   with the default arguments from row 6 instead of 8 (`stoch.k`), 4 instead of 6

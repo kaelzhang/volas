@@ -40,13 +40,13 @@ fn pvt_term_exact(close: f64, prev: f64, volume: f64, scale: f64) -> f64 {
 }
 
 #[inline(always)]
-pub(super) fn pvt_add(total: &mut Total, close: f64, prev: f64, volume: f64) {
+pub(in crate::raw::indicators) fn pvt_add(total: &mut Total, close: f64, prev: f64, volume: f64) {
     total.advance(|[total], scale| [total + pvt_term(close, prev, volume, scale)]);
 }
 
 /// Keep the ordinary multiplication order while the index and ratio fit.
 #[inline(always)]
-pub(super) fn index_advance(index: Wide, close: f64, prev: f64) -> Wide {
+pub(in crate::raw::indicators) fn index_advance(index: Wide, close: f64, prev: f64) -> Wide {
     let ratio = close / prev;
     let current = index.value();
     if close == 0.0 || prev == 0.0 || !close.is_finite() || !prev.is_finite()

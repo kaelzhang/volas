@@ -94,7 +94,7 @@ fn batch(column: ArrayData) -> ArrayData {
     }
 }
 
-const COPY: ImportOptions = ImportOptions { copy: true, max_bytes: None };
+const COPY: ImportOptions = ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: true, max_bytes: None };
 
 fn schema(format: &str) -> FFI_ArrowSchema {
     FFI_ArrowSchema::try_new(format, vec![], None).unwrap()

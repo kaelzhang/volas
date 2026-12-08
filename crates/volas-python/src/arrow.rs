@@ -11,7 +11,10 @@ use volas_arrow::{
     check_column_request, check_frame_request, column_from_c_capsules_with, column_to_c_data, column_to_c_schema, frame_from_c_stream_with,
     frame_to_c_stream, ArrowError, ArrowInput, ImportOptions,
 };
-use volas_core::Column;
+use volas_core::{BufferKind, Column, DType, FloatNaNMode, ValiditySpec};
+
+use crate::frame_input::ColumnBudget;
+use crate::materializes::Materializes;
 
 const ARRAY_NAME: &CStr = c"arrow_array";
 const SCHEMA_NAME: &CStr = c"arrow_schema";
@@ -40,14 +43,15 @@ impl<'py> FromPyObject<'_, 'py> for MaxBytes {
     }
 }
 
-pub(crate) fn arrow_err(e: impl std::fmt::Display) -> PyErr {
-    PyValueError::new_err(format!("Arrow C-Data interface error: {e}"))
-}
-
-fn export_err(error: ArrowError) -> PyErr {
+pub(crate) fn arrow_err(error: ArrowError) -> PyErr {
     match error {
+        ArrowError::ExternalError(error) => match error.downcast::<volas_core::VolasError>() {
+            Ok(error) => crate::pyerr(*error),
+            Err(error) => PyValueError::new_err(format!("Arrow C-Data interface error: {error}")),
+        },
         ArrowError::MemoryError(message) => PyMemoryError::new_err(message),
-        other => arrow_err(other),
+        ArrowError::NotYetImplemented(message) => PyTypeError::new_err(message),
+        other => PyValueError::new_err(format!("Arrow C-Data interface error: {other}")),
     }
 }
 
@@ -73,10 +77,30 @@ pub(crate) fn column_c_array<'py>(
         // the check only reads it.
         unsafe { check_column_request(requested_schema(requested)?, col.dtype()) }.map_err(arrow_err)?;
     }
-    let (array, schema) = column_to_c_data(col).map_err(export_err)?;
+    let (array, schema) = column_to_c_data(col).map_err(arrow_err)?;
     let schema_cap = PyCapsule::new_with_value(py, schema, SCHEMA_NAME)?;
     let array_cap = PyCapsule::new_with_value(py, array, ARRAY_NAME)?;
     PyTuple::new(py, [schema_cap.into_any(), array_cap.into_any()])
+}
+
+#[pyclass(frozen)]
+struct ArrowColumn {
+    column: Column,
+}
+
+#[pymethods]
+impl ArrowColumn {
+    #[pyo3(signature = (requested_schema = None))]
+    fn __arrow_c_array__<'py>(
+        &self, py: Python<'py>, requested_schema: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyTuple>> {
+        column_c_array(py, &self.column, requested_schema)
+    }
+}
+
+pub(crate) fn column_to_pyarrow<'py>(py: Python<'py>, column: &Column) -> PyResult<Bound<'py, PyAny>> {
+    let source = Bound::new(py, ArrowColumn { column: column.clone() })?;
+    py.import("pyarrow")?.call_method1("array", (source,))
 }
 
 /// Build a `Column` from any object exposing the `__arrow_c_array__` protocol
@@ -87,16 +111,102 @@ pub(crate) fn column_from_arrow_obj(obj: &Bound<'_, PyAny>, options: ImportOptio
     }
     // Supplying a ChunkedArray as a table column only creates metadata.
     // The stream importer budgets and materializes all its batches together.
-    if let Some(pa) = crate::array_like::loaded_module(obj.py(), "pyarrow")? {
-        if obj.is_instance(&pa.getattr("ChunkedArray")?)? {
-            let fields = PyDict::new(obj.py());
-            fields.set_item("values", obj)?;
-            let table = pa.call_method1("table", (fields,))?;
-            let (_, mut columns, _) = frame_from_arrow_obj(&table, options)?;
-            return columns.pop().ok_or_else(|| PyTypeError::new_err("expected one Arrow column"));
-        }
+    if let Some(pa) = chunked_array_module(obj)? {
+        let fields = PyDict::new(obj.py());
+        fields.set_item("values", obj)?;
+        let table = pa.call_method1("table", (fields,))?;
+        let (_, mut columns, _) = frame_from_arrow_obj(&table, options)?;
+        return columns.pop().ok_or_else(|| PyTypeError::new_err("expected one Arrow column"));
     }
     Err(PyTypeError::new_err("expected an object with __arrow_c_array__ or a pyarrow.ChunkedArray"))
+}
+
+pub(crate) fn chunked_array_module<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyModule>>> {
+    let Some(pa) = crate::array_like::loaded_module(obj.py(), "pyarrow")? else { return Ok(None); };
+    Ok(obj.is_instance(&pa.getattr("ChunkedArray")?)?.then_some(pa))
+}
+
+/// Price the owned column and the largest chunk's alignment workspace before
+/// the frame starts building. Text payload is priced by the same reader as the
+/// import, including repeated dictionary values and sliced offsets.
+pub(crate) fn owned_column_budget(obj: &Bound<'_, PyAny>, mode: FloatNaNMode) -> PyResult<ColumnBudget> {
+    let rows = obj.len()?;
+    let arrow_type = obj.getattr("type")?;
+    let materializes = arrow_materializes(&arrow_type)?;
+    let options = ImportOptions { copy: true, max_bytes: None, nan_to_na: mode };
+    if let Some(method) = obj.getattr_opt("__arrow_c_array__")? {
+        let input = arrow_input(&method)?;
+        if input.rows() != rows {
+            return Err(PyValueError::new_err("Arrow array length differs from its capsule"));
+        }
+        let (peak, retained) = input.import_bytes(options).map_err(arrow_err)?;
+        return Ok(ColumnBudget::owned(rows, peak, retained, materializes));
+    }
+
+    let chunks = obj.getattr("num_chunks")?.extract::<usize>()?;
+    let dtype = materializes.dtype();
+    let dictionary_text = dtype == Some(DType::Utf8) && obj.py().import("pyarrow")?.getattr("types")?
+        .call_method1("is_dictionary", (&arrow_type,))?.is_truthy()?;
+    let dense_bytes = |dtype, rows| match dtype {
+        DType::Utf8 => BufferKind::StrColumn {
+            rows, spare_rows: 0, payload_bytes: 0, spare_bytes: 0, validity: ValiditySpec::None,
+        }.bytes(),
+        dtype => crate::pandas_buffers::fixed_bytes(dtype, rows, false),
+    };
+    let mut payload = 0_u128;
+    let mut scratch = 0;
+    let mut nullable = false;
+    for i in 0..chunks {
+        let chunk = obj.call_method1("chunk", (i,))?;
+        if chunk.len()? == 0 {
+            continue;
+        }
+        let input = arrow_input(&chunk.getattr("__arrow_c_array__")?)?;
+        let (peak, retained) = input.import_bytes(options).map_err(arrow_err)?;
+        scratch = scratch.max(peak.saturating_sub(retained));
+        let extra = dtype.map_or(retained, |dtype| retained.saturating_sub(dense_bytes(dtype, input.rows())));
+        match dtype {
+            Some(DType::Utf8) if !dictionary_text => {
+                let has_nulls = chunk.getattr("null_count")?.extract::<usize>()? != 0;
+                let chunk_mask = if has_nulls { ValiditySpec::Bitmap { rows: input.rows() }.bytes() } else { 0 };
+                payload = payload.saturating_add(extra.saturating_sub(chunk_mask));
+                nullable |= has_nulls;
+            }
+            Some(DType::Utf8) | None => {
+                // Dictionary keys can refer to null values even if the key bitmap
+                // is dense. Keep any per-chunk validity in the upper bound.
+                payload = payload.saturating_add(extra);
+                nullable = true;
+            }
+            Some(_) => nullable |= extra != 0,
+        }
+    }
+    let values = dtype.map_or(0, |dtype| dense_bytes(dtype, rows));
+    let mask = if nullable { ValiditySpec::Bitmap { rows }.bytes() } else { 0 };
+    let retained = values.saturating_add(payload).saturating_add(mask);
+    Ok(ColumnBudget::owned(rows, retained.saturating_add(scratch), retained, materializes))
+}
+
+pub(crate) fn arrow_materializes(dtype: &Bound<'_, PyAny>) -> PyResult<Materializes> {
+    let mut dtype = dtype.clone();
+    let types = dtype.py().import("pyarrow")?.getattr("types")?;
+    while types.call_method1("is_dictionary", (&dtype,))?.is_truthy()? {
+        dtype = dtype.getattr("value_type")?;
+    }
+    for (predicate, output) in [
+        ("is_timestamp", DType::Datetime), ("is_date", DType::Datetime),
+        ("is_boolean", DType::Bool), ("is_int32", DType::I32), ("is_integer", DType::I64),
+        ("is_float32", DType::F32), ("is_float64", DType::F64), ("is_decimal", DType::F64),
+        ("is_null", DType::F64), ("is_string", DType::Utf8), ("is_large_string", DType::Utf8),
+    ] {
+        if types.call_method1(predicate, (&dtype,))?.is_truthy()? {
+            return Ok(Materializes::To(output));
+        }
+    }
+    if dtype.str()?.to_str()? == "string_view" {
+        return Ok(Materializes::To(DType::Utf8));
+    }
+    Ok(Materializes::Undecided)
 }
 
 pub(crate) fn column_from_arrow_method(method: &Bound<'_, PyAny>, options: ImportOptions) -> PyResult<Column> {
@@ -147,7 +257,7 @@ pub(crate) fn frame_c_stream<'py>(
         // the check only reads it.
         unsafe { check_frame_request(requested_schema(requested)?, names, cols) }.map_err(arrow_err)?;
     }
-    PyCapsule::new_with_value(py, frame_to_c_stream(names, cols, height).map_err(export_err)?, STREAM_NAME)
+    PyCapsule::new_with_value(py, frame_to_c_stream(names, cols, height).map_err(arrow_err)?, STREAM_NAME)
 }
 
 /// `(names, columns, height)` from any object exposing `__arrow_c_stream__` (a pyarrow

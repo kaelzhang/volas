@@ -38,7 +38,7 @@ fn an_expansion_past_what_the_host_holds_is_an_import_error() {
     ];
     for column in columns {
         for copy in [false, true] {
-            let error = volas_arrow::column_from_arrow_with(&column, ImportOptions { copy, max_bytes: None }).unwrap_err().to_string();
+            let error = volas_arrow::column_from_arrow_with(&column, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy, max_bytes: None }).unwrap_err().to_string();
             assert!(error.contains("cannot reserve 2048 strings of 2147483648 bytes"), "{error}");
         }
     }
@@ -54,7 +54,7 @@ fn an_expansion_past_what_the_host_holds_is_an_import_error() {
 fn a_null_column_the_host_refuses_is_an_import_error() {
     let column: ArrayRef = Arc::new(NullArray::new(1 << 28));
     for copy in [false, true] {
-        let error = volas_arrow::column_from_arrow_with(&column, ImportOptions { copy, max_bytes: None }).unwrap_err().to_string();
+        let error = volas_arrow::column_from_arrow_with(&column, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy, max_bytes: None }).unwrap_err().to_string();
         assert!(error.contains("cannot hold 268435456 missing values"), "{error}");
     }
 }
@@ -71,7 +71,7 @@ fn an_expansion_past_a_32_bit_address_space_is_counted_exactly() {
         Arc::new(DictionaryArray::try_new(keys(), Arc::new(StringViewArray::from(vec![long.as_str()]))).unwrap()),
     ];
     for column in columns {
-        let error = volas_arrow::column_from_arrow_with(&column, ImportOptions { copy: false, max_bytes: Some(1) }).unwrap_err().to_string();
+        let error = volas_arrow::column_from_arrow_with(&column, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: false, max_bytes: Some(1) }).unwrap_err().to_string();
         assert!(error.contains("would materialize 4296049176 bytes, over max_bytes=1"), "{error}");
     }
 }

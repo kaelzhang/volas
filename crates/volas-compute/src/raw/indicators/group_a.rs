@@ -154,7 +154,7 @@ fn dpo_row(
     }
     match slide.row_with_recovery(Order::AddDrop, n, row, |j| {
         let x = close[j];
-        ([x], !missing::is_missing(x))
+        ([x], !missing::is_nan(x))
     }, |_| {
         let wide = dpo_wide_sum(wide, close, n, row);
         wide.csum_states()
@@ -258,11 +258,11 @@ pub fn cmf_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f
         }
     }
     let mut b = states.with_resident(live + flow_bytes, |states| states.child());
-    let (sum_vol, volume_finite) = super::sum_source_pass_with_finiteness(volume, n, origin, &mut b);
+    let (sum_vol, volume_finite) = super::sum_pass_with_finiteness(volume, n, origin, &mut b);
     if sum_vol.len() != rows { states.adopt_errors(&[&b]); return Vec::new(); }
     let volume_bytes = sum_vol.capacity() as u128 * 8;
     let mut a = states.with_resident(live + flow_bytes + volume_bytes.max(b.resident_bytes()), |states| states.child());
-    let (mut sum_mfv, flow_finite) = super::sum_internal_pass_with_finiteness(&flow, n, origin, &mut a);
+    let (mut sum_mfv, flow_finite) = super::sum_pass_with_finiteness(&flow, n, origin, &mut a);
     drop(flow);
     if sum_mfv.len() != rows { states.adopt_errors(&[&a, &b]); return Vec::new(); }
     let captured = std::cell::Cell::new((0, 0));
@@ -304,30 +304,6 @@ pub fn cmf_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f
 #[doc(hidden)]
 pub fn cmf_workset(rows: usize) -> crate::raw::KernelWorkset {
     crate::raw::KernelWorkset::with_scratch::<f64>(rows, rows.saturating_mul(2))
-}
-
-/// At the kernel peak, the result and two scratch columns coexist with both
-/// component snapshots and the initial parent arena. Composition drops the
-/// money-flow terms before the parent arena reaches its final capacity.
-#[doc(hidden)]
-pub fn cmf_capture_layout(rows: usize, marks: usize) -> crate::pass::KernelCaptureLayout {
-    use crate::pass::{KernelCaptureLayout, KernelPoints};
-    let workset = cmf_workset(rows);
-    let (arena, composition) = KernelPoints::reserved_capture_bytes(marks, CMF_STATE_WORDS);
-    let (child_arena, child_growth) = crate::pass::capture_arena_bytes(marks, super::SUM_STATE);
-    let word = size_of::<f64>() as u128;
-    let mark_copies = 2 * marks as u128 * size_of::<usize>() as u128;
-    let child_endpoints = 4 * super::SUM_STATE as u128 * word;
-    let parent_endpoints = 2 * CMF_STATE_WORDS as u128 * word;
-    let children = child_arena + child_growth + child_endpoints + mark_copies;
-    let before_compose = workset.peak_bytes + children + arena;
-    let composing = 2 * workset.retained_bytes + children + composition + parent_endpoints
-        + 2 * size_of::<crate::pass::KernelCursor<'_>>() as u128;
-    KernelCaptureLayout {
-        kernel_words: CMF_STATE_WORDS,
-        retained_bytes: workset.retained_bytes + arena + parent_endpoints,
-        peak_bytes: before_compose.max(composing),
-    }
 }
 
 #[inline]
@@ -420,7 +396,7 @@ pub fn chop_with_fact(high: &[f64], low: &[f64], close: &[f64], n: usize, origin
             | (ratio.abs() < f64::MIN_POSITIVE);
         *total = std::hint::select_unpredictable(recover, f64::INFINITY, ratio);
     }
-    if missing::holds_missing(ready) {
+    if volas_core::missing::any_nonfinite(ready) {
         chop_finish_wide([high, low, close], &tr, [&hh, &ll], n, denom, ready);
     } else {
         for ratio in ready {
@@ -523,7 +499,8 @@ pub use crsi::*;
 pub use efi::*;
 pub use mass_index::*;
 pub use tsi::*;
-use trends::{index_advance, pvt_add, pvt_term};
+pub(super) use trends::{index_advance, pvt_add};
+use trends::pvt_term;
 
 // --- state-carry (append O(new rows) + bit-exact slice continuation) ----------
 //
@@ -772,10 +749,10 @@ pub(crate) fn cmf_step_in(
     let bars = [high, low, close, volume];
     let scratch = std::cell::OnceCell::new();
     let budget = || crate::window::scratch::lazy_sum_recovery(&scratch, n, workspace, resident);
-    let Some(flow) = super::math_ops::try_sum_row_with_terms::<true>(
+    let Some(flow) = super::math_ops::try_sum_row_with_terms(
         n, row, |j| mfv_in(bars, j, budget), &state[..S], n_mfv, budget,
     )? else { return Ok(None); };
-    let Some(vol) = super::try_sum_row_in::<false>(n, row, |j| {
+    let Some(vol) = super::try_sum_row_in(n, row, |j| {
         #[cfg(test)]
         volas_numeric::exact::work::count_statistic_work(1);
         volume[j]
@@ -815,7 +792,7 @@ pub fn dpo_step(close: &[f64], n: usize, row: usize, state: &[f64], next: &mut [
         return None;
     }
     let (slide, mut wide) = decode_dpo_state(n, row, state)?;
-    let mut slide = slide.counting(crate::guard::Order::AddDrop, n, row, |j| !missing::is_missing(close[j]))?;
+    let mut slide = slide.counting(crate::guard::Order::AddDrop, n, row, |j| !missing::is_nan(close[j]))?;
     let value = dpo_row(&mut slide, close, n, n / 2 + 1, row, &mut wide);
     write_dpo_state(&slide, &mut wide, next);
     Some(value)
@@ -852,7 +829,7 @@ fn kst_row[const COMPLETE: bool]::[COMPLETE](close: &[f64], row: usize, state: &
     let mut r = [0.0; 4];
     for (k, (roc, sma)) in KST_LEGS.into_iter().enumerate() {
         let (s, n) = (&state[k * S..(k + 1) * S], &mut staged[k * S..(k + 1) * S]);
-        r[k] = kernels::sma_internal_step(sma, row, |j| super::momentum::unguarded_roc::<COMPLETE>(close, roc, j), s, n)?;
+        r[k] = kernels::sma_step(sma, row, |j| super::momentum::unguarded_roc::<COMPLETE>(close, roc, j), s, n)?;
     }
     next.copy_from_slice(&staged);
     let value = kst_weighted_sum(r);
@@ -864,6 +841,7 @@ fn kst_row[const COMPLETE: bool]::[COMPLETE](close: &[f64], row: usize, state: &
 pub fn pvt_state_admits(state: &[f64]) -> bool { pvt_decode::<true>(state).is_some() }
 #[doc(hidden)]
 pub fn volume_index_state_admits(state: &[f64]) -> bool { volume_index_decode::<true>(state).is_some() }
+
 #[doc(hidden)]
 pub const CMF_STATE_WORDS: usize = 2 * super::SUM_STATE + 1;
 

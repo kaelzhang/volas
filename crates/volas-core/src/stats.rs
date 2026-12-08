@@ -18,8 +18,7 @@ pub fn cumsum<T: Numeric>(v: &[T]) -> Result<Vec<T>> {
     running(v, T::ZERO, T::checked_add, "cumsum")
 }
 
-/// The running fold behind `cumsum` / `cumprod`: a missing element passes through,
-/// a present one advances the checked accumulator.
+/// Advance a checked integer accumulator for each value.
 fn running<T: Numeric>(
     v: &[T],
     seed: T,
@@ -28,19 +27,15 @@ fn running<T: Numeric>(
 ) -> Result<Vec<T>> {
     let mut acc = seed;
     try_collect(v.len(), v.iter().map(|&x| {
-        if x.is_missing() {
-            Ok(x)
-        } else {
-            acc = op(acc, x).ok_or_else(|| overflow(T::DTYPE, name))?;
-            Ok(acc)
-        }
+        acc = op(acc, x).ok_or_else(|| overflow(T::DTYPE, name))?;
+        Ok(acc)
     }))
 }
 
 /// Collect `n` fallible values into an exactly sized buffer (a `Result` collect
 /// cannot see the length, so it would grow its buffer by doubling).
 pub(crate) fn try_collect<T>(n: usize, items: impl Iterator<Item = Result<T>>) -> Result<Vec<T>> {
-    let mut out = Vec::with_capacity(n);
+    let mut out = crate::reserve_rows(n, "column values")?;
     for item in items {
         out.push(item?);
     }
@@ -57,17 +52,15 @@ pub fn cummin<T: Numeric>(v: &[T]) -> Vec<T> {
     cum_extreme(v, false)
 }
 
-/// Shared running-extreme for `cummax` (`want_max`) / `cummin`. NaN is excluded
-/// before any comparison, so the partial order is total over what we compare.
+/// Running extreme over dense values, retaining a participating NaN.
 fn cum_extreme<T: Numeric>(v: &[T], want_max: bool) -> Vec<T> {
     let mut acc: Option<T> = None;
     v.iter()
         .map(|&x| {
-            if x.is_missing() {
-                return x;
-            }
             let next = match acc {
-                Some(a) if (x > a) != want_max => a,
+                Some(a) if a.is_nan_value() => a,
+                Some(_a) if x.is_nan_value() => x,
+                Some(a) if (want_max && x <= a) || (!want_max && x >= a) => a,
                 _ => x,
             };
             acc = Some(next);
@@ -76,12 +69,11 @@ fn cum_extreme<T: Numeric>(v: &[T], want_max: bool) -> Vec<T> {
         .collect()
 }
 
-/// Element-wise absolute value (pandas `abs`), dtype-preserving; a missing value
-/// passes through. `abs(i64::MIN)` has no `i64` result, so it is an overflow error
-/// (pandas / NumPy return `i64::MIN` itself).
+/// Dtype-preserving element-wise absolute value. A NaN keeps its payload.
+/// The absolute value of the minimum integer overflows its dtype.
 pub fn abs<T: Numeric>(v: &[T]) -> Result<Vec<T>> {
     try_collect(v.len(), v.iter().map(|&x| {
-        if x.is_missing() {
+        if x.is_nan_value() {
             Ok(x)
         } else {
             x.checked_abs().ok_or_else(|| overflow(T::DTYPE, "abs"))
@@ -98,13 +90,12 @@ pub fn cumprod<T: Numeric>(v: &[T]) -> Result<Vec<T>> {
     running(v, T::ONE, T::checked_mul, "cumprod")
 }
 
-/// Missing-skipping sum (`0` when empty / all-missing, matching pandas),
-/// dtype-preserving (i64 sums in i64); an integer overflow is an error.
+/// Sum a dense slice, using zero as the identity. Integer overflow is checked.
 pub fn sum<T: Numeric>(v: &[T]) -> Result<T> {
     if T::DTYPE.is_float() {
         return float_sum(v, &MemoryBudget::host_default());
     }
-    fold(v.iter().copied().filter(|x| !x.is_missing()), T::ZERO, T::checked_add, "sum")
+    fold(v.iter().copied(), T::ZERO, T::checked_add, "sum")
 }
 
 /// One exact floating accumulator lives beside the output while the column runs.
@@ -133,13 +124,12 @@ fn float_cumsum<T: Numeric>(v: &[T], budget: &MemoryBudget) -> Result<Vec<T>> {
     Ok(out)
 }
 
-/// Missing-skipping product (`1` when empty / all-missing, matching pandas),
-/// dtype-preserving; an integer overflow is an error.
+/// Multiply a dense slice, using one as the identity. Integer overflow is checked.
 pub fn prod<T: Numeric>(v: &[T]) -> Result<T> {
     if T::DTYPE.is_float() {
         return Ok(float_fold(v, ScaledProduct::default(), ScaledProduct::multiply, product_value::<T>));
     }
-    fold(v.iter().copied().filter(|x| !x.is_missing()), T::ONE, T::checked_mul, "prod")
+    fold(v.iter().copied(), T::ONE, T::checked_mul, "prod")
 }
 
 fn float_fold<T: Numeric, A>(
@@ -148,7 +138,7 @@ fn float_fold<T: Numeric, A>(
     advance: impl Fn(&mut A, f64),
     read: impl Fn(&A) -> f64,
 ) -> T {
-    for &x in v.iter().filter(|x| !x.is_missing()) {
+    for &x in v {
         advance(&mut acc, x.to_f64());
     }
     T::try_from_f64(read(&acc)).expect("a floating result fits its own dtype")
@@ -161,12 +151,8 @@ fn float_running<'a, T: Numeric, A: 'a>(
     read: impl Fn(&A) -> f64 + 'a,
 ) -> impl Iterator<Item = T> + 'a {
     v.iter().map(move |&x| {
-        if x.is_missing() {
-            x
-        } else {
-            advance(&mut acc, x.to_f64());
-            T::try_from_f64(read(&acc)).expect("a floating result fits its own dtype")
-        }
+        advance(&mut acc, x.to_f64());
+        T::try_from_f64(read(&acc)).expect("a floating result fits its own dtype")
     })
 }
 
@@ -178,8 +164,7 @@ fn product_value<T: Numeric>(product: &ScaledProduct) -> f64 {
     if T::DTYPE == DType::F32 { f64::from(product.total_f32()) } else { product.total() }
 }
 
-/// The checked reduction behind `sum` / `prod`, over already-present values (the
-/// caller filters missing ones, by `NaN` or by validity).
+/// The checked reduction behind `sum` and `prod` over participating values.
 pub fn fold<T: Numeric>(
     xs: impl Iterator<Item = T>,
     seed: T,
@@ -193,27 +178,19 @@ pub fn fold<T: Numeric>(
     Ok(acc)
 }
 
-/// Missing-skipping minimum (`want_max = false`) / maximum, dtype-preserving;
-/// `None` when empty / all-missing. The `want_max` branch is hoisted out of the
-/// loop so each fold is a single tight comparison (as fast as a specialized
-/// min/max, and no intermediate allocation).
+/// Reduce the extreme of a dense slice, propagating NaN and returning `None` when empty.
 pub fn extreme<T: Numeric>(v: &[T], want_max: bool) -> Option<T> {
-    let mut it = v.iter().copied().filter(|x| !x.is_missing());
+    let mut it = v.iter().copied();
     let first = it.next()?;
-    Some(if want_max {
-        it.fold(first, |a, x| if x > a { x } else { a })
-    } else {
-        it.fold(first, |a, x| if x < a { x } else { a })
-    })
-}
-
-/// Element-wise choose: `cond[i] ? a[i] : b[i]`. Backs `where` / `mask`. Generic
-/// so it preserves dtype (picks i64 natively). `cond` / `a` / `b` are equal length.
-pub fn select<T: Numeric>(cond: &[bool], a: &[T], b: &[T]) -> Vec<T> {
-    cond.iter()
-        .enumerate()
-        .map(|(i, &c)| if c { a[i] } else { b[i] })
-        .collect()
+    Some(it.fold(first, |a, x| {
+        if a.is_nan_value() {
+            a
+        } else if x.is_nan_value() || (want_max && x > a) || (!want_max && x < a) {
+            x
+        } else {
+            a
+        }
+    }))
 }
 
 /// How tied values share ranks (pandas `rank(method=)`).
@@ -231,9 +208,8 @@ pub enum RankMethod {
     Dense,
 }
 
-/// Rank the finite values (pandas `rank`, 1-based, `na_option='keep'` so NaN
-/// stays NaN). `pct` divides by the count of finite values (max dense rank for
-/// `Dense`).
+/// Rank ordinary values and keep NaN positions. Percentage rank uses the number
+/// of ordinary cells, or the maximum dense rank for `Dense`.
 pub fn rank(v: &[f64], method: RankMethod, ascending: bool, pct: bool) -> Vec<f64> {
     rank_by(
         v.len(),
@@ -262,13 +238,10 @@ pub fn rank_by(
     idx.extend((0..n).filter(|&i| is_valid(i)));
     let cnt = idx.len();
     // Sort surviving positions by value (stable, so `First` keeps input order).
-    idx.sort_by(|&a, &b| {
-        let o = cmp(a, b);
-        if ascending {
-            o
-        } else {
-            o.reverse()
-        }
+    idx.sort_unstable_by(|&a, &b| {
+        let order = cmp(a, b);
+        let order = if ascending { order } else { order.reverse() };
+        order.then_with(|| a.cmp(&b))
     });
 
     let mut out = vec![f64::NAN; n];
@@ -324,13 +297,13 @@ mod tests {
     }
 
     #[test]
-    fn cumulatives_skip_nan() {
-        assert!(eq(&cumsum(&[1.0, nan(), 2.0, 3.0]).unwrap(), &[1.0, nan(), 3.0, 6.0]));
-        assert!(eq(&cummax(&[1.0, nan(), 2.0, 4.0]), &[1.0, nan(), 2.0, 4.0]));
-        assert!(eq(&cummin(&[3.0, nan(), 1.0, 2.0]), &[3.0, nan(), 1.0, 1.0]));
-        assert!(eq(&cumprod(&[1.0, nan(), 2.0, 4.0]).unwrap(), &[1.0, nan(), 2.0, 8.0]));
+    fn dense_cumulatives_propagate_nan() {
+        assert!(eq(&cumsum(&[1.0, nan(), 2.0, 3.0]).unwrap(), &[1.0, nan(), nan(), nan()]));
+        assert!(eq(&cummax(&[1.0, nan(), 2.0, 4.0]), &[1.0, nan(), nan(), nan()]));
+        assert!(eq(&cummin(&[3.0, nan(), 1.0, 2.0]), &[3.0, nan(), nan(), nan()]));
+        assert!(eq(&cumprod(&[1.0, nan(), 2.0, 4.0]).unwrap(), &[1.0, nan(), nan(), nan()]));
         // leading NaN: accumulator stays unset until the first finite value
-        assert!(eq(&cummax(&[nan(), 5.0, 3.0]), &[nan(), 5.0, 5.0]));
+        assert!(eq(&cummax(&[nan(), 5.0, 3.0]), &[nan(), nan(), nan()]));
         assert!(eq(&cumsum(&[]).unwrap(), &[]));
         // integer overflow is an error, never a wrap
         assert!(cumsum(&[i64::MAX, 1]).is_err());
@@ -375,24 +348,24 @@ mod tests {
     }
 
     #[test]
-    fn reductions_skip_missing_and_preserve_dtype() {
-        // float: skip NaN; empty/all-NaN -> identity
-        assert_eq!(prod(&[1.0, nan(), 2.0, 3.0]), Ok(6.0));
-        assert_eq!(prod(&[nan(), nan()]), Ok(1.0));
+    fn dense_reductions_propagate_nan_and_preserve_dtype() {
+        // A participating NaN propagates. An empty slice gives the identity.
+        assert!(prod(&[1.0, nan(), 2.0, 3.0]).unwrap().is_nan());
+        assert!(prod(&[nan(), nan()]).unwrap().is_nan());
         assert_eq!(prod::<f64>(&[]), Ok(1.0));
-        assert_eq!(sum(&[1.0, nan(), 2.0, 3.0]), Ok(6.0));
+        assert!(sum(&[1.0, nan(), 2.0, 3.0]).unwrap().is_nan());
         assert_eq!(sum::<f64>(&[]), Ok(0.0));
         // int: native i64, checked (an overflow is an error, never a wrap)
         assert_eq!(sum(&[1_i64, 2, 3]), Ok(6));
         assert_eq!(prod(&[2_i64, 3, 4]), Ok(24));
         assert!(sum(&[i64::MAX, 1]).is_err());
         assert!(prod(&[i64::MAX, 2]).is_err());
-        // extreme: skip NaN, None when empty/all-missing
-        assert_eq!(extreme(&[3.0, nan(), 1.0, 2.0], false), Some(1.0));
-        assert_eq!(extreme(&[3.0, nan(), 1.0, 2.0], true), Some(3.0));
+        // An extreme propagates NaN and returns None for an empty slice.
+        assert!(extreme(&[3.0, nan(), 1.0, 2.0], false).unwrap().is_nan());
+        assert!(extreme(&[3.0, nan(), 1.0, 2.0], true).unwrap().is_nan());
         assert_eq!(extreme(&[1_i64, 5, 2], true), Some(5));
         assert_eq!(extreme::<f64>(&[], false), None);
-        assert_eq!(extreme(&[nan(), nan()], true), None);
+        assert!(extreme(&[nan(), nan()], true).unwrap().is_nan());
     }
 
     #[test]
@@ -414,13 +387,5 @@ mod tests {
         assert!(eq(&rank(&[nan(), nan()], Average, true, true), &[nan(), nan()]));
     }
 
-    #[test]
-    fn select_picks_per_condition() {
-        let cond = [true, false, true];
-        let a = [1.0, 2.0, 3.0];
-        let b = [10.0, 20.0, 30.0];
-        assert_eq!(select(&cond, &a, &b), vec![1.0, 20.0, 3.0]);
-        // backs `mask` by swapping the branches
-        assert_eq!(select(&cond, &b, &a), vec![10.0, 2.0, 30.0]);
-    }
+
 }

@@ -70,7 +70,7 @@ pub fn sar_with(high: &[f64], low: &[f64], acceleration: f64, maximum: f64, boun
     };
     let mut out = crate::buf::OutBuf::warmup(n, 1);
     if n >= 2 {
-        let mut st = sar_seed(high, low, p.af_init);
+        let mut st = sar_seed([high[0], low[0]], [high[1], low[1]], p.af_init);
         // SAFETY: `sar_rows` emits only rows of `high`, whose length is the buffer's.
         sar_rows([high, low], 1, &mut st, p, bounded, |i, value| unsafe { out.set(i, value) });
     }
@@ -110,7 +110,7 @@ pub fn sar_final_state_with(
         return None;
     }
     let p = SarParams::admit(acceleration, maximum)?;
-    let mut st = sar_seed(high, low, p.af_init);
+    let mut st = sar_seed([high[0], low[0]], [high[1], low[1]], p.af_init);
     sar_rows([high, low], 1, &mut st, p, bounded, |_, _| {});
     Some(st.to_vec())
 }
@@ -180,11 +180,11 @@ fn sar_rows(
 
 /// SAR's bootstrap direction from the one-period −DM at bar 1: a positive −DM ⇒ short.
 #[inline]
-fn sar_starts_long(high: &[f64], low: &[f64]) -> bool {
-    let (mut diff_p, mut diff_m) = (high[1] - high[0], low[0] - low[1]);
+fn sar_starts_long([first_high, first_low]: [f64; 2], [high, low]: [f64; 2]) -> bool {
+    let (mut diff_p, mut diff_m) = (high - first_high, first_low - low);
     if diff_p == f64::INFINITY && diff_m == f64::INFINITY {
-        diff_p = high[1] * 0.5 - high[0] * 0.5;
-        diff_m = low[0] * 0.5 - low[1] * 0.5;
+        diff_p = high * 0.5 - first_high * 0.5;
+        diff_m = first_low * 0.5 - low * 0.5;
     }
     let minus_dm1 = if diff_m > 0.0 && diff_p < diff_m { diff_m } else { 0.0 };
     !(minus_dm1 > 0.0)
@@ -192,10 +192,11 @@ fn sar_starts_long(high: &[f64], low: &[f64]) -> bool {
 
 /// SAR's state entering bar 1 (`n >= 2`): the bootstrap direction, its stop and extreme
 /// point, and bar 1 "cheated" in as the prior bar (as TA-Lib does).
-fn sar_seed(high: &[f64], low: &[f64], af_init: f64) -> [f64; 6] {
-    let is_long = sar_starts_long(high, low);
-    let (ep, sar) = if is_long { (high[1], low[0]) } else { (low[1], high[0]) };
-    [is_long as u8 as f64, af_init, ep, sar, high[1], low[1]]
+fn sar_seed(first: [f64; 2], bar: [f64; 2], af_init: f64) -> [f64; 6] {
+    let is_long = sar_starts_long(first, bar);
+    let [high, low] = bar;
+    let (ep, sar) = if is_long { (high, first[1]) } else { (low, first[0]) };
+    [is_long as u8 as f64, af_init, ep, sar, high, low]
 }
 
 /// Limit a stop to the prior and current bar's range, in TA-Lib's comparison order.
@@ -418,7 +419,7 @@ pub fn sarext_pass_with<S: crate::pass::StateSink>(
         return vec![f64::NAN; n];
     };
     if n < 2 { return vec![f64::NAN; n]; }
-    let st = sarext_seed(high, low, start_value, &p);
+    let st = sarext_seed([high[0], low[0]], [high[1], low[1]], start_value, &p);
     sarext_capture_rows(high, low, st, &p, bounded, states)
 }
 
@@ -500,7 +501,7 @@ pub fn sarext_final_state_with(
         start_value, offset_on_reverse, accel_init_long, accel_long, accel_max_long,
         accel_init_short, accel_short, accel_max_short,
     )?;
-    let mut st = sarext_seed(high, low, start_value, &p);
+    let mut st = sarext_seed([high[0], low[0]], [high[1], low[1]], start_value, &p);
     sarext_rows([high, low], 1, &mut st, &p, bounded, |_, _| {})?;
     Some(st.to_vec())
 }
@@ -668,16 +669,17 @@ impl SarextParams {
 /// SAREXT's state entering bar 1 (`n >= 2`): a non-zero `start_value` forces the initial
 /// direction (and, its magnitude, the stop), else SAR's bootstrap; bar 1 is "cheated" in
 /// as the prior bar.
-fn sarext_seed(high: &[f64], low: &[f64], start_value: f64, p: &SarextParams) -> [f64; 7] {
-    let is_long = if start_value == 0.0 { sar_starts_long(high, low) } else { start_value > 0.0 };
+fn sarext_seed(first: [f64; 2], bar: [f64; 2], start_value: f64, p: &SarextParams) -> [f64; 7] {
+    let is_long = if start_value == 0.0 { sar_starts_long(first, bar) } else { start_value > 0.0 };
+    let [high, low] = bar;
     let (ep, sar) = if start_value == 0.0 {
-        if is_long { (high[1], low[0]) } else { (low[1], high[0]) }
+        if is_long { (high, first[1]) } else { (low, first[0]) }
     } else if start_value > 0.0 {
-        (high[1], start_value)
+        (high, start_value)
     } else {
-        (low[1], start_value.abs())
+        (low, start_value.abs())
     };
-    [is_long as u8 as f64, p.af_long_init, p.af_short_init, ep, sar, high[1], low[1]]
+    [is_long as u8 as f64, p.af_long_init, p.af_short_init, ep, sar, high, low]
 }
 
 /// One SAREXT bar for compute, final-state capture and all resumes.
@@ -917,5 +919,110 @@ mod tests {
         let values = sarext_capture_rows(&high, &low, state, &params, false, &mut states);
         assert!(values.iter().all(|x| x.is_nan()));
         assert!(states.before.is_none() && states.after.is_none());
+    }
+}
+
+/// Parabolic bootstrap and recurrence, shared with the contiguous kernels.
+#[derive(Clone, Copy, Default)]
+pub(crate) enum Parabolic {
+    #[default]
+    Empty,
+    First([f64; 2]),
+    Sar([f64; 6]),
+    Extended([f64; 7]),
+    Poisoned,
+}
+
+impl Parabolic {
+    pub(crate) const WORDS: usize = 8;
+
+    pub(crate) fn advance(
+        &mut self, kernel: &crate::IndicatorKernel, bar: [f64; 2],
+    ) -> volas_core::Result<Option<f64>> {
+        use crate::IndicatorKernel;
+        if matches!(self, Self::Empty) {
+            *self = Self::First(bar);
+            return Ok(None);
+        }
+        if bar.iter().any(|value| value.is_nan())
+            || matches!(self, Self::Poisoned)
+            || matches!(self, Self::First(first) if first.iter().any(|value| value.is_nan()))
+        {
+            *self = Self::Poisoned;
+            return Ok(Some(f64::NAN));
+        }
+        let [high, low] = bar;
+        match *kernel {
+            IndicatorKernel::Sar { acceleration, maximum } => {
+                let mut state = match *self {
+                    Self::First(first) => sar_seed(first, bar, acceleration.min(maximum)),
+                    Self::Sar(state) => state,
+                    _ => unreachable!("SAR activity"),
+                };
+                let value = sar_step(&mut state, high, low, acceleration.min(maximum), maximum);
+                *self = Self::Sar(state);
+                Ok(Some(value))
+            }
+            IndicatorKernel::SarExt { start_value, offset_on_reverse, long, short } => {
+                let [li, la, lm] = long;
+                let [si, sa, sm] = short;
+                let params = SarextParams::admit(offset_on_reverse, li, la, lm, si, sa, sm)
+                    .expect("validated extended acceleration");
+                let mut state = match *self {
+                    Self::First(first) => sarext_seed(first, bar, start_value, &params),
+                    Self::Extended(state) => state,
+                    _ => unreachable!("extended SAR activity"),
+                };
+                let value = sarext_step(&mut state, high, low, &params).ok_or_else(|| {
+                    volas_core::VolasError::Overflow("parabolic SAR stop exponent exceeds its state format".into())
+                })?;
+                *self = Self::Extended(state);
+                Ok(Some(value))
+            }
+            _ => unreachable!("parabolic configuration"),
+        }
+    }
+
+    pub(crate) fn write(self, words: &mut [f64]) {
+        words.fill(0.0);
+        match self {
+            Self::Empty => {}
+            Self::First(first) => {
+                words[0] = 1.0;
+                words[1..3].copy_from_slice(&first);
+            }
+            Self::Sar(state) => {
+                words[0] = 2.0;
+                words[1..7].copy_from_slice(&state);
+            }
+            Self::Extended(state) => {
+                words[0] = 3.0;
+                words[1..].copy_from_slice(&state);
+            }
+            Self::Poisoned => words[0] = 4.0,
+        }
+    }
+
+    pub(crate) fn read(
+        kernel: &crate::IndicatorKernel, words: crate::resume::Words<'_>, cursor: crate::IndicatorCursor,
+    ) -> Option<Self> {
+        use crate::IndicatorKernel;
+        let enough = cursor.last_observation.is_some_and(|row| row > cursor.history_start);
+        match crate::resume::read_u32(words.get(0))? {
+            0 if cursor.last_observation.is_none() && words.sub(1, 7).is_zero() => Some(Self::Empty),
+            1 if cursor.last_observation.is_some() && words.sub(3, 5).is_zero() => Some(Self::First(words.array(1))),
+            2 if enough && words.get(7).to_bits() == 0 => {
+                let IndicatorKernel::Sar { maximum, .. } = kernel else { return None; };
+                let state = read_sar_state_in::<false>(&words.array::<6>(1))?;
+                (state[1] <= *maximum).then_some(Self::Sar(state))
+            }
+            3 if enough => {
+                let IndicatorKernel::SarExt { long, short, .. } = kernel else { return None; };
+                let state = read_sarext_state_in::<false>(&words.array::<7>(1))?;
+                (state[1] <= long[2] && state[2] <= short[2]).then_some(Self::Extended(state))
+            }
+            4 if enough && words.sub(1, 7).is_zero() => Some(Self::Poisoned),
+            _ => None,
+        }
     }
 }

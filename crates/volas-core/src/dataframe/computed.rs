@@ -15,8 +15,9 @@ use std::sync::Arc;
 
 use crate::column::Column;
 use crate::error::{Result, VolasError};
+use crate::IndicatorOptions;
 
-use super::{Anchors, ComputedMeta, DataFrame, Directive, Reach, StateBuffer, STALE_BY_APPEND, STALE_BY_WRITE};
+use super::{Anchors, Checkpoint, CheckpointBinding, CheckpointPhase, ComputedMeta, DataFrame, Directive, Reach, StateBuffer, STALE_BY_APPEND, STALE_BY_WRITE};
 
 #[cfg(test)]
 thread_local! { pub(super) static WRITE_CURSOR_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
@@ -51,7 +52,7 @@ pub struct StaleComputed<Name = String> {
 
 impl ComputedMeta {
     pub(super) fn resume_ready(&self, origin: usize) -> bool {
-        self.state.is_some() && self.last_valid(origin) == Some(self.state_at)
+        self.state.is_some() && self.state_bindings[0].is_some() && self.last_valid(origin) == Some(self.state_at)
     }
 
     #[inline]
@@ -67,6 +68,7 @@ impl ComputedMeta {
         self.first_present = self.first_present.filter(|&at| at < origin);
         self.state = None;
         self.state_before_last = None;
+        self.state_bindings = [None, None];
         self.checkpoint = None;
         self.pending = None;
         self.anchors = Anchors::default();
@@ -131,13 +133,13 @@ impl DataFrame {
     pub fn set_computed(&mut self, name: &str, directive: Directive, reach: Reach) -> Result<()> {
         let Some(pos) = self.column_pos(name) else { return Ok(()) };
         self.check_computed_positions()?;
-        self.replace_column_role(pos, name, None, Some((directive, reach)))
+        self.replace_column_role(pos, name, None, Some((directive, reach, Arc::from(name), Default::default())))
     }
 
     /// Prepare history before publishing a whole-column write or marking existing
     /// values as computed. Replacing a cache starts its history at the current origin.
     pub(super) fn replace_column_role(
-        &mut self, pos: usize, name: &str, values: Option<Column>, computed: Option<(Directive, Reach)>,
+        &mut self, pos: usize, name: &str, values: Option<Column>, computed: Option<(Directive, Reach, Arc<str>, IndicatorOptions)>,
     ) -> Result<()> {
         let was_computed = self.is_computed(name);
         let promoting = !was_computed && computed.is_some();
@@ -156,6 +158,11 @@ impl DataFrame {
         } else {
             None
         };
+        let identity = computed.as_ref().map(|(_, _, key, options)| (key, *options));
+        let from = self.column_replacement_start(pos, name, values.as_ref(), identity);
+        let changed = from.map(|at| {
+            Ok::<_, VolasError>((self.source.rewrite(at, self.origin + self.height, &mut crate::MemoryBudget::host_default())?, self.prepare_cached_suffix(at)?))
+        }).transpose()?;
         if promoting {
             Arc::make_mut(&mut self.names); // cached fold layouts may no longer write this column
             self.discard_raw_lead_column(name);
@@ -174,14 +181,35 @@ impl DataFrame {
             if computed.is_none() {
                 self.remove_computed_role(pos);
             }
-            self.stale_every_computed();
         }
-        if let Some((directive, reach)) = computed {
-            self.record_computed(name, directive, reach);
+        if let (Some(at), Some((source, anchors))) = (from, changed) {
+            self.source = source;
+            self.install_kept_anchors(anchors);
+            self.invalidate_cached_suffix(at, STALE_BY_WRITE);
+        }
+        if let Some(identity) = computed {
+            self.record_computed(name, identity);
         }
         #[cfg(debug_assertions)]
         self.debug_check();
         Ok(())
+    }
+
+    pub(super) fn column_replacement_start(
+        &self, pos: usize, name: &str, values: Option<&Column>,
+        identity: Option<(&Arc<str>, IndicatorOptions)>,
+    ) -> Option<usize> {
+        let old = self.computed.get(name);
+        match (old, identity, values) {
+            (Some(meta), Some((key, options)), _) if meta.binding_key == *key && meta.options == options
+                && values.is_none_or(|col| self.columns[pos].dtype() == col.dtype()) => None,
+            (Some(_), _, _) => Some(self.origin),
+            (None, Some(_), _) => Some(self.origin),
+            (_, _, Some(col)) if self.columns[pos].dtype() != col.dtype() => Some(self.changed_column_start(name)),
+            (_, _, Some(col)) => (0..self.height).find(|&row| !same_cell(&self.columns[pos], row, col, row))
+                .map(|row| self.origin + row),
+            (_, _, None) => None,
+        }
     }
 
     #[cold]
@@ -208,12 +236,17 @@ impl DataFrame {
     }
 
     /// Install metadata after the column and its retained raw history are prepared.
-    pub(super) fn record_computed(&mut self, name: &str, directive: Directive, reach: Reach) {
+    pub(super) fn record_computed(
+        &mut self, name: &str, (directive, reach, binding_key, options): (Directive, Reach, Arc<str>, IndicatorOptions),
+    ) {
         if let Some(old) = self.computed.insert(
             Arc::from(name),
             ComputedMeta {
                 directive,
                 reach,
+                options,
+                binding_key,
+                state_bindings: [None, None],
                 valid_rows: self.height,
                 state: None,
                 state_before_last: None,
@@ -235,17 +268,35 @@ impl DataFrame {
         self.refresh_first_computed();
     }
 
-    /// Attach the endpoints of a completed continuation at the cache cursor.
-    pub(super) fn set_computed_buffers(
-        &mut self,
-        name: &str,
-        state: Option<StateBuffer>,
-        before_last: Option<StateBuffer>,
-    ) {
-        let origin = self.origin;
-        if let Some(meta) = self.computed.get_mut(name) {
-            meta.attach_endpoints(origin, [state, before_last]);
+    pub fn computed_options(&self, name: &str) -> Option<IndicatorOptions> {
+        Some(self.computed.get(name)?.options)
+    }
+
+    pub fn computed_state_binding(&self, name: &str, previous: bool) -> Option<&CheckpointBinding> {
+        let meta = self.computed.get(name)?;
+        let binding = meta.state_bindings[usize::from(previous)].as_ref()?;
+        (meta.matches_binding(binding) && self.proves_checkpoint(binding)).then_some(binding)
+    }
+
+    pub(super) fn endpoint_bindings<T>(
+        &self, key: &Arc<str>, options: IndicatorOptions, since: usize,
+        end: usize, states: &[Option<T>; 2],
+    ) -> Result<[Option<CheckpointBinding>; 2]> {
+        let binding = |index: usize| {
+            states[index].as_ref().map(|_| {
+                let covered = end.checked_sub(index)
+                    .ok_or_else(|| VolasError::Value("invalid computed state endpoint".into()))?;
+                self.checkpoint_binding(key.clone(), options, since, covered)
+            }).transpose()
+        };
+        Ok([binding(0)?, binding(1)?])
+    }
+
+    pub(super) fn validate_checkpoint(&self, meta: &ComputedMeta, point: &Checkpoint) -> Result<()> {
+        if !point.valid_record() || !meta.matches_binding(point.binding()) || !self.proves_checkpoint(point.binding()) {
+            return Err(VolasError::Value("checkpoint does not match the computed column or its source".into()));
         }
+        Ok(())
     }
 
     /// Capacity of the old endpoints that coexist with a recompute.
@@ -301,7 +352,7 @@ impl DataFrame {
     #[doc(hidden)]
     pub fn computed_resume_buffer(&self, name: &str) -> Option<&StateBuffer> {
         let meta = self.computed.get(name)?;
-        if !meta.resume_ready(self.origin) {
+        if !meta.resume_ready(self.origin) || self.computed_state_binding(name, false).is_none() {
             return None;
         }
         meta.state.as_ref()
@@ -416,79 +467,104 @@ impl DataFrame {
     /// `last_row` on but **keep** what it carries. A column that was valid through that
     /// row drops back by one: its state as of the row before (`state_before_last`)
     /// becomes its state, so the refresh recomputes just that row from it (O(1) for a
-    /// recursive kernel). The dropped buffer is kept for the next step. Unlike
-    /// [`invalidate_computed_on_write_at`] this never zeroes `valid_rows`, so the live
-    /// path never forces a full O(buffer) recompute.
+    /// recursive kernel). The prior state retains the live buffer for the next step.
+    /// The row transaction installs the prepared source generation before this step.
     pub(super) fn invalidate_computed_forming_row(&mut self, last_row: usize) {
-        self.stale_by = STALE_BY_APPEND;
-        let position = self.origin + last_row;
+        debug_assert_eq!(last_row + 1, self.height);
+        self.invalidate_cached_suffix(self.origin + last_row, STALE_BY_APPEND);
+    }
+
+    pub(super) fn close_source_endpoint(&mut self, end: usize) {
         for meta in self.computed.values_mut() {
-            if meta.first_present == Some(position) {
-                meta.first_present = None; // the replaced row produced it
-            }
-            if meta.pending.as_ref().is_some_and(|p| p.position() >= position) {
-                meta.pending = None; // it covers the replaced row
-            }
-            if meta.valid_rows > last_row {
-                meta.valid_rows = last_row;
-                // A live session's earlier row is a projection of the same allocation:
-                // the replaced row's handle is dropped, so the session stays exclusive.
-                if std::mem::replace(&mut meta.state, meta.state_before_last.take()).is_some() {
-                    meta.state_at = meta.state_at.saturating_sub(1);
+            for binding in meta.state_bindings.iter_mut().flatten() {
+                if binding.covered.end == end {
+                    binding.phase = CheckpointPhase::Closed;
                 }
             }
         }
     }
 
-    /// A user write to column `col` invalidates the directive cache: `col` loses any
-    /// computed status, and every OTHER cached directive column is marked fully stale —
-    /// it may have been derived from `col`, so it is recomputed on next access (a bulk
-    /// read raises until `fulfill`, exactly like an append). Conservative (no per-column
-    /// dependency tracking), but writes are rare relative to reads.
-    pub(super) fn invalidate_computed_on_write_at(&mut self, col: usize) {
-        // Only CellWrites::land calls this: its opaque plan has already
-        // checked every column position, prepared any trimmed lead, and cannot
-        // change the schema's width.
-        self.remove_computed_role(col);
-        self.stale_every_computed();
-    }
-
-    fn remove_computed_role(&mut self, col: usize) {
+    pub(super) fn remove_computed_role(&mut self, col: usize) {
         if let Some(old) = self.computed.remove(self.names[col].as_str()) {
             Arc::make_mut(&mut self.names);
             self.on_computed_removed(old);
         }
     }
 
-    /// Name-based variant for the `df[name] = value` whole-column replace path.
+    /// Invalidate after a whole-column write performed by a caller.
     pub fn invalidate_computed_on_write(&mut self, written_name: &str) -> Result<()> {
+        let Some(pos) = self.column_pos(written_name) else { return Ok(()); };
+        let at = self.changed_column_start(written_name);
+        let source = self.source.rewrite(at, self.origin + self.height, &mut crate::MemoryBudget::host_default())?;
+        let anchors = self.prepare_cached_suffix(at)?;
         let next_lead = self.prepared_trimmed_lead(|k| k == written_name)?;
-        if let Some(pos) = self.column_pos(written_name) {
-            self.remove_computed_role(pos);
-        }
+        self.remove_computed_role(pos);
         if let Some(lead) = next_lead {
             self.lead = lead;
         }
-        self.stale_every_computed();
+        self.source = source;
+        self.install_kept_anchors(anchors);
+        self.invalidate_cached_suffix(at, STALE_BY_WRITE);
         Ok(())
     }
 
-    /// Every cached column is stale from row 0, carrying nothing.
-    pub(super) fn stale_every_computed(&mut self) {
-        self.stale_by = STALE_BY_WRITE;
-        let origin = self.origin;
-        for meta in self.computed.values_mut() {
-            meta.valid_rows = 0;
-            // A first output among the frame's rows may have read the written rows;
-            // one before them belongs to history no write reaches.
-            meta.first_present = meta.first_present.filter(|&at| at < origin);
-            // The carried recursive state described row `valid_rows - 1`; resetting
-            // `valid_rows` to 0 breaks that correspondence, so drop it. A later refresh
-            // recomputes from scratch (correct) and repopulates the state.
-            meta.state = None;
-            meta.state_before_last = None;
-            meta.pending = None;
-            meta.anchors = Anchors::default(); // the history's inputs changed
+    pub(super) fn prepare_cached_suffix(&self, at: usize) -> Result<Vec<(Arc<str>, Anchors)>> {
+        let mut prepared = Vec::new();
+        for (name, meta) in &self.computed {
+            if let Some(anchors) = meta.anchors.prepare_truncate(at)? {
+                crate::reserve_row_storage(1, "retained anchors", |count| prepared.try_reserve(count))?;
+                prepared.push((name.clone(), anchors));
+            }
         }
+        Ok(prepared)
+    }
+
+    pub(super) fn install_kept_anchors(&mut self, anchors: Vec<(Arc<str>, Anchors)>) {
+        for (name, anchors) in anchors {
+            if let Some(meta) = self.computed.get_mut(name.as_ref()) {
+                meta.anchors = anchors;
+            }
+        }
+    }
+
+    pub(super) fn invalidate_cached_suffix(&mut self, at: usize, cause: &'static str) {
+        self.stale_by = cause;
+        let row = at.saturating_sub(self.origin);
+        let mut removed_raw = 0;
+        for meta in self.computed.values_mut() {
+            if meta.checkpoint.as_ref().is_some_and(|point| point.position() >= at) {
+                removed_raw += usize::from(meta.has_raw_checkpoint());
+                meta.checkpoint = None;
+            }
+            if meta.pending.as_ref().is_some_and(|point| point.position() >= at) {
+                meta.pending = None;
+            }
+            meta.first_present = meta.first_present.filter(|&first| first < at);
+            if meta.valid_rows <= row { continue; }
+            meta.valid_rows = row;
+            let before = meta.state_bindings[1].take().filter(|binding| binding.covered.end == at && row > 0);
+            meta.state = meta.state_before_last.take().filter(|_| before.is_some());
+            meta.state_bindings[0] = before;
+            meta.state_at = at.saturating_sub(1);
+        }
+        self.raw_checkpoints -= removed_raw;
+    }
+}
+
+impl ComputedMeta {
+    pub(super) fn matches_binding(&self, binding: &CheckpointBinding) -> bool {
+        binding.same_history(&self.binding_key, self.options, self.since)
+    }
+}
+
+pub(super) fn same_cell(left: &Column, row: usize, right: &Column, other: usize) -> bool {
+    use crate::column::ColumnData;
+    if !left.is_valid(row) || !right.is_valid(other) {
+        return left.is_valid(row) == right.is_valid(other);
+    }
+    match (&left.data, &right.data) {
+        (ColumnData::F64(a, _), ColumnData::F64(b, _)) => a[row].to_bits() == b[other].to_bits(),
+        (ColumnData::F32(a, _), ColumnData::F32(b, _)) => a[row].to_bits() == b[other].to_bits(),
+        _ => left.cell_key(row) == right.cell_key(other),
     }
 }

@@ -123,7 +123,7 @@ fn main() {
     for d in DIRECTIVES {
         let node = parse(d).unwrap();
         let p = median_us(iters, || parse(std::hint::black_box(d)).unwrap());
-        let e = median_us(iters, || execute(&df, std::hint::black_box(&node)).unwrap());
+        let e = median_us(iters, || execute(&df, std::hint::black_box(&node), volas_core::IndicatorOptions::default()).unwrap());
         let k = kernel(d).unwrap_or(f64::NAN);
         println!("{d:<14} | {p:>7.3} | {k:>8.3} | {e:>8.3} | {:>12.3}", e - k);
     }

@@ -3,9 +3,12 @@
 use volas_numeric::exact::StreamMean;
 use volas_core::materialization::AdmittedWorkspace;
 use crate::missing;
-use crate::pass::KernelCaptureLayout;
 use crate::raw::indicators::MaStage;
 use crate::raw::kernels::{self, canonical_zero};
+
+mod column;
+pub(crate) use column::stochastic_column;
+pub(crate) use column::stochastic_value;
 
 /// TA-Lib stochastic raw %K: `100·(close − LL) / (HH − LL)` over `period` (HH/LL the
 /// highest high / lowest low). A flat range yields 0, but — unlike [`rsv`] — the
@@ -98,19 +101,19 @@ fn stoch_fastk_small_window<const BOUNDED: bool, const COMPLETE: bool>(
         // If any input contains NaN, decline to the generic rolling kernel so the
         // existing NaN semantics stay centralized there.
         let low_today = unsafe { *low_ptr.add(today) };
-        if !COMPLETE && missing::is_missing(low_today) {
+        if !COMPLETE && low_today.is_nan() {
             return None;
         }
         if lowest_idx == usize::MAX || lowest_idx < trailing {
             lowest_idx = trailing;
             lowest = unsafe { *low_ptr.add(trailing) };
-            if !COMPLETE && missing::is_missing(lowest) {
+            if !COMPLETE && lowest.is_nan() {
                 return None;
             }
             let mut idx = trailing + 1;
             while idx <= today {
                 let value = unsafe { *low_ptr.add(idx) };
-                if !COMPLETE && missing::is_missing(value) {
+                if !COMPLETE && value.is_nan() {
                     return None;
                 }
                 if value < lowest {
@@ -125,19 +128,19 @@ fn stoch_fastk_small_window<const BOUNDED: bool, const COMPLETE: bool>(
         }
 
         let high_today = unsafe { *high_ptr.add(today) };
-        if !COMPLETE && missing::is_missing(high_today) {
+        if !COMPLETE && high_today.is_nan() {
             return None;
         }
         if highest_idx == usize::MAX || highest_idx < trailing {
             highest_idx = trailing;
             highest = unsafe { *high_ptr.add(trailing) };
-            if !COMPLETE && missing::is_missing(highest) {
+            if !COMPLETE && highest.is_nan() {
                 return None;
             }
             let mut idx = trailing + 1;
             while idx <= today {
                 let value = unsafe { *high_ptr.add(idx) };
-                if !COMPLETE && missing::is_missing(value) {
+                if !COMPLETE && value.is_nan() {
                     return None;
                 }
                 if value > highest {
@@ -152,7 +155,7 @@ fn stoch_fastk_small_window<const BOUNDED: bool, const COMPLETE: bool>(
         }
 
         let c = unsafe { *close_ptr.add(today) };
-        if !COMPLETE && missing::is_missing(c) {
+        if !COMPLETE && c.is_nan() {
             return None;
         }
         // SAFETY: `today < n`, the buffer's length.
@@ -237,19 +240,19 @@ fn stoch_d_sma_fused[const STAGES: usize, const BOUNDED: bool]::[STAGES, BOUNDED
 
     while today < n {
         let low_today = unsafe { *low_ptr.add(today) };
-        if missing::is_missing(low_today) {
+        if low_today.is_nan() {
             return None;
         }
         if lowest_idx == usize::MAX || lowest_idx < trailing {
             lowest_idx = trailing;
             lowest = unsafe { *low_ptr.add(trailing) };
-            if missing::is_missing(lowest) {
+            if lowest.is_nan() {
                 return None;
             }
             let mut idx = trailing + 1;
             while idx <= today {
                 let value = unsafe { *low_ptr.add(idx) };
-                if missing::is_missing(value) {
+                if value.is_nan() {
                     return None;
                 }
                 if value < lowest {
@@ -264,19 +267,19 @@ fn stoch_d_sma_fused[const STAGES: usize, const BOUNDED: bool]::[STAGES, BOUNDED
         }
 
         let high_today = unsafe { *high_ptr.add(today) };
-        if missing::is_missing(high_today) {
+        if high_today.is_nan() {
             return None;
         }
         if highest_idx == usize::MAX || highest_idx < trailing {
             highest_idx = trailing;
             highest = unsafe { *high_ptr.add(trailing) };
-            if missing::is_missing(highest) {
+            if highest.is_nan() {
                 return None;
             }
             let mut idx = trailing + 1;
             while idx <= today {
                 let value = unsafe { *high_ptr.add(idx) };
-                if missing::is_missing(value) {
+                if value.is_nan() {
                     return None;
                 }
                 if value > highest {
@@ -291,7 +294,7 @@ fn stoch_d_sma_fused[const STAGES: usize, const BOUNDED: bool]::[STAGES, BOUNDED
         }
 
         let c = unsafe { *close_ptr.add(today) };
-        if missing::is_missing(c) {
+        if c.is_nan() {
             return None;
         }
         let fastk = fastk::<BOUNDED>(c, highest, lowest);
@@ -329,7 +332,7 @@ fn stoch_fastk_same_series_small_window(data: &[f64], period: usize, out: &mut [
     let mut lowest = 0.0;
     while today < n {
         let x = data[today];
-        if missing::is_missing(x) {
+        if x.is_nan() {
             return false;
         }
         if lowest_idx == usize::MAX
@@ -341,11 +344,11 @@ fn stoch_fastk_same_series_small_window(data: &[f64], period: usize, out: &mut [
             lowest = data[trailing];
             highest_idx = trailing;
             highest = lowest;
-            if missing::is_missing(lowest) {
+            if lowest.is_nan() {
                 return false;
             }
             for (off, &value) in data[(trailing + 1)..=today].iter().enumerate() {
-                if missing::is_missing(value) {
+                if value.is_nan() {
                     return false;
                 }
                 let idx = trailing + 1 + off;
@@ -407,13 +410,6 @@ fn stochrsi_suffix_rows(rows: usize, period: usize) -> usize {
     if period <= rows { period } else { 0 }
 }
 
-/// The RSI pass and rolling scratch are priced separately for deferred K capture.
-pub fn stochrsi_capture_layout(rows: usize, period: usize, marks: usize) -> (KernelCaptureLayout, u128) {
-    let suffix = (stochrsi_suffix_rows(rows, period) as u128)
-        .saturating_mul(size_of::<ExtremaPair>() as u128);
-    (super::oscillators::rsi_capture_layout(rows, marks), suffix)
-}
-
 fn stochrsi_k(
     rsi: &[f64], period: usize, workspace: Option<AdmittedWorkspace>, live_bytes: u128,
 ) -> volas_core::Result<Vec<f64>> {
@@ -429,7 +425,7 @@ fn stochrsi_k(
         return Ok(out);
     }
     out.resize(n, f64::NAN);
-    let start = rsi.iter().position(|&x| !missing::is_missing(x)).unwrap_or(n);
+    let start = rsi.iter().position(|&x| !x.is_nan()).unwrap_or(n);
     let tail = &rsi[start..];
     let suffix_rows = stochrsi_suffix_rows(tail.len(), period);
     if suffix_rows == 0 {
@@ -457,7 +453,7 @@ fn stochrsi_k(
 pub fn stochrsi_k_in_place(
     rsi: &mut [f64], period: usize, workspace: Option<AdmittedWorkspace>, live_bytes: u128,
 ) -> volas_core::Result<()> {
-    let start = rsi.iter().position(|&x| !missing::is_missing(x)).unwrap_or(rsi.len());
+    let start = rsi.iter().position(|&x| !x.is_nan()).unwrap_or(rsi.len());
     let (warmup, tail) = rsi.split_at_mut(start);
     warmup.fill(f64::NAN);
     if period == 0 || period > tail.len() {
@@ -470,8 +466,8 @@ pub fn stochrsi_k_in_place(
     };
     let identity = (f64::NEG_INFINITY, f64::INFINITY);
     prefix.resize(period, identity);
-    let include = |(high, low): ExtremaPair, x| {
-        if missing::is_missing(x) || high.is_nan() {
+    let include = |(high, low): ExtremaPair, x: f64| {
+        if x.is_nan() || high.is_nan() {
             (f64::NAN, f64::NAN)
         } else {
             (high.max(x), low.min(x))
@@ -569,7 +565,7 @@ volas_numeric::fma_dispatch! {
 /// Fused default D smoothing over the already materialized RSI line.
 pub fn stochrsi_d_default_from_rsi(rsi: &[f64]) -> Option<Vec<f64>> {
     let n = rsi.len();
-    let start = rsi.iter().position(|&x| !missing::is_missing(x)).unwrap_or(n);
+    let start = rsi.iter().position(|&x| !x.is_nan()).unwrap_or(n);
     let tail = &rsi[start..];
     if tail.len() < 7 {
         return Some(crate::buf::OutBuf::warmup(n, n).finish());
@@ -589,7 +585,7 @@ pub fn stochrsi_d_default_from_rsi(rsi: &[f64]) -> Option<Vec<f64>> {
 
     while today < tail.len() {
         let x = unsafe { *src.add(today) };
-        if missing::is_missing(x) {
+        if x.is_nan() {
             return None;
         }
         if lowest_idx == usize::MAX
@@ -601,13 +597,13 @@ pub fn stochrsi_d_default_from_rsi(rsi: &[f64]) -> Option<Vec<f64>> {
             lowest = unsafe { *src.add(trailing) };
             highest_idx = trailing;
             highest = lowest;
-            if missing::is_missing(lowest) {
+            if lowest.is_nan() {
                 return None; // LCOV_EXCL_LINE
             }
             let mut idx = trailing + 1;
             while idx <= today {
                 let value = unsafe { *src.add(idx) };
-                if missing::is_missing(value) {
+                if value.is_nan() {
                     return None; // LCOV_EXCL_LINE
                 }
                 if value <= lowest {
@@ -659,7 +655,7 @@ fn stoch_fastk_at_with<const COMPLETE: bool>(high: &[f64], low: &[f64], close: &
     }
     let window = i + 1 - period..=i;
     let (hw, lw) = (&high[window.clone()], &low[window]);
-    if !COMPLETE && (missing::holds_missing(hw) || missing::holds_missing(lw)) {
+    if !COMPLETE && (missing::any_nan(hw) || missing::any_nan(lw)) {
         return f64::NAN;
     }
     let hh = hw.iter().copied().fold(f64::NEG_INFINITY, f64::max);

@@ -2,6 +2,63 @@
 
 use super::*;
 
+// Pick the IEEE operator before entering a column loop so the loop can inline it.
+macro_rules! with_float_binop {
+    ($op:expr, $apply:ident => $body:expr) => {
+        match $op {
+            BinOp::Add => {
+                let $apply = std::ops::Add::add;
+                $body
+            }
+            BinOp::Sub => {
+                let $apply = std::ops::Sub::sub;
+                $body
+            }
+            BinOp::Mul => {
+                let $apply = std::ops::Mul::mul;
+                $body
+            }
+        }
+    };
+}
+pub(super) use with_float_binop;
+
+impl ArithOp {
+    pub(super) fn float_domain_name(self) -> &'static str {
+        match self {
+            Self::Bin(_) => "arithmetic",
+            Self::Div => "`/`",
+            Self::FloorDiv => "`//`",
+        }
+    }
+}
+
+/// Evaluate a scalar arithmetic pair in the float64 domain without allocating a column.
+/// Boolean operands are 0 or 1. A missing operand yields float64 NA. A present
+/// pair uses IEEE values and the same int64 precision gate as column arithmetic.
+pub fn arith_f64(lhs: Scalar, rhs: Scalar, op: ArithOp) -> Result<Scalar> {
+    let dtype = plan::arithmetic_dtype(lhs.dtype(), rhs.dtype(), op, plan::ArithmeticMode::Float64)
+        .ok_or_else(|| VolasError::DType("arithmetic requires numeric or Boolean operands".into()))?;
+    if matches!(lhs, Scalar::NA(_)) || matches!(rhs, Scalar::NA(_)) {
+        return Ok(Scalar::NA(dtype));
+    }
+    let to_float = |value| match value {
+        Scalar::F64(value) => Ok(value),
+        Scalar::F32(value) => Ok(f64::from(value)),
+        Scalar::I64(value) if in_f64_domain(value) => Ok(value as f64),
+        Scalar::I64(value) => Err(outside_f64_domain(value, op.float_domain_name())),
+        Scalar::I32(value) => Ok(f64::from(value)),
+        Scalar::Bool(value) => Ok(f64::from(u8::from(value))),
+        Scalar::NA(_) => unreachable!("missing operands were handled before conversion"),
+    };
+    let (x, y) = (to_float(lhs)?, to_float(rhs)?);
+    Ok(Scalar::F64(match op {
+        ArithOp::Bin(op) => with_float_binop!(op, apply => apply(x, y)),
+        ArithOp::Div => std::ops::Div::div(x, y),
+        ArithOp::FloorDiv => float_floordiv(x, y),
+    }))
+}
+
 #[inline]
 pub(super) fn float_floordiv(x: f64, y: f64) -> f64 {
     let quotient = x / y;
@@ -67,6 +124,7 @@ impl Scalar {
     /// The dtype the value is carried in.
     pub fn dtype(&self) -> DType {
         match self {
+            Scalar::NA(dtype) => *dtype,
             Scalar::F64(_) => DType::F64,
             Scalar::F32(_) => DType::F32,
             Scalar::I64(_) => DType::I64,
@@ -175,29 +233,30 @@ impl Column {
     pub(super) fn arith_kernel(&self, rhs: Operand<'_>, op: ArithOp, zero_divisor: bool) -> Result<Column> {
         let pair = Pair::of(self, rhs);
         let (left, right) = (pair.left, pair.right);
-        if op == ArithOp::FloorDiv {
-            if let (ColumnData::F64(a), ColumnData::F64(b)) = (&left.data, &right.data) {
-                return Ok(Column::f64(pair.floats(a, b, float_floordiv_slice, float_floordiv)));
-            }
-        }
         left.require_numeric()?;
         right.require_numeric()?;
-        let both_bool = matches!((&left.data, &right.data), (ColumnData::Bool(..), ColumnData::Bool(..)));
-        match op {
-            ArithOp::Bin(op) => pair.binary(op, both_bool),
-            ArithOp::Div => pair.div(both_bool),
-            ArithOp::FloorDiv => pair.floordiv(both_bool, zero_divisor),
+        let mode = plan::ArithmeticMode::Column { zero_divisor };
+        let dtype = plan::arithmetic_dtype(left.dtype(), right.dtype(), op, mode)
+            .ok_or_else(|| VolasError::DType("arithmetic operator is unsupported for two Boolean operands".into()))?;
+        if matches!(rhs, Operand::Cell { cell, .. } if !cell.is_valid_in_bounds(0)) {
+            return Column::na_of(self.dtype(), self.len());
         }
+        pair.arithmetic(op, dtype)
     }
 
     /// The comparison behind [`Column::compare`], run inside its admitted plan.
     pub(super) fn compare_kernel(&self, rhs: Operand<'_>, op: CmpOp) -> Result<Column> {
         let pair = Pair::of(self, rhs);
+        if pair.left.has_missing() || pair.right.has_missing() {
+            let validity = pair.nulls()?;
+            let values = pair.map_order_rows(|order| op.matches_optional(order))?;
+            return Column::bool_with(values, validity);
+        }
         match (&pair.left.data, &pair.right.data, pair.cell) {
-            (ColumnData::F64(a), ColumnData::F64(b), None) => Ok(Column::bool(compare_floats(a, b, op))),
-            (ColumnData::F32(a), ColumnData::F32(b), None) => Ok(Column::bool(compare_floats(a, b, op))),
-            (ColumnData::F64(a), ColumnData::F64(b), Some(CellSide::Right)) => Ok(Column::bool(compare_float_cell(a, b[0], op))),
-            (ColumnData::F32(a), ColumnData::F32(b), Some(CellSide::Right)) => Ok(Column::bool(compare_float_cell(a, b[0], op))),
+            (ColumnData::F64(a, _), ColumnData::F64(b, _), None) => Ok(Column::bool(compare_floats(a, b, op))),
+            (ColumnData::F32(a, _), ColumnData::F32(b, _), None) => Ok(Column::bool(compare_floats(a, b, op))),
+            (ColumnData::F64(a, _), ColumnData::F64(b, _), Some(CellSide::Right)) => Ok(Column::bool(compare_float_cell(a, b[0], op))),
+            (ColumnData::F32(a, _), ColumnData::F32(b, _), Some(CellSide::Right)) => Ok(Column::bool(compare_float_cell(a, b[0], op))),
             _ => pair.map_order_rows(|o| op.matches_optional(o)).map(Column::bool),
         }
     }
@@ -212,22 +271,21 @@ impl Column {
             )));
         };
         let n = a.len();
-        self.admitted(ColumnOp::Compare, &mut crate::MemoryBudget::host_default(), |_| {
-            Ok(Column::bool(mapped_orders(n, &|o| op.matches_optional(o), |i| {
-                // SAFETY: `i < n == a.len()`.
-                av.is_valid(i).then(|| unsafe { a.get_unchecked(i).cmp(target) })
-            })))
+        let plan = ColumnOpPlan::for_fixed_output(DType::Bool, n, false, "comparison result");
+        self.admitted_plan(plan, &mut MemoryBudget::host_default(), |_| {
+            let values = (0..n).map(|i| av.is_valid_in_bounds(i) && op.matches(a.get(i).cmp(target))).collect();
+            Column::bool_with(values, av.clone())
         })
     }
 
-    /// The exact order of `self[i]` against `other[i]` for every row, `None` where
-    /// either side is missing — the one comparison owner: `str` lexically,
+    /// The exact order of `self[i]` against `other[i]` for every row. `None` covers
+    /// both missing pairs and unordered pairs containing a valid NaN. Use
+    /// [`compare`](Self::compare) for truth values with validity. Orders are `str` lexically,
     /// `datetime` by instant, `bool` with `false < true`, and numeric (or bool vs
     /// numeric) pairs EXACTLY: two integer-like sides as `i64`, an
     /// integer against a float by exact order (no float64 round trip, so
     /// `2^53 + 1 > 2^53`), float against float by value. [`compare`](Self::compare)
-    /// maps it to IEEE booleans; a directive comparison keeps `None` as a missing
-    /// truth. Two incompatible kinds are a [`VolasError::DType`];
+    /// maps unordered valid floats to IEEE booleans and keeps absent pairs unknown. Two incompatible kinds are a [`VolasError::DType`];
     /// unequal lengths a [`VolasError::Shape`].
     pub fn order_rows(&self, other: &Column) -> Result<Vec<Option<Ordering>>> {
         Pair::of(self, Operand::Column(other)).map_order_rows(|o| o)
@@ -237,8 +295,7 @@ impl Column {
     /// each part `(dtype it contributes, value)`. The column's dtype is the
     /// supertype of the parts (all int64 → int64, int32 → int32, all bool → bool, any float →
     /// float), and every value converts to it losslessly: an
-    /// integer past the float's exact range raises rather than rounding. A `NaN`
-    /// value (an all-missing reduction) becomes the target's missing cell.
+    /// integer past the float's exact range raises. A typed NA becomes a missing result cell.
     pub fn from_scalars(parts: &[(DType, Scalar)]) -> Result<Column> {
         let target = if !parts.is_empty() && parts.iter().all(|p| p.0 == DType::Bool) {
             DType::Bool // bool min / max stay bool (pandas)
@@ -248,7 +305,7 @@ impl Column {
         let mut out = Column::na_of(target, 0)?;
         for &(_, s) in parts {
             let cell = match s {
-                Scalar::F64(x) if x.is_nan() => Column::na_of(target, 1)?,
+                Scalar::NA(_) => Column::na_of(target, 1)?,
                 Scalar::F64(x) => Column::f64(vec![x]),
                 Scalar::F32(x) => Column::f32(vec![x]),
                 Scalar::I64(x) => Column::i64(vec![x]),
@@ -292,7 +349,7 @@ impl Column {
     /// datetime. Any missing cell makes it false (pandas).
     pub fn is_monotonic(&self, increasing: bool) -> bool {
         let n = self.len();
-        if self.has_missing() {
+        if self.has_missing() || self.has_nan() {
             return false;
         }
         if n < 2 {
@@ -335,14 +392,7 @@ impl Column {
         });
         match output {
             BitwiseOutput::Bool => Ok(Column::bool_from_options((0..pair.rows).map(|i| {
-                match (op, l.truth_at(li(i)), r.truth_at(ri(i))) {
-                    (BoolOp::And, Some(false), _) | (BoolOp::And, _, Some(false)) => Some(false),
-                    (BoolOp::Or, Some(true), _) | (BoolOp::Or, _, Some(true)) => Some(true),
-                    (BoolOp::And, Some(a), Some(b)) => Some(a && b),
-                    (BoolOp::Or, Some(a), Some(b)) => Some(a || b),
-                    (BoolOp::Xor, Some(a), Some(b)) => Some(a ^ b),
-                    _ => None,
-                }
+                kleene(l.truth_at(li(i)), r.truth_at(ri(i)), op)
             }))),
             BitwiseOutput::I32 => i32_bitwise_column(pair.rows, integers.map(|x| x.map(|x| x as i32))),
             BitwiseOutput::I64 => Ok(Column::i64_from_options(integers)),
@@ -377,69 +427,24 @@ impl Column {
         Some(match self {
             Column { data: ColumnData::Bool(v, _) } => v[i],
             Column { data: ColumnData::Str(v, _) } => !v.get(i).is_empty(),
-            other => other.get_f64(i) != 0.0,
+            Column { data: ColumnData::F64(v, _) } => v[i] != 0.0,
+            Column { data: ColumnData::F32(v, _) } => v[i] != 0.0,
+            other => other.get_i64(i) != 0,
         })
     }
 
-    /// Sum, dtype-preserving (pandas): a float column -> float, int/bool -> i64
-    /// (bool counts trues). Computed natively (i64 in i64, exact past 2^53) and
-    /// checked: an int64 overflow is an error.
     pub fn sum(&self) -> Result<Scalar> {
-        Ok(match self {
-            Column { data: ColumnData::F64(v) } => Scalar::F64(stats::sum(v.as_slice())?),
-            Column { data: ColumnData::F32(v) } => Scalar::F32(stats::sum(v.as_slice())?),
-            Column { data: ColumnData::I64(v, val) } => Scalar::I64(sum_valid(v, val)?),
-            // int32 / bool sum promotes to int64 (pandas / numpy accumulator)
-            Column { data: ColumnData::I32(v, val) } => Scalar::I64(sum_valid(&widen_i64(v), val)?),
-            Column { data: ColumnData::Bool(v, val) } => Scalar::I64(sum_valid(&widen_i64(v), val)?),
-            other => Scalar::F64(stats::sum(&other.project_f64_vec())?),
-        })
+        self.reduce(reduce::Reduction::Sum, None, Default::default(), &mut MemoryBudget::host_default())
     }
 
-    /// Product, dtype-preserving (float -> float, int/bool -> i64), checked like
-    /// [`sum`](Self::sum).
     pub fn prod(&self) -> Result<Scalar> {
-        Ok(match self {
-            Column { data: ColumnData::F64(v) } => Scalar::F64(stats::prod(v.as_slice())?),
-            Column { data: ColumnData::F32(v) } => Scalar::F32(stats::prod(v.as_slice())?),
-            Column { data: ColumnData::I64(v, val) } => Scalar::I64(prod_valid(v, val)?),
-            Column { data: ColumnData::I32(v, val) } => Scalar::I64(prod_valid(&widen_i64(v), val)?),
-            Column { data: ColumnData::Bool(v, val) } => Scalar::I64(prod_valid(&widen_i64(v), val)?),
-            other => Scalar::F64(stats::prod(&other.project_f64_vec())?),
-        })
+        self.reduce(reduce::Reduction::Prod, None, Default::default(), &mut MemoryBudget::host_default())
     }
 
-    /// Minimum (`want_max = false`) / maximum, dtype-preserving (float -> float,
-    /// int -> i64, bool -> bool). Empty / all-missing -> `F64(NaN)`.
     pub fn extreme(&self, want_max: bool) -> Scalar {
-        match self {
-            Column { data: ColumnData::I64(v, val) } => match extreme_valid(v, val, want_max) {
-                Some(x) => Scalar::I64(x),
-                None => Scalar::F64(f64::NAN),
-            },
-            Column { data: ColumnData::I32(v, val) } => match extreme_valid(v, val, want_max) {
-                Some(x) => Scalar::I32(x),
-                None => Scalar::F64(f64::NAN),
-            },
-            Column { data: ColumnData::F32(v) } => {
-                Scalar::F32(stats::extreme(v.as_slice(), want_max).unwrap_or(f32::NAN))
-            }
-            Column { data: ColumnData::Bool(v, val) } => {
-                // min = all (AND) / max = any (OR), over present values; none -> NaN
-                let present = |i: usize| val.is_valid(i);
-                if !(0..v.len()).any(present) {
-                    Scalar::F64(f64::NAN)
-                } else if want_max {
-                    Scalar::Bool((0..v.len()).any(|i| present(i) && v[i]))
-                } else {
-                    Scalar::Bool((0..v.len()).all(|i| !present(i) || v[i]))
-                }
-            }
-            Column { data: ColumnData::F64(v) } => {
-                Scalar::F64(stats::extreme(v.as_slice(), want_max).unwrap_or(f64::NAN))
-            }
-            other => Scalar::F64(stats::extreme(&other.project_f64_vec(), want_max).unwrap_or(f64::NAN)),
-        }
+        let operation = if want_max { reduce::Reduction::Max } else { reduce::Reduction::Min };
+        self.reduce(operation, None, Default::default(), &mut MemoryBudget::host_default())
+            .unwrap_or(Scalar::NA(self.dtype()))
     }
 }
 

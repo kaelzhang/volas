@@ -22,7 +22,7 @@ fn operands(dtype: DType) -> (Column, Column) {
         DType::I64 => (Column::i64_with(vec![5; ROWS], left).unwrap(), Column::i64_with(vec![6; ROWS], right).unwrap()),
         DType::F32 => (Column::f32(vec![5.0; ROWS]), Column::f32(vec![6.0; ROWS])),
         DType::F64 => (Column::f64(vec![5.0; ROWS]), Column::f64(vec![6.0; ROWS])),
-        DType::Datetime => (Column::datetime(vec![5; ROWS]), Column::datetime(vec![6; ROWS])),
+        DType::Datetime => (Column::datetime(vec![5; ROWS]).unwrap(), Column::datetime(vec![6; ROWS]).unwrap()),
         DType::Utf8 => (Column::str(vec!["a".into(); ROWS]), Column::str(vec!["b".into(); ROWS])),
     }
 }
@@ -91,7 +91,7 @@ fn selection_routes() {
         let values = match dtype {
             DType::I32 => Column::i32(vec![7, 8, 9]),
             DType::I64 => Column::i64(vec![7, 8, 9]),
-            DType::Datetime => Column::datetime(vec![7, 8, 9]),
+            DType::Datetime => Column::datetime(vec![7, 8, 9]).unwrap(),
             DType::Utf8 => Column::str(vec!["a".into(), "b".into(), "c".into()]),
             DType::Bool | DType::F32 | DType::F64 => {
                 let (invalid, _) = operands(dtype);

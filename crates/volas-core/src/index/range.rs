@@ -371,7 +371,7 @@ mod tests {
         let inputs = [
             Column::i32(vec![2]),
             Column::f32(vec![2.0]),
-            Column::datetime(vec![1]),
+            Column::datetime(vec![1]).unwrap(),
             Column::bool(vec![true]),
             Column::i64_from_options([None]),
             Column::str_from_options([None]),

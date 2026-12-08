@@ -154,10 +154,4 @@ impl Build {
     pub(crate) fn mask<'py>(&mut self, py: Python<'py>, col: &volas_core::Column) -> PyResult<Bound<'py, PyAny>> {
         self.values(py, || Ok(col.validity_mask(false)), col.len())
     }
-
-    /// The inverse of a `cells`-cell `mask`, a new mask.
-    pub(crate) fn invert<'py>(&mut self, mask: &Bound<'py, PyAny>, cells: usize) -> PyResult<Bound<'py, PyAny>> {
-        self.take_array(cells, Cells::Bool)?;
-        mask.call_method0("__invert__")
-    }
 }

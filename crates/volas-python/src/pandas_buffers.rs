@@ -4,21 +4,20 @@
 //! look at what pandas keeps privately. It checks the selected backing and pays for
 //! the copy out of what the frame's budget leaves the column.
 
-use numpy::{PyArray1, PyArrayDescrMethods, PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods};
+use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use volas_core::{BufferKind, Column, DType, MemoryBudget, ValiditySpec};
+use volas_core::{BufferKind, Column, DType, ValiditySpec};
 
 use crate::array_like::NumpyKind;
 use crate::frame_input::PlannedSource;
 use crate::masked_array::{MaskedPair, PANDAS_MASKED};
-use crate::pyerr;
 use crate::sequence::declared_cells;
 
 /// Value bytes plus the word-aligned validity bound for a nullable fixed-width
-/// output. Floating-point columns carry missing values in-band.
+/// output.
 pub(crate) fn fixed_bytes(dtype: DType, rows: usize, nullable: bool) -> u128 {
-    let validity = if nullable && matches!(dtype, DType::I32 | DType::I64 | DType::Bool) {
+    let validity = if nullable {
         ValiditySpec::Bitmap { rows }
     } else {
         ValiditySpec::None
@@ -45,36 +44,7 @@ pub(crate) fn read_masked(
     contract.check_rows(declared_cells(obj)?.unwrap_or(0))?;
     pair.check_declared_rows(rows)?;
     pair.check()?;
-    check_stride(&data)?;
-    check_stride(&mask)?;
-
-    let budget = MemoryBudget::with_cap(Some(max_bytes));
-    budget.check_transient(rows, fixed_bytes(dtype, rows, false), "column values").map_err(pyerr)?;
-    let with_bitmap = fixed_bytes(dtype, rows, true);
-    // When even the bitmap fits, the shared reader discovers missing rows as
-    // usual. With less headroom, only the first missing row requires a charge.
-    if with_bitmap > budget.limit() && has_missing(&mask)? {
-        budget.check_transient(rows, with_bitmap, "column values").map_err(pyerr)?;
-    }
-    pair.read().map(Some)
-}
-
-fn check_stride(array: &Bound<'_, PyUntypedArray>) -> PyResult<()> {
-    let last = isize::try_from(array.len().saturating_sub(1)).ok();
-    if last.and_then(|last| last.checked_mul(array.strides()[0])).is_none() {
-        return Err(PyValueError::new_err(format!("{PANDAS_MASKED} stride exceeds the addressable range")));
-    }
-    Ok(())
-}
-
-fn has_missing(mask: &Bound<'_, PyUntypedArray>) -> PyResult<bool> {
-    let mask = mask.cast::<PyArray1<bool>>()?;
-    let _reading = mask.try_readonly()?;
-    let data = mask.data().cast::<u8>();
-    let stride = mask.strides()[0];
-    // SAFETY: the live 1-D bool ndarray was checked with its byte stride, and no
-    // Python callback runs while we read the flags as raw bytes.
-    Ok((0..mask.len()).any(|i| unsafe { *data.offset(i as isize * stride) != 0 }))
+    pair.read(contract.mode(), max_bytes).map(Some)
 }
 
 /// The cells a pandas `string[python]` array `arr` keeps privately — its 1-D `object`

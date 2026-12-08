@@ -2,21 +2,23 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 
 import volas
 
 
-# where/mask pairs the condition frame by NAME, never by position.
-# A same-set/different-order condition is reordered to match (the correct
-# result); a different name set or different index is an error.
-def test_where_aligns_by_name():
+# where/mask requires the condition frame to share the source's column order.
+def test_where_requires_column_alignment_in_order():
     prices = volas.DataFrame({"AAPL": [150.0, 152.0], "MSFT": [300.0, 305.0]})
-    signal = volas.DataFrame({"MSFT": [True, False], "AAPL": [False, True]})  # order differs
-    out = prices.where(signal)
-    # AAPL uses AAPL's signal [False, True]; MSFT uses MSFT's [True, False].
-    assert out["AAPL"].isna().to_list() == [True, False]
-    assert out["MSFT"].isna().to_list() == [False, True]
+    signal = volas.DataFrame({"MSFT": [True, False], "AAPL": [False, True]})
+    with pytest.raises(ValueError):
+        prices.where(signal)
+    result = prices.where(signal[["AAPL", "MSFT"]])
+    assert result.columns == ["AAPL", "MSFT"]
+    np.testing.assert_array_equal(result.index, prices.index)
+    assert result["AAPL"].to_list() == [volas.NA, 152.0]
+    assert result["MSFT"].to_list() == [300.0, volas.NA]
 
 
 def test_where_different_column_set_raises():

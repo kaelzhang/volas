@@ -16,5 +16,5 @@ fn mavp_batch_resume_carries_the_tail_once() {
         mavp.recursive_resume(&values, &requests, &state, FROM, &mut out).unwrap().unwrap()
     });
     assert_eq!(advanced, expected.after);
-    assert_eq!(out, expected.values[FROM..]);
+    assert_eq!(out, expected.values.as_f64().unwrap()[FROM..]);
 }

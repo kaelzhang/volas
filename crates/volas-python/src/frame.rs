@@ -4,14 +4,13 @@
 //! / `frame_io` / `frame_repr` / `frame_access` / `frame_index` / `frame_window`.
 
 use volas_core::ColumnView;
-use std::sync::Arc;
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use volas_core::{
     CellWrite, CmpOp, Column, DataFrame, Derivation, DType, Index,
-    IndexKind, Series,
+    IndexKind,
 };
 
 #[allow(unused_imports)]
@@ -181,8 +180,9 @@ impl<'a> Meta<'a> {
 ///         visible rows). On a DataFrame source, valid directives are computed on
 ///         first request and all entries are validated before the source changes;
 ///         invalid directives raise the same error as ``df[[...]]``. The constructor
-///         publishes its cache only on success and only if the source has not been
-///         modified while evaluating other arguments such as ``index=``. Dict sources
+///         publishes its cache to the source only with default indicator options,
+///         after success, and if evaluating arguments such as ``index=`` left the
+///         source unchanged. Dict sources
 ///         require existing keys. Duplicate identities raise, an empty list keeps no
 ///         column, and absent columns are never NaN-filled.
 ///     index (Sequence, optional): row labels (int64, str or datetime), one per row,
@@ -194,6 +194,12 @@ impl<'a> Meta<'a> {
 ///         bar in its period folds into it. Requires a DatetimeIndex.
 ///     cumulators (dict[str, str], optional): per-column aggregator overrides for folding
 ///         (e.g. ``{'amount': 'sum'}``); only meaningful together with ``time_frame``.
+///     nan_policy: NaN policy for declared directives and ``time_frame`` folds.
+///     ignore_na, window_basis: clocks for recursive and finite-window directives,
+///         respectively. Non-default indicator options require a directive in
+///         ``columns`` or ``max_lookback``. With ``time_frame``, ``nan_policy``
+///         can configure folding on its own.
+///     skipna, min_count: participation rules for ``time_frame`` folds.
 ///     dtype (str, optional): cast every column to a single dtype at construction
 ///         (e.g. ``'float32'``), like pandas ``DataFrame(data, dtype=...)``.
 ///     window (int, optional): make this a bounded rolling-window frame showing only
@@ -354,24 +360,6 @@ impl PyDataFrame {
             .map_err(pyerr)
     }
 
-    /// Reduce each reducible column ([`reduces`]) to a float64 statistic -> a Series
-    /// indexed by column name (pandas column-wise `df.sem()` etc.). `op` reads the
-    /// column's float64 domain values (`op_name` names it): an int64 past 2^53
-    /// raises.
-    pub(crate) fn reduce_cols(&self, op_name: &str, op: impl Fn(&[f64]) -> f64) -> PyResult<PySeries> {
-        let view = self.read()?;
-        let df = view.as_ref();
-        let mut names = Vec::new();
-        let mut vals = Vec::new();
-        for (name, col) in df.names().iter().zip(df.columns()).filter(|(_, c)| reduces(c)) {
-            names.push(name.clone());
-            vals.push(op(&col.to_f64_domain(op_name).map_err(pyerr)?));
-        }
-        Ok(PySeries {
-            inner: Series::new(None, Column::f64(vals), Arc::new(Index::new(None, volas_core::IndexKind::Str(names.into())).map_err(pyerr)?)).map_err(pyerr)?,
-        })
-    }
-
     /// Directional fill (`forward` = ffill, else bfill) over every column,
     /// delegating to the per-column validity-aware `Column::fill_dir` so int /
     /// bool / str holes carry directionally too (like the Series version), not
@@ -386,44 +374,9 @@ impl PyDataFrame {
         )
     }
 
-    /// Pairwise matrix (corr / cov) over the reducible columns ([`reduces`]); result column `j`
-    /// is `[op(col_i, col_j) for i]`, indexed and labelled by the column names.
-    /// Backs `corr` / `cov`.
-    pub(crate) fn corr_cov(&self, op_name: &str, op: fn(&[f64], &[f64]) -> f64) -> PyResult<PyDataFrame> {
-        let view = self.read()?;
-        let df = view.as_ref();
-        let k = df.columns().iter().filter(|c| reduces(c)).count() as u128;
-        let work_bytes = k
-            .saturating_mul(df.height() as u128)
-            .saturating_add(k.saturating_mul(k))
-            .saturating_mul(std::mem::size_of::<f64>() as u128);
-        volas_core::admit_bytes(df.height(), work_bytes, "pairwise matrix bytes").map_err(pyerr)?;
-        // float64 math: an int64 past 2^53 raises
-        let numeric: Vec<(String, Vec<f64>)> = df
-            .names()
-            .iter()
-            .zip(df.columns())
-            .filter(|(_, c)| reduces(c))
-            .map(|(n, c)| Ok((n.clone(), c.to_f64_domain(op_name).map_err(pyerr)?)))
-            .collect::<PyResult<_>>()?;
-        let names: Vec<String> = numeric.iter().map(|(n, _)| n.clone()).collect();
-        let cols: Vec<Column> = numeric
-            .iter()
-            .map(|(_, cj)| Column::f64(numeric.iter().map(|(_, ci)| op(ci, cj)).collect()))
-            .collect();
-        let inner = DataFrame::new(
-            names.clone(),
-            cols,
-            Some(Index::new(None, volas_core::IndexKind::Str(names.into())).map_err(pyerr)?),
-        )
-        .map_err(pyerr)?;
-        PyDataFrame::plain(inner)
-    }
-
     /// `df.where` / `df.mask` shared core: per-cell keep/replace against a
-    /// same-shape boolean frame, dtype-preservingly per column (the default
-    /// `other = None` keeps each column's dtype and fills NA; an explicit numeric
-    /// `other` promotes via the supertype).
+    /// same-shape Boolean frame with identical columns and labels. Unknown
+    /// conditions produce NA. Known conditions can select a typed replacement.
     pub(crate) fn where_mask(
         &self,
         cond: &PyDataFrame,
@@ -440,44 +393,40 @@ impl PyDataFrame {
                 "where/mask: `cond` must have the same shape as the frame",
             ));
         }
-        // Match conditions by name while borrowing the original boolean buffers.
-        if base.names().iter().any(|name| !cond_df.has_column(name)) {
+        if base.names() != cond_df.names() {
             return Err(PyValueError::new_err(
-                "where/mask: `cond` columns must match the frame's columns by name",
+                "where/mask: condition columns must match the frame in the same order",
             ));
         }
         require_aligned(base.index(), cond_df.index())?;
-        let conditions = || base.names().iter().map(move |name| {
-            cond_df.column(name).expect("condition names were validated")
-        });
-        if let Some(cc) = conditions().find(|c| !matches!(c.view(), ColumnView::Bool(..))) {
+        if let Some(cc) = cond_df.columns().iter().find(|c| c.dtype() != DType::Bool) {
             return Err(PyTypeError::new_err(format!(
-                "where/mask: `cond` must be a boolean frame, got a {} column",
+                "where/mask: condition must be a boolean frame, got a {} column",
                 cc.dtype()
             )));
         }
-        let fill = other.map(FillScalar::of_frame).transpose()?.flatten();
-        let keeps = || conditions().map(move |condition| {
-            bool_mask_slice(condition).map(|values| volas_core::column::selection::Keep::Condition {
-                values,
+        let conditions = cond_df.columns();
+        let fill = if conditions.iter().any(|condition| needs_replacement(condition, is_where)) {
+            other.map(FillScalar::of_frame).transpose()?.flatten()
+        } else {
+            None
+        };
+        let selections = || base.columns().iter().zip(conditions).map(|(col, condition)| {
+            let keep = volas_core::column::selection::Keep::Condition {
+                values: condition,
                 keep_on_true: is_where,
-            })
+            };
+            let replacement = fill.as_ref().filter(|_| needs_replacement(condition, is_where));
+            (col, keep, replacement)
         });
         let mut total_bytes = 0u128;
-        for (col, keep) in base.columns().iter().zip(keeps()) {
-            let keep = keep?;
-            if !(0..col.len()).all(keep.predicate(col)) {
-                total_bytes = total_bytes.saturating_add(crate::series_support::select_output_bytes(
-                    col,
-                    fill.as_ref(),
-                    keep.predicate(col),
-                )?);
-            }
+        for (col, keep, fill) in selections() {
+            total_bytes = total_bytes.saturating_add(select_output_bytes(col, keep, fill)?);
         }
         let mut budget = volas_core::MemoryBudget::host_default();
         budget.check_transient(base.height(), total_bytes, "masked frame bytes").map_err(pyerr)?;
-        let cols = base.columns().iter().zip(keeps()).map(|(col, keep)| {
-            crate::series_support::select_with_budget(col, keep?, fill.as_ref(), &mut budget)
+        let cols = selections().map(|(col, keep, fill)| {
+            select_with_budget(col, keep, fill, &mut budget)
         }).collect::<PyResult<Vec<_>>>()?;
         cells(base, cols)
     }
@@ -683,17 +632,22 @@ impl PyDataFrame {
                 extras.push((key.to_owned(), v));
             }
         }
-        // The frame's data columns, in its order, then any other key.
+        // The data columns in frame order, typed for raw admission, then other keys.
+        let raw = self.tf.as_ref().map(|tf| tf.raw_bars_or_seed());
         let mut names = Vec::with_capacity(inner.width() + extras.len());
         let mut cols = Vec::with_capacity(inner.width() + extras.len());
         for (pos, value) in data_vals.into_iter().enumerate() {
             let Some(v) = value else { continue };
-            let dt = inner.columns()[pos].dtype();
+            let name = &inner.names()[pos];
+            let dt = match raw {
+                Some(frame) => frame.column(name).map_err(pyerr)?.dtype(),
+                None => inner.columns()[pos].dtype(),
+            };
             cols.push(scalar_to_column(&v, dt)?);
-            names.push(inner.names()[pos].clone());
+            names.push(name.clone());
         }
         for (key, v) in extras {
-            cols.push(pyany_to_column(&pyo3::types::PyList::new(dict.py(), [v])?.into_any())?);
+            cols.push(pyany_to_column(&pyo3::types::PyList::new(dict.py(), [v])?.into_any(), None)?);
             names.push(key);
         }
         // The one-row index. A RangeIndex auto-extends (None → a fresh range of len 1).

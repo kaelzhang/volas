@@ -53,7 +53,7 @@ impl PyDataFrame {
     /// Element-wise membership in `values` -> a boolean frame (pandas `isin`).
     pub(crate) fn isin(&self, values: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
-        let probe = pyany_to_column(values)?;
+        let probe = pyany_to_column(values, None)?;
         let keys = crate::series_transform::membership_keys(&probe)?;
         apply_column_op(df, volas_core::ColumnOp::IsIn, "membership frame bytes", |position, _| {
             Ok(PySeries { inner: df.series_at(position) }.isin_keys(&keys)?.inner.into_data())
@@ -104,12 +104,15 @@ impl PyDataFrame {
     /// A fixed-window rolling aggregator over every numeric column (pandas
     /// `df.rolling(window, min_periods, center)`). Compatibility surface —
     /// prefer directives in live systems (see `Series.rolling`).
-    #[pyo3(signature = (window, min_periods = None, center = false))]
+    #[pyo3(signature = (window, min_periods = None, center = false, *, skipna = true, min_count = 1, nan_policy = "propagate"))]
     pub(crate) fn rolling(
         &self,
         #[pyo3(from_py_with = crate::convert::extract_integer)] window: i64,
         #[pyo3(from_py_with = crate::convert::extract_optional_integer)] min_periods: Option<i64>,
         center: bool,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
     ) -> PyResult<PyRollingFrame> {
         if window < 1 {
             return Err(PyValueError::new_err("rolling window must be >= 1"));
@@ -120,28 +123,41 @@ impl PyDataFrame {
         if min_periods.is_some_and(|m| m > window) {
             return Err(PyValueError::new_err("min_periods must be <= window"));
         }
+        let options = crate::reduction::options(skipna, min_count, nan_policy)?;
         Ok(PyRollingFrame {
             frame: self.read()?.into_owned(),
-            window: window as usize,
-            min_periods: min_periods.unwrap_or(window) as usize,
-            center,
+            spec: crate::window::WinSpec {
+                window: window as usize,
+                min_periods: min_periods.unwrap_or(window) as usize,
+                center,
+                options,
+            },
         })
     }
     /// An expanding (cumulative) aggregator over every numeric column.
-    #[pyo3(signature = (min_periods = 1))]
+    #[pyo3(signature = (min_periods = 1, *, skipna = true, min_count = 1, nan_policy = "propagate"))]
     pub(crate) fn expanding(
         &self,
         #[pyo3(from_py_with = crate::convert::extract_integer)] min_periods: i64,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
     ) -> PyResult<PyExpandingFrame> {
         non_negative("min_periods", min_periods)?;
+        let options = crate::reduction::options(skipna, min_count, nan_policy)?;
         Ok(PyExpandingFrame {
             frame: self.read()?.into_owned(),
-            min_periods: min_periods as usize,
+            spec: crate::window::WinSpec {
+                window: usize::MAX,
+                min_periods: min_periods as usize,
+                center: false,
+                options,
+            },
         })
     }
     /// An exponentially-weighted aggregator over every numeric column (pandas
     /// `ewm`: exactly one of com / span / halflife / alpha).
-    #[pyo3(signature = (com = None, span = None, halflife = None, alpha = None, min_periods = 0, adjust = true, ignore_na = false))]
+    #[pyo3(signature = (com = None, span = None, halflife = None, alpha = None, min_periods = 0, adjust = true, ignore_na = false, *, nan_policy = "propagate"))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ewm(
         &self,
@@ -152,14 +168,18 @@ impl PyDataFrame {
         #[pyo3(from_py_with = crate::convert::extract_integer)] min_periods: i64,
         adjust: bool,
         ignore_na: bool,
+        nan_policy: &str,
     ) -> PyResult<PyEwmFrame> {
-        non_negative("min_periods", min_periods)?;
+        let min_periods = non_negative("min_periods", min_periods)?;
+        let alpha = crate::window::resolve_alpha(com, span, halflife, alpha)?;
+        let nan_policy = crate::reduction::nan_policy(nan_policy)?;
         Ok(PyEwmFrame {
             frame: self.read()?.into_owned(),
-            alpha: crate::window::resolve_alpha(com, span, halflife, alpha)?,
+            alpha,
             adjust,
-            ignore_na,
-            min_periods: min_periods as usize,
+            clock: crate::reduction::clock(ignore_na),
+            nan_policy,
+            min_periods,
         })
     }
 
@@ -169,31 +189,42 @@ impl PyDataFrame {
     /// raises `ValueError`.
     #[pyo3(signature = (how = "any"))]
     pub(crate) fn dropna(&self, how: &str) -> PyResult<PyDataFrame> {
-        let view = self.read()?;
-        if how != "any" && how != "all" {
-            return Err(PyValueError::new_err(format!(
-                "dropna: invalid `how` {how:?} (expected 'any' or 'all')"
-            )));
-        }
-        let df = view.as_ref();
-        let cols = df.columns();
-        let all = how == "all";
-        // The common case preserves a contiguous slice without a row scan or
-        // a temporary vector of positions.
-        let keep_every_row = cols.is_empty() || (df.height() != 0 && if all {
-            cols.iter().any(|c| !c.has_missing())
-        } else {
-            !cols.iter().any(Column::has_missing)
-        });
-        let rows = if keep_every_row {
-            RowSel::range(0, df.height())
-        } else {
-            RowSel::Positions((0..df.height())
-                .filter(|&i| if all { cols.iter().any(|c| c.is_valid(i)) }
-                             else { cols.iter().all(|c| c.is_valid(i)) })
-                .collect())
-        };
-        self.derive_rows(&view, &rows)
+        self.drop_special(how, "dropna", |col, row| !col.is_valid(row), Column::na_count)
+    }
+
+    /// Drop rows containing valid NaN values.
+    #[pyo3(signature = (how = "any"))]
+    pub(crate) fn drop_nans(&self, how: &str) -> PyResult<PyDataFrame> {
+        self.drop_special(how, "drop_nans", is_nan_at, Column::nan_count)
+    }
+
+    /// Identify valid IEEE NaN cells.
+    pub(crate) fn isnan(&self) -> PyResult<PyDataFrame> {
+        self.classify_floats(Column::isnan_in_budget)
+    }
+
+    /// Identify valid finite cells.
+    pub(crate) fn isfinite(&self) -> PyResult<PyDataFrame> {
+        self.classify_floats(Column::isfinite_in_budget)
+    }
+
+    /// Replace valid NaN cells in each column.
+    pub(crate) fn fill_nan(&self, value: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
+        let df = self.data_view()?;
+        let fill = FillScalar::of_frame(value)?;
+        let mut budget = volas_core::MemoryBudget::host_default();
+        let cols = df.columns().iter().map(|col| {
+            if col.nan_count() == 0 {
+                return Ok(col.clone());
+            }
+            match &fill {
+                Some(fill) => fill.with_replacement(col.dtype(), |replacement| {
+                    col.fill_nan_in_budget(replacement, &mut budget).map_err(pyerr)
+                }),
+                None => col.fill_nan_in_budget(volas_core::Replacement::Missing, &mut budget).map_err(pyerr),
+            }
+        }).collect::<PyResult<Vec<_>>>()?;
+        cells(&df, cols)
     }
 
     /// Replace missing values with `value` in every column (pandas `fillna`),
@@ -231,7 +262,7 @@ impl PyDataFrame {
             if !c.has_missing() {
                 return Ok(0);
             }
-            crate::series_support::select_output_bytes(c, Some(&fill), keep.predicate(c))
+            select_output_bytes(c, keep, Some(&fill))
         })?;
         volas_core::admit_bytes(view.height(), total_bytes, "filled frame bytes").map_err(pyerr)?;
         let cols = view.columns().iter().map(|c| {
@@ -275,34 +306,50 @@ impl PyDataFrame {
     // column, pandas df.cumsum() etc.). cumulatives / abs / clip keep dtype;
     // diff / shift / rank are always float. -------------------------------------
 
-    /// Column-wise cumulative sum (pandas `cumsum`), dtype-preserving.
-    pub(crate) fn cumsum(&self) -> PyResult<PyDataFrame> {
-        let df = &self.data_view()?;
-        apply_column_op(df, volas_core::ColumnOp::Unary(UnaryOp::CumSum), "cumulative frame bytes", |position, _| {
-            Ok(PySeries { inner: df.series_at(position) }.cumsum()?.inner.into_data())
-        })
+    #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    pub(crate) fn cumsum(
+        &self,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
+    ) -> PyResult<PyDataFrame> {
+        let options = crate::reduction::options(skipna, min_count, nan_policy)?;
+        self.cumulative(volas_core::Reduction::Sum, options)
     }
-    /// Column-wise cumulative maximum (pandas `cummax`).
-    pub(crate) fn cummax(&self) -> PyResult<PyDataFrame> {
-        let df = &self.data_view()?;
-        apply_column_op(df, volas_core::ColumnOp::Unary(UnaryOp::CumMax), "cumulative frame bytes", |position, _| {
-            Ok(PySeries { inner: df.series_at(position) }.cummax()?.inner.into_data())
-        })
+
+    #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    pub(crate) fn cumprod(
+        &self,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
+    ) -> PyResult<PyDataFrame> {
+        let options = crate::reduction::options(skipna, min_count, nan_policy)?;
+        self.cumulative(volas_core::Reduction::Prod, options)
     }
-    /// Column-wise cumulative minimum (pandas `cummin`).
-    pub(crate) fn cummin(&self) -> PyResult<PyDataFrame> {
-        let df = &self.data_view()?;
-        apply_column_op(df, volas_core::ColumnOp::Unary(UnaryOp::CumMin), "cumulative frame bytes", |position, _| {
-            Ok(PySeries { inner: df.series_at(position) }.cummin()?.inner.into_data())
-        })
+
+    #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    pub(crate) fn cummin(
+        &self,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
+    ) -> PyResult<PyDataFrame> {
+        let options = crate::reduction::options(skipna, min_count, nan_policy)?;
+        self.cumulative(volas_core::Reduction::Min, options)
     }
-    /// Column-wise cumulative product (pandas `cumprod`).
-    pub(crate) fn cumprod(&self) -> PyResult<PyDataFrame> {
-        let df = &self.data_view()?;
-        apply_column_op(df, volas_core::ColumnOp::Unary(UnaryOp::CumProd), "cumulative frame bytes", |position, _| {
-            Ok(PySeries { inner: df.series_at(position) }.cumprod()?.inner.into_data())
-        })
+
+    #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    pub(crate) fn cummax(
+        &self,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
+    ) -> PyResult<PyDataFrame> {
+        let options = crate::reduction::options(skipna, min_count, nan_policy)?;
+        self.cumulative(volas_core::Reduction::Max, options)
     }
+
     /// Column-wise absolute value (pandas `abs`), dtype-preserving.
     pub(crate) fn abs(&self) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
@@ -350,13 +397,13 @@ impl PyDataFrame {
         })
     }
     /// Column-wise rank (pandas `rank`); always float.
-    #[pyo3(signature = (method = "average", ascending = true, pct = false, na_option = "keep"))]
-    pub(crate) fn rank(&self, method: &str, ascending: bool, pct: bool, na_option: &str) -> PyResult<PyDataFrame> {
+    #[pyo3(signature = (method = "average", ascending = true, pct = false))]
+    pub(crate) fn rank(&self, method: &str, ascending: bool, pct: bool) -> PyResult<PyDataFrame> {
+        let method = crate::series_transform::rank_method(method)?;
         let df = &self.data_view()?;
-        let (method, na) = crate::series_transform::rank_options(method, na_option)?;
-        let op = UnaryOp::Rank { method, ascending, pct, na_top: na };
+        let op = UnaryOp::Rank { method, ascending, pct };
         apply_column_op(df, volas_core::ColumnOp::Unary(op), "ranked frame bytes", |_, col| {
-            col.unary(op).map_err(pyerr)
+            col.rank(method, ascending, pct).map_err(pyerr)
         })
     }
 
@@ -390,8 +437,59 @@ impl PyDataFrame {
         self.mask_na(true)
     }
 
-    /// Boolean mask of present (non-NaN) cells -> a bool DataFrame (pandas `notna`).
+    /// Boolean mask of present (valid) cells -> a bool DataFrame (pandas `notna`).
     pub(crate) fn notna(&self) -> PyResult<PyDataFrame> {
         self.mask_na(false)
+    }
+}
+
+impl PyDataFrame {
+    fn cumulative(
+        &self, operation: volas_core::Reduction, options: volas_core::ReductionOptions,
+    ) -> PyResult<PyDataFrame> {
+        let df = self.data_view()?;
+        let mut budget = volas_core::MemoryBudget::host_default();
+        let cols = df.columns().iter().map(|col| {
+            crate::reduction::cumulative(col, operation, options, &mut budget)
+        }).collect::<PyResult<Vec<_>>>()?;
+        cells(&df, cols)
+    }
+
+    fn classify_floats(
+        &self,
+        classify: fn(&Column, &mut volas_core::MemoryBudget) -> volas_core::Result<Column>,
+    ) -> PyResult<PyDataFrame> {
+        let df = self.data_view()?;
+        let mut budget = volas_core::MemoryBudget::host_default();
+        let cols = df.columns().iter().map(|col| classify(col, &mut budget).map_err(pyerr))
+            .collect::<PyResult<Vec<_>>>()?;
+        cells(&df, cols)
+    }
+
+    fn drop_special(
+        &self, how: &str, operation: &str,
+        special: impl Fn(&Column, usize) -> bool,
+        count: impl Fn(&Column) -> usize,
+    ) -> PyResult<PyDataFrame> {
+        if !matches!(how, "any" | "all") {
+            return Err(PyValueError::new_err(format!(
+                "{operation}: invalid how {how:?} (expected 'any' or 'all')"
+            )));
+        }
+        let view = self.read()?;
+        let cols = view.columns();
+        let all = how == "all";
+        if cols.is_empty() || (if all { cols.iter().any(|c| count(c) == 0) }
+                              else { cols.iter().all(|c| count(c) == 0) }) {
+            return self.derive_rows(&view, &RowSel::range(0, view.rows()));
+        }
+        let keep = |row| {
+            if all { cols.iter().any(|c| !special(c, row)) }
+            else { cols.iter().all(|c| !special(c, row)) }
+        };
+        let selected = (0..view.rows()).filter(|&row| keep(row)).count();
+        let mut positions = volas_core::reserve_rows(selected, "filtered frame rows").map_err(pyerr)?;
+        positions.extend((0..view.rows()).filter(|&row| keep(row)));
+        self.derive_rows(&view, &RowSel::Positions(positions))
     }
 }

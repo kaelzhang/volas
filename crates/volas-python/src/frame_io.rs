@@ -1,37 +1,23 @@
 //! `DataFrame` import / export (NumPy, CSV, pandas, Arrow) and directive evaluation.
 
 
+use numpy::PyArrayDescr;
 use volas_core::{datetime::FractionalSeconds, ColumnView};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyList, PyString, PyTuple};
 use pyo3::Borrowed;
-use volas_core::column::F64Export;
 use volas_core::{
-    Column, DataFrame,
+    Column, DataFrame, IndicatorOptions,
 };
 use volas_directive::parse;
 
+use crate::convert::PandasBackend;
 use crate::format::{
     cell_to_csv, datetime_precision, index_label_csv, push_csv_record, reserve_text,
 };
 #[allow(unused_imports)]
 use crate::*;
-
-/// The cells of the frame's 2-D NA mask (row-major `h × w`, `True` where the cell is
-/// missing) — the index for an `na_value` fill into an exported NumPy matrix.
-fn frame_na_cells(df: &DataFrame) -> PyResult<Vec<bool>> {
-    let (h, w) = (df.height(), df.width());
-    let count = crate::numpy_array::admit_shape(&[h, w], std::mem::size_of::<bool>())?;
-    let cols = df.columns();
-    let mut data = volas_core::reserve_rows::<bool>(count, "NA mask cells").map_err(pyerr)?;
-    for i in 0..h {
-        for c in cols {
-            data.push(!c.is_valid(i));
-        }
-    }
-    Ok(data)
-}
 
 /// Guard a `fill_into` destination's shape against the expected `(h, w)`.
 fn check_fill_shape(shape: &[usize], h: usize, w: usize) -> PyResult<()> {
@@ -113,160 +99,56 @@ fn visit_fill_columns(
     }
 }
 
-trait FillFloat {
-    fn from_f64(value: f64) -> Self;
-    fn from_f32(value: f32) -> Self;
-}
-
-impl FillFloat for f32 {
-    #[inline]
-    fn from_f64(value: f64) -> Self {
-        value as f32
-    }
-
-    #[inline]
-    fn from_f32(value: f32) -> Self {
-        // LLVM elides a float32 → float64 → float32 round trip. Reproduce the
-        // bit it sets on signaling NaNs, preserving the payload and sign.
-        let bits = value.to_bits();
-        let nan = (bits & 0x7fff_ffff) > f32::INFINITY.to_bits();
-        f32::from_bits(bits | ((nan as u32) << 22))
-    }
-}
-
-impl FillFloat for f64 {
-    #[inline]
-    fn from_f64(value: f64) -> Self {
-        value
-    }
-
-    #[inline]
-    fn from_f32(value: f32) -> Self {
-        f64::from(value)
-    }
-}
-
-struct FillColumn<'a, T>(ndarray::ArrayViewMut1<'a, T>);
-
-impl<T: FillFloat> F64Export for FillColumn<'_, T> {
-    type Output = ();
-
-    #[inline]
-    fn write(mut self, values: impl ExactSizeIterator<Item = f64>) {
-        for (cell, value) in self.0.iter_mut().zip(values) {
-            *cell = T::from_f64(value);
-        }
-    }
-
-    #[inline]
-    fn try_write(mut self, values: impl ExactSizeIterator<Item = volas_core::Result<f64>>) -> volas_core::Result<()> {
-        for (cell, value) in self.0.iter_mut().zip(values) {
-            *cell = T::from_f64(value?);
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn write_f32(mut self, values: &[f32]) {
-        for (cell, &value) in self.0.iter_mut().zip(values) {
-            *cell = T::from_f32(value);
-        }
-    }
-}
-
-fn fill_array<T: FillFloat + numpy::Element>(
+fn fill_array<T: numpy::Element + Copy>(
     view: &crate::frame::Fresh<'_>,
     columns: Option<&FillNames<'_>>,
-    out: &mut crate::numpy_output::NumpyOutput<'_, T>,
+    out: &Bound<'_, PyAny>,
+    fill: Option<&Bound<'_, PyAny>>,
+    dtype: volas_core::DType,
+    convert: impl Fn(f64) -> T,
+    cell: impl Fn(&Column, usize) -> T,
 ) -> PyResult<()> {
     let frame = view.physical();
     let rows = view.rows();
-    // The shape first, from NumPy's own description: a destination is never seen as
-    // cells before it is known to be the right one.
-    check_fill_shape(out.shape(), rows, columns.map_or_else(|| frame.width(), FillNames::len))?;
-    let Some(mut array) = out.cells() else { return Ok(()) }; // no cell to write
-    // Check the float64 domain of all selected columns before writing any cell.
+    use numpy::PyUntypedArrayMethods;
+    let width = columns.map_or_else(|| frame.width(), FillNames::len);
+    check_fill_shape(out.cast::<numpy::PyArray2<T>>()?.shape(), rows, width)?;
+    let missing = fill.is_some() && visit_fill_missing(view, columns)?;
+    let mut filler = f64::NAN;
+    if let Some(value) = fill.filter(|_| missing) {
+        let target = if dtype == volas_core::DType::F32 {
+            numpy::dtype::<f32>(value.py())
+        } else {
+            numpy::dtype::<f64>(value.py())
+        };
+        filler = crate::export_target::flexible::admit_fill(value, &target)?.extract()?;
+    }
     visit_fill_columns(frame, columns, |_, source| {
-        let (column, start) = view.cells(source);
-        column.check_f64_export(start..start + rows, &frame.names()[source]).map_err(pyerr)
+        let (col, start) = view.cells(source);
+        crate::export_target::check_float(col, start..start + rows, if dtype == volas_core::DType::F32 { 24 } else { 53 })
     })?;
+    let mut output = crate::numpy_output::numpy_output::<T>(out, "fill_into: `out`")?
+        .ok_or_else(|| PyTypeError::new_err("the destination dtype changed during fill admission"))?;
+    check_fill_shape(output.shape(), rows, width)?;
+    let Some(mut array) = output.cells() else { return Ok(()) };
     visit_fill_columns(frame, columns, |dest, source| {
-        let (column, start) = view.cells(source);
-        let out = array.column_mut(dest);
-        column.export_f64(start..start + rows, Some(&frame.names()[source]), FillColumn(out)).map_err(pyerr)
+        let (col, start) = view.cells(source);
+        for (offset, slot) in array.column_mut(dest).iter_mut().enumerate() {
+            let row = start + offset;
+            *slot = if col.is_valid(row) { cell(col, row) } else { convert(filler) };
+        }
+        Ok(())
     })
 }
 
-/// Substitute `na_value` into the missing cells (`mask`) of an exported array, in place;
-/// a no-op when either the mask or the value is absent.
-fn fill_na_2d<'py>(
-    arr: Bound<'py, PyAny>,
-    mask: Option<&Bound<'py, PyAny>>,
-    na_value: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyAny>> {
-    if let (Some(m), Some(nv)) = (mask, na_value) {
-        crate::numpy_export::set_numpy_missing(&arr, m, nv)?;
-    }
-    Ok(arr)
-}
-
-/// A lossless 2-D `object` NumPy array of `df`: each cell its own typed Python value
-/// (`volas.Timestamp` / `volas.NA` / str / number) via `scalar_to_py`. Backs the
-/// default mixed-frame export — taking a `&DataFrame` so a windowed frame passes
-/// its logical M view — built by [`default_matrix_plan`].
-fn object_array<'py>(py: Python<'py>, build: &mut crate::export_plan::Build, df: &DataFrame) -> PyResult<Bound<'py, PyAny>> {
-    let cols = df.columns();
-    let (h, w) = (df.height(), df.width());
-    let arr = build.object_array(py, h * w, |i| scalar_to_py(py, &cols[i % w], i / w))?;
-    arr.call_method1("reshape", ((h, w),))
-}
-
-/// The buffers a frame's default export builds: with a fill over a missing
-/// cell, its 2-D NA mask first; then the matrix, typed ([`DefaultExport::Float`],
-/// [`DefaultExport::Datetime`]) or every cell boxed into an object array.
-fn default_matrix_plan(py: Python<'_>, df: &DataFrame, filled: bool) -> PyResult<crate::export_plan::ExportPlan> {
-    use crate::export_plan::{Buffer, ExportPlan};
-    let cells = crate::numpy_array::admit_shape(&[df.height(), df.width()], std::mem::size_of::<f64>())?;
-    let mut plan = ExportPlan::new(cells);
-    if filled && df.columns().iter().any(Column::has_missing) {
-        plan.hold(Buffer::Mask(cells));
-    }
-    match DefaultExport::of(df.columns()) {
-        DefaultExport::Float | DefaultExport::Datetime => {
-            plan.hold(Buffer::Values { cells, itemsize: 8 });
-        }
-        DefaultExport::Objects => {
-            let objects = df.columns().iter().map(|col| crate::pyheap::cell_objects(py, col, false)).sum::<PyResult<u128>>()?;
-            plan.object_array(cells, objects);
-        }
-    }
-    Ok(plan)
-}
-
-/// The array a frame's default export (no dtype) builds.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DefaultExport {
-    /// A checked `float64` matrix: every column numeric or bool (an empty frame
-    /// counts — `all` over no columns is true, checked first).
-    Float,
-    /// A `datetime64[ns]` matrix: every column a datetime.
-    Datetime,
-    /// A lossless object matrix ([`object_array`]): any other mix.
-    Objects,
-}
-
-impl DefaultExport {
-    fn of(cols: &[Column]) -> Self {
-        if cols.iter().all(|c| {
-            matches!(c.view(), ColumnView::F64(_) | ColumnView::F32(_) | ColumnView::I64(..) | ColumnView::I32(..) | ColumnView::Bool(..))
-        }) {
-            Self::Float
-        } else if cols.iter().all(|c| matches!(c.view(), ColumnView::Datetime(_))) {
-            Self::Datetime
-        } else {
-            Self::Objects
-        }
-    }
+fn visit_fill_missing(view: &crate::frame::Fresh<'_>, columns: Option<&FillNames<'_>>) -> PyResult<bool> {
+    let mut missing = false;
+    visit_fill_columns(view.physical(), columns, |_, source| {
+        let (col, start) = view.cells(source);
+        missing |= (start..start + view.rows()).any(|row| !col.is_valid(row));
+        Ok(())
+    })?;
+    Ok(missing)
 }
 
 #[pymethods]
@@ -274,12 +156,11 @@ impl PyDataFrame {
 
     /// Evaluate an indicator directive and return its values as a NumPy array.
     ///
-    /// A pure, stateless evaluation: it parses and computes the directive and leaves
-    /// the frame untouched — no column is created, and no cache is read or written. A
-    /// name reads a data column (never a cached directive column, which may be stale) or
-    /// a built-in command; a name that is both is ambiguous and raises. A bounded-window
-    /// frame returns its visible rows, and computes only a directive it can compute
-    /// exactly from the rows it keeps — one that depends on a trailing window of at most
+    /// A pure, stateless evaluation leaves the frame untouched. A matching cached
+    /// directive requires the same calculation options. Name resolution uses data
+    /// columns and built-in commands. A name that is both is ambiguous and raises.
+    /// A bounded-window frame returns its visible rows and only evaluates directives it
+    /// can compute exactly from the rows it keeps — a trailing window of at most
     /// ``max_lookback`` rows; anything else (a recursion, a longer lookback) raises
     /// ``ValueError`` — a declared recursion is read as its column, ``df[directive]``.
     /// For a cached, incrementally-refreshed result use ``df[directive]`` (a Series)
@@ -287,10 +168,8 @@ impl PyDataFrame {
     ///
     /// The result is exported exactly like ``Series.to_numpy``: a boolean result
     /// holding a missing truth (e.g. the warm-up rows of ``'close > ma:20'``) raises
-    /// unless ``dtype`` / ``na_value`` say what a missing cell is. If missing integers
-    /// require default float64 export, a present integer outside ±2⁵³ raises
-    /// `TypeError` naming the column. Use `dtype='object'` for exact values and
-    /// missing cells, or `dtype='int64'` with an integer fill.
+    /// unless ``dtype`` or ``na_value`` specify the missing representation.
+    /// A nullable integer result follows the same rule.
     ///
     /// Args:
     ///     directive (str): the directive, e.g. ``'macd'``, ``'boll.upper:20'``,
@@ -306,20 +185,28 @@ impl PyDataFrame {
     ///
     /// Returns:
     ///     numpy.ndarray
-    #[pyo3(signature = (directive, dtype = None, na_value = None))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (directive, dtype = None, na_value = None, *, nan_policy = "propagate", ignore_na = true, window_basis = "observations"))]
     pub(crate) fn exec<'py>(
         &self,
         py: Python<'py>,
         directive: &str,
         dtype: Option<&str>,
         na_value: Option<Bound<'py, PyAny>>,
+        nan_policy: &str,
+        ignore_na: bool,
+        window_basis: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let node = parse(directive).map_err(directive_err)?;
-        let col = self.evaluate(&*self.binding_frame()?, &node, directive)?;
+        let options = crate::reduction::indicator_options(nan_policy, ignore_na, window_basis)?;
+        let dtype = dtype.map(|name| -> PyResult<_> {
+            let dtype = py.import("numpy")?.call_method1("dtype", (name,))?.cast_into::<PyArrayDescr>()?;
+            crate::export_target::ExportTarget::of(&dtype)?;
+            Ok(dtype.into_any())
+        }).transpose()?;
+        let col = self.evaluate_export(directive, options)?;
         if dtype.is_none() && na_value.is_none() {
-            return column_into_numpy(py, col, directive); // the fresh result, moved without a copy
+            return column_into_numpy(py, col, directive);
         }
-        let dtype = dtype.map(|dt| PyString::new(py, dt).into_any());
         column_to_numpy_with(py, &col, Some(directive), dtype.as_ref(), na_value.as_ref())
     }
 
@@ -345,17 +232,14 @@ impl PyDataFrame {
         Ok(Self::from_parts(self.inner.try_clone().map_err(pyerr)?, self.tf.clone(), self.window.clone()))
     }
 
-    /// Convert to a `pandas.DataFrame`. pandas is imported lazily (only here), so
-    /// volas stays pandas-free at import. A datetime column holds UTC instants and
-    /// exports as `datetime64[ns, UTC]`; the index keeps its own zone.
-    /// The `'numpy'` backend promotes integers with missing values to float64
-    /// and raises `TypeError` naming the column for a present integer outside
-    /// ±2⁵³. Use `dtype_backend='numpy_nullable'` to retain exact integers and NA.
-    /// Each column and the index are exported into buffers the result owns and
-    /// handed to pandas without a further copy; the zone conversion of a datetime
-    /// column or index is the one copy pandas makes. The whole export is admitted
-    /// against the host before its first buffer exists.
-    #[pyo3(signature = (dtype_backend = "numpy"))]
+    /// Convert to a `pandas.DataFrame`, keeping the index and its zone.
+    /// The default `'numpy_nullable'` uses pandas nullable dtypes, preserves
+    /// exact integers, and distinguishes NA from valid floating-point NaN.
+    /// `'pyarrow'` uses Arrow-backed columns and preserves their validity.
+    /// `'numpy'` writes both floating-point states as NaN, promotes integers with
+    /// NA to float64, and raises `OverflowError` if a present integer in such a
+    /// column lies outside ±2⁵³. NumPy-backed datetime columns use `datetime64[ns, UTC]`.
+    #[pyo3(signature = (dtype_backend = "numpy_nullable"))]
     pub(crate) fn to_pandas<'py>(&self, py: Python<'py>, dtype_backend: &str) -> PyResult<Bound<'py, PyAny>> {
         let view = self.read()?;
         crate::pandas_export::frame_to_pandas(py, view.as_ref(), dtype_backend)
@@ -364,7 +248,8 @@ impl PyDataFrame {
     /// Write the frame as CSV (pandas-subset). With no `path`, returns the CSV
     /// string. Datetime columns are written as formatted strings. Every shape reads
     /// back with `read_csv` (`index_col=0` when the index is written): a record of one
-    /// empty field is written `""`, never as an empty line. `sep` follows the
+    /// empty field is written `""`, never as an empty line. `na_rep` defaults to
+    /// the empty string. `sep` follows the
     /// `read_csv` rule (one single-byte character other than a quote or a line
     /// break); `index=False` with no column selected raises `ValueError` — a record
     /// with no field cannot be read back.
@@ -411,7 +296,9 @@ impl PyDataFrame {
         let columns: Vec<_> = positions.iter().map(|&j| {
             let column = &df.columns()[j];
             let precision = match column.view() {
-                ColumnView::Datetime(values) => datetime_precision(values.iter().copied()),
+                ColumnView::Datetime(values, valid) => datetime_precision(
+                    (0..values.len()).filter(|&row| valid.is_valid(row)).map(|row| values[row]),
+                ),
                 _ => FractionalSeconds::Seconds,
             };
             (column, precision)
@@ -467,8 +354,9 @@ impl PyDataFrame {
     /// tz-aware index keeps its zone for display. pandas is imported lazily, so volas
     /// stays pandas-free at import.
     #[staticmethod]
-    pub(crate) fn from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
-        crate::pandas::frame_from_pandas(py, pdf)
+    #[pyo3(signature = (pdf, *, nan_to_na = None))]
+    pub(crate) fn from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>, nan_to_na: Option<bool>) -> PyResult<PyDataFrame> {
+        crate::pandas::frame_from_pandas(py, pdf, crate::reduction::nan_mode(nan_to_na))
     }
 
     /// Build a DataFrame from any object exposing the Arrow stream protocol
@@ -477,9 +365,9 @@ impl PyDataFrame {
     /// borrowed memory again while imported objects or views survive. The result carries a fresh `RangeIndex`.
     /// An import that would materialize more than `max_bytes` (at most the host's physical memory, the default) raises `ValueError`.
     #[staticmethod]
-    #[pyo3(signature = (data, *, copy = volas_arrow::DEFAULT_IMPORT_COPY, max_bytes = None), text_signature = "(data, *, copy=False, max_bytes=None)")]
-    pub(crate) fn from_arrow(data: &Bound<'_, PyAny>, copy: bool, max_bytes: Option<crate::arrow::MaxBytes>) -> PyResult<PyDataFrame> {
-        let options = volas_arrow::ImportOptions { copy, max_bytes: max_bytes.map(|m| m.0) };
+    #[pyo3(signature = (data, *, copy = volas_arrow::DEFAULT_IMPORT_COPY, max_bytes = None, nan_to_na = None), text_signature = "(data, *, copy=False, max_bytes=None, nan_to_na=None)")]
+    pub(crate) fn from_arrow(data: &Bound<'_, PyAny>, copy: bool, max_bytes: Option<crate::arrow::MaxBytes>, nan_to_na: Option<bool>) -> PyResult<PyDataFrame> {
+        let options = volas_arrow::ImportOptions { copy, max_bytes: max_bytes.map(|m| m.0), nan_to_na: crate::reduction::nan_mode(nan_to_na).unwrap_or(volas_core::FloatNaNMode::Preserve) };
         let (names, cols, height) = crate::arrow::frame_from_arrow_obj(data, options)?;
         let frame = DataFrame::from_columns(names, cols, height).map_err(pyerr)?;
         PyDataFrame::plain(frame)
@@ -491,23 +379,9 @@ impl PyDataFrame {
             .call_method1(pyo3::intern!(py, "table"), (slf,))
     }
 
-    /// The frame as a 2-D NumPy array (pandas `to_numpy`). The default numeric
-    /// float64 export raises `TypeError` naming the column if any present integer
-    /// is outside ±2⁵³. Use `dtype="int64"` or `dtype="object"` for exact values,
-    /// or request a float dtype to allow rounding. The matrix:
-    ///
-    /// | frame \\ dtype | `None` (default)        | `"object"`          | int / bool          | float                 |
-    /// |---|---|---|---|---|
-    /// | numeric / bool | `float64` matrix        | typed-cell object   | exact cast          | cast                  |
-    /// | datetime       | 2-D `datetime64[ns]`    | `Timestamp` / `NA`  | **exact epoch-ns** (NaT→`i64::MIN`) | epoch-ns as float (lossy past 2⁵³, NaT→NaN) |
-    /// | mixed          | object (typed cells)    | typed-cell object   | exact cast          | cast (str → error)    |
-    /// | contains str   | object (typed cells)    | str kept            | **error**           | **error**             |
-    ///
-    /// So `dtype="object"` is always lossless (each cell its own typed value —
-    /// `Timestamp` / `volas.NA` / str / number). Explicit targets convert each
-    /// native column separately (datetime never round-trips through `f64`); a float dtype is
-    /// the caller's opt-in lossy export, and a `str` column rejects any numeric
-    /// dtype (no numeric meaning) pointing at `dtype="object"`.
+    /// Export visible rows as a 2-D NumPy array.
+    /// A homogeneous frame keeps its dtype. A mixed frame uses Python objects.
+    /// Nullable integer and boolean columns require `dtype` or `na_value`.
     #[pyo3(signature = (dtype = None, na_value = None))]
     pub(crate) fn to_numpy<'py>(
         &self,
@@ -517,6 +391,12 @@ impl PyDataFrame {
     ) -> PyResult<Bound<'py, PyAny>> {
         let dtype = dtype.map(|dt| PyString::new(py, dt).into_any());
         self.export_numpy(py, dtype.as_ref(), na_value)
+    }
+
+    /// Export visible rows with an independent boolean mask of missing cells.
+    pub(crate) fn to_masked_array<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let view = self.read()?;
+        crate::numpy_export::to_masked(py, view.as_ref().columns(), view.as_ref().height(), true)
     }
 
     /// The bytes the export named `export` of the visible rows admits before its
@@ -545,12 +425,11 @@ impl PyDataFrame {
         };
         let exec = || -> PyResult<Column> {
             let directive = directive.ok_or_else(|| PyValueError::new_err("an exec plan needs its directive"))?;
-            let node = parse(directive).map_err(directive_err)?;
-            self.evaluate(&*self.binding_frame()?, &node, directive)
+            self.evaluate_export(directive, IndicatorOptions::default())
         };
         let typed = dtype.unwrap_or("object");
         Ok(match export {
-            FrameExport::Numpy => default_matrix_plan(py, df, fill.is_some())?.peak(),
+            FrameExport::Numpy => crate::numpy_export::matrix_plan(py, df.columns(), df.height(), fill)?.peak(),
             FrameExport::NumpyObject | FrameExport::NumpyDtype => explicit(df.columns(), df.height(), typed, true)?,
             FrameExport::Index => crate::convert::index_plan(py, &self.meta().labels().index())?.peak(),
             FrameExport::Exec => crate::numpy_export::default_plan(py, &exec()?, fill)?.peak(),
@@ -558,8 +437,14 @@ impl PyDataFrame {
                 let col = exec()?;
                 explicit(std::slice::from_ref(&col), col.len(), typed, false)?
             }
-            FrameExport::Pandas | FrameExport::PandasNullable => {
-                crate::pandas_export::frame_plan(py, df, export == FrameExport::PandasNullable)?.peak()
+            FrameExport::Masked => crate::numpy_export::masked_plan(py, df.columns(), df.height(), true)?.peak(),
+            FrameExport::Pandas | FrameExport::PandasNumpy | FrameExport::PandasArrow => {
+                let backend = match export {
+                    FrameExport::PandasNumpy => PandasBackend::Numpy,
+                    FrameExport::PandasArrow => PandasBackend::PyArrow,
+                    _ => PandasBackend::NumpyNullable,
+                };
+                crate::pandas_export::frame_plan(py, df, backend)?.peak()
             }
         })
     }
@@ -591,25 +476,11 @@ impl PyDataFrame {
     /// sequence other than a built-in list or tuple as ``columns``
     /// takes one snapshot of the supplied names.
     ///
-    /// ``out`` must be a writeable ``float32`` or ``float64`` array of shape
-    /// ``(len(df), k)`` — C or Fortran order, or any view with negative or skipping
-    /// strides that holds each cell once — where ``k`` is the number of selected
-    /// columns. A missing cell becomes ``NaN``. A present integer or datetime
-    /// epoch nanosecond count outside ±2⁵³ raises `TypeError` naming the column
-    /// and leaves the array unchanged. Use `to_numpy(dtype='int64')` or
-    /// `to_numpy(dtype='object')` for exact values. A float32 destination rounds
-    /// the checked float64 value.
-    ///
-    /// Args:
-    ///     out (numpy.ndarray): the destination, shape ``(len(df), k)``, dtype
-    ///         ``float32`` or ``float64``. It is written in place, so a read-only
-    ///         array, one whose memory is not whole aligned elements, or one that
-    ///         reaches an element through two indices (a zero or overlapping stride)
-    ///         raises ``ValueError`` and is left untouched.
-    ///     columns (sequence of str, optional): the columns to export, in order. Defaults
-    ///         to every column (a string column raises — there is no float meaning).
-    #[pyo3(signature = (out, columns = None))]
-    pub(crate) fn fill_into(&self, out: &Bound<'_, PyAny>, columns: Option<FillNames<'_>>) -> PyResult<()> {
+    /// The destination must be a writable float32 or float64 array of shape
+    /// `(len(df), len(columns))`. An NA becomes NaN unless `na_value` is provided.
+    /// The complete selection and its conversion are checked before any write.
+    #[pyo3(signature = (out, columns = None, *, na_value = None))]
+    pub(crate) fn fill_into(&self, out: &Bound<'_, PyAny>, columns: Option<FillNames<'_>>, na_value: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
         let view = self.read()?;
         let df = view.physical();
         let columns = columns.as_ref();
@@ -622,17 +493,22 @@ impl PyDataFrame {
             Ok(())
         })?;
         if let Some(c) = first_string {
-            return Err(PyValueError::new_err(format!(
+            return Err(PyTypeError::new_err(format!(
                 "fill_into: column \"{}\" is a string column (no float value) — exclude it via columns=",
                 df.names()[c]
             )));
         }
         // f32 first (the common NN dtype), then f64; anything else is rejected.
-        if let Some(mut arr) = crate::numpy_output::numpy_output::<f32>(out, "fill_into: `out`")? {
-            return fill_array(&view, columns, &mut arr);
+        if out.cast::<numpy::PyArray2<f32>>().is_ok() {
+            return fill_array(&view, columns, out, na_value, volas_core::DType::F32, |x| x as f32, |col, row| {
+                match col.view() {
+                    ColumnView::F32(values, _) => values[row],
+                    _ => crate::export_target::float_value(col, row) as f32,
+                }
+            });
         }
-        if let Some(mut arr) = crate::numpy_output::numpy_output::<f64>(out, "fill_into: `out`")? {
-            return fill_array(&view, columns, &mut arr);
+        if out.cast::<numpy::PyArray2<f64>>().is_ok() {
+            return fill_array(&view, columns, out, na_value, volas_core::DType::F64, |x| x, crate::export_target::float_value);
         }
         Err(PyTypeError::new_err(
             "fill_into: `out` must be a float32 or float64 2-D NumPy array",
@@ -667,34 +543,26 @@ impl PyDataFrame {
             return columns_to_numpy_with(py, cols, df.height(), dt, na_value.as_ref(), true);
         }
 
-        // `na_value` fill plumbing: with a value AND any missing cell, build the 2-D NA
-        // mask once and substitute `na_value` into the holes of whichever array is built.
-        let nv = na_value.as_ref();
-        let masked = nv.is_some() && cols.iter().any(Column::has_missing);
-        let role = match (DefaultExport::of(cols), masked) {
-            (DefaultExport::Objects, false) => "NumPy object array cells",
-            (DefaultExport::Objects, true) => "NumPy object array and NA mask cells",
-            (_, false) => "NumPy matrix cells",
-            (_, true) => "NumPy matrix and NA mask cells",
-        };
-        let mut build = default_matrix_plan(py, df, nv.is_some())?.admit(role)?;
-        let (h, w) = (df.height(), cols.len());
-        let mask = masked.then(|| build.values_matrix(py, || frame_na_cells(df), h, w)).transpose()?;
-        let mask = mask.as_ref();
-        let arr = match DefaultExport::of(cols) {
-            DefaultExport::Float => {
-                build.values_matrix(py, || Ok(df.to_row_major_f64().map_err(pyerr)?.0), h, w)?
-            }
-            // Built DIRECTLY from the raw i64 ns buffer (ns-exact, NaT = i64::MIN
-            // native). The old path boxed each cell into a Python `Timestamp` then
-            // let NumPy re-coerce it, which truncated ns and failed outright on a
-            // NaT cell.
-            DefaultExport::Datetime => build
-                .values_matrix(py, || Ok(df.to_row_major_i64().map_err(pyerr)?.0), h, w)?
-                .call_method1("view", ("datetime64[ns]",))?,
-            DefaultExport::Objects => object_array(py, &mut build, df)?,
-        };
-        build.finish()?;
-        fill_na_2d(arr, mask, nv)
+        crate::numpy_export::matrix_to_numpy(py, cols, df.height(), na_value.as_ref())
+    }
+
+    fn evaluate_export(&self, directive: &str, options: IndicatorOptions) -> PyResult<Column> {
+        let node = parse(directive).map_err(directive_err)?;
+        let frame = self.binding_frame()?;
+        let bound = Self::bind(&frame, &node, directive)?;
+        self.require_cached_options(&volas_directive::stringify(&bound), options)?;
+        self.admit_bound(&bound, directive)?;
+        let start = self.retained_start();
+        let col = if start == 0 {
+            volas_directive::exec::execute(&frame, &bound, options)
+        } else {
+            let (retained, resident) = frame.slice_data_for_execution(start, frame.height(), None, 0).map_err(pyerr)?;
+            volas_directive::exec::execute_with_resident(&retained, &bound, options, resident)
+        }.map_err(value_err)?;
+        let (visible_start, len) = self.logical_range();
+        if self.window.is_some() {
+            return col.slice(visible_start - start, visible_start - start + len).map_err(pyerr);
+        }
+        Ok(col)
     }
 }

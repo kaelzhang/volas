@@ -36,17 +36,22 @@ pub use buffer::{Buffer, Element, Float, NanFact};
 pub use strbuf::{StrBuffer, StrBufferBuilder};
 pub use column::{
     admit_column_bytes, astype_str_cell_max, astype_str_payload_bytes, plan_astype_unbuilt, text_cast_price,
-    CastTarget, CellReplacement, ClipBound, na_storage_bytes, plan_column_op, plan_ingest_datetime, sum_column_bytes,
+    CastTarget, CellReplacement, ClipBound, DatetimeParseErrors, na_storage_bytes, plan_column_op, sum_column_bytes,
     TextCastCell, TextCastPrice,
     AdmittedColumnOps, ArithOp, BinOp, BoolOp, CmpOp, Column,
     ColumnBorrowExport, ColumnExport, ColumnIdentity, ColumnOp, ColumnOpAction, ColumnOpPlan,
     ColumnView, CombineOp, FoldPlan, LosslessCast, Operand, OperandShape, RowGroups, Scalar,
     UnaryOp, WindowOutputKind,
 };
+pub use column::{arith_f64, compare_numeric, kleene, neg_numeric, plan_cast_unbuilt, CellKey, Placement, SortOptions};
+pub use column::reduce::{reduce_scalars, NumericFold, QuantileInterpolation, Reduction, ReductionOptions};
+pub use column::selection::Replacement;
+pub use missing::{Clock, FloatFacts, FloatNaNMode, IndicatorOptions, NanPolicy};
+pub use stats::RankMethod;
 pub use numeric::{binary_supertype, fits, Numeric};
 pub use validity::{Bitmap, Validity, ValidityBuilder};
 pub use dataframe::{
-    AdmittedAppend, AdmittedBar, AdmittedBars, BarReduction, Carried, CarriedStates, CheckpointFold, CompactionCheckpoint, Derivation, FoldLayout, FrameSlicePlan, Anchors, CellWrite, CellWrites, Checkpoint, CheckpointRef, ComputedContinuation, Continuation, DataFrame, Directive, History, Reach, Replay, Retained, StaleComputed, StateWords,
+    AdmittedAppend, AdmittedBar, AdmittedBars, BarReduction, BoundStateWords, Carried, CarriedStates, CheckpointFold, CompactionCheckpoint, Derivation, FoldLayout, FrameSlicePlan, GenerationSpan, Anchors, CellWrite, CellWrites, Checkpoint, CheckpointBinding, CheckpointPhase, CheckpointRef, ComputedContinuation, Continuation, DataFrame, Directive, History, Reach, Replay, Retained, SourceGeneration, SourceHistory, StaleComputed, StateWords,
 };
 pub use dtype::DType;
 pub use error::{IoFailure, Result, VolasError};

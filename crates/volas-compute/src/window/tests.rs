@@ -1,5 +1,84 @@
 use super::*;
 
+type Values = Result<Vec<f64>, WindowError>;
+
+fn unpack(output: Column) -> Vec<f64> {
+    (0..output.len()).map(|row| if output.is_valid(row) { output.get_f64(row) } else { f64::NAN }).collect()
+}
+
+fn trailing(
+    data: &[f64], other: Option<&[f64]>, window: usize, minimum: usize, metric: WindowMetric<'_>,
+) -> Values {
+    validate_window(window, minimum)?;
+    if let Some(other) = other { validate_pair(data, other)?; }
+    let data = Column::f64(data.to_vec());
+    let other = other.map(|values| Column::f64(values.to_vec()));
+    let request = WindowRequest::Trailing {
+        window, min_periods: minimum, center: false, metric,
+        options: ReductionOptions { nan_policy: NanPolicy::Omit, ..ReductionOptions::default() },
+    };
+    Ok(unpack(request.run(&data, other.as_ref(), &mut MemoryBudget::host_default()).unwrap()))
+}
+
+macro_rules! trailing_fixture {
+    ($name:ident, $metric:expr $(, $param:ident: $type:ty)*) => {
+        fn $name(data: &[f64], window: usize, min: usize, $($param: $type),*) -> Values {
+            trailing(data, None, window, min, $metric)
+        }
+    };
+}
+
+trailing_fixture!(skew, WindowMetric::Skew);
+trailing_fixture!(kurt, WindowMetric::Kurt);
+trailing_fixture!(mode, WindowMetric::Mode);
+trailing_fixture!(median, WindowMetric::Median);
+trailing_fixture!(dev, WindowMetric::Dev);
+trailing_fixture!(var, WindowMetric::Var(ddof), ddof: usize);
+trailing_fixture!(std, WindowMetric::Std(ddof), ddof: usize);
+trailing_fixture!(quantile, WindowMetric::Quantile { q, interpolation }, q: f64, interpolation: &str);
+trailing_fixture!(rank, WindowMetric::Rank { method, ascending, pct }, method: &str, ascending: bool, pct: bool);
+
+fn cov(data: &[f64], other: &[f64], window: usize, min: usize, ddof: usize) -> Values {
+    trailing(data, Some(other), window, min, WindowMetric::Cov(ddof))
+}
+
+fn corr(data: &[f64], other: &[f64], window: usize, min: usize) -> Values {
+    trailing(data, Some(other), window, min, WindowMetric::Corr)
+}
+
+fn weighted(
+    x: &[f64], y: Option<&[f64]>, alpha: f64, adjust: bool, ignore_gaps: bool,
+    minimum: usize, metric: EwmMetric,
+) -> Values {
+    validate_alpha(alpha)?;
+    if let Some(y) = y { validate_pair(x, y)?; }
+    let x = Column::f64(x.to_vec());
+    let y = y.map(|values| Column::f64(values.to_vec()));
+    let clock = if ignore_gaps { Clock::Observations } else { Clock::Positions };
+    let request = WindowRequest::Ewm { alpha, adjust, clock, min_periods: minimum, metric, nan_policy: NanPolicy::Omit };
+    Ok(unpack(request.run(&x, y.as_ref(), &mut MemoryBudget::host_default()).unwrap()))
+}
+
+fn ewm_mean(data: &[f64], alpha: f64, adjust: bool, ignore: bool, min: usize) -> Values {
+    weighted(data, None, alpha, adjust, ignore, min, EwmMetric::Mean)
+}
+
+fn ewm_var(data: &[f64], alpha: f64, adjust: bool, ignore: bool, bias: bool, min: usize) -> Values {
+    weighted(data, None, alpha, adjust, ignore, min, EwmMetric::Var { bias })
+}
+
+fn ewm_std(data: &[f64], alpha: f64, adjust: bool, ignore: bool, bias: bool, min: usize) -> Values {
+    weighted(data, None, alpha, adjust, ignore, min, EwmMetric::Std { bias })
+}
+
+fn ewm_cov(x: &[f64], y: &[f64], alpha: f64, adjust: bool, ignore: bool, bias: bool, min: usize) -> Values {
+    weighted(x, Some(y), alpha, adjust, ignore, min, EwmMetric::Cov { bias })
+}
+
+fn ewm_corr(x: &[f64], y: &[f64], alpha: f64, adjust: bool, ignore: bool, min: usize) -> Values {
+    weighted(x, Some(y), alpha, adjust, ignore, min, EwmMetric::Corr)
+}
+
 /// The pre-slide evaluation: gather the present rows and compute their mean
 /// directly before reducing central powers in source row order. A window whose mean
 /// square deviation is outside `[2⁻²⁴⁰, 2²⁴⁰]` — its higher powers may have left the

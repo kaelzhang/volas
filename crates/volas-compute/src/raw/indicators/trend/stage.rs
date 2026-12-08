@@ -48,6 +48,56 @@ impl MaStage {
     /// An EMA stage with the shared complete-input rule.
     pub fn ema(period: usize) -> Self { Self { period, kind: MaKind::Recursive(RecursiveKind::Ema) } }
 
+    pub(crate) fn parameters(self) -> (usize, usize) {
+        let kind = match self.kind {
+            MaKind::Finite(FiniteKind::Sma) => 0,
+            MaKind::Finite(FiniteKind::Wma) => 2,
+            MaKind::Finite(FiniteKind::Trima) => 5,
+            MaKind::Recursive(RecursiveKind::Ema) => 1,
+            MaKind::Recursive(RecursiveKind::Dema) => 3,
+            MaKind::Recursive(RecursiveKind::Tema) => 4,
+            MaKind::Recursive(RecursiveKind::Kama) => 6,
+            MaKind::Recursive(RecursiveKind::Mama) => 7,
+            MaKind::Recursive(RecursiveKind::T3) => 8,
+        };
+        (self.period, kind)
+    }
+
+    pub(crate) fn project_cascade(period: usize, kind: usize, values: [f64; 6]) -> f64 {
+        let [a, b, c, ..] = values;
+        match kind {
+            3 => super::cascade::dema_of(a, b),
+            4 => super::cascade::tema_of(a, b, c),
+            8 => super::cascade::t3_seed_value(period, &values),
+            _ => a,
+        }
+    }
+
+    pub(crate) fn project_cascade_wide(
+        period: usize, kind: usize, values: [f64; 6], scaled: [volas_numeric::wide::Wide; 6], rounded: f64,
+    ) -> volas_numeric::wide::Wide {
+        use super::cascade::{dema_wide_value, t3_wide_value, tema_wide_value};
+        use volas_numeric::wide::Wide;
+        let [a, b, c, ..] = values;
+        if kind == 1 { return scaled[0]; }
+        if values.iter().all(|value| value.is_finite()) && rounded.is_infinite() {
+            return match kind {
+                3 => dema_wide_value(a, b),
+                4 => tema_wide_value(a, b, c),
+                8 => t3_wide_value(period, 0.7, &values),
+                _ => Wide::of(rounded),
+            };
+        }
+        let power = scaled.iter().filter_map(|value| value.exponent()).max().unwrap_or(0);
+        if scaled.iter().all(|value| value.is_finite())
+            && (power < -1000 || scaled.iter().zip(values).any(|(wide, value)| *wide != Wide::of(value)))
+        {
+            Wide::new(Self::project_cascade(period, kind, scaled.map(|value| value.at(power))), power)
+        } else {
+            Wide::of(rounded)
+        }
+    }
+
     /// The batch kernel publishes the exact states used by `step`, including
     /// partially seeded recursive stages.
     pub fn pass<S: crate::pass::StateSink>(&self, data: &[f64], origin: usize, states: &mut S) -> Option<Vec<f64>> {
@@ -57,6 +107,19 @@ impl MaStage {
             MaKind::Finite(FiniteKind::Trima) => super::trima_pass(data, self.period, origin, states),
             MaKind::Recursive(kind) => return kind.pass(data, self.period, states),
         })
+    }
+
+    /// Upper bound for the raw output and simultaneous recovery buffers.
+    pub(crate) fn contiguous_bytes(self, rows: usize) -> u128 {
+        let (_, kind) = self.parameters();
+        let buffers = match kind {
+            0 | 2 => 1,
+            1 | 3 | 4 | 6 | 8 => 2,
+            5 => return super::trima_workset(rows, self.period, None).peak_bytes,
+            7 => 4,
+            _ => unreachable!("validated moving average kind"),
+        };
+        rows as u128 * buffers * size_of::<f64>() as u128
     }
 
     /// The length of its state.
@@ -290,7 +353,7 @@ impl MaStage {
         if state.first().copied()? != self.period as f64 {
             return None;
         }
-        SmoothingCodec::ema(self.period).restore::<true>(state.get(1..1 + SmoothingCodec::WORDS)?)
+        SmoothingCodec::ema(self.period).restore(state.get(1..1 + SmoothingCodec::WORDS)?)
     }
 
     /// Rebase a price EMA without scaling its encoded exponent or seed count.
@@ -603,7 +666,7 @@ impl RecursiveKind {
         let head_len = 1 + self.kernel_len();
         let (own, prior) = state.split_at(head_len);
         let seen = self.admit_own_and_tail(p, own, prior)?;
-        if crate::missing::is_missing(x) {
+        if crate::missing::is_nan(x) {
             let result = then(f64::NAN)?;
             next.copy_from_slice(state);
             return Some(result);
@@ -688,19 +751,19 @@ impl RecursiveKind {
 
 impl RecursiveKind {
     fn pass<S: crate::pass::StateSink>(self, data: &[f64], p: usize, states: &mut S) -> Option<Vec<f64>> {
-        use crate::missing::{CompleteRows, Input};
+        use snapshots::NaNRows;
         if S::CAPTURE && !self.can_capture(p, data.len()) {
             return states.output(data.len(), f64::NAN);
         }
         let identity = self.is_ema_identity(p);
         if !S::CAPTURE {
-            let rows = CompleteRows::of(&[Input::new(data)]);
+            let rows = NaNRows::of(data);
             if identity { return Some(rows.scatter(data.len(), rows.gather(data).into_owned())); }
             // A value-only pass needs no terminal-state publications. Preserve the
             // raw kernel's NaN warm-up prefix without a second output allocation — for
-            // a kernel that skips such a prefix itself; a prefix containing infinity,
-            // or any prefix of the others, goes through the shared row map.
-            if let CompleteRows::After(start) = &rows {
+            // a kernel that skips such a prefix itself. Other kernels borrow
+            // the suffix and restore the warm-up positions.
+            if let NaNRows::After(start) = &rows {
                 if self.skips_leading_nan() && data[..*start].iter().all(|v| v.is_nan()) {
                     return Some(self.compute(data, p, 0));
                 }

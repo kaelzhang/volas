@@ -339,7 +339,7 @@ fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
         .unwrap();
     assert_eq!(b_cast.str_at(0).unwrap(), "True");
     assert!(!b_cast.is_valid(1));
-    let dt_cast = Column::datetime(vec![0, NAT]).astype(volas_core::CastTarget::DType(DType::Utf8)).unwrap();
+    let dt_cast = { let values = vec![0, NAT]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }.astype(volas_core::CastTarget::DType(DType::Utf8)).unwrap();
     assert!(dt_cast.is_valid(0) && !dt_cast.is_valid(1));
     assert_eq!(s.astype(volas_core::CastTarget::DType(DType::Utf8)).unwrap(), s);
 

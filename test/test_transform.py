@@ -28,23 +28,28 @@ def test_shift_diff():
 
 
 def test_fillna_isna_notna():
-    s = DataFrame({'x': [1.0, np.nan, 3.0]})['x']
+    s = DataFrame({'x': [1.0, None, 3.0]})['x']
     assert s.fillna(0.0).to_numpy().tolist() == [1.0, 0.0, 3.0]
     assert s.isna().to_numpy().tolist() == [False, True, False]
     assert s.notna().to_numpy().tolist() == [True, False, True]
 
 
 def test_series_dropna_carries_index():
-    s = DataFrame({'x': [1.0, np.nan, 3.0]})['x']
+    s = DataFrame({'x': [1.0, None, 3.0]})['x']
     out = s.dropna()
     assert out.to_numpy().tolist() == [1.0, 3.0]
     assert out.index.tolist() == [0, 2]
+    assert out.dtype == s.dtype
+    mixed = DataFrame({'x': [np.nan, None, 1.0]})['x'].dropna()
+    assert mixed.index.tolist() == [0, 2]
+    assert mixed.notna().to_list() == [True, True]
+    assert np.isnan(mixed.iloc[0]) and mixed.iloc[1] == 1.0
 
 
 def test_df_dropna_how():
-    df = DataFrame({'a': [1.0, np.nan, 3.0], 'b': [np.nan, np.nan, 6.0]})
+    df = DataFrame({'a': [1.0, None, 3.0], 'b': [None, None, 6.0]})
     assert len(df.dropna()) == 1               # 'any' -> only the all-present row
-    assert len(df.dropna(how='all')) == 2      # 'all' -> only the all-NaN row dropped
+    assert len(df.dropna(how='all')) == 2      # 'all' -> only the all-NA row dropped
 
 
 def test_sort_index():

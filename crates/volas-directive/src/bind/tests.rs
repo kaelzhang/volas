@@ -147,11 +147,11 @@ fn directive_named_data_shadows_commands_in_every_operand() {
         vec![Column::f64(data.clone()), Column::f64(data.clone())], None).unwrap();
     for text in ["atr:14", "ATR:14", "atr:014@high,low,close", "atr:14+0", "CHANGE", "change:", "change:*1"] {
         let node = bind_frame(&parse(text).unwrap(), &|n| frame.has_column(n), text).unwrap();
-        assert_eq!(crate::execute(&frame, &node).unwrap().to_f64_vec().unwrap(), data, "{text}");
+        assert_eq!(crate::execute(&frame, &node, volas_core::IndicatorOptions::default()).unwrap().to_f64_vec().unwrap(), data, "{text}");
     }
     let text = "ema:2@(ATR:14)";
     let node = bind_frame(&parse(text).unwrap(), &|n| frame.has_column(n), text).unwrap();
-    let got = crate::execute(&frame, &node).unwrap().to_f64_vec().unwrap();
+    let got = crate::execute(&frame, &node, volas_core::IndicatorOptions::default()).unwrap().to_f64_vec().unwrap();
     let expected = volas_compute::raw::indicators::ema(&data, 2);
     assert!(got.iter().zip(expected).all(|(a,b)| a.to_bits()==b.to_bits() || a.is_nan() && b.is_nan()));
 }
@@ -168,7 +168,7 @@ fn a_resolved_data_name_keeps_its_physical_label_and_window_history() {
         let (lookback, history) = (crate::lookback::lookback(&node), crate::lookback::history(&node));
         assert_eq!(history, if text.starts_with("ma") { History::Accumulator } else { History::Window });
         assert_eq!(lookback, usize::from(text.starts_with("ma")));
-        assert!(crate::execute(&frame, &node).is_ok(), "{text}");
+        assert!(crate::execute(&frame, &node, volas_core::IndicatorOptions::default()).is_ok(), "{text}");
     }
     let node = bind_frame_resolved(&parse("CHANGE").unwrap(), &resolve, "CHANGE").unwrap();
     assert!(matches!(node.node(), Node::Data(name) if name == "CHANGE"));
@@ -200,7 +200,7 @@ fn expression_literals_remain_constants_beside_numeric_data_labels() {
     let frame = DataFrame::new(vec!["close".into(), "1".into()],
         vec![Column::f64(vec![2.0, 3.0]), Column::f64(vec![100.0, 200.0])], None).unwrap();
     let node = bind_frame(&parse("close+1").unwrap(), &|name| frame.has_column(name), "").unwrap();
-    assert_eq!(crate::execute(&frame, &node).unwrap().to_f64_vec().unwrap(), vec![3.0, 4.0]);
+    assert_eq!(crate::execute(&frame, &node, volas_core::IndicatorOptions::default()).unwrap().to_f64_vec().unwrap(), vec![3.0, 4.0]);
 }
 
 #[test]

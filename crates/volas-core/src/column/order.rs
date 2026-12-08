@@ -5,9 +5,7 @@ use super::*;
 
 impl Column {
 
-    /// Number of present (non-missing) values (pandas `count`): `len - null_count`,
-    /// reading the validity for every dtype (a float `NaN`, an int/bool/str NA, a
-    /// datetime `NaT`).
+    /// Count valid cells, including NaN and infinity.
     pub fn count(&self) -> usize {
         self.len() - self.null_count()
     }
@@ -18,7 +16,7 @@ impl Column {
     }
 
     /// Number of distinct present values bounded by `budget`.
-    pub fn nunique_in_budget(&self, budget: &crate::MemoryBudget) -> Result<usize> {
+    pub fn nunique_in_budget(&self, budget: &MemoryBudget) -> Result<usize> {
         Ok(self.group_records_in_budget(budget)?.iter().filter(|(_, _, na)| !na).count())
     }
 
@@ -30,7 +28,7 @@ impl Column {
     }
 
     /// First-appearance indices bounded by `budget`.
-    pub fn unique_indices_in_budget(&self, budget: &crate::MemoryBudget) -> Result<Vec<usize>> {
+    pub fn unique_indices_in_budget(&self, budget: &MemoryBudget) -> Result<Vec<usize>> {
         let records = self.group_records_in_budget(budget)?;
         let mut out = crate::reserve_rows(records.len(), "unique value positions")?;
         out.extend(records.into_iter().map(|(first, _, _)| first));
@@ -38,34 +36,22 @@ impl Column {
     }
 
     /// Distinct-value group records `(first_index, count, is_na)` in order of first
-    /// appearance — the shared basis of `nunique` / `unique` / `value_counts`. Every
-    /// missing value (`NaN` / NA / `NaT`) collapses into one `is_na = true` group.
+    /// appearance. Missing values form one group and valid NaNs form another.
     #[doc(hidden)]
     pub fn group_records_in_budget(
         &self,
-        budget: &crate::MemoryBudget,
+        budget: &MemoryBudget,
     ) -> Result<Vec<(usize, usize, bool)>> {
-        let len = self.len();
-        match self {
-            Column { data: ColumnData::F64(v) } => group_by(len, budget, |i| float_key(v[i])),
-            Column { data: ColumnData::F32(v) } => group_by(len, budget, |i| float_key(v[i] as f64)),
-            Column { data: ColumnData::I64(v, val) } => group_by(len, budget, |i| val.is_valid(i).then_some(v[i])),
-            Column { data: ColumnData::I32(v, val) } => group_by(len, budget, |i| val.is_valid(i).then_some(v[i] as i64)),
-            Column { data: ColumnData::Bool(v, val) } => group_by(len, budget, |i| val.is_valid(i).then_some(v[i] as i64)),
-            Column { data: ColumnData::Str(v, val) } => group_by(len, budget, |i| val.is_valid(i).then(|| v.get(i))),
-            Column { data: ColumnData::Datetime(v) } => group_by(len, budget, |i| (v[i] != i64::MIN).then_some(v[i])),
-        }
+        group_by(self.len(), budget, |i| self.cell_key(i))
     }
 
-    /// Indices that sort the column (pandas `sort_values`), **stable**, with every
-    /// missing value placed last regardless of `ascending` (pandas `na_position =
-    /// 'last'`). Present values compare per dtype (float by value, str lexically).
-    pub fn argsort(&self, ascending: bool) -> Result<Vec<usize>> {
-        self.argsort_in_budget(ascending, &mut crate::MemoryBudget::host_default())
+    /// Stably order positions with independently placed NA and NaN groups.
+    pub fn argsort(&self, options: SortOptions) -> Result<Vec<usize>> {
+        self.argsort_in_budget(options, &mut crate::MemoryBudget::host_default())
     }
 
     /// Stable sort positions admitted against `budget`.
-    pub fn argsort_in_budget(&self, ascending: bool, budget: &mut crate::MemoryBudget) -> Result<Vec<usize>> {
+    pub fn argsort_in_budget(&self, options: SortOptions, budget: &mut MemoryBudget) -> Result<Vec<usize>> {
         let n = self.len();
         let mut plan = crate::MaterializationPlan::new("sort positions", n);
         let idx_slot = plan.push(
@@ -76,47 +62,40 @@ impl Column {
             crate::SharingMode::Owned,
             crate::Lifetime::Persistent,
         );
-        // Stable `slice::sort_by` allocates up to `n / 2` scratch indices.
-        let scratch_slot = plan.push(
-            crate::BufferKind::RawWords {
-                count: n / 2,
-                elem_bytes: std::mem::size_of::<usize>(),
-            },
-            crate::SharingMode::Owned,
-            crate::Lifetime::Transient { stage: 0 },
-        );
         let mut admitted = plan.admit(budget)?;
         let mut idx = admitted.alloc_vec::<usize>(idx_slot, n)?;
         idx.extend(0..n);
-        admitted.claim_external(
-            scratch_slot,
-            ((n / 2) as u128).saturating_mul(std::mem::size_of::<usize>() as u128),
-        );
-        idx.sort_by(|&a, &b| match (self.is_valid(a), self.is_valid(b)) {
-            (false, false) => Ordering::Equal,
-            (false, true) => Ordering::Greater, // NA sinks to the end
-            (true, false) => Ordering::Less,
-            (true, true) => {
-                let o = self.cmp_at(a, b);
-                if ascending {
-                    o
-                } else {
-                    o.reverse()
-                }
+        let category = |row| {
+            if !self.is_valid_in_bounds(row) {
+                if options.na_position == Placement::First { 0 } else { 4 }
+            } else if self.valid_float_at(row).is_some_and(f64::is_nan) {
+                if options.nan_position == Placement::First { 1 } else { 3 }
+            } else {
+                2
             }
+        };
+        idx.sort_unstable_by(|&a, &b| {
+            let left = category(a);
+            let right = category(b);
+            left.cmp(&right).then_with(|| {
+                if left != 2 {
+                    Ordering::Equal
+                } else if options.ascending {
+                    self.cmp_at(a, b)
+                } else {
+                    self.cmp_at(b, a)
+                }
+            }).then_with(|| a.cmp(&b))
         });
         admitted.finish();
         Ok(idx)
     }
 
-    /// The positions of the `n` largest (or, `smallest`, the `n` smallest) values
-    /// (pandas `nlargest` / `nsmallest`), for a `Series` and a `DataFrame` column
-    /// alike: a numeric or bool column only, in its own exact order, ties by position,
-    /// and every missing value after the present ones (in position order) — a row is
-    /// not dropped for being missing, as pandas 3 keeps it.
+    /// The first `n` ordinary values in the requested order, with ties by input position.
     pub fn top_positions(&self, n: usize, smallest: bool) -> Result<Vec<usize>> {
         self.require_numeric()?;
-        let mut positions = self.argsort(smallest)?;
+        let mut positions = self.argsort(SortOptions { ascending: smallest, ..SortOptions::default() })?;
+        positions.retain(|&i| self.is_valid_in_bounds(i) && !self.valid_float_at(i).is_some_and(f64::is_nan));
         positions.truncate(n);
         Ok(positions)
     }
@@ -125,15 +104,15 @@ impl Column {
     /// floats are non-`NaN` here, so `partial_cmp` is total).
     pub(super) fn cmp_at(&self, a: usize, b: usize) -> Ordering {
         match self {
-            Column { data: ColumnData::F64(v) } => v[a].partial_cmp(&v[b]).unwrap_or(Ordering::Equal),
-            Column { data: ColumnData::F32(v) } => v[a].partial_cmp(&v[b]).unwrap_or(Ordering::Equal),
+            Column { data: ColumnData::F64(v, _) } => v[a].partial_cmp(&v[b]).unwrap_or(Ordering::Equal),
+            Column { data: ColumnData::F32(v, _) } => v[a].partial_cmp(&v[b]).unwrap_or(Ordering::Equal),
             Column { data: ColumnData::I64(v, _) } => v[a].cmp(&v[b]),
             Column { data: ColumnData::I32(v, _) } => v[a].cmp(&v[b]),
             Column { data: ColumnData::Bool(v, _) } => v[a].cmp(&v[b]),
             // SAFETY: `a`/`b` are present-row indices from `argsort` / `arg_extreme`,
             // always `< len`; the unchecked accessor avoids redundant offset/data checks.
             Column { data: ColumnData::Str(v, _) } => unsafe { v.get_unchecked(a).cmp(v.get_unchecked(b)) },
-            Column { data: ColumnData::Datetime(v) } => v[a].cmp(&v[b]),
+            Column { data: ColumnData::Datetime(v, _) } => v[a].cmp(&v[b]),
         }
     }
 
@@ -149,18 +128,19 @@ impl Column {
             if !self.is_valid(i) {
                 continue;
             }
-            let take = match best {
-                None => true,
-                Some(b) => {
-                    let o = self.cmp_at(i, b);
-                    (want_max && o == Ordering::Greater) || (!want_max && o == Ordering::Less)
-                }
-            };
-            if take {
-                best = Some(i);
+            if self.valid_float_at(i).is_some_and(f64::is_nan) {
+                return Some(i);
             }
+            self.update_extreme(&mut best, i, want_max);
         }
         best
+    }
+
+    pub(super) fn update_extreme(&self, best: &mut Option<usize>, row: usize, want_max: bool) {
+        let better = if want_max { Ordering::Greater } else { Ordering::Less };
+        if best.is_none_or(|prev| self.cmp_at(row, prev) == better) {
+            *best = Some(row);
+        }
     }
 
     /// Cumulative running extreme (pandas `cummax` if `want_max`, else `cummin`),
@@ -168,62 +148,26 @@ impl Column {
     /// value, `str` lexically, `datetime` by instant. A present cell takes the
     /// running extreme of the present values seen so far; a missing cell stays
     /// missing (skipped, not filled — pandas `cummax([3, NA, 5]) == [3, NA, 5]`).
-    /// Built by gathering each output position from the cell that holds its
-    /// running extreme (or itself, when missing).
+    /// Built by gathering the running extreme of each valid row.
     pub fn cum_extreme(&self, want_max: bool) -> Result<Column> {
-        let n = self.len();
-        let mut positions = crate::reserve_rows::<usize>(n, "cumulative extreme positions")?;
-        let mut best: Option<usize> = None;
-        for i in 0..n {
-            if self.is_valid(i) {
-                best = Some(match best {
-                    None => i,
-                    Some(b) => {
-                        let o = self.cmp_at(i, b);
-                        if (want_max && o == Ordering::Greater)
-                            || (!want_max && o == Ordering::Less)
-                        {
-                            i
-                        } else {
-                            b
-                        }
-                    }
-                });
-                positions.push(best.expect("just set"));
-            } else {
-                positions.push(i);
-            }
-        }
-        let mut budget = crate::MemoryBudget::host_default();
-        let pos_bytes = (n as u128).saturating_mul(std::mem::size_of::<usize>() as u128);
-        let out_kind = self.gather_buffer_kind(positions.iter().copied(), 0, 0)?;
-        let mut plan = crate::MaterializationPlan::new("cumulative extreme bytes", n);
-        let pos_slot = plan.push(
-            crate::BufferKind::Overhead { bytes: pos_bytes },
-            crate::SharingMode::Owned,
-            crate::Lifetime::Transient { stage: 0 },
-        );
-        let out_slot = plan.push(out_kind, crate::SharingMode::Owned, crate::Lifetime::Persistent);
-        let mut admitted = plan.admit(&mut budget)?;
-        admitted.claim_external(pos_slot, pos_bytes);
-        let out = self.gather_admitted(positions.iter().copied(), 0, 0, &mut admitted, out_slot)?;
-        admitted.finish();
-        Ok(out)
+        self.cumulative_extreme_in_budget(want_max, crate::ReductionOptions::default(), &mut MemoryBudget::host_default())
     }
 
-    /// The ranks behind [`Column::rank_with_na`], run inside its admitted plan.
-    pub(super) fn rank_kernel(&self, method: stats::RankMethod, ascending: bool, pct: bool, na_top: Option<bool>) -> Vec<f64> {
-        stats::rank_by(
+    pub(super) fn rank_kernel(&self, method: stats::RankMethod, ascending: bool, pct: bool) -> Result<Column> {
+        let mut ranks = stats::rank_by(
             self.len(),
-            |i| na_top.is_some() || self.is_valid(i),
-            |a, b| match (self.is_valid(a), self.is_valid(b)) {
-                (true, true) => self.cmp_at(a, b),
-                (false, false) => Ordering::Equal,
-                (false, true) => if na_top == Some(ascending) { Ordering::Less } else { Ordering::Greater },
-                (true, false) => if na_top == Some(ascending) { Ordering::Greater } else { Ordering::Less },
-            },
+            |i| self.is_valid_in_bounds(i) && !self.valid_float_at(i).is_some_and(f64::is_nan),
+            |a, b| self.cmp_at(a, b),
             method, ascending, pct,
-        )
+        );
+        if self.dtype().is_float() {
+            for (row, rank) in ranks.iter_mut().enumerate() {
+                if let Some(value) = self.valid_float_at(row).filter(|value| value.is_nan()) {
+                    *rank = value;
+                }
+            }
+        }
+        Column::f64_with(ranks, self.validity().clone())
     }
 
     /// Join historical rows with their continuation in a lossless common dtype,
@@ -345,8 +289,12 @@ impl Column {
     pub(crate) fn append_from<const START: usize>(&mut self, other: &Column) {
         let start = START;
         match (self, other) {
-            (Column { data: ColumnData::F64(a) }, Column { data: ColumnData::F64(b) }) => a.append(&b[start..]),
-            (Column { data: ColumnData::F32(a) }, Column { data: ColumnData::F32(b) }) => a.append(&b[start..]),
+            (Column { data: ColumnData::F64(a, av) }, Column { data: ColumnData::F64(b, bv) }) => {
+                a.append_nullable(av, b, bv, start);
+            }
+            (Column { data: ColumnData::F32(a, av) }, Column { data: ColumnData::F32(b, bv) }) => {
+                a.append_nullable(av, b, bv, start);
+            }
             (Column { data: ColumnData::Bool(a, av) }, Column { data: ColumnData::Bool(b, bv) }) => {
                 append_validity(av, a.len(), bv, start..b.len());
                 a.extend_from_slice(&b[start..]);
@@ -363,7 +311,8 @@ impl Column {
                 append_validity(av, a.len(), bv, start..b.len());
                 a.extend(b.iter().skip(start));
             }
-            (Column { data: ColumnData::Datetime(a) }, Column { data: ColumnData::Datetime(b) }) => {
+            (Column { data: ColumnData::Datetime(a, av) }, Column { data: ColumnData::Datetime(b, bv) }) => {
+                append_validity(av, a.len(), bv, start..b.len());
                 a.extend_from_slice(&b[start..]);
             }
             _ => unreachable!("dtypes matched above"), // LCOV_EXCL_LINE
@@ -413,9 +362,21 @@ impl Column {
     pub(crate) fn set_last_from_admitted(&mut self, last: usize, src: &Column, src_row: usize) {
         let n = last + 1;
         match (self, src) {
-            (Column { data: ColumnData::F64(a) }, Column { data: ColumnData::F64(b) }) => a.set(last, b[src_row]),
-            (Column { data: ColumnData::F32(a) }, Column { data: ColumnData::F32(b) }) => a.set(last, b[src_row]),
-            (Column { data: ColumnData::Datetime(a) }, Column { data: ColumnData::Datetime(b) }) => a.put(last, b[src_row]),
+            (Column { data: ColumnData::F64(a, av) }, Column { data: ColumnData::F64(b, bv) }) => {
+                let valid = bv.is_valid_in_bounds(src_row);
+                a.set(last, if valid { b[src_row] } else { Default::default() });
+                av.set_in_bounds(last, n, valid);
+            }
+            (Column { data: ColumnData::F32(a, av) }, Column { data: ColumnData::F32(b, bv) }) => {
+                let valid = bv.is_valid_in_bounds(src_row);
+                a.set(last, if valid { b[src_row] } else { Default::default() });
+                av.set_in_bounds(last, n, valid);
+            }
+            (Column { data: ColumnData::Datetime(a, av) }, Column { data: ColumnData::Datetime(b, bv) }) => {
+                let valid = bv.is_valid_in_bounds(src_row);
+                a.put(last, if valid { b[src_row] } else { Default::default() });
+                av.set_in_bounds(last, n, valid);
+            }
             (Column { data: ColumnData::Bool(a, av) }, Column { data: ColumnData::Bool(b, bv) }) => {
                 a.put(last, b[src_row]);
                 av.set_in_bounds(last, n, bv.is_valid(src_row));
@@ -437,12 +398,14 @@ impl Column {
         }
     }
 
-    /// Mark the last cell missing in place, dtype-preserving (`NaN` / `NaT`, or an
-    /// invalid validity bit) — a replacing row that lacks this column. No-op when empty.
-    pub fn set_last_na(&mut self) {
+    /// Mark the last cell missing after admitting the validity change.
+    pub fn set_last_na(&mut self) -> Result<()> {
         let n = self.len();
-        let Some(last) = n.checked_sub(1) else { return };
+        let Some(last) = n.checked_sub(1) else { return Ok(()) };
+        self.prepare_growth(0, None, None, true)?;
         self.set_last_na_admitted(last);
+        self.finish_growth();
+        Ok(())
     }
 
     /// Commit a missing last cell after the frame/column shape admission.
@@ -450,9 +413,9 @@ impl Column {
     pub(crate) fn set_last_na_admitted(&mut self, last: usize) {
         let n = last + 1;
         match self {
-            Column { data: ColumnData::F64(a) } => a.set(last, f64::NAN),
-            Column { data: ColumnData::F32(a) } => a.set(last, f32::NAN),
-            Column { data: ColumnData::Datetime(a) } => a.put(last, i64::MIN),
+            Column { data: ColumnData::F64(_, v) } => v.set_in_bounds(last, n, false),
+            Column { data: ColumnData::F32(_, v) } => v.set_in_bounds(last, n, false),
+            Column { data: ColumnData::Datetime(_, v) } => v.set_in_bounds(last, n, false),
             Column { data: ColumnData::Str(a, v) } => {
                 a.set_last("");
                 v.set_in_bounds(last, n, false);
@@ -463,18 +426,20 @@ impl Column {
         }
     }
 
-    /// Extend the column with `len` missing values, in place and dtype-preserving
-    /// — every dtype: float / datetime use their in-band sentinel (`NaN` / `NaT`),
-    /// int / bool / str grow the validity with `len` holes (amortized O(len) on a
-    /// uniquely-owned buffer). One rule for a plain column absent from an appended
-    /// frame and for a cached directive's stale rows (its refresh writes each row's
-    /// value and presence over the placeholder, whatever dtype the directive has).
+    /// Append `len` missing cells to previously admitted storage.
     pub(crate) fn append_na(&mut self, len: usize) {
         let old = self.len();
         match self {
-            Column { data: ColumnData::F64(v) } => v.append_repeated(f64::NAN, len),
-            Column { data: ColumnData::F32(v) } => v.append_repeated(f32::NAN, len),
-            Column { data: ColumnData::Datetime(v) } => v.extend_repeated(i64::MIN, len),
+            Column { data: ColumnData::F64(v, val) } => {
+                v.append_nulls(val, 0.0, len);
+            }
+            Column { data: ColumnData::F32(v, val) } => {
+                v.append_nulls(val, 0.0, len);
+            }
+            Column { data: ColumnData::Datetime(v, val) } => {
+                val.extend_missing(old, len);
+                v.extend_repeated(0, len);
+            }
             Column { data: ColumnData::I64(v, val) } => {
                 val.extend_missing(old, len);
                 v.extend_repeated(0, len);
@@ -533,9 +498,21 @@ impl Column {
         }
         self.prepare_scatter(from, src.has_missing())?;
         match (self, src) {
-            (Column { data: ColumnData::F64(a) }, Column { data: ColumnData::F64(b) }) => a.tail_mut(from)[..k].copy_from_slice(&b[..k]),
-            (Column { data: ColumnData::F32(a) }, Column { data: ColumnData::F32(b) }) => a.tail_mut(from)[..k].copy_from_slice(&b[..k]),
-            (Column { data: ColumnData::Datetime(a) }, Column { data: ColumnData::Datetime(b) }) => a.tail_mut(from)[..k].copy_from_slice(&b[..k]),
+            (Column { data: ColumnData::F64(a, av) }, Column { data: ColumnData::F64(b, bv) }) => {
+                a.tail_mut(from)[..k].copy_from_slice(&b[..k]);
+                presence(av, bv);
+                av.finish_growth();
+            }
+            (Column { data: ColumnData::F32(a, av) }, Column { data: ColumnData::F32(b, bv) }) => {
+                a.tail_mut(from)[..k].copy_from_slice(&b[..k]);
+                presence(av, bv);
+                av.finish_growth();
+            }
+            (Column { data: ColumnData::Datetime(a, av) }, Column { data: ColumnData::Datetime(b, bv) }) => {
+                a.tail_mut(from)[..k].copy_from_slice(&b[..k]);
+                presence(av, bv);
+                av.finish_growth();
+            }
             (Column { data: ColumnData::I64(a, av) }, Column { data: ColumnData::I64(b, bv) }) => {
                 a.tail_mut(from)[..k].copy_from_slice(&b[..k]);
                 presence(av, bv);
@@ -582,10 +559,10 @@ impl Column {
         match (self, values) {
             (Column { data: ColumnData::Bool(..) }, Column { data: ColumnData::Bool(..) })
             | (Column { data: ColumnData::Str(..) }, Column { data: ColumnData::Str(..) })
-            | (Column { data: ColumnData::Datetime(_) }, Column { data: ColumnData::Datetime(_) }) => Ok(values.clone()),
+            | (Column { data: ColumnData::Datetime(_, _) }, Column { data: ColumnData::Datetime(_, _) }) => Ok(values.clone()),
             (Column { data: ColumnData::Bool(..) }, _) => kind("bool"),
             (Column { data: ColumnData::Str(..) }, _) => kind("str"),
-            (Column { data: ColumnData::Datetime(_) }, _) => kind("datetime"),
+            (Column { data: ColumnData::Datetime(_, _) }, _) => kind("datetime"),
             _ => values.convert_lossless(to),
         }
     }
@@ -654,17 +631,33 @@ impl Column {
     pub(crate) fn scatter_fixed(&mut self, positions: &[usize], src: &Column) {
         let len = self.len();
         let pick = |k: usize| if src.len() == 1 { 0 } else { k };
-        // The validity-carrying targets (int / bool) stamp every written position
-        // with the source's presence; float and datetime carry missing in-band.
         let presence = |val: &mut Validity, sv: &Validity| {
             for (k, &p) in positions.iter().enumerate() {
                 val.set_in_bounds(p, len, sv.is_valid(pick(k)));
             }
         };
         match (self, src) {
-            (Column { data: ColumnData::F64(v) }, Column { data: ColumnData::F64(s) }) => v.scatter(positions, |k| s[pick(k)]),
-            (Column { data: ColumnData::F32(v) }, Column { data: ColumnData::F32(s) }) => v.scatter(positions, |k| s[pick(k)]),
-            (Column { data: ColumnData::Datetime(v) }, Column { data: ColumnData::Datetime(s) }) => v.write_at(positions, |k| s[pick(k)]),
+            (Column { data: ColumnData::F64(v, val) }, Column { data: ColumnData::F64(s, sv) }) => {
+                v.scatter(positions, |k| {
+                    let row = pick(k);
+                    if sv.is_valid_in_bounds(row) { s[row] } else { Default::default() }
+                });
+                presence(val, sv);
+            }
+            (Column { data: ColumnData::F32(v, val) }, Column { data: ColumnData::F32(s, sv) }) => {
+                v.scatter(positions, |k| {
+                    let row = pick(k);
+                    if sv.is_valid_in_bounds(row) { s[row] } else { Default::default() }
+                });
+                presence(val, sv);
+            }
+            (Column { data: ColumnData::Datetime(v, val) }, Column { data: ColumnData::Datetime(s, sv) }) => {
+                v.write_at(positions, |k| {
+                    let row = pick(k);
+                    if sv.is_valid_in_bounds(row) { s[row] } else { Default::default() }
+                });
+                presence(val, sv);
+            }
             (Column { data: ColumnData::I64(v, val) }, Column { data: ColumnData::I64(s, sv) }) => {
                 v.write_at(positions, |k| s[pick(k)]);
                 presence(val, sv);
@@ -686,10 +679,16 @@ impl Column {
     /// [`equals`](Self::equals); other dtypes retain their native value comparison.
     pub fn equals_exact(&self, other: &Column) -> bool {
         match (self, other) {
-            (Column { data: ColumnData::F64(a) }, Column { data: ColumnData::F64(b) }) => a.len() == b.len() && a.iter().zip(b.iter())
-                .all(|(a, b)| (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits()),
-            (Column { data: ColumnData::F32(a) }, Column { data: ColumnData::F32(b) }) => a.len() == b.len() && a.iter().zip(b.iter())
-                .all(|(a, b)| (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits()),
+            (Column { data: ColumnData::F64(a, _) }, Column { data: ColumnData::F64(b, _) }) => a.len() == b.len()
+                && (0..a.len()).all(|i| match (self.is_valid_in_bounds(i), other.is_valid_in_bounds(i)) {
+                    (true, true) => a[i].to_bits() == b[i].to_bits(),
+                    (left, right) => left == right,
+                }),
+            (Column { data: ColumnData::F32(a, _) }, Column { data: ColumnData::F32(b, _) }) => a.len() == b.len()
+                && (0..a.len()).all(|i| match (self.is_valid_in_bounds(i), other.is_valid_in_bounds(i)) {
+                    (true, true) => a[i].to_bits() == b[i].to_bits(),
+                    (left, right) => left == right,
+                }),
             _ => self.equals(other),
         }
     }
@@ -711,19 +710,13 @@ impl Column {
             })
         };
         match (self, other) {
-            (Column { data: ColumnData::F64(a) }, Column { data: ColumnData::F64(b) }) => {
-                std::ptr::eq(a.as_slice(), b.as_slice())
-                    || a.iter().zip(b.iter()).all(|(a, b)| a == b || (a.is_nan() && b.is_nan()))
-            }
-            (Column { data: ColumnData::F32(a) }, Column { data: ColumnData::F32(b) }) => {
-                std::ptr::eq(a.as_slice(), b.as_slice())
-                    || a.iter().zip(b.iter()).all(|(a, b)| a == b || (a.is_nan() && b.is_nan()))
-            }
+            (Column { data: ColumnData::F64(a, _) }, Column { data: ColumnData::F64(b, _) }) => cells(&|i| a[i] == b[i] || (a[i].is_nan() && b[i].is_nan())),
+            (Column { data: ColumnData::F32(a, _) }, Column { data: ColumnData::F32(b, _) }) => cells(&|i| a[i] == b[i] || (a[i].is_nan() && b[i].is_nan())),
             (Column { data: ColumnData::I64(a, _) }, Column { data: ColumnData::I64(b, _) }) => cells(&|i| a[i] == b[i]),
             (Column { data: ColumnData::I32(a, _) }, Column { data: ColumnData::I32(b, _) }) => cells(&|i| a[i] == b[i]),
             (Column { data: ColumnData::Bool(a, _) }, Column { data: ColumnData::Bool(b, _) }) => cells(&|i| a[i] == b[i]),
             (Column { data: ColumnData::Str(a, _) }, Column { data: ColumnData::Str(b, _) }) => cells(&|i| a.get(i) == b.get(i)),
-            (Column { data: ColumnData::Datetime(a) }, Column { data: ColumnData::Datetime(b) }) => a == b,
+            (Column { data: ColumnData::Datetime(a, _) }, Column { data: ColumnData::Datetime(b, _) }) => cells(&|i| a[i] == b[i]),
             _ => false,
         }
     }
@@ -739,7 +732,7 @@ fn scatter_str(
     let len = v.len();
     let pick = |k: usize| if s.len() == 1 { 0 } else { k };
     let mut cells: Vec<&str> = crate::reserve_rows(len, "string cells")?;
-    cells.extend(v.iter());
+    cells.extend((0..len).map(|row| if val.is_valid_in_bounds(row) { v.get(row) } else { "" }));
     for (k, &p) in positions.iter().enumerate() {
         let src_i = pick(k);
         cells[p] = if sv.is_valid(src_i) { s.get(src_i) } else { "" };

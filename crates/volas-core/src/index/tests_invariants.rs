@@ -10,13 +10,13 @@ fn frame(kind: IndexKind) -> Result<DataFrame> {
 
 #[test]
 fn datetime_column_rejects_out_of_order_labels() {
-    let err = Index::from_column(&Column::datetime(vec![2, 1])).unwrap_err();
+    let err = Index::from_column(&Column::datetime(vec![2, 1]).unwrap()).unwrap_err();
     assert!(err.to_string().contains("monotonic"));
 }
 
 #[test]
 fn datetime_column_rejects_nat() {
-    let err = Index::from_column(&Column::datetime(vec![NAT])).unwrap_err();
+    let err = Index::from_column(&{ let values = vec![NAT]; let valid = crate::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }).unwrap_err();
     assert!(err.to_string().contains("without NaT"));
 }
 
@@ -275,7 +275,7 @@ fn every_storage_capacity_returns_error_without_publication() {
     let columns = [
         Column::f64(vec![1.]), Column::f32(vec![1.]), Column::i64(vec![1]),
         Column::i32(vec![1]), Column::bool(vec![true]), Column::str(vec!["x".into()]),
-        Column::datetime(vec![1]), Column::i64_from_options([None]),
+        Column::datetime(vec![1]).unwrap(), Column::i64_from_options([None]),
         Column::bool_from_options([None]), Column::str_from_options([None]),
     ];
     for column in columns {

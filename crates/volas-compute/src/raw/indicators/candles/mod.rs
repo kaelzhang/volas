@@ -11,10 +11,9 @@
 // `avg_period` bars, scaled by a `factor`. Output is f64: `+100` bullish, `-100`
 // bearish, `0` no pattern; the warm-up is NaN (volas's uniform convention — TA-Lib
 // fills its integer outputs with 0, which is indistinguishable from "no pattern").
-// Parity holds on the valid region. A bar whose open / high / low / close is missing or
-// infinite is a missing candle: every pattern is NaN on the bars whose lookback holds it
-// and exactly its clean value elsewhere (`each_bar`), and each average is its own
-// window's sum (`candle_average`), never a running total that would carry a bad bar on.
+// Each average depends only on the prices in its own window. A NaN candle affects
+// the bars that read it, and the column entry point classifies missing bars before
+// the numerical pattern runs.
 
 // Each pattern's warm-up is `max()` over the avg_periods of the settings it uses,
 // expressing "the longest required lookback". That one constant currently dominates
@@ -372,7 +371,7 @@ impl<const K: usize, P: Price> AverageView<'_, K, P> {
 
 /// Build a pattern column: NaN before `lookback`, then `f(i)` (0 / ±100 / ±80 / ±200)
 /// per bar — and NaN while the bars a pattern reads, `[i − lookback, i]`, hold a missing
-/// candle (any open / high / low / close that is not finite): a pattern has no value
+/// candle (any open / high / low / close that is NaN): a pattern has no value
 /// over a bar it cannot see, and is exactly what clean data gives once that bar has
 /// left its reach. The one builder every pattern goes through.
 #[inline]
@@ -549,7 +548,7 @@ mod tests {
         }
     }
 
-    /// A missing or infinite candle makes a pattern NaN on exactly the bars whose reach
+    /// A NaN candle makes a pattern NaN on exactly the bars whose reach
     /// holds it, the bars before are untouched, and once it has left every bar is what
     /// clean data gives — an average never
     /// carries it further. Every builder shape.
@@ -565,18 +564,16 @@ mod tests {
             ]
         };
         let clean = run(&o, &h, &l, &c);
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            for col in 0..4 {
-                let mut x = [o.clone(), h.clone(), l.clone(), c.clone()];
-                x[col][30] = bad;
-                let got = run(&x[0], &x[1], &x[2], &x[3]);
-                for ((g, cl), lb) in got.iter().zip(&clean).zip([10, 11, 12, 5]) {
-                    for i in 0..80 {
-                        if (30..=30 + lb).contains(&i) {
-                            assert!(g[i].is_nan(), "bar {i} reads the bad candle");
-                        } else if i < 30 || i > 30 + lb + 20 {
-                            assert_eq!(bits(&g[i..=i]), bits(&cl[i..=i]), "bar {i}");
-                        }
+        for col in 0..4 {
+            let mut x = [o.clone(), h.clone(), l.clone(), c.clone()];
+            x[col][30] = f64::NAN;
+            let got = run(&x[0], &x[1], &x[2], &x[3]);
+            for ((g, cl), lb) in got.iter().zip(&clean).zip([10, 11, 12, 5]) {
+                for i in 0..80 {
+                    if (30..=30 + lb).contains(&i) {
+                        assert!(g[i].is_nan(), "bar {i} reads the NaN candle");
+                    } else if i < 30 || i > 30 + lb + 20 {
+                        assert_eq!(bits(&g[i..=i]), bits(&cl[i..=i]), "bar {i}");
                     }
                 }
             }

@@ -169,6 +169,9 @@ impl Atr {
         let data = ScaledState::<1>::from_nonneg_state_in::<COMPLETE>(state)?;
         let [word] = data.words();
         let scale = data.scale();
+        if !COMPLETE && !word.is_finite() && scale.is_plain() {
+            return Some(Self(data));
+        }
         if word.is_infinite()
             || (scale == ScalePower::LOWERED && !(word <= 2.0 * lower(f64::MAX) && raise(word).is_infinite()))
             || (scale != ScalePower::LOWERED && !scale.is_decay())
@@ -258,6 +261,18 @@ impl Atr {
     }
 
     #[cold]
+    fn advance_positions(self, period: usize, reads: [f64; 3], elapsed: usize) -> Self {
+        if period == 1 { return self.step(smoothing::Wilder::new(period), reads); }
+        let alpha = 1.0 / period as f64;
+        let old = (1.0 - alpha).powf(elapsed as f64);
+        let value = (self.wide() * old + tr_wide(reads) * alpha) / (old + alpha);
+        if value.is_finite() && value.exponent().is_some_and(|power| power > 1023) {
+            Self::from_lowered(value.scale_pow2(-64).value())
+        } else {
+            Self::plain(value.value())
+        }
+    }
+
     #[inline(never)]
     fn step_scaled(self, average: smoothing::Wilder, reads: [f64; 3], tr: f64) -> Self {
         let from = self.scale();
@@ -287,6 +302,7 @@ fn tr_lowered(reads: [f64; 3]) -> f64 {
 mod codec;
 mod ratios;
 pub use codec::{VolatilityCodec, VolatilityState};
+pub(crate) use codec::ChannelActivity;
 pub use ratios::*;
 
 /// One row's NATR from its ATR and close: `ATR/close · 100`, and 0 where the close is

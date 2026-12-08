@@ -1,0 +1,160 @@
+//! Volatility warm-up and bound activity words.
+
+use super::{AdmittedWorkspace, IndicatorCursor, Result, VolatilityCodec, Words,
+    capacity_error, invalid_state, read_integer, read_u32, write_integer};
+
+pub(super) struct VolatilityActivity {
+    seed: Vec<[f64; 3]>,
+    scratch: [Vec<f64>; 3],
+    live: Option<crate::raw::indicators::VolatilityState>,
+    poisoned: bool,
+    pub(super) seen: usize,
+}
+
+impl VolatilityActivity {
+    pub(super) fn word_len(codec: VolatilityCodec) -> Result<usize> {
+        codec.seed_rows().checked_mul(3)
+            .and_then(|words| words.max(codec.bound_words()).checked_add(3)).ok_or_else(capacity_error)
+    }
+
+    pub(super) fn live_bytes(codec: VolatilityCodec) -> u128 { codec.seed_rows() as u128 * 48 }
+
+    pub(super) fn new(codec: VolatilityCodec, workspace: &AdmittedWorkspace) -> Result<Self> {
+        let rows = codec.seed_rows();
+        let seed = workspace.alloc_vec::<[f64; 3]>(rows, 0)?;
+        let live = seed.capacity() as u128 * 24;
+        let scratch = [
+            workspace.alloc_vec(rows, live)?,
+            workspace.alloc_vec(rows, live + rows as u128 * 8)?,
+            workspace.alloc_vec(rows, live + rows as u128 * 16)?,
+        ];
+        Ok(Self { seed, scratch, live: None, poisoned: false, seen: 0 })
+    }
+
+    pub(super) fn advance(&mut self, codec: VolatilityCodec, values: [f64; 3], elapsed: usize) -> Result<Option<f64>> {
+        let minimum = codec.seed_rows();
+        let seen = self.seen.saturating_add(1).min(minimum);
+        if self.poisoned || values.iter().any(|value| value.is_nan()) {
+            self.poisoned = true;
+            self.seed.clear();
+            self.live = None;
+            self.seen = seen;
+            return Ok((seen == minimum).then_some(f64::NAN));
+        }
+        if let Some(mut live) = self.live {
+            let value = codec.advance_typed(&mut live, values, elapsed)?;
+            self.live = Some(live);
+            return Ok(Some(value));
+        }
+        self.seen = seen;
+        self.seed.push(values);
+        if seen < minimum { return Ok(None); }
+        for (slot, scratch) in self.scratch.iter_mut().enumerate() {
+            scratch.clear();
+            scratch.extend(self.seed.iter().map(|values| values[slot]));
+        }
+        let bars = std::array::from_fn(|slot| self.scratch[slot].as_slice());
+        self.live = codec.capture(bars);
+        self.seed.clear();
+        if self.live.is_none() {
+            self.poisoned = true;
+        }
+        Ok(Some(self.live.map_or(f64::NAN, |live| codec.project(live, values[2]))))
+    }
+
+    pub(super) fn advance_words(codec: VolatilityCodec, current: &[f64], candidate: &mut [f64],
+        values: [f64; 3], elapsed: usize, workspace: &AdmittedWorkspace) -> Result<Option<f64>> {
+        workspace.check(1, 0)?;
+        let minimum = codec.seed_rows();
+        let seen = read_integer(&current[1..3]).expect("validated volatility count");
+        let next_seen = seen.saturating_add(1).min(minimum);
+        let poisoned = current[0] == 2.0 || values.iter().any(|value| value.is_nan());
+
+        if poisoned {
+            candidate.fill(0.0);
+            candidate[0] = 2.0;
+            write_integer(next_seen, &mut candidate[1..3]);
+            return Ok((next_seen == minimum).then_some(f64::NAN));
+        }
+        if current[0] == 0.0 && next_seen < minimum {
+            candidate.copy_from_slice(current);
+            write_integer(next_seen, &mut candidate[1..3]);
+            candidate[3 + seen * 3..3 + next_seen * 3].copy_from_slice(&values);
+            return Ok(None);
+        }
+
+        let width = codec.bound_words();
+        let (live, result) = if current[0] == 1.0 {
+            let mut live = codec.restore_typed(&current[3..3 + width]).ok_or_else(invalid_state)?;
+            let result = codec.advance_typed(&mut live, values, elapsed)?;
+            (Some(live), result)
+        } else {
+            // The codec consumes three contiguous slices on the one step that completes its seed.
+            let mut scratch = workspace.alloc_vec(3 * minimum, 0)?;
+            for (slot, value) in values.into_iter().enumerate() {
+                scratch.extend(current[3..3 + seen * 3].chunks_exact(3).map(|bar| bar[slot]));
+                scratch.push(value);
+            }
+            let bars = std::array::from_fn(|slot| &scratch[slot * minimum..(slot + 1) * minimum]);
+            let live = codec.capture(bars);
+            (live, live.map_or(f64::NAN, |state| codec.project(state, values[2])))
+        };
+        // Encode into a fixed local buffer before touching the candidate.
+        let mut words = [0.0; VolatilityCodec::MAX_BOUND_WORDS];
+        if let Some(live) = live {
+            codec.write_bound(live, &mut words[..width])?;
+        }
+        candidate.fill(0.0);
+        candidate[0] = if live.is_some() { 1.0 } else { 2.0 };
+        write_integer(next_seen, &mut candidate[1..3]);
+        candidate[3..3 + width].copy_from_slice(&words[..width]);
+        Ok(Some(result))
+    }
+
+    pub(super) fn write(&self, codec: VolatilityCodec, words: &mut [f64]) {
+        words.fill(0.0);
+        words[0] = if self.poisoned { 2.0 } else if self.live.is_some() { 1.0 } else { 0.0 };
+        write_integer(self.seen, &mut words[1..3]);
+        if let Some(live) = self.live {
+            codec.write_bound(live, &mut words[3..3 + codec.bound_words()]).expect("bound activity");
+        } else {
+            for (row, dest) in self.seed.iter().zip(words[3..].chunks_exact_mut(3)) { dest.copy_from_slice(row); }
+        }
+    }
+
+    pub(super) fn inspect(codec: VolatilityCodec, words: Words<'_>, cursor: IndicatorCursor) -> bool {
+        let Some(seen) = read_integer(&words.array::<2>(1)) else { return false; };
+        let max_seen = cursor.last_observation.map_or(0, |row| row - cursor.history_start + 1);
+        if seen > codec.seed_rows().min(max_seen) || (seen == 0) != cursor.last_observation.is_none() { return false; }
+        let payload = words.sub(3, words.len - 3);
+        match read_u32(words.get(0)) {
+            Some(0) if seen < codec.seed_rows() => {
+                let used = 3 * seen;
+                (0..used).all(|i| !payload.get(i).is_nan()) && payload.sub(used, payload.len - used).is_zero()
+            }
+            Some(1) if seen == codec.seed_rows() => {
+                let mut live = [0.0; VolatilityCodec::MAX_BOUND_WORDS];
+                let width = codec.bound_words();
+                payload.sub(0, width).copy(&mut live[..width]);
+                codec.restore_typed(&live[..width]).is_some() && payload.sub(width, payload.len - width).is_zero()
+            }
+            Some(2) => seen > 0 && payload.is_zero(),
+            _ => false,
+        }
+    }
+
+    pub(super) fn read(&mut self, codec: VolatilityCodec, words: Words<'_>) {
+        self.seen = read_integer(&words.array::<2>(1)).expect("validated observation count");
+        match words.get(0) as u8 {
+            0 => self.seed.extend((0..self.seen).map(|row| words.array::<3>(3 + 3 * row))),
+            1 => {
+                let mut live = [0.0; VolatilityCodec::MAX_BOUND_WORDS];
+                let width = codec.bound_words();
+                words.sub(3, width).copy(&mut live[..width]);
+                self.live = codec.restore_typed(&live[..width]);
+            }
+            2 => self.poisoned = true,
+            _ => unreachable!("validated volatility activity"),
+        }
+    }
+}

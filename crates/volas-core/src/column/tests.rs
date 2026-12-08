@@ -10,14 +10,14 @@ fn gather_strings_reserves_room_for_future_rows() {
 
 #[test]
 fn datetime_column_basics() {
-    let c = Column::datetime(vec![10, 20, 30]);
+    let c = Column::datetime(vec![10, 20, 30]).unwrap();
     assert_eq!(c.len(), 3);
     assert_eq!(c.dtype(), DType::Datetime);
     assert_eq!(c.as_datetime().unwrap(), &[10, 20, 30]);
     assert_eq!(c.get_f64(1), 20.0);
     assert_eq!(c.to_f64_vec().unwrap(), vec![10.0, 20.0, 30.0]);
-    assert_eq!(c.slice(1, 3).unwrap(), Column::datetime(vec![20, 30]));
-    assert_eq!(c.take(&[2, 0]).unwrap(), Column::datetime(vec![30, 10]));
+    assert_eq!(c.slice(1, 3).unwrap(), Column::datetime(vec![20, 30]).unwrap());
+    assert_eq!(c.take(&[2, 0]).unwrap(), Column::datetime(vec![30, 10]).unwrap());
 }
 
 #[test]
@@ -33,9 +33,9 @@ fn append_is_copy_on_write() {
 
 #[test]
 fn datetime_append_same_dtype_only() {
-    let mut a = Column::datetime(vec![1]);
-    a.append(&Column::datetime(vec![2, 3])).unwrap();
-    assert_eq!(a, Column::datetime(vec![1, 2, 3]));
+    let mut a = Column::datetime(vec![1]).unwrap();
+    a.append(&Column::datetime(vec![2, 3]).unwrap()).unwrap();
+    assert_eq!(a, Column::datetime(vec![1, 2, 3]).unwrap());
     assert!(a.append(&Column::i64(vec![4])).is_err());
 }
 
@@ -99,7 +99,7 @@ fn cast_between_dtypes_and_errors() {
         Column::i64(vec![1])
     );
     assert_eq!(
-        Column::datetime(vec![5]).cast(DType::I64).unwrap(),
+        Column::datetime(vec![5]).unwrap().cast(DType::I64).unwrap(),
         Column::i64(vec![5])
     );
     assert!(Column::str(vec!["x".into()]).cast(DType::I64).is_err());
@@ -128,7 +128,7 @@ fn cast_between_dtypes_and_errors() {
         Column::bool(vec![true, false]).cast(DType::Utf8).unwrap(),
         Column::str(vec!["True".into(), "False".into()])
     );
-    let dt_str = Column::datetime(vec![0]).cast(DType::Utf8).unwrap();
+    let dt_str = Column::datetime(vec![0]).unwrap().cast(DType::Utf8).unwrap();
     assert_eq!(dt_str.dtype(), DType::Utf8);
     assert_eq!(dt_str.len(), 1);
 
@@ -238,26 +238,26 @@ fn epoch_to_datetime_and_to_string_vec() {
     // epoch_to_datetime_rounded preserves a fractional second; integers agree.
     assert_eq!(
         Column::f64(vec![1.5])
-            .epoch_to_datetime_rounded("s")
+            .astype(crate::CastTarget::Ingest { unit: "s", format: None, tz: &crate::Tz::Utc, errors: crate::DatetimeParseErrors::Raise, nan_to_na: crate::FloatNaNMode::Preserve })
             .unwrap(),
-        Column::datetime(vec![1_500_000_000])
+        Column::datetime(vec![1_500_000_000]).unwrap()
     );
     assert_eq!(
         Column::f64(vec![2.0]).epoch_to_datetime("s").unwrap(),
-        Column::datetime(vec![2_000_000_000])
+        Column::datetime(vec![2_000_000_000]).unwrap()
     );
     assert_eq!(
-        Column::i64(vec![3]).epoch_to_datetime_rounded("s").unwrap(),
-        Column::datetime(vec![3_000_000_000])
+        Column::i64(vec![3]).astype(crate::CastTarget::Ingest { unit: "s", format: None, tz: &crate::Tz::Utc, errors: crate::DatetimeParseErrors::Raise, nan_to_na: crate::FloatNaNMode::Preserve }).unwrap(),
+        Column::datetime(vec![3_000_000_000]).unwrap()
     );
     // the error closure on each numeric arm fires on an unknown unit
     assert!(Column::i64(vec![1]).epoch_to_datetime("weeks").is_err());
     assert!(Column::f64(vec![1.0]).epoch_to_datetime("weeks").is_err());
     assert!(Column::f64(vec![1.0])
-        .epoch_to_datetime_rounded("weeks")
+        .astype(crate::CastTarget::Ingest { unit: "weeks", format: None, tz: &crate::Tz::Utc, errors: crate::DatetimeParseErrors::Raise, nan_to_na: crate::FloatNaNMode::Preserve })
         .is_err());
     assert!(Column::bool(vec![true])
-        .epoch_to_datetime_rounded("s")
+        .astype(crate::CastTarget::Ingest { unit: "s", format: None, tz: &crate::Tz::Utc, errors: crate::DatetimeParseErrors::Raise, nan_to_na: crate::FloatNaNMode::Preserve })
         .is_err());
     // A missing epoch maps to NaT (i64::MIN), not 1970 / an error: a float NaN
     // and an int64 NA-bit both yield NaT, in both the truncating and rounded
@@ -267,7 +267,7 @@ fn epoch_to_datetime_and_to_string_vec() {
         .unwrap();
     assert!(!fnan.is_valid(0) && fnan.is_valid(1) && fnan.null_count() == 1);
     let fnan_r = Column::f64(vec![f64::NAN, 1.5])
-        .epoch_to_datetime_rounded("s")
+        .astype(crate::CastTarget::Ingest { unit: "s", format: None, tz: &crate::Tz::Utc, errors: crate::DatetimeParseErrors::Raise, nan_to_na: crate::FloatNaNMode::Preserve })
         .unwrap();
     assert!(!fnan_r.is_valid(0) && fnan_r.is_valid(1));
     let ina = Column::i64_masked(vec![0, 100], Validity::from_valid_iter(2, [false, true]).unwrap())
@@ -275,7 +275,7 @@ fn epoch_to_datetime_and_to_string_vec() {
         .unwrap();
     assert!(!ina.is_valid(0) && ina.is_valid(1)); // NA-bit -> NaT, not epoch 0 -> 1970
     let ina_r = Column::i64_masked(vec![5, 0], Validity::from_valid_iter(2, [true, false]).unwrap())
-        .epoch_to_datetime_rounded("s")
+        .astype(crate::CastTarget::Ingest { unit: "s", format: None, tz: &crate::Tz::Utc, errors: crate::DatetimeParseErrors::Raise, nan_to_na: crate::FloatNaNMode::Preserve })
         .unwrap();
     assert!(ina_r.is_valid(0) && !ina_r.is_valid(1));
     // an all-NA float column is all NaT
@@ -720,7 +720,7 @@ fn f32_i32_columns() {
     assert_eq!(fa.len(), 2, "unchanged");
     let mut fm = Column::f32(vec![1.0]);
     fm.append_na(2);
-    assert!(matches!(&fm, Column { data: ColumnData::F32(v) } if v.len() == 3 && v[1].is_nan()));
+    assert!(matches!(&fm, Column { data: ColumnData::F32(v, _) } if v.len() == 3 && v[1].is_nan()));
 }
 
 #[test]
@@ -785,7 +785,7 @@ fn take_optional_every_dtype() {
     assert!(!b.is_valid(1) && b.is_valid(2));
     let s = Column::str(vec!["a".into(), "b".into()]).take_optional(&idx).unwrap();
     assert_eq!((s.to_string_vec()[0].as_str(), s.is_valid(1)), ("b", false));
-    let d = Column::datetime(vec![100, 200]).take_optional(&idx).unwrap();
+    let d = Column::datetime(vec![100, 200]).unwrap().take_optional(&idx).unwrap();
     assert!(d.is_valid(0) && !d.is_valid(1));
     // a Some(i) pointing at a missing source cell stays missing
     let holey = Column::i64_masked(vec![0, 7], crate::validity::Validity::from_valid_iter(2, [false, true]).unwrap());
@@ -828,7 +828,7 @@ fn str_append_is_amortised_not_quadratic() {
 fn get_i64_reads_every_integer_like_dtype() {
     assert_eq!(Column::i64(vec![7]).get_i64(0), 7);
     assert_eq!(Column::i32(vec![7]).get_i64(0), 7);
-    assert_eq!(Column::datetime(vec![7]).get_i64(0), 7);
+    assert_eq!(Column::datetime(vec![7]).unwrap().get_i64(0), 7);
     assert_eq!(Column::bool(vec![true]).get_i64(0), 1);
 }
 
@@ -864,7 +864,7 @@ fn binary_ops_reject_unequal_lengths() {
     assert!(shape(f2.floordiv(&f1)));
     let s3 = Column::str(vec!["a".into(), "b".into(), "c".into()]);
     let s0 = Column::str(vec![]);
-    let (d2, d1) = (Column::datetime(vec![1, 2]), Column::datetime(vec![1]));
+    let (d2, d1) = (Column::datetime(vec![1, 2]).unwrap(), Column::datetime(vec![1]).unwrap());
     for op in [CmpOp::Eq, CmpOp::Ne, CmpOp::Lt] {
         assert!(shape(s3.compare(&s0, op)));
         assert!(shape(s0.compare(&s3, op)));
@@ -888,7 +888,7 @@ fn string_views_render_both_boolean_values() {
 
 #[test]
 fn string_views_render_the_datetime_epoch() {
-    let dt = Column::datetime(vec![0]);
+    let dt = Column::datetime(vec![0]).unwrap();
     assert_eq!(dt.to_string_vec(), ["1970-01-01 00:00:00"]);
 }
 

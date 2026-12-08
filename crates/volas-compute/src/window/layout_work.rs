@@ -16,7 +16,8 @@ pub(super) fn count_window_layout_work(layouts: usize, domain_rows: usize, span_
 }
 
 /// Measure completed window layout classifications, domain checks and span scans.
-pub fn measure_window_layout_work<T>(f: impl FnOnce() -> T) -> (T, [usize; 3]) {
+#[cfg(test)]
+fn measure_window_layout_work<T>(f: impl FnOnce() -> T) -> (T, [usize; 3]) {
     struct Restore(Option<[usize; 3]>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -36,6 +37,19 @@ mod tests {
     use std::cell::Cell;
     use std::ptr;
     use volas_core::{Column, DType, DataFrame, MemoryBudget, VolasError};
+
+    #[test]
+    fn window_layout_work_belongs_to_the_window_executor() {
+        let source = Column::i64(vec![1, 3, 5, 7]);
+        let request = WindowRequest::Trailing {
+            window: 3, min_periods: 1, center: false, metric: WindowMetric::Mean,
+            options: Default::default(),
+        };
+        let (quote, work) = measure_window_layout_work(|| request.peak_bytes(&source, None));
+        assert!(quote.is_ok());
+        assert_eq!(work, [1, source.len(), source.len()]);
+        assert!(!include_str!("operation.rs").contains("use volas_numeric::count_window_layout_work"));
+    }
 
     thread_local! {
         static LIVE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
@@ -106,9 +120,11 @@ mod tests {
 
     fn check_values(actual: &Column, expected: &[f64]) {
         assert_eq!(actual.dtype(), DType::F64);
-        let actual = actual.as_f64().unwrap();
         assert_eq!(actual.len(), expected.len());
-        for (row, (&got, &want)) in actual.iter().zip(expected).enumerate() {
+        let actual = (0..actual.len()).map(|i| {
+            if actual.is_valid(i) { actual.get_f64(i) } else { f64::NAN }
+        });
+        for (row, (got, &want)) in actual.zip(expected).enumerate() {
             assert!(got.is_nan() && want.is_nan() || got.to_bits() == want.to_bits(), "row {row}: {got} vs {want}");
         }
     }
@@ -122,7 +138,7 @@ mod tests {
             None,
         ).unwrap();
         let request = WindowRequest::Trailing {
-            window: 5, min_periods: 1, center: true, metric: WindowMetric::Mean,
+            window: 5, min_periods: 1, center: true, metric: WindowMetric::Mean, options: volas_core::ReductionOptions::default(),
         };
         let run = |cap| {
             let mut budget = MemoryBudget::with_cap(Some(cap));
@@ -149,7 +165,11 @@ mod tests {
         assert_eq!(work, [3, frame.height(), frame.height() * frame.width()]);
         for (original, column) in frame.columns().iter().zip(output.columns()) {
             let standalone = request.run(original, None, &mut MemoryBudget::host_default()).unwrap();
-            check_values(column, standalone.as_f64().unwrap());
+            assert!((0..frame.height()).all(|i| column.is_valid(i) == standalone.is_valid(i)));
+            let expected = (0..frame.height()).map(|i| {
+                if standalone.is_valid(i) { standalone.get_f64(i) } else { f64::NAN }
+            }).collect::<Vec<_>>();
+            check_values(column, &expected);
         }
         let empty = DataFrame::new(Vec::new(), Vec::new(), None).unwrap();
         let (output, work) = measure_window_layout_work(|| {

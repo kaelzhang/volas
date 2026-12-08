@@ -227,7 +227,7 @@ fn mfi_flow(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], j: usize) 
     let cur = [high[j + 1], low[j + 1], close[j + 1]];
     let prev = [high[j], low[j], close[j]];
     let vol = volume[j + 1];
-    if missing::any_of(&cur) || missing::any_of(&prev) || missing::is_missing(vol) {
+    if missing::any_of(&cur) || missing::any_of(&prev) || missing::is_nan(vol) {
         return [f64::NAN; 2];
     }
     let now = typical_checked(cur);
@@ -318,7 +318,7 @@ fn mfi_wide(
         let b = i + 1;
         let cur = [high[b], low[b], close[b]];
         let prev = [high[i], low[i], close[i]];
-        if missing::any_of(&cur) || missing::any_of(&prev) || missing::is_missing(volume[b]) {
+        if missing::any_of(&cur) || missing::any_of(&prev) || missing::is_nan(volume[b]) {
             return [None, None];
         }
         let mut terms = [WideSum::default(), WideSum::default()];

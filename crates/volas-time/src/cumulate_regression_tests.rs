@@ -24,8 +24,8 @@ fn same_bits(got: &DataFrame, want: &DataFrame) {
         assert_eq!(got.dtype(), want.dtype());
         assert!(got.equals(want), "{got:?} != {want:?}");
         match (got.view(), want.view()) {
-            (ColumnView::F64(a), ColumnView::F64(b)) => assert_eq!(a.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), b.iter().map(|x| x.to_bits()).collect::<Vec<_>>()),
-            (ColumnView::F32(a), ColumnView::F32(b)) => assert_eq!(a.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), b.iter().map(|x| x.to_bits()).collect::<Vec<_>>()),
+            (ColumnView::F64(a, _), ColumnView::F64(b, _)) => assert_eq!(a.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), b.iter().map(|x| x.to_bits()).collect::<Vec<_>>()),
+            (ColumnView::F32(a, _), ColumnView::F32(b, _)) => assert_eq!(a.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), b.iter().map(|x| x.to_bits()).collect::<Vec<_>>()),
             _ => {}
         }
     }
@@ -38,7 +38,7 @@ fn columns() -> Vec<Column> {
         Column::f32(vec![1e20, 3., f32::NAN, 4., -0., 0., -1e20, 1.]),
         Column::i64_with(vec![1, 3, i64::MAX, 4, 5, 6, 7, 8], valid.clone()).unwrap(),
         Column::i32_with(vec![1, 3, i32::MIN, 4, 5, 6, 7, 8], valid.clone()).unwrap(),
-        Column::datetime(vec![8, 7, i64::MIN, 5, 4, 3, 2, 1]),
+        { let values = vec![8, 7, i64::MIN, 5, 4, 3, 2, 1]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() },
         Column::bool_with(vec![true, false, true, false, true, false, true, false], valid.clone()).unwrap(),
         Column::str_from_options([Some("a".into()), Some("长".into()), None, Some("four".into()), Some("".into()), Some("z".into()), Some("longer text".into()), Some("last".into())]),
     ]
@@ -64,7 +64,7 @@ fn column_builders_match_the_period_fold_for_every_dtype_and_aggregator() {
             let mut live = Cumulator::new(TimeFrame::Min5, spec.clone());
             live.append_raw(&raw).unwrap();
             let snapshot = live.frame().unwrap();
-            let (owned, open, aggregate) = live.into_parts().unwrap();
+            let (owned, open, aggregate, _) = live.into_parts().unwrap();
             same_bits(&owned, &snapshot);
             assert!(open.is_some());
             assert!(aggregate.is_some());

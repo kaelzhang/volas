@@ -29,16 +29,16 @@ fn every_command_publishes_safe_short_history_states() {
                     values[..total - n].fill(f64::NAN);
                     sparse.set_column(name, Column::f64(values)).unwrap();
                 }
-                let (got, _, _) = execute_with_states(&sparse, &node)
+                let (got, _, _) = execute_with_states(&sparse, &node, Default::default())
                     .unwrap_or_else(|error| panic!("sparse {text} n={n}: {error}"));
-                assert!(same(&got.to_f64_vec().unwrap(), &execute(&sparse, &node).unwrap().to_f64_vec().unwrap()), "sparse {text} n={n}");
+                assert!(same(&got.to_f64_vec().unwrap(), &execute(&sparse, &node, Default::default()).unwrap().to_f64_vec().unwrap()), "sparse {text} n={n}");
             }
-            let (got, after, _) = execute_with_states(&head, &node).unwrap();
-            assert!(same(&got.to_f64_vec().unwrap(), &execute(&head, &node).unwrap().to_f64_vec().unwrap()), "{text} n={n}");
+            let (got, after, _) = execute_with_states(&head, &node, Default::default()).unwrap();
+            assert!(same(&got.to_f64_vec().unwrap(), &execute(&head, &node, Default::default()).unwrap().to_f64_vec().unwrap()), "{text} n={n}");
             if let Some(state) = after {
                 let next = frame(n + 1);
                 if let Some((tail, _)) = execute_resume(&next, &node, &state, n, n+1, 0).unwrap() {
-                    assert!(same(&tail.to_f64_vec().unwrap(), &execute(&next, &node).unwrap().to_f64_vec().unwrap()[n..]), "{text} n={n}");
+                    assert!(same(&tail.to_f64_vec().unwrap(), &execute(&next, &node, Default::default()).unwrap().to_f64_vec().unwrap()[n..]), "{text} n={n}");
                 }
             }
         }
@@ -48,7 +48,7 @@ fn every_command_publishes_safe_short_history_states() {
 #[test]
 fn a_single_row_chain_publishes_no_state_before_its_first_row() {
     let node = parse("ema:3@(ema:2)").unwrap();
-    let (_, after, before) = execute_with_states(&frame(1), &node).unwrap();
+    let (_, after, before) = execute_with_states(&frame(1), &node, Default::default()).unwrap();
     assert!(volas_directive::exec::admits_state(&node, &after.unwrap()));
     assert!(before.is_none(), "published an empty chain cursor: {before:?}");
 }

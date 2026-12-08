@@ -5,41 +5,64 @@ use volas_core::ColumnView;
 #[cfg(test)]
 use crate::bind::bind_command_node;
 use crate::operands::{Frame, Operands};
-use crate::spec::History;
+use crate::exec_resume::{bound, typed_values};
 use crate::types::{ArgValue, Ast, Bound, BoundNode, Command, Node, Number};
+#[cfg(test)]
 use volas_compute::raw::indicators as ind;
-use volas_compute::missing::{on_complete_rows, Input};
 use volas_core::Column;
 use volas_core::DataFrame;
-use volas_core::{Result, VolasError};
+use volas_core::{IndicatorOptions, Result, VolasError};
 use volas_time::Span;
 
 pub use crate::exec_resume::plan::DirectiveExecPlan;
 #[doc(hidden)]
 pub use crate::exec_resume::{execute_for_live_cache, resume_cache, uses_resume_cache, CacheResume};
-pub(crate) use crate::exec_resume::resumed_endpoints;
 
 /// Execute a directive node against `df`.
 ///
 /// Numbers keep their exactness: an integer literal is an int64 column, a
-/// comparison orders integers exactly ([`Column::order_rows`]), and float64 math
-/// (`+ - * /`, unary `-`, every indicator input) raises for an int64 past 2^53
+/// comparison orders integers exactly ([`Column::order_rows`]), and an int64
+/// converted to float64 for arithmetic or an indicator must be exactly representable.
 /// Booleans carry presence: a comparison with a
 /// missing operand is missing, and `~ & | ^` use Kleene logic.
-pub fn execute(df: &DataFrame, node: &Ast) -> Result<Column> {
-    execute_node(df, node, 0)
+pub fn execute(df: &DataFrame, node: &Ast, options: IndicatorOptions) -> Result<Column> {
+    execute_with_resident(df, node, options, 0)
 }
 
 /// Execute while the caller's scratch input remains live.
 #[doc(hidden)]
-pub fn execute_with_resident(df: &DataFrame, node: &Ast, resident: u128) -> Result<Column> {
-    execute_node(df, node, resident)
+pub fn execute_with_resident(df: &DataFrame, node: &Ast, options: IndicatorOptions, resident: u128) -> Result<Column> {
+    let node = crate::bind::bind_for_execution(df, node)?;
+    execute_node(df, &node, options, resident)
+}
+
+/// Check clock capabilities for the normalized commands before admission.
+pub(crate) fn validate_clocks(df: Frame<'_>, node: &BoundNode) -> Result<()> {
+    match node {
+        Node::Command(cmd) if cmd.args.slot.is_none() => {
+            cycle::validate_clocks(&bound(cmd), df.options())?;
+            cmd.series.iter().try_for_each(|operand| validate_clocks(df, operand))
+        }
+        Node::Name(name) if !name.is_empty() && !df.has_column(name) => {
+            match crate::bind::bind_bare(name) {
+                Ok(cmd) => cycle::validate_clocks(&bound(&cmd), df.options()),
+                Err(_) => Ok(()),
+            }
+        }
+        Node::Unary { operand, .. } => validate_clocks(df, operand),
+        Node::Binary { left, right, .. } => {
+            validate_clocks(df, left)?;
+            validate_clocks(df, right)
+        }
+        _ => Ok(()),
+    }
 }
 
 #[inline(never)]
-fn execute_node(df: &DataFrame, node: &Ast, resident: u128) -> Result<Column> {
+fn execute_node(df: &DataFrame, node: &Ast, options: IndicatorOptions, resident: u128) -> Result<Column> {
     use crate::exec_resume::plan::ExecMode;
-    let frame = Frame::from(df);
+    let frame = Frame::from(df).with_options(options);
+    validate_clocks(frame, node.node())?;
     let storage = DirectiveExecPlan::execution_with_resident(frame, node, df.height(), ExecMode::Stateless, resident)?;
     evaluate_node(frame.with_storage(Some(&storage)).with_resident(resident), node.node())
 }
@@ -118,10 +141,6 @@ pub(crate) fn arg_f64(args: &[ArgValue], i: usize) -> f64 {
     args[i].as_f64()
 }
 
-pub(crate) fn arg_i64(args: &[ArgValue], i: usize) -> i64 {
-    args[i].as_i64()
-}
-
 // --- series resolution ------------------------------------------------------
 
 /// The `@` operand filling series slot `i`, if any: an absent slot or an empty name
@@ -132,10 +151,7 @@ pub(crate) fn operand(series: &[BoundNode], i: usize) -> Option<&BoundNode> {
         .filter(|n| !matches!(n, Node::Name(s) if s.is_empty()))
 }
 
-/// A directive numeric operand must be a numeric column (float / int / bool —
-/// bool acts as 0/1). A `Str` / `Datetime` column funneled through `to_f64_vec`
-/// would silently become all-`NaN` (or, for datetime, f64-quantized epoch), so
-/// reject that operand before computing the feature.
+/// Validate the native numeric or Boolean dtype before handing a column to a kernel.
 pub(crate) fn require_numeric(col: &Column) -> Result<()> {
     match col.view() {
         ColumnView::Str(..) | ColumnView::Datetime(..) => Err(VolasError::Value(format!(
@@ -146,120 +162,178 @@ pub(crate) fn require_numeric(col: &Column) -> Result<()> {
     }
 }
 
-/// An indicator input: a numeric column whose values are what float64 math reads —
-/// an int64 past 2^53 raises instead of feeding a rounded value.
-pub(crate) fn indicator_f64_values(frame: Frame<'_>, col: &Column) -> Result<Vec<f64>> {
-    struct Fill(Vec<f64>);
+pub(crate) use volas_compute::missing::offset_input_error as absolute_input_error;
 
-    impl volas_core::column::F64Export for Fill {
-        type Output = Vec<f64>;
-
-        fn write(mut self, values: impl ExactSizeIterator<Item = f64>) -> Self::Output {
-            self.0.extend(values);
-            self.0
-        }
-
-        fn try_write(mut self, values: impl ExactSizeIterator<Item = Result<f64>>) -> Result<Self::Output> {
-            for value in values {
-                self.0.push(value?);
-            }
-            Ok(self.0)
-        }
-    }
-
-    require_numeric(col)?;
-    col.check_f64_domain("an indicator input")?;
-    let values = frame.alloc(col.len(), "directive operand values", 0)?;
-    col.export_f64(0..col.len(), None, Fill(values))
-}
-
-/// The generic moving average (TA-Lib `TA_MA`, [`ind::generic_ma`]) of `period` and
-/// `matype` over `data`. A recursive average runs on the complete rows of its input — the
-/// input may be a derived line that warms up with NaN (see `volas_compute::missing`). A
-/// recursive command's own input is complete wherever its result is kept (`complete`), so
-/// it is not scanned. Shared by `ma`, `apo`, `ppo`, `macdext`, `mavp` and the stochastics.
-pub(crate) fn ma_typed(data: &[f64], period: usize, matype: usize, complete: bool, origin: usize) -> Vec<f64> {
-    if ind::is_recursive_generic_ma(period, matype) {
-        let input = if complete { Input::known(data, false) } else { Input::new(data) };
-        return on_complete_rows(&[input], |x| ind::generic_ma(x[0], period, matype, origin));
-    }
-    ind::generic_ma(data, period, matype, origin)
-}
-
-/// A single average over complete inputs, including a stage of MAVP.
-pub(crate) fn ma_complete(frame: Frame<'_>, data: &[f64], period: usize, matype: usize, origin: usize) -> Result<Vec<f64>> {
-    let workspace = frame.storage();
-    let len = data.len();
-    let values = volas_compute::pass::ValueSink::run(workspace.clone(), |states| {
-        use volas_compute::pass::StateSink;
-
-        // Some primitives write their own output, whose size is proved here.
-        if let Some(workspace) = workspace {
-            workspace.check(len, len as u128 * 8)?;
-        }
-        Ok(match ind::generic_ma_type(period, matype) {
-            0 => volas_compute::raw::kernels::sma_pass(data, period, origin, states),
-            1 => ind::ema_pass(data, period, states),
-            2 => ind::wma_pass(data, period, origin, states),
-            3 => ind::dema_pass(data, period, states),
-            4 => ind::tema_pass(data, period, states),
-            5 => ind::trima_pass(data, period, origin, states),
-            6 => ind::kama_pass(data, period, origin, states),
-            7 => ind::mama_pass(data, 0.5, 0.05, false, states),
-            8 => ind::t3_pass(data, period, 0.7, states),
-            _ => states.output(len, f64::NAN).unwrap_or_default(),
-        })
-    })?;
-    debug_assert_eq!(values.len(), len);
-    // The generic MA's single-stage route already includes the identity.
-    Ok(values)
+/// Execute a generic moving average with admitted typed inputs.
+pub(crate) fn ma_complete(frame: Frame<'_>, data: &Column, period: usize, matype: usize, origin: usize) -> Result<Column> {
+    let cap = frame.storage().map(|workspace| workspace.remaining_bytes().unwrap_or(0));
+    let mut budget = volas_core::MemoryBudget::with_cap(cap);
+    volas_compute::indicators::generic_ma(data, period, matype, origin, frame.options(), &mut budget)
 }
 
 // --- command dispatch -------------------------------------------------------
 
 
 pub(crate) mod cycle;
-mod momentum;
-pub(crate) mod overlap;
 
-/// The dispatch entry point: a bound command (canonical name / sub, typed args, bound
-/// series, its line's spec) routed to its kernel. Validation / defaulting /
-/// normalization already happened at `bind`, so this is pure dispatch — the `overlap`
-/// -> `momentum` -> `cycle` chain is an internal split of the one command table. A
-/// recursive line runs on the complete rows of its inputs (see `crate::complete`).
+
+/// Resolve a bound command's operands and execute its column kernel.
 fn dispatch(df: Frame<'_>, cmd: &Command<Bound>) -> Result<Column> {
-    let (name, sub, args) = (cmd.name.as_str(), cmd.sub.as_deref(), &cmd.args.values[..]);
     if cmd.args.spec.emits_position() {
         df.check_computed_positions()?;
     }
-    if cmd.args.spec.history(args) == History::Recursive {
-        return crate::complete::compute(df, &cmd.series, |ops| overlap::dispatch(ops, name, sub, args));
+    execute_inputs(&Operands::new(df, &cmd.series), &bound(cmd))
+}
+
+/// Dispatch the column kernels with the same bound operands and request
+/// options used by a derived input.
+fn execute_typed(operands: &Operands<'_>, cmd: &crate::complete::BoundCommand<'_>) -> Option<Result<Column>> {
+    use volas_compute::indicators as column_indicators;
+    use volas_core::materialization::MemoryBudget;
+
+    let df = operands.frame();
+    let origin = operands.origin();
+    let options = df.options();
+    let args = cmd.args;
+    let period = || arg_usize(args, 0);
+    let mut owned = 0;
+    let cap = |owned| df.with_resident(owned).storage().map(|workspace| workspace.remaining_bytes().unwrap_or(0));
+    macro_rules! compute {
+        ($function:path, [$($input:ident = $slot:literal => $default:literal),+] $(, $argument:expr)*) => {
+            (|| {
+                $(let $input = operands.column_in($slot, $default, owned)?;
+                if let std::borrow::Cow::Owned(column) = &$input {
+                    owned += column.storage_bytes();
+                })+
+                let mut budget = MemoryBudget::with_cap(cap(owned));
+                $function($(&$input,)+ $($argument,)* options, &mut budget)
+                    .map_err(|error| absolute_input_error(error, origin))
+            })()
+        };
     }
-    overlap::dispatch(&Operands::new(df, &cmd.series), name, sub, args)
+    Some(match (cmd.name, cmd.sub) {
+        ("ema", _) => compute!(column_indicators::ema, [close = 0 => "close"], period()),
+        ("smma", _) => compute!(column_indicators::smma, [close = 0 => "close"], period()),
+        ("ma", _) => operands.column(0, "close").and_then(|data| {
+            let owned = if let std::borrow::Cow::Owned(data) = &data { data.storage_bytes() } else { 0 };
+            ma_complete(df.with_resident(owned), &data, period(), arg_usize(args, 1), origin)
+        }),
+        ("mavp", _) => crate::exec_resume::mavp_values(operands, args),
+        ("minmax", Some("min")) => compute!(column_indicators::llv, [close = 0 => "close"], period()),
+        ("llv", _) => compute!(column_indicators::llv, [low = 0 => "low"], period()),
+        ("hhv", _) => compute!(column_indicators::hhv, [high = 0 => "high"], period()),
+        ("donchian", Some("lower")) => compute!(column_indicators::llv, [low = 0 => "low"], period()),
+        ("minmax", Some("max")) => compute!(column_indicators::hhv, [close = 0 => "close"], period()),
+        ("donchian", Some("upper")) => compute!(column_indicators::hhv, [high = 0 => "high"], period()),
+        ("midpoint", _) => compute!(column_indicators::midpoint, [close = 0 => "close"], period()),
+        ("midprice", _) | ("donchian", None) => compute!(column_indicators::midprice, [high = 0 => "high", low = 1 => "low"], period()),
+        ("aroon", Some("up")) => compute!(column_indicators::aroon_up, [high = 0 => "high", low = 1 => "low"], period()),
+        ("aroon", Some("down")) => compute!(column_indicators::aroon_down, [high = 0 => "high", low = 1 => "low"], period()),
+        ("aroonosc", _) => compute!(column_indicators::aroonosc, [high = 0 => "high", low = 1 => "low"], period()),
+        ("alma", _) => compute!(column_indicators::alma, [close = 0 => "close"], period(), arg_f64(args, 1), arg_f64(args, 2)),
+        ("swma", _) => compute!(column_indicators::swma, [close = 0 => "close"]),
+        ("vortex", sub) => compute!(column_indicators::vortex, [high = 0 => "high", low = 1 => "low", close = 2 => "close"], period(), sub == Some("plus"), origin),
+        ("brar", Some("ar")) => compute!(column_indicators::brar_ar, [open = 0 => "open", high = 1 => "high", low = 2 => "low"], period(), origin),
+        ("brar", Some("br")) => compute!(column_indicators::brar_br, [high = 0 => "high", low = 1 => "low", close = 2 => "close"], period(), origin),
+        ("cdp", sub) => {
+            let line = match sub {
+                Some("ah") => column_indicators::CdpLine::Ah,
+                Some("nh") => column_indicators::CdpLine::Nh,
+                Some("nl") => column_indicators::CdpLine::Nl,
+                Some("al") => column_indicators::CdpLine::Al,
+                _ => column_indicators::CdpLine::Cdp,
+            };
+            compute!(column_indicators::cdp, [high = 0 => "high", low = 1 => "low", close = 2 => "close"], line)
+        }
+        ("mike", sub) => {
+            let line = match sub {
+                Some("midr") => column_indicators::MikeLine::MidR,
+                Some("strongr") => column_indicators::MikeLine::StrongR,
+                Some("weaks") => column_indicators::MikeLine::WeakS,
+                Some("mids") => column_indicators::MikeLine::MidS,
+                Some("strongs") => column_indicators::MikeLine::StrongS,
+                _ => column_indicators::MikeLine::WeakR,
+            };
+            compute!(column_indicators::mike, [high = 0 => "high", low = 1 => "low", close = 2 => "close"], period(), line)
+        }
+        ("ttm_squeeze", Some("on")) => compute!(column_indicators::ttm_squeeze_on,
+            [high = 0 => "high", low = 1 => "low", close = 2 => "close"], period(), arg_f64(args, 1), arg_f64(args, 2), origin),
+        ("ttm_squeeze", _) => compute!(column_indicators::ttm_squeeze_momentum,
+            [high = 0 => "high", low = 1 => "low", close = 2 => "close"], period(), origin),
+        ("pivot_points", sub) => {
+            let line = match sub {
+                Some("r1") => column_indicators::PivotLine::R1,
+                Some("s1") => column_indicators::PivotLine::S1,
+                Some("r2") => column_indicators::PivotLine::R2,
+                Some("s2") => column_indicators::PivotLine::S2,
+                Some("r3") => column_indicators::PivotLine::R3,
+                Some("s3") => column_indicators::PivotLine::S3,
+                _ => column_indicators::PivotLine::Pp,
+            };
+            compute!(column_indicators::pivot_points, [high = 0 => "high", low = 1 => "low", close = 2 => "close"], line)
+        }
+        ("ichimoku", sub) => {
+            let line = match sub {
+                Some("kijun") => column_indicators::IchimokuLine::Kijun,
+                Some("senkou_a") => column_indicators::IchimokuLine::SenkouA,
+                Some("senkou_b") => column_indicators::IchimokuLine::SenkouB,
+                Some("chikou") => column_indicators::IchimokuLine::Chikou,
+                _ => column_indicators::IchimokuLine::Tenkan,
+            };
+            compute!(column_indicators::ichimoku, [high = 0 => "high", low = 1 => "low", close = 2 => "close"],
+                period(), arg_usize(args, 1), arg_usize(args, 2), line)
+        }
+        ("pivothigh", _) => compute!(column_indicators::pivot, [high = 0 => "high"], period(), arg_usize(args, 1), true),
+        ("pivotlow", _) => compute!(column_indicators::pivot, [low = 0 => "low"], period(), arg_usize(args, 1), false),
+        ("psy", _) => compute!(column_indicators::psy, [close = 0 => "close"], period(), origin),
+        ("chop", _) => compute!(column_indicators::chop, [high = 0 => "high", low = 1 => "low", close = 2 => "close"], period(), origin),
+        ("rci", _) => compute!(column_indicators::rci, [close = 0 => "close"], period()),
+        ("iii", _) => compute!(column_indicators::iii, [high = 0 => "high", low = 1 => "low", close = 2 => "close", volume = 3 => "volume"]),
+        ("change", _) => compute!(column_indicators::change, [close = 0 => "close"], period()),
+        ("increase", _) => compute!(column_indicators::increase, [close = 0 => "close"], period(), args[1].as_i64() as i32),
+        ("cci", _) => compute!(column_indicators::cci, [high = 0 => "high", low = 1 => "low", close = 2 => "close"], period(), origin),
+        ("imi", _) => compute!(column_indicators::imi, [open = 0 => "open", close = 1 => "close"], period(), origin),
+        ("cmf", _) => compute!(column_indicators::cmf, [high = 0 => "high", low = 1 => "low", close = 2 => "close", volume = 3 => "volume"], period(), origin),
+        ("kst", _) => compute!(column_indicators::kst, [close = 0 => "close"], origin),
+        ("emv", _) => compute!(column_indicators::emv, [high = 0 => "high", low = 1 => "low", volume = 2 => "volume"], period(), origin),
+        ("mass_index", _) => compute!(column_indicators::mass_index, [high = 0 => "high", low = 1 => "low"], period(), origin),
+        ("tsi", _) => compute!(column_indicators::tsi, [close = 0 => "close"], period(), arg_usize(args, 1)),
+        ("trix", _) => compute!(column_indicators::trix, [close = 0 => "close"], period()),
+        ("beta", _) => compute!(column_indicators::beta, [x = 0 => "close", y = 1 => ""], period(), origin),
+        ("accbands", Some("upper")) => compute!(column_indicators::accbands_upper, [high = 0 => "high", low = 1 => "low"], period(), origin),
+        ("accbands", Some("lower")) => compute!(column_indicators::accbands_lower, [high = 0 => "high", low = 1 => "low"], period(), origin),
+        ("mfi", _) => compute!(column_indicators::mfi, [high = 0 => "high", low = 1 => "low", close = 2 => "close", volume = 3 => "volume"], period(), origin),
+        ("ultosc", _) => compute!(column_indicators::ultosc, [high = 0 => "high", low = 1 => "low", close = 2 => "close"], period(), arg_usize(args, 1), arg_usize(args, 2), origin),
+        ("vr", _) => compute!(column_indicators::vr, [close = 0 => "close", volume = 1 => "volume"], period(), origin),
+        ("coppock", _) => compute!(column_indicators::coppock, [close = 0 => "close"], period(), arg_usize(args, 1), arg_usize(args, 2), origin),
+        ("relative_vigor", Some("signal")) => compute!(column_indicators::relative_vigor_signal, [open = 0 => "open", high = 1 => "high", low = 2 => "low", close = 3 => "close"], period(), origin),
+        ("relative_vigor", _) => compute!(column_indicators::relative_vigor, [open = 0 => "open", high = 1 => "high", low = 2 => "low", close = 3 => "close"], period(), origin),
+        ("wvad", _) => compute!(column_indicators::wvad, [open = 0 => "open", high = 1 => "high", low = 2 => "low", close = 3 => "close", volume = 4 => "volume"], period(), origin),
+        _ => return typed_values(operands, cmd).transpose(),
+    })
 }
 
 /// Execute one bound command against inputs already resolved by the continuation owner.
-pub(crate) fn execute_inputs(ops: &Operands, cmd: &crate::complete::BoundCommand) -> Result<Column> {
-    overlap::dispatch(ops, cmd.name, cmd.sub, cmd.args)
-}
-
-fn window_values(
-    ops: &Operands,
-    run: impl FnOnce(&mut volas_compute::pass::ValueSink) -> Vec<f64>,
-) -> Result<Column> {
-    volas_compute::pass::ValueSink::run(ops.frame().storage(), |sink| Ok(Column::f64(run(sink))))
+fn execute_inputs(ops: &Operands, cmd: &crate::complete::BoundCommand) -> Result<Column> {
+    cycle::validate_clocks(cmd, ops.frame().options())?;
+    if let Some(request) = cycle::window_request(cmd.name, cmd.args, ops.frame().options()) {
+        return cycle::window(ops, request);
+    }
+    match (cmd.name, cmd.sub) {
+        ("style", Some("bullish" | "bearish")) => cycle::style(ops, cmd.sub == Some("bullish")),
+        ("style", Some(pattern)) => cycle::candle(ops, pattern, cmd.args),
+        ("repeat", _) => cycle::repeat(ops, arg_usize(cmd.args, 0)),
+        _ => execute_typed(ops, cmd).unwrap_or_else(|| {
+            Err(VolasError::Value(format!("'{}' requires a nullable column kernel", cmd.name)))
+        }),
+    }
 }
 
 pub use crate::exec_resume::{
-    admits_checkpoint, admits_state, admits_state_by, capture, capture_states, checkpoint, checkpoint_raw_columns, checkpoints, execute_resume, execute_resume_step, execute_with_states, execute_with_states_and_anchors, execute_with_states_and_anchors_in, execute_for_cache, initial_state, replay,
-    replay_live, replay_raw, ResumeScratch, WithStates,
+    capture, capture_states, checkpoint, checkpoint_cached, checkpoint_key, checkpoint_raw_columns, checkpoints, execute_resume, execute_with_states, execute_with_states_and_anchors, execute_with_states_and_anchors_in, execute_for_cache, initial_state, replay,
+    replay_live, replay_raw, TerminalStates, WithCheckpoints, WithStates,
 };
-pub use crate::exec_resume::prefix::requires_prefix_checkpoint;
-#[doc(hidden)]
-pub use crate::exec_resume::execute_resume_in;
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub use crate::exec_resume::measure_projection_reads;
+pub use crate::exec_resume::{validate_checkpoint_record, validate_state_record_by};
 
 /// `hv`'s annualization factor √(bars per year), from its bound arguments
 /// `[period, time_frame, trading_days, session_minutes]` — the one owner of the rule,

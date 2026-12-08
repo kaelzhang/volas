@@ -7,7 +7,7 @@
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use volas_core::{
-    BufferKind, CellWrites, Column, DataFrame, Derivation, IndexKind, Lifetime, LosslessCast,
+    BufferKind, CellWrites, Column, DataFrame, Derivation, FoldLayout, IndexKind, Lifetime, LosslessCast,
     MaterializationPlan, MemoryBudget, PlanSlot, SharingMode,
 };
 use volas_time::{AggSpec, OpenPeriod, PeriodAggregate, TimeFrame};
@@ -32,9 +32,10 @@ enum FollowColumn<'a> {
 /// fold ([`PyDataFrame::fold_append`]) and the one write entry ([`write`](Self::write)).
 ///
 /// Invariant: `open`'s columns are the frame's data columns — every column but the
-/// cached directive ones — in the frame's order and dtypes, each supported by its
-/// aggregator, and the forming row is the cumulation of `open` — except in a column that
-/// became data after the period's bars were folded (added, or a cached column
+/// cached directive ones — in the frame's order and the raw input dtypes. Each
+/// aggregator produces its own result dtype for the display. The forming row is
+/// the cumulation of `open` — except in a column that became data after the
+/// period's bars were folded (added, or a cached column
 /// overwritten): the fine bars never carried it, so they hold it as missing, and the
 /// written forming cell stands only until the next fold makes it missing (stale and
 /// visibly so, never a wrong number).
@@ -48,6 +49,8 @@ pub(crate) struct TfState {
     /// with the same timestamp as its last bar replaces that bar rather than
     /// double-counting.
     open: Option<OpenPeriod>,
+    /// Zero-row raw data columns and index until the first period opens.
+    empty_raw_seed: Option<DataFrame>,
     /// The current open period's key — its start on the frame's grid
     /// (`TimeFrame::period_start`) — **lazily memoized** (`None` until recomputed).
     /// The key is invariant while a period is forming — only a rollover changes it —
@@ -58,9 +61,9 @@ pub(crate) struct TfState {
     /// value write invalidates it; ordinary folds and last-bar corrections update
     /// it in O(columns), independently of the raw period's length.
     aggregate: Option<PeriodAggregate>,
-    /// Copy the aggregate into the forming row positionally, skipping cached
-    /// directives. Schema writes clear this; materialization changes `names`.
-    fold_plan: Option<volas_core::FoldLayout>,
+    /// Raw schema and its projection onto the displayed data columns.
+    /// Schema writes clear this; materialization changes `names`.
+    fold_plan: Option<FoldLayout>,
     /// The displayed row is not yet the reduction of the raw bars (a construction
     /// seed, a single-bar write, or a column added as missing). Publish the owner
     /// reduction on the next fold; never classify the displayed accumulator as input.
@@ -165,16 +168,37 @@ impl TfState {
         Self::admit_labels(time_frame, tz, labels.iter().copied())?;
         let data = frame.derive_data(0, frame.height(), Derivation::NewSeries).map_err(pyerr)?;
         cumulators.check(&data).map_err(pyerr)?; // dtype x aggregator, before the state exists
-        let open = match frame.height() {
-            0 => None,
-            _ => Some(forming_bar(frame)?),
+        let (open, empty_raw_seed) = if frame.height() == 0 {
+            (None, Some(data))
+        } else {
+            (Some(forming_bar(frame)?), None)
         };
-        Ok(TfState { time_frame, cumulators, open, open_key: None, aggregate: None, fold_plan: None, refold_next: true })
+        Ok(TfState { time_frame, cumulators, open, empty_raw_seed, open_key: None, aggregate: None, fold_plan: None, refold_next: true })
     }
 
-    /// The tf state of a `cumulate` result: the cumulator's open period carries on.
-    pub(crate) fn from_cumulated(time_frame: TimeFrame, cumulators: AggSpec, open: Option<OpenPeriod>, aggregate: Option<PeriodAggregate>) -> TfState {
-        TfState { time_frame, cumulators, open, open_key: None, aggregate, fold_plan: None, refold_next: false }
+    /// A constructor with no bars can give its display the result dtypes up front.
+    /// The seed still holds the input dtypes for the first append.
+    pub(crate) fn type_empty_display(&self, frame: &mut DataFrame) -> PyResult<()> {
+        if let Some(seed) = &self.empty_raw_seed {
+            for (name, raw) in seed.names().iter().zip(seed.columns()) {
+                let result = self.cumulators.agg_for(name).as_combine_op().result_dtype(raw.dtype());
+                if result != raw.dtype() {
+                    frame.set_column(name, Column::na_of(result, 0).map_err(pyerr)?).map_err(pyerr)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The tf state of a `cumulate` result carries its raw bars or empty raw seed.
+    pub(crate) fn from_cumulated(
+        time_frame: TimeFrame,
+        cumulators: AggSpec,
+        open: Option<OpenPeriod>,
+        aggregate: Option<PeriodAggregate>,
+        empty_raw_seed: Option<DataFrame>,
+    ) -> TfState {
+        TfState { time_frame, cumulators, open, empty_raw_seed, open_key: None, aggregate, fold_plan: None, refold_next: false }
     }
 
     /// This state's time frame and aggregators over the rows of `frame` (a re-labelled or
@@ -182,7 +206,11 @@ impl TfState {
     pub(crate) fn reseeded(&self, frame: &DataFrame) -> PyResult<TfState> {
         let mut cumulators = self.cumulators.clone();
         cumulators.retain_columns(frame);
-        TfState::seeded(self.time_frame, cumulators, frame)
+        let mut t = TfState::seeded(self.time_frame, cumulators, frame)?;
+        if frame.height() == 0 {
+            t.empty_raw_seed = Some(self.empty_seed_for(frame)?);
+        }
+        Ok(t)
     }
 
     /// This state for `inner`, a column projection of its frame (the same rows): the open
@@ -193,6 +221,9 @@ impl TfState {
         t.cumulators.retain_columns(inner);
         let row = forming_row(inner)?;
         t.follow(row.as_ref(), row.as_ref())?; // every kept value is unchanged
+        if inner.height() == 0 {
+            t.empty_raw_seed = Some(t.empty_seed_for(inner)?);
+        }
         Ok(t)
     }
 
@@ -215,10 +246,12 @@ impl TfState {
             Some(o) => Some(OpenPeriod::new(o.bars().rename(mapping).map_err(pyerr)?).map_err(pyerr)?),
             None => None,
         };
+        let empty_raw_seed = self.empty_raw_seed.as_ref().map(|raw| raw.rename(mapping)).transpose().map_err(pyerr)?;
         Ok(TfState {
             time_frame: self.time_frame,
             cumulators: self.cumulators.renamed(mapping),
             open,
+            empty_raw_seed,
             open_key: None,
             aggregate: None,
             fold_plan: None,
@@ -258,10 +291,12 @@ impl TfState {
                 Some(OpenPeriod::new(bars).map_err(pyerr)?)
             }
         };
+        let empty_raw_seed = self.empty_raw_seed.as_ref().map(rezone).transpose().map_err(pyerr)?;
         Ok(Some(TfState {
             time_frame: self.time_frame,
             cumulators: self.cumulators.clone(),
             open,
+            empty_raw_seed,
             open_key: None,
             aggregate: None,
             fold_plan: None,
@@ -270,10 +305,16 @@ impl TfState {
     }
 
     /// What a serializer carries of this state: the time frame, the aggregators, the
-    /// open period's fine bars, and whether the forming row still awaits its first
-    /// fold. The rest is derived from these and formed again by the next fold.
-    pub(crate) fn carried(&self) -> (TimeFrame, &AggSpec, Option<&DataFrame>, bool) {
-        (self.time_frame, &self.cumulators, self.open.as_ref().map(OpenPeriod::bars), self.refold_next)
+    /// open period's fine bars, whether the forming row still awaits its first
+    /// fold, and the raw seed of an empty frame.
+    pub(crate) fn carried(&self) -> (TimeFrame, &AggSpec, Option<&DataFrame>, bool, Option<&DataFrame>) {
+        (
+            self.time_frame,
+            &self.cumulators,
+            self.open.as_ref().map(OpenPeriod::bars),
+            self.refold_next,
+            self.empty_raw_seed.as_ref(),
+        )
     }
 
     /// Main-frame bars are labelled by exact period starts. Return the final
@@ -328,6 +369,8 @@ impl TfState {
     /// materialized buffers in [`restored`](Self::restored).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn admit_restored_open_meta(
+        &self,
+        spec: &AggSpec,
         data_names: &[String],
         data_dtypes: &[volas_core::DType],
         main_tz: &volas_core::Tz,
@@ -342,16 +385,22 @@ impl TfState {
         let Some(zone) = open_tz else {
             return Err(refuse("\"open\" bars without a DatetimeIndex (without NaT, in time order)"));
         };
-        let same = open_names == data_names && open_dtypes == data_dtypes;
+        let matching_schema = open_names == data_names
+            && data_dtypes.len() == data_names.len()
+            && open_dtypes.len() == open_names.len()
+            && data_names.iter().zip(data_dtypes).zip(open_dtypes).all(|((name, &display), &raw)| {
+                let op = spec.agg_for(name).as_combine_op();
+                op.supports(raw) && display == op.result_dtype(raw)
+            });
         let period = |ns: i64| time_frame.period_start(ns, main_tz).ok();
-        if !same || zone != main_tz || forming.is_none() || !open_ts.all(|ns| period(ns) == forming) {
+        if !matching_schema || zone != main_tz || forming.is_none() || !open_ts.all(|ns| period(ns) == forming) {
             return Err(refuse("\"open\" holds other bars than the forming period's of its data columns"));
         }
         Ok(())
     }
 
-    /// Build a restored time-frame state from materialized Rust-owned `frame` and `open`
-    /// buffers, validating header, schema and forming-period timestamps through this
+    /// Build a restored time-frame state from materialized Rust-owned buffers,
+    /// validating header, schema and forming-period timestamps through this
     /// owner's single rules so no mutation between Phase 1 and Phase 2 can survive.
     pub(crate) fn restored(
         frame: &DataFrame,
@@ -359,6 +408,7 @@ impl TfState {
         cumulators: AggSpec,
         open: Option<DataFrame>,
         refold_next: bool,
+        empty_raw_seed: Option<DataFrame>,
     ) -> PyResult<TfState> {
         let main_dt = datetime_index_slice(frame.index());
         let (main_tz, main_last_ns) = (main_dt.map(|(tz, _)| tz), main_dt.and_then(|(_, l)| l.last().copied()));
@@ -366,24 +416,40 @@ impl TfState {
         let forming = Self::admit_restored_header(
             frame.height() > 0, main_tz, main_last_ns, &data, time_frame, &cumulators, open.is_some(),
         )?;
+        let seed_matches = match &empty_raw_seed {
+            None => frame.height() != 0,
+            Some(seed) => frame.height() == 0 && seed.height() == 0 && !seed.has_computed()
+                && seed.index() == data.index() && seed.names() == data.names()
+                && seed.names().iter().zip(seed.columns()).zip(data.columns()).all(|((name, raw), display)| {
+                    let op = cumulators.agg_for(name).as_combine_op();
+                    op.supports(raw.dtype()) && op.result_dtype(raw.dtype()) == display.dtype()
+                }),
+        };
+        if !seed_matches {
+            return Err(PyValueError::new_err(
+                "raw_schema must match the empty time frame's index and aggregate columns",
+            ));
+        }
+        let mut state = Self::from_cumulated(time_frame, cumulators, None, None, empty_raw_seed);
         if let Some(bars) = &open {
             let tz = main_tz.expect("admit_restored_header required a strict DatetimeIndex");
             let data_dtypes: Vec<volas_core::DType> = data.columns().iter().map(Column::dtype).collect();
             let open_dtypes: Vec<volas_core::DType> = bars.columns().iter().map(Column::dtype).collect();
             let open_dt = datetime_index_slice(bars.index());
             let (open_tz, open_ts) = (open_dt.map(|(z, _)| z), open_dt.map_or(&[][..], |(_, ts)| ts));
-            Self::admit_restored_open_meta(
-                data.names(), &data_dtypes, tz, time_frame, forming,
+            state.admit_restored_open_meta(
+                &state.cumulators, data.names(), &data_dtypes, tz, time_frame, forming,
                 bars.names(), &open_dtypes, open_tz, open_ts.iter().copied(),
             )?;
         }
         let (tz, labels) = main_dt.expect("admit_restored_header required a strict DatetimeIndex");
         Self::admit_labels(time_frame, tz, labels.iter().copied())?;
         for name in frame.names().iter().filter(|name| frame.is_computed(name)) {
-            crate::timeframe::admit_cumulator_column(name, cumulators.has_assignment(name))?;
+            crate::timeframe::admit_cumulator_column(name, state.cumulators.has_assignment(name))?;
         }
-        let open = open.map(OpenPeriod::new).transpose().map_err(pyerr)?;
-        Ok(TfState { time_frame, cumulators, open, open_key: None, aggregate: None, fold_plan: None, refold_next })
+        state.open = open.map(OpenPeriod::new).transpose().map_err(pyerr)?;
+        state.refold_next = refold_next;
+        Ok(state)
     }
 
     /// The target time frame.
@@ -394,6 +460,46 @@ impl TfState {
     /// Compare effective aggregators through their owner, for the current data schema.
     pub(crate) fn same_cumulators(&self, spec: &AggSpec, names: &[String]) -> bool {
         self.cumulators.equivalent_for(spec, names)
+    }
+
+    /// The raw data columns against which an incoming bar is admitted.
+    pub(crate) fn raw_bars_or_seed(&self) -> &DataFrame {
+        self.open.as_ref().map(OpenPeriod::bars).or(self.empty_raw_seed.as_ref())
+            .expect("a live time frame has raw bars or an empty seed")
+    }
+
+    /// Carry the raw dtypes of surviving columns onto an empty frame's index.
+    /// New or retyped columns enter the raw schema with their displayed dtype.
+    fn empty_seed_for(&self, frame: &DataFrame) -> PyResult<DataFrame> {
+        let held = self.raw_bars_or_seed();
+        let mut names = Vec::new();
+        let mut columns = Vec::new();
+        for (pos, (name, display)) in frame.names().iter().zip(frame.columns()).enumerate() {
+            if frame.is_computed_at(pos) {
+                continue;
+            }
+            let op = self.cumulators.agg_for(name).as_combine_op();
+            let dtype = held.column(name).ok().map(Column::dtype)
+                .filter(|&dtype| op.supports(dtype) && op.result_dtype(dtype) == display.dtype())
+                .unwrap_or(display.dtype());
+            if !op.supports(dtype) {
+                return Err(pyerr(op.unsupported(dtype)));
+            }
+            let expected = op.result_dtype(dtype);
+            if expected != display.dtype() {
+                return Err(pyerr(volas_core::VolasError::DType(format!(
+                    "fold column {name:?} requires {expected}, got {}", display.dtype(),
+                ))));
+            }
+            let column = if dtype == display.dtype() {
+                display.clone()
+            } else {
+                Column::na_of(dtype, 0).map_err(pyerr)?
+            };
+            names.push(name.clone());
+            columns.push(column);
+        }
+        DataFrame::new(names, columns, Some((**frame.index()).clone())).map_err(pyerr)
     }
 
     /// THE write entry of a tf frame: `change` (cells written, a column added or
@@ -408,14 +514,13 @@ impl TfState {
             change.land();
             return Ok(());
         }
-        // There is no forming row whose dtype the follow can check on an empty frame.
+        let mut state = self.clone();
+        // Keep schema writes staged until both the frame and its empty seed are ready.
         if let TfWrite::Frame { next, .. } = &change {
             if next.height() == 0 {
-                let data = next.derive_data(0, 0, Derivation::NewSeries).map_err(pyerr)?;
-                self.cumulators.check(&data).map_err(pyerr)?;
+                state.empty_raw_seed = Some(self.empty_seed_for(next)?);
             }
         }
-        let mut state = self.clone();
         let before = forming_row(change.frame())?;
         let after = change.forming()?;
         state.follow(before.as_ref(), after.as_ref())?;
@@ -445,12 +550,10 @@ impl TfState {
             DataFrame::new(bar.names().to_vec(), bar.columns().to_vec(), Some(index)).map_err(pyerr)?
         };
         let open = OpenPeriod::new(raw).map_err(pyerr)?;
-        if let Some(aggregate) = &mut self.aggregate {
-            aggregate.restart_bar(target, timed).map_err(pyerr)?;
-        } else {
-            self.aggregate = Some(PeriodAggregate::start(target, timed).map_err(pyerr)?);
-        }
+        let aggregate = PeriodAggregate::start(target, timed).map_err(pyerr)?;
+        self.aggregate = Some(aggregate);
         self.open = Some(open);
+        self.empty_raw_seed = None;
         self.open_key = Some(timed.key());
         self.refold_next = false;
         Ok(())
@@ -573,8 +676,8 @@ impl PyDataFrame {
     /// starts a new small frame and appends a new forming row. Assumes `self.tf` is
     /// `Some`.
     ///
-    /// All or nothing: the bars are validated whole first — timestamps present and
-    /// in order, then admitted against the frame and given exactly its data columns
+    /// All or nothing: bars must have ordered, present timestamps and are admitted
+    /// against the raw schema and given exactly its data columns
     /// ([`DataFrame::admit_data_rows`]: no cached or unknown column, matching index
     /// awareness, values converted losslessly, a data column a bar lacks a missing
     /// value), so the open period, the fold and the refold read one complete bar
@@ -597,30 +700,34 @@ impl PyDataFrame {
         // or disordered feed data must be handled explicitly by the caller, never
         // silently corrupt the OHLCV.
         // Admitted before the order is judged: an instant and a wall clock do not compare.
-        let mut plan = self.tf.as_mut().unwrap().fold_plan.take();
         let tfs = self.tf.as_ref().unwrap();
-        let bars = match volas_core::FoldLayout::admit_cached(
-            &mut plan, &self.inner, fine, |n| tfs.cumulators.agg_for(n).as_combine_op(),
-        ) {
-            Ok(bars) => bars,
-            Err(error) => {
-                self.tf.as_mut().unwrap().fold_plan = plan;
-                return Err(pyerr(error));
-            }
-        };
+        // The raw period has no cached columns. Use the displayed frame's
+        // admission to report a cached-column input with its data selection.
+        if self.inner.has_computed() && fine.names().iter().any(|name| self.inner.is_computed(name)) {
+            let _ = self.inner.admit_data_rows(fine).map_err(pyerr)?;
+        }
+        let raw = tfs.raw_bars_or_seed();
+        let mut plan = tfs.fold_plan.clone();
+        let bars = FoldLayout::admit_cached(
+            &mut plan, Some(&self.inner), raw, fine,
+            |name| tfs.cumulators.agg_for(name).as_combine_op(), tfs.cumulators.reduction_options(),
+        ).map_err(pyerr)?;
         let result = if bars.rows().height() > 1 {
-            self.fold_batch(&bars)
+            self.fold_batch(&bars, &mut MemoryBudget::host_default())
         } else {
             self.fold_bars::<false>(&bars).map(|_| ())
         };
-        self.tf.as_mut().unwrap().fold_plan = plan;
+        if result.is_ok() {
+            self.tf.as_mut().unwrap().fold_plan = plan;
+        }
         result.map_err(|e| fold_order_error(&self.inner, self.tf.as_ref().unwrap(), fine_ts, e))
     }
 
     #[cold]
     #[inline(never)]
-    fn fold_batch(&mut self, bars: &volas_core::AdmittedBars<'_, '_>) -> PyResult<()> {
-        let mut staged = Self::from_parts(self.inner.forming_fold_probe().map_err(pyerr)?, self.tf.clone(), None);
+    fn fold_batch(&mut self, bars: &volas_core::AdmittedBars<'_, '_>, budget: &mut MemoryBudget) -> PyResult<()> {
+        let probe = self.inner.forming_fold_probe_with_budget(budget).map_err(pyerr)?;
+        let mut staged = Self::from_parts(probe, self.tf.clone(), None);
         let first = staged.inner.height();
         let replaced = staged.fold_bars::<true>(bars)?;
         let suffix = staged
@@ -685,45 +792,23 @@ impl PyDataFrame {
             }
             if TRACK_REPLACEMENT && i == 0 { replaced = true; }
             let open = tfs.open.as_mut().unwrap();
-            let mut rebuilt = if tfs.aggregate.is_none() {
-                defer_non_memory(PeriodAggregate::new(open, &tfs.cumulators, frame, &tz))?
-            } else { None };
-            let push = open.check_timed(&timed).map_err(pyerr)?;
-            if let Some(aggregate) = tfs.aggregate.as_mut().or(rebuilt.as_mut()) {
-                let keep = if tfs.refold_next {
-                    aggregate.refold_bar(inner, &push).map_err(pyerr)?;
-                    true
-                } else {
-                    aggregate.fold_bar(inner, &push).map_err(pyerr)?
-                };
-                if !keep {
-                    tfs.aggregate = None;
-                } else if tfs.aggregate.is_none() {
-                    tfs.aggregate = rebuilt;
-                }
-            } else if push.replaces() || tfs.refold_next {
-                // A lossless dtype write can leave the displayed coarse value
-                // valid while reducing the converted fine bars overflows. Keep
-                // the original error timing and let a correction repair the
-                // last bar before trying to reduce that exceptional period.
-                drop(push);
-                let mut next = open.clone();
-                next.push(bar).map_err(pyerr)?;
-                let ops: Vec<_> = bar.names().iter().enumerate().map(|(i, name)| (inner.column_pos(name).unwrap(), i, tfs.cumulators.agg_for(name).as_combine_op())).collect();
-                let aggregate = defer_non_memory(PeriodAggregate::new(&next, &tfs.cumulators, frame, &tz))?;
-                inner.refold_forming_row(inner.height() - 1, next.bars(), &ops).map_err(pyerr)?;
-                *open = next;
-                tfs.aggregate = aggregate;
-                tfs.open_key = Some(key);
-                tfs.refold_next = false;
-                continue;
+            if let Some(aggregate) = &mut tfs.aggregate {
+                let push = open.check_timed(&timed).map_err(pyerr)?;
+                aggregate.fold_bar(inner, push).map_err(pyerr)?;
             } else {
-                // The raw reduction already overflowed during the rebuild.
-                proof.fold(inner).map_err(pyerr)?;
+                // Admit the update on a staged period so a correction can repair
+                // the raw bars before replaying the bucket and rebuilding its checkpoints.
+                let mut next = open.clone();
+                next.push_bar(&proof).map_err(pyerr)?;
+                let aggregate = PeriodAggregate::new(&next, &tfs.cumulators, frame, &tz).map_err(pyerr)?;
+                let layout = FoldLayout::new(
+                    next.bars(), |name| tfs.cumulators.agg_for(name).as_combine_op(),
+                    tfs.cumulators.reduction_options(),
+                ).and_then(|layout| layout.project(inner)).map_err(pyerr)?;
+                layout.check_refold(inner, next.bars()).and_then(|fold| fold.land()).map_err(pyerr)?;
+                *open = next;
+                tfs.aggregate = Some(aggregate);
             }
-            // Timestamp order, schema and dtypes were admitted before any fold;
-            // this open-period append has no remaining rejection to discover.
-            push.land().map_err(pyerr)?;
             tfs.open_key = Some(key);
             tfs.refold_next = false;
         }
@@ -731,8 +816,8 @@ impl PyDataFrame {
     }
 }
 
-/// Defer semantic open-period errors (e.g. a lossless dtype write whose raw
-/// reduction overflows), while propagating host-memory admission errors.
+/// Treat a refused lossless cast as an unavailable conversion while propagating
+/// host-memory admission errors.
 fn defer_non_memory<T>(result: volas_core::Result<T>) -> PyResult<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
@@ -772,20 +857,42 @@ mod tests {
     fn forming_frame() -> PyDataFrame {
         let tag = "x".repeat(TAG_BYTES);
         let mut displayed = bar(0, 10., &tag);
-        displayed.set_computed_column("cached", Column::f64(vec![10.]), std::sync::Arc::new(()),
-            volas_core::Reach { lookback: 0, resume: 0, continuation: 0, history: volas_core::History::Window }).unwrap();
-        let tail = Column::f64(Vec::new());
-        displayed.publish_computed("cached", volas_core::dataframe::CachePublication::Rows {
-            from: 1, tail: &tail, continues: false,
-            states: volas_core::dataframe::CacheStates::Words([Some(vec![10.]), None]), anchors: Vec::new(), pending: None,
-        }).unwrap();
+        let directive = "ema:1@volume";
+        let parsed = volas_directive::parse(directive).unwrap();
+        let node = PyDataFrame::bind(&displayed, &parsed, directive).unwrap();
+        volas_directive::frame_runtime::PreparedCache::prepare(
+            &displayed, &std::sync::Arc::new(node), directive, 0, volas_core::IndicatorOptions::default(),
+        ).unwrap().publish(&mut displayed).unwrap();
         let open = OpenPeriod::new(bar(0, 10., &tag)).unwrap();
         let frame = TimeFrame::from_label("1h").unwrap();
         let mut spec = AggSpec::ohlcv();
         spec.set("tag", volas_time::Agg::First);
         let aggregate = PeriodAggregate::new(&open, &spec, frame, &volas_core::Tz::Utc).unwrap();
-        let tf = TfState::from_cumulated(frame, spec, Some(open), Some(aggregate));
+        let tf = TfState::from_cumulated(frame, spec, Some(open), Some(aggregate), None);
         PyDataFrame::from_parts(displayed, Some(Box::new(tf)), None)
+    }
+
+    #[test]
+    fn refused_batch_probe_leaves_frame_unchanged() {
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let mut frame = forming_frame();
+            let before = frame.inner.try_clone().unwrap();
+            let continuation = frame.inner.continuation().unwrap();
+            let mut incoming = bar(1, 2., "");
+            incoming.append_new(&bar(2, 3., "")).unwrap();
+            let tf = frame.tf.as_ref().unwrap();
+            let mut layout = None;
+            let bars = FoldLayout::admit_cached(
+                &mut layout, Some(&frame.inner), tf.raw_bars_or_seed(), &incoming,
+                |name| tf.cumulators.agg_for(name).as_combine_op(), tf.cumulators.reduction_options(),
+            ).unwrap();
+            let error = frame.fold_batch(&bars, &mut MemoryBudget::with_cap(Some(0))).unwrap_err();
+            assert!(error.is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
+            assert!(frame.inner.equals(&before));
+            assert_eq!(frame.inner.continuation().unwrap(), continuation);
+            assert_eq!(frame.tf.as_ref().unwrap().open.as_ref().unwrap().last_ts(), 0);
+        });
     }
 
     fn assert_checkpoint_refusal_is_atomic(size: usize, align: usize) {
@@ -800,7 +907,7 @@ mod tests {
             assert_eq!(frame.inner.column("volume").unwrap().get_f64(0), 10., "refused append changed displayed volume (append result: {result:?})");
             assert!(result.unwrap_err().is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
             assert!(frame.inner.equals(&reference.inner));
-            assert_eq!(frame.inner.computed_resume_state("cached"), Some((&[10.][..], 0)));
+            assert_eq!(frame.inner.continuation().unwrap(), reference.inner.continuation().unwrap());
             assert!(!frame.inner.has_stale_computed());
             assert_eq!(frame.revision(), 0);
 
@@ -858,7 +965,7 @@ mod tests {
         assert!(matches!(result, Err(volas_core::VolasError::Memory(_))), "{result:?}");
         assert!(cum.last().unwrap().unwrap().equals(&seed));
         cum.append(&incoming).unwrap();
-        let (output, open, _) = cum.into_parts().unwrap();
+        let (output, open, _, _) = cum.into_parts().unwrap();
         assert_eq!(output.column("volume").unwrap().get_f64(0), 12.);
         assert_eq!(open.unwrap().last_ts(), 1);
     }
@@ -875,7 +982,7 @@ mod tests {
             .unwrap();
             let tf = TimeFrame::from_label("1h").unwrap();
             let spec = AggSpec::new(volas_time::Agg::Last, Vec::new());
-            assert!(TfState::restored(&plain, tf, spec, None, false).is_err());
+            assert!(TfState::restored(&plain, tf, spec, None, false, None).is_err());
         });
     }
 

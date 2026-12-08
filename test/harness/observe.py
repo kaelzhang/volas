@@ -76,7 +76,7 @@ def representation(s: volas.Series, c: str) -> None:
     if s.dtype == 'bool' and missing.any():
         try:
             s.to_numpy()
-        except ValueError:
+        except TypeError:
             pass
         else:
             raise AssertionError(f'bool column {c!r} with NA exported without a stated fill')
@@ -189,7 +189,7 @@ def exec_values(df: volas.DataFrame, d: str) -> np.ndarray:
     NumPy form — its typed cells (``None`` at a missing one)."""
     try:
         return np.asarray(df.exec(d))
-    except ValueError:
+    except TypeError:
         return np.array([None if v is volas.NA else v for v in df.exec(d, dtype='object').tolist()],
                         dtype=object)
 

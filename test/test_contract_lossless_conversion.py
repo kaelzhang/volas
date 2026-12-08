@@ -142,6 +142,10 @@ def test_complex_ingress_raises(values):
 def test_object_and_tuple_ingress_keep_list_inference():
     assert _col(np.array([1, None, 3], dtype=object)).to_list() == [1, volas.NA, 3]
     assert _col(("a", "b")).to_list() == ["a", "b"]
+    for values in ([1.0, None, np.nan], np.array([1.0, None, np.nan], dtype=object)):
+        col = _col(values)
+        assert col.notna().to_list() == [True, False, True]
+        assert col.iloc[1] is volas.NA and np.isnan(col.iloc[2])
 
 
 # --- astype -----------------------------------------------------------------
@@ -190,10 +194,17 @@ def test_csv_exact_integers_mixed_with_floats_are_float64(tmp_path):
     assert s.to_list() == [2.0**53, -7.0, 1.5, 2.0**64]
 
 
-def test_csv_nan_text_without_default_na_stays_text(tmp_path):
-    s = _csv(tmp_path, "a\n1\nnan\n", keep_default_na=False)
-    assert s.dtype == "str" and s.to_list() == ["1", "nan"]
-    assert _csv(tmp_path, "a\n1\nnan\n").to_list() == [1, volas.NA]  # default NA token
+def test_csv_nan_token_is_valid_until_configured_as_na(tmp_path):
+    valid_source = "a,b\n1,x\nNaN,y\n"
+    for options in ({}, {"keep_default_na": False}):
+        s = _csv(tmp_path, valid_source, **options)
+        assert s.dtype == "float64" and s.notna().to_list() == [True, True]
+        assert s.iloc[0] == 1 and np.isnan(s.iloc[1])
+    source = valid_source + ",z\n"
+    s = _csv(tmp_path, source)
+    assert s.iloc[2] is volas.NA
+    omitted = _csv(tmp_path, source, na_values=["NaN"])
+    assert omitted.isna().to_list() == [False, True, True]
 
 
 def test_csv_bool_inference_honors_na(tmp_path):
@@ -207,4 +218,4 @@ def test_float_epoch_past_int64_raises():
     # an instant outside the datetime64[ns] range is an OverflowError (the one
     # instant-axis range gate), never a saturated / NaT cell
     with pytest.raises(OverflowError, match="epoch"):
-        _col([1e30]).astype("datetime64[ns]")
+        volas.to_datetime([1e30])

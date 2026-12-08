@@ -11,8 +11,8 @@ use crate::tz::Tz;
 
 const NS_PER_SEC: i64 = 1_000_000_000;
 
-/// `NaT` — the missing-instant sentinel of a `Datetime` column (`i64::MIN`, NumPy /
-/// pandas `iNaT`). It marks a missing value; it is never a constructable instant.
+/// The reserved NumPy and pandas `NaT` encoding. A datetime column uses
+/// validity for missing cells and excludes this integer from its instant range.
 pub const NAT: i64 = i64::MIN;
 
 /// The instant-axis range gate — the ONE rule every instant built from outside data
@@ -72,18 +72,6 @@ pub enum Rounding {
 /// outside the instant range.
 pub fn round_wall(ns: i64, tz: &Tz, unit_ns: i64, mode: Rounding) -> Result<i64> {
     round_on_grid(ns, tz, wall_step(unit_ns)?, mode)
-}
-
-/// Round a column on one grid, preserving NaT and validating the step once.
-// Let datetime columns specialize the calculation for their constant UTC zone.
-#[inline]
-pub fn round_wall_values(values: &[i64], tz: &Tz, unit_ns: i64, mode: Rounding) -> Result<Vec<i64>> {
-    let unit = wall_step(unit_ns)?;
-    let mut out = crate::reserve_rows(values.len(), "rounded datetime values")?;
-    for &ns in values {
-        out.push(if ns == NAT { ns } else { round_on_grid(ns, tz, unit, mode)? });
-    }
-    Ok(out)
 }
 
 fn wall_step(unit_ns: i64) -> Result<i128> {
@@ -328,24 +316,6 @@ impl Datetime64Comparison {
             Gt | Ge => counts.map(|raw| raw != NAT && raw < floor).collect(),
         }
     }
-}
-
-/// A NumPy `datetime64[count unit]` array's raw values, read once in order, as a
-/// `Datetime` column's instants written into one buffer admitted against the host's
-/// memory first ([`crate::reserve_rows`]): `NaT` stays the missing value, every other
-/// value passes [`datetime64_to_ns`]. A nanosecond array is a plain copy. The values
-/// are read where they are — a caller never gathers them into a buffer of its own.
-#[inline(never)] // Keep the per-value scaling loop independent of binding register pressure.
-pub fn datetime64_values_to_ns(values: impl ExactSizeIterator<Item = i64>, unit: &str, count: i64) -> Result<Vec<i64>> {
-    let mut out = crate::reserve_rows(values.len(), "NumPy values")?;
-    if unit == "ns" && count == 1 {
-        out.extend(values);
-        return Ok(out);
-    }
-    for v in values {
-        out.push(if v == NAT { NAT } else { datetime64_to_ns(v, unit, count)? });
-    }
-    Ok(out)
 }
 
 /// A NumPy `timedelta64[count unit]` value as a nanosecond duration. Its `NaT`

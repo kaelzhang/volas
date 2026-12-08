@@ -74,7 +74,7 @@ fn present(i: usize) -> bool {
 /// Import `column` while a request of `size` bytes is refused: the import's error.
 fn refused_import(column: ArrayRef, copy: bool, size: usize) -> String {
     REFUSED.with(|refused| refused.set(size));
-    let imported = volas_arrow::column_from_arrow_with(&column, ImportOptions { copy, max_bytes: None });
+    let imported = volas_arrow::column_from_arrow_with(&column, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy, max_bytes: None });
     REFUSED.with(|refused| refused.set(0));
     let error = imported.unwrap_err().to_string();
     assert!(error.contains(&format!("cannot reserve {}", if size == MASK { MASK / 8 } else { LEN })), "{error}");
@@ -186,7 +186,7 @@ fn import_two_batches(max_bytes: u64) -> (String, (usize, bool)) {
     DESTINATION.set(Some((0, false)));
     // SAFETY: this test owns the fresh stream and its producer buffers are immutable.
     let imported = unsafe {
-        frame_from_c_stream_with((&mut stream as *mut FFI_ArrowArrayStream).cast(), ImportOptions {
+        frame_from_c_stream_with((&mut stream as *mut FFI_ArrowArrayStream).cast(), ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve,
             copy: true,
             max_bytes: Some(max_bytes),
         })
@@ -231,7 +231,7 @@ fn refused_plan_bookkeeping_is_a_memory_error_within_budget() {
     REFUSED.set(9 * audit_entry_bytes);
     // SAFETY: a fresh stream over valid, immutable arrays.
     let imported = unsafe {
-        frame_from_c_stream_with((&mut stream as *mut FFI_ArrowArrayStream).cast(), ImportOptions {
+        frame_from_c_stream_with((&mut stream as *mut FFI_ArrowArrayStream).cast(), ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve,
             copy: true,
             max_bytes: Some(80),
         })

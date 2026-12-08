@@ -538,7 +538,7 @@ pub(crate) fn ring_push(ring: &[f64], newest: f64, next: &mut [f64]) {
 /// together to keep the per-row arithmetic free of that guard.
 #[inline(never)]
 pub(crate) fn finite_means(out: &[f64], first: usize) -> bool {
-    !volas_core::missing::any_missing(&out[first.min(out.len())..])
+    !volas_core::missing::any_nonfinite(&out[first.min(out.len())..])
 }
 
 #[cfg(test)]

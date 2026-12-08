@@ -160,6 +160,14 @@ pub(super) enum LeadBeforePlan {
 }
 
 impl LeadBeforePlan {
+    pub(super) fn rows(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Shared { own, .. } | Self::FloatSlab { own, .. } => *own,
+            Self::Segmented { total_len, .. } => *total_len,
+        }
+    }
+
     /// Whether executing this plan will clone `frame.columns[col_idx]` into the
     /// retained lead, making it shared before in-place compaction can run.
     pub(super) fn shares_column(
@@ -336,7 +344,7 @@ impl DataFrame {
                 let values = crate::buffer::Buffer::from_shared_known_range(
                     Arc::clone(&owner), range, clean, input,
                 ).expect("copied prefix slab range");
-                Column { data: ColumnData::F64(values) }
+                Column { data: ColumnData::F64(values, crate::Validity::dense()) }
             };
             let from = if i < raw { i * (rows + lead_rows) } else { i * rows + raw * lead_rows };
             let visible = if i < raw { from + lead_rows } else { from };
@@ -374,7 +382,7 @@ impl DataFrame {
                         Arc::clone(&owner), range, col.known_has_nan() == Some(false),
                         col.known_input_fact(),
                     ).expect("copied lead slab range");
-            Column { data: ColumnData::F64(buffer) }
+            Column { data: ColumnData::F64(buffer, crate::Validity::dense()) }
         })).collect();
         let lead = Lead { name_to_idx: Arc::clone(&self.name_to_idx), columns, height: rows, from: 0, to: rows };
         (owner, Some(lead))
@@ -465,7 +473,7 @@ impl DataFrame {
         if older == 0
             && raw_older == 0
             && data_count > 1
-            && self.columns.iter().all(|col| matches!(col, Column { data: ColumnData::F64(_) }))
+            && self.columns.iter().all(|col| matches!(col, Column { data: ColumnData::F64(_, valid) } if !valid.has_nulls()))
         {
             let total = own
                 .checked_mul(data_count)
@@ -597,7 +605,7 @@ impl DataFrame {
                                 col.known_input_fact(),
                             )
                             .expect("copied slab range");
-                            Column { data: ColumnData::F64(buffer) }
+                            Column { data: ColumnData::F64(buffer, crate::Validity::dense()) }
                         })
                     })
                     .collect();
@@ -711,7 +719,7 @@ impl DataFrame {
     }
 
     #[cold]
-    fn check_history_integer(&self, name: &str, value: i64) -> Result<()> {
+    pub(super) fn check_history_integer(&self, name: &str, value: i64) -> Result<()> {
         if self.lead.as_ref().filter(|lead| lead.len() > 0).and_then(|lead| lead.column(name))
             .is_some_and(|held| held.dtype().is_float())
         {
@@ -722,21 +730,6 @@ impl DataFrame {
                 return Err(checkpoint_dtype_error(name, cached, crate::DType::I64, format_args!(
                     "{value} is not exactly representable as F64"
                 )));
-            }
-        }
-        Ok(())
-    }
-
-    /// Check a fold through the column owner, then validate its already computed
-    /// integer aggregate against the historical lead. No second pass or allocation.
-    pub(super) fn check_fold_with_lead<'a>(
-        &self, col: usize, dst: &Column, (row, op, restart): (usize, crate::CombineOp, bool),
-        cells: impl IntoIterator<Item = (&'a Column, usize)>,
-    ) -> Result<()> {
-        let value = dst.checked_fold_value(row, op, restart, cells)?;
-        if let (Column { data: ColumnData::I64(..) }, Some(value)) = (dst, value) {
-            if self.has_retained_inputs() && crate::numeric::i64_to_f64_exact(value).is_none() {
-                self.check_history_integer(&self.names[col], value)?;
             }
         }
         Ok(())
@@ -770,6 +763,18 @@ impl DataFrame {
             held.check_join_lossless(col).map_err(|error| checkpoint_dtype_error(name, cached, col.dtype(), error))?;
         }
         Ok(())
+    }
+
+    pub(super) fn changed_column_start(&self, name: &str) -> usize {
+        let lead_start = self.lead.as_ref().filter(|lead| lead.column(name).is_some())
+            .map_or(self.origin, |lead| self.origin - lead.len());
+        self.computed.values().fold(lead_start, |start, meta| {
+            let held = meta.checkpoint.iter().chain(&meta.pending)
+                .filter(|point| point.reads_raw_column(name))
+                .map(|point| point.binding().covered.start)
+                .fold(start, usize::min);
+            meta.anchors.raw_history_start(name).map_or(held, |start| start.min(held))
+        })
     }
 
     fn raw_checkpoint_inputs<'a>(&'a self, name: &'a str) -> impl Iterator<Item = (&'a str, &'a Column)> {
@@ -838,12 +843,25 @@ impl DataFrame {
         })?;
         let lead_range = (lead.to - take)..lead.to;
         let out_rows = frame.height.checked_add(take).ok_or_else(|| VolasError::Overflow("lead rows".into()))?;
+        crate::index::admit_origin(origin, out_rows, false)?;
+        let mut budget = match workspace {
+            Some(workspace) => workspace.memory_budget(out_rows, resident)?,
+            None => MemoryBudget::host_default(),
+        };
+        let source = self.source_for_selection(&self.computed, origin, out_rows, 0, &mut budget)?;
         let mut mat = MaterializationPlan::new("lead history bytes", out_rows);
         let width = frame.columns.len();
-        let mut planned = match workspace {
-            Some(workspace) => workspace.alloc_vec(width, resident)?,
-            None => Vec::with_capacity(width),
-        };
+        let plan_size = size_of::<(JoinSegmentPlan, PlanSlot)>() as u128;
+        budget.check_transient(width, width as u128 * plan_size, "lead join plans")?;
+        let mut planned: Vec<(JoinSegmentPlan, PlanSlot)> = crate::reserve_rows(width, "lead join plans")?;
+        let planning_bytes = planned.capacity() as u128 * plan_size;
+        let planning_slot = mat.push(
+            BufferKind::Overhead { bytes: planning_bytes }, SharingMode::Owned, Lifetime::Transient { stage: 0 },
+        );
+        let metadata_bytes = lead_frame_metadata_bytes(width);
+        let metadata_slot = mat.push(
+            BufferKind::Overhead { bytes: metadata_bytes }, SharingMode::Owned, Lifetime::Persistent,
+        );
         for (name, col) in frame.names.iter().zip(&frame.columns) {
             let lead_seg = match lead.column(name) {
                 Some(lc) => ColumnSegment::Slice(lc, lead_range.clone()),
@@ -858,17 +876,10 @@ impl DataFrame {
             );
             planned.push((join_plan, slot));
         }
-        let planning_bytes = planned.capacity() as u128 * size_of::<(JoinSegmentPlan, PlanSlot)>() as u128;
-        let mut admitted = match workspace {
-            Some(workspace) => mat.admit_in_workspace(
-                workspace.clone(), resident + planning_bytes + lead_frame_metadata_bytes(width),
-            )?,
-            None => mat.admit(&mut MemoryBudget::host_default())?,
-        };
-        let mut columns = match workspace {
-            Some(workspace) => workspace.alloc_vec(width, resident + planning_bytes)?,
-            None => Vec::with_capacity(width),
-        };
+        let mut admitted = mat.admit(&mut budget)?;
+        admitted.claim_external(planning_slot, planning_bytes);
+        let mut columns = crate::reserve_rows(width, "lead frame columns")?;
+        admitted.claim_external(metadata_slot, metadata_bytes);
         for ((name, col), (join_plan, slot)) in frame.names.iter().zip(&frame.columns).zip(planned) {
             let lead_seg = match lead.column(name) {
                 Some(lc) => ColumnSegment::Slice(lc, lead_range.clone()),
@@ -878,19 +889,20 @@ impl DataFrame {
             columns.push(Column::join_segments_admitted(&segs, join_plan, &mut admitted, slot)?);
         }
         admitted.finish();
-        DataFrame {
+        Ok(DataFrame {
             names: Arc::clone(&frame.names),
             name_to_idx: Arc::clone(&frame.name_to_idx),
             columns,
             index: Arc::new(crate::Index::positional(out_rows)?),
             height: out_rows,
-            origin: 0,
+            origin,
             computed: SeededHashMap::default(),
             first_computed: None,
             stale_by: super::STALE_BY_APPEND,
             lead: None,
             raw_checkpoints: 0,
-        }.with_origin(origin)
+            source,
+        })
     }
 }
 

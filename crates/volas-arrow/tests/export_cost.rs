@@ -75,7 +75,7 @@ fn unknown_and_foreign_nan_facts_are_conservative() {
     let memory = Arc::new(vec![-0f64, f64::NAN]);
     let ptr = NonNull::new(memory.as_ptr() as *mut f64).unwrap();
     // SAFETY: the guard owns an immutable allocation for the entire borrow lifetime.
-    let c = Column::from_f64_buffer(unsafe { Buffer::from_foreign(ptr, 2, memory.clone()) });
+    let c = Column::from_f64_buffer(unsafe { Buffer::from_foreign(ptr, 2, memory.clone()) }, volas_core::Validity::dense()).unwrap();
     assert_eq!(volas_arrow::column_to_arrow(&c).unwrap().null_count(), 1);
     assert_eq!(c.known_has_nan(), None);
     let a = volas_arrow::column_to_arrow(&c).unwrap();
@@ -105,7 +105,7 @@ fn the_c_schema_is_read_from_the_dtype_alone() {
         Column::from_bool_buffer(Buffer::from_vec(vec![true; n]), missing_every_other()).unwrap(),
         Column::i64_with(vec![1; n], missing_every_other()).unwrap(),
         Column::i64_with(vec![1; n], missing_every_other()).unwrap().astype(volas_core::CastTarget::DType(DType::I32)).unwrap(),
-        Column::from_datetime_buffer(Buffer::from_vec(vec![i64::MIN; n])),
+        Column::from_datetime_buffer(Buffer::from_vec(vec![i64::MIN; n]), volas_core::Validity::dense()).unwrap(),
         Column::from_str_buffer(StrBuffer::from_vec(vec!["a".to_string(); n]), missing_every_other()).unwrap(),
     ];
     assert_eq!(columns.iter().map(Column::dtype).collect::<Vec<_>>(), DType::ALL);

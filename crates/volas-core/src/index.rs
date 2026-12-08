@@ -424,7 +424,10 @@ impl Index {
     pub fn from_column_tz(col: &Column, tz: Tz) -> Result<Index> {
         col.dtype().check_label()?;
         let kind = match &col.data {
-            ColumnData::Datetime(v) => IndexKind::Datetime(v.clone(), tz),
+            ColumnData::Datetime(v, _) => {
+                require_no_missing_labels(col, "datetime")?;
+                IndexKind::Datetime(v.clone(), tz)
+            }
             ColumnData::I64(v, _) => {
                 require_no_missing_labels(col, "int64")?;
                 IndexKind::Int64(v.clone())
@@ -601,7 +604,7 @@ impl Index {
         Ok(match &self.kind {
             IndexKind::Range { .. } | IndexKind::IntRange(_) => Column::i64(self.to_i64_labels()?),
             IndexKind::Int64(v) => Column { data: ColumnData::I64(v.clone(), Validity::dense()) },
-            IndexKind::Datetime(v, _) => Column { data: ColumnData::Datetime(v.clone()) },
+            IndexKind::Datetime(v, _) => Column { data: ColumnData::Datetime(v.clone(), Validity::dense()) },
             IndexKind::Str(v) => Column { data: ColumnData::Str(v.clone(), Validity::dense()) },
         })
     }

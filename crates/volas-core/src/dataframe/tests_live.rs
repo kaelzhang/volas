@@ -5,6 +5,7 @@ use super::*;
 use super::publish::CacheSession;
 use super::test_publish::Publish;
 use crate::materialization::StateWorkspace;
+use crate::Scalar;
 
 /// A running total that remembers its value one row earlier.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,12 +60,12 @@ fn carried(df: &DataFrame) -> String {
     format!("{:?} {:?}", df.continuation().unwrap(), df.column("c").unwrap())
 }
 
-type Step = fn(&DataFrame, &mut Total) -> Result<Option<f64>>;
+type Step = fn(&DataFrame, &mut Total) -> Result<Option<Scalar>>;
 
-fn add(df: &DataFrame, total: &mut Total) -> Result<Option<f64>> {
+fn add(df: &DataFrame, total: &mut Total) -> Result<Option<Scalar>> {
     total.undo = Some(total.sum);
     total.sum += df.column("x").unwrap().get_f64(2);
-    Ok(Some(total.sum))
+    Ok(Some(Scalar::F64(total.sum)))
 }
 
 #[test]
@@ -72,7 +73,7 @@ fn a_replaced_row_resumes_in_place_from_the_session_record() {
     let mut df = replaced(Column::f64(vec![1.0, 3.0, 7.0]));
     let opened = df.computed_resume_buffer("c").unwrap().live::<Total>();
     assert_eq!(opened, Some(Total { sum: 3.0, undo: None }));
-    assert_eq!(df.advance_computed_live("c", |state| state.live::<Total>(), add).unwrap(), Some(8.0));
+    assert_eq!(df.advance_computed_live("c", |state| state.live::<Total>(), add).unwrap(), Some(Scalar::F64(8.0)));
     assert_eq!(df.column("c").unwrap().as_f64().unwrap(), &[1.0, 3.0, 8.0]);
     let state = df.computed_resume_buffer("c").unwrap();
     assert_eq!(state.live::<Total>(), Some(Total { sum: 8.0, undo: Some(3.0) }));
@@ -92,10 +93,10 @@ fn every_refusal_restores_the_column_and_both_endpoints() {
         let before = carried(&df);
         assert!(df.advance_computed_live("c", |state| state.live::<Total>(), step).unwrap_or(None).is_none());
         assert_eq!(carried(&df), before);
-        assert_eq!(df.advance_computed_live("c", |state| state.live::<Total>(), add).unwrap(), Some(8.0));
+        assert_eq!(df.advance_computed_live("c", |state| state.live::<Total>(), add).unwrap(), Some(Scalar::F64(8.0)));
     }
     // A column whose dtype cannot hold a one-row value declines before the step.
-    let mut df = replaced(Column::i64(vec![1, 3, 7]));
+    let mut df = replaced(Column::str(vec!["a".into(), "b".into(), "c".into()]));
     let before = carried(&df);
     assert_eq!(df.advance_computed_live("c", |state| state.live::<Total>(), add).unwrap(), None);
     assert_eq!(carried(&df), before);
@@ -126,12 +127,12 @@ fn the_one_row_entry_refuses_a_name_that_is_not_a_cached_column() {
 fn a_session_advances_one_row_and_publishes_only_when_the_closure_succeeds() {
     let mut df = replaced(Column::f64(vec![1.0, 3.0, 7.0]));
     let published = df.advance_computed("c", |frame, session| {
-        assert_eq!(session.step_live(frame, |state| state.live::<Total>(), add)?, Some(8.0));
+        assert_eq!(session.step_live(frame, |state| state.live::<Total>(), add)?, Some(Scalar::F64(8.0)));
         assert_eq!(session.step_live(frame, |state| state.live::<Total>(), add)?, None);
         assert_eq!(session.step_words(frame, |_, _, _, _| unreachable!("an advanced session declines"))?, None);
         Ok(())
     });
-    assert_eq!(published.unwrap(), Some(8.0));
+    assert_eq!(published.unwrap(), Some(Scalar::F64(8.0)));
     assert_eq!(df.column("c").unwrap().as_f64().unwrap(), &[1.0, 3.0, 8.0]);
 
     let mut df = replaced(Column::f64(vec![1.0, 3.0, 7.0]));
@@ -141,14 +142,14 @@ fn a_session_advances_one_row_and_publishes_only_when_the_closure_succeeds() {
     assert_eq!(carried(&df), before);
 
     let after = df.advance_computed("c", |frame, session| {
-        assert_eq!(session.step_live(frame, |state| state.live::<Total>(), add)?, Some(8.0));
+        assert_eq!(session.step_live(frame, |state| state.live::<Total>(), add)?, Some(Scalar::F64(8.0)));
         Err(VolasError::Value("after the step".into()))
     });
     assert!(matches!(after, Err(VolasError::Value(_))));
     assert_eq!(carried(&df), before, "an error publishes nothing");
     assert!(df.has_stale_computed());
     let identity = df.computed["c"].state.as_ref().unwrap().identity();
-    assert_eq!(df.advance_computed_live("c", |state| state.live::<Total>(), add).unwrap(), Some(8.0));
+    assert_eq!(df.advance_computed_live("c", |state| state.live::<Total>(), add).unwrap(), Some(Scalar::F64(8.0)));
     assert_eq!(df.computed["c"].state.as_ref().unwrap().identity(), identity, "the handed-back session advances in place");
     assert_eq!(df.computed_resume_buffer("c").unwrap().live::<Total>(), Some(Total { sum: 8.0, undo: Some(3.0) }));
 
@@ -158,17 +159,17 @@ fn a_session_advances_one_row_and_publishes_only_when_the_closure_succeeds() {
         df.append(&DataFrame::new(vec!["close".into()], vec![Column::f64(vec![5.0])], None).unwrap()).unwrap();
     };
     append(&mut df);
-    let step = |_: &DataFrame, prior: &[f64], _: usize, next: &mut [f64]| { next[0] = prior[0] + 1.0; Some(next[0]) };
-    assert_eq!(df.resume_computed_value("ema", step).unwrap(), Some(4.0));
+    let step = |_: &DataFrame, prior: &[f64], _: usize, next: &mut [f64]| { next[0] = prior[0] + 1.0; Ok(Some(Scalar::F64(next[0]))) };
+    assert_eq!(df.resume_computed_value("ema", step).unwrap(), Some(Scalar::F64(4.0)));
     append(&mut df);
     let before = carried_words(&df);
     let after = df.advance_computed("ema", |frame, session| {
-        assert_eq!(session.step_words(frame, step)?, Some(5.0));
+        assert_eq!(session.step_words(frame, step)?, Some(Scalar::F64(5.0)));
         Err(VolasError::Value("after the step".into()))
     });
     assert!(matches!(after, Err(VolasError::Value(_))));
     assert_eq!(carried_words(&df), before, "an error publishes nothing");
-    assert_eq!(df.resume_computed_value("ema", step).unwrap(), Some(5.0));
+    assert_eq!(df.resume_computed_value("ema", step).unwrap(), Some(Scalar::F64(5.0)));
     assert_eq!(carried_words(&df), "Some([5.0]) Some([4.0]) 5 [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]");
 }
 
@@ -187,7 +188,7 @@ fn a_panicking_closure_hands_the_session_back_unchanged() {
         let unwound = catch_unwind(AssertUnwindSafe(|| df.advance_computed("c", advance)));
         assert!(unwound.is_err());
         assert_eq!(carried(&df), before, "after_step={after_step}");
-        assert_eq!(df.advance_computed_live("c", |state| state.live::<Total>(), add).unwrap(), Some(8.0));
+        assert_eq!(df.advance_computed_live("c", |state| state.live::<Total>(), add).unwrap(), Some(Scalar::F64(8.0)));
         assert_eq!(df.computed["c"].state.as_ref().unwrap().identity(), identity, "after_step={after_step}: the next advance resumes in place");
 
         let mut df = ema_words();
@@ -195,8 +196,8 @@ fn a_panicking_closure_hands_the_session_back_unchanged() {
             df.append(&DataFrame::new(vec!["close".into()], vec![Column::f64(vec![5.0])], None).unwrap()).unwrap();
         };
         append(&mut df);
-        let step = |_: &DataFrame, prior: &[f64], _: usize, next: &mut [f64]| { next[0] = prior[0] + 1.0; Some(next[0]) };
-        assert_eq!(df.resume_computed_value("ema", step).unwrap(), Some(4.0));
+        let step = |_: &DataFrame, prior: &[f64], _: usize, next: &mut [f64]| { next[0] = prior[0] + 1.0; Ok(Some(Scalar::F64(next[0]))) };
+        assert_eq!(df.resume_computed_value("ema", step).unwrap(), Some(Scalar::F64(4.0)));
         append(&mut df);
         let before = carried_words(&df);
         let identity = df.computed["ema"].state.as_ref().unwrap().identity();
@@ -205,7 +206,7 @@ fn a_panicking_closure_hands_the_session_back_unchanged() {
         let unwound = catch_unwind(AssertUnwindSafe(|| df.advance_computed("ema", advance)));
         assert!(unwound.is_err());
         assert_eq!(carried_words(&df), before, "after_step={after_step}");
-        assert_eq!(df.resume_computed_value("ema", step).unwrap(), Some(5.0));
+        assert_eq!(df.resume_computed_value("ema", step).unwrap(), Some(Scalar::F64(5.0)));
         assert_eq!(df.computed["ema"].state.as_ref().unwrap().identity(), identity, "after_step={after_step}: the next advance resumes in place");
     }
 }
@@ -224,7 +225,7 @@ fn a_shared_session_is_copied_and_the_other_frame_keeps_its_own() {
     let mut df = replaced(Column::f64(vec![1.0, 3.0, 7.0]));
     let sibling = df.clone();
     let before = carried(&sibling);
-    assert_eq!(df.advance_computed_live("c", |state| state.live::<Total>(), add).unwrap(), Some(8.0));
+    assert_eq!(df.advance_computed_live("c", |state| state.live::<Total>(), add).unwrap(), Some(Scalar::F64(8.0)));
     assert_eq!(carried(&sibling), before);
     assert_eq!(sibling.computed_resume_buffer("c").unwrap().live::<Total>(), Some(Total { sum: 3.0, undo: None }));
 }
@@ -257,9 +258,9 @@ fn a_word_session_is_copied_only_while_another_owner_holds_it() {
             add_row(&mut df);
             let step = |_: &DataFrame, prior: &[f64], _: usize, next: &mut [f64]| {
                 next[0] = prior[0] + 1.0;
-                Some(next[0])
+                Ok(Some(crate::Scalar::F64(next[0])))
             };
-            assert_eq!(df.resume_computed_value("ema", step).unwrap(), Some(4.0));
+            assert_eq!(df.resume_computed_value("ema", step).unwrap(), Some(Scalar::F64(4.0)));
             let session = df.computed["ema"].state.clone().unwrap();
             assert_eq!(session.words(), Some(&[4.0][..]), "a live word session reads as its words");
             let before = df.computed["ema"].state_before_last.as_ref().unwrap();
@@ -277,9 +278,9 @@ fn a_word_session_is_copied_only_while_another_owner_holds_it() {
                 assert!(!std::ptr::eq(next.as_ptr(), prior.as_ptr()), "the source is never scratch");
                 assert_eq!(std::ptr::eq(prior.as_ptr(), committed), sharing == 0, "an exclusive session has no copy");
                 next[0] = 5.0;
-                success.then_some(5.0)
+                Ok(success.then_some(crate::Scalar::F64(5.0)))
             }).unwrap();
-            assert_eq!(output, success.then_some(5.0));
+            assert_eq!(output, success.then_some(crate::Scalar::F64(5.0)));
             let metadata = df.computed.get("ema").unwrap();
             assert_eq!(words(&metadata.state), Some(if success { vec![5.0] } else { vec![4.0] }));
             assert_eq!(words(&metadata.state_before_last), Some(if success { vec![4.0] } else { vec![3.0] }));

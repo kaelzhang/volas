@@ -1,9 +1,8 @@
 //! `volas.Row` — a single DataFrame row (the result of `df.iloc[i]` /
 //! `df.loc[label]`), a faithful 1-row frame carrying its typed cells + index label.
 
-use numpy::PyArray1;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyDict, PyList, PyString};
 use volas_core::DataFrame;
 
 use crate::export_plan::{Buffer, Catalog, ExportPlan, RowExport};
@@ -91,37 +90,21 @@ impl PyRow {
         Ok(false)
     }
 
-    /// The row's values as a 1-D ``(n_columns,)`` float64 NumPy array. Only valid for
-    /// a numeric/bool row with every integer in the float64-exact range, which is
-    /// checked before the array is allocated.
-    /// Read large integers, strings and datetimes via ``to_dict()`` or ``row[col]``.
-    ///
-    /// Returns:
-    ///     numpy.ndarray
-    pub(crate) fn to_numpy<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        for (name, col) in self.inner.names().iter().zip(self.inner.columns()) {
-            let problem = if col.require_numeric().is_err() {
-                Some(format!("has dtype {}", col.dtype()))
-            } else if col.check_f64_export(0..1, name).is_err() {
-                let value = col.as_i64().expect("only int64 is checked for float64 exactness")[0];
-                Some(format!("contains int64 {value} outside the float64-exact range"))
-            } else {
-                None
-            };
-            if let Some(problem) = problem {
-                return Err(pyo3::exceptions::PyTypeError::new_err(format!(
-                    "cannot export Row column {name:?} as float64: it {problem}. Read typed values with row.to_dict() or row[{name:?}]."
-                )));
-            }
-        }
-        let width = self.inner.width();
-        let mut build = self.numpy_plan().admit("row array cells")?;
-        let values = || -> PyResult<Vec<f64>> {
-            Ok(self.inner.columns().iter().map(|col| if col.is_valid(0) { col.get_f64(0) } else { f64::NAN }).collect())
-        };
-        let out = build.values(py, values, width)?;
-        build.finish()?;
-        Ok(out.cast_into::<PyArray1<f64>>()?)
+    /// Export one NumPy value per column, preserving the column order.
+    #[pyo3(signature = (dtype = None, na_value = None))]
+    pub(crate) fn to_numpy<'py>(
+        &self, py: Python<'py>, dtype: Option<&str>, na_value: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let dtype = dtype.map(|value| PyString::new(py, value).into_any());
+        self.export_numpy(py, dtype.as_ref(), na_value.as_ref())
+    }
+
+    #[pyo3(signature = (dtype = None, copy = None))]
+    pub(crate) fn __array__<'py>(
+        &self, py: Python<'py>, dtype: Option<Py<PyAny>>, copy: Option<bool>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let dtype = crate::numpy_export::array_dtype(py, dtype, copy)?;
+        self.export_numpy(py, dtype.as_ref(), None)
     }
 
     /// The row as a typed `{column: value}` dict (pandas `Series.to_dict`): the
@@ -143,12 +126,20 @@ impl PyRow {
     /// `to_numpy`, `to_dict`) admits before its first buffer exists: its plan's
     /// peak. Exposed so the test suite can measure each plan against the real
     /// export's peak.
-    pub(crate) fn _export_plan(&self, py: Python<'_>, kind: &str) -> PyResult<u128> {
-        let plan = match RowExport::named(kind, false)? {
-            RowExport::Numpy => self.numpy_plan(),
-            RowExport::Dict => self.dict_plan(py)?,
+    #[pyo3(signature = (kind, na_value = None, dtype = None))]
+    pub(crate) fn _export_plan<'py>(
+        &self, py: Python<'py>, kind: &str, na_value: Option<Bound<'py, PyAny>>, dtype: Option<&str>,
+    ) -> PyResult<u128> {
+        let cols = self.inner.columns();
+        let peak = match RowExport::requested(kind, na_value.is_some(), dtype.is_some())? {
+            RowExport::Numpy => crate::numpy_export::matrix_plan(py, cols, 1, na_value.as_ref())?.peak(),
+            RowExport::NumpyObject | RowExport::NumpyDtype => {
+                let dtype = PyString::new(py, dtype.unwrap_or("object")).into_any();
+                crate::numpy_export::explicit_export(py, cols, 1, &dtype, na_value.as_ref(), true)?.peak()
+            }
+            RowExport::Dict => self.dict_plan(py)?.peak(),
         };
-        Ok(plan.peak())
+        Ok(peak)
     }
 
     /// The exports [`_export_plan`] names.
@@ -179,12 +170,15 @@ impl PyRow {
 }
 
 impl PyRow {
-    /// [`to_numpy`](Self::to_numpy)'s buffer: a float64 per column.
-    fn numpy_plan(&self) -> ExportPlan {
-        let width = self.inner.width();
-        let mut plan = ExportPlan::new(width);
-        plan.hold(Buffer::Values { cells: width, itemsize: size_of::<f64>() });
-        plan
+    fn export_numpy<'py>(
+        &self, py: Python<'py>, dtype: Option<&Bound<'py, PyAny>>, fill: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let cols = self.inner.columns();
+        let matrix = match dtype {
+            Some(dtype) => crate::numpy_export::columns_to_numpy_with(py, cols, 1, dtype, fill, true)?,
+            None => crate::numpy_export::matrix_to_numpy(py, cols, 1, fill)?,
+        };
+        matrix.get_item(0)
     }
 
     /// [`to_dict`](Self::to_dict)'s buffers: the dict's tables for a str key
@@ -194,7 +188,7 @@ impl PyRow {
         let mut plan = ExportPlan::new(width);
         plan.priced(Buffer::Tables(width), crate::pyheap::dict_peak(py, width, 0, true)?);
         plan.priced(Buffer::Objects(width), crate::pyheap::name_objects(py, self.inner.names())?);
-        let values = self.inner.columns().iter().map(|col| crate::pyheap::cell_objects(py, col, false)).sum::<PyResult<u128>>()?;
+        let values = self.inner.columns().iter().map(|col| crate::pyheap::cell_objects(py, col)).sum::<PyResult<u128>>()?;
         plan.priced(Buffer::Objects(width), values);
         Ok(plan)
     }

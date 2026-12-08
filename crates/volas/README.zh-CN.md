@@ -27,7 +27,7 @@ let df = DataFrame::new(
 
 // 用 directive 字符串计算指标。`ma:2` 是 2 周期 SMA。
 let directive = parse("ma:2").unwrap();
-let ma = execute(&df, &directive).unwrap();
+let ma = execute(&df, &directive, Default::default()).unwrap();
 
 assert!(!ma.is_valid(0));             // 预热行是 NA（尚无取值）
 assert_eq!(ma.to_f64_vec().unwrap()[3], 3.5);  // (3.0 + 4.0) / 2
@@ -84,7 +84,10 @@ Rust 归约接纳保存不可变位置切片或拥有型 Range，不能依赖任
 
 ### 缺失值(NA)
 
-单元格的缺失与其取值无关。浮点列用 `NaN` 作为 NA 标记；整数 / 布尔 / 字符串列携带一个显式的有效性掩码（validity mask）。可以用可选单元格构造（`Column::i64_from_options` / `bool_from_options` / `str_from_options`），也可以用取值加掩码经受检的 `Column::i64_with` / `i32_with` / `bool_with` / `str_with` 构造（掩码长度不符是错误）。用 `is_valid` 逐单元格检查缺失，用 `null_count` 计数。
+所有 dtype 均用有效性位图记录缺失，全有效列无需分配位图。浮点 NaN 和正负无穷可以是有效值。
+用 `is_valid` 检查单元格，用 `null_count` 统计缺失。
+`Column::f64_with` 和 `Column::datetime_with` 接收载荷与同长度的 `Validity`。
+日期构造返回 `Result`，拒绝超出范围的有效值。
 
 底层缺失占位增长仅供已接纳的 frame 写入内部使用；公开列扩展经 `Column::append` 追加同 dtype 的缺失列。
 
@@ -92,12 +95,12 @@ Rust 归约接纳保存不可变位置切片或拥有型 Range，不能依赖任
 use volas::Column;
 use volas::Validity;
 
-// 浮点列：NaN 即缺失标记。
-let prices = Column::f64(vec![1.0, f64::NAN, 3.0]);
+let mask = Validity::from_valid_iter(3, [true, false, true]).unwrap();
+let prices = Column::f64_with(vec![1.0, 0.0, f64::NAN], mask).unwrap();
 assert_eq!(prices.null_count(), 1);
 assert!(prices.is_valid(0));
-assert!(!prices.is_valid(1));         // 第 1 格是 NA
-assert!(prices.get_f64(1).is_nan());  // 读取 NA 的 f64 得到 NaN
+assert!(!prices.is_valid(1));
+assert!(prices.is_valid(2) && prices.get_f64(2).is_nan());
 
 // 整数 / 布尔 / 字符串列用有效性掩码，而非哨兵值。
 let volume = Column::i64_from_options([Some(100), None, Some(300)]); // 第 1 格是 NA
@@ -123,7 +126,7 @@ let df = DataFrame::new(
     vec![Column::f64(vec![1.0, 2.0, 3.0])],
     None,
 ).unwrap();
-let ma = execute(&df, &parse("ma:2").unwrap()).unwrap();
+let ma = execute(&df, &parse("ma:2").unwrap(), Default::default()).unwrap();
 
 assert!(!ma.is_valid(0));        // 预热行是 NA
 assert_eq!(ma.null_count(), 1);
@@ -148,17 +151,17 @@ let df = DataFrame::new(
 ).unwrap();
 
 // 单输出 directive -> 一个 Column。
-let rsi = execute(&df, &parse("rsi:14").unwrap()).unwrap();
+let rsi = execute(&df, &parse("rsi:14").unwrap(), Default::default()).unwrap();
 assert_eq!(rsi.len(), 40);
 
 // 多输出指标：用 sub-command 取它的每一条线。
-let macd   = execute(&df, &parse("macd").unwrap()).unwrap();
-let signal = execute(&df, &parse("macd.signal").unwrap()).unwrap();
-let hist   = execute(&df, &parse("macd.histogram").unwrap()).unwrap();
+let macd   = execute(&df, &parse("macd").unwrap(), Default::default()).unwrap();
+let signal = execute(&df, &parse("macd.signal").unwrap(), Default::default()).unwrap();
+let hist   = execute(&df, &parse("macd.histogram").unwrap(), Default::default()).unwrap();
 assert_eq!((macd.len(), signal.len(), hist.len()), (40, 40, 40));
 
 // 比较类 directive -> Bool 列（可用作行掩码）。
-let bullish = execute(&df, &parse("close > open").unwrap()).unwrap();
+let bullish = execute(&df, &parse("close > open").unwrap(), Default::default()).unwrap();
 assert_eq!(bullish.len(), 40);
 
 // `@` 后缀指定输入列；规范形式会省略默认输入。
@@ -179,11 +182,13 @@ let ast = parse("ma:20").unwrap();
 assert_eq!(lookback(&ast), 19); // 20 周期 SMA 有 19 个预热行
 ```
 
-### 原始 kernel（进阶）
+### 列计算内核
 
-directive 引擎是推荐的 API。若想不经 `DataFrame` 直接调用，`compute` 模块以对 slice 的纯函数（`&[f64] -> Vec<f64>`）暴露这些数值内核；多数用户应优先用 directive——它稳定、完整，且与 Python 侧完全一致。这些内核遵循与 directive 引擎相同的缺失行规则：递归指标的任一输入在某行为 NaN 时，该行输出 NaN，递归从上一个完整行继续，如同该行不存在（见 [缺失与非有限输入](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#missing-and-non-finite-inputs)）。
+directive 和 `compute` 的列入口分别读取有效位与载荷。`IndicatorOptions` 指定有效 NaN 的处理方式与时钟。
+观测时钟跳过缺失行，位置时钟按经过的行推进。正负无穷作为有效值参与计算。
+[缺失与非有限输入](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#missing-and-non-finite-inputs)
 
-Rust `compute::window` 辅助函数在窗口、衰减、分位数、排名或输入形状参数无效时返回类型化的 `WindowError`，见 [compute crate 指南](https://github.com/kaelzhang/volas/blob/main/crates/volas-compute/README.md)。
+窗口调用与参数错误示例见 [compute crate 指南](https://github.com/kaelzhang/volas/blob/main/crates/volas-compute/README.md)。
 
 ## 读取 CSV
 
@@ -195,7 +200,7 @@ let df = read_csv("ohlcv.csv", &ReadCsvOptions::default()).unwrap();
 println!("{} rows x {} cols", df.height(), df.width());
 ```
 
-`path` 接受任意 `AsRef<Path>`（`&str`、`String`、`PathBuf`）。通过 `ReadCsvOptions`（`delimiter`、`has_header`、`na_values`、`keep_default_na`）调整解析。
+`path` 接受任意 `AsRef<Path>`（`&str`、`String`、`PathBuf`）。通过 `ReadCsvOptions`（`delimiter`、`has_header`、`na_values`、`keep_default_na`、`nan_to_na`）调整解析。默认保留有效 NaN。
 
 ## 时间框架累积（OHLCV 重采样）
 
@@ -215,7 +220,7 @@ let _ = five_min;
 
 `TimeFrame` 是一个枚举（`Min1`、`Min5`、`Hour1`、`Day1` …），也可用 `TimeFrame::from_label("5m")` 从标签解析。
 
-Rust 增量输入可用 `volas::time::Cumulator::append`，它保留开放周期的细粒度 bar。`frame(&self)` 返回独立快照，cumulator 仍可继续使用；完成输入后，`into_frame(self)` 消费 cumulator 并转移输出 buffer；`into_parts(self)` 还返回开放周期及其运行中的 `volas_time::PeriodAggregate`，供实时续算使用。需要显式写出底层类型名时，请将其所属 crate 声明为直接依赖。
+Rust 增量输入可用 `volas::time::Cumulator::append`，它保留开放周期的细粒度 bar。`frame(&self)` 返回独立快照，cumulator 仍可继续使用；完成输入后，`into_frame(self)` 消费 cumulator 并转移输出 buffer；`into_parts(self)` 还返回开放周期、运行中的 `volas_time::PeriodAggregate` 以及首批追加所需的可选空原始 schema。需要显式写出底层类型名时，请将其所属 crate 声明为直接依赖。
 
 `Cumulator::from_frame(&fine, tf, spec)` 构建并摄入初始批次，为消费式输出和首次实时追加预留容量；验证行为与 `new` 后调用 `append` 一致，仍延迟检查未闭合周期的错误。普通 `new` / `append` 构建器保留既有快照容量预算。
 

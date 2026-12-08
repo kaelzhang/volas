@@ -1,7 +1,9 @@
 //! The rolling / expanding / ewm frame aggregators returned by
 //! `DataFrame.rolling` / `.expanding` / `.ewm`.
 
-use volas_core::{DataFrame, MemoryBudget};
+use volas_core::{Clock, DataFrame, MemoryBudget, NanPolicy};
+
+use crate::window::WinSpec;
 use volas_compute::window::{EwmMetric, WindowMetric, WindowRequest};
 
 #[allow(unused_imports)]
@@ -10,16 +12,14 @@ use crate::*;
 #[pyclass(name = "RollingFrame", module = "volas_rs")]
 pub struct PyRollingFrame {
     pub(crate) frame: DataFrame,
-    pub(crate) window: usize,
-    pub(crate) min_periods: usize,
-    pub(crate) center: bool,
+    pub(crate) spec: WinSpec,
 }
 
 /// `df.expanding()` — per-numeric-column expanding aggregation -> DataFrame.
 #[pyclass(name = "ExpandingFrame", module = "volas_rs")]
 pub struct PyExpandingFrame {
     pub(crate) frame: DataFrame,
-    pub(crate) min_periods: usize,
+    pub(crate) spec: WinSpec,
 }
 
 /// `df.ewm(...)` — per-numeric-column EW aggregation -> DataFrame.
@@ -28,7 +28,8 @@ pub struct PyEwmFrame {
     pub(crate) frame: DataFrame,
     pub(crate) alpha: f64,
     pub(crate) adjust: bool,
-    pub(crate) ignore_na: bool,
+    pub(crate) clock: Clock,
+    pub(crate) nan_policy: NanPolicy,
     pub(crate) min_periods: usize,
 }
 
@@ -39,23 +40,13 @@ fn frame_window(frame: &DataFrame, request: WindowRequest<'_>) -> PyResult<PyDat
 
 impl PyRollingFrame {
     fn agg(&self, metric: WindowMetric<'_>) -> PyResult<PyDataFrame> {
-        frame_window(&self.frame, WindowRequest::Trailing {
-            window: self.window,
-            min_periods: self.min_periods,
-            center: self.center,
-            metric,
-        })
+        frame_window(&self.frame, self.spec.request(metric))
     }
 }
 
 impl PyExpandingFrame {
     fn agg(&self, metric: WindowMetric<'_>) -> PyResult<PyDataFrame> {
-        frame_window(&self.frame, WindowRequest::Trailing {
-            window: usize::MAX,
-            min_periods: self.min_periods,
-            center: false,
-            metric,
-        })
+        frame_window(&self.frame, self.spec.request(metric))
     }
 }
 
@@ -64,7 +55,8 @@ impl PyEwmFrame {
         frame_window(&self.frame, WindowRequest::Ewm {
             alpha: self.alpha,
             adjust: self.adjust,
-            ignore_na: self.ignore_na,
+            clock: self.clock,
+            nan_policy: self.nan_policy,
             min_periods: self.min_periods,
             metric,
         })

@@ -1,18 +1,20 @@
 # volas-compute
 
-Numeric kernels accept `&[f64]` and return owned `Vec<f64>` buffers. Callers borrow
-contiguous inputs directly and transfer output ownership without copying:
+Typed kernels accept a `Column` and return owned columns. Their validity marks
+warm-up and missing results independently of the floating-point payload.
 
 ```rust
 use volas_compute::kernels;
+use volas_core::{Column, IndicatorOptions, MemoryBudget};
 
-let close = [1.0, 2.0, 3.0, 4.0];
-let mean: Vec<f64> = kernels::sma(&close, 2, 0);
-assert_eq!(&mean[1..], &[1.5, 2.5, 3.5]);
+let close = Column::f64(vec![1.0, 2.0, 3.0, 4.0]);
+let mean = kernels::sma(&close, 2, 0, IndicatorOptions::default(), &mut MemoryBudget::host_default()).unwrap();
+assert!(!mean.is_valid(0));
+assert_eq!(&mean.as_f64().unwrap()[1..], &[1.5, 2.5, 3.5]);
 ```
 
-Array adapters belong in the interop layer: gather a non-contiguous array there
-before calling a kernel. Compute has no ndarray dependency or array-view adapters.
+The interop layer gathers non-contiguous inputs. The `raw` module also exposes
+slice kernels for callers working directly with contiguous numeric buffers.
 For fallible batch resumes and how failed continuations preserve output buffers,
 see the [Rust continuation rules](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#rust-indicator-continuations).
 
@@ -32,14 +34,19 @@ each nonzero price magnitude is in the inclusive interval `[2^-400, 2^400]`.
 `raw::indicators::aroonosc_with` can omit the missing-window scan when the caller
 has already proved both inputs are finite. Pass `false` for unclassified inputs.
 
-The published `window` helpers return `Result<_, window::WindowError>`. They
-validate a positive rolling window (`usize::MAX` for expanding),
-`min_periods <= window`, finite `0 < alpha <= 1`, `q` in `[0, 1]`, the quantile
-interpolation and rank method, equal pairwise input lengths, and rank padding.
-Validation applies even to empty inputs. Valid inputs retain the same arithmetic:
+The `window` helpers validate parameters and operand shapes, including for
+empty input. The typed request takes a budget for output and scratch storage.
 
 ```rust
 use volas_compute::window;
-assert_eq!(window::ewm_mean(&[1.0, 3.0], 0.5, false, false, 0).unwrap(), vec![1.0, 2.0]);
-assert_eq!(window::quantile(&[1.0, 3.0], 2, 1, f64::INFINITY, "linear"), Err(window::WindowError::Quantile));
+use volas_core::{Clock, Column, MemoryBudget, NanPolicy, VolasError};
+
+let data = Column::f64(vec![1.0, 3.0]);
+let mut budget = MemoryBudget::host_default();
+let mean = window::ewm_mean(&data, 0.5, false, Clock::Positions, 0, NanPolicy::Propagate, &mut budget).unwrap();
+assert_eq!(mean.as_f64().unwrap(), &[1.0, 2.0]);
+assert!(matches!(
+    window::quantile(&data, 2, 1, f64::INFINITY, "linear", Default::default(), &mut budget),
+    Err(VolasError::Value(_))
+));
 ```

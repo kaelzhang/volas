@@ -417,44 +417,60 @@ def _closes(xs):
 
 
 @pytest.mark.parametrize("directive,want", [
-    ("sum:2", [np.nan, 3.0, np.nan, np.nan, 9.0, 11.0]),
-    ("ma:2", [np.nan, 1.5, np.nan, np.nan, 4.5, 5.5]),
+    ("sum:2", [np.nan, 3.0, np.inf, np.inf, 9.0, 11.0]),
+    ("ma:2", [np.nan, 1.5, np.inf, np.inf, 4.5, 5.5]),
     ("var:2", [np.nan, 0.25, np.nan, np.nan, 0.25, 0.25]),
     ("stddev:2", [np.nan, 0.5, np.nan, np.nan, 0.5, 0.5]),
 ])
-def test_window_holding_inf_is_missing_then_recovers(directive, want):
-    got = _closes([1, 2, np.inf, 4, 5, 6]).exec(directive).tolist()
-    assert_exact(got, want)
+def test_window_includes_inf_then_recovers(directive, want):
+    got = _closes([1, 2, np.inf, 4, 5, 6])[directive]
+    assert_exact(got.to_numpy(), want)
+    assert got.iloc[0] is volas.NA
+    assert got.notna().to_list() == [False, True, True, True, True, True]
 
 
 @pytest.mark.parametrize("directive", ["sum:3", "ma:3", "var:3", "stddev:3", "wma:3", "linearreg:3"])
 def test_window_holding_nan_is_nan_then_recovers(directive):
-    got = np.asarray(_closes([1, 2, np.nan, 4, 5, 6]).exec(directive, dtype='float64'), float)
-    assert np.isnan(got[2:5]).all()
-    assert np.isfinite(got[5])
+    got = _closes([1, 2, np.nan, 4, 5, 6])[directive]
+    assert got.notna().to_list() == [False, False, True, True, True, True]
+    assert got.isnan().to_list() == [False, False, True, True, True, False]
+    assert np.isfinite(got.iloc[5])
 
 
 def test_opposite_infinities_in_one_window_are_nan():
-    got = _closes([1, np.inf, -np.inf, 4, 5]).exec("sum:2").tolist()
-    assert_exact(got, [np.nan, np.nan, np.nan, np.nan, 9.0])
+    got = _closes([1, np.inf, -np.inf, 4, 5])["sum:2"]
+    assert_exact(got.to_numpy(), [np.nan, np.inf, np.nan, -np.inf, 9.0])
+    assert got.iloc[0] is volas.NA and got.notna().iloc[2]
 
 
-# --- pandas-semantics rolling: NaN and ±inf are missing (skipped) ---
+# --- positional rolling windows include infinities ---
 
 @pytest.mark.parametrize("method,want", [
-    ("sum", [np.nan, 3.0, np.nan, np.nan, 9.0, 11.0]),
-    ("mean", [np.nan, 1.5, np.nan, np.nan, 4.5, 5.5]),
+    ("sum", [np.nan, 3.0, np.inf, np.inf, 9.0, 11.0]),
+    ("mean", [np.nan, 1.5, np.inf, np.inf, 4.5, 5.5]),
 ])
 def test_rolling_recovers_after_inf_leaves(method, want):
     s = DataFrame({"x": [1.0, 2.0, np.inf, 4.0, 5.0, 6.0]})["x"]
-    got = getattr(s.rolling(2), method)().to_numpy().tolist()
-    assert_exact(got, want)
+    got = getattr(s.rolling(2), method)()
+    assert_exact(got.to_numpy(), want)
+    assert got.iloc[0] is volas.NA and got.notna().to_list()[1:] == [True] * 5
 
 
 def test_rolling_mixed_infinities_are_nan_then_recover():
     s = DataFrame({"x": [1.0, np.inf, -np.inf, 4.0, 5.0]})["x"]
-    got = s.rolling(2).sum().to_numpy().tolist()
-    assert_exact(got, [np.nan, np.nan, np.nan, np.nan, 9.0])
+    got = s.rolling(2).sum()
+    assert_exact(got.to_numpy(), [np.nan, np.inf, np.nan, -np.inf, 9.0])
+    assert got.notna().to_list() == [False, True, True, True, True]
+    assert s.rolling(2).count().to_list()[1:] == [2, 2, 2, 2]
+
+
+def test_real_na_uses_the_configured_window_basis():
+    values = [1.0, 2.0, volas.NA, 4.0, 5.0]
+    frame = DataFrame({"close": values})
+    expected = [volas.NA, 1.5, volas.NA, volas.NA, 4.5]
+    assert frame["close"].rolling(2).mean().to_list() == expected
+    assert frame.exec("ma:2", dtype="object", window_basis="rows").tolist() == expected
+    assert frame["ma:2"].to_list() == [volas.NA, 1.5, volas.NA, 3.0, 4.5]
 
 
 @pytest.mark.parametrize("key", _FINITE_KEYS)

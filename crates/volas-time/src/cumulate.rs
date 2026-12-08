@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use volas_core::{DataFrame, Derivation, IndexKind, MaterializationPlan, MemoryBudget, Result, RowGroups, Tz, VolasError};
+use volas_core::{Column, DataFrame, Derivation, IndexKind, MaterializationPlan, MemoryBudget, Result, RowGroups, Tz, VolasError};
 use crate::fold_plan::{defer_overflow, row_positions, words, FrameFold, GridLabels, ROLE};
 use crate::period_aggregate::PeriodPlan;
 
@@ -20,6 +20,8 @@ pub struct Cumulator {
     spec: AggSpec,
     /// Finalized coarse rows (closed periods).
     closed: Option<DataFrame>,
+    /// The input schema of a zero-row seed, including its time grid.
+    empty_seed: Option<DataFrame>,
     /// The fine bars of the still-open (last) period.
     open: Option<OpenPeriod>,
     /// Absent only before any bar or while the open period cannot aggregate (an
@@ -35,6 +37,7 @@ impl Cumulator {
             tf,
             spec,
             closed: None,
+            empty_seed: None,
             open: None,
             aggregate: None,
             fold_layout: None,
@@ -42,9 +45,9 @@ impl Cumulator {
     }
 
     /// Construct and ingest an initial batch, reserving its closed output for
-    /// consuming materialization and the first live append. Validation and deferred
-    /// open-period errors for non-empty inputs are the same as `new` followed by
-    /// `append`. An empty datetime batch keeps its schema without an open period.
+    /// consuming materialization and the first live append. An unrepresentable
+    /// open result is reported when requested or closed. An empty datetime batch
+    /// keeps its schema without an open period.
     pub fn from_frame(fine: &DataFrame, tf: TimeFrame, spec: AggSpec) -> Result<Self> {
         let mut cumulator = Self::new(tf, spec);
         if fine.height() == 0 {
@@ -54,7 +57,9 @@ impl Cumulator {
             if !matches!(fine.index().kind(), IndexKind::Datetime(..)) {
                 return Err(VolasError::Value("cumulation target must have a DatetimeIndex".into()));
             }
-            cumulator.closed = Some(fine.derive_slice(0, 0, Derivation::NewSeries)?);
+            let empty = fine.derive_slice(0, 0, Derivation::NewSeries)?;
+            cumulator.closed = Some(empty_aggregate(&empty, &cumulator.spec)?);
+            cumulator.empty_seed = Some(empty);
         } else {
             cumulator.append_inner(fine, true)?;
         }
@@ -88,7 +93,8 @@ impl Cumulator {
         }
         self.spec.check(fine)?;
 
-        if self.append_one(fine)? {
+        let mut budget = MemoryBudget::host_default();
+        if self.append_one(fine, &mut budget)? {
             return Ok(());
         }
 
@@ -99,7 +105,7 @@ impl Cumulator {
                 raw.append(fine)?;
                 Cow::Owned(raw)
             }
-            None => match &self.closed {
+            None => match &self.empty_seed {
                 // An empty seed has no open bars, but owns the schema and grid.
                 // Normal frame admission converts the incoming zone and dtypes
                 // before period boundaries are computed.
@@ -108,6 +114,7 @@ impl Cumulator {
                     raw.append(fine)?;
                     Cow::Owned(raw)
                 }
+                None if fine.has_computed() => Cow::Owned(fine.derive_slice(0, fine.height(), Derivation::NewSeries)?),
                 None => Cow::Borrowed(fine),
             },
         };
@@ -123,7 +130,6 @@ impl Cumulator {
 
         // Index admission owns the no-NaT / strict-order proof. Cumulation
         // consumes that stored fact instead of rescanning the timeline.
-        let mut budget = MemoryBudget::host_default();
         let runs = PeriodRuns::new(ts, self.tf, tz, &mut budget)?;
         let (closing, open, aggregate) =
             CumulatePlan::new(&raw, &runs, &self.spec, materializing)?
@@ -138,16 +144,21 @@ impl Cumulator {
         }
         self.open = Some(open);
         self.aggregate = aggregate;
+        self.empty_seed = None;
         Ok(())
     }
 
     /// The live path never clones or scans the raw open period. Invalid / bulk
     /// feeds take the general transactional path, retaining its error ordering.
-    fn append_one(&mut self, fine: &DataFrame) -> Result<bool> {
+    fn append_one(&mut self, fine: &DataFrame, budget: &mut MemoryBudget) -> Result<bool> {
         let (Some(open), Some(aggregate)) = (&mut self.open, &mut self.aggregate) else { return Ok(false) };
         let IndexKind::Datetime(ts, _) = fine.index().kind() else { return Ok(false) };
         if ts.len() != 1 { return Ok(false); }
-        let admitted = volas_core::FoldLayout::admit_cached(&mut self.fold_layout, open.bars(), fine, |n| self.spec.agg_for(n).as_combine_op())?;
+        let mut layout = self.fold_layout.clone();
+        let admitted = volas_core::FoldLayout::admit_cached(
+            &mut layout, None, open.bars(), fine,
+            |n| self.spec.agg_for(n).as_combine_op(), self.spec.reduction_options(),
+        )?;
         let proof = admitted.bar(0)?;
         let bars = proof.rows();
         let tz = open.bars().index().tz();
@@ -163,26 +174,23 @@ impl Cumulator {
             let key = [key];
             let index = GridLabels::new(&mut mat, &key, 1);
             let row = proof.plan_reduction(&mut mat)?;
-            let mut budget = MemoryBudget::host_default();
-            let mut admitted = mat.admit(&mut budget)?;
+            let mut admitted = mat.admit(budget)?;
             let name = open.bars().index().name().map(str::to_owned);
             let next = OpenPeriod::new(open_plan.execute(&mut admitted, name.clone(), tz.clone())?)?;
             let current = row.execute(index.execute(name.as_deref(), &tz, &mut admitted)?, &mut admitted)?;
-            let next_aggregate = Some(PeriodAggregate::from_current(current.into_frame(), &timed));
+            let next_aggregate = Some(PeriodAggregate::from_current(current.into_frame(), &timed, budget)?);
             admitted.finish();
             match &mut self.closed {
-                Some(closed) => closed.append_new_with_budget(aggregate.current(), Some(&mut budget))?,
+                Some(closed) => closed.append_new_with_budget(aggregate.current(), Some(budget))?,
                 None => self.closed = Some(aggregate.current().clone()),
             }
             self.open = Some(next);
             self.aggregate = next_aggregate;
         } else {
             let push = open.check_timed(&timed)?;
-            // append has always deferred arithmetic errors in the still-open aggregate.
-            let updated = defer_overflow(aggregate.push_bar(&push))?;
-            push.land()?;
-            if updated.is_none() { self.aggregate = None; }
+            aggregate.publish_bar(push, None, budget)?;
         }
+        self.fold_layout = layout;
         Ok(true)
     }
 
@@ -205,22 +213,23 @@ impl Cumulator {
     /// Consume the output buffers, retaining the raw open bars and running aggregate
     /// for a caller that will continue the live series. Moves closed buffers without
     /// snapshot COW; `from_frame` reserves room for the forming row and live append.
+    /// The fourth element is the zero-row raw seed from `from_frame`, if still held.
     /// Errors from the open period retain `last`'s timing.
-    pub fn into_parts(self) -> Result<(DataFrame, Option<OpenPeriod>, Option<PeriodAggregate>)> {
+    pub fn into_parts(self) -> Result<(DataFrame, Option<OpenPeriod>, Option<PeriodAggregate>, Option<DataFrame>)> {
         let open_coarse = self.last()?;
-        let Self { closed, open, aggregate, .. } = self;
+        let Self { closed, open, aggregate, empty_seed, .. } = self;
         let frame = match (closed, open_coarse) {
             (Some(mut closed), Some(coarse)) => { closed.append(&coarse)?; closed }
             (Some(closed), None) => closed,
             (None, Some(coarse)) => coarse,
             (None, None) => DataFrame::new(Vec::new(), Vec::new(), None)?,
         };
-        Ok((frame, open, aggregate))
+        Ok((frame, open, aggregate, empty_seed))
     }
 
     /// Consume a one-shot cumulator without snapshotting its closed history.
     pub fn into_frame(self) -> Result<DataFrame> {
-        self.into_parts().map(|(frame, _, _)| frame)
+        self.into_parts().map(|(frame, _, _, _)| frame)
     }
 
     /// The current open period aggregated into a single (live) coarse bar, or
@@ -249,6 +258,18 @@ impl Cumulator {
 /// One-shot resample of `df` (must have a `DatetimeIndex`) into `tf` periods.
 pub fn cumulate(df: &DataFrame, tf: TimeFrame, spec: &AggSpec) -> Result<DataFrame> {
     Cumulator::from_frame(df, tf, spec.clone())?.into_frame()
+}
+
+fn empty_aggregate(source: &DataFrame, spec: &AggSpec) -> Result<DataFrame> {
+    let columns = source.names().iter().zip(source.columns()).map(|(name, column)| {
+        let dtype = spec.agg_for(name).as_combine_op().result_dtype(column.dtype());
+        if dtype == column.dtype() {
+            Ok(column.clone())
+        } else {
+            Column::na_of(dtype, 0)
+        }
+    }).collect::<Result<Vec<_>>>()?;
+    DataFrame::new(source.names().to_vec(), columns, Some((**source.index()).clone()))
 }
 
 /// The open period aggregated on the grid of its own bars' zone (every bar the
@@ -312,6 +333,7 @@ struct CumulatePlan<'g, 's> {
     open: volas_core::FrameSlicePlan<'s>,
     aggregate: PeriodPlan<'g, 's>,
     source: &'s DataFrame,
+    materializing: bool,
 }
 
 impl<'g, 's> CumulatePlan<'g, 's> {
@@ -323,27 +345,35 @@ impl<'g, 's> CumulatePlan<'g, 's> {
             let groups = runs.groups(closed, raw.height())?;
             let (spare, capacity) = if materializing { (closed, (closed * 2).max(4)) } else { (0, closed) };
             let fold = FrameFold::new(&mut mat, raw, groups, spec, spare, start..raw.height())?;
+            fold.check()?;
             Some((fold, GridLabels::new(&mut mat, &runs.keys[..closed], capacity)))
         } else {
             None
         };
         let open = raw.plan_owned_slice(start, raw.height(), &mut mat);
         let aggregate = PeriodPlan::new(&mut mat, raw, &runs.kept[start..], runs.keys[closed..].first_chunk::<1>().unwrap(), spec)?;
-        Ok(Self { mat, closing, open, aggregate, source: raw })
+        Ok(Self { mat, closing, open, aggregate, source: raw, materializing })
     }
 
     fn execute(
         self, budget: &mut MemoryBudget, spec: &AggSpec, tf: TimeFrame, tz: &Tz,
     ) -> Result<(Option<DataFrame>, OpenPeriod, Option<PeriodAggregate>)> {
-        let mut admitted = self.mat.admit(budget)?;
+        let mut budget = budget.scope();
+        let mut admitted = self.mat.admit(&mut budget)?;
         let name = self.source.index().name();
         let closing = match self.closing {
             Some((fold, labels)) => Some(fold.execute(labels.execute(name, tz, &mut admitted)?, &mut admitted)?),
             None => None,
         };
         let open = OpenPeriod::new(self.open.execute(&mut admitted, name.map(str::to_owned), tz.clone())?)?;
-        let aggregate = defer_overflow(self.aggregate.execute(&mut admitted, spec, tf, tz, open.last_ts()))?;
+        let aggregate = self.aggregate.execute(&mut admitted, spec, tf, tz, open.last_ts(), &mut budget);
+        let aggregate = if self.materializing {
+            defer_overflow(aggregate)?
+        } else {
+            Some(aggregate?)
+        };
         if aggregate.is_some() { admitted.finish(); }
+        budget.commit();
         Ok((closing, open, aggregate))
     }
 }
@@ -355,18 +385,20 @@ impl<'g, 's> CumulatePlan<'g, 's> {
 /// fixed grid origin and a bar's label is origin + n·delta, e.g. a 15-minute bar labels :00/:15/:30/:45 — never the first
 /// raw timestamp, which can sit anywhere inside the period), in `tz`.
 pub fn aggregate_period(period: &DataFrame, spec: &AggSpec, tf: TimeFrame, tz: &Tz) -> Result<DataFrame> {
-    aggregate_period_named(period, spec, tf, tz, period.index().name())
+    aggregate_period_named(period, spec, tf, tz, period.index().name(), &mut MemoryBudget::host_default())
 }
 
-pub(crate) fn aggregate_period_named(period: &DataFrame, spec: &AggSpec, tf: TimeFrame, tz: &Tz, name: Option<&str>) -> Result<DataFrame> {
+pub(crate) fn aggregate_period_named(
+    period: &DataFrame, spec: &AggSpec, tf: TimeFrame, tz: &Tz, name: Option<&str>, budget: &mut MemoryBudget,
+) -> Result<DataFrame> {
     let key = [period_key(period, tf, tz)?];
-    let mut budget = MemoryBudget::host_default();
-    let positions = row_positions(period.height(), &mut budget)?;
+    let positions = row_positions(period.height(), budget)?;
     let groups = RowGroups::single(&positions, period.height()).map_err(|(_, error)| error)?;
     let mut mat = MaterializationPlan::new(ROLE, 1);
     let fold = FrameFold::new(&mut mat, period, groups, spec, 0, 0..0)?;
+    fold.check()?;
     let labels = GridLabels::new(&mut mat, &key, 1);
-    let mut admitted = mat.admit(&mut budget)?;
+    let mut admitted = mat.admit(budget)?;
     let output = fold.execute(labels.execute(name, tz, &mut admitted)?, &mut admitted)?;
     admitted.finish();
     Ok(output)
@@ -395,7 +427,7 @@ mod tests {
     use volas_core::{datetime, Column, Index};
 
     #[test]
-    fn closing_and_both_open_checkpoints_share_one_admission() {
+    fn closing_and_both_open_checkpoints_share_one_budget() {
         let spec = AggSpec::new(crate::Agg::Last, []);
         let keys = [0, 1_000_000_000, 1_000_000_001];
         let raw = DataFrame::new(
@@ -405,16 +437,20 @@ mod tests {
         ).unwrap();
         let mut planning = MemoryBudget::host_default();
         let runs = PeriodRuns::new(&keys, TimeFrame::Sec1, &Tz::Utc, &mut planning).unwrap();
-        let plan = CumulatePlan::new(&raw, &runs, &spec, true).unwrap();
-        let peak = plan.mat.peak_bytes() as u64;
-        let mut insufficient = MemoryBudget::with_cap(Some(peak - 1));
+        let mut measured = MemoryBudget::host_default();
+        CumulatePlan::new(&raw, &runs, &spec, true).unwrap()
+            .execute(&mut measured, &spec, TimeFrame::Sec1, &Tz::Utc).unwrap();
+        let bytes = measured.committed() as u64;
+
+        let mut insufficient = MemoryBudget::with_cap(Some(bytes - 1));
         assert!(matches!(
-            plan.execute(&mut insufficient, &spec, TimeFrame::Sec1, &Tz::Utc),
+            CumulatePlan::new(&raw, &runs, &spec, true).unwrap()
+                .execute(&mut insufficient, &spec, TimeFrame::Sec1, &Tz::Utc),
             Err(VolasError::Memory(message)) if message.contains("memory budget")
         ));
         assert_eq!(insufficient.committed(), 0);
 
-        let mut exact = MemoryBudget::with_cap(Some(peak));
+        let mut exact = MemoryBudget::with_cap(Some(bytes));
         let (closed, open, aggregate) = CumulatePlan::new(&raw, &runs, &spec, true).unwrap()
             .execute(&mut exact, &spec, TimeFrame::Sec1, &Tz::Utc).unwrap();
         let values = |frame: &DataFrame, expected: &[&str]| {
@@ -439,12 +475,13 @@ mod tests {
         let closed = cum.closed.as_ref().unwrap();
         let values = closed.columns()[0].as_f64().unwrap().as_ptr();
         let labels = match closed.index().kind() { IndexKind::Datetime(v, _) => v.as_ptr(), _ => unreachable!() };
-        let (out, open, aggregate) = cum.into_parts().unwrap();
+        let (out, open, aggregate, empty_seed) = cum.into_parts().unwrap();
         assert_eq!(values, out.columns()[0].as_f64().unwrap().as_ptr());
         match out.index().kind() { IndexKind::Datetime(v, _) => assert_eq!(labels, v.as_ptr()), _ => unreachable!() }
         assert!(out.equals(&fine));
         assert_eq!(open.unwrap().bars().height(), 1);
         assert!(aggregate.is_some());
+        assert!(empty_seed.is_none());
         // A snapshot taken first holds the forming row it appended: consuming the
         // cumulator afterwards yields equal rows of its own.
         let viewed = Cumulator::from_frame(&fine, TimeFrame::Min1, AggSpec::ohlcv()).unwrap();
@@ -458,9 +495,10 @@ mod tests {
         assert!(snapshot.equals(&fine));
         assert_eq!(changed.height(), 4);
 
-        let empty = Cumulator::new(TimeFrame::Min1, AggSpec::ohlcv()).into_parts().unwrap();
-        assert_eq!(empty.0.height(), 0);
-        assert!(empty.1.is_none() && empty.2.is_none());
+        let (empty, open, aggregate, empty_seed) =
+            Cumulator::new(TimeFrame::Min1, AggSpec::ohlcv()).into_parts().unwrap();
+        assert_eq!(empty.height(), 0);
+        assert!(open.is_none() && aggregate.is_none() && empty_seed.is_none());
         let closed_only = Cumulator { closed: Some(fine.clone()), ..Cumulator::new(TimeFrame::Min1, AggSpec::ohlcv()) };
         assert!(closed_only.into_frame().unwrap().equals(&fine));
     }

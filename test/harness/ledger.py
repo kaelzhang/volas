@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from fractions import Fraction
 
 import numpy as np
 
@@ -192,19 +193,32 @@ def period_start(ts: int, tf: str, tz: str | None) -> int:
 
 
 def _aggregate(op: str, values: list):
-    """A period's aggregate: ``None`` (missing) as soon as any value is missing."""
-    if any(v is None or (isinstance(v, float) and not math.isfinite(v)) for v in values):
+    """Reduce the known cells of a period using the default participation rules."""
+    values = [value for value in values if value is not None and value is not volas.NA]
+    if op == 'count':
+        return len(values)
+    if not values:
         return None
+    if any(isinstance(value, float) and math.isnan(value) for value in values):
+        return math.nan
     if op == 'first':
         return values[0]
     if op == 'last':
         return values[-1]
     if op in ('max', 'min'):
         return (max if op == 'max' else min)(values)
-    total = values[0]
-    for v in values[1:]:
-        total += v  # plain left-to-right addition (Python's sum() compensates)
-    return total
+    if all(isinstance(value, int) for value in values):
+        return sum(values)
+    infinite = {value for value in values if math.isinf(value)}
+    if infinite:
+        return math.nan if len(infinite) == 2 else infinite.pop()
+    if all(value == 0 and math.copysign(1.0, value) < 0 for value in values):
+        return -0.0
+    total = sum(Fraction(value if isinstance(value, int) else float(value)) for value in values)
+    try:
+        return float(total)
+    except OverflowError:
+        return -math.inf if total < 0 else math.inf
 
 
 def aggregate(schema: Schema, fine: list[tuple[int, dict]], tf: str,

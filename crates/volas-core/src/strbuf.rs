@@ -221,6 +221,11 @@ impl StrBuffer {
         self.iter().map(String::from).collect()
     }
 
+    pub(crate) fn allocated_bytes(&self) -> u128 {
+        use crate::column::capacity::buffer_allocated_bytes;
+        buffer_allocated_bytes(&self.offsets) + buffer_allocated_bytes(&self.data)
+    }
+
     /// Exact offset + UTF-8 byte footprint of this buffer.
     #[inline]
     pub fn storage_bytes(&self) -> u128 {

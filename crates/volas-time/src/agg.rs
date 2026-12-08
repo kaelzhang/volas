@@ -2,25 +2,35 @@
 
 use std::collections::HashMap;
 
-use volas_core::{Column, CombineOp, DataFrame, Result, VolasError};
+use volas_core::{Column, CombineOp, DataFrame, ReductionOptions, Result, VolasError};
 
 /// A column aggregator over a period's rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Agg {
-    /// First value.
+    /// First participating value.
     First,
     /// Maximum (numeric / datetime).
     Max,
     /// Minimum (numeric / datetime).
     Min,
-    /// Last value.
+    /// Last participating value.
     Last,
     /// Sum (numeric).
     Sum,
+    /// Number of valid source cells, returned as I64.
+    Count,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AggSpecSnapshot {
+    pub default: Agg,
+    pub ohlcv_defaults: bool,
+    pub by_name: Vec<(String, Agg)>,
+    pub options: ReductionOptions,
 }
 
 impl Agg {
-    /// Parse an aggregator name (`first` / `max` / `min` / `last` / `sum`).
+    /// Parse an aggregator name (`first` / `max` / `min` / `last` / `sum` / `count`).
     pub fn from_name(s: &str) -> Result<Agg> {
         Ok(match s {
             "first" => Agg::First,
@@ -28,6 +38,7 @@ impl Agg {
             "min" => Agg::Min,
             "last" => Agg::Last,
             "sum" => Agg::Sum,
+            "count" => Agg::Count,
             _ => return Err(VolasError::Value(format!("unknown aggregator '{s}'"))),
         })
     }
@@ -40,12 +51,11 @@ impl Agg {
             Agg::Min => "min",
             Agg::Last => "last",
             Agg::Sum => "sum",
+            Agg::Count => "count",
         }
     }
 
-    /// The in-place single-cell combine op equivalent to this aggregator — the
-    /// incremental dual of [`Self::reduce`], used by the live tf-fold to update the
-    /// forming bar without re-reducing the whole period.
+    /// The core fold operation for this aggregator.
     pub fn as_combine_op(&self) -> CombineOp {
         match self {
             Agg::First => CombineOp::Keep,
@@ -53,17 +63,13 @@ impl Agg {
             Agg::Max => CombineOp::Max,
             Agg::Min => CombineOp::Min,
             Agg::Sum => CombineOp::Sum,
+            Agg::Count => CombineOp::Count,
         }
     }
 
-    /// Reduce the values at `kept` positions of `col` to a 1-element column of
-    /// `col`'s dtype in one pass ([`Column::reduce_selection`]: the steps the live
-    /// time-frame fold runs, dispatched once per column), so the batch and the
-    /// incremental aggregate agree exactly — the support table is
-    /// [`CombineOp::supports`], a missing input makes any aggregate missing, an
-    /// integer sum is checked.
-    pub fn reduce(&self, col: &Column, kept: &[usize]) -> Result<Column> {
-        col.reduce_selection(self.as_combine_op(), kept)
+    /// Reduce the values at `kept` positions of `col` to a one-row column.
+    pub fn reduce(&self, col: &Column, kept: &[usize], options: ReductionOptions) -> Result<Column> {
+        col.reduce_selection(self.as_combine_op(), kept, options)
     }
 }
 
@@ -75,6 +81,7 @@ pub struct AggSpec {
     // Effective assignments keep folding to a single map lookup. The OHLCV
     // baseline is independent of the column identities in this map.
     by_name: HashMap<String, Agg>,
+    options: ReductionOptions,
 }
 
 const OHLCV_DEFAULTS: [(&str, Agg); 5] = [
@@ -83,6 +90,16 @@ const OHLCV_DEFAULTS: [(&str, Agg); 5] = [
 ];
 
 impl AggSpec {
+    /// The participation rules for this spec.
+    pub fn reduction_options(&self) -> ReductionOptions {
+        self.options
+    }
+
+    /// Set the participation rules for this spec.
+    pub fn with_reduction_options(self, options: ReductionOptions) -> Self {
+        Self { options, ..self }
+    }
+
     /// The OHLCV defaults: open=first, high=max, low=min, close=last, volume=sum;
     /// every other column falls back to `last`.
     pub fn ohlcv() -> Self {
@@ -94,18 +111,24 @@ impl AggSpec {
             default: Agg::Last,
             ohlcv_defaults: true,
             by_name,
+            options: ReductionOptions::default(),
         }
     }
 
     /// A literal spec with a default aggregator and per-column overrides.
     pub fn new(default: Agg, by_name: impl IntoIterator<Item = (String, Agg)>) -> Self {
-        AggSpec { default, ohlcv_defaults: false, by_name: by_name.into_iter().collect() }
+        AggSpec {
+            default,
+            ohlcv_defaults: false,
+            by_name: by_name.into_iter().collect(),
+            options: ReductionOptions::default(),
+        }
     }
 
     /// Restore the snapshot returned by [`assignments`](Self::assignments).
     /// An OHLCV snapshot must include an effective assignment for each OHLCV name.
-    pub fn from_assignments(snapshot: (Agg, bool, Vec<(String, Agg)>)) -> Result<Self> {
-        let (default, ohlcv_defaults, by_name) = snapshot;
+    pub fn from_assignments(snapshot: AggSpecSnapshot) -> Result<Self> {
+        let AggSpecSnapshot { default, ohlcv_defaults, by_name, options } = snapshot;
         let by_name: HashMap<_, _> = by_name.into_iter().collect();
         if ohlcv_defaults {
             for (name, _) in OHLCV_DEFAULTS {
@@ -114,15 +137,20 @@ impl AggSpec {
                 }
             }
         }
-        Ok(AggSpec { default, ohlcv_defaults, by_name })
+        Ok(AggSpec { default, ohlcv_defaults, by_name, options })
     }
 
     /// The complete snapshot: the fallback aggregator, whether removed OHLCV names
-    /// revert to the OHLCV baseline, and effective assignments sorted by column name.
-    pub fn assignments(&self) -> (Agg, bool, Vec<(String, Agg)>) {
+    /// revert to the OHLCV baseline, assignments sorted by name, and reduction options.
+    pub fn assignments(&self) -> AggSpecSnapshot {
         let mut by_name: Vec<(String, Agg)> = self.by_name.iter().map(|(name, agg)| (name.clone(), *agg)).collect();
         by_name.sort_by(|a, b| a.0.cmp(&b.0));
-        (self.default, self.ohlcv_defaults, by_name)
+        AggSpecSnapshot {
+            default: self.default,
+            ohlcv_defaults: self.ohlcv_defaults,
+            by_name,
+            options: self.options,
+        }
     }
 
     /// Override (or add) a column's aggregator.
@@ -184,9 +212,10 @@ impl AggSpec {
     }
 
     /// Whether both specs assign the same effective aggregator to every given
-    /// data column. Redundant overrides and absent OHLCV columns do not matter.
+    /// data column and use the same reduction options.
     pub fn equivalent_for(&self, other: &Self, names: &[String]) -> bool {
-        names.iter().all(|name| self.agg_for(name) == other.agg_for(name))
+        self.options == other.options
+            && names.iter().all(|name| self.agg_for(name) == other.agg_for(name))
     }
 
     /// Check every column of `df` against the support table

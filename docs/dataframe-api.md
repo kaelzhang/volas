@@ -14,7 +14,7 @@ With `axis=None` they reduce those cells in column order in their common dtype.
 `df.cumsum()` and `df.cumprod()` run per column. The [Series floating-point rules](series-api.md#floating-point-sums-and-products)
 apply to all four methods, including exact sums and exponent-scaled products.
 
-### DataFrame(data, columns=None, index=None, time_frame=None, cumulators=None, dtype=None, window=None, max_lookback=None)
+### DataFrame(data, columns=None, index=None, time_frame=None, cumulators=None, dtype=None, window=None, max_lookback=None, *, nan_to_na=None, nan_policy="propagate", ignore_na=True, window_basis="observations", skipna=True, min_count=1)
 
 `DataFrame` has a **pandas-compatible API**, so if you are familiar with
 `pandas.DataFrame`, you are already ready to use volas. Unlike pandas, volas is
@@ -103,12 +103,19 @@ Which gets the 2-period simple moving average on column `"close"`.
   - `'max'` — the maximum
   - `'min'` — the minimum
   - `'sum'` — the sum
+  - `'count'` — the number of valid cells, including NaN and infinity
 
-  A missing value is never skipped: every aggregate is missing as soon as any value
-  in the bucket is (an all-missing bucket too — never `±inf`); the live fold and the
-  batch `cumulate` agree. A `datetime` column has no `'sum'`, and a `bool` / `str`
-  column only `'first'` / `'last'`; an unsupported pair is rejected when the frame
-  is built (see [Cumulation](cumulation.md)).
+  Live folding uses the same participation rules as batch
+  [cumulation](cumulation.md#cumulation-and-datetimeindex).
+  A `datetime` column has no `sum`, and `bool` and `str` support
+  `first`, `last` and `count`. Unsupported combinations are rejected during
+  construction.
+- **nan_to_na** overrides [the input's interpretation of NaN](interop.md#na-and-nan-at-import-and-export).
+- **nan_policy**, **ignore_na** and **window_basis** set persistent
+  [directive options](directives.md#operators) for computed projections and
+  directive entries in `max_lookback`. A non-default directive option with no
+  applicable directive raises `ValueError`. A `time_frame` can also use
+  **nan_policy** and is required for non-default **skipna** and **min_count**.
 - **dtype** `Optional[str] = None` Cast every column to this one dtype at construction
   (e.g. `'float32'`), like pandas `DataFrame(data, dtype=...)`.
 - **window** `Optional[int] = None` Make this a **bounded rolling-window** frame
@@ -190,7 +197,7 @@ highest class among its parts.
   its history: the same continuation state used for append refresh, including every
   stateful node's kernel state, complete input tail and output ring. It moves with each
   drop of the head. A write replays the directive from that state; missing rows emit
-  NaN and leave a recursion at its last complete row. During warm-up the checkpoint
+  NA and leave the recurrence at its last observation on the default clock. During warm-up the checkpoint
   retains the raw input rows until all nodes have a state.
   Declared chains such as `'ema:5@(rsi:5)'`, `'ema:3 - ema:5'`, `'close > ema:20'`,
   `'ema:2@(maxindex:2)'` and `'close-ma:5+obv'` stay exact across appends, compaction
@@ -245,6 +252,8 @@ An **unbounded** frame (no `window=`) has no warm-up contract and is **always `T
 
 #### `fill_into(out, columns=None)` — write into a preallocated array
 
+`fill_into(out, columns=None, *, na_value=None) -> None`
+
 `fill_into` writes the visible rows straight into your NumPy array. The export
 needs no temporary storage that grows with the number of rows or columns. Each
 successful call registers a writable NumPy borrow. Parsing an equivalent directive
@@ -266,7 +275,7 @@ Contract:
   tuple or one-dimensional NumPy array of strings. `None` selects every column.
   A string column has no float representation. Select the numeric columns to
   exclude it.
-- A **missing / NA cell becomes `NaN`**. Values are read from native storage
+- NA becomes `NaN` by default. Set `na_value` to fill only NA slots. Values are read from native storage
   without a temporary float64 column. Conversion follows the float64 export:
   booleans become 0/1. A present integer or datetime epoch nanosecond count outside
   `±2**53` raises `TypeError` naming the column and leaves the destination untouched.
@@ -307,6 +316,8 @@ the same way; the bounded window is just where reusing one buffer matters most.
 
 ### DataFrame.from_pandas(pdf) -> DataFrame
 
+`DataFrame.from_pandas(pdf, *, nan_to_na=None) -> DataFrame`
+
 A **volas-specific static method** that builds a `DataFrame` from a `pandas.DataFrame`
 (`pdf`) — the inverse of `df.to_pandas()`. pandas is imported lazily (only here, so volas
 stays pandas-free at import). A nullable column keeps its dtype + `volas.NA`, and a
@@ -320,7 +331,7 @@ df = DataFrame.from_pandas(pandas_df)   # pandas.DataFrame -> volas DataFrame
 
 ### DataFrame.from_arrow
 
-`DataFrame.from_arrow(data, *, copy=False, max_bytes=None) -> DataFrame`
+`DataFrame.from_arrow(data, *, copy=False, max_bytes=None, nan_to_na=None) -> DataFrame`
 
 Builds a `DataFrame` from the Arrow **C-Stream** protocol (`__arrow_c_stream__`):
 `pyarrow.Table` / `RecordBatch` / `RecordBatchReader`, polars `DataFrame`, etc. Imports
@@ -361,7 +372,7 @@ df = DataFrame.from_arrow(polars_df)       # polars.DataFrame  -> DataFrame
 > Arrow is **not** accepted by the `DataFrame(data=...)` constructor (which takes a
 > `dict` or another `DataFrame`); use `from_arrow` for whole Arrow tables. Arrow arrays implementing `__arrow_c_array__` inside a `dict` are supported and copied.
 
-### df.exec(directive: str, dtype=None, na_value=None) -> np.ndarray
+### df.exec(directive: str, dtype=None, na_value=None, *, nan_policy="propagate", ignore_na=True, window_basis="observations") -> np.ndarray
 
 Evaluates the given directive and returns its values as a numpy ndarray. It is a
 pure, **stateless** evaluation — the frame is never modified (no column is
@@ -515,7 +526,7 @@ indexed rows via `append`.
 They stay stale until an indicator-**column read** refreshes them or `df.fulfill()`
 is called (see below).
 
-### df.cumulate(time_frame: TimeFrame | str, cumulators: dict | None = None) -> DataFrame
+### df.cumulate(time_frame: TimeFrame | str, cumulators: dict | None = None, *, skipna=True, min_count=1, nan_policy="propagate") -> DataFrame
 
 Cumulate (resample) the data frame to a coarser `time_frame`, returning a new
 `DataFrame`. Requires a `DatetimeIndex`.
@@ -699,89 +710,38 @@ assert clone.equals(df) and copy.deepcopy(df).equals(df)
 assert pickle.loads(pickle.dumps(volas.NA)) is volas.NA
 ```
 
-**Wire format.** A pickle is the call `volas_rs._unpickle(state)`, where `state` is a
-`dict` of builtins and NumPy arrays. Its `'format'` entry is the wire-format
-**version** — currently `5` — and its `'type'` entry is `'DataFrame'`, `'Series'`,
-`'Row'` or `'Timestamp'`; a reader refuses any other `format` with a `ValueError`
-instead of guessing. A frame's state holds `names`, `columns` (each a
-`(dtype, values, valid)` triple: the dtype name, the stored values, and `None` or a
-bool array that is `False` at a missing cell), `index` (`kind`, `name`, the labels
-and `tz`), and what makes it continue: `origin`, `lead`, `computed` (per cached
-column its canonical directive, cursor, carried states and history checkpoint),
-`time_frame`, `window`, and `volas` — the version that wrote it. The carried states
-are a version's own, so a frame pickled **with cached directive columns** is read
-only by the volas version that wrote it: any other raises a `ValueError` that names
-both versions and the cached columns. To move such a frame between versions, re-create
-its cached columns on the reading side — in the writing version, pickle the frame
-without them (`df.drop([...cached columns], axis=1)`), then load it and compute them
-again (`df['ma:5']`). A named zone is stored by its key and resolved in the reader's
-timezone database. Reading admits what makes the frame continue against the frame and
-each cached column's directive before anything is sized or indexed by it: a carried
-state or checkpoint the directive does not frame (a stage period it does not declare,
-a count or length that does not add up, a non-finite input in a variable-period
-average's shared input tail), a cached column of another dtype than its directive
-computes, a checkpoint or a first present value outside the column's history and
-rows, an exclusive row end beyond the platform's row-position limit, a frame with
-cached directive columns whose exclusive end exceeds 2^53 (what a state word carries
-exactly), rows before the frame
-given twice for a column or of a dtype its column cannot follow, raw checkpoint rows
-of anything but the data columns (each once, of a dtype the column continues), a
-`time_frame` state that is not the frame's (an open period on a frame without rows,
-bars of other columns, dtypes, periods or zone, a frame without a `DatetimeIndex`), or
-a `window` state that is not the frame's (a margin smaller than a cached column
-reads, a declared column that is not cached, rows at or past the drop bound) raises a
-`ValueError` naming the field, e.g. `"state" of the cached column "ema:5"`. As with
-every pickle, load only data you trust. To migrate a format 1 frame, export its data with the original build and recreate the cached directives after import.
+Pickles preserve dtype, validity, options and the typed state of cached
+directives. Loading checks that cached state matches the frame, each bound
+directive and the valid row ranges before restoring it. Invalid state raises
+`ValueError`. Recreate persisted data and caches from their source after
+upgrading to 4.0.0.
 
 ### df.to_numpy(dtype=None, na_value=...) -> np.ndarray
 
-The frame as a 2-D NumPy array (rows × columns). An explicit **integer** or
-**bool** `dtype` over missing numeric/bool cells **raises** unless `na_value` fills
-them, because NumPy cannot store `NA` in those dtypes.
+The frame as a 2-D NumPy array (rows × columns). Homogeneous numeric or bool
+data keeps its dtype, and homogeneous datetime data uses `datetime64[ns]`.
+Supported mixed data uses typed object cells. A bare export of nullable
+integer or bool data raises `TypeError`.
 
-- **dtype** `str | None` — an optional export cast. `None` (the default) gives the
-  dtype-dependent representation described below. NumPy resolves explicit dtype
-  spellings (`'f8'`, `'d'` and `'<f8'` are `float64`, `'|O'` is `object`):
-  - `'object'` (or `'O'`) — a lossless 2-D array of typed cells (number / `str` /
-    `Timestamp` / `volas.NA`); the only dtype that keeps a `str` or datetime column intact.
-  - `'int64'`, `'int32'`, `'int16'`, `'int8'` (and the unsigned `'uint*'`) — the **exact**
-    per-column native cast (large ints and datetime epoch-ns never pass through
-    a common float matrix). Over a frame with missing values this **raises** unless `na_value` is given.
-  - `'float64'`, `'float32'`, `'float16'` — a per-column (lossy) float cast: a missing cell
-    is `NaN`, a datetime past 2⁵³ ns quantises.
-  - `'bool'` — boolean: each value's truth (`0.5` → `True`). Over a frame with missing
-    values this **raises** unless `na_value` is given.
-  - `'datetime64[ns]'` — datetime nanoseconds; a `NaT` cell is preserved.
-  - a text dtype (`'U'` / `'S'`) — NumPy formats each source column (`1.5` → `'1.5'`).
-  - A `str` column rejects every numeric / temporal dtype — use `'object'`.
-- **na_value** `Any` — the value substituted for each missing cell. Default: the
-  NA-model representation (`NaN` / `NaT` / `volas.NA`).
+`dtype` sets the target representation. Use `dtype="object"` to keep typed
+cells, including `volas.NA`. A target without an NA representation requires
+a representable `na_value`, which fills only NA slots. An ordinary floating
+array merges NA and valid NaN.
 
+<!-- doc-example: illustrative -->
 ```py
-df = DataFrame({'a': [1, 2, 3], 'b': [1.5, 2.5, 3.5]})
+from volas import DataFrame
 
-df.to_numpy()                 # -> float64 2-D array
-df.to_numpy(dtype='int64')    # exact int64 cast (dense frame)
-df.to_numpy(dtype='object')   # typed cells — lossless (numbers / str / Timestamp / volas.NA)
-
-# an integer dtype over a missing value raises — unless na_value fills it
-DataFrame({'a': [1, None]}).to_numpy(dtype='int64')               # ValueError
-DataFrame({'a': [1, None]}).to_numpy(dtype='int64', na_value=0)   # -> [[1], [0]]  (int64)
+qty = DataFrame({'a': [2**53 + 1, None]})
+qty.to_numpy()                            # TypeError
+qty.to_numpy(dtype='int64', na_value=0)   # exact int64, [[9007199254740993], [0]]
+qty.to_numpy(dtype='object')              # typed cells with volas.NA
 ```
 
-Notes:
-- The default for a numeric/bool frame is a `float64` matrix (missing cells become
-  `NaN`). An integer outside `±2**53` raises `TypeError` naming its column. Use
-  `dtype='int64'` or `dtype='object'` to preserve large integers, or an explicit float
-  dtype to allow rounding. A datetime-only frame uses `datetime64[ns]`. Other frames
-  use an `object` matrix of typed cells.
-- `dtype='object'` is always lossless — each cell keeps its own typed value (a
-  number, a `str`, a `Timestamp`, or `volas.NA`).
-- A `str` column has no numeric meaning, so any numeric/temporal `dtype` raises —
-  use `dtype='object'` to keep the strings.
-- A datetime column is **exempt** from the integer-NA raise: under `dtype='int64'`
-  a `NaT` exports as its exact epoch-ns sentinel (datetime never round-trips through
-  `float`); `na_value` overrides that sentinel when given.
+`df.to_masked_array()` returns a 2-D NumPy masked array with NA in its mask.
+See the [NumPy export rules](interop.md#numpy-export-rules) for dtype and
+conversion details.
+
 - `to_numpy()` is a bulk read; it does not auto-refresh stale indicator columns and
   raises if any are stale — call [`df.fulfill()`](#dffulfill---none) first.
 - Every export is admitted against the host's physical memory before its first
@@ -818,7 +778,7 @@ polars reads the frame through the same protocol: `polars.from_dataframe(df)`.
 Returns a `pyarrow.Table`. See [Arrow & DLPack interop](interop.md#arrow--dlpack-interop-zero-copy)
 for the full zero-copy contract and the DLPack export.
 
-### df.to_pandas(dtype_backend='numpy') -> pandas.DataFrame
+### df.to_pandas(dtype_backend='numpy_nullable') -> pandas.DataFrame
 
 Export to a `pandas.DataFrame` (pandas is imported lazily, only here — it is not a
 runtime dependency). A `DatetimeIndex` round-trips with its zone; a datetime **column**
@@ -826,25 +786,22 @@ exports as UTC-aware `datetime64[ns, UTC]` (columns hold UTC instants and store 
 zone — see [Datetime columns are UTC instants](interop.md#datetime-columns-are-utc-instants)).
 The reverse bridge is [`DataFrame.from_pandas`](#dataframefrom_pandaspdf---dataframe).
 
-- **dtype_backend?** `str = 'numpy'` how a missing value is carried into pandas:
-  - `'numpy'` — the most ecosystem-compatible form: an int column with a missing
-    value becomes `float64` with `NaN`. An integer outside `±2**53` raises `TypeError` naming
-    the column. Use `'numpy_nullable'` to keep large integers and NA. A bool column
-    with a missing value becomes the masked `boolean` dtype (`pd.NA`).
-  - `'numpy_nullable'` — a faithful, lossless masked round-trip: an int / bool / str
-    column stays `Int64` / `boolean` / `string` with the hole as `pandas.NA`.
+- `numpy_nullable` (default) preserves missing cells in nullable arrays and
+  valid NaN in floating data. It preserves the width of float32 and float64.
+- `numpy` uses the NumPy-backed conventions. NA and valid NaN share the NaN
+  representation in floating arrays. A nullable integer column exported
+  as float64 raises `OverflowError` for integers outside `±2**53`.
+- `pyarrow` uses Arrow-backed pandas columns and preserves validity.
 
 ```py
-pdf = df.to_pandas()                                # 'numpy' backend (NaN-based)
-pdf = df.to_pandas(dtype_backend='numpy_nullable')  # lossless masked Int64 / boolean / string
+pdf = df.to_pandas()
+pdf_arrow = df.to_pandas(dtype_backend='pyarrow')
 ```
 
 A single column exports the same way: `series.to_pandas(dtype_backend=...)` is the
 `pandas.Series` this method gives for that column, under its name and index.
 
-Each column and the index are exported into arrays the result owns and handed to
-pandas without a further copy, so changing the pandas result never changes the
-frame, and the reverse. The one copy pandas makes is localizing a datetime column
+The result preserves index labels and their name. The one copy pandas makes is localizing a datetime column
 or a zoned index; a text column or index that pandas stores in Arrow is converted
 by pyarrow. The whole export, those pandas-side buffers included, is admitted
 against the host before its first buffer exists (`MemoryError` otherwise).
@@ -861,7 +818,7 @@ file and returns `None`; with `path=None` it returns the CSV as a `str`.
   quote or a line break (the `read_csv` rule), else `ValueError`.
 - **index?** `bool = True` write the row index as the first column.
 - **header?** `bool = True` write the column-name header row.
-- **na_rep?** `str = ''` the token written for a missing value.
+- **na_rep?** `str = ""` the field value written for NA. Valid floating-point NaN is written as `NaN`.
 - **columns?** `list[str] | None = None` the columns to write, in order; `None`
   (the default) writes **every** column.
 - **float_format?** `str | None = None` a printf-style float format, e.g. `'%.2f'`: `%[.N]f`, `%[.N]e` or `%[.N]g`, `N` at most 1074 (the decimal places the smallest float64 has — no value has a digit past it; a larger `N` raises `ValueError`).
@@ -869,15 +826,15 @@ file and returns `None`; with `path=None` it returns the CSV as a `str`.
 By default `to_csv` writes **every column the frame holds — directive (computed)
 columns included**. A directive column like `ma:3` is a real column once
 materialized (it counts in `df.columns`), so it is exported alongside the raw
-OHLCV columns; its warm-up rows render as the empty `na_rep`. Pass `columns=` to
+OHLCV columns. Its missing warm-up rows are empty fields by default. Pass `columns=` to
 choose exactly what to write — e.g. the raw columns only. Like every bulk read,
 `to_csv` first requires the frame to be fresh: call `fulfill()` after an `append`,
 or it raises while a cached column is stale.
 
 Every shape reads back with `read_csv` (`index_col=0` when the index is written, preserving a blank index name):
 every row, column and missing value, with 0, 1 or more data columns. A record of a
-single empty field — a missing value in a one-column `index=False` export, or the
-header of an unnamed index with no column — is written `""`, as pandas writes it,
+single empty field — for example, `na_rep=""` in a one-column `index=False`
+export, or the header of an unnamed index with no column — is written `""`, as pandas writes it,
 never as an empty line a reader would skip. With `index=False` and no column
 selected there is no field to write, so `to_csv` raises `ValueError` (pandas
 writes empty lines no reader reads back).
@@ -938,11 +895,11 @@ frame, and you may pass it to `df.append`.
 row = df.iloc[-1]      # the latest bar
 row.name               # its index label (e.g. a Timestamp for a DatetimeIndex)
 row.to_dict()          # {column: value}
-row.to_numpy()         # the numeric cells as a 1-D ndarray
+row.to_numpy()         # the row as a 1-D ndarray
 ```
 
 Row iteration yields column names in frame order. Use the read-only mapping through `dict(row)`, `get`, `keys`, `values` or `items`. Equality compares the names and Python values of the cells.
-`Row.to_numpy()` rejects a non-numeric cell and integers outside `±2**53` before it
+`Row.to_numpy(dtype=..., na_value=...)` checks the target and the row's values before it
 allocates. Read exact values with `row[column]` or `row.to_dict()`. Both exports are
 admitted against the host before their first buffer exists: `to_dict()` prices the
 dict, each column name and each boxed value (`MemoryError` otherwise).

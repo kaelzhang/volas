@@ -1,11 +1,10 @@
 """A missing row does not exist for a recursive indicator.
 
 A row where any input of a recursive command (EMA / Wilder / cumulative / Hilbert /
-SAR families, and a TA-Lib MA-type argument that selects a recursive average) is NaN
-outputs NaN, and the recursion continues from the last complete row as if the row
-were not there. So the output equals the command run on the series with those rows
-deleted, NaN re-inserted at the deleted positions — bit-exact, since both run the
-same kernel over the same rows. Both infinity signs are missing rows like NaN.
+SAR families, and a TA-Lib MA-type argument that selects a recursive average) is
+NA, the recursion continues from the last observation. The output equals the
+command run on the participating rows with NA reinserted at the deleted positions.
+Valid NaNs and infinities participate under the directive's configured policy.
 
 Every incremental path (the plain append resume, the tf forming row, the period
 rollover) must agree with a from-scratch full recompute, row for row.
@@ -131,11 +130,15 @@ PATTERNS = {
 }
 
 
-def _mutated(pattern):
-    data = {k: v.copy() for k, v in BASE.items()}
-    for col, rows in PATTERNS[pattern].items():
-        data[col][rows] = np.nan
+def _masked_rows(missing):
+    data = {k: np.ma.array(v.copy(), mask=np.zeros(len(v), dtype=bool)) for k, v in BASE.items()}
+    for col, rows in missing.items():
+        data[col].mask[rows] = True
     return data
+
+
+def _mutated(pattern):
+    return _masked_rows(PATTERNS[pattern])
 
 
 def _bit_exact(got, want, ctx):
@@ -143,11 +146,10 @@ def _bit_exact(got, want, ctx):
 
 
 def _deleted(directive, data, inputs):
-    """The directive on the series with every row missing an input deleted, NaN
-    re-inserted at the deleted positions."""
+    """The float64 export after reinserting the excluded rows."""
     missing = np.zeros(N, dtype=bool)
     for col in inputs:
-        missing |= np.isnan(data[col])
+        missing |= np.ma.getmaskarray(data[col])
     kept = ~missing
     out = np.full(N, np.nan)
     out[kept] = np.asarray(DataFrame({k: v[kept] for k, v in data.items()}).exec(directive, dtype='float64'), float)
@@ -163,29 +165,35 @@ def test_missing_rows_are_deleted_rows(directive, pattern):
 
 
 def test_recursion_continues_from_the_last_complete_row():
-    close = np.arange(10.0, 30.0)
-    close[8] = np.nan
-    got = np.asarray(DataFrame({"close": close}).exec("ema:3", dtype='float64'), float)
-    assert np.isnan(got[8])
+    close = [*np.arange(10.0, 30.0)]
+    close[8] = volas.NA
+    result = DataFrame({"close": close})["ema:3"]
+    assert result.iloc[8] is volas.NA
     # the row-7 state (16.0) stepped over close[9] = 19 with k = 0.5
-    assert got[9] == 17.5
-    assert np.isfinite(got[9:]).all()
+    assert result.iloc[9] == 17.5
+    assert result.isfinite().to_list()[9:] == [True] * 11
 
 
 @pytest.mark.parametrize('bad', [np.inf, -np.inf])
-def test_an_infinity_is_missing_and_recursion_continues(bad):
+def test_infinity_participates_in_recursive_state(bad):
     close = np.arange(10.0, 30.0)
     close[8] = bad
-    got = np.asarray(DataFrame({"close": close}).exec("ema:3", dtype='float64'), float)
-    close[8] = np.nan
-    assert_exact(got, DataFrame({'close': close}).exec('ema:3'))
-    assert np.isnan(got[8]) and np.isfinite(got[9:]).all()
+    result = DataFrame({"close": close})["ema:3"]
+    assert result.iloc[7] == 16.0
+    assert result.to_list()[8:] == [bad] * 12
+    assert result.notna().to_list()[8:] == [True] * 12
     close = BASE["close"].copy()
     close[100] = bad
-    got = np.asarray(DataFrame({"close": close}).exec("stochrsi.d", dtype='float64'), float)
-    close[100] = np.nan
-    assert_exact(got, DataFrame({'close': close}).exec('stochrsi.d'))
-    assert np.isfinite(got[50:100]).all() and np.isnan(got[100]) and np.isfinite(got[101:]).all()
+    full = DataFrame({"close": close})["stochrsi.d"]
+    live = DataFrame({"close": close[:100]})
+    live["stochrsi.d"]
+    live.append(DataFrame({"close": close[100:]}))
+    resumed = live["stochrsi.d"]
+    assert_exact(resumed, full)
+    assert resumed.notna().to_list() == full.notna().to_list()
+    assert full.isfinite().to_list()[50:100] == [True] * 50
+    assert full.notna().to_list()[100:] == [True] * (len(full) - 100)
+    assert full.isnan().to_list()[101:] == [True] * (len(full) - 101)
 
 
 def test_an_integer_column_na_is_a_missing_row():
@@ -260,17 +268,16 @@ def test_every_recursive_command_is_covered():
 
 @pytest.mark.parametrize("directive", sorted(CASES))
 def test_inputs_are_what_the_command_reads(directive):
-    """`INPUTS` is right: a NaN in an input column is a missing row, elsewhere it is not."""
+    """An NA in a required input affects the result at that row."""
     clean = np.asarray(DataFrame(BASE).exec(directive, dtype='float64'), float)
     row = 150
     for col in OHLCV:
-        data = {k: v.copy() for k, v in BASE.items()}
-        data[col][row] = np.nan
-        got = np.asarray(DataFrame(data).exec(directive, dtype='float64'), float)
+        data = _masked_rows({col: [row]})
+        frame = DataFrame(data)
         if col in CASES[directive]:
-            assert np.isnan(got[row]), f"{directive}: NaN {col} must be a missing row"
+            assert frame.exec(directive, dtype='object')[row] is volas.NA, f"{directive}: missing input {col}"
         else:
-            _bit_exact(got, clean, f"{directive}: {col} is not an input")
+            _bit_exact(frame.exec(directive, dtype='float64'), clean, f"{directive}: {col} is not an input")
 
 
 # --- every incremental path agrees with a full recompute --------------------------
@@ -291,11 +298,9 @@ def _plain_frame(data, rows):
 
 
 def _append_matches(directive, missing, seed):
-    """Append `BASE` with the rows of `missing` NaN from row `seed` on, single-bar
+    """Append `BASE` with NA at the selected rows from row `seed` on, single-bar
     (scalar resume) and multi-bar (Vec resume), checking the column after each append."""
-    data = {k: v.copy() for k, v in BASE.items()}
-    for col, rows in missing.items():
-        data[col][rows] = np.nan
+    data = _masked_rows(missing)
     live = _plain_frame(data, slice(0, seed))
     live[directive]
     i, k = seed, 0

@@ -483,24 +483,18 @@ fn timestamp_object(py: Python<'_>, layout: &Layout) -> PyResult<u128> {
     Ok(layout.alloc.object(basic + gc))
 }
 
-/// The heap of boxing the cells of `col` ([`scalar_to_py`]): every cell, or only
-/// the present ones (`present`). A missing cell of any other dtype is the shared
-/// `volas.NA`, so only a float column boxes fewer objects for its present cells.
-pub(crate) fn cell_objects(py: Python<'_>, col: &Column, present: bool) -> PyResult<u128> {
+/// The heap of boxing the present cells of a column. Missing cells share the NA singleton.
+pub(crate) fn cell_objects(py: Python<'_>, col: &Column) -> PyResult<u128> {
     let layout = layout(py)?;
-    let n = col.len() as u128;
     Ok(whole(match col.view() {
-        ColumnView::F64(_) | ColumnView::F32(_) => {
-            let boxed = if present { n - col.null_count() as u128 } else { n };
-            boxed * layout.alloc.object(layout.sizes.float)
-        }
+        ColumnView::F64(..) | ColumnView::F32(..) => col.count() as u128 * layout.alloc.object(layout.sizes.float),
         ColumnView::I64(v, valid) => (0..v.len()).filter(|&i| valid.is_valid(i)).map(|i| layout.int_object(v[i])).sum(),
         ColumnView::I32(v, valid) => {
             (0..v.len()).filter(|&i| valid.is_valid(i)).map(|i| layout.int_object(i64::from(v[i]))).sum()
         }
         ColumnView::Bool(..) => 0,
         ColumnView::Str(v, valid) => str_objects(&layout, v, valid),
-        ColumnView::Datetime(v) => v.iter().filter(|&&ns| ns != i64::MIN).count() as u128 * timestamp_object(py, &layout)?,
+        ColumnView::Datetime(..) => col.count() as u128 * timestamp_object(py, &layout)?,
     }))
 }
 

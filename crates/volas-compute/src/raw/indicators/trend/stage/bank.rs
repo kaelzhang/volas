@@ -35,7 +35,7 @@ impl MaStage {
         let in_range = data.iter().chain(states.iter()).all(|x| x.abs() <= bound);
         // `data` is complete rows: a missing one is input outside the bank's domain (a
         // seed could not complete over it), declined here for every recursive kind.
-        if !in_range && crate::missing::holds_missing(data) {
+        if !in_range && crate::missing::any_nan(data) {
             return None;
         }
         let advance = match kind {
@@ -86,10 +86,10 @@ fn ema_bank(
     lo: usize, lookback: usize, data: &[f64], cursor: Option<usize>, bounded: bool, states: &mut [f64],
 ) {
     let lanes = || states.chunks_exact(SmoothingCodec::WORDS);
-    if bounded && (cursor.is_none() || lanes().all(|snapshot| snapshot[1..] == [0.0, 0.0]))
+    if bounded && (cursor.is_none() || lanes().all(|snapshot| Smoothed::plain_snapshot(snapshot)))
         && smoothing::weighted_prices_in_range(
         data.iter().copied().chain(lanes().filter_map(|snapshot| {
-            cursor.and_then(|_| SmoothingCodec::ema(lo).restore::<true>(snapshot).map(Smoothed::value))
+            cursor.and_then(|_| SmoothingCodec::ema(lo).restore(snapshot).map(Smoothed::value))
         })),
     ) {
         let mut values: Vec<_> = lanes().map(|state| state[0]).collect();
@@ -103,7 +103,7 @@ fn ema_bank(
         let period = lo + offset;
         let codec = SmoothingCodec::ema(period);
         let live = if let Some(from) = cursor {
-            let Some(mut live) = codec.restore::<true>(snapshot) else { continue; };
+            let Some(mut live) = codec.restore(snapshot) else { continue; };
             for &price in &data[from..] {
                 codec.step(&mut live, price);
             }

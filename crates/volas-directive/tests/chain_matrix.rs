@@ -60,23 +60,23 @@ fn a_chain_continues_bit_for_bit() {
         let df = &data.frame;
         for &text in CHAINED {
             let node = parse(text).unwrap();
-            let full = execute(df, &node).unwrap();
+            let full = execute(df, &node, Default::default()).unwrap();
             let whole = values(&full);
-            let (col, after, before) = execute_with_states(df, &node).unwrap();
+            let (col, after, before) = execute_with_states(df, &node, Default::default()).unwrap();
             if !values(&col).iter().zip(&whole).all(|(a, b)| same(*a, *b)) {
                 fails.push(format!("{text} [{}]: values with states differ", data.name));
             }
             if after.is_some() {
                 chains += 1;
-                if !same_chain(after.as_ref(), initial_state(df, &node, n).unwrap().as_ref())
-                    || !same_chain(before.as_ref(), initial_state(df, &node, n - 1).unwrap().as_ref())
+                if !same_chain(after.as_ref(), initial_state(df, &node, n, Default::default()).unwrap().as_ref())
+                    || !same_chain(before.as_ref(), initial_state(df, &node, n - 1, Default::default()).unwrap().as_ref())
                 {
                     fails.push(format!("{text} [{}]: chains differ from a fresh capture", data.name));
                 }
             }
             let span = volas_directive::lookback::warm_span(volas_directive::lookback::lookback(&node));
             for from in [40, 66, 75, 119] {
-                let Some(mut chain) = initial_state(df, &node, from).unwrap() else { continue };
+                let Some(mut chain) = initial_state(df, &node, from, Default::default()).unwrap() else { continue };
                 if from < span {
                     // A partial chain can resume a range and grows its retained window.
                     let mut next = chain.clone();
@@ -92,18 +92,18 @@ fn a_chain_continues_bit_for_bit() {
                             }
                         }
                     }
-                    if !same_chain(Some(&chain), initial_state(df, &node, n).unwrap().as_ref()) {
+                    if !same_chain(Some(&chain), initial_state(df, &node, n, Default::default()).unwrap().as_ref()) {
                         fails.push(format!("{text} [{}] from {from}: stepped chain != fresh", data.name));
                     }
                 }
                 // several rows at once
-                let start = initial_state(df, &node, from).unwrap().unwrap();
+                let start = initial_state(df, &node, from, Default::default()).unwrap().unwrap();
                 match execute_resume(df, &node, &start, from, n, 0).unwrap() {
                     Some((tail, last)) => {
                         if !values(&tail).iter().zip(&whole[from..]).all(|(a, b)| same(*a, *b)) {
                             fails.push(format!("{text} [{}] from {from}: vec resume differs", data.name));
                         }
-                        if !same_chain(Some(&last), initial_state(df, &node, n).unwrap().as_ref()) {
+                        if !same_chain(Some(&last), initial_state(df, &node, n, Default::default()).unwrap().as_ref()) {
                             fails.push(format!("{text} [{}] from {from}: vec chain != fresh", data.name));
                         }
                     }
@@ -123,7 +123,7 @@ fn a_chain_declines_what_does_not_fit_it() {
     let data = matrix::classes(80).into_iter().next().unwrap();
     let df = &data.frame;
     let node = parse("ema:5@(ema:3)").unwrap();
-    let chain = initial_state(df, &node, 60).unwrap().unwrap();
+    let chain = initial_state(df, &node, 60, Default::default()).unwrap().unwrap();
     assert!(execute_resume(df, &node, &chain, 61, 60, 0).unwrap().is_none());
     let mut longer = chain.clone();
     longer.push(0.0);
@@ -136,7 +136,7 @@ fn a_chain_declines_what_does_not_fit_it() {
 fn a_crsi_operand_carries_its_continuation() {
     let data = matrix::classes(120).remove(0);
     let node = parse("ema:4@(crsi:3,2,5)").unwrap();
-    assert!(initial_state(&data.frame, &node, 90).unwrap().is_some());
+    assert!(initial_state(&data.frame, &node, 90, Default::default()).unwrap().is_some());
     assert_eq!(volas_directive::lookback::history(&node), volas_core::History::Carried);
     assert_eq!(node.resume_rows(), 0);
 }
@@ -147,9 +147,9 @@ fn chains_replay_from_a_window_checkpoint() {
     for data in matrix::classes(120) {
         for &text in CHAINED {
             let node = parse(text).unwrap();
-            let whole = values(&execute(&data.frame, &node).unwrap());
+            let whole = values(&execute(&data.frame, &node, Default::default()).unwrap());
             for cut in [2, 40, 75, 100] {
-                let cp = capture(&data.frame, &node, cut).unwrap().expect(text);
+                let cp = capture(&data.frame, &node, cut, Default::default()).unwrap().expect(text);
                 let reach = volas_directive::lookback::reach(&node);
                 let span = if reach.history.recursive() {
                     reach.resume
@@ -173,11 +173,11 @@ fn rows_only_chain_nodes_decline_scalar_execution() {
     let df = matrix::classes(300).remove(0).frame;
     for text in ["kdj.k > 50", "ht_trendline > 20", "ht_dcphase > 0"] {
         let node = parse(text).unwrap();
-        let state = initial_state(&df, &node, 200).unwrap().unwrap();
+        let state = initial_state(&df, &node, 200, Default::default()).unwrap().unwrap();
         let mut next = state.clone();
         assert!(execute_resume_step(&df, &node, &state, (200, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()).is_none());
         let (got, _) = execute_resume(&df, &node, &state, 200, 300, 0).unwrap().unwrap();
-        let full = values(&execute(&df, &node).unwrap());
+        let full = values(&execute(&df, &node, Default::default()).unwrap());
         assert!(values(&got).iter().zip(&full[200..]).all(|(a,b)| same(*a,*b)), "{text}");
     }
 }

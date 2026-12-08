@@ -35,7 +35,7 @@ fn na_is_valid_and_null_count() {
     assert!(!f.is_valid(1) && f.null_count() == 1);
     let f32c = Column::f32(vec![1.0, f32::NAN]);
     assert!(!f32c.is_valid(1) && f32c.null_count() == 1);
-    let d = Column::datetime(vec![i64::MIN, 5]);
+    let d = { let values = vec![i64::MIN, 5]; let valid = crate::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() };
     assert!(!d.is_valid(0) && d.is_valid(1) && d.null_count() == 1);
     let s = Column::str(vec!["a".into()]);
     assert!(s.is_valid(0) && s.null_count() == 0);
@@ -232,7 +232,7 @@ fn na_shift_and_diff() {
     assert_na(&b.shift(1).unwrap(), &[f64::NAN, 1.0, 0.0]);
     // datetime gap = NaT; str degrades to an all-missing float column
     assert_na(
-        &Column::datetime(vec![10, 20, 30]).shift(1).unwrap(),
+        &Column::datetime(vec![10, 20, 30]).unwrap().shift(1).unwrap(),
         &[f64::NAN, 10.0, 20.0],
     );
     assert_na(
@@ -273,7 +273,7 @@ fn na_shift_and_diff() {
     // str/datetime not numeric / a datetime difference is a timedelta, not f64).
     assert!(Column::bool(vec![true, false, true]).diff(1).is_err());
     assert!(Column::str(vec!["a".into(), "b".into()]).diff(1).is_err());
-    assert!(Column::datetime(vec![10, 25, 30]).diff(1).is_err());
+    assert!(Column::datetime(vec![10, 25, 30]).unwrap().diff(1).is_err());
 }
 
 #[test]
@@ -343,7 +343,7 @@ fn na_fillna() {
     );
     // a numeric fill on a non-numeric column (str / datetime) is rejected, not
     // silently funneled through f64 (which corrupted strings / lost the dtype)
-    assert!(Column::datetime(vec![i64::MIN, 20]).fillna(9.0).is_err());
+    assert!({ let values = vec![i64::MIN, 20]; let valid = crate::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }.fillna(9.0).is_err());
     assert!(Column::str_masked(
         vec!["a".into(), String::new()],
         Validity::from_valid_iter(2, [true, false]).unwrap()
@@ -408,7 +408,7 @@ fn write_rows_copies_a_shared_full_bitmap_word() {
 #[test]
 fn na_of_and_select_edge_arms() {
     // `na_of` (the where/mask default `other`) for the remaining dtypes
-    assert!(matches!(Column::na_of(DType::F32, 2).unwrap(), Column { data: ColumnData::F32(_) }));
+    assert!(matches!(Column::na_of(DType::F32, 2).unwrap(), Column { data: ColumnData::F32(_, _) }));
     let i32na = Column::na_of(DType::I32, 2).unwrap();
     assert!(i32na.dtype() == DType::I32 && !i32na.is_valid(0) && !i32na.is_valid(1));
     let bna = Column::na_of(DType::Bool, 2).unwrap();
@@ -418,7 +418,7 @@ fn na_of_and_select_edge_arms() {
     assert!(Column::str(vec!["a".into(), "b".into()])
         .select(&cond, &Column::i64(vec![0, 0]), DType::Utf8)
         .is_err());
-    assert!(Column::datetime(vec![1, 2])
+    assert!(Column::datetime(vec![1, 2]).unwrap()
         .select(&cond, &Column::i64(vec![0, 0]), DType::Datetime)
         .is_err());
 }
@@ -447,7 +447,7 @@ fn na_fill_dir() {
         &[1.0, 1.0],
     );
     assert_na(
-        &Column::datetime(vec![i64::MIN, 20]).fill_dir(false).unwrap(),
+        &{ let values = vec![i64::MIN, 20]; let valid = crate::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }.fill_dir(false).unwrap(),
         &[20.0, 20.0],
     );
     assert_eq!(
@@ -504,7 +504,7 @@ fn append_na_pads_dtype_preserving() {
     let mut s = Column::str(vec!["a".into()]);
     s.append_na(1);
     assert!(s.is_valid(0) && !s.is_valid(1) && s.dtype() == DType::Utf8);
-    let mut d = Column::datetime(vec![100]);
+    let mut d = Column::datetime(vec![100]).unwrap();
     d.append_na(1);
     assert!(d.is_valid(0) && !d.is_valid(1)); // NaT sentinel
     let mut f = Column::f64(vec![1.0]);
@@ -610,7 +610,7 @@ fn truth_values_carry_validity() {
     assert_eq!(i.not().unwrap(), Column::i64_masked(vec![0, -1], Validity::from_valid_iter(2, [false, true]).unwrap()));
     let s = Column::str(vec![String::new(), "x".into()]);
     assert_eq!((s.truth_at(0), s.truth_at(1)), (Some(false), Some(true)));
-    assert_eq!(Column::datetime(vec![i64::MIN, 5]).truth_at(0), None);
+    assert_eq!({ let values = vec![i64::MIN, 5]; let valid = crate::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }.truth_at(0), None);
     let t = Column::bool(vec![true, false, true]);
     let dtype_error = |result| {
         assert!(matches!(result, Err(VolasError::DType(message))

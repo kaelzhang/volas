@@ -350,10 +350,10 @@ fn a_short_live_window_does_not_keep_a_unique_owned_seed_allocation() {
     assert_eq!(df.height(), keep);
     assert_eq!(df.columns[0].to_f64_vec().unwrap()[0], (seed - keep) as f64);
     assert_eq!(df.columns[1].to_f64_vec().unwrap()[0], (seed - keep) as f64);
-    let Column { data: ColumnData::F64(wide) } = &mut df.columns[0] else { unreachable!() };
+    let Column { data: ColumnData::F64(wide, _) } = &mut df.columns[0] else { unreachable!() };
     assert!(!wide.is_borrowed());
     assert!(wide.capacity() <= 2 * keep, "release the unique wide seed capacity");
-    let Column { data: ColumnData::F32(narrow) } = &mut df.columns[1] else { unreachable!() };
+    let Column { data: ColumnData::F32(narrow, _) } = &mut df.columns[1] else { unreachable!() };
     assert!(!narrow.is_borrowed());
     assert!(narrow.capacity() <= 2 * keep, "release the unique narrow seed capacity");
 }
@@ -361,7 +361,7 @@ fn a_short_live_window_does_not_keep_a_unique_owned_seed_allocation() {
 #[test]
 fn rewriting_a_cached_column_from_row_zero_keeps_a_first_present_position_before_it() {
     let mut source = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1., 2., 3., 4.])], None).unwrap();
-    source.set_computed_column("signal", Column::f64(vec![2.; 4]), std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window }).unwrap();
+    source.set_computed_column("signal", Column::f64(vec![2.; 4]), std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window }, std::sync::Arc::from("signal"), Default::default()).unwrap();
     let mut frame = source.rows(2, 4, &NoReplay).unwrap();
     assert_eq!(frame.continuation().unwrap().computed[0].first_present, Some(0));
     frame.update_computed_tail("signal", 0, &Column::f64(vec![f64::NAN, 7.])).unwrap();
@@ -397,8 +397,8 @@ fn advancing_past_a_raw_checkpoint_retains_its_prefix_in_the_new_lead() {
         None,
     ).unwrap().with_origin(550).unwrap();
     let reach = Reach { lookback: 599, resume: 600, continuation: 599, history: History::Carried };
-    frame.set_computed_column("full", Column::f64(vec![0.0; 580]), std::sync::Arc::new(()), reach).unwrap();
-    frame.set_computed_column("part", Column::f64(vec![0.0; 580]), std::sync::Arc::new(()), reach).unwrap();
+    frame.set_computed_column("full", Column::f64(vec![0.0; 580]), std::sync::Arc::new(()), reach, std::sync::Arc::from("full"), Default::default()).unwrap();
+    frame.set_computed_column("part", Column::f64(vec![0.0; 580]), std::sync::Arc::new(()), reach, std::sync::Arc::from("part"), Default::default()).unwrap();
     let mut carried = frame.continuation().unwrap();
     carried.computed[0].since = 0;
     carried.computed[0].checkpoint = Some(Checkpoint::with_raw(
@@ -440,7 +440,7 @@ fn lead_before_and_led_return_errors_instead_of_panicking_on_mismatched_history(
         vec![Column::i64(vec![1; 580])],
         None,
     ).unwrap().with_origin(550).unwrap();
-    frame.set_computed_column("full", Column::f64(vec![0.0; 580]), std::sync::Arc::new(()), reach).unwrap();
+    frame.set_computed_column("full", Column::f64(vec![0.0; 580]), std::sync::Arc::new(()), reach, std::sync::Arc::from("full"), Default::default()).unwrap();
     let mut carried = frame.continuation().unwrap();
     carried.computed[0].since = 0;
     carried.lead_rows = 20;
@@ -472,7 +472,7 @@ fn advancing_past_a_zero_column_raw_checkpoint_retains_its_row_extent() {
         vec![Column::f64((550..1130).map(|i| i as f64).collect())],
         None,
     ).unwrap().with_origin(550).unwrap();
-    frame.set_computed_column("const_chain", Column::f64(vec![0.0; 580]), std::sync::Arc::new(()), reach).unwrap();
+    frame.set_computed_column("const_chain", Column::f64(vec![0.0; 580]), std::sync::Arc::new(()), reach, std::sync::Arc::from("const_chain"), Default::default()).unwrap();
     let mut carried = frame.continuation().unwrap();
     carried.computed[0].since = 0;
     carried.computed[0].checkpoint = Some(Checkpoint::with_raw(549, 550, vec![]));
@@ -492,7 +492,7 @@ fn zero_origin_raw_checkpoint_guards_cell_append_replace_and_fold_writes() {
         vec![Column::i64(vec![1, 2, 3])],
         None,
     ).unwrap();
-    seed.set_computed_column("ema", Column::f64(vec![f64::NAN; 3]), std::sync::Arc::new(()), reach).unwrap();
+    seed.set_computed_column("ema", Column::f64(vec![f64::NAN; 3]), std::sync::Arc::new(()), reach, std::sync::Arc::from("ema"), Default::default()).unwrap();
     let mut carried = seed.continuation().unwrap();
     carried.computed[0].checkpoint = Some(Checkpoint::with_raw(
         1,
@@ -546,7 +546,7 @@ fn zero_origin_raw_checkpoint_guards_cell_append_replace_and_fold_writes() {
         .unwrap()
         .with_origin(2)
         .unwrap();
-    shifted_seed.set_computed_column("ema", Column::f64(vec![f64::NAN; 3]), std::sync::Arc::new(()), reach).unwrap();
+    shifted_seed.set_computed_column("ema", Column::f64(vec![f64::NAN; 3]), std::sync::Arc::new(()), reach, std::sync::Arc::from("ema"), Default::default()).unwrap();
     let mut sc = shifted_seed.continuation().unwrap();
     sc.computed[0].since = 0;
     sc.computed[0].checkpoint = Some(Checkpoint::with_raw(1, 2, vec![("x".into(), Column::f64(vec![1.0, 2.0]))]));
@@ -837,7 +837,7 @@ fn replay_memory_error_propagates_out_of_derived_frame_and_compaction() {
         vec![Column::f64((0..n).map(|i| i as f64).collect())],
         None,
     ).unwrap();
-    frame.set_computed_column("ema", Column::f64(vec![1.0; n]), std::sync::Arc::new(()), reach).unwrap();
+    frame.set_computed_column("ema", Column::f64(vec![1.0; n]), std::sync::Arc::new(()), reach, std::sync::Arc::from("ema"), Default::default()).unwrap();
 
     // Past ANCHOR_SPACING without anchors, derived selection and compaction call Replay::boundary.
     let err = frame.rows(crate::dataframe::ANCHOR_SPACING + 1, n, &MemoryFailReplay).unwrap_err();

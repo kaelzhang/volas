@@ -240,8 +240,9 @@ def test_ma_values():
 
 def test_period_larger_than_size_all_nan():
     df = create_stock()
-    ma = df['ma:100'].to_numpy()
-    assert np.isnan(ma).all()
+    ma = df['ma:100']
+    assert ma.count() == 0
+    assert np.isnan(ma.to_numpy()).all()
 
 
 def test_directive_on_column(stock):

@@ -197,7 +197,7 @@ fn fold_reduce_with_spare_overflow_returns_memory_error() {
     let i64_col = Column::i64(vec![1]);
     let i32_col = Column::i32(vec![1]);
     let bool_col = Column::bool(vec![true]);
-    let dt_col = Column::datetime(vec![1]);
+    let dt_col = Column::datetime(vec![1]).unwrap();
     let over_host = (host_memory() / 8 + 2) as usize;
 
     for (col, op) in [
@@ -457,7 +457,7 @@ fn slice_index_and_replacements_alloc_failures_return_memory_error_atomically() 
         Column::i64_with(vec![1; 128], valid_with_hole.clone()).unwrap(),
         Column::i32_with(vec![1; 256], Validity::dense()).unwrap(),
         Column::bool_with(vec![true; 1024], Validity::dense()).unwrap(),
-        Column::datetime(vec![1; 256]),
+        Column::datetime(vec![1; 256]).unwrap(),
         Column::str(vec!["a".repeat(16); 128]),
     ];
     for col in &cols {

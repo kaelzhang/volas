@@ -3,14 +3,14 @@
 //! use the same covariance and correlation trust checks.
 
 use super::{moments::DIRECT_ROWS, win_start};
-use crate::missing::is_missing;
+use crate::missing::is_nan;
 use volas_numeric::moments;
 use volas_numeric::{SpillBudget, SpillExhausted};
 use volas_numeric::window::{PairStatistic, SlidingPairState};
 
 #[inline(always)]
 fn present((x, y): (f64, f64)) -> bool {
-    !is_missing(x) && !is_missing(y)
+    !is_nan(x) && !is_nan(y)
 }
 
 volas_numeric::fma_dispatch! {
@@ -32,9 +32,18 @@ fn direct_at(
     present_rows.extend(
         x[start..=i].iter().copied().zip(y[start..=i].iter().copied()).filter(|&row| present(row)),
     );
+    direct_present(present_rows, minimum, statistic, normalized, budget)
+}
+}
+
+volas_numeric::fma_dispatch! {
+pub(super) fn direct_present(
+    present_rows: &[(f64, f64)], minimum: usize, statistic: PairStatistic,
+    normalized: &mut Vec<(f64, f64)>, budget: Option<&SpillBudget>,
+) -> Result<f64, SpillExhausted> {
     let n = present_rows.len();
     let rows = present_rows.iter().copied();
-    if n < minimum {
+    if n < minimum || rows.clone().any(|(x, y)| x.is_infinite() || y.is_infinite()) {
         return Ok(f64::NAN);
     }
     match statistic {
@@ -54,6 +63,7 @@ fn direct_at(
 }
 }
 
+#[cfg(test)]
 pub(super) fn slide(
     x: &[f64],
     y: &[f64],

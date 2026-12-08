@@ -14,12 +14,7 @@ use volas_core::{
 #[allow(unused_imports)]
 use crate::*;
 
-pub(crate) fn rank_options(method: &str, na_option: &str) -> PyResult<(stats::RankMethod, Option<bool>)> {
-    if !matches!(na_option, "keep" | "top" | "bottom") {
-        return Err(PyValueError::new_err(format!(
-            "rank: na_option must be 'keep', 'top' or 'bottom', got {na_option:?}"
-        )));
-    }
+pub(crate) fn rank_method(method: &str) -> PyResult<stats::RankMethod> {
     let method = match method {
         "average" => stats::RankMethod::Average,
         "min" => stats::RankMethod::Min,
@@ -28,7 +23,7 @@ pub(crate) fn rank_options(method: &str, na_option: &str) -> PyResult<(stats::Ra
         "dense" => stats::RankMethod::Dense,
         other => return Err(PyValueError::new_err(format!("rank: unknown method '{other}'"))),
     };
-    Ok((method, match na_option { "top" => Some(true), "bottom" => Some(false), _ => None }))
+    Ok(method)
 }
 
 #[pymethods]
@@ -37,15 +32,8 @@ impl PySeries {
     /// Element-wise membership in `values` -> bool Series (pandas `isin`).
     /// Missing cells match missing values; bool compares as numeric 0 / 1.
     pub(crate) fn isin(&self, values: &Bound<'_, PyAny>) -> PyResult<PySeries> {
-        let probe = pyany_to_column(values)?;
+        let probe = pyany_to_column(values, None)?;
         self.isin_keys(&membership_keys(&probe)?)
-    }
-}
-
-fn membership_key(col: &Column, i: usize) -> Option<CellKey<'_>> {
-    match cell_key(col, i) {
-        Some(CellKey::Bool(flag)) => Some(CellKey::Int(i64::from(flag))),
-        key => key,
     }
 }
 
@@ -54,7 +42,7 @@ pub(crate) fn membership_keys(probe: &Column) -> PyResult<volas_core::SeededHash
     let mut keys = volas_core::SeededHashSet::default();
     let budget = volas_core::MemoryBudget::host_default();
     for i in 0..m {
-        let key = membership_key(probe, i);
+        let key = probe.membership_key(i);
         if !keys.contains(&key) {
             if keys.len() == keys.capacity() {
                 volas_core::grow_hashset_in_budget(&budget, &mut keys, m, "membership set")
@@ -88,7 +76,8 @@ impl PySeries {
         let mut admitted = mat.admit(&mut budget).map_err(pyerr)?;
         admitted.claim_external(table_slot, table_bytes);
         let mut out = admitted.alloc_vec::<bool>(out_slot, n).map_err(pyerr)?;
-        out.extend((0..n).map(|i| keys.contains(&membership_key(self.inner.data(), i))));
+        let source = self.inner.data();
+        out.extend((0..n).map(|i| keys.contains(&source.membership_key(i))));
         admitted.finish();
         bool_series(&self.inner, out)
     }
@@ -142,7 +131,14 @@ pub(crate) fn replaced_cell(operand: &CellScalar<'_, '_>, dtype: volas_core::DTy
         return match operand.datetime_candidate() {
             None => Ok(None),
             Some(Err(_)) if operand.is_text() => Ok(None),
-            Some(instant) => Ok(Some(Column::datetime(vec![instant?]))),
+            Some(instant) => {
+                let instant = instant?;
+                if instant == volas_core::datetime::NAT {
+                    Column::na_of(dtype, 1).map(Some).map_err(pyerr)
+                } else {
+                    Column::datetime(vec![instant]).map(Some).map_err(pyerr)
+                }
+            }
         };
     }
     if operand.is_instant() || (dtype == volas_core::DType::Utf8) != operand.is_text() {
@@ -155,7 +151,7 @@ pub(crate) fn replaced_cell(operand: &CellScalar<'_, '_>, dtype: volas_core::DTy
 impl PySeries {
     /// Range membership -> bool Series (pandas `between`); `inclusive` selects
     /// which bounds are closed (`'both'` | `'left'` | `'right'` | `'neither'`).
-    /// A missing cell is False.
+    /// A missing comparison participates as unknown.
     #[pyo3(signature = (left, right, inclusive = "both"))]
     pub(crate) fn between(
         &self,
@@ -175,8 +171,6 @@ impl PySeries {
                 )))
             }
         };
-        // the comparison owner, so the bounds compare exactly; a
-        // missing cell compares false on both sides
         let above = series_cmp(&self.inner, left, lo)?;
         let below = series_cmp(&self.inner, right, hi)?;
         let both = above.inner.data().logical(below.inner.data(), BoolOp::And).map_err(pyerr)?;
@@ -219,12 +213,15 @@ impl PySeries {
     ///
     /// This surface is pandas COMPATIBILITY: the result is a plain Series that
     /// `append` does not refresh. Prefer the directive forms in live systems.
-    #[pyo3(signature = (window, min_periods = None, center = false))]
+    #[pyo3(signature = (window, min_periods = None, center = false, *, skipna = true, min_count = 1, nan_policy = "propagate"))]
     pub(crate) fn rolling(
         &self,
         #[pyo3(from_py_with = crate::convert::extract_integer)] window: i64,
         #[pyo3(from_py_with = crate::convert::extract_optional_integer)] min_periods: Option<i64>,
         center: bool,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
     ) -> PyResult<crate::window::PyRolling> {
         // i64 params + explicit guards: a negative value must be a clean
         // ValueError, not pyo3's unsigned-conversion OverflowError leak.
@@ -239,6 +236,7 @@ impl PySeries {
                 "min_periods must be <= window",
             ));
         }
+        let options = crate::reduction::options(skipna, min_count, nan_policy)?;
         self.inner.data().require_numeric().map_err(pyerr)?;
         Ok(crate::window::PyRolling {
             series: self.inner.clone(),
@@ -246,18 +244,23 @@ impl PySeries {
                 window: window as usize,
                 min_periods: min_periods.unwrap_or(window) as usize,
                 center,
+                options,
             },
         })
     }
 
     /// An expanding (cumulative) window aggregator (pandas `expanding()`).
     /// Compatibility surface — see `rolling`.
-    #[pyo3(signature = (min_periods = 1))]
+    #[pyo3(signature = (min_periods = 1, *, skipna = true, min_count = 1, nan_policy = "propagate"))]
     pub(crate) fn expanding(
         &self,
         #[pyo3(from_py_with = crate::convert::extract_integer)] min_periods: i64,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
     ) -> PyResult<crate::window::PyExpanding> {
         non_negative("min_periods", min_periods)?;
+        let options = crate::reduction::options(skipna, min_count, nan_policy)?;
         self.inner.data().require_numeric().map_err(pyerr)?;
         Ok(crate::window::PyExpanding {
             series: self.inner.clone(),
@@ -265,6 +268,7 @@ impl PySeries {
                 window: usize::MAX,
                 min_periods: min_periods as usize,
                 center: false,
+                options,
             },
         })
     }
@@ -272,7 +276,7 @@ impl PySeries {
     /// An exponentially-weighted aggregator (pandas `ewm`): exactly one of
     /// `com` / `span` / `halflife` / `alpha`, with `adjust` and `ignore_na`.
     /// Compatibility surface — see `rolling`.
-    #[pyo3(signature = (com = None, span = None, halflife = None, alpha = None, min_periods = 0, adjust = true, ignore_na = false))]
+    #[pyo3(signature = (com = None, span = None, halflife = None, alpha = None, min_periods = 0, adjust = true, ignore_na = false, *, nan_policy = "propagate"))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ewm(
         &self,
@@ -283,15 +287,19 @@ impl PySeries {
         #[pyo3(from_py_with = crate::convert::extract_integer)] min_periods: i64,
         adjust: bool,
         ignore_na: bool,
+        nan_policy: &str,
     ) -> PyResult<crate::window::PyEwm> {
-        non_negative("min_periods", min_periods)?;
+        let min_periods = non_negative("min_periods", min_periods)?;
+        let alpha = crate::window::resolve_alpha(com, span, halflife, alpha)?;
+        let nan_policy = crate::reduction::nan_policy(nan_policy)?;
         self.inner.data().require_numeric().map_err(pyerr)?;
         Ok(crate::window::PyEwm {
             series: self.inner.clone(),
-            alpha: crate::window::resolve_alpha(com, span, halflife, alpha)?,
+            alpha,
             adjust,
-            ignore_na,
-            min_periods: min_periods as usize,
+            clock: crate::reduction::clock(ignore_na),
+            nan_policy,
+            min_periods,
         })
     }
 
@@ -342,18 +350,60 @@ impl PySeries {
         self.apply_fill(Keep::ValidOrBeyondLimit { limit }, Some(value))
     }
 
-    /// Forward-fill NaN cells from the last valid value (pandas `ffill`).
+    /// Identify valid IEEE NaN cells.
+    pub(crate) fn isnan(&self) -> PyResult<PySeries> {
+        let data = self.inner.data().isnan_in_budget(&mut MemoryBudget::host_default()).map_err(pyerr)?;
+        col_to_series(&self.inner, data)
+    }
+
+    /// Identify valid finite cells.
+    pub(crate) fn isfinite(&self) -> PyResult<PySeries> {
+        let data = self.inner.data().isfinite_in_budget(&mut MemoryBudget::host_default()).map_err(pyerr)?;
+        col_to_series(&self.inner, data)
+    }
+
+    /// Replace valid NaN cells.
+    pub(crate) fn fill_nan(&self, value: &Bound<'_, PyAny>) -> PyResult<PySeries> {
+        let col = self.inner.data();
+        let fill = Fill::of(Some(value), &self.inner)?;
+        let data = if col.nan_count() == 0 {
+            col.clone()
+        } else {
+            let mut budget = MemoryBudget::host_default();
+            match fill {
+                Fill::Na => col.fill_nan_in_budget(volas_core::Replacement::Missing, &mut budget).map_err(pyerr)?,
+                Fill::Series(other) => col.fill_nan_in_budget(volas_core::Replacement::Aligned(&other), &mut budget).map_err(pyerr)?,
+                Fill::Scalar(scalar) => scalar.with_replacement(col.dtype(), |replacement| {
+                    col.fill_nan_in_budget(replacement, &mut budget).map_err(pyerr)
+                })?,
+            }
+        };
+        col_to_series(&self.inner, data)
+    }
+
+    /// Drop valid NaN cells and their index labels.
+    pub(crate) fn drop_nans(&self) -> PyResult<PySeries> {
+        let col = self.inner.data();
+        let dropped = col.nan_count();
+        if dropped == 0 {
+            return col_to_series(&self.inner, col.clone());
+        }
+        let mut positions = volas_core::reserve_rows(col.len() - dropped, "non-NaN row positions").map_err(pyerr)?;
+        positions.extend((0..col.len()).filter(|&row| !is_nan_at(col, row)));
+        self.reindexed(&positions)
+    }
+
+    /// Forward-fill NA cells from the last valid value (pandas `ffill`).
     pub(crate) fn ffill(&self) -> PyResult<PySeries> {
         self.fill_dir(true)
     }
 
-    /// Backward-fill NaN cells from the next valid value (pandas `bfill`).
+    /// Backward-fill NA cells from the next valid value (pandas `bfill`).
     pub(crate) fn bfill(&self) -> PyResult<PySeries> {
         self.fill_dir(false)
     }
 
-    /// Boolean mask of missing (`volas.NA`) values, across every dtype (a float
-    /// `NaN`, an int/bool validity hole, a datetime `NaT`).
+    /// Boolean mask of NA cells across every dtype.
     pub(crate) fn isna(&self) -> PyResult<PySeries> {
         col_to_series(&self.inner, self.inner.data().na_mask(false).map_err(pyerr)?)
     }
@@ -363,7 +413,7 @@ impl PySeries {
         col_to_series(&self.inner, self.inner.data().na_mask(true).map_err(pyerr)?)
     }
 
-    /// Drop missing (NaN) elements (carries their index labels with them).
+    /// Drop NA elements (carries their index labels with them).
     pub(crate) fn dropna(&self) -> PyResult<PySeries> {
         Ok(PySeries { inner: self.inner.drop_missing(&mut MemoryBudget::host_default()).map_err(pyerr)? })
     }
@@ -377,24 +427,48 @@ impl PySeries {
         })
     }
 
-    /// Cumulative sum (pandas `cumsum`, skipna=True), dtype-preserving.
-    pub(crate) fn cumsum(&self) -> PyResult<PySeries> {
-        col_to_series(&self.inner, self.inner.data().cumsum().map_err(pyerr)?)
+    #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    pub(crate) fn cumsum(
+        &self,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
+    ) -> PyResult<PySeries> {
+        let options = crate::reduction::options(skipna, min_count, nan_policy)?;
+        self.cumulative(volas_core::Reduction::Sum, options)
     }
 
-    /// Cumulative maximum (pandas `cummax`, skipna=True), dtype-preserving.
-    pub(crate) fn cummax(&self) -> PyResult<PySeries> {
-        col_to_series(&self.inner, self.inner.data().cummax().map_err(pyerr)?)
+    #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    pub(crate) fn cumprod(
+        &self,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
+    ) -> PyResult<PySeries> {
+        let options = crate::reduction::options(skipna, min_count, nan_policy)?;
+        self.cumulative(volas_core::Reduction::Prod, options)
     }
 
-    /// Cumulative minimum (pandas `cummin`, skipna=True), dtype-preserving.
-    pub(crate) fn cummin(&self) -> PyResult<PySeries> {
-        col_to_series(&self.inner, self.inner.data().cummin().map_err(pyerr)?)
+    #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    pub(crate) fn cummin(
+        &self,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
+    ) -> PyResult<PySeries> {
+        let options = crate::reduction::options(skipna, min_count, nan_policy)?;
+        self.cumulative(volas_core::Reduction::Min, options)
     }
 
-    /// Cumulative product (pandas `cumprod`, skipna=True), dtype-preserving.
-    pub(crate) fn cumprod(&self) -> PyResult<PySeries> {
-        col_to_series(&self.inner, self.inner.data().cumprod().map_err(pyerr)?)
+    #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    pub(crate) fn cummax(
+        &self,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
+    ) -> PyResult<PySeries> {
+        let options = crate::reduction::options(skipna, min_count, nan_policy)?;
+        self.cumulative(volas_core::Reduction::Max, options)
     }
 
     /// Round each value to `decimals` places (any int; pandas `round`), dtype-preserving:
@@ -409,13 +483,13 @@ impl PySeries {
     /// Numerical rank (pandas `rank`, 1-based, NaN kept as NaN). Ties resolve by
     /// `method` (`'average'` | `'min'` | `'max'` | `'first'` | `'dense'`); `pct`
     /// returns ranks scaled to (0, 1].
-    #[pyo3(signature = (method = "average", ascending = true, pct = false, na_option = "keep"))]
-    pub(crate) fn rank(&self, method: &str, ascending: bool, pct: bool, na_option: &str) -> PyResult<PySeries> {
-        let (method, na) = rank_options(method, na_option)?;
+    #[pyo3(signature = (method = "average", ascending = true, pct = false))]
+    pub(crate) fn rank(&self, method: &str, ascending: bool, pct: bool) -> PyResult<PySeries> {
+        let method = rank_method(method)?;
         // rank is order-based, so it serves any ordered dtype (str lexically,
         // datetime by raw i64) — not the f64 funnel, which loses sub-256ns
         // datetime order. The rank VALUES are always float64 (pandas).
-        col_to_series(&self.inner, self.inner.data().rank_with_na(method, ascending, pct, na).map_err(pyerr)?)
+        col_to_series(&self.inner, self.inner.data().rank(method, ascending, pct).map_err(pyerr)?)
     }
 
     /// Element-wise absolute value (pandas `abs`), dtype-preserving.
@@ -524,19 +598,30 @@ impl PySeries {
                 "where/mask: `cond` must be a boolean Series, got {}", cond.inner.data().dtype()
             )));
         }
-        let values = bool_mask_slice(cond.inner.data())?;
+        let values = cond.inner.data();
         if values.len() != self.inner.len() {
             return Err(PyValueError::new_err(format!(
                 "Array conditional must be same shape as self ({} != {})", values.len(), self.inner.len()
             )));
         }
         require_aligned(self.inner.index(), cond.inner.index())?;
-        self.apply_fill(Keep::Condition { values, keep_on_true }, other)
+        let keep = Keep::Condition { values, keep_on_true };
+        let other = other.filter(|_| needs_replacement(values, keep_on_true));
+        self.apply_fill(keep, other)
     }
 
     fn apply_fill(&self, keep: Keep<'_>, other: Option<&Bound<'_, PyAny>>) -> PyResult<PySeries> {
         let fill = Fill::of(other, &self.inner)?;
         col_to_series(&self.inner, fill.apply_keep(self.inner.data(), keep)?)
+    }
+
+    fn cumulative(
+        &self, operation: volas_core::Reduction, options: volas_core::ReductionOptions,
+    ) -> PyResult<PySeries> {
+        let result = crate::reduction::cumulative(
+            self.inner.data(), operation, options, &mut MemoryBudget::host_default(),
+        )?;
+        col_to_series(&self.inner, result)
     }
 
     fn math_transform(&self, map: impl Fn(f64) -> f64) -> PyResult<PySeries> {

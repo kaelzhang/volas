@@ -168,7 +168,7 @@
             vec![
                 Column::i64_masked(vec![1, 0, 3], crate::Validity::from_valid_iter(3, [true, false, true]).unwrap()),
                 Column::bool_masked(vec![true, false, false], crate::Validity::from_valid_iter(3, [true, false, true]).unwrap()),
-                Column::datetime(vec![100, i64::MIN, 300]),
+                { let values = vec![100, i64::MIN, 300]; let valid = crate::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() },
             ],
             None,
         )
@@ -189,7 +189,7 @@
         let df = DataFrame::new(
             vec!["t".into(), "n".into(), "i32".into(), "b".into(), "f".into(), "f32".into(), "s".into()],
             vec![
-                Column::datetime(vec![123, i64::MIN]),
+                { let values = vec![123, i64::MIN]; let valid = crate::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() },
                 Column::i64(vec![big, -7]),
                 Column::i32(vec![5, -6]),
                 Column::bool(vec![true, false]),
@@ -694,7 +694,7 @@
             .write_one(0, &[0], &Column::str(vec!["x".into()]))
             .is_err());
         assert!(df
-            .write_one(1, &[0], &Column::datetime(vec![123]))
+            .write_one(1, &[0], &Column::datetime(vec![123]).unwrap())
             .is_err());
     }
 
@@ -706,7 +706,7 @@
                 Column::f64(vec![1.0, 2.0, 3.0]),
                 Column::bool(vec![true, false, true]),
                 Column::str(vec!["a".into(), "b".into(), "c".into()]),
-                Column::datetime(vec![10, 20, 30]),
+                Column::datetime(vec![10, 20, 30]).unwrap(),
             ],
             None,
         )
@@ -720,7 +720,7 @@
             .unwrap(); // Bool <- Bool
         df.write_one(2, &[0], &Column::str(vec!["z".into()]))
             .unwrap(); // Str <- Str
-        df.write_one(3, &[2], &Column::datetime(vec![99]))
+        df.write_one(3, &[2], &Column::datetime(vec![99]).unwrap())
             .unwrap(); // Datetime <- Datetime
         assert_eq!(df.columns()[0].as_f64().unwrap()[1], 7.0);
         assert_eq!(df.columns()[3].as_datetime().unwrap()[2], 99);

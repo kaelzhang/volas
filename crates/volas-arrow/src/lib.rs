@@ -4,9 +4,9 @@
 //! the Python layer composes this bridge with the C-Data interface.
 //!
 //! ## Ownership contract
-//! Arrow data is immutable. Imports borrow matching numeric / dense ns-datetime
-//! data by default; a `*_with` import given [`ImportOptions`] with `copy: true` takes
-//! an owned snapshot. The precondition is that the producer and every alias never
+//! Arrow data is immutable. Imports borrow matching numeric and nanosecond datetime
+//! buffers by default and rebuild validity as needed. An import with
+//! [`ImportOptions::copy`] set takes an owned snapshot. The precondition is that the producer and every alias never
 //! write borrowed memory again while any imported column or view survives.
 //! Conversion layouts still copy. Exports share read-only data buffers; bool and
 //! validity are repacked.
@@ -119,7 +119,7 @@ mod tests {
         assert_eq!(arr.null_count(), 0);
         assert_eq!(arr.as_primitive::<Float64Type>().values().as_ptr(), src_ptr); // export shares
         let arrow_ptr = arr.as_primitive::<Float64Type>().values().as_ptr();
-        let back = column_from_arrow_with(&arr, ImportOptions { copy: false, max_bytes: None }).unwrap();
+        let back = column_from_arrow_with(&arr, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: false, max_bytes: None }).unwrap();
         assert_eq!(back.as_f64().unwrap().as_ptr(), arrow_ptr); // import borrows
         assert_eq!(back.as_f64().unwrap(), &[1.0, 2.0, 3.0]);
     }
@@ -142,13 +142,13 @@ mod tests {
         let f32 = column_to_arrow(&Column::f32(vec![1.5, f32::NAN])).unwrap();
         assert_eq!(f32.null_count(), 1);
         match column_from_arrow(&f32).unwrap().view() {
-            ColumnView::F32(b) => assert!(b[1].is_nan() && b[0] == 1.5),
+            ColumnView::F32(b, _) => assert!(b[1].is_nan() && b[0] == 1.5),
             _ => unreachable!(), // LCOV_EXCL_LINE
         }
         // a dense (null-free) f32 imports via the borrow branch
         let dense_f32: ArrayRef = Arc::new(arrow_array::Float32Array::from(vec![1.0f32, 2.0]));
         match column_from_arrow(&dense_f32).unwrap().view() {
-            ColumnView::F32(b) => assert_eq!(&b[..], &[1.0, 2.0]),
+            ColumnView::F32(b, _) => assert_eq!(&b[..], &[1.0, 2.0]),
             _ => unreachable!(), // LCOV_EXCL_LINE
         }
     }
@@ -164,7 +164,7 @@ mod tests {
         let exported = column_to_arrow(&dense).unwrap();
         let arrow_ptr = exported.as_primitive::<Int64Type>().values().as_ptr();
         assert_eq!(dense.as_i64().unwrap().as_ptr(), arrow_ptr);
-        assert_eq!(column_from_arrow_with(&exported, ImportOptions { copy: false, max_bytes: None }).unwrap().as_i64().unwrap().as_ptr(), arrow_ptr);
+        assert_eq!(column_from_arrow_with(&exported, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: false, max_bytes: None }).unwrap().as_i64().unwrap().as_ptr(), arrow_ptr);
     }
 
     #[test]
@@ -187,7 +187,7 @@ mod tests {
 
     #[test]
     fn datetime_nat_roundtrips() {
-        let col = Column::datetime(vec![1_000, i64::MIN, 3_000]);
+        let col = { let values = vec![1_000, i64::MIN, 3_000]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() };
         let arr = column_to_arrow(&col).unwrap();
         assert_eq!(arr.null_count(), 1);
         // a column's instants are UTC, and the exported type says so
@@ -229,7 +229,7 @@ mod tests {
         let b: ArrayRef = Arc::new(BooleanArray::from(vec![Some(true), None]));
         assert_eq!(column_from_arrow(&b).unwrap(), Column::bool_with(vec![true, false], na_at(2, &[1])).unwrap());
         let ts: ArrayRef = Arc::new(TimestampNanosecondArray::from(vec![Some(5), None]));
-        assert_eq!(column_from_arrow(&ts).unwrap(), Column::datetime(vec![5, i64::MIN]));
+        assert_eq!(column_from_arrow(&ts).unwrap(), { let values = vec![5, i64::MIN]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() });
     }
 
     #[test]
@@ -364,7 +364,7 @@ mod tests {
         // a typeless `Null` column carries no dtype → an all-NA f64 column.
         let nulls: ArrayRef = Arc::new(NullArray::new(3));
         match column_from_arrow(&nulls).unwrap().view() {
-            ColumnView::F64(b) => assert!(b.len() == 3 && b.iter().all(|x| x.is_nan())),
+            ColumnView::F64(b, _) => assert!(b.len() == 3 && b.iter().all(|x| x.is_nan())),
             _ => unreachable!(), // LCOV_EXCL_LINE
         }
     }
@@ -376,13 +376,13 @@ mod tests {
         let d32: ArrayRef = Arc::new(Date32Array::from(vec![Some(1), None]));
         assert_eq!(
             column_from_arrow(&d32).unwrap(),
-            Column::datetime(vec![86_400_000_000_000, i64::MIN])
+            { let values = vec![86_400_000_000_000, i64::MIN]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }
         );
         // Date64 = ms since epoch: 2 ms -> 2_000_000 ns
         let d64: ArrayRef = Arc::new(Date64Array::from(vec![Some(2), None]));
         assert_eq!(
             column_from_arrow(&d64).unwrap(),
-            Column::datetime(vec![2_000_000, i64::MIN])
+            { let values = vec![2_000_000, i64::MIN]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }
         );
     }
 
@@ -414,14 +414,14 @@ mod tests {
             Column::i64_with(vec![10, 0, 30], na_at(3, &[1])).unwrap(),
             Column::bool_with(vec![true, false, true], na_at(3, &[2])).unwrap(),
             Column::str_with(vec!["a".into(), "".into(), "cd".into()], na_at(3, &[1])).unwrap(),
-            Column::datetime(vec![1_000, i64::MIN, 3_000]),
+            { let values = vec![1_000, i64::MIN, 3_000]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() },
         ];
         for col in &cols {
             let (array, schema) = column_to_c_data(col).unwrap();
             // SAFETY: `array`/`schema` are a fresh, valid C-Data pair from `to_ffi`.
             let back = unsafe { column_from_c_data(array, &schema).unwrap() };
             // floats carry NaN, which `!=` itself — compare via dtype + null structure there
-            if matches!(col.view(), ColumnView::F64(_)) {
+            if matches!(col.view(), ColumnView::F64(_, _)) {
                 assert!(back.as_f64().unwrap()[1].is_nan());
                 assert_eq!(back.as_f64().unwrap()[0], 1.0);
             } else {
@@ -488,7 +488,7 @@ mod tests {
         // are still shared end to end (no copy was inserted anywhere).
         let src: ArrayRef = Arc::new(Int64Array::from(vec![11, 22, 33]));
         let src_ptr = src.as_primitive::<Int64Type>().values().as_ptr();
-        let borrowed = column_from_arrow_with(&src, ImportOptions { copy: false, max_bytes: None }).unwrap();
+        let borrowed = column_from_arrow_with(&src, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: false, max_bytes: None }).unwrap();
         let reexported = column_to_arrow(&borrowed).unwrap();
         assert_eq!(reexported.as_primitive::<Int64Type>().values().as_ptr(), src_ptr);
     }
@@ -497,14 +497,14 @@ mod tests {
     fn f32_roundtrip_is_zero_copy() {
         let col = Column::f32(vec![1.5, f32::NAN, 3.5]);
         let src = match col.view() {
-            ColumnView::F32(b) => b.as_ptr(),
+            ColumnView::F32(b, _) => b.as_ptr(),
             _ => unreachable!(), // LCOV_EXCL_LINE
         };
         let arr = column_to_arrow(&col).unwrap();
         assert_eq!(arr.as_primitive::<arrow_array::types::Float32Type>().values().as_ptr(), src);
         let back = column_from_arrow(&arr).unwrap();
         match back.view() {
-            ColumnView::F32(b) => {
+            ColumnView::F32(b, _) => {
                 assert_eq!(b[0], 1.5);
                 assert!(b[1].is_nan());
             }
@@ -513,7 +513,7 @@ mod tests {
         // an external f32 null bitmap collapses to NaN
         let ext: ArrayRef = Arc::new(arrow_array::Float32Array::from(vec![Some(2.0), None]));
         match column_from_arrow(&ext).unwrap().view() {
-            ColumnView::F32(b) => assert!(b[1].is_nan()),
+            ColumnView::F32(b, _) => assert!(b[1].is_nan()),
             _ => unreachable!(), // LCOV_EXCL_LINE
         }
     }
@@ -539,11 +539,11 @@ mod tests {
             TimestampMicrosecondArray, TimestampMillisecondArray, TimestampSecondArray,
         };
         let us: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![Some(2), None]));
-        assert_eq!(column_from_arrow(&us).unwrap(), Column::datetime(vec![2_000, i64::MIN]));
+        assert_eq!(column_from_arrow(&us).unwrap(), { let values = vec![2_000, i64::MIN]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() });
         let ms: ArrayRef = Arc::new(TimestampMillisecondArray::from(vec![Some(3), None]));
-        assert_eq!(column_from_arrow(&ms).unwrap(), Column::datetime(vec![3_000_000, i64::MIN]));
+        assert_eq!(column_from_arrow(&ms).unwrap(), { let values = vec![3_000_000, i64::MIN]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() });
         let s: ArrayRef = Arc::new(TimestampSecondArray::from(vec![Some(4), None]));
-        assert_eq!(column_from_arrow(&s).unwrap(), Column::datetime(vec![4_000_000_000, i64::MIN]));
+        assert_eq!(column_from_arrow(&s).unwrap(), { let values = vec![4_000_000_000, i64::MIN]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() });
     }
 
     #[test]
@@ -552,7 +552,7 @@ mod tests {
         // 10^10 s · 10^9 (s→ns) overflows i64: an import error, never a silent NaT
         // (a missing cell the source never had) nor a wrapped instant.
         let ok: ArrayRef = Arc::new(TimestampSecondArray::from(vec![1_000_i64]));
-        assert_eq!(column_from_arrow(&ok).unwrap(), Column::datetime(vec![1_000_000_000_000]));
+        assert_eq!(column_from_arrow(&ok).unwrap(), Column::datetime(vec![1_000_000_000_000]).unwrap());
         let out: Vec<ArrayRef> = vec![
             Arc::new(TimestampSecondArray::from(vec![1_000_i64, 10_000_000_000_i64])),
             Arc::new(Date32Array::from(vec![i32::MAX])),
@@ -573,7 +573,7 @@ mod tests {
             Column::f64(vec![]),
             Column::i64_with(vec![], Validity::dense()).unwrap(),
             Column::str_with(vec![], Validity::dense()).unwrap(),
-            Column::datetime(vec![]),
+            Column::datetime(vec![]).unwrap(),
         ] {
             assert_eq!(column_from_arrow(&column_to_arrow(&col).unwrap()).unwrap(), col);
         }

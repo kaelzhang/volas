@@ -1,7 +1,7 @@
 # Missing values and exact window sums
 
 How every built-in indicator (see [INDICATORS.md](https://github.com/kaelzhang/volas/blob/main/INDICATORS.md))
-treats its input data: what a missing (NaN or infinite) input does to the outputs, how
+treats its input data: how missing cells and valid NaN affect the outputs, how
 sliding sums stay exact over any history, and how variances and correlations are taken.
 These rules hold on every path that computes an indicator: a full computation, a resume
 from carried state, a live append, a `time_frame` frame's forming bar and a bounded
@@ -60,13 +60,10 @@ Keep the absolute positions used by a kernel within `usize`. A batch pass
 that cannot represent a needed position yields NaNs without publishing a
 checkpoint. A scalar or resumed position must also fit the supplied slices.
 
-`volas_directive::exec::execute_resume_step` takes a reusable
-`ResumeScratch` after its `next` argument. Create one with
-`ResumeScratch::default()` and reuse it across rows. The step stages the
-new state there and writes `next` only when it succeeds, so `next` is
-unchanged on `None`, including when a later node or the final expression
-in a chain declines. The workspace grows only when a state is longer than
-any it staged before, so a reused workspace makes the step allocation-free.
+Use `volas_directive::exec::execute_resume` with a one-row range to resume a
+single row. Compare the returned column's validity separately from the bits of
+its valid numerical values. When a carried state is refused, recompute from
+the required source history.
 
 A marked batch pass can publish states before the first complete window,
 including the state before the first value of SUM, variance, BETA, IMI, CCI and
@@ -77,75 +74,44 @@ ignore zero. The pass ignores row counts beyond its input.
 
 ## Missing and non-finite inputs
 
-NaN and both infinity signs are missing computation inputs. A missing row affects
-only the outputs whose definition reads it:
+A complete bar has valid cells in every input that the indicator reads. An
+incomplete bar is a gap, and outputs during warm-up are NA. Positive and negative
+infinity are valid values and participate in IEEE arithmetic. Use `isfinite()`
+to select only finite cells before feeding a computation.
 
-- An indicator over a **finite window** (a moving average, a rolling sum / variance /
-  regression, an oscillator built from windowed sums, …) outputs NaN for a window
-  holding a missing row. Once that row has left the window, every output is exactly
-  what clean data gives. This holds for every finite-window reduction, not only sums:
-  a highest / lowest value and its position (`hhv`, `llv`, `donchian`, `midpoint`,
-  `maxindex`, `aroon`, `willr`, `rsv`, `stoch`, `mike`, `ichimoku`, …) and a count
-  (`psy`) are NaN while their window holds a missing input — they never step over it. A per-row
-  term that reads a missing input is missing too, whatever its formula would make of
-  it: a true range (`tr`, and so `chop`, `vortex`, `ultosc`), a signed money flow
-  (`mfi`), an up / down split (`vr`, `psy`), a clamped difference (`brar.br`), a rate
-  of change over a zero base (`roc`, `rocp`, `rocr`, `rocr100` give `0` over a zero
-  base only for a present value), and a missing `mavp` period. A highest / lowest value
-  that is zero is `+0.0`, whichever signed zero the window holds, so a later missing
-  value never changes an earlier extremum, not even the sign of a zero.
-- A **candlestick pattern** (`cdl.<pattern>`) reads whole candles: a bar whose open,
-  high, low or close is missing or infinite is a missing candle, and every pattern is
-  NaN on the bars whose lookback holds it — its own bars and the bars its body / range
-  averages cover — and what clean data gives once it has left (bit for bit: the
-  averages are exact window sums, see [Exact window sums](#exact-window-sums)). TA-Lib
-  slides those averages as plain running totals, so one bad candle changes every later
-  decision. A present no-pattern signal is `+0.0`, matching TA-Lib's integer
-  zero code; the candle's direction applies only to a nonzero signal.
-- A **leading run of missing rows** is not data: every indicator treats the series as
-  starting after it, so a series with a missing head matches the same series started
-  later.
-- A **recursive** indicator (the EMA family and its cascades — DEMA / TEMA / T3 /
-  TRIX / MACD —, Wilder smoothing — RSI / ATR / ADX / CMO —, cumulative lines such as
-  OBV / AD / PVT / NVI / PVI / WAD / ASI, KAMA, SAR, Supertrend, Keltner, TSI, KDJ,
-  Connors RSI, the Hilbert transform and MAMA, and any command whose MA-type argument
-  selects a recursive average) skips a missing row: a row where **any** of its inputs is non-finite
-  outputs NaN, and the recursion continues from the last complete row as if that row
-  did not exist. Its output equals the indicator run on the series with those rows
-  deleted, NaN put back at their positions. The live paths follow the same rule — an
-  append, the forming bar of a `time_frame` frame and a period rollover all leave the
-  carried state at the last complete row when a new bar is missing.
-  This diverges from TA-Lib, which carries a NaN into every
-  later output of a recursive indicator.
+- **Technical windows** default to `window_basis="observations"`. They take the
+  last requested number of participating observations and emit NA on gaps. With
+  `window_basis="rows"`, the window advances at every row.
+- **Recursive indicators** default to `ignore_na=True`. A gap emits NA and
+  leaves the recurrence at its previous observation. With `ignore_na=False`,
+  the decay accounts for elapsed row positions. The EMA seed still uses an
+  SMA over observations.
+- **Valid NaN** is governed by `nan_policy`. The default `"propagate"` produces
+  valid NaN while a finite window reads it and can poison a recursive state.
+  `"omit"` treats it as a gap. `"raise"` raises `ValueError` for a participating
+  input NaN. NaN produced by arithmetic is a valid output and follows the
+  input rules of the next operation that reads it.
+- **Generic windows** use row positions. `min_periods` gates window availability,
+  and `min_count` gates reduction participation. `rolling` and `expanding` expose
+  `skipna` and `nan_policy`. The EWM factories default to `ignore_na=False`
+  and also expose `nan_policy`.
 
-The pandas-style `rolling` / `expanding` / `ewm` APIs skip non-finite inputs and
-count finite observations toward `min_periods`. The rule ends there: a whole-column
-reduction — `Series.sum()` / `mean()` / `var()` / `std()` / `cov()` / `corr()`, the
-`DataFrame` reductions and `DataFrame.cov()` / `corr()` — skips NaN only and keeps
-`±inf` as a value, as pandas does (`sum` is `inf`; `var`, `cov` and `corr` of a column
-holding one are `nan`). Element-wise column arithmetic and
-comparisons keep IEEE behavior (`close * 2` can remain infinite); the separate
-[cumulation aggregation rule](cumulation.md#cumulation-and-datetimeindex) is unchanged.
-
-The missing-input rule applies at computation boundaries. Arithmetic terms produced
-inside one indicator keep IEEE behavior: for example, Mass Index can form an infinite
-EMA ratio from finite subnormal ranges when its denominator underflows to zero. Its
-rolling ratio sum publishes that infinity and recovers when it leaves the window;
-batch, captured-state, and single-row continuation use the same exact slide. An output
-passed as an explicit input to another indicator or moving-average stage follows the
-missing-input rule again.
+For `[1., 2., NA, 4., 5.]`, a two-row rolling mean returns
+`[NA, 1.5, NA, NA, 4.5]`. The default technical `ma:2` returns
+`[NA, 1.5, NA, 3.0, 4.5]`. At the fourth row, the generic window
+contains `[NA, 4.]` and the technical window contains `[2., 4.]`.
 
 ## True range and period-one smoothing
 
 True range follows [TA-Lib's comparison order](https://github.com/TA-Lib/ta-lib/blob/v0.6.4/src/ta_func/ta_TRANGE.c):
 start with `high − low`, compare `abs(previous_close − high)`, then compare
 `abs(previous_close − low)`, replacing the range only on a strictly greater value.
-Ties keep the initial range's zero sign. A non-finite input makes the whole term
-missing under the input rule above, before a comparison can produce a value.
+Ties keep the initial range's zero sign. Gaps and valid NaN use the input
+policy above before the term is evaluated.
 
 ATR seeds from the first `period` true ranges after the first complete price bar.
 At period 1 there is no smoothing: `atr:1` is the current true range and `smma:1`
-is the current input on complete rows; a non-finite price row is skipped as above.
+is the current input on complete rows.
 NATR uses this same ATR; its documented period-1
 normalization remains `TR/close·100`. The period-1 directional sums likewise use
 the current movement; a direction with no movement has DI zero without dividing by
@@ -172,7 +138,7 @@ detects the step whose error it could not hold — two outliers of different mag
 in one window, such as `1e35` and `1e20` beside ordinary prices — and then re-sums the
 window exactly. So a window's value
 is that of its own rows, however long the history and whatever has left it: after
-`close = [1e20, 1, 2, 3, 4, 5]`, `ma:2` is `[nan, 5e19, 1.5, 2.5, 3.5, 4.5]`; after
+`close = [1e20, 1, 2, 3, 4, 5]`, `ma:2` is `[NA, 5e19, 1.5, 2.5, 3.5, 4.5]`; after
 `[1.1, 1e35, 1e20, 1.3, 2.7, 3.1, 4.9]`, `sum:4` at the last row is `12.0`; a flat
 window's `stddev` is exactly `0` and its `ma` exactly its value, after any history.
 TA-Lib's plain running sums give `[nan, 5e19, 1, 2, 3, 4]` for the first example (every
@@ -299,8 +265,8 @@ The window API
 and the whole-column `var` / `std` / `sem` / `skew` / `kurt` / `cov` / `corr`
 follow the same rule for finite inputs. Whole-column covariance retains each
 deviation product's exponent and divides the accumulated result by the degrees of
-freedom before restoring float64. Whole-column variance and covariance skip NaN and
-return NaN when a retained input is infinite.
+freedom before restoring float64. Whole-column variance and covariance
+apply the reduction NaN policy. A participating infinity yields valid NaN.
 
 Directive windows recover when the product used to centre a moment overflows,
 even if the accumulated sums fit in float64. Two identical nonconstant return

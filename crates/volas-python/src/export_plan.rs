@@ -278,8 +278,12 @@ pub(crate) enum SeriesExport {
     NumpyDtype,
     /// `to_pandas()`.
     Pandas,
-    /// `to_pandas(dtype_backend='numpy_nullable')`.
-    PandasNullable,
+    /// The explicit NumPy-backed pandas export.
+    PandasNumpy,
+    /// The Arrow-backed pandas export.
+    PandasArrow,
+    /// NumPy values and their missing mask.
+    Masked,
 }
 
 impl Catalog for SeriesExport {
@@ -292,7 +296,9 @@ impl Catalog for SeriesExport {
         Self::Index,
         Self::NumpyDtype,
         Self::Pandas,
-        Self::PandasNullable,
+        Self::PandasNumpy,
+        Self::PandasArrow,
+        Self::Masked,
     ];
 
     fn name(self) -> &'static str {
@@ -305,7 +311,9 @@ impl Catalog for SeriesExport {
             Self::Index => "index",
             Self::NumpyDtype => "to_numpy_dtype",
             Self::Pandas => "to_pandas",
-            Self::PandasNullable => "to_pandas_nullable",
+            Self::PandasNumpy => "to_pandas_numpy",
+            Self::PandasArrow => "to_pandas_arrow",
+            Self::Masked => "to_masked_array",
         }
     }
 
@@ -338,8 +346,12 @@ pub(crate) enum FrameExport {
     ExecDtype,
     /// `to_pandas()`.
     Pandas,
-    /// `to_pandas(dtype_backend='numpy_nullable')`.
-    PandasNullable,
+    /// The explicit NumPy-backed pandas export.
+    PandasNumpy,
+    /// The Arrow-backed pandas export.
+    PandasArrow,
+    /// NumPy values and their missing mask.
+    Masked,
 }
 
 impl Catalog for FrameExport {
@@ -352,7 +364,9 @@ impl Catalog for FrameExport {
         Self::NumpyDtype,
         Self::ExecDtype,
         Self::Pandas,
-        Self::PandasNullable,
+        Self::PandasNumpy,
+        Self::PandasArrow,
+        Self::Masked,
     ];
 
     fn name(self) -> &'static str {
@@ -365,12 +379,14 @@ impl Catalog for FrameExport {
             Self::NumpyDtype => "to_numpy_dtype",
             Self::ExecDtype => "exec_dtype",
             Self::Pandas => "to_pandas",
-            Self::PandasNullable => "to_pandas_nullable",
+            Self::PandasNumpy => "to_pandas_numpy",
+            Self::PandasArrow => "to_pandas_arrow",
+            Self::Masked => "to_masked_array",
         }
     }
 
     fn fills(self) -> bool {
-        !matches!(self, Self::Index | Self::Pandas | Self::PandasNullable)
+        !matches!(self, Self::Index | Self::Pandas | Self::PandasNumpy | Self::PandasArrow | Self::Masked)
     }
 
     fn typed(self) -> bool {
@@ -381,24 +397,30 @@ impl Catalog for FrameExport {
 /// A Row's exports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RowExport {
-    /// `to_numpy()`.
     Numpy,
-    /// `to_dict()`.
+    NumpyObject,
+    NumpyDtype,
     Dict,
 }
 
 impl Catalog for RowExport {
-    const ALL: &'static [Self] = &[Self::Numpy, Self::Dict];
+    const ALL: &'static [Self] = &[Self::Numpy, Self::NumpyObject, Self::NumpyDtype, Self::Dict];
 
     fn name(self) -> &'static str {
         match self {
             Self::Numpy => "to_numpy",
+            Self::NumpyObject => "to_numpy_object",
+            Self::NumpyDtype => "to_numpy_dtype",
             Self::Dict => "to_dict",
         }
     }
 
     fn fills(self) -> bool {
-        false
+        self != Self::Dict
+    }
+
+    fn typed(self) -> bool {
+        self == Self::NumpyDtype
     }
 }
 
@@ -460,13 +482,13 @@ mod tests {
     fn every_export_is_named_by_its_catalog() {
         assert_eq!(
             SeriesExport::names(),
-            ["to_list", "items", "to_dict", "to_numpy", "to_numpy_object", "index", "to_numpy_dtype", "to_pandas", "to_pandas_nullable"]
+            ["to_list", "items", "to_dict", "to_numpy", "to_numpy_object", "index", "to_numpy_dtype", "to_pandas", "to_pandas_numpy", "to_pandas_arrow", "to_masked_array"]
         );
         assert_eq!(
             FrameExport::names(),
-            ["to_numpy", "to_numpy_object", "index", "exec", "exec_object", "to_numpy_dtype", "exec_dtype", "to_pandas", "to_pandas_nullable"]
+            ["to_numpy", "to_numpy_object", "index", "exec", "exec_object", "to_numpy_dtype", "exec_dtype", "to_pandas", "to_pandas_numpy", "to_pandas_arrow", "to_masked_array"]
         );
-        assert_eq!(RowExport::names(), ["to_numpy", "to_dict"]);
+        assert_eq!(RowExport::names(), ["to_numpy", "to_numpy_object", "to_numpy_dtype", "to_dict"]);
         assert_eq!(SeriesExport::named("to_numpy", true).unwrap(), SeriesExport::Numpy);
         assert_eq!(FrameExport::named("exec_object", true).unwrap(), FrameExport::ExecObject);
         assert_eq!(FrameExport::requested("exec_dtype", true, true).unwrap(), FrameExport::ExecDtype);

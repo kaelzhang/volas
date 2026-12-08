@@ -104,13 +104,13 @@ fn resume_only_prices_storage_it_materializes() {
     ] {
         let raw = frame(ROWS, |i| sparse && i >= CUT && i % 257 == 0 || unseeded && i < CUT - 4);
         let node = parse(expression).unwrap();
-        let seed = initial_state(&raw, &node, CUT).unwrap().unwrap();
+        let seed = initial_state(&raw, &node, CUT, Default::default()).unwrap().unwrap();
         let original = bits(&seed);
         let trim = if unseeded { CUT - 7 } else { 0 };
         let input = raw.slice_data(trim, ROWS).unwrap();
         let from = CUT - trim;
-        let expected = execute(&raw, &node).unwrap();
-        let expected_state = initial_state(&raw, &node, ROWS).unwrap().unwrap();
+        let expected = execute(&raw, &node, Default::default()).unwrap();
+        let expected_state = initial_state(&raw, &node, ROWS, Default::default()).unwrap().unwrap();
         let run = |cap| {
             let mut budget = MemoryBudget::with_cap(Some(cap));
             let result = execute_resume_in(&input, &node, &seed, from..input.height(), 0, &mut budget);
@@ -141,31 +141,36 @@ fn dispatch_and_capture_use_the_inspected_workspace() {
     let data = frame(4096, |_| false);
     let input = data.column("close").unwrap().as_f64().unwrap();
     let node = parse("median:37").unwrap();
-    let plan = WindowMetric::Median.plan_f64(input, 37, 37).unwrap();
-    let bytes = u64::try_from(plan.peak_bytes()).unwrap();
-    let mut admission = volas_core::MaterializationPlan::new("direct window", input.len());
-    let slot = admission.push_workspace(0, plan.peak_bytes());
-    let mut admitted = admission.admit(&mut MemoryBudget::with_cap(Some(bytes))).unwrap();
-    let workspace = admitted.workspace(slot).unwrap();
-    admitted.finish();
-    let direct = plan.run(input, &workspace, 0).unwrap();
-    let run = |cap| execute_with_resident(&data, &node, (volas_core::host_memory() - cap) as u128);
-    assert_eq!(bits(run(bytes).unwrap().as_f64().unwrap()), bits(&direct));
+    let source = data.column("close").unwrap();
+    let request = volas_compute::window::WindowRequest::Trailing {
+        window: 37, min_periods: 37, center: false, metric: WindowMetric::Median,
+        options: Default::default(),
+    };
+    let bytes = u64::try_from(request.peak_bytes(source, None).unwrap()).unwrap();
+    let direct = request.run(source, None, &mut MemoryBudget::with_cap(Some(bytes))).unwrap();
+    let run = |cap| execute_with_resident(&data, &node, Default::default(), (volas_core::host_memory() - cap) as u128);
+    let result = run(bytes).unwrap();
+    assert_eq!(result.validity_mask(true), direct.validity_mask(true));
+    for row in 0..result.len() {
+        if result.is_valid(row) {
+            assert_eq!(result.get_f64(row).to_bits(), direct.get_f64(row).to_bits(), "row {row}");
+        }
+    }
     assert!(matches!(run(bytes - 1), Err(VolasError::Memory(_))));
 
     for expression in ["sum:20", "ma:20", "vr:14", "cci:14"] {
         let node = parse(expression).unwrap();
         let cap = u64::try_from(DirectiveExecPlan::checkpoint_capture_peak(&data, &node)).unwrap();
         let mut short = MemoryBudget::with_cap(Some(cap - size_of::<f64>() as u64));
-        let (result, heap) = measure(|| execute_with_states_and_anchors_in(&data, &node, &mut short));
+        let (result, heap) = measure(|| execute_with_states_and_anchors_in(&data, &node, Default::default(), &mut short));
         assert!(matches!(result, Err(VolasError::Memory(_))), "{expression}");
         assert_eq!(short.committed(), 0);
         assert!(heap.largest < size_of_val(input));
         let ((output, after, before, anchors), measured) = measure(|| {
-            execute_with_states_and_anchors_in(&data, &node, &mut MemoryBudget::with_cap(Some(cap))).unwrap()
+            execute_with_states_and_anchors_in(&data, &node, Default::default(), &mut MemoryBudget::with_cap(Some(cap))).unwrap()
         });
         assert!(u128::from(cap) * 10 <= measured.peak * 11, "{expression}: planned {cap}, measured {}", measured.peak);
-        assert_eq!(bits(output.as_f64().unwrap()), bits(execute(&data, &node).unwrap().as_f64().unwrap()));
+        assert_eq!(bits(output.as_f64().unwrap()), bits(execute(&data, &node, Default::default()).unwrap().as_f64().unwrap()));
         let width = after.as_ref().unwrap()[0].to_bits();
         assert_eq!(before.unwrap()[0].to_bits(), width);
         assert!(anchors.len() >= 2);
@@ -219,9 +224,9 @@ fn recovery_respects_the_request_during_capture_and_continuation() {
             None,
         ).unwrap();
         let node = parse(expression).unwrap();
-        let expected = execute(&data, &node).unwrap();
+        let expected = execute(&data, &node, Default::default()).unwrap();
         let cut = data.height() - 1;
-        let seed = initial_state(&data, &node, cut).unwrap().unwrap();
+        let seed = initial_state(&data, &node, cut, Default::default()).unwrap().unwrap();
         let original = bits(&seed);
         let resume = |cap| {
             let mut budget = MemoryBudget::with_cap(Some(cap));
@@ -241,7 +246,7 @@ fn recovery_respects_the_request_during_capture_and_continuation() {
 
         let capture = |cap| {
             let mut budget = MemoryBudget::with_cap(Some(cap));
-            let result = execute_with_states_and_anchors_in(&data, &node, &mut budget);
+            let result = execute_with_states_and_anchors_in(&data, &node, Default::default(), &mut budget);
             if result.is_err() { assert_eq!(budget.committed(), 0); }
             result
         };

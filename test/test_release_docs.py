@@ -63,13 +63,17 @@ def test_numeric_path_check_recognizes_removed_statistics_members(text, expected
 
 
 def test_mode_directive_documents_the_full_window_missing_rule():
-    values = volas.DataFrame({"close": [1., 1., float("nan"), 1., 2., 1.]})["mode:3"].to_list()
-    np.testing.assert_equal(values, [np.nan, np.nan, np.nan, np.nan, np.nan, 1.])
+    data = volas.DataFrame({"close": [1., 1., None, 1., 2., 1.]})
+    assert data["mode:3"].to_list() == [volas.NA] * 5 + [1.]
+    nan_data = volas.DataFrame({"close": [1., 1., float("nan"), 1., 2., 1.]})
+    mode_out = nan_data["mode:3"]
+    assert mode_out.isna().to_list() == [True, True, False, False, False, False]
+    assert np.isnan(mode_out.to_numpy()[2:5]).all()
     text = (DOCS / "indicators-tradingview.md").read_text()
     mode = text.split('id="indicator-mode"', 1)[1].split("\n## ", 1)[0]
     body = " ".join(mode.split())
-    assert "Missing cells are ignored" not in body
-    assert re.search(r"window containing a missing value yields `NaN`", body)
+    assert "NA" in body and "NaN" in body
+    assert "position" in body and "observation" in body
     assert "](indicator-inputs.md)" in body
 
 
@@ -100,8 +104,8 @@ def test_migration_guide_covers_breaking_changes(section, details):
     ("Rust directive execution", (
         "`execute_refresh`", "`execute_resume_one`", "`execute_resume_one_node`",
         "`execute_resume_default_series`", "`execute_resume_default_series_one`", "`execute_resume_value`",
-        "`exec::execute_resume_step`", "`&mut ResumeScratch`", "`next`", "`ResumeScratch::default()`",
-        "`exec::execute_resume`", "`end`", "`since`", "`refresh_frame`",
+        "`exec::execute_resume`", "`row..row + 1`", "`since`", "`refresh_frame`",
+        "source-bound checkpoint", "memory budget", "nullable column",
     )),
     ("Raw input extents and continuation outputs", (
         "unequal input lengths", "empty output", "`tr_at`", "`stoch_fastk_at`", "`NaN`",
@@ -122,7 +126,7 @@ def test_migration_guide_covers_breaking_changes(section, details):
     ("Command and subcommand spelling", (
         "`MACD.SIGNAL`", "`macd.signal`", "ASCII", "Column names remain case-sensitive",
     )),
-], ids=["raw-option", "directive-scratch", "raw-extents", "computed-result", "lossless-join", "index-name", "subcommand-case"])
+], ids=["raw-option", "directive-range", "raw-extents", "computed-result", "lossless-join", "index-name", "subcommand-case"])
 def test_migration_guide_describes_current_rust_continuation_calls(area, details):
     migration = (DOCS / "migration-3-to-4.md").read_text()
     row = next((line for line in migration.splitlines() if line.startswith(f"| {area} |")), "")

@@ -132,6 +132,7 @@ impl<T: Element + Clone> Buffer<T> {
             values.truncate(end - start);
         });
         debug_assert!(compacted.is_some(), "compact_in_place requires a sole owner");
+        self.forget_valid_float_facts();
         self.nan.set(if nan == NO_NAN { NO_NAN } else { UNKNOWN });
         self.input.set(input);
     }

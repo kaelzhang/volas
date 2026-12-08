@@ -22,14 +22,14 @@ fn homogeneous_arithmetic_keeps_every_float_bit() {
     let af: Vec<_> = pairs32.iter().map(|p| f32::from_bits(p.0)).collect();
     let bf: Vec<_> = pairs32.iter().map(|p| f32::from_bits(p.1)).collect();
     for op in [BinOp::Add, BinOp::Sub, BinOp::Mul] {
-        let want = binary_kernel(a.len(), a.iter().copied().zip(b.iter().copied()), op, &Validity::dense()).unwrap();
+        let want = binary_kernel(a.len(), |i| (a[i], b[i]), op, &Validity::dense()).unwrap();
         let out = Column::f64(a.clone()).binary(&Column::f64(b.clone()), op).unwrap();
         assert_eq!(out.dtype(), DType::F64);
         assert_eq!(out.as_f64().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
-        let want = binary_kernel(af.len(), af.iter().copied().zip(bf.iter().copied()), op, &Validity::dense()).unwrap();
+        let want = binary_kernel(af.len(), |i| (af[i], bf[i]), op, &Validity::dense()).unwrap();
         let out = Column::f32(af.clone()).binary(&Column::f32(bf.clone()), op).unwrap();
         assert_eq!(out.dtype(), DType::F32);
-        assert_eq!(match &out { Column { data: ColumnData::F32(v) } => v.iter(), _ => unreachable!() }.map(|v| v.to_bits()).collect::<Vec<_>>(), want.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        assert_eq!(match &out { Column { data: ColumnData::F32(v, _) } => v.iter(), _ => unreachable!() }.map(|v| v.to_bits()).collect::<Vec<_>>(), want.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
     }
     for (a, b) in [(Column::f64(a), Column::f64(b)), (Column::f32(af), Column::f32(bf))] {
         let av = a.to_f64_vec().unwrap(); let bv = b.to_f64_vec().unwrap();

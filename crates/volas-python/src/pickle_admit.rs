@@ -9,13 +9,13 @@ use std::collections::{HashMap, HashSet};
 
 use numpy::{PyArray1, PyArrayMethods, PyReadonlyArray1, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyString};
+use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 use volas_core::{
     datetime::NAT, Column, DType, DataFrame, Index, IndexKind, StrBuffer, StrBufferBuilder, Tz,
     Validity, VolasError,
 };
+use volas_time::AggSpec;
 
-use crate::coerce::parse_dtype;
 use crate::numpy_input::{numpy_bools, numpy_input, Plain};
 use crate::pickle::{entry, malformed, tz_from_state};
 use crate::sequence::{declared_len, sequence_iter, Utf8Counter};
@@ -25,18 +25,19 @@ use crate::{pyerr, TfState};
 /// memory through [`volas_core::admit_bytes`].
 pub(crate) struct PickleBudget {
     used: u128,
+    workspace: u128,
 }
 
 impl PickleBudget {
     pub(crate) fn new() -> Self {
-        Self { used: 0 }
+        Self { used: 0, workspace: 0 }
     }
 
     /// Charge `bytes` for `count` items of `storage`, refusing past physical memory
     /// before anything is allocated.
     pub(crate) fn charge(&mut self, count: usize, bytes: u128, storage: &str) -> PyResult<()> {
         let total = self.used.saturating_add(bytes);
-        volas_core::admit_bytes(count, total, storage).map_err(pyerr)?;
+        volas_core::admit_bytes(count, total.saturating_add(self.workspace), storage).map_err(pyerr)?;
         self.used = total;
         Ok(())
     }
@@ -46,6 +47,13 @@ impl PickleBudget {
     pub(crate) fn check_additional(&self, count: usize, bytes: u128, storage: &str) -> PyResult<()> {
         let total = self.used.saturating_add(bytes);
         volas_core::admit_bytes(count, total, storage).map_err(pyerr)
+    }
+
+    /// A backed checkpoint's replay workspace must fit beside the final resident data.
+    pub(crate) fn require_workspace(&mut self, count: usize, bytes: u128, storage: &str) -> PyResult<()> {
+        self.check_additional(count, bytes, storage)?;
+        self.workspace = self.workspace.max(bytes);
+        Ok(())
     }
 }
 
@@ -120,6 +128,47 @@ pub(crate) fn budgeted_str_pairs<'py>(
             Ok(((a, b), len))
         },
     )
+}
+
+fn dtype_from_name(name: &str) -> Option<DType> {
+    DType::ALL.into_iter().find(|dtype| dtype.name() == name)
+}
+
+/// The admitted column dtypes of an empty time frame's zero-row raw seed.
+pub(crate) struct RawSchemaPlan(Vec<DType>);
+
+impl RawSchemaPlan {
+    pub(crate) fn admit(
+        state: &Bound<'_, PyAny>,
+        data_names: &[String],
+        budget: &mut PickleBudget,
+    ) -> PyResult<Self> {
+        let schema = state.cast_exact::<PyList>()?;
+        let wrong_columns = || malformed("raw_schema columns must match the frame's data columns in order");
+        if schema.len() != data_names.len() {
+            return Err(wrong_columns());
+        }
+        let pairs = budgeted_str_pairs(state, "raw_schema", budget)?;
+        if pairs.len() != data_names.len() {
+            return Err(wrong_columns());
+        }
+        let count = pairs.len();
+        let slot = std::mem::size_of::<DType>() + std::mem::size_of::<Column>();
+        budget.charge(count, count as u128 * slot as u128, "raw_schema")?;
+        let dtypes = pairs.iter().zip(data_names).map(|((name, dtype), expected)| {
+            if name.to_str()? != expected.as_str() {
+                return Err(wrong_columns());
+            }
+            dtype_from_name(dtype.to_str()?).ok_or_else(|| malformed("unknown raw_schema dtype"))
+        }).collect::<PyResult<Vec<_>>>()?;
+        Ok(Self(dtypes))
+    }
+
+    pub(crate) fn materialize(self, data_names: Vec<String>, index: &Index) -> PyResult<DataFrame> {
+        let columns = self.0.into_iter().map(|dtype| Column::na_of(dtype, 0))
+            .collect::<volas_core::Result<Vec<_>>>().map_err(pyerr)?;
+        DataFrame::new(data_names, columns, Some(index.clone())).map_err(pyerr)
+    }
 }
 
 /// The bytes of a packed validity bitmap covering `len` cells plus the bool buffer read.
@@ -423,12 +472,36 @@ enum ColumnPayload<'py> {
     Str(StrScan<'py>),
 }
 
+fn admit_column_mask(
+    payload: &ColumnPayload<'_>, na: Option<&Bound<'_, PyAny>>, len: usize,
+) -> PyResult<()> {
+    let mask = na.map(|bits| bits.cast::<PyArray1<bool>>()).transpose()?;
+    let reading = mask.map(|bits| bits.try_readonly()).transpose()?;
+    let missing = |row| {
+        let Some(bits) = mask else { return false };
+        // SAFETY: the bitmap has the checked column length and the live read
+        // borrow above. NumPy bool storage uses one byte per item, potentially
+        // strided. Reading the byte avoids interpreting it as a Rust bool.
+        unsafe { bits.data().cast::<u8>().offset(row as isize * bits.strides()[0]).read() != 0 }
+    };
+    if reading.is_some() && !(0..len).any(&missing) {
+        return Err(malformed("a dense column must omit its NA bitmap"));
+    }
+    if let ColumnPayload::Datetime(values, _) = payload {
+        let view = NumpyView::<i64>::inspect(values)?.ok_or_else(|| malformed("invalid datetime payload"))?;
+        if (0..len).filter(|&row| !missing(row)).any(|row| view.get(row) == NAT) {
+            return Err(malformed("a valid datetime slot contains NaT"));
+        }
+    }
+    Ok(())
+}
+
 /// A pickled column whose dtype, length, validity and memory budget are admitted before
 /// any buffer is copied.
 pub(crate) struct ColumnPlan<'py> {
-    dtype_name: String,
+    dtype_name: &'static str,
     payload: ColumnPayload<'py>,
-    valid: Option<Bound<'py, PyAny>>,
+    na: Option<Bound<'py, PyAny>>,
 }
 
 impl<'py> ColumnPlan<'py> {
@@ -436,15 +509,13 @@ impl<'py> ColumnPlan<'py> {
         state: &Bound<'py, PyAny>,
         budget: &mut PickleBudget,
     ) -> PyResult<Self> {
-        let (dtype_py, values, valid): (Bound<'py, PyString>, Bound<'py, PyAny>, Option<Bound<'py, PyAny>>) =
-            state.extract()?;
-        let dtype_str = dtype_py.to_str()?;
-        let dtype = parse_dtype(dtype_str)?;
-        let dtype_name = dtype_str.to_owned();
-        if valid.is_some() && matches!(dtype, DType::F64 | DType::F32 | DType::Datetime) {
-            return Err(malformed(&format!("a {dtype_name} column carries no validity")));
-        }
-        let what = ValuesOf(&dtype_name);
+        let state = state.cast_exact::<PyTuple>()?;
+        let (dtype_py, values, na): (Bound<'py, PyString>, Bound<'py, PyAny>, Option<Bound<'py, PyAny>>) =
+            state.as_any().extract()?;
+        let dtype = dtype_from_name(dtype_py.to_str()?)
+            .ok_or_else(|| malformed("unknown column dtype"))?;
+        let dtype_name = dtype.name();
+        let what = ValuesOf(dtype_name);
         let (payload, len) = match dtype {
             DType::F64 => {
                 let len = inspect_numeric::<f64>(&values, &what, "float64", budget)?;
@@ -473,20 +544,22 @@ impl<'py> ColumnPlan<'py> {
                 (ColumnPayload::Bool(values, len), len)
             }
             DType::Utf8 => {
+                values.cast_exact::<PyList>()?;
                 let (scan, _) = scan_str_sequence(values, "str values", false, budget)?;
                 let len = scan.len;
                 (ColumnPayload::Str(scan), len)
             }
         };
-        if let Some(bits) = &valid {
+        if let Some(bits) = &na {
             let bits_len = inspect_bools(bits)?
-                .ok_or_else(|| malformed("the validity is not a 1-D bool array"))?;
+                .ok_or_else(|| malformed("the NA bitmap is not a 1-D bool array"))?;
             budget.charge(bits_len, validity_budget_bytes(bits_len), "NumPy values")?;
             if bits_len != len {
-                return Err(malformed(&format!("a validity of {bits_len} cells for {len} values")));
+                return Err(malformed(&format!("an NA bitmap of {bits_len} cells for {len} values")));
             }
         }
-        Ok(ColumnPlan { dtype_name, payload, valid })
+        admit_column_mask(&payload, na.as_ref(), len)?;
+        Ok(ColumnPlan { dtype_name, payload, na })
     }
 
     pub(crate) fn check_height(&self, name: Option<&str>, expected: usize) -> PyResult<()> {
@@ -522,23 +595,29 @@ impl<'py> ColumnPlan<'py> {
 
     pub(crate) fn materialize(self) -> PyResult<Column> {
         let len = self.len();
-        let validity = match self.valid {
+        let validity = match self.na {
             None => Validity::dense(),
             Some(bits) => {
-                let bits = materialize_bools(&bits, len, || "the validity is not a 1-D bool array".into())?;
-                Validity::from_valid_iter(len, bits).map_err(pyerr)?
+                let bits = materialize_bools(&bits, len, || "the NA bitmap is not a 1-D bool array".into())?;
+                let validity = Validity::from_valid_iter(
+                    len, bits.into_iter().map(|missing| !missing),
+                ).map_err(pyerr)?;
+                if !validity.has_nulls() {
+                    return Err(malformed("a dense column must omit its NA bitmap"));
+                }
+                validity
             }
         };
-        let what = ValuesOf(&self.dtype_name);
+        let what = ValuesOf(self.dtype_name);
         match self.payload {
             ColumnPayload::F64(values, len) => {
-                Ok(Column::f64(materialize_plain(&values, len, &what, "float64")?))
+                Column::f64_with(materialize_plain(&values, len, &what, "float64")?, validity).map_err(pyerr)
             }
             ColumnPayload::F32(values, len) => {
-                Ok(Column::f32(materialize_plain(&values, len, &what, "float32")?))
+                Column::f32_with(materialize_plain(&values, len, &what, "float32")?, validity).map_err(pyerr)
             }
             ColumnPayload::Datetime(values, len) => {
-                Ok(Column::datetime(materialize_plain(&values, len, &what, "int64")?))
+                Column::datetime_with(materialize_plain(&values, len, &what, "int64")?, validity).map_err(pyerr)
             }
             ColumnPayload::I64(values, len) => {
                 Column::i64_with(materialize_plain(&values, len, &what, "int64")?, validity).map_err(pyerr)
@@ -701,6 +780,8 @@ impl<'py> IndexPlan<'py> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn admit_open_timestamps(
         &self,
+        tf: &TfState,
+        spec: &AggSpec,
         data_names: &[String],
         data_dtypes: &[DType],
         main_tz: &Tz,
@@ -714,13 +795,13 @@ impl<'py> IndexPlan<'py> {
                 let view = NumpyView::<i64>::inspect(array)?
                     .ok_or_else(|| malformed("the index labels are not a 1-D int64 array"))?;
                 require_unchanged(view.len(), *len)?;
-                TfState::admit_restored_open_meta(
-                    data_names, data_dtypes, main_tz, time_frame, forming,
+                tf.admit_restored_open_meta(
+                    spec, data_names, data_dtypes, main_tz, time_frame, forming,
                     open_names, open_dtypes, Some(tz), view.iter(),
                 )
             }
-            _ => TfState::admit_restored_open_meta(
-                data_names, data_dtypes, main_tz, time_frame, forming,
+            _ => tf.admit_restored_open_meta(
+                spec, data_names, data_dtypes, main_tz, time_frame, forming,
                 open_names, open_dtypes, None, std::iter::empty(),
             ),
         }
@@ -834,6 +915,8 @@ impl<'py> FramePlan<'py> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn admit_open(
         state: &Bound<'py, PyDict>,
+        tf: &TfState,
+        spec: &AggSpec,
         data_names: &[String],
         data_dtypes: &[DType],
         main_tz: &Tz,
@@ -844,7 +927,7 @@ impl<'py> FramePlan<'py> {
         let plan = FramePlan::admit(state, None, budget)?;
         let open_dtypes: Vec<DType> = plan.columns.iter().map(ColumnPlan::dtype).collect();
         plan.index.admit_open_timestamps(
-            data_names, data_dtypes, main_tz, time_frame, forming,
+            tf, spec, data_names, data_dtypes, main_tz, time_frame, forming,
             &plan.names, &open_dtypes,
         )?;
         Ok(plan)
@@ -911,7 +994,7 @@ mod tests {
             let data_bytes = (n * 8) as u128;
             let host = u128::from(volas_core::host_memory());
             // Leave room for label storage (800 B) but not for the temporary HashSet (1152 B).
-            let mut budget_unord = PickleBudget { used: host - data_bytes - 100 };
+            let mut budget_unord = PickleBudget { used: host - data_bytes - 100, ..PickleBudget::new() };
             let unord_vals: Vec<i64> = (0..n as i64).step_by(2).chain((1..n as i64).step_by(2)).collect();
             let err = IndexPlan::admit(make_idx(unord_vals).as_any(), &mut budget_unord)
                 .err()
@@ -919,7 +1002,7 @@ mod tests {
             assert!(err.is_instance_of::<PyMemoryError>(py));
 
             // Strictly increasing index needs no HashSet, so the same tight budget admits it.
-            let mut budget_mono = PickleBudget { used: host - data_bytes - 100 };
+            let mut budget_mono = PickleBudget { used: host - data_bytes - 100, ..PickleBudget::new() };
             let mono_vals: Vec<i64> = (0..n as i64).collect();
             assert!(IndexPlan::admit(make_idx(mono_vals).as_any(), &mut budget_mono).is_ok());
         });

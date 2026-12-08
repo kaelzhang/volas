@@ -23,10 +23,20 @@ fn has_overflow(close: &[f64], momentum: &[f64]) -> bool {
 
 fn cascades(momentum: &[f64], long: usize, short: usize) -> [Vec<f64>; 4] {
     let absolute: Vec<_> = momentum.iter().map(|x| x.abs()).collect();
-    let inner = super::super::ema(momentum, long);
-    let abs_inner = super::super::ema(&absolute, long);
-    let outer = super::super::ema(&inner, short);
-    let abs_outer = super::super::ema(&abs_inner, short);
+    let ema_at = |data: &[f64], start: usize, period: usize| {
+        let start = start.min(data.len());
+        let mut output = super::super::ema(&data[start..], period);
+        let observed = output.len();
+        output.resize(observed + start, f64::NAN);
+        output.copy_within(..observed, start);
+        output[..start].fill(f64::NAN);
+        output
+    };
+    let inner = ema_at(momentum, 1, long);
+    let abs_inner = ema_at(&absolute, 1, long);
+    let outer_start = if long == 0 { momentum.len() } else { long };
+    let outer = ema_at(&inner, outer_start, short);
+    let abs_outer = ema_at(&abs_inner, outer_start, short);
     [inner, outer, abs_inner, abs_outer]
 }
 
@@ -88,8 +98,7 @@ fn cascade_seed_end(input: &[f64], first_period: usize, second_period: usize) ->
     if first_period == 0 || second_period == 0 {
         return None;
     }
-    let first = input.iter().enumerate().filter(|(_, x)| !x.is_nan()).nth(first_period - 1)?.0;
-    let end = first.checked_add(second_period)?;
+    let end = first_period.checked_add(second_period)?;
     (end <= input.len()).then_some(end)
 }
 

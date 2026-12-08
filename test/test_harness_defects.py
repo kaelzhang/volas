@@ -255,25 +255,24 @@ def test_stochrsi_d_resume_is_bit_exact():
 # --- tf fold --------------------------------------------------------------------------
 
 
-def test_an_int_max_fold_with_a_missing_bar_is_missing():
-    # a missing input makes the period's max missing, whatever its placeholder holds
+def test_an_int_max_fold_skips_a_missing_bar():
     schema = Schema('float64', 'float64', (('n', 'int64'),), 'datetime', None)
     t0 = EPOCHS[1]
     a = {'open': 1.0, 'high': 1.0, 'low': 1.0, 'close': 1.0, 'volume': 1.0, 'n': -5}
     b = dict(a, n=None)
     df = build.frame(schema, [a], [t0]).cumulate('5m', cumulators={'n': 'max'})
     df.append(build.frame(schema, [b], [t0 + 60 * NS]))
-    assert df.get_column('n').to_list() == [volas.NA]
+    assert df.get_column('n').to_list() == [-5]
     batch = build.frame(schema, [a, b], [t0, t0 + 60 * NS]).cumulate('5m', cumulators={'n': 'max'})
-    assert batch.get_column('n').to_list() == [volas.NA]
+    assert batch.get_column('n').to_list() == [-5]
 
 
-def test_an_all_nan_period_folds_to_nan():
+def test_an_all_na_period_folds_to_na():
     schema = Schema('float64', 'float64', (), 'datetime', None)
     row = {'open': None, 'high': None, 'low': None, 'close': None, 'volume': None}
     df = build.frame(schema, [row], [EPOCHS[1]]).cumulate('5m')
-    assert np.isnan(df.get_column('high').to_numpy()[0])
-    assert np.isnan(df.get_column('low').to_numpy()[0])
+    assert df.get_column('high').iloc[0] is volas.NA
+    assert df.get_column('low').iloc[0] is volas.NA
 
 
 def test_a_windowed_recursive_column_is_bit_exact():

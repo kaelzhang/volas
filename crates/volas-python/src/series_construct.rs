@@ -92,21 +92,11 @@ impl PySeries {
         self.inner.len()
     }
 
-    /// A Series has a truth value when it holds exactly one present bool or integer.
+    /// A Series requires an explicit truth reduction.
     pub(crate) fn __bool__(&self) -> PyResult<bool> {
-        match self.inner.len() {
-            1 => {
-                let data = self.inner.data();
-                if !data.is_valid(0) {
-                    return Err(pyo3::exceptions::PyTypeError::new_err("boolean value of NA is ambiguous"));
-                }
-                data.require_bitwise_dtype().map_err(pyerr)?;
-                Ok(data.truth_at(0).expect("checked cell validity"))
-            }
-            _ => Err(PyValueError::new_err(
-                "The truth value of a Series is ambiguous — use s.any() or s.all()",
-            )),
-        }
+        Err(PyValueError::new_err(
+            "The truth value of a Series is ambiguous — use s.any() or s.all()",
+        ))
     }
 
     /// Anchor a NAIVE DatetimeIndex's wall-clock in `tz` (pandas `tz_localize`)
@@ -168,7 +158,7 @@ impl PySeries {
     /// `datetime64[ns]` Series only.
     #[getter]
     pub(crate) fn dt(slf: Bound<'_, Self>) -> PyResult<crate::dt::PyDt> {
-        if !matches!(slf.try_borrow()?.inner.data().view(), ColumnView::Datetime(_)) {
+        if !matches!(slf.try_borrow()?.inner.data().view(), ColumnView::Datetime(..)) {
             return Err(pyo3::exceptions::PyAttributeError::new_err(
                 "Can only use .dt accessor with datetimelike values",
             ));

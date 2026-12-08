@@ -27,7 +27,7 @@ pub(super) fn wma_careful[S: crate::pass::StateSink](
         let mut end = states.next_end(start + 1, len);
         while end < start + period {
             for (j, &price) in data.iter().enumerate().take(end - start).skip(seeded) {
-                if !crate::missing::is_missing(price) {
+                if !crate::missing::is_nan(price) {
                     wma_seed(&mut sum, &mut wsum, j, price);
                 } else {
                     bad += 1;
@@ -39,7 +39,7 @@ pub(super) fn wma_careful[S: crate::pass::StateSink](
         }
     }
     for (j, &price) in data[..period].iter().enumerate().skip(seeded) {
-        if !crate::missing::is_missing(price) {
+        if !crate::missing::is_nan(price) {
             wma_seed(&mut sum, &mut wsum, j, price);
         } else {
             bad += 1;
@@ -62,7 +62,7 @@ pub(super) fn wma_careful[S: crate::pass::StateSink](
         }
         if !(sum.is_exact() && wsum.is_exact()) {
             (*sum, *wsum) = wma_sums(data[i + 1 - period..=i].iter().copied(), |x| {
-                !crate::missing::is_missing(x)
+                !crate::missing::is_nan(x)
             });
             if !(sum.is_exact() && wsum.is_exact()) {
                 let mut a = volas_numeric::window::SlidingWma::default();
@@ -103,8 +103,8 @@ pub(super) fn wma_careful[S: crate::pass::StateSink](
     for i in period..n {
         let entering = data[i];
         let leaving = data[i - period];
-        let came_in = !crate::missing::is_missing(entering);
-        let went_out = !crate::missing::is_missing(leaving);
+        let came_in = !crate::missing::is_nan(entering);
+        let went_out = !crate::missing::is_nan(leaving);
         if !came_in {
             bad += 1;
         }

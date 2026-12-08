@@ -106,3 +106,107 @@ pub(crate) fn over(of: Of, name: &str, axis: &Axis, numpy: NumpyArgs<'_, '_>) ->
         (_, Axis::Unknown(repr)) => Err(no_axis(repr)),
     }
 }
+
+pub(crate) fn nan_policy(value: &str) -> PyResult<volas_core::NanPolicy> {
+    use volas_core::NanPolicy;
+    match value {
+        "propagate" => Ok(NanPolicy::Propagate),
+        "omit" => Ok(NanPolicy::Omit),
+        "raise" => Ok(NanPolicy::Raise),
+        _ => Err(PyValueError::new_err(format!(
+            "nan_policy must be 'propagate', 'omit' or 'raise', got {value:?}"
+        ))),
+    }
+}
+
+pub(crate) fn options(skipna: bool, min_count: i64, policy: &str) -> PyResult<volas_core::ReductionOptions> {
+    Ok(volas_core::ReductionOptions {
+        skipna,
+        min_count: non_negative("min_count", min_count)?,
+        nan_policy: nan_policy(policy)?,
+    })
+}
+
+pub(crate) fn nan_mode(nan_to_na: Option<bool>) -> Option<volas_core::FloatNaNMode> {
+    use volas_core::FloatNaNMode;
+    nan_to_na.map(|enabled| if enabled { FloatNaNMode::AsNA } else { FloatNaNMode::Preserve })
+}
+
+pub(crate) fn clock(ignore_na: bool) -> volas_core::Clock {
+    if ignore_na { volas_core::Clock::Observations } else { volas_core::Clock::Positions }
+}
+
+pub(crate) fn indicator_options(
+    policy: &str, ignore_na: bool, window_basis: &str,
+) -> PyResult<volas_core::IndicatorOptions> {
+    use volas_core::{Clock, IndicatorOptions};
+    let window_clock = match window_basis {
+        "observations" => Clock::Observations,
+        "rows" => Clock::Positions,
+        _ => return Err(PyValueError::new_err(format!(
+            "window_basis must be 'observations' or 'rows', got {window_basis:?}"
+        ))),
+    };
+    Ok(IndicatorOptions {
+        nan_policy: nan_policy(policy)?,
+        recursive_clock: clock(ignore_na),
+        window_clock,
+    })
+}
+
+pub(crate) fn quantile(q: f64) -> PyResult<volas_core::Reduction> {
+    crate::series::validate_quantile(q)?;
+    Ok(volas_core::Reduction::Quantile {
+        q,
+        interpolation: volas_core::QuantileInterpolation::Linear,
+    })
+}
+
+pub(crate) fn truth(
+    values: impl IntoIterator<Item = Option<bool>>, want_any: bool, skipna: bool,
+) -> Option<bool> {
+    let mut unknown = false;
+    for value in values {
+        match value {
+            Some(value) if value == want_any => return Some(value),
+            None => unknown = true,
+            _ => {}
+        }
+    }
+    (skipna || !unknown).then_some(!want_any)
+}
+
+pub(crate) fn box_truth(py: Python<'_>, value: Option<bool>) -> PyResult<Py<PyAny>> {
+    let value = value.map_or(volas_core::Scalar::NA(volas_core::DType::Bool), volas_core::Scalar::Bool);
+    scalar_to_numpy(py, value)
+}
+
+pub(crate) fn extreme_position(
+    col: &volas_core::Column,
+    want_max: bool,
+    options: volas_core::ReductionOptions,
+    budget: &mut volas_core::MemoryBudget,
+) -> PyResult<Option<usize>> {
+    col.arg_extreme_with_options(want_max, options, budget).map_err(pyerr)
+}
+
+pub(crate) fn cumulative(
+    col: &volas_core::Column,
+    operation: volas_core::Reduction,
+    options: volas_core::ReductionOptions,
+    budget: &mut volas_core::MemoryBudget,
+) -> PyResult<volas_core::Column> {
+    col.cumulatively_reduce(operation, options, budget).map_err(pyerr)
+}
+
+/// Box one Series-domain reduction, preserving the input float width.
+pub(crate) fn box_reduced(
+    py: Python<'_>, source: volas_core::DType, value: volas_core::Scalar,
+) -> PyResult<Py<PyAny>> {
+    use volas_core::{DType, Scalar};
+    let value = match (source, value) {
+        (DType::F32, Scalar::F64(value)) => Scalar::F32(value as f32),
+        (_, value) => value,
+    };
+    scalar_to_numpy(py, value)
+}

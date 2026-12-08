@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::io::Write;
 
 use volas_core::numeric::i64_to_f64_exact;
-use volas_core::{Column, Result, StrBuffer, StrBufferBuilder, Validity};
+use volas_core::{Column, FloatNaNMode, Result, StrBuffer, StrBufferBuilder, Validity};
 
 use crate::records::{vec_bytes, Live};
 use crate::BUFFER_OWNER;
@@ -24,7 +24,7 @@ impl Candidate {
     fn push_missing(&mut self) {
         match self {
             Self::Int { values, .. } => push_parsed(values, 0),
-            Self::Float(values) => push_parsed(values, f64::NAN),
+            Self::Float(values) => push_parsed(values, 0.0),
             Self::Bool(values) => push_parsed(values, false),
             Self::Pending | Self::Text => {}
         }
@@ -60,8 +60,8 @@ fn promote_integers(mut values: Vec<i64>, cells: &StrBuffer, na: &HashSet<String
             *word as f64
         } else {
             let cell = cells.get(i);
-            if na.contains(cell) {
-                f64::NAN
+            if token_is_missing(cell, na) {
+                0.0
             } else if cell.trim_start().starts_with('-') {
                 -0.0
             } else {
@@ -80,6 +80,10 @@ fn promote_integers(mut values: Vec<i64>, cells: &StrBuffer, na: &HashSet<String
     unsafe { Vec::from_raw_parts(ptr.cast::<f64>(), len, capacity) }
 }
 
+pub(super) fn token_is_missing(cell: &str, na: &HashSet<String>) -> bool {
+    cell.is_empty() || na.contains(cell)
+}
+
 fn classify(cells: &StrBuffer, na: &HashSet<String>, live: &mut Live) -> (Candidate, bool, usize) {
     let n = cells.len();
     let mut candidate = Candidate::Pending;
@@ -89,7 +93,7 @@ fn classify(cells: &StrBuffer, na: &HashSet<String>, live: &mut Live) -> (Candid
         #[cfg(test)]
         tests::phase(tests::Phase::Classifying(i));
         // Missing markers match raw tokens. Only present numbers and booleans are trimmed.
-        if na.contains(cell) {
+        if token_is_missing(cell, na) {
             missing = true;
             dropped_bytes += cell.len();
             candidate.push_missing();
@@ -109,7 +113,7 @@ fn classify(cells: &StrBuffer, na: &HashSet<String>, live: &mut Live) -> (Candid
                 } else if let Some(value) = prefix_exact.then(|| parse_float(token)).flatten() {
                     let mut values = match candidate {
                         Candidate::Int { values, .. } => values.map(|values| promote_integers(values, cells, na)),
-                        _ => candidate_values(live, n, i, f64::NAN, "CSV float values"),
+                        _ => candidate_values(live, n, i, 0.0, "CSV float values"),
                     };
                     push_parsed(&mut values, value);
                     Candidate::Float(values)
@@ -164,7 +168,12 @@ fn parse_integer(token: &str) -> Option<i64> {
 pub(super) fn parse_float(t: &str) -> Option<f64> {
     #[cfg(test)]
     tests::record(tests::Numeric::Float, t);
-    let x = t.parse::<f64>().ok().filter(|x| !x.is_nan())?;
+    match t {
+        "1.#IND" | "1.#QNAN" => return Some(f64::NAN),
+        "-1.#IND" | "-1.#QNAN" => return Some(-f64::NAN),
+        _ => {}
+    }
+    let x = t.parse::<f64>().ok()?;
     let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
     if !digits.bytes().all(|b| b.is_ascii_digit()) {
         return Some(x);
@@ -180,17 +189,20 @@ pub(super) fn parse_float(t: &str) -> Option<f64> {
 }
 
 fn token_validity(cells: &StrBuffer, na: &HashSet<String>, missing: bool, live: &mut Live) -> Result<Validity> {
+    input_validity(cells.len(), missing, live, cells.iter().map(|cell| !token_is_missing(cell, na)))
+}
+
+pub(super) fn input_validity(n: usize, missing: bool, live: &mut Live, bits: impl Iterator<Item = bool>) -> Result<Validity> {
     if !missing {
         return Ok(Validity::dense());
     }
-    let n = cells.len();
     let bytes = n.div_ceil(64) as u128 * size_of::<u64>() as u128 + BUFFER_OWNER + VALIDITY_OWNER;
     live.retain(n, bytes, "CSV validity")?;
-    Validity::from_valid_iter(n, cells.iter().map(|cell| !na.contains(cell)))
+    Validity::from_valid_iter(n, bits)
 }
 
 pub(super) fn infer_column_in_budget(
-    cells: StrBuffer, na: &HashSet<String>, live: &mut Live, raw_bytes: u128,
+    cells: StrBuffer, na: &HashSet<String>, mode: FloatNaNMode, live: &mut Live, raw_bytes: u128,
 ) -> Result<Column> {
     let n = cells.len();
     if n == 0 {
@@ -210,13 +222,19 @@ pub(super) fn infer_column_in_budget(
         }
         Candidate::Float(values) => {
             let values = values?;
+            let present = || cells.iter().zip(&values).map(|(cell, &x)| {
+                !token_is_missing(cell, na) && !mode.is_na(x)
+            });
+            let needs_mask = missing || (mode == FloatNaNMode::AsNA && present().any(|valid| !valid));
+            let valid = input_validity(n, needs_mask, live, present())?;
             live.retain(1, BUFFER_OWNER, "CSV float buffer owner")?;
-            Column::f64(values)
+            Column::f64_with(values, valid)?
         }
         Candidate::Pending => {
-            let values = candidate_values(live, n, n, f64::NAN, "CSV float values")?;
+            let valid = token_validity(&cells, na, missing, live)?;
+            let values = candidate_values(live, n, n, 0.0, "CSV float values")?;
             live.retain(1, BUFFER_OWNER, "CSV float buffer owner")?;
-            Column::f64(values)
+            Column::f64_with(values, valid)?
         }
         Candidate::Bool(values) => {
             let values = values?;

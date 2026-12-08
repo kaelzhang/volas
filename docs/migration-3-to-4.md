@@ -299,8 +299,8 @@ assert_eq!(std_ddof(values, 1), 2.0);
   - `not() -> Result<Column>`, `logical(..) -> Result<Column>`,
     `shift(n) -> Result<Column>`, `fill_dir(forward) -> Result<Column>` and
     `to_f64_vec() -> Result<Vec<f64>>`.
-  - `rank(method, ascending, pct)` and `rank_with_na(method, ascending, pct, na_top)`
-    return `Result<Column>`, a float64 column, instead of `Vec<f64>`.
+  - `rank(method, ascending, pct)` returns `Result<Column>`. Missing rows
+    retain their NA bits, and valid NaNs retain their validity and payload.
   - `binary`, `div`, `floordiv`, `compare` and `logical` take
     `rhs: impl Into<Operand>`. `&Column` converts into `Operand::Column`, so
     existing calls compile unchanged. `Operand::Cell { cell, reflected }` applies
@@ -337,7 +337,7 @@ assert_eq!(std_ddof(values, 1), 2.0);
     bindings price their own object exports.
 - To do: propagate the error with `?`. An output past the host's physical memory
   is `Err(VolasError::Memory(..))`, returned before anything is allocated. Read
-  ranks with `.as_f64()` on the returned column. Wrap float bounds as
+  rank values with `.is_valid(row)` and `.get_f64(row)` on the returned column. Wrap float bounds as
   `Some(ClipBound::Float(x))`. Replace `col.cast(dtype)` with
   `col.astype(CastTarget::DType(dtype))` and the datetime conversions with the
   matching `CastTarget`.
@@ -703,8 +703,8 @@ and missing-input rules.
 | --- | --- | --- |
 | `volas_compute` resume functions | The affected kernels took a state slice and returned `(Vec<f64>, Vec<f64>)` with output and next state. | For `ema`, `dema`, `tema`, `t3`, `smma`, `trix`, `tsi`, `macd`, `macd_signal`, `ad`, `asi`, `efi`, `nvi`, `obv`, `pvi`, `pvt` and `wad`, `raw::indicators::*_resume` takes `&[f64; N]` and returns `Option<Vec<f64>>`. The same applies to raw `tsi_resume_with`. Use the current kernel's state size. `indicators::*_resume` keeps a slice and also returns `Option<Vec<f64>>`. Both forms append values to `out: &mut Vec<f64>` and return only the next state. On `None`, the output buffer is unchanged. Recapture invalid state before resuming. |
 | ADOSC and KDJ state APIs | In 3.0.4, ADOSC resume returned output and state vectors as a tuple. Some zero-period continuation calls still produced values or panicked. | Both raw and missing-row-aware `adosc_resume` take a state slice and an output buffer and return `Option<Vec<f64>>` for the next state. Pass the buffer, match on the returned option and recapture old state. The raw ADOSC capture and resume functions and raw KDJ resume return `None` for a zero period before writing output. |
-| State validation and layout | Invalid state, such as a noninteger count or one inconsistent with the outgoing row, could give garbage or panic. Older state used different layouts. | Affected `*_step` and `*_resume` calls, including `beta_step`, `mfi_step`, `keltner_band_resume`, `maxindex_resume`, `minindex_resume`, `index_resume_one` (a state of other than two words, or an index that is no position before the resumed row) and `ht_trendmode_resume` (a day count that is not a whole number up to `i32::MAX`), reject malformed state with `None`. `ht_trendmode` saturates its day count at `i32::MAX`. The doc-hidden `MaStage::advance_periods` returns `None` for non-finite input instead of panicking. `trima_step` returns `None` for a state whose delayed sliding sum claims a full window of inner means before the rows can fill one. In `volas_directive`, `checkpoint_at` returns `None` for a row past the frame's last row; `exec::replay` and `exec::replay_live` return `None` for a checkpoint row at `usize::MAX` or one holding more raw rows than precede it; and `exec::execute_resume` / `exec::execute_resume_step` decline a chain whose first word is not a whole count and a fixed-window `mavp` state that `exec::admits_state` refuses. Discard persisted kernel state and recapture it from source data. OBV, AD, ADOSC, PVT, WAD, ASI and EFI each add a scale word. BETA adds one word for the largest squared deviation of its second return series seen under the current anchor. Hilbert core state has 59 words, including scale state, and MAMA carries its own price scales. TRIMA carries three sliding sums and needs a tail of one period. |
-| `volas_arrow` import options | `column_from_arrow_with_copy`, `column_from_c_data_with_copy`, `column_from_c_capsules_with_copy`, `columns_from_c_stream_with_copy` and `frame_from_c_stream_with_copy` took `copy: bool`. | They are `column_from_arrow_with`, `column_from_c_data_with`, `column_from_c_capsules_with`, `columns_from_c_stream_with` and `frame_from_c_stream_with`, taking `ImportOptions { copy, max_bytes }`. `max_bytes: None` sets the import's memory budget to the host's physical memory, and a value can only lower it. Replace `f(src, copy)` with `f(src, ImportOptions { copy, max_bytes: None })`. |
+| State validation and layout | Invalid state, such as a noninteger count or one inconsistent with the outgoing row, could give garbage or panic. Older state used different layouts. | Affected `*_step` and `*_resume` calls, including `beta_step`, `mfi_step`, `keltner_band_resume`, `maxindex_resume`, `minindex_resume`, `index_resume_one` (a state of other than two words, or an index that is no position before the resumed row) and `ht_trendmode_resume` (a day count that is not a whole number up to `i32::MAX`), reject malformed state with `None`. `ht_trendmode` saturates its day count at `i32::MAX`. The doc-hidden `MaStage::advance_periods` returns `None` for non-finite input instead of panicking. `trima_step` returns `None` for a state whose delayed sliding sum claims a full window of inner means before the rows can fill one. In `volas_directive`, `checkpoint_at` returns `None` for a row past the frame's last row; `exec::replay` and `exec::replay_live` return `None` for a checkpoint row at `usize::MAX` or one holding more raw rows than precede it; and `exec::execute_resume` decline a chain whose first word is not a whole count and a fixed-window `mavp` state that `exec::admits_state` refuses. Discard persisted kernel state and recapture it from source data. OBV, AD, ADOSC, PVT, WAD, ASI and EFI each add a scale word. BETA adds one word for the largest squared deviation of its second return series seen under the current anchor. Hilbert core state has 59 words, including scale state, and MAMA carries its own price scales. TRIMA carries three sliding sums and needs a tail of one period. |
+| `volas_arrow` import options | `column_from_arrow_with_copy`, `column_from_c_data_with_copy`, `column_from_c_capsules_with_copy`, `columns_from_c_stream_with_copy` and `frame_from_c_stream_with_copy` took `copy: bool`. | They are `column_from_arrow_with`, `column_from_c_data_with`, `column_from_c_capsules_with`, `columns_from_c_stream_with` and `frame_from_c_stream_with`, taking `ImportOptions { copy, max_bytes, nan_to_na }`. `max_bytes: None` sets the import's memory budget to the host's physical memory, and a value can only lower it. Replace `f(src, copy)` with `f(src, ImportOptions { copy, ..ImportOptions::default() })`. |
 | State count decoding | There was no public decoder for a count carried in an `f64` state word. | Use `volas_compute::decode_state_count` to read the stored whole number in `0..=2^53` or get `None`. This checks the stored float, and the result saturates at `usize::MAX` on narrower targets. |
 | Missing rows in public Rust ASI, HT_DCPERIOD and MAMA single-row resumes | The step could advance state on a missing row or use the wrong lag afterward. | A missing row returns NaN and preserves state. Later steps read the complete-row history. |
 | Raw indicator state capture and marks | Short inputs could allocate a chained smoothing ring from the period. Unordered marks could lose snapshots or panic. Some fast passes missed warm-up checkpoints. | Pass the available rows before the origin to `MaStage::initial` or `MaStage::chained_initial` and handle `None`. Raw stochastic, DKX and HMA state capture can decline until the history can hold the state. Construct a sink with `States::with_marks` or call `KernelPass::run_marked`. The pass captures sorted, unique positive row counts in range, including warm-up checkpoints for the affected windows. |
@@ -720,7 +720,7 @@ and missing-input rules.
 | Command and subcommand spelling | Command names folded case but uppercase subcommands could fail to bind. | Commands and subcommands use the same ASCII case folding. For example, `MACD.SIGNAL` and `macd.signal` share a cached identity. Column names remain case-sensitive. |
 | `volas_directive` lookbacks | `spec::Lookback` returned `usize` and oversized arithmetic could wrap. | Return `spec::Rows` from lookback functions. Use `spec::MAX_LOOKBACK` and `lookback::warm_span` for bounds and warm-up calculations. Use `Ast::resume_rows()` or the cached `Reach.resume` for the raw rows a continuation needs. `History::Carried` is a unit variant. `DataFrame::carried_histories` reports the resume reach and history start of each carried column. |
 | Rust directive replay | Replay assumed the history started at absolute row zero and live replay required two serialized states. | Pass the absolute history start as `since` to `exec::replay` and `exec::replay_live`. Live replay returns `WithStates`; either terminal state can be absent while the chain is warming up. |
-| Rust directive execution | `execute_refresh`, `execute_resume_one`, `execute_resume_one_node`, `execute_resume_default_series`, `execute_resume_default_series_one` and `execute_resume_value` were public. Batch resume took an origin and always ran to the frame's end. | Those helpers are removed. Use `execute` with `refresh_frame` when recomputing cached directives from source columns. For batch continuation, pass an AST, the exclusive local row bound `end` and the absolute history start `since` to `exec::execute_resume`. Set the frame's origin before recording cached state. For one row, pass `(row, since)`, caller-owned `next` and `&mut ResumeScratch` to `exec::execute_resume_step`. Size `next` to match the incoming state. Create the workspace with `ResumeScratch::default()` and reuse it across rows. The call returns `Option<f64>` and only writes `next` when it returns `Some`. Fall back to batch continuation or recomputation if a step declines. |
+| Rust directive execution | `execute_refresh`, `execute_resume_one`, `execute_resume_one_node`, `execute_resume_default_series`, `execute_resume_default_series_one` and `execute_resume_value` were public. Batch resume took an origin and always ran to the frame's end. | Those helpers are removed. Use `execute` with `refresh_frame` when recomputing cached directives from source columns. Pass the AST, its source-bound checkpoint, a local half-open row range, the absolute history start `since`, indicator options and a memory budget to `exec::execute_resume`. Use `row..row + 1` for a single row. On success the call returns a nullable column and its next source-bound checkpoint. If it returns `Ok(None)`, recompute from independently valid history. |
 | `volas_core::Buffer` and index storage | `Buffer::make_mut` exposed the whole mutable buffer and explicit `IndexKind` labels were `Vec`s. | Use `put`, `tail_mut`, `write_at`, `extend` or the other targeted `extend*` methods, or `truncate`. `Element` requires `Copy` and supports `u64`. `IndexKind::Int64` and `Datetime` store `Buffer<i64>`; `IndexKind::Str` stores `StrBuffer`. Construct them with `vec.into()` or `collect()`. Read strings with `get`, `iter` or `len`; `StrBuffer::iter` is exact-size. Use `keepalive()` as an opaque lifetime handle. |
 | Bitmap and column validity reads | An out-of-bounds index could yield a bit or panic depending on the input and build. | `Bitmap::get`, masked `Validity::is_valid`, and `Column::is_valid` panic on out-of-bounds reads in all builds, including for an all-valid column. An independent all-valid mask relies on its caller to provide the length. Check row bounds before reading. `Bitmap` retains its methods but has a different `Debug` representation. |
 | `volas_core::Column::export_f64` and `Column::fillna` | 3.0.4 lacked `export_f64`. The earlier implementation could export NaNs for an out-of-bounds string range. Filling an F32 hole with an oversized finite value could store infinity. | `export_f64` checks the range for every dtype and panics on an out-of-bounds range. Bounds-check before calling. Filling a missing F32 cell with an out-of-range finite value returns `VolasError::Overflow`. Use a representable fill or convert to F64 first. |
@@ -735,3 +735,58 @@ and missing-input rules.
 | NumPy unit conversion and Arrow validation | Overflow could wrap or panic, or malformed Arrow data could be accepted. | `volas_core::datetime` checks the conversion and rejects `count <= 0` as a `Value` error. `volas-arrow` refuses null or misaligned struct pointers, an array capsule overlapping its schema capsule, a declared null count of 0 over a bitmap with nulls, null struct rows, schemas outside the imported shape (a struct of columns; a column without children and with at most one dictionary of plain values), and arrays whose offset, length, null count, buffer or child counts or pointers, string offsets buffer alignment or last offset, or string view buffer sizes or views are malformed, with an `ArrowError` before arrow-rs reads them; buffer extents remain the producer's guarantee. Stream schema metadata is no longer parsed. An import whose materialized bytes exceed its budget is an `ArrowError::InvalidArgumentError` before anything is allocated, and an allocation within the budget that the allocator refuses is an `ArrowError::MemoryError`. Supply a positive unit count and well-formed Arrow buffers. Declare `arrow-cast` directly if downstream tooling depended on that transitive dependency. |
 | CPU dispatch and wide period ranges | FMA was a build-wide x86 setting. Wide `mavp` ranges could consume memory in proportion to the requested period range or copy per-period history. | Use `volas_numeric::isa::fma()` to check whether kernels take their FMA path on x86 and `volas_numeric::isa::baseline()` to select baseline arithmetic in tests. Declare kernels with `volas_numeric::fma_dispatch!`. `mavp` bounds state by usable periods and stores the input tail once. Recursive stages advance using their kernel state, including the three sums per TRIMA stage. Cached recursive MAVP (including expressions that contain it) skips periodic anchors and builds its full state bank when a history boundary needs it. Rust callers that explicitly need periodic anchors can use `volas_directive::exec::execute_with_states_and_anchors`. |
 | Single-row continuation | `ht_dcperiod`, `mama`, `mama.fama` and `asi` could continue over a batch of rows. | These directives can also continue a single new row from a seeded state. The raw entry points are `ht_dcperiod_resume_one`, `mama_resume_one` (also for FAMA) and `asi_resume_one`. They write into caller-provided state storage. |
+
+## NA and NaN migration
+
+### Python data exchange
+
+- `DataFrame.to_csv()` writes NA as an empty field by default (`na_rep=""`),
+  including missing indicator warm-up rows. Valid floating-point NaN is written
+  as `NaN`. `read_csv()` reads empty fields as NA and preserves valid NaN by
+  default. Entries in `na_values` match the original field including whitespace.
+  Use `nan_to_na=True` to import valid floating-point NaN as NA.
+- NumPy datetime `NaT` imports as NA in plain arrays and in unmasked slots of
+  masked arrays. Masked slots import as NA without reading their payloads.
+- For a Series or DataFrame, `to_pandas(dtype_backend="numpy")` raises
+  `OverflowError` when a nullable integer column must promote a value outside
+  `±2**53` to float64. The default `numpy_nullable` backend keeps nullable
+  integers and their precision.
+- An empty time-aware DataFrame preserves its original fine-bar column order,
+  dtypes and time index across derivation and pickle round trips. The first
+  append is validated against that schema. Recreate stored frames using the
+  current pickle format and the original input data.
+
+### Rust column APIs and checked computation
+
+- Replace `Column::select` and `Column::select_str_scalar` with
+  `volas_core::column::selection::Selection::new(source, keep, replacement)?`
+  followed by `selection.execute(&mut budget)?`. Use `Keep::Condition` with a
+  Boolean column. An unknown condition produces NA. Use `Replacement::Aligned`
+  for an aligned column or `Replacement::Text` for scalar text.
+- Construct `volas_core::CastTarget::Ingest` with `unit`, `format`, `tz`,
+  `errors: DatetimeParseErrors` and `nan_to_na: FloatNaNMode`. Use
+  `Column::astype_in_budget` to execute and `volas_core::plan_cast_unbuilt` to
+  price an unbuilt source. `DatetimeParseErrors::Coerce` marks failed parses NA.
+- Use `Column::arg_extreme_with_options` for a position with explicit reduction
+  options and `Column::cumulatively_reduce` for running extrema or numeric
+  reductions. `Column::membership_key` normalizes exactly equal numeric values
+  for membership checks. `FloatNaNMode::is_na` classifies an already-valid float.
+- `volas_core::arith_f64(lhs, rhs, op)` takes an `ArithOp` and returns
+  `Result<Scalar>`. `volas_core::neg_numeric(value)` preserves the width of
+  numeric scalars and returns I64 for Boolean input. Both operations propagate
+  typed NA and report range errors through `VolasError::Overflow`.
+- `volas::compute` exposes checked column functions. `hhv_with` still accepts
+  `finite` as a fast-path hint and checks column values and validity before
+  choosing that path. For paired `WindowRequest` operations, pass the second
+  column as `Some(other)` to `run`. Covariance and correlation require it.
+- Pass `IndicatorOptions` as the third argument to `volas::directive::execute`.
+  Its defaults propagate valid NaN and use observation clocks for recursive
+  indicators and finite windows.
+- Use `volas_directive::exec::execute_resume` with a `Checkpoint`, a frame-relative
+  half-open row range, the absolute start of the column's history, options and
+  a memory budget. A range of `row..row + 1` advances one row. The returned
+  checkpoint covers the last output row when the result is `Some`.
+- `volas::time::Cumulator::into_parts()` returns a four-element tuple. The
+  fourth element is the optional zero-row raw seed frame. It preserves the
+  input schema for first-append admission, even when the aggregation changes
+  the display dtype. [Live cumulation](cumulation.md#live-cumulation-api)

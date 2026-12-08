@@ -410,6 +410,9 @@ pub fn adxr_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bounde
 
 mod resume;
 pub use resume::*;
+mod column;
+pub use column::DirectionalLine;
+pub(crate) use column::DirectionalStage;
 
 #[cfg(test)]
 mod tests {

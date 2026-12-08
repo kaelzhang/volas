@@ -1,4 +1,4 @@
-use crate::missing::{self, Finiteness};
+use crate::missing::Finiteness;
 use volas_numeric::wide::Wide;
 use crate::raw::indicators::volume::range_flow_plain;
 
@@ -42,7 +42,10 @@ fn repair(out: &mut [f64], prices: impl Fn(usize) -> [f64; 4]) {
 #[cold]
 #[inline(never)]
 fn recover([o, h, l, c]: [f64; 4]) -> f64 {
-    if missing::any_of(&[o, h, l, c]) { f64::NAN }
-    else if h <= l { 0.0 }
+    if [o, h, l, c].iter().any(|value| value.is_nan()) { f64::NAN }
+    else if h - l <= 0.0 { 0.0 }
+    else if [o, h, l, c].iter().any(|value| value.is_infinite()) {
+        (c - o) / (h - l)
+    }
     else { (Wide::difference(c, o) / Wide::difference(h, l)).value() }
 }

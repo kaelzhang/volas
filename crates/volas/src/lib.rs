@@ -7,32 +7,90 @@
 mod chinese_readme {}
 
 pub use volas_core::{
-    Column, ColumnView, RowGroups, DType, DataFrame, Index, IndexKind, Label, Result, Scalar, Series, SliceBound, Tz, Validity,
-    VolasError,
+    Clock, Column, ColumnView, DType, DataFrame, FloatNaNMode, Index, IndexKind, IndicatorOptions,
+    Label, MemoryBudget, NanPolicy, Placement, QuantileInterpolation, RankMethod, Reduction,
+    ReductionOptions, Replacement, Result, RowGroups, Scalar, Series, SliceBound, SortOptions, Tz,
+    Validity, VolasError,
 };
 pub use volas_io::{read_csv, ReadCsvOptions};
 pub use volas_time::TimeFrame;
 
 /// The directive engine: parse a directive string (e.g. `"ma:20"`, `"macd.signal"`,
-/// `"close > open"`) into an [`Ast`](volas_directive::Ast), then [`execute`] it
+/// `"close > open"`) into an [`Ast`](volas_directive::Ast), then [`execute`](directive::execute) it
 /// against a [`DataFrame`] to get a [`Column`].
 pub mod directive {
     pub use volas_directive::{execute, lookback::lookback, parse, stringify, Ast, Op};
 }
 
-/// Numeric kernels and technical indicators — pure functions over slices, usable
-/// without a [`DataFrame`]. They follow the same missing-row rule as the directive
-/// engine: a row where any input of a recursive function is NaN outputs NaN, and the
-/// recursion continues from the last complete row as if that row did not exist — for
-/// full computations, carried states and resumes alike.
+/// Technical indicators and numeric windows over checked columns.
+/// Options control valid NaN handling and the clock used across missing rows.
 pub mod compute {
-    pub use volas_compute::{indicators, kernels, window};
+    /// Technical indicators governed by [`crate::IndicatorOptions`].
+    pub mod indicators {
+        pub use volas_compute::indicators::{
+            BollLine, CdpLine, IchimokuLine, KdjLine, LinregLine, MikeLine, Momentum, PivotLine,
+            Style, accbands_lower, accbands_middle, accbands_upper, ad, adosc, adx, adxr, alma,
+            aroon_down, aroon_up, aroonosc, asi, atr, avgprice, bbi, bbw, beta, boll, boll_lower,
+            boll_upper, bop, brar_ar, brar_br, cci, cdl_2crows, cdl_3blackcrows, cdl_3inside,
+            cdl_3linestrike, cdl_3outside, cdl_3starsinsouth, cdl_3whitesoldiers,
+            cdl_abandonedbaby, cdl_advanceblock, cdl_belthold, cdl_breakaway, cdl_closingmarubozu,
+            cdl_concealbabyswall, cdl_counterattack, cdl_darkcloudcover, cdl_doji, cdl_dojistar,
+            cdl_dragonflydoji, cdl_engulfing, cdl_eveningdojistar, cdl_eveningstar,
+            cdl_gapsidesidewhite, cdl_gravestonedoji, cdl_hammer, cdl_hangingman, cdl_harami,
+            cdl_haramicross, cdl_highwave, cdl_hikkake, cdl_hikkakemod, cdl_homingpigeon,
+            cdl_identical3crows, cdl_inneck, cdl_invertedhammer, cdl_kicking, cdl_kickingbylength,
+            cdl_ladderbottom, cdl_longleggeddoji, cdl_longline, cdl_marubozu, cdl_matchinglow,
+            cdl_mathold, cdl_morningdojistar, cdl_morningstar, cdl_onneck, cdl_piercing,
+            cdl_rickshawman, cdl_risefall3methods, cdl_separatinglines, cdl_shootingstar,
+            cdl_shortline, cdl_spinningtop, cdl_stalledpattern, cdl_sticksandwich, cdl_takuri,
+            cdl_tasukigap, cdl_thrusting, cdl_tristar, cdl_unique3river, cdl_upsidegap2crows,
+            cdl_xsidegap3methods, cdp, change, chop, cmf, cmo, cog, coppock, correl, crsi, dema,
+            dkx, dkx_ma, donchian, dpo, dx, efi, ema, emv, generic_ma, hhv, hma,
+            ht_dcperiod, ht_dcphase, ht_phasor, ht_phasor_line, ht_sine, ht_trendline,
+            ht_trendmode, hv, ichimoku, iii, imi, kama, kcw, kdj_d, kdj_j, kdj_k, keltner_band,
+            kst, linearreg, linearreg_angle, linearreg_intercept, linearreg_slope, llv, ma, macd,
+            macd_histogram, macd_signal, mama, mama_line, mass_index, maxindex, medprice, mfi,
+            mfi_complete, midpoint, midprice, mike, minindex, minus_di, minus_dm, mom,
+            mom_complete, natr, nvi, obv, pivot, pivot_points, plus_di, plus_dm, psy, pvi, pvt,
+            rci, relative_vigor, relative_vigor_signal, roc, rocp, rocp_bounded, rocp_complete,
+            rocr, rocr100, rsi, rsv, sar, sarext, smma, stddev, stoch_fastk, stoch_momentum,
+            stoch_momentum_signal, stochrsi_d_default_from_rsi, stochrsi_d_default_sma,
+            stochrsi_d_sma, stochrsi_fastk, stochrsi_from_rsi, sum, supertrend, swma, t3, tema, tr,
+            tr_complete, trima, trix, tsf, tsi, ttm_squeeze_momentum, ttm_squeeze_on, typprice,
+            ultosc, var, vortex, vr, vwma, wad, wclprice, willr, wma, wvad,
+        };
+
+        /// Compute the rolling high with an optional finite-input fast-path hint.
+        /// The column's validity and values determine whether the fast path is available.
+        pub use volas_compute::indicators::hhv_with;
+    }
+
+    /// Column primitives for moving averages, extrema and differences.
+    pub mod kernels {
+        pub use volas_compute::kernels::{
+            diff, ema_cascade, ema_diff_seeded, ema_seeded, ewma_with_init, rolling_max,
+            rolling_max_min, rolling_mean_std, rolling_min, rolling_std, sma, wilder,
+        };
+    }
+
+    /// Row-position windows with checked reduction and EWM options.
+    pub mod window {
+        pub use volas_compute::window::{
+            EwmMetric, WindowError, WindowMetric, WindowRequest, corr, count, cov, dev,
+            edge_positions, ewm_corr, ewm_cov, ewm_mean, ewm_std, ewm_sum, ewm_var, kurt, max,
+            mean, median, min, mode, nunique, quantile, rank, sem, skew, std, sum, validate_alpha,
+            validate_quantile, validate_rank, validate_window, var,
+        };
+    }
 }
 
 /// Time-frame cumulation (OHLCV resampling): aggregate finer bars into a coarser
 /// [`TimeFrame`].
 pub mod time {
-    pub use volas_time::{aggregate_period, cumulate, Agg, AggSpec, Cumulator, OpenPeriod, RawFineInput, TimeFrame};
+    pub use volas_time::{
+        aggregate_period, cumulate, Agg, AggSpec, AggSpecSnapshot, Cumulator, OpenPeriod,
+        RawFineInput, TimeFrame,
+    };
 }
 
 /// Checked values cannot be assembled through raw storage variants.
@@ -97,7 +155,7 @@ mod cell_admission_examples {}
 /// use volas::time::{AggSpec, Cumulator};
 /// let bar = DataFrame::new(vec!["close".into()], vec![Column::i64(vec![1])],
 ///     Some(Index::new(None, IndexKind::Datetime(vec![1].into(), Tz::Utc)).unwrap())).unwrap();
-/// let (_, _, aggregate) = Cumulator::from_frame(&bar, TimeFrame::Min1, AggSpec::ohlcv()).unwrap().into_parts().unwrap();
+/// let (_, _, aggregate, _) = Cumulator::from_frame(&bar, TimeFrame::Min1, AggSpec::ohlcv()).unwrap().into_parts().unwrap();
 /// aggregate.unwrap().restart(bar.clone(), &bar);
 /// ```
 mod aggregate_admission_examples {}

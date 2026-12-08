@@ -155,9 +155,66 @@ macro_rules! candle_resolve {
     }};
 }
 
+macro_rules! candle_column {
+    ($entry:ident, $reach:literal) => {
+        pub fn $entry(
+            o: &Column, h: &Column, l: &Column, c: &Column, origin: usize,
+            options: IndicatorOptions, budget: &mut MemoryBudget,
+        ) -> Result<Column> {
+            evaluate([o, h, l, c], Footprint::Trailing($reach), options, budget, |[o, h, l, c], workspace| {
+                workspace.check(o.len(), crate::raw::KernelWorkset::values(o.len()).peak_bytes)?;
+                Ok(super::$entry(o, h, l, c, origin))
+            })
+        }
+    };
+    ($entry:ident, $reach:literal, $default:literal) => {
+        pub fn $entry(
+            o: &Column, h: &Column, l: &Column, c: &Column, pen: f64, origin: usize,
+            options: IndicatorOptions, budget: &mut MemoryBudget,
+        ) -> Result<Column> {
+            if !pen.is_finite() {
+                return Err(VolasError::Value("indicator parameters must be finite".into()));
+            }
+            evaluate([o, h, l, c], Footprint::Trailing($reach), options, budget, |[o, h, l, c], workspace| {
+                workspace.check(o.len(), crate::raw::KernelWorkset::values(o.len()).peak_bytes)?;
+                Ok(super::$entry(o, h, l, c, pen, origin))
+            })
+        }
+    };
+}
+
+macro_rules! candle_column_pattern {
+    ($entry:ident) => { CandleColumnPattern::Plain($entry) };
+    ($entry:ident, $default:literal) => { CandleColumnPattern::Penetration { f: $entry, default: $default } };
+}
+
 macro_rules! candle_registry {
     ($($name:literal => $entry:ident, $kernel:ident, $reach:literal $(, $default:literal)?;)*) => {
         $(candle_entry!($entry, $kernel, $reach $(, $default)?);)*
+
+        pub(crate) mod candle_columns {
+            use crate::column_kernel::batch::{Footprint, evaluate};
+            use volas_core::{Column, IndicatorOptions, MemoryBudget, Result, VolasError};
+
+            type Plain = fn(&Column, &Column, &Column, &Column, usize, IndicatorOptions, &mut MemoryBudget) -> Result<Column>;
+            type Penetration = fn(&Column, &Column, &Column, &Column, f64, usize, IndicatorOptions, &mut MemoryBudget) -> Result<Column>;
+
+            /// Typed candle entry and, where applicable, its default penetration.
+            pub enum CandleColumnPattern {
+                Plain(Plain),
+                Penetration { f: Penetration, default: f64 },
+            }
+
+            /// Resolve a typed candle entry and the number of preceding rows it reads.
+            pub fn candle_column_pattern(name: &str) -> Option<(CandleColumnPattern, usize)> {
+                match name {
+                    $($name => Some((candle_column_pattern!($entry $(, $default)?), $reach)),)*
+                    _ => None,
+                }
+            }
+
+            $(candle_column!($entry, $reach $(, $default)?);)*
+        }
 
         /// Resolve a recognizer and its lookback using the recorded OHLC input fact.
         /// A supplied fact must apply to all four price slices given to the recognizer.

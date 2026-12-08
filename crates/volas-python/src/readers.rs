@@ -4,7 +4,7 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyString, PyTuple};
 
-use volas_core::{reserve_row_storage, MemoryBudget, Tz, VolasError};
+use volas_core::{reserve_row_storage, FloatNaNMode, MemoryBudget, Tz, VolasError};
 use volas_io::{CsvTable, DateParse};
 
 use crate::sequence::string_items_in_budget;
@@ -24,8 +24,6 @@ pub(crate) fn csv_delimiter(sep: &str) -> PyResult<u8> {
 
 /// Read a CSV file into a ``DataFrame``, inferring per-column dtypes.
 ///
-/// A pandas-subset of ``pandas.read_csv``.
-///
 /// Args:
 ///     path (str | os.PathLike): path to the CSV file (a ``str`` or any
 ///         ``os.PathLike``, e.g. ``pathlib.Path``).
@@ -35,7 +33,7 @@ pub(crate) fn csv_delimiter(sep: &str) -> PyResult<u8> {
 ///     header (bool, optional): ``True`` / omitted = the first row is the header;
 ///         ``None`` / ``False`` = no header (columns named ``"0".."n-1"``).
 ///     parse_dates (list[str], optional): column names to parse into datetime
-///         columns, from their text tokens (an all-missing column is all NaT).
+///         columns, from their text tokens (an all-missing column retains its datetime dtype).
 ///     index_col (str | int, optional): a column name or integer position to
 ///         move into the row index; applied after ``parse_dates``, so naming a
 ///         parsed date column yields a DatetimeIndex. ``False`` (like ``None``)
@@ -46,7 +44,7 @@ pub(crate) fn csv_delimiter(sep: &str) -> PyResult<u8> {
 ///         matches a cell exactly as written: surrounding whitespace is data, so a
 ///         ``" "`` cell is the string ``" "`` unless ``" "`` is listed here.
 ///     keep_default_na (bool): also treat the default tokens as missing
-///         (default True).
+///         (default True). Empty fields are always missing.
 ///     tz (str | tzinfo, optional): timezone for the ``index_col`` datetime — a *naive*
 ///         date string is interpreted in ``tz`` (stored UTC, the index tagged
 ///         with ``tz``, ``'UTC'`` included);
@@ -58,6 +56,9 @@ pub(crate) fn csv_delimiter(sep: &str) -> PyResult<u8> {
 ///         absolute UTC; a
 ///         fractional epoch is kept to the nearest nanosecond); ``tz`` then only
 ///         sets the display zone.
+///
+///     nan_to_na (bool, optional): convert parsed floating-point NaNs to NA.
+///         The default preserves NaN.
 ///
 /// Usage::
 ///
@@ -78,7 +79,9 @@ pub(crate) fn csv_delimiter(sep: &str) -> PyResult<u8> {
     keep_default_na = true,
     tz = None,
     date_unit = None,
-), text_signature = "(path, sep=None, delimiter=None, header=True, parse_dates=None, index_col=None, na_values=None, keep_default_na=True, tz=None, date_unit=None)")]
+    *,
+    nan_to_na = None,
+), text_signature = "(path, sep=None, delimiter=None, header=True, parse_dates=None, index_col=None, na_values=None, keep_default_na=True, tz=None, date_unit=None, *, nan_to_na=None)")]
 #[allow(clippy::too_many_arguments)]
 pub fn read_csv(
     py: Python<'_>,
@@ -92,6 +95,7 @@ pub fn read_csv(
     keep_default_na: bool,
     tz: Option<Bound<'_, PyAny>>,
     date_unit: Option<&str>,
+    nan_to_na: Option<bool>,
 ) -> PyResult<PyDataFrame> {
     let mut budget = MemoryBudget::host_default();
     let reserve_date = usize::from(tz.is_some() || date_unit.is_some());
@@ -130,6 +134,7 @@ pub fn read_csv(
         has_header: matches!(header, Some(true)),
         na_values: na_list,
         keep_default_na,
+        nan_to_na: crate::reduction::nan_mode(nan_to_na).unwrap_or(FloatNaNMode::Preserve),
     };
     let reader = std::fs::File::open(&path).map_err(|error| pyerr(VolasError::io(&error, &path)))?;
     let mut table = volas_io::read_csv_table_from_reader(reader, &opts, budget).map_err(|mut error| {

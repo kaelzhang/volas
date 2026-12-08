@@ -56,6 +56,7 @@ pub struct CellWrites<'a> {
     staged_validity: Vec<(usize, Option<std::sync::Arc<crate::Bitmap>>)>,
     next_lead: Option<Option<super::lead::Lead>>,
     next_names: Option<std::sync::Arc<Vec<String>>>,
+    source_edit: Option<(usize, super::generation::SourceDirectory, Vec<(std::sync::Arc<str>, super::Anchors)>)>,
 }
 
 impl CellWrites<'_> {
@@ -129,13 +130,18 @@ impl CellWrites<'_> {
                 WriteAction::InPlace(values) => frame.columns[w.col].scatter_fixed(&w.rows, values),
                 WriteAction::Replace(column) => frame.columns[w.col] = column.clone(),
             }
-            frame.invalidate_computed_on_write_at(w.col);
+            frame.remove_computed_role(w.col);
         }
         for w in &self.writes {
             frame.columns[w.col].finish_growth();
         }
         if let Some(lead) = self.next_lead {
             frame.lead = lead;
+        }
+        if let Some((at, source, anchors)) = self.source_edit {
+            frame.source = source;
+            frame.install_kept_anchors(anchors);
+            frame.invalidate_cached_suffix(at, super::STALE_BY_WRITE);
         }
         #[cfg(debug_assertions)]
         frame.debug_check();
@@ -178,6 +184,34 @@ impl DataFrame {
             self.check_lead_values(&self.names[col], &values, 0, values.len())?;
             validated.push((col, rows, values));
         }
+
+        let mut final_cells = crate::SeededHashSet::default();
+        let may_repeat = validated.len() > 1 || validated.first().is_some_and(|(_, rows, _)| rows.len() > 1);
+        let mut changed = None;
+        for (col, rows, values) in validated.iter().rev() {
+            if self.is_computed(&self.names[*col]) {
+                let at = self.changed_column_start(&self.names[*col]);
+                changed = Some(changed.map_or(at, |earlier: usize| earlier.min(at)));
+                continue;
+            }
+            for (src, &row) in rows.iter().enumerate().rev() {
+                let cell = (*col, row);
+                if may_repeat {
+                    if final_cells.contains(&cell) { continue; }
+                    crate::reserve_row_storage(1, "written cells", |count| final_cells.try_reserve(count))?;
+                    final_cells.insert(cell);
+                }
+                let from = if values.len() == 1 { 0 } else { src };
+                if !super::computed::same_cell(&self.columns[*col], row, values, from) {
+                    let at = self.origin + row;
+                    changed = Some(changed.map_or(at, |earlier| earlier.min(at)));
+                }
+            }
+        }
+        let mut budget = crate::MemoryBudget::host_default();
+        let source_edit = changed.map(|at| {
+            Ok::<_, VolasError>((at, self.source.rewrite(at, self.origin + self.height, &mut budget)?, self.prepare_cached_suffix(at)?))
+        }).transpose()?;
 
         // Phase 2: build one MaterializationPlan across the whole batch
         // (including any lead trim triggered by invalidating a cached column,
@@ -237,7 +271,6 @@ impl DataFrame {
             crate::SharingMode::Owned,
             crate::Lifetime::Persistent,
         );
-        let mut budget = crate::MemoryBudget::host_default();
         let mut admitted = mat.admit(&mut budget)?;
         let next_lead = if written_computed.is_empty() {
             None
@@ -278,7 +311,7 @@ impl DataFrame {
             staged_validity.push((col, staged));
         }
         admitted.finish();
-        Ok(CellWrites { frame: self, writes: checked, staged_validity, next_lead, next_names })
+        Ok(CellWrites { frame: self, writes: checked, staged_validity, next_lead, next_names, source_edit })
     }
 
     /// Rows `[start, end)` as bars of this frame's data columns (every column but the

@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 
+use volas_compute::indicators::{CandleColumnPattern, candle_column_pattern};
 use volas_compute::raw::indicators as ind;
 use volas_time::TimeFrame;
 
@@ -362,10 +363,10 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         ("style", Some(pat)) => {
             // One registry lookup: an unknown pattern is a `None` spec (a "no such
             // sub-command" error). `bullish`/`bearish` are handled by the arm above.
-            let (pattern, lookback) = ind::candle_pattern(pat)?;
+            let (pattern, lookback) = candle_column_pattern(pat)?;
             let args = match pattern {
-                ind::CandlePattern::Penetration { default, .. } => vec![fmin(default, 0.0)],
-                ind::CandlePattern::Plain(_) => vec![],
+                CandleColumnPattern::Penetration { default, .. } => vec![fmin(default, 0.0)],
+                CandleColumnPattern::Plain(_) => vec![],
             };
             CommandSpec::owned(Cow::Owned(args), &["open", "high", "low", "close"]).fixed_lookback(lookback)
         }

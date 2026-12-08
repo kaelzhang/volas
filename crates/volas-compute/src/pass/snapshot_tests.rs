@@ -42,7 +42,7 @@ fn captured_seeded_smoothing_preserves_sampled_rows_and_states() {
                     let expected = codec.pass(&view, &mut ());
                     assert_eq!(actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{mode}, period{period}, wilder{wilder}, length{}", view.len());
                     for (end, words) in states.points.iter() {
-                        assert_eq!(codec.restore::<false>(words).unwrap().value().to_bits(), expected[end - 1].to_bits());
+                        assert_eq!(codec.restore(words).unwrap().value().to_bits(), expected[end - 1].to_bits());
                     }
                 }
             }
@@ -152,12 +152,12 @@ fn kernel_snapshot_admission_refuses_over_host_reservations_and_propagates_error
     already_failed.adopt_errors(&[&mark_fail]);
     assert_eq!(already_failed.take_error().unwrap_err(), volas_core::VolasError::Memory("first".into()));
 
-    let err = KernelPass::try_run_marked(&[1], over_words, |_| Vec::new()).err().unwrap();
+    let err = KernelPass::try_run_marked(&[1], over_words, |_| volas_core::Column::f64(Vec::new())).err().unwrap();
     assert!(matches!(err, volas_core::VolasError::Memory(_)));
-    let err = KernelPass::try_run_marked(&[1], 1, |s| {
+    let err = KernelPass::try_run_marked(&[1], 1, |s| volas_core::Column::f64({
         assert!(!s.reserve_points(1, over_words));
         Vec::new()
-    })
+    }))
     .err()
     .unwrap();
     assert!(matches!(err, volas_core::VolasError::Memory(_)));

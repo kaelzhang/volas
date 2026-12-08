@@ -1,10 +1,10 @@
-"""Every directive consumer treats non-finite numeric inputs as missing."""
+"""IEEE infinities and valid NaNs follow the same directive across entry points."""
 
 import numpy as np
 import pytest
 from hypothesis import given, settings, strategies as st
 
-from volas import DataFrame
+from volas import DataFrame, NA
 from test.exact import assert_exact
 
 
@@ -40,10 +40,13 @@ def _restore_hypothesis_settings(request):
 
 
 @pytest.mark.parametrize('bad', [np.inf, -np.inf])
-def test_repeat_comparison_nonfinite_is_missing(bad):
+def test_repeat_comparison_includes_infinity(bad):
     data = {'close': [3., 3., 3., bad, 3., 3., 3.], 'open': [2.] * 7}
     got = DataFrame(data).exec('repeat:3@(close>open)', dtype='float64')
-    assert_exact(got, np.array([np.nan, np.nan, 1., np.nan, np.nan, np.nan, 1.]))
+    repeated = 1.0 if bad > 0 else 0.0
+    assert_exact(got, np.array([np.nan, np.nan, 1., repeated, repeated, repeated, 1.]))
+    cells = DataFrame(data).exec('repeat:3@(close>open)', dtype='object')
+    assert cells[0] is NA and cells[1] is NA
 
 
 def _frame(data, start, end, directive, mode, initial=False):
@@ -61,48 +64,48 @@ def _frame(data, start, end, directive, mode, initial=False):
 @pytest.mark.parametrize('dtype', ['float32', 'float64'])
 @settings(max_examples=3, deadline=None, derandomize=True)
 @given(seed=st.integers(0, 2**16))
-def test_directive_nonfinite_paths_equal_nan_and_full(directive, mode, dtype, seed):
+def test_directive_nonfinite_paths_match_full_and_alternate_schedule(directive, mode, dtype, seed):
     rng = np.random.default_rng(seed)
     data = {k: rng.integers(-3, 4, 48).astype(dtype) for k in ['close', 'open']}
     for k, values in data.items():
         rows = np.unique(np.r_[0, 1, 15, 16, 17, 20, 21, 32, 47, rng.choice(48, 6, replace=False)])
         values[rows] = rng.choice([np.inf, -np.inf, np.nan], len(rows))
-    nan = {k: np.where(np.isfinite(v), v, np.nan) for k, v in data.items()}
-
-    def check(a, b, end):
-        expected = _frame(nan, 0, end, directive, 'plain').exec(directive, dtype='float64')
+    def check(a, b, end, rows=data):
+        full = _frame(rows, 0, end, directive, 'plain')
+        expected = full.exec(directive, dtype='float64')
         actual = a[directive].to_numpy(dtype='float64')
-        assert_exact(actual, b[directive].to_numpy(dtype='float64'), directive + ' inf/nan')
+        assert_exact(actual, b[directive].to_numpy(dtype='float64'), directive + ' alternate schedule')
         assert_exact(actual, expected[-len(a):], directive + ' full')
+        expected_missing = [value is NA for value in full.exec(directive, dtype='object')[-len(a):]]
+        assert a[directive].isna().to_list() == expected_missing
+        assert b[directive].isna().to_list() == expected_missing
         # A remembered fresh cache and the uncached evaluator must agree too.
         assert_exact(a[directive].to_numpy(dtype='float64'), actual, directive + ' remembered')
         if mode == 'plain':
             assert_exact(a.exec(directive, dtype='float64'), expected, directive + ' exec')
 
     if mode == 'plain':
-        check(_frame(data, 0, 48, directive, mode), _frame(nan, 0, 48, directive, mode), 48)
+        check(_frame(data, 0, 48, directive, mode), _frame(data, 0, 48, directive, mode), 48)
         return
     a = _frame(data, 0, 16, directive, mode, True)
-    b = _frame(nan, 0, 16, directive, mode, True)
+    b = _frame(data, 0, 16, directive, mode, True)
     check(a, b, 16)
     start = 16
     for end in [17, 20, 21, 22, 32, 33, 48]:
         a.append(_frame(data, start, end, directive, mode))
-        b.append(_frame(nan, start, end, directive, mode))
+        for row in range(start, end):
+            b.append(_frame(data, row, row + 1, directive, mode))
         check(a, b, end)
-        # Replace the forming row with a finite value and then a missing value,
+        # Replace the forming row with a finite value and then negative infinity,
         # so state/validity must be rolled back rather than advanced twice.
         for replacement in [1., -np.inf]:
             changed = {k: v.copy() for k, v in data.items()}
             changed['close'][end - 1] = replacement
-            normalized = {k: np.where(np.isfinite(v), v, np.nan) for k, v in changed.items()}
             a.append(_frame(changed, end - 1, end, directive, mode))
-            b.append(_frame(normalized, end - 1, end, directive, mode))
-            expected = _frame(normalized, 0, end, directive, 'plain').exec(directive, dtype='float64')
-            assert_exact(a[directive].to_numpy(dtype='float64'), expected[-len(a):], directive + ' forming/full')
-            assert_exact(a[directive].to_numpy(dtype='float64'), b[directive].to_numpy(dtype='float64'), directive + ' forming inf/nan')
+            b.append(_frame(changed, end - 1, end, directive, mode))
+            check(a, b, end, changed)
         # Restore the original last row before continuing the independent ledger.
         a.append(_frame(data, end - 1, end, directive, mode))
-        b.append(_frame(nan, end - 1, end, directive, mode))
+        b.append(_frame(data, end - 1, end, directive, mode))
         check(a, b, end)
         start = end

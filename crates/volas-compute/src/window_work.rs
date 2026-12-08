@@ -6,6 +6,20 @@ mod tests {
     use crate::raw::indicators as ind;
     use crate::window;
 
+    use volas_core::{Column, MemoryBudget, ReductionOptions, Validity};
+
+    fn window_values(data: &[f64], size: usize, minimum: usize, metric: window::WindowMetric<'_>) -> Vec<f64> {
+        let valid = Validity::from_valid_iter(data.len(), data.iter().map(|value| value.is_finite())).unwrap();
+        let source = Column::f64_with(data.to_vec(), valid).unwrap();
+        let result = window::WindowRequest::Trailing {
+            window: size, min_periods: minimum, center: false, metric,
+            options: ReductionOptions::default(),
+        }.run(&source, None, &mut MemoryBudget::host_default()).unwrap();
+        (0..result.len()).map(|row| {
+            if result.is_valid(row) { result.get_f64(row) } else { f64::NAN }
+        }).collect()
+    }
+
     const N: usize = 1024;
     const W: usize = 256; // N / 4: 256 * 1.375e306 = 3.52e308 > f64::MAX; O(n*W) >= 196_608 ops (> 192*N)
     const BUDGET: usize = 48 * N; // 49_152: well above O(n), far below O(n*W) / O(n^2)
@@ -43,19 +57,19 @@ mod tests {
         ];
         for (label, data) in &cases {
             for (kind, w) in [("rolling", W), ("expanding", usize::MAX)] {
-                let (m, used) = measure_work(BUDGET, || window::mean(data, w, 2).unwrap());
+                let (m, used) = measure_work(BUDGET, || window_values(data, w, 2, window::WindowMetric::Mean));
                 assert!(m[N - 1].is_finite(), "mean {label} {kind}: used={used}");
 
-                let (v, used) = measure_work(BUDGET, || window::var(data, w, 2, 1).unwrap());
+                let (v, used) = measure_work(BUDGET, || window_values(data, w, 2, window::WindowMetric::Var(1)));
                 assert!(!v[N - 1].is_nan(), "var {label} {kind}: used={used}");
 
-                let (s, used) = measure_work(BUDGET, || window::std(data, w, 2, 1).unwrap());
+                let (s, used) = measure_work(BUDGET, || window_values(data, w, 2, window::WindowMetric::Std(1)));
                 assert!(s[N - 1].is_finite(), "std {label} {kind}: used={used}");
 
-                let (e, used) = measure_work(BUDGET, || window::sem(data, w, 2, 1).unwrap());
+                let (e, used) = measure_work(BUDGET, || window_values(data, w, 2, window::WindowMetric::Sem(1)));
                 assert!(e[N - 1].is_finite(), "sem {label} {kind}: used={used}");
 
-                let (tot, used) = measure_work(BUDGET, || window::sum(data, w, 2).unwrap());
+                let (tot, used) = measure_work(BUDGET, || window_values(data, w, 2, window::WindowMetric::Sum));
                 assert!(!tot[N - 1].is_nan(), "sum {label} {kind}: used={used}");
             }
         }
@@ -154,14 +168,14 @@ mod tests {
             }
         };
 
-        let ref_win_mean_r = window::mean(&base_x, p, 2).unwrap();
-        let ref_win_mean_e = window::mean(&base_x, usize::MAX, 2).unwrap();
-        let ref_win_var_r = window::var(&base_x, p, 2, 1).unwrap();
-        let ref_win_var_e = window::var(&base_x, usize::MAX, 2, 1).unwrap();
-        let ref_win_std_r = window::std(&base_x, p, 2, 1).unwrap();
-        let ref_win_std_e = window::std(&base_x, usize::MAX, 2, 1).unwrap();
-        let ref_win_sem_r = window::sem(&base_x, p, 2, 1).unwrap();
-        let ref_win_sem_e = window::sem(&base_x, usize::MAX, 2, 1).unwrap();
+        let ref_win_mean_r = window_values(&base_x, p, 2, window::WindowMetric::Mean);
+        let ref_win_mean_e = window_values(&base_x, usize::MAX, 2, window::WindowMetric::Mean);
+        let ref_win_var_r = window_values(&base_x, p, 2, window::WindowMetric::Var(1));
+        let ref_win_var_e = window_values(&base_x, usize::MAX, 2, window::WindowMetric::Var(1));
+        let ref_win_std_r = window_values(&base_x, p, 2, window::WindowMetric::Std(1));
+        let ref_win_std_e = window_values(&base_x, usize::MAX, 2, window::WindowMetric::Std(1));
+        let ref_win_sem_r = window_values(&base_x, p, 2, window::WindowMetric::Sem(1));
+        let ref_win_sem_e = window_values(&base_x, usize::MAX, 2, window::WindowMetric::Sem(1));
 
         let ref_ma = ind::ma(&base_x, p, 0);
         let ref_wma = ind::wma(&base_x, p, 0);
@@ -185,14 +199,14 @@ mod tests {
             let sx: Vec<f64> = base_x.iter().map(|&v| shift(v, exp)).collect();
             let sy: Vec<f64> = base_y.iter().map(|&v| shift(v, exp)).collect();
 
-            check_scaled("win_mean_r", &window::mean(&sx, p, 2).unwrap(), &ref_win_mean_r, exp, 1);
-            check_scaled("win_mean_e", &window::mean(&sx, usize::MAX, 2).unwrap(), &ref_win_mean_e, exp, 1);
-            check_scaled("win_var_r", &window::var(&sx, p, 2, 1).unwrap(), &ref_win_var_r, exp, 2);
-            check_scaled("win_var_e", &window::var(&sx, usize::MAX, 2, 1).unwrap(), &ref_win_var_e, exp, 2);
-            check_scaled("win_std_r", &window::std(&sx, p, 2, 1).unwrap(), &ref_win_std_r, exp, 1);
-            check_scaled("win_std_e", &window::std(&sx, usize::MAX, 2, 1).unwrap(), &ref_win_std_e, exp, 1);
-            check_scaled("win_sem_r", &window::sem(&sx, p, 2, 1).unwrap(), &ref_win_sem_r, exp, 1);
-            check_scaled("win_sem_e", &window::sem(&sx, usize::MAX, 2, 1).unwrap(), &ref_win_sem_e, exp, 1);
+            check_scaled("win_mean_r", &window_values(&sx, p, 2, window::WindowMetric::Mean), &ref_win_mean_r, exp, 1);
+            check_scaled("win_mean_e", &window_values(&sx, usize::MAX, 2, window::WindowMetric::Mean), &ref_win_mean_e, exp, 1);
+            check_scaled("win_var_r", &window_values(&sx, p, 2, window::WindowMetric::Var(1)), &ref_win_var_r, exp, 2);
+            check_scaled("win_var_e", &window_values(&sx, usize::MAX, 2, window::WindowMetric::Var(1)), &ref_win_var_e, exp, 2);
+            check_scaled("win_std_r", &window_values(&sx, p, 2, window::WindowMetric::Std(1)), &ref_win_std_r, exp, 1);
+            check_scaled("win_std_e", &window_values(&sx, usize::MAX, 2, window::WindowMetric::Std(1)), &ref_win_std_e, exp, 1);
+            check_scaled("win_sem_r", &window_values(&sx, p, 2, window::WindowMetric::Sem(1)), &ref_win_sem_r, exp, 1);
+            check_scaled("win_sem_e", &window_values(&sx, usize::MAX, 2, window::WindowMetric::Sem(1)), &ref_win_sem_e, exp, 1);
 
             check_scaled("ma", &ind::ma(&sx, p, 0), &ref_ma, exp, 1);
             check_scaled("wma", &ind::wma(&sx, p, 0), &ref_wma, exp, 1);
@@ -218,9 +232,9 @@ mod tests {
         let spike = [1.0, 1.0, big, 1.0, 1.0, 1.0];
         // Window [1, 1, 2^1017, 1]: exact mean = (2^1017 + 3)/4 = 2^1015 (rounds to 2^1015).
         assert_eq!(ind::ma(&spike, 4, 0)[3], shift(1.0, 1015));
-        assert_eq!(window::mean(&spike, 4, 4).unwrap()[3], shift(1.0, 1015));
+        assert_eq!(window_values(&spike, 4, 4, window::WindowMetric::Mean)[3], shift(1.0, 1015));
         // Sample std of [1, 1, big, 1]: sqrt((3/4)*(big-1)^2 / 3) = (big-1)/2 -> 2^1016.
-        assert_eq!(window::std(&spike, 4, 4, 1).unwrap()[3], shift(1.0, 1016));
+        assert_eq!(window_values(&spike, 4, 4, window::WindowMetric::Std(1))[3], shift(1.0, 1016));
         // Population std of [1, 1, big, 1]: sqrt(3/16) * (big - 1) -> sqrt(3)/4 * big.
         let want_pop_std = (3.0_f64.sqrt() * 0.25) * big;
         assert!((ind::stddev(&spike, 4, 1.0, 0)[3] - want_pop_std).abs() <= want_pop_std * 2.0 * f64::EPSILON);
@@ -229,7 +243,7 @@ mod tests {
         let spike_leave = [1.0, 1.0, big, 1.0, 1.0, 1.0, 1.0];
         assert_eq!(ind::ma(&spike_leave, 4, 0)[6], 1.0);
         assert_eq!(ind::stddev(&spike_leave, 4, 1.0, 0)[6], 0.0);
-        assert_eq!(window::std(&spike_leave, 4, 4, 1).unwrap()[6], 0.0);
+        assert_eq!(window_values(&spike_leave, 4, 4, window::WindowMetric::Std(1))[6], 0.0);
         assert_eq!(ind::wma(&spike_leave, 4, 0)[6], 1.0);
         assert_eq!(ind::linearreg(&spike_leave, 4, 0)[6], 1.0);
     }
@@ -287,20 +301,20 @@ mod tests {
         let mixed = [1e308, 1e308, f64::NAN, f64::NEG_INFINITY, 1e308, 1e308, 1e308, 2.0, 4.0];
         let y_mix = [1.0, 2.0, 3.0, 4.0, 1e200, 2e200, 3e200, 4.0, 5.0];
         let marks = [1, 2, 4, 6, 8];
-        assert!(KernelPass::run_marked(&marks, |s| ind::sum_pass(&mixed, 3, 0, s)).is_some());
-        assert!(KernelPass::run_marked(&marks, |s| kernels::sma_pass(&mixed, 3, 0, s)).is_some());
-        assert!(KernelPass::run_marked(&marks, |s| ind::wma_pass(&mixed, 3, 0, s)).is_some());
-        assert!(KernelPass::run_marked(&[2], |s| ind::wma_pass(&[1e308, f64::INFINITY, 1e308, 1e308], 3, 0, s)).is_some());
+        assert!(KernelPass::run_marked(&marks, |s| volas_core::Column::f64(ind::sum_pass(&mixed, 3, 0, s))).is_some());
+        assert!(KernelPass::run_marked(&marks, |s| volas_core::Column::f64(kernels::sma_pass(&mixed, 3, 0, s))).is_some());
+        assert!(KernelPass::run_marked(&marks, |s| volas_core::Column::f64(ind::wma_pass(&mixed, 3, 0, s))).is_some());
+        assert!(KernelPass::run_marked(&[2], |s| volas_core::Column::f64(ind::wma_pass(&[1e308, f64::INFINITY, 1e308, 1e308], 3, 0, s))).is_some());
         assert!(ind::wma(&[1.0, f64::NAN, 2.0, 3.0], 3, 0)[2].is_nan());
-        assert!(KernelPass::run_marked(&marks, |s| ind::var_pass(&mixed, 3, 0, s)).is_some());
-        assert!(KernelPass::run_marked(&marks, |s| ind::correl_pass(&mixed, &y_mix, 3, 0, s)).is_some());
-        assert!(KernelPass::run_marked(&marks, |s| ind::boll_band_pass(&mixed, 3, 2.0, ind::BollLine::Upper, 0, s)).is_some());
-        assert!(KernelPass::run_marked(&marks, |s| ind::cci_pass(&mixed, &mixed, &mixed, 3, 0, s)).is_some());
-        assert!(KernelPass::run_marked(&marks, |s| ind::linreg_pass(&mixed, 3, ind::LinregLine::Value, 0, s)).is_some());
+        assert!(KernelPass::run_marked(&marks, |s| volas_core::Column::f64(ind::var_pass(&mixed, 3, 0, s))).is_some());
+        assert!(KernelPass::run_marked(&marks, |s| volas_core::Column::f64(ind::correl_pass(&mixed, &y_mix, 3, 0, s))).is_some());
+        assert!(KernelPass::run_marked(&marks, |s| volas_core::Column::f64(ind::boll_band_pass(&mixed, 3, 2.0, ind::BollLine::Upper, 0, s))).is_some());
+        assert!(KernelPass::run_marked(&marks, |s| volas_core::Column::f64(ind::cci_pass(&mixed, &mixed, &mixed, 3, 0, s))).is_some());
+        assert!(KernelPass::run_marked(&marks, |s| volas_core::Column::f64(ind::linreg_pass(&mixed, 3, ind::LinregLine::Value, 0, s))).is_some());
 
         // 2. Internal sum & dispersion with -inf entering and leaving, plus constant 1e200 window.
         let neg_inf_series = [1.0, f64::NEG_INFINITY, 1e200, 1e200, 1e200, 2.0];
-        let (sum_int, _) = ind::sum_internal_pass_with_finiteness(&neg_inf_series, 2, 0, &mut ());
+        let (sum_int, _) = ind::sum_pass_with_finiteness(&neg_inf_series, 2, 0, &mut ());
         assert_eq!(sum_int[1], f64::NEG_INFINITY);
         let sma_int = kernels::sma_internal_pass(&neg_inf_series, 2, 0, &mut ());
         assert_eq!(sma_int[1], f64::NEG_INFINITY);
@@ -311,7 +325,7 @@ mod tests {
 
         // 3. window::var where finish_var starts on a NaN row (1.0 leaves -> [1e-200, 2e-200, NaN]).
         let nan_start = [1.0, 1e-200, 2e-200, f64::NAN, 3e-200];
-        let wv = window::var(&nan_start, 3, 2, 1).unwrap();
+        let wv = window_values(&nan_start, 3, 2, window::WindowMetric::Var(1));
         assert_eq!(wv[3], 0.0);
 
         // 4. BetaMode::Scaled across a segment boundary (4 consecutive ~1e155 returns so dx² overflows,
@@ -355,7 +369,7 @@ mod tests {
             1.0, 2.0, 2.0, 4.0, 4.0, 8.0];
         let bq_batch = ind::beta(&bx_q, &by_q, 6, 0);
         assert_eq!(bq_batch[6].to_bits(), 0.0_f64.to_bits());
-        assert!(KernelPass::run_marked(&[7, 8, 9], |s| ind::beta_pass(&bx_q, &by_q, 6, 0, s)).is_some());
+        assert!(KernelPass::run_marked(&[7, 8, 9], |s| volas_core::Column::f64(ind::beta_pass(&bx_q, &by_q, 6, 0, s))).is_some());
         let mut st_q = ind::beta_state(&bx_q[..6], &by_q[..6], 6, 0).unwrap();
         let mut nx_q = st_q.clone();
         for (r, &want) in bq_batch.iter().enumerate().skip(6) {
@@ -414,8 +428,8 @@ mod tests {
         assert!(cci_alt[4..].iter().all(|v| v.is_finite()));
         // Exact cancelling mean == 0 in SlidingSum::Scaled + all-zero window.
         let cancel_sum = [1e308, 1e308, -1e308, -1e308, 0.0, 0.0, 0.0, 0.0];
-        assert_eq!(window::mean(&cancel_sum, 4, 2).unwrap()[3], 0.0);
-        assert_eq!(window::mean(&cancel_sum, 4, 2).unwrap()[7], 0.0);
+        assert_eq!(window_values(&cancel_sum, 4, 2, window::WindowMetric::Mean)[3], 0.0);
+        assert_eq!(window_values(&cancel_sum, 4, 2, window::WindowMetric::Mean)[7], 0.0);
 
         // 7. 3-word inexact Csum within 400-bit span: starts with overflowing [s_hi, s_hi, s_hi]
         //    so Scaled activates at row 2, then s_mid (word 2) + s_lo (word 3) enter on slide_one!
@@ -424,8 +438,8 @@ mod tests {
         let s_mid = shift(1.0, 960);
         let s_lo = shift(1.0, 700);
         let promo = [s_hi, s_hi2, s_hi, s_mid, s_lo, s_hi];
-        assert!(window::mean(&promo, 3, 2).unwrap()[2..].iter().all(|v| v.is_finite()));
-        assert!(window::std(&promo, 3, 2, 1).unwrap()[2..].iter().all(|v| v.is_finite()));
+        assert!(window_values(&promo, 3, 2, window::WindowMetric::Mean)[2..].iter().all(|v| v.is_finite()));
+        assert!(window_values(&promo, 3, 2, window::WindowMetric::Std(1))[2..].iter().all(|v| v.is_finite()));
         assert!(ind::wma(&promo, 3, 0)[2..].iter().all(|v| v.is_finite()));
         assert!(ind::linearreg(&promo, 3, 0)[2..].iter().all(|v| v.is_finite()));
         let promo_y = [s_hi2, s_hi, s_hi2, s_mid, s_lo, s_hi];
@@ -436,7 +450,7 @@ mod tests {
         let r_mid = shift(1.0, 400);
         let r_hi = shift(1.0, 520) + shift(1.0, 468);
         let three_band = [r_lo, r_mid, r_hi];
-        assert!(window::std(&three_band, 3, 3, 1).unwrap()[2].is_finite());
+        assert!(window_values(&three_band, 3, 3, window::WindowMetric::Std(1))[2].is_finite());
         assert!(volas_numeric::window::window_shifted_var_stat(three_band.into_iter(), r_lo, 3, None) > 0.0);
         assert!(volas_numeric::window::window_shifted_mean_std(three_band.into_iter(), r_lo, 3, 0).1 > 0.0);
         assert!(volas_numeric::window::correl_window_recover(&three_band, &[r_mid, r_lo, r_hi], (r_lo, r_mid)).is_finite());
@@ -459,9 +473,9 @@ mod tests {
 
         // 9. TRIMA with S::CAPTURE hitting delayed `ahead` inexact re-sum and overflow break.
         let tr = [1e20, 1.0, 1e-20, 1.0, 1.0, 1.0, 1.0, 1.0];
-        assert!(KernelPass::run_marked(&[4, 7], |s| ind::trima_pass(&tr, 4, 0, s)).is_some());
+        assert!(KernelPass::run_marked(&[4, 7], |s| volas_core::Column::f64(ind::trima_pass(&tr, 4, 0, s))).is_some());
         let tr_over = [1e308; 8];
-        assert!(KernelPass::run_marked(&[4, 7], |s| ind::trima_pass(&tr_over, 4, 0, s)).is_some());
+        assert!(KernelPass::run_marked(&[4, 7], |s| volas_core::Column::f64(ind::trima_pass(&tr_over, 4, 0, s))).is_some());
 
         // 10. Subtotal overflow on read (sum = MAX, comp = 2^970: both words finite and exact,
         //     yet sum + comp overflows when read by mean) in ma and wma, plus post-drop state
@@ -471,9 +485,9 @@ mod tests {
         let wma_half_ulp_over = [f64::MAX, shift(1.0, 968), shift(1.0, 968), 0.0];
         assert!(ind::wma(&wma_half_ulp_over, 3, 0)[2..].iter().all(|v| v.is_finite()));
         let scaled_drop = [shift(1.5, 1023), shift(1.0, 960), shift(1.5, 1023), shift(1.5, 1023), shift(1.0, 960)];
-        assert!(KernelPass::run_marked(&[2, 3, 4], |s| ind::sum_pass(&scaled_drop, 3, 0, s)).is_some());
+        assert!(KernelPass::run_marked(&[2, 3, 4], |s| volas_core::Column::f64(ind::sum_pass(&scaled_drop, 3, 0, s))).is_some());
         let wide_drop = [1e308, 1e308, 1e-200, 1e308, 1e308];
-        assert!(KernelPass::run_marked(&[3, 4], |s| ind::sum_pass(&wide_drop, 3, 0, s)).is_some());
+        assert!(KernelPass::run_marked(&[3, 4], |s| volas_core::Column::f64(ind::sum_pass(&wide_drop, 3, 0, s))).is_some());
 
         // 11. Direct unit checks for amortized helpers on all-zero and constant windows (Scaled & Wide).
         assert_eq!(
@@ -534,10 +548,10 @@ mod tests {
         let ref_lo = ind::boll_lower(&base, p, 2.0, 0);
         let ref_bbw = ind::bbw(&base, p, 0);
         let ref_rstd = kernels::rolling_std(&base, p, 1, 0);
-        let ref_wvar_r = window::var(&base, p, 2, 1).unwrap();
-        let ref_wvar_e = window::var(&base, usize::MAX, 2, 1).unwrap();
-        let ref_wstd_e = window::std(&base, usize::MAX, 2, 1).unwrap();
-        let ref_wsem_e = window::sem(&base, usize::MAX, 2, 1).unwrap();
+        let ref_wvar_r = window_values(&base, p, 2, window::WindowMetric::Var(1));
+        let ref_wvar_e = window_values(&base, usize::MAX, 2, window::WindowMetric::Var(1));
+        let ref_wstd_e = window_values(&base, usize::MAX, 2, window::WindowMetric::Std(1));
+        let ref_wsem_e = window_values(&base, usize::MAX, 2, window::WindowMetric::Sem(1));
 
         let assert_scaled_bits = |label: &str, got: &[f64], ord: &[f64], exp: i32, deg: i32| {
             for (i, (&g, &o)) in got.iter().zip(ord).enumerate() {
@@ -564,10 +578,10 @@ mod tests {
             assert_scaled_bits("boll_lower", &got_lo, &ref_lo, exp, 1);
             assert_scaled_bits("bbw", &got_bbw, &ref_bbw, exp, 0);
             assert_scaled_bits("rolling_std", &got_rstd, &ref_rstd, exp, 1);
-            assert_scaled_bits("win_var_r", &window::var(&scaled, p, 2, 1).unwrap(), &ref_wvar_r, exp, 2);
-            assert_scaled_bits("win_var_e", &window::var(&scaled, usize::MAX, 2, 1).unwrap(), &ref_wvar_e, exp, 2);
-            assert_scaled_bits("win_std_e", &window::std(&scaled, usize::MAX, 2, 1).unwrap(), &ref_wstd_e, exp, 1);
-            assert_scaled_bits("win_sem_e", &window::sem(&scaled, usize::MAX, 2, 1).unwrap(), &ref_wsem_e, exp, 1);
+            assert_scaled_bits("win_var_r", &window_values(&scaled, p, 2, window::WindowMetric::Var(1)), &ref_wvar_r, exp, 2);
+            assert_scaled_bits("win_var_e", &window_values(&scaled, usize::MAX, 2, window::WindowMetric::Var(1)), &ref_wvar_e, exp, 2);
+            assert_scaled_bits("win_std_e", &window_values(&scaled, usize::MAX, 2, window::WindowMetric::Std(1)), &ref_wstd_e, exp, 1);
+            assert_scaled_bits("win_sem_e", &window_values(&scaled, usize::MAX, 2, window::WindowMetric::Sem(1)), &ref_wsem_e, exp, 1);
 
             // Row-by-row var_step and boll_band_step must agree bit-for-bit with batch.
             let mut vst = ind::var_state(&scaled[..p], p, 0).unwrap();
@@ -691,27 +705,27 @@ mod tests {
 
         for marks in [&all_marks, &periodic_marks] {
             let (pass, used) = measure_work(BUDGET, || {
-                KernelPass::run_marked(marks, |st| ind::stddev_pass(&alt, W, 1.0, 0, st)).unwrap()
+                KernelPass::run_marked(marks, |st| volas_core::Column::f64(ind::stddev_pass(&alt, W, 1.0, 0, st))).unwrap()
             });
-            assert_eq!(pass.values[N - 1], s, "stddev marks={} used={used}", marks.len());
+            assert_eq!(pass.values.get_f64(N - 1), s, "stddev marks={} used={used}", marks.len());
 
             let (pass, used) = measure_work(BUDGET, || {
-                KernelPass::run_marked(marks, |st| ind::var_pass(&alt, W, 0, st)).unwrap()
+                KernelPass::run_marked(marks, |st| volas_core::Column::f64(ind::var_pass(&alt, W, 0, st))).unwrap()
             });
-            assert_eq!(pass.values[N - 1], f64::INFINITY, "var marks={} used={used}", marks.len());
+            assert_eq!(pass.values.get_f64(N - 1), f64::INFINITY, "var marks={} used={used}", marks.len());
 
             let (pass, used) = measure_work(BUDGET, || {
-                KernelPass::run_marked(marks, |st| {
+                KernelPass::run_marked(marks, |st| volas_core::Column::f64({
                     ind::boll_band_pass(&alt, W, 2.0, ind::BollLine::Upper, 0, st)
-                })
+                }))
                 .unwrap()
             });
-            assert!(pass.values[N - 1].is_finite(), "boll marks={} used={used}", marks.len());
+            assert!(pass.values.get_f64(N - 1).is_finite(), "boll marks={} used={used}", marks.len());
 
             let (pass, used) = measure_work(BUDGET, || {
-                KernelPass::run_marked(marks, |st| ind::correl_pass(&alt, &alt_y, W, 0, st)).unwrap()
+                KernelPass::run_marked(marks, |st| volas_core::Column::f64(ind::correl_pass(&alt, &alt_y, W, 0, st))).unwrap()
             });
-            assert_eq!(pass.values[N - 1], 0.0, "correl marks={} used={used}", marks.len());
+            assert_eq!(pass.values.get_f64(N - 1), 0.0, "correl marks={} used={used}", marks.len());
         }
 
         // Beta with overflowing shifted return squares and every-row checkpoint marks.
@@ -720,9 +734,9 @@ mod tests {
             .collect();
         let by = base_series(N, 1);
         let (pass, used) = measure_work(BUDGET, || {
-            KernelPass::run_marked(&all_marks, |st| ind::beta_pass(&bx, &by, W, 0, st)).unwrap()
+            KernelPass::run_marked(&all_marks, |st| volas_core::Column::f64(ind::beta_pass(&bx, &by, W, 0, st))).unwrap()
         });
-        assert!(pass.values[N - 1].is_finite(), "beta marks used={used}");
+        assert!(pass.values.get_f64(N - 1).is_finite(), "beta marks used={used}");
 
         // Bit-for-bit checkpoint states and resumed values across all three slide orders,
         // covering overflowing squares, 3-word finite sums, and overflow-then-cancel sums.
@@ -734,7 +748,7 @@ mod tests {
         let small_y = [s, s, -s, -s, s, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
         let small_marks: Vec<usize> = (1..small_x.len()).collect();
 
-        let vp = KernelPass::run_marked(&small_marks, |st| ind::var_pass(&small_x, p, 0, st)).unwrap();
+        let vp = KernelPass::run_marked(&small_marks, |st| volas_core::Column::f64(ind::var_pass(&small_x, p, 0, st))).unwrap();
         for m in 1..=small_x.len() {
             let got = if m == small_x.len() {
                 vp.after.as_slice()
@@ -747,9 +761,9 @@ mod tests {
             assert_eq!(bits(got), bits(&want), "var checkpoint state at {m}");
         }
 
-        let bp = KernelPass::run_marked(&small_marks, |st| {
+        let bp = KernelPass::run_marked(&small_marks, |st| volas_core::Column::f64({
             ind::boll_band_pass(&small_x, p, 2.0, ind::BollLine::Upper, 0, st)
-        })
+        }))
         .unwrap();
         for m in 1..=small_x.len() {
             let got = if m == small_x.len() {
@@ -763,9 +777,9 @@ mod tests {
             assert_eq!(bits(got), bits(&want), "boll checkpoint state at {m}");
         }
 
-        let cp = KernelPass::run_marked(&small_marks, |st| {
+        let cp = KernelPass::run_marked(&small_marks, |st| volas_core::Column::f64({
             ind::correl_pass(&small_x, &small_y, p, 0, st)
-        })
+        }))
         .unwrap();
         for m in 1..=small_x.len() {
             let got = if m == small_x.len() {
@@ -782,9 +796,9 @@ mod tests {
         let b_small_x = [1e-100, 1e100, 1e-100, 2e100, 1e-100, 3e100, 1e-100, 4e100, 1.0, 2.0];
         let b_small_y = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
         let b_marks: Vec<usize> = (1..b_small_x.len()).collect();
-        let betap = KernelPass::run_marked(&b_marks, |st| {
+        let betap = KernelPass::run_marked(&b_marks, |st| volas_core::Column::f64({
             ind::beta_pass(&b_small_x, &b_small_y, p, 0, st)
-        })
+        }))
         .unwrap();
         for m in 1..=b_small_x.len() {
             let got = if m == b_small_x.len() {
@@ -820,8 +834,8 @@ mod tests {
             let prefix = &base[..end];
             let mut ext = prefix.to_vec();
             ext.push(1.0);
-            let short = window::var(prefix, 5, 2, 1).unwrap();
-            let long = window::var(&ext, 5, 2, 1).unwrap();
+            let short = window_values(prefix, 5, 2, window::WindowMetric::Var(1));
+            let long = window_values(&ext, 5, 2, window::WindowMetric::Var(1));
             assert_eq!(
                 short[end - 1].to_bits(),
                 long[end - 1].to_bits(),

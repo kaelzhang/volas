@@ -96,7 +96,7 @@ fn an_interior_float_copy_releases_its_source_and_memoizes_only_its_own_bytes() 
     let owner = Arc::new(vec![1.0, 2.0, 3.0, 4.0]);
     let weak = Arc::downgrade(&owner);
     let buffer = crate::buffer::Buffer::from_shared_range(Arc::clone(&owner), 0..4).unwrap();
-    let mut df = DataFrame::new(vec!["a".into(), "b".into()], vec![Column { data: ColumnData::F64(buffer) }, Column::f64(vec![0.0; 4])], None).unwrap();
+    let mut df = DataFrame::new(vec!["a".into(), "b".into()], vec![Column::from_f64_buffer(buffer, crate::Validity::dense()).unwrap(), Column::f64(vec![0.0; 4])], None).unwrap();
     drop(owner);
     let copy = df.rows(1, 3, &NoReplay).unwrap();
     assert_eq!(copy.column("a").unwrap().known_has_nan(), None);
@@ -135,7 +135,7 @@ fn a_joint_visible_and_lead_slab_preserves_float_bits_and_separate_nan_facts() {
 fn a_prefix_copy_writes_only_its_visible_range_and_releases_the_source() {
     let mut df = DataFrame::new(vec!["x".into(), "y".into(), "ma".into()],
         vec![Column::f64((0..100).map(f64::from).collect()), Column::f64(vec![2.0; 100]), Column::f64(vec![0.0; 100])], None).unwrap();
-    let Column { data: ColumnData::F64(source) } = df.column("x").unwrap() else { unreachable!() };
+    let Column { data: ColumnData::F64(source, _) } = df.column("x").unwrap() else { unreachable!() };
     let guard = source.keepalive();
     let weak = Arc::downgrade(&guard);
     drop(guard);
@@ -501,20 +501,23 @@ fn a_time_zone_change_is_a_new_series() {
 fn a_frame_has_unique_column_names_and_labels() {
     let twice = DataFrame::new(vec!["a".into(), "a".into()], vec![Column::f64(vec![1.0]); 2], None);
     assert!(matches!(twice, Err(VolasError::Value(_))));
-    let col = Column { data: ColumnData::Datetime(crate::buffer::Buffer::from(vec![5i64, 5])) };
+    let col = Column::datetime(vec![5, 5]).unwrap();
     assert!(matches!(Index::from_column(&col), Err(VolasError::Value(_))));
-    let col = Column { data: ColumnData::Datetime(crate::buffer::Buffer::from(vec![5i64, 3])) };
+    let col = Column::datetime(vec![5, 3]).unwrap();
     assert!(Index::from_column(&col).is_err());
     // Missing timestamps fail before a datetime index can be admitted.
     let nat = crate::datetime::NAT;
-    assert!(Index::from_column(&Column { data: ColumnData::Datetime(crate::buffer::Buffer::from(vec![nat, 1, nat])) }).is_err());
+    assert!(Index::from_column(&Column::datetime_with(vec![nat, 1, nat], crate::Validity::from_valid_iter(3, [false, true, false]).unwrap()).unwrap()).is_err());
 }
 
 /// A frame's labels never repeat; datetime labels are present and time ordered.
 #[test]
 fn a_frame_is_labelled_by_unique_labels() {
     let df = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0, 2.0, 3.0, 4.0])], None).unwrap();
-    let ts = |v: Vec<i64>| Column { data: ColumnData::Datetime(crate::buffer::Buffer::from(v)) };
+    let ts = |v: Vec<i64>| {
+        let valid = crate::Validity::from_valid_iter(v.len(), v.iter().map(|&value| value != i64::MIN)).unwrap();
+        Column::datetime_with(v, valid).unwrap()
+    };
     let labelled = df.with_labels(&ts(vec![10, 20, 25, 30]), Tz::Utc, Some("t".into())).unwrap();
     assert_eq!((labelled.index().len(), labelled.index().tz(), labelled.index().name()), (4, Tz::Utc, Some("t")));
     for repeated in [vec![10, 20, 20, 30], vec![10, 20, 10, 30]] {
@@ -699,7 +702,7 @@ fn interleaved_raw_float_history_preserves_known_clean_facts_and_independent_ran
     values[890] = -0.0;
     let mut df = DataFrame::new(vec!["raw_a".into(), "ma".into(), "raw_b".into()],
         vec![Column::f64(values), Column::f64(vec![0.0; 1000]), Column::f64(vec![2.0; 1000])], None).unwrap();
-    let Column { data: ColumnData::F64(source) } = df.column("raw_a").unwrap() else { unreachable!() };
+    let Column { data: ColumnData::F64(source, _) } = df.column("raw_a").unwrap() else { unreachable!() };
     let guard = source.keepalive();
     let weak = Arc::downgrade(&guard);
     drop(guard);

@@ -152,7 +152,7 @@ fn asi_totals_wide(mut out: Vec<f64>, bars: impl Fn(usize) -> [f64; 6], t: f64, 
 }
 
 #[inline(always)]
-fn asi_add(state: &mut [f64; 2], bars: [f64; 6], t: f64) -> f64 {
+pub(crate) fn asi_add(state: &mut [f64; 2], bars: [f64; 6], t: f64) -> f64 {
     let increment = asi_si::<false>(bars, t);
     let sum = state[0] + increment;
     if state[1] == 0.0 && sum.is_finite() {

@@ -1,7 +1,7 @@
 //! The open (forming) period of a cumulation: the small frame of fine bars whose
 //! cumulation is the forming coarse bar.
 
-use volas_core::{AdmittedAppend, AdmittedBar, DataFrame, Derivation, FoldLayout, IndexKind, Result, VolasError};
+use volas_core::{AdmittedAppend, AdmittedBar, DataFrame, Derivation, FoldLayout, IndexKind, MemoryBudget, Result, VolasError};
 
 /// The fine bars of the period still forming — the small frame a time-frame
 /// frame (and a [`crate::Cumulator`]) keeps, whose cumulation is the forming coarse
@@ -24,6 +24,11 @@ impl OpenPeriod {
         if ts.is_empty() {
             return Err(VolasError::Value("an open period needs at least one bar".into()));
         }
+        let bars = if bars.has_computed() {
+            bars.derive_slice(0, bars.height(), Derivation::NewSeries)?
+        } else {
+            bars
+        };
         Ok(OpenPeriod { bars, layout: None })
     }
 
@@ -54,22 +59,23 @@ impl OpenPeriod {
         Ok(())
     }
 
-    /// Consume a complete schema-admitted bar without checking its columns again.
+    /// Consume a complete schema-admitted raw bar.
     pub fn push_bar(&mut self, bar: &AdmittedBar<'_, '_>) -> Result<()> {
-        self.check_bar(bar)?.land()
+        self.push_bar_with_budget(bar, &mut MemoryBudget::host_default())
     }
 
-    /// Prepare this bar's single append boundary before any displayed or
-    /// checkpoint row changes. The returned plan holds the period exclusively.
-    pub fn check_bar<'f, 'r>(&'f mut self, bar: &'r AdmittedBar<'_, '_>) -> Result<AdmittedAppend<'f, 'r>> {
-        bar.prepare_append_cached(&mut self.bars, &mut self.layout)
+    /// Consume a complete schema-admitted raw bar within the caller's budget.
+    pub fn push_bar_with_budget(&mut self, bar: &AdmittedBar<'_, '_>, budget: &mut MemoryBudget) -> Result<()> {
+        bar.prepare_append_cached(&mut self.bars, &mut self.layout)?
+            .reserve(budget)?.land();
+        Ok(())
     }
 
     /// Admit a timed bar's one index boundary and bind it to this open period.
     /// Aggregates consume its order/re-send decision instead of comparing again.
     pub fn check_timed<'f, 'r, 'a, 'p, 'z>(&'f mut self, timed: &crate::TimedBar<'r, 'a, 'p, 'z>) -> Result<OpenBar<'f, 'r, 'a, 'p, 'z>> {
         let previous = self.last_ts();
-        let append = self.check_bar(timed.bar())?;
+        let append = timed.bar().prepare_append_cached(&mut self.bars, &mut self.layout)?;
         Ok(OpenBar { append, bar: timed.bar(), previous, timestamp: timed.timestamp(), key: timed.key(), tf: timed.time_frame(), tz: timed.zone() })
     }
 
@@ -113,12 +119,11 @@ pub struct OpenBar<'f, 'r, 'a, 'p, 'z> {
     tf: crate::TimeFrame,
     tz: &'z volas_core::Tz,
 }
-impl<'a, 'p> OpenBar<'_, '_, 'a, 'p, '_> {
+impl<'f, 'r, 'a, 'p> OpenBar<'f, 'r, 'a, 'p, '_> {
     /// The one Index-owner routing decision.
     pub fn replaces(&self) -> bool { self.append.replaces() }
-    /// Publish the raw fine bar after the aggregate and destination accept it.
-    pub fn land(self) -> Result<()> { self.append.land() }
-    pub(crate) fn bar(&self) -> &AdmittedBar<'a, 'p> { self.bar }
+    pub(crate) fn into_append(self) -> AdmittedAppend<'f, 'r> { self.append }
+    pub(crate) fn bar(&self) -> &'r AdmittedBar<'a, 'p> { self.bar }
     pub(crate) fn previous(&self) -> i64 { self.previous }
     pub(crate) fn timestamp(&self) -> i64 { self.timestamp }
     pub(crate) fn key(&self) -> i64 { self.key }

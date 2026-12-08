@@ -31,7 +31,7 @@ fn cached_ema_does_not_store_a_snapshot_before_its_seed() {
     )
     .unwrap();
     let ema = parse("ema:513").unwrap();
-    let (_, _, _, anchors) = execute_for_cache(&df, &ema).unwrap();
+    let (_, _, _, anchors) = execute_for_cache(&df, &ema, Default::default()).unwrap();
     assert_eq!(anchors.iter().map(|point| point.at).collect::<Vec<_>>(), [1023]);
 }
 
@@ -46,7 +46,7 @@ fn resident_smoothing_captures_only_the_requested_endpoint() {
         None,
     ).unwrap();
     let node = parse("ema:3").unwrap();
-    let state = |end| initial_state(&df, &node, end).unwrap().unwrap();
+    let state = |end| initial_state(&df, &node, end, Default::default()).unwrap().unwrap();
     let base = StateBuffer::try_from(state(3)).unwrap();
     for mark in [4, 6] {
         let result = resume_cache(&df, &node, &base, 3..6, 0, Some(mark), 0)
@@ -68,7 +68,7 @@ fn cached_after_append(name: &str) -> DataFrame {
     let frame = |closes: Vec<f64>| DataFrame::new(vec!["close".into()], vec![Column::f64(closes)], None).unwrap();
     let mut df = frame(vec![2.0, 4.0, 6.0]);
     let node = parse(name).unwrap();
-    let (values, state, before, _) = volas_directive::exec::execute_for_live_cache(&df, &node, 0).unwrap();
+    let (values, state, before, _) = volas_directive::exec::execute_for_live_cache(&df, &node, Default::default(), 0).unwrap();
     df.publish_computed(name, volas_core::dataframe::CachePublication::Install {
         values, directive: Arc::new(()), reach: volas_directive::lookback::reach(&node), states: [state, before], anchors: Vec::new(),
     }).unwrap();
@@ -96,7 +96,7 @@ fn resident_smoothing_refuses_foreign_binding_and_checkpoint_position() {
     assert_eq!(format!("{:?}", df.continuation().unwrap()), continuation);
     assert_eq!(advance_cached_session(&mut df, None, "ema:3", &ema, (3, 0)).unwrap(), Some(6.0));
     assert!(!df.has_stale_computed());
-    let base = StateBuffer::try_from(initial_state(&df, &ema, 3).unwrap().unwrap()).unwrap();
+    let base = StateBuffer::try_from(initial_state(&df, &ema, 3, Default::default()).unwrap().unwrap()).unwrap();
     assert!(resume_cache(&df, &other, &base, 3..4, 0, None, 0).unwrap().is_none());
     assert!(resume_cache(&df, &rsi, &base, 3..4, 0, None, 0).unwrap().is_none());
     assert!(resume_cache(&df, &ema, &base, 3..3, 0, None, 0).unwrap().is_none());
@@ -130,7 +130,7 @@ fn a_resident_block_passes_a_missing_close_without_advancing() {
         vec!["close".into()], vec![Column::f64(vec![2.0, 4.0, 6.0, 8.0, f64::NAN, 12.0])], None,
     ).unwrap();
     let ema = parse("ema:3").unwrap();
-    let base = StateBuffer::try_from(initial_state(&df, &ema, 3).unwrap().unwrap()).unwrap();
+    let base = StateBuffer::try_from(initial_state(&df, &ema, 3, Default::default()).unwrap().unwrap()).unwrap();
     let result = resume_cache(&df, &ema, &base, 3..6, 0, None, 0).unwrap().unwrap();
     let values = result.output.as_f64().unwrap();
     assert_eq!(values[0], 6.0);
@@ -217,8 +217,8 @@ fn assert_same_values(actual: &Column, expected: &Column, context: &str) {
 
 fn check_cache(df: &DataFrame, expr: &str, explicit: bool) {
     let node = parse(expr).unwrap();
-    let result = if explicit { execute_with_states_and_anchors(df, &node) }
-        else { execute_for_cache(df, &node) };
+    let result = if explicit { execute_with_states_and_anchors(df, &node, Default::default()) }
+        else { execute_for_cache(df, &node, Default::default()) };
     match result {
         Err(VolasError::Memory(message)) => assert!(
             message.contains("cannot reserve") && message.contains("physical memory"),
@@ -227,7 +227,7 @@ fn check_cache(df: &DataFrame, expr: &str, explicit: bool) {
         Err(other) => panic!("{expr}: {other:?}"),
         Ok((actual, after, before, anchors)) => {
             drop((after, before, anchors));
-            assert_same_values(&actual, &execute(df, &node).unwrap(), expr);
+            assert_same_values(&actual, &execute(df, &node, Default::default()).unwrap(), expr);
         }
     }
 }
@@ -335,7 +335,7 @@ fn chained_anchor_rings_and_explicit_mavp_anchors_refuse_before_capture() {
     let df = zero_col_frame(10_000_000);
     let node = parse("mavp:2,100000,8@(1),(2)").unwrap();
     let mut budget = volas_core::MemoryBudget::with_cap(Some(RSS_LIMIT_BYTES));
-    let result = execute_with_states_and_anchors_in(&df, &node, &mut budget);
+    let result = execute_with_states_and_anchors_in(&df, &node, Default::default(), &mut budget);
     assert!(matches!(result, Err(VolasError::Memory(message))
         if message.contains("cannot reserve") && message.contains("memory budget")));
     assert_eq!(budget.committed(), 0);
@@ -373,7 +373,7 @@ fn raw_warmup_and_lazy_checkpoint_anchor_replay_refuse_over_memory_anchors() {
         Ok(Some(checkpoint)) => {
             assert_eq!(checkpoint.at, rows - 2);
             let (actual, _) = replay(&frame, &node, &checkpoint, frame.height(), 0).unwrap().unwrap();
-            let expected = execute(&zero_col_frame(rows), &node).unwrap().slice(rows - 1, rows).unwrap();
+            let expected = execute(&zero_col_frame(rows), &node, Default::default()).unwrap().slice(rows - 1, rows).unwrap();
             assert_same_values(&actual, &expected, &expr);
         }
         other => panic!("{expr}: {other:?}"),
@@ -393,9 +393,9 @@ fn small_recursive_anchors_and_non_anchored_exec_stay_exact() {
         ("ema:600 + 1", 1214, 1214),
     ] {
         let node = parse(expr).unwrap();
-        let plain = execute(&df, &node).unwrap().to_f64_vec().unwrap();
+        let plain = execute(&df, &node, Default::default()).unwrap().to_f64_vec().unwrap();
         measure_anchor_capture(&df, &node, expr);
-        let (cached, after, before, anchors) = execute_for_cache(&df, &node).unwrap();
+        let (cached, after, before, anchors) = execute_for_cache(&df, &node, Default::default()).unwrap();
         let got = cached.to_f64_vec().unwrap();
         assert!(
             got.iter().zip(&plain).all(|(a, b)| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan()),
@@ -410,13 +410,13 @@ fn small_recursive_anchors_and_non_anchored_exec_stay_exact() {
         for cp in &anchors {
             assert_eq!(
                 cp.state.as_deref().map(bits),
-                initial_state(&df, &node, cp.at + 1).unwrap().as_deref().map(bits),
+                initial_state(&df, &node, cp.at + 1, Default::default()).unwrap().as_deref().map(bits),
                 "{expr}: anchor at {} must match initial_state",
                 cp.at
             );
         }
-        assert_eq!(after.as_deref().map(bits), initial_state(&df, &node, n).unwrap().as_deref().map(bits), "{expr}: after state");
-        assert_eq!(before.as_deref().map(bits), initial_state(&df, &node, n - 1).unwrap().as_deref().map(bits), "{expr}: before state");
+        assert_eq!(after.as_deref().map(bits), initial_state(&df, &node, n, Default::default()).unwrap().as_deref().map(bits), "{expr}: after state");
+        assert_eq!(before.as_deref().map(bits), initial_state(&df, &node, n - 1, Default::default()).unwrap().as_deref().map(bits), "{expr}: before state");
     }
 }
 
@@ -530,12 +530,12 @@ fn measure_anchor_capture(
 
     let peak = DirectiveExecPlan::checkpoint_capture_peak(frame, node);
     let mut one_short = MemoryBudget::with_cap(Some(u64::try_from(peak).unwrap() - 1));
-    assert!(matches!(execute_with_states_and_anchors_in(frame, node, &mut one_short), Err(VolasError::Memory(_))));
+    assert!(matches!(execute_with_states_and_anchors_in(frame, node, Default::default(), &mut one_short), Err(VolasError::Memory(_))));
     assert_eq!(one_short.committed(), 0);
 
     let mut exact = MemoryBudget::with_cap(Some(peak as u64));
     MEASURED_HEAP.set(Some(MeasuredHeap::default()));
-    let result = execute_with_states_and_anchors_in(frame, node, &mut exact);
+    let result = execute_with_states_and_anchors_in(frame, node, Default::default(), &mut exact);
     let usage = MEASURED_HEAP.replace(None).unwrap();
     println!("{expr} rows={} plan_peak={peak} max_single_allocation={} measured_live_peak={}", frame.height(), usage.largest, usage.peak);
     assert!(usage.peak as u128 <= peak, "{expr}: measured peak {} exceeds the plan {peak}", usage.peak);

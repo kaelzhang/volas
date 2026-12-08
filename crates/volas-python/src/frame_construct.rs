@@ -4,7 +4,7 @@
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
-use volas_core::{CmpOp, DataFrame, Derivation, Tz};
+use volas_core::{CmpOp, DataFrame, Derivation, FloatNaNMode, IndicatorOptions, ReductionOptions, Tz};
 
 use crate::timeframe::{build_agg_spec_for, resolve_time_frame};
 #[allow(unused_imports)]
@@ -15,7 +15,9 @@ impl PyDataFrame {
     // Constructor — the user-facing argument list & usage live in the class
     // docstring (pyo3 does not surface a `#[new]` doc comment to Python).
     #[new]
-    #[pyo3(signature = (data, columns = None, index = None, time_frame = None, cumulators = None, dtype = None, window = None, max_lookback = None))]
+    #[pyo3(signature = (data, columns = None, index = None, time_frame = None, cumulators = None, dtype = None, window = None, max_lookback = None, *, nan_to_na = None,
+        nan_policy = "propagate", ignore_na = true, window_basis = "observations", skipna = true, min_count = 1
+    ))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         data: &Bound<'_, PyAny>,
@@ -26,17 +28,37 @@ impl PyDataFrame {
         dtype: Option<&str>,
         #[pyo3(from_py_with = crate::convert::extract_optional_integer)] window: Option<i128>,
         max_lookback: Option<LookbackBound>,
+        nan_to_na: Option<bool>,
+        nan_policy: &str,
+        ignore_na: bool,
+        window_basis: &str,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
     ) -> PyResult<Self> {
         let columns = crate::sequence::optional_argument_strings(columns, "columns", "column labels")?;
         // The windowing arguments are checked before any data is read.
-        let bounds = crate::frame_bounded::bounds(window, max_lookback)?;
+        let indicator_options = crate::reduction::indicator_options(nan_policy, ignore_na, window_basis)?;
+        let reduction_options = crate::reduction::options(skipna, min_count, nan_policy)?;
+        let float_mode = crate::reduction::nan_mode(nan_to_na);
+        let mut bounds = crate::frame_bounded::bounds(window, max_lookback, indicator_options)?;
+        let defaults = IndicatorOptions::default();
+        if time_frame.is_none() && (!skipna || reduction_options.min_count != ReductionOptions::default().min_count) {
+            return Err(PyValueError::new_err("non-default skipna or min_count requires time_frame"));
+        }
+        let require_directive = indicator_options.recursive_clock != defaults.recursive_clock
+            || indicator_options.window_clock != defaults.window_clock
+            || (time_frame.is_none() && indicator_options.nan_policy != defaults.nan_policy);
+        let source = data.cast::<PyDataFrame>();
+        if require_directive && (source.is_err() || columns.as_ref().is_none_or(|cols| cols.is_empty())) {
+            crate::frame_bounded::require_directive_declaration(&mut bounds)?;
+        }
         // `data` is polymorphic over volas's own inputs: another volas DataFrame (copied —
         // index and any tf-state carried, exactly like `df.copy()`), or a dict of
         // columns (a fresh RangeIndex); with `columns` the frame is projected onto them. A
         // pandas DataFrame is deliberately NOT accepted here — use `DataFrame.from_pandas`, which keeps
         // volas pandas-free at import. To build a DatetimeIndex from a column, parse it with
         // `to_datetime` then `set_index` (or use `read_csv`).
-        let Ok(cell) = data.cast::<PyDataFrame>() else {
+        let Ok(cell) = source else {
             let Ok(dict) = data.cast::<PyDict>() else {
                 return Err(PyTypeError::new_err(
                     "DataFrame(data): data must be a dict of columns or a volas DataFrame \
@@ -82,7 +104,7 @@ impl PyDataFrame {
             let cast_target = dtype.map(parse_cast_target).transpose()?;
             // every input is planned within the frame's budget: what a plan holds until its
             // column is built counts while every input before it is built
-            let (col_plans, index_plan) = crate::frame_budget::FrameBudget::plan(&raw_values, index, cast_target, &names)?;
+            let (col_plans, index_plan) = crate::frame_budget::FrameBudget::plan(&raw_values, index, cast_target, &names, float_mode)?;
             let (vcols, labels, used) = crate::frame_budget::materialize_plans(col_plans, index_plan, cast_target, &names)?;
             // Fresh columns have no source to stage: the frame is built once, in
             // the place it is returned in.
@@ -95,6 +117,7 @@ impl PyDataFrame {
                 used,
                 time_frame,
                 cumulators,
+                reduction_options,
                 bounds,
             );
         };
@@ -108,9 +131,17 @@ impl PyDataFrame {
                 if index.is_some() || dtype.is_some() || window.is_some() || time_frame.is_some() {
                     source.read()?;
                 }
-                (source.revision(), source.copy()?)
+                let staged = source.remask_for_construction(float_mode)?;
+                let revision = (staged.is_none() && indicator_options == defaults).then(|| source.revision());
+                (revision, match staged {
+                    Some(staged) => staged,
+                    None => source.copy()?,
+                })
             };
-            let inner = staged.project_staged(&cols)?;
+            let inner = staged.project_staged(&cols, Some(indicator_options))?;
+            if require_directive && !inner.names().iter().any(|name| staged.inner.is_computed(name)) {
+                crate::frame_bounded::require_directive_declaration(&mut bounds)?;
+            }
             let (projected_inner, projected_tf) = if time_frame.is_some() || index.is_some() || dtype.is_some() {
                 Self::validate_schema(&inner)?;
                 let tf = if time_frame.is_some() { None } else { staged.tf.clone() };
@@ -119,9 +150,9 @@ impl PyDataFrame {
                 let projected = staged.derive_frame(inner, Derivation::NewSeries, TfDerivation::Project)?;
                 (projected.inner, projected.tf)
             };
-            let cache = staged.into_projection_cache();
-            let result = Self::assemble(projected_inner, projected_tf, index, dtype, time_frame, cumulators, bounds)?;
-            if let Some(cache) = cache {
+            let cache = revision.and_then(|revision| staged.into_projection_cache().map(|cache| (cache, revision)));
+            let result = Self::assemble(projected_inner, projected_tf, index, dtype, time_frame, cumulators, reduction_options, bounds)?;
+            if let Some((cache, revision)) = cache {
                 let mut source = cell.try_borrow_mut()?;
                 if source.revision() == revision {
                     source.install_projection_cache(cache);
@@ -133,6 +164,8 @@ impl PyDataFrame {
         // `Self::assemble` so Python callbacks on `index=` / `time_frame=` see it.
         let (df, tf) = {
             let source = cell.try_borrow()?;
+            let remasked = source.remask_for_construction(float_mode)?;
+            let source = remasked.as_ref().unwrap_or(&source);
             if index.is_none()
                 && dtype.is_none()
                 && window.is_none()
@@ -162,7 +195,7 @@ impl PyDataFrame {
             };
             (df, if time_frame.is_some() { None } else { source.tf.clone() })
         };
-        Self::assemble(df, tf, index, dtype, time_frame, cumulators, bounds)
+        Self::assemble(df, tf, index, dtype, time_frame, cumulators, reduction_options, bounds)
     }
 
     /// The DatetimeIndex timezone name (`"UTC"` / `"+08:00"` /
@@ -374,8 +407,39 @@ impl PyDataFrame {
 }
 
 impl PyDataFrame {
-    /// The frame of `df` (with a source's time-frame state `tf`) after the
-    /// constructor's `index` / `dtype` / `time_frame` / window arguments.
+    /// Reclassifying source values creates a new series of bars. Its derived
+    /// directives bind to the reclassified values and leave the caller's cache alone.
+    fn remask_for_construction(&self, mode: Option<FloatNaNMode>) -> PyResult<Option<Self>> {
+        if mode != Some(FloatNaNMode::AsNA) {
+            return Ok(None);
+        }
+        let view = self.read()?;
+        let (start, len) = view.range();
+        let mut remask = volas_core::reserve_rows(self.inner.width(), "NaN column flags").map_err(pyerr)?;
+        for (pos, col) in self.inner.columns().iter().enumerate() {
+            if !self.inner.is_computed_at(pos) {
+                remask.push(col.dtype().is_float() && (start..start + len).any(|row| is_nan_at(col, row)));
+            }
+        }
+        if !remask.iter().any(|&has_nan| has_nan) {
+            return Ok(None);
+        }
+        let data = view.derive_data(Derivation::NewSeries)?;
+        let mut budget = volas_core::MemoryBudget::host_default();
+        let columns = data.columns().iter().zip(remask).map(|(col, has_nan)| {
+            if has_nan {
+                col.fill_nan_in_budget(volas_core::Replacement::Missing, &mut budget).map_err(pyerr)
+            } else {
+                Ok(col.clone())
+            }
+        }).collect::<PyResult<Vec<_>>>()?;
+        let inner = DataFrame::new(data.names().to_vec(), columns, Some(data.index().as_ref().clone()))
+            .map_err(pyerr)?;
+        self.derive_frame(inner, Derivation::NewSeries, TfDerivation::Relabel).map(Some)
+    }
+
+    /// Assemble a derived frame with explicit labels, dtype and lifecycle settings.
+    #[allow(clippy::too_many_arguments)]
     fn assemble(
         df: DataFrame,
         tf: Option<Box<TfState>>,
@@ -383,9 +447,10 @@ impl PyDataFrame {
         dtype: Option<&str>,
         time_frame: Option<&Bound<'_, PyAny>>,
         cumulators: Option<&Bound<'_, PyDict>>,
+        reduction_options: ReductionOptions,
         bounds: Option<crate::frame_bounded::Bounds>,
     ) -> PyResult<Self> {
-        let (_, index_plan) = crate::frame_budget::FrameBudget::plan(&[], index, None, &[])?;
+        let (_, index_plan) = crate::frame_budget::FrameBudget::plan(&[], index, None, &[], None)?;
         let cast_target = dtype.map(parse_cast_target).transpose()?;
         let (_, labels, used) = crate::frame_budget::materialize_plans(
             Vec::<crate::frame_input::PyColumnPlan<'_>>::new(),
@@ -401,6 +466,7 @@ impl PyDataFrame {
             used,
             time_frame,
             cumulators,
+            reduction_options,
             bounds,
         )
     }
@@ -420,6 +486,7 @@ impl PyDataFrame {
         used_bytes: u128,
         time_frame: Option<&Bound<'_, PyAny>>,
         cumulators: Option<&Bound<'_, PyDict>>,
+        reduction_options: ReductionOptions,
         bounds: Option<crate::frame_bounded::Bounds>,
     ) -> PyResult<Self> {
         let has_index = index.is_some();
@@ -458,8 +525,10 @@ impl PyDataFrame {
         // its period folds into it. Requires a DatetimeIndex (build one with `set_index`).
         if let Some(tf_obj) = time_frame {
             let frame = resolve_time_frame(tf_obj)?;
-            let spec = build_agg_spec_for(cumulators, &df)?;
+            let spec = build_agg_spec_for(cumulators, &df)?.with_reduction_options(reduction_options);
             let tf = TfState::seeded(frame, spec, &df)?;
+            let mut df = df;
+            tf.type_empty_display(&mut df)?;
             return Self::from_parts(df, Some(Box::new(tf)), None).bounded(bounds);
         }
         if cumulators.is_some() {

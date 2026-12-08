@@ -302,18 +302,3 @@ fn promoted_sum_and_variance_boxes_stay_charged_until_drop() {
     drop(variance);
     assert_eq!(budget.live_bytes(), 0);
 }
-
-#[cfg(feature = "test-work")]
-#[test]
-fn window_layout_work_belongs_to_the_window_executor() {
-    use volas_compute::window::{WindowMetric, WindowRequest, measure_window_layout_work};
-    use volas_core::Column;
-
-    let source = Column::i64(vec![1, 3, 5, 7]);
-    let request = WindowRequest::Trailing { window: 3, min_periods: 1, center: false, metric: WindowMetric::Mean };
-    let (output, work) = measure_window_layout_work(|| request.peak_bytes(&source, None));
-    assert!(output.is_ok());
-    assert_eq!(work, [1, source.len(), source.len()]);
-    let executor = include_str!("../src/window/operation.rs");
-    assert!(!executor.contains("use volas_numeric::count_window_layout_work"));
-}

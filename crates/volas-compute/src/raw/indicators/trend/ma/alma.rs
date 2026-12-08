@@ -68,7 +68,7 @@ pub fn alma(close: &[f64], period: usize, offset: f64, sigma: f64) -> Vec<f64> {
     for (value, prices) in out[start..].iter_mut().zip(close.windows(period)) {
         *value = dot(prices, &w);
     }
-    if missing::any_missing(&out[start..]) {
+    if missing::any_nan(&out[start..]) {
         volas_numeric::algebra::settle(&mut out, start, |i| alma_wide(&close[i - start..=i], &w));
     }
     out
@@ -100,7 +100,7 @@ fn tiny_prices(mut out: Vec<f64>, close: &[f64], weights: &[f64], floor: f64) ->
 }
 
 fn weighted_window(prices: &[f64], weights: impl Iterator<Item = Wide>) -> f64 {
-    if missing::any_missing(prices) { return f64::NAN; }
+    if missing::any_nan(prices) { return f64::NAN; }
     let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
     let sum = prices.iter().zip(weights).fold(Wide::of(0.0), |sum, (&price, weight)| {
         low = low.min(price);
@@ -137,7 +137,7 @@ fn alma_shift_weights(weights: &mut [f64], centre: f64, scale: f64) -> f64 {
 #[inline(never)]
 fn alma_wide(prices: &[f64], weights: &[f64]) -> f64 {
     use volas_numeric::scale::{lower, raise};
-    if missing::any_missing(prices) { return f64::NAN; }
+    if missing::any_nan(prices) { return f64::NAN; }
     let (mut acc, mut low, mut high) = (0.0, f64::INFINITY, f64::NEG_INFINITY);
     for (&price, &weight) in prices.iter().zip(weights) {
         acc += lower(price) * weight;

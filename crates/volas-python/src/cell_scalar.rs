@@ -12,13 +12,7 @@ use pyo3::types::{PyBool, PyComplex, PyDate, PyDelta, PyFloat, PyInt, PyString};
 use volas_core::{datetime::NAT, CmpOp, Column, DType, Operand};
 
 use crate::array_like::NumpyKind;
-use crate::{applies, na, parse_ts, pyerr, scalar::is_pandas_nat, PyTimestamp};
-
-fn missing_comparison() -> PyErr {
-    PyTypeError::new_err(
-        "cannot compare with a missing value (None, volas.NA or a masked scalar); test cells with isna()",
-    )
-}
+use crate::{na, parse_ts, pyerr, scalar::is_pandas_nat, PyTimestamp};
 
 #[derive(PartialEq)]
 enum Source {
@@ -167,19 +161,9 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         Ok(())
     }
 
-    /// NaN belongs to the numeric domain. In particular, never run a time
-    /// scalar through a numeric protocol while checking for a missing cell.
     #[inline]
     pub(crate) fn is_na(&self) -> PyResult<bool> {
-        let v = self.value();
-        match self.source {
-            Source::Float(number) => Ok(number.is_nan()),
-            Source::Missing | Source::MissingInstant => Ok(true),
-            Source::Other => Ok(!v.is_exact_instance_of::<PyInt>()
-                && !crate::array_like::is_array(v)?
-                && applies(v.extract::<f64>())?.is_some_and(f64::is_nan)),
-            Source::Bool(_) | Source::Text | Source::Instant => Ok(false),
-        }
+        Ok(self.is_missing_symbol())
     }
 
     /// Source admission for datetime columns. A constructor or index label can
@@ -251,7 +235,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
                 let s = self.text()?.ok_or_else(|| PyTypeError::new_err("expected a string"))?;
                 crate::sequence::repeated_str_column(s, 1, None)
             }
-            DType::Datetime => Ok(Column::datetime(vec![self.datetime()?])),
+            DType::Datetime => Column::datetime(vec![self.datetime()?]).map_err(pyerr),
         }
     }
 
@@ -272,7 +256,8 @@ impl<'a, 'py> CellScalar<'a, 'py> {
     /// parsed string / instant for the corresponding column type.
     pub(crate) fn comparison(&self, dtype: DType) -> PyResult<Column> {
         if self.is_missing_symbol() {
-            return Err(missing_comparison());
+            self.require_missing_operand_dtype(dtype)?;
+            return Column::na_of(dtype, 1).map_err(pyerr);
         }
         match dtype {
             DType::Utf8 => {
@@ -281,13 +266,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
                 })?;
                 crate::sequence::repeated_str_column(text, 1, None)
             }
-            DType::Datetime => {
-                let instant = self.datetime()?;
-                if instant == NAT {
-                    return Err(missing_comparison());
-                }
-                Ok(Column::datetime(vec![instant]))
-            }
+            DType::Datetime => Column::datetime(vec![self.datetime()?]).map_err(pyerr),
             _ => {
                 if let Some(b) = self.bool_value() {
                     return Ok(Column::bool(vec![b]));
@@ -340,12 +319,8 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         }
         if scalar.is_na()? {
             scalar.require_missing_operand_dtype(series_dtype)?;
-            // A masked bool or integer array still has its stored dtype. The
-            // core recognizes a missing float cell as untyped.
-            return match numpy_bitwise_dtype(value)? {
-                Some(dtype) => Column::na_of(dtype, 1).map_err(pyerr),
-                None => Ok(Column::f64(vec![f64::NAN])),
-            };
+            let dtype = numpy_bitwise_dtype(value)?.unwrap_or(series_dtype);
+            return Column::na_of(dtype, 1).map_err(pyerr);
         }
         if item.get_type().hasattr("__float__")? {
             return Err(dtype_error());
@@ -402,7 +377,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
             }
             let ma = value.py().import("numpy.ma")?;
             let one = ma.getattr("MaskedArray")?.call_method1("reshape", (value, 1))?;
-            return crate::coerce::pyany_to_column(&one).map(Some);
+            return crate::coerce::pyany_to_column(&one, None).map(Some);
         }
         let scalar = CellScalar::of(value)?;
         let v = scalar.value();
@@ -412,9 +387,9 @@ impl<'a, 'py> CellScalar<'a, 'py> {
             Source::Text => {
                 crate::sequence::repeated_str_column(scalar.text()?.expect("a text source has text"), 1, None).map(Some)
             }
-            Source::Instant => Ok(Some(Column::datetime(vec![parse_ts(v)?]))),
-            Source::MissingInstant => Ok(Some(Column::datetime(vec![NAT]))),
-            Source::Missing => Ok(Some(Column::f64(vec![f64::NAN]))),
+            Source::Instant => Column::datetime(vec![parse_ts(v)?]).map(Some).map_err(pyerr),
+            Source::MissingInstant => Column::na_of(DType::Datetime, 1).map(Some).map_err(pyerr),
+            Source::Missing => Column::na_of(DType::F64, 1).map(Some).map_err(pyerr),
             Source::Other => {
                 if v.is_instance_of::<PyInt>() {
                     let i = v.extract::<i64>().map_err(|_| crate::coerce::int64_overflow())?;
@@ -468,9 +443,15 @@ pub(crate) fn normalize_numpy_scalar<'py>(
             }
             Ok(item)
         }
-        NumpyKind::Bool | NumpyKind::FixedText | NumpyKind::VarText => {
-            crate::coerce::ndarray_method(array.as_any(), "item", &[], None)
+        NumpyKind::VarText => {
+            let sentinel = array.dtype().getattr_opt("na_object")?;
+            let value = crate::coerce::ndarray_method(array.as_any(), "item", &[], None)?;
+            if sentinel.as_ref().is_some_and(|na| value.is(na)) {
+                return Ok(array.py().None().into_bound(array.py()));
+            }
+            Ok(value)
         }
+        NumpyKind::Bool | NumpyKind::FixedText => crate::coerce::ndarray_method(array.as_any(), "item", &[], None),
         // refused above, before the mask was read
         NumpyKind::Complex | NumpyKind::Duration | NumpyKind::Bytes | NumpyKind::Void => {
             Err(kind.no_dtype().map_or_else(crate::coerce::column_value_error, |no| no.error()))
@@ -500,9 +481,14 @@ fn classify_scalar(item: &Bound<'_, PyAny>) -> PyResult<Source> {
     }
 }
 
+pub(crate) fn is_pandas_na(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let Some(pd) = crate::array_like::loaded_module(value.py(), "pandas")? else { return Ok(false); };
+    Ok(pd.getattr_opt("NA")?.is_some_and(|na| value.is(&na)))
+}
+
 fn source_type(item: &Bound<'_, PyAny>) -> PyResult<Source> {
     let py = item.py();
-    if item.is_none() || item.is(na(py).bind(py)) {
+    if item.is_none() || item.is(na(py).bind(py)) || is_pandas_na(item)? {
         return Ok(Source::Missing);
     }
     if crate::convert::is_bool_scalar(item) {
@@ -530,10 +516,6 @@ fn source_type(item: &Bound<'_, PyAny>) -> PyResult<Source> {
     }
     if item.is_instance_of::<PyTimestamp>() {
         return Ok(Source::Instant);
-    }
-    // pandas.NA shares the missing-symbol protocol without a pandas dependency.
-    if item.get_type().name().is_ok_and(|name| name == "NAType") {
-        return Ok(Source::Missing);
     }
     Ok(Source::Other)
 }

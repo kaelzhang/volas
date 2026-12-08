@@ -4,8 +4,8 @@
 - equality reads presence, never the payload under a missing cell;
 - a value of another dtype is stored only when it converts losslessly (assignment,
   frame append, row replacement, the time-frame fold);
-- aggregation: ``first`` / ``last`` / ``max`` / ``min`` / ``sum`` are missing as soon
-  as an input is — fold and batch alike, every dtype the support table admits;
+- aggregation: ``first`` / ``last`` / ``max`` / ``min`` / ``sum`` skip NA in both
+  fold and batch for every dtype the support table admits;
 - a cached directive of any result dtype keeps working through appends, refreshes
   and window compaction (placeholders and tail writes cover every dtype);
 - column-wise reductions keep bool columns, and float64 statistics raise past 2^53;
@@ -144,7 +144,7 @@ def test_a_replacing_row_converts_losslessly():
         df.append(volas.DataFrame({'time': idx[1:], 'n': [7.5]}).set_index('time'))
 
 
-# --- aggregation: fold == batch, a missing input is a missing aggregate ----------------
+# --- aggregation: fold and batch share NA participation ------------------------------
 
 
 def _fine(cols, n=6):
@@ -154,8 +154,7 @@ def _fine(cols, n=6):
 @pytest.mark.parametrize('dtype', ['float64', 'float32', 'int64', 'int32'])
 def test_fold_equals_cumulate_with_a_missing_input(dtype):
     vals = [3, 9, None, 4, 7, 1]
-    col = np.ma.array(np.array([v or 0 for v in vals], dtype=dtype), mask=[v is None for v in vals]) if dtype.startswith('int') else \
-        np.array([np.nan if v is None else v for v in vals], dtype=dtype)
+    col = np.ma.array(np.array([v or 0 for v in vals], dtype=dtype), mask=[v is None for v in vals])
     fine = _fine({'open': [1.0] * 6, 'high': [1.0] * 6, 'low': [1.0] * 6, 'close': [1.0] * 6, 'x': col})
     for agg in ('max', 'min', 'sum', 'first', 'last'):
         batch = fine.cumulate('3m', cumulators={'x': agg})
@@ -165,7 +164,7 @@ def test_fold_equals_cumulate_with_a_missing_input(dtype):
         assert live['x'].dtype == batch['x'].dtype == dtype, agg
         got, want = _cells(live['x']), _cells(batch['x'])
         assert got == want, (agg, got, want)
-        assert got[0] is NA  # the missing input decides, first / last too
+        assert got[0] == {'max': 9, 'min': 3, 'sum': 12, 'first': 3, 'last': 9}[agg]
         assert got[1] == {'max': 7, 'min': 1, 'sum': 12, 'first': 4, 'last': 1}[agg]
 
 
@@ -269,7 +268,7 @@ def test_a_comparison_with_a_missing_operand_is_missing():
 
 
 def test_the_boolean_commands_carry_presence():
-    df = volas.DataFrame({'open': [1.0, np.nan, 1.0, 1.0], 'close': [2.0, 2.0, 0.5, 3.0]})
+    df = volas.DataFrame({'open': [1.0, NA, 1.0, 1.0], 'close': [2.0, 2.0, 0.5, 3.0]})
     assert _cells(df.exec('style.bullish', dtype='object')) == [True, NA, False, True]
     assert _cells(df.exec('increase:1@close', dtype='object')) == [NA, False, False, True]
     assert _cells(df.exec('repeat:2@(close > open)', dtype='object')) == [NA, NA, False, False]

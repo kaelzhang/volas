@@ -1,9 +1,7 @@
-//! The numeric element types a column can compute over (`f64`, `i64`), behind a
-//! single trait so the cumulative / arithmetic / clip / select kernels are
-//! written once and monomorphised per dtype (zero-cost, no f64 round-trip).
+//! Numeric element operations shared by the cumulative, arithmetic and clipping kernels.
+//! The column's validity determines which values participate in these kernels.
+//! IEEE NaN and infinities are valid float values.
 //!
-//! Missing values use the f64 `NaN` sentinel — `i64` has none, so `is_missing`
-//! is always false there — matching pandas 3.0's default (non-nullable) dtypes.
 //! Integer arithmetic is checked (`checked_*`): an overflowing result is an
 //! [`overflow`] error in every build profile, never a wrap (pandas /
 //! NumPy) and never a debug-only panic.
@@ -14,8 +12,7 @@ use crate::column::Column;
 use crate::dtype::DType;
 use crate::error::VolasError;
 
-/// A numeric column element type. Implemented for `f64` and `i64`; adding `i32` /
-/// `f32` / `u64` later is just another `impl` plus a dispatch arm.
+/// Numeric operations on a single `f32`, `f64`, `i32` or `i64` value.
 pub trait Numeric: Copy + PartialOrd {
     /// The column dtype backed by this element type.
     const DTYPE: DType;
@@ -27,8 +24,8 @@ pub trait Numeric: Copy + PartialOrd {
     /// Wrap a computed buffer back into a `Column` of this element's dtype.
     fn into_column(values: Vec<Self>) -> Column;
 
-    /// Whether this element is the missing sentinel (`NaN` for f64; never i64).
-    fn is_missing(self) -> bool;
+    /// Whether this value is an IEEE NaN.
+    fn is_nan_value(self) -> bool;
     /// Widen to f64 (lossless for both supported types within range).
     fn to_f64(self) -> f64;
     /// Narrow from f64 losslessly, or `None` when the value would not fit
@@ -66,7 +63,7 @@ impl Numeric for f64 {
         Column::f64(values)
     }
     #[inline]
-    fn is_missing(self) -> bool {
+    fn is_nan_value(self) -> bool {
         self.is_nan()
     }
     #[inline]
@@ -105,7 +102,7 @@ impl Numeric for f32 {
         Column::f32(values)
     }
     #[inline]
-    fn is_missing(self) -> bool {
+    fn is_nan_value(self) -> bool {
         self.is_nan()
     }
     #[inline]
@@ -144,7 +141,7 @@ impl Numeric for i32 {
         Column::i32(values)
     }
     #[inline]
-    fn is_missing(self) -> bool {
+    fn is_nan_value(self) -> bool {
         false
     }
     #[inline]
@@ -187,7 +184,7 @@ impl Numeric for i64 {
         Column::i64(values)
     }
     #[inline]
-    fn is_missing(self) -> bool {
+    fn is_nan_value(self) -> bool {
         false
     }
     #[inline]
@@ -344,7 +341,7 @@ mod tests {
     #[test]
     fn f64_element_semantics() {
         assert_eq!(f64::DTYPE, DType::F64);
-        assert!(f64::NAN.is_missing() && !1.0_f64.is_missing());
+        assert!(f64::NAN.is_nan_value() && !1.0_f64.is_nan_value());
         assert_eq!(2.5_f64.to_f64(), 2.5);
         assert_eq!(f64::try_from_f64(2.5), Some(2.5)); // f64 always fits
         assert_eq!(Numeric::checked_add(3.0_f64, 4.0), Some(7.0));
@@ -354,7 +351,7 @@ mod tests {
     #[test]
     fn i64_element_semantics() {
         assert_eq!(i64::DTYPE, DType::I64);
-        assert!(!5_i64.is_missing()); // i64 has no missing
+        assert!(!5_i64.is_nan_value());
         assert_eq!(5_i64.to_f64(), 5.0);
         assert_eq!(3_i32.to_f64(), 3.0);
         // lossless narrowing
@@ -375,16 +372,16 @@ mod tests {
     fn f32_i32_element_semantics() {
         // f32: NaN sentinel, lossless to_f64, always-fits try_from (rounding)
         assert_eq!(f32::DTYPE, DType::F32);
-        assert!(f32::NAN.is_missing() && !1.5_f32.is_missing());
+        assert!(f32::NAN.is_nan_value() && !1.5_f32.is_nan_value());
         assert_eq!(2.5_f32.to_f64(), 2.5);
         assert_eq!(f32::try_from_f64(2.5), Some(2.5_f32));
         assert_eq!(f32::try_from_f64(0.1).map(|x| x.is_finite()), Some(true)); // rounds, still fits
         assert_eq!(Numeric::checked_add(3.0_f32, 4.0), Some(7.0));
         assert_eq!(Numeric::checked_abs(-2.0_f32), Some(2.0));
-        assert!(matches!(f32::into_column(vec![1.0_f32]), Column { data: ColumnData::F32(_) }));
+        assert!(matches!(f32::into_column(vec![1.0_f32]), Column { data: ColumnData::F32(_, _) }));
         // i32: no missing, checked, range-checked try_from
         assert_eq!(i32::DTYPE, DType::I32);
-        assert!(!5_i32.is_missing());
+        assert!(!5_i32.is_nan_value());
         assert_eq!(i32::try_from_f64(5.0), Some(5));
         assert_eq!(i32::try_from_f64(2.5), None); // non-integral
         assert_eq!(i32::try_from_f64(3e9), None); // out of i32 range

@@ -52,8 +52,8 @@ fn numpy_units_scale_checked_and_exactly() {
     assert_eq!(datetime64_to_ns(-1, "M", 1).unwrap(), parse_ns("1969-12-01").unwrap());
     assert!(overflow(datetime64_to_ns(400, "Y", 1)));
     assert!(overflow(datetime64_to_ns(i64::MAX, "Y", 1))); // the year leaves i32
-    assert_eq!(datetime64_values_to_ns([1, NAT].into_iter(), "ns", 1).unwrap(), vec![1, NAT]);
-    assert_eq!(datetime64_values_to_ns([1, NAT].into_iter(), "us", 1).unwrap(), vec![1_000, NAT]);
+    assert_eq!(datetime64_to_ns(1, "ns", 1).unwrap(), 1);
+    assert_eq!(datetime64_to_ns(1, "us", 1).unwrap(), 1_000);
     assert_eq!(timedelta64_to_ns(-3, "us", 1).unwrap(), -3_000);
     assert!(matches!(timedelta64_to_ns(NAT, "s", 1), Err(VolasError::Value(_))));
     assert!(matches!(timedelta64_to_ns(1, "M", 1), Err(VolasError::Value(_))));
@@ -110,9 +110,7 @@ fn wall_rounding_rejects_negative_steps() {
 }
 
 #[test]
-fn wall_rounding_validates_the_grid_even_without_present_values() {
-    for values in [&[][..], &[NAT][..]] {
-        assert!(matches!(round_wall_values(values, &Tz::Utc, 0, Rounding::Floor), Err(VolasError::Value(_))));
-    }
-    assert_eq!(round_wall_values(&[NAT, 11], &Tz::Utc, 10, Rounding::Floor).unwrap(), [NAT, 10]);
+fn wall_rounding_rejects_a_nonpositive_step() {
+    assert!(matches!(round_wall(11, &Tz::Utc, 0, Rounding::Floor), Err(VolasError::Value(_))));
+    assert_eq!(round_wall(11, &Tz::Utc, 10, Rounding::Floor).unwrap(), 10);
 }

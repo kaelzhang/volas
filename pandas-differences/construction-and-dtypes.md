@@ -34,12 +34,9 @@ data in dtype-faithful containers until you explicitly ask to leave.
 
 ### Missing values are native (`volas.NA`), and never change a dtype
 
-A missing value is a first-class symbol, [`volas.NA`](../docs/pandas-compatibility.md#missing-values-volasna),
-stored per dtype: a `float` uses in-band `NaN`, an `int` / `bool` / `str` uses a
-validity bitmap (the dtype is preserved), a `datetime` uses `NaT`. Adding a missing
-value to a column **never** upcasts it. The pandas-3.0 "missing → widen the dtype"
-behaviour exists in volas only at the export boundary (`to_numpy`, `to_pandas`),
-never as an internal semantic.
+Every dtype uses validity to record missing cells. They read back as
+`volas.NA` and keep the column's dtype. Valid NaN remains a floating value.
+[Missing values](../docs/pandas-compatibility.md#missing-values-volasna)
 
 With integer operands, Series floor division (`//`) retains the integer supertype
 unless a row has a present dividend and a present zero divisor. That row promotes
@@ -55,18 +52,15 @@ hidden value cannot produce a match in `isin`; every other sequence of cells (a
 rules. Arithmetic with a masked scalar gives the same all-missing result as
 arithmetic with `volas.NA`. A NaT scalar (`pd.NaT`, `np.datetime64('NaT')`) is
 a missing cell too, of the datetime kind when a list or a whole-column assignment
-infers its dtype. Comparing with `None`, `volas.NA`, `pd.NA`, a NaT or a
-masked scalar raises `TypeError`. A masked position or positional slice bound
-raises `TypeError` and an integer or datetime label or instant raises `ValueError`.
-NumPy can hand the hidden value to `__index__` / `__float__`.
+infers its dtype. An admitted comparison with a missing scalar gives Bool NA. A masked position
+or positional slice bound raises `TypeError`, and a masked integer or datetime
+label or instant raises `ValueError`.
 
 NaT scalars raise `TypeError` in arithmetic and bitwise operations with
 non-datetime columns. See [Series bitwise operators](../docs/series-api.md#bitwise-operators).
-Floating NaN does not supply dtype evidence when a list
-contains datetime values or a NaT scalar. A list of only floating NaNs is still
-floating-point. Datetime cell text recognizes `NaT` without regard to case.
-`isin` treats all missing probes as one missing value and matches bool with
-numeric `0` or `1`. Scalar `replace` keeps bool and numbers distinct.
+Floating NaN follows the source's import policy. For membership, NA and valid
+NaN are separate keys. `isin` matches bool with numeric `0` or `1`, and scalar
+`replace` keeps bool and numbers distinct.
 
 ### Every `Series` is a single dtype; there is no `object`
 

@@ -8,6 +8,9 @@ use std::cmp::Ordering;
 use volas_numeric::algebra::midpoint;
 use volas_numeric::wide::{Wide, WideSum};
 
+mod channel;
+pub(crate) use channel::ChannelActivity;
+
 #[derive(Clone, Copy)]
 enum Projection {
     Atr,
@@ -227,7 +230,53 @@ impl VolatilityCodec {
         self.atr_period.saturating_add(1).max(self.ema_period)
     }
 
-    fn channel(self) -> bool {
+    pub(crate) fn parameters(self) -> Option<(usize, usize, usize, f64)> {
+        let [kind, _, _, mult] = self.binding();
+        (self.valid() && mult.is_finite()).then_some((kind as usize, self.atr_period, self.ema_period, mult))
+    }
+
+    pub(crate) fn project(self, state: VolatilityState, close: f64) -> f64 {
+        match state.live {
+            Live::Atr => state.atr.value(),
+            Live::Natr => state.atr.natr(close),
+            Live::Band(mult, upper, average) => channel_band(state.atr, average, if upper { mult } else { -mult }),
+            Live::Width(mult, average) => state.atr.kcw(average.scaled(), mult),
+            Live::Trend(_, direction, bands) => bands.value(direction),
+        }
+    }
+
+    pub(crate) fn restore_typed(self, words: &[f64]) -> Option<VolatilityState> {
+        let (activity, binding) = words.split_at_checked(self.bound_words() - self.binding().len())?;
+        if binding.len() != self.binding().len()
+            || !binding.iter().zip(self.binding()).all(|(a, b)| a.to_bits() == b.to_bits())
+        {
+            return None;
+        }
+        let (payload, prior) = activity.split_at(self.word_len());
+        self.decode::<false>(payload, prior.first().copied().unwrap_or(0.0))
+    }
+
+    pub(crate) fn advance_typed(self, state: &mut VolatilityState, row: [f64; 3], elapsed: usize) -> Result<f64> {
+        self.admit(state)?;
+        if elapsed == 1 {
+            return Ok(state.observe(state.prior, row));
+        }
+        let [high, low, close] = row;
+        let atr = state.atr.advance_positions(self.atr_period, [high, low, state.prior], elapsed);
+        let ema = self.ema();
+        match &mut state.live {
+            Live::Band(_, _, average) | Live::Width(_, average) => {
+                ema.advance_across_gap(average, close, 2.0 / (self.ema_period as f64 + 1.0), elapsed);
+            }
+            Live::Trend(mult, _, bands) => *bands = bands.advance(atr, [high, low], *mult, state.prior, close),
+            _ => {}
+        }
+        state.atr = atr;
+        state.prior = close;
+        Ok(self.project(*state, close))
+    }
+
+    pub(crate) fn channel(self) -> bool {
         matches!(self.projection, Projection::Band(..) | Projection::Width(_))
     }
 
@@ -445,11 +494,11 @@ impl VolatilityCodec {
             Projection::Natr => (words, Live::Natr, prior),
             Projection::Band(mult, upper) => {
                 let (ema, atr) = words.split_at(SmoothingCodec::WORDS);
-                (atr, Live::Band(mult, upper, self.ema().restore::<COMPLETE>(ema)?), prior)
+                (atr, Live::Band(mult, upper, self.ema().restore(ema)?), prior)
             }
             Projection::Width(mult) => {
                 let (atr, ema) = words.split_at(ATR_WORDS);
-                (atr, Live::Width(mult, self.ema().restore::<COMPLETE>(ema)?), prior)
+                (atr, Live::Width(mult, self.ema().restore(ema)?), prior)
             }
             Projection::Trend(mult, direction) => {
                 let [direction_word, upper, lower, close, ..] = *words else { return None; };

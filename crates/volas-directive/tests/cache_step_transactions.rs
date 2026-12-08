@@ -79,7 +79,7 @@ fn assert_endpoints(left: &ComputedContinuation, right: &ComputedContinuation) {
 }
 
 fn assert_fresh(frame: &DataFrame, source: &DataFrame, node: &Ast) {
-    let (values, after, before) = execute_with_states(source, node).unwrap();
+    let (values, after, before) = execute_with_states(source, node, Default::default()).unwrap();
     assert_eq!(values_bits(frame), words_bits(values.as_f64().unwrap()));
     let got = endpoints(frame);
     assert_eq!(got.valid_rows, frame.height());
@@ -143,7 +143,7 @@ fn decline_frozen(width: usize) -> usize {
     let n = 3 * width;
     let mut cached = frame(0, n, None);
     let node = bound(&cached, &expression);
-    let (values, after, before) = execute_with_states(&cached, &node).unwrap();
+    let (values, after, before) = execute_with_states(&cached, &node, Default::default()).unwrap();
     cached.publish_computed(CACHE, CachePublication::Install {
         values, directive: node.clone(), reach: volas_directive::lookback::reach(&node),
         states: [after.map(|words| words.try_into().unwrap()), before.map(|words| words.try_into().unwrap())],
@@ -191,7 +191,7 @@ fn declined_prepare_cannot_publish_partially_written_words() {
     let mut cached = frame(0, 128, None);
     let node = bound(&cached, "minmax.max:2@(ma:32)");
     prepare(&mut cached, &node);
-    let checkpoint = initial_state(&cached, &node, 128).unwrap().unwrap();
+    let checkpoint = initial_state(&cached, &node, 128, Default::default()).unwrap().unwrap();
     cached.set_computed_checkpoint(CACHE, Ok(Checkpoint::with_state(127, checkpoint.try_into().unwrap()))).unwrap();
     cached.append(&frame(128, 136, None)).unwrap();
     let before = endpoints(&cached);

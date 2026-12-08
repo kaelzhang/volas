@@ -53,7 +53,7 @@ fn every_dtype_takes_missing_placeholders_and_a_tail_write() {
         (Column::i32(vec![1, 2]), Column::i32(vec![7, 8])),
         (Column::bool(vec![true, false]), Column::bool_from_options([Some(true), None])),
         (Column::str(vec!["a".into(), "b".into()]), Column::str_from_options([Some("z".into()), None])),
-        (Column::datetime(vec![1, 2]), Column::datetime(vec![7, i64::MIN])),
+        (Column::datetime(vec![1, 2]).unwrap(), { let values = vec![7, i64::MIN]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }),
     ];
     for (mut col, tail) in cols {
         col.append(&Column::na_of(col.dtype(), 2).unwrap()).unwrap();

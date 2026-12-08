@@ -37,6 +37,22 @@ pub(crate) fn ema_k(period: usize) -> f64 {
     2.0 / (period as f64 + 1.0)
 }
 
+/// IEEE outcomes for non-finite operands of a weighted recurrence.
+#[inline]
+pub(crate) fn weighted_special(previous: f64, value: f64, alpha: f64) -> Option<f64> {
+    if previous.is_nan() || value.is_nan()
+        || (previous.is_infinite() && (alpha == 1.0 || (value.is_infinite() && previous != value)))
+    {
+        Some(f64::NAN)
+    } else if previous.is_infinite() {
+        Some(previous)
+    } else if value.is_infinite() {
+        Some(value)
+    } else {
+        None
+    }
+}
+
 /// One EMA step `((x − prev)·k) + prev` (`ta_EMA.c`; DEMA, TEMA, TRIX, MACD run it
 /// through `TA_INT_EMA`, KAMA with its adaptive constant as `k`). At unit weight
 /// the current value is independent of the previous one.
@@ -61,7 +77,7 @@ pub(crate) fn ema_identity(x: f64) -> f64 { x + 0.0 }
 #[inline(always)]
 pub(crate) fn ema_blend(prev: f64, x: f64, k: f64) -> f64 {
     let value = ema_blend_plain(prev, x, k);
-    if value.is_finite() { value } else { ema_wide(prev, x, k) }
+    if value.is_finite() { value } else { weighted_special(prev, x, k).unwrap_or_else(|| ema_wide(prev, x, k)) }
 }
 
 /// [`ema_blend`] without the overflow check.
@@ -97,7 +113,7 @@ impl Weighted {
     #[inline(always)]
     pub(crate) fn step(self, prev: f64, x: f64) -> f64 {
         let value = self.underflow_checked(prev, x);
-        if value.is_finite() { value } else { self.wide(prev, x) }
+        if value.is_finite() { value } else { weighted_special(prev, x, self.k).unwrap_or_else(|| self.wide(prev, x)) }
     }
 
     /// Use when the caller recovers overflow at the recurrence's carried scale.
@@ -171,7 +187,7 @@ impl Wilder {
             return x;
         }
         let value = (prev * self.prior + x) / self.period;
-        if value.is_finite() { value } else { self.wide(prev, x) }
+        if value.is_finite() { value } else { weighted_special(prev, x, 1.0 / self.period).unwrap_or_else(|| self.wide(prev, x)) }
     }
 
     /// Extend the exponent of each operation in the source expression.

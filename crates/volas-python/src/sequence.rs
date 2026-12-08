@@ -2,7 +2,7 @@
 //! into a `Vec` (PyO3's own `Vec<T>` extraction is not used — see [`sequence_with`]
 //! and [`string_items`]), the one place a declared length or aliased string sequence
 //! meets host physical memory ([`admit_cells`], [`string_items`],
-//! [`str_column_from_list`]), and the one snapshot reader for Python dicts
+//! [`numpy_str_column`]), and the one snapshot reader for Python dicts
 //! ([`dict_items`]).
 
 use std::collections::HashMap;
@@ -578,12 +578,13 @@ pub(crate) struct TextCells {
 impl TextCells {
     /// Read `cells` as [`list_to_column`](crate::coerce::list_to_column) reads them,
     /// running no Python code: `None` when no cell is `str`, or when one is a number
-    /// (`int`, `bool` or a `float` other than NaN), which no string column holds. Any
-    /// other cell (`None`, NaN, `NaT`, `pandas.NA`, an object volas may refuse) is
-    /// counted missing. A 0-d NumPy array (which a build reads as its scalar, or as
+    /// which prevents string inference. This prices potential missing cells and leaves
+    /// scalar classification to the checked reader. A 0-d NumPy array (which a build reads as its scalar, or as
     /// missing when masked) is counted missing too, with the text it may hold: a `<U`
     /// array's item size, an `object` array's `str`.
-    pub(crate) fn read<'py>(cells: impl Iterator<Item = PyResult<Bound<'py, PyAny>>>) -> PyResult<Option<Self>> {
+    pub(crate) fn read<'py>(
+        cells: impl Iterator<Item = PyResult<Bound<'py, PyAny>>>, mode: volas_core::FloatNaNMode,
+    ) -> PyResult<Option<Self>> {
         let mut text = Self { data: 0, nulls: false, read: true };
         let mut utf8 = Utf8Counter::default();
         let mut saw_str = false;
@@ -600,7 +601,7 @@ impl TextCells {
             }
             let number = cell.is_exact_instance_of::<PyInt>()
                 || cell.is_exact_instance_of::<PyBool>()
-                || cell.cast::<PyFloat>().is_ok_and(|x| !x.value().is_nan());
+                || cell.cast::<PyFloat>().is_ok_and(|x| !mode.is_na(x.value()));
             if number {
                 return Ok(None);
             }
@@ -681,80 +682,44 @@ fn admit_str_column_builder(
     StrBufferBuilder::try_with_total(len, data_bytes).map_err(crate::pyerr)
 }
 
-/// Build a dense UTF-8 [`Column`] from an exact `PyList` of `str` in one fallible
-/// `StrBuffer` copy after summing and admitting total UTF-8 bytes (against what the
-/// `planned` source was admitted at, too); returns `None` if any element is not a `str`.
-pub(crate) fn str_column_from_list(list: &Bound<'_, PyList>, planned: Planned) -> PyResult<Option<Column>> {
-    let mut data_bytes = 0u128;
-    let mut utf8 = Utf8Counter::default();
-    for item in list.iter() {
-        let Ok(s) = item.cast::<PyString>() else {
-            return Ok(None);
-        };
-        data_bytes = data_bytes.saturating_add(utf8.count(s)? as u128);
-    }
-    let mut builder = admit_str_column_builder(list.len(), data_bytes, false, planned)?;
-    for item in list.iter() {
-        builder.push(item.cast::<PyString>()?.to_str()?);
-    }
-    Column::from_str_buffer(builder.finish(), Validity::dense())
-        .map(Some)
-        .map_err(crate::pyerr)
-}
+/// Read NumPy Unicode storage with its declared StringDType missing sentinel.
+pub(crate) fn numpy_str_column(array: &Bound<'_, numpy::PyUntypedArray>, planned: Planned) -> PyResult<Column> {
+    use numpy::PyUntypedArrayMethods;
+    use crate::coerce::{expect_list, ndarray_method};
 
-/// Build a UTF-8 [`Column`] from a `PyList` and an equal-length missing mask (`masked[i]`
-/// true means missing), summing only unmasked UTF-8 bytes, admitted as
-/// [`str_column_from_list`] admits them, and building `StrBuffer` once.
-pub(crate) fn masked_str_column_from_list(
-    list: &Bound<'_, PyList>,
-    masked: &[bool],
-    planned: Planned,
-) -> PyResult<Column> {
+    let rows = array.len();
+    admit_cells(Some(rows), LIST_SLOT, "NumPy values")?;
+    let sentinel = array.dtype().getattr_opt("na_object")?;
+    let raw = ndarray_method(array.as_any(), "tolist", &[], None)?;
+    let list = expect_list(&raw, "tolist()")?;
+    if list.len() != rows {
+        return Err(PyValueError::new_err("NumPy string values changed length during conversion"));
+    }
+    let present = |cell: &Bound<'_, PyAny>| !sentinel.as_ref().is_some_and(|na| cell.is(na));
     let mut data_bytes = 0u128;
-    let mut has_nulls = false;
+    let mut missing = false;
     let mut utf8 = Utf8Counter::default();
-    for (cell, &m) in list.iter().zip(masked) {
-        if m {
-            has_nulls = true;
-        } else {
+    for cell in list.iter() {
+        if present(&cell) {
             data_bytes = data_bytes.saturating_add(utf8.count(cell.cast::<PyString>()?)? as u128);
-        }
-    }
-    let len = list.len();
-    let mut builder = admit_str_column_builder(len, data_bytes, has_nulls, planned)?;
-    for (cell, &m) in list.iter().zip(masked) {
-        if m {
-            builder.push("");
         } else {
-            builder.push(cell.cast::<PyString>()?.to_str()?);
+            missing = true;
         }
     }
-    let validity = if has_nulls {
-        Validity::from_valid_iter(len, masked.iter().map(|&m| !m)).map_err(crate::pyerr)?
+    let mut builder = admit_str_column_builder(rows, data_bytes, missing, planned)?;
+    for cell in list.iter() {
+        builder.push(if present(&cell) { cell.cast::<PyString>()?.to_str()? } else { "" });
+    }
+    let validity = if missing {
+        Validity::from_valid_iter(rows, list.iter().map(|cell| present(&cell))).map_err(crate::pyerr)?
     } else {
         Validity::dense()
     };
     Column::from_str_buffer(builder.finish(), validity).map_err(crate::pyerr)
 }
 
-/// Read NumPy Unicode storage, keeping a declared StringDType missing sentinel.
-pub(crate) fn numpy_str_column(array: &Bound<'_, numpy::PyUntypedArray>, planned: Planned) -> PyResult<Column> {
-    use numpy::PyUntypedArrayMethods;
-    use crate::coerce::{column_value_error, expect_list, ndarray_method};
-
-    admit_cells(Some(array.len()), LIST_SLOT, "NumPy values")?;
-    let raw = ndarray_method(array.as_any(), "tolist", &[], None)?;
-    let list = expect_list(&raw, "tolist()")?;
-    if let Some(na) = array.dtype().getattr_opt("na_object")? {
-        let missing: Vec<bool> = list.iter().map(|cell| cell.is(&na)).collect();
-        masked_str_column_from_list(list, &missing, planned)
-    } else {
-        str_column_from_list(list, planned)?.ok_or_else(column_value_error)
-    }
-}
-
 /// Build a dense `count`-row UTF-8 [`Column`] repeating `s`, admitting total offset +
-/// UTF-8 bytes (as [`str_column_from_list`] admits them) before copying once into a
+/// UTF-8 bytes (as [`numpy_str_column`] admits them) before copying once into a
 /// fallibly reserved `StrBuffer`.
 pub(crate) fn repeated_str_column(s: &Bound<'_, PyString>, count: usize, planned: Planned) -> PyResult<Column> {
     let data_bytes = (Utf8Counter::default().count(s)? as u128).saturating_mul(count as u128);

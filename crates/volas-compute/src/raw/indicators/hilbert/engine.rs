@@ -35,7 +35,7 @@ pub(super) const SMOOTH_PRICE_SIZE: usize = 50;
 /// One Hilbert-transform channel: separate 3-slot circular buffers for odd and
 /// even bars plus the carried previous output / input (TA-Lib's
 /// `INIT_HILBERT_VARIABLES` + `DO_HILBERT_TRANSFORM` macros).
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct HilbertVar {
     odd: [f64; 3],
     even: [f64; 3],
@@ -136,6 +136,7 @@ impl HilbertVar {
 /// push ahead). It is loaded as `price[today - 3]` at bar `today` — the only price
 /// lookback the WMA needs — so on a resume the index is reconstructed from `today`
 /// (never carried as an absolute offset, which a head-dropping slice would shift).
+#[derive(Clone)]
 struct PriceWma {
     sub: f64,
     sum: f64,
@@ -196,6 +197,7 @@ pub(super) struct HtBar {
 /// after a head-dropping slice rebases the price array. The even/odd alternation is
 /// carried (`even`), not read off `today`: it counts the series' own bars, so the
 /// recursion is the same wherever the series starts in the array.
+#[derive(Clone)]
 pub(super) struct HtCoreState {
     wma: PriceWma,
     hilbert_idx: usize,
@@ -681,10 +683,10 @@ pub(super) fn ht_core(price: &[f64], start: usize) -> Vec<HtBar> {
 /// TA-Lib computes per bar instead of recomputing them. Row `p = 0` (a degenerate empty
 /// window) is never summed.
 type DftTwiddle = [[(f64, f64); SMOOTH_PRICE_SIZE]; SMOOTH_PRICE_SIZE + 1];
-static DFT_TWIDDLE: OnceLock<Box<DftTwiddle>> = OnceLock::new();
+static DFT_TWIDDLE: OnceLock<DftTwiddle> = OnceLock::new();
 
-fn build_dft_twiddle() -> Box<DftTwiddle> {
-    let mut t: Box<DftTwiddle> = Box::new([[(0.0, 0.0); SMOOTH_PRICE_SIZE]; SMOOTH_PRICE_SIZE + 1]);
+fn build_dft_twiddle() -> DftTwiddle {
+    let mut t = [[(0.0, 0.0); SMOOTH_PRICE_SIZE]; SMOOTH_PRICE_SIZE + 1];
     let deg2rad_by_360 = 1f64.atan() * 8.0;
     for (p, row) in t.iter_mut().enumerate().skip(1) {
         for (i, slot) in row.iter_mut().enumerate().take(p) {
@@ -722,6 +724,7 @@ fn fused_sin_cos(t: f64) -> (f64, f64) {
     t.sin_cos()
 }
 
+#[derive(Clone)]
 pub(super) struct DcPhase {
     smooth_price: [f64; SMOOTH_PRICE_SIZE],
     idx: usize,
@@ -794,6 +797,12 @@ impl DcPhase {
         v.push(self.phase);
         v.push(self.idx as f64);
         v.extend_from_slice(&self.smooth_price);
+    }
+
+    pub(super) fn write_state(&self, words: &mut [f64]) {
+        words[0] = self.phase;
+        words[1] = self.idx as f64;
+        words[2..].copy_from_slice(&self.smooth_price);
     }
 
     /// Reconstruct from `DCPHASE_STATE_LEN` words at `s[off..]`, advancing `off`.

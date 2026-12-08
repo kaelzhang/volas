@@ -286,6 +286,7 @@ impl<T: Element> Buffer<T> {
     /// Append without touching the facts (the tracked float writes keep them).
     #[inline]
     pub(super) fn push_slice(&mut self, other: &[T]) {
+        self.forget_valid_float_facts();
         let k = other.len();
         let at = self.spare(k);
         // SAFETY: `spare` won `[len, len + k)` inside the block for this view: no
@@ -297,6 +298,7 @@ impl<T: Element> Buffer<T> {
     /// Append `k` copies of `value` without touching the facts.
     #[inline]
     pub(super) fn push_repeated(&mut self, value: T, k: usize) {
+        self.forget_valid_float_facts();
         let at = self.spare(k);
         for i in 0..k {
             // SAFETY: as in `push_slice`.
@@ -325,6 +327,7 @@ impl<T: Element> Buffer<T> {
     /// copy-on-write. The NaN fact is forgotten. One bounds check, one write.
     #[inline]
     pub fn put(&mut self, i: usize, value: T) {
+        self.forget_valid_float_facts();
         self.set_nan_state(UNKNOWN);
         self.input.set(UNKNOWN);
         if i >= self.len {
@@ -353,6 +356,7 @@ impl<T: Element> Buffer<T> {
     /// copy-on-write. The values may change, so the NaN fact is forgotten.
     #[inline]
     pub fn tail_mut(&mut self, from: usize) -> &mut [T] {
+        self.forget_valid_float_facts();
         self.set_nan_state(UNKNOWN);
         self.input.set(UNKNOWN);
         self.writable(from)
@@ -391,6 +395,7 @@ impl<T: Element> Buffer<T> {
     #[inline]
     pub(crate) fn extend_generated(&mut self, count: usize, value: impl Fn(usize) -> T) {
         if count == 0 { return; }
+        self.forget_valid_float_facts();
         self.set_nan_state(UNKNOWN);
         self.input.set(UNKNOWN);
         let at = self.spare(count);
@@ -412,6 +417,7 @@ impl<T: Element> Buffer<T> {
     /// Hold the whole unwritten end of this view's allocation for a run of appends,
     /// so each of them is a plain write. The NaN fact is forgotten.
     pub(crate) fn appender(&mut self) -> Appender<'_, T> {
+        self.forget_valid_float_facts();
         self.set_nan_state(UNKNOWN);
         self.input.set(UNKNOWN);
         let end = self.hold_tail();
@@ -444,6 +450,7 @@ impl<T: Element> Buffer<T> {
             }
         }
         self.len = len;
+        self.forget_valid_float_facts();
         if self.nan_state() == SOME_NAN { self.set_nan_state(UNKNOWN); }
         if self.input.get() == InputFact::NonFinite as u8 { self.input.set(UNKNOWN); }
     }

@@ -7,7 +7,7 @@ use crate::error::Result;
 use crate::seeded_hash::SeededHashMap;
 
 use super::derive::{CompactionCheckpoint, Replay};
-use super::{CheckpointRef, ComputedMeta, DataFrame, ANCHOR_SPACING};
+use super::{CheckpointPhase, CheckpointRef, ComputedMeta, DataFrame, ANCHOR_SPACING};
 
 impl DataFrame {
     /// The rows `[start, end)` as a continuation of this frame's series (see `derive`
@@ -37,7 +37,7 @@ impl DataFrame {
         let use_float_slab = !live
             && end > start
             && self.width() > 1
-            && self.columns.iter().all(|c| matches!(c, Column { data: ColumnData::F64(_) }));
+            && self.columns.iter().all(|c| matches!(c, Column { data: ColumnData::F64(_, valid) } if !valid.has_nulls()));
         let mut mat = crate::MaterializationPlan::new("frame slice bytes", kept);
         let index_slot = mat.push(
             self.index.slice_buffer_kind(start, end),
@@ -65,6 +65,8 @@ impl DataFrame {
             } else {
                 None
             };
+            let planned_lead = lead_plan.as_ref().map_or(lead_rows, super::lead::LeadBeforePlan::rows);
+            let source = self.source_for_selection(&computed, self.origin + start, kept, planned_lead, &mut budget)?;
             let mut admitted = mat.admit(&mut budget)?;
             let (columns, copied_lead) = if lead_rows > 0 && self.first_computed == Some(raw) {
                 let (cols, lead) = self.copy_float_prefix_rows_admitted(
@@ -95,7 +97,7 @@ impl DataFrame {
                             col.known_input_fact(),
                         )
                         .expect("copied slab range");
-                        Column { data: ColumnData::F64(buffer) }
+                        Column { data: ColumnData::F64(buffer, crate::Validity::dense()) }
                     })
                     .collect();
                 (cols, lead)
@@ -110,7 +112,7 @@ impl DataFrame {
                 )?,
             };
             admitted.finish();
-            let mut df = self.same_schema(columns, index, self.origin + start);
+            let mut df = self.same_schema_from_source(columns, index, self.origin + start, source);
             df.stale_by = self.stale_by;
             df.replace_computed(computed);
             df.lead = lead;
@@ -128,6 +130,7 @@ impl DataFrame {
             );
         }
         let lead_plan = self.plan_lead_before(start, &computed, &mut mat)?;
+        let source = self.source_for_selection(&computed, self.origin + start, kept, lead_plan.rows(), &mut budget)?;
         let mut admitted = mat.admit(&mut budget)?;
         let columns: Vec<Column> = self
             .columns
@@ -138,7 +141,7 @@ impl DataFrame {
         let index = self.index.try_slice_admitted(start, end, &mut admitted, index_slot)?;
         let lead = self.execute_lead_before(lead_plan, &computed, &mut admitted)?;
         admitted.finish();
-        let mut df = self.same_schema(columns, index, self.origin + start);
+        let mut df = self.same_schema_from_source(columns, index, self.origin + start, source);
         df.stale_by = self.stale_by;
         df.replace_computed(computed);
         df.lead = lead;
@@ -226,6 +229,7 @@ impl DataFrame {
             && self.lead.is_none()
             && self.columns.iter().all(|c| c.can_compact_in_place(start, end, kept))
         {
+            let source = self.source_for_selection(&self.computed, self.origin + start, kept, 0, &mut budget)?;
             let index = self.index.try_slice(start, end)?;
             for column in &mut self.columns {
                 column.compact_in_place(start, end);
@@ -236,6 +240,7 @@ impl DataFrame {
             }
             self.height = kept;
             self.origin += start;
+            self.source = source;
             #[cfg(debug_assertions)]
             self.debug_check();
             return Ok(());
@@ -248,6 +253,7 @@ impl DataFrame {
             crate::Lifetime::Persistent,
         );
         let lead_plan = self.plan_lead_before(start, &computed, &mut mat)?;
+        let source = self.source_for_selection(&computed, self.origin + start, kept, lead_plan.rows(), &mut budget)?;
         let first_col_slot = mat.next_slot();
         for (pos, column) in self.columns.iter().enumerate() {
             if !lead_plan.shares_column(pos, self, &computed) && column.can_compact_in_place(start, end, kept) {
@@ -294,9 +300,19 @@ impl DataFrame {
         self.lead = lead;
         self.height = kept;
         self.origin += start;
+        self.source = source;
         #[cfg(debug_assertions)]
         self.debug_check();
         Ok(())
+    }
+
+    pub(super) fn source_for_selection(
+        &self, computed: &SeededHashMap<Arc<str>, ComputedMeta>, origin: usize, height: usize, lead: usize,
+        budget: &mut crate::MemoryBudget,
+    ) -> Result<super::generation::SourceDirectory> {
+        let hidden = computed.values().flat_map(|meta| meta.checkpoint.iter().chain(&meta.pending))
+            .map(|point| point.source_rows());
+        self.source.select(origin - lead..origin + height, hidden, budget)
     }
 
     /// Cached column `name` (`meta`) as the selection `[start, end)` of this frame keeps
@@ -315,11 +331,17 @@ impl DataFrame {
             None => (None, false, None),
             Some(CompactionCheckpoint::PromotePending { at }) => {
                 match meta.pending.as_ref().filter(|p| p.position() == at) {
-                    Some(promoted) => (Some(Some(promoted.clone())), true, Some(None)),
+                    Some(promoted) => {
+                        self.validate_checkpoint(meta, promoted)?;
+                        (Some(Some(promoted.clone())), true, Some(None))
+                    }
                     None => (None, false, None),
                 }
             }
-            Some(CompactionCheckpoint::Set(Ok(cp))) => (Some(Some(CheckpointRef::try_from(cp)?)), false, Some(None)),
+            Some(CompactionCheckpoint::Set(Ok(cp))) => {
+                self.validate_checkpoint(meta, &cp)?;
+                (Some(Some(CheckpointRef::try_from(cp)?)), false, Some(None))
+            }
             Some(CompactionCheckpoint::Set(Err(why))) => (Some(None), false, Some(why)),
         };
         let effective_cp: Option<&CheckpointRef> = match &override_cp {
@@ -330,10 +352,12 @@ impl DataFrame {
         let held_end = self.origin + end;
         let valid = meta.valid_rows.saturating_sub(start).min(end - start);
         let last = first + valid; // one past the selection's last valid row
-        let own = meta.resume_ready(self.origin) && meta.state_at + 1 == last && valid > 0;
+        let own = self.computed_state_binding(name, false).is_some()
+            && meta.resume_ready(self.origin) && meta.state_at + 1 == last && valid > 0;
         // a checkpoint is replayed from over the rows after it: kept when the selection
         // holds them (its rows, whatever its output cursor says)
         let covers = |at: usize| (first..=held_end).contains(&(at + 1));
+        let effective_cp = effective_cp.filter(|point| self.validate_checkpoint(meta, point).is_ok());
         let kept = effective_cp.filter(|cp| covers(cp.position())).cloned();
         // a recursion carried by its state whose history starts before the selection: what
         // every recompute of its rows replays from — the nearest point of its history
@@ -343,20 +367,22 @@ impl DataFrame {
         // now (forming the anchors it passes)
         let carried = meta.reach.history.recursive() && meta.since < first;
         let boundary_needed = carried && kept.is_none();
+        let anchor_end = last.min(held_end.saturating_sub(1));
         let (mut anchors, nearest) = meta.anchors.selection(
-            first,
-            last.saturating_sub(1),
-            boundary_needed.then(|| first - 1),
+            first, anchor_end, boundary_needed.then(|| first - 1),
         )?;
         let lazy = match carried && kept.is_none() {
-            true => self.nearest_history(meta, effective_cp, first, nearest),
+            true => self.nearest_history(meta, effective_cp, first, nearest.filter(|point| self.validate_checkpoint(meta, point).is_ok())),
             false => None,
         };
         let boundary = match boundary_needed && lazy.is_none() {
             true => {
-                let boundary = replay.boundary(self, name, start)?.map(CheckpointRef::try_from).transpose()?;
+                let boundary = replay.boundary(self, name, start)?.map(|point| {
+                    self.validate_checkpoint(meta, &point)?;
+                    CheckpointRef::try_from(point)
+                }).transpose()?;
                 // A distant replay may publish new anchors on the selected rows.
-                anchors = meta.anchors.bounded(first, last.saturating_sub(1))?;
+                anchors = meta.anchors.bounded(first, anchor_end)?;
                 boundary
             }
             false => None,
@@ -370,28 +396,53 @@ impl DataFrame {
         // the state before describes the row before the last, which must be held (the
         // boundary checkpoint stands for the row before the first)
         let before = before.filter(|_| state.is_some() && last - 1 > first);
+        let mut state_bindings = [
+            meta.state_bindings[0].clone().filter(|_| state.is_some()),
+            meta.state_bindings[1].clone().filter(|_| before.is_some()),
+        ];
+        for binding in state_bindings.iter_mut().flatten() {
+            binding.phase = if binding.covered.end == held_end { CheckpointPhase::Forming } else { CheckpointPhase::Closed };
+        }
+        let checkpoint = self.selection_point(kept.or(lazy.flatten()).or(boundary), held_end, end > start)?;
+        let pending = if clear_pending {
+            None
+        } else {
+            let point = meta.pending.as_ref().filter(|point| {
+                covers(point.position()) && self.validate_checkpoint(meta, point).is_ok()
+            }).cloned();
+            self.selection_point(point, held_end, end > start)?
+        };
         Ok(ComputedMeta {
             directive: Arc::clone(&meta.directive),
             reach: meta.reach,
+            options: meta.options,
+            binding_key: meta.binding_key.clone(),
+            state_bindings,
             valid_rows: valid,
             state,
             state_before_last: before,
             since: meta.since,
             state_at: last.saturating_sub(1),
-            checkpoint: kept.or(lazy.flatten()).or(boundary),
-            // the anchors of its history before its last row, where it agrees with this frame's
+            checkpoint,
             anchors,
-            pending: if clear_pending {
-                None
-            } else {
-                meta.pending.as_ref().filter(|cp| covers(cp.position())).cloned()
-            },
+            pending,
             lost: match override_lost {
                 Some(lost) => lost,
                 None => meta.lost.clone(),
             },
             first_present: meta.first_present_before(held_end),
         })
+    }
+
+    fn selection_point(
+        &self, point: Option<CheckpointRef>, end: usize, has_rows: bool,
+    ) -> Result<Option<CheckpointRef>> {
+        let Some(point) = point else { return Ok(None); };
+        let phase = if has_rows && point.binding().covered.end == end { CheckpointPhase::Forming } else { CheckpointPhase::Closed };
+        if point.binding().phase == phase { return Ok(Some(point)); }
+        let mut point = point.into_owned()?;
+        point.set_phase(phase);
+        Ok(Some(CheckpointRef::try_from(point)?))
     }
 
     /// The nearest point of recursion `meta`'s history before absolute row `first` that a

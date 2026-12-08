@@ -20,14 +20,22 @@ pub fn cdp(high: &[f64], low: &[f64], close: &[f64], line: CdpLine) -> Vec<f64> 
 
 /// Prior-bar levels, including finite prices at the limits of binary64.
 pub fn cdp_with(high: &[f64], low: &[f64], close: &[f64], line: CdpLine, bounded: bool) -> Vec<f64> {
-    let weights = match line {
+    let weights = cdp_weights(line);
+    prior_levels(high, low, close, weights, 4.0, bounded)
+}
+
+pub(crate) fn cdp_level(values: [f64; 3], line: CdpLine) -> f64 {
+    finite_linear::project_with(values.into_iter().zip(cdp_weights(line)), 4.0, false)
+}
+
+fn cdp_weights(line: CdpLine) -> [f64; 3] {
+    match line {
         CdpLine::Cdp => [1.0, 1.0, 2.0],
         CdpLine::Ah => [5.0, -3.0, 2.0],
         CdpLine::Nh => [2.0, -2.0, 4.0],
         CdpLine::Nl => [-2.0, 2.0, 4.0],
         CdpLine::Al => [-3.0, 5.0, 2.0],
-    };
-    prior_levels(high, low, close, weights, 4.0, bounded)
+    }
 }
 
 /// Which standard pivot-point level to emit.
@@ -51,7 +59,16 @@ pub fn pivot_points(high: &[f64], low: &[f64], close: &[f64], line: PivotLine) -
 
 /// Prior-bar levels, including finite prices at the limits of binary64.
 pub fn pivot_points_with(high: &[f64], low: &[f64], close: &[f64], line: PivotLine, bounded: bool) -> Vec<f64> {
-    let weights = match line {
+    let weights = pivot_weights(line);
+    prior_levels(high, low, close, weights, 3.0, bounded)
+}
+
+pub(crate) fn pivot_level(values: [f64; 3], line: PivotLine) -> f64 {
+    finite_linear::project_with(values.into_iter().zip(pivot_weights(line)), 3.0, false)
+}
+
+fn pivot_weights(line: PivotLine) -> [f64; 3] {
+    match line {
         PivotLine::Pp => [1.0, 1.0, 1.0],
         PivotLine::R1 => [2.0, -1.0, 2.0],
         PivotLine::S1 => [-1.0, 2.0, 2.0],
@@ -59,8 +76,7 @@ pub fn pivot_points_with(high: &[f64], low: &[f64], close: &[f64], line: PivotLi
         PivotLine::S2 => [-2.0, 4.0, 1.0],
         PivotLine::R3 => [5.0, -4.0, 2.0],
         PivotLine::S3 => [-4.0, 5.0, 2.0],
-    };
-    prior_levels(high, low, close, weights, 3.0, bounded)
+    }
 }
 
 /// Compose the prior bar's price terms with the level's coefficients before dividing.

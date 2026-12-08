@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use allocation::{measure, measure_peak};
 use volas_core::{
-    datetime::NAT, plan_ingest_datetime, text_cast_price, BoolOp, CastTarget, Column, ColumnOp,
+    datetime::NAT, plan_cast_unbuilt, text_cast_price, BoolOp, CastTarget, Column, ColumnOp,
     ColumnOpPlan, ColumnView, DType, DataFrame, Index, IndexKind, MemoryBudget, Operand, Series,
     StrBuffer, TextCastCell, Tz, VolasError, WindowOutputKind,
 };
@@ -30,7 +30,7 @@ fn epoch_cast_admits_values_and_validity_before_committing() {
         let values_bytes = (n * size_of::<i64>()) as u64;
         let bitmap_bytes = if missing { size_of::<u64>() as u64 } else { 0 };
         let want_valid = epochs.iter().map(|&epoch| epoch != NAT).collect::<Vec<_>>();
-        let stamps = Column::datetime(epochs.clone());
+        let stamps = Column::datetime(epochs.clone()).unwrap();
         let action = to_int.action(&stamps).unwrap();
         assert_eq!(action.persistent_bytes(), u128::from(values_bytes + bitmap_bytes));
         assert_eq!(action.transient_bytes(), 0);
@@ -84,7 +84,7 @@ fn cast_refusal_precedes_conversion_and_keeps_prior_commitments() {
 
     let frame = DataFrame::new(
         vec!["dense".into(), "nullable".into()],
-        vec![Column::datetime(vec![1, 2]), Column::datetime(vec![3, NAT])],
+        vec![Column::datetime(vec![1, 2]).unwrap(), Column::datetime(vec![3, NAT]).unwrap()],
         None,
     ).unwrap();
     let target = CastTarget::DType(DType::I64);
@@ -260,13 +260,13 @@ fn index_take_reuses_the_admitted_label_layout() {
 fn unbuilt_cast_entry_names_the_generic_contract() {
     let input = Column::i32(vec![1, 2]);
     let target = CastTarget::DType(DType::I64);
-    let planned = plan_ingest_datetime(target, Some(input.dtype()), input.len()).unwrap();
+    let planned = plan_cast_unbuilt(target, Some(input.dtype()), input.len()).unwrap();
     assert_eq!(planned, target.action(&input).unwrap());
     let mut budget = MemoryBudget::with_cap(Some(planned.persistent_bytes() as u64));
     let out = input.astype_in_budget(target, &mut budget).unwrap();
     assert!(matches!(out.view(), ColumnView::I64(values, _) if values.as_slice() == [1, 2]));
     assert_eq!(budget.committed(), planned.persistent_bytes());
 
-    let ingest = CastTarget::Ingest { unit: "s", format: None, tz: &Tz::Utc };
-    assert!(matches!(plan_ingest_datetime(ingest, Some(DType::Bool), 2), Err(VolasError::DType(_))));
+    let ingest = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: "s", format: None, tz: &Tz::Utc };
+    assert!(matches!(plan_cast_unbuilt(ingest, Some(DType::Bool), 2), Err(VolasError::DType(_))));
 }

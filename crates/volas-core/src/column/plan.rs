@@ -4,7 +4,7 @@
 //! formatted UTF-8 payload widths, and sequential per-column transient scratch
 //! once, then binds admission and execution to the same [`AdmittedPlan`].
 
-use crate::column::{CastTarget, Column, ColumnIdentity, TextCastPrice};
+use crate::column::{CastTarget, Column, ColumnIdentity, DatetimeParseErrors, TextCastPrice};
 use crate::dtype::DType;
 use crate::error::Result;
 use crate::materialization::{
@@ -13,6 +13,7 @@ use crate::materialization::{
 };
 use super::{BinOp, ClipBound};
 use crate::stats::RankMethod;
+use crate::FloatNaNMode;
 
 /// Output storage class for a frame-level window aggregation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,7 +43,7 @@ pub enum UnaryOp {
     Shift { n: isize },
     FillDir { forward: bool },
     FillNa { value: f64 },
-    Rank { method: RankMethod, ascending: bool, pct: bool, na_top: Option<bool> },
+    Rank { method: RankMethod, ascending: bool, pct: bool },
     /// The boolean mask of present (`present = true`) or missing cells.
     NaMask { present: bool },
 }
@@ -187,14 +188,13 @@ fn fixed_maybe_masked(dtype: DType, rows: usize, masked: bool) -> BufferKind {
 /// The storage casting `rows` values of `dtype` (`None`: known only once built) to
 /// `target` writes, after the cast's own dtype rule ([`CastTarget::check`]) accepted
 /// the dtype — the one checked layout of a cast planned before its input exists, a
-/// `pandas.to_datetime` ingestion ([`CastTarget::Ingest`]) included. A dtype the cast
-/// does not take is the cast's own error; nothing here decides which dtypes it takes.
-pub fn plan_ingest_datetime(target: CastTarget<'_>, dtype: Option<DType>, rows: usize) -> Result<ColumnOpAction> {
+/// `pandas.to_datetime` ingestion ([`CastTarget::Ingest`]) included. The price includes
+/// a new validity bitmap when ingestion can turn a source value into NA.
+pub fn plan_cast_unbuilt(target: CastTarget<'_>, dtype: Option<DType>, rows: usize) -> Result<ColumnOpAction> {
     if let Some(dtype) = dtype {
         target.check(dtype)?;
-    }
-    if dtype.is_none() && target.dtype() == DType::Datetime {
-        // A text input writes the full fixed-width layout, as do numeric epochs.
+    } else if target.dtype() == DType::Datetime {
+        target.check(DType::Utf8)?;
         return Ok(cast_layout(target, DType::Utf8, rows).mandatory());
     }
     Ok(unbuilt_cast_layout(target, dtype, rows, None))
@@ -211,7 +211,7 @@ pub fn plan_column_op(col: &Column, op: ColumnOp) -> ColumnOpAction {
         ColumnOp::Interpolate => {
             if col.require_numeric().is_ok() {
                 ColumnOpAction::Materialize {
-                    persistent: fixed_dense(DType::F64, n),
+                    persistent: fixed_maybe_masked(DType::F64, n, col.has_missing()),
                     transient: 0,
                 }
             } else {
@@ -219,7 +219,7 @@ pub fn plan_column_op(col: &Column, op: ColumnOp) -> ColumnOpAction {
             }
         }
         ColumnOp::Compare | ColumnOp::IsIn => ColumnOpAction::Materialize {
-            persistent: fixed_dense(DType::Bool, n),
+            persistent: fixed_maybe_masked(DType::Bool, n, op == ColumnOp::Compare),
             transient: 0,
         },
         // Price values and validity in the admitted dtype, with one scratch
@@ -235,9 +235,8 @@ pub fn plan_column_op(col: &Column, op: ColumnOp) -> ColumnOpAction {
                 transient: 0,
             },
             WindowOutputKind::SameDType => {
-                let nullable = matches!(dtype, DType::I64 | DType::I32 | DType::Bool);
                 ColumnOpAction::Materialize {
-                    persistent: fixed_maybe_masked(dtype, n, nullable),
+                    persistent: fixed_maybe_masked(dtype, n, true),
                     transient: 0,
                 }
             }
@@ -268,7 +267,7 @@ fn plan_replace(col: &Column, matched: usize, payload: u128, missing: bool) -> C
             transient: positions.saturating_add(rows_of::<&str>(n)),
         },
         dtype => ColumnOpAction::Materialize {
-            persistent: fixed_maybe_masked(dtype, n, masked && matches!(dtype, DType::I64 | DType::I32 | DType::Bool)),
+            persistent: fixed_maybe_masked(dtype, n, masked),
             transient: positions,
         },
     }
@@ -304,12 +303,12 @@ fn plan_unary(col: &Column, op: UnaryOp) -> ColumnOpAction {
         UnaryOp::Not => logical_output(dtype, Some(dtype), n),
         UnaryOp::CumSum | UnaryOp::CumProd => match dtype {
             DType::Bool => ColumnOpAction::Materialize {
-                persistent: fixed_dense(DType::I64, n),
+                persistent: fixed_maybe_masked(DType::I64, n, col.has_missing()),
                 transient: rows_of::<i64>(n),
             },
             // A floating cumsum runs one exact accumulator beside its output.
             DType::F64 | DType::F32 | DType::I64 | DType::I32 => ColumnOpAction::Materialize {
-                persistent: fixed_dense(dtype, n),
+                persistent: fixed_maybe_masked(dtype, n, col.has_missing()),
                 transient: if op == UnaryOp::CumSum { crate::stats::sum_scratch_bytes(dtype, n) } else { 0 },
             },
             DType::Utf8 | DType::Datetime => ColumnOpAction::ZeroCopy,
@@ -327,12 +326,11 @@ fn plan_unary(col: &Column, op: UnaryOp) -> ColumnOpAction {
             }
         },
         UnaryOp::Diff { n: step } => match dtype {
-            DType::F64 | DType::F32 => same(),
-            DType::I64 | DType::I32 => ColumnOpAction::Materialize {
+            DType::F64 | DType::F32 | DType::Bool | DType::I64 | DType::I32 => ColumnOpAction::Materialize {
                 persistent: fixed_maybe_masked(dtype, n, step != 0 || col.has_missing()),
-                transient: col.shift_buffer_kind(step).bytes(),
+                transient: col.shift_buffer_kind(step).bytes().saturating_add(n as u128),
             },
-            DType::Bool | DType::Utf8 | DType::Datetime => ColumnOpAction::ZeroCopy,
+            DType::Utf8 | DType::Datetime => ColumnOpAction::ZeroCopy,
         },
         UnaryOp::Shift { n: step } => ColumnOpAction::Materialize {
             persistent: col.shift_buffer_kind(step),
@@ -349,10 +347,7 @@ fn plan_unary(col: &Column, op: UnaryOp) -> ColumnOpAction {
             }
         }
         UnaryOp::FillNa { value } => plan_fillna(col, value),
-        // Ranks are float64. The present positions are sorted with a stable sort
-        // whose merge scratch (at most one position per row) is released before
-        // the ranks are written, so the peak is the positions beside the larger of
-        // the two.
+        // Position breaks ties during the in-place sort.
         UnaryOp::Rank { .. } => ColumnOpAction::Materialize {
             persistent: fixed_dense(DType::F64, n),
             transient: rows_of::<usize>(n),
@@ -389,52 +384,57 @@ fn plan_fillna(col: &Column, value: f64) -> ColumnOpAction {
     }
 }
 
-/// Arithmetic writes one output row per input row. An operand whose dtype is not the
-/// computation dtype is converted into one row-sized buffer first (a cell converts
-/// alone); a native operand is read in place.
+pub(super) enum ArithmeticMode {
+    Column { zero_divisor: bool },
+    Float64,
+}
+
+pub(super) fn arithmetic_dtype(lhs: DType, rhs: DType, op: ArithOp, mode: ArithmeticMode) -> Option<DType> {
+    let numeric = |d: DType| d.is_numeric() || d == DType::Bool;
+    if !numeric(lhs) || !numeric(rhs) {
+        return None;
+    }
+    let zero_divisor = match mode {
+        ArithmeticMode::Column { zero_divisor } => zero_divisor,
+        ArithmeticMode::Float64 => return Some(DType::F64),
+    };
+    if lhs == DType::Bool && rhs == DType::Bool {
+        return match op {
+            ArithOp::Bin(BinOp::Add | BinOp::Mul) => Some(DType::Bool),
+            _ => None,
+        };
+    }
+    let common = crate::numeric::binary_supertype(lhs, rhs);
+    Some(match op {
+        ArithOp::Bin(_) => common,
+        ArithOp::FloorDiv if !zero_divisor && matches!(common, DType::I32 | DType::I64) => common,
+        _ => DType::F64,
+    })
+}
+
+/// Budget one output row per input row and one conversion per non-native operand.
 fn plan_arith(col: &Column, op: ArithOp, rhs: OperandShape) -> ColumnOpAction {
     let n = col.len();
     let lhs = col.dtype();
-    let numeric = |d: DType| d.is_numeric() || d == DType::Bool;
-    if !numeric(lhs) || !numeric(rhs.dtype) {
+    let mode = ArithmeticMode::Column { zero_divisor: rhs.zero_divisor };
+    let Some(dtype) = arithmetic_dtype(lhs, rhs.dtype, op, mode) else {
         return ColumnOpAction::ZeroCopy;
+    };
+    if rhs.masked && rhs.cell {
+        return ColumnOpAction::Materialize { persistent: Column::na_buffer_kind(lhs, n), transient: 0 };
     }
-    let lhs_masked = !lhs.is_float() && col.has_missing();
-    let masked = lhs_masked || rhs.masked;
-    // `+ - *` share the one operand mask there is ([`Validity::and`](crate::Validity::and) with a dense
-    // side); a new mask is built only to combine two column masks, or to mark
-    // every row of a missing cell operand.
-    let fresh = rhs.masked && (rhs.cell || lhs_masked);
-    let converted = |target: DType| -> u128 {
-        let bytes = fixed_dense(target, n).bytes();
-        let lhs_bytes = if lhs == target { 0 } else { bytes };
-        let rhs_bytes = if rhs.cell || rhs.dtype == target { 0 } else { bytes };
-        lhs_bytes.saturating_add(rhs_bytes)
+    let fresh_mask = col.has_missing() && rhs.masked;
+    let input_dtype = match (op, dtype) {
+        (ArithOp::FloorDiv, DType::I32 | DType::I64) => DType::I64,
+        (ArithOp::Div, DType::F64) if lhs == DType::F32 && rhs.dtype == DType::F32 => DType::F32,
+        _ => dtype,
     };
-    let both_bool = lhs == DType::Bool && rhs.dtype == DType::Bool;
-    let same_float = lhs == rhs.dtype && matches!(lhs, DType::F64 | DType::F32);
-    let output = |dtype: DType, masked: bool, transient: u128| ColumnOpAction::Materialize {
-        persistent: fixed_maybe_masked(dtype, n, masked),
-        transient,
-    };
-    match op {
-        ArithOp::Bin(BinOp::Sub) if both_bool => ColumnOpAction::ZeroCopy,
-        ArithOp::Div | ArithOp::FloorDiv if both_bool => ColumnOpAction::ZeroCopy,
-        ArithOp::Bin(_) if same_float => output(lhs, false, 0),
-        ArithOp::Bin(_) if both_bool => output(DType::Bool, fresh, 0),
-        ArithOp::Bin(_) => match crate::numeric::binary_supertype(lhs, rhs.dtype) {
-            st @ (DType::I64 | DType::I32) => output(st, fresh, converted(st)),
-            _ => output(DType::F64, false, converted(DType::F64)),
-        },
-        ArithOp::Div if same_float => output(DType::F64, false, 0),
-        ArithOp::Div => output(DType::F64, false, converted(DType::F64)),
-        ArithOp::FloorDiv if lhs == DType::F64 && rhs.dtype == DType::F64 => output(DType::F64, false, 0),
-        ArithOp::FloorDiv => match crate::numeric::binary_supertype(lhs, rhs.dtype) {
-            // Exact integer division reads both operands as int64 values; a present
-            // zero divisor instead promotes the whole result to float64.
-            st @ (DType::I64 | DType::I32) if !rhs.zero_divisor => output(st, masked, converted(DType::I64)),
-            _ => output(DType::F64, false, converted(DType::F64)),
-        },
+    let bytes = fixed_dense(input_dtype, n).bytes();
+    let lhs_conversion = if lhs == input_dtype { 0 } else { bytes };
+    let rhs_conversion = if rhs.cell || rhs.dtype == input_dtype { 0 } else { bytes };
+    ColumnOpAction::Materialize {
+        persistent: fixed_maybe_masked(dtype, n, fresh_mask),
+        transient: lhs_conversion.saturating_add(rhs_conversion),
     }
 }
 
@@ -443,10 +443,10 @@ fn plan_cum_extreme(col: &Column, want_max: bool) -> ColumnOpAction {
     match col.dtype() {
         DType::Utf8 | DType::Datetime => ColumnOpAction::Materialize {
             persistent: col.cum_extreme_buffer_kind(want_max),
-            transient: (n as u128).saturating_mul(std::mem::size_of::<usize>() as u128),
+            transient: 0,
         },
         dtype => ColumnOpAction::Materialize {
-            persistent: fixed_dense(dtype, n),
+            persistent: fixed_maybe_masked(dtype, n, col.has_missing()),
             transient: 0,
         },
     }
@@ -518,45 +518,35 @@ impl CastLayout {
 /// The common layout rule for built and unbuilt casts. The fallible entry points
 /// check the declared dtype before refining this layout with values.
 pub(super) fn cast_layout(target: CastTarget<'_>, dtype: DType, n: usize) -> CastLayout {
+    let can_mask_float_epoch = dtype.is_float() && matches!(
+        target,
+        CastTarget::Ingest { errors: DatetimeParseErrors::Coerce, .. }
+        | CastTarget::Ingest { nan_to_na: FloatNaNMode::AsNA, .. }
+    );
     let target = target.dtype();
     if dtype == target {
         return CastLayout::Known(ColumnOpAction::ZeroCopy);
     }
     let action = match (target, dtype) {
         (DType::Utf8, _) => return CastLayout::Text { rows: n },
-        (DType::Datetime, _) => ColumnOpAction::Materialize {
+        (DType::Datetime, source) if source == DType::Utf8 || can_mask_float_epoch => ColumnOpAction::Materialize {
+            persistent: fixed_maybe_masked(target, n, true),
+            transient: 0,
+        },
+        (DType::I64, DType::Datetime) => ColumnOpAction::Materialize {
             persistent: fixed_dense(target, n),
             transient: 0,
         },
-        (DType::F32 | DType::F64, DType::Datetime) => ColumnOpAction::ZeroCopy,
-        // Text parses beside one flag per row marking the cells to parse.
-        (DType::F32 | DType::F64, DType::Utf8) => ColumnOpAction::Materialize {
-            persistent: fixed_dense(target, n),
-            transient: n as u128,
-        },
-        (DType::F32 | DType::F64, _) => ColumnOpAction::Materialize {
-            persistent: fixed_dense(target, n),
-            transient: 0,
-        },
-        (DType::I64, DType::Datetime) => return CastLayout::Nullable { dtype: target, rows: n, check_before_read: true },
-        // A float64 column truncates in place; a float32 one is widened once first.
-        (DType::I64 | DType::I32, DType::F32 | DType::F64) => ColumnOpAction::Materialize {
-            persistent: fixed_dense(target, n),
-            transient: if dtype == DType::F32 { rows_of::<f64>(n) } else { 0 },
-        },
-        // Integers parse as int64 values (narrowed after for int32) beside the flags.
-        (DType::I64 | DType::I32, DType::Utf8) => ColumnOpAction::Materialize {
+        (DType::F32 | DType::F64 | DType::I64 | DType::I32, DType::Utf8) => ColumnOpAction::Materialize {
             persistent: fixed_maybe_masked(target, n, true),
             transient: (n as u128).saturating_add(if target == DType::I32 { rows_of::<i64>(n) } else { 0 }),
-        },
-        (DType::I64 | DType::I32 | DType::Bool, DType::I64 | DType::I32 | DType::Bool) => ColumnOpAction::Materialize {
-            persistent: fixed_dense(target, n),
-            transient: 0,
         },
         (DType::Bool, DType::F32 | DType::F64) => {
             return CastLayout::Nullable { dtype: target, rows: n, check_before_read: false };
         }
-        _ => ColumnOpAction::ZeroCopy,
+        (DType::F32 | DType::F64 | DType::I32 | DType::I64 | DType::Datetime | DType::Bool, _) => {
+            ColumnOpAction::Materialize { persistent: fixed_dense(target, n), transient: 0 }
+        }
     };
     CastLayout::Known(action)
 }

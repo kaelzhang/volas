@@ -1,8 +1,6 @@
-//! ``Series.dt`` — the datetime accessor (pandas-aligned, Series-only by owner
-//! ruling 2026-06-12: no ``DataFrame.dt``).
+//! Datetime components and rounding for `Series.dt`.
 //!
-//! Component reads and rounding share their kernels with the scalar API. A ``NaT``
-//! cell stays missing in the result (int64/bool/str validity, datetime ``NaT``), matching pandas-nullable semantics.
+//! Component reads and rounding preserve the input validity.
 //!
 //! pandas members deliberately NOT exposed (contract waivers):
 //! ``date`` / ``time`` / ``timetz`` / ``to_pydatetime`` (return Python objects),
@@ -41,7 +39,7 @@ struct DatetimeColumn<'a>(&'a Series);
 impl DatetimeColumn<'_> {
     fn ns(&self) -> &[i64] {
         match self.0.data().view() {
-            ColumnView::Datetime(v) => v,
+            ColumnView::Datetime(v, _) => v,
             _ => unreachable!("the .dt getter guards the dtype"), // LCOV_EXCL_LINE
         }
     }
@@ -59,11 +57,25 @@ impl DatetimeColumn<'_> {
     }
 
     fn map_i64_ns(&self, f: impl Fn(i64) -> i64) -> PyResult<PySeries> {
+        self.map_ns(
+            volas_core::DType::I64, "datetime component bytes",
+            |ns| Ok(f(ns)), Column::i64_with,
+        )
+    }
+
+    fn map_ns(
+        &self,
+        dtype: volas_core::DType,
+        role: &'static str,
+        f: impl Fn(i64) -> volas_core::Result<i64>,
+        build: impl FnOnce(Vec<i64>, Validity) -> volas_core::Result<Column>,
+    ) -> PyResult<PySeries> {
         let ns = self.ns();
         let n = ns.len();
-        let has_nulls = ns.contains(&datetime::NAT);
+        let source_validity = self.0.data().validity();
+        let has_nulls = source_validity.has_nulls();
         let kind = volas_core::BufferKind::FixedColumn {
-            dtype: volas_core::DType::I64,
+            dtype,
             rows: n,
             spare: 0,
             validity: if has_nulls {
@@ -73,21 +85,22 @@ impl DatetimeColumn<'_> {
             },
         };
         let mut budget = volas_core::MemoryBudget::host_default();
-        let (plan, slot) = volas_core::MaterializationPlan::single("datetime component bytes", n, kind);
+        let (plan, slot) = volas_core::MaterializationPlan::single(role, n, kind);
         let mut admitted = plan.admit(&mut budget).map_err(pyerr)?;
         let mut out = admitted.alloc_vec::<i64>(slot, n).map_err(pyerr)?;
-        for &x in ns {
-            out.push(if x == datetime::NAT { 0 } else { f(x) });
+        for row in 0..n {
+            out.push(if source_validity.is_valid(row) { f(ns[row]).map_err(pyerr)? } else { 0 });
         }
         let validity = if has_nulls {
             admitted
-                .alloc_validity_from_iter(slot, n, ns.iter().map(|&x| x != datetime::NAT))
+                .alloc_validity_from_iter(slot, n, (0..n).map(|row| source_validity.is_valid(row)))
                 .map_err(pyerr)?
         } else {
             Validity::dense()
         };
+        let data = build(out, validity).map_err(pyerr)?;
         admitted.finish();
-        self.wrap(Column::i64_with(out, validity).map_err(pyerr)?)
+        self.wrap(data)
     }
 
     /// A bool calendar-predicate column, admitted before allocating without an
@@ -95,7 +108,8 @@ impl DatetimeColumn<'_> {
     fn map_bool(&self, f: impl Fn(&Civil) -> bool) -> PyResult<PySeries> {
         let ns = self.ns();
         let n = ns.len();
-        let has_nulls = ns.contains(&datetime::NAT);
+        let source_validity = self.0.data().validity();
+        let has_nulls = source_validity.has_nulls();
         let kind = volas_core::BufferKind::FixedColumn {
             dtype: volas_core::DType::Bool,
             rows: n,
@@ -110,12 +124,12 @@ impl DatetimeColumn<'_> {
         let (plan, slot) = volas_core::MaterializationPlan::single("datetime predicate bytes", n, kind);
         let mut admitted = plan.admit(&mut budget).map_err(pyerr)?;
         let mut out = admitted.alloc_vec::<bool>(slot, n).map_err(pyerr)?;
-        for &x in ns {
-            out.push(x != datetime::NAT && f(&Tz::DATETIME_COLUMN.civil(x)));
+        for row in 0..n {
+            out.push(source_validity.is_valid(row) && f(&Tz::DATETIME_COLUMN.civil(ns[row])));
         }
         let validity = if has_nulls {
             admitted
-                .alloc_validity_from_iter(slot, n, ns.iter().map(|&x| x != datetime::NAT))
+                .alloc_validity_from_iter(slot, n, (0..n).map(|row| source_validity.is_valid(row)))
                 .map_err(pyerr)?
         } else {
             Validity::dense()
@@ -127,11 +141,10 @@ impl DatetimeColumn<'_> {
     /// A str calendar-name column.
     fn map_str(&self, f: impl Fn(&Civil) -> &'static str) -> PyResult<PySeries> {
         let ns = self.ns();
-        let buf = volas_core::StrBuffer::try_from_slices(ns.iter().map(|&x| {
-            if x == datetime::NAT { "" } else { f(&Tz::DATETIME_COLUMN.civil(x)) }
-        }))
-        .map_err(pyerr)?;
-        let validity = Validity::from_valid_iter(ns.len(), ns.iter().map(|&x| x != datetime::NAT)).map_err(pyerr)?;
+        let validity = self.0.data().validity().clone();
+        let buf = volas_core::StrBuffer::try_from_slices((0..ns.len()).map(|row| {
+            if validity.is_valid(row) { f(&Tz::DATETIME_COLUMN.civil(ns[row])) } else { "" }
+        })).map_err(pyerr)?;
         let col = Column::from_str_buffer(buf, validity).map_err(pyerr)?;
         self.wrap(col)
     }
@@ -141,17 +154,19 @@ impl DatetimeColumn<'_> {
         self.map_i64_ns(f)
     }
 
-    /// Round a datetime column on the UTC grid. NaT stays NaT.
+    /// Round a datetime column on the UTC grid. NA stays NA.
     fn rounded(&self, unit_ns: i64, mode: Rounding) -> PyResult<PySeries> {
-        let out = datetime::round_wall_values(self.ns(), &Tz::DATETIME_COLUMN, unit_ns, mode)
-            .map_err(pyerr)?;
-        self.wrap(Column::datetime(out))
+        self.map_ns(
+            volas_core::DType::Datetime, "rounded datetime values",
+            |ns| datetime::round_wall(ns, &Tz::DATETIME_COLUMN, unit_ns, mode),
+            Column::datetime_with,
+        )
     }
 }
 
 #[pymethods]
 impl PyDt {
-    /// Calendar year per element (pandas ``.dt.year``); int64, NaT -> NA.
+    /// Calendar year per element (pandas ``.dt.year``); int64, preserves NA.
     #[getter]
     fn year(&self, py: Python<'_>) -> PyResult<PySeries> {
         DatetimeColumn(&self.column(py)?.inner).map_i64(Civil::year)
@@ -233,7 +248,7 @@ impl PyDt {
     }
 
     /// Whether the element is the first day of its month (pandas
-    /// ``.dt.is_month_start``); bool, NaT -> NA.
+    /// ``.dt.is_month_start``); bool, preserves NA.
     #[getter]
     fn is_month_start(&self, py: Python<'_>) -> PyResult<PySeries> {
         DatetimeColumn(&self.column(py)?.inner).map_bool(Civil::is_month_start)
@@ -270,7 +285,7 @@ impl PyDt {
     }
 
     /// The English day name per element, e.g. ``"Monday"`` (pandas
-    /// ``.dt.day_name()``); str, NaT -> NA.
+    /// ``.dt.day_name()``); str, preserves NA.
     fn day_name(&self, py: Python<'_>) -> PyResult<PySeries> {
         DatetimeColumn(&self.column(py)?.inner).map_str(day_name)
     }
@@ -279,28 +294,29 @@ impl PyDt {
         DatetimeColumn(&self.column(py)?.inner).map_str(month_name)
     }
     /// Format each element with a ``strftime`` pattern (pandas
-    /// ``.dt.strftime``); str, NaT -> NA.
+    /// ``.dt.strftime``); str, preserves NA.
     fn strftime(&self, py: Python<'_>, fmt: &str) -> PyResult<PySeries> {
         let formatter = datetime::Strftime::new(fmt);
         let series = self.column(py)?;
         let column = DatetimeColumn(&series.inner);
         let ns = column.ns();
         let n = ns.len();
-        let present = ns.iter().filter(|&&x| x != datetime::NAT).count();
+        let source_validity = series.inner.data().validity();
+        let present = series.inner.data().count();
         let total_bytes = if present == 0 {
             0
         } else if formatter.is_fixed_width() {
-            let sample = ns.iter().copied().find(|&x| x != datetime::NAT).unwrap();
+            let sample = (0..n).find(|&row| source_validity.is_valid(row)).expect("present datetime");
             let per_row = formatter
-                .output_bytes(sample, &Tz::DATETIME_COLUMN)
+                .output_bytes(ns[sample], &Tz::DATETIME_COLUMN)
                 .map_err(pyerr)?;
             (present as u128).saturating_mul(per_row)
         } else {
             let mut sum = 0u128;
-            for &instant in ns {
-                if instant != datetime::NAT {
+            for row in 0..n {
+                if source_validity.is_valid(row) {
                     let each = formatter
-                        .output_bytes(instant, &Tz::DATETIME_COLUMN)
+                        .output_bytes(ns[row], &Tz::DATETIME_COLUMN)
                         .map_err(pyerr)?;
                     sum = sum.saturating_add(each);
                 }
@@ -309,23 +325,23 @@ impl PyDt {
         };
         let mut builder = StrBufferBuilder::try_with_total(n, total_bytes).map_err(pyerr)?;
         let mut scratch = String::new();
-        for &instant in ns {
-            if instant == datetime::NAT {
+        for row in 0..n {
+            if !source_validity.is_valid(row) {
                 builder.push("");
             } else {
                 formatter
-                    .format_into(instant, &Tz::DATETIME_COLUMN, &mut scratch)
+                    .format_into(ns[row], &Tz::DATETIME_COLUMN, &mut scratch)
                     .map_err(pyerr)?;
                 builder.push(&scratch);
             }
         }
-        let validity = Validity::from_valid_iter(n, ns.iter().map(|&x| x != datetime::NAT)).map_err(pyerr)?;
+        let validity = Validity::from_valid_iter(n, (0..n).map(|row| source_validity.is_valid(row))).map_err(pyerr)?;
         let col = Column::from_str_buffer(builder.finish(), validity).map_err(pyerr)?;
         column.wrap(col)
     }
 
     /// Midnight of each element's day (pandas ``.dt.normalize()``); datetime,
-    /// NaT stays NaT.
+    /// NA stays NA.
     fn normalize(&self, py: Python<'_>) -> PyResult<PySeries> {
         DatetimeColumn(&self.column(py)?.inner).rounded(86_400_000_000_000, Rounding::Floor)
     }
@@ -352,7 +368,8 @@ impl PyDt {
         let column = DatetimeColumn(&series.inner);
         let ns = column.ns();
         let n = ns.len();
-        let has_nulls = ns.contains(&datetime::NAT);
+        let source_validity = series.inner.data().validity();
+        let has_nulls = source_validity.has_nulls();
         let mut mat = volas_core::MaterializationPlan::new("isocalendar frame bytes", n);
         let col_kind = volas_core::BufferKind::FixedColumn {
             dtype: volas_core::DType::I64,
@@ -378,13 +395,13 @@ impl PyDt {
         let mut weeks = admitted.alloc_vec::<i64>(week_slot, n).map_err(pyerr)?;
         let mut days = admitted.alloc_vec::<i64>(day_slot, n).map_err(pyerr)?;
         // One civil decomposition per element directly into the three output columns.
-        for &x in ns {
-            if x == datetime::NAT {
+        for row in 0..n {
+            if !source_validity.is_valid(row) {
                 years.push(0);
                 weeks.push(0);
                 days.push(0);
             } else {
-                let (y, w, d) = Tz::DATETIME_COLUMN.civil(x).iso_calendar();
+                let (y, w, d) = Tz::DATETIME_COLUMN.civil(ns[row]).iso_calendar();
                 years.push(y);
                 weeks.push(w);
                 days.push(d);
@@ -392,7 +409,7 @@ impl PyDt {
         }
         let validity = match valid_slot {
             Some(slot) => admitted
-                .alloc_validity_from_iter(slot, n, ns.iter().map(|&x| x != datetime::NAT))
+                .alloc_validity_from_iter(slot, n, (0..n).map(|row| source_validity.is_valid(row)))
                 .map_err(pyerr)?,
             None => Validity::dense(),
         };
@@ -419,4 +436,52 @@ impl PyDt {
     fn unit(&self) -> &'static str {
         "ns"
     }
+}
+
+/// Ingest a datetime column while retaining the validity of the source cells.
+pub(crate) fn convert_to_datetime(
+    obj: &Bound<'_, PyAny>,
+    unit: &str,
+    format: Option<&str>,
+    errors: &str,
+    nan_to_na: Option<bool>,
+) -> PyResult<PySeries> {
+    use crate::frame_budget::{materialize_plans, FrameBudget};
+    use pyo3::exceptions::PyValueError;
+    use volas_core::{CastTarget, DatetimeParseErrors, FloatNaNMode, Index, IndexKind, MemoryBudget};
+
+    let errors = match errors {
+        "raise" => DatetimeParseErrors::Raise,
+        "coerce" => DatetimeParseErrors::Coerce,
+        _ => return Err(PyValueError::new_err(format!(
+            "errors must be 'raise' or 'coerce', got {errors:?}"
+        ))),
+    };
+    datetime::validate_epoch_unit(unit).map_err(pyerr)?;
+    let mode = crate::reduction::nan_mode(nan_to_na);
+    let target = CastTarget::Ingest {
+        unit,
+        format,
+        tz: &Tz::DATETIME_COLUMN,
+        errors,
+        nan_to_na: mode.unwrap_or(FloatNaNMode::Preserve),
+    };
+    let mut budget = MemoryBudget::host_default();
+    let (input, name, index) = if let Some(source) = crate::borrowed::<PySeries>(obj)? {
+        (
+            source.inner.data().clone(),
+            source.inner.name().map(str::to_owned),
+            Arc::clone(source.inner.index()),
+        )
+    } else {
+        let (plans, labels) = FrameBudget::plan(std::slice::from_ref(obj), None, Some(target), &[], mode)?;
+        let (mut columns, _, resident) = materialize_plans(plans, labels, Some(target), &[])?;
+        let input = columns.pop().expect("one datetime input");
+        let rows = input.len();
+        budget.charge_persistent(rows, resident, "datetime input values").map_err(pyerr)?;
+        let index = Index::new(None, IndexKind::Range { start: 0, len: rows }).map_err(pyerr)?;
+        (input, None, Arc::new(index))
+    };
+    let output = input.astype_in_budget(target, &mut budget).map_err(pyerr)?;
+    Ok(PySeries { inner: Series::new(name, output, index).map_err(pyerr)? })
 }

@@ -1,9 +1,8 @@
 """pandas-parity for the count / nunique / unique / sort_values / head / tail
 methods (the NA-aware reductions the review flagged as missing).
 
-count / nunique exclude missing; unique keeps a single missing slot in
-appearance order; sort_values is stable with missing values last in BOTH
-directions (pandas `na_position='last'`); head / tail slice data and index.
+Count and nunique exclude NA by default. Unique retains NA and IEEE NaN as
+separate keys. Sorting puts NaN and NA after finite values in either direction.
 """
 
 import math
@@ -22,8 +21,9 @@ def _s(data, dtype=None):
 # --- count -------------------------------------------------------------------
 
 def test_series_count_parity():
-    for data in ([1.0, float('nan'), 3.0, float('nan'), 5.0], [5.0, 5.0, 5.0], [float('nan')]):
+    for data in ([1.0, None, 3.0, None, 5.0], [5.0, 5.0, 5.0], [None]):
         assert _s(data).count() == int(pd.Series(data).count())
+    assert _s([3.0, volas.NA, float('nan'), 1.0]).count() == 3
     # int / str / bool with NA (volas keeps dtype + validity)
     assert DataFrame({'a': [1, None, 3]})['a'].count() == 2
     assert DataFrame({'a': ['x', None, 'y']})['a'].count() == 2
@@ -31,7 +31,7 @@ def test_series_count_parity():
 
 
 def test_dataframe_count():
-    df = DataFrame({'a': [1.0, float('nan'), 3.0], 'b': [1, 2, 3], 's': ['x', None, 'z']})
+    df = DataFrame({'a': [1.0, None, 3.0], 'b': [1, 2, 3], 's': ['x', None, 'z']})
     c = df.count()
     assert list(np.asarray(c.index)) == ['a', 'b', 's']
     assert list(np.asarray(c.to_numpy())) == [2, 3, 2]
@@ -41,8 +41,10 @@ def test_dataframe_count():
 # --- nunique -----------------------------------------------------------------
 
 def test_series_nunique_parity():
-    for data in ([1.0, 1.0, float('nan'), 2.0, float('nan')], [3.0, 3.0, 3.0]):
+    for data in ([1.0, 1.0, None, 2.0, None], [3.0, 3.0, 3.0]):
         assert _s(data).nunique() == int(pd.Series(data).nunique())
+    s = _s([1.0, float('nan'), volas.NA, float('nan'), 2.0])
+    assert s.nunique() == 3 and len(s.unique()) == 4
     assert DataFrame({'a': ['a', 'b', 'a', None]})['a'].nunique() == 2
     assert DataFrame({'a': [1, 1, 2, None, 3]})['a'].nunique() == 3
 
@@ -56,7 +58,7 @@ def test_series_unique_int_order():
 
 
 def test_series_unique_keeps_one_na_slot():
-    u = _s([2.0, float('nan'), 2.0, 1.0, float('nan')]).unique()
+    u = _s([2.0, volas.NA, 2.0, 1.0, volas.NA]).unique()
     assert u.to_list()[0] == 2.0 and u.to_list()[2] == 1.0 and len(u) == 3
     assert u.isna().to_list() == [False, True, False]
 
@@ -68,14 +70,19 @@ def test_series_unique_string():
 # --- sort_values -------------------------------------------------------------
 
 def test_series_sort_values_na_last_both_directions():
-    s = _s([3.0, 1.0, float('nan'), 2.0])
+    s = _s([3.0, volas.NA, float('nan'), 1.0])
     asc = s.sort_values()
-    assert asc.isna().to_list() == [False, False, False, True]   # NA sinks last
-    assert asc.to_list()[:3] == [1.0, 2.0, 3.0]
-    assert list(np.asarray(asc.index)) == [1, 3, 0, 2]           # index follows
+    assert asc.to_list()[:2] == [1.0, 3.0]
+    assert list(np.asarray(asc.index)) == [3, 0, 2, 1]
     desc = s.sort_values(ascending=False)
-    assert desc.isna().to_list() == [False, False, False, True]  # NA STILL last
-    assert desc.to_list()[:3] == [3.0, 2.0, 1.0]
+    assert desc.to_list()[:2] == [3.0, 1.0]
+    assert list(np.asarray(desc.index)) == [0, 3, 2, 1]
+    for result in (asc, desc):
+        assert result.isna().to_list() == [False, False, False, True]
+        assert result.isnan().to_list() == [False, False, True, False]
+        assert result.iloc[3] is volas.NA
+    assert s.nlargest(4).to_list() == [3.0, 1.0]
+    assert s.nsmallest(4).to_list() == [1.0, 3.0]
 
 
 def test_series_sort_values_is_stable():
@@ -142,7 +149,7 @@ def test_sort_values_all_dtypes():
 
 def test_sort_values_multiple_na_compare_each_other():
     # two+ NA values must both sink last (exercises the NA-vs-NA compare branch)
-    s = _s([3.0, float('nan'), 1.0, float('nan'), 2.0])
+    s = _s([3.0, volas.NA, 1.0, volas.NA, 2.0])
     asc = s.sort_values()
     assert asc.to_list()[:3] == [1.0, 2.0, 3.0]
     assert asc.isna().to_list() == [False, False, False, True, True]
@@ -154,6 +161,8 @@ def test_nunique_unique_canonicalize_zero():
     assert s.nunique() == 2                         # {0.0, 1.0}
     u = s.unique().to_list()
     assert u[0] == 0.0 and u[1] == 1.0 and len(u) == 2
+    reverse = _s([-0.0, 0.0]).unique()
+    assert np.signbit(reverse.iloc[0]) and len(reverse) == 1
 
 
 def test_constant_sample_has_exactly_zero_dispersion():

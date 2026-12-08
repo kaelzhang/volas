@@ -2,7 +2,7 @@
 //! resolution, the typed-scalar fill, slicing, and small constructors).
 
 use volas_core::ColumnView;
-use volas_core::column::selection::{Keep, Replacement, Selection, selection_peak_bytes};
+use volas_core::column::selection::{Keep, Replacement, Selection};
 use volas_core::materialization::MemoryBudget;
 use std::sync::Arc;
 
@@ -10,7 +10,7 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PySlice, PyString};
 use volas_core::{
-    ArithOp, BinOp, BoolOp, CmpOp, Column, DType, Index, Operand, Series,
+    ArithOp, BinOp, BoolOp, CellKey, CmpOp, Column, DType, Index, Operand, Series,
 };
 
 #[allow(unused_imports)]
@@ -77,7 +77,7 @@ pub(crate) fn array_operand(s: &Series, other: &Bound<'_, PyAny>) -> PyResult<Op
     if !crate::array_like::is_array(other)? {
         return Ok(None);
     }
-    let values = pyany_to_column(other)?;
+    let values = pyany_to_column(other, None)?;
     if values.len() != s.len() {
         return Err(PyValueError::new_err(format!(
             "operands have different lengths: a Series of {} and an array of {}",
@@ -165,7 +165,7 @@ pub(crate) fn series_floordiv(s: &Series, other: &Bound<'_, PyAny>, swap: bool) 
 
 /// Element-wise comparison -> bool Series (positional), dtype-aware via
 /// [`Column::compare`]: `str` / `datetime` / `bool` compare by native value (no f64
-/// funnel), numeric exactly (no float64 round trip). A missing slot follows IEEE (`!=` true, else false).
+/// funnel), numeric exactly (no float64 round trip). Missing slots produce unknown Booleans.
 /// The right operand is built to the left column's dtype (a str scalar for a str
 /// column, a parsed timestamp for a datetime column, a number for a numeric one).
 pub(crate) fn series_cmp(s: &Series, other: &Bound<'_, PyAny>, op: CmpOp) -> PyResult<PySeries> {
@@ -180,50 +180,45 @@ pub(crate) fn series_cmp(s: &Series, other: &Bound<'_, PyAny>, op: CmpOp) -> PyR
     col_to_series(s, out)
 }
 
-/// The non-NaN `f64` values of a column for the NaN-skipping float64 reduction
-/// `op` (an int64 past 2^53 raises).
-pub(crate) fn non_nan(col: &Column, op: &str) -> PyResult<Vec<f64>> {
-    Ok(col.to_f64_domain(op).map_err(pyerr)?.into_iter().filter(|x| !x.is_nan()).collect())
+/// A one-dimensional boolean selector with its source validity intact.
+pub(crate) enum BoolMask {
+    Plain(Vec<bool>),
+    Column(Column),
 }
-
-/// The position of the first maximum (`want_max`) or minimum present value,
-/// dtype-aware (numeric by value, str lexically, datetime by raw i64 — NOT the
-/// f64 funnel, which loses sub-256ns datetime ordering); errors on an all-NA
-/// column. Backs `Series.idxmax` / `idxmin`.
-pub(crate) fn argext(col: &Column, want_max: bool) -> PyResult<usize> {
-    col.arg_extreme(want_max)
-        .ok_or_else(|| PyValueError::new_err("Encountered all NA values"))
-}
-
-/// A boolean mask / condition column as a `Vec<bool>`, rejecting any missing cell. A
-/// missing condition is an *unknown* signal — silently reading it as `False`
-/// would drop a row (filtering) or fill it in the `False` direction (`where` /
-/// `mask`) exactly like a deliberate negative, which in a live system turns a
-/// data gap into a trade signal. The user must fill or drop the NA first.
-pub(crate) fn bool_mask_vec(col: &Column) -> PyResult<Vec<bool>> {
-    Ok(bool_mask_slice(col)?.to_vec())
-}
-
-pub(crate) fn bool_mask_slice(col: &Column) -> PyResult<&[bool]> {
-    let ColumnView::Bool(values, validity) = col.view() else {
-        return Err(PyTypeError::new_err("boolean mask/condition must be a boolean column"));
-    };
-    if validity.has_nulls() {
-        return Err(PyValueError::new_err(
-            "boolean mask/condition contains volas.NA; an unknown signal is not \
-             treated as False — fill or drop the NA before masking",
-        ));
-    }
-    Ok(values)
-}
-
-/// A recognized boolean-mask key's values. A NumPy bool array is read by value
-/// ([`crate::numpy_input::numpy_bools`]): its bytes are never seen as Rust `bool`s.
-pub(crate) struct BoolMask(Vec<bool>);
 
 impl BoolMask {
-    pub(crate) fn values(&self) -> std::borrow::Cow<'_, [bool]> {
-        std::borrow::Cow::Borrowed(&self.0)
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Plain(bits) => bits.len(),
+            Self::Column(col) => col.len(),
+        }
+    }
+
+    pub(crate) fn write_values(&self) -> PyResult<&[bool]> {
+        match self {
+            Self::Plain(bits) => Ok(bits),
+            Self::Column(col) => {
+                let ColumnView::Bool(bits, validity) = col.view() else {
+                    return Err(PyTypeError::new_err("boolean mask must be a boolean column"));
+                };
+                if validity.has_nulls() {
+                    return Err(PyValueError::new_err("boolean assignment mask contains volas.NA"));
+                }
+                Ok(bits)
+            }
+        }
+    }
+
+    pub(crate) fn positions(&self, writing: bool) -> PyResult<Vec<usize>> {
+        if !writing {
+            if let Self::Column(col) = self {
+                return col.true_positions(&mut MemoryBudget::host_default()).map_err(pyerr);
+            }
+        }
+        let bits = self.write_values()?;
+        let mut positions = volas_core::reserve_rows(bits.iter().filter(|&&bit| bit).count(), "boolean selection").map_err(pyerr)?;
+        positions.extend(bits.iter().enumerate().filter_map(|(i, &bit)| bit.then_some(i)));
+        Ok(positions)
     }
 }
 
@@ -249,30 +244,26 @@ pub(crate) fn bool_mask_key<'a>(
         return Ok(match s.inner.data().view() {
             ColumnView::Bool(..) => {
                 require_aligned(labels()?.as_ref(), s.inner.index())?;
-                Some(BoolMask(bool_mask_vec(s.inner.data())?))
+                Some(BoolMask::Column(s.inner.data().clone()))
             },
             _ => None,
         });
     }
-    if let Some(bits) = crate::numpy_input::numpy_bools(key)? {
-        // MaskedArray is an ndarray subclass: its validity is read with its buffer.
+    if key.cast::<numpy::PyArray1<bool>>().is_ok() {
+        // Resolve a MaskedArray before reading raw ndarray values.
         if let Some(col) = crate::coerce::masked_array_column(key)? {
-            return Ok(Some(BoolMask(bool_mask_vec(&col)?)));
+            return Ok(Some(BoolMask::Column(col)));
         }
-        return Ok(Some(BoolMask(bits)));
+        return Ok(crate::numpy_input::numpy_bools(key)?.map(BoolMask::Plain));
     }
     match applies(crate::sequence::sequence_items::<bool>(key, "mask values"))? {
-        Some(m) if !m.is_empty() => Ok(Some(BoolMask(m))),
+        Some(m) if !m.is_empty() => Ok(Some(BoolMask::Plain(m))),
         _ => Ok(None),
     }
 }
 
-/// The `other` argument of `where` / `mask` / `fillna`, read once before any cell
-/// needs it: a missing value (the default `None`, `NaN`, `volas.NA`) is a dtype-
-/// preserving NA fill, a Series contributes its own column (index-aligned), and any
-/// other value must be a [`FillScalar`]. Reading it does not depend on the data, so a
-/// value that is no fill — or a misaligned Series — raises even where every cell is
-/// kept, and an error the value's own conversion raises propagates.
+/// Replacement admitted when a selection reads it. Symbolic NA preserves the
+/// source dtype. A Series contributes its index-aligned column.
 pub(crate) enum Fill<'a, 'py> {
     Na,
     Series(Column),
@@ -294,9 +285,6 @@ impl<'a, 'py> Fill<'a, 'py> {
     }
 
     pub(crate) fn apply_keep(&self, col: &Column, keep: Keep<'_>) -> PyResult<Column> {
-        if (0..col.len()).all(keep.predicate(col)) {
-            return Ok(col.clone());
-        }
         match self {
             Fill::Na => apply_selection(col, keep, Replacement::Missing),
             Fill::Series(other) => apply_selection(col, keep, Replacement::Aligned(other)),
@@ -379,9 +367,6 @@ impl<'a, 'py> FillScalar<'a, 'py> {
                 FillKind::WideInt { integer, exact }
             }
         } else if let Some(x) = crate::cell_scalar::float_operand(value)? {
-            if x.is_nan() {
-                return Ok(None);
-            }
             FillKind::Float(x)
         } else {
             return Err(invalid()?);
@@ -407,7 +392,7 @@ impl<'a, 'py> FillScalar<'a, 'py> {
         self.with_replacement(col.dtype(), |replacement| apply_selection(col, keep, replacement))
     }
 
-    fn with_replacement<T>(
+    pub(crate) fn with_replacement<T>(
         &self,
         dtype: DType,
         apply: impl FnOnce(Replacement<'_>) -> PyResult<T>,
@@ -421,7 +406,10 @@ impl<'a, 'py> FillScalar<'a, 'py> {
                 let instant = self.scalar.datetime_candidate().ok_or_else(|| PyTypeError::new_err(
                     "fill for a datetime column must be a Timestamp, a datetime or a datetime string, not a number",
                 ))??;
-                Column::datetime(vec![instant])
+                if instant == volas_core::datetime::NAT {
+                    return apply(Replacement::Missing);
+                }
+                Column::datetime(vec![instant]).map_err(pyerr)?
             }
             (_, FillKind::Text | FillKind::Instant) => return Err(self.not_numeric_err()),
             (DType::Bool, FillKind::Bool(b)) => Column::bool(vec![*b]),
@@ -461,9 +449,6 @@ fn execute_selection(
 pub(crate) fn select_with_budget(
     col: &Column, keep: Keep<'_>, fill: Option<&FillScalar<'_, '_>>, budget: &mut MemoryBudget,
 ) -> PyResult<Column> {
-    if (0..col.len()).all(keep.predicate(col)) {
-        return Ok(col.clone());
-    }
     match fill {
         Some(fill) => fill.with_replacement(col.dtype(), |replacement| {
             execute_selection(col, keep, replacement, budget)
@@ -472,19 +457,32 @@ pub(crate) fn select_with_budget(
     }
 }
 
-/// Exact output storage for the frame caller's cumulative admission.
+/// Price the same three-state selection that will be executed.
 pub(crate) fn select_output_bytes(
     col: &Column,
+    keep: Keep<'_>,
     fill: Option<&FillScalar<'_, '_>>,
-    mut keep_at: impl FnMut(usize) -> bool,
 ) -> PyResult<u128> {
-    if let Some(fill) = fill {
-        fill.with_replacement(col.dtype(), |replacement| {
-            selection_peak_bytes(col, &replacement, &mut keep_at).map_err(pyerr)
-        })
-    } else {
-        selection_peak_bytes(col, &Replacement::Missing, &mut keep_at).map_err(pyerr)
+    fn price(col: &Column, keep: Keep<'_>, replacement: Replacement<'_>) -> PyResult<u128> {
+        Selection::new(col, keep, replacement).map(|selection| selection.peak_bytes()).map_err(pyerr)
     }
+    match fill {
+        Some(fill) => fill.with_replacement(col.dtype(), |replacement| price(col, keep, replacement)),
+        None => price(col, keep, Replacement::Missing),
+    }
+}
+
+/// Whether at least one known condition selects the replacement.
+pub(crate) fn needs_replacement(condition: &Column, keep_on_true: bool) -> bool {
+    let ColumnView::Bool(values, valid) = condition.view() else {
+        unreachable!("condition dtype was checked");
+    };
+    (0..condition.len()).any(|row| valid.is_valid(row) && values[row] != keep_on_true)
+}
+
+pub(crate) fn is_nan_at(column: &Column, row: usize) -> bool {
+    // Core normalizes every valid NaN to this key and returns no key for NA.
+    column.dtype().is_float() && column.cell_key(row) == Some(CellKey::Float(f64::NAN.to_bits()))
 }
 
 /// Element-wise bitwise operations over aligned columns or a single scalar cell.

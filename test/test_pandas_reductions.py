@@ -11,8 +11,7 @@ volas detail differences (allowed by the porting brief, root cause noted):
   * ``std`` / ``var`` are sample statistics with ddof=1 and take no ``ddof``
     argument (pandas exposes ``ddof=``); the ddof=0 population variant is not
     portable and is omitted.
-  * the sum of an empty / all-NaN Series is ``-0.0`` in volas, which is IEEE
-    equal to pandas's ``0.0`` (``-0.0 == 0.0``); compared with ``==`` here.
+  * the empty sum uses the additive identity when given ``min_count=0``.
 """
 
 import math
@@ -157,5 +156,22 @@ REDUCTION_CASES = [
     ids=[c[0] for c in REDUCTION_CASES],
 )
 def test_reduction_matches_pandas(values, op, expected):
-    got = getattr(_series(values), op)()
+    reduce = getattr(_series(values), op)
+    empty = all(isinstance(value, float) and math.isnan(value) for value in values)
+    if empty or (isinstance(expected, float) and math.isnan(expected)):
+        assert reduce(nan_policy="omit") is volas.NA
+        if op == "sum":
+            assert reduce(nan_policy="omit", min_count=0) == expected
+        return
+    got = reduce(nan_policy="omit")
     assert _close(got, expected), f"{op}({values}) = {got!r}, expected {expected!r}"
+
+
+def test_all_missing_reductions_and_valid_nan():
+    missing = _series([volas.NA, volas.NA])
+    assert missing.sum() is volas.NA and missing.prod() is volas.NA
+    assert missing.quantile(0.5) is volas.NA
+    assert missing.sum(min_count=0) == 0 and missing.prod(min_count=0) == 1
+    series = _series([3.0, volas.NA, nan, 1.0])
+    assert math.isnan(series.min()) and math.isnan(series.max())
+    assert series.min(nan_policy="omit") == 1.0 and series.max(nan_policy="omit") == 3.0

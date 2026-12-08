@@ -67,7 +67,7 @@ fn aroon_line<const UP: bool>(series: &[f64], period: usize, complete: bool) -> 
     }
     if period >= NARROW
         && (n > SHORT_SERIES || period > SHORT_PERIOD)
-        && (complete || !missing::any_missing(series))
+        && (complete || !missing::any_nan(series))
     {
         return aroon_blocks::<UP>(series, period);
     }

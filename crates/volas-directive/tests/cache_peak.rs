@@ -64,8 +64,8 @@ fn measure<T>(run: impl FnOnce() -> T) -> (T, usize) {
 
 fn assert_cache_peak(df: &DataFrame, expr: &str, extra_bytes: usize) {
     let node = parse(expr).unwrap();
-    let (uncached, full_peak) = measure(|| execute(df, &node).unwrap());
-    let ((cached, _, _, anchors), cache_peak) = measure(|| execute_for_cache(df, &node).unwrap());
+    let (uncached, full_peak) = measure(|| execute(df, &node, Default::default()).unwrap());
+    let ((cached, _, _, anchors), cache_peak) = measure(|| execute_for_cache(df, &node, Default::default()).unwrap());
     let anchor_words: usize = anchors.iter().map(|point| point.state.as_ref().unwrap().len()).sum();
     assert!(anchor_words <= df.height());
     assert_eq!(cached.len(), uncached.len());

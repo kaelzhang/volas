@@ -78,10 +78,16 @@ left operator right
   `left` and `right`, returning a `bool` series.
 - arithmetic `+ - * /`, logical `& | ^`, and unary `~` (not) / `-` (negate).
 
-NaN and both infinity signs are missing numeric inputs to every directive operator
-and command, including numeric-to-boolean conversion and `repeat`. Finite-input
-arithmetic still produces IEEE results (for example, division by zero can produce
-infinity); a later operator or command consumes that result as a missing input.
+NA propagates through arithmetic and comparisons. Valid NaN compares false
+except for inequality, and both signs of infinity take part in IEEE arithmetic
+and comparisons. A valid NaN read as a condition is true. Use `isfinite()` on
+the input column when selecting finite rows.
+
+`df.exec(directive, nan_policy="propagate", ignore_na=True, window_basis="observations")`
+sets evaluation policies. The constructor accepts the same options for persistent
+directives. In a mixed expression, `ignore_na` controls recursive nodes and
+`window_basis` controls finite-window nodes.
+[Indicator input rules](indicator-inputs.md#missing-and-non-finite-inputs)
 
 **A directive boolean is missing where it cannot be known.** A comparison whose
 operand is missing — e.g. the warm-up rows of `close > ma:20` — is `volas.NA`, not

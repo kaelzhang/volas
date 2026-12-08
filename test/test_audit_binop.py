@@ -90,21 +90,23 @@ def test_comparison_value(d, op):
     assert out.to_list() == want
 
 
-# Comparison against an NA operand follows IEEE NaN semantics (
-# closed by HEAD 06d41bc), NOT pandas-nullable propagation: NA==x is False,
-# NA!=x is True, every ordering is False — a concrete bool, never a propagated
-# NA. (volas deliberately chose IEEE over pandas here; *arithmetic* still
-# propagates NA — see test_arith_na_propagates — the two differ by design.)
-@pytest.mark.parametrize("op,na_pos", [
+@pytest.mark.parametrize("op,nan_result", [
     ("==", False), ("!=", True), ("<", False), ("<=", False), (">", False), (">=", False),
 ])
-def test_comparison_na_is_ieee(op, na_pos):
-    a = A.series("i64", "N1")       # [1, NA, 3]
-    b = A.series("i64", "N0")       # [1, 2, 3]
+def test_comparison_propagates_na_and_preserves_ieee_nan(op, nan_result):
+    a = A.series("i64", "N1")
+    b = A.series("i64", "N0")
     out = COMPARE[op](a, b)
     assert out.dtype == "bool"
-    assert out.isna().to_list() == [False, False, False], f"CMP:{op} IEEE result is never NA"
-    assert out.to_list()[1] == na_pos, f"CMP:{op} NA-position must be IEEE {na_pos}"
+    assert out.isna().to_list() == [False, True, False]
+    known = COMPARE[op](1, 1)
+    assert out.to_list() == [known, volas.NA, known]
+    for result in (COMPARE[op](a, volas.NA), COMPARE[op](volas.NA, a)):
+        assert result.dtype == "bool"
+        assert all(value is volas.NA for value in result.to_list())
+
+    floats = volas.DataFrame({"x": [1.0, float("nan"), 3.0]})["x"]
+    assert COMPARE[op](floats, floats).to_list() == [known, nan_result, known]
 
 
 # --- Scalar right-hand operands across input representations --------------
@@ -122,7 +124,13 @@ def test_scalar_rhs(d):
 # (consistent with column-NA propagation and the np.nan operand).
 def test_scalar_na_operand():
     s = A.series("i64", "N0")
-    assert (s + volas.NA).isna().to_list() == [True, True, True]
+    for result in (s + volas.NA, volas.NA + s):
+        assert result.dtype == s.dtype
+        assert all(value is volas.NA for value in result.to_list())
+    x = volas.DataFrame({"x": [float("inf")]})["x"]
+    generated = x - x
+    assert generated.notna().to_list() == [True]
+    assert np.isnan(generated.iloc[0])
 
 
 # --- guards: cross-family arithmetic raises (never panics) --------------

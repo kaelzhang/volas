@@ -71,7 +71,7 @@ pub fn smma_resume(data: &[f64], period: usize, from: usize, state: &[f64], out:
 }
 
 fn continue_smoothing(codec: SmoothingCodec, data: &[f64], state: &[f64], out: &mut Vec<f64>) -> Option<Vec<f64>> {
-    let mut live = codec.restore::<false>(state)?;
+    let mut live = codec.restore(state)?;
     let start = out.len();
     out.resize(start + data.len(), 0.0);
     codec.advance_rows(&mut live, data, &mut out[start..]);
@@ -91,19 +91,19 @@ pub fn smma_resume_one(data: &[f64], period: usize, row: usize, state: &[f64], n
 }
 
 fn step_smoothing(codec: SmoothingCodec, price: f64, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    let mut live = codec.restore::<false>(state)?;
+    let mut live = codec.restore(state)?;
     let value = codec.step(&mut live, price);
     live.write_snapshot(next).then_some(value)
 }
 
 #[doc(hidden)]
 pub fn ema_state_admits(state: &[f64]) -> bool {
-    SmoothingCodec::ema(1).restore::<true>(state).is_some()
+    SmoothingCodec::ema(1).restore(state).is_some()
 }
 
 #[doc(hidden)]
 pub fn smma_state_admits(state: &[f64]) -> bool {
-    SmoothingCodec::wilder(1).restore::<true>(state).is_some()
+    SmoothingCodec::wilder(1).restore(state).is_some()
 }
 
 /// Weighted moving average — linearly increasing weights `1..=period`, the newest
@@ -199,7 +199,7 @@ fn wma_with[G: RowGuard, S: crate::pass::StateSink]::[G, S](data: &[f64], period
     let mut reanchor = |guard: &G, sum: &mut Csum, wsum: &mut Csum, end: usize| {
         finite &= sum.value().is_finite() && wsum.value().is_finite();
         if finite || !guard.counts(false) {
-            (*sum, *wsum) = wma_sums(data[end + 1 - period..=end].iter().copied(), |x| guard.counts(!crate::missing::is_missing(x)));
+            (*sum, *wsum) = wma_sums(data[end + 1 - period..=end].iter().copied(), |x| guard.counts(!crate::missing::is_nan(x)));
             finite &= sum.is_exact() && wsum.is_exact();
         }
     };
@@ -214,7 +214,7 @@ fn wma_with[G: RowGuard, S: crate::pass::StateSink]::[G, S](data: &[f64], period
         let mut end = states.next_end(start + 1, len);
         while end < start + period {
             for (j, &price) in data.iter().enumerate().take(end - start).skip(seeded) {
-                if guard.enter(!crate::missing::is_missing(price)) {
+                if guard.enter(!crate::missing::is_nan(price)) {
                     wma_seed(&mut sum, &mut wsum, j, price);
                 }
             }
@@ -225,7 +225,7 @@ fn wma_with[G: RowGuard, S: crate::pass::StateSink]::[G, S](data: &[f64], period
     }
     #[allow(clippy::needless_range_loop)] // numeric kernel: index-loop kept for hot-path codegen stability
     for j in seeded..period {
-        if guard.enter(!crate::missing::is_missing(data[j])) {
+        if guard.enter(!crate::missing::is_nan(data[j])) {
             wma_seed(&mut sum, &mut wsum, j, data[j]);
         }
         if !exact(&sum, &wsum) && j + 1 == period {
@@ -239,8 +239,8 @@ fn wma_with[G: RowGuard, S: crate::pass::StateSink]::[G, S](data: &[f64], period
     for i in period..n {
         let entering = data[i];
         let leaving = data[i - period];
-        let came_in = guard.enter(!crate::missing::is_missing(entering));
-        let went_out = guard.leave(!crate::missing::is_missing(leaving));
+        let came_in = guard.enter(!crate::missing::is_nan(entering));
+        let went_out = guard.leave(!crate::missing::is_nan(leaving));
         wma_slide(&mut sum, &mut wsum, pf, came_in.then_some(entering), went_out.then_some(leaving));
         if !exact(&sum, &wsum) {
             reanchor(&guard, &mut sum, &mut wsum, i);
@@ -599,14 +599,14 @@ pub(crate) fn wma_row(period: usize, row: usize, term: &impl Fn(usize) -> f64, s
     let pf = period as f64;
     let value = if seen < period {
         // seed the first full window directly
-        if !crate::missing::is_missing(x) {
+        if !crate::missing::is_nan(x) {
             wma_seed(&mut sum, &mut wsum, seen, x);
         } else {
             bad += 1;
         }
         if seen + 1 == period {
             if !(sum.is_exact() && wsum.is_exact()) {
-                (sum, wsum) = wma_sums((row + 1 - period..=row).map(term), |v| !crate::missing::is_missing(v));
+                (sum, wsum) = wma_sums((row + 1 - period..=row).map(term), |v| !crate::missing::is_nan(v));
             }
             if bad == 0 { wma_mean(&wsum, denom, false, (row + 1 - period..=row).map(term)) } else { f64::NAN }
         } else {
@@ -614,8 +614,8 @@ pub(crate) fn wma_row(period: usize, row: usize, term: &impl Fn(usize) -> f64, s
         }
     } else {
         let leaving = term(row - period);
-        let came_in = !crate::missing::is_missing(x);
-        let went_out = !crate::missing::is_missing(leaving);
+        let came_in = !crate::missing::is_nan(x);
+        let went_out = !crate::missing::is_nan(leaving);
         if !went_out {
             // a state counting no non-finite row against one leaving is not this window's
             bad = bad.checked_sub(1)?;
@@ -625,7 +625,7 @@ pub(crate) fn wma_row(period: usize, row: usize, term: &impl Fn(usize) -> f64, s
         }
         wma_slide(&mut sum, &mut wsum, pf, came_in.then_some(x), went_out.then_some(leaving));
         if !(sum.is_exact() && wsum.is_exact()) {
-            (sum, wsum) = wma_sums((row + 1 - period..=row).map(term), |v| !crate::missing::is_missing(v));
+            (sum, wsum) = wma_sums((row + 1 - period..=row).map(term), |v| !crate::missing::is_nan(v));
         }
         if bad == 0 { wma_mean(&wsum, denom, false, (row + 1 - period..=row).map(term)) } else { f64::NAN }
     };
@@ -643,7 +643,7 @@ pub(crate) fn wma_row(period: usize, row: usize, term: &impl Fn(usize) -> f64, s
 /// [`crate::missing`]); a cast would read it as `0` and clamp it to `min_period`.
 #[inline]
 pub fn mavp_period(value: f64, min_period: usize, max_period: usize) -> Option<usize> {
-    if missing::is_missing(value) || min_period > max_period {
+    if missing::is_nan(value) || min_period > max_period {
         return None; // limits out of order hold no period
     }
     Some((value as usize).clamp(min_period, max_period))

@@ -22,8 +22,10 @@ def _isnat(series):
     return np.isnat(series.to_numpy()).tolist()
 
 
-def test_to_datetime_float_nan_maps_to_nat():
-    s = to_datetime([nan, float(EPOCH_S)], unit="s")
+def test_to_datetime_float_nan_raises_or_maps_to_nat():
+    with pytest.raises(ValueError, match="NaN"):
+        to_datetime([nan, float(EPOCH_S)], unit="s")
+    s = to_datetime([nan, float(EPOCH_S)], unit="s", errors="coerce")
     assert s.dtype == "datetime64[ns]"
     assert s.isna().to_list() == [True, False]
     assert _isnat(s) == [True, False]
@@ -39,10 +41,9 @@ def test_to_datetime_int_na_maps_to_nat():
     assert _isnat(out) == [False, True]
 
 
-def test_astype_datetime_float_nan_maps_to_nat():
-    out = DataFrame({"t": [nan, float(EPOCH_S)]}).astype({"t": "datetime64[s]"})["t"]
-    assert out.isna().to_list() == [True, False]
-    assert _isnat(out) == [True, False]
+def test_astype_datetime_float_nan_requires_explicit_datetime_conversion():
+    with pytest.raises(TypeError, match="need int64"):
+        DataFrame({"t": [nan, float(EPOCH_S)]}).astype({"t": "datetime64[s]"})
 
 
 def test_astype_datetime_int_na_maps_to_nat():
@@ -53,20 +54,19 @@ def test_astype_datetime_int_na_maps_to_nat():
 def test_series_astype_datetime_na():
     out = DataFrame({"t": [EPOCH_S, None]})["t"].astype("datetime64[s]")
     assert out.isna().to_list() == [False, True]
-    fout = DataFrame({"t": [nan, float(EPOCH_S)]})["t"].astype("datetime64[s]")
-    assert fout.isna().to_list() == [True, False]
+    with pytest.raises(TypeError, match="need int64"):
+        DataFrame({"t": [nan, float(EPOCH_S)]})["t"].astype("datetime64[s]")
 
 
 def test_to_datetime_all_na_and_mixed_positions():
-    assert to_datetime([nan, nan], unit="s").isna().to_list() == [True, True]
-    # leading / trailing / interior NaN all survive as NaT, present values convert
-    s = to_datetime([nan, float(EPOCH_S), nan, float(EPOCH_S + 60), nan], unit="s")
+    assert to_datetime([None, None], unit="s").isna().to_list() == [True, True]
+    s = to_datetime([None, EPOCH_S, None, EPOCH_S + 60, None], unit="s")
     assert s.isna().to_list() == [True, False, True, False, True]
 
 
 def test_to_datetime_every_unit_handles_na():
     for unit in ["s", "ms", "us", "ns"]:
-        s = to_datetime([nan, 1.0], unit=unit)
+        s = to_datetime([nan, 1.0], unit=unit, errors="coerce")
         assert s.isna().to_list() == [True, False], unit
         # the present value still scales by the unit
         assert not np.isnat(s.to_numpy()[1])
@@ -76,7 +76,7 @@ def test_to_datetime_matches_pandas_nat():
     import pandas as pd
 
     for data in ([nan, float(EPOCH_S)], [float(EPOCH_S), nan, float(EPOCH_S + 1)]):
-        got = to_datetime(data, unit="s").to_numpy()
+        got = to_datetime(data, unit="s", errors="coerce").to_numpy()
         want = pd.to_datetime(data, unit="s").to_numpy()
         assert np.isnat(got).tolist() == np.isnat(want).tolist()
         assert (got[~np.isnat(got)] == want[~np.isnat(want)]).all()

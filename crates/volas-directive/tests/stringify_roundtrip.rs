@@ -141,7 +141,7 @@ fn a_canonical_name_reparses_to_the_same_directive() {
         let name = stringify(&*node);
         let again = parse(&name).unwrap_or_else(|e| panic!("case {case}: {d:?} -> {name:?}: {e}"));
         assert_eq!(stringify(&*again), name, "case {case}: {d:?} is not a fixed point");
-        match (execute(&df, &node), execute(&df, &again)) {
+        match (execute(&df, &node, Default::default()), execute(&df, &again, Default::default())) {
             (Ok(a), Ok(b)) => assert!(same_column(&a, &b), "case {case}: {d:?} vs {name:?}"),
             (Err(_), Err(_)) => {}
             (a, b) => panic!("case {case}: {d:?} -> {name:?}: {:?} vs {:?}", a.is_ok(), b.is_ok()),
@@ -199,7 +199,7 @@ fn bound_data_syntax_roundtrips_every_operator_unary_and_series_nesting() {
                 assert_eq!(name, stringify(&*parse(&text).unwrap()), "{text}");
                 let again = bind_frame_resolved(&parse(&name).unwrap(), &resolve, &name).unwrap();
                 assert_eq!(stringify(&again), name, "{text}");
-                match (execute(&df, &node), execute(&df, &again)) {
+                match (execute(&df, &node, Default::default()), execute(&df, &again, Default::default())) {
                     (Ok(a), Ok(b)) => assert!(same_column(&a, &b), "{text} -> {name}"),
                     (Err(_), Err(_)) => {},
                     (a, b) => panic!("{text}: {:?} vs {:?}", a.is_ok(), b.is_ok()),

@@ -46,6 +46,12 @@ impl AdmittedWorkspace {
         self.remaining.map_or(0, u128::from)
     }
 
+    /// Bound a child materialization plan and its incremental allocations together.
+    pub(crate) fn memory_budget(&self, count: usize, live_bytes: u128) -> Result<super::MemoryBudget> {
+        self.check(count, live_bytes)?;
+        Ok(super::MemoryBudget::with_cap(Some((self.capacity() - live_bytes) as u64)))
+    }
+
     pub(super) fn state_capacity(&self) -> &super::state::StateShare<super::state::Capacity> {
         &self.state_capacity
     }
@@ -336,6 +342,15 @@ impl AdmittedPlan {
         let words = if len == 0 { 0 } else { len.div_ceil(64) };
         let storage = self.alloc_repeat::<u64>(slot, 0, words)?;
         Ok(Validity::from_all_missing_words(storage, len))
+    }
+
+    /// Redeem a bitmap for a known warm-up prefix and a fully valid suffix.
+    pub fn alloc_validity_with_missing_prefix(&mut self, slot: PlanSlot, len: usize, missing: usize) -> Result<Validity> {
+        let missing = missing.min(len);
+        if missing == 0 { return Ok(Validity::dense()); }
+        if missing == len { return self.alloc_validity_all_missing(slot, len); }
+        let storage = self.alloc_repeat::<u64>(slot, u64::MAX, len.div_ceil(64))?;
+        Ok(Validity::from_present_suffix_words(storage, len, missing))
     }
 
     /// Redeem a [`Validity`] bitmap built from `iter` (`true` = present) for `len` cells.

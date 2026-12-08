@@ -257,7 +257,7 @@ fn column_op_plan_exact_dtypes_zero_copy_and_tight_caps() {
     )
     .unwrap();
     let i32_col = Column::i32(vec![5; n]);
-    let dt_col = Column::datetime(vec![0; n]);
+    let dt_col = Column::datetime(vec![0; n]).unwrap();
     let str_col = Column::str(vec!["hello".into(); n]);
 
     // Bool abs & round are ZeroCopy (0 B), admitted even under a 0-byte cap.
@@ -384,7 +384,7 @@ fn astype_str_payload_bytes_is_exact_across_all_dtypes_and_missing_cells() {
         Validity::from_valid_iter(3, [true, true, false]).unwrap(),
     )
     .unwrap();
-    let dt_c = Column::datetime(vec![0, volas_core::datetime::NAT, 1_700_000_000_000_000_000]);
+    let dt_c = { let values = vec![0, volas_core::datetime::NAT, 1_700_000_000_000_000_000]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() };
     let str_c = Column::str(vec!["abc".into(), "de".into()]);
 
     for col in [&f64_c, &f32_c, &i64_c, &i32_c, &bool_c, &dt_c, &str_c] {

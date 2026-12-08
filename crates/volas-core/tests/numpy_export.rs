@@ -49,7 +49,7 @@ fn row_major_export_ignores_out_of_range_missing_payload() {
 #[test]
 fn checked_float_exports_reject_out_of_domain_datetime_nanoseconds() {
     let epoch = (1 << 53) + 1;
-    let column = Column::datetime(vec![epoch]);
+    let column = Column::datetime(vec![epoch]).unwrap();
     assert!(matches!(column.to_f64_vec(), Err(VolasError::DType(_))));
     assert!(matches!(column.clone().into_f64_vec(), Err(VolasError::DType(_))));
     let df = DataFrame::new(vec!["when".into()], vec![column], None).unwrap();
@@ -65,7 +65,7 @@ fn row_major_export_keeps_layout_missing_and_float_bits() {
         Column::f32(vec![-0., f32::NAN, f32::from_bits(1)]),
         Column::i64_from_options([Some(1 << 53), None, Some(-2)]),
         Column::bool_from_options([None, Some(false), Some(true)]),
-        Column::datetime(vec![1, i64::MIN, 3]),
+        { let values = vec![1, i64::MIN, 3]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() },
         Column::str_from_options([Some("text".into()), None, Some("".into())]),
     ];
     let names = (0..cols.len()).map(|i| format!("c{i}")).collect();

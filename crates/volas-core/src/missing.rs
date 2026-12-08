@@ -1,9 +1,49 @@
 //! Non-finite numeric inputs: the shared predicate and scan for storage and compute.
 
-/// Whether `x` is a missing computation input: NaN or either infinity.
-#[inline]
-pub fn is_missing(x: f64) -> bool {
-    !x.is_finite()
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NanPolicy {
+    Propagate,
+    Omit,
+    Raise,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Clock {
+    Observations,
+    Positions,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IndicatorOptions {
+    pub nan_policy: NanPolicy,
+    pub recursive_clock: Clock,
+    pub window_clock: Clock,
+}
+
+impl Default for IndicatorOptions {
+    fn default() -> Self {
+        Self { nan_policy: NanPolicy::Propagate, recursive_clock: Clock::Observations, window_clock: Clock::Observations }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FloatNaNMode {
+    Preserve,
+    AsNA,
+}
+
+impl FloatNaNMode {
+    /// Whether an otherwise valid floating-point input becomes NA during import.
+    #[inline]
+    pub fn is_na(self, value: impl Into<f64>) -> bool {
+        self == Self::AsNA && value.into().is_nan()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FloatFacts {
+    pub has_nan: bool,
+    pub has_infinity: bool,
 }
 
 /// Inclusive magnitude limit of an admitted column.
@@ -71,9 +111,27 @@ impl InputFact {
     }
 }
 
-/// Whether any input is missing. Shared by window guards and completeness checks.
+/// Whether the input contains an IEEE NaN.
 #[inline]
-pub fn any_missing(x: &[f64]) -> bool {
+pub fn any_nan(x: &[f64]) -> bool {
+    scan_nan(x)
+}
+
+/// Whether any value of `x` is NaN — branch-free over fixed chunks so the scan
+/// vectorises.
+pub(crate) fn scan_nan<T: crate::buffer::Float>(x: &[T]) -> bool {
+    let mut chunks = x.chunks_exact(8);
+    for c in &mut chunks {
+        if c.iter().fold(false, |acc, &v| acc | v.is_nan_value()) {
+            return true;
+        }
+    }
+    chunks.remainder().iter().any(|&v| v.is_nan_value())
+}
+
+/// Whether any input contains an IEEE NaN or infinity.
+#[inline]
+pub fn any_nonfinite(x: &[f64]) -> bool {
     first_outside_f64(x, f64::INFINITY).is_some()
 }
 
@@ -93,7 +151,7 @@ pub fn input_fact(x: &[f64]) -> InputFact {
 fn outside_fact(x: &[f64], first: &f64) -> InputFact {
     // SAFETY: the scan returns a reference to a value in x.
     let start = unsafe { std::ptr::from_ref(first).offset_from_unsigned(x.as_ptr()) };
-    if any_missing(&x[start..]) { InputFact::NonFinite } else { InputFact::Finite }
+    if any_nonfinite(&x[start..]) { InputFact::NonFinite } else { InputFact::Finite }
 }
 
 /// The first value of the earliest block containing a value that fails
@@ -227,7 +285,7 @@ fn outside_tail(tail: &[f64], limit: f64) -> Option<&f64> {
 /// Native f32 version of the shared non-finite input scan.
 #[inline(never)]
 #[allow(clippy::needless_return)] // mutually exclusive architecture implementations
-pub fn any_missing_f32(x: &[f32]) -> bool {
+pub fn any_nonfinite_f32(x: &[f32]) -> bool {
     let mut chunks = x.chunks_exact(32);
     #[cfg(target_arch = "aarch64")]
     // SAFETY: SIMD is mandatory on this architecture; every unaligned four-lane
@@ -260,7 +318,7 @@ pub fn any_missing_f32(x: &[f32]) -> bool {
                 return true;
             }
         }
-        return remainder.remainder().iter().any(|&v| is_missing_f32(v));
+        return remainder.remainder().iter().any(|&v| !v.is_finite());
     }
     #[cfg(target_arch = "x86_64")]
     // SAFETY: SIMD is mandatory on this architecture; every unaligned four-lane
@@ -294,23 +352,17 @@ pub fn any_missing_f32(x: &[f32]) -> bool {
                 return true;
             }
         }
-        return remainder.remainder().iter().any(|&v| is_missing_f32(v));
+        return remainder.remainder().iter().any(|&v| !v.is_finite());
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         for c in &mut chunks {
-            if c.iter().fold(false, |acc, &v| acc | is_missing_f32(v)) {
+            if c.iter().fold(false, |acc, &v| acc | !v.is_finite()) {
                 return true;
             }
         }
-        chunks.remainder().iter().any(|&v| is_missing_f32(v))
+        chunks.remainder().iter().any(|&v| !v.is_finite())
     }
-}
-
-/// Whether an f32 is a missing computation input.
-#[inline]
-pub fn is_missing_f32(x: f32) -> bool {
-    !x.is_finite()
 }
 
 #[cfg(test)]
@@ -318,26 +370,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_scans_cover_every_lane_and_remainder() {
+    fn nonfinite_scans_cover_every_lane_and_remainder() {
         for len in 0..=70 {
             let mut single = vec![f32::MAX; len];
             let mut double = vec![f64::MAX; len];
-            assert!(!any_missing_f32(&single));
-            assert!(!any_missing(&double));
+            assert!(!any_nonfinite_f32(&single));
+            assert!(!any_nonfinite(&double));
             for lane in 0..len {
                 for bad in [f32::NAN, -f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
                     single[lane] = bad;
                     double[lane] = bad as f64;
-                    assert!(any_missing_f32(&single), "len={len}, lane={lane}, bad={bad}");
-                    assert!(any_missing(&double), "len={len}, lane={lane}, bad={bad}");
+                    assert!(any_nonfinite_f32(&single), "len={len}, lane={lane}, bad={bad}");
+                    assert!(any_nonfinite(&double), "len={len}, lane={lane}, bad={bad}");
                 }
                 single[lane] = f32::MAX;
                 double[lane] = f64::MAX;
             }
         }
         for finite in [0.0, -0.0, f32::MIN_POSITIVE, -f32::MAX] {
-            assert!(!is_missing_f32(finite));
-            assert!(!any_missing_f32(&[finite; 70]));
+            assert!(!any_nonfinite_f32(&[finite; 70]));
         }
     }
 }

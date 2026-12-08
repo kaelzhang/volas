@@ -344,6 +344,7 @@ pub struct Ast {
     continuation: Continuation,
     resume_rows: usize,
     resume_inputs: usize,
+    pub(crate) frame_bound: bool,
 }
 
 impl Ast {
@@ -351,7 +352,9 @@ impl Ast {
     pub(crate) fn bound(root: BoundNode) -> Self {
         let continuation = crate::exec_resume::continuation_for(&root);
         let (resume_rows, resume_inputs) = crate::lookback::resume_rows(&continuation);
-        Self { root, continuation, resume_rows, resume_inputs }
+        Self {
+            root, continuation, resume_rows, resume_inputs, frame_bound: false,
+        }
     }
 
     /// Read the validated root. A detached clone is not an executable directive.

@@ -20,7 +20,7 @@ fn every_dtype(n: usize, at: i64) -> DataFrame {
             Column::i32((0..n).map(|k| (k as i64 + at) as i32).collect()),
             Column::bool((0..n).map(|k| k % 2 == 0).collect()),
             Column::str((0..n).map(|k| format!("s{}", k as i64 + at)).collect()),
-            Column::datetime((0..n).map(|k| k as i64 + at).collect()),
+            Column::datetime((0..n).map(|k| k as i64 + at).collect()).unwrap(),
         ],
         Some(Index::new(None, crate::IndexKind::Int64((0..n as i64).map(|k| 10 * k).collect())).unwrap()),
     )
@@ -106,7 +106,7 @@ fn replacing_needs_a_last_row_and_a_source_row() {
     // the column-level primitives: an empty column has no last cell
     let mut col = Column::f64(vec![]);
     assert!(col.set_last_from(&Column::f64(vec![1.0]), 0).is_err());
-    col.set_last_na(); // no-op
+    col.set_last_na().unwrap(); // no-op
     // another dtype converts losslessly (as an append does); a lossy value raises
     let mut f = Column::f64(vec![1.0]);
     f.set_last_from(&Column::i64(vec![7]), 0).unwrap();
@@ -125,7 +125,7 @@ fn set_last_na_marks_each_dtype_missing() {
     let mut df = every_dtype(2, 0);
     for col in [0, 1, 6] {
         let mut c = df.columns()[col].clone();
-        c.set_last_na();
+        c.set_last_na().unwrap();
         assert!(!c.is_valid(1) || c.get_f64(1).is_nan(), "{col}");
     }
     let src = DataFrame::new(vec!["other".into()], vec![Column::f64(vec![1.0])], None).unwrap();

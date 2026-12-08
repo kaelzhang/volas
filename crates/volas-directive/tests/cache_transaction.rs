@@ -24,7 +24,7 @@ fn bars(prices: Vec<f64>) -> DataFrame {
 
 fn cache(df: &mut DataFrame, name: &str) {
     let node = parse(name).unwrap();
-    let (values, state, before, _) = execute_for_live_cache(df, &node, 0).unwrap();
+    let (values, state, before, _) = execute_for_live_cache(df, &node, Default::default(), 0).unwrap();
     df.publish_computed(name, CachePublication::Install {
         values, directive: Arc::new(()), reach: volas_directive::lookback::reach(&node), states: [state, before], anchors: Vec::new(),
     }).unwrap();
@@ -59,7 +59,7 @@ fn a_warm_step_advances_one_session_in_place() {
     let continuation = df.continuation().unwrap();
     let column = &continuation.computed[0];
     assert_eq!(column.state.as_ref().unwrap().0, 6);
-    let previous = volas_directive::exec::initial_state(&df, &node, 6).unwrap().unwrap();
+    let previous = volas_directive::exec::initial_state(&df, &node, 6, Default::default()).unwrap().unwrap();
     assert_eq!(column.state_before_last.as_deref(), Some(previous.as_slice()));
 }
 
@@ -79,7 +79,7 @@ fn a_chain_advances_one_word_session_in_place() {
             df.append(&close(row..row + 1)).unwrap();
             let at = usize::try_from(row).unwrap();
             let (stepped, calls, _) = allocation::measure(|| advance_cached_session(&mut df, None, name, &node, (at, 0)));
-            let expected = volas_directive::execute(&close(0..row + 1), &node).unwrap().get_f64(at);
+            let expected = volas_directive::execute(&close(0..row + 1), &node, Default::default()).unwrap().get_f64(at);
             assert_eq!(stepped.unwrap().map(f64::to_bits), Some(expected.to_bits()), "{name} row {row}");
             assert!(!df.has_stale_computed());
             if row > 41 {
@@ -90,7 +90,7 @@ fn a_chain_advances_one_word_session_in_place() {
         }
         let continuation = df.continuation().unwrap();
         let column = &continuation.computed[0];
-        let fresh = |end| volas_directive::exec::initial_state(&close(0..46), &node, end).unwrap().unwrap();
+        let fresh = |end| volas_directive::exec::initial_state(&close(0..46), &node, end, Default::default()).unwrap().unwrap();
         let bits = |words: &[f64]| words.iter().map(|word| word.to_bits()).collect::<Vec<_>>();
         assert_eq!(bits(&column.state.as_ref().unwrap().1), bits(&fresh(46)), "{name}");
         assert_eq!(column.state_before_last.as_deref().map(bits), Some(bits(&fresh(45))), "{name}");
@@ -113,7 +113,7 @@ fn a_refreshed_chain_steps_one_word_session_in_place() {
             result.unwrap();
             assert!(published && !df.has_stale_computed(), "{name} row {row}");
             let at = usize::try_from(row).unwrap();
-            let expected = volas_directive::execute(&close(0..row + 1), &node).unwrap().get_f64(at);
+            let expected = volas_directive::execute(&close(0..row + 1), &node, Default::default()).unwrap().get_f64(at);
             assert_eq!(df.column(name).unwrap().get_f64(at).to_bits(), expected.to_bits(), "{name} row {row}");
             if row > 41 {
                 assert_eq!(calls, 0, "{name}: a warm exclusive refresh allocates nothing");
@@ -164,7 +164,7 @@ fn a_declined_replay_publication_keeps_the_cached_column() {
     let name = "ema:3";
     let mut df = DataFrame::new(vec!["close".into()], vec![Column::f64((1..=8).map(f64::from).collect())], None).unwrap();
     let node = volas_directive::bind_frame(&parse(name).unwrap(), &|column| df.has_column(column), name).unwrap();
-    let state = volas_directive::exec::initial_state(&df, &node, 3).unwrap().unwrap();
+    let state = volas_directive::exec::initial_state(&df, &node, 3, Default::default()).unwrap().unwrap();
     df.set_computed_column(name, Column::f64(vec![-10.0; 8]), Arc::new(node.clone()), volas_directive::lookback::reach(&node)).unwrap();
     df.set_computed_states(name, Some(vec![12.0]), Some(vec![11.0])).unwrap();
     df.set_computed_checkpoint(name, Ok(Checkpoint::with_state(2, state.try_into().unwrap()))).unwrap();
@@ -198,7 +198,7 @@ fn an_unseeded_recurrence_keeps_one_live_session() {
             closes.push(f64::NAN);
             df.append(&bars(vec![f64::NAN])).unwrap();
             let (stepped, calls, _) = allocation::measure(|| advance_cached_session(&mut df, None, name, &node, (row, 0)));
-            let expected = volas_directive::execute(&bars(closes.clone()), &node).unwrap().get_f64(row);
+            let expected = volas_directive::execute(&bars(closes.clone()), &node, Default::default()).unwrap().get_f64(row);
             assert_eq!(stepped.unwrap().map(f64::to_bits), Some(expected.to_bits()), "{name} row {row}");
             assert_eq!(calls, 0, "{name} row {row}: an unseeded step allocates nothing");
             let state = df.computed_resume_buffer(name).unwrap();
@@ -207,7 +207,7 @@ fn an_unseeded_recurrence_keeps_one_live_session() {
         }
         let continuation = df.continuation().unwrap();
         let column = &continuation.computed[0];
-        let fresh = |end| volas_directive::exec::initial_state(&bars(closes.clone()), &node, end).unwrap().unwrap();
+        let fresh = |end| volas_directive::exec::initial_state(&bars(closes.clone()), &node, end, Default::default()).unwrap().unwrap();
         let bits = |words: &[f64]| words.iter().map(|word| word.to_bits()).collect::<Vec<_>>();
         assert_eq!(bits(&column.state.as_ref().unwrap().1), bits(&fresh(6)), "{name}");
         assert_eq!(column.state_before_last.as_deref().map(bits), Some(bits(&fresh(5))), "{name}");
@@ -230,7 +230,7 @@ fn a_recurrence_keeps_one_live_session_through_its_warm_up() {
             let ((published, result), calls, _) = allocation::measure(|| refresh_cached(&mut df, Some(name), None));
             result.unwrap();
             assert!(published && !df.has_stale_computed(), "{name} row {row}");
-            let expected = volas_directive::execute(&bars(closes[..=row].to_vec()), &node).unwrap().get_f64(row);
+            let expected = volas_directive::execute(&bars(closes[..=row].to_vec()), &node, Default::default()).unwrap().get_f64(row);
             assert_eq!(df.column(name).unwrap().get_f64(row).to_bits(), expected.to_bits(), "{name} row {row}");
             let state = df.computed_resume_buffer(name).unwrap();
             assert!(state.words().is_none(), "{name} row {row}: one live session");
@@ -251,7 +251,7 @@ fn frozen_recurrence_words_become_one_live_session_at_the_first_step() {
         let mut df = bars(closes.clone());
         cache(&mut df, name);
         let rows = closes.len();
-        let words = |end| volas_directive::exec::initial_state(&df, &node, end).unwrap().unwrap();
+        let words = |end| volas_directive::exec::initial_state(&df, &node, end, Default::default()).unwrap().unwrap();
         let (state, before) = (words(rows), words(rows - 1));
         df.set_computed_states(name, Some(state), Some(before)).unwrap();
         assert!(df.computed_resume_buffer(name).unwrap().words().is_some(), "{name}: frozen words");
@@ -259,7 +259,7 @@ fn frozen_recurrence_words_become_one_live_session_at_the_first_step() {
             closes.push(f64::NAN);
             df.append(&bars(vec![f64::NAN])).unwrap();
             let (stepped, calls, _) = allocation::measure(|| advance_cached_session(&mut df, None, name, &node, (row, 0)));
-            let expected = volas_directive::execute(&bars(closes.clone()), &node).unwrap().get_f64(row);
+            let expected = volas_directive::execute(&bars(closes.clone()), &node, Default::default()).unwrap().get_f64(row);
             assert_eq!(stepped.unwrap().map(f64::to_bits), Some(expected.to_bits()), "{name} row {row}");
             assert!(df.computed_resume_buffer(name).unwrap().words().is_none(), "{name} row {row}: one live session");
             if row > rows {

@@ -11,14 +11,13 @@ pub struct FoldCell<'a> {
     op: CombineOp,
     mode: CellMode,
 }
-enum CellMode { Init, Combine, Reduced(bool) }
+enum CellMode { Init, Combine }
 impl FoldCell<'_> {
     /// Commit the admitted operation without validating a second destination.
     pub fn land(self) -> Result<()> {
         match self.mode {
             CellMode::Init => self.target.init_at(self.row, self.op, self.source, self.source_row),
             CellMode::Combine => self.target.combine_at(self.row, self.op, self.source, self.source_row),
-            CellMode::Reduced(missing) => self.target.combine_reduced_at(self.row, self.op, self.source, self.source_row, missing),
         }
     }
 }
@@ -63,12 +62,6 @@ impl Column {
     pub fn check_fold_cell<'a>(&'a mut self, row: usize, op: CombineOp, source: &'a Column, source_row: usize, restart: bool) -> Result<FoldCell<'a>> {
         self.check_fold(row, op, restart, [(source, source_row)])?;
         Ok(FoldCell { target: self, source, row, source_row, op, mode: if restart { CellMode::Init } else { CellMode::Combine } })
-    }
-
-    /// Check a reduction-prefix continuation with its existing missing-input fact.
-    pub fn check_reduced_cell<'a>(&'a mut self, row: usize, op: CombineOp, source: &'a Column, source_row: usize, missing: bool) -> Result<FoldCell<'a>> {
-        self.check_fold(row, op, false, [(source, source_row)])?;
-        Ok(FoldCell { target: self, source, row, source_row, op, mode: CellMode::Reduced(missing) })
     }
 
     /// Check an immutable selection completely before reducing any cell.

@@ -5,8 +5,7 @@ use std::sync::Arc;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use volas_core::{Column, DType, Series};
-use volas_numeric::moments;
+use volas_core::{Column, Series};
 
 #[allow(unused_imports)]
 use crate::*;
@@ -14,7 +13,7 @@ use crate::*;
 /// ``volas.Series`` — a single named, indexed column (usually obtained from
 /// ``df['col']`` or a directive like ``df['ma:5']``).
 ///
-/// Supports NaN-skipping reductions (``mean`` / ``sum`` / ``min`` / ``max`` /
+/// Supports validity-aware reductions (``mean`` / ``sum`` / ``min`` / ``max`` /
 /// ``std`` / ``var`` / ``median``), element-wise arithmetic / comparison /
 /// boolean operators (``+ - * /``, ``< <= == != >= >``, ``& | ^ ~``) against a
 /// scalar or another equal-length Series, the TA-Lib math transforms
@@ -25,7 +24,7 @@ use crate::*;
 /// Usage::
 ///
 ///     close = df['close']
-///     close.mean()            # NaN-skipping mean
+///     close.mean()            # mean
 ///     (close - df['open'])    # element-wise difference
 ///     close.shift(1)          # lag by one bar
 ///     close.iloc[-1]          # last value
@@ -67,53 +66,6 @@ impl PySeries {
         })
     }
 
-    /// Box a float statistic as the column's float dtype: `np.float32` for an f32
-    /// column, else `np.float64` (pandas: `f32.mean() -> np.float32`).
-    pub(crate) fn box_float(&self, py: Python<'_>, value: f64) -> PyResult<Py<PyAny>> {
-        if self.inner.data().dtype() == DType::F32 {
-            np_f32(py, value as f32)
-        } else {
-            np_f64(py, value)
-        }
-    }
-
-    // Raw f64 reduction values (the public methods box these as numpy scalars;
-    // `describe` reuses them, so they stay unboxed here). Each is float64 math, so
-    // an int64 past 2^53 raises through `to_f64_domain`.
-    pub(crate) fn mean_f64(&self) -> PyResult<f64> {
-        let v = non_nan(self.inner.data(), "mean")?;
-        Ok(moments::mean(&v))
-    }
-    /// The variance over `n - ddof` (`ddof = 1`: the sample variance).
-    pub(crate) fn var_ddof_f64(&self, ddof: usize) -> PyResult<f64> {
-        Ok(moments::var_ddof(&self.f64_domain("var")?, ddof))
-    }
-    /// The sample standard deviation ([`moments::std_ddof`] with `ddof = 1`).
-    pub(crate) fn std_f64(&self) -> PyResult<f64> {
-        Ok(moments::std_ddof(&self.f64_domain("var")?, 1))
-    }
-    pub(crate) fn std_ddof_f64(&self, ddof: usize) -> PyResult<f64> {
-        Ok(moments::std_ddof(&self.f64_domain("var")?, ddof))
-    }
-    pub(crate) fn median_f64(&self) -> PyResult<f64> {
-        let mut v = non_nan(self.inner.data(), "median")?;
-        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        Ok(moments::sorted_median(&v))
-    }
-    /// The values as `f64` for the float64 operation `op` (raises past 2^53).
-    pub(crate) fn f64_domain(&self, op: &str) -> PyResult<std::borrow::Cow<'_, [f64]>> {
-        self.inner.data().f64_domain(op).map_err(pyerr)
-    }
-    /// The `q`-quantile as a raw f64 (linear interpolation, NaN-skipping).
-    pub(crate) fn quantile_f64(&self, q: f64) -> PyResult<f64> {
-        let mut v = non_nan(self.inner.data(), "quantile")?;
-        if v.is_empty() {
-            return Ok(f64::NAN);
-        }
-        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        Ok(moments::sorted_quantile(&v, q))
-    }
-
     /// Directional fill (`forward` = ffill, else bfill), dtype-aware over every
     /// dtype (int / bool / str / datetime / float). Shared by `ffill` / `bfill`.
     pub(crate) fn fill_dir(&self, forward: bool) -> PyResult<PySeries> {
@@ -121,41 +73,10 @@ impl PySeries {
     }
 }
 
-/// A borrowed, value-exact, hashable key for a present cell (`None` for missing).
-/// Numeric integers share keys across storage dtypes; other floats use bits.
-/// Signed zeros share the integer zero key. Backs
-/// value_counts / mode / isin / duplicated / replace without allocating Strings.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum CellKey<'a> {
-    Int(i64),
-    Float(u64),
-    Bool(bool),
-    Str(&'a str),
-    Datetime(i64),
-}
+pub(crate) use volas_core::CellKey;
 
-pub(crate) fn cell_key(col: &Column, i: usize) -> Option<CellKey<'_>> {
-    if !col.is_valid(i) {
-        return None;
-    }
-    // Integral floats share an integer key only inside the exact int64 domain.
-    // Never cast an integer to float: adjacent large integers must stay distinct.
-    let float = |x: f64| {
-        if x.fract() == 0.0 && x >= i64::MIN as f64 && x < -(i64::MIN as f64) {
-            CellKey::Int(x as i64)
-        } else {
-            CellKey::Float(x.to_bits())
-        }
-    };
-    Some(match col.view() {
-        ColumnView::F64(v) => float(v[i]),
-        ColumnView::F32(v) => float(v[i] as f64),
-        ColumnView::I64(v, _) => CellKey::Int(v[i]),
-        ColumnView::I32(v, _) => CellKey::Int(v[i] as i64),
-        ColumnView::Bool(v, _) => CellKey::Bool(v[i]),
-        ColumnView::Str(v, _) => CellKey::Str(v.get(i)),
-        ColumnView::Datetime(v) => CellKey::Datetime(v[i]),
-    })
+pub(crate) fn cell_key(col: &Column, row: usize) -> Option<CellKey<'_>> {
+    col.cell_key(row)
 }
 
 fn mark_duplicates_typed<K: Eq + std::hash::Hash + Copy>(
@@ -225,7 +146,9 @@ pub(crate) fn duplicated_mask_keep(col: &Column, keep: &str) -> PyResult<Vec<boo
         ColumnView::Bool(v, val) => mark_duplicates_typed(n, last, |i| {
             val.is_valid(i).then_some(v[i])
         }),
-        ColumnView::Datetime(v) => mark_duplicates_typed(n, last, |i| v[i]),
+        ColumnView::Datetime(v, val) => mark_duplicates_typed(n, last, |i| {
+            val.is_valid(i).then(|| v[i])
+        }),
         ColumnView::Str(v, val) => mark_duplicates_typed(n, last, |i| {
             val.is_valid(i).then(|| v.get(i))
         }),

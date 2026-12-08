@@ -1,6 +1,7 @@
 //! Test shorthands over the one cache publication interface ([`DataFrame::publish_computed`]).
 
 use super::*;
+use crate::Scalar;
 
 pub(super) trait Publish {
     /// Publish rows `[from, from + tail.len())` without touching the carried endpoints.
@@ -15,13 +16,13 @@ pub(super) trait Publish {
     fn set_computed_states(&mut self, name: &str, state: Option<Vec<f64>>, before: Option<Vec<f64>>) -> Result<()>;
     /// Advance the column's state words by its next row through the one-row entry.
     fn resume_computed_value(
-        &mut self, name: &str, step: impl FnOnce(&DataFrame, &[f64], usize, &mut [f64]) -> Option<f64>,
-    ) -> Result<Option<f64>>;
+        &mut self, name: &str, step: impl FnOnce(&DataFrame, &[f64], usize, &mut [f64]) -> Result<Option<Scalar>>,
+    ) -> Result<Option<Scalar>>;
     /// Advance the column's live session by its next row through the one-row entry.
     fn advance_computed_live<T: LiveState<Item = ()>>(
         &mut self, name: &str, open: impl FnOnce(&StateBuffer) -> Option<T>,
-        step: impl FnOnce(&DataFrame, &mut T) -> Result<Option<f64>>,
-    ) -> Result<Option<f64>>;
+        step: impl FnOnce(&DataFrame, &mut T) -> Result<Option<Scalar>>,
+    ) -> Result<Option<Scalar>>;
 }
 
 fn one_value(frame: &DataFrame, name: &str, value: f64) -> Result<Column> {
@@ -60,15 +61,15 @@ impl Publish for DataFrame {
     }
 
     fn resume_computed_value(
-        &mut self, name: &str, step: impl FnOnce(&DataFrame, &[f64], usize, &mut [f64]) -> Option<f64>,
-    ) -> Result<Option<f64>> {
+        &mut self, name: &str, step: impl FnOnce(&DataFrame, &[f64], usize, &mut [f64]) -> Result<Option<Scalar>>,
+    ) -> Result<Option<Scalar>> {
         self.advance_computed(name, |frame, session| session.step_words(frame, step).map(drop))
     }
 
     fn advance_computed_live<T: LiveState<Item = ()>>(
         &mut self, name: &str, open: impl FnOnce(&StateBuffer) -> Option<T>,
-        step: impl FnOnce(&DataFrame, &mut T) -> Result<Option<f64>>,
-    ) -> Result<Option<f64>> {
+        step: impl FnOnce(&DataFrame, &mut T) -> Result<Option<Scalar>>,
+    ) -> Result<Option<Scalar>> {
         self.advance_computed(name, |frame, session| session.step_live(frame, open, step).map(drop))
     }
 }

@@ -218,7 +218,7 @@ fn traced_import(copy: bool, cap: usize, malformed: Option<usize>) -> (StreamRes
     let mut batches: Vec<_> = (0..BATCH_ROWS.len()).map(|i| working_batch(i, malformed == Some(i))).collect();
     batches.insert(1, ArrayData::new_empty(batches[0].data_type()));
     TRACE.set(Some(Trace { events: [None; 32], count: 0 }));
-    let result = import_stream(batches, ImportOptions { copy, max_bytes: Some(cap as u64) });
+    let result = import_stream(batches, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy, max_bytes: Some(cap as u64) });
     let trace = TRACE.replace(None).unwrap();
     assert!(trace.count <= trace.events.len());
     (result, trace.events.into_iter().flatten().collect())
@@ -344,7 +344,7 @@ fn check_prices(label: &str, data: &ArrayData, dtype: DType, expected: &[Expecte
         Expected::Missing => TextCastCell::Missing,
         Expected::Str(_) => panic!("a text column does not have a cast price"),
     })));
-    assert_eq!(input.text_cast_price().unwrap(), wanted, "{label}");
+    assert_eq!(input.text_cast_price(volas_core::FloatNaNMode::Preserve).unwrap(), wanted, "{label}");
 }
 
 #[test]
@@ -368,7 +368,7 @@ fn arrow_leaf_dispatch_is_shared_by_both_import_shapes() {
     for (label, data, dtype, cells) in cases {
         check_prices(label, &data, dtype, cells);
         for copy in [false, true] {
-            let options = ImportOptions { copy, max_bytes: None };
+            let options = ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy, max_bytes: None };
             let single = read_column(&data, options).unwrap_or_else(|error| panic!("{label}: {error}"));
             check_cells(label, &single, dtype, cells);
             let (_, cols, height) = import_stream(vec![batch(vec![data.clone()]), batch(vec![data.clone()])], options)
@@ -385,10 +385,10 @@ fn arrow_leaf_dispatch_is_shared_by_both_import_shapes() {
         ("four-byte float64", move_values(Float64Array::from(vec![1.0]).to_data(), 4), "values buffer is not aligned to 8 bytes"),
         ("two-byte int32", move_values(Int32Array::from(vec![1]).to_data(), 2), "values buffer is not aligned to 4 bytes"),
     ] {
-        let priced = read_input(&data).and_then(|input| input.text_cast_price()).unwrap_err().to_string();
+        let priced = read_input(&data).and_then(|input| input.text_cast_price(volas_core::FloatNaNMode::Preserve)).unwrap_err().to_string();
         assert!(priced.contains(why), "{label}: {priced}");
         for copy in [false, true] {
-            let options = ImportOptions { copy, max_bytes: None };
+            let options = ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy, max_bytes: None };
             let single = read_column(&data, options).unwrap_err().to_string();
             let streamed = import_stream(vec![batch(vec![data.clone()])], options).unwrap_err().to_string();
             assert_eq!(single, priced, "{label}");
@@ -425,7 +425,7 @@ fn decimal_width_selects_the_validated_decoder() {
             let data = move_values(data.clone(), offset).slice(1, 3);
             check_prices(label, &data, DType::F64, &cells);
             for copy in [false, true] {
-                let options = ImportOptions { copy, max_bytes: None };
+                let options = ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy, max_bytes: None };
                 check_cells(label, &read_column(&data, options).unwrap(), DType::F64, &cells);
                 let (_, cols, _) = import_stream(vec![batch(vec![data.clone()]), batch(vec![data.clone()])], options).unwrap();
                 check_cells(label, &cols[0], DType::F64, &cells.repeat(2));

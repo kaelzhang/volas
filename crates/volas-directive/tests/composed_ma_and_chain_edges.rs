@@ -10,7 +10,7 @@ fn frame(close: Vec<f64>) -> DataFrame {
 
 fn eval_batch(close: &[f64], expr: &str) -> Vec<f64> {
     let df = frame(close.to_vec());
-    exec::execute(&df, &parse(expr).unwrap())
+    exec::execute(&df, &parse(expr).unwrap(), Default::default())
         .unwrap()
         .to_f64_vec()
         .unwrap()
@@ -19,7 +19,7 @@ fn eval_batch(close: &[f64], expr: &str) -> Vec<f64> {
 fn eval_incremental(close: &[f64], expr: &str, cut: usize) -> Vec<f64> {
     let node = parse(expr).unwrap();
     let df_head = frame(close[..cut].to_vec());
-    let (head_col, state, _) = exec::execute_with_states(&df_head, &node).unwrap();
+    let (head_col, state, _) = exec::execute_with_states(&df_head, &node, Default::default()).unwrap();
     let mut vals = head_col.to_f64_vec().unwrap();
     let mut state = state.unwrap_or_else(|| panic!("{expr} carried state after cut={cut}"));
     assert!(exec::admits_state(&node, &state));
@@ -99,10 +99,7 @@ fn macdext_and_dma_ama_survive_intermediate_line_overflow() {
         .map(|v| v * 1024.0)
         .collect();
     let got_sig_b = eval_batch(&xs_sig, "macdext.histogram:1,0,40,0,3,4");
-    let (got_sig_s, _, _) = exec::execute_with_states(
-        &frame(xs_sig.clone()),
-        &parse("macdext.histogram:1,0,40,0,3,4").unwrap(),
-    )
+    let (got_sig_s, _, _) = exec::execute_with_states(&frame(xs_sig.clone()), &parse("macdext.histogram:1,0,40,0,3,4").unwrap(), Default::default())
     .unwrap();
     let got_sig_i = eval_incremental(&xs_sig, "macdext.histogram:1,0,40,0,3,4", 80);
     for row in 80..xs_sig.len() {
@@ -120,7 +117,7 @@ fn macdext_and_dma_ama_survive_intermediate_line_overflow() {
     let scaled_d: Vec<f64> = xs_d.iter().map(|&x| x / 1024.0).collect();
     let exp_d = eval_batch(&scaled_d, "dma.ama:1,3,2")[11] * 1024.0;
     assert_close(eval_batch(&xs_d, "dma.ama:1,3,2")[11], exp_d, 1e-12, "dma.ama batch");
-    let (dma_s, _, _) = exec::execute_with_states(&frame(xs_d.to_vec()), &parse("dma.ama:1,3,2").unwrap()).unwrap();
+    let (dma_s, _, _) = exec::execute_with_states(&frame(xs_d.to_vec()), &parse("dma.ama:1,3,2").unwrap(), Default::default()).unwrap();
     assert_close(dma_s.as_f64().unwrap()[11], exp_d, 1e-12, "dma.ama states");
     assert_close(eval_incremental(&xs_d, "dma.ama:1,3,2", 10)[11], exp_d, 1e-12, "dma.ama inc");
 }
@@ -156,7 +153,7 @@ fn apo_ppo_and_macdext_handle_overshooting_ma_legs() {
         let ref_s = eval_batch(&xs_s, cmd)[row];
         let exact = if deg == 1 { ref_s * 1024.0 } else { ref_s };
         let got_b = eval_batch(&xs, cmd)[row];
-        let (got_s, _, _) = exec::execute_with_states(&frame(xs.clone()), &parse(cmd).unwrap()).unwrap();
+        let (got_s, _, _) = exec::execute_with_states(&frame(xs.clone()), &parse(cmd).unwrap(), Default::default()).unwrap();
         let got_i = eval_incremental(&xs, cmd, 20)[row];
         assert_close(got_b, exact, 1e-12, &format!("{cmd} batch row {row}"));
         assert_close(got_s.as_f64().unwrap()[row], exact, 1e-12, &format!("{cmd} states row {row}"));
@@ -174,7 +171,7 @@ fn finite_ppo_and_bias_do_not_zero_subnormal_slow_ma() {
         assert_close(got_b, want, 1e-12, &format!("{cmd} batch"));
         let df_head = frame(vec![0.0]);
         let node = parse(cmd).unwrap();
-        let (_, state, _) = exec::execute_with_states(&df_head, &node).unwrap();
+        let (_, state, _) = exec::execute_with_states(&df_head, &node, Default::default()).unwrap();
         if let Some(state) = state {
             let mut next = vec![0.0; state.len()];
             let mut scratch = exec::ResumeScratch::default();
@@ -200,7 +197,7 @@ fn chain_on_empty_frame_publishes_no_zero_span_state() {
             empty.clone()
         };
         let node = parse(expr).unwrap();
-        let (_, after, before) = exec::execute_with_states(&df, &node).unwrap();
+        let (_, after, before) = exec::execute_with_states(&df, &node, Default::default()).unwrap();
         if let Some(ref st) = after {
             assert!(exec::admits_state(&node, st), "{expr}: after state rejected by admits_state");
         }
@@ -244,7 +241,7 @@ fn composed_mas_preserve_tiny_prefix_before_later_extreme() {
         let want = eval_batch(&head, cmd)[row];
         assert!(want.is_finite() && want != 0.0, "{cmd}: fixture prefix row {row} must be finite nonzero, got {want:e}");
         let got_b = eval_batch(&full, cmd);
-        let (got_s, _, _) = exec::execute_with_states(&frame(full.clone()), &parse(cmd).unwrap()).unwrap();
+        let (got_s, _, _) = exec::execute_with_states(&frame(full.clone()), &parse(cmd).unwrap(), Default::default()).unwrap();
         let got_s = got_s.to_f64_vec().unwrap();
         let got_i = eval_incremental(&full, cmd, head.len());
         assert_eq!(got_b[row].to_bits(), want.to_bits(), "{cmd}: batch prefix row {row}");
@@ -295,7 +292,7 @@ fn composed_mas_recover_tiny_values_after_extreme_leaves_window() {
         assert!(want_last.is_finite() && want_last != 0.0, "{cmd}: expected nonzero small tail, got {want_last:e}");
 
         let got_b = eval_batch(&data, cmd);
-        let (got_s, _, _) = exec::execute_with_states(&frame(data.clone()), &parse(cmd).unwrap()).unwrap();
+        let (got_s, _, _) = exec::execute_with_states(&frame(data.clone()), &parse(cmd).unwrap(), Default::default()).unwrap();
         let got_s = got_s.to_f64_vec().unwrap();
         let got_i = eval_incremental(&data, cmd, 5);
         assert_eq!(got_b.last().unwrap().to_bits(), want_last.to_bits(), "{cmd}: batch recovery");
@@ -335,7 +332,7 @@ fn composed_mas_recover_tiny_values_after_extreme_leaves_window() {
     for cmd in ["macdext.signal:1,0,3,0,2,1", "macdext.histogram:1,0,3,0,2,1"] {
         let node = parse(cmd).unwrap();
         let got_b = eval_batch(&rec_data, cmd);
-        let (got_s, state_after, _) = exec::execute_with_states(&frame(rec_data.clone()), &node).unwrap();
+        let (got_s, state_after, _) = exec::execute_with_states(&frame(rec_data.clone()), &node, Default::default()).unwrap();
         let got_s = got_s.to_f64_vec().unwrap();
         let got_i = eval_incremental(&rec_data, cmd, 5);
         for i in 0..rec_data.len() {
@@ -367,7 +364,7 @@ fn composed_mas_recover_tiny_values_after_extreme_leaves_window() {
     let mama_cmd = "macdext.signal:1,0,10,0,2,7";
     let mama_node = parse(mama_cmd).unwrap();
     let mama_b = eval_batch(&mama_rec, mama_cmd);
-    let (_, mama_st, _) = exec::execute_with_states(&frame(mama_rec.clone()), &mama_node).unwrap();
+    let (_, mama_st, _) = exec::execute_with_states(&frame(mama_rec.clone()), &mama_node, Default::default()).unwrap();
     let mama_i = eval_incremental(&mama_rec, mama_cmd, 45);
     assert!(mama_b.last().unwrap().is_finite());
     let mama_st = mama_st.unwrap();
@@ -390,10 +387,7 @@ fn composed_mas_recover_tiny_values_after_extreme_leaves_window() {
     let clean_long: Vec<f64> = (0..volas_core::dataframe::ANCHOR_SPACING + 20)
         .map(|i| 100.0 + (i % 7) as f64)
         .collect();
-    let (_, _, _, anchors) = exec::execute_with_states_and_anchors(
-        &frame(clean_long),
-        &parse("macdext.signal:1,0,3,0,2,0").unwrap(),
-    )
+    let (_, _, _, anchors) = exec::execute_with_states_and_anchors(&frame(clean_long), &parse("macdext.signal:1,0,3,0,2,0").unwrap(), Default::default())
     .unwrap();
     assert!(!anchors.is_empty());
 
@@ -404,7 +398,7 @@ fn composed_mas_recover_tiny_values_after_extreme_leaves_window() {
 
     // State admission rejects tampered wide_ring words for finite smoothers and bad scale words for recursive ones.
     let dma_node = parse("dma.ama:1,3,2").unwrap();
-    let (_, dma_state, _) = exec::execute_with_states(&frame(data.clone()), &dma_node).unwrap();
+    let (_, dma_state, _) = exec::execute_with_states(&frame(data.clone()), &dma_node, Default::default()).unwrap();
     let dma_state = dma_state.unwrap();
     assert!(exec::admits_state(&dma_node, &dma_state));
     let klen = dma_state[0] as usize;
@@ -416,7 +410,7 @@ fn composed_mas_recover_tiny_values_after_extreme_leaves_window() {
     assert!(exec::execute_resume(&frame(ext_data), &dma_node, &bad_wide, data.len(), data.len() + 1, 0).unwrap().is_none());
 
     let rec_node = parse("macdext.signal:1,0,3,0,2,1").unwrap();
-    let (_, rec_state, _) = exec::execute_with_states(&frame(rec_data.clone()), &rec_node).unwrap();
+    let (_, rec_state, _) = exec::execute_with_states(&frame(rec_data.clone()), &rec_node, Default::default()).unwrap();
     let mut bad_scale = rec_state.unwrap();
     let rklen = bad_scale[0] as usize;
     bad_scale[6 + rklen - 1] = 99.0;
@@ -471,7 +465,7 @@ fn finite_ppo_and_bias_preserve_scaling_invariance_under_subnormal_cancellation_
         let last = base.len() - 1;
         let want = eval_batch(&scaled, cmd)[last];
         let got_batch = eval_batch(base, cmd)[last];
-        let (got_states, _, _) = exec::execute_with_states(&frame(base.clone()), &parse(cmd).unwrap()).unwrap();
+        let (got_states, _, _) = exec::execute_with_states(&frame(base.clone()), &parse(cmd).unwrap(), Default::default()).unwrap();
         let got_cached = got_states.as_f64().unwrap()[last];
         // Prepend one warm-up row so the head frame reaches full lookback and carries state
         // before stepping onto the cancellation / MIN_POSITIVE row.
@@ -502,7 +496,7 @@ fn finite_ppo_and_bias_preserve_scaling_invariance_under_subnormal_cancellation_
     for cmd in ["ppo:2,4,0", "bias:4", "ppo:2,4,2", "ppo:2,6,5", "ppo:1,1,0"] {
         let want = eval_batch(&seq_scaled, cmd);
         let got_b = eval_batch(&seq, cmd);
-        let (got_s, _, _) = exec::execute_with_states(&frame(seq.clone()), &parse(cmd).unwrap()).unwrap();
+        let (got_s, _, _) = exec::execute_with_states(&frame(seq.clone()), &parse(cmd).unwrap(), Default::default()).unwrap();
         let got_i = eval_incremental(&seq, cmd, 6);
         for row in 0..seq.len() {
             let w = want[row];
@@ -527,7 +521,7 @@ fn composite_step_declines_mama_shift_past_admitted_spread() {
     let mut xs = vec![-1.7e308; 45];
     xs.push(1.7e308); // row 45: line = 1.7e308 - (-1.7e308) = +inf -> triggers -10 shift
     let df_head = frame(xs[..45].to_vec());
-    let (_, state, _) = exec::execute_with_states(&df_head, &node).unwrap();
+    let (_, state, _) = exec::execute_with_states(&df_head, &node, Default::default()).unwrap();
     let mut state = state.expect("seeded macdext.signal MAMA state");
     let lf = volas_compute::raw::indicators::MaStage::new(1, 0).unwrap().state_len();
     let ls = volas_compute::raw::indicators::MaStage::new(10, 0).unwrap().state_len();

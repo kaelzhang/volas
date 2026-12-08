@@ -21,17 +21,28 @@ nan = float("nan")
 # --- float fillna / ffill / bfill (the original float path, still valid) ----
 
 def test_fillna_value_fills_float_columns():
-    d = DataFrame({"a": [1.0, nan, 3.0], "b": [nan, 5.0, 6.0]})
+    d = DataFrame({"a": [1.0, volas.NA, 3.0], "b": [volas.NA, 5.0, 6.0]})
     out = d.fillna(0.0)
     np.testing.assert_array_equal(out["a"].to_numpy(), [1, 0, 3])
     np.testing.assert_array_equal(out["b"].to_numpy(), [0, 5, 6])
+    for name in d.columns:
+        assert out[name].dtype == d[name].dtype
+        assert out[name].index.tolist() == d[name].index.tolist()
 
 
 def test_ffill_bfill_float_per_column():
-    d = DataFrame({"a": [nan, 2.0, nan], "b": [1.0, nan, nan]})
+    d = DataFrame({"a": [volas.NA, 2.0, volas.NA], "b": [1.0, volas.NA, volas.NA]})
     np.testing.assert_array_equal(d.ffill()["a"].to_numpy(), [nan, 2, 2])
     np.testing.assert_array_equal(d.ffill()["b"].to_numpy(), [1, 1, 1])
     np.testing.assert_array_equal(d.bfill()["a"].to_numpy(), [2, 2, nan])
+    assert d.ffill()["a"].iloc[0] is volas.NA
+    assert d.bfill()["a"].iloc[2] is volas.NA
+    source = DataFrame({"a": [nan, volas.NA, 1.0]})
+    forwarded = source.ffill()["a"]
+    assert np.isnan(forwarded.iloc[1]) and forwarded.notna().iloc[1]
+    filled = source.fillna(0)["a"]
+    assert np.isnan(filled.iloc[0]) and filled.notna().iloc[0]
+    assert filled.iloc[1] == 0
 
 
 def test_fillna_requires_a_value():

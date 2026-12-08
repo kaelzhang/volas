@@ -90,7 +90,7 @@ fn lead_uses_dtype_specific_missing_cells_for_columns_without_history() {
         vec![
             Column::i64(vec![4]),
             Column::f32(vec![0.25]),
-            Column::datetime(vec![42]),
+            Column::datetime(vec![42]).unwrap(),
             Column::str(vec!["é".into()]),
         ],
         None,

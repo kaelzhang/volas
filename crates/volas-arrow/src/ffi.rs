@@ -469,7 +469,7 @@ impl ArrowInput {
 
     /// The bytes an import taking an owned snapshot ([`ImportOptions::copy`]) retains.
     pub fn owned_bytes(&self) -> Result<u128, ArrowError> {
-        self.import_bytes(ImportOptions { copy: true, max_bytes: None }).map(|(_, retained)| retained)
+        self.import_bytes(ImportOptions { copy: true, ..ImportOptions::default() }).map(|(_, retained)| retained)
     }
 
     /// What importing the array under `options` takes: `(peak, retained)`. The peak
@@ -482,8 +482,8 @@ impl ArrowInput {
     /// The exact price of casting the imported column to `str`, read from the Arrow
     /// values as the import normalizes them; `None` for a text column, which that cast
     /// keeps.
-    pub fn text_cast_price(&self) -> Result<Option<TextCastPrice>, ArrowError> {
-        crate::import::text_cast_price(&self.0)
+    pub fn text_cast_price(&self, mode: volas_core::FloatNaNMode) -> Result<Option<TextCastPrice>, ArrowError> {
+        crate::import::text_cast_price(&self.0, mode)
     }
 
     /// Import the array, under the crate's ownership contract for `options.copy`.

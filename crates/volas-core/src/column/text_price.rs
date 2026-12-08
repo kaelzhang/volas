@@ -31,13 +31,7 @@ impl TextCastCell {
     /// Whether the cell is missing: written as no text under a cleared validity bit.
     #[inline]
     pub fn is_missing(self) -> bool {
-        match self {
-            Self::F64(x) => x.is_nan(),
-            Self::F32(x) => x.is_nan(),
-            Self::Datetime(ns) => ns == datetime::NAT,
-            Self::Missing => true,
-            Self::I64(_) | Self::I32(_) | Self::Bool(_) => false,
-        }
+        matches!(self, Self::Missing)
     }
 
     /// Write the cell's text into `out` (nothing for a missing cell).
@@ -126,20 +120,24 @@ impl Column {
     /// Visit the cells of a non-text column in row order as a cast to `str` reads
     /// them; `false` (nothing visited) for a text column, which a cast to `str` keeps.
     pub(crate) fn for_each_text_cell(&self, mut visit: impl FnMut(TextCastCell)) -> bool {
-        let masked = |valid: bool, cell: TextCastCell| if valid { cell } else { TextCastCell::Missing };
+        macro_rules! cells {
+            ($values:expr, $validity:expr, $variant:ident) => {
+                for row in 0..$values.len() {
+                    visit(if $validity.is_valid_in_bounds(row) {
+                        TextCastCell::$variant($values[row])
+                    } else {
+                        TextCastCell::Missing
+                    });
+                }
+            };
+        }
         match &self.data {
-            ColumnData::F64(v) => v.iter().for_each(|&x| visit(TextCastCell::F64(x))),
-            ColumnData::F32(v) => v.iter().for_each(|&x| visit(TextCastCell::F32(x))),
-            ColumnData::I64(v, val) => {
-                v.iter().enumerate().for_each(|(i, &x)| visit(masked(val.is_valid_in_bounds(i), TextCastCell::I64(x))));
-            }
-            ColumnData::I32(v, val) => {
-                v.iter().enumerate().for_each(|(i, &x)| visit(masked(val.is_valid_in_bounds(i), TextCastCell::I32(x))));
-            }
-            ColumnData::Bool(v, val) => {
-                v.iter().enumerate().for_each(|(i, &b)| visit(masked(val.is_valid_in_bounds(i), TextCastCell::Bool(b))));
-            }
-            ColumnData::Datetime(v) => v.iter().for_each(|&ns| visit(TextCastCell::Datetime(ns))),
+            ColumnData::F64(v, valid) => cells!(v, valid, F64),
+            ColumnData::F32(v, valid) => cells!(v, valid, F32),
+            ColumnData::I64(v, valid) => cells!(v, valid, I64),
+            ColumnData::I32(v, valid) => cells!(v, valid, I32),
+            ColumnData::Bool(v, valid) => cells!(v, valid, Bool),
+            ColumnData::Datetime(v, valid) => cells!(v, valid, Datetime),
             ColumnData::Str(..) => return false,
         }
         true

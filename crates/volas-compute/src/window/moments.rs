@@ -3,7 +3,7 @@
 //! own mean. An expired outlier cannot affect the summary of later windows.
 
 use super::{is_constant, win_start, try_window_center};
-use crate::missing::is_missing;
+use crate::missing::is_nan;
 use volas_numeric::moments;
 use volas_numeric::{SpillBudget, SpillExhausted};
 use volas_numeric::window::{read_kurt, SlidingPowerState};
@@ -17,18 +17,18 @@ fn direct<const KURTOSIS: bool>(
 ) -> Result<f64, SpillExhausted> {
     #[cfg(test)]
     super::tests::count_statistic_work(rows.len());
-    if crate::missing::any_missing(rows) {
+    if crate::missing::any_nan(rows) {
         present.clear();
-        present.extend(rows.iter().copied().filter(|&x| !is_missing(x)));
+        present.extend(rows.iter().copied().filter(|&x| !is_nan(x)));
         return direct_present::<KURTOSIS>(present, normalized, minimum, budget);
     }
     direct_present::<KURTOSIS>(rows, normalized, minimum, budget)
 }
 
-fn direct_present<const KURTOSIS: bool>(
+pub(super) fn direct_present<const KURTOSIS: bool>(
     rows: &[f64], normalized: &mut Vec<f64>, minimum: usize, budget: Option<&SpillBudget>,
 ) -> Result<f64, SpillExhausted> {
-    if rows.len() < minimum {
+    if rows.len() < minimum || rows.iter().any(|x| x.is_infinite()) {
         return Ok(f64::NAN);
     }
     if !KURTOSIS {
@@ -60,6 +60,7 @@ fn recover_kurt_direct(
     Ok(read(m2, higher))
 }
 
+#[cfg(test)]
 pub(super) fn slide<const KURTOSIS: bool>(data: &[f64], window: usize, minimum: usize) -> Vec<f64> {
     slide_into::<KURTOSIS>(
         data, window, minimum, Vec::with_capacity(data.len()), Vec::new(), Vec::new(), None,

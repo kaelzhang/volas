@@ -3,73 +3,36 @@
 //! reference to the object the module holds (see their classes), so both survive
 //! `pickle`, `copy.copy` and `copy.deepcopy` as the very same object.
 //!
-//! # Wire format (version 5)
-//!
-//! Every object reduces to `(volas_rs._unpickle, (state,))`, `state` a `dict` of
-//! builtins and NumPy arrays that always has:
-//!
-//! - `"format"`: the wire-format version, an `int` ([`FORMAT`]) — a reader refuses any
-//!   other version instead of guessing;
-//! - `"type"`: `"DataFrame"`, `"Series"`, `"Row"` or `"Timestamp"`.
-//!
-//! The parts, shared by the types:
-//!
-//! - a **column** is `(dtype, values, valid)`: the dtype name; a NumPy array of the
-//!   stored values (`datetime64[ns]` as its int64 nanoseconds, `str` as a list); and
-//!   `None` or a bool array, `False` where the cell is missing (int / bool / str);
-//! - an **index** is `{"kind", "name", ...}`: `"range"` (`start`, `len`),
-//!   `"integer_range"` (`start`, `step`, `len`), `"int64"`
-//!   (`labels`), `"str"` (`labels`) or `"datetime"` (`labels` int64 nanoseconds, `tz`);
-//! - a **zone** is `None` (naive), or its name (`"UTC"`, `"+08:00"`, an IANA key — the
-//!   reader resolves the key in its own timezone database).
-//!
-//! `Timestamp`: `ns`, `tz`. `Series`: `name`, `column`, `index`. `Row`: `names`,
-//! `columns`, `index` (its one row). `DataFrame`: `names`, `columns`, `index` (every
-//! row it holds, a windowed frame's hidden margin included), then what makes it
-//! continue exactly like the frame that was pickled:
-//!
-//! - `"volas"`: the version that wrote it. The states below are a version's own, so a
-//!   frame that carries cached columns is read only by the version that wrote it;
-//! - `"origin"`, `"stale_by_write"`, `"lead_rows"`, `"lead"` (`[(name, column)]`) and `"computed"` —
-//!   per cached directive column its `name` (the canonical directive, bound again on
-//!   reading), `valid_rows`, `since`, `first_present`, `state` (`(row, words)`),
-//!   `state_before_last`, `checkpoint` (`at`, `state`, `raw_rows`, `raw`) and `lost`: the core
-//!   frame's [`Continuation`];
-//! - `"time_frame"`: `None`, or `label`, `default`, `ohlcv_defaults` (a required bool),
-//!   `cumulators` (all effective assignments, including each OHLCV name when the
-//!   flag is true),
-//!   `open` (the open period's fine bars: `names`, `columns`, `index`) and
-//!   `refold_next`;
-//! - `"window"`: `None`, or `window`, `max_lookback` and `declared`.
+//! Every object reduces to `(volas_rs._unpickle, (state,))`. Its format tag,
+//! schema version and object type identify the current record. The column,
+//! index and continuation codecs are shared by all nested records.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::numpy_array::from_vec;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};
-use volas_core::{
-    Carried, Column, ColumnView, ComputedContinuation, Continuation, DataFrame, Index,
-    IndexKind, Series, Tz, Validity, VolasError,
-};
+use volas_core::{Column, ColumnView, Continuation, DataFrame, Index, IndexKind, Series, Tz, VolasError};
 
 use crate::pickle_admit::{
-    budgeted_str_items, budgeted_str_pairs, ColumnPlan, FramePlan, IndexPlan, PickleBudget,
+    budgeted_str_items, budgeted_str_pairs, ColumnPlan, FramePlan, IndexPlan, PickleBudget, RawSchemaPlan,
 };
-use crate::pickle_continuation::{admit_origin_range, ComputedPlan, LeadPlan};
+use crate::pickle_continuation::{
+    admit_origin_range, admits_carried, nan_policy_name, read_options, read_source_history,
+    write_computed, write_source_history, ComputedPlan, LeadPlan,
+};
 use crate::sequence::sequence_iter;
 #[allow(unused_imports)]
 use crate::*;
 
-/// The wire-format version this build writes and reads (see the module docs).
-pub(crate) const FORMAT: u32 = 5;
+/// Integrity markers for the current wire schema.
+const FORMAT: &str = "volas";
+const VERSION: u32 = 7;
 
-/// The version of volas that writes a pickle.
-const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// A pickle that is not what [`FORMAT`] describes.
 pub(crate) fn malformed(what: &str) -> PyErr {
-    PyValueError::new_err(format!("not a volas pickle of format {FORMAT}: {what}"))
+    PyValueError::new_err(format!("invalid volas pickle: {what}"))
 }
 
 /// The entry `key` of a pickled state.
@@ -81,6 +44,7 @@ pub(crate) fn entry<'py>(state: &Bound<'py, PyDict>, key: &str) -> PyResult<Boun
 fn state_of<'py>(py: Python<'py>, kind: &str) -> PyResult<Bound<'py, PyDict>> {
     let state = PyDict::new(py);
     state.set_item("format", FORMAT)?;
+    state.set_item("version", VERSION)?;
     state.set_item("type", kind)?;
     Ok(state)
 }
@@ -92,26 +56,22 @@ fn reduced<'py>(state: Bound<'py, PyDict>) -> PyResult<(Bound<'py, PyAny>, (Boun
 
 // --- the shared parts --------------------------------------------------------
 
-/// The validity of `n` cells as the wire carries it: `None` when every cell is present.
-fn valid_state(validity: &Validity, n: usize) -> Option<Vec<bool>> {
-    validity.has_nulls().then(|| (0..n).map(|i| validity.is_valid(i)).collect())
-}
-
+/// (dtype, payload, NA bitmap). Dense columns carry None; otherwise the bitmap
+/// is a 1-D NumPy bool array with true at each missing position.
 fn column_state<'py>(py: Python<'py>, column: &Column) -> PyResult<Bound<'py, PyAny>> {
-    let dense = Validity::dense();
-    let (values, validity): (Bound<'py, PyAny>, &Validity) = match column.view() {
-        ColumnView::F64(v) => (from_vec(py, v.to_vec())?.into_any(), &dense),
-        ColumnView::F32(v) => (from_vec(py, v.to_vec())?.into_any(), &dense),
-        ColumnView::Datetime(v) => (from_vec(py, v.to_vec())?.into_any(), &dense),
-        ColumnView::I64(v, valid) => (from_vec(py, v.to_vec())?.into_any(), valid),
-        ColumnView::I32(v, valid) => (from_vec(py, v.to_vec())?.into_any(), valid),
-        ColumnView::Bool(v, valid) => (from_vec(py, v.to_vec())?.into_any(), valid),
+    use crate::numpy_export::encoded;
+    let payload = match column.view() {
+        ColumnView::F64(v, valid) => from_vec(py, encoded(v, valid, 0.0))?.into_any(),
+        ColumnView::F32(v, valid) => from_vec(py, encoded(v, valid, 0.0))?.into_any(),
+        ColumnView::Datetime(v, valid) | ColumnView::I64(v, valid) => from_vec(py, encoded(v, valid, 0))?.into_any(),
+        ColumnView::I32(v, valid) => from_vec(py, encoded(v, valid, 0))?.into_any(),
+        ColumnView::Bool(v, valid) => from_vec(py, encoded(v, valid, false))?.into_any(),
         ColumnView::Str(v, valid) => {
-            (PyList::new(py, (0..v.len()).map(|i| v.get(i)))?.into_any(), valid)
+            PyList::new(py, (0..v.len()).map(|i| if valid.is_valid(i) { v.get(i) } else { "" }))?.into_any()
         }
     };
-    let valid = valid_state(validity, column.len()).map(|bits| from_vec(py, bits)).transpose()?;
-    Ok((column.dtype().name(), values, valid).into_pyobject(py)?.into_any())
+    let na = column.has_missing().then(|| from_vec(py, column.validity_mask(false))).transpose()?;
+    Ok((column.dtype().name(), payload, na).into_pyobject(py)?.into_any())
 }
 
 fn tz_state(tz: &Tz) -> Option<String> {
@@ -167,12 +127,12 @@ fn frame_state(state: &Bound<'_, PyDict>, frame: &DataFrame) -> PyResult<()> {
     state.set_item("index", index_state(py, frame.index())?)
 }
 
-fn named_columns<'py>(py: Python<'py>, columns: &[(String, Column)]) -> PyResult<Vec<(String, Bound<'py, PyAny>)>> {
+pub(crate) fn named_columns<'py>(py: Python<'py>, columns: &[(String, Column)]) -> PyResult<Vec<(String, Bound<'py, PyAny>)>> {
     columns.iter().map(|(name, column)| Ok((name.clone(), column_state(py, column)?))).collect()
 }
 
 /// An error a frame keeps (why a history has no checkpoint) as `(kind, message)`.
-fn error_state(error: &VolasError) -> (&'static str, String) {
+pub(crate) fn error_state(error: &VolasError) -> (&'static str, String) {
     match error {
         VolasError::ColumnNotFound(m) => ("column", m.clone()),
         VolasError::DType(m) => ("dtype", m.clone()),
@@ -241,35 +201,6 @@ fn error_from_state((kind, message): (String, String)) -> PyResult<VolasError> {
     Ok(ErrorKind::parse(&kind)?.into_error(message))
 }
 
-fn computed_state<'py>(
-    py: Python<'py>, column: ComputedContinuation, checkpoint_words: Option<Vec<f64>>,
-) -> PyResult<Bound<'py, PyDict>> {
-    let state = PyDict::new(py);
-    state.set_item("name", &column.name)?;
-    state.set_item("valid_rows", column.valid_rows)?;
-    state.set_item("since", column.since)?;
-    state.set_item("first_present", column.first_present)?;
-    let state_pair = column.state.map(|(at, words)| Ok::<_, PyErr>((at, from_vec(py, words)?))).transpose()?;
-    state.set_item("state", state_pair)?;
-    let before_last = column.state_before_last.map(|words| from_vec(py, words)).transpose()?;
-    state.set_item("state_before_last", before_last)?;
-    let checkpoint = match &column.checkpoint {
-        Some(point) => {
-            let held = PyDict::new(py);
-            held.set_item("at", point.at)?;
-            let point_state = checkpoint_words.map(|words| from_vec(py, words)).transpose()?;
-            held.set_item("state", point_state)?;
-            held.set_item("raw_rows", point.raw_rows)?;
-            held.set_item("raw", named_columns(py, &point.raw)?)?;
-            Some(held)
-        }
-        None => None,
-    };
-    state.set_item("checkpoint", checkpoint)?;
-    state.set_item("lost", column.lost.as_ref().map(error_state))?;
-    Ok(state)
-}
-
 // --- DataFrame ---------------------------------------------------------------
 
 /// The directive cached column `name` (holding `held` values, when the frame has it)
@@ -277,7 +208,12 @@ fn computed_state<'py>(
 /// refresh of it continues. The name is the canonical spelling of that directive, so it
 /// binds to itself, and the column holds the dtype the directive's rows have over those
 /// columns (its rows over none of them say which); anything else is not a frame's own.
-fn rebind(empty: &DataFrame, name: &str, held: Option<volas_core::DType>) -> PyResult<(volas_core::Directive, volas_core::Reach)> {
+fn rebind(
+    empty: &DataFrame,
+    name: &str,
+    held: Option<volas_core::DType>,
+    options: volas_core::IndicatorOptions,
+) -> PyResult<(volas_core::Directive, volas_core::Reach, Arc<str>)> {
     let parsed = volas_directive::parse(name).map_err(directive_err)?;
     let bound = PyDataFrame::bind(empty, &parsed, name)?;
     if matches!(bound.node(), volas_directive::types::Node::Data(_))
@@ -285,12 +221,15 @@ fn rebind(empty: &DataFrame, name: &str, held: Option<volas_core::DType>) -> PyR
     {
         return Err(malformed(&format!("the cached column {name:?} is not the directive of that name")));
     }
-    let computes = volas_directive::exec::execute(empty, &bound).map_err(value_err)?.dtype();
+    let computes = volas_directive::exec::execute(empty, &bound, options).map_err(value_err)?.dtype();
     if let Some(held) = held.filter(|&held| held != computes) {
         return Err(malformed(&format!("the cached column {name:?} holds {held} values, not the {computes} values its directive computes")));
     }
     let reach = volas_directive::lookback::reach(&bound);
-    Ok((std::sync::Arc::new(bound), reach))
+    let key = volas_directive::exec::checkpoint_key(&bound, |name| {
+        empty.column(name).ok().map(Column::dtype)
+    }).map_err(pyerr)?;
+    Ok((Arc::new(bound), reach, key))
 }
 
 fn pickle_column_bytes(column: &Column) -> u128 {
@@ -324,11 +263,8 @@ fn pickle_checkpoint_words(
     let count = continuation.computed.len();
     let mut bytes = count as u128 * size_of::<Option<Vec<f64>>>() as u128;
     for c in &continuation.computed {
-        if let Some((_, words)) = &c.state {
-            resident = resident.saturating_add(words.capacity() as u128 * 8);
-        }
-        if let Some(words) = &c.state_before_last {
-            resident = resident.saturating_add(words.capacity() as u128 * 8);
+        for state in c.state.iter().chain(&c.state_before_last) {
+            resident = resident.saturating_add(state.words.capacity() as u128 * 8);
         }
         if let Some(cp) = &c.checkpoint {
             if let Some(words) = &cp.state {
@@ -366,26 +302,40 @@ fn pickle_checkpoint_words(
 impl PyDataFrame {
     fn pickle_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let continuation = self.inner.continuation().map_err(pyerr)?;
+        if !continuation.computed.is_empty() {
+            let empty = self.inner.derive_data(0, 0, volas_core::Derivation::NewSeries).map_err(pyerr)?;
+            for column in &continuation.computed {
+                let name = &column.name;
+                let held = self.inner.column(name).map_err(pyerr)?.dtype();
+                let (_, _, key) = rebind(&empty, name, Some(held), column.options)?;
+                if key != column.binding_key {
+                    return Err(malformed(&format!("the cached column {name:?} has a mismatched binding key")));
+                }
+            }
+        }
         let open_bars = self.tf.as_ref().and_then(|tf| tf.carried().2);
         let checkpoint_words = pickle_checkpoint_words(&self.inner, &continuation, open_bars)?;
-        let Continuation { origin, stale_by_write, lead_rows, lead, computed } = continuation;
+        let Continuation { origin, stale_by_write, lead_rows, lead, computed, source_history } = continuation;
         let state = state_of(py, "DataFrame")?;
-        state.set_item("volas", VERSION)?;
         frame_state(&state, &self.inner)?;
         state.set_item("origin", origin)?;
         state.set_item("stale_by_write", stale_by_write)?;
         state.set_item("lead_rows", lead_rows)?;
         state.set_item("lead", named_columns(py, &lead)?)?;
-        state.set_item("computed", computed.into_iter().zip(checkpoint_words).map(|(column, checkpoint)| computed_state(py, column, checkpoint)).collect::<PyResult<Vec<_>>>()?)?;
+        state.set_item("source_history", write_source_history(py, &source_history)?)?;
+        state.set_item("computed", computed.into_iter().zip(checkpoint_words).map(|(column, checkpoint)| write_computed(py, column, checkpoint)).collect::<PyResult<Vec<_>>>()?)?;
         let time_frame = match &self.tf {
             Some(tf) => {
-                let (frame, cumulators, open, refold_next) = tf.carried();
-                let (default, ohlcv_defaults, by_name) = cumulators.assignments();
+                let (frame, cumulators, open, refold_next, empty_raw_seed) = tf.carried();
+                let volas_time::AggSpecSnapshot { default, ohlcv_defaults, by_name, options } = cumulators.assignments();
                 let held = PyDict::new(py);
                 held.set_item("label", frame.label())?;
                 held.set_item("default", default.name())?;
                 held.set_item("ohlcv_defaults", ohlcv_defaults)?;
-                held.set_item("cumulators", by_name.into_iter().map(|(name, agg)| (name, agg.name())).collect::<Vec<_>>())?;
+                held.set_item("by_name", by_name.into_iter().map(|(name, agg)| (name, agg.name())).collect::<Vec<_>>())?;
+                held.set_item("skipna", options.skipna)?;
+                held.set_item("min_count", options.min_count)?;
+                held.set_item("nan_policy", nan_policy_name(options.nan_policy))?;
                 let bars = match open {
                     Some(bars) => {
                         let open = PyDict::new(py);
@@ -396,6 +346,12 @@ impl PyDataFrame {
                 };
                 held.set_item("open", bars)?;
                 held.set_item("refold_next", refold_next)?;
+                if self.inner.height() == 0 {
+                    let seed = empty_raw_seed.ok_or_else(|| malformed("empty time frame has no raw_schema"))?;
+                    let raw_schema = seed.names().iter().zip(seed.columns())
+                        .map(|(name, column)| (name.as_str(), column.dtype().name()));
+                    held.set_item("raw_schema", PyList::new(py, raw_schema)?)?;
+                }
                 Some(held)
             }
             None => None,
@@ -419,8 +375,6 @@ impl PyDataFrame {
         // Phase 1: admit every structure, invariant and cumulative byte budget before
         // copying or allocating any payload buffer.
         let frame_plan = FramePlan::admit(state, None, budget)?;
-        let written_py: Bound<'_, PyString> = entry(state, "volas")?.extract()?;
-        let written = written_py.to_str()?;
         let mut raw_computed = Vec::new();
         let mut computed_names = HashSet::new();
         for item in sequence_iter(&entry(state, "computed")?)? {
@@ -438,15 +392,6 @@ impl PyDataFrame {
             budget.charge(1, entry_bytes, "computed columns")?;
             computed_names.insert(name.clone());
             raw_computed.push((name, dict));
-        }
-        if !raw_computed.is_empty() && written != VERSION {
-            let names = raw_computed.iter().map(|(n, _)| format!("'{n}'")).collect::<Vec<_>>().join(", ");
-            return Err(PyValueError::new_err(format!(
-                "this pickled DataFrame was written by volas {written} and this is volas {VERSION}: \
-                 its cached directive columns [{names}] carry state only the writing version reads. \
-                 Re-create them here: in volas {written}, pickle the frame without them \
-                 (df.drop([{names}], axis=1)), then load it and compute them again."
-            )));
         }
         let data_names: Vec<String> = frame_plan
             .names()
@@ -476,6 +421,11 @@ impl PyDataFrame {
         let origin: usize = entry(state, "origin")?.extract()?;
         let stale_by_write: bool = entry(state, "stale_by_write")?.extract()?;
         let lead_rows: usize = entry(state, "lead_rows")?.extract()?;
+        let held_end = admit_origin_range(origin, height, !raw_computed.is_empty())?;
+        let retained_start = origin.checked_sub(lead_rows).ok_or_else(|| {
+            malformed("the lead starts before the source history")
+        })?;
+        let source_history = read_source_history(&entry(state, "source_history")?, retained_start..held_end, budget)?;
         let computed_dtypes: Vec<volas_core::DType> = raw_computed
             .iter()
             .map(|(n, _)| frame_plan.dtype_of(n).expect("computed column exists"))
@@ -485,18 +435,19 @@ impl PyDataFrame {
             &entry(state, "lead")?,
             origin,
             lead_rows,
-            &mut history_dtypes,
+            &history_dtypes,
             &computed_dtypes,
             budget,
         )?;
-        let held_end = admit_origin_range(origin, height, !raw_computed.is_empty())?;
         let mut bound = HashMap::with_capacity(raw_computed.len());
         let mut computed_plans = Vec::with_capacity(raw_computed.len());
         for (name, dict) in raw_computed {
-            let (directive, reach) = rebind(&empty, &name, frame_plan.dtype_of(&name))?;
+            let options = read_options(&entry(&dict, "options")?)?;
+            let (directive, reach, key) = rebind(&empty, &name, frame_plan.dtype_of(&name), options)?;
             let node = directive.downcast_ref::<volas_directive::Ast>().expect("bound by rebind");
             let col = ComputedPlan::admit(
-                &dict, name.clone(), node, height, origin, held_end, &mut history_dtypes, budget,
+                &dict, name.clone(), node, &key, options, height, origin, held_end, &source_history,
+                &mut history_dtypes, budget,
             )?;
             bound.insert(name, (directive, reach));
             computed_plans.push(col);
@@ -505,8 +456,13 @@ impl PyDataFrame {
             held if held.is_none() => None,
             held => {
                 let held = held.cast::<PyDict>()?;
+                let raw_schema = if height == 0 { Some(entry(held, "raw_schema")?) } else { None };
+                let fields = if raw_schema.is_some() { 10 } else { 9 };
+                if held.len() != fields {
+                    return Err(malformed("invalid time frame record fields"));
+                }
                 let agg = |name: &str| volas_time::Agg::from_name(name).map_err(pyerr);
-                let raw_pairs = budgeted_str_pairs(&entry(held, "cumulators")?, "cumulators", budget)?;
+                let raw_pairs = budgeted_str_pairs(&entry(held, "by_name")?, "cumulators", budget)?;
                 let mut seen = HashSet::with_capacity(raw_pairs.len());
                 let mut by_name = Vec::with_capacity(raw_pairs.len());
                 for (col_py, agg_py) in &raw_pairs {
@@ -521,9 +477,16 @@ impl PyDataFrame {
                 }
                 let default_py: Bound<'_, PyString> = entry(held, "default")?.extract()?;
                 let ohlcv_defaults = entry(held, "ohlcv_defaults")?.extract()?;
-                let cumulators = volas_time::AggSpec::from_assignments((
-                    agg(default_py.to_str()?)?, ohlcv_defaults, by_name,
-                )).map_err(pyerr)?;
+                let cumulators = volas_time::AggSpec::from_assignments(volas_time::AggSpecSnapshot {
+                    default: agg(default_py.to_str()?)?,
+                    ohlcv_defaults,
+                    by_name,
+                    options: volas_core::ReductionOptions {
+                        skipna: entry(held, "skipna")?.extract()?,
+                        min_count: entry(held, "min_count")?.extract()?,
+                        nan_policy: crate::reduction::nan_policy(entry(held, "nan_policy")?.extract::<&str>()?)?,
+                    },
+                }).map_err(pyerr)?;
                 let label_py: Bound<'_, PyString> = entry(held, "label")?.extract()?;
                 let tf_frame = volas_time::TimeFrame::from_label(label_py.to_str()?).map_err(pyerr)?;
                 let refold_next: bool = entry(held, "refold_next")?.extract()?;
@@ -538,8 +501,11 @@ impl PyDataFrame {
                 )?;
                 let open_plan = if has_open {
                     let tz = main_tz.expect("admit_restored_header required a strict DatetimeIndex");
+                    let tf = TfState::from_cumulated(tf_frame, cumulators.clone(), None, None, None);
                     Some(FramePlan::admit_open(
                         open_obj.cast::<PyDict>()?,
+                        &tf,
+                        &cumulators,
                         &data_names,
                         &data_dtypes_vec,
                         tz,
@@ -550,7 +516,10 @@ impl PyDataFrame {
                 } else {
                     None
                 };
-                Some((tf_frame, cumulators, open_plan, refold_next))
+                let raw_schema = raw_schema.as_ref()
+                    .map(|raw| RawSchemaPlan::admit(raw, &data_names, budget))
+                    .transpose()?;
+                Some((tf_frame, cumulators, open_plan, refold_next, raw_schema))
             }
         };
         let window = match entry(state, "window")? {
@@ -588,7 +557,12 @@ impl PyDataFrame {
             .into_iter()
             .map(ComputedPlan::materialize)
             .collect::<PyResult<Vec<_>>>()?;
-        let continuation = Continuation { origin, stale_by_write, lead_rows, lead, computed };
+        let tf_materialized = tf_plan.map(|(time_frame, spec, open, refold_next, raw_schema)| {
+            let open = open.map(FramePlan::materialize).transpose()?;
+            let raw_seed = raw_schema.map(|raw| raw.materialize(data_names, frame.index())).transpose()?;
+            Ok::<_, PyErr>((time_frame, spec, open, refold_next, raw_seed))
+        }).transpose()?;
+        let continuation = Continuation { origin, stale_by_write, lead_rows, lead, computed, source_history };
         let inner = frame
             .with_continuation(
                 continuation,
@@ -598,19 +572,15 @@ impl PyDataFrame {
                 },
                 |directive, carried| {
                     let node = directive.downcast_ref::<volas_directive::Ast>().expect("bound by rebind");
-                    match carried {
-                        Carried::State(words) => volas_directive::exec::admits_state(node, words),
-                        Carried::Checkpoint(point) => volas_directive::exec::admits_checkpoint(node, point),
-                    }
+                    admits_carried(node, carried)
                 },
             )
             .map_err(pyerr)?;
         PyDataFrame::validate_schema(&inner)?;
-        let tf = match tf_plan {
+        let tf = match tf_materialized {
             None => None,
-            Some((tf_frame, cumulators, open_plan, refold_next)) => {
-                let open = open_plan.map(FramePlan::materialize).transpose()?;
-                Some(Box::new(TfState::restored(&inner, tf_frame, cumulators, open, refold_next)?))
+            Some((tf_frame, cumulators, open, refold_next, raw_seed)) => {
+                Some(Box::new(TfState::restored(&inner, tf_frame, cumulators, open, refold_next, raw_seed)?))
             }
         };
         Ok(Self::from_parts(inner, tf, window))
@@ -636,14 +606,6 @@ impl PyDataFrame {
     /// continuation, its time-frame and window state — read back by `_unpickle` as a
     /// frame that continues exactly like `df.copy()`.
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyDict>,))> {
-        // a cached column that would not bind again must fail here, not on reading
-        let empty = self
-            .inner
-            .derive_data(0, 0, volas_core::Derivation::NewSeries)
-            .map_err(pyerr)?;
-        for name in self.inner.names().iter().filter(|n| self.inner.is_computed(n)) {
-            rebind(&empty, name, self.inner.column(name).ok().map(|column| column.dtype()))?;
-        }
         reduced(self.pickle_state(py)?)
     }
 }
@@ -714,15 +676,24 @@ impl PyTimestamp {
 /// reader of every `__reduce__` above. Not for direct use.
 #[pyfunction]
 pub(crate) fn _unpickle(py: Python<'_>, state: &Bound<'_, PyDict>) -> PyResult<Py<PyAny>> {
-    let format: u32 = entry(state, "format")?.extract()?;
-    if format != FORMAT {
-        return Err(PyValueError::new_err(format!(
-            "this volas pickle is of format {format}; volas {VERSION} reads format {FORMAT} only"
-        )));
+    let format = entry(state, "format")?;
+    let version = entry(state, "version")?;
+    if format.extract::<&str>().ok() != Some(FORMAT) || version.extract::<u32>().ok() != Some(VERSION) {
+        return Err(malformed("format or schema version does not match"));
     }
     let kind_py: Bound<'_, PyString> = entry(state, "type")?.extract()?;
+    let kind = kind_py.to_str()?;
+    let expected = match kind {
+        "DataFrame" => 14,
+        "Series" | "Row" => 6,
+        "Timestamp" => 5,
+        other => return Err(malformed(&format!("type {other:?}"))),
+    };
+    if state.len() != expected {
+        return Err(malformed("invalid object record fields"));
+    }
     let mut budget = PickleBudget::new();
-    match kind_py.to_str()? {
+    match kind {
         "DataFrame" => Ok(Py::new(py, PyDataFrame::from_pickle_state(state, &mut budget)?)?.into_any()),
         "Series" => {
             let name_py: Option<Bound<'_, PyString>> = entry(state, "name")?.extract()?;
@@ -750,7 +721,7 @@ pub(crate) fn _unpickle(py: Python<'_>, state: &Bound<'_, PyDict>) -> PyResult<P
             let ns = volas_core::datetime::instant(Some(ns)).map_err(pyerr)?;
             Ok(Py::new(py, PyTimestamp { ns, tz: tz_from_state(py, &entry(state, "tz")?)? })?.into_any())
         }
-        other => Err(malformed(&format!("type {other:?}"))),
+        _ => unreachable!(),
     }
 }
 
@@ -791,7 +762,7 @@ mod tests {
                 None,
             )
             .unwrap();
-            let err = rebind(&empty, "ma:2", Some(volas_core::DType::F64)).unwrap_err();
+            let err = rebind(&empty, "ma:2", Some(volas_core::DType::F64), volas_core::IndicatorOptions::default()).unwrap_err();
             assert!(err.to_string().contains("the cached column \"ma:2\" is not the directive of that name"));
         });
     }

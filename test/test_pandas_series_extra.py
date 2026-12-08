@@ -28,17 +28,24 @@ def test_shape_is_one_tuple():
 # --- fillna / ffill / bfill -------------------------------------------------
 
 def test_fillna_value():
-    np.testing.assert_array_equal(_s([3.0, nan, 1.0]).fillna(0.0).to_numpy(), [3, 0, 1])
+    np.testing.assert_array_equal(_s([3.0, volas.NA, 1.0]).fillna(0.0).to_numpy(), [3, 0, 1])
 
 
 def test_ffill():
-    src = [nan, 3.0, nan, nan, 1.0]
+    src = [volas.NA, 3.0, volas.NA, volas.NA, 1.0]
     np.testing.assert_array_equal(_s(src).ffill().to_numpy(), [nan, 3, 3, 3, 1])
+    out = _s([1.0, nan, volas.NA, 3.0]).ffill()
+    assert out.notna().to_list() == [True] * 4
+    assert out.isnan().to_list() == [False, True, True, False]
 
 
 def test_bfill():
-    src = [3.0, nan, nan, 1.0, nan]
+    src = [3.0, volas.NA, volas.NA, 1.0, volas.NA]
     np.testing.assert_array_equal(_s(src).bfill().to_numpy(), [3, 1, 1, 1, nan])
+    out = _s([1.0, nan, volas.NA, 3.0]).bfill()
+    assert out.notna().to_list() == [True] * 4
+    assert out.isnan().to_list() == [False, True, False, False]
+    assert out.iloc[2] == 3.0
 
 
 def test_fillna_requires_a_value():
@@ -60,11 +67,11 @@ def test_astype_numeric():
 
 
 def test_astype_int_with_non_finite_raises():
-    # pandas raises IntCastingNaNError; volas raises rather than silently NaN->0 / inf->i64::MAX
-    with pytest.raises(ValueError):
+    with pytest.raises(TypeError, match="NaN"):
         _s([1.0, nan, 3.0]).astype("int64")
-    with pytest.raises(ValueError):
+    with pytest.raises(OverflowError, match="int64"):
         _s([1.0, float("inf"), 3.0]).astype("int64")
+    assert _s([1.0, volas.NA, 3.0]).astype("int64").to_list() == [1, volas.NA, 3]
 
 
 def test_astype_string_to_datetime():
@@ -84,31 +91,45 @@ def test_astype_epoch_int_to_datetime():
 
 # --- cumsum / round / abs / clip --------------------------------------------
 
-def test_cumsum_skips_nan_in_place():
-    np.testing.assert_array_equal(_s([1.0, nan, 2.0, 3.0]).cumsum().to_numpy(), [1, nan, 3, 6])
+def test_cumsum_keeps_na_and_respects_nan_policy():
+    assert _s([1.0, volas.NA, 2.0, 3.0]).cumsum().to_list() == [1.0, volas.NA, 3.0, 6.0]
+    source = _s([1.0, nan, 3.0])
+    propagated = source.cumsum()
+    assert propagated.notna().to_list() == [True, True, True]
+    assert propagated.isnan().to_list() == [False, True, True]
+    assert source.cumsum(nan_policy="omit").to_list() == [1.0, volas.NA, 4.0]
 
 
-def test_cummax_cummin_cumprod_skip_nan():
-    np.testing.assert_array_equal(_s([1.0, nan, 2.0, 4.0]).cummax().to_numpy(), [1, nan, 2, 4])
-    np.testing.assert_array_equal(_s([3.0, nan, 1.0, 2.0]).cummin().to_numpy(), [3, nan, 1, 1])
-    np.testing.assert_array_equal(_s([1.0, nan, 2.0, 4.0]).cumprod().to_numpy(), [1, nan, 2, 8])
+@pytest.mark.parametrize("op,first,second,third,last", [
+    ("cummax", 1.0, 2.0, 4.0, 4.0),
+    ("cummin", 3.0, 1.0, 2.0, 1.0),
+    ("cumprod", 1.0, 2.0, 4.0, 8.0),
+])
+def test_other_cumulative_reductions_keep_na_and_respect_nan_policy(op, first, second, third, last):
+    expected = [first, volas.NA, second, last]
+    assert getattr(_s([first, volas.NA, second, third]), op)().to_list() == expected
+    method = getattr(_s([first, nan, second, third]), op)
+    assert method(nan_policy="omit").to_list() == expected
+    assert method().isnan().to_list() == [False, True, True, True]
+    assert method().notna().to_list() == [True] * 4
 
 
-def test_prod_skips_nan_and_empty_is_one():
-    assert _s([1.0, nan, 2.0, 3.0]).prod() == 6.0
-    assert _s([nan, nan]).prod() == 1.0   # all-NaN -> 1.0 (pandas)
-    assert _s([]).prod() == 1.0           # empty -> 1.0
+def test_prod_skips_na_and_empty_identity_requires_zero_minimum():
+    assert _s([1.0, volas.NA, 2.0, 3.0]).prod() == 6.0
+    assert np.isnan(_s([nan, nan]).prod())
+    for source in (_s([volas.NA, volas.NA]), _s([])):
+        assert source.prod() is volas.NA
+        assert source.prod(min_count=0) == 1.0
 
 
 def test_sem_skew_kurt_match_pandas():
-    import math
     s = _s([2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0])  # values cross-checked vs pandas 3.0
     assert abs(s.sem() - 0.7559289460184544) < 1e-9
     assert abs(s.skew() - 0.8184875533567997) < 1e-9
     assert abs(s.kurt() - 0.9406250000000004) < 1e-9
-    assert math.isnan(_s([1.0]).sem())          # n < 2
-    assert math.isnan(_s([1.0, 2.0]).skew())    # n < 3
-    assert math.isnan(_s([1.0, 2.0, 3.0]).kurt())  # n < 4
+    assert _s([1.0]).sem() is volas.NA
+    assert _s([1.0, 2.0]).skew() is volas.NA
+    assert _s([1.0, 2.0, 3.0]).kurt() is volas.NA
 
 
 def test_rank_methods_and_pct():
@@ -118,6 +139,13 @@ def test_rank_methods_and_pct():
     np.testing.assert_array_equal(_s(src).rank(method="dense").to_numpy(), [3, 1, 1, 2, nan])
     np.testing.assert_array_equal(_s(src).rank(ascending=False).to_numpy(), [1, 3.5, 3.5, 2, nan])
     np.testing.assert_array_equal(_s(src).rank(pct=True).to_numpy(), [1.0, 0.375, 0.375, 0.75, nan])
+    series = _s([3.0, volas.NA, nan, 1.0])
+    rank = series.rank()
+    assert rank.iloc[0] == 2 and rank.iloc[1] is volas.NA and rank.iloc[3] == 1
+    assert rank.notna().to_list() == [True, False, True, True]
+    assert rank.isnan().to_list() == [False, False, True, False]
+    with pytest.raises(TypeError):
+        series.rank(na_option="keep")
 
 
 def test_rank_unknown_method_raises():
@@ -126,12 +154,13 @@ def test_rank_unknown_method_raises():
 
 
 def test_describe_index_and_values():
-    d = _s([1.0, 2.0, nan, 4.0, 5.0]).describe()
+    d = _s([1.0, 2.0, volas.NA, 4.0, 5.0]).describe()
     assert list(np.asarray(d.index)) == ["count", "mean", "std", "min", "25%", "50%", "75%", "max"]
     np.testing.assert_allclose(
         np.asarray(d.to_numpy(), float),
         [4.0, 3.0, 1.8257418583505538, 1.0, 1.75, 3.0, 4.25, 5.0],
     )
+    assert _s([3.0, volas.NA, nan, 1.0]).describe().iloc[0] == 3.0
 
 
 def test_corr_cov_positional_pairwise():
@@ -139,8 +168,15 @@ def test_corr_cov_positional_pairwise():
     b = _s([1.0, 2.0, 3.0, 5.0])
     assert abs(a.corr(b) - 0.9827076298239906) < 1e-9
     assert abs(a.cov(b) - 2.1666666666666665) < 1e-9
-    # NaN pairs dropped: drops index 1 -> corr([1,3],[1,3]) == 1
-    assert abs(_s([1.0, nan, 3.0]).corr(_s([1.0, 5.0, 3.0])) - 1.0) < 1e-9
+    right = _s([1.0, 5.0, 3.0])
+    assert abs(_s([1.0, volas.NA, 3.0]).corr(right) - 1.0) < 1e-9
+    left = _s([1.0, nan, 3.0])
+    assert np.isnan(left.corr(right)) and np.isnan(left.cov(right))
+    assert abs(left.corr(right, nan_policy="omit") - 1.0) < 1e-9
+    assert left.cov(right, nan_policy="omit") == 2.0
+    for reduce in (left.corr, left.cov):
+        with pytest.raises(ValueError, match="NaN"):
+            reduce(right, nan_policy="raise")
 
 
 def test_round_default_and_decimals_and_negative():
@@ -174,12 +210,12 @@ def test_quantile_matches_pandas_linear(q):
     assert _s(data).quantile(q) == pytest.approx(pd.Series(data).quantile(q))
 
 
-def test_quantile_skips_nan():
-    assert _s([1.0, nan, 3.0]).quantile(0.5) == 2.0
+def test_quantile_skips_na():
+    assert _s([1.0, volas.NA, 3.0]).quantile(0.5) == 2.0
 
 
-def test_quantile_empty_is_nan():
-    assert np.isnan(_s([nan, nan]).quantile(0.5))
+def test_quantile_empty_is_na():
+    assert _s([volas.NA, volas.NA]).quantile(0.5) is volas.NA
 
 
 def test_quantile_out_of_range_raises():
@@ -194,8 +230,9 @@ def test_idxmax_idxmin_rangeindex():
     assert _s([3.0, 1.0, 5.0, 2.0]).idxmin() == 1
 
 
-def test_idxmax_skips_nan_and_takes_first_max():
-    assert _s([nan, 5.0, 5.0, 1.0]).idxmax() == 1  # first occurrence
+def test_idxmax_skips_na_and_takes_first_max():
+    assert _s([volas.NA, 5.0, 5.0, 1.0]).idxmax() == 1
+    assert _s([nan, 5.0, 5.0, 1.0]).idxmax() is volas.NA
 
 
 def test_idxmax_returns_datetime_label():
@@ -210,8 +247,7 @@ def test_idxmax_returns_datetime_label():
     assert (label == "2020-01-02 00:00:00") is False   # a string is not an instant (pandas)
 
 
-def test_idxmax_all_nan_raises():
-    with pytest.raises(ValueError, match="all NA"):
-        _s([nan, nan]).idxmax()
-    with pytest.raises(ValueError, match="all NA"):
-        _s([nan, nan]).idxmin()
+def test_idxmax_and_idxmin_all_missing():
+    for source in (_s([nan, nan]), _s([volas.NA, volas.NA])):
+        assert source.idxmax() is volas.NA
+        assert source.idxmin() is volas.NA

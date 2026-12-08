@@ -52,7 +52,7 @@ fn a_directive_at_the_budget_runs_every_walk() {
             let ast = parse(&d).unwrap();
             assert!(!stringify(&*ast).is_empty());
             let _ = lookback(&ast);
-            execute(&df, &ast).unwrap();
+            execute(&df, &ast, Default::default()).unwrap();
             drop(parse_cst(&d).unwrap());
         }
     });

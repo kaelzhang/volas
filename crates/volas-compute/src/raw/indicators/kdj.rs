@@ -3,7 +3,6 @@
 
 
 use super::oscillators::rsv_value;
-use crate::missing;
 use crate::raw::kernels::{self, canonical_zero};
 use crate::raw::smoothing::{self, Weighted};
 
@@ -21,8 +20,8 @@ fn kdj_rsv(high: &[f64], low: &[f64], close: &[f64], period_rsv: usize) -> Vec<f
     for i in 0..warm {
         // A partial window: NaN marks a previously missing input; ±inf are
         // extrema identities until a real input replaces them.
-        hh = if hh.is_nan() || missing::is_missing(high[i]) { f64::NAN } else { hh.max(high[i]) };
-        ll = if ll.is_nan() || missing::is_missing(low[i]) { f64::NAN } else { ll.min(low[i]) };
+        hh = if hh.is_nan() || high[i].is_nan() { f64::NAN } else { hh.max(high[i]) };
+        ll = if ll.is_nan() || low[i].is_nan() { f64::NAN } else { ll.min(low[i]) };
         rsv[i] = rsv_value(close[i], canonical_zero(hh), canonical_zero(ll));
     }
     for ((h, &l), &c) in rsv[warm..n].iter_mut().zip(&llv[warm..n]).zip(&close[warm..]) {
@@ -76,12 +75,12 @@ pub fn kdj_j(
     let k = kernels::ewma_with_init(&rsv, period_k, init);
     let d = kernels::ewma_with_init(&k, period_d, init);
     let mut out = k;
-    for (k, d) in out.iter_mut().zip(d) { *k = j_value(*k, d); }
+    for (k, d) in out.iter_mut().zip(d) { *k = kdj_j_value(*k, d); }
     out
 }
 
 #[inline(always)]
-fn j_value(k: f64, d: f64) -> f64 {
+pub(crate) fn kdj_j_value(k: f64, d: f64) -> f64 {
     let project = |[k, d]: [f64; 2]| 3.0 * k - 2.0 * d;
     let value = project([k, d]);
     if value.is_finite() { value } else { volas_numeric::scale::widened([k, d], 1, project) }
@@ -189,7 +188,7 @@ fn smooth_tail(
                 k_prev = smooth(k_weight, k_prev, r);
                 d_prev = smooth(d_weight, d_prev, k_prev);
                 out.push(if is_j {
-                    j_value(k_prev, d_prev)
+                    kdj_j_value(k_prev, d_prev)
                 } else {
                     d_prev
                 });

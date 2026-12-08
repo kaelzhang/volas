@@ -4,7 +4,7 @@ This page covers the CSV reader, datetime parser, directive helpers, and timezon
 database lookup. The classes are documented in the
 [DataFrame API](dataframe-api.md) and the [Series API](series-api.md).
 
-## read_csv(path, sep=None, delimiter=None, header=True, parse_dates=None, index_col=None, na_values=None, keep_default_na=True, tz=None, date_unit=None) -> DataFrame
+## read_csv(path, sep=None, delimiter=None, header=True, parse_dates=None, index_col=None, na_values=None, keep_default_na=True, tz=None, date_unit=None, *, nan_to_na=None) -> DataFrame
 
 A top-level function that reads a CSV file into a `DataFrame`, inferring per-column
 dtypes — a fast, pandas-subset CSV reader.
@@ -36,8 +36,12 @@ dtypes — a fast, pandas-subset CSV reader.
 - **na_values?** `str | list[str] | None = None` extra missing-value tokens. A token
   matches a cell exactly as it is written, as in pandas: surrounding whitespace is
   data, so a `" "` cell is the string `" "` (and makes its column text) unless `' '`
-  is listed here. A number or a bool is still read with its whitespace trimmed.
+  is listed here. An empty field is always missing. A whitespace-only field in
+  a date column raises `ValueError` unless its exact text is a missing token.
+  A number or a bool is still read with its whitespace trimmed.
 - **keep_default_na?** `bool = True` also treat the default NA tokens as missing.
+  Floating NaN spelling is a value by default. List a token in `na_values` to mark it missing.
+- **nan_to_na?** `bool | None = None` converts valid parsed NaN to NA when true.
 - **tz?** `str | tzinfo | None = None` the timezone for the `index_col` datetime: a *naive* date
   string is read in `tz` (stored UTC, the index tagged with `tz` — `'UTC'` included,
   so the index is tz-aware); the column may also be listed in `parse_dates`. See
@@ -68,14 +72,13 @@ df = read_csv('data.tsv', sep='\t', header=False,  # no header -> '0'..'n-1'
               na_values=['NA', 'null'])
 ```
 
-## to_datetime(obj, unit='ns', format=None) -> Series
+## to_datetime(obj, unit='ns', format=None, *, errors='raise', nan_to_na=None) -> Series
 
 A top-level function that converts epoch numbers or datetime strings to a
 datetime `Series`, mirroring `pandas.to_datetime`. `obj` may be a `Series`, a 1-D
-NumPy array, a list, or a datetime-valued pandas Series or DatetimeIndex. A **missing**
-input (a float `NaN` or a `volas.NA` in an int column) becomes `NaT`, like `pd.to_datetime`.
-Use `to_datetime` for `int32` and `float32` epochs. A datetime `astype`
-cast from either of these dtypes raises `TypeError`.
+NumPy array, a list, or a datetime-valued pandas Series or DatetimeIndex. NA
+remains NA. Use `to_datetime` to parse floating epochs. A native floating
+`astype` cast to datetime raises `TypeError`.
 
 - **obj** the values to convert — integer or floating-point epochs (32- or
   64-bit), datetime strings, or an
@@ -99,10 +102,12 @@ cast from either of these dtypes raises `TypeError`.
   date, time and any required offset. `%Z` (a zone *name*) raises `ValueError`. Use a
   numeric offset.
 
-Empty, blank and missing string cells and case-insensitive `NaT` text become
-`NaT` before format validation.
-An empty or all-missing string input therefore does not raise for an invalid
-format. Otherwise errors follow input order and name the first failing text.
+- **errors?** `'raise'` raises `ValueError` on valid NaN or a failed parse.
+  `'coerce'` marks that cell NA. Option validation precedes cell parsing.
+- **nan_to_na?** With `True`, valid input NaN becomes NA before parsing.
+
+Case-insensitive `NaT` text gives a missing cell. Datetime index labels
+still require valid in-range timestamps.
 
 Numeric epochs and offset-aware strings (`…+08:00`) represent absolute instants.
 The offset may follow a time or a bare date (`2024-01-01+08:00`). After

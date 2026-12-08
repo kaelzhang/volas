@@ -68,8 +68,8 @@ fn every_kind() -> Vec<(&'static str, Column)> {
         ("nonzero i32", Column::i32((0..ROWS as i32).map(|i| i + 1).collect())),
         ("masked bool", Column::bool_from_options((0..ROWS).map(|i| present(i).then_some(i % 3 == 0)))),
         ("dense bool", Column::bool((0..ROWS).map(|i| i % 3 == 0).collect())),
-        ("datetime", Column::datetime((0..ROWS as i64).map(|i| if i == 3 { i64::MIN } else { i * 1_000_000_007 }).collect())),
-        ("dense datetime", Column::datetime((0..ROWS as i64).map(|i| i * 1_000_000_007).collect())),
+        ("datetime", { let values = (0..ROWS as i64).map(|i| if i == 3 { i64::MIN } else { i * 1_000_000_007 }).collect(); let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }),
+        ("dense datetime", Column::datetime((0..ROWS as i64).map(|i| i * 1_000_000_007).collect()).unwrap()),
         ("str", Column::str_from_options((0..ROWS).map(|i| present(i).then(|| format!("cell-{}", i % 97))))),
         ("dense str", Column::str((0..ROWS).map(|i| format!("cell-{}", i % 97)).collect())),
     ]
@@ -187,8 +187,8 @@ fn a_frame_refuses_its_combined_outputs_before_producing_a_column() {
 
 fn same_bits(a: &Column, b: &Column) -> bool {
     match (a.view(), b.view()) {
-        (ColumnView::F64(x), ColumnView::F64(y)) => x.iter().zip(y.iter()).all(|(p, q)| p.to_bits() == q.to_bits()),
-        (ColumnView::F32(x), ColumnView::F32(y)) => x.iter().zip(y.iter()).all(|(p, q)| p.to_bits() == q.to_bits()),
+        (ColumnView::F64(x, _), ColumnView::F64(y, _)) => x.iter().zip(y.iter()).all(|(p, q)| p.to_bits() == q.to_bits()),
+        (ColumnView::F32(x, _), ColumnView::F32(y, _)) => x.iter().zip(y.iter()).all(|(p, q)| p.to_bits() == q.to_bits()),
         _ => a.equals(b),
     }
 }
@@ -303,7 +303,7 @@ fn an_operation_computed_elsewhere_runs_under_its_own_plan() {
     assert!(matches!(plan.admit(&mut empty), Err(VolasError::Memory(message)) if message.contains("windowed values")));
     assert_eq!(empty.committed(), 0);
     // A cast and an ingestion name their own storage through the target's action.
-    let ingest = CastTarget::Ingest { unit: "s", format: None, tz: &Tz::Utc };
+    let ingest = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: "s", format: None, tz: &Tz::Utc };
     assert_eq!(ingest.role(), "datetime values");
     assert_eq!(CastTarget::DType(DType::F32).role(), "cast values");
     let refused = values.astype_in_budget(ingest, &mut MemoryBudget::with_cap(Some(0)));
@@ -407,7 +407,7 @@ fn a_cast_admits_its_plan_for_every_source_and_target() {
         CastTarget::DType(DType::Bool),
         CastTarget::DType(DType::Utf8),
         CastTarget::Datetime { unit: "ms" },
-        CastTarget::Ingest { unit: "s", format: None, tz: &Tz::Utc },
+        CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: "s", format: None, tz: &Tz::Utc },
     ];
     let mut kinds = every_kind();
     kinds.push(("numeric str", Column::str_from_options((0..ROWS).map(|i| (i != 3).then(|| (i as i64 - 2000).to_string())))));
@@ -422,13 +422,13 @@ fn a_cast_admits_its_plan_for_every_source_and_target() {
     let stamps = Column::str_from_options((0..ROWS).map(|i| (i != 3).then(|| format!("2024-01-{:02}", i % 28 + 1))));
     for target in [
         CastTarget::Datetime { unit: "ns" },
-        CastTarget::Ingest { unit: "ns", format: None, tz: &Tz::Utc },
-        CastTarget::Ingest { unit: "ns", format: Some("%Y-%m-%d"), tz: &Tz::Utc },
+        CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: "ns", format: None, tz: &Tz::Utc },
+        CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: "ns", format: Some("%Y-%m-%d"), tz: &Tz::Utc },
     ] {
         check(&format!("str as {target:?}"), cast_peak(&stamps, target), |budget| stamps.astype_in_budget(target, budget));
     }
     let epochs = Column::i64_from_options((0..ROWS).map(|i| (i != 3).then_some(i as i64)));
-    for target in [CastTarget::Datetime { unit: "s" }, CastTarget::Ingest { unit: "s", format: None, tz: &Tz::Utc }] {
+    for target in [CastTarget::Datetime { unit: "s" }, CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: "s", format: None, tz: &Tz::Utc }] {
         check(&format!("epoch as {target:?}"), cast_peak(&epochs, target), |budget| epochs.astype_in_budget(target, budget));
     }
 }
@@ -444,13 +444,13 @@ fn an_explicit_format_parses_into_one_exact_buffer_inside_its_admission() {
         7 => Some("NaT".to_string()),
         _ => Some(format!("2024/01/{:02}", i % 28 + 1)),
     }));
-    let target = CastTarget::Ingest { unit: "ns", format: Some("%Y/%m/%d"), tz: &Tz::Utc };
+    let target = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: "ns", format: Some("%Y/%m/%d"), tz: &Tz::Utc };
     let peak = cast_peak(&stamps, target);
     assert_eq!(peak, (ROWS * 8) as u64);
     check("formatted str as datetime", peak, |budget| stamps.astype_in_budget(target, budget));
     let out = stamps.astype(target).unwrap();
     assert!([3, 5, 7].iter().all(|&i| !out.is_valid(i)) && out.is_valid(0));
-    let wrong = CastTarget::Ingest { unit: "ns", format: Some("%d.%m.%Y"), tz: &Tz::Utc };
+    let wrong = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: "ns", format: Some("%d.%m.%Y"), tz: &Tz::Utc };
     check_or_refused("mismatched format", peak, |budget| stamps.astype_in_budget(wrong, budget));
     assert!(matches!(stamps.astype(wrong), Err(VolasError::Value(_))));
 }
@@ -516,23 +516,23 @@ fn an_ingested_epoch_of_every_width_collects_one_exact_buffer() {
     // only int64 / float64); each lands in one exactly sized buffer.
     let narrow = Column::i32(vec![1, 2, 3]);
     let single = Column::f32(vec![1.5, f32::NAN, 3.0]);
-    let target = CastTarget::Ingest { unit: "s", format: None, tz: &Tz::Utc };
+    let target = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: "s", format: None, tz: &Tz::Utc };
     for (col, want) in [(narrow, [1_000_000_000, 2_000_000_000, 3_000_000_000]), (single, [1_500_000_000, i64::MIN, 3_000_000_000])] {
         assert_eq!(cast_peak(&col, target), 3 * 8);
         let (out, live) = measure_peak(|| col.astype(target).unwrap());
-        assert!(out.equals(&Column::datetime(want.to_vec())), "{out:?}");
+        assert!(out.equals(&Column::datetime(want.to_vec()).unwrap()), "{out:?}");
         assert!(live <= 3 * 8 + 64, "{live}");
     }
     // A datetime is shared back; a bool has no epoch: its cast is refused before any plan.
-    let stamps = Column::datetime(vec![5]);
+    let stamps = Column::datetime(vec![5]).unwrap();
     assert_eq!(cast_peak(&stamps, target), 0);
     assert!(stamps.astype(target).unwrap().equals(&stamps));
-    let formatted = CastTarget::Ingest { unit: "ns", format: Some("%Y"), tz: &Tz::Utc };
+    let formatted = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: "ns", format: Some("%Y"), tz: &Tz::Utc };
     assert!(stamps.astype(formatted).unwrap().equals(&stamps));
     let flags = Column::bool(vec![true]);
     assert!(matches!(target.action(&flags), Err(VolasError::DType(_))));
     assert!(matches!(flags.astype(target), Err(VolasError::DType(_))));
-    assert!(matches!(Column::i64(vec![1]).astype(CastTarget::Ingest { unit: "weeks", format: None, tz: &Tz::Utc }), Err(VolasError::Value(_) | VolasError::DType(_))));
+    assert!(matches!(Column::i64(vec![1]).astype(CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: "weeks", format: None, tz: &Tz::Utc }), Err(VolasError::Value(_) | VolasError::DType(_))));
 }
 
 #[test]
@@ -540,15 +540,15 @@ fn an_ingestion_is_planned_from_the_input_dtype_before_the_input_exists() {
     // The plan of a list input, known by dtype and rows alone, is the plan of
     // the built column: one datetime row each, nothing for a shared datetime,
     // and the conversion's own error for a dtype it cannot read.
-    let target = CastTarget::Ingest { unit: "s", format: None, tz: &Tz::Utc };
-    let plan = |dtype, rows| volas_core::plan_ingest_datetime(target, dtype, rows).map(|action| action.persistent_bytes());
+    let target = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: "s", format: None, tz: &Tz::Utc };
+    let plan = |dtype, rows| volas_core::plan_cast_unbuilt(target, dtype, rows).map(|action| action.persistent_bytes());
     let columns = [
         Column::str_from_options((0..ROWS).map(|i| Some(format!("2024-01-{:02}", i % 28 + 1)))),
         Column::i64((0..ROWS as i64).collect()),
         Column::i32((0..ROWS as i32).collect()),
         Column::f64(vec![1.5; ROWS]),
         Column::f32(vec![1.5; ROWS]),
-        Column::datetime(vec![5; ROWS]),
+        Column::datetime(vec![5; ROWS]).unwrap(),
     ];
     for col in &columns {
         assert_eq!(plan(Some(col.dtype()), ROWS).unwrap(), u128::from(cast_peak(col, target)), "{:?}", col.dtype());
@@ -569,23 +569,23 @@ fn an_ingestion_reads_zone_less_text_in_its_zone() {
     let new_york = Tz::parse("America/New_York").unwrap();
     let text = |cells: &[&str]| Column::str_from_options(cells.iter().map(|s| Some(s.to_string())).chain([None]));
     let (utc_930, hour) = (1_704_187_800_000_000_000i64, 3_600_000_000_000i64);
-    let ingest = |format| CastTarget::Ingest { unit: "ns", format, tz: &new_york };
+    let ingest = |format| CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: "ns", format, tz: &new_york };
     let parsed = text(&["2024-01-02 09:30", "2024-01-02 09:30+01:00", "", "NaT"]).astype(ingest(None)).unwrap();
-    assert!(parsed.equals(&Column::datetime(vec![utc_930 + 5 * hour, utc_930 - hour, i64::MIN, i64::MIN, i64::MIN])), "{parsed:?}");
+    assert!(parsed.equals(&{ let values = vec![utc_930 + 5 * hour, utc_930 - hour, i64::MIN, i64::MIN, i64::MIN]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }), "{parsed:?}");
     let naive = text(&["2024-01-02 09:30", " "]).astype(ingest(Some("%Y-%m-%d %H:%M"))).unwrap();
-    assert!(naive.equals(&Column::datetime(vec![utc_930 + 5 * hour, i64::MIN, i64::MIN])), "{naive:?}");
+    assert!(naive.equals(&{ let values = vec![utc_930 + 5 * hour, i64::MIN, i64::MIN]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }), "{naive:?}");
     let aware = text(&["2024-01-02 09:30+0100"]).astype(ingest(Some("%Y-%m-%d %H:%M%z"))).unwrap();
-    assert!(aware.equals(&Column::datetime(vec![utc_930 - hour, i64::MIN])), "{aware:?}");
+    assert!(aware.equals(&{ let values = vec![utc_930 - hour, i64::MIN]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }), "{aware:?}");
     let seconds = text(&["1704187800"]).astype(ingest(Some("%s"))).unwrap();
-    assert!(seconds.equals(&Column::datetime(vec![utc_930, i64::MIN])), "{seconds:?}");
+    assert!(seconds.equals(&{ let values = vec![utc_930, i64::MIN]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }), "{seconds:?}");
     // A wall clock the zone skips is a value error, never an out-of-range one.
     for format in [None, Some("%Y-%m-%d %H:%M")] {
         let skipped = text(&["2024-03-10 02:30"]).astype(ingest(format));
         assert!(matches!(&skipped, Err(VolasError::Value(message)) if message.contains("does not exist")), "{format:?} {skipped:?}");
     }
     // Absolute inputs ignore the zone.
-    let stamps = Column::datetime(vec![utc_930]);
-    let target = CastTarget::Ingest { unit: "s", format: None, tz: &new_york };
+    let stamps = Column::datetime(vec![utc_930]).unwrap();
+    let target = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: "s", format: None, tz: &new_york };
     assert!(stamps.astype(target).unwrap().equals(&stamps));
     assert!(Column::i64(vec![1_704_187_800]).astype(target).unwrap().equals(&stamps));
 }

@@ -1,75 +1,163 @@
-//! `Series` reductions (sum / mean / quantile / describe / corr / idxmax / …).
+//! Scalar and summary reductions for Series.
 
 use std::sync::Arc;
 
 use pyo3::prelude::*;
-use volas_core::{
-    stats, Column, Index, Series,
-};
-use volas_numeric::moments;
+use volas_core::{Column, DType, Index, IndexKind, MemoryBudget, NumericFold, Reduction, ReductionOptions, Scalar, Series};
 
-#[allow(unused_imports)]
 use crate::*;
-use crate::reduction::{Axis, NumpyArgs, Of};
+use crate::reduction::{self, Axis, NumpyArgs, Of};
 
-/// The reduction arguments of a Series ([`crate::reduction`]): it has one axis, so
-/// `axis` is `None` or `0`.
-fn series_args(name: &str, axis: &Axis, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>, keepdims: bool) -> PyResult<()> {
-    crate::reduction::over(Of::Series, name, axis, NumpyArgs { dtype, out, keepdims }).map(|_| ())
+fn series_args(name: &str, axis: &Axis, numpy: NumpyArgs<'_, '_>) -> PyResult<()> {
+    reduction::over(Of::Series, name, axis, numpy).map(|_| ())
+}
+
+impl PySeries {
+    fn reduce_value(
+        &self, py: Python<'_>, operation: Reduction, other: Option<&Column>, options: ReductionOptions,
+    ) -> PyResult<Py<PyAny>> {
+        let result = self.inner.data()
+            .reduce(operation, other, options, &mut MemoryBudget::host_default())
+            .map_err(pyerr)?;
+        if other.is_some() {
+            scalar_to_numpy(py, result)
+        } else {
+            reduction::box_reduced(py, self.inner.dtype(), result)
+        }
+    }
+
+    pub(crate) fn describe_with(&self, options: ReductionOptions) -> PyResult<PySeries> {
+        let col = self.inner.data();
+        col.require_numeric().map_err(pyerr)?;
+        let mut budget = MemoryBudget::host_default();
+        let mut minimum = NumericFold::new(col.dtype(), Reduction::Min, options, &mut budget).map_err(pyerr)?;
+        for row in 0..col.len() {
+            minimum.push(col.numeric_scalar_at(row).map_err(pyerr)?, &mut budget).map_err(pyerr)?;
+        }
+        let mut reduce = |operation| col.reduce(operation, None, options, &mut budget).map_err(pyerr);
+        let values = [
+            Scalar::F64(minimum.count() as f64),
+            reduce(Reduction::Mean)?,
+            reduce(Reduction::Std { ddof: 1 })?,
+            minimum.finish().map_err(pyerr)?,
+            reduce(reduction::quantile(0.25)?)?,
+            reduce(Reduction::Median)?,
+            reduce(reduction::quantile(0.75)?)?,
+            reduce(Reduction::Max)?,
+        ];
+        let parts = values.map(|value| (DType::F64, value));
+        let data = Column::from_scalars(&parts).map_err(pyerr)?;
+        let index = Index::new(None, IndexKind::Str(describe_labels().into())).map_err(pyerr)?;
+        Ok(PySeries {
+            inner: Series::new(self.inner.name().map(str::to_owned), data, Arc::new(index)).map_err(pyerr)?,
+        })
+    }
 }
 
 #[pymethods]
 impl PySeries {
+    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=None, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    pub(crate) fn mean(
+        &self,
+        py: Python<'_>,
+        axis: Axis,
+        dtype: Option<&Bound<'_, PyAny>>,
+        out: Option<&Bound<'_, PyAny>>,
+        keepdims: bool,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
+    ) -> PyResult<Py<PyAny>> {
+        series_args("mean", &axis, NumpyArgs { dtype, out, keepdims })?;
+        let options = reduction::options(skipna, min_count, nan_policy)?;
+        self.reduce_value(py, Reduction::Mean, None, options)
+    }
 
-    // Reductions return numpy scalars (pandas' boundary representation). The
-    // dtype-preserving ones (sum/prod/min/max) carry the column's result dtype
-    // (np.int64 for an int column, etc.); the always-float statistics box np.float64.
+    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=None, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    pub(crate) fn sum(
+        &self,
+        py: Python<'_>,
+        axis: Axis,
+        dtype: Option<&Bound<'_, PyAny>>,
+        out: Option<&Bound<'_, PyAny>>,
+        keepdims: bool,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
+    ) -> PyResult<Py<PyAny>> {
+        series_args("sum", &axis, NumpyArgs { dtype, out, keepdims })?;
+        let options = reduction::options(skipna, min_count, nan_policy)?;
+        self.reduce_value(py, Reduction::Sum, None, options)
+    }
 
-    // Each numeric reduction first asserts the column is numeric — a str/datetime
-    // reduction used to funnel through to_f64_vec and silently return 0.0 / NaN,
-    // which the API contract forbids.
+    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=None, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    pub(crate) fn prod(
+        &self,
+        py: Python<'_>,
+        axis: Axis,
+        dtype: Option<&Bound<'_, PyAny>>,
+        out: Option<&Bound<'_, PyAny>>,
+        keepdims: bool,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
+    ) -> PyResult<Py<PyAny>> {
+        series_args("prod", &axis, NumpyArgs { dtype, out, keepdims })?;
+        let options = reduction::options(skipna, min_count, nan_policy)?;
+        self.reduce_value(py, Reduction::Prod, None, options)
+    }
 
-    /// NaN-skipping mean (pandas `mean`) -> `np.float64`.
-    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false), text_signature = "($self, /, axis=None, dtype=None, out=None, keepdims=False)")]
-    pub(crate) fn mean(&self, py: Python<'_>, axis: Axis, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>, keepdims: bool) -> PyResult<Py<PyAny>> {
-        series_args("mean", &axis, dtype, out, keepdims)?;
-        self.inner.data().require_numeric().map_err(pyerr)?;
-        self.box_float(py, self.mean_f64()?)
+    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=None, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    pub(crate) fn min(
+        &self,
+        py: Python<'_>,
+        axis: Axis,
+        dtype: Option<&Bound<'_, PyAny>>,
+        out: Option<&Bound<'_, PyAny>>,
+        keepdims: bool,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
+    ) -> PyResult<Py<PyAny>> {
+        series_args("min", &axis, NumpyArgs { dtype, out, keepdims })?;
+        let options = reduction::options(skipna, min_count, nan_policy)?;
+        let col = self.inner.data();
+        if matches!(col.dtype(), DType::Utf8 | DType::Datetime) {
+            let pos = reduction::extreme_position(col, false, options, &mut MemoryBudget::host_default())?;
+            return match pos {
+                Some(row) => np_scalar_to_py(py, col, row),
+                None => Ok(crate::scalar::na(py)),
+            };
+        }
+        self.reduce_value(py, Reduction::Min, None, options)
     }
-    /// Sum (pandas `sum`), dtype-preserving: float -> `np.float64`, int / bool ->
-    /// `np.int64` (computed natively).
-    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false), text_signature = "($self, /, axis=None, dtype=None, out=None, keepdims=False)")]
-    pub(crate) fn sum(&self, py: Python<'_>, axis: Axis, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>, keepdims: bool) -> PyResult<Py<PyAny>> {
-        series_args("sum", &axis, dtype, out, keepdims)?;
-        self.inner.data().require_numeric().map_err(pyerr)?;
-        scalar_to_numpy(py, self.inner.data().sum().map_err(pyerr)?)
+
+    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=None, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    pub(crate) fn max(
+        &self,
+        py: Python<'_>,
+        axis: Axis,
+        dtype: Option<&Bound<'_, PyAny>>,
+        out: Option<&Bound<'_, PyAny>>,
+        keepdims: bool,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
+    ) -> PyResult<Py<PyAny>> {
+        series_args("max", &axis, NumpyArgs { dtype, out, keepdims })?;
+        let options = reduction::options(skipna, min_count, nan_policy)?;
+        let col = self.inner.data();
+        if matches!(col.dtype(), DType::Utf8 | DType::Datetime) {
+            let pos = reduction::extreme_position(col, true, options, &mut MemoryBudget::host_default())?;
+            return match pos {
+                Some(row) => np_scalar_to_py(py, col, row),
+                None => Ok(crate::scalar::na(py)),
+            };
+        }
+        self.reduce_value(py, Reduction::Max, None, options)
     }
-    /// Product (pandas `prod`), dtype-preserving.
-    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false), text_signature = "($self, /, axis=None, dtype=None, out=None, keepdims=False)")]
-    pub(crate) fn prod(&self, py: Python<'_>, axis: Axis, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>, keepdims: bool) -> PyResult<Py<PyAny>> {
-        series_args("prod", &axis, dtype, out, keepdims)?;
-        self.inner.data().require_numeric().map_err(pyerr)?;
-        scalar_to_numpy(py, self.inner.data().prod().map_err(pyerr)?)
-    }
-    /// Minimum (pandas `min`). Order-based, so it serves any ordered dtype:
-    /// numeric/bool reduce to a numpy scalar (int -> `np.int64`, exact even past
-    /// 2^53), str to a Python str, datetime to `np.datetime64` — not the f64
-    /// funnel. See [`extreme_value`].
-    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false), text_signature = "($self, /, axis=None, dtype=None, out=None, keepdims=False)")]
-    pub(crate) fn min(&self, py: Python<'_>, axis: Axis, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>, keepdims: bool) -> PyResult<Py<PyAny>> {
-        series_args("min", &axis, dtype, out, keepdims)?;
-        extreme_value(py, self.inner.data(), false)
-    }
-    /// Maximum (pandas `max`), order-based and dtype-typed. See [`extreme_value`].
-    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false), text_signature = "($self, /, axis=None, dtype=None, out=None, keepdims=False)")]
-    pub(crate) fn max(&self, py: Python<'_>, axis: Axis, dtype: Option<&Bound<'_, PyAny>>, out: Option<&Bound<'_, PyAny>>, keepdims: bool) -> PyResult<Py<PyAny>> {
-        series_args("max", &axis, dtype, out, keepdims)?;
-        extreme_value(py, self.inner.data(), true)
-    }
-    /// Variance (pandas `var`) -> `np.float64`: the squared deviations over
-    /// `n - ddof` — the sample variance by default (`ddof=1`), the population one for
-    /// `ddof=0` (what `np.var(s)` asks for).
-    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, ddof = 1, keepdims = false), text_signature = "($self, /, axis=None, dtype=None, out=None, ddof=1, keepdims=False)")]
+
+    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, ddof = 1, keepdims = false, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=None, dtype=None, out=None, ddof=1, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn var(
         &self,
         py: Python<'_>,
@@ -78,15 +166,16 @@ impl PySeries {
         out: Option<&Bound<'_, PyAny>>,
         #[pyo3(from_py_with = crate::convert::extract_integer)] ddof: i64,
         keepdims: bool,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
-        series_args("var", &axis, dtype, out, keepdims)?;
-        let ddof = non_negative("ddof", ddof)?;
-        self.inner.data().require_numeric().map_err(pyerr)?;
-        self.box_float(py, self.var_ddof_f64(ddof)?)
+        series_args("var", &axis, NumpyArgs { dtype, out, keepdims })?;
+        let options = reduction::options(skipna, min_count, nan_policy)?;
+        self.reduce_value(py, Reduction::Var { ddof: non_negative("ddof", ddof)? }, None, options)
     }
-    /// Standard deviation (pandas `std`) -> `np.float64`: the square root of
-    /// [`var`](Self::var), with the same `ddof` (`np.std(s)` asks for `ddof=0`).
-    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, ddof = 1, keepdims = false), text_signature = "($self, /, axis=None, dtype=None, out=None, ddof=1, keepdims=False)")]
+
+    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, ddof = 1, keepdims = false, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=None, dtype=None, out=None, ddof=1, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn std(
         &self,
         py: Python<'_>,
@@ -95,139 +184,184 @@ impl PySeries {
         out: Option<&Bound<'_, PyAny>>,
         #[pyo3(from_py_with = crate::convert::extract_integer)] ddof: i64,
         keepdims: bool,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
-        series_args("std", &axis, dtype, out, keepdims)?;
-        let ddof = non_negative("ddof", ddof)?;
-        self.inner.data().require_numeric().map_err(pyerr)?;
-        self.box_float(py, self.std_ddof_f64(ddof)?)
-    }
-    /// Median (pandas `median`) -> `np.float64`.
-    pub(crate) fn median(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.inner.data().require_numeric().map_err(pyerr)?;
-        self.box_float(py, self.median_f64()?)
-    }
-    /// Standard error of the mean (`ddof=1`, pandas `sem`) -> `np.float64`.
-    pub(crate) fn sem(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.inner.data().require_numeric().map_err(pyerr)?;
-        self.box_float(py, moments::sem(&self.f64_domain("sem")?))
-    }
-    /// Adjusted Fisher-Pearson skewness (pandas `skew`) -> `np.float64`.
-    pub(crate) fn skew(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.inner.data().require_numeric().map_err(pyerr)?;
-        self.box_float(py, moments::skew(&self.f64_domain("skew")?))
-    }
-    /// Excess kurtosis, Fisher's definition (pandas `kurt`) -> `np.float64`.
-    pub(crate) fn kurt(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.inner.data().require_numeric().map_err(pyerr)?;
-        self.box_float(py, moments::kurt(&self.f64_domain("kurt")?))
+        series_args("std", &axis, NumpyArgs { dtype, out, keepdims })?;
+        let options = reduction::options(skipna, min_count, nan_policy)?;
+        self.reduce_value(py, Reduction::Std { ddof: non_negative("ddof", ddof)? }, None, options)
     }
 
-    /// Pairwise Pearson correlation with `other` (pandas `corr`), dropping NaN
-    /// pairs. The labels must align ([`require_aligned`]; volas does not reindex).
-    pub(crate) fn corr(&self, other: &PySeries) -> PyResult<f64> {
+    #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    pub(crate) fn median(
+        &self,
+        py: Python<'_>,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let options = reduction::options(skipna, min_count, nan_policy)?;
+        self.reduce_value(py, Reduction::Median, None, options)
+    }
+
+    #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    pub(crate) fn sem(
+        &self,
+        py: Python<'_>,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let options = reduction::options(skipna, min_count, nan_policy)?;
+        self.reduce_value(py, Reduction::Sem { ddof: 1 }, None, options)
+    }
+
+    #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    pub(crate) fn skew(
+        &self,
+        py: Python<'_>,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let options = reduction::options(skipna, min_count, nan_policy)?;
+        self.reduce_value(py, Reduction::Skew, None, options)
+    }
+
+    #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    pub(crate) fn kurt(
+        &self,
+        py: Python<'_>,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let options = reduction::options(skipna, min_count, nan_policy)?;
+        self.reduce_value(py, Reduction::Kurt, None, options)
+    }
+
+    #[pyo3(signature = (other, *, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    pub(crate) fn corr(
+        &self,
+        py: Python<'_>,
+        other: &PySeries,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let options = reduction::options(skipna, min_count, nan_policy)?;
         require_aligned(self.inner.index(), other.inner.index())?;
-        self.inner.data().require_numeric().map_err(pyerr)?;
-        other.inner.data().require_numeric().map_err(pyerr)?;
-        Ok(moments::corr(&self.f64_domain("corr")?, &other.f64_domain("corr")?))
+        self.reduce_value(py, Reduction::Corr, Some(other.inner.data()), options)
     }
 
-    /// Pairwise sample covariance with `other`, ddof=1 (pandas `cov`), dropping NaN
-    /// pairs. The labels must align ([`require_aligned`]; volas does not reindex).
-    pub(crate) fn cov(&self, other: &PySeries) -> PyResult<f64> {
+    #[pyo3(signature = (other, *, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    pub(crate) fn cov(
+        &self,
+        py: Python<'_>,
+        other: &PySeries,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let options = reduction::options(skipna, min_count, nan_policy)?;
         require_aligned(self.inner.index(), other.inner.index())?;
-        self.inner.data().require_numeric().map_err(pyerr)?;
-        other.inner.data().require_numeric().map_err(pyerr)?;
-        Ok(moments::cov(&self.f64_domain("cov")?, &other.f64_domain("cov")?, 1))
+        self.reduce_value(py, Reduction::Cov { ddof: 1 }, Some(other.inner.data()), options)
     }
 
-    /// Summary statistics (pandas `describe`): a Series indexed by
-    /// `count / mean / std / min / 25% / 50% / 75% / max`.
-    pub(crate) fn describe(&self) -> PyResult<PySeries> {
-        // describe is a numeric summary (mean/std/quantiles); a str/datetime column
-        // would funnel through to_f64_vec to nonsense, so it raises until a
-        // dtype-aware categorical/datetime describe is designed.
-        self.inner.data().require_numeric().map_err(pyerr)?;
-        let v = self.f64_domain("describe")?;
-        let count = v.iter().filter(|x| !x.is_nan()).count() as f64;
-        let vals = vec![
-            count,
-            self.mean_f64()?,
-            self.std_f64()?,
-            stats::extreme(&v, false).unwrap_or(f64::NAN),
-            self.quantile_f64(0.25)?,
-            self.median_f64()?,
-            self.quantile_f64(0.75)?,
-            stats::extreme(&v, true).unwrap_or(f64::NAN),
-        ];
-        let labels = describe_labels();
-        Ok(PySeries {
-            inner: Series::new(
-                self.inner.name().map(str::to_owned),
-                Column::f64(vals),
-                Arc::new(Index::new(None, volas_core::IndexKind::Str(labels.into())).map_err(pyerr)?),
-            ).map_err(pyerr)?,
-        })
+    #[pyo3(signature = (q = 0.5, *, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    pub(crate) fn quantile(
+        &self,
+        py: Python<'_>,
+        #[pyo3(from_py_with = crate::convert::extract_real)] q: f64,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let options = reduction::options(skipna, min_count, nan_policy)?;
+        self.reduce_value(py, reduction::quantile(q)?, None, options)
     }
 
-    /// Number of non-missing values (pandas `count`) -> `int`.
+    #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    pub(crate) fn idxmax(
+        &self,
+        py: Python<'_>,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let options = reduction::options(skipna, min_count, nan_policy)?;
+        let pos = reduction::extreme_position(
+            self.inner.data(), true, options, &mut MemoryBudget::host_default(),
+        )?;
+        match pos {
+            Some(row) => label_to_py(py, self.inner.index(), row),
+            None => Ok(crate::scalar::na(py)),
+        }
+    }
+
+    #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    pub(crate) fn idxmin(
+        &self,
+        py: Python<'_>,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let options = reduction::options(skipna, min_count, nan_policy)?;
+        let pos = reduction::extreme_position(
+            self.inner.data(), false, options, &mut MemoryBudget::host_default(),
+        )?;
+        match pos {
+            Some(row) => label_to_py(py, self.inner.index(), row),
+            None => Ok(crate::scalar::na(py)),
+        }
+    }
+
+    #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    pub(crate) fn describe(
+        &self,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
+    ) -> PyResult<PySeries> {
+        let options = reduction::options(skipna, min_count, nan_policy)?;
+        self.describe_with(options)
+    }
+
+    #[pyo3(signature = (axis = Axis::Cells, out = None, keepdims = false, *, skipna = true), text_signature = "($self, /, axis=None, out=None, keepdims=False, *, skipna=True)")]
+    pub(crate) fn any(
+        &self, py: Python<'_>, axis: Axis, out: Option<&Bound<'_, PyAny>>, keepdims: bool, skipna: bool,
+    ) -> PyResult<Py<PyAny>> {
+        series_args("any", &axis, NumpyArgs { dtype: None, out, keepdims })?;
+        let col = self.inner.data();
+        col.require_numeric().map_err(pyerr)?;
+        reduction::box_truth(py, reduction::truth((0..col.len()).map(|row| col.truth_at(row)), true, skipna))
+    }
+
+    #[pyo3(signature = (axis = Axis::Cells, out = None, keepdims = false, *, skipna = true), text_signature = "($self, /, axis=None, out=None, keepdims=False, *, skipna=True)")]
+    pub(crate) fn all(
+        &self, py: Python<'_>, axis: Axis, out: Option<&Bound<'_, PyAny>>, keepdims: bool, skipna: bool,
+    ) -> PyResult<Py<PyAny>> {
+        series_args("all", &axis, NumpyArgs { dtype: None, out, keepdims })?;
+        let col = self.inner.data();
+        col.require_numeric().map_err(pyerr)?;
+        reduction::box_truth(py, reduction::truth((0..col.len()).map(|row| col.truth_at(row)), false, skipna))
+    }
+
     pub(crate) fn count(&self) -> usize {
         self.inner.data().count()
     }
 
-    /// Number of distinct non-missing values (pandas `nunique`) -> `int`.
+    pub(crate) fn na_count(&self) -> usize {
+        self.inner.data().na_count()
+    }
+
+    pub(crate) fn nan_count(&self) -> usize {
+        self.inner.data().nan_count()
+    }
+
     pub(crate) fn nunique(&self) -> PyResult<usize> {
         self.inner.data().nunique().map_err(pyerr)
-    }
-
-    /// True if any element is truthy (NaN skipped) — pandas `any` -> `np.bool_`.
-    /// A bool/numeric truthiness reduction, so str/datetime raise rather than
-    /// funnel to a silent (and dtype-dependent) answer.
-    #[pyo3(signature = (axis = Axis::Cells, out = None, keepdims = false), text_signature = "($self, /, axis=None, out=None, keepdims=False)")]
-    pub(crate) fn any(&self, py: Python<'_>, axis: Axis, out: Option<&Bound<'_, PyAny>>, keepdims: bool) -> PyResult<Py<PyAny>> {
-        series_args("any", &axis, None, out, keepdims)?;
-        self.inner.data().require_numeric().map_err(pyerr)?;
-        // skipna: only a *present* true counts (the core validity-aware truth rule)
-        let c = self.inner.data();
-        np_bool(py, crate::frame_reduce::column_truth(c, true))
-    }
-
-    /// True if every non-missing element is truthy (empty / all-NA -> True) — pandas
-    /// `all` -> `np.bool_`, default `skipna=True`. Bool/numeric only (see `any`).
-    #[pyo3(signature = (axis = Axis::Cells, out = None, keepdims = false), text_signature = "($self, /, axis=None, out=None, keepdims=False)")]
-    pub(crate) fn all(&self, py: Python<'_>, axis: Axis, out: Option<&Bound<'_, PyAny>>, keepdims: bool) -> PyResult<Py<PyAny>> {
-        series_args("all", &axis, None, out, keepdims)?;
-        self.inner.data().require_numeric().map_err(pyerr)?;
-        // skipna: a NA is ignored (vacuously satisfies), only a present false fails.
-        let c = self.inner.data();
-        np_bool(py, crate::frame_reduce::column_truth(c, false))
-    }
-
-    /// The `q`-quantile in `[0, 1]` (linear interpolation, NaN-skipping) — pandas
-    /// `quantile` -> `np.float64`.
-    #[pyo3(signature = (q = 0.5))]
-    pub(crate) fn quantile(&self, py: Python<'_>, #[pyo3(from_py_with = crate::convert::extract_real)] q: f64) -> PyResult<Py<PyAny>> {
-        self.inner.data().require_numeric().map_err(pyerr)?;
-        validate_quantile(q)?;
-        self.box_float(py, self.quantile_f64(q)?)
-    }
-
-    /// The index **label** of the maximum value (NaN-skipping); raises on an
-    /// all-NA series (pandas `idxmax`).
-    pub(crate) fn idxmax(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        label_to_py(
-            py,
-            self.inner.index(),
-            argext(self.inner.data(), true)?,
-        )
-    }
-
-    /// The index **label** of the minimum value (NaN-skipping); raises on an
-    /// all-NA series (pandas `idxmin`).
-    pub(crate) fn idxmin(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        label_to_py(
-            py,
-            self.inner.index(),
-            argext(self.inner.data(), false)?,
-        )
     }
 }

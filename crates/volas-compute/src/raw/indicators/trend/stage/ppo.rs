@@ -31,6 +31,39 @@ impl RecursivePpo {
         Some(Self { fast, slow: MaStage::new(sp, sm)? })
     }
 
+    /// Evaluate the unbroken finite path in each leg's own price units.
+    pub(crate) fn dense_column(
+        self, data: &volas_core::Column, origin: usize, budget: &mut volas_core::MemoryBudget,
+    ) -> volas_core::Result<Option<volas_core::Column>> {
+        use crate::column_kernel::{admit, contiguous_input, contiguous_input_bytes, is_dense_float, output};
+
+        if !is_dense_float(data) { return Ok(None); }
+        let fact = data.input_fact();
+        let len = data.len();
+        origin.checked_add(len).ok_or_else(|| volas_core::VolasError::Value("PPO range overflows".into()))?;
+        let lookback = self.fast.lookback().max(self.slow.lookback());
+        if len <= lookback {
+            return admit(len, 1, 0, budget, |_, admitted, slot| {
+                output(admitted, slot, len, std::iter::repeat_n(None, len)).map(Some)
+            });
+        }
+        let value_bytes = len as u128 * 2 * size_of::<f64>() as u128;
+        let state_bytes = self.state_len() as u128 * 4 * size_of::<f64>() as u128;
+        let input_bytes = contiguous_input_bytes(data);
+        admit(len, 1, value_bytes + state_bytes + input_bytes, budget, |workspace, admitted, slot| {
+            let prices = contiguous_input(data, workspace, 0)?;
+            let values = crate::pass::ValueSink::run(Some(workspace.with_resident(input_bytes)), |sink| {
+                Ok(self.pass(&prices, origin, fact.is_bounded(), sink))
+            })?;
+            if values.len() != len {
+                return Err(volas_core::VolasError::Value("incomplete PPO output".into()));
+            }
+            output(admitted, slot, len, values.into_iter().enumerate().map(|(row, value)| {
+                (row >= lookback).then_some(value)
+            })).map(Some)
+        })
+    }
+
     /// Evaluate and publish the same two stages used by continuation.
     pub fn pass(self, data: &[f64], origin: usize, bounded: bool, states: &mut impl StateSink) -> Vec<f64> {
         if origin.checked_add(data.len()).is_none() {
@@ -199,7 +232,7 @@ fn advance(
     }
     let seed = kind.seed_len(stage.period);
     let count = kind.seen(stage.period, state[0])?;
-    if crate::missing::is_missing(input) || count + 1 < seed {
+    if crate::missing::is_nan(input) || count + 1 < seed {
         return stage.step_then(row, |_| input, state, next, |value| finish(value, scale, after));
     }
     let (own, prior) = state.split_at(1 + kind.kernel_len());
@@ -258,7 +291,7 @@ fn advance_kama(
 ) -> Option<(f64, f64, ScalePower, ScalePower)> {
     let seed = RecursiveKind::Kama.seed_len(stage.period);
     let count = RecursiveKind::Kama.seen(stage.period, state[0])?;
-    if crate::missing::is_missing(input) {
+    if crate::missing::is_nan(input) {
         let result = finish(f64::NAN, scale, after)?;
         next.copy_from_slice(state);
         return Some(result);
@@ -290,7 +323,7 @@ fn advance_mama(
 ) -> Option<(f64, f64, ScalePower, ScalePower)> {
     let seed = MAMA_LOOKBACK + 1;
     let count = RecursiveKind::Mama.seen(stage.period, state[0])?;
-    if crate::missing::is_missing(input) {
+    if crate::missing::is_nan(input) {
         let result = finish(f64::NAN, scale, after)?;
         next.copy_from_slice(state);
         return Some(result);

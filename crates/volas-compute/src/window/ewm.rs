@@ -5,7 +5,8 @@
 use std::ops::Div;
 
 use super::{validate_alpha, validate_pair, WindowError};
-use crate::missing::is_missing;
+use crate::missing::{KernelRow, ObservationPlan, WindowClass, is_nan};
+use volas_core::{Clock, ValidityBuilder};
 use volas_numeric::exact::{Center, Compensated, StepWeights};
 use volas_numeric::ieee::{is_ordinary, two_sum};
 use volas_numeric::wide::Wide;
@@ -45,12 +46,6 @@ impl Weights {
     #[inline(always)]
     fn decays_gap(self, observations: usize) -> bool {
         !self.ignore_na && observations != 0
-    }
-
-    #[inline(always)]
-    fn mean_new_weight<T: Number>(self, old: T) -> T {
-        // pandas uses the complement for its com=1 recursive mean.
-        if self.new == 0.5 { T::from(1.0) - old } else { T::from(self.new) }
     }
 }
 
@@ -241,7 +236,7 @@ volas_numeric::fma_dispatch! {
                 start = row + 1;
                 break;
             }
-            if is_missing(xi) || (PAIRED && is_missing(yi)) {
+            if is_nan(xi) || (PAIRED && is_nan(yi)) {
                 *slot = f64::NAN;
                 start = row + 1;
                 continue;
@@ -281,7 +276,7 @@ volas_numeric::fma_dispatch! {
 fn skip_native_gap<const PAIRED: bool>(
     x: f64, y: f64, weight: (f64, f64), cross_weight: f64, observations: usize, w: Weights,
 ) -> Option<((f64, f64), f64)> {
-    let missing = is_missing(x) || (PAIRED && is_missing(y));
+    let missing = is_nan(x) || (PAIRED && is_nan(y));
     if !missing || !gap_fits_native(weight.0, observations, w) {
         return None;
     }
@@ -318,7 +313,7 @@ fn extend<const PAIRED: bool, const CORRELATION: bool>(
     out: &mut [f64], x: &[f64], y: &[f64], mut state: State<Wide>, w: Weights, moment: Moment, mut last: f64,
 ) {
     for ((slot, &x), &y) in out.iter_mut().zip(x).zip(y) {
-        if is_missing(x) || (PAIRED && is_missing(y)) {
+        if is_nan(x) || (PAIRED && is_nan(y)) {
             state.skip(w);
             // A gap preserves the previous result while the weights decay.
             *slot = last;
@@ -345,14 +340,14 @@ fn mean_into(data: &[f64], w: Weights, out: &mut [f64]) {
     let (mut mean, mut weight, mut observations) = (f64::NAN, 1.0, 0);
     let mut out_value = f64::NAN;
     for (row, &x) in data.iter().enumerate() {
-        if !is_missing(x) {
+        if !is_nan(x) {
             observations += 1;
             if observations == 1 {
                 mean = x;
             } else {
                 let old = w.decayed(weight);
                 if mean != x {
-                    let new = w.mean_new_weight(old);
+                    let new = w.new;
                     let om = old * mean;
                     let nx = new * x;
                     let num = om + nx;
@@ -388,7 +383,7 @@ fn mean_into(data: &[f64], w: Weights, out: &mut [f64]) {
 #[inline(never)]
 fn extend_mean(out: &mut [f64], data: &[f64], mut mean: Wide, mut weight: Wide, mut observations: usize, w: Weights, mut value: f64) {
     for (slot, &x) in out.iter_mut().zip(data) {
-        if is_missing(x) {
+        if is_nan(x) {
             if w.decays_gap(observations) {
                 weight = w.decayed(weight);
             }
@@ -396,7 +391,7 @@ fn extend_mean(out: &mut [f64], data: &[f64], mut mean: Wide, mut weight: Wide, 
             observations += 1;
             let x = Wide::from(x);
             let old = w.decayed(weight);
-            let new = w.mean_new_weight(old);
+            let new = Wide::from(w.new);
             let total = old + new;
             if mean != x {
                 mean = (old * mean + new * x) / total;
@@ -416,7 +411,7 @@ fn tiny_weight_mean(data: &[f64], w: Weights, out: &mut [f64]) {
     let mut mean = Wide::default();
     let mut count = 0;
     for (slot, &x) in out.iter_mut().zip(data) {
-        if !is_missing(x) {
+        if !is_nan(x) {
             let x = Wide::from(x);
             // The decay across any missing row rounds to 1 at this weight.
             mean = if count == 0 { x } else { mean + weight * (x - mean) };
@@ -467,46 +462,69 @@ pub(super) fn ewm_into(
     Ok(())
 }
 
-fn ewm(
-    x: &[f64], y: Option<&[f64]>, alpha: f64, adjust: bool, ignore_na: bool,
-    min_periods: usize, metric: EwmMetric,
-) -> Result<Vec<f64>, WindowError> {
-    validate_alpha(alpha)?;
-    validate_pair(x, y.unwrap_or(x))?;
-    let mut out = vec![f64::NAN; x.len()];
-    ewm_into(x, y, alpha, adjust, ignore_na, min_periods, metric, &mut out)?;
-    Ok(out)
+impl EwmMetric {
+    pub(super) fn paired(self) -> bool {
+        matches!(self, Self::Cov { .. } | Self::Corr)
+    }
+
+    pub(super) fn first_present(self, minimum: usize, alpha: f64) -> Option<usize> {
+        let unbiased = matches!(self, Self::Cov { bias: false } | Self::Var { bias: false } | Self::Std { bias: false });
+        let required = if unbiased || matches!(self, Self::Corr) { 2 } else { 1 };
+        (!unbiased || alpha != 1.0).then_some(minimum.max(required) - 1)
+    }
 }
 
-/// pandas `ewm(...).mean()` in both adjustment and missing-row modes.
-pub fn ewm_mean(data: &[f64], alpha: f64, adjust: bool, ignore_na: bool, min_periods: usize) -> Result<Vec<f64>, WindowError> {
-    ewm(data, None, alpha, adjust, ignore_na, min_periods, EwmMetric::Mean)
-}
-
-/// pandas `ewm(...).cov(other)`. `bias=false` applies the debiasing factor.
 #[allow(clippy::too_many_arguments)]
-pub fn ewm_cov(x: &[f64], y: &[f64], alpha: f64, adjust: bool, ignore_na: bool, bias: bool, min_periods: usize) -> Result<Vec<f64>, WindowError> {
-    ewm(x, Some(y), alpha, adjust, ignore_na, min_periods, EwmMetric::Cov { bias })
-}
-
-/// pandas `ewm(...).var(bias)`.
-pub fn ewm_var(x: &[f64], alpha: f64, adjust: bool, ignore_na: bool, bias: bool, min_periods: usize) -> Result<Vec<f64>, WindowError> {
-    ewm(x, None, alpha, adjust, ignore_na, min_periods, EwmMetric::Var { bias })
-}
-
-/// pandas `ewm(...).std(bias)`: take the root before narrowing the variance.
-pub fn ewm_std(x: &[f64], alpha: f64, adjust: bool, ignore_na: bool, bias: bool, min_periods: usize) -> Result<Vec<f64>, WindowError> {
-    ewm(x, None, alpha, adjust, ignore_na, min_periods, EwmMetric::Std { bias })
-}
-
-/// pandas `ewm(...).corr(other)`, using biased moments on the pairwise-present rows.
-pub fn ewm_corr(x: &[f64], y: &[f64], alpha: f64, adjust: bool, ignore_na: bool, min_periods: usize) -> Result<Vec<f64>, WindowError> {
-    ewm(x, Some(y), alpha, adjust, ignore_na, min_periods, EwmMetric::Corr)
-}
-
-/// pandas `ewm(...).sum()` with adjustment.
-pub fn ewm_sum(data: &[f64], alpha: f64, ignore_na: bool, min_periods: usize) -> Result<Vec<f64>, WindowError> {
-    ewm(data, None, alpha, true, ignore_na, min_periods, EwmMetric::Sum)
+pub(super) fn evaluate(
+    x: &[f64], y: &[f64], rows: &ObservationPlan,
+    alpha: f64, adjust: bool, clock: Clock, minimum: usize, metric: EwmMetric,
+    out: &mut [f64], validity: &mut ValidityBuilder,
+) -> volas_core::Result<()> {
+    let paired = metric.paired();
+    let finite = (0..x.len()).find(|&row| match rows.row(row) {
+        KernelRow::Gap => false,
+        KernelRow::NaN => true,
+        KernelRow::Value => matches!(
+            WindowClass::joint([x[row], if paired { y[row] } else { x[row] }]
+                .map(|value| WindowClass::value(Some(value)))),
+            WindowClass::Positive | WindowClass::Negative | WindowClass::Mixed
+        ),
+    }).unwrap_or(x.len());
+    let observations = clock == Clock::Observations;
+    ewm_into(
+        &x[..finite], paired.then_some(&y[..finite]), alpha, adjust, observations,
+        minimum, metric, &mut out[..finite],
+    ).map_err(super::operation::window_error)?;
+    let moment = !matches!(metric, EwmMetric::Mean | EwmMetric::Sum);
+    let first_present = metric.first_present(minimum, alpha);
+    let mut count = 0;
+    let mut special = f64::NAN;
+    let mut poisoned = false;
+    for (row, slot) in out.iter_mut().enumerate() {
+        let class = rows.row(row);
+        if class != KernelRow::Gap {
+            count += 1;
+        }
+        if row >= finite {
+            if class == KernelRow::NaN || (moment && class != KernelRow::Gap) {
+                poisoned = true;
+            }
+            if !poisoned {
+                if row == finite {
+                    special = x[row];
+                } else if class == KernelRow::Value {
+                    special = crate::raw::smoothing::weighted_special(special, x[row], alpha)
+                        .expect("a non-finite weighted recurrence");
+                    poisoned = special.is_nan();
+                } else if !observations && alpha == 1.0 && matches!(metric, EwmMetric::Sum) {
+                    poisoned = true;
+                }
+            }
+            *slot = if poisoned { f64::NAN } else { special };
+        }
+        validity.extend([first_present.is_some_and(|first| count > first)]);
+    }
+    Ok(())
 }
 
 fn sum_into(data: &[f64], alpha: f64, ignore_na: bool, min_periods: usize, out: &mut [f64]) {
@@ -515,7 +533,7 @@ fn sum_into(data: &[f64], alpha: f64, ignore_na: bool, min_periods: usize, out: 
     let mut s = f64::NAN;
     let mut nobs = 0usize;
     for (&x, slot) in data.iter().zip(out.iter_mut()) {
-        let is_obs = !crate::missing::is_missing(x);
+        let is_obs = !crate::missing::is_nan(x);
         nobs += is_obs as usize;
         if !s.is_nan() {
             if is_obs || !ignore_na {
@@ -543,7 +561,7 @@ fn ewm_sum_recover(data: &[f64], decay: f64, ignore_na: bool, minimum: usize, ou
     let mut sum = f64::NAN;
     let mut nobs = 0;
     for (&x, slot) in data.iter().zip(out) {
-        let is_obs = !crate::missing::is_missing(x);
+        let is_obs = !crate::missing::is_nan(x);
         nobs += is_obs as usize;
         if is_obs || !ignore_na {
             if sum.is_infinite() {

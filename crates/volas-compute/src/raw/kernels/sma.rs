@@ -139,11 +139,7 @@ fn sma_pass_with[const INTERNAL: bool, const DIRECT: bool, S: crate::pass::State
             }
         }
     }
-    if INTERNAL {
-        sma_nonfinite::<S>(data, period, origin, states)
-    } else {
-        sma_careful::<false, S>(data, period, origin, states)
-    }
+    sma_careful(data, period, origin, states)
 }
 }
 
@@ -248,29 +244,15 @@ fn sma_pair_checked<S: crate::pass::StateSink, T>(terms: &[[f64; 2]], period: us
     left.into_iter().zip(right).map(|(a, b)| project([a, b])).collect()
 }
 
-#[cold]
-#[inline(never)]
-fn sma_nonfinite<S: crate::pass::StateSink>(data: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
-    sma_careful::<true, S>(data, period, origin, states)
-}
-
 /// [`sma_pass`] by its careful slide from the first row. The states are the step's ([`sma_step`]).
 pub(crate) fn sma_slid_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
-    sma_careful::<false, S>(data, period, origin, states)
+    sma_careful(data, period, origin, states)
 }
 
-/// [`sma_slid_pass`] of `sma_internal` (a window holding a missing term takes its IEEE
-/// mean).
-pub(crate) fn sma_internal_slid_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
-    sma_careful::<true, S>(data, period, origin, states)
-}
-
-// External-input SMA's original careful pass predates internal IEEE terms. Keep
-// its original value-only code generation; only the new internal fallback needs
-// the cold boundary above. Both use this one owner for state and admission.
+// The cold pass separates infinities and NaNs from the finite accumulator.
 #[cold]
 #[inline(never)]
-fn sma_careful<const INTERNAL: bool, S: crate::pass::StateSink>(data: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
+fn sma_careful<S: crate::pass::StateSink>(data: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
     let n = data.len();
     states.restart();
     let pf = period as f64;
@@ -282,14 +264,12 @@ fn sma_careful<const INTERNAL: bool, S: crate::pass::StateSink>(data: &[f64], pe
     let row = |j: usize| data[j];
     let track_bad = |x: f64, delta: isize, bad: &mut usize, nans: &mut usize, pi: &mut usize, ni: &mut usize| {
         *bad = bad.wrapping_add_signed(delta);
-        if INTERNAL {
-            if x.is_nan() {
-                *nans = nans.wrapping_add_signed(delta);
-            } else if x.is_sign_positive() {
-                *pi = pi.wrapping_add_signed(delta);
-            } else {
-                *ni = ni.wrapping_add_signed(delta);
-            }
+        if x.is_nan() {
+            *nans = nans.wrapping_add_signed(delta);
+        } else if x.is_sign_positive() {
+            *pi = pi.wrapping_add_signed(delta);
+        } else {
+            *ni = ni.wrapping_add_signed(delta);
         }
     };
     let mut from = 0;
@@ -297,7 +277,7 @@ fn sma_careful<const INTERNAL: bool, S: crate::pass::StateSink>(data: &[f64], pe
         let end = states.next_end(from + 1, n);
         for i in from..end {
             let x = data[i];
-            if !crate::missing::is_missing(x) {
+            if x.is_finite() {
                 if amort.is_none() {
                     sum.add(x);
                 }
@@ -306,7 +286,7 @@ fn sma_careful<const INTERNAL: bool, S: crate::pass::StateSink>(data: &[f64], pe
             }
             if i >= period {
                 let old = data[i - period];
-                if !crate::missing::is_missing(old) {
+                if old.is_finite() {
                     if amort.is_none() {
                         sum.sub(old);
                     }
@@ -317,7 +297,7 @@ fn sma_careful<const INTERNAL: bool, S: crate::pass::StateSink>(data: &[f64], pe
             if let Some(a) = &mut amort {
                 a.step(i, period, n, &row);
             } else if i + 1 >= period && !sum.is_exact() {
-                sum = Csum::of(data[i + 1 - period..=i].iter().copied().filter(|&v| !crate::missing::is_missing(v)));
+                sum = Csum::of(data[i + 1 - period..=i].iter().copied().filter(|&v| v.is_finite()));
                 if !sum.is_exact() {
                     let mut a = volas_numeric::window::SlidingSum::default();
                     a.step(i, period, n, &row);
@@ -342,7 +322,7 @@ fn sma_careful<const INTERNAL: bool, S: crate::pass::StateSink>(data: &[f64], pe
                             val
                         }
                     }
-                } else if INTERNAL {
+                } else {
                     let s = if nan_cnt > 0 || (pos_inf > 0 && neg_inf > 0) {
                         f64::NAN
                     } else if pos_inf > 0 {
@@ -351,8 +331,6 @@ fn sma_careful<const INTERNAL: bool, S: crate::pass::StateSink>(data: &[f64], pe
                         f64::NEG_INFINITY
                     };
                     s / pf
-                } else {
-                    f64::NAN
                 };
             }
         }
@@ -378,20 +356,19 @@ pub(crate) fn sma_row(
     i: usize,
     term: impl Fn(usize) -> f64,
 ) -> f64 {
-    sma_row_with::<false>(slide, period, i, term)
+    sma_row_with(slide, period, i, term)
 }
 
 volas_numeric::fma_dispatch! {
 #[inline]
-fn sma_row_with[const INTERNAL: bool]::[INTERNAL](slide: &mut Slide<1>, period: usize, i: usize, term: impl Fn(usize) -> f64) -> f64 {
+fn sma_row_with(slide: &mut Slide<1>, period: usize, i: usize, term: impl Fn(usize) -> f64) -> f64 {
     match slide.row(Order::AddDrop, period, i, |j| {
         let x = term(j);
-        ([x], !crate::missing::is_missing(x))
+        ([x], x.is_finite())
     }) {
         Window::Partial => f64::NAN,
         Window::Sums([sum]) => volas_numeric::algebra::mean(&sum, period as f64, || (i + 1 - period..=i).map(|j| (1.0, term(j)))),
-        Window::Bad if INTERNAL => crate::guard::own_sums(i + 1 - period..=i, |j| [term(j)])[0] / period as f64,
-        Window::Bad => f64::NAN,
+        Window::Bad => crate::guard::own_sums(i + 1 - period..=i, |j| [term(j)])[0] / period as f64,
     }
 }
 }
@@ -408,21 +385,11 @@ pub(crate) fn sma_step(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    sma_step_with::<false>(period, row, term, state, next)
-}
-
-/// Continuation of `sma_internal`, with the same window-local IEEE result.
-pub(crate) fn sma_internal_step(period: usize, row: usize, term: impl Fn(usize) -> f64, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    sma_step_with::<true>(period, row, term, state, next)
-}
-
-#[inline]
-fn sma_step_with<const INTERNAL: bool>(period: usize, row: usize, term: impl Fn(usize) -> f64, state: &[f64], next: &mut [f64]) -> Option<f64> {
     if period == 0 || next.len() != SMA_STATE {
         return None;
     }
-    let mut slide = Slide::<1>::from_state(state)?.counting(Order::AddDrop, period, row, |j| !crate::missing::is_missing(term(j)))?;
-    let value = if INTERNAL { sma_row_with::<true>(&mut slide, period, row, term) } else { super::sma_row(&mut slide, period, row, term) };
+    let mut slide = Slide::<1>::from_state(state)?.counting(Order::AddDrop, period, row, |j| term(j).is_finite())?;
+    let value = super::sma_row(&mut slide, period, row, term);
     slide.write_state(next);
     Some(value)
 }
@@ -437,7 +404,7 @@ impl Slide<1> {
         if next.len() != SMA_STATE {
             return Ok(None);
         }
-        let present = |x| !crate::missing::is_missing(x);
+        let present = |x: f64| x.is_finite();
         let Some(mut slide) = self.counting(Order::AddDrop, period, row, |j| present(term(j))) else {
             return Ok(None);
         };

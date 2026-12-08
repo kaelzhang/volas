@@ -56,6 +56,17 @@ fn boll_project_wide(mean: Wide, std: Wide, times: f64, line: BollLine) -> f64 {
     }
 }
 
+pub(crate) fn project_bollinger(
+    mean: f64, std: f64, times: f64, line: BollLine,
+    rows: impl Iterator<Item = f64> + Clone, period: usize, flat: bool,
+) -> f64 {
+    if flat || !boll_needs_wide(mean, std, times, line) || rows.clone().any(|value| !value.is_finite()) {
+        return boll_project(mean, std, times, line);
+    }
+    let (mean, moment) = super::exact_window_moment(rows, period);
+    boll_project_wide(mean, moment.sqrt() / Wide::of(period as f64), times, line)
+}
+
 /// Bollinger Band Width (`4 * std / ma`).
 pub fn bbw(close: &[f64], period: usize, origin: usize) -> Vec<f64> {
     boll_band_pass(close, period, 0.0, BollLine::Width, origin, &mut ())
@@ -272,7 +283,7 @@ pub fn boll_band_step(
         close[j]
     };
     let (words, witness) = state.split_at(kernels::MEAN_STD_STATE);
-    let mut slide = Slide::<2>::from_state(words)?.counting(Order::AddDrop, period, row, |j| !crate::missing::is_missing(read(j)))?;
+    let mut slide = Slide::<2>::from_state(words)?.counting(Order::AddDrop, period, row, |j| !crate::missing::is_nan(read(j)))?;
     let run = crate::guard::decode_state_count(witness[0]).filter(|&run| run <= period.min(slide.pos()))?;
     let run = kernels::flat_run_length(close, row, run, period);
     let flat = run == period;
@@ -289,8 +300,11 @@ pub fn boll_band_step(
 
 /// The one-bar log return of `close` at `i` that [`hv`] takes the deviation of.
 fn log_return(close: &[f64], i: usize) -> f64 {
-    if i > 0 && close[i - 1] > 0.0 && close[i] > 0.0 {
-        let (now, prior) = (close[i], close[i - 1]);
+    if i == 0 { f64::NAN } else { log_return_value(close[i], close[i - 1]) }
+}
+
+pub(crate) fn log_return_value(now: f64, prior: f64) -> f64 {
+    if prior > 0.0 && now > 0.0 {
         let ratio = now / prior;
         if ratio.is_normal() { ratio.ln() } else { log_return_wide(now, prior) }
     } else {
@@ -324,7 +338,7 @@ pub fn hv_step(
     if period <= 1 || row >= close.len() || next.len() != kernels::MEAN_STD_STATE {
         return None;
     }
-    let mut slide = Slide::<2>::from_state(state)?.counting(Order::AddDrop, period, row, |j| !crate::missing::is_missing(log_return(close, j)))?;
+    let mut slide = Slide::<2>::from_state(state)?.counting(Order::AddDrop, period, row, |j| !crate::missing::is_nan(log_return(close, j)))?;
     let (_, std) = kernels::mean_std_row(&mut slide, period, 1, row, false, |j| log_return(close, j));
     slide.write_state(next);
     Some(std * annualization)
@@ -362,7 +376,7 @@ pub fn accbands_band_step(
     if row >= high.len() {
         return None;
     }
-    let value = kernels::sma_internal_step(period, row, |j| accband_edge::<false>(high[j], low[j], upper), state, next)?;
+    let value = kernels::sma_step(period, row, |j| accband_edge::<false>(high[j], low[j], upper), state, next)?;
     Some(if value.is_finite() || row + 1 < period { value } else {
         volas_numeric::wide::wide_mean((row + 1 - period..=row).map(|i| accband_wide(high[i], low[i], upper)), period).value()
     })

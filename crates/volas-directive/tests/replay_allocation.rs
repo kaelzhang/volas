@@ -42,7 +42,7 @@ fn replay_preserves_the_error_when_reserving_a_missing_tail() {
     let data = [vec![1.0; 4], vec![f64::NAN; tail]].concat();
     let frame = DataFrame::new(vec!["close".into()], vec![Column::f64(data)], None).unwrap();
     let node = parse("ema:2").unwrap();
-    let checkpoint = capture(&frame, &node, 4).unwrap().unwrap();
+    let checkpoint = capture(&frame, &node, 4, Default::default()).unwrap().unwrap();
 
     REJECT_BYTES.set(tail * size_of::<f64>());
     let result = replay(&frame, &node, &checkpoint, frame.height(), 0);
@@ -62,10 +62,10 @@ fn mavp_initial_state_preserves_a_failed_kernel_reservation() {
     ).unwrap();
     let expression = "mavp:2,3,1@close,periods";
     let node = bind_frame(&parse(expression).unwrap(), &|name| frame.has_column(name), expression).unwrap();
-    assert!(initial_state(&frame, &node, rows).unwrap().is_some());
+    assert!(initial_state(&frame, &node, rows, Default::default()).unwrap().is_some());
 
     REJECT_BYTES.set(rows * size_of::<f64>());
-    let result = initial_state(&frame, &node, rows);
+    let result = initial_state(&frame, &node, rows, Default::default());
     assert_eq!(REJECT_BYTES.replace(0), 0, "the reservation must reach the allocator");
     assert!(matches!(result, Err(VolasError::Memory(_))), "{result:?}");
 }

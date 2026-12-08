@@ -43,6 +43,17 @@ def test_frame_fillna_bool_zero_keeps_bool():
     assert out["b"].dtype == "bool" and out["b"].to_list() == [True, False, False]
 
 
+def test_series_where_checks_only_selected_bool_replacements():
+    series = DataFrame({"b": [False, False]})["b"]
+    other = DataFrame({"b": [2, 1]})["b"]
+    keep = DataFrame({"b": [True, False]})["b"]
+    result = series.where(keep, other)
+    assert result.dtype == "bool" and result.to_list() == [False, True]
+    with pytest.raises(TypeError):
+        series.where(~keep, other)
+    assert series.dtype == "bool" and series.to_list() == [False, False]
+
+
 # --- fillna: laziness + atomicity over mixed frames -------------------------
 
 def test_frame_fillna_number_skips_holeless_str_fills_numeric():

@@ -33,7 +33,7 @@ let df = DataFrame::new(
 
 // Compute an indicator by its directive string. `ma:2` is the 2-period SMA.
 let directive = parse("ma:2").unwrap();
-let ma = execute(&df, &directive).unwrap();
+let ma = execute(&df, &directive, Default::default()).unwrap();
 
 assert!(!ma.is_valid(0));             // the warm-up row is NA (no value yet)
 assert_eq!(ma.to_f64_vec().unwrap()[3], 3.5);  // (3.0 + 4.0) / 2
@@ -150,7 +150,7 @@ the admitted source height via `groups.reduce(&column, op)` or
 cannot supply either admission proof. Dense selections reuse finite-input facts;
 sparse selections inspect only their selected values.
 
-Cell folds use `Column::check_fold_cell` or `check_reduced_cell` with a
+Cell folds use `Column::check_fold_cell` with a
 `volas_core::CombineOp` such as the one returned by `volas::time::Agg::as_combine_op`. A reduction
 into an existing cell uses `check_reduction`. Each returns a target-bound plan
 whose `land()` checks and publishes the operation. Raw fold commits are private.
@@ -166,13 +166,12 @@ assert_eq!(sum.as_i64(), Some(&[5][..]));
 
 ### Missing values (NA)
 
-A cell can be missing independently of its value. Float columns use `NaN` as the NA
-marker; integer / bool / string columns carry an explicit validity mask. Build them
-from optional cells (`Column::i64_from_options` / `bool_from_options` /
-`str_from_options`), or from values plus a mask with the checked `Column::i64_with`
-/ `i32_with` / `bool_with` / `str_with` (a mask of another length is an error, as is
-any frame column whose mask does not cover it). Check missingness per cell with
-`is_valid`, and count it with `null_count`.
+Every column dtype uses a validity mask for missing cells. A fully valid column
+needs no bitmap. Floating-point NaN and infinities can be valid values.
+Use `is_valid` or `null_count` to inspect missing cells. Constructors such as
+`Column::f64_with` and `Column::datetime_with` take values and a matching
+`Validity`. Datetime constructors return `Result` and reject out-of-range valid
+timestamps.
 
 Extend a public column with `Column::append` and a typed missing column.
 Raw missing-placeholder growth is internal to admitted frame writes.
@@ -181,12 +180,12 @@ Raw missing-placeholder growth is internal to admitted frame writes.
 use volas::Column;
 use volas::Validity;
 
-// Float columns: NaN is the missing marker.
-let prices = Column::f64(vec![1.0, f64::NAN, 3.0]);
+let mask = Validity::from_valid_iter(3, [true, false, true]).unwrap();
+let prices = Column::f64_with(vec![1.0, 0.0, f64::NAN], mask).unwrap();
 assert_eq!(prices.null_count(), 1);
 assert!(prices.is_valid(0));
-assert!(!prices.is_valid(1));         // cell 1 is NA
-assert!(prices.get_f64(1).is_nan());  // reading an NA f64 yields NaN
+assert!(!prices.is_valid(1));
+assert!(prices.is_valid(2) && prices.get_f64(2).is_nan());
 
 // Integer / bool / string columns carry a validity mask instead of a sentinel.
 let volume = Column::i64_from_options([Some(100), None, Some(300)]); // cell 1 is NA
@@ -214,7 +213,7 @@ let df = DataFrame::new(
     vec![Column::f64(vec![1.0, 2.0, 3.0])],
     None,
 ).unwrap();
-let ma = execute(&df, &parse("ma:2").unwrap()).unwrap();
+let ma = execute(&df, &parse("ma:2").unwrap(), Default::default()).unwrap();
 
 assert!(!ma.is_valid(0));        // the warm-up row is NA
 assert_eq!(ma.null_count(), 1);
@@ -243,17 +242,17 @@ let df = DataFrame::new(
 ).unwrap();
 
 // Single-output directive -> one Column.
-let rsi = execute(&df, &parse("rsi:14").unwrap()).unwrap();
+let rsi = execute(&df, &parse("rsi:14").unwrap(), Default::default()).unwrap();
 assert_eq!(rsi.len(), 40);
 
 // Multi-output indicator: address each line by its sub-command.
-let macd   = execute(&df, &parse("macd").unwrap()).unwrap();
-let signal = execute(&df, &parse("macd.signal").unwrap()).unwrap();
-let hist   = execute(&df, &parse("macd.histogram").unwrap()).unwrap();
+let macd   = execute(&df, &parse("macd").unwrap(), Default::default()).unwrap();
+let signal = execute(&df, &parse("macd.signal").unwrap(), Default::default()).unwrap();
+let hist   = execute(&df, &parse("macd.histogram").unwrap(), Default::default()).unwrap();
 assert_eq!((macd.len(), signal.len(), hist.len()), (40, 40, 40));
 
 // A comparison directive -> a Bool column (usable as a row mask).
-let bullish = execute(&df, &parse("close > open").unwrap()).unwrap();
+let bullish = execute(&df, &parse("close > open").unwrap(), Default::default()).unwrap();
 assert_eq!(bullish.len(), 40);
 
 // `@`-suffix picks input columns; canonical form drops a default input.
@@ -284,19 +283,17 @@ let ast = parse("ma:20").unwrap();
 assert_eq!(lookback(&ast), 19); // a 20-period SMA has 19 warm-up rows
 ```
 
-### Raw kernels (advanced)
+### Column kernels
 
-The directive engine is the recommended API. For direct, `DataFrame`-free access, the
-`compute` module exposes the numeric kernels as pure functions over slices
-(`&[f64] -> Vec<f64>`); most users should prefer directives, which are stable, complete,
-and identical to the Python surface. The kernels follow the directive engine's
-missing-row rule: a row where any input of a recursive indicator is NaN outputs NaN,
-and the recursion continues from the last complete row as if that row did not exist
-(see [Missing and non-finite inputs](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#missing-and-non-finite-inputs)).
+The directive engine and the typed `compute` entry points accept independent
+validity and floating-point values. `IndicatorOptions` controls what each
+indicator does with valid NaN and whether missing rows advance its position
+clock. On the observation clock, gaps leave the recursive state unchanged.
+Positive and negative infinity participate as values.
+[Missing and non-finite inputs](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#missing-and-non-finite-inputs)
 
-Rust `compute::window` helpers return typed `WindowError` results for invalid
-window, decay, quantile, rank, or input-shape parameters; see the
-[compute crate guide](https://github.com/kaelzhang/volas/blob/main/crates/volas-compute/README.md).
+The [compute crate guide](https://github.com/kaelzhang/volas/blob/main/crates/volas-compute/README.md)
+shows typed window requests and how validation errors are returned.
 
 ## Reading CSV
 
@@ -309,7 +306,8 @@ println!("{} rows x {} cols", df.height(), df.width());
 ```
 
 `path` is any `AsRef<Path>` (`&str`, `String`, `PathBuf`). Tune parsing via
-`ReadCsvOptions` (`delimiter`, `has_header`, `na_values`, `keep_default_na`).
+`ReadCsvOptions` (`delimiter`, `has_header`, `na_values`, `keep_default_na`, and
+`nan_to_na`). Floating NaN tokens are valid by default.
 
 ## Time-frame cumulation (OHLCV resampling)
 
@@ -336,7 +334,8 @@ For incremental Rust input, `volas::time::Cumulator::append` retains the open
 period's fine bars. `frame(&self)` returns an independent snapshot while the
 cumulator remains usable. When finished, `into_frame(self)` consumes the
 cumulator and transfers its output buffers. `into_parts(self)` additionally
-returns the open period and its running `volas_time::PeriodAggregate` for live continuation.
+returns the open period, its running `volas_time::PeriodAggregate`, and an optional
+empty raw schema for the first append.
 To name a lower-level type explicitly, declare its owning crate as a direct dependency.
 The running aggregate admits one bar through `check_push(bar, resent).land()`.
 `check_restart(bar, &spec)` reduces a later period's first bar once; its `current()`

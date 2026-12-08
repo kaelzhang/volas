@@ -28,13 +28,14 @@
 //! a recompute raises rather than restart the recursion on the rows the frame holds.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
-use volas_core::{Checkpoint, CheckpointRef, Column, DataFrame, DType, MemoryBudget, Result, Validity, VolasError};
+use volas_core::{Checkpoint, CheckpointBinding, CheckpointRef, Column, DataFrame, IndicatorOptions, MemoryBudget, Result, Scalar, VolasError};
 use volas_core::dataframe::{CachePublication, CacheStates, StateBuffer};
-use crate::exec::{checkpoint, resume_cache};
+use crate::exec::resume_cache;
 use crate::exec_resume::history::{self, anchors_bytes, checkpoint_bytes};
 use crate::exec_resume::plan::{DirectiveExecPlan, ExecMode};
-use crate::exec_resume::scalar::{self, StepOutcome};
+use crate::exec_resume::scalar;
 use crate::operands::Frame;
 use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan};
 use crate::types::Ast;
@@ -73,11 +74,15 @@ impl Stale {
 /// A computed result ready to install under its bound identity.
 pub struct PreparedCache {
     name: String,
-    directive: volas_core::Directive,
+    directive: Arc<Ast>,
     reach: volas_core::Reach,
     values: Column,
     states: [Option<StateBuffer>; 2],
     anchors: Vec<Checkpoint>,
+    options: IndicatorOptions,
+    origin: usize,
+    binding_key: Arc<str>,
+    source_binding: Option<CheckpointBinding>,
 }
 
 impl PreparedCache {
@@ -85,15 +90,34 @@ impl PreparedCache {
     /// whole frame is read, so a first output in rows a window already hides is kept
     /// as the column's warm-up position. A finite window whose inexact input has
     /// expired is computed over the retained rows instead.
-    pub fn prepare(input: &DataFrame, node: &std::sync::Arc<Ast>, name: &str, retained: usize) -> Result<Self> {
-        let reach = crate::lookback::reach(node);
-        let (values, state, before, anchors) = match crate::exec::execute_for_live_cache(input, node, 0) {
+    pub fn prepare(
+        input: &DataFrame,
+        node: &Arc<Ast>,
+        name: &str,
+        retained: usize,
+        options: IndicatorOptions,
+    ) -> Result<PreparedCache> {
+        let bound = crate::bind::bind_for_execution(input, node)?.into_owned();
+        let reach = crate::lookback::reach(&bound);
+        let binding_key = history::key_for(input, &bound)?;
+        let source_binding = if input.height() == 0 {
+            None
+        } else {
+            Some(input.checkpoint_binding(
+                binding_key.clone(), options, input.origin(),
+                input.origin().checked_add(input.height()).ok_or_else(position_error)?,
+            )?)
+        };
+        let (values, state, before, anchors) = match crate::exec::execute_for_live_cache(input, &bound, options, 0) {
             Err(VolasError::Overflow(_)) if reach.history == volas_core::History::Window && retained > 0 => {
-                retained_cache(input, node, retained)?
+                retained_cache(input, &bound, retained, options)?
             }
             result => result?,
         };
-        Ok(Self { name: name.to_owned(), directive: node.clone(), reach, values, states: [state, before], anchors })
+        Ok(Self {
+            name: name.to_owned(), directive: Arc::new(bound), reach, values,
+            states: [state, before], anchors, options, origin: input.origin(), binding_key, source_binding,
+        })
     }
 
     pub fn name(&self) -> &str {
@@ -106,8 +130,15 @@ impl PreparedCache {
     }
 
     pub fn publish(self, frame: &mut DataFrame) -> Result<String> {
-        let Self { name, directive, reach, values, states, anchors } = self;
-        frame.publish_computed(&name, CachePublication::Install { values, directive, reach, states, anchors })?;
+        let Self { name, directive, reach, values, states, anchors, options, origin, binding_key, source_binding } = self;
+        if frame.origin() != origin || frame.height() != values.len()
+            || history::key_for(frame, &directive)? != binding_key
+        {
+            return Err(VolasError::Value("directive inputs changed before cache publication".into()));
+        }
+        frame.publish_computed(&name, CachePublication::Install {
+            values, directive, reach, states, anchors, options, binding_key, source_binding,
+        })?;
         Ok(name)
     }
 }
@@ -118,12 +149,12 @@ type CachePass = (Column, Option<StateBuffer>, Option<StateBuffer>, Vec<Checkpoi
 /// the rows a window hides keep no value.
 #[cold]
 #[inline(never)]
-fn retained_cache(input: &DataFrame, node: &Ast, retained: usize) -> Result<CachePass> {
+fn retained_cache(input: &DataFrame, node: &Ast, retained: usize, options: IndicatorOptions) -> Result<CachePass> {
     let (sliced, resident) = input.slice_data_for_execution(retained, input.height(), None, 0)?;
-    let (values, state, before, anchors) = crate::exec::execute_for_live_cache(&sliced, node, resident)?;
+    let (values, state, before, _) = crate::exec::execute_for_live_cache(&sliced, node, options, resident)?;
     drop(sliced);
     let resident = StateBuffer::resident_bytes([state.as_ref(), before.as_ref()]);
-    Ok((values.prepend_missing(retained, resident)?, state, before, anchors))
+    Ok((values.prepend_missing(retained, resident)?, None, None, Vec::new()))
 }
 
 /// Row bounds of the frame's retained window, when it has one.
@@ -145,7 +176,7 @@ pub struct CacheWindow {
 #[doc(hidden)]
 pub fn advance_cached(
     frame: &mut DataFrame, name: &str, node: &Ast, position: (usize, usize), led: Option<&DataFrame>,
-) -> Result<Option<f64>> {
+) -> Result<Option<Scalar>> {
     advance_cached_with(frame, name, node, position, led, None)
 }
 
@@ -153,28 +184,41 @@ pub fn advance_cached(
 pub fn advance_cached_in(
     frame: &mut DataFrame, name: &str, node: &Ast, position: (usize, usize), led: Option<&DataFrame>,
     workspace: &AdmittedWorkspace,
-) -> Result<Option<f64>> {
+) -> Result<Option<Scalar>> {
     advance_cached_with(frame, name, node, position, led, Some(workspace))
 }
 
 fn advance_cached_with(
     frame: &mut DataFrame, name: &str, node: &Ast, position: (usize, usize), led: Option<&DataFrame>,
     workspace: Option<&AdmittedWorkspace>,
-) -> Result<Option<f64>> {
-    let mut stepped = None;
+) -> Result<Option<Scalar>> {
+    let bound = frame.computed_directive(name)
+        .and_then(|directive| directive.downcast_ref::<Ast>())
+        .filter(|bound| *bound == node);
+    if bound.is_none() { return Ok(None); }
+    let Some(options) = frame.computed_options(name) else { return Ok(None); };
+    let input = led.unwrap_or(frame);
+    let Some(next) = input.origin().checked_add(position.0) else { return Ok(None); };
+    let valid = frame.computed_state_binding(name, false).is_some_and(|binding| {
+        binding.options == options && binding.history_start == position.1
+            && binding.covered.end == next && frame.proves_checkpoint(binding)
+    });
+    if !valid { return Ok(None); }
+    if let Some(led) = led {
+        let binding = frame.computed_state_binding(name, false).expect("validated cache endpoint");
+        let end = next.checked_add(1).ok_or_else(position_error)?;
+        let entering = frame.checkpoint_binding(binding.key.clone(), options, position.1, end)?;
+        if !led.proves_checkpoint(binding) || !led.proves_checkpoint(&entering) { return Ok(None); }
+    }
     let advance = |frame: &DataFrame, session: &mut volas_core::dataframe::CacheSession<'_>| {
         work(1);
-        if let StepOutcome::Stepped(value) = scalar::advance(session, led.unwrap_or(frame), node, position)? {
-            stepped = Some(value.to_bits());
-        }
+        scalar::advance(session, led.unwrap_or(frame), node, position, options)?;
         Ok(())
     };
-    let published = match workspace {
-        Some(workspace) => frame.advance_computed_in(name, workspace, advance)?,
-        None => frame.advance_computed(name, advance)?,
-    };
-    debug_assert_eq!(published.map(f64::to_bits), stepped);
-    Ok(published)
+    match workspace {
+        Some(workspace) => frame.advance_computed_in(name, workspace, advance),
+        None => frame.advance_computed(name, advance),
+    }
 }
 
 /// Refresh each requested stale column. Report whether any column was published,
@@ -215,13 +259,16 @@ impl CacheRefresh<'_> {
         let height = self.inner.height();
         for stale in self.inner.shared_stale_computed_columns(only) {
             let node = stale.directive.downcast_ref::<Ast>().expect("cached directive is bound");
+            let Some(options) = self.inner.computed_options(&stale.name) else {
+                return Err(VolasError::Value("computed directive has no options".into()));
+            };
             let cold = stale.first_present.is_none();
             // A column without a first output yet reads its whole stale range: a
             // restart at the retained rows would skip the output that ends its warm-up.
-            let result = self.refresh_column(&stale.name, node, Stale::of(&stale), height, stale.state_ready, cold);
+            let result = self.refresh_column(&stale.name, node, Stale::of(&stale), height, stale.state_ready, cold, options);
             match result {
                 Ok(()) => *published = true,
-                Err(error) if cold => self.refresh_cold(&stale.name, node, height, error, published)?,
+                Err(error) if cold && options.nan_policy != volas_core::NanPolicy::Raise => self.refresh_cold(&stale.name, node, height, error, published, options)?,
                 Err(error) => return Err(error),
             }
         }
@@ -234,7 +281,7 @@ impl CacheRefresh<'_> {
     #[cold]
     #[inline(never)]
     fn refresh_cold(
-        &mut self, name: &std::sync::Arc<str>, node: &Ast, height: usize, error: VolasError, published: &mut bool,
+        &mut self, name: &std::sync::Arc<str>, node: &Ast, height: usize, error: VolasError, published: &mut bool, options: IndicatorOptions,
     ) -> Result<()> {
         if self.observe && self.publish_valid_prefix(name, height)? {
             *published = true;
@@ -243,7 +290,7 @@ impl CacheRefresh<'_> {
         if !self.restarts_retained(Stale::of(&stale)) {
             return Err(error);
         }
-        self.refresh_column(name, node, Stale::of(&stale), height, stale.state_ready, false)?;
+        self.refresh_column(name, node, Stale::of(&stale), height, stale.state_ready, false, options)?;
         *published = true;
         Ok(())
     }
@@ -274,8 +321,14 @@ impl CacheRefresh<'_> {
         }
         let Some(staged) = best else { return Ok(false) };
         let (tail, states) = staged.computed_tail(name, vr)?;
+        let node = staged.computed_directive(name).and_then(|directive| directive.downcast_ref::<Ast>())
+            .ok_or_else(position_error)?;
+        let since = staged.computed_since(name).ok_or_else(position_error)?;
+        let options = staged.computed_options(name).ok_or_else(position_error)?;
+        let publication_since = if vr == 0 { staged.origin() } else { since };
+        let source_binding = publication_binding(&staged, node, publication_since, done, vr, options)?;
         self.inner.publish_computed(name, CachePublication::Rows {
-            from: vr, tail: &tail, continues: false, states: CacheStates::Endpoints(states), anchors: Vec::new(), pending: None,
+            from: vr, tail: &tail, continues: false, states: CacheStates::Endpoints(states), anchors: Vec::new(), pending: None, source_binding,
         })?;
         Ok(true)
     }
@@ -288,7 +341,8 @@ impl CacheRefresh<'_> {
         let mut runtime = CacheRefresh { inner: &mut staged, window: self.window, observe: false };
         let stale = runtime.inner.shared_stale_computed_columns(Some(name)).next().expect("a staged prefix is stale");
         let node = stale.directive.downcast_ref::<Ast>().expect("cached directive is bound");
-        let refreshed = runtime.refresh_column(name, node, Stale::of(&stale), end, stale.state_ready, true).is_ok();
+        let options = runtime.inner.computed_options(name).ok_or_else(position_error)?;
+        let refreshed = runtime.refresh_column(name, node, Stale::of(&stale), end, stale.state_ready, true, options).is_ok();
         Ok(refreshed.then_some(staged))
     }
 
@@ -313,14 +367,17 @@ impl CacheRefresh<'_> {
         height: usize,
         mut has_state: bool,
         exact: bool,
+        options: IndicatorOptions,
     ) -> Result<()> {
         let Stale { reach, vr, since, warm } = stale;
         let origin = self.inner.origin();
         if !exact && self.restarts_retained(stale) {
             let retained = self.window.expect("a retained restart has a window").retained_start;
-            return self.refresh_retained_window(name, node, vr, retained, height);
+            return self.refresh_retained_window(name, node, vr, retained, height, options);
         }
-        let can_resume = warm && vr >= node.resume_inputs();
+        let carried = crate::exec::uses_resume_cache(node, options)
+            || matches!(node.continuation(), crate::types::Continuation::Chain(_));
+        let can_resume = (warm || carried) && vr >= node.resume_inputs();
         let recovered = if can_resume && !has_state && vr > 0 && reach.history.recursive() {
             crate::replay::stage_states_at(self.inner, name, vr)?
         } else {
@@ -330,7 +387,7 @@ impl CacheRefresh<'_> {
         let lead = self.inner.lead_rows();
         let led = if since < origin && lead > 0 {
             let needed = if has_state && reach.history.recursive() { reach.resume } else { reach.lead() };
-            let rows = if reach.history.recursive() && !has_state && since + lead >= origin {
+            let rows = if !has_state && since + lead >= origin {
                 origin - since
             } else {
                 needed.saturating_sub(vr).min(origin - since)
@@ -341,7 +398,7 @@ impl CacheRefresh<'_> {
         };
         let offset = led.as_ref().map_or(0, |df| df.height() - height);
         let pending = if led.is_none() { self.pending_row(name, node, reach, vr) } else { None };
-        if warm && vr + offset >= node.resume_inputs() && has_state {
+        if (warm || carried) && vr + offset >= node.resume_inputs() && has_state {
             // One resident row can publish directly through the core scalar write.
             // A recovered slice or a pending checkpoint needs staged publication.
             if recovered.is_none() && height - vr == 1 && pending.is_none()
@@ -350,47 +407,57 @@ impl CacheRefresh<'_> {
                 return Ok(());
             }
             let input = led.as_ref().unwrap_or(self.inner);
+            let replayed = recovered.is_some();
             let (prior, anchors) = match recovered {
                 Some(((words, _), anchors)) => (Some(StateBuffer::try_from(words)?), anchors),
                 None => (self.inner.computed_resume_buffer(name).cloned(), Vec::new()),
             };
-            if let Some(prior) = prior {
+            let next = origin.checked_add(vr).ok_or_else(position_error)?;
+            let proven = self.inner.computed_state_binding(name, false).is_some_and(|binding| {
+                binding.options == options && binding.history_start == since
+                    && binding.covered.end == next && self.inner.proves_checkpoint(binding)
+            });
+            if let Some(prior) = prior.filter(|_| proven || replayed) {
                 let rows = vr + offset..height + offset;
+                let source_binding = publication_binding(input, node, since, rows.end, rows.start, options)?;
                 let resident = StateBuffer::resident_bytes([Some(&prior), self.inner.computed_resume_buffer(name)])
                     + self.inner.computed_resume_resident(name);
                 let mark = pending.map(|row| row + 1 - input.origin());
                 let span = ResumeSpan { rows, since, mark, resident };
-                let dtype = self.inner.column(name)?.dtype();
                 if let Some(prepared) = prepare_resume(
-                    input, node, &prior, span, dtype, crate::exec::uses_resume_cache(node), &mut MemoryBudget::host_default(),
+                    input, node, &prior, span, options, &mut MemoryBudget::host_default(),
                 )? {
-                    return self.publish_tail(name, vr, &prepared.output, prepared.states, anchors, prepared.pending);
+                    return self.publish_tail(name, vr, &prepared.output, prepared.states, anchors, prepared.pending, source_binding);
                 }
             }
         }
         let stale = Stale { reach, vr, since, warm };
         if let Some(led) = led {
-            return self.refresh_led(name, node, &led, stale, height);
+            return self.refresh_led(name, node, &led, stale, height, options);
         }
-        self.recompute_stale(name, node, stale, height)
+        self.recompute_stale(name, node, stale, height, options)
     }
 
     fn publish_tail(
         &mut self, name: &str, from: usize, tail: &Column,
         states: [Option<StateBuffer>; 2], anchors: Vec<Checkpoint>, pending: Option<Option<CheckpointRef>>,
+        source_binding: Option<CheckpointBinding>,
     ) -> Result<()> {
         self.inner.publish_computed(name, CachePublication::Rows {
-            from, tail, continues: false, states: CacheStates::Endpoints(states), anchors, pending,
+            from, tail, continues: false, states: CacheStates::Endpoints(states), anchors, pending, source_binding,
         })
     }
 
-    fn refresh_retained_window(&mut self, name: &str, node: &Ast, vr: usize, start: usize, height: usize) -> Result<()> {
+    fn refresh_retained_window(&mut self, name: &str, node: &Ast, vr: usize, start: usize, height: usize, options: IndicatorOptions) -> Result<()> {
         let resident = self.inner.computed_state_bytes(name);
+        let since = self.inner.computed_since(name).ok_or_else(position_error)?;
+        let source_binding = publication_binding(self.inner, node, since, height, vr, options)?;
         let retained = (start > 0).then(|| self.inner.slice_data_for_execution(start, height, None, resident))
             .transpose()?;
         let (input, bytes) = retained.as_ref().map_or((&*self.inner, 0), |(input, bytes)| (input, *bytes));
         work(input.height());
-        let (mut values, state, before, _) = crate::exec::execute_for_live_cache(input, node, resident.saturating_add(bytes))?;
+        let (mut values, state, before, _) = crate::exec::execute_for_live_cache(input, node, options, resident.saturating_add(bytes))?;
+        let exact = input.origin() == since;
         drop(retained);
         if vr < start {
             let endpoints: u128 = [&state, &before].into_iter().flatten().map(|state| state.allocated_bytes()).sum();
@@ -400,8 +467,9 @@ impl CacheRefresh<'_> {
         }
         // The column's history and its first output stay: a restart at the retained
         // rows only leaves the rows before them without values.
+        let endpoints = if exact { [state, before] } else { [None, None] };
         self.inner.publish_computed(name, CachePublication::Rows {
-            from: vr, tail: &values, continues: true, states: CacheStates::Endpoints([state, before]), anchors: Vec::new(), pending: None,
+            from: vr, tail: &values, continues: true, states: CacheStates::Endpoints(endpoints), anchors: Vec::new(), pending: None, source_binding,
         })
     }
 
@@ -416,11 +484,11 @@ impl CacheRefresh<'_> {
         node: &Ast,
         Stale { reach, vr, since, warm }: Stale,
         height: usize,
+        options: IndicatorOptions,
     ) -> Result<()> {
-        let origin = self.inner.origin();
-        let held = since >= origin;
-        let lb = reach.lookback;
         let df = &*self.inner;
+        let held = since >= df.origin();
+        let lb = reach.lookback;
         // A directive with no recursion and no position output anywhere (SMA, ROC,
         // `close > ma:20`, price transforms, CDL, …) depends only on a fixed trailing
         // window, so recomputing a window is exact and O(lookback): the window reaches
@@ -429,23 +497,25 @@ impl CacheRefresh<'_> {
         // margin. The decision is structural (`evaluates_on_a_window`, the rule a resume
         // reads its operands by), never inferred from the values. It carries no state.
         let win = crate::lookback::warm_span(lb);
-        if vr > win && crate::lookback::evaluates_on_a_window(node) {
+        let fixed_context = window_context_is_exact(df, node, vr, options);
+        if vr > win && crate::lookback::evaluates_on_a_window(node) && fixed_context {
+            let source_binding = publication_binding(df, node, since, height, vr, options)?;
             let start = vr - win;
             work(height - start);
             // `slice_data` skips the per-cached-column ComputedMeta clone; the window is
             // read-only and discarded.
             let windowed =
-                crate::execute(&df.slice_data(start, height)?, node)?;
+                crate::execute(&df.slice_data(start, height)?, node, options)?;
             let tail = windowed.slice(vr - start, windowed.len())?;
             return self.inner.publish_computed(name, CachePublication::Rows {
-                from: vr, tail: &tail, continues: false, states: CacheStates::Unchanged, anchors: Vec::new(), pending: None,
+                from: vr, tail: &tail, continues: false, states: CacheStates::Unchanged, anchors: Vec::new(), pending: None, source_binding,
             });
         }
-        if reach.history.recursive() && !held {
+        if !held && (reach.history.recursive() || !fixed_context) {
             // The rows the recursion started on are gone: replay its checkpoint.
             // Replay may pass rows before the stale tail.
             let pending = self.pending_row(name, node, reach, 0);
-            return self.replay_column(name, node, (vr, height, since), pending, &mut MemoryBudget::host_default());
+            return self.replay_column(name, node, (vr, height, since), pending, options, &mut MemoryBudget::host_default());
         }
         // Cold / warm-up / no resume: recompute the column and capture both states.
         // Inside warm-up (`vr < lb`) the whole column is rewritten, re-applying the
@@ -453,13 +523,15 @@ impl CacheRefresh<'_> {
         // the resume takes over at the warm boundary; past it only the stale tail is
         // (the rows before are exact — and a head-dropped slice's carried head is not
         // reproducible from its own rows).
+        let from = if warm { vr } else { 0 };
+        let publication_since = if from == 0 { df.origin() } else { since };
+        let source_binding = publication_binding(df, node, publication_since, height, from, options)?;
         work(df.height());
         let (recomputed, state, before, anchors) =
-            crate::exec::execute_for_live_cache(df, node, df.computed_state_bytes(name))?;
-        let from = if warm { vr } else { 0 };
+            crate::exec::execute_for_live_cache(df, node, options, df.computed_state_bytes(name))?;
         let tail = recomputed.slice(from, recomputed.len())?;
-        let anchors = if since == origin { anchors } else { Vec::new() };
-        self.publish_tail(name, from, &tail, [state, before], anchors, None)
+        let (states, anchors) = if publication_since == df.origin() { ([state, before], anchors) } else { ([None, None], Vec::new()) };
+        self.publish_tail(name, from, &tail, states, anchors, None, source_binding)
     }
 
     /// Refresh one cached column whose rows `[vr, height)` are stale over `led` — the
@@ -481,34 +553,33 @@ impl CacheRefresh<'_> {
             warm,
         }: Stale,
         height: usize,
+        options: IndicatorOptions,
     ) -> Result<()> {
         let off = led.height() - height;
-        if reach.history.recursive() && since < led.origin() {
-            return self.replay_column(name, node, (vr, height, since), None, &mut MemoryBudget::host_default());
+        if since < led.origin() && (reach.history.recursive() || !window_context_is_exact(led, node, vr + off, options)) {
+            return self.replay_column(name, node, (vr, height, since), None, options, &mut MemoryBudget::host_default());
         }
+        let from = if warm { vr } else { 0 };
+        let source_binding = publication_binding(led, node, since, height + off, from + off, options)?;
         work(led.height());
         let (recomputed, state, before, anchors) =
-            crate::exec::execute_for_live_cache(led, node, self.inner.computed_state_bytes(name))?;
-        let from = if warm { vr } else { 0 };
+            crate::exec::execute_for_live_cache(led, node, options, self.inner.computed_state_bytes(name))?;
         let tail = recomputed.slice(off + from, recomputed.len())?;
         let anchors = if since == led.origin() { anchors } else { Vec::new() };
         self.inner.publish_computed(name, CachePublication::Rows {
-            from, tail: &tail, continues: true, states: CacheStates::Endpoints([state, before]), anchors, pending: None,
+            from, tail: &tail, continues: true, states: CacheStates::Endpoints([state, before]), anchors, pending: None, source_binding,
         })
     }
 
     /// The absolute row whose checkpoint the next drop of a bounded frame's head keeps for
     /// cached recursion `name`, when it is not kept yet: the drop keeps the
     /// frame's last `capacity` rows of twice that, so its head is `capacity` rows on.
-    fn pending_row(&self, name: &str, node: &Ast, reach: volas_core::Reach, from: usize) -> Option<usize> {
+    fn pending_row(&self, name: &str, _node: &Ast, reach: volas_core::Reach, from: usize) -> Option<usize> {
         let w = self.window.as_ref().filter(|_| reach.history.recursive())?;
         // Compare frame-relative rows first: an ordinary append is already past
         // this boundary and needs neither absolute-coordinate sums nor an owner read.
         let row = w.capacity - 1 + reach.resume;
         if row < from || row >= self.inner.height() {
-            return None;
-        }
-        if crate::exec::requires_prefix_checkpoint(node) {
             return None;
         }
         let at = self.inner.origin() + row;
@@ -531,6 +602,7 @@ impl CacheRefresh<'_> {
         node: &Ast,
         (vr, height, since): (usize, usize, usize),
         pending: Option<usize>,
+        options: IndicatorOptions,
         budget: &mut MemoryBudget,
     ) -> Result<()> {
         let mut budget = budget.scope();
@@ -555,13 +627,14 @@ impl CacheRefresh<'_> {
         let led = (lead > 0).then(|| volas_core::dataframe::lead_frame_in(base, lead, &workspace, owner)).transpose()?;
         let led_bytes = led.as_ref().map_or(0, |frame| {
             volas_core::dataframe::lead_frame_metadata_bytes(frame.width())
+                + frame.source_directory_bytes()
                 + frame.columns().iter().map(Column::storage_bytes).sum::<u128>()
         });
         let df = led.as_ref().unwrap_or(base);
         let off = df.height() - height;
         work(df.height());
         workspace.check(df.height(), owner + led_bytes)?;
-        let frame = Frame::from(df).with_storage(Some(&workspace)).with_resident(owner + led_bytes);
+        let frame = Frame::from(df).with_proof(base).with_storage(Some(&workspace)).with_resident(owner + led_bytes).with_options(options);
         // an input the directive cannot read (an int64 past 2^53) is its own error — in the
         // rows the frame holds, or in those dropped without a checkpoint
         let fail = || match self.inner.computed_history_lost(name) {
@@ -592,18 +665,12 @@ impl CacheRefresh<'_> {
         };
         // the frame's first row the replay writes (the rows before it keep their values)
         let from = (checkpoint.at + 1).checked_sub(origin).ok_or_else(fail)?;
+        let source_binding = publication_binding(df, node, since, df.height(), from, options)?;
         let anchor_resident = anchors_bytes(&anchors, anchors.capacity());
         let boundary_resident = checkpoint_bytes(checkpoint.as_ref());
         let frame = frame.with_resident(anchor_resident + boundary_resident);
-        let deferred = crate::exec::requires_prefix_checkpoint(node);
-        if deferred || checkpoint.state.is_none() {
-            let (tail, after, before, kept) = if deferred {
-                let (tail, after, before) =
-                    history::replay_live_in(frame, node, &checkpoint, df.height(), since)?.ok_or_else(fail)?;
-                (tail, after, before, None)
-            } else {
-                history::replay_raw_in(frame, node, &checkpoint, pending)?.ok_or_else(fail)?
-            };
+        if checkpoint.state.is_none() {
+            let (tail, after, before, kept) = history::replay_raw_in(frame, node, &checkpoint, pending)?.ok_or_else(fail)?;
             let frame = frame.with_resident(tail.storage_bytes() + kept.as_ref().map_or(0, checkpoint_bytes));
             let before_bytes = before.as_ref().map_or(0, Vec::capacity) as u128 * 8;
             let after = after.map(|words| history::freeze(frame.with_resident(before_bytes), words)).transpose()?;
@@ -616,7 +683,7 @@ impl CacheRefresh<'_> {
             self.inner.publish_computed(name, CachePublication::Rows {
                 from, tail: &tail, continues: true,
                 states: CacheStates::Replay { states: [after.as_ref(), before.as_ref()], pending: kept.as_ref(), budget: &mut publication },
-                anchors, pending: None,
+                anchors, pending: None, source_binding,
             })?;
             return Ok(());
         }
@@ -654,10 +721,45 @@ impl CacheRefresh<'_> {
         drop((led, checkpoint, workspace));
         let mut publication = budget.scope();
         self.inner.publish_computed(name, CachePublication::Rows {
-            from, tail: &tail, continues: true, states: CacheStates::Replay { states, pending: kept, budget: &mut publication }, anchors, pending: None,
+            from, tail: &tail, continues: true, states: CacheStates::Replay { states, pending: kept, budget: &mut publication }, anchors, pending: None, source_binding,
         })?;
         Ok(())
     }
+}
+
+/// A fixed physical prefix also covers an observation window when each directly
+/// read input is present throughout the held history.
+fn window_context_is_exact(df: &DataFrame, node: &Ast, from: usize, options: IndicatorOptions) -> bool {
+    if options.window_clock == volas_core::Clock::Positions
+        || !crate::exec_resume::needs_observation_prefix(node.node(), options)
+    {
+        return true;
+    }
+    if from < crate::lookback::warm_span(crate::lookback::lookback(node)) {
+        return false;
+    }
+    let crate::types::Node::Command(cmd) = node.node() else { return false; };
+    cmd.args.spec.series.iter().enumerate().all(|(slot, default)| {
+        let name = match crate::exec::operand(&cmd.series, slot) {
+            Some(crate::types::Node::Data(name)) => name.as_str(),
+            None => *default,
+            _ => return false,
+        };
+        df.column(name).is_ok_and(|column| {
+            !column.validity().has_nulls() && !column.has_nan()
+        })
+    })
+}
+
+fn position_error() -> VolasError {
+    VolasError::Value("directive range is out of bounds".into())
+}
+
+fn publication_binding(
+    input: &DataFrame, node: &Ast, since: usize, end: usize, from: usize, options: IndicatorOptions,
+) -> Result<Option<CheckpointBinding>> {
+    if from == end { return Ok(None); }
+    history::source_binding(Frame::from(input).with_options(options), node, since, end).map(Some)
 }
 
 struct ResumeSpan {
@@ -673,115 +775,65 @@ struct PreparedResume {
     pending: Option<Option<CheckpointRef>>,
 }
 
-fn stage_words(
-    current: &mut Vec<f64>, candidate: &mut Vec<f64>, before: &mut Option<()>,
-    step: impl FnOnce(&[f64], &mut [f64]) -> Result<Option<f64>>,
-) -> Result<Option<f64>> {
-    *before = None;
-    let Some(value) = step(current, candidate)? else { return Ok(None); };
-    std::mem::swap(current, candidate);
-    *before = Some(());
-    Ok(Some(value))
-}
-
 #[cold]
 #[inline(never)]
 fn prepare_resume(
-    input: &DataFrame, node: &Ast, prior: &StateBuffer, span: ResumeSpan, dtype: DType, live: bool,
+    input: &DataFrame, node: &Ast, prior: &StateBuffer, span: ResumeSpan, options: IndicatorOptions,
     budget: &mut MemoryBudget,
 ) -> Result<Option<PreparedResume>> {
     let ResumeSpan { rows, since, mark, resident } = span;
     work(rows.len());
-    let whole = since >= input.origin();
-    if live {
-        if let Some(done) = resume_cache(input, node, prior, rows.clone(), since, mark, resident - prior.allocated_bytes())? {
-            let pending = mark.map(|end| checkpoint(input, node, done.marked, end, whole)
-                .and_then(|point| point.map(CheckpointRef::try_from).transpose())).transpose()?;
-            return Ok(Some(PreparedResume {
-                output: done.output,
-                states: [Some(done.final_state), Some(done.before_last)],
-                pending,
-            }));
-        }
+    let frame = Frame::from(input).with_options(options);
+    if crate::exec::uses_resume_cache(node, options) {
+        let Some(done) = resume_cache(input, node, prior, rows, since, mark, options, resident - prior.allocated_bytes())? else {
+            return Ok(None);
+        };
+        let pending = mark.map(|end| history::checkpoint_since(frame, node, done.marked, end, false, since)
+            .and_then(|point| point.map(CheckpointRef::try_from).transpose())).transpose()?;
+        return Ok(Some(PreparedResume {
+            output: done.output,
+            states: [Some(done.final_state), Some(done.before_last)],
+            pending,
+        }));
     }
 
+    if !matches!(node.continuation(), crate::types::Continuation::Chain(_)) {
+        return Ok(None);
+    }
     let mut budget = budget.scope();
     let snapshot = prior.snapshot(resident.saturating_sub(prior.allocated_bytes()), &mut budget)?;
-    let mut plan = MaterializationPlan::new("cache refresh", rows.len());
-    let slot = plan.push_workspace(0, resident + (rows.len() as u128 + 2 * snapshot.len() as u128) * 8);
-    let (admitted, storage) = plan.admit_with_conditional_workspace(&mut budget, slot)?;
-    admitted.finish();
-    let mut values = storage.alloc_vec(rows.len(), resident)?;
-    let mut state = storage.alloc_vec(snapshot.len(), resident + values.capacity() as u128 * 8)?;
-    state.extend_from_slice(&snapshot);
-    let mut candidate = storage.alloc_vec(snapshot.len(), resident + (values.capacity() + state.capacity()) as u128 * 8)?;
-    candidate.resize(snapshot.len(), 0.0);
+    let storage = DirectiveExecPlan::resume_chain_in(frame.with_resident(resident), node, &snapshot, rows.clone(), &mut budget)?;
+    let frame = frame.with_storage(Some(&storage)).with_resident(resident);
+    let mut state = snapshot.into_owned();
+    let mut before = None;
+    let mut output: Option<Column> = None;
     let mut pending = None;
     let mut from = rows.start;
-    let mut before = None;
-    while from < rows.end {
-        let live = resident + (values.capacity() + state.capacity() + candidate.capacity()) as u128 * 8;
-        let Some(value) = stage_words(&mut state, &mut candidate, &mut before, |current, next| {
-            scalar::step_prepared(input, node, current, (from, since), next, Some(&storage), live)
-        })?
-        else { break };
-        values.push(value);
-        from += 1;
-        if mark == Some(from) {
-            pending = Some(checkpoint_from_words(input, node, &state, from, whole, &storage, live)?);
-        }
-    }
-    let mut before = before.map(|()| candidate);
-    let mut output = scalar_output(dtype, values)?;
-    let stops = [mark.filter(|&end| end < rows.end - 1), Some(rows.end - 1), Some(rows.end)];
-    for end in stops.into_iter().flatten() {
+    for end in [mark.filter(|&end| end < rows.end - 1), Some(rows.end - 1), Some(rows.end)].into_iter().flatten() {
         if end <= from { continue; }
-        let live = resident + output.storage_bytes() + before.as_ref().map_or(0, |words| words.capacity() as u128 * 8);
-        let frame = Frame::from(input).with_storage(Some(&storage)).with_resident(live);
-        let Some((tail, next)) = crate::exec_resume::resume::resume_for(frame, node, &state, from..end, since, crate::exec_resume::prefix::Use::Preserve)?
+        let live = output.as_ref().map_or(0, Column::storage_bytes)
+            + before.as_ref().map_or(0, |words: &Vec<f64>| words.capacity() as u128 * 8);
+        let active = frame.with_resident(live);
+        let Some((tail, next)) = crate::exec_resume::resume::resume_for(active, node, &state, from..end, since, crate::exec_resume::prefix::Use::Preserve)?
         else { return Ok(None); };
-        if output.is_empty() {
-            output = tail;
-        } else {
+        if let Some(output) = &mut output {
             output.append(&tail)?;
+        } else {
+            output = Some(tail);
         }
         before = Some(std::mem::replace(&mut state, next));
         from = end;
-        if mark == Some(from) {
-            pending = Some(checkpoint_from_words(input, node, &state, from, whole, &storage, live)?);
+        if mark == Some(end) {
+            let mut words = active.alloc(state.len(), "checkpoint words", state.capacity() as u128 * 8)?;
+            words.extend_from_slice(&state);
+            pending = Some(history::checkpoint_since(active, node, Some(words), end, false, since)?
+                .map(CheckpointRef::try_from).transpose()?);
         }
     }
-    let Some(before) = before else { return Ok(None); };
-    drop(snapshot);
-    let resident = resident + output.storage_bytes();
-    let states = if live {
-        crate::exec::resumed_endpoints(node, state, before, resident)?
-    } else {
-        StateBuffer::word_pair_in_budget([Some(state), Some(before)], resident, &mut budget)?
-    };
+    let output = output.expect("resume has at least one row");
+    let states = StateBuffer::word_pair_in_budget([Some(state), before], resident + output.storage_bytes(), &mut budget)?;
     budget.commit();
     Ok(Some(PreparedResume { output, states, pending }))
-}
-
-fn checkpoint_from_words(
-    df: &DataFrame, node: &Ast, state: &[f64], end: usize, whole: bool,
-    workspace: &AdmittedWorkspace, resident: u128,
-) -> Result<Option<CheckpointRef>> {
-    workspace.check(state.len(), resident + size_of_val(state) as u128
-        + volas_core::StateWords::OWNED_HEADER_BYTES + CheckpointRef::HEADER_BYTES as u128)?;
-    let mut words = workspace.alloc_vec(state.len(), resident)?;
-    words.extend_from_slice(state);
-    checkpoint(df, node, Some(words), end, whole)?.map(CheckpointRef::try_from).transpose()
-}
-
-fn scalar_output(dtype: DType, words: Vec<f64>) -> Result<Column> {
-    if dtype == DType::Bool {
-        let mut values = volas_core::reserve_rows(words.len(), "cache boolean values")?;
-        values.extend(words.iter().map(|value| *value != 0.0));
-        let validity = Validity::from_valid_iter(words.len(), words.iter().map(|value| !value.is_nan()))?;
-        return Column::bool_with(values, validity);
-    }
-    Ok(Column::f64(words))
 }
 
 /// Replay and publish a cache tail with an explicit publication budget.
@@ -794,41 +846,20 @@ pub fn replay_cached(
     pending: Option<usize>,
     budget: &mut MemoryBudget,
 ) -> Result<()> {
-    CacheRefresh { inner: frame, window: None, observe: false }.replay_column(name, node, range, pending, budget)
+    let options = frame.computed_options(name).ok_or_else(position_error)?;
+    CacheRefresh { inner: frame, window: None, observe: false }.replay_column(name, node, range, pending, options, budget)
 }
 
 #[cfg(test)]
 mod work_tests {
     use super::*;
-
-    #[test]
-    fn a_partial_candidate_never_becomes_a_before_endpoint() {
-        let mut current = vec![-0.0, 7.0];
-        let mut candidate = vec![5.0, 6.0];
-        let mut before = Some(());
-        let result = stage_words(&mut current, &mut candidate, &mut before, |_, candidate| {
-            candidate[0] = 42.0;
-            Ok(None)
-        });
-        assert_eq!(result.unwrap(), None);
-        assert!(before.is_none());
-        assert_eq!(current[0].to_bits(), (-0.0f64).to_bits());
-        assert_eq!(current[1].to_bits(), 7.0f64.to_bits());
-        assert_eq!(candidate[0].to_bits(), 42.0f64.to_bits());
-        let retry = stage_words(&mut current, &mut candidate, &mut before, |current, candidate| {
-            candidate.copy_from_slice(current);
-            candidate[1] = 9.0;
-            Ok(Some(9.0))
-        }).unwrap();
-        assert_eq!(retry, Some(9.0));
-        assert_eq!(before.map(|()| candidate[1].to_bits()), Some(7.0f64.to_bits()));
-    }
+    use volas_core::DType;
 
     fn rows_after_appends(appends: usize) -> usize {
-        let missing = || DataFrame::new(vec!["close".into()], vec![Column::f64(vec![f64::NAN])], None).unwrap();
+        let missing = || DataFrame::new(vec!["close".into()], vec![Column::na_of(DType::F64, 1).unwrap()], None).unwrap();
         let mut frame = missing();
         let node = std::sync::Arc::new(crate::bind_frame(&crate::parse("ema:3").unwrap(), &|name| name == "close", "ema:3").unwrap());
-        PreparedCache::prepare(&frame, &node, "ema:3", 0).unwrap().publish(&mut frame).unwrap();
+        PreparedCache::prepare(&frame, &node, "ema:3", 0, volas_core::IndicatorOptions::default()).unwrap().publish(&mut frame).unwrap();
         REFRESH_ROWS.with(|count| count.set(0));
         for _ in 0..appends {
             frame.append(&missing()).unwrap();
@@ -855,7 +886,7 @@ mod work_tests {
         let ints = |values: Vec<i64>| DataFrame::new(vec!["close".into()], vec![Column::i64(values)], None).unwrap();
         let mut frame = ints(vec![10]);
         let node = std::sync::Arc::new(crate::bind_frame(&crate::parse("ema:3").unwrap(), &|name| name == "close", "ema:3").unwrap());
-        PreparedCache::prepare(&frame, &node, "ema:3", 0).unwrap().publish(&mut frame).unwrap();
+        PreparedCache::prepare(&frame, &node, "ema:3", 0, volas_core::IndicatorOptions::default()).unwrap().publish(&mut frame).unwrap();
         frame.append(&ints(vec![(1 << 53) + 1])).unwrap();
         observe_cold(&mut frame, None);
         frame.append(&ints(vec![10; held])).unwrap();
@@ -886,7 +917,7 @@ mod work_tests {
         let ints = |values: Vec<i64>| DataFrame::new(vec!["close".into()], vec![Column::i64(values)], None).unwrap();
         let mut frame = ints(vec![10]);
         let node = std::sync::Arc::new(crate::bind_frame(&crate::parse("ema:3").unwrap(), &|name| name == "close", "ema:3").unwrap());
-        PreparedCache::prepare(&frame, &node, "ema:3", 0).unwrap().publish(&mut frame).unwrap();
+        PreparedCache::prepare(&frame, &node, "ema:3", 0, volas_core::IndicatorOptions::default()).unwrap().publish(&mut frame).unwrap();
         let mut batch = vec![10; 12];
         batch[9] = (1 << 53) + 1;
         frame.append(&ints(batch)).unwrap();
@@ -908,14 +939,14 @@ mod work_tests {
         for text in ["ema:3", "rsi:3", "ema:3@(rsi:3)"] {
             let mut frame = closes(all[..9].to_vec());
             let node = std::sync::Arc::new(crate::bind_frame(&crate::parse(text).unwrap(), &|name| name == "close", text).unwrap());
-            PreparedCache::prepare(&frame, &node, text, 0).unwrap().publish(&mut frame).unwrap();
+            PreparedCache::prepare(&frame, &node, text, 0, volas_core::IndicatorOptions::default()).unwrap().publish(&mut frame).unwrap();
             frame.append(&closes(all[9..].to_vec())).unwrap();
             REFRESH_ROWS.with(|count| count.set(0));
             let (published, result) = refresh_cached(&mut frame, Some(text), None);
             result.unwrap();
             assert!(published && !frame.has_stale_computed(), "{text}");
             assert_eq!(REFRESH_ROWS.with(std::cell::Cell::get), 3, "{text}: the three stale rows only");
-            let expected = crate::execute(&closes(all.clone()), &node).unwrap().to_f64_vec().unwrap();
+            let expected = crate::execute(&closes(all.clone()), &node, volas_core::IndicatorOptions::default()).unwrap().to_f64_vec().unwrap();
             let got = frame.column(text).unwrap().to_f64_vec().unwrap();
             assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{text}");
         }
@@ -925,10 +956,10 @@ mod work_tests {
     /// append neither refreshes nor probes it, and its read still raises why.
     #[test]
     fn a_cold_column_with_a_lost_history_is_not_observed() {
-        let missing = || DataFrame::new(vec!["close".into()], vec![Column::f64(vec![f64::NAN])], None).unwrap();
+        let missing = || DataFrame::new(vec!["close".into()], vec![Column::na_of(DType::F64, 1).unwrap()], None).unwrap();
         let mut frame = missing();
         let node = std::sync::Arc::new(crate::bind_frame(&crate::parse("ema:3").unwrap(), &|name| name == "close", "ema:3").unwrap());
-        PreparedCache::prepare(&frame, &node, "ema:3", 0).unwrap().publish(&mut frame).unwrap();
+        PreparedCache::prepare(&frame, &node, "ema:3", 0, volas_core::IndicatorOptions::default()).unwrap().publish(&mut frame).unwrap();
         let why = VolasError::Value("an input past 2^53".into());
         frame.set_computed_checkpoint("ema:3", Err(Some(why.clone()))).unwrap();
         REFRESH_ROWS.with(|count| count.set(0));

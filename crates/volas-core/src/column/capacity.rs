@@ -4,16 +4,23 @@ use std::sync::Arc;
 use super::*;
 
 #[cold]
+pub(crate) fn buffer_allocated_bytes<T: crate::Element + Send + Sync + 'static>(buffer: &crate::Buffer<T>) -> u128 {
+    let capacity = if buffer.is_borrowed() {
+        buffer.keepalive().downcast_ref::<Vec<T>>().map_or(buffer.len(), Vec::capacity)
+    } else {
+        buffer.capacity()
+    };
+    capacity as u128 * size_of::<T>() as u128
+}
+
 pub(crate) fn capacity_error() -> VolasError { VolasError::Overflow("cannot reserve column growth: capacity overflow".into()) }
 #[cold]
 pub(crate) fn allocation_error(error: std::collections::TryReserveError) -> VolasError {
     VolasError::Overflow(format!("cannot reserve column growth: {error}"))
 }
-// Mask work belongs only to nullable storage; float/datetime growth never
-// dispatches the source's validity or reads its cell presence.
 #[inline]
 fn missing(source: Option<&Column>, cell: Option<usize>) -> bool {
-    source.is_none_or(|s| cell.map_or_else(|| s.validity().is_some_and(Validity::has_nulls), |row| !s.is_valid(row)))
+    source.is_none_or(|s| cell.map_or_else(|| s.has_missing(), |row| !s.is_valid(row)))
 }
 
 #[inline]
@@ -97,8 +104,8 @@ impl Column {
     #[inline]
     pub fn storage_identity(&self) -> ColumnIdentity {
         match &self.data {
-            ColumnData::F64(b) => ColumnIdentity(0, b.as_ptr() as usize, 0, None, b.len()),
-            ColumnData::F32(b) => ColumnIdentity(1, b.as_ptr() as usize, 0, None, b.len()),
+            ColumnData::F64(b, v) => ColumnIdentity(0, b.as_ptr() as usize, 0, validity_id(v), b.len()),
+            ColumnData::F32(b, v) => ColumnIdentity(1, b.as_ptr() as usize, 0, validity_id(v), b.len()),
             ColumnData::Bool(b, v) => ColumnIdentity(2, b.as_ptr() as usize, 0, validity_id(v), b.len()),
             ColumnData::I64(b, v) => ColumnIdentity(3, b.as_ptr() as usize, 0, validity_id(v), b.len()),
             ColumnData::I32(b, v) => ColumnIdentity(4, b.as_ptr() as usize, 0, validity_id(v), b.len()),
@@ -106,7 +113,7 @@ impl Column {
                 let (off, data, len) = b.identity();
                 ColumnIdentity(5, off, data, validity_id(v), len)
             }
-            ColumnData::Datetime(b) => ColumnIdentity(6, b.as_ptr() as usize, 0, None, b.len()),
+            ColumnData::Datetime(b, v) => ColumnIdentity(6, b.as_ptr() as usize, 0, validity_id(v), b.len()),
         }
     }
 
@@ -130,6 +137,19 @@ impl Column {
         }
     }
 
+    /// Capacity of the owned or shared backing allocations held by this column.
+    pub fn allocated_bytes(&self) -> u128 {
+        let payload = match &self.data {
+            ColumnData::F64(b, _) => buffer_allocated_bytes(b),
+            ColumnData::F32(b, _) => buffer_allocated_bytes(b),
+            ColumnData::I64(b, _) | ColumnData::Datetime(b, _) => buffer_allocated_bytes(b),
+            ColumnData::I32(b, _) => buffer_allocated_bytes(b),
+            ColumnData::Bool(b, _) => buffer_allocated_bytes(b),
+            ColumnData::Str(b, _) => b.allocated_bytes(),
+        };
+        payload + self.validity().allocated_bytes()
+    }
+
     /// Exact byte footprint of materializing this whole column.
     #[inline]
     pub fn storage_bytes(&self) -> u128 {
@@ -142,23 +162,23 @@ impl Column {
     pub(crate) fn slice_buffer_kind(&self, start: usize, end: usize, spare: usize) -> crate::BufferKind {
         let count = end - start;
         match &self.data {
-            ColumnData::F64(_) => crate::BufferKind::FixedColumn {
+            ColumnData::F64(_, v) => crate::BufferKind::FixedColumn {
                 dtype: DType::F64,
                 rows: count,
                 spare,
-                validity: crate::ValiditySpec::None,
+                validity: if v.has_nulls() { crate::ValiditySpec::Bitmap { rows: count } } else { crate::ValiditySpec::None },
             },
-            ColumnData::F32(_) => crate::BufferKind::FixedColumn {
+            ColumnData::F32(_, v) => crate::BufferKind::FixedColumn {
                 dtype: DType::F32,
                 rows: count,
                 spare,
-                validity: crate::ValiditySpec::None,
+                validity: if v.has_nulls() { crate::ValiditySpec::Bitmap { rows: count } } else { crate::ValiditySpec::None },
             },
-            ColumnData::Datetime(_) => crate::BufferKind::FixedColumn {
+            ColumnData::Datetime(_, v) => crate::BufferKind::FixedColumn {
                 dtype: DType::Datetime,
                 rows: count,
                 spare: 0,
-                validity: crate::ValiditySpec::None,
+                validity: if v.has_nulls() { crate::ValiditySpec::Bitmap { rows: count } } else { crate::ValiditySpec::None },
             },
             ColumnData::Bool(_, v) => crate::BufferKind::FixedColumn {
                 dtype: DType::Bool,
@@ -220,8 +240,8 @@ impl Column {
     #[inline]
     pub(crate) fn can_compact_in_place(&self, start: usize, end: usize, spare: usize) -> bool {
         match &self.data {
-            ColumnData::F64(v) => v.can_compact_in_place(start, end, spare),
-            ColumnData::F32(v) => v.can_compact_in_place(start, end, spare),
+            ColumnData::F64(v, valid) => !valid.has_nulls() && v.can_compact_in_place(start, end, spare),
+            ColumnData::F32(v, valid) => !valid.has_nulls() && v.can_compact_in_place(start, end, spare),
             _ => false,
         }
     }
@@ -267,7 +287,7 @@ impl Column {
                 dtype: self.dtype(),
                 rows: len,
                 spare: 0,
-                validity: if self.validity().is_some() && (n != 0 || self.has_missing()) {
+                validity: if n != 0 || self.has_missing() {
                     crate::ValiditySpec::Bitmap { rows: len }
                 } else {
                     crate::ValiditySpec::None
@@ -293,7 +313,7 @@ impl Column {
         let count = rows.len();
         Ok(match &self.data {
             ColumnData::Str(b, v) => {
-                let data: u128 = rows.map(|i| b.get(i).len() as u128).sum();
+                let data: u128 = rows.filter(|&i| v.is_valid_in_bounds(i)).map(|i| b.get(i).len() as u128).sum();
                 let (row_cap, data_cap) = super::gather::str_gather_capacities(count, data, spare, bytes)?;
                 crate::BufferKind::StrColumn {
                     rows: count,
@@ -321,7 +341,7 @@ impl Column {
                     dtype: self.dtype(),
                     rows: count,
                     spare: cap.saturating_sub(count),
-                    validity: if self.validity().is_some_and(Validity::has_nulls) {
+                    validity: if self.has_missing() {
                         crate::ValiditySpec::Bitmap { rows: count }
                     } else {
                         crate::ValiditySpec::None
@@ -378,45 +398,7 @@ impl Column {
 
     /// Exact [`crate::BufferKind`] for materializing [`Column::cum_extreme`].
     pub(crate) fn cum_extreme_buffer_kind(&self, want_max: bool) -> crate::BufferKind {
-        let len = self.len();
-        match &self.data {
-            ColumnData::Str(b, v) => {
-                let mut best: Option<usize> = None;
-                let mut data = 0u128;
-                for i in 0..len {
-                    if v.is_valid(i) {
-                        best = Some(match best {
-                            None => i,
-                            Some(prev) => {
-                                let o = b.get(i).cmp(b.get(prev));
-                                if (want_max && o == Ordering::Greater)
-                                    || (!want_max && o == Ordering::Less)
-                                {
-                                    i
-                                } else {
-                                    prev
-                                }
-                            }
-                        });
-                        data = data.saturating_add(b.get(best.unwrap()).len() as u128);
-                    } else {
-                        data = data.saturating_add(b.get(i).len() as u128);
-                    }
-                }
-                crate::BufferKind::StrColumn {
-                    rows: len,
-                    spare_rows: 0,
-                    payload_bytes: data,
-                    spare_bytes: 0,
-                    validity: if v.has_nulls() {
-                        crate::ValiditySpec::Bitmap { rows: len }
-                    } else {
-                        crate::ValiditySpec::None
-                    },
-                }
-            }
-            _ => self.slice_buffer_kind(0, len, 0),
-        }
+        self.optional_gather_kind(self.cumulative_extreme_positions(want_max, crate::ReductionOptions::default()))
     }
 
     /// Exact byte footprint of materializing [`Column::cum_extreme`].
@@ -432,9 +414,9 @@ impl Column {
     #[inline]
     pub(crate) fn growth_is_prepared(&self, added: usize, replaces: bool) -> bool {
         match &self.data {
-            ColumnData::F64(b) => b.is_reserved_from(written_from(b.len(), replaces), added),
-            ColumnData::F32(b) => b.is_reserved_from(written_from(b.len(), replaces), added),
-            ColumnData::Datetime(b) => b.is_reserved_from(written_from(b.len(), replaces), added),
+            ColumnData::F64(b, v) => !v.has_nulls() && b.is_reserved_from(written_from(b.len(), replaces), added),
+            ColumnData::F32(b, v) => !v.has_nulls() && b.is_reserved_from(written_from(b.len(), replaces), added),
+            ColumnData::Datetime(b, v) => !v.has_nulls() && b.is_reserved_from(written_from(b.len(), replaces), added),
             _ => false,
         }
     }
@@ -459,9 +441,15 @@ impl Column {
         replaces: bool,
     ) -> Result<u128> {
         match &self.data {
-            ColumnData::F64(b) => b.growth_bytes(written_from(b.len(), replaces), added),
-            ColumnData::F32(b) => b.growth_bytes(written_from(b.len(), replaces), added),
-            ColumnData::Datetime(b) => b.growth_bytes(written_from(b.len(), replaces), added),
+            ColumnData::F64(b, v) => Ok(b
+                .growth_bytes(written_from(b.len(), replaces), added)?
+                .saturating_add(v.growth_bytes(b.len(), added, has_missing)?)),
+            ColumnData::F32(b, v) => Ok(b
+                .growth_bytes(written_from(b.len(), replaces), added)?
+                .saturating_add(v.growth_bytes(b.len(), added, has_missing)?)),
+            ColumnData::Datetime(b, v) => Ok(b
+                .growth_bytes(written_from(b.len(), replaces), added)?
+                .saturating_add(v.growth_bytes(b.len(), added, has_missing)?)),
             ColumnData::Bool(b, v) => Ok(b
                 .growth_bytes(written_from(b.len(), replaces), added)?
                 .saturating_add(v.growth_bytes(b.len(), added, has_missing)?)),
@@ -526,9 +514,18 @@ impl Column {
         slot: crate::PlanSlot,
     ) -> Result<()> {
         match &mut self.data {
-            ColumnData::F64(b) => b.try_reserve_from_admitted(written_from(b.len(), replaces), added, admitted, slot)?,
-            ColumnData::F32(b) => b.try_reserve_from_admitted(written_from(b.len(), replaces), added, admitted, slot)?,
-            ColumnData::Datetime(b) => b.try_reserve_from_admitted(written_from(b.len(), replaces), added, admitted, slot)?,
+            ColumnData::F64(b, v) => {
+                b.try_reserve_from_admitted(written_from(b.len(), replaces), added, admitted, slot)?;
+                v.prepare_growth_admitted(b.len(), added, has_missing, admitted, slot)?;
+            }
+            ColumnData::F32(b, v) => {
+                b.try_reserve_from_admitted(written_from(b.len(), replaces), added, admitted, slot)?;
+                v.prepare_growth_admitted(b.len(), added, has_missing, admitted, slot)?;
+            }
+            ColumnData::Datetime(b, v) => {
+                b.try_reserve_from_admitted(written_from(b.len(), replaces), added, admitted, slot)?;
+                v.prepare_growth_admitted(b.len(), added, has_missing, admitted, slot)?;
+            }
             ColumnData::Bool(b, v) => {
                 b.try_reserve_from_admitted(written_from(b.len(), replaces), added, admitted, slot)?;
                 v.prepare_growth_admitted(b.len(), added, has_missing, admitted, slot)?;
@@ -554,9 +551,15 @@ impl Column {
     /// from `from` on (and their validity mask) exclusively writable.
     pub(crate) fn scatter_growth_bytes(&self, from: usize, has_missing: bool) -> Result<u128> {
         match &self.data {
-            ColumnData::F64(b) => b.growth_bytes(from, 0),
-            ColumnData::F32(b) => b.growth_bytes(from, 0),
-            ColumnData::Datetime(b) => b.growth_bytes(from, 0),
+            ColumnData::F64(b, v) => {
+                Ok(b.growth_bytes(from, 0)?.saturating_add(v.scatter_growth_bytes(b.len(), from, has_missing)?))
+            }
+            ColumnData::F32(b, v) => {
+                Ok(b.growth_bytes(from, 0)?.saturating_add(v.scatter_growth_bytes(b.len(), from, has_missing)?))
+            }
+            ColumnData::Datetime(b, v) => {
+                Ok(b.growth_bytes(from, 0)?.saturating_add(v.scatter_growth_bytes(b.len(), from, has_missing)?))
+            }
             ColumnData::Bool(b, v) => {
                 Ok(b.growth_bytes(from, 0)?.saturating_add(v.scatter_growth_bytes(b.len(), from, has_missing)?))
             }
@@ -594,9 +597,18 @@ impl Column {
         slot: crate::PlanSlot,
     ) -> Result<Option<Arc<crate::Bitmap>>> {
         match &mut self.data {
-            ColumnData::F64(b) => { b.try_reserve_from_admitted(from, 0, admitted, slot)?; Ok(None) }
-            ColumnData::F32(b) => { b.try_reserve_from_admitted(from, 0, admitted, slot)?; Ok(None) }
-            ColumnData::Datetime(b) => { b.try_reserve_from_admitted(from, 0, admitted, slot)?; Ok(None) }
+            ColumnData::F64(b, v) => {
+                b.try_reserve_from_admitted(from, 0, admitted, slot)?;
+                v.stage_scatter_admitted(b.len(), from, has_missing, admitted, slot)
+            }
+            ColumnData::F32(b, v) => {
+                b.try_reserve_from_admitted(from, 0, admitted, slot)?;
+                v.stage_scatter_admitted(b.len(), from, has_missing, admitted, slot)
+            }
+            ColumnData::Datetime(b, v) => {
+                b.try_reserve_from_admitted(from, 0, admitted, slot)?;
+                v.stage_scatter_admitted(b.len(), from, has_missing, admitted, slot)
+            }
             ColumnData::Bool(b, v) => {
                 b.try_reserve_from_admitted(from, 0, admitted, slot)?;
                 v.stage_scatter_admitted(b.len(), from, has_missing, admitted, slot)
@@ -615,7 +627,8 @@ impl Column {
 
     pub(crate) fn install_staged_validity(&mut self, staged: Option<Arc<crate::Bitmap>>) {
         match &mut self.data {
-            ColumnData::Bool(_, v) | ColumnData::I64(_, v) | ColumnData::I32(_, v) => {
+            ColumnData::F64(_, v) | ColumnData::F32(_, v) | ColumnData::Datetime(_, v)
+            | ColumnData::Bool(_, v) | ColumnData::I64(_, v) | ColumnData::I32(_, v) => {
                 v.install_staged(staged);
             }
             _ => {}
@@ -632,8 +645,8 @@ impl Column {
 
     pub(crate) fn finish_growth(&mut self) {
         match &mut self.data {
-            ColumnData::Bool(_, v) | ColumnData::I64(_, v) | ColumnData::I32(_, v) | ColumnData::Str(_, v) => v.finish_growth(),
-            _ => {}
+            ColumnData::F64(_, v) | ColumnData::F32(_, v) | ColumnData::Datetime(_, v)
+            | ColumnData::Bool(_, v) | ColumnData::I64(_, v) | ColumnData::I32(_, v) | ColumnData::Str(_, v) => v.finish_growth(),
         }
     }
 }

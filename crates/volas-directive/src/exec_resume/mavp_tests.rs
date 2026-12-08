@@ -84,7 +84,7 @@ fn cached_mavp_carries_only_complete_input_rows_during_warmup() {
         volas_core::Column::f64(vec![2.0; 3]),
     ], None).unwrap();
     let node = crate::parse("mavp:2,2,1@close,periods").unwrap();
-    let (values, after, _, _) = crate::exec::execute_for_cache(&df, &node).unwrap();
+    let (values, after, _, _) = crate::exec::execute_for_cache(&df, &node, volas_core::IndicatorOptions::default()).unwrap();
     assert!(values.as_f64().unwrap().iter().all(|x| x.is_nan()));
     assert!(crate::exec::admits_state(&node, &after.unwrap()));
 }
@@ -158,7 +158,7 @@ fn finite_mavp_checkpoints_keep_only_periods_selected_before_the_mark() {
 
     let mut out = Vec::new();
     mavp.resume(&real, &periods, (10, 0), early, 12, &mut out).unwrap().unwrap();
-    assert_eq!(out, pass.values[12..]);
+    assert_eq!(out, pass.values.as_f64().unwrap()[12..]);
 
     let duplicate: Vec<_> = early.iter().chain(&early[1..]).copied().collect();
     assert!(mavp.resume(&real, &periods, (10, 0), &duplicate, 12, &mut Vec::new()).unwrap().is_none());
@@ -179,7 +179,7 @@ fn recursive_states_keep_selected_stages_and_one_shared_tail() {
         assert_eq!(mavp.live(&sealed).unwrap().as_deref(), Some(early));
         let mut out = Vec::new();
         let advanced = mavp.resume(&real, &periods, (0, 0), &sealed, 150, &mut out).unwrap().unwrap();
-        assert_eq!(out, pass.values[150..]);
+        assert_eq!(out, pass.values.as_f64().unwrap()[150..]);
         assert_eq!(mavp.live(&advanced).unwrap().as_deref(), Some(pass.after.as_slice()));
     }
 }
@@ -379,8 +379,8 @@ fn mavp_with_missing_operands_fits_the_execution_plan() {
     let text = "mavp:1,128,1@close,p";
     let parsed = crate::parse(text).unwrap();
     let node = crate::bind_frame_resolved(&parsed, &|name| df.has_column(name).then(|| name.to_string()), text).unwrap();
-    let expected = crate::exec::execute(&df, &node).unwrap();
-    let (cached, _, _, _) = crate::exec::execute_for_cache(&df, &node).unwrap();
+    let expected = crate::exec::execute(&df, &node, volas_core::IndicatorOptions::default()).unwrap();
+    let (cached, _, _, _) = crate::exec::execute_for_cache(&df, &node, volas_core::IndicatorOptions::default()).unwrap();
     assert_eq!(cached.len(), n);
     assert!(cached.as_f64().unwrap().iter().zip(expected.as_f64().unwrap())
         .all(|(cached, expected)| cached.to_bits() == expected.to_bits()));

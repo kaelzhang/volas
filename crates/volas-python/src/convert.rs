@@ -404,25 +404,26 @@ impl<'py> FromPyObject<'_, 'py> for ColumnPosition {
 }
 
 /// The i-th element of a column as a Python scalar.
-pub(crate) fn scalar_to_py(py: Python<'_>, col: &Column, i: usize) -> PyResult<Py<PyAny>> {
-    Ok(match col.view() {
-        ColumnView::F64(v) => v[i].into_pyobject(py).unwrap().into_any().unbind(),
-        ColumnView::F32(v) => (v[i] as f64).into_pyobject(py).unwrap().into_any().unbind(),
-        // an int/bool missing cell is the volas.NA symbol (pandas tolist semantics)
-        ColumnView::I64(v, val) if val.is_valid(i) => v[i].into_pyobject(py).unwrap().into_any().unbind(),
-        ColumnView::I32(v, val) if val.is_valid(i) => (v[i] as i64).into_pyobject(py).unwrap().into_any().unbind(),
-        ColumnView::Bool(v, val) if val.is_valid(i) => {
-            v[i].into_pyobject(py).unwrap().to_owned().into_any().unbind()
-        }
-        ColumnView::Str(v, val) if val.is_valid(i) => crate::pyheap::text_object(py, v.get(i))?.unbind(),
-        ColumnView::I64(..) | ColumnView::I32(..) | ColumnView::Bool(..) | ColumnView::Str(..) => na(py),
-        // a datetime cell is a volas.Timestamp (matching the index-label
-        // scalar type and pandas); a NaT cell is volas.NA (the unified missing
-        // singleton). A column holds UTC instants, so the cell is UTC-aware.
-        ColumnView::Datetime(v) if v[i] == i64::MIN => na(py),
-        ColumnView::Datetime(v) => return Py::new(py, PyTimestamp { ns: v[i], tz: Tz::DATETIME_COLUMN })
-            .map(|v| v.into_any()),
-    })
+pub(crate) fn scalar_to_py(py: Python<'_>, col: &Column, row: usize) -> PyResult<Py<PyAny>> {
+    box_cell(py, col, row, false)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PandasBackend {
+    NumpyNullable,
+    Numpy,
+    PyArrow,
+}
+
+pub(crate) fn parse_backend(value: &str) -> PyResult<PandasBackend> {
+    match value {
+        "numpy_nullable" => Ok(PandasBackend::NumpyNullable),
+        "numpy" => Ok(PandasBackend::Numpy),
+        "pyarrow" => Ok(PandasBackend::PyArrow),
+        _ => Err(pyo3::exceptions::PyValueError::new_err(
+            "dtype_backend must be 'numpy_nullable', 'numpy', or 'pyarrow'",
+        )),
+    }
 }
 
 /// Cached numpy scalar **type** objects (`np.float64` etc.), so a boundary box is
@@ -494,47 +495,49 @@ pub(crate) fn np_bool(py: Python<'_>, b: bool) -> PyResult<Py<PyAny>> {
 /// Element `i` as a **numpy** scalar (pandas' direct `s[i]` / `iloc` / `at`
 /// semantics), matching the column dtype. Bulk paths (`to_list`, iteration) use
 /// [`scalar_to_py`] instead, which yields native Python scalars like pandas.
-pub(crate) fn np_scalar_to_py(py: Python<'_>, col: &Column, i: usize) -> PyResult<Py<PyAny>> {
-    match col.view() {
-        // a float carries missing in-band as NaN -> np.float64(nan), like pandas.
-        ColumnView::F64(v) => np_f64(py, v[i]),
-        ColumnView::F32(v) => np_f32(py, v[i]),
-        // an int/bool missing cell surfaces as the volas.NA symbol.
-        ColumnView::I64(v, val) => if val.is_valid(i) { np_i64(py, v[i]) } else { Ok(na(py)) },
-        ColumnView::I32(v, val) => if val.is_valid(i) { np_i32(py, v[i]) } else { Ok(na(py)) },
-        ColumnView::Bool(v, val) => if val.is_valid(i) { np_bool(py, v[i]) } else { Ok(na(py)) },
-        // str -> Python str; datetime -> np.datetime64 (already numpy) — as scalar_to_py.
-        ColumnView::Str(_, _) | ColumnView::Datetime(_) => scalar_to_py(py, col, i),
-    }
+pub(crate) fn np_scalar_to_py(py: Python<'_>, col: &Column, row: usize) -> PyResult<Py<PyAny>> {
+    box_cell(py, col, row, true)
 }
 
 /// Box a [`Scalar`] reduction result as its matching numpy scalar (the external
 /// representation of `sum` / `min` / … — pandas returns `np.int64` / `np.float64`
 /// / `np.bool_`).
-pub(crate) fn scalar_to_numpy(py: Python<'_>, s: Scalar) -> PyResult<Py<PyAny>> {
-    match s {
-        Scalar::F64(x) => np_f64(py, x),
-        Scalar::F32(x) => np_f32(py, x),
-        Scalar::I64(x) => np_i64(py, x),
-        Scalar::I32(x) => np_i32(py, x),
-        Scalar::Bool(b) => np_bool(py, b),
+pub(crate) fn scalar_to_numpy(py: Python<'_>, value: Scalar) -> PyResult<Py<PyAny>> {
+    box_number(py, value, true)
+}
+
+fn box_cell(py: Python<'_>, col: &Column, row: usize, numpy: bool) -> PyResult<Py<PyAny>> {
+    if !col.is_valid(row) {
+        return Ok(na(py));
+    }
+    match col.view() {
+        ColumnView::Str(values, _) => Ok(crate::pyheap::text_object(py, values.get(row))?.unbind()),
+        ColumnView::Datetime(values, _) => {
+            Py::new(py, PyTimestamp { ns: values[row], tz: Tz::DATETIME_COLUMN }).map(Py::into_any)
+        }
+        _ => box_number(py, col.numeric_scalar_at(row).map_err(crate::pyerr)?, numpy),
     }
 }
 
-/// The min/max **value** at `want_max`, typed by dtype: numeric/bool reduce to a
-/// numpy scalar (native and exact — an i64 extreme survives past 2^53), `str` to
-/// a Python `str`, `datetime` to `np.datetime64`. Order-based selection, so it
-/// never routes str/datetime through the f64 funnel (which would collapse them).
-/// An all-NA str/datetime column yields `volas.NA`; numeric yields `np.float64`
-/// NaN (the existing [`Column::extreme`] behaviour). Backs `Series.min`/`max`.
-pub(crate) fn extreme_value(py: Python<'_>, col: &Column, want_max: bool) -> PyResult<Py<PyAny>> {
-    match col.view() {
-        ColumnView::Str(..) | ColumnView::Datetime(..) => match col.arg_extreme(want_max) {
-            Some(i) => scalar_to_py(py, col, i),
-            None => Ok(na(py)),
-        },
-        _ => scalar_to_numpy(py, col.extreme(want_max)),
+fn box_number(py: Python<'_>, value: Scalar, numpy: bool) -> PyResult<Py<PyAny>> {
+    if numpy {
+        match value {
+            Scalar::F64(x) if !x.is_nan() => return np_f64(py, x),
+            Scalar::F32(x) if !x.is_nan() => return np_f32(py, x),
+            Scalar::I64(x) => return np_i64(py, x),
+            Scalar::I32(x) => return np_i32(py, x),
+            Scalar::Bool(x) => return np_bool(py, x),
+            _ => {}
+        }
     }
+    Ok(match value {
+        Scalar::NA(_) => na(py),
+        Scalar::F64(x) => x.into_pyobject(py).unwrap().into_any().unbind(),
+        Scalar::F32(x) => f64::from(x).into_pyobject(py).unwrap().into_any().unbind(),
+        Scalar::I64(x) => x.into_pyobject(py).unwrap().into_any().unbind(),
+        Scalar::I32(x) => x.into_pyobject(py).unwrap().into_any().unbind(),
+        Scalar::Bool(x) => x.into_pyobject(py).unwrap().to_owned().into_any().unbind(),
+    })
 }
 
 /// Render an index label at position `i` as a **typed** Python object: a

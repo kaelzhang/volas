@@ -12,7 +12,7 @@
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyFloat, PyInt, PyString};
-use volas_core::{datetime::NAT, BufferKind, Column, DType, TextCastCell, TextCastPrice, Validity, ValiditySpec};
+use volas_core::{BufferKind, Column, DType, FloatNaNMode, TextCastCell, TextCastPrice, Validity, ValiditySpec};
 
 use super::{admit_str_column_builder, str_column_bytes, Utf8Counter};
 use crate::array_like::{py_int_range, PyIntRange};
@@ -88,7 +88,7 @@ pub(crate) struct CellLayout<'py> {
     dtype: DType,
     masked: bool,
     /// Whether a float `NaN` is a missing cell (pandas' `object` columns spell one so).
-    nan_missing: bool,
+    mode: FloatNaNMode,
     text_bytes: u128,
     held: Vec<HeldCell<'py>>,
 }
@@ -169,9 +169,9 @@ fn normalize<'py>(item: &Bound<'py, PyAny>, utf8: &mut Utf8Counter<'py>, text: &
 }
 
 impl Seen {
-    fn add(&mut self, class: Class, nan_missing: bool) {
+    fn add(&mut self, class: Class, mode: FloatNaNMode) {
         match class {
-            Class::Float(x) if nan_missing && x.is_nan() => self.missing = true,
+            Class::Float(x) if mode.is_na(x) => self.missing = true,
             Class::Missing => self.missing = true,
             Class::MissingInstant => self.nat = true,
             Class::Bool(_) => self.bools = true,
@@ -194,12 +194,12 @@ impl Seen {
     /// column; text (missing cells among it) a string column; bools a bool column,
     /// integers (bools among them) an int64 column, any float a float64 column (an
     /// integer it does not hold exactly refused), and no present cell a float64 column
-    /// of `NaN` — a missing cell kept missing in each. Anything else has no column.
+    /// with missing cells stored in its validity bitmap.
     fn select(self) -> PyResult<(DType, bool)> {
         let numbers = self.bools || self.ints || self.floats || self.nan || self.wide;
         let none = self.missing || self.nat;
-        if (self.instants || self.nat) && !(self.bools || self.ints || self.floats || self.texts || self.wide) {
-            return Ok((DType::Datetime, none || self.nan));
+        if (self.instants || self.nat) && !(numbers || self.texts) {
+            return Ok((DType::Datetime, none));
         }
         if self.wide {
             return Err(crate::coerce::int64_overflow());
@@ -215,7 +215,7 @@ impl Seen {
             if let Some(x) = self.inexact.filter(|_| self.ints) {
                 return Err(pyerr(volas_core::VolasError::DType(format!("{x} is not exactly representable as float64"))));
             }
-            return Ok((DType::F64, false));
+            return Ok((DType::F64, none));
         }
         Ok((if self.ints { DType::I64 } else { DType::Bool }, none))
     }
@@ -230,25 +230,17 @@ fn i64_to_f64_exact(x: i64) -> Option<f64> {
 impl<'py> CellLayout<'py> {
     /// Classify `rows` cells, each once, the hold of the cells no exact builtin is
     /// admitted as it grows, and decide their column.
-    pub(crate) fn read(cells: impl Iterator<Item = Bound<'py, PyAny>>, rows: usize) -> PyResult<Self> {
-        Self::read_with(cells, rows, false)
-    }
-
-    /// [`read`](Self::read) of the cells of a pandas `object` column, which spells a
-    /// missing cell as a float `NaN` too.
-    pub(crate) fn read_object(cells: impl Iterator<Item = Bound<'py, PyAny>>, rows: usize) -> PyResult<Self> {
-        Self::read_with(cells, rows, true)
-    }
-
-    fn read_with(cells: impl Iterator<Item = Bound<'py, PyAny>>, rows: usize, nan_missing: bool) -> PyResult<Self> {
-        let (seen, text_bytes, held) = classify(cells, nan_missing)?;
+    pub(crate) fn read(
+        cells: impl Iterator<Item = Bound<'py, PyAny>>, rows: usize, mode: FloatNaNMode,
+    ) -> PyResult<Self> {
+        let (seen, text_bytes, held) = classify(cells, mode)?;
         let (dtype, masked) = seen.select()?;
-        Ok(Self { rows, dtype, masked, nan_missing, text_bytes, held })
+        Ok(Self { rows, dtype, masked, mode, text_bytes, held })
     }
 
     /// Whether a cell of `class` is missing in the column.
     fn is_missing(&self, class: Class) -> bool {
-        matches!(class, Class::Missing | Class::MissingInstant) || (self.nan_missing && matches!(class, Class::Float(x) if x.is_nan()))
+        matches!(class, Class::Missing | Class::MissingInstant) || matches!(class, Class::Float(x) if self.mode.is_na(x))
     }
 
     /// The dtype of the column the cells build.
@@ -261,7 +253,7 @@ impl<'py> CellLayout<'py> {
         match self.dtype {
             DType::Utf8 => str_column_bytes(self.rows, self.text_bytes, self.masked),
             dtype => {
-                let validity = if self.masked && !dtype.is_float() && dtype != DType::Datetime && self.rows > 0 {
+                let validity = if self.masked && self.rows > 0 {
                     ValiditySpec::Bitmap { rows: self.rows }
                 } else {
                     ValiditySpec::None
@@ -294,7 +286,6 @@ impl<'py> CellLayout<'py> {
                 (DType::F64, Class::Int(x)) => Some(TextCastCell::F64(x as f64)),
                 (DType::F64, Class::Float(x)) => Some(TextCastCell::F64(x)),
                 (DType::Datetime, Class::Instant(ns)) => Some(TextCastCell::Datetime(ns)),
-                (DType::Datetime, Class::Float(x)) if x.is_nan() => Some(TextCastCell::Datetime(NAT)),
                 _ => {
                     outcome = Ok(false);
                     None
@@ -336,14 +327,16 @@ impl<'py> CellLayout<'py> {
     /// they were classified are classified again and build the column they now decide,
     /// refused once it holds more bytes than the `planned` source was admitted at.
     pub(crate) fn build<I: Iterator<Item = Bound<'py, PyAny>>>(&self, cells: impl Fn() -> I, planned: Planned) -> PyResult<Column> {
+        if let Some(planned) = planned {
+            planned.admit_cells(self.rows, self.column_bytes(), self.held_bytes())?;
+        }
         if let Some(col) = self.build_planned(&cells, planned)? {
             return Ok(col);
         }
-        let changed = Self::read_with(cells(), self.rows, self.nan_missing)?;
-        if changed.dtype != DType::Utf8 {
-            if let Some(planned) = planned {
-                planned.admit_text(changed.rows, changed.column_bytes())?;
-            }
+        let changed = Self::read(cells(), self.rows, self.mode)?;
+        if let Some(planned) = planned {
+            let held = planned.budget().held.saturating_add(changed.held_bytes());
+            planned.admit_cells(changed.rows, changed.column_bytes(), held)?;
         }
         changed.build_planned(&cells, planned)?.ok_or_else(crate::coerce::column_value_error)
     }
@@ -353,6 +346,7 @@ impl<'py> CellLayout<'py> {
     fn build_planned<I: Iterator<Item = Bound<'py, PyAny>>>(&self, cells: &impl Fn() -> I, planned: Planned) -> PyResult<Option<Column>> {
         let n = self.rows;
         let valid = || -> PyResult<Option<Validity>> {
+            if !self.masked { return Ok(Some(Validity::dense())); }
             let mut outcome: PyResult<bool> = Ok(true);
             let validity = Validity::from_valid_iter(n, self.values(cells()).map(|value| match value {
                 Ok(Some(class)) => !self.is_missing(class),
@@ -370,12 +364,23 @@ impl<'py> CellLayout<'py> {
         };
         match self.dtype {
             DType::Utf8 => self.build_text(cells, planned),
-            DType::Datetime => self.build_datetime(cells),
+            DType::Datetime => {
+                let mut out = volas_core::reserve_rows::<i64>(n, "datetime values").map_err(pyerr)?;
+                for value in self.values(cells()) {
+                    out.push(match value? {
+                        Some(Class::Instant(ns)) => ns,
+                        Some(class) if self.masked && self.is_missing(class) => 0,
+                        _ => return Ok(None),
+                    });
+                }
+                let Some(validity) = valid()? else { return Ok(None) };
+                Column::datetime_with(out, validity).map(Some).map_err(pyerr)
+            }
             DType::Bool => {
                 let mut out = volas_core::reserve_rows::<bool>(n, "bool values").map_err(pyerr)?;
                 for value in self.values(cells()) {
                     out.push(match value? {
-                        Some(class) if self.is_missing(class) => false,
+                        Some(class) if self.masked && self.is_missing(class) => false,
                         Some(Class::Bool(b)) => b,
                         _ => return Ok(None),
                     });
@@ -390,7 +395,7 @@ impl<'py> CellLayout<'py> {
                 let mut out = volas_core::reserve_rows::<i64>(n, "int64 values").map_err(pyerr)?;
                 for value in self.values(cells()) {
                     out.push(match value? {
-                        Some(class) if self.is_missing(class) => 0,
+                        Some(class) if self.masked && self.is_missing(class) => 0,
                         Some(Class::Int(x)) => x,
                         Some(Class::Bool(b)) => i64::from(b),
                         _ => return Ok(None),
@@ -406,7 +411,7 @@ impl<'py> CellLayout<'py> {
                 let mut out = volas_core::reserve_rows::<f64>(n, "float64 values").map_err(pyerr)?;
                 for value in self.values(cells()) {
                     out.push(match value? {
-                        Some(class) if self.is_missing(class) => f64::NAN,
+                        Some(class) if self.masked && self.is_missing(class) => 0.0,
                         Some(Class::Float(x)) => x,
                         Some(Class::Int(x)) => match i64_to_f64_exact(x) {
                             Some(x) => x,
@@ -416,31 +421,17 @@ impl<'py> CellLayout<'py> {
                         _ => return Ok(None),
                     });
                 }
-                Ok(Some(Column::f64(out)))
+                let Some(validity) = valid()? else { return Ok(None) };
+                Column::f64_with(out, validity).map(Some).map_err(pyerr)
             }
         }
-    }
-
-    /// A datetime column: each held instant converted once, every missing cell `NaT`.
-    fn build_datetime<I: Iterator<Item = Bound<'py, PyAny>>>(&self, cells: &impl Fn() -> I) -> PyResult<Option<Column>> {
-        let mut out = volas_core::reserve_rows::<i64>(self.rows, "datetime values").map_err(pyerr)?;
-        for value in self.values(cells()) {
-            let ns = match value? {
-                Some(Class::Instant(ns)) => ns,
-                Some(Class::Missing | Class::MissingInstant) => NAT,
-                Some(Class::Float(x)) if x.is_nan() => NAT,
-                _ => return Ok(None),
-            };
-            out.push(ns);
-        }
-        Ok(Some(Column::datetime(out)))
     }
 
     /// The text of the cell `item` at row `at` (`held` the hold, consumed in row order):
     /// `Some(None)` for a missing cell (a float `NaN` too), `None` for a cell that is not
     /// what was classified.
     fn text_of(
-        item: &Bound<'py, PyAny>,
+        &self, item: &Bound<'py, PyAny>,
         at: usize,
         held: &mut std::iter::Peekable<std::slice::Iter<'_, HeldCell<'py>>>,
     ) -> Option<Option<Bound<'py, PyString>>> {
@@ -449,10 +440,10 @@ impl<'py> CellLayout<'py> {
             Some(HeldCell { held: Held::Text(s), .. }) => Some(Some(s.clone())),
             Some(cell) => match cell.class() {
                 Class::Missing | Class::MissingInstant => Some(None),
-                Class::Float(x) if x.is_nan() => Some(None),
+                Class::Float(x) if self.mode.is_na(x) => Some(None),
                 _ => None,
             },
-            None if item.is_none() || item.cast_exact::<PyFloat>().is_ok_and(|x| x.value().is_nan()) => Some(None),
+            None if item.is_none() || item.cast_exact::<PyFloat>().is_ok_and(|x| self.mode.is_na(x.value())) => Some(None),
             None => item.cast_exact::<PyString>().ok().map(|s| Some(s.clone())),
         }
     }
@@ -463,7 +454,7 @@ impl<'py> CellLayout<'py> {
         let (mut data, mut nulls, mut utf8) = (0u128, false, Utf8Counter::default());
         let mut held = self.held.iter().peekable();
         for (at, item) in cells().enumerate() {
-            match Self::text_of(&item, at, &mut held) {
+            match self.text_of(&item, at, &mut held) {
                 Some(Some(s)) => data = data.saturating_add(utf8.count(&s)? as u128),
                 Some(None) => nulls = true,
                 None => return Ok(None),
@@ -472,7 +463,7 @@ impl<'py> CellLayout<'py> {
         let mut builder = admit_str_column_builder(self.rows, data, nulls, planned)?;
         let mut held = self.held.iter().peekable();
         for (at, item) in cells().enumerate() {
-            match Self::text_of(&item, at, &mut held) {
+            match self.text_of(&item, at, &mut held) {
                 Some(Some(s)) => builder.push(s.to_str()?),
                 Some(None) => builder.push(""),
                 None => return Ok(None),
@@ -482,7 +473,7 @@ impl<'py> CellLayout<'py> {
             let mut held = self.held.iter().peekable();
             let mut changed = false;
             let validity = Validity::from_valid_iter(self.rows, cells().enumerate().map(|(at, item)| {
-                match Self::text_of(&item, at, &mut held) {
+                match self.text_of(&item, at, &mut held) {
                     Some(text) => text.is_some(),
                     None => {
                         changed = true;
@@ -504,17 +495,17 @@ impl<'py> CellLayout<'py> {
 
 /// Classify every cell once: an exact builtin in place, any other normalized into the
 /// hold, admitted against the host's memory as it grows.
-fn classify<'py>(cells: impl Iterator<Item = Bound<'py, PyAny>>, nan_missing: bool) -> PyResult<(Seen, u128, Vec<HeldCell<'py>>)> {
+fn classify<'py>(cells: impl Iterator<Item = Bound<'py, PyAny>>, mode: FloatNaNMode) -> PyResult<(Seen, u128, Vec<HeldCell<'py>>)> {
     let mut seen = Seen::default();
     let (mut utf8, mut text) = (Utf8Counter::default(), 0u128);
     let mut held: Vec<HeldCell<'py>> = Vec::new();
     for (at, item) in cells.enumerate() {
         if let Some(class) = Class::exact(&item, &mut utf8, &mut text)? {
-            seen.add(class, nan_missing);
+            seen.add(class, mode);
             continue;
         }
         let (class, normalized) = normalize(&item, &mut utf8, &mut text)?;
-        seen.add(class, nan_missing);
+        seen.add(class, mode);
         if held.len() == held.capacity() {
             let count = held.len() + 1;
             let bytes = (count as u128).saturating_mul(2 * std::mem::size_of::<HeldCell<'_>>() as u128);
@@ -528,7 +519,7 @@ fn classify<'py>(cells: impl Iterator<Item = Bound<'py, PyAny>>, nan_missing: bo
 }
 
 /// The `rows` cells `cells()` yields (a fresh pass each call) read as values of the declared `dtype` (int64, float64, bool or
-/// str), each by the scalar intake's rules: a missing cell (`None`, `NA`, `NaN`, `NaT`)
+/// str), each by the scalar intake's rules: a missing cell (`None`, `NA`, `NaT`)
 /// missing in the declared dtype, a bool or a number converted exactly into a numeric
 /// dtype (an inexact value a dtype error, one past its range an overflow), any other
 /// value the declared dtype does not hold refused naming that dtype
@@ -540,7 +531,8 @@ pub(crate) fn declared_column<'py, I: Iterator<Item = Bound<'py, PyAny>>>(
     dtype: DType,
     planned: Planned,
 ) -> PyResult<Column> {
-    let (seen, text_bytes, held) = classify(cells(), false)?;
+    let mode = planned.map_or(FloatNaNMode::Preserve, |source| source.mode());
+    let (seen, text_bytes, held) = classify(cells(), mode)?;
     let refuse = |found: &str| crate::coerce::DeclaredValueError::new_err(format!("declared {dtype} values cannot hold {found}"));
     let found = if seen.texts {
         Some("text")
@@ -549,23 +541,27 @@ pub(crate) fn declared_column<'py, I: Iterator<Item = Bound<'py, PyAny>>>(
     } else {
         None
     };
-    let layout = CellLayout { rows, dtype, masked: seen.missing || seen.nat || seen.nan, nan_missing: true, text_bytes, held };
+    let layout = CellLayout { rows, dtype, masked: seen.missing || seen.nat, mode, text_bytes, held };
+    if let Some(planned) = planned {
+        planned.admit_cells(rows, layout.column_bytes(), layout.held_bytes())?;
+    }
     match dtype {
-        DType::Utf8 if seen.bools || seen.ints || seen.floats || seen.wide || seen.instants => {
+        DType::Utf8 if seen.bools || seen.ints || seen.floats || seen.nan || seen.wide || seen.instants => {
             Err(refuse(if seen.instants { "a datetime" } else if seen.bools { "a bool" } else { "a number" }))
         }
         DType::Utf8 => layout.build_text(&cells, planned)?.ok_or_else(crate::coerce::column_value_error),
         DType::I64 | DType::F64 | DType::Bool => match found {
             Some(found) => Err(refuse(found)),
-            None if dtype == DType::Bool && (seen.ints || seen.floats || seen.wide) => Err(refuse("a number")),
+            None if dtype == DType::Bool && (seen.ints || seen.floats || seen.nan || seen.wide) => Err(refuse("a number")),
             None => layout.build_declared_numbers(cells),
         },
         DType::I32 | DType::F32 | DType::Datetime => unreachable!("a declared item read is int64, float64, bool or str"), // LCOV_EXCL_LINE
     }
 }
 
-/// The values of a declared int64 or bool column, before its validity is known.
+/// The values of a declared numeric or bool column, before its validity is known.
 enum Declared {
+    Floats(Vec<f64>),
     Ints(volas_core::Buffer<i64>),
     Flags(volas_core::Buffer<bool>),
 }
@@ -573,6 +569,7 @@ enum Declared {
 impl Declared {
     fn into_column(self, validity: Validity) -> PyResult<Column> {
         match self {
+            Self::Floats(values) => Column::f64_with(values, validity),
             Self::Ints(values) => Column::from_i64_buffer(values, validity),
             Self::Flags(values) => Column::from_bool_buffer(values, validity),
         }
@@ -595,7 +592,7 @@ impl<'py> CellLayout<'py> {
                 for (at, item) in cells().enumerate() {
                     let cell = held.next_if(|cell| cell.at == at);
                     out.push(match class_of(cell, &item)? {
-                        class if self.is_missing(class) => f64::NAN,
+                        class if self.is_missing(class) => 0.0,
                         Class::Float(x) => x,
                         Class::Bool(b) => f64::from(u8::from(b)),
                         Class::Int(x) => i64_to_f64_exact(x).ok_or_else(|| inexact(&x, DType::F64))?,
@@ -605,7 +602,7 @@ impl<'py> CellLayout<'py> {
                         }
                     });
                 }
-                return Ok(Column::f64(out));
+                Declared::Floats(out)
             }
             DType::I64 => {
                 let mut out = volas_core::reserve_rows::<i64>(n, "int64 values").map_err(pyerr)?;

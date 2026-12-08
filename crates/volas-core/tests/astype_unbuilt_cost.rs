@@ -29,7 +29,7 @@ fn a_cell_formats_to_at_most_the_widest_text_of_its_dtype() {
     assert_eq!(text(Column::i64(vec![i64::MIN])), astype_str_cell_max(DType::I64));
     assert_eq!(text(Column::i32(vec![i32::MIN])), astype_str_cell_max(DType::I32));
     assert_eq!(text(Column::bool(vec![false])), astype_str_cell_max(DType::Bool));
-    assert_eq!(text(Column::datetime(vec![i64::MAX])), astype_str_cell_max(DType::Datetime));
+    assert_eq!(text(Column::datetime(vec![i64::MAX]).unwrap()), astype_str_cell_max(DType::Datetime));
     assert_eq!(astype_str_cell_max(DType::Utf8), 0);
     for extreme in [f64::MAX, f64::MIN, f64::MIN_POSITIVE, -f64::MIN_POSITIVE, f64::EPSILON] {
         assert!(text(Column::f64(vec![extreme])) <= astype_str_cell_max(DType::F64), "{extreme}");
@@ -44,7 +44,7 @@ fn a_cell_formats_to_at_most_the_widest_text_of_its_dtype() {
         let narrow = f32::from_bits(bits as u32);
         assert!(text(Column::f32(vec![narrow])) <= astype_str_cell_max(DType::F32), "{narrow:e}");
         let instant = bits as i64;
-        assert!(text(Column::datetime(vec![instant])) <= astype_str_cell_max(DType::Datetime), "{instant}");
+        assert!(text(Column::datetime(vec![instant]).unwrap()) <= astype_str_cell_max(DType::Datetime), "{instant}");
     }
 }
 
@@ -59,7 +59,7 @@ fn built() -> Vec<Column> {
         Column::i32(vec![i32::MIN, 3]),
         Column::bool_from_options([Some(false), None]),
         Column::bool(vec![false, true]),
-        Column::datetime(vec![i64::MAX, volas_core::datetime::NAT]),
+        { let values = vec![i64::MAX, volas_core::datetime::NAT]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() },
         Column::str_from_options([Some("text".to_owned()), None]),
         Column::str(vec!["12".to_owned(), "x".to_owned()]),
     ]

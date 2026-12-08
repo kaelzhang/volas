@@ -9,22 +9,21 @@ use std::io::Read;
 use std::path::Path;
 
 use volas_core::{
-    datetime, Column, ColumnView, DataFrame, Index, MemoryBudget, Result, StrBuffer,
+    datetime, Column, ColumnView, DataFrame, FloatNaNMode, Index, MemoryBudget, Result, StrBuffer,
     StrBufferBuilder, Tz, VolasError,
 };
 
-use inference::infer_column_in_budget;
+use inference::{infer_column_in_budget, token_is_missing};
 use records::{map_bytes, na_bytes, na_tokens, set_bytes, vec_bytes, Live, Records};
 
 // Each shared Buffer wraps its Vec allocation with ownership and tail metadata.
 const BUFFER_OWNER: u128 = (6 * size_of::<usize>()) as u128;
 
-/// pandas's default missing-value tokens (`STR_NA_VALUES`). A numeric column
-/// with any of these (trimmed) entries upcasts to `f64` with `NaN`, exactly as
-/// `pandas.read_csv` does.
+/// Default text tokens treated as missing before type inference. Empty fields
+/// are always missing, and floating-point NaN spellings are parsed as values.
 pub const DEFAULT_NA_VALUES: &[&str] = &[
-    "", "#N/A", "#N/A N/A", "#NA", "-1.#IND", "-1.#QNAN", "-NaN", "-nan", "1.#IND", "1.#QNAN",
-    "<NA>", "N/A", "NA", "NULL", "NaN", "None", "n/a", "nan", "null",
+    "", "#N/A", "#N/A N/A", "#NA",
+    "<NA>", "N/A", "NA", "NULL", "None", "n/a", "null",
 ];
 
 /// Options controlling [`read_csv`].
@@ -38,6 +37,8 @@ pub struct ReadCsvOptions {
     pub na_values: Vec<String>,
     /// Whether [`DEFAULT_NA_VALUES`] are recognized at all.
     pub keep_default_na: bool,
+    /// Whether parsed floating-point NaNs become missing.
+    pub nan_to_na: FloatNaNMode,
 }
 
 /// Whether this byte can separate fields in a CSV file.
@@ -52,6 +53,7 @@ impl Default for ReadCsvOptions {
             has_header: true,
             na_values: Vec::new(),
             keep_default_na: true,
+            nan_to_na: FloatNaNMode::Preserve,
         }
     }
 }
@@ -81,6 +83,7 @@ pub struct CsvTable {
     blank_headers: Vec<bool>,
     cells: Vec<StrBufferBuilder>,
     na: HashSet<String>,
+    mode: FloatNaNMode,
     live: Live,
 }
 
@@ -98,7 +101,7 @@ impl CsvTable {
     }
 
     /// Type the table into a frame: each `(name, parse)` in `dates` is a datetime
-    /// column parsed from its tokens (an NA or blank token is `NaT`) before
+    /// column parsed from its tokens (an empty field or NA token is missing) before
     /// inference. An optional index selects a column as labels. A blank header
     /// gives the index no name.
     pub fn into_frame(
@@ -131,7 +134,7 @@ impl CsvTable {
                     live.retain(1, BUFFER_OWNER, "CSV empty index labels")?;
                     Column::i64(Vec::new())
                 }
-                None => infer_column_in_budget(cells, &self.na, live, raw_bytes)?,
+                None => infer_column_in_budget(cells, &self.na, self.mode, live, raw_bytes)?,
             };
             columns.push(column);
         }
@@ -186,7 +189,7 @@ fn admit_index(labels: &Column, live: &Live) -> Result<()> {
             let pairs = (1..n).map(|i| (values.get(i - 1), values.get(i)));
             unordered(pairs).then(|| set_bytes::<&str>(n))
         }
-        ColumnView::Datetime(values) if !values.contains(&datetime::NAT) => {
+        ColumnView::Datetime(values, validity) if !validity.has_nulls() => {
             unordered(values.windows(2).map(|w| (w[0], w[1]))).then(|| set_bytes::<&i64>(n))
         }
         _ => None,
@@ -203,12 +206,15 @@ fn date_column(cells: &StrBuffer, parse: &DateParse, na: &HashSet<String>, live:
         datetime::validate_epoch_unit(unit)?;
     }
     let mut values = live.vec(cells.len(), "CSV datetime values")?;
+    let is_missing = |cell: &str| token_is_missing(cell, na);
+    let valid = inference::input_validity(
+        cells.len(), cells.iter().any(is_missing), live, cells.iter().map(|cell| !is_missing(cell)),
+    )?;
     for cell in cells.iter() {
-        // Missing markers match the cell as written. Blank cells are also NaT.
-        let t = cell.trim();
-        let ns = if t.is_empty() || na.contains(cell) {
-            datetime::NAT
+        let ns = if is_missing(cell) {
+            0
         } else {
+            let t = cell.trim();
             match parse {
                 DateParse::Text(tz) => datetime::parse_cell_ns_in_tz(t, tz)?,
                 DateParse::Epoch(unit) => datetime::epoch_text_to_ns(t, unit)?,
@@ -217,7 +223,7 @@ fn date_column(cells: &StrBuffer, parse: &DateParse, na: &HashSet<String>, live:
         values.push(ns);
     }
     live.retain(1, BUFFER_OWNER, "CSV datetime buffer owner")?;
-    Ok(Column::datetime(values))
+    Column::datetime_with(values, valid)
 }
 
 /// Read a CSV file into a [`CsvTable`] (header + raw tokens), to be typed by
@@ -277,7 +283,7 @@ fn read_csv_table_at(
         (Vec::new(), Vec::new(), Vec::new())
     };
     records.finish(&mut live);
-    Ok(CsvTable { headers, blank_headers, cells, na, live })
+    Ok(CsvTable { headers, blank_headers, cells, na, mode: opts.nan_to_na, live })
 }
 
 fn append_record(record: &records::Record<'_>, cells: &mut [StrBufferBuilder], live: &mut Live) -> Result<()> {
@@ -301,7 +307,7 @@ fn build_na_set(opts: &ReadCsvOptions) -> HashSet<String> {
 fn infer_column(cells: StrBuffer, na: &HashSet<String>) -> Result<Column> {
     let raw_bytes = cells.storage_bytes() + 2 * BUFFER_OWNER;
     let mut live = Live { budget: MemoryBudget::host_default(), bytes: raw_bytes + na_bytes(na) };
-    infer_column_in_budget(cells, na, &mut live, raw_bytes)
+    infer_column_in_budget(cells, na, FloatNaNMode::Preserve, &mut live, raw_bytes)
 }
 
 #[cfg(test)]
@@ -395,7 +401,7 @@ mod tests {
     #[test]
     fn all_na_column_is_f64_all_nan() {
         match infer(&["NA", "null", ""]).view() {
-            ColumnView::F64(v) => assert!(v.iter().all(|x| x.is_nan())),
+            ColumnView::F64(v, _) => assert!(v.iter().all(|x| x.is_nan())),
             other => panic!("expected F64, got {other:?}"), // LCOV_EXCL_LINE
         }
     }
@@ -403,7 +409,7 @@ mod tests {
     #[test]
     fn scientific_and_negative_are_f64() {
         match infer(&["-1.5", "1e3"]).view() {
-            ColumnView::F64(v) => assert_eq!(v.to_vec(), vec![-1.5, 1000.0]),
+            ColumnView::F64(v, _) => assert_eq!(v.to_vec(), vec![-1.5, 1000.0]),
             other => panic!("expected F64, got {other:?}"), // LCOV_EXCL_LINE
         }
     }

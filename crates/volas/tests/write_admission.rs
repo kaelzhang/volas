@@ -76,7 +76,7 @@ fn aggregate_push_does_not_treat_another_schema_as_admitted_bars() {
     let make = |name: &str, value, time| DataFrame::new(vec![name.into()], vec![Column::i64(vec![value])],
         Some(Index::new(None, IndexKind::Datetime(vec![time].into(), Tz::Utc)).unwrap())).unwrap();
     let seed = make("close", 1, 1);
-    let (_, _, aggregate) = volas::time::Cumulator::from_frame(&seed, volas::TimeFrame::Min1, volas::time::AggSpec::ohlcv()).unwrap().into_parts().unwrap();
+    let (_, _, aggregate, _) = volas::time::Cumulator::from_frame(&seed, volas::TimeFrame::Min1, volas::time::AggSpec::ohlcv()).unwrap().into_parts().unwrap();
     let mut aggregate = aggregate.unwrap();
     let before = aggregate.current().clone();
     assert!(aggregate.check_push(&make("other", 9, 2), false).is_err());
@@ -87,7 +87,7 @@ fn aggregate_push_does_not_treat_another_schema_as_admitted_bars() {
 fn aggregate_restart_cannot_publish_an_unchecked_shape() {
     let index = || Some(Index::new(None, IndexKind::Datetime(vec![1].into(), Tz::Utc)).unwrap());
     let seed = DataFrame::new(vec!["close".into()], vec![Column::i64(vec![1])], index()).unwrap();
-    let (_, _, aggregate) = volas::time::Cumulator::from_frame(&seed, volas::TimeFrame::Min1, volas::time::AggSpec::ohlcv()).unwrap().into_parts().unwrap();
+    let (_, _, aggregate, _) = volas::time::Cumulator::from_frame(&seed, volas::TimeFrame::Min1, volas::time::AggSpec::ohlcv()).unwrap().into_parts().unwrap();
     let mut aggregate = aggregate.unwrap();
     let before = aggregate.current().clone();
     let bad = DataFrame::new(vec!["other".into()], vec![Column::i64(vec![9])], index()).unwrap();
@@ -99,7 +99,7 @@ fn invalid_aggregate_timestamp(timestamp: i64, resent: bool) {
     let make = |time, value| DataFrame::new(vec!["close".into()], vec![Column::i64(vec![value])],
         Some(Index::new(None, IndexKind::Datetime(vec![time].into(), Tz::Utc)).unwrap())).unwrap();
     let seed = make(1, 1);
-    let (_, _, aggregate) = volas::time::Cumulator::from_frame(&seed, volas::TimeFrame::Min1, volas::time::AggSpec::ohlcv()).unwrap().into_parts().unwrap();
+    let (_, _, aggregate, _) = volas::time::Cumulator::from_frame(&seed, volas::TimeFrame::Min1, volas::time::AggSpec::ohlcv()).unwrap().into_parts().unwrap();
     let mut aggregate = aggregate.unwrap();
     let before = aggregate.current().clone();
     assert!(aggregate.check_push(&make(timestamp, 9), resent).is_err());
@@ -152,7 +152,7 @@ fn aggregate_admissions_preserve_schema_grid_and_latest_bar() {
     let make = |time, values: Vec<i64>| DataFrame::new(vec!["close".into()], vec![Column::i64(values.clone())],
         Some(Index::new(None, IndexKind::Datetime((0..values.len()).map(|i| time + i as i64).collect(), Tz::Utc)).unwrap())).unwrap();
     let spec = AggSpec::ohlcv();
-    let (_, _, aggregate) = Cumulator::from_frame(&make(1, vec![1]), volas::TimeFrame::Min1, spec.clone()).unwrap().into_parts().unwrap();
+    let (_, _, aggregate, _) = Cumulator::from_frame(&make(1, vec![1]), volas::TimeFrame::Min1, spec.clone()).unwrap().into_parts().unwrap();
     let mut aggregate = aggregate.unwrap();
     assert!(aggregate.check_push(&make(2, vec![]), false).is_err());
     assert!(aggregate.check_push(&make(2, vec![2, 3]), false).is_err());

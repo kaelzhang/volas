@@ -16,16 +16,16 @@
 //! keeps: every published row is scanned while the first present output is unknown,
 //! so the position is recorded the first time any path produces it.
 
-use std::marker::PhantomData;
+use std::{marker::PhantomData, sync::Arc};
 
-use crate::column::{Column, ColumnData};
+use crate::column::{Column, ColumnData, Scalar};
 use crate::error::{Result, VolasError};
 use crate::materialization::{AdmittedWorkspace, MaterializationPlan, StateWorkspace};
-use crate::MemoryBudget;
+use crate::{IndicatorOptions, MemoryBudget};
 
 use super::state_buffer::{WordScratch, WordSession};
 use super::state_buffer::ring::{RingLayout, RingSeed, RingSnapshot, RingStep};
-use super::{Anchors, Checkpoint, CheckpointRef, ComputedMeta, DataFrame, Directive, LiveState, Reach, StateBuffer, StateWords};
+use super::{Anchors, Checkpoint, CheckpointBinding, CheckpointPhase, CheckpointRef, ComputedMeta, DataFrame, Directive, LiveState, Reach, StateBuffer, StateWords};
 
 /// The continuation a published row range leaves.
 pub enum CacheStates<'a> {
@@ -55,6 +55,9 @@ pub enum CachePublication<'a> {
         reach: Reach,
         states: [Option<StateBuffer>; 2],
         anchors: Vec<Checkpoint>,
+        options: IndicatorOptions,
+        binding_key: Arc<str>,
+        source_binding: Option<CheckpointBinding>,
     },
     /// Rows `[from, from + tail.len())`. A row range that `continues` the column's
     /// history ends on the last row and may start past the valid rows (rows the frame
@@ -67,6 +70,7 @@ pub enum CachePublication<'a> {
         states: CacheStates<'a>,
         anchors: Vec<Checkpoint>,
         pending: Option<Option<CheckpointRef>>,
+        source_binding: Option<CheckpointBinding>,
     },
 }
 
@@ -78,7 +82,8 @@ pub struct CacheSession<'id> {
     committed: StateBuffer,
     before: Option<StateBuffer>,
     projected: bool,
-    advanced: Option<(Candidate, f64)>,
+    advanced: Option<(Candidate, Scalar)>,
+    dtype: crate::DType,
     workspace: Option<AdmittedWorkspace>,
     _call: PhantomData<fn(&'id ()) -> &'id ()>,
 }
@@ -114,16 +119,17 @@ impl CacheSession<'_> {
     /// shared words are first copied once into an admitted exclusive session. `None`
     /// declines (as does a session that already advanced) and leaves it as it was.
     pub fn step_words(
-        &mut self, frame: &DataFrame, step: impl FnOnce(&DataFrame, &[f64], usize, &mut [f64]) -> Option<f64>,
-    ) -> Result<Option<f64>> {
-        self.step_words_in(frame, |frame, words, origin, next, _, _| Ok(step(frame, words, origin, next)))
+        &mut self, frame: &DataFrame,
+        step: impl FnOnce(&DataFrame, &[f64], usize, &mut [f64]) -> Result<Option<Scalar>>,
+    ) -> Result<Option<Scalar>> {
+        self.step_words_in(frame, |frame, words, origin, next, _, _| step(frame, words, origin, next))
     }
 
     #[doc(hidden)]
     pub fn step_words_in(
         &mut self, frame: &DataFrame,
-        step: impl FnOnce(&DataFrame, &[f64], usize, &mut [f64], Option<&AdmittedWorkspace>, u128) -> Result<Option<f64>>,
-    ) -> Result<Option<f64>> {
+        step: impl FnOnce(&DataFrame, &[f64], usize, &mut [f64], Option<&AdmittedWorkspace>, u128) -> Result<Option<Scalar>>,
+    ) -> Result<Option<Scalar>> {
         if self.advanced.is_some() {
             return Ok(None);
         }
@@ -138,11 +144,27 @@ impl CacheSession<'_> {
             + candidate.as_ref().map_or(0, StateBuffer::allocated_bytes);
         let Some(value) = step(frame, words, frame.origin, scratch.words(), self.workspace.as_ref(), resident)?
         else { return Ok(None) };
+        Self::check_value(self.dtype, value)?;
         self.stage(candidate, StagedWrite::Words(scratch), value);
         Ok(Some(value))
     }
 
-    fn stage(&mut self, copy: Option<StateBuffer>, write: StagedWrite, value: f64) {
+    fn check_value(dtype: crate::DType, value: Scalar) -> Result<()> {
+        let actual = match value {
+            Scalar::NA(dtype) => dtype,
+            Scalar::F32(_) => crate::DType::F32,
+            Scalar::F64(_) => crate::DType::F64,
+            Scalar::Bool(_) => crate::DType::Bool,
+            Scalar::I32(_) => crate::DType::I32,
+            Scalar::I64(_) => crate::DType::I64,
+        };
+        if actual != dtype {
+            return Err(VolasError::DType(format!("cannot publish a {actual} result into a {dtype} column")));
+        }
+        Ok(())
+    }
+
+    fn stage(&mut self, copy: Option<StateBuffer>, write: StagedWrite, value: Scalar) {
         let candidate = match copy {
             Some(copy) => Candidate::StagedCopy(copy, write),
             None => Candidate::Exclusive(write),
@@ -202,8 +224,8 @@ impl CacheSession<'_> {
         &mut self, frame: &DataFrame, layouts: &[RingLayout], snapshot_words: usize,
         decode: impl for<'a> FnOnce(&'a [f64], &mut [RingSeed<'a>]) -> Option<()>,
         encode: for<'a> fn(RingSnapshot<'a>, &mut [f64]),
-        step: impl FnOnce(&DataFrame, &mut RingStep<'_>) -> Result<Option<f64>>,
-    ) -> Result<Option<f64>> {
+        step: impl FnOnce(&DataFrame, &mut RingStep<'_>) -> Result<Option<Scalar>>,
+    ) -> Result<Option<Scalar>> {
         self.step_ring_words_in(frame, layouts, snapshot_words, decode, encode, |frame, ring, _, _| step(frame, ring))
     }
 
@@ -213,8 +235,8 @@ impl CacheSession<'_> {
         &mut self, frame: &DataFrame, layouts: &[RingLayout], snapshot_words: usize,
         decode: impl for<'a> FnOnce(&'a [f64], &mut [RingSeed<'a>]) -> Option<()>,
         encode: for<'a> fn(RingSnapshot<'a>, &mut [f64]),
-        step: impl FnOnce(&DataFrame, &mut RingStep<'_>, Option<&AdmittedWorkspace>, u128) -> Result<Option<f64>>,
-    ) -> Result<Option<f64>> {
+        step: impl FnOnce(&DataFrame, &mut RingStep<'_>, Option<&AdmittedWorkspace>, u128) -> Result<Option<Scalar>>,
+    ) -> Result<Option<Scalar>> {
         if self.advanced.is_some() || snapshot_words != self.snapshot_words() {
             return Ok(None);
         }
@@ -235,6 +257,7 @@ impl CacheSession<'_> {
             return Ok(None);
         }
         let Some(value) = step(frame, &mut ring, self.workspace.as_ref(), resident)? else { return Ok(None); };
+        Self::check_value(self.dtype, value)?;
         if !ring.prepare() {
             return Ok(None);
         }
@@ -276,13 +299,14 @@ impl CacheSession<'_> {
     pub fn step_live<T: LiveState>(
         &mut self, frame: &DataFrame,
         open: impl FnOnce(&StateBuffer) -> Option<T>,
-        step: impl FnOnce(&DataFrame, &mut T) -> Result<Option<f64>>,
-    ) -> Result<Option<f64>> {
+        step: impl FnOnce(&DataFrame, &mut T) -> Result<Option<Scalar>>,
+    ) -> Result<Option<Scalar>> {
         if self.advanced.is_some() {
             return Ok(None);
         }
         let Some(mut next) = open(&self.committed) else { return Ok(None) };
         let Some(value) = step(frame, &mut next)? else { return Ok(None) };
+        Self::check_value(self.dtype, value)?;
         let candidate = if let Some(staging) = self.committed.staging::<T>() {
             if staging.session.storage_len() != next.storage_len() || staging.storage_len != next.storage_len() {
                 return Ok(None);
@@ -325,26 +349,30 @@ impl DataFrame {
     /// let x = |values: Vec<f64>| DataFrame::new(vec!["x".into()], vec![Column::f64(values)], None);
     /// let mut df = x(vec![1.0, 2.0])?;
     /// let reach = Reach { lookback: 0, resume: 0, continuation: 0, history: History::Carried };
+    /// let options = volas_core::IndicatorOptions::default();
+    /// let binding_key = Arc::from("sum:x");
+    /// let source_binding = Some(df.checkpoint_binding(Arc::clone(&binding_key), options, 0, 2)?);
     /// df.publish_computed("sum", CachePublication::Install {
     ///     values: Column::f64(vec![1.0, 3.0]), directive: Arc::new(()), reach,
     ///     states: [Some(vec![3.0].try_into()?), None], anchors: Vec::new(),
+    ///     options, binding_key, source_binding,
     /// })?;
     /// df.append(&x(vec![4.0])?)?;
     /// let value = df.advance_computed("sum", |frame, session| {
     ///     session.step_words(frame, |frame, sum, _, next| {
-    ///         next[0] = sum[0] + frame.column("x").ok()?.get_f64(2);
-    ///         Some(next[0])
+    ///         next[0] = sum[0] + frame.column("x")?.get_f64(2);
+    ///         Ok(Some(volas_core::Scalar::F64(next[0])))
     ///     })?;
     ///     Ok(())
     /// })?;
-    /// assert_eq!(value, Some(7.0));
+    /// assert_eq!(value, Some(volas_core::Scalar::F64(7.0)));
     /// assert_eq!(df.column("sum")?.get_f64(2), 7.0);
     /// # Ok(()) }
     /// ```
     ///
     /// ```compile_fail,E0521
     /// # use volas_core::DataFrame;
-    /// fn swap(a: &mut DataFrame, b: &mut DataFrame) -> volas_core::Result<Option<f64>> {
+    /// fn swap(a: &mut DataFrame, b: &mut DataFrame) -> volas_core::Result<Option<volas_core::Scalar>> {
     ///     a.advance_computed("x", |_, ours| {
     ///         b.advance_computed("x", |_, theirs| { std::mem::swap(ours, theirs); Ok(()) })?;
     ///         Ok(())
@@ -366,7 +394,7 @@ impl DataFrame {
     /// or the closure's own error, with the session handed back unchanged.
     pub fn advance_computed(
         &mut self, name: &str, advance: impl for<'id> FnOnce(&DataFrame, &mut CacheSession<'id>) -> Result<()>,
-    ) -> Result<Option<f64>> {
+    ) -> Result<Option<Scalar>> {
         self.advance_computed_impl(name, None, advance)
     }
 
@@ -374,14 +402,14 @@ impl DataFrame {
     pub fn advance_computed_in(
         &mut self, name: &str, workspace: &AdmittedWorkspace,
         advance: impl for<'id> FnOnce(&DataFrame, &mut CacheSession<'id>) -> Result<()>,
-    ) -> Result<Option<f64>> {
+    ) -> Result<Option<Scalar>> {
         self.advance_computed_impl(name, Some(workspace.clone()), advance)
     }
 
     fn advance_computed_impl(
         &mut self, name: &str, workspace: Option<AdmittedWorkspace>,
         advance: impl for<'id> FnOnce(&DataFrame, &mut CacheSession<'id>) -> Result<()>,
-    ) -> Result<Option<f64>> {
+    ) -> Result<Option<Scalar>> {
         let Some((pos, mut session)) = self.lend_computed(name)? else { return Ok(None) };
         session.workspace = workspace;
         // An unwinding closure is caught only to hand the session back; the panic resumes.
@@ -389,10 +417,20 @@ impl DataFrame {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| advance(frame, &mut session)));
         match (outcome, session.advanced.take()) {
             (Ok(Ok(())), Some((candidate, value))) => {
-                let row = self.computed[name].valid_rows;
+                let meta = &self.computed[name];
+                let row = meta.valid_rows;
+                let end = self.origin + row + 1;
+                let bindings = self.endpoint_bindings(&meta.binding_key, meta.options, meta.since, end, &[Some(()), Some(())]);
+                let bindings = match bindings {
+                    Ok(bindings) => bindings,
+                    Err(error) => {
+                        self.hand_back(name, session);
+                        return Err(error);
+                    }
+                };
                 let prepared = (|| {
                     let column = &mut self.columns[pos];
-                    let missing = value.is_nan();
+                    let missing = matches!(value, Scalar::NA(_));
                     let bytes = column.scatter_growth_bytes(row, missing)?;
                     if bytes == 0 { return Ok(()); }
                     let copied = match &candidate {
@@ -421,7 +459,7 @@ impl DataFrame {
                     self.hand_back(name, session);
                     return Err(error);
                 }
-                self.publish_next(name, pos, value, session, candidate);
+                self.publish_next(name, pos, value, session, candidate, bindings);
                 Ok(Some(value))
             }
             (Ok(result), _) => {
@@ -441,12 +479,14 @@ impl DataFrame {
     /// cached column.
     fn lend_computed<'id>(&mut self, name: &str) -> Result<Option<(usize, CacheSession<'id>)>> {
         let (origin, height) = (self.origin, self.height);
+        let proven = self.computed_state_binding(name, false).is_some();
         let (Some(&pos), Some(meta)) = (self.name_to_idx.get(name), self.computed.get_mut(name)) else {
             return Err(VolasError::ColumnNotFound(name.to_string()));
         };
         // A one-row value is a float or a truth; another dtype publishes its rows whole.
-        let scalar = matches!(self.columns[pos].data, ColumnData::F64(_) | ColumnData::Bool(..));
-        if !(scalar && meta.resume_ready(origin) && meta.valid_rows < height) {
+        let dtype = self.columns[pos].dtype();
+        let scalar = dtype.is_numeric() || dtype == crate::DType::Bool;
+        if !(scalar && proven && meta.resume_ready(origin) && meta.valid_rows < height) {
             return Ok(None);
         }
         let committed = meta.state.take().expect("a resumable column carries a state");
@@ -454,7 +494,7 @@ impl DataFrame {
         let before = meta.state_before_last.take();
         let projected = before.as_ref().is_some_and(|before| before.same_allocation(&committed));
         let before = before.filter(|_| !projected);
-        Ok(Some((pos, CacheSession { committed, before, projected, advanced: None, workspace: None, _call: PhantomData })))
+        Ok(Some((pos, CacheSession { committed, before, projected, dtype, advanced: None, workspace: None, _call: PhantomData })))
     }
 
     /// Hand back a session whose row is not published: any staged row is dropped and
@@ -475,7 +515,8 @@ impl DataFrame {
     /// boundary around this interface:
     ///
     /// ```compile_fail,E0624
-    /// # fn around(df: &mut volas_core::DataFrame) { df.set_computed_buffers("a", None, None); }
+    /// # fn around(df: &mut volas_core::DataFrame) { let _ = df.publish_rows("a", (0, &volas_core::Column::f64(vec![]), false),
+    /// # volas_core::dataframe::CacheStates::Unchanged, None, 0); }
     /// ```
     ///
     /// ```compile_fail,E0624
@@ -487,18 +528,63 @@ impl DataFrame {
     /// ```
     pub fn publish_computed(&mut self, name: &str, publication: CachePublication<'_>) -> Result<()> {
         match publication {
-            CachePublication::Install { values, directive, reach, states: [state, before], anchors } => {
+            CachePublication::Install { values, directive, reach, states, anchors, options, binding_key, source_binding } => {
+                let end = self.origin.checked_add(values.len())
+                    .ok_or_else(|| VolasError::Overflow("computed column extent".into()))?;
+                let since = source_binding.as_ref().map_or(self.origin, |binding| binding.history_start);
+                if since > self.origin || values.len() != self.height {
+                    return Err(VolasError::Shape("computed values do not cover the frame".into()));
+                }
+                self.check_publication_source(source_binding.as_ref(), &binding_key, options, since, end, values.is_empty())?;
+                self.check_publication_records(&anchors, &binding_key, options, since, end)?;
+                Self::check_endpoint_slots(&states, values.len())?;
+                let bindings = self.endpoint_bindings(&binding_key, options, since, end, &states)?;
                 let history = Anchors::default();
                 history.keep_all(anchors)?;
-                self.set_computed_column(name, values, directive, reach)?;
-                self.set_computed_buffers(name, state, before);
+                if self.column_pos(name).is_some_and(|pos| {
+                    self.column_replacement_start(pos, name, Some(&values), Some((&binding_key, options))).is_some()
+                }) {
+                    return Err(VolasError::Value("cache installation would change its source".into()));
+                }
+                self.set_computed_column(name, values, directive, reach, binding_key, options)?;
+                let meta = self.computed.get_mut(name).expect("installed computed column");
+                meta.since = since;
+                meta.attach_endpoints(self.origin, states, bindings);
                 self.install_computed_anchors(name, history);
                 Ok(())
             }
-            CachePublication::Rows { from, tail, continues, states, anchors, pending } => {
+            CachePublication::Rows { from, tail, continues, states, anchors, pending, source_binding } => {
+                let meta = self.computed.get(name).ok_or_else(|| VolasError::ColumnNotFound(name.to_owned()))?;
+                let end = from.checked_add(tail.len()).filter(|&end| end <= self.height)
+                    .ok_or_else(|| VolasError::Shape("computed rows are outside the frame".into()))?;
+                let end = self.origin + end;
+                let since = if !continues && from == 0 { self.origin } else { meta.since };
+                self.check_publication_source(source_binding.as_ref(), &meta.binding_key, meta.options, since, end, tail.is_empty())?;
+                self.check_publication_records(&anchors, &meta.binding_key, meta.options, since, end)?;
+                if let Some(point) = pending.as_ref().and_then(Option::as_ref) {
+                    self.check_publication_point(point, &meta.binding_key, meta.options, since, end)?;
+                }
+                if let CacheStates::Replay { pending: Some(point), .. } = &states {
+                    self.check_publication_point(point, &meta.binding_key, meta.options, since, end)?;
+                }
+                if tail.is_empty() {
+                    let new_state = match &states {
+                        CacheStates::Unchanged => false,
+                        CacheStates::Endpoints(states) => states.iter().any(Option::is_some),
+                        CacheStates::Words(words) => words.iter().any(Option::is_some),
+                        CacheStates::Replay { states, pending, .. } => states.iter().any(Option::is_some) || pending.is_some(),
+                    };
+                    if new_state || !anchors.is_empty() || pending.as_ref().is_some_and(Option::is_some) {
+                        return Err(VolasError::Value("an empty computed range cannot publish continuation records".into()));
+                    }
+                    if matches!(pending, Some(None)) {
+                        self.computed.get_mut(name).expect("tracked above").pending = None;
+                    }
+                    return Ok(());
+                }
                 let anchor_cap = match &states {
                     CacheStates::Replay { budget, .. } => {
-                        Some(budget.remaining().saturating_sub(tail.storage_bytes()) as u64)
+                        Some(budget.remaining().saturating_sub(tail.allocated_bytes()) as u64)
                     }
                     _ => None,
                 };
@@ -507,6 +593,49 @@ impl DataFrame {
                 })
             }
         }
+    }
+
+    fn check_publication_source(
+        &self, binding: Option<&CheckpointBinding>, key: &str, options: IndicatorOptions,
+        since: usize, end: usize, empty: bool,
+    ) -> Result<()> {
+        let valid = match binding {
+            None => empty,
+            Some(binding) => binding.covered.end == end
+                && binding.same_history(key, options, since) && self.proves_checkpoint(binding),
+        };
+        if !valid {
+            return Err(VolasError::Value("computed publication does not match its source".into()));
+        }
+        Ok(())
+    }
+
+    fn check_publication_point(
+        &self, point: &Checkpoint, key: &str, options: IndicatorOptions, since: usize, end: usize,
+    ) -> Result<()> {
+        if !point.valid_record() || point.binding().covered.end > end
+            || !point.binding().same_history(key, options, since) || !self.proves_checkpoint(point.binding())
+        {
+            return Err(VolasError::Value("computed publication has an invalid checkpoint".into()));
+        }
+        Ok(())
+    }
+
+    fn check_publication_records(
+        &self, anchors: &[Checkpoint], key: &str, options: IndicatorOptions, since: usize, end: usize,
+    ) -> Result<()> {
+        for point in anchors {
+            self.check_publication_point(point, key, options, since, end)?;
+            self.check_anchor_endpoint(point)?;
+        }
+        Ok(())
+    }
+
+    fn check_endpoint_slots<T>(states: &[Option<T>; 2], valid: usize) -> Result<()> {
+        if (states[0].is_some() && valid == 0) || (states[1].is_some() && (valid < 2 || states[0].is_none())) {
+            return Err(VolasError::Value("computed states do not match the output extent".into()));
+        }
+        Ok(())
     }
 
     /// Rows `[0, end)` of this frame staged to refresh cached column `name` alone: its
@@ -518,10 +647,28 @@ impl DataFrame {
         debug_assert!(meta.valid_rows <= end && end <= self.height);
         let mut staged = self.derive_slice(0, end, super::Derivation::Continue)?;
         let mut computed = crate::SeededHashMap::default();
-        computed.insert(std::sync::Arc::clone(self.computed.get_key_value(name).expect("found above").0), meta.forked(self.origin)?);
+        let end_at = self.origin + end;
+        let mut record = meta.forked(self.origin)?;
+        record.checkpoint = record.checkpoint.filter(|point| point.position() < end_at);
+        record.pending = record.pending.filter(|point| point.position() < end_at);
+        computed.insert(self.computed.get_key_value(name).expect("found above").0.clone(), record);
         staged.replace_computed(computed);
         staged.refresh_first_computed();
         staged.lead = self.lead.clone();
+        staged.source = self.source.select(
+            self.origin - self.lead_rows()..self.origin + end,
+            meta.checkpoint.iter().chain(&meta.pending)
+                .filter(|point| point.position() < self.origin + end)
+                .map(|point| point.source_rows()),
+            &mut MemoryBudget::host_default(),
+        )?;
+        if end < self.height {
+            if let Some(binding) = staged.computed.get_mut(name).and_then(|meta| meta.state_bindings[0].as_mut()) {
+                if binding.covered.end == self.origin + end {
+                    binding.phase = CheckpointPhase::Forming;
+                }
+            }
+        }
         Ok(staged)
     }
 
@@ -534,7 +681,10 @@ impl DataFrame {
         Ok((tail, [meta.state.clone(), meta.state_before_last.clone()]))
     }
 
-    fn publish_next(&mut self, name: &str, pos: usize, value: f64, session: CacheSession<'_>, candidate: Candidate) {
+    fn publish_next(
+        &mut self, name: &str, pos: usize, value: Scalar, session: CacheSession<'_>, candidate: Candidate,
+        mut bindings: [Option<CheckpointBinding>; 2],
+    ) {
         let CacheSession { mut committed, .. } = session;
         let advanced = match candidate {
             Candidate::Exclusive(write) => {
@@ -553,11 +703,14 @@ impl DataFrame {
         debug_assert!(row < height);
         // The dtype was checked when the session was lent.
         write_scalar(&mut self.columns[pos], row, value);
+        self.columns[pos].finish_growth();
         meta.note_written(&self.columns[pos], origin, row, row + 1);
         meta.valid_rows = row + 1;
         meta.state_at += 1;
         meta.state_before_last = advanced.previous();
         meta.state = Some(advanced);
+        if meta.state_before_last.is_none() { bindings[1] = None; }
+        meta.state_bindings = bindings;
         #[cfg(debug_assertions)]
         self.debug_check();
     }
@@ -603,7 +756,14 @@ impl DataFrame {
         } else {
             0
         };
+        if end < valid && !matches!(&states, CacheStates::Unchanged) {
+            return Err(VolasError::Value("computed states do not reach the cache cursor".into()));
+        }
         let staged = Self::stage_states(meta, states, tail, valid, growth + anchor_bytes)?;
+        let since = if !continues && from == 0 { origin } else { meta.since };
+        let bindings = staged.as_ref().map(|(states, _)| {
+            self.endpoint_bindings(&meta.binding_key, meta.options, since, origin + valid, states)
+        }).transpose()?;
         let column = &mut self.columns[pos];
         let dtype = column.dtype();
         column.write_rows(from, tail).map_err(|err| match err {
@@ -624,10 +784,14 @@ impl DataFrame {
         }
         meta.valid_rows = valid;
         if let Some((states, staged_pending)) = staged {
-            meta.attach_endpoints(origin, states);
+            meta.attach_endpoints(origin, states, bindings.expect("staged endpoints"));
             if let Some(point) = staged_pending {
                 meta.pending = Some(point);
             }
+        } else if meta.last_valid(origin) != Some(meta.state_at) {
+            meta.state = None;
+            meta.state_before_last = None;
+            meta.state_bindings = [None, None];
         }
         if let Some(point) = pending {
             meta.pending = point;
@@ -646,20 +810,20 @@ impl DataFrame {
     fn stage_states(
         meta: &ComputedMeta, states: CacheStates<'_>, tail: &Column, valid: usize, growth: u128,
     ) -> Result<Option<([Option<StateBuffer>; 2], Option<CheckpointRef>)>> {
-        // A state describes the last row: a column without rows carries none, one with a
-        // single row none before it.
-        fn keep<S>([state, before]: [Option<S>; 2], valid: usize) -> [Option<S>; 2] {
-            let before = before.filter(|_| valid > 1 && state.is_some());
-            [state.filter(|_| valid > 0), before]
-        }
         let resident = meta.state_bytes();
         Ok(Some(match states {
             CacheStates::Unchanged => return Ok(None),
-            CacheStates::Endpoints(states) => (keep(states, valid), None),
-            CacheStates::Words(words) => (StateBuffer::word_pair(keep(words, valid), resident)?, None),
+            CacheStates::Endpoints(states) => {
+                Self::check_endpoint_slots(&states, valid)?;
+                (states, None)
+            }
+            CacheStates::Words(words) => {
+                Self::check_endpoint_slots(&words, valid)?;
+                (StateBuffer::word_pair(words, resident)?, None)
+            }
             CacheStates::Replay { states, pending, budget } => {
-                let states = keep(states, valid);
-                super::history::stage_replay(states, pending, resident + tail.storage_bytes() + growth, budget)?
+                Self::check_endpoint_slots(&states, valid)?;
+                super::history::stage_replay(states, pending, resident + tail.allocated_bytes() + growth, budget)?
             }
         }))
     }
@@ -668,28 +832,44 @@ impl DataFrame {
 impl ComputedMeta {
     /// Attach endpoints that describe the last valid row (and the row before it). A
     /// column without a valid row carries none, one with a single row none before it.
-    pub(super) fn attach_endpoints(&mut self, origin: usize, [state, before]: [Option<StateBuffer>; 2]) {
-        match self.last_valid(origin) {
-            Some(at) => {
-                self.state_at = at;
-                self.state_before_last = before.filter(|_| at > origin && state.is_some());
-                self.state = state;
-            }
-            None => {
-                self.state = None;
-                self.state_before_last = None;
-            }
-        }
+    pub(super) fn attach_endpoints(
+        &mut self, origin: usize, [state, before]: [Option<StateBuffer>; 2],
+        bindings: [Option<CheckpointBinding>; 2],
+    ) {
+        self.state_at = self.last_valid(origin).unwrap_or(0);
+        self.state = state;
+        self.state_before_last = before;
+        self.state_bindings = bindings;
     }
 }
 
-fn write_scalar(col: &mut Column, row: usize, value: f64) {
-    match col {
-        Column { data: ColumnData::Bool(buf, valid) } => {
-            valid.set_in_bounds(row, buf.len(), !value.is_nan());
-            buf.put(row, value != 0.0);
+fn write_scalar(col: &mut Column, row: usize, value: Scalar) {
+    let len = col.len();
+    match (&mut col.data, value) {
+        (ColumnData::F64(buf, valid), Scalar::F64(value)) => {
+            buf.set(row, value);
+            valid.set_in_bounds(row, len, true);
         }
-        // The session was lent only for a float or boolean column.
-        Column { data } => if let ColumnData::F64(buf) = data { buf.set(row, value) },
+        (ColumnData::F32(buf, valid), Scalar::F32(value)) => {
+            buf.set(row, value);
+            valid.set_in_bounds(row, len, true);
+        }
+        (ColumnData::I64(buf, valid), Scalar::I64(value)) => {
+            buf.put(row, value);
+            valid.set_in_bounds(row, len, true);
+        }
+        (ColumnData::I32(buf, valid), Scalar::I32(value)) => {
+            buf.put(row, value);
+            valid.set_in_bounds(row, len, true);
+        }
+        (ColumnData::Bool(buf, valid), Scalar::Bool(value)) => {
+            buf.put(row, value);
+            valid.set_in_bounds(row, len, true);
+        }
+        (ColumnData::F64(_, valid) | ColumnData::F32(_, valid) | ColumnData::I64(_, valid)
+        | ColumnData::I32(_, valid) | ColumnData::Bool(_, valid), Scalar::NA(_)) => {
+            valid.set_in_bounds(row, len, false);
+        }
+        _ => unreachable!("scalar dtype was checked before staging"),
     }
 }

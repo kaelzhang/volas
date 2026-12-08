@@ -322,14 +322,18 @@ impl PyDataFrame {
     ///
     /// Returns:
     ///     DataFrame: the resampled, tf-aware frame.
-    #[pyo3(signature = (time_frame, cumulators = None))]
+    #[pyo3(signature = (time_frame, cumulators = None, *, skipna = true, min_count = 1, nan_policy = "propagate"))]
     pub(crate) fn cumulate(
         &self,
         time_frame: &Bound<'_, PyAny>,
         cumulators: Option<&Bound<'_, PyDict>>,
+        skipna: bool,
+        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        nan_policy: &str,
     ) -> PyResult<PyDataFrame> {
-        let view = self.read()?;
+        let options = crate::reduction::options(skipna, min_count, nan_policy)?;
         let target = resolve_time_frame(time_frame)?;
+        let view = self.read()?;
         if let Some(tfs) = &self.tf {
             if !tfs.time_frame().can_coarsen(target) {
                 return Err(PyValueError::new_err(format!(
@@ -342,7 +346,7 @@ impl PyDataFrame {
         // The data columns only, starting a new series: a cached directive column is not
         // data of the coarse frame — requested there, it is computed over the coarse bars.
         let base = view.derive_data(Derivation::NewSeries)?;
-        let spec = build_agg_spec_for(cumulators, &base)?;
+        let spec = build_agg_spec_for(cumulators, &base)?.with_reduction_options(options);
         if let Some(tfs) = &self.tf {
             if tfs.time_frame() == target {
                 if !tfs.same_cumulators(&spec, base.names()) {
@@ -354,10 +358,10 @@ impl PyDataFrame {
             }
         }
         let cum = Cumulator::from_frame(&base, target, spec.clone()).map_err(pyerr)?;
-        let (frame, open, aggregate) = cum.into_parts().map_err(pyerr)?;
+        let (frame, open, aggregate, empty_raw_seed) = cum.into_parts().map_err(pyerr)?;
         // The result is a fresh frame (no cached directive columns -> cursor 0)
         // that carries the open period's fine bars so further appends fold in.
-        let tf = Box::new(TfState::from_cumulated(target, spec, open, aggregate));
+        let tf = Box::new(TfState::from_cumulated(target, spec, open, aggregate, empty_raw_seed));
         self.derive_frame(frame, Derivation::NewSeries, TfDerivation::Replace(tf))
     }
 

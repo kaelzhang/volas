@@ -124,7 +124,7 @@ fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, origin: usize, st
         let pf = period as f64;
         for i in 0..n {
             let x = tp[i];
-            if !crate::missing::is_missing(x) {
+            if !crate::missing::is_nan(x) {
                 if amort.is_none() {
                     sum.add(x);
                 }
@@ -139,7 +139,7 @@ fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, origin: usize, st
             } else if full && !sum.is_exact() {
                 let budget = recovery(live)?;
                 sum = Csum::try_of(
-                    tp[i + 1 - period..=i].iter().copied().filter(|&v| !crate::missing::is_missing(v)), budget,
+                    tp[i + 1 - period..=i].iter().copied().filter(|&v| !crate::missing::is_nan(v)), budget,
                 ).map_err(recovery_memory)?;
                 if !sum.is_exact() {
                     let mut a = volas_numeric::window::SlidingSumState::with_budget(budget);
@@ -163,7 +163,7 @@ fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, origin: usize, st
                         cci_exact_window(bars, i + 1 - period..=i, || recovery(live))
                     })?;
                 }
-                if !crate::missing::is_missing(leaving) {
+                if !crate::missing::is_nan(leaving) {
                     if amort.is_none() {
                         sum.sub(leaving);
                     }
@@ -310,7 +310,7 @@ pub(crate) fn cci_step_in(
     }
     let tp = |j: usize| typical(high, low, close, j);
     let Some(mut slide) = Slide::<1>::from_state(state)
-        .and_then(|slide| slide.counting(Order::AddReadDrop, period, row, |j| !crate::missing::is_missing(tp(j))))
+        .and_then(|slide| slide.counting(Order::AddReadDrop, period, row, |j| !crate::missing::is_nan(tp(j))))
     else { return Ok(None); };
     let scratch = std::cell::OnceCell::new();
     let recovery = || {

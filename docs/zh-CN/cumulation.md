@@ -173,7 +173,7 @@ API 概览见[实时累积](../../README.zh-CN.md#实时累积一个-tf-aware-da
 
 目标周期与源 frame 相同时，`cumulate` 比较每个数据列的有效聚合规则：相同则复制数据列并保留未收口周期的细 bar，不同则在任何变更前报错。省略覆盖项仍使用 OHLCV 默认规则；缓存指标列不携带到结果。
 
-所有聚合器（`first`、`last`、`max`、`min`、`sum`）都把 `NaN` 与 `±inf` 输入视为缺失，桶内任一输入缺失就会使该列的聚合结果缺失；原始存储不变，有限输入相加溢出的 IEEE 中间结果仍可为 `±inf`。
+`cumulate` 和实时折叠默认跳过 NA。当参与数低于 `min_count=1` 时输出 NA。有效 NaN 默认传播，也可用 `nan_policy="omit"` 排除，或用 `"raise"` 报错。正负无穷作为有效值参与。 `count` 统计有效位，包含有效 NaN 和无穷。构造实时框架时也可传入 `skipna`、`min_count` 和 `nan_policy`。
 
 批量累积会在分配缓冲区前，一并检查已收口结果、未收口的细 bar 和两份聚合检查点所需的内存。无法预留时抛出 `MemoryError`。实时翻期若无法预留新周期行，也会在改变正在形成的周期前抛出 `MemoryError`。
 
@@ -214,3 +214,7 @@ df.cumulate(TimeFrame.m5)     # 与 df.cumulate('5m') 相同
 
 
 Rust 的 `volas_time::aggregate_period` 要求非空 frame，其受检 DatetimeIndex 严格递增、不含 NaT，且所有 bar 属于同一网格周期。连续重发的最后一条胜出规则仅属于 `RawFineInput`，普通 frame 不接受重复标签。无效周期输入返回 `VolasError::Value`；`Agg::reduce` 同样拒绝空选择和越界位置。
+
+空的时间帧在派生及 pickle 往返后仍保留细 bar 的列序、dtype 和时间索引。首次追加按原始 schema 准入，例如源列为 `float32` 时，`count` 的显示列为 `int64`，追加值仍须满足 `float32` 的范围。
+
+Rust 的 `Cumulator::into_parts()` 依次返回输出 frame、可选的 `OpenPeriod`、可选的 `volas_time::PeriodAggregate` 和可选的零行原始种子 frame。

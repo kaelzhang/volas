@@ -5,12 +5,12 @@ use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyList;
-use volas_core::{datetime, CastTarget, Column, DType};
+use volas_core::{datetime, CastTarget, Column, DType, FloatNaNMode, Validity};
 
 #[allow(unused_imports)]
 use crate::*;
 use crate::array_like::NumpyKind;
-use crate::frame_input::{check_planned, Planned};
+use crate::frame_input::{check_planned, Planned, PyColumnPlan};
 use crate::materializes::Materializes;
 use crate::numpy_input::{numpy_bools, numpy_input, NumpyValues, Plain};
 use crate::sequence::{admit_cells, declared_cells, is_sequence, listed, sequence_items, CellLayout, LIST_SLOT};
@@ -41,11 +41,29 @@ fn datetime_array_column(values: &Bound<'_, PyUntypedArray>) -> PyResult<Column>
     let counts = numpy_time_counts(values)?;
     let counts = numpy_input::<i64>(&counts)?
         .ok_or_else(column_rank_error)?;
-    let ns = match counts.values() {
-        NumpyValues::Regular(values) => datetime::datetime64_values_to_ns(values.iter().copied(), &unit, count),
-        NumpyValues::Strided(values) => datetime::datetime64_values_to_ns(values, &unit, count),
-    };
-    Ok(Column::datetime(ns.map_err(pyerr)?))
+    fn read(values: impl ExactSizeIterator<Item = i64> + Clone, unit: &str, count: i64) -> PyResult<Column> {
+        let len = values.len();
+        let validity = validity_for(len, values.clone().map(|raw| raw != datetime::NAT))?;
+        let mut ns = volas_core::reserve_rows(len, "datetime values").map_err(pyerr)?;
+        for raw in values {
+            ns.push(if raw == datetime::NAT { 0 } else { datetime::datetime64_to_ns(raw, unit, count).map_err(pyerr)? });
+        }
+        Column::datetime_with(ns, validity).map_err(pyerr)
+    }
+    match counts.values() {
+        NumpyValues::Regular(values) if unit == "ns" && count == 1 => {
+            let validity = validity_for(values.len(), values.iter().map(|&raw| raw != datetime::NAT))?;
+            let mut ns = volas_core::reserve_rows(values.len(), "datetime values").map_err(pyerr)?;
+            if validity.has_nulls() {
+                ns.extend(values.iter().enumerate().map(|(i, &raw)| if validity.is_valid(i) { raw } else { 0 }));
+            } else {
+                ns.extend_from_slice(values);
+            }
+            Column::datetime_with(ns, validity).map_err(pyerr)
+        }
+        NumpyValues::Regular(values) => read(values.iter().copied(), &unit, count),
+        NumpyValues::Strided(values) => read(values, &unit, count),
+    }
 }
 
 /// A datetime array-like's column, read from its `datetime64` values: its `.values`
@@ -278,12 +296,9 @@ pub(crate) fn expect_list<'a, 'py>(raw: &'a Bound<'py, PyAny>, source: &str) -> 
 /// NumPy expands both before the column is read — the mask (a flag a cell, made when the
 /// array has none) and a copy of the data — so a cell's value and flag are admitted first.
 pub(crate) fn masked_array_column(v: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
-    masked_array_column_at(v, CoerceDepth::ROOT)
-}
 
-fn masked_array_column_at(v: &Bound<'_, PyAny>, depth: CoerceDepth) -> PyResult<Option<Column>> {
-    match crate::masked_array::MaskedArrayPlan::inspect(v)? {
-        Some(plan) => plan.build(depth, volas_core::host_memory()).map(Some),
+    match crate::masked_array::MaskedArrayPlan::inspect(v, FloatNaNMode::Preserve)? {
+        Some(plan) => plan.build(CoerceDepth::ROOT, volas_core::host_memory()).map(Some),
         None => Ok(None),
     }
 }
@@ -304,55 +319,9 @@ pub(crate) fn applies<T>(converted: PyResult<T>) -> PyResult<Option<T>> {
     }
 }
 
-/// Stage 0: convert any accepted Python column input into a [`Column`] through a
-/// finite, monotone staged pipeline (Stage 0 → Stage 1 ndarray/array-like → Stage 2 list),
-/// its route decided by what the input is now. A planned input never comes here: its
-/// build executes the route its plan decided ([`crate::frame_input::PyColumnPlan`]).
-pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
-    let depth = CoerceDepth::ROOT;
-    if let Ok(list) = v.cast_exact::<PyList>() {
-        return list_to_column(list, None);
-    }
-    if let Ok(t) = v.cast_exact::<pyo3::types::PyTuple>() {
-        return tuple_to_column(t, None);
-    }
-    // A volas Series clones its Column directly (preserving dtype + volas.NA).
-    if let Some(s) = borrowed::<PySeries>(v)? {
-        return Ok(s.inner.data().clone());
-    }
-    if crate::sequence::is_binary_scalar(v) {
-        return Err(binary_column_error());
-    }
-    if let Ok(array) = v.cast::<PyUntypedArray>() {
-        if array.ndim() != 1 {
-            return Err(column_rank_error());
-        }
-        if !v.is_exact_instance_of::<PyUntypedArray>() {
-            if let Some(col) = masked_array_column_at(v, depth)? {
-                return Ok(col);
-            }
-        }
-        return plain_ndarray_to_column(array, depth.descend()?, None);
-    }
-    let rank = crate::array_like::rank(v)?;
-    if rank.is_some_and(|r| r != 1) {
-        return Err(column_rank_error());
-    }
-    if v.is_instance_of::<pyo3::types::PyRange>() {
-        return range_column(v);
-    }
-    if let Some(method) = v.getattr_opt("__arrow_c_array__")? {
-        return crate::arrow::column_from_arrow_method(
-            &method, volas_arrow::ImportOptions { copy: true, max_bytes: None },
-        );
-    }
-    if let Some(plan) = crate::pandas::PandasColumnPlan::for_array_like(v)? {
-        return crate::frame_input::ColumnPlan::build(plan, volas_core::host_memory());
-    }
-    match ValuesRoute::of(v, rank)? {
-        (Some(route), _) => route.read(v, depth, None),
-        (None, _) => Err(column_value_error()),
-    }
+/// Inspect, admit and materialize a single column using the shared source plans.
+pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>, mode: Option<FloatNaNMode>) -> PyResult<Column> {
+    crate::frame_budget::materialize_input(PyColumnPlan::inspect(v, mode)?)
 }
 
 /// A `range`'s integers, read directly (an empty one is an empty float64 column:
@@ -487,7 +456,7 @@ pub(crate) fn plain_ndarray_to_column(
         Materializes::To(DType::I64) if itemsize == 2 => narrow_signed_column::<i16>(array),
         // a width NumPy holds natively is copied through its layout; any other (a
         // float16, a longdouble) is read item by item
-        Materializes::To(dtype) => match native_numeric_column(v, dtype)? {
+        Materializes::To(dtype) => match native_numeric_column(v, dtype, planned.map_or(FloatNaNMode::Preserve, |source| source.mode()))? {
             Some(col) => Ok(col),
             None => items_column(v, dtype, planned),
         },
@@ -503,7 +472,9 @@ pub(crate) fn plain_ndarray_to_column(
             }
             let raw = ndarray_method(v, "tolist", &[], None)?;
             depth.descend()?;
-            list_to_column(expect_list(&raw, "tolist()")?, planned)
+            let list = expect_list(&raw, "tolist()")?;
+            check_planned(planned, list.len())?;
+            list_to_column(list, planned)
         }
     }
 }
@@ -526,12 +497,7 @@ fn items_column(v: &Bound<'_, PyAny>, dtype: DType, planned: Planned) -> PyResul
 /// column they decide built ([`CellLayout`]); a string column is admitted against the
 /// `planned` source's priced bytes.
 pub(crate) fn list_to_column(list: &Bound<'_, PyList>, planned: Planned) -> PyResult<Column> {
-    CellLayout::read(list.iter(), list.len())?.build(|| list.iter(), planned)
-}
-
-/// [`list_to_column`] of the cells of a tuple, read where they are.
-pub(crate) fn tuple_to_column(tuple: &Bound<'_, pyo3::types::PyTuple>, planned: Planned) -> PyResult<Column> {
-    CellLayout::read(tuple.iter(), tuple.len())?.build(|| tuple.iter(), planned)
+    CellLayout::read(list.iter(), list.len(), planned.map_or(FloatNaNMode::Preserve, |source| source.mode()))?.build(|| list.iter(), planned)
 }
 
 pub(crate) fn normalize_list_cell<'py>(item: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
@@ -545,14 +511,37 @@ pub(crate) fn normalize_list_cell<'py>(item: &Bound<'py, PyAny>) -> PyResult<Opt
 /// Copy a NumPy array of a width volas holds (float64, float32, int64, int32) into a
 /// column of `dtype` through the checked NumPy layout; `None` when the array does not
 /// hold `dtype` natively.
-fn native_numeric_column(v: &Bound<'_, PyAny>, dtype: DType) -> PyResult<Option<Column>> {
+fn native_numeric_column(v: &Bound<'_, PyAny>, dtype: DType, mode: FloatNaNMode) -> PyResult<Option<Column>> {
     Ok(match dtype {
-        DType::F64 => numpy_input::<f64>(v)?.map(|a| a.into_vec().map(Column::f64)).transpose()?,
-        DType::F32 => numpy_input::<f32>(v)?.map(|a| a.into_vec().map(Column::f32)).transpose()?,
+        DType::F64 => numpy_input::<f64>(v)?.map(|array| {
+            let values = array.into_vec()?;
+            let validity = float_validity(&values, mode)?;
+            Column::f64_with(values, validity).map_err(pyerr)
+        }).transpose()?,
+        DType::F32 => numpy_input::<f32>(v)?.map(|array| {
+            let values = array.into_vec()?;
+            let validity = float_validity(&values, mode)?;
+            Column::f32_with(values, validity).map_err(pyerr)
+        }).transpose()?,
         DType::I64 => numpy_input::<i64>(v)?.map(|a| a.into_vec().map(Column::i64)).transpose()?,
         DType::I32 => numpy_input::<i32>(v)?.map(|a| a.into_vec().map(Column::i32)).transpose()?,
         _ => unreachable!("a NumPy-native width is float64, float32, int64 or int32"), // LCOV_EXCL_LINE
     })
+}
+
+pub(crate) fn validity_for(len: usize, mut present: impl Iterator<Item = bool> + Clone) -> PyResult<Validity> {
+    if present.clone().all(|valid| valid) {
+        Ok(Validity::dense())
+    } else {
+        Validity::from_valid_iter(len, &mut present).map_err(pyerr)
+    }
+}
+
+fn float_validity<T: Copy + Into<f64>>(values: &[T], mode: FloatNaNMode) -> PyResult<Validity> {
+    if mode == FloatNaNMode::Preserve {
+        return Ok(Validity::dense());
+    }
+    validity_for(values.len(), values.iter().map(|&value| !mode.is_na(value)))
 }
 
 /// Widen a signed NumPy dtype narrower than volas's smallest integer column.

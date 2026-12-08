@@ -2,7 +2,7 @@
 //! layout: one fallible owner decides which dtypes a datetime ingestion reads, and the
 //! text a cast to `str` writes is priced by the formatter that writes it.
 use volas_core::{
-    datetime::NAT, Buffer, Validity, plan_astype_unbuilt, plan_column_op, plan_ingest_datetime, text_cast_price, CastTarget, Column,
+    datetime::NAT, Buffer, Validity, plan_astype_unbuilt, plan_column_op, plan_cast_unbuilt, text_cast_price, CastTarget, Column,
     ColumnOp, ColumnOpAction, DType, MemoryBudget, TextCastCell, Tz, VolasError,
 };
 
@@ -32,7 +32,7 @@ fn columns(new_york: bool) -> Vec<Column> {
         nullable_i32([Some(4), None]),
         Column::bool_from_options([Some(true), None]),
         Column::str_from_options([Some(text.to_owned()), None]),
-        Column::datetime(vec![1_704_187_800_000_000_000, NAT]),
+        { let values = vec![1_704_187_800_000_000_000, NAT]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() },
     ]
 }
 
@@ -40,7 +40,7 @@ fn columns(new_york: bool) -> Vec<Column> {
 fn ingest_layout_has_one_fallible_owner() {
     // No accepted-dtype table beside the cast's own rule: the plan of an ingestion asks
     // the target, and no caller swallows its refusal as a zero price.
-    let ingest = item(PLAN, "pub fn plan_ingest_datetime(");
+    let ingest = item(PLAN, "pub fn plan_cast_unbuilt(");
     assert!(ingest.contains(".check("), "the ingest plan asks the cast's dtype rule:\n{ingest}");
     for table in ["DType::Bool", "DType::I32", "DType::F32", "unreadable"] {
         assert!(!ingest.contains(table), "the ingest plan names {table} itself:\n{ingest}");
@@ -50,9 +50,9 @@ fn ingest_layout_has_one_fallible_owner() {
 
     let new_york = Tz::parse("America/New_York").unwrap();
     let targets = [
-        CastTarget::Ingest { unit: "s", format: None, tz: &Tz::Utc },
-        CastTarget::Ingest { unit: "ms", format: None, tz: &new_york },
-        CastTarget::Ingest { unit: "ns", format: Some("%Y-%m-%d %H:%M"), tz: &new_york },
+        CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: "s", format: None, tz: &Tz::Utc },
+        CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: "ms", format: None, tz: &new_york },
+        CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: "ns", format: Some("%Y-%m-%d %H:%M"), tz: &new_york },
         CastTarget::Datetime { unit: "ms" },
         CastTarget::DType(DType::Datetime),
     ];
@@ -61,7 +61,7 @@ fn ingest_layout_has_one_fallible_owner() {
         for col in columns(zoned) {
             let dtype = col.dtype();
             let at = format!("{dtype} as {target:?}");
-            let planned = plan_ingest_datetime(target, Some(dtype), col.len());
+            let planned = plan_cast_unbuilt(target, Some(dtype), col.len());
             let built = col.astype(target);
             match (planned, built) {
                 (Err(VolasError::DType(planned)), Err(VolasError::DType(built))) => {
@@ -81,19 +81,19 @@ fn ingest_layout_has_one_fallible_owner() {
                     }
                     if dtype == DType::Utf8 && zoned {
                         // a zone-less wall clock read in New York: five hours past UTC
-                        assert!(out.equals(&Column::datetime(vec![1_704_205_800_000_000_000, NAT])), "{at}: {out:?}");
+                        assert!(out.equals(&{ let values = vec![1_704_205_800_000_000_000, NAT]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }), "{at}: {out:?}");
                     }
                 }
                 (planned, built) => panic!("{at}: planned {planned:?}, built {:?}", built.map(|c| c.dtype())),
             }
         }
         // An input whose dtype is known only once built is planned at a row each.
-        let unknown = plan_ingest_datetime(target, None, 7).unwrap();
+        let unknown = plan_cast_unbuilt(target, None, 7).unwrap();
         assert_eq!(unknown.persistent_bytes(), 7 * 8, "{target:?}");
     }
     // A refused ingestion is refused by its admission too, before any budget is asked.
     let flags = Column::bool(vec![true]);
-    let target = CastTarget::Ingest { unit: "s", format: None, tz: &Tz::Utc };
+    let target = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: "s", format: None, tz: &Tz::Utc };
     assert!(matches!(flags.astype_in_budget(target, &mut MemoryBudget::with_cap(Some(0))), Err(VolasError::DType(_))));
 }
 
@@ -112,7 +112,7 @@ fn readable() -> Vec<(Column, Vec<TextCastCell>)> {
         (Column::i64_from_options(i64s), i64s.iter().map(|x| x.map_or(TextCastCell::Missing, TextCastCell::I64)).collect()),
         (nullable_i32(i32s), i32s.iter().map(|x| x.map_or(TextCastCell::Missing, TextCastCell::I32)).collect()),
         (Column::bool_from_options(bools), bools.iter().map(|x| x.map_or(TextCastCell::Missing, TextCastCell::Bool)).collect()),
-        (Column::datetime(stamps.to_vec()), stamps.iter().map(|&ns| TextCastCell::Datetime(ns)).collect()),
+        (Column::datetime(stamps.to_vec()).unwrap(), stamps.iter().map(|&ns| TextCastCell::Datetime(ns)).collect()),
         (Column::f64(vec![0.5, 1.5]), vec![TextCastCell::F64(0.5), TextCastCell::F64(1.5)]),
     ]
 }

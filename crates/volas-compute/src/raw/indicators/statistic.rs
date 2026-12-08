@@ -43,12 +43,12 @@ fn linreg_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut imp
             k = data[i];
         }
         let entering = data[i];
-        let came_in = !crate::missing::is_missing(entering);
+        let came_in = !crate::missing::is_nan(entering);
         if !came_in {
             bad += 1;
         }
         let leaving = (i >= period).then(|| data[i - period]);
-        let went_out = leaving.is_some_and(|l| !crate::missing::is_missing(l));
+        let went_out = leaving.is_some_and(|l| !crate::missing::is_nan(l));
         if leaving.is_some() && !went_out {
             bad -= 1;
         }
@@ -62,7 +62,7 @@ fn linreg_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut imp
                 a.step(i, period, data);
             }
         } else if full && !(sum_d.is_exact() && sum_ad.is_exact()) {
-            (sum_d, sum_ad) = linreg_sums(rows, |y| !crate::missing::is_missing(y));
+            (sum_d, sum_ad) = linreg_sums(rows, |y| !crate::missing::is_nan(y));
             if !(sum_d.is_exact() && sum_ad.is_exact()) {
                 let mut a = volas_numeric::window::SlidingLinear::default();
                 a.step(i, period, data);
@@ -387,12 +387,12 @@ fn var_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut impl c
         if anchor {
             k = x;
         }
-        let entering = guard.enter(!crate::missing::is_missing(x)).then(|| shifted_terms(x, k));
+        let entering = guard.enter(!crate::missing::is_nan(x)).then(|| shifted_terms(x, k));
         let full = i + 1 >= period;
         let start = (i + 1).saturating_sub(period);
         let cur_sums = shifted.step(anchor, full, start..=i, None, entering, |j| {
             let v = data[j];
-            (!crate::missing::is_missing(v)).then(|| shifted_terms(v, k))
+            (!crate::missing::is_nan(v)).then(|| shifted_terms(v, k))
         });
         if !full {
             states.record(i, n, |buf| {
@@ -421,7 +421,7 @@ fn var_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut impl c
             recover()
         };
         let old = data[i + 1 - period];
-        if guard.leave(!crate::missing::is_missing(old)) {
+        if guard.leave(!crate::missing::is_nan(old)) {
             shifted.retire(shifted_terms(old, k));
         }
         states.record(i, n, |buf| {
@@ -636,7 +636,7 @@ fn correl_nonfinite(x: &[f64], y: &[f64], period: usize, origin: usize, states: 
     let mut k = (x[0], y[0]);
     let mut guard = crate::guard::NonFiniteRows::default();
     let mut recovery = SlidingCorrel::default();
-    let is_ok = |j: usize| !crate::missing::is_missing(x[j]) && !crate::missing::is_missing(y[j]);
+    let is_ok = |j: usize| !crate::missing::is_nan(x[j]) && !crate::missing::is_nan(y[j]);
     for i in 0..n {
         let anchor = anchors.step();
         if anchor {
@@ -677,7 +677,7 @@ fn correl_row(slide: &mut Slide<5>, x: &[f64], y: &[f64], period: usize, i: usiz
     let a = shift_row(i, slide.pos(), period);
     let k = (x[a], y[a]);
     let term = |j: usize| correl_terms(x[j], y[j], k);
-    match slide.row_shifted(Order::DropAdd, period, i, |j| (term(j), !crate::missing::is_missing(x[j]) && !crate::missing::is_missing(y[j]))) {
+    match slide.row_shifted(Order::DropAdd, period, i, |j| (term(j), !crate::missing::is_nan(x[j]) && !crate::missing::is_nan(y[j]))) {
         Window::Partial => f64::NAN,
         Window::Sums(s) => correl_read_shifted(&s, k, period as f64).unwrap_or_else(|| {
             let start = i + 1 - period;
@@ -769,20 +769,20 @@ pub fn linreg_step(
     let y = read(row);
     let flat_run = crate::raw::kernels::flat_run_length(data, row, flat_run, period);
     let leaving = (seen >= period).then(|| read(row - period));
-    if leaving.is_some_and(crate::missing::is_missing) {
+    if leaving.is_some_and(crate::missing::is_nan) {
         // a state counting no non-finite row against one leaving is not this window's
         bad = bad.checked_sub(1)?;
     }
-    if crate::missing::is_missing(y) {
+    if crate::missing::is_nan(y) {
         bad += 1;
     }
-    linreg_slide(&mut sum_d, &mut sum_ad, p, (!crate::missing::is_missing(y)).then_some(y), leaving.filter(|&l| !crate::missing::is_missing(l)));
+    linreg_slide(&mut sum_d, &mut sum_ad, p, (!crate::missing::is_nan(y)).then_some(y), leaving.filter(|&l| !crate::missing::is_nan(l)));
     let full = seen + 1 >= period;
     let rows = &data[(row + 1).saturating_sub(period)..=row];
     if full && !(sum_d.is_exact() && sum_ad.is_exact()) {
         #[cfg(test)]
         volas_numeric::exact::work::count_statistic_work(rows.len());
-        (sum_d, sum_ad) = linreg_sums(rows, |v| !crate::missing::is_missing(v));
+        (sum_d, sum_ad) = linreg_sums(rows, |v| !crate::missing::is_nan(v));
     }
     let value = if !full || bad != 0 {
         f64::NAN
@@ -843,11 +843,11 @@ pub fn var_step(
         return None;
     }
     let p = period as f64;
-    let mut slide = Slide::<2>::from_state(state)?.counting(Order::AddReadDrop, period, row, |j| !crate::missing::is_missing(data[j]))?;
+    let mut slide = Slide::<2>::from_state(state)?.counting(Order::AddReadDrop, period, row, |j| !crate::missing::is_nan(data[j]))?;
     let k = data[shift_row(row, slide.pos(), period)];
     let value = match slide.row_shifted(Order::AddReadDrop, period, row, |j| {
         let x = data[j];
-        (shifted_terms(x, k), !crate::missing::is_missing(x))
+        (shifted_terms(x, k), !crate::missing::is_nan(x))
     }) {
         Window::Partial => f64::NAN,
         Window::Sums(sums) => var_of_sums(&sums, k, p, stddev_nbdev, |c| var_doubted(data, row, period, k, c, stddev_nbdev, &mut FlatRun::default())),
@@ -880,7 +880,7 @@ pub fn correl_step(
     if x.len() != y.len() || period == 0 || row >= x.len() || next.len() != Slide::<5>::STATE {
         return None;
     }
-    let finite = |j: usize| !crate::missing::is_missing(x[j]) && !crate::missing::is_missing(y[j]);
+    let finite = |j: usize| !crate::missing::is_nan(x[j]) && !crate::missing::is_nan(y[j]);
     let mut slide = Slide::<5>::from_state(state)?.counting(Order::DropAdd, period, row, finite)?;
     let out = correl_row(&mut slide, x, y, period, row);
     slide.write_state(next);
@@ -900,6 +900,37 @@ fn linreg_point(m: f64, b: f64, x: f64) -> f64 {
 #[inline(never)]
 fn linreg_point_wide(m: f64, b: f64, x: f64) -> f64 {
     volas_numeric::scale::widened([m, b], 1, |[m, b]| b + m * x)
+}
+
+pub(crate) fn linreg_borrowed(
+    rows: impl Iterator<Item = f64>, period: usize, line: LinregLine, anchor: f64, sum: &Csum, age_sum: &Csum,
+) -> f64 {
+    let project = |slope: f64, intercept: f64| match line {
+        LinregLine::Value => linreg_point(slope, intercept, (period - 1) as f64),
+        LinregLine::Slope => slope,
+        LinregLine::Intercept => intercept,
+        LinregLine::Angle => slope.atan() * (180.0 / std::f64::consts::PI),
+        LinregLine::Forecast => linreg_point(slope, intercept, period as f64),
+    };
+    if period == 1 {
+        return project(0.0, anchor);
+    }
+    let (sum_x, divisor) = linreg_x_sums(period);
+    let fit = linreg_fit_of::<false>(period as f64, sum_x, divisor, anchor, sum, age_sum);
+    let value = project(fit.0, fit.1);
+    if linreg_projection_fits(fit, value, line, period, anchor, sum, age_sum) {
+        return value;
+    }
+    use volas_numeric::wide::{Wide, WideSum};
+    let (mut sum, mut age_sum) = (WideSum::default(), WideSum::default());
+    for (row, value) in rows.enumerate() {
+        let value = Wide::of(value);
+        sum.add_bounded(value);
+        age_sum.add_float_product_bounded(Wide::of((period - 1 - row) as f64), value);
+    }
+    sum.compress();
+    age_sum.compress();
+    linreg_recovery::linreg_exact_from_wide(&sum, &age_sum, period, line)
 }
 
 /// Linear-regression batch pass with the same fit and terminal-state publication.

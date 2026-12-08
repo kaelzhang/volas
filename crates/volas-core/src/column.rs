@@ -5,8 +5,8 @@
 //! shares the buffer (an O(1) refcount bump, not an O(n) copy) and keeps the rows of
 //! its moment. `append` grows the buffer in place past every other view, and a write
 //! copies first only when another view (a `Series`, a zero-copy export) can read the
-//! written rows (see [`crate::buffer`]). `F64` columns use `NaN` for missing values
-//! (matching stock-pandas / pandas semantics).
+//! written rows (see [`crate::buffer`]). Each dtype carries its validity alongside
+//! its values.
 
 use std::cmp::Ordering;
 
@@ -15,12 +15,14 @@ use crate::strbuf::StrBuffer;
 use crate::datetime;
 use crate::dtype::DType;
 use crate::error::{Result, VolasError};
+use crate::missing::{FloatFacts, InputFact};
 use crate::numeric::{
     binary_supertype, cmp_i64_f64, f64_to_f32_in_range, fits, i64_to_f32_exact, i64_to_f64_exact,
     in_f64_domain, outside_f64_domain, overflow, Numeric,
 };
 use crate::stats;
 use crate::validity::Validity;
+use crate::MemoryBudget;
 
 /// Run a numeric kernel over a column's element type, monomorphised per dtype
 /// (`F64` / `I64`) with no f64 round-trip. `$slice` is bound to the typed slice;
@@ -30,11 +32,11 @@ use crate::validity::Validity;
 macro_rules! numeric_dispatch {
     ($col:expr, $slice:ident => $body:expr) => {
         match $col {
-            Column { data: ColumnData::F64(buf) } => {
+            Column { data: ColumnData::F64(buf, _) } => {
                 let $slice: &[f64] = buf.as_slice();
                 Ok($body)
             }
-            Column { data: ColumnData::F32(buf) } => {
+            Column { data: ColumnData::F32(buf, _) } => {
                 let $slice: &[f32] = buf.as_slice();
                 Ok($body)
             }
@@ -74,10 +76,10 @@ pub(crate) struct WholeColumn<'a>(&'a Column);
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ColumnData {
-    /// 64-bit floats; `NaN` denotes missing.
-    F64(Buffer<f64>),
-    /// 32-bit floats (narrow storage); `NaN` denotes missing.
-    F32(Buffer<f32>),
+    /// 64-bit floats and their validity.
+    F64(Buffer<f64>, Validity),
+    /// 32-bit floats (narrow storage) and their validity.
+    F32(Buffer<f32>, Validity),
     /// Booleans (comparison / signal results); `Validity` marks missing cells.
     Bool(Buffer<bool>, Validity),
     /// 64-bit signed integers; `Validity` marks missing cells.
@@ -86,8 +88,8 @@ pub(crate) enum ColumnData {
     I32(Buffer<i32>, Validity),
     /// UTF-8 strings; `Validity` marks missing cells.
     Str(StrBuffer, Validity),
-    /// Datetimes as i64 nanoseconds since the Unix epoch (UTC-naive).
-    Datetime(Buffer<i64>),
+    /// Epoch nanoseconds (UTC-naive) and their validity.
+    Datetime(Buffer<i64>, Validity),
 }
 
 /// The result of a dtype-preserving scalar reduction ([`Column::sum`] etc.),
@@ -105,6 +107,46 @@ pub enum Scalar {
     I32(i32),
     /// A boolean result (a bool column's `min`/`max`).
     Bool(bool),
+    /// A missing result with its dtype.
+    NA(DType),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CellKey<'a> {
+    Int(i64),
+    Float(u64),
+    Bool(bool),
+    Str(&'a str),
+    Datetime(i64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Placement {
+    First,
+    Last,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SortOptions {
+    pub ascending: bool,
+    pub na_position: Placement,
+    pub nan_position: Placement,
+}
+
+impl Default for SortOptions {
+    fn default() -> Self {
+        Self { ascending: true, na_position: Placement::Last, nan_position: Placement::Last }
+    }
+}
+
+fn float_key(value: f64) -> u64 {
+    if value.is_nan() {
+        f64::NAN.to_bits()
+    } else if value == 0.0 {
+        0
+    } else {
+        value.to_bits()
+    }
 }
 
 /// A dtype-preserving binary arithmetic op for [`Column::binary`] (pandas
@@ -143,7 +185,7 @@ pub enum CmpOp {
 }
 
 impl CmpOp {
-    /// IEEE comparison of an optional order: only `!=` holds for a missing side.
+    /// IEEE comparison of valid inputs. Only `!=` holds when their order is undefined.
     #[inline]
     fn matches_optional(self, o: Option<Ordering>) -> bool {
         o.map_or(self == CmpOp::Ne, |o| self.matches(o))
@@ -167,18 +209,26 @@ mod view;
 pub use view::ColumnView;
 mod build;
 mod cast;
-pub use cast::{CastTarget, LosslessCast};
+pub use cast::{CastTarget, DatetimeParseErrors, LosslessCast};
 mod text_price;
 pub use text_price::{text_cast_price, TextCastCell, TextCastPrice};
-mod fold;
+pub(crate) mod fold;
 pub use fold::CombineOp;
+mod groups;
+pub use groups::{FoldPlan, RowGroups};
+mod export;
+pub use export::{ColumnBorrowExport, ColumnExport, F64Export};
+mod write;
+pub use write::{FoldCell, Reduction, ReductionRows};
 mod ops;
+pub use ops::arith_f64;
 mod gather;
 pub(crate) mod join;
 mod order;
+pub(crate) mod reduce;
 pub mod selection;
 mod transform;
-pub use transform::ClipBound;
+pub use transform::{neg_numeric, ClipBound};
 mod admitted;
 pub use admitted::Operand;
 mod replace;
@@ -187,18 +237,146 @@ mod pair;
 use pair::{CellSide, Pair};
 
 impl Column {
+    pub fn f64_with(values: Vec<f64>, validity: Validity) -> Result<Self> {
+        Self::from_f64_buffer(Buffer::from_vec(values), validity)
+    }
+
+    pub fn f32_with(values: Vec<f32>, validity: Validity) -> Result<Self> {
+        Self::from_f32_buffer(Buffer::from_vec(values), validity)
+    }
+
+    pub fn datetime_with(values: Vec<i64>, validity: Validity) -> Result<Self> {
+        Self::from_datetime_buffer(Buffer::from_vec(values), validity)
+    }
+
+    pub fn numeric_scalar_at(&self, row: usize) -> Result<Scalar> {
+        if row >= self.len() {
+            return Err(VolasError::Index(format!("row {row} out of bounds for length {}", self.len())));
+        }
+        if !self.dtype().is_numeric() && self.dtype() != DType::Bool {
+            return Err(VolasError::DType(format!("expected a numeric column, got {}", self.dtype())));
+        }
+        if !self.is_valid_in_bounds(row) {
+            return Ok(Scalar::NA(self.dtype()));
+        }
+        Ok(match &self.data {
+            ColumnData::F64(v, _) => Scalar::F64(v[row]),
+            ColumnData::F32(v, _) => Scalar::F32(v[row]),
+            ColumnData::I64(v, _) => Scalar::I64(v[row]),
+            ColumnData::I32(v, _) => Scalar::I32(v[row]),
+            ColumnData::Bool(v, _) => Scalar::Bool(v[row]),
+            _ => unreachable!(),
+        })
+    }
+
+    pub fn valid_float_facts(&self) -> FloatFacts {
+        match &self.data {
+            ColumnData::F64(v, valid) => v.valid_float_facts(valid).float_facts(),
+            ColumnData::F32(v, valid) => v.valid_float_facts(valid).float_facts(),
+            _ => FloatFacts { has_nan: false, has_infinity: false },
+        }
+    }
+
+    pub fn cell_key(&self, row: usize) -> Option<CellKey<'_>> {
+        if !self.is_valid(row) {
+            return None;
+        }
+        Some(match &self.data {
+            ColumnData::F64(v, _) => CellKey::Float(float_key(v[row])),
+            ColumnData::F32(v, _) => CellKey::Float(float_key(f64::from(v[row]))),
+            ColumnData::I64(v, _) => CellKey::Int(v[row]),
+            ColumnData::I32(v, _) => CellKey::Int(i64::from(v[row])),
+            ColumnData::Bool(v, _) => CellKey::Bool(v[row]),
+            ColumnData::Str(v, _) => CellKey::Str(v.get(row)),
+            ColumnData::Datetime(v, _) => CellKey::Datetime(v[row]),
+        })
+    }
+
+    /// The key for membership tests, sharing exact integer keys across numeric widths and Bool.
+    pub fn membership_key(&self, row: usize) -> Option<CellKey<'_>> {
+        Some(match self.cell_key(row)? {
+            CellKey::Bool(value) => CellKey::Int(i64::from(value)),
+            key @ CellKey::Float(bits) => i64::try_from_f64(f64::from_bits(bits)).map_or(key, CellKey::Int),
+            key => key,
+        })
+    }
+
+    pub fn true_positions(&self, budget: &mut MemoryBudget) -> Result<Vec<usize>> {
+        if self.dtype() != DType::Bool {
+            return Err(VolasError::DType("filter requires a Boolean column".into()));
+        }
+        let count = (0..self.len()).filter(|&row| self.truth_at(row) == Some(true)).count();
+        let (plan, slot) = crate::MaterializationPlan::single(
+            "true positions", count, crate::BufferKind::RawWords { count, elem_bytes: size_of::<usize>() },
+        );
+        let mut admitted = plan.admit(budget)?;
+        let mut out = admitted.alloc_vec(slot, count)?;
+        out.extend((0..self.len()).filter(|&row| self.truth_at(row) == Some(true)));
+        admitted.finish();
+        Ok(out)
+    }
+
+    pub fn isnan_in_budget(&self, budget: &mut MemoryBudget) -> Result<Column> {
+        self.admitted(ColumnOp::IsIn, budget, |col| {
+            Ok(Column::bool((0..col.len()).map(|row| col.valid_float_at(row).is_some_and(f64::is_nan)).collect()))
+        })
+    }
+
+    pub fn isfinite_in_budget(&self, budget: &mut MemoryBudget) -> Result<Column> {
+        self.admitted(ColumnOp::IsIn, budget, |col| {
+            Ok(Column::bool((0..col.len()).map(|row| {
+                col.is_valid_in_bounds(row) && col.valid_float_at(row).is_none_or(f64::is_finite)
+            }).collect()))
+        })
+    }
+
+    pub fn drop_nans_in_budget(&self, budget: &mut MemoryBudget) -> Result<Column> {
+        if !self.dtype().is_float() || !self.has_nan() {
+            return Ok(self.clone());
+        }
+        let is_kept = |row| !self.valid_float_at(row).is_some_and(f64::is_nan);
+        let rows = (0..self.len()).filter(|&row| is_kept(row)).count();
+        let positions = crate::BufferKind::RawWords { count: rows, elem_bytes: size_of::<usize>() };
+        let kind = crate::BufferKind::FixedColumn {
+            dtype: self.dtype(), rows, spare: 0,
+            validity: if self.has_missing() { crate::ValiditySpec::Bitmap { rows } } else { crate::ValiditySpec::None },
+        };
+        let mut plan = crate::MaterializationPlan::new("drop NaN values", rows);
+        let out = plan.push(kind, crate::SharingMode::Owned, crate::Lifetime::Persistent);
+        let indices = plan.push(positions, crate::SharingMode::Owned, crate::Lifetime::Transient { stage: 0 });
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
+        let mut kept = admitted.alloc_vec(indices, rows)?;
+        kept.extend((0..self.len()).filter(|&row| is_kept(row)));
+        let result = self.gather_admitted(kept.iter().copied(), 0, 0, &mut admitted, out)?;
+        admitted.finish();
+        scope.commit();
+        Ok(result)
+    }
+
+    pub fn na_count(&self) -> usize {
+        self.null_count()
+    }
+
+    pub fn nan_count(&self) -> usize {
+        if !self.dtype().is_float() {
+            return 0;
+        }
+        (0..self.len()).filter(|&row| self.valid_float_at(row).is_some_and(f64::is_nan)).count()
+    }
+
     pub(crate) fn extent(&self) -> ColumnExtent { ColumnExtent { len: self.len() } }
 
     /// Number of elements.
     pub fn len(&self) -> usize {
         match self {
-            Column { data: ColumnData::F64(v) } => v.len(),
-            Column { data: ColumnData::F32(v) } => v.len(),
+            Column { data: ColumnData::F64(v, _) } => v.len(),
+            Column { data: ColumnData::F32(v, _) } => v.len(),
             Column { data: ColumnData::Bool(v, _) } => v.len(),
             Column { data: ColumnData::I64(v, _) } => v.len(),
             Column { data: ColumnData::I32(v, _) } => v.len(),
             Column { data: ColumnData::Str(v, _) } => v.len(),
-            Column { data: ColumnData::Datetime(v) } => v.len(),
+            Column { data: ColumnData::Datetime(v, _) } => v.len(),
         }
     }
 
@@ -210,53 +388,36 @@ impl Column {
     /// The logical dtype of the column.
     pub fn dtype(&self) -> DType {
         match self {
-            Column { data: ColumnData::F64(_) } => DType::F64,
-            Column { data: ColumnData::F32(_) } => DType::F32,
+            Column { data: ColumnData::F64(_, _) } => DType::F64,
+            Column { data: ColumnData::F32(_, _) } => DType::F32,
             Column { data: ColumnData::Bool(_, _) } => DType::Bool,
             Column { data: ColumnData::I64(_, _) } => DType::I64,
             Column { data: ColumnData::I32(_, _) } => DType::I32,
             Column { data: ColumnData::Str(_, _) } => DType::Utf8,
-            Column { data: ColumnData::Datetime(_) } => DType::Datetime,
+            Column { data: ColumnData::Datetime(_, _) } => DType::Datetime,
         }
     }
 
-    /// Whether the value at `i` is present (not `volas.NA`). Each dtype reads its
-    /// natural missing representation: a float `NaN`, an int/bool validity mask,
-    /// or a datetime `NaT` (`i64::MIN`).
+    /// Whether the value at `row` is present.
     ///
     /// # Panics
     ///
-    /// Panics if `i >= self.len()`.
-    pub fn is_valid(&self, i: usize) -> bool {
-        assert!(i < self.len(), "column row index {i} out of bounds for length {}", self.len());
-        self.is_valid_in_bounds(i)
+    /// Panics if `row >= self.len()`.
+    pub fn is_valid(&self, row: usize) -> bool {
+        assert!(row < self.len(), "column row index {row} out of bounds for length {}", self.len());
+        self.is_valid_in_bounds(row)
     }
 
     #[inline]
     pub(crate) fn is_valid_in_bounds(&self, i: usize) -> bool {
-        match self {
-            Column { data: ColumnData::F64(v) } => !v[i].is_nan(),
-            Column { data: ColumnData::F32(v) } => !v[i].is_nan(),
-            Column { data: ColumnData::Bool(_, val) }
-            | Column { data: ColumnData::I64(_, val) }
-            | Column { data: ColumnData::I32(_, val) }
-            | Column { data: ColumnData::Str(_, val) } => val.is_valid_in_bounds(i),
-            Column { data: ColumnData::Datetime(v) } => v[i] != i64::MIN,
-        }
+        self.validity().is_valid_in_bounds(i)
     }
 
     /// A dense mask that marks each present cell when `present` is true, or
     /// each missing cell otherwise. Dispatch on the storage once for the column.
     pub fn validity_mask(&self, present: bool) -> Vec<bool> {
-        match &self.data {
-            ColumnData::F64(v) => v.iter().map(|x| x.is_nan() != present).collect(),
-            ColumnData::F32(v) => v.iter().map(|x| x.is_nan() != present).collect(),
-            ColumnData::Datetime(v) => v.iter().map(|&x| (x != i64::MIN) == present).collect(),
-            ColumnData::Bool(_, val) | ColumnData::I64(_, val)
-            | ColumnData::I32(_, val) | ColumnData::Str(_, val) => {
-                (0..self.len()).map(|i| val.is_valid_in_bounds(i) == present).collect()
-            }
-        }
+        let validity = self.validity();
+        (0..self.len()).map(|i| validity.is_valid_in_bounds(i) == present).collect()
     }
 
     /// Read cell `i` of an integer-like column (int / bool / datetime) as its exact
@@ -268,9 +429,9 @@ impl Column {
         match self {
             Column { data: ColumnData::I64(v, _) } => v[i],
             Column { data: ColumnData::I32(v, _) } => v[i] as i64,
-            Column { data: ColumnData::Datetime(v) } => v[i],
+            Column { data: ColumnData::Datetime(v, _) } => v[i],
             Column { data: ColumnData::Bool(v, _) } => v[i] as i64,
-            Column { data: ColumnData::F64(_) } | Column { data: ColumnData::F32(_) } | Column { data: ColumnData::Str(..) } => {
+            Column { data: ColumnData::F64(_, _) } | Column { data: ColumnData::F32(_, _) } | Column { data: ColumnData::Str(..) } => {
                 unreachable!("an integer reading of a {} cell", self.dtype()) // LCOV_EXCL_LINE
             }
         }
@@ -280,70 +441,44 @@ impl Column {
     /// (compiled out of release builds; see [`Validity::debug_check`]).
     #[cfg(debug_assertions)]
     pub(crate) fn debug_check(&self, name: &str) {
-        match self {
-            Column { data: ColumnData::Bool(v, val) } => val.debug_check(v.len(), name),
-            Column { data: ColumnData::I64(v, val) } => val.debug_check(v.len(), name),
-            Column { data: ColumnData::I32(v, val) } => val.debug_check(v.len(), name),
-            Column { data: ColumnData::Str(v, val) } => val.debug_check(v.len(), name),
-            Column { data: ColumnData::F64(_) } | Column { data: ColumnData::F32(_) } | Column { data: ColumnData::Datetime(_) } => {}
-        }
+        self.validity().debug_check(self.len(), name);
     }
 
     /// Count of missing (`volas.NA`) values.
     pub fn null_count(&self) -> usize {
-        match self {
-            Column { data: ColumnData::F64(v) } => v.iter().filter(|x| x.is_nan()).count(),
-            Column { data: ColumnData::F32(v) } => v.iter().filter(|x| x.is_nan()).count(),
-            Column { data: ColumnData::Bool(_, val) }
-            | Column { data: ColumnData::I64(_, val) }
-            | Column { data: ColumnData::I32(_, val) }
-            | Column { data: ColumnData::Str(_, val) } => val.null_count(),
-            Column { data: ColumnData::Datetime(v) } => v.iter().filter(|&&x| x == i64::MIN).count(),
-        }
+        self.validity().null_count()
     }
 
-    /// Whether a cell is missing, using the buffer's NaN fact for floats and
-    /// the cached null count for nullable columns. Unlike `has_nan`, present
-    /// strings are values here, not NaNs from a numeric conversion.
+    /// Whether the column has any missing cells.
     pub fn has_missing(&self) -> bool {
-        match self {
-            Column { data: ColumnData::F64(v) } => v.has_nan(),
-            Column { data: ColumnData::F32(v) } => v.has_nan(),
-            Column { data: ColumnData::Bool(_, val) } | Column { data: ColumnData::I64(_, val) } | Column { data: ColumnData::I32(_, val) }
-            | Column { data: ColumnData::Str(_, val) } => val.has_nulls(),
-            Column { data: ColumnData::Datetime(v) } => v.contains(&i64::MIN),
-        }
+        self.validity().has_nulls()
     }
 
-    /// Attach a validity to a (nullable) column produced by a value-only kernel,
-    /// so an element-wise transform carries the input's missing positions through.
-    /// A float/str/datetime column is returned unchanged (its missing lives in the
-    /// values, not a side mask).
     fn with_validity(self, validity: Validity) -> Column {
-        match self {
-            Column { data: ColumnData::I64(v, _) } => Column { data: ColumnData::I64(v, validity) },
-            Column { data: ColumnData::I32(v, _) } => Column { data: ColumnData::I32(v, validity) },
-            // bool transforms build their column with the mask directly; float /
-            // str / datetime carry missing in the values, so leave them unchanged.
-            other => other,
-        }
+        let data = match self.data {
+            ColumnData::F64(v, _) => ColumnData::F64(v, validity),
+            ColumnData::F32(v, _) => ColumnData::F32(v, validity),
+            ColumnData::I64(v, _) => ColumnData::I64(v, validity),
+            ColumnData::I32(v, _) => ColumnData::I32(v, validity),
+            ColumnData::Bool(v, _) => ColumnData::Bool(v, validity),
+            ColumnData::Str(v, _) => ColumnData::Str(v, validity),
+            ColumnData::Datetime(v, _) => ColumnData::Datetime(v, validity),
+        };
+        Column { data }
     }
 
-    /// The validity of a nullable (int / bool) column, else `None` (a float column
-    /// carries its missing in `NaN`, not a mask).
-    fn validity(&self) -> Option<&Validity> {
-        match self {
-            Column { data: ColumnData::Bool(_, val) }
-            | Column { data: ColumnData::I64(_, val) }
-            | Column { data: ColumnData::I32(_, val) }
-            | Column { data: ColumnData::Str(_, val) } => Some(val),
-            _ => None,
+    /// The validity of the column's rows.
+    pub fn validity(&self) -> &Validity {
+        match &self.data {
+            ColumnData::F64(_, val) | ColumnData::F32(_, val) | ColumnData::Datetime(_, val)
+            | ColumnData::Bool(_, val) | ColumnData::I64(_, val) | ColumnData::I32(_, val)
+            | ColumnData::Str(_, val) => val,
         }
     }
 
     /// Borrow the underlying `f64` slice, if this is an `F64` column.
     pub fn as_f64(&self) -> Option<&[f64]> {
-        if let Column { data: ColumnData::F64(v) } = self {
+        if let Column { data: ColumnData::F64(v, _) } = self {
             Some(v.as_slice())
         } else {
             None
@@ -379,58 +514,68 @@ impl Column {
 
     /// Borrow the underlying epoch-ns slice, if this is a `Datetime` column.
     pub fn as_datetime(&self) -> Option<&[i64]> {
-        if let Column { data: ColumnData::Datetime(v) } = self {
+        if let Column { data: ColumnData::Datetime(v, _) } = self {
             Some(v.as_slice())
         } else {
             None
         }
     }
 
-    /// Whether the values read as `f64` ([`to_f64_vec`](Self::to_f64_vec)) hold a NaN:
-    /// a float NaN, or a missing int / bool / datetime cell. For a float column this is
-    /// the buffer's remembered fact ([`Buffer::has_nan`]) — one scan, then free until
-    /// the values change.
+    /// Whether any valid float cell contains an IEEE NaN.
     pub fn has_nan(&self) -> bool {
-        match self {
-            Column { data: ColumnData::F64(v) } => v.has_nan(),
-            Column { data: ColumnData::F32(v) } => v.has_nan(),
-            Column { data: ColumnData::Bool(_, val) } | Column { data: ColumnData::I64(_, val) } | Column { data: ColumnData::I32(_, val) } => val.has_nulls(),
-            Column { data: ColumnData::Str(v, _) } => !v.is_empty(),
-            Column { data: ColumnData::Datetime(v) } => v.contains(&i64::MIN),
+        match &self.data {
+            ColumnData::F64(v, valid) if valid.has_nulls() => v.valid_float_facts(valid).has_nan(),
+            ColumnData::F32(v, valid) if valid.has_nulls() => v.valid_float_facts(valid).has_nan(),
+            ColumnData::F64(v, _) => self.known_has_nan().unwrap_or_else(|| v.has_nan()),
+            ColumnData::F32(v, _) => self.known_has_nan().unwrap_or_else(|| v.has_nan()),
+            _ => false,
         }
     }
 
-    /// [`has_nan`](Self::has_nan) when it is known without a scan: always for an int /
-    /// bool column (its validity says), for a float column once its buffer remembers.
+    /// The NaN fact when already known for the valid cells.
     pub fn known_has_nan(&self) -> Option<bool> {
-        match self {
-            Column { data: ColumnData::F64(v) } => v.known_has_nan(),
-            Column { data: ColumnData::F32(v) } => v.known_has_nan(),
-            Column { data: ColumnData::Bool(_, val) } | Column { data: ColumnData::I64(_, val) } | Column { data: ColumnData::I32(_, val) } => {
-                Some(val.has_nulls())
-            }
-            Column { data: ColumnData::Str(..) } | Column { data: ColumnData::Datetime(_) } => None,
+        match &self.data {
+            ColumnData::F64(v, valid) if valid.has_nulls() => v.known_valid_float_facts(valid)
+                .map(|facts| facts.has_nan()).or_else(|| v.known_has_nan().filter(|has_nan| !has_nan)),
+            ColumnData::F32(v, valid) if valid.has_nulls() => v.known_valid_float_facts(valid)
+                .map(|facts| facts.has_nan()).or_else(|| v.known_has_nan().filter(|has_nan| !has_nan)),
+            ColumnData::F64(v, valid) => v.known_has_nan()
+                .or_else(|| v.known_valid_float_facts(valid).map(|facts| facts.has_nan())),
+            ColumnData::F32(v, valid) => v.known_has_nan()
+                .or_else(|| v.known_valid_float_facts(valid).map(|facts| facts.has_nan())),
+            _ => Some(false),
+        }
+    }
+
+    pub(super) fn valid_float_at(&self, row: usize) -> Option<f64> {
+        if !self.is_valid_in_bounds(row) {
+            return None;
+        }
+        match &self.data {
+            ColumnData::F64(v, _) => Some(v[row]),
+            ColumnData::F32(v, _) => Some(f64::from(v[row])),
+            _ => None,
         }
     }
 
     /// An input column's numeric fact, learning it on the first query.
-    pub fn input_fact(&self) -> crate::missing::InputFact {
-        use crate::missing::InputFact;
+    pub fn input_fact(&self) -> InputFact {
         match &self.data {
-            ColumnData::F64(v) => v.input_fact(),
-            ColumnData::F32(v) => v.input_fact(),
-            _ if self.has_nan() => InputFact::NonFinite,
+            ColumnData::F64(v, valid) if valid.has_nulls() => v.valid_float_facts(valid).input_fact(),
+            ColumnData::F32(v, valid) if valid.has_nulls() => v.valid_float_facts(valid).input_fact(),
+            ColumnData::F64(v, _) => self.known_input_fact().unwrap_or_else(|| v.input_fact()),
+            ColumnData::F32(v, _) => self.known_input_fact().unwrap_or_else(|| v.input_fact()),
             _ => InputFact::Bounded,
         }
     }
 
-    /// Also establish a lower bound on nonzero values. Float64 buffers learn and
-    /// remember it on demand. Float32 and integral values have the bound by
-    /// their representation as soon as the ordinary input check passes.
-    pub fn input_fact_with_floor(&self) -> crate::missing::InputFact {
-        use crate::missing::InputFact;
+    /// Also establish a lower bound on nonzero values, remembering it on demand.
+    pub fn input_fact_with_floor(&self) -> InputFact {
         match &self.data {
-            ColumnData::F64(v) => v.input_fact_with_floor(),
+            ColumnData::F64(v, valid) if valid.has_nulls() => v.valid_float_facts(valid).input_fact_with_floor(),
+            ColumnData::F32(v, valid) if valid.has_nulls() => v.valid_float_facts(valid).input_fact_with_floor(),
+            ColumnData::F64(v, valid) => v.known_valid_float_facts(valid)
+                .map_or_else(|| v.input_fact_with_floor(), |facts| facts.input_fact_with_floor()),
             _ => match self.input_fact() {
                 InputFact::Bounded => InputFact::WithinBand,
                 fact => fact,
@@ -439,16 +584,19 @@ impl Column {
     }
 
     /// The numeric input fact already known for a column, without a scan.
-    pub fn known_input_fact(&self) -> Option<crate::missing::InputFact> {
-        use crate::missing::InputFact;
+    pub fn known_input_fact(&self) -> Option<InputFact> {
         match &self.data {
-            ColumnData::F64(v) => v.known_input_fact(),
-            ColumnData::F32(v) => v.known_input_fact(),
-            _ => self.known_has_nan().map(|missing| if missing { InputFact::NonFinite } else { InputFact::Bounded }),
+            ColumnData::F64(v, valid) if valid.has_nulls() => v.known_valid_float_facts(valid).map(|facts| facts.input_fact()),
+            ColumnData::F32(v, valid) if valid.has_nulls() => v.known_valid_float_facts(valid).map(|facts| facts.input_fact()),
+            ColumnData::F64(v, valid) => v.known_input_fact()
+                .or_else(|| v.known_valid_float_facts(valid).map(|facts| facts.input_fact())),
+            ColumnData::F32(v, valid) => v.known_input_fact()
+                .or_else(|| v.known_valid_float_facts(valid).map(|facts| facts.input_fact())),
+            _ => Some(InputFact::Bounded),
         }
     }
 
-    /// Whether an input column contains a missing computation value (including ±inf).
+    /// Whether an input column has a valid NaN or infinity.
     pub fn has_nonfinite(&self) -> bool {
         self.input_fact() == crate::missing::InputFact::NonFinite
     }
@@ -472,7 +620,7 @@ impl Column {
 
     fn project_f64_vec(&self) -> Vec<f64> {
         match &self.data {
-            ColumnData::F64(v) => v.to_vec(),
+            ColumnData::F64(v, val) if !val.has_nulls() => v.to_vec(),
             _ => self.project_f64(0..self.len(), export::CollectF64),
         }
     }
@@ -505,8 +653,8 @@ impl Column {
     /// [`truth_at`](Self::truth_at)). Bulk float64 exports use [`export_f64`](Self::export_f64).
     pub fn get_f64(&self, i: usize) -> f64 {
         match self {
-            Column { data: ColumnData::F64(v) } => v[i],
-            Column { data: ColumnData::F32(v) } => v[i] as f64,
+            Column { data: ColumnData::F64(v, _) } => v[i],
+            Column { data: ColumnData::F32(v, _) } => v[i] as f64,
             Column { data: ColumnData::Bool(v, _) } => {
                 if v[i] {
                     1.0
@@ -517,7 +665,7 @@ impl Column {
             Column { data: ColumnData::I64(v, _) } => v[i] as f64,
             Column { data: ColumnData::I32(v, _) } => v[i] as f64,
             Column { data: ColumnData::Str(_, _) } => f64::NAN,
-            Column { data: ColumnData::Datetime(v) } => v[i] as f64,
+            Column { data: ColumnData::Datetime(v, _) } => v[i] as f64,
         }
     }
 
@@ -556,28 +704,7 @@ impl Column {
         }
     }
 
-    /// Borrow the column's contiguous string buffer; errors on any other dtype.
-    /// Used by `select` so a str `where` / `mask` keeps its values without copying.
-    fn as_str_buf(&self) -> Result<&StrBuffer> {
-        match self {
-            Column { data: ColumnData::Str(v, _) } => Ok(v),
-            other => Err(VolasError::DType(format!(
-                "cannot select a {} column as str",
-                other.dtype()
-            ))),
-        }
-    }
 
-    /// The column's epoch-ns values (a `Datetime` column directly); errors otherwise.
-    fn as_datetime_vec(&self) -> Result<Vec<i64>> {
-        match self {
-            Column { data: ColumnData::Datetime(v) } => Ok(v.to_vec()),
-            other => Err(VolasError::DType(format!(
-                "cannot select a {} column as datetime",
-                other.dtype()
-            ))),
-        }
-    }
 
     /// The column as `i32` values: an `I32` column directly, a `Bool` as 0/1,
     /// otherwise via lossless narrowing (errors if out of range / non-integral).
@@ -605,7 +732,10 @@ impl Column {
     /// The column as `f32` values (an `F32` column directly; else converted).
     pub fn to_f32_vec(&self) -> Vec<f32> {
         match self {
-            Column { data: ColumnData::F32(v) } => v.to_vec(),
+            Column { data: ColumnData::F32(v, valid) } if !valid.has_nulls() => v.to_vec(),
+            Column { data: ColumnData::F32(v, valid) } => {
+                (0..v.len()).map(|i| if valid.is_valid_in_bounds(i) { v[i] } else { f32::NAN }).collect()
+            }
             _ => self.project_f64_vec().iter().map(|&x| x as f32).collect(),
         }
     }
@@ -615,15 +745,15 @@ impl Column {
     fn to_string_vec(&self) -> Vec<String> {
         match self {
             Column { data: ColumnData::Str(v, _) } => v.to_vec(),
-            Column { data: ColumnData::F64(v) } => v.iter().map(|x| x.to_string()).collect(),
-            Column { data: ColumnData::F32(v) } => v.iter().map(|x| x.to_string()).collect(),
+            Column { data: ColumnData::F64(v, _) } => v.iter().map(|x| x.to_string()).collect(),
+            Column { data: ColumnData::F32(v, _) } => v.iter().map(|x| x.to_string()).collect(),
             Column { data: ColumnData::I64(v, _) } => v.iter().map(|x| x.to_string()).collect(),
             Column { data: ColumnData::I32(v, _) } => v.iter().map(|x| x.to_string()).collect(),
             Column { data: ColumnData::Bool(v, _) } => v
                 .iter()
                 .map(|&b| if b { "True" } else { "False" }.to_string())
                 .collect(),
-            Column { data: ColumnData::Datetime(v) } => v.iter().map(|&ns| datetime::format_ns(ns)).collect(),
+            Column { data: ColumnData::Datetime(v, _) } => v.iter().map(|&ns| datetime::format_ns(ns)).collect(),
         }
     }
 }
@@ -655,24 +785,6 @@ fn shift_fill<T: Copy>(v: &[T], n: isize, fill: T) -> Vec<T> {
     out
 }
 
-/// `x[i] - x[i-n]` (pandas `diff`) in one pass; the shift-gap cells are `missing`.
-fn diff_kernel<T: Copy + std::ops::Sub<Output = T>>(v: &[T], n: isize, missing: T) -> Vec<T> {
-    let len = v.len();
-    let mut out = vec![missing; len];
-    if n >= 0 {
-        let k = n as usize;
-        for i in k..len {
-            out[i] = v[i] - v[i - k];
-        }
-    } else {
-        let k = n.unsigned_abs();
-        for i in 0..len.saturating_sub(k) {
-            out[i] = v[i] - v[i + k];
-        }
-    }
-    out
-}
-
 /// Extend `av` (validity of an `alen`-long column) with `bv` (a `blen`-long
 /// column's validity) so it stays aligned after an `append`. Dense + dense is a
 /// no-op (the result is still fully present).
@@ -680,132 +792,31 @@ fn append_validity(av: &mut Validity, alen: usize, bv: &Validity, rows: std::ops
     av.append_from(alen, bv, rows);
 }
 
-/// Sum of the present values in their element type (skip `volas.NA`), checked
-/// (an overflow is an error). Dense ⇒ the plain kernel.
-fn sum_valid<T: Numeric>(v: &[T], val: &Validity) -> Result<T> {
-    if !val.has_nulls() {
-        return stats::sum(v);
-    }
-    stats::fold(present(v, val), T::ZERO, T::checked_add, "sum")
-}
-
-/// Product of the present values (skip `volas.NA`), checked. Dense ⇒ the plain
-/// kernel.
-fn prod_valid<T: Numeric>(v: &[T], val: &Validity) -> Result<T> {
-    if !val.has_nulls() {
-        return stats::prod(v);
-    }
-    stats::fold(present(v, val), T::ONE, T::checked_mul, "prod")
-}
-
 /// The present values of `v` under `val`, in order.
 fn present<'a, T: Copy>(v: &'a [T], val: &'a Validity) -> impl Iterator<Item = T> + 'a {
     v.iter().enumerate().filter(|(i, _)| val.is_valid(*i)).map(|(_, &x)| x)
 }
 
-/// A checked element-wise map over the present values; a missing position keeps
-/// its placeholder (masked by the carried validity), so a payload under a null
-/// never raises. Backs the integer `abs` / `round`.
-fn map_present<T: Numeric>(
-    v: &[T],
-    val: &Validity,
-    f: impl Fn(T) -> Option<T>,
-    op: &str,
-) -> Result<Vec<T>> {
-    let dense = !val.has_nulls();
-    stats::try_collect(v.len(), v.iter().enumerate().map(|(i, &x)| {
-        if dense || val.is_valid(i) {
-            f(x).ok_or_else(|| overflow(T::DTYPE, op))
-        } else {
-            Ok(x)
-        }
-    }))
-}
-
-/// Min / max of the present values (skip `volas.NA`); `None` when none present.
-fn extreme_valid<T: Numeric>(v: &[T], val: &Validity, want_max: bool) -> Option<T> {
-    if !val.has_nulls() {
-        return stats::extreme(v, want_max);
-    }
-    let mut it = v
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| val.is_valid(*i))
-        .map(|(_, &x)| x);
-    let first = it.next()?;
-    Some(if want_max {
-        it.fold(first, |a, x| if x > a { x } else { a })
-    } else {
-        it.fold(first, |a, x| if x < a { x } else { a })
-    })
-}
-
-/// Running cumulative `op` over present values; a missing position gets
-/// `placeholder` (masked by the carried validity, so its value is irrelevant). A
-/// `None` from `op` is a failed (overflowing) step and fails the whole fold.
-fn cum_valid<T: Copy>(
-    v: &[T],
-    val: &Validity,
-    placeholder: T,
-    op: impl Fn(T, T) -> Option<T>,
-) -> Option<Vec<T>> {
-    let mut acc: Option<T> = None;
-    let mut out = Vec::with_capacity(v.len());
-    for (i, &x) in v.iter().enumerate() {
-        out.push(if val.is_valid(i) {
-            let next = match acc {
-                None => x,
-                Some(a) => op(a, x)?,
-            };
-            acc = Some(next);
-            next
-        } else {
-            placeholder
-        });
-    }
-    Some(out)
-}
-
-/// Dtype-preserving cumulative for a numeric column: the dense kernel when fully
-/// present, else a skip-and-propagate fold carrying the input validity through.
-/// `op` is checked: a `None` step is an overflow error named `name`.
-fn cum<T: Numeric>(
-    v: &[T],
-    val: &Validity,
-    dense: fn(&[T]) -> Result<Vec<T>>,
-    op: fn(T, T) -> Option<T>,
-    name: &str,
-) -> Result<Column> {
-    let out = if val.has_nulls() {
-        cum_valid(v, val, T::ZERO, op).ok_or_else(|| overflow(T::DTYPE, name))?
-    } else {
-        dense(v)?
-    };
-    Ok(T::into_column(out).with_validity(val.clone()))
-}
-
 /// Clamp each element to `[lo, hi]` (either optional); missing passes through.
 /// Bounds have already been checked and converted to the column's output dtype.
-fn clip_vec<T: Numeric>(v: &[T], lo: Option<T>, hi: Option<T>) -> Vec<T> {
-    v.iter()
-        .map(|&x| {
-            if x.is_missing() {
-                return x;
-            }
-            let mut y = x;
-            if let Some(l) = lo {
-                if y < l {
-                    y = l;
-                }
-            }
-            if let Some(h) = hi {
-                if y > h {
-                    y = h;
-                }
-            }
-            y
-        })
-        .collect()
+fn clip_vec<T: Numeric>(v: &[T], valid: &Validity, lo: Option<T>, hi: Option<T>) -> Vec<T> {
+    if valid.has_nulls() {
+        (0..v.len()).map(|i| {
+            if valid.is_valid_in_bounds(i) { clip_value(v[i], lo, hi) } else { T::ZERO }
+        }).collect()
+    } else {
+        v.iter().map(|&x| clip_value(x, lo, hi)).collect()
+    }
+}
+
+fn clip_value<T: Numeric>(x: T, lo: Option<T>, hi: Option<T>) -> T {
+    if let Some(lo) = lo.filter(|&lo| x < lo) {
+        lo
+    } else if let Some(hi) = hi.filter(|&hi| x > hi) {
+        hi
+    } else {
+        x
+    }
 }
 
 /// Integer floor division (toward negative infinity, unlike Rust's truncating
@@ -818,17 +829,8 @@ fn ifloordiv(a: i64, b: i64) -> Option<i64> {
     Some(if r != 0 && (r < 0) != (b < 0) { q - 1 } else { q })
 }
 
-/// A hashable key for a float value, or `None` for `NaN` (which groups as NA).
 /// `-0.0` is canonicalized to `+0.0` so the two zeros count as one value.
-fn float_key(x: f64) -> Option<u64> {
-    if x.is_nan() {
-        None
-    } else if x == 0.0 {
-        Some(0)
-    } else {
-        Some(x.to_bits())
-    }
-}
+
 
 /// Group `0..len` by `key(i)` (a `None` key is the single NA group), returning
 /// `(first_index, count, is_na)` per distinct value in order of first appearance.
@@ -886,19 +888,7 @@ fn bool_running(v: &[bool], or: bool) -> Vec<bool> {
         .collect()
 }
 
-/// Dispatch once, then write IEEE arithmetic directly into the final buffer.
-fn float_slice_kernel<T>(a: &[T], b: &[T], op: BinOp) -> Vec<T>
-where
-    T: Copy + std::ops::Add<Output = T> + std::ops::Sub<Output = T> + std::ops::Mul<Output = T>,
-{
-    match op {
-        BinOp::Add => float_output(a, b, |x, y| x + y),
-        BinOp::Sub => float_output(a, b, |x, y| x - y),
-        BinOp::Mul => float_output(a, b, |x, y| x * y),
-    }
-}
-
-/// Statically dispatched arithmetic; no input copies or per-row Result machinery.
+/// Apply a typed operation to paired dense values.
 fn float_output<T: Copy, U>(a: &[T], b: &[T], f: impl Fn(T, T) -> U) -> Vec<U> {
     let mut out = Vec::with_capacity(a.len());
     out.extend(a.iter().zip(b).map(|(&x, &y)| f(x, y)));
@@ -911,7 +901,7 @@ fn float_output<T: Copy, U>(a: &[T], b: &[T], f: impl Fn(T, T) -> U) -> Vec<U> {
 /// result validity) and is never computed, so its payload cannot raise.
 fn binary_kernel<T: Numeric>(
     n: usize,
-    pairs: impl Iterator<Item = (T, T)>,
+    pair_at: impl Fn(usize) -> (T, T),
     op: BinOp,
     valid: &Validity,
 ) -> Result<Vec<T>> {
@@ -922,8 +912,9 @@ fn binary_kernel<T: Numeric>(
         BinOp::Mul => (T::checked_mul, "`*`"),
     };
     let dense = !valid.has_nulls();
-    stats::try_collect(n, pairs.enumerate().map(|(i, (x, y))| {
-        if dense || valid.is_valid(i) {
+    stats::try_collect(n, (0..n).map(|i| {
+        if dense || valid.is_valid_in_bounds(i) {
+            let (x, y) = pair_at(i);
             f(x, y).ok_or_else(|| overflow(T::DTYPE, name))
         } else {
             Ok(T::ZERO)
@@ -955,15 +946,39 @@ pub use capacity::{admit_column_bytes, na_storage_bytes, sum_column_bytes, Colum
 
 pub mod plan;
 pub use plan::{
-    astype_str_cell_max, astype_str_payload_bytes, plan_astype_unbuilt, plan_column_op, plan_ingest_datetime,
+    astype_str_cell_max, astype_str_payload_bytes, plan_astype_unbuilt, plan_column_op, plan_cast_unbuilt,
     AdmittedColumnOps, ArithOp, ColumnOp, ColumnOpAction, ColumnOpPlan, OperandShape, UnaryOp, WindowOutputKind,
 };
 
-mod export;
-pub use export::{ColumnExport, ColumnBorrowExport, F64Export};
+pub fn compare_numeric(lhs: Scalar, rhs: Scalar, op: CmpOp) -> Result<Option<bool>> {
+    use Scalar::{Bool, F32, F64, I32, I64, NA};
+    if matches!(lhs, NA(DType::Utf8 | DType::Datetime)) || matches!(rhs, NA(DType::Utf8 | DType::Datetime)) {
+        return Err(VolasError::DType("numeric comparison requires numeric operands".into()));
+    }
+    let widen = |value| match value {
+        F32(x) => F64(f64::from(x)),
+        I32(x) => I64(i64::from(x)),
+        Bool(x) => I64(i64::from(x)),
+        x => x,
+    };
+    let order = match (widen(lhs), widen(rhs)) {
+        (NA(_), _) | (_, NA(_)) => return Ok(None),
+        (I64(x), I64(y)) => Some(x.cmp(&y)),
+        (F64(x), F64(y)) => x.partial_cmp(&y),
+        (I64(x), F64(y)) => cmp_i64_f64(x, y),
+        (F64(x), I64(y)) => cmp_i64_f64(y, x).map(Ordering::reverse),
+        _ => unreachable!(),
+    };
+    Ok(Some(op.matches_optional(order)))
+}
 
-mod write;
-pub use write::{FoldCell, Reduction, ReductionRows};
-
-mod groups;
-pub use groups::{FoldPlan, RowGroups};
+pub fn kleene(lhs: Option<bool>, rhs: Option<bool>, op: BoolOp) -> Option<bool> {
+    match (op, lhs, rhs) {
+        (BoolOp::And, Some(false), _) | (BoolOp::And, _, Some(false)) => Some(false),
+        (BoolOp::Or, Some(true), _) | (BoolOp::Or, _, Some(true)) => Some(true),
+        (BoolOp::And, Some(a), Some(b)) => Some(a && b),
+        (BoolOp::Or, Some(a), Some(b)) => Some(a || b),
+        (BoolOp::Xor, Some(a), Some(b)) => Some(a ^ b),
+        _ => None,
+    }
+}

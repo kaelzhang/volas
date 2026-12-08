@@ -58,16 +58,18 @@ fn append_of_a_nan_row() {
 }
 
 #[test]
-fn append_by_name_pads_a_missing_column_with_nan() {
+fn append_by_name_pads_missing_columns_without_nan() {
     let mut df = known_clean();
     df.invalidate_computed_on_write("c").unwrap(); // `c` becomes a data column
     let only_c = DataFrame::new(vec!["c".into()], vec![Column::f64(vec![7.0])], None).unwrap();
     df.append(&only_c).unwrap(); // `x` is a plain column: padded with NA
-    assert!(x(&df).has_nan());
+    assert!(!x(&df).has_nan());
+    assert!(!x(&df).is_valid(3));
     let mut df = known_clean();
     let only_x = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![7.0])], None).unwrap();
-    df.append(&only_x).unwrap(); // `c` is cached: a stale NaN placeholder
-    assert!(df.column("c").unwrap().has_nan());
+    df.append(&only_x).unwrap(); // the cached column gains a stale row
+    assert!(!df.column("c").unwrap().has_nan());
+    assert!(!df.column("c").unwrap().is_valid(3));
     assert_eq!(x(&df).known_has_nan(), Some(false));
 }
 
@@ -124,10 +126,10 @@ fn a_one_row_publication_writing_and_clearing_a_nan() {
     let bar = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![3.0])], None).unwrap();
     // The replaced last row resumes from the state before it and publishes its value.
     df.replace_last_row(&bar, 0).unwrap();
-    df.resume_computed_value("c", |_, _, _, next| { next[0] = 0.0; Some(NAN) }).unwrap();
+    df.resume_computed_value("c", |_, _, _, next| { next[0] = 0.0; Ok(Some(crate::Scalar::F64(NAN))) }).unwrap();
     assert!(df.column("c").unwrap().has_nan());
     df.replace_last_row(&bar, 0).unwrap();
-    df.resume_computed_value("c", |_, _, _, next| { next[0] = 0.0; Some(1.0) }).unwrap();
+    df.resume_computed_value("c", |_, _, _, next| { next[0] = 0.0; Ok(Some(crate::Scalar::F64(1.0))) }).unwrap();
     assert!(!df.column("c").unwrap().has_nan());
     assert_eq!(df.column("c").unwrap().known_has_nan(), Some(false));
 }
@@ -171,18 +173,11 @@ fn a_write_to_a_shared_copy_leaves_the_other_untouched() {
 }
 
 #[test]
-fn an_int_column_reads_its_validity() {
-    let ints = Column::i64_masked(
-        vec![1, 0],
-        crate::Validity::from_valid_iter(2, [true, false]).unwrap(),
-    );
-    assert!(ints.has_nan());
-    assert_eq!(ints.known_has_nan(), Some(true));
-    assert!(!Column::i64(vec![1, 2]).has_nan());
-    let f = Column::f32(vec![1.0]);
-    assert!(!f.has_nan());
-    assert_eq!(f.known_has_nan(), Some(false));
-    assert!(Column::datetime(vec![i64::MIN]).has_nan());
-    assert_eq!(Column::datetime(vec![0]).known_has_nan(), None);
-    assert!(Column::str(vec!["a".into()]).has_nan());
+fn non_float_validity_does_not_create_nan_facts() {
+    let ints = Column::i64_from_options([Some(1), None]);
+    assert_eq!(ints.null_count(), 1);
+    assert_eq!(ints.known_has_nan(), Some(false));
+    assert!(!ints.has_nan());
+    assert!(!Column::na_of(crate::DType::Datetime, 1).unwrap().has_nan());
+    assert!(!Column::str(vec!["a".into()]).has_nan());
 }

@@ -94,7 +94,7 @@ fn convert_lossless_to_ints() {
 fn convert_lossless_rejects_other_kinds() {
     assert!(dtype_err(Column::str(vec!["1".into()]).convert_lossless(DType::F64)));
     assert!(dtype_err(Column::i64(vec![1]).convert_lossless(DType::Bool)));
-    assert!(dtype_err(Column::datetime(vec![1]).convert_lossless(DType::I32)));
+    assert!(dtype_err(Column::datetime(vec![1]).unwrap().convert_lossless(DType::I32)));
     assert!(dtype_err(Column::f64(vec![1.0]).convert_lossless(DType::Utf8)));
 }
 
@@ -107,5 +107,9 @@ fn astype_never_saturates() {
     assert!(overflow_err(Column::f64(vec![1e300]).cast(DType::F32)));
     // a float epoch past int64 is unconvertible, not saturated to i64::MAX
     assert!(Column::f64(vec![1e30]).epoch_to_datetime("ns").is_err());
-    assert!(Column::f64(vec![9.3e18]).epoch_to_datetime_rounded("ns").is_err());
+    let ingest = CastTarget::Ingest {
+        unit: "ns", format: None, tz: &crate::Tz::Utc,
+        errors: DatetimeParseErrors::Raise, nan_to_na: crate::FloatNaNMode::Preserve,
+    };
+    assert!(overflow_err(Column::f64(vec![9.3e18]).astype(ingest)));
 }

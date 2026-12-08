@@ -1,320 +1,408 @@
-//! The technical indicators, with the missing-row rule applied.
-//!
-//! Every function of [`crate::raw::indicators`] is here under the same name and
-//! signature. A finite-window one is that very function: window locality already
-//! confines a missing row to the windows holding it. A recursive one — a full
-//! computation, its carried-state capture (`*_final_state` / `*_state`), a resume over
-//! new rows (`*_resume`) or a single-row resume (`*_resume_one`) — runs the raw function
-//! on the complete rows of its inputs (see [`crate::missing`]): a row where any input is
-//! non-finite outputs NaN, and the recursion continues from the last complete row as if that
-//! row did not exist. So a carried state describes the last complete row; a resume's
-//! `state` is the state as of the last complete row before its first new row; and a
-//! missing row a single-row resume is asked for is NaN — its state does not advance
-//! (keep the state passed in; for the `*_resume_one` whose value is the next state,
-//! do not take a NaN as one). With no row missing, the inputs and the outputs pass
-//! through uncopied. Recursive entries require equal input lengths before dropping
-//! any rows. Unequal lengths return an empty series (or pair of series) or `None`
-//! according to the return type, without modifying output or next-state buffers.
+//! Technical indicators over checked columns.
 
-pub use crate::raw::indicators::*;
+use volas_core::{Column, IndicatorOptions, MemoryBudget, Result, VolasError};
 
-use crate::missing::{
-    on_complete_rows, resume_on_complete_rows, state_on_complete_rows, step_on_complete_rows,
-    Input,
-};
+use crate::column_kernel::{batch::{self, Footprint}, period as validate_period, pointwise, technical};
 use crate::raw::indicators as raw;
+use crate::resume::{IndicatorCodec, IndicatorKernel};
+use crate::window::WindowMetric;
 
-/// Bind each named slice to the next of `rows`, then call `raw::$name`.
-macro_rules! call_raw {
-    ($rows:expr, $name:ident($($s:ident),+; $($arg:expr),*)) => {{
-        let mut rows = $rows.iter().copied();
-        $(let $s = rows.next().unwrap_or_default();)+
-        raw::$name($($s,)+ $($arg),*)
-    }};
+pub use raw::candle_columns::*;
+pub use raw::{BollLine, CdpLine, IchimokuLine, KdjLine, LinregLine, MikeLine, Momentum, PivotLine, Style};
+
+pub fn ema(
+    close: &Column, period: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    crate::kernels::ema_seeded(close, period, options, budget)
 }
 
-/// Declare the rule-applying twin of each raw recursive function.
-macro_rules! on_complete_rows {
-    (series: $($name:ident($($s:ident),+ $(; $($p:ident: $t:ty),*)?) -> $ret:ty;)*) => {$(
-        #[doc = concat!("[`raw::", stringify!($name), "`] over the complete rows of its inputs.")]
-        #[allow(clippy::too_many_arguments)] // the raw function's own signature
-        pub fn $name($($s: &[f64],)+ $($($p: $t),*)?) -> $ret {
-            on_complete_rows(&[$(Input::new($s)),+], |rows| {
-                call_raw!(rows, $name($($s),+; $($($p),*)?))
-            })
+pub fn ma(
+    close: &Column, period: usize, origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    crate::kernels::sma(close, period, origin, options, budget)
+}
+
+pub fn smma(
+    close: &Column, period: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    crate::kernels::wilder(close, period, options, budget)
+}
+
+pub fn accbands_middle(
+    close: &Column, period: usize, origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    crate::kernels::sma(close, period, origin, options, budget)
+}
+
+pub fn boll(
+    close: &Column, period: usize, origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    crate::kernels::sma(close, period, origin, options, budget)
+}
+
+pub fn boll_upper(
+    close: &Column, period: usize, times: f64, origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    boll_band(close, period, times, BollLine::Upper, origin, options, budget)
+}
+
+pub fn boll_lower(
+    close: &Column, period: usize, times: f64, origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    boll_band(close, period, times, BollLine::Lower, origin, options, budget)
+}
+
+pub fn bbw(
+    close: &Column, period: usize, origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    boll_band(close, period, 0.0, BollLine::Width, origin, options, budget)
+}
+
+fn boll_band(
+    close: &Column, period: usize, times: f64, line: BollLine, origin: usize,
+    options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    use crate::resume::{IndicatorCodec, IndicatorKernel};
+    IndicatorCodec::new(IndicatorKernel::Bollinger { period, times, line }, options)?
+        .column(&[close], origin, budget)
+}
+
+pub fn hhv(
+    data: &Column, period: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    crate::kernels::rolling_max(data, period, options, budget)
+}
+
+pub fn hhv_with(
+    data: &Column, period: usize, finite: bool, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    validate_period(period)?;
+    data.require_numeric()?;
+    if finite && period == 10 {
+        if let Some(values) = crate::column_kernel::dense_f64(data) {
+            let scratch = values.len() as u128 * size_of::<f64>() as u128;
+            return crate::column_kernel::dense_output(values.len(), period - 1, scratch, budget, |_| {
+                Ok(raw::hhv_with(values, period, true))
+            });
         }
-    )*};
-    (state: $($name:ident($($s:ident),+ $(; $($p:ident: $t:ty),*)?) -> $ret:ty;)*) => {$(
-        #[doc = concat!("[`raw::", stringify!($name), "`] over the complete rows of its inputs: ")]
-        #[doc = "the state as of the last complete row."]
-        #[allow(clippy::too_many_arguments)] // the raw function's own signature
-        pub fn $name($($s: &[f64],)+ $($($p: $t),*)?) -> $ret {
-            state_on_complete_rows(&[$($s),+], |rows| call_raw!(rows, $name($($s),+; $($($p),*)?)))
-        }
-    )*};
-    (resume: $($name:ident($($s:ident),+; $($p:ident: $t:ty),*; $from:ident, $state:ident)
-        -> $ret:ty $(= $total:ident)? => $admit:expr;)*) => {$(
-        #[doc = concat!("[`raw::", stringify!($name), "`] over the complete rows of its inputs: ")]
-        #[doc = "`state` is the state as of the last complete row before `from`; a missing"]
-        #[doc = "new row is NaN. Appends rows `[from, n)` to `out` and returns the state;"]
-        #[doc = "`None`, with `out` untouched, for a state that is not this kernel's."]
-        #[allow(clippy::too_many_arguments)] // the raw function's own signature
-        pub fn $name($($s: &[f64],)+ $($p: $t,)* $from: usize, $state: &[f64], out: &mut Vec<f64>) -> Option<Vec<f64>> {
-            let typed = on_complete_rows!(@state $($total)? $state);
-            if !($admit) { return None; }
-            resume_on_complete_rows(&[$($s),+], $from, $state, out, |rows, $from, out| {
-                call_raw!(rows, $name($($s),+; $($p,)* $from, typed, out))
-            })
-        }
-    )*};
-    (step: $($name:ident => $resume:ident $(@ $minimum:literal)? ($($s:ident),+; $($p:ident: $t:ty),*) => $admit:expr;)*) => {$(
-        #[doc = concat!("[`raw::", stringify!($name), "`] over the complete rows of its inputs: ")]
-        #[doc = "`state` is the state as of the last complete row before `row`, and `next`"]
-        #[doc = "receives the state as of `row`; a missing `row` is NaN and does not advance"]
-        #[doc = "the state (`next` is `state`)."]
-        #[allow(clippy::too_many_arguments)] // the raw function's own signature
+    }
+    crate::kernels::rolling_max(data, period, options, budget)
+}
+
+pub fn llv(
+    data: &Column, period: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    crate::kernels::rolling_min(data, period, options, budget)
+}
+
+pub fn midprice(
+    high: &Column, low: &Column, period: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    technical::project_pair([high, low], period, 1, [WindowMetric::Max, WindowMetric::Min],
+        options, budget, volas_numeric::algebra::midpoint)
+}
+
+pub fn midpoint(
+    data: &Column, period: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    technical::project_pair([data], period, 0, [WindowMetric::Max, WindowMetric::Min],
+        options, budget, volas_numeric::algebra::midpoint)
+}
+
+pub fn donchian(
+    high: &Column, low: &Column, period: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    technical::project_pair([high, low], period, 1, [WindowMetric::Max, WindowMetric::Min],
+        options, budget, volas_numeric::algebra::midpoint)
+}
+
+pub fn sum(
+    data: &Column, period: usize, _origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    technical::statistic(data, period, WindowMetric::Sum, options, budget)
+}
+
+pub fn var(
+    data: &Column, period: usize, origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    technical::validate_origin(origin, data.len())?;
+    technical::statistic(data, period, WindowMetric::Var(0), options, budget)
+}
+
+pub fn macd(
+    close: &Column, fast: usize, slow: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    macd_column(close, fast, slow, None, false, options, budget)
+}
+
+fn macd_column(
+    close: &Column, fast: usize, slow: usize, signal: Option<usize>, histogram: bool,
+    options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    let (fast, slow) = (fast.min(slow), fast.max(slow));
+    IndicatorCodec::new(IndicatorKernel::Macd { fast, slow, signal, histogram }, options)?
+        .column(&[close], 0, budget)
+}
+
+fn moving_average(period: usize, matype: usize) -> Result<raw::MaStage> {
+    validate_period(period)?;
+    raw::MaStage::new(period, matype).ok_or_else(|| VolasError::Value("unknown moving average type".into()))
+}
+
+pub fn rsi(close: &Column, period: usize, options: IndicatorOptions, budget: &mut MemoryBudget) -> Result<Column> {
+    raw::GainLossCodec::rsi(period).column(close, options, budget)
+}
+
+pub fn cmo(close: &Column, period: usize, options: IndicatorOptions, budget: &mut MemoryBudget) -> Result<Column> {
+    raw::GainLossCodec::cmo(period).column(close, options, budget)
+}
+
+pub fn t3(
+    data: &Column, period: usize, vfactor: f64, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    validate_period(period)?;
+    require_finite(&[vfactor])?;
+    raw::t3_column(data, period, vfactor, options, budget)
+}
+
+pub fn kama(
+    data: &Column, period: usize, origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    generic_ma(data, period, 6, origin, options, budget)
+}
+
+pub fn mama(
+    price: &Column, fast_limit: f64, slow_limit: f64, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<(Column, Column)> {
+    raw::HilbertLine::Mama { fast_limit, slow_limit }.pair(price, options, budget)
+}
+
+pub fn mama_line(
+    price: &Column, fast_limit: f64, slow_limit: f64, want_fama: bool,
+    options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    raw::HilbertLine::Mama { fast_limit, slow_limit }.column(price, want_fama, options, budget)
+}
+
+pub fn ht_dcperiod(price: &Column, options: IndicatorOptions, budget: &mut MemoryBudget) -> Result<Column> {
+    raw::HilbertLine::DcPeriod.column(price, false, options, budget)
+}
+
+pub fn ht_dcphase(price: &Column, options: IndicatorOptions, budget: &mut MemoryBudget) -> Result<Column> {
+    raw::HilbertLine::DcPhase.column(price, false, options, budget)
+}
+
+pub fn ht_phasor(price: &Column, options: IndicatorOptions, budget: &mut MemoryBudget) -> Result<(Column, Column)> {
+    raw::HilbertLine::Phasor.pair(price, options, budget)
+}
+
+pub fn ht_phasor_line(
+    price: &Column, quadrature: bool, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    raw::HilbertLine::Phasor.column(price, quadrature, options, budget)
+}
+
+pub fn ht_sine(price: &Column, options: IndicatorOptions, budget: &mut MemoryBudget) -> Result<(Column, Column)> {
+    raw::HilbertLine::Sine.pair(price, options, budget)
+}
+
+pub fn ht_trendline(price: &Column, options: IndicatorOptions, budget: &mut MemoryBudget) -> Result<Column> {
+    raw::HilbertLine::TrendLine.column(price, false, options, budget)
+}
+
+pub fn ht_trendmode(price: &Column, options: IndicatorOptions, budget: &mut MemoryBudget) -> Result<Column> {
+    raw::HilbertLine::TrendMode.column(price, false, options, budget)
+}
+
+pub fn ad(
+    high: &Column, low: &Column, close: &Column, volume: &Column,
+    options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    raw::CumulativeVolume::Ad.column(&[high, low, close, volume], options, budget)
+}
+
+pub fn adosc(
+    high: &Column, low: &Column, close: &Column, volume: &Column, fast: usize, slow: usize,
+    options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    raw::CumulativeVolume::AdOsc { fast, slow }.column(&[high, low, close, volume], options, budget)
+}
+
+pub fn obv(real: &Column, volume: &Column, options: IndicatorOptions, budget: &mut MemoryBudget) -> Result<Column> {
+    raw::CumulativeVolume::Obv.column(&[real, volume], options, budget)
+}
+
+macro_rules! directional_entry {
+    ($name:ident, $line:ident, $($input:ident),+) => {
         pub fn $name(
-            $($s: &[f64],)+ $($p: $t,)* row: usize, state: &[f64], next: &mut [f64],
-        ) -> Option<f64> {
-            $(if row < $minimum { return None; })?
-            if !($admit)(state) { return None; }
-            let mut missing = false;
-            let out = step_on_complete_rows(&[$($s),+], row, || {
-                missing = true;
-                Some(f64::NAN)
-            }, |rows, row| call_raw!(rows, $name($($s),+; $($p,)* row, state, next)));
-            if missing {
-                if next.len() != state.len() {
-                    return None;
-                }
-                $resume($(&$s[..=row],)+ $($p,)* row, state, &mut Vec::new())?;
-                next.copy_from_slice(state);
-            }
-            out
+            $($input: &Column,)+ period: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
+        ) -> Result<Column> {
+            raw::DirectionalLine::$line.column(&[$($input),+], period, options, budget)
         }
-    )*};
-    // A fixed-width kernel takes its state as an array (`&[f64; N]`),
-    // so the words handed in are checked against that shape here, once — a state of
-    // another length is declined before the kernel reads a word of it.
-    (@state checked $state:ident) => { $state.try_into().ok()? };
-    (@state $state:ident) => { $state };
+    };
 }
 
-on_complete_rows! { series:
-    ad(high, low, close, volume) -> Vec<f64>;
-    adosc(high, low, close, volume; fast: usize, slow: usize) -> Vec<f64>;
-    adx(high, low, close; period: usize) -> Vec<f64>;
-    adxr(high, low, close; period: usize) -> Vec<f64>;
-    asi(open, high, low, close; t: f64) -> Vec<f64>;
-    atr(high, low, close; period: usize) -> Vec<f64>;
-    cmo(close; period: usize) -> Vec<f64>;
-    crsi(close; rsi_len: usize, streak_len: usize, rank_len: usize) -> Vec<f64>;
-    dema(data; period: usize) -> Vec<f64>;
-    dx(high, low, close; period: usize) -> Vec<f64>;
-    efi(close, volume; n: usize) -> Vec<f64>;
-    ema(close; period: usize) -> Vec<f64>;
-    ht_dcperiod(price) -> Vec<f64>;
-    ht_dcphase(price) -> Vec<f64>;
-    ht_phasor(price) -> (Vec<f64>, Vec<f64>);
-    ht_phasor_line(price; quadrature: bool) -> Vec<f64>;
-    ht_sine(price) -> (Vec<f64>, Vec<f64>);
-    ht_trendline(price) -> Vec<f64>;
-    ht_trendmode(price) -> Vec<f64>;
-    kama(data; period: usize, origin: usize) -> Vec<f64>;
-    kcw(close, high, low; ema_period: usize, atr_period: usize, mult: f64) -> Vec<f64>;
-    kdj_d(high, low, close; period_rsv: usize, period_k: usize, period_d: usize, init: f64) ->
-        Vec<f64>;
-    kdj_j(high, low, close; period_rsv: usize, period_k: usize, period_d: usize, init: f64) ->
-        Vec<f64>;
-    kdj_k(high, low, close; period_rsv: usize, period_k: usize, init: f64) -> Vec<f64>;
-    keltner_band(close, high, low; ema_period: usize, atr_period: usize, mult: f64, upper: bool)
-        -> Vec<f64>;
-    macd(close; fast: usize, slow: usize) -> Vec<f64>;
-    macd_histogram(close; fast: usize, slow: usize, signal: usize) -> Vec<f64>;
-    macd_signal(close; fast: usize, slow: usize, signal: usize) -> Vec<f64>;
-    mama(price; fast_limit: f64, slow_limit: f64) -> (Vec<f64>, Vec<f64>);
-    mama_line(price; fast_limit: f64, slow_limit: f64, want_fama: bool) -> Vec<f64>;
-    mass_index(high, low; n: usize, origin: usize) -> Vec<f64>;
-    minus_di(high, low, close; period: usize) -> Vec<f64>;
-    minus_dm(high, low; period: usize) -> Vec<f64>;
-    natr(high, low, close; period: usize) -> Vec<f64>;
-    nvi(close, volume) -> Vec<f64>;
-    obv(real, volume) -> Vec<f64>;
-    plus_di(high, low, close; period: usize) -> Vec<f64>;
-    plus_dm(high, low; period: usize) -> Vec<f64>;
-    pvi(close, volume) -> Vec<f64>;
-    pvt(close, volume) -> Vec<f64>;
-    rsi(close; period: usize) -> Vec<f64>;
-    sar(high, low; acceleration: f64, maximum: f64) -> Vec<f64>;
-    sarext(high, low; start_value: f64, offset_on_reverse: f64, accel_init_long: f64,
-        accel_long: f64, accel_max_long: f64, accel_init_short: f64, accel_short: f64,
-        accel_max_short: f64) -> Vec<f64>;
-    smma(close; period: usize) -> Vec<f64>;
-    stoch_momentum(high, low, close; k: usize, d: usize) -> Vec<f64>;
-    stoch_momentum_signal(high, low, close; k: usize, d: usize, signal: usize) -> Vec<f64>;
-    stochrsi_d_default_sma(close; origin: usize) -> Option<Vec<f64>>;
-    stochrsi_d_sma(close; rsi_period: usize, fastk_period: usize, fastd_period: usize, origin:
-        usize) -> Vec<f64>;
-    stochrsi_fastk(close; rsi_period: usize, fastk_period: usize) -> Vec<f64>;
-    supertrend(high, low, close; period: usize, mult: f64, want_direction: bool) -> Vec<f64>;
-    t3(data; period: usize, vfactor: f64) -> Vec<f64>;
-    tema(data; period: usize) -> Vec<f64>;
-    trix(close; period: usize) -> Vec<f64>;
-    tsi(close; long: usize, short: usize) -> Vec<f64>;
-    wad(high, low, close) -> Vec<f64>;
+directional_entry!(plus_dm, PlusMovement, high, low);
+directional_entry!(minus_dm, MinusMovement, high, low);
+directional_entry!(plus_di, PlusIndicator, high, low, close);
+directional_entry!(minus_di, MinusIndicator, high, low, close);
+directional_entry!(dx, Dx, high, low, close);
+directional_entry!(adx, Adx, high, low, close);
+directional_entry!(adxr, Adxr, high, low, close);
+
+pub fn stoch_fastk(
+    high: &Column, low: &Column, close: &Column, period: usize,
+    options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    raw::stochastic_column([high, low, close], period, &[], 0, options, budget)
 }
 
-on_complete_rows! { state:
-    crsi_final_state(close; rp: usize, sp: usize, rank: usize) -> Option<Vec<f64>>;
-    stoch_momentum_final_state(high, low, close; k: usize, d: usize, signal: Option<usize>) -> Option<Vec<f64>>;
-    ad_final_state(high, low, close, volume) -> Option<Vec<f64>>;
-    adosc_final_state(high, low, close, volume; fast: usize, slow: usize) -> Option<Vec<f64>>;
-    adx_final_state(high, low, close; period: usize) -> Option<Vec<f64>>;
-    adxr_final_state(high, low, close; period: usize) -> Option<Vec<f64>>;
-    asi_final_state(open, high, low, close; t: f64) -> Option<Vec<f64>>;
-    atr_final_state(high, low, close; period: usize) -> Option<Vec<f64>>;
-    natr_final_state(high, low, close; period: usize) -> Option<Vec<f64>>;
-    kcw_final_state(close, high, low; ema_period: usize, atr_period: usize) -> Option<Vec<f64>>;
-    cmo_final_state(close; period: usize) -> Option<Vec<f64>>;
-    dema_final_state(data; period: usize) -> Option<Vec<f64>>;
-    dx_final_state(high, low, close; period: usize) -> Option<Vec<f64>>;
-    efi_final_state(close, volume; n: usize) -> Option<Vec<f64>>;
-    ema_final_state(data; period: usize) -> Option<Vec<f64>>;
-    ht_core_state(price) -> Option<Vec<f64>>;
-    ht_dcphase_state(price) -> Option<Vec<f64>>;
-    ht_sine_state(price) -> Option<Vec<f64>>;
-    ht_trendline_state(price) -> Option<Vec<f64>>;
-    ht_trendmode_state(price) -> Option<Vec<f64>>;
-    kama_final_state(data; period: usize, origin: usize) -> Option<Vec<f64>>;
-    kdj_final_state(high, low, close; period_rsv: usize, period_k: usize, period_d: usize, init:
-        f64, want_d: bool) -> Option<Vec<f64>>;
-    keltner_band_final_state(close, high, low; ema_period: usize, atr_period: usize) ->
-        Option<Vec<f64>>;
-    macd_final_state(close; fast: usize, slow: usize) -> Option<Vec<f64>>;
-    macd_signal_final_state(close; fast: usize, slow: usize, signal: usize) -> Option<Vec<f64>>;
-    mama_state(price; fast_limit: f64, slow_limit: f64) -> Option<Vec<f64>>;
-    mass_index_final_state(high, low; n: usize, origin: usize) -> Option<Vec<f64>>;
-    minus_di_final_state(high, low, close; period: usize) -> Option<Vec<f64>>;
-    minus_dm_final_state(high, low; period: usize) -> Option<Vec<f64>>;
-    nvi_final_state(close, volume) -> Option<Vec<f64>>;
-    obv_final_state(real, volume) -> Option<Vec<f64>>;
-    plus_di_final_state(high, low, close; period: usize) -> Option<Vec<f64>>;
-    plus_dm_final_state(high, low; period: usize) -> Option<Vec<f64>>;
-    pvi_final_state(close, volume) -> Option<Vec<f64>>;
-    pvt_final_state(close, volume) -> Option<Vec<f64>>;
-    rsi_final_state(close; period: usize) -> Option<Vec<f64>>;
-    sar_final_state(high, low; acceleration: f64, maximum: f64) -> Option<Vec<f64>>;
-    sarext_final_state(high, low; start_value: f64, offset_on_reverse: f64, accel_init_long:
-        f64, accel_long: f64, accel_max_long: f64, accel_init_short: f64, accel_short: f64,
-        accel_max_short: f64) -> Option<Vec<f64>>;
-    smma_final_state(data; period: usize) -> Option<Vec<f64>>;
-    stochrsi_final_state(close; rsi_period: usize, fastk_period: usize, is_d: bool,
-        fastd_period: usize, matype: usize, origin: usize) -> Option<Vec<f64>>;
-    supertrend_final_state(high, low, close; period: usize, mult: f64) -> Option<Vec<f64>>;
-    t3_final_state(data; period: usize) -> Option<Vec<f64>>;
-    tema_final_state(data; period: usize) -> Option<Vec<f64>>;
-    trix_final_state(close; period: usize) -> Option<Vec<f64>>;
-    tsi_final_state(close; long: usize, short: usize) -> Option<Vec<f64>>;
-    wad_final_state(high, low, close) -> Option<Vec<f64>>;
+pub fn stoch_momentum(
+    high: &Column, low: &Column, close: &Column, k: usize, d: usize,
+    options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    stochastic_momentum([high, low, close], k, d, None, options, budget)
 }
 
-on_complete_rows! { resume:
-    crsi_resume(close; rp: usize, sp: usize, rank: usize; from, state) -> Option<Vec<f64>> => raw::crsi_state_admits(state);
-    stoch_momentum_resume(high, low, close; k: usize, d: usize, signal: Option<usize>; from, state) -> Option<Vec<f64>> => raw::stoch_momentum_state_admits(d, signal, state);
-    ad_resume(high, low, close, volume; ; from, state) -> Option<Vec<f64>> = checked => raw::ad_state_admits(state);
-    adosc_resume(high, low, close, volume; fast: usize, slow: usize; from, state) -> Option<Vec<f64>> => raw::adosc_state_admits(state);
-    adx_resume(high, low, close; period: usize; from, state) -> Option<Vec<f64>> => raw::dx_state_admits(state);
-    adxr_resume(high, low, close; period: usize; from, state) -> Option<Vec<f64>> => raw::adxr_state_admits(period, state);
-    asi_resume(open, high, low, close; t: f64; from, state) -> Option<Vec<f64>> = checked => raw::asi_state_admits(state);
-    atr_resume(high, low, close; period: usize; from, state) -> Option<Vec<f64>> => raw::atr_state_admits(state);
-    cmo_resume(close; period: usize; from, state) -> Option<Vec<f64>> => raw::rsi_state_admits(state);
-    dema_resume(data; period: usize; from, state) -> Option<Vec<f64>> = checked => raw::dema_state_admits(state);
-    dx_resume(high, low, close; period: usize; from, state) -> Option<Vec<f64>> => raw::dx_state_admits(state);
-    efi_resume(close, volume; n: usize; from, state) -> Option<Vec<f64>> = checked => raw::efi_state_admits(state);
-    ema_resume(data; period: usize; from, state) -> Option<Vec<f64>> => raw::ema_state_admits(state);
-    ht_dcperiod_resume(price; ; from, state) -> Option<Vec<f64>> => raw::ht_core_state_admits(state);
-    ht_dcphase_resume(price; ; from, state) -> Option<Vec<f64>> => raw::ht_dcphase_state_admits(state);
-    ht_phasor_resume(price; quad: bool; from, state) -> Option<Vec<f64>> => raw::ht_core_state_admits(state);
-    ht_sine_resume(price; lead: bool; from, state) -> Option<Vec<f64>> => raw::ht_dcphase_state_admits(state);
-    ht_trendline_resume(price; ; from, state) -> Option<Vec<f64>> => raw::ht_trendline_state_admits(state);
-    ht_trendmode_resume(price; ; from, state) -> Option<Vec<f64>> => raw::ht_trendmode_state_admits(state);
-    kama_resume(data; period: usize; from, state) -> Option<Vec<f64>> => raw::kama_state_admits(state);
-    kdj_resume(high, low, close; period_rsv: usize, period_k: usize, period_d: usize, line:
-        KdjLine; from, state) -> Option<Vec<f64>> => raw::kdj_state_admits(!matches!(line, KdjLine::K), state);
-    kcw_resume(close, high, low; ema_period: usize, atr_period: usize, mult: f64; from, state) -> Option<Vec<f64>> => raw::kcw_state_admits(state);
-    keltner_band_resume(close, high, low; ema_period: usize, atr_period: usize, mult: f64,
-        upper: bool; from, state) -> Option<Vec<f64>> => raw::keltner_band_state_admits(state);
-    macd_resume(close; fast: usize, slow: usize; from, state) -> Option<Vec<f64>> = checked => raw::macd_state_admits(state);
-    macd_signal_resume(close; fast: usize, slow: usize, signal: usize, histogram: bool; from,
-        state) -> Option<Vec<f64>> = checked => raw::macd_signal_state_admits(state);
-    mama_resume(price; fast_limit: f64, slow_limit: f64, want_fama: bool; from, state) ->
-        Option<Vec<f64>> => raw::mama_state_admits(state);
-    mass_index_resume(high, low; n: usize; from, state) -> Option<Vec<f64>> => raw::mass_index_state_admits(n, state);
-    minus_di_resume(high, low, close; period: usize; from, state) -> Option<Vec<f64>> => raw::di_state_admits(state);
-    minus_dm_resume(high, low; period: usize; from, state) -> Option<Vec<f64>> => raw::dm_state_admits(state);
-    natr_resume(high, low, close; period: usize; from, state) -> Option<Vec<f64>> => raw::natr_state_admits(state);
-    nvi_resume(close, volume; ; from, state) -> Option<Vec<f64>> = checked => raw::volume_index_state_admits(state);
-    obv_resume(real, volume; ; from, state) -> Option<Vec<f64>> = checked => raw::obv_state_admits(state);
-    plus_di_resume(high, low, close; period: usize; from, state) -> Option<Vec<f64>> => raw::di_state_admits(state);
-    plus_dm_resume(high, low; period: usize; from, state) -> Option<Vec<f64>> => raw::dm_state_admits(state);
-    pvi_resume(close, volume; ; from, state) -> Option<Vec<f64>> = checked => raw::volume_index_state_admits(state);
-    pvt_resume(close, volume; ; from, state) -> Option<Vec<f64>> = checked => raw::pvt_state_admits(state);
-    rsi_resume(close; period: usize; from, state) -> Option<Vec<f64>> => raw::rsi_state_admits(state);
-    sar_resume(high, low; acceleration: f64, maximum: f64; from, state) -> Option<Vec<f64>> => raw::sar_state_admits(state);
-    sarext_resume(high, low; offset_on_reverse: f64, accel_init_long: f64, accel_long: f64,
-        accel_max_long: f64, accel_init_short: f64, accel_short: f64, accel_max_short: f64;
-        from, state) -> Option<Vec<f64>> => raw::sarext_state_admits(state);
-    smma_resume(data; period: usize; from, state) -> Option<Vec<f64>> => raw::smma_state_admits(state);
-    stochrsi_resume(close; rsi_period: usize, fastk_period: usize, is_d: bool, fastd_period:
-        usize, matype: usize; from, state) -> Option<Vec<f64>> => raw::stochrsi_state_admits(fastk_period, is_d, fastd_period, matype, state);
-    supertrend_resume(high, low, close; period: usize, mult: f64, want_direction: bool; from,
-        state) -> Option<Vec<f64>> => raw::supertrend_state_admits(state);
-    t3_resume(data; period: usize, vfactor: f64; from, state) -> Option<Vec<f64>> = checked => raw::t3_state_admits(state);
-    tema_resume(data; period: usize; from, state) -> Option<Vec<f64>> = checked => raw::tema_state_admits(state);
-    trix_resume(close; period: usize; from, state) -> Option<Vec<f64>> = checked => raw::trix_state_admits(state);
-    tsi_resume(close; long: usize, short: usize; from, state) -> Option<Vec<f64>> = checked => raw::tsi_state_admits(state);
-    wad_resume(high, low, close; ; from, state) -> Option<Vec<f64>> = checked => raw::wad_state_admits(state);
+pub fn stoch_momentum_signal(
+    high: &Column, low: &Column, close: &Column, k: usize, d: usize, signal: usize,
+    options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    stochastic_momentum([high, low, close], k, d, Some(signal), options, budget)
 }
 
-on_complete_rows! { step:
-    crsi_resume_one => crsi_resume(close; rp: usize, sp: usize, rank: usize) => raw::crsi_state_admits;
-    ad_resume_one => ad_resume(high, low, close, volume;) => raw::ad_state_admits;
-    adx_resume_one => adx_resume(high, low, close; period: usize) => raw::dx_state_admits;
-    adxr_resume_one => adxr_resume(high, low, close; period: usize) => |s| raw::adxr_state_admits(period, s);
-    asi_resume_one => asi_resume @ 1 (open, high, low, close; t: f64) => raw::asi_state_admits;
-    atr_resume_one => atr_resume(high, low, close; period: usize) => raw::atr_state_admits;
-    natr_resume_one => natr_resume(high, low, close; period: usize) => raw::natr_state_admits;
-    cmo_resume_one => cmo_resume(close; period: usize) => raw::rsi_state_admits;
-    dema_resume_one => dema_resume(data; period: usize) => raw::dema_state_admits;
-    dx_resume_one => dx_resume(high, low, close; period: usize) => raw::dx_state_admits;
-    efi_resume_one => efi_resume @ 1 (close, volume; n: usize) => raw::efi_state_admits;
-    ema_resume_one => ema_resume(data; period: usize) => raw::ema_state_admits;
-    ht_dcperiod_resume_one => ht_dcperiod_resume(price;) => raw::ht_core_state_admits;
-    kama_resume_one => kama_resume(data; period: usize) => raw::kama_state_admits;
-    kcw_resume_one => kcw_resume(close, high, low; ema_period: usize, atr_period: usize, mult: f64) => raw::kcw_state_admits;
-    keltner_band_resume_one => keltner_band_resume(close, high, low; ema_period: usize, atr_period: usize, mult: f64,
-        upper: bool) => raw::keltner_band_state_admits;
-    macd_resume_one => macd_resume(close; fast: usize, slow: usize) => raw::macd_state_admits;
-    macd_signal_resume_one => macd_signal_resume(close; fast: usize, slow: usize, signal: usize, histogram: bool) => raw::macd_signal_state_admits;
-    mama_resume_one => mama_resume(price; fast: f64, slow: f64, fama_line: bool) => raw::mama_state_admits;
-    mass_index_resume_one => mass_index_resume(high, low; n: usize) => |s| raw::mass_index_state_admits(n, s);
-    minus_di_resume_one => minus_di_resume(high, low, close; period: usize) => raw::di_state_admits;
-    minus_dm_resume_one => minus_dm_resume(high, low; period: usize) => raw::dm_state_admits;
-    nvi_resume_one => nvi_resume @ 1 (close, volume;) => raw::volume_index_state_admits;
-    obv_resume_one => obv_resume @ 1 (real, volume;) => raw::obv_state_admits;
-    plus_di_resume_one => plus_di_resume(high, low, close; period: usize) => raw::di_state_admits;
-    plus_dm_resume_one => plus_dm_resume(high, low; period: usize) => raw::dm_state_admits;
-    pvi_resume_one => pvi_resume @ 1 (close, volume;) => raw::volume_index_state_admits;
-    pvt_resume_one => pvt_resume @ 1 (close, volume;) => raw::pvt_state_admits;
-    rsi_resume_one => rsi_resume(close; period: usize) => raw::rsi_state_admits;
-    sar_resume_one => sar_resume(high, low; acceleration: f64, maximum: f64) => raw::sar_state_admits;
-    sarext_resume_one => sarext_resume(high, low; offset_on_reverse: f64, accel_init_long: f64, accel_long: f64,
-        accel_max_long: f64, accel_init_short: f64, accel_short: f64, accel_max_short: f64) => raw::sarext_state_admits;
-    smma_resume_one => smma_resume(data; period: usize) => raw::smma_state_admits;
-    supertrend_resume_one => supertrend_resume(high, low, close; period: usize, mult: f64, want_direction: bool) => raw::supertrend_state_admits;
-    t3_resume_one => t3_resume(data; period: usize, vfactor: f64) => raw::t3_state_admits;
-    tema_resume_one => tema_resume(data; period: usize) => raw::tema_state_admits;
-    trix_resume_one => trix_resume(close; period: usize) => raw::trix_state_admits;
-    tsi_resume_one => tsi_resume @ 1 (close; long: usize, short: usize) => raw::tsi_state_admits;
-    wad_resume_one => wad_resume @ 1 (high, low, close;) => raw::wad_state_admits;
+fn stochastic_momentum(
+    inputs: [&Column; 3], k: usize, d: usize, signal: Option<usize>,
+    options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    let kernel = IndicatorKernel::StochasticMomentum { period: k, smoothing: d, signal };
+    IndicatorCodec::new(kernel, options)?.column(&inputs, 0, budget)
 }
+
+pub fn stochrsi_from_rsi(
+    rsi: &Column, fastk_period: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    stochrsi_column(rsi, 0, fastk_period, None, 0, options, budget)
+}
+
+pub fn stochrsi_fastk(
+    close: &Column, rsi_period: usize, fastk_period: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    stochrsi(close, rsi_period, fastk_period, None, 0, options, budget)
+}
+
+pub fn stochrsi_d_sma(
+    close: &Column, rsi_period: usize, fastk_period: usize, fastd_period: usize, origin: usize,
+    options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    let stage = moving_average(fastd_period, 0)?;
+    stochrsi(close, rsi_period, fastk_period, Some(stage), origin, options, budget)
+}
+
+pub fn stochrsi_d_default_sma(
+    close: &Column, origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Option<Column>> {
+    stochrsi_d_sma(close, 14, 5, 3, origin, options, budget).map(Some)
+}
+
+pub fn stochrsi_d_default_from_rsi(
+    rsi: &Column, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Option<Column>> {
+    let stage = moving_average(3, 0)?;
+    stochrsi_column(rsi, 0, 5, Some(stage), 0, options, budget).map(Some)
+}
+
+fn stochrsi(
+    close: &Column, rsi_period: usize, fastk_period: usize, signal: Option<raw::MaStage>, origin: usize,
+    options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    validate_period(rsi_period)?;
+    stochrsi_column(close, rsi_period, fastk_period, signal, origin, options, budget)
+}
+
+fn stochrsi_column(
+    input: &Column, rsi_period: usize, fastk_period: usize, signal: Option<raw::MaStage>, origin: usize,
+    options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    let kernel = IndicatorKernel::Stochastic { period: fastk_period, stages: [signal, None], rsi_period: Some(rsi_period) };
+    IndicatorCodec::new(kernel, options)?.column(&[input], origin, budget)
+}
+
+pub fn keltner_band(
+    close: &Column, high: &Column, low: &Column, ema_period: usize, atr_period: usize, mult: f64, upper: bool,
+    options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    raw::VolatilityCodec::keltner(ema_period, atr_period, mult, upper).channel_column([high, low, close], options, budget)
+}
+
+pub fn kcw(
+    close: &Column, high: &Column, low: &Column, ema_period: usize, atr_period: usize, mult: f64,
+    options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    raw::VolatilityCodec::width(ema_period, atr_period, mult).channel_column([high, low, close], options, budget)
+}
+
+pub fn avgprice(
+    open: &Column, high: &Column, low: &Column, close: &Column,
+    options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    IndicatorCodec::new(IndicatorKernel::AveragePrice, options)?.column(&[open, high, low, close], 0, budget)
+}
+
+pub fn bop(
+    open: &Column, high: &Column, low: &Column, close: &Column,
+    options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    IndicatorCodec::new(IndicatorKernel::BalanceOfPower, options)?.column(&[open, high, low, close], 0, budget)
+}
+
+pub fn medprice(
+    high: &Column, low: &Column, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    IndicatorCodec::new(IndicatorKernel::MedianPrice, options)?.column(&[high, low], 0, budget)
+}
+
+pub fn typprice(
+    high: &Column, low: &Column, close: &Column, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    IndicatorCodec::new(IndicatorKernel::TypicalPrice, options)?.column(&[high, low, close], 0, budget)
+}
+
+pub fn wclprice(
+    high: &Column, low: &Column, close: &Column, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    IndicatorCodec::new(IndicatorKernel::WeightedClosePrice, options)?.column(&[high, low, close], 0, budget)
+}
+
+fn require_finite(values: &[f64]) -> Result<()> {
+    if values.iter().any(|value| !value.is_finite()) {
+        return Err(VolasError::Value("indicator parameters must be finite".into()));
+    }
+    Ok(())
+}
+
+fn warmup(period: usize) -> usize {
+    period.saturating_sub(1)
+}
+
+mod batch_entries;
+pub fn pvt(close: &Column, volume: &Column, options: IndicatorOptions, budget: &mut MemoryBudget) -> Result<Column> {
+    raw::CumulativeVolume::Pvt.column(&[close, volume], options, budget)
+}
+
+pub fn nvi(close: &Column, volume: &Column, options: IndicatorOptions, budget: &mut MemoryBudget) -> Result<Column> {
+    raw::CumulativeVolume::Nvi.column(&[close, volume], options, budget)
+}
+
+pub fn pvi(close: &Column, volume: &Column, options: IndicatorOptions, budget: &mut MemoryBudget) -> Result<Column> {
+    raw::CumulativeVolume::Pvi.column(&[close, volume], options, budget)
+}
+
+pub fn wad(high: &Column, low: &Column, close: &Column, options: IndicatorOptions, budget: &mut MemoryBudget) -> Result<Column> {
+    raw::CumulativeVolume::Wad.column(&[high, low, close], options, budget)
+}
+
+pub use batch_entries::*;
+
+mod row_entries;
+pub use row_entries::*;

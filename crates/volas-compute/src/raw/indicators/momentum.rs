@@ -49,7 +49,7 @@ impl Momentum {
 
     /// Arithmetic for admitted inputs, shared with the unchanged clean batch loop.
     #[inline(always)]
-    fn ieee_value(self, current: f64, prior: f64) -> f64 {
+    pub(crate) fn ieee_value(self, current: f64, prior: f64) -> f64 {
         let value = match self {
             Momentum::Mom => return current - prior,
             Momentum::Roc => (current / prior - 1.0) * 100.0,
@@ -86,7 +86,7 @@ impl Momentum {
             Self::Roc => if complete { roc_with::<false, true>(data, period) } else { roc_with::<false, false>(data, period) },
             Self::Rocp => {
                 let mut out = missing::map_terms(n, period, complete, reads, |_, [c, p]| rocp_fast(c, p));
-                if missing::holds_missing(&out[period..]) {
+                if volas_core::missing::any_nonfinite(&out[period..]) {
                     volas_numeric::algebra::settle(&mut out, period, |i| Self::Rocp.value(data[i], data[i - period]));
                 }
                 out
@@ -336,7 +336,7 @@ pub fn willr_step(high: &[f64], low: &[f64], close: &[f64], period: usize, row: 
 /// ([`kernels::canonical_zero`]): which signed zero the tracker kept depends on where it
 /// last rebuilt, and a recomputed window (the live refresh) rebuilds elsewhere.
 #[inline(always)]
-fn willr_value<const BANDED: bool>(highest: f64, lowest: f64, close: f64) -> f64 {
+pub(crate) fn willr_value<const BANDED: bool>(highest: f64, lowest: f64, close: f64) -> f64 {
     let (highest, lowest) = (kernels::canonical_zero(highest), kernels::canonical_zero(lowest));
     let range = highest - lowest;
     if range == 0.0 {

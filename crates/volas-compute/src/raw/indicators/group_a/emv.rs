@@ -209,7 +209,7 @@ pub fn emv_step(
     if row >= high.len() {
         return None;
     }
-    let value = kernels::sma_internal_step(n, row, |j| emv_term(high, low, volume, j), state, next)?;
+    let value = kernels::sma_step(n, row, |j| emv_term(high, low, volume, j), state, next)?;
     Some(if value.is_finite() || row + 1 < n { value } else {
         emv_window_wide(high, low, volume, row, n)
     })

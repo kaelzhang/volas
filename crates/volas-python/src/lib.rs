@@ -11,7 +11,7 @@ use pyo3::create_exception;
 use pyo3::exceptions::{PyKeyError, PyMemoryError, PyOSError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 
-use volas_core::{Column, Index, Series, VolasError};
+use volas_core::{Column, Series, VolasError};
 use volas_directive::parse;
 
 #[cfg(test)]
@@ -175,38 +175,19 @@ fn parse_ff(float_format: Option<&str>) -> PyResult<Option<(Option<usize>, char)
 
 /// Convert epoch numbers or datetime strings to a datetime `Series`, mirroring
 /// `pandas.to_datetime` (numeric epochs in `unit`, parsed strings, or a passthrough
-/// datetime input). Accepts a volas `Series`, a 1-D NumPy array, or a list. The
-/// conversion is volas-core's admitted `astype` ingestion: its output is reserved
-/// before the first row is written.
+/// datetime input). Accepts a volas `Series`, a 1-D NumPy array, or a list.
+/// Use `errors="coerce"` to set values that fail conversion to NA.
+/// Use `nan_to_na=True` to treat valid NaNs as NA at ingestion.
 #[pyfunction]
-#[pyo3(signature = (obj, unit = "ns", format = None))]
-fn to_datetime(obj: &Bound<'_, PyAny>, unit: &str, format: Option<&str>) -> PyResult<PySeries> {
-    use crate::frame_budget::{materialize_plans, FrameBudget};
-    let target = volas_core::CastTarget::Ingest { unit, format, tz: &volas_core::Tz::Utc };
-    let mut budget = volas_core::MemoryBudget::host_default();
-    let (col, name, index) = match borrowed::<PySeries>(obj)? {
-        Some(s) => (
-            s.inner.data().clone(),
-            s.inner.name().map(str::to_owned),
-            Arc::clone(s.inner.index()),
-        ),
-        None => {
-            // the input planned, admitted and built as a frame's one column cast by the
-            // ingestion: its dtype checked by the cast's own rule before any value is read,
-            // and the frame's budget holding the cast's output beside it
-            let (plans, index) = FrameBudget::plan(std::slice::from_ref(obj), None, Some(target), &[])?;
-            let (mut cols, _, used) = materialize_plans(plans, index, Some(target), &[])?;
-            let col = cols.pop().expect("one input, one column");
-            // The built input stays live beside the converted column.
-            budget.charge_persistent(col.len(), used, "datetime input values").map_err(pyerr)?;
-            let n = col.len();
-            (col, None, Arc::new(Index::new(None, volas_core::IndexKind::Range { start: 0, len: n }).map_err(pyerr)?))
-        }
-    };
-    let converted = col.astype_in_budget(target, &mut budget).map_err(pyerr)?;
-    Ok(PySeries {
-        inner: Series::new(name, converted, index).map_err(pyerr)?,
-    })
+#[pyo3(signature = (obj, unit = "ns", format = None, *, errors = "raise", nan_to_na = None))]
+fn to_datetime(
+    obj: &Bound<'_, PyAny>,
+    unit: &str,
+    format: Option<&str>,
+    errors: &str,
+    nan_to_na: Option<bool>,
+) -> PyResult<PySeries> {
+    crate::dt::convert_to_datetime(obj, unit, format, errors, nan_to_na)
 }
 
 /// Get the canonical full name of a `directive` — the actual column name volas caches it
@@ -228,7 +209,7 @@ fn directive_stringify(directive: &str) -> PyResult<String> {
 }
 
 /// Get the lookback period of a `directive` — the minimum number of prior rows it needs
-/// before it can emit a (non-NaN) value.
+/// before it can emit its first value after warm-up.
 ///
 /// Usage::
 ///

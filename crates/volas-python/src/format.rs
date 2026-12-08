@@ -12,10 +12,7 @@ use pyo3::PyResult;
 use volas_core::ColumnView;
 use volas_core::{datetime::{self, FractionalSeconds}, Column, DataFrame, Index, IndexKind, Series, Tz};
 
-/// The console display for *any* missing value, regardless of dtype — the single
-/// `volas.NA` symbol. A float `NaN`, an int / bool / str NA, and a datetime `NaT`
-/// all render identically here; only storage and element access stay dtype-specific.
-/// It is the default `na_rep` for every text/HTML renderer (CSV keeps its own).
+/// Default text for the NA singleton across data dtypes.
 pub(crate) const NA_REPR: &str = "<NA>";
 
 // ===========================================================================
@@ -30,18 +27,19 @@ pub(crate) fn cell_to_csv(
     ff: Option<(Option<usize>, char)>,
     precision: FractionalSeconds,
 ) -> String {
-    // A missing cell (float NaN, int/bool NA, datetime NaT) renders as `na_rep`.
     if !col.is_valid(i) {
         return na_rep.to_string();
     }
     match col.view() {
-        ColumnView::F64(v) => match ff {
+        ColumnView::F64(v, _) if v[i].is_nan() => "NaN".to_string(),
+        ColumnView::F64(v, _) => match ff {
             Some((prec, kind)) => fmt_f64_with(prec, kind, v[i]),
             // Default: the shortest round-trippable form that keeps the decimal
             // point, so `1.0` writes as "1.0" (Rust's `to_string` drops it to "1").
             None => format!("{:?}", v[i]),
         },
-        ColumnView::F32(v) => match ff {
+        ColumnView::F32(v, _) if v[i].is_nan() => "NaN".to_string(),
+        ColumnView::F32(v, _) => match ff {
             Some((prec, kind)) => fmt_f64_with(prec, kind, v[i] as f64),
             None => format!("{:?}", v[i]),
         },
@@ -49,7 +47,7 @@ pub(crate) fn cell_to_csv(
         ColumnView::I64(v, _) => v[i].to_string(),
         ColumnView::I32(v, _) => v[i].to_string(),
         ColumnView::Str(v, _) => v.get(i).to_string(),
-        ColumnView::Datetime(v) => datetime::format_ns_with_fraction(v[i], precision),
+        ColumnView::Datetime(v, _) => datetime::format_ns_with_fraction(v[i], precision),
     }
 }
 
@@ -405,16 +403,20 @@ fn column_cell_bytes(col: &Column, rows: &[usize], na_rep: &str) -> u128 {
 
 fn float_cells<T: Copy + Into<f64>>(
     values: &[T],
+    valid: &volas_core::Validity,
     rows: &[usize],
     na_rep: &str,
     ff: Option<(Option<usize>, char)>,
 ) -> Vec<String> {
-    let d = if ff.is_none() { float_decimals(rows.iter().map(|&i| values[i].into())) } else { 0 };
+    let d = if ff.is_none() { float_decimals(rows.iter().filter(|&&i| valid.is_valid(i)).map(|&i| values[i].into())) } else { 0 };
     rows.iter()
         .map(|&i| {
+            if !valid.is_valid(i) {
+                return na_rep.to_string();
+            }
             let x: f64 = values[i].into();
             if x.is_nan() {
-                na_rep.to_string()
+                "NaN".to_string()
             } else {
                 let s = match ff {
                     Some((prec, kind)) => fmt_f64_with(prec, kind, x),
@@ -451,8 +453,8 @@ fn data_cells(
     volas_core::admit_bytes(rows.len(), column_cell_bytes(col, rows, na_rep), "rendered text bytes")
         .map_err(crate::pyerr)?;
     Ok(match col.view() {
-        ColumnView::F64(v) => float_cells(v, rows, na_rep, ff),
-        ColumnView::F32(v) => float_cells(v, rows, na_rep, ff),
+        ColumnView::F64(v, valid) => float_cells(v, valid, rows, na_rep, ff),
+        ColumnView::F32(v, valid) => float_cells(v, valid, rows, na_rep, ff),
         // Every dtype renders a missing cell as `na_rep` (the `volas.NA` symbol
         // `<NA>` by default), uniform with the float arms above.
         ColumnView::I64(v, val) => rows
@@ -477,17 +479,15 @@ fn data_cells(
             .iter()
             .map(|&i| if val.is_valid(i) { format!(" {}", v.get(i)) } else { na_rep.to_string() })
             .collect(),
-        ColumnView::Datetime(v) => {
-            // A `NaT` (i64::MIN) renders as `na_rep`; the date-vs-timestamp choice
-            // looks only at the present instants (a NaT is neither midnight nor a date).
+        ColumnView::Datetime(v, valid) => {
             let all_midnight = rows
                 .iter()
-                .filter(|&&i| v[i] != i64::MIN)
+                .filter(|&&i| valid.is_valid(i))
                 .all(|&i| is_midnight(v[i], &Tz::Utc));
-            let precision = datetime_precision(rows.iter().map(|&i| v[i]));
+            let precision = datetime_precision(rows.iter().filter(|&&i| valid.is_valid(i)).map(|&i| v[i]));
             rows.iter()
                 .map(|&i| {
-                    if v[i] == i64::MIN {
+                    if !valid.is_valid(i) {
                         na_rep.to_string()
                     } else if all_midnight {
                         fmt_date(v[i], &Tz::Utc)
@@ -551,7 +551,7 @@ pub(crate) fn render_frame(df: &DataFrame, col_pos: &[usize], opts: &DisplayOpts
     for &j in col_pos {
         let col = &df.columns()[j];
         let name = &df.names()[j];
-        headers.push(if matches!(col.view(), ColumnView::Datetime(_)) {
+        headers.push(if matches!(col.view(), ColumnView::Datetime(..)) {
             name.clone()
         } else {
             format!(" {name}")

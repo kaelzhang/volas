@@ -3,6 +3,7 @@
 //! and the one boundary for values that arrive with a separate missing mask.
 
 use super::*;
+use crate::BufferKind;
 
 impl Column {
     /// Broadcast the first cell, retaining its exact dtype and missingness.
@@ -18,9 +19,9 @@ impl Column {
             ($buf:ident) => { crate::repeat_rows($buf[0], count, "broadcast values")? };
         }
         Ok(match &self.data {
-            ColumnData::F64(v) => Column::f64(values!(v)),
-            ColumnData::F32(v) => Column::f32(values!(v)),
-            ColumnData::Datetime(v) => Column::datetime(values!(v)),
+            ColumnData::F64(v, _) => Column::f64(values!(v)),
+            ColumnData::F32(v, _) => Column::f32(values!(v)),
+            ColumnData::Datetime(v, _) => Column::datetime(values!(v))?,
             ColumnData::I64(v, _) => Column::i64(values!(v)),
             ColumnData::I32(v, _) => Column::i32(values!(v)),
             ColumnData::Bool(v, _) => Column::bool(values!(v)),
@@ -33,12 +34,12 @@ impl Column {
 
     /// Build an `F64` column.
     pub fn f64(v: Vec<f64>) -> Column {
-        Column { data: ColumnData::F64(Buffer::from_vec(v)) }
+        Column { data: ColumnData::F64(Buffer::from_vec(v), Validity::dense()) }
     }
 
     /// Build an `F32` column.
     pub fn f32(v: Vec<f32>) -> Column {
-        Column { data: ColumnData::F32(Buffer::from_vec(v)) }
+        Column { data: ColumnData::F32(Buffer::from_vec(v), Validity::dense()) }
     }
 
     /// Build an `I32` column (all values present).
@@ -121,8 +122,7 @@ impl Column {
     }
 
     /// This column with every cell where `missing[i]` holds made missing, in the
-    /// column's own representation (`NaN` / `NaT` in-band, an int / bool / str
-    /// validity hole) — the one boundary for values that arrive with a separate
+    /// column's validity bitmap — the one boundary for values that arrive with a separate
     /// missing mask (a NumPy masked array, an interop `(values, mask)` pair). A mask
     /// of another length is a [`VolasError::Shape`] error, never a partial or
     /// out-of-bounds read.
@@ -166,17 +166,22 @@ impl Column {
     /// The layout invariant of a nullable column: its validity masks exactly its
     /// values (a dense validity always does). A [`VolasError::Shape`] error names
     /// both lengths — a mask of another length would read past its end or count
-    /// missing values the column does not have. Float / datetime columns carry
-    /// missing in-band and always pass.
+    /// missing values the column does not have.
     pub fn check_layout(&self) -> Result<()> {
-        match self.validity() {
-            Some(val) if !val.covers(self.len()) => Err(VolasError::Shape(format!(
+        let validity = self.validity();
+        if !validity.covers(self.len()) {
+            return Err(VolasError::Shape(format!(
                 "validity mask covers {} values but the column has {}",
-                val.bitmap().map_or(0, |bm| bm.len()),
-                self.len()
-            ))),
-            _ => Ok(()),
+                validity.bitmap().map_or(0, |bitmap| bitmap.len()),
+                self.len(),
+            )));
         }
+        if let ColumnData::Datetime(values, validity) = &self.data {
+            if (0..values.len()).any(|row| validity.is_valid_in_bounds(row) && values[row] == i64::MIN) {
+                return Err(VolasError::Overflow("datetime epoch is out of range".into()));
+            }
+        }
+        Ok(())
     }
 
     /// `self` when its layout holds ([`check_layout`](Self::check_layout)).
@@ -185,15 +190,15 @@ impl Column {
     }
 
     /// Build a `Datetime` column (epoch nanoseconds).
-    pub fn datetime(v: Vec<i64>) -> Column {
-        Column { data: ColumnData::Datetime(Buffer::from_vec(v)) }
+    pub fn datetime(values: Vec<i64>) -> Result<Self> {
+        Self::datetime_with(values, Validity::dense())
     }
 
     /// Buffer specification for an all-missing column of `dtype` with `len` rows.
     #[inline]
     #[doc(hidden)]
-    pub fn na_buffer_kind(dtype: DType, len: usize) -> crate::BufferKind {
-        let validity = if len > 0 && matches!(dtype, DType::I64 | DType::I32 | DType::Bool | DType::Utf8) {
+    pub fn na_buffer_kind(dtype: DType, len: usize) -> BufferKind {
+        let validity = if len > 0 {
             crate::ValiditySpec::Bitmap { rows: len }
         } else {
             crate::ValiditySpec::None
@@ -215,7 +220,7 @@ impl Column {
     /// default `other` for `where` / `mask` (so a kept value stays in its dtype
     /// and a replaced one becomes NA, never an f64-funnel NaN). Admitted against
     /// host physical memory before allocating values or validity.
-    pub fn na_of(dtype: DType, len: usize) -> Result<Column> {
+    pub fn na_of(dtype: DType, len: usize) -> Result<Self> {
         let mut budget = crate::MemoryBudget::host_default();
         let (plan, slot) = crate::MaterializationPlan::single(
             "missing column values",
@@ -237,8 +242,14 @@ impl Column {
         slot: crate::PlanSlot,
     ) -> Result<Column> {
         Ok(match dtype {
-            DType::F64 => Column::f64(admitted.alloc_repeat(slot, f64::NAN, len)?),
-            DType::F32 => Column::f32(admitted.alloc_repeat(slot, f32::NAN, len)?),
+            DType::F64 => Column { data: ColumnData::F64(
+                Buffer::from_vec(admitted.alloc_repeat(slot, 0.0, len)?),
+                admitted.alloc_validity_all_missing(slot, len)?,
+            ) },
+            DType::F32 => Column { data: ColumnData::F32(
+                Buffer::from_vec(admitted.alloc_repeat(slot, 0.0, len)?),
+                admitted.alloc_validity_all_missing(slot, len)?,
+            ) },
             DType::I64 => {
                 let values = admitted.alloc_repeat(slot, 0, len)?;
                 let valid = admitted.alloc_validity_all_missing(slot, len)?;
@@ -259,7 +270,10 @@ impl Column {
                 let valid = admitted.alloc_validity_all_missing(slot, len)?;
                 Column { data: ColumnData::Str(buf, valid) }
             }
-            DType::Datetime => Column::datetime(admitted.alloc_repeat(slot, i64::MIN, len)?),
+            DType::Datetime => Column { data: ColumnData::Datetime(
+                Buffer::from_vec(admitted.alloc_repeat(slot, 0, len)?),
+                admitted.alloc_validity_all_missing(slot, len)?,
+            ) },
         })
     }
 

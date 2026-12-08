@@ -35,34 +35,15 @@ impl PySeries {
 
     /// Sort by value (pandas `sort_values`), stable; `na_position` places the
     /// missing values `'last'` (default) or `'first'`; the index follows.
-    #[pyo3(signature = (ascending = true, na_position = "last"))]
-    pub(crate) fn sort_values(&self, ascending: bool, na_position: &str) -> PyResult<PySeries> {
-        let perm = self.inner.data().argsort(ascending).map_err(pyerr)?;
-        let perm = match na_position {
-            "last" => perm,
-            "first" => {
-                // argsort sinks NA last; rotate the NA block to the front, both
-                // halves keeping their stable order.
-                let mut reordered = volas_core::reserve_rows(perm.len(), "sorted positions").map_err(pyerr)?;
-                for &i in &perm {
-                    if !self.inner.data().is_valid(i) {
-                        reordered.push(i);
-                    }
-                }
-                for &i in &perm {
-                    if self.inner.data().is_valid(i) {
-                        reordered.push(i);
-                    }
-                }
-                reordered
-            }
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "sort_values: na_position must be 'first' or 'last', got {other:?}"
-                )))
-            }
+    #[pyo3(signature = (ascending = true, na_position = "last", *, nan_position = "last"))]
+    pub(crate) fn sort_values(&self, ascending: bool, na_position: &str, nan_position: &str) -> PyResult<PySeries> {
+        let options = volas_core::SortOptions {
+            ascending,
+            na_position: placement("na_position", na_position)?,
+            nan_position: placement("nan_position", nan_position)?,
         };
-        self.reindexed(&perm)
+        let order = self.inner.data().argsort(options).map_err(pyerr)?;
+        self.reindexed(&order)
     }
 
     /// First `n` rows (pandas `head` = `iloc[:n]`, so a negative `n` drops the
@@ -93,14 +74,6 @@ impl PySeries {
         ascending: bool,
         dropna: bool,
     ) -> PyResult<PySeries> {
-        if !dropna {
-            // an NA bucket would need an NA index label, which int/str indexes
-            // forbid by design (the NA-label guard) — fail loud, not silently drop.
-            return Err(PyValueError::new_err(
-                "value_counts(dropna=False) is unsupported: a volas index has no \
-                 missing-label slot; count NA separately via isna().sum()",
-            ));
-        }
         let col = self.inner.data();
         if matches!(col.dtype(), volas_core::DType::F64 | volas_core::DType::F32) {
             return Err(PyTypeError::new_err(
@@ -108,43 +81,25 @@ impl PySeries {
                  round or astype the series first",
             ));
         }
-        let n = col.len();
-        let mut entries: Vec<(usize, i64)> = match col.view() {
-            ColumnView::I64(v, val) => count_distinct_entries(
-                n,
-                v.iter().enumerate().filter_map(|(i, &x)| val.is_valid(i).then_some((i, x))),
-            )?,
-            ColumnView::I32(v, val) => count_distinct_entries(
-                n,
-                v.iter().enumerate().filter_map(|(i, &x)| val.is_valid(i).then_some((i, x))),
-            )?,
-            ColumnView::Bool(v, val) => count_distinct_entries(
-                n,
-                v.iter().enumerate().filter_map(|(i, &b)| val.is_valid(i).then_some((i, b))),
-            )?,
-            ColumnView::Datetime(v) => count_distinct_entries(
-                n,
-                v.iter()
-                    .enumerate()
-                    .filter_map(|(i, &ns)| (ns != volas_core::datetime::NAT).then_some((i, ns))),
-            )?,
-            ColumnView::Str(v, val) => count_distinct_entries(
-                n,
-                (0..v.len()).filter(|&i| val.is_valid(i)).map(|i| (i, v.get(i))),
-            )?,
-            _ => unreachable!("floats rejected above"), // LCOV_EXCL_LINE
-        };
+        if !dropna && col.has_missing() {
+            return Err(PyValueError::new_err(
+                "value_counts(dropna=False) cannot represent NA because the Index has no missing-label slot",
+            ));
+        }
+        let mut budget = volas_core::MemoryBudget::host_default();
+        let mut entries = col.group_records_in_budget(&budget).map_err(pyerr)?;
+        entries.retain(|&(_, _, missing)| !missing);
         // most frequent first (or ascending); ties keep first-appearance order.
         if sort {
             if ascending {
-                entries.sort_by_key(|&(_, count)| count);
+                entries.sort_by_key(|&(_, count, _)| count);
             } else {
-                entries.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+                entries.sort_by_key(|&(_, count, _)| std::cmp::Reverse(count));
             }
         }
         let k = entries.len();
         let entries_bytes = (entries.capacity() as u128)
-            .saturating_mul(std::mem::size_of::<(usize, i64)>() as u128);
+            .saturating_mul(std::mem::size_of::<(usize, usize, bool)>() as u128);
         let mut mat = volas_core::MaterializationPlan::new("value counts output", k);
         let entries_slot = mat.push(
             volas_core::BufferKind::Overhead { bytes: entries_bytes },
@@ -163,7 +118,7 @@ impl PySeries {
                 )
             }
             ColumnView::Str(v, _) => {
-                let payload: u128 = entries.iter().map(|&(r, _)| v.get(r).len() as u128).sum();
+                let payload: u128 = entries.iter().map(|&(r, _, _)| v.get(r).len() as u128).sum();
                 mat.push(
                     volas_core::BufferKind::StrColumn {
                         rows: k,
@@ -186,39 +141,38 @@ impl PySeries {
             volas_core::SharingMode::Owned,
             volas_core::Lifetime::Persistent,
         );
-        let mut budget = volas_core::MemoryBudget::host_default();
         let mut admitted = mat.admit(&mut budget).map_err(pyerr)?;
         admitted.claim_external(entries_slot, entries_bytes);
         let index = match col.view() {
             ColumnView::I64(v, _) => {
                 let mut labels = admitted.alloc_vec::<i64>(label_slot, k).map_err(pyerr)?;
-                labels.extend(entries.iter().map(|&(r, _)| v[r]));
+                labels.extend(entries.iter().map(|&(r, _, _)| v[r]));
                 Index::new(None, volas_core::IndexKind::Int64(labels.into())).map_err(pyerr)?
             }
             ColumnView::I32(v, _) => {
                 let mut labels = admitted.alloc_vec::<i64>(label_slot, k).map_err(pyerr)?;
-                labels.extend(entries.iter().map(|&(r, _)| i64::from(v[r])));
+                labels.extend(entries.iter().map(|&(r, _, _)| i64::from(v[r])));
                 Index::new(None, volas_core::IndexKind::Int64(labels.into())).map_err(pyerr)?
             }
             ColumnView::Bool(v, _) => {
                 let mut labels = admitted.alloc_vec::<i64>(label_slot, k).map_err(pyerr)?;
-                labels.extend(entries.iter().map(|&(r, _)| i64::from(v[r])));
+                labels.extend(entries.iter().map(|&(r, _, _)| i64::from(v[r])));
                 Index::new(None, volas_core::IndexKind::Int64(labels.into())).map_err(pyerr)?
             }
             ColumnView::Str(v, _) => {
-                let payload: usize = entries.iter().map(|&(r, _)| v.get(r).len()).sum();
+                let payload: usize = entries.iter().map(|&(r, _, _)| v.get(r).len()).sum();
                 let mut builder = admitted.alloc_str_builder(label_slot, k, 0, payload, 0).map_err(pyerr)?;
-                for &(r, _) in &entries {
+                for &(r, _, _) in &entries {
                     builder.push(v.get(r));
                 }
                 Index::new(None, volas_core::IndexKind::Str(builder.finish())).map_err(pyerr)?
             }
             // the labels are the column's values: instants in the zone of a datetime
             // column, never the zone of this series' own row index
-            ColumnView::Datetime(v) => {
+            ColumnView::Datetime(v, _) => {
                 let mut labels = admitted.alloc_vec::<i64>(label_slot, k).map_err(pyerr)?;
-                labels.extend(entries.iter().map(|&(r, _)| v[r]));
-                // Counting already removed duplicates and NaT. Only the
+                labels.extend(entries.iter().map(|&(r, _, _)| v[r]));
+                // Counting already removed duplicates and missing labels. Only the
                 // requested output order can violate the DatetimeIndex contract.
                 Index::new(None, volas_core::IndexKind::Datetime(labels.into(), volas_core::Tz::DATETIME_COLUMN))
                     .map_err(|_| PyTypeError::new_err(
@@ -231,13 +185,13 @@ impl PySeries {
             _ => unreachable!("floats rejected above"), // LCOV_EXCL_LINE
         };
         let data = if normalize {
-            let total: i64 = entries.iter().map(|&(_, c)| c).sum();
+            let total = col.count();
             let mut out = admitted.alloc_vec::<f64>(data_slot, k).map_err(pyerr)?;
-            out.extend(entries.iter().map(|&(_, c)| c as f64 / total as f64));
+            out.extend(entries.iter().map(|&(_, c, _)| c as f64 / total as f64));
             Column::f64(out)
         } else {
             let mut out = admitted.alloc_vec::<i64>(data_slot, k).map_err(pyerr)?;
-            out.extend(entries.iter().map(|&(_, c)| c));
+            out.extend(entries.iter().map(|&(_, c, _)| c as i64));
             Column::i64(out)
         };
         admitted.finish();
@@ -247,12 +201,8 @@ impl PySeries {
     /// The most frequent value(s), ascending, on a fresh RangeIndex (pandas `mode`).
     pub(crate) fn mode(&self) -> PyResult<PySeries> {
         let col = self.inner.data();
-        let mut positions = mode_positions(col)?;
-        positions.sort_unstable();
-        // ascending by value (the tied values are distinct, so the order is total)
-        let tied = col.take(&positions).map_err(pyerr)?;
-        let order = tied.argsort(true).map_err(pyerr)?;
-        let data = tied.take(&order).map_err(pyerr)?;
+        let positions = mode_positions(col)?;
+        let data = col.take(&positions).map_err(pyerr)?;
         let h = positions.len();
         Ok(PySeries { inner: Series::new(self.inner.name().map(str::to_owned), data, Arc::new(Index::new(None, volas_core::IndexKind::Range { start: 0, len: h }).map_err(pyerr)?)).map_err(pyerr)? })
     }
@@ -382,92 +332,34 @@ impl PySeries {
     }
 }
 
-/// Count distinct keys progressively under host memory admission, returning
-/// `(first_row, count)` entries in first-appearance order and releasing the
-/// hash map before callers materialize outputs.
-fn count_distinct_entries<K: Eq + std::hash::Hash>(
-    total_rows: usize,
-    iter: impl Iterator<Item = (usize, K)>,
-) -> PyResult<Vec<(usize, i64)>> {
-    let budget = volas_core::MemoryBudget::host_default();
-    let mut index_of: volas_core::SeededHashMap<K, usize> = Default::default();
-    let mut entries: Vec<(usize, i64)> = Vec::new();
-    for (row, key) in iter {
-        if let Some(&slot) = index_of.get(&key) {
-            entries[slot].1 += 1;
-        } else {
-            if index_of.len() == index_of.capacity() {
-                let entries_bytes = (entries.capacity() as u128)
-                    .saturating_mul(std::mem::size_of::<(usize, i64)>() as u128);
-                volas_core::grow_hashmap_with_base(
-                    &budget,
-                    entries_bytes,
-                    &mut index_of,
-                    total_rows,
-                    "value counts table",
-                )
-                .map_err(pyerr)?;
-            }
-            if entries.len() == entries.capacity() {
-                let map_bytes = volas_core::hashmap_table_bytes::<K, usize>(index_of.capacity());
-                volas_core::grow_vec_with_base(
-                    &budget,
-                    map_bytes,
-                    &mut entries,
-                    total_rows,
-                    "value counts entries",
-                )
-                .map_err(pyerr)?;
-            }
-            let slot = entries.len();
-            index_of.insert(key, slot);
-            entries.push((row, 1));
-        }
+/// Source positions of the tied present modes, in core sort order.
+fn mode_positions(col: &Column) -> PyResult<Vec<usize>> {
+    let records = col.group_records_in_budget(&volas_core::MemoryBudget::host_default()).map_err(pyerr)?;
+    let present = || records.iter().filter(|&&(_, _, missing)| !missing);
+    let top = present().map(|&(_, count, _)| count).max().unwrap_or(0);
+    let tied = || present().filter(|&&(_, count, _)| count == top);
+    let mut positions = volas_core::reserve_rows(tied().count(), "mode positions").map_err(pyerr)?;
+    positions.extend(tied().map(|&(row, _, _)| row));
+    if positions.len() < 2 {
+        return Ok(positions);
     }
-    Ok(entries)
-}
-
-/// First-appearance row positions of every tied mode in `col` (zero-copy keys,
-/// progressively admitted against host physical memory).
-pub(crate) fn mode_positions(col: &Column) -> PyResult<Vec<usize>> {
-    let n = col.len();
-    let mut counts: volas_core::SeededHashMap<CellKey<'_>, (usize, usize)> = Default::default();
-    let budget = volas_core::MemoryBudget::host_default();
-    let mut top = 0usize;
-    for i in 0..n {
-        let Some(key) = cell_key(col, i) else { continue };
-        if let Some(entry) = counts.get_mut(&key) {
-            entry.0 += 1;
-            top = top.max(entry.0);
-        } else {
-            if counts.len() == counts.capacity() {
-                volas_core::grow_hashmap_in_budget(&budget, &mut counts, n, "mode counts table")
-                    .map_err(pyerr)?;
-            }
-            counts.insert(key, (1, i));
-            top = top.max(1);
-        }
+    let values = col.take(&positions).map_err(pyerr)?;
+    let mut order = values.argsort(volas_core::SortOptions::default()).map_err(pyerr)?;
+    for position in &mut order {
+        *position = positions[*position];
     }
-    let tied_count = counts.values().filter(|&&(c, _)| c == top).count();
-    let mut positions = volas_core::reserve_rows(tied_count, "mode positions").map_err(pyerr)?;
-    positions.extend(counts.into_values().filter_map(|(c, pos)| (c == top).then_some(pos)));
-    Ok(positions)
+    Ok(order)
 }
 
 /// Row index of the smallest-value mode in `col`, or `None` when all cells are missing.
 pub(crate) fn first_mode_row(col: &Column) -> PyResult<Option<usize>> {
-    let positions = mode_positions(col)?;
-    Ok(positions.into_iter().min_by(|&a, &b| cmp_present_cells(col, a, b)))
+    Ok(mode_positions(col)?.first().copied())
 }
 
-fn cmp_present_cells(col: &Column, a: usize, b: usize) -> std::cmp::Ordering {
-    match col.view() {
-        ColumnView::F64(v) => v[a].partial_cmp(&v[b]).unwrap_or(std::cmp::Ordering::Equal),
-        ColumnView::F32(v) => v[a].partial_cmp(&v[b]).unwrap_or(std::cmp::Ordering::Equal),
-        ColumnView::I64(v, _) => v[a].cmp(&v[b]),
-        ColumnView::I32(v, _) => v[a].cmp(&v[b]),
-        ColumnView::Bool(v, _) => v[a].cmp(&v[b]),
-        ColumnView::Str(v, _) => v.get(a).cmp(v.get(b)),
-        ColumnView::Datetime(v) => v[a].cmp(&v[b]),
+fn placement(parameter: &str, value: &str) -> PyResult<volas_core::Placement> {
+    match value {
+        "first" => Ok(volas_core::Placement::First),
+        "last" => Ok(volas_core::Placement::Last),
+        _ => Err(PyValueError::new_err(format!("{parameter} must be 'first' or 'last', got {value:?}"))),
     }
 }

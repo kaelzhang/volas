@@ -1,6 +1,5 @@
 //! The `rolling` / `expanding` / `ewm` window API — thin bindings over the
-//! [`volas_compute::window`] kernels (pandas window semantics: NaN = missing,
-//! skipped; `min_periods` gates each cell).
+//! [`volas_compute::window`] kernels with validity, NaN policy and minimum participation.
 //!
 //! This surface exists for pandas COMPATIBILITY (research / labeling code that
 //! moves over verbatim). It is deliberately not the recommended path: a window
@@ -14,7 +13,7 @@ use crate::{non_negative, pyerr};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use volas_compute::window::{self as w, EwmMetric, WindowMetric, WindowRequest};
-use volas_core::{MemoryBudget, Series};
+use volas_core::{Clock, MemoryBudget, NanPolicy, ReductionOptions, Series};
 
 use crate::series::PySeries;
 
@@ -65,6 +64,7 @@ pub(crate) struct WinSpec {
     pub(crate) window: usize,
     pub(crate) min_periods: usize,
     pub(crate) center: bool,
+    pub(crate) options: ReductionOptions,
 }
 
 impl WinSpec {
@@ -74,6 +74,7 @@ impl WinSpec {
             min_periods: self.min_periods,
             center: self.center,
             metric,
+            options: self.options,
         }
     }
 }
@@ -90,9 +91,8 @@ fn apply(
     crate::col_to_series(series, data)
 }
 
-/// `s.rolling(window)` — fixed-window aggregation, pandas semantics (NaN
-/// skipped, `min_periods` gates each cell, `center=True` labels the window at
-/// its center). Compatibility surface — prefer directives in live systems.
+/// `s.rolling(window)` — fixed-window aggregation (`min_periods` gates each
+/// result and `center=True` labels the window at its center). Compatibility surface — prefer directives in live systems.
 #[pyclass(name = "Rolling", module = "volas_rs")]
 pub struct PyRolling {
     pub(crate) series: Series,
@@ -114,7 +114,8 @@ pub struct PyEwm {
     pub(crate) series: Series,
     pub(crate) alpha: f64,
     pub(crate) adjust: bool,
-    pub(crate) ignore_na: bool,
+    pub(crate) clock: Clock,
+    pub(crate) nan_policy: NanPolicy,
     pub(crate) min_periods: usize,
 }
 
@@ -287,7 +288,8 @@ impl PyEwm {
         let request = WindowRequest::Ewm {
             alpha: self.alpha,
             adjust: self.adjust,
-            ignore_na: self.ignore_na,
+            clock: self.clock,
+            nan_policy: self.nan_policy,
             min_periods: self.min_periods,
             metric,
         };

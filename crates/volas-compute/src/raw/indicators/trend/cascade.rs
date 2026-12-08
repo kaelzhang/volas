@@ -279,7 +279,7 @@ pub fn trima_pass[S: crate::pass::StateSink](data: &[f64], period: usize, origin
                 continue;
             }
             let x = delayed(j);
-            match (crate::missing::is_missing(x), enter) {
+            match (crate::missing::is_nan(x), enter) {
                 (false, true) => ahead.add(x),
                 (false, false) => ahead.sub(x),
                 (true, true) => ahead_bad += 1,
@@ -287,7 +287,7 @@ pub fn trima_pass[S: crate::pass::StateSink](data: &[f64], period: usize, origin
             }
         }
         if clean && i + 1 >= a && !ahead.is_exact() {
-            ahead = Csum::of((i + 1 - a..=i).map(delayed).filter(|x| !crate::missing::is_missing(*x)));
+            ahead = Csum::of((i + 1 - a..=i).map(delayed).filter(|x| !crate::missing::is_nan(*x)));
             clean &= ahead.is_exact();
         }
         sum1.add(data[i]);
@@ -364,7 +364,7 @@ fn trima_composed<S: crate::pass::StateSink>(data: &[f64], period: usize, origin
     // the outer SMA's inner means warm up with NaN: slid from the first row, so a state
     // inside that warm-up is published too
     let mut out = if S::CAPTURE {
-        kernels::sma_internal_slid_pass(&inner, b, origin, &mut outer_state)
+        kernels::sma_slid_pass(&inner, b, origin, &mut outer_state)
     } else {
         kernels::sma_internal_pass(&inner, b, origin, &mut outer_state)
     };
@@ -527,6 +527,18 @@ fn t3_factor_in_range(vfactor: f64) -> bool {
 /// lookback `6·(period-1)`.
 pub fn t3(data: &[f64], period: usize, vfactor: f64) -> Vec<f64> {
     t3_pass(data, period, vfactor, &mut ())
+}
+
+pub(crate) fn t3_projection(period: usize, vfactor: f64, stages: &[f64; 6]) -> f64 {
+    T3::new(period, vfactor).combine(stages)
+}
+
+pub(crate) fn t3_column(
+    data: &volas_core::Column, period: usize, vfactor: f64,
+    options: volas_core::IndicatorOptions, budget: &mut volas_core::MemoryBudget,
+) -> volas_core::Result<volas_core::Column> {
+    use crate::resume::{IndicatorCodec, IndicatorKernel};
+    IndicatorCodec::new(IndicatorKernel::Tillson { period, vfactor }, options)?.column(&[data], 0, budget)
 }
 
 /// Batch kernel publishing its terminal recurrence states.
@@ -805,9 +817,9 @@ pub(crate) fn trima_row(
     kernels::sma_step(a, row, |j| trima_delayed(j, b - 1, term), s_lag, n_lag)?;
     let leaving = if row >= period { trima_window_mean(ahead, a, row - b, term) } else { f64::NAN };
     let means = |j: usize| if j == row { inner } else if j + b == row { leaving } else { trima_inner_mean(a, j, term) };
-    let finite = |j: usize| !crate::missing::is_missing(means(j));
+    let finite = |j: usize| !crate::missing::is_nan(means(j));
     let mut slide = Slide::<1>::from_state(s_out)?.counting(Order::AddDrop, b, row, finite)?;
-    let value = match slide.row(Order::AddDrop, b, row, |j| { let x = means(j); ([x], !crate::missing::is_missing(x)) }) {
+    let value = match slide.row(Order::AddDrop, b, row, |j| { let x = means(j); ([x], !crate::missing::is_nan(x)) }) {
         Window::Partial | Window::Bad => f64::NAN,
         Window::Sums([sum]) => {
             let rounded = volas_numeric::algebra::mean(&sum, b as f64, || {
@@ -840,7 +852,7 @@ fn trima_window_mean(slide: Slide<1>, a: usize, j: usize, term: &impl Fn(usize) 
 #[cold]
 #[inline(never)]
 fn trima_inner_mean(a: usize, j: usize, term: &impl Fn(usize) -> f64) -> f64 {
-    if j + 1 < a || (j + 1 - a..=j).any(|k| crate::missing::is_missing(term(k))) {
+    if j + 1 < a || (j + 1 - a..=j).any(|k| crate::missing::is_nan(term(k))) {
         return f64::NAN;
     }
     let sum = Csum::of((j + 1 - a..=j).map(term));
@@ -880,11 +892,11 @@ mod publication_tests {
     fn cascade_spans_publish_exact_anchor_and_terminal_states() {
         let data: Vec<_> = (0..200).map(|i| 100.0 + (i as f64 / 7.0).sin()).collect();
         for triple in [false, true] {
-            let pass = KernelPass::run_marked(&[33, 100], |states| {
+            let pass = KernelPass::run_marked(&[33, 100], |states| volas_core::Column::f64({
                 if triple { tema_pass(&data, 5, states) } else { dema_pass(&data, 5, states) }
-            }).unwrap();
+            })).unwrap();
             let values = if triple { tema(&data, 5) } else { dema(&data, 5) };
-            assert!(pass.values.iter().zip(values).all(|(a, b)| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan()));
+            assert!(pass.values.as_f64().unwrap().iter().zip(values).all(|(a, b)| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan()));
             let state = |end| if triple { tema_final_state(&data[..end], 5) } else { dema_final_state(&data[..end], 5) }.unwrap();
             assert_eq!(pass.after, state(200));
             assert_eq!(pass.before, state(199));
@@ -903,8 +915,8 @@ mod publication_tests {
         let bits = |v: &[f64]| v.iter().map(|x| if x.is_nan() { None } else { Some(x.to_bits()) }).collect::<Vec<_>>();
         for period in [2, 5, 8, 9, 16] {
             let marks: Vec<usize> = (1..data.len()).collect();
-            let pass = KernelPass::run_marked(&marks, |states| trima_pass(&data, period, 3, states)).unwrap();
-            assert_eq!(bits(&pass.values), bits(&trima(&data, period, 3)));
+            let pass = KernelPass::run_marked(&marks, |states| volas_core::Column::f64(trima_pass(&data, period, 3, states))).unwrap();
+            assert_eq!(bits(pass.values.as_f64().unwrap()), bits(&trima(&data, period, 3)));
             for end in 1..=data.len() {
                 let stepped = trima_state(&data[..end], period, 3).unwrap();
                 let published = match end {
@@ -917,7 +929,7 @@ mod publication_tests {
             // and a state published inside the warm-up continues like the stepped one
             let mut state = pass.points.at(period / 2 + 1).unwrap().to_vec();
             let mut next = state.clone();
-            for (row, want) in pass.values.iter().enumerate().skip(period / 2 + 1) {
+            for (row, want) in pass.values.as_f64().unwrap().iter().enumerate().skip(period / 2 + 1) {
                 let got = trima_step(&data, period, row, &state, &mut next).unwrap();
                 assert!(got.to_bits() == want.to_bits() || got.is_nan() && want.is_nan(), "period {period} row {row}");
                 std::mem::swap(&mut state, &mut next);
@@ -980,7 +992,7 @@ mod publication_tests {
         }
 
         // Also check KernelPass::run_marked at len=16 (captures terminal state via trima_row).
-        let pass = KernelPass::run_marked(&[], |states| trima_pass(&data[..16], 10, 0, states)).unwrap();
+        let pass = KernelPass::run_marked(&[], |states| volas_core::Column::f64(trima_pass(&data[..16], 10, 0, states))).unwrap();
         let mut state = pass.after;
         let mut next = state.clone();
         for (row, &want) in batch.iter().enumerate().skip(16) {

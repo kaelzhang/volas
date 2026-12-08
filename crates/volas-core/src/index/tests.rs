@@ -19,7 +19,7 @@ fn resetting_a_stored_numeric_index_shares_its_label_storage() {
 #[test]
 fn from_datetime_and_int_columns() {
     assert_eq!(
-        Index::from_column(&Column::datetime(vec![5, 6])).unwrap(),
+        Index::from_column(&Column::datetime(vec![5, 6]).unwrap()).unwrap(),
         Index::new(None, crate::IndexKind::Datetime(vec![5, 6].into(), Tz::Naive)).unwrap()
     );
     assert_eq!(

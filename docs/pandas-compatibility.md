@@ -88,10 +88,10 @@ s.ewm(com=|span=|halflife=|alpha=, min_periods=0, adjust=True, ignore_na=False)
 
 With `min_periods=0`, empty rolling / expanding windows return 0 for `sum`
 and `nunique`; statistics without an empty identity remain missing. Rolling,
-expanding and EWM treat NaN and both infinity signs as missing computation inputs.
-The window preparation matches pandas 3.0.3; volas also excludes infinities in
-`count()`, whereas pandas builds that method's non-NA mask before window preparation.
-pandas `sem()` uses the same raw count as its denominator; volas excludes infinities there too.
+expanding and EWM count valid observations, including infinity. Valid NaN is
+handled by `nan_policy`. The generic windows advance by row position.
+`min_periods` gates availability and `min_count` gates participation in a
+reduction.
 
 With `ignore_na=False`, EWM mean uses the decayed old weight at the next
 observation, including when the weight alone is too small for float64.
@@ -129,8 +129,7 @@ An exact rank returns its infinite value. Interpolation with one infinity, or
 two matching infinities, returns that infinity. Opposite infinities yield `NaN`.
 
 `nlargest(n, column)` on a frame and `nlargest(n)` on a Series (and `nsmallest`)
-select the same rows: ties in position order, and missing values after every
-present one, in position order — never dropped (pandas 3.0.3).
+select only ordinary values and preserve position order for ties.
 
 Scalar `replace` preserves dtypes: a matched column that cannot hold the new value
 raises and leaves the source frame unchanged. A value matches only a column of its
@@ -141,12 +140,16 @@ number; a numeric or bool column matches neither text nor an instant. Numeric me
 match equal integer / float values across storage dtypes without rounding large
 integers. `Series.mode()` lists tied modes in ascending order. `clip` treats a `NaN`
 bound as no bound. Bool values compare with bounds as `0` and `1`. A bound other
-than `0` or `1` promotes the bool column to float64 with `NaN` for missing cells.
+than `0` or `1` promotes the bool column to float64 and preserves its validity.
 A float32 column clipped to a bound outside the float32 range gives float64.
 Text `astype('float32')` rounds directly to float32. Numeric text that overflows
 raises `ValueError`, while signed or unsigned `inf` and `infinity` literals are
-accepted case-insensitively. `rank(na_option='top'|'bottom')` treats missing cells as one tie group,
-including percentile ranks. `Series.interpolate()` and `DataFrame.interpolate()`
+accepted case-insensitively. `rank` preserves NA and valid NaN. Percentile
+ranks divide by the ordinary value count, or by the largest dense rank for
+`method="dense"`. `sort_values` places NaN and NA independently through
+`nan_position` and `na_position`, both defaulting to `"last"`. When they are on
+the same side, NA is outermost. `nlargest` and `nsmallest` select ordinary
+values only. `Series.interpolate()` and `DataFrame.interpolate()`
 fill interior gaps by linear interpolation. Leading and trailing gaps stay
 missing. Chain `.ffill()` to carry the final value through trailing gaps as
 pandas does by default. `DataFrame.mode()` keeps the smallest value among tied modes in each column; a
@@ -207,23 +210,14 @@ silent float upcast):
   columns accept `Timestamp`, Python `datetime` or `date`, NumPy `datetime64`, or a
   datetime string in `fillna`, `where` and `mask`. A Series also accepts an
   index-aligned Series as the fill.
-- **Comparisons** (`==` `!=` `<` `<=` `>` `>=`) return a *non-nullable* bool mask:
-  a missing value compares `False` (and `!=` compares `True`), following IEEE /
-  NumPy — not pandas-nullable's three-valued `NA`. This keeps masks free of `NA`
-  so `df[mask]` and assignment stay total. A **directive** boolean
-  (`df['close > ma:20']`) is different: it is a signal, so a row whose operand is
-  missing (an indicator's warm-up rows) is `volas.NA`, never a made-up `False` —
-  see [Directives](directives.md#operators).
-- **Cumulation never skips a missing value**: a period's `first` / `last` / `max` /
-  `min` / `sum` is missing as soon as one of its values is — pandas `resample`
-  skips missing values instead (see [Cumulation](cumulation.md)).
-- **Storage keeps the dtype.** Where pandas upcasts an int/bool column with a missing
-  value to `float64` / `object`, volas keeps it `int64` / `boolean` with the hole as
-  `volas.NA` — so `to_list()` returns exact ints and `volas.NA`. The numpy *export*
-  (`to_numpy()`) still follows pandas 3.0 exactly: a missing cell becomes `NaN` / `NaT`
-  by default, an integer `dtype=` over missing values raises, and `na_value=` fills —
-  see [`df.to_numpy`](dataframe-api.md#dfto_numpydtypenone-na_value---npndarray)
-  and [`series.to_numpy`](series-api.md#seriesto_numpydtypenone-na_value---npndarray).
+- **Comparisons** propagate NA into Bool results. Valid NaN compares false
+  except for inequality. A boolean mask selects true rows on read. Assignment
+  rejects an unknown mask cell. With `where` and `mask`, unknown conditions
+  produce NA, and frame conditions must have columns and labels in the same order.
+- **Storage keeps the dtype.** `to_list()` returns the NA singleton for missing
+  cells. Bare nullable int and bool NumPy exports raise `TypeError`. Use a
+  representable fill, an explicit dtype with an NA representation, or a masked
+  export. [Interop](interop.md#na-and-nan-at-import-and-export)
 
 For the full picture — why volas's type system is built this way, where pandas's
 breaks, and the migration gotchas — see
@@ -450,7 +444,8 @@ df.loc[df['close'] > df['open'], 'signal'] = 1.0   # masked column assignment
 
 A scalar assigned to a whole column broadcasts in its own type: a number, bool or
 string as that dtype, an instant (`Timestamp`, `datetime`, `date`, `np.datetime64`)
-as a datetime column, and `None` / `volas.NA` as a float64 column of `NaN`.
+as a datetime column. `None` or `volas.NA` fills an existing column with
+NA of its dtype. A new column assigned either marker is an all-NA float64 column.
 A zero-dimensional NumPy `MaskedArray` broadcasts with its dtype and mask
 intact, so `df['x'] = np.ma.array(42, mask=True)` creates an all-missing int64
 column. A masked scalar used as a cell value, replacement, or fill is missing in
@@ -458,8 +453,8 @@ the target dtype, unless its kind has no volas dtype (complex, `timedelta64`,
 byte strings or void): that raises the `TypeError` an unmasked one raises,
 before its mask is read. In a list of cells — or any other sequence of cells, such as a
 `tuple` or a `collections.deque` — it is treated like `None`. As an arithmetic
-operand it is `volas.NA`; comparing with it raises `TypeError`, as comparing with
-`None` or `volas.NA` does; it is never a position, a slice bound or a timestamp.
+operand it supplies NA. An admitted comparison with a missing scalar returns
+Bool NA. A masked scalar is invalid as a position, slice bound or timestamp.
 
 A position is an integer, never a bool — `s[True]`, `s.iloc[False]`,
 `df.iat[True, 0]` and a bool slice bound or step (`df.iloc[True:]`,
@@ -474,17 +469,14 @@ A datetime cell accepts a `Timestamp`, Python date or datetime, NumPy datetime64
 scalar, datetime string, or missing value. A NaT scalar (`pd.NaT`,
 `np.datetime64('NaT')`, as `to_pandas()` and `to_numpy()` export a missing
 instant) is a missing value in every cell entry: writes, `append`, fills,
-`where` / `mask`, `replace`, `isin` and list construction. Comparing with it raises
-the missing-value `TypeError`, and a NaT assigned to a whole column or listed
+`where` / `mask`, `replace`, `isin` and list construction. A NaT assigned to a whole column or listed
 without other values gives a datetime column. Series and DataFrame comparisons with
 datetime columns require a datetime scalar or datetime string. This rule also
 applies to datetime replacement values and fills. A bare number still represents
 epoch nanoseconds when passed to `Timestamp` or used as a datetime index label.
 
-Datetime cells accept `NaT` text case-insensitively. A datetime comparison
-against that text raises the missing-value `TypeError`. NaT scalars in arithmetic
-or bitwise operations with a non-datetime column raise `TypeError`. Floating NaN
-in a list of datetimes or NaT scalars becomes a missing datetime cell.
+Datetime cells accept `NaT` text case-insensitively. NaT scalars in arithmetic
+or bitwise operations with a non-datetime column raise `TypeError`.
 
 Writing a fractional value into an integer column **raises** — the int dtype is
 kept, and a lossy write errors rather than silently widening to float (see
@@ -496,60 +488,41 @@ used by a cached directive that would survive the assignment, the entire write r
 
 ## Missing values (`volas.NA`)
 
-`Series.isin` and `DataFrame.isin` match a missing cell when the candidates
-contain a missing value. For membership, bool values match numeric `0` and `1`.
+Every dtype stores cell validity independently of its values. A missing cell
+returns the singleton `volas.NA` and displays as `<NA>`. A valid NaN is a
+floating value and displays as `NaN`. `na_rep` formats NA cells.
 
-`volas.NA` is the single missing-value marker, and **every dtype supports it** —
-crucially, a missing value **never changes the column's dtype**:
-
-| dtype | how missing is stored | element access | console display |
-|---|---|---|---|
-| `float64` / `float32` | `NaN`, in-band | `np.float64(nan)` / `np.float32(nan)` | `<NA>` |
-| `int64` / `int32` / `bool` / `str` | a validity mask (dtype kept) | `volas.NA` | `<NA>` |
-| `datetime64[ns]` | `NaT` | `volas.NA` | `<NA>` |
-
-Whatever the storage, the **console always prints `<NA>`** — one symbol for a
-missing value, regardless of dtype (a float `NaN`, a datetime `NaT`, and an int /
-bool / str hole all render identically; `to_string(na_rep=...)` overrides it).
-Element access and `to_numpy` stay dtype-specific (a float hole reads back as
-`np.nan`), so numpy / pandas interop is lossless.
-
-This tracks pandas' own direction ([PDEP-16]) and means volas has **no `object`
-dtype**: an `int` / `bool` / `str` column with a hole stays `int` / `bool` /
-`str`, where pandas 3.0 upcasts to `float64` / `object`.
+`isna`, `notna`, `fillna`, `dropna`, `ffill` and `bfill` operate on validity.
+In a pandas NumPy-backed floating column, `fillna` also replaces NaN and
+reductions with `skipna=True` also skip NaN. In volas, use `isnan`, `fill_nan`
+and `drop_nans` for valid NaN. `isfinite` is false
+for NA, NaN and both signs of infinity in numeric data. `na_count()` counts
+invalid slots, `nan_count()` counts valid NaNs, and `count()` counts valid
+slots including NaN and infinities.
 
 ```py
-import volas
-s = volas.DataFrame({'a': [1, None, 3]})['a']
-s.dtype                  # 'int64'        (pandas would give float64)
-s[1]                     # <NA>           (s[1] is volas.NA; a float hole stays np.nan)
-s.sum()                  # np.int64(4)    reductions skip NA
-s.fillna(0).to_list()    # [1, 0, 3]
-s.isna().to_numpy()      # [False, True, False]
-print(s)                 # the missing cell prints as <NA>
+from volas import DataFrame, NA
 
-# shift / diff keep the int dtype (pandas upcasts to float); the gap is NA:
-volas.DataFrame({'a': [10, 20, 30]})['a'].shift(1).to_list()   # [<NA>, 10, 20]
+s = DataFrame({'a': [1.5, None, float('nan')]})['a']
+assert s.iat[1] is NA
+assert s.isna().to_list() == [False, True, False]
+assert s.isnan().to_list() == [False, False, True]
+assert s.count() == 2
+assert s.sum(nan_policy='omit') == 1.5
 ```
 
-- **Producing NA** — `None` (or `volas.NA`) in a constructor list, the `shift` /
-  `diff` gap, and the default fill of `where` / `mask`.
-- **Consuming NA** — reductions (`sum` / `mean` / `min` / …) and `count` skip it.
-  Arithmetic, integer bitwise operations, and unary `~` propagate it. Boolean
-  results from `&` / `|` / `^` use Kleene logic (`NA & False = False`,
-  `NA | True = True`). `cumsum` / `abs` / `round` / `clip` / indexing carry it
-  through. `isna` / `notna` / `dropna` / `fillna` / `ffill` / `bfill` work on
-  every dtype.
-- **Comparisons** treat a missing value IEEE / numpy style: `==`, `<`, `<=`,
-  `>`, `>=` involving NA compare `False`, while `!=` compares `True` — so a
-  boolean mask is always pure `bool`, clean for `df[mask]`. Note the `!=`
-  exception: `s != value` therefore *includes* missing rows.
+Numeric reductions default to `skipna=True`, `min_count=1` and
+`nan_policy="propagate"`. `skipna` controls NA and `nan_policy` controls valid
+NaN. With too few participants they return NA. With
+`nan_policy="omit"` valid NaN is skipped, and with `"raise"` a participating
+NaN raises `ValueError`. `min_count=0` allows the sum and product identities
+when no values participate. NA also propagates through arithmetic. Boolean
+operators use Kleene logic, so `False & NA` is false and `True | NA` is true.
+The truth of an entire Series or DataFrame raises `ValueError`.
 
-[PDEP-16]: https://github.com/pandas-dev/pandas/pull/58988
+Key operations such as `unique`, `duplicated` and `isin` treat NaN payloads as
+one key and NA as its own key. `Series.value_counts()` defaults to
+`dropna=True`. With `dropna=False`, an NA raises `ValueError` because it
+cannot be an index label. Floating values cannot be used as those labels.
 
-Window computations treat NaN and ±inf as missing inputs. One intentional pandas
-3.0.3 exception is `rolling.count()` / `expanding.count()`: pandas builds a
-`notna()` mask before preparing numeric window values and therefore counts raw
-infinities; volas excludes them. pandas `sem()` inherits that raw-infinity
-count in its `std / sqrt(count)` denominator. Compare `count()` and `sem()`
-against pandas after replacing ±inf with NaN. Element-wise column arithmetic and comparisons keep IEEE behavior.
+[Source and target representations](interop.md#na-and-nan-at-import-and-export)

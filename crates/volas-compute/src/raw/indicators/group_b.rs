@@ -243,7 +243,7 @@ fn brar_settle<const CLAMP: bool>(means: Vec<[f64; 2]>, n: usize, prices: impl F
         ratio_of_terms(&mut sums, n, i, 100.0, |j| {
             let [high, low, base] = prices(j);
             let delta = |a, b| {
-                if missing::is_missing(a) || missing::is_missing(b) {
+                if missing::is_nan(a) || missing::is_nan(b) {
                     Wide::of(f64::NAN)
                 } else if CLAMP && a < b {
                     Wide::of(0.0)
@@ -508,7 +508,7 @@ pub fn wvad_pass_with<S: crate::pass::StateSink>(open: &[f64],
     } else {
         wvad_flows(open, high, low, close, volume).0
     };
-    super::math_ops::sum_internal_pass_with_finiteness(&w, n, origin, states).0
+    super::math_ops::sum_pass_with_finiteness(&w, n, origin, states).0
 }
 
 /// Write the ordinary flows, then check suspicious outputs against their volume.
@@ -565,7 +565,7 @@ fn wad_reference(h: f64, l: f64, prev_c: f64, rising: bool) -> f64 {
 }
 
 #[inline(always)]
-fn wad_add(acc: &mut Total, h: f64, l: f64, c: f64, prev_c: f64) {
+pub(super) fn wad_add(acc: &mut Total, h: f64, l: f64, c: f64, prev_c: f64) {
     let increment = wad_step(h, l, c, prev_c);
     if increment.is_finite() {
         acc.add(increment);
@@ -850,6 +850,7 @@ pub fn supertrend_resume_one(
 pub fn wad_state_admits(state: &[f64]) -> bool {
     wad_decode::<true>(state).is_some()
 }
+
 #[doc(hidden)]
 pub fn supertrend_state_admits(state: &[f64]) -> bool {
     super::VolatilityCodec::supertrend(1, 0.0, false).decode::<true>(state, 0.0).is_some()

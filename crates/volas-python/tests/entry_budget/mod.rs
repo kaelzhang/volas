@@ -69,10 +69,9 @@ fn explicit_export_queries_missing_only_when_needed() {
             ] {
                 for filled in [false, true] {
                     for nan in [false, true] {
-                        // A fresh owned buffer starts with an unknown NaN fact.
-                        // has_missing learns that fact; copying/converting values does not.
+                        // Presence is known from validity even when the NaN fact is unknown.
                         let col = Column::f64(vec![1., if nan { f64::NAN } else { 2. }, 3.]);
-                        let ColumnView::F64(values) = col.view() else {
+                        let ColumnView::F64(values, _) = col.view() else {
                             unreachable!()
                         };
                         assert_eq!(values.known_has_nan(), None);
@@ -84,15 +83,15 @@ fn explicit_export_queries_missing_only_when_needed() {
                             pyo3::types::PyString::new(py, dtype).as_any(),
                             filled.then_some(&fill),
                             frame,
-                        )
-                        .unwrap();
-                        assert_eq!(
-                            output.getattr("size").unwrap().extract::<usize>().unwrap(),
-                            3
                         );
+                        if matches!(dtype, "datetime64[ns]" | "timedelta64[ns]") {
+                            assert!(output.unwrap_err().to_string().contains("floating values"));
+                        } else {
+                            assert_eq!(output.unwrap().getattr("size").unwrap().extract::<usize>().unwrap(), 3);
+                        }
                         assert_eq!(
                             values.known_has_nan(),
-                            filled.then_some(nan),
+                            None,
                             "frame={frame}, dtype={dtype}, filled={filled}, nan={nan}",
                         );
                     }
@@ -100,9 +99,13 @@ fn explicit_export_queries_missing_only_when_needed() {
             }
             for filled in [false, true] {
                 for missing in [false, true] {
-                    let col = Column::datetime(vec![1, if missing { i64::MIN } else { 2 }, 3]);
-                    let fill = 0i64.into_pyobject(py).unwrap().into_any();
+                    let col = { let values = vec![1, if missing { i64::MIN } else { 2 }, 3]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() };
                     for dtype in ["float64", "datetime64[ns]", "timedelta64[ns]", "U", "object"] {
+                        let fill = if dtype == "U" {
+                            pyo3::types::PyString::new(py, "missing").into_any()
+                        } else {
+                            0i64.into_pyobject(py).unwrap().into_any()
+                        };
                         let out = columns_to_numpy_with(
                             py,
                             std::slice::from_ref(&col),
@@ -110,21 +113,24 @@ fn explicit_export_queries_missing_only_when_needed() {
                             pyo3::types::PyString::new(py, dtype).as_any(),
                             filled.then_some(&fill),
                             frame,
-                        )
-                        .unwrap();
-                        assert_eq!(out.getattr("size").unwrap().extract::<usize>().unwrap(), 3);
+                        );
+                        if dtype == "U" && missing && !filled {
+                            assert!(out.unwrap_err().to_string().contains("missing"));
+                        } else {
+                            assert_eq!(out.unwrap().getattr("size").unwrap().extract::<usize>().unwrap(), 3);
+                        }
                     }
                 }
             }
-            // Positive control: an integer target needs the query even without a fill.
+            // IEEE NaN fails the integer value check while the stored NaN fact stays unknown.
             let col = Column::f64(vec![1., f64::NAN, 3.]);
             let result =
                 columns_to_numpy_with(py, std::slice::from_ref(&col), 3, pyo3::types::PyString::new(py, "int64").as_any(), None, frame);
-            assert!(result.unwrap_err().to_string().contains("missing"));
-            let ColumnView::F64(values) = col.view() else {
+            assert!(result.unwrap_err().to_string().contains("cannot represent the value at row 1"));
+            let ColumnView::F64(values, _) = col.view() else {
                 unreachable!()
             };
-            assert_eq!(values.known_has_nan(), Some(true));
+            assert_eq!(values.known_has_nan(), None);
         }
     });
 }
@@ -182,7 +188,10 @@ if kind == 'stale':
                 "two snapshots must cost more"
             );
             let (copied, actual_calls, actual_bytes) = allocation::measure(|| {
-                PyDataFrame::new(source.as_any(), None, None, None, None, None, None, None).unwrap()
+                PyDataFrame::new(
+                    source.as_any(), None, None, None, None, None, None, None,
+                    None, "propagate", true, "observations", true, 1,
+                ).unwrap()
             });
             assert_eq!((actual_calls, actual_bytes), (calls, bytes), "kind={kind}");
             eprintln!("{kind}: copy=({calls}, {bytes}), constructor=({actual_calls}, {actual_bytes}), two copies=({twice_calls}, {twice_bytes})");

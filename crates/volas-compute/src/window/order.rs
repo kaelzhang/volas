@@ -8,7 +8,7 @@ use super::operation::spill_error;
 use volas_core::Result;
 use volas_core::materialization::AdmittedWorkspace;
 use volas_numeric::exact::{Csum, RecoveryBox};
-use crate::missing::is_missing;
+use crate::missing::is_nan;
 use volas_numeric::wide::{Wide, WideExpansion};
 use volas_numeric::{SpillBudget, SpillExhausted};
 
@@ -83,10 +83,15 @@ impl<'a> Total<'a> {
     }
 }
 
+#[inline]
+fn order_present<const DEV: bool>(value: f64) -> bool {
+    if DEV { value.is_finite() } else { !value.is_nan() }
+}
+
 impl Order<'_> {
     fn load<const MODE: bool, const DEV: bool>(&mut self, data: &[f64]) {
         self.values.clear();
-        self.values.extend(data.iter().copied().filter(|&x| !is_missing(x))
+        self.values.extend(data.iter().copied().filter(|&x| order_present::<DEV>(x))
             .map(|x| if MODE { x + 0.0 } else { x }));
         self.values.sort_unstable_by(|a, b| {
             #[cfg(test)]
@@ -336,16 +341,6 @@ impl<'a> DevStorage<'a> {
 }
 
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
-pub(super) fn slide<const MODE: bool, const DEV: bool>(
-    data: &[f64],
-    window: usize,
-    minimum: usize,
-    read: impl FnMut(&Order<'_>, usize) -> f64,
-) -> Vec<f64> {
-    slide_into::<MODE, DEV>(data, window, minimum, read, Vec::with_capacity(data.len()), Order::default())
-}
-
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
 pub(super) fn slide_into<const MODE: bool, const DEV: bool>(
     data: &[f64],
     window: usize,
@@ -376,15 +371,15 @@ fn try_slide_into<const MODE: bool, const DEV: bool>(
         let first = win_start(start, window);
         order.load::<MODE, DEV>(&data[first..end]);
         for &x in &data[first..start] {
-            if !is_missing(x) {
+            if order_present::<DEV>(x) {
                 order.update::<MODE, DEV>(x, true)?;
             }
         }
         for (i, &x) in data[..end].iter().enumerate().skip(start) {
-            if i > start && i >= window && !is_missing(data[i - window]) {
+            if i > start && i >= window && order_present::<DEV>(data[i - window]) {
                 order.update::<MODE, DEV>(data[i - window], false)?;
             }
-            if !is_missing(x) {
+            if order_present::<DEV>(x) {
                 order.update::<MODE, DEV>(x, true)?;
             }
             out.push(if order.len() < minimum {
@@ -397,6 +392,7 @@ fn try_slide_into<const MODE: bool, const DEV: bool>(
     Ok(out)
 }
 
+#[cfg(test)]
 pub(super) fn dev(data: &[f64], window: usize, minimum: usize) -> Vec<f64> {
     dev_into(data, window, minimum, Vec::with_capacity(data.len()), DevStorage::default())
         .expect("ordinary deviation storage can grow")
@@ -411,8 +407,8 @@ pub(super) fn dev_into(data: &[f64], window: usize, minimum: usize, out: Vec<f64
         #[cfg(test)]
         super::tests::count_statistic_work(rows.len());
         present.clear();
-        present.extend(rows.iter().copied().filter(|&x| !is_missing(x)));
-        if present.len() < minimum.max(1) {
+        present.extend(rows.iter().copied().filter(|&x| !is_nan(x)));
+        if present.len() < minimum.max(1) || present.iter().any(|x| x.is_infinite()) {
             return Ok(f64::NAN);
         }
         abs_dev(&present, budget).map_err(spill_error)

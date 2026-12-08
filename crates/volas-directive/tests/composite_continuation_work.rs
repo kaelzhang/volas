@@ -45,16 +45,16 @@ fn trima_signal_preserves_bits_with_linear_window_work() {
     let frame = prices(&data);
     let expected: Vec<_> = (0..ROWS).map(|row| reference(&data, row, PERIOD)).collect();
 
-    let (batch, reads) = measure_projection_reads(|| execute(&frame, &node).unwrap());
+    let (batch, reads) = measure_projection_reads(|| execute(&frame, &node, Default::default()).unwrap());
     assert!((ROWS..=LIMIT).contains(&reads), "batch read {reads} prices");
     assert_eq!(bits(batch.as_f64().unwrap()), bits(&expected));
 
-    let ((captured, after, before), reads) = measure_projection_reads(|| execute_with_states(&frame, &node).unwrap());
+    let ((captured, after, before), reads) = measure_projection_reads(|| execute_with_states(&frame, &node, Default::default()).unwrap());
     assert!((ROWS..=LIMIT).contains(&reads), "capture read {reads} prices");
     assert_eq!(bits(captured.as_f64().unwrap()), bits(&expected));
 
     // The previous checkpoint is obtained independently of the measured resume.
-    let seed = initial_state(&frame, &node, CUT).unwrap().unwrap();
+    let seed = initial_state(&frame, &node, CUT, Default::default()).unwrap().unwrap();
     let ((resumed, state), reads) = measure_projection_reads(|| {
         execute_resume(&frame, &node, &seed, CUT, ROWS, 0).unwrap().unwrap()
     });

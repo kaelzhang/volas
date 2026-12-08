@@ -8,7 +8,7 @@ const STREAK: usize = 2 * RSI_STATE;
 /// CRSI alone owns the signed-streak word after the two RSI continuations.
 fn append_streak(streak: &[f64], end: usize, state: &mut Vec<f64>) { state.push(streak[end - 1]); }
 
-fn streak_next(prior: f64, current: f64, streak: f64) -> f64 {
+pub(crate) fn streak_next(prior: f64, current: f64, streak: f64) -> f64 {
     if current > prior { if streak > 0.0 { streak + 1.0 } else { 1.0 } }
     else if current < prior { if streak < 0.0 { streak - 1.0 } else { -1.0 } }
     else { 0.0 }
@@ -232,9 +232,13 @@ pub fn crsi_resume_one(close: &[f64], rp: usize, sp: usize, rank: usize, row: us
 fn percent_rank(close: &[f64], row: usize, rank: usize, current: f64, history: impl Iterator<Item = f64>) -> f64 {
     let [p, x] = [close[row - 1], close[row]];
     let below = history.zip(close[row - rank - 1..row].array_windows())
-        .filter(|&(prior, &[q, y])| prior < current || (prior == current && ratio_tie_below(y, q, x, p, current)))
+        .filter(|&(prior, &[q, y])| ratio_below(y, q, prior, x, p, current))
         .count();
     below as f64 / rank as f64 * 100.0
+}
+
+pub(crate) fn ratio_below(a: f64, b: f64, prior: f64, c: f64, d: f64, current: f64) -> bool {
+    prior < current || (prior == current && ratio_tie_below(a, b, c, d, current))
 }
 
 #[cold]

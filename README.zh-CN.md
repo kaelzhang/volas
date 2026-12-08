@@ -170,7 +170,7 @@ df['close'].to_numpy()           # 1 维 ndarray
 df.to_numpy()                    # 2 维 ndarray（行 x 列）
 ```
 
-`np.asarray(df, dtype=...)` 遵循 `df.to_numpy()` 的 dtype 和缺失值规则。NumPy 导出会创建新数组，传入 `copy=False` 会抛出 `ValueError`。默认数值矩阵为 `float64`，遇到超出 `±2**53` 的整数会抛出 `TypeError`。使用 `dtype='int64'` 或 `dtype='object'` 可精确保留大整数。
+`np.asarray(df, dtype=...)` 遵循 `df.to_numpy()` 的 dtype 和缺失值规则。NumPy 导出会创建新数组，传入 `copy=False` 会抛出 `ValueError`。同质数值矩阵保留 dtype，受支持的混合列导出为 object。含 NA 的整数或布尔数据直接导出会抛出 `TypeError`。
 
 ## 用法
 
@@ -182,7 +182,7 @@ from volas import (
 
 下面按 volas 的公共接口顺序说明：先介绍 `DataFrame` 类，再介绍它的实例方法、静态方法、其他类和顶层包函数；最后列出其余**与 pandas 兼容**、行为相同的 API。（从 `volas` 导入的顶层名字，例如 `read_csv`，书写时不带 `volas.` 前缀。）
 
-### DataFrame(data, columns=None, index=None, time_frame=None, cumulators=None, dtype=None, window=None, max_lookback=None)
+### DataFrame(data, columns=None, index=None, time_frame=None, cumulators=None, dtype=None, window=None, max_lookback=None, *, nan_to_na=None, nan_policy="propagate", ignore_na=True, window_basis="observations", skipna=True, min_count=1)
 
 `DataFrame` 提供**与 pandas 兼容的 API**。如果你熟悉 `pandas.DataFrame`，上手 volas 基本不需要重新学习。不同之处在于：volas 由 Rust 内核驱动，运行时不依赖 pandas。
 
@@ -234,7 +234,7 @@ df['ma:2']
   - `'min'`——最小值
   - `'sum'`——求和
 
-  缺失值从不被跳过：只要桶内任一输入值缺失（含 `NaN`、`±inf`），该列的聚合结果（`'first'` / `'last'` / `'max'` / `'min'` / `'sum'` 皆然）即为缺失（全缺失的桶也是缺失；有限输入相加溢出的 IEEE 中间结果仍可为 `±inf`），实时折叠与批量 `cumulate` 结果一致。`datetime` 列不支持 `'sum'`，`bool` / `str` 列只支持 `'first'` / `'last'`；不支持的组合在构造 frame 时即被拒绝。
+  实时折叠与批量 `cumulate` 共用 `skipna=True`、`min_count=1` 和 `nan_policy="propagate"`。默认跳过 NA，参与量不足时输出 NA。有效 NaN 默认传播，正负无穷按值参与。`count` 统计有效单元格。导入时用 `nan_to_na` 覆盖来源的 NaN 分类，持久指令的递推和有限窗分别使用 `ignore_na` 和 `window_basis`。
 - **dtype** `Optional[str] = None` 构造时把每一列都转换为这一个 dtype（例如 `'float32'`），与 pandas 的 `DataFrame(data, dtype=...)` 相同。
 - **window** `Optional[int] = None` 把它变成一个**有界滚动窗口** frame，只暴露最后 `window` 行（参见[有界滚动窗口](#有界滚动窗口)）。需要配合 `max_lookback`。
 - **max_lookback** `Optional[int | list[str]] = None` **与 `window` 同时必填**（且只在有 `window` 时有效）：可见行之前保留的隐藏 margin 行数，以及该 frame 能精确计算的 directive（参见[有界窗口能计算什么](#有界窗口能计算什么)）。传一个**指标 directive 列表**即为**声明**它们：margin 取其预热和续算所需行数的最大值（例如 `['atr:14', 'ma:50']` → margin 50），每个声明的 directive 在构造时基于全部给定行计算并缓存——滑动累加类或递归类指标（`ma`、EMA、Wilder 平滑、累积线等）只能以这种方式计算。传一个 **int** 则只给出 margin，不声明任何 directive。原始数据列（`'close'`）也是合法的列表项：它的 lookback 为零，并保持为数据列。未知名字 / 笔误（`'ma50'`）和空列表会被拒绝；列名与 frame 中某个数据列相同的 directive（数据列 `macd` 旁的 `'macd:'`）同样会被拒绝：请先重命名该数据列再声明。
@@ -279,7 +279,7 @@ wf.ready          # True ——窗口首行位于 atr:14 的首个有效值处�
 
 有界窗口只持有最近的行，因此只在能精确计算的地方计算指标。每个 directive 属于三种**历史类别**之一（由命令表统一定义）：**第 1 类**只依赖一个尾部窗口、没有滑动累加器（`roc`、`llv`、`maxindex`、`willr`、`psy`、`close > open` 等）；**第 2 类**依赖尾部窗口上的滑动累加器（`ma`、`wma`、`boll`、`stddev`、`cci`、`mfi`、`linearreg` 等）；**第 3 类**依赖之前的每一行——递归、累积线或无界计数（EMA、Wilder 平滑、`obv`、`increase` 等）。一个 directive 取其各组成部分中最高的类别。
 
-- **声明的 directive**（`max_lookback=[...]`）在构造时基于完整历史计算并缓存。递归类 directive 的**检查点（checkpoint）**与追加续算使用同一份状态，保存每个有状态节点的内核状态、最后完整输入行及输出环。检查点随丢弃头部而前移；写入后从检查点重放整个 directive。缺失行输出 NaN，递归状态停留在上一完整行；预热期间则保存原始输入行。声明的链式表达式（`'ema:5@(rsi:5)'`、`'ema:3 - ema:5'`、`'close > ema:20'`、`'ema:2@(maxindex:2)'`、`'close-ma:5+obv'`）在追加、压缩和可见行写入后仍与完整历史精确一致，带 `time_frame` 的窗口也一样。`crsi`、`stoch_momentum` 以及选择任意均线类型的复合均线命令也保存各阶段的续算状态，可直接声明在窗口 frame 上。
+- **声明的 directive**（`max_lookback=[...]`）在构造时基于完整历史计算并缓存。递归类 directive 的**检查点（checkpoint）**与追加续算使用同一份状态，保存每个有状态节点的内核状态、最后完整输入行及输出环。检查点随丢弃头部而前移；写入后从检查点重放整个 directive。默认观测时钟下缺失行输出 NA，递归状态停留在上一观测行；预热期间则保存原始输入行。声明的链式表达式（`'ema:5@(rsi:5)'`、`'ema:3 - ema:5'`、`'close > ema:20'`、`'ema:2@(maxindex:2)'`、`'close-ma:5+obv'`）在追加、压缩和可见行写入后仍与完整历史精确一致，带 `time_frame` 的窗口也一样。`crsi`、`stoch_momentum` 以及选择任意均线类型的复合均线命令也保存各阶段的续算状态，可直接声明在窗口 frame 上。
 - **构造之后才请求的 directive**（`wf[d]`、`wf[[...]]`、`wf.exec(d)`）只有在它属于第 1 类、且每行之前读取的行数不超过 `max_lookback` 时才会计算。第 2 类和第 3 类必须声明；构造之后再请求会报错，并给出两条正确的路径（对已经声明的 directive，`exec` 会提示读取它的列）：
 
 ```text
@@ -303,7 +303,7 @@ ValueError: cannot compute 'ema:10' on this windowed frame: each of its values d
 - **只导出已存在的列**。先通过 `name = wf['atr:14'].name` 生成指标列并取得存储的确切列名，在实盘循环中用该名称或 `df.columns` 中的名称选择列。等价的 directive 写法仍指向同一列。在 `max_lookback=['atr:14']` 中声明的 directive 会在构造时缓存，`fill_into` 直接读取列的原生存储。
 - **`out`** 必须是 `float32` **或** `float64` 二维数组，形状**严格等于** `(len(df), k)`，其中 `k` 是导出的列数（尊重 strides，非连续、反向或 Fortran-order 视图也可）。形状或 dtype 不符会报错。选中列的可见整数或 datetime 纪元纳秒值超出 `±2**53` 时会抛出带列名的 `TypeError`，数组保持原样。`fill_into` 直接写这块数组，所以它必须可写：只读数组（`np.broadcast_to` 视图、`flags.writeable = False`）、内存不是按整元素对齐排布的数组（紧凑结构体的字段、从奇数偏移读出的缓冲区），或通过两个下标到达同一元素的数组（零步长或互相重叠的步长，`np.lib.stride_tricks.as_strided` 可造出），会抛 `ValueError`，数组保持原样。
 - **`columns`** 按顺序选择要导出的列（默认全部列）。**字符串列没有浮点含义、会被拒绝**——在 `columns=` 里只列出数值列以排除它。
-- **缺失 / NA 单元格写为 `NaN`**。
+- 缺失单元格默认写为 `NaN`。`na_value` 只填充 NA 槽。
 - `append` 之后缓存指标是脏的，所以**先 `fulfill()` 再 `fill_into()`**——带着未刷新的 directive 列导出会报错。
 
 ```py
@@ -333,7 +333,7 @@ for bar in feed:
 
 [pandas 与 Arrow 构造入口](docs/zh-CN/interop.md#dataframefrom_pandaspdf---dataframe)。
 
-### df.exec(directive: str, dtype=None, na_value=None) -> np.ndarray
+### df.exec(directive: str, dtype=None, na_value=None, *, nan_policy="propagate", ignore_na=True, window_basis="observations") -> np.ndarray
 
 求值给定的 directive，并返回其值的 NumPy ndarray。这是一次纯粹的**无状态**求值——绝不修改 frame（不创建列，也不读写任何缓存）。
 
@@ -464,7 +464,7 @@ assert clone.equals(df) and copy.deepcopy(df).equals(df)
 assert pickle.loads(pickle.dumps(volas.NA)) is volas.NA
 ```
 
-**线格式（wire format）。** 一份 pickle 就是一次 `volas_rs._unpickle(state)` 调用，`state` 是由内置类型和 NumPy 数组组成的 `dict`。其中 `'format'` 是线格式的**版本号**（当前为 `5`），`'type'` 是 `'DataFrame'`、`'Series'`、`'Row'` 或 `'Timestamp'`；读取方遇到其它 `format` 会抛出 `ValueError`，而不是猜测。frame 的 state 包含 `names`、`columns`（每列是 `(dtype, values, valid)` 三元组：dtype 名、存储的值，以及 `None` 或一个在缺失单元格处为 `False` 的 bool 数组）、`index`（`kind`、`name`、标签和 `tz`），以及让它得以继续运行的部分：`origin`、`lead`、`computed`（每个缓存列的规范 directive、游标、携带的状态和历史检查点）、`time_frame`、`window`，还有写入它的版本 `volas`。携带的状态属于写入它的那个版本，因此**带有缓存 directive 列**的 frame 只能由写入它的同一 volas 版本读取：其它版本抛出 `ValueError`，消息写明写入方与读取方的版本以及这些缓存列。要在不同版本之间搬运这样的 frame，请在读取方重新创建缓存列——在写入它的版本中 pickle 去掉这些列的 frame（`df.drop([...缓存列], axis=1)`），载入后再重新计算它们（`df['ma:5']`）。具名时区按其 key 存储，由读取方自己的时区数据库解析。读取时，让 frame 继续运行的部分会先按 frame 本身和每个缓存列的 directive 进行准入校验，然后才会按其中任何内容分配或索引：directive 不认可的携带状态或检查点（未声明的阶段周期、对不上的计数或长度、可变周期均线共享输入尾中的非有限输入）、dtype 与其 directive 计算结果不同的缓存列、超出该列历史与行范围的检查点或首个有值位置、无法用平台行号表示的末端位置、带缓存 directive 列的 frame 里超过 2^53（状态字能精确携带的上限）的末端位置、同一列给出两次或其所在列无法衔接的 dtype 的首行之前数据（lead）、不只由数据列（每列一次、dtype 可由该列衔接）组成的检查点原始行、不属于该 frame 的 `time_frame` 状态（没有行的 frame 上的未闭合周期、列、dtype、周期或时区不符的 bar、没有 `DatetimeIndex` 的 frame），或不属于该 frame 的 `window` 状态（余量小于某个缓存列的读取范围、声明的列不是缓存列、行数达到或超过丢弃阈值）都会抛出写明字段的 `ValueError`，例如 `"state" of the cached column "ema:5"`。与所有 pickle 一样，只加载你信任的数据。
+升级到 4.0.0 后，从源数据重新生成持久化数据和计算缓存。
 
 ### 实时累积——一个 tf-aware DataFrame
 
@@ -494,7 +494,7 @@ volas 无法得知你的各行数据是怎样产生的，因此依赖下面两�
 
 详见[累积与 DatetimeIndex](docs/zh-CN/cumulation.md#累积与-datetimeindex)。
 
-### read_csv(path, sep=None, delimiter=None, header=True, parse_dates=None, index_col=None, na_values=None, keep_default_na=True, tz=None, date_unit=None) -> DataFrame
+### read_csv(path, sep=None, delimiter=None, header=True, parse_dates=None, index_col=None, na_values=None, keep_default_na=True, tz=None, date_unit=None, *, nan_to_na=None) -> DataFrame
 
 顶层函数，把 CSV 文件读成 `DataFrame`，并逐列推断 dtype；它是一个快速的 pandas 子集 CSV 读取器。
 
@@ -505,7 +505,7 @@ volas 无法得知你的各行数据是怎样产生的，因此依赖下面两�
 - **parse_dates?** `list[str] | None = None` 要解析成 datetime 列的列名，按其文本逐个解析（全部缺失的列就是全 `NaT`）。
 - **index_col?** `str | int | None = None` 要移入行索引的列名或整数位置，在解析日期后应用。`False` 与 `None` 一样，保留所有数据列。`True` 抛出 `ValueError`。文件只有表头时返回空的 int64 索引，声明为日期的索引列则返回空的 `DatetimeIndex`。
 - **na_values?** `str | list[str] | None = None` 额外的缺失值标记。标记按单元格的原样匹配（与 pandas 一致）：首尾空白属于数据，所以 `" "` 单元格就是字符串 `" "`（并使该列成为文本列），除非把 `' '` 列在这里。数字和 bool 仍然在去掉首尾空白后读取。
-- **keep_default_na?** `bool = True` 同时把默认的 NA 标记也当作缺失。
+- **keep_default_na?** `bool = True` 同时把默认的 NA 标记也当作缺失。未被词表选中的浮点 NaN 文本默认有效。`nan_to_na=True` 将解析后的有效 NaN 转成 NA。
 - **tz?** `str | tzinfo | None = None` `index_col` datetime 的时区（时区名、`zoneinfo.ZoneInfo` 或任意 `tzinfo`）：一个*naive*日期字符串按 `tz` 读入（存为 UTC，索引被标记为 `tz`，`'UTC'` 也不例外，因此索引是 tz-aware 的）。该列也可以同时列在 `parse_dates` 里。参见[时区](#时区)。接受以下之一：
   - 一个固定 UTC 偏移，例如 `'+08:00'` / `'-05:00'`
   - 一个精确大小写的规范 IANA 时区键，例如 `'America/New_York'` / `'Asia/Shanghai'` / `'UTC'`（不接受 `'america/new_york'` 等大小写别名）
@@ -529,9 +529,9 @@ df = read_csv('data.tsv', sep='\t', header=False,  # 无表头 -> '0'..'n-1'
               na_values=['NA', 'null'])
 ```
 
-### to_datetime(obj, unit='ns', format=None) -> Series
+### to_datetime(obj, unit='ns', format=None, *, errors='raise', nan_to_na=None) -> Series
 
- 顶层函数，把 32 位或 64 位整数、浮点数表示的 epoch 或 datetime 字符串转换成 datetime `Series`，行为对齐 `pandas.to_datetime`。`obj` 可以是 `Series`、一维 NumPy 数组或 list。**缺失**输入（float `NaN`、int 列里的 `volas.NA` 或忽略大小写的文本 `NaT`）会变成 `NaT`，和 `pd.to_datetime` 一样。非法 epoch 单位抛出 `ValueError`，空的或全缺失的数值输入及 CSV 索引列也会校验单位。请用 `to_datetime` 读取 `int32` 与 `float32` epoch，`astype` 将这两种 dtype 转成 datetime 时会抛出 `TypeError`。
+将数字 epoch 或时间文本转换成 datetime Series。NA 保持缺失。有效 NaN 或单元格解析失败时，默认抛出 `ValueError`，`errors="coerce"` 将该槽置为 NA。先检查选项，再解析单元格。`nan_to_na=True` 可在解析前将有效 NaN 转为 NA。浮点 epoch 用 `to_datetime` 解析，原生浮点列的 datetime `astype` 会抛出 `TypeError`。
 
 - **obj** 要转换的值：数值 epoch、datetime 字符串，或已经是 datetime 的 `Series`（原样返回）。
 - **unit?** `str = 'ns'` 用于**数值**输入的 epoch 单位（亚单位的小数部分会被保留，和 `pd.to_datetime` 一样）。为以下之一：
@@ -673,18 +673,18 @@ s.ewm(com=|span=|halflife=|alpha=, min_periods=0, adjust=True, ignore_na=False) 
 少数 API **有意**偏离 pandas，因为 volas 原生存储缺失值为 [`volas.NA`](#缺失值volasna)（没有 `object` dtype，也不会静默提升到 float）：
 
 - **`shift` / `diff` / `fillna` 及同类方法**保持列的 dtype——缺失值是 `volas.NA`，而不是把一个 int/bool/str 列提升到 float/object。Series 的 `//` 在两侧均为整数类型时保留运算的整数超类型，仅在同一行被除数有效且除数为有效的零时将整列提升为 `float64`。缺失的被除数与零配对时仍为缺失值。
-- **直接比较 Series 或 DataFrame**（`==` `!=` `<` `<=` `>` `>=`）遵循 IEEE / NumPy 规则，缺失值比较为 `False`，其中 `!=` 为 `True`。指令字符串中的比较可以产生 `volas.NA`，详见[指令运算符](#运算符)。
-- **存储保留 dtype。** pandas 会把带缺失值的 int/bool 列上转为 `float64` / `object`，volas 把它保持为 `int64` / `boolean`，用 `volas.NA` 表示缺失，因此 `to_list()` 返回精确的 int 与 `volas.NA`。NumPy 导出中，缺失单元格通常变为 `NaN` / `NaT`，整型 `dtype=` 遇缺失值会抛错，`na_value=` 可填充。布尔列及其他细节见 [`df.to_numpy`](docs/zh-CN/interop.md#dfto_numpydtypenone-na_value---npndarray) 和 [`series.to_numpy`](docs/zh-CN/interop.md#seriesto_numpydtypenone-na_value---npndarray)。
+- **比较** 有 NA 操作数时返回 Bool NA。有效 NaN 仅在不等比较时返回真。布尔读掩码只选择真行，布尔写入遇未知掩码报错。
+- **存储保留 dtype。** `to_list()` 用 `volas.NA` 表示各 dtype 的缺失单元格。普通浮点 NumPy 数组把 NA 和有效 NaN 都编码为 NaN。含 NA 的整数或布尔数据直接导出会抛出 `TypeError`。见 [导出规则](docs/zh-CN/interop.md#numpy-逐列目标转换)。
 
-NumPy 的归约函数就是 Series 的同名方法：`np.sum(s)`、`np.mean(s)`、`np.min(s)`、`np.max(s)`、`np.prod(s)`、`np.any(s)`、`np.all(s)` 与 `s.sum()` 等一样跳过缺失值，`np.std(s)` / `np.var(s)` 是总体形式 `s.std(ddof=0)` / `s.var(ddof=0)`（NumPy 的默认 `ddof`；方法本身默认样本形式 `ddof=1`）。这些方法接受 NumPy 传入的 `axis=None` 或 `0`、`dtype=None`、`out=None`、`keepdims=False`，其它取值会报错。二元运算符的任意一侧都可以是等长的一维数组、list 或 tuple（按位置配对），结果是 `Series`：`s + arr`、`arr + s`、`s > arr`、`np.float64(2) * s`；按名字调用的 ufunc（`np.sqrt(s)`、`np.isnan(s)`）取出数值并返回数组。`series.to_pandas(dtype_backend='numpy')` 导出为 `pandas.Series`，与 `df.to_pandas` 对该列的导出一致。
+NumPy 的归约函数就是 Series 的同名方法：`np.sum(s)`、`np.mean(s)`、`np.min(s)`、`np.max(s)`、`np.prod(s)`、`np.any(s)`、`np.all(s)` 与 `s.sum()` 等一样跳过缺失值，`np.std(s)` / `np.var(s)` 是总体形式 `s.std(ddof=0)` / `s.var(ddof=0)`（NumPy 的默认 `ddof`；方法本身默认样本形式 `ddof=1`）。这些方法接受 NumPy 传入的 `axis=None` 或 `0`、`dtype=None`、`out=None`、`keepdims=False`，其它取值会报错。二元运算符的任意一侧都可以是等长的一维数组、list 或 tuple（按位置配对），结果是 `Series`：`s + arr`、`arr + s`、`s > arr`、`np.float64(2) * s`；按名字调用的 ufunc（`np.sqrt(s)`、`np.isnan(s)`）取出数值并返回数组。`series.to_pandas(dtype_backend='numpy_nullable')` 导出为 `pandas.Series`，与 `df.to_pandas` 对该列的导出一致。
 
 `DataFrame` 的归约（`sum` `prod` `mean` `median` `var` `std` `sem` `skew` `kurt` `min` `max` `any` `all`）默认对每一列归约（`axis=0`：结果是以列名为索引的 Series），`axis=None` 则像 pandas 3 一样把所有单元格归约成一个标量，所以 NumPy 的归约函数可以作用于 frame：`np.sum(df)` 是所有单元格之和，`np.std(df)` 是所有单元格的总体标准差（`df.std(axis=None, ddof=0)`）。两种形式读取同样的列——数值列和 bool 列，跳过文本列和 datetime 列；`axis=None` 在这些列的公共 dtype 中归约它们的单元格：整数求和保持 `int64`（溢出会报错），float64 无法精确容纳的整数会报错。`count`、`nunique`、`idxmax`、`idxmin` 和 `quantile` 与 pandas 一样只接受 `axis=0`；不支持按行归约（`axis=1`）。与 Series 的归约一样，它们接受 NumPy 以默认值传入的参数（`dtype=None`、`out=None`、`keepdims=False`），其它取值会报错。`DataFrame.describe()` 将 bool 列按 `0` 和 `1` 纳入数值摘要。浮点 `sum` 和 `cumsum` 将精确和一次舍入到结果 dtype，`prod` 和 `cumprod` 独立保留二进制指数，使中间溢出或下溢后的可表示结果得以恢复。详见 [Series API](docs/series-api.md#floating-point-sums-and-products)。整列均值在有限值的中间和溢出后仍能保留抵消留下的小项。整列、滚动和扩展中位数对中间的两个值取平均。浮点整除在商舍入到整数的边界遵循 NumPy 语义，例如 `1.0 // 0.1` 得 `9.0`。
 
-frame 的 `nlargest(n, column)` 与 Series 的 `nlargest(n)`（以及 `nsmallest`）选出同样的行：并列的值按位置顺序，缺失值排在所有非缺失值之后、按位置顺序，从不被丢弃（与 pandas 3.0.3 一致）。
+`nlargest` 和 `nsmallest` 仅选择普通值，并列时保留原顺序。`sort_values` 的 `na_position` 和 `nan_position` 均默认为 `"last"`。两者在同侧时 NA 位于最外侧。`rank` 保留 NA 与有效 NaN。
 
 整列 `corr` 在任一侧的离差平方和接近下溢时按比例缩放。整列 `quantile` 保留无穷端点；插值区间跨越正负无穷时返回 `NaN`。
 
-标量 `replace` 只匹配同类的列，所以 `df.replace(0, 1)` 可以用在同时含有文本列和 datetime 列的 frame 上：`str` 列只匹配文本；datetime 列匹配瞬时（`Timestamp`、`datetime`、`np.datetime64`）或可以读作 datetime 的文本，从不匹配数字；数值列和 bool 列既不匹配文本也不匹配瞬时。`Series.mode()` 按值升序列出并列众数，`DataFrame.mode()` 每列取值最小的众数。Series 的索引访问器支持赋值并读取原 Series 的当前值，`.loc` 和 `.iloc` 赋入的 Series 必须与所选行的标签及顺序一致。单行选择返回保留列类型的只读映射。`clip` 精确保留整数边界，把 `NaN` 边界视为没有边界。 `quantile`、`ewm` 和 `clip` 的实数参数按零维 NumPy 数组中存储的标量读取，布尔 `clip` 边界只适用于布尔列。[标量参数规则](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#indexing--selection)float32 列遇到超出其范围的浮点边界或无法精确表示的整数边界时会尝试提升为 float64。文本 `astype('float32')` 遇到超出 float32 范围的数字会报错。bool 列以 `0` 和 `1` 比较边界，只要有一个边界不是 `0` 或 `1`，结果就为 float64，缺失值以 `NaN` 表示。
+标量 `replace` 只匹配同类的列，所以 `df.replace(0, 1)` 可以用在同时含有文本列和 datetime 列的 frame 上：`str` 列只匹配文本；datetime 列匹配瞬时（`Timestamp`、`datetime`、`np.datetime64`）或可以读作 datetime 的文本，从不匹配数字；数值列和 bool 列既不匹配文本也不匹配瞬时。`Series.mode()` 按值升序列出并列众数，`DataFrame.mode()` 每列取值最小的众数。Series 的索引访问器支持赋值并读取原 Series 的当前值，`.loc` 和 `.iloc` 赋入的 Series 必须与所选行的标签及顺序一致。单行选择返回保留列类型的只读映射。`clip` 精确保留整数边界，把 `NaN` 边界视为没有边界。 `quantile`、`ewm` 和 `clip` 的实数参数按零维 NumPy 数组中存储的标量读取，布尔 `clip` 边界只适用于布尔列。[标量参数规则](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#indexing--selection)float32 列遇到超出其范围的浮点边界或无法精确表示的整数边界时会尝试提升为 float64。文本 `astype('float32')` 遇到超出 float32 范围的数字会报错。bool 列以 `0` 和 `1` 比较边界，只要有一个边界不是 `0` 或 `1`，结果就为 float64，缺失位继续保留。
 
 完整背景——volas 的类型系统为何如此设计、pandas 的问题在哪里、迁移时有哪些坑——参见 [volas vs pandas ——类型系统](PANDAS-DIFFERENCES.md)。
 
@@ -760,7 +760,7 @@ left operator right
 - `<` `<=` `==` `!=` `>=` `>` ——对同一条记录比较 `left` 和 `right` 的值，返回可含 `volas.NA` 的布尔 Series。
 - 算术 `+ - * /`、逻辑 `& | ^`，以及一元 `~`（非）/ `-`（取负）。
 
-指令将 `NaN` 和 `±inf` 视为缺失输入。比较有缺失操作数时返回 `volas.NA`，例如 `close > ma:20` 的预热行。穿越需要相邻两行，当前行已经排除穿越时可以直接返回 `False`。逻辑运算遵循 Kleene 三值逻辑，`False & NA = False`、`True | NA = True`，其余涉及未知真值的情况仍为 `volas.NA`。追加及刷新都会保留未知真值。`df[df['close > ma:20'].fillna(False)]` 将未知行视为不匹配。含缺失值的布尔结果在默认 NumPy 导出时会抛错，可指定 `na_value=False`、`dtype='float64'`（缺失为 `NaN`）或 `dtype='object'`（缺失为 `volas.NA`）。详见[指令运算符参考](docs/directives.md#operators)。
+指令保留有效 NaN 和正负无穷，比较遵循 IEEE 规则。比较有缺失操作数时返回 `volas.NA`，例如 `close > ma:20` 的预热行。穿越需要相邻两行，当前行已经排除穿越时可以直接返回 `False`。逻辑运算遵循 Kleene 三值逻辑，`False & NA = False`、`True | NA = True`，其余涉及未知真值的情况仍为 `volas.NA`。追加及刷新都会保留未知真值。`df[df['close > ma:20'].fillna(False)]` 将未知行视为不匹配。含缺失值的布尔结果在默认 NumPy 导出时会抛错，可指定 `na_value=False`、`dtype='float64'`（缺失为 `NaN`）或 `dtype='object'`（缺失为 `volas.NA`）。详见[指令运算符参考](docs/directives.md#operators)。
 
 `df[directive]` 会把结果**缓存**成真正的列，因此重复读取不再重复计算；`append` 之后再次访问时，它会自动刷新过期尾部。若只想把 directive 计算成 NumPy 数组而**不**缓存，请用 `df.exec(directive)`（见[用法](#用法)）。指令计算和历史回放所需的操作数、结果或续算状态超过内存预算，或预留失败时，会抛出 `MemoryError`。
 
@@ -839,7 +839,7 @@ df.iloc[10:20, 0] = 0.0                 # 一段列切片
 df.loc[df['close'] > df['open'], 'signal'] = 1.0   # 掩码列赋值
 ```
 
-赋给整列的标量按它自己的类型广播：数字、bool、字符串成为对应 dtype 的列，瞬时（`Timestamp`、`datetime`、`date`、`np.datetime64`）成为 datetime 列，`None` / `volas.NA` 成为全 `NaN` 的 float64 列。位置必须是整数而不是 bool：`s[True]`、`s.iloc[False]`、`df.iat[True, 0]` 以及 bool 的切片边界或步长（`df.iloc[True:]`、`df.loc[::np.bool_(True)]`）抛出 `TypeError`，而不是读取第 1 行或第 0 行；超出机器字长的位置越界（`IndexError`），超出机器字长的步长与 Python list 一样只走到第一个位置。时长（`np.timedelta64`、`datetime.timedelta`）和 `bytes` 对象不是列的取值：volas 没有 timedelta 或二进制 dtype，两者都会抛出 `TypeError`，而不是被当作裸数字读入。
+赋给整列的标量按它自己的类型广播：数字、bool、字符串成为对应 dtype 的列，瞬时（`Timestamp`、`datetime`、`date`、`np.datetime64`）成为 datetime 列，`None` 或 `volas.NA` 为现有列保留 dtype，新列推断为全 NA 的 float64。位置必须是整数而不是 bool：`s[True]`、`s.iloc[False]`、`df.iat[True, 0]` 以及 bool 的切片边界或步长（`df.iloc[True:]`、`df.loc[::np.bool_(True)]`）抛出 `TypeError`，而不是读取第 1 行或第 0 行；超出机器字长的位置越界（`IndexError`），超出机器字长的步长与 Python list 一样只走到第一个位置。时长（`np.timedelta64`、`datetime.timedelta`）和 `bytes` 对象不是列的取值：volas 没有 timedelta 或二进制 dtype，两者都会抛出 `TypeError`，而不是被当作裸数字读入。
 
 零维 NumPy `MaskedArray` 整列广播时保留 dtype 和掩码。掩蔽标量在单元格写入、替换和填充时按缺失值处理；作为运算操作数、位置或时间戳时也绝不读取其被屏蔽的值。其 kind 没有 volas dtype 时（complex、`timedelta64`、字节串或 void），掩蔽标量与未掩蔽的一样，在读取掩码之前就抛出 `TypeError`。
 
@@ -901,46 +901,31 @@ naive.tz_convert('+08:00')                   # TypeError ——先用 tz_localiz
 aware.tz_localize('UTC')                     # TypeError ——已锚定；请用 tz_convert
 ```
 
-`cumulate` 到日线（或更粗）时，会把桶对齐到 frame 的本地交易日；如果使用具名时区，这个对齐具备 DST 意识。裸 `.index` 的 NumPy 导出仍保持 UTC（与 pandas `.values` 一致，NumPy 没有时区槽位）；行的 `.name` 与单元格是 aware `Timestamp`。读回的标签（如 `df.index[-1]`）可以原样用于 `append`：`np.datetime64` / 整数 ns 按帧自身的时区读作 epoch 瞬时。用 `index=df.index` 构造的帧是 naive 的（UTC 瞬时），不会与 aware 帧对齐，需要先恢复时区：`mask.tz_localize('UTC').tz_convert(zone)`。无时区的 `Timestamp` 与 NumPy datetime64 标量和数组按精确瞬时比较，包含超出纳秒存储范围的日期。Datetime 单元格的比较和写入只接受瞬时或日期时间文本，写入时也接受缺失值。NaT 标量（`pd.NaT`、`np.datetime64('NaT')`）在所有单元格入口都是缺失值，与它比较会抛出缺失值 `TypeError`。单元格操作会在数值转换前拒绝 `Decimal`、复数和时长。带时区且精确到整微秒的 `Timestamp` 按对应的 UTC `datetime` 与 Python `datetime` 判等并计算哈希。夏令时回拨期间的歧义本地 `datetime` 在 `fold=0` 和 `fold=1` 时都判为不等。 `Timestamp` 按自己的时区舍入，目标挂钟时间落在 DST 跳空或重复区间时抛出 `ValueError`。日期时间列按 UTC 舍入。参见[日期时间舍入](docs/pandas-compatibility.md#datetime-rounding)。
+`cumulate` 到日线（或更粗）时，会把桶对齐到 frame 的本地交易日；如果使用具名时区，这个对齐具备 DST 意识。裸 `.index` 的 NumPy 导出仍保持 UTC（与 pandas `.values` 一致，NumPy 没有时区槽位）；行的 `.name` 与单元格是 aware `Timestamp`。读回的标签（如 `df.index[-1]`）可以原样用于 `append`：`np.datetime64` / 整数 ns 按帧自身的时区读作 epoch 瞬时。用 `index=df.index` 构造的帧是 naive 的（UTC 瞬时），不会与 aware 帧对齐，需要先恢复时区：`mask.tz_localize('UTC').tz_convert(zone)`。无时区的 `Timestamp` 与 NumPy datetime64 标量和数组按精确瞬时比较，包含超出纳秒存储范围的日期。Datetime 单元格的比较和写入只接受瞬时或日期时间文本，写入时也接受缺失值。NaT 标量（`pd.NaT`、`np.datetime64('NaT')`）在所有单元格入口都是缺失值，与它进行合法比较会产生 Bool NA。单元格操作会在数值转换前拒绝 `Decimal`、复数和时长。带时区且精确到整微秒的 `Timestamp` 按对应的 UTC `datetime` 与 Python `datetime` 判等并计算哈希。夏令时回拨期间的歧义本地 `datetime` 在 `fold=0` 和 `fold=1` 时都判为不等。 `Timestamp` 按自己的时区舍入，目标挂钟时间落在 DST 跳空或重复区间时抛出 `ValueError`。日期时间列按 UTC 舍入。参见[日期时间舍入](docs/pandas-compatibility.md#datetime-rounding)。
 
 ## 缺失值（`volas.NA`）
 
-`volas.NA` 是唯一的缺失值标记，而且**每一种 dtype 都支持它**。关键是：缺失值**绝不会改变列的 dtype**。
+每种 dtype 的有效位独立于数据。缺失单元格读作 `volas.NA`，显示为
+`<NA>`。有效 NaN 显示为 `NaN`，正负无穷正常参与算术。
 
-| dtype | 缺失值的存储方式 | 元素访问 | 控制台显示 |
-|---|---|---|---|
-| `float64` / `float32` | `NaN`，带内（in-band） | `np.float64(nan)` / `np.float32(nan)` | `<NA>` |
-| `int64` / `int32` / `bool` / `str` | 有效性掩码（dtype 保持不变） | `volas.NA` | `<NA>` |
-| `datetime64[ns]` | `NaT` | `volas.NA` | `<NA>` |
-
-无论底层怎么存，**控制台都统一打印 `<NA>`**：缺失值只有一个展示符号，不随 dtype 变化（float `NaN`、datetime `NaT`、int / bool / str 的空洞，显示完全一致；`to_string(na_rep=...)` 可以覆盖它）。元素访问和 `to_numpy` 仍然保留 dtype 语义（float 空洞读回为 `np.nan`），因此与 NumPy / pandas 互操作不会丢信息。
-
-这与 pandas 自身的方向（[PDEP-16]）一致，也意味着 volas **没有 `object` dtype**：带空洞的 `int` / `bool` / `str` 列仍然是 `int` / `bool` / `str`，而 pandas 3.0 会把它提升为 `float64` / `object`。
+`isna`、`fillna` 和 `dropna` 只处理 NA，`isnan`、`fill_nan` 和
+`drop_nans` 只处理有效 NaN。`na_count()` 和 `nan_count()` 分别计数，
+`count()` 统计所有有效槽。`isfinite()` 排除 NA、NaN 和正负无穷。
 
 ```py
-import volas
-s = volas.DataFrame({'a': [1, None, 3]})['a']
-s.dtype                  # 'int64'        （pandas 会给 float64）
-s[1]                     # <NA>           （s[1] 是 volas.NA；float 空洞仍是 np.nan）
-s.sum()                  # np.int64(4)    归约会跳过 NA
-s.fillna(0).to_list()    # [1, 0, 3]
-s.isna().to_numpy()      # [False, True, False]
-print(s)                 # 缺失单元格打印为 <NA>
+from volas import DataFrame, NA
 
-# shift / diff 保持 int dtype（pandas 会提升到 float）；空缺位置是 NA：
-volas.DataFrame({'a': [10, 20, 30]})['a'].shift(1).to_list()   # [<NA>, 10, 20]
+s = DataFrame({'a': [1.5, None, float('nan')]})['a']
+assert s.iat[1] is NA
+assert s.isna().to_list() == [False, True, False]
+assert s.isnan().to_list() == [False, False, True]
+assert s.sum(nan_policy='omit') == 1.5
 ```
 
-- **产生 NA** ——构造函数 list 中的 `None`（或 `volas.NA`）、`shift` / `diff` 的空缺，以及 `where` / `mask` 的默认填充。
-- **消费 NA** ——归约（`sum` / `mean` / `min` / …）和 `count` 跳过它。算术（`x ∘ NA = NA`）、整数位运算和一元 `~` 传播缺失值。`&` / `|` / `^` 的布尔结果遵循 Kleene 三值逻辑（`NA & False = False`、`NA | True = True`）。`cumsum` / `abs` / `round` / `clip` / 索引保留缺失值。`isna` / `notna` / `dropna` / `fillna` / `ffill` / `bfill` 适用于每一种 dtype。`isin` 在候选包含缺失值时匹配缺失单元格，并让 bool 以数值 `0` 或 `1` 参与匹配。datetime 单元格接受忽略大小写的文本 `NaT`，datetime 列表推断会把浮点 `NaN` 视为缺失。
-  Series 位运算对浮点、文本和 datetime 列及这些类型的非缺失标量抛出 `TypeError`。布尔与整数混用也会抛出 `TypeError`，请先显式转换类型。NaT 标量与非 datetime 列参与算术或位运算时抛出 `TypeError`。详见 [Series 位运算](docs/series-api.md#bitwise-operators)。
-- **比较与逻辑** ——直接比较 Series 或 DataFrame 的缺失值时，结果为 `False`，其中 `!=` 为 `True`。指令比较中的未知结果为 `volas.NA`，指令逻辑运算遵循 [Kleene 三值逻辑](#运算符)。
-
-[PDEP-16]: https://github.com/pandas-dev/pandas/pull/58988
-
-[pandas、Arrow 与 DLPack 互操作](docs/zh-CN/interop.md#与-pandas-互操作)。
-
-Arrow 导入默认借用可直接使用的单块缓冲区，多批次表按批读取各自的字典并复制为自有快照。需要独立于上游数据的快照时，使用 `copy=True`。导入将物化的字节数超过 `max_bytes`（默认且最多为宿主机的物理内存）时，在分配之前抛出 `ValueError`。Arrow 导出仅为共享同一存储的列重打包一次位图，所需的新存储超过宿主机物理内存时抛出 `MemoryError`。
+默认归约跳过 NA，要求至少一个参与值，且传播有效 NaN。可用
+`skipna`、`min_count`、`nan_policy` 调整。布尔运算遵循 Kleene 逻辑。
+`bool(series)` 和 `bool(frame)` 都会抛出 `ValueError`。
+[导入与导出时的 NA 和 NaN](docs/zh-CN/interop.md#导入与导出时的-na-和-nan)
 
 ## 错误处理
 

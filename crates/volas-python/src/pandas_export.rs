@@ -12,26 +12,12 @@
 //! mutation reaches the other. pandas is imported lazily, here only.
 
 use numpy::PyArrayDescr;
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyModule};
 use volas_core::{Column, ColumnView, DataFrame, Index, IndexKind, Series, StrBuffer, Tz, Validity};
 
+use crate::convert::{parse_backend, PandasBackend};
 use crate::export_plan::{Buffer, Build, ExportPlan};
-
-/// Whether a `to_pandas` `dtype_backend` asks for pandas' nullable arrays: `'numpy'`
-/// (an int column with NA exports as float64 + NaN; a bool one with NA stays masked
-/// `boolean` + `pd.NA`) or `'numpy_nullable'` (a faithful, lossless masked `Int64` /
-/// `boolean` / `string`). Mirrors pandas' own `dtype_backend`.
-fn nullable_backend(dtype_backend: &str) -> PyResult<bool> {
-    match dtype_backend {
-        "numpy" => Ok(false),
-        "numpy_nullable" => Ok(true),
-        other => Err(PyValueError::new_err(format!(
-            "dtype_backend must be 'numpy' or 'numpy_nullable', got {other:?}"
-        ))),
-    }
-}
 
 /// A pandas text dtype and whether it uses Arrow buffers.
 struct TextDtype<'py> {
@@ -120,7 +106,7 @@ impl<'a> ArrowText<'a> {
 /// pandas stores text.
 struct Pandas<'py> {
     pd: Bound<'py, PyModule>,
-    nullable: bool,
+    backend: PandasBackend,
     /// The nullable backend's explicit `string` dtype.
     strings: TextDtype<'py>,
     /// The dtype pandas infers for an object array of strings.
@@ -128,11 +114,10 @@ struct Pandas<'py> {
 }
 
 impl<'py> Pandas<'py> {
-    fn new(py: Python<'py>, dtype_backend: &str, columns: &[Column], index: &Index) -> PyResult<Self> {
-        let nullable = nullable_backend(dtype_backend)?;
+    fn new(py: Python<'py>, backend: PandasBackend, columns: &[Column], index: &Index) -> PyResult<Self> {
         let pd = py.import("pandas")?;
         let strings = TextDtype::of(pd.call_method0("StringDtype")?)?;
-        let infers_text = matches!(index.kind(), IndexKind::Str(_)) || (!nullable && columns.iter().any(|col| {
+        let infers_text = matches!(index.kind(), IndexKind::Str(_)) || (backend == PandasBackend::Numpy && columns.iter().any(|col| {
             col.dtype() == volas_core::DType::Utf8 && col.null_count() < col.len()
         }));
         let inferred = if infers_text {
@@ -141,12 +126,12 @@ impl<'py> Pandas<'py> {
         } else {
             None
         };
-        Ok(Self { pd, nullable, strings, inferred })
+        Ok(Self { pd, backend, strings, inferred })
     }
 
     fn arrow_column<'a>(&self, col: &'a Column) -> Option<(ArrowText<'a>, &Bound<'py, PyAny>)> {
         let ColumnView::Str(text, valid) = col.view() else { return None };
-        let dtype = if self.nullable {
+        let dtype = if self.backend == PandasBackend::NumpyNullable {
             &self.strings
         } else {
             self.inferred.as_ref().filter(|_| col.null_count() < col.len())?
@@ -155,14 +140,14 @@ impl<'py> Pandas<'py> {
     }
 
     fn all_null_object(&self, col: &Column) -> bool {
-        !self.nullable && col.dtype() == volas_core::DType::Utf8 && col.null_count() == col.len()
+        self.backend == PandasBackend::Numpy && col.dtype() == volas_core::DType::Utf8 && col.null_count() == col.len()
     }
 
     /// Whether `col` exports as a pandas masked array (values and mask).
     fn masked(&self, col: &Column) -> bool {
         match col.view() {
-            ColumnView::I64(..) | ColumnView::I32(..) => self.nullable,
-            ColumnView::Bool(_, valid) => self.nullable || valid.has_nulls(),
+            ColumnView::I64(..) | ColumnView::I32(..) | ColumnView::F32(..) | ColumnView::F64(..) => self.backend == PandasBackend::NumpyNullable,
+            ColumnView::Bool(_, valid) => self.backend == PandasBackend::NumpyNullable || valid.has_nulls(),
             _ => false,
         }
     }
@@ -170,20 +155,27 @@ impl<'py> Pandas<'py> {
     /// List column values and any mask, localized copy, or string buffers.
     fn list_column(&self, plan: &mut ExportPlan, py: Python<'_>, col: &Column) -> PyResult<()> {
         let n = col.len();
+        if self.backend == PandasBackend::PyArrow {
+            plan.hold(arrow_buffers(col));
+            return Ok(());
+        }
         match col.view() {
-            ColumnView::Datetime(_) => {
+            ColumnView::Datetime(..) => {
                 let naive = plan.hold(Buffer::Values { cells: n, itemsize: 8 });
                 plan.hold(Buffer::Values { cells: n, itemsize: 8 });
                 plan.release(naive);
             }
-            ColumnView::I64(..) | ColumnView::I32(..) | ColumnView::Bool(..) if self.masked(col) => {
-                let itemsize = match col.view() {
-                    ColumnView::I64(..) => size_of::<i64>(),
-                    ColumnView::I32(..) => size_of::<i32>(),
-                    _ => size_of::<bool>(),
-                };
+            _ if self.masked(col) => {
+                let itemsize = crate::numpy_export::source_dtype_size(col.dtype());
                 plan.hold(Buffer::Values { cells: n, itemsize });
                 plan.hold(Buffer::Mask(n));
+            }
+            ColumnView::I64(..) | ColumnView::I32(..) if col.has_missing() => {
+                col.check_f64_export(0..n, "pandas column").map_err(|error| match error {
+                    volas_core::VolasError::DType(message) => pyo3::exceptions::PyOverflowError::new_err(message),
+                    error => crate::pyerr(error),
+                })?;
+                plan.hold(Buffer::Values { cells: n, itemsize: 8 });
             }
             ColumnView::Str(text, valid) => {
                 if let Some((arrow, _)) = self.arrow_column(col) {
@@ -200,6 +192,12 @@ impl<'py> Pandas<'py> {
     /// The pandas array of `col` ([`list_column`](Self::list_column)), built
     /// by `build`.
     fn column(&self, py: Python<'py>, build: &mut Build, col: &Column, name: Option<&str>) -> PyResult<Bound<'py, PyAny>> {
+        if self.backend == PandasBackend::PyArrow {
+            return build.constructed(&[arrow_buffers(col)], || {
+                let array = crate::arrow::column_to_pyarrow(py, col)?;
+                self.pd.getattr("arrays")?.getattr("ArrowExtensionArray")?.call1((array,))
+            });
+        }
         let n = col.len();
         let uncopied = || -> PyResult<Bound<'py, PyDict>> {
             let kwargs = PyDict::new(py);
@@ -210,8 +208,8 @@ impl<'py> Pandas<'py> {
             // A datetime column holds UTC instants: pandas gets
             // `datetime64[ns, UTC]` (NumPy has no zone slot), under either
             // backend; localizing is the one copy pandas makes of it.
-            ColumnView::Datetime(v) => {
-                let naive = build.values(py, || Ok(v.to_vec()), n)?.call_method1("view", ("datetime64[ns]",))?;
+            ColumnView::Datetime(..) => {
+                let naive = crate::numpy_export::build_default(py, build, col, name, None)?;
                 let naive = self.pd.call_method("array", (naive,), Some(&uncopied()?))?;
                 build.constructed(&[Buffer::Values { cells: n, itemsize: 8 }], || {
                     naive.call_method1("tz_localize", (Tz::DATETIME_COLUMN.name(),))
@@ -221,9 +219,14 @@ impl<'py> Pandas<'py> {
             // lossless NA round-trip. A bool column holding a missing cell has
             // no NumPy form, so it is pandas' masked `boolean` under either
             // backend — `pd.NA`, never a truthy `nan`.
-            ColumnView::I64(v, _) if self.masked(col) => self.masked_array(py, build, "IntegerArray", || Ok(v.to_vec()), col),
-            ColumnView::I32(v, _) if self.masked(col) => self.masked_array(py, build, "IntegerArray", || Ok(v.to_vec()), col),
-            ColumnView::Bool(v, _) if self.masked(col) => self.masked_array(py, build, "BooleanArray", || Ok(v.to_vec()), col),
+            ColumnView::F64(v, valid) if self.masked(col) => self.masked_array(py, build, "FloatingArray", || Ok(crate::numpy_export::encoded(v, valid, 0.0)), col),
+            ColumnView::F32(v, valid) if self.masked(col) => self.masked_array(py, build, "FloatingArray", || Ok(crate::numpy_export::encoded(v, valid, 0.0)), col),
+            ColumnView::I64(v, valid) if self.masked(col) => self.masked_array(py, build, "IntegerArray", || Ok(crate::numpy_export::encoded(v, valid, 0)), col),
+            ColumnView::I32(v, valid) if self.masked(col) => self.masked_array(py, build, "IntegerArray", || Ok(crate::numpy_export::encoded(v, valid, 0)), col),
+            ColumnView::Bool(v, valid) if self.masked(col) => self.masked_array(py, build, "BooleanArray", || Ok(crate::numpy_export::encoded(v, valid, false)), col),
+            ColumnView::I64(..) | ColumnView::I32(..) if col.has_missing() => {
+                build.values(py, || col.to_f64_vec().map_err(crate::pyerr), n)
+            }
             // A text column is the pandas `string` dtype under the nullable
             // backend, so its declared dtype survives a round-trip even when
             // all-NA / empty (an object array of None carries no dtype).
@@ -231,8 +234,14 @@ impl<'py> Pandas<'py> {
                 if let Some((arrow, dtype)) = self.arrow_column(col) {
                     return arrow.array(py, &self.pd, build, dtype);
                 }
-                let objects = crate::numpy_export::string_array(py, build, text, valid)?;
-                if !self.nullable {
+                let objects = build.object_array(py, n, |row| {
+                    if valid.is_valid(row) {
+                        Ok(crate::pyheap::text_object(py, text.get(row))?.unbind())
+                    } else {
+                        Ok(py.None())
+                    }
+                })?;
+                if self.backend == PandasBackend::Numpy {
                     return Ok(objects);
                 }
                 let kwargs = uncopied()?;
@@ -352,22 +361,23 @@ impl<'py> Pandas<'py> {
     }
 }
 
-/// The plan of [`frame_to_pandas`] (`nullable`: the `'numpy_nullable'` backend).
-pub(crate) fn frame_plan(py: Python<'_>, df: &DataFrame, nullable: bool) -> PyResult<ExportPlan> {
-    let backend = if nullable { "numpy_nullable" } else { "numpy" };
+fn arrow_buffers(col: &Column) -> Buffer {
+    let bitmaps = usize::from(col.has_missing()) + usize::from(col.dtype() == volas_core::DType::Bool);
+    Buffer::Values { cells: bitmaps * col.len().div_ceil(64), itemsize: size_of::<u64>() }
+}
+
+pub(crate) fn frame_plan(py: Python<'_>, df: &DataFrame, backend: PandasBackend) -> PyResult<ExportPlan> {
     Pandas::new(py, backend, df.columns(), df.index())?.frame_plan(py, df)
 }
 
-/// The plan of [`series_to_pandas`] (`nullable`: the `'numpy_nullable'` backend).
-pub(crate) fn series_plan(py: Python<'_>, series: &Series, nullable: bool) -> PyResult<ExportPlan> {
-    let backend = if nullable { "numpy_nullable" } else { "numpy" };
+pub(crate) fn series_plan(py: Python<'_>, series: &Series, backend: PandasBackend) -> PyResult<ExportPlan> {
     Pandas::new(py, backend, std::slice::from_ref(series.data()), series.index())?.series_plan(py, series)
 }
 
 /// `DataFrame.to_pandas`: every column and the index exported into buffers the
 /// result owns, then one `pandas.DataFrame` built on them without a copy.
 pub(crate) fn frame_to_pandas<'py>(py: Python<'py>, df: &DataFrame, dtype_backend: &str) -> PyResult<Bound<'py, PyAny>> {
-    let pandas = Pandas::new(py, dtype_backend, df.columns(), df.index())?;
+    let pandas = Pandas::new(py, parse_backend(dtype_backend)?, df.columns(), df.index())?;
     let plan = pandas.frame_plan(py, df)?;
     let mut build = plan.admit("pandas export cells")?;
     let data = PyDict::new(py);
@@ -396,7 +406,7 @@ pub(crate) fn frame_to_pandas<'py>(py: Python<'py>, df: &DataFrame, dtype_backen
 /// `Series.to_pandas`: the values and the index exported into buffers the
 /// result owns, then one `pandas.Series` built on them without a copy.
 pub(crate) fn series_to_pandas<'py>(py: Python<'py>, series: &Series, dtype_backend: &str) -> PyResult<Bound<'py, PyAny>> {
-    let pandas = Pandas::new(py, dtype_backend, std::slice::from_ref(series.data()), series.index())?;
+    let pandas = Pandas::new(py, parse_backend(dtype_backend)?, std::slice::from_ref(series.data()), series.index())?;
     let plan = pandas.series_plan(py, series)?;
     let mut build = plan.admit("pandas export cells")?;
     let values = pandas.column(py, &mut build, series.data(), series.name())?;

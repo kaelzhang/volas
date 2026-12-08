@@ -50,7 +50,7 @@ fn lead_before_and_combined_slice_plus_lead_admit_total_bytes() {
 
     // 1. Generic non-all-F64 lead_before refuses before slicing lead columns.
     let mut df = shared_string_frame(nrows, true, cell_len, ncols);
-    df.set_computed_column("ma_short", Column::f64(vec![1.0; nrows]), Arc::new(()), window_reach(lead_rows))
+    df.set_computed_column("ma_short", Column::f64(vec![1.0; nrows]), Arc::new(()), window_reach(lead_rows), std::sync::Arc::from("ma_short"), Default::default())
         .unwrap();
     assert!(matches!(df.rows(nrows - 1, nrows, &NoReplay), Err(VolasError::Memory(_))));
     let mut compact_df = df.clone();
@@ -61,7 +61,7 @@ fn lead_before_and_combined_slice_plus_lead_admit_total_bytes() {
     let combo_cols = ((host_memory() as f64 * 0.65) as usize) / (vis_rows * cell_len);
     let mut combo = shared_string_frame(nrows, false, cell_len, combo_cols);
     combo
-        .set_computed_column("ma_short", Column::f64(vec![1.0; nrows]), Arc::new(()), window_reach(lead_rows))
+        .set_computed_column("ma_short", Column::f64(vec![1.0; nrows]), Arc::new(()), window_reach(lead_rows), std::sync::Arc::from("ma_short"), Default::default())
         .unwrap();
     assert!(matches!(combo.rows(4, 8, &NoReplay), Err(VolasError::Memory(_))));
     let mut combo_compact = combo.clone();
@@ -77,9 +77,9 @@ fn lead_trimmed_continuation_and_led_return_memory_errors_atomically() {
     let ncols = (host_memory() as usize) / (trim_rows * cell_len) + 2;
 
     let mut df = shared_string_frame(nrows, true, cell_len, ncols);
-    df.set_computed_column("ma_short", Column::f64(vec![1.0; nrows]), Arc::new(()), window_reach(trim_rows))
+    df.set_computed_column("ma_short", Column::f64(vec![1.0; nrows]), Arc::new(()), window_reach(trim_rows), std::sync::Arc::from("ma_short"), Default::default())
         .unwrap();
-    df.set_computed_column("ma_long", Column::f64(vec![2.0; nrows]), Arc::new(()), window_reach(full_lead))
+    df.set_computed_column("ma_long", Column::f64(vec![2.0; nrows]), Arc::new(()), window_reach(full_lead), std::sync::Arc::from("ma_long"), Default::default())
         .unwrap();
 
     // 2 * 6 >= 10 -> zero-copy shared lead, while visible row 9 is empty.
@@ -233,8 +233,8 @@ fn small_frame_lead_trim_succeeds_across_column_and_cell_writes() {
         None,
     )
     .unwrap();
-    base.set_computed_column("ma_short", Column::f64(vec![1.0; 10]), Arc::new(()), window_reach(2)).unwrap();
-    base.set_computed_column("ma_long", Column::f64(vec![2.0; 10]), Arc::new(()), window_reach(6)).unwrap();
+    base.set_computed_column("ma_short", Column::f64(vec![1.0; 10]), Arc::new(()), window_reach(2), std::sync::Arc::from("ma_short"), Default::default()).unwrap();
+    base.set_computed_column("ma_long", Column::f64(vec![2.0; 10]), Arc::new(()), window_reach(6), std::sync::Arc::from("ma_long"), Default::default()).unwrap();
 
     // set_column on ma_long trims lead from 6 to 2.
     let mut via_set = base.rows(9, 10, &NoReplay).unwrap();

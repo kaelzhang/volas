@@ -63,7 +63,7 @@ fn a_missing_mask_is_checked_and_applied_in_each_dtype() {
         Column::i32(vec![1, 2]),
         Column::bool(vec![true, true]),
         Column::str(vec!["a".into(), "b".into()]),
-        Column::datetime(vec![1, 2]),
+        Column::datetime(vec![1, 2]).unwrap(),
     ];
     for col in cols {
         let out = col.with_missing_mask(&mask).unwrap();
@@ -103,12 +103,12 @@ fn equality_compares_presence_never_a_missing_payload() {
         (Column::str_masked(vec!["a".into(), "x".into()], na(2, &[1])), Column::str_masked(vec!["a".into(), "y".into()], na(2, &[1]))),
         (Column::f64(vec![1.0, f64::NAN]), Column::f64(vec![1.0, f64::NAN])),
         (Column::f32(vec![1.0, f32::NAN]), Column::f32(vec![1.0, f32::NAN])),
-        (Column::datetime(vec![1, i64::MIN]), Column::datetime(vec![1, i64::MIN])),
+        ({ let values = vec![1, i64::MIN]; let valid = crate::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }, { let values = vec![1, i64::MIN]; let valid = crate::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }),
     ];
     for (x, y) in pairs {
         assert!(x.equals(&y), "{}", x.dtype());
     }
-    assert!(!Column::datetime(vec![1]).equals(&Column::datetime(vec![2])));
+    assert!(!Column::datetime(vec![1]).unwrap().equals(&Column::datetime(vec![2]).unwrap()));
 }
 
 #[test]
@@ -210,23 +210,23 @@ fn adopted_buffers_validate_storage_pairing_and_keep_the_allocation() {
         ));
     }
     let views = [
-        Column::from_f64_buffer(Buffer::from_vec(vec![1.0])),
-        Column::from_f32_buffer(Buffer::from_vec(vec![1.0])),
+        Column::from_f64_buffer(Buffer::from_vec(vec![1.0]), crate::Validity::dense()).unwrap(),
+        Column::from_f32_buffer(Buffer::from_vec(vec![1.0]), crate::Validity::dense()).unwrap(),
         Column::from_i64_buffer(Buffer::from_vec(vec![1]), Validity::dense()).unwrap(),
         Column::from_i32_buffer(Buffer::from_vec(vec![1]), Validity::dense()).unwrap(),
         Column::from_bool_buffer(Buffer::from_vec(vec![true]), Validity::dense()).unwrap(),
         Column::from_str_buffer(StrBuffer::from_vec(vec!["x".into()]), Validity::dense()).unwrap(),
-        Column::from_datetime_buffer(Buffer::from_vec(vec![1])),
+        Column::from_datetime_buffer(Buffer::from_vec(vec![1]), crate::Validity::dense()).unwrap(),
     ];
     for column in views {
         match column.view() {
-            ColumnView::F64(v) => assert_eq!(v[0], 1.0),
-            ColumnView::F32(v) => assert_eq!(v[0], 1.0),
+            ColumnView::F64(v, _) => assert_eq!(v[0], 1.0),
+            ColumnView::F32(v, _) => assert_eq!(v[0], 1.0),
             ColumnView::I64(v, mask) => assert_eq!((v[0], mask.null_count()), (1, 0)),
             ColumnView::I32(v, mask) => assert_eq!((v[0], mask.null_count()), (1, 0)),
             ColumnView::Bool(v, mask) => assert_eq!((v[0], mask.null_count()), (true, 0)),
             ColumnView::Str(v, mask) => assert_eq!((v.get(0), mask.null_count()), ("x", 0)),
-            ColumnView::Datetime(v) => assert_eq!(v[0], 1),
+            ColumnView::Datetime(v, _) => assert_eq!(v[0], 1),
         }
     }
 }
@@ -270,7 +270,7 @@ fn a_float64_export_reads_only_an_in_bounds_range_for_every_dtype() {
         Column::i32(vec![1, 2]),
         Column::bool(vec![true, false]),
         Column::str(vec!["a".into(), "b".into()]),
-        Column::datetime(vec![1, 2]),
+        Column::datetime(vec![1, 2]).unwrap(),
     ];
     for col in &columns {
         assert_eq!(col.export_f64(0..2, None, export::CollectF64).unwrap().len(), 2, "{}", col.dtype());

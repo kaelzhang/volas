@@ -1,4 +1,4 @@
-"""Non-finite indicator inputs have exactly the existing missing-row semantics."""
+"""Infinities participate in indicator and window evaluation."""
 
 import numpy as np
 import pandas as pd
@@ -38,12 +38,10 @@ MODES = ['plain', 'append', 'tf', 'windowed', 'windowed_tf']
 def _data(seed):
     rng = np.random.default_rng(seed)
     infinite = {k: v.copy() for k, v in BASE.items()}
-    missing = {k: v.copy() for k, v in BASE.items()}
     for k in infinite:
         rows = np.unique(np.r_[0, 129, 130, 131, 259, rng.choice(260, 8, replace=False)])
         infinite[k][rows] = rng.choice([np.inf, -np.inf], len(rows))
-        missing[k][rows] = np.nan
-    return infinite, missing
+    return infinite
 
 
 def _frame(data, a, b, directive, mode, initial=False):
@@ -61,29 +59,34 @@ def _frame(data, a, b, directive, mode, initial=False):
 @pytest.mark.parametrize('mode', MODES)
 @settings(max_examples=2, deadline=None, derandomize=True)
 @given(seed=st.integers(0, 2**16))
-def test_infinities_equal_nan_on_every_execution_path(directive, mode, seed):
-    inf, nan = _data(seed)
+def test_infinities_preserve_resume_across_execution_paths(directive, mode, seed):
+    inf = _data(seed)
     if mode == 'plain':
         a = _frame(inf, 0, 260, directive, mode)
-        b = _frame(nan, 0, 260, directive, mode)
-        assert_exact(a.exec(directive, dtype='float64'), b.exec(directive, dtype='float64'), directive)
-        assert_exact(a.exec(directive, dtype='float64'), b.exec(directive, dtype='float64'), directive + ' remembered')
+        expected = a.exec(directive, dtype='float64')
+        assert_exact(a[directive].to_numpy(dtype='float64'), expected, directive + ' cached')
+        assert_exact(a.exec(directive, dtype='float64'), expected, directive + ' remembered')
         return
     a = _frame(inf, 0, 130, directive, mode, True)
-    b = _frame(nan, 0, 130, directive, mode, True)
+    b = _frame(inf, 0, 130, directive, mode, True)
     assert_exact(a[directive].to_numpy(dtype='float64'), b[directive].to_numpy(dtype='float64'), directive + ' seed')
-    full = _frame(nan, 0, 130, directive, 'plain').exec(directive, dtype='float64')
+    full = _frame(inf, 0, 130, directive, 'plain').exec(directive, dtype='float64')
     assert_exact(b[directive].to_numpy(dtype='float64'), full[-len(b):], directive + ' seed/full')
     start = 130
     for end in [131, 134, 135, 160, 200, 260]:
         a.append(_frame(inf, start, end, directive, mode))
-        b.append(_frame(nan, start, end, directive, mode))
+        for row in range(start, end):
+            b.append(_frame(inf, row, row + 1, directive, mode))
         assert_exact(a[directive].to_numpy(dtype='float64'), b[directive].to_numpy(dtype='float64'), f'{directive} {mode} @{end}')
-        full = _frame(nan, 0, end, directive, 'plain').exec(directive, dtype='float64')
+        original = _frame(inf, 0, end, directive, 'plain')
+        full = original.exec(directive, dtype='float64')
         assert_exact(a[directive].to_numpy(dtype='float64'), full[-len(a):], f'{directive} {mode}/full @{end}')
+        expected_na = [value is volas.NA for value in original.exec(directive, dtype='object')[-len(a):]]
+        assert a[directive].isna().to_list() == expected_na
+        assert b[directive].isna().to_list() == expected_na
         if 'tf' in mode:
             a.append(_frame(inf, end - 1, end, directive, mode))
-            b.append(_frame(nan, end - 1, end, directive, mode))
+            b.append(_frame(inf, end - 1, end, directive, mode))
             assert_exact(a[directive].to_numpy(dtype='float64'), full[-len(a):], directive + ' forming/full')
             assert_exact(a[directive].to_numpy(dtype='float64'), b[directive].to_numpy(dtype='float64'), directive + ' forming')
         start = end
@@ -103,7 +106,7 @@ def _reduce(window, method, other):
                          + [('ewm', m) for m in EWM_METHODS])
 @settings(max_examples=3, deadline=None, derandomize=True)
 @given(seed=st.integers(0, 2**16))
-def test_window_infinities_equal_nan_and_pandas(family, method, seed):
+def test_windows_with_na_match_pandas(family, method, seed):
     assert pd.__version__ == '3.0.3'
     rng = np.random.default_rng(seed)
     x = rng.integers(-8, 9, 40).astype(float)
@@ -116,19 +119,10 @@ def test_window_infinities_equal_nan_and_pandas(family, method, seed):
             opts = dict(window=7, min_periods=min_periods, center=center) if family == 'rolling' else dict(min_periods=min_periods)
             if family == 'ewm':
                 opts.update(alpha=0.3, adjust=True, ignore_na=False)
-            series = [volas.DataFrame({'x': z})['x'] for z in [x, y, xn, yn]]
-            a, b, c, d = series
+            a, b = [volas.DataFrame({'x': np.ma.array(z, mask=~np.isfinite(z))})['x'] for z in [x, y]]
             got = _reduce(getattr(a, family)(**opts), method, b).to_numpy(dtype='float64')
-            clean = _reduce(getattr(c, family)(**opts), method, d).to_numpy(dtype='float64')
-            assert_exact(got, clean, f'{family}.{method}')
-            p, q, pn, qn = [pd.Series(z) for z in [x, y, xn, yn]]
-            oracle = _reduce(getattr(p, family)(**opts), method, q).to_numpy()
+            pn, qn = [pd.Series(z) for z in [xn, yn]]
             normalized = _reduce(getattr(pn, family)(**opts), method, qn).to_numpy()
-            # pandas count builds a notna mask before preparing window values, so it
-            # counts infinities. sem inherits that denominator via std/sqrt(count).
-            # The unified rule excludes infinities in both methods.
-            if method not in ['count', 'sem']:
-                assert_exact(oracle, normalized, f'pandas {family}.{method}')
             if family == 'rolling' and method == 'rank' and center:
                 # pandas's documented clipped-tail rank bug keeps departed rows.
                 # Check every clipped window independently, and retain the pandas
@@ -148,17 +142,34 @@ def test_window_infinities_equal_nan_and_pandas(family, method, seed):
 
 @pytest.mark.parametrize('bad', [np.inf, -np.inf])
 def test_ema_continues_from_the_last_complete_row(bad):
-    got = volas.DataFrame({'close': [1., bad, 3., 4., 5.]}).exec('ema:3')
+    values = np.ma.array([1., bad, 3., 4., 5.], mask=[False, True, False, False, False])
+    got = volas.DataFrame({'close': values}).exec('ema:3')
     want = np.full(5, np.nan)
     want[[0, 2, 3, 4]] = volas.DataFrame({'close': [1., 3., 4., 5.]}).exec('ema:3')
     assert want[3] == 8. / 3. and np.isfinite(want[3:]).all()
     assert_exact(got, want)
 
 
-def test_directive_elements_treat_infinite_inputs_as_missing():
+def test_directive_elements_preserve_ieee_infinities():
     df = volas.DataFrame({'close': [np.inf, -np.inf, 3.], 'open': [1., 1., 1.]})
-    assert_exact(df.exec('close * 2'), np.array([np.nan, np.nan, 6.]))
-    assert_exact(df.exec('close > open', dtype='float64'), np.array([np.nan, np.nan, 1.]))
+    assert_exact(df.exec('close * 2'), np.array([np.inf, -np.inf, 6.]))
+    assert_exact(df.exec('close > open', dtype='float64'), np.array([1., 0., 1.]))
+    assert df['close'].notna().to_list() == [True, True, True]
+    assert df['close'].isnan().to_list() == [False, False, False]
+    assert df['close'].isfinite().to_list() == [False, False, True]
+    result = df['close - close']
+    assert result.notna().to_list() == [True, True, True]
+    assert result.isnan().to_list() == [True, True, False]
+    assert df['close'].rolling(2).count().to_list()[1:] == [2, 2]
+
+
+def test_mixed_infinities_leave_a_position_window():
+    df = volas.DataFrame({'close': [1., np.inf, -np.inf, 4., 5.]})
+    mean = df['close'].rolling(2).mean()
+    assert mean.iloc[0] is volas.NA
+    assert mean.iloc[1] == np.inf and mean.iloc[3] == -np.inf
+    assert mean.notna().iloc[2] and np.isnan(mean.iloc[2])
+    assert mean.iloc[4] == 4.5
 
 
 @pytest.mark.parametrize('dtype', ['float32', 'float64'])
@@ -169,9 +180,11 @@ def test_remembered_input_facts_follow_infinity_writes(dtype, bad):
     clean = df.exec('ema:3')
     assert_exact(df.exec('ema:3'), clean)
     df.iloc[8, 0] = bad
-    x[8] = np.nan
+    x[8] = bad
     want = volas.DataFrame({'close': x}).exec('ema:3')
     assert_exact(df.exec('ema:3'), want)
+    assert df['close'].iloc[8] == bad
+    assert df['close'].notna().iloc[8] and not df['close'].isfinite().iloc[8]
     assert_exact(df.exec('ema:3'), want)
     df.iloc[8, 0] = 18.
     assert_exact(df.exec('ema:3'), clean)

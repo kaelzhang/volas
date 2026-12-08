@@ -30,7 +30,9 @@ pub(crate) fn project_with(
 ) -> f64 {
     let mut bounded = Csum::default();
     for (value, weight) in terms.clone() {
-        if !complete && !value.is_finite() { return f64::NAN; }
+        if !complete && !value.is_finite() {
+            return terms.fold(0.0, |sum, (value, weight)| sum + value * weight) / divisor;
+        }
         bounded.add_prod(value, weight);
         if !bounded.is_exact() { break; }
     }
@@ -38,9 +40,9 @@ pub(crate) fn project_with(
         return bounded.mean(divisor);
     }
     let mut numerator = WideSum::default();
-    match add_terms(&mut numerator, terms) {
+    match add_terms(&mut numerator, terms.clone()) {
         Some(()) => numerator.divided_by(Wide::of(divisor)),
-        None => f64::NAN,
+        None => terms.fold(0.0, |sum, (value, weight)| sum + value * weight) / divisor,
     }
 }
 }
@@ -281,7 +283,275 @@ impl Dyadic {
         let rounded = q + u64::from(remainder.cmp(&unit).is_gt() || (remainder == unit && q & 1 != 0));
         f64::from_bits(sign | (((shift as u64) << 52) + rounded))
     }
+
+    fn round_wide(&self, divisor: &Divisor) -> Wide {
+        let magnitude = wide_integer_ratio(self.magnitude, divisor.shifted(0), -1074);
+        if self.negative { -magnitude } else { magnitude }
+    }
 }
+
+pub(crate) fn mixed_average_difference(
+    fast: (f64, Option<(crate::resume::exact_average::Numerator, [usize; 2])>),
+    slow: (f64, Option<(crate::resume::exact_average::Numerator, [usize; 2])>),
+) -> (f64, Wide) {
+    let integer = |(rounded, exact): (f64, Option<(crate::resume::exact_average::Numerator, [usize; 2])>)| {
+        if let Some((numerator, factors)) = exact {
+            let (negative, magnitude) = numerator.magnitude();
+            let mut divisor = Divisor::from_word(factors[0] as u64);
+            divisor.mul_word(factors[1] as u64);
+            Some((Dyadic::new(Uint(magnitude).shifted(0), negative), divisor))
+        } else if rounded.is_finite() {
+            let mut numerator = Dyadic::ZERO;
+            numerator.add_product(rounded, &Coeff::ONE);
+            Some((numerator, Divisor::ONE))
+        } else {
+            None
+        }
+    };
+    let (Some((a, a_divisor)), Some((b, b_divisor))) = (integer(fast), integer(slow)) else {
+        return (fast.0 - slow.0, Wide::of(0.0));
+    };
+    let mut numerator = a.scaled(&b_divisor.shifted(0), false);
+    numerator.add(&b.scaled(&a_divisor.shifted(0), true));
+    let divisor = a_divisor.mul(&b_divisor);
+    let rounded = numerator.round(&divisor);
+    let residual = if rounded.is_finite() {
+        numerator.add_product(-rounded, &Coeff::new(divisor, false));
+        numerator.round_wide(&divisor)
+    } else {
+        Wide::of(0.0)
+    };
+    (rounded, residual)
+}
+
+/// Recover an integer-weighted window's exact quotient without heap storage.
+pub(crate) fn exact_linear_window(
+    rows: impl Iterator<Item = (f64, usize)>, factors: [usize; 2],
+) -> f64 {
+    let mut sum = Dyadic::ZERO;
+    let mut special = 0.0;
+    for (value, weight) in rows {
+        if value.is_finite() {
+            sum.add_product(value, &Coeff::new(Uint::from_word(weight as u64), false));
+        } else if weight != 0 {
+            special += value;
+        }
+    }
+    if !special.is_finite() { return special; }
+    let mut divisor = Divisor::from_word(factors[0] as u64);
+    divisor.mul_word(factors[1] as u64);
+    sum.round(&divisor)
+}
+
+
+// A product of two prices occupies at most 4196 bits in squared subnormal
+// units. The centered numerator multiplies by the count twice.
+const MOMENT_WORDS: usize = (4196 + 2 * usize::BITS as usize + 64).div_ceil(64);
+type Moment = Int<MOMENT_WORDS>;
+
+fn accumulate_product(total: &mut Moment, x: f64, y: f64) {
+    let parts = |value: f64| {
+        debug_assert!(value.is_finite());
+        let bits = value.to_bits();
+        let exponent = (bits >> 52) as usize & 0x7ff;
+        let mantissa = (bits & ((1 << 52) - 1)) | (u64::from(exponent != 0) << 52);
+        (u128::from(mantissa), exponent.saturating_sub(1))
+    };
+    let (x_mantissa, x_shift) = parts(x);
+    let (y_mantissa, y_shift) = parts(y);
+    let product = Uint::<2>::from_double_word(x_mantissa * y_mantissa);
+    total.add(&Moment::new(product.shifted(x_shift + y_shift), x.is_sign_negative() != y.is_sign_negative()));
+}
+
+fn center_product(mut total: Moment, x: Dyadic, y: Dyadic, count: usize) -> Wide {
+    total.magnitude.mul_word(count as u64);
+    let xm: Uint<MOMENT_WORDS> = x.magnitude.shifted(0);
+    let ym: Uint<MOMENT_WORDS> = y.magnitude.shifted(0);
+    total.add(&Moment::new(xm.mul(&ym), x.negative == y.negative));
+    let value = wide_ratio(total.magnitude, 1, -2148);
+    if total.negative { -value } else { value }
+}
+
+/// Recover the exact first and second moments of finite binary64 prices.
+#[cold]
+pub(crate) fn exact_window_moment(rows: impl Iterator<Item = f64>, count: usize) -> (Wide, Wide) {
+    let mut sum = Dyadic::ZERO;
+    let mut squared = Moment::ZERO;
+    for value in rows {
+        sum.add_product(value, &Coeff::ONE);
+        accumulate_product(&mut squared, value, value);
+    }
+    let mean = wide_ratio(sum.magnitude, count as u64, -1074);
+    (if sum.negative { -mean } else { mean }, center_product(squared, sum, sum, count))
+}
+
+#[cold]
+pub(crate) fn exact_pair_moments<const CORRELATION: bool>(
+    rows: impl Iterator<Item = (f64, f64)>, count: usize,
+) -> [Wide; 3] {
+    let [mut x, mut y] = [Dyadic::ZERO; 2];
+    let [mut xx, mut yy, mut xy] = [Moment::ZERO; 3];
+    for (a, b) in rows {
+        x.add_product(a, &Coeff::ONE);
+        y.add_product(b, &Coeff::ONE);
+        accumulate_product(&mut xy, a, b);
+        if CORRELATION {
+            accumulate_product(&mut xx, a, a);
+            accumulate_product(&mut yy, b, b);
+        }
+    }
+    if CORRELATION {
+        [center_product(xx, x, x, count), center_product(yy, y, y, count), center_product(xy, x, y, count)]
+    } else {
+        [Wide::of(0.0), Wide::of(0.0), center_product(xy, x, y, count)]
+    }
+}
+
+// A fourth power needs fewer than 8392 bits in subnormal units. The
+// centered polynomial can contain three further factors of the count.
+const POWER_WORDS: usize = (8392 + 4 * usize::BITS as usize + 8).div_ceil(64);
+
+#[derive(Default, PartialEq, Eq)]
+pub(crate) struct PowerSums {
+    first: Int<POWER_WORDS>,
+    second: Int<POWER_WORDS>,
+    third: Int<POWER_WORDS>,
+    fourth: Int<POWER_WORDS>,
+}
+
+impl<const N: usize> Default for Int<N> {
+    fn default() -> Self { Self::ZERO }
+}
+
+impl PowerSums {
+    fn words_for(degree: usize) -> usize {
+        (2098 * degree + usize::BITS as usize).div_ceil(64)
+    }
+
+    pub(crate) fn word_len(kurtosis: bool) -> usize {
+        (1..=3 + usize::from(kurtosis)).map(|degree| 1 + 2 * Self::words_for(degree)).sum()
+    }
+
+    pub(crate) fn update(&mut self, value: f64, enter: bool, kurtosis: bool) {
+        let bits = value.to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as usize;
+        let mantissa = (bits & ((1 << 52) - 1)) | (u64::from(exponent != 0) << 52);
+        if mantissa == 0 { return; }
+        let shift = exponent.saturating_sub(1);
+        let mut power = Uint::<4>::ONE;
+        for (i, total) in [&mut self.first, &mut self.second, &mut self.third, &mut self.fourth]
+            .into_iter().take(3 + usize::from(kurtosis)).enumerate()
+        {
+            power.mul_word(mantissa);
+            let degree = i + 1;
+            let negative = (degree % 2 == 1 && value.is_sign_negative()) != !enter;
+            total.add(&Int::new(power.shifted(shift * degree), negative));
+        }
+    }
+
+    pub(crate) fn read(words: crate::resume::Words<'_>, kurtosis: bool) -> Option<Self> {
+        let mut sums = Self::default();
+        let mut offset = 0;
+        for (i, total) in [&mut sums.first, &mut sums.second, &mut sums.third, &mut sums.fourth]
+            .into_iter().take(3 + usize::from(kurtosis)).enumerate()
+        {
+            let sign = crate::resume::read_u32(words.get(offset))?;
+            offset += 1;
+            if sign > 1 { return None; }
+            for word in &mut total.magnitude.0[..Self::words_for(i + 1)] {
+                *word = u64::from(crate::resume::read_u32(words.get(offset))?)
+                    | (u64::from(crate::resume::read_u32(words.get(offset + 1))?) << 32);
+                offset += 2;
+            }
+            total.negative = sign != 0;
+            if total.negative && total.magnitude == Uint::ZERO { return None; }
+        }
+        Some(sums)
+    }
+
+    pub(crate) fn write(&self, mut words: &mut [f64], kurtosis: bool) {
+        for (i, total) in [&self.first, &self.second, &self.third, &self.fourth]
+            .into_iter().take(3 + usize::from(kurtosis)).enumerate()
+        {
+            let (part, rest) = words.split_at_mut(1 + 2 * Self::words_for(i + 1));
+            part[0] = f64::from(u8::from(total.negative));
+            for (word, pair) in total.magnitude.0.iter().zip(part[1..].chunks_exact_mut(2)) {
+                pair.copy_from_slice(&[f64::from(*word as u32), f64::from((*word >> 32) as u32)]);
+            }
+            words = rest;
+        }
+    }
+
+    pub(crate) fn project(&self, count: usize, kurtosis: bool) -> f64 {
+        let n = Uint::from_word(count as u64);
+        let second = self.second.scaled(&n, false);
+        let first_squared = self.first.magnitude.mul(&self.first.magnitude);
+        let mut centered = second;
+        centered.add(&Int::new(first_squared, true));
+        if centered.magnitude == Uint::ZERO { return if kurtosis { -3.0 } else { 0.0 }; }
+        let nf = count as f64;
+        let variance = wide_ratio(centered.magnitude, count as u64, -2148) / Wide::of(nf);
+
+        if !kurtosis {
+            let mut third = self.third.scaled(&n.mul(&n), false);
+            let mut inner = second.scaled(&Uint::from_word(3), false);
+            inner.add(&Int::new(first_squared, true).scaled(&Uint::from_word(2), false));
+            third.add(&self.first.scaled(&inner.magnitude, !inner.negative));
+            // Keep the integer cube exact until the statistic applies its bias
+            // correction and divides by the variance in the same scale.
+            let mut cube = volas_numeric::wide::WideSum::default();
+            for (i, &word) in third.magnitude.0.iter().enumerate() {
+                let sign = if third.negative { -1.0 } else { 1.0 };
+                let units = -3222 + 64 * i as i64;
+                cube.add_bounded(Wide::new(sign * f64::from(word as u32), units));
+                cube.add_bounded(Wide::new(sign * f64::from((word >> 32) as u32), units + 32));
+            }
+            return volas_numeric::moments::read_wide_skew(variance, cube, count);
+        }
+
+        let n2 = n.mul(&n);
+        let mut inner = second.scaled(&Uint::from_word(6), false);
+        inner.add(&Int::new(first_squared, true).scaled(&Uint::from_word(3), false));
+        let mut middle = self.third.scaled(&n2, false).scaled(&Uint::from_word(4), false);
+        middle.add(&self.first.scaled(&inner.magnitude, !inner.negative));
+        let mut fourth = self.fourth.scaled(&n2.mul(&n), false);
+        fourth.add(&self.first.scaled(&middle.magnitude, !middle.negative));
+        let nw = Wide::of(nf);
+        let higher = wide_ratio(fourth.magnitude, count as u64, -4296) / nw / nw / nw;
+        let (v, exponent) = variance.parts();
+        let m2 = if exponent & 1 == 0 { v } else { v * 2.0 };
+        volas_numeric::window::read_kurt(nf, m2, higher.at(exponent.div_euclid(2) * 4))
+    }
+}
+
+/// Round an integer quotient to one normalized significand before applying
+/// its binary exponent, even when its projected float is out of range.
+fn wide_ratio<const N: usize>(numerator: Uint<N>, divisor: u64, units: i64) -> Wide {
+    wide_integer_ratio(numerator, Uint::from_word(divisor), units)
+}
+
+fn wide_integer_ratio<const N: usize>(numerator: Uint<N>, denominator: Uint<N>, units: i64) -> Wide {
+    if numerator == Uint::ZERO { return Wide::of(0.0); }
+    let mut power = numerator.bits() as i64 - denominator.bits() as i64;
+    let above = if power >= 0 {
+        numerator.cmp(&denominator.shifted(power as usize)).is_ge()
+    } else {
+        numerator.shifted::<N>((-power) as usize).cmp(&denominator).is_ge()
+    };
+    if !above { power -= 1; }
+    let shift = 52 - power;
+    let (scaled, unit) = if shift >= 0 {
+        (numerator.shifted(shift as usize), denominator)
+    } else {
+        (numerator, denominator.shifted((-shift) as usize))
+    };
+    let (quotient, mut remainder) = scaled.div_rem(unit);
+    remainder.mul_word(2);
+    let value = quotient.0[0];
+    let rounded = value + u64::from(remainder.cmp(&unit).is_gt() || (remainder == unit && value & 1 != 0));
+    Wide::new(rounded as f64, units - shift)
+}
+
 
 #[derive(Clone, Copy)]
 struct Tap {
@@ -550,7 +820,7 @@ impl Checkpoint {
     }
 
     #[inline(always)]
-    fn project(&self, composition: &FiniteComposition, row: usize) -> f64 {
+    fn project(&self, composition: &LinearComposition, row: usize) -> f64 {
         if self.bad != 0 || row < composition.lookback { return f64::NAN; }
         match &self.sums {
             Sums::Narrow(sums) => {
@@ -564,6 +834,14 @@ impl Checkpoint {
             }
             Sums::Wide(sums) => sums[0].round(&composition.divisor),
         }
+    }
+
+    fn wide_mean(&self, composition: &LinearComposition) -> Wide {
+        let exact = match &self.sums {
+            Sums::Narrow(sums) => Dyadic::from_sum(sums[0]),
+            Sums::Wide(sums) => sums[0],
+        };
+        exact.round_wide(&composition.divisor)
     }
 
     fn write(&self, next: &mut [f64], order: usize) {
@@ -651,7 +929,15 @@ fn certify_quotient(hi: f64, lo: f64, divisor: f64) -> Option<f64> {
 /// Exact finite convolution and the checkpoint layout used to continue it.
 /// The raw source callback uses slots in source order and absolute row positions.
 #[doc(hidden)]
+#[derive(Clone)]
 pub struct FiniteComposition {
+    parameters: [usize; 9],
+    first: LinearComposition,
+    base: Option<LinearComposition>,
+}
+
+#[derive(Clone)]
+struct LinearComposition {
     numerator: Polynomial,
     divisor: Divisor,
     narrow_divisor: Option<f64>,
@@ -662,16 +948,24 @@ pub struct FiniteComposition {
 }
 
 impl FiniteComposition {
-    fn new(mut kernel: Kernel, sources: usize) -> Option<Self> {
-        kernel.reduce();
-        kernel.lookback.checked_add(kernel.order)?;
-        let incoming = std::array::from_fn(|i| {
-            if i < kernel.order { kernel.numerator.coefficient(i, kernel.order - i) } else { Coeff::ZERO }
-        });
+    fn new(kernel: Kernel, sources: usize, parameters: [usize; 9]) -> Option<Self> {
         Some(Self {
-            numerator: kernel.numerator, divisor: kernel.divisor, narrow_divisor: kernel.divisor.narrow(),
-            incoming, order: kernel.order, lookback: kernel.lookback, sources,
+            parameters,
+            first: LinearComposition::new(kernel, sources)?,
+            base: None,
         })
+    }
+
+    /// Two finite averages and their percentage difference. A one-row fast
+    /// average supplies the original value for BIAS.
+    pub fn percentage(fast: MaStage, slow: MaStage) -> Option<Self> {
+        let (fast_kind, fast_period) = fast.finite_parts()?;
+        let (slow_kind, slow_period) = slow.finite_parts()?;
+        let mut composition = Self::new(Kernel::average(fast_kind, fast_period)?, 1, [
+            6, fast_period, fast.parameters().1, slow_period, slow.parameters().1, 0, 0, 0, 0,
+        ])?;
+        composition.base = Some(LinearComposition::new(Kernel::average(slow_kind, slow_period)?, 1)?);
+        Some(composition)
     }
 
     /// Compose the two averages and, when supplied, a signal or histogram.
@@ -686,43 +980,77 @@ impl FiniteComposition {
             None => Kernel::identity(),
         };
         let outer = if histogram { Kernel::identity().combine(outer, true)? } else { outer };
-        Self::new(legs.convolve(outer)?, 1)
+        let (fp, fm) = fast.parameters();
+        let (sp, sm) = slow.parameters();
+        let (op, om) = smooth.map_or((0, 0), MaStage::parameters);
+        Self::new(legs.convolve(outer)?, 1, [1, fp, fm, sp, sm, op, om, usize::from(histogram), 0])
     }
 
-    pub(super) fn hma(half: usize, full: usize, outer: usize) -> Option<Self> {
+    /// The exact finite Hull moving average.
+    pub fn hma(period: usize) -> Option<Self> {
+        if period == 1 {
+            return Self::new(Kernel::identity(), 1, [2, 1, 1, 1, 0, 0, 0, 0, 0]);
+        }
+        let (half, full, outer) = (period / 2, period, (period as f64).sqrt().round() as usize);
         let wma = |period| Kernel::average(FiniteKind::Wma, period);
         let mut fast = wma(half)?;
         for tap in &mut fast.numerator.taps[..fast.numerator.len] {
             tap.weight.magnitude.mul_word(2);
         }
-        Self::new(fast.combine(wma(full)?, true)?.convolve(wma(outer)?)?, 1)
+        Self::new(fast.combine(wma(full)?, true)?.convolve(wma(outer)?)?, 1, [2, half, full, outer, 0, 0, 0, 0, 0])
     }
 
-    pub(super) fn bbi([a, b, c, d]: [usize; 4]) -> Option<Self> {
+    /// Average of four finite simple moving averages.
+    pub fn bbi([a, b, c, d]: [usize; 4]) -> Option<Self> {
         let sma = |period| Kernel::average(FiniteKind::Sma, period);
         let mut combined = sma(a)?.combine(sma(b)?, false)?.combine(sma(c)?, false)?.combine(sma(d)?, false)?;
         combined.divisor.mul_word(4);
-        Self::new(combined, 1)
+        Self::new(combined, 1, [3, a, b, c, d, 0, 0, 0, 0])
     }
 
-    pub(in crate::raw::indicators) fn dkx(outer: Option<usize>) -> Option<Self> {
+    /// DKX over the close, low, open and high slots in that order.
+    pub fn dkx(outer: Option<usize>) -> Option<Self> {
         let mut kernel = Kernel::average(FiniteKind::Wma, 20)?;
         if let Some(outer) = outer {
             kernel = kernel.convolve(Kernel::average(FiniteKind::Sma, outer)?)?;
         }
         kernel.divisor.mul_word(6);
-        Self::new(kernel, 4)
+        Self::new(kernel, 4, [4, outer.unwrap_or(0), 0, 0, 0, 0, 0, 0, 0])
     }
 
     pub(super) fn trima(period: usize) -> Option<Self> {
-        Self::new(Kernel::average(FiniteKind::Trima, period)?, 1)
+        Self::new(Kernel::average(FiniteKind::Trima, period)?, 1, [5, period, 0, 0, 0, 0, 0, 0, 0])
     }
 
+    pub(crate) fn parameters(&self) -> [usize; 9] { self.parameters }
+    pub(crate) fn inputs(&self) -> usize { self.first.sources }
+    pub(crate) const MAX_WORDS: usize = 2 * (HEADER + ORDER * WIDE_WORDS);
+
     /// Number of rows before the first full window.
-    pub fn lookback(&self) -> usize { self.lookback }
+    pub fn lookback(&self) -> usize {
+        self.first.lookback.max(self.base.as_ref().map_or(0, |base| base.lookback))
+    }
 
     /// Fixed checkpoint width in f64 words, including space for promotion.
-    pub fn state_words(&self) -> usize { HEADER + self.order * WIDE_WORDS }
+    pub fn state_words(&self) -> usize {
+        self.first.state_words() + self.base.as_ref().map_or(0, LinearComposition::state_words)
+    }
+}
+
+impl LinearComposition {
+    fn new(mut kernel: Kernel, sources: usize) -> Option<Self> {
+        kernel.reduce();
+        kernel.lookback.checked_add(kernel.order)?;
+        let incoming = std::array::from_fn(|i| {
+            if i < kernel.order { kernel.numerator.coefficient(i, kernel.order - i) } else { Coeff::ZERO }
+        });
+        Some(Self {
+            numerator: kernel.numerator, divisor: kernel.divisor, narrow_divisor: kernel.divisor.narrow(),
+            incoming, order: kernel.order, lookback: kernel.lookback, sources,
+        })
+    }
+
+    fn state_words(&self) -> usize { HEADER + self.order * WIDE_WORDS }
 
     fn read(&self, row: usize, at: &impl Fn(usize, usize) -> Option<f64>) -> Option<[f64; 4]> {
         count_work(self.sources, 0, 0);
@@ -771,7 +1099,7 @@ impl FiniteComposition {
     fn advance(&self, row: usize, at: &impl Fn(usize, usize) -> Option<f64>, state: &mut Checkpoint) -> Option<f64> {
         volas_numeric::fma_dispatch! {
             fn advance_projection[A: Fn(usize, usize) -> Option<f64>]::[A](
-                composition: &FiniteComposition, row: usize, at: &A, state: &mut Checkpoint,
+                composition: &LinearComposition, row: usize, at: &A, state: &mut Checkpoint,
             ) -> Option<f64> {
                 state.end = row.checked_add(1)?;
                 state.shift(composition.order);
@@ -808,13 +1136,81 @@ impl FiniteComposition {
         advance_projection(self, row, at, state)
     }
 
+    /// Project IEEE infinities using the nonzero coefficients of this window.
+    /// Finite contributions do not alter an infinite result.
+    fn project_infinities(&self, row: usize, at: &impl Fn(usize, usize) -> Option<f64>) -> Option<f64> {
+        let first = row.checked_sub(self.lookback)?;
+        let mut signs = 0;
+        for i in first..=row {
+            let coefficient = self.numerator.coefficient(row - i, self.order);
+            if coefficient == Coeff::ZERO { continue; }
+            for slot in 0..self.sources {
+                let value = at(slot, i)?;
+                if value.is_nan() { return Some(f64::NAN); }
+                if value.is_infinite() {
+                    signs |= if value.is_sign_negative() != coefficient.negative { 2 } else { 1 };
+                }
+            }
+        }
+        match signs {
+            0 => self.cold(row, at).map(|(_, value)| value),
+            1 => Some(f64::INFINITY),
+            2 => Some(f64::NEG_INFINITY),
+            _ => Some(f64::NAN),
+        }
+    }
+}
+
+impl FiniteComposition {
+    pub(crate) fn project_infinities(&self, row: usize, at: impl Fn(usize, usize) -> Option<f64>) -> Option<f64> {
+        let fast = self.first.project_infinities(row, &at)?;
+        match &self.base {
+            Some(base) => Some(super::percent_oscillator::<false>(fast, base.project_infinities(row, &at)?)),
+            None => Some(fast),
+        }
+    }
+
+    fn cold(&self, row: usize, at: &impl Fn(usize, usize) -> Option<f64>) -> Option<(Checkpoint, Option<Checkpoint>, f64)> {
+        let (first, fast) = self.first.cold(row, at)?;
+        if let Some(base) = &self.base {
+            let (second, slow) = base.cold(row, at)?;
+            let value = self.percentage_value(base, &first, &second, fast, slow);
+            Some((first, Some(second), value))
+        } else {
+            Some((first, None, fast))
+        }
+    }
+
+    fn percentage_value(
+        &self, base: &LinearComposition, first: &Checkpoint, second: &Checkpoint, fast: f64, slow: f64,
+    ) -> f64 {
+        let threshold = volas_numeric::ieee::MOMENT_LOWEST;
+        if !fast.is_nan() && !slow.is_nan()
+            && (fast.is_infinite() || slow.is_infinite() || fast.abs() < threshold || slow.abs() < threshold)
+        {
+            let fast = first.wide_mean(&self.first);
+            let slow = second.wide_mean(base);
+            if slow.is_zero() { return 0.0; }
+            return ((fast.combine(slow, |a, b| a - b) / slow) * Wide::of(100.0)).value();
+        }
+        super::percent_oscillator::<false>(fast, slow)
+    }
+
+    fn write(&self, first: &Checkpoint, second: Option<&Checkpoint>, words: &mut [f64]) {
+        let (first_words, base_words) = words.split_at_mut(self.first.state_words());
+        first.write(first_words, self.first.order);
+        if let Some(base) = &self.base {
+            second.expect("percentage has both activities").write(base_words, base.order);
+        }
+    }
+
     /// Rebuild the state through `row` from the original support.
     pub fn seed(
         &self, row: usize, at: impl Fn(usize, usize) -> Option<f64>, next: &mut [f64],
     ) -> Result<Option<f64>> {
         if next.len() != self.state_words() { return Ok(None); }
-        let Some((state, value)) = self.cold(row, &at) else { return Ok(None); };
-        state.write(next, self.order);
+        let Some((first, base, value)) = self.cold(row, &at) else { return Ok(None); };
+        self.write(&first, base.as_ref(), next);
         Ok(Some(value))
     }
 
@@ -829,34 +1225,54 @@ impl FiniteComposition {
         &self, row: usize, at: impl Fn(usize, usize) -> Option<f64>, previous: &[f64], next: &mut [f64], rebased: bool,
     ) -> Option<f64> {
         if next.len() != self.state_words() || previous.len() != next.len() { return None; }
-        let mut state = Checkpoint::read(previous, self.order, self.lookback)?;
+        let (first_words, base_words) = previous.split_at(self.first.state_words());
+        let mut state = Checkpoint::read(first_words, self.first.order, self.first.lookback)?;
         let end = state.end;
         let offset = end.checked_sub(row)?;
-        if offset != 0 && (!rebased || row <= self.lookback) { return None; }
-        let value = self.advance(end, &|slot, source| at(slot, source.checked_sub(offset)?), &mut state)?;
-        state.write(next, self.order);
+        if offset != 0 && (!rebased || row <= self.lookback()) { return None; }
+        let read = |slot, source: usize| at(slot, source.checked_sub(offset)?);
+        let fast = self.first.advance(end, &read, &mut state)?;
+        let (value, second) = if let Some(base) = &self.base {
+            let mut second = Checkpoint::read(base_words, base.order, base.lookback)?;
+            if second.end != end { return None; }
+            let slow = base.advance(end, &read, &mut second)?;
+            (self.percentage_value(base, &state, &second, fast, slow), Some(second))
+        } else {
+            (fast, None)
+        };
+        self.write(&state, second.as_ref(), next);
         Some(value)
     }
 
-    pub(in crate::raw::indicators) fn series<S: crate::pass::StateSink>(
+    pub(crate) fn series<S: crate::pass::StateSink>(
         &self, rows: usize, at: impl Fn(usize, usize) -> Option<f64>, states: &mut S,
     ) -> Vec<f64> {
         states.fused(rows, |states| {
             let Some(mut values) = states.output(rows, f64::NAN) else { return Vec::new(); };
             let mut state = Checkpoint::empty();
+            let mut second = self.base.as_ref().map(|_| Checkpoint::empty());
             let mut capture = if S::CAPTURE { states.next_end(1.min(rows), rows) } else { 0 };
             for (row, out) in values.iter_mut().enumerate() {
-                let Some(value) = self.advance(row, &at, &mut state) else {
+                let Some(fast) = self.first.advance(row, &at, &mut state) else {
                     states.allocation_failed(volas_core::VolasError::Value("finite composition source is incomplete".into()));
                     return Vec::new();
                 };
-                *out = value;
+                *out = match (&self.base, &mut second) {
+                    (Some(base), Some(second)) => {
+                        let Some(slow) = base.advance(row, &at, second) else {
+                            states.allocation_failed(volas_core::VolasError::Value("finite composition source is incomplete".into()));
+                            return Vec::new();
+                        };
+                        self.percentage_value(base, &state, second, fast, slow)
+                    }
+                    _ => fast,
+                };
                 if S::CAPTURE && row + 1 == capture {
                     let width = self.state_words();
                     states.record_sized(row, rows, width, |words| {
                         let start = words.len();
                         words.resize(start + width, 0.0);
-                        state.write(&mut words[start..], self.order);
+                        self.write(&state, second.as_ref(), &mut words[start..]);
                     });
                     if capture < rows { capture = states.next_end(capture + 1, rows); }
                 }
@@ -866,8 +1282,8 @@ impl FiniteComposition {
     }
 
     pub(super) fn value(&self, row: usize, at: impl Fn(usize, usize) -> Option<f64>) -> Option<f64> {
-        if row < self.lookback { return Some(f64::NAN); }
-        self.cold(row, &at).map(|(_, value)| value)
+        if row < self.lookback() { return Some(f64::NAN); }
+        self.cold(row, &at).map(|(_, _, value)| value)
     }
 
     pub(in crate::raw::indicators) fn capture(&self, rows: usize, at: impl Fn(usize, usize) -> Option<f64>) -> Option<Vec<f64>> {
@@ -887,7 +1303,12 @@ impl FiniteComposition {
     /// Validate the payload of a finite projection checkpoint.
     #[doc(hidden)]
     pub fn admits(&self, state: &[f64]) -> bool {
-        Checkpoint::read(state, self.order, self.lookback).is_some()
+        if state.len() != self.state_words() { return false; }
+        let (first_words, base_words) = state.split_at(self.first.state_words());
+        let Some(first) = Checkpoint::read(first_words, self.first.order, self.first.lookback) else { return false; };
+        self.base.as_ref().is_none_or(|base| {
+            Checkpoint::read(base_words, base.order, base.lookback).is_some_and(|base| base.end == first.end)
+        })
     }
 }
 

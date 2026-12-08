@@ -10,25 +10,25 @@ use crate::VolasError;
 
 #[derive(Clone, Copy)]
 pub enum Keep<'a> {
-    Condition { values: &'a [bool], keep_on_true: bool },
+    Condition { values: &'a Column, keep_on_true: bool },
     ValidOrBeyondLimit { limit: Option<usize> },
 }
 
 impl<'a> Keep<'a> {
     /// Visit rows in order. Only missing cells consume the fill limit.
-    pub fn predicate(self, source: &'a Column) -> impl FnMut(usize) -> bool + 'a {
+    fn predicate(self, source: &'a Column) -> impl FnMut(usize) -> Option<bool> + 'a {
         let mut remaining = match self {
             Self::ValidOrBeyondLimit { limit } => limit.unwrap_or(usize::MAX),
             Self::Condition { .. } => 0,
         };
         move |i| match self {
-            Self::Condition { values, keep_on_true } => values[i] == keep_on_true,
+            Self::Condition { values, keep_on_true } => values.truth_at(i).map(|truth| truth == keep_on_true),
             Self::ValidOrBeyondLimit { .. } => {
                 if remaining == 0 || source.is_valid(i) {
-                    true
+                    Some(true)
                 } else {
                     remaining -= 1;
-                    false
+                    Some(false)
                 }
             }
         }
@@ -45,6 +45,7 @@ pub enum Replacement<'a> {
 pub struct Selection<'a> {
     source: &'a Column,
     keep: Keep<'a>,
+    replace_nan: bool,
     replacement: Replacement<'a>,
     target: DType,
     retained: u128,
@@ -55,7 +56,7 @@ impl<'a> Selection<'a> {
         source: &'a Column,
         keep: Keep<'a>,
         replacement: Replacement<'a>,
-    ) -> Result<Self> {
+    ) -> Result<Selection<'a>> {
         if let Keep::Condition { values, .. } = keep {
             if values.len() != source.len() {
                 return Err(VolasError::Shape(format!(
@@ -63,14 +64,29 @@ impl<'a> Selection<'a> {
                 )));
             }
         }
-        let target = target_dtype(source, &replacement)?;
-        let no_op = (0..source.len()).all(keep.predicate(source));
-        let retained = if no_op {
-            0
-        } else {
-            price(source, &replacement, target, keep.predicate(source))?
+        if let Keep::Condition { values, .. } = keep {
+            if values.dtype() != DType::Bool {
+                return Err(VolasError::DType("selection requires a Boolean condition".into()));
+            }
+        }
+        Self::plan(source, keep, replacement, false)
+    }
+
+    fn plan(source: &'a Column, keep: Keep<'a>, replacement: Replacement<'a>, replace_nan: bool) -> Result<Self> {
+        let predicate = || {
+            let mut keep_at = keep.predicate(source);
+            move |row| {
+                if replace_nan {
+                    Some(!source.valid_float_at(row).is_some_and(f64::is_nan))
+                } else {
+                    keep_at(row)
+                }
+            }
         };
-        Ok(Self { source, keep, replacement, target, retained })
+        check_shape(source, &replacement)?;
+        let target = target_dtype(source, &replacement, predicate())?;
+        let retained = price(source, &replacement, target, predicate())?;
+        Ok(Self { source, keep, replacement, target, retained, replace_nan })
     }
 
     pub fn peak_bytes(&self) -> u128 {
@@ -84,9 +100,14 @@ impl<'a> Selection<'a> {
         let rows = self.source.len();
         let source = self.source;
         let replacement = &self.replacement;
+        let replace_nan = self.replace_nan;
         let cells = || {
             let mut keep_at = self.keep.predicate(source);
-            (0..rows).map(move |i| picked(source, replacement, i, keep_at(i)))
+            (0..rows).map(move |i| picked(source, replacement, i, if replace_nan {
+                Some(!source.valid_float_at(i).is_some_and(f64::is_nan))
+            } else {
+                keep_at(i)
+            }))
         };
         let kind = layout(self.target, rows, cells());
         let (plan, slot) = MaterializationPlan::single("selected column bytes", rows, kind);
@@ -100,41 +121,42 @@ impl<'a> Selection<'a> {
     }
 }
 
-pub fn selection_peak_bytes(
-    source: &Column,
-    replacement: &Replacement<'_>,
-    keep_at: impl FnMut(usize) -> bool,
-) -> Result<u128> {
-    price(source, replacement, target_dtype(source, replacement)?, keep_at)
+fn check_shape(source: &Column, replacement: &Replacement<'_>) -> Result<()> {
+    match replacement {
+        Replacement::Cell(other) if other.len() != 1 =>
+            Err(VolasError::Shape("selection replacement must have one cell".into())),
+        Replacement::Aligned(other) => source.require_same_len(other).map(drop),
+        _ => Ok(()),
+    }
 }
 
-fn target_dtype(source: &Column, replacement: &Replacement<'_>) -> Result<DType> {
+fn target_dtype(source: &Column, replacement: &Replacement<'_>, mut keep: impl FnMut(usize) -> Option<bool>) -> Result<DType> {
     let dtype = source.dtype();
-    Ok(match replacement {
-        Replacement::Missing => dtype,
-        Replacement::Text(_) => DType::Utf8,
-        Replacement::Cell(other) => {
-            if other.len() != 1 {
-                return Err(VolasError::Shape("selection replacement must have one cell".into()));
-            }
-            if other.dtype() == DType::Utf8 {
-                return Err(VolasError::DType("use a text replacement for string cells".into()));
-            }
-            if dtype.is_float() || dtype == other.dtype() || !other.is_valid(0) {
-                dtype
-            } else {
-                match (dtype, Cell::read(other, 0)) {
-                    (DType::I32, Cell::Int(value)) if i32::try_from(value).is_ok() => DType::I32,
-                    (DType::I32, Cell::Float(value)) if fits(DType::I32, value) => DType::I32,
-                    (DType::I32 | DType::I64, Cell::Float(value)) if fits(DType::I64, value) => DType::I64,
-                    _ => binary_supertype(dtype, other.dtype()),
-                }
-            }
+    let selected = (0..source.len()).find_map(|row| {
+        if keep(row) != Some(false) {
+            return None;
         }
-        Replacement::Aligned(other) => {
-            source.require_same_len(other)?;
-            if dtype == other.dtype() { dtype } else { binary_supertype(dtype, other.dtype()) }
-        }
+        let cell = picked(source, replacement, row, Some(false));
+        (!matches!(cell, Cell::Missing)).then_some(cell)
+    });
+    let Some(cell) = selected else { return Ok(dtype) };
+    let cell = match cell { Cell::Float32(value) => Cell::Float(f64::from(value)), cell => cell };
+    if matches!(replacement, Replacement::Text(_)) {
+        return Ok(DType::Utf8);
+    }
+    if dtype.is_float() || dtype == DType::Bool {
+        return Ok(dtype);
+    }
+    let other = match replacement {
+        Replacement::Cell(other) | Replacement::Aligned(other) => other.dtype(),
+        _ => return Ok(dtype),
+    };
+    Ok(match (replacement, dtype, cell) {
+        (Replacement::Cell(_), DType::I32, Cell::Int(value)) if i32::try_from(value).is_ok() => DType::I32,
+        (Replacement::Cell(_), DType::I32, Cell::Float(value)) if fits(DType::I32, value) => DType::I32,
+        (Replacement::Cell(_), DType::I32 | DType::I64, Cell::Float(value)) if fits(DType::I64, value) => DType::I64,
+        _ if dtype == other => dtype,
+        _ => binary_supertype(dtype, other),
     })
 }
 
@@ -142,25 +164,17 @@ fn price(
     source: &Column,
     replacement: &Replacement<'_>,
     target: DType,
-    mut keep_at: impl FnMut(usize) -> bool,
+    mut keep_at: impl FnMut(usize) -> Option<bool>,
 ) -> Result<u128> {
-    if let Replacement::Aligned(other) = replacement {
-        for dtype in [source.dtype(), other.dtype()] {
-            if dtype != target && !(target.is_numeric() && (dtype.is_numeric() || dtype == DType::Bool)) {
-                return Err(VolasError::DType(format!("cannot store {dtype} values in a {target} column")));
-            }
-        }
-    }
     let mut changed = false;
     let mut missing = false;
     let mut payload = 0u128;
     for i in 0..source.len() {
         let keep = keep_at(i);
-        let cell = picked(source, replacement, i, keep);
-        if !keep {
-            changed |= !matches!(replacement, Replacement::Missing) || source.is_valid(i);
+        if keep != Some(true) {
+            changed |= source.is_valid_in_bounds(i) || keep == Some(false) && !matches!(replacement, Replacement::Missing);
         }
-        let value = cell.cast(target)?;
+        let value = picked(source, replacement, i, keep).cast(target)?;
         missing |= matches!(value, Cell::Missing);
         if let Cell::Text(s) = value {
             payload += s.len() as u128;
@@ -178,6 +192,7 @@ enum Cell<'a> {
     Missing,
     Int(i64),
     Float(f64),
+    Float32(f32),
     Bool(bool),
     Text(&'a str),
     Instant(i64),
@@ -190,8 +205,9 @@ impl<'a> Cell<'a> {
         }
         match &column.data {
             ColumnData::Str(v, _) => Self::Text(v.get(i)),
-            ColumnData::Datetime(v) => Self::Instant(v[i]),
-            ColumnData::F64(_) | ColumnData::F32(_) => Self::Float(column.get_f64(i)),
+            ColumnData::Datetime(v, _) => Self::Instant(v[i]),
+            ColumnData::F64(v, _) => Self::Float(v[i]),
+            ColumnData::F32(v, _) => Self::Float32(v[i]),
             ColumnData::Bool(v, _) => Self::Bool(v[i]),
             ColumnData::I64(..) | ColumnData::I32(..) => Self::Int(column.get_i64(i)),
         }
@@ -208,6 +224,10 @@ impl<'a> Cell<'a> {
             (Self::Missing, _) | (Self::Text(_), DType::Utf8)
             | (Self::Instant(_), DType::Datetime) | (Self::Bool(_), DType::Bool)
             | (Self::Int(_), DType::I64) | (Self::Float(_), DType::F64) => self,
+            (Self::Float32(_), DType::F32) => self,
+            (Self::Float32(value), _) => Self::Float(f64::from(value)).cast(target)?,
+            (Self::Int(0 | 1), DType::Bool) => Self::Bool(matches!(self, Self::Int(1))),
+            (Self::Float(value), DType::Bool) if value == 0.0 || value == 1.0 => Self::Bool(value == 1.0),
             (Self::Bool(value), target) if target.is_numeric() => Self::Int(i64::from(value)).cast(target)?,
             (Self::Int(value), DType::I32) => {
                 i32::try_from(value).map_err(|_| range(&value))?;
@@ -217,10 +237,10 @@ impl<'a> Cell<'a> {
                 Self::Float(i64_to_f64_exact(value).ok_or_else(|| inexact(&value))?)
             }
             (Self::Int(value), DType::F32) => {
-                Self::Float(f64::from(i64_to_f32_exact(value).ok_or_else(|| inexact(&value))?))
+                Self::Float32(i64_to_f32_exact(value).ok_or_else(|| inexact(&value))?)
             }
             (Self::Float(value), DType::F32) => {
-                Self::Float(f64::from(f64_to_f32_in_range(value).ok_or_else(|| range(&value))?))
+                Self::Float32(f64_to_f32_in_range(value).ok_or_else(|| range(&value))?)
             }
             (Self::Float(value), DType::I32 | DType::I64) => {
                 if value.fract() != 0.0 {
@@ -233,9 +253,11 @@ impl<'a> Cell<'a> {
     }
 }
 
-fn picked<'a>(source: &'a Column, replacement: &'a Replacement<'_>, i: usize, keep: bool) -> Cell<'a> {
-    if keep {
-        return Cell::read(source, i);
+fn picked<'a>(source: &'a Column, replacement: &'a Replacement<'_>, i: usize, keep: Option<bool>) -> Cell<'a> {
+    match keep {
+        Some(true) => return Cell::read(source, i),
+        None => return Cell::Missing,
+        Some(false) => {}
     }
     match replacement {
         Replacement::Missing => Cell::Missing,
@@ -246,7 +268,7 @@ fn picked<'a>(source: &'a Column, replacement: &'a Replacement<'_>, i: usize, ke
 }
 
 fn storage(target: DType, rows: usize, missing: bool, payload_bytes: u128) -> BufferKind {
-    let validity = if missing && matches!(target, DType::Utf8 | DType::Bool | DType::I32 | DType::I64) {
+    let validity = if missing {
         ValiditySpec::Bitmap { rows }
     } else {
         ValiditySpec::None
@@ -301,9 +323,9 @@ fn build<'a, I: Iterator<Item = Cell<'a>>>(
         }};
     }
     Ok(match target {
-        DType::F64 => Column::f64(values!(Float, f64, f64::NAN, std::convert::identity)),
-        DType::F32 => Column::f32(values!(Float, f32, f32::NAN, |value: f64| value as f32)),
-        DType::Datetime => Column::datetime(values!(Instant, i64, i64::MIN, std::convert::identity)),
+        DType::F64 => Column::f64_with(values!(Float, f64, 0.0, std::convert::identity), valid)?,
+        DType::F32 => Column::f32_with(values!(Float32, f32, 0.0, std::convert::identity), valid)?,
+        DType::Datetime => Column::datetime_with(values!(Instant, i64, 0, std::convert::identity), valid)?,
         DType::Bool => Column::bool_masked(values!(Bool, bool, false, std::convert::identity), valid),
         DType::I32 => Column::i32_masked(values!(Int, i32, 0, |value: i64| value as i32), valid),
         DType::I64 => Column::i64_masked(values!(Int, i64, 0, std::convert::identity), valid),
@@ -325,6 +347,10 @@ fn build<'a, I: Iterator<Item = Cell<'a>>>(
 }
 
 impl Column {
+    pub fn fill_nan_in_budget(&self, replacement: Replacement<'_>, budget: &mut MemoryBudget) -> Result<Column> {
+        Selection::plan(self, Keep::ValidOrBeyondLimit { limit: None }, replacement, true)?.execute(budget)
+    }
+
     /// Price a dtype-preserving gather whose missing positions have no source row.
     #[doc(hidden)]
     pub fn optional_gather_kind(&self, positions: impl ExactSizeIterator<Item = Option<usize>>) -> BufferKind {

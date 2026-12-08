@@ -42,17 +42,18 @@ def rounded(exact, dtype):
     return -result if exact < 0 else result
 
 
-def run(operation, values, container):
+def run(operation, values, container, *, cells=False, **options):
     if container == "whole":
         # Split the input across columns. The whole-frame reduction must carry
         # the state across the column boundary in column order.
         df = DataFrame({"x": values[: len(values) // 2], "y": values[len(values) // 2 :]})
-        return getattr(df, operation)(axis=None)
+        return getattr(df, operation)(axis=None, **options)
     df = DataFrame({"x": values})
     obj = df["x"] if container == "series" else df
-    result = getattr(obj, operation)()
+    result = getattr(obj, operation)(**options)
     if operation.startswith("cum"):
-        return (result if container == "series" else result["x"]).to_numpy()
+        series = result if container == "series" else result["x"]
+        return series if cells else series.to_numpy()
     return result if container == "series" else result.iloc[0]
 
 
@@ -65,7 +66,7 @@ def expected_prefixes(operation, values):
 def assert_exact_case(operation, values, container):
     dtype = values.dtype
     exact = expected_prefixes(operation, values)
-    result = run(operation, values, container)
+    result = run(operation, values, container, nan_policy="omit")
     if operation.startswith("cum"):
         assert result.dtype == dtype
         prefixes = iter(exact[1:])
@@ -130,7 +131,7 @@ def test_product_matches_fraction_after_exponent_excursion(dtype, exponent, oper
         factors = [1 + rng.getrandbits(info.nmant) * 2.0**-info.nmant for _ in range(2)]
         values = np.array([high, -high, *factors, math.nan, low, low, 1.0], dtype=dtype)
         exact = expected_prefixes(operation, values)
-        result = run(operation, values, container)
+        result = run(operation, values, container, nan_policy="omit")
         if not operation.startswith("cum"):
             result = [result]
             exact = exact[-1:]
@@ -183,7 +184,9 @@ def test_real_infinities_follow_ieee_rules(dtype, exponent, container):
     ]
     for operation, values, expected in cases:
         values = np.array(values, dtype=dtype)
-        actual = run(operation, values, container)
+        result = run(operation, values, container, cells=True)
+        actual = result.to_numpy()
+        assert result.notna().to_list() == [True] * len(values)
         np.testing.assert_array_equal(actual, expected)
         zeros = actual == 0
         np.testing.assert_array_equal(np.signbit(actual[zeros]), np.signbit(np.array(expected)[zeros]))

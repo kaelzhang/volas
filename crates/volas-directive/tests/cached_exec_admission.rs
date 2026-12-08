@@ -103,9 +103,9 @@ fn cached_exec_recursive_and_marks_refuse_huge_zero_col_frame() {
         "mavp:2,10,1@(1),(2)",
     ] {
         let node = parse(expr).unwrap();
-        assert_memory_error(execute_for_cache(&huge, &node), expr);
-        assert_memory_error(execute_with_states(&huge, &node), expr);
-        assert_memory_error(execute_with_states_and_anchors(&huge, &node), expr);
+        assert_memory_error(execute_for_cache(&huge, &node, Default::default()), expr);
+        assert_memory_error(execute_with_states(&huge, &node, Default::default()), expr);
+        assert_memory_error(execute_with_states_and_anchors(&huge, &node, Default::default()), expr);
     }
 
     // 2^40 rows: marks alone would be 16 GiB (below 128 GiB RAM), while output is 8 TiB.
@@ -113,7 +113,7 @@ fn cached_exec_recursive_and_marks_refuse_huge_zero_col_frame() {
     let anchor_heavy = zero_col_frame(HUGE_ANCHOR_ROWS);
     for expr in ["rsi:5@(1)", "ema:5@(1)", "ma:5@(ema:5@(1))"] {
         let node = parse(expr).unwrap();
-        assert_memory_error(execute_for_cache(&anchor_heavy, &node), expr);
+        assert_memory_error(execute_for_cache(&anchor_heavy, &node, Default::default()), expr);
     }
 }
 
@@ -137,10 +137,10 @@ fn cached_exec_nonrecursive_and_formulas_propagate_memory_error() {
         "bop@(1),(1),(1),(1)",
     ] {
         let node = parse(expr).unwrap();
-        assert_memory_error(execute_for_cache(&huge, &node), expr);
-        assert_memory_error(execute_with_states(&huge, &node), expr);
-        assert_memory_error(execute_with_states_and_anchors(&huge, &node), expr);
-        assert_memory_error(execute(&huge, &node), expr);
+        assert_memory_error(execute_for_cache(&huge, &node, Default::default()), expr);
+        assert_memory_error(execute_with_states(&huge, &node, Default::default()), expr);
+        assert_memory_error(execute_with_states_and_anchors(&huge, &node, Default::default()), expr);
+        assert_memory_error(execute(&huge, &node, Default::default()), expr);
     }
 }
 
@@ -155,7 +155,7 @@ fn chain_capture_and_resume_refuse_huge_zero_col_frame() {
 
     for expr in ["ema:5@(1)", "ma:5@(1)", "avgprice@(1),(1),(1),(1)", "ma:5@(ema:5@(1))"] {
         let node = parse(expr).unwrap();
-        let state = initial_state(&small, &node, small.height()).unwrap().expect("small state");
+        let state = initial_state(&small, &node, small.height(), Default::default()).unwrap().expect("small state");
         assert!(
             matches!(execute_resume(&huge, &node, &state, 20, huge.height(), 0), Err(VolasError::Memory(_))),
             "{expr}: resume over huge zero-column frame must decline without aborting"
@@ -163,8 +163,8 @@ fn chain_capture_and_resume_refuse_huge_zero_col_frame() {
     }
 
     let chain = parse("ma:5@(ema:5@(1))").unwrap();
-    assert!(matches!(initial_state(&huge, &chain, huge.height()), Err(VolasError::Memory(_))));
-    assert!(matches!(capture_states(&huge, &chain), Err(VolasError::Memory(_))));
+    assert!(matches!(initial_state(&huge, &chain, huge.height(), Default::default()), Err(VolasError::Memory(_))));
+    assert!(matches!(capture_states(&huge, &chain, Default::default()), Err(VolasError::Memory(_))));
 }
 
 #[test]
@@ -178,7 +178,7 @@ fn raw_warmup_checkpoint_anchor_replay_refuses_huge_zero_col_frame() {
     let reach = volas_directive::lookback::reach(&node);
     let origin = (1usize << 53) - 20;
     let small = zero_col_frame(10);
-    let col = execute(&small, &node).unwrap();
+    let col = execute(&small, &node, Default::default()).unwrap();
     let mut cached = small.clone();
     cached
         .set_computed_column(expr, col.clone(), std::sync::Arc::new((*node).clone()), reach)
@@ -236,8 +236,8 @@ fn combined_output_and_operand_budget_refuses_half_host_height() {
         "1 + 1",
     ] {
         let node = parse(expr).unwrap();
-        assert_memory_error(execute_for_cache(&df, &node), expr);
-        assert_memory_error(execute(&df, &node), expr);
+        assert_memory_error(execute_for_cache(&df, &node, Default::default()), expr);
+        assert_memory_error(execute(&df, &node, Default::default()), expr);
     }
 }
 
@@ -255,8 +255,8 @@ fn ordinary_zero_column_and_typed_directives_keep_exact_behavior() {
         "1 + 1",
     ] {
         let node = parse(expr).unwrap();
-        let (cached, _, _, _) = execute_for_cache(&df, &node).unwrap();
-        let plain = execute(&df, &node).unwrap();
+        let (cached, _, _, _) = execute_for_cache(&df, &node, Default::default()).unwrap();
+        let plain = execute(&df, &node, Default::default()).unwrap();
         assert_eq!(cached.len(), 12, "{expr}");
         assert_eq!(cached.dtype(), plain.dtype(), "{expr}");
     }
@@ -268,15 +268,15 @@ fn ordinary_zero_column_and_typed_directives_keep_exact_behavior() {
         None,
     )
     .unwrap();
-    assert_eq!(execute(&typed, &parse("close").unwrap()).unwrap().len(), 12);
-    assert_eq!(execute_for_cache(&typed, &parse("ema:5@close").unwrap()).unwrap().0.len(), 12);
-    assert_eq!(execute_for_cache(&typed, &parse("ema:5@i").unwrap()).unwrap().0.len(), 12);
+    assert_eq!(execute(&typed, &parse("close").unwrap(), Default::default()).unwrap().len(), 12);
+    assert_eq!(execute_for_cache(&typed, &parse("ema:5@close").unwrap(), Default::default()).unwrap().0.len(), 12);
+    assert_eq!(execute_for_cache(&typed, &parse("ema:5@i").unwrap(), Default::default()).unwrap().0.len(), 12);
     assert!(matches!(
-        execute_for_cache(&df, &parse("ema:5").unwrap()),
+        execute_for_cache(&df, &parse("ema:5").unwrap(), Default::default()),
         Err(VolasError::ColumnNotFound(_))
     ));
     assert!(matches!(
-        execute(&df, &parse("close").unwrap()),
+        execute(&df, &parse("close").unwrap(), Default::default()),
         Err(VolasError::Value(_))
     ));
 }

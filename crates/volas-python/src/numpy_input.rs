@@ -6,7 +6,7 @@
 use numpy::{Element, PyArray1, PyArrayDescr, PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray1, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 
-use volas_core::{text_cast_price, TextCastCell, TextCastPrice};
+use volas_core::{text_cast_price, FloatNaNMode, TextCastCell, TextCastPrice};
 
 use crate::array_like::NumpyKind;
 use crate::pyerr;
@@ -105,6 +105,7 @@ pub(crate) enum NumpyValues<'a, T> {
 /// The values of an array whose elements are not a `[T]` as they are (any stride,
 /// unaligned, the other byte order), read one at a time, unaligned, byte-swapped when
 /// the array's order is not this machine's.
+#[derive(Clone)]
 pub(crate) struct Strided<'a, T> {
     layout: Layout,
     next: usize,
@@ -263,17 +264,25 @@ pub(crate) fn numpy_bools(v: &Bound<'_, PyAny>) -> PyResult<Option<Vec<bool>>> {
 /// writes with), read where they are and holding none of the text; `None` for values
 /// read otherwise (a datetime's unit, an unsigned past int64, a float NumPy holds at
 /// another width), which keep the cast's upper bound.
-pub(crate) fn numpy_text_price(v: &Bound<'_, PyAny>) -> PyResult<Option<TextCastPrice>> {
+pub(crate) fn numpy_text_price(v: &Bound<'_, PyAny>, mode: FloatNaNMode) -> PyResult<Option<TextCastPrice>> {
     fn read<T: Plain>(v: &Bound<'_, PyAny>, cell: impl Fn(T) -> TextCastCell) -> PyResult<Option<TextCastPrice>> {
         Ok(numpy_input::<T>(v)?.map(|input| match input.values() {
             NumpyValues::Regular(values) => text_cast_price(values.iter().map(|&x| cell(x))),
             NumpyValues::Strided(values) => text_cast_price(values.map(cell)),
         }))
     }
+    if let Some(price) = read::<f64>(v, |x| {
+        if mode.is_na(x) { TextCastCell::Missing } else { TextCastCell::F64(x) }
+    })? {
+        return Ok(Some(price));
+    }
+    if let Some(price) = read::<f32>(v, |x| {
+        if mode.is_na(x) { TextCastCell::Missing } else { TextCastCell::F32(x) }
+    })? {
+        return Ok(Some(price));
+    }
     type Reader = fn(&Bound<'_, PyAny>) -> PyResult<Option<TextCastPrice>>;
-    let readers: [Reader; 9] = [
-        |v| read::<f64>(v, TextCastCell::F64),
-        |v| read::<f32>(v, TextCastCell::F32),
+    let readers: [Reader; 7] = [
         |v| read::<i64>(v, TextCastCell::I64),
         |v| read::<i32>(v, TextCastCell::I32),
         |v| read::<i16>(v, |x| TextCastCell::I64(x.into())),

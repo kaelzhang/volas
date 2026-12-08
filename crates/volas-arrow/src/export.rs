@@ -31,14 +31,14 @@ pub fn column_to_arrow(col: &Column) -> Result<ArrayRef, ArrowError> {
 /// an ArrayRef when the caller only needs its ArrayData.
 pub(crate) fn column_to_data(col: &Column) -> Result<ArrayData, ArrowError> {
     export_column(col, |col, mut bitmap| match col.view() {
-        ColumnView::F64(v) => Ok(PrimitiveArray::<Float64Type>::new(
+        ColumnView::F64(v, val) => Ok(PrimitiveArray::<Float64Type>::new(
             scalar(v),
-            bitmap.nulls(v.len(), |i| !v[i].is_nan())?,
+            bitmap.validity(v.len(), val)?,
         )
         .into_data()),
-        ColumnView::F32(v) => Ok(PrimitiveArray::<Float32Type>::new(
+        ColumnView::F32(v, val) => Ok(PrimitiveArray::<Float32Type>::new(
             scalar(v),
-            bitmap.nulls(v.len(), |i| !v[i].is_nan())?,
+            bitmap.validity(v.len(), val)?,
         )
         .into_data()),
         _ => Ok(bitmap.array(col)?.to_data()),
@@ -236,13 +236,13 @@ struct ColumnExport<'a> {
 impl ColumnExport<'_> {
     fn array(mut self, col: &Column) -> Result<ArrayRef, ArrowError> {
         Ok(match col.view() {
-            ColumnView::F64(v) => Arc::new(PrimitiveArray::<Float64Type>::new(
+            ColumnView::F64(v, val) => Arc::new(PrimitiveArray::<Float64Type>::new(
                 scalar(v),
-                self.nulls(v.len(), |i| !v[i].is_nan())?,
+                self.validity(v.len(), val)?,
             )),
-            ColumnView::F32(v) => Arc::new(PrimitiveArray::<Float32Type>::new(
+            ColumnView::F32(v, val) => Arc::new(PrimitiveArray::<Float32Type>::new(
                 scalar(v),
-                self.nulls(v.len(), |i| !v[i].is_nan())?,
+                self.validity(v.len(), val)?,
             )),
             ColumnView::I64(v, val) => Arc::new(PrimitiveArray::<Int64Type>::new(
                 scalar(v),
@@ -253,7 +253,7 @@ impl ColumnExport<'_> {
                 self.validity(v.len(), val)?,
             )),
             ColumnView::Bool(v, val) => {
-                let bits = self.bitmap(v.len(), |i| v[i])?;
+                let bits = self.bitmap(v.len(), |i| val.is_valid(i) && v[i])?;
                 Arc::new(BooleanArray::new(bits, self.validity(v.len(), val)?))
             }
             ColumnView::Str(v, val) => {
@@ -266,10 +266,10 @@ impl ColumnExport<'_> {
                     LargeStringArray::new_unchecked(offsets, arrow_buffer_of(data), nulls)
                 })
             }
-            ColumnView::Datetime(v) => Arc::new(
+            ColumnView::Datetime(v, val) => Arc::new(
                 PrimitiveArray::<TimestampNanosecondType>::new(
                     scalar(v),
-                    self.nulls(v.len(), |i| v[i] != i64::MIN)?,
+                    self.validity(v.len(), val)?,
                 )
                 .with_timezone(Tz::DATETIME_COLUMN.name()),
             ),
@@ -346,7 +346,7 @@ mod tests {
 
     #[test]
     fn the_export_budget_admits_shared_bitmaps_once_and_refuses_distinct_bitmaps() {
-        let col = || Column::f64(vec![1.0, f64::NAN]);
+        let col = || Column::f64_with(vec![1.0, 0.0], Validity::from_valid_iter(2, [true, false]).unwrap()).unwrap();
         let names = [String::from("first"), String::from("second")];
         let first = col();
         let shared = [first.clone(), first];

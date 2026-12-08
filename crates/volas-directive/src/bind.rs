@@ -205,7 +205,21 @@ pub fn bind_frame(node: &Ast, is_column: &impl Fn(&str) -> bool, directive: &str
 /// expression levels use this one resolver; a resolved data node never becomes a
 /// command again when continuation or lookback facts are selected.
 pub fn bind_frame_resolved(node: &Ast, resolve: &impl Fn(&str) -> Option<String>, _directive: &str) -> Result<Ast> {
-    finish(bind_frame_node(node.node(), resolve)?)
+    let mut bound = finish(bind_frame_node(node.node(), resolve)?)?;
+    bound.frame_bound = true;
+    Ok(bound)
+}
+
+pub(crate) fn bind_for_execution<'a>(
+    frame: &volas_core::DataFrame, node: &'a Ast,
+) -> Result<std::borrow::Cow<'a, Ast>> {
+    if node.frame_bound {
+        return Ok(std::borrow::Cow::Borrowed(node));
+    }
+    let resolve = |name: &str| {
+        (frame.has_column(name) && !frame.is_computed(name)).then(|| name.to_owned())
+    };
+    bind_frame_resolved(node, &resolve, "").map(std::borrow::Cow::Owned)
 }
 
 /// Seal a validated tree together with its continuation decision. The last check of a

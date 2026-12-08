@@ -1,6 +1,6 @@
 //! Stateless expressions must have identical typed semantics in both continuations.
-use volas_core::{Column, DataFrame};
-use volas_directive::{parse, exec::{execute, execute_resume, execute_resume_step, initial_state}};
+use volas_core::{Column, DataFrame, MemoryBudget, Scalar};
+use volas_directive::{parse, exec::{capture, execute, execute_resume}};
 
 fn last<T: Clone>(base: T, edge: T) -> Vec<T> {
     let mut values = vec![base; 12];
@@ -37,21 +37,43 @@ fn check(d: &str, a: &Column, b: &Column) {
     let df = DataFrame::new(vec!["close".into(), "a".into(), "b".into()],
         vec![Column::f64((1..=12).map(f64::from).collect()), a.clone(), b.clone()], None).unwrap();
     let node = parse(d).unwrap();
-    let full = execute(&df, &node);
-    let Some(prev) = initial_state(&df, &node, 11).unwrap() else { assert!(full.is_err(), "no state: {d}"); return; };
-    let mut next = prev.clone();
-    let step = execute_resume_step(&df, &node, &prev, (11, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default());
-    let vector = execute_resume(&df, &node, &prev, 11, 12, 0).unwrap();
+    let full = execute(&df, &node, Default::default());
+    let prev = match capture(&df, &node, 11, Default::default()) {
+        Ok(Some(prev)) => prev,
+        Ok(None) => {
+            assert!(full.is_err(), "no state: {d}");
+            return;
+        }
+        Err(error) => {
+            let batch_error = full.expect_err("checkpoint rejected an expression accepted by the batch");
+            assert_eq!(std::mem::discriminant(&error), std::mem::discriminant(&batch_error), "{d}");
+            return;
+        }
+    };
+    let resumed = execute_resume(
+        &df, &node, &prev, 11..12, 0, Default::default(), &mut MemoryBudget::host_default(),
+    );
     match full {
         Ok(full) => {
-            let want = full.to_f64_vec().unwrap()[11];
-            for got in [step, vector.map(|(v, _)| v.to_f64_vec().unwrap()[0])] {
-                let got = got.unwrap_or_else(|| panic!("declined {d}: {a:?}, {b:?}"));
-                assert!(got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
-                    "{d}: {a:?}, {b:?}: {got:?} != {want:?}");
-            }
+            let (tail, point) = resumed.unwrap().unwrap_or_else(|| panic!("declined {d}: {a:?}, {b:?}"));
+            assert_eq!(point.at, 11);
+            assert_eq!(tail.len(), 1);
+            assert_eq!(tail.dtype(), full.dtype());
+            assert_eq!(tail.is_valid(0), full.is_valid(11));
+            let got = tail.numeric_scalar_at(0).unwrap();
+            let want = full.numeric_scalar_at(11).unwrap();
+            let equal = match (got, want) {
+                (Scalar::F64(got), Scalar::F64(want)) => got.to_bits() == want.to_bits(),
+                (Scalar::F32(got), Scalar::F32(want)) => got.to_bits() == want.to_bits(),
+                _ => got == want,
+            };
+            assert!(equal, "{d}: {a:?}, {b:?}: {got:?} != {want:?}");
         }
-        Err(_) => assert!(step.is_none() && vector.is_none(), "invalid expression accepted: {d}"),
+        Err(error) => match resumed {
+            Ok(None) => (),
+            Err(resume_error) => assert_eq!(std::mem::discriminant(&resume_error), std::mem::discriminant(&error), "{d}"),
+            Ok(Some(_)) => panic!("invalid expression accepted: {d}"),
+        },
     }
 }
 
@@ -77,27 +99,35 @@ fn zero_literals_keep_their_integer_or_float_sign_in_continuations() {
         vec![Column::f64((1..=12).map(f64::from).collect())], None).unwrap();
     for (zero, want) in [("-0.0", f64::NEG_INFINITY), ("-0", f64::INFINITY), ("-(0)", f64::INFINITY)] {
         let node = parse(&format!("ema:2/{zero}")).unwrap();
-        let full = execute(&df, &node).unwrap();
-        let state = initial_state(&df, &node, 11).unwrap().unwrap();
-        let step = execute_resume_step(&df, &node, &state, (11, 0), &mut state.clone(), &mut volas_directive::exec::ResumeScratch::default()).unwrap();
-        let (vector, _) = execute_resume(&df, &node, &state, 11, 12, 0).unwrap().unwrap();
-        for got in [full.get_f64(11), step, vector.get_f64(0)] {
+        let full = execute(&df, &node, Default::default()).unwrap();
+        let state = capture(&df, &node, 11, Default::default()).unwrap().unwrap();
+        let (tail, _) = execute_resume(
+            &df, &node, &state, 11..12, 0, Default::default(), &mut MemoryBudget::host_default(),
+        ).unwrap().unwrap();
+        assert!(full.is_valid(11) && tail.is_valid(0));
+        for got in [full.get_f64(11), tail.get_f64(0)] {
             assert_eq!(got.to_bits(), want.to_bits(), "{zero}");
         }
     }
 }
 
 #[test]
-fn a_scalar_resume_rejects_nonnumeric_columns_even_at_missing_rows() {
-    use volas_core::DType;
+fn a_single_row_resume_rejects_nonnumeric_columns_even_at_missing_rows() {
+    use volas_core::{DType, VolasError};
 
     let node = parse("ema:2@x").unwrap();
     let data = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![2.0; 12])], None).unwrap();
-    let state = initial_state(&data, &node, 11).unwrap().unwrap();
+    let state = capture(&data, &node, 11, Default::default()).unwrap().unwrap();
     for dtype in [DType::Utf8, DType::Datetime] {
         let frame = DataFrame::new(vec!["x".into()], vec![Column::na_of(dtype, 12).unwrap()], None).unwrap();
-        let got = execute_resume_step(&frame, &node, &state, (11, 0), &mut state.clone(), &mut volas_directive::exec::ResumeScratch::default());
-        assert_eq!(got, None, "{dtype}");
+        assert!(matches!(
+            execute(&frame, &node, Default::default()),
+            Err(VolasError::Value(message)) if message.contains("directive operand must be a numeric column")
+        ), "{dtype}");
+        let got = execute_resume(
+            &frame, &node, &state, 11..12, 0, Default::default(), &mut MemoryBudget::host_default(),
+        );
+        assert!(matches!(got, Ok(None)), "{dtype}: {got:?}");
     }
 }
 

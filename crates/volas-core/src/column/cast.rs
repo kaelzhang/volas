@@ -1,6 +1,7 @@
 //! `Column` dtype casting and datetime conversion (`astype` / `to_datetime`).
 
 use super::*;
+use crate::{FloatNaNMode, Tz, ValidityBuilder};
 
 /// A checked lossless cast and its slots in the caller's allocation plan.
 pub struct LosslessCast<'a> {
@@ -27,10 +28,25 @@ impl LosslessCast<'_> {
     }
 }
 
+/// How ingestion handles a datetime cell that fails to parse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DatetimeParseErrors {
+    Raise,
+    Coerce,
+}
+
+impl DatetimeParseErrors {
+    fn cell(self, parsed: Result<i64>) -> Result<Option<i64>> {
+        match parsed {
+            Err(VolasError::Value(_) | VolasError::Parse(_)) if self == Self::Coerce => Ok(None),
+            result => result.map(Some),
+        }
+    }
+}
+
 /// What `astype` casts a column to: a dtype; a datetime read from a text or
-/// datetime column (parsed / shared) or from an int64 / float64 epoch counted in
-/// `unit` (`"s"` / `"ms"` / `"us"` / `"ns"`) and truncated to it
-/// (`astype('datetime64[unit]')`); or a datetime ingested as `pandas.to_datetime`
+/// datetime column (parsed / shared) or from an int64 epoch counted in
+/// `unit` (`"s"` / `"ms"` / `"us"` / `"ns"`); or a datetime ingested as `pandas.to_datetime`
 /// reads it: text parsed (by the strptime `format` when one is given) with a
 /// zone-less wall clock read in `tz` (`&Tz::Utc` for UTC) and an offset-aware one
 /// absolute, a datetime shared, and an int32 / int64 / float32 / float64 epoch in
@@ -39,7 +55,13 @@ impl LosslessCast<'_> {
 pub enum CastTarget<'a> {
     DType(DType),
     Datetime { unit: &'a str },
-    Ingest { unit: &'a str, format: Option<&'a str>, tz: &'a crate::tz::Tz },
+    Ingest {
+        unit: &'a str,
+        format: Option<&'a str>,
+        tz: &'a Tz,
+        errors: DatetimeParseErrors,
+        nan_to_na: FloatNaNMode,
+    },
 }
 
 impl CastTarget<'_> {
@@ -62,7 +84,7 @@ impl CastTarget<'_> {
     /// The storage casting `col` to this target writes, once the cast's dtype rule
     /// ([`check`](Self::check)) accepted `col`'s dtype — its refusal otherwise: the
     /// one checked action a column cast, a frame cast and a cast planned before its
-    /// input exists ([`plan_ingest_datetime`](crate::plan_ingest_datetime)) share.
+    /// input exists ([`plan_cast_unbuilt`](crate::plan_cast_unbuilt)) share.
     pub fn action(self, col: &Column) -> Result<ColumnOpAction> {
         self.check(col.dtype())?;
         Ok(super::plan::cast_layout(self, col.dtype(), col.len()).for_column(col))
@@ -79,6 +101,10 @@ impl CastTarget<'_> {
     /// reads (or materializes) a value. Text and datetime columns parse or pass through
     /// a datetime target; any other column is read as epoch numbers.
     pub fn check(self, dtype: DType) -> Result<()> {
+        match self {
+            Self::Datetime { unit } | Self::Ingest { unit, .. } => datetime::validate_epoch_unit(unit)?,
+            Self::DType(_) => {}
+        }
         match self {
             Self::DType(to) => dtype.check_cast(to),
             Self::Datetime { .. } | Self::Ingest { .. } if matches!(dtype, DType::Datetime | DType::Utf8) => Ok(()),
@@ -133,7 +159,7 @@ impl DType {
     }
 
     /// Whether [`Column::epoch_to_datetime`] reads a column of this dtype as epoch
-    /// numbers (int64 / float64), decided by the dtype alone — the rule that cast
+    /// numbers (int64), decided by the dtype alone — the rule that cast
     /// applies first, published for a caller planning it.
     pub fn check_epoch_cast(self) -> Result<()> {
         self.check_epoch(EpochConversion::Cast)
@@ -141,7 +167,7 @@ impl DType {
 
     fn check_epoch(self, conversion: EpochConversion) -> Result<()> {
         match (self, conversion) {
-            (DType::I64 | DType::F64, _) | (DType::I32 | DType::F32, EpochConversion::Ingest) => Ok(()),
+            (DType::I64, _) | (DType::I32 | DType::F32 | DType::F64, EpochConversion::Ingest) => Ok(()),
             (other, conversion) => Err(unreadable_epoch(other, conversion)),
         }
     }
@@ -150,7 +176,7 @@ impl DType {
 /// The error of an epoch conversion over a `dtype` column it cannot read.
 fn unreadable_epoch(dtype: DType, conversion: EpochConversion) -> VolasError {
     let expected = match conversion {
-        EpochConversion::Cast => "int64 / float64",
+        EpochConversion::Cast => "int64",
         EpochConversion::Ingest => "int32 / int64 / float32 / float64",
     };
     VolasError::DType(format!("cannot read a {dtype} column as an epoch timestamp (need {expected})"))
@@ -158,106 +184,76 @@ fn unreadable_epoch(dtype: DType, conversion: EpochConversion) -> VolasError {
 
 impl Column {
     /// Parse this column into a [`Column`] of datetime values (epoch ns, UTC). `Str`
-    /// cells are parsed via [`datetime::parse_cell_ns_in_tz`] (a naive string is read
+    /// cells are parsed via [`datetime::parse_ns_in_tz`] (a naive string is read
     /// in `tz`, an offset-aware one is absolute); an already-`Datetime` column is
     /// shared back (cheap). Errors on an unparseable cell or an unsupported dtype.
     pub(crate) fn to_datetime_in(&self, tz: &crate::tz::Tz) -> Result<Column> {
         self.dtype().check_cast(DType::Datetime)?;
-        match self {
-            Column { data: ColumnData::Str(v, val) } => {
-                let mut out = Vec::with_capacity(v.len());
-                for (i, s) in v.iter().enumerate() {
-                    // A missing (NA) string cell — or a present but empty/blank one —
-                    // parses to NaT, matching read_csv(parse_dates) and pandas
-                    // `to_datetime("")`. A non-empty unparseable string still errors.
-                    if !val.is_valid(i) || s.trim().is_empty() {
-                        out.push(datetime::NAT);
-                        continue;
-                    }
-                    out.push(datetime::parse_cell_ns_in_tz(s, tz)?);
-                }
-                Ok(Column::datetime(out))
-            }
-            // a datetime column: the rule above admits nothing else
-            _ => Ok(self.clone()),
-        }
+        self.parse_datetime(None, tz, DatetimeParseErrors::Raise)
     }
 
-    /// Parse a text column by the explicit strptime `format` (pandas `format=`):
-    /// faster and unambiguous. A missing, blank or NaT-word cell is `NaT`; any other
-    /// cell must match the format, a zone-less one read in `tz`. Each row is written
-    /// into one exactly sized buffer.
-    fn to_datetime_formatted(&self, format: &str, tz: &crate::tz::Tz) -> Result<Column> {
-        let Column { data: ColumnData::Str(v, val) } = self else {
-            return self.to_datetime_in(tz);
+    fn parse_datetime(&self, format: Option<&str>, tz: &Tz, errors: DatetimeParseErrors) -> Result<Column> {
+        let ColumnData::Str(values, _) = &self.data else {
+            return Ok(self.clone());
         };
-        let parser = datetime::Strptime::new(format);
-        stats::try_collect(v.len(), v.iter().enumerate().map(|(i, s)| {
-            if !val.is_valid(i) || s.trim().is_empty() || datetime::is_nat_text(s) {
-                Ok(datetime::NAT)
-            } else {
-                parser.parse(s, tz)
+        let parser = format.map(datetime::Strptime::new);
+        self.convert_datetime_cells(|row| {
+            let text = values.get(row);
+            if text.trim().is_empty() || datetime::is_nat_text(text) {
+                return Ok(None);
             }
-        }))
-        .map(Column::datetime)
-    }
-
-    /// Cast an int64 or float64 epoch column to a UTC `Datetime` column, scaling by
-    /// `unit` (`"s"` / `"ms"` / `"us"` / `"ns"`). Float epochs are **truncated** to
-    /// the whole `unit` (matching a NumPy / pandas `astype('datetime64[unit]')`
-    /// cast). The robust ingestion path for exchange APIs that return numeric
-    /// timestamps.
-    pub(crate) fn epoch_to_datetime(&self, unit: &str) -> Result<Column> {
-        // a float epoch past the int64 range is unconvertible, never saturated
-        self.epoch_to_datetime_with(unit, EpochConversion::Cast, |x| match i64::try_from_f64(x.trunc()) {
-            Some(whole) => datetime::epoch_to_ns(whole, unit),
-            None => datetime::epoch_to_ns_f64(x.trunc(), unit),
+            errors.cell(match &parser {
+                Some(parser) => parser.parse(text, tz),
+                None => datetime::parse_ns_in_tz(text, tz),
+            })
         })
     }
 
-    /// Like [`epoch_to_datetime`](Self::epoch_to_datetime) but **rounds** float
-    /// epochs to the nearest nanosecond, preserving sub-`unit` fractions (matching
-    /// `pandas.to_datetime(..., unit=...)`). Ingestion accepts 32- and 64-bit
-    /// integers and floats.
-    pub(crate) fn epoch_to_datetime_rounded(&self, unit: &str) -> Result<Column> {
-        self.epoch_to_datetime_with(unit, EpochConversion::Ingest, |x| datetime::epoch_to_ns_f64(x, unit))
+    /// Cast integer epochs in the given unit to nanosecond timestamps.
+    pub(crate) fn epoch_to_datetime(&self, unit: &str) -> Result<Column> {
+        datetime::validate_epoch_unit(unit)?;
+        self.dtype().check_epoch_cast()?;
+        self.convert_datetime_cells(|row| datetime::epoch_to_ns(self.get_i64(row), unit).map(Some))
     }
 
-    /// Shared epoch → `Datetime` conversion; `f64_to_ns` chooses how float epochs
-    /// map to nanoseconds (truncate vs round). Integers always scale exactly.
-    fn epoch_to_datetime_with(
-        &self,
-        unit: &str,
-        conversion: EpochConversion,
-        f64_to_ns: impl Fn(f64) -> Result<i64>,
-    ) -> Result<Column> {
+    /// Ingest float epochs rounded to the nearest nanosecond, preserving sub-`unit` fractions (matching
+    /// `pandas.to_datetime(..., unit=...)`). Ingestion accepts 32- and 64-bit
+    /// integers and floats.
+    fn ingest_epoch(&self, unit: &str, errors: DatetimeParseErrors, nan_to_na: FloatNaNMode) -> Result<Column> {
         datetime::validate_epoch_unit(unit)?;
-        self.dtype().check_epoch(conversion)?;
-        match (self, conversion) {
-            // A missing input maps to `NaT`, not 1970 / an error: read the integer
-            // validity bit, and treat a float `NaN` as missing. Every present value
-            // passes the instant gate (an unknown unit or an out-of-range instant
-            // raises — never saturates or lands on `NaT`).
-            // Every arm collects into one exactly sized buffer (the admitted plan's
-            // slot), never a doubling `collect` of a `Result` iterator.
-            (Column { data: ColumnData::I64(v, val) }, _) => stats::try_collect(v.len(), v.iter().enumerate().map(|(i, &x)| {
-                if val.is_valid(i) { datetime::epoch_to_ns(x, unit) } else { Ok(datetime::NAT) }
-            }))
-            .map(Column::datetime),
-            (Column { data: ColumnData::I32(v, val) }, EpochConversion::Ingest) => stats::try_collect(v.len(), v.iter().enumerate().map(|(i, &x)| {
-                if val.is_valid(i) { datetime::epoch_to_ns(i64::from(x), unit) } else { Ok(datetime::NAT) }
-            }))
-            .map(Column::datetime),
-            (Column { data: ColumnData::F64(v) }, _) => {
-                stats::try_collect(v.len(), v.iter().map(|&x| if x.is_nan() { Ok(datetime::NAT) } else { f64_to_ns(x) }))
-                    .map(Column::datetime)
+        self.dtype().check_epoch(EpochConversion::Ingest)?;
+        self.convert_datetime_cells(|row| {
+            let Some(value) = self.valid_float_at(row) else {
+                return datetime::epoch_to_ns(self.get_i64(row), unit).map(Some);
+            };
+            if nan_to_na.is_na(value) {
+                return Ok(None);
             }
-            (Column { data: ColumnData::F32(v) }, EpochConversion::Ingest) => {
-                stats::try_collect(v.len(), v.iter().map(|&x| if x.is_nan() { Ok(datetime::NAT) } else { f64_to_ns(f64::from(x)) }))
-                    .map(Column::datetime)
+            errors.cell(datetime::epoch_to_ns_f64(value, unit))
+        })
+    }
+
+    /// Share the source mask until conversion introduces a new missing cell.
+    fn convert_datetime_cells(&self, convert: impl Fn(usize) -> Result<Option<i64>>) -> Result<Column> {
+        let rows = self.len();
+        let mut values = crate::reserve_rows(rows, "datetime values")?;
+        let mut mask = None;
+        for row in 0..rows {
+            let present = self.is_valid_in_bounds(row);
+            let instant = if present { convert(row)? } else { None };
+            if present && instant.is_none() && mask.is_none() {
+                let words = crate::repeat_rows(0, rows.div_ceil(u64::BITS as usize), "validity words")?;
+                let mut builder = ValidityBuilder::new(words, rows);
+                builder.extend((0..row).map(|i| self.is_valid_in_bounds(i)));
+                mask = Some(builder);
             }
-            _ => unreachable!("refused by DType::check_epoch"), // LCOV_EXCL_LINE
+            if let Some(mask) = &mut mask {
+                mask.extend([instant.is_some()]);
+            }
+            values.push(instant.unwrap_or(0));
         }
+        let validity = mask.map_or_else(|| self.validity().clone(), ValidityBuilder::finish);
+        Column::datetime_with(values, validity)
     }
 
     /// Cast to `target` (pandas `astype`, `pandas.to_datetime`) after admitting the
@@ -265,7 +261,7 @@ impl Column {
     /// the admission, and a refused plan allocates nothing. The one entry of every
     /// dtype conversion: it admits the checked action the target derives for this
     /// column ([`CastTarget::action`]).
-    pub fn astype_in_budget(&self, target: CastTarget<'_>, budget: &mut crate::MemoryBudget) -> Result<Column> {
+    pub fn astype_in_budget(&self, target: CastTarget<'_>, budget: &mut MemoryBudget) -> Result<Column> {
         let dtype = self.dtype();
         target.check(dtype)?;
         let layout = super::plan::cast_layout(target, dtype, self.len());
@@ -286,13 +282,12 @@ impl Column {
     pub(crate) fn cast_to(&self, target: CastTarget<'_>) -> Result<Column> {
         match (target, &self.data) {
             (CastTarget::DType(dtype), _) => self.cast(dtype),
-            (CastTarget::Datetime { .. }, ColumnData::Datetime(_) | ColumnData::Str(..)) => self.to_datetime_in(&crate::tz::Tz::Utc),
-            (CastTarget::Ingest { format: None, tz, .. }, ColumnData::Datetime(_) | ColumnData::Str(..)) => self.to_datetime_in(tz),
-            (CastTarget::Ingest { format: Some(format), tz, .. }, ColumnData::Datetime(_) | ColumnData::Str(..)) => {
-                self.to_datetime_formatted(format, tz)
+            (CastTarget::Datetime { .. }, ColumnData::Datetime(_, _) | ColumnData::Str(..)) => self.to_datetime_in(&crate::tz::Tz::Utc),
+            (CastTarget::Ingest { format, tz, errors, .. }, ColumnData::Datetime(..) | ColumnData::Str(..)) => {
+                self.parse_datetime(format, tz, errors)
             }
             (CastTarget::Datetime { unit }, _) => self.epoch_to_datetime(unit),
-            (CastTarget::Ingest { unit, .. }, _) => self.epoch_to_datetime_rounded(unit),
+            (CastTarget::Ingest { unit, errors, nan_to_na, .. }, _) => self.ingest_epoch(unit, errors, nan_to_na),
         }
     }
 
@@ -327,43 +322,39 @@ impl Column {
             DType::I64 => match self {
                 // An explicit int64 cast truncates either float width toward zero.
                 // A float64 column is read in place, a float32 one widened once.
-                Column { data: ColumnData::F64(_) } | Column { data: ColumnData::F32(_) } => truncate_to_i64(&self.f64_domain("astype")?),
+                Column { data: ColumnData::F64(_, _) } | Column { data: ColumnData::F32(_, _) } => {
+                    let values = stats::try_collect(self.len(), (0..self.len()).map(|i| {
+                        if !self.is_valid_in_bounds(i) { return Ok(0); }
+                        let value = self.get_f64(i);
+                        if value.is_nan() {
+                            return Err(VolasError::DType("cannot convert NaN to int64".into()));
+                        }
+                        i64::try_from_f64(value.trunc()).ok_or_else(|| overflow(DType::I64, "astype"))
+                    }))?;
+                    Column::i64_with(values, self.validity().clone())
+                },
                 // int/bool sources are handled by `cast_int_bool` above.
                 // The exact epoch nanoseconds; a NaT cell stays missing in the
                 // int64 validity instead of surfacing the i64::MIN sentinel
                 // as a value (pandas raises here; volas's native-NA int carries it).
-                Column { data: ColumnData::Datetime(v) } => {
-                    let validity = Validity::from_valid_iter(v.len(), (0..v.len()).map(|i| self.is_valid(i)))?;
-                    Ok(Column::i64_masked(v.to_vec(), validity))
-                }
+                Column { data: ColumnData::Datetime(v, valid) } => Column::from_i64_buffer(v.clone(), valid.clone()),
                 // unreachable: int/bool go through cast_int_bool, str through
                 // cast_str_to_numeric, and F64/F32/Datetime are handled above.
                 _ => unreachable!("non-numeric int64 cast handled earlier"), // LCOV_EXCL_LINE
             },
-            // numeric -> bool is pandas-nullable truthiness (owner ruling
-            // 2026-06-12): nonzero -> True (incl ±inf), zero -> False, and a
-            // missing float cell (NaN) STAYS missing — never numpy's
-            // NaN-is-truthy footgun. int sources go through `cast_int_bool`.
-            DType::Bool => match self {
-                Column { data: ColumnData::F64(v) } => Ok(Column::bool_masked(
-                    v.iter().map(|&x| x != 0.0).collect(),
-                    Validity::from_valid_iter(v.len(), v.iter().map(|x| !x.is_nan()))?,
-                )),
-                Column { data: ColumnData::F32(v) } => Ok(Column::bool_masked(
-                    v.iter().map(|&x| x != 0.0).collect(),
-                    Validity::from_valid_iter(v.len(), v.iter().map(|x| !x.is_nan()))?,
-                )),
-                // str / datetime sources are refused by `check_cast`
-                _ => unreachable!("refused by DType::check_cast"), // LCOV_EXCL_LINE
-            },
+            // Numeric truthiness preserves validity and treats every nonzero value as true.
+            DType::Bool => Column::bool_with(
+                (0..self.len()).map(|i| self.truth_at(i).unwrap_or(false)).collect(),
+                self.validity().clone(),
+            ),
             DType::I32 => {
-                let v = self.f64_domain("astype")?;
-                stats::try_collect(v.len(), v.iter().map(|&x| i32::try_from_f64(x).ok_or_else(|| float_to_int32_error(x)))).map(Column::i32)
+                let values = stats::try_collect(self.len(), (0..self.len()).map(|i| {
+                    if !self.is_valid_in_bounds(i) { return Ok(0); }
+                    let x = self.get_f64(i);
+                    i32::try_from_f64(x).ok_or_else(|| float_to_int32_error(x))
+                }))?;
+                Column::i32_with(values, self.validity().clone())
             }
-            // EVERY source's missing cells stay missing in the str target —
-            // including the in-band sentinels (float NaN, datetime NaT), which the
-            // raw bitmap doesn't cover. Without this, stringify materialises the
-            // sentinel as a literal 'NaN'/'NaT' value as a present string. The unified is_valid covers all three NA forms.
             DType::Utf8 => {
                 let n = self.len();
                 let super::TextCastPrice { payload_bytes: payload, has_missing: has_nulls } = self.text_cast_price();
@@ -481,8 +472,8 @@ impl Column {
         // each present cell as an exact integer or a float (never both)
         let cell = |i: usize| -> Option<std::result::Result<i64, f64>> {
             self.is_valid(i).then(|| match self {
-                Column { data: ColumnData::F64(v) } => Err(v[i]),
-                Column { data: ColumnData::F32(v) } => Err(v[i] as f64),
+                Column { data: ColumnData::F64(v, _) } => Err(v[i]),
+                Column { data: ColumnData::F32(v, _) } => Err(v[i] as f64),
                 other => Ok(other.get_i64(i)),
             })
         };
@@ -490,30 +481,29 @@ impl Column {
             DType::F64 => {
                 let mut out = admitted.alloc_vec(values, n)?;
                 match self {
-                    // Float targets carry NaN in-band, including canonicalized NaN payloads.
-                    Column { data: ColumnData::F32(v) } =>
-                        out.extend(v.iter().map(|&x| if x.is_nan() { f64::NAN } else { x as f64 })),
+                    Column { data: ColumnData::F32(v, valid) } =>
+                        out.extend((0..n).map(|i| if valid.is_valid_in_bounds(i) { f64::from(v[i]) } else { 0.0 })),
                     _ => {
                         for i in 0..n {
                             out.push(if self.is_valid(i) {
                                 let x = self.get_i64(i);
                                 i64_to_f64_exact(x).ok_or_else(|| inexact(&x))?
                             } else {
-                                f64::NAN
+                                0.0
                             });
                         }
                     }
                 }
-                Column::f64(out)
+                Column::f64(out).with_validity(self.validity().clone())
             }
             DType::F32 => {
                 let mut out = admitted.alloc_vec(values, n)?;
                 match self {
-                    Column { data: ColumnData::F64(v) } => {
-                        for &x in v.iter() {
-                            out.push(if x.is_nan() { f32::NAN } else {
-                                f64_to_f32_in_range(x).ok_or_else(|| out_of_range(&x))?
-                            });
+                    Column { data: ColumnData::F64(v, _) } => {
+                        for i in 0..n {
+                            out.push(if self.is_valid_in_bounds(i) {
+                                f64_to_f32_in_range(v[i]).ok_or_else(|| out_of_range(&v[i]))?
+                            } else { 0.0 });
                         }
                     }
                     _ => {
@@ -522,12 +512,12 @@ impl Column {
                                 let x = self.get_i64(i);
                                 i64_to_f32_exact(x).ok_or_else(|| inexact(&x))?
                             } else {
-                                f32::NAN
+                                0.0
                             });
                         }
                     }
                 }
-                Column::f32(out)
+                Column::f32(out).with_validity(self.validity().clone())
             }
             _ => {
                 // I64 / I32 (the remaining numeric targets)
@@ -565,7 +555,7 @@ impl Column {
     /// round-trip). Only a present, out-of-range value (a large `i64` into `i32`)
     /// errors; a missing cell never does.
     fn cast_int_bool(&self, to: DType) -> Result<Column> {
-        let validity = self.validity().cloned().unwrap_or_default();
+        let validity = self.validity().clone();
         let narrow_i32 = |v: &[i64]| -> Result<Vec<i32>> {
             stats::try_collect(v.len(), v.iter().enumerate().map(|(i, &x)| {
                 if validity.is_valid(i) {
@@ -607,9 +597,7 @@ impl Column {
     /// cell becomes NA, and any other non-empty string raises with the offending
     /// value. Never a silent NaN. `to` is numeric (caller guard).
     fn cast_str_to_numeric(v: &StrBuffer, val: &Validity, to: DType) -> Result<Column> {
-        // The cells we parse: present AND not blank. Blank / missing cells are NA
-        // in the result (an int target carries this in its validity; a float
-        // target writes NaN).
+        // Parse valid nonblank cells and mark the remaining cells missing.
         let parse_me: Vec<bool> = (0..v.len())
             .map(|i| val.is_valid(i) && !v.get(i).trim().is_empty())
             .collect();
@@ -619,18 +607,19 @@ impl Column {
                 v.get(i)
             ))
         };
+        let validity = Validity::from_valid_iter(v.len(), parse_me.iter().copied())?;
         match to {
             DType::F64 => {
-                let mut out = vec![f64::NAN; v.len()];
+                let mut out = vec![0.0_f64; v.len()];
                 for (i, slot) in out.iter_mut().enumerate() {
                     if parse_me[i] {
                         *slot = v.get(i).trim().parse::<f64>().map_err(|_| bad(i, "float64"))?;
                     }
                 }
-                Ok(Column::f64(out))
+                Column::f64_with(out, validity)
             }
             DType::F32 => {
-                let mut out = vec![f32::NAN; v.len()];
+                let mut out = vec![0.0_f32; v.len()];
                 for (i, slot) in out.iter_mut().enumerate() {
                     if parse_me[i] {
                         let text = v.get(i).trim();
@@ -641,12 +630,11 @@ impl Column {
                         *slot = value;
                     }
                 }
-                Ok(Column::f32(out))
+                Column::f32_with(out, validity)
             }
             // int targets: parse an integer literal (no funnel, so "1.5" raises
             // rather than truncating), carrying the blank/missing cells as NA.
             _ => {
-                let validity = Validity::from_valid_iter(v.len(), parse_me.iter().copied())?;
                 let mut out = vec![0i64; v.len()];
                 for (i, slot) in out.iter_mut().enumerate() {
                     if parse_me[i] {
@@ -676,29 +664,13 @@ fn explicit_infinity(text: &str) -> bool {
 #[cold]
 #[inline(never)]
 fn float_to_int32_error(value: f64) -> VolasError {
-    if !value.is_finite() {
-        VolasError::Value(format!("cannot convert non-finite {value} to int32"))
+    if value.is_nan() {
+        VolasError::DType("cannot convert NaN to int32".into())
+    } else if value.is_infinite() {
+        VolasError::Overflow(format!("{value} is out of the int32 range"))
     } else if value.fract() != 0.0 {
         VolasError::DType(format!("{value} is not exactly representable as int32"))
     } else {
         VolasError::Overflow(format!("{value} is out of the int32 range"))
     }
-}
-
-/// `astype` float -> int64: truncate toward zero (pandas `astype`), but a
-/// non-finite value or one past the int64 range raises instead of saturating to
-/// `i64::MAX` / `i64::MIN` (pandas raises on NaN / inf only).
-fn truncate_to_i64(v: &[f64]) -> Result<Column> {
-    stats::try_collect(v.len(), v.iter().map(|&x| {
-            if !x.is_finite() {
-                return Err(VolasError::Value(format!(
-                    "cannot convert non-finite value ({x}) to int64 (NaN / inf); \
-                     fill or drop it first"
-                )));
-            }
-            i64::try_from_f64(x.trunc()).ok_or_else(|| {
-                VolasError::Overflow(format!("{x} is out of the int64 range (astype)"))
-            })
-        }))
-        .map(Column::i64)
 }

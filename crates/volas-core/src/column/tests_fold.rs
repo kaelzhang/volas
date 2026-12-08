@@ -50,8 +50,8 @@ fn combine_at_numeric_ops_in_place() {
         (CombineOp::Replace, 5),
     ] {
         if op != CombineOp::Sum {
-            let mut c = Column::datetime(vec![3]);
-            c.combine_at(0, op, &Column::datetime(vec![5]), 0).unwrap();
+            let mut c = Column::datetime(vec![3]).unwrap();
+            c.combine_at(0, op, &Column::datetime(vec![5]).unwrap(), 0).unwrap();
             assert_eq!(c.get_i64(0), want, "datetime {op:?}");
         }
         let mut c = Column::i32(vec![3]);
@@ -60,8 +60,8 @@ fn combine_at_numeric_ops_in_place() {
     }
     // a NaT on either side makes a datetime Max / Min NaT
     for (acc, x) in [(3, i64::MIN), (i64::MIN, 3)] {
-        let mut c = Column::datetime(vec![acc]);
-        c.combine_at(0, CombineOp::Max, &Column::datetime(vec![x]), 0).unwrap();
+        let mut c = Column::datetime(vec![acc]).unwrap();
+        c.combine_at(0, CombineOp::Max, &Column::datetime(vec![x]).unwrap(), 0).unwrap();
         assert_eq!(c.get_i64(0), i64::MIN);
     }
 }
@@ -77,10 +77,10 @@ fn the_fold_support_table_is_owned_by_combine_op() {
         assert_eq!(Sum.supports(dt), dt.is_numeric(), "{dt}");
     }
     // a datetime sum / a bool max is rejected by both kernels, the cell unchanged
-    let mut d = Column::datetime(vec![3]);
-    let err = d.combine_at(0, Sum, &Column::datetime(vec![5]), 0).unwrap_err();
+    let mut d = Column::datetime(vec![3]).unwrap();
+    let err = d.combine_at(0, Sum, &Column::datetime(vec![5]).unwrap(), 0).unwrap_err();
     assert_eq!(err, VolasError::DType("cannot sum a datetime64[ns] column".into()));
-    assert!(d.init_at(0, Sum, &Column::datetime(vec![5]), 0).is_err());
+    assert!(d.init_at(0, Sum, &Column::datetime(vec![5]).unwrap(), 0).is_err());
     assert_eq!(d.get_i64(0), 3);
     let mut b = Column::bool(vec![true]);
     assert_eq!(
@@ -172,8 +172,8 @@ fn a_one_pass_reduce_equals_init_then_combine() {
         Column::i64(vec![3, 9, 1, 4]),
         Column::i64_masked(vec![0, 9, 1, 4], na(4, 0)),
         Column::i32_masked(vec![3, 9, 0, 4], na(4, 2)),
-        Column::datetime(vec![3, 9, 1, 4]),
-        Column::datetime(vec![3, 9, i64::MIN, 4]),
+        Column::datetime(vec![3, 9, 1, 4]).unwrap(),
+        { let values = vec![3, 9, i64::MIN, 4]; let valid = crate::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() },
         Column::bool_masked(vec![true, false, true, true], na(4, 3)),
         Column::bool(vec![true, false, true, false]),
         Column::str(vec!["a".into(), "b".into(), "c".into(), "d".into()]),
@@ -214,8 +214,8 @@ fn first_and_last_are_missing_when_any_input_is() {
         assert!(c.get_f64(0).is_nan(), "{op:?}");
         c.combine_at(0, op, &Column::f64(vec![2.0]), 0).unwrap();
         assert!(c.get_f64(0).is_nan(), "{op:?} sticky");
-        let mut d = Column::datetime(vec![1]);
-        d.combine_at(0, op, &Column::datetime(vec![i64::MIN]), 0).unwrap();
+        let mut d = Column::datetime(vec![1]).unwrap();
+        d.combine_at(0, op, &{ let values = vec![i64::MIN]; let valid = crate::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }, 0).unwrap();
         assert_eq!(d.get_i64(0), i64::MIN, "{op:?}");
         let mut i = Column::i32(vec![1]);
         i.combine_at(0, op, &Column::i32_masked(vec![9], Validity::from_valid_iter(1, [false]).unwrap()), 0).unwrap();
@@ -259,8 +259,8 @@ fn init_at_is_the_aggregate_of_one_value() {
         c.init_at(0, op, &Column::i32(vec![4]), 0).unwrap();
         assert_eq!((c.get_i64(0), c.is_valid(0)), (4, true), "i32 {op:?}");
     }
-    let mut c = Column::datetime(vec![1]);
-    c.init_at(0, Min, &Column::datetime(vec![9]), 0).unwrap();
+    let mut c = Column::datetime(vec![1]).unwrap();
+    c.init_at(0, Min, &Column::datetime(vec![9]).unwrap(), 0).unwrap();
     assert_eq!(c.get_i64(0), 9);
     let mut b = Column::bool_from_options([None]);
     b.init_at(0, Keep, &Column::bool(vec![true]), 0).unwrap();
@@ -283,8 +283,8 @@ fn an_integer_fold_never_wraps() {
     assert!(overflow(c.combine_at(0, Sum, &Column::i32(vec![1]), 0)));
     assert!(overflow(c.combine_at(0, Replace, &Column::i64(vec![1 << 40]), 0)));
     assert!(overflow(c.init_at(0, Keep, &Column::i64(vec![1 << 40]), 0)));
-    let mut d = Column::datetime(vec![5]);
-    d.combine_at(0, Max, &Column::datetime(vec![9]), 0).unwrap();
+    let mut d = Column::datetime(vec![5]).unwrap();
+    d.combine_at(0, Max, &Column::datetime(vec![9]).unwrap(), 0).unwrap();
     assert_eq!(d.get_i64(0), 9);
 }
 
@@ -300,7 +300,7 @@ fn check_fold_agrees_with_the_fold() {
         na_i64.clone(),
         Column::i32(vec![i32::MAX, 1]),
         Column::f64(vec![1.5, 2.0, f64::NAN, 9.0e15]),
-        Column::datetime(vec![5, i64::MIN]),
+        { let values = vec![5, i64::MIN]; let valid = crate::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() },
         Column::bool_from_options([Some(true), None]),
         Column::str_from_options([Some("x".to_string()), None]),
     ];
@@ -312,7 +312,7 @@ fn check_fold_agrees_with_the_fold() {
         na_i64,
         Column::i32(vec![0]),
         Column::i32(vec![i32::MAX]),
-        Column::datetime(vec![1]),
+        Column::datetime(vec![1]).unwrap(),
         Column::bool(vec![true]),
         Column::str(vec!["a".into()]),
     ];
@@ -358,10 +358,10 @@ fn unchanged_missing_float_folds_keep_shared_buffers_and_facts() {
             col.combine_at(3, op, &input, 0).unwrap();
             assert_eq!(col.known_has_nonfinite(), Some(true), "{op:?}");
             assert_eq!(col.known_has_nan(), Some(true), "{op:?}");
-            if let (Column { data: ColumnData::F64(a) }, Column { data: ColumnData::F64(b) }) = (&col, &snapshot) {
+            if let (Column { data: ColumnData::F64(a, _) }, Column { data: ColumnData::F64(b, _) }) = (&col, &snapshot) {
                 assert_eq!(a.as_ptr(), b.as_ptr(), "{op:?}");
             }
-            if let (Column { data: ColumnData::F32(a) }, Column { data: ColumnData::F32(b) }) = (&col, &snapshot) {
+            if let (Column { data: ColumnData::F32(a, _) }, Column { data: ColumnData::F32(b, _) }) = (&col, &snapshot) {
                 assert_eq!(a.as_ptr(), b.as_ptr(), "{op:?}");
             }
         }

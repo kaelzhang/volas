@@ -148,8 +148,10 @@ impl PySeries {
             let this = this;
             // boolean mask -> the True rows, as a new Series (pandas `s[bool_mask]`)
             if let Some(mask) = bool_mask_key(key, || Ok(std::borrow::Cow::Borrowed(this.inner.index())))? {
-                let sub = this.inner.filter_mask(&mask.values()).map_err(pyerr)?;
-                return Ok(Py::new(py, PySeries { inner: sub })?.into_any());
+                if mask.len() != this.inner.len() {
+                    return Err(PyValueError::new_err("boolean mask must match the series length").into());
+                }
+                return Ok(Py::new(py, this.reindexed(&mask.positions(false)?)?)?.into_any());
             }
             if let Some(i) = position_key(key)? {
                 let i = norm_idx(i, this.inner.len())?;
@@ -196,17 +198,12 @@ impl PySeries {
         let this = &mut *this;
         let n = this.inner.len();
         let positions: Vec<usize> = if let Some(mask) = bool_mask_key(key, || Ok(std::borrow::Cow::Borrowed(this.inner.index())))? {
-            let mask = mask.values();
             if mask.len() != n {
                 return Err(PyValueError::new_err(format!(
-                    "boolean mask length {} != series length {n}",
-                    mask.len()
+                    "boolean mask length {} != series length {n}", mask.len()
                 )));
             }
-            mask.iter()
-                .enumerate()
-                .filter_map(|(i, &m)| m.then_some(i))
-                .collect()
+            mask.positions(true)?
         } else if let Some(i) = position_key(key)? {
             vec![norm_idx(i, n)?]
         } else {

@@ -1,10 +1,7 @@
 """The reference oracle itself follows the documented missing-row rule.
 
-docs/indicator-inputs.md "Missing and non-finite inputs": a recursive indicator skips a row where
-any of its inputs is NaN, so its output equals the indicator run on the series with
-those rows deleted, NaN put back at their positions. ``oracle_reference`` applies that
-rule at its input boundary; these cases pin it on hand-computed series, then check volas
-agrees with the oracle on the same missing rows.
+The reference uses a NumPy NaN marker for excluded rows. The corresponding
+volas inputs carry NA. NumPy export puts NaN back at excluded and warm-up rows.
 """
 
 import numpy as np
@@ -57,6 +54,9 @@ def test_volas_matches_oracle_on_missing_rows(directive, fn):
         'close': [1.0, 2.0, nan, 3.0, 5.0, 4.0],
         'volume': [1.0, 2.0, 1.0, nan, 3.0, 2.0],
     }
-    got = DataFrame(cols)[directive].to_numpy()
+    masked = {key: np.ma.masked_invalid(values) for key, values in cols.items()}
+    result = DataFrame(masked)[directive]
+    got = result.to_numpy()
     want = fn(*(cols[k] for k in ('open', 'high', 'low', 'close', 'volume'))).to_numpy()
     np.testing.assert_allclose(got, want, rtol=1e-12, atol=1e-12, equal_nan=True)
+    assert result.isna().to_list() == np.isnan(want).tolist()

@@ -115,8 +115,9 @@ with_amount['amount'] = with_amount['close'] * with_amount['volume']
 with_amount.cumulate('1h', cumulators={'amount': 'sum'})
 ```
 
-The supported aggregators are `first`, `max`, `min`, `last` and `sum`. Each keeps
-its column's dtype, and each dtype supports:
+The supported aggregators are `first`, `max`, `min`, `last`, `sum` and `count`.
+`count` returns int64 for every input dtype. Other aggregators keep the
+column dtype and follow the table below.
 
 | dtype | `first` / `last` | `max` / `min` | `sum` |
 |---|---|---|---|
@@ -124,18 +125,12 @@ its column's dtype, and each dtype supports:
 | `datetime64[ns]` | ✓ | ✓ | — (`TypeError`) |
 | `bool` / `str` | ✓ | — (`TypeError`) | — (`TypeError`) |
 
-**A missing input is never skipped.** A period's `first` / `last` / `max` / `min` /
-`sum` is missing as soon as **any** of the period's values is missing — a `NaN`
-or `±inf` float, an int / bool / str `volas.NA`, a datetime `NaT` — whatever value
-a missing cell happens to carry, and an all-missing period is missing too. Finite
-inputs may still overflow an IEEE floating-point sum to `±inf`; that intermediate
-is not reclassified as a missing input. One `NaN` high inside a 15-minute bar thus
-gives that bar a `NaN` high (which the
-indicators then treat as a missing row) instead of the maximum of the known highs,
-which could understate the true range with no sign that data was missing. The live
-fold (`append` on a `time_frame` frame) and the batch `cumulate` run the same
-aggregation, so they always agree. pandas `resample` skips missing values instead
-(see [pandas compatibility](pandas-compatibility.md)).
+`cumulate(time_frame, cumulators=None, *, skipna=True, min_count=1, nan_policy="propagate")`
+and live folding use the same participation rules. By default, each column skips
+NA and returns NA when it has too few participating cells. A valid NaN propagates
+unless `nan_policy="omit"` or `"raise"` is selected. Infinity participates as a
+numeric value. The `count` aggregator counts valid cells, including NaN and
+infinity. The constructor accepts the same options for live folding.
 
 The `time_frame` may be a string label or a `TimeFrame` constant — see
 [TimeFrame](#timeframe) for the full list.
@@ -284,9 +279,8 @@ data columns (every column except the cached indicator ones), the same way in ev
 append form — a `DataFrame`, a `Row` or a scalar dict: a column the bar leaves out is
 a missing value of that bar. The open period, the in-place fold and the re-cumulation
 after a re-sent bar all read that one bar, so leaving `volume` out of a bar gives the
-period a missing `volume` (a missing input is never skipped), exactly as a batch
-`cumulate` of the same bars does, and a re-send of the bar with its `volume` restores
-it.
+bar an NA `volume`. The default sum skips that cell. Re-sending the bar with
+its volume includes the corrected value, just as in batch `cumulate`.
 
 ### Writing to a time-frame frame
 
@@ -302,7 +296,7 @@ silently drop:
   `cumulate` result), or a cached indicator column overwritten — was never carried by
   the period's fine bars, so they hold it as missing. The forming cell keeps the
   written value until the next bar of the period arrives; that fold makes it missing
-  (a missing input is never skipped), so the value is visibly stale, never wrong. A
+  if the fine bars supply no participating cell for the column. A
   forming row that closes without another bar keeps the written value. Later bars
   that carry the column fold it as usual.
 - A **new forming value** of a column the bars carry is exact while the period holds
@@ -526,6 +520,15 @@ into it, instead of re-cumulating the whole frame each tick. `df.cumulate(tf)`
 returns such a frame (the forming period kept live), or build one directly with
 `DataFrame(data, time_frame=..., cumulators=...)` (requires a DatetimeIndex).
 
+An empty time-aware frame keeps the fine-bar column order, dtypes and time
+index through derivation and pickle round trips. The first append uses this raw
+schema for admission even when an aggregation changes the displayed dtype.
+For example, `count` displays `int64` for a `float32` source column.
+
+In Rust, `Cumulator::into_parts()` returns the output frame, optional
+`OpenPeriod`, optional `volas_time::PeriodAggregate` and optional zero-row raw
+seed frame in that order.
+
 The frame keeps the bars of the **open period** in a small DataFrame of their own;
 its last row is their cumulation. On a tf-aware frame:
 
@@ -539,9 +542,8 @@ its last row is their cumulation. On a tf-aware frame:
   exchange `15m` kline pushed again and again while it forms — **replaces the
   last row whole** while it is the only bar held in the open period.
 - **Every bar is a complete bar of the frame's data columns.** A data column a bar
-  leaves out — in any append form — is a missing value of that bar, so the period's
-  aggregate of that column is missing, exactly as a batch `cumulate` of the same bars
-  gives. Re-sending the latest fine bar with the value replaces that bar.
+  leaves out supplies NA for that bar. Live folding applies the same
+  participation rules as batch `cumulate`. Re-sending the latest fine bar with the value replaces that bar.
 - **A write is taken only where the open period follows it exactly**: a new column
   enters the fine bars as missing (the next fold makes its forming cell missing), and
   a new forming value over several folded fine bars raises `ValueError` — see

@@ -113,13 +113,14 @@ fn numpy_column_import_holds_only_the_planned_output() {
         let expected = scope.get_item("expected").unwrap().unwrap();
         let mut failures = Vec::new();
         for (dtype, layout, array) in cases(&scope) {
-            let plan = PyColumnPlan::inspect(&array).unwrap().budget().peak;
-            assert_eq!(plan, ROWS as u128 * 8, "{dtype} {layout}: one int64 output");
-            let (column, _, bytes) = allocation::measure(|| crate::coerce::pyany_to_column(&array));
+            let plan = PyColumnPlan::inspect(&array, None).unwrap().budget().peak;
+            let validity = if dtype.contains('M') { (ROWS.div_ceil(64) * 8) as u128 } else { 0 };
+            assert_eq!(plan, ROWS as u128 * 8 + validity, "{dtype} {layout}: one native output and its priced validity");
+            let (column, _, bytes) = allocation::measure(|| crate::coerce::pyany_to_column(&array, None));
             let column = column.unwrap();
             let raw = expected.call1((&array,)).unwrap();
             let values = crate::numpy_input::numpy_input::<i64>(&raw).unwrap().unwrap().into_vec().unwrap();
-            let want = if dtype.contains('M') { Column::datetime(values) } else { Column::i64(values) };
+            let want = if dtype.contains('M') { Column::datetime(values).unwrap() } else { Column::i64(values) };
             assert!(column.equals_exact(&want), "{dtype} {layout}: the contiguous native array's values");
             let ratio = bytes as f64 / plan as f64;
             eprintln!("column {dtype:>8} {layout:<16} heap/plan = {ratio:.3}");
@@ -194,7 +195,7 @@ REFUSALS = {
     'str to bool': (lambda: DataFrame({'s': np.full(N, 'x')}, dtype='bool'),
         'cannot cast a str column to bool'),
     'int32 epoch': (lambda: DataFrame({'i': np.zeros(N, 'i4')}, dtype='datetime64[s]'),
-        'cannot read a int32 column as an epoch timestamp (need int64 / float64)'),
+        'cannot read a int32 column as an epoch timestamp (need int64)'),
     'frame dtype=': (lambda: DataFrame(FRAME, dtype='float64'),
         \"cannot cast a datetime column to float (lossy past 2^53 ns); use astype('int64') for the exact epoch nanoseconds\"),
     'frame astype': (lambda: FRAME.astype({'a': 'float64', 't': 'float64'}),

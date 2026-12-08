@@ -21,7 +21,7 @@ use std::sync::Arc;
 use pyo3::exceptions::PyBufferError;
 use pyo3::ffi;
 use pyo3::prelude::*;
-use volas_core::{Buffer, Column, ColumnBorrowExport, Element, StrBuffer, Validity};
+use volas_core::{Buffer, Column, ColumnView, Element};
 
 /// (`kDLCPU`, device 0) — the only device volas data lives on.
 pub(crate) use crate::dlpack_tensor::DEVICE_CPU;
@@ -64,17 +64,29 @@ unsafe extern "C" fn capsule_destructor_versioned(capsule: *mut ffi::PyObject) {
 /// `(data ptr, dtype, element count, keep-alive)` for a DLPack-exportable column. With
 /// `copy`, the buffer is materialised into a fresh owned allocation (an independent,
 /// writable view); otherwise it is borrowed (the keep-alive shares the frame's buffer).
-/// Errors for a dtype DLPack cannot carry (str / datetime) or an integer/bool column
-/// with missing values (DLPack has no null mask; a float `NaN` is in-band, so it is fine).
-fn dl_parts(
-    col: &Column,
-    copy: bool,
-) -> PyResult<(*mut c_void, DLDataType, usize, Arc<dyn Any + Send + Sync>)> {
-    col.export(DlExport { copy })
+/// DLPack represents dense numeric and boolean cells directly.
+fn dl_parts(col: &Column, copy: bool) -> DlParts {
+    let view = col.view();
+    if matches!(view, ColumnView::Str(..) | ColumnView::Datetime(..)) {
+        return Err(unsupported(col.dtype().name()));
+    }
+    if col.has_missing() {
+        return Err(PyBufferError::new_err("cannot export a column with missing values via DLPack"));
+    }
+    let export = DlExport { copy };
+    match view {
+        ColumnView::F64(v, _) => export.parts(v, KDL_FLOAT, 64),
+        ColumnView::F32(v, _) => export.parts(v, KDL_FLOAT, 32),
+        ColumnView::I64(v, _) => export.parts(v, KDL_INT, 64),
+        ColumnView::I32(v, _) => export.parts(v, KDL_INT, 32),
+        ColumnView::Bool(v, _) => export.parts(v, KDL_BOOL, 8),
+        ColumnView::Str(..) | ColumnView::Datetime(..) => unreachable!(),
+    }
 }
 
 struct DlExport { copy: bool }
 type DlParts = PyResult<(*mut c_void, DLDataType, usize, Arc<dyn Any + Send + Sync>)>;
+
 impl DlExport {
     fn parts<T: Element + Clone + Send + Sync + 'static>(self, buffer: &Buffer<T>, code: u8, bits: u8) -> DlParts {
         let owned;
@@ -88,22 +100,6 @@ impl DlExport {
         let data = if b.is_empty() { ptr::null_mut() } else { b.as_ptr() as *mut c_void };
         Ok((data, DLDataType { code, bits, lanes: 1 }, b.len(), b.keepalive()))
     }
-    fn present(self, valid: &Validity) -> PyResult<Self> {
-        if valid.has_nulls() {
-            return Err(PyBufferError::new_err("cannot export a column with missing values via DLPack (DLPack has no null mask) — fill the NA first"));
-        }
-        Ok(self)
-    }
-}
-impl ColumnBorrowExport for DlExport {
-    type Output = DlParts;
-    fn f64(self, v: &Buffer<f64>) -> DlParts { self.parts(v, KDL_FLOAT, 64) }
-    fn f32(self, v: &Buffer<f32>) -> DlParts { self.parts(v, KDL_FLOAT, 32) }
-    fn i64(self, v: &Buffer<i64>, valid: &Validity) -> DlParts { self.present(valid)?.parts(v, KDL_INT, 64) }
-    fn i32(self, v: &Buffer<i32>, valid: &Validity) -> DlParts { self.present(valid)?.parts(v, KDL_INT, 32) }
-    fn bool(self, v: &Buffer<bool>, valid: &Validity) -> DlParts { self.present(valid)?.parts(v, KDL_BOOL, 8) }
-    fn str(self, _: &StrBuffer, _: &Validity) -> DlParts { Err(unsupported("str")) }
-    fn datetime(self, _: &Buffer<i64>) -> DlParts { Err(unsupported("datetime64[ns]")) }
 }
 fn unsupported(dtype: &str) -> PyErr {
     PyBufferError::new_err(format!("cannot export a {dtype} column via DLPack (only numeric / bool dtypes are supported)"))

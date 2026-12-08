@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::materialization::MemoryBudget;
+use crate::stats::RankMethod;
 
 /// The right operand of an element-wise binary operation.
 #[derive(Clone, Copy, Debug)]
@@ -29,7 +30,7 @@ impl Operand<'_> {
             Operand::Cell { cell, .. } => (cell, true),
         };
         let dtype = column.dtype();
-        OperandShape { dtype, masked: !dtype.is_float() && column.has_missing(), cell, zero_divisor: false }
+        OperandShape { dtype, masked: column.has_missing(), cell, zero_divisor: false }
     }
 
     /// Check the operand against a left column of `rows` rows.
@@ -94,7 +95,7 @@ impl Column {
     /// once (see [`to_f64_domain`](Self::to_f64_domain)).
     pub fn f64_domain(&self, op: &str) -> Result<std::borrow::Cow<'_, [f64]>> {
         match &self.data {
-            ColumnData::F64(v) => Ok(std::borrow::Cow::Borrowed(v.as_slice())),
+            ColumnData::F64(v, _) => Ok(std::borrow::Cow::Borrowed(v.as_slice())),
             _ => self.to_f64_domain(op).map(std::borrow::Cow::Owned),
         }
     }
@@ -102,6 +103,20 @@ impl Column {
     /// Apply the self-contained operation `op` after admitting its planned
     /// output and scratch against `budget`; a refused plan allocates nothing.
     pub fn unary_in_budget(&self, op: UnaryOp, budget: &mut MemoryBudget) -> Result<Column> {
+        use reduce::Reduction;
+        let cumulative = match op {
+            UnaryOp::CumSum => Some(Reduction::Sum),
+            UnaryOp::CumProd => Some(Reduction::Prod),
+            UnaryOp::CumMin => Some(Reduction::Min),
+            UnaryOp::CumMax => Some(Reduction::Max),
+            _ => None,
+        };
+        if let Some(reduction) = cumulative {
+            let dtype = self.dtype();
+            if (dtype.is_numeric() || dtype == DType::Bool) && (self.has_missing() || self.has_nan()) {
+                return self.cumulatively_reduce(reduction, Default::default(), budget);
+            }
+        }
         let operation = ColumnOp::Unary(op);
         match op {
             UnaryOp::Abs => self.admitted(operation, budget, Self::abs_kernel),
@@ -120,8 +135,8 @@ impl Column {
             UnaryOp::Shift { n } => self.admitted(operation, budget, |col| col.shift_kernel(n)),
             UnaryOp::FillDir { forward } => self.admitted(operation, budget, |col| col.fill_dir_kernel(forward)),
             UnaryOp::FillNa { value } => self.admitted(operation, budget, |col| col.fillna_kernel(value)),
-            UnaryOp::Rank { method, ascending, pct, na_top } => self.admitted(operation, budget, |col| {
-                Ok(Column::f64(col.rank_kernel(method, ascending, pct, na_top)))
+            UnaryOp::Rank { method, ascending, pct } => self.admitted(operation, budget, |col| {
+                col.rank_kernel(method, ascending, pct)
             }),
             UnaryOp::NaMask { present } => self.admitted(operation, budget, |col| {
                 Ok(Column::bool(col.validity_mask(present)))
@@ -138,6 +153,13 @@ impl Column {
     /// row-sized operand conversion against `budget`.
     pub fn arith_in_budget(&self, rhs: Operand<'_>, op: ArithOp, budget: &mut MemoryBudget) -> Result<Column> {
         rhs.require_rows(self.len())?;
+        let pair = Pair::of(self, rhs);
+        pair.left.require_numeric()?;
+        pair.right.require_numeric()?;
+        let mode = plan::ArithmeticMode::Column { zero_divisor: false };
+        if plan::arithmetic_dtype(pair.left.dtype(), pair.right.dtype(), op, mode).is_none() {
+            return Err(VolasError::DType("arithmetic operator is unsupported for two Boolean operands".into()));
+        }
         let shape = self.arith_shape(rhs, op);
         let operand = match rhs {
             Operand::Column(column) => Some(column),
@@ -163,11 +185,25 @@ impl Column {
         shape
     }
 
-    /// Element-wise comparison with `rhs` (a non-nullable bool mask) after
-    /// admitting the mask against `budget`.
+    /// Compare matching cells, admitting the Boolean output and its validity.
     pub fn compare_in_budget(&self, rhs: Operand<'_>, op: CmpOp, budget: &mut MemoryBudget) -> Result<Column> {
         rhs.require_rows(self.len())?;
-        self.admitted(ColumnOp::Compare, budget, |col| col.compare_kernel(rhs, op))
+        let pair = Pair::of(self, rhs);
+        pair.check_comparable()?;
+        let n = self.len();
+        let masked = pair.left.has_missing() || pair.right.has_missing();
+        let kind = crate::BufferKind::FixedColumn {
+            dtype: DType::Bool, rows: n, spare: 0,
+            validity: if masked { crate::ValiditySpec::Bitmap { rows: n } } else { crate::ValiditySpec::None },
+        };
+        let (plan, slot) = crate::MaterializationPlan::single("comparison result", n, kind);
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
+        let out = self.compare_kernel(rhs, op)?;
+        admitted.claim_external(slot, self.newly_allocated_bytes(Some(pair.right), &out));
+        admitted.finish();
+        scope.commit();
+        Ok(out)
     }
 
     /// Bitwise operations with `rhs` after admitting the typed result against `budget`.
@@ -175,7 +211,7 @@ impl Column {
         rhs.require_rows(self.len())?;
         let rhs_dtype = match rhs {
             Operand::Column(column) => Some(column.dtype()),
-            // NaN in a scalar cell represents an untyped missing operand.
+            // A missing scalar with the default float dtype is untyped here.
             Operand::Cell { cell, .. } if cell.dtype().is_float() && !cell.is_valid(0) => None,
             Operand::Cell { cell, .. } => Some(cell.dtype()),
         };
@@ -209,14 +245,7 @@ impl Column {
         self.arith_in_budget(rhs.into(), ArithOp::FloorDiv, &mut MemoryBudget::host_default())
     }
 
-    /// Element-wise comparison (pandas `== != < <= > >=`) producing a **non-nullable
-    /// bool** mask: `str` / `datetime` / `bool` compare by their native
-    /// value (NOT through the `to_f64_vec` funnel, which maps `str` to `NaN` and
-    /// loses `datetime` precision), numeric kinds compare exactly. A missing slot
-    /// (either side NA) follows IEEE — `!=` is `true`, every other op `false`,
-    /// matching the existing numeric comparison. Comparing two incompatible kinds
-    /// (e.g. `str` vs a number) is a [`VolasError::DType`]; unequal lengths are a
-    /// [`VolasError::Shape`].
+    /// Compare matching cells in their exact value domains. NA yields Boolean NA.
     pub fn compare<'a>(&self, rhs: impl Into<Operand<'a>>, op: CmpOp) -> Result<Column> {
         self.compare_in_budget(rhs.into(), op, &mut MemoryBudget::host_default())
     }
@@ -299,18 +328,13 @@ impl Column {
     }
 
     /// Shift values by `n` periods (pandas `shift`), dtype-preserving for every
-    /// dtype (`str` included). Vacated cells become missing (`NaN` for float,
-    /// `volas.NA` for int/bool/str, `NaT` for datetime); a shifted-in value keeps
-    /// its own missingness.
+    /// dtype. Vacated cells become NA. Shifted cells keep their original validity.
     pub fn shift(&self, n: isize) -> Result<Column> {
         self.unary(UnaryOp::Shift { n })
     }
 
-    /// Discrete difference `x[i] - x[i-n]` (pandas `diff`), dtype-preserving: the
-    /// first `n` cells (the shift gap) are missing. `diff` **is** subtraction, so it
-    /// inherits [`binary`](Self::binary)'s rules: int stays int (NA gap), bool-bool
-    /// subtraction is unsupported, and `str` / `datetime` raise — a datetime
-    /// difference requires a timedelta dtype.
+    /// Compute `x[i] - x[i-n]`, or XOR for Boolean cells. A vacant or missing
+    /// operand produces NA.
     pub fn diff(&self, n: isize) -> Result<Column> {
         self.unary(UnaryOp::Diff { n })
     }
@@ -335,18 +359,11 @@ impl Column {
     /// numeric by value, `str` lexically, `datetime` by raw `i64`, `bool` by
     /// `false < true`. The result is always `f64` (ties can average to `x.5`), so
     /// rank is order-based, not a numeric-arithmetic op.
-    pub fn rank(&self, method: stats::RankMethod, ascending: bool, pct: bool) -> Result<Column> {
-        self.rank_with_na(method, ascending, pct, None)
+    pub fn rank(&self, method: RankMethod, ascending: bool, pct: bool) -> Result<Column> {
+        self.unary(UnaryOp::Rank { method, ascending, pct })
     }
 
-    /// Rank missing cells as one tie group, at the top (`Some(true)`) or bottom
-    /// (`Some(false)`) of the order, or keep them missing (`None`).
-    pub fn rank_with_na(&self, method: stats::RankMethod, ascending: bool, pct: bool, na_top: Option<bool>) -> Result<Column> {
-        self.unary(UnaryOp::Rank { method, ascending, pct, na_top })
-    }
-
-    /// The boolean mask of present (`present = true`) or missing cells, across
-    /// every dtype (a float `NaN`, an int / bool / str hole, a datetime `NaT`).
+    /// The Boolean mask of valid (`present = true`) or missing cells for any dtype.
     pub fn na_mask(&self, present: bool) -> Result<Column> {
         self.unary(UnaryOp::NaMask { present })
     }

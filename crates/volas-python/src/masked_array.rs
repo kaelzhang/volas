@@ -2,21 +2,19 @@
 //!
 //! Native fixed-width layouts (`f64`, `f32`, `f16`, signed/unsigned integers, `bool`,
 //! `datetime64`) are read directly at byte strides in Rust with masked positions written
-//! as `NaN` / `NaT` / zero + validity bit — eliminating `data.copy()` and the second
-//! buffer copy in `with_missing_mask`. Fallback dtypes (`object`, text, `longdouble`,
-//! structured) charge their full temporary copy + conversion peak before allocating.
+//! as a cleared validity bit. Fallback dtypes read individual present cells only.
 
 use numpy::{PyArrayDescr, PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use volas_core::{datetime, Buffer, Column, DType, Validity};
+use volas_core::{datetime, Buffer, Column, DType, FloatNaNMode, MemoryBudget, Validity};
 
 use crate::array_like::NumpyKind;
 use crate::coerce::{
     base_ndarray, column_rank_error, int64_overflow, ndarray_method, numpy_ma, numpy_time_dtype,
-    plain_ndarray_to_column, CoerceDepth,
+    CoerceDepth,
 };
-use crate::frame_input::{object_array_bytes, ColumnBudget, Layout, PlannedSource};
+use crate::frame_input::{mask_bytes, ColumnBudget, Layout, PlannedSource};
 use crate::materializes::Materializes;
 use crate::numpy_input::numpy_bools;
 use crate::pyerr;
@@ -28,7 +26,7 @@ use crate::sequence::LIST_SLOT;
 #[derive(Clone, Copy)]
 pub(crate) enum MaskedLayout {
     Direct(DirectLayout),
-    Fallback { itemsize: usize },
+    Cells,
 }
 
 /// How [`MaskedPair::read`] reads a fixed-width element at byte strides: its width and
@@ -49,21 +47,6 @@ pub(crate) enum DirectLayout {
     UInt8,
     Bool,
     Datetime,
-}
-
-/// The bytes a masked column of `len` cells of `dtype` retains: its values, and a
-/// validity bitmap for a dtype without an in-band missing value.
-fn masked_column_bytes(dtype: DType, len: usize) -> u128 {
-    let n = len as u128;
-    let valid = len.div_ceil(8) as u128;
-    match dtype {
-        DType::F64 | DType::Datetime => n.saturating_mul(8),
-        DType::F32 => n.saturating_mul(4),
-        DType::I64 => n.saturating_mul(8).saturating_add(valid),
-        DType::I32 => n.saturating_mul(4).saturating_add(valid),
-        DType::Bool => n.saturating_add(valid),
-        DType::Utf8 => n.saturating_add(1).saturating_mul(8).saturating_add(valid),
-    }
 }
 
 impl MaskedLayout {
@@ -105,7 +88,7 @@ impl MaskedLayout {
                 | NumpyKind::Bytes
                 | NumpyKind::Void,
                 _,
-            ) => return Ok(Self::Fallback { itemsize }),
+            ) => return Ok(Self::Cells),
         };
         Ok(Self::Direct(direct))
     }
@@ -115,13 +98,13 @@ impl MaskedLayout {
     /// array's text at most its item size a cell; values whose dtype their cells decide
     /// at a lower bound of a word each.
     pub(crate) fn retained_bytes(self, (kind, itemsize): (NumpyKind, usize), len: usize) -> u128 {
-        let valid = len.div_ceil(8) as u128;
+        let valid = mask_bytes(len);
         match Materializes::numpy(kind, itemsize) {
             Materializes::To(DType::Utf8) => {
                 Materializes::To(DType::Utf8).retained_bytes((kind, itemsize), len).saturating_add(valid)
             }
-            Materializes::To(dtype) => masked_column_bytes(dtype, len),
-            Materializes::Undecided | Materializes::Refused(_) => (len as u128).saturating_mul(8),
+            Materializes::To(dtype) => crate::pandas_buffers::fixed_bytes(dtype, len, true),
+            Materializes::Undecided | Materializes::Refused(_) => (len as u128).saturating_mul(8).saturating_add(valid),
         }
     }
 
@@ -134,15 +117,9 @@ impl MaskedLayout {
         let mask = if mask_alloc { n } else { 0 };
         let retained = self.retained_bytes(layout, len);
         match self {
-            Self::Fallback { itemsize, .. } => {
-                // getmaskarray (n) + missing Vec<bool> (n) + data.copy() (itemsize*n)
-                // + tolist()/listed() (LIST_SLOT*n) + output column (retained).
-                let copy_and_list = n.saturating_mul(
-                    1u128
-                        .saturating_add(itemsize as u128)
-                        .saturating_add(LIST_SLOT as u128),
-                );
-                mask.saturating_add(copy_and_list).saturating_add(retained)
+            Self::Cells => {
+                // getmaskarray, Rust flags and held Python scalar references.
+                mask.saturating_add(n.saturating_mul(1 + LIST_SLOT as u128)).saturating_add(retained)
             }
             Self::Direct(_) => mask.saturating_add(retained),
         }
@@ -164,51 +141,22 @@ pub(crate) struct MaskedArrayPlan<'py> {
 }
 
 impl<'py> MaskedArrayPlan<'py> {
-    /// Plan a NumPy masked array: an `object` array's cells (masked ones too) are read in
-    /// place and the column priced at their text when they build a string column; a
-    /// `<U` array's item size bounds its text.
-    pub(crate) fn inspect(v: &Bound<'py, PyAny>) -> PyResult<Option<Self>> {
+    /// Inspect only the array's metadata. Hidden object and text cells are never priced from their payload.
+    pub(crate) fn inspect(v: &Bound<'py, PyAny>, mode: FloatNaNMode) -> PyResult<Option<Self>> {
         let Some(ma) = numpy_ma(v)? else { return Ok(None) };
         let array = v.cast::<PyUntypedArray>()?;
+        if array.ndim() != 1 {
+            return Err(column_rank_error());
+        }
         let dtype = array.dtype();
         let layout = MaskedLayout::from_dtype(&dtype)?;
         let numpy_layout = (NumpyKind::of_dtype(&dtype), dtype.itemsize());
         let rows = array.len();
-        let layout_bytes = layout.retained_bytes(numpy_layout, rows);
-        // the column is priced at its layout's bytes, or the text its cells hold
-        let text = match numpy_layout.0 {
-            // a masked cell is built missing: the column then has a validity bitmap
-            NumpyKind::Object => {
-                let validity = (rows.div_ceil(64) as u128) * 8;
-                let price = object_array_bytes(array)?;
-                price.read.then(|| price.bytes.saturating_add(validity).max(layout_bytes))
-            }
-            // fixed-width text: its item size bounds a cell's text
-            NumpyKind::FixedText => Some(layout_bytes),
-            // a `StringDType` array's text is priced as it is read; fixed-width values
-            // are priced by their layout
-            NumpyKind::VarText
-            | NumpyKind::Bool
-            | NumpyKind::Signed
-            | NumpyKind::Unsigned
-            | NumpyKind::Float
-            | NumpyKind::Complex
-            | NumpyKind::Instant
-            | NumpyKind::Duration
-            | NumpyKind::Bytes
-            | NumpyKind::Void
-            | NumpyKind::Other => None,
-        };
-        let retained = text.unwrap_or(layout_bytes);
-        // the peak building it holds, its priced bytes among them
-        let peak = layout.peak_bytes(numpy_layout, rows, true).saturating_add(retained - layout_bytes);
+        let retained = layout.retained_bytes(numpy_layout, rows);
+        let peak = layout.peak_bytes(numpy_layout, rows, true);
         let materializes = Materializes::numpy(numpy_layout.0, numpy_layout.1);
         let budget = ColumnBudget::owned(rows, peak, retained, materializes);
-        let contract = PlannedSource::of_array(NUMPY_MASKED, array, budget);
-        let contract = match text {
-            Some(text) => contract.with_text(text),
-            None => contract,
-        };
+        let contract = PlannedSource::of_array(NUMPY_MASKED, array, budget).with_mode(mode);
         Ok(Some(Self { v: array.clone(), ma, contract, layout }))
     }
 
@@ -236,8 +184,13 @@ impl<'py> MaskedArrayPlan<'py> {
     pub(crate) fn build(self, depth: CoerceDepth, max_bytes: u64) -> PyResult<Column> {
         self.admit_single()?;
         self.check_source()?;
+        let budget = self.budget();
+        MemoryBudget::with_cap(Some(max_bytes)).check_transient(budget.rows, budget.peak, NUMPY_MASKED).map_err(pyerr)?;
         match self.layout {
-            MaskedLayout::Fallback { .. } => self.build_fallback(depth, max_bytes),
+            MaskedLayout::Cells => {
+                depth.descend()?;
+                self.build_cells(max_bytes)
+            }
             MaskedLayout::Direct(_) => {
                 let mask = self
                     .ma
@@ -245,34 +198,46 @@ impl<'py> MaskedArrayPlan<'py> {
                     .cast_into::<PyUntypedArray>()
                     .map_err(|_| PyTypeError::new_err(MASK_NOT_BOOL))?;
                 let data = base_ndarray(self.v.as_any())?.cast_into::<PyUntypedArray>()?;
-                MaskedPair::admit(NUMPY_MASKED, data, mask, &self.contract)?.read()
+                let available = max_bytes.saturating_sub(self.contract.rows() as u64);
+                MaskedPair::admit(NUMPY_MASKED, data, mask, &self.contract)?.read(self.contract.mode(), available)
             }
         }
     }
 
-    fn build_fallback(self, depth: CoerceDepth, max_bytes: u64) -> PyResult<Column> {
-        let py = self.v.py();
+    fn build_cells(self, max_bytes: u64) -> PyResult<Column> {
+        let rows = self.contract.rows();
+        let budget = MemoryBudget::with_cap(Some(max_bytes));
         let mask = self.ma.call_method1("getmaskarray", (&self.v,))?;
-        let missing = numpy_bools(&mask)?
-            .ok_or_else(|| PyTypeError::new_err(MASK_NOT_BOOL))?;
-        Column::check_missing_mask(self.contract.rows(), &missing).map_err(pyerr)?;
-        let mut data = base_ndarray(self.v.as_any())?;
-        self.contract.check_array(data.cast()?)?;
-        if missing.contains(&true) {
-            data = ndarray_method(&data, "copy", &[], None)?;
-            let dtype = data.cast::<PyUntypedArray>()?.dtype();
-            let hole = if NumpyKind::of_dtype(&dtype) == NumpyKind::Object {
+        let missing = numpy_bools(&mask)?.ok_or_else(|| PyTypeError::new_err(MASK_NOT_BOOL))?;
+        Column::check_missing_mask(rows, &missing).map_err(pyerr)?;
+        let data = base_ndarray(self.v.as_any())?.cast_into::<PyUntypedArray>()?;
+        self.contract.check_array(&data)?;
+        let dtype = data.dtype();
+        let na = dtype.getattr_opt("na_object")?;
+        let mut cells = volas_core::reserve_rows(rows, "unmasked NumPy values").map_err(pyerr)?;
+        let py = self.v.py();
+        let mut held = (rows as u128).saturating_mul(2 + LIST_SLOT as u128);
+        for (row, masked) in missing.into_iter().enumerate() {
+            let cell = if masked {
                 py.None().into_bound(py)
             } else {
-                py.import("numpy")?.call_method1("zeros", ((), dtype))?
+                let value = ndarray_method(data.as_any(), "__getitem__", &[row.into_pyobject(py)?.into_any()], None)?;
+                if na.as_ref().is_some_and(|na| value.is(na)) { py.None().into_bound(py) } else { value }
             };
-            data.set_item(&mask, hole)?;
+            let cell = crate::cell_scalar::held_cell(cell, |bytes, payload| {
+                held = held.saturating_add(bytes).saturating_add(payload);
+                budget.check_transient(rows, held.saturating_add(self.contract.budget().retained), NUMPY_MASKED).map_err(pyerr)
+            })?;
+            cells.push(cell);
         }
-        let planned = self.contract.within(max_bytes);
-        let col = plain_ndarray_to_column(data.cast::<PyUntypedArray>()?, depth.descend()?, Some(&planned))?;
-        drop(data);
-        col.with_missing_mask(&missing).map_err(pyerr)
+        let planned = self.contract.within(budget.limit().saturating_sub(held) as u64);
+        let read = || cells.iter().cloned();
+        match planned.budget().dtype() {
+            Some(dtype) => crate::sequence::declared_column(read, rows, dtype, Some(&planned)),
+            None => crate::sequence::CellLayout::read(read(), rows, planned.mode())?.build(read, Some(&planned)),
+        }
     }
+
 }
 
 const MASK_NOT_BOOL: &str = "a masked array's mask must be a 1-D bool array";
@@ -343,7 +308,7 @@ impl<'py> MaskedPair<'py> {
     /// array's shape, dtype and buffer are mutable (`resize`, `dtype` assignment): the
     /// pair is checked again against what was admitted, after the last Python call and
     /// right before its buffers are read.
-    pub(crate) fn read(&self) -> PyResult<Column> {
+    pub(crate) fn read(&self, mode: FloatNaNMode, max_bytes: u64) -> PyResult<Column> {
         let unit = match self.layout {
             DirectLayout::Datetime => Some(numpy_time_dtype(&self.data.dtype().into_any())?),
             _ => None,
@@ -353,7 +318,7 @@ impl<'py> MaskedPair<'py> {
         // of `self.len()` elements of `self.layout` (the layout the admitted extent's
         // dtype maps to) and of 1-byte bools, and nothing below runs Python or mutates
         // either buffer while their elements are read.
-        unsafe { read_direct(&self.data, &self.mask, self.layout, unit) }
+        unsafe { read_direct(&self.data, &self.mask, self.layout, unit, self.dtype, mode, max_bytes) }
     }
 
     /// Refuse the pair once its values are no longer 1-D of the admitted length and
@@ -378,7 +343,7 @@ fn checked_layout(
     let dtype = data.dtype();
     let layout = match MaskedLayout::from_dtype(&dtype)? {
         MaskedLayout::Direct(layout) => layout,
-        MaskedLayout::Fallback { .. } => return Err(direct_layout_error(source, &dtype)),
+        MaskedLayout::Cells => return Err(direct_layout_error(source, &dtype)),
     };
     if mask.ndim() != 1 || NumpyKind::of_dtype(&mask.dtype()) != NumpyKind::Bool || mask.dtype().itemsize() != 1 {
         return Err(PyTypeError::new_err(MASK_NOT_BOOL));
@@ -392,6 +357,12 @@ fn checked_layout(
     }
     if let Some(rows) = declared {
         check_declared_rows(source, len, rows)?;
+    }
+    for array in [data, mask] {
+        let last = isize::try_from(len.saturating_sub(1)).ok();
+        if last.and_then(|last| last.checked_mul(array.strides()[0])).is_none() {
+            return Err(PyValueError::new_err(format!("{source} stride exceeds the addressable range")));
+        }
     }
     Ok(layout)
 }
@@ -420,6 +391,9 @@ unsafe fn read_direct(
     mask: &Bound<'_, PyUntypedArray>,
     layout: DirectLayout,
     unit: Option<(String, i64)>,
+    dtype: DType,
+    mode: FloatNaNMode,
+    max_bytes: u64,
 ) -> PyResult<Column> {
     let len = data.len();
     let d_ptr = unsafe { (*data.as_array_ptr()).fields.data.cast::<u8>() };
@@ -431,8 +405,32 @@ unsafe fn read_direct(
         // SAFETY: `i < len`, and `m_ptr` + `i * m_stride` is a readable bool byte.
         unsafe { *m_ptr.offset(i as isize * m_stride) != 0 }
     };
-    let validity = || -> PyResult<Validity> {
-        Validity::from_valid_iter(len, (0..len).map(|i| !is_masked(i))).map_err(pyerr)
+    let budget = MemoryBudget::with_cap(Some(max_bytes));
+    let bytes = |nullable| crate::pandas_buffers::fixed_bytes(dtype, len, nullable);
+    budget.check_transient(len, bytes(false), "column values").map_err(pyerr)?;
+    let instant = |i| read_u64(d_ptr, i, d_stride, swapped) as i64;
+    let present = (0..len).map(|i| {
+        if is_masked(i) {
+            return false;
+        }
+        if matches!(layout, DirectLayout::Datetime) {
+            return instant(i) != datetime::NAT;
+        }
+        if mode == FloatNaNMode::Preserve {
+            return true;
+        }
+        match layout {
+            DirectLayout::Float64 => !mode.is_na(f64::from_bits(read_u64(d_ptr, i, d_stride, swapped))),
+            DirectLayout::Float32 => !mode.is_na(f32::from_bits(read_u32(d_ptr, i, d_stride, swapped))),
+            DirectLayout::Float16 => !mode.is_na(f16_bits_to_f64(read_u16(d_ptr, i, d_stride, swapped))),
+            _ => true,
+        }
+    });
+    let validity = if present.clone().any(|valid| !valid) {
+        budget.check_transient(len, bytes(true), "column values").map_err(pyerr)?;
+        Validity::from_valid_iter(len, present).map_err(pyerr)?
+    } else {
+        Validity::dense()
     };
     let reserve = |n: usize| -> PyResult<Vec<i64>> {
         volas_core::reserve_rows(n, "NumPy values").map_err(pyerr)
@@ -442,59 +440,44 @@ unsafe fn read_direct(
         DirectLayout::Float64 => {
             let mut out = volas_core::reserve_rows::<f64>(len, "NumPy values").map_err(pyerr)?;
             for i in 0..len {
-                if is_masked(i) {
-                    out.push(f64::NAN);
-                } else {
-                    let bits = read_u64(d_ptr, i, d_stride, swapped);
-                    out.push(f64::from_bits(bits));
-                }
+                out.push(if validity.is_valid(i) { f64::from_bits(read_u64(d_ptr, i, d_stride, swapped)) } else { 0.0 });
             }
-            Ok(Column::f64(out))
+            Column::f64_with(out, validity).map_err(pyerr)
         }
         DirectLayout::Float32 => {
             let mut out = volas_core::reserve_rows::<f32>(len, "NumPy values").map_err(pyerr)?;
             for i in 0..len {
-                if is_masked(i) {
-                    out.push(f32::NAN);
-                } else {
-                    let bits = read_u32(d_ptr, i, d_stride, swapped);
-                    out.push(f32::from_bits(bits));
-                }
+                out.push(if validity.is_valid(i) { f32::from_bits(read_u32(d_ptr, i, d_stride, swapped)) } else { 0.0 });
             }
-            Ok(Column::f32(out))
+            Column::f32_with(out, validity).map_err(pyerr)
         }
         DirectLayout::Float16 => {
             let mut out = volas_core::reserve_rows::<f64>(len, "NumPy values").map_err(pyerr)?;
             for i in 0..len {
-                if is_masked(i) {
-                    out.push(f64::NAN);
-                } else {
-                    let bits = read_u16(d_ptr, i, d_stride, swapped);
-                    out.push(f16_bits_to_f64(bits));
-                }
+                out.push(if validity.is_valid(i) { f16_bits_to_f64(read_u16(d_ptr, i, d_stride, swapped)) } else { 0.0 });
             }
-            Ok(Column::f64(out))
+            Column::f64_with(out, validity).map_err(pyerr)
         }
         DirectLayout::Int64 => {
             let mut out = reserve(len)?;
             for i in 0..len {
                 out.push(if is_masked(i) { 0 } else { read_u64(d_ptr, i, d_stride, swapped) as i64 });
             }
-            Column::from_i64_buffer(Buffer::from_vec(out), validity()?).map_err(pyerr)
+            Column::from_i64_buffer(Buffer::from_vec(out), validity).map_err(pyerr)
         }
         DirectLayout::Int32 => {
             let mut out = volas_core::reserve_rows::<i32>(len, "NumPy values").map_err(pyerr)?;
             for i in 0..len {
                 out.push(if is_masked(i) { 0 } else { read_u32(d_ptr, i, d_stride, swapped) as i32 });
             }
-            Column::from_i32_buffer(Buffer::from_vec(out), validity()?).map_err(pyerr)
+            Column::from_i32_buffer(Buffer::from_vec(out), validity).map_err(pyerr)
         }
         DirectLayout::Int16 => {
             let mut out = reserve(len)?;
             for i in 0..len {
                 out.push(if is_masked(i) { 0 } else { i64::from(read_u16(d_ptr, i, d_stride, swapped) as i16) });
             }
-            Column::from_i64_buffer(Buffer::from_vec(out), validity()?).map_err(pyerr)
+            Column::from_i64_buffer(Buffer::from_vec(out), validity).map_err(pyerr)
         }
         DirectLayout::Int8 => {
             let mut out = reserve(len)?;
@@ -502,7 +485,7 @@ unsafe fn read_direct(
                 // SAFETY: `i < len`, element is 1 byte (`i8`).
                 out.push(if is_masked(i) { 0 } else { i64::from(unsafe { *d_ptr.offset(i as isize * d_stride) as i8 }) });
             }
-            Column::from_i64_buffer(Buffer::from_vec(out), validity()?).map_err(pyerr)
+            Column::from_i64_buffer(Buffer::from_vec(out), validity).map_err(pyerr)
         }
         DirectLayout::UInt64 => {
             let mut out = reserve(len)?;
@@ -514,21 +497,21 @@ unsafe fn read_direct(
                     out.push(i64::try_from(v).map_err(|_| int64_overflow())?);
                 }
             }
-            Column::from_i64_buffer(Buffer::from_vec(out), validity()?).map_err(pyerr)
+            Column::from_i64_buffer(Buffer::from_vec(out), validity).map_err(pyerr)
         }
         DirectLayout::UInt32 => {
             let mut out = reserve(len)?;
             for i in 0..len {
                 out.push(if is_masked(i) { 0 } else { i64::from(read_u32(d_ptr, i, d_stride, swapped)) });
             }
-            Column::from_i64_buffer(Buffer::from_vec(out), validity()?).map_err(pyerr)
+            Column::from_i64_buffer(Buffer::from_vec(out), validity).map_err(pyerr)
         }
         DirectLayout::UInt16 => {
             let mut out = reserve(len)?;
             for i in 0..len {
                 out.push(if is_masked(i) { 0 } else { i64::from(read_u16(d_ptr, i, d_stride, swapped)) });
             }
-            Column::from_i64_buffer(Buffer::from_vec(out), validity()?).map_err(pyerr)
+            Column::from_i64_buffer(Buffer::from_vec(out), validity).map_err(pyerr)
         }
         DirectLayout::UInt8 => {
             let mut out = reserve(len)?;
@@ -536,7 +519,7 @@ unsafe fn read_direct(
                 // SAFETY: `i < len`, element is 1 byte (`u8`).
                 out.push(if is_masked(i) { 0 } else { i64::from(unsafe { *d_ptr.offset(i as isize * d_stride) }) });
             }
-            Column::from_i64_buffer(Buffer::from_vec(out), validity()?).map_err(pyerr)
+            Column::from_i64_buffer(Buffer::from_vec(out), validity).map_err(pyerr)
         }
         DirectLayout::Bool => {
             let mut out = volas_core::reserve_rows::<bool>(len, "NumPy values").map_err(pyerr)?;
@@ -544,26 +527,22 @@ unsafe fn read_direct(
                 // SAFETY: `i < len`, element is 1 raw bool byte (`!= 0` reads odd bytes safely).
                 out.push(!is_masked(i) && unsafe { *d_ptr.offset(i as isize * d_stride) != 0 });
             }
-            Column::from_bool_buffer(Buffer::from_vec(out), validity()?).map_err(pyerr)
+            Column::from_bool_buffer(Buffer::from_vec(out), validity).map_err(pyerr)
         }
         DirectLayout::Datetime => {
             let (unit, count) = unit.expect("a datetime layout is read with its unit");
             let native_ns = unit == "ns" && count == 1;
             let mut out = reserve(len)?;
             for i in 0..len {
-                if is_masked(i) {
-                    out.push(datetime::NAT);
+                if !validity.is_valid(i) {
+                    out.push(0);
                 } else {
-                    let raw = read_u64(d_ptr, i, d_stride, swapped) as i64;
-                    let ns = if raw == datetime::NAT || native_ns {
-                        raw
-                    } else {
-                        datetime::datetime64_to_ns(raw, &unit, count).map_err(pyerr)?
-                    };
+                    let raw = instant(i);
+                    let ns = if native_ns { raw } else { datetime::datetime64_to_ns(raw, &unit, count).map_err(pyerr)? };
                     out.push(ns);
                 }
             }
-            Ok(Column::datetime(out))
+            Column::datetime_with(out, validity).map_err(pyerr)
         }
     }
 }

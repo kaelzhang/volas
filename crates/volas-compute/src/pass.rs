@@ -3,31 +3,11 @@
 //! disappear from the batch loop. A capturing sink serializes terminal rows and requested anchor rows.
 
 use volas_core::materialization::AdmittedWorkspace;
+use volas_core::{Column, Result};
 
 mod value;
 pub use value::ValueSink;
 pub(crate) use value::{output_resident, scratch};
-
-/// Storage owned by a kernel producing values and continuation snapshots.
-pub struct KernelCaptureLayout {
-    pub kernel_words: usize,
-    pub retained_bytes: u128,
-    pub peak_bytes: u128,
-}
-
-/// Retained and peak bytes for a variable arena with an upper bound per mark.
-pub fn capture_arena_bytes(count: usize, words_per_mark: usize) -> (u128, u128) {
-    let words = count.saturating_mul(words_per_mark);
-    let retained = KernelPoints::storage_bytes(count, words);
-    let mut capacity = words.min(count.saturating_mul(KernelPoints::INITIAL_WORDS_PER_MARK));
-    let mut previous = 0;
-    while capacity < words {
-        previous = capacity;
-        capacity = KernelPoints::grow_words(capacity, words);
-    }
-    let growth = KernelPoints::storage_bytes(0, previous);
-    (retained, retained.saturating_add(growth))
-}
 
 /// Transient kernel publication storage. Offsets delimit opaque kernel words; only
 /// the directive continuation owner frames them into persisted continuation states.
@@ -709,7 +689,7 @@ impl StateSink for States {
 /// Values and the terminal states produced by one kernel pass.
 pub struct KernelPass {
     /// Output values.
-    pub values: Vec<f64>,
+    pub values: Column,
     /// Kernel state after the last row.
     pub after: Vec<f64>,
     /// Kernel state before the last row.
@@ -721,18 +701,19 @@ pub struct KernelPass {
 impl KernelPass {
     /// Value and publication buffers still owned by this pass.
     pub fn allocated_bytes(&self) -> u128 {
-        (self.values.capacity() as u128 + self.after.capacity() as u128 + self.before.capacity() as u128) * 8
+        self.values.allocated_bytes()
+            + (self.after.capacity() as u128 + self.before.capacity() as u128) * 8
             + self.points.allocated_bytes()
     }
 
     /// Run a batch kernel with state publication enabled. A kernel may decline before
     /// its warm-up; the continuation owner handles that short history normally.
-    pub fn run(run: impl FnOnce(&mut States) -> Vec<f64>) -> Option<Self> {
+    pub fn run(run: impl FnOnce(&mut States) -> Column) -> Option<Self> {
         Self::run_marked(&[], run)
     }
 
     /// Run with selected snapshot row counts, without revisiting any kernel rows.
-    pub fn run_marked(marks: &[usize], run: impl FnOnce(&mut States) -> Vec<f64>) -> Option<Self> {
+    pub fn run_marked(marks: &[usize], run: impl FnOnce(&mut States) -> Column) -> Option<Self> {
         let planned = (volas_core::host_memory() as usize / 8).saturating_sub(marks.len().saturating_mul(3));
         Self::try_run_marked(marks, planned, run).ok().flatten()
     }
@@ -742,8 +723,8 @@ impl KernelPass {
     pub fn try_run_marked(
         marks: &[usize],
         planned_words: usize,
-        run: impl FnOnce(&mut States) -> Vec<f64>,
-    ) -> volas_core::Result<Option<Self>> {
+        run: impl FnOnce(&mut States) -> Column,
+    ) -> Result<Option<Self>> {
         Self::try_run_in(marks, planned_words, None, run)
     }
 
@@ -752,8 +733,8 @@ impl KernelPass {
         marks: &[usize],
         planned_words: usize,
         workspace: Option<AdmittedWorkspace>,
-        run: impl FnOnce(&mut States) -> Vec<f64>,
-    ) -> volas_core::Result<Option<Self>> {
+        run: impl FnOnce(&mut States) -> Column,
+    ) -> Result<Option<Self>> {
         let requested = try_copy_marks(marks, 0, workspace.clone())?;
         let workspace = workspace.as_ref().map(|space| space.with_resident(size_of_val(marks) as u128));
         let states = States::try_with_workspace(requested, planned_words, workspace)?;
@@ -765,15 +746,15 @@ impl KernelPass {
         marks: &[usize],
         width: usize,
         workspace: Option<AdmittedWorkspace>,
-        run: impl FnOnce(&mut States) -> Vec<f64>,
-    ) -> volas_core::Result<Option<Self>> {
+        run: impl FnOnce(&mut States) -> Column,
+    ) -> Result<Option<Self>> {
         let requested = try_copy_marks(marks, 0, workspace.clone())?;
         let workspace = workspace.as_ref().map(|space| space.with_resident(size_of_val(marks) as u128));
         let states = States::try_with_uniform_marks(requested, width, workspace)?;
         Self::run_with_states(states, run)
     }
 
-    fn run_with_states(mut states: States, run: impl FnOnce(&mut States) -> Vec<f64>) -> volas_core::Result<Option<Self>> {
+    fn run_with_states(mut states: States, run: impl FnOnce(&mut States) -> Column) -> volas_core::Result<Option<Self>> {
         let values = run(&mut states);
         states.take_error()?;
         let (Some(after), Some(before)) = (states.after, states.before) else {
@@ -850,7 +831,7 @@ mod tests {
         }
         // A seed on the final row has no preceding seeded terminal state; the
         // continuation owner must retain its partial seed through the warm path.
-        assert!(KernelPass::run(|states| ema_pass(&[1.0, 2.0, 3.0], 3, states)).is_none());
+        assert!(KernelPass::run(|states| volas_core::Column::f64(ema_pass(&[1.0, 2.0, 3.0], 3, states))).is_none());
     }
 
     #[test]
@@ -858,12 +839,12 @@ mod tests {
         use crate::raw::indicators::{bbi, bbi_pass, bbi_state};
         for n in [10, 21] {
             let data: Vec<_> = (0..n).map(|i| i as f64 / 7.0).collect();
-            let pass = KernelPass::run(|s| bbi_pass(&data, 2, 3, 4, 20, 13, s));
+            let pass = KernelPass::run(|s| volas_core::Column::f64(bbi_pass(&data, 2, 3, 4, 20, 13, s)));
             if n < 20 {
                 assert!(pass.is_none());
             } else {
                 let pass = pass.unwrap();
-                for (a, b) in pass.values.iter().zip(bbi(&data, 2, 3, 4, 20, 13)) {
+                for (a, b) in pass.values.as_f64().unwrap().iter().zip(bbi(&data, 2, 3, 4, 20, 13)) {
                     assert!(a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan());
                 }
                 assert_eq!(pass.after, bbi_state(&data, 2, 3, 4, 20, 13).unwrap());

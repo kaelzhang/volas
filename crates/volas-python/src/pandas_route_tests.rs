@@ -1,7 +1,7 @@
 use pyo3::exceptions::PyMemoryError;
 use pyo3::ffi::c_str;
 use pyo3::prelude::*;
-use volas_core::ColumnView;
+use volas_core::FloatNaNMode;
 
 use super::{ColumnPlan, DType, PandasColumnPlan, PandasInspectCtx};
 
@@ -26,17 +26,17 @@ def make(dtype, rows, missing):
             c_str!("nullable_samples"),
         ).unwrap();
 
-        for (name, dtype, width, bitmap) in [
-            ("Int32", DType::I32, 4, true),
-            ("Int64", DType::I64, 8, true),
-            ("Float32", DType::F32, 4, false),
-            ("Float64", DType::F64, 8, false),
-            ("boolean", DType::Bool, 1, true),
+        for (name, dtype, width) in [
+            ("Int32", DType::I32, 4),
+            ("Int64", DType::I64, 8),
+            ("Float32", DType::F32, 4),
+            ("Float64", DType::F64, 8),
+            ("boolean", DType::Bool, 1),
         ] {
             for (rows, missing) in [(67u64, true), (67, false), (0, false)] {
                 let array = samples.call_method1("make", (name, rows, missing)).unwrap();
-                let inspect = || PandasColumnPlan::inspect(&ctx, &array, false).unwrap();
-                let validity_bound = if bitmap { rows.div_ceil(64) * 8 } else { 0 };
+                let inspect = || PandasColumnPlan::inspect(&ctx, &array, false, None).unwrap();
+                let validity_bound = rows.div_ceil(64) * 8;
                 let cap = rows * width + if missing { validity_bound } else { 0 };
                 let col = inspect().materialize(cap).unwrap();
                 if cap > 0 {
@@ -49,12 +49,7 @@ def make(dtype, rows, missing):
                 assert_eq!(col.storage_bytes(), u128::from(cap), "{name}");
                 assert_eq!(col.dtype(), dtype);
                 assert_eq!(col.len() as u64, rows);
-                let validity = match col.view() {
-                    ColumnView::I32(_, validity) | ColumnView::I64(_, validity)
-                    | ColumnView::Bool(_, validity) => validity.bitmap(),
-                    _ => None,
-                };
-                assert_eq!(validity.is_some(), bitmap && missing, "{name}");
+                assert_eq!(col.validity().bitmap().is_some(), missing, "{name}");
                 for row in 0..col.len() {
                     let present = !missing || row != 65;
                     assert_eq!(col.is_valid(row), present, "{name} row {row}");
@@ -92,7 +87,7 @@ arr.tolist = public_values
         ).unwrap();
         let array = samples.getattr("arr").unwrap();
         let calls = samples.getattr("calls").unwrap();
-        let inspect = || PandasColumnPlan::inspect(&ctx, &array, false).unwrap();
+        let inspect = || PandasColumnPlan::inspect(&ctx, &array, false, None).unwrap();
         let short = inspect();
         let enough = inspect();
         array.delattr("_mask").unwrap();
@@ -108,5 +103,35 @@ arr.tolist = public_values
         assert_eq!(col.get_f64(0), 7.0);
         assert!(!col.is_valid(1));
         assert_eq!(col.get_f64(2), 9.0);
+    });
+}
+
+#[test]
+fn nullable_float_override_admits_a_bitmap_and_preserves_dense_nan_by_default() {
+    Python::initialize();
+    Python::attach(|py| {
+        let pd = py.import("pandas").unwrap();
+        let ctx = PandasInspectCtx::new(&pd).unwrap();
+        let module = PyModule::from_code(
+            py, c_str!(r#"
+import numpy as np
+import pandas as pd
+
+source = pd.arrays.FloatingArray(np.array([np.nan, np.inf], dtype=np.float32),
+                                 np.array([False, False]))
+"#), c_str!("nullable_nan.py"), c_str!("nullable_nan"),
+        ).unwrap();
+        let array = module.getattr("source").unwrap();
+        let inspect = |mode| PandasColumnPlan::inspect(&ctx, &array, false, mode).unwrap();
+
+        let dense = inspect(None).materialize(8).unwrap();
+        assert_eq!(dense.na_count(), 0);
+        assert_eq!(dense.nan_count(), 1);
+        let error = inspect(Some(FloatNaNMode::AsNA)).materialize(15).unwrap_err();
+        assert!(error.is_instance_of::<PyMemoryError>(py));
+        let masked = inspect(Some(FloatNaNMode::AsNA)).materialize(16).unwrap();
+        assert_eq!(masked.na_count(), 1);
+        assert_eq!(masked.nan_count(), 0);
+        assert_eq!(masked.get_f64(1), f64::INFINITY);
     });
 }

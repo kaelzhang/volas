@@ -30,17 +30,6 @@ impl KernelWorkset {
         Self { retained_bytes: bytes, peak_bytes: bytes }
     }
 
-    /// Value and scratch lifetime with a fixed-width checkpoint schedule.
-    pub fn with_capture(self, marks: usize, kernel_words: usize) -> crate::pass::KernelCaptureLayout {
-        let (retained, peak) = crate::pass::KernelPoints::uniform_capture_bytes(marks, kernel_words);
-        let terminal = Self::buffer::<f64>(kernel_words).retained_bytes.saturating_mul(2);
-        crate::pass::KernelCaptureLayout {
-            kernel_words,
-            retained_bytes: self.retained_bytes.saturating_add(retained).saturating_add(terminal),
-            peak_bytes: self.peak_bytes.saturating_add(peak).saturating_add(terminal),
-        }
-    }
-
     pub(crate) fn with_scratch<T>(rows: usize, count: usize) -> Self {
         let output = Self::buffer::<f64>(rows);
         let live = Self::buffer::<T>(count).then(output);

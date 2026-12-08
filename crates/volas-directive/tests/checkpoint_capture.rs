@@ -37,14 +37,14 @@ fn seeded_checkpoints_require_the_current_input_reach() {
         ("stochrsi.k:3,6", 5, &["close"][..]),
     ] {
         let ast = parse(expr).unwrap();
-        let canonical = initial_state(&df, &ast, end).unwrap().unwrap();
+        let canonical = initial_state(&df, &ast, end, Default::default()).unwrap().unwrap();
         let kernel_len = canonical[0] as usize;
         assert!(kernel_len > 0, "{expr}");
         assert_ne!(canonical[1] as usize, reach, "{expr}");
         assert_eq!(canonical[2] as usize, (1 << inputs.len()) - 1, "{expr}");
         assert!(admits_state(&ast, &canonical), "{expr}");
         let (resumed, _) = execute_resume(&df, &ast, &canonical, end, rows, 0).unwrap().unwrap();
-        let stateless = execute(&df, &ast).unwrap();
+        let stateless = execute(&df, &ast, Default::default()).unwrap();
         assert_bits(resumed.as_f64().unwrap(), &stateless.as_f64().unwrap()[end..], expr);
 
         let mut legacy = canonical[..6 + kernel_len].to_vec();
@@ -68,13 +68,13 @@ fn dirty_stochrsi_k_matches_stateless_and_both_checkpoint_paths() {
     let df = DataFrame::new(vec!["close".into()], vec![Column::f64(close)], None).unwrap();
     let expr = "stochrsi.k:2,13";
     let ast = parse(expr).unwrap();
-    let stateless = execute(&df, &ast).unwrap();
+    let stateless = execute(&df, &ast, Default::default()).unwrap();
     let expected = stateless.as_f64().unwrap();
     assert!(expected.iter().any(|value| value.is_finite()));
     assert!(expected.iter().any(|value| value.is_nan()));
 
-    let cache = execute_for_cache(&df, &ast).unwrap();
-    let explicit = execute_with_states_and_anchors_in(&df, &ast, &mut MemoryBudget::host_default()).unwrap();
+    let cache = execute_for_cache(&df, &ast, Default::default()).unwrap();
+    let explicit = execute_with_states_and_anchors_in(&df, &ast, Default::default(), &mut MemoryBudget::host_default()).unwrap();
     for (column, after, before, anchors) in [cache, explicit] {
         assert_bits(column.as_f64().unwrap(), expected, expr);
         assert!(!anchors.is_empty(), "{expr}");

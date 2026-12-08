@@ -2,7 +2,7 @@
 //! operation and storage slot are established before the first output allocation.
 
 use volas_core::{
-    AdmittedPlan, BufferKind, Column, DataFrame, FoldPlan, Index, IndexKind, Lifetime,
+    AdmittedPlan, BufferKind, Column, DType, DataFrame, FoldPlan, Index, IndexKind, Lifetime,
     MaterializationPlan, MemoryBudget, PlanSlot, Result, RowGroups, SharingMode, Tz, VolasError,
 };
 
@@ -24,6 +24,25 @@ pub(crate) struct FrameFold<'g, 's> {
     columns: PlanSlot,
 }
 
+pub(crate) enum FrameFoldError {
+    Reduction(VolasError),
+    Other(VolasError),
+}
+
+impl From<VolasError> for FrameFoldError {
+    fn from(error: VolasError) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<FrameFoldError> for VolasError {
+    fn from(error: FrameFoldError) -> Self {
+        match error {
+            FrameFoldError::Reduction(error) | FrameFoldError::Other(error) => error,
+        }
+    }
+}
+
 impl<'g, 's> FrameFold<'g, 's> {
     pub(crate) fn new(
         mat: &mut MaterializationPlan,
@@ -37,12 +56,12 @@ impl<'g, 's> FrameFold<'g, 's> {
         let mut folds = volas_core::reserve_rows(source.width(), "column fold plans")?;
         for (name, col) in source.names().iter().zip(source.columns()) {
             let op = spec.agg_for(name).as_combine_op();
-            let bytes = match col.view() {
-                volas_core::ColumnView::Str(v, _) if spare != 0 =>
-                    open.clone().map(|i| v.get(i).len()).max().unwrap_or(0),
-                _ => 0,
+            let bytes = if spare != 0 && op.result_dtype(col.dtype()) == DType::Utf8 && op.supports(col.dtype()) {
+                col.selected_string_bytes(op, open.clone(), spec.reduction_options())?
+            } else {
+                0
             };
-            match groups.plan_fold(mat, col, op, spare, bytes) {
+            match groups.plan_fold(mat, col, op, spec.reduction_options(), spare, bytes) {
                 Err((_, error @ VolasError::Memory(_))) => return Err(error),
                 fold => folds.push(fold),
             }
@@ -50,21 +69,38 @@ impl<'g, 's> FrameFold<'g, 's> {
         Ok(Self { source, folds, columns })
     }
 
-    pub(crate) fn execute(self, index: Index, admitted: &mut AdmittedPlan) -> Result<DataFrame> {
+    pub(crate) fn check(&self) -> Result<()> {
+        // Iteration order breaks ties between columns in the same period.
+        if let Some((_, error)) = self.folds.iter().filter_map(|fold| fold.as_ref().err())
+            .min_by_key(|(period, _)| *period)
+        {
+            return Err(error.clone());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn execute(
+        self, index: Index, admitted: &mut AdmittedPlan,
+    ) -> std::result::Result<DataFrame, FrameFoldError> {
+        self.check()?;
         let mut columns = admitted.alloc_vec(self.columns, self.folds.len())?;
-        let mut error = None;
+        let mut first_error = None;
         for fold in self.folds {
             match fold.and_then(|plan| plan.execute(admitted)) {
-                Ok(col) => columns.push(col),
-                Err((_, err @ VolasError::Memory(_))) => return Err(err),
-                // Preserve earliest period, then earliest column within a period.
-                Err((row, err)) if error.as_ref().is_none_or(|(earlier, _)| row < *earlier) =>
-                    error = Some((row, err)),
-                Err(_) => {}
+                Ok(column) => columns.push(column),
+                Err((_, error @ VolasError::Memory(_))) => return Err(error.into()),
+                Err((0, error)) => return Err(FrameFoldError::Reduction(error)),
+                Err((period, error)) => {
+                    if first_error.as_ref().is_none_or(|(earliest, _)| period < *earliest) {
+                        first_error = Some((period, error));
+                    }
+                }
             }
         }
-        if let Some((_, error)) = error { return Err(error); }
-        DataFrame::new(self.source.names().to_vec(), columns, Some(index))
+        if let Some((_, error)) = first_error {
+            return Err(FrameFoldError::Reduction(error));
+        }
+        DataFrame::new(self.source.names().to_vec(), columns, Some(index)).map_err(FrameFoldError::from)
     }
 }
 
@@ -97,12 +133,12 @@ pub(crate) fn row_positions(rows: usize, budget: &mut MemoryBudget) -> Result<Ve
 }
 
 /// An open period may hold an unrepresentable sum until it is requested or
-/// closes. Capacity failures are transactional and must reach the caller.
-pub(crate) fn defer_overflow<T>(value: Result<T>) -> Result<Option<T>> {
+/// closes. Failures building the result frame must reach the caller immediately.
+pub(crate) fn defer_overflow<T>(value: std::result::Result<T, FrameFoldError>) -> Result<Option<T>> {
     match value {
         Ok(value) => Ok(Some(value)),
-        Err(VolasError::Overflow(_)) => Ok(None),
-        Err(error) => Err(error),
+        Err(FrameFoldError::Reduction(VolasError::Overflow(_))) => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -110,6 +146,29 @@ pub(crate) fn defer_overflow<T>(value: Result<T>) -> Result<Option<T>> {
 mod tests {
     use super::*;
     use crate::Agg;
+
+    #[test]
+    fn source_generation_exhaustion_is_reported_immediately() {
+        let error = VolasError::Overflow("source generation sequence exhausted".into());
+        assert!(matches!(
+            defer_overflow::<()>(Err(error.into())),
+            Err(VolasError::Overflow(message)) if message == "source generation sequence exhausted"
+        ));
+    }
+
+    #[test]
+    fn open_reduction_overflow_can_be_deferred() {
+        let source = DataFrame::new(
+            vec!["volume".into()], vec![Column::i64(vec![i64::MAX, 1])], None,
+        ).unwrap();
+        let groups = RowGroups::single(&[0, 1], 2).unwrap();
+        let mut mat = MaterializationPlan::new(ROLE, 1);
+        let fold = FrameFold::new(&mut mat, &source, groups, &AggSpec::new(Agg::Sum, []), 0, 0..0).unwrap();
+        let mut admitted = mat.admit(&mut MemoryBudget::host_default()).unwrap();
+        let index = Index::positional(1).unwrap();
+
+        assert!(matches!(defer_overflow(fold.execute(index, &mut admitted)), Ok(None)));
+    }
 
     #[test]
     fn frame_fold_refuses_an_unrepresentable_string_reservation() {

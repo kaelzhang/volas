@@ -61,7 +61,7 @@ fn a_refused_batch_leaves_the_frame_unchanged() {
     assert!(shape(vec![w(7, &[0], Column::f64(vec![1.0]))], "column position 7"));
     assert!(shape(vec![w(0, &[0, 1], Column::f64(vec![1.0, 2.0, 3.0]))], "3 values to 2"));
     assert!(shape(vec![w(0, &[4], Column::f64(vec![1.0]))], "row position 4"));
-    let mut dt = DataFrame::new(vec!["t".into()], vec![Column::datetime(vec![1, 2])], None).unwrap();
+    let mut dt = DataFrame::new(vec!["t".into()], vec![Column::datetime(vec![1, 2]).unwrap()], None).unwrap();
     let r = dt.write_one(0, &[0], &Column::f64(vec![1.0]));
     assert!(matches!(r, Err(VolasError::DType(m)) if m.starts_with("cannot select a ") && m.ends_with(" column as datetime")));
 }

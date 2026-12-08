@@ -5,7 +5,7 @@ float). This closes the fillna leg of the typed-scalar-fill family."""
 
 import numpy as np
 import pytest
-from volas import DataFrame
+from volas import DataFrame, NA
 
 
 def _s(data, dtype=None):
@@ -49,5 +49,11 @@ def test_fillna_int_with_fractional_promotes_float():
 
 
 def test_fillna_float_scattered():
-    out = _s([0.0, 1.0, float('nan'), 3.0]).fillna(5.0)
+    s = _s([0.0, 1.0, NA, 3.0])
+    out = s.fillna(5.0)
     assert list(out.to_numpy()) == [0.0, 1.0, 5.0, 3.0]
+    assert out.dtype == s.dtype
+    out = _s([1.0, NA, float('nan')]).fillna(0)
+    assert out.to_list()[:2] == [1.0, 0.0]
+    assert out.notna().to_list() == [True, True, True]
+    assert np.isnan(out.iloc[2])

@@ -18,7 +18,7 @@ pub fn sum(data: &[f64], period: usize, _origin: usize) -> Vec<f64> {
 
 /// SUM batch pass with terminal-state publication.
 pub fn sum_pass(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
-    sum_pass_with::<false>(data, period, origin, states)
+    sum_pass_with_finiteness(data, period, origin, states).0
 }
 
 /// Rolling sum of internal arithmetic terms that may carry leading warm-up NaNs:
@@ -53,45 +53,29 @@ pub(crate) fn sum_internal(data: &[f64], period: usize, origin: usize) -> Vec<f6
     if finite && total.value().is_finite() {
         return out.finish();
     }
-    sum_nonfinite::<true>(data, period, origin, &mut ())
-}
-
-/// SUM of internal arithmetic terms, preserving generated infinities, and whether
-/// every window's sum is finite (as [`sum_source_pass_with_finiteness`]).
-pub(crate) fn sum_internal_pass_with_finiteness(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> (Vec<f64>, bool) {
-    sum_pass_with_finiteness::<true>(data, period, origin, states)
-}
-
-fn sum_pass_with<const INTERNAL: bool>(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
-    sum_pass_with_finiteness::<INTERNAL>(data, period, origin, states).0
-}
-
-/// Reuse the existing fast sum's finite result without another input scan.
-/// True proves the values it read were finite; false can also mean finite-input
-/// overflow, so callers still inspect original inputs on their cold repair path.
-pub(crate) fn sum_source_pass_with_finiteness(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> (Vec<f64>, bool) {
-    sum_pass_with_finiteness::<false>(data, period, origin, states)
+    sum_nonfinite(data, period, origin, &mut ())
 }
 
 fn capture_overflows<S: StateSink>(_: &S, origin: usize, rows: usize) -> bool {
     S::CAPTURE && origin.checked_add(rows).is_none()
 }
 
-fn sum_pass_with_finiteness<const INTERNAL: bool>(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> (Vec<f64>, bool) {
+/// A failed proof of finiteness can also mean finite-input overflow.
+pub(crate) fn sum_pass_with_finiteness(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> (Vec<f64>, bool) {
     if capture_overflows(states, origin, data.len()) { return (states.output(data.len(), f64::NAN).unwrap_or_default(), true); }
     let (out, finite) = sum_with(data, period, origin, states);
     if finite {
         (out, true)
     } else {
         drop(out);
-        (sum_nonfinite::<INTERNAL>(data, period, origin, states), false)
+        (sum_nonfinite(data, period, origin, states), false)
     }
 }
 
 #[cold]
 #[inline(never)]
-fn sum_nonfinite<const INTERNAL: bool>(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
-    match try_sum_nonfinite::<INTERNAL>(data, period, origin, states) {
+fn sum_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+    match try_sum_nonfinite(data, period, origin, states) {
         Ok(values) => values,
         Err(error) => {
             states.allocation_failed(error);
@@ -102,7 +86,7 @@ fn sum_nonfinite<const INTERNAL: bool>(data: &[f64], period: usize, origin: usiz
 
 #[cold]
 #[inline(never)]
-fn try_sum_nonfinite<const INTERNAL: bool>(
+fn try_sum_nonfinite(
     data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink,
 ) -> volas_core::Result<Vec<f64>> {
     states.restart();
@@ -118,18 +102,16 @@ fn try_sum_nonfinite<const INTERNAL: bool>(
     let row = |j: usize| data[j];
     let track_bad = |x: f64, delta: isize, bad: &mut usize, nans: &mut usize, pi: &mut usize, ni: &mut usize| {
         *bad = bad.wrapping_add_signed(delta);
-        if INTERNAL {
-            if x.is_nan() {
-                *nans = nans.wrapping_add_signed(delta);
-            } else if x.is_sign_positive() {
-                *pi = pi.wrapping_add_signed(delta);
-            } else {
-                *ni = ni.wrapping_add_signed(delta);
-            }
+        if x.is_nan() {
+            *nans = nans.wrapping_add_signed(delta);
+        } else if x.is_sign_positive() {
+            *pi = pi.wrapping_add_signed(delta);
+        } else {
+            *ni = ni.wrapping_add_signed(delta);
         }
     };
     for (i, &x) in data[..period - 1].iter().enumerate() {
-        if !crate::missing::is_missing(x) {
+        if x.is_finite() {
             total.add(x);
         } else {
             track_bad(x, 1, &mut bad, &mut nan_cnt, &mut pos_inf, &mut neg_inf);
@@ -138,7 +120,7 @@ fn try_sum_nonfinite<const INTERNAL: bool>(
     }
     for (trailing, i) in ((period - 1)..n).enumerate() {
         let x = data[i];
-        if !crate::missing::is_missing(x) {
+        if x.is_finite() {
             if amort.is_none() {
                 total.add(x);
             }
@@ -163,7 +145,7 @@ fn try_sum_nonfinite<const INTERNAL: bool>(
             scratch.get().expect("sum workspace").set_limit(limit).map_err(memory)?;
             let budget = scratch.get();
             total = Csum::try_of(
-                data[i + 1 - period..=i].iter().copied().filter(|&v| !crate::missing::is_missing(v)), budget,
+                data[i + 1 - period..=i].iter().copied().filter(|&v| v.is_finite()), budget,
             ).map_err(memory)?;
             if !total.is_exact() {
                 let mut a = volas_numeric::window::SlidingSumState::with_budget(budget);
@@ -176,7 +158,7 @@ fn try_sum_nonfinite<const INTERNAL: bool>(
                 Some(a) => a.try_sum_value().map_err(memory)?,
                 None => total.value(),
             }
-        } else if INTERNAL {
+        } else {
             if nan_cnt > 0 || (pos_inf > 0 && neg_inf > 0) {
                 f64::NAN
             } else if pos_inf > 0 {
@@ -184,11 +166,9 @@ fn try_sum_nonfinite<const INTERNAL: bool>(
             } else {
                 f64::NEG_INFINITY
             }
-        } else {
-            f64::NAN
         };
         let old = data[trailing];
-        if !crate::missing::is_missing(old) {
+        if old.is_finite() {
             if amort.is_none() {
                 total.sub(old);
             }
@@ -244,7 +224,7 @@ fn sum_with(data: &[f64], period: usize, origin: usize, states: &mut impl crate:
 /// [`missing::blank_windows`] applies it to the full computation).
 #[inline]
 fn position(data: &[f64], trailing: usize, today: usize, at: usize) -> f64 {
-    if missing::holds_missing(&data[trailing..=today]) { f64::NAN } else { at as f64 }
+    if missing::any_nan(&data[trailing..=today]) { f64::NAN } else { at as f64 }
 }
 
 /// The extreme an index tracker carries into the row at absolute position `next`:
@@ -262,7 +242,7 @@ fn carried_extreme(state: &[f64], next: usize) -> Option<(usize, f64)> {
 fn scan_finite_extreme<const MAX: bool>(window: &[f64]) -> (usize, f64) {
     let mut found: Option<(usize, f64)> = None;
     for (off, &val) in window.iter().enumerate() {
-        if missing::is_missing(val) {
+        if missing::is_nan(val) {
             continue;
         }
         let takes = match found {
@@ -416,7 +396,7 @@ pub fn maxindex_final_state(data: &[f64], period: usize, origin: usize) -> Optio
             hi_idx = trailing + off;
             hi = val;
             first = false;
-        } else if !missing::is_missing(tmp) && tmp >= hi {
+        } else if !missing::is_nan(tmp) && tmp >= hi {
             hi_idx = today;
             hi = tmp;
         }
@@ -460,7 +440,7 @@ pub fn maxindex_resume(
             let (off, val) = scan_finite_extreme::<true>(&data[trailing..=today]);
             hi_idx = trailing + off;
             hi = val;
-        } else if !missing::is_missing(tmp) && tmp >= hi {
+        } else if !missing::is_nan(tmp) && tmp >= hi {
             hi_idx = today;
             hi = tmp;
         }
@@ -493,7 +473,7 @@ pub fn minindex_final_state(data: &[f64], period: usize, origin: usize) -> Optio
             lo_idx = trailing + off;
             lo = val;
             first = false;
-        } else if !missing::is_missing(tmp) && tmp <= lo {
+        } else if !missing::is_nan(tmp) && tmp <= lo {
             lo_idx = today;
             lo = tmp;
         }
@@ -506,7 +486,7 @@ pub fn minindex_final_state(data: &[f64], period: usize, origin: usize) -> Optio
 fn finite_extreme_state<const MAX: bool>(data: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
     let start = data.len() - period;
     let window = &data[start..];
-    if missing::holds_missing(window) {
+    if missing::any_nan(window) {
         return None;
     }
     let (index, value) = scan_extreme::<MAX>(window);
@@ -543,7 +523,7 @@ pub fn minindex_resume(
             let (off, val) = scan_finite_extreme::<false>(&data[trailing..=today]);
             lo_idx = trailing + off;
             lo = val;
-        } else if !missing::is_missing(tmp) && tmp <= lo {
+        } else if !missing::is_nan(tmp) && tmp <= lo {
             lo_idx = today;
             lo = tmp;
         }
@@ -559,21 +539,21 @@ pub(crate) const SUM_STATE: usize = crate::guard::Slide::<1>::STATE;
 
 /// Step of the internal-term SUM, with its unchanged slide state.
 pub(crate) fn sum_internal_row(period: usize, row: usize, term: impl Fn(usize) -> f64, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    try_sum_row_in::<true>(period, row, term, state, next, None, 0).ok().flatten()
+    try_sum_row_in(period, row, term, state, next, None, 0).ok().flatten()
 }
 
-pub(super) fn try_sum_row_in<const INTERNAL: bool>(
+pub(super) fn try_sum_row_in(
     period: usize, row: usize, term: impl Fn(usize) -> f64, state: &[f64], next: &mut [f64],
     workspace: Option<&volas_core::materialization::AdmittedWorkspace>, resident: u128,
 ) -> volas_core::Result<Option<f64>> {
     let scratch = std::cell::OnceCell::new();
-    try_sum_row_with_terms::<INTERNAL>(period, row, |j| Ok(term(j)), state, next, || {
+    try_sum_row_with_terms(period, row, |j| Ok(term(j)), state, next, || {
         crate::window::scratch::lazy_sum_recovery(&scratch, period, workspace, resident)
     })
 }
 
 /// A sum step whose producing term and exact re-sum can share one spill ledger.
-pub(super) fn try_sum_row_with_terms<'a, const INTERNAL: bool>(
+pub(super) fn try_sum_row_with_terms<'a>(
     period: usize, row: usize, term: impl Fn(usize) -> volas_core::Result<f64>,
     state: &[f64], next: &mut [f64],
     budget: impl Fn() -> volas_core::Result<&'a volas_numeric::SpillBudget>,
@@ -588,7 +568,7 @@ pub(super) fn try_sum_row_with_terms<'a, const INTERNAL: bool>(
     let entering = term(row)?;
     let leaving = (row + 1).checked_sub(period).filter(|&j| j < row).map(&term).transpose()?;
     let sample = |j| if j == row { entering } else { leaving.expect("outgoing row") };
-    let present = |value| !crate::missing::is_missing(value);
+    let present = f64::is_finite;
     let Some(mut slide) = slide.counting(Order::AddReadDrop, period, row, |j| present(sample(j))) else { return Ok(None); };
     let failed = std::cell::RefCell::new(None);
     let recover_term = |j| {
@@ -628,8 +608,7 @@ pub(super) fn try_sum_row_with_terms<'a, const INTERNAL: bool>(
     }) {
         Window::Partial => f64::NAN,
         Window::Sums([total]) => total.value(),
-        Window::Bad if INTERNAL => crate::guard::own_sums(row + 1 - period..=row, |j| [recover_term(j)])[0],
-        Window::Bad => f64::NAN,
+        Window::Bad => crate::guard::own_sums(row + 1 - period..=row, |j| [recover_term(j)])[0],
     };
     if let Some(error) = failed.into_inner() {
         return Err(error);
@@ -662,7 +641,7 @@ pub(crate) fn sum_step_in(
     if row >= data.len() {
         return Ok(None);
     }
-    try_sum_row_in::<false>(period, row, |j| data[j], state, next, workspace, resident)
+    try_sum_row_in(period, row, |j| data[j], state, next, workspace, resident)
 }
 
 /// One extremum-position tracker step, preserving the full tracker's tie and missing
@@ -682,7 +661,7 @@ pub fn index_resume_one(data: &[f64], period: usize, row: usize, origin: usize, 
         };
         index = origin + trailing + off;
         value = val;
-    } else if !missing::is_missing(data[row]) && better(data[row], value) {
+    } else if !missing::is_nan(data[row]) && better(data[row], value) {
         value = data[row];
         index = origin + row;
     }

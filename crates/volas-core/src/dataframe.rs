@@ -8,6 +8,7 @@ use crate::column::Column;
 use crate::seeded_hash::SeededHashMap;
 use crate::error::{Result, VolasError};
 use crate::index::Index;
+use crate::IndicatorOptions;
 use crate::series::Series;
 
 /// The rows a cached directive column reads around its own, fixed per directive.
@@ -46,6 +47,10 @@ pub struct ComputedMeta {
     pub directive: Directive,
     /// The rows the column reads around its own: lookback, resume and continuation.
     pub reach: Reach,
+    /// Participation and clock options of the bound directive.
+    pub options: IndicatorOptions,
+    binding_key: Arc<str>,
+    state_bindings: [Option<CheckpointBinding>; 2],
     /// Rows `[0, valid_rows)` currently hold valid values.
     pub valid_rows: usize,
     /// Carried recursive state for an O(new-rows) append resume: a small,
@@ -114,6 +119,9 @@ impl ComputedMeta {
         ComputedMeta {
             directive: Arc::clone(&self.directive),
             reach: self.reach,
+            options: self.options,
+            binding_key: self.binding_key.clone(),
+            state_bindings: [None, None],
             valid_rows: self.valid_rows,
             state: None,
             state_before_last: None,
@@ -200,6 +208,7 @@ pub struct DataFrame {
     /// and counted once on whole-map rebuilds so writes check retained inputs
     /// in O(1) at any origin.
     raw_checkpoints: usize,
+    source: generation::SourceDirectory,
 }
 
 impl Clone for DataFrame {
@@ -225,6 +234,7 @@ impl DataFrame {
             height: self.height, computed, first_computed: self.first_computed,
             origin: self.origin, stale_by: self.stale_by, lead: self.lead.clone(),
             raw_checkpoints: self.raw_checkpoints,
+            source: self.source.fork(),
         })
     }
 }
@@ -320,6 +330,7 @@ impl DataFrame {
             stale_by: STALE_BY_APPEND,
             lead: None,
             raw_checkpoints: 0,
+            source: generation::SourceDirectory::new(0..height)?,
         };
         #[cfg(debug_assertions)]
         df.debug_check();
@@ -354,13 +365,15 @@ impl DataFrame {
             assert!(meta.since <= self.origin, "computed {name:?} history starts after row 0");
             assert!(meta.first_present.is_none_or(|at| at < self.origin + self.height), "computed {name:?} first value after its rows");
             assert!(meta.valid_rows <= self.height, "computed {name:?} cursor past the height");
-            // a carried state describes a valid row of THIS frame (never one before it)
-            if meta.state.is_some() {
-                let rows = self.origin..self.origin + meta.valid_rows;
-                assert!(rows.contains(&meta.state_at), "computed {name:?} state outside its rows");
+            for (slot, state) in [&meta.state, &meta.state_before_last].into_iter().enumerate() {
+                assert_eq!(state.is_some(), meta.state_bindings[slot].is_some(), "computed {name:?} endpoint is unbound");
+                if let Some(binding) = &meta.state_bindings[slot] {
+                    assert!(meta.matches_binding(binding) && self.proves_checkpoint(binding), "computed {name:?} has an invalid proof");
+                    assert_eq!(binding.covered.end.checked_add(slot), Some(self.origin + meta.valid_rows));
+                }
             }
-            if meta.state_before_last.is_some() {
-                assert!(meta.state_at > self.origin, "computed {name:?} earlier state before row 0");
+            if meta.state.is_some() {
+                assert_eq!(meta.last_valid(self.origin), Some(meta.state_at), "computed {name:?} state is out of step");
             }
         }
         if let Some(lead) = &self.lead {
@@ -386,7 +399,10 @@ impl DataFrame {
         if origin != self.origin && (self.first_computed.is_some() || self.lead.is_some()) {
             return Err(VolasError::Value("cannot change the origin of a frame with cached directives or retained leading rows".into()));
         }
-        self.origin = origin;
+        if origin != self.origin {
+            self.source = generation::SourceDirectory::new(origin..origin + self.height)?;
+            self.origin = origin;
+        }
         Ok(self)
     }
 
@@ -495,11 +511,14 @@ impl DataFrame {
     /// Install values and computed identity in one schema transaction.
     /// When replacing data, discard its raw lead. A raw checkpoint, pending
     /// checkpoint or anchor that reads the column prevents the change.
-    pub fn set_computed_column(&mut self, name: &str, col: Column, directive: Directive, reach: Reach) -> Result<()> {
-        self.install_column(name, col, Some((directive, reach)))
+    pub fn set_computed_column(
+        &mut self, name: &str, col: Column, directive: Directive, reach: Reach,
+        binding_key: Arc<str>, options: IndicatorOptions,
+    ) -> Result<()> {
+        self.install_column(name, col, Some((directive, reach, binding_key, options)))
     }
 
-    fn install_column(&mut self, name: &str, col: Column, computed: Option<(Directive, Reach)>) -> Result<()> {
+    fn install_column(&mut self, name: &str, col: Column, computed: Option<(Directive, Reach, Arc<str>, IndicatorOptions)>) -> Result<()> {
         admit_layout(name, &col)?;
         let first_rows = self.columns.is_empty() && self.height == 0;
         if computed.is_some() || first_rows {
@@ -507,10 +526,12 @@ impl DataFrame {
             crate::index::admit_origin(self.origin, height, computed.is_some())?;
         }
         if first_rows {
-            self.height = col.len();
-            if self.index.len() != self.height {
-                self.index = Arc::new(Index::new(None, crate::IndexKind::Range { start: 0, len: self.height })?);
+            let source = generation::SourceDirectory::new(self.origin..self.origin + col.len())?;
+            if self.index.len() != col.len() {
+                self.index = Arc::new(Index::new(None, crate::IndexKind::Range { start: 0, len: col.len() })?);
             }
+            self.height = col.len();
+            self.source = source;
         } else if col.len() != self.height {
             return Err(VolasError::Shape(format!(
                 "new column \"{}\" has length {} but frame height is {}",
@@ -525,8 +546,8 @@ impl DataFrame {
         Arc::make_mut(&mut self.name_to_idx).insert(name.to_string(), self.columns.len());
         Arc::make_mut(&mut self.names).push(name.to_string());
         self.columns.push(col);
-        if let Some((directive, reach)) = computed {
-            self.record_computed(name, directive, reach);
+        if let Some(identity) = computed {
+            self.record_computed(name, identity);
         }
         #[cfg(debug_assertions)]
         self.debug_check();
@@ -556,7 +577,7 @@ impl DataFrame {
         let w = self.columns.len();
         let mut out = reserve_matrix(0.0f64, h, w)?;
         for (j, c) in self.columns.iter().enumerate() {
-            if let Some(col) = c.as_f64() {
+            if let Some(col) = c.as_f64().filter(|_| !c.has_missing()) {
                 for (i, &value) in col.iter().enumerate() {
                     out[i * w + j] = value;
                 }
@@ -580,13 +601,17 @@ impl DataFrame {
         let mut out = reserve_matrix(0i64, h, w)?;
         for (j, c) in self.columns.iter().enumerate() {
             for i in 0..h {
+                if !c.is_valid_in_bounds(i) {
+                    out[i * w + j] = if c.dtype() == crate::DType::Datetime { crate::datetime::NAT } else { 0 };
+                    continue;
+                }
                 out[i * w + j] = match c {
-                    Column { data: ColumnData::Datetime(v) } => v[i],
+                    Column { data: ColumnData::Datetime(v, _) } => v[i],
                     Column { data: ColumnData::I64(v, _) } => v[i],
                     Column { data: ColumnData::I32(v, _) } => v[i] as i64,
                     Column { data: ColumnData::Bool(v, _) } => v[i] as i64,
-                    Column { data: ColumnData::F64(v) } => v[i] as i64,
-                    Column { data: ColumnData::F32(v) } => v[i] as i64,
+                    Column { data: ColumnData::F64(v, _) } => v[i] as i64,
+                    Column { data: ColumnData::F32(v, _) } => v[i] as i64,
                     Column { data: ColumnData::Str(..) } => 0,
                 };
             }
@@ -649,17 +674,19 @@ mod publish;
 pub use publish::{CachePublication, CacheSession, CacheStates};
 #[cfg(debug_assertions)]
 pub use state_buffer::ring::measure_ring_traffic;
-pub use state_buffer::ring::{RingLayout, RingNode, RingOperands, RingSeed, RingSnapshot, RingStep};
+pub use state_buffer::ring::{RingLayout, RingNode, RingOperands, RingSeed, RingSnapshot, RingStep, RingTail};
 mod state_buffer;
 mod state_words;
 pub use state_buffer::{LiveState, StateBuffer, StateSnapshot};
 pub use state_words::StateWords;
 #[doc(hidden)]
 pub use state_words::{StateWordArena, StateWordWriter};
+mod generation;
+pub use generation::{GenerationSpan, SourceGeneration, SourceHistory};
 mod history;
-pub use history::{Anchors, Checkpoint, CheckpointRef, History, ANCHOR_SPACING};
+pub use history::{Anchors, Checkpoint, CheckpointBinding, CheckpointPhase, CheckpointRef, History, ANCHOR_SPACING};
 mod snapshot;
-pub use snapshot::{Carried, ComputedContinuation, Continuation};
+pub use snapshot::{BoundStateWords, Carried, ComputedContinuation, Continuation};
 #[doc(hidden)]
 pub use history::ANCHOR_CHUNK_POINTS;
 

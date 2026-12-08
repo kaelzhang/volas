@@ -100,8 +100,8 @@ df['repeat:5@(close > ma:20)']
 median:<period>@<series>
 ```
 
-The median of the trailing `period` values. A window containing a missing
-value yields `NA` (the full-window warm-up discipline shared by the TA family).
+The median of the last `period` observations by default. Gap rows and
+rows before the first full window yield NA.
 
 - **period** `int` (required) Must be `>= 2`.
 - **series?** `str='close'` Which column or directive the calculation is based on.

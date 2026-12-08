@@ -56,7 +56,7 @@ fn a_state_out_of_its_frame_is_declined_never_read_past_its_end() {
     for line in &matrix::lines() {
         for text in matrix::variants(line) {
             let node = parse(&text).unwrap();
-            let Some(state) = initial_state(&frame, &node, CUT).unwrap() else { continue };
+            let Some(state) = initial_state(&frame, &node, CUT, Default::default()).unwrap() else { continue };
             lines += 1;
             for words in broken(&state) {
                 tried += 1;
@@ -86,10 +86,10 @@ fn a_state_out_of_its_frame_is_declined_never_read_past_its_end() {
 #[test]
 fn a_pair_of_states_is_not_read_out_of_one() {
     let frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
-    let one = initial_state(&frame, &parse("keltner").unwrap(), CUT).unwrap().unwrap();
+    let one = initial_state(&frame, &parse("keltner").unwrap(), CUT, Default::default()).unwrap().unwrap();
     for text in ["keltner.upper", "keltner.lower", "kcw"] {
         let node = parse(text).unwrap();
-        assert_ne!(initial_state(&frame, &node, CUT).unwrap().unwrap().len(), one.len(), "{text}");
+        assert_ne!(initial_state(&frame, &node, CUT, Default::default()).unwrap().unwrap().len(), one.len(), "{text}");
         assert!(execute_resume(&frame, &node, &one, CUT, ROWS, 0).unwrap().is_none(), "{text}: resumed from one state");
         let mut next = one.clone();
         assert!(execute_resume_step(&frame, &node, &one, (CUT, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()).is_none(), "{text}: stepped from one state");
@@ -129,7 +129,7 @@ fn a_kernel_part_of_another_shape_is_never_read_out_of_bounds() {
         for line in &matrix::lines() {
             for text in matrix::variants(line) {
                 let node = parse(&text).unwrap();
-                let Some(state) = initial_state(&data.frame, &node, CUT).unwrap() else { continue };
+                let Some(state) = initial_state(&data.frame, &node, CUT, Default::default()).unwrap() else { continue };
                 let own = state[0] as usize;
                 lines += 1;
                 for len in (0..=14).chain([own.saturating_sub(1), own, own + 1, own + 7, 2 * own + 3]) {
@@ -169,7 +169,7 @@ fn a_kernel_part_of_another_shape_is_never_read_out_of_bounds() {
 fn a_rejected_step_preserves_the_output_words() {
     let frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
     let mut failures = Vec::new();
-    let ema = initial_state(&frame, &parse("ema:3").unwrap(), CUT).unwrap().unwrap();
+    let ema = initial_state(&frame, &parse("ema:3").unwrap(), CUT, Default::default()).unwrap().unwrap();
     if !step_keeps_next(&frame, &parse("ema:3").unwrap(), &reshaped(&ema, 2, 0.0).unwrap()) {
         failures.push("ema:3: a kernel part of two words".to_owned());
     }
@@ -177,7 +177,7 @@ fn a_rejected_step_preserves_the_output_words() {
     for text in ["ema:5@(ema:3)", "ma:5@(ema:3)", "ema:3-ema:5", "ema:4@(rsi:3)+sar", "rsi:5@(ema:4@(close+open))",
                  "ema:5@(kama:4)", "atr:4@(ema:2@high),low,close", "ema:3@(ema:2@(ema:2))"] {
         let node = parse(text).unwrap();
-        let state = initial_state(&frame, &node, CUT).unwrap().unwrap();
+        let state = initial_state(&frame, &node, CUT, Default::default()).unwrap().unwrap();
         let mut next = vec![SENTINEL; state.len()];
         if execute_resume_step(&frame, &node, &state, (CUT, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()).is_none() {
             failures.push(format!("{text}: its own state does not step"));
@@ -203,7 +203,7 @@ fn a_rejected_step_preserves_the_output_words() {
 fn an_early_chain_cursor_cannot_resume_without_the_required_history() {
     let frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
     let node = parse("llv:20@(ema:3)").unwrap();
-    let early = initial_state(&frame, &node, 5).unwrap().unwrap();
+    let early = initial_state(&frame, &node, 5, Default::default()).unwrap().unwrap();
     assert!(volas_directive::exec::admits_state(&node, &early));
     assert!(execute_resume(&frame, &node, &early, 5, 6, 0).unwrap().is_some());
     assert!(execute_resume(&frame, &node, &early, CUT, ROWS, 0).unwrap().is_none());
@@ -213,7 +213,7 @@ fn an_early_chain_cursor_cannot_resume_without_the_required_history() {
 fn a_chain_cursor_must_hold_at_least_one_row() {
     let frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
     let node = parse("llv:20@(ema:3)").unwrap();
-    let mut state = initial_state(&frame, &node, CUT).unwrap().unwrap();
+    let mut state = initial_state(&frame, &node, CUT, Default::default()).unwrap().unwrap();
     let span = state[0] as usize;
     state[0] = 0.0;
     state.truncate(state.len() - span);
@@ -224,7 +224,7 @@ fn a_chain_cursor_must_hold_at_least_one_row() {
 fn a_missing_row_cannot_resume_a_kernel_of_the_wrong_shape() {
     let mut frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
     let node = parse("ema:3").unwrap();
-    let state = initial_state(&frame, &node, CUT).unwrap().unwrap();
+    let state = initial_state(&frame, &node, CUT, Default::default()).unwrap().unwrap();
     let broken = reshaped(&state, state[0] as usize + 1, 2.0).unwrap();
     let mut close = frame.column("close").unwrap().to_f64_vec().unwrap();
     close[CUT] = f64::NAN;
@@ -237,7 +237,7 @@ fn a_missing_row_cannot_resume_a_kernel_of_the_wrong_shape() {
 fn a_missing_row_cannot_step_a_kernel_of_the_wrong_shape() {
     let mut frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
     let node = parse("ema:3").unwrap();
-    let state = initial_state(&frame, &node, CUT).unwrap().unwrap();
+    let state = initial_state(&frame, &node, CUT, Default::default()).unwrap().unwrap();
     let broken = reshaped(&state, state[0] as usize + 1, 2.0).unwrap();
     let mut close = frame.column("close").unwrap().to_f64_vec().unwrap();
     close[CUT] = f64::NAN;
@@ -252,7 +252,7 @@ fn a_missing_row_cannot_step_a_kernel_of_the_wrong_shape() {
 fn an_all_missing_tail_still_admits_the_variable_period_kernel() {
     let mut frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
     let node = parse("mavp:2,10,1@close,volume").unwrap();
-    let state = initial_state(&frame, &node, CUT).unwrap().unwrap();
+    let state = initial_state(&frame, &node, CUT, Default::default()).unwrap().unwrap();
     let mut broken = state.clone();
     broken[6] = -1.0;
     assert!(!volas_directive::exec::admits_state(&node, &broken));
@@ -270,7 +270,7 @@ fn missing_rows_preserve_a_valid_unseeded_cursor() {
     let frame = volas_core::DataFrame::new(vec!["close".into()],
         vec![volas_core::Column::f64(vec![1.0, f64::NAN])], None).unwrap();
     let node = parse("ema:10").unwrap();
-    let state = initial_state(&frame, &node, 1).unwrap().unwrap();
+    let state = initial_state(&frame, &node, 1, Default::default()).unwrap().unwrap();
     assert_eq!(state[0], 0.0);
     let words = |state: &[f64]| state.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
     let (values, next) = execute_resume(&frame, &node, &state, 1, 2, 0).unwrap().unwrap();
@@ -288,7 +288,7 @@ fn an_invalid_variable_period_cursor_cannot_restart_from_the_origin() {
     let frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
     for text in ["mavp:2,10,1@close,volume", "ema:2@(mavp:2,10,1@close,volume)"] {
         let node = parse(text).unwrap();
-        let mut state = initial_state(&frame, &node, CUT).unwrap().unwrap();
+        let mut state = initial_state(&frame, &node, CUT, Default::default()).unwrap().unwrap();
         state[0] = -1.0;
         assert!(!volas_directive::exec::admits_state(&node, &state));
         assert!(execute_resume(&frame, &node, &state, CUT, ROWS, frame.origin()).unwrap().is_none(), "{text}");
@@ -302,7 +302,7 @@ fn an_idle_finite_window_accepts_missing_tail_rows() {
     close[19] = f64::NAN;
     frame.set_column("close", volas_core::Column::f64(close)).unwrap();
     let node = parse("ma:5").unwrap();
-    let state = initial_state(&frame, &node, 20).unwrap().unwrap();
+    let state = initial_state(&frame, &node, 20, Default::default()).unwrap().unwrap();
     let empty = frame.slice_data(20, 20).unwrap();
     assert!(volas_directive::exec::admits_state(&node, &state));
     assert!(execute_resume(&empty, &node, &state, 0, 0, 0).unwrap().is_some());
@@ -312,7 +312,7 @@ fn an_idle_finite_window_accepts_missing_tail_rows() {
 fn an_idle_step_admits_only_its_own_kernel() {
     let frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
     let node = parse("wma:5").unwrap();
-    let state = initial_state(&frame, &node, CUT).unwrap().unwrap();
+    let state = initial_state(&frame, &node, CUT, Default::default()).unwrap().unwrap();
     assert!(execute_resume(&frame, &node, &state, CUT, CUT, 0).unwrap().is_some());
     let unrelated = reshaped(&state, 1, 999.0).unwrap();
     assert!(!volas_directive::exec::admits_state(&node, &unrelated));
@@ -325,7 +325,7 @@ fn a_stateless_kernel_never_carries_kernel_words() {
     for text in ["avgprice", "medprice", "typprice", "wclprice", "tr", "bop",
                  "mom:3", "roc:3", "rocp:3", "rocr:3", "rocr100:3"] {
         let node = parse(text).unwrap();
-        let state = initial_state(&frame, &node, CUT).unwrap().unwrap();
+        let state = initial_state(&frame, &node, CUT, Default::default()).unwrap().unwrap();
         assert!(volas_directive::exec::admits_state(&node, &state), "{text}");
         let unrelated = reshaped(&state, 1, 0.0).unwrap();
         assert!(!volas_directive::exec::admits_state(&node, &unrelated), "{text}");
@@ -337,7 +337,7 @@ fn a_stateless_kernel_never_carries_kernel_words() {
 fn an_early_mavp_chain_cursor_cannot_restart_a_later_suffix() {
     let frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
     let node = parse("llv:20@(mavp:2,10,1@close,periods)").unwrap();
-    let early = initial_state(&frame, &node, 5).unwrap().unwrap();
+    let early = initial_state(&frame, &node, 5, Default::default()).unwrap().unwrap();
     assert!(execute_resume(&frame, &node, &early, 5, 6, 0).unwrap().is_some());
     assert!(execute_resume(&frame, &node, &early, CUT, ROWS, 0).unwrap().is_none());
 }
@@ -363,10 +363,10 @@ fn a_rebuilt_mavp_chain_keeps_seeds_for_later_periods() {
     periods[100..].fill(8.0);
     frame.set_column("periods", volas_core::Column::f64(periods)).unwrap();
     let node = parse("mavp:2,10,1@close,periods+ema:3").unwrap();
-    let early = initial_state(&frame, &node, 90).unwrap().unwrap();
+    let early = initial_state(&frame, &node, 90, Default::default()).unwrap().unwrap();
     let (_, boundary) = execute_resume(&frame, &node, &early, 90, 100, 0).unwrap().unwrap();
     let retained = frame.slice_data(90, ROWS).unwrap();
     let (tail, _) = execute_resume(&retained, &node, &boundary, 10, retained.height(), 0).unwrap().unwrap();
-    let full = volas_directive::exec::execute(&frame, &node).unwrap();
+    let full = volas_directive::exec::execute(&frame, &node, Default::default()).unwrap();
     assert_eq!(tail.to_f64_vec().unwrap(), full.to_f64_vec().unwrap()[100..]);
 }

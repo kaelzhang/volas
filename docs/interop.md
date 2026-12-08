@@ -13,16 +13,15 @@ from volas import DataFrame
 
 df = DataFrame.from_pandas(pandas_df)  # numeric / bool / str / datetime native; a (tz-aware) DatetimeIndex round-trips;
                                    # a nullable Int64 / boolean / string column reads back as int / bool / str + volas.NA
-pdf = df.to_pandas()               # -> pandas.DataFrame ('numpy' backend: int with NA becomes float64 + NaN; bool with NA becomes nullable boolean + pd.NA)
-pdf = df.to_pandas(dtype_backend='numpy_nullable')  # faithful masked Int64 / boolean (a lossless NA round-trip)
+pdf = df.to_pandas()                              # nullable arrays with independent masks
+pdf_numpy = df.to_pandas(dtype_backend='numpy')    # NumPy floating columns merge NA and NaN
+pdf_arrow = df.to_pandas(dtype_backend='pyarrow')  # Arrow-backed columns preserve validity
 df.to_csv('out.csv', index=True)   # subset of pandas to_csv; returns a str if path=None
 ```
 
-`to_pandas`'s **dtype_backend** (`'numpy'` vs the lossless `'numpy_nullable'`) governs
-how a missing value crosses into pandas — see
-[`df.to_pandas`](dataframe-api.md#dfto_pandasdtype_backendnumpy---pandasdataframe) for the per-value
-breakdown. A single column exports the same way with
-[`series.to_pandas`](series-api.md#seriesto_pandasdtype_backendnumpy---pandasseries).
+See the [DataFrame pandas export](dataframe-api.md#dfto_pandasdtype_backendnumpy_nullable---pandasdataframe)
+and [Series pandas export](series-api.md#seriesto_pandasdtype_backendnumpy_nullable---pandasseries)
+for dtype-specific behavior.
 
 `from_pandas` keeps index labels and their name, including in frames containing
 only an index. Import and export preserve an implicit pandas `RangeIndex`,
@@ -32,8 +31,7 @@ must be unique; invalid inputs raise `ValueError`. Column labels become
 strings; labels that collide after stringification (such as `1` and `'1'`) raise
 `ValueError`. Signed int32 extension columns, including `int32[pyarrow]`, keep
 int32 width. Nullable unsigned columns keep missing values and widen to int64
-when their integers fit. In pandas `object` columns, scalar NaN is treated as
-missing before inferring the dtype from present values. Empty string and object
+when their integers fit. Empty string and object
 indexes import as empty string indexes. For an empty or single-label
 `RangeIndex`, import can normalize unused parameters that are too wide to
 represent. The `numpy_nullable` backend exports text as pandas `string` with
@@ -71,6 +69,44 @@ tracing (`tracemalloc.start()`, `-X tracemalloc`, `PYTHONTRACEMALLOC`), or under
 priced, including while `tracemalloc` is active. Direct fixed-width conversions
 that need no Python boxes are unaffected.
 
+## NA and NaN at import and export
+
+| Source | Default interpretation |
+|---|---|
+| Python lists, NumPy arrays including object arrays | `None` becomes NA and floating NaN remains valid |
+| NumPy `MaskedArray`, pandas nullable and Arrow-backed arrays, Arrow | Preserve the mask and valid NaN |
+| pandas NumPy-backed floating and object columns | NaN becomes NA |
+| CSV | Empty fields and configured missing tokens become NA. Other floating NaN text is a value |
+
+NumPy datetime `NaT` is NA in both a plain array and an unmasked slot of a
+`MaskedArray`. A masked slot is NA without reading its stored value.
+
+`nan_to_na=True` converts valid NaN to NA. `nan_to_na=False` preserves NaN
+that is valid in the source, including in pandas NumPy-backed float or object
+columns. Source nulls stay NA. For Parquet, read the file into an Arrow table
+with a Parquet reader, then call `DataFrame.from_arrow(table)`.
+
+```py
+import math
+import numpy as np
+import pandas as pd
+from volas import DataFrame, NA
+
+s = DataFrame({'x': [float('-inf'), None, float('nan'), float('inf')]})['x']
+assert s.iat[1] is NA
+assert math.isnan(s.iat[2])
+assert s.count() == 3 and s.na_count() == 1 and s.nan_count() == 1
+assert s.isfinite().to_list() == [False, False, False, False]
+assert s.to_masked_array().mask.tolist() == [False, True, False, False]
+values = s.to_numpy()
+assert np.isneginf(values[0]) and np.isposinf(values[3])
+assert np.isnan(values[1:3]).all()
+
+pdf = pd.DataFrame({'x': [float('nan')]})
+assert DataFrame.from_pandas(pdf)['x'].iat[0] is NA
+assert math.isnan(DataFrame.from_pandas(pdf, nan_to_na=False)['x'].iat[0])
+```
+
 ### Datetime columns are UTC instants
 
 A datetime **column** stores absolute instants (UTC epoch-nanoseconds) and no zone of
@@ -83,9 +119,9 @@ Every column export that can state a zone states **UTC**:
 
 | export | a datetime column becomes |
 |---|---|
-| `to_pandas()` (both backends) | `datetime64[ns, UTC]` |
+| `to_pandas()` (all backends) | `datetime64[ns, UTC]` |
 | `pa.table(df)` / `pa.array(s)` / `to_arrow()` | `timestamp[ns, tz=UTC]` |
-| `s.to_list()` / `to_dict()` / `items()`, cells, `to_numpy(dtype='object')` | `Timestamp(..., tz='UTC')` (`volas.NA` for `NaT`) |
+| `s.to_list()` / `to_dict()` / `items()`, cells, `to_numpy(dtype='object')` | `Timestamp(..., tz='UTC')` (`volas.NA` for a missing cell) |
 | `s.dt.tz` | `'UTC'` (`.dt` fields read the UTC wall clock) |
 | `to_numpy()` / `__array__` | `datetime64[ns]` of the same UTC instants (NumPy has no zone) |
 | `s.dtype` / `df.dtypes`, `repr`, `to_csv` | `datetime64[ns]` (no tz in the dtype name). Text shows the UTC wall clock and uses the same 0, 3, 6 or 9 fractional digits for each present cell of a column, according to the precision needed by the rows being written. |
@@ -139,7 +175,7 @@ DataFrame.from_arrow(pa_table)              # Arrow table  -> DataFrame (row cou
 DataFrame.from_arrow(pa_table, max_bytes=1 << 30)      # refuse to materialize more than 1 GiB
 
 # DLPack — NumPy / PyTorch / JAX borrow a dense numeric (or bool) column.
-np.from_dlpack(df['close'])        # zero-copy ndarray view
+np.from_dlpack(df['close'])        # zero-copy view of a dense column
 ```
 
 The high-level entry points — [`df.to_arrow`](dataframe-api.md#dfto_arrow---pyarrowtable) /
@@ -176,7 +212,7 @@ name).
   bypass copy-on-write and corrupt the frame; a pre-1.0 consumer that cannot receive the
   flag is given an independent copy instead. `np.from_dlpack(s, copy=True)` returns an
   independent **writable** copy. A non-CPU device or a stream is refused (`BufferError`);
-  an int/bool column with a missing value (DLPack has no null mask) or a str/datetime
+  a column with a missing value (DLPack has no null mask) or a str/datetime
   column raises.
 
 **Arrow import contract.** Arrow data is immutable. `Series.from_arrow(array)`
@@ -213,8 +249,8 @@ until a new snapshot is kept. Rows appended after the last snapshot was taken ar
 rewritten in place. In a loop that revises the forming bar on every tick, read scalars
 (`df['rsi:14'].iloc[-1]`) or release the previous Series before the next `append`
 rather than keeping one that covers the forming row: such a Series costs one copy of
-that column, O(rows), per tick. The same rule holds for a column's null mask (only an
-`int` / `bool` / `str` column with missing values has one) and for every index kind,
+that column, O(rows), per tick. The same rule holds for a column's validity bitmap
+and for every index kind,
 string labels included: an append lands past a held snapshot in place. The mask packs
 64 rows to a word; the last, partly filled word is the one both a snapshot and the next
 append touch, so rewriting or extending past a held snapshot copies that single word,
@@ -227,8 +263,7 @@ The remaining repacks are:
   producer rewriting its buffers after the import cannot reach the volas column;
 
 - **`bool`** — volas stores one byte per value, Arrow one *bit*;
-- the **null bitmap** (≤ `n/8` bytes) — including, on export, a one-pass scan that turns
-  a missing `float` (in-band `NaN`) into a real Arrow null;
+- the **null bitmap** (one bit per row) when the column has NA;
 - on **import only**: a `string_view` (materialised to contiguous bytes), a coarser-than-ns timestamp
   (rescaled), a `Decimal128` / `Decimal256` (→ the nearest `f64`, **lossy** past ~15 digits —
   keep prices as strings for exactness), a narrow / unsigned integer (→ `i64`; a `UInt64` past
@@ -238,17 +273,15 @@ The remaining repacks are:
   its C format (for example `unsupported Arrow column format "w:64"`) before any of
   its buffers is read; a stream whose schema is not a struct of columns is refused too.
 
-**NA at the boundary.** Every missing value — int, bool, **and float** — crosses as a
-real Arrow null (a missing float is the in-band `NaN`, scanned into the null bitmap on
-export), so a downstream `is_null` / `null_count` sees them all consistently. DLPack and
-an integer `to_numpy` have no null channel, so they raise on a missing value — pass
-`na_value=`, or use the Arrow path, which carries the null bitmap losslessly:
+**NA at the boundary.** Arrow carries NA in the null bitmap and valid NaN in
+the floating data buffer. DLPack accepts dense floating columns with valid NaN
+but rejects NA. An integer NumPy target needs a representable fill for NA.
 
 <!-- doc-example: setup
 df = DataFrame({'qty': [1, None, 3]})
 -->
 ```py
-df['qty'].to_numpy(dtype='int64')                # ValueError when any value is NA (pandas-aligned)
+df['qty'].to_numpy(dtype='int64')                # TypeError when any value is NA (pandas-aligned)
 df['qty'].to_numpy(dtype='int64', na_value=0)    # or fill the holes with na_value
 pa.array(df['qty'])                              # lossless: keeps int64 + the null bitmap
 ```
@@ -303,8 +336,7 @@ operating system that overcommits memory grants such an allocation, then kills t
 process as it is filled. Before it allocates column storage, an import counts the bytes
 it would materialize, over every column of every batch: 8 bytes a cell (4 for `int32`
 and `float32`, 1 for `bool`), a `str` column's text plus 8 bytes of offset a cell and
-one more, and a missing-value mask of one bit a cell, in 8-byte words, for integer,
-bool and `str` columns (floats and datetimes keep missing values in band). A column
+one more, and a validity bitmap with one bit per cell, rounded up to 8-byte words. A column
 imported by borrowing counts only the mask it builds, and a buffer copied to read it in
 place counts its window's bytes (see buffer alignment above). Over the budget, the import
 raises `ValueError` naming the size (`the Arrow import would materialize N bytes, over
@@ -337,44 +369,18 @@ messages carry (see the memory budget above).
 They accept NumPy dtypes and allocate a new array. With `copy=False`, both
 raise `ValueError` as they do for Series. Use Arrow for borrowed frame columns.
 
-Default string Series / `exec` exports are object arrays whose missing cells are
-`None`. Explicit `dtype='object'` exports preserve typed cells: missing int,
-bool, string and datetime cells are `volas.NA`; floats retain in-band `NaN`.
-Default mixed / string Frame exports also use typed cells.
+Homogeneous numeric and bool frames keep their dtype. Float32 and float64 each
+keep their width. A datetime-only frame uses `datetime64[ns]`. A supported mixed
+frame uses typed object cells. A bare export of nullable integer or bool data
+raises `TypeError`. For example, an integer export can supply a fill with
+`to_numpy(dtype="int64", na_value=0)`; an object export can keep `volas.NA`.
+An ordinary floating array represents both NA and valid NaN as NaN.
 
-```py
-from volas import DataFrame, NA
-
-text = DataFrame({'x': ['a', None]})['x']
-integer = DataFrame({'x': [1, None]})['x']
-assert text.to_numpy()[1] is None
-assert text.to_numpy(dtype='object')[1] is NA
-assert integer.to_numpy(dtype='object')[1] is NA
-```
-
-The default numeric / bool Frame is a `float64` matrix (including `NaN` for
-missing bools); datetime-only Frames retain `datetime64[ns]`; other mixtures
-use typed object cells. Series / `exec` defaults retain dense native types,
-promote missing integers to `float64` + `NaN`, and reject missing bools.
-These default float64 conversions raise `TypeError` naming the column when an
-integer lies outside `±2**53`. Use `dtype='int64'` or `dtype='object'` for exact
-large integers, or pass a float dtype explicitly to allow rounding.
-Every explicit dtype converts valid slots directly from each column's native
-representation, with or without `na_value`. Adding NA in another row never
-changes a valid value in a target that holds it losslessly (including time and
-text targets); integers never pass through the default float64 export.
-Default missing representations are chosen separately: integer / bool holes
-use NaN, string holes use None, and datetime holes retain NaT. Missing bools
-only allow float / complex / object targets unless a fill is supplied. Missing
-is one rule between the float and the temporal representation, for Frame,
-Series and `exec` alike: float / complex targets export NaT as NaN, and
-datetime / timedelta targets export a float that names no instant (NaN, +inf,
--inf) as NaT. Frames have one datetime exception: integer / bool targets keep
-NaT's epoch-ns sentinel.
-These missing representations are converted into the requested target;
-`na_value` replaces the original missing slots when supplied.
-A Frame containing strings rejects numeric / temporal targets (even all-NA
-strings). These policies take precedence over plain NumPy casts.
+Explicit dtype conversion reads valid values in their native representation and
+checks that the target admits them. A dtype without a missing representation
+requires a representable `na_value`. A fill changes only NA slots. Use
+`to_masked_array()` on a frame or Series for a NumPy result with mask and data,
+or use Arrow for per-column buffers and validity.
 
 For a `datetime64` result, a volas `Timestamp` used as `na_value` supplies its
 UTC epoch nanoseconds. NumPy converts that instant to the exported unit. Object

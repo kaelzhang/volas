@@ -14,7 +14,7 @@ fn overflowing_line_keeps_the_tiny_alternations_seen_by_kama() {
             vec![Column::f64(close.iter().map(|x| x * factor).collect())],
             None,
         ).unwrap();
-        execute(&frame, &parse(&format!("macdext.{line}:1,0,3,0,4,6")).unwrap()).unwrap()
+        execute(&frame, &parse(&format!("macdext.{line}:1,0,3,0,4,6")).unwrap(), Default::default()).unwrap()
     };
     for (line, expected) in [("signal", -2.5099797286764643e307), ("histogram", 2.5099797286764643e307)] {
         let ordinary = evaluate(0.25, line).get_f64(47) * 4.0;

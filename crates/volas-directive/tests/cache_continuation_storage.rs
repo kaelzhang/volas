@@ -98,7 +98,7 @@ fn word_sessions_keep_two_committed_rows() {
     let width = 50_000;
     let node = Arc::new(parse("ma:50000").unwrap().as_ref().clone());
     let raw = history(width);
-    let checkpoint = initial_state(&raw, &node, raw.height()).unwrap().unwrap();
+    let checkpoint = initial_state(&raw, &node, raw.height(), Default::default()).unwrap().unwrap();
     let row_bytes = (checkpoint.len() * size_of::<f64>()) as u128;
     let mut words = input(vec![1.0, 2.0]);
     let names: Vec<_> = (0..8).map(|i| format!("average_{i}")).collect();

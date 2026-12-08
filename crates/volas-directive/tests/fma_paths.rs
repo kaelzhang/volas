@@ -12,38 +12,38 @@
 mod matrix;
 
 use volas_numeric::isa;
-use volas_core::{Column, DataFrame};
-use volas_directive::exec::{execute, execute_resume, execute_resume_step, execute_with_states, initial_state};
+use volas_core::{Column, DataFrame, MemoryBudget};
+use volas_directive::exec::{capture, execute, execute_resume, execute_with_states};
 use volas_directive::parse;
 use volas_directive::types::Ast;
 
 /// Every number one directive produces on one frame: its values, its carried states,
 /// and the values and states of a resume from the middle of the frame.
 fn outputs(df: &DataFrame, node: &Ast) -> Vec<Vec<f64>> {
-    let values = |c: &Column| match c.as_bool() {
-        Some(b) => b.iter().map(|&x| f64::from(u8::from(x))).collect(),
-        None => c.to_f64_vec().unwrap(),
+    let values = |c: &Column| {
+        let valid = c.validity_mask(true).into_iter().map(|v| f64::from(u8::from(v))).collect();
+        let payload = (0..c.len()).filter(|&row| c.is_valid(row)).map(|row| c.get_f64(row)).collect();
+        [valid, payload]
     };
     let mut out = Vec::new();
-    let Ok(whole) = execute(df, node) else { return out };
-    out.push(values(&whole));
-    if let Ok((col, state, before)) = execute_with_states(df, node) {
-        out.push(values(&col));
-        out.extend(state);
-        out.extend(before);
+    let options = Default::default();
+    let Ok(whole) = execute(df, node, options) else { return out };
+    out.extend(values(&whole));
+    if let Ok((col, state, before)) = execute_with_states(df, node, options) {
+        out.extend(values(&col));
+        out.extend(state.into_iter().map(|words| words.to_vec()));
+        out.extend(before.into_iter().map(|words| words.to_vec()));
     }
     let n = df.height();
     let from = n / 2;
-    let head = df.slice_data(0, from).unwrap();
-    if let Some(state) = initial_state(&head, node, usize::MAX).unwrap() {
-        if let Some((tail, next)) = execute_resume(df, node, &state, from, n, 0).unwrap() {
-            out.push(values(&tail));
-            out.push(next);
-        }
-        let mut next = vec![0.0; state.len()];
-        if let Some(v) = execute_resume_step(&df.slice_data(0, from + 1).unwrap(), node, &state, (from, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()) {
-            out.push(vec![v]);
-            out.push(next);
+    if let Some(point) = capture(df, node, from, options).unwrap() {
+        for rows in [from..n, from..from + 1] {
+            if let Some((tail, next)) = execute_resume(
+                df, node, &point, rows, df.origin(), options, &mut MemoryBudget::host_default(),
+            ).unwrap() {
+                out.extend(values(&tail));
+                out.extend(next.state.iter().map(|words| words.to_vec()));
+            }
         }
     }
     out

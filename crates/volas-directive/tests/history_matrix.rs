@@ -38,14 +38,14 @@ fn first_diff(got: &[f64], want: &[f64]) -> Option<String> {
 fn check(df: &DataFrame, node: &Ast, operands: usize) -> Vec<String> {
     let mut fails = Vec::new();
     let n = df.height();
-    let Ok(whole) = execute(df, node).map(|c| c.to_f64_vec().unwrap()) else { return fails };
+    let Ok(whole) = execute(df, node, Default::default()).map(|c| c.to_f64_vec().unwrap()) else { return fails };
     let lb = lookback(node);
     let cuts: BTreeSet<usize> = [1, 2, lb, lb + 1, lb + 2, n / 2, n - 2]
         .into_iter()
         .filter(|&c| c >= operands.max(1) && c + 1 < n)
         .collect();
     for cut in cuts {
-        let Some(cp) = capture(df, node, cut).unwrap() else {
+        let Some(cp) = capture(df, node, cut, Default::default()).unwrap() else {
             fails.push(format!("no checkpoint at {cut}"));
             continue;
         };
@@ -134,10 +134,10 @@ fn the_history_class_agrees_with_the_carried_states() {
     for line in &matrix::lines() {
         for text in matrix::variants(line) {
             let node = parse(&text).unwrap();
-            if execute(&frame, &node).is_err() {
+            if execute(&frame, &node, Default::default()).is_err() {
                 continue;
             }
-            let state = initial_state(&frame, &node, usize::MAX).unwrap();
+            let state = initial_state(&frame, &node, usize::MAX, Default::default()).unwrap();
             if let History::Carried = history(&node) {
                 assert!(state.is_some(), "{text}: Carried without a state");
             }
@@ -263,11 +263,11 @@ fn a_warm_up_checkpoint_keeps_bounded_seed_state() {
     gappy[1] = f64::NAN;
     let df = frame(gappy);
     let node = parse("ema:10").unwrap();
-    let cp = capture(&df, &node, 4).unwrap().unwrap();
+    let cp = capture(&df, &node, 4, Default::default()).unwrap().unwrap();
     assert!(cp.state.is_some());
     assert!(cp.raw.is_empty());
     let (got, next) = replay(&df.slice_data(4, 40).unwrap(), &node, &cp, 36, df.origin()).unwrap().unwrap();
-    let want = execute(&df, &node).unwrap().to_f64_vec().unwrap();
+    let want = execute(&df, &node, Default::default()).unwrap().to_f64_vec().unwrap();
     assert!(first_diff(&got.to_f64_vec().unwrap(), &want[4..]).is_none());
     assert!(next.state.is_some());
     // a replay with nothing after the checkpoint keeps it
@@ -284,10 +284,10 @@ fn a_warm_up_checkpoint_keeps_bounded_seed_state() {
 fn a_replay_that_cannot_run_declines() {
     let df = frame((0..40).map(|i| 50.0 + (i as f64 * 0.7).sin()).collect());
     let ema = parse("ema:5").unwrap();
-    let cp = capture(&df, &ema, 10).unwrap().unwrap();
-    assert!(capture(&df, &parse("llv:5").unwrap(), 10).unwrap().is_none()); // no continuation
-    assert!(capture(&df, &ema, 0).unwrap().is_none());
-    assert!(capture(&df, &ema, 41).unwrap().is_none());
+    let cp = capture(&df, &ema, 10, Default::default()).unwrap().unwrap();
+    assert!(capture(&df, &parse("llv:5").unwrap(), 10, Default::default()).unwrap().is_none()); // no continuation
+    assert!(capture(&df, &ema, 0, Default::default()).unwrap().is_none());
+    assert!(capture(&df, &ema, 41, Default::default()).unwrap().is_none());
     assert!(replay(&df, &parse("llv:5").unwrap(), &cp, 40, df.origin()).unwrap().is_none());
     assert!(replay(&df.slice_data(11, 40).unwrap(), &ema, &cp, 29, df.origin()).unwrap().is_none()); // starts after the row
     assert!(replay(&df, &ema, &cp, 41, df.origin()).unwrap().is_none()); // past the frame
@@ -299,7 +299,7 @@ fn a_replay_that_cannot_run_declines() {
     malformed.push(0.0);
     other.state = Some(malformed.try_into().unwrap());
     assert!(replay(&df, &ema, &other, 40, df.origin()).unwrap().is_none()); // malformed serialized state
-    assert!(capture(&df, &atr, 10).unwrap().is_none());
+    assert!(capture(&df, &atr, 10, Default::default()).unwrap().is_none());
     // A carried state includes its input tail; without a state, only whole history
     // can supply a warm-up checkpoint's raw rows.
     let state = cp.state.as_ref().map(|state| state.to_vec());
@@ -329,10 +329,10 @@ fn a_window_line_depends_on_its_lookback_rows_alone() {
             }
             let l = lookback(&node);
             for data in &classes {
-                let Ok(whole) = execute(&data.frame, &node) else { continue };
+                let Ok(whole) = execute(&data.frame, &node, Default::default()) else { continue };
                 let whole = whole.to_f64_vec().unwrap();
                 for k in (l..ROWS).step_by(7).chain([ROWS - 1]) {
-                    let Ok(part) = execute(&data.frame.slice_data(k - l, k + 1).unwrap(), &node) else { continue };
+                    let Ok(part) = execute(&data.frame.slice_data(k - l, k + 1).unwrap(), &node, Default::default()) else { continue };
                     let got = part.to_f64_vec().unwrap()[l];
                     if !same(got, whole[k]) {
                         fails.push(format!("{text} [{}] row {k}: {got:?} != {:?}", data.name, whole[k]));
@@ -355,9 +355,9 @@ fn a_cross_reads_the_row_before_its_operands() {
         let node = parse(text).unwrap();
         let l = lookback(&node);
         for data in &classes {
-            let whole = execute(&data.frame, &node).unwrap().to_f64_vec().unwrap();
+            let whole = execute(&data.frame, &node, Default::default()).unwrap().to_f64_vec().unwrap();
             for (k, &want) in whole.iter().enumerate().skip(l) {
-                let got = execute(&data.frame.slice_data(k - l, k + 1).unwrap(), &node).unwrap().to_f64_vec().unwrap()[l];
+                let got = execute(&data.frame.slice_data(k - l, k + 1).unwrap(), &node, Default::default()).unwrap().to_f64_vec().unwrap()[l];
                 if !same(got, want) {
                     fails.push(format!("{text} [{}] row {k}: {got:?} != {want:?}", data.name));
                     break;
@@ -378,8 +378,8 @@ fn macdext_wma_tema_checkpoint_replays_the_complete_window() {
     close[80] = f64::NAN;
     let df = frame(close);
     let node = parse("macdext:5,2,10,4").unwrap();
-    let full = execute(&df, &node).unwrap().to_f64_vec().unwrap();
-    let mut cp = capture(&df, &node, 82).unwrap().unwrap();
+    let full = execute(&df, &node, Default::default()).unwrap().to_f64_vec().unwrap();
+    let mut cp = capture(&df, &node, 82, Default::default()).unwrap().unwrap();
     assert!(cp.state.is_some());
     let kept = df.slice_data(40, 160).unwrap();
     let mut from = 82;
@@ -387,7 +387,7 @@ fn macdext_wma_tema_checkpoint_replays_the_complete_window() {
         let (got, next) = replay(&kept, &node, &cp, end - 40, df.origin()).unwrap().unwrap();
         assert_eq!(got.to_f64_vec().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             full[from..end].iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "rows {from}..{end}");
-        let fresh = capture(&df, &node, end).unwrap().unwrap();
+        let fresh = capture(&df, &node, end, Default::default()).unwrap().unwrap();
         assert_eq!(next.state.as_ref().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             fresh.state.as_ref().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "state at {end}");
         cp = next;

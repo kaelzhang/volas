@@ -374,7 +374,7 @@ fn points_resident<'a>(points: impl Iterator<Item = &'a Checkpoint>) -> u128 {
             if prior.replace(identity) == Some(identity) { 0 } else { state.allocated_bytes() }
         });
         let raw = point.raw.capacity() as u128 * size_of::<(String, Column)>() as u128
-            + point.raw.iter().map(|(name, column)| name.capacity() as u128 + column.storage_bytes()).sum::<u128>();
+            + point.raw.iter().map(|(name, column)| name.capacity() as u128 + column.allocated_bytes()).sum::<u128>();
         total.saturating_add(words).saturating_add(raw)
     })
 }
@@ -772,6 +772,33 @@ impl Anchors {
         })
     }
 
+    pub(in crate::dataframe) fn raw_history_start(&self, name: &str) -> Option<usize> {
+        let raw_start = |point: &Checkpoint| point.reads_raw_column(name).then(|| point.binding().history_start);
+        let of_store = |store: &AnchorStore| {
+            let mut previous_end = 0;
+            store.chunks.iter().flat_map(|chunk| {
+                let len = chunk.end - previous_end;
+                previous_end = chunk.end;
+                &chunk.points.get().slice()[chunk.start..chunk.start + len]
+            }).filter_map(raw_start).min()
+        };
+        let frozen = match &self.frozen {
+            Some(AnchorSnapshot::Dense(range) | AnchorSnapshot::Sparse(range)) => range.points().iter().filter_map(raw_start).min(),
+            Some(AnchorSnapshot::Many(store)) => of_store(store.get()),
+            None => None,
+        };
+        let held = self.held.get().and_then(|memo| of_store(memo.get().lock().expect("anchors lock").read()));
+        frozen.into_iter().chain(held).min()
+    }
+
+    pub(in crate::dataframe) fn prepare_truncate(&self, from: usize) -> Result<Option<Self>> {
+        if self.nearest(usize::MAX).is_some_and(|point| point.position() >= from) {
+            self.bounded(0, from).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Select only intersecting immutable chunks. Publication stays lazy: a
     /// short selection needs neither a new mutex nor a heap chunk index.
     pub(in crate::dataframe) fn bounded(&self, first: usize, upto: usize) -> Result<Anchors> {
@@ -826,10 +853,22 @@ impl PartialEq for Anchors {
 }
 
 #[cfg(test)]
+fn test_binding(at: usize) -> super::CheckpointBinding {
+    super::CheckpointBinding {
+        key: std::sync::Arc::from("anchor"),
+        options: Default::default(),
+        source: super::SourceGeneration::from_words([14, 32, 1]).unwrap(),
+        history_start: 0,
+        covered: 0..at + 1,
+        phase: super::CheckpointPhase::Closed,
+    }
+}
+
+#[cfg(test)]
 mod chunk_index_tests {
     use super::*;
     fn point(i: usize, width: usize) -> Checkpoint {
-        Checkpoint::with_state((i + 1) * ANCHOR_SPACING - 1, vec![i as f64; width].try_into().unwrap())
+        Checkpoint::with_state(test_binding((i + 1) * ANCHOR_SPACING - 1), vec![i as f64; width].try_into().unwrap()).unwrap()
     }
 
     #[test]
@@ -878,8 +917,8 @@ mod storage_edge_tests {
     use super::*;
 
     fn point(i: usize, width: usize, sparse: bool) -> Checkpoint {
-        Checkpoint::with_state(if sparse { i * 513 + 11 } else { (i + 1) * ANCHOR_SPACING - 1 },
-            vec![i as f64; width].try_into().unwrap())
+        Checkpoint::with_state(test_binding(if sparse { i * 513 + 11 } else { (i + 1) * ANCHOR_SPACING - 1 }),
+            vec![i as f64; width].try_into().unwrap()).unwrap()
     }
 
     #[test]

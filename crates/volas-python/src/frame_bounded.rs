@@ -19,7 +19,7 @@
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use volas_core::History;
+use volas_core::{History, IndicatorOptions};
 use volas_directive::types::Ast;
 use volas_directive::{parse, stringify};
 
@@ -144,6 +144,19 @@ impl WindowState {
 pub(crate) struct Bounds {
     state: WindowState,
     declared: Vec<String>,
+    options: IndicatorOptions,
+    require_directive: bool,
+}
+
+fn missing_directive_declaration() -> PyErr {
+    PyValueError::new_err("non-default indicator options require a directive in columns or max_lookback")
+}
+
+pub(crate) fn require_directive_declaration(bounds: &mut Option<Bounds>) -> PyResult<()> {
+    let bounds = bounds.as_mut().filter(|bounds| !bounds.declared.is_empty())
+        .ok_or_else(missing_directive_declaration)?;
+    bounds.require_directive = true;
+    Ok(())
 }
 
 /// Validate the windowing arguments — before any data is touched. `max_lookback` only
@@ -152,6 +165,7 @@ pub(crate) struct Bounds {
 pub(crate) fn bounds(
     window: Option<i128>,
     max_lookback: Option<LookbackBound>,
+    options: IndicatorOptions,
 ) -> PyResult<Option<Bounds>> {
     let Some(w) = window else {
         if max_lookback.is_some() {
@@ -195,6 +209,8 @@ pub(crate) fn bounds(
     Ok(Some(Bounds {
         state: WindowState::new(w, lookback)?,
         declared,
+        options,
+        require_directive: false,
     }))
 }
 
@@ -218,6 +234,8 @@ impl PyDataFrame {
         Bounds {
             mut state,
             declared,
+            options,
+            require_directive,
         }: Bounds,
     ) -> PyResult<()> {
         let cached: Vec<String> = self
@@ -250,9 +268,14 @@ impl PyDataFrame {
             self.check_declarable(&storage, text)?;
             nodes.push((storage, std::sync::Arc::new(node)));
         }
+        if require_directive && nodes.is_empty() {
+            return Err(missing_directive_declaration());
+        }
         for (canonical, node) in &nodes {
-            if !self.inner.is_computed(canonical) {
-                self.cache_new(canonical, node)?;
+            if self.inner.is_computed(canonical) {
+                self.require_cached_options(canonical, options)?;
+            } else {
+                self.cache_new(canonical, node, options)?;
             }
             let declarations = &mut self.window.as_mut().expect("bounded above").declared;
             if !declarations.contains(canonical) {
@@ -438,7 +461,12 @@ impl PyDataFrame {
                 self.inner
                     .computed_history_lost(&name)
                     .cloned()
-                    .or_else(|| volas_directive::execute(frame, node).err())
+                    .or_else(|| {
+                        let options = frame.computed_columns().into_iter()
+                            .find_map(|(current, meta)| (current == name).then_some(meta.options))
+                            .expect("the carried column is computed");
+                        volas_directive::execute(frame, node, options).err()
+                    })
             });
             updates.push((name, volas_core::CompactionCheckpoint::Set(checkpoint)));
         }
@@ -463,19 +491,7 @@ impl PyDataFrame {
             {
                 continue;
             }
-            let node = bound_directive(&meta.directive);
-            let state = self
-                .inner
-                .copy_computed_checkpoint_words(&name).map_err(pyerr)?;
-            let cp = state.map(|s| {
-                volas_directive::exec::checkpoint(
-                    &self.inner,
-                    node,
-                    Some(s),
-                    meta.valid_rows,
-                    false,
-                )
-            }).transpose().map_err(pyerr)?.flatten();
+            let cp = volas_directive::exec::checkpoint_cached(&self.inner, &name).map_err(pyerr)?;
             self.inner.set_computed_checkpoint(&name, cp.ok_or(None)).map_err(pyerr)?;
         }
         Ok(())
@@ -486,7 +502,7 @@ impl PyDataFrame {
 mod compact_atomicity_tests {
     use pyo3::exceptions::PyMemoryError;
     use pyo3::prelude::*;
-    use volas_core::{host_memory, Checkpoint, Column, DataFrame};
+    use volas_core::{host_memory, Column, DataFrame};
 
     use super::*;
 
@@ -525,13 +541,13 @@ mod compact_atomicity_tests {
                 let canonical = stringify(&bound);
                 assert_eq!(canonical, text);
                 let node = std::sync::Arc::new(bound);
-                pf.cache_new(&canonical, &node).unwrap();
+                pf.cache_new(&canonical, &node, IndicatorOptions::default()).unwrap();
                 pf.window.as_mut().unwrap().declared.push(canonical);
             }
 
-            let old_ema3 = Checkpoint::with_state(1, vec![1.0].try_into().unwrap());
-            let pending_ema3 = Checkpoint::with_state(3, vec![3.0].try_into().unwrap());
-            let old_ema4 = Checkpoint::with_state(1, vec![10.0].try_into().unwrap());
+            let old_ema3 = volas_directive::checkpoint_at(&pf.inner, "ema:3", 1).unwrap().unwrap();
+            let pending_ema3 = volas_directive::checkpoint_at(&pf.inner, "ema:3", 3).unwrap().unwrap();
+            let old_ema4 = volas_directive::checkpoint_at(&pf.inner, "ema:4", 1).unwrap().unwrap();
             pf.inner.set_computed_checkpoint("ema:3", Ok(old_ema3.clone())).unwrap();
             pf.inner.set_computed_pending("ema:3", Some(pending_ema3)).unwrap();
             pf.inner.set_computed_checkpoint("ema:4", Ok(old_ema4.clone())).unwrap();
@@ -582,7 +598,7 @@ mod compact_atomicity_tests {
                 let canonical = stringify(&bound);
                 assert_eq!(canonical, text);
                 let node = std::sync::Arc::new(bound);
-                lpf.cache_new(&canonical, &node).unwrap();
+                lpf.cache_new(&canonical, &node, IndicatorOptions::default()).unwrap();
                 lpf.window.as_mut().unwrap().declared.push(canonical);
             }
             let old_l3 = volas_directive::checkpoint_at(&lpf.inner, "ema:3", 4).unwrap().unwrap();

@@ -254,7 +254,7 @@ fn rolling_mean_std_careful<const FLAT: bool>(
             k = data[i];
         }
         let x = data[i];
-        let entering = if !crate::missing::is_missing(x) {
+        let entering = if x.is_finite() {
             Some(shifted_terms(x, k))
         } else {
             bad += 1;
@@ -269,7 +269,7 @@ fn rolling_mean_std_careful<const FLAT: bool>(
         };
         let leaving = if i >= period {
             let old = data[i - period];
-            if !crate::missing::is_missing(old) {
+            if old.is_finite() {
                 Some(shifted_terms(old, k))
             } else {
                 bad -= 1;
@@ -289,7 +289,7 @@ fn rolling_mean_std_careful<const FLAT: bool>(
         let start = (i + 1).saturating_sub(period);
         let cur_sums = shifted.step_add_drop(anchor, full, start..=i, leaving, entering, |j| {
             let v = data[j];
-            (!crate::missing::is_missing(v)).then(|| shifted_terms(v, k))
+            (v.is_finite()).then(|| shifted_terms(v, k))
         });
         let flat = FLAT && equal == period;
         if full && bad == 0 && !flat {

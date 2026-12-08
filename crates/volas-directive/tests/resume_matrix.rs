@@ -55,7 +55,7 @@ fn check_single_row_continuation(lines: &[&str]) {
         let df = &data.frame;
         for &text in lines {
             let node = parse(text).unwrap();
-            let mut state = initial_state(df, &node, 75).unwrap().unwrap();
+            let mut state = initial_state(df, &node, 75, Default::default()).unwrap().unwrap();
             for row in 75..END {
                 let (tail, want_state) = execute_resume(df, &node, &state, row, row + 1, 0).unwrap().unwrap();
                 let mut next = vec![0.0; state.len()];
@@ -83,7 +83,7 @@ fn first_diff(got: &[f64], want: &[f64]) -> Option<String> {
 }
 
 fn full(df: &DataFrame, node: &Ast) -> Option<Vec<f64>> {
-    execute(df, node).ok().map(|c| values(&c))
+    execute(df, node, Default::default()).ok().map(|c| values(&c))
 }
 
 /// Check one directive on one data class; returns a description of each failure.
@@ -101,10 +101,10 @@ fn check(df: &DataFrame, node: &Ast) -> Vec<String> {
     }
     for from in froms {
         let head = df.slice_data(0, from).unwrap();
-        if execute(&head, node).is_err() {
+        if execute(&head, node, Default::default()).is_err() {
             continue;
         }
-        let Some(mut state) = initial_state(&head, node, usize::MAX).unwrap() else { continue };
+        let Some(mut state) = initial_state(&head, node, usize::MAX, Default::default()).unwrap() else { continue };
         let mut at = from;
         for end in [from + 1, (from + 4).min(n), n] {
             if end <= at {
@@ -122,7 +122,7 @@ fn check(df: &DataFrame, node: &Ast) -> Vec<String> {
             at = end;
         }
         if at == n {
-            if let Some(fresh) = initial_state(df, node, usize::MAX).unwrap() {
+            if let Some(fresh) = initial_state(df, node, usize::MAX, Default::default()).unwrap() {
                 if first_diff(&state, &fresh).is_some() {
                     fails.push(format!("from {from}: carried state {state:?} != fresh {fresh:?}"));
                 }
@@ -138,10 +138,10 @@ fn check(df: &DataFrame, node: &Ast) -> Vec<String> {
 fn forming(df: &DataFrame, node: &Ast, from: usize) -> Vec<String> {
     let mut fails = Vec::new();
     let head = df.slice_data(0, from).unwrap();
-    if execute(&head, node).is_err() {
+    if execute(&head, node, Default::default()).is_err() {
         return fails;
     }
-    let Some(anchor) = initial_state(&head, node, usize::MAX).unwrap() else { return fails };
+    let Some(anchor) = initial_state(&head, node, usize::MAX, Default::default()).unwrap() else { return fails };
     for bump in [1.01, 0.97] {
         let frame = with_last_row_scaled(&df.slice_data(0, from + 1).unwrap(), bump);
         let Some(want) = full(&frame, node) else { continue };
@@ -190,7 +190,7 @@ fn resume_equals_full_recompute_for_every_line_class_and_point() {
             let Ok(node) = parse(&text) else { panic!("{text} does not parse") };
             for data in &classes {
                 let probe = data.frame.slice_data(0, ROWS / 2).unwrap();
-                if execute(&probe, &node).is_ok() && initial_state(&probe, &node, usize::MAX).unwrap().is_some() {
+                if execute(&probe, &node, Default::default()).is_ok() && initial_state(&probe, &node, usize::MAX, Default::default()).unwrap().is_some() {
                     resumable += 1;
                 }
                 let fails = check(&data.frame, &node);
@@ -240,11 +240,11 @@ fn a_computation_with_its_states_is_the_full_computation() {
                 {
                     let node = parse(&text).unwrap();
                     let Some(whole) = full(df, &node) else { continue };
-                    let (col, state, before) = execute_with_states(df, &node).unwrap();
+                    let (col, state, before) = execute_with_states(df, &node, Default::default()).unwrap();
                     if let Some(d) = first_diff(&values(&col), &whole) {
                         fails.push(format!("{text} [{} {rows}]: values {d}", data.name));
                     }
-                    let want = (initial_state(df, &node, rows).unwrap(), initial_state(df, &node, rows - 1).unwrap());
+                    let want = (initial_state(df, &node, rows, Default::default()).unwrap(), initial_state(df, &node, rows - 1, Default::default()).unwrap());
                     let same_state = |a: &Option<Vec<f64>>, b: &Option<Vec<f64>>| match (a, b) {
                         (Some(a), Some(b)) => first_diff(a, b).is_none(),
                         (None, None) => true,
@@ -287,10 +287,10 @@ fn a_continuation_far_into_the_series_reads_a_window_exactly() {
                 let Some(whole) = full(df, &node) else { continue };
                 for from in [LONG - 40, LONG - 1] {
                     let head = df.slice_data(0, from).unwrap();
-                    if execute(&head, &node).is_err() {
+                    if execute(&head, &node, Default::default()).is_err() {
                         continue;
                     }
-                    let Some(state) = initial_state(&head, &node, usize::MAX).unwrap() else {
+                    let Some(state) = initial_state(&head, &node, usize::MAX, Default::default()).unwrap() else {
                         if declared != Resume::Recompute {
                             fails.push(format!("{text} [{}] from {from}: no state", data.name));
                         }
@@ -334,7 +334,7 @@ fn a_continuation_far_into_the_series_reads_a_window_exactly() {
             let whole = full(df, &node).unwrap();
             for from in [LONG - 40, LONG - 1] {
                 let head = df.slice_data(0, from).unwrap();
-                let state = initial_state(&head, &node, usize::MAX).unwrap().unwrap();
+                let state = initial_state(&head, &node, usize::MAX, Default::default()).unwrap().unwrap();
                 let (tail, _) = execute_resume(df, &node, &state, from, usize::MAX, 0).unwrap().unwrap();
                 if let Some(d) = first_diff(&values(&tail), &whole[from..]) {
                     fails.push(format!("{text} [{}] from {from}: vec {d}", data.name));
@@ -361,7 +361,7 @@ fn every_recursive_composite_declares_and_captures_a_continuation() {
             if let Node::Command(c) = node.node() {
                 if c.args.spec().history(&c.args) == volas_directive::spec::History::Recursive {
                     assert_ne!(c.args.spec().resume(&c.args), Resume::Recompute, "{text}");
-                    assert!(initial_state(&data[0].frame, &node, 399).unwrap().is_some(), "{text}");
+                    assert!(initial_state(&data[0].frame, &node, 399, Default::default()).unwrap().is_some(), "{text}");
                 }
             }
         }
@@ -419,10 +419,10 @@ fn batch_terminal_states_include_unseeded_and_poisoned_windows() {
             let df = DataFrame::new(vec!["close".into()], vec![Column::f64(x)], None).unwrap();
             for text in ["ma:5", "wma:5", "trima:5", "trima:6", "hma:9", "bbi", "boll.upper:5", "stddev:5", "sum:5", "linearreg:5", "bias:5", "dma.ama:3,5,4", "macdext.signal:3,2,5,5,4,2"] {
                 let node = parse(text).unwrap();
-                let (col, after, before) = execute_with_states(&df, &node).unwrap();
+                let (col, after, before) = execute_with_states(&df, &node, Default::default()).unwrap();
                 assert!(first_diff(&values(&col), &full(&df, &node).unwrap()).is_none(), "{text} {present} {bad}: values");
                 for (got, end) in [(after, 80), (before, 79)] {
-                    let want = initial_state(&df, &node, end).unwrap().unwrap();
+                    let want = initial_state(&df, &node, end, Default::default()).unwrap().unwrap();
                     let got = got.unwrap();
                     assert!(first_diff(&got, &want).is_none(), "{text} {present} {bad} at {end}: {got:?} != {want:?}");
                 }

@@ -1,6 +1,6 @@
-//! Working sets shared by column requests and raw float64 window plans.
+//! Working sets for column windows and numerical recovery.
 
-use volas_core::{Result, VolasError, materialization::AdmittedWorkspace};
+use volas_core::{Result, materialization::AdmittedWorkspace};
 
 use super::operation::{WindowMetric, bytes, distinct_bytes, distinct_capacity};
 use super::{order, pair};
@@ -83,52 +83,5 @@ impl<const WEIGHTED: bool> QuotientRecovery<WEIGHTED> {
             sum: volas_numeric::window::SlidingQuotientSum::new(window),
             budget: volas_numeric::SpillBudget::new(0),
         }
-    }
-}
-
-/// A trailing window metric bound to its float64 input extent and workspace.
-pub struct F64WindowPlan<'a> {
-    metric: WindowMetric<'a>,
-    rows: usize,
-    window: usize,
-    min_periods: usize,
-    layout: KernelLayout,
-}
-
-impl<'a> WindowMetric<'a> {
-    /// Price the output and geometry-derived kernel storage for the supplied values.
-    pub fn plan_f64(self, source: &[f64], window: usize, min_periods: usize) -> Result<F64WindowPlan<'a>> {
-        self.plan_f64_for_extent(source.len(), window, min_periods)
-    }
-
-    /// Price an unevaluated input. Expansion growth draws on the runtime workspace.
-    pub fn plan_f64_for_extent(self, rows: usize, window: usize, min_periods: usize) -> Result<F64WindowPlan<'a>> {
-        self.validate(window, min_periods)?;
-        if bytes::<f64>(rows) > isize::MAX as u128 {
-            return Err(VolasError::Memory("window output exceeds the maximum vector size".into()));
-        }
-        let layout = KernelLayout::new(self, rows, window);
-        Ok(F64WindowPlan { metric: self, rows, window, min_periods, layout })
-    }
-}
-
-impl F64WindowPlan<'_> {
-    pub fn retained_bytes(&self) -> u128 {
-        bytes::<f64>(self.rows)
-    }
-
-    /// Quote the structural peak, including the returned values.
-    pub fn peak_bytes(&self) -> u128 {
-        self.retained_bytes() + self.layout.bytes()
-    }
-
-    pub fn run(self, source: &[f64], workspace: &AdmittedWorkspace, resident: u128) -> Result<Vec<f64>> {
-        if source.len() != self.rows {
-            return Err(super::operation::window_error(super::WindowError::Shape));
-        }
-        let live = resident.saturating_add(self.retained_bytes());
-        workspace.check(self.rows, live.saturating_add(self.layout.bytes()))?;
-        let output = workspace.alloc_vec(self.rows, resident)?;
-        self.metric.execute(source, source, self.rows, self.window, self.min_periods, output, workspace, live, self.layout)
     }
 }

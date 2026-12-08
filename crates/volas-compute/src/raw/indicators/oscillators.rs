@@ -29,7 +29,7 @@ pub fn hhv(data: &[f64], period: usize) -> Vec<f64> {
 pub fn hhv_with(data: &[f64], period: usize, finite: bool) -> Vec<f64> {
     // TA-Lib's tracker wins for the default small period. With no proof, check
     // the input before entering it and leave missing windows to rolling_max.
-    if period == 10 && period <= data.len() && (finite || !missing::any_missing(data)) {
+    if period == 10 && period <= data.len() && (finite || !missing::any_nan(data)) {
         return hhv10_no_nan(data);
     }
     kernels::rolling_max(data, period)
@@ -102,7 +102,7 @@ pub fn rsv(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> 
 /// three is (the per-row term rule, [`missing::term`]): a missing range would otherwise
 /// fall to the flat-range `0`.
 #[inline]
-pub(super) fn rsv_value(close: f64, hh: f64, ll: f64) -> f64 {
+pub(crate) fn rsv_value(close: f64, hh: f64, ll: f64) -> f64 {
     let (delta, width) = (close - ll, hh - ll);
     // Two finite differences prove all three prices were present.
     if delta.is_finite() & width.is_finite() { rsv_ratio(delta, width) }
@@ -258,18 +258,6 @@ pub fn rsi_pass_with<S: crate::pass::StateSink>(close: &[f64], period: usize, bo
     }
 }
 
-pub(super) fn rsi_capture_layout(rows: usize, marks: usize) -> crate::pass::KernelCaptureLayout {
-    let (arena, peak) = crate::pass::capture_arena_bytes(marks, RSI_STATE);
-    let values = (rows as u128).saturating_mul(size_of::<f64>() as u128);
-    let terminals = size_of::<[f64; RSI_STATE]>() as u128 * 2;
-    let marks = (marks as u128).saturating_mul(size_of::<usize>() as u128);
-    crate::pass::KernelCaptureLayout {
-        kernel_words: RSI_STATE,
-        retained_bytes: values.saturating_add(terminals).saturating_add(arena),
-        peak_bytes: values.saturating_add(terminals).saturating_add(peak).saturating_add(marks),
-    }
-}
-
 /// Chande Momentum Oscillator (TA-Lib CMO): `100·((avgGain−avgLoss)/(avgGain+avgLoss))`
 /// over the same Wilder-averaged gains and losses as RSI ([`GainLoss`]); a flat window
 /// (gain + loss = 0) yields 0. Lookback `period`. (Algebraically `2·RSI − 100`; computed
@@ -309,6 +297,9 @@ fn cmo_change(&[prior, current]: &[f64; 2]) -> f64 {
 
 mod gain_loss;
 pub(crate) use gain_loss::{GainLoss, RSI_STATE};
+mod gain_loss_column;
+pub use gain_loss_column::GainLossCodec;
+pub(crate) use gain_loss_column::GainLossActivity;
 
 /// The full RSI / CMO series: NaN before index `period`, then `value` of the averages.
 fn gain_loss_series<const BOUNDED: bool, S: crate::pass::StateSink>(close: &[f64], period: usize, value: impl Fn(GainLoss) -> f64, states: &mut S) -> Vec<f64> {
@@ -549,10 +540,10 @@ fn cog_row(close: &[f64], period: usize, i: usize, seen: usize, st: &mut [f64; C
     let (mut num, mut den) = (sum_at(0), sum_at(1));
     let mut bad = st[4] as usize;
     let pf = period as f64;
-    if crate::missing::is_missing(close[i]) {
+    if crate::missing::is_nan(close[i]) {
         bad += 1;
     }
-    if seen >= period && crate::missing::is_missing(close[i - period]) {
+    if seen >= period && crate::missing::is_nan(close[i - period]) {
         bad -= 1;
     }
     let mut valid = st[6] != 0.0;
@@ -684,7 +675,7 @@ pub fn cog_step(close: &[f64], period: usize, row: usize, state: &[f64], next: &
         return None;
     }
     // a state counting no non-finite row against one leaving is not this window's
-    if bad == 0 && seen >= period && crate::missing::is_missing(close[row - period]) {
+    if bad == 0 && seen >= period && crate::missing::is_nan(close[row - period]) {
         return None;
     }
     let value = cog_row(close, period, row, seen, &mut st);
@@ -755,7 +746,7 @@ pub fn rci(close: &[f64], period: usize) -> Vec<f64> {
         // A missing value makes the rank order undefined — disqualify the window (NaN
         // out), matching the other window indicators; never let the sort fallback turn
         // a NaN window into a confident signal.
-        if missing::any_missing(w) {
+        if missing::any_nan(w) {
             continue;
         }
         // average ranks of the window values (ascending)
@@ -840,26 +831,12 @@ mod tests {
     use crate::raw::indicators::stochrsi_fastk;
     use crate::raw::indicators::test_support::*;
 
-    /// A window containing a missing value (`NaN`) must NOT yield a confident rank
-    /// correlation — it disqualifies the window (NaN out), like the other window
-    /// indicators (`dev` / `mode` / `pivot`). The sort fallback used to turn
-    /// `[1, NaN, 3]` into a perfect `100.0` signal.
     #[test]
-    fn pivot_windows_treat_infinity_as_nan() {
-        for high in [false, true] {
-            for bad in [f64::INFINITY, f64::NEG_INFINITY] {
-                for lane in 0..5 {
-                    let mut inf = [1.0, 3.0, 2.0, 4.0, 1.0];
-                    let mut nan = inf;
-                    inf[lane] = bad;
-                    nan[lane] = f64::NAN;
-                    for (a, b) in pivot(&inf, 1, 1, high).iter().zip(pivot(&nan, 1, 1, high)) {
-                        assert!(a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan(),
-                            "high={high}, lane={lane}, bad={bad}: {a} vs {b}");
-                    }
-                }
-            }
-        }
+    fn pivot_compares_infinity_with_finite_prices() {
+        let hi = pivot(&[1.0, f64::INFINITY, 2.0], 1, 1, true);
+        let lo = pivot(&[1.0, f64::NEG_INFINITY, 2.0], 1, 1, false);
+        assert_eq!(hi[2], f64::INFINITY);
+        assert_eq!(lo[2], f64::NEG_INFINITY);
     }
 
     #[test]

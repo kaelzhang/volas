@@ -6,6 +6,10 @@ use crate::missing;
 use volas_numeric::scale::{ScaledState, Total};
 use crate::raw::smoothing;
 
+mod column;
+pub use column::CumulativeVolume;
+pub(crate) use column::CumulativeActivity;
+
 /// On Balance Volume (TA-Lib OBV): a running total that adds the bar's volume when
 /// `real` rises vs the prior bar, subtracts it when `real` falls, and is unchanged
 /// when flat. Seeded with `volume[0]`; lookback 0 (no warm-up).
@@ -443,7 +447,7 @@ fn adosc_scaled(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], fast: 
 /// ADOSC's running state — the A/D line and its fast / slow EMAs — and the one owner of
 /// its seed, step and warm-up mask, shared by [`adosc`], [`adosc_final_state`] and
 /// [`adosc_resume`].
-struct Adosc(ScaledState<3>);
+pub(crate) struct Adosc(ScaledState<3>);
 
 /// Fixed coefficients for one full pass or continuation.
 #[inline]
@@ -463,8 +467,11 @@ impl Adosc {
     /// interleave (ILP).
     #[inline(always)]
     fn step(&mut self, high: &[f64], low: &[f64], close: &[f64], volume: &[f64], i: usize, weights: [smoothing::Weighted; 2]) {
-        let [fastk, slowk] = weights;
         let flow = money_flow_volume(high[i], low[i], close[i], volume[i]);
+        self.step_flow(flow, weights);
+    }
+
+    fn step_flow(&mut self, flow: f64, [fastk, slowk]: [smoothing::Weighted; 2]) {
         // the EMAs follow the line at its scale (an exact scaling they commute with)
         self.0.advance(|[line, fast, slow], scale| {
             let line = line + flow * scale;

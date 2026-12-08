@@ -38,10 +38,15 @@ def test_unique_str_preserves_dtype():
     assert u.to_list() == ['b', 'a', NA, 'c']
 
 
-def test_unique_float_keeps_nan_as_na():
-    u = _s([2.0, float('nan'), 2.0, 1.0]).unique()
+def test_unique_float_keeps_nan_separate_from_na():
+    payloads = np.array([0x7FF8000000000001, 0x7FF8000000000002], dtype=np.uint64)
+    nan1, nan2 = payloads.view(np.float64)
+    u = _s([2.0, nan1, 2.0, 1.0, NA, nan2]).unique()
     assert u.dtype == 'float64' and u.to_list()[0] == 2.0
-    assert u.isna().to_list() == [False, True, False]
+    assert len(u) == 4 and u.iloc[2] == 1.0 and u.iloc[3] is NA
+    assert u.isna().to_list() == [False, False, False, True]
+    assert u.isnan().to_list() == [False, True, False, False]
+    assert u.to_numpy().view(np.uint64)[1] == payloads[0]
 
 
 def test_signed_zeros_are_one_value_in_every_value_matching_method():

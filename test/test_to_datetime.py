@@ -110,11 +110,11 @@ def test_to_datetime_bool_input_raises():
         to_datetime([True, False], unit='s')
 
 
-# --- astype: datetime units (truncating) -----------------------------------
+# --- astype: datetime units and exact integer epochs -----------------------
 
 @pytest.mark.parametrize('unit', ['s', 'ms', 'us', 'ns'])
 def test_astype_datetime_unit_matches_pandas(unit):
-    vals = [1609770600.0, 1609770660.5]
+    vals = [1609770600, 1609770660]
     out = DataFrame({'t': vals, 'close': [1.0, 2.0]}).astype({'t': f'datetime64[{unit}]'})
     assert out['t'].dtype == 'datetime64[ns]'
     pser = pd.DataFrame({'t': vals}).astype({'t': f'datetime64[{unit}]'})['t']
@@ -123,9 +123,9 @@ def test_astype_datetime_unit_matches_pandas(unit):
     np.testing.assert_array_equal(out['close'].to_numpy(), np.array([1.0, 2.0]))
 
 
-def test_astype_datetime_truncates_fraction():
-    out = DataFrame({'t': [1609770660.5]}).astype({'t': 'datetime64[s]'})
-    assert ns(out['t'])[0] == 1609770660_000_000_000  # the 0.5 s is dropped
+def test_astype_datetime_rejects_fractional_epoch():
+    with pytest.raises(TypeError, match='need int64'):
+        DataFrame({'t': [1609770660.5]}).astype({'t': 'datetime64[s]'})
 
 
 @pytest.mark.parametrize('dt', ['datetime', 'datetime64', 'datetime64[ns]'])
@@ -142,13 +142,13 @@ def test_astype_datetime_on_string_column():
 
 
 def test_astype_datetime_idempotent():
-    df = DataFrame({'t': [1609770600.0]}).astype({'t': 'datetime64[s]'})
+    df = DataFrame({'t': [1609770600]}).astype({'t': 'datetime64[s]'})
     out = df.astype({'t': 'datetime'})  # already datetime -> kept
     np.testing.assert_array_equal(ns(out['t']), ns(df['t']))
 
 
 def test_astype_mixed_datetime_and_numeric():
-    out = DataFrame({'t': [1609770600.0], 'n': [1.5]}).astype({'t': 'datetime64[s]', 'n': 'int'})
+    out = DataFrame({'t': [1609770600], 'n': [1.5]}).astype({'t': 'datetime64[s]', 'n': 'int'})
     assert out['t'].dtype == 'datetime64[ns]'
     assert out['n'].dtype == 'int64'
     assert out['n'].to_numpy()[0] == 1

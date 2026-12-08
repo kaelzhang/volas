@@ -59,17 +59,30 @@ def test_series_head_tail_negative():
     assert len(s.head(-5)) == 0 and len(s.tail(-5)) == 0
 
 
-def test_dropna_any_drops_rows_with_any_nan():
-    _eq(_df().dropna("any"), [ROWS[0], ROWS[2]])   # rows 1 & 3 have a NaN
+def _frame_with_missing_rows():
+    return volas.DataFrame({k: [volas.NA if np.isnan(x) else x for x in v] for k, v in D.items()})
+
+
+def test_dropna_any_drops_rows_with_any_na():
+    out = _frame_with_missing_rows().dropna("any")
+    _eq(out, [ROWS[0], ROWS[2]])
+    assert out.index.tolist() == [0, 2]
+    assert out["a"].dtype == out["b"].dtype == "float64"
 
 
 def test_dropna_all_keeps_partial_rows():
-    _eq(_df().dropna("all"), ROWS)                  # no row is entirely NaN
+    out = _frame_with_missing_rows().dropna("all")
+    _eq(out, ROWS)
+    assert out.index.tolist() == [0, 1, 2, 3]
+    assert out["b"].iloc[1] is volas.NA and out["a"].iloc[3] is volas.NA
 
 
-def test_dropna_all_drops_only_fully_nan_rows():
-    df = volas.DataFrame({"a": [1.0, nan, nan], "b": [2.0, nan, 5.0]})
-    _eq(df.dropna("all"), [[1.0, 2.0], [nan, 5.0]])  # only row 1 (all NaN) dropped
+def test_dropna_all_drops_only_fully_na_rows():
+    df = volas.DataFrame({"a": [1.0, volas.NA, volas.NA], "b": [2.0, volas.NA, 5.0]})
+    out = df.dropna("all")
+    _eq(out, [[1.0, 2.0], [nan, 5.0]])
+    assert out.index.tolist() == [0, 2]
+    assert out["a"].iloc[1] is volas.NA
 
 
 def test_sort_index_ascending_is_identity_on_rangeindex():
@@ -83,7 +96,7 @@ def test_sort_index_descending_reverses_rows():
 def test_sort_index_rejects_datetime_nat_and_column_sort_keeps_nat_last():
     dates = np.array(["2021-01-03", "NaT", "2021-01-01"], dtype="datetime64[ns]")
     d = volas.DataFrame({"date": dates, "v": [3.0, 99.0, 1.0]})
-    with pytest.raises(ValueError, match="without NaT"):
+    with pytest.raises(ValueError, match=r"datetime column containing volas\.NA as an index"):
         d.set_index("date")
     # Missing datetime values remain valid columns and sort last in either direction.
     asc = d["date"].sort_values(True)
@@ -95,7 +108,7 @@ def test_sort_index_rejects_datetime_nat_and_column_sort_keeps_nat_last():
 def test_sort_index_rejects_multiple_nat_labels_and_column_sort_is_stable():
     dates = np.array(["2021-01-02", "NaT", "2021-01-01", "NaT"], dtype="datetime64[ns]")
     d = volas.DataFrame({"date": dates, "v": [2.0, 98.0, 1.0, 99.0]})
-    with pytest.raises(ValueError, match="without NaT"):
+    with pytest.raises(ValueError, match=r"datetime column containing volas\.NA as an index"):
         d.set_index("date")
     ordered = d["date"].sort_values(True)
     asc = d.loc[ordered.index.tolist()]["v"].to_list()
@@ -130,7 +143,7 @@ def test_set_index_rejects_na_int_and_str_labels():
 def test_set_index_rejects_datetime_nat_but_keeps_missing_column():
     t = np.array(["2021-01-01", "NaT"], dtype="datetime64[ns]")
     frame = volas.DataFrame({"t": t, "v": [10, 20]})
-    with pytest.raises(ValueError, match="without NaT"):
+    with pytest.raises(ValueError, match=r"datetime column containing volas\.NA as an index"):
         frame.set_index("t")
     assert frame.shape == (2, 2)
     assert frame["t"].isna().to_list() == [False, True]

@@ -1,14 +1,6 @@
-//! Validity: an optional, packed missing-value mask for nullable column
-//! variants (`I64` / `I32` / `Bool`).
-//!
-//! `volas.NA` is one logical missing value, but each dtype stores it in its
-//! natural place: a float column uses `NaN` in-band (no mask), so only the
-//! integer and boolean variants carry a [`Validity`]. A [`Validity`] is `None`
-//! in the common dense case — every value present, **zero allocation** — and a
-//! packed [`Bitmap`] (1 bit per element, **set = present**) only once a missing
-//! value actually appears. This is the Arrow / pandas-nullable physical layout,
-//! kept behind a uniform `is_valid` interface so the rest of the library never
-//! sees the per-dtype storage difference.
+//! Validity for every column dtype. A fully present column requires no bitmap.
+//! A nullable column uses one bit per cell, with set bits marking present values.
+//! Float NaN and infinity are values. Only the validity mask marks a cell missing.
 //!
 //! A mask is a **view**, under the same rule as the values it masks
 //! (`buffer/shared.rs`): a clone is a snapshot of the bits it was taken with, and
@@ -22,7 +14,7 @@
 //! write through a header another view shares copies the header — the one shared
 //! word, O(1) — and never the full words.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, atomic::{AtomicU64, Ordering}};
 use crate::buffer::Buffer;
 use crate::error::{Result, VolasError};
 
@@ -49,6 +41,8 @@ pub struct Bitmap {
     len: usize,
     /// The number of clear bits among the first `len`.
     nulls: usize,
+    // A revision is needed only when a float view caches facts against these bits.
+    fact_version: OnceLock<u64>,
     // A Column transaction may reserve a first mask before writing its hole.
     // Keep that capacity across replacement writes until append or cancellation.
     prepared: bool,
@@ -64,7 +58,9 @@ impl Bitmap {
     fn from_words(mut words: Vec<u64>, len: usize, nulls: usize) -> Bitmap {
         debug_assert_eq!(words.len(), words_for(len));
         let last = words.pop().unwrap_or(0);
-        Bitmap { full: Buffer::from_vec(words), last, len, nulls, prepared: false }
+        Bitmap {
+            full: Buffer::from_vec(words), last, len, nulls, fact_version: OnceLock::new(), prepared: false,
+        }
     }
 
     /// An all-present mask of `len` bits (every value valid), admitted against
@@ -130,6 +126,7 @@ impl Bitmap {
         if self.get_in_bounds(i) == valid {
             return;
         }
+        self.fact_version.take();
         let (w, bit) = (i / 64, 1u64 << (i % 64));
         if w == self.full.len() {
             self.last ^= bit;
@@ -164,6 +161,9 @@ impl Bitmap {
     /// `len` are already clear, and a last word that fills up joins the full words,
     /// appended past every snapshot.
     fn grow_missing(&mut self, count: usize) {
+        if count != 0 {
+            self.fact_version.take();
+        }
         self.len += count;
         self.nulls += count;
         let full = words_for(self.len).saturating_sub(1);
@@ -249,6 +249,13 @@ impl ValidityBuilder {
 pub struct Validity(Option<Arc<Bitmap>>);
 
 impl Validity {
+    pub(crate) fn allocated_bytes(&self) -> u128 {
+        self.bitmap().map_or(0, |bitmap| {
+            crate::column::capacity::buffer_allocated_bytes(&bitmap.full)
+                + size_of::<u64>() as u128
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn all_missing(len: usize) -> Result<Self> {
         let mut budget = crate::MemoryBudget::host_default();
@@ -267,6 +274,16 @@ impl Validity {
 
     pub(crate) fn from_all_missing_words(words: Vec<u64>, len: usize) -> Self {
         Self::from_bitmap(Bitmap::from_words(words, len, len))
+    }
+
+    pub(crate) fn from_present_suffix_words(mut words: Vec<u64>, len: usize, missing: usize) -> Self {
+        let word = missing / 64;
+        words[..word].fill(0);
+        words[word] &= u64::MAX << (missing % 64);
+        if !len.is_multiple_of(64) {
+            *words.last_mut().unwrap() &= u64::MAX >> (64 - len % 64);
+        }
+        Self::from_bitmap(Bitmap::from_words(words, len, missing))
     }
 
     pub(crate) fn from_valid_words_iter(
@@ -597,6 +614,22 @@ impl Validity {
     /// Whether any value is missing (cheap: dense ⇒ false).
     pub fn has_nulls(&self) -> bool {
         self.0.is_some()
+    }
+
+    /// Identify the exact view of the validity bits for the buffer's fact memo.
+    /// All-present views share revision zero. If the revision space is exhausted,
+    /// new revisions simply do not memoize.
+    pub(crate) fn fact_version(&self) -> Option<u64> {
+        let Some(bitmap) = self.bitmap().filter(|bitmap| bitmap.nulls != 0) else {
+            return Some(0);
+        };
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let version = *bitmap.fact_version.get_or_init(|| {
+            NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+                (id < (u64::MAX >> crate::buffer::FLOAT_FACT_BITS)).then_some(id + 1)
+            }).unwrap_or(0)
+        });
+        (version != 0).then_some(version)
     }
 
     /// Number of missing values (dense ⇒ 0).

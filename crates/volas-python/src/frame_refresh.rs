@@ -62,7 +62,7 @@ impl PyDataFrame {
 #[cfg(test)]
 mod replay_publication_tests {
     use pyo3::exceptions::PyMemoryError;
-    use volas_core::{Checkpoint, CheckpointRef, Column, MemoryBudget, Reach, dataframe::History};
+    use volas_core::{CheckpointRef, Column, IndicatorOptions, MemoryBudget, Reach, dataframe::History};
 
     use super::*;
     use volas_directive::types::Ast;
@@ -73,16 +73,32 @@ mod replay_publication_tests {
         let mut frame = DataFrame::new(vec!["close".into()], vec![Column::f64((1..=8).map(f64::from).collect())], None).unwrap();
         let parsed = volas_directive::parse(NAME).unwrap();
         let node = PyDataFrame::bind(&frame, &parsed, NAME).unwrap();
-        let state = volas_directive::exec::initial_state(&frame, &node, 3).unwrap().unwrap();
-        frame.set_computed_column(NAME, Column::f64(vec![-10.0; 8]), std::sync::Arc::new(node.clone()),
-            Reach { lookback: 2, resume: 0, continuation: 2, history: History::Carried }).unwrap();
-        let tail = Column::f64(Vec::new());
-        frame.publish_computed(NAME, volas_core::dataframe::CachePublication::Rows {
-            from: 8, tail: &tail, continues: false,
-            states: volas_core::dataframe::CacheStates::Words([Some(vec![12.0]), Some(vec![11.0])]), anchors: Vec::new(), pending: None,
+        let options = IndicatorOptions::default();
+        let (_, state, before, anchors) =
+            volas_directive::exec::execute_with_states_and_anchors(&frame, &node, options).unwrap();
+        let endpoint = |words: volas_core::dataframe::StateWords| {
+            volas_core::dataframe::StateBuffer::try_from(words.to_vec()).unwrap()
+        };
+        let point = volas_directive::exec::capture(&frame, &node, 3, options).unwrap().unwrap();
+        let pending = volas_directive::exec::capture(&frame, &node, 2, options).unwrap().unwrap();
+        let binding_key = volas_directive::exec::checkpoint_key(&node, |name| {
+            frame.column(name).ok().map(Column::dtype)
         }).unwrap();
-        frame.set_computed_checkpoint(NAME, Ok(Checkpoint::with_state(2, state.try_into().unwrap()))).unwrap();
-        frame.set_computed_pending(NAME, Some(Checkpoint::with_state(1, vec![10.0].try_into().unwrap()))).unwrap();
+        let source_binding = Some(frame.checkpoint_binding(
+            binding_key.clone(), options, frame.origin(), frame.origin() + frame.height(),
+        ).unwrap());
+        frame.publish_computed(NAME, volas_core::dataframe::CachePublication::Install {
+            values: Column::f64(vec![-10.0; 8]),
+            directive: std::sync::Arc::new(node.clone()),
+            reach: volas_directive::lookback::reach(&node),
+            states: [state.map(endpoint), before.map(endpoint)],
+            anchors,
+            options,
+            binding_key,
+            source_binding,
+        }).unwrap();
+        frame.set_computed_checkpoint(NAME, Ok(point)).unwrap();
+        frame.set_computed_pending(NAME, Some(pending)).unwrap();
         (PyDataFrame::plain(frame).unwrap(), node)
     }
 
@@ -126,7 +142,8 @@ mod replay_publication_tests {
             frame.replay_column(NAME, &node, (3, 8, 0), Some(4), &mut budget).unwrap();
             assert_eq!(frame.inner.column(NAME).unwrap().as_f64().unwrap(), &[-10., -10., -10., 3., 4., 5., 6., 7.]);
             assert!(frame.inner.has_computed_pending(NAME, 4));
-            assert_ne!(frame.inner.continuation().unwrap(), before);
+            assert!(!frame.inner.has_computed_pending(NAME, 2));
+            assert_eq!(frame.inner.continuation().unwrap(), before);
         });
     }
 
@@ -139,11 +156,17 @@ mod replay_publication_tests {
             let mut inner = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0; 8])], None).unwrap();
             let node = PyDataFrame::bind(&inner, &volas_directive::parse(NAME).unwrap(), NAME).unwrap();
             inner.set_column(NAME, Column::f64(vec![-10.0; 8])).unwrap();
+            let source = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0; 608])], None).unwrap();
+            let source_history = source.continuation().unwrap().source_history;
+            let binding_key = volas_directive::exec::checkpoint_key(&node, |name| {
+                source.column(name).ok().map(Column::dtype)
+            }).unwrap();
             let continuation = Continuation {
                 origin: 600, stale_by_write: true, lead_rows: 600,
+                source_history,
                 lead: vec![("close".into(), Column::f64(vec![1.0; 600]))],
                 computed: vec![ComputedContinuation {
-                    name: NAME.into(), valid_rows: 0, since: 0, first_present: None,
+                    name: NAME.into(), options: IndicatorOptions::default(), binding_key, valid_rows: 0, since: 0, first_present: None,
                     state: None, state_before_last: None, checkpoint: None, lost: None,
                 }],
             };

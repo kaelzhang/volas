@@ -88,7 +88,7 @@ fn import_raw(dtype: &DataType, raw: RawArray) -> Result<Vec<Option<String>>, St
     // field; it and every buffer it points to live until the import returns.
     let array = unsafe { std::mem::transmute::<RawArray, FFI_ArrowArray>(raw) };
     // SAFETY: a live C-Data pair, as a (possibly faulty) producer exports it.
-    let column = catch_unwind(AssertUnwindSafe(|| unsafe { column_from_c_data_with(array, &schema, ImportOptions { copy: true, max_bytes: None }) }))
+    let column = catch_unwind(AssertUnwindSafe(|| unsafe { column_from_c_data_with(array, &schema, ImportOptions { copy: true, ..ImportOptions::default() }) }))
         .expect("an error, not a panic");
     column.map(|c| (0..c.len()).map(|i| c.str_at(i).map(str::to_owned)).collect()).map_err(|e| e.to_string())
 }
@@ -250,7 +250,7 @@ fn a_column_array_has_its_schemas_children() {
     // to lives until the import returns.
     let array = unsafe { std::mem::transmute::<RawArray, FFI_ArrowArray>(raw) };
     // SAFETY: a live C-Data pair, as a faulty producer exports it.
-    let error = unsafe { column_from_c_data_with(array, &schema, ImportOptions { copy: true, max_bytes: None }) }.unwrap_err().to_string();
+    let error = unsafe { column_from_c_data_with(array, &schema, ImportOptions { copy: true, ..ImportOptions::default() }) }.unwrap_err().to_string();
     assert!(error.contains("1 child arrays for 0 child fields"), "{error}");
 }
 
@@ -383,7 +383,7 @@ fn a_dictionary_over_a_zero_length_string_slice_imports() {
         for copy in [false, true] {
             let (array, schema) = to_ffi(&dictionary.to_data()).unwrap();
             // SAFETY: a live C-Data pair arrow-rs just exported.
-            let column = unsafe { column_from_c_data_with(array, &schema, ImportOptions { copy, max_bytes: None }) }.unwrap();
+            let column = unsafe { column_from_c_data_with(array, &schema, ImportOptions { copy, ..ImportOptions::default() }) }.unwrap();
             assert_eq!((column.len(), column.is_valid(0), column.is_valid(1)), (2, false, false));
         }
     }

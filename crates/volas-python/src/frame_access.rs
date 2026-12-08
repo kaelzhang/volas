@@ -4,8 +4,8 @@
 use pyo3::exceptions::{PyIndexError, PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PySlice;
-use volas_core::{Column, DataFrame, Derivation};
-use volas_directive::{execute, parse};
+use volas_core::{Column, DataFrame, Derivation, IndicatorOptions};
+use volas_directive::parse;
 
 #[allow(unused_imports)]
 use crate::*;
@@ -26,11 +26,6 @@ pub(crate) enum CachedColumn {
 }
 
 use volas_directive::frame_runtime::PreparedCache;
-
-/// A value assigned to a whole column as a broadcast scalar, through [`CellScalar`].
-fn scalar_cell(value: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
-    CellScalar::broadcast_cell(value)
-}
 
 #[pymethods]
 impl PyDataFrame {
@@ -70,7 +65,10 @@ impl PyDataFrame {
             return this.assign_cell_mask(&cond, value);
         }
         if let Some(mask) = bool_mask_key(key, || Ok(this.meta().labels().index()))? {
-            return this.assign_row_mask(&mask.values(), value);
+            if mask.len() != this.logical_range().1 {
+                return Err(PyValueError::new_err("boolean mask must match the frame height"));
+            }
+            return this.assign_row_mask(mask.write_values()?, value);
         }
         // Column assignment: df[name] = value
         let name: String = key.extract().map_err(|_| {
@@ -90,10 +88,22 @@ impl PyDataFrame {
                     .map_err(pyerr)?,
             }
             s.inner.data().clone()
-        } else if let Some(one) = scalar_cell(value)? {
-            one.repeat_first(rows).map_err(pyerr)?
+        } else if let Some(one) = CellScalar::broadcast_cell(value)? {
+            let existing = this.inner.column(&name).ok().filter(|_| {
+                !one.is_valid(0) && !value.is_instance_of::<numpy::PyUntypedArray>()
+            });
+            if let Some(existing) = existing {
+                let scalar = CellScalar::of(value)?;
+                if scalar.is_missing_symbol() && !scalar.is_missing_instant() {
+                    Column::na_of(existing.dtype(), rows).map_err(pyerr)?
+                } else {
+                    one.repeat_first(rows).map_err(pyerr)?
+                }
+            } else {
+                one.repeat_first(rows).map_err(pyerr)?
+            }
         } else {
-            pyany_to_column(value).map_err(|error| crate::frame_input::name_column_error(error, Some(&name)))?
+            pyany_to_column(value, None).map_err(|error| crate::frame_input::name_column_error(error, Some(&name)))?
         };
         let converts_cached_column = this.inner.is_computed(&name);
         if converts_cached_column && this.window.is_some() {
@@ -155,16 +165,20 @@ impl PyDataFrame {
         // when unbounded).
         // boolean mask (Series or numpy)
         if let Some(mask) = bool_mask_key(key, || Ok(this.meta().labels().index()))? {
-            let bits = mask.values();
             let height = this.logical_range().1;
-            if bits.len() != height
+            if mask.len() != height
                 && (key.is_instance_of::<pyo3::types::PyList>() || key.is_instance_of::<pyo3::types::PyTuple>())
             {
                 return Err(PyIndexError::new_err(format!(
-                    "boolean index has wrong length: {} instead of {}", bits.len(), height
+                    "boolean index has wrong length: {} instead of {}", mask.len(), height
                 )));
             }
-            return Ok(Py::new(py, this.masked(&bits)?)?.into_any());
+            if mask.len() != height {
+                return Err(PyValueError::new_err("boolean mask must match the frame height"));
+            }
+            let view = this.read()?;
+            let selected = this.derive_rows(&view, &RowSel::Positions(mask.positions(false)?))?;
+            return Ok(Py::new(py, selected)?.into_any());
         }
         // column name or directive — materialize + auto-refresh a stale cached
         // directive (O(lookback), not O(n)) on the physical frame, then present the
@@ -409,7 +423,7 @@ impl PyDataFrame {
             }
             Resolved::New(text, node, storage) => {
                 self.admit_bound(&node, &text)?;
-                self.cache_new(&storage, &node)
+                self.cache_new(&storage, &node, IndicatorOptions::default())
             }
         }
     }
@@ -438,8 +452,9 @@ impl PyDataFrame {
         &mut self,
         storage: &str,
         node: &std::sync::Arc<volas_directive::Ast>,
+        options: IndicatorOptions,
     ) -> PyResult<CachedColumn> {
-        let new = self.compute_new(&*self.binding_frame()?, node, storage)?;
+        let new = self.compute_new(&*self.binding_frame()?, node, storage, options)?;
         self.cache(new)
     }
 
@@ -470,8 +485,9 @@ impl PyDataFrame {
         frame: &DataFrame,
         node: &std::sync::Arc<volas_directive::Ast>,
         storage: &str,
+        options: IndicatorOptions,
     ) -> PyResult<PreparedCache> {
-        PreparedCache::prepare(frame, node, storage, self.retained_start()).map_err(value_err)
+        PreparedCache::prepare(frame, node, storage, self.retained_start(), options).map_err(value_err)
     }
 
     /// A column already owning the canonical identity keeps it.
@@ -493,7 +509,7 @@ impl PyDataFrame {
         // Stage refresh and cache writes on shared buffers; publish only after every
         // bound storage name, selection and schema invariant has succeeded.
         let mut next = self.copy()?;
-        let data = next.project_staged(list)?;
+        let data = next.project_staged(list, None)?;
         let result = next.derive_frame(data, Derivation::NewSeries, TfDerivation::Project)?;
         if let Some(cache) = next.into_projection_cache() {
             self.install_projection_cache(cache);
@@ -512,8 +528,18 @@ impl PyDataFrame {
         self.record_write();
     }
 
-    pub(crate) fn project_staged(&mut self, list: &[String]) -> PyResult<DataFrame> {
+    pub(crate) fn project_staged(
+        &mut self, list: &[String], options: Option<IndicatorOptions>,
+    ) -> PyResult<DataFrame> {
         let resolved = list.iter().map(|n| self.resolve(n)).collect::<PyResult<Vec<_>>>()?;
+        if let Some(options) = options {
+            for entry in &resolved {
+                if let Resolved::Column(name) = entry {
+                    self.require_cached_options(name, options)?;
+                }
+            }
+        }
+        let options = options.unwrap_or_default();
         let names: Vec<String> = resolved.iter().map(|r| match r {
             Resolved::Column(name) | Resolved::New(_, _, name) => name.clone(),
         }).collect();
@@ -525,7 +551,7 @@ impl PyDataFrame {
                 if let Resolved::New(text, node, storage) = r {
                     self.admit_bound(node, text)?;
                     if !computed.iter().any(|c| c.name() == storage) {
-                        computed.push(self.compute_new(&frame, node, storage)?);
+                        computed.push(self.compute_new(&frame, node, storage, options)?);
                     }
                 }
             }
@@ -536,28 +562,18 @@ impl PyDataFrame {
         self.inner.project(&names, start, start + len).map_err(pyerr)
     }
 
-    /// Bind a new directive (`directive` as written, parsed to `node`) against `frame` —
-    /// the binding frame (see [`bind`](Self::bind)) — and compute it over that frame.
-    pub(crate) fn evaluate(
-        &self,
-        frame: &DataFrame,
-        node: &volas_directive::Ast,
-        directive: &str,
-    ) -> PyResult<Column> {
-        let bound = Self::bind(frame, node, directive)?;
-        self.admit_bound(&bound, directive)?;
-        let start = self.retained_start();
-        let col = if start == 0 {
-            execute(frame, &bound)
-        } else {
-            let (retained, resident) = frame.slice_data_for_execution(start, frame.height(), None, 0).map_err(pyerr)?;
-            volas_directive::exec::execute_with_resident(&retained, &bound, resident)
-        }.map_err(value_err)?;
-        let (visible_start, len) = self.logical_range();
-        if self.window.is_some() {
-            return col.slice(visible_start - start, visible_start - start + len).map_err(pyerr);
+    /// A persistent declaration's options participate in its identity.
+    pub(crate) fn require_cached_options(&self, name: &str, requested: IndicatorOptions) -> PyResult<()> {
+        if self.inner.is_computed(name)
+            && self.inner.computed_columns().into_iter().any(|(stored, meta)| {
+                stored == name && meta.options != requested
+            })
+        {
+            return Err(crate::DirectiveValueError::new_err(format!(
+                "cached directive {name:?} has different options; rebuild its declaration or use another name"
+            )));
         }
-        Ok(col)
+        Ok(())
     }
 
     /// Bind a new directive (`directive` as written, parsed to `node`) against `frame`:
@@ -586,7 +602,7 @@ mod tests {
         const SECOND: i64 = 1_000_000_000;
         let bars = |times: Vec<i64>| {
             let close = Column::f64((1..=times.len()).map(|n| n as f64).collect());
-            let index = Index::new(None, volas_core::IndexKind::Datetime(times.into(), volas_core::Tz::Utc)).unwrap();
+            let index = volas_core::Index::new(None, volas_core::IndexKind::Datetime(times.into(), volas_core::Tz::Utc)).unwrap();
             DataFrame::new(vec!["close".into()], vec![close], Some(index)).unwrap()
         };
 
@@ -620,7 +636,7 @@ mod tests {
                 let (error, fired) = crate::entry_budget::refuse_next_layout(
                     FINE_ROWS * size_of::<f64>(), align_of::<f64>(), || {
                         if constructor {
-                            PyDataFrame::new(df.as_any(), Some(keys.as_any()), None, None, None, None, None, None)
+                            PyDataFrame::new(df.as_any(), Some(keys.as_any()), None, None, None, None, None, None, None, "propagate", true, "observations", true, 1)
                                 .err().expect("constructor must refuse the allocation")
                         } else {
                             df.get_item(&keys).unwrap_err()
@@ -651,7 +667,7 @@ mod tests {
             .unwrap();
             let mut df = PyDataFrame::plain(inner).unwrap();
             let node = std::sync::Arc::new((*parse("1").unwrap()).clone());
-            let cached = df.cache_new("1", &node).unwrap();
+            let cached = df.cache_new("1", &node, IndicatorOptions::default()).unwrap();
             assert!(matches!(cached, CachedColumn::Detached(ref name, _) if name == "1"));
             assert_eq!(df.inner.names(), &["close", "1.0"]);
         });

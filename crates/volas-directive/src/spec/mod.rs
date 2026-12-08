@@ -479,6 +479,15 @@ impl CommandSpec {
         self
     }
 
+    pub(crate) fn uses_mama_stage(&self, args: &[ArgValue]) -> bool {
+        match self.history {
+            HistoryRule::Averages(slots, _) => slots.iter().any(|&(period, kind)| {
+                args[period].as_usize() > 1 && args[kind].as_usize() == 7
+            }),
+            HistoryRule::Fixed(_) => false,
+        }
+    }
+
     /// The history class under the bound arguments `args`.
     pub fn history(&self, args: &[ArgValue]) -> History {
         match self.history {

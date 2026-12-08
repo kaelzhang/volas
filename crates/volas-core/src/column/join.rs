@@ -93,22 +93,26 @@ impl Column {
                 }
             }
         }
-        let nullable = matches!(dtype, DType::Bool | DType::I64 | DType::I32 | DType::Utf8);
         let mut has_nulls = false;
         let mut str_payload = 0u128;
         for seg in segments {
             match seg {
                 ColumnSegment::Missing(n) => {
-                    if nullable && *n > 0 {
+                    if *n > 0 {
                         has_nulls = true;
                     }
                 }
                 ColumnSegment::Slice(col, r) => {
-                    if nullable && !r.is_empty() && col.has_missing() {
+                    if !r.is_empty() && col.has_missing() {
                         has_nulls = true;
                     }
-                    if let ColumnData::Str(buf, _) = &col.data {
-                        str_payload = str_payload.saturating_add(buf.slice_payload_bytes(r.start, r.end));
+                    if let ColumnData::Str(buf, valid) = &col.data {
+                        let bytes = if valid.has_nulls() {
+                            r.clone().filter(|&i| valid.is_valid_in_bounds(i)).map(|i| buf.get(i).len() as u128).sum()
+                        } else {
+                            buf.slice_payload_bytes(r.start, r.end)
+                        };
+                        str_payload = str_payload.saturating_add(bytes);
                     }
                 }
             }
@@ -156,20 +160,20 @@ impl Column {
                 let mut out = admitted.alloc_vec::<f64>(slot, n)?;
                 for seg in segments {
                     match seg {
-                        ColumnSegment::Missing(k) => out.resize(out.len() + *k, f64::NAN),
+                        ColumnSegment::Missing(k) => out.resize(out.len() + *k, 0.0),
                         ColumnSegment::Slice(col, r) => match &col.data {
-                            ColumnData::F64(b) => out.extend_from_slice(&b.as_slice()[r.clone()]),
-                            ColumnData::F32(b) => {
-                                out.extend(b.as_slice()[r.clone()].iter().map(|&x| f64::from(x)));
+                            ColumnData::F64(b, _) => out.extend_from_slice(&b.as_slice()[r.clone()]),
+                            ColumnData::F32(b, v) => {
+                                out.extend(r.clone().map(|i| if v.is_valid_in_bounds(i) { f64::from(b[i]) } else { 0.0 }));
                             }
                             ColumnData::I64(b, v) => {
                                 for i in r.clone() {
-                                    out.push(if v.is_valid_in_bounds(i) { b[i] as f64 } else { f64::NAN });
+                                    out.push(if v.is_valid_in_bounds(i) { b[i] as f64 } else { 0.0 });
                                 }
                             }
                             ColumnData::I32(b, v) => {
                                 for i in r.clone() {
-                                    out.push(if v.is_valid_in_bounds(i) { f64::from(b[i]) } else { f64::NAN });
+                                    out.push(if v.is_valid_in_bounds(i) { f64::from(b[i]) } else { 0.0 });
                                 }
                             }
                             ColumnData::Bool(b, v) => {
@@ -177,7 +181,7 @@ impl Column {
                                     out.push(if v.is_valid_in_bounds(i) {
                                         if b[i] { 1.0 } else { 0.0 }
                                     } else {
-                                        f64::NAN
+                                        0.0
                                     });
                                 }
                             }
@@ -186,26 +190,26 @@ impl Column {
                     }
                 }
                 if all_clean {
-                    Column { data: ColumnData::F64(Buffer::from_vec_no_nan(out)) }
+                    Column { data: ColumnData::F64(Buffer::from_vec_no_nan(out), build_validity(admitted)?) }
                 } else {
-                    Column::f64(out)
+                    Column::f64_with(out, build_validity(admitted)?)?
                 }
             }
             DType::F32 => {
                 let mut out = admitted.alloc_vec::<f32>(slot, n)?;
                 for seg in segments {
                     match seg {
-                        ColumnSegment::Missing(k) => out.resize(out.len() + *k, f32::NAN),
+                        ColumnSegment::Missing(k) => out.resize(out.len() + *k, 0.0),
                         ColumnSegment::Slice(col, r) => match &col.data {
-                            ColumnData::F32(b) => out.extend_from_slice(&b.as_slice()[r.clone()]),
+                            ColumnData::F32(b, _) => out.extend_from_slice(&b.as_slice()[r.clone()]),
                             _ => unreachable!("checked common F32 dtype"), // LCOV_EXCL_LINE
                         },
                     }
                 }
                 if all_clean {
-                    Column { data: ColumnData::F32(Buffer::from_vec_no_nan(out)) }
+                    Column { data: ColumnData::F32(Buffer::from_vec_no_nan(out), build_validity(admitted)?) }
                 } else {
-                    Column::f32(out)
+                    Column::f32_with(out, build_validity(admitted)?)?
                 }
             }
             DType::I64 => {
@@ -263,14 +267,14 @@ impl Column {
                 let mut out = admitted.alloc_vec::<i64>(slot, n)?;
                 for seg in segments {
                     match seg {
-                        ColumnSegment::Missing(k) => out.resize(out.len() + *k, i64::MIN),
+                        ColumnSegment::Missing(k) => out.resize(out.len() + *k, 0),
                         ColumnSegment::Slice(col, r) => match &col.data {
-                            ColumnData::Datetime(b) => out.extend_from_slice(&b.as_slice()[r.clone()]),
+                            ColumnData::Datetime(b, _) => out.extend_from_slice(&b.as_slice()[r.clone()]),
                             _ => unreachable!("checked common Datetime dtype"), // LCOV_EXCL_LINE
                         },
                     }
                 }
-                Column::datetime(out)
+                Column::datetime_with(out, build_validity(admitted)?)?
             }
             DType::Utf8 => {
                 let payload = usize::try_from(plan.str_payload)
@@ -284,9 +288,9 @@ impl Column {
                             }
                         }
                         ColumnSegment::Slice(col, r) => match &col.data {
-                            ColumnData::Str(b, _) => {
+                            ColumnData::Str(b, valid) => {
                                 for i in r.clone() {
-                                    builder.push(b.get(i));
+                                    builder.push(if valid.is_valid_in_bounds(i) { b.get(i) } else { "" });
                                 }
                             }
                             _ => unreachable!("checked common Utf8 dtype"), // LCOV_EXCL_LINE

@@ -11,7 +11,7 @@ use volas_numeric::{SpillBudget, SpillExhausted};
 
 /// The present rows of the window ending at `i`.
 fn present(data: &[f64], window: usize, i: usize) -> impl DoubleEndedIterator<Item = f64> + Clone + '_ {
-    data[win_start(i, window)..=i].iter().copied().filter(|&x| !crate::missing::is_missing(x))
+    data[win_start(i, window)..=i].iter().copied().filter(|&x| !crate::missing::is_nan(x))
 }
 
 /// Whether the window ending at `i` is constant (told by its mean's level, else
@@ -27,7 +27,7 @@ pub(super) fn is_constant_window(
 ) -> bool {
     let start = win_start(i, window);
     let newest = present(data, window, i).next_back().unwrap_or(f64::NAN);
-    let same = |j: usize| crate::missing::is_missing(data[j]) || data[j] == newest;
+    let same = |j: usize| crate::missing::is_nan(data[j]) || data[j] == newest;
     volas_numeric::window::constant(mean, || run.window(i, start, newest, same))
 }
 
@@ -101,7 +101,7 @@ pub(super) fn finish_var(
     let mut amort = UnanchoredVariance::with_budget(budget);
     let mut last_present = f64::NAN;
     for i in start_i..n {
-        if !crate::missing::is_missing(data[i]) {
+        if !crate::missing::is_nan(data[i]) {
             last_present = data[i];
         } else if last_present.is_nan() {
             last_present = present(data, window, i).next_back().unwrap_or(f64::NAN);
@@ -114,7 +114,7 @@ pub(super) fn finish_var(
         }
         let start = win_start(i, window);
         let newest = last_present;
-        let same = |j: usize| crate::missing::is_missing(data[j]) || data[j] == newest;
+        let same = |j: usize| crate::missing::is_nan(data[j]) || data[j] == newest;
         if run.window(i, start, newest, same) {
             out.push(read(0.0, count));
             continue;

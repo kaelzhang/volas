@@ -304,44 +304,37 @@ fn absolute_deviation_checks_quotient_midpoint() {
 
 #[test]
 fn float64_deviation_runs_in_the_inspected_workspace() {
-    use volas_core::materialization::MaterializationPlan;
-
-    let input = (0..1024).map(|i| match i % 11 {
+    let input = Column::f64((0..1024).map(|i| match i % 11 {
         0 => f64::NAN,
         1 => 2.0_f64.powi(-1000),
         2 => -2.0_f64.powi(1000),
         _ => (i % 31) as f64,
-    }).collect::<Vec<_>>();
-    let (window, minimum) = (257, 2);
-    let metric = WindowMetric::Dev;
-    let actual = metric.plan_f64(&input, window, minimum).unwrap();
-    let upper = metric.plan_f64_for_extent(input.len(), window, minimum).unwrap();
-    assert_eq!(actual.retained_bytes(), (input.len() * size_of::<f64>()) as u128);
-    assert_eq!(upper.retained_bytes(), actual.retained_bytes());
-    assert_eq!(upper.peak_bytes(), actual.peak_bytes());
+    }).collect());
+    let request = WindowRequest::Trailing {
+        window: 257, min_periods: 2, center: false, metric: WindowMetric::Dev,
+        options: volas_core::ReductionOptions { nan_policy: volas_core::NanPolicy::Omit, ..Default::default() },
+    };
     let resident = 127;
-    let workspace = |bytes| {
-        let cap = u64::try_from(bytes).unwrap();
-        let mut plan = MaterializationPlan::new("deviation output", input.len());
-        let slot = plan.push_workspace(0, bytes);
-        let mut admitted = plan.admit(&mut MemoryBudget::with_cap(Some(cap))).unwrap();
-        let workspace = admitted.workspace(slot).unwrap();
-        admitted.finish();
-        workspace
-    };
-    let quote = actual.peak_bytes() + resident;
-    assert!(matches!(actual.run(&input, &workspace(quote - 1), resident), Err(VolasError::Memory(_))));
+    let quote = request.peak_bytes(&input, None).unwrap();
+    let extent = request.peak_bytes_for_extent(input.len(), input.dtype(), None).unwrap();
+    assert!(extent >= quote);
     let attempt = |cap| {
-        let plan = metric.plan_f64(&input, window, minimum).unwrap();
-        plan.run(&input, &workspace(cap), resident)
+        let mut budget = MemoryBudget::with_cap(Some(cap));
+        budget.charge_persistent(1, resident, "resident input")?;
+        let result = request.run(&input, None, &mut budget);
+        if result.is_err() {
+            assert_eq!(budget.committed(), resident);
+        }
+        result
     };
-    let exact = u128::from(minimum_successful_cap(quote as u64, |cap| attempt(u128::from(cap)).is_ok()));
+    assert!(matches!(attempt((quote + resident - 1) as u64), Err(VolasError::Memory(_))));
+    let exact = minimum_successful_cap((extent + resident) as u64, |cap| attempt(cap).is_ok());
     assert!(matches!(attempt(exact - 1), Err(VolasError::Memory(_))));
-    let expected = w::dev(&input, window, minimum).unwrap();
-    let inspected = attempt(exact).unwrap();
-    let extent = upper.run(&input, &workspace(exact), resident).unwrap();
-    check_values(&Column::f64(inspected), &expected);
-    check_values(&Column::f64(extent), &expected);
+    let expected = request.run(&input, None, &mut MemoryBudget::host_default()).unwrap();
+    for result in [attempt(exact).unwrap(), attempt((extent + resident) as u64).unwrap()] {
+        assert_eq!(result.validity_mask(true), expected.validity_mask(true));
+        check_values(&result, &expected.to_f64_vec().unwrap());
+    }
 }
 
 #[test]

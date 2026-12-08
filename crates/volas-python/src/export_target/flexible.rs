@@ -12,7 +12,7 @@
 //! dtype alone.
 use numpy::datetime::{units::Nanoseconds, Datetime};
 use numpy::{PyArrayDescr, PyArrayDescrMethods};
-use pyo3::exceptions::PyTypeError;
+use pyo3::exceptions::{PyOverflowError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString, PyTuple};
 use volas_core::{Column, ColumnView};
@@ -20,7 +20,7 @@ use volas_core::{Column, ColumnView};
 use super::{ExportTarget, TextCells};
 use crate::array_like::NumpyKind;
 use crate::export_plan::{Buffer, ExportPlan};
-use crate::numpy_array::{admit_shape, from_vec, object_1d};
+use crate::numpy_array::{admit_shape, object_1d};
 
 /// How one column reaches a converted target, decided before any of its cells
 /// are prepared.
@@ -30,31 +30,15 @@ pub(crate) struct Route {
     pub(crate) masked: bool,
     /// Cells converted: the present cells of a masked column, else every cell.
     pub(crate) kept: usize,
-    /// A float cell names no instant (an infinity). It reaches NumPy as `NaN`,
-    /// which it casts to `NaT`, never to a range bound.
-    pub(crate) unbounded: bool,
     /// A wholly missing column can be filled through a slice without a mask.
     pub(crate) fill_entirely: bool,
 }
 
 impl Route {
-    pub(crate) fn of(col: &Column, target: ExportTarget, filled: bool, missing: &dyn Fn() -> bool) -> Self {
-        // Native floats and datetimes already carry their default NA in-band.
-        // Mask only when a fill or a different missing representation needs it.
-        let separate = filled
-            || matches!(col.view(), ColumnView::I64(..) | ColumnView::I32(..) | ColumnView::Bool(..) | ColumnView::Str(..))
-            || (target == ExportTarget::Float && matches!(col.view(), ColumnView::Datetime(_)));
-        let masked = separate && missing();
+    pub(crate) fn of(col: &Column) -> Self {
+        let masked = col.has_missing();
         let kept = if masked { col.len() - col.null_count() } else { col.len() };
-        // The cells are read, not the missing fact: a conversion teaches the
-        // buffer nothing.
-        let unbounded = target == ExportTarget::Temporal
-            && match col.view() {
-                ColumnView::F64(v) => v.known_has_nonfinite() != Some(false) && v.iter().any(|x| x.is_infinite()),
-                ColumnView::F32(v) => v.known_has_nonfinite() != Some(false) && v.iter().any(|x| x.is_infinite()),
-                _ => false,
-            };
-        Self { masked, kept, unbounded, fill_entirely: false }
+        Self { masked, kept, fill_entirely: false }
     }
 }
 
@@ -63,23 +47,80 @@ impl Route {
 /// exactly this representation.
 pub(crate) fn source_dtype<'py>(py: Python<'py>, col: &Column) -> Bound<'py, PyArrayDescr> {
     match col.view() {
-        ColumnView::F64(_) => numpy::dtype::<f64>(py),
-        ColumnView::F32(_) => numpy::dtype::<f32>(py),
+        ColumnView::F64(..) => numpy::dtype::<f64>(py),
+        ColumnView::F32(..) => numpy::dtype::<f32>(py),
         ColumnView::I64(..) => numpy::dtype::<i64>(py),
         ColumnView::I32(..) => numpy::dtype::<i32>(py),
         ColumnView::Bool(..) => numpy::dtype::<bool>(py),
         ColumnView::Str(..) => numpy::dtype::<Py<PyAny>>(py),
-        ColumnView::Datetime(_) => numpy::dtype::<Datetime<Nanoseconds>>(py),
+        ColumnView::Datetime(..) => numpy::dtype::<Datetime<Nanoseconds>>(py),
     }
 }
 
-/// The default missing cell of a masked column before conversion: `None` for
-/// text, `NaN` otherwise.
-pub(crate) fn default_missing<'py>(py: Python<'py>, col: &Column) -> PyResult<Bound<'py, PyAny>> {
-    Ok(if matches!(col.view(), ColumnView::Str(..)) {
-        object_1d(py, 1, |_| Ok(py.None()))?.into_any()
+/// The out-of-band mask is merged into the target's natural empty slot.
+pub(crate) fn default_missing<'py>(py: Python<'py>, dtype: &Bound<'py, PyArrayDescr>) -> PyResult<Bound<'py, PyAny>> {
+    let np = py.import("numpy")?;
+    match NumpyKind::of_dtype(dtype) {
+        NumpyKind::Instant => np.call_method1("datetime64", ("NaT",)),
+        NumpyKind::Duration => np.call_method1("timedelta64", ("NaT",)),
+        _ => Ok(f64::NAN.into_pyobject(py)?.into_any()),
+    }
+}
+
+pub(crate) fn admit_fill<'py>(fill: &Bound<'py, PyAny>, dtype: &Bound<'py, PyArrayDescr>) -> PyResult<Bound<'py, PyAny>> {
+    let py = fill.py();
+    let kind = NumpyKind::of_dtype(dtype);
+    let payload = if let Ok(text) = fill.cast::<PyString>() {
+        text.len()?.saturating_mul(4)
     } else {
-        from_vec(py, vec![f64::NAN])?.into_any()
+        fill.cast::<PyBytes>().map_or(0, |bytes| bytes.as_bytes().len())
+    };
+    probe(payload.saturating_add(dtype.itemsize()), || {
+        let np = py.import("numpy")?;
+        let (expected, compare) = match kind {
+            NumpyKind::Bool => {
+                let scalar = crate::cell_scalar::CellScalar::of(fill)?;
+                let value = scalar.bool_value().ok_or_else(|| PyTypeError::new_err("na_value must be a bool"))?;
+                (value.into_pyobject(py)?.to_owned().into_any(), true)
+            }
+            NumpyKind::Signed | NumpyKind::Unsigned | NumpyKind::Float | NumpyKind::Complex => {
+                if let Some(value) = crate::convert::index_integer(fill)? {
+                    (value.into_any(), true)
+                } else if crate::convert::is_bool_scalar(fill) {
+                    (fill.clone(), true)
+                } else {
+                    (crate::convert::extract_real(fill)?.into_pyobject(py)?.into_any(), true)
+                }
+            }
+            NumpyKind::FixedText | NumpyKind::VarText | NumpyKind::Bytes => (fill.clone(), true),
+            NumpyKind::Instant => {
+                if let Some(stamp) = crate::borrowed::<crate::PyTimestamp>(fill)? {
+                    (np.call_method1("datetime64", (stamp.ns, "ns"))?, true)
+                } else {
+                    (fill.clone(), false)
+                }
+            }
+            _ => (fill.clone(), false),
+        };
+        let array = np.call_method1("empty", (1, dtype))?;
+        array.set_item(0, &expected)?;
+        if compare {
+            let stored = if kind == NumpyKind::Instant {
+                array.get_item(0)?
+            } else {
+                array.call_method1("item", (0,))?
+            };
+            let equal = if let Ok(x) = expected.extract::<f64>() {
+                (x.is_nan() && stored.extract::<f64>().is_ok_and(f64::is_nan))
+                    || expected.eq(&stored)?
+            } else {
+                expected.eq(&stored)?
+            };
+            if !equal {
+                return Err(PyOverflowError::new_err(format!("na_value is not exactly representable as {dtype}")));
+            }
+        }
+        array.get_item(0)
     })
 }
 
@@ -209,14 +250,104 @@ pub(crate) fn resolve<'py>(
                 cell.set_item(0, nv)?;
                 converted(&cell, requested)
             })?);
-        } else {
-            for (col, _) in cols.iter().zip(routes).filter(|(_, route)| route.masked) {
-                descriptors.add(probe(0, || converted(&default_missing(py, col)?, requested))?);
-            }
         }
     }
     let descriptor_slots = descriptors.0.len().saturating_mul(size_of::<usize>());
     probe(descriptor_slots, || Ok(np.call_method1("result_type", PyTuple::new(py, descriptors.0)?)?.cast_into::<PyArrayDescr>()?))
+}
+
+/// Check target-dependent width and units with at most one cell of scratch.
+pub(crate) fn admit_resolved(col: &Column, dtype: &Bound<'_, PyArrayDescr>) -> PyResult<()> {
+    let kind = NumpyKind::of_dtype(dtype);
+    if matches!(kind, NumpyKind::FixedText | NumpyKind::Bytes) {
+        let units = if kind == NumpyKind::Bytes { 1 } else { 4 };
+        let width = dtype.itemsize() / units;
+        let overflow = || PyOverflowError::new_err(format!("a value does not fit in {dtype}"));
+        if let ColumnView::Str(text, valid) = col.view() {
+            if (0..text.len()).filter(|&row| valid.is_valid(row)).any(|row| {
+                let cell = text.get(row);
+                if kind == NumpyKind::Bytes { cell.len() > width } else { cell.chars().count() > width }
+            }) {
+                return Err(overflow());
+            }
+        } else {
+            check_native_text_width(col, dtype, kind, width, overflow)?;
+        }
+        return Ok(());
+    }
+    let ColumnView::Datetime(values, valid) = col.view() else { return Ok(()) };
+    if kind != NumpyKind::Instant || generic_time_unit(dtype)? {
+        return Ok(());
+    }
+    let py = dtype.py();
+    let instant = numpy::dtype::<Datetime<Nanoseconds>>(py);
+    if instant.is_equiv_to(dtype) {
+        return Ok(());
+    }
+    let np = py.import("numpy")?;
+    let (unit, step): (String, i64) = np.call_method1("datetime_data", (dtype,))?.extract()?;
+    let nanos_per_unit = match unit.as_str() {
+        "W" => Some(604_800_000_000_000_i64),
+        "D" => Some(86_400_000_000_000),
+        "h" => Some(3_600_000_000_000),
+        "m" => Some(60_000_000_000),
+        "s" => Some(1_000_000_000),
+        "ms" => Some(1_000_000),
+        "us" => Some(1_000),
+        "ns" => Some(1),
+        _ => None,
+    };
+    if let Some(unit) = nanos_per_unit {
+        let stride = i128::from(unit) * i128::from(step);
+        if (0..values.len()).filter(|&row| valid.is_valid(row)).any(|row| i128::from(values[row]) % stride != 0) {
+            return Err(PyTypeError::new_err(format!("a datetime value does not fit exactly in {dtype}")));
+        }
+        return Ok(());
+    }
+    probe(dtype.itemsize(), || {
+        for row in (0..values.len()).filter(|&row| valid.is_valid(row)) {
+            let value = np.call_method1("datetime64", (values[row], "ns"))?;
+            let packed = value.call_method1("astype", (dtype,))?;
+            let back = packed.call_method1("astype", (&instant,))?;
+            if !back.eq(&value)? {
+                return Err(PyTypeError::new_err(format!("a datetime value does not fit exactly in {dtype}")));
+            }
+        }
+        Ok(())
+    })
+}
+
+fn check_native_text_width(
+    col: &Column, dtype: &Bound<'_, PyArrayDescr>, kind: NumpyKind, width: usize, overflow: impl Fn() -> PyErr,
+) -> PyResult<()> {
+    let py = dtype.py();
+    let np = py.import("numpy")?;
+    let source = source_dtype(py, col);
+    let text = if kind == NumpyKind::Bytes { "S" } else { "U" };
+    let text = np.call_method1("dtype", (text,))?.cast_into::<PyArrayDescr>()?;
+    probe(source.itemsize(), || {
+        let empty = np.call_method1("empty", (0, &source))?;
+        let full = converted(&empty, &text)?;
+        if dtype.itemsize() >= full.itemsize() {
+            return Ok(());
+        }
+        probe(source.itemsize() + full.itemsize(), || {
+            let cell = np.call_method1("empty", (1, &source))?;
+            for row in (0..col.len()).filter(|&row| col.is_valid(row)) {
+                let value = if let ColumnView::Datetime(values, _) = col.view() {
+                    np.call_method1("datetime64", (values[row], "ns"))?
+                } else {
+                    crate::scalar_to_py(py, col, row)?.into_bound(py)
+                };
+                cell.set_item(0, value)?;
+                let rendered = cell.call_method1("astype", (&full,))?.call_method1("item", (0,))?;
+                if rendered.len()? > width {
+                    return Err(overflow());
+                }
+            }
+            Ok(())
+        })
+    })
 }
 
 /// The plan of a converted export ([`crate::export_plan`]), every buffer in the

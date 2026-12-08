@@ -6,10 +6,7 @@
 //! For a native target the explicit-dtype export owner
 //! (`numpy_export::columns_to_numpy_with`) reads every column once, in one typed
 //! pass, straight into its slice of the output its admitted plan allocates. The
-//! missing rule between the two representations lives here: an instant that is
-//! `NaT` is `NaN` as a float, and a float that names no instant (`NaN`, `±inf`)
-//! is `NaT`. A missing integer / bool cell takes the target's missing value. The
-//! owner applies a caller's fill afterwards.
+//! Validity determines which cells receive the target's missing representation.
 //!
 //! A text column written to a fixed-width Unicode or byte-string descriptor
 //! ([`TextCells`]) takes no Python object: each present cell's code points (or
@@ -22,9 +19,9 @@ pub(crate) mod flexible;
 
 use numpy::datetime::{units::Nanoseconds, Datetime};
 use numpy::{Element, PyArrayDescr, PyArrayDescrMethods, PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods};
-use pyo3::exceptions::PyTypeError;
+use pyo3::exceptions::{PyOverflowError, PyTypeError};
 use pyo3::prelude::*;
-use volas_core::{datetime::NAT, Column, ColumnView, StrBuffer, Validity};
+use volas_core::{datetime::NAT, Column, ColumnView, Scalar, StrBuffer, Validity};
 
 use crate::array_like::NumpyKind;
 use crate::export_plan::Build;
@@ -72,7 +69,7 @@ impl ExportTarget {
 
     /// Whether the target has no representation for a missing value.
     pub(crate) fn has_no_na(self) -> bool {
-        matches!(self, ExportTarget::Integer | ExportTarget::Bool)
+        !matches!(self, ExportTarget::Float | ExportTarget::Temporal | ExportTarget::Object)
     }
 }
 
@@ -165,7 +162,7 @@ fn assemble<'py, T: Element>(
 #[inline]
 fn masked<S: Copy, T: Copy>(slots: Slots<'_, T>, values: &[S], valid: &Validity, missing: T, cell: impl Fn(S) -> T) {
     if valid.has_nulls() {
-        slots.write(values.iter().enumerate().map(|(i, &x)| if valid.is_valid(i) { cell(x) } else { missing }));
+        slots.write((0..values.len()).map(|i| if valid.is_valid(i) { cell(values[i]) } else { missing }));
     } else {
         slots.write(values.iter().map(|&x| cell(x)));
     }
@@ -173,34 +170,143 @@ fn masked<S: Copy, T: Copy>(slots: Slots<'_, T>, values: &[S], valid: &Validity,
 
 fn float_cells(col: &Column, slots: Slots<'_, f64>) {
     match col.view() {
-        ColumnView::F64(v) => slots.write(v.iter().copied()),
-        ColumnView::F32(v) => slots.write(v.iter().map(|&x| f64::from(x))),
-        ColumnView::I64(v, valid) => masked(slots, v, valid, f64::NAN, |x| x as f64),
+        ColumnView::F64(v, valid) => masked(slots, v, valid, f64::NAN, |x| x),
+        ColumnView::F32(v, valid) => masked(slots, v, valid, f64::NAN, f64::from),
+        ColumnView::I64(v, valid) | ColumnView::Datetime(v, valid) => masked(slots, v, valid, f64::NAN, |x| x as f64),
         ColumnView::I32(v, valid) => masked(slots, v, valid, f64::NAN, f64::from),
         ColumnView::Bool(v, valid) => masked(slots, v, valid, f64::NAN, |x| f64::from(u8::from(x))),
-        ColumnView::Datetime(v) => slots.write(v.iter().map(|&x| if x == NAT { f64::NAN } else { x as f64 })),
-        ColumnView::Str(..) => unreachable!("text converts through NumPy"), // LCOV_EXCL_LINE
+        ColumnView::Str(..) => unreachable!("text converts through NumPy"),
     }
 }
 
 fn instant_cells(col: &Column, slots: Slots<'_, Instant>) {
     let at = Instant::from;
     match col.view() {
-        ColumnView::Datetime(v) => slots.write(v.iter().map(|&x| at(x))),
-        ColumnView::I64(v, valid) => masked(slots, v, valid, at(NAT), at),
+        ColumnView::Datetime(v, valid) | ColumnView::I64(v, valid) => masked(slots, v, valid, at(NAT), at),
         ColumnView::I32(v, valid) => masked(slots, v, valid, at(NAT), |x| at(i64::from(x))),
         ColumnView::Bool(v, valid) => masked(slots, v, valid, at(NAT), |x| at(i64::from(x))),
-        ColumnView::F64(v) => slots.write(v.iter().map(|&x| at(instant_of(x)))),
-        ColumnView::F32(v) => slots.write(v.iter().map(|&x| at(instant_of(f64::from(x))))),
-        ColumnView::Str(..) => unreachable!("text converts through NumPy"), // LCOV_EXCL_LINE
+        ColumnView::F64(..) | ColumnView::F32(..) | ColumnView::Str(..) => unreachable!("unsupported instant conversion"),
     }
 }
 
-/// The epoch-nanosecond count a float names: its integral part, held at the
-/// `int64` bounds when it lies outside them. `NaN` and `±inf` name none: `NaT`.
-#[inline]
-fn instant_of(x: f64) -> i64 {
-    if x.is_finite() { x as i64 } else { NAT }
+pub(crate) fn float_value(col: &Column, row: usize) -> f64 {
+    match col.view() {
+        ColumnView::Datetime(values, _) => values[row] as f64,
+        _ => col.get_f64(row),
+    }
+}
+
+fn int_bits(value: i128) -> u32 {
+    let bits = value.unsigned_abs();
+    if bits == 0 { 0 } else { u128::BITS - bits.leading_zeros() - bits.trailing_zeros() }
+}
+
+fn float_exact(value: f64, digits: u32) -> bool {
+    if !value.is_finite() || digits >= 53 {
+        return true;
+    }
+    if digits >= 24 {
+        return f64::from(value as f32) == value;
+    }
+    if value == 0.0 {
+        return true;
+    }
+    // Half precision has 11 significant bits and a smallest subnormal of 2^-24.
+    let bits = value.abs().to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023;
+    let mantissa = (bits & ((1_u64 << 52) - 1)) | (1_u64 << 52);
+    (-24..=15).contains(&exponent)
+        && 53 - mantissa.trailing_zeros() <= (exponent + 25).min(11) as u32
+}
+
+pub(crate) fn check_float(col: &Column, rows: std::ops::Range<usize>, digits: u32) -> PyResult<()> {
+    if matches!(col.view(), ColumnView::Str(..)) {
+        return Err(PyTypeError::new_err("cannot convert text to a floating dtype"));
+    }
+    if matches!(col.view(), ColumnView::F32(..)) && digits >= 24
+        || matches!(col.view(), ColumnView::F64(..)) && digits >= 53
+        || matches!(col.view(), ColumnView::Bool(..))
+    {
+        return Ok(());
+    }
+    for row in rows.filter(|&row| col.is_valid(row)) {
+        let exact = match col.view() {
+            ColumnView::Datetime(v, _) | ColumnView::I64(v, _) => int_bits(i128::from(v[row])) <= digits,
+            ColumnView::I32(v, _) => int_bits(i128::from(v[row])) <= digits,
+            ColumnView::F64(v, _) => float_exact(v[row], digits),
+            ColumnView::F32(v, _) => float_exact(f64::from(v[row]), digits),
+            ColumnView::Bool(..) => true,
+            ColumnView::Str(..) => unreachable!("text was refused before numeric admission"),
+        };
+        if !exact || (digits == 11 && float_value(col, row).is_finite() && float_value(col, row).abs() > 65504.0) {
+            return Err(PyOverflowError::new_err(format!("value at row {row} is not exactly representable in the floating dtype")));
+        }
+    }
+    Ok(())
+}
+
+fn integer_value(col: &Column, row: usize) -> PyResult<i128> {
+    if let ColumnView::Datetime(values, _) = col.view() {
+        return Ok(i128::from(values[row]));
+    }
+    let value = match col.numeric_scalar_at(row).map_err(crate::pyerr)? {
+        Scalar::I64(x) => return Ok(i128::from(x)),
+        Scalar::I32(x) => return Ok(i128::from(x)),
+        Scalar::Bool(x) => return Ok(i128::from(x)),
+        Scalar::F64(x) => x,
+        Scalar::F32(x) => f64::from(x),
+        Scalar::NA(_) => unreachable!("conversion reads only valid cells"),
+    };
+    if !value.is_finite() {
+        return Err(PyTypeError::new_err(format!("the integer dtype cannot represent the value at row {row}")));
+    }
+    if value.fract() != 0.0 || (value == 0.0 && value.is_sign_negative()) {
+        return Err(PyOverflowError::new_err(format!("value at row {row} is not an exact integer")));
+    }
+    if value < i64::MIN as f64 || value >= 2_f64.powi(64) {
+        return Err(PyOverflowError::new_err(format!("value at row {row} is outside the integer dtype range")));
+    }
+    Ok(value as i128)
+}
+
+pub(crate) fn admit_values(col: &Column, requested: &Bound<'_, PyArrayDescr>) -> PyResult<()> {
+    let kind = NumpyKind::of_dtype(requested);
+    let width = requested.itemsize() * 8;
+    match kind {
+        NumpyKind::Float | NumpyKind::Complex if col.dtype() != volas_core::DType::Utf8 => {
+            let real = if kind == NumpyKind::Complex { width / 2 } else { width };
+            let digits = match real { 16 => 11, 32 => 24, 64 => 53, _ => 53 };
+            check_float(col, 0..col.len(), digits)
+        }
+        NumpyKind::Bool | NumpyKind::Signed | NumpyKind::Unsigned if col.dtype() != volas_core::DType::Utf8 => {
+            let (min, max) = match kind {
+                NumpyKind::Bool => (0, 1),
+                NumpyKind::Unsigned => (0, (1_i128 << width) - 1),
+                _ => (-(1_i128 << (width - 1)), (1_i128 << (width - 1)) - 1),
+            };
+            for row in (0..col.len()).filter(|&row| col.is_valid(row)) {
+                let value = integer_value(col, row)?;
+                if !(min..=max).contains(&value) {
+                    return Err(PyOverflowError::new_err(format!("value at row {row} is outside the range of {requested}")));
+                }
+            }
+            Ok(())
+        }
+        NumpyKind::Instant | NumpyKind::Duration => {
+            if col.dtype().is_float() {
+                return Err(PyTypeError::new_err("floating values cannot be exported as datetime or timedelta"));
+            }
+            if matches!(col.view(), ColumnView::I64(..)) {
+                for row in (0..col.len()).filter(|&row| col.is_valid(row)) {
+                    if integer_value(col, row)? == i128::from(NAT) {
+                        return Err(PyOverflowError::new_err("an integer value would become NaT"));
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// A fixed-width text descriptor whose cells volas writes from a text column

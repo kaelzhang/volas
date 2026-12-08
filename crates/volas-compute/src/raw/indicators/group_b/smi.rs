@@ -1,7 +1,6 @@
 //! Stochastic momentum's two double-EMA cascades and optional signal EMA.
 use volas_numeric::scale::{ScalePower, Magnitude};
 use crate::raw::indicators::{MaStage, SmoothingCodec};
-use crate::pass::{KernelCaptureLayout, KernelCursor, KernelPoints, capture_arena_bytes};
 
 use volas_numeric::ieee::near_decay;
 fn initial(d: usize, signal: Option<usize>, rows: usize) -> Option<Vec<f64>> {
@@ -12,60 +11,6 @@ fn initial(d: usize, signal: Option<usize>, rows: usize) -> Option<Vec<f64>> {
 }
 
 const PRICE_STAGES: usize = 4;
-
-/// Complete-input stochastic momentum capture, including the wide recovery path.
-pub fn stoch_momentum_capture_layout(rows: usize, k: usize, d: usize, marks: usize) -> KernelCaptureLayout {
-    let output = (rows as u128).saturating_mul(size_of::<f64>() as u128);
-    let Some(kernel_words) = stoch_momentum_state_len(d, None).filter(|_| k > 0) else {
-        return KernelCaptureLayout { kernel_words: 0, retained_bytes: output, peak_bytes: output };
-    };
-    let mark_copy = (marks as u128).saturating_mul(size_of::<usize>() as u128);
-    let word = size_of::<f64>() as u128;
-    let stage_words = MaStage::ema(d).state_len();
-    let stage_terminals = (stage_words as u128).saturating_mul(word).saturating_mul(2);
-    let kernel_bytes = (kernel_words as u128).saturating_mul(word);
-    let (arena, compose_growth) = KernelPoints::reserved_capture_bytes(marks, kernel_words);
-    let initial_width = kernel_words.min(KernelPoints::INITIAL_WORDS_PER_MARK);
-    let initial_sink = mark_copy.saturating_add(capture_arena_bytes(marks, initial_width).0);
-    let (child_arena, child_growth) = KernelPoints::reserved_capture_bytes(marks, stage_words);
-    let child_final = child_arena.saturating_add(mark_copy).saturating_add(stage_terminals);
-
-    let extrema = output.saturating_mul(2);
-    // Each of the four EMA calls has an input and the other price lane live
-    // alongside both extrema. The compact EMA owns its short output and scatter.
-    let live_inputs = extrema.saturating_add(output.saturating_mul(2));
-    let first = k.saturating_sub(1);
-    let second = first.saturating_add(d.saturating_sub(1));
-    let mut peak = live_inputs;
-    let mut children = initial_sink.saturating_mul(PRICE_STAGES as u128);
-    let leading_rows: [usize; PRICE_STAGES] = [first, second, first, second];
-    for leading in leading_rows {
-        children = children.saturating_sub(initial_sink);
-        let stage = mark_copy.saturating_add(child_growth).max(
-            child_final.saturating_add(MaStage::ema_snapshot_peak(rows, leading, marks)),
-        );
-        peak = peak.max(live_inputs.saturating_add(initial_sink).saturating_add(children).saturating_add(stage));
-        children = children.saturating_add(child_final);
-    }
-
-    let endpoints = kernel_bytes.saturating_mul(2);
-    let retained_bytes = output.saturating_add(arena).saturating_add(endpoints);
-    let cursors = size_of::<[KernelCursor<'_>; PRICE_STAGES]>() as u128;
-    let compose = children.saturating_add(cursors)
-        .saturating_add(mark_copy).saturating_add(output)
-        .saturating_add(compose_growth.max(arena.saturating_add(endpoints)));
-
-    // A decay detected at any child can restart the line with its snapshots
-    // still live. Only the borrowed prices and the extrema feed the wide loop.
-    // The initial carry can have spare capacity, and a step can rebase and lower a copy.
-    let (_, wide_growth) = capture_arena_bytes(marks, kernel_words);
-    let carry = kernel_bytes.saturating_mul(3);
-    let step_scratch = kernel_bytes.saturating_mul(2);
-    let wide_states = wide_growth.max(arena.saturating_add(endpoints).saturating_add(step_scratch));
-    let wide = extrema.saturating_add(children).saturating_add(mark_copy).saturating_add(output)
-        .saturating_add(carry).saturating_add(wide_states);
-    KernelCaptureLayout { kernel_words, retained_bytes, peak_bytes: peak.max(compose).max(wide) }
-}
 
 /// Capture by feeding the identical HH/LL-derived inputs from row `k-1`. Each EMA
 /// seeds at its first non-NaN input, including the second cascade and signal stages.
@@ -100,7 +45,7 @@ fn step(high: &[f64], low: &[f64], close: &[f64], k: usize, d: usize, signal: Op
 }
 
 fn extremum(rows: &[f64], start: f64, reduce: fn(f64, f64) -> f64) -> f64 {
-    if crate::missing::holds_missing(rows) { f64::NAN }
+    if crate::missing::any_nan(rows) { f64::NAN }
     else { rows.iter().copied().fold(start, reduce) }
 }
 

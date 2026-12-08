@@ -34,7 +34,7 @@ fn monotonic_is_typed() {
     assert!(Column::i64(vec![B, T]).is_monotonic(false));
     assert!(Column::str(vec!["a".into(), "b".into()]).is_monotonic(true));
     assert!(!Column::f64(vec![1.0, f64::NAN]).is_monotonic(true));
-    assert!(Column::datetime(vec![3]).is_monotonic(false));
+    assert!(Column::datetime(vec![3]).unwrap().is_monotonic(false));
 }
 
 #[test]

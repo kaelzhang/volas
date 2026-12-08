@@ -1,31 +1,21 @@
-//! pandas-semantics windowed aggregations — the single kernel source for the
-//! python `rolling` / `expanding` / `ewm` API surface.
-//!
-//! Distinct from [`crate::raw::indicators`] (TA-Lib semantics: a NaN poisons its
-//! window): here NaN and ±inf mean *missing* and is skipped, and a row emits a value
-//! once the window holds at least `min_periods` present values — exactly
-//! pandas's window model. `window == usize::MAX` is an expanding window.
-//!
-//! Slice kernels are shared with the admitted column requests.
+//! Position-based rolling, expanding and exponentially weighted column windows.
 
 #[cfg(any(test, feature = "test-work"))]
 mod layout_work;
-#[cfg(any(test, feature = "test-work"))]
-#[doc(hidden)]
-pub use layout_work::measure_window_layout_work;
 mod moments;
 mod operation;
+mod sliding_reduction;
 mod order;
 mod pair;
 mod params;
 mod range;
 pub(crate) mod scratch;
 mod ewm;
-pub use ewm::{EwmMetric, ewm_corr, ewm_cov, ewm_mean, ewm_std, ewm_sum, ewm_var};
-pub use operation::{WindowMetric, WindowRequest};
+pub use ewm::EwmMetric;
+pub use operation::{WindowMetric, WindowRequest, edge_positions};
 pub use params::{validate_alpha, validate_quantile, validate_rank, validate_window, WindowError};
-pub use scratch::F64WindowPlan;
 use params::validate_pair;
+use volas_core::{Clock, Column, MemoryBudget, NanPolicy, ReductionOptions};
 
 use volas_numeric::exact::Center;
 use volas_numeric::exact::{try_comoment, square_terms, Csum};
@@ -54,7 +44,7 @@ fn per_window(
         #[cfg(test)]
         tests::count_statistic_work(i + 1 - win_start(i, window));
         for &x in &data[win_start(i, window)..=i] {
-            if !crate::missing::is_missing(x) {
+            if !x.is_nan() {
                 buf.push(x);
             }
         }
@@ -67,37 +57,7 @@ fn per_window(
 
 // --- count / sum / mean (sliding O(n)) ---------------------------------------
 
-/// Present-value count per window (pandas `count`). pandas implements count
-/// as `notna().rolling(...).sum()` over the DENSE 0/1 mask, so `min_periods`
-/// gates on the number of rows the window COVERS (NaN rows included), not on
-/// the present count — a window full of NaN emits `0`, a not-yet-full head
-/// window emits NaN. `center=true` uses the clipped centered bounds.
-pub fn count(
-    data: &[f64],
-    window: usize,
-    min_periods: usize,
-    center: bool,
-) -> Result<Vec<f64>, WindowError> {
-    validate_window(window, min_periods)?;
-    Ok({
-        let n = data.len();
-        let fwd = if center { window - window / 2 - 1 } else { 0 };
-        let back = window.saturating_sub(fwd + 1);
-        (0..n)
-            .map(|i| {
-                let end = std::cmp::min(i + fwd, n - 1);
-                let start = if window == usize::MAX { 0 } else { i.saturating_sub(back) };
-                let covered = end - start + 1;
-                if covered < min_periods.max(1) {
-                    return f64::NAN;
-                }
-                data[start..=end].iter().filter(|&&x| !crate::missing::is_missing(x)).count() as f64
-            })
-            .collect()
-    })
-}
-
-/// Slide finite present values, skipping NaN and both infinity signs. Read each
+/// Slide finite operands from a contiguous column, with NaN padding only. Read each
 /// window with at least `min_periods` present values, otherwise emit NaN. The
 /// running sums are the exact ones of [`volas_numeric::exact`], re-summed once whenever one
 /// goes inexact, so each window's sums are the correctly rounded sums of its own terms
@@ -123,7 +83,7 @@ fn present_sums_at<const K: usize>(
     for i in 0..data.len() {
         if rolling && i >= window {
             let x = data[i - window];
-            if !crate::missing::is_missing(x) {
+            if !crate::missing::is_nan(x) {
                 count -= 1;
                 for (s, t) in sums.iter_mut().zip(terms(x)) {
                     s.sub(t);
@@ -131,7 +91,7 @@ fn present_sums_at<const K: usize>(
             }
         }
         let x = data[i];
-        if !crate::missing::is_missing(x) {
+        if !crate::missing::is_nan(x) {
             count += 1;
             for (s, t) in sums.iter_mut().zip(terms(x)) {
                 s.add(t);
@@ -139,7 +99,7 @@ fn present_sums_at<const K: usize>(
         }
         if !sums.iter().all(Csum::is_exact) {
             let rows = &data[win_start(i, window)..=i];
-            sums = Csum::try_of_rows(rows.iter().filter(|&&x| !crate::missing::is_missing(x)).map(|&x| terms(x)), budget)?;
+            sums = Csum::try_of_rows(rows.iter().filter(|&&x| !crate::missing::is_nan(x)).map(|&x| terms(x)), budget)?;
             if !sums.iter().all(Csum::is_exact) {
                 finish(i, &mut out)?;
                 return Ok(out);
@@ -160,14 +120,6 @@ fn present_sums_at<const K: usize>(
     Ok(out)
 }
 
-/// Rolling / expanding sum of the present values (pandas `sum`): the exact sum of the
-/// finite ones; missing inputs are skipped.
-pub fn sum(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
-    validate_window(window, min_periods)?;
-    Ok(sum_into(data, window, min_periods, Vec::with_capacity(data.len()), None)
-        .expect("ordinary window expansion can grow"))
-}
-
 fn sum_into(
     data: &[f64], window: usize, min_periods: usize, out: Vec<f64>, budget: Option<&SpillBudget>,
 ) -> Result<Vec<f64>, SpillExhausted> {
@@ -181,14 +133,6 @@ fn sum_into(
         out,
         budget,
     )
-}
-
-/// Rolling / expanding mean of the present values (pandas `mean`): the exact sum over
-/// the count ([`Csum::mean`] — a flat window has its value as mean).
-pub fn mean(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
-    validate_window(window, min_periods)?;
-    Ok(mean_into(data, window, min_periods, Vec::with_capacity(data.len()), None)
-        .expect("ordinary window expansion can grow"))
 }
 
 volas_numeric::fma_dispatch! {
@@ -227,7 +171,7 @@ fn extremum(
     let better = |a: f64, b: f64| if is_min { a <= b } else { a >= b };
     let mut nobs = 0usize;
     for i in 0..n {
-        if window != usize::MAX && i >= window && !crate::missing::is_missing(data[i - window]) {
+        if window != usize::MAX && i >= window && !data[i - window].is_nan() {
             nobs -= 1;
         }
         if let Some(&front) = deque.front() {
@@ -235,7 +179,7 @@ fn extremum(
                 deque.pop_front();
             }
         }
-        if !crate::missing::is_missing(data[i]) {
+        if !data[i].is_nan() {
             nobs += 1;
             while let Some(&back) = deque.back() {
                 if better(data[i], data[back]) {
@@ -253,18 +197,6 @@ fn extremum(
         }
     }
     out
-}
-
-/// Rolling / expanding minimum (pandas `min`).
-pub fn min(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
-    validate_window(window, min_periods)?;
-    Ok(extremum(data, window, min_periods, true, Vec::with_capacity(data.len()), Default::default()))
-}
-
-/// Rolling / expanding maximum (pandas `max`).
-pub fn max(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
-    validate_window(window, min_periods)?;
-    Ok(extremum(data, window, min_periods, false, Vec::with_capacity(data.len()), Default::default()))
 }
 
 // --- dispersion / moments -----------------------------------------------------
@@ -341,35 +273,6 @@ fn present_var(
         budget,
     )
 }
-}
-
-/// Rolling / expanding sample variance (pandas `var`, default ddof=1).
-pub fn var(data: &[f64], window: usize, min_periods: usize, ddof: usize) -> Result<Vec<f64>, WindowError> {
-    validate_window(window, min_periods)?;
-    Ok(present_var(data, window, min_periods, ddof, 2, |v, _| v, Vec::with_capacity(data.len()), None)
-        .expect("ordinary window expansion can grow"))
-}
-
-/// Rolling / expanding standard deviation (pandas `std`).
-pub fn std(data: &[f64], window: usize, min_periods: usize, ddof: usize) -> Result<Vec<f64>, WindowError> {
-    validate_window(window, min_periods)?;
-    Ok(present_var(data, window, min_periods, ddof, 1, |v, _| v.sqrt(), Vec::with_capacity(data.len()), None)
-        .expect("ordinary window expansion can grow"))
-}
-
-/// Standard error of the mean (pandas `sem`): `std(ddof) / sqrt(count)`.
-pub fn sem(data: &[f64], window: usize, min_periods: usize, ddof: usize) -> Result<Vec<f64>, WindowError> {
-    validate_window(window, min_periods)?;
-    Ok(present_var(data, window, min_periods, ddof, 1, |v, n| (v / n as f64).sqrt(), Vec::with_capacity(data.len()), None)
-        .expect("ordinary window expansion can grow"))
-}
-
-/// Mean absolute deviation about the window mean (TradingView `ta.dev`):
-/// `mean(|x - mean(x)|)` over the present values — the dispersion measure CCI
-/// is built on, and the one statistic missing from var/std/sem.
-pub fn dev(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
-    validate_window(window, min_periods)?;
-    Ok(order::dev(data, window, min_periods))
 }
 
 #[inline(always)]
@@ -460,27 +363,6 @@ fn certified_absolute_deviations(
 }
 }
 
-/// Rolling mode (TradingView `ta.mode`): the most frequent present value; ties
-/// resolve to the SMALLEST value; NA cells are ignored. Values are counted by numeric
-/// equality, so `-0.0` and `+0.0` are one value (as pandas counts them), and a zero mode
-/// is `+0.0` whichever signed zeros the window holds.
-pub fn mode(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
-    validate_window(window, min_periods)?;
-    Ok(order::slide::<true, false>(data, window, min_periods, |order, _| order.mode()))
-}
-
-/// Bias-corrected sample skewness (pandas `skew`; needs >= 3 present values).
-pub fn skew(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
-    validate_window(window, min_periods)?;
-    Ok(moments::slide::<false>(data, window, min_periods))
-}
-
-/// Bias-corrected excess kurtosis (pandas `kurt`; needs >= 4 present values).
-pub fn kurt(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
-    validate_window(window, min_periods)?;
-    Ok(moments::slide::<true>(data, window, min_periods))
-}
-
 // --- order statistics ----------------------------------------------------------
 
 /// `q`-quantile of a SORTED buffer under a pandas interpolation mode.
@@ -507,6 +389,15 @@ fn sorted_quantile(sorted: &order::Order<'_>, q: f64, interpolation: &str) -> f6
 /// `(1−t)·a + t·b` takes over only past it.
 #[inline]
 fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    if t == 0.0 || a == b {
+        return a;
+    }
+    if t == 1.0 {
+        return b;
+    }
+    if a.is_infinite() || b.is_infinite() {
+        return (1.0 - t) * a + t * b;
+    }
     let span = b - a;
     if span.is_finite() || !(a.is_finite() && b.is_finite()) {
         a + t * span
@@ -515,68 +406,8 @@ fn lerp(a: f64, b: f64, t: f64) -> f64 {
     }
 }
 
-/// Rolling / expanding median (pandas `median`).
-pub fn median(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
-    validate_window(window, min_periods)?;
-    Ok(order::slide::<false, false>(data, window, min_periods, |s, _| s.median()))
-}
-
-/// Rolling / expanding quantile (pandas `quantile(q, interpolation)`).
-pub fn quantile(
-    data: &[f64],
-    window: usize,
-    min_periods: usize,
-    q: f64,
-    interpolation: &str,
-) -> Result<Vec<f64>, WindowError> {
-    validate_window(window, min_periods)?;
-    validate_quantile(q, interpolation)?;
-    Ok(order::slide::<false, false>(data, window, min_periods, |s, _| {
-        sorted_quantile(s, q, interpolation)
-    }))
-}
-
-/// Rank of the CURRENT row's value within its trailing window (pandas `rank`):
-/// `method` is `average` / `min` / `max`, ties handled accordingly; `pct`
-/// scales by the present count; a missing current value stays NaN.
-pub fn rank(
-    data: &[f64],
-    window: usize,
-    min_periods: usize,
-    method: &str,
-    ascending: bool,
-    pct: bool,
-) -> Result<Vec<f64>, WindowError> {
-    validate_window(window, min_periods)?;
-    validate_rank(method)?;
-    rank_padded(data, window, min_periods, method, ascending, pct, data.len())
-}
-
-/// [`rank`] over data whose rows from `data_len` on are trailing padding (a
-/// centered window's forward reach): every window ranks its LAST DATA row — the
-/// window's own last value, pandas's rank target — so a window ending in padding
-/// ranks row `data_len - 1`, never a padding cell. `data_len = data.len()` is
-/// [`rank`].
-#[allow(clippy::too_many_arguments)]
-pub fn rank_padded(
-    data: &[f64],
-    window: usize,
-    min_periods: usize,
-    method: &str,
-    ascending: bool,
-    pct: bool,
-    data_len: usize,
-) -> Result<Vec<f64>, WindowError> {
-    validate_window(window, min_periods)?;
-    validate_rank(method)?;
-    if data_len > data.len() || (data_len == 0 && !data.is_empty()) { return Err(WindowError::Padding); }
-    Ok(order::slide::<false, false>(data, window, min_periods, |s, i| {
-        rank_value(s, data[i.min(data_len.saturating_sub(1))], method, ascending, pct)
-    }))
-}
-
 fn rank_value(s: &order::Order<'_>, x: f64, method: &str, ascending: bool, pct: bool) -> f64 {
-    if crate::missing::is_missing(x) {
+    if x.is_nan() {
         return f64::NAN;
     }
     let (below, through) = s.ranks(x);
@@ -608,12 +439,6 @@ fn value_key(x: f64) -> u64 {
     }
 }
 
-/// Count of distinct present values per window (pandas `nunique`).
-pub fn nunique(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
-    validate_window(window, min_periods)?;
-    Ok(nunique_into(data, window, min_periods, Vec::with_capacity(data.len()), HashMap::new()))
-}
-
 fn nunique_into(
     data: &[f64], window: usize, min_periods: usize, mut out: Vec<f64>, mut counts: HashMap<u64, usize>,
 ) -> Vec<f64> {
@@ -623,7 +448,7 @@ fn nunique_into(
     for i in 0..n {
         if window != usize::MAX && i >= window {
             let leaving = data[i - window];
-            if !crate::missing::is_missing(leaving) {
+            if !leaving.is_nan() {
                 nobs -= 1;
                 let k = value_key(leaving);
                 let c = counts.get_mut(&k).expect("leaving value was inserted");
@@ -634,7 +459,7 @@ fn nunique_into(
             }
         }
         let x = data[i];
-        if !crate::missing::is_missing(x) {
+        if !x.is_nan() {
             nobs += 1;
             *counts.entry(value_key(x)).or_insert(0) += 1;
         }
@@ -645,48 +470,97 @@ fn nunique_into(
     out
 }
 
-/// Position of the first / last PRESENT value in each window (`None` below
-/// min_periods or for an all-missing window). The caller gathers from the
-/// original column, so `first` / `last` preserve the source dtype.
-pub fn edge_positions(
-    valid: &[bool],
-    window: usize,
-    min_periods: usize,
-    last: bool,
-) -> Result<Vec<Option<usize>>, WindowError> {
-    validate_window(window, min_periods)?;
-    Ok({
-        let n = valid.len();
-        let mut out = vec![None; n];
-        for i in 0..n {
-            let start = win_start(i, window);
-            let nobs = valid[start..=i].iter().filter(|&&v| v).count();
-            if nobs >= min_periods {
-                out[i] = if last {
-                    (start..=i).rev().find(|&k| valid[k])
-                } else {
-                    (start..=i).find(|&k| valid[k])
-                };
-            }
+macro_rules! trailing {
+    ($name:ident, $metric:expr $(, $arg:ident: $ty:ty)*) => {
+        pub fn $name(
+            data: &Column, window: usize, min_periods: usize, $($arg: $ty,)*
+            options: ReductionOptions, budget: &mut MemoryBudget,
+        ) -> volas_core::Result<Column> {
+            WindowRequest::Trailing { window, min_periods, center: false, metric: $metric, options }
+                .run(data, None, budget)
         }
-        out
-    })
+    };
 }
 
-// --- two-series ---------------------------------------------------------------
-
-/// Rolling / expanding sample covariance of two series (pandas `cov`).
-pub fn cov(x: &[f64], y: &[f64], window: usize, min_periods: usize, ddof: usize) -> Result<Vec<f64>, WindowError> {
-    validate_window(window, min_periods)?;
-    validate_pair(x, y)?;
-    Ok(pair::slide(x, y, window, min_periods, volas_numeric::window::PairStatistic::Covariance(ddof)))
+pub fn count(
+    data: &Column, window: usize, min_periods: usize, center: bool, budget: &mut MemoryBudget,
+) -> volas_core::Result<Column> {
+    WindowRequest::Trailing {
+        window, min_periods, center, metric: WindowMetric::Count,
+        options: ReductionOptions { min_count: 0, ..ReductionOptions::default() },
+    }.run(data, None, budget)
 }
 
-/// Rolling / expanding Pearson correlation of two series (pandas `corr`).
-pub fn corr(x: &[f64], y: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
-    validate_window(window, min_periods)?;
-    validate_pair(x, y)?;
-    Ok(pair::slide(x, y, window, min_periods, volas_numeric::window::PairStatistic::Correlation))
+trailing!(sum, WindowMetric::Sum);
+trailing!(mean, WindowMetric::Mean);
+trailing!(min, WindowMetric::Min);
+trailing!(max, WindowMetric::Max);
+trailing!(dev, WindowMetric::Dev);
+trailing!(mode, WindowMetric::Mode);
+trailing!(skew, WindowMetric::Skew);
+trailing!(kurt, WindowMetric::Kurt);
+trailing!(median, WindowMetric::Median);
+trailing!(nunique, WindowMetric::Nunique);
+trailing!(var, WindowMetric::Var(ddof), ddof: usize);
+trailing!(std, WindowMetric::Std(ddof), ddof: usize);
+trailing!(sem, WindowMetric::Sem(ddof), ddof: usize);
+trailing!(quantile, WindowMetric::Quantile { q, interpolation }, q: f64, interpolation: &str);
+trailing!(rank, WindowMetric::Rank { method, ascending, pct }, method: &str, ascending: bool, pct: bool);
+
+pub fn cov(
+    x: &Column, y: &Column, window: usize, min_periods: usize, ddof: usize,
+    options: ReductionOptions, budget: &mut MemoryBudget,
+) -> volas_core::Result<Column> {
+    WindowRequest::Trailing { window, min_periods, center: false, metric: WindowMetric::Cov(ddof), options }
+        .run(x, Some(y), budget)
+}
+
+pub fn corr(
+    x: &Column, y: &Column, window: usize, min_periods: usize,
+    options: ReductionOptions, budget: &mut MemoryBudget,
+) -> volas_core::Result<Column> {
+    WindowRequest::Trailing { window, min_periods, center: false, metric: WindowMetric::Corr, options }
+        .run(x, Some(y), budget)
+}
+
+macro_rules! ewm_request {
+    ($name:ident, $metric:expr, $data:ident $(, $bias:ident)?) => {
+        pub fn $name(
+            $data: &Column, alpha: f64, adjust: bool, clock: Clock, $($bias: bool,)*
+            min_periods: usize, nan_policy: NanPolicy, budget: &mut MemoryBudget,
+        ) -> volas_core::Result<Column> {
+            WindowRequest::Ewm { alpha, adjust, clock, min_periods, metric: $metric, nan_policy }
+                .run($data, None, budget)
+        }
+    };
+}
+
+ewm_request!(ewm_mean, EwmMetric::Mean, data);
+ewm_request!(ewm_var, EwmMetric::Var { bias }, x, bias);
+ewm_request!(ewm_std, EwmMetric::Std { bias }, x, bias);
+
+pub fn ewm_cov(
+    x: &Column, y: &Column, alpha: f64, adjust: bool, clock: Clock, bias: bool,
+    min_periods: usize, nan_policy: NanPolicy, budget: &mut MemoryBudget,
+) -> volas_core::Result<Column> {
+    WindowRequest::Ewm { alpha, adjust, clock, min_periods, metric: EwmMetric::Cov { bias }, nan_policy }
+        .run(x, Some(y), budget)
+}
+
+pub fn ewm_corr(
+    x: &Column, y: &Column, alpha: f64, adjust: bool, clock: Clock,
+    min_periods: usize, nan_policy: NanPolicy, budget: &mut MemoryBudget,
+) -> volas_core::Result<Column> {
+    WindowRequest::Ewm { alpha, adjust, clock, min_periods, metric: EwmMetric::Corr, nan_policy }
+        .run(x, Some(y), budget)
+}
+
+pub fn ewm_sum(
+    data: &Column, alpha: f64, clock: Clock, min_periods: usize,
+    nan_policy: NanPolicy, budget: &mut MemoryBudget,
+) -> volas_core::Result<Column> {
+    WindowRequest::Ewm { alpha, adjust: true, clock, min_periods, metric: EwmMetric::Sum, nan_policy }
+        .run(data, None, budget)
 }
 
 #[cfg(test)]

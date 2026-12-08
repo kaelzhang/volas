@@ -20,7 +20,7 @@ use crate::raw::smoothing;
 
 mod sma;
 pub use sma::{sma, sma_pass};
-pub(crate) use sma::{sma_internal_pair, sma_internal_slid_pass, sma_row, sma_slid_pass, sma_step, sma_internal, sma_internal_pass, sma_internal_step, SMA_STATE};
+pub(crate) use sma::{sma_internal_pair, sma_row, sma_slid_pass, sma_step, sma_internal, sma_internal_pass, SMA_STATE};
 
 /// The seed of an SMA-seeded smoother over `data` (TA-Lib's EMA / Wilder shape): the row
 /// of its `period`-th present (non-NaN) value and the mean of the first `period` present
@@ -614,7 +614,7 @@ pub(crate) fn mean_std_row(
     let k = term(shift_row(i, slide.pos(), period));
     match slide.row_shifted(Order::AddDrop, period, i, |j| {
         let x = term(j);
-        (volas_numeric::exact::shifted_terms(x, k), !crate::missing::is_missing(x))
+        (volas_numeric::exact::shifted_terms(x, k), !crate::missing::is_nan(x))
     }) {
         Window::Partial => (f64::NAN, f64::NAN),
         Window::Sums(_) if flat => (term(i), 0.0),
@@ -637,7 +637,7 @@ pub fn diff(data: &[f64]) -> Vec<f64> {
     let n = data.len();
     let mut result = vec![f64::NAN; n];
     for i in 1..n {
-        if !crate::missing::is_missing(data[i]) && !crate::missing::is_missing(data[i - 1]) {
+        if !crate::missing::is_nan(data[i]) && !crate::missing::is_nan(data[i - 1]) {
             result[i] = data[i] - data[i - 1];
         }
     }

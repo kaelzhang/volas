@@ -8,10 +8,133 @@ use volas_core::dataframe::StateWordWriter;
 use volas_core::materialization::AdmittedWorkspace;
 use volas_core::{Result, VolasError};
 
-use crate::missing::{CompleteRows, Input};
-use crate::pass::{KernelCaptureLayout, StateSink, States, capture_arena_bytes};
+use crate::pass::{StateSink, States};
 
 use super::{MaKind, MaStage, RecursiveKind, SmoothingCodec, Smoothed};
+
+// A raw composite may feed warm-up NaNs into its next average. Only the
+// raw pass needs to compact and restore those positions.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum NaNRows {
+    /// The raw input has no warm-up rows.
+    All,
+    /// Leading warm-up rows precede a contiguous suffix.
+    After(usize),
+    /// Source positions retained after dropping arithmetic NaNs.
+    Kept(Vec<usize>),
+}
+
+impl NaNRows {
+    /// Storage of the row map retained by a complete-row pass.
+    pub(super) fn allocated_bytes(&self) -> u128 {
+        match self {
+            Self::All | Self::After(_) => 0,
+            Self::Kept(rows) => rows.capacity() as u128 * size_of::<usize>() as u128,
+        }
+    }
+
+    pub(super) fn of(values: &[f64]) -> Self {
+        Self::classify(values, |values, start| {
+            Ok::<_, std::convert::Infallible>((start..values.len()).filter(|&row| !values[row].is_nan()).collect())
+        }).unwrap()
+    }
+
+    fn try_of(values: &[f64], workspace: &AdmittedWorkspace) -> Result<Self> {
+        Self::classify(values, |values, start| {
+            let indices = (start..values.len()).filter(|&row| !values[row].is_nan());
+            let mut rows = workspace.alloc_vec(indices.clone().count(), 0)?;
+            rows.extend(indices);
+            Ok(rows)
+        })
+    }
+
+    fn classify<E>(
+        values: &[f64], gather: impl FnOnce(&[f64], usize) -> std::result::Result<Vec<usize>, E>,
+    ) -> std::result::Result<Self, E> {
+        let first = values.iter().position(|value| !value.is_nan()).unwrap_or(values.len());
+        if values[first..].iter().any(|value| value.is_nan()) {
+            return gather(values, first).map(Self::Kept);
+        }
+        Ok(if first == 0 { Self::All } else { Self::After(first) })
+    }
+
+    /// `x` restricted to the complete rows (borrowed unless interior rows are dropped).
+    pub(super) fn gather<'a>(&self, x: &'a [f64]) -> Cow<'a, [f64]> {
+        match self {
+            NaNRows::All => Cow::Borrowed(x),
+            NaNRows::After(start) => Cow::Borrowed(&x[*start..]),
+            NaNRows::Kept(rows) => Cow::Owned(rows.iter().map(|&i| x[i]).collect()),
+        }
+    }
+
+    /// Borrow complete slices and gather sparse inputs into admitted storage.
+    pub(super) fn try_gather<'a>(&self, x: &'a [f64], workspace: AdmittedWorkspace) -> volas_core::Result<Cow<'a, [f64]>> {
+        if let NaNRows::Kept(rows) = self {
+            let mut values = workspace.alloc_vec(rows.len(), rows.capacity() as u128 * size_of::<usize>() as u128)?;
+            values.extend(rows.iter().map(|&i| x[i]));
+            Ok(Cow::Owned(values))
+        } else {
+            Ok(self.gather(x))
+        }
+    }
+
+    /// How many complete rows come before `row`.
+    pub(super) fn before(&self, row: usize) -> usize {
+        match self {
+            NaNRows::All => row,
+            NaNRows::After(start) => row.saturating_sub(*start),
+            NaNRows::Kept(rows) => rows.partition_point(|&i| i < row),
+        }
+    }
+
+    /// Place `out`, computed over the complete rows, back at their original positions
+    /// in a series of `n` rows; every missing row is NaN.
+    pub(super) fn scatter(&self, n: usize, out: Vec<f64>) -> Vec<f64> {
+        match self {
+            NaNRows::All => out,
+            NaNRows::After(start) => {
+                let mut full = Vec::with_capacity(n);
+                full.resize(*start, f64::NAN);
+                full.extend(out);
+                full
+            }
+            NaNRows::Kept(rows) => {
+                let mut full = vec![f64::NAN; n];
+                for (&i, v) in rows.iter().zip(out) {
+                    full[i] = v;
+                }
+                full
+            }
+        }
+    }
+
+    /// Restore values in their existing buffer, allocating only the missing rows.
+    pub(super) fn try_scatter(&self, n: usize, mut out: Vec<f64>, workspace: AdmittedWorkspace) -> volas_core::Result<Vec<f64>> {
+        let len = out.len();
+        match self {
+            NaNRows::All => {}
+            NaNRows::After(start) => {
+                workspace.reserve(&mut out, n.saturating_sub(len), 0)?;
+                out.resize(n, f64::NAN);
+                out.copy_within(..len, *start);
+                out[..*start].fill(f64::NAN);
+            }
+            NaNRows::Kept(rows) => {
+                workspace.reserve(&mut out, n.saturating_sub(len), 0)?;
+                out.resize(n, f64::NAN);
+                let mut end = n;
+                for (i, &row) in rows.iter().take(len).enumerate().rev() {
+                    out[row + 1..end].fill(f64::NAN);
+                    out[row] = out[i];
+                    end = row;
+                }
+                out[..end].fill(f64::NAN);
+            }
+        }
+        Ok(out)
+    }
+}
+
 
 #[doc(hidden)]
 pub struct MaSnapshots<'a> {
@@ -20,38 +143,11 @@ pub struct MaSnapshots<'a> {
     period: usize,
     height: usize,
     input: Cow<'a, [f64]>,
-    rows: CompleteRows,
+    rows: NaNRows,
     pub(super) requested: Vec<usize>,
 }
 
 impl MaStage {
-    /// Compact T3 capture over a borrowed, complete input column.
-    pub fn t3_capture_layout(self, rows: usize, marks: usize) -> Option<KernelCaptureLayout> {
-        let MaKind::Recursive(RecursiveKind::T3) = self.kind else { return None; };
-        if !self.can_capture(rows) { return None; }
-        let (retained, peak) = compact_capture_bytes(marks, self.capture_kernel_words());
-        let output = (rows as u128).saturating_mul(size_of::<f64>() as u128);
-        Some(KernelCaptureLayout {
-            kernel_words: self.state_len(),
-            retained_bytes: output.saturating_add(retained),
-            peak_bytes: output.saturating_add(peak),
-        })
-    }
-
-    /// An EMA child borrows the finite suffix and expands its output in place.
-    /// The short allocation can still be live if the scatter realloc moves it.
-    pub(in crate::raw::indicators) fn ema_snapshot_peak(rows: usize, leading: usize, marks: usize) -> u128 {
-        let (retained, peak) = compact_capture_bytes(marks, RecursiveKind::Ema.kernel_len());
-        let word = size_of::<f64>() as u128;
-        let short = (rows.saturating_sub(leading) as u128).saturating_mul(word);
-        let full = (rows as u128).saturating_mul(word);
-        if leading == 0 {
-            peak.saturating_add(full)
-        } else {
-            peak.saturating_add(short).max(retained.saturating_add(short).saturating_add(full))
-        }
-    }
-
     /// Checkpoint width before a recursive stage writes its input tail.
     #[doc(hidden)]
     pub fn capture_kernel_words(self) -> usize {
@@ -76,18 +172,9 @@ impl MaStage {
         raw.take_error()?;
         Ok(values.map(|values| (values, MaSnapshots {
             raw, recursive: None, period: self.period, height: data.len(),
-            input: Cow::Borrowed(data), rows: CompleteRows::All, requested: Vec::new(),
+            input: Cow::Borrowed(data), rows: NaNRows::All, requested: Vec::new(),
         })))
     }
-}
-
-fn compact_capture_bytes(marks: usize, width: usize) -> (u128, u128) {
-    let (retained, peak) = capture_arena_bytes(marks, width);
-    // Both the original row counts and the mapped sink counts stay in MaSnapshots.
-    let mark_lists = (marks as u128).saturating_mul(2 * size_of::<usize>() as u128);
-    let terminals = (width as u128).saturating_mul(2 * size_of::<f64>() as u128);
-    let fixed = mark_lists.saturating_add(terminals);
-    (retained.saturating_add(fixed), peak.saturating_add(fixed))
 }
 
 impl RecursiveKind {
@@ -95,15 +182,14 @@ impl RecursiveKind {
         self, data: &'a [f64], period: usize, marks: &[usize],
         workspace: Option<AdmittedWorkspace>,
     ) -> Result<(Vec<f64>, MaSnapshots<'a>)> {
-        let reads = [Input::new(data)];
         let (rows, input) = match &workspace {
             Some(space) => {
-                let rows = CompleteRows::try_of(&reads, space.clone())?;
+                let rows = NaNRows::try_of(data, space)?;
                 let input = rows.try_gather(data, space.clone())?;
                 (rows, input)
             }
             None => {
-                let rows = CompleteRows::of(&reads);
+                let rows = NaNRows::of(data);
                 let input = rows.gather(data);
                 (rows, input)
             }

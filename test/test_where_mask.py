@@ -37,9 +37,9 @@ def test_series_condition_with_other_labels_raises(method):
 
 # --- Series.where / mask ----------------------------------------------------
 
-def test_series_where_keeps_true_else_nan():
+def test_series_where_keeps_true_else_na():
     x = _s([1.0, -2.0, 3.0, -4.0])
-    np.testing.assert_array_equal(x.where(x > 0).to_numpy(), [1, nan, 3, nan])
+    assert x.where(x > 0).to_list() == [1, volas.NA, 3, volas.NA]
 
 
 def test_series_where_scalar_other():
@@ -178,17 +178,19 @@ def test_frame_lossy_row_assignment_raises_and_leaves_frame_unchanged():
 # --- DataFrame.where / mask -------------------------------------------------
 
 def test_frame_where_and_mask_via_isna():
-    df = volas.DataFrame({"a": [1.0, nan, 3.0], "b": [nan, 5.0, 6.0]})
+    df = volas.DataFrame({"a": [1.0, None, 3.0], "b": [None, 5.0, 6.0]})
     np.testing.assert_array_equal(df.where(df.notna(), 0.0).to_numpy(),
                                   [[1, 0], [0, 5], [3, 6]])
     np.testing.assert_array_equal(df.mask(df.isna(), -1.0).to_numpy(),
                                   [[1, -1], [-1, 5], [3, 6]])
 
 
-def test_frame_where_default_other_is_nan():
+def test_frame_where_default_other_is_na():
     df = volas.DataFrame({"a": [1.0, 2.0], "b": [3.0, 4.0]})
     cond = df.isna()  # all-False -> where keeps nothing
-    np.testing.assert_array_equal(df.where(cond).to_numpy(), [[nan, nan], [nan, nan]])
+    result = df.where(cond)
+    for name in ("a", "b"):
+        assert all(value is volas.NA for value in result[name].to_list())
 
 
 def test_frame_where_shape_mismatch_raises():

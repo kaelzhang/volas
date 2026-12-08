@@ -28,12 +28,12 @@ impl Column {
         let matched = (0..self.len()).filter(|&i| hit(i)).count();
         let value = if matched == 0 { None } else { Some(value()?) };
         let payload = match (&self.data, &value) {
-            (ColumnData::Str(v, _), Some(cell)) => {
+            (ColumnData::Str(v, valid), Some(cell)) => {
                 let written = match &cell.data {
                     ColumnData::Str(s, valid) if valid.is_valid(0) => s.get(0).len() as u128,
                     _ => 0,
                 };
-                (0..self.len()).map(|i| if hit(i) { written } else { v.get(i).len() as u128 }).sum()
+                (0..self.len()).map(|i| if hit(i) { written } else if valid.is_valid_in_bounds(i) { v.get(i).len() as u128 } else { 0 }).sum()
             }
             _ => 0,
         };

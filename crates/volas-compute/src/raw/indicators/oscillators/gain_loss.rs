@@ -1,4 +1,5 @@
 use volas_numeric::scale::{ScalePower, ScaledState, lower, widened};
+use volas_numeric::wide::Wide;
 use crate::raw::smoothing;
 
 /// The Wilder-averaged gain and loss shared by RSI, CMO and their composites.
@@ -52,6 +53,11 @@ impl GainLoss {
             return if gain.is_finite() && loss.is_finite() { Self(ScaledState::plain([gain, loss])) }
             else { Self::wide_seed(&close[..=period], period, [gain, loss]) };
         }
+        Self::ordinary_seed(sums, period)
+    }
+
+    pub(super) fn ordinary_seed(sums: [f64; 2], period: usize) -> Self {
+        let averages = sums.map(|x| x / period as f64);
         if needs_scale(averages, sums) {
             let power = pair_power(sums, 0, 0.0);
             if power < 0 {
@@ -62,10 +68,23 @@ impl GainLoss {
         Self(ScaledState::plain(averages))
     }
 
+    pub(super) fn overflow_seed(
+        period: usize, plain: [f64; 2], wide: [Wide; 2], lowered: [Wide; 2],
+        finite_prices: bool, finite_changes: bool,
+    ) -> Self {
+        let values = if finite_changes { wide.map(|sum| (sum / period as f64).value()) }
+            else { plain.map(|sum| sum / period as f64) };
+        if values.iter().all(|x| x.is_finite()) || !finite_prices {
+            Self(ScaledState::plain(values))
+        } else {
+            Self(ScaledState::scaled(lowered.map(|sum| (sum / period as f64).value()), ScalePower::LOWERED))
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn wide_seed(close: &[f64], period: usize, plain: [f64; 2]) -> Self {
-        if crate::missing::any_missing(close) {
+        if crate::missing::any_nan(close) {
             return Self(ScaledState::plain(plain));
         }
         let (gain, loss) = smoothing::gain_loss_seed(period, |i| {
@@ -103,6 +122,33 @@ impl GainLoss {
         if !avg.is_identity() && needs_scale(next, contributing) && change.is_finite() {
             self.enter_raised(before.values(), avg, change);
         }
+    }
+
+    pub(super) fn advance_positions(&mut self, period: usize, elapsed: usize, current: f64, prior: f64) {
+        if period == 1 || elapsed == 1 || !current.is_finite() || !prior.is_finite() {
+            self.step::<false>(smoothing::Wilder::new(period), current, prior);
+            return;
+        }
+        let alpha = 1.0 / period as f64;
+        let old = (1.0 - alpha).powf(elapsed as f64);
+        let change = Wide::difference(current, prior);
+        let zero = Wide::of(0.0);
+        let incoming = if change < zero { [zero, Wide::difference(prior, current)] } else { [change, zero] };
+        let previous = self.0.wide_values();
+        let averages = std::array::from_fn::<_, 2, _>(|i| {
+            (previous[i] * old + incoming[i] * alpha) / (old + alpha)
+        });
+        let values = averages.map(Wide::value);
+        let largest = averages.iter().filter_map(|value| value.exponent()).max();
+        let scale = if largest.is_some_and(|power| power > 1023) {
+            ScalePower::LOWERED
+        } else if averages.iter().zip(values).any(|(wide, rounded)| !wide.is_zero() && rounded < f64::MIN_POSITIVE) {
+            let power = largest.unwrap_or(0).saturating_sub(i64::from(CARRIED_EXPONENT));
+            ScalePower::from_exponent((-power).clamp(0, i64::from(-LOWEST_POWER)))
+        } else {
+            ScalePower::PLAIN
+        };
+        self.0 = ScaledState::scaled(averages.map(|value| value.scale_pow2(scale.exponent()).value()), scale);
     }
 
     /// A positive Wilder side can at most halve in a single update. For a

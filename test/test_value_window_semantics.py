@@ -43,13 +43,23 @@ def test_frame_mode_pads_all_missing_columns(values):
 
 
 @pytest.mark.parametrize('method', ['average', 'min', 'max', 'first', 'dense'])
-@pytest.mark.parametrize('na_option', ['keep', 'top', 'bottom'])
 @pytest.mark.parametrize('ascending', [True, False])
 @pytest.mark.parametrize('pct', [True, False])
-@pytest.mark.parametrize('values', [[3., np.nan, 1., np.nan, 3.], [np.nan, np.nan], ['b', None, 'a', None, 'b']])
-def test_rank_missing_ties_and_percentile(method, na_option, ascending, pct, values):
-    kw = dict(method=method, na_option=na_option, ascending=ascending, pct=pct)
-    bits_equal(series(values).rank(**kw).to_list(), pd.Series(values).rank(**kw).tolist())
+@pytest.mark.parametrize('values', [[3., None, 1., np.nan, 3.], [np.nan, None], ['b', None, 'a', None, 'b']])
+def test_rank_missing_ties_and_percentile(method, ascending, pct, values):
+    kw = dict(method=method, ascending=ascending, pct=pct)
+    actual = series(values).rank(**kw).to_list()
+    labels = [i for i, value in enumerate(values) if value is not None and value == value]
+    expected = pd.Series([values[i] for i in labels], dtype=object).rank(**kw).tolist()
+    bits_equal([actual[i] for i in labels], expected)
+    for value, rank in zip(values, actual):
+        if value is None:
+            assert rank is volas.NA
+        elif value != value:
+            assert isinstance(rank, float) and np.isnan(rank)
+    for removed in ('keep', 'top', 'bottom'):
+        with pytest.raises(TypeError, match='na_option'):
+            series(values).rank(na_option=removed, **kw)
 
 
 @pytest.mark.parametrize('scale', [1e100, 1e-100])
@@ -67,8 +77,8 @@ def test_ewm_large_halflife_retains_small_positive_alpha():
 @pytest.mark.parametrize('kind', ['rolling', 'expanding'])
 @pytest.mark.parametrize('method', ['sum', 'nunique'])
 def test_empty_windows_with_zero_min_periods_return_identity(kind, method):
-    s = series([np.nan, np.nan, 1.])
-    w = s.rolling(2, min_periods=0) if kind == 'rolling' else s.expanding(min_periods=0)
+    s = series([None, None, 1.])
+    w = s.rolling(2, min_periods=0, min_count=0) if kind == 'rolling' else s.expanding(min_periods=0, min_count=0)
     actual = getattr(w, method)().to_list()
     if method == 'sum':
         bits_equal(actual, [0., 0., 1.])
@@ -127,9 +137,9 @@ def test_ewm_correlation_of_oppositely_scaled_columns(sign):
 @pytest.mark.parametrize('kind', ['rolling', 'expanding'])
 @pytest.mark.parametrize('method', ['mean', 'max', 'median', 'rank', 'var', 'std'])
 def test_empty_windows_without_identity_stay_missing(kind, method):
-    s = series([np.nan, np.nan])
+    s = series([None, None])
     w = s.rolling(2, min_periods=0) if kind == 'rolling' else s.expanding(min_periods=0)
-    bits_equal(getattr(w, method)().to_list(), [np.nan, np.nan])
+    assert getattr(w, method)().to_list() == [volas.NA, volas.NA]
 
 
 @pytest.mark.parametrize('values', [[np.inf, -np.inf, np.nan, 2., 4.], [np.inf, -np.inf, np.nan]])

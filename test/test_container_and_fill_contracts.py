@@ -480,10 +480,11 @@ def test_masked_scalar_cannot_name_a_series_label():
     assert str(series_error.value) == str(frame_error.value)
 
 
-def test_float_nan_fill_preserves_nullable_integer():
+def test_na_fill_preserves_nullable_integer():
     from volas import NA
 
     series = DataFrame({"x": [1, None]})["x"]
-    result = series.fillna(float("nan"))
+    result = series.fillna(NA)
     assert result.dtype == "int64"
-    assert result.to_list() == [1, NA]
+    assert result.iloc[0] == 1
+    assert result.iloc[1] is NA

@@ -104,7 +104,7 @@ mod tests {
     use super::Finiteness;
 
     #[test]
-    fn packed_finiteness_matches_the_missing_owner_for_every_ieee_class() {
+    fn packed_finiteness_tracks_the_ieee_exponent() {
         for sign in [0, 1_u64 << 63] {
             for exponent in 0..=0x7ff_u64 {
                 for mantissa in [0, 1, (1_u64 << 52) - 1] {
@@ -112,9 +112,9 @@ mod tests {
                     let mut fact = Finiteness::default();
                     assert!(fact.all_finite());
                     fact.record(value);
-                    assert_eq!(!fact.all_finite(), crate::missing::is_missing(value));
+                    assert_eq!(!fact.all_finite(), !value.is_finite());
                     fact.record(1.0);
-                    assert_eq!(!fact.all_finite(), crate::missing::is_missing(value));
+                    assert_eq!(!fact.all_finite(), !value.is_finite());
                 }
             }
         }

@@ -17,9 +17,7 @@ use crate::coerce::numpy_time_value;
 #[allow(unused_imports)]
 use crate::*;
 
-/// `volas.NA` — the singleton missing-value marker shown to users and returned by
-/// element access on a missing int/bool cell. A pure symbol: physical storage
-/// stays dtype-optimal (a float keeps `NaN`, an int/bool a validity bit).
+/// `volas.NA` is the singleton returned for missing cells of every dtype.
 #[pyclass(frozen, name = "NAType", module = "volas_rs")]
 pub(crate) struct NaType;
 
