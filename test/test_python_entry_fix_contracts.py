@@ -135,6 +135,7 @@ def test_filled_object_export_never_builds_cells_for_filled_slots(entry, source)
     # one: the export of an all-missing column holds only the output array and
     # the column's missing mask and its inverse. Measured in a fresh process by
     # the footprint, whatever the interpreter's allocator hooks.
+    from .export_peak_measurement import interval_child_env
     from .test_export_plans import INTERVAL
     from .test_series_admission_plans import _run
 
@@ -158,7 +159,7 @@ def test_filled_object_export_never_builds_cells_for_filled_slots(entry, source)
         peak = usage()[1] - base
         assert got.dtype == object and got.shape[0] == length and (got == 0).all()
         print(peak)
-    """))
+    """), env=interval_child_env())
     peak = int(out.split()[-1])
     # The output holds one pointer per slot; a second pointer per slot (a list
     # or an intermediate array of discarded cells) fails this budget.

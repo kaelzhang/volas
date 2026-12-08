@@ -14,18 +14,13 @@ import pytest
 )
 def test_default_suite_builds_and_applies_the_cap():
     # The FIFO probe checks the child's sysconf cap and refuses a field twice
-    # that size. Find the probe by test name so it can run from either source tree.
-    tests = Path(__file__).resolve().parent
-    name = "test_csv_fifo_refuses_a_field_before_retaining_it"
-    probe, = (path for path in tests.glob("test_*csv*.py")
-              if f"\ndef {name}(" in path.read_text(encoding="utf-8"))
-    env = {key: value for key, value in os.environ.items()
-           if not (key.startswith("VOLAS_") and key.endswith("_HOST_LIBRARY"))}
-    env.pop("PYTEST_ADDOPTS", None)
+    # that size.
+    root = Path(__file__).resolve().parents[1]
+    probe = "test/test_csv_datetime_admission.py::test_csv_fifo_refuses_a_field_before_retaining_it"
     result = subprocess.run(
-        [sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", f"{probe}::{name}"],
-        cwd=tests.parent,
-        env=env,
+        [sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", probe],
+        cwd=root,
+        env=os.environ.copy(),
         capture_output=True,
         text=True,
         timeout=60,

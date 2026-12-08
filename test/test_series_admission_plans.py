@@ -20,7 +20,7 @@ import textwrap
 
 import pytest
 
-from .export_peak_measurement import child_prelude
+from .export_peak_measurement import child_prelude, interval_child_env
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="needs an anonymous read-only mmap")
 
@@ -174,7 +174,7 @@ def _peak_bytes(kind: str, operation: str) -> int:
         base = begin()
         out = {operation}
         print(interval_peak_bytes(base))
-    """))
+    """), env=interval_child_env())
     return int(_measured(out))
 
 
@@ -226,7 +226,7 @@ def _export_plan_and_peak(
         base = begin()
         out = {statement}
         print(plan, interval_peak_bytes(base))
-    """), flags, env)
+    """), flags, interval_child_env(env))
     plan, peak = _measured(out).split()
     return int(plan), int(peak)
 

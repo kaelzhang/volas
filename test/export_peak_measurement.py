@@ -9,9 +9,9 @@ count its touched file pages on Linux), and keep the result alive until the
 peak is read.
 
 - macOS: the kernel's interval maximum of the physical footprint
-  (``proc_reset_footprint_interval``), after handing the memory the C allocator
-  keeps for blocks the setup freed back to the system, so the export cannot
-  reuse it unseen.
+  (``proc_reset_footprint_interval``), after allocator pressure relief.
+  Launch the child with ``interval_child_env()`` so freed medium-zone pages
+  cannot be reused invisibly to the footprint ledger.
 - Linux: ``VmHWM`` from ``/proc/self/status`` after writing ``5`` to
   ``/proc/self/clear_refs``, which resets it to the current ``VmRSS``.
 
@@ -23,11 +23,26 @@ lifetime maximum.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import ctypes
 import os
 import sys
+from typing import TypedDict
 
 _FIELD_UNITS = {"kB": 1024}
+
+
+def interval_child_env(overrides: dict[str, str] | None = None) -> dict[str, str]:
+    """Environment overrides to apply before launching a measuring child."""
+    env = dict(overrides or {})
+    if sys.platform == "darwin":
+        # Pressure relief can leave freed medium blocks resident. Writes to
+        # those pages on reuse can go uncharged even though every page of the
+        # result is resident. The large allocator releases its cached pages
+        # under pressure relief, so allocation and writes can be measured.
+        env["MallocMediumZone"] = "0"
+    return env
 
 
 class _Usage(ctypes.Structure):
@@ -55,7 +70,10 @@ def _darwin_usage() -> tuple[int, int]:
     """(current, interval maximum) physical footprint."""
     usage = _Usage()
     proc = ctypes.CDLL("/usr/lib/libproc.dylib")
-    if proc.proc_pid_rusage(os.getpid(), 4, ctypes.byref(usage)) != 0:
+    pid_rusage = getattr(proc, "proc_pid_rusage", None)
+    if pid_rusage is None:
+        raise OSError("proc_pid_rusage is unavailable")
+    if pid_rusage(os.getpid(), 4, ctypes.byref(usage)) != 0:
         raise OSError("proc_pid_rusage failed")
     return usage.f7, usage.f33  # ri_phys_footprint, ri_interval_max_phys_footprint
 
@@ -94,13 +112,22 @@ def begin_interval() -> int:
     """Reset the process's peak and return the resident baseline in bytes."""
     libc = ctypes.CDLL(None)
     if sys.platform == "darwin":
-        libc.malloc_zone_pressure_relief(None, ctypes.c_size_t(0))
+        pressure_relief = getattr(libc, "malloc_zone_pressure_relief", None)
+        if pressure_relief is None:
+            raise OSError("malloc_zone_pressure_relief is unavailable")
+        pressure_relief(None, ctypes.c_size_t(0))
         proc = ctypes.CDLL("/usr/lib/libproc.dylib")
-        if proc.proc_reset_footprint_interval(os.getpid()) != 0:
+        reset = getattr(proc, "proc_reset_footprint_interval", None)
+        if reset is None:
+            raise OSError("proc_reset_footprint_interval is unavailable")
+        if reset(os.getpid()) != 0:
             raise OSError("proc_reset_footprint_interval failed")
         return _darwin_usage()[0]
     if sys.platform.startswith("linux"):
-        libc.malloc_trim(ctypes.c_size_t(0))
+        trim = getattr(libc, "malloc_trim", None)
+        if trim is None:
+            raise OSError("malloc_trim is unavailable")
+        trim(ctypes.c_size_t(0))
         return reset_linux_peak()
     raise OSError(f"no resettable process peak on {sys.platform}")
 
@@ -112,6 +139,40 @@ def interval_peak_bytes(baseline_bytes: int) -> int:
     if sys.platform.startswith("linux"):
         return status_bytes(_status(), "VmHWM") - baseline_bytes
     raise OSError(f"no resettable process peak on {sys.platform}")
+
+
+class IntervalPeak(TypedDict, total=False):
+    peak: int
+    peak_error: str
+
+
+@contextmanager
+def measure_interval() -> Iterator[IntervalPeak]:
+    """Fill a child report while the measured result is still alive."""
+    report: IntervalPeak = {}
+    try:
+        baseline = begin_interval()
+    except OSError as error:
+        report["peak_error"] = str(error)
+        yield report
+        return
+
+    yield report
+    try:
+        report["peak"] = interval_peak_bytes(baseline)
+    except OSError as error:
+        report["peak_error"] = str(error)
+
+
+def required_interval_peak(result: dict[str, object]) -> int:
+    """Read a measured byte count or fail with the child's measurement error."""
+    import pytest
+
+    peak = result.get("peak")
+    if not isinstance(peak, int) or isinstance(peak, bool) or peak < 0:
+        reason = result.get("peak_error") or f"invalid byte count {peak!r}"
+        pytest.fail(f"Interval peak measurement unavailable: {reason}; report: {result!r}")
+    return peak
 
 
 def child_prelude() -> str:

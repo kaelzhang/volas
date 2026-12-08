@@ -7,6 +7,7 @@ import json
 import numpy as np
 import pytest
 
+from test.export_peak_measurement import interval_child_env, required_interval_peak
 from test.host_cap import run_capped
 from volas import DataFrame
 
@@ -26,7 +27,7 @@ _BODY = """
 import json
 
 import volas
-from test.export_peak_measurement import begin_interval, interval_peak_bytes
+from test.export_peak_measurement import measure_interval
 
 n = cap // 4096 + 128
 values = ["x" * 4096] + ["ab"] * (n - 1)
@@ -41,23 +42,18 @@ operations = (
 )
 for name, operation, char_bytes in operations:
     converted = None
-    try:
-        baseline = begin_interval()
-    except OSError as error:
-        print(f"Export allocation interval unavailable: {error}", flush=True)
-        baseline = None
-    try:
-        converted = operation()
-    except MemoryError as error:
-        refusal = str(error)
-    else:
-        refusal = None
-    peak = interval_peak_bytes(baseline) if baseline is not None else None
+    with measure_interval() as measurement:
+        try:
+            converted = operation()
+        except MemoryError as error:
+            refusal = str(error)
+        else:
+            refusal = None
     del converted
     print("NUMPY_TARGET_WIDTH " + json.dumps({
         "operation": name,
         "refusal": refusal,
-        "peak": peak,
+        **measurement,
         "cap": cap,
         "output": char_bytes * width * n,
     }), flush=True)
@@ -65,7 +61,7 @@ for name, operation, char_bytes in operations:
 
 
 def test_flexible_targets_refuse_before_a_trial_conversion(host_cap_library):
-    rc, stdout, stderr, peak_rss, killed = run_capped(_BODY, host_cap_library)
+    rc, stdout, stderr, peak_rss, killed = run_capped(_BODY, host_cap_library, env_overrides=interval_child_env())
     assert not killed and rc == 0, (rc, stdout, stderr, peak_rss)
     assert peak_rss < RSS_LIMIT_BYTES, peak_rss
     results = [json.loads(line[len(MARKER):]) for line in stdout.splitlines() if line.startswith(MARKER)]
@@ -73,8 +69,8 @@ def test_flexible_targets_refuse_before_a_trial_conversion(host_cap_library):
     for result in results:
         assert result["output"] > result["cap"], result
         assert result["refusal"] is not None and "physical memory" in result["refusal"], result
-        if result["peak"] is not None:
-            assert result["peak"] < result["cap"] // 2, result
+        peak = required_interval_peak(result)
+        assert peak < result["cap"] // 2, result
 
 
 def _reference(cells: list, dtype: str) -> np.ndarray:

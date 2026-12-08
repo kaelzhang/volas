@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import platform
 import shlex
 import subprocess
 import sys
@@ -98,7 +99,7 @@ def pytest_collection_modifyitems(config, items):
 @pytest.fixture(scope="session")
 def host_cap_library(tmp_path_factory: pytest.TempPathFactory) -> Path:
     if sys.platform == "darwin":
-        flags, suffix, libraries = ["-dynamiclib"], ".dylib", []
+        flags, suffix, libraries = ["-dynamiclib", "-arch", platform.machine()], ".dylib", []
     elif sys.platform.startswith("linux"):
         flags, suffix, libraries = ["-shared", "-fPIC"], ".so", ["-ldl"]
     else:
