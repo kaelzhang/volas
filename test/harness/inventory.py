@@ -32,7 +32,30 @@ SPEC_DIR = ROOT / 'crates/volas-directive/src/spec'
 PARSER_RS = ROOT / 'crates/volas-directive/src/parser.rs'
 COMPUTE_SRC = ROOT / 'crates/volas-compute/src'
 
-BASE = ('open', 'high', 'low', 'close', 'volume')
+
+@dataclass(frozen=True)
+class CommandFixture:
+    # The parser exposes positional domains. Keep the fixture names and hints in
+    # the order in which those slots appear in the public expression.
+    arguments: dict[str, int]
+    operands: tuple[str, ...]
+
+    @property
+    def series_suffix(self) -> str:
+        return '@' + ','.join(self.operands)
+
+
+COMMAND_FIXTURES = {
+    'mavp': CommandFixture(
+        arguments={'min_period': 2, 'max_period': 9, 'matype': 0},
+        operands=('close', 'periods'),
+    ),
+}
+
+
+def fixture_periods(n: int, start: int = 0) -> np.ndarray:
+    """Vary the requested period within the inventory fixture's bounds."""
+    return 3.0 + np.arange(start, start + n) % 5
 
 
 @dataclass(frozen=True)
@@ -143,26 +166,38 @@ def _args(head: str) -> tuple[ArgDomain, ...]:
     arity = _arity(head)
     filled = [''] * arity
     out = []
+    fixture = COMMAND_FIXTURES.get(head.lower())
+    hints = tuple(fixture.arguments.values()) if fixture else ()
     for i in range(arity):
         probe = filled[:i] + ['zz']
         domain = _parse_domain(_error(f"{head}:{','.join(probe)}"), i)
         given = f"{head}:{','.join(filled[:i])}" if any(filled[:i]) else head
         required = _error(given).endswith(f': argument #{i} is required')
+        arg = ArgDomain(domain.kind, domain.lo, domain.hi, domain.choices, required,
+                        hints[i] if i < len(hints) else None)
         if required:
-            filled[i] = sample_value(domain, 5)
-        out.append(ArgDomain(domain.kind, domain.lo, domain.hi, domain.choices, required))
+            filled[i] = sample_value(arg, 5)
+        out.append(arg)
     return tuple(out)
 
 
-def default_form(head: str, args: tuple[ArgDomain, ...], *, mavp_periods: str = 'open') -> str:
-    """``head`` with the required scalar arguments and fixture operands supplied."""
-    last = max((i for i, a in enumerate(args) if a.required), default=-1)
-    vals = [sample_value(a, 5) if a.required else '' for a in args[:last + 1]]
+def fixture_form(head: str, args: tuple[ArgDomain, ...] | None = None, **overrides: int) -> str:
+    """Supply required scalars and operands, with optional named fixture arguments."""
+    fixture = COMMAND_FIXTURES.get(head.lower())
+    names = tuple(fixture.arguments) if fixture else ()
+    if unknown := overrides.keys() - names:
+        raise TypeError(f'{head}: unknown fixture arguments {sorted(unknown)}')
+    if args is None:
+        args = _args(head)
+    given = {i: sample_value(arg, 5) for i, arg in enumerate(args) if arg.required}
+    given.update({i: str(overrides[name]) for i, name in enumerate(names) if name in overrides})
+    vals = [given.get(i, '') for i in range(max(given, default=-1) + 1)]
     form = f"{head}:{','.join(vals)}" if vals else head
+    if fixture:
+        return form + fixture.series_suffix
     error = _error(form)
     if error.endswith(': series argument #1 is required'):
-        second = mavp_periods if head.lower() == 'mavp' else 'open'
-        return form + f'@close,{second}'
+        return form + '@close,open'
     if head.lower() == 'repeat' and error.endswith(': series argument #0 is required'):
         return form + '@(close > open)'
     return form
@@ -189,7 +224,7 @@ def _fixture() -> volas.DataFrame:
     o = c + 0.4 * rng.standard_normal(80)
     return volas.DataFrame({'open': o, 'high': np.maximum(o, c) + rng.uniform(0.1, 1.5, 80),
                             'low': np.minimum(o, c) - rng.uniform(0.1, 1.5, 80), 'close': c,
-                            'volume': rng.uniform(1, 100, 80)})
+                            'volume': rng.uniform(1, 100, 80), 'periods': fixture_periods(80)})
 
 
 @functools.cache
@@ -206,7 +241,7 @@ def lines() -> tuple[Line, ...]:
         if cmd == 'style':
             candidates += [f'style.{p}' for p in patterns]
         for head in candidates:
-            canon = _stringify(default_form(head, _args(head)))
+            canon = _stringify(fixture_form(head, _args(head)))
             if canon is None:
                 continue
             key = canon.split(':')[0].split('@')[0]
@@ -216,7 +251,7 @@ def lines() -> tuple[Line, ...]:
     for key, spellings in sorted(heads.items()):
         head = key
         args = _args(head)
-        complete = default_form(head, args)
+        complete = fixture_form(head, args)
         form, at, operands = complete.partition('@')
         suffix = at + operands
         line = Line(head=head, canonical=_stringify(complete) or complete,
@@ -339,7 +374,7 @@ def unbounded_memory() -> frozenset[str]:
     lookback behind (recursive / cumulative / positional): a large jump early in the
     fixture changes their output after the warm-up of a cut at that row."""
     base = _fixture()
-    cols = {c: np.asarray(base[c], float).copy() for c in BASE}
+    cols = {c: np.asarray(base[c], float).copy() for c in base.columns}
     for c in ('open', 'high', 'low', 'close'):
         cols[c][3] *= 1.5
     cols['volume'][3] *= 7

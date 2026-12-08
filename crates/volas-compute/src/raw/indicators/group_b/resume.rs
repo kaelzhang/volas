@@ -5,8 +5,10 @@
 
 use crate::guard::{ring_push, state_after, Slide};
 use crate::missing;
-use crate::raw::indicators::{read_wma_state, wma_initial, wma_row, MaStage, WMA_STATE};
+use crate::raw::indicators::{read_wma_state, wma_initial, wma_row, FiniteComposition, WMA_STATE};
 use crate::raw::kernels::{self, SMA_STATE};
+use crate::window::scratch::QuotientRecovery;
+use volas_core::materialization::AdmittedWorkspace;
 
 /// The 4-bar symmetric weighted average of `x` at `i`, weights `[1, 2, 2, 1] / 6`
 /// (NaN until 3 prior bars exist).
@@ -43,34 +45,6 @@ pub(super) fn swma4_wide(rows: [f64; 4]) -> f64 {
     } else {
         swma4_mean(rows, f64::is_finite)
     }
-}
-
-/// DKX's midpoint `(3·C + L + O + H) / 6` at `i`.
-#[inline]
-pub(super) fn dkx_mid(open: &[f64], high: &[f64], low: &[f64], close: &[f64], i: usize) -> f64 {
-    let prices = dkx_prices(open, high, low, close, i);
-    let value = dkx_mean(prices);
-    // finite prices whose weighted sum overflows: weighted scaled into range
-    if value.is_finite() { value } else { dkx_mid_wide(prices) }
-}
-
-/// The prices `[C, L, O, H]` of [`dkx_mid`] at `i`.
-#[inline(always)]
-pub(super) fn dkx_prices(open: &[f64], high: &[f64], low: &[f64], close: &[f64], i: usize) -> [f64; 4] {
-    [close[i], low[i], open[i], high[i]]
-}
-
-/// [`dkx_mid`] of its prices in plain arithmetic.
-#[inline(always)]
-pub(super) fn dkx_mean([c, l, o, h]: [f64; 4]) -> f64 {
-    (3.0 * c + l + o + h) / 6.0
-}
-
-/// [`dkx_mid`] of prices whose plain value is not finite.
-#[cold]
-#[inline(never)]
-pub(super) fn dkx_mid_wide(prices: [f64; 4]) -> f64 {
-    volas_numeric::algebra::recover_weighted_mean(prices, [3., 1., 1., 1.], 6, |rows| volas_numeric::scale::widened(rows, 1, dkx_mean))
 }
 
 /// WVAD's per-bar term `(C − O) / (H − L) · V`, with a no-flow bar at
@@ -154,7 +128,15 @@ pub fn coppock_step(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    coppock_row::<false>(close, w, [roc_long, roc_short], row, state, next, &mut None, 0).ok().flatten()
+    coppock_step_in(close, w, roc_long, roc_short, row, state, next, None, 0).ok().flatten()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn coppock_step_in(
+    close: &[f64], w: usize, roc_long: usize, roc_short: usize, row: usize,
+    state: &[f64], next: &mut [f64], workspace: Option<&AdmittedWorkspace>, resident: u128,
+) -> volas_core::Result<Option<f64>> {
+    coppock_row::<false>(close, w, [roc_long, roc_short], row, state, next, &mut None, workspace, resident)
 }
 
 #[doc(hidden)]
@@ -163,7 +145,7 @@ pub const COPPOCK_STATE_WORDS: usize = WMA_STATE;
 #[allow(clippy::too_many_arguments)]
 pub(super) fn coppock_row<const COMPLETE: bool>(
     close: &[f64], w: usize, lags: [usize; 2], row: usize, state: &[f64], next: &mut [f64],
-    recovery: &mut Option<volas_numeric::window::SlidingQuotientSum<true>>, live: u128,
+    recovery: &mut Option<QuotientRecovery<true>>, workspace: Option<&AdmittedWorkspace>, live: u128,
 ) -> volas_core::Result<Option<f64>> {
     if w == 0 || row >= close.len() || state.len() != WMA_STATE || next.len() != WMA_STATE {
         return Ok(None);
@@ -177,7 +159,7 @@ pub(super) fn coppock_row<const COMPLETE: bool>(
     let Some(value) = wma_row(w, row, &sum, state, &mut staged) else { return Ok(None); };
     let first = long.max(short).saturating_add(w - 1);
     let value = if value.is_finite() || row < first { value } else {
-        super::coppock_recover(close, w, lags, row, recovery, live)?
+        super::coppock_recover(close, w, lags, row, recovery, workspace, live)?
     };
     next.copy_from_slice(&staged);
     Ok(Some(value))
@@ -264,54 +246,30 @@ pub(super) fn relative_vigor_row[const BOUNDED: bool]::[BOUNDED](
 }
 }
 
-/// The length of [`super::dkx`]'s state (its WMA), plus with `ma` (the period of
-/// [`super::dkx_ma`]) its SMA and the last `ma` DKX values that SMA reads.
+/// Width of the finite DKX projection checkpoint.
 #[doc(hidden)]
 pub fn dkx_state_len(ma: Option<usize>) -> usize {
-    ma.map_or(WMA_STATE, |m| (WMA_STATE + SMA_STATE).saturating_add(m))
+    FiniteComposition::dkx(ma).map_or(0, |operator| operator.state_words())
 }
 
-pub(super) fn dkx_value(
-    [open, high, low, close]: [&[f64]; 4], row: usize, ma: Option<usize>,
-) -> f64 {
-    let outer = ma.unwrap_or(1);
-    if outer == 0 { return f64::NAN; }
-    let Some(start) = (row + 1).checked_sub(outer).and_then(|j| j.checked_sub(19)) else {
-        return f64::NAN;
-    };
-    super::super::trend::finite_linear::project(
-        (start..=row).enumerate().flat_map(|(k, j)| {
-            let first = (k + 1).saturating_sub(outer);
-            let last = k.min(19);
-            let weight = (last - first + 1) as f64 * (first + last + 2) as f64 * 0.5;
-            dkx_prices(open, high, low, close, j).into_iter().zip([3.0, 1.0, 1.0, 1.0])
-                .map(move |(value, factor)| (value, weight * factor))
-        }),
-        6.0 * 210.0 * outer as f64,
-    )
-}
-
-/// [`super::dkx`] (or with `ma`, [`super::dkx_ma`])'s state after the rows.
+/// [`super::dkx`]'s state after the rows.
 pub fn dkx_state(
     open: &[f64],
     high: &[f64],
     low: &[f64],
     close: &[f64],
     ma: Option<usize>,
-    origin: usize,
+    _origin: usize,
 ) -> Option<Vec<f64>> {
-    if !crate::missing::same_len(&[open, high, low, close]) { return None; }
-    let mut init = wma_initial();
-    if let Some(m) = ma {
-        init.extend(MaStage::new(m, 0)?.chained_initial(close.len(), origin)?);
+    if !crate::missing::same_len(&[open, high, low, close])
+        || ma.is_some_and(|period| period == 0 || period > close.len())
+    {
+        return None;
     }
-    state_after(init, close.len(), |row, prev, next| {
-        dkx_step(open, high, low, close, ma, row, prev, next)
-    })
+    FiniteComposition::dkx(ma)?.capture(close.len(), |slot, row| [close, low, open, high][slot].get(row).copied())
 }
 
-/// One row of [`super::dkx`] (or with `ma`, [`super::dkx_ma`]) at `row`, from `state`
-/// into `next`.
+/// One row of [`super::dkx`] (or with `ma`, [`super::dkx_ma`]) at `row`, from `state` into `next`.
 #[allow(clippy::too_many_arguments)]
 pub fn dkx_step(
     open: &[f64],
@@ -323,20 +281,14 @@ pub fn dkx_step(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if !crate::missing::same_len(&[open, high, low, close]) { return None; }
-    if row >= close.len() || state.len() != dkx_state_len(ma) || next.len() != state.len() {
-        return None;
+    if !crate::missing::same_len(&[open, high, low, close]) || row >= close.len() { return None; }
+    let operator = FiniteComposition::dkx(ma)?;
+    let at = |slot: usize, row| [close, low, open, high][slot].get(row).copied();
+    if row == 0 && state.len() == operator.state_words() && state.iter().all(|&word| word == 0.0) {
+        operator.seed(row, at, next).ok().flatten()
+    } else {
+        operator.slice_step(row, at, state, next)
     }
-    let mid = |j: usize| dkx_mid(open, high, low, close, j);
-    let (n_wma, n_rest) = next.split_at_mut(WMA_STATE);
-    let mut staged = [0.0; WMA_STATE];
-    let dkx = wma_row(20, row, &mid, &state[..WMA_STATE], &mut staged)?;
-    if let Some(m) = ma {
-        MaStage::new(m, 0)?.step_chained(row, dkx_value([open, high, low, close], row, None), &state[WMA_STATE..], n_rest)?;
-    }
-    let value = if row + 1 < 20 { dkx } else { dkx_value([open, high, low, close], row, ma) };
-    n_wma.copy_from_slice(&staged);
-    Some(value)
 }
 
 /// [`super::wvad`]'s state after the rows: its rolling sum's.
@@ -389,7 +341,15 @@ pub fn vr_state(close: &[f64], volume: &[f64], n: usize, origin: usize) -> Optio
 
 /// One row of [`super::vr`] at `row`, from `state` into `next`.
 pub fn vr_step(close: &[f64], volume: &[f64], n: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    vr_row::<false>(close, volume, n, row, state, next, &mut None, 0).ok().flatten()
+    vr_step_in(close, volume, n, row, state, next, None, 0).ok().flatten()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn vr_step_in(
+    close: &[f64], volume: &[f64], n: usize, row: usize, state: &[f64], next: &mut [f64],
+    workspace: Option<&AdmittedWorkspace>, resident: u128,
+) -> volas_core::Result<Option<f64>> {
+    vr_row::<false>(close, volume, n, row, state, next, &mut None, workspace, resident)
 }
 
 #[doc(hidden)]
@@ -399,7 +359,7 @@ volas_numeric::fma_dispatch! {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn vr_row[const COMPLETE: bool]::[COMPLETE](
     close: &[f64], volume: &[f64], n: usize, row: usize, state: &[f64], next: &mut [f64],
-    wide: &mut Option<[volas_numeric::window::SlidingWideSum; 2]>, live: u128,
+    wide: &mut Option<[volas_numeric::window::SlidingWideSum; 2]>, workspace: Option<&AdmittedWorkspace>, live: u128,
 ) -> volas_core::Result<Option<f64>> {
     if close.len() != volume.len() { return Ok(None); }
     const S: usize = SMA_STATE;
@@ -408,14 +368,20 @@ pub(super) fn vr_row[const COMPLETE: bool]::[COMPLETE](
     }
     let mut staged = [0.0; 3 * S];
     let mut means = [0.0; 3];
+    let sma_live = live + wide.as_ref().map_or(0, |rings| {
+        rings.iter().map(|ring| ring.storage_bytes() as u128).sum::<u128>()
+    });
     for (k, mean) in means.iter_mut().enumerate() {
         let term = |j: usize| vr_volumes::<COMPLETE>(close, volume, j)[k];
-        let Some(value) = kernels::sma_internal_step(n, row, term, &state[k * S..(k + 1) * S], &mut staged[k * S..(k + 1) * S]) else {
+        let Some(slide) = Slide::<1>::from_state(&state[k * S..(k + 1) * S]) else {
             return Ok(None);
         };
+        let Some(value) = slide.try_sma_internal_step(
+            n, row, term, &mut staged[k * S..(k + 1) * S], workspace, sma_live,
+        )? else { return Ok(None); };
         *mean = value;
     }
-    let value = super::vr_of(means, n, row, close, volume, wide, live)?;
+    let value = super::vr_of(means, n, row, close, volume, wide, workspace, live)?;
     next.copy_from_slice(&staged);
     Ok(Some(value))
 }
@@ -434,9 +400,7 @@ pub fn relative_vigor_state_admits(n: usize, signal: bool, state: &[f64]) -> boo
 }
 #[doc(hidden)]
 pub fn dkx_state_admits(ma: Option<usize>, state: &[f64]) -> bool {
-    state.len() == dkx_state_len(ma)
-        && read_wma_state(20, &state[..WMA_STATE]).is_some()
-        && ma.is_none_or(|m| MaStage::new(m, 0).is_some_and(|s| s.admits_chained(&state[WMA_STATE..])))
+    FiniteComposition::dkx(ma).is_some_and(|operator| operator.admits(state))
 }
 #[doc(hidden)]
 pub fn wvad_state_admits(n: usize, state: &[f64]) -> bool {

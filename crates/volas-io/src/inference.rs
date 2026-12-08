@@ -86,6 +86,8 @@ fn classify(cells: &StrBuffer, na: &HashSet<String>, live: &mut Live) -> (Candid
     let mut missing = false;
     let mut dropped_bytes = 0;
     for (i, cell) in cells.iter().enumerate() {
+        #[cfg(test)]
+        tests::phase(tests::Phase::Classifying(i));
         // Missing markers match raw tokens. Only present numbers and booleans are trimmed.
         if na.contains(cell) {
             missing = true;
@@ -97,7 +99,7 @@ fn classify(cells: &StrBuffer, na: &HashSet<String>, live: &mut Live) -> (Candid
         candidate = match candidate {
             Candidate::Pending | Candidate::Int { .. } => {
                 let prefix_exact = !matches!(candidate, Candidate::Int { float_exact: false, .. });
-                if let Ok(value) = token.parse::<i64>() {
+                if let Some(value) = parse_integer(token) {
                     let mut values = match candidate {
                         Candidate::Int { values, .. } => values,
                         _ => candidate_values(live, n, i, 0, "CSV integer values"),
@@ -151,9 +153,17 @@ fn boolean_token(t: &str) -> Option<bool> {
     }
 }
 
+fn parse_integer(token: &str) -> Option<i64> {
+    #[cfg(test)]
+    tests::record(tests::Numeric::Integer, token);
+    token.parse().ok()
+}
+
 /// Integer literals must agree with the float's exact decimal expansion.
 /// Decimal and exponent literals use float precision, and only NA tokens are missing.
 pub(super) fn parse_float(t: &str) -> Option<f64> {
+    #[cfg(test)]
+    tests::record(tests::Numeric::Float, t);
     let x = t.parse::<f64>().ok().filter(|x| !x.is_nan())?;
     let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
     if !digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -189,6 +199,8 @@ pub(super) fn infer_column_in_budget(
     // A refused candidate retains its error while classification continues.
     // Text can still use the original buffer within the same budget.
     let (candidate, missing, dropped_bytes) = classify(&cells, na, live);
+    #[cfg(test)]
+    tests::phase(tests::Phase::Materializing);
     let column = match candidate {
         Candidate::Int { values, .. } => {
             let values = values?;
@@ -230,4 +242,83 @@ pub(super) fn infer_column_in_budget(
     drop(cells);
     live.release(raw_bytes);
     Ok(column)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use crate::{build_na_set, infer_column, ReadCsvOptions};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Phase {
+        Classifying(usize),
+        Materializing,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Numeric {
+        Integer,
+        Float,
+    }
+
+    struct Trace {
+        phase: Phase,
+        calls: Vec<(Phase, Numeric, String)>,
+    }
+
+    thread_local! {
+        static TRACE: RefCell<Option<Trace>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn phase(phase: Phase) {
+        TRACE.with_borrow_mut(|trace| {
+            if let Some(trace) = trace {
+                trace.phase = phase;
+            }
+        });
+    }
+
+    pub(super) fn record(candidate: Numeric, token: &str) {
+        TRACE.with_borrow_mut(|trace| {
+            if let Some(trace) = trace {
+                trace.calls.push((trace.phase, candidate, token.to_owned()));
+            }
+        });
+    }
+
+    #[test]
+    fn winning_numeric_cells_are_not_reparsed() {
+        use Numeric::{Float, Integer};
+        use Phase::Classifying;
+
+        let na = build_na_set(&ReadCsvOptions::default());
+        for (cells, expected_dtype, expected_calls) in [
+            (
+                ["NA", "-9223372036854775808", "7", "-0"],
+                volas_core::DType::I64,
+                vec![(1, Integer, "-9223372036854775808"), (2, Integer, "7"), (3, Integer, "-0")],
+            ),
+            (
+                ["-000", "NA", " 1e3 ", "18446744073709551616"],
+                volas_core::DType::F64,
+                vec![(0, Integer, "-000"), (2, Integer, "1e3"), (2, Float, "1e3"), (3, Float, "18446744073709551616")],
+            ),
+            (
+                ["NA", "1.25", "+inf", "-0.0"],
+                volas_core::DType::F64,
+                vec![(1, Integer, "1.25"), (1, Float, "1.25"), (2, Float, "+inf"), (3, Float, "-0.0")],
+            ),
+        ] {
+            TRACE.with(|trace| {
+                assert!(trace.replace(Some(Trace { phase: Phase::Materializing, calls: Vec::new() })).is_none());
+            });
+            let column = infer_column(cells.into_iter().collect(), &na);
+            let trace = TRACE.with(|trace| trace.take().unwrap());
+            assert_eq!(column.unwrap().dtype(), expected_dtype);
+            let calls = trace.calls.iter().map(|(phase, candidate, token)| (*phase, *candidate, token.as_str()));
+            let expected = expected_calls.iter().map(|&(row, candidate, token)| (Classifying(row), candidate, token));
+            assert!(calls.eq(expected), "{cells:?}: {:?}", trace.calls);
+        }
+    }
 }

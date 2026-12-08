@@ -21,7 +21,9 @@ import pyarrow as pa
 import pytest
 
 import volas
-from test.export_peak_measurement import child_prelude, reset_linux_peak, status_bytes
+from test.export_peak_measurement import (
+    child_prelude, interval_child_env, required_interval_peak, reset_linux_peak, status_bytes,
+)
 from test.host_cap import run_capped
 from test.test_series_admission_plans import _run, within_plan
 
@@ -47,7 +49,7 @@ def _plan_and_peak(
             raise SystemExit(0)
         out = [run() for _ in range({repeats})]
         print(json.dumps([plan, interval_peak_bytes(base) // {repeats}]))
-    """))
+    """), env=interval_child_env())
     if out.startswith("UNMEASURED"):
         return None
     plan, peak = json.loads(out.splitlines()[-1])
@@ -104,30 +106,28 @@ def test_narrow_text_export_models_the_actual_boxing_stage(target, host_cap_libr
     # boxed conversion whose output alone fits is refused, by its boxes,
     # before anything is allocated. The text is borrowed, so only the export
     # is admitted.
-    rc, stdout, stderr, peak_rss, killed = run_capped(child_prelude() + textwrap.dedent(f"""
+    rc, stdout, stderr, peak_rss, killed = run_capped(textwrap.dedent(f"""
         import json, numpy as np, pyarrow as pa
+        from test.export_peak_measurement import measure_interval
+
         {textwrap.indent(_narrow_setup('cap // 1024', False), '        ').lstrip()}
         kw = {kwargs}
         plan = s._export_plan({export!r}, **kw)
-        try:
-            baseline = begin_interval()
-        except OSError:
-            baseline = None
-        try:
-            out = s.to_numpy(**kw)
-            refusal = None
-        except MemoryError as error:
-            refusal = str(error)
-        peak = interval_peak_bytes(baseline) if baseline is not None else None
-        print("NARROW " + json.dumps({{"plan": plan, "refusal": refusal, "peak": peak, "rows": rows, "cap": cap}}))
-    """), host_cap_library)
+        with measure_interval() as measurement:
+            try:
+                out = s.to_numpy(**kw)
+                refusal = None
+            except MemoryError as error:
+                refusal = str(error)
+        print("NARROW " + json.dumps({{"plan": plan, "refusal": refusal, **measurement, "rows": rows, "cap": cap}}))
+    """), host_cap_library, env_overrides=interval_child_env())
     assert not killed and rc == 0, (rc, stdout, stderr, peak_rss)
     result = json.loads(next(line for line in stdout.splitlines() if line.startswith("NARROW "))[len("NARROW "):])
     cap = result["cap"]
+    peak = required_interval_peak(result)
     if boxed:
         assert result["plan"] > cap and result["refusal"] is not None, result
-        if result["peak"] is not None:
-            assert result["peak"] < cap // 4, result
+        assert peak < cap // 4, result
     else:
         assert result["plan"] <= cap and result["refusal"] is None, result
 
@@ -286,13 +286,40 @@ def test_linux_peak_ignores_earlier_allocations():
         peak = interval_peak_bytes(base)
         print(json.dumps(peak))
         small.close()
-    """))
+    """), env=interval_child_env())
     if out.startswith("UNMEASURED"):
         pytest.skip(f"unmeasured platform configuration: {out.strip()}")
     peak = json.loads(out.splitlines()[-1])
     # The 16 MiB buffer, plus the bytes object written into it; never the
     # 256 MiB (the buffer and its bytes) freed before the interval.
     assert 16 << 20 <= peak < 64 << 20, peak
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="exercises the macOS allocator")
+def test_darwin_peak_counts_pages_reused_after_reset():
+    out = _run(child_prelude() + textwrap.dedent("""
+        import ctypes as c
+
+        libc = c.CDLL(None)
+        libc.malloc.argtypes = (c.c_size_t,)
+        libc.malloc.restype = c.c_void_p
+        libc.free.argtypes = (c.c_void_p,)
+        size = 8_000_000
+        warm = libc.malloc(size)
+        assert warm
+        # Leave resident pages in the freed allocation without touching its
+        # entire range, as can happen during input setup.
+        c.memset(warm, 23, size // 8)
+        libc.free(warm)
+        base = begin_interval()
+        output = libc.malloc(size)
+        assert output
+        c.memset(output, 0, size)
+        print(size, interval_peak_bytes(base))
+        libc.free(output)
+    """), env=interval_child_env())
+    size, peak = map(int, out.split())
+    assert within_plan(peak, size), (size, peak, peak / size)
 
 
 def test_precision_matrix_includes_narrow_types():

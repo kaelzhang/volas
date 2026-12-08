@@ -112,6 +112,26 @@ impl OutBuf {
         }
     }
 
+    /// Reuse output already reserved and initialized by the pass sink.
+    #[inline]
+    pub(crate) fn from_initialized(v: Vec<f64>, _warm: usize) -> Self {
+        let n = v.len();
+        #[cfg(debug_assertions)]
+        let (mut v, warm) = (v, _warm.min(n));
+        #[cfg(debug_assertions)]
+        v[warm..].fill(POISON);
+        Self { v, n, #[cfg(debug_assertions)] warm }
+    }
+
+    /// A writable span within the extent fixed when the output was reserved.
+    #[inline]
+    pub(crate) fn writable(&mut self, range: std::ops::Range<usize>) -> &mut [std::mem::MaybeUninit<f64>] {
+        // SAFETY: the allocation owns n aligned slots, and MaybeUninit permits
+        // addressing the unwritten portion. The returned borrow is exclusive.
+        let words = unsafe { std::slice::from_raw_parts_mut(self.v.as_mut_ptr().cast(), self.n) };
+        &mut words[range]
+    }
+
     /// Write valid slot `i` (`warm <= i < n`) exactly once — a raw store: no bounds
     /// check and no `&mut` to uninitialised memory.
     ///

@@ -14,7 +14,8 @@ use crate::exact::{Csum, shift_row, spread};
 use crate::exact::{shifted_terms, square_terms, try_comoment};
 use crate::ieee::shift;
 use crate::wide::{Wide, WideExpansion, WideSum};
-use crate::partials::{ordinary, try_box};
+use crate::partials::ordinary;
+use crate::exact::RecoveryBox;
 use crate::{SpillBudget, SpillExhausted};
 
 use super::{
@@ -267,7 +268,7 @@ impl AnchoredVariance {
 
 enum VarMode<'a> {
     Scaled { exp: i32, sums: [Csum; 3] },
-    Wide { sum: Box<WideExpansion<'a>>, sq: Box<WideExpansion<'a>> },
+    Wide { sum: RecoveryBox<'a, WideExpansion<'a>>, sq: RecoveryBox<'a, WideExpansion<'a>> },
 }
 
 /// Amortized O(n) sliding exact `(Σx, Σx²)` for variance, std, sem and mean+std.
@@ -438,8 +439,12 @@ impl<'a> UnanchoredVariance<'a> {
         }
         sum.compress();
         sq.compress();
+        let mode = VarMode::Wide {
+            sum: RecoveryBox::try_new(sum, self.budget)?,
+            sq: RecoveryBox::try_new(sq, self.budget)?,
+        };
         self.count = count;
-        self.mode = VarMode::Wide { sum: try_box(sum)?, sq: try_box(sq)? };
+        self.mode = mode;
         self.seg_end = if window == usize::MAX { n } else { segment_end(i, window, n) };
         self.next_row = i + 1;
         Ok(())

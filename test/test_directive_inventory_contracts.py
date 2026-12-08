@@ -5,7 +5,7 @@ import volas
 import volas_rs
 from test.exact import assert_exact
 from test.harness.inventory import _fixture, executable_lines
-from test.test_missing_rows import BASE, _production_lines
+from test.test_missing_rows import _production_lines
 
 
 @pytest.mark.parametrize('close,last', [([2.0] * 5, 1.0), ([1.0, 2.0, 4.0, 4.0, 2.0], 0.6)])
@@ -39,7 +39,7 @@ def test_directive_inventory_covers_every_registered_command(inventory):
 @pytest.mark.parametrize('head,suffix', [
     ('beta', '@close,open'),
     ('correl', '@close,open'),
-    ('mavp', '@close,open'),
+    ('mavp', '@close,periods'),
     ('repeat', '@(close > open)'),
 ])
 def test_inventory_explicit_operands_execute_with_the_required_kind(inventory, head, suffix):
@@ -47,9 +47,6 @@ def test_inventory_explicit_operands_execute_with_the_required_kind(inventory, h
     assert head in by_head
     line = by_head[head]
     fixture = _fixture()
-    if inventory is _production_lines and head == 'mavp':
-        suffix = '@close,periods'
-        fixture['periods'] = BASE['periods'][:len(fixture)]
     assert '@' not in line.form
     assert line.series_suffix == suffix
 

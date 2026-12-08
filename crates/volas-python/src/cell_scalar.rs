@@ -472,7 +472,7 @@ pub(crate) fn normalize_numpy_scalar<'py>(
             crate::coerce::ndarray_method(array.as_any(), "item", &[], None)
         }
         // refused above, before the mask was read
-        NumpyKind::Complex | NumpyKind::Duration | NumpyKind::Binary => {
+        NumpyKind::Complex | NumpyKind::Duration | NumpyKind::Bytes | NumpyKind::Void => {
             Err(kind.no_dtype().map_or_else(crate::coerce::column_value_error, |no| no.error()))
         }
         NumpyKind::Signed | NumpyKind::Unsigned | NumpyKind::Float | NumpyKind::Instant => {

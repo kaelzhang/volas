@@ -435,7 +435,7 @@ pub(crate) fn explicit_export<'py>(
     frame: bool,
 ) -> PyResult<ExplicitExport<'py>> {
     let requested = py.import("numpy")?.call_method1("dtype", (dtype,))?.cast_into::<PyArrayDescr>()?;
-    let target = ExportTarget::of(&requested);
+    let target = ExportTarget::of(&requested)?;
     if frame && matches!(target, ExportTarget::Float | ExportTarget::Integer | ExportTarget::Bool | ExportTarget::Temporal)
         && cols.iter().any(|c| matches!(c.view(), ColumnView::Str(..)))
     {
@@ -582,6 +582,15 @@ fn converted_to_numpy<'py>(
     let output = build.matrix(py, resolved, shape)?;
     let rows = PySlice::new(py, 0, height as isize, 1);
     for (j, ((col, &route), write)) in cols.iter().zip(routes).zip(writes).enumerate() {
+        let text_written = if let (Some(text), ColumnView::Str(cells, valid)) = (write, col.view()) {
+            text.write(&output, cells, valid, j, cols.len())?;
+            if !route.masked {
+                continue;
+            }
+            true
+        } else {
+            false
+        };
         let destination = if frame { output.get_item((&rows, j))? } else { output.clone() };
         let missing = || match na_value {
             Some(value) => Ok(value.clone()),
@@ -594,29 +603,25 @@ fn converted_to_numpy<'py>(
         // Each column releases its mask, source and converted cells before the
         // next one begins: the working set its plan lists.
         let mask = route.masked.then(|| build.mask(py, col)).transpose()?;
-        match (write, col.view()) {
-            (Some(text), ColumnView::Str(cells, valid)) => {
-                text.write(&output, cells, valid, j, cols.len())?;
-                if let Some(mask) = mask {
-                    set_numpy_missing(&destination, &mask, &missing()?)?;
-                }
+        if text_written {
+            if let Some(mask) = mask {
+                set_numpy_missing(&destination, &mask, &missing()?)?;
             }
-            _ => {
-                let converted = {
-                    let source = column_values(py, build, col, route)?;
-                    build.cast(&source, resolved)?
-                };
-                match mask {
-                    Some(mask) => {
-                        set_numpy_missing(&destination, &mask, &missing()?)?;
-                        for bit in mask.cast::<PyArray1<bool>>()?.readwrite().as_slice_mut()? {
-                            *bit = !*bit;
-                        }
-                        destination.set_item(mask, converted)?;
-                    }
-                    None => destination.set_item(&rows, converted)?,
+            continue;
+        }
+        let converted = {
+            let source = column_values(py, build, col, route)?;
+            build.cast(&source, resolved)?
+        };
+        match mask {
+            Some(mask) => {
+                set_numpy_missing(&destination, &mask, &missing()?)?;
+                for bit in mask.cast::<PyArray1<bool>>()?.readwrite().as_slice_mut()? {
+                    *bit = !*bit;
                 }
+                destination.set_item(mask, converted)?;
             }
+            None => destination.set_item(&rows, converted)?,
         }
     }
     Ok(output)

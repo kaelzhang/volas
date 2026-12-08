@@ -8,8 +8,8 @@ use volas_core::{DataFrame, Replay};
 
 use crate::operands::Frame;
 use crate::types::{Ast, Node};
+use crate::exec_resume::history;
 use crate::exec_resume::plan::{AnchorSchedule, DirectiveExecPlan, ExecMode};
-use volas_core::materialization::MemoryBudget;
 
 /// Whether a bound node reads only its frame's default series.
 pub fn uses_default_series(node: &Ast) -> bool {
@@ -113,7 +113,7 @@ pub(crate) fn stage_states_at(frame: &DataFrame, name: &str, end: usize) -> vola
             return Ok(None);
         }
         if let Some(cp) = nearest.as_ref().filter(|cp| cp.state.is_none()) {
-            return Ok(crate::exec_resume::history::replay_raw_states(&history.rows, node, cp, last, end > 1)?
+            return Ok(crate::exec_resume::history::replay_raw_states(Frame::from(history.rows.as_ref()), node, cp, last, end > 1)?
                 .map(|words| (words, Vec::new())));
         }
         let (before, mut anchors) = if end > 1 {
@@ -147,14 +147,19 @@ pub fn stage_checkpoint_at(frame: &DataFrame, name: &str, at: usize) -> volas_co
     replayed(frame, name, |history| history.stage_at(at))
 }
 
+pub(crate) fn stage_checkpoint_at_in(
+    frame: &DataFrame, name: &str, rows: Frame<'_>, at: usize,
+) -> volas_core::Result<Option<(volas_core::Checkpoint, Vec<volas_core::Checkpoint>)>> {
+    let Some(history) = History::for_column(frame, name) else { return Ok(None); };
+    let Some(ready) = history.over_rows(Cow::Borrowed(rows.data())) else { return Ok(None); };
+    ready.stage_at_in(rows, at)
+}
+
 /// `f` over the history of recursive cached column `name` as `frame` holds it, ready to
 /// replay ([`Replayed`]); `Ok(None)` when the frame holds neither its start nor a checkpoint.
 fn replayed<R>(frame: &DataFrame, name: &str, f: impl FnOnce(&Replayed<'_>) -> volas_core::Result<Option<R>>) -> volas_core::Result<Option<R>> {
-    let Some(node) = frame.computed_directive(name).and_then(|d| d.downcast_ref::<Ast>()) else { return Ok(None); };
-    let df = frame;
-    let Some(since) = frame.computed_since(name) else { return Ok(None); };
-    let Some(anchors) = frame.computed_anchors_ref(name) else { return Ok(None); };
-    let Some(ready) = History { df, node, name, frame, since, anchors }.over_lead()? else { return Ok(None); };
+    let Some(history) = History::for_column(frame, name) else { return Ok(None); };
+    let Some(ready) = history.over_lead()? else { return Ok(None); };
     f(&ready)
 }
 
@@ -182,18 +187,29 @@ struct Replayed<'a> {
 }
 
 impl<'a> History<'a> {
+    fn for_column(frame: &'a DataFrame, name: &'a str) -> Option<Self> {
+        let node = frame.computed_directive(name)?.downcast_ref::<Ast>()?;
+        let since = frame.computed_since(name)?;
+        let anchors = frame.computed_anchors_ref(name)?;
+        Some(Self { df: frame, node, name, frame, since, anchors })
+    }
+
     /// This history ready to replay; `Ok(None)` when the frame holds neither its start (in
     /// its rows or its lead's) nor a checkpoint of it.
     fn over_lead(self) -> volas_core::Result<Option<Replayed<'a>>> {
-        let kept = self.frame.computed_checkpoint_ref(self.name);
         let rows = match self.frame.lead_rows() {
             0 => std::borrow::Cow::Borrowed(self.df),
             lead => std::borrow::Cow::Owned(self.frame.led(self.df, lead)?),
         };
+        Ok(self.over_rows(rows))
+    }
+
+    fn over_rows(self, rows: Cow<'a, DataFrame>) -> Option<Replayed<'a>> {
+        let kept = self.frame.computed_checkpoint_ref(self.name);
         if kept.is_none() && self.since < rows.origin() {
-            return Ok(None);
+            return None;
         }
-        Ok(Some(Replayed { history: self, rows, kept }))
+        Some(Replayed { history: self, rows, kept })
     }
 }
 
@@ -230,6 +246,10 @@ impl Replayed<'_> {
     }
 
     fn stage_at(&self, at: usize) -> volas_core::Result<Option<(volas_core::Checkpoint, Vec<volas_core::Checkpoint>)>> {
+        self.stage_at_in(Frame::from(self.rows.as_ref()), at)
+    }
+
+    fn stage_at_in(&self, rows: Frame<'_>, at: usize) -> volas_core::Result<Option<(volas_core::Checkpoint, Vec<volas_core::Checkpoint>)>> {
         let h = &self.history;
         let schedule = AnchorSchedule::new(h.node);
         let deferred = crate::exec_resume::prefix::requires_prefix_checkpoint(h.node);
@@ -242,16 +262,16 @@ impl Replayed<'_> {
         let mut anchor = self.nearest(at);
         let from = anchor.as_deref();
         if let Some(cp) = from.as_ref().filter(|cp| cp.state.is_none()) {
-            return crate::exec_resume::history::replay_raw_anchors(
-                &self.rows, h.node, cp, at, last_row, deferred,
+            return history::replay_raw_anchors(
+                rows, h.node, cp, at, last_row, deferred,
             );
         }
         if let Some(point) = from.filter(|point| point.at == at) {
-            return point.try_clone().map(|point| Some((point, Vec::new())));
+            return history::clone_checkpoint(rows, point).map(|point| Some((point, Vec::new())));
         }
         if from.is_none() && !deferred && schedule.spacing > volas_core::dataframe::ANCHOR_SPACING {
-            return crate::exec_resume::history::replay_anchored_prefix(
-                &self.rows, h.node, h.since, at, last_row,
+            return history::replay_anchored_prefix(
+                rows, h.node, h.since, at, last_row,
             );
         }
         let done = from.as_ref().map_or(h.since, |cp| cp.at + 1);
@@ -264,17 +284,24 @@ impl Replayed<'_> {
             let count = (first..stop.saturating_add(1)).step_by(schedule.spacing).len();
             crate::exec_resume::anchor_plan::AnchorPlan::for_grid(h.node, first - h.since, schedule.spacing, count, false)
         };
-        let input_rows = span_rows.saturating_add(crate::lookback::warm_span(crate::lookback::lookback(h.node)))
-            .min(self.rows.height());
+        let input_rows = if deferred && h.since >= rows.origin() {
+            at + 1 - h.since
+        } else {
+            span_rows.saturating_add(crate::lookback::warm_span(crate::lookback::lookback(h.node))).min(rows.height())
+        };
         let carried_bytes = from.as_ref().and_then(|point| point.state.as_deref())
             .map_or(0, |state| (state.len() as u128).saturating_mul(24));
-        let admitted = DirectiveExecPlan::prepare(Some((&*self.rows).into()), h.node, input_rows, ExecMode::WithStates, plan, carried_bytes)
-            .admit(&mut MemoryBudget::host_default(), None::<std::iter::Empty<usize>>)?;
-        let frame = Frame::from(&*self.rows).with_storage(Some(&admitted.storage));
+        let admitted = DirectiveExecPlan::prepare(Some(rows), h.node, input_rows, ExecMode::WithStates, plan, carried_bytes)
+            .admit_replay(rows, None::<std::iter::Empty<usize>>)?;
+        let frame = rows.with_storage(Some(&admitted.storage));
         let mut anchors = admitted.storage.alloc_vec(plan.mark_count, carried_bytes)?;
-        let frame = frame.with_resident(anchors.capacity() as u128 * size_of::<volas_core::Checkpoint>() as u128);
+        let mut anchor_payload = 0;
+        let mut previous_bytes = 0;
         let mut previous = None;
         loop {
+            let live = anchor_payload + previous_bytes
+                + anchors.capacity() as u128 * size_of::<volas_core::Checkpoint>() as u128;
+            let active = frame.with_resident(live);
             let from = previous.as_ref().or(anchor.as_deref());
             let done = from.map_or(h.since, |cp| cp.at + 1); // the next row to replay
             let stop = if deferred { at } else { schedule.next_end(h.since, done).map_or(at, |end| (end - 1).min(at)) };
@@ -283,28 +310,35 @@ impl Replayed<'_> {
                 None => {
                     let k = stop + 1 - h.since;
                     let Some(skip) = h.since.checked_sub(self.rows.origin()) else { return Ok(None); };
-                    let df = if h.df.origin() == h.since {
-                        std::borrow::Cow::Borrowed(h.df)
+                    let retained = if h.df.origin() == h.since {
+                        None
                     } else {
-                        std::borrow::Cow::Owned(self.rows.slice_data(skip, skip + k)?)
+                        Some(active.slice_data_for_execution(skip, skip + k, active.storage(), 0)?)
                     };
-                    let input = Frame::from(df.as_ref()).inherit_storage(frame);
+                    let input = retained.as_ref().map_or_else(
+                        || Frame::from(h.df).inherit_storage(active),
+                        |(df, bytes)| active.sliced(df).with_resident(*bytes),
+                    );
                     let state = crate::exec_resume::prefix::seal(input, h.node, k)?;
-                    let Some(cp) = crate::exec::checkpoint(&df, h.node, state, k, true)? else { return Ok(None); };
+                    let Some(cp) = history::checkpoint_in(input, h.node, state, k, true)? else { return Ok(None); };
                     cp
                 }
                 Some(cp) => {
                     let end = stop + 1 - self.rows.origin();
-                    let Some((_, point)) = crate::exec_resume::history::replay_in(frame, h.node, cp, end, h.since)? else {
+                    let Some((_, point)) = history::replay_in(active, h.node, cp, end, h.since)? else {
                         return Ok(None);
                     };
                     point
                 }
             };
+            previous_bytes = history::checkpoint_bytes(&next);
             if !deferred && next.at < last_row && schedule.contains(h.since, next.at + 1)
                 && next.state.as_deref().is_some_and(|words| crate::exec_resume::state::seeded(h.node, words))
             {
-                anchors.push(next.try_clone()?);
+                frame.reserve(&mut anchors, 1, "checkpoint anchors", anchor_payload + previous_bytes)?;
+                anchors.push(next.clone());
+                anchor_payload += previous_bytes;
+                previous_bytes = 0;
             }
             if next.at == at {
                 return Ok(Some((next, anchors)));

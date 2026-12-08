@@ -641,6 +641,8 @@ pub use derive::{CarriedStates, Derivation, FrameSlicePlan, Replay};
 #[doc(hidden)]
 pub use derive::CompactionCheckpoint;
 mod lead;
+#[doc(hidden)]
+pub use lead::{lead_frame_in, lead_frame_metadata_bytes};
 mod computed;
 pub use computed::StaleComputed;
 mod publish;

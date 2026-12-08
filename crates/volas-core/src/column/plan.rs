@@ -184,17 +184,6 @@ fn fixed_maybe_masked(dtype: DType, rows: usize, masked: bool) -> BufferKind {
     }
 }
 
-/// What a cast to a datetime writes for `rows` values of `dtype`, known before the
-/// input column exists: a datetime is shared back, and anything else (text parses, an
-/// epoch of any width scales) writes one datetime row each — as does an input whose
-/// dtype is known only once it is built (`None`), the most any readable input writes.
-fn datetime_layout(dtype: Option<DType>, rows: usize) -> ColumnOpAction {
-    match dtype {
-        Some(DType::Datetime) => ColumnOpAction::ZeroCopy,
-        _ => ColumnOpAction::Materialize { persistent: fixed_dense(DType::Datetime, rows), transient: 0 },
-    }
-}
-
 /// The storage casting `rows` values of `dtype` (`None`: known only once built) to
 /// `target` writes, after the cast's own dtype rule ([`CastTarget::check`]) accepted
 /// the dtype — the one checked layout of a cast planned before its input exists, a
@@ -204,19 +193,11 @@ pub fn plan_ingest_datetime(target: CastTarget<'_>, dtype: Option<DType>, rows: 
     if let Some(dtype) = dtype {
         target.check(dtype)?;
     }
-    Ok(match target.dtype() {
-        DType::Datetime => datetime_layout(dtype, rows),
-        to => plan_astype_unbuilt(dtype, rows, to, None),
-    })
-}
-
-/// The storage casting the built column `col` to `target` writes, by the layout of its
-/// dtype alone: the caller checked the cast first ([`CastTarget::action`]).
-pub(crate) fn cast_layout(col: &Column, target: CastTarget<'_>) -> ColumnOpAction {
-    match target.dtype() {
-        DType::Datetime => datetime_layout(Some(col.dtype()), col.len()),
-        to => plan_astype(col, to),
+    if dtype.is_none() && target.dtype() == DType::Datetime {
+        // A text input writes the full fixed-width layout, as do numeric epochs.
+        return Ok(cast_layout(target, DType::Utf8, rows).mandatory());
     }
+    Ok(unbuilt_cast_layout(target, dtype, rows, None))
 }
 
 /// Plan the exact persistent and per-column transient storage for applying `op` to `col`.
@@ -472,42 +453,81 @@ fn plan_cum_extreme(col: &Column, want_max: bool) -> ColumnOpAction {
 }
 
 fn plan_astype(col: &Column, target: DType) -> ColumnOpAction {
-    astype_action(col.dtype(), col.len(), target, || col.has_missing(), || astype_str_payload_bytes(col))
+    cast_layout(CastTarget::DType(target), col.dtype(), col.len()).for_column(col)
 }
 
-/// The storage casting a column of `rows` rows of `dtype` to `target` needs — the one
-/// rule of an `astype`'s cost, for a built column ([`plan_astype`]) and an unbuilt one
-/// ([`plan_astype_unbuilt`]) alike: `missing` whether a cell may be missing (asked only
-/// of a cast whose output may carry a mask, so a cast that keeps the column reads none
-/// of its cells), `payload` the UTF-8 bytes its cells format to (asked only of a cast to
-/// [`DType::Utf8`]).
-fn astype_action(
-    dtype: DType,
-    rows: usize,
-    target: DType,
-    missing: impl FnOnce() -> bool,
-    payload: impl FnOnce() -> u128,
-) -> ColumnOpAction {
-    let n = rows;
-    if dtype == target {
-        return ColumnOpAction::ZeroCopy;
-    }
-    match (target, dtype) {
-        (DType::Utf8, _) => ColumnOpAction::Materialize {
-            persistent: BufferKind::StrColumn {
-                rows: n,
-                spare_rows: 0,
-                payload_bytes: payload(),
-                spare_bytes: 0,
-                validity: if missing() {
-                    ValiditySpec::Bitmap { rows: n }
-                } else {
-                    ValiditySpec::None
-                },
+/// The destination layout known from the input declaration, including where
+/// evidence about the input cells can refine its price.
+#[derive(Clone, Copy)]
+pub(super) enum CastLayout {
+    Known(ColumnOpAction),
+    Nullable { dtype: DType, rows: usize, check_before_read: bool },
+    Text { rows: usize },
+}
+
+impl CastLayout {
+    fn action(
+        self,
+        missing: impl FnOnce() -> bool,
+        text: impl FnOnce() -> TextCastPrice,
+    ) -> ColumnOpAction {
+        match self {
+            Self::Known(action) => action,
+            Self::Nullable { dtype, rows, .. } => ColumnOpAction::Materialize {
+                persistent: fixed_maybe_masked(dtype, rows, missing()),
+                transient: 0,
             },
+            Self::Text { rows } => {
+                let price = text();
+                ColumnOpAction::Materialize {
+                    persistent: BufferKind::StrColumn {
+                        rows,
+                        spare_rows: 0,
+                        payload_bytes: price.payload_bytes,
+                        spare_bytes: 0,
+                        validity: if price.has_missing {
+                            ValiditySpec::Bitmap { rows }
+                        } else {
+                            ValiditySpec::None
+                        },
+                    },
+                    transient: 0,
+                }
+            }
+        }
+    }
+
+    fn mandatory(self) -> ColumnOpAction {
+        self.action(|| false, TextCastPrice::default)
+    }
+
+    /// The epoch-to-integer cast checks its destination before scanning for NaT.
+    pub(super) fn pre_read_bytes(self) -> u128 {
+        match self {
+            Self::Nullable { check_before_read: true, .. } => self.mandatory().persistent_bytes(),
+            _ => 0,
+        }
+    }
+
+    /// Price the conditional bitmap or text payload only when the layout needs it.
+    pub(super) fn for_column(self, col: &Column) -> ColumnOpAction {
+        self.action(|| col.has_missing(), || col.text_cast_price())
+    }
+}
+
+/// The common layout rule for built and unbuilt casts. The fallible entry points
+/// check the declared dtype before refining this layout with values.
+pub(super) fn cast_layout(target: CastTarget<'_>, dtype: DType, n: usize) -> CastLayout {
+    let target = target.dtype();
+    if dtype == target {
+        return CastLayout::Known(ColumnOpAction::ZeroCopy);
+    }
+    let action = match (target, dtype) {
+        (DType::Utf8, _) => return CastLayout::Text { rows: n },
+        (DType::Datetime, _) => ColumnOpAction::Materialize {
+            persistent: fixed_dense(target, n),
             transient: 0,
         },
-        (DType::Datetime, _) => datetime_layout(Some(dtype), n),
         (DType::F32 | DType::F64, DType::Datetime) => ColumnOpAction::ZeroCopy,
         // Text parses beside one flag per row marking the cells to parse.
         (DType::F32 | DType::F64, DType::Utf8) => ColumnOpAction::Materialize {
@@ -518,10 +538,7 @@ fn astype_action(
             persistent: fixed_dense(target, n),
             transient: 0,
         },
-        (DType::I64, DType::Datetime) => ColumnOpAction::Materialize {
-            persistent: fixed_maybe_masked(DType::I64, n, missing()),
-            transient: 0,
-        },
+        (DType::I64, DType::Datetime) => return CastLayout::Nullable { dtype: target, rows: n, check_before_read: true },
         // A float64 column truncates in place; a float32 one is widened once first.
         (DType::I64 | DType::I32, DType::F32 | DType::F64) => ColumnOpAction::Materialize {
             persistent: fixed_dense(target, n),
@@ -536,12 +553,12 @@ fn astype_action(
             persistent: fixed_dense(target, n),
             transient: 0,
         },
-        (DType::Bool, DType::F32 | DType::F64) => ColumnOpAction::Materialize {
-            persistent: fixed_maybe_masked(DType::Bool, n, missing()),
-            transient: 0,
-        },
+        (DType::Bool, DType::F32 | DType::F64) => {
+            return CastLayout::Nullable { dtype: target, rows: n, check_before_read: false };
+        }
         _ => ColumnOpAction::ZeroCopy,
-    }
+    };
+    CastLayout::Known(action)
 }
 
 /// The most UTF-8 bytes casting one cell of `dtype` to [`DType::Utf8`] writes (the
@@ -563,19 +580,27 @@ pub const fn astype_str_cell_max(dtype: DType) -> u128 {
 }
 
 /// The most storage casting a column not yet built to `target` needs, by the rule a
-/// built column's cast is planned by ([`astype_action`]), from what is known before its
+/// built column's cast is planned by ([`cast_layout`]), from what is known before its
 /// cells exist: its `rows`, its dtype when known — with none known, the most any
 /// dtype's cast keeps and the most any needs meanwhile — and, for a cast to text, the
 /// exact `text` its readable values format to ([`TextCastPrice`]). Without it any cell
 /// may be missing, and each formats to the most text its dtype writes
 /// ([`astype_str_cell_max`]), so the cast of the column once built never needs more.
 pub fn plan_astype_unbuilt(dtype: Option<DType>, rows: usize, target: DType, text: Option<TextCastPrice>) -> ColumnOpAction {
+    unbuilt_cast_layout(CastTarget::DType(target), dtype, rows, text)
+}
+
+fn unbuilt_cast_layout(
+    target: CastTarget<'_>, dtype: Option<DType>, rows: usize, text: Option<TextCastPrice>,
+) -> ColumnOpAction {
     let unbuilt = |dtype: DType| {
-        let (payload, missing) = match text {
-            Some(text) => (text.payload_bytes, text.has_missing),
-            None => ((rows as u128).saturating_mul(astype_str_cell_max(dtype)), true),
-        };
-        astype_action(dtype, rows, target, || missing, || payload)
+        cast_layout(target, dtype, rows).action(
+            || text.is_none_or(|price| price.has_missing),
+            || text.unwrap_or_else(|| TextCastPrice {
+                payload_bytes: (rows as u128).saturating_mul(astype_str_cell_max(dtype)),
+                has_missing: true,
+            }),
+        )
     };
     if let Some(dtype) = dtype {
         return unbuilt(dtype);
@@ -678,7 +703,7 @@ impl ColumnOpPlan {
             let action = match cache.iter().flatten().find(|(k, t, _)| *k == id && *t == target) {
                 Some(&(_, _, cached)) => cached,
                 None => {
-                    let computed = cast_layout(col, target);
+                    let computed = cast_layout(target, col.dtype(), col.len()).for_column(col);
                     cache[next_cache] = Some((id, target, computed));
                     next_cache = (next_cache + 1) & 3;
                     computed

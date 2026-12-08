@@ -153,8 +153,6 @@ fn window_directives_use_admitted_scratch() {
     let rows = 16_384;
     let input = frame(rows, false, Some(40));
     let close = input.column("close").unwrap().as_f64().unwrap();
-    let dispatch = include_str!("../src/exec/cycle.rs");
-    assert!(dispatch.contains("plan.run(&close, &workspace, 0)"));
     for (expr, metric, reference) in [
         ("median:37", Median, window::median(close, PERIOD, PERIOD).unwrap()),
         ("quantile:37,0.4", Quantile { q: 0.4, interpolation: "linear" }, window::quantile(close, PERIOD, PERIOD, 0.4, "linear").unwrap()),
@@ -171,13 +169,30 @@ fn window_directives_use_admitted_scratch() {
         let working = metric.plan_f64(close, PERIOD, PERIOD).unwrap();
         let guessed = working.retained_bytes() as u64;
         let actual = working.peak_bytes() as u64;
-        assert!(actual > guessed + 1, "{expr}");
-        let (refused, measurement) = measure(|| run_with_cap(&input, &node, (actual + guessed) / 2));
+        if matches!(metric, Sem(_)) {
+            // Ordinary SEM uses a stack state. Its spill is admitted only if
+            // the input actually needs recovery.
+            assert_eq!(actual, guessed, "{expr}");
+        } else {
+            assert!(actual > guessed + 1, "{expr}");
+        }
+        let short = ((actual + guessed) / 2).min(actual - 1);
+        let (refused, measurement) = measure(|| run_with_cap(&input, &node, short));
         assert!(matches!(refused, Err(VolasError::Memory(_))), "{expr}");
         assert!(measurement.largest < guessed as usize, "{expr}: refusal must precede the output allocation");
         let result = run_with_cap(&input, &node, actual).unwrap();
         let got = result.as_f64().unwrap();
         assert_values(got, &reference, expr);
+        let mut layout = volas_core::MaterializationPlan::new("window operands", close.len());
+        let slot = layout.push_workspace(0, u128::from(actual));
+        let mut admitted = layout.admit(&mut MemoryBudget::with_cap(Some(actual))).unwrap();
+        let workspace = admitted.workspace(slot).unwrap();
+        admitted.finish();
+        let direct = working.run(close, &workspace, 0).unwrap();
+        assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), direct.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{expr}");
+        let (short, heap) = measure(|| run_with_cap(&input, &node, actual - 1));
+        assert!(matches!(short, Err(VolasError::Memory(_))), "{expr}");
+        assert!(heap.largest < guessed as usize, "{expr}");
         assert!(got[..PERIOD - 1].iter().chain(&got[40..40 + PERIOD]).all(|x| x.is_nan()));
 
         let derived = parse(&format!("{expr}@(close+1)")).unwrap();
@@ -278,10 +293,31 @@ fn nonrecursive_capture_honors_uniform_width() {
     use volas_core::dataframe::StateWordArena;
     use volas_core::materialization::MaterializationPlan;
 
-    let source = include_str!("../src/exec_resume/states.rs");
-    let nonrecursive = source.split_once("    } else {\n        let ops = crate::operands::Operands::new").unwrap().1;
-    let run = nonrecursive.split_once("    if short").unwrap().0;
-    assert!(run.contains("try_with_layout(") && run.contains("capture.uniform_width"));
+    let data = frame(4096, false, None);
+    let sma_words = volas_compute::raw::indicators::MaStage::new(20, 0).unwrap().state_len();
+    for (expression, kernel_words) in [
+        ("sum:20", sma_words), ("ma:20", sma_words),
+        ("vr:14", volas_compute::raw::indicators::VR_STATE_WORDS),
+        ("cci:14", volas_compute::raw::indicators::CCI_STATE_WORDS),
+    ] {
+        let node = parse(expression).unwrap();
+        let peak = u64::try_from(DirectiveExecPlan::checkpoint_capture_peak(&data, &node)).unwrap();
+        let mut short = MemoryBudget::with_cap(Some(peak - size_of::<f64>() as u64));
+        let (result, heap) = measure(|| execute_with_states_and_anchors_in(&data, &node, &mut short));
+        assert!(matches!(result, Err(VolasError::Memory(_))), "{expression}");
+        assert_eq!(short.committed(), 0);
+        assert!(heap.largest < data.height() * size_of::<f64>(), "{expression}");
+        let mut exact = MemoryBudget::with_cap(Some(peak));
+        let (values, after, before, points) = execute_with_states_and_anchors_in(&data, &node, &mut exact).unwrap();
+        let values = values.as_f64().unwrap();
+        assert!(values[0].is_nan() && values.last().unwrap().is_finite(), "{expression}");
+        assert!(points.len() >= 2, "{expression}");
+        for words in after.into_iter().chain(before).map(|words| words[0]).chain(
+            points.iter().map(|point| point.state.as_ref().unwrap()[0]),
+        ) {
+            assert_eq!(words, kernel_words as f64, "{expression}");
+        }
+    }
 
     for uniform in [true, false] {
         let widths: &[usize] = if uniform { &[8, 8, 8] } else { &[3, 11, 10] };

@@ -1,0 +1,112 @@
+use pyo3::exceptions::PyMemoryError;
+use pyo3::ffi::c_str;
+use pyo3::prelude::*;
+use volas_core::ColumnView;
+
+use super::{ColumnPlan, DType, PandasColumnPlan, PandasInspectCtx};
+
+#[test]
+fn native_nullable_materialization_uses_exact_byte_caps() {
+    Python::initialize();
+    Python::attach(|py| {
+        let pd = py.import("pandas").unwrap();
+        let ctx = PandasInspectCtx::new(&pd).unwrap();
+        let samples = PyModule::from_code(
+            py,
+            c_str!(r#"
+import pandas as pd
+
+def make(dtype, rows, missing):
+    cells = [0] * (2 * rows)
+    for row in range(rows):
+        cells[2 * row] = None if missing and row == 65 else row % 2
+    return pd.array(cells[::-1], dtype=dtype)[::-2]
+"#),
+            c_str!("nullable_samples.py"),
+            c_str!("nullable_samples"),
+        ).unwrap();
+
+        for (name, dtype, width, bitmap) in [
+            ("Int32", DType::I32, 4, true),
+            ("Int64", DType::I64, 8, true),
+            ("Float32", DType::F32, 4, false),
+            ("Float64", DType::F64, 8, false),
+            ("boolean", DType::Bool, 1, true),
+        ] {
+            for (rows, missing) in [(67u64, true), (67, false), (0, false)] {
+                let array = samples.call_method1("make", (name, rows, missing)).unwrap();
+                let inspect = || PandasColumnPlan::inspect(&ctx, &array, false).unwrap();
+                let validity_bound = if bitmap { rows.div_ceil(64) * 8 } else { 0 };
+                let cap = rows * width + if missing { validity_bound } else { 0 };
+                let col = inspect().materialize(cap).unwrap();
+                if cap > 0 {
+                    let error = inspect().materialize(cap - 1).unwrap_err();
+                    assert!(error.is_instance_of::<PyMemoryError>(py), "{name}: {error}");
+                }
+                let budget = inspect().budget();
+                assert_eq!(budget.peak, u128::from(rows * width + validity_bound), "{name}");
+                assert_eq!(budget.retained, budget.peak, "{name}");
+                assert_eq!(col.storage_bytes(), u128::from(cap), "{name}");
+                assert_eq!(col.dtype(), dtype);
+                assert_eq!(col.len() as u64, rows);
+                let validity = match col.view() {
+                    ColumnView::I32(_, validity) | ColumnView::I64(_, validity)
+                    | ColumnView::Bool(_, validity) => validity.bitmap(),
+                    _ => None,
+                };
+                assert_eq!(validity.is_some(), bitmap && missing, "{name}");
+                for row in 0..col.len() {
+                    let present = !missing || row != 65;
+                    assert_eq!(col.is_valid(row), present, "{name} row {row}");
+                    if present {
+                        assert_eq!(col.get_f64(row), f64::from((row % 2) as u8), "{name} row {row}");
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn missing_native_mask_admits_public_peak_before_tolist() {
+    Python::initialize();
+    Python::attach(|py| {
+        let pd = py.import("pandas").unwrap();
+        let ctx = PandasInspectCtx::new(&pd).unwrap();
+        let samples = PyModule::from_code(
+            py,
+            c_str!(r#"
+import pandas as pd
+
+arr = pd.array([1, None, 3], dtype="Int32")
+calls = []
+
+def public_values():
+    calls.append("tolist")
+    return [7, None, 9]
+
+arr.tolist = public_values
+"#),
+            c_str!("nullable_fallback.py"),
+            c_str!("nullable_fallback"),
+        ).unwrap();
+        let array = samples.getattr("arr").unwrap();
+        let calls = samples.getattr("calls").unwrap();
+        let inspect = || PandasColumnPlan::inspect(&ctx, &array, false).unwrap();
+        let short = inspect();
+        let enough = inspect();
+        array.delattr("_mask").unwrap();
+
+        let peak = (3 * crate::sequence::LIST_SLOT + 3 * (8 + 4) + 2 * 8) as u64;
+        let error = short.materialize(peak - 1).unwrap_err();
+        assert!(error.is_instance_of::<PyMemoryError>(py), "{error}");
+        assert_eq!(calls.len().unwrap(), 0);
+
+        let col = enough.materialize(peak).unwrap();
+        assert_eq!(calls.len().unwrap(), 1);
+        assert_eq!(col.dtype(), DType::I32);
+        assert_eq!(col.get_f64(0), 7.0);
+        assert!(!col.is_valid(1));
+        assert_eq!(col.get_f64(2), 9.0);
+    });
+}

@@ -7,7 +7,7 @@ mod allocation;
 use allocation::{measure, measure_peak};
 use volas_core::{
     stats::RankMethod, ArithOp, BinOp, BoolOp, CastTarget, ClipBound, CmpOp, Column, ColumnOp, ColumnOpPlan,
-    ColumnView, DType, DataFrame, MemoryBudget, Operand, Tz, UnaryOp, VolasError,
+    ColumnView, DType, DataFrame, MemoryBudget, Operand, Tz, UnaryOp, VolasError, WindowOutputKind,
 };
 
 /// 65536 float64 rows (512 KiB) keep every row-sized buffer — a bool mask
@@ -138,8 +138,17 @@ fn float_arithmetic_admits_its_plan_for_column_and_cell_operands() {
         }
         let peak = plan_peak(&col, ColumnOp::Compare);
         check(&format!("compare {side}"), peak, |budget| col.compare_in_budget(rhs, CmpOp::Lt, budget));
-        let peak = plan_peak(&col, ColumnOp::Logical { rhs: Some(DType::F64) });
-        check_or_refused(&format!("logical {side}"), peak, |budget| col.logical_in_budget(rhs, BoolOp::Or, budget));
+        assert_eq!(plan_peak(&col, ColumnOp::Logical { rhs: Some(DType::F64) }), 0);
+        for op in [BoolOp::And, BoolOp::Or, BoolOp::Xor] {
+            let mut budget = MemoryBudget::with_cap(Some(0));
+            let (result, live) = measure_peak(|| col.logical_in_budget(rhs, op, &mut budget));
+            let err = result.unwrap_err();
+            assert!(matches!(
+                err, VolasError::DType(ref text) if text == "bitwise operands require boolean or integer dtype"
+            ), "{op:?} {side}: {err:?}");
+            assert_eq!(budget.committed(), 0);
+            assert!(live <= 1024, "{op:?} {side}: {live} live bytes");
+        }
     }
 }
 
@@ -287,6 +296,12 @@ fn an_operation_computed_elsewhere_runs_under_its_own_plan() {
             Ok(_) => panic!("{op:?} admitted against an empty budget"),
         }
     }
+    let window = ColumnOp::WindowAgg(WindowOutputKind::F64);
+    assert_eq!(window.role(), "windowed values");
+    let plan = ColumnOpPlan::for_columns(std::slice::from_ref(&values), window, window.role());
+    let mut empty = MemoryBudget::with_cap(Some(0));
+    assert!(matches!(plan.admit(&mut empty), Err(VolasError::Memory(message)) if message.contains("windowed values")));
+    assert_eq!(empty.committed(), 0);
     // A cast and an ingestion name their own storage through the target's action.
     let ingest = CastTarget::Ingest { unit: "s", format: None, tz: &Tz::Utc };
     assert_eq!(ingest.role(), "datetime values");

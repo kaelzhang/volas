@@ -200,9 +200,10 @@ Commit `df389c3` (`fix(python)!`).
   interpreter's custom allocator"): while `tracemalloc` traces (started by
   `tracemalloc.start()`, `-X tracemalloc` or `PYTHONTRACEMALLOC`, at any point in
   the process), or under `PYTHONMALLOC=mimalloc` (3.13 and later).
-- Explicit dtype export of a text column raises RuntimeError when it needs Python
-  objects and the active allocator cannot be priced, including while tracemalloc is
-  active. Direct fixed-width conversions that need no Python boxes are unaffected.
+  Explicit dtype export of a text column raises `RuntimeError` when it needs
+  Python objects and the active allocator cannot be priced, including while
+  `tracemalloc` is active. Direct fixed-width conversions that need no Python
+  boxes are unaffected.
 - To do: stop `tracemalloc` (`tracemalloc.stop()`) around these exports, and run
   them under the default allocator, the system one or the debug hooks.
 

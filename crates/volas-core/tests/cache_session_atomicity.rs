@@ -181,6 +181,34 @@ fn bits(words: &[f64]) -> Vec<u64> {
 }
 
 #[test]
+fn replay_budget_refuses_retained_anchors_before_publishing_rows() {
+    let mut frame = frozen(vec![3.0], vec![1.0]);
+    frame.append(&input(vec![4.0])).unwrap();
+    let before = endpoints(&frame);
+    let tail = Column::f64(vec![7.0]);
+    let state = StateWords::try_from(vec![7.0]).unwrap();
+    let prior = StateWords::try_from(vec![3.0]).unwrap();
+    let point = volas_core::Checkpoint::with_state(1, StateWords::try_from(vec![3.0; 1024]).unwrap());
+    let publish = |frame: &mut DataFrame, anchors, budget: &mut MemoryBudget| {
+        frame.publish_computed("total", CachePublication::Rows {
+            from: 2, tail: &tail, continues: true,
+            states: CacheStates::Replay { states: [Some(&state), Some(&prior)], pending: None, budget },
+            anchors, pending: None,
+        })
+    };
+    let mut short = MemoryBudget::with_cap(Some(2048));
+    publish(&mut frame.clone(), Vec::new(), &mut MemoryBudget::with_cap(Some(2048))).unwrap();
+    assert!(matches!(publish(&mut frame, vec![point.clone()], &mut short), Err(VolasError::Memory(_))));
+    assert_eq!(short.committed(), 0);
+    assert_eq!(endpoints(&frame), before);
+    assert!(frame.computed_anchors_ref("total").unwrap().nearest(1).is_none());
+    publish(&mut frame, vec![point], &mut MemoryBudget::with_cap(Some(1 << 20))).unwrap();
+    assert_eq!(frame.column("total").unwrap().as_f64().unwrap(), &[1.0, 3.0, 7.0]);
+    assert_eq!(endpoints(&frame).state, Some((2, vec![7.0])));
+    assert_eq!(frame.computed_anchors_ref("total").unwrap().nearest(1).unwrap().at, 1);
+}
+
+#[test]
 fn frozen_state_seeds_every_storage_word() {
     let live_state = include_str!("../src/dataframe/state_buffer.rs").split("pub trait LiveState")
         .nth(1).unwrap().split("trait ErasedState").next().unwrap();

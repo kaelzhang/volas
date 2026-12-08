@@ -12,7 +12,7 @@ from hypothesis.stateful import initialize, precondition, rule
 import volas
 
 from . import build, contracts
-from .data import EPOCHS, NS, Schema, make_rows, regimes
+from .data import EPOCHS, NS, PERIOD_COLUMN, Schema, make_rows, regimes
 from .ledger import TF_NS, TfLedger, last_close, period_start
 from .machine_base import FrameMachine
 
@@ -25,7 +25,7 @@ MOVES = ('same', 'same', 'same', 'resend', 'next', 'gap', 'sub')
 @st.composite
 def tf_schemas(draw) -> Schema:
     volume = draw(st.sampled_from(['float64', 'float64', 'int64']))
-    extras = (('x', 'float64'),) if draw(st.booleans()) else ()
+    extras = (('x', 'float64'), PERIOD_COLUMN) if draw(st.booleans()) else (PERIOD_COLUMN,)
     tz = draw(st.sampled_from([None, 'UTC', 'Asia/Shanghai']))
     return Schema('float64', volume, extras, 'datetime', tz)
 

@@ -21,8 +21,8 @@
 pub(crate) mod flexible;
 
 use numpy::datetime::{units::Nanoseconds, Datetime};
-use numpy::npyffi::NPY_TYPES;
 use numpy::{Element, PyArrayDescr, PyArrayDescrMethods, PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods};
+use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use volas_core::{datetime::NAT, Column, ColumnView, StrBuffer, Validity};
 
@@ -55,20 +55,19 @@ pub(crate) enum ExportTarget {
 }
 
 impl ExportTarget {
-    pub(crate) fn of(dt: &Bound<'_, PyArrayDescr>) -> ExportTarget {
-        match NumpyKind::of_dtype(dt) {
+    pub(crate) fn of(dt: &Bound<'_, PyArrayDescr>) -> PyResult<Self> {
+        Ok(match NumpyKind::of_dtype(dt) {
             NumpyKind::Float | NumpyKind::Complex => ExportTarget::Float,
             NumpyKind::Signed | NumpyKind::Unsigned => ExportTarget::Integer,
             NumpyKind::Bool => ExportTarget::Bool,
             NumpyKind::Instant | NumpyKind::Duration => ExportTarget::Temporal,
             NumpyKind::Object => ExportTarget::Object,
-            NumpyKind::FixedText | NumpyKind::Binary
-                if dt.itemsize() == 0 && dt.num() != NPY_TYPES::NPY_VOID as std::ffi::c_int =>
-            {
+            NumpyKind::FixedText | NumpyKind::Bytes if dt.itemsize() == 0 => {
                 ExportTarget::UnsizedText
             }
-            NumpyKind::FixedText | NumpyKind::VarText | NumpyKind::Binary | NumpyKind::Other => ExportTarget::Other,
-        }
+            NumpyKind::FixedText | NumpyKind::VarText | NumpyKind::Bytes | NumpyKind::Void => ExportTarget::Other,
+            NumpyKind::Other => return Err(PyTypeError::new_err(format!("unsupported NumPy export dtype {dt}"))),
+        })
     }
 
     /// Whether the target has no representation for a missing value.
@@ -228,13 +227,15 @@ impl TextCells {
         if resolved.has_subarray() || resolved.is_native_byteorder() == Some(false) {
             return None;
         }
-        match resolved.kind() {
-            b'U' => Some(Self::Unicode { width: resolved.itemsize() / 4 }),
-            b'S' => {
+        match NumpyKind::of_dtype(resolved) {
+            NumpyKind::FixedText => Some(Self::Unicode { width: resolved.itemsize() / 4 }),
+            NumpyKind::Bytes => {
                 let ascii = (0..text.len()).filter(|&i| !masked || valid.is_valid(i)).all(|i| text.get(i).is_ascii());
                 ascii.then_some(Self::Bytes { width: resolved.itemsize() })
             }
-            _ => None,
+            NumpyKind::Bool | NumpyKind::Signed | NumpyKind::Unsigned | NumpyKind::Float | NumpyKind::Complex
+            | NumpyKind::Instant | NumpyKind::Duration | NumpyKind::VarText | NumpyKind::Void
+            | NumpyKind::Object | NumpyKind::Other => None,
         }
     }
 
@@ -266,9 +267,10 @@ impl TextCells {
             return Ok(());
         }
         // SAFETY: `output` is a C-contiguous array of `rows * width` cells of
-        // `item` bytes (checked above) that this export allocated and has not
-        // shared, and the GIL is held; cell `(row, column)` is the `item`
-        // bytes at `(row * width + column) * item`.
+        // `item` bytes (checked above). The caller owns the output and creates
+        // its column view after the write. No Rust borrow of its data is live,
+        // the GIL is held, and the write loop makes no Python calls.
+        // Cell `(row, column)` starts at `(row * width + column) * item`.
         let data = unsafe { (*array.as_array_ptr()).fields.data.cast::<u8>() };
         for row in 0..rows {
             // SAFETY: the cell lies inside the checked buffer (see above).

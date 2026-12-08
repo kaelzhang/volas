@@ -10,15 +10,26 @@ use volas_core::{
     AdmittedPlan, BufferKind, ColumnOp, ColumnOpAction, DType, Lifetime, MaterializationPlan,
     PlanSlot, SharingMode, VolasError, WindowOutputKind, hashmap_table_bytes,
 };
-use volas_numeric::count_window_layout_work;
+#[cfg(any(test, feature = "test-work"))]
+use super::layout_work::count_window_layout_work;
 use volas_numeric::{SpillBudget, SpillExhausted};
 use volas_numeric::window::PairStatistic;
 
 use super::{EwmMetric, WindowError, ewm, moments, order, pair};
-use super::scratch::{KernelLayout, significand_span};
+use super::scratch::KernelLayout;
 
 // Small owners for the result buffers, validity, and the workspace token.
 const BOOKKEEPING_BYTES: u128 = 32 * size_of::<usize>() as u128;
+// A float column owns one Arc containing Buffer's four-word Allocation.
+const FLOAT_COLUMN_OWNER_BYTES: u128 = 6 * size_of::<usize>() as u128;
+
+fn column_bookkeeping(output: BufferKind) -> u128 {
+    if matches!(output, BufferKind::FixedColumn { dtype: DType::F64, .. }) {
+        AdmittedWorkspace::owner_bytes() + FLOAT_COLUMN_OWNER_BYTES
+    } else {
+        BOOKKEEPING_BYTES
+    }
+}
 
 #[derive(Clone, Copy)]
 pub enum WindowMetric<'a> {
@@ -35,23 +46,29 @@ pub enum WindowRequest<'a> {
 }
 
 impl WindowRequest<'_> {
+    /// Quote the structural peak. Exact recovery may use additional request capacity.
     pub fn peak_bytes(self, source: &Column, other: Option<&Column>) -> Result<u128> {
         self.validate_parameters()?;
         let layout = self.layout(source, other)?;
-        Ok(layout.output.bytes() + layout.workspace + BOOKKEEPING_BYTES)
+        Ok(layout.output.bytes() + layout.workspace + column_bookkeeping(layout.output))
     }
 
     pub fn run(self, source: &Column, other: Option<&Column>, budget: &mut MemoryBudget) -> Result<Column> {
         self.validate_parameters()?;
         let role = "windowed column bytes";
         let sizing = self.size_layout(source, other)?;
-        budget.check_transient(source.len(), sizing.output.bytes() + sizing.minimum_workspace(self) + BOOKKEEPING_BYTES, role)?;
+        budget.check_transient(
+            source.len(),
+            sizing.output.bytes() + sizing.minimum_workspace(self) + column_bookkeeping(sizing.output),
+            role,
+        )?;
         let layout = self.layout(source, other)?;
         let (mut plan, slot) = MaterializationPlan::single(role, source.len(), layout.output);
-        let scratch = plan.push_workspace(BOOKKEEPING_BYTES, layout.workspace);
+        let bookkeeping = column_bookkeeping(layout.output);
+        let scratch = plan.push_workspace(bookkeeping, layout.workspace);
         let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
-        let workspace = admitted.workspace(scratch)?;
+        let (mut admitted, workspace) = plan.admit_with_conditional_workspace(&mut scope, scratch)?;
+        let workspace = workspace.with_resident(bookkeeping);
         let output = self.execute(source, other, &layout, &workspace, &mut admitted, slot)?;
         admitted.finish();
         scope.commit();
@@ -97,10 +114,9 @@ impl WindowRequest<'_> {
             layouts.push(layout);
         }
         let scratch = plan.push_workspace(column_bytes + bookkeeping, layout_bytes + transient);
-        let mut admitted = plan.admit(&mut scope)?;
-        let workspace = admitted.workspace(scratch)?;
-        let mut columns = workspace.alloc_vec(width, layout_bytes)?;
-        let column_workspace = workspace.with_resident(layout_bytes + column_bytes);
+        let (mut admitted, workspace) = plan.admit_with_conditional_workspace(&mut scope, scratch)?;
+        let mut columns = workspace.alloc_vec(width, layout_bytes + bookkeeping)?;
+        let column_workspace = workspace.with_resident(layout_bytes + column_bytes + bookkeeping);
         for (pos, (source, layout)) in frame.columns().iter().zip(layouts).enumerate() {
             columns.push(self.execute(source, None, &layout, &column_workspace, &mut admitted, first.offset(pos))?);
         }
@@ -175,6 +191,7 @@ impl WindowRequest<'_> {
     }
 
     fn layout(self, source: &Column, other: Option<&Column>) -> Result<Layout> {
+        #[cfg(any(test, feature = "test-work"))]
         count_window_layout_work(1, 0, 0);
         let n = source.len();
         let sizing = self.size_layout(source, other)?;
@@ -194,9 +211,14 @@ impl WindowRequest<'_> {
                         if let Some(right) = right.filter(|_| metric.paired()) {
                             check_input(right, op)?;
                         }
-                        let kernel = KernelLayout::new(metric, sizing.input_len, window, || {
-                            column_span(source).max(right.filter(|_| metric.paired()).map_or(1, column_span))
-                        });
+                        #[cfg(any(test, feature = "test-work"))]
+                        if metric.uses_expansions() {
+                            inspect_column_span(source);
+                            if let Some(right) = right.filter(|_| metric.paired()) {
+                                inspect_column_span(right);
+                            }
+                        }
+                        let kernel = KernelLayout::new(metric, sizing.input_len, window);
                         Ok(Layout { output: sizing.output, workspace: sizing.staged + kernel.bytes(), kernel })
                     }
                 }
@@ -287,7 +309,7 @@ struct SizeLayout {
 impl SizeLayout {
     fn minimum_workspace(&self, request: WindowRequest<'_>) -> u128 {
         if let WindowRequest::Trailing { metric, window, .. } = request {
-            self.staged + KernelLayout::minimum_bytes(metric, self.input_len, window)
+            self.staged + KernelLayout::new(metric, self.input_len, window).bytes()
         } else {
             self.staged
         }
@@ -306,9 +328,16 @@ impl Layout {
     }
 }
 
-fn column_span(source: &Column) -> usize {
+// Keep the span observation exposed by test-work. Runtime admission is structural.
+#[cfg(any(test, feature = "test-work"))]
+fn inspect_column_span(source: &Column) {
     count_window_layout_work(0, 0, source.len());
-    significand_span((0..source.len()).filter(|&i| source.is_valid(i)).map(|i| source.get_f64(i)))
+    let span = (0..source.len()).filter(|&i| source.is_valid(i))
+        .filter_map(|i| volas_numeric::ieee::lsb_msb_exponent(source.get_f64(i)))
+        .fold(None, |bounds: Option<(i32, i32)>, (lo, hi)| {
+            Some(bounds.map_or((lo, hi), |(low, high)| (low.min(lo), high.max(hi))))
+        });
+    let _ = std::hint::black_box(span);
 }
 
 fn output_kind(source: &Column, kind: WindowOutputKind) -> BufferKind {
@@ -337,6 +366,7 @@ fn forward_padding(rows: usize, window: usize, center: bool) -> usize {
 fn check_input(source: &Column, op: &str) -> Result<()> {
     source.require_numeric()?;
     source.check_f64_domain(op)?;
+    #[cfg(any(test, feature = "test-work"))]
     count_window_layout_work(0, usize::from(source.dtype() == DType::I64) * source.len(), 0);
     Ok(())
 }
@@ -481,6 +511,12 @@ pub(super) fn distinct_bytes(capacity: usize) -> u128 {
 }
 
 impl WindowMetric<'_> {
+    #[cfg(any(test, feature = "test-work"))]
+    fn uses_expansions(self) -> bool {
+        matches!(self, Self::Sum | Self::Mean | Self::Var(_) | Self::Std(_) | Self::Sem(_)
+            | Self::Cov(_) | Self::Corr | Self::Skew | Self::Kurt | Self::Dev)
+    }
+
     pub(super) fn validate(self, window: usize, min_periods: usize) -> Result<()> {
         super::validate_window(window, min_periods).map_err(window_error)?;
         match self {
@@ -525,8 +561,10 @@ impl WindowMetric<'_> {
         workspace: &AdmittedWorkspace, live: u128, layout: KernelLayout,
     ) -> Result<Vec<f64>> {
         let rows = x.len();
-        workspace.check(rows, live.saturating_add(layout.bytes()))?;
-        let budget = SpillBudget::new(layout.partial_bytes());
+        let fixed = live.saturating_add(layout.bytes());
+        workspace.check(rows, fixed)?;
+        let capacity = u128::from(workspace.remaining_bytes().expect("checked window workspace"));
+        let budget = SpillBudget::new(capacity - fixed);
         let spill = Some(&budget);
         Ok(match self {
             Self::Sum => super::sum_into(x, window, minimum, out, spill).map_err(spill_error)?,

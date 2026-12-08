@@ -14,7 +14,9 @@ import pytest
 from test.test_string_materialization_admission import RSS_LIMIT_BYTES, _child_rss_bytes
 
 
-def run_capped(body: str, library: Path, *, pages: int = 64) -> tuple[int, str, str, int, bool]:
+def run_capped(
+    body: str, library: Path, *, pages: int = 64, env_overrides: dict[str, str] | None = None,
+) -> tuple[int, str, str, int, bool]:
     if sys.platform == "darwin":
         preload = "DYLD_INSERT_LIBRARIES"
     elif sys.platform.startswith("linux"):
@@ -22,21 +24,27 @@ def run_capped(body: str, library: Path, *, pages: int = 64) -> tuple[int, str, 
     else:
         pytest.skip("host cap interposition requires Linux or macOS")
 
-    env = dict(os.environ, VOLAS_TEST_HOST_PAGES=str(pages))
+    env = {**os.environ, **(env_overrides or {}), "VOLAS_TEST_HOST_PAGES": str(pages)}
     env[preload] = os.pathsep.join(filter(None, (str(library), env.get(preload))))
 
-    script = textwrap.dedent("""
+    root = str(Path(__file__).resolve().parents[1])
+    script = f"import sys\nsys.path.insert(0, {root!r})\n" + textwrap.dedent("""
         import os
+        import platform
         import resource
-        import sys
 
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         page_size = os.sysconf("SC_PAGE_SIZE")
-        cap = os.sysconf("SC_PHYS_PAGES") * page_size
-        if cap != int(os.environ["VOLAS_TEST_HOST_PAGES"]) * page_size:
-            raise RuntimeError("host cap interposition failed")
+        pages = os.sysconf("SC_PHYS_PAGES")
+        expected_pages = int(os.environ["VOLAS_TEST_HOST_PAGES"])
+        if pages != expected_pages:
+            raise RuntimeError(
+                f"host cap interposition failed on {platform.machine()}: "
+                f"read {pages} physical pages, expected {expected_pages}"
+            )
+        cap = pages * page_size
         import volas
-    """) + "\n" + textwrap.dedent(body) + textwrap.dedent("""
+    """) + "\n" + textwrap.dedent(body) + "\n" + textwrap.dedent("""
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         if sys.platform != "darwin":
             peak *= 1024

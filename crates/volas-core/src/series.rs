@@ -101,10 +101,10 @@ impl Series {
         let rows = RetainedRows { positions: positions(), remaining: count };
         let data_kind = self.data.optional_gather_kind(rows.clone().map(Some));
         // Filtering the positional range preserves bounds, uniqueness and order.
-        let index_kind = self.index.take_kind(rows.clone());
+        let index_layout = self.index.take_layout(rows.clone());
         let mut plan = MaterializationPlan::new("drop missing series bytes", count);
         let data_slot = plan.push(data_kind, SharingMode::Owned, Lifetime::Persistent);
-        let index_slot = plan.push(index_kind, SharingMode::Owned, Lifetime::Persistent);
+        let index_slot = plan.push(index_layout.buffer_kind(), SharingMode::Owned, Lifetime::Persistent);
         let position_slot = plan.push(
             BufferKind::RawWords { count, elem_bytes: size_of::<usize>() },
             SharingMode::Owned,
@@ -114,7 +114,7 @@ impl Series {
         let mut admitted = plan.admit(&mut scope)?;
         let mut retained = admitted.alloc_vec(position_slot, count)?;
         retained.extend(rows);
-        let index = self.index.take_prepriced_admitted(&retained, index_kind, &mut admitted, index_slot)?;
+        let index = Index::take_prepriced_admitted(&retained, index_layout, &mut admitted, index_slot)?;
         let data = self.data.optional_gather_admitted(
             retained.iter().copied().map(Some), data_kind, &mut admitted, data_slot,
         )?;

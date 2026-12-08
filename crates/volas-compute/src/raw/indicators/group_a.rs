@@ -6,7 +6,7 @@
 //! directive engine refreshes them on `append` in O(new rows) and continues them
 //! bit-exactly past a head-dropping slice (verified by `test/test_group_a_mutation.py`).
 
-use volas_numeric::window::{SlidingQuotientSum, SlidingWideSum, SlidingWideSums};
+use volas_numeric::window::{SlidingWideSum, SlidingWideSums};
 use crate::missing;
 use volas_numeric::scale::Total;
 use volas_numeric::wide::Wide;
@@ -244,8 +244,19 @@ pub fn cmf_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f
     let rows = close.len();
     let live = states.resident_bytes();
     let Some(mut flow) = crate::pass::scratch::<f64>(states, rows, live) else { return Vec::new(); };
-    flow.extend((0..rows).map(|i| mfv(high, low, close, volume, i)));
     let flow_bytes = flow.capacity() as u128 * 8;
+    let workspace = states.workspace();
+    let term_scratch = std::cell::OnceCell::new();
+    let term_budget = || crate::window::scratch::lazy_sum_recovery(&term_scratch, rows, workspace.as_ref(), live + flow_bytes);
+    for row in 0..rows {
+        match mfv_in(bars, row, term_budget) {
+            Ok(value) => flow.push(value),
+            Err(error) => {
+                states.allocation_failed(error);
+                return Vec::new();
+            }
+        }
+    }
     let mut b = states.with_resident(live + flow_bytes, |states| states.child());
     let (sum_vol, volume_finite) = super::sum_source_pass_with_finiteness(volume, n, origin, &mut b);
     if sum_vol.len() != rows { states.adopt_errors(&[&b]); return Vec::new(); }
@@ -275,7 +286,7 @@ pub fn cmf_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f
             || (!volume_finite && vol.is_infinite())
             || (!flow_finite && flow.is_infinite()))
         {
-            match cmf_wide(bars, n, i, value, &mut wide, live) {
+            match cmf_wide(bars, n, i, value, &mut wide, workspace.as_ref(), live) {
                 Ok(value) => value,
                 Err(error) => {
                     states.allocation_failed(error);
@@ -334,34 +345,37 @@ fn cmf_recovery_horizon(bars: [&[f64]; 4], n: usize, row: usize, previous: usize
 #[inline(never)]
 fn cmf_wide(
     [high, low, close, volume]: [&[f64]; 4], n: usize, i: usize, value: f64,
-    wide: &mut Option<(SlidingQuotientSum<false>, SlidingWideSum)>, live: u128,
+    wide: &mut Option<(crate::window::scratch::QuotientRecovery<false>, SlidingWideSum)>,
+    workspace: Option<&volas_core::materialization::AdmittedWorkspace>, live: u128,
 ) -> volas_core::Result<f64> {
+    use crate::window::scratch::{QuotientRecovery, recovery_capacity};
     use volas_numeric::quotient::QuotientSum;
     use volas_numeric::wide::Wide;
 
     let failure = || volas_core::VolasError::Memory("cannot reserve money flow recovery".into());
     let ring_bytes = SlidingWideSum::compact_storage(n).ok_or_else(failure)?;
-    let check = |rows| volas_core::admit_bytes(n, live + ring_bytes as u128 + rows, "money flow recovery");
+    let limit = recovery_capacity(workspace, live + ring_bytes as u128, n, "money flow recovery")?;
     if wide.is_none() {
-        check(SlidingQuotientSum::<false>::empty_row_storage(n, i))?;
         let ring = SlidingWideSum::try_new(n, ring_bytes).map_err(|_| failure())?;
-        *wide = Some((SlidingQuotientSum::new(n), ring));
+        *wide = Some((QuotientRecovery::new(n), ring));
     }
     let (flow, total_volume) = wide.as_mut().expect("admitted recovery workspaces");
-    let bytes = flow.row_storage(i);
-    check(bytes)?;
-    flow.try_step(i, |needed| {
-        if needed <= bytes { Ok(()) } else { Err(volas_numeric::SpillExhausted) }
-    }, |j| {
-        if missing::any_of(&[high[j], low[j], close[j], volume[j]]) {
-            return None;
+    flow.budget.set_limit(limit).map_err(|_| failure())?;
+    flow.sum.try_step_in(i, &flow.budget, |j| {
+        let [h, l, c, v] = [high[j], low[j], close[j], volume[j]];
+        if missing::any_of(&[h, l, c, v]) {
+            return Ok(None);
         }
         let mut term = QuotientSum::default();
-        super::volume::add_money_flow_quotient(&mut term, high[j], low[j], close[j], volume[j]);
-        Some(term)
+        if h > l && v != 0.0 {
+            let location = super::volume::exact_flow_location(h, l, c);
+            super::volume::add_money_flow_quotient_in(&mut term, location, h, l, v, &flow.budget)?;
+        }
+        Ok(Some(term))
     }).map_err(|_| failure())?;
     total_volume.try_step(i, |j| Wide::of(volume[j])).map_err(|_| failure())?;
-    Ok(flow.divided_by(total_volume.finite_expansion().expect("compact input domain")).unwrap_or(value))
+    let divisor = total_volume.finite_expansion().expect("compact input domain");
+    Ok(flow.sum.try_divided_by_in(divisor, &flow.budget).map_err(|_| failure())?.unwrap_or(value))
 }
 
 /// CHOP Choppiness Index: `100 * log10( sum_n(TR) / (HHV_n(high) - LLV_n(low)) ) / log10(n)`.
@@ -699,10 +713,12 @@ pub fn pvi_resume_one(
 
 /// One bar's money-flow volume, as [`cmf`] sums it: AD's own term.
 #[inline]
-fn mfv(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], i: usize) -> f64 {
+fn mfv_in<'a>(
+    bars: [&[f64]; 4], row: usize, budget: impl FnOnce() -> volas_core::Result<&'a volas_numeric::SpillBudget>,
+) -> volas_core::Result<f64> {
     #[cfg(test)]
     volas_numeric::exact::work::count_statistic_work(1);
-    super::volume::money_flow_volume(high[i], low[i], close[i], volume[i])
+    super::volume::money_flow_volume_in(bars.map(|column| column[row]), budget)
 }
 
 /// [`cmf`]'s state after the rows: its two sums' states.
@@ -735,28 +751,42 @@ pub fn cmf_step(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if !crate::missing::same_len(&[high, low, close, volume]) { return None; }
+    cmf_step_in(high, low, close, volume, n, row, state, next, None, 0).ok().flatten()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cmf_step_in(
+    high: &[f64], low: &[f64], close: &[f64], volume: &[f64], n: usize, row: usize,
+    state: &[f64], next: &mut [f64], workspace: Option<&volas_core::materialization::AdmittedWorkspace>, resident: u128,
+) -> volas_core::Result<Option<f64>> {
+    if !crate::missing::same_len(&[high, low, close, volume]) { return Ok(None); }
     const S: usize = super::SUM_STATE;
     if row >= close.len() || state.len() != CMF_STATE_WORDS || next.len() != CMF_STATE_WORDS {
-        return None;
+        return Ok(None);
     }
-    let previous = crate::guard::decode_state_count(state[2 * S]).filter(|&horizon| horizon <= n)?;
+    let Some(previous) = crate::guard::decode_state_count(state[2 * S]).filter(|&horizon| horizon <= n) else {
+        return Ok(None);
+    };
     let mut staged = [0.0; CMF_STATE_WORDS];
     let (n_mfv, n_vol) = staged[..2 * S].split_at_mut(S);
-    let flow = super::sum_internal_row(n, row, |j| mfv(high, low, close, volume, j), &state[..S], n_mfv)?;
-    let vol = super::sum_row(n, row, |j| {
+    let bars = [high, low, close, volume];
+    let scratch = std::cell::OnceCell::new();
+    let budget = || crate::window::scratch::lazy_sum_recovery(&scratch, n, workspace, resident);
+    let Some(flow) = super::math_ops::try_sum_row_with_terms::<true>(
+        n, row, |j| mfv_in(bars, j, budget), &state[..S], n_mfv, budget,
+    )? else { return Ok(None); };
+    let Some(vol) = super::try_sum_row_in::<false>(n, row, |j| {
         #[cfg(test)]
         volas_numeric::exact::work::count_statistic_work(1);
         volume[j]
-    }, &state[S..2 * S], n_vol)?;
+    }, &state[S..2 * S], n_vol, workspace, resident)? else { return Ok(None); };
     let value = flow / vol;
-    let bars = [high, low, close, volume];
     let horizon = cmf_recovery_horizon(bars, n, row, previous);
     staged[2 * S] = horizon as f64;
     let recover = n > 0 && row + 1 >= n && (flow.is_infinite() || vol.is_infinite() || horizon != 0);
-    let value = if recover { cmf_wide(bars, n, row, value, &mut None, 0).ok()? } else { value };
+    let value = if recover { cmf_wide(bars, n, row, value, &mut None, workspace, resident)? } else { value };
     next.copy_from_slice(&staged);
-    Some(value)
+    Ok(Some(value))
 }
 
 /// [`dpo`]'s state after the rows of `close`.

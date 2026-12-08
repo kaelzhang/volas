@@ -1,5 +1,11 @@
 use super::{AdmittedWorkspace, StateSink};
 
+/// Bytes still live during a kernel transition. The capture sink already
+/// includes its output in `resident_bytes`.
+pub(crate) fn output_resident<S: StateSink>(states: &S, output: &Vec<f64>) -> u128 {
+    states.resident_bytes() + if S::CAPTURE { 0 } else { output.capacity() as u128 * 8 }
+}
+
 /// Allocate a typed kernel temporary and defer a failure to the pass owner.
 #[inline]
 pub(crate) fn scratch<T>(states: &mut impl StateSink, count: usize, live_bytes: u128) -> Option<Vec<T>> {

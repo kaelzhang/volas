@@ -11,7 +11,6 @@ Every incremental path (the plain append resume, the tf forming row, the period
 rollover) must agree with a from-scratch full recompute, row for row.
 """
 
-from dataclasses import replace
 from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,6 +22,7 @@ import volas
 import volas_rs
 from volas import DataFrame
 
+from test.harness.inventory import COMMAND_FIXTURES, _args, _sub_tokens, fixture_form, fixture_periods
 from test.test_window_locality import RECURSIVE, SUBCOMMANDS
 
 from test.exact import assert_exact
@@ -62,7 +62,6 @@ MATYPE = {
     "ppo:5,10,3": _C,
     "macdext:5,1,10,6": _C,
     "macdext.signal:5,0,10,0,4,1": _C,
-    "mavp:2,8,8@close,periods": ("close", "periods"),
     "stoch.k:5,3,1": _HLC,
     "stoch.d:5,3,0,3,4": _HLC,
     "stochf.d:5,3,1": _HLC,
@@ -73,12 +72,12 @@ for _mt in [1, 3, 4, 6, 7, 8]:
         'macdext:5,{m},10,{m}': _C,
         'macdext.signal:5,{m},10,{m},3,{m}': _C,
         'macdext.histogram:5,{m},10,{m},3,{m}': _C,
-        'mavp:2,8,{m}@close,periods': ('close', 'periods'),
         'stoch.k:5,3,{m},3,{m}': _HLC, 'stoch.d:5,3,{m},3,{m}': _HLC,
         'stochf.d:5,3,{m}': _HLC, 'stochrsi.d:14,5,3,{m}': _C,
         'stochrsi.k:14,5,3,{m}': _C,
     }.items():
         MATYPE[_form.format(m=_mt)] = _inputs
+    MATYPE[fixture_form("mavp", min_period=2, max_period=8, matype=_mt)] = COMMAND_FIXTURES["mavp"].operands
 
 # Explicit operands: the inputs are what the operands read.
 OPERANDS = {
@@ -108,7 +107,7 @@ _c = 100.0 + np.cumsum(_rng.standard_normal(N))
 BASE = dict(
     open=_c + _rng.uniform(-0.5, 0.5, N), high=_c + 1.0 + _rng.uniform(0, 1, N),
     low=_c - 1.0 - _rng.uniform(0, 1, N), close=_c.copy(),
-    volume=_rng.integers(100, 900, N).astype(float), periods=3.0 + np.arange(N) % 5,
+    volume=_rng.integers(100, 900, N).astype(float), periods=fixture_periods(N),
 )
 
 # name -> {column: rows set to NaN}
@@ -210,16 +209,11 @@ def test_a_required_operand_left_out_is_still_an_error():
 def _production_lines():
     # Enumerate the registry, including commands requiring explicit operands.
     # Probe all sub-line tokens from the spec, never from this test's dictionaries.
-    from test.harness.inventory import _args, _sub_tokens, default_form
     lines = {}
     for command in volas_rs._directive_commands:
         for head in [command] + [command + '.' + token for token in _sub_tokens()]:
             args = _args(head)
-            if head == 'mavp':
-                # Both limits have the same validator domain. Give them different
-                # fixture values so the generated MA types exercise varying periods.
-                args = (replace(args[0], fixture_hint=2), replace(args[1], fixture_hint=9), *args[2:])
-            complete = default_form(head, args, mavp_periods='periods')
+            complete = fixture_form(head, args)
             try:
                 volas_rs._directive_facts(complete)
                 canonical = volas.directive_stringify(complete).split(':', 1)[0].split('@', 1)[0]
@@ -350,25 +344,25 @@ def test_a_frame_whose_columns_are_known_to_miss_rows(directive):
 
 def _fine(n_bars, missing_periods, missing_fine):
     """`n_bars` 1-minute bars; every fine bar of a 15m period in `missing_periods`, and
-    each fine bar in `missing_fine`, has all its OHLCV missing."""
+    each fine bar in `missing_fine`, has all its inputs missing."""
     n = 15 * n_bars
     x = np.arange(n, dtype=float)
     close = 100.0 + 0.01 * x + 2.0 * np.sin(0.05 * x) + np.sin(0.7 * x)
     cols = dict(open=close - 0.1, high=close + 0.5 + 0.1 * np.cos(x), low=close - 0.6,
-                close=close, volume=100.0 + (x % 7))
+                close=close, volume=100.0 + (x % 7), periods=fixture_periods(n_bars).repeat(15))
     for p in missing_periods:
-        for c in OHLCV:
+        for c in cols:
             cols[c][15 * p:15 * (p + 1)] = np.nan
     for i in missing_fine:
-        for c in OHLCV:
+        for c in cols:
             cols[c][i] = np.nan
     ts = (np.datetime64("2026-01-05") + x.astype("timedelta64[m]")).astype("datetime64[ns]")
     return cols, ts
 
 
 def _fold_ref(live):
-    ohlcv = {c: np.asarray(live[c], dtype=float) for c in OHLCV}
-    return DataFrame(ohlcv, index=np.asarray(live.index)), ohlcv
+    inputs = {c: np.asarray(live[c], dtype=float) for c in (*OHLCV, "periods")}
+    return DataFrame(inputs, index=np.asarray(live.index)), inputs
 
 
 # Periods 70, 71 and 85 fold to missing bars: the forming row is missing while each
@@ -378,7 +372,7 @@ _MISSING_PERIODS = (70, 71, 85)
 _MISSING_FINE = (15 * 90 + 14, 15 * 95 + 3)
 
 
-@pytest.mark.parametrize("directive", [d.replace("@close,periods", "@close,volume") for d in _LIVE])
+@pytest.mark.parametrize("directive", _LIVE)
 def test_tf_fold_matches_a_full_recompute(directive):
     n_bars = 110
     cols, ts = _fine(n_bars, _MISSING_PERIODS, _MISSING_FINE)
@@ -397,18 +391,20 @@ def test_tf_fold_matches_a_full_recompute(directive):
     assert np.isnan(np.asarray(live["close"], float)).sum() >= len(_MISSING_PERIODS)
 
 
-@pytest.mark.parametrize("directive", [d.replace("@close,periods", "@close,volume") for d in _LIVE])
+@pytest.mark.parametrize("directive", _LIVE)
 def test_constructed_tf_frame_rolls_over_a_missing_closed_bar(directive):
     """Built from closed bars whose last one is missing, then rolled over."""
     n_closed, n_fine = 90, 40
     x = np.arange(n_closed + n_fine, dtype=float)
     close = 100.0 + 0.2 * x + 3.0 * np.sin(1.1 * x)
-    cols = dict(open=close - 0.3, high=close + 1.0, low=close - 1.0, close=close, volume=1000.0 + x)
-    for c in OHLCV:
+    periods = np.r_[fixture_periods(n_closed), fixture_periods(n_fine // 5, n_closed).repeat(5)]
+    cols = dict(open=close - 0.3, high=close + 1.0, low=close - 1.0, close=close,
+                volume=1000.0 + x, periods=periods)
+    for c in cols:
         cols[c][[40, 60, 61, n_closed - 1]] = np.nan
     minutes = np.r_[np.arange(n_closed) * 5, 5 * n_closed + np.arange(n_fine)]
     ts = (np.datetime64("2026-01-01") + minutes.astype("timedelta64[m]")).astype("datetime64[ns]")
-    for c in OHLCV:  # the fine bars of the second folded period are all missing
+    for c in cols:  # the fine bars of the second folded period are all missing
         cols[c][n_closed + 5:n_closed + 10] = np.nan
     live = volas.DataFrame({k: v[:n_closed] for k, v in cols.items()}, index=ts[:n_closed], time_frame="5m")
     live[directive]

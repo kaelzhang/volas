@@ -932,8 +932,9 @@ volas.DataFrame({'a': [10, 20, 30]})['a'].shift(1).to_list()   # [<NA>, 10, 20]
 ```
 
 - **产生 NA** ——构造函数 list 中的 `None`（或 `volas.NA`）、`shift` / `diff` 的空缺，以及 `where` / `mask` 的默认填充。
-- **消费 NA** ——归约（`sum` / `mean` / `min` / …）和 `count` 跳过它；算术传播它（`x ∘ NA = NA`）；`~` / `&` / `|` / `^` 用 Kleene 三值逻辑（`NA & False = False`、`NA | True = True`）；`cumsum` / `abs` / `round` / `clip` / 索引把它带过去；`isna` / `notna` / `dropna` / `fillna` / `ffill` / `bfill` 在每一种 dtype 上都有效。`isin` 在候选包含缺失值时匹配缺失单元格，并让 bool 以数值 `0` 或 `1` 参与匹配。NaT 标量与非 datetime 列参与算术或逻辑运算时抛出 `TypeError`。datetime 单元格接受忽略大小写的文本 `NaT`，datetime 列表推断会把浮点 `NaN` 视为缺失。
-- **比较与逻辑**：直接比较 Series 或 DataFrame 的缺失值时，结果为 `False`，其中 `!=` 为 `True`。指令比较中的未知结果为 `volas.NA`，指令逻辑运算遵循 [Kleene 三值逻辑](#运算符)。
+- **消费 NA** ——归约（`sum` / `mean` / `min` / …）和 `count` 跳过它。算术（`x ∘ NA = NA`）、整数位运算和一元 `~` 传播缺失值。`&` / `|` / `^` 的布尔结果遵循 Kleene 三值逻辑（`NA & False = False`、`NA | True = True`）。`cumsum` / `abs` / `round` / `clip` / 索引保留缺失值。`isna` / `notna` / `dropna` / `fillna` / `ffill` / `bfill` 适用于每一种 dtype。`isin` 在候选包含缺失值时匹配缺失单元格，并让 bool 以数值 `0` 或 `1` 参与匹配。datetime 单元格接受忽略大小写的文本 `NaT`，datetime 列表推断会把浮点 `NaN` 视为缺失。
+  Series 位运算对浮点、文本和 datetime 列及这些类型的非缺失标量抛出 `TypeError`。布尔与整数混用也会抛出 `TypeError`，请先显式转换类型。NaT 标量与非 datetime 列参与算术或位运算时抛出 `TypeError`。详见 [Series 位运算](docs/series-api.md#bitwise-operators)。
+- **比较与逻辑** ——直接比较 Series 或 DataFrame 的缺失值时，结果为 `False`，其中 `!=` 为 `True`。指令比较中的未知结果为 `volas.NA`，指令逻辑运算遵循 [Kleene 三值逻辑](#运算符)。
 
 [PDEP-16]: https://github.com/pandas-dev/pandas/pull/58988
 

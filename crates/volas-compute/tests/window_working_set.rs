@@ -226,13 +226,28 @@ fn exponent_spread_and_normalized_recovery_fit_the_admitted_workspace() {
         (Corr, Some(&other), w::corr(&x, &y, window, minimum)),
     ] {
         let request = WindowRequest::Trailing { window, min_periods: minimum, center: false, metric };
-        let peak = request.peak_bytes(&source, right).unwrap();
-        let short = &mut MemoryBudget::with_cap(Some(peak as u64 - 1));
-        assert!(matches!(request.run(&source, right, short), Err(VolasError::Memory(_))));
-        assert_eq!(short.committed(), 0);
-        let exact = &mut MemoryBudget::with_cap(Some(peak as u64));
-        let (actual, measured) = measure(|| request.run(&source, right, exact));
+        let quote = request.peak_bytes(&source, right).unwrap() as u64;
+        let attempt = |cap| {
+            let mut budget = MemoryBudget::with_cap(Some(cap));
+            let (output, measured) = measure(|| request.run(&source, right, &mut budget));
+            if output.is_err() {
+                assert_eq!(budget.committed(), 0);
+            }
+            (output, measured)
+        };
+        assert!(matches!(attempt(quote - 1).0, Err(VolasError::Memory(_))));
+        let mut low = quote;
+        let mut high = 1 << 20;
+        assert!(attempt(high).0.is_ok());
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if attempt(mid).0.is_ok() { high = mid; } else { low = mid + 1; }
+        }
+        assert!(matches!(attempt(high - 1).0, Err(VolasError::Memory(_))));
+        let peak = u128::from(high);
+        let (actual, measured) = attempt(high);
         assert!(measured <= peak, "measured {measured}, admitted {peak}");
+        assert!(peak * 10 <= measured * 11, "measured {measured}, admitted {peak}");
         for (actual, expected) in actual.unwrap().as_f64().unwrap().iter().zip(expected.unwrap()) {
             assert!(actual.is_nan() && expected.is_nan() || actual.to_bits() == expected.to_bits());
         }

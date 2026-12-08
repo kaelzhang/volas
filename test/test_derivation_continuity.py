@@ -11,14 +11,14 @@ import pytest
 import volas
 from volas import DataFrame
 
-from .harness.inventory import executable_lines
+from .harness.inventory import executable_lines, fixture_periods
 
 N = 60
 rng = np.random.default_rng(23)
 _c = 100 + np.cumsum(rng.normal(0, 1, N + 4))
 COLS = {'open': _c + rng.normal(0, .3, N + 4), 'high': _c + 1 + rng.random(N + 4),
         'low': _c - 1 - rng.random(N + 4), 'close': _c,
-        'volume': rng.integers(1, 1000, N + 4).astype(float)}
+        'volume': rng.integers(1, 1000, N + 4).astype(float), 'periods': fixture_periods(N + 4)}
 LINES = [ln.form + ln.series_suffix for ln in executable_lines()]
 LINES = [d for d in LINES if volas.directive_lookback(d) <= 30]
 

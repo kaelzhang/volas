@@ -285,7 +285,7 @@ fn eight_aligned_view_imports_with_and_without_copy() {
         assert!(error.to_string().contains(&over(peak)), "{error}");
     }
 
-    // a stream of two such batches: both windows' copies held with the final column
+    // a stream of two such batches: only the current window's copy is held with the final column
     let first = eight_aligned(&source).slice(1, 5);
     let second = eight_aligned(&StringViewArray::from(vec![Some("second batch, past twelve bytes"), None])).slice(0, 2);
     let expected = [
@@ -297,7 +297,7 @@ fn eight_aligned_view_imports_with_and_without_copy() {
         Some("second batch, past twelve bytes"),
         None,
     ];
-    let peak = 16 * 7 + str_column_bytes(&expected);
+    let peak = 16 * std::cmp::max(5u128, 2) + str_column_bytes(&expected);
     for copy in [false, true] {
         let options = |max_bytes| ImportOptions { copy, max_bytes };
         let batches = || vec![batch(first.clone()), batch(second.clone())];

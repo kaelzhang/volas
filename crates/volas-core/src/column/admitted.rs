@@ -102,28 +102,31 @@ impl Column {
     /// Apply the self-contained operation `op` after admitting its planned
     /// output and scratch against `budget`; a refused plan allocates nothing.
     pub fn unary_in_budget(&self, op: UnaryOp, budget: &mut MemoryBudget) -> Result<Column> {
-        if matches!(op, UnaryOp::Not) {
-            self.require_bitwise_dtype()?;
-        }
-        self.admitted(ColumnOp::Unary(op), budget, |col| match op {
-            UnaryOp::Abs => col.abs_kernel(),
-            UnaryOp::Neg => col.neg_kernel(),
-            UnaryOp::Not => col.not_kernel(),
-            UnaryOp::Round { decimals } => col.round_kernel(decimals),
-            UnaryOp::CumSum => col.cumsum_kernel(),
-            UnaryOp::CumProd => col.cumprod_kernel(),
-            UnaryOp::CumMax => col.cummax_kernel(),
-            UnaryOp::CumMin => col.cummin_kernel(),
-            UnaryOp::Clip { lower, upper } => col.clip_kernel(lower, upper),
-            UnaryOp::Diff { n } => col.diff_kernel(n),
-            UnaryOp::Shift { n } => col.shift_kernel(n),
-            UnaryOp::FillDir { forward } => col.fill_dir_kernel(forward),
-            UnaryOp::FillNa { value } => col.fillna_kernel(value),
-            UnaryOp::Rank { method, ascending, pct, na_top } => {
-                Ok(Column::f64(col.rank_kernel(method, ascending, pct, na_top)))
+        let operation = ColumnOp::Unary(op);
+        match op {
+            UnaryOp::Abs => self.admitted(operation, budget, Self::abs_kernel),
+            UnaryOp::Neg => self.admitted(operation, budget, Self::neg_kernel),
+            UnaryOp::Not => {
+                let operand = self.checked_bitwise_operand()?;
+                self.admitted(operation, budget, |_| Self::not_kernel(operand))
             }
-            UnaryOp::NaMask { present } => Ok(Column::bool(col.validity_mask(present))),
-        })
+            UnaryOp::Round { decimals } => self.admitted(operation, budget, |col| col.round_kernel(decimals)),
+            UnaryOp::CumSum => self.admitted(operation, budget, Self::cumsum_kernel),
+            UnaryOp::CumProd => self.admitted(operation, budget, Self::cumprod_kernel),
+            UnaryOp::CumMax => self.admitted(operation, budget, Self::cummax_kernel),
+            UnaryOp::CumMin => self.admitted(operation, budget, Self::cummin_kernel),
+            UnaryOp::Clip { lower, upper } => self.admitted(operation, budget, |col| col.clip_kernel(lower, upper)),
+            UnaryOp::Diff { n } => self.admitted(operation, budget, |col| col.diff_kernel(n)),
+            UnaryOp::Shift { n } => self.admitted(operation, budget, |col| col.shift_kernel(n)),
+            UnaryOp::FillDir { forward } => self.admitted(operation, budget, |col| col.fill_dir_kernel(forward)),
+            UnaryOp::FillNa { value } => self.admitted(operation, budget, |col| col.fillna_kernel(value)),
+            UnaryOp::Rank { method, ascending, pct, na_top } => self.admitted(operation, budget, |col| {
+                Ok(Column::f64(col.rank_kernel(method, ascending, pct, na_top)))
+            }),
+            UnaryOp::NaMask { present } => self.admitted(operation, budget, |col| {
+                Ok(Column::bool(col.validity_mask(present)))
+            }),
+        }
     }
 
     /// [`unary_in_budget`](Self::unary_in_budget) against the host's physical memory.
@@ -176,7 +179,7 @@ impl Column {
             Operand::Cell { cell, .. } if cell.dtype().is_float() && !cell.is_valid(0) => None,
             Operand::Cell { cell, .. } => Some(cell.dtype()),
         };
-        let output = self.dtype().bitwise_output(rhs_dtype)?;
+        let output = self.dtype().checked_bitwise_output(rhs_dtype)?;
         self.admitted(ColumnOp::Logical { rhs: rhs_dtype }, budget, |col| col.logical_kernel(rhs, op, output))
     }
 

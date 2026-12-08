@@ -307,8 +307,9 @@ fn smoothing_chain_plan(df: Frame<'_>, count: usize, chain: &crate::types::Chain
         .max(child_seal.saturating_add(word_bytes(child_width).saturating_mul(2)));
     let compose = initial.saturating_add(child_retained).saturating_add(entries).saturating_add(marks)
         .saturating_add(open).saturating_add(endpoints);
-    // The final expression creates a slot copy, the literal column and output.
-    let top = values.saturating_mul(3).saturating_add(open).saturating_add(endpoints);
+    // The full-extent slot shares the child's column. The final expression
+    // allocates its literal column and output while that child stays resident.
+    let top = values.saturating_mul(2).saturating_add(open).saturating_add(endpoints);
     let peak = values.saturating_add(marks).saturating_add(child.max(compose).max(top).max(seal.saturating_add(endpoints)))
         .saturating_add(size_of::<volas_core::Column>() as u128).saturating_add(HEADER_SLACK);
     Some(AnchorPlan {

@@ -109,28 +109,9 @@ impl MaStage {
         }
     }
 
-    fn finite_divisor(&self) -> f64 {
-        match self.kind {
-            MaKind::Finite(FiniteKind::Sma) => self.period as f64,
-            MaKind::Finite(FiniteKind::Wma) => super::ma::wma_weight_sum(self.period),
-            MaKind::Finite(FiniteKind::Trima) => {
-                let (inner, outer) = super::trima_windows(self.period);
-                inner as f64 * outer as f64
-            }
-            MaKind::Recursive(_) => unreachable!("finite average"),
-        }
-    }
-
-    fn finite_weight(&self, index: usize) -> f64 {
-        match self.kind {
-            MaKind::Finite(FiniteKind::Sma) => 1.0,
-            MaKind::Finite(FiniteKind::Wma) => (index + 1) as f64,
-            MaKind::Finite(FiniteKind::Trima) => {
-                let (inner, outer) = super::trima_windows(self.period);
-                super::finite_linear::triangle_weight(index, inner, outer)
-            }
-            MaKind::Recursive(_) => unreachable!("finite average"),
-        }
+    pub(super) fn finite_parts(self) -> Option<(FiniteKind, usize)> {
+        let MaKind::Finite(kind) = self.kind else { return None; };
+        Some((kind, self.period))
     }
 
     /// Project a finite difference, optionally smoothed, from its original price terms.
@@ -139,30 +120,9 @@ impl MaStage {
     pub fn finite_difference(
         self, slow: Self, smooth: Option<Self>, histogram: bool, data: &[f64], row: usize,
     ) -> Option<f64> {
-        if self.reach() == 0 || slow.reach() == 0 || smooth.is_some_and(|s| s.reach() == 0) {
-            return None;
-        }
-        let outer = smooth.map_or(1, |stage| stage.period);
-        let Some(first) = (row + 1).checked_sub(outer) else { return Some(f64::NAN); };
-        if first + 1 < self.period.max(slow.period) || row >= data.len() {
-            return Some(f64::NAN);
-        }
-        let outer_divisor = smooth.map_or(1.0, |stage| stage.finite_divisor());
-        let (fast_divisor, slow_divisor) = (self.finite_divisor(), slow.finite_divisor());
-        let terms = (first..=row).enumerate().flat_map(|(index, end)| {
-            let signal = smooth.map_or(1.0, |stage| stage.finite_weight(index));
-            let weight = if histogram {
-                (if end == row { outer_divisor } else { 0.0 }) - signal
-            } else {
-                signal
-            };
-            [(self, slow_divisor), (slow, -fast_divisor)].into_iter().flat_map(move |(stage, factor)| {
-                data[end + 1 - stage.period..=end].iter().enumerate().map(move |(i, &value)| {
-                    (value, weight * factor * stage.finite_weight(i))
-                })
-            })
-        });
-        Some(super::finite_linear::project(terms, fast_divisor * slow_divisor * outer_divisor))
+        let composition = super::FiniteComposition::difference(self, slow, smooth, histogram)?;
+        if row >= data.len() { return Some(f64::NAN); }
+        composition.value(row, |_, j| data.get(j).copied())
     }
 
     /// One row of the average of `term` at `row`, from `state` into `next`.

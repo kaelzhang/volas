@@ -20,7 +20,7 @@ import volas
 import volas_rs
 from volas import NA, DataFrame, TimeFrame, Timestamp
 
-from .harness.inventory import executable_lines
+from .harness.inventory import executable_lines, fixture_periods
 
 N = 1400
 RNG = np.random.default_rng(7)
@@ -139,7 +139,8 @@ LINES = [d for d in LINES if volas.directive_lookback(d) <= 30]
 def small(start, stop, scale=1.0):
     c = CLOSE[start:stop] * scale
     return DataFrame({'open': c + 0.1, 'high': c + 1, 'low': c - 1, 'close': c,
-                      'volume': np.arange(start, stop) * 1.0 + 5}, index=list(range(start, stop)))
+                      'volume': np.arange(start, stop) * 1.0 + 5,
+                      'periods': fixture_periods(stop - start, start)}, index=list(range(start, stop)))
 
 
 @pytest.mark.parametrize('d', LINES)

@@ -6,7 +6,7 @@ use crate::column::ColumnIdentity;
 use crate::dtype::DType;
 use crate::error::Result;
 
-use super::alloc::AdmittedPlan;
+use super::alloc::{AdmittedPlan, AdmittedWorkspace, WorkspaceSlot};
 #[cfg(debug_assertions)]
 use super::alloc::{DebugSlotAudit, SmallSlots};
 use super::budget::MemoryBudget;
@@ -407,6 +407,20 @@ impl MaterializationPlan {
             budget.admit_peak_and_commit(self.row_count, peak, persistent, self.role)?;
         }
         Ok(self.into_admitted())
+    }
+
+    /// Admit the structural peak and let the workspace use unused request capacity
+    /// for conditional allocations. Sibling phases must account for overlapping buffers.
+    #[doc(hidden)]
+    pub fn admit_with_conditional_workspace(
+        self, budget: &mut MemoryBudget, slot: WorkspaceSlot,
+    ) -> Result<(AdmittedPlan, AdmittedWorkspace)> {
+        let headroom = budget.remaining().saturating_sub(self.peak_bytes());
+        let mut scope = budget.scope();
+        let mut admitted = self.admit(&mut scope)?;
+        let workspace = admitted.conditional_workspace(slot, headroom)?;
+        scope.commit();
+        Ok((admitted, workspace))
     }
 
     /// Redeem the complete peak of a child plan from a previously admitted workspace.

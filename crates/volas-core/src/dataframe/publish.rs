@@ -20,7 +20,7 @@ use std::marker::PhantomData;
 
 use crate::column::{Column, ColumnData};
 use crate::error::{Result, VolasError};
-use crate::materialization::StateWorkspace;
+use crate::materialization::{AdmittedWorkspace, MaterializationPlan, StateWorkspace};
 use crate::MemoryBudget;
 
 use super::state_buffer::{WordScratch, WordSession};
@@ -79,6 +79,7 @@ pub struct CacheSession<'id> {
     before: Option<StateBuffer>,
     projected: bool,
     advanced: Option<(Candidate, f64)>,
+    workspace: Option<AdmittedWorkspace>,
     _call: PhantomData<fn(&'id ()) -> &'id ()>,
 }
 
@@ -115,17 +116,28 @@ impl CacheSession<'_> {
     pub fn step_words(
         &mut self, frame: &DataFrame, step: impl FnOnce(&DataFrame, &[f64], usize, &mut [f64]) -> Option<f64>,
     ) -> Result<Option<f64>> {
+        self.step_words_in(frame, |frame, words, origin, next, _, _| Ok(step(frame, words, origin, next)))
+    }
+
+    #[doc(hidden)]
+    pub fn step_words_in(
+        &mut self, frame: &DataFrame,
+        step: impl FnOnce(&DataFrame, &[f64], usize, &mut [f64], Option<&AdmittedWorkspace>, u128) -> Result<Option<f64>>,
+    ) -> Result<Option<f64>> {
         if self.advanced.is_some() {
             return Ok(None);
         }
-        let mut scratch = WordScratch::take(self.snapshot_words(), self.resident())?;
+        let mut scratch = WordScratch::take(self.snapshot_words(), self.resident(), self.workspace.as_ref())?;
         let mut candidate = None;
         if self.committed.staging::<WordSession>().is_none() {
             self.stage_word_copy(&mut candidate)?;
         }
         let source = candidate.as_ref().unwrap_or(&self.committed);
         let words = source.words().expect("an exclusive word session");
-        let Some(value) = step(frame, words, frame.origin, scratch.words()) else { return Ok(None) };
+        let resident = self.resident() + WordScratch::active_bytes()
+            + candidate.as_ref().map_or(0, StateBuffer::allocated_bytes);
+        let Some(value) = step(frame, words, frame.origin, scratch.words(), self.workspace.as_ref(), resident)?
+        else { return Ok(None) };
         self.stage(candidate, StagedWrite::Words(scratch), value);
         Ok(Some(value))
     }
@@ -140,6 +152,25 @@ impl CacheSession<'_> {
 
     fn resident(&self) -> u128 {
         StateBuffer::resident_bytes([Some(&self.committed), self.before.as_ref()])
+    }
+
+    fn state_resident(&self) -> u128 {
+        let workspace = self.workspace.as_ref();
+        self.committed.workspace_resident(workspace) + self.before.as_ref()
+            .map_or(0, |state| state.workspace_resident(workspace))
+    }
+
+    #[doc(hidden)]
+    pub fn recovery_workspace(&self, role: &'static str, resident: u128) -> Result<AdmittedWorkspace> {
+        let resident = resident.saturating_add(self.resident()).saturating_add(WordScratch::active_bytes());
+        if let Some(workspace) = &self.workspace {
+            return Ok(workspace.with_resident(resident));
+        }
+        let mut plan = MaterializationPlan::new(role, 1);
+        let slot = plan.push_workspace(0, resident);
+        let (plan, workspace) = plan.admit_with_conditional_workspace(&mut MemoryBudget::host_default(), slot)?;
+        plan.finish();
+        Ok(workspace.with_resident(resident))
     }
 
     /// Size of the canonical snapshot at the lent endpoint, without encoding it.
@@ -158,7 +189,11 @@ impl CacheSession<'_> {
     #[doc(hidden)]
     pub fn admit_ring_layouts(&self, count: usize) -> Result<()> {
         let resident = self.resident() + WordScratch::active_bytes();
-        MemoryBudget::host_default().check_transient(count, resident + count as u128 * size_of::<RingLayout>() as u128, "rolling state layouts")
+        let bytes = resident + count as u128 * size_of::<RingLayout>() as u128;
+        match &self.workspace {
+            Some(workspace) => workspace.check(count, bytes),
+            None => MemoryBudget::host_default().check_transient(count, bytes, "rolling state layouts"),
+        }
     }
 
     /// Advance an admitted set of mirrored tails and kernel words. The decoder
@@ -169,24 +204,37 @@ impl CacheSession<'_> {
         encode: for<'a> fn(RingSnapshot<'a>, &mut [f64]),
         step: impl FnOnce(&DataFrame, &mut RingStep<'_>) -> Result<Option<f64>>,
     ) -> Result<Option<f64>> {
+        self.step_ring_words_in(frame, layouts, snapshot_words, decode, encode, |frame, ring, _, _| step(frame, ring))
+    }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_ring_words_in(
+        &mut self, frame: &DataFrame, layouts: &[RingLayout], snapshot_words: usize,
+        decode: impl for<'a> FnOnce(&'a [f64], &mut [RingSeed<'a>]) -> Option<()>,
+        encode: for<'a> fn(RingSnapshot<'a>, &mut [f64]),
+        step: impl FnOnce(&DataFrame, &mut RingStep<'_>, Option<&AdmittedWorkspace>, u128) -> Result<Option<f64>>,
+    ) -> Result<Option<f64>> {
         if self.advanced.is_some() || snapshot_words != self.snapshot_words() {
             return Ok(None);
         }
         let mut copy = None;
+        let layout_bytes = if layouts.len() > RingLayout::INLINE_NODES { size_of_val(layouts) as u128 } else { 0 };
+        let resident = self.resident() + WordScratch::active_bytes() + layout_bytes;
         if !self.committed.ring_is_exclusive() {
-            let layout_bytes = if layouts.len() > RingLayout::INLINE_NODES { size_of_val(layouts) as u128 } else { 0 };
-            let resident = self.resident() + WordScratch::active_bytes() + layout_bytes;
-            copy = self.committed.open_ring(layouts, snapshot_words, decode, encode, resident)?;
+            let opening = self.state_resident() + WordScratch::active_bytes() + layout_bytes;
+            copy = self.committed.open_ring(layouts, snapshot_words, decode, encode, opening, self.workspace.as_ref())?;
             if copy.is_none() {
                 return Ok(None);
             }
         }
+        let resident = resident + copy.as_ref().map_or(0, StateBuffer::allocated_bytes);
         let slot = copy.as_mut().unwrap_or(&mut self.committed);
         let mut ring = slot.exclusive_ring().expect("exclusive rolling state");
         if !ring.matches(layouts) {
             return Ok(None);
         }
-        let Some(value) = step(frame, &mut ring)? else { return Ok(None); };
+        let Some(value) = step(frame, &mut ring, self.workspace.as_ref(), resident)? else { return Ok(None); };
         if !ring.prepare() {
             return Ok(None);
         }
@@ -199,15 +247,22 @@ impl CacheSession<'_> {
     #[cold]
     #[inline(never)]
     fn stage_word_copy(&self, candidate: &mut Option<StateBuffer>) -> Result<()> {
-        let before = self.resident() - self.committed.allocated_bytes() + WordScratch::active_bytes();
-        let words = self.committed.snapshot(before, &mut MemoryBudget::host_default())?;
+        let source = self.committed.workspace_resident(self.workspace.as_ref());
+        let before = self.state_resident() - source + WordScratch::active_bytes();
+        let words = match &self.workspace {
+            Some(workspace) => self.committed.snapshot_in(before, workspace)?,
+            None => self.committed.snapshot(before, &mut MemoryBudget::host_default())?,
+        };
         let len = words.len();
         let count = len.checked_mul(WordSession::REGIONS).ok_or_else(|| VolasError::Memory("continuation state capacity overflows".into()))?;
         let bytes = StateBuffer::stage_bytes::<WordSession>(candidate, count)?;
         // An encoded copy of a live state stays resident until the session holds it.
-        let encoded = if self.committed.words().is_some() { 0 } else { len as u128 * 8 };
-        let resident = self.committed.allocated_bytes() + before + encoded;
-        let mut workspace = StateWorkspace::admit_host("live continuation state", resident, bytes)?;
+        let encoded = if self.workspace.is_none() && self.committed.words().is_none() { len as u128 * 8 } else { 0 };
+        let resident = source + before + encoded;
+        let mut workspace = match &self.workspace {
+            Some(workspace) => StateWorkspace::within("live continuation state", &workspace.with_resident(resident)),
+            None => StateWorkspace::admit_host("live continuation state", resident, bytes)?,
+        };
         StateBuffer::stage_live(candidate, count, &mut workspace, |storage| WordSession::seed(&words, storage))?;
         Ok(())
     }
@@ -235,9 +290,9 @@ impl CacheSession<'_> {
             *staging.staged = Some(next);
             Candidate::Exclusive(StagedWrite::Activity)
         } else {
-            let resident = self.resident() + WordScratch::active_bytes();
+            let resident = self.state_resident() + WordScratch::active_bytes();
             let mut copy = None;
-            if !StateBuffer::stage_copy(&mut copy, next, &self.committed, resident)? {
+            if !StateBuffer::stage_copy_in(&mut copy, next, &self.committed, resident, self.workspace.as_ref())? {
                 return Ok(None);
             }
             Candidate::Copied(copy.expect("an initialized continuation"))
@@ -312,12 +367,60 @@ impl DataFrame {
     pub fn advance_computed(
         &mut self, name: &str, advance: impl for<'id> FnOnce(&DataFrame, &mut CacheSession<'id>) -> Result<()>,
     ) -> Result<Option<f64>> {
+        self.advance_computed_impl(name, None, advance)
+    }
+
+    #[doc(hidden)]
+    pub fn advance_computed_in(
+        &mut self, name: &str, workspace: &AdmittedWorkspace,
+        advance: impl for<'id> FnOnce(&DataFrame, &mut CacheSession<'id>) -> Result<()>,
+    ) -> Result<Option<f64>> {
+        self.advance_computed_impl(name, Some(workspace.clone()), advance)
+    }
+
+    fn advance_computed_impl(
+        &mut self, name: &str, workspace: Option<AdmittedWorkspace>,
+        advance: impl for<'id> FnOnce(&DataFrame, &mut CacheSession<'id>) -> Result<()>,
+    ) -> Result<Option<f64>> {
         let Some((pos, mut session)) = self.lend_computed(name)? else { return Ok(None) };
+        session.workspace = workspace;
         // An unwinding closure is caught only to hand the session back; the panic resumes.
         let frame = &*self;
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| advance(frame, &mut session)));
         match (outcome, session.advanced.take()) {
             (Ok(Ok(())), Some((candidate, value))) => {
+                let row = self.computed[name].valid_rows;
+                let prepared = (|| {
+                    let column = &mut self.columns[pos];
+                    let missing = value.is_nan();
+                    let bytes = column.scatter_growth_bytes(row, missing)?;
+                    if bytes == 0 { return Ok(()); }
+                    let copied = match &candidate {
+                        Candidate::Exclusive(_) => 0,
+                        Candidate::Copied(copy) | Candidate::StagedCopy(copy, _) => copy.allocated_bytes(),
+                    };
+                    let resident = session.resident() + copied + WordScratch::active_bytes();
+                    let (plan, slot) = MaterializationPlan::single(
+                        "cache row publication", 1, crate::BufferKind::Overhead { bytes },
+                    );
+                    let mut admitted = match &session.workspace {
+                        Some(workspace) => plan.admit_in_workspace(workspace.clone(), resident)?,
+                        None => {
+                            let mut budget = MemoryBudget::host_default();
+                            budget.charge_persistent(1, resident, "cache row publication")?;
+                            plan.admit(&mut budget)?
+                        }
+                    };
+                    let validity = column.stage_scatter_admitted(row, missing, &mut admitted, slot)?;
+                    admitted.finish();
+                    column.install_staged_validity(validity);
+                    Ok(())
+                })();
+                if let Err(error) = prepared {
+                    drop(candidate);
+                    self.hand_back(name, session);
+                    return Err(error);
+                }
                 self.publish_next(name, pos, value, session, candidate);
                 Ok(Some(value))
             }
@@ -351,7 +454,7 @@ impl DataFrame {
         let before = meta.state_before_last.take();
         let projected = before.as_ref().is_some_and(|before| before.same_allocation(&committed));
         let before = before.filter(|_| !projected);
-        Ok(Some((pos, CacheSession { committed, before, projected, advanced: None, _call: PhantomData })))
+        Ok(Some((pos, CacheSession { committed, before, projected, advanced: None, workspace: None, _call: PhantomData })))
     }
 
     /// Hand back a session whose row is not published: any staged row is dropped and
@@ -380,7 +483,7 @@ impl DataFrame {
     /// ```
     ///
     /// ```compile_fail,E0624
-    /// # fn around(df: &mut volas_core::DataFrame) { let _ = df.update_computed_anchors_with("a", Vec::new(), |_| Ok(())); }
+    /// # fn around(df: &mut volas_core::DataFrame) { let _ = df.update_computed_anchors_with("a", Vec::new(), None, |_, _| Ok(())); }
     /// ```
     pub fn publish_computed(&mut self, name: &str, publication: CachePublication<'_>) -> Result<()> {
         match publication {
@@ -393,8 +496,14 @@ impl DataFrame {
                 Ok(())
             }
             CachePublication::Rows { from, tail, continues, states, anchors, pending } => {
-                self.update_computed_anchors_with(name, anchors, |frame| {
-                    frame.publish_rows(name, (from, tail, continues), states, pending)
+                let anchor_cap = match &states {
+                    CacheStates::Replay { budget, .. } => {
+                        Some(budget.remaining().saturating_sub(tail.storage_bytes()) as u64)
+                    }
+                    _ => None,
+                };
+                self.update_computed_anchors_with(name, anchors, anchor_cap, |frame, anchor_bytes| {
+                    frame.publish_rows(name, (from, tail, continues), states, pending, anchor_bytes)
                 })
             }
         }
@@ -455,7 +564,7 @@ impl DataFrame {
 
     fn publish_rows(
         &mut self, name: &str, (from, tail, continues): (usize, &Column, bool),
-        states: CacheStates<'_>, pending: Option<Option<CheckpointRef>>,
+        states: CacheStates<'_>, pending: Option<Option<CheckpointRef>>, anchor_bytes: u128,
     ) -> Result<()> {
         let pos = self
             .column_pos(name)
@@ -487,7 +596,14 @@ impl DataFrame {
         super::computed::WRITE_CURSOR_LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
         let end = from + len;
         let valid = if continues { height } else { meta.valid_rows.max(end) };
-        let staged = Self::stage_states(meta, states, tail, valid)?;
+        let growth = if matches!(&states, CacheStates::Replay { .. })
+            && self.columns[pos].dtype() == tail.dtype() && tail.dtype() != crate::DType::Utf8
+        {
+            self.columns[pos].scatter_growth_bytes(from, tail.has_missing())?
+        } else {
+            0
+        };
+        let staged = Self::stage_states(meta, states, tail, valid, growth + anchor_bytes)?;
         let column = &mut self.columns[pos];
         let dtype = column.dtype();
         column.write_rows(from, tail).map_err(|err| match err {
@@ -528,7 +644,7 @@ impl DataFrame {
     /// last of `valid` rows and the row before it. `None` keeps the carried ones.
     #[allow(clippy::type_complexity)]
     fn stage_states(
-        meta: &ComputedMeta, states: CacheStates<'_>, tail: &Column, valid: usize,
+        meta: &ComputedMeta, states: CacheStates<'_>, tail: &Column, valid: usize, growth: u128,
     ) -> Result<Option<([Option<StateBuffer>; 2], Option<CheckpointRef>)>> {
         // A state describes the last row: a column without rows carries none, one with a
         // single row none before it.
@@ -543,7 +659,7 @@ impl DataFrame {
             CacheStates::Words(words) => (StateBuffer::word_pair(keep(words, valid), resident)?, None),
             CacheStates::Replay { states, pending, budget } => {
                 let states = keep(states, valid);
-                super::history::stage_replay(states, pending, resident + tail.storage_bytes(), budget)?
+                super::history::stage_replay(states, pending, resident + tail.storage_bytes() + growth, budget)?
             }
         }))
     }

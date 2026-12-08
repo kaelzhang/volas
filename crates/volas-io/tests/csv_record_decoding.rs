@@ -1,6 +1,5 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::path::Path;
 
 use volas_core::{datetime::epoch_text_to_ns, DataFrame, MemoryBudget, VolasError};
 use volas_io::{read_csv_table_from_reader, ReadCsvOptions};
@@ -101,16 +100,6 @@ fn assert_cap_tracks_peak(input: &str) {
 
 #[test]
 fn numeric_tokens_are_parsed_once_for_the_winning_candidate() {
-    // Both numeric parsers are called in classification. Materialization must
-    // consume their results instead of calling either parser a second time.
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut source = std::fs::read_to_string(src.join("lib.rs")).unwrap();
-    let inference = src.join("inference.rs");
-    if inference.is_file() {
-        source.push_str(&std::fs::read_to_string(inference).unwrap());
-    }
-    assert_eq!(source.matches(".parse").count(), 2, "extra CSV numeric parse sites");
-
     const CAP: u64 = 1024 * 1024;
     let options = ReadCsvOptions::default();
     let input = "integer,float,mixed\r\n,1.25,-000\r\n-9223372036854775808,+inf,\r\n7,-inf,1.5\r\n-0,NA,18446744073709551616\r\n";

@@ -13,7 +13,7 @@ English | [简体中文](https://github.com/kaelzhang/volas/blob/main/README.zh-
 
 It is **not** a general-purpose pandas replacement. It is a narrow, fast DataFrame for candlestick / OHLCV workflows: append a new bar, keep indicator columns cached, and refresh only the stale tail.
 
-A rejected multi-bar append or a same-period append that raises `MemoryError` leaves the `time_frame` frame and its open period unchanged. [Live cumulation](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#live-cumulation--a-tf-aware-dataframe)
+A rejected multi-bar append or a same-period append that raises `MemoryError` leaves the `time_frame` frame and its open period unchanged. [Live cumulation](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md#live-cumulation-api)
 
 **volas** is also a Rust [crate](https://github.com/kaelzhang/volas/blob/main/crates/volas/README.md). Its guide covers the data model, absolute row positions, checked writes and directive API. Set a frame's origin before it caches directives or retains leading rows. The [Rust continuation rules](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#rust-indicator-continuations) cover input admission, rejected states, row-bounded state capture, snapshot marks, explicit state snapshots and the reusable workspace for scalar directive steps. See the [migration guide](https://github.com/kaelzhang/volas/blob/main/docs/migration-3-to-4.md#rust-api-and-carried-state) for changing a column's role on a frame with retained history.
 
@@ -326,7 +326,8 @@ A naive `Timestamp` compares with NumPy datetime64 scalars and arrays by exact
 instant, even beyond the datetime64[ns] storage range. A NaT scalar (`pd.NaT`,
 `np.datetime64('NaT')`) is a missing cell value.
 Datetime cell text accepts `NaT` without regard to case. A NaT scalar raises
-`TypeError` in arithmetic or logical operations with non-datetime columns.
+`TypeError` in arithmetic or bitwise operations with non-datetime columns.
+See [Series bitwise operators](https://github.com/kaelzhang/volas/blob/main/docs/series-api.md#bitwise-operators).
 `isin` matches missing cells with missing probes and treats bool as `0` or `1`.
 [Missing values](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#missing-values-volasna)
 For equality and hashing, a whole-microsecond aware `Timestamp` uses its UTC `datetime` equivalent. Both folds of an ambiguous local datetime compare unequal. [Timestamp comparison](https://github.com/kaelzhang/volas/blob/main/pandas-differences/time-and-time-zones.md#datetime-is-i64-utc-epoch-nanoseconds)

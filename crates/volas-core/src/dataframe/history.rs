@@ -385,11 +385,12 @@ impl DataFrame {
 
     /// Publish anchors only after committing their cached values and endpoints.
     pub(super) fn update_computed_anchors_with<T>(
-        &mut self, name: &str, anchors: Vec<Checkpoint>, commit: impl FnOnce(&mut Self) -> Result<T>,
+        &mut self, name: &str, anchors: Vec<Checkpoint>, cap: Option<u64>,
+        commit: impl FnOnce(&mut Self, u128) -> Result<T>,
     ) -> Result<T> {
-        if anchors.is_empty() { return commit(self); }
-        let owner = self.computed.get(name).ok_or_else(|| VolasError::ColumnNotFound(name.to_owned()))?.anchors.try_share()?;
-        owner.keep_all_after(anchors, || commit(self))
+        if anchors.is_empty() { return commit(self, 0); }
+        let owner = self.computed.get(name).ok_or_else(|| VolasError::ColumnNotFound(name.to_owned()))?.anchors.try_share_in(cap)?;
+        owner.keep_all_after(anchors, cap, |anchor_bytes| commit(self, anchor_bytes))
     }
 
     /// The pending checkpoint of cached column `name` as of absolute row `at`, taken out,

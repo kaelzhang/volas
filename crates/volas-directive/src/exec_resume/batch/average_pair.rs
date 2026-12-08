@@ -41,6 +41,7 @@ pub(super) fn deferred_average_pair<'a>(
     ops: &'a Operands<'_>, cmd: &BoundCommand, marks: &[usize],
 ) -> Result<Option<AveragePair<'a>>> {
     if cmd.sub.is_some() || !matches!(cmd.name, "apo" | "ppo" | "macdext") { return Ok(None); }
+    if window::has_finite_difference(cmd.name, cmd.sub, cmd.args) { return Ok(None); }
     let Cow::Borrowed(data) = ops.f64(0, "close")? else { unreachable!("prepared complete input") };
     let ppo = window::recursive_ppo(cmd.name, cmd.args);
     let Some(averages) = window::averages(cmd.name, cmd.sub, cmd.args) else { return Ok(None); };
@@ -61,8 +62,8 @@ pub(super) fn deferred_average_pair<'a>(
         if !ops.all_bounded() && fast_values.iter().chain(&slow_values).any(|x| x.is_infinite()) {
             return Ok(None);
         }
-        for (row, (value, slow_value)) in fast_values.iter_mut().zip(slow_values).enumerate() {
-            *value = fast.finite_difference(slow, None, false, data, row).unwrap_or(*value - slow_value);
+        for (value, slow_value) in fast_values.iter_mut().zip(slow_values) {
+            *value -= slow_value;
         }
     }
     Ok(Some(AveragePair { values: fast_values, states: [fast_states, slow_states], width, scale_words }))

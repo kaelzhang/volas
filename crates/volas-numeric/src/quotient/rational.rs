@@ -191,13 +191,6 @@ impl<const K: usize> RollingRationals<K> {
         }
     }
 
-    pub(crate) fn subtract_channel(&mut self, from: usize, channel: usize) {
-        let (value, exp) = &self.numerators[channel];
-        let (term, term_exp) = (-value, *exp);
-        let (value, exp) = &mut self.numerators[from];
-        (*value, *exp) = combine_shifted(std::mem::take(value), *exp, term, term_exp);
-    }
-
     pub(crate) fn value(&self, channel: usize) -> Rational {
         let (value, exp) = &self.numerators[channel];
         (value.clone(), self.denominator.clone(), *exp)

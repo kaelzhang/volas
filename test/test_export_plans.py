@@ -21,7 +21,7 @@ import pytest
 
 import volas
 
-from .export_peak_measurement import child_prelude
+from .export_peak_measurement import child_prelude, interval_child_env
 from .test_series_admission_plans import _run, within_plan
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="measures the macOS or Linux footprint")
@@ -214,7 +214,7 @@ def _measure(owner: str, name: str, kind: str, missing: str, filled: bool, path:
             if base is not None:
                 result["peak"] = interval_peak_bytes(base)
         print(json.dumps(result))
-    """))
+    """), env=interval_child_env())
     return json.loads(out.splitlines()[-1])
 
 

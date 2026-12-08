@@ -13,10 +13,12 @@ Windows heap model behind the pricing has its x64 geometry on record.
 
 from __future__ import annotations
 
+import csv
 import json
 import re
 import sys
 import textwrap
+from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -24,7 +26,7 @@ import pyarrow as pa
 import pytest
 
 import volas
-from test.export_peak_measurement import child_prelude
+from test.export_peak_measurement import child_prelude, interval_child_env, required_interval_peak
 from test.host_cap import run_capped
 from test.test_series_admission_plans import _run
 
@@ -77,34 +79,30 @@ def _violations(path: Path) -> list[str]:
 def _capped(body: str, library: Path, pages: int = 64) -> list[dict]:
     """Run `body` in a child under a host cap of `pages` pages, with `report`
     defined, and return what it reported."""
-    script = child_prelude() + _REPORT + textwrap.dedent(body)
-    rc, stdout, stderr, peak, killed = run_capped(script, library, pages=pages)
+    script = _REPORT + textwrap.dedent(body)
+    rc, stdout, stderr, peak, killed = run_capped(script, library, pages=pages, env_overrides=interval_child_env())
     assert not killed and rc == 0, (rc, stdout, stderr, peak)
     assert peak < RSS_LIMIT_BYTES, peak
     return [json.loads(line[len(MARKER):]) for line in stdout.splitlines() if line.startswith(MARKER)]
 
 
 # One capped export, reported as a MARKER line: its plan, its refusal or
-# result, and the interval peak it held (None where the platform has no
-# resettable peak).
+# result, and the measured interval peak or its error.
 _REPORT = """
 import json
+from test.export_peak_measurement import measure_interval
 
 def report(name, plan, operation):
-    try:
-        baseline = begin_interval()
-    except OSError:
-        baseline = None
     result = None
-    try:
-        result = operation()
-    except MemoryError as error:
-        refusal = str(error)
-    else:
-        refusal = None
-    peak = interval_peak_bytes(baseline) if baseline is not None else None
+    with measure_interval() as measurement:
+        try:
+            result = operation()
+        except MemoryError as error:
+            refusal = str(error)
+        else:
+            refusal = None
     print("EXPORT_ALLOCATION " + json.dumps({
-        "name": name, "plan": plan, "refusal": refusal, "peak": peak, "cap": cap,
+        "name": name, "plan": plan, "refusal": refusal, **measurement, "cap": cap,
         "values": None if result is None or refusal else repr(result[:3].tolist()),
     }), flush=True)
     del result
@@ -186,8 +184,8 @@ def test_explicit_export_uses_one_admitted_working_set(host_cap_library):
     for name in ("float32 past cap", "text one row past cap", "text one byte past cap"):
         result = by_name[name]
         assert result["refusal"] is not None and "physical memory" in result["refusal"], result
-        if result["peak"] is not None:
-            assert result["peak"] < cap // 8, result
+        peak = required_interval_peak(result)
+        assert peak < cap // 8, result
 
 
 def test_many_short_strings_pay_for_the_actual_conversion(host_cap_library):
@@ -222,14 +220,14 @@ def test_many_short_strings_pay_for_the_actual_conversion(host_cap_library):
         result = by_name[name]
         assert result["refusal"] is None, result
         assert result["plan"] <= result["cap"], result
-        if result["peak"] is not None:
-            assert result["peak"] <= result["cap"], result
+        peak = required_interval_peak(result)
+        assert peak <= result["cap"], result
     for name in ("M8", "text object", "number object"):
         result = by_name[name]
         assert result["plan"] > result["cap"], result
         assert result["refusal"] is not None and "physical memory" in result["refusal"], result
-        if result["peak"] is not None:
-            assert result["peak"] < result["cap"] // 8, result
+        peak = required_interval_peak(result)
+        assert peak < result["cap"] // 8, result
 
 
 def test_tracing_affects_only_exports_that_allocate_python_boxes():
@@ -313,8 +311,8 @@ def test_filled_native_export_prices_output_and_mask_together(host_cap_library):
     for name in ("series filled", "frame filled", "frame mixed filled"):
         result = by_name[name]
         assert result["refusal"] is not None and "physical memory" in result["refusal"], result
-        if result["peak"] is not None:
-            assert result["peak"] < cap // 8, result
+        peak = required_interval_peak(result)
+        assert peak < cap // 8, result
     for name in ("series unfilled", "series dense filled", "series exact"):
         assert by_name[name]["refusal"] is None, by_name[name]
 
@@ -377,18 +375,47 @@ def test_row_exports_are_catalogued_and_admitted(host_cap_library):
             raise SystemExit(0)
         out = row.to_dict()
         print(plan, interval_peak_bytes(base))
-    """))
+    """), env=interval_child_env())
     if out.startswith("UNMEASURED"):
         pytest.skip(f"unmeasured platform configuration: {out.strip()}")
     plan, peak = map(int, out.split())
     assert peak <= plan * 1.01, (plan, peak)
 
 
-# Check the archived geometry and the model's scaled upper bound independently.
+# Keep the fallback model checked while independent calibration is unavailable.
 PYHEAP = SOURCE / "pyheap.rs"
+WINDOWS_HEAP_FIXTURE = ROOT / "test" / "fixtures" / "windows_export_heap.tsv"
+WINDOWS_HEAP_ROUTE = ("runtime", "abi", "allocator", "route")
+WINDOWS_HEAP_PROVENANCE = WINDOWS_HEAP_ROUTE + ("method", "source")
+WINDOWS_HEAP_GEOMETRY = ("header", "bucket", "first_request", "last_request", "request", "measured", "expected")
 
 
-def test_windows_model_covers_bucket_boundaries():
+@pytest.fixture(scope="module")
+def windows_heap_rows():
+    with WINDOWS_HEAP_FIXTURE.open(encoding="utf-8", newline="") as fixture:
+        rows = csv.DictReader(fixture, delimiter="\t")
+        assert tuple(rows.fieldnames or ()) == WINDOWS_HEAP_PROVENANCE + WINDOWS_HEAP_GEOMETRY
+        return list(rows)
+
+
+def test_windows_model_covers_bucket_boundaries(windows_heap_rows):
+    if windows_heap_rows:
+        requests = defaultdict(set)
+        bands = defaultdict(set)
+        for row in windows_heap_rows:
+            route = tuple(row[field] for field in WINDOWS_HEAP_ROUTE)
+            first, last, request = (int(row[field]) for field in ("first_request", "last_request", "request"))
+            measured, expected = int(row["measured"]), int(row["expected"])
+            assert first <= request <= last, row
+            assert 0 < request <= measured <= expected and 10 * expected <= 11 * measured, row
+            requests[route].add(request)
+            bands[route].add((first, last))
+        for route, intervals in bands.items():
+            for first, last in intervals:
+                edges = {boundary + delta for boundary in (first, last) for delta in (-1, 0, 1)}
+                assert {point for point in edges if 513 <= point <= 300_000} <= requests[route], (route, first, last)
+        return
+
     text = PYHEAP.read_text()
     assert "fn the_windows_heap_bounds_scaled_entries()" in text
     assert "entry <= WINDOWS_LFH_BOUND" in text
@@ -405,7 +432,14 @@ def test_windows_model_covers_bucket_boundaries():
         assert request + header <= estimate and estimate * 10 <= (request + header) * 11
 
 
-def test_windows_model_records_x64_geometry():
+def test_windows_model_records_x64_geometry(windows_heap_rows):
+    if windows_heap_rows:
+        for row in windows_heap_rows:
+            assert all((row[field] or "").strip() for field in WINDOWS_HEAP_PROVENANCE), row
+            assert row["abi"] == "windows-x86_64", row
+            assert 0 <= int(row["header"]) <= int(row["measured"]) and int(row["bucket"]) > 0, row
+        return
+
     text = PYHEAP.read_text()
     assert "Understanding the Low Fragmentation Heap" in text
     assert "Listing 10" in text

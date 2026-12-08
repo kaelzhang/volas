@@ -30,6 +30,18 @@ pub struct AdmittedWorkspace {
 }
 
 impl AdmittedWorkspace {
+    /// Heap storage for the workspace's shared capacity token.
+    #[doc(hidden)]
+    pub const fn owner_bytes() -> u128 {
+        super::state::share_bytes::<super::state::Capacity>() as u128
+    }
+
+    /// Remaining capacity after accounting for the caller's live buffers.
+    #[doc(hidden)]
+    pub fn remaining_bytes(&self) -> Option<u64> {
+        self.remaining
+    }
+
     pub(crate) fn capacity(&self) -> u128 {
         self.remaining.map_or(0, u128::from)
     }
@@ -199,8 +211,13 @@ pub struct AdmittedPlan {
 impl AdmittedPlan {
     /// Redeem a workspace for staged reuse within the admitted working set.
     pub fn workspace(&mut self, slot: WorkspaceSlot) -> Result<AdmittedWorkspace> {
+        self.conditional_workspace(slot, 0)
+    }
+
+    pub(super) fn conditional_workspace(&mut self, slot: WorkspaceSlot, headroom: u128) -> Result<AdmittedWorkspace> {
         let ((persistent_slot, persistent), (transient_slot, transient)) = (slot.persistent, slot.transient);
-        let capacity = u64::try_from(persistent.saturating_add(transient)).expect("admitted within host memory");
+        let capacity = u64::try_from(persistent.saturating_add(transient).saturating_add(headroom))
+            .expect("admitted within host memory");
         let state_capacity = super::state::StateShare::try_new(
             super::state::Capacity::new(capacity, 0), None, self.role,
         )?;

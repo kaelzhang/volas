@@ -185,22 +185,16 @@ fn freeze(frame: &DataFrame, node: &Arc<Ast>, name: &str) -> DataFrame {
 
 #[test]
 fn steady_updates_do_not_copy_window_width() {
-    let runtime = include_str!("../src/frame_runtime.rs");
-    let advance_source = runtime.split("pub fn advance_cached(").nth(1).unwrap()
-        .split("pub fn refresh_cached(").next().unwrap();
-    let scalar_codec = include_str!("../src/exec_resume/state.rs");
-    assert!(!(advance_source.contains("None => session.step_words")
-        && scalar_codec.contains("stored.copy_from_slice(&words[..scratch_at])")),
-        "finite and chained live paths stage the entire canonical tail on each row");
-
-    for case in 0..3 {
+    for case in 0..5 {
         #[cfg(debug_assertions)]
         let mut reference_traffic = None;
         for width in [32, 256, 50_000] {
             let expression = match case {
                 0 => format!("ma:{width}"),
                 1 => format!("sum:{width}"),
-                _ => format!("ma:{width}@(ema:3) + 1"),
+                2 => format!("ma:{width}@(ema:3) + 1"),
+                3 => "macdext.signal:12,0,26,0,9,0".into(),
+                _ => "dma.ama:10,50,10".into(),
             };
             let node = Arc::new(parse(&expression).unwrap().as_ref().clone());
             let mut frame = cached(history(width), &node, &expression);
@@ -241,7 +235,9 @@ fn steady_updates_do_not_copy_window_width() {
             #[cfg(debug_assertions)]
             {
                 assert!(traffic.windows(2).all(|pair| pair[0] == pair[1]),
-                    "{expression} changed its write or read count between append and replacement");
+                    "{expression} changed its write or read count between append and replacement: {traffic:?}");
+                assert!(traffic.iter().all(|[reads, writes]| *reads <= 1024 && *writes <= 1024),
+                    "{expression} did not keep append and replacement within the steady traffic budget");
                 if let Some(expected) = &reference_traffic {
                     assert_eq!(&traffic, expected, "{expression} changed its steady storage traffic");
                 } else {
@@ -285,13 +281,15 @@ fn steady_updates_do_not_copy_window_width() {
     let mut frame = cached(history(32), &node, expression);
     frame.append(&input(vec![36.0])).unwrap();
     let before = freeze(&frame, &node, expression);
-    assert_eq!(advance(&mut frame, expression, &node), None);
+    let (value, cold) = allocations(64 * 8, || advance(&mut frame, expression, &node));
+    assert_eq!(value, None);
+    assert!(cold.calls <= 1, "a declined row reopened its frozen tail");
     assert_endpoints(&frame, &before);
     assert_eq!(advance(&mut frame, expression, &node), None);
     assert_endpoints(&frame, &before);
-    transactional_ring_preserves_its_endpoints();
 }
 
+#[test]
 fn transactional_ring_preserves_its_endpoints() {
     const LAYOUT: RingLayout = RingLayout { reach: 2, slots: 1, kernel_words: 0 };
 

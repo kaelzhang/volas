@@ -102,7 +102,8 @@ impl MaskedLayout {
                 | NumpyKind::Other
                 | NumpyKind::Complex
                 | NumpyKind::Duration
-                | NumpyKind::Binary,
+                | NumpyKind::Bytes
+                | NumpyKind::Void,
                 _,
             ) => return Ok(Self::Fallback { itemsize }),
         };
@@ -194,7 +195,8 @@ impl<'py> MaskedArrayPlan<'py> {
             | NumpyKind::Complex
             | NumpyKind::Instant
             | NumpyKind::Duration
-            | NumpyKind::Binary
+            | NumpyKind::Bytes
+            | NumpyKind::Void
             | NumpyKind::Other => None,
         };
         let retained = text.unwrap_or(layout_bytes);

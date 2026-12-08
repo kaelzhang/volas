@@ -55,4 +55,4 @@ bar as a missing row. The supported aggregations per dtype are tabled in
 [Cumulation](../docs/cumulation.md) (a datetime has no `sum`; `bool` / `str` only
 `first` / `last`), and an unsupported pair is rejected when the frame is built.
 Cumulation or a live rollover raises `MemoryError` if its required buffers
-cannot be reserved. See [live cumulation](../docs/dataframe-api.md#live-cumulation--a-tf-aware-dataframe).
+cannot be reserved. See [live cumulation](../docs/cumulation.md#live-cumulation-api).

@@ -311,6 +311,25 @@ fn willr_kernel<const BANDED: bool>(high: &[f64], low: &[f64], close: &[f64], pe
     out
 }
 
+/// Evaluate one Williams %R row over its retained high and low windows.
+#[doc(hidden)]
+pub fn willr_step(high: &[f64], low: &[f64], close: &[f64], period: usize, row: usize) -> Option<f64> {
+    let end = row.checked_add(1)?;
+    if period == 0 || !crate::missing::same_len(&[high, low, close]) { return None; }
+    let close = *close.get(row)?;
+    let Some(start) = end.checked_sub(period) else { return Some(f64::NAN); };
+    let (high, low) = (high.get(start..end)?, low.get(start..end)?);
+    if !close.is_finite() { return Some(f64::NAN); }
+    let mut highest = f64::NEG_INFINITY;
+    let mut lowest = f64::INFINITY;
+    for (&high, &low) in high.iter().zip(low) {
+        if !high.is_finite() || !low.is_finite() { return Some(f64::NAN); }
+        highest = highest.max(high);
+        lowest = lowest.min(low);
+    }
+    Some(willr_value::<false>(highest, lowest, close))
+}
+
 /// Williams %R from a window's extremes and the close: `(HH − close) · (−100 / (HH − LL))`,
 /// `0` for a flat range — TA-Lib's formula with one range reciprocal instead of its
 /// `(range / −100)` and second division. The extremes' zeros are made `+0` first

@@ -7,7 +7,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::materialization::{
-    state::{share_bytes, StateCharge, StateShare}, MemoryBudget, StateWorkspace,
+    state::{share_bytes, StateCharge, StateShare}, AdmittedWorkspace, MemoryBudget, StateWorkspace,
 };
 use crate::{Result, VolasError};
 
@@ -165,6 +165,8 @@ impl WordSession {
 
     pub(crate) fn seed(words: &[f64], storage: &mut [f64]) -> Self {
         storage[..words.len()].copy_from_slice(words);
+        #[cfg(debug_assertions)]
+        ring::record_traffic(words.len(), words.len());
         Self { len: words.len(), current: 0, previous: None }
     }
 
@@ -225,26 +227,33 @@ pub(super) struct WordScratch {
 }
 
 impl WordScratch {
-    pub(super) fn take(len: usize, resident: u128) -> Result<Self> {
+    pub(super) fn take(len: usize, resident: u128, workspace: Option<&AdmittedWorkspace>) -> Result<Self> {
         let mut scratch = Self { words: WORD_POOL.with_borrow_mut(std::mem::take), charged: 0 };
         if scratch.words.capacity() < len {
             scratch.words = Vec::new();
         }
-        scratch.charge(len, resident, (len as u128 * 8).max(vec_bytes(&scratch.words)))?;
+        if workspace.is_some_and(|space| space.check(len, resident + Self::active_bytes() + vec_bytes(&scratch.words)).is_err()) {
+            scratch.words = Vec::new();
+        }
+        scratch.charge(len, resident, (len as u128 * 8).max(vec_bytes(&scratch.words)), workspace)?;
         if scratch.words.capacity() < len {
             crate::reserve_row_storage(len, "continuation scratch", |n| scratch.words.try_reserve_exact(n))?;
-            scratch.charge(len, resident, vec_bytes(&scratch.words))?;
+            scratch.charge(len, resident, vec_bytes(&scratch.words), workspace)?;
         }
         scratch.words.resize(len, 0.0);
         Ok(scratch)
     }
 
-    fn charge(&mut self, len: usize, resident: u128, bytes: u128) -> Result<()> {
+    fn charge(&mut self, len: usize, resident: u128, bytes: u128, workspace: Option<&AdmittedWorkspace>) -> Result<()> {
         let budget = MemoryBudget::host_default();
         let added = bytes - u128::from(self.charged);
         let mut active = ACTIVE_WORD_BYTES.load(Ordering::Relaxed);
         loop {
-            budget.check_transient(len, resident + u128::from(active) + added, "continuation scratch")?;
+            let peak = resident + u128::from(active) + added;
+            match workspace {
+                Some(workspace) => workspace.check(len, peak)?,
+                None => budget.check_transient(len, peak, "continuation scratch")?,
+            }
             let added = added as u64; // The host ceiling is a u64.
             if added == 0 {
                 return Ok(());
@@ -315,6 +324,22 @@ impl StateBuffer {
         let resident = resident.saturating_add(if accounted { 0 } else { self.allocated_bytes() });
         let mut workspace = StateWorkspace::admit("continuation snapshot", resident, bytes, budget)?;
         self.snapshot_vec(&mut workspace)
+    }
+
+    pub(super) fn snapshot_in(&self, resident: u128, workspace: &AdmittedWorkspace) -> Result<StateSnapshot<'_>> {
+        if let Some(words) = self.words() {
+            return Ok(StateSnapshot(SnapshotWords::Borrowed(words)));
+        }
+        let workspace = workspace.with_resident(resident.saturating_add(self.workspace_resident(Some(workspace))));
+        self.snapshot_vec(&mut StateWorkspace::within("continuation snapshot", &workspace))
+    }
+
+    pub(super) fn workspace_resident(&self, workspace: Option<&AdmittedWorkspace>) -> u128 {
+        if workspace.is_some_and(|workspace| StateWorkspace::within("continuation state", workspace).owns(&self.0)) {
+            0
+        } else {
+            self.allocated_bytes()
+        }
     }
 
     pub(crate) fn snapshot_vec(&self, workspace: &mut StateWorkspace) -> Result<StateSnapshot<'static>> {
@@ -460,9 +485,16 @@ impl StateBuffer {
     /// Copy `session`, opened from a state that is shared, frozen or another activity,
     /// into a new exclusive slot admitted with that state still resident. Its storage
     /// is the shared session's own, or is seeded from the state's words.
+    #[cfg(test)]
+    pub(crate) fn stage_copy<T: LiveState>(slot: &mut Option<Self>, session: T, source: &Self, resident: u128) -> Result<bool> {
+        Self::stage_copy_in(slot, session, source, resident, None)
+    }
+
     #[cold]
     #[inline(never)]
-    pub(crate) fn stage_copy<T: LiveState>(slot: &mut Option<Self>, session: T, source: &Self, resident: u128) -> Result<bool> {
+    pub(super) fn stage_copy_in<T: LiveState>(
+        slot: &mut Option<Self>, session: T, source: &Self, resident: u128, workspace: Option<&AdmittedWorkspace>,
+    ) -> Result<bool> {
         *slot = None;
         let count = session.storage_len();
         let shared = source.live_storage::<T>();
@@ -472,13 +504,22 @@ impl StateBuffer {
             return Ok(false);
         }
         let words = if shared.is_none() && count != 0 {
-            Some(source.snapshot(resident.saturating_sub(source.allocated_bytes()), &mut MemoryBudget::host_default())?)
+            let extra = resident.saturating_sub(source.workspace_resident(workspace));
+            Some(match workspace {
+                Some(workspace) => source.snapshot_in(extra, workspace)?,
+                None => source.snapshot(extra, &mut MemoryBudget::host_default())?,
+            })
         } else {
             None
         };
-        let encoded = words.as_ref().map_or(0, |words| if source.words().is_some() { 0 } else { size_of_val(words.as_ref()) as u128 });
+        let encoded = words.as_ref().map_or(0, |words| {
+            if workspace.is_some() || source.words().is_some() { 0 } else { size_of_val(words.as_ref()) as u128 }
+        });
         let bytes = Self::stage_bytes::<T>(slot, count)?;
-        let mut workspace = StateWorkspace::admit_host("live continuation state", resident + encoded, bytes)?;
+        let mut workspace = match workspace {
+            Some(workspace) => StateWorkspace::within("live continuation state", &workspace.with_resident(resident + encoded)),
+            None => StateWorkspace::admit_host("live continuation state", resident + encoded, bytes)?,
+        };
         let mut valid = true;
         let mut candidate = None;
         Self::stage_live(&mut candidate, count, &mut workspace, |storage| {

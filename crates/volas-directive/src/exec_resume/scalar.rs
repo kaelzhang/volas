@@ -11,7 +11,7 @@ use crate::exec::{arg_f64, arg_usize};
 use crate::spec::Resume;
 use crate::types::{ArgValue, Ast};
 use volas_compute::raw::indicators as ind;
-use volas_core::DataFrame;
+use volas_core::{DataFrame, Result, dataframe::CacheSession, materialization::AdmittedWorkspace};
 
 use super::{bound, resume_of};
 
@@ -53,54 +53,84 @@ pub fn execute_resume_step(
     next: &mut [f64],
     scratch: &mut ResumeScratch,
 ) -> Option<f64> {
-    scalar_step(df, node, prev_state, (row, since), next, Some(scratch))
+    scalar_step(df, node, prev_state, (row, since), next, Some(scratch), None, 0).ok().flatten()
 }
 
-/// A canonical step into storage already private to a cache transaction.
-/// A decline may have written part of the destination.
+pub(crate) enum StepOutcome {
+    NotApplicable,
+    Declined,
+    Stepped(f64),
+}
+
+impl StepOutcome {
+    pub(super) fn stepped(value: Option<f64>) -> Self {
+        value.map_or(Self::Declined, Self::Stepped)
+    }
+}
+
+pub(crate) fn advance(
+    session: &mut CacheSession<'_>, df: &DataFrame, ast: &Ast, position: (usize, usize),
+) -> Result<StepOutcome> {
+    match super::live_row(df, ast, position) {
+        Some(super::LiveRow::Smoothing(row)) => {
+            return session.step_live(df, |state| row.open(state), |_, live| row.advance(live)).map(StepOutcome::stepped);
+        }
+        Some(super::LiveRow::Volatility(row)) => {
+            return session.step_live(df, |state| row.open(state), |_, live| row.advance(live)).map(StepOutcome::stepped);
+        }
+        Some(super::LiveRow::Unavailable) => return Ok(StepOutcome::Declined),
+        None => {}
+    }
+    match super::state::advance_ring(session, df, ast, position)? {
+        StepOutcome::NotApplicable => session.step_words_in(df, |input, prev, _, next, workspace, resident| {
+            step_prepared(input, ast, prev, position, next, workspace, resident)
+        }).map(StepOutcome::stepped),
+        outcome => Ok(outcome),
+    }
+}
+
+/// The caller owns this candidate and publishes it only on success.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn step_prepared(
     df: &DataFrame, node: &Ast, prev_state: &[f64], position: (usize, usize), next: &mut [f64],
-) -> Option<f64> {
-    scalar_step(df, node, prev_state, position, next, None)
+    workspace: Option<&AdmittedWorkspace>, resident: u128,
+) -> Result<Option<f64>> {
+    scalar_step(df, node, prev_state, position, next, None, workspace, resident)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scalar_step(
     df: &DataFrame, node: &Ast, prev_state: &[f64], (row, since): (usize, usize), next: &mut [f64],
-    scratch: Option<&mut ResumeScratch>,
-) -> Option<f64> {
+    scratch: Option<&mut ResumeScratch>, workspace: Option<&AdmittedWorkspace>, resident: u128,
+) -> Result<Option<f64>> {
     if next.len() != prev_state.len() || row >= df.height()
         || !super::holds_operands(df, node, row, since) {
-        return None;
+        return Ok(None);
     }
     if let crate::types::Continuation::Own(cmd) = node.continuation() {
         let bc = bound(cmd);
-        if let Some(codec) = super::recurrence::codec(bc.name, bc.sub, bc.args) {
-            if let super::recurrence::Codec::Volatility(codec) = codec {
-                let state = super::state::Node::read(prev_state)?;
-                let required = state.unseeded_rows().unwrap_or(codec.seed_rows());
-                if !super::recurrence::enough_rows(df.origin(), row, since, required) { return None; }
-            }
-            let mut values = [0.0; 3];
-            for (slot, &name) in bc.spec.series.iter().enumerate() {
-                values[slot] = super::row::operand(df, cmd, slot, name, row, &|_, _| None)?;
-            }
-            return super::state::recurrence_step(&bc, codec, prev_state, next, values);
+        if let Some(super::recurrence::Codec::Volatility(codec)) =
+            super::recurrence::codec(bc.name, bc.sub, bc.args)
+        {
+            let state = continued!(super::state::Node::read(prev_state));
+            let required = state.unseeded_rows().unwrap_or(codec.seed_rows());
+            if !super::recurrence::enough_rows(df.origin(), row, since, required) { return Ok(None); }
         }
     }
     let step = |staged: &mut [f64]| match node.continuation() {
-        crate::types::Continuation::Chain(_) => super::chain::step(df, node, prev_state, row, staged),
+        crate::types::Continuation::Chain(_) => super::chain::step(df, node, prev_state, row, staged, workspace, resident),
         crate::types::Continuation::Own(cmd) if resume_of(cmd) == Resume::Step => {
-            super::state::planned_step(df, &bound(cmd), prev_state, row, staged, |slot, default, wanted| {
+            super::state::planned_step(df, &bound(cmd), prev_state, row, staged, workspace, resident, |slot, default, wanted| {
                 super::row::operand(df, cmd, slot, default, wanted, &|_, _| None)
             })
         }
-        _ => None,
+        _ => Ok(None),
     };
     let Some(scratch) = scratch else { return step(next); };
     let staged = scratch.staged(prev_state.len());
-    let value = step(staged)?;
+    let value = continued!(step(staged)?);
     next.copy_from_slice(staged);
-    Some(value)
+    Ok(Some(value))
 }
 
 /// The step of the bound command `name` / `sub` at `row` over the prepared operands (see

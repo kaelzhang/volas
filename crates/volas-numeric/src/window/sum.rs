@@ -1,7 +1,7 @@
-use crate::exact::{Center, Csum};
+use crate::exact::{Center, Csum, RecoveryBox};
 use crate::ieee::{shift, unbiased_exponent};
 use crate::wide::{Wide, WideExpansion, WideSum};
-use crate::partials::{ordinary, try_box};
+use crate::partials::ordinary;
 use crate::{SpillBudget, SpillExhausted};
 
 use super::{SlidingWideSum,
@@ -11,7 +11,7 @@ use super::{SlidingWideSum,
 
 enum SumMode<'a> {
     Scaled { exp: i32, sum: Csum },
-    Wide { sum: Box<WideExpansion<'a>> },
+    Wide { sum: RecoveryBox<'a, WideExpansion<'a>> },
 }
 
 /// Amortized O(n) sliding exact sum over rolling or expanding windows.
@@ -151,8 +151,9 @@ impl<'a> SlidingSumState<'a> {
             }
         }
         sum.compress();
+        let sum = RecoveryBox::try_new(sum, self.budget)?;
         self.count = count;
-        self.mode = SumMode::Wide { sum: try_box(sum)? };
+        self.mode = SumMode::Wide { sum };
         self.seg_end = if window == usize::MAX { n } else { segment_end(i, window, n) };
         self.next_row = i + 1;
         Ok(())

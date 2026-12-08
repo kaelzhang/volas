@@ -1,7 +1,8 @@
-"""Shared fixtures of the frame input admission suites: the filler that prices a frame
-without ever being read, and a probe runner for child processes."""
+"""Array-like fillers that price frame inputs without storing or reading any values."""
 
 UNREADABLE = '''
+import numpy as np
+
 class FillerRead(Exception):
     """Raised by every read of a filler's values."""
 
