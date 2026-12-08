@@ -691,6 +691,26 @@ mod tests {
         }
     }
 
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[test]
+    fn windows_heap_blocks_fit_independent_calibration() {
+        let fixture = include_str!("../../../test/fixtures/windows_export_heap.tsv");
+        let mut rows = fixture.lines().skip(1).peekable();
+        assert!(rows.peek().is_some(), "independent Windows x64 heap measurements are unavailable");
+        for line in rows {
+            let fields: Vec<_> = line.split('\t').collect();
+            let [_, "windows-x86_64", _, route, _, _, _, _, _, _, request, measured, expected] = fields.as_slice() else {
+                panic!("invalid Windows heap calibration row: {line}");
+            };
+            let request: u128 = request.parse().unwrap();
+            let measured: u128 = measured.parse().unwrap();
+            let expected: u128 = expected.parse().unwrap();
+            let plan = whole(windows_heap_block(request));
+            assert!(request <= measured && measured <= plan && plan <= expected, "{route}: {line}, plan={plan}");
+            assert!(plan * 10 <= measured * 11, "{route}: {line}, plan={plan}");
+        }
+    }
+
     #[test]
     fn the_system_allocator_prices_a_block_at_least_its_request() {
         for request in [513u128, 1041, 1541, 5041, 20041, 40000, 100_000, 9_000_000] {
