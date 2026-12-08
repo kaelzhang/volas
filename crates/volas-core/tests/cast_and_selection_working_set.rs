@@ -11,13 +11,18 @@ use volas_core::{
 };
 
 #[test]
-fn each_cast_has_one_entry_for_its_mandatory_storage() {
-    let source = include_str!("../src/column/cast.rs");
-    let target_impl = source.split_once("impl CastTarget<'_> {").unwrap().1
-        .split_once("#[derive(Clone, Copy)]").unwrap().0;
-    if let Some((_, check)) = target_impl.split_once("fn pre_read_bytes(") {
-        let check = check.split_once("\n    }").unwrap().0;
-        assert!(!check.contains("DType::"), "the pre-read check must get its layout from the cast plan");
+fn datetime_to_integer_plans_price_values_and_validity() {
+    let target = CastTarget::DType(DType::I64);
+    for (epochs, bitmap_words) in [(vec![], 0), (vec![-1, 0, 3], 0), (vec![-1, NAT, 3], 1)] {
+        let input = Column::datetime(epochs).unwrap();
+        let values = (input.len() * size_of::<i64>()) as u128;
+        let word = size_of::<u64>() as u128;
+        let unbuilt = plan_cast_unbuilt(target, Some(DType::Datetime), input.len()).unwrap();
+        assert_eq!(unbuilt.persistent_bytes(), values + u128::from(!input.is_empty()) * word);
+        assert_eq!(unbuilt.transient_bytes(), 0);
+        let built = target.action(&input).unwrap();
+        assert_eq!(built.persistent_bytes(), values + bitmap_words * word);
+        assert_eq!(built.transient_bytes(), 0);
     }
 }
 
@@ -155,21 +160,7 @@ fn float_bitwise_and_window_admission_have_named_failures() {
 }
 
 #[test]
-fn integer_and_boolean_text_prices_skip_formatting() {
-    let source = include_str!("../src/column/text_price.rs");
-    let pricing = source.split_once("pub fn text_cast_price(").unwrap().1
-        .split_once("\nimpl Column {").unwrap().0;
-    let built = source.rsplit_once("fn text_cast_price(").unwrap().1;
-    for body in [pricing, built] {
-        assert!(body.contains(".add_cell("), "both input forms share the text price accumulator");
-    }
-    let present = source.split_once("fn present_bytes(").unwrap().1
-        .split_once("\nfn integer_bytes(").unwrap().0;
-    let numeric = present.split_once("Self::F64").unwrap().0;
-    assert!(numeric.contains("integer_bytes("));
-    assert!(numeric.contains("bool_text(flag).len()"));
-    assert!(!numeric.contains("write"));
-
+fn integer_and_boolean_text_prices_match_written_cells() {
     let ints = [
         (Some(i64::MIN), Some("-9223372036854775808")),
         (Some(i64::MAX), Some("9223372036854775807")),
@@ -203,6 +194,9 @@ fn integer_and_boolean_text_prices_skip_formatting() {
         let out = col.astype(target).unwrap();
         assert_eq!(target.action(&col).unwrap().persistent_bytes(), out.storage_bytes());
         assert_eq!(out.validity_mask(true), col.validity_mask(true));
+        let whole = text_cast_price(cells.iter().copied());
+        assert_eq!(whole.payload_bytes, expected.iter().flatten().map(|text| text.len() as u128).sum::<u128>());
+        assert_eq!(whole.has_missing, expected.iter().any(Option::is_none));
         for (row, (cell, want)) in cells.into_iter().zip(expected).enumerate() {
             let actual = out.str_at(row).unwrap();
             assert_eq!(actual, want.unwrap_or(""));

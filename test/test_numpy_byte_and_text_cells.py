@@ -10,6 +10,7 @@ either: like bytes, a masked one is refused by its kind before its mask is read.
 """
 
 import gc
+import re
 import tracemalloc
 
 import numpy as np
@@ -169,8 +170,9 @@ def test_masked_complex_and_timedelta_are_refused_by_text_and_datetime_columns(v
     ids=["complex", "timedelta"],
 )
 def test_masked_complex_and_timedelta_arrays_are_refused_as_columns(values, refusal):
-    with pytest.raises(TypeError, match=refusal):
+    with pytest.raises(TypeError) as raised:
         volas.DataFrame({"a": values})
+    assert re.fullmatch(refusal, str(raised.value))
     df = _frame()
     with pytest.raises(TypeError, match=refusal):
         df["b"] = np.ma.array(np.ma.getdata(values).repeat(3), mask=[True] * 3)

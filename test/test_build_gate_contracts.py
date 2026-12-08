@@ -266,23 +266,20 @@ def raw_path(name, *args, mutable=None):
     return path if mutable is None else {"borrowed_ref": {"is_mutable": mutable, "type": path}}
 
 
-def test_raw_recovery_constructors_have_distinct_storage_probes():
+def test_raw_recovery_constructor_uses_bounded_and_capped_storage_probes():
     from scripts.test_raw_admission import call_for
 
     stage = raw_path("MaStage")
     optional = raw_path("Option", raw_path("AdmittedWorkspace"))
-    for name, inputs, field in (
-        ("new", [("stage", stage)], "recovery"),
-        ("try_new_in", [("stage", stage), ("workspace", optional), ("live", {"primitive": "u128"})],
-         "capped_recovery"),
-    ):
-        output = raw_path("Result", raw_path("Option", raw_path("Self")))
-        _, periods, fields, expression = call_for(
-            f"indicators::FiniteMeanRecovery::{name}", raw_signature(*inputs, output=output))
-        # The window comes from the recovery fixture, not the generic period sweep.
-        assert periods == 0 and fields == {field}
-        assert "case.input.stage(case.input.recovery_period)" in expression
-        assert expression.startswith("rejection(")
+    inputs = [("stage", stage), ("workspace", optional), ("live", {"primitive": "u128"})]
+    output = raw_path("Result", raw_path("Option", raw_path("Self")))
+    _, periods, fields, expression = call_for(
+        "indicators::FiniteMeanRecovery::try_new_in", raw_signature(*inputs, output=output))
+    # The window comes from the recovery fixture, not the generic period sweep.
+    assert periods == 0 and fields == {"capped_recovery"}
+    assert "case.input.stage(case.input.recovery_period)" in expression
+    assert expression.startswith("rejection(")
+    assert "case.input.switch.then(" in expression
 
 
 @pytest.mark.parametrize(("path", "inputs", "columns", "state"), [
@@ -364,11 +361,12 @@ def test_raw_block_codec_maps_independent_input_and_output_lengths(path, inputs,
      "Some(!case.input.snapshot_stage().capture_pass(&[1.0; SNAPSHOT_ROWS], 0, &[SNAPSHOT_MARK], None).unwrap().unwrap().1"
      ".has(case.input.end))"),
     # A stage averages a window of its own period.
-    ("indicators::MaStage::wide_finite_mean",
+    ("indicators::MaStage::wide_finite_mean_in",
      [("self", {"borrowed_ref": {"is_mutable": False, "type": {"generic": "Self"}}}),
-      ("ring", raw_slice("f64")), ("wide_ring", raw_slice("f64")), ("shift", {"primitive": "i32"})],
-     raw_path("Option", raw_path("Wide")), 2, set(),
-     ".wide_finite_mean(case.input.window(0, case.input.period(0)), case.input.window(1, case.input.period(0)), 0))"),
+      ("ring", raw_slice("f64")), ("wide_ring", raw_slice("f64")), ("shift", {"primitive": "i32"}),
+      ("workspace", raw_path("Option", raw_path("AdmittedWorkspace"))), ("resident", {"primitive": "u128"})],
+     raw_path("Result", raw_path("Option", raw_path("Wide"))), 2, set(),
+     ".wide_finite_mean_in(case.input.window(0, case.input.period(0)), case.input.window(1, case.input.period(0)), 0,"),
     ("indicators::stoch_state_len_for",
      [("stages", {"borrowed_ref": {"is_mutable": False, "type": {"slice": {"tuple": [
          {"primitive": "usize"}, {"primitive": "usize"}]}}}})],
@@ -378,10 +376,6 @@ def test_raw_block_codec_maps_independent_input_and_output_lengths(path, inputs,
      [("truth", {"borrowed_ref": {"is_mutable": False, "type": {"slice": raw_path(
          "Option", {"primitive": "bool"})}}}), ("tail", raw_slice("f64"))],
      None, 2, set(), "(case.input.truth(0), case.input.column(1))"),
-    ("indicators::FiniteMeanRecovery::push",
-     [("self", {"borrowed_ref": {"is_mutable": True, "type": {"generic": "Self"}}})],
-     raw_path("Option", raw_path("Wide")), 0, {"mean"},
-     "{ let _ = case.mean.as_mut().unwrap().push(); None }"),
     ("indicators::FiniteMeanRecovery::try_push",
      [("self", {"borrowed_ref": {"is_mutable": True, "type": {"generic": "Self"}}})],
      raw_path("Result", raw_path("Option", raw_path("Wide"))), 0, {"mean"},
@@ -404,7 +398,7 @@ def test_raw_admission_keeps_every_mutable_object_in_the_case(path, inputs, outp
     columns, _, found, expression = call_for(path, signature)
     assert columns == expected and found == fields
     assert fragment in expression
-    if path in {"indicators::RecursivePpo::needs_wide", "indicators::FiniteMeanRecovery::push"}:
+    if path == "indicators::RecursivePpo::needs_wide":
         assert "no_admission" in probe_fields(path, signature, found)
         assert expression.endswith("; None }")
     # A temporary buffer would leave the rejection check without its object.

@@ -51,11 +51,16 @@ COMMAND_FIXTURES = {
         operands=('close', 'periods'),
     ),
 }
+PERIOD_COLUMN = (COMMAND_FIXTURES['mavp'].operands[1], 'float64')
 
 
-def fixture_periods(n: int, start: int = 0) -> np.ndarray:
+def fixture_periods(n: int, start: int = 0, *, max_period: int | None = None) -> np.ndarray:
     """Vary the requested period within the inventory fixture's bounds."""
-    return 3.0 + np.arange(start, start + n) % 5
+    arguments = COMMAND_FIXTURES['mavp'].arguments
+    low, high = arguments['min_period'], arguments['max_period']
+    if max_period is not None:
+        high = min(high, max_period)
+    return (low + np.arange(start, start + n) % (high - low + 1)).astype(np.float64)
 
 
 @dataclass(frozen=True)
@@ -224,7 +229,7 @@ def _fixture() -> volas.DataFrame:
     o = c + 0.4 * rng.standard_normal(80)
     return volas.DataFrame({'open': o, 'high': np.maximum(o, c) + rng.uniform(0.1, 1.5, 80),
                             'low': np.minimum(o, c) - rng.uniform(0.1, 1.5, 80), 'close': c,
-                            'volume': rng.uniform(1, 100, 80), 'periods': fixture_periods(80)})
+                            'volume': rng.uniform(1, 100, 80), PERIOD_COLUMN[0]: fixture_periods(80)})
 
 
 @functools.cache

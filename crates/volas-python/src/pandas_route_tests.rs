@@ -1,4 +1,4 @@
-use pyo3::exceptions::PyMemoryError;
+use pyo3::exceptions::{PyMemoryError, PyValueError};
 use pyo3::ffi::c_str;
 use pyo3::prelude::*;
 use volas_core::FloatNaNMode;
@@ -44,7 +44,7 @@ def make(dtype, rows, missing):
                     assert!(error.is_instance_of::<PyMemoryError>(py), "{name}: {error}");
                 }
                 let budget = inspect().budget();
-                assert_eq!(budget.peak, u128::from(rows * width + validity_bound), "{name}");
+                assert_eq!(budget.peak, u128::from(rows * width), "{name}");
                 assert_eq!(budget.retained, budget.peak, "{name}");
                 assert_eq!(col.storage_bytes(), u128::from(cap), "{name}");
                 assert_eq!(col.dtype(), dtype);
@@ -63,7 +63,7 @@ def make(dtype, rows, missing):
 }
 
 #[test]
-fn missing_native_mask_admits_public_peak_before_tolist() {
+fn missing_native_mask_is_refused_before_public_conversion() {
     Python::initialize();
     Python::attach(|py| {
         let pd = py.import("pandas").unwrap();
@@ -82,8 +82,8 @@ def public_values():
 
 arr.tolist = public_values
 "#),
-            c_str!("nullable_fallback.py"),
-            c_str!("nullable_fallback"),
+            c_str!("nullable_backing.py"),
+            c_str!("nullable_backing"),
         ).unwrap();
         let array = samples.getattr("arr").unwrap();
         let calls = samples.getattr("calls").unwrap();
@@ -93,16 +93,12 @@ arr.tolist = public_values
         array.delattr("_mask").unwrap();
 
         let peak = (3 * crate::sequence::LIST_SLOT + 3 * (8 + 4) + 2 * 8) as u64;
-        let error = short.materialize(peak - 1).unwrap_err();
-        assert!(error.is_instance_of::<PyMemoryError>(py), "{error}");
-        assert_eq!(calls.len().unwrap(), 0);
-
-        let col = enough.materialize(peak).unwrap();
-        assert_eq!(calls.len().unwrap(), 1);
-        assert_eq!(col.dtype(), DType::I32);
-        assert_eq!(col.get_f64(0), 7.0);
-        assert!(!col.is_valid(1));
-        assert_eq!(col.get_f64(2), 9.0);
+        for (plan, cap) in [(short, peak - 1), (enough, peak)] {
+            let error = plan.build(cap).unwrap_err();
+            assert!(error.is_instance_of::<PyValueError>(py), "{error}");
+            assert_eq!(error.value(py).str().unwrap().to_str().unwrap(), "pandas masked array is missing its _mask buffer");
+            assert_eq!(calls.len().unwrap(), 0);
+        }
     });
 }
 

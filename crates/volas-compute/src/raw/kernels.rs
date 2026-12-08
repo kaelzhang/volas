@@ -20,6 +20,7 @@ use crate::raw::smoothing;
 
 mod sma;
 pub use sma::{sma, sma_pass};
+pub(crate) use sma::sma_sink_kernel;
 pub(crate) use sma::{sma_internal_pair, sma_row, sma_slid_pass, sma_step, sma_internal, sma_internal_pass, SMA_STATE};
 
 /// The seed of an SMA-seeded smoother over `data` (TA-Lib's EMA / Wilder shape): the row

@@ -10,10 +10,11 @@ peak is read.
 
 - macOS: the kernel's interval maximum of the physical footprint
   (``proc_reset_footprint_interval``), after allocator pressure relief.
-  Launch the child with ``interval_child_env()`` so freed medium-zone pages
-  cannot be reused invisibly to the footprint ledger.
+  The measurement launchers disable the medium zone at process startup so
+  freed medium-zone pages cannot be reused invisibly to the footprint ledger.
 - Linux: ``VmHWM`` from ``/proc/self/status`` after writing ``5`` to
-  ``/proc/self/clear_refs``, which resets it to the current ``VmRSS``.
+  ``/proc/self/clear_refs``, which resets it to the current ``VmRSS``. Trim
+  allocator caches before the reset when libc provides ``malloc_trim``.
 
 Where no resettable peak exists (another platform, a kernel without
 ``clear_refs`` or a reset that does not take), ``begin_interval`` raises
@@ -27,15 +28,16 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 import ctypes
 import os
+import subprocess
 import sys
 from typing import TypedDict
 
 _FIELD_UNITS = {"kB": 1024}
 
 
-def interval_child_env(overrides: dict[str, str] | None = None) -> dict[str, str]:
-    """Environment overrides to apply before launching a measuring child."""
-    env = dict(overrides or {})
+def measuring_child_env(overrides: dict[str, str] | None = None) -> dict[str, str]:
+    """Environment for a fresh child that will measure its interval peak."""
+    env = {**os.environ, **(overrides or {})}
     if sys.platform == "darwin":
         # Pressure relief can leave freed medium blocks resident. Writes to
         # those pages on reuse can go uncharged even though every page of the
@@ -43,6 +45,20 @@ def interval_child_env(overrides: dict[str, str] | None = None) -> dict[str, str
         # under pressure relief, so allocation and writes can be measured.
         env["MallocMediumZone"] = "0"
     return env
+
+
+def run_child(code: str, flags: tuple[str, ...] = (), env: dict[str, str] | None = None) -> str:
+    """Run code in a fresh interpreter and return its stdout."""
+    result = subprocess.run(
+        [sys.executable, *flags, "-c", code], capture_output=True, text=True, timeout=600, env=env,
+    )
+    assert result.returncode == 0, result.stderr[-2000:]
+    return result.stdout
+
+
+def run_measuring_child(code: str, flags: tuple[str, ...] = (), env: dict[str, str] | None = None) -> str:
+    """Start an isolated child with allocator settings and measurement imports."""
+    return run_child(child_prelude() + code, flags, measuring_child_env(env))
 
 
 class _Usage(ctypes.Structure):
@@ -110,8 +126,10 @@ def _write_clear_refs() -> None:
 
 def begin_interval() -> int:
     """Reset the process's peak and return the resident baseline in bytes."""
-    libc = ctypes.CDLL(None)
     if sys.platform == "darwin":
+        if os.environ.get("MallocMediumZone") != "0":
+            raise OSError("interval peak measurement requires MallocMediumZone=0 at process startup")
+        libc = ctypes.CDLL(None)
         pressure_relief = getattr(libc, "malloc_zone_pressure_relief", None)
         if pressure_relief is None:
             raise OSError("malloc_zone_pressure_relief is unavailable")
@@ -124,10 +142,10 @@ def begin_interval() -> int:
             raise OSError("proc_reset_footprint_interval failed")
         return _darwin_usage()[0]
     if sys.platform.startswith("linux"):
+        libc = ctypes.CDLL(None)
         trim = getattr(libc, "malloc_trim", None)
-        if trim is None:
-            raise OSError("malloc_trim is unavailable")
-        trim(ctypes.c_size_t(0))
+        if trim is not None:
+            trim(ctypes.c_size_t(0))
         return reset_linux_peak()
     raise OSError(f"no resettable process peak on {sys.platform}")
 
@@ -178,4 +196,7 @@ def required_interval_peak(result: dict[str, object]) -> int:
 def child_prelude() -> str:
     """Statements that make this module importable in a child started with ``-c``."""
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return f"import sys; sys.path.insert(0, {root!r})\nfrom test.export_peak_measurement import begin_interval, interval_peak_bytes\n"
+    return (
+        f"import sys; sys.path.insert(0, {root!r})\n"
+        "from test.export_peak_measurement import begin_interval, interval_peak_bytes, measure_interval\n"
+    )

@@ -3,13 +3,14 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use volas_compute::window::WindowMetric;
-use volas_core::{Column, DataFrame, MemoryBudget, VolasError};
-use volas_directive::exec::{
-    DirectiveExecPlan, execute, execute_resume_in, execute_with_resident,
-    execute_with_states_and_anchors_in, initial_state,
+use volas_core::{Checkpoint, Column, DataFrame, MemoryBudget, Validity, VolasError};
+use crate::exec::{
+    DirectiveExecPlan, execute, execute_with_resident,
+    capture, execute_resume, execute_with_states_and_anchors_in, initial_state,
 };
-use volas_directive::frame_runtime::{advance_cached_in, PreparedCache};
-use volas_directive::{Ast, parse};
+use crate::frame_runtime::{advance_cached_in, PreparedCache};
+use crate::operands::Frame;
+use crate::{Ast, parse};
 
 #[derive(Clone, Copy, Default)]
 struct Heap {
@@ -65,9 +66,10 @@ fn measure<T>(f: impl FnOnce() -> T) -> (T, Heap) {
 }
 
 fn frame(rows: usize, missing: impl Fn(usize) -> bool) -> DataFrame {
-    let column = |shift: f64| Column::f64((0..rows).map(|i| {
-        if missing(i) { f64::NAN } else { 50.0 + (i % 41) as f64 / 4.0 + shift }
-    }).collect());
+    let column = |shift: f64| Column::f64_with(
+        (0..rows).map(|i| if missing(i) { 0.0 } else { 50.0 + (i % 41) as f64 / 4.0 + shift }).collect(),
+        Validity::from_valid_iter(rows, (0..rows).map(|i| !missing(i))).unwrap(),
+    ).unwrap();
     DataFrame::new(
         ["high", "low", "close", "volume"].map(str::to_owned).to_vec(),
         vec![column(2.0), column(-2.0), column(0.0), column(100.0)],
@@ -75,19 +77,32 @@ fn frame(rows: usize, missing: impl Fn(usize) -> bool) -> DataFrame {
     ).unwrap()
 }
 
+fn value_bits(column: &Column) -> Vec<Option<u64>> {
+    (0..column.len()).map(|row| column.is_valid(row).then(|| column.get_f64(row).to_bits())).collect()
+}
+
+fn checkpoint_bits(point: &Checkpoint) -> Vec<u64> {
+    bits(point.state.as_deref().unwrap())
+}
+
 fn bits(words: &[f64]) -> Vec<u64> {
     words.iter().map(|value| value.to_bits()).collect()
 }
 
-fn min_cap(mut fits: impl FnMut(u64) -> bool) -> u64 {
-    let mut low = 0;
-    let mut high = volas_core::host_memory().min(64 * 1024 * 1024);
-    assert!(fits(high));
-    while low < high {
-        let mid = low + (high - low) / 2;
-        if fits(mid) { high = mid; } else { low = mid + 1; }
-    }
-    low
+fn resume_cap(input: &DataFrame, node: &Ast, seed: &Checkpoint, from: usize) -> u64 {
+    let bound = crate::bind::bind_for_execution(input, node).unwrap();
+    let bytes = DirectiveExecPlan::continuation_peak(
+        Frame::from(input), &bound, seed.state.as_deref().unwrap(), from..input.height(),
+    );
+    u64::try_from(bytes).unwrap()
+}
+
+fn assert_admission_refused<T>(result: Result<T, VolasError>, role: &str, cap: u64, expression: &str) {
+    assert!(matches!(result, Err(VolasError::Memory(message))
+        if message.ends_with(&format!(
+            "{role}: {} bytes exceed the memory budget of {cap} bytes", cap + 1,
+        ))),
+        "{expression}: expected {role} admission to refuse cap {cap}");
 }
 
 #[test]
@@ -104,8 +119,8 @@ fn resume_only_prices_storage_it_materializes() {
     ] {
         let raw = frame(ROWS, |i| sparse && i >= CUT && i % 257 == 0 || unseeded && i < CUT - 4);
         let node = parse(expression).unwrap();
-        let seed = initial_state(&raw, &node, CUT, Default::default()).unwrap().unwrap();
-        let original = bits(&seed);
+        let seed = capture(&raw, &node, CUT, Default::default()).unwrap().unwrap();
+        let original = checkpoint_bits(&seed);
         let trim = if unseeded { CUT - 7 } else { 0 };
         let input = raw.slice_data(trim, ROWS).unwrap();
         let from = CUT - trim;
@@ -113,26 +128,24 @@ fn resume_only_prices_storage_it_materializes() {
         let expected_state = initial_state(&raw, &node, ROWS, Default::default()).unwrap().unwrap();
         let run = |cap| {
             let mut budget = MemoryBudget::with_cap(Some(cap));
-            let result = execute_resume_in(&input, &node, &seed, from..input.height(), 0, &mut budget);
-            assert_eq!(budget.committed(), 0);
+            let result = execute_resume(&input, &node, &seed, from..input.height(), 0, Default::default(), &mut budget);
+            if result.is_err() { assert_eq!(budget.committed(), 0); }
             result
         };
-        let cap = min_cap(|cap| match run(cap) {
-            Ok(Some(_)) => true,
-            Err(VolasError::Memory(_)) => false,
-            result => panic!("{expression} declined continuation: {result:?}"),
-        });
+        let cap = resume_cap(&input, &node, &seed, from);
         let (refusal, refused_heap) = measure(|| run(cap - 1));
-        assert!(matches!(refusal, Err(VolasError::Memory(_))), "{expression}");
+        assert_admission_refused(refusal, "directive continuation", cap - 1, expression);
         let (result, heap) = measure(|| run(cap));
         let (tail, endpoint) = result.unwrap().unwrap();
-        let live = heap.peak + size_of_val(seed.as_slice()) as u128;
+        let live = heap.peak + size_of_val(seed.state.as_deref().unwrap()) as u128;
         assert!(live * 100 <= u128::from(cap) * 101, "{expression}: measured {live}, cap {cap}");
+        assert!(live <= u128::from(cap), "{expression}: measured {live}, cap {cap}");
         assert!(u128::from(cap) * 10 <= live * 11, "{expression}: measured {live}, cap {cap}");
         assert!(refused_heap.largest <= cap as usize, "{expression}");
-        assert_eq!(bits(&seed), original, "{expression}");
-        assert_eq!(bits(tail.as_f64().unwrap()), bits(&expected.as_f64().unwrap()[CUT..]), "{expression}");
-        assert_eq!(bits(&endpoint), bits(&expected_state), "{expression}");
+        assert!(refused_heap.largest < (input.height() - from) * size_of::<f64>(), "{expression}");
+        assert_eq!(checkpoint_bits(&seed), original, "{expression}");
+        assert_eq!(value_bits(&tail), value_bits(&expected)[CUT..], "{expression}");
+        assert_eq!(checkpoint_bits(&endpoint), bits(&expected_state), "{expression}");
     }
 }
 
@@ -170,11 +183,11 @@ fn dispatch_and_capture_use_the_inspected_workspace() {
             execute_with_states_and_anchors_in(&data, &node, Default::default(), &mut MemoryBudget::with_cap(Some(cap))).unwrap()
         });
         assert!(u128::from(cap) * 10 <= measured.peak * 11, "{expression}: planned {cap}, measured {}", measured.peak);
-        assert_eq!(bits(output.as_f64().unwrap()), bits(execute(&data, &node, Default::default()).unwrap().as_f64().unwrap()));
-        let width = after.as_ref().unwrap()[0].to_bits();
-        assert_eq!(before.unwrap()[0].to_bits(), width);
+        assert_eq!(value_bits(&output), value_bits(&execute(&data, &node, Default::default()).unwrap()));
+        let tag = after.as_ref().unwrap()[0].to_bits();
+        assert_eq!(before.unwrap()[0].to_bits(), tag);
         assert!(anchors.len() >= 2);
-        assert!(anchors.iter().all(|point| point.state.as_ref().unwrap()[0].to_bits() == width));
+        assert!(anchors.iter().all(|point| point.state.as_ref().unwrap()[0].to_bits() == tag));
     }
 }
 
@@ -182,11 +195,13 @@ fn dispatch_and_capture_use_the_inspected_workspace() {
 fn a_refused_cache_workspace_keeps_the_row_and_endpoints() {
     const NAME: &str = "average";
     let mut data = frame(256, |_| false);
-    let node: Arc<Ast> = Arc::new(parse("ma:20").unwrap().as_ref().clone());
-    PreparedCache::prepare(&data, &node, NAME, 0).unwrap().publish(&mut data).unwrap();
+    let node: Arc<Ast> = Arc::new(crate::bind_frame(
+        &parse("ma:20").unwrap(), &|name| name == "close", NAME,
+    ).unwrap());
+    PreparedCache::prepare(&data, &node, NAME, 0, Default::default()).unwrap().publish(&mut data).unwrap();
     data.append(&frame(1, |_| false)).unwrap();
     let (old_tail, old_state) = data.computed_tail(NAME, 255).unwrap();
-    let old_values = bits(old_tail.as_f64().unwrap());
+    let old_values = value_bits(&old_tail);
     let old_state = old_state.map(|state| state.map(|state| {
         bits(state.snapshot(0, &mut MemoryBudget::host_default()).unwrap().as_ref())
     }));
@@ -197,7 +212,7 @@ fn a_refused_cache_workspace_keeps_the_row_and_endpoints() {
     admitted.finish();
     assert!(matches!(advance_cached_in(&mut data, NAME, &node, (256, 0), None, &workspace), Err(VolasError::Memory(_))));
     let (tail, state) = data.computed_tail(NAME, 255).unwrap();
-    assert_eq!(bits(tail.as_f64().unwrap()), old_values);
+    assert_eq!(value_bits(&tail), old_values);
     assert_eq!(state.map(|state| state.map(|state| {
         bits(state.snapshot(0, &mut MemoryBudget::host_default()).unwrap().as_ref())
     })), old_state);
@@ -206,6 +221,9 @@ fn a_refused_cache_workspace_keeps_the_row_and_endpoints() {
 
 #[test]
 fn recovery_respects_the_request_during_capture_and_continuation() {
+    // Exact expansions draw on conditional workspace. Give them a fixed request
+    // allowance after independently checking each structural admission boundary.
+    const RECOVERY_ALLOWANCE: u64 = 1 << 20;
     let n = 72;
     let spread: Vec<_> = (0..n).map(|row| 2.0f64.powi(-1020 + (row % 35) * 60)).collect();
     let turns: Vec<_> = (0..n).map(|row| [0.5, 1.25, 1.5, 0.5][row as usize % 4]).collect();
@@ -214,7 +232,7 @@ fn recovery_respects_the_request_during_capture_and_continuation() {
     let b = 2.0f64.powi(600);
     quotients[n as usize - 8..].copy_from_slice(&[3.0*d, 12.0*d, d, 8.0*d, b, b, 0.0, -b]);
     for (expression, close) in [
-        ("sum:36", &spread), ("cci:36", &spread), ("cmf:20", &turns),
+        ("sum:36", &spread), ("cci:36", &spread), ("cmf:20", &turns), ("cmf:4", &turns),
         ("vr:14", &turns), ("coppock:4,4,4", &quotients),
     ] {
         let data = DataFrame::new(
@@ -226,22 +244,28 @@ fn recovery_respects_the_request_during_capture_and_continuation() {
         let node = parse(expression).unwrap();
         let expected = execute(&data, &node, Default::default()).unwrap();
         let cut = data.height() - 1;
-        let seed = initial_state(&data, &node, cut, Default::default()).unwrap().unwrap();
-        let original = bits(&seed);
+        let seed = capture(&data, &node, cut, Default::default()).unwrap().unwrap();
+        let original = checkpoint_bits(&seed);
         let resume = |cap| {
             let mut budget = MemoryBudget::with_cap(Some(cap));
-            let result = execute_resume_in(&data, &node, &seed, cut..data.height(), 0, &mut budget);
-            assert_eq!(budget.committed(), 0);
+            let result = execute_resume(&data, &node, &seed, cut..data.height(), 0, Default::default(), &mut budget);
+            if result.is_err() { assert_eq!(budget.committed(), 0); }
             result
         };
-        let cap = min_cap(|cap| match resume(cap) {
-            Ok(Some(_)) => true,
-            Err(VolasError::Memory(_)) => false,
-            result => panic!("{expression}: {result:?}"),
-        });
-        assert!(matches!(resume(cap - 1), Err(VolasError::Memory(_))), "{expression}");
-        let (tail, state) = resume(cap).unwrap().unwrap();
-        assert_eq!(bits(&seed), original);
+        let cap = resume_cap(&data, &node, &seed, cut);
+        let (refusal, heap) = measure(|| resume(cap - 1));
+        assert_admission_refused(refusal, "directive continuation", cap - 1, expression);
+        assert!(heap.largest < size_of_val(close.as_slice()), "{expression}");
+        if expression == "cmf:4" {
+            // The compact volume FIFO alone needs more than the structural room
+            // left after the row, previous kernel and staged kernel are resident.
+            assert!(matches!(resume(cap), Err(VolasError::Memory(message))
+                if message == "cannot reserve 4 directive continuation"));
+        }
+        let (result, heap) = measure(|| resume(cap + RECOVERY_ALLOWANCE));
+        assert!(heap.peak + size_of_val(seed.state.as_deref().unwrap()) as u128 <= u128::from(cap + RECOVERY_ALLOWANCE), "{expression}");
+        let (tail, state) = result.unwrap().unwrap();
+        assert_eq!(checkpoint_bits(&seed), original);
         assert_eq!(tail.get_f64(0).to_bits(), expected.get_f64(cut).to_bits(), "{expression}");
 
         let capture = |cap| {
@@ -250,15 +274,15 @@ fn recovery_respects_the_request_during_capture_and_continuation() {
             if result.is_err() { assert_eq!(budget.committed(), 0); }
             result
         };
-        let cap = min_cap(|cap| match capture(cap) {
-            Ok(_) => true,
-            Err(VolasError::Memory(_)) => false,
-            Err(error) => panic!("{expression}: {error}"),
-        });
-        assert!(matches!(capture(cap - 1), Err(VolasError::Memory(_))), "{expression}");
-        let (output, after, before, _) = capture(cap).unwrap();
-        assert_eq!(bits(output.as_f64().unwrap()), bits(expected.as_f64().unwrap()), "{expression}");
-        assert_eq!(bits(&state), bits(after.as_deref().unwrap()), "{expression}");
+        let cap = u64::try_from(DirectiveExecPlan::checkpoint_capture_peak(&data, &node)).unwrap();
+        let (refusal, heap) = measure(|| capture(cap - 1));
+        assert_admission_refused(refusal, "directive working values", cap - 1, expression);
+        assert!(heap.largest < size_of_val(close.as_slice()), "{expression}");
+        let (result, heap) = measure(|| capture(cap + RECOVERY_ALLOWANCE));
+        assert!(heap.peak <= u128::from(cap + RECOVERY_ALLOWANCE), "{expression}");
+        let (output, after, before, _) = result.unwrap();
+        assert_eq!(value_bits(&output), value_bits(&expected), "{expression}");
+        assert_eq!(checkpoint_bits(&state), bits(after.as_deref().unwrap()), "{expression}");
         assert_eq!(original, bits(before.as_deref().unwrap()), "{expression}");
     }
 }

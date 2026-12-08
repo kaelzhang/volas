@@ -8,18 +8,17 @@ fn read(input: &str) -> DataFrame {
 }
 
 #[test]
-fn float_inference_has_one_parser_entry() {
+fn float_inference_preserves_exponents_and_signed_zero() {
     let frame = read("text,number\n-,1e3\nword,-0\nother,+0.0\n");
     let text = frame.column("text").unwrap();
     assert_eq!(text.dtype(), DType::Utf8);
     assert_eq!(text.str_at(0), Some("-"));
-    let numbers = frame.column("number").unwrap().as_f64().unwrap();
+    let number = frame.column("number").unwrap();
+    assert_eq!(number.dtype(), DType::F64);
+    let numbers = number.as_f64().unwrap();
     assert_eq!(numbers, &[1000.0, 0.0, 0.0]);
     assert_eq!(numbers[1].to_bits(), (-0.0_f64).to_bits());
     assert_eq!(numbers[2].to_bits(), 0.0_f64.to_bits());
-
-    let source = include_str!("../src/lib.rs");
-    assert!(!source.lines().any(|line| line.trim_start().starts_with("fn float_token(")));
 }
 
 #[test]

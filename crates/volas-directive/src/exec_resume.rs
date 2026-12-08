@@ -41,6 +41,10 @@ mod states;
 pub(crate) mod state;
 mod row;
 mod workset;
+#[cfg(all(test, debug_assertions))]
+mod projection_read_tests;
+#[cfg(test)]
+mod working_set_tests;
 pub use history::{capture, checkpoint, checkpoint_cached, checkpoint_key, checkpoint_raw_columns, checkpoints, validate_checkpoint_record, replay, replay_live, replay_raw};
 pub(crate) use history::propagate_memory;
 pub use history::inputs_present;

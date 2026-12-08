@@ -17,6 +17,13 @@ pub fn sma(data: &[f64], period: usize, origin: usize) -> Vec<f64> {
 /// SMA batch pass with optional terminal-state publication.
 #[inline]
 pub fn sma_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
+    states.sma_kernel(data, period, origin)
+}
+
+#[inline(always)]
+pub(crate) fn sma_sink_kernel<S: crate::pass::StateSink>(
+    data: &[f64], period: usize, origin: usize, states: &mut S,
+) -> Vec<f64> {
     sma_pass_with::<false, false, S>(data, period, origin, false, states)
 }
 
@@ -127,20 +134,52 @@ fn sma_pass_with[const INTERNAL: bool, const DIRECT: bool, S: crate::pass::State
             }
         }
         if clean && (!S::CAPTURE || sum.value().is_finite()) {
-            // A poisoned sum can carry the same NaN payload as the debug
-            // unwritten-slot marker. Discard that pass before finishing.
-            let out = out.finish();
-            if bounded || if S::CAPTURE || INTERNAL {
-                crate::guard::finite_means(&out, first)
-            } else {
-                valid_plain_means(src, &out, first)
-            } {
-                return out;
+            // SAFETY: warm-up initialized the prefix and the loop wrote each
+            // subsequent slot.
+            if let Some(values) = unsafe { finish_sma::<INTERNAL, S>(out, src, first, bounded) } {
+                return values;
             }
         }
     }
     sma_careful(data, period, origin, states)
 }
+}
+
+#[inline(always)]
+unsafe fn finish_sma<const INTERNAL: bool, S: crate::pass::StateSink>(
+    out: crate::buf::OutBuf, src: &[f64], first: usize, bounded: bool,
+) -> Option<Vec<f64>> {
+    // Read the initialized means before checking the debug write marker. A
+    // failed speculative pass can contain a NaN with that marker's payload.
+    // SAFETY: the caller initialized the entire output extent.
+    let values = unsafe { out.initialized() };
+    let valid = bounded || if S::CAPTURE || INTERNAL {
+        crate::guard::finite_means(values, first)
+    } else {
+        valid_plain_means(src, values, first)
+    };
+    valid.then(|| out.finish())
+}
+
+#[cfg(test)]
+#[test]
+fn sma_discards_a_speculative_mean_with_the_write_marker_payload() {
+    use crate::buf::OutBuf;
+    use crate::pass::ValueSink;
+    let src = [1.0, 2.0, 3.0];
+    let poison = f64::from_bits(0x7ff8_0000_dead_beef);
+    let fill = |mut out: OutBuf| {
+        out.writable(1..3)[0].write(poison);
+        out.writable(1..3)[1].write(2.5);
+        out
+    };
+    let direct = fill(OutBuf::warmup(3, 1));
+    let sink = fill(OutBuf::from_initialized(vec![f64::NAN; 3], 1));
+    // SAFETY: the prefix and both candidate means have been written.
+    unsafe {
+        assert!(finish_sma::<false, ()>(direct, &src, 1, false).is_none());
+        assert!(finish_sma::<false, ValueSink>(sink, &src, 1, false).is_none());
+    }
 }
 
 /// With terms at least 2^-760, the sum lies on the 2^-812 lattice.

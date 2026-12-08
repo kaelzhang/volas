@@ -47,13 +47,13 @@ pub(crate) enum ExportTarget {
     /// Text or byte strings (`U` / `S`) with zero itemsize: sized from the exported
     /// cells. An unsized void (`V`) is a record, never sized from cells.
     UnsizedText,
-    /// Any other kind (fixed-width text, records, subarrays).
+    /// Any other kind (including fixed-width text, records and custom dtypes).
     Other,
 }
 
 impl ExportTarget {
-    pub(crate) fn of(dt: &Bound<'_, PyArrayDescr>) -> PyResult<Self> {
-        Ok(match NumpyKind::of_dtype(dt) {
+    pub(crate) fn of(dt: &Bound<'_, PyArrayDescr>) -> Self {
+        match NumpyKind::of_dtype(dt) {
             NumpyKind::Float | NumpyKind::Complex => ExportTarget::Float,
             NumpyKind::Signed | NumpyKind::Unsigned => ExportTarget::Integer,
             NumpyKind::Bool => ExportTarget::Bool,
@@ -62,9 +62,8 @@ impl ExportTarget {
             NumpyKind::FixedText | NumpyKind::Bytes if dt.itemsize() == 0 => {
                 ExportTarget::UnsizedText
             }
-            NumpyKind::FixedText | NumpyKind::VarText | NumpyKind::Bytes | NumpyKind::Void => ExportTarget::Other,
-            NumpyKind::Other => return Err(PyTypeError::new_err(format!("unsupported NumPy export dtype {dt}"))),
-        })
+            NumpyKind::FixedText | NumpyKind::VarText | NumpyKind::Bytes | NumpyKind::Void | NumpyKind::Other => ExportTarget::Other,
+        }
     }
 
     /// Whether the target has no representation for a missing value.

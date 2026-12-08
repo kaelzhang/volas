@@ -1,7 +1,13 @@
 //! Continuations preserve typed operands, warm-up history and decline foreign states.
-use volas_core::{Column, DataFrame};
-use volas_directive::{exec::{execute, execute_resume, execute_resume_step, initial_state}, parse};
-use volas_directive::exec::{capture, replay};
+use std::ops::Range;
+
+use volas_core::{Checkpoint, Column, DataFrame, MemoryBudget, Result, VolasError};
+use volas_directive::{exec::{execute, execute_resume}, parse};
+use volas_directive::exec::{capture, checkpoint_key, replay};
+
+fn resume(df: &DataFrame, node: &volas_directive::Ast, point: &Checkpoint, rows: Range<usize>) -> Result<Option<(Column, Checkpoint)>> {
+    execute_resume(df, node, point, rows, df.origin(), Default::default(), &mut MemoryBudget::host_default())
+}
 
 fn frame() -> DataFrame {
     DataFrame::new(
@@ -33,19 +39,21 @@ fn scalar_chains_preserve_integer_comparisons_and_typed_operands() {
     ] {
         let node = parse(text).unwrap();
         let full = execute(&df, &node, Default::default()).unwrap();
-        let mut state = initial_state(&df, &node, 30, Default::default()).unwrap().unwrap();
+        let mut state = capture(&df, &node, 30, Default::default()).unwrap().unwrap();
         for row in 30..60 {
-            let mut next = state.clone();
-            let got = execute_resume_step(&df, &node, &state, (row, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()).unwrap();
-            assert_eq!(got.to_bits(), value(&full, row).to_bits(), "{text} at {row}");
+            let (got, next) = resume(&df, &node, &state, row..row + 1).unwrap().unwrap();
+            assert_eq!(got.is_valid(0), full.is_valid(row), "{text} at {row}");
+            if got.is_valid(0) {
+                assert_eq!(value(&got, 0).to_bits(), value(&full, row).to_bits(), "{text} at {row}");
+            }
             state = next;
         }
     }
     // A string in the scalar remainder cannot be converted into a numeric operand.
     let node = parse("ema:3 + text").unwrap();
-    let state = initial_state(&df, &parse("ema:3 + close").unwrap(), 30, Default::default()).unwrap().unwrap();
+    let state = capture(&df, &parse("ema:3 + close").unwrap(), 30, Default::default()).unwrap().unwrap();
     assert!(execute(&df, &node, Default::default()).is_err());
-    assert!(execute_resume_step(&df, &node, &state, (30, 0), &mut state.clone(), &mut volas_directive::exec::ResumeScratch::default()).is_none());
+    assert!(resume(&df, &node, &state, 30..31).unwrap().is_none());
 }
 
 #[test]
@@ -67,24 +75,26 @@ fn a_warmup_checkpoint_keeps_bounded_state_without_raw_columns() {
 fn a_continuation_declines_foreign_kernel_shapes_and_reversed_ranges() {
     let df = frame();
     let ma = parse("ma:5").unwrap();
-    let state = initial_state(&df, &ma, 30, Default::default()).unwrap().unwrap();
-    assert!(execute_resume(&df, &ma, &state, 31, 30, 0).unwrap().is_none());
+    let state = capture(&df, &ma, 30, Default::default()).unwrap().unwrap();
+    let reversed = Range { start: 31, end: 30 };
+    assert!(matches!(resume(&df, &ma, &state, reversed), Err(VolasError::Shape(_))));
     // The envelope is sound, but these commands cannot consume an SMA kernel.
     for text in ["wma:5", "apo:5,10,1"] {
-        assert!(execute_resume(&df, &parse(text).unwrap(), &state, 30, 60, 0).unwrap().is_none(), "{text}");
+        assert!(resume(&df, &parse(text).unwrap(), &state, 30..60).unwrap().is_none(), "{text}");
     }
-    let state = initial_state(&df, &parse("ma:5 + 1").unwrap(), 30, Default::default()).unwrap().unwrap();
-    assert!(execute_resume_step(&df, &parse("wma:5 + 1").unwrap(), &state,
-        (30, 0), &mut state.clone(), &mut volas_directive::exec::ResumeScratch::default()).is_none());
+    let state = capture(&df, &parse("ma:5 + 1").unwrap(), 30, Default::default()).unwrap().unwrap();
+    assert!(resume(&df, &parse("wma:5 + 1").unwrap(), &state, 30..31).unwrap().is_none());
 }
 
 #[test]
 fn a_chain_declines_an_impossible_retained_span() {
     let df = frame();
     let node = parse("ma:5 + 1").unwrap();
-    let mut state = initial_state(&df, &node, 30, Default::default()).unwrap().unwrap();
-    state[0] = f64::INFINITY;
-    assert!(execute_resume(&df, &node, &state, 30, 60, 0).unwrap().is_none());
+    let state = capture(&df, &node, 30, Default::default()).unwrap().unwrap();
+    let mut words = state.state.as_deref().unwrap().to_vec();
+    words[0] = f64::INFINITY;
+    let malformed = Checkpoint::with_state(state.binding().clone(), words.try_into().unwrap()).unwrap();
+    assert!(resume(&df, &node, &malformed, 30..60).unwrap().is_none());
 }
 
 #[test]
@@ -96,12 +106,14 @@ fn an_empty_history_has_no_terminal_states() {
 }
 
 #[test]
-fn a_window_remainder_declines_scalar_and_resumes_as_a_vector() {
+fn a_window_remainder_matches_single_and_multiple_row_ranges() {
     let df = frame();
     let node = parse("midpoint:2@(ema:3)").unwrap();
-    let state = initial_state(&df, &node, 30, Default::default()).unwrap().unwrap();
-    assert!(execute_resume_step(&df, &node, &state, (30, 0), &mut state.clone(), &mut volas_directive::exec::ResumeScratch::default()).is_none());
-    let (got, _) = execute_resume(&df, &node, &state, 30, 60, 0).unwrap().unwrap();
+    let state = capture(&df, &node, 30, Default::default()).unwrap().unwrap();
+    let (single, _) = resume(&df, &node, &state, 30..31).unwrap().unwrap();
+    let (got, _) = resume(&df, &node, &state, 30..60).unwrap().unwrap();
+    assert_eq!(single.is_valid(0), got.is_valid(0));
+    assert_eq!(single.get_f64(0).to_bits(), got.get_f64(0).to_bits());
     let full = execute(&df, &node, Default::default()).unwrap();
     for i in 0..got.len() { assert_eq!(got.get_f64(i).to_bits(), full.get_f64(30 + i).to_bits()); }
 }
@@ -129,9 +141,11 @@ fn cog_resume_declines_a_foreign_node_header() {
     let node = parse("cog:3").unwrap();
     // Two carried rows instead of the command's three, with a correctly framed buffer.
     let words = [7., 2., 1., 2., 3., 0., 0., 0., 0., 0., 0., 2., 1., 10., 20., 0., 0., 0.];
-    let mut next = [42.0; 18];
-    assert!(execute_resume_step(&df, &node, &words, (2, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()).is_none());
-    assert_eq!(next, [42.0; 18]);
+    let key = checkpoint_key(&node, |name| df.column(name).ok().map(Column::dtype)).unwrap();
+    let binding = df.checkpoint_binding(key, Default::default(), 0, 2).unwrap();
+    let point = Checkpoint::with_state(binding, words.to_vec().try_into().unwrap()).unwrap();
+    assert!(resume(&df, &node, &point, 2..3).unwrap().is_none());
+    assert_eq!(point.state.as_deref().unwrap(), &words);
 }
 
 #[test]
@@ -139,5 +153,8 @@ fn batch_resume_checks_command_header_even_for_a_shorter_valid_kernel_tail() {
     let df = frame();
     let node = parse("cog:3").unwrap();
     let words = [7., 2., 1., 2., 3., 0., 0., 0., 0., 0., 0., 2., 0., 10., 20., 0., 0., 0.];
-    assert!(execute_resume(&df, &node, &words, 2, 3, 0).unwrap().is_none());
+    let key = checkpoint_key(&node, |name| df.column(name).ok().map(Column::dtype)).unwrap();
+    let binding = df.checkpoint_binding(key, Default::default(), 0, 2).unwrap();
+    let point = Checkpoint::with_state(binding, words.to_vec().try_into().unwrap()).unwrap();
+    assert!(resume(&df, &node, &point, 2..3).unwrap().is_none());
 }

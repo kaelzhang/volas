@@ -121,7 +121,7 @@ impl CellSource {
         let Some((a, i)) = align::leaf_row(data, i)?.filter(|(a, i)| a.is_valid(*i)) else {
             return Ok(TextCastCell::Missing);
         };
-        let leaf = Bytes(a, i);
+        let leaf = Leaf::Bytes(a, i);
         let cell = match self {
             Self::F64 => TextCastCell::F64(leaf.primitive::<Float64Type, 8>(f64::from_ne_bytes)?),
             Self::F32 => TextCastCell::F32(leaf.primitive::<Float32Type, 4>(f32::from_ne_bytes)?),
@@ -130,7 +130,7 @@ impl CellSource {
             Self::Null => TextCastCell::Missing,
             Self::I64(width) => TextCastCell::I64(width.read(leaf)?),
             Self::I32 => TextCastCell::I32(leaf.primitive::<Int32Type, 4>(i32::from_ne_bytes)?),
-            Self::Bool => TextCastCell::Bool(align::bit(a, i)?),
+            Self::Bool => TextCastCell::Bool(leaf.boolean()?),
             Self::Instant(unit) => TextCastCell::Datetime(unit.read(leaf)?),
         };
         Ok(match cell {
@@ -143,34 +143,35 @@ impl CellSource {
 
 /// The same conversion reads either a checked byte window before admission
 /// or a validated Arrow array while writing the final column.
-trait Leaf {
-    fn primitive<P: ArrowPrimitiveType, const N: usize>(
-        self, decode: impl FnOnce([u8; N]) -> P::Native,
-    ) -> Result<P::Native, ArrowError>;
+enum Leaf<'a> {
+    Bytes(&'a ArrayData, usize),
+    Validated(&'a ArrayRef, usize),
 }
 
-struct Bytes<'a>(&'a ArrayData, usize);
-
-impl Leaf for Bytes<'_> {
-    fn primitive<P: ArrowPrimitiveType, const N: usize>(
-        self, decode: impl FnOnce([u8; N]) -> P::Native,
-    ) -> Result<P::Native, ArrowError> {
-        align::item(self.0, self.1).map(decode)
+impl Leaf<'_> {
+    fn boolean(self) -> Result<bool, ArrowError> {
+        match self {
+            Self::Bytes(a, i) => align::bit(a, i),
+            Self::Validated(a, i) => Ok(a.as_boolean().value(i)),
+        }
     }
-}
 
-struct Validated<'a>(&'a ArrayRef, usize);
-
-impl Leaf for Validated<'_> {
     fn primitive<P: ArrowPrimitiveType, const N: usize>(
-        self, _decode: impl FnOnce([u8; N]) -> P::Native,
+        self, decode: impl FnOnce([u8; N]) -> P::Native,
     ) -> Result<P::Native, ArrowError> {
-        Ok(self.0.as_primitive::<P>().value(self.1))
+        let bytes = match self {
+            Self::Bytes(a, i) => align::item(a, i),
+            Self::Validated(a, i) => {
+                // The scalar buffer already represents the array's logical window.
+                align::buffer_item(Some(a.as_primitive::<P>().values().inner()), 0, i)
+            }
+        }?;
+        Ok(decode(bytes))
     }
 }
 
 impl IntegerSource {
-    fn read(self, leaf: impl Leaf) -> Result<i64, ArrowError> {
+    fn read(self, leaf: Leaf<'_>) -> Result<i64, ArrowError> {
         Ok(match self {
             Self::Signed8 => i64::from(leaf.primitive::<Int8Type, 1>(i8::from_ne_bytes)?),
             Self::Signed16 => i64::from(leaf.primitive::<Int16Type, 2>(i16::from_ne_bytes)?),
@@ -193,7 +194,7 @@ impl IntegerSource {
 }
 
 impl InstantSource {
-    fn read(self, leaf: impl Leaf) -> Result<i64, ArrowError> {
+    fn read(self, leaf: Leaf<'_>) -> Result<i64, ArrowError> {
         let (value, unit) = match self {
             Self::Nanoseconds => (leaf.primitive::<TimestampNanosecondType, 8>(i64::from_ne_bytes)?, "ns"),
             Self::Microseconds => (leaf.primitive::<TimestampMicrosecondType, 8>(i64::from_ne_bytes)?, "us"),
@@ -209,12 +210,12 @@ impl InstantSource {
     }
 }
 
-fn decimal128(leaf: impl Leaf, scale: i32) -> Result<f64, ArrowError> {
+fn decimal128(leaf: Leaf<'_>, scale: i32) -> Result<f64, ArrowError> {
     let mantissa = leaf.primitive::<Decimal128Type, 16>(i128::from_ne_bytes)?;
     decimal_f64(i256::from_i128(mantissa), scale)
 }
 
-fn decimal256(leaf: impl Leaf, scale: i32) -> Result<f64, ArrowError> {
+fn decimal256(leaf: Leaf<'_>, scale: i32) -> Result<f64, ArrowError> {
     let mantissa = leaf.primitive::<Decimal256Type, 32>(align::decimal256)?;
     decimal_f64(mantissa, scale)
 }
@@ -288,8 +289,8 @@ impl Owned {
             mask |= src.needs_validity(mode)?;
             if let Source::Text(layout) = source {
                 let bytes = match layout {
-                    TextSource::Utf8 => string_bytes::<i32>(src.array().expect("aligned UTF-8 offsets"))?,
-                    TextSource::LargeUtf8 => string_bytes::<i64>(src.array().expect("aligned UTF-8 offsets"))?,
+                    TextSource::Utf8 => string_bytes::<i32>(src)?,
+                    TextSource::LargeUtf8 => string_bytes::<i64>(src)?,
                     TextSource::View => align::view_text_bytes(&src.data())?,
                 };
                 text = text.saturating_add(bytes);
@@ -358,7 +359,8 @@ impl Owned {
 
 /// Count the text of present cells. A dictionary may copy a leaf once per key,
 /// so the resulting total uses u128 even when all source buffers are small.
-fn string_bytes<O: OffsetSizeTrait>(s: &ArrayRef) -> Result<u128, ArrowError> {
+fn string_bytes<O: OffsetSizeTrait>(src: &Imported) -> Result<u128, ArrowError> {
+    let s = src.array().ok_or_else(|| ArrowError::InvalidArgumentError("string offsets must be aligned".into()))?;
     let mut leaf = s;
     while matches!(leaf.data_type(), DataType::Dictionary(..)) {
         leaf = leaf.as_any_dictionary().values();
@@ -405,21 +407,21 @@ pub(crate) struct Writer {
 impl Writer {
     pub(crate) fn copy(&mut self, src: &ArrayRef) -> Result<(), ArrowError> {
         macro_rules! native {
-            ($out:ident, $ty:ty, $zero:expr) => {{
+            ($out:ident, $ty:ty, $n:literal, $decode:expr, $zero:expr) => {{
                 if src.null_count() == 0 && !matches!(src.data_type(), DataType::Dictionary(..)) {
                     $out.extend_from_slice(src.as_primitive::<$ty>().values());
                 } else {
-                    copy_present($out, src, $zero, |leaf| Ok(leaf.0.as_primitive::<$ty>().value(leaf.1)))?;
+                    copy_present($out, src, $zero, |leaf| leaf.primitive::<$ty, $n>($decode))?;
                 }
             }};
         }
         match &mut self.values {
-            Values::F64(out) => native!(out, Float64Type, 0.0),
-            Values::F32(out) => native!(out, Float32Type, 0.0),
-            Values::I64(out, IntegerSource::Signed64) => native!(out, Int64Type, 0),
-            Values::I32(out) => native!(out, Int32Type, 0),
+            Values::F64(out) => native!(out, Float64Type, 8, f64::from_ne_bytes, 0.0),
+            Values::F32(out) => native!(out, Float32Type, 4, f32::from_ne_bytes, 0.0),
+            Values::I64(out, IntegerSource::Signed64) => native!(out, Int64Type, 8, i64::from_ne_bytes, 0),
+            Values::I32(out) => native!(out, Int32Type, 4, i32::from_ne_bytes, 0),
             Values::I64(out, width) => copy_present(out, src, 0, |leaf| width.read(leaf))?,
-            Values::Bool(out) => copy_present(out, src, false, |leaf| Ok(leaf.0.as_boolean().value(leaf.1)))?,
+            Values::Bool(out) => copy_present(out, src, false, |leaf| leaf.boolean())?,
             Values::Instant(out, unit) => copy_present(out, src, 0, |leaf| unit.read(leaf))?,
             Values::Decimal128(out, scale) => copy_present(out, src, 0.0, |leaf| decimal128(leaf, *scale))?,
             Values::Decimal256(out, scale) => copy_present(out, src, 0.0, |leaf| decimal256(leaf, *scale))?,
@@ -459,11 +461,11 @@ impl Writer {
 }
 
 fn copy_present<T: Copy>(
-    out: &mut Vec<T>, src: &ArrayRef, missing: T, mut read: impl FnMut(Validated<'_>) -> Result<T, ArrowError>,
+    out: &mut Vec<T>, src: &ArrayRef, missing: T, mut read: impl FnMut(Leaf<'_>) -> Result<T, ArrowError>,
 ) -> Result<(), ArrowError> {
     for i in 0..src.len() {
         out.push(match cell(src, i).filter(|(a, i)| a.is_valid(*i)) {
-            Some((a, i)) => read(Validated(a, i))?,
+            Some((a, i)) => read(Leaf::Validated(a, i))?,
             None => missing,
         });
     }
@@ -494,6 +496,24 @@ fn strings<O: OffsetSizeTrait>(out: &mut StrBufferBuilder, src: &ArrayRef) -> Re
 
 #[cfg(test)]
 mod tests {
+    use arrow_array::{Array, LargeStringArray, StringArray};
+    use arrow_schema::ArrowError;
+
+    use super::{Imported, Owned};
+
+    #[test]
+    fn offset_text_planning_rejects_a_chunk_without_readable_offsets() {
+        for data in [StringArray::from(vec!["text"]).to_data(), LargeStringArray::from(vec!["text"]).to_data()] {
+            let dtype = data.data_type().clone();
+            // Exercise the planner boundary independently of the current alignment rules.
+            let chunk = Imported::Unaligned { data, copies: 0 };
+            assert!(matches!(
+                Owned::plan(&dtype, chunk.len(), std::iter::once(&chunk), volas_core::FloatNaNMode::Preserve),
+                Err(ArrowError::InvalidArgumentError(message)) if message == "string offsets must be aligned"
+            ));
+        }
+    }
+
     #[test]
     fn a_text_past_the_address_space_is_refused_before_any_reservation() {
         let past = usize::MAX as u128 + 1;

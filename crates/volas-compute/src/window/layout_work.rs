@@ -6,11 +6,11 @@ thread_local! {
     static WINDOW_LAYOUT: Cell<Option<[usize; 3]>> = const { Cell::new(None) };
 }
 
-/// Record layout classifications and the rows visited by domain and span checks.
-pub(super) fn count_window_layout_work(layouts: usize, domain_rows: usize, span_rows: usize) {
+/// Record layout classifications and the rows visited by domain checks.
+pub(super) fn count_window_layout_work(layouts: usize, domain_rows: usize) {
     WINDOW_LAYOUT.with(|count| {
-        if let Some([classified, checked, scanned]) = count.get() {
-            count.set(Some([classified + layouts, checked + domain_rows, scanned + span_rows]));
+        if let Some([classified, checked, _]) = count.get() {
+            count.set(Some([classified + layouts, checked + domain_rows, 0]));
         }
     });
 }
@@ -47,8 +47,15 @@ mod tests {
         };
         let (quote, work) = measure_window_layout_work(|| request.peak_bytes(&source, None));
         assert!(quote.is_ok());
-        assert_eq!(work, [1, source.len(), source.len()]);
-        assert!(!include_str!("operation.rs").contains("use volas_numeric::count_window_layout_work"));
+        assert_eq!(work, [1, source.len(), 0]);
+
+        let ordinary = Column::f64(vec![1.0; 4]);
+        let mixed = Column::f64(vec![f64::from_bits(1), f64::MAX, f64::NAN, -f64::MAX]);
+        let (ordinary_bytes, ordinary_work) = measure_window_layout_work(|| request.peak_bytes(&ordinary, None));
+        let (mixed_bytes, mixed_work) = measure_window_layout_work(|| request.peak_bytes(&mixed, None));
+        assert_eq!(ordinary_bytes.unwrap(), mixed_bytes.unwrap());
+        assert_eq!(ordinary_work, [1, 0, 0]);
+        assert_eq!(mixed_work, ordinary_work);
     }
 
     thread_local! {
@@ -162,7 +169,7 @@ mod tests {
         let ((output, work), measured) = measure(|| measure_window_layout_work(|| run(high)));
         let output = output.unwrap();
         assert!(measured <= u128::from(high));
-        assert_eq!(work, [3, frame.height(), frame.height() * frame.width()]);
+        assert_eq!(work, [3, frame.height(), 0]);
         for (original, column) in frame.columns().iter().zip(output.columns()) {
             let standalone = request.run(original, None, &mut MemoryBudget::host_default()).unwrap();
             assert!((0..frame.height()).all(|i| column.is_valid(i) == standalone.is_valid(i)));

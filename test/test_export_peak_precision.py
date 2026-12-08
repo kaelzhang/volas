@@ -22,38 +22,32 @@ import pytest
 
 import volas
 from test.export_peak_measurement import (
-    child_prelude, interval_child_env, required_interval_peak, reset_linux_peak, status_bytes,
+    required_interval_peak, reset_linux_peak, run_measuring_child, status_bytes,
 )
 from test.host_cap import run_capped
-from test.test_series_admission_plans import _run, within_plan
+from test.test_series_admission_plans import within_plan
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="measures the macOS or Linux footprint")
 
 
 def _plan_and_peak(
     setup: str, plan: str, statement: str, *, warmup: str, repeats: int = 1
-) -> tuple[int, int] | None:
+) -> tuple[int, int]:
     """The plan and the interval peak of `statement` after `setup`, in a fresh
-    child; None on a platform with no resettable peak."""
-    out = _run(child_prelude() + "import gc, json, numpy as np, pyarrow as pa, volas\n" + setup + "\n" + textwrap.dedent(f"""
+    child."""
+    out = run_measuring_child("import gc, json, numpy as np, pyarrow as pa, volas\n" + setup + "\n" + textwrap.dedent(f"""
         plan = {plan}
         def run():
             return {statement}
         {warmup}
         gc.collect()
         gc.disable()
-        try:
-            base = begin_interval()
-        except OSError as error:
-            print("UNMEASURED", error)
-            raise SystemExit(0)
-        out = [run() for _ in range({repeats})]
-        print(json.dumps([plan, interval_peak_bytes(base) // {repeats}]))
-    """), env=interval_child_env())
-    if out.startswith("UNMEASURED"):
-        return None
-    plan, peak = json.loads(out.splitlines()[-1])
-    return plan, peak
+        with measure_interval() as measurement:
+            out = [run() for _ in range({repeats})]
+        print(json.dumps({{"plan": plan, **measurement}}))
+    """))
+    result = json.loads(out.splitlines()[-1])
+    return result["plan"], required_interval_peak(result) // repeats
 
 
 # Cells of 1000 characters converted to a width-1 target. Written directly
@@ -85,22 +79,20 @@ def _narrow_setup(rows: int | str, copy: bool) -> str:
 def test_narrow_text_export_models_the_actual_boxing_stage(target, host_cap_library):
     export, kwargs = NARROW[target]
     boxed = target not in ("U1", "S1")
-    measured = _plan_and_peak(
+    plan, peak = _plan_and_peak(
         _narrow_setup(NARROW_ROWS, True) + f"\nkw = {kwargs}",
         f"s._export_plan({export!r}, **kw)",
         "s.to_numpy(**kw)",
         warmup='volas.Series.from_arrow(pa.array(["0001"])).to_numpy(**kw)',
         repeats=1024 if not boxed else 1,
     )
-    if measured is not None:
-        plan, peak = measured
-        assert within_plan(peak, plan), (target, plan, peak, peak / plan)
-        # A direct write holds only its output; a boxed conversion holds the
-        # 1041-byte boxes, far past its narrow output.
-        if boxed:
-            assert plan > NARROW_ROWS * 1000, (target, plan)
-        else:
-            assert plan == NARROW_ROWS * (4 if target == "U1" else 1), (target, plan)
+    assert within_plan(peak, plan), (target, plan, peak, peak / plan)
+    # A direct write holds only its output; a boxed conversion holds the
+    # 1041-byte boxes, far past its narrow output.
+    if boxed:
+        assert plan > NARROW_ROWS * 1000, (target, plan)
+    else:
+        assert plan == NARROW_ROWS * (4 if target == "U1" else 1), (target, plan)
 
     # Runtime proof at the cap: a direct write within the cap is admitted; a
     # boxed conversion whose output alone fits is refused, by its boxes,
@@ -120,7 +112,7 @@ def test_narrow_text_export_models_the_actual_boxing_stage(target, host_cap_libr
             except MemoryError as error:
                 refusal = str(error)
         print("NARROW " + json.dumps({{"plan": plan, "refusal": refusal, **measurement, "rows": rows, "cap": cap}}))
-    """), host_cap_library, env_overrides=interval_child_env())
+    """), host_cap_library, measure_peak=True)
     assert not killed and rc == 0, (rc, stdout, stderr, peak_rss)
     result = json.loads(next(line for line in stdout.splitlines() if line.startswith("NARROW "))[len("NARROW "):])
     cap = result["cap"]
@@ -240,13 +232,10 @@ def test_pandas_copies_and_timezone_are_in_plan():
     for name, setup in PANDAS_SETUP.items():
         for backend, (export, statement) in PANDAS_BACKENDS.items():
             warmup = statement.replace("o.to_pandas", "warm.to_pandas")
-            measured = _plan_and_peak(
+            plan, peak = _plan_and_peak(
                 f"N = {PANDAS_ROWS}\n{setup}\nwarm = o.head(16)",
                 f"o._export_plan({export!r})", statement, warmup=warmup,
             )
-            if measured is None:
-                pytest.skip("unmeasured platform configuration")
-            plan, peak = measured
             assert within_plan(peak, plan), (name, backend, plan, peak, peak / plan)
 
 
@@ -271,25 +260,18 @@ def test_linux_peak_ignores_earlier_allocations():
 
     # In a real child: a large buffer touched and freed before the interval
     # never counts; a small one touched within it does, alone.
-    out = _run(child_prelude() + textwrap.dedent("""
+    out = run_measuring_child(textwrap.dedent("""
         import json, mmap
         large = mmap.mmap(-1, 128 << 20)
         large.write(b"x" * (128 << 20))
         large.close()
-        try:
-            base = begin_interval()
-        except OSError as error:
-            print("UNMEASURED", error)
-            raise SystemExit(0)
-        small = mmap.mmap(-1, 16 << 20)
-        small.write(b"y" * (16 << 20))
-        peak = interval_peak_bytes(base)
-        print(json.dumps(peak))
+        with measure_interval() as measurement:
+            small = mmap.mmap(-1, 16 << 20)
+            small.write(b"y" * (16 << 20))
+        print(json.dumps(measurement))
         small.close()
-    """), env=interval_child_env())
-    if out.startswith("UNMEASURED"):
-        pytest.skip(f"unmeasured platform configuration: {out.strip()}")
-    peak = json.loads(out.splitlines()[-1])
+    """))
+    peak = required_interval_peak(json.loads(out.splitlines()[-1]))
     # The 16 MiB buffer, plus the bytes object written into it; never the
     # 256 MiB (the buffer and its bytes) freed before the interval.
     assert 16 << 20 <= peak < 64 << 20, peak
@@ -297,7 +279,7 @@ def test_linux_peak_ignores_earlier_allocations():
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="exercises the macOS allocator")
 def test_darwin_peak_counts_pages_reused_after_reset():
-    out = _run(child_prelude() + textwrap.dedent("""
+    out = run_measuring_child(textwrap.dedent("""
         import ctypes as c
 
         libc = c.CDLL(None)
@@ -317,7 +299,7 @@ def test_darwin_peak_counts_pages_reused_after_reset():
         c.memset(output, 0, size)
         print(size, interval_peak_bytes(base))
         libc.free(output)
-    """), env=interval_child_env())
+    """))
     size, peak = map(int, out.split())
     assert within_plan(peak, size), (size, peak, peak / size)
 

@@ -494,13 +494,22 @@ pub(crate) fn state_after(
     n: usize,
     mut step: impl FnMut(usize, &[f64], &mut [f64]) -> Option<f64>,
 ) -> Option<Vec<f64>> {
+    try_state_after(init, n, |row, prev, next| Ok::<_, std::convert::Infallible>(step(row, prev, next)))
+        .unwrap_or_else(|err| match err {})
+}
+
+pub(crate) fn try_state_after<E>(
+    init: Vec<f64>,
+    n: usize,
+    mut step: impl FnMut(usize, &[f64], &mut [f64]) -> Result<Option<f64>, E>,
+) -> Result<Option<Vec<f64>>, E> {
     let mut prev = init;
     let mut next = prev.clone();
     for row in 0..n {
-        step(row, &prev, &mut next)?;
+        if step(row, &prev, &mut next)?.is_none() { return Ok(None); }
         std::mem::swap(&mut prev, &mut next);
     }
-    Some(prev)
+    Ok(Some(prev))
 }
 
 /// Walk a carried state over new rows. A refused step rolls back the entire append.

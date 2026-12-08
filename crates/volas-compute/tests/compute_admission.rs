@@ -293,9 +293,9 @@ fn first_complete_window_keeps_early_checkpoints() {
             "sum",
             (
                 KernelPass::run_marked(&marks, |s| ind::sum_pass(&x[..3], 3, origin, s)),
-                ind::sum_state(&x[..1], 3, origin),
-                ind::sum_state(&x[..2], 3, origin),
-                ind::sum_state(&x[..3], 3, origin),
+                ind::sum_state(&x[..1], 3, origin).unwrap(),
+                ind::sum_state(&x[..2], 3, origin).unwrap(),
+                ind::sum_state(&x[..3], 3, origin).unwrap(),
             ),
         ),
         (
@@ -331,9 +331,9 @@ fn first_complete_window_keeps_early_checkpoints() {
                 KernelPass::run_marked(&marks, |s| {
                     ind::cci_pass(&x[..3], &y[..3], &x[..3], 3, origin, s)
                 }),
-                ind::cci_state(&x[..1], &y[..1], &x[..1], 3, origin),
-                ind::cci_state(&x[..2], &y[..2], &x[..2], 3, origin),
-                ind::cci_state(&x[..3], &y[..3], &x[..3], 3, origin),
+                ind::cci_state(&x[..1], &y[..1], &x[..1], 3, origin).unwrap(),
+                ind::cci_state(&x[..2], &y[..2], &x[..2], 3, origin).unwrap(),
+                ind::cci_state(&x[..3], &y[..3], &x[..3], 3, origin).unwrap(),
             ),
         ),
         (
@@ -354,7 +354,7 @@ fn first_complete_window_keeps_early_checkpoints() {
 fn empty_history_does_not_admit_zero_period() {
     for (name, state) in [
         ("mass_index", ind::mass_index_final_state(&[], &[], 0, 0)),
-        ("sum", ind::sum_state(&[], 0, 0)),
+        ("sum", ind::sum_state(&[], 0, 0).unwrap()),
         ("var", ind::var_state(&[], 0, 0)),
         ("beta", ind::beta_state(&[], &[], 0, 0)),
         ("imi", ind::imi_state(&[], &[], 0, 0)),

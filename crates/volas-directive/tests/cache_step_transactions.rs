@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use volas_core::dataframe::{CachePublication, ComputedContinuation, RingLayout, RingSnapshot};
 use volas_core::{Checkpoint, Column, DataFrame, MemoryBudget, Result, VolasError};
-use volas_directive::exec::{execute_with_states, initial_state};
+use volas_directive::exec::{capture, execute_resume, execute_with_states, initial_state};
 use volas_directive::frame_runtime::{advance_cached, refresh_cached, replay_cached, PreparedCache};
 use volas_directive::{Ast, parse};
 
@@ -12,6 +12,7 @@ const CACHE: &str = "indicator";
 
 thread_local! {
     static WIDE_ALLOCS: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    static STATE_ALLOCS: Cell<Option<[(usize, usize); 2]>> = const { Cell::new(None) };
 }
 
 struct Allocator;
@@ -24,6 +25,14 @@ unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() {
+            let _ = STATE_ALLOCS.try_with(|counter| {
+                if let Some(mut allocations) = counter.get() {
+                    for (bytes, count) in &mut allocations {
+                        *count += usize::from(layout.size() == *bytes);
+                    }
+                    counter.set(Some(allocations));
+                }
+            });
             let _ = WIDE_ALLOCS.try_with(|counter| {
                 if let Some((threshold, count)) = counter.get().filter(|(threshold, _)| layout.size() >= *threshold) {
                     counter.set(Some((threshold, count + 1)));
@@ -137,19 +146,21 @@ fn cache_step_covers_slots_seeding_and_long_chains() {
     }
 }
 
-fn decline_frozen(width: usize) -> usize {
+fn stale_frozen_chain(width: usize) -> (DataFrame, Arc<Ast>) {
     // The child can advance, but the top-level window has no scalar row evaluator.
     let expression = format!("minmax.max:2@(ma:{width})");
     let n = 3 * width;
     let mut cached = frame(0, n, None);
     let node = bound(&cached, &expression);
-    let (values, after, before) = execute_with_states(&cached, &node, Default::default()).unwrap();
-    cached.publish_computed(CACHE, CachePublication::Install {
-        values, directive: node.clone(), reach: volas_directive::lookback::reach(&node),
-        states: [after.map(|words| words.try_into().unwrap()), before.map(|words| words.try_into().unwrap())],
-        anchors: Vec::new(),
-    }).unwrap();
+    PreparedCache::prepare(&cached, &node, CACHE, 0, Default::default())
+        .unwrap().publish(&mut cached).unwrap();
     cached.append(&frame(n, n + 1, None)).unwrap();
+    (cached, node)
+}
+
+fn decline_frozen(width: usize) -> usize {
+    let n = 3 * width;
+    let (mut cached, node) = stale_frozen_chain(width);
     let before = endpoints(&cached);
     let values = values_bits(&cached);
     assert_eq!(before.valid_rows, n);
@@ -167,6 +178,74 @@ fn a_declined_frozen_step_opens_the_tail_once() {
     for width in [128, 1024, 8192] {
         assert_eq!(decline_frozen(width), 1, "width {width}");
     }
+}
+
+#[test]
+fn refresh_of_a_declined_frozen_step_allocates_only_the_new_chain_state() {
+    for width in [128, 1024, 8192] {
+        let (mut cached, node) = stale_frozen_chain(width);
+        let prior = endpoints(&cached).state.unwrap().words;
+        // The rolling trial allocates one backing array for the MA node and
+        // its output ring. The replay allocates the new canonical endpoint.
+        let output = RingLayout { reach: prior[0] as usize, slots: 1, kernel_words: 2 };
+        use volas_compute::raw::indicators::MaStage;
+        use volas_compute::resume::{IndicatorCodec, IndicatorKernel};
+        let codec = IndicatorCodec::new(
+            IndicatorKernel::MovingAverage(MaStage::new(width, 0).unwrap()), Default::default(),
+        ).unwrap();
+        let mut math = vec![RingLayout::default(); codec.ring_node_count().unwrap()];
+        codec.ring_layouts(&mut math).unwrap();
+        // A single backing holds the mirrored position and payload lanes plus
+        // three kernel lanes for every typed node. Validity has its own buffer.
+        let ring_words: usize = math.iter().chain(std::iter::once(&output)).map(|layout| {
+            2 * (layout.reach + 3) * (usize::from(layout.slots) + 1) + 3 * layout.kernel_words
+        }).sum();
+        STATE_ALLOCS.set(Some([(ring_words * size_of::<f64>(), 0), (size_of_val(prior.as_slice()), 0)]));
+        let (published, result) = refresh_cached(&mut cached, Some(CACHE), None);
+        let [(_, ring_opens), (_, endpoints_allocated)] = STATE_ALLOCS.replace(None).unwrap();
+
+        result.unwrap();
+        assert!(published, "width {width}");
+        assert_eq!(ring_opens, 1, "width {width}");
+        assert_eq!(endpoints_allocated, 1, "width {width}");
+        assert_fresh(&cached, &frame(0, cached.height(), None), &node);
+    }
+}
+
+#[test]
+fn one_row_resume_propagates_recovery_memory_without_advancing_checkpoint() {
+    const PERIOD: usize = 19;
+    const ROW: usize = 39;
+    let close = (0..=ROW).map(|row| [0.5, 1.25, 1.5, 0.5][row % 4]).collect();
+    let data = DataFrame::new(
+        ["high", "low", "close", "volume"].map(str::to_owned).to_vec(),
+        vec![Column::f64(vec![2.0; ROW + 1]), Column::f64(vec![0.0; ROW + 1]),
+            Column::f64(close), Column::f64(vec![f64::MAX; ROW + 1])],
+        None,
+    ).unwrap();
+    let node = parse("cmf:19").unwrap();
+    let options = Default::default();
+    let prior = capture(&data, &node, ROW, options).unwrap().unwrap();
+    let original = words_bits(prior.state.as_deref().unwrap());
+    let run = |point: &Checkpoint, budget: &mut MemoryBudget| {
+        execute_resume(&data, &node, point, ROW..ROW + 1, 0, options, budget)
+    };
+    let (value, next) = run(&prior, &mut MemoryBudget::host_default()).unwrap().unwrap();
+    let (fresh, after, _) = execute_with_states(&data, &node, options).unwrap();
+    assert!(value.is_valid(0) && fresh.is_valid(ROW));
+    assert_eq!(value.get_f64(0).to_bits(), fresh.get_f64(ROW).to_bits());
+    assert_eq!(words_bits(next.state.as_deref().unwrap()), words_bits(&after.unwrap()));
+
+    // The typed route must propagate an admission failure before publishing.
+    let mut short = MemoryBudget::with_cap(Some(0));
+    assert!(matches!(run(&prior, &mut short), Err(VolasError::Memory(_))));
+    assert_eq!(short.committed(), 0);
+    assert_eq!(words_bits(prior.state.as_deref().unwrap()), original);
+
+    let broken = Checkpoint::with_state(prior.binding().clone(), vec![0.0; PERIOD].try_into().unwrap()).unwrap();
+    let mut budget = MemoryBudget::host_default();
+    assert!(run(&broken, &mut budget).unwrap().is_none());
+    assert_eq!(budget.committed(), 0);
 }
 
 #[test]

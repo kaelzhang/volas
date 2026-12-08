@@ -21,7 +21,7 @@ import volas
 import volas_rs
 from volas import DataFrame
 
-from test.harness.inventory import COMMAND_FIXTURES, _args, _sub_tokens, fixture_form, fixture_periods
+from test.harness.inventory import COMMAND_FIXTURES, PERIOD_COLUMN, _args, _sub_tokens, fixture_form, fixture_periods
 from test.test_window_locality import RECURSIVE, SUBCOMMANDS
 
 from test.exact import assert_exact
@@ -54,6 +54,9 @@ INPUTS = {
 SUB_INPUTS = {"keltner.upper": _HLC, "keltner.lower": _HLC}
 
 # A TA-Lib MA-type argument that selects a recursive average makes the command recursive.
+# These forms share input with the missing-row and magnitude matrices.
+MAVP_MATRIX_MAX_PERIOD = 8
+
 MATYPE = {
     "ma:5,1": _C,
     "ma:5,7": _C,
@@ -76,7 +79,8 @@ for _mt in [1, 3, 4, 6, 7, 8]:
         'stochrsi.k:14,5,3,{m}': _C,
     }.items():
         MATYPE[_form.format(m=_mt)] = _inputs
-    MATYPE[fixture_form("mavp", min_period=2, max_period=8, matype=_mt)] = COMMAND_FIXTURES["mavp"].operands
+    _mavp = fixture_form("mavp", max_period=MAVP_MATRIX_MAX_PERIOD, matype=_mt)
+    MATYPE[_mavp] = COMMAND_FIXTURES["mavp"].operands
 
 # Explicit operands: the inputs are what the operands read.
 OPERANDS = {
@@ -106,8 +110,9 @@ _c = 100.0 + np.cumsum(_rng.standard_normal(N))
 BASE = dict(
     open=_c + _rng.uniform(-0.5, 0.5, N), high=_c + 1.0 + _rng.uniform(0, 1, N),
     low=_c - 1.0 - _rng.uniform(0, 1, N), close=_c.copy(),
-    volume=_rng.integers(100, 900, N).astype(float), periods=fixture_periods(N),
+    volume=_rng.integers(100, 900, N).astype(float),
 )
+BASE[PERIOD_COLUMN[0]] = fixture_periods(N, max_period=MAVP_MATRIX_MAX_PERIOD)
 
 # name -> {column: rows set to NaN}
 PATTERNS = {
@@ -354,7 +359,8 @@ def _fine(n_bars, missing_periods, missing_fine):
     x = np.arange(n, dtype=float)
     close = 100.0 + 0.01 * x + 2.0 * np.sin(0.05 * x) + np.sin(0.7 * x)
     cols = dict(open=close - 0.1, high=close + 0.5 + 0.1 * np.cos(x), low=close - 0.6,
-                close=close, volume=100.0 + (x % 7), periods=fixture_periods(n_bars).repeat(15))
+                close=close, volume=100.0 + (x % 7))
+    cols[PERIOD_COLUMN[0]] = fixture_periods(n_bars, max_period=MAVP_MATRIX_MAX_PERIOD).repeat(15)
     for p in missing_periods:
         for c in cols:
             cols[c][15 * p:15 * (p + 1)] = np.nan
@@ -366,7 +372,7 @@ def _fine(n_bars, missing_periods, missing_fine):
 
 
 def _fold_ref(live):
-    inputs = {c: np.asarray(live[c], dtype=float) for c in (*OHLCV, "periods")}
+    inputs = {c: np.asarray(live[c], dtype=float) for c in (*OHLCV, PERIOD_COLUMN[0])}
     return DataFrame(inputs, index=np.asarray(live.index)), inputs
 
 
@@ -402,9 +408,12 @@ def test_constructed_tf_frame_rolls_over_a_missing_closed_bar(directive):
     n_closed, n_fine = 90, 40
     x = np.arange(n_closed + n_fine, dtype=float)
     close = 100.0 + 0.2 * x + 3.0 * np.sin(1.1 * x)
-    periods = np.r_[fixture_periods(n_closed), fixture_periods(n_fine // 5, n_closed).repeat(5)]
+    closed_periods = fixture_periods(n_closed, max_period=MAVP_MATRIX_MAX_PERIOD)
+    fine_periods = fixture_periods(n_fine // 5, n_closed, max_period=MAVP_MATRIX_MAX_PERIOD)
+    periods = np.r_[closed_periods, fine_periods.repeat(5)]
     cols = dict(open=close - 0.3, high=close + 1.0, low=close - 1.0, close=close,
-                volume=1000.0 + x, periods=periods)
+                volume=1000.0 + x)
+    cols[PERIOD_COLUMN[0]] = periods
     for c in cols:
         cols[c][[40, 60, 61, n_closed - 1]] = np.nan
     minutes = np.r_[np.arange(n_closed) * 5, 5 * n_closed + np.arange(n_fine)]

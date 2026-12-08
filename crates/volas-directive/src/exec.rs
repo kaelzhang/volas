@@ -882,19 +882,15 @@ mod tests {
         // (exec:1369). `llv` (lowest-low) has no incremental resume.
         assert!(execute_resume(&df, &p("llv:5"), &[0.0], 3, df.height(), 0).unwrap().is_none());
 
-        // execute_resume_step: a recursive directive without a single-row step
-        // (`stochrsi`), a finite-memory one (`llv`), a `macd` sub-line that is no step's,
-        // and a `next` of the wrong length all decline, so the refresh takes the Vec path.
-        let mut next = [0.0; 2];
-        assert!(execute_resume_step(&df, &p("stochrsi.k:14,14,3"), &[1.0], (5, 0), &mut next[..1], &mut crate::exec::ResumeScratch::default())
-            .is_none());
-        assert!(execute_resume_step(&df, &p("llv:5"), &[1.0], (5, 0), &mut next[..1], &mut crate::exec::ResumeScratch::default()).is_none());
-        assert!(execute_resume_step(&df, &p("rsi:14"), &[1.0, 1.0], (5, 0), &mut next[..1], &mut crate::exec::ResumeScratch::default()).is_none());
-        // a composite average declines a state of the wrong length, and a row past the end
-        assert!(execute_resume_step(&df, &p("apo"), &[1.0, 1.0], (5, 0), &mut next[..2], &mut crate::exec::ResumeScratch::default()).is_none());
-        let apo = initial_state(&df, &p("apo"), usize::MAX).unwrap().unwrap();
-        let mut n = apo.clone();
-        assert!(execute_resume_step(&df, &p("apo"), &apo, (df.height(), 0), &mut n, &mut crate::exec::ResumeScratch::default()).is_none());
+        for directive in ["stochrsi.k:14,14,3", "llv:5", "rsi:14", "apo"] {
+            let node = p(directive);
+            let key = checkpoint_key(&node, |name| df.column(name).ok().map(Column::dtype)).unwrap();
+            let options = IndicatorOptions::default();
+            let binding = df.checkpoint_binding(key, options, 0, 5).unwrap();
+            let malformed = volas_core::Checkpoint::with_state(binding, vec![1.0].try_into().unwrap()).unwrap();
+            assert!(execute_resume(&df, &node, &malformed, 5..6, 0, options,
+                &mut volas_core::MemoryBudget::host_default()).unwrap().is_none());
+        }
     }
 }
 

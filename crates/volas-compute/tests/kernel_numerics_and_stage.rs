@@ -137,10 +137,10 @@ fn sliding_linreg_and_wma_reject_impossible_bad_row_counts() {
     assert_eq!(next, vec![42.0; sma.len()]);
 
     // SUM / Slide (AddReadDrop): holds at most period - 1 rows between steps
-    let mut sum = raw::sum_state(&close[..5], 3, 0).unwrap();
+    let mut sum = raw::sum_state(&close[..5], 3, 0).unwrap().unwrap();
     sum[2] = 3.0; // > period - 1 = 2
     let mut next = vec![42.0; sum.len()];
-    assert!(raw::sum_step(&close, 3, 5, &sum, &mut next).is_none());
+    assert!(raw::sum_step_in(&close, 3, 5, &sum, &mut next, None, 0).unwrap().is_none());
     assert_eq!(next, vec![42.0; sum.len()]);
 
     // VAR / Slide (AddReadDrop)
@@ -259,9 +259,9 @@ fn coppock_survives_intermediate_roc_sum_overflow() {
     let got = raw::coppock(&xs, 2, 3, 2, 0);
     assert_close(got[4], expected, 1e-12, "coppock batch");
 
-    let st = raw::coppock_state(&xs[..4], 2, 3, 2, 0).unwrap();
+    let st = raw::coppock_state(&xs[..4], 2, 3, 2, 0).unwrap().unwrap();
     let mut next = vec![0.0; st.len()];
-    let step_val = raw::coppock_step(&xs, 2, 3, 2, 4, &st, &mut next).unwrap();
+    let step_val = raw::coppock_step_in(&xs, 2, 3, 2, 4, &st, &mut next, None, 0).unwrap().unwrap();
     assert_close(step_val, expected, 1e-12, "coppock step");
 }
 
@@ -808,11 +808,11 @@ fn ma_stage_read_wide_refuses_malformed_states() {
     assert_eq!(ema.read_wide(&ema_st, f64::INFINITY).unwrap().value(), f64::INFINITY);
 
     // wide_finite_mean and recursive_within_magnitude reject mismatched kinds and shapes.
-    assert!(ema.wide_finite_mean(&[1.0, 2.0], &[0.0, 0.0], 16).is_none());
-    assert!(sma.wide_finite_mean(&[1.0], &[0.0, 0.0, 0.0], 16).is_none());
-    assert!(sma.wide_finite_mean(&[f64::INFINITY, f64::NAN, 1.0], &[1.0, 0.0, 0.0], 16).is_none());
-    assert!(sma.wide_finite_mean(&[f64::INFINITY, 1.0, 2.0], &[0.0, 0.0, 0.0], 16).is_none());
-    assert!(sma.wide_finite_mean(&[f64::INFINITY, 1.0, 2.0], &[f64::NAN, 0.0, 0.0], 16).is_none());
+    assert!(ema.wide_finite_mean_in(&[1.0, 2.0], &[0.0, 0.0], 16, None, 0).unwrap().is_none());
+    assert!(sma.wide_finite_mean_in(&[1.0], &[0.0, 0.0, 0.0], 16, None, 0).unwrap().is_none());
+    assert!(sma.wide_finite_mean_in(&[f64::INFINITY, f64::NAN, 1.0], &[1.0, 0.0, 0.0], 16, None, 0).unwrap().is_none());
+    assert!(sma.wide_finite_mean_in(&[f64::INFINITY, 1.0, 2.0], &[0.0, 0.0, 0.0], 16, None, 0).unwrap().is_none());
+    assert!(sma.wide_finite_mean_in(&[f64::INFINITY, 1.0, 2.0], &[f64::NAN, 0.0, 0.0], 16, None, 0).unwrap().is_none());
     assert!(!sma.recursive_within_magnitude(&sma_st, 1e100));
     assert!(!ema.recursive_within_magnitude(&[], 1e100));
 }

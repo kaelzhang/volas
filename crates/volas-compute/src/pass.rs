@@ -337,6 +337,12 @@ pub trait StateSink: Default + sealed::Sealed {
     fn next_end(&self, _start: usize, len: usize) -> usize { len }
     /// Whether state publication is requested.
     const CAPTURE: bool;
+    /// Run the SMA kernel using this sink's output allocation.
+    #[doc(hidden)]
+    #[inline]
+    fn sma_kernel(&mut self, data: &[f64], period: usize, origin: usize) -> Vec<f64> {
+        crate::raw::kernels::sma_sink_kernel(data, period, origin, self)
+    }
     /// Publish terminal or requested snapshot states, lazily avoiding per-row copies.
     fn record(&mut self, row: usize, len: usize, state: impl FnOnce(&mut Vec<f64>));
     /// Publish a state whose known word width `width` is admitted and reserved fallibly.

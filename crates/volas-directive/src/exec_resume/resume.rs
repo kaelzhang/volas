@@ -156,21 +156,17 @@ mod tests {
     }
 
     #[test]
-    fn step_rows_checks_its_output_against_live_state_and_preserves_the_prefix() {
+    fn one_row_resume_refuses_an_output_that_cannot_coexist_with_its_state() {
         let node = crate::parse("ma:2@open").unwrap();
-        let crate::types::Continuation::Own(cmd) = node.continuation() else { panic!("expected a command"); };
-        let cmd = bound(cmd);
         let df = frame(vec![1.0, 2.0, 3.0]);
-        let storage = super::super::plan::test_workspace(9 * size_of::<f64>());
-        let ops = Operands::new(Frame::from(&df).with_storage(Some(&storage)), cmd.series);
-        let pass = volas_compute::pass::KernelPass::run(|states| {
-            volas_compute::raw::kernels::sma_pass(&[1.0, 2.0], 2, 0, states)
-        }).unwrap();
-        let mut out = vec![-0.0_f64];
-        let result = step_rows(&ops, &cmd, &pass.after, 2, &mut out, df.origin());
+        let options = IndicatorOptions::default();
+        let point = super::super::capture(&df, &node, 2, options).unwrap().unwrap();
+        let prior = point.state.as_deref().unwrap().to_vec();
+        let mut budget = MemoryBudget::with_cap(Some(size_of_val(prior.as_slice()) as u64));
+        let result = execute_resume(&df, &node, &point, 2..3, 0, options, &mut budget);
         assert!(matches!(result, Err(volas_core::VolasError::Memory(_))), "{result:?}");
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(budget.committed(), 0);
+        assert_eq!(point.state.as_deref().unwrap(), prior);
     }
 
     #[test]

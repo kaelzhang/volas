@@ -621,20 +621,16 @@ pub(super) fn try_sum_row_with_terms<'a>(
 }
 
 /// [`sum`]'s state after the rows of `data` (row 0 at absolute position `origin`).
-pub fn sum_state(data: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
-    if period == 0 || !crate::guard::origin_in_range(origin, data.len()) { return None; }
+pub fn sum_state(data: &[f64], period: usize, origin: usize) -> volas_core::Result<Option<Vec<f64>>> {
+    if period == 0 || !crate::guard::origin_in_range(origin, data.len()) { return Ok(None); }
     let init = crate::guard::Slide::<1>::initial(origin);
-    crate::guard::state_after(init, data.len(), |row, prev, next| {
-        sum_step(data, period, row, prev, next)
+    crate::guard::try_state_after(init, data.len(), |row, prev, next| {
+        sum_step_in(data, period, row, prev, next, None, 0)
     })
 }
 
 /// One row of [`sum`] at `row`, from `state` into `next`.
-pub fn sum_step(data: &[f64], period: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    sum_step_in(data, period, row, state, next, None, 0).ok().flatten()
-}
-
-pub(crate) fn sum_step_in(
+pub fn sum_step_in(
     data: &[f64], period: usize, row: usize, state: &[f64], next: &mut [f64],
     workspace: Option<&volas_core::materialization::AdmittedWorkspace>, resident: u128,
 ) -> volas_core::Result<Option<f64>> {

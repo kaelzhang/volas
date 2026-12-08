@@ -291,7 +291,7 @@ impl WindowRequest<'_> {
         {
             let domains = usize::from(source.dtype() == DType::I64)
                 + usize::from(other.is_some_and(|right| paired && right.dtype() == DType::I64 && !std::ptr::eq(source, right)));
-            count_window_layout_work(0, domains * source.len(), 0);
+            count_window_layout_work(0, domains * source.len());
         }
         Ok(())
     }
@@ -310,11 +310,9 @@ impl WindowRequest<'_> {
 
     fn layout(self, source: &Column, other: Option<&Column>) -> Result<Layout> {
         #[cfg(any(test, feature = "test-work"))]
-        count_window_layout_work(1, 0, 0);
+        count_window_layout_work(1, 0);
         let n = source.len();
         let sizing = self.size_layout(source, other)?;
-        #[cfg(any(test, feature = "test-work"))]
-        let right = other.filter(|other| !std::ptr::eq(source, *other));
         match self {
             Self::Trailing { window, min_periods, center, metric, options } => {
                 let forward = forward_padding(n, window, center);
@@ -325,13 +323,6 @@ impl WindowRequest<'_> {
                     }
                     WindowMetric::Count => Ok(Layout::without_scratch(sizing.output)),
                     _ => {
-                        #[cfg(any(test, feature = "test-work"))]
-                        if metric.uses_expansions() {
-                            inspect_column_span(source);
-                            if let Some(right) = right.filter(|_| metric.paired()) {
-                                inspect_column_span(right);
-                            }
-                        }
                         if metric.reduction().is_some() {
                             let kernel = if dense_reduction_operands(metric, source, other).is_some() {
                                 KernelLayout::new(metric, sizing.input_len, window)
@@ -644,18 +635,6 @@ impl Layout {
     }
 }
 
-// Keep the span observation exposed by test-work. Runtime admission is structural.
-#[cfg(any(test, feature = "test-work"))]
-fn inspect_column_span(source: &Column) {
-    count_window_layout_work(0, 0, source.len());
-    let span = (0..source.len()).filter(|&i| source.is_valid(i))
-        .filter_map(|i| volas_numeric::ieee::lsb_msb_exponent(source.get_f64(i)))
-        .fold(None, |bounds: Option<(i32, i32)>, (lo, hi)| {
-            Some(bounds.map_or((lo, hi), |(low, high)| (low.min(lo), high.max(hi))))
-        });
-    let _ = std::hint::black_box(span);
-}
-
 fn require_numeric_dtype(dtype: DType) -> Result<()> {
     if dtype.is_numeric() || dtype == DType::Bool {
         Ok(())
@@ -870,12 +849,6 @@ pub(super) fn distinct_bytes(capacity: usize) -> u128 {
 }
 
 impl WindowMetric<'_> {
-    #[cfg(any(test, feature = "test-work"))]
-    fn uses_expansions(self) -> bool {
-        matches!(self, Self::Sum | Self::Mean | Self::Var(_) | Self::Std(_) | Self::Sem(_)
-            | Self::Cov(_) | Self::Corr | Self::Skew | Self::Kurt | Self::Dev)
-    }
-
     pub(super) fn validate(self, window: usize, min_periods: usize) -> Result<()> {
         super::validate_window(window, min_periods).map_err(window_error)?;
         match self {

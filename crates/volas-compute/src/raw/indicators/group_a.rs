@@ -706,33 +706,19 @@ pub fn cmf_state(
     volume: &[f64],
     n: usize,
     origin: usize,
-) -> Option<Vec<f64>> {
-    if n == 0 { return None; }
-    if !crate::missing::same_len(&[high, low, close, volume]) { return None; }
+) -> volas_core::Result<Option<Vec<f64>>> {
+    if n == 0 { return Ok(None); }
+    if !crate::missing::same_len(&[high, low, close, volume]) { return Ok(None); }
     let mut initial = Slide::<1>::initial(origin).repeat(2);
     initial.push(0.0);
-    state_after(initial, close.len(), |row, prev, next| {
-        cmf_step(high, low, close, volume, n, row, prev, next)
+    crate::guard::try_state_after(initial, close.len(), |row, prev, next| {
+        cmf_step_in(high, low, close, volume, n, row, prev, next, None, 0)
     })
 }
 
 /// One row of [`cmf`] at `row`, from `state` into `next`.
 #[allow(clippy::too_many_arguments)]
-pub fn cmf_step(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    volume: &[f64],
-    n: usize,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    cmf_step_in(high, low, close, volume, n, row, state, next, None, 0).ok().flatten()
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn cmf_step_in(
+pub fn cmf_step_in(
     high: &[f64], low: &[f64], close: &[f64], volume: &[f64], n: usize, row: usize,
     state: &[f64], next: &mut [f64], workspace: Option<&volas_core::materialization::AdmittedWorkspace>, resident: u128,
 ) -> volas_core::Result<Option<f64>> {

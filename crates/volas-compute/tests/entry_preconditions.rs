@@ -251,9 +251,9 @@ fn a_step_declines_a_count_that_is_not_one() {
     }
     let state = clean(ind::boll_band_state(&c[..row], 5, 0));
     assert!(ind::boll_band_step(&gap, 5, 2.0, ind::BollLine::Upper, row, &state, &mut n2).is_none());
-    let state = clean(ind::cci_state(&h[..row], &l[..row], &c[..row], 5, 0));
+    let state = clean(ind::cci_state(&h[..row], &l[..row], &c[..row], 5, 0).unwrap());
     let mut next = state.clone();
-    assert!(ind::cci_step(&h, &l, &late, 5, row, &state, &mut next).is_none());
+    assert!(ind::cci_step_in(&h, &l, &late, 5, row, &state, &mut next, None, 0).unwrap().is_none());
     let _ = v;
 }
 

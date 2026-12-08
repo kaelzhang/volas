@@ -4,7 +4,7 @@ mod allocation;
 use std::sync::Arc;
 
 use volas_core::{
-    BoolOp, Column, DType, DataFrame, Index, IndexKind, MemoryBudget, Operand, Series, StrBuffer, Tz, UnaryOp,
+    BoolOp, Column, DType, DataFrame, Index, IndexKind, Label, MemoryBudget, Operand, Series, StrBuffer, Tz, UnaryOp,
     Validity, VolasError,
 };
 
@@ -149,11 +149,47 @@ fn selection_routes() {
 fn validated_index_and_bitwise_routes_are_exhaustive() {
     bitwise_routes();
     selection_routes();
+}
 
-    let ops = include_str!("../src/column/ops.rs");
-    let bitwise = ops.split_once("fn logical_kernel(").unwrap().1.split_once("pub fn truth_at(").unwrap().0;
-    let index = include_str!("../src/index/admission.rs");
-    let take = index.split_once("fn take_prepriced_admitted(").unwrap().1.split_once("fn take_validated(").unwrap().0;
-    assert!(!bitwise.contains("unreachable!") && !take.contains("unreachable!"),
-        "bitwise and index selection must dispatch through exhaustive checked routes");
+#[test]
+fn bitwise_cell_broadcast_preserves_integer_width_and_missing_truth() {
+    let wide = (1_i64 << 60) | 3;
+    let integers = Column::i64_from_options([Some(wide), None]);
+    let narrow = Column::i32(vec![-2]);
+    let flags = Column::bool_from_options([Some(false), Some(true), None]);
+    for reflected in [false, true] {
+        let out = integers.logical(Operand::Cell { cell: &narrow, reflected }, BoolOp::Xor).unwrap();
+        assert_eq!(out.dtype(), DType::I64);
+        assert_eq!(out.as_i64().unwrap()[0], wide ^ -2_i64);
+        assert_eq!(out.validity_mask(true), [true, false]);
+
+        for dtype in [DType::F32, DType::F64] {
+            let missing = Column::na_of(dtype, 1).unwrap();
+            for (op, expected) in [
+                (BoolOp::And, [Some(false), None, None]),
+                (BoolOp::Or, [None, Some(true), None]),
+                (BoolOp::Xor, [None, None, None]),
+            ] {
+                let out = flags.logical(Operand::Cell { cell: &missing, reflected }, op).unwrap();
+                assert_eq!(out.dtype(), DType::Bool);
+                assert_eq!([out.truth_at(0), out.truth_at(1), out.truth_at(2)], expected);
+            }
+        }
+        for nan in [Column::f32(vec![f32::NAN]), Column::f64(vec![f64::NAN])] {
+            assert!(matches!(flags.logical(Operand::Cell { cell: &nan, reflected }, BoolOp::And), Err(VolasError::DType(_))));
+        }
+    }
+}
+
+#[test]
+fn taking_range_labels_preserves_explicit_values_at_integer_limits() {
+    let max = i64::MAX;
+    let range = Index::new(None, IndexKind::Range { start: max - 2, len: 3 }).unwrap();
+    let stepped = Index::integer_range(None, max, -i128::from(max), 3).unwrap();
+    for (index, expected) in [(range, [max - 2, max - 1, max]), (stepped, [max, 0, -max])] {
+        assert_eq!(index.to_i64_labels().unwrap(), expected);
+        let taken = index.take(&[2, 0]).unwrap();
+        assert_eq!(taken.len(), 2);
+        assert_eq!([taken.label_at(0), taken.label_at(1)], [Label::I64(expected[2]), Label::I64(expected[0])]);
+    }
 }

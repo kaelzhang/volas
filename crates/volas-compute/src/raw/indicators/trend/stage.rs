@@ -127,7 +127,7 @@ impl MaStage {
         match self.kind {
             MaKind::Finite(FiniteKind::Sma) => kernels::SMA_STATE,
             MaKind::Finite(FiniteKind::Wma) => WMA_STATE,
-            MaKind::Finite(FiniteKind::Trima) => super::trima_state_len(self.period),
+            MaKind::Finite(FiniteKind::Trima) => super::cascade::TRIMA_STATE_WORDS,
             MaKind::Recursive(kind) => kind.state_len(self.period),
         }
     }
@@ -177,17 +177,6 @@ impl MaStage {
         Some((kind, self.period))
     }
 
-    /// Project a finite difference, optionally smoothed, from its original price terms.
-    /// The two leg denominators and the signal denominator are applied just once.
-    #[doc(hidden)]
-    pub fn finite_difference(
-        self, slow: Self, smooth: Option<Self>, histogram: bool, data: &[f64], row: usize,
-    ) -> Option<f64> {
-        let composition = super::FiniteComposition::difference(self, slow, smooth, histogram)?;
-        if row >= data.len() { return Some(f64::NAN); }
-        composition.value(row, |_, j| data.get(j).copied())
-    }
-
     /// One row of the average of `term` at `row`, from `state` into `next`.
     /// A row whose exclusive end cannot be represented returns `None`.
     pub fn step(
@@ -221,8 +210,7 @@ impl MaStage {
         match self.kind {
             MaKind::Recursive(kind) => kind.step_then(self.period, term(row), state, next, then),
             MaKind::Finite(_) => {
-                // TRIMA holds three SMA states. SMA and WMA are smaller.
-                let mut words = [0.0; 3 * kernels::SMA_STATE];
+                let mut words = [0.0; super::cascade::TRIMA_STATE_WORDS];
                 let staged = &mut words[..next.len()];
                 let result = then(self.step(row, term, state, staged)?)?;
                 next.copy_from_slice(staged);
@@ -262,7 +250,9 @@ impl MaStage {
             MaKind::Finite(FiniteKind::Wma) => wma_initial(),
             MaKind::Finite(FiniteKind::Trima) => {
                 if !crate::guard::origin_in_range(origin, rows) { return None; }
-                super::trima_initial(self.period, origin)
+                let mut words = vec![0.0; self.state_len()];
+                super::cascade::trima_write_initial(origin, &mut words);
+                words
             }
             MaKind::Recursive(kind) => vec![0.0; kind.state_len(self.period)],
         })
@@ -283,11 +273,8 @@ impl MaStage {
     pub fn write_initial(&self, rows: usize, origin: usize, state: &mut [f64]) -> Option<()> {
         if state.len() != self.initial_width(rows, origin)? { return None; }
         match self.kind {
-            MaKind::Finite(FiniteKind::Sma | FiniteKind::Trima) => {
-                for slide in state.chunks_exact_mut(kernels::SMA_STATE) {
-                    Slide::<1>::at(origin).write_state(slide);
-                }
-            }
+            MaKind::Finite(FiniteKind::Sma) => Slide::<1>::at(origin).write_state(state),
+            MaKind::Finite(FiniteKind::Trima) => super::cascade::trima_write_initial(origin, state),
             _ => state.fill(0.0),
         }
         Some(())
@@ -327,12 +314,7 @@ impl MaStage {
         match self.kind {
             MaKind::Finite(FiniteKind::Sma) => Slide::<1>::from_state_for(Order::AddDrop, self.period, state).is_some(),
             MaKind::Finite(FiniteKind::Wma) => super::ma::read_wma_state(self.period, state).is_some(),
-            MaKind::Finite(FiniteKind::Trima) => {
-                let (a, b) = super::trima_windows(self.period);
-                state.chunks_exact(kernels::SMA_STATE)
-                    .zip([a, b, a])
-                    .all(|(words, p)| Slide::<1>::from_state_for(Order::AddDrop, p, words).is_some())
-            }
+            MaKind::Finite(FiniteKind::Trima) => super::cascade::trima_admits(self.period, state),
             MaKind::Recursive(kind) => {
                 let (own, tail) = state.split_at(1 + kind.kernel_len());
                 kind.admit_own_and_tail(self.period, own, tail).is_some()
@@ -455,24 +437,28 @@ impl MaStage {
     #[doc(hidden)]
     #[cold]
     #[inline(never)]
-    pub fn wide_finite_mean(
+    pub fn wide_finite_mean_in(
         &self,
         ring: &[f64],
         wide_ring: &[f64],
         shift: i32,
-    ) -> Option<volas_numeric::wide::Wide> {
+        workspace: Option<volas_core::materialization::AdmittedWorkspace>,
+        resident: u128,
+    ) -> volas_core::Result<Option<volas_numeric::wide::Wide>> {
         if ring.len() != self.period || wide_ring.len() != self.period {
-            return None;
+            return Ok(None);
         }
-        let mut recovery = FiniteMeanRecovery::new(*self)?;
+        let Some(mut recovery) = FiniteMeanRecovery::try_new_in(*self, workspace, resident)? else {
+            return Ok(None);
+        };
         let mut value = None;
         for (&plain, &wide) in ring.iter().zip(wide_ring) {
             if plain.is_nan() || (plain.is_infinite() && (!wide.is_finite() || wide == 0.0)) {
-                return None;
+                return Ok(None);
             }
-            value = recovery.push(plain, wide, shift);
+            value = recovery.try_push(plain, wide, shift)?;
         }
-        value
+        Ok(value)
     }
 
     /// Whether every price-valued word in an admitted recursive stage's state lies strictly

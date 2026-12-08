@@ -1,7 +1,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use volas_compute::{cmf_step_in, pass::{KernelPass, States, ValueSink}, raw::indicators as raw};
+use volas_compute::{pass::{KernelPass, States, ValueSink}, raw::indicators as raw};
+use raw::cmf_step_in;
 use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan, MemoryBudget};
 use volas_core::VolasError;
 
@@ -64,6 +65,22 @@ fn check_bits(actual: &[f64], expected: &[f64]) {
 }
 
 #[test]
+fn finite_mean_recovery_reports_the_request_memory_error() {
+    let stage = raw::MaStage::new(3, 5).unwrap();
+    let ring = [f64::INFINITY; 3];
+    let wide = [2.0; 3];
+    let resident = size_of_val(&ring) as u128 + size_of_val(&wide) as u128;
+    let cap = (resident + raw::FiniteMeanRecovery::storage_bytes(stage).unwrap()) as u64;
+    assert!(matches!(
+        stage.wide_finite_mean_in(&ring, &wide, 1023, Some(workspace(cap - 1)), resident),
+        Err(VolasError::Memory(_))
+    ));
+    let result = stage.wide_finite_mean_in(&ring, &wide, 1023, Some(workspace(cap)), resident)
+        .unwrap().unwrap();
+    assert_eq!(result.at(1023), 2.0);
+}
+
+#[test]
 fn restoring_a_window_spends_the_request_workspace() {
     let prices = (0..72).map(|i| 2.0_f64.powi(-1020 + (i % 35) * 60)).collect::<Vec<_>>();
     let period = 36;
@@ -106,7 +123,7 @@ fn restoring_a_window_spends_the_request_workspace() {
     let (actual, _) = attempt(high).unwrap();
     check_bits(&actual, &expected);
 
-    let width = raw::sum_state(&prices[..2], period, 0).unwrap().len();
+    let width = raw::sum_state(&prices[..2], period, 0).unwrap().unwrap().len();
     let mut refused = States::try_with_workspace(vec![period], width, Some(workspace(result_bytes as u64 + 512))).unwrap();
     let output = raw::sum_pass(&prices, period, 0, &mut refused);
     assert!(matches!(refused.take_error(), Err(VolasError::Memory(_))));
@@ -114,9 +131,9 @@ fn restoring_a_window_spends_the_request_workspace() {
     assert!(refused.before.is_none() && refused.after.is_none() && refused.points.is_empty());
 
     let capture = KernelPass::try_run_in(&[period], width, Some(workspace(1 << 20)), |sink| {
-        raw::sum_pass(&prices, period, 0, sink)
+        volas_core::Column::f64(raw::sum_pass(&prices, period, 0, sink))
     }).unwrap().unwrap();
-    check_bits(&capture.values, &expected);
+    check_bits(capture.values.as_f64().unwrap(), &expected);
     assert!(capture.points.at(period).is_some());
 }
 
@@ -128,7 +145,7 @@ fn cmf_step_reports_memory_separately_from_state_decline() {
     let volume = [f64::MAX; 4];
     let period = 3;
     let row = 2;
-    let state = raw::cmf_state(&high[..row], &low[..row], &close[..row], &volume[..row], period, 0).unwrap();
+    let state = raw::cmf_state(&high[..row], &low[..row], &close[..row], &volume[..row], period, 0).unwrap().unwrap();
     let short = workspace(1024);
     let mut next = [37.0; raw::CMF_STATE_WORDS];
     let before = next;
@@ -152,10 +169,11 @@ fn cmf_step_reports_memory_separately_from_state_decline() {
 fn ordinary_warmup_can_publish_missing_values_and_terminal_states() {
     let close = [1.0, 2.0, 1.0, 2.0];
     let volume = [1.0; 4];
-    let captured = KernelPass::run(|sink| raw::vr_pass(&close, &volume, 3, 0, sink)).unwrap();
-    assert!(captured.values[..3].iter().all(|value| value.is_nan()));
-    assert!(captured.values[3].is_finite());
-    check_bits(&captured.values, &raw::vr(&close, &volume, 3, 0));
+    let captured = KernelPass::run(|sink| volas_core::Column::f64(raw::vr_pass(&close, &volume, 3, 0, sink))).unwrap();
+    let values = captured.values.as_f64().unwrap();
+    assert!(values[..3].iter().all(|value| value.is_nan()));
+    assert!(values[3].is_finite());
+    check_bits(values, &raw::vr(&close, &volume, 3, 0));
     assert_eq!(captured.after.len(), raw::VR_STATE_WORDS);
 }
 
@@ -166,7 +184,7 @@ fn cmf_partial_window_admits_the_money_flow_term_before_publishing() {
     let close = [1.0; 2];
     let volume = [f64::MAX; 2];
     let period = 2;
-    let state = raw::cmf_state(&[], &[], &[], &[], period, 0).unwrap();
+    let state = raw::cmf_state(&[], &[], &[], &[], period, 0).unwrap().unwrap();
     let run = |cap, next: &mut [f64]| {
         cmf_step_in(&high, &low, &close, &volume, period, 0, &state, next, Some(&workspace(cap)), 0)
     };
@@ -175,7 +193,7 @@ fn cmf_partial_window_admits_the_money_flow_term_before_publishing() {
     assert!(matches!(run(0, &mut next), Err(VolasError::Memory(_))));
     assert_eq!(next, before);
     assert!(run(1 << 20, &mut next).unwrap().unwrap().is_nan());
-    let reference = raw::cmf_state(&high[..1], &low[..1], &close[..1], &volume[..1], period, 0).unwrap();
+    let reference = raw::cmf_state(&high[..1], &low[..1], &close[..1], &volume[..1], period, 0).unwrap().unwrap();
     check_bits(&next, &reference);
 
     // Three structural columns fit, and no full window reaches the ratio ring.
@@ -192,9 +210,9 @@ fn vr_step_admits_its_sma_recovery_before_publishing() {
     let volume = [0.0, f64::MAX, f64::MAX / 4.0, f64::MAX / 4.0, f64::MAX];
     let period = 4;
     let row = 4;
-    let state = raw::vr_state(&close[..row], &volume[..row], period, 0).unwrap();
+    let state = raw::vr_state(&close[..row], &volume[..row], period, 0).unwrap().unwrap();
     let run = |cap, next: &mut [f64]| {
-        volas_compute::vr_step(&close, &volume, period, row, &state, next, Some(&workspace(cap)), 0)
+        volas_compute::raw::indicators::vr_step_in(&close, &volume, period, row, &state, next, Some(&workspace(cap)), 0)
     };
     let mut next = [37.0; raw::VR_STATE_WORDS];
     let before = next;
@@ -232,7 +250,7 @@ fn small_window_plans_track_live_storage() {
             for window in [8, 64, rows.min(300)] {
                 for (name, metric) in [("skew", WindowMetric::Skew), ("kurt", WindowMetric::Kurt),
                     ("cov", WindowMetric::Cov(1)), ("var", WindowMetric::Var(1))] {
-                    let request = WindowRequest::Trailing { window, min_periods: 4, center: false, metric };
+                    let request = WindowRequest::Trailing { window, min_periods: 4, center: false, metric, options: Default::default() };
                     let right = matches!(metric, WindowMetric::Cov(_)).then_some(&other);
                     let quote = request.peak_bytes(&source, right).unwrap() as u64;
                     let mut low = quote;
@@ -301,4 +319,24 @@ fn promoted_sum_and_variance_boxes_stay_charged_until_drop() {
     assert_eq!(budget.live_bytes(), 2 * box_bytes);
     drop(variance);
     assert_eq!(budget.live_bytes(), 0);
+}
+
+#[test]
+fn trima_near_zero_projects_within_the_fused_workset() {
+    let period = 2_048;
+    let price = 2.0_f64.powi(1006);
+    let mut data = vec![0.0; 8_192];
+    data[..period].fill(price);
+    data[period..2 * period].fill(-price);
+    let work = raw::trima_workset(data.len(), period, Some(&data));
+    let plan_bytes = (data.len() + period / 2 + 1) as u128 * size_of::<f64>() as u128;
+    assert_eq!(work.peak_bytes, plan_bytes);
+    let admitted = workspace(u64::try_from(plan_bytes).unwrap());
+    let (values, peak) = measure(|| {
+        ValueSink::run(Some(admitted.clone()), |sink| Ok(raw::trima_pass(&data, period, 0, sink)))
+    });
+    assert_eq!(peak, plan_bytes);
+    let values = values.unwrap();
+    assert_eq!(values.last().unwrap().to_bits(), 0);
+    check_bits(&values, &raw::trima(&data, period, 0));
 }

@@ -228,16 +228,6 @@ pub enum IndexKind {
     Str(StrBuffer),
 }
 
-impl IndexKind {
-    fn range_labels(&self) -> Option<RangeLabels> {
-        match *self {
-            Self::Range { start, len } => Some(RangeLabels::unit(start, len)),
-            Self::IntRange(labels) => Some(labels),
-            _ => None,
-        }
-    }
-}
-
 /// A single row-index label: an integer / datetime (`I64`, ns) or a string
 /// (`Str`). It decouples label *lookup* from the index's storage so the same
 /// `.loc` / `.at` / `.loc[a:b]` / `drop` paths serve every index kind.
@@ -504,11 +494,11 @@ impl Index {
     /// Materialize the numeric labels as `i64`. Numeric indexes only — string
     /// indexes are handled by their own paths (`label_slice` / `append` guard).
     pub fn to_i64_labels(&self) -> Result<Vec<i64>> {
-        match &self.kind {
-            IndexKind::Range { start, len } => RangeLabels::unit(*start, *len).materialize(*len),
-            IndexKind::IntRange(labels) => labels.materialize(labels.len()),
-            IndexKind::Int64(v) | IndexKind::Datetime(v, _) => Ok(v.to_vec()),
-            IndexKind::Str(_) => Err(VolasError::DType("string indexes have no int64 labels".into())),
+        use admission::IndexLabels;
+        match self.kind.labels() {
+            IndexLabels::Range(labels) => labels.materialize(labels.len()),
+            IndexLabels::Int64(v) | IndexLabels::Datetime(v, _) => Ok(v.to_vec()),
+            IndexLabels::Str(_) => Err(VolasError::DType("string indexes have no int64 labels".into())),
         }
     }
 

@@ -3,6 +3,7 @@
 //! first allocation, runs its kernel and audits what the kernel produced.
 
 use super::*;
+use super::ops::BitwisePair;
 use crate::materialization::MemoryBudget;
 use crate::stats::RankMethod;
 
@@ -209,14 +210,15 @@ impl Column {
     /// Bitwise operations with `rhs` after admitting the typed result against `budget`.
     pub fn logical_in_budget(&self, rhs: Operand<'_>, op: BoolOp, budget: &mut MemoryBudget) -> Result<Column> {
         rhs.require_rows(self.len())?;
-        let rhs_dtype = match rhs {
-            Operand::Column(column) => Some(column.dtype()),
+        let right = match rhs {
+            Operand::Column(column) => Some(column),
             // A missing scalar with the default float dtype is untyped here.
             Operand::Cell { cell, .. } if cell.dtype().is_float() && !cell.is_valid(0) => None,
-            Operand::Cell { cell, .. } => Some(cell.dtype()),
+            Operand::Cell { cell, .. } => Some(cell),
         };
-        let output = self.dtype().checked_bitwise_output(rhs_dtype)?;
-        self.admitted(ColumnOp::Logical { rhs: rhs_dtype }, budget, |col| col.logical_kernel(rhs, op, output))
+        let pair = BitwisePair::checked(self, right)?;
+        let scalar = matches!(rhs, Operand::Cell { .. });
+        self.admitted(ColumnOp::Logical { rhs: right.map(Column::dtype) }, budget, |col| pair.apply(op, col.len(), scalar))
     }
 
     /// Binary `+ - *` against `rhs`, dtype-preserving via [`binary_supertype`]

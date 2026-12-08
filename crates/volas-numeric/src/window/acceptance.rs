@@ -153,23 +153,25 @@ fn quotient_windows<const WEIGHTED: bool>(
 ) {
     let mut sum = SlidingQuotientSum::<WEIGHTED>::new(period);
     let unit = WideSum::of(1.0);
+    let budget = crate::SpillBudget::new(1 << 20);
     for i in 0..data.len() {
-        sum.step(i, |j| {
+        sum.try_step_in(i, &budget, |j| {
             let mut term = QuotientSum::default();
-            term.add_weighted_ratio(
+            term.try_add_weighted_ratio_in(
                 Wide::of(data[j]),
                 Wide::of([3.0, -5.0, 7.0][j % 3]),
                 Wide::of(1.0),
-            );
-            Some(term)
-        });
+                &budget,
+            )?;
+            Ok(Some(term))
+        }).unwrap();
         let label = if WEIGHTED {
             "weighted quotient sum"
         } else {
             "unweighted quotient sum"
         };
         if read {
-            emit(i, label, vec![sum.divided_by(&unit).unwrap().to_bits()]);
+            emit(i, label, vec![sum.try_divided_by_in(&unit, &budget).unwrap().unwrap().to_bits()]);
         }
     }
 }

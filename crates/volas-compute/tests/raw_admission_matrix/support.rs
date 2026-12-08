@@ -8,7 +8,8 @@ use volas_core::dataframe::StateWordWriter;
 use volas_core::missing::InputFact;
 
 const ROWS: usize = 96;
-const WORDS: usize = 192;
+// Covers the three exact differences in the smoothed DKX checkpoint.
+const WORDS: usize = 320;
 const SENTINEL: f64 = 123.25;
 const SHORT: usize = 3;
 const ALLOCATION_LIMIT: usize = 32 * 1024;
@@ -90,7 +91,6 @@ struct Shape {
     volatility: bool,
     stages: bool,
     // Constructors that reserve period-sized windows before they read any rows.
-    recovery: bool,
     capped_recovery: bool,
     // The moving-average type of the ordinary calls.
     matype: usize,
@@ -259,6 +259,14 @@ impl<'a> Input<'a> {
         self.stage(self.period(0)).state(prefix.len(), 0, |row| prefix[row])
     }
 
+    fn projection_state(&self) -> Option<Vec<f64>> {
+        let kernel = projection_fixture();
+        let mut words = vec![0.0; kernel.state_words()];
+        kernel.seed(self.position.checked_sub(1)?, |_, row| self.column(0).get(row).copied(), &mut words)
+            .unwrap()?;
+        Some(words)
+    }
+
     fn chained_stage_state(&self) -> Option<Vec<f64>> {
         let mut state = self.stage_state()?;
         let prefix = self.prefix(0);
@@ -294,7 +302,12 @@ fn smoothing_state() -> indicators::SmoothingState {
 }
 
 fn recovery_fixture() -> indicators::FiniteMeanRecovery {
-    indicators::FiniteMeanRecovery::new(indicators::MaStage::new(3, 0).unwrap()).unwrap()
+    indicators::FiniteMeanRecovery::try_new_in(indicators::MaStage::new(3, 0).unwrap(), None, 0).unwrap().unwrap()
+}
+
+fn projection_fixture() -> indicators::FiniteComposition {
+    let sma = |period| indicators::MaStage::new(period, 0).unwrap();
+    indicators::FiniteComposition::difference(sma(2), sma(6), None, false).unwrap()
 }
 
 // The recovery windows have no public reader: equal replies to the same pushes
@@ -303,7 +316,7 @@ fn same_recovery(live: &mut indicators::FiniteMeanRecovery) -> bool {
     let mut fresh = recovery_fixture();
     (1..=4).all(|i| {
         let x = f64::from(i);
-        format!("{:?}", live.push(x, x, 0)) == format!("{:?}", fresh.push(x, x, 0))
+        format!("{:?}", live.try_push(x, x, 0).unwrap()) == format!("{:?}", fresh.try_push(x, x, 0).unwrap())
     })
 }
 
@@ -543,7 +556,7 @@ impl Probe {
                 }
             }
         }
-        if shape.recovery || shape.capped_recovery {
+        if shape.capped_recovery {
             // A constructor reserves its windows from the period alone, so the
             // row count says nothing about it: judge each reservation by the
             // storage the constructor declares, and refuse extreme windows only
@@ -561,17 +574,15 @@ impl Probe {
                         trial("bounded recovery window", input, vec![], None);
                     }
                 }
-                if shape.capped_recovery {
-                    for recovery_period in [8_192, 100_000, usize::MAX] {
-                        let input = Input {
-                            matype,
-                            recovery_period,
-                            switch: true,
-                            allowance: Some(ALLOCATION_LIMIT),
-                            ..baseline
-                        };
-                        trial("capped recovery window", input, vec![], Some(true));
-                    }
+                for recovery_period in [8_192, 100_000, usize::MAX] {
+                    let input = Input {
+                        matype,
+                        recovery_period,
+                        switch: true,
+                        allowance: Some(ALLOCATION_LIMIT),
+                        ..baseline
+                    };
+                    trial("capped recovery window", input, vec![], Some(true));
                 }
             }
         }

@@ -26,6 +26,18 @@
 //! history starts before the frame's row 0 (a bounded window dropped its head) is
 //! recomputed only by replaying its checkpoint (`volas_core::Checkpoint`); without one
 //! a recompute raises rather than restart the recursion on the rows the frame holds.
+//!
+//! ```compile_fail,E0432
+//! use volas_directive::frame_runtime::advance_cached_in;
+//! ```
+//!
+//! ```compile_fail,E0432
+//! use volas_directive::exec::execute_resume_in;
+//! ```
+//!
+//! ```compile_fail,E0432
+//! use volas_directive::exec::measure_projection_reads;
+//! ```
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -35,7 +47,7 @@ use volas_core::dataframe::{CachePublication, CacheStates, StateBuffer};
 use crate::exec::resume_cache;
 use crate::exec_resume::history::{self, anchors_bytes, checkpoint_bytes};
 use crate::exec_resume::plan::{DirectiveExecPlan, ExecMode};
-use crate::exec_resume::scalar;
+use crate::exec_resume::scalar::{self, StepOutcome};
 use crate::operands::Frame;
 use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan};
 use crate::types::Ast;
@@ -177,48 +189,51 @@ pub struct CacheWindow {
 pub fn advance_cached(
     frame: &mut DataFrame, name: &str, node: &Ast, position: (usize, usize), led: Option<&DataFrame>,
 ) -> Result<Option<Scalar>> {
-    advance_cached_with(frame, name, node, position, led, None)
+    advance_cached_with(frame, name, node, position, led, None).map(|(value, _)| value)
 }
 
-#[doc(hidden)]
-pub fn advance_cached_in(
+#[cfg(test)]
+pub(crate) fn advance_cached_in(
     frame: &mut DataFrame, name: &str, node: &Ast, position: (usize, usize), led: Option<&DataFrame>,
     workspace: &AdmittedWorkspace,
 ) -> Result<Option<Scalar>> {
-    advance_cached_with(frame, name, node, position, led, Some(workspace))
+    advance_cached_with(frame, name, node, position, led, Some(workspace)).map(|(value, _)| value)
 }
 
 fn advance_cached_with(
     frame: &mut DataFrame, name: &str, node: &Ast, position: (usize, usize), led: Option<&DataFrame>,
     workspace: Option<&AdmittedWorkspace>,
-) -> Result<Option<Scalar>> {
+) -> Result<(Option<Scalar>, StepOutcome)> {
     let bound = frame.computed_directive(name)
         .and_then(|directive| directive.downcast_ref::<Ast>())
         .filter(|bound| *bound == node);
-    if bound.is_none() { return Ok(None); }
-    let Some(options) = frame.computed_options(name) else { return Ok(None); };
+    if bound.is_none() { return Ok((None, StepOutcome::NotApplicable)); }
+    let Some(options) = frame.computed_options(name) else { return Ok((None, StepOutcome::NotApplicable)); };
     let input = led.unwrap_or(frame);
-    let Some(next) = input.origin().checked_add(position.0) else { return Ok(None); };
+    let Some(next) = input.origin().checked_add(position.0) else { return Ok((None, StepOutcome::NotApplicable)); };
     let valid = frame.computed_state_binding(name, false).is_some_and(|binding| {
         binding.options == options && binding.history_start == position.1
             && binding.covered.end == next && frame.proves_checkpoint(binding)
     });
-    if !valid { return Ok(None); }
+    if !valid { return Ok((None, StepOutcome::NotApplicable)); }
     if let Some(led) = led {
         let binding = frame.computed_state_binding(name, false).expect("validated cache endpoint");
         let end = next.checked_add(1).ok_or_else(position_error)?;
         let entering = frame.checkpoint_binding(binding.key.clone(), options, position.1, end)?;
-        if !led.proves_checkpoint(binding) || !led.proves_checkpoint(&entering) { return Ok(None); }
+        if !led.proves_checkpoint(binding) || !led.proves_checkpoint(&entering) { return Ok((None, StepOutcome::NotApplicable)); }
     }
+    let mut outcome = StepOutcome::NotApplicable;
     let advance = |frame: &DataFrame, session: &mut volas_core::dataframe::CacheSession<'_>| {
         work(1);
-        scalar::advance(session, led.unwrap_or(frame), node, position, options)?;
+        outcome = scalar::advance(session, led.unwrap_or(frame), node, position, options)?;
         Ok(())
     };
-    match workspace {
-        Some(workspace) => frame.advance_computed_in(name, workspace, advance),
-        None => frame.advance_computed(name, advance),
-    }
+    let value = match workspace {
+        Some(workspace) => frame.advance_computed_in(name, workspace, advance)?,
+        None => frame.advance_computed(name, advance)?,
+    };
+    debug_assert_eq!(value.is_some(), matches!(outcome, StepOutcome::Stepped));
+    Ok((value, outcome))
 }
 
 /// Refresh each requested stale column. Report whether any column was published,
@@ -401,11 +416,16 @@ impl CacheRefresh<'_> {
         if (warm || carried) && vr + offset >= node.resume_inputs() && has_state {
             // One resident row can publish directly through the core scalar write.
             // A recovered slice or a pending checkpoint needs staged publication.
-            if recovered.is_none() && height - vr == 1 && pending.is_none()
-                && advance_cached(self.inner, name, node, (vr + offset, since), led.as_ref())?.is_some()
-            {
-                return Ok(());
-            }
+            let step = if recovered.is_none() && height - vr == 1 && pending.is_none() {
+                advance_cached_with(self.inner, name, node, (vr + offset, since), led.as_ref(), None)?.1
+            } else {
+                StepOutcome::NotApplicable
+            };
+            let replay_only = match step {
+                StepOutcome::Stepped => return Ok(()),
+                StepOutcome::Declined => true,
+                StepOutcome::NotApplicable => false,
+            };
             let input = led.as_ref().unwrap_or(self.inner);
             let replayed = recovered.is_some();
             let (prior, anchors) = match recovered {
@@ -423,7 +443,7 @@ impl CacheRefresh<'_> {
                 let resident = StateBuffer::resident_bytes([Some(&prior), self.inner.computed_resume_buffer(name)])
                     + self.inner.computed_resume_resident(name);
                 let mark = pending.map(|row| row + 1 - input.origin());
-                let span = ResumeSpan { rows, since, mark, resident };
+                let span = ResumeSpan { rows, since, mark, resident, replay_only };
                 if let Some(prepared) = prepare_resume(
                     input, node, &prior, span, options, &mut MemoryBudget::host_default(),
                 )? {
@@ -767,6 +787,7 @@ struct ResumeSpan {
     since: usize,
     mark: Option<usize>,
     resident: u128,
+    replay_only: bool,
 }
 
 struct PreparedResume {
@@ -781,10 +802,11 @@ fn prepare_resume(
     input: &DataFrame, node: &Ast, prior: &StateBuffer, span: ResumeSpan, options: IndicatorOptions,
     budget: &mut MemoryBudget,
 ) -> Result<Option<PreparedResume>> {
-    let ResumeSpan { rows, since, mark, resident } = span;
+    let ResumeSpan { rows, since, mark, resident, replay_only } = span;
     work(rows.len());
     let frame = Frame::from(input).with_options(options);
-    if crate::exec::uses_resume_cache(node, options) {
+    let live = crate::exec::uses_resume_cache(node, options);
+    if live && !replay_only {
         let Some(done) = resume_cache(input, node, prior, rows, since, mark, options, resident - prior.allocated_bytes())? else {
             return Ok(None);
         };
@@ -797,11 +819,32 @@ fn prepare_resume(
         }));
     }
 
-    if !matches!(node.continuation(), crate::types::Continuation::Chain(_)) {
+    if !live && !matches!(node.continuation(), crate::types::Continuation::Chain(_)) {
         return Ok(None);
     }
     let mut budget = budget.scope();
     let snapshot = prior.snapshot(resident.saturating_sub(prior.allocated_bytes()), &mut budget)?;
+    if replay_only {
+        debug_assert_eq!(rows.len(), 1);
+        debug_assert!(mark.is_none());
+        let saved = size_of_val(snapshot.as_ref()) as u128;
+        let overlap = if prior.words().is_some() { saved } else { 0 };
+        let replay_resident = resident.saturating_sub(overlap);
+        let planned = frame.with_resident(replay_resident);
+        let storage = match node.continuation() {
+            crate::types::Continuation::Own(_) => DirectiveExecPlan::resume_own_in(planned, node, &snapshot, rows.clone(), &mut budget)?,
+            crate::types::Continuation::Chain(_) => DirectiveExecPlan::resume_chain_in(planned, node, &snapshot, rows.clone(), &mut budget)?,
+            crate::types::Continuation::None => return Ok(None),
+        };
+        let replay = frame.with_storage(Some(&storage)).with_resident(replay_resident);
+        let Some((output, after)) = crate::exec_resume::resume::resume_for(
+            replay, node, &snapshot, rows, since, crate::exec_resume::prefix::Use::Preserve,
+        )? else { return Ok(None); };
+        drop(snapshot);
+        let [after, _] = StateBuffer::word_pair_in_budget([Some(after), None], resident + output.storage_bytes(), &mut budget)?;
+        budget.commit();
+        return Ok(Some(PreparedResume { output, states: [after, Some(prior.clone())], pending: None }));
+    }
     let storage = DirectiveExecPlan::resume_chain_in(frame.with_resident(resident), node, &snapshot, rows.clone(), &mut budget)?;
     let frame = frame.with_storage(Some(&storage)).with_resident(resident);
     let mut state = snapshot.into_owned();

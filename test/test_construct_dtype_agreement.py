@@ -85,8 +85,9 @@ def test_a_narrow_pandas_column_keeps_its_width_on_an_epoch_cast(source, dtype):
     # a pandas int32 / float32 column is read at its own width, as a NumPy array of it
     # is: an epoch cast refuses it naming that dtype
     assert volas.DataFrame({'a': source})['a'].dtype == dtype
-    with pytest.raises(TypeError, match=rf'^cannot read a {dtype} column as an epoch timestamp \(need int64 / float64\)$'):
+    with pytest.raises(TypeError) as refused:
         volas.DataFrame({'a': source}, dtype='datetime64[s]')
+    assert str(refused.value) == f'cannot read a {dtype} column as an epoch timestamp (need int64)'
 
 
 class _ArrayLike:

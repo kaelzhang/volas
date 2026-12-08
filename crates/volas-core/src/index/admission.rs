@@ -49,27 +49,44 @@ enum Labels<'a> {
 pub(crate) struct IndexTakeLayout<'a> {
     name: &'a Option<String>,
     rows: usize,
-    labels: TakeLabels<'a>,
+    labels: IndexLabels<'a>,
+    str_payload: u128,
 }
 
-enum TakeLabels<'a> {
+pub(super) enum IndexLabels<'a> {
     Range(RangeLabels),
     Int64(&'a [i64]),
     Datetime(&'a [i64], &'a Tz),
-    Str { values: &'a StrBuffer, payload: u128 },
+    Str(&'a StrBuffer),
+}
+
+impl IndexKind {
+    pub(super) fn labels(&self) -> IndexLabels<'_> {
+        match self {
+            Self::Range { start, len } => IndexLabels::Range(RangeLabels::unit(*start, *len)),
+            Self::IntRange(range) => IndexLabels::Range(*range),
+            Self::Int64(values) => IndexLabels::Int64(values.as_slice()),
+            Self::Datetime(values, tz) => IndexLabels::Datetime(values.as_slice(), tz),
+            Self::Str(values) => IndexLabels::Str(values),
+        }
+    }
+
+    pub(super) fn range_labels(&self) -> Option<RangeLabels> {
+        match self.labels() {
+            IndexLabels::Range(range) => Some(range),
+            _ => None,
+        }
+    }
 }
 
 impl IndexTakeLayout<'_> {
     pub(crate) fn buffer_kind(&self) -> BufferKind {
-        let (rows, str_payload) = match &self.labels {
-            TakeLabels::Str { payload, .. } => (self.rows.saturating_add(1), *payload),
-            TakeLabels::Range(_) | TakeLabels::Int64(_) | TakeLabels::Datetime(..) => (self.rows, 0),
-        };
+        let rows = self.rows.saturating_add(usize::from(matches!(&self.labels, IndexLabels::Str(_))));
         BufferKind::IndexStorage {
             rows,
             spare_rows: 0,
             elem_bytes: size_of::<i64>(),
-            str_payload,
+            str_payload: self.str_payload,
             str_spare: 0,
         }
     }
@@ -728,17 +745,12 @@ impl Index {
     /// bounds, uniqueness, and ordering rules.
     pub(crate) fn take_layout(&self, positions: impl ExactSizeIterator<Item = usize>) -> IndexTakeLayout<'_> {
         let rows = positions.len();
-        let labels = match &self.kind {
-            IndexKind::Range { start, len } => TakeLabels::Range(RangeLabels::unit(*start, *len)),
-            IndexKind::IntRange(range) => TakeLabels::Range(*range),
-            IndexKind::Int64(values) => TakeLabels::Int64(values.as_slice()),
-            IndexKind::Datetime(values, tz) => TakeLabels::Datetime(values.as_slice(), tz),
-            IndexKind::Str(values) => TakeLabels::Str {
-                values,
-                payload: positions.map(|i| values.get(i).len() as u128).sum(),
-            },
+        let labels = self.kind.labels();
+        let str_payload = match &labels {
+            IndexLabels::Str(values) => positions.map(|i| values.get(i).len() as u128).sum(),
+            _ => 0,
         };
-        IndexTakeLayout { name: &self.name, rows, labels }
+        IndexTakeLayout { name: &self.name, rows, labels, str_payload }
     }
 
     /// Materialize an already-validated [`Self::validate_take`] selection from `admitted`.
@@ -758,9 +770,9 @@ impl Index {
         admitted: &mut crate::AdmittedPlan,
         slot: crate::PlanSlot,
     ) -> Result<Index> {
-        let IndexTakeLayout { name, rows, labels } = layout;
+        let IndexTakeLayout { name, rows, labels, str_payload } = layout;
         let (kind, order) = match labels {
-            TakeLabels::Range(range) => {
+            IndexLabels::Range(range) => {
                 let mut labels = admitted
                     .alloc_vec::<i64>(slot, rows)
                     .map_err(|_| crate::materialization::reservation_error(rows, "integer index labels"))?;
@@ -768,7 +780,7 @@ impl Index {
                 let order = LabelOrder::of(labels.as_slice());
                 (IndexKind::Int64(labels.into()), order)
             }
-            TakeLabels::Int64(v) => {
+            IndexLabels::Int64(v) => {
                 let mut labels = admitted
                     .alloc_vec::<i64>(slot, rows)
                     .map_err(|_| crate::materialization::reservation_error(rows, "integer index labels"))?;
@@ -776,7 +788,7 @@ impl Index {
                 let order = LabelOrder::of(labels.as_slice());
                 (IndexKind::Int64(labels.into()), order)
             }
-            TakeLabels::Datetime(v, tz) => {
+            IndexLabels::Datetime(v, tz) => {
                 let mut labels = admitted
                     .alloc_vec::<i64>(slot, rows)
                     .map_err(|_| crate::materialization::reservation_error(rows, "datetime index labels"))?;
@@ -784,8 +796,8 @@ impl Index {
                 let order = LabelOrder::ascending(labels.len());
                 (IndexKind::Datetime(labels.into(), tz.clone()), order)
             }
-            TakeLabels::Str { values, payload } => {
-                let payload = usize::try_from(payload)
+            IndexLabels::Str(values) => {
+                let payload = usize::try_from(str_payload)
                     .map_err(|_| crate::materialization::reservation_error(rows, "string index labels"))?;
                 let mut builder = admitted.alloc_str_builder(slot, rows, 0, payload, 0)?;
                 for &i in idx {

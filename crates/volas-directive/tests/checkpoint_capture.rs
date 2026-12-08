@@ -1,6 +1,6 @@
-use volas_core::{Column, DataFrame, MemoryBudget};
+use volas_core::{Checkpoint, Column, DataFrame, MemoryBudget};
 use volas_directive::exec::{
-    admits_state, execute, execute_for_cache, execute_resume,
+    admits_state, capture, execute, execute_for_cache, execute_resume, validate_checkpoint_record, validate_state_record_by,
     execute_with_states_and_anchors_in, initial_state,
 };
 use volas_directive::parse;
@@ -81,4 +81,34 @@ fn dirty_stochrsi_k_matches_stateless_and_both_checkpoint_paths() {
         assert!(admits_state(&ast, &after.unwrap()), "{expr}: terminal");
         assert!(admits_state(&ast, &before.unwrap()), "{expr}: penultimate");
     }
+}
+
+#[test]
+fn finite_difference_rejects_a_checkpoint_with_separate_average_states() {
+    const CUT: usize = 40;
+    let prices: Vec<_> = (0..64).map(|row| 40.0 + f64::from(row % 13)).collect();
+    let df = DataFrame::new(vec!["close".into()], vec![Column::f64(prices.clone())], None).unwrap();
+    let node = parse("apo:2,6,0").unwrap();
+    let options = Default::default();
+    let current = capture(&df, &node, CUT, options).unwrap().unwrap();
+    let key = current.binding().key.as_ref();
+    validate_checkpoint_record(&node, key, options, 0, &current).unwrap();
+    let run = |point: &Checkpoint, budget: &mut MemoryBudget| {
+        execute_resume(&df, &node, point, CUT..df.height(), 0, options, budget)
+    };
+    let (tail, _) = run(&current, &mut MemoryBudget::host_default()).unwrap().unwrap();
+    let expected = execute(&df, &node, options).unwrap();
+    assert_bits(tail.as_f64().unwrap(), &expected.as_f64().unwrap()[CUT..], "apo");
+
+    let mut split = vec![current.state.as_deref().unwrap()[0]];
+    for period in [2, 6] {
+        let stage = volas_compute::raw::indicators::MaStage::new(period, 0).unwrap();
+        split.extend(stage.state(CUT, 0, |row| prices[row]).unwrap());
+    }
+    let invalid = Checkpoint::with_state(current.binding().clone(), split.clone().try_into().unwrap()).unwrap();
+    assert!(validate_checkpoint_record(&node, key, options, 0, &invalid).is_err());
+    assert!(validate_state_record_by(&node, key, options, 0, invalid.binding(), split.len(), |i| split[i]).is_err());
+    let mut budget = MemoryBudget::host_default();
+    assert!(run(&invalid, &mut budget).unwrap().is_none());
+    assert_eq!(budget.committed(), 0);
 }

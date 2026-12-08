@@ -111,28 +111,16 @@ pub fn coppock_state(
     roc_long: usize,
     roc_short: usize,
     _origin: usize,
-) -> Option<Vec<f64>> {
-    if w == 0 { return None; }
-    state_after(wma_initial(), close.len(), |row, prev, next| {
-        coppock_step(close, w, roc_long, roc_short, row, prev, next)
+) -> volas_core::Result<Option<Vec<f64>>> {
+    if w == 0 { return Ok(None); }
+    crate::guard::try_state_after(wma_initial(), close.len(), |row, prev, next| {
+        coppock_step_in(close, w, roc_long, roc_short, row, prev, next, None, 0)
     })
 }
 
 /// One row of [`super::coppock`] at `row`, from `state` into `next`.
-pub fn coppock_step(
-    close: &[f64],
-    w: usize,
-    roc_long: usize,
-    roc_short: usize,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    coppock_step_in(close, w, roc_long, roc_short, row, state, next, None, 0).ok().flatten()
-}
-
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn coppock_step_in(
+pub fn coppock_step_in(
     close: &[f64], w: usize, roc_long: usize, roc_short: usize, row: usize,
     state: &[f64], next: &mut [f64], workspace: Option<&AdmittedWorkspace>, resident: u128,
 ) -> volas_core::Result<Option<f64>> {
@@ -331,21 +319,17 @@ pub fn wvad_step(
 }
 
 /// [`super::vr`]'s state after the rows: its three rolling sums'.
-pub fn vr_state(close: &[f64], volume: &[f64], n: usize, origin: usize) -> Option<Vec<f64>> {
-    if n == 0 { return None; }
-    if close.len() != volume.len() { return None; }
-    state_after(Slide::<1>::initial(origin).repeat(3), close.len(), |row, prev, next| {
-        vr_step(close, volume, n, row, prev, next)
+pub fn vr_state(close: &[f64], volume: &[f64], n: usize, origin: usize) -> volas_core::Result<Option<Vec<f64>>> {
+    if n == 0 { return Ok(None); }
+    if close.len() != volume.len() { return Ok(None); }
+    crate::guard::try_state_after(Slide::<1>::initial(origin).repeat(3), close.len(), |row, prev, next| {
+        vr_step_in(close, volume, n, row, prev, next, None, 0)
     })
 }
 
 /// One row of [`super::vr`] at `row`, from `state` into `next`.
-pub fn vr_step(close: &[f64], volume: &[f64], n: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    vr_step_in(close, volume, n, row, state, next, None, 0).ok().flatten()
-}
-
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn vr_step_in(
+pub fn vr_step_in(
     close: &[f64], volume: &[f64], n: usize, row: usize, state: &[f64], next: &mut [f64],
     workspace: Option<&AdmittedWorkspace>, resident: u128,
 ) -> volas_core::Result<Option<f64>> {

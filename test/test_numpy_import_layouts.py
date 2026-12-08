@@ -10,6 +10,7 @@ same message the value-level owner raises.
 """
 
 import os
+import re
 
 import numpy as np
 import pandas as pd
@@ -238,10 +239,12 @@ H = os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
 ], ids=['complex', 'timedelta', 'bytes', 'void', 'masked-bytes', 'series-complex', 'series-timedelta'])
 def test_a_column_with_no_volas_dtype_is_refused_before_any_column(values, message):
     over_host = np.broadcast_to(np.float64(1.0), (H // 8 + 1000,))
-    with pytest.raises(TypeError, match=message):
+    with pytest.raises(TypeError) as refused:
         volas.DataFrame({'a': over_host, 'b': values})
-    with pytest.raises(TypeError, match=message):
+    assert re.fullmatch(message, str(refused.value))
+    with pytest.raises(TypeError) as refused:
         volas.DataFrame({'u': np.array([2**63], 'u8'), 'b': values})
+    assert re.fullmatch(message, str(refused.value))
     with pytest.raises(TypeError, match=message):
         volas.DataFrame({'a': over_host}, index=values)
     single = np.broadcast_to(values[:1], (H // 8 + 1000,)) if type(values) is np.ndarray else values

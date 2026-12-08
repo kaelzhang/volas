@@ -216,15 +216,22 @@ impl DirectiveExecPlan {
             .map(|plan| plan.storage)
     }
 
-    pub(super) fn resume_own_in(
+    pub(crate) fn resume_own_in(
         df: Frame<'_>, node: &Ast, state: &[f64], rows: std::ops::Range<usize>, budget: &mut MemoryBudget,
     ) -> Result<AdmittedWorkspace> {
+        let (extent, bytes) = Self::resume_own_layout(df, node, state, rows);
+        Self::admit_resume(extent, bytes, budget)
+    }
+
+    fn resume_own_layout(
+        df: Frame<'_>, node: &Ast, state: &[f64], rows: std::ops::Range<usize>,
+    ) -> (usize, u128) {
         let Continuation::Own(cmd) = node.continuation() else { unreachable!("an owned continuation"); };
         let start = super::window_start(cmd, rows.start);
         let working = rows.end - start;
         let bytes = Self::prepare(Some(df), node, working, ExecMode::WithStates, AnchorPlan::default(),
-            size_of_val(state) as u128 * 2).peak_bytes();
-        Self::admit_resume(working, bytes, budget)
+            df.resident() + size_of_val(state) as u128 * 2).peak_bytes();
+        (working, bytes + size_of::<volas_core::Column>() as u128 + AdmittedWorkspace::owner_bytes())
     }
 
     fn admit_resume(rows: usize, bytes: u128, budget: &mut MemoryBudget) -> Result<AdmittedWorkspace> {
@@ -232,12 +239,19 @@ impl DirectiveExecPlan {
         let slot = plan.push_workspace(0, bytes);
         let (plan, workspace) = plan.admit_with_conditional_workspace(budget, slot)?;
         plan.finish();
-        Ok(workspace)
+        Ok(workspace.with_resident(AdmittedWorkspace::owner_bytes()))
     }
 
     pub(crate) fn resume_chain_in(
         df: Frame<'_>, node: &Ast, state: &[f64], rows: std::ops::Range<usize>, budget: &mut MemoryBudget,
     ) -> Result<AdmittedWorkspace> {
+        let (extent, bytes) = Self::resume_chain_layout(df, node, state, rows);
+        Self::admit_resume(extent, bytes, budget)
+    }
+
+    fn resume_chain_layout(
+        df: Frame<'_>, node: &Ast, state: &[f64], rows: std::ops::Range<usize>,
+    ) -> (usize, u128) {
         let Continuation::Chain(chain) = node.continuation() else { unreachable!("a chained continuation") };
         let span = super::state::chain_span(state).unwrap_or(0);
         let held = rows.start.min(span);
@@ -246,8 +260,10 @@ impl DirectiveExecPlan {
         let added = rows.len() as u128 * 8;
         let mut slice = MaterializationPlan::new("directive continuation inputs", working);
         df.plan_owned_slice(rows.start - held, rows.end, &mut slice);
+        let column = size_of::<volas_core::Column>() as u128;
+        let slice_owners = (df.data().width() as u128 + 1) * column + size_of::<volas_core::Index>() as u128;
         let mut live = df.resident() + slice.peak_bytes() + size_of_val(state) as u128
-            + chain.nodes.len() as u128 * size_of::<volas_core::Column>() as u128;
+            + slice_owners + chain.nodes.len() as u128 * column;
         let next = size_of_val(state) as u128
             + super::state::chain_output_words(chain.span.saturating_sub(span)).unwrap_or(usize::MAX) as u128
                 * chain.nodes.len() as u128 * 8;
@@ -259,14 +275,25 @@ impl DirectiveExecPlan {
             let start = (rows.start - held) + super::window_start(cmd, held);
             let run = Self::prepare(Some(df), own, rows.end - start, ExecMode::WithStates,
                 AnchorPlan::default(), 0).peak_bytes();
-            let handoff = added + working_bytes + size_of_val(saved) as u128;
+            let handoff = added + working_bytes + size_of_val(saved) as u128 + column;
             peak = peak.max(live + next + run.max(handoff));
-            live += working_bytes;
+            live += working_bytes + column;
         }
         let (top, _) = node_bytes(Some(df), &chain.top);
-        peak = peak.max(live + next + top * working as u128);
+        peak = peak.max(live + next + top * working as u128 + 2 * column);
         let typed = typed_working_bytes(node.continuation(), df.options(), working, 0);
-        Self::admit_resume(working, peak.saturating_add(typed), budget)
+        (working, peak.saturating_add(typed).saturating_add(AdmittedWorkspace::owner_bytes()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn continuation_peak(
+        df: Frame<'_>, node: &Ast, state: &[f64], rows: std::ops::Range<usize>,
+    ) -> u128 {
+        match node.continuation() {
+            Continuation::Own(_) => Self::resume_own_layout(df, node, state, rows).1,
+            Continuation::Chain(_) => Self::resume_chain_layout(df, node, state, rows).1,
+            Continuation::None => unreachable!("a planned continuation"),
+        }
     }
 
 }

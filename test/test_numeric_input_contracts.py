@@ -5,6 +5,7 @@ from decimal import Decimal
 import gc
 import inspect
 from pathlib import Path
+import re
 import tracemalloc
 import warnings
 
@@ -31,8 +32,9 @@ def test_empty_numpy_column_keeps_declared_dtype(dtype, expected, masked):
 
 @pytest.mark.parametrize(("dtype", "values"), [(np.dtype((np.bytes_, 4)), []), (np.dtype((np.void, 4)), []), (np.dtype((np.void, 4)), [b"1234"])])
 def test_numpy_binary_dtype_has_no_column(dtype, values):
-    with pytest.raises(TypeError, match=BYTES_REFUSAL):
+    with pytest.raises(TypeError) as refused:
         volas.DataFrame({"x": np.array(values, dtype=dtype)})
+    assert re.fullmatch(BYTES_REFUSAL, str(refused.value))
 
 
 def test_byte_memoryview_has_no_column():
@@ -490,8 +492,9 @@ def test_numpy_string_dtype_reads_its_missing_sentinel():
 
 def test_masked_numpy_binary_array_has_no_column():
     values = np.ma.array(np.array([b"1234"], dtype=np.dtype((np.void, 4))), mask=[True])
-    with pytest.raises(TypeError, match=BYTES_REFUSAL):
+    with pytest.raises(TypeError) as refused:
         volas.DataFrame({"x": values})
+    assert re.fullmatch(BYTES_REFUSAL, str(refused.value))
 
 
 @pytest.mark.parametrize("operation", ["arithmetic", "comparison"])

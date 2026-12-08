@@ -200,7 +200,6 @@ impl PyDataFrame {
         let options = crate::reduction::indicator_options(nan_policy, ignore_na, window_basis)?;
         let dtype = dtype.map(|name| -> PyResult<_> {
             let dtype = py.import("numpy")?.call_method1("dtype", (name,))?.cast_into::<PyArrayDescr>()?;
-            crate::export_target::ExportTarget::of(&dtype)?;
             Ok(dtype.into_any())
         }).transpose()?;
         let col = self.evaluate_export(directive, options)?;

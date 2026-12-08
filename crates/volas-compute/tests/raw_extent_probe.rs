@@ -84,8 +84,8 @@ fn raw_entries_do_not_index_past_an_input() {
     probe!("pvt_resume_one", 2, |input, state| ind::pvt_resume_one(input[0], input[1], 20, &state, &mut state.clone()));
     probe!("nvi_resume_one", 2, |input, state| ind::nvi_resume_one(input[0], input[1], 20, &state, &mut state.clone()));
     probe!("pvi_resume_one", 2, |input, state| ind::pvi_resume_one(input[0], input[1], 20, &state, &mut state.clone()));
-    probe!("cmf_state", 4, |input, _state| ind::cmf_state(input[0], input[1], input[2], input[3], 3, 0));
-    probe!("cmf_step", 4, |input, state| ind::cmf_step(input[0], input[1], input[2], input[3], 3, 20, &state, &mut state.clone()));
+    probe!("cmf_state", 4, |input, _state| ind::cmf_state(input[0], input[1], input[2], input[3], 3, 0).unwrap());
+    probe!("cmf_step", 4, |input, state| ind::cmf_step_in(input[0], input[1], input[2], input[3], 3, 20, &state, &mut state.clone(), None, 0).unwrap());
     probe!("cdp", 3, |input, _state| ind::cdp(input[0], input[1], input[2], ind::CdpLine::Cdp));
     probe!("cdp_with", 3, |input, _state| ind::cdp_with(input[0], input[1], input[2], ind::CdpLine::Cdp, false));
     probe!("pivot_points", 3, |input, _state| ind::pivot_points(input[0], input[1], input[2], ind::PivotLine::Pp));
@@ -96,8 +96,8 @@ fn raw_entries_do_not_index_past_an_input() {
     probe!("dkx_step", 4, |input, state| ind::dkx_step(input[0], input[1], input[2], input[3], Some(3), 20, &state, &mut state.clone()));
     probe!("wvad_state", 5, |input, _state| ind::wvad_state(input[0], input[1], input[2], input[3], input[4], 3, 0));
     probe!("wvad_step", 5, |input, state| ind::wvad_step(input[0], input[1], input[2], input[3], input[4], 3, 20, &state, &mut state.clone()));
-    probe!("vr_state", 2, |input, _state| ind::vr_state(input[0], input[1], 3, 0));
-    probe!("vr_step", 2, |input, state| ind::vr_step(input[0], input[1], 3, 20, &state, &mut state.clone()));
+    probe!("vr_state", 2, |input, _state| ind::vr_state(input[0], input[1], 3, 0).unwrap());
+    probe!("vr_step", 2, |input, state| ind::vr_step_in(input[0], input[1], 3, 20, &state, &mut state.clone(), None, 0).unwrap());
     probe!("relative_vigor", 4, |input, _state| ind::relative_vigor(input[0], input[1], input[2], input[3], 3, 0));
     probe!("relative_vigor_pass", 4, |input, _state| ind::relative_vigor_pass(input[0], input[1], input[2], input[3], 3, 0, &mut ()));
     probe!("relative_vigor_pass_with", 4, |input, _state| ind::relative_vigor_pass_with(input[0], input[1], input[2], input[3], 3, 0, false, &mut ()));
@@ -176,8 +176,8 @@ fn raw_entries_do_not_index_past_an_input() {
     probe!("ultosc_step", 3, |input, state| ind::ultosc_step(input[0], input[1], input[2], 3, 3, 3, 20, &state, &mut state.clone()));
     probe!("imi_state", 2, |input, _state| ind::imi_state(input[0], input[1], 3, 0));
     probe!("imi_step", 2, |input, state| ind::imi_step(input[0], input[1], 3, 20, &state, &mut state.clone()));
-    probe!("cci_state", 3, |input, _state| ind::cci_state(input[0], input[1], input[2], 3, 0));
-    probe!("cci_step", 3, |input, state| ind::cci_step(input[0], input[1], input[2], 3, 20, &state, &mut state.clone()));
+    probe!("cci_state", 3, |input, _state| ind::cci_state(input[0], input[1], input[2], 3, 0).unwrap());
+    probe!("cci_step", 3, |input, state| ind::cci_step_in(input[0], input[1], input[2], 3, 20, &state, &mut state.clone(), None, 0).unwrap());
     probe!("rsv", 3, |input, _state| ind::rsv(input[0], input[1], input[2], 3));
     probe!("donchian", 2, |input, _state| ind::donchian(input[0], input[1], 3));
     probe!("midprice", 2, |input, _state| ind::midprice(input[0], input[1], 3));

@@ -62,8 +62,10 @@ checkpoint. A scalar or resumed position must also fit the supplied slices.
 
 Use `volas_directive::exec::execute_resume` with a one-row range to resume a
 single row. Compare the returned column's validity separately from the bits of
-its valid numerical values. When a carried state is refused, recompute from
-the required source history.
+its valid numerical values. A declined continuation returns `Ok(None)` and
+leaves the supplied checkpoint and budget balance intact. Admission or recovery
+allocation failure returns `Err(VolasError::Memory(_))`. Recompute from the
+required source history after a semantic decline.
 
 A marked batch pass can publish states before the first complete window,
 including the state before the first value of SUM, variance, BETA, IMI, CCI and

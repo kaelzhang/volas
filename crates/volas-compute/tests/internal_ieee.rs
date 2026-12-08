@@ -14,13 +14,13 @@ fn cmf_witness_admits_original_inputs_even_when_the_range_has_no_flow() {
             assert!(out[2].is_nan() && out[3].is_nan());
             assert_eq!(out[4], 0.0);
             assert_eq!(out[5], 0.0);
-            let pass = volas_compute::pass::KernelPass::run(|s| ind::cmf_pass(
+            let pass = volas_compute::pass::KernelPass::run(|s| volas_core::Column::f64(ind::cmf_pass(
                 &high[..3], &low[..3], &close[..3], &volume[..3], 2, 0, s,
-            )).unwrap();
+            ))).unwrap();
             let mut state = pass.after;
             let mut next = state.clone();
             for (row, expected) in out.iter().enumerate().skip(3) {
-                let got = ind::cmf_step(&high, &low, &close, &volume, 2, row, &state, &mut next).unwrap();
+                let got = ind::cmf_step_in(&high, &low, &close, &volume, 2, row, &state, &mut next, None, 0).unwrap().unwrap();
                 assert_eq!(got.is_nan(), expected.is_nan());
                 if !expected.is_nan() { assert_eq!(got.to_bits(), expected.to_bits()); }
                 std::mem::swap(&mut state, &mut next);

@@ -80,7 +80,7 @@ fn a_moving_average_is_the_mean_of_rows_whose_sum_overflows() {
     let small = |v: &[f64]| scaled(v, -1015);
     let want = ind::cci(&small(&h), &small(&l), &small(&c), 7, 0);
     follows("cci", &ind::cci(&h, &l, &c, 7, 0), &want, 0, 0);
-    let got = resumed(40, 15, ind::cci_state(&h[..15], &l[..15], &c[..15], 7, 0), |r, s, n| ind::cci_step(&h, &l, &c, 7, r, s, n));
+    let got = resumed(40, 15, ind::cci_state(&h[..15], &l[..15], &c[..15], 7, 0).unwrap(), |r, s, n| ind::cci_step_in(&h, &l, &c, 7, r, s, n, None, 0).unwrap());
     follows("cci_step", &got, &want[15..], 0, 0);
 }
 

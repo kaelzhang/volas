@@ -5,7 +5,7 @@ import pytest
 
 from volas import DataFrame
 
-from .harness.inventory import executable_lines, fixture_form
+from .harness.inventory import PERIOD_COLUMN, executable_lines, fixture_form, fixture_periods
 
 
 @pytest.mark.parametrize("kind", ["std", "var", "cov", "corr"])
@@ -125,9 +125,9 @@ def test_numeric_range_fallbacks_keep_published_prefixes(scale):
         "low": (close - 1 - .6 * np.sin(.49 * rows)) * scale,
         "close": close * scale,
         "volume": 5000 + 100 * (rows % 7),
-        "periods": 2 + rows % 6,
+        PERIOD_COLUMN[0]: fixture_periods(len(rows)),
     }
-    extra = dict(open=5e307, high=1e308, low=4e307, close=8e307, volume=1e308, periods=23.)
+    extra = {"open": 5e307, "high": 1e308, "low": 4e307, "close": 8e307, "volume": 1e308, PERIOD_COLUMN[0]: 23.}
     short = DataFrame(values)
     long = DataFrame({key: np.r_[v, extra[key], v[-1]] for key, v in values.items()})
     for form in sorted(forms):

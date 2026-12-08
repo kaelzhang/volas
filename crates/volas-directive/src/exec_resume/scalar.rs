@@ -3,6 +3,7 @@
 use crate::types::Ast;
 use volas_core::{DataFrame, IndicatorOptions, Result, Scalar, dataframe::CacheSession};
 
+#[derive(Clone, Copy)]
 pub(crate) enum StepOutcome {
     NotApplicable,
     Declined,

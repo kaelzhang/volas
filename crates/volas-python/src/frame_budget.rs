@@ -3,8 +3,8 @@
 //! column and the index are built, and as a cast (a `dtype=` cast, a `to_datetime`
 //! ingestion: one [`CastTarget`]) rewrites the columns built.
 
-use pyo3::prelude::*;
-use volas_core::{plan_astype_unbuilt, plan_cast_unbuilt, CastTarget, Column, DType, FloatNaNMode, MemoryBudget};
+use pyo3::{prelude::*, types::PyString};
+use volas_core::{plan_astype_unbuilt, plan_cast_unbuilt, CastTarget, Column, DType, FloatNaNMode};
 
 use crate::frame_input::{
     check_column_dtype, check_index_dtype, declared, name_column_error, ColumnBudget, ColumnPlan, Inspected, PyColumnPlan,
@@ -126,17 +126,6 @@ impl<'a> FrameBudget<'a> {
         names: &[String],
         mode: Option<FloatNaNMode>,
     ) -> PyResult<(Vec<PyColumnPlan<'py>>, Option<PyColumnPlan<'py>>)> {
-        Self::plan_with_floor(values, index, cast, names, mode, None)
-    }
-
-    fn plan_with_floor<'py>(
-        values: &[Bound<'py, PyAny>],
-        index: Option<&Bound<'py, PyAny>>,
-        cast: Option<CastTarget<'_>>,
-        names: &[String],
-        mode: Option<FloatNaNMode>,
-        budget: Option<&MemoryBudget>,
-    ) -> PyResult<(Vec<PyColumnPlan<'py>>, Option<PyColumnPlan<'py>>)> {
         preflight(values, index, cast, names)?;
         let inspected = values.iter().map(|value| PyColumnPlan::inspect(value, mode)).collect::<PyResult<Vec<_>>>()?;
         let index = index.map(|value| PyColumnPlan::inspect(value, None)).transpose()?;
@@ -145,9 +134,6 @@ impl<'a> FrameBudget<'a> {
             index.as_ref().map(Inspected::budget),
             None,
         );
-        if let Some(budget) = budget {
-            budget.check_transient(frame.rows(), frame.peak()?, STORAGE).map_err(pyerr)?;
-        }
         let mut columns = Vec::with_capacity(inspected.len());
         for (at, input) in inspected.into_iter().enumerate() {
             let plan = input.read(|| frame.held_peak(Some(at)))?;
@@ -163,10 +149,7 @@ impl<'a> FrameBudget<'a> {
         if matches!(cast, Some(CastTarget::Ingest { .. })) {
             let frame = FrameBudget::new(frame.columns, index.as_ref().map(ColumnPlan::budget), cast);
             let peak = frame.peak()?;
-            match budget {
-                Some(budget) => budget.check_transient(frame.rows(), peak, STORAGE),
-                None => volas_core::admit_bytes(frame.rows(), peak, STORAGE),
-            }.map_err(pyerr)?;
+            volas_core::admit_bytes(frame.rows(), peak, STORAGE).map_err(pyerr)?;
         }
         Ok((columns, index))
     }
@@ -230,21 +213,18 @@ fn preflight(
         check_index_dtype(declared(index)?)?;
     }
     for (pos, value) in values.iter().enumerate() {
-        let materializes = declared(value)?;
-        // Name the incompatible cast when several columns were supplied.
-        // Unsupported source dtypes keep their standalone diagnostic.
-        let column = if values.len() > 1 && cast.is_some() && materializes.dtype().is_some() {
-            names.get(pos)
-        } else {
-            None
-        };
-        check_column_dtype(materializes, cast).inspect_err(|error| {
-            if let Some(name) = column {
-                let _ = error.value(value.py()).call_method1("add_note", (format!("column {name:?}"),));
-            }
-        })?;
+        declared(value).and_then(|materializes| check_column_dtype(materializes, cast))
+            .inspect_err(|error| note_column_declaration_error(value.py(), error, names.get(pos).map(String::as_str)))?;
     }
     Ok(())
+}
+
+/// Append the Python spelling of a named column to its declaration error.
+pub(crate) fn note_column_declaration_error(py: Python<'_>, error: &PyErr, name: Option<&str>) {
+    let Some(name) = name else { return };
+    if let Ok(repr) = PyString::new(py, name).repr() {
+        let _ = error.value(py).call_method1("add_note", (format!("column {repr}"),));
+    }
 }
 
 /// The budget of `plan`, refused by its own admission when it is past the host's `host`
@@ -366,7 +346,7 @@ mod tests {
     use super::*;
     use pyo3::exceptions::{PyMemoryError, PyTypeError};
     use pyo3::ffi::c_str;
-    use volas_core::{DatetimeParseErrors, Tz};
+    use volas_core::{DatetimeParseErrors, MemoryBudget, Tz};
 
     #[test]
     fn datetime_ingest_reserves_each_possible_output_bitmap() {
@@ -394,7 +374,10 @@ index = np.arange(65, dtype=np.int32)
                 let target = Some(CastTarget::Ingest { unit: "ns", format: None, tz: &Tz::Utc, errors, nan_to_na });
                 let plan = |cap| {
                     let budget = MemoryBudget::with_cap(Some(cap));
-                    let result = FrameBudget::plan_with_floor(&values, Some(&index), target, &names, None, Some(&budget));
+                    let (columns, labels) = FrameBudget::plan(&values, Some(&index), target, &names, None)?;
+                    let price = FrameBudget::new(columns.iter().map(ColumnPlan::budget).collect(),
+                        labels.as_ref().map(ColumnPlan::budget), target);
+                    let result = budget.check_transient(price.rows(), price.peak()?, STORAGE).map_err(pyerr);
                     assert_eq!(budget.committed(), 0);
                     result
                 };
@@ -429,12 +412,11 @@ pandas_text = pd.array(text, dtype=pd.ArrowDtype(text.type))
             let names = ["numeric".to_owned(), "text".to_owned()];
             for name in ["text", "pandas_text"] {
                 let values = [numeric.clone(), inputs.getattr(name).unwrap()];
-                let cap = MemoryBudget::with_cap(Some(numeric_bytes + text_bytes - 1));
-                let Err(error) = FrameBudget::plan_with_floor(&values, None, None, &names, None, Some(&cap)) else {
-                    panic!("the retained columns exceed the frame cap");
-                };
-                assert!(error.is_instance_of::<PyMemoryError>(py));
                 let (plans, _) = FrameBudget::plan(&values, None, None, &names, None).unwrap();
+                let cap = MemoryBudget::with_cap(Some(numeric_bytes + text_bytes - 1));
+                let price = FrameBudget::new(plans.iter().map(ColumnPlan::budget).collect(), None, None);
+                let error = cap.check_transient(price.rows(), price.peak().unwrap(), STORAGE).map_err(pyerr).unwrap_err();
+                assert!(error.is_instance_of::<PyMemoryError>(py));
                 assert_eq!(plans[0].budget().retained, u128::from(numeric_bytes));
                 assert_eq!(plans[1].budget().retained, u128::from(text_bytes));
             }
@@ -442,7 +424,7 @@ pandas_text = pd.array(text, dtype=pd.ArrowDtype(text.type))
     }
 
     #[test]
-    fn declaration_precedes_the_frame_floor_at_zero_capacity() {
+    fn declaration_is_refused_before_reading_sibling_extent_or_values() {
         Python::initialize();
         Python::attach(|py| {
             let inputs = PyModule::from_code(py, c_str!(r#"
@@ -467,25 +449,19 @@ flags = np.array([True], dtype=bool)
 "#), c_str!("frame_floor.py"), c_str!("frame_floor")).unwrap();
             let sibling = inputs.getattr("sibling").unwrap();
             let flags = inputs.getattr("flags").unwrap();
-            let budget = MemoryBudget::with_cap(Some(0));
             let target = Some(crate::coerce::parse_cast_target("datetime64[s]").unwrap());
             let names = ["sibling".to_owned(), "flags".to_owned()];
             let values = [sibling.clone(), flags];
-            let Err(error) = FrameBudget::plan_with_floor(&values, None, target, &names, None, Some(&budget)) else {
+            let Err(error) = FrameBudget::plan(&values, None, target, &names, None) else {
                 panic!("the boolean declaration should be refused");
             };
             assert!(error.is_instance_of::<PyTypeError>(py));
             let notes: Vec<String> = error.value(py).getattr("__notes__").unwrap().extract().unwrap();
-            assert_eq!(notes, ["column \"flags\""]);
+            assert_eq!(notes, ["column 'flags'"]);
             assert_eq!(error.value(py).str().unwrap().to_str().unwrap(),
                 "cannot read a bool column as an epoch timestamp (need int64)");
             assert_eq!(sibling.getattr("length_reads").unwrap().extract::<usize>().unwrap(), 0);
-            let Err(error) = FrameBudget::plan_with_floor(&values[..1], None, target, &names[..1], None, Some(&budget)) else {
-                panic!("the nonempty sibling needs storage");
-            };
-            assert!(error.is_instance_of::<PyMemoryError>(py));
             assert_eq!(sibling.getattr("value_reads").unwrap().extract::<usize>().unwrap(), 0);
-            assert_eq!(budget.committed(), 0);
         });
     }
 }

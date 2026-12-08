@@ -1,18 +1,30 @@
-#![cfg(debug_assertions)]
-
 use std::sync::Arc;
 
-use volas_core::{Column, DataFrame, MemoryBudget};
-use volas_directive::exec::{
-    execute, execute_resume, execute_with_states, initial_state, measure_projection_reads,
-};
-use volas_directive::frame_runtime::{advance_cached, PreparedCache};
-use volas_directive::{Ast, parse};
+use volas_core::{Column, DataFrame, MemoryBudget, Scalar};
+use volas_compute::raw::indicators::measure_finite_composition_work;
+
+fn measure_projection_reads<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    let (result, [reads, _, _]) = measure_finite_composition_work(run);
+    (result, reads)
+}
+use crate::exec::{capture, execute, execute_resume, execute_with_states};
+use crate::frame_runtime::{advance_cached, PreparedCache};
+use crate::{Ast, parse};
 
 const NAME: &str = "signal";
 
 fn prices(values: &[f64]) -> DataFrame {
     DataFrame::new(vec!["close".into()], vec![Column::f64(values.to_vec())], None).unwrap()
+}
+
+fn assert_values(column: &Column, expected: &[f64]) {
+    assert_eq!(column.len(), expected.len());
+    for (row, &want) in expected.iter().enumerate() {
+        assert_eq!(column.is_valid(row), !want.is_nan(), "row {row}");
+        if column.is_valid(row) {
+            assert_eq!(column.get_f64(row).to_bits(), want.to_bits(), "row {row}");
+        }
+    }
 }
 
 fn bits(values: &[f64]) -> Vec<u64> {
@@ -41,34 +53,37 @@ fn trima_signal_preserves_bits_with_linear_window_work() {
     const PERIOD: usize = 500;
     const LIMIT: usize = 40_000;
     let data: Vec<_> = (0..ROWS).map(|i| 100.0 + ((i * 29 + i / 7) % 83) as f64).collect();
-    let node: Arc<Ast> = Arc::new(parse("macdext.signal:1,0,3,0,500,5").unwrap().as_ref().clone());
+    let options = Default::default();
     let frame = prices(&data);
+    let node: Arc<Ast> = Arc::new(crate::bind_frame(
+        &parse("macdext.signal:1,0,3,0,500,5").unwrap(), &|name| name == "close", NAME,
+    ).unwrap());
     let expected: Vec<_> = (0..ROWS).map(|row| reference(&data, row, PERIOD)).collect();
 
     let (batch, reads) = measure_projection_reads(|| execute(&frame, &node, Default::default()).unwrap());
     assert!((ROWS..=LIMIT).contains(&reads), "batch read {reads} prices");
-    assert_eq!(bits(batch.as_f64().unwrap()), bits(&expected));
+    assert_values(&batch, &expected);
 
     let ((captured, after, before), reads) = measure_projection_reads(|| execute_with_states(&frame, &node, Default::default()).unwrap());
     assert!((ROWS..=LIMIT).contains(&reads), "capture read {reads} prices");
-    assert_eq!(bits(captured.as_f64().unwrap()), bits(&expected));
+    assert_values(&captured, &expected);
 
     // The previous checkpoint is obtained independently of the measured resume.
-    let seed = initial_state(&frame, &node, CUT, Default::default()).unwrap().unwrap();
+    let seed = capture(&frame, &node, CUT, options).unwrap().unwrap();
     let ((resumed, state), reads) = measure_projection_reads(|| {
-        execute_resume(&frame, &node, &seed, CUT, ROWS, 0).unwrap().unwrap()
+        execute_resume(&frame, &node, &seed, CUT..ROWS, 0, options, &mut MemoryBudget::host_default()).unwrap().unwrap()
     });
     assert!((ROWS - CUT..=LIMIT).contains(&reads), "block resume read {reads} prices");
-    assert_eq!(bits(resumed.as_f64().unwrap()), bits(&expected[CUT..]));
-    assert_eq!(bits(&state), bits(after.as_deref().unwrap()));
+    assert_values(&resumed, &expected[CUT..]);
+    assert_eq!(bits(state.state.as_deref().unwrap()), bits(after.as_deref().unwrap()));
 
     let mut cached = prices(&data[..CUT]);
-    PreparedCache::prepare(&cached, &node, NAME, 0).unwrap().publish(&mut cached).unwrap();
+    PreparedCache::prepare(&cached, &node, NAME, 0, options).unwrap().publish(&mut cached).unwrap();
     let (_, reads) = measure_projection_reads(|| {
         for (row, &value) in data.iter().enumerate().skip(CUT) {
             cached.append(&prices(&[value])).unwrap();
             let actual = advance_cached(&mut cached, NAME, &node, (row, 0), None).unwrap().unwrap();
-            assert_eq!(actual.to_bits(), expected[row].to_bits(), "row {row}");
+            assert!(matches!(actual, Scalar::F64(value) if value.to_bits() == expected[row].to_bits()), "row {row}");
         }
     });
     assert!((ROWS - CUT..=LIMIT).contains(&reads), "scalar resume read {reads} prices");
@@ -83,6 +98,6 @@ fn trima_signal_preserves_bits_with_linear_window_work() {
     let mut replaced = data.clone();
     replaced[ROWS - 1] = replacement;
     let (result, reads) = measure_projection_reads(|| advance_cached(&mut cached, NAME, &node, (ROWS - 1, 0), None));
-    assert_eq!(result.unwrap().unwrap().to_bits(), reference(&replaced, ROWS - 1, PERIOD).to_bits());
+    assert!(matches!(result.unwrap(), Some(Scalar::F64(value)) if value.to_bits() == reference(&replaced, ROWS - 1, PERIOD).to_bits()));
     assert!((1..=8).contains(&reads), "replacement read {reads} prices");
 }

@@ -106,6 +106,7 @@ def test_migration_guide_covers_breaking_changes(section, details):
         "`execute_resume_default_series`", "`execute_resume_default_series_one`", "`execute_resume_value`",
         "`exec::execute_resume`", "`row..row + 1`", "`since`", "`refresh_frame`",
         "source-bound checkpoint", "memory budget", "nullable column",
+        "`Ok(None)`", "`Err(VolasError::Memory(_))`",
     )),
     ("Raw input extents and continuation outputs", (
         "unequal input lengths", "empty output", "`tr_at`", "`stoch_fastk_at`", "`NaN`",

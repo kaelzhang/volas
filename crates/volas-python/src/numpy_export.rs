@@ -444,7 +444,7 @@ pub(crate) fn explicit_export<'py>(
     frame: bool,
 ) -> PyResult<ExplicitExport<'py>> {
     let requested = py.import("numpy")?.call_method1("dtype", (dtype,))?.cast_into::<PyArrayDescr>()?;
-    let target = ExportTarget::of(&requested)?;
+    let target = ExportTarget::of(&requested);
     if frame && matches!(target, ExportTarget::Float | ExportTarget::Integer | ExportTarget::Bool | ExportTarget::Temporal)
         && cols.iter().any(|c| matches!(c.view(), ColumnView::Str(..)))
     {
