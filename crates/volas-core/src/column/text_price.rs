@@ -1,8 +1,6 @@
 //! The text a cast to `str` writes for one cell, and the exact price of a column of
-//! such cells. One formatter ([`TextCastCell::write`]) drives both the count a plan
-//! admits and the bytes the cast writes, so a price read from values that are not yet
-//! a column (NumPy values, held Python cells, Arrow values) is the price of the
-//! column the cast builds from them.
+//! such cells. Values that are not yet a column (NumPy values, held Python cells,
+//! Arrow values) use the same encoding and price as the column built from them.
 
 use crate::column::{Column, ColumnData};
 use crate::datetime;
@@ -42,23 +40,64 @@ impl TextCastCell {
         }
     }
 
-    /// Write the cell's text into `out` (nothing for a missing cell): the one
-    /// formatter of a cast to `str`, for its count and its output alike.
+    /// Write the cell's text into `out` (nothing for a missing cell).
     #[inline]
     pub(crate) fn write(self, out: &mut impl std::fmt::Write) {
         if self.is_missing() {
             return;
         }
+        self.write_present(out);
+    }
+
+    #[inline]
+    fn write_present(self, out: &mut impl std::fmt::Write) {
         // Writing into a counter or a `String` cannot fail.
         let _ = match self {
             Self::F64(x) => write!(out, "{x}"),
             Self::F32(x) => write!(out, "{x}"),
             Self::I64(x) => write!(out, "{x}"),
             Self::I32(x) => write!(out, "{x}"),
-            Self::Bool(flag) => out.write_str(if flag { "True" } else { "False" }),
+            Self::Bool(flag) => out.write_str(bool_text(flag)),
             Self::Datetime(ns) => datetime::write_ns(out, ns),
             Self::Missing => Ok(()),
         };
+    }
+
+    #[inline]
+    fn present_bytes(self) -> u128 {
+        match self {
+            Self::I64(x) => integer_bytes(x),
+            Self::I32(x) => integer_bytes(i64::from(x)),
+            Self::Bool(flag) => bool_text(flag).len() as u128,
+            Self::F64(_) | Self::F32(_) | Self::Datetime(_) => {
+                let mut counter = LenCounter(0);
+                self.write_present(&mut counter);
+                counter.0
+            }
+            Self::Missing => 0,
+        }
+    }
+}
+
+#[inline]
+fn integer_bytes(x: i64) -> u128 {
+    // Zero has one digit, and unsigned_abs handles i64::MIN.
+    u128::from(x.unsigned_abs().checked_ilog10().unwrap_or(0)) + 1 + u128::from(x < 0)
+}
+
+#[inline]
+fn bool_text(flag: bool) -> &'static str {
+    if flag { "True" } else { "False" }
+}
+
+impl TextCastPrice {
+    #[inline]
+    fn add_cell(&mut self, cell: TextCastCell) {
+        if cell.is_missing() {
+            self.has_missing = true;
+        } else {
+            self.payload_bytes = self.payload_bytes.saturating_add(cell.present_bytes());
+        }
     }
 }
 
@@ -76,13 +115,11 @@ impl std::fmt::Write for LenCounter {
 /// The exact price of casting `cells` to `str`: the UTF-8 bytes [`TextCastCell::write`]
 /// writes for them, and whether one is missing.
 pub fn text_cast_price(cells: impl IntoIterator<Item = TextCastCell>) -> TextCastPrice {
-    let mut counter = LenCounter(0);
-    let mut has_missing = false;
+    let mut price = TextCastPrice::default();
     for cell in cells {
-        has_missing |= cell.is_missing();
-        cell.write(&mut counter);
+        price.add_cell(cell);
     }
-    TextCastPrice { payload_bytes: counter.0, has_missing }
+    price
 }
 
 impl Column {
@@ -111,17 +148,11 @@ impl Column {
     /// The exact price of casting this column to `str` ([`text_cast_price`]); a text
     /// column keeps its own payload.
     pub(crate) fn text_cast_price(&self) -> TextCastPrice {
-        let mut counter = LenCounter(0);
-        let mut has_missing = false;
-        let cells = self.for_each_text_cell(|cell| {
-            has_missing |= cell.is_missing();
-            cell.write(&mut counter);
-        });
-        match &self.data {
-            ColumnData::Str(buffer, validity) if !cells => {
-                TextCastPrice { payload_bytes: buffer.buffers().1.len() as u128, has_missing: validity.has_nulls() }
-            }
-            _ => TextCastPrice { payload_bytes: counter.0, has_missing },
+        if let ColumnData::Str(buffer, validity) = &self.data {
+            return TextCastPrice { payload_bytes: buffer.buffers().1.len() as u128, has_missing: validity.has_nulls() };
         }
+        let mut price = TextCastPrice::default();
+        self.for_each_text_cell(|cell| price.add_cell(cell));
+        price
     }
 }

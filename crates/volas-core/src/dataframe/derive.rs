@@ -673,7 +673,8 @@ impl DataFrame {
         let role = "cast frame bytes";
         let mut budget = crate::MemoryBudget::host_default();
         let mandatory = targets.iter().fold(0u128, |bytes, &(pos, target)| {
-            bytes.saturating_add(target.pre_read_bytes(self.columns()[pos].dtype(), self.height()))
+            let column = &self.columns()[pos];
+            bytes.saturating_add(target.pre_read_bytes(column.dtype(), column.len()))
         });
         if mandatory != 0 {
             budget.check_transient(self.height(), live_bytes.saturating_add(mandatory), role)?;

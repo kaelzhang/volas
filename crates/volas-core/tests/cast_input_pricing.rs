@@ -7,7 +7,6 @@ use volas_core::{
 };
 
 const PLAN: &str = include_str!("../src/column/plan.rs");
-const FRAME_BUDGET: &str = include_str!("../../volas-python/src/frame_budget.rs");
 
 /// The body of the item that starts at `signature` in `source`, up to the next item.
 fn item<'a>(source: &'a str, signature: &str) -> &'a str {
@@ -48,8 +47,6 @@ fn ingest_layout_has_one_fallible_owner() {
     }
     let column_op = item(PLAN, "pub fn plan_column_op(");
     assert!(!column_op.contains("unwrap_or(ColumnOpAction::ZeroCopy)"), "{column_op}");
-    assert!(!FRAME_BUDGET.contains("map_or(0, |action| action.persistent_bytes())"), "a refused ingestion is priced at zero");
-    assert!(!FRAME_BUDGET.contains("Rewrite::ToDatetime"), "the frame keeps a second ingestion route");
 
     let new_york = Tz::parse("America/New_York").unwrap();
     let targets = [

@@ -82,7 +82,7 @@ impl PyDataFrame {
             let cast_target = dtype.map(parse_cast_target).transpose()?;
             // every input is planned within the frame's budget: what a plan holds until its
             // column is built counts while every input before it is built
-            let (col_plans, index_plan) = crate::frame_budget::FrameBudget::plan(&raw_values, index, cast_target)?;
+            let (col_plans, index_plan) = crate::frame_budget::FrameBudget::plan(&raw_values, index, cast_target, &names)?;
             let (vcols, labels, used) = crate::frame_budget::materialize_plans(col_plans, index_plan, cast_target, &names)?;
             // Fresh columns have no source to stage: the frame is built once, in
             // the place it is returned in.
@@ -385,7 +385,7 @@ impl PyDataFrame {
         cumulators: Option<&Bound<'_, PyDict>>,
         bounds: Option<crate::frame_bounded::Bounds>,
     ) -> PyResult<Self> {
-        let (_, index_plan) = crate::frame_budget::FrameBudget::plan(&[], index, None)?;
+        let (_, index_plan) = crate::frame_budget::FrameBudget::plan(&[], index, None, &[])?;
         let cast_target = dtype.map(parse_cast_target).transpose()?;
         let (_, labels, used) = crate::frame_budget::materialize_plans(
             Vec::<crate::frame_input::PyColumnPlan<'_>>::new(),

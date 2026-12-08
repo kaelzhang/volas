@@ -194,7 +194,7 @@ fn to_datetime(obj: &Bound<'_, PyAny>, unit: &str, format: Option<&str>) -> PyRe
             // the input planned, admitted and built as a frame's one column cast by the
             // ingestion: its dtype checked by the cast's own rule before any value is read,
             // and the frame's budget holding the cast's output beside it
-            let (plans, index) = FrameBudget::plan(std::slice::from_ref(obj), None, Some(target))?;
+            let (plans, index) = FrameBudget::plan(std::slice::from_ref(obj), None, Some(target), &[])?;
             let (mut cols, _, used) = materialize_plans(plans, index, Some(target), &[])?;
             let col = cols.pop().expect("one input, one column");
             // The built input stays live beside the converted column.

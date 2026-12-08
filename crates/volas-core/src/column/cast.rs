@@ -65,16 +65,12 @@ impl CastTarget<'_> {
     /// input exists ([`plan_ingest_datetime`](crate::plan_ingest_datetime)) share.
     pub fn action(self, col: &Column) -> Result<ColumnOpAction> {
         self.check(col.dtype())?;
-        Ok(super::plan::cast_layout(col, self))
+        Ok(super::plan::cast_layout(self, col.dtype(), col.len()).for_column(col))
     }
 
     /// Mandatory destination before the datetime validity scan can refine its bitmap.
     pub(crate) fn pre_read_bytes(self, dtype: DType, rows: usize) -> u128 {
-        if matches!((self, dtype), (Self::DType(DType::I64), DType::Datetime)) {
-            rows as u128 * size_of::<i64>() as u128
-        } else {
-            0
-        }
+        super::plan::cast_layout(self, dtype, rows).pre_read_bytes()
     }
 
     /// Whether this cast takes a column of `dtype`, decided by the dtype alone — the
@@ -270,11 +266,14 @@ impl Column {
     /// dtype conversion: it admits the checked action the target derives for this
     /// column ([`CastTarget::action`]).
     pub fn astype_in_budget(&self, target: CastTarget<'_>, budget: &mut crate::MemoryBudget) -> Result<Column> {
-        let mandatory = target.pre_read_bytes(self.dtype(), self.len());
+        let dtype = self.dtype();
+        target.check(dtype)?;
+        let layout = super::plan::cast_layout(target, dtype, self.len());
+        let mandatory = layout.pre_read_bytes();
         if mandatory != 0 {
             budget.check_transient(self.len(), mandatory, target.role())?;
         }
-        let plan = super::plan::ColumnOpPlan::for_action(self.len(), target.action(self)?, target.role());
+        let plan = super::plan::ColumnOpPlan::for_action(self.len(), layout.for_column(self), target.role());
         self.admitted_plan(plan, budget, |col| col.cast_to(target))
     }
 
@@ -401,7 +400,7 @@ impl Column {
         let data_len = usize::try_from(payload)
             .map_err(|_| crate::materialization::reservation_error(n, "cast column bytes"))?;
         let mut builder = admitted.alloc_str_builder(slot, n, 0, data_len, 0)?;
-        // Each cell is written by the one formatter its price was counted with.
+        // Each cell's text and price follow the same encoding.
         let mut scratch = String::new();
         let cells = self.for_each_text_cell(|cell| {
             scratch.clear();
