@@ -2,11 +2,12 @@
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyList, PyString, PyTuple};
+use pyo3::types::{PyString, PyTuple};
 
 use volas_core::{reserve_row_storage, MemoryBudget, Tz, VolasError};
 use volas_io::{CsvTable, DateParse};
 
+use crate::sequence::string_items_in_budget;
 use crate::{norm_idx, pyerr, PyDataFrame};
 
 /// The one CSV field separator rule `read_csv` and `to_csv` share: a single-byte
@@ -80,6 +81,7 @@ pub(crate) fn csv_delimiter(sep: &str) -> PyResult<u8> {
 ), text_signature = "(path, sep=None, delimiter=None, header=True, parse_dates=None, index_col=None, na_values=None, keep_default_na=True, tz=None, date_unit=None)")]
 #[allow(clippy::too_many_arguments)]
 pub fn read_csv(
+    py: Python<'_>,
     path: std::path::PathBuf,
     sep: Option<&str>,
     delimiter: Option<&str>,
@@ -94,25 +96,26 @@ pub fn read_csv(
     let mut budget = MemoryBudget::host_default();
     let reserve_date = usize::from(tz.is_some() || date_unit.is_some());
     let as_date = |name| (name, DateParse::Text(Tz::Naive));
+    // Every option string is counted from its code points, admitted against the reader's
+    // budget beside the slots it reserves, and copied once — the one string intake.
     let mut dates = match parse_dates {
-        Some(obj) => option_sequence(obj, &mut budget, reserve_date, "column labels", as_date)
+        // a column label list, never one label's characters
+        Some(obj) if obj.is_instance_of::<PyString>() => {
+            let error = PyTypeError::new_err("Can't extract `str` to `Vec`");
+            let _ = error.value(py).call_method1("add_note", ("while processing 'parse_dates'",));
+            return Err(error);
+        }
+        Some(obj) => string_items_in_budget(obj, &mut budget, reserve_date, "column labels", as_date)
             .inspect_err(|error| {
                 let _ = error.value(obj.py()).call_method1("add_note", ("while processing 'parse_dates'",));
             })?,
-        None => collect_options(&mut budget, reserve_date, 0, "column labels", std::iter::empty, as_date)?,
+        None => string_items_in_budget(&PyTuple::empty(py).into_any(), &mut budget, reserve_date, "column labels", as_date)?,
     };
     let delim = csv_delimiter(delimiter.or(sep).unwrap_or(","))?;
     let na_list = match na_values {
         None => Vec::new(),
-        Some(obj) => {
-            const ROLE: &str = "missing-value markers";
-            if obj.is_instance_of::<PyString>() {
-                collect_options(&mut budget, 1, 0, ROLE, || std::iter::once(obj.clone()), |s| s)?
-            } else {
-                crate::sequence::probe(option_sequence(&obj, &mut budget, 0, ROLE, |s| s))?
-                    .ok_or_else(|| PyTypeError::new_err("na_values must be a string or a list of strings"))?
-            }
-        }
+        Some(obj) => crate::sequence::probe(string_items_in_budget(&obj, &mut budget, 0, "missing-value markers", |s| s))?
+            .ok_or_else(|| PyTypeError::new_err("na_values must be a string or a list of strings"))?,
     };
     // The path stays live with the reader. Each argument sequence is refused
     // before by its own items, as every argument sequence is.
@@ -206,83 +209,4 @@ fn index_option(obj: &Bound<'_, PyAny>, table: &mut CsvTable) -> PyResult<String
         return copy_option(&table.names()[pos], ROLE);
     }
     Err(PyTypeError::new_err("index_col must be a column name or an integer position"))
-}
-
-/// Admit every copy of an aliased Python string before reserving the owned
-/// Rust options. Exact lists and tuples can be scanned without retaining items.
-fn collect_options<'py, T, I>(
-    budget: &mut MemoryBudget,
-    capacity: usize,
-    temporary: u128,
-    role: &'static str,
-    items: impl Fn() -> I,
-    convert: impl Fn(String) -> T,
-) -> PyResult<Vec<T>>
-where
-    I: Iterator<Item = Bound<'py, PyAny>>,
-{
-    let mut bytes = capacity as u128 * size_of::<T>() as u128;
-    for item in items() {
-        bytes += item.cast::<PyString>()?.to_str()?.len() as u128;
-    }
-    budget.check_transient(capacity, bytes + temporary, role).map_err(pyerr)?;
-    budget.charge_persistent(capacity, bytes, role).map_err(pyerr)?;
-    let mut out = Vec::new();
-    reserve_row_storage(capacity, role, |n| out.try_reserve_exact(n)).map_err(pyerr)?;
-    for item in items() {
-        out.push(convert(copy_option(item.cast::<PyString>()?.to_str()?, role)?));
-    }
-    Ok(out)
-}
-
-fn option_sequence<'py, T>(
-    obj: &Bound<'py, PyAny>,
-    budget: &mut MemoryBudget,
-    spare: usize,
-    role: &'static str,
-    convert: impl Fn(String) -> T,
-) -> PyResult<Vec<T>> {
-    if let Ok(list) = obj.cast_exact::<PyList>() {
-        return collect_options(budget, list.len() + spare, 0, role, || list.iter(), convert);
-    }
-    if let Ok(tuple) = obj.cast_exact::<PyTuple>() {
-        return collect_options(budget, tuple.len() + spare, 0, role, || tuple.iter(), convert);
-    }
-    let items = crate::sequence::sequence_iter(obj)?;
-    let declared = crate::sequence::declared_len(obj)?.unwrap_or(0);
-    let slot = size_of::<T>() as u128;
-    let handle = size_of::<Bound<'_, PyAny>>() as u128;
-    let mut held = 0;
-    let mut handles = Vec::new();
-    for item in items {
-        let item = item?;
-        let len = item.cast::<PyString>()?.to_str()?.len() as u128;
-        held += len;
-        if handles.is_empty() {
-            let repeated = obj.cast::<numpy::PyUntypedArray>().ok().map_or(1, |array| {
-                use numpy::PyUntypedArrayMethods;
-                if array.len() > 1 && array.strides()[0] == 0 { array.len() } else { 1 }
-            });
-            // The declared length is refused at the shared string-slot price of
-            // every argument sequence; each read item is then charged in full below.
-            let declared_slot = size_of::<String>() as u128;
-            budget.check_transient(declared, declared as u128 * declared_slot + len * repeated as u128, role)
-                .map_err(pyerr)?;
-        }
-        let count = handles.len() + 1;
-        let output = (count + spare) as u128 * slot + held;
-        let resident = handles.capacity() as u128 * handle;
-        if count > handles.capacity() {
-            let capacity = count.max(handles.capacity().saturating_mul(2));
-            budget.check_transient(count, resident + capacity as u128 * handle, role).map_err(pyerr)?;
-            let peak = output + capacity as u128 * handle;
-            budget.check_transient(count, peak, role).map_err(pyerr)?;
-            reserve_row_storage(capacity - handles.len(), role, |n| handles.try_reserve_exact(n)).map_err(pyerr)?;
-        } else {
-            budget.check_transient(count, resident + output, role).map_err(pyerr)?;
-        }
-        handles.push(item);
-    }
-    let temporary = handles.capacity() as u128 * handle;
-    collect_options(budget, handles.len() + spare, temporary, role, || handles.iter().cloned(), convert)
 }

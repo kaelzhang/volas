@@ -183,7 +183,7 @@ impl FixtureFile {
     fn new(bytes: &[u8]) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
-            "volas-batch01-csv-{}-{}.csv",
+            "volas-streaming-csv-{}-{}.csv",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed),
         ));

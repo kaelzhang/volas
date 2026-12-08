@@ -13,7 +13,7 @@ use crate::raw::kernels;
 mod alma;
 mod hma;
 pub use alma::alma;
-pub use hma::{hma, hma_pass, hma_state, hma_state_admits, hma_state_len, hma_step};
+pub use hma::{hma, hma_pass, hma_state, hma_state_admits, hma_state_len, hma_step, hma_workset};
 
 /// Simple moving average; row 0 is at absolute position `origin` (see
 /// [`volas_numeric::exact`]).
@@ -523,18 +523,22 @@ fn swma_small(rows: [f64; 4]) -> f64 {
     }).value()
 }
 
-/// BBI's mean of its four averages, shared by batch and step.
-#[inline(always)]
-fn bbi_of<const BOUNDED: bool>(m: [f64; 4]) -> f64 {
-    let plain = |[a, b, c, d]: [f64; 4]| ((a + b) + c + d) / 4.0;
-    let value = plain(m);
-    if !BOUNDED && value.is_infinite() { bbi_wide(m, plain) } else { value }
-}
+#[doc(hidden)]
+pub const BBI_STATE_WORDS: usize = 4 * kernels::SMA_STATE;
 
-#[cold]
-#[inline(never)]
-fn bbi_wide(means: [f64; 4], plain: impl Fn([f64; 4]) -> f64) -> f64 {
-    volas_numeric::algebra::fitted_value::<4, 4>(means, plain)
+fn bbi_value(close: &[f64], row: usize, periods: [usize; 4]) -> f64 {
+    if periods.into_iter().any(|p| p == 0 || p > row + 1) {
+        return f64::NAN;
+    }
+    let common = |skip| periods.into_iter().enumerate()
+        .filter(|&(index, _)| index != skip).map(|(_, period)| period as f64).product::<f64>();
+    super::finite_linear::project(
+        periods.into_iter().enumerate().flat_map(|(index, period)| {
+            let weight = common(index);
+            close[row + 1 - period..=row].iter().map(move |&value| (value, weight))
+        }),
+        4.0 * common(periods.len()),
+    )
 }
 
 /// Bull and Bear Index (`mean of ma:a, ma:b, ma:c, ma:d`); row 0 at absolute position
@@ -545,23 +549,28 @@ pub fn bbi(close: &[f64], a: usize, b: usize, c: usize, d: usize, origin: usize)
 
 /// Batch computation with terminal-state publication.
 pub fn bbi_pass<S: crate::pass::StateSink>(close: &[f64], a: usize, b: usize, c: usize, d: usize, origin: usize, states: &mut S) -> Vec<f64> {
-    let data = close;
-    let (mut sa, mut sb, mut sc, mut sd) = (states.child(), states.child(), states.child(), states.child());
-    let ma_a = kernels::sma_pass(data, a, origin, &mut sa);
-    let ma_b = kernels::sma_pass(data, b, origin, &mut sb);
-    let ma_c = kernels::sma_pass(data, c, origin, &mut sc);
-    let ma_d = kernels::sma_pass(data, d, origin, &mut sd);
-    states.compose(close.len(), &[&sa, &sb, &sc, &sd], 0, |_, _| {});
-    if volas_core::missing::input_fact(data).is_bounded() {
-        bbi_rows::<true>(ma_a, ma_b, ma_c, ma_d)
-    } else {
-        bbi_rows::<false>(ma_a, ma_b, ma_c, ma_d)
+    let rows = close.len();
+    let periods = [a, b, c, d];
+    if periods.into_iter().any(|p| p == 0 || p > rows)
+        || (S::CAPTURE && !crate::guard::origin_in_range(origin, rows))
+    {
+        return states.output(rows, f64::NAN).unwrap_or_default();
     }
-}
-
-fn bbi_rows<const BOUNDED: bool>(mut out: Vec<f64>, b: Vec<f64>, c: Vec<f64>, d: Vec<f64>) -> Vec<f64> {
-    for (((a, b), c), d) in out.iter_mut().zip(b).zip(c).zip(d) { *a = bbi_of::<BOUNDED>([*a, b, c, d]); }
-    out
+    if S::CAPTURE {
+        let mut previous = [0.0; BBI_STATE_WORDS];
+        for stage in previous.chunks_exact_mut(kernels::SMA_STATE) {
+            Slide::<1>::at(origin).write_state(stage);
+        }
+        crate::raw::working_set::row_pass(rows, states, &mut previous, &mut [0.0; BBI_STATE_WORDS], 0, |row, prev, next| {
+            bbi_step(close, a, b, c, d, row, prev, next)
+        })
+    } else {
+        let Some(mut values) = states.output(rows, f64::NAN) else { return Vec::new(); };
+        for (row, value) in values.iter_mut().enumerate() {
+            *value = bbi_value(close, row, periods);
+        }
+        values
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -747,12 +756,11 @@ pub fn bbi_step(
     }
     let term = |j: usize| close[j];
     let mut staged = [0.0; 4 * S];
-    let mut m = [0.0; 4];
     for (k, p) in [a, b, c, d].into_iter().enumerate() {
-        m[k] = kernels::sma_step(p, row, term, &state[k * S..(k + 1) * S], &mut staged[k * S..(k + 1) * S])?;
+        kernels::sma_step(p, row, term, &state[k * S..(k + 1) * S], &mut staged[k * S..(k + 1) * S])?;
     }
     next.copy_from_slice(&staged);
-    Some(bbi_of::<false>(m))
+    Some(bbi_value(close, row, [a, b, c, d]))
 }
 }
 

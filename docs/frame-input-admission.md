@@ -5,6 +5,18 @@ column and the `index=` — before they allocate anything, admit the whole frame
 the host's physical memory, and only then build the columns. This page states what is
 refused, when, and with which error.
 
+## Refused first: what the inputs declare
+
+Before any value, length or callback of any input is read, every input is refused by
+what it declares, in this order: the `index=` (a kind volas has no dtype for, or a dtype
+that labels no row: float, bool), then each column (a kind volas has no dtype for, or a
+dtype the `dtype=` cast or `to_datetime`'s ingestion does not take — the cast's own
+rule, the one `astype` applies). What an input declares is its NumPy dtype (masked or
+not), a `Series` dtype, a pandas object's dtype, a `range`, or an array-like's declared
+dtype; a list, a tuple or another sequence declares nothing until its cells are read, and
+is checked by the same rule once they decide its dtype. `DataFrame.from_pandas` refuses
+its index and columns the same way before any of them is read.
+
 ## Planning: every input gets a contract
 
 Planning an input makes a contract with its build. The contract holds everything the
@@ -31,13 +43,19 @@ build depends on:
   handed back when planned, of the Arrow type its dtype declares;
 - the element kind: one volas has no dtype for (complex, timedelta, byte-string, void)
   raises `TypeError` before any column is built, wherever the values come from — a
-  NumPy array, a masked array (its byte-string refusal says `masked`), an array-like's
-  or a pandas column's declared dtype, or a cell (and so does such a scalar wherever a
-  cell is written: `fillna`, `replace`, an assignment);
-- the bytes: what the column holds. For cells read while planning — a list, a tuple, a
-  sequence, an `object` array, a pandas `object` or `string[python]` column — that is
-  their text, counted from each string's code points (no UTF-8 copy of a string is made
-  before the frame is admitted; unpickling prices its strings the same way);
+  NumPy array, a masked array (the same refusal as an unmasked one), an array-like's or
+  a pandas column's declared dtype, or a cell (and so does such a scalar wherever a cell
+  is written: `fillna`, `replace`, an assignment);
+- the bytes: what the column holds. The cells of a list, a tuple or a sequence are
+  classified once while planning — an exact `float`, `int`, `bool`, `str` or `None` read
+  where it is, any other cell normalized once by its own protocol into a compact hold
+  the plan keeps (and counts) until the column is built — and decide the exact column
+  they build: its dtype, its values, its validity bitmap and its text. The cells of an
+  `object` array or a pandas `object` column price their text. Text is counted from
+  each string's code points (no UTF-8 copy of a string is made before the frame is
+  admitted; unpickling prices its strings the same way). A fixed-width Unicode array
+  holds at most its item size of text a cell; a `StringDType` array's text is priced as
+  it is read;
 - the bytes the plan already holds: a sequence other than a list or a tuple is read into
   a list of cells, which lives until its column is built.
 
@@ -55,10 +73,14 @@ before anything holds it:
   missing value (`TypeError`), a `Decimal` or an element kind volas has no dtype for
   (`TypeError`), an integer past int64 (`OverflowError`);
 - any other item is held as the exact cell its column reads of it, never the object
-  itself: a `str` subclass as a `str` copy of its text (its attributes are not kept), a
-  number as the `int` or `float` it converts to, a bool as `True` or `False`, a missing
-  value as `None` (NaT as NumPy's), an instant as a volas `Timestamp` of its UTC
-  nanoseconds (a NumPy `datetime64` as itself), a 0-d NumPy array as its scalar.
+  itself: a `str` subclass as a `str` copy of its text (its attributes are not kept; the
+  copy is priced from the subclass's own code points and charged before it is made), a
+  `float` (a subclass, NumPy's `float64`) as its value, any other number as the `int`
+  its integer protocol gives when it has one, else the `float` its float protocol gives
+  (one call per object, the order a list's and a datetime ingestion's cells are read in
+  too), a bool as `True` or `False`, a missing value as `None` (NaT as NumPy's), an
+  instant as a volas `Timestamp` of its UTC nanoseconds (a NumPy `datetime64` as
+  itself), a 0-d NumPy array as its scalar.
 
 The column a sequence builds — or the refusal — is the one its cells build as a list.
 The list of cells — a slot a row, and each cell at its own size (as `sys.getsizeof`
@@ -67,18 +89,33 @@ input before it is built. Each cell is admitted before it is kept: the read is r
 with `MemoryError` before the list holds more than the host's physical memory leaves the
 frame with it.
 
-A pandas `Interval` column, of any subtype, has no volas dtype: it is refused with
-`TypeError` from its dtype while the frame is planned, before any of its values is
-converted.
+A pandas `Interval` column, of any subtype, and an Arrow interval (`ArrowDtype`) have no
+volas dtype: they are refused with `TypeError` from the dtype's type before any pandas
+predicate or conversion runs on it, whatever their length.
+
+A pandas `Series` or `Index` of a NumPy dtype is read by its own `to_numpy(copy=False)`
+at its NumPy width (an int32 or float32 one stays int32 or float32), in a dict, an
+assignment, an `index=` and `from_pandas` alike. A pandas nullable or string column is
+planned from its public dtype and length; only its build reads the private backing
+pandas keeps (a masked array's values and mask, a `string[python]` array's cells), after
+checking its rank, dtype, strides, mask and rows, and copies their text within what the
+frame leaves the column; without one it reads the public `tolist()`.
+
+An untyped empty list, tuple, sequence or `range` given as `index=` is an empty integer
+index; an empty float or bool array is refused as labels by its dtype.
 
 One budget prices the frame: building each column while the inputs after it hold what
-they hold, building the index, and a `dtype=` cast of the columns built (or
-`to_datetime`'s conversion) — the frame is admitted at the most of them before its first
-column is built, and each column and the index is then built within what the frame
-leaves it. The cast is priced by the one rule an `astype` is (the core's), for columns
-not yet built: any cell may be missing, and each writes the most text its dtype formats
-to (a `float64` cell up to 327 bytes), so a `dtype=str` the host cannot hold beside the
-columns is refused before the first of them is built.
+they hold, building the index, and the cast of the columns built (a `dtype=` cast, or
+`to_datetime`'s ingestion: one cast target) — the frame is admitted at the most of them
+before its first column is built, and each column and the index is then built within
+what the frame leaves it. The cast is priced by the one rule an `astype` is (the
+core's), for columns not yet built: a `dtype=str` of values the plan reads in place (a
+NumPy array of a width volas reads, an Arrow array, the cells of a list or tuple of
+numbers) at the exact text the cast's own formatter writes for them; of any other values
+at the most text their dtype formats to (a `float64` cell up to 327 bytes), any cell
+possibly missing. So a cast the host cannot hold beside the columns is refused before
+the first of them is built; the cast of the built columns is admitted again at its
+exact bytes.
 
 ## Building: the contract, verified
 
@@ -106,6 +143,11 @@ turned into since is not read. A source that diverged raises `ValueError` naming
 Text that exists only once a conversion makes it (`tolist()`, `to_numpy()`, a NumPy
 `StringDType` array) may take what the frame's other inputs retain or hold of the host's
 physical memory; more raises `MemoryError` before it is copied.
+
+A value a column's declared dtype does not hold — text in an array-like declaring
+float64 — raises `TypeError` naming the declared dtype, and the frame's column; a
+missing cell stays missing in the declared dtype, an inexact number is a dtype error,
+and one past the dtype's range an `OverflowError`.
 
 A datetime or unsigned array-like assigned outside a frame's plan (`df[key] = values`)
 is read the same way: `.values`, or what its `__array__` hands NumPy, that is no NumPy

@@ -69,7 +69,7 @@ pub fn ad_final_state(
     close: &[f64],
     volume: &[f64],
 ) -> Option<Vec<f64>> {
-    if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return None; }
+    if !crate::missing::same_len(&[high, low, close, volume]) { return None; }
     let n = close.len();
     if n == 0 {
         return None;
@@ -88,7 +88,7 @@ pub fn adosc_final_state(
     fast: usize,
     slow: usize,
 ) -> Option<Vec<f64>> {
-    if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return None; }
+    if !crate::missing::same_len(&[high, low, close, volume]) { return None; }
     if close.is_empty() || fast == 0 || slow == 0 {
         return None;
     }
@@ -214,7 +214,7 @@ pub fn adosc_resume(
     state: &[f64],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return None; }
+    if !crate::missing::same_len(&[high, low, close, volume]) { return None; }
     // Only the period-one oscillator has no warm-up rows in the resumed input.
     if fast == 0 || slow == 0 || (from == 0 && fast.max(slow) != 1) || from > close.len() { return None; }
     let state = <&[f64; ScaledState::<3>::WORDS]>::try_from(state).ok()?;
@@ -252,6 +252,14 @@ fn money_flow_checked(high: f64, low: f64, close: f64, volume: f64) -> (f64, boo
     let flow = ratio * volume;
     let bound = left.abs().max(right.abs()) * (4.0 * f64::EPSILON);
     let cancellation = location.abs() <= bound && (left != 0.0 || right != 0.0);
+    if location == 0.0 && cancellation {
+        // Equal rounded distances alone can hide a nonzero close location.
+        let (_, left_error) = volas_numeric::ieee::two_diff(close, low);
+        let (_, right_error) = volas_numeric::ieee::two_diff(high, close);
+        if left_error == right_error {
+            return (if volume == 0.0 { volume } else { 0.0 }, false);
+        }
+    }
     // A zero volume times an overflowed location quotient is a signed zero, not NaN.
     let doubtful = !range.is_finite() || !location.is_finite()
         || (volume == 0.0 && ratio.is_infinite())
@@ -314,7 +322,7 @@ pub(super) fn add_money_flow_quotient(
 /// Chaikin Accumulation/Distribution line (TA-Lib AD): the running total of each
 /// bar's money flow volume. Lookback 0 (no warm-up).
 pub fn ad(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64> {
-    if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return Vec::new(); }
+    if !crate::missing::same_len(&[high, low, close, volume]) { return Vec::new(); }
     let n = close.len();
     if n == 0 {
         return Vec::new();
@@ -342,7 +350,7 @@ pub fn adosc(
     fast: usize,
     slow: usize,
 ) -> Vec<f64> {
-    if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return Vec::new(); }
+    if !crate::missing::same_len(&[high, low, close, volume]) { return Vec::new(); }
     let n = close.len();
     let lookback = fast.max(slow).saturating_sub(1);
     if fast == 0 || slow == 0 || lookback >= n {
@@ -444,12 +452,7 @@ impl Adosc {
 /// of AD ([`money_flow_volume`]), so a bar without range yields `0.0` as there. No
 /// window — a pointwise transform.
 pub fn iii(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64> {
-    iii_with(high, low, close, volume, None)
-}
-
-/// Intraday intensity with the common numeric fact of its input columns.
-pub fn iii_with(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], _fact: Option<volas_core::missing::InputFact>) -> Vec<f64> {
-    if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return Vec::new(); }
+    if !crate::missing::same_len(&[high, low, close, volume]) { return Vec::new(); }
     (0..close.len()).map(|i| money_flow_volume(high[i], low[i], close[i], volume[i])).collect()
 }
 
@@ -490,7 +493,7 @@ pub fn ad_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return None; }
+    if !crate::missing::same_len(&[high, low, close, volume]) { return None; }
     if state.len() != Total::WORDS || next.len() != state.len() || row >= close.len() {
         return None;
     }
@@ -519,14 +522,13 @@ mod tests {
     use crate::raw::indicators::test_support::*;
 
     #[test]
-    fn iii_bounded_and_generic_recover_a_tiny_quotient() {
+    fn iii_recovers_a_tiny_quotient() {
         let high = 2.0_f64.powi(400);
         let close = [2.0_f64.powi(-700), 3.0 * 2.0_f64.powi(-675)];
         let generic = iii(&[high; 2], &[-high; 2], &close, &[high; 2]);
-        let bounded = iii_with(&[high; 2], &[-high; 2], &close, &[high; 2],
-            Some(volas_core::missing::InputFact::Bounded));
+        let repeated = iii(&[high; 2], &[-high; 2], &close, &[high; 2]);
         assert_bits(&generic, &close, "III generic");
-        assert_bits(&bounded, &close, "III bounded");
+        assert_bits(&repeated, &close, "III repeated");
     }
 
     /// Empty-series guards: every `*_final_state` declines to carry state for `n == 0`

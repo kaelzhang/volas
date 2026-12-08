@@ -17,7 +17,7 @@ pub fn stoch_fastk(high: &[f64], low: &[f64], close: &[f64], period: usize) -> V
 
 /// Raw stochastic %K with the caller's guarantee of bounded prices.
 pub fn stoch_fastk_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bounded: bool) -> Vec<f64> {
-    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
+    if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
     if bounded { stoch_fastk_rows::<true, true>(high, low, close, period) }
     else { stoch_fastk_rows::<false, false>(high, low, close, period) }
 }
@@ -510,7 +510,7 @@ pub fn stochrsi_k_in_place(
 pub fn try_stoch_fastk_with(
     high: &[f64], low: &[f64], close: &[f64], period: usize, bounded: bool, workspace: AdmittedWorkspace, live_bytes: u128,
 ) -> volas_core::Result<Vec<f64>> {
-    if !crate::raw::indicators::same_len(&[high, low, close]) { return Ok(Vec::new()); }
+    if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
     let mut out = workspace.alloc_vec(close.len(), live_bytes)?;
     out.resize(close.len(), f64::NAN);
     if period == 0 || period > close.len() { return Ok(out); }
@@ -649,7 +649,7 @@ pub fn stochrsi_d_default_from_rsi(rsi: &[f64]) -> Option<Vec<f64>> {
 /// what the rolling kernels reduce, NaN while it holds a missing high / low — so it
 /// equals `stoch_fastk(..)[i]`.
 pub fn stoch_fastk_at(high: &[f64], low: &[f64], close: &[f64], period: usize, i: usize) -> f64 {
-    if i >= close.len() || !crate::raw::indicators::same_len(&[high, low, close]) { return f64::NAN; }
+    if i >= close.len() || !crate::missing::same_len(&[high, low, close]) { return f64::NAN; }
     stoch_fastk_at_with::<false>(high, low, close, period, i)
 }
 
@@ -693,7 +693,7 @@ pub fn stoch_state(
     stages: &[(usize, usize)],
     origin: usize,
 ) -> Option<Vec<f64>> {
-    if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
+    if !crate::missing::same_len(&[high, low, close]) { return None; }
     let (first, second) = stoch_stages(stages)?;
     let n = close.len();
     if fastk_period == 0 { return None; }
@@ -732,7 +732,7 @@ pub fn stoch_step_complete(high: &[f64], low: &[f64], close: &[f64], fastk_perio
 
 #[allow(clippy::too_many_arguments)]
 fn stoch_step_with<const COMPLETE: bool>(high: &[f64], low: &[f64], close: &[f64], fastk_period: usize, stages: &[(usize, usize)], row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    if fastk_period == 0 || !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
+    if fastk_period == 0 || !crate::missing::same_len(&[high, low, close]) { return None; }
     let ma = stoch_stages(stages)?;
     if row >= close.len() {
         return None;

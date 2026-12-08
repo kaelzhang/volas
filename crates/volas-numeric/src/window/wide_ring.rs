@@ -327,10 +327,17 @@ impl SlidingWideSum {
     /// Bring the window to an indexed row, replaying only new rows or restarting
     /// at the tail after a gap at least as long as the window.
     pub fn step(&mut self, row: usize, at: impl FnMut(usize) -> Wide) {
-        if self.cursor.next == Some(row + 1) {
-            return;
+        self.try_step(row, at).expect("wide window advance");
+    }
+
+    /// Advance using the ring's admitted allowance. A refused push leaves the
+    /// cursor at that row so the caller can retry without duplicating terms.
+    pub fn try_step(&mut self, row: usize, mut at: impl FnMut(usize) -> Wide) -> Result<(), WideWindowError> {
+        let end = row.checked_add(1).ok_or(WideWindowError::Invalid)?;
+        if self.cursor.next == Some(end) {
+            return Ok(());
         }
-        let start = (row + 1).saturating_sub(self.window);
+        let start = end.saturating_sub(self.window);
         let from = match self.cursor.next {
             Some(next) if (start..=row).contains(&next) => next,
             _ => {
@@ -338,10 +345,11 @@ impl SlidingWideSum {
                 start
             }
         };
-        for value in (from..=row).map(at) {
-            self.push(value);
+        for i in from..end {
+            self.try_push(at(i))?;
+            self.cursor.next = Some(i + 1);
         }
-        self.cursor.next = Some(row + 1);
+        Ok(())
     }
 
     /// The finite expansion when the window's input domain fits compact storage.

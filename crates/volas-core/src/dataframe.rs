@@ -644,7 +644,10 @@ mod lead;
 mod computed;
 pub use computed::StaleComputed;
 mod publish;
-pub use publish::{CachePublication, CacheStates};
+pub use publish::{CachePublication, CacheSession, CacheStates};
+#[cfg(debug_assertions)]
+pub use state_buffer::ring::measure_ring_traffic;
+pub use state_buffer::ring::{RingLayout, RingNode, RingOperands, RingSeed, RingSnapshot, RingStep};
 mod state_buffer;
 mod state_words;
 pub use state_buffer::{LiveState, StateBuffer, StateSnapshot};

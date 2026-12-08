@@ -1,12 +1,14 @@
 //! The frame's budget: the one owner of the bytes building a frame from its planned
 //! inputs holds at once — while its plans are read, when the frame is admitted, as each
-//! column and the index are built, and as a `dtype=` cast or a conversion
-//! (`to_datetime`) rewrites the columns built ([`Rewrite`]).
+//! column and the index are built, and as a cast (a `dtype=` cast, a `to_datetime`
+//! ingestion: one [`CastTarget`]) rewrites the columns built.
 
 use pyo3::prelude::*;
 use volas_core::{CastTarget, Column, DType};
 
-use crate::frame_input::{ColumnBudget, ColumnPlan, Inspected, PyColumnPlan};
+use crate::frame_input::{
+    check_column_dtype, check_index_dtype, declared, name_column_error, ColumnBudget, ColumnPlan, Inspected, PyColumnPlan,
+};
 use crate::pyerr;
 
 /// What a refusal of the frame's bytes calls them.
@@ -17,26 +19,16 @@ const STORAGE: &str = "frame input bytes";
 /// before it retain, its own peak, and what every input after it already holds
 /// ([`ColumnBudget::held`]: the list a sequence was read into lives from its planning to
 /// its build); building the index (after the columns) holds what every column retains
-/// and its own peak; rewriting the columns built ([`Rewrite`]) holds what every column
-/// and the index retain beside what the rewrite makes.
-pub(crate) struct FrameBudget {
+/// and its own peak; casting the columns built holds what every column and the index
+/// retain beside what the cast makes.
+pub(crate) struct FrameBudget<'a> {
     columns: Vec<ColumnBudget>,
     index: Option<ColumnBudget>,
-    rewrite: Option<Rewrite>,
-}
-
-/// What the columns of a frame are rewritten to once they are all built.
-#[derive(Clone, Copy)]
-pub(crate) enum Rewrite {
-    /// Cast to the frame's `dtype=`: what the cast holds is the core's `astype` rule's
-    /// ([`volas_core::ColumnOpPlan::for_astype_unbuilt`]), the one a built frame's cast
-    /// is admitted by; a column dtype the cast does not take is refused first
-    /// ([`ColumnBudget::check_column`]).
-    Astype(CastTarget<'static>),
-    /// Converted to datetime values (`to_datetime`): what each column's conversion makes
-    /// is the core's one ingest plan's ([`volas_core::plan_ingest_datetime`]), and a
-    /// column dtype it does not read is refused first.
-    ToDatetime,
+    /// The cast the columns are rewritten by once they are all built: a `dtype=` cast
+    /// or a `to_datetime` ingestion, priced by the core's one cast rule
+    /// ([`volas_core::ColumnOpPlan::for_astype_unbuilt`]) after its dtype rule
+    /// ([`CastTarget::check`]) accepted each column.
+    cast: Option<CastTarget<'a>>,
 }
 
 /// The frame's peak as a plan being read holds `h` bytes: `max(with + h, without)` —
@@ -44,25 +36,28 @@ pub(crate) enum Rewrite {
 /// other.
 #[derive(Clone, Copy)]
 pub(crate) struct HeldPeak {
-    with: u128,
-    without: u128,
+    before: u128,
+    building: u128,
+    after: u128,
     /// The frame's most rows (the count a refusal names).
     rows: usize,
 }
 
 impl HeldPeak {
-    /// Refuse the frame's peak as the plan holds `held` bytes.
-    pub(crate) fn hold(self, held: u128) -> PyResult<()> {
-        let bytes = self.with.saturating_add(held).max(self.without);
+    /// Refuse the peak before, during or after building the column from its held cells.
+    pub(crate) fn hold(self, held: u128, payload: u128) -> PyResult<()> {
+        let bytes = self.before.saturating_add(held)
+            .max(self.building.saturating_add(held).saturating_add(payload))
+            .max(self.after.saturating_add(payload));
         volas_core::admit_bytes(self.rows, bytes, STORAGE).map_err(pyerr)
     }
 }
 
-impl FrameBudget {
-    /// The budget of the frame of `columns` and `index`, its columns rewritten by
-    /// `rewrite` once built (none: kept as built).
-    fn new(columns: Vec<ColumnBudget>, index: Option<ColumnBudget>, rewrite: Option<Rewrite>) -> Self {
-        Self { columns, index, rewrite }
+impl<'a> FrameBudget<'a> {
+    /// The budget of the frame of `columns` and `index`, its columns cast by `cast`
+    /// once built (none: kept as built).
+    fn new(columns: Vec<ColumnBudget>, index: Option<ColumnBudget>, cast: Option<CastTarget<'a>>) -> Self {
+        Self { columns, index, cast }
     }
 
     /// The bytes building each column holds, then the index's.
@@ -79,32 +74,23 @@ impl FrameBudget {
         (terms, self.index.map_or(0, |index| built.saturating_add(index.index_peak())))
     }
 
-    /// The most bytes rewriting the columns built holds ([`Rewrite`]): what the columns
-    /// and the index retain (a borrowed column's buffer stays with its `Series`), and what
-    /// the rewrite makes of every column — its `dtype=` cast priced by the core's one
-    /// `astype` rule, for columns not yet built, at the most it needs once they are.
-    fn rewrite_peak(&self) -> u128 {
-        let Some(rewrite) = self.rewrite else { return 0 };
+    /// The most bytes casting the columns built holds: what the columns and the index
+    /// retain (a borrowed column's buffer stays with its `Series`), and what the cast makes
+    /// of every column — priced by the core's one cast rule, for columns not yet built,
+    /// at the most it needs once they are, at the exact text of the values already read.
+    /// Every column dtype the cast does not take was refused before
+    /// ([`materialize_plans`]): the rule prices only casts its check accepted.
+    fn cast_peak(&self) -> u128 {
+        let Some(target) = self.cast else { return 0 };
         let live = self.retained().saturating_add(self.index.map_or(0, ColumnBudget::index_retained));
-        let columns: Vec<_> = self.columns.iter().map(|b| (b.dtype(), b.rows)).collect();
-        match rewrite {
-            Rewrite::Astype(target) => {
-                volas_core::ColumnOpPlan::for_astype_unbuilt(&columns, target.dtype(), live, STORAGE)
-                    .peak_bytes()
-            }
-            // the core's one ingest plan prices each conversion; a dtype it refuses was
-            // refused before the frame was admitted ([`materialize_plans`])
-            Rewrite::ToDatetime => columns.iter().fold(live, |peak, &(dtype, rows)| {
-                let converted = volas_core::plan_ingest_datetime(dtype, rows).map_or(0, |action| action.persistent_bytes());
-                peak.saturating_add(converted)
-            }),
-        }
+        let columns: Vec<_> = self.columns.iter().map(|b| (b.dtype(), b.rows, b.text)).collect();
+        volas_core::ColumnOpPlan::for_astype_unbuilt(&columns, target.dtype(), live, STORAGE).peak_bytes()
     }
 
     /// The frame's peak.
     fn peak(&self) -> u128 {
         let (terms, index) = self.terms();
-        terms.into_iter().fold(index.max(self.rewrite_peak()), u128::max)
+        terms.into_iter().fold(index.max(self.cast_peak()), u128::max)
     }
 
     /// The bytes the columns retain once built.
@@ -117,15 +103,22 @@ impl FrameBudget {
         self.columns.iter().chain(&self.index).map(|b| b.rows).max().unwrap_or(0)
     }
 
-    /// Plan the frame of the columns `values` and the index `index`: every input is
-    /// priced first; then each sequence (no list, tuple, array or pandas object) is read
-    /// into the list its plan holds, refused — before it holds past them — once the
-    /// frame's peak with what it holds exceeds the host's physical memory (a
-    /// `MemoryError`, as the frame's own admission refuses it).
+    /// Plan the frame of the columns `values` and the index `index`, its columns to be
+    /// cast by `cast` once built. What every input declares is inspected first, before
+    /// any value or extent of any input is read, and the refusals it decides come
+    /// first: an index dtype that labels no row, an input of no volas dtype, a column
+    /// dtype `cast` does not take ([`preflight`]). Then every input is priced; then each
+    /// sequence (no list, tuple, array or pandas object) is read into the list its plan
+    /// holds, refused — before it holds past them — once the frame's peak with what it
+    /// holds exceeds the host's physical memory (a `MemoryError`, as the frame's own
+    /// admission refuses it). The exact text a cast to `str` writes is read from values
+    /// a plan reads in place.
     pub(crate) fn plan<'py>(
         values: &[Bound<'py, PyAny>],
         index: Option<&Bound<'py, PyAny>>,
+        cast: Option<CastTarget<'_>>,
     ) -> PyResult<(Vec<PyColumnPlan<'py>>, Option<PyColumnPlan<'py>>)> {
+        preflight(values, index, cast)?;
         let inspected = values.iter().map(PyColumnPlan::inspect).collect::<PyResult<Vec<_>>>()?;
         let index = index.map(PyColumnPlan::inspect).transpose()?;
         let mut frame = Self::new(
@@ -139,7 +132,12 @@ impl FrameBudget {
             frame.columns[at] = plan.budget();
             columns.push(plan);
         }
-        let index = index.map(|input| input.read(|| frame.held_peak(None))).transpose()?;
+        let index = index.map(|input| input.read(|| frame.held_peak(None)).map(PyColumnPlan::into_labels)).transpose()?;
+        if cast.is_some_and(|target| target.dtype() == DType::Utf8) {
+            for plan in &mut columns {
+                plan.read_text_price()?;
+            }
+        }
         Ok((columns, index))
     }
 
@@ -157,23 +155,37 @@ impl FrameBudget {
         let rows = self.rows();
         match at {
             // building it and every column before it, while it holds what it read
-            Some(at) => HeldPeak { with: most(&terms[..=at]), without: most(&terms[at + 1..]).max(index), rows },
-            None => HeldPeak { with: most(&terms).max(index), without: 0, rows },
+            Some(at) => HeldPeak { before: most(&terms[..at]), building: terms[at], after: most(&terms[at + 1..]).max(index), rows },
+            None => HeldPeak { before: most(&terms), building: index, after: 0, rows },
         }
     }
 
     /// Admit the frame — an input past the host's physical memory by itself refused by
     /// its own admission ([`ColumnPlan::admit_single`]), then the frame's peak — and start
     /// building it.
-    fn admit<P: ColumnPlan, E: ColumnPlan>(plans: &[P], index: Option<&E>, rewrite: Option<Rewrite>) -> PyResult<FrameBuild> {
+    fn admit<P: ColumnPlan, E: ColumnPlan>(plans: &[P], index: Option<&E>, cast: Option<CastTarget<'a>>) -> PyResult<FrameBuild<'a>> {
         let host = u128::from(volas_core::host_memory());
         let columns = plans.iter().map(|plan| single(plan, host)).collect::<PyResult<Vec<_>>>()?;
         let index = index.map(|plan| single(plan, host)).transpose()?;
-        let frame = Self::new(columns, index, rewrite);
+        let frame = Self::new(columns, index, cast);
         volas_core::admit_bytes(frame.rows(), frame.peak(), STORAGE).map_err(pyerr)?;
         let held_later = frame.columns.iter().chain(&frame.index).fold(0u128, |held, b| held.saturating_add(b.held));
         Ok(FrameBuild { remaining: frame.retained(), held_later, used: 0, host, frame })
     }
+}
+
+/// The refusals what the inputs declare decides, before any value or extent of any input
+/// is read: the index's (an input of no volas dtype, a dtype that labels no row), then each
+/// column's (an input of no volas dtype, a dtype `cast` does not take). A value callback,
+/// a length, and the frame's budget all come after them.
+pub(crate) fn preflight(values: &[Bound<'_, PyAny>], index: Option<&Bound<'_, PyAny>>, cast: Option<CastTarget<'_>>) -> PyResult<()> {
+    if let Some(index) = index {
+        check_index_dtype(declared(index)?)?;
+    }
+    for value in values {
+        check_column_dtype(declared(value)?, cast)?;
+    }
+    Ok(())
 }
 
 /// The budget of `plan`, refused by its own admission when it is past the host's `host`
@@ -189,15 +201,15 @@ fn single(plan: &impl ColumnPlan, host: u128) -> PyResult<ColumnBudget> {
 /// A frame being built from its admitted plans, in order — its columns, then its index —
 /// against its [`FrameBudget`]: what the inputs built so far use, what the columns not
 /// yet built are priced at, and what the inputs not yet built hold.
-struct FrameBuild {
-    frame: FrameBudget,
+struct FrameBuild<'a> {
+    frame: FrameBudget<'a>,
     host: u128,
     used: u128,
     remaining: u128,
     held_later: u128,
 }
 
-impl FrameBuild {
+impl FrameBuild<'_> {
     /// Admit building the column of budget `b` next, and the bytes the frame leaves it:
     /// the host's memory less what the columns built use, what the columns after it are
     /// priced at, and what they and the index hold or retain.
@@ -242,44 +254,39 @@ impl FrameBuild {
 }
 
 /// Admit and build a frame from its planned columns `plans` and optional planned
-/// `index`, its columns to be rewritten by `rewrite` (a `dtype=` cast, or a conversion)
-/// once built — all against the one [`FrameBudget`], after the refusals the dtypes
-/// decide ([`ColumnBudget::check_index`], [`ColumnBudget::check_column`]):
+/// `index`, its columns to be cast by `cast` (a `dtype=` cast, a `to_datetime`
+/// ingestion) once built — all against the one [`FrameBudget`], after the refusals the
+/// dtypes decide ([`ColumnBudget::check_index`], [`ColumnBudget::check_column`]: a dtype
+/// the values decided is checked by the same rule [`preflight`] checked a declared one by):
 /// - any single over-host input is refused by its own zero-allocation `admit_single`, then
 ///   the frame's peak (building each column while the inputs planned after it hold what
 ///   they hold, building the index, rewriting the columns) before column 0 allocates;
 /// - each column is built from its plan, in order, and may take what the frame leaves it
 ///   ([`FrameBuild::column`]); then the index.
 ///
-/// Returns the columns, the index labels, and the bytes they use (what the rewrite after
-/// them starts from).
+/// A column whose values its declared dtype does not hold is refused naming it, by its
+/// entry in `names` ([`name_column_error`]). Returns the columns, the index labels, and
+/// the bytes they use (what the cast after them starts from).
 pub(crate) fn materialize_plans<P: ColumnPlan, E: ColumnPlan>(
     plans: Vec<P>,
     index: Option<E>,
-    rewrite: Option<Rewrite>,
+    cast: Option<CastTarget<'_>>,
+    names: &[String],
 ) -> PyResult<(Vec<Column>, Option<Column>, u128)> {
     // Refusals the dtypes alone decide come before any admission or value: an input
     // with no volas dtype, an index dtype that labels no row, a column dtype the cast
-    // does not take or the conversion does not read.
+    // does not take — the cast's own rule, for a `dtype=` cast and an ingestion alike.
     if let Some(index) = &index {
         index.budget().check_index()?;
     }
-    let cast = match rewrite {
-        Some(Rewrite::Astype(target)) => Some(target),
-        Some(Rewrite::ToDatetime) | None => None,
-    };
     for plan in &plans {
-        let b = plan.budget();
-        b.check_column(cast)?;
-        if matches!(rewrite, Some(Rewrite::ToDatetime)) {
-            volas_core::plan_ingest_datetime(b.dtype(), b.rows).map_err(pyerr)?;
-        }
+        plan.budget().check_column(cast)?;
     }
-    let mut build = FrameBudget::admit(&plans, index.as_ref(), rewrite)?;
+    let mut build = FrameBudget::admit(&plans, index.as_ref(), cast)?;
     let mut cols = Vec::with_capacity(plans.len());
-    for plan in plans {
+    for (at, plan) in plans.into_iter().enumerate() {
         let b = plan.budget();
-        let col = plan.build(build.column(b)?)?;
+        let col = plan.build(build.column(b)?).map_err(|error| name_column_error(error, names.get(at).map(String::as_str)))?;
         build.column_built(b, &col)?;
         cols.push(col);
     }

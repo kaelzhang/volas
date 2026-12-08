@@ -1,26 +1,33 @@
-//! Export targets: the family a requested NumPy dtype belongs to, and the two
-//! native targets (`float64`, `datetime64[ns]`) whose cells volas writes itself.
+//! Export targets: the family a requested NumPy dtype belongs to, the two
+//! native targets (`float64`, `datetime64[ns]`) whose cells volas writes itself,
+//! and the fixed-width text cells (`U`, `S`) volas writes straight from a text
+//! column.
 //!
 //! For a native target the explicit-dtype export owner
 //! (`numpy_export::columns_to_numpy_with`) reads every column once, in one typed
-//! pass, straight into its slice of the output. The missing rule between the
-//! two representations lives here: an instant that is `NaT` is `NaN` as a float,
-//! and a float that names no instant (`NaN`, `±inf`) is `NaT`. A missing integer
-//! / bool cell takes the target's missing value. The owner applies a caller's
-//! fill afterwards.
+//! pass, straight into its slice of the output its admitted plan allocates. The
+//! missing rule between the two representations lives here: an instant that is
+//! `NaT` is `NaN` as a float, and a float that names no instant (`NaN`, `±inf`)
+//! is `NaT`. A missing integer / bool cell takes the target's missing value. The
+//! owner applies a caller's fill afterwards.
 //!
-//! Every other target converts through NumPy. [`flexible`] routes its columns,
-//! resolves flexible width and generic units from the kept cells, and admits
-//! the conversion before the owner prepares any row-sized array.
+//! A text column written to a fixed-width Unicode or byte-string descriptor
+//! ([`TextCells`]) takes no Python object: each present cell's code points (or
+//! ASCII bytes) are written into its slot, truncated and zero-padded exactly as
+//! NumPy's own conversion of the str object would. Every other target converts
+//! through NumPy. [`flexible`] routes its columns, resolves flexible width and
+//! generic units from the kept cells, and plans the conversion before the owner
+//! prepares any row-sized array.
 pub(crate) mod flexible;
 
 use numpy::datetime::{units::Nanoseconds, Datetime};
 use numpy::npyffi::NPY_TYPES;
-use numpy::{Element, PyArrayDescr, PyArrayDescrMethods, PyArrayMethods};
+use numpy::{Element, PyArrayDescr, PyArrayDescrMethods, PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
-use volas_core::{datetime::NAT, Column, ColumnView, Validity};
+use volas_core::{datetime::NAT, Column, ColumnView, StrBuffer, Validity};
 
 use crate::array_like::NumpyKind;
+use crate::export_plan::Build;
 
 type Instant = Datetime<Nanoseconds>;
 
@@ -55,12 +62,12 @@ impl ExportTarget {
             NumpyKind::Bool => ExportTarget::Bool,
             NumpyKind::Instant | NumpyKind::Duration => ExportTarget::Temporal,
             NumpyKind::Object => ExportTarget::Object,
-            NumpyKind::Text | NumpyKind::Binary
+            NumpyKind::FixedText | NumpyKind::Binary
                 if dt.itemsize() == 0 && dt.num() != NPY_TYPES::NPY_VOID as std::ffi::c_int =>
             {
                 ExportTarget::UnsizedText
             }
-            NumpyKind::Text | NumpyKind::Binary | NumpyKind::Other => ExportTarget::Other,
+            NumpyKind::FixedText | NumpyKind::VarText | NumpyKind::Binary | NumpyKind::Other => ExportTarget::Other,
         }
     }
 
@@ -98,20 +105,19 @@ pub(crate) fn reads(col: &Column) -> bool {
     !matches!(col.view(), ColumnView::Str(..))
 }
 
-/// The columns as one `target` array: `(height, columns)` for a frame, `(height,)`
-/// for the single column of a Series. Each column is read once.
+/// The columns as one `target` array, `shape` `(height, columns)` for a frame or
+/// `(height,)` for the single column of a Series, the output `build` lists. Each
+/// column is read once.
 pub(crate) fn export<'py>(
     py: Python<'py>,
+    build: &mut Build,
     target: NativeTarget,
     cols: &[Column],
-    height: usize,
-    frame: bool,
+    shape: &[usize],
 ) -> PyResult<Bound<'py, PyAny>> {
-    let shape_2d = [height, cols.len()];
-    let shape = if frame { &shape_2d[..] } else { &shape_2d[..1] };
     match target {
-        NativeTarget::Float64 => assemble(py, shape, cols, float_cells),
-        NativeTarget::DatetimeNs => assemble(py, shape, cols, instant_cells),
+        NativeTarget::Float64 => assemble(py, build, shape, cols, float_cells),
+        NativeTarget::DatetimeNs => assemble(py, build, shape, cols, instant_cells),
     }
 }
 
@@ -140,11 +146,12 @@ impl<T> Slots<'_, T> {
 
 fn assemble<'py, T: Element>(
     py: Python<'py>,
+    build: &mut Build,
     shape: &[usize],
     cols: &[Column],
     write: impl Fn(&Column, Slots<'_, T>),
 ) -> PyResult<Bound<'py, PyAny>> {
-    let output = crate::numpy_array::zeros::<T>(py, shape)?;
+    let output = build.zeros::<T>(py, shape)?;
     {
         let mut owned = output.readwrite();
         let cells = owned.as_slice_mut()?;
@@ -195,4 +202,94 @@ fn instant_cells(col: &Column, slots: Slots<'_, Instant>) {
 #[inline]
 fn instant_of(x: f64) -> i64 {
     if x.is_finite() { x as i64 } else { NAT }
+}
+
+/// A fixed-width text descriptor whose cells volas writes from a text column
+/// itself, with no Python object: NumPy's own conversion of a str object to it
+/// is reproduced cell by cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextCells {
+    /// `U<n>` in native byte order: each cell's first `n` code points, one
+    /// UCS-4 unit each, zero-padded.
+    Unicode { width: usize },
+    /// `S<n>`: each cell's first `n` bytes, zero-padded. NumPy encodes a str
+    /// object to bytes as ASCII, so only a column whose kept cells are ASCII
+    /// is written here; any other converts through NumPy, which refuses it.
+    Bytes { width: usize },
+}
+
+impl TextCells {
+    /// The direct write of the kept cells of `col` (its present ones when
+    /// `masked`) into `resolved`, when they are text and the descriptor is a
+    /// plain fixed-width `U` in native byte order or `S`. A subarray or a
+    /// swapped descriptor converts through NumPy.
+    pub(crate) fn of(col: &Column, masked: bool, resolved: &Bound<'_, PyArrayDescr>) -> Option<Self> {
+        let ColumnView::Str(text, valid) = col.view() else { return None };
+        if resolved.has_subarray() || resolved.is_native_byteorder() == Some(false) {
+            return None;
+        }
+        match resolved.kind() {
+            b'U' => Some(Self::Unicode { width: resolved.itemsize() / 4 }),
+            b'S' => {
+                let ascii = (0..text.len()).filter(|&i| !masked || valid.is_valid(i)).all(|i| text.get(i).is_ascii());
+                ascii.then_some(Self::Bytes { width: resolved.itemsize() })
+            }
+            _ => None,
+        }
+    }
+
+    /// Bytes of one written cell.
+    fn itemsize(self) -> usize {
+        match self {
+            Self::Unicode { width } => 4 * width,
+            Self::Bytes { width } => width,
+        }
+    }
+
+    /// Write column `column` of the `width`-column C-contiguous `output`
+    /// (1-D when `width` is 1) from `text`: each present cell, and zeros at a
+    /// missing one (which the owner then fills).
+    pub(crate) fn write(self, output: &Bound<'_, PyAny>, text: &StrBuffer, valid: &Validity, column: usize, width: usize) -> PyResult<()> {
+        let array = output.cast::<PyUntypedArray>()?;
+        let item = self.itemsize();
+        let rows = text.len();
+        if array.dtype().itemsize() != item
+            || !array.is_c_contiguous()
+            || array.len() != rows * width
+            || column >= width.max(1)
+        {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "export departs from its admitted plan: a text write misses its output",
+            ));
+        }
+        if item == 0 || rows == 0 {
+            return Ok(());
+        }
+        // SAFETY: `output` is a C-contiguous array of `rows * width` cells of
+        // `item` bytes (checked above) that this export allocated and has not
+        // shared, and the GIL is held; cell `(row, column)` is the `item`
+        // bytes at `(row * width + column) * item`.
+        let data = unsafe { (*array.as_array_ptr()).fields.data.cast::<u8>() };
+        for row in 0..rows {
+            // SAFETY: the cell lies inside the checked buffer (see above).
+            let cell = unsafe { std::slice::from_raw_parts_mut(data.add((row * width + column) * item), item) };
+            cell.fill(0);
+            if !valid.is_valid(row) {
+                continue;
+            }
+            let s = text.get(row);
+            match self {
+                Self::Unicode { width: chars } => {
+                    for (slot, c) in cell.chunks_exact_mut(4).zip(s.chars().take(chars)) {
+                        slot.copy_from_slice(&(c as u32).to_ne_bytes());
+                    }
+                }
+                Self::Bytes { width: bytes } => {
+                    let kept = &s.as_bytes()[..s.len().min(bytes)];
+                    cell[..kept.len()].copy_from_slice(kept);
+                }
+            }
+        }
+        Ok(())
+    }
 }

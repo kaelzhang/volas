@@ -169,7 +169,7 @@ def test_an_early_chain_cursor_remains_valid_at_its_own_boundary():
     ('natr:2', [1]),
     ('ppo:3,4,1', [-4, -2]),
     ('ppo:2,3,6', [-4, -2]),
-    ('ppo:1,5,7', [71, -2]),
+    ('ppo:1,5,7', [-(2 + 32 + 2 + 2), -2]),  # MAMA tail metadata, 32 prices, and two scale pairs
 ])
 def test_a_recursive_ratio_refuses_malformed_checkpoint_scales(directive, scales):
     df = frame(directive)
@@ -250,10 +250,12 @@ def test_adaptive_ppo_refuses_dual_or_pre_seed_decay_scale():
     df = frame('ppo:1,5,7')
     words = words_of(df)
     kernel_len = int(words[0])
-    # Fast stage is EMA(1) (6 words); slow stage is MAMA: [seen, core(61), mama, fama, phase, scale(2), prior(34)].
+    # The MAMA scale precedes its prior-price buffer and the fast EMA's scale.
     slow_start = HEADER + 6
-    mama_scale = slow_start + 1 + 64
-    fast_scale = HEADER + kernel_len - 2
+    scale_words = 2
+    mama_prior_words = 2 + 32  # price buffer metadata and the MAMA lookback
+    fast_scale = HEADER + kernel_len - scale_words
+    mama_scale = fast_scale - mama_prior_words - scale_words
     assert words[slow_start] == 33.0 and words[mama_scale] == 0.0 and words[fast_scale] == 0.0
 
     # The MAMA leg's scale is part of its kernel, so a second scale is refused.

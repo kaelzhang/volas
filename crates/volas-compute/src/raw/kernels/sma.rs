@@ -44,7 +44,7 @@ volas_numeric::fma_dispatch! {
 fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S](data: &[f64], period: usize, origin: usize, bounded: bool, states: &mut S) -> Vec<f64> {
     let n = data.len();
     if period == 0 || period > n || (S::CAPTURE && origin.checked_add(n).is_none()) {
-        return vec![f64::NAN; n];
+        return states.output(n, f64::NAN).unwrap_or_default();
     }
     // Skip leading NaNs, including the warm-up of a cascaded indicator.
     // A later non-finite input poisons the sum. Inexact finite sums are re-summed
@@ -54,7 +54,7 @@ fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S]
         let src = data;
         let start = src.iter().position(|x| !x.is_nan()).unwrap_or(n);
         let first = start + period - 1;
-        let mut out = crate::buf::OutBuf::warmup(n, first);
+        let Some(mut out) = states.output(n, f64::NAN) else { return Vec::new(); };
         let pf = period as f64;
         let mut sum = Csum::default();
         let mut clean = true;
@@ -89,8 +89,7 @@ fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S]
                 if from <= first && first < end {
                     let i = first;
                     slide_row!(i, src[i], {});
-                    // SAFETY: `src[i]` above proved `i < n`, the buffer's length.
-                    unsafe { out.set(i, sum.mean(pf)) };
+                    out[i] = sum.mean(pf);
                 }
                 let ready = from.max(first + 1);
                 if ready < end {
@@ -101,8 +100,7 @@ fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S]
                     for (offset, (&add, &drop)) in incoming.iter().zip(outgoing).enumerate() {
                         let i = ready + offset;
                         slide_row!(i, add, { sum.sub(drop); });
-                        // SAFETY: `i` indexes `src[ready..end]`, so `i < n`, the buffer's length.
-                        unsafe { out.set(i, sum.mean(pf)) };
+                        out[i] = sum.mean(pf);
                     }
                 }
                 states.record_sized(end - 1, n, SMA_STATE, |out| append_clean_state(out, sum, period, origin, end, start));
@@ -112,27 +110,23 @@ fn sma_pass_with[const INTERNAL: bool, S: crate::pass::StateSink]::[INTERNAL, S]
             for i in start..n {
                 slide_row!(i, src[i], { if i > first { sum.sub(src[i - period]); } });
                 if i >= first {
-                    // SAFETY: `i < n`, the buffer's length.
                     let mean = if INTERNAL || bounded {
                         sum.mean(pf)
                     } else {
                         volas_numeric::ieee::mean_of_ordinary_words(sum.words(), pf)
                     };
-                    unsafe { out.set(i, mean) };
+                    out[i] = mean;
                 }
             }
         }
-        if clean && (!S::CAPTURE || sum.value().is_finite()) {
-            // A poisoned sum can carry an input NaN's payload, including the
-            // debug buffer's unwritten-slot marker. Discard that pass first.
-            let out = out.finish();
-            if bounded || if S::CAPTURE || INTERNAL {
+        if clean && (!S::CAPTURE || sum.value().is_finite())
+            && (bounded || if S::CAPTURE || INTERNAL {
                 crate::guard::finite_means(&out, first)
             } else {
                 valid_plain_means(src, &out, first)
-            } {
-                return out;
-            }
+            })
+        {
+            return out;
         }
     }
     if INTERNAL {
@@ -176,12 +170,6 @@ fn record_missing_prefix<const K: usize>(states: &mut impl crate::pass::StateSin
         if end == len { break; }
         end = states.next_end(end + 1, len);
     }
-}
-
-/// Publish an SMA over a proven positive-zero suffix after its leading missing rows.
-/// The caller publishes only at ends past that prefix.
-pub(crate) fn sma_append_zero_state(out: &mut Vec<f64>, period: usize, origin: usize, end: usize, start: usize) {
-    append_clean_state(out, Csum::default(), period, origin, end, start);
 }
 
 volas_numeric::fma_dispatch! {
@@ -276,7 +264,7 @@ fn sma_careful<const INTERNAL: bool, S: crate::pass::StateSink>(data: &[f64], pe
     let n = data.len();
     states.restart();
     let pf = period as f64;
-    let mut out = vec![f64::NAN; n];
+    let Some(mut out) = states.output(n, f64::NAN) else { return Vec::new(); };
     let mut sum = Csum::default();
     let mut bad = 0usize;
     let (mut nan_cnt, mut pos_inf, mut neg_inf) = (0usize, 0usize, 0usize);

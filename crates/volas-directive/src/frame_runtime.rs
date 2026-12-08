@@ -11,8 +11,8 @@
 //! Every frame (plain or time-frame) keeps, per recursive cached column, the state as
 //! of its last valid row and the state as of the row before (`ComputedMeta`); every
 //! successful resume leaves both. A one-row step advances one live session in place
-//! (a smoothing or volatility session, or the state words of a chain or any other
-//! line) that holds both in one allocation: the earlier row is its last-row record.
+//! (typed recurrence activity or mirrored rolling tails) that holds both in one
+//! shared owner. The earlier row is its last-row record.
 //! Every one-row step goes through the core's one entry
 //! (`DataFrame::advance_computed`, see [`advance_cached`]). A new row resumes from the
 //! first in one step; a replaced last row first drops back to the second
@@ -28,18 +28,12 @@
 //! a recompute raises rather than restart the recursion on the rows the frame holds.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
 
 use volas_core::{Checkpoint, CheckpointRef, Column, DataFrame, DType, MemoryBudget, Result, Validity, VolasError};
 use volas_core::dataframe::{CachePublication, CacheStates, StateBuffer};
 use crate::exec::{checkpoint, execute_resume, resume_cache};
-use crate::exec::{execute_resume_step, ResumeScratch};
+use crate::exec_resume::state::{advance_ring, step_prepared};
 use crate::types::Ast;
-
-std::thread_local! {
-    // One staging workspace per thread: a steady live refresh reuses it and allocates nothing.
-    static RESUME_SCRATCH: RefCell<ResumeScratch> = RefCell::default();
-}
 
 #[cfg(test)]
 std::thread_local! {
@@ -54,11 +48,6 @@ std::thread_local! {
 fn work(_rows: usize) {
     #[cfg(test)]
     REFRESH_ROWS.with(|count| count.set(count.get() + _rows));
-}
-
-fn step_row(df: &DataFrame, node: &Ast, prev: &[f64], position: (usize, usize), next: &mut [f64]) -> Option<f64> {
-    // Refresh evaluates Rust operands only, with no callbacks into Python or another refresh.
-    RESUME_SCRATCH.with_borrow_mut(|scratch| execute_resume_step(df, node, prev, position, next, scratch))
 }
 
 /// A stale cached column's cursor as the refresh decides on it: its reach, valid rows,
@@ -146,7 +135,7 @@ pub struct CacheWindow {
 /// where its history starts, in `led`'s rows when given: the frame preceded by rows
 /// of its lead). The core lends the column's continuation for this one call
 /// ([`DataFrame::advance_computed`]): a recurrence advances its live session (a
-/// warm-up included), any other continuation its state words, each in place, and the
+/// warm-up included), other scalar continuations their rolling tails, and the
 /// row is published with it. `None` when the column has no row to advance or the
 /// step declines.
 #[doc(hidden)]
@@ -158,13 +147,21 @@ pub fn advance_cached(
     frame.advance_computed(name, |frame, session| {
         work(1);
         let input = led.unwrap_or(frame);
-        // One step, and nothing after it: a recurrence advances its live session alone
-        // (a warm-up included), any other continuation its state words.
+        // A recurrence with a typed session advances it directly, including warm-up.
+        // Other scalar continuations borrow their rolling tails.
         match &live {
             Some(crate::exec::LiveRow::Smoothing(row)) => session.step_live(input, |state| row.open(state), |_, live| row.advance(live)),
             Some(crate::exec::LiveRow::Volatility(row)) => session.step_live(input, |state| row.open(state), |_, live| row.advance(live)),
             Some(crate::exec::LiveRow::Unavailable) => Ok(None),
-            None => session.step_words(input, |input, prev, _, next| step_row(input, node, prev, position, next)),
+            None => {
+                let value = advance_ring(session, input, node, position)?;
+                if value.is_some() || session.has_live_ring() {
+                    Ok(value)
+                } else {
+                    // A canonical warm-up can carry a shorter prefix than its seeded layout.
+                    session.step_words(input, |input, prev, _, next| step_prepared(input, node, prev, position, next))
+                }
+            }
         }
         .map(drop)
     })
@@ -664,7 +661,7 @@ fn prepare_resume(
     let mut pending = None;
     let mut from = rows.start;
     while from < rows.end {
-        let Some(value) = step_row(input, node, &state, (from, since), &mut before) else { break };
+        let Some(value) = step_prepared(input, node, &state, (from, since), &mut before) else { break };
         values.push(value);
         std::mem::swap(&mut state, &mut before);
         from += 1;

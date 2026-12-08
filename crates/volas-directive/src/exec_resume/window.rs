@@ -145,6 +145,15 @@ fn kernel_state(ops: &Operands, cmd: &BoundCommand) -> Option<Vec<f64>> {
     }
 }
 
+/// A one-row window kernel borrowing the continuation's logical input tails.
+pub(super) fn step_tail(
+    df: &volas_core::DataFrame, cmd: &BoundCommand, views: [Option<&[f64]>; 8], origin: usize,
+    prev: &[f64], row: usize, next: &mut [f64],
+) -> Option<f64> {
+    let ops = Operands::borrowed(df, cmd.series, 0, views).with_origin(origin);
+    step(&ops, cmd.name, cmd.sub, cmd.args, prev, row, next)
+}
+
 /// One row of the finite-window command `name` / `sub` at `row` (a row of `ops`), from
 /// `prev` into `next` (see [`state`]). `None` when it has no step.
 pub(crate) fn step(
@@ -328,6 +337,12 @@ pub(super) fn averages(name: &str, sub: Option<&str>, args: &[ArgValue]) -> Opti
     })
 }
 
+pub(crate) fn has_finite_difference(name: &str, sub: Option<&str>, args: &[ArgValue]) -> bool {
+    matches!(name, "dma" | "apo" | "macdext") && averages(name, sub, args).is_some_and(|a| {
+        a.fast.reach() != 0 && a.slow.reach() != 0 && a.smooth.is_none_or(|s| s.reach() != 0)
+    })
+}
+
 /// Trailing recovery words for a composite's finite window or recursive state.
 pub(super) fn composite_smooth_extra(smooth: MaStage) -> usize {
     let reach = smooth.reach();
@@ -417,6 +432,15 @@ fn try_composite_pass<S: volas_compute::pass::StateSink>(
     let df = ops.frame().with_resident(states.resident_bytes());
     let nan = || df.repeat(f64::NAN, rows, "composite values", 0);
     let Some(a) = averages(name, sub, args) else { return nan(); };
+    if !S::CAPTURE && has_finite_difference(name, sub, args) {
+        let data = ops.f64(0, "close")?;
+        let histogram = sub == Some("histogram");
+        let mut values = df.alloc::<f64>(rows, "composite values", 0)?;
+        values.extend((0..rows).map(|row| {
+            a.fast.finite_difference(a.slow, a.smooth, histogram, &data, row).unwrap_or(f64::NAN)
+        }));
+        return Ok(values);
+    }
     if let Some(smooth) = a.smooth.filter(|stage| stage.reach() > 0) {
         let hist = matches!((name, sub), ("macdext", Some("histogram")));
         return match composite_finite_pass(ops, rows, a, smooth, hist, states)? {
@@ -498,6 +522,10 @@ fn composite_finite_pass<S: volas_compute::pass::StateSink>(
     let mut recovery = continued!(ind::FiniteMeanRecovery::try_new_in(smooth, ops.frame().storage(), resident)?);
     let mut last_overflow = None;
     for (row, value) in values.iter_mut().enumerate() {
+        if let Some(projected) = a.fast.finite_difference(a.slow, Some(smooth), hist, &data, row) {
+            *value = projected;
+            continue;
+        }
         let plain = line[row];
         if plain.is_infinite() {
             last_overflow = Some(row);
@@ -581,7 +609,9 @@ fn composite_step(
     Some(match (name, a.smooth) {
         ("ppo" | "bias", _) => ind::finite_ppo_row(&data, row, a.fast, a.slow, f, s).ok()?,
         (_, None) => {
-            if (f.is_infinite() || s.is_infinite()) && !f.is_nan() && !s.is_nan() {
+            if let Some(value) = a.fast.finite_difference(a.slow, None, false, &data, row) {
+                value
+            } else if (f.is_infinite() || s.is_infinite()) && !f.is_nan() && !s.is_nan() {
                 composite_wide_diff(a.fast, a.slow, n_fast, n_slow, f, s)?.value()
             } else {
                 f - s
@@ -591,7 +621,8 @@ fn composite_step(
             let prev_rest = &prev[lf + ls..];
             let hist = matches!((name, sub), ("macdext", Some("histogram")));
             if smooth.reach() > 0 {
-                step_finite_smooth(&a, smooth, n_fast, n_slow, f, s, hist, row, prev_rest, n_rest)?
+                let plain = step_finite_smooth(&a, smooth, n_fast, n_slow, f, s, hist, row, prev_rest, n_rest)?;
+                a.fast.finite_difference(a.slow, Some(smooth), hist, &data, row).unwrap_or(plain)
             } else {
                 let len = smooth.chained_len();
                 let (prev_smooth, prev_scale) = prev_rest.split_at(len);

@@ -20,7 +20,7 @@ fn detect<const CLEAN: bool>(
     plain: impl Fn(Bars<'_, f64>, usize) -> Vec<f64>,
     wide: impl Fn(Bars<'_, Wide>, usize) -> Vec<f64>,
 ) -> Vec<f64> {
-    if !super::super::same_len(&bars) { return Vec::new(); }
+    if !crate::missing::same_len(&bars) { return Vec::new(); }
     let factor = if penetration.is_finite() { penetration.abs().max(1.0) } else { 1.0 };
     let low_factor = if penetration == 0.0 || !penetration.is_finite() { 1.0 } else { penetration.abs().min(1.0) };
     let mut out = check_range(bars, reach, origin, PRICE_FLOOR / low_factor..=SUM_LIMIT / factor, &plain, &wide);
@@ -121,7 +121,7 @@ macro_rules! candle_resolve {
             candle_entry!(@plain true, $kernel, $reach, o, h, l, c, origin)
         }
         fn bounded(o: &[f64], h: &[f64], l: &[f64], c: &[f64], origin: usize) -> Vec<f64> {
-            if !super::super::same_len(&[o, h, l, c]) { return Vec::new(); }
+            if !crate::missing::same_len(&[o, h, l, c]) { return Vec::new(); }
             if origin.checked_add(c.len()).is_none() { return vec![f64::NAN; c.len()]; }
             $kernel(o, h, l, c, origin)
         }
@@ -136,7 +136,7 @@ macro_rules! candle_resolve {
             candle_entry!(@pen true, $kernel, $reach, o, h, l, c, pen, origin)
         }
         fn bounded(o: &[f64], h: &[f64], l: &[f64], c: &[f64], pen: f64, origin: usize) -> Vec<f64> {
-            if !super::super::same_len(&[o, h, l, c]) { return Vec::new(); }
+            if !crate::missing::same_len(&[o, h, l, c]) { return Vec::new(); }
             if origin.checked_add(c.len()).is_none() { return vec![f64::NAN; c.len()]; }
             if pen == 0.0 || (INPUT_MAGNITUDE_FLOOR..=INPUT_MAGNITUDE_LIMIT).contains(&pen.abs()) {
                 $kernel(o, h, l, c, pen, origin)

@@ -166,9 +166,13 @@ fn a_string_view_arrays_views_lie_inside_their_declared_buffers() {
     };
     assert!(refused_view(view(15, 1, 0)).contains("view 0 names data buffer 1 of 1"));
     assert!(refused_view(view(15, 0, 20)).contains("view 0 (20..35) is outside data buffer 0 of 26 bytes"));
-    let misaligned = b.put(VIEWS + 8, &view(15, 0, 0));
+    // Arrow aligns views to 8 bytes, Rust a `u128` to 16: 8 bytes past a 16-byte
+    // boundary is Arrow's alignment and imports, 4 is below it
+    let on_eight = b.put(VIEWS + 8, &view(15, 0, 0));
+    assert_eq!(import(&vu, 1, 0, &mut [std::ptr::null(), on_eight, data, size]), Ok(strings(&["abcdefghijklmno"])));
+    let misaligned = b.put(VIEWS + 4, &view(15, 0, 0));
     let error = refused(&vu, 1, &mut [std::ptr::null(), misaligned, data, size]);
-    assert!(error.contains("the views buffer is not aligned to 16 bytes"), "{error}");
+    assert!(error.contains("the views buffer is not aligned to 8 bytes"), "{error}");
     // only the array's window is read: a view before it is not the array's
     b.put(VIEWS, &view(15, 7, 0));
     b.put(VIEWS + 16, &view(16, 0, 1));

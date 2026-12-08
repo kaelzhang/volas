@@ -1,5 +1,5 @@
 //! True Strength Index: the signed and absolute momentum EMA cascades.
-use volas_numeric::scale::{ScalePower, ScaledState, wide_ema_seed};
+use volas_numeric::scale::{ScalePower, ScaledState};
 use volas_numeric::wide::Wide;
 use crate::raw::smoothing;
 
@@ -108,10 +108,10 @@ fn wide_series(close: &[f64], long: usize, short: usize, plain: Vec<f64>) -> (Ve
         if row == 0 { Wide::NAN } else { Wide::difference(close[row], close[row - 1]) }
     };
     let periods = [long, short];
-    let Some((num_seed, [inner, outer])) = wide_ema_seed((0..seed).map(momentum), periods, false) else {
+    let Some((num_seed, [inner, outer])) = crate::raw::kernels::cascade_warmup_wide((0..seed).map(momentum), periods, false) else {
         return (out, None);
     };
-    let Some((den_seed, [abs_inner, abs_outer])) = wide_ema_seed((0..seed).map(|i| momentum(i).abs()), periods, false) else {
+    let Some((den_seed, [abs_inner, abs_outer])) = crate::raw::kernels::cascade_warmup_wide((0..seed).map(|i| momentum(i).abs()), periods, false) else {
         return (out, None);
     };
     if num_seed != den_seed || num_seed + 1 != seed {

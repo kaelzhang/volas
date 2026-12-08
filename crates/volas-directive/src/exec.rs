@@ -233,6 +233,13 @@ pub(crate) fn execute_inputs(ops: &Operands, cmd: &crate::complete::BoundCommand
     overlap::dispatch(ops, cmd.name, cmd.sub, cmd.args)
 }
 
+fn window_values(
+    ops: &Operands,
+    run: impl FnOnce(&mut volas_compute::pass::ValueSink) -> Vec<f64>,
+) -> Result<Column> {
+    volas_compute::pass::ValueSink::run(ops.frame().storage(), |sink| Ok(Column::f64(run(sink))))
+}
+
 pub use crate::exec_resume::{
     admits_checkpoint, admits_state, admits_state_by, capture, capture_states, checkpoint, checkpoint_raw_columns, checkpoints, execute_resume, execute_resume_step, execute_with_states, execute_with_states_and_anchors, execute_with_states_and_anchors_in, execute_for_cache, initial_state, replay,
     replay_live, replay_raw, ResumeScratch, WithStates,

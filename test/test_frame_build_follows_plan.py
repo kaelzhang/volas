@@ -299,8 +299,7 @@ def test_an_array_like_of_an_unsupported_kind_is_refused_wherever_it_is_read(dty
 
 
 @pytest.mark.parametrize(('dtype', 'refused'), [
-    ('S2', 'TypeError: masked NumPy byte-string and void values hold bytes, and bytes have no volas dtype'),
-    ('c16', COMPLEX), ('m8[s]', TIMEDELTA),
+    ('S2', BYTES), ('c16', COMPLEX), ('m8[s]', TIMEDELTA),
 ])
 @pytest.mark.parametrize('build', ['volas.DataFrame({"a": col})', 'df.isin(col)'], ids=['planned', 'membership'])
 def test_a_masked_array_of_an_unsupported_kind_is_refused_wherever_it_is_read(dtype, refused, build):

@@ -51,25 +51,32 @@ impl Operand<'_> {
 }
 
 impl Column {
-    /// Admit `op`'s planned storage for this column against `budget`, run
-    /// `kernel`, and audit the produced column against the planned slot.
-    /// `operand` is a binary operation's right column, whose validity mask the
-    /// output may share.
-    fn admitted_in<E>(
+    /// Run a checked single-column plan, accounting for storage the output may
+    /// share with the right operand as well as with this column.
+    fn admitted_plan_beside(
         &self,
-        op: ColumnOp,
+        plan: ColumnOpPlan,
         operand: Option<&Column>,
         budget: &mut MemoryBudget,
-        kernel: impl FnOnce(&Column) -> std::result::Result<Column, E>,
-    ) -> Result<std::result::Result<Column, E>> {
-        let plan = ColumnOpPlan::for_columns(std::slice::from_ref(self), op, op.role());
-        let mut admitted = plan.admit(budget)?;
-        let out = kernel(self);
-        if let Ok(out) = &out {
-            admitted.record_output_beside(0, self, operand, out);
-            admitted.finish();
-        }
+        kernel: impl FnOnce(&Column) -> Result<Column>,
+    ) -> Result<Column> {
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
+        let out = kernel(self)?;
+        admitted.record_output_beside(0, self, operand, &out);
+        admitted.finish();
+        scope.commit();
         Ok(out)
+    }
+
+    /// Run a checked plan for this column and audit its output against the slot.
+    pub(super) fn admitted_plan(
+        &self,
+        plan: ColumnOpPlan,
+        budget: &mut MemoryBudget,
+        kernel: impl FnOnce(&Column) -> Result<Column>,
+    ) -> Result<Column> {
+        self.admitted_plan_beside(plan, None, budget, kernel)
     }
 
     pub(super) fn admitted(
@@ -78,19 +85,8 @@ impl Column {
         budget: &mut MemoryBudget,
         kernel: impl FnOnce(&Column) -> Result<Column>,
     ) -> Result<Column> {
-        self.admitted_in(op, None, budget, kernel)?
-    }
-
-    /// Run an operation computed outside this crate (a window aggregation, a
-    /// math transform, a membership test) under `op`'s plan, admitted against the
-    /// host before `kernel` allocates anything. The outer result is the
-    /// admission; the inner one is the kernel's.
-    pub fn admit_op<E>(
-        &self,
-        op: ColumnOp,
-        kernel: impl FnOnce(&Column) -> std::result::Result<Column, E>,
-    ) -> Result<std::result::Result<Column, E>> {
-        self.admitted_in(op, None, &mut MemoryBudget::host_default(), kernel)
+        let plan = ColumnOpPlan::for_columns(std::slice::from_ref(self), op, op.role());
+        self.admitted_plan(plan, budget, kernel)
     }
 
     /// The values as float64 for a float64 computation (`op` names it in the
@@ -106,10 +102,13 @@ impl Column {
     /// Apply the self-contained operation `op` after admitting its planned
     /// output and scratch against `budget`; a refused plan allocates nothing.
     pub fn unary_in_budget(&self, op: UnaryOp, budget: &mut MemoryBudget) -> Result<Column> {
+        if matches!(op, UnaryOp::Not) {
+            self.require_bitwise_dtype()?;
+        }
         self.admitted(ColumnOp::Unary(op), budget, |col| match op {
             UnaryOp::Abs => col.abs_kernel(),
             UnaryOp::Neg => col.neg_kernel(),
-            UnaryOp::Not => Ok(col.not_kernel()),
+            UnaryOp::Not => col.not_kernel(),
             UnaryOp::Round { decimals } => col.round_kernel(decimals),
             UnaryOp::CumSum => col.cumsum_kernel(),
             UnaryOp::CumProd => col.cumprod_kernel(),
@@ -141,7 +140,9 @@ impl Column {
             Operand::Column(column) => Some(column),
             Operand::Cell { .. } => None,
         };
-        self.admitted_in(ColumnOp::Arith { op, rhs: shape }, operand, budget, |col| col.arith_kernel(rhs, op, shape.zero_divisor))?
+        let operation = ColumnOp::Arith { op, rhs: shape };
+        let plan = ColumnOpPlan::for_columns(std::slice::from_ref(self), operation, operation.role());
+        self.admitted_plan_beside(plan, operand, budget, |col| col.arith_kernel(rhs, op, shape.zero_divisor))
     }
 
     /// The planned operation of arithmetic `op` with `rhs` (the operation
@@ -166,10 +167,17 @@ impl Column {
         self.admitted(ColumnOp::Compare, budget, |col| col.compare_kernel(rhs, op))
     }
 
-    /// Three-valued logic with `rhs` after admitting the result against `budget`.
+    /// Bitwise operations with `rhs` after admitting the typed result against `budget`.
     pub fn logical_in_budget(&self, rhs: Operand<'_>, op: BoolOp, budget: &mut MemoryBudget) -> Result<Column> {
         rhs.require_rows(self.len())?;
-        self.admitted(ColumnOp::Logical, budget, |col| Ok(col.logical_kernel(rhs, op)))
+        let rhs_dtype = match rhs {
+            Operand::Column(column) => Some(column.dtype()),
+            // NaN in a scalar cell represents an untyped missing operand.
+            Operand::Cell { cell, .. } if cell.dtype().is_float() && !cell.is_valid(0) => None,
+            Operand::Cell { cell, .. } => Some(cell.dtype()),
+        };
+        let output = super::ops::bitwise_output(self.dtype(), rhs_dtype)?;
+        self.admitted(ColumnOp::Logical { rhs: rhs_dtype }, budget, |col| col.logical_kernel(rhs, op, output))
     }
 
     /// Binary `+ - *` against `rhs`, dtype-preserving via [`binary_supertype`]
@@ -210,17 +218,16 @@ impl Column {
         self.compare_in_budget(rhs.into(), op, &mut MemoryBudget::host_default())
     }
 
-    /// Three-valued logical `and` / `or` / `xor` (pandas `&` / `|` / `^`), Kleene
-    /// semantics over [`truth_at`](Self::truth_at): a present `false` makes `and`
-    /// false and a present `true` makes `or` true even when the other side is
-    /// missing; otherwise a missing operand (a NaN, an int / bool NA) yields NA —
-    /// never a present value. Unequal lengths are a
-    /// [`VolasError::Shape`] error.
+    /// Bitwise `&` / `|` / `^`. Integer pairs propagate missing values and
+    /// preserve the wider dtype. When either dtype is bool, use Kleene logic:
+    /// false determines AND and true determines OR even against a missing value.
+    /// Other dtypes raise [`VolasError::DType`]. An untyped missing scalar keeps
+    /// the column dtype. Unequal lengths raise [`VolasError::Shape`].
     pub fn logical<'a>(&self, rhs: impl Into<Operand<'a>>, op: BoolOp) -> Result<Column> {
         self.logical_in_budget(rhs.into(), op, &mut MemoryBudget::host_default())
     }
 
-    /// Logical NOT (pandas `~`) over [`truth_at`](Self::truth_at): NA in -> NA out.
+    /// Bitwise complement (`~`), preserving boolean or integer dtype and validity.
     pub fn not(&self) -> Result<Column> {
         self.unary(UnaryOp::Not)
     }

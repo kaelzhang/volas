@@ -109,6 +109,62 @@ impl MaStage {
         }
     }
 
+    fn finite_divisor(&self) -> f64 {
+        match self.kind {
+            MaKind::Finite(FiniteKind::Sma) => self.period as f64,
+            MaKind::Finite(FiniteKind::Wma) => super::ma::wma_weight_sum(self.period),
+            MaKind::Finite(FiniteKind::Trima) => {
+                let (inner, outer) = super::trima_windows(self.period);
+                inner as f64 * outer as f64
+            }
+            MaKind::Recursive(_) => unreachable!("finite average"),
+        }
+    }
+
+    fn finite_weight(&self, index: usize) -> f64 {
+        match self.kind {
+            MaKind::Finite(FiniteKind::Sma) => 1.0,
+            MaKind::Finite(FiniteKind::Wma) => (index + 1) as f64,
+            MaKind::Finite(FiniteKind::Trima) => {
+                let (inner, outer) = super::trima_windows(self.period);
+                super::finite_linear::triangle_weight(index, inner, outer)
+            }
+            MaKind::Recursive(_) => unreachable!("finite average"),
+        }
+    }
+
+    /// Project a finite difference, optionally smoothed, from its original price terms.
+    /// The two leg denominators and the signal denominator are applied just once.
+    #[doc(hidden)]
+    pub fn finite_difference(
+        self, slow: Self, smooth: Option<Self>, histogram: bool, data: &[f64], row: usize,
+    ) -> Option<f64> {
+        if self.reach() == 0 || slow.reach() == 0 || smooth.is_some_and(|s| s.reach() == 0) {
+            return None;
+        }
+        let outer = smooth.map_or(1, |stage| stage.period);
+        let Some(first) = (row + 1).checked_sub(outer) else { return Some(f64::NAN); };
+        if first + 1 < self.period.max(slow.period) || row >= data.len() {
+            return Some(f64::NAN);
+        }
+        let outer_divisor = smooth.map_or(1.0, |stage| stage.finite_divisor());
+        let (fast_divisor, slow_divisor) = (self.finite_divisor(), slow.finite_divisor());
+        let terms = (first..=row).enumerate().flat_map(|(index, end)| {
+            let signal = smooth.map_or(1.0, |stage| stage.finite_weight(index));
+            let weight = if histogram {
+                (if end == row { outer_divisor } else { 0.0 }) - signal
+            } else {
+                signal
+            };
+            [(self, slow_divisor), (slow, -fast_divisor)].into_iter().flat_map(move |(stage, factor)| {
+                data[end + 1 - stage.period..=end].iter().enumerate().map(move |(i, &value)| {
+                    (value, weight * factor * stage.finite_weight(i))
+                })
+            })
+        });
+        Some(super::finite_linear::project(terms, fast_divisor * slow_divisor * outer_divisor))
+    }
+
     /// One row of the average of `term` at `row`, from `state` into `next`.
     /// A row whose exclusive end cannot be represented returns `None`.
     pub fn step(
@@ -299,35 +355,35 @@ impl MaStage {
     fn seed_wide_ppo(
         self, kind: RecursiveKind, prior: &[f64], input: f64, kernel: &mut [f64],
     ) -> Option<(f64, volas_numeric::scale::ScalePower)> {
-        use volas_numeric::scale::{ScaledState, wide_ema_seed};
+        use volas_numeric::scale::ScaledState;
         use volas_numeric::wide::Wide;
 
         let inputs = prior.iter().copied().chain(std::iter::once(input)).map(Wide::of);
         let p = self.period;
         Some(match kind {
             RecursiveKind::Ema => {
-                let (_, values) = wide_ema_seed(inputs, [p], false)?;
+                let (_, values) = crate::raw::kernels::cascade_warmup_wide(inputs, [p], false)?;
                 let seeded = ScaledState::from_wide_decay(values);
                 let [value] = seeded.words();
                 Smoothed::plain(value).write_snapshot(kernel);
                 (value, seeded.scale())
             }
             RecursiveKind::Dema => {
-                let (_, values) = wide_ema_seed(inputs, [p; 2], false)?;
+                let (_, values) = crate::raw::kernels::cascade_warmup_wide(inputs, [p; 2], false)?;
                 let seeded = ScaledState::from_wide_decay(values);
                 let [a, b] = seeded.words();
                 kernel.copy_from_slice(&[a, b]);
                 (super::cascade::dema_of(a, b), seeded.scale())
             }
             RecursiveKind::Tema => {
-                let (_, values) = wide_ema_seed(inputs, [p; 3], false)?;
+                let (_, values) = crate::raw::kernels::cascade_warmup_wide(inputs, [p; 3], false)?;
                 let seeded = ScaledState::from_wide_decay(values);
                 let [a, b, c] = seeded.words();
                 kernel.copy_from_slice(&[a, b, c]);
                 (super::cascade::tema_of(a, b, c), seeded.scale())
             }
             RecursiveKind::T3 => {
-                let (_, values) = wide_ema_seed(inputs, [p; 6], true)?;
+                let (_, values) = crate::raw::kernels::cascade_warmup_wide(inputs, [p; 6], true)?;
                 let seeded = ScaledState::from_wide_decay(values);
                 let words = seeded.words();
                 kernel.copy_from_slice(&words);

@@ -56,6 +56,16 @@ impl LiveState for Queue {
         ENCODES.set(ENCODES.get() + 1);
         output.copy_from_slice(storage);
     }
+
+    fn storage_len(&self) -> usize { self.0 }
+
+    fn seed_storage(&self, words: &[f64], storage: &mut [f64]) -> Option<()> {
+        if storage.len() != self.storage_len() || storage.len() != words.len() {
+            return None;
+        }
+        storage.copy_from_slice(words);
+        Some(())
+    }
 }
 
 fn stage(slot: &mut Option<StateBuffer>, count: usize, value: f64, workspace: &mut StateWorkspace) -> Result<()> {
@@ -610,19 +620,24 @@ fn a_refused_word_session_copy_keeps_the_cached_column() {
         next[0] += 1.0;
         Some(next[0])
     };
-    let mut measured = make();
-    ALLOCATIONS.set(Allocations::default());
-    assert_eq!(measured.resume_computed_value("ema", step).unwrap(), Some(3.0));
-    let steps = ALLOCATIONS.replace(Allocations::default()).count;
+    // Every fault injection starts with the same cold thread-local scratch pool.
+    let steps = std::thread::spawn(move || {
+        let mut measured = make();
+        ALLOCATIONS.set(Allocations::default());
+        assert_eq!(measured.resume_computed_value("ema", step).unwrap(), Some(3.0));
+        ALLOCATIONS.replace(Allocations::default()).count
+    }).join().unwrap();
     assert!(steps >= 2, "the first step copies the frozen words once: {steps}");
     for fail_at in 1..=steps {
-        let mut frame = make();
-        let before = format!("{:?}", frame.continuation().unwrap());
-        ALLOCATIONS.set(Allocations { fail_at, ..Allocations::default() });
-        let result = frame.resume_computed_value("ema", step);
-        ALLOCATIONS.set(Allocations::default());
-        assert!(matches!(result, Err(VolasError::Memory(_))), "allocation {fail_at}: {result:?}");
-        assert_eq!(format!("{:?}", frame.continuation().unwrap()), before, "allocation {fail_at}");
-        assert!(frame.has_stale_computed());
+        std::thread::spawn(move || {
+            let mut frame = make();
+            let before = format!("{:?}", frame.continuation().unwrap());
+            ALLOCATIONS.set(Allocations { fail_at, ..Allocations::default() });
+            let result = frame.resume_computed_value("ema", step);
+            ALLOCATIONS.set(Allocations::default());
+            assert!(matches!(result, Err(VolasError::Memory(_))), "allocation {fail_at}: {result:?}");
+            assert_eq!(format!("{:?}", frame.continuation().unwrap()), before, "allocation {fail_at}");
+            assert!(frame.has_stale_computed());
+        }).join().unwrap();
     }
 }

@@ -82,7 +82,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
     /// refusal never copies the payload.
     fn of_zero_dim(array: &'a Bound<'py, PyUntypedArray>) -> PyResult<Self> {
         let dtype = array.dtype();
-        if NumpyKind::of_dtype(&dtype) == NumpyKind::Text
+        if NumpyKind::of_dtype(&dtype).is_text()
             && dtype.getattr_opt("na_object")?.is_none()
             && !crate::coerce::is_masked_numpy_scalar(array.as_any())?
         {
@@ -165,17 +165,6 @@ impl<'a, 'py> CellScalar<'a, 'py> {
             return Err(PyTypeError::new_err("a datetime scalar requires a datetime column"));
         }
         Ok(())
-    }
-
-    /// A floating NaN carries no dtype evidence when inferring a datetime list.
-    pub(crate) fn is_float_nan(&self) -> PyResult<bool> {
-        if let Source::Float(x) = self.source {
-            return Ok(x.is_nan());
-        }
-        let value = self.value();
-        Ok(self.source == Source::Other
-            && (value.is_instance_of::<PyFloat>() || crate::array_like::dtype_kind(value)? == Some(NumpyKind::Float))
-            && value.extract::<f64>()?.is_nan())
     }
 
     /// NaN belongs to the numeric domain. In particular, never run a time
@@ -437,10 +426,14 @@ pub(crate) fn normalize_numpy_scalar<'py>(
             }
             Ok(item)
         }
-        NumpyKind::Bool | NumpyKind::Text => {
+        NumpyKind::Bool | NumpyKind::FixedText | NumpyKind::VarText => {
             crate::coerce::ndarray_method(array.as_any(), "item", &[], None)
         }
-        _ => {
+        // refused above, before the mask was read
+        NumpyKind::Complex | NumpyKind::Duration | NumpyKind::Binary => {
+            Err(kind.no_dtype().map_or_else(crate::coerce::column_value_error, |no| no.error()))
+        }
+        NumpyKind::Signed | NumpyKind::Unsigned | NumpyKind::Float | NumpyKind::Instant => {
             // Read via base `ndarray.__getitem__(())` so numeric and temporal
             // dtypes produce a plain NumPy scalar keeping width (`int32`, `float32`),
             // datetime unit, NaT sentinel and native byte order, bypassing subclass
@@ -524,38 +517,24 @@ fn numpy_numeric_column(
     exact_f64_fallback: bool,
 ) -> PyResult<Option<Column>> {
     let item = scalar.value();
-    match (NumpyKind::of_dtype(dtype), dtype.itemsize()) {
-        (NumpyKind::Signed, 4) => Ok(Some(Column::i32(vec![item.extract::<i32>()?]))),
-        (NumpyKind::Signed, _) => Ok(Some(Column::i64(vec![item.extract::<i64>()?]))),
-        (NumpyKind::Unsigned, _) => match item.extract::<i64>() {
+    let kind = NumpyKind::of_dtype(dtype);
+    if kind == NumpyKind::Unsigned {
+        return match item.extract::<i64>() {
             Ok(i) => Ok(Some(Column::i64(vec![i]))),
             Err(_) if exact_f64_fallback => scalar.write(DType::F64).map(Some),
             Err(_) => Err(crate::coerce::int64_overflow()),
-        },
-        (NumpyKind::Float, 4) => Ok(Some(Column::f32(vec![item.extract::<f32>()?]))),
-        (NumpyKind::Float, _) => Ok(Some(Column::f64(vec![item.extract::<f64>()?]))),
-        _ => Ok(None),
+        };
     }
-}
-
-/// An integer element read during list-column inference: classifies Python `bool`
-/// and `np.bool_` as booleans before integer extraction so NumPy 2.x never emits
-/// a `DeprecationWarning` from `np.bool_.__index__`.
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-pub(crate) struct ListInt(pub(crate) i64);
-
-impl<'py> FromPyObject<'_, 'py> for ListInt {
-    type Error = PyErr;
-
-    fn extract(ob: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
-        if let Ok(integer) = ob.cast_exact::<PyInt>() {
-            return integer.extract::<i64>().map(Self);
-        }
-        if crate::convert::is_bool_scalar(&ob) {
-            return Ok(Self(i64::from(ob.extract::<bool>()?)));
-        }
-        ob.extract::<i64>().map(Self)
+    if !matches!(kind, NumpyKind::Signed | NumpyKind::Float) {
+        return Ok(None);
+    }
+    // the width the one dtype classification keeps
+    match crate::materializes::Materializes::numpy(kind, dtype.itemsize()).dtype() {
+        Some(DType::I32) => Ok(Some(Column::i32(vec![item.extract::<i32>()?]))),
+        Some(DType::I64) => Ok(Some(Column::i64(vec![item.extract::<i64>()?]))),
+        Some(DType::F32) => Ok(Some(Column::f32(vec![item.extract::<f32>()?]))),
+        Some(DType::F64) => Ok(Some(Column::f64(vec![item.extract::<f64>()?]))),
+        Some(DType::Bool | DType::Utf8 | DType::Datetime) | None => Ok(None),
     }
 }
 
@@ -582,12 +561,13 @@ impl<T> PerDType<T> {
 
 
 /// The cell a sequence's `item` is, decided the moment the item is read — before anything
-/// holds it — and the bytes holding that cell takes. A plan holds the cells its sequence
-/// was read into until its column is built from them
-/// ([`list_to_column`](crate::coerce::list_to_column)), and only exact cell values, none
-/// referring to another object:
+/// holds it — its bytes charged by `hold` before the cell is kept. A plan holds the cells
+/// its sequence was read into until its column is built from them
+/// ([`list_to_column`](crate::coerce::list_to_column)):
 /// - an exact `float`, `str`, `int` (of int64), `bool` or `None`, or a NumPy `datetime64`,
 ///   as it is;
+/// - a `str` subclass as its exact text, checking the copy and the space its
+///   code points require in the column before making the copy;
 /// - any other item as the value its column reads of it ([`exact_cell`]);
 /// - an item no column holds refused as its column's build refuses it: an element kind
 ///   volas has no dtype for, a `Decimal`, an integer past int64, a container or any
@@ -595,15 +575,39 @@ impl<T> PerDType<T> {
 ///
 /// The bytes are the cell's own, as `sys.getsizeof` counts them ([`exact_bytes`]).
 #[inline]
-pub(crate) fn held_cell(item: Bound<'_, PyAny>) -> PyResult<(Bound<'_, PyAny>, u128)> {
+pub(crate) fn held_cell<'py>(item: Bound<'py, PyAny>, hold: impl FnOnce(u128, u128) -> PyResult<()>) -> PyResult<Bound<'py, PyAny>> {
     let exact = item.is_exact_instance_of::<PyFloat>()
         || item.is_exact_instance_of::<PyString>()
         || item.is_exact_instance_of::<PyInt>()
         || item.is_none()
         || item.is_exact_instance_of::<PyBool>();
-    let cell = if exact { item } else { exact_cell(item)? };
-    let bytes = exact_bytes(&cell)?;
-    Ok((cell, bytes))
+    if exact {
+        hold(exact_bytes(&item)?, 0)?;
+        return Ok(item);
+    }
+    if let Ok(text) = item.cast::<PyString>() {
+        let (bytes, payload) = compact_str_storage(text)?;
+        hold(bytes, payload)?;
+        // SAFETY: This is a live PyUnicode subclass instance. CPython returns a
+        // new reference to an exact str copy or NULL with an exception set.
+        return unsafe { Bound::from_owned_ptr_or_err(item.py(), pyo3::ffi::PyUnicode_FromObject(item.as_ptr())) };
+    }
+    let cell = exact_cell(item)?;
+    hold(exact_bytes(&cell)?, 0)?;
+    Ok(cell)
+}
+
+/// The compact copy's allocation and the minimum UTF-8 extent of its text.
+fn compact_str_storage(text: &Bound<'_, PyString>) -> PyResult<(u128, u128)> {
+    use pyo3::types::string::PyStringData;
+    // SAFETY: The string is live and immutable throughout the read.
+    let (units, width, ascii) = match unsafe { text.data() }? {
+        PyStringData::Ucs1(units) => (units.len(), 1u128, units.iter().all(u8::is_ascii)),
+        PyStringData::Ucs2(units) => (units.len(), 2, false),
+        PyStringData::Ucs4(units) => (units.len(), 4, false),
+    };
+    let header = if ascii { size_of::<pyo3::ffi::PyASCIIObject>() } else { size_of::<pyo3::ffi::PyCompactUnicodeObject>() };
+    Ok((header as u128 + (units as u128 + 1) * width, units as u128))
 }
 
 /// The exact value a column reads of `item`, an item no exact cell type holds: a 0-d
@@ -637,6 +641,11 @@ fn exact_cell(item: Bound<'_, PyAny>) -> PyResult<Bound<'_, PyAny>> {
         Source::MissingInstant => numpy_nat(py).cloned(),
         Source::Instant => Ok(Bound::new(py, PyTimestamp { ns: parse_ts(&item)?, tz: volas_core::Tz::Naive })?.into_any()),
         Source::Other => {
+            // a `float` (a subclass, NumPy's float64) is its value; any other number its
+            // integer protocol when it has one, else its float protocol — one call each
+            if let Ok(x) = item.cast::<PyFloat>() {
+                return Ok(PyFloat::new(py, x.value()).into_any());
+            }
             if let Some(integer) = crate::convert::index_integer(&item)? {
                 return Ok(integer.into_any());
             }

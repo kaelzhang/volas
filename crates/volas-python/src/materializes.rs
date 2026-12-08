@@ -25,32 +25,34 @@ pub(crate) enum Materializes {
 }
 
 impl Materializes {
-    /// A 1-D NumPy array of dtype `(kind, itemsize)`, read as NumPy holds it: float32
-    /// and int32 keep their width, every other integer (signed or unsigned) reads as
-    /// int64 and every other float as float64.
+    /// A 1-D NumPy array of dtype `(kind, itemsize)`, read as NumPy holds it — masked
+    /// or not, the same dtype and the same refusal: float32 and int32 keep their width,
+    /// every other integer (signed or unsigned) reads as int64 and every other float
+    /// as float64, either text kind as str; an `object` array's values, or those of a
+    /// kind volas does not know, decide; complex, timedelta, byte-string and void
+    /// values are refused.
     pub(crate) fn numpy(kind: NumpyKind, itemsize: usize) -> Self {
-        if let Some(no) = kind.no_dtype() {
-            return Self::Refused(no);
-        }
-        match (kind, itemsize) {
-            (NumpyKind::Float, 4) => Self::To(DType::F32),
-            (NumpyKind::Float, _) => Self::To(DType::F64),
-            (NumpyKind::Signed, 4) => Self::To(DType::I32),
-            (NumpyKind::Signed | NumpyKind::Unsigned, _) => Self::To(DType::I64),
-            (NumpyKind::Bool, _) => Self::To(DType::Bool),
-            (NumpyKind::Instant, _) => Self::To(DType::Datetime),
-            (NumpyKind::Text, _) => Self::To(DType::Utf8),
-            // `object` (and any kind NumPy adds): its values decide
-            _ => Self::Undecided,
+        match kind {
+            NumpyKind::Float if itemsize == 4 => Self::To(DType::F32),
+            NumpyKind::Float => Self::To(DType::F64),
+            NumpyKind::Signed if itemsize == 4 => Self::To(DType::I32),
+            NumpyKind::Signed | NumpyKind::Unsigned => Self::To(DType::I64),
+            NumpyKind::Bool => Self::To(DType::Bool),
+            NumpyKind::Instant => Self::To(DType::Datetime),
+            NumpyKind::FixedText | NumpyKind::VarText => Self::To(DType::Utf8),
+            NumpyKind::Object | NumpyKind::Other => Self::Undecided,
+            NumpyKind::Complex => Self::Refused(NoDType::Complex),
+            NumpyKind::Duration => Self::Refused(NoDType::Timedelta),
+            NumpyKind::Binary => Self::Refused(NoDType::Binary),
         }
     }
 
-    /// A NumPy masked array of dtype `(kind, itemsize)`: its data read as NumPy holds
-    /// it ([`Self::numpy`]), a refusal naming the array as masked.
-    pub(crate) fn masked(kind: NumpyKind, itemsize: usize) -> Self {
-        match Self::numpy(kind, itemsize) {
-            Self::Refused(NoDType::Binary(_)) => Self::Refused(NoDType::Binary("masked ")),
-            read => read,
+    /// The refusal of a kind no volas dtype holds ([`Self::numpy`]'s, which no item
+    /// size changes), `None` for every other kind.
+    pub(crate) fn refusal(kind: NumpyKind) -> Option<NoDType> {
+        match Self::numpy(kind, 0) {
+            Self::Refused(no) => Some(no),
+            Self::To(_) | Self::Undecided => None,
         }
     }
 
@@ -58,8 +60,8 @@ impl Materializes {
     /// NumPy dtype, another object declaring a NumPy `dtype`), when its dtype decides
     /// the read: a datetime64 one reads its instants, an unsigned one widens to int64,
     /// an `object` one reads by its values, and an integer, float, bool or text one is
-    /// read item by item as int64, float64, bool or str — float64 when it declares no
-    /// item, as an empty list reads. A complex, timedelta, byte-string or void one is
+    /// read item by item as int64, float64, bool or str — the declared dtype kept when
+    /// it declares no item or a missing one. A complex, timedelta, byte-string or void one is
     /// refused by its declared kind ([`NumpyKind::no_dtype`]) before any item is read.
     /// `None` for an object whose dtype decides nothing
     /// (no one-character kind, no `itemsize`, a rank other than 1, or a kind read as a
@@ -75,22 +77,18 @@ impl Materializes {
         if v.getattr("dtype")?.getattr_opt("itemsize")?.is_none() {
             return Ok(None);
         }
+        let by_items = |dtype: DType| -> PyResult<Option<Self>> { Ok(Some(Self::To(dtype))) };
         // the declared kind refuses before the sequence or any of its items is read
-        if let Some(no) = kind.no_dtype() {
-            return Ok(Some(Self::Refused(no)));
-        }
-        let by_items = |dtype: DType| -> PyResult<Option<Self>> {
-            let empty = crate::sequence::declared_cells(v)? == Some(0);
-            Ok(Some(Self::To(if empty { DType::F64 } else { dtype })))
-        };
         match kind {
+            NumpyKind::Complex | NumpyKind::Duration | NumpyKind::Binary => Ok(Some(Self::numpy(kind, 0))),
+            NumpyKind::Instant => Ok(Some(Self::To(DType::Datetime))),
             NumpyKind::Unsigned => Ok(Some(Self::To(DType::I64))),
             NumpyKind::Object => Ok(Some(Self::Undecided)),
             NumpyKind::Signed => by_items(DType::I64),
             NumpyKind::Float => by_items(DType::F64),
             NumpyKind::Bool => by_items(DType::Bool),
-            NumpyKind::Text => by_items(DType::Utf8),
-            _ => Ok(None),
+            NumpyKind::FixedText | NumpyKind::VarText => by_items(DType::Utf8),
+            NumpyKind::Other => Ok(None),
         }
     }
 
@@ -116,19 +114,34 @@ impl Materializes {
         }
     }
 
-    /// Bytes the materialized column of `len` values retains, read from items of
-    /// `itemsize` bytes: 4 or 8 per value at a fixed width, 1 per bool, the offsets and
-    /// at most `itemsize` bytes of text per value for a NumPy text array, 1 per value
-    /// (a lower bound) when the values decide, nothing for a refusal.
-    pub(crate) fn retained_bytes(self, itemsize: usize, len: usize) -> u128 {
+    /// Bytes the materialized column of `len` values retains, read from items of NumPy
+    /// layout `(kind, itemsize)`: 4 or 8 per value at a fixed width, 1 per bool, the
+    /// offsets and at most `itemsize` bytes of text per value for a fixed-width Unicode
+    /// array — the offsets only for a `StringDType` one, whose text is priced as its
+    /// values are read — 1 per value (a lower bound) when the values decide, nothing
+    /// for a refusal.
+    pub(crate) fn retained_bytes(self, (kind, itemsize): (NumpyKind, usize), len: usize) -> u128 {
         let n = len as u128;
         match self {
             Self::To(DType::F32 | DType::I32) => n.saturating_mul(4),
             Self::To(DType::F64 | DType::I64 | DType::Datetime) => n.saturating_mul(8),
-            Self::To(DType::Utf8) => n
-                .saturating_add(1)
-                .saturating_mul(8)
-                .saturating_add(n.saturating_mul(itemsize as u128)),
+            Self::To(DType::Utf8) => {
+                let text = match kind {
+                    NumpyKind::FixedText => n.saturating_mul(itemsize as u128),
+                    NumpyKind::VarText
+                    | NumpyKind::Bool
+                    | NumpyKind::Signed
+                    | NumpyKind::Unsigned
+                    | NumpyKind::Float
+                    | NumpyKind::Complex
+                    | NumpyKind::Instant
+                    | NumpyKind::Duration
+                    | NumpyKind::Binary
+                    | NumpyKind::Object
+                    | NumpyKind::Other => 0,
+                };
+                n.saturating_add(1).saturating_mul(8).saturating_add(text)
+            }
             Self::To(DType::Bool) | Self::Undecided => n,
             Self::Refused(_) => 0,
         }

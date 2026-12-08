@@ -6,7 +6,7 @@ fn ht_core_short_input_returns_warmup_only() {
     // early return); every bar stays at the HtBar default.
     for (n, start) in [(0usize, PERIOD_START), (1, PERIOD_START), (PERIOD_START, PERIOD_START), (PHASE_START, PHASE_START)] {
         let price: Vec<f64> = (0..n).map(|i| 100.0 + i as f64).collect();
-        let bars = ht_core::<false>(&price, start);
+        let bars = ht_core(&price, start);
         assert_eq!(bars.len(), n);
         assert!(bars.iter().all(|b| b.smooth_period == 0.0 && b.q1 == 0.0));
     }
@@ -296,14 +296,14 @@ fn a_core_span_outside_the_input_is_refused_before_a_bar_is_read() {
     let price: Vec<f64> = (0..40).map(|i| 100.0 + (i as f64).sin()).collect();
     for bars in [PERIOD_START..price.len() + 1, PERIOD_START..price.len() + 4096, 2..PERIOD_START] {
         let refused = std::panic::catch_unwind(|| {
-            let mut core = HtCoreState::seed::<false>(&price, PERIOD_START);
-            core.steps::<false>(&price, bars.clone(), |_, _, _| {});
+            let mut core = HtCoreState::seed(&price, PERIOD_START);
+            core.steps(&price, bars.clone(), |_, _, _| {});
         });
         assert!(refused.is_err(), "{bars:?}");
     }
-    let mut core = HtCoreState::seed::<false>(&price, PERIOD_START);
+    let mut core = HtCoreState::seed(&price, PERIOD_START);
     let mut seen = 0;
-    core.steps::<false>(&price, PERIOD_START..price.len(), |_, _, _| seen += 1);
+    core.steps(&price, PERIOD_START..price.len(), |_, _, _| seen += 1);
     assert_eq!(seen, price.len() - PERIOD_START);
 }
 
@@ -374,7 +374,9 @@ fn mama_scale_state_rejects_out_of_range_and_overflowing_shifts_without_mutating
     assert_eq!(core.serialize(), snapshot);
     assert!(core.rescale_units(1).is_some());
     let after_one = core.serialize();
-    assert_eq!(after_one[CORE_STATE_LEN - 2 * ScalePower::WORDS - 1], 1.0, "non-zero spread activates careful discriminator");
+    let spread_start = CORE_STATE_LEN - 2 * ScalePower::WORDS;
+    let spread = ScalePower::decode(&after_one[spread_start..spread_start + ScalePower::WORDS]).unwrap();
+    assert_eq!(spread.exponent(), -1, "the discriminator retains the shifted spread");
     assert!(core.rescale_units(i32::MAX).is_none());
     assert_eq!(core.serialize(), after_one);
 }

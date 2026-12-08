@@ -1,5 +1,5 @@
 //! Intraday support and resistance levels from the prior bar.
-use crate::missing;
+use super::super::trend::finite_linear;
 
 /// Which CDP support/resistance line to emit.
 #[derive(Clone, Copy)]
@@ -18,17 +18,16 @@ pub fn cdp(high: &[f64], low: &[f64], close: &[f64], line: CdpLine) -> Vec<f64> 
     cdp_with(high, low, close, line, false)
 }
 
-/// Prior-bar levels with prices known bounded when `bounded` is true.
+/// Prior-bar levels, including finite prices at the limits of binary64.
 pub fn cdp_with(high: &[f64], low: &[f64], close: &[f64], line: CdpLine, bounded: bool) -> Vec<f64> {
-    let base = |h, l, c| super::super::transform::wclprice_of([h, l, c]);
-    // Choose the fixed line once, so each numerical loop has one formula.
-    match line {
-        CdpLine::Cdp => prior_levels(high, low, close, bounded, base, |cdp, _, _| cdp),
-        CdpLine::Ah => prior_levels(high, low, close, bounded, base, |cdp, h, l| cdp + (h - l)),
-        CdpLine::Nh => prior_levels(high, low, close, bounded, base, |cdp, _, l| 2.0 * cdp - l),
-        CdpLine::Nl => prior_levels(high, low, close, bounded, base, |cdp, h, _| 2.0 * cdp - h),
-        CdpLine::Al => prior_levels(high, low, close, bounded, base, |cdp, h, l| cdp - (h - l)),
-    }
+    let weights = match line {
+        CdpLine::Cdp => [1.0, 1.0, 2.0],
+        CdpLine::Ah => [5.0, -3.0, 2.0],
+        CdpLine::Nh => [2.0, -2.0, 4.0],
+        CdpLine::Nl => [-2.0, 2.0, 4.0],
+        CdpLine::Al => [-3.0, 5.0, 2.0],
+    };
+    prior_levels(high, low, close, weights, 4.0, bounded)
 }
 
 /// Which standard pivot-point level to emit.
@@ -50,67 +49,27 @@ pub fn pivot_points(high: &[f64], low: &[f64], close: &[f64], line: PivotLine) -
     pivot_points_with(high, low, close, line, false)
 }
 
-/// Prior-bar levels with prices known bounded when `bounded` is true.
+/// Prior-bar levels, including finite prices at the limits of binary64.
 pub fn pivot_points_with(high: &[f64], low: &[f64], close: &[f64], line: PivotLine, bounded: bool) -> Vec<f64> {
-    let base = |h, l, c| super::super::transform::typprice_of([h, l, c]);
-    match line {
-        PivotLine::Pp => prior_levels(high, low, close, bounded, base, |pp, _, _| pp),
-        PivotLine::R1 => prior_levels(high, low, close, bounded, base, |pp, _, l| 2.0 * pp - l),
-        PivotLine::S1 => prior_levels(high, low, close, bounded, base, |pp, h, _| 2.0 * pp - h),
-        PivotLine::R2 => prior_levels(high, low, close, bounded, base, |pp, h, l| pp + (h - l)),
-        PivotLine::S2 => prior_levels(high, low, close, bounded, base, |pp, h, l| pp - (h - l)),
-        PivotLine::R3 => prior_levels(high, low, close, bounded, base, |pp, h, l| h + 2.0 * (pp - l)),
-        PivotLine::S3 => prior_levels(high, low, close, bounded, base, |pp, h, l| l - 2.0 * (h - pp)),
-    }
+    let weights = match line {
+        PivotLine::Pp => [1.0, 1.0, 1.0],
+        PivotLine::R1 => [2.0, -1.0, 2.0],
+        PivotLine::S1 => [-1.0, 2.0, 2.0],
+        PivotLine::R2 => [4.0, -2.0, 1.0],
+        PivotLine::S2 => [-2.0, 4.0, 1.0],
+        PivotLine::R3 => [5.0, -4.0, 2.0],
+        PivotLine::S3 => [-4.0, 5.0, 2.0],
+    };
+    prior_levels(high, low, close, weights, 3.0, bounded)
 }
 
-/// One level per bar from the PRIOR bar's prices: `value(base, h, l)` of its `base`
-/// price — a linear form of the prices, non-finite wherever one is missing, followed
-/// by its own values ([`volas_numeric::algebra::compose`]); a bar of finite prices whose
-/// arithmetic overflows is formed from them scaled into range
-/// ([`volas_numeric::scale::widened`]).
+/// Compose the prior bar's price terms with the level's coefficients before dividing.
 fn prior_levels(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    bounded: bool,
-    base: impl Fn(f64, f64, f64) -> f64,
-    value: impl Fn(f64, f64, f64) -> f64,
+    high: &[f64], low: &[f64], close: &[f64], weights: [f64; 3], divisor: f64, bounded: bool,
 ) -> Vec<f64> {
-    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
-    let n = high.len();
-    // every input as long as the highs: the loop's reads need no bound checks
-    let (low, close) = (&low[..n], &close[..n]);
-    let level = |[h, l, c]: [f64; 3]| value(base(h, l, c), h, l);
-    let reads = |i: usize| [high[i - 1], low[i - 1], close[i - 1]];
-    if n <= 5 {
-        // One-row refreshes read at most five rows with the prior-bar lookback.
-        // Form the short result once, using the full recovery on exceptional inputs.
-        let mut out = [f64::NAN; 5];
-        for (i, slot) in out[..n].iter_mut().enumerate().skip(1) {
-            let value = level(reads(i));
-            if !bounded && !value.is_finite() { return prior_levels_checked(n, reads, level); }
-            *slot = value;
-        }
-        return out[..n].to_vec();
-    }
-    if bounded {
-        volas_numeric::algebra::compose_rows(n, 1, |i| level(reads(i)))
-    } else {
-        prior_levels_checked(n, reads, level)
-    }
-}
-
-/// Preserve the prior-price witnesses and arithmetic recovery outside the bounded pass.
-#[cold]
-#[inline(never)]
-fn prior_levels_checked(
-    len: usize,
-    reads: impl Fn(usize) -> [f64; 3],
-    level: impl Fn([f64; 3]) -> f64,
-) -> Vec<f64> {
-    volas_numeric::algebra::compose(len, 1, false, |i| level(reads(i)), |i| {
-        let prices = reads(i);
-        missing::term(&prices, volas_numeric::scale::widened(prices, 1, &level))
+    if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
+    volas_numeric::algebra::compose_rows(high.len(), 1, |row| {
+        let i = row - 1;
+        finite_linear::project_with([high[i], low[i], close[i]].into_iter().zip(weights), divisor, bounded)
     })
 }

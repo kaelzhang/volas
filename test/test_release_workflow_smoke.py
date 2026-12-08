@@ -6,7 +6,7 @@ from pathlib import Path
 
 import yaml
 
-ROOT = Path(os.environ.get("VOLAS_BATCH01_SOURCE_ROOT", str(Path(__file__).resolve().parents[1])))
+ROOT = Path(os.environ.get("VOLAS_TEST_SOURCE_ROOT", str(Path(__file__).resolve().parents[1])))
 JOBS = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())["jobs"]
 
 

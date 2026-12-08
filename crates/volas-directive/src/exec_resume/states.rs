@@ -186,10 +186,15 @@ fn one_pass(df: Frame<'_>, node: &Ast, marks: &[usize], capture: AnchorPlan, per
         if let Some(pass) = super::batch::compute(&ops, &bc, marks, capture.kernel_reserve(&bc))? {
             let encoder = super::state::FrameEncoder::new(&ops, &bc, false, None)?.with_kernel(&pass.after);
             let (Some(after), Some(before)) = (encoder.try_capture(h, &pass.after)?, encoder.try_capture(h - 1, &pass.before)?) else { return Ok(None); };
-            let mut points = super::state::FramedPoints::try_with_plan(marks.len(), capture.framed_reserve(), df.storage())?;
+            let resident = pass.allocated_bytes() + (after.capacity() + before.capacity()) as u128 * 8;
+            let mut points = super::state::FramedPoints::try_with_layout(
+                marks.len(), capture.framed_reserve(), capture.uniform_width, df.with_resident(resident).storage(),
+            )?;
             for (end, kernel) in pass.points.iter() { points.capture(&encoder, end, kernel)?; }
             if marks.contains(&(h - 1)) { points.push(h - 1, &before)?; }
-            let points = points.finish()?;
+            drop((pass.after, pass.before, pass.points));
+            let resident = (pass.values.capacity() + after.capacity() + before.capacity()) as u128 * 8;
+            let points = points.finish_in(df.with_resident(resident).storage())?;
             return Ok(Some((Column::f64(pass.values), Some(after), Some(before), points)));
         }
     }

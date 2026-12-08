@@ -250,8 +250,10 @@ def test_32bit_numpy_scalars_in_comparisons_logical_and_replace():
     flags = DataFrame({"b": [True, False, NA]})["b"]
     assert (flags & np.int32(1)).to_list() == [True, False, NA]
     assert (flags & np.int32(0)).to_list() == [False, False, False]
-    assert (flags & np.float32(1e-40)).to_list() == [True, False, NA]
-    assert (flags | np.float32(0.0)).to_list() == [True, False, NA]
+    with pytest.raises(TypeError, match="^bitwise operands require boolean or integer dtype$"):
+        flags & np.float32(1e-40)
+    with pytest.raises(TypeError, match="^bitwise operands require boolean or integer dtype$"):
+        flags | np.float32(0.0)
     assert (flags & np.float32("nan")).to_list() == [NA, False, NA]
     zero_i32_sub = np.array(0, dtype=">i4").view(_LyingScalarArray)
     assert (flags & zero_i32_sub).to_list() == [False, False, False]

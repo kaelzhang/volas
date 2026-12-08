@@ -93,7 +93,7 @@ impl PyDataFrame {
         } else if let Some(one) = scalar_cell(value)? {
             one.repeat_first(rows).map_err(pyerr)?
         } else {
-            pyany_to_column(value)?
+            pyany_to_column(value).map_err(|error| crate::frame_input::name_column_error(error, Some(&name)))?
         };
         let converts_cached_column = this.inner.is_computed(&name);
         if converts_cached_column && this.window.is_some() {

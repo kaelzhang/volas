@@ -5,8 +5,9 @@
 //! and spikes without per-window rescans.
 
 use super::win_start;
-use volas_numeric::window::{SlidingSum, SlidingVariance, variance_from_moment};
-use volas_numeric::wide::{Wide, WideSum};
+use volas_numeric::window::{SlidingSumState, UnanchoredVariance, variance_from_moment};
+use volas_numeric::wide::{Wide, WideExpansion};
+use volas_numeric::{SpillBudget, SpillExhausted};
 
 /// The present rows of the window ending at `i`.
 fn present(data: &[f64], window: usize, i: usize) -> impl DoubleEndedIterator<Item = f64> + Clone + '_ {
@@ -39,14 +40,16 @@ pub(super) fn finish_sum(
     min_periods: usize,
     start_i: usize,
     out: &mut Vec<f64>,
-) {
+    budget: Option<&SpillBudget>,
+) -> Result<(), SpillExhausted> {
     let n = data.len();
     let row = |j: usize| data[j];
-    let mut amort = SlidingSum::default();
+    let mut amort = SlidingSumState::with_budget(budget);
     for i in start_i..n {
-        amort.step(i, window, n, &row);
-        out.push(if amort.count() >= min_periods { amort.sum_value() } else { f64::NAN });
+        amort.try_step(i, window, n, &row)?;
+        out.push(if amort.count() >= min_periods { amort.try_sum_value()? } else { f64::NAN });
     }
+    Ok(())
 }
 
 /// Finish a rolling / expanding `mean` pass from `start_i` in amortized `O(n)`.
@@ -58,25 +61,27 @@ pub(super) fn finish_mean(
     min_periods: usize,
     start_i: usize,
     out: &mut Vec<f64>,
-) {
+    budget: Option<&SpillBudget>,
+) -> Result<(), SpillExhausted> {
     let n = data.len();
     let row = |j: usize| data[j];
-    let mut amort = SlidingSum::default();
+    let mut amort = SlidingSumState::with_budget(budget);
     for i in start_i..n {
-        amort.step(i, window, n, &row);
+        amort.try_step(i, window, n, &row)?;
         let count = amort.count();
         out.push(if count >= min_periods {
-            let c = amort.csum_state();
+            let c = amort.try_csum_state()?;
             let m = c.mean(count as f64);
-            if m.is_finite() { m } else { amort.mean_value(count as f64) }
+            if m.is_finite() { m } else { amort.try_mean_value(count as f64)? }
         } else {
             f64::NAN
         });
     }
+    Ok(())
 }
 
 /// Finish a rolling / expanding `var` / `std` / `sem` pass from `start_i` in
-/// amortized `O(n)` using [`SlidingVariance`].
+/// amortized `O(n)` using [`UnanchoredVariance`].
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -88,11 +93,12 @@ pub(super) fn finish_var(
     start_i: usize,
     read: &impl Fn(f64, usize) -> f64,
     out: &mut Vec<f64>,
-) {
+    budget: Option<&SpillBudget>,
+) -> Result<(), SpillExhausted> {
     let n = data.len();
     let row = |j: usize| data[j];
     let mut run = volas_numeric::window::FlatRun::default();
-    let mut amort = SlidingVariance::new(n);
+    let mut amort = UnanchoredVariance::with_budget(budget);
     let mut last_present = f64::NAN;
     for i in start_i..n {
         if !crate::missing::is_missing(data[i]) {
@@ -100,7 +106,7 @@ pub(super) fn finish_var(
         } else if last_present.is_nan() {
             last_present = present(data, window, i).next_back().unwrap_or(f64::NAN);
         }
-        amort.step(i, window, &row);
+        amort.try_advance(i, window, n, &row)?;
         let count = amort.count();
         if count < min_periods || count <= ddof {
             out.push(f64::NAN);
@@ -113,29 +119,30 @@ pub(super) fn finish_var(
             out.push(read(0.0, count));
             continue;
         }
-        out.push(variance_from_moment(amort.moment(), count, ddof, degree, read));
+        out.push(variance_from_moment(amort.try_moment()?, count, ddof, degree, read));
     }
+    Ok(())
 }
 
 /// Recover the exact center and its deviations from the original values.
 #[cold]
 #[inline(never)]
-pub(super) fn abs_dev_of(rows: &[f64]) -> f64 {
+pub(super) fn abs_dev_of(rows: &[f64], budget: Option<&SpillBudget>) -> Result<f64, SpillExhausted> {
     if super::is_constant(rows) {
-        return 0.0;
+        return Ok(0.0);
     }
-    let mut total = WideSum::default();
+    let mut total = WideExpansion::with_budget(budget);
     for &value in rows {
-        total.add(Wide::of(value));
+        total.try_add(Wide::of(value))?;
     }
-    let floor = total.mean_floor(rows.len());
-    let mut prefix = WideSum::default();
+    let floor = total.try_mean_floor(rows.len())?;
+    let mut prefix = WideExpansion::with_budget(budget);
     let mut below = 0;
     for &value in rows {
         if value <= floor {
-            prefix.add(Wide::of(value));
+            prefix.try_add(Wide::of(value))?;
             below += 1;
         }
     }
-    total.mean_abs_deviation(rows.len(), &prefix, below)
+    total.try_mean_abs_deviation(rows.len(), &prefix, below)
 }

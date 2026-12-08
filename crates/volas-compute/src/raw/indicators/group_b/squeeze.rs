@@ -13,7 +13,7 @@ pub fn ttm_squeeze_momentum(high: &[f64], low: &[f64], close: &[f64], n: usize, 
 volas_numeric::fma_dispatch! {
 /// TTM momentum with a proof that the inputs are finite and within the input magnitude limit.
 pub fn ttm_squeeze_momentum_with(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize, bounded: bool) -> Vec<f64> {
-    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
+    if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
     let len = high.len();
     if n == 0 || n > len || origin.checked_add(len).is_none() { return vec![f64::NAN; len]; }
     let hh = ind::hhv(high, n);
@@ -219,7 +219,7 @@ pub fn ttm_squeeze_on_with(
     origin: usize,
     within_band: bool,
 ) -> Vec<f64> {
-    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
+    if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
     let len = high.len();
     if n == 0 || n >= len { return vec![f64::NAN; len]; }
     let tr = ind::tr_with(high, low, close, within_band);

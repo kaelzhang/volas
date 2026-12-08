@@ -14,7 +14,7 @@ import pytest
 
 import volas
 
-from .common import BYTES_REFUSAL, MASKED_BYTES_REFUSAL
+from .common import BYTES_REFUSAL
 
 
 @pytest.mark.parametrize(
@@ -489,7 +489,7 @@ def test_numpy_string_dtype_reads_its_missing_sentinel():
 
 def test_masked_numpy_binary_array_has_no_column():
     values = np.ma.array(np.array([b"1234"], dtype=np.dtype((np.void, 4))), mask=[True])
-    with pytest.raises(TypeError, match=MASKED_BYTES_REFUSAL):
+    with pytest.raises(TypeError, match=BYTES_REFUSAL):
         volas.DataFrame({"x": values})
 
 
@@ -515,11 +515,14 @@ def test_float_protocol_overflow_is_not_a_type_mismatch(operation):
 
     col = volas.DataFrame({"x": [1.0, None]})["x"]
     value = TooLarge()
+    if operation == "logical":
+        # a float column has no bitwise operation, whatever its operand
+        with pytest.raises(TypeError, match="^bitwise operands require boolean or integer dtype$"):
+            col & value
+        return
     with pytest.raises(OverflowError, match="numeric value is out of range"):
         if operation == "fill":
             col.fillna(value)
-        elif operation == "logical":
-            col & value
         elif operation == "arithmetic":
             col + value
         else:

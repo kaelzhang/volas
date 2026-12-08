@@ -236,7 +236,7 @@ fn warmup_wide<const S: usize, const WEIGHTED: bool>(
             stages[0][i] = mean;
         } else {
             let step = |prev, x| ema::<WEIGHTED, true>(prev, x, k);
-            let (_, seeded) = kernels::cascade_warmup::<S>(input, period, false, step)
+            let (_, seeded) = kernels::cascade_warmup_f64::<S>(input, period, false, step)
                 .expect("complete cascade seed");
             for (stage, value) in stages.iter_mut().zip(seeded) {
                 stage[i] = value;

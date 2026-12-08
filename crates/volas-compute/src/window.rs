@@ -14,14 +14,17 @@ mod order;
 mod pair;
 mod params;
 mod range;
+pub(crate) mod scratch;
 mod ewm;
 pub use ewm::{EwmMetric, ewm_corr, ewm_cov, ewm_mean, ewm_std, ewm_sum, ewm_var};
 pub use operation::{WindowMetric, WindowRequest};
 pub use params::{validate_alpha, validate_quantile, validate_rank, validate_window, WindowError};
+pub use scratch::F64WindowPlan;
 use params::validate_pair;
 
 use volas_numeric::exact::Center;
-use volas_numeric::exact::{comoment, square_terms, Csum};
+use volas_numeric::exact::{try_comoment, square_terms, Csum};
+use volas_numeric::{SpillBudget, SpillExhausted};
 use std::collections::HashMap;
 
 /// The trailing window over `i`: `[start, i]`.
@@ -98,15 +101,17 @@ pub fn count(
 /// or `read` signals a doubted window (`None`), control hands off once to `finish`
 /// (`volas_numeric::window`), which completes the remaining rows in amortized `O(n)`.
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn present_sums_at<const K: usize>(
     data: &[f64],
     window: usize,
     min_periods: usize,
     terms: impl Fn(f64) -> [f64; K],
-    mut read: impl FnMut(usize, &[Csum; K], usize) -> Option<f64>,
-    finish: impl FnOnce(usize, &mut Vec<f64>),
+    mut read: impl FnMut(usize, &[Csum; K], usize) -> Result<Option<f64>, SpillExhausted>,
+    finish: impl FnOnce(usize, &mut Vec<f64>) -> Result<(), SpillExhausted>,
     mut out: Vec<f64>,
-) -> Vec<f64> {
+    budget: Option<&SpillBudget>,
+) -> Result<Vec<f64>, SpillExhausted> {
     let rolling = window != usize::MAX;
     let mut sums = [Csum::default(); K];
     let mut count = 0usize;
@@ -129,43 +134,47 @@ fn present_sums_at<const K: usize>(
         }
         if !sums.iter().all(Csum::is_exact) {
             let rows = &data[win_start(i, window)..=i];
-            sums = Csum::of_rows(rows.iter().filter(|&&x| !crate::missing::is_missing(x)).map(|&x| terms(x)));
+            sums = Csum::try_of_rows(rows.iter().filter(|&&x| !crate::missing::is_missing(x)).map(|&x| terms(x)), budget)?;
             if !sums.iter().all(Csum::is_exact) {
-                finish(i, &mut out);
-                return out;
+                finish(i, &mut out)?;
+                return Ok(out);
             }
         }
         if count >= min_periods {
-            match read(i, &sums, count) {
+            match read(i, &sums, count)? {
                 Some(v) => out.push(v),
                 None => {
-                    finish(i, &mut out);
-                    return out;
+                    finish(i, &mut out)?;
+                    return Ok(out);
                 }
             }
         } else {
             out.push(f64::NAN);
         }
     }
-    out
+    Ok(out)
 }
 
 /// Rolling / expanding sum of the present values (pandas `sum`): the exact sum of the
 /// finite ones; missing inputs are skipped.
 pub fn sum(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
-    Ok(sum_into(data, window, min_periods, Vec::with_capacity(data.len())))
+    Ok(sum_into(data, window, min_periods, Vec::with_capacity(data.len()), None)
+        .expect("ordinary window expansion can grow"))
 }
 
-fn sum_into(data: &[f64], window: usize, min_periods: usize, out: Vec<f64>) -> Vec<f64> {
+fn sum_into(
+    data: &[f64], window: usize, min_periods: usize, out: Vec<f64>, budget: Option<&SpillBudget>,
+) -> Result<Vec<f64>, SpillExhausted> {
     present_sums_at(
         data,
         window,
         min_periods,
         |x| [x],
-        |_, [s], _| Some(s.value()),
-        |start, out| range::finish_sum(data, window, min_periods, start, out),
+        |_, [s], _| Ok(Some(s.value())),
+        |start, out| range::finish_sum(data, window, min_periods, start, out, budget),
         out,
+        budget,
     )
 }
 
@@ -173,11 +182,14 @@ fn sum_into(data: &[f64], window: usize, min_periods: usize, out: Vec<f64>) -> V
 /// the count ([`Csum::mean`] — a flat window has its value as mean).
 pub fn mean(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
-    Ok(mean_into(data, window, min_periods, Vec::with_capacity(data.len())))
+    Ok(mean_into(data, window, min_periods, Vec::with_capacity(data.len()), None)
+        .expect("ordinary window expansion can grow"))
 }
 
 volas_numeric::fma_dispatch! {
-fn mean_into(data: &[f64], window: usize, min_periods: usize, out: Vec<f64>) -> Vec<f64> {
+fn mean_into(
+    data: &[f64], window: usize, min_periods: usize, out: Vec<f64>, budget: Option<&SpillBudget>,
+) -> Result<Vec<f64>, SpillExhausted> {
     present_sums_at(
         data,
         window,
@@ -186,10 +198,11 @@ fn mean_into(data: &[f64], window: usize, min_periods: usize, out: Vec<f64>) -> 
         |_, [s], n| {
             let mean = s.mean(n as f64);
             // present rows are finite: only a sum past the f64 range reads non-finite
-            mean.is_finite().then_some(mean)
+            Ok(mean.is_finite().then_some(mean))
         },
-        |start, out| range::finish_mean(data, window, min_periods, start, out),
+        |start, out| range::finish_mean(data, window, min_periods, start, out, budget),
         out,
+        budget,
     )
 }
 }
@@ -258,22 +271,29 @@ fn is_constant(b: &[f64]) -> bool {
 }
 
 /// The window mean including its quotient residual, in the rows' binary units.
+#[cfg(test)]
 #[inline(always)]
 fn window_center(rows: &[f64]) -> Center {
-    Center::from_sum(Csum::of(rows.iter().copied()).words(), rows.len() as f64)
+    try_window_center(rows, None).expect("ordinary window expansion can grow")
+}
+
+#[inline(always)]
+fn try_window_center(rows: &[f64], budget: Option<&SpillBudget>) -> Result<Center, SpillExhausted> {
+    let sum = Csum::try_of(rows.iter().copied(), budget)?;
+    Ok(Center::from_sum(sum.words(), rows.len() as f64))
 }
 
 /// The same exact formula reads both the running sums and recovered rows.
 #[inline(always)]
-fn variance_moment(sums: &[Csum; 3], n: usize) -> f64 {
+fn variance_moment(sums: &[Csum; 3], n: usize, budget: Option<&SpillBudget>) -> Result<f64, SpillExhausted> {
     let sum = sums[0].words();
-    comoment(n as f64, sum, sum, &sums[1..])
+    try_comoment(n as f64, sum, sum, &sums[1..], budget)
 }
 
 volas_numeric::fma_dispatch! {
 /// The variance with `ddof` degrees of freedom of each window's present values, from
 /// their exact sums `[Σx, Σx²]` ([`square_terms`]): `(n·Σx² − (Σx)²) / (n·(n − ddof))`
-/// by [`comoment`] — within an ulp or two of the exact variance however the window's
+/// by [`volas_numeric::exact::comoment`] — within an ulp or two of the exact variance however the window's
 /// level dwarfs its spread, exactly zero for a constant window, NaN when the window
 /// holds no more than `ddof` values. A function of the window's values alone (no shift
 /// by an absolute position: this API is a stateless snapshot). Amortized `O(n)` across
@@ -283,7 +303,11 @@ volas_numeric::fma_dispatch! {
 /// sums ([`volas_numeric::window`]), rebuilding at most once per window length
 /// (doubling segments for expanding windows). `read(variance, count)` is the statistic,
 /// of degree `degree` in the data (2 a variance, 1 a standard deviation or error).
-fn present_var(data: &[f64], window: usize, min_periods: usize, ddof: usize, degree: u8, read: impl Fn(f64, usize) -> f64, out: Vec<f64>) -> Vec<f64> {
+#[allow(clippy::too_many_arguments)]
+fn present_var(
+    data: &[f64], window: usize, min_periods: usize, ddof: usize, degree: u8,
+    read: impl Fn(f64, usize) -> f64, out: Vec<f64>, budget: Option<&SpillBudget>,
+) -> Result<Vec<f64>, SpillExhausted> {
     let mut run = volas_numeric::window::FlatRun::default();
     present_sums_at(
         data,
@@ -292,23 +316,24 @@ fn present_var(data: &[f64], window: usize, min_periods: usize, ddof: usize, deg
         square_terms,
         |i, sums, n| {
             if n <= ddof {
-                return Some(f64::NAN);
+                return Ok(Some(f64::NAN));
             }
             let nf = n as f64;
             let s = sums[0].words();
-            let moment = variance_moment(sums, n);
+            let moment = variance_moment(sums, n, budget)?;
             // Present rows are finite: a moment that is not a trusted number is an
             // overflowed or underflowed sum, or a constant window — never rounding noise.
             if !volas_numeric::ieee::trusted(moment) {
                 if moment.is_finite() && range::is_constant_window(data, window, i, s.0 / nf, &mut run) {
-                    return Some(read(0.0, n));
+                    return Ok(Some(read(0.0, n)));
                 }
-                return None;
+                return Ok(None);
             }
-            Some(read(moment / (nf * (n - ddof) as f64), n))
+            Ok(Some(read(moment / (nf * (n - ddof) as f64), n)))
         },
-        |start, out| range::finish_var(data, window, min_periods, (ddof, degree), start, &read, out),
+        |start, out| range::finish_var(data, window, min_periods, (ddof, degree), start, &read, out, budget),
         out,
+        budget,
     )
 }
 }
@@ -316,19 +341,22 @@ fn present_var(data: &[f64], window: usize, min_periods: usize, ddof: usize, deg
 /// Rolling / expanding sample variance (pandas `var`, default ddof=1).
 pub fn var(data: &[f64], window: usize, min_periods: usize, ddof: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
-    Ok(present_var(data, window, min_periods, ddof, 2, |v, _| v, Vec::with_capacity(data.len())))
+    Ok(present_var(data, window, min_periods, ddof, 2, |v, _| v, Vec::with_capacity(data.len()), None)
+        .expect("ordinary window expansion can grow"))
 }
 
 /// Rolling / expanding standard deviation (pandas `std`).
 pub fn std(data: &[f64], window: usize, min_periods: usize, ddof: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
-    Ok(present_var(data, window, min_periods, ddof, 1, |v, _| v.sqrt(), Vec::with_capacity(data.len())))
+    Ok(present_var(data, window, min_periods, ddof, 1, |v, _| v.sqrt(), Vec::with_capacity(data.len()), None)
+        .expect("ordinary window expansion can grow"))
 }
 
 /// Standard error of the mean (pandas `sem`): `std(ddof) / sqrt(count)`.
 pub fn sem(data: &[f64], window: usize, min_periods: usize, ddof: usize) -> Result<Vec<f64>, WindowError> {
     validate_window(window, min_periods)?;
-    Ok(present_var(data, window, min_periods, ddof, 1, |v, n| (v / n as f64).sqrt(), Vec::with_capacity(data.len())))
+    Ok(present_var(data, window, min_periods, ddof, 1, |v, n| (v / n as f64).sqrt(), Vec::with_capacity(data.len()), None)
+        .expect("ordinary window expansion can grow"))
 }
 
 /// Mean absolute deviation about the window mean (TradingView `ta.dev`):
@@ -340,43 +368,91 @@ pub fn dev(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>, 
 }
 
 #[inline(always)]
-fn abs_dev(rows: &[f64]) -> f64 {
+fn abs_dev(rows: &[f64], budget: Option<&SpillBudget>) -> Result<f64, SpillExhausted> {
     let count = rows.len() as f64;
-    let total = Csum::of(rows.iter().copied());
+    let total = Csum::try_of(rows.iter().copied(), budget)?;
     if !total.is_exact() {
-        return range::abs_dev_of(rows);
+        return range::abs_dev_of(rows, budget);
     }
     let center = Center::from_sum(total.words(), count);
-    checked_absolute_deviations(rows.iter().copied(), center)
-        .map_or_else(|| range::abs_dev_of(rows), |s| s.mean(count))
+    match certified_absolute_deviations(rows.iter().copied(), center, Some(total), budget)? {
+        Some(sum) => Ok(sum.mean(count)),
+        None => range::abs_dev_of(rows, budget),
+    }
 }
 
-/// Sum absolute deviations from a two-word mean. Carry both subtraction
-/// residuals and reject bounds that can affect the final rounded mean.
+/// Sum deviations only when the supplied center certifies the rounded quotient.
 pub(crate) fn checked_absolute_deviations(
     values: impl Iterator<Item = f64>,
     center: Center,
 ) -> Option<Csum> {
+    certified_absolute_deviations(values, center, None, None).expect("ordinary expansion can grow")
+}
+
+volas_numeric::fma_dispatch! {
+#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
+fn certified_absolute_deviations(
+    values: impl Iterator<Item = f64>, center: Center, total: Option<Csum>, budget: Option<&SpillBudget>,
+) -> Result<Option<Csum>, SpillExhausted> {
     use volas_numeric::ieee::two_diff;
+    use volas_numeric::wide::{Wide, WideExpansion};
 
     let mut sum = Csum::default();
+    let mut input = total.unwrap_or_default();
     let mut count = 0usize;
     for value in values {
+        if total.is_none() {
+            input.add(value);
+        }
         let (diff, err) = two_diff(value, center.high());
         let (deviation, tail) = two_diff(diff, center.low());
         let (deviation, residual) = two_diff(deviation, -err);
-        let sign = 1.0_f64.copysign(if deviation == 0.0 { tail + residual } else { deviation });
-        sum.add(sign * deviation);
-        sum.add(sign * residual);
-        sum.add(sign * tail);
+        let mut delta = Csum::from_parts(deviation, residual, true);
+        delta.add(tail);
+        if !delta.is_exact() || !delta.is_finite() {
+            return Ok(None);
+        }
+        let sign = 1.0_f64.copysign(delta.value());
+        let (high, low) = delta.words();
+        sum.add(sign * high);
+        sum.add(sign * low);
         count += 1;
     }
-    let total = sum.value();
-    // The remaining rounding of the center's low word contributes at most
-    // one ulp of that word per term, by the Lipschitz bound for |x - center|.
-    let bound = (center.low().abs().next_up() - center.low().abs()) * count as f64;
-    (sum.is_exact() && total.is_normal() && bound <= (total.next_up() - total) * 0.125)
-        .then_some(sum)
+    if count == 0 || !sum.is_exact() || !sum.is_finite() || !input.is_exact() || !input.is_finite() {
+        return Ok(None);
+    }
+    // An exact sum of nonnegative terms is zero only when every row equals
+    // the supplied center, which is then also the exact mean.
+    if sum.value() == 0.0 {
+        return Ok(Some(sum));
+    }
+
+    // Each |x - center| changes by at most the center error. Multiplying
+    // that error by the count gives the residual of the exact input sum.
+    let count = count as f64;
+    let (high, low) = input.words();
+    let mut error = WideExpansion::with_budget(budget);
+    error.try_add_f64(high)?;
+    error.try_add_f64(low)?;
+    for word in [center.high(), center.low()] {
+        error.try_add_float_product(Wide::of(word), Wide::of(-count))?;
+    }
+    // Form the endpoints exactly and round each quotient once. The true MAD
+    // is nonnegative, so a negative lower endpoint can be clipped to zero.
+    let (high, low) = sum.words();
+    let mut upper = WideExpansion::with_budget(budget);
+    upper.try_add_f64(high)?;
+    upper.try_add_f64(low)?;
+    let mut lower = upper.try_clone()?;
+    let sign = if error.is_negative() { -1.0 } else { 1.0 };
+    lower.try_add_signed_sum(&error, -sign)?;
+    upper.try_add_signed_sum(&error, sign)?;
+    let divisor = Wide::of(count);
+    let lo = lower.try_divided_by_wide(divisor)?.max(0.0);
+    let hi = upper.try_divided_by_wide(divisor)?;
+    let rounded = sum.mean(count);
+    Ok((lo.to_bits() == hi.to_bits() && lo.to_bits() == rounded.to_bits()).then_some(sum))
+}
 }
 
 /// Rolling mode (TradingView `ta.mode`): the most frequent present value; ties
@@ -403,7 +479,7 @@ pub fn kurt(data: &[f64], window: usize, min_periods: usize) -> Result<Vec<f64>,
 // --- order statistics ----------------------------------------------------------
 
 /// `q`-quantile of a SORTED buffer under a pandas interpolation mode.
-fn sorted_quantile(sorted: &order::Order, q: f64, interpolation: &str) -> f64 {
+fn sorted_quantile(sorted: &order::Order<'_>, q: f64, interpolation: &str) -> f64 {
     let n = sorted.len();
     let pos = q * (n - 1) as f64;
     let (lo, hi) = (pos.floor() as usize, pos.ceil() as usize);
@@ -494,7 +570,7 @@ pub fn rank_padded(
     }))
 }
 
-fn rank_value(s: &order::Order, x: f64, method: &str, ascending: bool, pct: bool) -> f64 {
+fn rank_value(s: &order::Order<'_>, x: f64, method: &str, ascending: bool, pct: bool) -> f64 {
     if crate::missing::is_missing(x) {
         return f64::NAN;
     }

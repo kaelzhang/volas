@@ -187,9 +187,13 @@ def test_zero_dim_numeric_subclass_arithmetic_compare_logic_fill_and_replace(
     assert (df == v)["x"].to_list() == [True, False]
     assert s.between(v, base_values[0]).to_list() == [True, False]
 
-    # Logical op with truthy numeric 0-d subclass
+    # Bitwise admission uses the stored dtype of the 0-d subclass.
     flags = DataFrame({"b": [True, False]})["b"]
-    assert (flags & v).to_list() == [True, False]
+    if is_float:
+        with pytest.raises(TypeError, match="^bitwise operands require boolean or integer dtype$"):
+            flags & v
+    else:
+        assert (flags & v).to_list() == [True, False]
 
     # fillna / where / mask on Series and DataFrame
     with_hole = DataFrame({"x": [base_values[1], None]})

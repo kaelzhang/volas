@@ -88,7 +88,7 @@ pub fn asi(open: &[f64], high: &[f64], low: &[f64], close: &[f64], t: f64) -> Ve
 
 /// Calculate ASI and publish the requested continuation states from the same fold.
 pub fn asi_pass(open: &[f64], high: &[f64], low: &[f64], close: &[f64], t: f64, states: &mut impl StateSink) -> Vec<f64> {
-    if !crate::raw::indicators::same_len(&[open, high, low, close]) { return Vec::new(); }
+    if !crate::missing::same_len(&[open, high, low, close]) { return Vec::new(); }
     asi_totals(open, high, low, close, t, states).0
 }
 
@@ -180,7 +180,7 @@ pub fn asi_final_state(
     close: &[f64],
     t: f64,
 ) -> Option<Vec<f64>> {
-    if !crate::raw::indicators::same_len(&[open, high, low, close]) { return None; }
+    if !crate::missing::same_len(&[open, high, low, close]) { return None; }
     let n = close.len();
     if n == 0 {
         return None;
@@ -213,7 +213,7 @@ pub fn asi_resume(
     state: &[f64; 4],
     out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if from == 0 || from > close.len() || !crate::raw::indicators::same_len(&[open, high, low, close]) {
+    if from == 0 || from > close.len() || !crate::missing::same_len(&[open, high, low, close]) {
         return None;
     }
     let [value, power, mut pc, mut po] = asi_decode::<false>(state)?;
@@ -240,7 +240,7 @@ pub fn asi_resume_one(
     next: &mut [f64],
 ) -> Option<f64> {
     if row == 0 || next.len() != 4 || row >= close.len()
-        || !crate::raw::indicators::same_len(&[open, high, low, close]) {
+        || !crate::missing::same_len(&[open, high, low, close]) {
         return None;
     }
     let [value, power, pc, po] = asi_decode::<false>(state)?;

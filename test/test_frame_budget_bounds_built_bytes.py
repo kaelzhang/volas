@@ -27,6 +27,7 @@ from pathlib import Path
 
 import pytest
 
+from test.input_admission_fixtures import UNREADABLE
 from test.test_string_materialization_admission import _child_rss_bytes, _host_memory_bytes
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -163,9 +164,19 @@ def test_a_pandas_object_series_given_longer_strings_after_admission_is_refused(
     assert outcome(setup) == changed('array-like', text_bytes(1), text_bytes(2))
 
 
-def test_a_pandas_python_string_series_given_longer_strings_after_admission_is_refused():
+def test_a_pandas_python_string_series_is_read_from_its_backing_when_built():
+    # a `string[python]` Series is planned from its dtype and length; its private cells
+    # are read only when its column is built — the rows planned, the text they then hold
+    # copied within what the frame leaves the column
     setup = 'col = pd.Series(["a"] * n, dtype="string[python]")\ndef change(): col.iloc[:] = "bb"'
-    assert outcome(setup) == changed('pandas Series', text_bytes(1), text_bytes(2))
+    assert outcome(setup, after='print(df["a"].to_list())') == \
+        "built 6 {'a': 'str'}\n['bb', 'bb', 'bb', 'bb', 'bb', 'bb']"
+    filler_rows = (_host_memory_bytes() - SPARE) // 8
+    left = _host_memory_bytes() - 8 * filler_rows
+    setup = BUDGET.format(filler_rows=filler_rows, setup='col = pd.Series(["x" * 1000] * n, dtype="string[python]")')
+    assert outcome(setup, 'volas.DataFrame({"a": col, "b": filler})') == (
+        f"MemoryError: cannot reserve {N} str values: {text_bytes(1000)} bytes exceed the {left} bytes "
+        "the frame's other inputs leave of the host's physical memory")
 
 
 LONGER = '''
@@ -196,8 +207,14 @@ def change(): pass
 @pytest.mark.parametrize('dtype', ['object', 'string[python]'])
 def test_a_pandas_frame_column_whose_strings_outgrow_their_cells_is_refused(dtype):
     setup = LONGER.format(dtype=dtype)
-    assert outcome(setup, 'volas.DataFrame.from_pandas(frame)') == \
-        changed('pandas Series', text_bytes(1), text_bytes(2))
+    if dtype == 'object':
+        assert outcome(setup, 'volas.DataFrame.from_pandas(frame)') == \
+            changed('pandas Series', text_bytes(1), text_bytes(2))
+    else:
+        # a `string[python]` column is read from the backing its build checks, never from
+        # an override of its public conversion: its original rows and values
+        assert outcome(setup, 'volas.DataFrame.from_pandas(frame)', after='print(df["a"].to_list())') == \
+            "built 6 {'a': 'str'}\n['a', 'a', 'a', 'a', 'a', 'a']"
 
 
 @pytest.mark.parametrize('setup', [
@@ -235,13 +252,13 @@ def test_unchanged_pandas_string_columns_are_built_from_pandas():
 
 # -- text a conversion makes: within what the frame's budget leaves the column -------------
 
-# A zero-stride float64 column declaring all but `SPARE` bytes of the host's memory is
-# admitted (no memory backs it) and leaves the string column before it that much room; it
-# is never built: the string column is refused first.
+# A float64 filler declaring all but `SPARE` bytes of the host's memory is admitted (no
+# memory backs it, and no read of it succeeds) and leaves the string column before it
+# that much room; it is never built: the string column is refused first.
 SPARE = 1000
 
-BUDGET = '''
-filler = np.broadcast_to(np.float64(0), ({filler_rows},))
+BUDGET = UNREADABLE + '''
+filler = Unreadable({filler_rows})
 {setup}
 def change(): pass
 '''

@@ -1,143 +1,172 @@
-//! Expansion storage: common sums stay inline; precision is never capacity-bound.
-use std::cell::Cell;
-use std::collections::TryReserveError;
-use std::num::NonZeroU64;
-use std::ops::{Deref, DerefMut};
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+//! Inline and heap storage shared by exact floating-point expansions.
+mod budget;
 
-use crate::wide::WideSum;
+use std::collections::TryReserveError;
+use std::ops::{Deref, DerefMut};
+
+pub use budget::{SpillBudget, SpillExhausted};
+pub(crate) use budget::{ordinary, try_box};
 
 pub(crate) const INLINE: usize = 16;
 
 #[derive(Debug)]
-pub(crate) struct Partials<T = f64> {
+pub(crate) struct Partials<'a, T = f64> {
     inline: [T; INLINE],
     len: usize,
     spill: Option<Vec<T>>,
-    spill_scope: Option<NonZeroU64>,
+    budget: Option<&'a SpillBudget>,
 }
 
-impl<T: Copy + Default> Default for Partials<T> {
+impl<T: Copy + Default> Default for Partials<'_, T> {
     fn default() -> Self {
-        Self {
-            inline: [T::default(); INLINE],
-            len: 0,
-            spill: None,
-            spill_scope: None,
-        }
+        Self::new(None)
     }
 }
 
-impl<T> Deref for Partials<T> {
+impl<T> Deref for Partials<'_, T> {
     type Target = [T];
+
     #[inline]
     fn deref(&self) -> &[T] {
         match &self.spill {
-            Some(v) => v,
+            Some(words) => words,
             None => &self.inline[..self.len],
         }
     }
 }
 
-impl<T> DerefMut for Partials<T> {
+impl<T> DerefMut for Partials<'_, T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut [T] {
         match &mut self.spill {
-            Some(v) => v,
+            Some(words) => words,
             None => &mut self.inline[..self.len],
         }
     }
 }
 
-impl<T: Copy> Clone for Partials<T> {
+impl<T: Copy> Clone for Partials<'static, T> {
     fn clone(&self) -> Self {
-        let mut copy = Self {
-            inline: self.inline,
-            len: self.len,
-            spill: None,
-            spill_scope: None,
-        };
+        ordinary(self.try_clone())
+    }
+}
+
+impl<T> Drop for Partials<'_, T> {
+    fn drop(&mut self) {
+        if let (Some(budget), Some(words)) = (self.budget, self.spill.take()) {
+            let bytes = spill_bytes::<T>(words.capacity());
+            drop(words);
+            budget.release(bytes);
+        }
+    }
+}
+
+fn spill_bytes<T>(capacity: usize) -> u128 {
+    capacity as u128 * size_of::<T>() as u128
+}
+
+impl<'a, T: Copy + Default> Partials<'a, T> {
+    pub(crate) fn new(budget: Option<&'a SpillBudget>) -> Self {
+        Self { inline: [T::default(); INLINE], len: 0, spill: None, budget }
+    }
+}
+
+impl<'a, T: Copy> Partials<'a, T> {
+    pub(crate) fn try_clone(&self) -> Result<Self, SpillExhausted> {
+        self.try_clone_in(self.budget)
+    }
+
+    pub(crate) fn try_clone_in<'b>(&self, budget: Option<&'b SpillBudget>) -> Result<Partials<'b, T>, SpillExhausted> {
+        let mut copy = Partials { inline: self.inline, len: self.len, spill: None, budget };
         if let Some(words) = &self.spill {
-            if ACTIVE.with(Cell::get).is_none() {
-                copy.spill = Some(words.clone());
-            } else {
-                let (mut spill, owner) = allocate_spill(words.len()).unwrap_or_else(spill_refused);
-                spill.extend_from_slice(words);
-                copy.spill = Some(spill);
-                copy.spill_scope = owner;
+            let mut spill = copy.allocate(words.len())?;
+            spill.extend_from_slice(words);
+            copy.spill = Some(spill);
+        }
+        Ok(copy)
+    }
+
+    pub(crate) fn budget(&self) -> Option<&'a SpillBudget> {
+        self.budget
+    }
+
+    fn allocate(&self, capacity: usize) -> Result<Vec<T>, SpillExhausted> {
+        let mut words = Vec::new();
+        let bytes = spill_bytes::<T>(capacity);
+        if let Some(budget) = self.budget {
+            budget.charge(bytes)?;
+        }
+        if words.try_reserve_exact(capacity).is_err() {
+            if let Some(budget) = self.budget {
+                budget.release(bytes);
+            }
+            return Err(SpillExhausted);
+        }
+        // The standard Vec allocator reports the requested capacity for
+        // try_reserve_exact. Also handle any excess before publishing the buffer.
+        if let Some(budget) = self.budget {
+            let extra = spill_bytes::<T>(words.capacity()).saturating_sub(bytes);
+            if let Err(error) = budget.charge(extra) {
+                drop(words);
+                budget.release(bytes);
+                return Err(error);
             }
         }
-        copy
+        Ok(words)
     }
-}
 
-impl<T> Drop for Partials<T> {
-    fn drop(&mut self) {
-        if let Some(words) = &self.spill {
-            release(self.spill_scope, words.capacity() as u128 * size_of::<T>() as u128);
+    pub(crate) fn capacity(&self) -> usize {
+        self.spill.as_ref().map_or(INLINE, Vec::capacity)
+    }
+
+    pub(crate) fn try_grow_to(&mut self, len: usize) -> Result<(), SpillExhausted> {
+        if len <= self.capacity() {
+            return Ok(());
         }
-    }
-}
-
-impl<T: Copy> Partials<T> {
-    pub(crate) fn try_reserve(&mut self, capacity: usize) -> Result<(), TryReserveError> {
-        let current = self.spill.as_ref().map_or(INLINE, Vec::capacity);
-        if capacity > current {
-            self.reserve_spill(capacity)?;
+        let capacity = len.checked_next_power_of_two().ok_or(SpillExhausted)?.max(INLINE * 2);
+        if self.budget.is_none() {
+            if let Some(words) = &mut self.spill {
+                return words.try_reserve_exact(capacity - words.len()).map_err(|_| SpillExhausted);
+            }
+        }
+        let mut words = self.allocate(capacity)?;
+        words.extend_from_slice(self);
+        if let Some(old) = self.spill.replace(words) {
+            let bytes = spill_bytes::<T>(old.capacity());
+            drop(old);
+            if let Some(budget) = self.budget {
+                budget.release(bytes);
+            }
         }
         Ok(())
     }
 
-    #[cold]
-    fn reserve_spill(&mut self, capacity: usize) -> Result<(), TryReserveError> {
-        let scope = ACTIVE.with(Cell::get);
-        if scope.is_none() && self.spill_scope.is_none() {
-            if let Some(words) = &mut self.spill {
-                return words.try_reserve_exact(capacity - words.len());
-            }
-            let mut words = Vec::new();
-            words.try_reserve_exact(capacity)?;
-            words.extend_from_slice(&self.inline[..self.len]);
-            self.spill = Some(words);
-            return Ok(());
+    pub(crate) fn try_replace(&mut self, values: &[T]) -> Result<(), SpillExhausted> {
+        self.try_grow_to(values.len())?;
+        self.clear();
+        if let Some(words) = &mut self.spill {
+            words.extend_from_slice(values);
+        } else {
+            self.inline[..values.len()].copy_from_slice(values);
         }
-
-        let (mut words, owner) = allocate_spill(capacity)?;
-        words.extend_from_slice(self);
-        if let Some(old) = self.spill.replace(words) {
-            release(self.spill_scope, old.capacity() as u128 * size_of::<T>() as u128);
-        }
-        self.spill_scope = owner;
+        self.len = values.len();
         Ok(())
     }
 
     #[inline]
-    pub(crate) fn push(&mut self, x: T) {
+    pub(crate) fn push_reserved(&mut self, x: T) {
         if let Some(words) = &mut self.spill {
-            if words.len() == words.capacity() && ACTIVE.with(Cell::get).is_some() {
-                let capacity = (words.len() + 1).next_power_of_two().max(INLINE * 2);
-                self.reserve_spill(capacity).unwrap_or_else(spill_refused);
-            }
-            self.spill.as_mut().unwrap().push(x);
-        } else if self.len < INLINE {
-            self.inline[self.len] = x;
+            words.push(x);
         } else {
-            if ACTIVE.with(Cell::get).is_some() {
-                self.reserve_spill(INLINE * 2).unwrap_or_else(spill_refused);
-            } else {
-                let mut words = Vec::with_capacity(INLINE * 2);
-                words.extend_from_slice(&self.inline);
-                self.spill = Some(words);
-            }
-            self.spill.as_mut().unwrap().push(x);
+            self.inline[self.len] = x;
         }
         self.len += 1;
     }
 
     #[inline]
     pub(crate) fn truncate(&mut self, len: usize) {
-        if let Some(v) = &mut self.spill {
-            v.truncate(len);
+        if let Some(words) = &mut self.spill {
+            words.truncate(len);
         }
         self.len = self.len.min(len);
     }
@@ -153,88 +182,56 @@ impl<T: Copy> Partials<T> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct SpillBudget {
-    id: NonZeroU64,
-    remaining: u128,
-}
-
-thread_local! {
-    static ACTIVE: Cell<Option<SpillBudget>> = const { Cell::new(None) };
-    static NEXT_SCOPE: Cell<u64> = const { Cell::new(1) };
-}
-
-// The numeric update APIs are infallible. Only allocation refusal leaves their
-// stack early, and the admitted caller receives an error without partial output.
-struct SpillExhausted;
-
-struct RestoreScope(Option<SpillBudget>);
-
-impl Drop for RestoreScope {
-    fn drop(&mut self) {
-        ACTIVE.with(|active| active.set(self.0));
+impl<T: Copy> Partials<'static, T> {
+    #[inline]
+    pub(crate) fn push(&mut self, x: T) {
+        ordinary(self.try_grow_to(self.len + 1));
+        self.push_reserved(x);
     }
-}
 
-fn allocate_spill<T>(capacity: usize) -> Result<(Vec<T>, Option<NonZeroU64>), TryReserveError> {
-    let bytes = capacity as u128 * size_of::<T>() as u128;
-    let owner = charge(bytes);
-    let mut words = Vec::new();
-    if let Err(error) = words.try_reserve_exact(capacity) {
-        release(owner, bytes);
-        return Err(error);
-    }
-    Ok((words, owner))
-}
-
-fn spill_refused<T>(_: TryReserveError) -> T {
-    resume_unwind(Box::new(SpillExhausted))
-}
-
-fn charge(bytes: u128) -> Option<NonZeroU64> {
-    ACTIVE.with(|active| {
-        let mut scope = active.get()?;
-        let Some(remaining) = scope.remaining.checked_sub(bytes) else {
-            resume_unwind(Box::new(SpillExhausted));
-        };
-        scope.remaining = remaining;
-        active.set(Some(scope));
-        Some(scope.id)
-    })
-}
-
-fn release(owner: Option<NonZeroU64>, bytes: u128) {
-    if let Some(owner) = owner {
-        let _ = ACTIVE.try_with(|active| {
-            if let Some(mut scope) = active.get().filter(|scope| scope.id == owner) {
-                scope.remaining += bytes;
-                active.set(Some(scope));
+    pub(crate) fn try_reserve(&mut self, capacity: usize) -> Result<(), TryReserveError> {
+        if capacity > self.capacity() {
+            if let Some(words) = &mut self.spill {
+                return words.try_reserve_exact(capacity - words.len());
             }
-        });
+            let mut words = Vec::new();
+            words.try_reserve_exact(capacity)?;
+            words.extend_from_slice(self);
+            self.spill = Some(words);
+        }
+        Ok(())
     }
 }
 
-impl WideSum {
-    /// Run a window kernel with an already admitted byte allowance for its
-    /// temporary expansion spills. Allocations and clones share the allowance,
-    /// and moving a spill charges both buffers until the copy finishes. The
-    /// kernel owns all expansions it uses and drops them before returning.
-    #[doc(hidden)]
-    pub fn with_spill_workspace<T>(bytes: u128, kernel: impl FnOnce() -> T) -> Option<T> {
-        let id = NEXT_SCOPE.with(|next| {
-            let id = next.get();
-            next.set(id.wrapping_add(1).max(1));
-            NonZeroU64::new(id).unwrap()
-        });
-        let _restore = RestoreScope(ACTIVE.with(|active| {
-            active.replace(Some(SpillBudget { id, remaining: bytes }))
-        }));
-        match catch_unwind(AssertUnwindSafe(kernel)) {
-            Ok(value) => Some(value),
-            Err(error) if error.is::<SpillExhausted>() => None,
-            Err(error) => resume_unwind(error),
+pub(crate) enum NativeGrowth {
+    Finite { retained: usize, tail: f64 },
+    Overflow { current: usize, x: f64, y: f64 },
+}
+
+#[inline]
+pub(crate) fn grow_native(
+    partials: &mut [f64],
+    mut x: f64,
+    mut retain: impl FnMut(&mut [f64], usize, f64) -> Result<(), SpillExhausted>,
+) -> Result<NativeGrowth, SpillExhausted> {
+    let mut i = 0;
+    for j in 0..partials.len() {
+        let mut y = partials[j];
+        if x.abs() < y.abs() {
+            std::mem::swap(&mut x, &mut y);
         }
+        let hi = x + y;
+        if !hi.is_finite() {
+            return Ok(NativeGrowth::Overflow { current: j, x, y });
+        }
+        let lo = y - (hi - x);
+        if lo != 0.0 {
+            retain(partials, i, lo)?;
+            i += 1;
+        }
+        x = hi;
     }
+    Ok(NativeGrowth::Finite { retained: i, tail: x })
 }
 
 #[cfg(test)]

@@ -275,7 +275,7 @@ checkpoints together before allocating those buffers. If it cannot reserve them,
 it raises `MemoryError`. A live rollover that cannot reserve its new period row
 raises `MemoryError` before it changes the forming period.
 
-See [Live cumulation](dataframe-api.md#live-cumulation--a-tf-aware-dataframe) for the API summary.
+See [Live cumulation API](#live-cumulation-api) for the API summary.
 
 ### Every bar is complete
 
@@ -518,3 +518,61 @@ same grid period. Duplicate timestamps are accepted only by `RawFineInput`,
 which keeps the last consecutive re-send before checked frame construction.
 Invalid period inputs return `VolasError::Value`; `Agg::reduce` also rejects empty
 or out-of-range row selections.
+
+## Live cumulation API
+
+For **live** streaming, give a DataFrame a `time_frame` and `append` finer bars
+into it, instead of re-cumulating the whole frame each tick. `df.cumulate(tf)`
+returns such a frame (the forming period kept live), or build one directly with
+`DataFrame(data, time_frame=..., cumulators=...)` (requires a DatetimeIndex).
+
+The frame keeps the bars of the **open period** in a small DataFrame of their own;
+its last row is their cumulation. On a tf-aware frame:
+
+- **df.append(bar)** adds the bar to the open period and **replaces the forming
+  last row** (`df.iloc[-1]`) with the period's cumulation. A bar with the same
+  timestamp as the latest fine bar replaces that bar. An earlier timestamp raises
+  `ValueError` and leaves the frame unchanged. A bar of a later period starts a new row.
+- One append of multiple fine bars commits the entire batch together. A rejected bar leaves the frame, cached directives and open period unchanged.
+- A same-period append that raises `MemoryError` also leaves them unchanged. Retrying the bar folds it once.
+- A bar of the frame's **own** time frame stamped at the period start — e.g. an
+  exchange `15m` kline pushed again and again while it forms — **replaces the
+  last row whole** while it is the only bar held in the open period.
+- **Every bar is a complete bar of the frame's data columns.** A data column a bar
+  leaves out — in any append form — is a missing value of that bar, so the period's
+  aggregate of that column is missing, exactly as a batch `cumulate` of the same bars
+  gives. Re-sending the latest fine bar with the value replaces that bar.
+- **A write is taken only where the open period follows it exactly**: a new column
+  enters the fine bars as missing (the next fold makes its forming cell missing), and
+  a new forming value over several folded fine bars raises `ValueError` — see
+  [Writing to a time-frame frame](#writing-to-a-time-frame-frame).
+- **The last constructed row is the forming bar.** `DataFrame(data,
+  time_frame=...)` makes it the first bar of the open period, so a finer bar in
+  its period folds into it rather than opening a second row with the same label.
+- **df.iloc[-1]** is the current (still-open) period — the live bar.
+- **df[directive]** / **df.exec(directive)** computes indicators over the
+  cumulated frame including the forming row — lazily, on read: an `append` only
+  marks them stale, and the next read recomputes just the tail.
+- **A derived frame of the same bars stays tf-aware.** A selection ending at the forming
+  row (`df.iloc[a:]`, `df.tail(n)`, `df.loc[t:]`) keeps the open period, so the next finer
+  bar still folds into it; a projection and `rename` (each column keeps its aggregator)
+  keep it too; `tz_localize` / `tz_convert` keep it while every bar is still a period of
+  the grid in the new zone. Any other selection of bars in time order (one ending before
+  the forming row, a mask), `astype` and `set_index` give the tf-aware frame of the resulting
+  bars (the last one forming), or a plain frame for out-of-order rows, a non-datetime index,
+  or bars off the new zone's grid (e.g. `Asia/Shanghai` day bars in `UTC`). `DataFrame(df,
+  index=...)` / `DataFrame(df, dtype=...)` re-seed under the source's `time_frame` and
+  `cumulators` (raising on an invalid index or unsupported cast dtype) unless `time_frame=`
+  is passed explicitly to build a new time-frame state from the resulting rows.
+
+The constructor checks the period grid. Callers supply each bar's timing and contents.
+
+- **A bar is labelled with its period start** — `17:00` for the `17:00`–`17:14:59`
+  `15m` bar. Shift end-labelled data first because both timestamps can fall on the grid.
+- **The last constructed row must not already contain the finer bars appended
+  after it.** A `15m` snapshot fetched at `17:09:30` followed by the `17:05` 1m
+  bar counts that minute twice. To continue an unclosed bar with finer bars,
+  build the frame with `cumulate` from the finer history — its open period then
+  holds exactly those finer bars.
+
+See [Cumulation and DatetimeIndex](#cumulation-and-datetimeindex) for details.

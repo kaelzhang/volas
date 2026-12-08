@@ -6,6 +6,8 @@
 use numpy::{Element, PyArray1, PyArrayDescr, PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray1, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 
+use volas_core::{text_cast_price, TextCastCell, TextCastPrice};
+
 use crate::array_like::NumpyKind;
 use crate::pyerr;
 
@@ -254,4 +256,45 @@ pub(crate) fn numpy_bools(v: &Bound<'_, PyAny>) -> PyResult<Option<Vec<bool>>> {
     // borrowed for reading while `_reading` lives
     let bytes = NumpyInput::<u8> { layout, _reading: None, _swapped: None };
     bytes.map("NumPy values", |b| b != 0).map(Some)
+}
+
+/// The exact text a cast to `str` writes for the values of a 1-D NumPy array of a fixed
+/// width volas reads in place ([`volas_core::text_cast_price`], the formatter the cast
+/// writes with), read where they are and holding none of the text; `None` for values
+/// read otherwise (a datetime's unit, an unsigned past int64, a float NumPy holds at
+/// another width), which keep the cast's upper bound.
+pub(crate) fn numpy_text_price(v: &Bound<'_, PyAny>) -> PyResult<Option<TextCastPrice>> {
+    fn read<T: Plain>(v: &Bound<'_, PyAny>, cell: impl Fn(T) -> TextCastCell) -> PyResult<Option<TextCastPrice>> {
+        Ok(numpy_input::<T>(v)?.map(|input| match input.values() {
+            NumpyValues::Regular(values) => text_cast_price(values.iter().map(|&x| cell(x))),
+            NumpyValues::Strided(values) => text_cast_price(values.map(cell)),
+        }))
+    }
+    type Reader = fn(&Bound<'_, PyAny>) -> PyResult<Option<TextCastPrice>>;
+    let readers: [Reader; 9] = [
+        |v| read::<f64>(v, TextCastCell::F64),
+        |v| read::<f32>(v, TextCastCell::F32),
+        |v| read::<i64>(v, TextCastCell::I64),
+        |v| read::<i32>(v, TextCastCell::I32),
+        |v| read::<i16>(v, |x| TextCastCell::I64(x.into())),
+        |v| read::<i8>(v, |x| TextCastCell::I64(x.into())),
+        |v| read::<u32>(v, |x| TextCastCell::I64(x.into())),
+        |v| read::<u16>(v, |x| TextCastCell::I64(x.into())),
+        |v| read::<u8>(v, |x| TextCastCell::I64(x.into())),
+    ];
+    for reader in readers {
+        if let Some(price) = reader(v)? {
+            return Ok(Some(price));
+        }
+    }
+    // a bool array is read by byte value, as its column reads it ([`numpy_bools`])
+    let Ok(array) = v.cast::<PyArray1<bool>>() else { return Ok(None) };
+    let _reading = array.try_readonly()?;
+    let (data, len, stride) = (array.data().cast::<u8>().cast_const(), array.len(), array.strides()[0]);
+    let layout = Layout { data, len, stride, swapped: false, regular: regular(data, len, stride) };
+    let bytes = NumpyInput::<u8> { layout, _reading: None, _swapped: None };
+    Ok(Some(match bytes.values() {
+        NumpyValues::Regular(values) => text_cast_price(values.iter().map(|&b| TextCastCell::Bool(b != 0))),
+        NumpyValues::Strided(values) => text_cast_price(values.map(|b| TextCastCell::Bool(b != 0))),
+    }))
 }

@@ -17,7 +17,7 @@ import pytest
 
 import volas
 
-from .common import BYTES_REFUSAL, COMPLEX_REFUSAL, MASKED_BYTES_REFUSAL, TIMEDELTA_REFUSAL
+from .common import BYTES_REFUSAL, COMPLEX_REFUSAL, TIMEDELTA_REFUSAL
 
 # The extremes of every width volas widens to int64: both ends and the values next to
 # zero, so a wrong sign extension, truncation or byte order shows up as a wrong number.
@@ -232,7 +232,7 @@ H = os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
     (np.zeros(2, 'm8[s]'), TIMEDELTA_REFUSAL),
     (np.zeros(2, 'S1'), BYTES_REFUSAL),
     (np.zeros(2, 'V4'), BYTES_REFUSAL),
-    (np.ma.masked_array(np.zeros(2, 'S1')), MASKED_BYTES_REFUSAL),
+    (np.ma.masked_array(np.zeros(2, 'S1')), BYTES_REFUSAL),
     (pd.Series(np.zeros(2, 'c16')), COMPLEX_REFUSAL),
     (pd.Series(np.zeros(2, 'm8[ns]')), TIMEDELTA_REFUSAL),
 ], ids=['complex', 'timedelta', 'bytes', 'void', 'masked-bytes', 'series-complex', 'series-timedelta'])

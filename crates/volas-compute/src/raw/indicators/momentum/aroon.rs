@@ -178,7 +178,7 @@ pub fn aroonosc(high: &[f64], low: &[f64], period: usize) -> Vec<f64> {
 /// Aroon Oscillator with a trusted all-finite fact for both inputs.
 pub fn aroonosc_with(high: &[f64], low: &[f64], period: usize, complete: bool) -> Vec<f64> {
     // The tracker reads its inputs unchecked: inputs of unequal length line up no row.
-    if !super::super::same_len(&[high, low]) {
+    if !crate::missing::same_len(&[high, low]) {
         return Vec::new();
     }
     let n = high.len();

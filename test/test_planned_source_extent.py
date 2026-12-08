@@ -175,8 +175,8 @@ def test_an_array_like_retyped_in_place_is_refused():
 def test_a_pandas_datetime_index_given_longer_values_is_refused():
     setup = ('col = pd.date_range("2024-01-01", periods=n)\n'
              'def change(): object.__setattr__(col, "_data", '
-             'pd.array(np.arange(N).astype("datetime64[ns]")))')
-    assert outcome(setup) == grown('array-like')
+             'pd.array(np.arange(N).astype(str(col.dtype))))')
+    assert outcome(setup) == grown('pandas Index')
 
 
 def test_a_pandas_object_index_given_longer_values_is_refused():
@@ -243,7 +243,7 @@ CONVERSIONS = [
 CONVERSION_IDS = ['datetime', 'object', 'nullable-string']
 
 
-@pytest.mark.parametrize(('conversion', 'source'), zip(CONVERSIONS, ['array-like', 'array-like', 'pandas Series']),
+@pytest.mark.parametrize(('conversion', 'source'), zip(CONVERSIONS, ['pandas Series', 'array-like', 'pandas Series']),
                          ids=CONVERSION_IDS)
 def test_a_pandas_series_column_whose_conversion_outgrows_it_is_refused(conversion, source):
     values, methods = conversion

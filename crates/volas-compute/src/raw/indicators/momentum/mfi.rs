@@ -38,7 +38,7 @@ pub fn mfi_complete(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], pe
 
 fn mfi_pass_rows<const BANDED: bool, S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
     // The flow loop reads its inputs unchecked: inputs of unequal length line up no row.
-    if !super::super::same_len(&[high, low, close, volume]) {
+    if !crate::missing::same_len(&[high, low, close, volume]) {
         return Vec::new();
     }
     let n = close.len();
@@ -376,7 +376,7 @@ pub fn mfi_state(
     period: usize,
     origin: usize,
 ) -> Option<Vec<f64>> {
-    if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return None; }
+    if !crate::missing::same_len(&[high, low, close, volume]) { return None; }
     if period == 0 { return None; }
     state_after(Slide::<2>::initial(origin), close.len(), |row, prev, next| {
         mfi_step(high, low, close, volume, period, row, prev, next)
@@ -396,7 +396,7 @@ pub fn mfi_step(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return None; }
+    if !crate::missing::same_len(&[high, low, close, volume]) { return None; }
     if period == 0 || row >= close.len() || next.len() != Slide::<2>::STATE || state.len() != next.len() {
         return None;
     }

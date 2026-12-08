@@ -87,7 +87,7 @@ fn divides_overlapping_words_left_by_opposite_product_overflows() {
         sum.add_product(1.0, small);
         sum.add_product(2.0, -1.5 * big);
         sum.add_product(3.0, big + 8.0 * small);
-        let terms = sum.wide_terms();
+        let terms = sum.try_wide_terms().unwrap();
         let divisor = &[Wide::of(6.0)];
         let estimate = quotient_estimate(terms, expansion_power(terms), divisor);
         let mut residual = Vec::new();

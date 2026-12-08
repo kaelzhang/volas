@@ -18,6 +18,7 @@ use numpy::{Element, PyArray, PyArray1, PyArray2, PyArrayDescr, PyArrayDescrMeth
 use pyo3::exceptions::{PyMemoryError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyTuple};
 
 /// Maximum dimensionality accepted by [`zeros`]. All binding exports are 1-D or 2-D.
 const MAX_NDIM: usize = 32;
@@ -81,19 +82,13 @@ pub(crate) fn admit_shape(shape: &[usize], itemsize: usize) -> PyResult<usize> {
     )))
 }
 
-/// Admit storage owned by an export before handing its shape to NumPy.
-pub(crate) fn admit_allocation(shape: &[usize], itemsize: usize) -> PyResult<usize> {
-    let cells = admit_shape(shape, itemsize)?;
-    admit_copy(cells, itemsize, "NumPy array cells")?;
-    Ok(cells)
-}
-
 /// Admit an export's copy of `cells` values of `itemsize` bytes against the host.
 pub(crate) fn admit_copy(cells: usize, itemsize: usize, role: &str) -> PyResult<()> {
     volas_core::admit_bytes(cells, cells as u128 * itemsize as u128, role).map_err(crate::pyerr)
 }
 
-/// Allocate a C-contiguous, zero-initialized NumPy array of shape `shape`.
+/// Allocate a C-contiguous, zero-initialized NumPy array of shape `shape`. The
+/// export plan that owns it admitted its bytes ([`crate::export_plan`]).
 pub(crate) fn zeros<'py, T: Element>(
     py: Python<'py>,
     shape: &[usize],
@@ -105,7 +100,7 @@ pub(crate) fn zeros<'py, T: Element>(
             shape.len()
         )));
     }
-    admit_allocation(shape, size_of::<T>())?;
+    admit_shape(shape, size_of::<T>())?;
     let mut dims = [0 as npy_intp; MAX_NDIM];
     for (dst, &dim) in dims.iter_mut().zip(shape) {
         *dst = dim as npy_intp;
@@ -113,6 +108,18 @@ pub(crate) fn zeros<'py, T: Element>(
     let ptr = raw_zeros(py, shape.len() as c_int, dims.as_mut_ptr(), T::get_dtype(py));
     // SAFETY: `PyArray_Zeros` returns a new owned `PyArrayObject` of dtype `T` or NULL.
     unsafe { owned_array(py, ptr, "NumPy failed to allocate zeroed array") }
+}
+
+/// A new C-contiguous array of `dtype` and `shape`, its cells not yet written
+/// (an object array's are `None`): `numpy.empty`, which appends a subarray
+/// dtype's axes to `shape`. The export plan that owns it admitted its bytes.
+pub(crate) fn empty<'py>(py: Python<'py>, dtype: &Bound<'py, PyArrayDescr>, shape: &[usize]) -> PyResult<Bound<'py, PyAny>> {
+    if !shape.contains(&0) {
+        admit_shape(shape, dtype.itemsize())?;
+    }
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("dtype", dtype)?;
+    py.import("numpy")?.call_method("empty", (PyTuple::new(py, shape.iter().copied())?,), Some(&kwargs))
 }
 
 /// Allocate a 1-D NumPy `object` array of length `len` and populate each slot

@@ -244,21 +244,26 @@ fn spill_grant_covers_clones_and_releases_finished_expansions() {
     let words = WideSum::INLINE_WORDS + 1;
     let initial_spill = 2 * WideSum::INLINE_WORDS * size_of::<Wide>();
     let copy = words * size_of::<Wide>();
-    let kernel = || {
-        let build = || {
-            let mut sum = WideSum::default();
+    let kernel = |bytes| -> Result<_, volas_numeric::SpillExhausted> {
+        use volas_numeric::SpillBudget;
+        use volas_numeric::wide::WideExpansion;
+
+        let budget = SpillBudget::new(bytes);
+        let build = || -> Result<_, volas_numeric::SpillExhausted> {
+            let mut sum = WideExpansion::with_budget(Some(&budget));
             for i in 0..words {
-                sum.add(Wide::new(1.0, i as i64 * 60));
+                sum.try_add(Wide::new(1.0, i as i64 * 60))?;
             }
-            sum
+            Ok(sum)
         };
         {
-            let sum = build();
-            let cloned = sum.clone();
+            let sum = build()?;
+            let cloned = sum.try_clone()?;
             assert_eq!(cloned.word_count(), words);
         }
-        build().word_count()
+        let rebuilt = build()?;
+        Ok(rebuilt.word_count())
     };
-    assert_eq!(WideSum::with_spill_workspace((initial_spill + copy - 1) as u128, kernel), None);
-    assert_eq!(WideSum::with_spill_workspace((initial_spill + copy) as u128, kernel), Some(words));
+    assert_eq!(kernel((initial_spill + copy - 1) as u128), Err(volas_numeric::SpillExhausted));
+    assert_eq!(kernel((initial_spill + copy) as u128), Ok(words));
 }

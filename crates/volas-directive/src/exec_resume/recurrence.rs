@@ -293,8 +293,18 @@ impl<C: Recurrence> LiveState for ResumeSession<C> {
         }
     }
 
-    fn seed_storage(&self, words: &[f64], storage: &mut [f64]) {
-        storage.copy_from_slice(&words[..storage.len()]);
+    fn seed_storage(&self, words: &[f64], storage: &mut [f64]) -> Option<()> {
+        let count = self.storage_len();
+        if storage.len() != count {
+            return None;
+        }
+        if count != 0 {
+            if words.len() != count {
+                return None;
+            }
+            storage.copy_from_slice(words);
+        }
+        Some(())
     }
 }
 
@@ -405,7 +415,7 @@ fn live_endpoint_bytes<C: Recurrence>(session: &ResumeSession<C>) -> u128 {
 fn place_live<C: Recurrence>(session: ResumeSession<C>, words: &[f64], workspace: &mut StateWorkspace) -> Result<StateBuffer> {
     let mut slot = None;
     StateBuffer::stage_live(&mut slot, session.storage_len(), workspace, |storage| {
-        session.seed_storage(words, storage);
+        session.seed_storage(words, storage).expect("restored continuation matches its storage");
         session
     })?;
     Ok(slot.expect("staged continuation"))

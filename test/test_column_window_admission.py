@@ -6,7 +6,7 @@ from fractions import Fraction
 
 import pytest
 
-from test.batch01_host_cap import run_capped
+from test.host_cap import run_capped
 from volas import DataFrame
 
 
@@ -99,9 +99,9 @@ for name, run in (("interpolate", gapped.interpolate), ("sqrt", positive.sqrt)):
 """
 
 
-def _check_capped(body, refusals):
+def _check_capped(body, refusals, library):
     pytest.importorskip("pyarrow")
-    code, stdout, stderr, peak, killed = run_capped(body)
+    code, stdout, stderr, peak, killed = run_capped(body, library)
     assert code == 0 and not killed, (code, stdout, stderr, peak)
     assert peak < 256 * 1024 * 1024, peak
     assert [line for line in stdout.splitlines() if line.startswith("REFUSED ")] == [
@@ -109,23 +109,23 @@ def _check_capped(body, refusals):
     ], stdout
 
 
-def test_series_selection_refuses_before_allocating_results_or_positions():
-    _check_capped(_SELECTION, ("where", "mask", "fillna", "dropna"))
+def test_series_selection_refuses_before_allocating_results_or_positions(host_cap_library):
+    _check_capped(_SELECTION, ("where", "mask", "fillna", "dropna"), host_cap_library)
 
 
-def test_frame_selection_admits_all_default_missing_results_together():
-    _check_capped(_FRAME_SELECTION, ("where", "mask"))
+def test_frame_selection_admits_all_default_missing_results_together(host_cap_library):
+    _check_capped(_FRAME_SELECTION, ("where", "mask"), host_cap_library)
 
 
-def test_window_admission_includes_order_tables_and_centered_staging():
+def test_window_admission_includes_order_tables_and_centered_staging(host_cap_library):
     _check_capped(_WINDOWS, (
         "series.median", "series.nunique", "series.rank",
         "frame.median", "frame.nunique", "frame.rank",
-    ))
+    ), host_cap_library)
 
 
-def test_series_interpolation_and_math_outputs_are_admitted():
-    _check_capped(_TRANSFORMS, ("interpolate", "sqrt"))
+def test_series_interpolation_and_math_outputs_are_admitted(host_cap_library):
+    _check_capped(_TRANSFORMS, ("interpolate", "sqrt"), host_cap_library)
 
 
 def _deviation_reference(name, values):

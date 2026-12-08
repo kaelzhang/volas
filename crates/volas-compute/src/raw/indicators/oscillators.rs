@@ -1,7 +1,7 @@
 mod rsi_pair;
 pub(crate) use rsi_pair::rsi_pair_pass;
 
-use super::stochastic::{stoch_fastk, stochrsi_fastk, stochrsi_fastk_with};
+use super::stochastic::{stochrsi_fastk, stochrsi_fastk_with};
 use volas_numeric::exact::{Accumulator, Csum};
 use crate::missing;
 use volas_numeric::algebra::fit;
@@ -82,7 +82,7 @@ fn hhv10_no_nan(data: &[f64]) -> Vec<f64> {
 /// NaN during the warm-up (no full window yet) and while the window holds a missing
 /// value. Lookback `period-1`.
 pub fn rsv(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
-    let Some(n) = super::same_len(&[high, low, close]).then_some(close.len()) else { return Vec::new() };
+    let Some(n) = crate::missing::same_len(&[high, low, close]).then_some(close.len()) else { return Vec::new() };
     let start = period.saturating_sub(1);
     if start >= n {
         return vec![f64::NAN; n];
@@ -203,8 +203,8 @@ pub fn stochrsi_resume_in(
     next.extend_from_slice(&buf[buf.len() - c..]);
     let resident = out_bytes + (buf.capacity() as u128 + next.capacity() as u128) * 8;
     let fk = match workspace {
-        Some(ref workspace) => super::try_stoch_fastk_with(&buf, &buf, &buf, fastk_period, false, workspace.clone(), resident)?,
-        None => stoch_fastk(&buf, &buf, &buf, fastk_period),
+        Some(ref workspace) => super::try_stochrsi_from_rsi(&buf, fastk_period, workspace.clone(), resident)?,
+        None => super::stochrsi_from_rsi(&buf, fastk_period),
     };
     drop(buf);
     let resident = (fk.capacity() as u128 + next.capacity() as u128) * 8;

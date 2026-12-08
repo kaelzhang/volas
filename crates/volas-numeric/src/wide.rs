@@ -7,9 +7,10 @@ mod tests;
 use std::cmp::Ordering;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
-use crate::exact::{Compensated, Exact};
+use crate::exact::{Compensated, Exact, ExactExpansion};
 use crate::ieee::{mean_of_words, shift, shift_wide_exp, two_sum, unbiased_exponent};
-use crate::partials::{self, Partials};
+use crate::partials::{self, Partials, ordinary};
+use crate::{SpillBudget, SpillExhausted};
 
 /// Maximum absolute binary exponent encoded in a two-word `[significand, power]`
 /// state (`2^40`), exact in `f64` with headroom for caller direction offsets.
@@ -364,10 +365,31 @@ impl Compensated for Wide {
 /// Exact sum of signed products with separate binary exponents. Adding the
 /// negative of an observation removes its terms even after a larger term has
 /// passed through the sum. Common expansions stay in inline storage.
-#[derive(Clone, Debug, Default)]
-pub struct WideSum(Partials<Wide>);
+pub type WideSum = WideExpansion<'static>;
 
-impl WideSum {
+/// Exact wide expansion whose heap storage can borrow a request allowance.
+#[derive(Debug, Default)]
+pub struct WideExpansion<'a>(Partials<'a, Wide>);
+
+impl Clone for WideSum {
+    fn clone(&self) -> Self {
+        ordinary(self.try_clone())
+    }
+}
+
+impl<'a> WideExpansion<'a> {
+    pub fn with_budget(budget: Option<&'a SpillBudget>) -> Self {
+        Self(Partials::new(budget))
+    }
+
+    pub(crate) fn budget(&self) -> Option<&'a SpillBudget> {
+        self.0.budget()
+    }
+
+    pub fn try_clone(&self) -> Result<Self, SpillExhausted> {
+        Ok(Self(self.0.try_clone()?))
+    }
+
     /// Inline word capacity of an expansion; sliding polynomial reads stay on
     /// the O(1) path while every sum stays at or below this bound.
     pub const INLINE_WORDS: usize = partials::INLINE;
@@ -380,27 +402,6 @@ impl WideSum {
 
     pub(crate) fn words_slice(&self) -> &[Wide] {
         &self.0
-    }
-
-    pub(crate) fn try_reserve(&mut self, terms: usize) -> Result<(), std::collections::TryReserveError> {
-        self.0.try_reserve(terms)
-    }
-
-    pub(crate) fn restore_words(&mut self, words: &[Wide]) {
-        self.0.clear();
-        for &word in words {
-            self.0.push(word);
-        }
-    }
-
-    pub fn from_wide(value: Wide) -> Self {
-        let mut sum = Self::default();
-        sum.add(value);
-        sum
-    }
-
-    pub fn of(value: f64) -> Self {
-        Self::from_wide(Wide::of(value))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -427,6 +428,147 @@ impl WideSum {
         self.0.last().map_or(0.0, |word| 1.0_f64.copysign(word.significand))
     }
 
+    #[inline]
+    pub fn try_add(&mut self, value: Wide) -> Result<(), SpillExhausted> {
+        grow_wide(&mut self.0, value)
+    }
+
+    #[inline]
+    pub fn try_add_f64(&mut self, value: f64) -> Result<(), SpillExhausted> {
+        self.try_add(Wide::of(value))
+    }
+
+    #[cold]
+    pub fn try_add_float_product(&mut self, a: Wide, b: Wide) -> Result<(), SpillExhausted> {
+        grow_product(&mut self.0, a, b)
+    }
+
+    /// Accumulate `factor * other` without rounding the other sum.
+    #[cold]
+    pub fn try_add_scaled(&mut self, other: &WideExpansion<'_>, factor: f64) -> Result<(), SpillExhausted> {
+        let factor = Wide::of(factor);
+        for &word in &*other.0 {
+            self.try_add_float_product(word, factor)?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    pub(crate) fn try_scaled(&self, factor: f64) -> Result<Self, SpillExhausted> {
+        let mut result = Self::with_budget(self.budget());
+        result.try_add_scaled(self, factor)?;
+        Ok(result)
+    }
+
+    #[cold]
+    pub(crate) fn try_add_product(
+        &mut self, a: &WideExpansion<'_>, b: &WideExpansion<'_>, sign: f64,
+    ) -> Result<(), SpillExhausted> {
+        for &left in &*a.0 {
+            let left = Wide::new(left.significand * sign, left.power);
+            for &right in &*b.0 {
+                self.try_add_float_product(left, right)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cold]
+    pub(crate) fn try_mean(&self, count: usize) -> Result<Wide, SpillExhausted> {
+        self.try_mean_by(count as f64)
+    }
+
+    #[cold]
+    pub(crate) fn try_mean_by(&self, denom: f64) -> Result<Wide, SpillExhausted> {
+        if self.0.is_empty() {
+            return Ok(Wide::of(0.0));
+        }
+        let power = expansion_power(&self.0);
+        let (hi, lo, _) = try_normalized_wide_words(&self.0, power, self.budget())?;
+        let e = unbiased_exponent(hi).unwrap();
+        let m = mean_of_words((shift(hi, -e), shift(lo, -e)), denom);
+        Ok(Wide::new(m, power.saturating_add(i64::from(e))))
+    }
+
+    /// The unnormalized central cross moment, `Σab − Σa·Σb/count`.
+    #[cold]
+    pub(crate) fn try_comoment(&self, a: &Self, b: &Self, count: usize) -> Result<Wide, SpillExhausted> {
+        self.try_comoment_numerator(a, b, count as f64)?.try_mean(count)
+    }
+
+    #[cold]
+    pub(crate) fn try_comoment_numerator(&self, a: &Self, b: &Self, count: f64) -> Result<Self, SpillExhausted> {
+        let mut numerator = self.try_scaled(count)?;
+        numerator.try_add_product(a, b, -1.0)?;
+        Ok(numerator)
+    }
+
+    /// Exact centered cube `n²·Σx³ − 3n·Σx·Σx² + 2·(Σx)³`.
+    #[cold]
+    pub(crate) fn try_centered_cube(
+        &self, p1: &Self, second: &Self, sum_squared: &Self, n: f64,
+    ) -> Result<Self, SpillExhausted> {
+        let mut inner = second.try_scaled(3.0)?;
+        inner.try_add_scaled(sum_squared, -2.0)?;
+        let mut third = self.try_scaled(n)?.try_scaled(n)?;
+        third.try_add_product(p1, &inner, -1.0)?;
+        Ok(third)
+    }
+
+    #[cold]
+    pub fn try_divided_by(self, divisor: Wide) -> Result<f64, SpillExhausted> {
+        if !divisor.significand.is_finite() || divisor.significand <= 0.0 {
+            return Ok(f64::NAN);
+        }
+        divide_partials(&self.0, &[divisor], self.budget())
+    }
+
+    /// Greatest input value that can be included in the prefix at or below the exact mean.
+    #[cold]
+    pub fn try_mean_floor(&self, count: usize) -> Result<f64, SpillExhausted> {
+        let pivot = self.try_divided_by_wide(Wide::of(count as f64))?;
+        let mut residual = self.try_clone()?;
+        residual.try_add_float_product(Wide::of(pivot), Wide::of(-(count as f64)))?;
+        Ok(if residual.is_negative() { pivot.next_down() } else { pivot })
+    }
+
+    /// Mean absolute deviation from a prefix at or below the exact mean.
+    /// Its numerator is `2·(prefix_count·Σx − count·Σprefix) / count`.
+    #[cold]
+    pub fn try_mean_abs_deviation(
+        &self, count: usize, prefix: &Self, prefix_count: usize,
+    ) -> Result<f64, SpillExhausted> {
+        let mut numerator = self.try_scaled(2.0 * prefix_count as f64)?;
+        numerator.try_add_scaled(prefix, -2.0 * count as f64)?;
+        let count = Wide::of(count as f64);
+        let mut square = Self::with_budget(self.budget());
+        square.try_add_float_product(count, count)?;
+        Ok(numerator.try_divided_by_exact_ref(&square)?.unwrap_or(f64::NAN))
+    }
+}
+
+impl WideSum {
+    pub(crate) fn try_reserve(&mut self, terms: usize) -> Result<(), std::collections::TryReserveError> {
+        self.0.try_reserve(terms)
+    }
+
+    pub(crate) fn restore_words(&mut self, words: &[Wide]) {
+        self.0.clear();
+        for &word in words {
+            self.0.push(word);
+        }
+    }
+
+    pub fn from_wide(value: Wide) -> Self {
+        let mut sum = Self::default();
+        sum.add(value);
+        sum
+    }
+
+    pub fn of(value: f64) -> Self {
+        Self::from_wide(Wide::of(value))
+    }
+
     pub fn negated(&self) -> Self {
         let mut out = Self::default();
         for &word in &*self.0 {
@@ -445,123 +587,80 @@ impl WideSum {
 
     #[inline]
     pub fn add(&mut self, value: Wide) {
-        grow_wide(&mut self.0, value);
+        ordinary(self.try_add(value))
     }
 
     #[inline]
     pub fn add_f64(&mut self, value: f64) {
-        self.add(Wide::of(value));
+        ordinary(self.try_add_f64(value))
     }
 
     #[cold]
     pub fn add_float_product(&mut self, a: Wide, b: Wide) {
-        grow_product(&mut self.0, a, b);
+        ordinary(self.try_add_float_product(a, b))
     }
 
-    /// Accumulate `factor * other` without rounding the other sum.
     #[cold]
     pub fn add_scaled(&mut self, other: &Self, factor: f64) {
-        let factor = Wide::of(factor);
-        for &word in &*other.0 {
-            self.add_float_product(word, factor);
-        }
+        ordinary(self.try_add_scaled(other, factor))
     }
 
     #[cold]
     pub fn scaled(&self, factor: f64) -> Self {
-        let mut result = Self::default();
-        result.add_scaled(self, factor);
-        result
+        ordinary(self.try_scaled(factor))
     }
 
     #[cold]
     pub fn add_product(&mut self, a: &Self, b: &Self, sign: f64) {
-        for &left in &*a.0 {
-            let left = Wide::new(left.significand * sign, left.power);
-            for &right in &*b.0 {
-                self.add_float_product(left, right);
-            }
-        }
+        ordinary(self.try_add_product(a, b, sign))
     }
 
     #[cold]
     pub fn mean(&self, count: usize) -> Wide {
-        self.mean_by(count as f64)
+        ordinary(self.try_mean(count))
     }
 
-    /// Exact 53-bit `Wide` mean of this expansion divided by `denom`,
-    /// keeping `mean_of_words` inside the normal range regardless of scale.
+    /// Exact 53-bit mean with an extended exponent.
     #[cold]
     pub fn mean_by(&self, denom: f64) -> Wide {
-        if self.0.is_empty() {
-            return Wide::of(0.0);
-        }
-        let power = expansion_power(&self.0);
-        let (hi, lo) = normalized_wide_words(&self.0, power);
-        let e = unbiased_exponent(hi).unwrap();
-        let m = mean_of_words((shift(hi, -e), shift(lo, -e)), denom);
-        Wide::new(m, power.saturating_add(i64::from(e)))
+        ordinary(self.try_mean_by(denom))
     }
 
-    /// The unnormalized central cross moment, `Σab − Σa·Σb/count`.
     #[cold]
     pub fn comoment(&self, a: &Self, b: &Self, count: usize) -> Wide {
-        self.comoment_numerator(a, b, count as f64).mean(count)
+        ordinary(self.try_comoment(a, b, count))
     }
 
     #[cold]
     pub fn comoment_numerator(&self, a: &Self, b: &Self, count: f64) -> Self {
-        let mut numerator = self.scaled(count);
-        numerator.add_product(a, b, -1.0);
-        numerator
+        ordinary(self.try_comoment_numerator(a, b, count))
     }
 
-    /// Exact centered cube `n²·Σx³ − 3n·Σx·Σx² + 2·(Σx)³`, where `self` is `Σx³`,
-    /// `second` is `n·Σx²`, and `sum_squared` is `(Σx)²`.
     #[cold]
     pub fn centered_cube(&self, p1: &Self, second: &Self, sum_squared: &Self, n: f64) -> Self {
-        let mut inner = second.scaled(3.0);
-        inner.add_scaled(sum_squared, -2.0);
-        let mut third = self.scaled(n).scaled(n);
-        third.add_product(p1, &inner, -1.0);
-        third
+        ordinary(self.try_centered_cube(p1, second, sum_squared, n))
     }
 
     /// Round the quotient after all signed terms have cancelled.
     #[cold]
     pub fn divided_by(self, divisor: Wide) -> f64 {
-        self.into_exact().divided_by(divisor)
+        ordinary(self.try_divided_by(divisor))
     }
 
     pub(crate) fn into_exact(self) -> Exact {
-        Exact::from_wide_partials(self.0)
+        ordinary(ExactExpansion::try_from_wide_partials(self.0))
     }
 
-    /// Greatest input value that can be included in the prefix at or below the
-    /// exact mean. Only equality at the rounded candidate needs a residual check.
     #[cold]
     pub fn mean_floor(&self, count: usize) -> f64 {
-        let pivot = self.mean(count).value();
-        let mut residual = self.clone();
-        residual.add_float_product(Wide::of(pivot), Wide::of(-(count as f64)));
-        if residual.0.last().is_some_and(|word| word.is_negative()) {
-            pivot.next_down()
-        } else {
-            pivot
-        }
+        ordinary(self.try_mean_floor(count))
     }
 
-    /// Mean absolute deviation from a prefix at or below the exact mean.
-    /// Its numerator is `2·(prefix_count·Σx − count·Σprefix) / count`.
     #[cold]
     pub fn mean_abs_deviation(&self, count: usize, prefix: &Self, prefix_count: usize) -> f64 {
-        let mut numerator = self.scaled(2.0 * prefix_count as f64);
-        numerator.add_scaled(prefix, -2.0 * count as f64);
-        (numerator.mean(count) / Wide::of(count as f64)).value()
+        ordinary(self.try_mean_abs_deviation(count, prefix, prefix_count))
     }
-}
 
-impl WideSum {
     /// Read a mean with the rounding order used by a fresh wide expansion.
     #[cold]
     #[inline(never)]
@@ -583,13 +682,13 @@ pub fn wide_mean(terms: impl IntoIterator<Item = Wide>, count: usize) -> Wide {
         if !term.significand.is_finite() {
             special += term.significand;
         } else {
-            grow_wide(&mut partials, term);
+            ordinary(grow_wide(&mut partials, term));
         }
     }
     if !special.is_finite() {
         return Wide::of(special);
     }
-    WideSum(partials).ordered_mean(count)
+    WideExpansion(partials).ordered_mean(count)
 }
 
 #[cold]
@@ -601,26 +700,56 @@ fn product_words(a: Wide, b: Wide) -> [Wide; 2] {
 }
 
 #[cold]
-pub(crate) fn grow_product(terms: &mut Partials<Wide>, a: Wide, b: Wide) {
-    for word in product_words(a, b) {
-        grow_wide(terms, word);
+pub(crate) fn grow_product(
+    terms: &mut Partials<'_, Wide>, a: Wide, b: Wide,
+) -> Result<(), SpillExhausted> {
+    let [hi, lo] = product_words(a, b);
+    if hi.is_zero() || lo.is_zero() {
+        return grow_wide(terms, if hi.is_zero() { lo } else { hi });
     }
+    let len = terms.len();
+    if len + 2 > terms.capacity() {
+        if len <= partials::INLINE {
+            let mut staged = [Wide::default(); partials::INLINE + 2];
+            staged[..len].copy_from_slice(terms);
+            let (len, tail) = grow_wide_prefix(&mut staged[..len], hi);
+            staged[len] = tail;
+            let len = len + usize::from(!tail.is_zero());
+            let (len, tail) = grow_wide_prefix(&mut staged[..len], lo);
+            staged[len] = tail;
+            return terms.try_replace(&staged[..len + usize::from(!tail.is_zero())]);
+        }
+        terms.try_grow_to(len + 2)?;
+    }
+    grow_wide(terms, hi)?;
+    grow_wide(terms, lo)
 }
 
-pub(crate) fn grow_wide(partials: &mut Partials<Wide>, term: Wide) {
+pub(crate) fn grow_wide(partials: &mut Partials<'_, Wide>, term: Wide) -> Result<(), SpillExhausted> {
     if term.is_zero() {
-        return;
+        return Ok(());
+    }
+    if partials.len() == partials.capacity() {
+        let (len, tail) = update_wide_prefix(partials, term, false);
+        partials.try_grow_to(len + usize::from(!tail.is_zero()))?;
     }
     let (len, tail) = grow_wide_prefix(partials, term);
     partials.truncate(len);
     if !tail.is_zero() {
-        partials.push(tail);
+        partials.push_reserved(tail);
     }
+    Ok(())
 }
 
-/// Update the existing words and return the retained prefix and any new tail.
 #[inline(always)]
-fn grow_wide_prefix(partials: &mut [Wide], mut term: Wide) -> (usize, Wide) {
+fn grow_wide_prefix(partials: &mut [Wide], term: Wide) -> (usize, Wide) {
+    update_wide_prefix(partials, term, true)
+}
+
+/// Return the retained prefix and tail. A full buffer previews the update
+/// before reserving, so cancellation can stay inline and refusal leaves the sum intact.
+#[inline(always)]
+fn update_wide_prefix(partials: &mut [Wide], mut term: Wide, write: bool) -> (usize, Wide) {
     let mut len = 0;
     for i in 0..partials.len() {
         let mut below = partials[i];
@@ -628,19 +757,19 @@ fn grow_wide_prefix(partials: &mut [Wide], mut term: Wide) -> (usize, Wide) {
             std::mem::swap(&mut term, &mut below);
         }
         if term.power.saturating_sub(below.power) > 54 {
-            partials[len] = below;
+            if write { partials[len] = below; }
             len += 1;
             continue;
         }
         let (hi, lo) = two_sum(term.significand, below.at(term.power));
         if lo != 0.0 {
-            partials[len] = Wide::new(lo, term.power);
+            if write { partials[len] = Wide::new(lo, term.power); }
             len += 1;
         }
         term = Wide::new(hi, term.power);
         if hi == 0.0 {
             // Leave the higher words in their order after exact cancellation.
-            partials.copy_within(i + 1.., len);
+            if write { partials.copy_within(i + 1.., len); }
             len += partials.len() - (i + 1);
             break;
         }
@@ -652,90 +781,126 @@ pub(crate) fn expansion_power(partials: &[Wide]) -> i64 {
     partials.last().map_or(0, |word| word.power)
 }
 
-pub(crate) fn rounded_wide_words(partials: &[Wide]) -> Wide {
+pub(crate) fn try_rounded_wide_words(
+    partials: &[Wide], budget: Option<&SpillBudget>,
+) -> Result<Wide, SpillExhausted> {
     if partials.is_empty() {
-        return Wide::of(0.0);
+        return Ok(Wide::of(0.0));
     }
     let power = expansion_power(partials);
-    let (hi, _) = normalized_wide_words(partials, power);
-    Wide::new(hi, power)
+    let (hi, _, _) = try_normalized_wide_words(partials, power, budget)?;
+    Ok(Wide::new(hi, power))
 }
 
-pub(crate) fn wide_csum_words(partials: &[Wide]) -> (f64, f64, bool) {
+pub(crate) fn try_wide_csum_words(
+    partials: &[Wide], budget: Option<&SpillBudget>,
+) -> Result<(f64, f64, bool), SpillExhausted> {
     if partials.is_empty() {
-        return (0.0, 0.0, true);
+        return Ok((0.0, 0.0, true));
     }
     let power = expansion_power(partials);
-    let (hi, lo, narrow_exact) = normalized_wide_words_exact(partials, power);
+    let (hi, lo, narrow_exact) = try_normalized_wide_words(partials, power, budget)?;
     let hi_val = shift_wide_exp(hi, power);
     if !hi_val.is_finite() {
-        return (hi_val, 0.0, false);
+        return Ok((hi_val, 0.0, false));
     }
     let lo_val = shift_wide_exp(lo, power);
     let exact = narrow_exact
         && (hi == 0.0 || shift_wide_exp(hi_val, -power) == hi)
         && (lo == 0.0 || shift_wide_exp(lo_val, -power) == lo)
         && hi_val + lo_val == hi_val;
-    (hi_val, lo_val, exact)
+    Ok((hi_val, lo_val, exact))
 }
 
 pub(crate) fn normalized_wide_words(partials: &[Wide], power: i64) -> (f64, f64) {
-    let (hi, lo, _) = normalized_wide_words_exact(partials, power);
+    let (hi, lo, _) = ordinary(try_normalized_wide_words(partials, power, None));
     (hi, lo)
 }
 
-fn normalized_wide_words_exact(partials: &[Wide], power: i64) -> (f64, f64, bool) {
+pub(crate) fn try_normalized_wide_words(
+    partials: &[Wide], power: i64, budget: Option<&SpillBudget>,
+) -> Result<(f64, f64, bool), SpillExhausted> {
     let split = partials.partition_point(|word| power.saturating_sub(word.power) > 1022);
     let (below, normal) = partials.split_at(split);
     // A tail below the normalized range can still break a tie. Its largest
     // word gives its sign.
     let tie = below.last().map(|word| f64::from_bits(1).copysign(word.significand));
-    let (hi, lo, exact) =
-        normalized_words_exact(tie.into_iter().chain(normal.iter().map(|word| word.at(power))));
-    (hi, lo, exact && below.is_empty())
+    let terms = tie.into_iter().chain(normal.iter().map(|word| word.at(power)));
+    let (hi, lo, exact) = try_normalized_words_exact(terms, budget)?;
+    Ok((hi, lo, exact && below.is_empty()))
 }
 
 fn normalized_words(terms: impl Iterator<Item = f64>) -> (f64, f64) {
-    let (hi, lo, _) = normalized_words_exact(terms);
+    let (hi, lo, _) = ordinary(try_normalized_words_exact(terms, None));
     (hi, lo)
 }
 
-fn normalized_words_exact(terms: impl Iterator<Item = f64>) -> (f64, f64, bool) {
-    let mut sum = Exact::default();
+fn try_normalized_words_exact(
+    terms: impl Iterator<Item = f64>, budget: Option<&SpillBudget>,
+) -> Result<(f64, f64, bool), SpillExhausted> {
+    let mut sum = ExactExpansion::with_budget(budget);
     for term in terms {
-        sum.add(term);
+        sum.try_add(term)?;
     }
-    sum.narrow_words()
+    sum.try_narrow_words()
+}
+
+pub(crate) fn divide_partials(
+    terms: &[Wide], divisor: &[Wide], budget: Option<&SpillBudget>,
+) -> Result<f64, SpillExhausted> {
+    let Some(top) = terms.last() else { return Ok(0.0) };
+    let estimate = try_quotient_estimate(terms, top.parts().1, divisor, budget)?;
+    let mut residual = Partials::new(budget);
+    let rounded = try_quotient_at_midpoint(terms, divisor, estimate, &mut residual)?;
+    #[cfg(debug_assertions)]
+    if rounded.is_finite() && rounded != estimate {
+        debug_assert_eq!(try_quotient_at_midpoint(terms, divisor, rounded, &mut residual)?, rounded);
+    }
+    Ok(rounded)
+}
+
+#[cfg(test)]
+pub(crate) fn quotient_estimate(terms: &[Wide], power: i64, divisor: &[Wide]) -> f64 {
+    ordinary(try_quotient_estimate(terms, power, divisor, None))
 }
 
 #[cold]
-pub(crate) fn quotient_estimate(terms: &[Wide], power: i64, divisor: &[Wide]) -> f64 {
-    let (hi, lo) = normalized_wide_words(terms, power);
+pub(crate) fn try_quotient_estimate(
+    terms: &[Wide], power: i64, divisor: &[Wide], budget: Option<&SpillBudget>,
+) -> Result<f64, SpillExhausted> {
+    let (hi, lo, _) = try_normalized_wide_words(terms, power, budget)?;
     let divisor_power = expansion_power(divisor);
     let (d, tail) = if let [word] = divisor {
         (word.significand, 0.0)
     } else {
-        normalized_wide_words(divisor, divisor_power)
+        let (hi, lo, _) = try_normalized_wide_words(divisor, divisor_power, budget)?;
+        (hi, lo)
     };
     let q = hi / d;
     // Correct the division before restoring the exponent. The compensated
     // quotient is within one neighboring float even after subnormal rounding.
     let remainder = (-q).mul_add(d, hi) + (-q).mul_add(tail, lo);
-    shift_wide_exp(q + remainder / d, power.saturating_sub(divisor_power))
-        .clamp(-f64::MAX, f64::MAX)
+    Ok(shift_wide_exp(q + remainder / d, power.saturating_sub(divisor_power))
+        .clamp(-f64::MAX, f64::MAX))
+}
+
+#[cfg(test)]
+pub(crate) fn quotient_at_midpoint(
+    terms: &[Wide], divisor: &[Wide], quotient: f64, residual: &mut impl QuotientResidual,
+) -> f64 {
+    ordinary(try_quotient_at_midpoint(terms, divisor, quotient, residual))
 }
 
 #[cold]
-pub(crate) fn quotient_at_midpoint(
+pub(crate) fn try_quotient_at_midpoint(
     terms: &[Wide],
     divisor: &[Wide],
     quotient: f64,
-    residual: &mut Vec<Wide>,
-) -> f64 {
-    residual.clear();
-    residual.extend_from_slice(terms);
-    grow_residual_product(residual, Wide::of(-quotient), divisor);
-    let Some(&error) = residual.last() else { return quotient };
+    residual: &mut impl QuotientResidual,
+) -> Result<f64, SpillExhausted> {
+    residual.reset(terms)?;
+    grow_residual_product(residual, Wide::of(-quotient), divisor)?;
+    let Some(&error) = residual.last() else { return Ok(quotient) };
     let up = !error.is_negative();
     let next = if up { quotient.next_up() } else { quotient.next_down() };
 
@@ -747,24 +912,55 @@ pub(crate) fn quotient_at_midpoint(
         Wide::new((next - quotient).abs(), -1)
     };
     let signed_gap = if up { -gap } else { gap };
-    grow_residual_product(residual, signed_gap, divisor);
+    grow_residual_product(residual, signed_gap, divisor)?;
     let past_midpoint =
         residual.last().map_or(quotient.to_bits() & 1 != 0, |word| word.is_negative() != up);
-    if past_midpoint { next } else { quotient }
+    Ok(if past_midpoint { next } else { quotient })
 }
 
 #[cold]
-fn grow_residual_product(residual: &mut Vec<Wide>, a: Wide, divisor: &[Wide]) {
+fn grow_residual_product(
+    residual: &mut impl QuotientResidual, a: Wide, divisor: &[Wide],
+) -> Result<(), SpillExhausted> {
     for &b in divisor {
         for word in product_words(a, b) {
-            if word.is_zero() {
-                continue;
-            }
-            let (len, tail) = grow_wide_prefix(residual, word);
-            residual.truncate(len);
+            residual.add_word(word)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) trait QuotientResidual: std::ops::DerefMut<Target = [Wide]> {
+    fn reset(&mut self, terms: &[Wide]) -> Result<(), SpillExhausted>;
+    fn add_word(&mut self, word: Wide) -> Result<(), SpillExhausted>;
+}
+
+impl QuotientResidual for Partials<'_, Wide> {
+    fn reset(&mut self, terms: &[Wide]) -> Result<(), SpillExhausted> {
+        self.try_replace(terms)
+    }
+
+    fn add_word(&mut self, word: Wide) -> Result<(), SpillExhausted> {
+        grow_wide(self, word)
+    }
+}
+
+#[cfg(test)]
+impl QuotientResidual for Vec<Wide> {
+    fn reset(&mut self, terms: &[Wide]) -> Result<(), SpillExhausted> {
+        self.clear();
+        self.extend_from_slice(terms);
+        Ok(())
+    }
+
+    fn add_word(&mut self, word: Wide) -> Result<(), SpillExhausted> {
+        if !word.is_zero() {
+            let (len, tail) = grow_wide_prefix(self, word);
+            self.truncate(len);
             if !tail.is_zero() {
-                residual.push(tail);
+                self.push(tail);
             }
         }
+        Ok(())
     }
 }

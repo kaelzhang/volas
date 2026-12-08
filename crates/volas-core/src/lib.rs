@@ -35,8 +35,9 @@ pub mod validity;
 pub use buffer::{Buffer, Element, Float, NanFact};
 pub use strbuf::{StrBuffer, StrBufferBuilder};
 pub use column::{
-    admit_column_bytes, astype_str_cell_max, astype_str_payload_bytes, plan_astype_unbuilt, CastTarget,
-    CellReplacement, ClipBound, na_storage_bytes, plan_column_op, plan_ingest_datetime, sum_column_bytes,
+    admit_column_bytes, astype_str_cell_max, astype_str_payload_bytes, plan_astype_unbuilt, text_cast_price,
+    CastTarget, CellReplacement, ClipBound, na_storage_bytes, plan_column_op, plan_ingest_datetime, sum_column_bytes,
+    TextCastCell, TextCastPrice,
     AdmittedColumnOps, ArithOp, BinOp, BoolOp, CmpOp, Column,
     ColumnBorrowExport, ColumnExport, ColumnIdentity, ColumnOp, ColumnOpAction, ColumnOpPlan,
     ColumnView, CombineOp, FoldPlan, LosslessCast, Operand, OperandShape, RowGroups, Scalar,

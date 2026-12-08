@@ -85,9 +85,11 @@ def test_rolling_median_preserves_equal_and_adjacent_middle_values():
 
 def test_logical_operators_keep_documented_truth_conversion_and_kleene_missing():
     frame = volas.DataFrame({'s': ['x', '', None], 'x': [2, 0, None]})
-    assert (~frame['s']).to_list() == [False, True, volas.NA]
-    assert (frame['x'] & 1).to_list() == [True, False, volas.NA]
-    assert bool(frame['s'].iloc[:1]) is True
+    with pytest.raises(TypeError, match='^bitwise operands require boolean or integer dtype$'):
+        ~frame['s']
+    assert (frame['x'] & 1).to_list() == [0, 0, volas.NA]
+    with pytest.raises(TypeError, match='^bitwise operands require boolean or integer dtype$'):
+        bool(frame['s'].iloc[:1])
 
 
 @pytest.mark.parametrize('values,expected', [([True], [True, False]), ([0, True], [True, True]), ([0.0, True], [True, True])])

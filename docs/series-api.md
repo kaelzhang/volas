@@ -1,7 +1,7 @@
 # Series API
 
 `df[col]` and `df[directive]` return a `Series` — a named 1-D column whose API is
-pandas-compatible: arithmetic / comparison / logical operators, `.sum()` /
+pandas-compatible: arithmetic / comparison / bitwise operators, `.sum()` /
 `.mean()` / `.std()` / …, `.shift()` / `.diff()` / `.fillna()`, `.iloc` /
 `.loc`, `.to_numpy()` / `.to_list()`. See
 [the rest of the pandas-compatible API](pandas-compatibility.md#the-rest-of-the-pandas-compatible-api)

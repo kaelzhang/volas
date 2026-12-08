@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::column::Column;
 use crate::dtype::DType;
 use crate::error::{Result, VolasError};
-use crate::index::{Index, IndexKind};
+use crate::index::Index;
 use crate::materialization::{BufferKind, Lifetime, MaterializationPlan, MemoryBudget, SharingMode};
 
 /// A one-dimensional, named, indexed column with opaque structure.
@@ -100,17 +100,8 @@ impl Series {
         }
         let rows = RetainedRows { positions: positions(), remaining: count };
         let data_kind = self.data.optional_gather_kind(rows.clone().map(Some));
-        let (index_rows, payload) = match self.index.kind() {
-            IndexKind::Str(values) => (count + 1, positions().map(|i| values.get(i).len() as u128).sum()),
-            _ => (count, 0),
-        };
-        let index_kind = BufferKind::IndexStorage {
-            rows: index_rows,
-            spare_rows: 0,
-            elem_bytes: size_of::<i64>(),
-            str_payload: payload,
-            str_spare: 0,
-        };
+        // Filtering the positional range preserves bounds, uniqueness and order.
+        let index_kind = self.index.take_kind(rows.clone());
         let mut plan = MaterializationPlan::new("drop missing series bytes", count);
         let data_slot = plan.push(data_kind, SharingMode::Owned, Lifetime::Persistent);
         let index_slot = plan.push(index_kind, SharingMode::Owned, Lifetime::Persistent);
@@ -123,9 +114,7 @@ impl Series {
         let mut admitted = plan.admit(&mut scope)?;
         let mut retained = admitted.alloc_vec(position_slot, count)?;
         retained.extend(rows);
-        let checked_index_kind = self.index.validate_take(&retained)?;
-        debug_assert_eq!(checked_index_kind, index_kind);
-        let index = self.index.take_admitted(&retained, &mut admitted, index_slot)?;
+        let index = self.index.take_prepriced_admitted(&retained, index_kind, &mut admitted, index_slot)?;
         let data = self.data.optional_gather_admitted(
             retained.iter().copied().map(Some), data_kind, &mut admitted, data_slot,
         )?;

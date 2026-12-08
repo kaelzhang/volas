@@ -14,7 +14,7 @@ import pytest
 from test.test_string_materialization_admission import RSS_LIMIT_BYTES, _child_rss_bytes
 
 
-def run_capped(body: str) -> tuple[int, str, str, int, bool]:
+def run_capped(body: str, library: Path, *, pages: int = 64) -> tuple[int, str, str, int, bool]:
     if sys.platform == "darwin":
         preload = "DYLD_INSERT_LIBRARIES"
     elif sys.platform.startswith("linux"):
@@ -22,11 +22,8 @@ def run_capped(body: str) -> tuple[int, str, str, int, bool]:
     else:
         pytest.skip("host cap interposition requires Linux or macOS")
 
-    library = os.environ.get("VOLAS_BATCH01_HOST_LIBRARY")
-    if library is None or not Path(library).is_absolute() or not Path(library).is_file():
-        pytest.fail("VOLAS_BATCH01_HOST_LIBRARY must name the compiled interposer by absolute path")
-    env = dict(os.environ, VOLAS_BATCH01_HOST_PAGES="64")
-    env[preload] = os.pathsep.join(filter(None, (library, env.get(preload))))
+    env = dict(os.environ, VOLAS_TEST_HOST_PAGES=str(pages))
+    env[preload] = os.pathsep.join(filter(None, (str(library), env.get(preload))))
 
     script = textwrap.dedent("""
         import os
@@ -36,7 +33,7 @@ def run_capped(body: str) -> tuple[int, str, str, int, bool]:
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         page_size = os.sysconf("SC_PAGE_SIZE")
         cap = os.sysconf("SC_PHYS_PAGES") * page_size
-        if cap != 64 * page_size:
+        if cap != int(os.environ["VOLAS_TEST_HOST_PAGES"]) * page_size:
             raise RuntimeError("host cap interposition failed")
         import volas
     """) + "\n" + textwrap.dedent(body) + textwrap.dedent("""

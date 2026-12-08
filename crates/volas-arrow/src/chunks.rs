@@ -8,8 +8,8 @@ use volas_core::{
     datetime, AdmittedPlan, Buffer, BufferKind, Column, DType, PlanSlot, StrBufferBuilder,
     Validity, ValidityBuilder, ValiditySpec,
 };
-use volas_numeric::decimal;
 
+use crate::import::decimal_f64;
 use crate::refused;
 use crate::rows::{cell, dtype, valid};
 
@@ -315,17 +315,22 @@ impl Writer {
             Values::Instant(out, InstantSource::Seconds) => instant!(out, TimestampSecondType, "s"),
             Values::Instant(out, InstantSource::Date32) => instant!(out, Date32Type, "D"),
             Values::Instant(out, InstantSource::Date64) => instant!(out, Date64Type, "ms"),
-            Values::F64(out, FloatSource::Decimal128(scale)) => values!(out, Decimal128Type,
-                |a: &arrow_array::Decimal128Array, i| if a.is_null(i) { f64::NAN } else {
-                    decimal::scaled_to_f64(a.value(i), *scale as i32).expect("Arrow decimal fits f64")
-                }, f64::NAN),
-            Values::F64(out, FloatSource::Decimal256(scale)) => values!(out, Decimal256Type,
-                |a: &arrow_array::Decimal256Array, i| if a.is_null(i) { f64::NAN } else {
-                    match a.value(i).to_i128() {
-                        Some(m) => decimal::scaled_to_f64(m, *scale as i32),
-                        None => decimal::scaled_text_to_f64(&a.value(i).to_string(), *scale as i32),
-                    }.expect("Arrow decimal fits f64")
-                }, f64::NAN),
+            Values::F64(out, source @ (FloatSource::Decimal128(_) | FloatSource::Decimal256(_))) => {
+                for row in 0..src.len() {
+                    let value = match cell(src, row).filter(|(a, i)| a.is_valid(*i)) {
+                        Some((a, i)) => match *source {
+                            FloatSource::Decimal128(scale) => {
+                                let mantissa = arrow_buffer::i256::from_i128(a.as_primitive::<Decimal128Type>().value(i));
+                                decimal_f64(mantissa, i32::from(scale))?
+                            }
+                            FloatSource::Decimal256(scale) => decimal_f64(a.as_primitive::<Decimal256Type>().value(i), i32::from(scale))?,
+                            FloatSource::Native | FloatSource::Null => unreachable!(),
+                        },
+                        None => f64::NAN,
+                    };
+                    out.push(value);
+                }
+            }
             Values::F64(out, FloatSource::Null) => out.resize(out.len() + src.len(), f64::NAN),
             Values::Text(out, TextSource::Utf8) => strings::<i32>(out, src)?,
             Values::Text(out, TextSource::LargeUtf8) => strings::<i64>(out, src)?,

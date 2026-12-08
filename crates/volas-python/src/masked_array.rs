@@ -23,14 +23,17 @@ use crate::pyerr;
 use crate::sequence::LIST_SLOT;
 
 /// Element layout of a 1-D masked array, classified once during inspection and consumed
-/// identically by admission and materialization.
+/// identically by admission and materialization; what it materializes to is
+/// [`Materializes::numpy`]'s, as for an unmasked array of its dtype.
 #[derive(Clone, Copy)]
 pub(crate) enum MaskedLayout {
     Direct(DirectLayout),
-    Fallback { itemsize: usize, is_text: bool },
+    Fallback { itemsize: usize },
 }
 
-/// A fixed-width element layout [`MaskedPair::read`] reads directly at byte strides.
+/// How [`MaskedPair::read`] reads a fixed-width element at byte strides: its width and
+/// signedness only. The column it builds is of the dtype [`Materializes::numpy`] gives
+/// the values' dtype; no second mapping of layouts to dtypes exists.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DirectLayout {
     Float64,
@@ -48,50 +51,28 @@ pub(crate) enum DirectLayout {
     Datetime,
 }
 
-impl DirectLayout {
-    fn output_dtype(self) -> DType {
-        match self {
-            Self::Float64 | Self::Float16 => DType::F64,
-            Self::Float32 => DType::F32,
-            Self::Int32 => DType::I32,
-            Self::Int64
-            | Self::Int16
-            | Self::Int8
-            | Self::UInt64
-            | Self::UInt32
-            | Self::UInt16
-            | Self::UInt8 => DType::I64,
-            Self::Bool => DType::Bool,
-            Self::Datetime => DType::Datetime,
-        }
-    }
-
-    fn retained_bytes(self, len: usize) -> u128 {
-        let n = len as u128;
-        let valid = len.div_ceil(8) as u128;
-        match self {
-            Self::Float64 | Self::Float16 | Self::Datetime => n.saturating_mul(8),
-            Self::Float32 => n.saturating_mul(4),
-            Self::Int64
-            | Self::Int16
-            | Self::Int8
-            | Self::UInt64
-            | Self::UInt32
-            | Self::UInt16
-            | Self::UInt8 => n.saturating_mul(8).saturating_add(valid),
-            Self::Int32 => n.saturating_mul(4).saturating_add(valid),
-            Self::Bool => n.saturating_add(valid),
-        }
+/// The bytes a masked column of `len` cells of `dtype` retains: its values, and a
+/// validity bitmap for a dtype without an in-band missing value.
+fn masked_column_bytes(dtype: DType, len: usize) -> u128 {
+    let n = len as u128;
+    let valid = len.div_ceil(8) as u128;
+    match dtype {
+        DType::F64 | DType::Datetime => n.saturating_mul(8),
+        DType::F32 => n.saturating_mul(4),
+        DType::I64 => n.saturating_mul(8).saturating_add(valid),
+        DType::I32 => n.saturating_mul(4).saturating_add(valid),
+        DType::Bool => n.saturating_add(valid),
+        DType::Utf8 => n.saturating_add(1).saturating_mul(8).saturating_add(valid),
     }
 }
 
 impl MaskedLayout {
     /// The layout of masked values of NumPy dtype `dtype`; an element kind volas has no
-    /// dtype for is refused, as masked values ([`Materializes::masked`]), before the
-    /// mask is read.
+    /// dtype for is refused as an unmasked array of it is ([`Materializes::numpy`]),
+    /// before the mask is read.
     pub(crate) fn from_dtype(dtype: &Bound<'_, PyArrayDescr>) -> PyResult<Self> {
         let (kind, itemsize) = (NumpyKind::of_dtype(dtype), dtype.itemsize());
-        Materializes::masked(kind, itemsize).refuse()?;
+        Materializes::numpy(kind, itemsize).refuse()?;
         let direct = match (kind, itemsize) {
             (NumpyKind::Float, 8) => DirectLayout::Float64,
             (NumpyKind::Float, 4) => DirectLayout::Float32,
@@ -106,33 +87,51 @@ impl MaskedLayout {
             (NumpyKind::Unsigned, 1) => DirectLayout::UInt8,
             (NumpyKind::Bool, 1) => DirectLayout::Bool,
             (NumpyKind::Instant, 8) => DirectLayout::Datetime,
-            _ => return Ok(Self::Fallback { itemsize, is_text: kind == NumpyKind::Text }),
+            // any other width of a fixed kind (a longdouble, a wide bool), text,
+            // objects and unknown kinds are read through NumPy; the refused kinds
+            // never reach here
+            (
+                NumpyKind::Float
+                | NumpyKind::Signed
+                | NumpyKind::Unsigned
+                | NumpyKind::Bool
+                | NumpyKind::Instant
+                | NumpyKind::FixedText
+                | NumpyKind::VarText
+                | NumpyKind::Object
+                | NumpyKind::Other
+                | NumpyKind::Complex
+                | NumpyKind::Duration
+                | NumpyKind::Binary,
+                _,
+            ) => return Ok(Self::Fallback { itemsize }),
         };
         Ok(Self::Direct(direct))
     }
 
-    /// Bytes retained by the materialized volas [`Column`].
-    pub(crate) fn retained_bytes(self, len: usize) -> u128 {
-        let n = len as u128;
+    /// Bytes retained by the materialized volas [`Column`] of `len` cells of NumPy
+    /// dtype `(kind, itemsize)` ([`Materializes::numpy`]): a fixed-width Unicode
+    /// array's text at most its item size a cell; values whose dtype their cells decide
+    /// at a lower bound of a word each.
+    pub(crate) fn retained_bytes(self, (kind, itemsize): (NumpyKind, usize), len: usize) -> u128 {
         let valid = len.div_ceil(8) as u128;
-        match self {
-            Self::Direct(direct) => direct.retained_bytes(len),
-            Self::Fallback { itemsize, is_text: true } => n
-                .saturating_add(1)
-                .saturating_mul(8)
-                .saturating_add(n.saturating_mul(itemsize as u128))
-                .saturating_add(valid),
-            Self::Fallback { is_text: false, .. } => n.saturating_mul(8),
+        match Materializes::numpy(kind, itemsize) {
+            Materializes::To(DType::Utf8) => {
+                Materializes::To(DType::Utf8).retained_bytes((kind, itemsize), len).saturating_add(valid)
+            }
+            Materializes::To(dtype) => masked_column_bytes(dtype, len),
+            Materializes::Undecided | Materializes::Refused(_) => (len as u128).saturating_mul(8),
         }
     }
 
-    /// Peak simultaneous bytes held during materialization. `mask_alloc` is `true` for
-    /// NumPy `MaskedArray` (`getmaskarray` may allocate a 1-byte/cell bool array) and
-    /// `false` for pandas `BaseMaskedArray` (whose `_data` and `_mask` already exist).
-    pub(crate) fn peak_bytes(self, len: usize, mask_alloc: bool) -> u128 {
+    /// Peak simultaneous bytes held during materialization of `len` cells of NumPy
+    /// dtype `layout`. `mask_alloc` is `true` for NumPy `MaskedArray` (`getmaskarray`
+    /// may allocate a 1-byte/cell bool array) and `false` for pandas `BaseMaskedArray`
+    /// (whose `_data` and `_mask` already exist).
+    pub(crate) fn peak_bytes(self, layout: (NumpyKind, usize), len: usize, mask_alloc: bool) -> u128 {
         let n = len as u128;
         let mask = if mask_alloc { n } else { 0 };
-        let retained = self.retained_bytes(len);
+        let retained = self.retained_bytes(layout, len);
         match self {
             Self::Fallback { itemsize, .. } => {
                 // getmaskarray (n) + missing Vec<bool> (n) + data.copy() (itemsize*n)
@@ -144,7 +143,7 @@ impl MaskedLayout {
                 );
                 mask.saturating_add(copy_and_list).saturating_add(retained)
             }
-            _ => mask.saturating_add(retained),
+            Self::Direct(_) => mask.saturating_add(retained),
         }
     }
 }
@@ -172,25 +171,36 @@ impl<'py> MaskedArrayPlan<'py> {
         let array = v.cast::<PyUntypedArray>()?;
         let dtype = array.dtype();
         let layout = MaskedLayout::from_dtype(&dtype)?;
-        let kind = NumpyKind::of_dtype(&dtype);
+        let numpy_layout = (NumpyKind::of_dtype(&dtype), dtype.itemsize());
         let rows = array.len();
-        let layout_bytes = layout.retained_bytes(rows);
+        let layout_bytes = layout.retained_bytes(numpy_layout, rows);
         // the column is priced at its layout's bytes, or the text its cells hold
-        let text = match kind {
+        let text = match numpy_layout.0 {
             // a masked cell is built missing: the column then has a validity bitmap
             NumpyKind::Object => {
                 let validity = (rows.div_ceil(64) as u128) * 8;
                 let price = object_array_bytes(array)?;
                 price.read.then(|| price.bytes.saturating_add(validity).max(layout_bytes))
             }
-            // fixed-width text (`<U`): its item size bounds a cell's text
-            NumpyKind::Text if dtype.kind() == b'U' => Some(layout_bytes),
-            _ => None,
+            // fixed-width text: its item size bounds a cell's text
+            NumpyKind::FixedText => Some(layout_bytes),
+            // a `StringDType` array's text is priced as it is read; fixed-width values
+            // are priced by their layout
+            NumpyKind::VarText
+            | NumpyKind::Bool
+            | NumpyKind::Signed
+            | NumpyKind::Unsigned
+            | NumpyKind::Float
+            | NumpyKind::Complex
+            | NumpyKind::Instant
+            | NumpyKind::Duration
+            | NumpyKind::Binary
+            | NumpyKind::Other => None,
         };
         let retained = text.unwrap_or(layout_bytes);
         // the peak building it holds, its priced bytes among them
-        let peak = layout.peak_bytes(rows, true).saturating_add(retained - layout_bytes);
-        let materializes = Materializes::masked(kind, dtype.itemsize());
+        let peak = layout.peak_bytes(numpy_layout, rows, true).saturating_add(retained - layout_bytes);
+        let materializes = Materializes::numpy(numpy_layout.0, numpy_layout.1);
         let budget = ColumnBudget::owned(rows, peak, retained, materializes);
         let contract = PlannedSource::of_array(NUMPY_MASKED, array, budget);
         let contract = match text {
@@ -249,9 +259,10 @@ impl<'py> MaskedArrayPlan<'py> {
         if missing.contains(&true) {
             data = ndarray_method(&data, "copy", &[], None)?;
             let dtype = data.cast::<PyUntypedArray>()?.dtype();
-            let hole = match NumpyKind::of_dtype(&dtype) {
-                NumpyKind::Object => py.None().into_bound(py),
-                _ => py.import("numpy")?.call_method1("zeros", ((), dtype))?,
+            let hole = if NumpyKind::of_dtype(&dtype) == NumpyKind::Object {
+                py.None().into_bound(py)
+            } else {
+                py.import("numpy")?.call_method1("zeros", ((), dtype))?
             };
             data.set_item(&mask, hole)?;
         }
@@ -272,6 +283,8 @@ pub(crate) struct MaskedPair<'py> {
     data: Bound<'py, PyUntypedArray>,
     mask: Bound<'py, PyUntypedArray>,
     layout: DirectLayout,
+    /// What the values materialize to ([`Materializes::numpy`] of their dtype).
+    dtype: DType,
     /// The values' rows and element layout as admitted.
     contract: PlannedSource<'py>,
 }
@@ -301,22 +314,26 @@ impl<'py> MaskedPair<'py> {
         declared: Option<usize>,
     ) -> PyResult<Self> {
         let layout = checked_layout(source, &data, &mask, declared)?;
-        let budget = ColumnBudget::owned(data.len(), 0, 0, Materializes::To(layout.output_dtype()));
-        let contract = PlannedSource::new(source, Layout::of(&data.dtype()), budget);
-        Ok(Self { data, mask, layout, contract })
+        let values = data.dtype();
+        let materializes = Materializes::numpy(NumpyKind::of_dtype(&values), values.itemsize());
+        let dtype = materializes.dtype().ok_or_else(|| direct_layout_error(source, &values))?;
+        let budget = ColumnBudget::owned(data.len(), 0, 0, materializes);
+        let contract = PlannedSource::new(source, Layout::of(&values), budget);
+        Ok(Self { data, mask, layout, dtype, contract })
     }
 
     pub(crate) fn len(&self) -> usize {
         self.contract.rows()
     }
 
-    pub(crate) fn output_dtype(&self) -> DType {
-        self.layout.output_dtype()
+    /// Refuse a checked pair whose private buffers disagree with the source's length.
+    pub(crate) fn check_declared_rows(&self, rows: usize) -> PyResult<()> {
+        check_declared_rows(self.contract.source(), self.len(), rows)
     }
 
-    /// Bytes retained by the materialized volas [`Column`].
-    pub(crate) fn retained_bytes(&self) -> u128 {
-        self.layout.retained_bytes(self.len())
+    /// The dtype the pair's values materialize to ([`Materializes::numpy`] of their dtype).
+    pub(crate) fn output_dtype(&self) -> DType {
+        self.dtype
     }
 
     /// Read the pair into a volas [`Column`] at byte strides, without `data.copy()` or a
@@ -359,12 +376,7 @@ fn checked_layout(
     let dtype = data.dtype();
     let layout = match MaskedLayout::from_dtype(&dtype)? {
         MaskedLayout::Direct(layout) => layout,
-        MaskedLayout::Fallback { .. } => {
-            return Err(PyTypeError::new_err(format!(
-                "{source} values must have a fixed-width numeric, bool or datetime64 dtype, not {}",
-                dtype.str()?
-            )));
-        }
+        MaskedLayout::Fallback { .. } => return Err(direct_layout_error(source, &dtype)),
     };
     if mask.ndim() != 1 || NumpyKind::of_dtype(&mask.dtype()) != NumpyKind::Bool || mask.dtype().itemsize() != 1 {
         return Err(PyTypeError::new_err(MASK_NOT_BOOL));
@@ -376,10 +388,23 @@ fn checked_layout(
             mask.len()
         )));
     }
-    if let Some(rows) = declared.filter(|&rows| rows != len) {
-        return Err(PyValueError::new_err(format!("{source} has {len} values but declares {rows} rows")));
+    if let Some(rows) = declared {
+        check_declared_rows(source, len, rows)?;
     }
     Ok(layout)
+}
+
+fn check_declared_rows(source: &str, len: usize, rows: usize) -> PyResult<()> {
+    if len == rows {
+        return Ok(());
+    }
+    Err(PyValueError::new_err(format!("{source} has {len} values but declares {rows} rows")))
+}
+
+/// The refusal of masked values of `dtype` that are not read directly at byte strides.
+fn direct_layout_error(source: &str, dtype: &Bound<'_, PyArrayDescr>) -> PyErr {
+    let name = dtype.str().map_or_else(|_| "an unknown dtype".to_owned(), |name| name.to_string());
+    PyTypeError::new_err(format!("{source} values must have a fixed-width numeric, bool or datetime64 dtype, not {name}"))
 }
 
 /// The strided read behind [`MaskedPair::read`]; `unit` is a datetime layout's

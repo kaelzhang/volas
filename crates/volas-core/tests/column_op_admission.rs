@@ -24,6 +24,12 @@ fn plan_peak(col: &Column, op: ColumnOp) -> u64 {
     ColumnOpPlan::for_columns(std::slice::from_ref(col), op, op.role()).peak_bytes() as u64
 }
 
+/// The peak a cast of `col` to `target` admits: the checked action the target derives
+/// for the column ([`CastTarget::action`]); a cast its dtype rule refuses admits nothing.
+fn cast_peak(col: &Column, target: CastTarget<'_>) -> u64 {
+    target.action(col).map_or(0, |action| (action.persistent_bytes() + action.transient_bytes()) as u64)
+}
+
 /// The coordinator's plan precision: the most bytes held at once never pass the
 /// plan by more than 1%, and the plan never passes them by more than 10%.
 fn within_plan(peak: u64, live: usize) -> bool {
@@ -91,7 +97,6 @@ fn unary_float_operations_admit_their_plan_before_allocating() {
     let ops = [
         UnaryOp::Abs,
         UnaryOp::Neg,
-        UnaryOp::Not,
         UnaryOp::Round { decimals: 0 },
         UnaryOp::CumSum,
         UnaryOp::CumProd,
@@ -105,6 +110,10 @@ fn unary_float_operations_admit_their_plan_before_allocating() {
         UnaryOp::Rank { method: RankMethod::Average, ascending: true, pct: false, na_top: None },
         UnaryOp::NaMask { present: false },
     ];
+    let mut empty = MemoryBudget::with_cap(Some(0));
+    let refused = col.unary_in_budget(UnaryOp::Not, &mut empty);
+    assert!(matches!(refused, Err(VolasError::DType(message)) if message.contains("bitwise operands")));
+    assert_eq!(empty.committed(), 0);
     for op in ops {
         let peak = plan_peak(&col, ColumnOp::Unary(op));
         check(&format!("{op:?}"), peak, |budget| col.unary_in_budget(op, budget));
@@ -129,8 +138,8 @@ fn float_arithmetic_admits_its_plan_for_column_and_cell_operands() {
         }
         let peak = plan_peak(&col, ColumnOp::Compare);
         check(&format!("compare {side}"), peak, |budget| col.compare_in_budget(rhs, CmpOp::Lt, budget));
-        let peak = plan_peak(&col, ColumnOp::Logical);
-        check(&format!("logical {side}"), peak, |budget| col.logical_in_budget(rhs, BoolOp::Or, budget));
+        let peak = plan_peak(&col, ColumnOp::Logical { rhs: Some(DType::F64) });
+        check_or_refused(&format!("logical {side}"), peak, |budget| col.logical_in_budget(rhs, BoolOp::Or, budget));
     }
 }
 
@@ -256,23 +265,34 @@ fn a_frame_maps_its_columns_inside_one_admission_and_returns_the_kernel_error() 
 
 #[test]
 fn an_operation_computed_elsewhere_runs_under_its_own_plan() {
-    // Every planned operation names its storage in a refusal, and `admit_op`
-    // returns the kernel's own result inside the admission.
-    let col = Column::f64(vec![0.25, 4.0]);
-    let window = ColumnOp::WindowAgg(volas_core::WindowOutputKind::F64);
+    // Every planned operation that mints output names its storage in a refusal: its
+    // plan, admitted against an empty budget, is refused under that role before the
+    // named operation runs.
+    let values = Column::f64(vec![0.25, 4.0]);
+    let flags = Column::bool_from_options([Some(true), None]);
     let ops = [
-        (ColumnOp::Astype(volas_core::DType::F32), "cast values"),
-        (ColumnOp::IngestDatetime, "datetime values"),
-        (ColumnOp::Interpolate, "interpolated values"),
-        (ColumnOp::IsIn, "membership values"),
-        (ColumnOp::Compare, "compared values"),
-        (ColumnOp::Logical, "logical values"),
-        (window, "windowed values"),
+        (&values, ColumnOp::Astype(DType::F32), "cast values"),
+        (&values, ColumnOp::Interpolate, "interpolated values"),
+        (&values, ColumnOp::IsIn, "membership values"),
+        (&values, ColumnOp::Compare, "compared values"),
+        (&flags, ColumnOp::Logical { rhs: Some(DType::Bool) }, "logical values"),
     ];
-    for (op, role) in ops {
+    for (col, op, role) in ops {
         assert_eq!(op.role(), role);
-        assert_eq!(col.admit_op(op, |_| Err::<Column, _>("kernel")).unwrap(), Err("kernel"));
+        let plan = ColumnOpPlan::for_columns(std::slice::from_ref(col), op, op.role());
+        assert!(plan.peak_bytes() > 0, "{op:?} mints its output");
+        match plan.admit(&mut MemoryBudget::with_cap(Some(0))) {
+            Err(VolasError::Memory(message)) => assert!(message.contains(role), "{op:?}: {message}"),
+            Err(other) => panic!("{op:?}: {other}"),
+            Ok(_) => panic!("{op:?} admitted against an empty budget"),
+        }
     }
+    // A cast and an ingestion name their own storage through the target's action.
+    let ingest = CastTarget::Ingest { unit: "s", format: None, tz: &Tz::Utc };
+    assert_eq!(ingest.role(), "datetime values");
+    assert_eq!(CastTarget::DType(DType::F32).role(), "cast values");
+    let refused = values.astype_in_budget(ingest, &mut MemoryBudget::with_cap(Some(0)));
+    assert!(matches!(&refused, Err(VolasError::Memory(m)) if m.contains("datetime values")), "{refused:?}");
 }
 
 #[test]
@@ -337,7 +357,7 @@ fn binary_operations_admit_their_plan_for_every_operand_shape() {
                 }
                 let peak = plan_peak(col, ColumnOp::Compare);
                 check_or_refused(&format!("{left} < {right} {side}"), peak, |budget| col.compare_in_budget(rhs, CmpOp::Lt, budget));
-                let peak = plan_peak(col, ColumnOp::Logical);
+                let peak = plan_peak(col, ColumnOp::Logical { rhs: Some(other.dtype()) });
                 check_or_refused(&format!("{left} ^ {right} {side}"), peak, |budget| col.logical_in_budget(rhs, BoolOp::Xor, budget));
             }
         }
@@ -370,7 +390,7 @@ fn a_cast_admits_its_plan_for_every_source_and_target() {
     kinds.push(("dense numeric str", Column::str((0..ROWS).map(|i| (i as i64 - 2000).to_string()).collect())));
     for (kind, col) in kinds {
         for target in targets {
-            let peak = plan_peak(&col, target.op());
+            let peak = cast_peak(&col, target);
             check_or_refused(&format!("{kind} as {target:?}"), peak, |budget| col.astype_in_budget(target, budget));
         }
     }
@@ -381,11 +401,11 @@ fn a_cast_admits_its_plan_for_every_source_and_target() {
         CastTarget::Ingest { unit: "ns", format: None, tz: &Tz::Utc },
         CastTarget::Ingest { unit: "ns", format: Some("%Y-%m-%d"), tz: &Tz::Utc },
     ] {
-        check(&format!("str as {target:?}"), plan_peak(&stamps, target.op()), |budget| stamps.astype_in_budget(target, budget));
+        check(&format!("str as {target:?}"), cast_peak(&stamps, target), |budget| stamps.astype_in_budget(target, budget));
     }
     let epochs = Column::i64_from_options((0..ROWS).map(|i| (i != 3).then_some(i as i64)));
     for target in [CastTarget::Datetime { unit: "s" }, CastTarget::Ingest { unit: "s", format: None, tz: &Tz::Utc }] {
-        check(&format!("epoch as {target:?}"), plan_peak(&epochs, target.op()), |budget| epochs.astype_in_budget(target, budget));
+        check(&format!("epoch as {target:?}"), cast_peak(&epochs, target), |budget| epochs.astype_in_budget(target, budget));
     }
 }
 
@@ -401,7 +421,7 @@ fn an_explicit_format_parses_into_one_exact_buffer_inside_its_admission() {
         _ => Some(format!("2024/01/{:02}", i % 28 + 1)),
     }));
     let target = CastTarget::Ingest { unit: "ns", format: Some("%Y/%m/%d"), tz: &Tz::Utc };
-    let peak = plan_peak(&stamps, target.op());
+    let peak = cast_peak(&stamps, target);
     assert_eq!(peak, (ROWS * 8) as u64);
     check("formatted str as datetime", peak, |budget| stamps.astype_in_budget(target, budget));
     let out = stamps.astype(target).unwrap();
@@ -474,19 +494,19 @@ fn an_ingested_epoch_of_every_width_collects_one_exact_buffer() {
     let single = Column::f32(vec![1.5, f32::NAN, 3.0]);
     let target = CastTarget::Ingest { unit: "s", format: None, tz: &Tz::Utc };
     for (col, want) in [(narrow, [1_000_000_000, 2_000_000_000, 3_000_000_000]), (single, [1_500_000_000, i64::MIN, 3_000_000_000])] {
-        assert_eq!(plan_peak(&col, target.op()), 3 * 8);
+        assert_eq!(cast_peak(&col, target), 3 * 8);
         let (out, live) = measure_peak(|| col.astype(target).unwrap());
         assert!(out.equals(&Column::datetime(want.to_vec())), "{out:?}");
         assert!(live <= 3 * 8 + 64, "{live}");
     }
-    // A datetime is shared back; a bool has no epoch and plans nothing.
+    // A datetime is shared back; a bool has no epoch: its cast is refused before any plan.
     let stamps = Column::datetime(vec![5]);
-    assert_eq!(plan_peak(&stamps, target.op()), 0);
+    assert_eq!(cast_peak(&stamps, target), 0);
     assert!(stamps.astype(target).unwrap().equals(&stamps));
     let formatted = CastTarget::Ingest { unit: "ns", format: Some("%Y"), tz: &Tz::Utc };
     assert!(stamps.astype(formatted).unwrap().equals(&stamps));
     let flags = Column::bool(vec![true]);
-    assert_eq!(plan_peak(&flags, target.op()), 0);
+    assert!(matches!(target.action(&flags), Err(VolasError::DType(_))));
     assert!(matches!(flags.astype(target), Err(VolasError::DType(_))));
     assert!(matches!(Column::i64(vec![1]).astype(CastTarget::Ingest { unit: "weeks", format: None, tz: &Tz::Utc }), Err(VolasError::Value(_) | VolasError::DType(_))));
 }
@@ -496,7 +516,8 @@ fn an_ingestion_is_planned_from_the_input_dtype_before_the_input_exists() {
     // The plan of a list input, known by dtype and rows alone, is the plan of
     // the built column: one datetime row each, nothing for a shared datetime,
     // and the conversion's own error for a dtype it cannot read.
-    let plan = |dtype, rows| volas_core::plan_ingest_datetime(dtype, rows).map(|action| action.persistent_bytes());
+    let target = CastTarget::Ingest { unit: "s", format: None, tz: &Tz::Utc };
+    let plan = |dtype, rows| volas_core::plan_ingest_datetime(target, dtype, rows).map(|action| action.persistent_bytes());
     let columns = [
         Column::str_from_options((0..ROWS).map(|i| Some(format!("2024-01-{:02}", i % 28 + 1)))),
         Column::i64((0..ROWS as i64).collect()),
@@ -505,9 +526,8 @@ fn an_ingestion_is_planned_from_the_input_dtype_before_the_input_exists() {
         Column::f32(vec![1.5; ROWS]),
         Column::datetime(vec![5; ROWS]),
     ];
-    let target = CastTarget::Ingest { unit: "s", format: None, tz: &Tz::Utc };
     for col in &columns {
-        assert_eq!(plan(Some(col.dtype()), ROWS).unwrap(), u128::from(plan_peak(col, target.op())), "{:?}", col.dtype());
+        assert_eq!(plan(Some(col.dtype()), ROWS).unwrap(), u128::from(cast_peak(col, target)), "{:?}", col.dtype());
     }
     // A dtype known only once the input is built is planned at one row each.
     assert_eq!(plan(None, ROWS).unwrap(), (ROWS * 8) as u128);

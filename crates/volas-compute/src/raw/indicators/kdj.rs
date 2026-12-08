@@ -40,7 +40,7 @@ pub fn kdj_k(
     period_k: usize,
     init: f64,
 ) -> Vec<f64> {
-    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
+    if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
     let rsv = kdj_rsv(high, low, close, period_rsv);
     kernels::ewma_with_init(&rsv, period_k, init)
 }
@@ -55,7 +55,7 @@ pub fn kdj_d(
     period_d: usize,
     init: f64,
 ) -> Vec<f64> {
-    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
+    if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
     let rsv = kdj_rsv(high, low, close, period_rsv);
     let k = kernels::ewma_with_init(&rsv, period_k, init);
     kernels::ewma_with_init(&k, period_d, init)
@@ -71,7 +71,7 @@ pub fn kdj_j(
     period_d: usize,
     init: f64,
 ) -> Vec<f64> {
-    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
+    if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
     let rsv = kdj_rsv(high, low, close, period_rsv);
     let k = kernels::ewma_with_init(&rsv, period_k, init);
     let d = kernels::ewma_with_init(&k, period_d, init);

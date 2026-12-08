@@ -31,12 +31,17 @@
 use std::borrow::Cow;
 use volas_core::materialization::AdmittedWorkspace;
 
-use crate::raw::indicators::same_len;
-
 pub use volas_core::missing::{any_missing, is_missing};
 
 mod pointwise;
 pub(crate) use pointwise::{map_terms, repair_slots, Finiteness};
+
+/// Whether every input has the same length — the shape a multi-input kernel that reads
+/// its inputs unchecked requires; such a kernel gives an empty result otherwise.
+#[inline]
+pub(crate) fn same_len(inputs: &[&[f64]]) -> bool {
+    inputs.windows(2).all(|w| w[0].len() == w[1].len())
+}
 
 /// Whether any of `reads` — the inputs one per-row term reads — is missing.
 /// Branch-free, so a term's check compiles to a select.
@@ -201,38 +206,49 @@ impl CompleteRows {
     /// complete, else one pass over each input not known to be.
     pub fn of(inputs: &[Input]) -> CompleteRows {
         Self::classify(inputs, |range, inputs| {
-            Ok::<_, std::convert::Infallible>(range.filter(|&i| complete(inputs, i)).collect())
+            Ok::<_, std::convert::Infallible>(range.filter(|&row| {
+                inputs.iter().all(|input| !is_missing(input.values[row]))
+            }).collect())
         }).unwrap()
     }
 
     /// Classify and reserve the sparse row map within a directive's workspace.
     pub fn try_of(inputs: &[Input], workspace: AdmittedWorkspace) -> volas_core::Result<Self> {
         Self::classify(inputs, |range, inputs| {
-            let keep = |&i: &usize| complete(inputs, i);
+            let keep = |&row: &usize| inputs.iter().all(|input| !is_missing(input.values[row]));
             let mut rows = workspace.alloc_vec(range.clone().filter(keep).count(), 0)?;
             rows.extend(range.filter(keep));
             Ok(rows)
         })
     }
 
+    /// Number of positions in a sparse map. Complete inputs and leading
+    /// warm-up rows are represented by borrowed slices and need no map.
+    pub fn sparse_count(inputs: &[Input]) -> usize {
+        Self::sparse_range(inputs).1.map_or(0, |range| {
+            range.filter(|&row| inputs.iter().all(|input| !is_missing(input.values[row]))).count()
+        })
+    }
+
+    fn sparse_range(inputs: &[Input]) -> (usize, Option<std::ops::Range<usize>>) {
+        if inputs.iter().all(|x| x.has_missing == Some(false)) {
+            return (0, None);
+        }
+        let n = inputs.iter().map(|input| input.values.len()).min().unwrap_or(0);
+        let start = (0..n).find(|&i| inputs.iter().all(|input| !is_missing(input.values[i]))).unwrap_or(n);
+        let sparse = inputs.iter().any(|x| x.any_missing_from(start));
+        (start, sparse.then_some(start..n))
+    }
+
     fn classify<E>(
         inputs: &[Input],
-        kept: impl FnOnce(std::ops::Range<usize>, &[&[f64]]) -> Result<Vec<usize>, E>,
+        kept: impl FnOnce(std::ops::Range<usize>, &[Input<'_>]) -> Result<Vec<usize>, E>,
     ) -> Result<Self, E> {
-        if inputs.iter().all(|x| x.has_missing == Some(false)) {
-            return Ok(CompleteRows::All);
+        match Self::sparse_range(inputs) {
+            (_, Some(range)) => kept(range, inputs).map(Self::Kept),
+            (0, None) => Ok(Self::All),
+            (start, None) => Ok(Self::After(start)),
         }
-        let vals = values(inputs);
-        let n = height(&vals);
-        let start = (0..n).find(|&i| complete(&vals, i)).unwrap_or(n);
-        if !inputs.iter().any(|x| x.any_missing_from(start)) {
-            return Ok(if start == 0 {
-                CompleteRows::All
-            } else {
-                CompleteRows::After(start)
-            });
-        }
-        Ok(CompleteRows::Kept(kept(start..n, &vals)?))
     }
 
     /// `x` restricted to the complete rows (borrowed unless interior rows are dropped).

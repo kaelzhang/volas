@@ -23,7 +23,8 @@ use crate::error::{Result, VolasError};
 use crate::materialization::StateWorkspace;
 use crate::MemoryBudget;
 
-use super::state_buffer::{Staging, WordSession};
+use super::state_buffer::{WordScratch, WordSession};
+use super::state_buffer::ring::{RingLayout, RingSeed, RingSnapshot, RingStep};
 use super::{Anchors, Checkpoint, CheckpointRef, ComputedMeta, DataFrame, Directive, LiveState, Reach, StateBuffer, StateWords};
 
 /// The continuation a published row range leaves.
@@ -77,8 +78,31 @@ pub struct CacheSession<'id> {
     committed: StateBuffer,
     before: Option<StateBuffer>,
     projected: bool,
-    advanced: Option<(Option<StateBuffer>, f64)>,
+    advanced: Option<(Candidate, f64)>,
     _call: PhantomData<fn(&'id ()) -> &'id ()>,
+}
+
+enum Candidate {
+    Exclusive(StagedWrite),
+    Copied(StateBuffer),
+    StagedCopy(StateBuffer, StagedWrite),
+}
+
+enum StagedWrite {
+    Activity,
+    Words(WordScratch),
+}
+
+impl StagedWrite {
+    fn commit(self, state: &mut StateBuffer) {
+        match self {
+            Self::Activity => {
+                let committed = state.commit_staged();
+                assert!(committed, "the candidate did not stage a continuation");
+            }
+            Self::Words(mut scratch) => state.commit_words(&mut scratch),
+        }
+    }
 }
 
 impl CacheSession<'_> {
@@ -94,17 +118,79 @@ impl CacheSession<'_> {
         if self.advanced.is_some() {
             return Ok(None);
         }
-        // An exclusive word session steps in place: it was admitted when it was created.
+        let mut scratch = WordScratch::take(self.snapshot_words(), self.resident())?;
         let mut candidate = None;
         if self.committed.staging::<WordSession>().is_none() {
             self.stage_word_copy(&mut candidate)?;
         }
-        let slot = candidate.as_mut().unwrap_or(&mut self.committed);
-        let Staging { session, storage, staged } = slot.staging::<WordSession>().expect("an exclusive word session");
-        let (words, spare) = session.split(storage);
-        let Some(value) = step(frame, words, frame.origin, spare) else { return Ok(None) };
-        *staged = Some(session.advanced());
+        let source = candidate.as_ref().unwrap_or(&self.committed);
+        let words = source.words().expect("an exclusive word session");
+        let Some(value) = step(frame, words, frame.origin, scratch.words()) else { return Ok(None) };
+        self.stage(candidate, StagedWrite::Words(scratch), value);
+        Ok(Some(value))
+    }
+
+    fn stage(&mut self, copy: Option<StateBuffer>, write: StagedWrite, value: f64) {
+        let candidate = match copy {
+            Some(copy) => Candidate::StagedCopy(copy, write),
+            None => Candidate::Exclusive(write),
+        };
         self.advanced = Some((candidate, value));
+    }
+
+    fn resident(&self) -> u128 {
+        StateBuffer::resident_bytes([Some(&self.committed), self.before.as_ref()])
+    }
+
+    /// Size of the canonical snapshot at the lent endpoint, without encoding it.
+    #[doc(hidden)]
+    pub fn snapshot_words(&self) -> usize {
+        self.committed.snapshot_len()
+    }
+
+    /// Whether this session already carries a native rolling state.
+    #[doc(hidden)]
+    pub fn has_live_ring(&self) -> bool {
+        self.committed.is_ring()
+    }
+
+    /// Admit the transient descriptors of a chain too large for inline layout storage.
+    #[doc(hidden)]
+    pub fn admit_ring_layouts(&self, count: usize) -> Result<()> {
+        let resident = self.resident() + WordScratch::active_bytes();
+        MemoryBudget::host_default().check_transient(count, resident + count as u128 * size_of::<RingLayout>() as u128, "rolling state layouts")
+    }
+
+    /// Advance an admitted set of mirrored tails and kernel words. The decoder
+    /// binds frozen words once. A shared live source opens from its logical spans.
+    pub fn step_ring_words(
+        &mut self, frame: &DataFrame, layouts: &[RingLayout], snapshot_words: usize,
+        decode: impl for<'a> FnOnce(&'a [f64], &mut [RingSeed<'a>]) -> Option<()>,
+        encode: for<'a> fn(RingSnapshot<'a>, &mut [f64]),
+        step: impl FnOnce(&DataFrame, &mut RingStep<'_>) -> Result<Option<f64>>,
+    ) -> Result<Option<f64>> {
+        if self.advanced.is_some() || snapshot_words != self.snapshot_words() {
+            return Ok(None);
+        }
+        let mut copy = None;
+        if !self.committed.ring_is_exclusive() {
+            let layout_bytes = if layouts.len() > RingLayout::INLINE_NODES { size_of_val(layouts) as u128 } else { 0 };
+            let resident = self.resident() + WordScratch::active_bytes() + layout_bytes;
+            copy = self.committed.open_ring(layouts, snapshot_words, decode, encode, resident)?;
+            if copy.is_none() {
+                return Ok(None);
+            }
+        }
+        let slot = copy.as_mut().unwrap_or(&mut self.committed);
+        let mut ring = slot.exclusive_ring().expect("exclusive rolling state");
+        if !ring.matches(layouts) {
+            return Ok(None);
+        }
+        let Some(value) = step(frame, &mut ring)? else { return Ok(None); };
+        if !ring.prepare() {
+            return Ok(None);
+        }
+        self.stage(copy, StagedWrite::Activity, value);
         Ok(Some(value))
     }
 
@@ -113,7 +199,7 @@ impl CacheSession<'_> {
     #[cold]
     #[inline(never)]
     fn stage_word_copy(&self, candidate: &mut Option<StateBuffer>) -> Result<()> {
-        let before = self.before.as_ref().map_or(0, StateBuffer::allocated_bytes);
+        let before = self.resident() - self.committed.allocated_bytes() + WordScratch::active_bytes();
         let words = self.committed.snapshot(before, &mut MemoryBudget::host_default())?;
         let len = words.len();
         let count = len.checked_mul(WordSession::REGIONS).ok_or_else(|| VolasError::Memory("continuation state capacity overflows".into()))?;
@@ -142,14 +228,20 @@ impl CacheSession<'_> {
         }
         let Some(mut next) = open(&self.committed) else { return Ok(None) };
         let Some(value) = step(frame, &mut next)? else { return Ok(None) };
-        let mut candidate = None;
-        if let Some(staging) = self.committed.staging::<T>() {
-            // An exclusive session was admitted when it was created.
+        let candidate = if let Some(staging) = self.committed.staging::<T>() {
+            if staging.session.storage_len() != next.storage_len() || staging.storage_len != next.storage_len() {
+                return Ok(None);
+            }
             *staging.staged = Some(next);
+            Candidate::Exclusive(StagedWrite::Activity)
         } else {
-            let resident = StateBuffer::resident_bytes([Some(&self.committed), self.before.as_ref()]);
-            StateBuffer::stage_copy(&mut candidate, next, &self.committed, resident)?;
-        }
+            let resident = self.resident() + WordScratch::active_bytes();
+            let mut copy = None;
+            if !StateBuffer::stage_copy(&mut copy, next, &self.committed, resident)? {
+                return Ok(None);
+            }
+            Candidate::Copied(copy.expect("an initialized continuation"))
+        };
         self.advanced = Some((candidate, value));
         Ok(Some(value))
     }
@@ -333,8 +425,19 @@ impl DataFrame {
         Ok((tail, [meta.state.clone(), meta.state_before_last.clone()]))
     }
 
-    fn publish_next(&mut self, name: &str, pos: usize, value: f64, session: CacheSession<'_>, candidate: Option<StateBuffer>) {
-        let CacheSession { committed, before, .. } = session;
+    fn publish_next(&mut self, name: &str, pos: usize, value: f64, session: CacheSession<'_>, candidate: Candidate) {
+        let CacheSession { mut committed, .. } = session;
+        let advanced = match candidate {
+            Candidate::Exclusive(write) => {
+                write.commit(&mut committed);
+                committed
+            }
+            Candidate::Copied(copy) => copy,
+            Candidate::StagedCopy(mut copy, write) => {
+                write.commit(&mut copy);
+                copy
+            }
+        };
         let (origin, height) = (self.origin, self.height);
         let meta = self.computed.get_mut(name).expect("lent by this call");
         let row = meta.valid_rows;
@@ -344,13 +447,8 @@ impl DataFrame {
         meta.note_written(&self.columns[pos], origin, row, row + 1);
         meta.valid_rows = row + 1;
         meta.state_at += 1;
-        let mut advanced = candidate.unwrap_or(committed);
-        // The step staged the next row's activity beside the last one (a copied live
-        // session already holds it), so the commit cannot fail.
-        advanced.commit_staged();
         meta.state_before_last = advanced.previous();
         meta.state = Some(advanced);
-        drop(before);
         #[cfg(debug_assertions)]
         self.debug_check();
     }

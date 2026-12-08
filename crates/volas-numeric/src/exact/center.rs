@@ -2,7 +2,9 @@
 
 use std::ops::{Add, Mul, Neg, Sub};
 
-use super::Exact;
+use super::ExactExpansion;
+use crate::partials::ordinary;
+use crate::{SpillBudget, SpillExhausted};
 use crate::ieee::{compensated_add, mean_of_words, two_diff, two_prod, two_sum};
 
 /// Error-free two-word primitives shared by native `f64` and wide-exponent numbers.
@@ -200,12 +202,27 @@ impl Center {
     /// expansion if the ordinary accumulator cannot hold the sum in two words.
     #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
     pub fn of(values: impl Iterator<Item = f64> + Clone) -> Self {
-        Self::of_rows(values.map(|value| [value]))[0]
+        ordinary(Self::try_of(values, None))
+    }
+
+    #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
+    pub(crate) fn try_of(
+        values: impl Iterator<Item = f64> + Clone, budget: Option<&SpillBudget>,
+    ) -> Result<Self, SpillExhausted> {
+        let [center] = Self::try_of_rows(values.map(|value| [value]), budget)?;
+        Ok(center)
     }
 
     /// Compute centers over the same rows in one pass, as in pairwise moments.
     #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
     pub fn of_rows<const N: usize>(rows: impl Iterator<Item = [f64; N]> + Clone) -> [Self; N] {
+        ordinary(Self::try_of_rows(rows, None))
+    }
+
+    #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
+    pub(crate) fn try_of_rows<const N: usize>(
+        rows: impl Iterator<Item = [f64; N]> + Clone, budget: Option<&SpillBudget>,
+    ) -> Result<[Self; N], SpillExhausted> {
         let mut count = 0;
         let mut sums = [(0.0, 0.0, true); N];
         for row in rows.clone() {
@@ -216,29 +233,17 @@ impl Center {
             }
             count += 1;
         }
-        macro_rules! center_at {
-            ($column:ident) => {{
-                let (high, low, exact) = sums[$column];
-                let words = if exact {
-                    two_sum(high, low)
-                } else {
-                    sum_words(rows.clone().map(|row| row[$column]))
-                };
-                Self::from_sum(words, count as f64)
-            }};
+        let mut centers = [Self::default(); N];
+        for (column, center) in centers.iter_mut().enumerate() {
+            let (high, low, exact) = sums[column];
+            let words = if exact {
+                two_sum(high, low)
+            } else {
+                sum_words(rows.clone().map(|row| row[column]), budget)?
+            };
+            *center = Self::from_sum(words, count as f64);
         }
-        // On x86 the standard array constructor can outline this closure
-        // without its caller's FMA feature. Keep those calls in the kernel.
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        {
-            let mut centers = [Self::default(); N];
-            for (column, center) in centers.iter_mut().enumerate() {
-                *center = center_at!(column);
-            }
-            centers
-        }
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-        std::array::from_fn(|column| center_at!(column))
+        Ok(centers)
     }
 
     /// Sum the second and third deviation powers and the absolute cube sum
@@ -273,13 +278,15 @@ impl Center {
 
 #[cold]
 #[inline(never)]
-fn sum_words(values: impl Iterator<Item = f64>) -> (f64, f64) {
-    let mut sum = Exact::default();
+fn sum_words(
+    values: impl Iterator<Item = f64>, budget: Option<&SpillBudget>,
+) -> Result<(f64, f64), SpillExhausted> {
+    let mut sum = ExactExpansion::with_budget(budget);
     for value in values {
-        sum.add(value);
+        sum.try_add(value)?;
     }
-    let (high, low, _) = sum.csum_words();
-    (high, low)
+    let (high, low, _) = sum.try_csum_words()?;
+    Ok((high, low))
 }
 
 #[cfg(test)]

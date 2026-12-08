@@ -2,12 +2,17 @@
 
 use std::alloc::Layout;
 use std::any::Any;
+use std::cell::RefCell;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::materialization::{
     state::{share_bytes, StateCharge, StateShare}, MemoryBudget, StateWorkspace,
 };
 use crate::{Result, VolasError};
+
+pub(super) mod ring;
+use ring::RingBuffer;
 
 /// A carried state, shared on frame slices.
 ///
@@ -26,6 +31,7 @@ enum Row {
 
 enum StateStorage {
     Words(Vec<f64>),
+    Ring { buffer: Box<RingBuffer>, bytes: u128 },
     Live { buffer: Box<dyn ErasedState>, bytes: u128 },
 }
 
@@ -66,7 +72,7 @@ impl fmt::Debug for StateBuffer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0.get() {
             StateStorage::Words(words) => f.debug_tuple("StateBuffer").field(words).finish(),
-            StateStorage::Live { .. } => f.write_str("StateBuffer(live continuation state)"),
+            StateStorage::Live { .. } | StateStorage::Ring { .. } => f.write_str("StateBuffer(live continuation state)"),
         }
     }
 }
@@ -85,14 +91,12 @@ pub trait LiveState: Copy + Send + Sync + 'static {
         None
     }
 
-    /// The storage this activity keeps beside its header: none by default.
-    fn storage_len(&self) -> usize {
-        0
-    }
+    /// The storage this activity keeps beside its header.
+    fn storage_len(&self) -> usize;
 
     /// Fill a new copy's storage from the words of the state this activity was opened
-    /// from, when that state is not a session of this type.
-    fn seed_storage(&self, _words: &[f64], _storage: &mut [Self::Item]) {}
+    /// from. Return `None` when the source or destination has the wrong shape.
+    fn seed_storage(&self, words: &[f64], storage: &mut [Self::Item]) -> Option<()>;
 }
 
 trait ErasedState: Any + Send + Sync {
@@ -144,16 +148,11 @@ impl<T: LiveState> ErasedState for LiveBuffer<T> {
 /// describes, its storage, and the slot the step stages the next row's activity in.
 pub(crate) struct Staging<'a, T: LiveState> {
     pub(crate) session: T,
-    pub(crate) storage: &'a mut [T::Item],
+    pub(crate) storage_len: usize,
     pub(crate) staged: &'a mut Option<T>,
 }
 
-/// Frozen-format state words held live in three regions of one storage: the last
-/// row's words, the words of the row before when the session keeps that record, and a
-/// spare region. A step writes the next row's words into the spare region only, so a
-/// step that declines leaves both rows as they were; once the row is published the
-/// spare region holds the last row and the former last row is its record. They read as
-/// words ([`StateBuffer::words`]) like frozen ones.
+/// The last two committed frozen-format rows. The next row is prepared separately.
 #[derive(Clone, Copy)]
 pub(crate) struct WordSession {
     len: usize,
@@ -162,10 +161,8 @@ pub(crate) struct WordSession {
 }
 
 impl WordSession {
-    /// The regions of one session's storage.
-    pub(crate) const REGIONS: usize = 3;
+    pub(crate) const REGIONS: usize = 2;
 
-    /// A session holding `words` (in the first region of `storage`, three times their length).
     pub(crate) fn seed(words: &[f64], storage: &mut [f64]) -> Self {
         storage[..words.len()].copy_from_slice(words);
         Self { len: words.len(), current: 0, previous: None }
@@ -176,38 +173,22 @@ impl WordSession {
     }
 
     fn current(self, storage: &[f64]) -> &[f64] {
-        &storage[self.at(self.current)..self.at(self.current) + self.len]
+        let start = self.at(self.current);
+        &storage[start..start + self.len]
     }
 
-    /// The region that is neither the last row nor its record.
-    fn spare(self) -> u8 {
-        (0..).find(|&region| region != self.current && Some(region) != self.previous).expect("three regions")
-    }
-
-    /// The last row's words and the spare region, which a step writes the next row into.
-    pub(crate) fn split(self, storage: &mut [f64]) -> (&[f64], &mut [f64]) {
-        let (current, spare) = (self.at(self.current), self.at(self.spare()));
-        if current < spare {
-            let (head, tail) = storage.split_at_mut(spare);
-            (&head[current..current + self.len], &mut tail[..self.len])
-        } else {
-            let (head, tail) = storage.split_at_mut(current);
-            (&tail[..self.len], &mut head[spare..spare + self.len])
-        }
-    }
-
-    /// The session once the spare region holds the next row: the last row becomes its record.
-    pub(crate) fn advanced(self) -> Self {
-        Self { current: self.spare(), previous: Some(self.current), ..self }
+    fn commit(self, storage: &mut [f64], next: &[f64]) -> Self {
+        let current = 1 - self.current;
+        let start = self.at(current);
+        storage[start..start + self.len].copy_from_slice(next);
+        Self { current, previous: Some(self.current), ..self }
     }
 }
 
 impl LiveState for WordSession {
     type Item = f64;
 
-    fn snapshot_len(&self) -> usize {
-        self.len
-    }
+    fn snapshot_len(&self) -> usize { self.len }
 
     fn write_snapshot(&self, storage: &[f64], output: &mut [f64]) {
         output.copy_from_slice(self.current(storage));
@@ -215,6 +196,86 @@ impl LiveState for WordSession {
 
     fn previous(&self) -> Option<Self> {
         self.previous.map(|current| Self { current, previous: None, ..*self })
+    }
+
+    fn storage_len(&self) -> usize { Self::REGIONS * self.len }
+
+    fn seed_storage(&self, words: &[f64], storage: &mut [f64]) -> Option<()> {
+        if words.len() != self.len || storage.len() != self.storage_len() {
+            return None;
+        }
+        let start = self.at(self.current);
+        storage[start..start + self.len].copy_from_slice(words);
+        Some(())
+    }
+}
+
+const WORD_POOL_BYTES: u64 = 1024 * 1024;
+// A scoped worker can prepare a candidate that the calling thread publishes.
+static ACTIVE_WORD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static WORD_POOL: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Taken out of the pool for the whole transaction, including caller code.
+pub(super) struct WordScratch {
+    words: Vec<f64>,
+    charged: u64,
+}
+
+impl WordScratch {
+    pub(super) fn take(len: usize, resident: u128) -> Result<Self> {
+        let mut scratch = Self { words: WORD_POOL.with_borrow_mut(std::mem::take), charged: 0 };
+        if scratch.words.capacity() < len {
+            scratch.words = Vec::new();
+        }
+        scratch.charge(len, resident, (len as u128 * 8).max(vec_bytes(&scratch.words)))?;
+        if scratch.words.capacity() < len {
+            crate::reserve_row_storage(len, "continuation scratch", |n| scratch.words.try_reserve_exact(n))?;
+            scratch.charge(len, resident, vec_bytes(&scratch.words))?;
+        }
+        scratch.words.resize(len, 0.0);
+        Ok(scratch)
+    }
+
+    fn charge(&mut self, len: usize, resident: u128, bytes: u128) -> Result<()> {
+        let budget = MemoryBudget::host_default();
+        let added = bytes - u128::from(self.charged);
+        let mut active = ACTIVE_WORD_BYTES.load(Ordering::Relaxed);
+        loop {
+            budget.check_transient(len, resident + u128::from(active) + added, "continuation scratch")?;
+            let added = added as u64; // The host ceiling is a u64.
+            if added == 0 {
+                return Ok(());
+            }
+            match ACTIVE_WORD_BYTES.compare_exchange_weak(active, active + added, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => {
+                    self.charged += added;
+                    return Ok(());
+                }
+                Err(observed) => active = observed,
+            }
+        }
+    }
+
+    pub(super) fn words(&mut self) -> &mut [f64] { &mut self.words }
+
+    pub(super) fn active_bytes() -> u128 { u128::from(ACTIVE_WORD_BYTES.load(Ordering::Relaxed)) }
+}
+
+impl Drop for WordScratch {
+    fn drop(&mut self) {
+        ACTIVE_WORD_BYTES.fetch_sub(self.charged, Ordering::Relaxed);
+        if vec_bytes(&self.words) <= u128::from(WORD_POOL_BYTES) {
+            let _ = WORD_POOL.try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.capacity() < self.words.capacity() {
+                    self.words.clear();
+                    *pool = std::mem::take(&mut self.words);
+                }
+            });
+        }
     }
 }
 
@@ -228,11 +289,16 @@ impl StateBuffer {
     pub fn words(&self) -> Option<&[f64]> {
         match self.0.get() {
             StateStorage::Words(words) => Some(words),
+            StateStorage::Ring { .. } => None,
             StateStorage::Live { buffer, .. } => {
                 let words = (buffer.as_ref() as &dyn Any).downcast_ref::<LiveBuffer<WordSession>>()?;
                 Some(words.at(self.1)?.current(&words.storage))
             }
         }
+    }
+
+    pub(super) fn is_ring(&self) -> bool {
+        matches!(self.0.get(), StateStorage::Ring { .. })
     }
 
     /// Explicitly encode a live state, borrowing existing frozen words.
@@ -252,26 +318,28 @@ impl StateBuffer {
     }
 
     pub(crate) fn snapshot_vec(&self, workspace: &mut StateWorkspace) -> Result<StateSnapshot<'static>> {
-        let len = match self.0.get() {
-            StateStorage::Words(words) => words.len(),
-            StateStorage::Live { buffer, .. } => buffer.snapshot_len(),
-        };
+        let len = self.snapshot_len();
         let mut reservation = workspace.claim(len, len as u128 * 8)?;
         let mut words = reservation.alloc_vec(len)?;
         words.resize(len, 0.0);
         match self.0.get() {
             StateStorage::Words(source) => words.copy_from_slice(source),
+            StateStorage::Ring { buffer, .. } => buffer.write_snapshot(self.1, &mut words),
             StateStorage::Live { buffer, .. } => buffer.write_snapshot(self.1, &mut words),
         }
         Ok(StateSnapshot(SnapshotWords::Owned { words, _charge: reservation.charge() }))
     }
 
     pub(crate) fn snapshot_bytes(&self) -> u128 {
-        let len = match self.0.get() {
+        self.snapshot_len() as u128 * 8
+    }
+
+    pub(super) fn snapshot_len(&self) -> usize {
+        match self.0.get() {
             StateStorage::Words(words) => words.len(),
+            StateStorage::Ring { buffer, .. } => buffer.snapshot_len(),
             StateStorage::Live { buffer, .. } => buffer.snapshot_len(),
-        };
-        len as u128 * 8
+        }
     }
 
     #[doc(hidden)]
@@ -331,8 +399,12 @@ impl StateBuffer {
     /// The same session one row earlier, sharing this allocation.
     #[doc(hidden)]
     pub fn previous(&self) -> Option<Self> {
-        let StateStorage::Live { buffer, .. } = self.0.get() else { return None; };
-        (self.1 == Row::Last && buffer.has_previous()).then(|| Self(self.0.clone(), Row::Previous))
+        let has_previous = match self.0.get() {
+            StateStorage::Words(_) => false,
+            StateStorage::Ring { buffer, .. } => buffer.has_previous(),
+            StateStorage::Live { buffer, .. } => buffer.has_previous(),
+        };
+        (self.1 == Row::Last && has_previous).then(|| Self(self.0.clone(), Row::Previous))
     }
 
     /// Whether both handles hold the same physical allocation.
@@ -346,12 +418,24 @@ impl StateBuffer {
         let row = self.1;
         let buffer = self.live_mut::<T>()?;
         let session = buffer.at(row)?;
-        Some(Staging { session, storage: &mut buffer.storage, staged: &mut buffer.staged })
+        Some(Staging { session, storage_len: buffer.storage.len(), staged: &mut buffer.staged })
+    }
+
+    pub(super) fn commit_words(&mut self, scratch: &mut WordScratch) {
+        let row = self.1;
+        let buffer = self.live_mut::<WordSession>().expect("exclusive word session");
+        let session = buffer.at(row).expect("projected word session");
+        buffer.state = Some(session.commit(&mut buffer.storage, scratch.words()));
+        self.1 = Row::Last;
     }
 
     /// Commit a staged activity as the last row. `false` when none was staged.
     pub(crate) fn commit_staged(&mut self) -> bool {
-        let committed = self.erased_mut().is_some_and(|buffer| buffer.commit_staged());
+        let committed = if let Some(buffer) = self.ring_mut() {
+            buffer.commit_staged()
+        } else {
+            self.erased_mut().is_some_and(|buffer| buffer.commit_staged())
+        };
         if committed {
             self.1 = Row::Last;
         }
@@ -360,7 +444,9 @@ impl StateBuffer {
 
     /// Drop a staged activity: the session stays at the row it described.
     pub(crate) fn discard_staged(&mut self) {
-        if let Some(buffer) = self.erased_mut() {
+        if let Some(buffer) = self.ring_mut() {
+            buffer.discard_staged();
+        } else if let Some(buffer) = self.erased_mut() {
             buffer.discard_staged();
         }
     }
@@ -376,26 +462,37 @@ impl StateBuffer {
     /// is the shared session's own, or is seeded from the state's words.
     #[cold]
     #[inline(never)]
-    pub(crate) fn stage_copy<T: LiveState>(slot: &mut Option<Self>, session: T, source: &Self, resident: u128) -> Result<()> {
+    pub(crate) fn stage_copy<T: LiveState>(slot: &mut Option<Self>, session: T, source: &Self, resident: u128) -> Result<bool> {
+        *slot = None;
         let count = session.storage_len();
-        let bytes = Self::stage_bytes::<T>(slot, count)?;
-        let words = match source.live_storage::<T>() {
-            Some(_) => None,
-            None if count == 0 => None,
-            // A state of another form encodes its words for the new session's storage.
-            None => Some(source.snapshot(resident, &mut MemoryBudget::host_default())?),
+        let shared = source.live_storage::<T>();
+        if shared.is_some_and(|storage| {
+            storage.len() != count || source.live::<T>().is_none_or(|prior| prior.storage_len() != count)
+        }) {
+            return Ok(false);
+        }
+        let words = if shared.is_none() && count != 0 {
+            Some(source.snapshot(resident.saturating_sub(source.allocated_bytes()), &mut MemoryBudget::host_default())?)
+        } else {
+            None
         };
-        let encoded = words.as_ref().map_or(0, |words| if source.words().is_some() { 0 } else { words.len() as u128 * 8 });
+        let encoded = words.as_ref().map_or(0, |words| if source.words().is_some() { 0 } else { size_of_val(words.as_ref()) as u128 });
+        let bytes = Self::stage_bytes::<T>(slot, count)?;
         let mut workspace = StateWorkspace::admit_host("live continuation state", resident + encoded, bytes)?;
-        Self::stage_live(slot, count, &mut workspace, |storage| {
-            match (source.live_storage::<T>(), &words) {
-                (Some(shared), _) => storage.copy_from_slice(shared),
-                (None, Some(words)) => session.seed_storage(words, storage),
-                (None, None) => {}
+        let mut valid = true;
+        let mut candidate = None;
+        Self::stage_live(&mut candidate, count, &mut workspace, |storage| {
+            if let Some(shared) = shared {
+                storage.copy_from_slice(shared);
+            } else {
+                valid = session.seed_storage(words.as_deref().unwrap_or(&[]), storage).is_some();
             }
             session
         })?;
-        Ok(())
+        if valid {
+            *slot = candidate;
+        }
+        Ok(valid)
     }
 
     /// Bytes in the holder and the inline header of a fixed-size activity.
@@ -409,7 +506,7 @@ impl StateBuffer {
     pub fn allocated_bytes(&self) -> u128 {
         match self.0.get() {
             StateStorage::Words(words) => Self::FROZEN_HEADER_BYTES as u128 + vec_bytes(words),
-            StateStorage::Live { bytes, .. } => *bytes,
+            StateStorage::Live { bytes, .. } | StateStorage::Ring { bytes, .. } => *bytes,
         }
     }
 

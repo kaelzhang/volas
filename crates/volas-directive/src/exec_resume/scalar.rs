@@ -53,6 +53,21 @@ pub fn execute_resume_step(
     next: &mut [f64],
     scratch: &mut ResumeScratch,
 ) -> Option<f64> {
+    scalar_step(df, node, prev_state, (row, since), next, Some(scratch))
+}
+
+/// A canonical step into storage already private to a cache transaction.
+/// A decline may have written part of the destination.
+pub(crate) fn step_prepared(
+    df: &DataFrame, node: &Ast, prev_state: &[f64], position: (usize, usize), next: &mut [f64],
+) -> Option<f64> {
+    scalar_step(df, node, prev_state, position, next, None)
+}
+
+fn scalar_step(
+    df: &DataFrame, node: &Ast, prev_state: &[f64], (row, since): (usize, usize), next: &mut [f64],
+    scratch: Option<&mut ResumeScratch>,
+) -> Option<f64> {
     if next.len() != prev_state.len() || row >= df.height()
         || !super::holds_operands(df, node, row, since) {
         return None;
@@ -72,8 +87,7 @@ pub fn execute_resume_step(
             return super::state::recurrence_step(&bc, codec, prev_state, next, values);
         }
     }
-    let staged = scratch.staged(prev_state.len());
-    let value = match node.continuation() {
+    let step = |staged: &mut [f64]| match node.continuation() {
         crate::types::Continuation::Chain(_) => super::chain::step(df, node, prev_state, row, staged),
         crate::types::Continuation::Own(cmd) if resume_of(cmd) == Resume::Step => {
             super::state::planned_step(df, &bound(cmd), prev_state, row, staged, |slot, default, wanted| {
@@ -81,7 +95,10 @@ pub fn execute_resume_step(
             })
         }
         _ => None,
-    }?;
+    };
+    let Some(scratch) = scratch else { return step(next); };
+    let staged = scratch.staged(prev_state.len());
+    let value = step(staged)?;
     next.copy_from_slice(staged);
     Some(value)
 }

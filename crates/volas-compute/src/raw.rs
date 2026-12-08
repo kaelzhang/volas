@@ -11,3 +11,8 @@
 pub mod indicators;
 pub mod kernels;
 pub(crate) mod smoothing;
+mod working_set;
+pub use working_set::KernelWorkset;
+
+#[cfg(test)]
+mod read_work;

@@ -14,7 +14,7 @@ pub fn tr(high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
 
 /// Batch TR with a remembered fact, or admission folded into its existing reads.
 pub fn tr_with(high: &[f64], low: &[f64], close: &[f64], complete: bool) -> Vec<f64> {
-    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
+    if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
     missing::map_terms(high.len(), 1, complete, |i| [high[i], low[i], close[i - 1]], |_, inputs| tr_value(inputs))
 }
 
@@ -27,7 +27,7 @@ pub fn tr_with(high: &[f64], low: &[f64], close: &[f64], complete: bool) -> Vec<
 /// NaN from `inf − inf`, and the initial range's signed zero on a tie.
 #[inline]
 pub fn tr_at(high: &[f64], low: &[f64], close: &[f64], i: usize) -> f64 {
-    if i == 0 || i >= high.len() || !crate::raw::indicators::same_len(&[high, low, close]) { return f64::NAN; }
+    if i == 0 || i >= high.len() || !crate::missing::same_len(&[high, low, close]) { return f64::NAN; }
     tr_at_aligned(high, low, close, i)
 }
 

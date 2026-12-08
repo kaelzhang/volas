@@ -13,7 +13,15 @@ use crate::array_like::NumpyKind;
 use crate::frame_input::{check_planned, Planned};
 use crate::materializes::Materializes;
 use crate::numpy_input::{numpy_bools, numpy_input, NumpyValues, Plain};
-use crate::sequence::{admit_cells, declared_cells, is_sequence, listed, sequence_items, LIST_SLOT};
+use crate::sequence::{admit_cells, declared_cells, is_sequence, listed, sequence_items, CellLayout, LIST_SLOT};
+
+pyo3::create_exception!(
+    volas_rs,
+    DeclaredValueError,
+    PyTypeError,
+    "A value its column's declared dtype does not hold: a `TypeError` naming that dtype, \
+     named by its column where a frame builds one."
+);
 
 /// Genuine NumPy time scalars, separate from any container with a time dtype.
 pub(crate) fn is_numpy_time_scalar(obj: &Bound<'_, PyAny>, kind: &str) -> PyResult<bool> {
@@ -303,10 +311,10 @@ pub(crate) fn applies<T>(converted: PyResult<T>) -> PyResult<Option<T>> {
 pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
     let depth = CoerceDepth::ROOT;
     if let Ok(list) = v.cast_exact::<PyList>() {
-        return list_to_column_at(list, depth.descend()?, None);
+        return list_to_column(list, None);
     }
     if let Ok(t) = v.cast_exact::<pyo3::types::PyTuple>() {
-        return list_to_column_at(&PyList::new(v.py(), t)?, depth.descend()?, None);
+        return tuple_to_column(t, None);
     }
     // A volas Series clones its Column directly (preserving dtype + volas.NA).
     if let Some(s) = borrowed::<PySeries>(v)? {
@@ -342,8 +350,8 @@ pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>) -> PyResult<Column> {
         return crate::frame_input::ColumnPlan::build(plan, volas_core::host_memory());
     }
     match ValuesRoute::of(v, rank)? {
-        Some(route) => route.read(v, depth, None),
-        None => Err(column_value_error()),
+        (Some(route), _) => route.read(v, depth, None),
+        (None, _) => Err(column_value_error()),
     }
 }
 
@@ -383,15 +391,17 @@ pub(crate) enum ValuesRoute {
 }
 
 impl ValuesRoute {
-    /// The route `v` of array-like rank `rank` is read by (an element kind volas has no
-    /// dtype for refused); `None` when `v` is neither an array-like nor a sequence volas
-    /// reads. A declared dtype decides the route when [`Materializes::array_like`] says it
-    /// does (a NumPy dtype, which declares an item size); otherwise the items are read.
-    pub(crate) fn of(v: &Bound<'_, PyAny>, rank: Option<usize>) -> PyResult<Option<Self>> {
+    /// The route `v` of array-like rank `rank` is read by, and what it materializes to
+    /// — the one owner of both, for a plan and an unplanned read alike. An element
+    /// kind volas has no dtype for is refused before anything is read. The route is
+    /// `None` when `v` is neither an array-like nor a sequence volas reads. A declared
+    /// dtype decides the route when [`Materializes::array_like`] says it does (a NumPy
+    /// dtype, which declares an item size); otherwise the items are read and their
+    /// values decide.
+    pub(crate) fn of(v: &Bound<'_, PyAny>, rank: Option<usize>) -> PyResult<(Option<Self>, Materializes)> {
         match Materializes::array_like(v)? {
-            Some(read) => Self::decided(v, read, rank),
-            None if is_sequence(v)? => Ok(Some(Self::Listed)),
-            None => Ok(None),
+            Some(read) => Ok((Self::decided(v, read, rank)?, read)),
+            None => Ok((is_sequence(v)?.then_some(Self::Listed), Materializes::Undecided)),
         }
     }
 
@@ -400,7 +410,7 @@ impl ValuesRoute {
     /// `PyList` from `tolist()`, an unsigned one converts once via `numpy.asarray` and is
     /// widened, a datetime64 one reads its instants, and an integer, float, bool or text
     /// one is read item by item as the dtype decided (`None` when it is no sequence).
-    pub(crate) fn decided(v: &Bound<'_, PyAny>, read: Materializes, rank: Option<usize>) -> PyResult<Option<Self>> {
+    fn decided(v: &Bound<'_, PyAny>, read: Materializes, rank: Option<usize>) -> PyResult<Option<Self>> {
         match read {
             Materializes::Refused(no) => Err(no.error()),
             Materializes::Undecided if rank != Some(1) => Err(column_rank_error()),
@@ -424,7 +434,8 @@ impl ValuesRoute {
                 let raw = v.call_method0("tolist")?;
                 let list = expect_list(&raw, "tolist()")?;
                 check_planned(planned, list.len())?;
-                list_to_column_at(list, depth.descend()?, planned)
+                depth.descend()?;
+                list_to_column(list, planned)
             }
             Self::Unsigned => {
                 admit_cells(declared_cells(v)?, 8, "NumPy values")?;
@@ -449,7 +460,8 @@ impl ValuesRoute {
             Self::Listed => {
                 let list = listed(v, planned)?;
                 check_planned(planned, list.len())?;
-                list_to_column_at(&list, depth.descend()?, planned)
+                depth.descend()?;
+                list_to_column(&list, planned)
             }
         }
     }
@@ -490,145 +502,36 @@ pub(crate) fn plain_ndarray_to_column(
                 }
             }
             let raw = ndarray_method(v, "tolist", &[], None)?;
-            list_to_column_at(expect_list(&raw, "tolist()")?, depth.descend()?, planned)
+            depth.descend()?;
+            list_to_column(expect_list(&raw, "tolist()")?, planned)
         }
     }
 }
 
 /// The items of the 1-D sequence `v` read as `dtype` (int64, float64, bool or str): an
 /// input whose dtype decides its column but whose values NumPy does not hold in a
-/// layout volas reads directly — read at most to the `planned` rows, a string column
-/// admitted against the `planned` source's priced bytes.
+/// layout volas reads directly — read at most to the `planned` rows, each item by the
+/// scalar intake's rules for the declared dtype ([`crate::sequence::declared_column`]),
+/// a string column admitted against the `planned` source's priced bytes.
 fn items_column(v: &Bound<'_, PyAny>, dtype: DType, planned: Planned) -> PyResult<Column> {
     if !is_sequence(v)? {
         return Err(column_value_error());
     }
     let listed = listed(v, planned)?;
     check_planned(planned, listed.len())?;
-    let list = normalize_list_scalars(&listed)?.unwrap_or(listed);
-    let items = list.as_any();
-    match dtype {
-        DType::I64 => {
-            let values = sequence_items::<crate::cell_scalar::ListInt>(items, "int64 values")?;
-            Ok(Column::i64(values.into_iter().map(|x| x.0).collect()))
-        }
-        DType::F64 => Ok(Column::f64(sequence_items::<f64>(items, "float64 values")?)),
-        DType::Bool => Ok(Column::bool(sequence_items::<bool>(items, "bool values")?)),
-        DType::Utf8 => crate::sequence::str_column_from_list(&list, planned)?.ok_or_else(column_value_error),
-        _ => unreachable!("an item-by-item read is int64, float64, bool or str"), // LCOV_EXCL_LINE
-    }
+    crate::sequence::declared_column(|| listed.iter(), listed.len(), dtype, planned)
 }
 
-/// Stage 2: infer a column from a Python `list`, running each normalization pass at most
-/// once; a string column is admitted against the `planned` source's priced bytes.
+/// Stage 2: a column from the cells of a Python `list`, each classified once and the one
+/// column they decide built ([`CellLayout`]); a string column is admitted against the
+/// `planned` source's priced bytes.
 pub(crate) fn list_to_column(list: &Bound<'_, PyList>, planned: Planned) -> PyResult<Column> {
-    list_to_column_at(list, CoerceDepth::ROOT.descend()?, planned)
+    CellLayout::read(list.iter(), list.len())?.build(|| list.iter(), planned)
 }
 
-fn list_to_column_at(list: &Bound<'_, PyList>, _depth: CoerceDepth, planned: Planned) -> PyResult<Column> {
-    let list = normalize_list_scalars(list)?.unwrap_or_else(|| list.clone());
-    if let Some(col) = infer_list_column(&list, planned)? { return Ok(col); }
-    if let Some(normalized) = normalize_missing_symbols(&list)? {
-        if let Some(col) = infer_list_column(&normalized, planned)? { return Ok(col); }
-    }
-    Err(column_value_error())
-}
-
-fn infer_list_column(list: &Bound<'_, PyList>, planned: Planned) -> PyResult<Option<Column>> {
-    let v = list.as_any();
-    // A Python list infers its dtype like pandas/NumPy: all-bool -> bool, all-int
-    // -> int64, else float64 (empty -> float64). Bool / int are tried before float
-    // because a strict bool/int extraction won't match a float list.
-    if let Some(vv) = applies(sequence_items::<bool>(v, "bool values"))? {
-        if !vv.is_empty() {
-            return Ok(Some(Column::bool(vv)));
-        }
-    }
-    if let Some(vv) = applies(sequence_items::<crate::cell_scalar::ListInt>(v, "int64 values"))? {
-        if !vv.is_empty() {
-            return Ok(Some(Column::i64(vv.into_iter().map(|x| x.0).collect())));
-        }
-    }
-    // Values with NO exact volas representation must error, never silently
-    // demote to lossy float64:
-    //  - a python int beyond i64 (no uint64 dtype; 2^63 and 2^63+1 would
-    //    collapse to the same f64).
-    //  - a Decimal (exact-decimal intent; no object dtype to keep it).
-    // And a list of datetime-like scalars builds a datetime column rather
-    // than falling through to the generic error.
-    let (datetime, integers) = list_special_cases(list)?;
-    if let Some(col) = datetime {
-        return Ok(Some(col));
-    }
-    let check_float_inference = || -> PyResult<()> {
-        if !integers.is_empty() {
-            Column::i64(integers).convert_lossless(DType::F64).map_err(pyerr)?;
-        }
-        Ok(())
-    };
-    if let Some(vv) = applies(sequence_items::<f64>(v, "float64 values"))? {
-        check_float_inference()?;
-        return Ok(Some(Column::f64(vv)));
-    }
-    if let Some(col) = crate::sequence::str_column_from_list(list, planned)? {
-        return Ok(Some(col));
-    }
-    // A list containing `None` carries missing values: infer the present values'
-    // dtype (bool -> int -> float, like the dense case) and mark each `None` cell
-    // `volas.NA`. int/bool keep their dtype (pandas upcasts to float/object).
-    if let Some(vv) = applies(sequence_items::<Option<bool>>(v, "bool values"))? {
-        if vv.iter().any(Option::is_some) {
-            return Ok(Some(Column::bool_from_options(vv)));
-        }
-    }
-    if let Some(vv) = applies(sequence_items::<Option<crate::cell_scalar::ListInt>>(v, "int64 values"))? {
-        if vv.iter().any(Option::is_some) {
-            return Ok(Some(Column::i64_from_options(vv.into_iter().map(|x| x.map(|i| i.0)))));
-        }
-    }
-    if let Some(vv) = applies(sequence_items::<Option<f64>>(v, "float64 values"))? {
-        check_float_inference()?;
-        // a float carries missing in-band as NaN (also the all-`None` fallback).
-        return Ok(Some(Column::f64(vv.iter().map(|x| x.unwrap_or(f64::NAN)).collect())));
-    }
-    if let Some(col) = crate::sequence::optional_str_column_from_list(list, planned)? {
-        return Ok(Some(col));
-    }
-    Ok(None)
-}
-
-fn normalize_missing_symbols<'py>(list: &Bound<'py, PyList>) -> PyResult<Option<Bound<'py, PyList>>> {
-    let py = list.py();
-    let missing = |item: &Bound<'_, PyAny>| -> PyResult<bool> {
-        Ok(!item.is_none() && CellScalar::of(item)?.is_missing_symbol())
-    };
-    let flags = list.iter().map(|item| missing(&item)).collect::<PyResult<Vec<bool>>>()?;
-    if !flags.contains(&true) {
-        return Ok(None);
-    }
-    let items: Vec<Bound<'_, PyAny>> = list
-        .iter()
-        .zip(flags)
-        .map(|(item, missing)| if missing { py.None().into_bound(py) } else { item })
-        .collect();
-    PyList::new(py, items).map(Some)
-}
-
-/// Resolve masked and object-array scalars before dtype inference can invoke
-/// a numeric conversion.
-fn normalize_list_scalars<'py>(list: &Bound<'py, PyList>) -> PyResult<Option<Bound<'py, PyList>>> {
-    let mut items = list.iter();
-    for (i, item) in items.by_ref().enumerate() {
-        if let Some(value) = normalize_list_cell(&item)? {
-            let normalized = list.get_slice(0, i);
-            normalized.append(value)?;
-            for item in items {
-                normalized.append(normalize_list_cell(&item)?.unwrap_or(item))?;
-            }
-            return Ok(Some(normalized));
-        }
-    }
-    Ok(None)
+/// [`list_to_column`] of the cells of a tuple, read where they are.
+pub(crate) fn tuple_to_column(tuple: &Bound<'_, pyo3::types::PyTuple>, planned: Planned) -> PyResult<Column> {
+    CellLayout::read(tuple.iter(), tuple.len())?.build(|| tuple.iter(), planned)
 }
 
 pub(crate) fn normalize_list_cell<'py>(item: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
@@ -637,15 +540,6 @@ pub(crate) fn normalize_list_cell<'py>(item: &Bound<'py, PyAny>) -> PyResult<Opt
         return Err(PyTypeError::new_err("column list elements must be scalars"));
     }
     crate::cell_scalar::normalize_numpy_scalar(array).map(Some)
-}
-
-/// Missing-value flags: a NumPy bool array read by value ([`numpy_bools`]), any other
-/// sequence of bools item by item.
-pub(crate) fn missing_flags(v: &Bound<'_, PyAny>) -> PyResult<Vec<bool>> {
-    match numpy_bools(v)? {
-        Some(flags) => Ok(flags),
-        None => sequence_items(v, "missing-value flags"),
-    }
 }
 
 /// Copy a NumPy array of a width volas holds (float64, float32, int64, int32) into a
@@ -667,12 +561,10 @@ fn narrow_signed_column<T: Plain + Into<i64>>(array: &Bound<'_, PyUntypedArray>)
     Ok(Column::i64(input.map("NumPy values", Into::into)?))
 }
 
-/// The refusal of a NumPy byte-string or void value (`context` names a masked array),
-/// array or scalar alike; it names the kind only, never the stored bytes.
-pub(crate) fn binary_numpy_dtype_error(context: &str) -> PyErr {
-    PyTypeError::new_err(format!(
-        "{context}NumPy byte-string and void values hold bytes, and bytes have no volas dtype"
-    ))
+/// The refusal of a NumPy byte-string or void value, array or scalar, masked or not,
+/// alike; it names the kind only, never the stored bytes.
+pub(crate) fn binary_numpy_dtype_error() -> PyErr {
+    PyTypeError::new_err("NumPy byte-string and void values hold bytes, and bytes have no volas dtype")
 }
 
 /// The refusal of a `bytes`, `bytearray` or `memoryview` given as column values.
@@ -730,62 +622,6 @@ pub(crate) fn column_value_error() -> PyErr {
     PyTypeError::new_err(
         "column values must be a 1-D numeric array, a list of numbers, or a list of strings",
     )
-}
-
-/// Resolve datetime lists and reject scalars with no supported dtype. Keep the
-/// integers so a list that actually infers float64 can check their exactness.
-fn list_special_cases(list: &Bound<'_, PyList>) -> PyResult<(Option<Column>, Vec<i64>)> {
-    let mut all_datetime = !list.is_empty();
-    let mut any_present = false;
-    let mut ints = Vec::new();
-    for item in list.iter() {
-        if item.is_none() {
-            continue;
-        }
-        if item.is_exact_instance_of::<pyo3::types::PyString>() {
-            any_present = true;
-            all_datetime = false;
-            continue;
-        }
-        if !item.is_exact_instance_of::<pyo3::types::PyInt>() {
-            // a cell of an element kind volas has no dtype for is refused by the one
-            // scalar owner, as its array is
-            let scalar = CellScalar::of(&item)?;
-            if scalar.is_missing_symbol() || scalar.is_float_nan()? {
-                // Only NaT carries datetime dtype evidence among missing cells.
-                any_present |= scalar.is_missing_instant();
-                continue;
-            }
-            if scalar.is_instant() {
-                any_present = true;
-                continue;
-            }
-        }
-        any_present = true;
-        all_datetime = false;
-        // An integer element (a Python int or a NumPy integer) that does not fit
-        // i64 has no exact volas representation (no uint64) -> error per item, so
-        // a valid [int, None, ...] list with in-range ints is untouched.
-        if let Some(integer) = crate::convert::index_integer(&item)? {
-            ints.push(integer.extract::<i64>().map_err(|_| int64_overflow())?);
-        }
-    }
-    if all_datetime && any_present {
-        // a list of datetime scalars (python datetime/date, pd.Timestamp,
-        // volas.Timestamp, np.datetime64) infers a datetime column, like pandas.
-        // Every missing cell becomes the NaT slot.
-        let mut ns = Vec::with_capacity(list.len());
-        for item in list.iter() {
-            let scalar = CellScalar::of(&item)?;
-            if scalar.is_missing_symbol() || scalar.is_float_nan()? {
-                ns.push(i64::MIN);
-            } else {
-                ns.push(crate::scalar::parse_ts(&item)?);
-            }
-        }
-        return Ok((Some(Column::datetime(ns)), ints));
-    }
-    Ok((None, ints))
 }
 
 #[cfg(test)]

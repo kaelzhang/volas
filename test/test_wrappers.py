@@ -3,10 +3,11 @@
 bias and dma are dominant China-market names whose formulas reduce exactly to existing
 directives: ``bias:N`` ≡ ``ppo:1,N,0`` (close's percentage deviation from its N-period SMA),
 and dma's DDD line ≡ ``apo:fast,slow,0`` (fast SMA − slow SMA), with AMA = the M-period SMA of
-that line. These tests pin each wrapper to its underlying directive BIT-FOR-BIT, so the
-wrappers inherit apo/ppo's TA-Lib-verified correctness (test_talib_parity / test_core_vs_talib)
-and can never silently drift from them.
+that line. The wrapper equivalences are checked bit for bit. The composed AMA
+projection also has an independent exact rational reference.
 """
+
+from fractions import Fraction
 
 import numpy as np
 import pytest
@@ -52,11 +53,15 @@ def test_dma_default_periods(df):
 
 
 @pytest.mark.parametrize('fast,slow,m', [(10, 50, 10), (5, 20, 6)])
-def test_dma_ama_is_sma_of_line(df, fast, slow, m):
-    """dma.ama is bit-identical to the M-period SMA of the DDD line."""
-    line = df[f'dma:{fast},{slow}'].to_numpy()
-    sma_of_line = DataFrame({'close': line})[f'ma:{m}'].to_numpy()
-    _bits_equal(df[f'dma.ama:{fast},{slow},{m}'].to_numpy(), sma_of_line)
+def test_dma_ama_rounds_the_sma_of_exact_line_values_once(df, fast, slow, m):
+    close = [Fraction(value) for value in df['close'].to_list()]
+    line = [
+        sum(close[end - fast:end]) / fast - sum(close[end - slow:end]) / slow
+        for end in range(slow, len(close) + 1)
+    ]
+    expected = np.full(len(close), np.nan)
+    expected[slow + m - 2:] = [float(sum(line[end - m:end]) / m) for end in range(m, len(line) + 1)]
+    _bits_equal(df[f'dma.ama:{fast},{slow},{m}'].to_numpy(), expected)
 
 
 def test_unknown_subcommands_rejected(df):

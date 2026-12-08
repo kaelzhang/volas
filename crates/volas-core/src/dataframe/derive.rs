@@ -670,8 +670,16 @@ impl DataFrame {
         for &(pos, target) in targets {
             target.check(self.columns()[pos].dtype())?;
         }
-        let plan = crate::ColumnOpPlan::for_astype(self.columns(), targets, live_bytes, "cast frame bytes");
-        let mut admitted = plan.admit(&mut crate::MemoryBudget::host_default())?;
+        let role = "cast frame bytes";
+        let mut budget = crate::MemoryBudget::host_default();
+        let mandatory = targets.iter().fold(0u128, |bytes, &(pos, target)| {
+            bytes.saturating_add(target.pre_read_bytes(self.columns()[pos].dtype(), self.height()))
+        });
+        if mandatory != 0 {
+            budget.check_transient(self.height(), live_bytes.saturating_add(mandatory), role)?;
+        }
+        let plan = crate::ColumnOpPlan::for_astype(self.columns(), targets, live_bytes, role);
+        let mut admitted = plan.admit(&mut budget)?;
         if targets.is_empty() {
             admitted.finish();
             return self.derive_data(0, self.height(), Derivation::NewSeries);

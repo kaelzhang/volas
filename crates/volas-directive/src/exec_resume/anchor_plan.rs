@@ -6,7 +6,7 @@
 //! snapshot buffer is reserved.
 
 use volas_compute::missing::CompleteRows;
-use volas_compute::pass::{KernelCaptureLayout, capture_arena_bytes};
+use volas_compute::pass::{KernelCaptureLayout, KernelPoints};
 use volas_compute::raw::indicators as ind;
 use volas_core::{Checkpoint, StateWords, dataframe::StateWordArena};
 
@@ -42,19 +42,23 @@ pub(super) fn kernel_max_len(cmd: &BoundCommand) -> Option<usize> {
     if let Some(codec) = super::recurrence::codec(cmd.name, cmd.sub, cmd.args) {
         return Some(codec.words());
     }
+    if let Some(width) = super::workset::uniform_kernel_words(cmd.name, cmd.sub, cmd.args) {
+        return Some(width);
+    }
     let p = |i| arg_usize(cmd.args, i);
     match (cmd.name, cmd.sub) {
         ("mavp", _) => Some(super::mavp::Mavp::new(cmd.args).max_state_len()),
         ("adxr", _) => ind::adxr_state_len(p(0)),
         ("mass_index", _) => ind::mass_index_state_len(p(0)),
+        ("cmf", _) => Some(ind::CMF_STATE_WORDS),
+        ("boll", Some(_)) | ("bbw", _) => Some(ind::BOLL_STATE_WORDS),
+        ("linearreg" | "linearreg_slope" | "linearreg_intercept" | "linearreg_angle" | "tsf", _) => Some(ind::LINREG_STATE),
         ("stoch_momentum", _) => ind::stoch_momentum_state_len(p(1), cmd.sub.map(|_| p(2))),
         ("stochrsi", Some(line @ ("k" | "d"))) => {
             ind::stochrsi_state_len(p(1), line == "d", p(2), p(3))
         }
         ("ma", _) => ind::MaStage::new(p(0), p(1)).map(|s| s.state_len()),
         ("trima", _) => ind::MaStage::new(p(0), 5).map(|s| s.state_len()),
-        ("hma", _) => Some(ind::hma_state_len(p(0))),
-        ("dkx", _) => Some(ind::dkx_state_len((cmd.sub == Some("ma")).then(|| p(0)))),
         ("stoch", Some("k" | "d")) | ("stochf", Some("d")) => {
             let (stages, k) = super::window::stoch_stages(cmd.name, cmd.sub, cmd.args);
             ind::stoch_state_len_for(&stages[..k])
@@ -89,14 +93,8 @@ fn is_composed_batch(cmd: &BoundCommand) -> bool {
             | "stochf"
             | "stochrsi"
             | "stoch_momentum"
-            | "dkx"
-            | "hma"
             | "trima"
-            | "bbi"
             | "cmf"
-            | "kst"
-            | "vr"
-            | "relative_vigor"
             | "crsi"
             | "mavp"
     )
@@ -166,7 +164,15 @@ pub(super) fn terminal_bytes(continuation: &Continuation, rows: usize) -> u128 {
                     )));
                 }
             }
-            words.saturating_mul(24)
+            // Framing owns two output states while the pass still holds its
+            // unframed terminals. A resumed row instead holds three framed
+            // states during publication.
+            let producing = words.saturating_add(kernel).saturating_mul(16);
+            if rows >= seed {
+                words.saturating_mul(24).max(producing)
+            } else {
+                words.saturating_mul(24)
+            }
         }
         Continuation::Chain(chain) => chain.nodes.iter().fold(24u128, |bytes, child| {
             bytes.saturating_add(terminal_bytes(child.continuation(), rows))
@@ -261,7 +267,7 @@ pub(super) fn checkpoint_storage(count: usize, width: usize) -> (u128, u128) {
 fn smoothing_capture_peak(count: usize, kernel: usize, width: usize) -> u128 {
     let n = count as u128;
     let marks = mark_bytes(count);
-    let (raw, raw_peak) = capture_arena_bytes(count, kernel);
+    let (raw, raw_peak) = KernelPoints::uniform_capture_bytes(count, kernel);
     let terminals = word_bytes(kernel).saturating_mul(2);
     let framed_terminals = word_bytes(width).saturating_mul(2);
     // The arena alone: the kernel marks below already hold its row table.
@@ -331,7 +337,7 @@ fn batch_capture_plan(cmd: &BoundCommand<'_>, rows: usize, count: usize, layout:
     let (open, seal) = checkpoint_storage(count, width);
     let values = word_bytes(rows);
     let endpoints = word_bytes(width).saturating_mul(2);
-    let framing = layout.retained_bytes.saturating_add(open);
+    let framing = layout.retained_bytes.saturating_add(open).saturating_add(endpoints);
     let endpoint_growth = values.saturating_add(open).saturating_add(endpoints).saturating_add(word_bytes(kernel));
     let publish = values.saturating_add(seal).saturating_add(endpoints);
     let peak = layout.peak_bytes.max(framing).max(endpoint_growth).max(publish);
@@ -395,6 +401,12 @@ impl AnchorPlan {
         };
         let warm_span = crate::lookback::warm_span(crate::lookback::lookback(node));
         if rows < warm_span.saturating_add(2) { return None; }
+        if first_mark.is_none_or(|mark| mark >= warm_span) && direct_finite_inputs(df, &cmd) {
+            if let Some(kernel) = super::workset::uniform_kernel_words(cmd.name, cmd.sub, cmd.args) {
+                let workset = super::workset::kernel_workset(cmd.name, cmd.sub, cmd.args, rows, true)?;
+                return batch_capture_plan(&cmd, rows, count, workset.with_capture(count, kernel));
+            }
+        }
         let p = |i| arg_usize(cmd.args, i);
         let layout = match (cmd.name, cmd.sub) {
             ("adx", None) => {
@@ -403,6 +415,7 @@ impl AnchorPlan {
                 return fallback_prefix_plan(&cmd, rows, count, ind::adx_fallback_layout(prefix.len()));
             }
             ("apo", None) => return super::batch::apo_capture_plan(df, &cmd, rows, count),
+            ("cmf", None) if direct_finite_inputs(df, &cmd) => ind::cmf_capture_layout(rows, count),
             ("stochrsi", Some("k")) if direct_finite_inputs(df, &cmd) => {
                 return super::batch::stochrsi_k_capture_plan(&cmd, rows, p(1), count);
             }

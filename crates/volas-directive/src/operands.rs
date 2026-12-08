@@ -42,7 +42,7 @@ use crate::types::{BoundNode, Node, Number};
 
 /// How many input slots a command can read (every command reads at most five; an arm
 /// reading past this is a bug, caught by every command's test).
-const SLOTS: usize = 8;
+pub(crate) const SLOTS: usize = 8;
 
 /// One input a command read, converted to `f64` once.
 pub(crate) struct Read<'a> {
@@ -219,6 +219,10 @@ impl<'a> Frame<'a> {
 
     pub(crate) fn slot(self, slot: usize) -> (&'a Column, usize) {
         (&self.slots[slot], self.offset)
+    }
+
+    pub(crate) fn try_slot(self, slot: usize) -> Option<(&'a Column, usize)> {
+        Some((self.slots.get(slot)?, self.offset))
     }
 
     pub(crate) fn data(self) -> &'a DataFrame { self.data }
@@ -427,6 +431,7 @@ impl<'a> Operands<'a> {
     fn resolve(&self, slot: usize, default: &str) -> Result<Read<'a>> {
         match operand(self.series, slot) {
             Some(Node::Data(name)) => self.column_read(slot, name),
+            Some(Node::Name(name)) if self.df.has_column(name) => self.column_read(slot, name),
             Some(Node::Command(cmd)) if let Some(output) = cmd.args.slot => {
                 let (col, offset) = self.df.slot(output);
                 self.read_column(col, offset + self.start, offset + self.end)
@@ -458,7 +463,7 @@ impl<'a> Operands<'a> {
                 let values = if col.as_f64().is_some() {
                     col.into_f64_vec()?
                 } else {
-                    indicator_f64_values(self.frame(), &col)?
+                    indicator_f64_values(self.frame().with_resident(col.storage_bytes()), &col)?
                 };
                 Ok(Read::prepared(Cow::Owned(values), fact))
             }

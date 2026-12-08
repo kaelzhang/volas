@@ -1,10 +1,10 @@
 //! Flexible export targets: the descriptor an unsized text / byte-string or a
-//! generic-unit datetime request resolves to, and the first admission of the
-//! conversion that writes it.
+//! generic-unit datetime request resolves to, and the plan of the conversion
+//! that writes it.
 //!
 //! The explicit-dtype export owner (`numpy_export::columns_to_numpy_with`)
-//! routes every column, resolves the descriptor and admits the whole working
-//! set here before it prepares any row-sized array. Width and units come from
+//! routes every column, resolves the descriptor and plans the whole working
+//! set here ([`plan`]), which it admits before it prepares any row-sized array. Width and units come from
 //! the cells the conversion keeps. Borrowed text is measured in place. Only a
 //! cell whose NumPy spelling decides the result (a non-ASCII byte string, a
 //! datetime unit) takes a one-cell conversion. A typed source column resolves
@@ -12,12 +12,12 @@
 //! dtype alone.
 use numpy::datetime::{units::Nanoseconds, Datetime};
 use numpy::{PyArrayDescr, PyArrayDescrMethods};
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyTuple};
+use pyo3::types::{PyBytes, PyString, PyTuple};
 use volas_core::{Column, ColumnView};
 
-use super::ExportTarget;
+use super::{ExportTarget, TextCells};
+use crate::export_plan::{Buffer, ExportPlan};
 use crate::numpy_array::{admit_shape, from_vec, object_1d};
 
 /// How one column reaches a converted target, decided before any of its cells
@@ -31,6 +31,8 @@ pub(crate) struct Route {
     /// A float cell names no instant (an infinity). It reaches NumPy as `NaN`,
     /// which it casts to `NaT`, never to a range bound.
     pub(crate) unbounded: bool,
+    /// A wholly missing column can be filled through a slice without a mask.
+    pub(crate) fill_entirely: bool,
 }
 
 impl Route {
@@ -50,7 +52,7 @@ impl Route {
                 ColumnView::F32(v) => v.known_has_nonfinite() != Some(false) && v.iter().any(|x| x.is_infinite()),
                 _ => false,
             };
-        Self { masked, kept, unbounded }
+        Self { masked, kept, unbounded, fill_entirely: false }
     }
 }
 
@@ -79,9 +81,44 @@ pub(crate) fn default_missing<'py>(py: Python<'py>, col: &Column) -> PyResult<Bo
     })
 }
 
+// The reusable object slot, empty array, scalar result array, and descriptors
+// can coexist. A text probe also holds one boxed cell and its encoded result.
+const PROBE_OVERHEAD: u128 = 128 * size_of::<usize>() as u128;
+
+fn probe<T>(payload: usize, operation: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
+    let slot = Buffer::Objects(1);
+    let mut plan = ExportPlan::new(1);
+    plan.priced(slot, PROBE_OVERHEAD + 8 * payload as u128);
+    let mut build = plan.admit("NumPy dtype probe")?;
+    let result = build.constructed(&[slot], operation)?;
+    build.finish()?;
+    Ok(result)
+}
+
+fn converted_text<'py>(
+    cell: &Bound<'py, PyAny>, value: &str, requested: &Bound<'py, PyArrayDescr>,
+) -> PyResult<Bound<'py, PyArrayDescr>> {
+    probe(value.len(), || {
+        cell.set_item(0, value)?;
+        let result = converted(cell, requested);
+        let cleared = cell.set_item(0, cell.py().None());
+        let dtype = result?;
+        cleared?;
+        Ok(dtype)
+    })
+}
+
 /// The dtype NumPy gives `cells` converted to `requested`.
 fn converted<'py>(cells: &Bound<'py, PyAny>, requested: &Bound<'py, PyArrayDescr>) -> PyResult<Bound<'py, PyArrayDescr>> {
     Ok(cells.call_method1("astype", (requested,))?.getattr("dtype")?.cast_into::<PyArrayDescr>()?)
+}
+
+pub(crate) fn generic_time_unit(dtype: &Bound<'_, PyArrayDescr>) -> PyResult<bool> {
+    if ExportTarget::of(dtype) != ExportTarget::Temporal {
+        return Ok(false);
+    }
+    let unit = dtype.py().import("numpy")?.call_method1("datetime_data", (dtype,))?.get_item(0)?;
+    Ok(unit.extract::<String>()? == "generic")
 }
 
 /// The descriptors whose NumPy result is the written target, each kept once.
@@ -109,19 +146,19 @@ pub(crate) fn resolve<'py>(
     let np = py.import("numpy")?;
     // A fully specified descriptor already is the common target. Promotion
     // would normalize explicit byte order (notably unit datetime / timedelta).
-    let infer = requested.itemsize() == 0
-        || (target == ExportTarget::Temporal
-            && np.call_method1("datetime_data", (requested,))?.get_item(0)?.extract::<String>()? == "generic");
+    let infer = requested.itemsize() == 0 || generic_time_unit(requested)?;
     if !infer || cols.is_empty() {
         return Ok(requested.clone());
     }
     // One reusable object cell: the bounded conversion of a value-dependent cell.
-    let cell = object_1d(py, 1, |_| Ok(py.None()))?.into_any();
+    let cell = probe(0, || object_1d(py, 1, |_| Ok(py.None())))?.into_any();
     let mut descriptors = Descriptors(Vec::new());
     for (col, route) in cols.iter().zip(routes) {
         // An empty array of the source dtype carries NumPy's own minimum.
-        let empty = np.call_method1("empty", (0, source_dtype(py, col)))?;
-        descriptors.add(converted(&empty, requested)?);
+        descriptors.add(probe(0, || {
+            let empty = np.call_method1("empty", (0, source_dtype(py, col)))?;
+            converted(&empty, requested)
+        })?);
         let ColumnView::Str(text, valid) = col.view() else { continue };
         // A masked column converts only its present cells; an unmasked one
         // has no missing cell.
@@ -138,19 +175,17 @@ pub(crate) fn resolve<'py>(
                         s.len()
                     } else {
                         // NumPy decides how a non-ASCII text encodes as bytes.
-                        cell.set_item(0, s)?;
-                        converted(&cell, requested)?.itemsize()
+                        converted_text(&cell, s, requested)?.itemsize()
                     });
                 }
                 if width > 0 {
-                    descriptors.add(np.call_method1("dtype", ((requested, width),))?.cast_into::<PyArrayDescr>()?);
+                    descriptors.add(probe(0, || Ok(np.call_method1("dtype", ((requested, width),))?.cast_into::<PyArrayDescr>()?))?);
                 }
             }
             ExportTarget::Temporal => {
                 // NumPy reads the unit each spelling names.
                 for s in kept {
-                    cell.set_item(0, s)?;
-                    descriptors.add(converted(&cell, requested)?);
+                    descriptors.add(converted_text(&cell, s, requested)?);
                 }
             }
             _ => {}
@@ -158,73 +193,80 @@ pub(crate) fn resolve<'py>(
     }
     if target == ExportTarget::UnsizedText && routes.iter().any(|route| route.masked) {
         if let Some(nv) = na_value {
-            let kwargs = PyDict::new(py);
-            kwargs.set_item("dtype", requested)?;
-            descriptors.add(np.call_method("asarray", (nv,), Some(&kwargs))?.getattr("dtype")?.cast_into::<PyArrayDescr>()?);
+            let payload = if let Ok(text) = nv.cast::<PyString>() {
+                text.len()?.saturating_mul(4)
+            } else {
+                nv.cast::<PyBytes>().map_or(0, |bytes| bytes.as_bytes().len())
+            };
+            descriptors.add(probe(payload, || {
+                cell.set_item(0, nv)?;
+                converted(&cell, requested)
+            })?);
         } else {
             for (col, _) in cols.iter().zip(routes).filter(|(_, route)| route.masked) {
-                descriptors.add(converted(&default_missing(py, col)?, requested)?);
+                descriptors.add(probe(0, || converted(&default_missing(py, col)?, requested))?);
             }
         }
     }
-    Ok(np.call_method1("result_type", PyTuple::new(py, descriptors.0)?)?.cast_into::<PyArrayDescr>()?)
+    let descriptor_slots = descriptors.0.len().saturating_mul(size_of::<usize>());
+    probe(descriptor_slots, || Ok(np.call_method1("result_type", PyTuple::new(py, descriptors.0)?)?.cast_into::<PyArrayDescr>()?))
 }
 
-/// The checked total of byte counts, `None` once any part or the sum overflows.
-fn sum(parts: &[Option<u128>]) -> Option<u128> {
-    parts.iter().try_fold(0u128, |total, &part| total.checked_add(part?))
-}
-
-/// Admit the export before its first row-sized array: the destination plus the
-/// largest set of temporaries one column holds while it is converted and
-/// written. A column holds its missing mask throughout, its source cells and
-/// NumPy's infinity mask or converted cells while it converts, and the
-/// converted cells and the inverted mask while it writes. It releases them
-/// before the next column begins. A text column's source cells are its kept
-/// cells boxed as str objects ([`crate::pyheap::text_objects`]) and the object
-/// array holding them. A `direct` export returns the conversion of its only
-/// column, which then is the destination.
-pub(crate) fn admit(
+/// The plan of a converted export ([`crate::export_plan`]), every buffer in the
+/// order the owner builds it: the destination first (unless the export is
+/// `direct`, whose only column's conversion is the output), then each column's
+/// working set, released before the next column begins. A column holds its
+/// missing mask throughout. A column written directly ([`TextCells`]) holds
+/// nothing else. Any other column's source cells are a typed copy of its kept
+/// cells, or, for text, its kept cells boxed as str objects
+/// ([`crate::pyheap::text_objects`]) in an object array; they are released once
+/// converted (a source already of the target dtype is its own conversion).
+/// The converted cells are then written through the in-place inverse of the
+/// mask. A wholly missing column is filled without a mask or converted cells.
+pub(crate) fn plan(
+    py: Python<'_>,
     shape: &[usize],
     resolved: &Bound<'_, PyArrayDescr>,
     cols: &[Column],
     routes: &[Route],
+    writes: &[Option<TextCells>],
     direct: bool,
-) -> PyResult<()> {
+) -> PyResult<ExportPlan> {
     let itemsize = resolved.itemsize();
-    // Zero-cell outputs need no storage. NumPy still validates their shape.
-    if shape.contains(&0) {
-        return Ok(());
+    // A zero-cell output holds nothing, whatever its item; NumPy still
+    // validates its shape.
+    let cells = if shape.contains(&0) { 0 } else { admit_shape(shape, itemsize)? };
+    let height = shape[0];
+    let mut plan = ExportPlan::new(cells);
+    if !direct {
+        plan.hold(Buffer::Values { cells, itemsize });
     }
-    let cells = admit_shape(shape, itemsize)?;
-    let py = resolved.py();
-    let bytes = |count: usize, size: usize| (count as u128).checked_mul(size as u128);
-    let mut workspace = Some(0u128);
-    for (col, route) in cols.iter().zip(routes) {
-        let mask = (if route.masked { col.len() } else { 0 }) as u128;
-        // A text column keeps only its present cells, so its boxes are theirs.
-        let boxes = match col.view() {
-            ColumnView::Str(text, valid) => crate::pyheap::text_objects(py, text, valid)?,
-            _ => 0,
-        };
-        let source = sum(&[bytes(route.kept, source_dtype(py, col).itemsize()), Some(boxes)]);
-        let infinities = (if route.unbounded { route.kept } else { 0 }) as u128;
-        let conversion = bytes(route.kept, itemsize);
-        let inverted = mask;
-        let peak = [
-            sum(&[source, Some(infinities)]),
-            sum(&[source, conversion]),
-            sum(&[conversion, Some(inverted)]),
-        ]
-        .into_iter()
-        .try_fold(0u128, |peak, phase| Some(peak.max(phase?)));
-        workspace = workspace.zip(sum(&[Some(mask), peak])).map(|(most, column)| most.max(column));
+    for ((col, route), write) in cols.iter().zip(routes).zip(writes) {
+        if route.fill_entirely {
+            continue;
+        }
+        let mask = route.masked.then(|| plan.hold(Buffer::Mask(height)));
+        if write.is_none() {
+            let source = match col.view() {
+                ColumnView::Str(text, valid) => plan.boxed_array(route.kept, crate::pyheap::text_objects(py, text, valid)?).to_vec(),
+                _ => vec![plan.hold(Buffer::Values { cells: route.kept, itemsize: source_dtype(py, col).itemsize() })],
+            };
+            let held = if source_dtype(py, col).is_equiv_to(resolved) {
+                source
+            } else {
+                let converted = plan.hold(Buffer::Values { cells: route.kept, itemsize });
+                source.into_iter().for_each(|listed| plan.release(listed));
+                vec![converted]
+            };
+            if direct {
+                // The conversion is the output, held past the export.
+                return Ok(plan);
+            }
+            held.into_iter().for_each(|listed| plan.release(listed));
+        }
+        if let Some(mask) = mask {
+            plan.release(mask);
+        }
     }
-    let destination = if direct { Some(0) } else { bytes(cells, itemsize) };
-    let Some(total) = sum(&[destination, workspace]) else {
-        return Err(PyValueError::new_err(format!(
-            "a {shape:?} export of {itemsize}-byte cells is more than NumPy can hold"
-        )));
-    };
-    volas_core::admit_bytes(cells, total, "NumPy array cells and conversion workspace").map_err(crate::pyerr)
+    Ok(plan)
 }

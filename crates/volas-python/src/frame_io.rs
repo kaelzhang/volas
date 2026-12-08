@@ -4,7 +4,7 @@
 use volas_core::{datetime::FractionalSeconds, ColumnView};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyCapsule, PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{PyCapsule, PyList, PyString, PyTuple};
 use pyo3::Borrowed;
 use volas_core::column::F64Export;
 use volas_core::{
@@ -18,9 +18,9 @@ use crate::format::{
 #[allow(unused_imports)]
 use crate::*;
 
-/// The frame's 2-D NA mask (row-major `h × w`, `True` where the cell is missing) — the
-/// index for an `na_value` fill into an exported NumPy matrix.
-fn frame_na_mask<'py>(py: Python<'py>, df: &DataFrame) -> PyResult<Bound<'py, PyAny>> {
+/// The cells of the frame's 2-D NA mask (row-major `h × w`, `True` where the cell is
+/// missing) — the index for an `na_value` fill into an exported NumPy matrix.
+fn frame_na_cells(df: &DataFrame) -> PyResult<Vec<bool>> {
     let (h, w) = (df.height(), df.width());
     let count = crate::numpy_array::admit_shape(&[h, w], std::mem::size_of::<bool>())?;
     let cols = df.columns();
@@ -30,7 +30,7 @@ fn frame_na_mask<'py>(py: Python<'py>, df: &DataFrame) -> PyResult<Bound<'py, Py
             data.push(!c.is_valid(i));
         }
     }
-    Ok(crate::numpy_array::matrix_from_vec(py, data, h, w)?.into_any())
+    Ok(data)
 }
 
 /// Guard a `fill_into` destination's shape against the expected `(h, w)`.
@@ -351,21 +351,14 @@ impl PyDataFrame {
     /// The `'numpy'` backend promotes integers with missing values to float64
     /// and raises `TypeError` naming the column for a present integer outside
     /// ±2⁵³. Use `dtype_backend='numpy_nullable'` to retain exact integers and NA.
+    /// Each column and the index are exported into buffers the result owns and
+    /// handed to pandas without a further copy; the zone conversion of a datetime
+    /// column or index is the one copy pandas makes. The whole export is admitted
+    /// against the host before its first buffer exists.
     #[pyo3(signature = (dtype_backend = "numpy"))]
     pub(crate) fn to_pandas<'py>(&self, py: Python<'py>, dtype_backend: &str) -> PyResult<Bound<'py, PyAny>> {
         let view = self.read()?;
-        let df = view.as_ref();
-        let nullable = crate::pandas::nullable_backend(dtype_backend)?;
-        crate::pandas::admit_to_pandas(df, nullable)?;
-        let pd = py.import("pandas")?;
-        let data = PyDict::new(py);
-        for (name, col) in df.names().iter().zip(df.columns()) {
-            data.set_item(name, crate::pandas::column_to_pandas(py, &pd, col, Some(name), nullable)?)?;
-        }
-        // the index in its own zone and under its name ([`index_to_pandas`])
-        let kwargs = PyDict::new(py);
-        kwargs.set_item("index", crate::pandas::index_to_pandas(py, &pd, df.index())?)?;
-        pd.call_method("DataFrame", (data,), Some(&kwargs))
+        crate::pandas_export::frame_to_pandas(py, view.as_ref(), dtype_backend)
     }
 
     /// Write the frame as CSV (pandas-subset). With no `path`, returns the CSV
@@ -528,33 +521,47 @@ impl PyDataFrame {
 
     /// The bytes the export named `export` of the visible rows admits before its
     /// first buffer exists: its plan's peak (`na_value` as the export takes it;
-    /// `directive` for `"exec"` / `"exec_object"`). One of [`_export_catalog`]
-    /// (`to_numpy`, `to_numpy_object`, `index`, `exec`, `exec_object`); a plan
-    /// raises what its export raises. Exposed so the test suite can measure
-    /// each plan against the real export's peak.
-    #[pyo3(signature = (export, na_value = None, directive = None))]
-    pub(crate) fn _export_plan(&self, py: Python<'_>, export: &str, na_value: Option<Bound<'_, PyAny>>, directive: Option<&str>) -> PyResult<u128> {
+    /// `directive` for the `exec` exports; `dtype` for `"to_numpy_dtype"` /
+    /// `"exec_dtype"`, which need it). One of [`_export_catalog`]; a plan raises
+    /// what its export raises. Exposed so the test suite can measure each plan
+    /// against the real export's peak.
+    #[pyo3(signature = (export, na_value = None, directive = None, dtype = None))]
+    pub(crate) fn _export_plan<'py>(
+        &self,
+        py: Python<'py>,
+        export: &str,
+        na_value: Option<Bound<'py, PyAny>>,
+        directive: Option<&str>,
+        dtype: Option<&str>,
+    ) -> PyResult<u128> {
         use crate::export_plan::{Catalog, FrameExport};
-        let export = FrameExport::named(export, na_value.is_some())?;
+        let export = FrameExport::requested(export, na_value.is_some(), dtype.is_some())?;
         let view = self.read()?;
         let df = view.as_ref();
         let fill = na_value.as_ref();
-        let plan = match export {
-            FrameExport::Numpy => default_matrix_plan(py, df, fill.is_some())?,
-            FrameExport::NumpyObject => crate::numpy_export::object_export_plan(py, df.columns(), df.height(), true, fill.is_some())?,
-            FrameExport::Index => crate::convert::index_plan(py, &self.meta().labels().index())?,
-            FrameExport::Exec | FrameExport::ExecObject => {
-                let directive = directive.ok_or_else(|| PyValueError::new_err("an exec plan needs its directive"))?;
-                let node = parse(directive).map_err(directive_err)?;
-                let col = self.evaluate(&*self.binding_frame()?, &node, directive)?;
-                if export == FrameExport::Exec {
-                    crate::numpy_export::default_plan(py, &col, fill)?
-                } else {
-                    crate::numpy_export::object_export_plan(py, std::slice::from_ref(&col), col.len(), false, fill.is_some())?
-                }
-            }
+        let explicit = |cols: &[Column], height: usize, dtype: &str, frame: bool| -> PyResult<u128> {
+            let dtype = PyString::new(py, dtype).into_any();
+            Ok(crate::numpy_export::explicit_export(py, cols, height, &dtype, fill, frame)?.peak())
         };
-        Ok(plan.peak())
+        let exec = || -> PyResult<Column> {
+            let directive = directive.ok_or_else(|| PyValueError::new_err("an exec plan needs its directive"))?;
+            let node = parse(directive).map_err(directive_err)?;
+            self.evaluate(&*self.binding_frame()?, &node, directive)
+        };
+        let typed = dtype.unwrap_or("object");
+        Ok(match export {
+            FrameExport::Numpy => default_matrix_plan(py, df, fill.is_some())?.peak(),
+            FrameExport::NumpyObject | FrameExport::NumpyDtype => explicit(df.columns(), df.height(), typed, true)?,
+            FrameExport::Index => crate::convert::index_plan(py, &self.meta().labels().index())?.peak(),
+            FrameExport::Exec => crate::numpy_export::default_plan(py, &exec()?, fill)?.peak(),
+            FrameExport::ExecObject | FrameExport::ExecDtype => {
+                let col = exec()?;
+                explicit(std::slice::from_ref(&col), col.len(), typed, false)?
+            }
+            FrameExport::Pandas | FrameExport::PandasNullable => {
+                crate::pandas_export::frame_plan(py, df, export == FrameExport::PandasNullable)?.peak()
+            }
+        })
     }
 
     /// The exports [`_export_plan`] names.
@@ -672,29 +679,19 @@ impl PyDataFrame {
         };
         let mut build = default_matrix_plan(py, df, nv.is_some())?.admit(role)?;
         let (h, w) = (df.height(), cols.len());
-        let mask = masked
-            .then(|| -> PyResult<_> {
-                build.take(crate::export_plan::Buffer::Mask(h * w))?;
-                frame_na_mask(py, df)
-            })
-            .transpose()?;
+        let mask = masked.then(|| build.values_matrix(py, || frame_na_cells(df), h, w)).transpose()?;
         let mask = mask.as_ref();
-        let matrix = crate::export_plan::Buffer::Values { cells: h * w, itemsize: 8 };
         let arr = match DefaultExport::of(cols) {
             DefaultExport::Float => {
-                build.take(matrix)?;
-                let (data, h, w) = df.to_row_major_f64().map_err(pyerr)?;
-                crate::numpy_array::matrix_from_vec(py, data, h, w)?.into_any()
+                build.values_matrix(py, || Ok(df.to_row_major_f64().map_err(pyerr)?.0), h, w)?
             }
             // Built DIRECTLY from the raw i64 ns buffer (ns-exact, NaT = i64::MIN
             // native). The old path boxed each cell into a Python `Timestamp` then
             // let NumPy re-coerce it, which truncated ns and failed outright on a
             // NaT cell.
-            DefaultExport::Datetime => {
-                build.take(matrix)?;
-                let (data, h, w) = df.to_row_major_i64().map_err(pyerr)?;
-                crate::numpy_array::matrix_from_vec(py, data, h, w)?.call_method1("view", ("datetime64[ns]",))?
-            }
+            DefaultExport::Datetime => build
+                .values_matrix(py, || Ok(df.to_row_major_i64().map_err(pyerr)?.0), h, w)?
+                .call_method1("view", ("datetime64[ns]",))?,
             DefaultExport::Objects => object_array(py, &mut build, df)?,
         };
         build.finish()?;

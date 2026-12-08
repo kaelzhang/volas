@@ -4,25 +4,25 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use volas_core::{Column, DataFrame, Result};
-use volas_core::materialization::MemoryBudget;
 use volas_core::column::plan::plan_column_op;
-use volas_core::materialization::AdmittedWorkspace;
+use volas_core::materialization::{AdmittedWorkspace, MemoryBudget};
 use volas_core::{
     AdmittedPlan, BufferKind, ColumnOp, ColumnOpAction, DType, Lifetime, MaterializationPlan,
     PlanSlot, SharingMode, VolasError, WindowOutputKind, hashmap_table_bytes,
 };
-use volas_numeric::ieee::lsb_msb_exponent;
-use volas_numeric::wide::{Wide, WideSum};
+use volas_numeric::count_window_layout_work;
+use volas_numeric::{SpillBudget, SpillExhausted};
 use volas_numeric::window::PairStatistic;
 
 use super::{EwmMetric, WindowError, ewm, moments, order, pair};
+use super::scratch::{KernelLayout, significand_span};
 
 // Small owners for the result buffers, validity, and the workspace token.
 const BOOKKEEPING_BYTES: u128 = 32 * size_of::<usize>() as u128;
 
 #[derive(Clone, Copy)]
 pub enum WindowMetric<'a> {
-    Count, Nunique, Sum, Mean, Median, Mode, Min, Max, Skew, Kurt,
+    Count, Nunique, Sum, Mean, Median, Mode, Min, Max, Skew, Kurt, Dev,
     Var(usize), Std(usize), Sem(usize), Cov(usize), Corr, First, Last,
     Quantile { q: f64, interpolation: &'a str },
     Rank { method: &'a str, ascending: bool, pct: bool },
@@ -36,13 +36,18 @@ pub enum WindowRequest<'a> {
 
 impl WindowRequest<'_> {
     pub fn peak_bytes(self, source: &Column, other: Option<&Column>) -> Result<u128> {
+        self.validate_parameters()?;
         let layout = self.layout(source, other)?;
         Ok(layout.output.bytes() + layout.workspace + BOOKKEEPING_BYTES)
     }
 
     pub fn run(self, source: &Column, other: Option<&Column>, budget: &mut MemoryBudget) -> Result<Column> {
+        self.validate_parameters()?;
+        let role = "windowed column bytes";
+        let sizing = self.size_layout(source, other)?;
+        budget.check_transient(source.len(), sizing.output.bytes() + sizing.minimum_workspace(self) + BOOKKEEPING_BYTES, role)?;
         let layout = self.layout(source, other)?;
-        let (mut plan, slot) = MaterializationPlan::single("windowed column bytes", source.len(), layout.output);
+        let (mut plan, slot) = MaterializationPlan::single(role, source.len(), layout.output);
         let scratch = plan.push_workspace(BOOKKEEPING_BYTES, layout.workspace);
         let mut scope = budget.scope();
         let mut admitted = plan.admit(&mut scope)?;
@@ -55,33 +60,48 @@ impl WindowRequest<'_> {
 
     pub fn run_frame(self, frame: &DataFrame, budget: &mut MemoryBudget) -> Result<DataFrame> {
         self.validate_parameters()?;
-        // The dense outputs alone bound the result from below by dtype: refuse a
-        // frame they already exceed before any layout reads a column's values.
+        // All outputs coexist, while inputs and kernel scratch are staged one
+        // column at a time. Check these size-derived costs before reading values.
         let mut floor = 0u128;
+        let mut transient_floor = 0;
         for source in frame.columns() {
             source.require_numeric()?;
-            floor = floor.saturating_add(self.output_floor(source).bytes());
+            let sizing = self.size_layout(source, None)?;
+            floor = floor.saturating_add(sizing.output.bytes());
+            transient_floor = transient_floor.max(sizing.minimum_workspace(self));
         }
-        budget.check_transient(frame.height(), floor, "windowed frame bytes")?;
-        let mut plan = MaterializationPlan::new("windowed frame bytes", frame.height());
+        let height = frame.height();
+        let width = frame.width();
+        let role = "windowed frame bytes";
+        if width == 0 {
+            return frame.derive_new_series_columns(Vec::new());
+        }
+        let layout_bytes = bytes::<Layout>(width);
+        let column_bytes = bytes::<Column>(width);
+        let bookkeeping = BOOKKEEPING_BYTES * width as u128;
+        budget.check_transient(height, floor + layout_bytes + column_bytes + bookkeeping + transient_floor, role)?;
+        let mut scope = budget.scope();
+        let mut preparation = MaterializationPlan::new(role, height);
+        let layout_slot = preparation.push_workspace(0, layout_bytes + BOOKKEEPING_BYTES);
+        let mut preparation = preparation.admit(&mut scope)?;
+        let mut layouts = preparation.workspace(layout_slot)?.alloc_vec(width, BOOKKEEPING_BYTES)?;
+        preparation.finish();
+
+        let mut plan = MaterializationPlan::new(role, height);
         let first = plan.next_slot();
         let mut transient = 0;
         for source in frame.columns() {
-            source.require_numeric()?;
             let layout = self.layout(source, None)?;
             transient = transient.max(layout.workspace);
             plan.push(layout.output, SharingMode::Owned, Lifetime::Persistent);
+            layouts.push(layout);
         }
-        let scratch = plan.push_workspace(
-            bytes::<Column>(frame.width()) + BOOKKEEPING_BYTES * frame.width() as u128, transient,
-        );
-        let mut scope = budget.scope();
+        let scratch = plan.push_workspace(column_bytes + bookkeeping, layout_bytes + transient);
         let mut admitted = plan.admit(&mut scope)?;
         let workspace = admitted.workspace(scratch)?;
-        let mut columns = workspace.alloc_vec(frame.width(), 0)?;
-        let column_workspace = workspace.with_resident(bytes::<Column>(frame.width()));
-        for (pos, source) in frame.columns().iter().enumerate() {
-            let layout = self.layout(source, None)?;
+        let mut columns = workspace.alloc_vec(width, layout_bytes)?;
+        let column_workspace = workspace.with_resident(layout_bytes + column_bytes);
+        for (pos, (source, layout)) in frame.columns().iter().zip(layouts).enumerate() {
             columns.push(self.execute(source, None, &layout, &column_workspace, &mut admitted, first.offset(pos))?);
         }
         let output = frame.derive_new_series_columns(columns)?;
@@ -90,26 +110,61 @@ impl WindowRequest<'_> {
         Ok(output)
     }
 
-    /// The dense output of `source` without validity: no smaller than its result.
     fn output_floor(self, source: &Column) -> BufferKind {
-        let dtype = match self {
-            Self::Trailing { metric: WindowMetric::First | WindowMetric::Last, .. } => source.dtype(),
-            Self::Trailing { metric: WindowMetric::Count | WindowMetric::Nunique, .. } => DType::I64,
-            _ => DType::F64,
+        match self {
+            Self::Trailing { metric: WindowMetric::First | WindowMetric::Last, .. } => {
+                let rows = source.len();
+                let dtype = source.dtype();
+                let validity = volas_core::ValiditySpec::None;
+                if dtype == DType::Utf8 {
+                    BufferKind::StrColumn { rows, spare_rows: 0, payload_bytes: 0, spare_bytes: 0, validity }
+                } else {
+                    BufferKind::FixedColumn { dtype, rows, spare: 0, validity }
+                }
+            }
+            Self::Trailing { metric: WindowMetric::Count | WindowMetric::Nunique, .. } => {
+                output_kind(source, WindowOutputKind::I64)
+            }
+            _ => output_kind(source, WindowOutputKind::F64),
+        }
+    }
+
+    /// Geometry determined entirely from shapes and dtypes.
+    fn size_layout(self, source: &Column, other: Option<&Column>) -> Result<SizeLayout> {
+        let n = source.len();
+        if other.is_some_and(|other| other.len() != n) {
+            return Err(window_error(WindowError::Shape));
+        }
+        let (forward, paired, distinct, numeric) = match self {
+            Self::Trailing { metric: WindowMetric::First | WindowMetric::Last, .. } => (0, false, false, false),
+            Self::Trailing { metric: WindowMetric::Count, .. } => {
+                source.require_numeric()?;
+                (0, false, false, false)
+            }
+            Self::Trailing { window, center, metric, .. } => {
+                (forward_padding(n, window, center), metric.paired(), matches!(metric, WindowMetric::Nunique), true)
+            }
+            Self::Ewm { metric, .. } => (0, matches!(metric, EwmMetric::Cov { .. } | EwmMetric::Corr), false, true),
         };
-        BufferKind::FixedColumn { dtype, rows: source.len(), spare: 0, validity: volas_core::ValiditySpec::None }
+        let input_len = n.checked_add(forward).ok_or_else(|| window_error(WindowError::Padding))?;
+        let mut staged = 0;
+        if numeric {
+            source.require_numeric()?;
+            staged += input_bytes(source, input_len, forward);
+            if let Some(right) = other.filter(|right| paired && !std::ptr::eq(source, *right)) {
+                right.require_numeric()?;
+                staged += input_bytes(right, input_len, forward);
+            }
+            if forward > 0 || distinct {
+                staged += bytes::<f64>(input_len);
+            }
+        }
+        Ok(SizeLayout { output: self.output_floor(source), staged, input_len })
     }
 
     fn validate_parameters(self) -> Result<()> {
         match self {
-            Self::Trailing { window, min_periods, metric, .. } => {
-                super::validate_window(window, min_periods).map_err(window_error)?;
-                match metric {
-                    WindowMetric::Quantile { q, interpolation } => super::validate_quantile(q, interpolation).map_err(window_error),
-                    WindowMetric::Rank { method, .. } => super::validate_rank(method).map_err(window_error),
-                    _ => Ok(()),
-                }
-            }
+            Self::Trailing { window, min_periods, metric, .. } => metric.validate(window, min_periods),
             Self::Ewm { alpha, adjust, metric, .. } => {
                 if !adjust && matches!(metric, EwmMetric::Sum) {
                     return Err(VolasError::Value("ewm sum is not implemented with adjust=False (pandas raises too)".into()));
@@ -120,13 +175,9 @@ impl WindowRequest<'_> {
     }
 
     fn layout(self, source: &Column, other: Option<&Column>) -> Result<Layout> {
-        self.validate_parameters()?;
+        count_window_layout_work(1, 0, 0);
         let n = source.len();
-        if let Some(other) = other {
-            if other.len() != n {
-                return Err(window_error(WindowError::Shape));
-            }
-        }
+        let sizing = self.size_layout(source, other)?;
         let right = other.filter(|other| !std::ptr::eq(source, *other));
         match self {
             Self::Trailing { window, min_periods, center, metric } => {
@@ -136,34 +187,17 @@ impl WindowRequest<'_> {
                         let positions = positions(source, window, min_periods, forward, matches!(metric, WindowMetric::Last));
                         Ok(Layout::without_scratch(source.optional_gather_kind(positions)))
                     }
-                    WindowMetric::Count => {
-                        source.require_numeric()?;
-                        Ok(Layout::without_scratch(output_kind(source, WindowOutputKind::I64)))
-                    }
+                    WindowMetric::Count => Ok(Layout::without_scratch(sizing.output)),
                     _ => {
                         let op = if metric.paired() { "a pairwise window statistic" } else { metric.name() };
                         check_input(source, op)?;
                         if let Some(right) = right.filter(|_| metric.paired()) {
                             check_input(right, op)?;
                         }
-                        let input_len = n.checked_add(forward).ok_or_else(|| window_error(WindowError::Padding))?;
-                        let left_bytes = input_bytes(source, input_len, forward);
-                        let right_bytes = right.filter(|_| metric.paired())
-                            .map_or(0, |col| input_bytes(col, input_len, forward));
-                        let staged = if forward > 0 || matches!(metric, WindowMetric::Nunique) {
-                            bytes::<f64>(input_len)
-                        } else {
-                            0
-                        };
-                        let expansion = metric.expansion_layout(source, right.filter(|_| metric.paired()), window);
-                        let workspace = left_bytes + right_bytes + staged
-                            + metric.kernel_bytes(input_len, window) + expansion.bytes();
-                        let output = output_kind(source, if matches!(metric, WindowMetric::Nunique) {
-                            WindowOutputKind::I64
-                        } else {
-                            WindowOutputKind::F64
+                        let kernel = KernelLayout::new(metric, sizing.input_len, window, || {
+                            column_span(source).max(right.filter(|_| metric.paired()).map_or(1, column_span))
                         });
-                        Ok(Layout { output, workspace, expansion })
+                        Ok(Layout { output: sizing.output, workspace: sizing.staged + kernel.bytes(), kernel })
                     }
                 }
             }
@@ -171,17 +205,10 @@ impl WindowRequest<'_> {
                 let paired = matches!(metric, EwmMetric::Cov { .. } | EwmMetric::Corr);
                 let op = if other.is_some() && paired { "a pairwise window statistic" } else { "ewm" };
                 check_input(source, op)?;
-                let right_bytes = if let Some(right) = right.filter(|_| paired) {
+                if let Some(right) = right.filter(|_| paired) {
                     check_input(right, op)?;
-                    input_bytes(right, n, 0)
-                } else {
-                    0
-                };
-                Ok(Layout {
-                    output: output_kind(source, WindowOutputKind::F64),
-                    workspace: input_bytes(source, n, 0) + right_bytes,
-                    expansion: ExpansionLayout::default(),
-                })
+                }
+                Ok(Layout { output: sizing.output, workspace: sizing.staged, kernel: KernelLayout::default() })
             }
         }
     }
@@ -211,7 +238,7 @@ impl WindowRequest<'_> {
                         source.optional_gather_admitted(positions, layout.output, admitted, slot)
                     }
                     WindowMetric::Count => {
-                        let rows = PresenceRows::new(source, window, forward);
+                        let rows = column_presence(source, window, forward);
                         integer_output(rows.map(|row| (row.covered >= min_periods.max(1)).then_some(row.count as i64)), admitted, slot)
                     }
                     _ => {
@@ -225,7 +252,7 @@ impl WindowRequest<'_> {
                             let staged = workspace.alloc_vec(x.len(), live)?;
                             let out = metric.execute(
                                 &x, &x, n, window, min_periods, staged, workspace,
-                                live + bytes::<f64>(x.len()), layout.expansion,
+                                live + bytes::<f64>(x.len()), layout.kernel,
                             )?;
                             return finish_integer(values, out[forward..].iter().map(|&x| (!x.is_nan()).then_some(x as i64)), admitted, slot);
                         }
@@ -233,13 +260,13 @@ impl WindowRequest<'_> {
                         if forward == 0 {
                             values = metric.execute(
                                 &x, y.as_deref().unwrap_or(&x), n, window, min_periods, values,
-                                workspace, live, layout.expansion,
+                                workspace, live, layout.kernel,
                             )?;
                         } else {
                             let staged = workspace.alloc_vec(x.len(), live)?;
                             let out = metric.execute(
                                 &x, y.as_deref().unwrap_or(&x), n, window, min_periods, staged,
-                                workspace, live + bytes::<f64>(x.len()), layout.expansion,
+                                workspace, live + bytes::<f64>(x.len()), layout.kernel,
                             )?;
                             values.extend_from_slice(&out[forward..]);
                         }
@@ -251,43 +278,37 @@ impl WindowRequest<'_> {
     }
 }
 
+struct SizeLayout {
+    output: BufferKind,
+    staged: u128,
+    input_len: usize,
+}
+
+impl SizeLayout {
+    fn minimum_workspace(&self, request: WindowRequest<'_>) -> u128 {
+        if let WindowRequest::Trailing { metric, window, .. } = request {
+            self.staged + KernelLayout::minimum_bytes(metric, self.input_len, window)
+        } else {
+            self.staged
+        }
+    }
+}
+
 struct Layout {
     output: BufferKind,
     workspace: u128,
-    expansion: ExpansionLayout,
+    kernel: KernelLayout,
 }
 
 impl Layout {
     fn without_scratch(output: BufferKind) -> Self {
-        Self { output, workspace: 0, expansion: ExpansionLayout::default() }
+        Self { output, workspace: 0, kernel: KernelLayout::default() }
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct ExpansionLayout {
-    spills: u128,
-    auxiliary: u128,
-}
-
-impl ExpansionLayout {
-    fn bytes(self) -> u128 {
-        self.spills + self.auxiliary
-    }
-}
-
-/// The binary lattice occupied by the nonzero finite values of the source.
-fn significand_span(source: &Column) -> usize {
-    let mut low = i32::MAX;
-    let mut high = i32::MIN;
-    for i in 0..source.len() {
-        if source.is_valid(i) {
-            if let Some((lsb, msb)) = lsb_msb_exponent(source.get_f64(i)) {
-                low = low.min(lsb);
-                high = high.max(msb);
-            }
-        }
-    }
-    if low <= high { (high - low + 1) as usize } else { 1 }
+fn column_span(source: &Column) -> usize {
+    count_window_layout_work(0, 0, source.len());
+    significand_span((0..source.len()).filter(|&i| source.is_valid(i)).map(|i| source.get_f64(i)))
 }
 
 fn output_kind(source: &Column, kind: WindowOutputKind) -> BufferKind {
@@ -297,11 +318,15 @@ fn output_kind(source: &Column, kind: WindowOutputKind) -> BufferKind {
     persistent
 }
 
-fn window_error(error: WindowError) -> VolasError {
+pub(super) fn spill_error(_: SpillExhausted) -> VolasError {
+    VolasError::Memory("cannot reserve window expansion scratch".into())
+}
+
+pub(super) fn window_error(error: WindowError) -> VolasError {
     VolasError::Value(error.to_string())
 }
 
-fn bytes<T>(len: usize) -> u128 {
+pub(super) fn bytes<T>(len: usize) -> u128 {
     len as u128 * size_of::<T>() as u128
 }
 
@@ -311,7 +336,9 @@ fn forward_padding(rows: usize, window: usize, center: bool) -> usize {
 
 fn check_input(source: &Column, op: &str) -> Result<()> {
     source.require_numeric()?;
-    source.check_f64_domain(op)
+    source.check_f64_domain(op)?;
+    count_window_layout_work(0, usize::from(source.dtype() == DType::I64) * source.len(), 0);
+    Ok(())
 }
 
 fn input_bytes(col: &Column, len: usize, forward: usize) -> u128 {
@@ -348,8 +375,9 @@ fn finish_integer(
 }
 
 #[derive(Clone)]
-struct PresenceRows<'a> {
-    source: &'a Column,
+struct PresenceRows<P> {
+    rows: usize,
+    present: P,
     window: usize,
     forward: usize,
     row: usize,
@@ -367,42 +395,56 @@ struct Presence {
     last: Option<usize>,
 }
 
-impl<'a> PresenceRows<'a> {
-    fn new(source: &'a Column, window: usize, forward: usize) -> Self {
-        Self { source, window, forward, row: 0, start: 0, end: 0, count: 0, first: 0, last: None }
-    }
-
-    fn present(&self, row: usize) -> bool {
-        self.source.is_valid(row)
-            && (!self.source.dtype().is_float() || self.source.get_f64(row).is_finite())
+impl Presence {
+    fn position(&self, minimum: usize, last: bool) -> Option<usize> {
+        if self.count < minimum {
+            None
+        } else if last {
+            self.last
+        } else {
+            self.first
+        }
     }
 }
 
-impl Iterator for PresenceRows<'_> {
+fn column_presence(source: &Column, window: usize, forward: usize) -> PresenceRows<impl Fn(usize) -> bool + Clone + '_> {
+    let float = source.dtype().is_float();
+    PresenceRows::new(source.len(), window, forward, move |row| {
+        source.is_valid(row) && (!float || source.get_f64(row).is_finite())
+    })
+}
+
+impl<P: Fn(usize) -> bool> PresenceRows<P> {
+    fn new(rows: usize, window: usize, forward: usize, present: P) -> Self {
+        Self { rows, present, window, forward, row: 0, start: 0, end: 0, count: 0, first: 0, last: None }
+    }
+}
+
+impl<P: Fn(usize) -> bool> Iterator for PresenceRows<P> {
     type Item = Presence;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.row == self.source.len() {
+        if self.row == self.rows {
             return None;
         }
         let right = self.row + self.forward + 1;
         let left = right.saturating_sub(self.window);
-        let end = right.min(self.source.len());
+        let end = right.min(self.rows);
         while self.end < end {
-            if self.present(self.end) {
+            if (self.present)(self.end) {
                 self.count += 1;
                 self.last = Some(self.end);
             }
             self.end += 1;
         }
         while self.start < left {
-            if self.present(self.start) {
+            if (self.present)(self.start) {
                 self.count -= 1;
             }
             self.start += 1;
         }
         self.first = self.first.max(left);
-        while self.first < end && !self.present(self.first) {
+        while self.first < end && !(self.present)(self.first) {
             self.first += 1;
         }
         self.row += 1;
@@ -415,38 +457,39 @@ impl Iterator for PresenceRows<'_> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.source.len() - self.row;
+        let remaining = self.rows - self.row;
         (remaining, Some(remaining))
     }
 }
 
-impl ExactSizeIterator for PresenceRows<'_> {}
+impl<P: Fn(usize) -> bool> ExactSizeIterator for PresenceRows<P> {}
 
 fn positions(
     source: &Column, window: usize, minimum: usize, forward: usize, last: bool,
 ) -> impl ExactSizeIterator<Item = Option<usize>> + Clone + '_ {
-    PresenceRows::new(source, window, forward).map(move |row| {
-        if row.count < minimum {
-            None
-        } else if last {
-            row.last
-        } else {
-            row.first
-        }
-    })
+    column_presence(source, window, forward).map(move |row| row.position(minimum, last))
 }
 
-fn distinct_capacity(rows: usize, window: usize) -> usize {
+pub(super) fn distinct_capacity(rows: usize, window: usize) -> usize {
     let active = window.min(rows);
     if active < rows { active.saturating_mul(2) } else { active }
 }
 
-fn distinct_bytes(capacity: usize) -> u128 {
+pub(super) fn distinct_bytes(capacity: usize) -> u128 {
     // Hashbrown holds one trailing SIMD group of control bytes.
     hashmap_table_bytes::<u64, usize>(capacity) + if capacity > 0 { 16 } else { 0 }
 }
 
 impl WindowMetric<'_> {
+    pub(super) fn validate(self, window: usize, min_periods: usize) -> Result<()> {
+        super::validate_window(window, min_periods).map_err(window_error)?;
+        match self {
+            Self::Quantile { q, interpolation } => super::validate_quantile(q, interpolation).map_err(window_error),
+            Self::Rank { method, .. } => super::validate_rank(method).map_err(window_error),
+            _ => Ok(()),
+        }
+    }
+
     fn paired(self) -> bool {
         matches!(self, Self::Cov(_) | Self::Corr)
     }
@@ -463,6 +506,7 @@ impl WindowMetric<'_> {
             Self::Max => "max",
             Self::Skew => "skew",
             Self::Kurt => "kurt",
+            Self::Dev => "dev",
             Self::Var(_) => "var",
             Self::Std(_) => "std",
             Self::Sem(_) => "sem",
@@ -475,69 +519,21 @@ impl WindowMetric<'_> {
         }
     }
 
-    fn kernel_bytes(self, rows: usize, window: usize) -> u128 {
-        if rows == 0 {
-            return 0;
-        }
-        match self {
-            Self::Median | Self::Quantile { .. } | Self::Rank { .. } | Self::Mode => {
-                order::scratch_bytes(rows, window, matches!(self, Self::Mode))
-            }
-            Self::Min | Self::Max => bytes::<usize>(window.min(rows)),
-            Self::Nunique => distinct_bytes(distinct_capacity(rows, window)),
-            Self::Skew | Self::Kurt => 2 * bytes::<f64>(window.min(rows)),
-            Self::Cov(_) | Self::Corr => pair::recovery_bytes(rows, window),
-            Self::Count | Self::First | Self::Last | Self::Sum | Self::Mean
-            | Self::Var(_) | Self::Std(_) | Self::Sem(_) => 0,
-        }
-    }
-
-    fn expansion_layout(self, source: &Column, other: Option<&Column>, window: usize) -> ExpansionLayout {
-        let active = source.len().min(window);
-        if active == 0 {
-            return ExpansionLayout::default();
-        }
-        let (degree, expansions, boxed, quotient) = match self {
-            Self::Sum => (1, 3, 2, false),
-            Self::Mean => (1, 3, 2, true),
-            Self::Var(_) | Self::Std(_) | Self::Sem(_) => (2, 6, 4, false),
-            Self::Cov(_) | Self::Corr => (2, 12, 2, false),
-            Self::Skew => (3, 15, 2, true),
-            Self::Kurt => (4, 15, 2, false),
-            _ => return ExpansionLayout::default(),
-        };
-        let span = significand_span(source).max(other.map_or(1, significand_span));
-        let count_bits = (active.ilog2() + 1) as usize;
-        // Exact sums and their centered polynomials are on the input lattice.
-        // Each non-overlapping word consumes at least one occupied bit. The
-        // degree accounts for powers and count factors. The extra bits allow
-        // for subtraction, small polynomial coefficients and the next update.
-        let bits = degree * (span + count_bits + 1) + 8;
-        let terms = bits + 4;
-        let capacity = terms.next_power_of_two().max(2 * WideSum::INLINE_WORDS);
-        let spills = bytes::<Wide>(capacity) * expansions;
-        // Center promotion can briefly retain native overflow words while it
-        // rebuilds. Exact division also keeps the old and new residual buffers
-        // live if the midpoint terms grow the buffer.
-        let overflow = bytes::<f64>(capacity) * 2;
-        let residual = if quotient { bytes::<Wide>(capacity) * 2 } else { 0 };
-        let auxiliary = bytes::<WideSum>(boxed) + overflow + residual;
-        ExpansionLayout { spills, auxiliary }
-    }
-
     #[allow(clippy::too_many_arguments)]
-    fn execute(
+    pub(super) fn execute(
         self, x: &[f64], y: &[f64], labels: usize, window: usize, minimum: usize, out: Vec<f64>,
-        workspace: &AdmittedWorkspace, live: u128, expansion: ExpansionLayout,
+        workspace: &AdmittedWorkspace, live: u128, layout: KernelLayout,
     ) -> Result<Vec<f64>> {
         let rows = x.len();
-        workspace.check(rows, live + self.kernel_bytes(rows, window) + expansion.bytes())?;
-        let kernel = || Ok(match self {
-            Self::Sum => super::sum_into(x, window, minimum, out),
-            Self::Mean => super::mean_into(x, window, minimum, out),
-            Self::Var(ddof) => super::present_var(x, window, minimum, ddof, 2, |v, _| v, out),
-            Self::Std(ddof) => super::present_var(x, window, minimum, ddof, 1, |v, _| v.sqrt(), out),
-            Self::Sem(ddof) => super::present_var(x, window, minimum, ddof, 1, |v, n| (v / n as f64).sqrt(), out),
+        workspace.check(rows, live.saturating_add(layout.bytes()))?;
+        let budget = SpillBudget::new(layout.partial_bytes());
+        let spill = Some(&budget);
+        Ok(match self {
+            Self::Sum => super::sum_into(x, window, minimum, out, spill).map_err(spill_error)?,
+            Self::Mean => super::mean_into(x, window, minimum, out, spill).map_err(spill_error)?,
+            Self::Var(ddof) => super::present_var(x, window, minimum, ddof, 2, |v, _| v, out, spill).map_err(spill_error)?,
+            Self::Std(ddof) => super::present_var(x, window, minimum, ddof, 1, |v, _| v.sqrt(), out, spill).map_err(spill_error)?,
+            Self::Sem(ddof) => super::present_var(x, window, minimum, ddof, 1, |v, n| (v / n as f64).sqrt(), out, spill).map_err(spill_error)?,
             Self::Median | Self::Quantile { .. } | Self::Rank { .. } | Self::Mode => {
                 let storage = order::Order::admitted(rows, window, matches!(self, Self::Mode), workspace, live)?;
                 match self {
@@ -568,9 +564,9 @@ impl WindowMetric<'_> {
                 let present = workspace.alloc_vec(capacity, live)?;
                 let normalized = workspace.alloc_vec(capacity, live + bytes::<f64>(capacity))?;
                 if matches!(self, Self::Skew) {
-                    moments::slide_into::<false>(x, window, minimum, out, present, normalized)
+                    moments::slide_into::<false>(x, window, minimum, out, present, normalized, spill).map_err(spill_error)?
                 } else {
-                    moments::slide_into::<true>(x, window, minimum, out, present, normalized)
+                    moments::slide_into::<true>(x, window, minimum, out, present, normalized, spill).map_err(spill_error)?
                 }
             }
             Self::Cov(_) | Self::Corr => {
@@ -581,15 +577,24 @@ impl WindowMetric<'_> {
                     Self::Cov(ddof) => PairStatistic::Covariance(ddof),
                     _ => PairStatistic::Correlation,
                 };
-                pair::slide_into(x, y, window, minimum, statistic, out, present, normalized)
+                pair::slide_into(x, y, window, minimum, statistic, out, present, normalized, spill).map_err(spill_error)?
             }
-            Self::Count | Self::First | Self::Last => unreachable!("typed window result"),
-        });
-        if expansion.spills == 0 {
-            return kernel();
-        }
-        WideSum::with_spill_workspace(expansion.spills, kernel).ok_or_else(|| {
-            VolasError::Memory("cannot reserve window expansion scratch".into())
-        })?
+            Self::Dev => {
+                let storage = order::DevStorage::admitted(rows, window, workspace, live, &budget)?;
+                order::dev_into(x, window, minimum, out, storage)?
+            }
+            Self::Count | Self::First | Self::Last => {
+                let mut out = out;
+                let last = matches!(self, Self::Last);
+                let rows = PresenceRows::new(rows, window, 0, |row| x[row].is_finite());
+                out.extend(rows.map(|row| {
+                    if matches!(self, Self::Count) {
+                        return if row.covered >= minimum.max(1) { row.count as f64 } else { f64::NAN };
+                    }
+                    row.position(minimum, last).map_or(f64::NAN, |pos| x[pos])
+                }));
+                out
+            }
+        })
     }
 }

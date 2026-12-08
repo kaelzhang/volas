@@ -5,9 +5,11 @@ float64 Series (``HOST_BYTES // 8 + 1`` rows borrowing a read-only anonymous
 mapping), divided by its rows, and scaled to ``ROWS``. The same operation on a
 ``ROWS``-row Series then runs in a fresh process, and the most memory it holds at
 once is compared with the plan (``within_plan``): never more than 1% past it,
-and the plan never more than 10% past the peak. The peak is the process's
-lifetime maximum physical footprint on macOS (the kernel's own memory-pressure
-count, which includes compressed pages) and its maximum resident set elsewhere.
+and the plan never more than 10% past the peak. The peak is the rise of the
+process's interval peak above its baseline (``test.export_peak_measurement``):
+on macOS the kernel's interval maximum of the physical footprint (its own
+memory-pressure count, which includes compressed pages), on Linux ``VmHWM``
+after its reset. Every input lives in anonymous memory the child owns.
 """
 
 import os
@@ -18,26 +20,30 @@ import textwrap
 
 import pytest
 
+from .export_peak_measurement import child_prelude
+
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="needs an anonymous read-only mmap")
 
 ROWS = 2_000_000
 
-PEAK = """
-import ctypes, os, resource, sys
-
-class _Usage(ctypes.Structure):
-    _fields_ = [("uuid", ctypes.c_uint8 * 16)] + [(f"f{i}", ctypes.c_uint64) for i in range(36)]
-
-def footprint():
-    # (current, lifetime maximum) physical footprint, or the resident maximum twice.
-    if sys.platform == "darwin":
-        usage = _Usage()
-        lib = ctypes.CDLL("/usr/lib/libproc.dylib")
-        assert lib.proc_pid_rusage(os.getpid(), 4, ctypes.byref(usage)) == 0
-        return usage.f7, usage.f28  # ri_phys_footprint, ri_lifetime_max_phys_footprint
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
-    return peak, peak
+# The interval measurement each child runs: begin the interval right before
+# the measured statement, read the peak while its result is alive. A platform
+# with no resettable peak prints UNMEASURED and its case is skipped.
+PEAK = child_prelude() + """
+def begin():
+    try:
+        return begin_interval()
+    except OSError as error:
+        print("UNMEASURED", error)
+        raise SystemExit(0)
 """
+
+
+def _measured(out: str) -> str:
+    """The child's output, or a skip of an unmeasured platform configuration."""
+    if out.startswith("UNMEASURED"):
+        pytest.skip(f"unmeasured platform configuration: {out.strip()}")
+    return out
 
 # The arrow type of each input and the statements that build its ROWS values in
 # place (no temporary array raises the peak before the measured operation). The
@@ -118,9 +124,9 @@ def _run(code: str, flags: tuple[str, ...] = (), env: dict[str, str] | None = No
     return result.stdout
 
 
-def _planned_bytes_per_row(kind: str, operation: str) -> float:
+def _planned_bytes_per_row(kind: str, operation: str, host_cap_library=None) -> float:
     arrow_type, _ = INPUTS[kind]
-    out = _run(textwrap.dedent(f"""
+    body = textwrap.dedent(f"""
         import mmap, os, numpy as np, pyarrow as pa, volas
         host = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
         rows = host // 8 + 1
@@ -132,7 +138,17 @@ def _planned_bytes_per_row(kind: str, operation: str) -> float:
             print(rows, error)
         else:
             raise AssertionError("expected host admission")
-    """))
+    """)
+    if kind == "datetime":
+        from test.host_cap import run_capped
+
+        # Arrow checks borrowed timestamps for collisions with NaT during
+        # import. Bound that input before the separate cast-admission probe.
+        code, stdout, stderr, peak, killed = run_capped(body, host_cap_library, pages=8192)
+        assert code == 0 and not killed, (code, stdout, stderr, peak)
+        out = stdout.splitlines()[0]
+    else:
+        out = _run(body)
     rows, message = out.split(" ", 1)
     planned = re.search(r": (\d+) bytes exceed the host's physical memory", message)
     assert planned, message
@@ -155,16 +171,16 @@ def _peak_bytes(kind: str, operation: str) -> int:
         s.iloc[0:2].to_list()
         gc.collect()
         gc.disable()
-        base, _ = footprint()
+        base = begin()
         out = {operation}
-        print(footprint()[1] - base)
+        print(interval_peak_bytes(base))
     """))
-    return int(out)
+    return int(_measured(out))
 
 
 @pytest.mark.parametrize(("kind", "operation"), CASES)
-def test_an_admitted_series_operation_plans_its_peak(kind, operation):
-    plan = _planned_bytes_per_row(kind, operation) * ROWS
+def test_an_admitted_series_operation_plans_its_peak(kind, operation, host_cap_library):
+    plan = _planned_bytes_per_row(kind, operation, host_cap_library) * ROWS
     peak = _peak_bytes(kind, operation)
     assert within_plan(peak, plan), (operation, plan, peak, peak / plan)
 
@@ -207,19 +223,20 @@ def _export_plan_and_peak(
         s.iloc[0:2].to_list()
         gc.collect()
         gc.disable()
-        base, _ = footprint()
+        base = begin()
         out = {statement}
-        print(plan, footprint()[1] - base)
+        print(plan, interval_peak_bytes(base))
     """), flags, env)
-    plan, peak = out.split()
+    plan, peak = _measured(out).split()
     return int(plan), int(peak)
 
 
 @pytest.fixture(scope="module")
 def arrow_column(tmp_path_factory):
-    """``make(name, rows, cell)``: one line borrowing a column of ``rows`` cells
+    """``make(name, rows, cell)``: one line copying a column of ``rows`` cells
     (``cell`` is an expression of the row ``i``) from an Arrow IPC file written
-    by another process, so building the values never raises the measured peak."""
+    by another process into memory the child owns, the mapped file released, so
+    building the values never raises the measured peak."""
     files = {}
 
     def make(name: str, rows: int, cell: str) -> str:
@@ -234,7 +251,7 @@ def arrow_column(tmp_path_factory):
             files[name] = path
         return (
             f"s = volas.Series.from_arrow(pa.ipc.open_file(pa.memory_map({str(files[name])!r}))"
-            ".read_all().column('x').combine_chunks(), copy=False)"
+            ".read_all().column('x').combine_chunks(), copy=True)"
         )
 
     return make

@@ -12,7 +12,9 @@ use crate::ieee::shift;
 use crate::quotient::{
     CenteredQuotientSums, Quotient, RollingRationals, rational_comoment, rational_product, rational_ratio,
 };
-use crate::wide::{Wide, WideSum};
+use crate::wide::{Wide, WideExpansion, WideSum};
+use crate::partials::ordinary;
+use crate::{SpillBudget, SpillExhausted};
 
 /// Use the anchored reader only where its scaled products remain well-conditioned.
 const CORREL_WIN_SPAN: i32 = 300;
@@ -72,14 +74,17 @@ impl PairStatistic {
 }
 
 /// Removable, compressed sums and products for finite pairs.
+pub type SlidingPairSums = SlidingPairState<'static>;
+
+/// Pair sums with optional request-owned spill storage.
 #[derive(Default)]
-pub struct SlidingPairSums {
+pub struct SlidingPairState<'a> {
     n: usize,
-    sx: WideSum,
-    sy: WideSum,
-    sxx: WideSum,
-    syy: WideSum,
-    sxy: WideSum,
+    sx: WideExpansion<'a>,
+    sy: WideExpansion<'a>,
+    sxx: WideExpansion<'a>,
+    syy: WideExpansion<'a>,
+    sxy: WideExpansion<'a>,
 }
 
 impl SlidingPairSums {
@@ -95,29 +100,59 @@ impl SlidingPairSums {
 
     #[inline]
     pub fn update(&mut self, row: (f64, f64), enter: bool, correlation: bool) {
+        ordinary(self.try_update(row, enter, correlation))
+    }
+
+    pub fn read(&self, statistic: PairStatistic) -> f64 {
+        ordinary(self.try_read(statistic))
+    }
+
+    fn compress(&mut self) {
+        self.sx.compress();
+        self.sy.compress();
+        self.sxx.compress();
+        self.syy.compress();
+        self.sxy.compress();
+    }
+
+    fn directive_correlation(&self) -> f64 {
+        let value = self.read(PairStatistic::Correlation);
+        if value.is_nan() { 0.0 } else { value }
+    }
+}
+
+impl<'a> SlidingPairState<'a> {
+    pub fn with_budget(budget: Option<&'a SpillBudget>) -> Self {
+        let empty = || WideExpansion::with_budget(budget);
+        Self { n: 0, sx: empty(), sy: empty(), sxx: empty(), syy: empty(), sxy: empty() }
+    }
+
+    #[inline]
+    pub fn try_update(&mut self, row: (f64, f64), enter: bool, correlation: bool) -> Result<(), SpillExhausted> {
         charge_statistic(1);
         if !row.0.is_finite() || !row.1.is_finite() {
-            return;
+            return Ok(());
         }
         let (x, y) = row;
         self.n = if enter { self.n + 1 } else { self.n - 1 };
         let signed_x = Wide::of(if enter { x } else { -x });
         let signed_y = Wide::of(if enter { y } else { -y });
-        self.sx.add_bounded(signed_x);
-        self.sy.add_bounded(signed_y);
-        self.sxy.add_float_product_bounded(signed_x, Wide::of(y));
+        self.sx.try_add_bounded(signed_x)?;
+        self.sy.try_add_bounded(signed_y)?;
+        self.sxy.try_add_float_product_bounded(signed_x, Wide::of(y))?;
         if correlation {
-            self.sxx.add_float_product_bounded(signed_x, Wide::of(x));
-            self.syy.add_float_product_bounded(signed_y, Wide::of(y));
+            self.sxx.try_add_float_product_bounded(signed_x, Wide::of(x))?;
+            self.syy.try_add_float_product_bounded(signed_y, Wide::of(y))?;
         }
+        Ok(())
     }
 
-    pub fn read(&self, statistic: PairStatistic) -> f64 {
+    pub fn try_read(&self, statistic: PairStatistic) -> Result<f64, SpillExhausted> {
         charge_statistic(
             self.sx.word_count() * self.sy.word_count() * self.sxy.word_count().max(1),
         );
-        let xy = self.sxy.comoment(&self.sx, &self.sy, self.n);
-        match statistic {
+        let xy = self.sxy.try_comoment(&self.sx, &self.sy, self.n)?;
+        Ok(match statistic {
             PairStatistic::Covariance(ddof) => {
                 let dof = self.n - ddof;
                 moments::covariance_from(xy.value(), dof, xy.is_zero(), || {
@@ -125,14 +160,14 @@ impl SlidingPairSums {
                 })
             }
             PairStatistic::Correlation => {
-                        charge_statistic(
+                charge_statistic(
                     self.sx.word_count() * self.sx.word_count() * self.sxx.word_count().max(1)
                         + self.sy.word_count() * self.sy.word_count() * self.syy.word_count().max(1),
                 );
-                let xx = self.sxx.comoment(&self.sx, &self.sx, self.n);
-                let yy = self.syy.comoment(&self.sy, &self.sy, self.n);
+                let xx = self.sxx.try_comoment(&self.sx, &self.sx, self.n)?;
+                let yy = self.syy.try_comoment(&self.sy, &self.sy, self.n)?;
                 if xx.is_zero() || yy.is_zero() {
-                    return f64::NAN;
+                    return Ok(f64::NAN);
                 }
                 // Use the same native formula at independent binary units
                 // for x and y, before resorting to the retained exponents.
@@ -148,7 +183,7 @@ impl SlidingPairSums {
                     moments::correlation_wide([xx, yy, xy])
                 })
             }
-        }
+        })
     }
 
     #[inline(always)]
@@ -168,18 +203,6 @@ impl SlidingPairSums {
     /// Number of finite pairs in the current window.
     pub fn count(&self) -> usize { self.n }
 
-    fn compress(&mut self) {
-        self.sx.compress();
-        self.sy.compress();
-        self.sxx.compress();
-        self.syy.compress();
-        self.sxy.compress();
-    }
-
-    fn directive_correlation(&self) -> f64 {
-        let value = self.read(PairStatistic::Correlation);
-        if value.is_nan() { 0.0 } else { value }
-    }
 }
 
 /// Recover Pearson correlation over one window. The scale selection matches

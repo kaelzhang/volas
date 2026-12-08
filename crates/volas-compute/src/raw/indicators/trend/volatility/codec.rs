@@ -68,6 +68,20 @@ struct Threshold {
 impl Threshold {
     fn new(atr: Atr, [high, low]: [f64; 2], mult: f64) -> Self {
         let width = atr.wide();
+        let value = width.value();
+        if value != 0.0 || width.is_zero() {
+            if let Some(threshold) = ordinary_threshold(high, low, value, mult) {
+                return threshold;
+            }
+        }
+        Self::wide(atr, [high, low], width, mult)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wide(atr: Atr, [high, low]: [f64; 2], width: Wide, mult: f64) -> Self {
+        #[cfg(test)]
+        volas_numeric::exact::work::count_statistic_work(1);
         if !high.is_finite() || !low.is_finite() || !width.is_finite() || !mult.is_finite() {
             return Self { rounded: band_value(atr, midpoint(high, low), mult), side: Ordering::Equal };
         }
@@ -97,6 +111,34 @@ impl Threshold {
     fn price(self, price: f64) -> Option<Ordering> {
         self.compare(Self { rounded: price, side: Ordering::Equal })
     }
+}
+
+volas_numeric::fma_dispatch! {
+fn ordinary_threshold(high: f64, low: f64, width: f64, mult: f64) -> Option<Threshold> {
+    use volas_numeric::ieee::{is_ordinary, two_prod, two_sum};
+    if !(is_ordinary(high) && is_ordinary(low) && is_ordinary(width) && is_ordinary(mult)) {
+        return None;
+    }
+    // Halves and product residuals stay in range in the ordinary band.
+    // The two-sum errors certify the side of the rounded threshold when
+    // the residuals fit one word. Other cases need the full expansion.
+    let (mid, mid_error) = two_sum(high * 0.5, low * 0.5);
+    let (product, product_error) = two_prod(width, mult);
+    let (head, head_error) = two_sum(mid, product);
+    let (tail, tail_error) = two_sum(mid_error, product_error);
+    let (correction, extra) = two_sum(head_error, tail);
+    if tail_error != 0.0 || extra != 0.0 {
+        return None;
+    }
+    let (rounded, remainder) = two_sum(head, correction);
+    if rounded == 0.0 {
+        return None;
+    }
+    let side = if remainder < 0.0 { Ordering::Less }
+        else if remainder > 0.0 { Ordering::Greater }
+        else { Ordering::Equal };
+    Some(Threshold { rounded, side })
+}
 }
 
 #[derive(Clone, Copy)]

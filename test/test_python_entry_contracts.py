@@ -106,7 +106,7 @@ s = DataFrame({'x': ['a', None] if BOUNDARY == 'array' else [1, 2]})['x']
 def fail(*args, **kwargs):
     raise MemoryError('boundary sentinel')
 if BOUNDARY == 'array':
-    np.array = fail
+    np.empty = fail
 elif BOUNDARY == 'box':
     np.int64 = fail
 elif BOUNDARY == 'lookup':
@@ -119,9 +119,8 @@ else:
         return original(name, *args, **kwargs)
     builtins.__import__ = importing
 try:
-    # A text column's default export boxes its cells straight into an object
-    # array; a text dtype still converts them through np.array.
-    s.to_numpy(dtype='U') if BOUNDARY == 'array' else s.sum()
+    # A fixed-width Unicode export allocates its result through NumPy.
+    s.to_numpy(dtype='U8') if BOUNDARY == 'array' else s.sum()
 except (MemoryError, AttributeError) as exc:
     assert 'boundary sentinel' in str(exc) or BOUNDARY == 'lookup'
 else:

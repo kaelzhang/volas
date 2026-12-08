@@ -75,16 +75,18 @@ def test_an_index_refused_by_its_dtype_names_the_dtype_its_labels_read_as(name, 
         assert list(frame.index) == volas.DataFrame({'a': source()})['a'].to_list()
 
 
-@pytest.mark.parametrize('source', [
-    pd.Series([1, 2], dtype='int32'),
-    pd.Index(np.array([1, 2], 'int32')),
-    pd.Series([1.0, 2.0], dtype='float32'),
-    pd.Index(np.array([1.0, 2.0], 'float32')),
+@pytest.mark.parametrize(('source', 'dtype'), [
+    (pd.Series([1, 2], dtype='int32'), 'int32'),
+    (pd.Index(np.array([1, 2], 'int32')), 'int32'),
+    (pd.Series([1.0, 2.0], dtype='float32'), 'float32'),
+    (pd.Index(np.array([1.0, 2.0], 'float32')), 'float32'),
 ], ids=['series-int32', 'index-int32', 'series-float32', 'index-float32'])
-def test_a_narrow_pandas_column_reads_as_its_widened_dtype_on_an_epoch_cast(source):
-    # a pandas int32 / float32 column is read as int64 / float64, an epoch-cast dtype
-    got = volas.DataFrame({'a': source}, dtype='datetime64[s]')['a'].to_numpy()
-    assert got.view('int64').tolist() == [1_000_000_000, 2_000_000_000]
+def test_a_narrow_pandas_column_keeps_its_width_on_an_epoch_cast(source, dtype):
+    # a pandas int32 / float32 column is read at its own width, as a NumPy array of it
+    # is: an epoch cast refuses it naming that dtype
+    assert volas.DataFrame({'a': source})['a'].dtype == dtype
+    with pytest.raises(TypeError, match=rf'^cannot read a {dtype} column as an epoch timestamp \(need int64 / float64\)$'):
+        volas.DataFrame({'a': source}, dtype='datetime64[s]')
 
 
 class _ArrayLike:

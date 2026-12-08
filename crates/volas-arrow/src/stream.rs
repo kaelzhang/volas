@@ -6,14 +6,15 @@ use std::ffi::{c_int, c_void, CStr};
 
 use arrow_array::ffi::{from_ffi_and_data_type, FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
-use arrow_array::{new_empty_array, ArrayRef, StructArray};
+use arrow_array::new_empty_array;
+use arrow_data::ArrayData;
 use arrow_schema::{ArrowError, DataType};
 use volas_core::Column;
 
 use crate::ImportOptions;
 use crate::export::export_stream;
-use crate::import::{import_batch, import_batches};
-use crate::ffi::{aligned_struct, check_array, check_schema, stream_fields, validate_imported, SchemaKind};
+use crate::import::{import_batch, import_batches, Imported};
+use crate::ffi::{aligned_struct, check_array, check_schema, stream_fields, SchemaKind};
 
 /// Named columns as a one-batch Arrow C-Stream (the DataFrame export). Every column's
 /// data buffer is shared with Arrow (no copy); the stream yields a single `RecordBatch`.
@@ -105,8 +106,9 @@ pub unsafe fn frame_from_c_stream_with(
         .map_or_else(FFI_ArrowArrayStream::empty, |s| std::mem::replace(s, FFI_ArrowArrayStream::empty()));
     // Drive the stream by hand rather than through arrow-rs's reader, which builds each
     // batch from the producer's buffers unchecked: every batch is admitted against the
-    // stream's schema (`check_array`) before arrow-rs reads it, and validated in full
-    // (`validate_imported`) before any of its values is used.
+    // stream's schema (`check_array`) before arrow-rs reads it, and each of its columns
+    // is admitted like a C-Data column (`Imported::foreign`) before any of its values
+    // is used.
     let (Some(get_schema), Some(get_next), Some(_)) =
         (stream.get_schema, stream.get_next, stream.release)
     else {
@@ -139,7 +141,7 @@ pub unsafe fn frame_from_c_stream_with(
             // pairs with an empty value buffer).
             continue;
         }
-        let data = validate_imported(data)?;
+        let columns = batch_columns(&data)?;
         // A zero-column batch has no buffers, so nothing backs its length: the rows
         // are admitted against the frame's capacity as they arrive. The sum saturates
         // rather than wraps (on a 32-bit target two batch lengths can pass `usize::MAX`),
@@ -155,20 +157,30 @@ pub unsafe fn frame_from_c_stream_with(
         }
         if !fields.is_empty() {
             batches.try_reserve(1).map_err(|err| ArrowError::MemoryError(err.to_string()))?;
-            let (_, columns, _) = StructArray::from(data).into_parts();
             batches.push(columns);
         }
     }
     let names: Vec<String> = fields.iter().map(|f| f.name().clone()).collect();
-    let cols = match batches.as_slice() {
-        [] => {
-            let columns: Vec<ArrayRef> = fields.iter().map(|f| new_empty_array(f.data_type())).collect();
-            import_batch(&columns, options)?
-        }
-        [batch] => import_batch(batch, options)?,
+    let cols = match batches.len() {
+        0 => import_batch(fields.iter().map(|f| Imported::Readable(new_empty_array(f.data_type()))).collect(), options)?,
+        1 => import_batch(batches.swap_remove(0), options)?,
         _ => import_batches(batches, height, options)?,
     };
     Ok((names, cols, height))
+}
+
+/// A stream batch's columns, each the batch's window of its child: the batch's own
+/// null count checked (and its non-nullable fields against it), then each column
+/// admitted as a column of its own.
+fn batch_columns(batch: &ArrayData) -> Result<Vec<Imported>, ArrowError> {
+    batch.validate_nulls()?;
+    let mut columns = Vec::new();
+    columns.try_reserve_exact(batch.child_data().len()).map_err(|err| ArrowError::MemoryError(err.to_string()))?;
+    for column in batch.child_data() {
+        // `check_array` admitted the batch's window inside every column
+        columns.push(Imported::foreign(column.slice(batch.offset(), batch.len()))?);
+    }
+    Ok(columns)
 }
 
 /// The producer's error for a failed stream call (`get_last_error`, else the code).
@@ -185,7 +197,7 @@ unsafe fn stream_error(stream: &mut FFI_ArrowArrayStream, rc: c_int) -> ArrowErr
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchOptions};
+    use arrow_array::{ArrayRef, RecordBatch, RecordBatchIterator, RecordBatchOptions};
     use arrow_schema::{Field, Schema};
 
     /// Every batch of a stream is read through its own dictionary: two batches whose

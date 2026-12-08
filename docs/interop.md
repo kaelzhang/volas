@@ -66,7 +66,10 @@ each export: pymalloc and the system allocator, with or without the debug hooks
 (`-X dev`, `PYTHONMALLOC=debug` or `malloc_debug`). Any other allocator raises
 `RuntimeError` from these exports instead of guessing: while `tracemalloc` is
 tracing (`tracemalloc.start()`, `-X tracemalloc`, `PYTHONTRACEMALLOC`), or under
-`PYTHONMALLOC=mimalloc`.
+`PYTHONMALLOC=mimalloc`. Explicit dtype export of a text column raises
+`RuntimeError` when it needs Python objects and the active allocator cannot be
+priced, including while `tracemalloc` is active. Direct fixed-width conversions
+that need no Python boxes are unaffected.
 
 ### Datetime columns are UTC instants
 
@@ -188,7 +191,8 @@ resume states and checkpoints from later producer writes. Do not write inputs
 concurrently with import: copying does not provide an atomic snapshot across columns.
 `copy=False` permits borrowing rather than requiring it: incompatible layouts copy,
 and so does every multi-chunk column (its chunks share no buffer to borrow), each
-chunk read through its own buffers and dictionary. Direct NumPy imports and ordinary constructors
+chunk read through its own buffers and dictionary. A valid buffer volas cannot read
+where it lies is copied too (see buffer alignment below). Direct NumPy imports and ordinary constructors
 receiving Arrow arrays copy; pass a `Series.from_arrow(array)` result to the frame
 constructor to share its column.
 
@@ -266,13 +270,30 @@ C structs: a supported format, a non-negative `length` and `offset` whose buffer
 count within the length and backed by a validity bitmap (a declared count of 0 with a
 bitmap is checked against the bitmap, which arrow-rs would otherwise drop), the buffer and child counts of
 the format and its schema, a stream batch's row window (`offset + length`) inside each
-of its columns, and the presence of every pointer the layout needs — and the
-values arrow-rs's own import reads, with their alignment: a string array's last offset
-and a string view array's buffer sizes (non-negative). Before any value is used: the
-remaining layout and alignment, every string offset (in range and monotonic), every
-string view (inside the data buffer it names, by its declared size) and the UTF-8 of
-every present string. A malformed field raises `ValueError`. Schema metadata is never
-read: volas imports names, types and nullability only.
+of its columns, and the presence of every pointer the layout needs, a decimal's
+precision and scale (an integer precision from 1 to 38 digits for `decimal128`, to 76
+for `decimal256`, and a scale no greater than that maximum nor, when positive, than the
+precision) — and the values arrow-rs's own import reads, with their alignment: a
+string array's last offset and a string view array's buffer sizes (non-negative).
+Before any value is used: the remaining layout and alignment, every string offset (in
+range and monotonic), every string view (inside the data buffer it names, by its
+declared size) and the UTF-8 of every present string. A malformed field raises
+`ValueError`. Schema metadata is never read: volas imports names, types and
+nullability only.
+
+**Buffer alignment.** Arrow aligns a buffer to the width of its items, at most 8 bytes,
+and a buffer so aligned is valid wherever it lies: an IPC stream or file pads every
+buffer to 8 bytes, so a memory-mapped `string_view`, `decimal128` or `decimal256`
+column can start 8 bytes past a 16-byte boundary. Such a column imports, through
+`__arrow_c_array__` and `__arrow_c_stream__` alike, with `copy=False` or `copy=True`.
+volas reads its views or decimal values in place only on a 16-byte boundary, so it
+first copies the array's window of that buffer — 16 bytes a view or `decimal128`
+cell, 32 a `decimal256` cell, never the cells outside the window — counted in the
+memory budget below together with the column they convert into, and released once
+that column is built. A buffer below Arrow's alignment (`int32` keys or offsets off a
+4-byte boundary; 8-byte items, views or decimals off an 8-byte one) is malformed:
+`ValueError` names the buffer and the rule, for example `the views buffer is not
+aligned to 8 bytes (Arrow aligns a buffer to the width of its items, at most 8 bytes)`.
 
 **Memory budget.** Some layouts declare cells that no memory backs: a `null` column has
 no buffers at all, and a dictionary-encoded column copies its value into every cell its
@@ -283,7 +304,8 @@ it would materialize, over every column of every batch: 8 bytes a cell (4 for `i
 and `float32`, 1 for `bool`), a `str` column's text plus 8 bytes of offset a cell and
 one more, and a missing-value mask of one bit a cell, in 8-byte words, for integer,
 bool and `str` columns (floats and datetimes keep missing values in band). A column
-imported by borrowing counts only the mask it builds. Over the budget, the import
+imported by borrowing counts only the mask it builds, and a buffer copied to read it in
+place counts its window's bytes (see buffer alignment above). Over the budget, the import
 raises `ValueError` naming the size (`the Arrow import would materialize N bytes, over
 …`). The budget is the host's physical memory, and `from_arrow(..., max_bytes=n)`
 lowers it to `n` bytes; a larger `n` does not raise it. An allocation within the

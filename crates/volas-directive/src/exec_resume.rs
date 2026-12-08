@@ -44,6 +44,7 @@ mod batch;
 pub(crate) mod state;
 mod row;
 mod window;
+mod workset;
 #[cfg(test)]
 mod sweep_tests;
 
@@ -58,7 +59,7 @@ pub(crate) use recurrence::{live_row, resumed_endpoints, LiveRow};
 pub(crate) use recurrence::volatility_values;
 pub use states::{capture as capture_states, execute_with_states, execute_with_states_and_anchors, execute_with_states_and_anchors_in, execute_for_cache, WithStates};
 pub use states::execute_for_live_cache;
-pub(crate) use window::composite_causal_pass;
+pub(crate) use window::{composite_causal_pass, has_finite_difference};
 
 /// The command a continuation of `node` runs: a plain `Node::Command` (borrowed), or a
 /// bare `Node::Name` no-argument command bound on the fly (a tree not bound against a

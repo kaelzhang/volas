@@ -852,7 +852,7 @@ def _strings(fmt, offsets, shift=0, data=b"abcde"):
                           data=(_TEXT + b"SECRET-bytes-not-in-array",)), "data buffer 0 has a size of -1"),
     (lambda: _string_view([_view(15, index=1)]), "view 0 names data buffer 1 of 1"),
     (lambda: _string_view([_view(15, offset=20)]), r"view 0 \(20\.\.35\) is outside data buffer 0 of 26 bytes"),
-    (lambda: _string_view([_view(15)], views_shift=8), "views buffer is not aligned to 16 bytes"),
+    (lambda: _string_view([_view(15)], views_shift=4), "views buffer is not aligned to 8 bytes"),
     (lambda: _strings(b"u", [0, 3, 5], shift=1), "offsets buffer is not aligned to 4 bytes"),
     (lambda: _strings(b"U", [0, 3, 5], shift=4), "offsets buffer is not aligned to 8 bytes"),
     (lambda: _strings(b"u", [0, 3, -1]), r"the last offset \(-1\) is out of range"),
@@ -874,8 +874,9 @@ def test_a_malformed_string_array_is_refused_before_arrow_reads_its_buffers(arra
 
 
 def test_a_well_formed_raw_string_array_still_imports():
-    assert volas.Series.from_arrow(_string_view([_view(15), _inline(b"abc")])).to_list() == [
-        "abcdefghijklmno", "abc"]
+    for views_shift in (0, 8):  # Arrow aligns views to 8 bytes
+        assert volas.Series.from_arrow(_string_view([_view(15), _inline(b"abc")], views_shift=views_shift)).to_list() == [
+            "abcdefghijklmno", "abc"]
     assert volas.Series.from_arrow(_RawArrow(b"vu", 0, [None, None, None])).to_list() == []
     assert volas.Series.from_arrow(_strings(b"u", [0, 3, 5])).to_list() == ["abc", "de"]
     assert volas.Series.from_arrow(_strings(b"U", [0, 3, 5])).to_list() == ["abc", "de"]

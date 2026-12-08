@@ -11,9 +11,11 @@
 //! unscaled `WideSum` comoments.
 
 use crate::exact::{Csum, shift_row, spread};
-use crate::exact::{comoment, shifted_terms, square_terms};
+use crate::exact::{shifted_terms, square_terms, try_comoment};
 use crate::ieee::shift;
-use crate::wide::{Wide, WideSum};
+use crate::wide::{Wide, WideExpansion, WideSum};
+use crate::partials::{ordinary, try_box};
+use crate::{SpillBudget, SpillExhausted};
 
 use super::{
     ExpWindow, QUAD_SPAN, charge, fits_scale, segment_end, unbiased_exponent,
@@ -263,63 +265,78 @@ impl AnchoredVariance {
     }
 }
 
-enum VarMode {
+enum VarMode<'a> {
     Scaled { exp: i32, sums: [Csum; 3] },
-    Wide { sum: Box<WideSum>, sq: Box<WideSum> },
+    Wide { sum: Box<WideExpansion<'a>>, sq: Box<WideExpansion<'a>> },
 }
 
 /// Amortized O(n) sliding exact `(Σx, Σx²)` for variance, std, sem and mean+std.
-struct UnanchoredVariance {
-    mode: VarMode,
+pub struct UnanchoredVariance<'a> {
+    budget: Option<&'a SpillBudget>,
+    mode: VarMode<'a>,
     next_row: usize,
     seg_end: usize,
     count: usize,
 }
 
-impl Default for UnanchoredVariance {
-    fn default() -> Self {
+impl<'a> UnanchoredVariance<'a> {
+    pub fn with_budget(budget: Option<&'a SpillBudget>) -> Self {
         Self {
+            budget,
             mode: VarMode::Scaled { exp: 0, sums: [Csum::default(); 3] },
             next_row: usize::MAX,
             seg_end: 0,
             count: 0,
         }
     }
-}
 
-impl UnanchoredVariance {
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    pub fn try_advance(
+        &mut self, i: usize, period: usize, len: usize, row: &impl Fn(usize) -> f64,
+    ) -> Result<(), SpillExhausted> {
+        if self.next_row <= i && i - self.next_row < period {
+            for j in self.next_row..i {
+                self.step(j, period, len, row)?;
+            }
+        }
+        if self.next_row != i + 1 {
+            self.step(i, period, len, row)?;
+        }
+        Ok(())
+    }
+
     /// Ensure the sliding second-moment state covers `[win_start(i, window)..=i]`.
-    fn step(&mut self, i: usize, window: usize, n: usize, row: &impl Fn(usize) -> f64) {
+    fn step(&mut self, i: usize, window: usize, n: usize, row: &impl Fn(usize) -> f64) -> Result<(), SpillExhausted> {
         let rolling = window != usize::MAX;
         if self.next_row == i && i < self.seg_end {
-            self.slide_one(i, window, n, rolling, row);
-            return;
+            return self.slide_one(i, window, n, rolling, row);
         }
         if self.next_row == i && i >= self.seg_end {
             let next_end = segment_end(i, window, n);
             match &self.mode {
                 VarMode::Scaled { exp, .. } if fits_scale(*exp, QUAD_SPAN, i..next_end, row) => {
                     self.seg_end = next_end;
-                    self.slide_one(i, window, n, rolling, row);
-                    return;
+                    return self.slide_one(i, window, n, rolling, row);
                 }
                 VarMode::Wide { .. } => {
                     self.seg_end = if rolling { next_end } else { n };
-                    self.slide_one(i, window, n, rolling, row);
-                    return;
+                    return self.slide_one(i, window, n, rolling, row);
                 }
                 _ => {}
             }
         }
-        self.rebuild(i, window, n, row);
+        self.rebuild(i, window, n, row)
     }
 
     #[cold]
     #[inline(never)]
-    fn slide_one(&mut self, i: usize, window: usize, n: usize, rolling: bool, row: &impl Fn(usize) -> f64) {
+    fn slide_one(&mut self, i: usize, window: usize, n: usize, rolling: bool, row: &impl Fn(usize) -> f64) -> Result<(), SpillExhausted> {
         crate::fma_dispatch! {
         #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
-        fn slide_variance(this: &mut UnanchoredVariance, i: usize, window: usize, n: usize, rolling: bool, row: &impl Fn(usize) -> f64) {
+        fn slide_variance(this: &mut UnanchoredVariance<'_>, i: usize, window: usize, n: usize, rolling: bool, row: &impl Fn(usize) -> f64) -> Result<(), SpillExhausted> {
             let entering = row(i);
             let leaving = if rolling && i >= window { row(i - window) } else { f64::NAN };
             let has_in = entering.is_finite();
@@ -345,26 +362,26 @@ impl UnanchoredVariance {
                         }
                     }
                     if !sums.iter().all(Csum::is_exact) {
-                        this.promote_wide(i, window, n, row);
-                        return;
+                        return this.promote_wide(i, window, n, row);
                     }
                 }
                 VarMode::Wide { sum, sq } => {
                     charge(1);
                     if has_in {
                         let w = Wide::of(entering);
-                        sum.add_bounded(w);
-                        sq.add_float_product_bounded(w, w);
+                        sum.try_add_bounded(w)?;
+                        sq.try_add_float_product_bounded(w, w)?;
                     }
                     if has_out {
                         let w = Wide::of(leaving);
                         let neg = Wide::of(-leaving);
-                        sum.add_bounded(neg);
-                        sq.add_float_product_bounded(neg, w);
+                        sum.try_add_bounded(neg)?;
+                        sq.try_add_float_product_bounded(neg, w)?;
                     }
                 }
             }
             this.next_row = i + 1;
+            Ok(())
         }
         }
         slide_variance(self, i, window, n, rolling, row)
@@ -372,7 +389,7 @@ impl UnanchoredVariance {
 
     #[cold]
     #[inline(never)]
-    fn rebuild(&mut self, i: usize, window: usize, n: usize, row: &impl Fn(usize) -> f64) {
+    fn rebuild(&mut self, i: usize, window: usize, n: usize, row: &impl Fn(usize) -> f64) -> Result<(), SpillExhausted> {
         let start = win_start(i, window);
         let seg_end = segment_end(i, window, n);
         match pick_scale(start..seg_end, QUAD_SPAN, row) {
@@ -394,8 +411,9 @@ impl UnanchoredVariance {
                     self.mode = VarMode::Scaled { exp, sums };
                     self.seg_end = seg_end;
                     self.next_row = i + 1;
+                    Ok(())
                 } else {
-                    self.promote_wide(i, window, n, row);
+                    self.promote_wide(i, window, n, row)
                 }
             }
             ScaleChoice::Wide => self.promote_wide(i, window, n, row),
@@ -404,9 +422,9 @@ impl UnanchoredVariance {
 
     #[cold]
     #[inline(never)]
-    fn promote_wide(&mut self, i: usize, window: usize, n: usize, row: &impl Fn(usize) -> f64) {
+    fn promote_wide(&mut self, i: usize, window: usize, n: usize, row: &impl Fn(usize) -> f64) -> Result<(), SpillExhausted> {
         let start = win_start(i, window);
-        let (mut sum, mut sq) = (WideSum::default(), WideSum::default());
+        let (mut sum, mut sq) = (WideExpansion::with_budget(self.budget), WideExpansion::with_budget(self.budget));
         let mut count = 0usize;
         charge(i + 1 - start);
         for j in start..=i {
@@ -414,32 +432,33 @@ impl UnanchoredVariance {
             if x.is_finite() {
                 count += 1;
                 let w = Wide::of(x);
-                sum.add_bounded(w);
-                sq.add_float_product_bounded(w, w);
+                sum.try_add_bounded(w)?;
+                sq.try_add_float_product_bounded(w, w)?;
             }
         }
         sum.compress();
         sq.compress();
         self.count = count;
-        self.mode = VarMode::Wide { sum: Box::new(sum), sq: Box::new(sq) };
+        self.mode = VarMode::Wide { sum: try_box(sum)?, sq: try_box(sq)? };
         self.seg_end = if window == usize::MAX { n } else { segment_end(i, window, n) };
         self.next_row = i + 1;
+        Ok(())
     }
 
     /// Comoment `count·Σx² − (Σx)²` in O(1), matching `window::variance_moment`
     /// bit for bit on scaled segments.
-    fn moment(&self) -> Wide {
+    pub fn try_moment(&self) -> Result<Wide, SpillExhausted> {
         crate::fma_dispatch! {
         #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
-        fn moment(this: &UnanchoredVariance) -> Wide {
+        fn moment(this: &UnanchoredVariance<'_>) -> Result<Wide, SpillExhausted> {
             let n = this.count as f64;
             match &this.mode {
                 VarMode::Scaled { exp, sums } => {
                     let s = sums[0].words();
-                    let m = comoment(n, s, s, &sums[1..]);
-                    Wide::new(m, 2 * i64::from(*exp))
+                    let m = try_comoment(n, s, s, &sums[1..], this.budget)?;
+                    Ok(Wide::new(m, 2 * i64::from(*exp)))
                 }
-                VarMode::Wide { sum, sq } => sq.comoment_wide_bounded(sum, sum, n),
+                VarMode::Wide { sum, sq } => sq.try_comoment_wide_bounded(sum, sum, n),
             }
         }
         }
@@ -448,7 +467,7 @@ impl UnanchoredVariance {
 }
 
 enum VarianceState {
-    Unanchored { len: usize, window: UnanchoredVariance },
+    Unanchored { len: usize, window: UnanchoredVariance<'static> },
     Anchored { origin: usize, window: Box<AnchoredVariance> },
 }
 
@@ -461,7 +480,7 @@ pub struct SlidingVariance {
 impl SlidingVariance {
     /// Variance over finite samples in rolling or expanding windows.
     pub fn new(len: usize) -> Self {
-        Self { state: VarianceState::Unanchored { len, window: UnanchoredVariance::default() }, count: 0 }
+        Self { state: VarianceState::Unanchored { len, window: UnanchoredVariance::with_budget(None) }, count: 0 }
     }
 
     /// Fixed full-window variance with the same anchors as the ordinary
@@ -476,14 +495,7 @@ impl SlidingVariance {
     pub fn step(&mut self, i: usize, period: usize, row: &impl Fn(usize) -> f64) {
         match &mut self.state {
             VarianceState::Unanchored { len, window } => {
-                if window.next_row <= i && i - window.next_row < period {
-                    for j in window.next_row..i {
-                        window.step(j, period, *len, row);
-                    }
-                }
-                if window.next_row != i + 1 {
-                    window.step(i, period, *len, row);
-                }
+                ordinary(window.try_advance(i, period, *len, row));
                 self.count = window.count;
             }
             VarianceState::Anchored { origin, window } => {
@@ -515,7 +527,7 @@ impl SlidingVariance {
     #[inline(never)]
     pub fn moment(&self) -> Wide {
         match &self.state {
-            VarianceState::Unanchored { window, .. } => window.moment(),
+            VarianceState::Unanchored { window, .. } => ordinary(window.try_moment()),
             VarianceState::Anchored { window, .. } => {
                 window.squares.comoment_wide_bounded(&window.sum, &window.sum, self.count as f64)
             }

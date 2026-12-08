@@ -125,6 +125,8 @@ CLASSIFICATION: dict[str, dict[str, str]] = {
         **_ops(_COMPARE - {"__eq__", "__ne__"}, subject="ignore:Row ordering is unsupported"),
         "__hash__": "ignore:unhashable mapping", "__getitem__": "Row", "name": "Row", "to_numpy": "Row", "to_dict": "Row",
         "__repr__": "metadata", "__str__": "metadata", "to_string": "metadata",
+        "_export_plan": "ignore:export-internal (export plan test hook)",
+        "_export_catalog": "ignore:export-internal (export plan catalog test hook)",
     },
     "Timestamp": {
         **_ops(_COMPARE, subject="datetime scalars"),

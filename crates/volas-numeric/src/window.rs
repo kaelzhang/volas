@@ -27,12 +27,12 @@ mod weighted;
 mod wide_ring;
 pub use wide_ring::{SlidingWideSum, SlidingWideSums, WideWindowError, WideWindowReset, WideWindowResetUndo, WideWindowUndo};
 pub use exp::{ExpWindow, LsbExpWindow, PeakWindow};
-pub use pair::{PairStatistic, SlidingBeta, SlidingCorrel, SlidingPairSums, correl_read_shifted, correl_window_recover};
+pub use pair::{PairStatistic, SlidingBeta, SlidingCorrel, SlidingPairSums, SlidingPairState, correl_read_shifted, correl_window_recover};
 pub use quotient::SlidingQuotientSum;
-pub use power::{SlidingPowerSums, read_kurt};
+pub use power::{SlidingPowerSums, SlidingPowerState, read_kurt};
 pub use shifted::SlidingShiftedSums;
-pub use sum::{SlidingSum, repair_wide_means, window_scaled_center};
-pub use variance::{SlidingVariance, window_shifted_mean_std, window_shifted_var_stat};
+pub use sum::{SlidingSum, SlidingSumState, repair_wide_means, window_scaled_center};
+pub use variance::{SlidingVariance, UnanchoredVariance, window_shifted_mean_std, window_shifted_var_stat};
 pub use weighted::{SlidingLinear, SlidingWma};
 
 /// Max binary exponent span for linear sums (`x * 2^-e` in `[2^-900, 2)`).

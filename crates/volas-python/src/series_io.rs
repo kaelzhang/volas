@@ -85,16 +85,13 @@ impl PySeries {
     /// The `'numpy'` backend promotes integers with missing values to float64
     /// and raises `TypeError` for a present integer outside ±2⁵³. Use
     /// `dtype_backend='numpy_nullable'` for exact integers and missing values.
+    /// The values and the index are exported into buffers the result owns and
+    /// handed to pandas without a further copy; the zone conversion of a
+    /// datetime column or index is the one copy pandas makes. The whole export
+    /// is admitted against the host before its first buffer exists.
     #[pyo3(signature = (dtype_backend = "numpy"))]
     pub(crate) fn to_pandas<'py>(&self, py: Python<'py>, dtype_backend: &str) -> PyResult<Bound<'py, PyAny>> {
-        let nullable = crate::pandas::nullable_backend(dtype_backend)?;
-        crate::pandas::admit_series_to_pandas(&self.inner, nullable)?;
-        let pd = py.import("pandas")?;
-        let kwargs = PyDict::new(py);
-        kwargs.set_item("index", crate::pandas::index_to_pandas(py, &pd, self.inner.index())?)?;
-        kwargs.set_item("name", self.inner.name())?;
-        let values = crate::pandas::column_to_pandas(py, &pd, self.inner.data(), self.inner.name(), nullable)?;
-        pd.call_method("Series", (values,), Some(&kwargs))
+        crate::pandas_export::series_to_pandas(py, &self.inner, dtype_backend)
     }
 
     /// Export as a `pyarrow.Array` (zero-copy where dtypes match; requires pyarrow).
@@ -136,16 +133,10 @@ impl PySeries {
     pub(crate) fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let n = self.inner.len();
         let mut build = self.dict_plan(py)?.admit("dict cells")?;
-        build.take(Planned::Objects(n))?;
-        build.take(Planned::Objects(n))?;
-        build.take(Planned::Tables(n))?;
-        let d = PyDict::new(py);
-        for i in 0..n {
-            d.set_item(
-                label_to_py(py, self.inner.index(), i)?,
-                scalar_to_py(py, self.inner.data(), i)?,
-            )?;
-        }
+        let d = build.dict(py, n)?;
+        build.boxes(&[Planned::Objects(n), Planned::Objects(n)], n, |i| {
+            d.set_item(label_to_py(py, self.inner.index(), i)?, scalar_to_py(py, self.inner.data(), i)?)
+        })?;
         build.finish()?;
         Ok(d)
     }
@@ -155,13 +146,9 @@ impl PySeries {
         let n = self.inner.len();
         let mut build = self.items_plan(py)?.admit("item cells")?;
         let list = build.list(py, n)?;
-        build.take(Planned::Objects(n))?;
-        build.take(Planned::Objects(n))?;
-        build.take(Planned::Pairs(n))?;
-        for i in 0..n {
-            let pair = (label_to_py(py, self.inner.index(), i)?, scalar_to_py(py, self.inner.data(), i)?);
-            list.set_item(i, pair)?;
-        }
+        build.boxes(&[Planned::Objects(n), Planned::Objects(n), Planned::Pairs(n)], n, |i| {
+            list.set_item(i, (label_to_py(py, self.inner.index(), i)?, scalar_to_py(py, self.inner.data(), i)?))
+        })?;
         build.finish()?;
         Ok(list)
     }
@@ -171,33 +158,41 @@ impl PySeries {
         let n = self.inner.len();
         let mut build = self.list_plan(py)?.admit("list cells")?;
         let list = build.list(py, n)?;
-        build.take(Planned::Objects(n))?;
-        for i in 0..n {
-            list.set_item(i, scalar_to_py(py, self.inner.data(), i)?)?;
-        }
+        build.boxes(&[Planned::Objects(n)], n, |i| list.set_item(i, scalar_to_py(py, self.inner.data(), i)?))?;
         build.finish()?;
         Ok(list)
     }
 
     /// The bytes the export named `export` admits before its first buffer
-    /// exists: its plan's peak, `na_value` as the export takes it. One of
-    /// [`_export_catalog`] (`to_list`, `items`, `to_dict`, `to_numpy`,
-    /// `to_numpy_object`, `index`); a plan raises what its export raises.
-    /// Exposed so the test suite can measure each plan against the real
-    /// export's peak.
-    #[pyo3(signature = (export, na_value = None))]
-    pub(crate) fn _export_plan(&self, py: Python<'_>, export: &str, na_value: Option<Bound<'_, PyAny>>) -> PyResult<u128> {
+    /// exists: its plan's peak, `na_value` as the export takes it (`dtype`
+    /// for `"to_numpy_dtype"`, which needs it). One of [`_export_catalog`]; a
+    /// plan raises what its export raises. Exposed so the test suite can
+    /// measure each plan against the real export's peak.
+    #[pyo3(signature = (export, na_value = None, dtype = None))]
+    pub(crate) fn _export_plan<'py>(
+        &self,
+        py: Python<'py>,
+        export: &str,
+        na_value: Option<Bound<'py, PyAny>>,
+        dtype: Option<&str>,
+    ) -> PyResult<u128> {
         use crate::export_plan::{Catalog, SeriesExport};
         let col = self.inner.data();
-        let plan = match SeriesExport::named(export, na_value.is_some())? {
+        let export = SeriesExport::requested(export, na_value.is_some(), dtype.is_some())?;
+        let plan = match export {
             SeriesExport::List => self.list_plan(py)?,
             SeriesExport::Items => self.items_plan(py)?,
             SeriesExport::Dict => self.dict_plan(py)?,
             SeriesExport::Numpy => crate::numpy_export::default_plan(py, col, na_value.as_ref())?,
-            SeriesExport::NumpyObject => {
-                crate::numpy_export::object_export_plan(py, std::slice::from_ref(col), col.len(), false, na_value.is_some())?
+            SeriesExport::NumpyObject | SeriesExport::NumpyDtype => {
+                let dtype = PyString::new(py, dtype.unwrap_or("object")).into_any();
+                let explicit = crate::numpy_export::explicit_export(py, std::slice::from_ref(col), col.len(), &dtype, na_value.as_ref(), false)?;
+                return Ok(explicit.peak());
             }
             SeriesExport::Index => crate::convert::index_plan(py, self.inner.index())?,
+            SeriesExport::Pandas | SeriesExport::PandasNullable => {
+                crate::pandas_export::series_plan(py, &self.inner, export == SeriesExport::PandasNullable)?
+            }
         };
         Ok(plan.peak())
     }
@@ -241,14 +236,14 @@ impl PySeries {
         Ok(plan)
     }
 
-    /// [`to_dict`](Self::to_dict)'s buffers: the labels, the values and the
-    /// dict's tables.
+    /// [`to_dict`](Self::to_dict)'s buffers: the dict's tables, then the
+    /// labels and the values its entries hold.
     fn dict_plan(&self, py: Python<'_>) -> PyResult<ExportPlan> {
         let n = self.inner.len();
         let mut plan = ExportPlan::new(n);
-        self.labelled_objects(py, &mut plan)?;
         let unicode = matches!(self.inner.index().kind(), volas_core::IndexKind::Str(_));
         plan.priced(Planned::Tables(n), crate::pyheap::dict_peak(py, n, 0, unicode)?);
+        self.labelled_objects(py, &mut plan)?;
         Ok(plan)
     }
 

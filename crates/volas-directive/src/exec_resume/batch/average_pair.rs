@@ -61,7 +61,9 @@ pub(super) fn deferred_average_pair<'a>(
         if !ops.all_bounded() && fast_values.iter().chain(&slow_values).any(|x| x.is_infinite()) {
             return Ok(None);
         }
-        for (fast, slow) in fast_values.iter_mut().zip(slow_values) { *fast -= slow; }
+        for (row, (value, slow_value)) in fast_values.iter_mut().zip(slow_values).enumerate() {
+            *value = fast.finite_difference(slow, None, false, data, row).unwrap_or(*value - slow_value);
+        }
     }
     Ok(Some(AveragePair { values: fast_values, states: [fast_states, slow_states], width, scale_words }))
 }

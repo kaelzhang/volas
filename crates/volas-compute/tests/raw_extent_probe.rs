@@ -73,7 +73,6 @@ fn raw_entries_do_not_index_past_an_input() {
     probe!("pvi", 2, |input, _state| ind::pvi(input[0], input[1]));
     probe!("cmf", 4, |input, _state| ind::cmf(input[0], input[1], input[2], input[3], 3, 0));
     probe!("cmf_pass", 4, |input, _state| ind::cmf_pass(input[0], input[1], input[2], input[3], 3, 0, &mut ()));
-    probe!("cmf_pass_with", 4, |input, _state| ind::cmf_pass_with(input[0], input[1], input[2], input[3], 3, 0, false, &mut ()));
     probe!("chop", 3, |input, _state| ind::chop(input[0], input[1], input[2], 3, 0));
     probe!("chop_with", 3, |input, _state| ind::chop_with(input[0], input[1], input[2], 3, 0, false));
     probe!("pvt_final_state", 2, |input, _state| ind::pvt_final_state(input[0], input[1]));
@@ -255,7 +254,6 @@ fn raw_entries_do_not_index_past_an_input() {
     probe!("ad", 4, |input, _state| ind::ad(input[0], input[1], input[2], input[3]));
     probe!("adosc", 4, |input, _state| ind::adosc(input[0], input[1], input[2], input[3], 3, 3));
     probe!("iii", 4, |input, _state| ind::iii(input[0], input[1], input[2], input[3]));
-    probe!("iii_with", 4, |input, _state| ind::iii_with(input[0], input[1], input[2], input[3], None));
     probe!("obv_resume_one", 2, |input, state| ind::obv_resume_one(input[0], input[1], 20, &state, &mut state.clone()));
     probe!("ad_resume_one", 4, |input, state| ind::ad_resume_one(input[0], input[1], input[2], input[3], 20, &state, &mut state.clone()));
     probe!("rolling_max_min", 2, |input, _state| kernels::rolling_max_min(input[0], input[1], 3));

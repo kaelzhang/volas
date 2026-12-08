@@ -1,4 +1,4 @@
-"""Batch 01 regressions for exact final projections and continuation parity."""
+"""Exact final projections and continuation parity for indicators."""
 
 from decimal import Decimal, localcontext
 from fractions import Fraction as F

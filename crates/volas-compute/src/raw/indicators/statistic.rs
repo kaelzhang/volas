@@ -34,9 +34,11 @@ fn linreg_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut imp
     let mut anchors = Anchors::from(origin, period);
     let mut k = data[0];
     let mut bad = 0usize;
+    let mut flat_run = 0;
     let (mut sum_d, mut sum_ad) = (Csum::default(), Csum::default());
     let mut amort: Option<volas_numeric::window::SlidingLinear> = None;
     for i in 0..n {
+        flat_run = crate::raw::kernels::flat_run_length(data, i, flat_run, period);
         if anchors.step() {
             k = data[i];
         }
@@ -67,16 +69,19 @@ fn linreg_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut imp
                 amort = Some(a);
             }
         }
-        states.record(i, n, |buf| {
+        states.record_sized(i, n, LINREG_STATE, |buf| {
             let (sd, sad) = amort.as_ref().map_or((sum_d, sum_ad), |a| a.csum_states());
             Slide::append_components(buf, [sd, sad], bad, (i + 1).min(period));
             buf.push((origin + i + 1) as f64);
+            buf.push(flat_run as f64);
         });
         if !full {
             continue;
         }
         let value = if bad != 0 {
             project(f64::NAN, f64::NAN)
+        } else if flat_run == period && period > 1 {
+            project(0.0, entering)
         } else {
             let (sd, sad) = amort.as_ref().map_or((sum_d, sum_ad), |a| a.csum_states());
             let fit = linreg_fit_of::<false>(p, sum_x, divisor, k, &sd, &sad);
@@ -121,8 +126,10 @@ fn linreg_fit_with[const BOUNDED: bool]::[BOUNDED](data: &[f64], period: usize, 
     let mut anchors = Anchors::from(origin, period);
     let mut k = data[0];
     let mut finite = true;
+    let mut flat_run = 0;
     let (mut sum_d, mut sum_ad) = (Csum::default(), Csum::default());
     for i in 0..n {
+        flat_run = crate::raw::kernels::flat_run_length(data, i, flat_run, period);
         if anchors.step() {
             k = data[i];
         }
@@ -140,16 +147,22 @@ fn linreg_fit_with[const BOUNDED: bool]::[BOUNDED](data: &[f64], period: usize, 
                 if !BOUNDED { finite &= sum_d.is_exact() && sum_ad.is_exact(); }
             }
         }
-        states.record(i, n, |out| {
+        states.record_sized(i, n, LINREG_STATE, |out| {
             Slide::append_components(out, [sum_d, sum_ad], 0, (i + 1).min(period));
             out.push((origin + i + 1) as f64);
+            out.push(flat_run as f64);
         });
         if !full {
             continue;
         }
-        let fit = linreg_fit_of::<BOUNDED>(p, sum_x, divisor, k, &sum_d, &sum_ad);
-        let value = project(fit.0, fit.1);
-        finite &= linreg_projection_fits(fit, value, line, period, k, &sum_d, &sum_ad);
+        let value = if flat_run == period && period > 1 {
+            project(0.0, entering)
+        } else {
+            let fit = linreg_fit_of::<BOUNDED>(p, sum_x, divisor, k, &sum_d, &sum_ad);
+            let value = project(fit.0, fit.1);
+            finite &= linreg_projection_fits(fit, value, line, period, k, &sum_d, &sum_ad);
+            value
+        };
         unsafe { out.set(i, value) }; // SAFETY: `i < n`, the buffer's length.
     }
     let finite = finite && sum_d.value().is_finite() && sum_ad.value().is_finite();
@@ -556,7 +569,7 @@ pub fn correl(x: &[f64], y: &[f64], period: usize, origin: usize) -> Vec<f64> {
 volas_numeric::fma_dispatch! {
 /// Batch computation with terminal-state publication.
 pub fn correl_pass[S: crate::pass::StateSink](x: &[f64], y: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
-    if !super::same_len(&[x, y]) {
+    if !crate::missing::same_len(&[x, y]) {
         return Vec::new();
     }
     let n = x.len();
@@ -697,8 +710,9 @@ pub enum LinregLine {
 
 /// The length of [`linreg_fit_pass`]'s resumable state: `[Σy, Σage·y]` (each a [`Csum`]),
 /// the non-finite rows in the window, the rows of the first window seen, the absolute
-/// position of the next row (for re-anchoring).
-pub(super) const LINREG_STATE: usize = 2 * Csum::STATE + 3;
+/// position of the next row (for re-anchoring), and the trailing run of equal values.
+#[doc(hidden)]
+pub const LINREG_STATE: usize = 2 * Csum::STATE + 4;
 
 /// [`linreg_fit_pass`]'s state after the rows of `data` (shared by the whole family).
 pub fn linreg_state(data: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
@@ -710,7 +724,7 @@ pub fn linreg_state(data: &[f64], period: usize, origin: usize) -> Option<Vec<f6
     })
 }
 
-pub(crate) fn read_linreg_state(period: usize, state: &[f64]) -> Option<(Csum, Csum, usize, usize, usize)> {
+pub(crate) fn read_linreg_state(period: usize, state: &[f64]) -> Option<(Csum, Csum, usize, usize, usize, usize)> {
     if period == 0 || state.len() != LINREG_STATE {
         return None;
     }
@@ -719,10 +733,11 @@ pub(crate) fn read_linreg_state(period: usize, state: &[f64]) -> Option<(Csum, C
     let bad = crate::guard::decode_state_count(state[4])?;
     let seen = crate::guard::decode_state_count(state[5])?;
     let pos = crate::guard::decode_state_count(state[6])?;
-    if seen > period || bad > seen || seen > pos {
+    let flat_run = crate::guard::decode_state_count(state[7])?;
+    if seen > period || bad > seen || seen > pos || flat_run > seen - bad {
         return None;
     }
-    Some((sum_d, sum_ad, bad, seen, pos))
+    Some((sum_d, sum_ad, bad, seen, pos, flat_run))
 }
 
 volas_numeric::fma_dispatch! {
@@ -739,15 +754,21 @@ pub fn linreg_step(
     if row >= data.len() || next.len() != LINREG_STATE {
         return None;
     }
-    let (mut sum_d, mut sum_ad, mut bad, seen, pos) = read_linreg_state(period, state)?;
+    let (mut sum_d, mut sum_ad, mut bad, seen, pos, flat_run) = read_linreg_state(period, state)?;
     if pos >= crate::guard::EXACT_POS_LIMIT || !crate::guard::holds_window(row, seen, period) {
         return None;
     }
     let p = period as f64;
     let (sum_x, divisor) = linreg_x_sums(period);
-    let k = data[shift_row(row, pos, period)];
-    let y = data[row];
-    let leaving = (seen >= period).then(|| data[row - period]);
+    let read = |j: usize| {
+        #[cfg(test)]
+        volas_numeric::exact::work::count_statistic_work(1);
+        data[j]
+    };
+    let k = read(shift_row(row, pos, period));
+    let y = read(row);
+    let flat_run = crate::raw::kernels::flat_run_length(data, row, flat_run, period);
+    let leaving = (seen >= period).then(|| read(row - period));
     if leaving.is_some_and(crate::missing::is_missing) {
         // a state counting no non-finite row against one leaving is not this window's
         bad = bad.checked_sub(1)?;
@@ -759,12 +780,15 @@ pub fn linreg_step(
     let full = seen + 1 >= period;
     let rows = &data[(row + 1).saturating_sub(period)..=row];
     if full && !(sum_d.is_exact() && sum_ad.is_exact()) {
+        #[cfg(test)]
+        volas_numeric::exact::work::count_statistic_work(rows.len());
         (sum_d, sum_ad) = linreg_sums(rows, |v| !crate::missing::is_missing(v));
     }
     let value = if !full || bad != 0 {
         f64::NAN
     } else {
-        let fit = linreg_fit_of::<false>(p, sum_x, divisor, k, &sum_d, &sum_ad);
+        let fit = if flat_run == period && period > 1 { (0.0, y) }
+            else { linreg_fit_of::<false>(p, sum_x, divisor, k, &sum_d, &sum_ad) };
         let project = |m: f64, b| match line {
             LinregLine::Value => linreg_point(m, b, period.saturating_sub(1) as f64),
             LinregLine::Slope => m,
@@ -773,11 +797,15 @@ pub fn linreg_step(
             LinregLine::Forecast => linreg_point(m, b, p),
         };
         let value = project(fit.0, fit.1);
-        if linreg_projection_fits(fit, value, line, period, k, &sum_d, &sum_ad) {
+        if flat_run == period || linreg_projection_fits(fit, value, line, period, k, &sum_d, &sum_ad) {
             value
         } else if fit_is_finite(fit) {
+            #[cfg(test)]
+            volas_numeric::exact::work::count_statistic_work(rows.len());
             linreg_recovery::exact_projection(rows, line)
         } else {
+            #[cfg(test)]
+            volas_numeric::exact::work::count_statistic_work(rows.len());
             linreg_recovery::read(rows, line, k, sum_x, divisor, project)
         }
     };
@@ -786,6 +814,7 @@ pub fn linreg_step(
     next[4] = bad as f64;
     next[5] = (seen + 1).min(period) as f64;
     next[6] = (pos + 1) as f64;
+    next[7] = flat_run as f64;
     Some(value)
 }
 }

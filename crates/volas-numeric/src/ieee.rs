@@ -67,24 +67,28 @@ pub fn compensated_add(high: f64, low: f64, term: f64) -> (f64, f64, bool) {
     (sum, correction, (correction - low == error) & (correction - error == low))
 }
 
-/// Compensated mean when the quotient and its correction cannot underflow.
+/// Compensated mean for callers whose magnitude bounds keep the quotient and
+/// correction in range, or prove that a zero remainder is exact.
 #[doc(hidden)]
 #[inline(always)]
 pub fn mean_of_ordinary_words((hi, lo): (f64, f64), divisor: f64) -> f64 {
+    let (q, _, correction) = quotient_correction(hi, lo, divisor);
+    q + correction
+}
+
+#[inline(always)]
+fn quotient_correction(hi: f64, lo: f64, divisor: f64) -> (f64, f64, f64) {
     let inv = 1.0 / divisor;
     let q = hi * inv;
     let r = (-q).mul_add(divisor, hi) + lo;
-    q + r * inv
+    (q, r, r * inv)
 }
 
 /// The quotient of a sum's canonical words `(hi, lo)` by `divisor`: the
 /// quotient of `hi`, corrected by the exact remainder (FMA) and the low word.
 #[inline(always)]
 pub fn mean_of_words((hi, lo): (f64, f64), divisor: f64) -> f64 {
-    let inv = 1.0 / divisor;
-    let q = hi * inv;
-    let r = (-q).mul_add(divisor, hi) + lo;
-    let correction = r * inv;
+    let (q, r, correction) = quotient_correction(hi, lo, divisor);
     // A remainder that cancels the low word exactly leaves `q` exact unless the
     // high word is below the exact-remainder range (`2⁻⁹⁶⁸`, here scaled by `2⁻⁵⁴`
     // to the normal floor). One comparison on the ordinary path; the rest of the

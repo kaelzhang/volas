@@ -11,6 +11,14 @@
 //! Conversion layouts still copy. Exports share read-only data buffers; bool and
 //! validity are repacked.
 //!
+//! ## Alignment
+//! Arrow defines what is admissible: a buffer aligned to the width of its items, at
+//! most 8 bytes. A buffer below that is malformed. Rust borrows a typed slice only on
+//! its type's own alignment — 16 bytes for a string view or a decimal — so such an
+//! Arrow-valid buffer is read through checked byte views until the import, once
+//! admitted, copies its live slice into aligned memory. C-Data, capsule and stream
+//! imports take that decision alike.
+//!
 //! ## Memory budget
 //! An import counts the bytes it would materialize before it allocates any of them and
 //! refuses past its budget: the host's physical memory, or [`ImportOptions::max_bytes`].
@@ -28,6 +36,7 @@ use volas_core::Buffer;
 /// Default ownership policy for all Arrow-family imports, including Python bindings.
 pub const DEFAULT_IMPORT_COPY: bool = false;
 
+mod align;
 mod chunks;
 mod export;
 mod ffi;

@@ -99,7 +99,7 @@ pub fn rolling_mean_std(
 pub fn rolling_mean_std_pass(data: &[f64], period: usize, ddof: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> (Vec<f64>, Vec<f64>) {
     let mut mean = vec![f64::NAN; data.len()];
     let mut std = vec![f64::NAN; data.len()];
-    rolling_mean_std_each(data, period, ddof, origin, states, |i, m, d| { mean[i] = m; std[i] = d; });
+    rolling_mean_std_each::<false>(data, period, ddof, origin, states, |i, m, d, _| { mean[i] = m; std[i] = d; });
     (mean, std)
 }
 
@@ -107,8 +107,8 @@ pub fn rolling_mean_std_pass(data: &[f64], period: usize, ddof: usize, origin: u
 /// warm-up arithmetic, without materializing either intermediate column.
 #[inline]
 pub fn rolling_dispersion_pass(data: &[f64], period: usize, ddof: usize, origin: usize, states: &mut impl crate::pass::StateSink, project: impl Fn(f64, f64) -> f64) -> Vec<f64> {
-    let mut out = vec![project(f64::NAN, f64::NAN); data.len()];
-    rolling_mean_std_each(data, period, ddof, origin, states, |i, m, d| out[i] = project(m, d));
+    let Some(mut out) = states.output(data.len(), project(f64::NAN, f64::NAN)) else { return Vec::new(); };
+    rolling_mean_std_each::<false>(data, period, ddof, origin, states, |i, m, d, _| out[i] = project(m, d));
     out
 }
 
@@ -121,8 +121,8 @@ pub(crate) fn rolling_dispersion_projected(
 ) -> Vec<f64> {
     let mut out = vec![project(f64::NAN, f64::NAN); data.len()];
     let mut variance = None;
-    rolling_mean_std_each(data, period, 0, origin, states, |i, mean, std| {
-        out[i] = if needs_wide(mean, std) {
+    rolling_mean_std_each::<true>(data, period, 0, origin, states, |i, mean, std, flat| {
+        out[i] = if !flat && needs_wide(mean, std) {
             project_dispersion_wide(data, period, i, &mut variance, &project_wide)
         } else {
             project(mean, std)
@@ -139,13 +139,17 @@ pub(crate) fn project_dispersion_wide(
     project: impl FnOnce(Wide, Wide) -> f64,
 ) -> f64 {
     let variance = variance.get_or_insert_with(|| volas_numeric::window::SlidingVariance::new(data.len()));
-    variance.step(row, period, &|i| data[i]);
+    variance.step(row, period, &|i| {
+        #[cfg(test)]
+        volas_numeric::exact::work::count_statistic_work(1);
+        data[i]
+    });
     let (mean, moment) = variance.mean_and_moment();
     project(mean, moment.sqrt() / Wide::of(period as f64))
 }
 
 volas_numeric::fma_dispatch! {
-fn rolling_mean_std_each(data: &[f64], period: usize, ddof: usize, origin: usize, states: &mut impl crate::pass::StateSink, emit: impl FnMut(usize, f64, f64)) {
+fn rolling_mean_std_each[const FLAT: bool]::[FLAT](data: &[f64], period: usize, ddof: usize, origin: usize, states: &mut impl crate::pass::StateSink, emit: impl FnMut(usize, f64, f64, bool)) {
     let mut emit = emit;
     let n = data.len();
     if period == 0 || period > n || period <= ddof || origin.checked_add(n).is_none() {
@@ -167,8 +171,10 @@ fn rolling_mean_std_each(data: &[f64], period: usize, ddof: usize, origin: usize
         let mut clean = true;
         // whether every shift so far was at an ordinary level (see `volas_numeric::window`)
         let mut level = true;
+        let mut run = 0;
         {
             for i in 0..n {
+                if FLAT { run = super::flat_run_length(data, i, run, period); }
                 let anchor = anchors.step();
                 if anchor {
                     k = src[i];
@@ -198,9 +204,16 @@ fn rolling_mean_std_each(data: &[f64], period: usize, ddof: usize, origin: usize
                     if !c.is_finite() {
                         break 'fast;
                     }
-                    emit(i, mean, (c / denom).max(0.0).sqrt());
+                    if FLAT && run == period {
+                        emit(i, data[i], 0.0, true);
+                    } else {
+                        emit(i, mean, (c / denom).max(0.0).sqrt(), false);
+                    }
                 }
-                states.record(i, n, |out| Slide::append_components(out, sums, 0, origin + i + 1));
+                states.record_sized(i, n, Slide::<2>::STATE + usize::from(FLAT), |out| {
+                    Slide::append_components(out, sums, 0, origin + i + 1);
+                    if FLAT { out.push(run as f64); }
+                });
             }
         }
         if clean && sums.iter().all(|s| s.value().is_finite()) && (level || volas_numeric::ieee::slice_is_ordinary(src)) {
@@ -208,19 +221,19 @@ fn rolling_mean_std_each(data: &[f64], period: usize, ddof: usize, origin: usize
         }
     }
     states.restart();
-    rolling_mean_std_careful(data, period, ddof, origin, states, emit);
+    rolling_mean_std_careful::<FLAT>(data, period, ddof, origin, states, emit);
 }
 }
 
 #[cold]
 #[inline(never)]
-fn rolling_mean_std_careful(
+fn rolling_mean_std_careful<const FLAT: bool>(
     data: &[f64],
     period: usize,
     ddof: usize,
     origin: usize,
     states: &mut impl crate::pass::StateSink,
-    mut emit: impl FnMut(usize, f64, f64),
+    mut emit: impl FnMut(usize, f64, f64, bool),
 ) {
     let n = data.len();
     let p = period as f64;
@@ -231,9 +244,11 @@ fn rolling_mean_std_careful(
     let mut bad = 0usize;
     let (mut nan_cnt, mut pos_inf, mut neg_inf) = (0usize, 0usize, 0usize);
     let mut run = FlatRun::default();
+    let mut equal = 0;
     let mut amort = volas_numeric::window::SlidingVariance::anchored(origin);
     let row = |j: usize| data[j];
     for i in 0..n {
+        if FLAT { equal = super::flat_run_length(data, i, equal, period); }
         let anchor = anchors.step();
         if anchor {
             k = data[i];
@@ -276,7 +291,8 @@ fn rolling_mean_std_careful(
             let v = data[j];
             (!crate::missing::is_missing(v)).then(|| shifted_terms(v, k))
         });
-        if full && bad == 0 {
+        let flat = FLAT && equal == period;
+        if full && bad == 0 && !flat {
             amort.advance_passthrough(i, period, &row);
         }
         let mut recover = || {
@@ -294,6 +310,8 @@ fn rolling_mean_std_careful(
                 f64::NEG_INFINITY
             };
             (bad_mean, f64::NAN)
+        } else if flat {
+            (x, 0.0)
         } else if let Some(sums) = cur_sums {
             let (mean, c) = spread(p, &sums[0], k, &sums[1]);
             if volas_numeric::ieee::trusted(c) {
@@ -306,9 +324,10 @@ fn rolling_mean_std_careful(
         } else {
             recover()
         };
-        emit(i, m, d);
-        states.record(i, n, |out| {
+        emit(i, m, d, flat);
+        states.record_sized(i, n, Slide::<2>::STATE + usize::from(FLAT), |out| {
             Slide::append_components(out, shifted.state_sums(), bad, origin + i + 1);
+            if FLAT { out.push(equal as f64); }
         });
     }
 }

@@ -4,7 +4,9 @@ use crate::exact::Center;
 use crate::ieee::{binade, is_moment_safe, BinaryScale, MOMENT_LOWEST};
 #[cfg(test)]
 use crate::ieee::shift;
-use crate::wide::{Wide, WideSum};
+use crate::wide::{Wide, WideExpansion, WideSum};
+use crate::partials::ordinary;
+use crate::{SpillBudget, SpillExhausted};
 
 /// The present (non-NaN) values, in order.
 fn non_nan(v: &[f64]) -> Vec<f64> {
@@ -152,8 +154,16 @@ pub fn scale_free(
     xs: &[f64], moments: impl Fn(&[f64]) -> (f64, f64), read: impl Fn(f64, f64) -> f64,
     recover: impl FnOnce() -> f64,
 ) -> f64 {
-    let (m2, mk) = moments(xs);
-    if is_moment_safe(m2) { read(m2, mk) } else { recover() }
+    ordinary(try_scale_free(xs, |rows| Ok(moments(rows)), read, || Ok(recover())))
+}
+
+#[inline(always)]
+pub fn try_scale_free(
+    xs: &[f64], moments: impl Fn(&[f64]) -> Result<(f64, f64), SpillExhausted>,
+    read: impl Fn(f64, f64) -> f64, recover: impl FnOnce() -> Result<f64, SpillExhausted>,
+) -> Result<f64, SpillExhausted> {
+    let (m2, mk) = moments(xs)?;
+    if is_moment_safe(m2) { Ok(read(m2, mk)) } else { recover() }
 }
 
 #[inline(always)]
@@ -188,77 +198,93 @@ pub fn skew_present(xs: &[f64]) -> f64 {
     skew_present_with_scratch(xs, &mut Vec::new())
 }
 
-crate::fma_dispatch! {
 /// Read skewness with reusable storage for a normalized sample.
 #[doc(hidden)]
 pub fn skew_present_with_scratch(xs: &[f64], normalized: &mut Vec<f64>) -> f64 {
+    ordinary(try_skew_present_with_scratch(xs, normalized, None))
+}
+
+crate::fma_dispatch! {
+pub fn try_skew_present_with_scratch(
+    xs: &[f64], normalized: &mut Vec<f64>, budget: Option<&SpillBudget>,
+) -> Result<f64, SpillExhausted> {
     let n = xs.len();
     if n < 3 {
-        return f64::NAN;
+        return Ok(f64::NAN);
     }
     let nf = n as f64;
-    let (sum2, sum3, magnitude) = Center::of(xs.iter().copied()).third_powers(xs);
+    let (sum2, sum3, magnitude) = Center::try_of(xs.iter().copied(), budget)?.third_powers(xs);
     let m2 = sum2 / nf;
     if is_moment_safe(m2) && trusted_third_moment(sum3, magnitude) {
-        return read_skew_moments(nf, m2, sum3 / nf);
+        return Ok(read_skew_moments(nf, m2, sum3 / nf));
     }
-    recover_skew(xs, m2, normalized)
+    recover_skew(xs, m2, normalized, budget)
 }
 }
 
 #[cold]
 #[inline(never)]
-fn recover_skew(xs: &[f64], m2: f64, normalized: &mut Vec<f64>) -> f64 {
+fn recover_skew(
+    xs: &[f64], m2: f64, normalized: &mut Vec<f64>, budget: Option<&SpillBudget>,
+) -> Result<f64, SpillExhausted> {
     if xs.iter().any(|x| !x.is_finite()) {
-        return f64::NAN;
+        return Ok(f64::NAN);
     }
     if xs.iter().all(|&x| x == xs[0]) {
-        return 0.0;
+        return Ok(0.0);
     }
     if !is_moment_safe(m2) {
         let scale = BinaryScale::of(xs.iter().copied());
         normalized.clear();
         normalized.extend(xs.iter().map(|&x| scale.down(x)));
         let nf = normalized.len() as f64;
-        let (sum2, sum3, magnitude) = Center::of(normalized.iter().copied()).third_powers(normalized);
+        let (sum2, sum3, magnitude) = Center::try_of(normalized.iter().copied(), budget)?.third_powers(normalized);
         if trusted_third_moment(sum3, magnitude) {
-            return read_skew_moments(nf, sum2 / nf, sum3 / nf);
+            return Ok(read_skew_moments(nf, sum2 / nf, sum3 / nf));
         }
     }
-    wide_skew(xs)
+    wide_skew(xs, budget)
 }
 
 #[cold]
 #[inline(never)]
-fn wide_skew(xs: &[f64]) -> f64 {
-    let (mut p1, mut p2, mut p3) = (WideSum::default(), WideSum::default(), WideSum::default());
+fn wide_skew(xs: &[f64], budget: Option<&SpillBudget>) -> Result<f64, SpillExhausted> {
+    let empty = || WideExpansion::with_budget(budget);
+    let (mut p1, mut p2, mut p3) = (empty(), empty(), empty());
     for &x in xs {
-        let input = WideSum::of(x);
-        let mut square = WideSum::default();
-        square.add_product(&input, &input, 1.0);
-        p1.add_scaled(&input, 1.0);
-        p2.add_scaled(&square, 1.0);
-        p3.add_product(&square, &input, 1.0);
+        let mut input = empty();
+        input.try_add_f64(x)?;
+        let mut square = empty();
+        square.try_add_product(&input, &input, 1.0)?;
+        p1.try_add_scaled(&input, 1.0)?;
+        p2.try_add_scaled(&square, 1.0)?;
+        p3.try_add_product(&square, &input, 1.0)?;
     }
     let n = xs.len();
     let nf = n as f64;
-    let mut sum_squared = WideSum::default();
-    sum_squared.add_product(&p1, &p1, 1.0);
-    let second = p2.scaled(nf);
-    let mut centered = second.clone();
-    centered.add_scaled(&sum_squared, -1.0);
-    let variance = centered.mean(n) / Wide::of(nf);
-    let cube = p3.centered_cube(&p1, &second, &sum_squared, nf);
-    read_wide_skew(variance, cube, n)
+    let mut sum_squared = empty();
+    sum_squared.try_add_product(&p1, &p1, 1.0)?;
+    let second = p2.try_scaled(nf)?;
+    let mut centered = second.try_clone()?;
+    centered.try_add_scaled(&sum_squared, -1.0)?;
+    let variance = centered.try_mean(n)? / Wide::of(nf);
+    let cube = p3.try_centered_cube(&p1, &second, &sum_squared, nf)?;
+    try_read_wide_skew(variance, cube, n)
 }
 
 /// Read skewness from a nonzero exact wide variance `m2 = Σδ²/n` and exact
 /// unrounded centered cube `n²·Σx³ − 3n·Σx·Σx² + 2·(Σx)³`.
 #[doc(hidden)]
 pub fn read_wide_skew(variance: Wide, cube: WideSum, n: usize) -> f64 {
+    ordinary(try_read_wide_skew(variance, cube, n))
+}
+
+pub(crate) fn try_read_wide_skew(
+    variance: Wide, cube: WideExpansion<'_>, n: usize,
+) -> Result<f64, SpillExhausted> {
     let nf = n as f64;
     let count = Wide::of(nf);
-    let higher = cube.mean(n) / count / count;
+    let higher = cube.try_mean(n)? / count / count;
     let (v, exponent) = variance.parts();
     let scale = exponent.div_euclid(2);
     let m2 = if exponent & 1 == 0 { v } else { v * 2.0 };
@@ -267,18 +293,18 @@ pub fn read_wide_skew(variance: Wide, cube: WideSum, n: usize) -> f64 {
     if (!scaled_higher.is_normal() || !value.is_normal()) && !higher.is_zero() {
         return read_exact_skew(cube, nf, m2, Wide::new(1.0, scale));
     }
-    value
+    Ok(value)
 }
 
 /// Round a subnormal or near-subnormal asymmetry only after the variance and bias correction.
 #[cold]
 #[inline(never)]
-fn read_exact_skew(cube: WideSum, n: f64, m2: f64, scale: Wide) -> f64 {
+fn read_exact_skew(cube: WideExpansion<'_>, n: f64, m2: f64, scale: Wide) -> Result<f64, SpillExhausted> {
     let divisor = Wide::of(m2.powf(1.5) * n * n * n / skew_correction(n))
         * scale
         * scale
         * scale;
-    cube.divided_by(divisor)
+    cube.try_divided_by(divisor)
 }
 
 crate::fma_dispatch! {
@@ -329,18 +355,24 @@ pub fn cov(x: &[f64], y: &[f64], ddof: usize) -> f64 {
     covariance_from(deviation_products(rows.clone()), n - ddof, false, || recover_covariance(rows, n, n - ddof))
 }
 
-crate::fma_dispatch! {
 /// The ordinary cross sum in source order, or NaN when cancellation needs recovery.
 #[doc(hidden)]
 pub fn deviation_products(pairs: impl Iterator<Item = (f64, f64)> + Clone) -> f64 {
-    let [mx, my] = Center::of_rows(pairs.clone().map(|(a, b)| [a, b]));
+    ordinary(try_deviation_products(pairs, None))
+}
+
+crate::fma_dispatch! {
+pub fn try_deviation_products(
+    pairs: impl Iterator<Item = (f64, f64)> + Clone, budget: Option<&SpillBudget>,
+) -> Result<f64, SpillExhausted> {
+    let [mx, my] = Center::try_of_rows(pairs.clone().map(|(a, b)| [a, b]), budget)?;
     let (mut cross, mut magnitude) = (0.0, 0.0);
     for (a, b) in pairs {
         let product = mx.deviation(a) * my.deviation(b);
         cross += product;
         magnitude += product.abs();
     }
-    cross_or_recover(cross, magnitude)
+    Ok(cross_or_recover(cross, magnitude))
 }
 }
 
@@ -362,7 +394,13 @@ fn trusted_cross(sum: f64) -> bool {
 #[doc(hidden)]
 #[inline]
 pub fn covariance_from(sum: f64, dof: usize, exact_zero: bool, recover: impl FnOnce() -> f64) -> f64 {
-    if exact_zero || trusted_cross(sum) { sum / dof as f64 } else { recover() }
+    ordinary(try_covariance_from(sum, dof, exact_zero, || Ok(recover())))
+}
+
+pub fn try_covariance_from(
+    sum: f64, dof: usize, exact_zero: bool, recover: impl FnOnce() -> Result<f64, SpillExhausted>,
+) -> Result<f64, SpillExhausted> {
+    if exact_zero || trusted_cross(sum) { Ok(sum / dof as f64) } else { recover() }
 }
 
 #[cold]
@@ -378,39 +416,48 @@ pub fn recover_covariance(pairs: impl Iterator<Item = (f64, f64)> + Clone, n: us
 pub fn recover_covariance_with_scratch(
     pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize, dof: usize, normalized: &mut Vec<(f64, f64)>,
 ) -> f64 {
+    ordinary(try_recover_covariance_with_scratch(pairs, n, dof, normalized, None))
+}
+
+pub fn try_recover_covariance_with_scratch(
+    pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize, dof: usize,
+    normalized: &mut Vec<(f64, f64)>, budget: Option<&SpillBudget>,
+) -> Result<f64, SpillExhausted> {
     let (x, y) = normalize_pairs(pairs.clone(), normalized);
-    let sum = deviation_products(normalized.iter().copied());
+    let sum = try_deviation_products(normalized.iter().copied(), budget)?;
     if trusted_cross(sum) {
-        return x.product(y).restore(sum / dof as f64, 1);
+        return Ok(x.product(y).restore(sum / dof as f64, 1));
     }
-    (wide_comoments::<false>(pairs, n)[2] / Wide::of(dof as f64)).value()
+    Ok((wide_comoments::<false>(pairs, n, budget)?[2] / Wide::of(dof as f64)).value())
 }
 
 /// Center exact product sums before rounding any moment. Independent exponents
 /// preserve small cross terms even when no common scaling holds all rows.
 #[cold]
 #[inline(never)]
-fn wide_comoments<const CORRELATION: bool>(pairs: impl Iterator<Item = (f64, f64)>, n: usize) -> [Wide; 3] {
-    let [mut x, mut y, mut xy, mut xx, mut yy]: [WideSum; 5] = Default::default();
+fn wide_comoments<const CORRELATION: bool>(
+    pairs: impl Iterator<Item = (f64, f64)>, n: usize, budget: Option<&SpillBudget>,
+) -> Result<[Wide; 3], SpillExhausted> {
+    let [mut x, mut y, mut xy, mut xx, mut yy] = std::array::from_fn(|_| WideExpansion::with_budget(budget));
     for (a, b) in pairs {
         if !(a.is_finite() && b.is_finite()) {
-            return [Wide::of(f64::NAN); 3];
+            return Ok([Wide::of(f64::NAN); 3]);
         }
         let (a, b) = (Wide::of(a), Wide::of(b));
-        x.add(a);
-        y.add(b);
-        xy.add_float_product(a, b);
+        x.try_add(a)?;
+        y.try_add(b)?;
+        xy.try_add_float_product(a, b)?;
         if CORRELATION {
-            xx.add_float_product(a, a);
-            yy.add_float_product(b, b);
+            xx.try_add_float_product(a, a)?;
+            yy.try_add_float_product(b, b)?;
         }
     }
-    let cross = xy.comoment(&x, &y, n);
-    if CORRELATION {
-        [xx.comoment(&x, &x, n), yy.comoment(&y, &y, n), cross]
+    let cross = xy.try_comoment(&x, &y, n)?;
+    Ok(if CORRELATION {
+        [xx.try_comoment(&x, &x, n)?, yy.try_comoment(&y, &y, n)?, cross]
     } else {
         [Wide::of(0.0), Wide::of(0.0), cross]
-    }
+    })
 }
 
 /// Pairwise Pearson correlation (pandas `corr`); NaN with fewer than two finite
@@ -428,11 +475,17 @@ pub fn corr(x: &[f64], y: &[f64]) -> f64 {
     correlation_from(deviation_sums(rows.clone()), false, || recover_correlation(rows, n))
 }
 
-crate::fma_dispatch! {
 /// The two squared sums and the cross sum, all formed around the same centers.
 #[doc(hidden)]
 pub fn deviation_sums(pairs: impl Iterator<Item = (f64, f64)> + Clone) -> [f64; 3] {
-    let [mx, my] = Center::of_rows(pairs.clone().map(|(a, b)| [a, b]));
+    ordinary(try_deviation_sums(pairs, None))
+}
+
+crate::fma_dispatch! {
+pub fn try_deviation_sums(
+    pairs: impl Iterator<Item = (f64, f64)> + Clone, budget: Option<&SpillBudget>,
+) -> Result<[f64; 3], SpillExhausted> {
+    let [mx, my] = Center::try_of_rows(pairs.clone().map(|(a, b)| [a, b]), budget)?;
     let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
     for (a, b) in pairs {
         let (dx, dy) = (mx.deviation(a), my.deviation(b));
@@ -441,7 +494,7 @@ pub fn deviation_sums(pairs: impl Iterator<Item = (f64, f64)> + Clone) -> [f64; 
         syy += dy * dy;
     }
     // Cauchy–Schwarz bounds the sum of the absolute cross products.
-    [sxx, syy, cross_or_recover(sxy, (sxx * syy).sqrt())]
+    Ok([sxx, syy, cross_or_recover(sxy, (sxx * syy).sqrt())])
 }
 }
 
@@ -461,7 +514,16 @@ pub(crate) fn read_correlation([sxx, syy, sxy]: [f64; 3], exact_zero: bool) -> O
 #[doc(hidden)]
 #[inline]
 pub fn correlation_from(sums: [f64; 3], exact_zero: bool, recover: impl FnOnce() -> f64) -> f64 {
-    read_correlation(sums, exact_zero).unwrap_or_else(recover)
+    ordinary(try_correlation_from(sums, exact_zero, || Ok(recover())))
+}
+
+pub fn try_correlation_from(
+    sums: [f64; 3], exact_zero: bool, recover: impl FnOnce() -> Result<f64, SpillExhausted>,
+) -> Result<f64, SpillExhausted> {
+    match read_correlation(sums, exact_zero) {
+        Some(value) => Ok(value),
+        None => recover(),
+    }
 }
 
 #[cold]
@@ -477,11 +539,18 @@ pub fn recover_correlation(pairs: impl Iterator<Item = (f64, f64)> + Clone, n: u
 pub fn recover_correlation_with_scratch(
     pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize, normalized: &mut Vec<(f64, f64)>,
 ) -> f64 {
+    ordinary(try_recover_correlation_with_scratch(pairs, n, normalized, None))
+}
+
+pub fn try_recover_correlation_with_scratch(
+    pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize,
+    normalized: &mut Vec<(f64, f64)>, budget: Option<&SpillBudget>,
+) -> Result<f64, SpillExhausted> {
     normalize_pairs(pairs.clone(), normalized);
-    if let Some(result) = read_correlation(deviation_sums(normalized.iter().copied()), false) {
-        return result;
+    if let Some(result) = read_correlation(try_deviation_sums(normalized.iter().copied(), budget)?, false) {
+        return Ok(result);
     }
-    correlation_wide(wide_comoments::<true>(pairs, n))
+    Ok(correlation_wide(wide_comoments::<true>(pairs, n, budget)?))
 }
 
 fn normalize_pairs(

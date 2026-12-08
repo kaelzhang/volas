@@ -784,6 +784,15 @@ Notes:
   `float`); `na_value` overrides that sentinel when given.
 - `to_numpy()` is a bulk read; it does not auto-refresh stale indicator columns and
   raises if any are stale — call [`df.fulfill()`](#dffulfill---none) first.
+- Every export is admitted against the host's physical memory before its first
+  buffer exists: the output, a fill's mask, and each column's source and converted
+  cells while it is converted. An export that does not fit raises `MemoryError`
+  and allocates nothing.
+- Explicit dtype export of a text column raises RuntimeError when it needs Python
+  objects and the active allocator cannot be priced, including while tracemalloc
+  is active. Direct fixed-width conversions that need no Python boxes are
+  unaffected: a text column exported to a native-order `'U'` dtype, or to an `'S'`
+  dtype when its cells are ASCII, is written cell by cell without Python objects.
 
 For a zero-copy hand-off to Arrow / DLPack consumers, see
 [Arrow & DLPack interop](interop.md#arrow--dlpack-interop-zero-copy).
@@ -832,6 +841,13 @@ pdf = df.to_pandas(dtype_backend='numpy_nullable')  # lossless masked Int64 / bo
 
 A single column exports the same way: `series.to_pandas(dtype_backend=...)` is the
 `pandas.Series` this method gives for that column, under its name and index.
+
+Each column and the index are exported into arrays the result owns and handed to
+pandas without a further copy, so changing the pandas result never changes the
+frame, and the reverse. The one copy pandas makes is localizing a datetime column
+or a zoned index; a text column or index that pandas stores in Arrow is converted
+by pyarrow. The whole export, those pandas-side buffers included, is admitted
+against the host before its first buffer exists (`MemoryError` otherwise).
 
 See [pandas interop](interop.md#pandas-interop) for the round-trip details.
 
@@ -926,57 +942,19 @@ row.to_numpy()         # the numeric cells as a 1-D ndarray
 ```
 
 Row iteration yields column names in frame order. Use the read-only mapping through `dict(row)`, `get`, `keys`, `values` or `items`. Equality compares the names and Python values of the cells.
-`Row.to_numpy()` rejects integers outside `±2**53`. Read exact values with `row[column]` or `row.to_dict()`.
+`Row.to_numpy()` rejects a non-numeric cell and integers outside `±2**53` before it
+allocates. Read exact values with `row[column]` or `row.to_dict()`. Both exports are
+admitted against the host before their first buffer exists: `to_dict()` prices the
+dict, each column name and each boxed value (`MemoryError` otherwise).
 
 ### Live cumulation — a tf-aware DataFrame
 
-For **live** streaming, give a DataFrame a `time_frame` and `append` finer bars
-into it, instead of re-cumulating the whole frame each tick. `df.cumulate(tf)`
-returns such a frame (the forming period kept live), or build one directly with
-`DataFrame(data, time_frame=..., cumulators=...)` (requires a DatetimeIndex).
+See [Live cumulation API](cumulation.md#live-cumulation-api) for append, forming-bar, and derivation behavior.
 
-The frame keeps the bars of the **open period** in a small DataFrame of their own;
-its last row is their cumulation. On a tf-aware frame:
-
-- **df.append(bar)** adds the bar to the open period and **replaces the forming
-  last row** (`df.iloc[-1]`) with the period's cumulation. A bar with the same
-  timestamp as the latest fine bar replaces that bar. An earlier timestamp raises
-  `ValueError` and leaves the frame unchanged. A bar of a later period starts a new row.
-- One append of multiple fine bars commits the entire batch together. A rejected bar leaves the frame, cached directives and open period unchanged.
-- A same-period append that raises `MemoryError` also leaves them unchanged. Retrying the bar folds it once.
-- A bar of the frame's **own** time frame stamped at the period start — e.g. an
-  exchange `15m` kline pushed again and again while it forms — **replaces the
-  last row whole** while it is the only bar held in the open period.
-- **Every bar is a complete bar of the frame's data columns.** A data column a bar
-  leaves out — in any append form — is a missing value of that bar, so the period's
-  aggregate of that column is missing, exactly as a batch `cumulate` of the same bars
-  gives. Re-sending the latest fine bar with the value replaces that bar.
-- **A write is taken only where the open period follows it exactly**: a new column
-  enters the fine bars as missing (the next fold makes its forming cell missing), and
-  a new forming value over several folded fine bars raises `ValueError` — see
-  [Writing to a time-frame frame](cumulation.md#writing-to-a-time-frame-frame).
-- **The last constructed row is the forming bar.** `DataFrame(data,
-  time_frame=...)` makes it the first bar of the open period, so a finer bar in
-  its period folds into it rather than opening a second row with the same label.
-- **df.iloc[-1]** is the current (still-open) period — the live bar.
-- **df[directive]** / **df.exec(directive)** computes indicators over the
-  cumulated frame including the forming row — lazily, on read: an `append` only
-  marks them stale, and the next read recomputes just the tail.
 - **df.cumulate(target)** must be a whole multiple of the source frame (e.g.
   `5m→15m`, not `5m→7m`; a week or 3-day bar does not nest into a month/year);
   at the same time frame the same effective cumulators return a copy with its open fine bars,
   different ones raise an error before any change; cached columns are dropped (see [Cumulation](cumulation.md)).
-- **A derived frame of the same bars stays tf-aware.** A selection ending at the forming
-  row (`df.iloc[a:]`, `df.tail(n)`, `df.loc[t:]`) keeps the open period, so the next finer
-  bar still folds into it; a projection and `rename` (each column keeps its aggregator)
-  keep it too; `tz_localize` / `tz_convert` keep it while every bar is still a period of
-  the grid in the new zone. Any other selection of bars in time order (one ending before
-  the forming row, a mask), `astype` and `set_index` give the tf-aware frame of the resulting
-  bars (the last one forming), or a plain frame for out-of-order rows, a non-datetime index,
-  or bars off the new zone's grid (e.g. `Asia/Shanghai` day bars in `UTC`). `DataFrame(df,
-  index=...)` / `DataFrame(df, dtype=...)` re-seed under the source's `time_frame` and
-  `cumulators` (raising on an invalid index or unsupported cast dtype) unless `time_frame=`
-  is passed explicitly to build a new time-frame state from the resulting rows.
 
 ```py
 df = history.cumulate('5m')   # a tf-aware 5m frame (history is finer, e.g. 1m)
@@ -985,15 +963,3 @@ for bar in stream:            # each `bar` is a finer DataFrame
     df['macd']                # indicators over the cumulated frame (refreshes its tail)
     df.iloc[-1]               # the live, still-forming bar
 ```
-
-The constructor checks the period grid. Callers supply each bar's timing and contents.
-
-- **A bar is labelled with its period start** — `17:00` for the `17:00`–`17:14:59`
-  `15m` bar. Shift end-labelled data first because both timestamps can fall on the grid.
-- **The last constructed row must not already contain the finer bars appended
-  after it.** A `15m` snapshot fetched at `17:09:30` followed by the `17:05` 1m
-  bar counts that minute twice. To continue an unclosed bar with finer bars,
-  build the frame with `cumulate` from the finer history — its open period then
-  holds exactly those finer bars.
-
-See [Cumulation and DatetimeIndex](cumulation.md#cumulation-and-datetimeindex) for details.

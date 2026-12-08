@@ -248,28 +248,29 @@ fn system_block(request: u128) -> u128 {
     windows_heap_block(request)
 }
 
-/// The block the Windows heap gives `request` bytes, in [`SHARE`]s, at the
-/// coarsest granularity either of its heaps uses, so it never undercounts. The
-/// request first takes the NT heap's 16-byte `HEAP_ENTRY` header (64-bit); up to
-/// 16 KiB its low-fragmentation heap serves it from a bucket, 16 bytes apart to
-/// 1 KiB, then 64, 128, 256 and 512 bytes apart to 2, 4, 8 and 16 KiB (the NT
-/// heap's `RtlpBucketBlockSizes`, C. Valasek, "Understanding the Low
-/// Fragmentation Heap", Black Hat USA 2010; the segment heap's LFH buckets are
-/// the same, M. V. Yason, "Windows 10 Segment Heap Internals", Black Hat USA
-/// 2016). Past 16 KiB both heaps' variable-size blocks keep the 16-byte step to
-/// 128 KiB; past that the segment heap's backend and either heap's large blocks
-/// (`VirtualAlloc`) commit whole 4 KiB pages beside a 64-byte large-block header.
+/// Valasek, *Understanding the Low Fragmentation Heap* (2010), Listing 10
+/// gives the 32-bit eight-byte entry, including its four-byte pointer, and
+/// the LFH description caps entries at 0x800 of those blocks. Scale both
+/// entry words by the pointer-size ratio 8/4. The resulting bound is 32 KiB.
+/// Charge that entire bound for any LFH request. The source gives no size
+/// class sequence, so the estimate does not depend on bucket spacing.
+#[cfg(any(test, not(any(target_vendor = "apple", target_os = "linux"))))]
+const WINDOWS_X86_ENTRY: u128 = 8;
+#[cfg(any(test, not(any(target_vendor = "apple", target_os = "linux"))))]
+const WINDOWS_X64_ENTRY: u128 = WINDOWS_X86_ENTRY * (8 / 4);
+#[cfg(any(test, not(any(target_vendor = "apple", target_os = "linux"))))]
+const WINDOWS_LFH_BOUND: u128 = 0x800 * WINDOWS_X64_ENTRY;
+
+/// The scaled LFH ceiling or a page-rounded backing block. Charge four
+/// scaled entry words for large-block bookkeeping before page rounding.
+/// Page rounding also bounds the lower granularity of variable-size blocks.
 #[cfg(any(test, not(any(target_vendor = "apple", target_os = "linux"))))]
 fn windows_heap_block(request: u128) -> u128 {
-    let entry = request + 16;
-    let block = match entry {
-        0..=1024 => entry.next_multiple_of(16),
-        1025..=2048 => entry.next_multiple_of(64),
-        2049..=4096 => entry.next_multiple_of(128),
-        4097..=8192 => entry.next_multiple_of(256),
-        8193..=16384 => entry.next_multiple_of(512),
-        16385..=131_072 => entry.next_multiple_of(16),
-        _ => (request + 64).next_multiple_of(4096),
+    let entry = request + WINDOWS_X64_ENTRY;
+    let block = if entry <= WINDOWS_LFH_BOUND {
+        WINDOWS_LFH_BOUND
+    } else {
+        (request + 4 * WINDOWS_X64_ENTRY).next_multiple_of(4096)
     };
     block * SHARE
 }
@@ -568,6 +569,12 @@ pub(crate) fn admit_objects(n: usize, bytes: u128, role: &str) -> PyResult<()> {
     volas_core::admit_bytes(n, bytes, role).map_err(pyerr)
 }
 
+/// The heap of boxing each of `names` as a str object ([`text_object`]).
+pub(crate) fn name_objects(py: Python<'_>, names: &[String]) -> PyResult<u128> {
+    let layout = layout(py)?;
+    Ok(whole(names.iter().map(|name| layout.str_object(name)).sum()))
+}
+
 /// The heap of boxing the present cells of a string buffer as str objects.
 pub(crate) fn text_objects(py: Python<'_>, v: &StrBuffer, valid: &Validity) -> PyResult<u128> {
     Ok(whole(str_objects(&layout(py)?, v, valid)))
@@ -669,18 +676,18 @@ mod tests {
     }
 
     #[test]
-    fn the_windows_heap_takes_its_coarsest_bucket() {
+    fn the_windows_heap_bounds_scaled_entries() {
         let block = |request: u128| windows_heap_block(request) / SHARE;
-        // a 16-byte header, then a bucket 16, 64, 128, 256 or 512 bytes apart
-        assert_eq!([block(24), block(1008), block(1009), block(1041), block(2032), block(2049)], [48, 1024, 1088, 1088, 2048, 2176]);
-        assert_eq!([block(4080), block(8176), block(8193), block(16368)], [4096, 8192, 8704, 16384]);
-        // variable-size blocks to 128 KiB, then whole pages beside the large header
-        assert_eq!([block(16369), block(131_056), block(131_057), block(1 << 20)], [16400, 131_072, 135_168, (1 << 20) + 4096]);
-        // never under the request and its header, and within 10% of it past the
-        // pymalloc threshold (the system allocator serves no smaller object)
-        for request in (513u128..=300_000).step_by(7) {
+        for request in 1..=WINDOWS_LFH_BOUND - WINDOWS_X64_ENTRY {
+            assert_eq!(block(request), WINDOWS_LFH_BOUND);
+            assert!(block(request) >= request + WINDOWS_X64_ENTRY);
+        }
+        let limit = WINDOWS_LFH_BOUND - WINDOWS_X64_ENTRY;
+        assert_eq!(block(limit + 1), WINDOWS_LFH_BOUND + 4096);
+        assert_eq!(block(1 << 20), (1 << 20) + 4096);
+        for request in (48_000u128..=300_000).step_by(7) {
             let b = block(request);
-            assert!(b >= request + 16 && b * 10 <= (request + 16) * 11, "{request}: {b}");
+            assert!(b >= request + WINDOWS_X64_ENTRY && b * 10 <= (request + WINDOWS_X64_ENTRY) * 11);
         }
     }
 
@@ -688,7 +695,11 @@ mod tests {
     fn the_system_allocator_prices_a_block_at_least_its_request() {
         for request in [513u128, 1041, 1541, 5041, 20041, 40000, 100_000, 9_000_000] {
             let block = system_block(request);
-            assert!(block >= request * SHARE && block <= (request + request / 2 + 64) * SHARE, "{request}: {block}");
+            assert!(block >= request * SHARE, "{request}: {block}");
+            #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+            assert!(block <= (request + request / 2 + 64) * SHARE, "{request}: {block}");
+            #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+            assert!(block <= (request + WINDOWS_LFH_BOUND) * SHARE, "{request}: {block}");
         }
     }
 }

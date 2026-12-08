@@ -522,12 +522,6 @@ macro_rules! append_state_rows {
 }
 pub(crate) use append_state_rows;
 
-/// Append the last `width` values as of `end`, zero padding unseen rows.
-pub(crate) fn append_ring(out: &mut Vec<f64>, data: &[f64], end: usize, width: usize) {
-    out.extend(std::iter::repeat_n(0.0, width.saturating_sub(end)));
-    out.extend_from_slice(&data[end.saturating_sub(width)..end]);
-}
-
 /// Shift a ring of the last `ring.len()` values of a stage's output by one row: drop the
 /// oldest, append `newest` (the ring as of the next row, written into `next`).
 #[inline]

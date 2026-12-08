@@ -11,8 +11,9 @@ Every incremental path (the plain append resume, the tf forming row, the period
 rollover) must agree with a from-scratch full recompute, row for row.
 """
 
-from pathlib import Path
+from dataclasses import replace
 from functools import cache
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -107,7 +108,7 @@ _c = 100.0 + np.cumsum(_rng.standard_normal(N))
 BASE = dict(
     open=_c + _rng.uniform(-0.5, 0.5, N), high=_c + 1.0 + _rng.uniform(0, 1, N),
     low=_c - 1.0 - _rng.uniform(0, 1, N), close=_c.copy(),
-    volume=_rng.integers(100, 900, N).astype(float), periods=np.full(N, 5.0),
+    volume=_rng.integers(100, 900, N).astype(float), periods=3.0 + np.arange(N) % 5,
 )
 
 # name -> {column: rows set to NaN}
@@ -214,7 +215,11 @@ def _production_lines():
     for command in volas_rs._directive_commands:
         for head in [command] + [command + '.' + token for token in _sub_tokens()]:
             args = _args(head)
-            complete = default_form(head, args)
+            if head == 'mavp':
+                # Both limits have the same validator domain. Give them different
+                # fixture values so the generated MA types exercise varying periods.
+                args = (replace(args[0], fixture_hint=2), replace(args[1], fixture_hint=9), *args[2:])
+            complete = default_form(head, args, mavp_periods='periods')
             try:
                 volas_rs._directive_facts(complete)
                 canonical = volas.directive_stringify(complete).split(':', 1)[0].split('@', 1)[0]

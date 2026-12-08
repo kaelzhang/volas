@@ -47,7 +47,7 @@ Choose a guide below for the behavior you need to check.
 - [Indexing and assignment](pandas-differences/indexing-and-assignment.md) covers labels, selections, append, retention and writes to cached directives.
 - [Time and time zones](pandas-differences/time-and-time-zones.md) covers datetime storage, time zones, comparisons and rounding.
 - [I/O and rendering](pandas-differences/io-and-rendering.md) covers NumPy and pandas exports, missing-value representation and preallocated output.
-- [Operators and aggregation](pandas-differences/operators-and-aggregation.md) covers comparisons, logical operators, reductions, windows and numeric precision.
+- [Operators and aggregation](pandas-differences/operators-and-aggregation.md) covers comparisons, bitwise operators, reductions, windows and numeric precision.
 - [Indicators and cumulation](pandas-differences/indicators-and-cumulation.md) covers percentage change, resampling across DST and missing inputs.
 
 ---

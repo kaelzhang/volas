@@ -78,11 +78,12 @@ fn capture_overflows<S: StateSink>(_: &S, origin: usize, rows: usize) -> bool {
 }
 
 fn sum_pass_with_finiteness<const INTERNAL: bool>(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> (Vec<f64>, bool) {
-    if capture_overflows(states, origin, data.len()) { return (vec![f64::NAN; data.len()], true); }
+    if capture_overflows(states, origin, data.len()) { return (states.output(data.len(), f64::NAN).unwrap_or_default(), true); }
     let (out, finite) = sum_with(data, period, origin, states);
     if finite {
         (out, true)
     } else {
+        drop(out);
         (sum_nonfinite::<INTERNAL>(data, period, origin, states), false)
     }
 }
@@ -90,13 +91,29 @@ fn sum_pass_with_finiteness<const INTERNAL: bool>(data: &[f64], period: usize, o
 #[cold]
 #[inline(never)]
 fn sum_nonfinite<const INTERNAL: bool>(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+    match try_sum_nonfinite::<INTERNAL>(data, period, origin, states) {
+        Ok(values) => values,
+        Err(error) => {
+            states.allocation_failed(error);
+            Vec::new()
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn try_sum_nonfinite<const INTERNAL: bool>(
+    data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink,
+) -> volas_core::Result<Vec<f64>> {
     states.restart();
     let n = data.len();
-    let mut out = vec![f64::NAN; n];
+    let Some(mut out) = states.output(n, f64::NAN) else { return Ok(Vec::new()); };
     let mut bad = 0usize;
     let (mut nan_cnt, mut pos_inf, mut neg_inf) = (0usize, 0usize, 0usize);
     let mut total = Csum::default();
-    let mut amort: Option<volas_numeric::window::SlidingSum> = None;
+    let scratch = std::cell::OnceCell::new();
+    let mut amort: Option<volas_numeric::window::SlidingSumState<'_>> = None;
+    let memory = |_| volas_core::VolasError::Memory("cannot reserve indicator sum recovery".into());
     let row = |j: usize| data[j];
     let track_bad = |x: f64, delta: isize, bad: &mut usize, nans: &mut usize, pi: &mut usize, ni: &mut usize| {
         *bad = bad.wrapping_add_signed(delta);
@@ -116,7 +133,7 @@ fn sum_nonfinite<const INTERNAL: bool>(data: &[f64], period: usize, origin: usiz
         } else {
             track_bad(x, 1, &mut bad, &mut nan_cnt, &mut pos_inf, &mut neg_inf);
         }
-        states.record(i, n, |out| crate::guard::Slide::append_components(out, [total], bad, origin + i + 1));
+        states.record_sized(i, n, SUM_STATE, |out| crate::guard::Slide::append_components(out, [total], bad, origin + i + 1));
     }
     for (trailing, i) in ((period - 1)..n).enumerate() {
         let x = data[i];
@@ -128,20 +145,28 @@ fn sum_nonfinite<const INTERNAL: bool>(data: &[f64], period: usize, origin: usiz
             track_bad(x, 1, &mut bad, &mut nan_cnt, &mut pos_inf, &mut neg_inf);
         }
         if let Some(a) = &mut amort {
-            a.step(i, period, n, &row);
+            a.try_step(i, period, n, &row).map_err(memory)?;
         } else if !total.is_exact() {
             // Try one exact re-sum; if the window sum itself overflows or needs
             // >2 words, switch to amortized O(n) recovery (never rescan per row).
-            total = Csum::of(data[i + 1 - period..=i].iter().copied().filter(|&v| !crate::missing::is_missing(v)));
+            if scratch.get().is_none() {
+                let live = states.resident_bytes() + out.capacity() as u128 * 8;
+                let budget = crate::window::scratch::sum_recovery_budget(data, period, live)?;
+                let _ = scratch.set(budget);
+            }
+            let budget = scratch.get();
+            total = Csum::try_of(
+                data[i + 1 - period..=i].iter().copied().filter(|&v| !crate::missing::is_missing(v)), budget,
+            ).map_err(memory)?;
             if !total.is_exact() {
-                let mut a = volas_numeric::window::SlidingSum::default();
-                a.step(i, period, n, &row);
+                let mut a = volas_numeric::window::SlidingSumState::with_budget(budget);
+                a.try_step(i, period, n, &row).map_err(memory)?;
                 amort = Some(a);
             }
         }
         out[i] = if bad == 0 {
             match &amort {
-                Some(a) => a.sum_value(),
+                Some(a) => a.try_sum_value().map_err(memory)?,
                 None => total.value(),
             }
         } else if INTERNAL {
@@ -163,21 +188,25 @@ fn sum_nonfinite<const INTERNAL: bool>(data: &[f64], period: usize, origin: usiz
         } else {
             track_bad(old, -1, &mut bad, &mut nan_cnt, &mut pos_inf, &mut neg_inf);
         }
-        states.record(i, n, |out| {
-            let state_sum = match &amort {
-                Some(a) => a.csum_state_without(old),
-                None => total,
-            };
-            crate::guard::Slide::append_components(out, [state_sum], bad, origin + i + 1);
+        let mut error = None;
+        states.record_sized(i, n, SUM_STATE, |out| {
+            let result = amort.as_ref().map_or(Ok(total), |a| a.try_csum_state_without(old));
+            match result {
+                Ok(sum) => crate::guard::Slide::append_components(out, [sum], bad, origin + i + 1),
+                Err(failure) => error = Some(memory(failure)),
+            }
         });
+        if let Some(error) = error {
+            return Err(error);
+        }
     }
-    out
+    Ok(out)
 }
 
 /// The sliding sum under a row guard; also returns whether the total stayed finite.
 fn sum_with(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> (Vec<f64>, bool) {
     let n = data.len();
-    let mut out = vec![f64::NAN; n];
+    let Some(mut out) = states.output(n, f64::NAN) else { return (Vec::new(), true); };
     if period == 0 || period > n {
         return (out, true);
     }
@@ -185,7 +214,7 @@ fn sum_with(data: &[f64], period: usize, origin: usize, states: &mut impl crate:
     let mut total = Csum::default();
     for (i, &x) in data[..period - 1].iter().enumerate() {
         total.add(x);
-        states.record(i, n, |out| crate::guard::Slide::append_components(out, [total], 0, origin + i + 1));
+        states.record_sized(i, n, SUM_STATE, |out| crate::guard::Slide::append_components(out, [total], 0, origin + i + 1));
     }
     let mut trailing = 0;
     #[allow(clippy::explicit_counter_loop)] // numeric kernel: explicit counter kept for hot-path codegen stability
@@ -202,7 +231,7 @@ fn sum_with(data: &[f64], period: usize, origin: usize, states: &mut impl crate:
         }
         out[i] = total.value();
         total.sub(data[trailing]);
-        states.record(i, n, |out| crate::guard::Slide::append_components(out, [total], 0, origin + i + 1));
+        states.record_sized(i, n, SUM_STATE, |out| crate::guard::Slide::append_components(out, [total], 0, origin + i + 1));
         trailing += 1;
     }
     (out, finite && total.value().is_finite())

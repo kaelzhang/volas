@@ -198,7 +198,7 @@ _NUMERIC_TEXT_REFUSALS = {
     "series-replace": (lambda v: _series().replace(1.0, v), "expected a number"),
     "add": (lambda v: _series() + v, "unsupported operand for a Series operation"),
     "less": (lambda v: _series() < v, "unsupported operand for a comparison"),
-    "logical-and": (lambda v: volas.DataFrame({"b": [True]})["b"] & v, "unsupported operand for a Series logical op"),
+    "logical-and": (lambda v: volas.DataFrame({"b": [True]})["b"] & v, "bitwise operands require boolean or integer dtype"),
     "append": (_append, "expected a number"),
 }
 

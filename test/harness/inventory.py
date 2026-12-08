@@ -44,6 +44,7 @@ class ArgDomain:
     hi: float = 0.0
     choices: tuple = ()
     required: bool = False
+    fixture_hint: int | None = None
 
 
 @dataclass
@@ -153,21 +154,24 @@ def _args(head: str) -> tuple[ArgDomain, ...]:
     return tuple(out)
 
 
-def default_form(head: str, args: tuple[ArgDomain, ...]) -> str:
+def default_form(head: str, args: tuple[ArgDomain, ...], *, mavp_periods: str = 'open') -> str:
     """``head`` with the required scalar arguments and fixture operands supplied."""
     last = max((i for i, a in enumerate(args) if a.required), default=-1)
     vals = [sample_value(a, 5) if a.required else '' for a in args[:last + 1]]
     form = f"{head}:{','.join(vals)}" if vals else head
     error = _error(form)
     if error.endswith(': series argument #1 is required'):
-        return form + '@close,open'
+        second = mavp_periods if head.lower() == 'mavp' else 'open'
+        return form + f'@close,{second}'
     if head.lower() == 'repeat' and error.endswith(': series argument #0 is required'):
         return form + '@(close > open)'
     return form
 
 
 def sample_value(domain: ArgDomain, hint: int) -> str:
-    """A deterministic in-domain token for ``domain`` steered by ``hint``."""
+    """A deterministic in-domain token from the fixture or caller's hint."""
+    if domain.fixture_hint is not None:
+        hint = domain.fixture_hint
     if domain.kind == 'int':
         lo, hi = int(domain.lo), int(domain.hi)
         return str(min(hi, max(lo, hint)))

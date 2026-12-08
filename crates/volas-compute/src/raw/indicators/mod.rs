@@ -8,14 +8,6 @@
 //! function is re-exported here, so callers keep using `indicators::<name>`
 //! regardless of which submodule owns it.
 
-
-/// Whether every input has the same length — the shape a multi-input kernel that reads
-/// its inputs unchecked requires; such a kernel gives an empty result otherwise.
-#[inline]
-pub(crate) fn same_len(inputs: &[&[f64]]) -> bool {
-    inputs.windows(2).all(|w| w[0].len() == w[1].len())
-}
-
 mod bands;
 mod candles;
 mod directional;

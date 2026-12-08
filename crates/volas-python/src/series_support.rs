@@ -6,6 +6,7 @@ use volas_core::column::selection::{Keep, Replacement, Selection, selection_peak
 use volas_core::materialization::MemoryBudget;
 use std::sync::Arc;
 
+use numpy::PyArrayDescrMethods;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PySlice, PyString};
@@ -487,35 +488,57 @@ pub(crate) fn select_output_bytes(
     }
 }
 
-/// Element-wise boolean logic -> bool Series (both operands coerced to bool).
-pub(crate) fn series_logical(s: &Series, other: &Bound<'_, PyAny>, op: BoolOp) -> PyResult<PySeries> {
-    let (rhs, cell) = if let Some(o) = borrowed::<PySeries>(other)? {
-        require_aligned(s.index(), o.inner.index())?;
-        (o.inner.data().clone(), false)
-    } else if let Some(values) = array_operand(s, other)? {
-        (values, false)
-    } else {
-        let scalar = CellScalar::of(other)?;
-        let truth = if scalar.is_na()? {
-            scalar.require_missing_operand_dtype(s.data().dtype())?;
-            // A missing scalar supplies the unknown truth value in Kleene logic.
-            None
-        } else if let Some(b) = scalar.bool_value() {
-            Some(b)
-        } else {
-            let unsupported = || PyTypeError::new_err("unsupported operand for a Series logical op");
-            let value = scalar.numeric_operand()?.ok_or_else(unsupported)?;
-            if let Some(integer) = crate::convert::index_integer(value)? {
-                Some(integer.is_truthy()?)
-            } else if let Some(x) = crate::cell_scalar::float_operand(value)? {
-                Some(x != 0.0)
-            } else {
-                return Err(unsupported());
-            }
+/// An integer or boolean scalar becomes one typed cell for a bitwise operation.
+fn bitwise_cell(other: &Bound<'_, PyAny>, lhs: &Column) -> PyResult<Column> {
+    lhs.require_bitwise_dtype().map_err(pyerr)?;
+    let scalar = CellScalar::of(other)?;
+    let dtype_error = || PyTypeError::new_err("bitwise operands require boolean or integer dtype");
+    if scalar.is_text() || scalar.is_instant() {
+        return Err(dtype_error());
+    }
+    if let Some(flag) = scalar.bool_value() {
+        return Ok(Column::bool(vec![flag]));
+    }
+    let value = scalar.value();
+    if let Some(integer) = crate::convert::index_integer(value)? {
+        use crate::array_like::{NumpyKind, numpy_dtype};
+        if numpy_dtype(value)?.is_some_and(|dtype| {
+            NumpyKind::of_dtype(&dtype) == NumpyKind::Signed && dtype.itemsize() == 4
+        }) {
+            return Ok(Column::i32(vec![integer.extract::<i32>()?]));
+        }
+        return match integer.extract::<i64>() {
+            Ok(integer) => Ok(Column::i64(vec![integer])),
+            // An arbitrarily large integer still supplies truth to a bool operand.
+            Err(_) if lhs.dtype() == DType::Bool => Ok(Column::bool(vec![integer.is_truthy()?])),
+            Err(err) => Err(err),
         };
-        (Column::bool_from_options([truth]), true)
+    }
+    if scalar.is_na()? {
+        scalar.require_missing_operand_dtype(lhs.dtype())?;
+        // The core recognizes a missing float cell as untyped, keeping the
+        // other operand's dtype.
+        return Ok(Column::f64(vec![f64::NAN]));
+    }
+    if value.get_type().hasattr("__float__")? {
+        return Err(dtype_error());
+    }
+    Err(PyTypeError::new_err("unsupported operand for a Series logical op"))
+}
+
+/// Element-wise bitwise operations over aligned columns or a single scalar cell.
+pub(crate) fn series_logical(s: &Series, other: &Bound<'_, PyAny>, op: BoolOp) -> PyResult<PySeries> {
+    let rhs = if let Some(o) = borrowed::<PySeries>(other)? {
+        require_aligned(s.index(), o.inner.index())?;
+        Rhs::Column(o.inner.data().clone())
+    } else if let Some(values) = array_operand(s, other)? {
+        Rhs::Column(values)
+    } else {
+        Rhs::Cell(bitwise_cell(other, s.data())?)
     };
-    let operand = if cell { Operand::Cell { cell: &rhs, reflected: false } } else { Operand::Column(&rhs) };
-    // Kleene three-valued logic, propagating volas.NA.
+    let operand = match &rhs {
+        Rhs::Column(column) => Operand::Column(column),
+        Rhs::Cell(cell) => Operand::Cell { cell, reflected: false },
+    };
     col_to_series(s, s.data().logical(operand, op).map_err(pyerr)?)
 }

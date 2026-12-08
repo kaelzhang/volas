@@ -2,7 +2,7 @@
 
 use volas_numeric::ieee::near_decay;
 use crate::guard::{Slide, state_after};
-use volas_numeric::scale::{ScalePower, ScaledState, wide_ema_seed};
+use volas_numeric::scale::{ScalePower, ScaledState};
 use volas_numeric::wide::Wide;
 use crate::raw::{kernels, smoothing};
 
@@ -53,7 +53,7 @@ fn ratios_from_cascades(single: &[f64], double: &[f64], scale: ScalePower) -> (V
 fn mass_index_wide(high: &[f64], low: &[f64]) -> (Vec<f64>, ScaledState<2>) {
     let ranges = high.iter().zip(low).map(|(&h, &l)| Wide::difference(h, l));
     let mut ratio = vec![f64::NAN; high.len()];
-    let Some((seed, values)) = wide_ema_seed(ranges, [EMA_PERIOD; 2], false) else {
+    let Some((seed, values)) = crate::raw::kernels::cascade_warmup_wide(ranges, [EMA_PERIOD; 2], false) else {
         return (ratio, ScaledState::plain([f64::NAN; 2]));
     };
     let mut stages = ScaledState::from_wide_decay(values);

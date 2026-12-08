@@ -253,8 +253,12 @@ pub(crate) fn rank(v: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
 
 /// What a NumPy dtype kind stores, read from the dtype alone and never from the value:
 /// the one classification of a dtype kind, shared by every cell, list, parameter,
-/// column, masked-array and input-budget reader before it reads a NumPy value.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// column, masked-array and input-budget reader before it reads a NumPy value. No
+/// reader looks at a kind character itself: what each kind materializes to — a volas
+/// dtype, a dtype its values decide, or a refusal — is [`Materializes::numpy`]'s.
+///
+/// [`Materializes::numpy`]: crate::materializes::Materializes::numpy
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NumpyKind {
     Bool,
     Signed,
@@ -263,8 +267,10 @@ pub(crate) enum NumpyKind {
     Complex,
     Instant,
     Duration,
-    /// Fixed-width Unicode (`U`) or variable-width `StringDType` (`T`).
-    Text,
+    /// Fixed-width Unicode (`U`): at most its item size of UTF-8 a cell.
+    FixedText,
+    /// Variable-width `StringDType` (`T`): its item size bounds no cell's text.
+    VarText,
     /// Byte strings (`S`) and void (`V`): raw bytes, which have no volas dtype.
     Binary,
     /// Python objects (`O`): the unboxed scalar decides.
@@ -284,7 +290,8 @@ impl NumpyKind {
             b'c' => Self::Complex,
             b'M' => Self::Instant,
             b'm' => Self::Duration,
-            b'U' | b'T' => Self::Text,
+            b'U' => Self::FixedText,
+            b'T' => Self::VarText,
             b'S' | b'V' => Self::Binary,
             b'O' => Self::Object,
             _ => Self::Other,
@@ -300,6 +307,11 @@ impl NumpyKind {
         matches!(self, Self::Signed | Self::Unsigned)
     }
 
+    /// Whether values of this kind are text: fixed-width Unicode or `StringDType`.
+    pub(crate) fn is_text(self) -> bool {
+        matches!(self, Self::FixedText | Self::VarText)
+    }
+
     /// Whether a 0-d array of this kind may hold a real parameter: a bool or a number,
     /// or an object whose unboxed scalar decides.
     pub(crate) fn is_real_candidate(self) -> bool {
@@ -307,16 +319,14 @@ impl NumpyKind {
     }
 
     /// The refusal of a kind no volas dtype holds (complex, timedelta, bytes), `None`
-    /// for every other kind. It is decided by the kind alone: every reader refuses
-    /// such a value before it reads the value or its mask, so a masked one is refused
-    /// as an unmasked one is, never read as a missing cell.
+    /// for every other kind — [`Materializes::numpy`]'s refusal, decided by the kind
+    /// alone: every reader refuses such a value before it reads the value or its mask,
+    /// so a masked one is refused exactly as an unmasked one is, never read as a
+    /// missing cell.
+    ///
+    /// [`Materializes::numpy`]: crate::materializes::Materializes::numpy
     pub(crate) fn no_dtype(self) -> Option<NoDType> {
-        match self {
-            Self::Complex => Some(NoDType::Complex),
-            Self::Duration => Some(NoDType::Timedelta),
-            Self::Binary => Some(NoDType::Binary("")),
-            _ => None,
-        }
+        crate::materializes::Materializes::refusal(self)
     }
 }
 
@@ -325,8 +335,8 @@ impl NumpyKind {
 pub(crate) enum NoDType {
     Complex,
     Timedelta,
-    /// Byte strings and void records, named with the reader's context (`"masked "`).
-    Binary(&'static str),
+    /// Byte strings and void records, masked or not.
+    Binary,
 }
 
 impl NoDType {
@@ -335,7 +345,7 @@ impl NoDType {
         match self {
             Self::Complex => crate::coerce::no_complex_dtype(),
             Self::Timedelta => crate::coerce::no_timedelta_dtype(),
-            Self::Binary(context) => crate::coerce::binary_numpy_dtype_error(context),
+            Self::Binary => crate::coerce::binary_numpy_dtype_error(),
         }
     }
 }

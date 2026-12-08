@@ -2,7 +2,7 @@
 
 use volas_numeric::ieee::near_decay;
 use std::num::NonZeroUsize;
-use volas_numeric::scale::{ScalePower, ScaledState, wide_ema_seed};
+use volas_numeric::scale::{ScalePower, ScaledState};
 use volas_numeric::wide::Wide;
 use crate::raw::kernels;
 use super::roc_internal_value;
@@ -33,13 +33,13 @@ pub fn trix_final_state(close: &[f64], period: usize) -> Option<Vec<f64>> {
 fn seed_trix(close: &[f64], period: usize) -> Option<(usize, Trix, NonZeroUsize)> {
     let period = NonZeroUsize::new(period)?;
     let k = crate::raw::smoothing::ema_k(period.get());
-    let (row, ema) = kernels::cascade_warmup::<3>(close, period.get(), false, |prev, x| {
+    let (row, ema) = kernels::cascade_warmup_f64::<3>(close, period.get(), false, |prev, x| {
         crate::raw::smoothing::ema(prev, x, k)
     })?;
     if period.get() == 1 || !close[..=row].iter().chain(&ema).copied().any(near_decay) {
         return Some((row, Trix { ema, scale: ScalePower::PLAIN }, period));
     }
-    let (row, values) = wide_ema_seed(close.iter().copied().map(Wide::of), [period.get(); 3], false)?;
+    let (row, values) = crate::raw::kernels::cascade_warmup_wide(close.iter().copied().map(Wide::of), [period.get(); 3], false)?;
     let state = ScaledState::from_wide_decay(values);
     Some((row, Trix { ema: state.words(), scale: state.scale() }, period))
 }

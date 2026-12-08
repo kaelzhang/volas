@@ -23,19 +23,15 @@ fn swma_averages_four_finite_prices_even_when_doubling_overflows() {
 
 #[test]
 fn intraday_intensity_recovers_flow_when_the_close_location_quotient_overflows() {
-    use volas_core::missing::InputFact;
-
     let high = [f64::MIN_POSITIVE];
     let low = [0.0];
     let close = [2f64.powi(20)];
-    for fact in [None, Some(InputFact::Finite), Some(InputFact::Bounded)] {
-        for (volume, want) in [(2f64.powi(-20), 2f64.powi(1023)), (-2f64.powi(-20), -2f64.powi(1023)), (0.0, 0.0), (1.0, f64::INFINITY)] {
-            assert_eq!(ind::iii_with(&high, &low, &close, &[volume], fact), [want], "{fact:?}, {volume}");
-        }
-        // Both dividing the close location and dividing the volume overflow.
-        // Their product is still normal before division.
-        assert_eq!(ind::iii_with(&[f64::from_bits(1)], &low, &[2f64.powi(-40)], &[2f64.powi(-40)], fact), [2f64.powi(995)]);
+    for (volume, want) in [(2f64.powi(-20), 2f64.powi(1023)), (-2f64.powi(-20), -2f64.powi(1023)), (0.0, 0.0), (1.0, f64::INFINITY)] {
+        assert_eq!(ind::iii(&high, &low, &close, &[volume]), [want], "{volume}");
     }
+    // Both dividing the close location and dividing the volume overflow.
+    // Their product is still normal before division.
+    assert_eq!(ind::iii(&[f64::from_bits(1)], &low, &[2f64.powi(-40)], &[2f64.powi(-40)]), [2f64.powi(995)]);
     // The unfitted close location overflows too. The positive range still
     // needs its original subnormal bits, so restore only the location's scale.
     assert_eq!(ind::iii(&[f64::from_bits(2)], &low, &[2f64.powi(1023)], &[f64::from_bits(1)]), [2f64.powi(1023)]);
@@ -47,18 +43,14 @@ fn intraday_intensity_recovers_flow_when_the_close_location_quotient_overflows()
     volumes[1] = 0.0;
     let mut expected = [2f64.powi(1023); 11];
     expected[1] = 0.0;
-    assert_eq!(ind::iii_with(&[high[0]; 11], &[0.0; 11], &[close[0]; 11], &volumes, Some(InputFact::Bounded)), expected);
+    assert_eq!(ind::iii(&[high[0]; 11], &[0.0; 11], &[close[0]; 11], &volumes), expected);
 }
 
 #[test]
 fn close_location_flows_keep_their_subnormal_price_differences() {
-    use volas_core::missing::InputFact;
-
     let tiny = f64::from_bits(1);
     let [high, low, close, volume] = [[4.0 * tiny], [0.0], [tiny], [1.0]];
-    for fact in [None, Some(InputFact::Finite), Some(InputFact::Bounded)] {
-        assert_eq!(ind::iii_with(&high, &low, &close, &volume, fact), [-0.5], "{fact:?}");
-    }
+    assert_eq!(ind::iii(&high, &low, &close, &volume), [-0.5]);
     assert_eq!(ind::ad(&high, &low, &close, &volume), [-0.5]);
     assert_eq!(ind::cmf(&high, &low, &close, &volume, 1, 0), [-0.5]);
 }

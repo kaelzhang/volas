@@ -69,6 +69,14 @@ impl FiniteMeanRecovery {
         }))
     }
 
+    /// Reuse a triangular average's admitted buffers for a disjoint input window.
+    pub(super) fn reset_trima(&mut self) {
+        self.input.reset();
+        if let Some(outer) = &mut self.outer {
+            outer.reset();
+        }
+    }
+
     /// Push the next intermediate. Only infinite values read the scaled word.
     pub fn push(&mut self, plain: f64, scaled: f64, shift: i32) -> Option<Wide> {
         self.try_push(plain, scaled, shift).ok().flatten()

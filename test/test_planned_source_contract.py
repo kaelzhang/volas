@@ -21,6 +21,7 @@ and is refused when its column is built, so a pricing regression fails by that r
 
 import pytest
 
+from test.input_admission_fixtures import UNREADABLE
 from test.test_frame_budget_bounds_built_bytes import N, outcome, run_probe
 from test.test_frame_build_follows_plan import BYTES, COMPLEX, TIMEDELTA
 from test.test_string_materialization_admission import _host_memory_bytes
@@ -194,11 +195,11 @@ CONTRACT_CHANGES = {
                   rewritten('Python list', text_bytes(1), text_bytes(2))),
     # a pandas object of a NumPy dtype is an array-like of that dtype
     'pandas-numpy-type': (OTHER_SERIES + 'col = pd.Series(np.arange(n, dtype=float))\ndef change(): col.__class__ = Other',
-                          typed('array-like')),
+                          typed('pandas Series')),
     'pandas-numpy-dtype': (swapped('pd.Series(np.arange(n, dtype=float))', 'pd.Series(np.arange(n))'),
-                           retyped('array-like')),
+                           retyped('pandas Series')),
     'pandas-numpy-rows': (swapped('pd.Series(np.arange(n, dtype=float))', 'pd.Series(np.arange(n + 1, dtype=float))'),
-                          grown('array-like')),
+                          grown('pandas Series')),
     # a pandas extension array read by `to_numpy()`
     'pandas-categorical-type': (OTHER_SERIES + 'col = pd.Series(pd.Categorical(["a"] * n))\n'
                                 'def change(): col.__class__ = Other', typed('pandas Series')),
@@ -239,8 +240,6 @@ CONTRACT_CHANGES = {
                                     'pd.Series(["a"] * n, dtype="string[python]")'), retyped('pandas Series')),
     'pandas-string-rows': (swapped('pd.Series(["a"] * n, dtype="string[pyarrow]")',
                                    'pd.Series(["a"] * (n + 1), dtype="string[pyarrow]")'), grown('pandas Series')),
-    'pandas-string-text': ('col = pd.Series(["a"] * n, dtype="string[python]")\ndef change(): col.iloc[:] = "bb"',
-                           rewritten('pandas Series', text_bytes(1), text_bytes(2))),
 }
 
 
@@ -250,6 +249,12 @@ def test_a_contract_field_changed_between_plan_and_build_is_refused(change):
     between its plan and its build is refused before its column is allocated."""
     setup, refused = CONTRACT_CHANGES[change]
     assert outcome(setup) == refused
+
+
+def test_nullable_pandas_text_is_priced_from_the_build_values():
+    setup = 'col = pd.Series(["a"] * n, dtype="string[python]")\ndef change(): col.iloc[:] = "bb"'
+    result = outcome(setup, after='print(df["a"].to_list())')
+    assert result == "built 6 {'a': 'str'}\n['bb', 'bb', 'bb', 'bb', 'bb', 'bb']"
 
 
 def test_an_unchanged_source_of_every_kind_is_built():
@@ -297,19 +302,6 @@ def test_a_sequence_yielding_fewer_rows_than_it_declared_is_refused(build):
 
 
 # -- the layouts pandas' to_numpy() may produce for an extension dtype price it --------------------
-
-UNREADABLE = '''
-class Unreadable:
-    """A float64 array-like of `rows` rows priced at eight bytes a row, refused (nothing
-    allocated: no sequence of values) when its column is built — a filler leaving the
-    frame `spare` bytes."""
-    dtype = np.dtype("float64")
-    ndim = 1
-    def __init__(self, rows):
-        self.rows = rows
-    def __len__(self):
-        return self.rows
-'''
 
 PRECISION = r'''
 import numpy as np, pandas as pd, pyarrow as pa, volas
@@ -604,13 +596,12 @@ def test_an_interval_column_is_refused_from_its_dtype_before_any_conversion(subt
 
 # -- a frame's dtype= cast is admitted with the frame, before its first column is built ---------
 
-@pytest.mark.parametrize(('dtype', 'share'), [('str', 40), ('int64', 20)])
+@pytest.mark.parametrize(('dtype', 'share'), [('str', 40), ('int64', 16)])
 def test_a_frame_its_cast_cannot_hold_is_refused_before_its_first_column_is_built(dtype, share):
-    # a filler of a fifth (a str cast) or two fifths (an int64 cast: float64 values
-    # read once more meanwhile) of the host's memory: its cast to `dtype` cannot be held
-    # beside it, refused with the frame — its filler, refused when built, never is
+    # Both casts must fit beside the input. An f64 -> i64 cast reads the f64
+    # buffer in place, so the two resident buffers alone need 16 bytes per row.
     setup = f'host = {_host_memory_bytes()}\n' + UNREADABLE + 'def change(): pass'
-    refused = outcome(setup, f'volas.DataFrame({{"f": Unreadable(host // {share})}}, dtype="{dtype}")')
+    refused = outcome(setup, f'volas.DataFrame({{"f": Unreadable(host // {share} + 1)}}, dtype="{dtype}")')
     assert refused.startswith('MemoryError: cannot reserve '), refused
 
 

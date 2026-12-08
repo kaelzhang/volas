@@ -71,7 +71,7 @@ fn a_cast_priced_before_its_column_is_built_needs_no_less_than_once_it_is() {
         for target in DType::ALL {
             let cast = plan_column_op(&col, ColumnOp::Astype(target));
             for dtype in [Some(col.dtype()), None] {
-                let unbuilt = plan_astype_unbuilt(dtype, col.len(), target);
+                let unbuilt = plan_astype_unbuilt(dtype, col.len(), target, None);
                 let at = format!("{} -> {target} priced as {dtype:?}", col.dtype());
                 assert!(unbuilt.persistent_bytes() >= cast.persistent_bytes(), "{at}");
                 assert!(unbuilt.transient_bytes() >= cast.transient_bytes(), "{at}");
@@ -87,12 +87,12 @@ fn a_frame_cast_priced_before_its_columns_are_built_needs_no_less_than_once_they
         let targets: Vec<(usize, CastTarget)> = (0..cols.len()).map(|pos| (pos, CastTarget::DType(target))).collect();
         let cast = ColumnOpPlan::for_astype(&cols, &targets, 100, "cast frame bytes");
         for known in [true, false] {
-            let unbuilt: Vec<_> = cols.iter().map(|col| (known.then(|| col.dtype()), col.len())).collect();
+            let unbuilt: Vec<_> = cols.iter().map(|col| (known.then(|| col.dtype()), col.len(), None)).collect();
             let priced = ColumnOpPlan::for_astype_unbuilt(&unbuilt, target, 100, "frame input bytes");
             assert!(priced.peak_bytes() >= cast.peak_bytes(), "{target} known={known}");
         }
     }
     // a cast that keeps every column's dtype needs nothing past what stays live
-    assert_eq!(ColumnOpPlan::for_astype_unbuilt(&[(Some(DType::F64), 9)], DType::F64, 5, "r").peak_bytes(), 5);
+    assert_eq!(ColumnOpPlan::for_astype_unbuilt(&[(Some(DType::F64), 9, None)], DType::F64, 5, "r").peak_bytes(), 5);
     assert_eq!(ColumnOpPlan::for_astype_unbuilt(&[], DType::Utf8, 0, "r").peak_bytes(), 0);
 }

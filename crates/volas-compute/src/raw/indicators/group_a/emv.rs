@@ -20,32 +20,47 @@ pub fn emv_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], volume: &[
 /// Batch pass using the caller’s numeric input fact.
 #[allow(clippy::too_many_arguments)]
 pub fn emv_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[f64], volume: &[f64], n: usize, origin: usize, fact: Option<volas_core::missing::InputFact>, states: &mut S) -> Vec<f64> {
-    if !crate::raw::indicators::same_len(&[high, low, volume]) { return Vec::new(); }
-    let (terms, finite) = if fact == Some(InputFact::WithinBand) {
-        emv_bounded_terms(high, low, volume)
+    if !crate::missing::same_len(&[high, low, volume]) { return Vec::new(); }
+    let live = states.resident_bytes();
+    let Some(mut terms) = crate::pass::scratch::<f64>(states, high.len(), live) else { return Vec::new(); };
+    let finite = if fact == Some(InputFact::WithinBand) {
+        emv_bounded_terms(high, low, volume, &mut terms)
     } else {
-        emv_terms_with_recovery(high, low, volume)
+        emv_terms_with_recovery(high, low, volume, &mut terms)
     };
-    let mut out = kernels::sma_internal_pass(&terms, n, origin, states);
+    let mut out = states.with_resident(terms.capacity() as u128 * 8, |states| {
+        kernels::sma_internal_pass(&terms, n, origin, states)
+    });
+    drop(terms);
     if !finite && n != 0 {
         volas_numeric::algebra::settle(&mut out, n - 1, |row| emv_window_wide(high, low, volume, row, n));
     }
     out
 }
 
+/// The per-bar ease-of-movement terms and the smoothed output.
+#[doc(hidden)]
+pub fn emv_workset(rows: usize) -> crate::raw::KernelWorkset {
+    crate::raw::KernelWorkset::with_scratch::<f64>(rows, rows)
+}
+
+#[doc(hidden)]
+pub const EMV_STATE_WORDS: usize = kernels::SMA_STATE;
+
 const VOLUME_SCALE: f64 = 100_000_000.0;
 
 /// With a range proof the midpoint difference, range and nonzero box fit.
 #[inline(never)]
-fn emv_bounded_terms(high: &[f64], low: &[f64], volume: &[f64]) -> (Vec<f64>, bool) {
+fn emv_bounded_terms(high: &[f64], low: &[f64], volume: &[f64], out: &mut Vec<f64>) -> bool {
     use volas_numeric::ieee::two_sum;
     let len = high.len();
-    if len < 2 { return (vec![f64::NAN; len], true); }
+    out.resize(len.min(1), f64::NAN);
+    if len < 2 { return true; }
     let low = &low[..len];
     let volume = &volume[..len];
     let mut previous = two_sum(high[0], low[0]);
     let mut witness = crate::missing::Finiteness::default();
-    let out = volas_numeric::algebra::compose_rows(len, 1, |i| {
+    out.extend((1..len).map(|i| {
         let current = two_sum(high[i], low[i]);
         let distance = midpoint_diff_from_pairs::<true>(current, previous, high[i], low[i], high[i - 1], low[i - 1]);
         let ratio = (volume[i] / VOLUME_SCALE) / (high[i] - low[i]);
@@ -53,20 +68,21 @@ fn emv_bounded_terms(high: &[f64], low: &[f64], volume: &[f64]) -> (Vec<f64>, bo
         witness.record(value);
         previous = current;
         value
-    });
-    (out, witness.all_finite())
+    }));
+    witness.all_finite()
 }
 
 #[cold]
 #[inline(never)]
-fn emv_terms_with_recovery(high: &[f64], low: &[f64], volume: &[f64]) -> (Vec<f64>, bool) {
+fn emv_terms_with_recovery(high: &[f64], low: &[f64], volume: &[f64], terms: &mut Vec<f64>) -> bool {
     let mut witness = crate::missing::Finiteness::default();
-    let terms = volas_numeric::algebra::compose_rows(high.len(), 1, |i| {
+    terms.resize(high.len().min(1), f64::NAN);
+    terms.extend((1..high.len()).map(|i| {
         let value = emv_term(high, low, volume, i);
         witness.record(value);
         value
-    });
-    (terms, witness.all_finite())
+    }));
+    witness.all_finite()
 }
 
 #[inline]
@@ -172,7 +188,7 @@ fn emv_wide(bar: [f64; 5], distance: f64, resolved: bool, scaled_volume: f64, bo
 /// [`emv`]'s state after the rows: its SMA's.
 pub fn emv_state(high: &[f64], low: &[f64], volume: &[f64], n: usize, origin: usize) -> Option<Vec<f64>> {
     if n == 0 { return None; }
-    if !crate::raw::indicators::same_len(&[high, low, volume]) { return None; }
+    if !crate::missing::same_len(&[high, low, volume]) { return None; }
     state_after(Slide::<1>::initial(origin), high.len(), |row, prev, next| {
         emv_step(high, low, volume, n, row, prev, next)
     })
@@ -189,7 +205,7 @@ pub fn emv_step(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if !crate::raw::indicators::same_len(&[high, low, volume]) { return None; }
+    if !crate::missing::same_len(&[high, low, volume]) { return None; }
     if row >= high.len() {
         return None;
     }

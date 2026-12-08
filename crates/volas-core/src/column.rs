@@ -168,6 +168,8 @@ pub use view::ColumnView;
 mod build;
 mod cast;
 pub use cast::{CastTarget, LosslessCast};
+mod text_price;
+pub use text_price::{text_cast_price, TextCastCell, TextCastPrice};
 mod fold;
 pub use fold::CombineOp;
 mod ops;

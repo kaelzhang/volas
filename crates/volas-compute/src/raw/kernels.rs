@@ -15,12 +15,12 @@ use std::num::NonZeroUsize;
 use volas_numeric::exact::shift_row;
 use crate::guard::{Order, Slide, Window};
 use crate::missing;
-use volas_numeric::wide::Wide;
+use volas_numeric::wide::{Wide, WideSum};
 use crate::raw::smoothing;
 
 mod sma;
 pub use sma::{sma, sma_pass};
-pub(crate) use sma::{sma_append_zero_state, sma_internal_pair, sma_internal_slid_pass, sma_row, sma_slid_pass, sma_step, sma_internal, sma_internal_pass, sma_internal_step, SMA_STATE};
+pub(crate) use sma::{sma_internal_pair, sma_internal_slid_pass, sma_row, sma_slid_pass, sma_step, sma_internal, sma_internal_pass, sma_internal_step, SMA_STATE};
 
 /// The seed of an SMA-seeded smoother over `data` (TA-Lib's EMA / Wilder shape): the row
 /// of its `period`-th present (non-NaN) value and the mean of the first `period` present
@@ -210,72 +210,113 @@ pub fn ema_seeded(data: &[f64], period: usize) -> Vec<f64> {
     sma_seeded(data, period, ema_step(period))
 }
 
-/// The warm-up of `S` SMA-seeded smoothers in cascade — each stage's input is the
-/// previous stage's output; stage `j` SMA-seeds over the first `period` present values it
-/// sees (its predecessor's, from that one's seed), stepped with `step`. Returns
-/// the first row at which all `S` stages are seeded, or `None` if any seed is
-/// incomplete. On complete input the stages seed `S·(period−1)` rows after the
-/// leading NaN prefix. The one warm-up of every cascade — TRIX,
-/// DEMA, TEMA, T3 — and of their captured states.
-pub(crate) fn cascade_warmup<const S: usize>(
-    data: &[f64],
-    period: usize,
-    bounded: bool,
-    step: impl Fn(f64, f64) -> f64,
-) -> Option<(usize, [f64; S])> {
-    let n = data.len();
-    if period == 0 || S == 0 {
+/// Traverse the SMA-seeded stages once, passing each stage's current value to
+/// the next one. The seed precision and the smoother's step are supplied by
+/// the caller. A missing input delays an unseeded stage.
+#[inline]
+fn cascade_warmup<const S: usize, V: Copy, A: Default>(
+    values: impl IntoIterator<Item = V>,
+    periods: [usize; S],
+    zero: V,
+    missing: impl Fn(V) -> bool,
+    seed: impl Fn(&mut A, V, usize, bool) -> V,
+    step: impl Fn(usize, V, V) -> V,
+) -> Option<(usize, [V; S])> {
+    if S == 0 || periods.contains(&0) {
         return None;
     }
-    let start = if bounded { 0 } else { data.iter().position(|x| !x.is_nan()).unwrap_or(n) };
-    // a lookback past `usize` is past every row
-    let lookback = (period - 1).checked_mul(S)?.checked_add(start)?;
-    if lookback >= n {
-        return None;
-    }
-    let mut e = [0.0f64; S];
-    let mut acc = [0.0f64; S];
-    let mut wide: [Option<Wide>; S] = [None; S];
-    let mut cnt = [0usize; S];
-    let mut seeded = [false; S];
-    let mut seed_row = |raw| {
-        let mut x = raw;
-        for s in 0..S {
-            if seeded[s] {
-                e[s] = step(e[s], x);
-                x = e[s];
-            } else if !x.is_nan() {
-                if let Some(sum) = wide[s] {
-                    wide[s] = Some(sum + Wide::of(x));
-                } else {
-                    let next = acc[s] + x;
-                    if !bounded && !next.is_finite() {
-                        wide[s] = Some(Wide::of(acc[s]) + Wide::of(x));
-                    }
-                    acc[s] = next;
-                }
-                cnt[s] += 1;
-                if cnt[s] == period {
-                    let divisor = period as f64;
-                    e[s] = wide[s].map_or(acc[s] / divisor, |sum| (sum / Wide::of(divisor)).value());
-                    seeded[s] = true;
-                    x = e[s];
-                } else {
-                    x = f64::NAN;
-                }
+    let mut stages = [zero; S];
+    let mut sums: [A; S] = std::array::from_fn(|_| A::default());
+    let mut count = [0; S];
+    for (row, mut x) in values.into_iter().enumerate() {
+        for i in 0..S {
+            let period = periods[i];
+            if count[i] == period {
+                stages[i] = step(i, stages[i], x);
             } else {
-                x = f64::NAN;
+                if missing(x) {
+                    break;
+                }
+                count[i] += 1;
+                stages[i] = seed(&mut sums[i], x, period, count[i] == period);
+                if count[i] != period {
+                    break;
+                }
             }
+            x = stages[i];
         }
-        seeded[S - 1]
-    };
-    let seeded_at_lookback = data[start..=lookback].iter().copied().fold(false, |_, raw| seed_row(raw));
-    let end = if seeded_at_lookback {
-        lookback
-    } else {
-        lookback + 1 + data[lookback + 1..].iter().copied().position(seed_row)?
-    };
-    Some((end, e))
+        if count[S - 1] == periods[S - 1] {
+            return Some((row, stages));
+        }
+    }
+    None
+}
+
+/// Warm up equal-period stages with the ordinary row-order floating-point
+/// sum. An overflow switches that seed to wide arithmetic.
+pub(crate) fn cascade_warmup_f64<const S: usize>(
+    data: &[f64], period: usize, bounded: bool, step: impl Fn(f64, f64) -> f64,
+) -> Option<(usize, [f64; S])> {
+    let start = if bounded { 0 } else { data.iter().position(|x| !x.is_nan())? };
+    let lookback = period.checked_sub(1)?.checked_mul(S)?.checked_add(start)?;
+    if lookback >= data.len() {
+        return None;
+    }
+    let (row, stages) = cascade_warmup(
+        data[start..].iter().copied(), [period; S], 0.0, f64::is_nan,
+        |(sum, wide): &mut (f64, Option<Wide>), x, period, ready| {
+            let next = *sum + x;
+            if let Some(wide) = wide {
+                *wide = *wide + Wide::of(x);
+            } else if !bounded && !next.is_finite() {
+                *wide = Some(Wide::of(*sum) + Wide::of(x));
+            }
+            *sum = next;
+            if ready {
+                let divisor = period as f64;
+                wide.map_or(*sum / divisor, |sum| (sum / Wide::of(divisor)).value())
+            } else {
+                0.0
+            }
+        },
+        |_, previous, x| step(previous, x),
+    )?;
+    Some((start + row, stages))
+}
+
+/// Warm up stages without projecting the carried values into float64.
+/// Retain an exact seed sum through cancellation.
+#[cold]
+pub(crate) fn cascade_warmup_wide<const S: usize>(
+    values: impl IntoIterator<Item = Wide>, periods: [usize; S], weighted: bool,
+) -> Option<(usize, [Wide; S])> {
+    let factors = periods.map(smoothing::ema_k);
+    cascade_warmup(
+        values, periods, Wide::of(0.0), Wide::is_nan,
+        |(sum, exact): &mut (Wide, WideSum), x, period, ready| {
+            *sum = *sum + x;
+            if x.is_finite() {
+                exact.add(x);
+            }
+            if ready && sum.is_zero() {
+                exact.mean(period)
+            } else if ready {
+                *sum / period as f64
+            } else {
+                Wide::of(0.0)
+            }
+        },
+        |i, previous, x| {
+            let k = factors[i];
+            if k == 1.0 {
+                x + Wide::of(0.0)
+            } else if weighted {
+                x * k + previous * (1.0 - k)
+            } else {
+                (x - previous) * k + previous
+            }
+        },
+    )
 }
 
 /// Advance an `S`-deep cascade one bar from the carried stage vector `e`, each stage
@@ -297,7 +338,7 @@ pub(crate) fn cascade_final<const S: usize>(
     period: usize,
     step: impl Fn(f64, f64) -> f64 + Copy,
 ) -> Option<[f64; S]> {
-    let (lookback, mut e) = cascade_warmup::<S>(data, period, false, step)?;
+    let (lookback, mut e) = cascade_warmup_f64::<S>(data, period, false, step)?;
     for &x in &data[lookback + 1..] {
         cascade_step(&mut e, x, step);
     }
@@ -323,7 +364,7 @@ pub(crate) fn ema_cascade_with_state<const S: usize>(data: &[f64], period: usize
     let mut out = vec![f64::NAN; n];
     let k = smoothing::ema_k(period);
     let step = |prev: f64, x: f64| smoothing::ema(prev, x, k);
-    let Some((lookback, mut e)) = cascade_warmup::<S>(data, period, false, step) else {
+    let Some((lookback, mut e)) = cascade_warmup_f64::<S>(data, period, false, step) else {
         return (out, None);
     };
     out[lookback] = e[S - 1];
@@ -536,6 +577,25 @@ pub fn rolling_max(data: &[f64], period: usize) -> Vec<f64> {
 /// The length of [`mean_std_row`]'s resumable state: the [`Slide`] of `[Σx, Σ(x − K)²]`.
 pub(crate) const MEAN_STD_STATE: usize = Slide::<2>::STATE;
 
+/// Length of the trailing run of equal finite values, capped at the window.
+#[inline(always)]
+pub(crate) fn flat_run_length(data: &[f64], row: usize, previous: usize, period: usize) -> usize {
+    #[cfg(test)]
+    volas_numeric::exact::work::count_statistic_work(1);
+    let value = data[row];
+    if !value.is_finite() {
+        0
+    } else if previous != 0 && row > 0 && {
+        #[cfg(test)]
+        volas_numeric::exact::work::count_statistic_work(1);
+        value.to_bits() == data[row - 1].to_bits()
+    } {
+        previous.saturating_add(1).min(period)
+    } else {
+        1
+    }
+}
+
 volas_numeric::fma_dispatch! {
 /// The window statistics of [`rolling_mean_std`] at row `i` of `data`, resumed from
 /// `slide` (`[Σx, Σ(x − K)²]` over the window's finite rows, `K` the value at the
@@ -546,6 +606,7 @@ pub(crate) fn mean_std_row(
     period: usize,
     ddof: usize,
     i: usize,
+    flat: bool,
     term: impl Fn(usize) -> f64,
 ) -> (f64, f64) {
     let p = period as f64;
@@ -556,10 +617,12 @@ pub(crate) fn mean_std_row(
         (volas_numeric::exact::shifted_terms(x, k), !crate::missing::is_missing(x))
     }) {
         Window::Partial => (f64::NAN, f64::NAN),
+        Window::Sums(_) if flat => (term(i), 0.0),
         Window::Sums(sums) => dispersion::mean_std_of_sums(&sums, k, p, denom, |mean, c| {
             let run = &mut volas_numeric::window::FlatRun::default();
             dispersion::Doubted { term: &term, i, period, k, denom, run }.mean_std(&sums[0], mean, c)
         }),
+        Window::Bad if flat => (term(i), 0.0),
         Window::Bad => dispersion::window_mean_std_of((i + 1 - period..=i).map(&term), k, p, denom),
     }
 }

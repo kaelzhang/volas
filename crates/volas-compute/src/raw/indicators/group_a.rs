@@ -162,13 +162,19 @@ fn dpo_row(
         Window::Partial | Window::Bad => f64::NAN,
         Window::Sums([sum]) if row >= shift => {
             let value = close[row - shift];
-            volas_numeric::algebra::value_minus_window_mean(value, &sum, n, || {
+            let mut exact = || {
                 if !value.is_finite() {
                     return f64::NAN;
                 }
                 let wide = dpo_wide_sum(wide, close, n, row);
                 volas_numeric::algebra::value_minus_mean(value, wide.sum(0).unwrap(), n)
-            })
+            };
+            if value.abs() <= f64::MIN_POSITIVE && sum.value() != 0.0
+                && sum.value().abs() / n as f64 <= f64::MIN_POSITIVE
+            {
+                return exact();
+            }
+            volas_numeric::algebra::value_minus_window_mean(value, &sum, n, exact)
         }
         Window::Sums(_) => f64::NAN,
     }
@@ -233,57 +239,129 @@ pub fn cmf(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], n: usize, o
 
 /// Batch computation with terminal-state publication.
 pub fn cmf_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], n: usize, origin: usize, states: &mut S) -> Vec<f64> {
-    cmf_pass_with(high, low, close, volume, n, origin, false, states)
-}
-
-/// Batch pass using the caller's remembered all-finite input fact.
-#[allow(clippy::too_many_arguments)]
-pub fn cmf_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], n: usize, origin: usize, _complete: bool, states: &mut S) -> Vec<f64> {
-    if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return Vec::new(); }
+    if !crate::missing::same_len(&[high, low, close, volume]) { return Vec::new(); }
     let bars = [high, low, close, volume];
-    let mfv: Vec<_> = (0..close.len()).map(|i| mfv(high, low, close, volume, i)).collect();
-    let (mut a, mut b) = (states.child(), states.child());
+    let rows = close.len();
+    let live = states.resident_bytes();
+    let Some(mut flow) = crate::pass::scratch::<f64>(states, rows, live) else { return Vec::new(); };
+    flow.extend((0..rows).map(|i| mfv(high, low, close, volume, i)));
+    let flow_bytes = flow.capacity() as u128 * 8;
+    let mut b = states.with_resident(live + flow_bytes, |states| states.child());
     let (sum_vol, volume_finite) = super::sum_source_pass_with_finiteness(volume, n, origin, &mut b);
-    let (sum_mfv, flow_finite) = super::sum_internal_pass_with_finiteness(&mfv, n, origin, &mut a);
-    states.compose(close.len(), &[&a, &b], 0, |_, _| {});
-    let mut wide = None;
-    let mut doubtful_row = None;
-    (0..close.len()).map(|i| {
-        if super::volume::money_flow_needs_recovery(bars.map(|col| col[i])) {
-            doubtful_row = Some(i);
+    if sum_vol.len() != rows { states.adopt_errors(&[&b]); return Vec::new(); }
+    let volume_bytes = sum_vol.capacity() as u128 * 8;
+    let mut a = states.with_resident(live + flow_bytes + volume_bytes.max(b.resident_bytes()), |states| states.child());
+    let (mut sum_mfv, flow_finite) = super::sum_internal_pass_with_finiteness(&flow, n, origin, &mut a);
+    drop(flow);
+    if sum_mfv.len() != rows { states.adopt_errors(&[&a, &b]); return Vec::new(); }
+    let captured = std::cell::Cell::new((0, 0));
+    states.compose(close.len(), &[&a, &b], 1, |end, out| {
+        let (scanned, mut horizon) = captured.get();
+        // Composition visits available marks and terminals in row order.
+        for row in scanned..end {
+            horizon = cmf_recovery_horizon(bars, n, row, horizon);
         }
-        let value = sum_mfv[i] / sum_vol[i];
-        if n > 0 && i + 1 >= n && (doubtful_row.is_some_and(|j| i - j < n)
-            || (!volume_finite && sum_vol[i].is_infinite())
-            || (!flow_finite && sum_mfv[i].is_infinite()))
+        captured.set((end, horizon));
+        out.push(horizon as f64);
+    });
+    drop((a, b));
+    let live = sum_mfv.capacity() as u128 * 8 + volume_bytes + states.resident_bytes();
+    let mut wide = None;
+    let mut horizon = 0;
+    for (i, (flow, vol)) in sum_mfv.iter_mut().zip(sum_vol).enumerate() {
+        horizon = cmf_recovery_horizon(bars, n, i, horizon);
+        let value = *flow / vol;
+        *flow = if n > 0 && i + 1 >= n && (horizon != 0
+            || (!volume_finite && vol.is_infinite())
+            || (!flow_finite && flow.is_infinite()))
         {
-            cmf_wide(bars, n, i, value, &mut wide)
+            match cmf_wide(bars, n, i, value, &mut wide, live) {
+                Ok(value) => value,
+                Err(error) => {
+                    states.allocation_failed(error);
+                    return Vec::new();
+                }
+            }
         } else {
             value
-        }
-    }).collect()
+        };
+    }
+    sum_mfv
+}
+
+/// Money-flow terms, volume sums and the flow sums reused as the output.
+#[doc(hidden)]
+pub fn cmf_workset(rows: usize) -> crate::raw::KernelWorkset {
+    crate::raw::KernelWorkset::with_scratch::<f64>(rows, rows.saturating_mul(2))
+}
+
+/// At the kernel peak, the result and two scratch columns coexist with both
+/// component snapshots and the initial parent arena. Composition drops the
+/// money-flow terms before the parent arena reaches its final capacity.
+#[doc(hidden)]
+pub fn cmf_capture_layout(rows: usize, marks: usize) -> crate::pass::KernelCaptureLayout {
+    use crate::pass::{KernelCaptureLayout, KernelPoints};
+    let workset = cmf_workset(rows);
+    let (arena, composition) = KernelPoints::reserved_capture_bytes(marks, CMF_STATE_WORDS);
+    let (child_arena, child_growth) = crate::pass::capture_arena_bytes(marks, super::SUM_STATE);
+    let word = size_of::<f64>() as u128;
+    let mark_copies = 2 * marks as u128 * size_of::<usize>() as u128;
+    let child_endpoints = 4 * super::SUM_STATE as u128 * word;
+    let parent_endpoints = 2 * CMF_STATE_WORDS as u128 * word;
+    let children = child_arena + child_growth + child_endpoints + mark_copies;
+    let before_compose = workset.peak_bytes + children + arena;
+    let composing = 2 * workset.retained_bytes + children + composition + parent_endpoints
+        + 2 * size_of::<crate::pass::KernelCursor<'_>>() as u128;
+    KernelCaptureLayout {
+        kernel_words: CMF_STATE_WORDS,
+        retained_bytes: workset.retained_bytes + arena + parent_endpoints,
+        peak_bytes: before_compose.max(composing),
+    }
+}
+
+#[inline]
+fn cmf_recovery_horizon(bars: [&[f64]; 4], n: usize, row: usize, previous: usize) -> usize {
+    #[cfg(test)]
+    volas_numeric::exact::work::count_statistic_work(1);
+    if super::volume::money_flow_needs_recovery(bars.map(|column| column[row])) {
+        n
+    } else {
+        previous.saturating_sub(1)
+    }
 }
 
 #[cold]
 #[inline(never)]
 fn cmf_wide(
     [high, low, close, volume]: [&[f64]; 4], n: usize, i: usize, value: f64,
-    wide: &mut Option<(SlidingQuotientSum<false>, SlidingWideSum)>,
-) -> f64 {
+    wide: &mut Option<(SlidingQuotientSum<false>, SlidingWideSum)>, live: u128,
+) -> volas_core::Result<f64> {
     use volas_numeric::quotient::QuotientSum;
     use volas_numeric::wide::Wide;
 
-    let (flow, total_volume) = wide.get_or_insert_with(|| (SlidingQuotientSum::new(n), SlidingWideSum::new(n)));
-    flow.step(i, |j| {
+    let failure = || volas_core::VolasError::Memory("cannot reserve money flow recovery".into());
+    let ring_bytes = SlidingWideSum::compact_storage(n).ok_or_else(failure)?;
+    let check = |rows| volas_core::admit_bytes(n, live + ring_bytes as u128 + rows, "money flow recovery");
+    if wide.is_none() {
+        check(SlidingQuotientSum::<false>::empty_row_storage(n, i))?;
+        let ring = SlidingWideSum::try_new(n, ring_bytes).map_err(|_| failure())?;
+        *wide = Some((SlidingQuotientSum::new(n), ring));
+    }
+    let (flow, total_volume) = wide.as_mut().expect("admitted recovery workspaces");
+    let bytes = flow.row_storage(i);
+    check(bytes)?;
+    flow.try_step(i, |needed| {
+        if needed <= bytes { Ok(()) } else { Err(volas_numeric::SpillExhausted) }
+    }, |j| {
         if missing::any_of(&[high[j], low[j], close[j], volume[j]]) {
             return None;
         }
         let mut term = QuotientSum::default();
         super::volume::add_money_flow_quotient(&mut term, high[j], low[j], close[j], volume[j]);
         Some(term)
-    });
-    total_volume.step(i, |j| Wide::of(volume[j]));
-    flow.divided_by(total_volume.finite_expansion().expect("compact input domain")).unwrap_or(value)
+    }).map_err(|_| failure())?;
+    total_volume.try_step(i, |j| Wide::of(volume[j])).map_err(|_| failure())?;
+    Ok(flow.divided_by(total_volume.finite_expansion().expect("compact input domain")).unwrap_or(value))
 }
 
 /// CHOP Choppiness Index: `100 * log10( sum_n(TR) / (HHV_n(high) - LLV_n(low)) ) / log10(n)`.
@@ -300,7 +378,7 @@ pub fn chop_with(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usi
 /// Batch CHOP with any magnitude proof already established by the caller.
 #[doc(hidden)]
 pub fn chop_with_fact(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize, fact: Option<InputFact>) -> Vec<f64> {
-    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
+    if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
     let tr = super::tr_with(high, low, close, fact.is_some_and(|fact| fact != InputFact::NonFinite));
     let mut ratios = super::sum_internal(&tr, n, origin);
     let (hh, ll) = kernels::rolling_max_min(&high[..close.len()], &low[..close.len()], n);
@@ -379,25 +457,19 @@ pub fn kst_pass<S: crate::pass::StateSink>(close: &[f64], origin: usize, states:
 /// Batch pass using the caller's remembered all-finite input fact.
 #[allow(clippy::too_many_arguments)]
 pub fn kst_pass_with<S: crate::pass::StateSink>(close: &[f64], origin: usize, complete: bool, states: &mut S) -> Vec<f64> {
-    let mut stages = Vec::new();
-    let leg = |(p, n): (usize, usize)| {
-        let roc = missing::map_terms(close.len(), p, complete, |i| [close[i], close[i - p]], |_, [c, p]| super::momentum::unguarded_roc_value(c, p));
-        let mut s = states.child();
-        let values = kernels::sma_internal_pass(&roc, n, origin, &mut s);
-        stages.push(s);
-        values
+    let rows = close.len();
+    let Some(slide) = Slide::<1>::for_unshifted::<S>(origin, rows) else {
+        return states.output(rows, f64::NAN).unwrap_or_default();
     };
-    let [r1, r2, r3, r4] = KST_LEGS.map(leg);
-    states.compose(close.len(), &stages.iter().collect::<Vec<_>>(), 0, |_, _| {});
-    let first = close.len().min(KST_FIRST);
-    let mut out = Vec::with_capacity(close.len());
-    out.resize(first, f64::NAN);
-    out.extend(r1[first..].iter().zip(&r2[first..]).zip(&r3[first..]).zip(&r4[first..])
-        .map(|(((&a, &b), &c), &d)| kst_weighted_sum([a, b, c, d])));
-    if missing::holds_missing(&out[first..]) {
-        volas_numeric::algebra::settle(&mut out, first, |i| kst_value_wide(close, i, [r1[i], r2[i], r3[i], r4[i]]));
-    }
-    out
+    let mut previous = [0.0; KST_STATE_WORDS];
+    for stage in previous.chunks_exact_mut(kernels::SMA_STATE) { slide.write_state(stage); }
+    crate::raw::working_set::row_pass(rows, states, &mut previous, &mut [0.0; KST_STATE_WORDS], 0, |row, prev, next| {
+        if complete {
+            kst_row::<true>(close, row, prev, next)
+        } else {
+            kst_row::<false>(close, row, prev, next)
+        }
+    })
 }
 
 #[inline(always)]
@@ -628,6 +700,8 @@ pub fn pvi_resume_one(
 /// One bar's money-flow volume, as [`cmf`] sums it: AD's own term.
 #[inline]
 fn mfv(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], i: usize) -> f64 {
+    #[cfg(test)]
+    volas_numeric::exact::work::count_statistic_work(1);
     super::volume::money_flow_volume(high[i], low[i], close[i], volume[i])
 }
 
@@ -641,8 +715,10 @@ pub fn cmf_state(
     origin: usize,
 ) -> Option<Vec<f64>> {
     if n == 0 { return None; }
-    if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return None; }
-    state_after(Slide::<1>::initial(origin).repeat(2), close.len(), |row, prev, next| {
+    if !crate::missing::same_len(&[high, low, close, volume]) { return None; }
+    let mut initial = Slide::<1>::initial(origin).repeat(2);
+    initial.push(0.0);
+    state_after(initial, close.len(), |row, prev, next| {
         cmf_step(high, low, close, volume, n, row, prev, next)
     })
 }
@@ -659,21 +735,28 @@ pub fn cmf_step(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if !crate::raw::indicators::same_len(&[high, low, close, volume]) { return None; }
+    if !crate::missing::same_len(&[high, low, close, volume]) { return None; }
     const S: usize = super::SUM_STATE;
-    if row >= close.len() || state.len() != 2 * S || next.len() != 2 * S {
+    if row >= close.len() || state.len() != CMF_STATE_WORDS || next.len() != CMF_STATE_WORDS {
         return None;
     }
-    let mut staged = [0.0; 2 * S];
-    let (n_mfv, n_vol) = staged.split_at_mut(S);
+    let previous = crate::guard::decode_state_count(state[2 * S]).filter(|&horizon| horizon <= n)?;
+    let mut staged = [0.0; CMF_STATE_WORDS];
+    let (n_mfv, n_vol) = staged[..2 * S].split_at_mut(S);
     let flow = super::sum_internal_row(n, row, |j| mfv(high, low, close, volume, j), &state[..S], n_mfv)?;
-    let vol = super::sum_row(n, row, |j| volume[j], &state[S..], n_vol)?;
-    next.copy_from_slice(&staged);
+    let vol = super::sum_row(n, row, |j| {
+        #[cfg(test)]
+        volas_numeric::exact::work::count_statistic_work(1);
+        volume[j]
+    }, &state[S..2 * S], n_vol)?;
     let value = flow / vol;
     let bars = [high, low, close, volume];
-    let recover = n > 0 && row + 1 >= n && (flow.is_infinite() || vol.is_infinite()
-        || (row + 1 - n..=row).any(|j| super::volume::money_flow_needs_recovery(bars.map(|col| col[j]))));
-    Some(if recover { cmf_wide(bars, n, row, value, &mut None) } else { value })
+    let horizon = cmf_recovery_horizon(bars, n, row, previous);
+    staged[2 * S] = horizon as f64;
+    let recover = n > 0 && row + 1 >= n && (flow.is_infinite() || vol.is_infinite() || horizon != 0);
+    let value = if recover { cmf_wide(bars, n, row, value, &mut None, 0).ok()? } else { value };
+    next.copy_from_slice(&staged);
+    Some(value)
 }
 
 /// [`dpo`]'s state after the rows of `close`.
@@ -713,12 +796,6 @@ pub fn dpo_step(close: &[f64], n: usize, row: usize, state: &[f64], next: &mut [
 const KST_LEGS: [(usize, usize); 4] = [(10, 10), (15, 10), (20, 10), (30, 15)];
 const KST_FIRST: usize = KST_LEGS[3].0 + KST_LEGS[3].1 - 1;
 
-/// The `p`-bar rate of change of `close` at `i`, as [`kst`] averages it.
-#[inline]
-fn kst_roc(close: &[f64], p: usize, i: usize) -> f64 {
-    super::momentum::unguarded_roc::<false>(close, p, i)
-}
-
 /// [`kst`]'s state after the rows of `close`: its four SMAs'.
 pub fn kst_state(close: &[f64], origin: usize) -> Option<Vec<f64>> {
     state_after(Slide::<1>::initial(origin).repeat(4), close.len(), |row, prev, next| {
@@ -726,9 +803,17 @@ pub fn kst_state(close: &[f64], origin: usize) -> Option<Vec<f64>> {
     })
 }
 
-volas_numeric::fma_dispatch! {
 /// One row of [`kst`] at `row`, from `state` into `next`.
 pub fn kst_step(close: &[f64], row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
+    kst_row::<false>(close, row, state, next)
+}
+
+#[doc(hidden)]
+pub const KST_STATE_WORDS: usize = 4 * kernels::SMA_STATE;
+
+volas_numeric::fma_dispatch! {
+#[inline]
+fn kst_row[const COMPLETE: bool]::[COMPLETE](close: &[f64], row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
     const S: usize = kernels::SMA_STATE;
     if row >= close.len() || state.len() != 4 * S || next.len() != 4 * S {
         return None;
@@ -737,7 +822,7 @@ pub fn kst_step(close: &[f64], row: usize, state: &[f64], next: &mut [f64]) -> O
     let mut r = [0.0; 4];
     for (k, (roc, sma)) in KST_LEGS.into_iter().enumerate() {
         let (s, n) = (&state[k * S..(k + 1) * S], &mut staged[k * S..(k + 1) * S]);
-        r[k] = kernels::sma_internal_step(sma, row, |j| kst_roc(close, roc, j), s, n)?;
+        r[k] = kernels::sma_internal_step(sma, row, |j| super::momentum::unguarded_roc::<COMPLETE>(close, roc, j), s, n)?;
     }
     next.copy_from_slice(&staged);
     let value = kst_weighted_sum(r);
@@ -750,9 +835,13 @@ pub fn pvt_state_admits(state: &[f64]) -> bool { pvt_decode::<true>(state).is_so
 #[doc(hidden)]
 pub fn volume_index_state_admits(state: &[f64]) -> bool { volume_index_decode::<true>(state).is_some() }
 #[doc(hidden)]
+pub const CMF_STATE_WORDS: usize = 2 * super::SUM_STATE + 1;
+
+#[doc(hidden)]
 pub fn cmf_state_admits(n: usize, state: &[f64]) -> bool {
-    state.len() == 2 * super::SUM_STATE
-        && state
+    state.len() == CMF_STATE_WORDS
+        && crate::guard::decode_state_count(state[CMF_STATE_WORDS - 1]).is_some_and(|horizon| horizon <= n)
+        && state[..CMF_STATE_WORDS - 1]
             .chunks_exact(super::SUM_STATE)
             .all(|w| Slide::<1>::from_state_for(crate::guard::Order::AddReadDrop, n, w).is_some())
 }

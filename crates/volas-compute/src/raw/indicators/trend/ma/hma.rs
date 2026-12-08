@@ -1,6 +1,6 @@
 //! Hull Moving Average (TradingView `ta.hma`): `WMA(2·WMA(close, n/2) − WMA(close, n), round(√n))`.
 
-use super::{read_wma_state, wma_initial, wma_pass, wma_row, WMA_STATE};
+use super::{read_wma_state, wma_initial, wma_row, WMA_STATE};
 use crate::guard::{ring_push, state_after};
 use crate::missing;
 
@@ -36,36 +36,32 @@ pub fn hma_state_len(period: usize) -> usize {
     if period == 1 { 0 } else { 3 * WMA_STATE + hma_parts(period).1 }
 }
 
-/// Recover a single HMA row whose intermediate `2·WMA(n/2) − WMA(n)` blend exceeded
-/// `f64::MAX`: scale its `period + sq − 1` input window by `2^-4` so every blend stays
-/// finite, then restore the final weighted average by `2^4`.
-#[cold]
-#[inline(never)]
-fn hma_recover_row(close: &[f64], period: usize, i: usize) -> f64 {
-    let (half, sq) = hma_parts(period);
-    let span = period + sq - 1;
-    let slice = &close[i + 1 - span..=i];
-    if slice.iter().any(|x| !x.is_finite()) {
-        return f64::NAN;
-    }
-    let scaled: Vec<f64> = slice.iter().map(|&x| x * 0.0625).collect();
-    let wh = wma_pass(&scaled, half, 0, &mut ());
-    let wf = wma_pass(&scaled, period, 0, &mut ());
-    let raw: Vec<f64> = (0..span)
-        .map(|k| if k + 1 < period { f64::NAN } else { hma_blend_of(wh[k], wf[k]) })
-        .collect();
-    wma_pass(&raw, sq, 0, &mut ())[span - 1] * 16.0
-}
-
-#[cold]
-#[inline(never)]
-fn hma_repair(close: &[f64], period: usize, sq: usize, raw: &[f64], values: &mut [f64]) {
-    let start = period + sq - 2;
-    for i in start..close.len() {
-        if values[i].is_nan() && raw[i + 1 - sq..=i].iter().any(|x| x.is_infinite()) {
-            values[i] = hma_recover_row(close, period, i);
-        }
-    }
+fn hma_value(close: &[f64], period: usize, row: usize) -> f64 {
+    let (half, outer) = hma_parts(period);
+    let Some(start) = (row + 2).checked_sub(period + outer) else { return f64::NAN; };
+    let hull = super::wma_weight_sum(period);
+    let half_weight = super::wma_weight_sum(half);
+    let weights = |index: usize, inner: usize| {
+        let low = index.saturating_sub(inner - 1);
+        let high = index.min(outer - 1);
+        if low > high { return 0.0; }
+        // Expand (j + 1) * (index - j + 1) and sum the consecutive weights.
+        let first = (low + 1) as f64;
+        let last = (high + 1) as f64;
+        let count = (high - low + 1) as f64;
+        let sum = count * (first + last) * 0.5;
+        let squares = count * (first * first + first * last + last * last + (last - first) * 0.5) / 3.0;
+        (index as f64 + 2.0) * sum - squares
+    };
+    let padding = period - half;
+    super::super::finite_linear::project(
+        close[start..=row].iter().enumerate().map(|(k, &value)| {
+            let h = k.checked_sub(padding).map_or(0.0, |j| weights(j, half));
+            let w = 2.0 * hull * h - half_weight * weights(k, period);
+            (value, w)
+        }),
+        half_weight * hull * super::wma_weight_sum(outer),
+    )
 }
 
 /// Hull Moving Average (TradingView `ta.hma`): `WMA(2·WMA(close, n/2) −
@@ -79,42 +75,31 @@ pub fn hma(close: &[f64], period: usize, origin: usize) -> Vec<f64> {
 pub fn hma_pass<S: crate::pass::StateSink>(
     close: &[f64],
     period: usize,
-    origin: usize,
+    _origin: usize,
     states: &mut S,
 ) -> Vec<f64> {
     let n = close.len();
     if period == 0 || period > n {
-        return vec![f64::NAN; n];
+        return states.output(n, f64::NAN).unwrap_or_default();
     }
-    // period 1 is degenerate (half = 0 → `wma(close, 0)` is all-NaN); like the rest of
-    // the MA family at period 1, keep finite inputs and publish missing otherwise.
-    if period == 1 {
-        if S::CAPTURE {
-            let mut end = 0;
-            while end < n {
-                end = states.next_end(end + 1, n);
-                states.record_sized(end - 1, n, 0, |_| {});
-            }
-        }
-        return close.iter().map(|&v| missing::term(&[v], v)).collect();
+    if S::CAPTURE && period > 1 {
+        return crate::raw::working_set::state_pass(n, hma_state_len(period), states, |_| {}, |row, prev, next| {
+            hma_step(close, period, row, prev, next)
+        });
     }
-    let (half, sq) = hma_parts(period);
-    let (mut a, mut b, mut c) = (states.child(), states.child(), states.child());
-    let wma_half = wma_pass(close, half, origin, &mut a);
-    let wma_full = wma_pass(close, period, origin, &mut b);
-    let raw = volas_numeric::algebra::compose(
-        n,
-        period - 1,
-        false,
-        |i| hma_blend_of(wma_half[i], wma_full[i]),
-        |i| hma_blend(wma_half[i], wma_full[i]),
-    );
-    let mut values = wma_pass(&raw, sq, origin, &mut c);
-    if raw[period - 1..].iter().any(|x| x.is_infinite()) {
-        hma_repair(close, period, sq, &raw, &mut values);
+    let Some(mut values) = states.output(n, f64::NAN) else { return Vec::new(); };
+    for (row, value) in values.iter_mut().enumerate() {
+        *value = if period == 1 { missing::term(&[close[row]], close[row]) } else { hma_value(close, period, row) };
+        if S::CAPTURE { states.record_sized(row, n, 0, |_| {}); }
     }
-    states.compose(n, &[&a, &b, &c], sq, |end, out| crate::guard::append_ring(out, &raw, end, sq));
     values
+}
+
+/// The row output and, only when capturing, two carried state buffers.
+#[doc(hidden)]
+pub fn hma_workset(rows: usize, period: usize, capture: bool) -> crate::raw::KernelWorkset {
+    let words = if capture && (2..=rows).contains(&period) { hma_state_len(period) } else { 0 };
+    crate::raw::KernelWorkset::state_buffers(rows, words)
 }
 
 /// [`hma`]'s state after the rows of `close` (row 0 at absolute position `origin`).
@@ -154,10 +139,8 @@ pub fn hma_step(
     let raw = hma_blend(wh, wf);
     // the blend at row j: `ring` holds rows `row-sq .. row-1`, oldest first
     let blend = |j: usize| if j == row { raw } else { ring[sq - (row - j)] };
-    let mut value = wma_row(sq, row, &blend, s_out, n_out)?;
-    if value.is_nan() && row + 1 >= period + sq - 1 && (row + 1 - sq..=row).any(|j| blend(j).is_infinite()) {
-        value = hma_recover_row(close, period, row);
-    }
+    wma_row(sq, row, &blend, s_out, n_out)?;
+    let value = hma_value(close, period, row);
     next[..3 * WMA_STATE].copy_from_slice(&staged);
     ring_push(ring, raw, &mut next[3 * WMA_STATE..]);
     Some(value)

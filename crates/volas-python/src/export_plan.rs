@@ -1,18 +1,23 @@
 //! The buffers an export allocates, listed before the first one exists.
 //!
 //! An export first writes its [`ExportPlan`]: every buffer it will build (boxed
-//! objects, pointer arrays, masks and their inverses, output arrays), in the order it builds them, each priced, and the point at which a
-//! transient one is released. The plan's peak is what the export admits. The
-//! export then builds from the plan ([`Build`]): each allocation first takes
-//! the next buffer the plan lists, and one the plan does not list next is
-//! refused, as is a plan with a buffer left unbuilt. So one description both
-//! prices the export and is the script it builds by: no export path allocates
-//! what its plan does not list. The [`Export`] catalog names every export with a
-//! plan (`_export_plan`, `_export_catalog`).
+//! objects, pointer arrays, masks and their inverses, source copies, converted
+//! cells, output arrays, dict tables), in the order it builds them, each priced,
+//! and the point at which a transient one is released. The plan's peak is what
+//! the export admits. The export then builds from the plan ([`Build`]): the only
+//! way an export allocates is one of the build's allocation operations
+//! ([`alloc`]), and each consumes the next listed buffer after checking that
+//! the dtype and shape it is about to allocate are that buffer's. A slot is
+//! consumed once, by the allocation that builds it; an allocation the plan does
+//! not list next is refused before it allocates, and so is a plan with a buffer
+//! left unbuilt. So one description both prices the export and is the script it
+//! builds by. The catalogs ([`SeriesExport`], [`FrameExport`], [`RowExport`])
+//! name every export with a plan (`_export_plan`, `_export_catalog`).
+
+mod alloc;
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyList;
 
 use crate::pyheap::POINTER;
 
@@ -34,6 +39,17 @@ pub(crate) enum Buffer {
     Values { cells: usize, itemsize: usize },
 }
 
+/// What one cell of an allocated array holds, read from its dtype.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cells {
+    /// A bool: a mask, or bool values.
+    Bool,
+    /// A Python object pointer.
+    Object,
+    /// Any other dtype, by its item size.
+    Typed(usize),
+}
+
 impl Buffer {
     /// The bytes of a buffer whose size its cells fix; `None` for one priced
     /// from the interpreter's heap.
@@ -44,6 +60,18 @@ impl Buffer {
             Self::Mask(n) => Some(cells(n, 1)),
             Self::Values { cells: n, itemsize } => Some(cells(n, itemsize)),
             Self::Objects(_) | Self::Pairs(_) | Self::Tables(_) => None,
+        }
+    }
+
+    /// Whether an array of `count` cells holding `cells` is this buffer.
+    fn holds(self, count: usize, cells: Cells) -> bool {
+        match self {
+            Self::Values { cells: n, itemsize } => {
+                n == count && (cells == Cells::Typed(itemsize) || (cells == Cells::Bool && itemsize == 1))
+            }
+            Self::Mask(n) => n == count && cells == Cells::Bool,
+            Self::Pointers(n) => n == count && cells == Cells::Object,
+            Self::Objects(_) | Self::Pairs(_) | Self::Tables(_) => false,
         }
     }
 }
@@ -88,11 +116,18 @@ impl ExportPlan {
     }
 
     /// An object array of `cells` boxed cells ([`Build::object_array`]): its
-    /// pointers, then the objects (`objects` bytes).
+    /// pointers, then the objects (`objects` bytes). The pointers are returned;
+    /// the objects stay held by whatever the array hands them to.
     pub(crate) fn object_array(&mut self, cells: usize, objects: u128) -> Listed {
+        self.boxed_array(cells, objects)[0]
+    }
+
+    /// An object array of `cells` boxed cells whose objects die with it (a
+    /// transient source of a conversion): its pointers and its objects, both
+    /// to release.
+    pub(crate) fn boxed_array(&mut self, cells: usize, objects: u128) -> [Listed; 2] {
         let pointers = self.hold(Buffer::Pointers(cells));
-        self.priced(Buffer::Objects(cells), objects);
-        pointers
+        [pointers, self.priced(Buffer::Objects(cells), objects)]
     }
 
     /// The most bytes the export holds at once.
@@ -126,13 +161,16 @@ impl ExportPlan {
                 Step::Release(_) => None,
             })
             .collect();
-        Ok(Build { listed: listed.into_iter() })
+        Ok(Build { listed, next: 0 })
     }
 }
 
-/// An admitted plan, building its buffers in the order it lists them.
+/// An admitted plan, building its buffers in the order it lists them. Its
+/// allocation operations ([`alloc`]) are the only way an export allocates.
 pub(crate) struct Build {
-    listed: std::vec::IntoIter<Buffer>,
+    listed: Vec<Buffer>,
+    /// The next listed buffer: every earlier one is built.
+    next: usize,
 }
 
 /// The error of an export that departs from its plan: a defect, never data.
@@ -141,63 +179,37 @@ fn drift(what: String) -> PyErr {
 }
 
 impl Build {
-    /// Take the next listed buffer, which must be `buffer`, before building it.
-    pub(crate) fn take(&mut self, buffer: Buffer) -> PyResult<()> {
-        match self.listed.next() {
-            Some(listed) if listed == buffer => Ok(()),
+    /// Consume the next listed buffer, which must be `buffer` (an object
+    /// buffer, built by Python as the export boxes its cells).
+    fn take(&mut self, buffer: Buffer) -> PyResult<()> {
+        match self.listed.get(self.next).copied() {
+            Some(listed) if listed == buffer => {
+                self.next += 1;
+                Ok(())
+            }
             listed => Err(drift(format!("it builds {buffer:?} where the plan lists {listed:?}"))),
         }
     }
 
-    /// The export is built: every listed buffer was.
-    pub(crate) fn finish(mut self) -> PyResult<()> {
-        match self.listed.next() {
-            None => Ok(()),
-            Some(left) => Err(drift(format!("it never builds the listed {left:?}"))),
+    /// Consume the next listed buffer for an array of `count` cells holding
+    /// `cells`, before the array is allocated. One that is not the listed
+    /// buffer is refused and consumes nothing.
+    fn take_array(&mut self, count: usize, cells: Cells) -> PyResult<()> {
+        match self.listed.get(self.next).copied() {
+            Some(listed) if listed.holds(count, cells) => {
+                self.next += 1;
+                Ok(())
+            }
+            listed => Err(drift(format!("it builds {count} {cells:?} cells where the plan lists {listed:?}"))),
         }
     }
 
-    /// A NumPy object array of `cells` slots, each the object `cell` boxes
-    /// ([`ExportPlan::object_array`]).
-    pub(crate) fn object_array<'py>(
-        &mut self,
-        py: Python<'py>,
-        cells: usize,
-        cell: impl FnMut(usize) -> PyResult<Py<PyAny>>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        self.take(Buffer::Pointers(cells))?;
-        self.take(Buffer::Objects(cells))?;
-        Ok(crate::numpy_array::object_1d(py, cells, cell)?.into_any())
-    }
-
-    /// A list of `cells` `None` placeholders, one exactly sized pointer array the
-    /// export then fills in place.
-    pub(crate) fn list<'py>(&mut self, py: Python<'py>, cells: usize) -> PyResult<Bound<'py, PyList>> {
-        self.take(Buffer::Pointers(cells))?;
-        PyList::new(py, (0..cells).map(|_| py.None()))
-    }
-
-    /// A typed NumPy array of `values`, whose vector this build lists.
-    pub(crate) fn values<'py, T: numpy::Element + Send + Sync>(
-        &mut self,
-        py: Python<'py>,
-        values: impl FnOnce() -> PyResult<Vec<T>>,
-        cells: usize,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        self.take(Buffer::Values { cells, itemsize: size_of::<T>() })?;
-        Ok(crate::numpy_array::from_vec(py, values()?)?.into_any())
-    }
-
-    /// The missing mask of `col` (`True` exactly at its missing cells).
-    pub(crate) fn mask<'py>(&mut self, py: Python<'py>, col: &volas_core::Column) -> PyResult<Bound<'py, PyAny>> {
-        self.take(Buffer::Mask(col.len()))?;
-        Ok(crate::numpy_array::from_vec(py, col.validity_mask(false))?.into_any())
-    }
-
-    /// The inverse of a `cells`-cell `mask`, a new mask.
-    pub(crate) fn invert<'py>(&mut self, mask: &Bound<'py, PyAny>, cells: usize) -> PyResult<Bound<'py, PyAny>> {
-        self.take(Buffer::Mask(cells))?;
-        mask.call_method0("__invert__")
+    /// The export is built: every listed buffer was.
+    pub(crate) fn finish(self) -> PyResult<()> {
+        match self.listed.get(self.next) {
+            None => Ok(()),
+            Some(left) => Err(drift(format!("it never builds the listed {left:?}"))),
+        }
     }
 }
 
@@ -210,6 +222,11 @@ pub(crate) trait Catalog: Copy + 'static {
     fn name(self) -> &'static str;
     /// Whether the export takes `na_value`.
     fn fills(self) -> bool;
+    /// Whether the export is an explicit `dtype` conversion, which then
+    /// needs its dtype.
+    fn typed(self) -> bool {
+        false
+    }
 
     /// The export named `name`, refusing a fill it does not take.
     fn named(name: &str, filled: bool) -> PyResult<Self> {
@@ -222,6 +239,17 @@ pub(crate) trait Catalog: Copy + 'static {
             return Err(PyValueError::new_err(format!("{name} takes no na_value")));
         }
         Ok(export)
+    }
+
+    /// The export named `name`, refusing a fill it does not take, a dtype it
+    /// does not take and a missing dtype it needs.
+    fn requested(name: &str, filled: bool, typed: bool) -> PyResult<Self> {
+        let export = Self::named(name, filled)?;
+        match (export.typed(), typed) {
+            (false, true) => Err(PyValueError::new_err(format!("{name} takes no dtype"))),
+            (true, false) => Err(PyValueError::new_err(format!("{name} needs its dtype"))),
+            _ => Ok(export),
+        }
     }
 
     /// The names of the catalog's exports.
@@ -245,10 +273,27 @@ pub(crate) enum SeriesExport {
     NumpyObject,
     /// The `index` array.
     Index,
+    /// `to_numpy(dtype=...)` / `__array__(dtype=...)` to any other dtype
+    /// (`na_value` optional).
+    NumpyDtype,
+    /// `to_pandas()`.
+    Pandas,
+    /// `to_pandas(dtype_backend='numpy_nullable')`.
+    PandasNullable,
 }
 
 impl Catalog for SeriesExport {
-    const ALL: &'static [Self] = &[Self::List, Self::Items, Self::Dict, Self::Numpy, Self::NumpyObject, Self::Index];
+    const ALL: &'static [Self] = &[
+        Self::List,
+        Self::Items,
+        Self::Dict,
+        Self::Numpy,
+        Self::NumpyObject,
+        Self::Index,
+        Self::NumpyDtype,
+        Self::Pandas,
+        Self::PandasNullable,
+    ];
 
     fn name(self) -> &'static str {
         match self {
@@ -258,11 +303,18 @@ impl Catalog for SeriesExport {
             Self::Numpy => "to_numpy",
             Self::NumpyObject => "to_numpy_object",
             Self::Index => "index",
+            Self::NumpyDtype => "to_numpy_dtype",
+            Self::Pandas => "to_pandas",
+            Self::PandasNullable => "to_pandas_nullable",
         }
     }
 
     fn fills(self) -> bool {
-        matches!(self, Self::Numpy | Self::NumpyObject)
+        matches!(self, Self::Numpy | Self::NumpyObject | Self::NumpyDtype)
+    }
+
+    fn typed(self) -> bool {
+        self == Self::NumpyDtype
     }
 }
 
@@ -279,10 +331,29 @@ pub(crate) enum FrameExport {
     Exec,
     /// `exec(directive, dtype='object')` (`na_value` optional).
     ExecObject,
+    /// `to_numpy(dtype=...)` / `__array__(dtype=...)` to any other dtype
+    /// (`na_value` optional).
+    NumpyDtype,
+    /// `exec(directive, dtype=...)` to any other dtype (`na_value` optional).
+    ExecDtype,
+    /// `to_pandas()`.
+    Pandas,
+    /// `to_pandas(dtype_backend='numpy_nullable')`.
+    PandasNullable,
 }
 
 impl Catalog for FrameExport {
-    const ALL: &'static [Self] = &[Self::Numpy, Self::NumpyObject, Self::Index, Self::Exec, Self::ExecObject];
+    const ALL: &'static [Self] = &[
+        Self::Numpy,
+        Self::NumpyObject,
+        Self::Index,
+        Self::Exec,
+        Self::ExecObject,
+        Self::NumpyDtype,
+        Self::ExecDtype,
+        Self::Pandas,
+        Self::PandasNullable,
+    ];
 
     fn name(self) -> &'static str {
         match self {
@@ -291,11 +362,43 @@ impl Catalog for FrameExport {
             Self::Index => "index",
             Self::Exec => "exec",
             Self::ExecObject => "exec_object",
+            Self::NumpyDtype => "to_numpy_dtype",
+            Self::ExecDtype => "exec_dtype",
+            Self::Pandas => "to_pandas",
+            Self::PandasNullable => "to_pandas_nullable",
         }
     }
 
     fn fills(self) -> bool {
-        !matches!(self, Self::Index)
+        !matches!(self, Self::Index | Self::Pandas | Self::PandasNullable)
+    }
+
+    fn typed(self) -> bool {
+        matches!(self, Self::NumpyDtype | Self::ExecDtype)
+    }
+}
+
+/// A Row's exports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowExport {
+    /// `to_numpy()`.
+    Numpy,
+    /// `to_dict()`.
+    Dict,
+}
+
+impl Catalog for RowExport {
+    const ALL: &'static [Self] = &[Self::Numpy, Self::Dict];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Numpy => "to_numpy",
+            Self::Dict => "to_dict",
+        }
+    }
+
+    fn fills(self) -> bool {
+        false
     }
 }
 
@@ -325,15 +428,23 @@ mod tests {
     #[test]
     fn a_build_takes_only_the_buffers_its_plan_lists() {
         Python::attach(|py| {
+            let (mask, float) = (numpy::dtype::<bool>(py), numpy::dtype::<f64>(py));
             let mut plan = ExportPlan::new(3);
             plan.hold(Buffer::Mask(3));
             plan.hold(Buffer::Values { cells: 3, itemsize: 8 });
             let mut build = plan.admit("test cells").unwrap();
-            build.take(Buffer::Mask(3)).unwrap();
-            // a buffer the plan does not list next is refused
-            let refused = build.take(Buffer::Values { cells: 4, itemsize: 8 }).unwrap_err();
+            // the listed mask, allocated
+            let built = build.matrix(py, &mask, &[3]).unwrap();
+            assert_eq!(built.len().unwrap(), 3);
+            // an allocation the plan does not list next is refused, and
+            // consumes nothing: four cells of the listed item size
+            let refused = build.matrix(py, &float, &[4]).unwrap_err();
             assert!(refused.is_instance_of::<PyRuntimeError>(py));
-            assert!(build.take(Buffer::Mask(1)).unwrap_err().to_string().contains("lists None"));
+            // the listed three cells are then allocated
+            assert_eq!(build.matrix(py, &float, &[3]).unwrap().len().unwrap(), 3);
+            // past the plan, an allocation is refused
+            assert!(build.matrix(py, &mask, &[1]).unwrap_err().to_string().contains("lists None"));
+            build.finish().unwrap();
             // a listed buffer left unbuilt is refused
             let mut plan = ExportPlan::new(1);
             plan.hold(Buffer::Pointers(1));
@@ -347,12 +458,28 @@ mod tests {
 
     #[test]
     fn every_export_is_named_by_its_catalog() {
-        assert_eq!(SeriesExport::names(), ["to_list", "items", "to_dict", "to_numpy", "to_numpy_object", "index"]);
-        assert_eq!(FrameExport::names(), ["to_numpy", "to_numpy_object", "index", "exec", "exec_object"]);
+        assert_eq!(
+            SeriesExport::names(),
+            ["to_list", "items", "to_dict", "to_numpy", "to_numpy_object", "index", "to_numpy_dtype", "to_pandas", "to_pandas_nullable"]
+        );
+        assert_eq!(
+            FrameExport::names(),
+            ["to_numpy", "to_numpy_object", "index", "exec", "exec_object", "to_numpy_dtype", "exec_dtype", "to_pandas", "to_pandas_nullable"]
+        );
+        assert_eq!(RowExport::names(), ["to_numpy", "to_dict"]);
         assert_eq!(SeriesExport::named("to_numpy", true).unwrap(), SeriesExport::Numpy);
         assert_eq!(FrameExport::named("exec_object", true).unwrap(), FrameExport::ExecObject);
+        assert_eq!(FrameExport::requested("exec_dtype", true, true).unwrap(), FrameExport::ExecDtype);
         Python::attach(|py| {
             for refused in [SeriesExport::named("exec", false).err(), SeriesExport::named("items", true).err(), FrameExport::named("index", true).err()] {
+                assert!(refused.unwrap().is_instance_of::<PyValueError>(py));
+            }
+            for refused in [
+                SeriesExport::requested("to_numpy_dtype", false, false).err(),
+                FrameExport::requested("to_numpy", false, true).err(),
+                FrameExport::requested("to_pandas", true, false).err(),
+                RowExport::requested("to_dict", true, false).err(),
+            ] {
                 assert!(refused.unwrap().is_instance_of::<PyValueError>(py));
             }
         });

@@ -30,11 +30,11 @@ pub fn ht_dcperiod(price: &[f64]) -> Vec<f64> {
     }
     let mut out = Vec::with_capacity(n);
     out.resize(LB_PERIOD, f64::NAN);
-    let mut core = HtCoreState::seed::<true>(price, PERIOD_START);
-    core.steps::<true>(price, PERIOD_START..LB_PERIOD, |_, _, _| {});
+    let mut core = HtCoreState::seed(price, PERIOD_START);
+    core.steps(price, PERIOD_START..LB_PERIOD, |_, _, _| {});
     // TA-Lib's HT_DCPERIOD writes the smoothed period directly from the Hilbert loop;
     // streaming here avoids materialising the shared HtBar vector.
-    core.steps::<true>(price, LB_PERIOD..n, |_, _, b| out.push(b.smooth_period));
+    core.steps(price, LB_PERIOD..n, |_, _, b| out.push(b.smooth_period));
     out
 }
 
@@ -46,10 +46,10 @@ pub fn ht_phasor(price: &[f64]) -> (Vec<f64>, Vec<f64>) {
     if n <= PERIOD_START {
         return (inphase, quad);
     }
-    let mut core = HtCoreState::seed::<true>(price, PERIOD_START);
+    let mut core = HtCoreState::seed(price, PERIOD_START);
     // PHASOR is also a direct TA-Lib Hilbert-loop output; keep both lines in the same
     // pass but skip the full-history HtBar scratch vector.
-    core.steps::<true>(price, PERIOD_START..n, |_, i, b| {
+    core.steps(price, PERIOD_START..n, |_, i, b| {
         if i >= LB_PERIOD {
             inphase[i] = b.price_units.unscale(b.i1);
             quad[i] = b.price_units.unscale(b.q1);
@@ -67,8 +67,8 @@ pub fn ht_phasor_line(price: &[f64], quadrature: bool) -> Vec<f64> {
     }
     let n = price.len();
     let mut out = crate::buf::OutBuf::warmup(n, LB_PERIOD);
-    let mut core = HtCoreState::seed::<true>(price, PERIOD_START);
-    core.steps::<true>(price, PERIOD_START..n, |_, i, b| {
+    let mut core = HtCoreState::seed(price, PERIOD_START);
+    core.steps(price, PERIOD_START..n, |_, i, b| {
         if i >= LB_PERIOD {
             // SAFETY: `steps` checked its span against `price`, so `i < n`, the buffer's length.
             unsafe { out.set(i, b.price_units.unscale(if quadrature { b.q1 } else { b.i1 })) };
@@ -79,7 +79,7 @@ pub fn ht_phasor_line(price: &[f64], quadrature: bool) -> Vec<f64> {
 
 /// `HT_DCPHASE`: the dominant-cycle phase in degrees.
 pub fn ht_dcphase(price: &[f64]) -> Vec<f64> {
-    let core = ht_core::<true>(price, PHASE_START);
+    let core = ht_core(price, PHASE_START);
     let phase = dcphase_all(&core);
     let mut out = vec![f64::NAN; price.len()];
     if price.len() > LB_PHASE {
@@ -91,7 +91,7 @@ pub fn ht_dcphase(price: &[f64]) -> Vec<f64> {
 /// `HT_SINE`: `(sine, leadSine)` where `sine = sin(DCPhase)` and
 /// `leadSine = sin(DCPhase + 45°)`.
 pub fn ht_sine(price: &[f64]) -> (Vec<f64>, Vec<f64>) {
-    let core = ht_core::<true>(price, PHASE_START);
+    let core = ht_core(price, PHASE_START);
     let phase = dcphase_all(&core);
     let n = price.len();
     let mut sine = vec![f64::NAN; n];
@@ -110,9 +110,9 @@ pub fn ht_trendline(price: &[f64]) -> Vec<f64> {
     if n <= PHASE_START {
         return out;
     }
-    let mut core = HtCoreState::seed::<true>(price, PHASE_START);
+    let mut core = HtCoreState::seed(price, PHASE_START);
     let mut itrend = ITrend::default();
-    core.steps::<true>(price, PHASE_START..n, |_, today, b| {
+    core.steps(price, PHASE_START..n, |_, today, b| {
         // TA-Lib's iTrend recurrence is per-bar, but only bars >= LB_PHASE are visible.
         let v = itrend.push(price, today, b);
         if today >= LB_PHASE {
@@ -150,11 +150,11 @@ pub fn mama(price: &[f64], fast_limit: f64, slow_limit: f64) -> (Vec<f64>, Vec<f
         return (mama_out, fama_out);
     }
     let mut average = MamaState::default();
-    let mut core = HtCoreState::seed::<true>(price, PERIOD_START);
+    let mut core = HtCoreState::seed(price, PERIOD_START);
     // TA-Lib advances the Hilbert core and MAMA recurrence in one pass; keeping that
     // order avoids the temporary `HtBar` vector without changing the per-bar state
     // transition used by parity and resume.
-    core.steps::<true>(price, PERIOD_START..n, |_, i, b| {
+    core.steps(price, PERIOD_START..n, |_, i, b| {
         mama_step(
             &b,
             price[i],
@@ -183,11 +183,11 @@ pub fn mama_pass(price: &[f64], fast_limit: f64, slow_limit: f64, want_fama: boo
         return out.finish();
     }
     let mut average = MamaState::default();
-    let mut core = HtCoreState::seed::<true>(price, PERIOD_START);
+    let mut core = HtCoreState::seed(price, PERIOD_START);
     let mut from = PERIOD_START;
     while from < n {
         let end = states.next_end(from + 1, n);
-        core.steps::<true>(price, from..end, |_, i, b| {
+        core.steps(price, from..end, |_, i, b| {
             mama_step(&b, price[i], fast_limit, slow_limit, &mut average);
             if i >= LB_PERIOD {
                 // SAFETY: `steps` checked its span against `price`, so `i < n`, the buffer's length.
@@ -221,8 +221,8 @@ fn ht_core_final_state(price: &[f64]) -> Option<Vec<f64>> {
     if n <= PERIOD_START {
         return None;
     }
-    let mut core = HtCoreState::seed::<true>(price, PERIOD_START);
-    core.steps::<true>(price, PERIOD_START..n, |_, _, _| {});
+    let mut core = HtCoreState::seed(price, PERIOD_START);
+    core.steps(price, PERIOD_START..n, |_, _, _| {});
     Some(core.serialize())
 }
 
@@ -313,7 +313,7 @@ fn ht_dcphase_final_state(price: &[f64]) -> Option<Vec<f64>> {
     if n <= PHASE_START {
         return None;
     }
-    let mut core = HtCoreState::seed::<true>(price, PHASE_START);
+    let mut core = HtCoreState::seed(price, PHASE_START);
     let mut dc = DcPhase::new();
     let mut v = Vec::with_capacity(CORE_STATE_LEN + DCPHASE_STATE_LEN);
     for today in PHASE_START..n {
@@ -397,7 +397,7 @@ fn ht_trendline_final_state(price: &[f64]) -> Option<Vec<f64>> {
     if n <= PHASE_START {
         return None;
     }
-    let mut core = HtCoreState::seed::<true>(price, PHASE_START);
+    let mut core = HtCoreState::seed(price, PHASE_START);
     let mut itrend = ITrend::default();
     for today in PHASE_START..n {
         let b = core.step(price, today);
@@ -501,7 +501,7 @@ impl TrendModeRun {
     /// The recurrence positioned at bar [`PHASE_START`]; requires `price.len() > PHASE_START`.
     fn seed(price: &[f64]) -> Self {
         TrendModeRun {
-            core: HtCoreState::seed::<true>(price, PHASE_START),
+            core: HtCoreState::seed(price, PHASE_START),
             dc: DcPhase::new(),
             itrend: ITrend::default(),
             mode: TrendMode::default(),
@@ -592,7 +592,7 @@ fn mama_final_state(price: &[f64], fast_limit: f64, slow_limit: f64) -> Option<V
     if n <= PERIOD_START {
         return None;
     }
-    let mut core = HtCoreState::seed::<true>(price, PERIOD_START);
+    let mut core = HtCoreState::seed(price, PERIOD_START);
     let mut average = MamaState::default();
     for today in PERIOD_START..n {
         let b = core.step(price, today);
@@ -809,7 +809,7 @@ pub(crate) fn mama_seed_scaled(
     price: &[f64; MAMA_LOOKBACK + 1], fast_limit: f64, slow_limit: f64,
     kernel: &mut [f64; MAMA_STATE_LEN],
 ) -> (f64, ScalePower) {
-    let mut core = HtCoreState::seed::<true>(price, PERIOD_START);
+    let mut core = HtCoreState::seed(price, PERIOD_START);
     let mut average = MamaState::default();
     for today in PERIOD_START..price.len() {
         let bar = core.step(price, today);

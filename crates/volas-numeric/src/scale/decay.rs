@@ -3,7 +3,7 @@
 
 use super::{BLOCK, LOWER, ScalePower, ScaledState, lower};
 use crate::ieee::near_decay;
-use crate::wide::{Wide, WideSum};
+use crate::wide::Wide;
 
 /// A stored word below this needs the current block of a lift: one block lower
 /// it would be near decay.
@@ -119,54 +119,4 @@ impl<const N: usize> ScaledState<N> {
             self.words = step(self.words, self.scale.input(input));
         }
     }
-}
-
-/// Warm up SMA-seeded EMAs without projecting small signed residuals. Keep
-/// the ordered EMA operations in wide units and the seed sum's expansion
-/// through cancellation.
-#[cold]
-pub fn wide_ema_seed<const N: usize>(
-    values: impl IntoIterator<Item = Wide>,
-    periods: [usize; N],
-    weighted: bool,
-) -> Option<(usize, [Wide; N])> {
-    if N == 0 || periods.contains(&0) {
-        return None;
-    }
-    let factors = periods.map(|p| 2.0 / (p as f64 + 1.0));
-    let mut count = [0; N];
-    let mut stages = [Wide::of(0.0); N];
-    let mut sums: [WideSum; N] = std::array::from_fn(|_| WideSum::default());
-    for (row, mut x) in values.into_iter().enumerate() {
-        for i in 0..N {
-            if count[i] == periods[i] {
-                let k = factors[i];
-                stages[i] = if k == 1.0 {
-                    x + Wide::of(0.0)
-                } else if weighted {
-                    x * k + stages[i] * (1.0 - k)
-                } else {
-                    (x - stages[i]) * k + stages[i]
-                };
-            } else if !x.is_nan() {
-                count[i] += 1;
-                if x.is_finite() {
-                    sums[i].add(x);
-                }
-                stages[i] = stages[i] + x;
-                if count[i] == periods[i] {
-                    stages[i] = if stages[i].is_zero() {
-                        sums[i].mean(periods[i])
-                    } else {
-                        stages[i] / periods[i] as f64
-                    };
-                }
-            }
-            x = if count[i] == periods[i] { stages[i] } else { Wide::NAN };
-        }
-        if count[N - 1] == periods[N - 1] {
-            return Some((row, stages));
-        }
-    }
-    None
 }

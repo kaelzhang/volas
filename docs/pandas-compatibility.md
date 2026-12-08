@@ -39,7 +39,7 @@ s.to_list()                       # to_numpy has NA caveats -> see its own secti
 s.iloc[...] / s.loc[...]
 s + s, s - 1, -s, ...             # elementwise arithmetic (an equal-length array / list pairs by position)
 s > 0, s == t, s != t, ...        # comparison -> bool Series
-s & t, s | t, ~s, s ^ t           # logical -> bool Series
+s & t, s | t, ~s, s ^ t           # bitwise -> bool or integer Series
 s.sum() / s.mean() / s.min() / s.max() / s.std(ddof=1) / s.var(ddof=1) / s.median()   # skip missing
 s.shift(n=1) / s.diff(n=1) / s.fillna(v) / s.ffill() / s.bfill()           # see Missing values: NA keeps the dtype
 s.isna() / s.notna() / s.dropna() / s.equals(t)
@@ -474,7 +474,7 @@ epoch nanoseconds when passed to `Timestamp` or used as a datetime index label.
 
 Datetime cells accept `NaT` text case-insensitively. A datetime comparison
 against that text raises the missing-value `TypeError`. NaT scalars in arithmetic
-or logical operations with a non-datetime column raise `TypeError`. Floating NaN
+or bitwise operations with a non-datetime column raise `TypeError`. Floating NaN
 in a list of datetimes or NaT scalars becomes a missing datetime cell.
 
 Writing a fractional value into an integer column **raises** — the int dtype is
@@ -525,11 +525,12 @@ volas.DataFrame({'a': [10, 20, 30]})['a'].shift(1).to_list()   # [<NA>, 10, 20]
 
 - **Producing NA** — `None` (or `volas.NA`) in a constructor list, the `shift` /
   `diff` gap, and the default fill of `where` / `mask`.
-- **Consuming NA** — reductions (`sum` / `mean` / `min` / …) and `count` skip it;
-  arithmetic propagates it (`x ∘ NA = NA`); `~` / `&` / `|` / `^` use Kleene
-  three-valued logic (`NA & False = False`, `NA | True = True`); `cumsum` / `abs`
-  / `round` / `clip` / indexing carry it through; `isna` / `notna` / `dropna` /
-  `fillna` / `ffill` / `bfill` work on every dtype.
+- **Consuming NA** — reductions (`sum` / `mean` / `min` / …) and `count` skip it.
+  Arithmetic, integer bitwise operations, and unary `~` propagate it. Boolean
+  results from `&` / `|` / `^` use Kleene logic (`NA & False = False`,
+  `NA | True = True`). `cumsum` / `abs` / `round` / `clip` / indexing carry it
+  through. `isna` / `notna` / `dropna` / `fillna` / `ffill` / `bfill` work on
+  every dtype.
 - **Comparisons** treat a missing value IEEE / numpy style: `==`, `<`, `<=`,
   `>`, `>=` involving NA compare `False`, while `!=` compares `True` — so a
   boolean mask is always pure `bool`, clean for `df[mask]`. Note the `!=`

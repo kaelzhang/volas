@@ -51,11 +51,29 @@ impl CastTarget<'_> {
         }
     }
 
-    /// The planned operation whose storage the cast admits.
-    pub fn op(self) -> ColumnOp {
+    /// What the cast's storage is called in an admission error.
+    pub fn role(self) -> &'static str {
         match self {
-            Self::Ingest { .. } => ColumnOp::IngestDatetime,
-            target => ColumnOp::Astype(target.dtype()),
+            Self::Ingest { .. } => "datetime values",
+            Self::DType(_) | Self::Datetime { .. } => "cast values",
+        }
+    }
+
+    /// The storage casting `col` to this target writes, once the cast's dtype rule
+    /// ([`check`](Self::check)) accepted `col`'s dtype — its refusal otherwise: the
+    /// one checked action a column cast, a frame cast and a cast planned before its
+    /// input exists ([`plan_ingest_datetime`](crate::plan_ingest_datetime)) share.
+    pub fn action(self, col: &Column) -> Result<ColumnOpAction> {
+        self.check(col.dtype())?;
+        Ok(super::plan::cast_layout(col, self))
+    }
+
+    /// Mandatory destination before the datetime validity scan can refine its bitmap.
+    pub(crate) fn pre_read_bytes(self, dtype: DType, rows: usize) -> u128 {
+        if matches!((self, dtype), (Self::DType(DType::I64), DType::Datetime)) {
+            rows as u128 * size_of::<i64>() as u128
+        } else {
+            0
         }
     }
 
@@ -140,11 +158,6 @@ fn unreadable_epoch(dtype: DType, conversion: EpochConversion) -> VolasError {
         EpochConversion::Ingest => "int32 / int64 / float32 / float64",
     };
     VolasError::DType(format!("cannot read a {dtype} column as an epoch timestamp (need {expected})"))
-}
-
-/// The error of a `pandas.to_datetime` ingestion of a `dtype` column it cannot read.
-pub(super) fn unreadable_ingestion(dtype: DType) -> VolasError {
-    unreadable_epoch(dtype, EpochConversion::Ingest)
 }
 
 impl Column {
@@ -252,10 +265,17 @@ impl Column {
     }
 
     /// Cast to `target` (pandas `astype`, `pandas.to_datetime`) after admitting the
-    /// cast column against `budget`; a refused plan allocates nothing. The one
-    /// entry of every dtype conversion.
+    /// cast column against `budget`; a dtype the cast does not take is refused before
+    /// the admission, and a refused plan allocates nothing. The one entry of every
+    /// dtype conversion: it admits the checked action the target derives for this
+    /// column ([`CastTarget::action`]).
     pub fn astype_in_budget(&self, target: CastTarget<'_>, budget: &mut crate::MemoryBudget) -> Result<Column> {
-        self.admitted(target.op(), budget, |col| col.cast_to(target))
+        let mandatory = target.pre_read_bytes(self.dtype(), self.len());
+        if mandatory != 0 {
+            budget.check_transient(self.len(), mandatory, target.role())?;
+        }
+        let plan = super::plan::ColumnOpPlan::for_action(self.len(), target.action(self)?, target.role());
+        self.admitted_plan(plan, budget, |col| col.cast_to(target))
     }
 
     /// [`astype_in_budget`](Self::astype_in_budget) against the host's physical memory.
@@ -347,8 +367,7 @@ impl Column {
             // sentinel as a literal 'NaN'/'NaT' value as a present string. The unified is_valid covers all three NA forms.
             DType::Utf8 => {
                 let n = self.len();
-                let payload = super::plan::astype_str_payload_bytes(self);
-                let has_nulls = self.has_missing();
+                let super::TextCastPrice { payload_bytes: payload, has_missing: has_nulls } = self.text_cast_price();
                 let kind = crate::BufferKind::StrColumn {
                     rows: n,
                     spare_rows: 0,
@@ -382,75 +401,14 @@ impl Column {
         let data_len = usize::try_from(payload)
             .map_err(|_| crate::materialization::reservation_error(n, "cast column bytes"))?;
         let mut builder = admitted.alloc_str_builder(slot, n, 0, data_len, 0)?;
+        // Each cell is written by the one formatter its price was counted with.
         let mut scratch = String::new();
-        use std::fmt::Write as _;
-        match self {
-            Column { data: ColumnData::F64(v) } => {
-                for &x in v.iter() {
-                    if x.is_nan() {
-                        builder.push("");
-                    } else {
-                        scratch.clear();
-                        let _ = write!(scratch, "{x}");
-                        builder.push(&scratch);
-                    }
-                }
-            }
-            Column { data: ColumnData::F32(v) } => {
-                for &x in v.iter() {
-                    if x.is_nan() {
-                        builder.push("");
-                    } else {
-                        scratch.clear();
-                        let _ = write!(scratch, "{x}");
-                        builder.push(&scratch);
-                    }
-                }
-            }
-            Column { data: ColumnData::I64(v, val) } => {
-                for (i, &x) in v.iter().enumerate() {
-                    if val.is_valid_in_bounds(i) {
-                        scratch.clear();
-                        let _ = write!(scratch, "{x}");
-                        builder.push(&scratch);
-                    } else {
-                        builder.push("");
-                    }
-                }
-            }
-            Column { data: ColumnData::I32(v, val) } => {
-                for (i, &x) in v.iter().enumerate() {
-                    if val.is_valid_in_bounds(i) {
-                        scratch.clear();
-                        let _ = write!(scratch, "{x}");
-                        builder.push(&scratch);
-                    } else {
-                        builder.push("");
-                    }
-                }
-            }
-            Column { data: ColumnData::Bool(v, val) } => {
-                for (i, &b) in v.iter().enumerate() {
-                    if val.is_valid_in_bounds(i) {
-                        builder.push(if b { "True" } else { "False" });
-                    } else {
-                        builder.push("");
-                    }
-                }
-            }
-            Column { data: ColumnData::Datetime(v) } => {
-                for &ns in v.iter() {
-                    if ns == datetime::NAT {
-                        builder.push("");
-                    } else {
-                        scratch.clear();
-                        let _ = datetime::write_ns(&mut scratch, ns);
-                        builder.push(&scratch);
-                    }
-                }
-            }
-            Column { data: ColumnData::Str(..) } => unreachable!("same-dtype returned above"), // LCOV_EXCL_LINE
-        }
+        let cells = self.for_each_text_cell(|cell| {
+            scratch.clear();
+            cell.write(&mut scratch);
+            builder.push(&scratch);
+        });
+        debug_assert!(cells, "a text column is returned before its cast to text");
         let validity = if has_nulls {
             admitted.alloc_validity_from_iter(slot, n, (0..n).map(|i| self.is_valid(i)))?
         } else {

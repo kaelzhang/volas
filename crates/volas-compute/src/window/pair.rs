@@ -5,7 +5,8 @@
 use super::{moments::DIRECT_ROWS, win_start};
 use crate::missing::is_missing;
 use volas_numeric::moments;
-use volas_numeric::window::{PairStatistic, SlidingPairSums};
+use volas_numeric::{SpillBudget, SpillExhausted};
+use volas_numeric::window::{PairStatistic, SlidingPairState};
 
 #[inline(always)]
 fn present((x, y): (f64, f64)) -> bool {
@@ -23,7 +24,8 @@ fn direct_at(
     statistic: PairStatistic,
     present_rows: &mut Vec<(f64, f64)>,
     normalized: &mut Vec<(f64, f64)>,
-) -> f64 {
+    budget: Option<&SpillBudget>,
+) -> Result<f64, SpillExhausted> {
     #[cfg(test)]
     super::tests::count_statistic_work(i + 1 - start);
     present_rows.clear();
@@ -33,19 +35,19 @@ fn direct_at(
     let n = present_rows.len();
     let rows = present_rows.iter().copied();
     if n < minimum {
-        return f64::NAN;
+        return Ok(f64::NAN);
     }
     match statistic {
         PairStatistic::Covariance(ddof) => {
-            let sum = moments::deviation_products(rows.clone());
-            moments::covariance_from(sum, n - ddof, false, || {
-                moments::recover_covariance_with_scratch(rows, n, n - ddof, normalized)
+            let sum = moments::try_deviation_products(rows.clone(), budget)?;
+            moments::try_covariance_from(sum, n - ddof, false, || {
+                moments::try_recover_covariance_with_scratch(rows, n, n - ddof, normalized, budget)
             })
         }
         PairStatistic::Correlation => {
-            let sums = moments::deviation_sums(rows.clone());
-            moments::correlation_from(sums, false, || {
-                moments::recover_correlation_with_scratch(rows, n, normalized)
+            let sums = moments::try_deviation_sums(rows.clone(), budget)?;
+            moments::try_correlation_from(sums, false, || {
+                moments::try_recover_correlation_with_scratch(rows, n, normalized, budget)
             })
         }
     }
@@ -60,8 +62,8 @@ pub(super) fn slide(
     statistic: PairStatistic,
 ) -> Vec<f64> {
     slide_into(
-        x, y, window, minimum, statistic, Vec::with_capacity(x.len()), Vec::new(), Vec::new(),
-    )
+        x, y, window, minimum, statistic, Vec::with_capacity(x.len()), Vec::new(), Vec::new(), None,
+    ).expect("ordinary window expansion can grow")
 }
 
 pub(super) fn recovery_bytes(rows: usize, window: usize) -> u128 {
@@ -79,29 +81,34 @@ pub(super) fn slide_into(
     mut out: Vec<f64>,
     mut present_rows: Vec<(f64, f64)>,
     mut normalized: Vec<(f64, f64)>,
-) -> Vec<f64> {
+    budget: Option<&SpillBudget>,
+) -> Result<Vec<f64>, SpillExhausted> {
     let minimum = statistic.minimum(minimum);
+    let mut read_direct = |start, i| {
+        direct_at(x, y, start, i, minimum, statistic, &mut present_rows, &mut normalized, budget)
+    };
     if window.min(x.len()) <= DIRECT_ROWS {
-        out.extend((0..x.len()).map(|i| {
-            direct_at(x, y, win_start(i, window), i, minimum, statistic, &mut present_rows, &mut normalized)
-        }));
-        return out;
+        for i in 0..x.len() {
+            out.push(read_direct(win_start(i, window), i)?);
+        }
+        return Ok(out);
     }
     let correlation = matches!(statistic, PairStatistic::Correlation);
-    let mut state = SlidingPairSums::default();
-    out.extend((0..x.len()).map(|i| {
+    let mut state = SlidingPairState::with_budget(budget);
+    for (i, &value) in x.iter().enumerate() {
         if i >= window {
-            state.update((x[i - window], y[i - window]), false, correlation);
+            state.try_update((x[i - window], y[i - window]), false, correlation)?;
         }
-        state.update((x[i], y[i]), true, correlation);
-        if state.count() < minimum {
-            return f64::NAN;
-        }
+        state.try_update((value, y[i]), true, correlation)?;
         let start = win_start(i, window);
-        if i - start < DIRECT_ROWS || !state.can_slide() {
-            return direct_at(x, y, start, i, minimum, statistic, &mut present_rows, &mut normalized);
-        }
-        state.read(statistic)
-    }));
-    out
+        let value = if state.count() < minimum {
+            f64::NAN
+        } else if i - start < DIRECT_ROWS || !state.can_slide() {
+            read_direct(start, i)?
+        } else {
+            state.try_read(statistic)?
+        };
+        out.push(value);
+    }
+    Ok(out)
 }

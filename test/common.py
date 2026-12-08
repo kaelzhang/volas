@@ -30,7 +30,6 @@ def _whole(message: str) -> str:
 # that branch must not match.
 _NUMPY_BYTES = 'NumPy byte-string and void values hold bytes, and bytes have no volas dtype'
 BYTES_REFUSAL = _whole(_NUMPY_BYTES)
-MASKED_BYTES_REFUSAL = _whole('masked ' + _NUMPY_BYTES)
 COMPLEX_REFUSAL = _whole('complex values have no volas dtype; take .real / .imag / abs() explicitly')
 TIMEDELTA_REFUSAL = _whole(
     "timedelta values have no volas dtype; convert them explicitly, e.g. arr / np.timedelta64(1, 's') "

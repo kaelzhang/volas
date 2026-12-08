@@ -21,6 +21,12 @@ impl LiveState for Total {
     fn write_snapshot(&self, _: &[()], output: &mut [f64]) { output[0] = self.sum; }
 
     fn previous(&self) -> Option<Self> { self.undo.map(|sum| Self { sum, undo: None }) }
+
+    fn storage_len(&self) -> usize { 0 }
+
+    fn seed_storage(&self, _: &[f64], storage: &mut [()]) -> Option<()> {
+        storage.is_empty().then_some(())
+    }
 }
 
 fn session(total: Total) -> StateBuffer {
@@ -249,26 +255,27 @@ fn a_word_session_is_copied_only_while_another_owner_holds_it() {
         for success in [false, true] {
             let mut df = ema_words();
             add_row(&mut df);
-            let mut record = std::ptr::null();
             let step = |_: &DataFrame, prior: &[f64], _: usize, next: &mut [f64]| {
-                record = prior.as_ptr();
                 next[0] = prior[0] + 1.0;
                 Some(next[0])
             };
             assert_eq!(df.resume_computed_value("ema", step).unwrap(), Some(4.0));
             let session = df.computed["ema"].state.clone().unwrap();
             assert_eq!(session.words(), Some(&[4.0][..]), "a live word session reads as its words");
-            assert!(df.computed["ema"].state_before_last.as_ref().unwrap().same_allocation(&session));
+            let before = df.computed["ema"].state_before_last.as_ref().unwrap();
+            assert!(before.same_allocation(&session));
+            let committed = session.words().unwrap().as_ptr();
+            let record = before.words().unwrap().as_ptr();
             let held = (sharing == 1).then(|| session.clone());
             let observed = (sharing == 2).then(|| session.is_released());
             drop(session);
             add_row(&mut df);
             let output = df.resume_computed_value("ema", |_, prior, _, next| {
                 assert_eq!(prior, &[4.0]);
-                // An exclusive session writes the next row beside its record, in place.
-                assert!(!std::ptr::eq(next.as_ptr(), record), "the row before is never the step's buffer");
-                let offset = (next.as_ptr() as usize).abs_diff(record as usize);
-                assert_eq!(offset <= 2 * size_of::<f64>(), sharing == 0, "an exclusive session has no copy");
+                assert!(!std::ptr::eq(next.as_ptr(), record), "the row before is never scratch");
+                assert!(!std::ptr::eq(next.as_ptr(), committed), "the original committed row is never scratch");
+                assert!(!std::ptr::eq(next.as_ptr(), prior.as_ptr()), "the source is never scratch");
+                assert_eq!(std::ptr::eq(prior.as_ptr(), committed), sharing == 0, "an exclusive session has no copy");
                 next[0] = 5.0;
                 success.then_some(5.0)
             }).unwrap();

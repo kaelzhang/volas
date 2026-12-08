@@ -1,6 +1,9 @@
 import json
 import os
 from pathlib import Path
+import shlex
+import subprocess
+import sys
 import warnings
 
 import pytest
@@ -90,6 +93,28 @@ def pytest_collection_modifyitems(config, items):
     if deselected:
         config.hook.pytest_deselected(items=deselected)
     items[:] = kept
+
+
+@pytest.fixture(scope="session")
+def host_cap_library(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    if sys.platform == "darwin":
+        flags, suffix, libraries = ["-dynamiclib"], ".dylib", []
+    elif sys.platform.startswith("linux"):
+        flags, suffix, libraries = ["-shared", "-fPIC"], ".so", ["-ldl"]
+    else:
+        pytest.skip("host cap interposition requires Linux or macOS")
+
+    source = Path(__file__).resolve().parent / "fixtures" / "host_cap.c"
+    library = tmp_path_factory.mktemp("host_cap") / f"host_cap{suffix}"
+    compiler = shlex.split(os.environ.get("CC") or "cc")
+    command = [*compiler, *flags, str(source), "-o", str(library), *libraries]
+    try:
+        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    except OSError as error:
+        pytest.fail(f"Could not run {shlex.join(command)}\n{error}")
+    if result.returncode != 0:
+        pytest.fail(f"{shlex.join(command)} exited with status {result.returncode}\n{result.stdout}")
+    return library
 
 
 @pytest.fixture

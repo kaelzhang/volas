@@ -442,6 +442,12 @@ mod tests {
             ENCODES.set(ENCODES.get() + 1);
             output[0] = self.0;
         }
+
+        fn storage_len(&self) -> usize { 0 }
+
+        fn seed_storage(&self, _: &[f64], storage: &mut [()]) -> Option<()> {
+            storage.is_empty().then_some(())
+        }
     }
 
     #[test]
@@ -498,7 +504,7 @@ mod tests {
         assert_eq!(encodes(), 4);
     }
 
-    /// An activity that keeps storage beside its header and seeds it from no words.
+    /// An activity with two storage words beside its header.
     #[derive(Clone, Copy)]
     struct Tape;
 
@@ -510,11 +516,18 @@ mod tests {
         fn write_snapshot(&self, storage: &[f64], output: &mut [f64]) { output.copy_from_slice(storage); }
 
         fn storage_len(&self) -> usize { 2 }
+
+        fn seed_storage(&self, words: &[f64], storage: &mut [f64]) -> Option<()> {
+            if storage.len() != self.storage_len() || storage.len() != words.len() {
+                return None;
+            }
+            storage.copy_from_slice(words);
+            Some(())
+        }
     }
 
     /// A copied session takes the storage of the shared session it copies; one opened
-    /// from a state of another form seeds it from that state's words (by default, not at
-    /// all: it starts at its default).
+    /// from a state of another form seeds it from that state's words.
     #[test]
     fn a_copied_session_takes_its_storage_from_its_source() {
         let snapshot = |state: &StateBuffer| state.snapshot(0, &mut MemoryBudget::host_default()).unwrap().into_owned();
@@ -531,7 +544,7 @@ mod tests {
         let frozen = StateBuffer::try_from(vec![1.0, 2.0]).unwrap();
         let mut copy = None;
         StateBuffer::stage_copy(&mut copy, Tape, &frozen, 0).unwrap();
-        assert_eq!(snapshot(copy.as_ref().unwrap()), [0.0, 0.0]);
+        assert_eq!(snapshot(copy.as_ref().unwrap()), [1.0, 2.0]);
     }
 
     #[test]

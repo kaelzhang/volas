@@ -240,7 +240,7 @@ pub fn willr_with(high: &[f64], low: &[f64], close: &[f64], period: usize, withi
 
 fn willr_kernel<const BANDED: bool>(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
     // The tracker reads its inputs unchecked: inputs of unequal length line up no row.
-    if !super::same_len(&[high, low, close]) {
+    if !crate::missing::same_len(&[high, low, close]) {
         return Vec::new();
     }
     let n = close.len();
@@ -478,21 +478,35 @@ pub fn ultosc_pass<S: crate::pass::StateSink>(high: &[f64],
 pub fn ultosc_pass_with<S: crate::pass::StateSink>(
     bars @ [high, low, close]: [&[f64]; 3], periods: [usize; 3], origin: usize, bounded: bool, states: &mut S,
 ) -> Vec<f64> {
-    if !crate::raw::indicators::same_len(&bars) { return Vec::new(); }
+    if !crate::missing::same_len(&bars) { return Vec::new(); }
     let n = close.len();
     let [p1, p2, p3] = periods;
     let lookback = p1.max(p2).max(p3);
     if periods.contains(&0) || lookback >= n || origin.checked_add(n - 1).is_none() {
-        return vec![f64::NAN; n];
+        return states.output(n, f64::NAN).unwrap_or_default();
     }
-    // The terms once (term `j` is bar `j + 1`'s): every window reads each twice.
-    let terms = ultosc_terms(high, low, close);
-    if bounded || volas_core::missing::input_fact(terms.as_flattened()).is_bounded() {
-        ultosc_slide::<true, S>(&terms, bars, periods, lookback, origin, states)
-    } else {
-        ultosc_slide::<false, S>(&terms, bars, periods, lookback, origin, states)
-    }
+    let live = states.resident_bytes();
+    let Some(mut terms) = crate::pass::scratch::<[f64; 2]>(states, n - 1, live) else { return Vec::new(); };
+    ultosc_terms(high, low, close, &mut terms);
+    states.with_resident(terms.capacity() as u128 * size_of::<[f64; 2]>() as u128, |states| {
+        if bounded || volas_core::missing::input_fact(terms.as_flattened()).is_bounded() {
+            ultosc_slide::<true, S>(&terms, bars, periods, lookback, origin, states)
+        } else {
+            ultosc_slide::<false, S>(&terms, bars, periods, lookback, origin, states)
+        }
+    })
 }
+
+/// The output and the buying-pressure/true-range pair per bar after the first.
+#[doc(hidden)]
+pub fn ultosc_workset(rows: usize, periods: [usize; 3]) -> crate::raw::KernelWorkset {
+    let realizable = !periods.contains(&0) && periods.into_iter().all(|period| period < rows);
+    let terms = if realizable { rows - 1 } else { 0 };
+    crate::raw::KernelWorkset::with_scratch::<[f64; 2]>(rows, terms)
+}
+
+#[doc(hidden)]
+pub const ULTOSC_STATE_WORDS: usize = 3 * Slide::<2>::STATE;
 
 fn ultosc_slide<const BOUNDED: bool, S: crate::pass::StateSink>(
     terms: &[[f64; 2]], bars: [&[f64]; 3], periods: [usize; 3], lookback: usize, origin: usize, states: &mut S,
@@ -501,32 +515,32 @@ fn ultosc_slide<const BOUNDED: bool, S: crate::pass::StateSink>(
     let mut slides = [Slide::<2>::at(origin); 3];
     let mut wide = [None, None, None];
     let mut slide_recovery = [None, None, None];
-    (0..n).map(|row| {
-        let value = ultosc_row::<BOUNDED>(
+    let Some(mut values) = states.output(n, f64::NAN) else { return Vec::new(); };
+    for (row, value) in values.iter_mut().enumerate() {
+        *value = ultosc_row::<BOUNDED>(
             |j| terms[j], bars, periods, lookback, row, &mut slides, &mut wide, &mut slide_recovery,
         );
         states.record(row, n, |out| {
             for slide in &slides { slide.append_state(out); }
         });
-        value
-    }).collect()
+    }
+    values
 }
 
 // The numerical recurrence needs only the prepared terms. Keep their input
 // witness and cold repair outside its register frame, once per column.
 #[inline(never)]
-fn ultosc_terms(high: &[f64], low: &[f64], close: &[f64]) -> Vec<[f64; 2]> {
+fn ultosc_terms(high: &[f64], low: &[f64], close: &[f64], terms: &mut Vec<[f64; 2]>) {
     let n = close.len();
     let mut witness = missing::Finiteness::default();
-    let mut terms: Vec<[f64; 2]> = (1..n).map(|i| {
+    terms.extend((1..n).map(|i| {
         let inputs = [high[i], low[i], close[i], close[i - 1]];
         witness.record(ultosc_witness(inputs));
         ultosc_values(inputs)
-    }).collect();
+    }));
     if !witness.all_finite() {
-        ultosc_repair_terms(&mut terms, high, low, close);
+        ultosc_repair_terms(terms, high, low, close);
     }
-    terms
 }
 
 /// ULTOSC's `[buying pressure, true range]` of bar `i >= 1`: `close − min(low, prev
@@ -626,7 +640,7 @@ pub fn ultosc_state(
     origin: usize,
 ) -> Option<Vec<f64>> {
     if [p1, p2, p3].contains(&0) { return None; }
-    if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
+    if !crate::missing::same_len(&[high, low, close]) { return None; }
     state_after(Slide::<2>::initial(origin).repeat(3), close.len(), |row, prev, next| {
         ultosc_step(high, low, close, p1, p2, p3, row, prev, next)
     })
@@ -645,7 +659,7 @@ pub fn ultosc_step(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
+    if !crate::missing::same_len(&[high, low, close]) { return None; }
     const S: usize = Slide::<2>::STATE;
     let periods = [p1, p2, p3];
     if periods.contains(&0) || row >= close.len() || state.len() != 3 * S || next.len() != 3 * S {

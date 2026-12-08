@@ -6,7 +6,7 @@ use volas_core::{Result, VolasError};
 use crate::operands::Frame;
 use crate::types::{Ast, Bound, BoundNode, Command, Continuation, Node, UnaryOp};
 
-use super::anchor_plan::{AnchorPlan, direct_finite_inputs};
+use super::anchor_plan::AnchorPlan;
 
 #[derive(Clone, Copy)]
 pub(crate) enum ExecMode {
@@ -111,7 +111,7 @@ impl DirectiveExecPlan {
         let direct_bitmap = u128::from(output == 1);
         let validity = direct_bitmap * height.div_ceil(64) * 8;
         let operator_validity = nullable_operators(node.node()) * height.div_ceil(64) * 8;
-        let rolling_scratch = indicator_scratch(node.node(), rows, df.map_or(0, |frame| frame.origin()));
+        let rolling_scratch = indicator_scratch(df, node.node(), rows, df.map_or(0, |frame| frame.origin()), mode);
         let carried = match mode {
             ExecMode::Stateless => 0,
             ExecMode::WithStates | ExecMode::ForCache { .. } | ExecMode::RawReplay { .. } => {
@@ -145,17 +145,17 @@ impl DirectiveExecPlan {
             ExecMode::RawReplay { .. } => rows,
             _ => df.map_or(rows, |frame| rows.min(frame.height())),
         };
-        let gathered = match (mode, df, node.continuation()) {
-            (ExecMode::ForCache { .. }, Some(df), Continuation::Own(cmd))
-                if direct_finite_inputs(df, &super::bound(cmd)) => 0,
-            _ => gather_slots(df, node.node(), mode) as u128 * gather_rows as u128 * 8,
+        let gathered = gather_storage(df, node.node(), gather_rows);
+        let replay = if matches!(mode, ExecMode::Stateless) { 0 } else {
+            warm_replay_bytes(df, node.continuation(), rows)
         };
         let retained = output;
         let recurrence = recurrence_working_bytes(node.continuation(), mode);
         let transient = operands.saturating_add(chain_slots).saturating_add(gathered)
             .saturating_add(operator_validity).saturating_add(rolling_scratch)
             .saturating_add(capture_scratch).saturating_add(marks_bytes)
-            .saturating_add(carried).saturating_add(capture_bytes).saturating_add(recurrence);
+            .saturating_add(carried).saturating_add(capture_bytes).saturating_add(recurrence)
+            .saturating_add(replay);
         let workspace = layout.push_workspace(retained, transient);
         Self { layout, workspace, mark_count: count, capture }
     }
@@ -236,7 +236,18 @@ impl DirectiveExecPlan {
     pub(super) fn resume_storage_in(df: Frame<'_>, node: &Ast, rows: usize, carried_words: usize, live_bytes: u128) -> Result<AdmittedWorkspace> {
         // A sliced frame can retain a longer ring than the rows it can read.
         // Account for the retained state and the buffers that advance it.
-        let retained = (carried_words as u128).saturating_mul(24).saturating_add(live_bytes);
+        // When the saved tail cannot be read in place, resume owns a row map,
+        // one copied operand per input and a result before scattering it.
+        let slots = match node.continuation() {
+            Continuation::Own(cmd) => cmd.args.spec.series.len(),
+            Continuation::Chain(chain) => chain.nodes.iter().map(|child| match child.continuation() {
+                Continuation::Own(cmd) => cmd.args.spec.series.len(),
+                _ => 0,
+            }).max().unwrap_or(0),
+            Continuation::None => 0,
+        };
+        let gathered = rows as u128 * (size_of::<usize>() + (slots + 1) * size_of::<f64>()) as u128;
+        let retained = (carried_words as u128).saturating_mul(24).saturating_add(live_bytes).saturating_add(gathered);
         Self::prepare(Some(df), node, rows, ExecMode::WithStates, AnchorPlan::default(), retained)
             .admit(&mut MemoryBudget::host_default(), None::<std::iter::Empty<usize>>)
             .map(|plan| plan.storage)
@@ -244,27 +255,41 @@ impl DirectiveExecPlan {
 
 }
 
+fn warm_replay_bytes(df: Option<Frame<'_>>, continuation: &Continuation, rows: usize) -> u128 {
+    match continuation {
+        Continuation::Own(cmd) if cmd.args.spec.history(&cmd.args) == crate::spec::History::Recursive => {
+            // An unseeded continuation copies its retained and newly arrived
+            // complete rows even when the original operands were borrowed.
+            let lookback = cmd.args.spec.lookback_of(&cmd.args);
+            let warm = crate::lookback::warm_span(lookback);
+            let cells = super::workset::warm_replay_rows(df, cmd, rows, warm, lookback.saturating_add(1)) as u128;
+            cells * (cmd.args.spec.series.len() as u128 + 2) * size_of::<f64>() as u128
+        }
+        Continuation::Chain(chain) => chain.nodes.iter()
+            .map(|node| warm_replay_bytes(df, node.continuation(), rows)).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
 // Gathering holds a position map and one input copy per read. Nested commands
 // gather sequentially while the other live expression buffers are in row_storage.
-fn gather_slots(df: Option<Frame<'_>>, node: &BoundNode, mode: ExecMode) -> usize {
+fn gather_storage(df: Option<Frame<'_>>, node: &BoundNode, rows: usize) -> u128 {
     let own = |cmd: &Command<Bound>| {
-        if matches!(mode, ExecMode::Stateless)
-            && cmd.args.spec.history(&cmd.args) != crate::spec::History::Recursive
-        {
+        if cmd.args.spec.history(&cmd.args) != crate::spec::History::Recursive {
             0
         } else {
-            cmd.args.spec.series.len() + 1
+            super::workset::gather_bytes(df, cmd, rows)
         }
     };
     match node {
         Node::Command(cmd) if cmd.args.slot.is_none() => {
-            own(cmd).max(cmd.series.iter().map(|child| gather_slots(df, child, mode)).max().unwrap_or(0))
+            own(cmd).max(cmd.series.iter().map(|child| gather_storage(df, child, rows)).max().unwrap_or(0))
         }
         Node::Name(name) if df.is_none_or(|df| !df.has_column(name)) => {
             super::as_command(node).as_deref().map_or(0, own)
         }
-        Node::Unary { operand, .. } => gather_slots(df, operand, mode),
-        Node::Binary { left, right, .. } => gather_slots(df, left, mode).max(gather_slots(df, right, mode)),
+        Node::Unary { operand, .. } => gather_storage(df, operand, rows),
+        Node::Binary { left, right, .. } => gather_storage(df, left, rows).max(gather_storage(df, right, rows)),
         _ => 0,
     }
 }
@@ -280,22 +305,48 @@ fn nullable_operators(node: &BoundNode) -> u128 {
     }
 }
 
-fn indicator_scratch(node: &BoundNode, rows: usize, origin: usize) -> u128 {
+fn indicator_scratch(df: Option<Frame<'_>>, node: &BoundNode, rows: usize, origin: usize, mode: ExecMode) -> u128 {
+    let recurse = |node: &BoundNode| indicator_scratch(df, node, rows, origin, mode);
+    let own = |cmd: &Command<Bound>| {
+        let capture = !matches!(mode, ExecMode::Stateless);
+        if let Some(layout) = super::workset::kernel_workset(&cmd.name, cmd.sub.as_deref(), &cmd.args.values, rows, capture) {
+            return layout.peak_bytes.saturating_sub(layout.retained_bytes);
+        }
+        // The optional booleans and the byte validity scratch coexist with the
+        // boolean column while the binding packs the final validity bitmap.
+        let bool_scratch = if matches!((cmd.name.as_str(), cmd.sub.as_deref()),
+            ("style", Some("bullish" | "bearish"))) {
+            rows as u128 * (size_of::<Option<bool>>() + size_of::<bool>()) as u128
+        } else { 0 };
+        // The doji average and its output coexist even with borrowed OHLC.
+        let candle = if matches!((cmd.name.as_str(), cmd.sub.as_deref()), ("style", Some("doji"))) {
+            rows as u128 * size_of::<f64>() as u128
+        } else { 0 };
+        let composite = if !capture && super::window::has_finite_difference(&cmd.name, cmd.sub.as_deref(), &cmd.args.values) {
+            0
+        } else {
+            super::window::composite_scratch(&cmd.name, cmd.sub.as_deref(), &cmd.args.values, rows, origin)
+        };
+        composite
+            .max(super::workset::window_scratch(df, cmd, rows))
+            .max(super::workset::trima_scratch(df, cmd, rows, !matches!(mode, ExecMode::Stateless)))
+            .max(bool_scratch)
+            .max(candle)
+    };
     match node {
-        Node::Unary { operand, .. } => indicator_scratch(operand, rows, origin),
-        Node::Binary { left, right, .. } => indicator_scratch(left, rows, origin).max(indicator_scratch(right, rows, origin)),
+        Node::Unary { operand, .. } => recurse(operand),
+        Node::Binary { left, right, .. } => recurse(left).max(recurse(right)),
         Node::Command(cmd) if cmd.args.slot.is_none() => {
             let period_slot = match cmd.name.as_str() {
                 "stoch" | "stochf" => Some(0),
                 "stochrsi" => Some(1),
                 _ => None,
             };
-            let own = period_slot.map_or(0, |slot| cmd.args.values[slot].as_usize().min(rows) as u128 * 16);
-            let composite = super::window::composite_scratch(&cmd.name, cmd.sub.as_deref(), &cmd.args.values, rows, origin);
-            own.max(composite).max(cmd.series.iter().map(|child| indicator_scratch(child, rows, origin)).max().unwrap_or(0))
+            let extrema = period_slot.map_or(0, |slot| cmd.args.values[slot].as_usize().min(rows) as u128 * 16);
+            extrema.max(own(cmd)).max(cmd.series.iter().map(recurse).max().unwrap_or(0))
         }
-        Node::Name(name) if matches!(name.as_str(), "apo" | "ppo" | "bias" | "dma" | "macdext") => super::as_command(node)
-            .map_or(0, |cmd| super::window::composite_scratch(&cmd.name, cmd.sub.as_deref(), &cmd.args.values, rows, origin)),
+        Node::Name(name) if df.is_none_or(|frame| !frame.has_column(name)) => super::as_command(node)
+            .as_deref().map_or(0, own),
         _ => 0,
     }
 }
@@ -397,8 +448,7 @@ fn command_bytes(df: Option<Frame<'_>>, cmd: &Command<Bound>) -> (u128, u128) {
     };
     // A TRIMA capture over missing rows can keep its inner/outer SMA values
     // and the delayed input and output of its lagging SMA at the same time.
-    let trima_scratch = if cmd.name == "trima"
-        || trima_slots.iter().any(|&slot| cmd.args.values.get(slot).is_some_and(|arg| arg.as_usize() == 5))
+    let trima_scratch = if trima_slots.iter().any(|&slot| cmd.args.values.get(slot).is_some_and(|arg| arg.as_usize() == 5))
     {
         3 * 8
     } else { 0 };
@@ -412,7 +462,20 @@ fn operand_bytes(df: Option<Frame<'_>>, op: &BoundNode) -> (u128, u128) {
             let copy = column_copy_bytes(df, name);
             (copy, copy)
         }
-        Node::Command(cmd) if cmd.args.slot.is_some() => (0, 0),
+        Node::Name(name) if df.is_some_and(|frame| frame.has_column(name)) => {
+            let copy = column_copy_bytes(df, name);
+            (copy, copy)
+        }
+        Node::Command(cmd) if let Some(slot) = cmd.args.slot => {
+            let copy = df.and_then(|frame| frame.try_slot(slot))
+                .map_or(0, |(column, _)| if column.as_f64().is_some() { 0 } else { 8 });
+            (copy, copy)
+        }
+        Node::Command(_) | Node::Unary { .. } | Node::Binary { .. } => {
+            let (eval_peak, res) = node_bytes(df, op);
+            let peak = if res == 8 { eval_peak } else { eval_peak.max(res.saturating_add(8)) };
+            (peak, 8)
+        }
         _ => {
             let (eval_peak, res) = node_bytes(df, op);
             (eval_peak.max(res.saturating_add(8)), 8)

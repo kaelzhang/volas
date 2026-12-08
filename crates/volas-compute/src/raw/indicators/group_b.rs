@@ -4,7 +4,7 @@
 //! accumulators publish their continuation states from the batch pass; recursive
 //! members carry a `*_final_state` / `*_resume` pair like Group A.
 
-use crate::missing;
+use crate::{guard::Slide, missing};
 use volas_numeric::ieee::ratio_operands_need_tail_recovery;
 use volas_numeric::wide::Wide;
 use volas_numeric::window::{SlidingQuotientSum, SlidingWideSum};
@@ -84,10 +84,17 @@ fn ratio_of_terms(
     scale: f64,
     terms: impl Fn(usize) -> [Wide; 2],
 ) -> f64 {
-    let [a, b] = sums.get_or_insert_with(|| std::array::from_fn(|_| SlidingWideSum::new(period)));
-    a.step(row, |i| terms(i)[0]);
-    b.step(row, |i| terms(i)[1]);
-    ((a.total() / b.total()) * Wide::of(scale)).value()
+    let rings = sums.get_or_insert_with(|| std::array::from_fn(|_| SlidingWideSum::new(period)));
+    read_ratio(rings, row, scale, terms).expect("unbudgeted ratio recovery")
+}
+
+fn read_ratio(
+    [a, b]: &mut [SlidingWideSum; 2], row: usize, scale: f64,
+    terms: impl Fn(usize) -> [Wide; 2],
+) -> Result<f64, volas_numeric::window::WideWindowError> {
+    a.try_step(row, |i| terms(i)[0])?;
+    b.try_step(row, |i| terms(i)[1])?;
+    Ok(((a.total() / b.total()) * Wide::of(scale)).value())
 }
 
 /// Vortex Indicator (+VI / −VI): `+VM = |high − prev low|`, `−VM = |low − prev high|`;
@@ -99,7 +106,7 @@ pub fn vortex(high: &[f64], low: &[f64], close: &[f64], n: usize, plus: bool, or
 
 /// Vortex from prices with an optional proof that inputs are finite.
 pub fn vortex_with([high, low, close]: [&[f64]; 3], n: usize, plus: bool, origin: usize, complete: bool) -> Vec<f64> {
-    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
+    if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
     let len = high.len();
     let (current, prior) = if plus { (high, low) } else { (low, high) };
     let mut terms = Vec::with_capacity(len);
@@ -190,7 +197,7 @@ fn vortex_wide(
 /// BRAR — AR (人气指标) = `Σₙ(H − O) / Σₙ(O − L) × 100`. `H − O` and `O − L` are always ≥ 0.
 /// Source: 通达信 / MBA智库 — 人气意愿指标 (BRAR).
 pub fn brar_ar(open: &[f64], high: &[f64], low: &[f64], n: usize, origin: usize) -> Vec<f64> {
-    if !crate::raw::indicators::same_len(&[open, high, low]) { return Vec::new(); }
+    if !crate::missing::same_len(&[open, high, low]) { return Vec::new(); }
     brar::<false>(high.len(), n, origin, |i| [high[i], low[i], open[i]])
 }
 
@@ -198,7 +205,7 @@ pub fn brar_ar(open: &[f64], high: &[f64], low: &[f64], n: usize, origin: usize)
 /// The `max(0, …)` clamp is the 通达信 convention (a high below — or low above — the prior
 /// close contributes nothing). Source: 通达信 / MBA智库 — 人气意愿指标 (BRAR).
 pub fn brar_br(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize) -> Vec<f64> {
-    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
+    if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
     brar::<true>(high.len(), n, origin, |i| [high[i], low[i], close[i - 1]])
 }
 
@@ -262,39 +269,20 @@ pub fn vr_pass<S: crate::pass::StateSink>(close: &[f64], volume: &[f64], n: usiz
 /// Batch VR with the finiteness guarantee of its original inputs when available.
 pub fn vr_pass_with<S: crate::pass::StateSink>(close: &[f64], volume: &[f64], n: usize, origin: usize, complete: bool, states: &mut S) -> Vec<f64> {
     if close.len() != volume.len() { return Vec::new(); }
-    let len = close.len();
-    let (mut uv, mut dv, mut pv) = (vec![f64::NAN; len], vec![f64::NAN; len], vec![f64::NAN; len]);
-    if complete {
-        for i in 1..len {
-            [uv[i], dv[i], pv[i]] = vr_volumes::<true>(close, volume, i);
-        }
-    } else {
-        for i in 1..len {
-            [uv[i], dv[i], pv[i]] = vr_volumes::<false>(close, volume, i);
-        }
-    }
-    let (mut a, mut b, mut c) = (states.child(), states.child(), states.child());
-    let mut muv = kernels::sma_internal_pass(&uv, n, origin, &mut a);
-    let mdv = kernels::sma_internal_pass(&dv, n, origin, &mut b);
-    let scale = vr_scale(n);
+    let rows = close.len();
+    let Some(slide) = Slide::<1>::for_unshifted::<S>(origin, rows).filter(|_| n > 0) else {
+        return states.output(rows, f64::NAN).unwrap_or_default();
+    };
+    let mut previous = [0.0; VR_STATE_WORDS];
+    for stage in previous.chunks_exact_mut(kernels::SMA_STATE) { slide.write_state(stage); }
     let mut wide = None;
-    if len > n && n > 0 && len >= 3 && pv[1..].chunks(16).all(|block| {
-        block.iter().fold(true, |zero, value| zero & (value.to_bits() == 0))
-    }) {
-        // No flat-close flow: the third sum is exactly zero, including at the
-        // published checkpoints. The other two means supply the warm-up NaNs.
-        states.compose(len, &[&a, &b], kernels::SMA_STATE, |end, out| kernels::sma_append_zero_state(out, n, origin, end, 1));
-        for (i, (u, d)) in muv.iter_mut().zip(mdv).enumerate() {
-            *u = vr_read([*u, d, 0.0], scale, n, i, || vr_wide(close, volume, n, i, &mut wide));
+    crate::raw::working_set::try_row_pass(rows, states, &mut previous, &mut [0.0; VR_STATE_WORDS], 0, |row, prev, next, live| {
+        if complete {
+            resume::vr_row::<true>(close, volume, n, row, prev, next, &mut wide, live)
+        } else {
+            resume::vr_row::<false>(close, volume, n, row, prev, next, &mut wide, live)
         }
-    } else {
-        let mpv = kernels::sma_internal_pass(&pv, n, origin, &mut c);
-        states.compose(len, &[&a, &b, &c], 0, |_, _| {});
-        for (i, ((u, d), p)) in muv.iter_mut().zip(mdv).zip(mpv).enumerate() {
-            *u = vr_read([*u, d, p], scale, n, i, || vr_wide(close, volume, n, i, &mut wide));
-        }
-    }
-    muv
+    })
 }
 
 /// VR's numerator and denominator from the window means, the sums fitted into range
@@ -324,27 +312,35 @@ fn vr_parts([u, d, p]: [f64; 3], scale: f64) -> (f64, f64) {
 /// flat volumes (each sum is its mean times `n`), the one owner for the full
 /// computation and the step.
 #[inline]
-pub(super) fn vr_of(means: [f64; 3], n: usize, row: usize, close: &[f64], volume: &[f64]) -> f64 {
-    vr_read(means, vr_scale(n), n, row, || vr_wide(close, volume, n, row, &mut None))
-}
-
-#[inline(always)]
-fn vr_read(means: [f64; 3], scale: f64, n: usize, row: usize, recover: impl FnOnce() -> f64) -> f64 {
-    let (num, den) = vr_parts(means, scale);
+pub(super) fn vr_of(
+    means: [f64; 3], n: usize, row: usize, close: &[f64], volume: &[f64], wide: &mut Option<[SlidingWideSum; 2]>,
+    live: u128,
+) -> volas_core::Result<f64> {
+    let (num, den) = vr_parts(means, vr_scale(n));
     if (ratio_operands_need_tail_recovery(num, den) || !num.is_finite() || !den.is_finite()) && n > 0 && row >= n {
-        recover()
+        vr_wide(close, volume, n, row, wide, live)
     } else {
-        volas_numeric::algebra::ratio_product(num, den, 100.0)
+        Ok(volas_numeric::algebra::ratio_product(num, den, 100.0))
     }
 }
 
 #[cold]
-fn vr_wide(close: &[f64], volume: &[f64], n: usize, row: usize, sums: &mut Option<[SlidingWideSum; 2]>) -> f64 {
-    ratio_of_terms(sums, n, row, 100.0, |i| {
+fn vr_wide(
+    close: &[f64], volume: &[f64], n: usize, row: usize, sums: &mut Option<[SlidingWideSum; 2]>, live: u128,
+) -> volas_core::Result<f64> {
+    let memory = || volas_core::VolasError::Memory("cannot reserve volume ratio recovery".into());
+    if sums.is_none() {
+        // A sum of two binary64 volumes, one halved, remains in the compact domain.
+        let bytes = SlidingWideSum::compact_storage(n).ok_or_else(memory)?;
+        volas_core::admit_bytes(n, live + 2 * bytes as u128, "volume ratio recovery")?;
+        let ring = || SlidingWideSum::try_new(n, bytes).map_err(|_| memory());
+        *sums = Some([ring()?, ring()?]);
+    }
+    read_ratio(sums.as_mut().expect("admitted ratio rings"), row, 100.0, |i| {
         let [up, down, flat] = vr_volumes::<false>(close, volume, i);
         let half = Wide::new(flat, -1);
         [Wide::of(up) + half, Wide::of(down) + half]
-    })
+    }).map_err(|_| memory())
 }
 
 /// Coppock Curve = `WMA_w(ROC_long + ROC_short)`, `ROC_p = (C / C₋ₚ − 1) × 100`.
@@ -360,45 +356,46 @@ pub fn coppock_pass<S: crate::pass::StateSink>(close: &[f64], w: usize, roc_long
 
 /// Batch pass using the caller's remembered all-finite input fact.
 #[allow(clippy::too_many_arguments)]
-pub fn coppock_pass_with<S: crate::pass::StateSink>(close: &[f64], w: usize, roc_long: usize, roc_short: usize, origin: usize, complete: bool, states: &mut S) -> Vec<f64> {
-    let len = close.len();
-    let sum = missing::map_terms(len, roc_long.max(roc_short), complete,
-        |i| [close[i], close[i - roc_long], close[i - roc_short]],
-        |_, [c, long, short]| super::momentum::unguarded_roc_value(c, long) + super::momentum::unguarded_roc_value(c, short));
-    let mut out = super::wma_pass(&sum, w, origin, states);
-    let first = roc_long.max(roc_short).saturating_add(w.saturating_sub(1));
-    if w != 0 && missing::holds_missing(&out[first.min(len)..]) {
-        coppock_repair(&mut out, close, w, [roc_long, roc_short], first);
-    }
-    out
-}
-
-#[cold]
-#[inline(never)]
-fn coppock_repair(out: &mut [f64], close: &[f64], w: usize, lags: [usize; 2], first: usize) {
-    let mut recovery = SlidingQuotientSum::new(w);
-    for (row, value) in out.iter_mut().enumerate().skip(first) {
-        if !value.is_finite() {
-            *value = coppock_recover(close, w, lags, row, &mut recovery);
-        }
-    }
+pub fn coppock_pass_with<S: crate::pass::StateSink>(close: &[f64], w: usize, roc_long: usize, roc_short: usize, _origin: usize, complete: bool, states: &mut S) -> Vec<f64> {
+    let rows = close.len();
+    if w == 0 { return states.output(rows, f64::NAN).unwrap_or_default(); }
+    let mut recovery = None;
+    crate::raw::working_set::try_row_pass(
+        rows, states, &mut [0.0; COPPOCK_STATE_WORDS], &mut [0.0; COPPOCK_STATE_WORDS], 0,
+        |row, prev, next, resident| {
+            if complete {
+                resume::coppock_row::<true>(close, w, [roc_long, roc_short], row, prev, next, &mut recovery, resident)
+            } else {
+                resume::coppock_row::<false>(close, w, [roc_long, roc_short], row, prev, next, &mut recovery, resident)
+            }
+        },
+    )
 }
 
 #[cold]
 #[inline(never)]
 fn coppock_recover(
-    close: &[f64], w: usize, lags: [usize; 2], row: usize, sum: &mut SlidingQuotientSum<true>,
-) -> f64 {
+    close: &[f64], w: usize, lags: [usize; 2], row: usize,
+    recovery: &mut Option<SlidingQuotientSum<true>>, live: u128,
+) -> volas_core::Result<f64> {
     use volas_numeric::quotient::QuotientSum;
     use volas_numeric::wide::WideSum;
 
-    sum.step(row, |bar| {
+    let bytes = recovery.as_ref().map_or_else(
+        || SlidingQuotientSum::<true>::empty_row_storage(w, row),
+        |sum| sum.row_storage(row),
+    );
+    volas_core::admit_bytes(w, live + bytes, "weighted change recovery")?;
+    let sum = recovery.get_or_insert_with(|| SlidingQuotientSum::new(w));
+    sum.try_step(row, |working| {
+        if working <= bytes { Ok(()) } else { Err(volas_numeric::SpillExhausted) }
+    }, |bar| {
         let mut terms = QuotientSum::default();
         lags.into_iter().all(|lag| super::momentum::add_wide_roc(&mut terms, close, lag, bar, 1.0))
             .then_some(terms)
-    });
+    }).map_err(|_| volas_core::VolasError::Memory("cannot reserve weighted change recovery".into()))?;
     let w = w as f64;
-    sum.divided_by(&WideSum::of(w * (w + 1.0) * 0.5)).unwrap_or(f64::NAN)
+    Ok(sum.divided_by(&WideSum::of(w * (w + 1.0) * 0.5)).unwrap_or(f64::NAN))
 }
 
 /// DKX 多空线 = `WMA(MID, 20)`, `MID = (3·C + L + O + H) / 6`. The fixed 20-period linear
@@ -409,10 +406,7 @@ pub fn dkx(open: &[f64], high: &[f64], low: &[f64], close: &[f64], origin: usize
 
 /// Batch computation with terminal-state publication.
 pub fn dkx_pass<S: crate::pass::StateSink>(open: &[f64], high: &[f64], low: &[f64], close: &[f64], origin: usize, states: &mut S) -> Vec<f64> {
-    if !crate::raw::indicators::same_len(&[open, high, low, close]) { return Vec::new(); }
-    let prices = |i: usize| resume::dkx_prices(open, high, low, close, i);
-    let mid = volas_numeric::algebra::compose(close.len(), 0, false, |i| resume::dkx_mean(prices(i)), |i| resume::dkx_mid_wide(prices(i)));
-    super::wma_pass(&mid, 20, origin, states)
+    dkx_series([open, high, low, close], None, origin, states)
 }
 
 /// MADKX = `SMA_m(DKX)`, the DKX signal line. Source: 百度百科 / 东方财富 — 多空线 (DKX).
@@ -422,12 +416,43 @@ pub fn dkx_ma(open: &[f64], high: &[f64], low: &[f64], close: &[f64], m: usize, 
 
 /// Batch computation with terminal-state publication.
 pub fn dkx_ma_pass<S: crate::pass::StateSink>(open: &[f64], high: &[f64], low: &[f64], close: &[f64], m: usize, origin: usize, states: &mut S) -> Vec<f64> {
-    if !crate::raw::indicators::same_len(&[open, high, low, close]) { return Vec::new(); }
-    let (mut a, mut b) = (states.child(), states.child());
-    let line = dkx_pass(open, high, low, close, origin, &mut a);
-    let values = kernels::sma_pass(&line, m, origin, &mut b);
-    states.compose(close.len(), &[&a, &b], m, |end, out| crate::guard::append_ring(out, &line, end, m));
+    dkx_series([open, high, low, close], Some(m), origin, states)
+}
+
+fn dkx_series<S: crate::pass::StateSink>(
+    prices @ [open, high, low, close]: [&[f64]; 4], ma: Option<usize>, origin: usize,
+    states: &mut S,
+) -> Vec<f64> {
+    if !crate::missing::same_len(&prices) { return Vec::new(); }
+    let rows = close.len();
+    if ma.is_some_and(|p| p == 0 || p > rows) {
+        return states.output(rows, f64::NAN).unwrap_or_default();
+    }
+    if S::CAPTURE {
+        let smooth = ma.and_then(|period| super::MaStage::new(period, 0));
+        if smooth.is_some_and(|stage| stage.initial_width(rows, origin).is_none()) {
+            return states.output(rows, f64::NAN).unwrap_or_default();
+        }
+        return crate::raw::working_set::state_pass(rows, dkx_state_len(ma), states, |state| {
+            if let Some(stage) = smooth {
+                let offset = dkx_state_len(None);
+                let width = stage.state_len();
+                stage.write_initial(rows, origin, &mut state[offset..offset + width]).expect("admitted DKX signal state");
+            }
+        }, |row, prev, next| dkx_step(open, high, low, close, ma, row, prev, next));
+    }
+    let Some(mut values) = states.output(rows, f64::NAN) else { return Vec::new(); };
+    for (row, value) in values.iter_mut().enumerate().skip(19) {
+        *value = resume::dkx_value(prices, row, ma);
+    }
     values
+}
+
+/// The output and, when capturing, the two states carrying the DKX signal history.
+#[doc(hidden)]
+pub fn dkx_workset(rows: usize, ma: Option<usize>, capture: bool) -> crate::raw::KernelWorkset {
+    let words = if capture && ma.is_none_or(|p| (1..=rows).contains(&p)) { dkx_state_len(ma) } else { 0 };
+    crate::raw::KernelWorkset::state_buffers(rows, words)
 }
 
 /// WVAD 威廉变异离散量 = `Σₙ( (C − O) / (H − L) · V )`, a bar without range adding 0 (AD's
@@ -465,7 +490,7 @@ pub fn wvad_pass_with<S: crate::pass::StateSink>(open: &[f64],
     volume: &[f64],
     n: usize,
     origin: usize, fact: Option<volas_core::missing::InputFact>, states: &mut S) -> Vec<f64> {
-    if !crate::raw::indicators::same_len(&[open, high, low, close, volume]) { return Vec::new(); }
+    if !crate::missing::same_len(&[open, high, low, close, volume]) { return Vec::new(); }
     use volas_core::missing::InputFact;
     let len = close.len();
     let w = if fact == Some(InputFact::WithinBand) {
@@ -503,7 +528,7 @@ pub fn wad(high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
 
 /// WAD with all prices known bounded when `bounded` is true.
 pub fn wad_with(high: &[f64], low: &[f64], close: &[f64], bounded: bool) -> Vec<f64> {
-    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
+    if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
     wad_totals(high, low, close, bounded).0
 }
 
@@ -548,7 +573,7 @@ fn wad_add_wide(acc: &mut Total, price: f64, reference: f64) {
 
 /// `[wad, prev_close]` after a full [`wad`] — `None` for an empty series.
 pub fn wad_final_state(high: &[f64], low: &[f64], close: &[f64]) -> Option<Vec<f64>> {
-    if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
+    if !crate::missing::same_len(&[high, low, close]) { return None; }
     let n = close.len();
     if n == 0 {
         return None;
@@ -604,49 +629,44 @@ pub fn mike(high: &[f64], low: &[f64], close: &[f64], n: usize, line: MikeLine) 
 
 /// MIKE using the caller's all-finite fact (`true` requires finite inputs).
 pub fn mike_with(high: &[f64], low: &[f64], close: &[f64], n: usize, line: MikeLine, complete: bool) -> Vec<f64> {
-    if !crate::raw::indicators::same_len(&[high, low, close]) { return Vec::new(); }
+    if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
     let start = n.saturating_sub(1).min(high.len());
+    let complete = complete && (1..=high.len()).contains(&n);
     let (hh, ll) = match line {
         MikeLine::WeakR => (Vec::new(), super::llv(low, n)),
         MikeLine::WeakS => (super::hhv(high, n), Vec::new()),
         _ => kernels::rolling_max_min(high, low, n),
     };
-    let both = |i| (hh[i], ll[i]);
+    let both = |i| [hh[i], ll[i]];
     match line {
-        MikeLine::WeakR => mike_level([high, low, close], start, complete, |i| (0.0, ll[i]), |t, h, l| mike_value(t, h, l, MikeLine::WeakR)),
-        MikeLine::MidR => mike_level([high, low, close], start, complete, both, |t, h, l| mike_value(t, h, l, MikeLine::MidR)),
+        MikeLine::WeakR => mike_level([high, low, close], start, complete, |i| [0.0, ll[i]], [2., 2., 2., 0., -3.], line),
+        MikeLine::MidR => mike_level([high, low, close], start, complete, both, [1., 1., 1., 3., -3.], line),
         MikeLine::StrongR => mike_strong(&hh, &ll, n),
-        MikeLine::WeakS => mike_level([high, low, close], start, complete, |i| (hh[i], 0.0), |t, h, l| mike_value(t, h, l, MikeLine::WeakS)),
-        MikeLine::MidS => mike_level([high, low, close], start, complete, both, |t, h, l| mike_value(t, h, l, MikeLine::MidS)),
+        MikeLine::WeakS => mike_level([high, low, close], start, complete, |i| [hh[i], 0.0], [2., 2., 2., -3., 0.], line),
+        MikeLine::MidS => mike_level([high, low, close], start, complete, both, [1., 1., 1., -3., 3.], line),
         MikeLine::StrongS => mike_strong(&ll[..hh.len()], &hh, n),
     }
 }
 
-// Distinct formula closure types keep the selected line static even when LLVM
-// outlines the iterator. Specialize admission once per column, outside its loop.
-#[inline(always)]
-fn mike_level(prices: [&[f64]; 3], start: usize, complete: bool, extremes: impl Fn(usize) -> (f64, f64), value: impl Fn(f64, f64, f64) -> f64) -> Vec<f64> {
-    if complete { mike_rows::<true>(prices, start, extremes, value) }
-    else { mike_rows::<false>(prices, start, extremes, value) }
-}
-
-// The typical price and the level both fit after scaling by a quarter.
-#[inline(never)]
-fn mike_rows<const COMPLETE: bool>([high, low, close]: [&[f64]; 3], start: usize, extremes: impl Fn(usize) -> (f64, f64), value: impl Fn(f64, f64, f64) -> f64) -> Vec<f64> {
-    let prices = |i| [high[i], low[i], close[i]];
-    let mut out = missing::map_terms(high.len(), start, COMPLETE, prices, |i, [h, l, c]| {
-        let (hi, lo) = extremes(i);
-        value((h + l + c) / 3.0, hi, lo)
-    });
-    if missing::any_missing(&out[start..]) {
-        volas_numeric::algebra::settle(&mut out, start, |i| {
-            let [h, l, c] = prices(i);
-            let (hi, lo) = extremes(i);
-            missing::term(&[h, l, c], volas_numeric::algebra::fitted_value::<4, 5>(
-                [h, l, c, hi, lo], |[h, l, c, hi, lo]| value((h + l + c) / 3.0, hi, lo)))
-        });
-    }
-    out
+fn mike_level(
+    [high, low, close]: [&[f64]; 3], start: usize, complete: bool,
+    extremes: impl Fn(usize) -> [f64; 2], weights: [f64; 5], line: MikeLine,
+) -> Vec<f64> {
+    volas_numeric::algebra::compose_rows(high.len(), start, |i| {
+        let [a, b] = extremes(i);
+        let values = [high[i], low[i], close[i], a, b];
+        if values.iter().all(|&value| value == 0.0) {
+            let typical = (values[0] + values[1] + values[2]) / 3.0;
+            return match line {
+                MikeLine::WeakR => typical + (typical - b),
+                MikeLine::MidR => typical + (a - b),
+                MikeLine::WeakS => typical - (a - typical),
+                MikeLine::MidS => typical - (a - b),
+                MikeLine::StrongR | MikeLine::StrongS => unreachable!(),
+            };
+        }
+        super::trend::finite_linear::project_with(values.into_iter().zip(weights), 3.0, complete)
+    })
 }
 
 /// A strong MIKE line: double one extreme and subtract the other. Keep the
@@ -673,18 +693,6 @@ fn mike_strong(first: &[f64], second: &[f64], period: usize) -> Vec<f64> {
 #[inline(always)]
 fn mike_strong_value(a: f64, b: f64) -> f64 {
     2.0 * a - b
-}
-
-#[inline(always)]
-fn mike_value(typ: f64, hi: f64, lo: f64, line: MikeLine) -> f64 {
-    match line {
-        MikeLine::WeakR => typ + (typ - lo),
-        MikeLine::MidR => typ + (hi - lo),
-        MikeLine::StrongR => mike_strong_value(hi, lo),
-        MikeLine::WeakS => typ - (hi - typ),
-        MikeLine::MidS => typ - (hi - lo),
-        MikeLine::StrongS => mike_strong_value(lo, hi),
-    }
 }
 
 /// Stochastic Momentum Index (Blau / LazyBear): `HH`/`LL` = k-day high/low; `D = C − (HH+LL)/2`,
@@ -752,7 +760,7 @@ pub fn ichimoku_with(
     line: IchimokuLine,
     complete: bool,
 ) -> Vec<f64> {
-    if !super::same_len(&[high, low, close]) { return Vec::new(); }
+    if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
     let midpoint = |period| super::midprice(high, low, period);
     match line {
         IchimokuLine::Tenkan => midpoint(tenkan),
@@ -809,7 +817,7 @@ pub fn wad_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
+    if !crate::missing::same_len(&[high, low, close]) { return None; }
     if row == 0 || next.len() != Total::WORDS + 1 || row >= close.len() {
         return None;
     }
@@ -922,7 +930,17 @@ mod tests {
             (MikeLine::WeakS, 2.0), (MikeLine::MidS, 0.0), (MikeLine::StrongS, -2.0),
         ];
         for (line, expected) in cases {
-            assert_eq!(mike_value(5.0, high[0], low[0], line), expected);
+            let typical = 5.0;
+            let (hi, lo) = (high[0], low[0]);
+            let scalar = match line {
+                MikeLine::WeakR => 2.0 * typical - lo,
+                MikeLine::MidR => typical + hi - lo,
+                MikeLine::StrongR => mike_strong_value(hi, lo),
+                MikeLine::WeakS => 2.0 * typical - hi,
+                MikeLine::MidS => typical - hi + lo,
+                MikeLine::StrongS => mike_strong_value(lo, hi),
+            };
+            assert_eq!(scalar, expected);
             assert_eq!(mike(&high, &low, &close, 1, line), [expected]);
         }
     }

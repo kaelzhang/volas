@@ -191,7 +191,7 @@ pub(super) struct HtBar {
 /// Layout for [`HtCoreState::serialize`] / [`HtCoreState::deserialize`]
 /// (`CORE_STATE_LEN` words): `sub sum trailing | hilbert_idx even | detrender(10)
 /// q1v(10) ji(10) jq(10) | period smooth_period prev_i2 prev_q2 re im |
-/// i1_odd_prev3 i1_even_prev3 i1_odd_prev2 i1_even_prev2 | quiet spread_present spread(2) price_scale(2)`. The WMA's price index is
+/// i1_odd_prev3 i1_even_prev3 i1_odd_prev2 i1_even_prev2 | quiet spread(2) price_scale(2)`. The WMA's price index is
 /// reconstructed from `today` (`price[today-3]`), never stored, so it stays correct
 /// after a head-dropping slice rebases the price array. The even/odd alternation is
 /// carried (`even`), not read off `today`: it counts the series' own bars, so the
@@ -225,7 +225,7 @@ pub(super) struct HtCoreState {
 }
 
 /// Number of words in a serialized core (see the layout on [`HtCoreState`]).
-const CORE_SCALE_OFFSET: usize = 3 + 1 + 1 + 40 + 6 + 4 + 2;
+const CORE_SCALE_OFFSET: usize = 3 + 1 + 1 + 40 + 6 + 4 + 1;
 pub(super) const CORE_STATE_LEN: usize = CORE_SCALE_OFFSET + 2 * ScalePower::WORDS;
 
 const SPREAD_LIMIT: i32 = 1100;
@@ -240,9 +240,7 @@ impl HtCoreState {
     /// bars, then `start - 3` discarded pushes), leaving the state positioned to
     /// [`step`](Self::step) bar `start` — [`PERIOD_START`] or [`PHASE_START`], as the
     /// TA-Lib function of the family primes it. Requires `price.len() > start`.
-    // The const selector remains on the private test seam. Both values run
-    // the same causal transition.
-    pub(super) fn seed<const _CAREFUL: bool>(price: &[f64], start: usize) -> Self {
+    pub(super) fn seed(price: &[f64], start: usize) -> Self {
         let mut core = HtCoreState {
             wma: PriceWma { sub: 0.0, sum: 0.0, trailing: 0.0 },
             hilbert_idx: 0,
@@ -542,7 +540,7 @@ impl HtCoreState {
 
     /// Traverse a checked span using the same transition as one-row resume.
     #[inline(always)]
-    pub(super) fn steps<const _CAREFUL: bool>(
+    pub(super) fn steps(
         &mut self, price: &[f64], bars: std::ops::Range<usize>, mut each: impl FnMut(&Self, usize, HtBar),
     ) {
         assert!(bars.start >= 3 && bars.end <= price.len(), "Hilbert span {bars:?} outside {} bars", price.len());
@@ -577,7 +575,7 @@ impl HtCoreState {
         v[45..CORE_SCALE_OFFSET].copy_from_slice(&[self.period, self.smooth_period,
             self.prev_i2, self.prev_q2, self.re, self.im, self.i1_odd_prev3,
             self.i1_even_prev3, self.i1_odd_prev2, self.i1_even_prev2,
-            self.quiet as f64, u8::from(!self.spread.is_plain()) as f64]);
+            self.quiet as f64]);
         let (spread, price_units) = v[CORE_SCALE_OFFSET..].split_at_mut(ScalePower::WORDS);
         spread.copy_from_slice(&self.spread.encode());
         price_units.copy_from_slice(&self.price_units.encode());
@@ -618,9 +616,6 @@ impl HtCoreState {
             return None;
         }
         let quiet = ring_index(s[off + 10], PRICE_HISTORY + 1)?;
-        if !matches!(s[off + 11], 0.0 | 1.0) {
-            return None;
-        }
         let (spread, price_units) = s[CORE_SCALE_OFFSET..].split_at(ScalePower::WORDS);
         let (spread, price_units) = if spread.iter().chain(price_units).all(|word| word.to_bits() == 0) {
             (ScalePower::PLAIN, ScalePower::PLAIN)
@@ -665,14 +660,14 @@ impl HtCoreState {
 
 /// Run TA-Lib's shared Hilbert core over the whole series from the family's first
 /// recurrence bar `start`. `out[i]` is meaningful for `i >= start` only.
-pub(super) fn ht_core<const CAREFUL: bool>(price: &[f64], start: usize) -> Vec<HtBar> {
+pub(super) fn ht_core(price: &[f64], start: usize) -> Vec<HtBar> {
     let n = price.len();
     let mut bars = vec![HtBar::default(); n];
     if n <= start {
         return bars;
     }
-    let mut core = HtCoreState::seed::<CAREFUL>(price, start);
-    core.steps::<CAREFUL>(price, start..n, |_, today, bar| bars[today] = bar);
+    let mut core = HtCoreState::seed(price, start);
+    core.steps(price, start..n, |_, today, bar| bars[today] = bar);
     bars
 }
 

@@ -144,7 +144,7 @@ pub(crate) use coerce::*;
 pub(crate) use convert::*;
 pub(crate) use export_target::ExportTarget;
 pub(crate) use numpy_export::{
-    column_into_numpy, column_to_numpy, column_to_numpy_with, columns_to_numpy_with,
+    column_into_numpy, column_to_numpy_with, columns_to_numpy_with,
 };
 pub(crate) use frame::*;
 pub(crate) use frame_bounded::{LookbackBound, WindowState};
@@ -181,7 +181,8 @@ fn parse_ff(float_format: Option<&str>) -> PyResult<Option<(Option<usize>, char)
 #[pyfunction]
 #[pyo3(signature = (obj, unit = "ns", format = None))]
 fn to_datetime(obj: &Bound<'_, PyAny>, unit: &str, format: Option<&str>) -> PyResult<PySeries> {
-    use crate::frame_budget::{materialize_plans, FrameBudget, Rewrite};
+    use crate::frame_budget::{materialize_plans, FrameBudget};
+    let target = volas_core::CastTarget::Ingest { unit, format, tz: &volas_core::Tz::Utc };
     let mut budget = volas_core::MemoryBudget::host_default();
     let (col, name, index) = match borrowed::<PySeries>(obj)? {
         Some(s) => (
@@ -190,10 +191,11 @@ fn to_datetime(obj: &Bound<'_, PyAny>, unit: &str, format: Option<&str>) -> PyRe
             Arc::clone(s.inner.index()),
         ),
         None => {
-            // the input planned, admitted and built as a frame's one column converted to
-            // datetime values: the frame's budget holds the conversion's output beside it
-            let (plans, index) = FrameBudget::plan(std::slice::from_ref(obj), None)?;
-            let (mut cols, _, used) = materialize_plans(plans, index, Some(Rewrite::ToDatetime))?;
+            // the input planned, admitted and built as a frame's one column cast by the
+            // ingestion: its dtype checked by the cast's own rule before any value is read,
+            // and the frame's budget holding the cast's output beside it
+            let (plans, index) = FrameBudget::plan(std::slice::from_ref(obj), None, Some(target))?;
+            let (mut cols, _, used) = materialize_plans(plans, index, Some(target), &[])?;
             let col = cols.pop().expect("one input, one column");
             // The built input stays live beside the converted column.
             budget.charge_persistent(col.len(), used, "datetime input values").map_err(pyerr)?;
@@ -201,7 +203,6 @@ fn to_datetime(obj: &Bound<'_, PyAny>, unit: &str, format: Option<&str>) -> PyRe
             (col, None, Arc::new(Index::new(None, volas_core::IndexKind::Range { start: 0, len: n }).map_err(pyerr)?))
         }
     };
-    let target = volas_core::CastTarget::Ingest { unit, format, tz: &volas_core::Tz::Utc };
     let converted = col.astype_in_budget(target, &mut budget).map_err(pyerr)?;
     Ok(PySeries {
         inner: Series::new(name, converted, index).map_err(pyerr)?,
@@ -444,6 +445,8 @@ mod numpy_input;
 mod numpy_export;
 mod numpy_output;
 mod pandas;
+mod pandas_buffers;
+mod pandas_export;
 mod pickle;
 mod pickle_admit;
 mod pickle_continuation;

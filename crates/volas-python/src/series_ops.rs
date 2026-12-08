@@ -86,7 +86,7 @@ impl PySeries {
         series_cmp(&self.inner, other, CmpOp::Gt)
     }
 
-    // Element-wise boolean logic -> bool Series (operands coerced to bool).
+    // Element-wise bitwise operators share the same dtype rule in both directions.
     pub(crate) fn __and__(&self, other: &Bound<'_, PyAny>) -> PyResult<PySeries> {
         series_logical(&self.inner, other, BoolOp::And)
     }

@@ -1,9 +1,9 @@
-"""boolean conversion carries validity.
+"""Boolean conversion carries validity.
 
 A missing value (float NaN, int / bool NA) never becomes a present ``True`` /
-``False``: logical ops follow Kleene logic, ``~NA`` is NA, ``bool()`` of a
-missing single value raises, and Series / DataFrame ``any`` / ``all`` read the
-same validity-aware truth values.
+``False`` through truth conversion. Boolean bitwise ops follow Kleene logic,
+``~NA`` is NA, ``bool()`` of a missing single value raises, and Series /
+DataFrame ``any`` / ``all`` read validity-aware truth values.
 """
 
 import pytest
@@ -12,6 +12,7 @@ import volas
 
 NA = volas.NA
 nan = float("nan")
+BITWISE_DTYPE_ERROR = "^bitwise operands require boolean or integer dtype$"
 
 
 def _s(values):
@@ -28,10 +29,14 @@ def test_logical_with_a_missing_scalar_is_kleene(missing):
 
 def test_logical_with_missing_numeric_cells_is_kleene():
     b = _s([True, True, False])
-    assert (b & _s([nan, 1.0, nan])).to_list() == [NA, True, False]
+    with pytest.raises(TypeError, match=BITWISE_DTYPE_ERROR):
+        b & _s([nan, 1.0, nan])
     assert (b | _s([None, 0, None])).to_list() == [True, True, NA]
-    assert (~_s([None, 1])).to_list() == [NA, False]
-    assert (~_s([nan, 0.0])).to_list() == [NA, True]
+    inverted = ~_s([None, 1])
+    assert inverted.dtype == "int64"
+    assert inverted.to_list() == [NA, -2]
+    with pytest.raises(TypeError, match=BITWISE_DTYPE_ERROR):
+        ~_s([nan, 0.0])
     # a payload under an Arrow-style NA slot is never read
     import numpy as np
     import volas_rs
@@ -43,7 +48,9 @@ def test_logical_with_missing_numeric_cells_is_kleene():
         "column": ("int64", np.array([7, 0], dtype=np.int64), np.array([False, True])),
         "index": {"kind": "range", "name": None, "start": 0, "len": 2},
     })
-    assert (~masked).to_list() == [NA, True]
+    inverted = ~masked
+    assert inverted.dtype == "int64"
+    assert inverted.to_list() == [NA, -1]
 
 
 def test_bool_of_a_missing_single_value_raises():
@@ -51,7 +58,8 @@ def test_bool_of_a_missing_single_value_raises():
         bool(_s([nan]))
     with pytest.raises(TypeError, match="NA is ambiguous"):
         bool(_s([None, True]).iloc[0:1])
-    assert bool(_s([1.0])) is True
+    with pytest.raises(TypeError, match=BITWISE_DTYPE_ERROR):
+        bool(_s([1.0]))
     assert bool(_s([0])) is False
 
 

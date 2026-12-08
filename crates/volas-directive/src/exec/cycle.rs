@@ -5,7 +5,44 @@ use super::*;
 use volas_core::{Result, VolasError};
 use crate::types::ArgValue;
 use volas_compute::raw::indicators as ind;
+use volas_compute::window::WindowMetric;
 use volas_core::Column;
+
+/// Bind the same metric for both the working plan and the rolling kernel.
+pub(crate) fn window_metric(name: &str, args: &[ArgValue]) -> Option<(WindowMetric<'static>, usize)> {
+    use WindowMetric::*;
+    let metric = match name {
+        "median" => Median,
+        "quantile" => Quantile { q: arg_f64(args, 1), interpolation: "linear" },
+        "rank" => Rank { method: "max", ascending: true, pct: true },
+        "skew" => Skew,
+        "kurt" => Kurt,
+        "sem" => Sem(1),
+        "dev" => Dev,
+        "mode" => Mode,
+        _ => return None,
+    };
+    Some((metric, arg_usize(args, 0)))
+}
+
+fn window(ops: &Operands<'_>, metric: WindowMetric<'_>, period: usize) -> Result<Column> {
+    use volas_core::materialization::{MaterializationPlan, MemoryBudget};
+    let close = ops.f64(0, "close")?;
+    let plan = metric.plan_f64(&close, period, period)?;
+    let workspace = match ops.frame().storage() {
+        Some(workspace) => workspace,
+        None => {
+            let mut admission = MaterializationPlan::new("directive window values", close.len());
+            let slot = admission.push_workspace(plan.retained_bytes(), plan.peak_bytes().saturating_sub(plan.retained_bytes()));
+            let mut budget = MemoryBudget::host_default();
+            let mut admitted = admission.admit(&mut budget)?;
+            let workspace = admitted.workspace(slot)?;
+            admitted.finish();
+            workspace
+        }
+    };
+    plan.run(&close, &workspace, 0).map(Column::f64)
+}
 
 pub(super) fn dispatch(
     ops: &Operands,
@@ -13,6 +50,9 @@ pub(super) fn dispatch(
     sub: Option<&str>,
     args: &[ArgValue],
 ) -> Result<Column> {
+    if let Some((metric, period)) = window_metric(name, args) {
+        return window(ops, metric, period);
+    }
     let close = |i| ops.f64(i, "close");
     let f64col = |v: Vec<f64>| Ok(Column::f64(v));
     match (name, sub) {
@@ -61,7 +101,7 @@ pub(super) fn dispatch(
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
             let close = ops.f64(2, "close")?;
-            f64col(ind::cci_pass_with(&high, &low, &close, arg_usize(args, 0), ops.origin(), ops.all_bounded(), &mut ()))
+            window_values(ops, |sink| ind::cci_pass_with(&high, &low, &close, arg_usize(args, 0), ops.origin(), ops.all_bounded(), sink))
         }
         ("imi", _) => {
             let open = ops.f64(0, "open")?;
@@ -90,7 +130,7 @@ pub(super) fn dispatch(
             let low = ops.f64(1, "low")?;
             let close = ops.f64(2, "close")?;
             let volume = ops.f64(3, "volume")?;
-            f64col(ind::cmf_pass_with(&high, &low, &close, &volume, arg_usize(args, 0), ops.origin(), ops.clean(), &mut ()))
+            window_values(ops, |sink| ind::cmf_pass(&high, &low, &close, &volume, arg_usize(args, 0), ops.origin(), sink))
         }
         ("chop", _) => {
             let high = ops.f64(0, "high")?;
@@ -98,12 +138,12 @@ pub(super) fn dispatch(
             let close = ops.f64(2, "close")?;
             f64col(ind::chop_with_fact(&high, &low, &close, arg_usize(args, 0), ops.origin(), ops.input_fact_with_floor()))
         }
-        ("kst", _) => { let c = close(0)?; f64col(ind::kst_pass_with(&c, ops.origin(), ops.clean(), &mut ())) },
+        ("kst", _) => { let c = close(0)?; window_values(ops, |sink| ind::kst_pass_with(&c, ops.origin(), ops.clean(), sink)) },
         ("emv", _) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
             let volume = ops.f64(2, "volume")?;
-            f64col(ind::emv_pass_with(&high, &low, &volume, arg_usize(args, 0), ops.origin(), ops.input_fact_with_floor(), &mut ()))
+            window_values(ops, |sink| ind::emv_pass_with(&high, &low, &volume, arg_usize(args, 0), ops.origin(), ops.input_fact_with_floor(), sink))
         }
         ("mass_index", _) => {
             let high = ops.f64(0, "high")?;
@@ -205,44 +245,6 @@ pub(super) fn dispatch(
 
         ("var", _) => f64col(ind::var(&close(0)?, arg_usize(args, 0), ops.origin())),
 
-        // pandas-window statistics as directives: one kernel source with the
-        // rolling API (volas_compute::window), full-window semantics
-        // (min_periods = period, so an NA-bearing window stays NA).
-        ("median", _) => {
-            let p = arg_usize(args, 0);
-            f64col(volas_compute::window::median(&close(0)?, p, p).map_err(|e| volas_core::VolasError::Value(e.to_string()))?)
-        }
-        ("quantile", _) => {
-            let p = arg_usize(args, 0);
-            let q = arg_f64(args, 1);
-            f64col(volas_compute::window::quantile(&close(0)?, p, p, q, "linear").map_err(|e| volas_core::VolasError::Value(e.to_string()))?)
-        }
-        // Percent rank of the current bar, using the highest rank among ties.
-        ("rank", _) => {
-            let p = arg_usize(args, 0);
-            f64col(volas_compute::window::rank(&close(0)?, p, p, "max", true, true).map_err(|e| volas_core::VolasError::Value(e.to_string()))?)
-        }
-        ("skew", _) => {
-            let p = arg_usize(args, 0);
-            f64col(volas_compute::window::skew(&close(0)?, p, p).map_err(|e| volas_core::VolasError::Value(e.to_string()))?)
-        }
-        ("kurt", _) => {
-            let p = arg_usize(args, 0);
-            f64col(volas_compute::window::kurt(&close(0)?, p, p).map_err(|e| volas_core::VolasError::Value(e.to_string()))?)
-        }
-        ("sem", _) => {
-            let p = arg_usize(args, 0);
-            f64col(volas_compute::window::sem(&close(0)?, p, p, 1).map_err(|e| volas_core::VolasError::Value(e.to_string()))?)
-        }
-        // TradingView dispersion / order statistics (window family).
-        ("dev", _) => {
-            let p = arg_usize(args, 0);
-            f64col(volas_compute::window::dev(&close(0)?, p, p).map_err(|e| volas_core::VolasError::Value(e.to_string()))?)
-        }
-        ("mode", _) => {
-            let p = arg_usize(args, 0);
-            f64col(volas_compute::window::mode(&close(0)?, p, p).map_err(|e| volas_core::VolasError::Value(e.to_string()))?)
-        }
         // TradingView oscillators (cog / rci) and the per-bar volume study iii.
         ("cog", _) => f64col(ind::cog(&close(0)?, arg_usize(args, 0), ops.origin())),
         ("rci", _) => f64col(ind::rci(&close(0)?, arg_usize(args, 0))),
@@ -251,7 +253,7 @@ pub(super) fn dispatch(
             let low = ops.f64(1, "low")?;
             let close = ops.f64(2, "close")?;
             let volume = ops.f64(3, "volume")?;
-            f64col(ind::iii_with(&high, &low, &close, &volume, ops.input_fact()))
+            f64col(ind::iii(&high, &low, &close, &volume))
         }
         ("pivothigh" | "pivotlow", _) => {
             let high = name == "pivothigh";

@@ -27,8 +27,8 @@ def test_long_datetime_parse_error_uses_a_bounded_utf8_preview(prefix):
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires a POSIX FIFO and host cap")
-def test_csv_fifo_refuses_a_field_before_retaining_it():
-    from test.batch01_host_cap import run_capped
+def test_csv_fifo_refuses_a_field_before_retaining_it(host_cap_library):
+    from test.host_cap import run_capped
 
     code, stdout, stderr, peak, killed = run_capped(r"""
 import os
@@ -77,7 +77,7 @@ with tempfile.TemporaryDirectory() as directory:
             writer.kill()
             writer.wait()
             raise
-""")
+""", host_cap_library)
     assert not killed, (peak, stdout, stderr)
     assert code == 0, (code, stdout, stderr)
     assert "CSV FIELD REFUSED BY HOST CAP" in stdout

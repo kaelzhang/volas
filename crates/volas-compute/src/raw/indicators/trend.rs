@@ -5,6 +5,7 @@
 //! `indicators::<name>` (and `indicators::trend::<name>`).
 
 mod cascade;
+pub(super) mod finite_linear;
 mod generic;
 mod stage;
 pub use stage::{FiniteMeanRecovery, MaSnapshots, MaStage, RecursivePpo, finite_ppo_in_place, finite_ppo_row};

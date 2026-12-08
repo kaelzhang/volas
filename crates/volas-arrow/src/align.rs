@@ -1,0 +1,232 @@
+//! Arrow data where it lies. Arrow aligns a buffer to the width of its items, at most
+//! 8 bytes: the IPC format pads every buffer to 8 bytes, and a C-Data producer hands
+//! over the layout it holds. A buffer below that alignment is malformed. Rust borrows a
+//! typed slice only on its type's own alignment, which for a string view or a decimal
+//! is 16 bytes, so an Arrow-valid buffer can lie where Rust cannot borrow it. Such a
+//! buffer is read through checked byte views (never a typed slice) until the import,
+//! once admitted, copies the live slice of it — the array's window, nothing outside
+//! it — into aligned memory, recentring the array on that window.
+
+use arrow_buffer::{i256, Buffer};
+use arrow_data::{layout, ArrayData, BufferSpec};
+use arrow_schema::{ArrowError, DataType};
+use volas_core::materialization::AdmittedWorkspace;
+
+use crate::ffi::malformed;
+use crate::refused;
+
+/// The widest alignment Arrow gives a buffer.
+const ARROW_ALIGNMENT: usize = 8;
+
+/// Buffer `what`, of `width`-byte items, at `p` — one arrow-rs reads before it builds
+/// the array: present and on Arrow's alignment.
+pub(crate) fn present(p: *const u8, width: usize, what: &str) -> Result<(), ArrowError> {
+    if p.is_null() {
+        return malformed(format!("the {what} buffer is missing"));
+    }
+    on_arrow_alignment(p as usize, width, what)
+}
+
+fn on_arrow_alignment(address: usize, width: usize, what: &str) -> Result<(), ArrowError> {
+    let align = width.clamp(1, ARROW_ALIGNMENT);
+    if address.is_multiple_of(align) {
+        return Ok(());
+    }
+    malformed(format!(
+        "the {what} buffer is not aligned to {align} bytes \
+         (Arrow aligns a buffer to the width of its items, at most {ARROW_ALIGNMENT} bytes)"
+    ))
+}
+
+/// Whether Rust borrows `buffer` where it lies, as `spec` reads it.
+fn borrowable(buffer: &Buffer, spec: &BufferSpec) -> bool {
+    match spec {
+        BufferSpec::FixedWidth { alignment, .. } => (buffer.as_ptr() as usize).is_multiple_of(*alignment),
+        _ => true,
+    }
+}
+
+/// What reading `data` (its children with it) in place takes beyond Arrow's own
+/// layout: `None` when Rust borrows every buffer where it lies, else the bytes of the
+/// live slices the import copies first — the window of each buffer Arrow aligns but
+/// Rust reads on a wider alignment. A buffer below Arrow's alignment is refused.
+pub(crate) fn unborrowable(data: &ArrayData) -> Result<Option<u128>, ArrowError> {
+    let mut copies = None;
+    for (buffer, spec) in data.buffers().iter().zip(layout(data.data_type()).buffers) {
+        let BufferSpec::FixedWidth { byte_width, .. } = spec else { continue };
+        if borrowable(buffer, &spec) {
+            continue;
+        }
+        on_arrow_alignment(buffer.as_ptr() as usize, byte_width, role(data.data_type()))?;
+        let live = (data.len() as u128).saturating_mul(byte_width as u128);
+        copies = Some(copies.unwrap_or(0u128).saturating_add(live));
+    }
+    for child in data.child_data() {
+        if let Some(bytes) = unborrowable(child)? {
+            copies = Some(copies.unwrap_or(0u128).saturating_add(bytes));
+        }
+    }
+    Ok(copies)
+}
+
+/// The fixed-width buffer a refusal names.
+fn role(dtype: &DataType) -> &'static str {
+    match dtype {
+        DataType::Dictionary(..) => "keys",
+        DataType::Utf8 | DataType::LargeUtf8 => "offsets",
+        DataType::Utf8View => "views",
+        _ => "values",
+    }
+}
+
+/// `data` (its children with it) with the live slice of every buffer
+/// [`unborrowable`] found copied into aligned memory reserved from `scratch`, every
+/// array holding one recentred on its window; `live` is what `scratch` already holds,
+/// and grows by the copies. Validity keeps its window; a string view's data buffers
+/// stay where they lie (its views name them by position, not by the array's window).
+/// Nothing reads the result until the caller has validated it in full.
+pub(crate) fn realigned(data: &ArrayData, scratch: &AdmittedWorkspace, live: &mut u128) -> Result<ArrayData, ArrowError> {
+    let mut children = Vec::new();
+    children.try_reserve_exact(data.child_data().len()).map_err(|e| ArrowError::MemoryError(e.to_string()))?;
+    for child in data.child_data() {
+        children.push(realigned(child, scratch, live)?);
+    }
+    let specs = layout(data.data_type()).buffers;
+    let mut builder = data.clone().into_builder().child_data(children);
+    if data.buffers().iter().zip(&specs).any(|(buffer, spec)| !borrowable(buffer, spec)) {
+        let mut buffers = Vec::new();
+        buffers.try_reserve_exact(data.buffers().len()).map_err(|e| ArrowError::MemoryError(e.to_string()))?;
+        for (i, buffer) in data.buffers().iter().enumerate() {
+            buffers.push(match specs.get(i) {
+                // a string view's data buffers, or a string's values: named by content
+                None | Some(BufferSpec::VariableWidth) => buffer.clone(),
+                Some(spec @ &BufferSpec::FixedWidth { byte_width, alignment }) => {
+                    let (start, bytes) = live_slice(buffer, data.offset(), data.len(), byte_width)?;
+                    if borrowable(buffer, spec) {
+                        buffer.slice_with_length(start, bytes)
+                    } else {
+                        copy(&buffer.as_slice()[start..start + bytes], byte_width, alignment, scratch, live)?
+                    }
+                }
+                Some(spec) => {
+                    return Err(ArrowError::NotYetImplemented(format!(
+                        "recentring a {:?} array with a {spec:?} buffer",
+                        data.data_type()
+                    )))
+                }
+            });
+        }
+        builder = builder.offset(0).buffers(buffers);
+    }
+    // SAFETY: the array is only moved here; the caller validates it in full before
+    // anything reads it.
+    Ok(unsafe { builder.build_unchecked() })
+}
+
+/// The byte range `(start, len)` of a fixed-width buffer's window: `len` items of
+/// `width` bytes from item `offset`.
+fn live_slice(buffer: &Buffer, offset: usize, len: usize, width: usize) -> Result<(usize, usize), ArrowError> {
+    let range = offset.checked_mul(width).zip(len.checked_mul(width));
+    match range.filter(|&(start, bytes)| start.checked_add(bytes).is_some_and(|end| end <= buffer.len())) {
+        Some(range) => Ok(range),
+        None => malformed(format!("the window of {len} items from item {offset} lies outside its {}-byte buffer", buffer.len())),
+    }
+}
+
+/// `bytes` — items `byte_width` wide — copied into a fresh allocation on `alignment`,
+/// reserved fallibly within `scratch`.
+fn copy(bytes: &[u8], byte_width: usize, alignment: usize, scratch: &AdmittedWorkspace, live: &mut u128) -> Result<Buffer, ArrowError> {
+    const WORD: usize = size_of::<i128>();
+    if alignment > align_of::<i128>() || !byte_width.is_multiple_of(WORD) {
+        return Err(ArrowError::NotYetImplemented(format!(
+            "copying {byte_width}-byte items to a {alignment}-byte alignment"
+        )));
+    }
+    let words = bytes.len() / WORD;
+    let mut aligned: Vec<i128> = scratch.alloc_vec(words, *live).map_err(refused)?;
+    aligned.extend(bytes.chunks_exact(WORD).map(|word| i128::from_ne_bytes(word.try_into().expect("a 16-byte word"))));
+    *live = live.saturating_add(bytes.len() as u128);
+    Ok(Buffer::from_vec(aligned))
+}
+
+/// Item `i` of `a`'s window in its first buffer, `W` bytes wide, read where it lies.
+pub(crate) fn item<const W: usize>(a: &ArrayData, i: usize) -> Result<[u8; W], ArrowError> {
+    let at = a.offset().checked_add(i).and_then(|j| j.checked_mul(W));
+    let bytes = at.and_then(|at| a.buffers().first()?.as_slice().get(at..at.checked_add(W)?));
+    match bytes {
+        Some(bytes) => Ok(bytes.try_into().expect("W bytes")),
+        None => malformed(format!("item {i} lies outside its buffer")),
+    }
+}
+
+/// Bit `i` of `a`'s window in its first buffer (a bool array's values), read where
+/// it lies.
+pub(crate) fn bit(a: &ArrayData, i: usize) -> Result<bool, ArrowError> {
+    let j = a.offset().checked_add(i);
+    match j.and_then(|j| Some((a.buffers().first()?.as_slice().get(j / 8)?, j % 8))) {
+        Some((byte, bit)) => Ok((byte >> bit) & 1 == 1),
+        None => malformed(format!("bit {i} lies outside its buffer")),
+    }
+}
+
+/// A `decimal256` item: two native 16-byte halves, the low one first.
+pub(crate) fn decimal256(bytes: [u8; 32]) -> i256 {
+    let (low, high) = bytes.split_at(16);
+    i256::from_parts(
+        u128::from_ne_bytes(low.try_into().expect("16 bytes")),
+        i128::from_ne_bytes(high.try_into().expect("16 bytes")),
+    )
+}
+
+/// Logical row `i` of `data`, through its dictionary keys, as the leaf array and the
+/// leaf's own row; `None` for a missing key. Each key is read where it lies and
+/// checked against its dictionary.
+pub(crate) fn leaf_row(data: &ArrayData, i: usize) -> Result<Option<(&ArrayData, usize)>, ArrowError> {
+    let (mut a, mut i) = (data, i);
+    while let DataType::Dictionary(key, _) = a.data_type() {
+        if a.is_null(i) {
+            return Ok(None);
+        }
+        let Some(values) = a.child_data().first() else {
+            return malformed("a dictionary-encoded array has no dictionary".into());
+        };
+        let k = key_at(a, key, i)?;
+        match usize::try_from(k).ok().filter(|&k| k < values.len()) {
+            Some(k) => (a, i) = (values, k),
+            None => return malformed(format!("key {k} is outside a dictionary of {} values", values.len())),
+        }
+    }
+    Ok(Some((a, i)))
+}
+
+fn key_at(a: &ArrayData, key: &DataType, i: usize) -> Result<i128, ArrowError> {
+    macro_rules! key {
+        ($ty:ty) => {
+            <$ty>::from_ne_bytes(item(a, i)?) as i128
+        };
+    }
+    Ok(match key {
+        DataType::Int8 => key!(i8),
+        DataType::Int16 => key!(i16),
+        DataType::Int32 => key!(i32),
+        DataType::Int64 => key!(i64),
+        DataType::UInt8 => key!(u8),
+        DataType::UInt16 => key!(u16),
+        DataType::UInt32 => key!(u32),
+        DataType::UInt64 => key!(u64),
+        other => return Err(ArrowError::NotYetImplemented(format!("dictionary keys of type {other:?}"))),
+    })
+}
+
+/// The text of the present rows of a string view column (or a dictionary of one),
+/// its views read where they lie: what the column it imports into holds.
+pub(crate) fn view_text_bytes(data: &ArrayData) -> Result<u128, ArrowError> {
+    let mut text = 0u128;
+    for i in 0..data.len() {
+        if let Some((leaf, j)) = leaf_row(data, i)?.filter(|(leaf, j)| leaf.is_valid(*j)) {
+            // a view's first four bytes, in native order, are its length
+            text = text.saturating_add(u128::from(u128::from_ne_bytes(item::<16>(leaf, j)?) as u32));
+        }
+    }
+    Ok(text)
+}

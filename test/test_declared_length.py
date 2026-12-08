@@ -334,7 +334,7 @@ def test_ordinary_inputs_keep_their_columns():
     assert masked.isna().to_list() == [False, True]
     assert volas.DataFrame({"a": np.array([1, 2], "i2")})["a"].to_list() == [1, 2]
     assert volas.DataFrame({"a": np.array([1.5, None], object)})["a"].isna().to_list() == [False, True]
-    with pytest.raises(TypeError, match="mask"):
+    with pytest.raises(TypeError, match="^NumPy byte-string and void values hold bytes, and bytes have no volas dtype$"):
         volas.DataFrame({"a": np.ma.array(np.zeros(2, "f8,f8"))})
 
 

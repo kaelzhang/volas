@@ -19,6 +19,9 @@ use volas_core::{Column, StrBufferBuilder, Validity};
 
 use crate::frame_input::Planned;
 
+mod cells;
+pub(crate) use cells::{declared_column, CellLayout};
+
 /// The most items reserved before any is read past the first. A sequence's length is
 /// its own claim — a `range`, a lazy view or a class's `__len__` can declare far more
 /// items than any memory holds — so room past this grows with the items actually read.
@@ -104,16 +107,21 @@ pub(crate) fn held_rows<'py>(
     v: &Bound<'py, PyAny>,
     rows: usize,
     source: &str,
-    mut hold: impl FnMut(u128) -> PyResult<()>,
+    mut hold: impl FnMut(u128, u128) -> PyResult<()>,
 ) -> PyResult<(Bound<'py, PyList>, u128)> {
     admit_cells(Some(rows), LIST_SLOT, "column values")?;
     let mut held = (rows as u128).saturating_mul(LIST_SLOT as u128);
-    hold(held)?;
+    let mut min_payload = 0u128;
+    hold(held, min_payload)?;
     let list = PyList::empty(v.py());
     for item in bounded_items(v, rows, source)? {
-        let (cell, bytes) = crate::cell_scalar::held_cell(item?)?;
-        held = held.saturating_add(bytes);
-        hold(held)?;
+        // the cell's bytes are charged before it is kept (a `str` subclass's before its
+        // text is copied)
+        let cell = crate::cell_scalar::held_cell(item?, |bytes, payload| {
+            held = held.saturating_add(bytes);
+            min_payload = min_payload.saturating_add(payload);
+            hold(held, min_payload)
+        })?;
         list.append(cell)?;
     }
     if list.len() != rows {
@@ -323,6 +331,120 @@ pub(crate) fn string_items(obj: &Bound<'_, PyAny>, storage: &'static str) -> PyR
     Ok(out)
 }
 
+/// The strings of `obj` — a list, a tuple, another sequence, or one `str` (a single
+/// label) — as `convert` keeps each, within the caller's `budget` beside `spare` more
+/// slots the caller fills: every string's UTF-8 bytes are counted from its code points
+/// (aliased strings per occurrence, no UTF-8 copy cached on any of them), the slots and
+/// text admitted against `budget` and charged to it, and only then each string copied,
+/// once, from its code points into the admitted Rust buffer. A sequence of no declared
+/// container type is read once into admitted handles first, each growth admitted
+/// (`role` names the storage in a refusal).
+pub(crate) fn string_items_in_budget<'py, T>(
+    obj: &Bound<'py, PyAny>,
+    budget: &mut volas_core::MemoryBudget,
+    spare: usize,
+    role: &'static str,
+    convert: impl Fn(String) -> T,
+) -> PyResult<Vec<T>> {
+    if let Ok(text) = obj.cast::<PyString>() {
+        return budgeted_strings(1, budget, spare, 0, role, || std::iter::once(text.clone().into_any()), convert);
+    }
+    if let Ok(list) = obj.cast_exact::<PyList>() {
+        return budgeted_strings(list.len(), budget, spare, 0, role, || list.iter(), convert);
+    }
+    if let Ok(tuple) = obj.cast_exact::<PyTuple>() {
+        return budgeted_strings(tuple.len(), budget, spare, 0, role, || tuple.iter(), convert);
+    }
+    let items = sequence_iter(obj)?;
+    let declared = declared_len(obj)?.unwrap_or(0);
+    let slot = std::mem::size_of::<T>() as u128;
+    let handle = std::mem::size_of::<Bound<'_, PyAny>>() as u128;
+    let check = |budget: &volas_core::MemoryBudget, count: usize, bytes: u128| budget.check_transient(count, bytes, role).map_err(crate::pyerr);
+    let mut utf8 = Utf8Counter::default();
+    let mut held = 0u128;
+    let mut handles: Vec<Bound<'py, PyAny>> = Vec::new();
+    for item in items {
+        let item = item?;
+        let len = utf8.count(item.cast::<PyString>()?)? as u128;
+        held = held.saturating_add(len);
+        if handles.is_empty() {
+            let repeated = obj.cast::<numpy::PyUntypedArray>().ok().map_or(1, |array| {
+                use numpy::PyUntypedArrayMethods;
+                if array.len() > 1 && array.strides()[0] == 0 { array.len() } else { 1 }
+            });
+            // the declared length is refused at the shared string-slot price; each read
+            // item is then charged in full below
+            let declared_slot = std::mem::size_of::<String>() as u128;
+            check(budget, declared, (declared as u128).saturating_mul(declared_slot).saturating_add(len.saturating_mul(repeated as u128)))?;
+        }
+        let count = handles.len() + 1;
+        let output = ((count + spare) as u128).saturating_mul(slot).saturating_add(held);
+        let resident = (handles.capacity() as u128).saturating_mul(handle);
+        if count > handles.capacity() {
+            let capacity = count.max(handles.capacity().saturating_mul(2));
+            check(budget, count, resident.saturating_add((capacity as u128).saturating_mul(handle)))?;
+            check(budget, count, output.saturating_add((capacity as u128).saturating_mul(handle)))?;
+            volas_core::reserve_row_storage(capacity - handles.len(), role, |n| handles.try_reserve_exact(n))
+                .map_err(crate::pyerr)?;
+        } else {
+            check(budget, count, resident.saturating_add(output))?;
+        }
+        handles.push(item);
+    }
+    let temporary = (handles.capacity() as u128).saturating_mul(handle);
+    budgeted_strings(handles.len(), budget, spare, temporary, role, || handles.iter().cloned(), convert)
+}
+
+/// Admit `count` strings `items()` yields (a fresh pass each call) and `spare` more slots
+/// against `budget` beside `temporary` bytes held meanwhile, charge them, then copy each
+/// string once from its code points.
+fn budgeted_strings<'py, T, I: Iterator<Item = Bound<'py, PyAny>>>(
+    count: usize,
+    budget: &mut volas_core::MemoryBudget,
+    spare: usize,
+    temporary: u128,
+    role: &'static str,
+    items: impl Fn() -> I,
+    convert: impl Fn(String) -> T,
+) -> PyResult<Vec<T>> {
+    let capacity = count + spare;
+    let mut utf8 = Utf8Counter::default();
+    let mut bytes = (capacity as u128).saturating_mul(std::mem::size_of::<T>() as u128);
+    for item in items() {
+        bytes = bytes.saturating_add(utf8.count(item.cast::<PyString>()?)? as u128);
+    }
+    budget.check_transient(capacity, bytes.saturating_add(temporary), role).map_err(crate::pyerr)?;
+    budget.charge_persistent(capacity, bytes, role).map_err(crate::pyerr)?;
+    let mut out = Vec::new();
+    volas_core::reserve_row_storage(capacity, role, |n| out.try_reserve_exact(n)).map_err(crate::pyerr)?;
+    for item in items() {
+        out.push(convert(code_point_copy(item.cast::<PyString>()?, role)?));
+    }
+    Ok(out)
+}
+
+/// The UTF-8 text of `s`, encoded from its code points straight into one exactly sized,
+/// fallibly reserved `String`: no UTF-8 copy is made or cached on the Python string. A
+/// lone surrogate, which no UTF-8 holds, raises the error encoding it raises.
+fn code_point_copy(s: &Bound<'_, PyString>, role: &'static str) -> PyResult<String> {
+    // SAFETY: `s` is a live `str`, borrowed for the call; its code points are read in
+    // place and nothing runs Python (or changes the immutable string) meanwhile.
+    let data = unsafe { s.data() }?;
+    let mut out = String::new();
+    volas_core::reserve_row_storage(utf8_bytes(data), role, |n| out.try_reserve_exact(n)).map_err(crate::pyerr)?;
+    let mut push = |unit: u32| char::from_u32(unit).map(|c| out.push(c));
+    let encoded = match data {
+        PyStringData::Ucs1(units) => units.iter().all(|&unit| push(u32::from(unit)).is_some()),
+        PyStringData::Ucs2(units) => units.iter().all(|&unit| push(u32::from(unit)).is_some()),
+        PyStringData::Ucs4(units) => units.iter().all(|&unit| push(unit).is_some()),
+    };
+    if encoded {
+        Ok(out)
+    } else {
+        s.to_str().map(str::to_owned)
+    }
+}
+
 /// Zero-handle two-pass string extraction over an exact `PyList` or `PyTuple`.
 fn two_pass_strings<'py, I: Iterator<Item = Bound<'py, PyAny>>>(
     len: usize,
@@ -449,8 +571,6 @@ pub(crate) struct TextCells {
     data: u128,
     /// Whether a cell is not `str` (missing in a string column built from them).
     nulls: bool,
-    /// Whether every cell is `str` or `None`.
-    plain: bool,
     /// Whether every cell's text was read (a 0-d NumPy `StringDType` array's is not).
     read: bool,
 }
@@ -464,7 +584,7 @@ impl TextCells {
     /// missing when masked) is counted missing too, with the text it may hold: a `<U`
     /// array's item size, an `object` array's `str`.
     pub(crate) fn read<'py>(cells: impl Iterator<Item = PyResult<Bound<'py, PyAny>>>) -> PyResult<Option<Self>> {
-        let mut text = Self { data: 0, nulls: false, plain: true, read: true };
+        let mut text = Self { data: 0, nulls: false, read: true };
         let mut utf8 = Utf8Counter::default();
         let mut saw_str = false;
         for cell in cells {
@@ -485,7 +605,6 @@ impl TextCells {
                 return Ok(None);
             }
             text.nulls = true;
-            text.plain &= cell.is_none();
         }
         Ok(saw_str.then_some(text))
     }
@@ -498,20 +617,29 @@ impl TextCells {
         utf8: &mut Utf8Counter<'py>,
     ) -> PyResult<bool> {
         use numpy::{PyArrayDescrMethods, PyArrayMethods, PyUntypedArrayMethods};
+        use crate::array_like::NumpyKind;
         self.nulls = true;
-        self.plain = false;
         let dtype = array.dtype();
-        match dtype.kind() {
-            b'U' => self.data = self.data.saturating_add(dtype.itemsize() as u128),
-            b'T' => self.read = false,
-            b'O' if array.ndim() == 0 => {
+        match NumpyKind::of_dtype(&dtype) {
+            NumpyKind::FixedText => self.data = self.data.saturating_add(dtype.itemsize() as u128),
+            NumpyKind::VarText => self.read = false,
+            NumpyKind::Object if array.ndim() == 0 => {
                 let cell = array.cast::<numpy::PyArray0<Py<PyAny>>>()?.get_owned([]);
                 match cell.as_ref().map(|cell| cell.bind(array.py()).cast::<PyString>()) {
                     Some(Ok(s)) => self.data = self.data.saturating_add(utf8.count(s)? as u128),
-                    _ => return Ok(false),
+                    Some(Err(_)) | None => return Ok(false),
                 }
             }
-            _ => return Ok(false),
+            NumpyKind::Object
+            | NumpyKind::Bool
+            | NumpyKind::Signed
+            | NumpyKind::Unsigned
+            | NumpyKind::Float
+            | NumpyKind::Complex
+            | NumpyKind::Instant
+            | NumpyKind::Duration
+            | NumpyKind::Binary
+            | NumpyKind::Other => return Ok(false),
         }
         Ok(true)
     }
@@ -524,11 +652,6 @@ impl TextCells {
     /// The cells read `count` times over (a zero-stride array's one cell).
     pub(crate) fn repeated(self, count: usize) -> Self {
         Self { data: self.data.saturating_mul(count as u128), ..self }
-    }
-
-    /// Whether every cell is `str` or `None`: the cells build a string column.
-    pub(crate) fn plain(self) -> bool {
-        self.plain
     }
 
     /// The bytes a `rows`-row string column of these cells holds ([`str_column_bytes`]).
@@ -574,38 +697,6 @@ pub(crate) fn str_column_from_list(list: &Bound<'_, PyList>, planned: Planned) -
         builder.push(item.cast::<PyString>()?.to_str()?);
     }
     Column::from_str_buffer(builder.finish(), Validity::dense())
-        .map(Some)
-        .map_err(crate::pyerr)
-}
-
-/// Build a nullable UTF-8 [`Column`] from an exact `PyList` of `str | None` in one
-/// fallible `StrBuffer` copy after summing and admitting total UTF-8 + validity bytes
-/// (against what the `planned` source was admitted at, too); returns `None` if any
-/// non-`None` element is not a `str`.
-pub(crate) fn optional_str_column_from_list(list: &Bound<'_, PyList>, planned: Planned) -> PyResult<Option<Column>> {
-    let mut data_bytes = 0u128;
-    let mut utf8 = Utf8Counter::default();
-    for item in list.iter() {
-        if item.is_none() {
-            continue;
-        }
-        let Ok(s) = item.cast::<PyString>() else {
-            return Ok(None);
-        };
-        data_bytes = data_bytes.saturating_add(utf8.count(s)? as u128);
-    }
-    let len = list.len();
-    let mut builder = admit_str_column_builder(len, data_bytes, true, planned)?;
-    for item in list.iter() {
-        if item.is_none() {
-            builder.push("");
-        } else {
-            builder.push(item.cast::<PyString>()?.to_str()?);
-        }
-    }
-    let validity = Validity::from_valid_iter(len, list.iter().map(|item| !item.is_none()))
-        .map_err(crate::pyerr)?;
-    Column::from_str_buffer(builder.finish(), validity)
         .map(Some)
         .map_err(crate::pyerr)
 }

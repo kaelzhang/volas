@@ -181,14 +181,20 @@ covers these differences in detail.
 
 ## A missing value has no truth value
 
-`&` / `|` / `^` / `~` use Kleene logic over every dtype: a missing operand — a
-float `NaN`, an int / bool `volas.NA`, or a missing scalar (`None` / `NaN` /
-`volas.NA`) — is unknown, so `True & NaN` is `volas.NA` and `False & NaN` is
-`False`. NumPy reads `NaN` as truthy, so pandas gives `True & nan == True`. The same
-rule makes `bool()` of a one-element Series holding a missing value raise
-`TypeError` (like `bool(pd.NA)`), and makes `any` / `all` skip missing cells on both
-the Series and the DataFrame; a DataFrame `any` / `all` covers the numeric and bool
-columns only, as `Series.any` raises for a `str` / `datetime` column.
+Series bitwise operators accept boolean and integer operands. Integer pairs
+use bitwise `&` / `|` / `^` at the wider width and propagate missing values.
+Unary `~` preserves width and validity. If either operand is boolean, the
+result is boolean and integer values contribute their nonzero truth value.
+Boolean operations use Kleene logic. For example, `True & volas.NA` is
+`volas.NA` and `False & volas.NA` is `False`. Missing scalars such as `None`,
+floating `NaN`, and `volas.NA` preserve the Series dtype.
+
+Float, text, and datetime columns and present scalars of those types raise
+`TypeError` in bitwise operations. A one-element Series can be converted to
+`bool` when it holds a present bool or integer. A single missing cell raises
+`TypeError`, and any other Series length raises `ValueError`. Series and
+DataFrame `any` / `all` skip missing cells and support numeric and boolean
+columns.
 
 Window computations treat NaN and ±inf as missing inputs. One intentional pandas
 3.0.3 exception is `rolling.count()` / `expanding.count()`: pandas builds a

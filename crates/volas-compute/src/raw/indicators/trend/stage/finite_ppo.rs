@@ -2,9 +2,9 @@
 //! subnormals and near-`MIN_POSITIVE` boundaries, amortized O(n) in batch.
 
 use volas_numeric::ieee::MOMENT_LOWEST;
-use volas_numeric::window::{SlidingSum, SlidingWideSum, SlidingWma};
-use super::{FiniteKind, MaKind, MaStage};
-use super::super::cascade::trima_windows;
+use volas_numeric::window::{SlidingSum, SlidingWma};
+use super::{FiniteKind, FiniteMeanRecovery, MaKind, MaStage};
+use volas_core::Result;
 use super::super::ma::wma_weight_sum;
 use super::super::generic::{paired_averages, percent_oscillator_rows};
 use super::super::percent_oscillator;
@@ -26,28 +26,32 @@ fn percent_oscillator_wide(fast: Wide, slow: Wide) -> f64 {
 }
 
 /// Amortized O(n) exact 53-bit `Wide` moving-average evaluator for batch repair.
+// Keep the cold recovery state inline so it needs no additional allocation.
+#[allow(clippy::large_enum_variant)]
 enum FiniteWideMa {
     Identity,
     Sma { period: usize, sum: SlidingSum },
     Wma { period: usize, denom: f64, wma: SlidingWma },
-    Trima {
-        period: usize,
-        a: usize,
-        inner: SlidingSum,
-        outer: Box<SlidingWideSum>,
-        next_row: usize,
-    },
+    Trima { period: usize, mean: FiniteMeanRecovery, next: Option<usize> },
 }
 
 impl FiniteWideMa {
-    fn new(stage: MaStage) -> Option<Self> {
+    fn storage(stage: MaStage) -> u128 {
+        if matches!(stage.kind, MaKind::Finite(FiniteKind::Trima)) && stage.period > 1 {
+            FiniteMeanRecovery::storage_bytes(stage).unwrap_or(u128::MAX)
+        } else {
+            0
+        }
+    }
+
+    fn new(stage: MaStage, live: u128) -> Result<Option<Self>> {
         let MaKind::Finite(kind) = stage.kind else {
-            return None;
+            return Ok(None);
         };
         if stage.period == 1 {
-            return Some(Self::Identity);
+            return Ok(Some(Self::Identity));
         }
-        Some(match kind {
+        Ok(Some(match kind {
             FiniteKind::Sma => Self::Sma { period: stage.period, sum: SlidingSum::default() },
             FiniteKind::Wma => Self::Wma {
                 period: stage.period,
@@ -55,23 +59,17 @@ impl FiniteWideMa {
                 wma: SlidingWma::default(),
             },
             FiniteKind::Trima => {
-                let (a, b) = trima_windows(stage.period);
-                Self::Trima {
-                    period: stage.period,
-                    a,
-                    inner: SlidingSum::default(),
-                    outer: Box::new(SlidingWideSum::new(b)),
-                    next_row: usize::MAX,
-                }
+                let Some(mean) = FiniteMeanRecovery::try_new_in(stage, None, live)? else { return Ok(None); };
+                Self::Trima { period: stage.period, mean, next: None }
             }
-        })
+        }))
     }
 
-    fn step(&mut self, row: usize, data: &[f64]) -> Wide {
+    fn step(&mut self, row: usize, data: &[f64]) -> Result<Wide> {
         volas_numeric::fma_dispatch! {
         #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
-        fn wide_ma_step(this: &mut FiniteWideMa, row: usize, data: &[f64]) -> Wide {
-            match this {
+        fn wide_ma_step(this: &mut FiniteWideMa, row: usize, data: &[f64]) -> Result<Wide> {
+            Ok(match this {
                 FiniteWideMa::Identity => Wide::of(data[row]),
                 FiniteWideMa::Sma { period, sum } => {
                     let at = |j: usize| data[j];
@@ -82,23 +80,23 @@ impl FiniteWideMa {
                     wma.advance(row, *period, data);
                     wma.wide_mean(*denom)
                 }
-                FiniteWideMa::Trima { period, a, inner, outer, next_row } => {
-                    let at = |j: usize| data[j];
-                    let af = *a as f64;
-                    let from = if *next_row <= row && row - *next_row < *period {
-                        *next_row
-                    } else {
-                        outer.reset();
-                        row + 1 - (*period + 1 - *a)
+                FiniteWideMa::Trima { period, mean, next } => {
+                    let first = row + 1 - *period;
+                    let from = match *next {
+                        Some(next) if (first..=row).contains(&next) => next,
+                        _ => {
+                            mean.reset_trima();
+                            first
+                        }
                     };
-                    for j in from..=row {
-                        inner.step(j, *a, data.len(), &at);
-                        outer.push(inner.wide_mean(af));
+                    let mut result = None;
+                    for &value in &data[from..=row] {
+                        result = mean.try_push(value, f64::NAN, 0)?;
                     }
-                    *next_row = row + 1;
-                    outer.mean()
+                    *next = Some(row + 1);
+                    result.unwrap_or_else(|| Wide::of(f64::NAN))
                 }
-            }
+            })
         }
         }
         wide_ma_step(self, row, data)
@@ -107,15 +105,15 @@ impl FiniteWideMa {
 
 volas_numeric::fma_dispatch! {
 /// Single-row exact 53-bit `Wide` moving average over `data[..=row]`, O(period).
-fn finite_wide_ma_row(data: &[f64], row: usize, stage: MaStage) -> Option<Wide> {
+fn finite_wide_ma_row(data: &[f64], row: usize, stage: MaStage) -> Result<Option<Wide>> {
     let MaKind::Finite(kind) = stage.kind else {
-        return None;
+        return Ok(None);
     };
     let period = stage.period;
     if period == 1 {
-        return Some(Wide::of(data[row]));
+        return Ok(Some(Wide::of(data[row])));
     }
-    Some(match kind {
+    Ok(Some(match kind {
         FiniteKind::Sma => {
             let mut sum = WideSum::default();
             for &x in &data[row + 1 - period..=row] {
@@ -131,18 +129,10 @@ fn finite_wide_ma_row(data: &[f64], row: usize, stage: MaStage) -> Option<Wide> 
             wsum.mean_by(wma_weight_sum(period))
         }
         FiniteKind::Trima => {
-            let (a, b) = trima_windows(period);
-            let af = a as f64;
-            let at = |j: usize| data[j];
-            let mut inner = SlidingSum::default();
-            let mut outer = SlidingWideSum::new(b);
-            for j in row + 1 - b..=row {
-                inner.step(j, a, data.len(), &at);
-                outer.push(inner.wide_mean(af));
-            }
-            outer.mean()
+            let Some(mut recovery) = FiniteWideMa::new(stage, 0)? else { return Ok(None); };
+            recovery.step(row, data)?
         }
-    })
+    }))
 }
 }
 
@@ -171,7 +161,7 @@ pub fn finite_ppo_in_place(
     if within_band || !fast.iter().zip(slow).any(|(&f, &s)| needs_wide_ppo(f, s)) {
         percent_oscillator_rows(fast, slow, bounded);
     } else {
-        finite_ppo_repair(data, fast, slow, fast_stage, slow_stage);
+        finite_ppo_repair(data, fast, slow, fast_stage, slow_stage)?;
     }
     Ok(())
 }
@@ -184,25 +174,28 @@ fn finite_ppo_repair(
     slow: &[f64],
     fast_stage: MaStage,
     slow_stage: MaStage,
-) {
+) -> Result<()> {
+    let live = (fast.len() as u128 + slow.len() as u128) * size_of::<f64>() as u128;
+    // Both recovery states can be live during the same row.
     let (Some(mut fast_wide), Some(mut slow_wide)) = (
-        FiniteWideMa::new(fast_stage),
-        FiniteWideMa::new(slow_stage),
+        FiniteWideMa::new(fast_stage, live + FiniteWideMa::storage(slow_stage))?,
+        FiniteWideMa::new(slow_stage, live + FiniteWideMa::storage(fast_stage))?,
     ) else {
         percent_oscillator_rows(fast, slow, false);
-        return;
+        return Ok(());
     };
     let min_row = fast_stage.lookback().max(slow_stage.lookback());
     for (row, (f, &s)) in fast.iter_mut().zip(slow).enumerate() {
         let fv = *f;
         *f = if needs_wide_ppo(fv, s) && row >= min_row {
-            let wf = fast_wide.step(row, data);
-            let ws = slow_wide.step(row, data);
+            let wf = fast_wide.step(row, data)?;
+            let ws = slow_wide.step(row, data)?;
             percent_oscillator_wide(wf, ws)
         } else {
             percent_oscillator::<false>(fv, s)
         };
     }
+    Ok(())
 }
 
 /// One row of finite-MA PPO/BIAS over `data`, recovering precision whenever
@@ -221,7 +214,7 @@ pub fn finite_ppo_row(
         return Err(outside_data(row, data.len()));
     }
     Ok(if needs_wide_ppo(f, s) {
-        finite_ppo_wide_row(data, row, fast_stage, slow_stage, f, s)
+        finite_ppo_wide_row(data, row, fast_stage, slow_stage, f, s)?
     } else {
         percent_oscillator::<false>(f, s)
     })
@@ -241,17 +234,17 @@ fn finite_ppo_wide_row(
     slow_stage: MaStage,
     f: f64,
     s: f64,
-) -> f64 {
+) -> Result<f64> {
     if row < fast_stage.lookback().max(slow_stage.lookback()) {
-        return percent_oscillator::<false>(f, s);
+        return Ok(percent_oscillator::<false>(f, s));
     }
     let (Some(wf), Some(ws)) = (
-        finite_wide_ma_row(data, row, fast_stage),
-        finite_wide_ma_row(data, row, slow_stage),
+        finite_wide_ma_row(data, row, fast_stage)?,
+        finite_wide_ma_row(data, row, slow_stage)?,
     ) else {
-        return percent_oscillator::<false>(f, s);
+        return Ok(percent_oscillator::<false>(f, s));
     };
-    percent_oscillator_wide(wf, ws)
+    Ok(percent_oscillator_wide(wf, ws))
 }
 
 #[cfg(test)]

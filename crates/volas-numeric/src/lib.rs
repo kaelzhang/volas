@@ -15,5 +15,15 @@ pub mod scale;
 pub mod wide;
 pub mod window;
 
+#[cfg(any(test, feature = "test-work"))]
+#[doc(hidden)]
+pub use exact::work::count_window_layout_work;
+
+#[cfg(not(any(test, feature = "test-work")))]
+#[doc(hidden)]
+#[inline(always)]
+pub fn count_window_layout_work(_: usize, _: usize, _: usize) {}
+
 mod partials;
+pub use partials::{SpillBudget, SpillExhausted};
 mod state_words;

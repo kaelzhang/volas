@@ -87,7 +87,7 @@ macro_rules! di_resume {
             high: &[f64], low: &[f64], close: &[f64], period: usize,
             from: usize, state: &[f64], out: &mut Vec<f64>,
         ) -> Option<Vec<f64>> {
-            if period == 0 || from == 0 || from > high.len() || !crate::raw::indicators::same_len(&[high, low, close]) || state.len() != DM_TR_WORDS {
+            if period == 0 || from == 0 || from > high.len() || !crate::missing::same_len(&[high, low, close]) || state.len() != DM_TR_WORDS {
                 return None;
             }
             let mut sums = di_decode::<false>(state)?;
@@ -121,7 +121,7 @@ di_resume!(minus_di_final_state, minus_di_final_state_with, minus_di_resume, min
 
 #[inline(always)]
 fn resume_sums(bars: [&[f64]; 3], period: usize, row: usize, state: &[f64]) -> Option<ScaledState<3>> {
-    if !crate::raw::indicators::same_len(&bars) { return None; }
+    if !crate::missing::same_len(&bars) { return None; }
     let mut sums = directional_sums::<3, false>(state)?;
     dm_tr_step(&mut sums, bars, row, period, false, |s, term| smoothing::wilder_sum(s, period as f64, term));
     Some(sums)
@@ -148,7 +148,7 @@ pub fn adx_final_state(high: &[f64], low: &[f64], close: &[f64], period: usize) 
 
 /// Capture the adx state with a known price bound.
 pub fn adx_final_state_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bounded: bool) -> Option<Vec<f64>> {
-    if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
+    if !crate::missing::same_len(&[high, low, close]) { return None; }
     let mut last = None;
     adx_fold(high, low, close, period, bounded, |_, sums, adx| last = Some((sums, adx)));
     last.map(|(sums, adx)| sums.state_with(&[adx]))
@@ -161,7 +161,7 @@ macro_rules! dx_resume {
             high: &[f64], low: &[f64], close: &[f64], $period: usize,
             from: usize, state: &[f64], out: &mut Vec<f64>,
         ) -> Option<Vec<f64>> {
-            if $period == 0 || from == 0 || from > high.len() || !crate::raw::indicators::same_len(&[high, low, close]) {
+            if $period == 0 || from == 0 || from > high.len() || !crate::missing::same_len(&[high, low, close]) {
                 return None;
             }
             let (mut sums, mut prev) = dx_decode::<false>(state)?;
@@ -208,7 +208,7 @@ pub fn adxr_final_state(high: &[f64], low: &[f64], close: &[f64], period: usize)
 
 /// Capture the adxr state with a known price bound.
 pub fn adxr_final_state_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bounded: bool) -> Option<Vec<f64>> {
-    if !crate::raw::indicators::same_len(&[high, low, close]) { return None; }
+    if !crate::missing::same_len(&[high, low, close]) { return None; }
     let n = high.len();
     if period == 0 || period.saturating_mul(3).saturating_sub(2) >= n {
         return None;
@@ -230,7 +230,7 @@ pub fn adxr_resume(
     high: &[f64], low: &[f64], close: &[f64], period: usize,
     from: usize, state: &[f64], out: &mut Vec<f64>,
 ) -> Option<Vec<f64>> {
-    if !crate::raw::indicators::same_len(&[high, low, close]) || from == 0 || from > high.len() {
+    if !crate::missing::same_len(&[high, low, close]) || from == 0 || from > high.len() {
         return None;
     }
     let (mut sums, win) = adxr_decode::<false>(period, state)?;

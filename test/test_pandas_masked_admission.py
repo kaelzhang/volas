@@ -93,7 +93,7 @@ def test_zero_dimensional_values_are_refused(entry, refusal):
     ('np.zeros(6, dtype="U2")', LAYOUT + '<U2'),
     ('np.zeros(6, dtype="complex128")',
      'TypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'),
-    ('np.zeros(6, dtype="S3")', 'TypeError: masked NumPy byte-string and void values hold bytes, and bytes have no volas dtype'),
+    ('np.zeros(6, dtype="S3")', 'TypeError: NumPy byte-string and void values hold bytes, and bytes have no volas dtype'),
 ])
 @pytest.mark.parametrize('entry', ENTRIES)
 def test_values_of_a_layout_not_read_directly_are_refused(values, refusal, entry):

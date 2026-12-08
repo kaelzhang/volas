@@ -123,7 +123,14 @@ fn real_parameter<'a, 'py>(
             NumpyKind::Bool => crate::array_like::numpy_scalar_item(&value)?.extract().map(Bool),
             NumpyKind::Signed | NumpyKind::Unsigned => Ok(Integer(Cow::Owned(crate::array_like::numpy_scalar_item(&value)?))),
             NumpyKind::Float => Ok(Float(Cow::Owned(crate::array_like::numpy_scalar_item(&value)?))),
-            _ => Err(invalid()),
+            NumpyKind::Complex
+            | NumpyKind::Instant
+            | NumpyKind::Duration
+            | NumpyKind::FixedText
+            | NumpyKind::VarText
+            | NumpyKind::Binary
+            | NumpyKind::Object
+            | NumpyKind::Other => Err(invalid()),
         };
     }
     if value.is_instance_of::<PyComplex>() || value.is_instance_of::<PyTime>() {
@@ -792,22 +799,28 @@ pub(crate) fn parse_label_in_tz<'py>(key: &Bound<'py, PyAny>, tz: &Tz) -> Result
 /// [`Zone::Unzoned`]); a string index becomes an object array. Built by
 /// [`index_plan`].
 pub(crate) fn index_values<'py>(py: Python<'py>, index: &Index) -> PyResult<Bound<'py, PyAny>> {
-    let n = index.len();
     let role = match index.kind() {
         IndexKind::Datetime(..) => "datetime index labels",
         IndexKind::Str(_) => "string index labels",
         _ => "integer index labels",
     };
     let mut build = index_plan(py, index)?.admit(role)?;
-    let out = match index.kind() {
+    let out = build_index(py, &mut build, index)?;
+    build.finish()?;
+    Ok(out)
+}
+
+/// The labels of `index` as a NumPy array, built by `build` from the buffers
+/// [`index_plan`] lists.
+pub(crate) fn build_index<'py>(py: Python<'py>, build: &mut crate::export_plan::Build, index: &Index) -> PyResult<Bound<'py, PyAny>> {
+    let n = index.len();
+    Ok(match index.kind() {
         IndexKind::Datetime(v, _) => build.values(py, || Ok(v.to_vec()), n)?.call_method1("view", ("datetime64[ns]",))?,
         IndexKind::Int64(_) | IndexKind::Range { .. } | IndexKind::IntRange(_) => {
             build.values(py, || index.to_i64_labels().map_err(pyerr), n)?
         }
         IndexKind::Str(v) => build.object_array(py, n, |i| Ok(crate::pyheap::text_object(py, v.get(i))?.unbind()))?,
-    };
-    build.finish()?;
-    Ok(out)
+    })
 }
 
 /// [`index_values`]'s buffers: the labels as an `int64` / `datetime64[ns]`

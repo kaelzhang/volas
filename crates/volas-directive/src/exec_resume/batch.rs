@@ -104,6 +104,18 @@ pub(super) fn recursive_pass(df: Frame<'_>, cmd: &BoundCommand, marks: &[usize],
 }
 
 // Keep pass framing and its input layout outside the numerical dispatch frame.
+fn run_window_kernel(
+    ops: &Operands, cmd: &BoundCommand, marks: &[usize], planned_words: usize,
+    run: impl FnOnce(&mut volas_compute::pass::States) -> Vec<f64>,
+) -> volas_core::Result<Option<KernelPass>> {
+    let workspace = ops.frame().storage();
+    if let Some(width) = super::workset::uniform_kernel_words(cmd.name, cmd.sub, cmd.args) {
+        KernelPass::try_run_uniform_in(marks, width, workspace, run)
+    } else {
+        KernelPass::try_run_in(marks, planned_words, workspace, run)
+    }
+}
+
 #[inline(never)]
 pub(super) fn compute(
     ops: &Operands,
@@ -120,12 +132,12 @@ pub(super) fn compute(
         return match codec {
             Codec::Smoothing(codec) => {
                 let prices = close()?;
-                KernelPass::try_run_in(marks, planned_words, storage, |s| codec.bound_pass(&prices, s))
+                KernelPass::try_run_uniform_in(marks, codec.layout().snapshot_words, storage, |s| codec.bound_pass(&prices, s))
             }
             Codec::Volatility(codec) => {
                 let bars = super::recurrence::bars(ops)?;
                 let bounded = cmd.name == "atr" && ops.all_bounded();
-                KernelPass::try_run_in(marks, planned_words, storage, |s| {
+                KernelPass::try_run_uniform_in(marks, codec.bound_words(), storage, |s| {
                     codec.pass(bars.each_ref().map(std::borrow::Cow::as_ref), bounded, s)
                 })
             }
@@ -212,7 +224,7 @@ pub(super) fn compute(
             let h = ops.f64(0, "high")?;
             let l = ops.f64(1, "low")?;
             let c = ops.f64(2, "close")?;
-            KernelPass::try_run_in(marks, planned_words, ops.frame().storage(), |s| ind::cci_pass_with(&h, &l, &c, p(0), origin, ops.all_bounded(), s))
+            run_window_kernel(ops, cmd, marks, planned_words, |s| ind::cci_pass_with(&h, &l, &c, p(0), origin, ops.all_bounded(), s))
         }
         ("boll" | "accbands", None) => {
             let x = close()?;
@@ -271,11 +283,11 @@ pub(super) fn compute(
             let h = ops.f64(0, "high")?;
             let l = ops.f64(1, "low")?;
             let within_band = ops.input_fact_with_floor() == Some(volas_core::missing::InputFact::WithinBand);
-            KernelPass::try_run_in(marks, planned_words, ops.frame().storage(), |s| ind::accbands_band_pass(&h, &l, p(0), origin, band == "upper", within_band, s))
+            run_window_kernel(ops, cmd, marks, planned_words, |s| ind::accbands_band_pass(&h, &l, p(0), origin, band == "upper", within_band, s))
         }
         ("hv" | "hma" | "bbi" | "dpo" | "kst" | "coppock" | "cog", _) => {
             let x = close()?;
-            KernelPass::try_run_in(marks, planned_words, ops.frame().storage(), |s| match cmd.name {
+            run_window_kernel(ops, cmd, marks, planned_words, |s| match cmd.name {
                 "hv" => ind::hv_pass(&x, p(0), crate::exec::hv_annualization(cmd.args), origin, s),
                 "hma" => ind::hma_pass(&x, p(0), origin, s),
                 "bbi" => ind::bbi_pass(&x, p(0), p(1), p(2), p(3), origin, s),
@@ -288,7 +300,7 @@ pub(super) fn compute(
         ("correl" | "beta" | "vr", _) => {
             let x = close()?;
             let y = if cmd.name == "vr" { ops.f64(1, "volume")? } else { ops.f64_required(1)? };
-            KernelPass::try_run_in(marks, planned_words, ops.frame().storage(), |s| match cmd.name {
+            run_window_kernel(ops, cmd, marks, planned_words, |s| match cmd.name {
                 "correl" => ind::correl_pass(&x, &y, p(0), origin, s),
                 "beta" => ind::beta_pass(&x, &y, p(0), origin, s),
                 _ => ind::vr_pass_with(&x, &y, p(0), origin, ops.all_finite(), s),
@@ -303,17 +315,17 @@ pub(super) fn compute(
             let h = ops.f64(0, "high")?;
             let l = ops.f64(1, "low")?;
             let v = ops.f64(2, "volume")?;
-            KernelPass::try_run_in(marks, planned_words, ops.frame().storage(), |s| ind::emv_pass_with(&h, &l, &v, p(0), origin, ops.input_fact_with_floor(), s))
+            run_window_kernel(ops, cmd, marks, planned_words, |s| ind::emv_pass_with(&h, &l, &v, p(0), origin, ops.input_fact_with_floor(), s))
         }
         ("cmf" | "ultosc", _) => {
             let h = ops.f64(0, "high")?;
             let l = ops.f64(1, "low")?;
             let c = ops.f64(2, "close")?;
             if cmd.name == "ultosc" {
-                KernelPass::try_run_in(marks, planned_words, ops.frame().storage(), |s| ind::ultosc_pass_with([&h, &l, &c], [p(0), p(1), p(2)], origin, ops.known_input_fact().is_some_and(|fact| fact.is_bounded()), s))
+                run_window_kernel(ops, cmd, marks, planned_words, |s| ind::ultosc_pass_with([&h, &l, &c], [p(0), p(1), p(2)], origin, ops.known_input_fact().is_some_and(|fact| fact.is_bounded()), s))
             } else {
                 let v = ops.f64(3, "volume")?;
-                KernelPass::try_run_in(marks, planned_words, ops.frame().storage(), |s| ind::cmf_pass_with(&h, &l, &c, &v, p(0), origin, ops.clean(), s))
+                run_window_kernel(ops, cmd, marks, planned_words, |s| ind::cmf_pass(&h, &l, &c, &v, p(0), origin, s))
             }
         }
         ("relative_vigor" | "dkx" | "wvad", sub) => {
@@ -323,9 +335,9 @@ pub(super) fn compute(
             let c = ops.f64(3, "close")?;
             if cmd.name == "wvad" {
                 let v = ops.f64(4, "volume")?;
-                KernelPass::try_run_in(marks, planned_words, ops.frame().storage(), |s| ind::wvad_pass_with(&o, &h, &l, &c, &v, p(0), origin, ops.known_input_fact(), s))
+                run_window_kernel(ops, cmd, marks, planned_words, |s| ind::wvad_pass_with(&o, &h, &l, &c, &v, p(0), origin, ops.known_input_fact(), s))
             } else {
-                KernelPass::try_run_in(marks, planned_words, ops.frame().storage(), |s| match (cmd.name, sub) {
+                run_window_kernel(ops, cmd, marks, planned_words, |s| match (cmd.name, sub) {
                     ("relative_vigor", sub) => ind::relative_vigor_batch([&o, &h, &l, &c], p(0), origin, ops.input_band_hint(), sub == Some("signal"), s),
                     ("dkx", None) => ind::dkx_pass(&o, &h, &l, &c, origin, s),
                     _ => ind::dkx_ma_pass(&o, &h, &l, &c, p(0), origin, s),
@@ -390,6 +402,11 @@ fn averages(ops: &Operands, cmd: &BoundCommand, marks: &[usize], planned_words: 
     let data = ops.f64(0, "close")?;
     if let Some(ppo) = super::window::recursive_ppo(cmd.name, cmd.args) {
         return KernelPass::try_run_in(marks, planned_words, ops.frame().storage(), |s| ppo.pass(&data, ops.origin(), ops.all_bounded(), s));
+    }
+    if super::window::has_finite_difference(cmd.name, cmd.sub, cmd.args) {
+        return KernelPass::try_run_in(marks, planned_words, ops.frame().storage(), |s| {
+            super::window::composite_causal_pass(ops, data.len(), cmd.name, cmd.sub, cmd.args, s)
+        });
     }
     let Some(a) = super::window::averages(cmd.name, cmd.sub, cmd.args) else { return Ok(None); };
     let df = ops.frame().with_resident(size_of_val(marks) as u128);
@@ -514,7 +531,7 @@ pub(super) fn stochrsi_k_capture_plan(
 fn capture_rsi(ops: &Operands, period: usize, marks: &[usize]) -> volas_core::Result<Option<KernelPass>> {
     let x = ops.f64(0, "close")?;
     let rsi_words = ind::stochrsi_state_len(1, false, 0, 0).expect("RSI state width");
-    KernelPass::try_run_in(marks, marks.len().saturating_mul(rsi_words), ops.frame().storage(),
+    KernelPass::try_run_uniform_in(marks, rsi_words, ops.frame().storage(),
         |s| ind::rsi_pass_with(&x, period, ops.all_bounded(), s))
 }
 
@@ -732,10 +749,9 @@ mod reservation_tests {
         let workspace = test_workspace(bytes);
         let frame = Frame::from(&df).with_storage(Some(&workspace));
         let ops = Operands::new(frame, cmd.series);
-        let result = volas_compute::pass::ValueSink::run(frame.storage(), |sink| {
-            Ok(super::super::window::composite_causal_pass(&ops, df.height(), cmd.name, cmd.sub, cmd.args, sink))
-        });
-        assert!(matches!(result, Err(VolasError::Memory(_))));
+        let mut sink = volas_compute::pass::States::try_with_workspace(Vec::new(), 0, frame.storage()).unwrap();
+        super::super::window::composite_causal_pass(&ops, df.height(), cmd.name, cmd.sub, cmd.args, &mut sink);
+        assert!(matches!(sink.take_error(), Err(VolasError::Memory(_))));
         unchanged(&df);
     }
 

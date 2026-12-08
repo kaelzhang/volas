@@ -6,7 +6,6 @@ use crate::wide::Wide;
 
 mod decay;
 use decay::decay_units;
-pub use decay::wide_ema_seed;
 
 const BLOCK: i32 = 512;
 const HEADROOM: f64 = f64::from_bits((1023 + 900) << 52);

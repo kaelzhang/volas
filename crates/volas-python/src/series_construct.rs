@@ -92,14 +92,17 @@ impl PySeries {
         self.inner.len()
     }
 
-    /// Guard the ambiguous `if series:` footgun: a Series has a single truth value
-    /// only when it holds exactly one element (pandas-style).
+    /// A Series has a truth value when it holds exactly one present bool or integer.
     pub(crate) fn __bool__(&self) -> PyResult<bool> {
         match self.inner.len() {
-            // a missing single value has no truth value (pandas: `bool(pd.NA)`)
-            1 => self.inner.data().truth_at(0).ok_or_else(|| {
-                pyo3::exceptions::PyTypeError::new_err("boolean value of NA is ambiguous")
-            }),
+            1 => {
+                let data = self.inner.data();
+                if !data.is_valid(0) {
+                    return Err(pyo3::exceptions::PyTypeError::new_err("boolean value of NA is ambiguous"));
+                }
+                data.require_bitwise_dtype().map_err(pyerr)?;
+                Ok(data.truth_at(0).expect("checked cell validity"))
+            }
             _ => Err(PyValueError::new_err(
                 "The truth value of a Series is ambiguous — use s.any() or s.all()",
             )),

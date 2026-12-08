@@ -1,6 +1,7 @@
 //! Validation proofs owned by Index. No caller can fabricate labels or an append
 //! plan; construction, contiguous derivation and append publish through this owner.
 use super::*;
+use crate::BufferKind;
 
 pub(super) struct ValidatedLabels {
     kind: IndexKind,
@@ -659,7 +660,7 @@ impl Index {
 
     /// Validate `idx` for [`Index::take`] and return the exact [`crate::BufferKind`]
     /// required to materialize the gathered index labels.
-    pub(crate) fn validate_take(&self, idx: &[usize]) -> Result<crate::BufferKind> {
+    pub(crate) fn validate_take(&self, idx: &[usize]) -> Result<BufferKind> {
         if idx.iter().any(|&i| i >= self.len()) {
             return Err(VolasError::Shape("index selection position out of bounds".into()));
         }
@@ -686,27 +687,27 @@ impl Index {
                 }
             }
         }
-        Ok(match &self.kind {
-            IndexKind::Range { .. } | IndexKind::IntRange(_) | IndexKind::Int64(_) | IndexKind::Datetime(_, _) => {
-                crate::BufferKind::IndexStorage {
-                    rows: idx.len(),
-                    spare_rows: 0,
-                    elem_bytes: std::mem::size_of::<i64>(),
-                    str_payload: 0,
-                    str_spare: 0,
-                }
-            }
-            IndexKind::Str(v) => {
-                let payload: u128 = idx.iter().map(|&i| v.get(i).len() as u128).sum();
-                crate::BufferKind::IndexStorage {
-                    rows: idx.len().saturating_add(1),
-                    spare_rows: 0,
-                    elem_bytes: std::mem::size_of::<i64>(),
-                    str_payload: payload,
-                    str_spare: 0,
-                }
-            }
-        })
+        Ok(self.take_kind(idx.iter().copied()))
+    }
+
+    /// Price the output for positions already known to satisfy this index's
+    /// bounds, uniqueness, and ordering rules.
+    pub(crate) fn take_kind(&self, positions: impl ExactSizeIterator<Item = usize>) -> BufferKind {
+        let rows = positions.len();
+        let (rows, str_payload) = match &self.kind {
+            IndexKind::Str(values) => (
+                rows.saturating_add(1),
+                positions.map(|i| values.get(i).len() as u128).sum(),
+            ),
+            _ => (rows, 0),
+        };
+        BufferKind::IndexStorage {
+            rows,
+            spare_rows: 0,
+            elem_bytes: size_of::<i64>(),
+            str_payload,
+            str_spare: 0,
+        }
     }
 
     /// Materialize an already-validated [`Self::validate_take`] selection from `admitted`.
@@ -716,6 +717,20 @@ impl Index {
         admitted: &mut crate::AdmittedPlan,
         slot: crate::PlanSlot,
     ) -> Result<Index> {
+        self.take_prepriced_admitted(idx, self.take_kind(idx.iter().copied()), admitted, slot)
+    }
+
+    /// Materialize a validated selection using its previously computed layout.
+    pub(crate) fn take_prepriced_admitted(
+        &self,
+        idx: &[usize],
+        kind: BufferKind,
+        admitted: &mut crate::AdmittedPlan,
+        slot: crate::PlanSlot,
+    ) -> Result<Index> {
+        let BufferKind::IndexStorage { str_payload, .. } = kind else {
+            unreachable!("index take requires an index storage layout");
+        };
         let (kind, order) = match &self.kind {
             IndexKind::Range { .. } | IndexKind::IntRange(_) => {
                 let range = self.range_labels().unwrap();
@@ -743,8 +758,7 @@ impl Index {
                 (IndexKind::Datetime(labels.into(), tz.clone()), order)
             }
             IndexKind::Str(v) => {
-                let payload: u128 = idx.iter().map(|&i| v.get(i).len() as u128).sum();
-                let payload = usize::try_from(payload)
+                let payload = usize::try_from(str_payload)
                     .map_err(|_| crate::materialization::reservation_error(idx.len(), "string index labels"))?;
                 let mut builder = admitted.alloc_str_builder(slot, idx.len(), 0, payload, 0)?;
                 for &i in idx {
@@ -763,7 +777,7 @@ impl Index {
         let mut budget = crate::MemoryBudget::host_default();
         let (plan, slot) = crate::MaterializationPlan::single(self.growth_role(), idx.len(), kind);
         let mut admitted = plan.admit(&mut budget)?;
-        let out = self.take_admitted(idx, &mut admitted, slot)?;
+        let out = self.take_prepriced_admitted(idx, kind, &mut admitted, slot)?;
         admitted.finish();
         Ok(out)
     }

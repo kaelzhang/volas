@@ -14,8 +14,8 @@ fn cmf_witness_admits_original_inputs_even_when_the_range_has_no_flow() {
             assert!(out[2].is_nan() && out[3].is_nan());
             assert_eq!(out[4], 0.0);
             assert_eq!(out[5], 0.0);
-            let pass = volas_compute::pass::KernelPass::run(|s| ind::cmf_pass_with(
-                &high[..3], &low[..3], &close[..3], &volume[..3], 2, 0, false, s,
+            let pass = volas_compute::pass::KernelPass::run(|s| ind::cmf_pass(
+                &high[..3], &low[..3], &close[..3], &volume[..3], 2, 0, s,
             )).unwrap();
             let mut state = pass.after;
             let mut next = state.clone();
@@ -30,10 +30,8 @@ fn cmf_witness_admits_original_inputs_even_when_the_range_has_no_flow() {
     // A finite range or location can overflow while the guarded flow stays zero.
     let volume = [1.0; 3];
     for (high, low, close) in [([f64::MAX; 3], [-f64::MAX; 3], [0.0; 3]), ([f64::MAX; 3], [f64::MAX; 3], [-f64::MAX; 3])] {
-        for complete in [false, true] {
-            let out = ind::cmf_pass_with(&high, &low, &close, &volume, 1, 0, complete, &mut ());
-            assert!(out.iter().all(|v| v.to_bits() == 0.0_f64.to_bits()));
-        }
+        let out = ind::cmf_pass(&high, &low, &close, &volume, 1, 0, &mut ());
+        assert!(out.iter().all(|v| v.to_bits() == 0.0_f64.to_bits()));
     }
     // A finite-volume sum can also overflow: it must not turn the zero flow missing.
     let out = ind::cmf(&[2.0; 6], &[2.0; 6], &[1.5; 6], &[f64::MAX; 6], 2, 0);

@@ -7,11 +7,11 @@ import json
 import numpy as np
 import pytest
 
-from test.batch01_host_cap import run_capped
+from test.host_cap import run_capped
 from volas import DataFrame
 
 RSS_LIMIT_BYTES = 256 * 1024 * 1024
-MARKER = "BATCH01_TARGET_WIDTH "
+MARKER = "NUMPY_TARGET_WIDTH "
 OPERATIONS = [
     "Series.to_numpy(dtype='U')",
     "DataFrame.to_numpy(dtype='S')",
@@ -24,9 +24,9 @@ OPERATIONS = [
 # character (four for Unicode, one for bytes).
 _BODY = """
 import json
-import tracemalloc
 
 import volas
+from test.export_peak_measurement import begin_interval, interval_peak_bytes
 
 n = cap // 4096 + 128
 values = ["x" * 4096] + ["ab"] * (n - 1)
@@ -40,16 +40,21 @@ operations = (
     ("df.exec('x', dtype='U')", lambda: frame.exec("x", dtype="U"), 4),
 )
 for name, operation, char_bytes in operations:
-    tracemalloc.start()
+    converted = None
     try:
-        operation()
+        baseline = begin_interval()
+    except OSError as error:
+        print(f"Export allocation interval unavailable: {error}", flush=True)
+        baseline = None
+    try:
+        converted = operation()
     except MemoryError as error:
         refusal = str(error)
     else:
         refusal = None
-    peak = tracemalloc.get_traced_memory()[1]
-    tracemalloc.stop()
-    print("BATCH01_TARGET_WIDTH " + json.dumps({
+    peak = interval_peak_bytes(baseline) if baseline is not None else None
+    del converted
+    print("NUMPY_TARGET_WIDTH " + json.dumps({
         "operation": name,
         "refusal": refusal,
         "peak": peak,
@@ -59,8 +64,8 @@ for name, operation, char_bytes in operations:
 """
 
 
-def test_flexible_targets_refuse_before_a_trial_conversion():
-    rc, stdout, stderr, peak_rss, killed = run_capped(_BODY)
+def test_flexible_targets_refuse_before_a_trial_conversion(host_cap_library):
+    rc, stdout, stderr, peak_rss, killed = run_capped(_BODY, host_cap_library)
     assert not killed and rc == 0, (rc, stdout, stderr, peak_rss)
     assert peak_rss < RSS_LIMIT_BYTES, peak_rss
     results = [json.loads(line[len(MARKER):]) for line in stdout.splitlines() if line.startswith(MARKER)]
@@ -68,7 +73,8 @@ def test_flexible_targets_refuse_before_a_trial_conversion():
     for result in results:
         assert result["output"] > result["cap"], result
         assert result["refusal"] is not None and "physical memory" in result["refusal"], result
-        assert result["peak"] < result["cap"] // 2, result
+        if result["peak"] is not None:
+            assert result["peak"] < result["cap"] // 2, result
 
 
 def _reference(cells: list, dtype: str) -> np.ndarray:

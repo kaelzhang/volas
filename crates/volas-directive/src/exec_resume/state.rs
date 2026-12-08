@@ -16,6 +16,10 @@ use volas_core::materialization::AdmittedWorkspace;
 use crate::{complete::BoundCommand, operands::{Frame, Operands, Read}};
 
 mod points;
+mod ring;
+pub(crate) use ring::advance as advance_ring;
+pub(crate) use super::scalar::step_prepared;
+pub(super) use ring::{layout as ring_layout, output_layout as ring_output_layout};
 pub(super) use points::FramedPoints;
 
 /// Decoded 6-word framing header shared by slice ([`Node::read`]) and indexed
@@ -115,7 +119,7 @@ impl<'a> Node<'a> {
     fn offset(&self, slot: usize) -> Option<usize> {
         (self.mask & (1 << slot) != 0).then(|| 6 + self.kernel.len() + self.reach * (self.mask & ((1 << slot) - 1)).count_ones() as usize)
     }
-    fn tail(&self, slot: usize) -> Option<&[f64]> {
+    fn tail(&self, slot: usize) -> Option<&'a [f64]> {
         let end = self.offset(slot)? + self.reach;
         Some(&self.words[end - self.count..end])
     }
@@ -406,6 +410,10 @@ pub(super) fn kept(ops: &Operands, cmd: &BoundCommand) -> bool {
     ops.len() >= kept_from(cmd, recursive)
 }
 
+fn framed_words(reach: usize, slots: usize, kernel: usize) -> usize {
+    reach.saturating_mul(2).saturating_add(1).saturating_mul(slots).saturating_add(6).saturating_add(kernel)
+}
+
 type FrameLayout = (usize, usize, usize, [f64; 6], usize);
 
 /// A producing pass's input layout and complete-row proof. Foreign columns keep
@@ -439,7 +447,7 @@ impl<'a> FrameEncoder<'a> {
         } else { None };
         let reach = kept_from(cmd, recursive);
         Ok(Self { reads, slots, header: [0.0, reach as f64, mask as f64, reach as f64, reach.saturating_add(1) as f64, ops.origin() as f64],
-            size: reach.saturating_mul(2).saturating_add(1).saturating_mul(slots).saturating_add(6), kernel_len: 0, reach,
+            size: framed_words(reach, slots, 0), kernel_len: 0, reach,
             warm_limit: crate::lookback::warm_span(cmd.spec.lookback_of(cmd.args)), rows,
             workspace: ops.frame().storage() })
     }
@@ -487,7 +495,7 @@ impl<'a> FrameEncoder<'a> {
             if count == reach { return None; }
             let stride = reach + 1;
             let header = [0.0, reach as f64, self.header[2], count as f64, stride as f64, self.header[5]];
-            Some((reach, count, 6 + (reach + stride) * self.slots, header, width))
+            Some((reach, count, framed_words(reach, self.slots, width), header, width))
         }
     }
 
@@ -777,8 +785,7 @@ pub(super) fn recurrence_step(
     Some(value)
 }
 
-/// Step a node directly through the plan's scalar operand reader. Scratch lives after
-/// the tails in the serialized buffer and is zeroed before publishing the new state.
+/// Step a borrowed canonical checkpoint into a private canonical destination.
 pub(super) fn planned_step(
     df: &DataFrame, cmd: &BoundCommand, words: &[f64], row: usize, next: &mut [f64],
     mut read: impl FnMut(usize, &str, usize) -> Option<f64>,
@@ -820,8 +827,7 @@ pub(super) fn planned_step(
     let value = if recursive {
         super::scalar::step_of(&views, cmd.name, cmd.sub, cmd.args, prev.kernel, count, kernel)
     } else {
-        let ops = Operands::borrowed(df, cmd.series, 0, views).with_origin(origin);
-        super::window::step(&ops, cmd.name, cmd.sub, cmd.args, prev.kernel, count, kernel)
+        super::window::step_tail(df, cmd, views, origin, prev.kernel, count, kernel)
     }?;
     if prev.reach > 0 {
         for (slot, view) in views.iter().enumerate() {

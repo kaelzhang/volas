@@ -9,7 +9,7 @@ static long capped_pages(int name)
 {
     if (name != _SC_PHYS_PAGES)
         return 0;
-    const char *pages = getenv("VOLAS_BATCH01_HOST_PAGES");
+    const char *pages = getenv("VOLAS_TEST_HOST_PAGES");
     if (pages == NULL || *pages == '\0')
         return 0;
     char *end;
@@ -18,7 +18,7 @@ static long capped_pages(int name)
 }
 
 #ifdef __APPLE__
-static long batch01_sysconf(int name)
+static long host_cap_sysconf(int name)
 {
     long count = capped_pages(name);
     return count != 0 ? count : sysconf(name);
@@ -28,7 +28,7 @@ __attribute__((used, section("__DATA,__interpose")))
 static const struct {
     long (*replacement)(int);
     long (*original)(int);
-} batch01_interpose = {batch01_sysconf, sysconf};
+} host_cap_interpose = {host_cap_sysconf, sysconf};
 #else
 long sysconf(int name)
 {

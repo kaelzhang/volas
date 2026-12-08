@@ -74,14 +74,14 @@ pub(super) fn dispatch(
         ("accbands", Some(band @ ("upper" | "lower"))) => {
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
-            f64col(ind::accbands_band_pass(
+            window_values(ops, |sink| ind::accbands_band_pass(
                 &high,
                 &low,
                 arg_usize(args, 0),
                 ops.origin(),
                 band == "upper",
                 ops.input_fact_with_floor() == Some(volas_core::missing::InputFact::WithinBand),
-                &mut (),
+                sink,
             ))
         }
 
@@ -116,14 +116,13 @@ pub(super) fn dispatch(
         }
 
         ("rsi", _) => f64col(ind::rsi_pass_with(&close(0)?, arg_usize(args, 0), ops.all_bounded(), &mut ())),
-        ("bbi", _) => f64col(ind::bbi(
-            &close(0)?,
-            arg_usize(args, 0),
-            arg_usize(args, 1),
-            arg_usize(args, 2),
-            arg_usize(args, 3),
-            ops.origin(),
-        )),
+        ("bbi", _) => {
+            let prices = close(0)?;
+            window_values(ops, |sink| ind::bbi_pass(
+                &prices, arg_usize(args, 0), arg_usize(args, 1), arg_usize(args, 2),
+                arg_usize(args, 3), ops.origin(), sink,
+            ))
+        }
 
         ("tr", _) => {
             let high = ops.f64(0, "high")?;
@@ -159,7 +158,7 @@ pub(super) fn dispatch(
 
         ("hv", _) => {
             let close = ops.f64(0, "close")?;
-            f64col(ind::hv(&close, arg_usize(args, 0), hv_annualization(args), ops.origin()))
+            window_values(ops, |sink| ind::hv_pass(&close, arg_usize(args, 0), hv_annualization(args), ops.origin(), sink))
         }
 
         ("increase", _) => boolcol(ind::increase(
@@ -259,12 +258,12 @@ pub(super) fn dispatch(
             let high = ops.f64(0, "high")?;
             let low = ops.f64(1, "low")?;
             let close = ops.f64(2, "close")?;
-            f64col(ind::ultosc_pass_with(
+            window_values(ops, |sink| ind::ultosc_pass_with(
                 [&high, &low, &close],
                 [arg_usize(args, 0), arg_usize(args, 1), arg_usize(args, 2)],
                 ops.origin(),
                 ops.known_input_fact().is_some_and(|fact| fact.is_bounded()),
-                &mut (),
+                sink,
             ))
         }
         // Stochastic family: raw %K (NaN warm-up) then matype-MA smoothing stages.

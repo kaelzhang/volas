@@ -537,9 +537,9 @@ fn na_logical_kleene_and_not() {
     assert_na(&b.logical(&t, BoolOp::Xor).unwrap(), &[0.0, 1.0, f64::NAN]);
     // NOT propagates NA
     assert_na(&b.not().unwrap(), &[0.0, 1.0, f64::NAN]);
-    // a non-bool operand reads as x != 0 (present), so it never injects NA
+    // Integer complement preserves width. A mixed pair uses boolean truth.
     let i = Column::i64(vec![1, 0, 5]);
-    assert_na(&i.not().unwrap(), &[0.0, 1.0, 0.0]);
+    assert_eq!(i.not().unwrap(), Column::i64(vec![-2, -1, -6]));
     assert_na(&b.logical(&i, BoolOp::And).unwrap(), &[1.0, 0.0, f64::NAN]);
 }
 
@@ -605,16 +605,18 @@ fn truth_values_carry_validity() {
     let f = Column::f64(vec![f64::NAN, 0.0, 2.0]);
     assert_eq!((0..3).map(|i| f.truth_at(i)).collect::<Vec<_>>(), [None, Some(false), Some(true)]);
     let i = Column::i64_masked(vec![7, 0], Validity::from_valid_iter(2, [false, true]).unwrap());
-    assert_eq!(i.not().unwrap(), Column::bool_masked(vec![false, true], Validity::from_valid_iter(2, [false, true]).unwrap()));
+    assert_eq!(i.not().unwrap(), Column::i64_masked(vec![0, -1], Validity::from_valid_iter(2, [false, true]).unwrap()));
     let s = Column::str(vec![String::new(), "x".into()]);
     assert_eq!((s.truth_at(0), s.truth_at(1)), (Some(false), Some(true)));
     assert_eq!(Column::datetime(vec![i64::MIN, 5]).truth_at(0), None);
     let t = Column::bool(vec![true, false, true]);
-    let and = t.logical(&f, BoolOp::And).unwrap();
-    assert!(!and.is_valid(0) && !and.as_bool().unwrap()[1] && and.as_bool().unwrap()[2]);
-    let or = Column::bool(vec![false, true, false]).logical(&f, BoolOp::Or).unwrap();
-    assert!(!or.is_valid(0) && or.as_bool().unwrap()[1] && or.as_bool().unwrap()[2]);
-    assert!(!t.logical(&f, BoolOp::Xor).unwrap().is_valid(0));
+    let dtype_error = |result| {
+        assert!(matches!(result, Err(VolasError::DType(message))
+            if message == "bitwise operands require boolean or integer dtype"));
+    };
+    dtype_error(t.logical(&f, BoolOp::And));
+    dtype_error(Column::bool(vec![false, true, false]).logical(&f, BoolOp::Or));
+    dtype_error(t.logical(&f, BoolOp::Xor));
 }
 
 #[test]

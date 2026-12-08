@@ -18,6 +18,11 @@ pub(super) fn dispatch(
     if let Some(values) = crate::exec_resume::volatility_values(ops, name, sub, args) {
         return values;
     }
+    if crate::exec_resume::has_finite_difference(name, sub, args) {
+        return volas_compute::pass::ValueSink::run(ops.frame().storage(), |states| {
+            f64col(crate::exec_resume::composite_causal_pass(ops, ops.len(), name, sub, args, states))
+        });
+    }
     match (name, sub) {
         ("ma", _) => f64col(ma_typed(
             &close(0)?,
@@ -47,14 +52,22 @@ pub(super) fn dispatch(
             arg_f64(args, 1),
             arg_f64(args, 2),
         )),
-        ("hma", _) => f64col(ind::hma(&close(0)?, arg_usize(args, 0), ops.origin())),
+        ("hma", _) => {
+            let prices = close(0)?;
+            window_values(ops, |sink| ind::hma_pass(&prices, arg_usize(args, 0), ops.origin(), sink))
+        }
         ("swma", _) => {
             let x = close(0)?;
             f64col(ind::swma_with(&x, ops.all_bounded()))
         }
         ("dema", _) => f64col(ind::dema(&close(0)?, arg_usize(args, 0))),
         ("tema", _) => f64col(ind::tema(&close(0)?, arg_usize(args, 0))),
-        ("trima", _) => f64col(ind::trima(&close(0)?, arg_usize(args, 0), ops.origin())),
+        ("trima", _) => {
+            let data = close(0)?;
+            volas_compute::pass::ValueSink::run(ops.frame().storage(), |sink| {
+                f64col(ind::trima_pass(&data, arg_usize(args, 0), ops.origin(), sink))
+            })
+        }
         ("t3", _) => {
             let x = close(0)?;
             f64col(ind::t3_admitted_pass(&x, arg_usize(args, 0), arg_f64(args, 1), ops.all_bounded(), &mut ()))
@@ -231,11 +244,11 @@ pub(super) fn dispatch(
         ("vr", _) => {
             let close = ops.f64(0, "close")?;
             let volume = ops.f64(1, "volume")?;
-            f64col(ind::vr_pass_with(&close, &volume, arg_usize(args, 0), ops.origin(), ops.all_finite(), &mut ()))
+            window_values(ops, |sink| ind::vr_pass_with(&close, &volume, arg_usize(args, 0), ops.origin(), ops.all_finite(), sink))
         }
         ("coppock", _) => {
             let c = close(0)?;
-            f64col(ind::coppock_pass_with(&c, arg_usize(args, 0), arg_usize(args, 1), arg_usize(args, 2), ops.origin(), ops.clean(), &mut ()))
+            window_values(ops, |sink| ind::coppock_pass_with(&c, arg_usize(args, 0), arg_usize(args, 1), arg_usize(args, 2), ops.origin(), ops.clean(), sink))
         }
         ("relative_vigor", sub) => {
             let open = ops.f64(0, "open")?;
@@ -243,7 +256,7 @@ pub(super) fn dispatch(
             let low = ops.f64(2, "low")?;
             let close = ops.f64(3, "close")?;
             let n = arg_usize(args, 0);
-            f64col(ind::relative_vigor_batch([&open, &high, &low, &close], n, ops.origin(), ops.input_band_hint(), sub == Some("signal"), &mut ()))
+            window_values(ops, |sink| ind::relative_vigor_batch([&open, &high, &low, &close], n, ops.origin(), ops.input_band_hint(), sub == Some("signal"), sink))
         }
         ("dkx", sub) => {
             let open = ops.f64(0, "open")?;
@@ -251,9 +264,9 @@ pub(super) fn dispatch(
             let low = ops.f64(2, "low")?;
             let close = ops.f64(3, "close")?;
             if sub == Some("ma") {
-                f64col(ind::dkx_ma(&open, &high, &low, &close, arg_usize(args, 0), ops.origin()))
+                window_values(ops, |sink| ind::dkx_ma_pass(&open, &high, &low, &close, arg_usize(args, 0), ops.origin(), sink))
             } else {
-                f64col(ind::dkx(&open, &high, &low, &close, ops.origin()))
+                window_values(ops, |sink| ind::dkx_pass(&open, &high, &low, &close, ops.origin(), sink))
             }
         }
         ("wvad", _) => {

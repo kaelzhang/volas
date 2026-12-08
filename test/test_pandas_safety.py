@@ -34,8 +34,12 @@ def _dt_indexed(dates, vals):
 # --- bool() ambiguity guard -------------------------------------------------
 
 def test_bool_single_element_series_is_its_truth():
-    assert bool(_df(a=[5.0])["a"]) is True
-    assert bool(_df(a=[0.0])["a"]) is False
+    with pytest.raises(TypeError, match="^bitwise operands require boolean or integer dtype$"):
+        bool(_df(a=[5.0])["a"])
+    with pytest.raises(TypeError, match="^bitwise operands require boolean or integer dtype$"):
+        bool(_df(a=[0.0])["a"])
+    assert bool(DataFrame({"a": [5]})["a"]) is True
+    assert bool(DataFrame({"a": [0]})["a"]) is False
 
 
 def test_bool_single_element_bool_series():
