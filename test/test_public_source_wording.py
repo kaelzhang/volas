@@ -7,13 +7,17 @@ import subprocess
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-TEXT_SUFFIXES = {".md", ".rst", ".rs", ".py", ".pyi", ".sh", ".toml", ".yaml", ".yml", ".txt", ".c", ".json", ".ipynb"}
+FIXTURE_SOURCE_SUFFIXES = {".py", ".c", ".rs", ".sh", ".s"}
+TEXT_SUFFIXES = FIXTURE_SOURCE_SUFFIXES | {".md", ".rst", ".pyi", ".toml", ".yaml", ".yml", ".txt", ".json", ".ipynb"}
+NUMBERED_BATCH = re.compile(r"batch[ _-]*\d+", re.IGNORECASE)
 
 INTERNAL_REFERENCE = re.compile(
     r"""
     (?<!\w)
     (?:
         (?:(?:[AIMR]|DC|EX|PD|RC|SA\d+|SP)-\d+|(?:R\d+-|FU-)?P\d+-\d+)  # numbered review findings
+        | (?i:[A-E]-[CFIM]-?\d+ | F-[A-Z]+\d+[A-Z]*-\d+
+              | P\d+[A-Z]*-L\d+-\d+ | L\d+-\d+-\d+)
         | F(?!32\b|64\b)\d+[a-z]? | I(?!32\b|64\b)\d+ | F(?:32|64)(?=:(?!:))
         | [CDGMOPQRV]\d+ | E[1-8] | T(?![03]\b)\d+ | T[03](?=\.[A-Za-z])                         # decisions, requirements and audit entries
         | (?<!["'])N[0-4](?!["']) | I-rep | V[ ]census | Layer[ ][12](?=[:( ])
@@ -53,6 +57,7 @@ PUBLIC_TOKENS = {
     "test/harness/inventory.py": {"D1"},
     "test/test_audit_manifest.py": {"D1", "D3", "M1"},
     "test/test_pickle_copy.py": {"D1", "D3", "M1"},
+    "test/test_numpy_export_kinds.py": {"V2", "V8"},
     "test/test_numpy_export_matrix.py": {"V2", "V8", "V16"},
     "test/test_numpy_missing_conversion.py": {"V2"},
     "test/test_numpy_resolved_dtype.py": {"M8", "V2", "V8"},
@@ -61,28 +66,47 @@ PUBLIC_TOKENS = {
 }
 
 
+def _wording_findings(root: Path, paths: list[str]) -> tuple[int, list[str]]:
+    findings = []
+    scanned = 0
+    for name in sorted(set(paths)):
+        path = root / name
+        if not path.is_file():
+            continue
+        captured = name.startswith("test/fixtures/") and path.suffix not in FIXTURE_SOURCE_SUFFIXES
+        rule_source = name == "test/test_public_source_wording.py"
+        if name == "THIRD-PARTY-LICENSES.txt":
+            continue
+        if NUMBERED_BATCH.search(name) or (not captured and INTERNAL_REFERENCE.search(name.replace("_", "-"))):
+            findings.append(name)
+        if path.suffix not in TEXT_SUFFIXES and path.name != "Makefile":
+            continue
+        scanned += 1
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if NUMBERED_BATCH.search(line):
+                findings.append(f"{name}:{number}: {line.strip()}")
+                continue
+            if captured or rule_source:
+                continue
+            wording = PUBLIC_REFERENCE.sub("", line)
+            declaration = re.match(r"\s*(?:async\s+)?(?:def|fn)\s+(test_\w+)\(", wording)
+            if declaration:
+                wording += " " + declaration[1].replace("_", "-").upper()
+            if any(match[0] not in PUBLIC_TOKENS.get(name, ()) for match in INTERNAL_REFERENCE.finditer(wording)):
+                findings.append(f"{name}:{number}: {line.strip()}")
+    return scanned, findings
+
+
 def test_public_source_and_docs_have_no_private_tracking_references():
     paths = subprocess.check_output(
         ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
         cwd=ROOT,
     ).decode().split("\0")
-    findings = []
-    scanned = 0
-    for name in sorted(set(paths)):
-        path = ROOT / name
-        if path == Path(__file__).resolve() or name == "THIRD-PARTY-LICENSES.txt" or name.startswith("test/fixtures/"):
-            continue  # the rule itself and captured/generated files
-        if not path.is_file() or (path.suffix not in TEXT_SUFFIXES and path.name != "Makefile"):
-            continue
-        scanned += 1
-        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            wording = PUBLIC_REFERENCE.sub("", line)
-            declaration = re.match(r"\s*(?:def|fn)\s+(test_\w+)\(", wording)
-            if declaration:
-                wording += " " + declaration[1].replace("_", " ").upper()
-            for match in INTERNAL_REFERENCE.finditer(wording):
-                if match[0] not in PUBLIC_TOKENS.get(name, ()):
-                    findings.append(f"{name}:{number}: {line.strip()}")
+    assert any(
+        (name.startswith("test/") or re.match(r"crates/[^/]+/tests/", name)) and (ROOT / name).is_file()
+        for name in paths
+    ), "the repository has no discoverable test files"
+    scanned, findings = _wording_findings(ROOT, paths)
     print(f"Scanned {scanned} public text files")
     assert scanned > 0
     assert not findings, f"{len(findings)} private references across {scanned} files:\n" + "\n".join(findings)

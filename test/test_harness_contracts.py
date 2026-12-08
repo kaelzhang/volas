@@ -1,11 +1,6 @@
 """Contracts for the directive matrices and the public test inventory."""
 
-import re
-import subprocess
-
 import numpy as np
-
-from test.test_public_source_wording import ROOT, TEXT_SUFFIXES
 
 
 def _mavp_period_ranges(forms):
@@ -56,24 +51,3 @@ def test_mavp_varies_periods_in_missing_and_magnitude_matrices():
         scaled = magnitude._scale_bars(normal, exponents)
         np.testing.assert_array_equal(scaled["periods"], BASE["periods"])
         _assert_varying_periods(scaled["periods"], extreme_forms)
-
-
-def test_public_test_names_and_markers_use_product_domains():
-    manifest = subprocess.check_output(
-        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
-         "test/", ":(glob)crates/*/tests/**"],
-        cwd=ROOT,
-    ).decode().split("\0")
-    numbered_batch = re.compile(r"batch[ _-]*\d+", re.IGNORECASE)
-    paths = [ROOT / name for name in sorted(set(manifest)) if name and (ROOT / name).is_file()]
-    assert paths, "the repository has no discoverable test files"
-    findings = []
-    for path in paths:
-        name = path.relative_to(ROOT).as_posix()
-        if numbered_batch.search(name):
-            findings.append(name)
-        if path.suffix in TEXT_SUFFIXES | {".s"}:
-            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                if numbered_batch.search(line):
-                    findings.append(f"{name}:{number}: {line.strip()}")
-    assert not findings, "Private tracking references in tests:\n" + "\n".join(findings)
