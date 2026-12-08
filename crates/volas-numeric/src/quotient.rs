@@ -8,7 +8,9 @@
 //! the rounding undetermined, the exact rational value is computed from the
 //! original finite binary inputs and rounded once to `f64`.
 
+pub(crate) mod limbs;
 mod rational;
+pub(crate) use limbs::{LimbRational, LimbTotals};
 pub use rational::interpolate_linear_gap;
 pub(crate) use rational::{Rational, RollingRationals, rational_comoment, rational_product, rational_ratio, wide_sum_to_dyadic};
 
@@ -18,6 +20,8 @@ use rational::{
 };
 use crate::ieee::shift;
 use crate::wide::{Wide, WideSum};
+use crate::{SpillBudget, SpillExhausted};
+use limbs::{Dyadic, LimbRatio};
 
 /// An exact finite binary value or quotient `num / den + offset` of finite binary values.
 #[derive(Clone, Copy, Debug)]
@@ -85,6 +89,21 @@ enum ExactTerm {
 }
 
 impl ExactTerm {
+    fn try_limb_ratio<'a>(&self, budget: &'a SpillBudget) -> Result<LimbRatio<'a>, SpillExhausted> {
+        let wide = |value| Dyadic::wide(budget, value);
+        match self {
+            Self::Wide(value) => LimbRatio::integer(wide(*value)?, budget),
+            Self::Product(a, b) => LimbRatio::integer(wide(*a)?.mul(&wide(*b)?, budget)?, budget),
+            Self::WeightedRatio { num, den, weight } => {
+                Ok(LimbRatio::ratio(wide(*num)?.mul(&wide(*weight)?, budget)?, wide(*den)?))
+            }
+            Self::WeightedSumRatio { parts, weight } => Ok(LimbRatio::ratio(
+                Dyadic::sum(budget, &parts.0)?.mul(&wide(*weight)?, budget)?,
+                Dyadic::sum(budget, &parts.1)?,
+            )),
+        }
+    }
+
     fn to_rational(&self) -> Rational {
         let one = BigUint::from(1u64);
         match self {
@@ -134,9 +153,82 @@ pub struct QuotientSum {
 }
 
 impl QuotientSum {
-    pub(crate) fn into_rational(self) -> Rational {
+    fn term_storage(&self) -> u128 {
+        let boxes = self.terms.iter().filter(|term| matches!(term, ExactTerm::WeightedSumRatio { .. })).count();
+        limbs::storage::<ExactTerm>(self.terms.capacity()) + limbs::storage::<(WideSum, WideSum)>(boxes)
+    }
+
+    pub(crate) fn try_into_limb_rational(self, budget: &SpillBudget) -> Result<LimbRational, SpillExhausted> {
         debug_assert_eq!(self.special, 0.0);
-        sum_rationals(&self.terms.iter().map(ExactTerm::to_rational).collect::<Vec<_>>())
+        let _terms = budget.hold(self.term_storage())?;
+        let mut result = LimbRatio::integer(Dyadic::wide(budget, Wide::of(0.0))?, budget)?;
+        for term in &self.terms {
+            result = result.add(term.try_limb_ratio(budget)?, budget)?;
+        }
+        Ok(result.into_owned())
+    }
+
+    /// Round terms built by the fallible quotient path to a single float.
+    #[doc(hidden)]
+    pub fn try_total_in(self, budget: &SpillBudget) -> Result<f64, SpillExhausted> {
+        if self.special != 0.0 || self.terms.is_empty() {
+            return Ok(self.special);
+        }
+        self.try_into_limb_rational(budget)?.try_round(budget)
+    }
+
+    fn try_push_term(
+        &mut self, budget: &SpillBudget, boxed_bytes: u128,
+        term: impl FnOnce() -> Result<ExactTerm, SpillExhausted>,
+    ) -> Result<(), SpillExhausted> {
+        let _old = budget.hold(self.term_storage())?;
+        let _box = budget.hold(boxed_bytes)?;
+        if self.terms.len() == self.terms.capacity() {
+            let target = self.terms.len().checked_add(1).ok_or(SpillExhausted)?;
+            let mut replacement = limbs::Buffer::new(budget, target)?;
+            let term = term()?;
+            for old in self.terms.drain(..) {
+                replacement.push(old);
+            }
+            replacement.push(term);
+            self.terms = replacement.into_vec();
+        } else {
+            self.terms.push(term()?);
+        }
+        self.needs_exact = true;
+        Ok(())
+    }
+
+    /// Add a ratio for fallible exact quotient recovery.
+    #[doc(hidden)]
+    pub fn try_add_weighted_ratio_in(
+        &mut self, num: Wide, den: Wide, weight: Wide, budget: &SpillBudget,
+    ) -> Result<(), SpillExhausted> {
+        if !num.is_finite() || !den.is_finite() || !weight.is_finite() || den.is_zero() {
+            self.special += (num.parts().0 / den.parts().0) * weight.parts().0;
+        } else if !num.is_zero() && !weight.is_zero() {
+            self.try_push_term(budget, 0, || Ok(ExactTerm::WeightedRatio { num, den, weight }))?;
+        }
+        Ok(())
+    }
+
+    /// Add a ratio of exact sums for fallible exact quotient recovery.
+    #[doc(hidden)]
+    pub fn try_add_weighted_sum_ratio_in(
+        &mut self, num: WideSum, den: WideSum, weight: Wide, budget: &SpillBudget,
+    ) -> Result<(), SpillExhausted> {
+        if den.is_empty() {
+            self.special += (num.sign_f64() / 0.0) * weight.parts().0;
+        } else if !num.is_empty() && !weight.is_zero() {
+            if let ([n], [d]) = (num.words_slice(), den.words_slice()) {
+                return self.try_add_weighted_ratio_in(*n, *d, weight, budget);
+            }
+            self.try_push_term(budget, size_of::<(WideSum, WideSum)>() as u128, || {
+                let parts = crate::partials::try_box((num, den))?;
+                Ok(ExactTerm::WeightedSumRatio { parts, weight })
+            })?;
+        }
+        Ok(())
     }
 
     /// Add a single `Wide` term (finite or IEEE non-finite).
