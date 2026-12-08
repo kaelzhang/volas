@@ -106,6 +106,17 @@ fn check_exact_cap(request: WindowRequest<'_>, x: &Column, y: Option<&Column>) -
     (output.unwrap(), plan, measured)
 }
 
+fn minimum_successful_cap(quote: u64, run: impl Fn(u64) -> bool) -> u64 {
+    let mut low = quote;
+    let mut high = 1 << 24;
+    assert!(run(high));
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if run(mid) { high = mid; } else { low = mid + 1; }
+    }
+    low
+}
+
 #[test]
 fn spill_refusal_returns_without_unwinding() {
     let allocation = include_str!("../../volas-numeric/src/partials.rs");
@@ -238,8 +249,24 @@ fn full_span_growth_fits_its_admitted_layout() {
         (WindowMetric::Var(1), None, w::var(&x, window, minimum, 1)),
     ] {
         let request = WindowRequest::Trailing { window, min_periods: minimum, center: false, metric };
-        let (actual, _, _) = check_exact_cap(request, &source, right);
-        check_values(&actual, &expected.unwrap());
+        let quote = request.peak_bytes(&source, right).unwrap() as u64;
+        let attempt = |cap| {
+            let mut budget = MemoryBudget::with_cap(Some(cap));
+            let (output, measured) = measure(|| request.run(&source, right, &mut budget));
+            if output.is_err() {
+                assert_eq!(budget.committed(), 0);
+            }
+            (output, measured)
+        };
+        let (refused, refusal_peak) = attempt(quote - 1);
+        assert!(matches!(refused, Err(VolasError::Memory(_))));
+        assert!(refusal_peak < 4096, "structural refusal allocated {refusal_peak} bytes");
+        let exact = minimum_successful_cap(quote, |cap| attempt(cap).0.is_ok());
+        assert!(matches!(attempt(exact - 1).0, Err(VolasError::Memory(_))));
+        let (actual, measured) = attempt(exact);
+        assert!(measured <= u128::from(exact), "measured {measured}, admitted {exact}");
+        assert!(u128::from(exact) * 10 <= measured * 11, "measured {measured}, admitted {exact}");
+        check_values(&actual.unwrap(), &expected.unwrap());
     }
 }
 
@@ -291,7 +318,7 @@ fn float64_deviation_runs_in_the_inspected_workspace() {
     let upper = metric.plan_f64_for_extent(input.len(), window, minimum).unwrap();
     assert_eq!(actual.retained_bytes(), (input.len() * size_of::<f64>()) as u128);
     assert_eq!(upper.retained_bytes(), actual.retained_bytes());
-    assert!(upper.peak_bytes() >= actual.peak_bytes());
+    assert_eq!(upper.peak_bytes(), actual.peak_bytes());
     let resident = 127;
     let workspace = |bytes| {
         let cap = u64::try_from(bytes).unwrap();
@@ -302,79 +329,19 @@ fn float64_deviation_runs_in_the_inspected_workspace() {
         admitted.finish();
         workspace
     };
-    let exact = actual.peak_bytes() + resident;
-    assert!(matches!(actual.run(&input, &workspace(exact - 1), resident), Err(VolasError::Memory(_))));
-    let computed = upper.run(&input, &workspace(exact), resident).unwrap();
-    check_values(&Column::f64(computed), &w::dev(&input, window, minimum).unwrap());
-}
-
-#[test]
-fn frame_layout_is_prepared_once_per_column() {
-    use volas_numeric::exact::work::measure_window_layout_work;
-
-    let source = include_str!("../src/window/operation.rs");
-    let run = source.split_once("pub fn run_frame(").unwrap().1;
-    let run = run.split_once("fn output_floor(").unwrap().0;
-    // Count both the prepared layout sites and the value-reading passes they
-    // reach. The loop loading the prepared layouts must not repeat either.
-    assert_eq!(run.matches("self.layout(source, None)").count(), 1);
-    let layout = source.split_once("fn layout(").unwrap().1.split_once("fn execute(").unwrap().0;
-    assert_eq!(layout.matches("check_input(source, op)?").count(), 2);
-    assert_eq!(layout.matches("KernelLayout::new(").count(), 1);
-
-    let frame = DataFrame::new(
-        vec!["narrow".into(), "wide".into(), "int".into()],
-        vec![Column::i32(vec![1, 2, 3, 4]), Column::f64(vec![1.0, f64::NAN, -3.0, 0.0]),
-             Column::i64(vec![1, 2, 3, 4])],
-        None,
-    ).unwrap();
-    let request = WindowRequest::Trailing {
-        window: 5, min_periods: 1, center: true, metric: WindowMetric::Mean,
+    let quote = actual.peak_bytes() + resident;
+    assert!(matches!(actual.run(&input, &workspace(quote - 1), resident), Err(VolasError::Memory(_))));
+    let attempt = |cap| {
+        let plan = metric.plan_f64(&input, window, minimum).unwrap();
+        plan.run(&input, &workspace(cap), resident)
     };
-    let run = |cap| {
-        let mut budget = MemoryBudget::with_cap(Some(cap));
-        let result = request.run_frame(&frame, &mut budget);
-        if result.is_err() {
-            assert_eq!(budget.committed(), 0);
-        }
-        result
-    };
-    let mut low = 0;
-    let mut high = 1 << 20;
-    while low < high {
-        let mid = low + (high - low) / 2;
-        if run(mid).is_ok() {
-            high = mid;
-        } else {
-            low = mid + 1;
-        }
-    }
-    assert!(matches!(run(high - 1), Err(VolasError::Memory(_))));
-    let ((output, work), measured) = measure(|| measure_window_layout_work(|| run(high)));
-    let output = output.unwrap();
-    assert!(measured <= u128::from(high));
-    assert_eq!(work, [3, frame.height(), frame.height() * frame.width()]);
-    for (original, column) in frame.columns().iter().zip(output.columns()) {
-        let standalone = request.run(original, None, &mut MemoryBudget::host_default()).unwrap();
-        check_values(column, standalone.as_f64().unwrap());
-    }
-    let empty = DataFrame::new(Vec::new(), Vec::new(), None).unwrap();
-    let (output, work) = measure_window_layout_work(|| {
-        request.run_frame(&empty, &mut MemoryBudget::with_cap(Some(0)))
-    });
-    let output = output.unwrap();
-    assert_eq!(work, [0; 3]);
-    assert_eq!((output.height(), output.width()), (0, 0));
-
-    let invalid = DataFrame::new(
-        vec!["first".into(), "invalid".into()],
-        vec![Column::i32(vec![2]), Column::i64(vec![1 << 54])], None,
-    ).unwrap();
-    let mut budget = MemoryBudget::host_default();
-    budget.charge_persistent(1, 8, "resident data").unwrap();
-    assert!(matches!(request.run_frame(&invalid, &mut budget), Err(VolasError::Overflow(_))));
-    assert_eq!(budget.committed(), 8);
-    assert_eq!(invalid.columns()[1].as_i64().unwrap(), &[1 << 54]);
+    let exact = u128::from(minimum_successful_cap(quote as u64, |cap| attempt(u128::from(cap)).is_ok()));
+    assert!(matches!(attempt(exact - 1), Err(VolasError::Memory(_))));
+    let expected = w::dev(&input, window, minimum).unwrap();
+    let inspected = attempt(exact).unwrap();
+    let extent = upper.run(&input, &workspace(exact), resident).unwrap();
+    check_values(&Column::f64(inspected), &expected);
+    check_values(&Column::f64(extent), &expected);
 }
 
 #[test]

@@ -2,6 +2,10 @@
 
 use crate::pass::{self, StateSink};
 
+#[cfg(test)]
+#[path = "working_set_tests.rs"]
+mod tests;
+
 #[derive(Clone, Copy)]
 pub struct KernelWorkset {
     pub retained_bytes: u128,
@@ -37,12 +41,6 @@ impl KernelWorkset {
         }
     }
 
-    pub(crate) fn state_buffers(rows: usize, words: usize) -> Self {
-        let output = Self::buffer::<f64>(rows);
-        let live = Self::buffer::<f64>(words).then(Self::buffer::<f64>(words)).then(output);
-        Self { retained_bytes: output.retained_bytes, peak_bytes: live.peak_bytes }
-    }
-
     pub(crate) fn with_scratch<T>(rows: usize, count: usize) -> Self {
         let output = Self::buffer::<f64>(rows);
         let live = Self::buffer::<T>(count).then(output);
@@ -63,17 +61,30 @@ pub(crate) fn try_row_pass<'a>(
     rows: usize, states: &mut impl StateSink, previous: &'a mut [f64], next: &'a mut [f64], live: u128,
     mut step: impl FnMut(usize, &[f64], &mut [f64], u128) -> volas_core::Result<Option<f64>>,
 ) -> Vec<f64> {
+    try_row_pass_with_recovery(rows, states, previous, next, live, |row, previous, next, resident, _| {
+        step(row, previous, next, resident)
+    })
+}
+
+pub(crate) fn try_row_pass_with_recovery<'a>(
+    rows: usize, states: &mut impl StateSink, previous: &'a mut [f64], next: &'a mut [f64], live: u128,
+    mut step: impl FnMut(usize, &[f64], &mut [f64], u128, &mut u128) -> volas_core::Result<Option<f64>>,
+) -> Vec<f64> {
     states.fused(rows, |states| states.with_resident(live, |states| {
         let Some(mut values) = states.output(rows, f64::NAN) else { return Vec::new(); };
         let (mut previous, mut next) = (previous, next);
         let mut start = 0;
+        let mut recovery_bytes = 0;
         while start < rows {
             let end = states.next_end(start + 1, rows);
-            let resident = states.resident_bytes() + values.capacity() as u128 * size_of::<f64>() as u128;
+            let resident = pass::output_resident(states, &values);
             for (row, value) in (start..end).zip(&mut values[start..end]) {
-                *value = match step(row, previous, next, resident) {
+                *value = match step(row, previous, next, resident, &mut recovery_bytes) {
                     Ok(Some(computed)) => computed,
-                    Ok(None) => return values,
+                    Ok(None) => {
+                        states.allocation_failed(volas_core::VolasError::Value("kernel state rejected".into()));
+                        return Vec::new();
+                    }
                     Err(error) => {
                         states.allocation_failed(error);
                         return Vec::new();
@@ -81,25 +92,15 @@ pub(crate) fn try_row_pass<'a>(
                 };
                 std::mem::swap(&mut previous, &mut next);
             }
-            states.record_sized(end - 1, rows, previous.len(), |words| words.extend_from_slice(previous));
+            if recovery_bytes == 0 {
+                states.record_sized(end - 1, rows, previous.len(), |words| words.extend_from_slice(previous));
+            } else {
+                states.with_resident(recovery_bytes, |states| {
+                    states.record_sized(end - 1, rows, previous.len(), |words| words.extend_from_slice(previous));
+                });
+            }
             start = end;
         }
         values
     }))
-}
-
-/// Allocate just the carried state for a kernel whose state width depends on its period.
-pub(crate) fn state_pass(
-    rows: usize, words: usize, states: &mut impl StateSink, init: impl FnOnce(&mut [f64]),
-    step: impl FnMut(usize, &[f64], &mut [f64]) -> Option<f64>,
-) -> Vec<f64> {
-    let live = states.resident_bytes();
-    let Some(mut previous) = pass::scratch::<f64>(states, words, live) else { return Vec::new(); };
-    let previous_bytes = previous.capacity() as u128 * size_of::<f64>() as u128;
-    let Some(mut next) = pass::scratch::<f64>(states, words, live + previous_bytes) else { return Vec::new(); };
-    previous.resize(words, 0.0);
-    next.resize(words, 0.0);
-    init(&mut previous);
-    let state_bytes = previous_bytes + next.capacity() as u128 * size_of::<f64>() as u128;
-    row_pass(rows, states, &mut previous, &mut next, state_bytes, step)
 }

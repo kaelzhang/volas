@@ -7,7 +7,9 @@
 use crate::{guard::Slide, missing};
 use volas_numeric::ieee::ratio_operands_need_tail_recovery;
 use volas_numeric::wide::Wide;
-use volas_numeric::window::{SlidingQuotientSum, SlidingWideSum};
+use volas_numeric::window::SlidingWideSum;
+use crate::window::scratch::{QuotientRecovery, recovery_capacity};
+use volas_core::materialization::AdmittedWorkspace;
 use volas_numeric::scale::Total;
 use crate::raw::kernels;
 
@@ -276,13 +278,21 @@ pub fn vr_pass_with<S: crate::pass::StateSink>(close: &[f64], volume: &[f64], n:
     let mut previous = [0.0; VR_STATE_WORDS];
     for stage in previous.chunks_exact_mut(kernels::SMA_STATE) { slide.write_state(stage); }
     let mut wide = None;
-    crate::raw::working_set::try_row_pass(rows, states, &mut previous, &mut [0.0; VR_STATE_WORDS], 0, |row, prev, next, live| {
-        if complete {
-            resume::vr_row::<true>(close, volume, n, row, prev, next, &mut wide, live)
-        } else {
-            resume::vr_row::<false>(close, volume, n, row, prev, next, &mut wide, live)
-        }
-    })
+    let workspace = states.workspace();
+    crate::raw::working_set::try_row_pass_with_recovery(
+        rows, states, &mut previous, &mut [0.0; VR_STATE_WORDS], 0,
+        |row, prev, next, live, recovery_bytes| {
+            let result = if complete {
+                resume::vr_row::<true>(close, volume, n, row, prev, next, &mut wide, workspace.as_ref(), live)
+            } else {
+                resume::vr_row::<false>(close, volume, n, row, prev, next, &mut wide, workspace.as_ref(), live)
+            }?;
+            if wide.is_some() {
+                *recovery_bytes = 2 * SlidingWideSum::compact_storage(n).expect("admitted ring size") as u128;
+            }
+            Ok(result)
+        },
+    )
 }
 
 /// VR's numerator and denominator from the window means, the sums fitted into range
@@ -312,13 +322,14 @@ fn vr_parts([u, d, p]: [f64; 3], scale: f64) -> (f64, f64) {
 /// flat volumes (each sum is its mean times `n`), the one owner for the full
 /// computation and the step.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn vr_of(
     means: [f64; 3], n: usize, row: usize, close: &[f64], volume: &[f64], wide: &mut Option<[SlidingWideSum; 2]>,
-    live: u128,
+    workspace: Option<&AdmittedWorkspace>, live: u128,
 ) -> volas_core::Result<f64> {
     let (num, den) = vr_parts(means, vr_scale(n));
     if (ratio_operands_need_tail_recovery(num, den) || !num.is_finite() || !den.is_finite()) && n > 0 && row >= n {
-        vr_wide(close, volume, n, row, wide, live)
+        vr_wide(close, volume, n, row, wide, workspace, live)
     } else {
         Ok(volas_numeric::algebra::ratio_product(num, den, 100.0))
     }
@@ -326,13 +337,14 @@ pub(super) fn vr_of(
 
 #[cold]
 fn vr_wide(
-    close: &[f64], volume: &[f64], n: usize, row: usize, sums: &mut Option<[SlidingWideSum; 2]>, live: u128,
+    close: &[f64], volume: &[f64], n: usize, row: usize, sums: &mut Option<[SlidingWideSum; 2]>,
+    workspace: Option<&AdmittedWorkspace>, live: u128,
 ) -> volas_core::Result<f64> {
     let memory = || volas_core::VolasError::Memory("cannot reserve volume ratio recovery".into());
     if sums.is_none() {
         // A sum of two binary64 volumes, one halved, remains in the compact domain.
         let bytes = SlidingWideSum::compact_storage(n).ok_or_else(memory)?;
-        volas_core::admit_bytes(n, live + 2 * bytes as u128, "volume ratio recovery")?;
+        recovery_capacity(workspace, live + 2 * bytes as u128, n, "volume ratio recovery")?;
         let ring = || SlidingWideSum::try_new(n, bytes).map_err(|_| memory());
         *sums = Some([ring()?, ring()?]);
     }
@@ -360,14 +372,17 @@ pub fn coppock_pass_with<S: crate::pass::StateSink>(close: &[f64], w: usize, roc
     let rows = close.len();
     if w == 0 { return states.output(rows, f64::NAN).unwrap_or_default(); }
     let mut recovery = None;
-    crate::raw::working_set::try_row_pass(
+    let workspace = states.workspace();
+    crate::raw::working_set::try_row_pass_with_recovery(
         rows, states, &mut [0.0; COPPOCK_STATE_WORDS], &mut [0.0; COPPOCK_STATE_WORDS], 0,
-        |row, prev, next, resident| {
-            if complete {
-                resume::coppock_row::<true>(close, w, [roc_long, roc_short], row, prev, next, &mut recovery, resident)
+        |row, prev, next, resident, recovery_bytes| {
+            let result = if complete {
+                resume::coppock_row::<true>(close, w, [roc_long, roc_short], row, prev, next, &mut recovery, workspace.as_ref(), resident)
             } else {
-                resume::coppock_row::<false>(close, w, [roc_long, roc_short], row, prev, next, &mut recovery, resident)
-            }
+                resume::coppock_row::<false>(close, w, [roc_long, roc_short], row, prev, next, &mut recovery, workspace.as_ref(), resident)
+            }?;
+            *recovery_bytes = recovery.as_ref().map_or(0, |value| value.sum.resident_bytes());
+            Ok(result)
         },
     )
 }
@@ -376,26 +391,35 @@ pub fn coppock_pass_with<S: crate::pass::StateSink>(close: &[f64], w: usize, roc
 #[inline(never)]
 fn coppock_recover(
     close: &[f64], w: usize, lags: [usize; 2], row: usize,
-    recovery: &mut Option<SlidingQuotientSum<true>>, live: u128,
+    recovery: &mut Option<QuotientRecovery<true>>, workspace: Option<&AdmittedWorkspace>, live: u128,
 ) -> volas_core::Result<f64> {
     use volas_numeric::quotient::QuotientSum;
     use volas_numeric::wide::WideSum;
 
-    let bytes = recovery.as_ref().map_or_else(
-        || SlidingQuotientSum::<true>::empty_row_storage(w, row),
-        |sum| sum.row_storage(row),
-    );
-    volas_core::admit_bytes(w, live + bytes, "weighted change recovery")?;
-    let sum = recovery.get_or_insert_with(|| SlidingQuotientSum::new(w));
-    sum.try_step(row, |working| {
-        if working <= bytes { Ok(()) } else { Err(volas_numeric::SpillExhausted) }
-    }, |bar| {
+    let limit = recovery_capacity(workspace, live, w, "weighted change recovery")?;
+    let memory = |_| volas_core::VolasError::Memory("cannot reserve weighted change recovery".into());
+    let recovery = recovery.get_or_insert_with(|| QuotientRecovery::new(w));
+    recovery.budget.set_limit(limit).map_err(memory)?;
+    recovery.sum.try_step_in(row, &recovery.budget, |bar| {
         let mut terms = QuotientSum::default();
-        lags.into_iter().all(|lag| super::momentum::add_wide_roc(&mut terms, close, lag, bar, 1.0))
-            .then_some(terms)
-    }).map_err(|_| volas_core::VolasError::Memory("cannot reserve weighted change recovery".into()))?;
+        let one = Wide::of(1.0);
+        for lag in lags {
+            let (current, prior) = (close[bar], close[bar - lag]);
+            let value = missing::term(&[current, prior], super::momentum::unguarded_roc_value(current, prior));
+            if value.is_infinite() && prior != 0.0 {
+                terms.try_add_weighted_ratio_in(Wide::of(current), Wide::of(prior), Wide::of(100.0), &recovery.budget)?;
+                terms.try_add_weighted_ratio_in(Wide::of(-100.0), one, one, &recovery.budget)?;
+            } else if value.is_finite() {
+                terms.try_add_weighted_ratio_in(Wide::of(value), one, one, &recovery.budget)?;
+            } else {
+                return Ok(None);
+            }
+        }
+        Ok(Some(terms))
+    }).map_err(memory)?;
     let w = w as f64;
-    Ok(sum.divided_by(&WideSum::of(w * (w + 1.0) * 0.5)).unwrap_or(f64::NAN))
+    Ok(recovery.sum.try_divided_by_in(&WideSum::of(w * (w + 1.0) * 0.5), &recovery.budget)
+        .map_err(memory)?.unwrap_or(f64::NAN))
 }
 
 /// DKX 多空线 = `WMA(MID, 20)`, `MID = (3·C + L + O + H) / 6`. The fixed 20-period linear
@@ -420,39 +444,24 @@ pub fn dkx_ma_pass<S: crate::pass::StateSink>(open: &[f64], high: &[f64], low: &
 }
 
 fn dkx_series<S: crate::pass::StateSink>(
-    prices @ [open, high, low, close]: [&[f64]; 4], ma: Option<usize>, origin: usize,
+    [open, high, low, close]: [&[f64]; 4], ma: Option<usize>, _origin: usize,
     states: &mut S,
 ) -> Vec<f64> {
-    if !crate::missing::same_len(&prices) { return Vec::new(); }
+    if !crate::missing::same_len(&[open, high, low, close]) { return Vec::new(); }
     let rows = close.len();
     if ma.is_some_and(|p| p == 0 || p > rows) {
         return states.output(rows, f64::NAN).unwrap_or_default();
     }
-    if S::CAPTURE {
-        let smooth = ma.and_then(|period| super::MaStage::new(period, 0));
-        if smooth.is_some_and(|stage| stage.initial_width(rows, origin).is_none()) {
-            return states.output(rows, f64::NAN).unwrap_or_default();
-        }
-        return crate::raw::working_set::state_pass(rows, dkx_state_len(ma), states, |state| {
-            if let Some(stage) = smooth {
-                let offset = dkx_state_len(None);
-                let width = stage.state_len();
-                stage.write_initial(rows, origin, &mut state[offset..offset + width]).expect("admitted DKX signal state");
-            }
-        }, |row, prev, next| dkx_step(open, high, low, close, ma, row, prev, next));
-    }
-    let Some(mut values) = states.output(rows, f64::NAN) else { return Vec::new(); };
-    for (row, value) in values.iter_mut().enumerate().skip(19) {
-        *value = resume::dkx_value(prices, row, ma);
-    }
-    values
+    let Some(operator) = super::FiniteComposition::dkx(ma) else {
+        return states.output(rows, f64::NAN).unwrap_or_default();
+    };
+    operator.series(rows, |slot, row| [close, low, open, high][slot].get(row).copied(), states)
 }
 
-/// The output and, when capturing, the two states carrying the DKX signal history.
+/// The output column; the finite projection holds its working state inline.
 #[doc(hidden)]
-pub fn dkx_workset(rows: usize, ma: Option<usize>, capture: bool) -> crate::raw::KernelWorkset {
-    let words = if capture && ma.is_none_or(|p| (1..=rows).contains(&p)) { dkx_state_len(ma) } else { 0 };
-    crate::raw::KernelWorkset::state_buffers(rows, words)
+pub fn dkx_workset(rows: usize, _ma: Option<usize>, _capture: bool) -> crate::raw::KernelWorkset {
+    crate::raw::KernelWorkset::values(rows)
 }
 
 /// WVAD 威廉变异离散量 = `Σₙ( (C − O) / (H − L) · V )`, a bar without range adding 0 (AD's

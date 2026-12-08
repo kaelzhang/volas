@@ -524,22 +524,7 @@ fn swma_small(rows: [f64; 4]) -> f64 {
 }
 
 #[doc(hidden)]
-pub const BBI_STATE_WORDS: usize = 4 * kernels::SMA_STATE;
-
-fn bbi_value(close: &[f64], row: usize, periods: [usize; 4]) -> f64 {
-    if periods.into_iter().any(|p| p == 0 || p > row + 1) {
-        return f64::NAN;
-    }
-    let common = |skip| periods.into_iter().enumerate()
-        .filter(|&(index, _)| index != skip).map(|(_, period)| period as f64).product::<f64>();
-    super::finite_linear::project(
-        periods.into_iter().enumerate().flat_map(|(index, period)| {
-            let weight = common(index);
-            close[row + 1 - period..=row].iter().map(move |&value| (value, weight))
-        }),
-        4.0 * common(periods.len()),
-    )
-}
+pub const BBI_STATE_WORDS: usize = super::finite_linear::BBI_WORDS;
 
 /// Bull and Bear Index (`mean of ma:a, ma:b, ma:c, ma:d`); row 0 at absolute position
 /// `origin`.
@@ -556,21 +541,10 @@ pub fn bbi_pass<S: crate::pass::StateSink>(close: &[f64], a: usize, b: usize, c:
     {
         return states.output(rows, f64::NAN).unwrap_or_default();
     }
-    if S::CAPTURE {
-        let mut previous = [0.0; BBI_STATE_WORDS];
-        for stage in previous.chunks_exact_mut(kernels::SMA_STATE) {
-            Slide::<1>::at(origin).write_state(stage);
-        }
-        crate::raw::working_set::row_pass(rows, states, &mut previous, &mut [0.0; BBI_STATE_WORDS], 0, |row, prev, next| {
-            bbi_step(close, a, b, c, d, row, prev, next)
-        })
-    } else {
-        let Some(mut values) = states.output(rows, f64::NAN) else { return Vec::new(); };
-        for (row, value) in values.iter_mut().enumerate() {
-            *value = bbi_value(close, row, periods);
-        }
-        values
-    }
+    let Some(composition) = super::FiniteComposition::bbi(periods) else {
+        return states.output(rows, f64::NAN).unwrap_or_default();
+    };
+    composition.series(rows, |_, j| close.get(j).copied(), states)
 }
 
 // ---------------------------------------------------------------------------
@@ -729,15 +703,11 @@ pub fn vwma_step(
     Some(value)
 }
 
-/// [`bbi`]'s state: the four SMAs of close (row 0 at absolute position `origin`).
-pub fn bbi_state(close: &[f64], a: usize, b: usize, c: usize, d: usize, origin: usize) -> Option<Vec<f64>> {
-    if [a, b, c, d].contains(&0) { return None; }
-    state_after(Slide::<1>::initial(origin).repeat(4), close.len(), |row, prev, next| {
-        bbi_step(close, a, b, c, d, row, prev, next)
-    })
+/// [`bbi`]'s state after the rows of `close`.
+pub fn bbi_state(close: &[f64], a: usize, b: usize, c: usize, d: usize, _origin: usize) -> Option<Vec<f64>> {
+    super::FiniteComposition::bbi([a, b, c, d])?.capture(close.len(), |_, j| close.get(j).copied())
 }
 
-volas_numeric::fma_dispatch! {
 /// One row of [`bbi`] at `row`, from `state` into `next`.
 #[allow(clippy::too_many_arguments)]
 pub fn bbi_step(
@@ -750,18 +720,7 @@ pub fn bbi_step(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    const S: usize = kernels::SMA_STATE;
-    if row >= close.len() || state.len() != 4 * S || next.len() != 4 * S {
-        return None;
-    }
-    let term = |j: usize| close[j];
-    let mut staged = [0.0; 4 * S];
-    for (k, p) in [a, b, c, d].into_iter().enumerate() {
-        kernels::sma_step(p, row, term, &state[k * S..(k + 1) * S], &mut staged[k * S..(k + 1) * S])?;
-    }
-    next.copy_from_slice(&staged);
-    Some(bbi_value(close, row, [a, b, c, d]))
-}
+    super::FiniteComposition::bbi([a, b, c, d])?.slice_step(row, |_, j| close.get(j).copied(), state, next)
 }
 
 #[doc(hidden)]
@@ -774,11 +733,7 @@ pub fn vwma_state_admits(period: usize, state: &[f64]) -> bool {
 }
 #[doc(hidden)]
 pub fn bbi_state_admits(periods: [usize; 4], state: &[f64]) -> bool {
-    state.len() == 4 * kernels::SMA_STATE
-        && state
-            .chunks_exact(kernels::SMA_STATE)
-            .zip(periods)
-            .all(|(w, p)| Slide::<1>::from_state_for(Order::AddDrop, p, w).is_some())
+    super::FiniteComposition::bbi(periods).is_some_and(|composition| composition.admits(state))
 }
 
 #[cfg(test)]

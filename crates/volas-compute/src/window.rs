@@ -8,6 +8,11 @@
 //!
 //! Slice kernels are shared with the admitted column requests.
 
+#[cfg(any(test, feature = "test-work"))]
+mod layout_work;
+#[cfg(any(test, feature = "test-work"))]
+#[doc(hidden)]
+pub use layout_work::measure_window_layout_work;
 mod moments;
 mod operation;
 mod order;

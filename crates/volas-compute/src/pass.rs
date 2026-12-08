@@ -6,7 +6,7 @@ use volas_core::materialization::AdmittedWorkspace;
 
 mod value;
 pub use value::ValueSink;
-pub(crate) use value::scratch;
+pub(crate) use value::{output_resident, scratch};
 
 /// Storage owned by a kernel producing values and continuation snapshots.
 pub struct KernelCaptureLayout {
@@ -469,6 +469,8 @@ impl States {
 
     fn fail(&mut self, err: volas_core::VolasError) {
         self.points.set_error(err);
+        self.points.rows.clear();
+        self.points.words.clear();
         self.after = None;
         self.before = None;
         self.marks.clear();
@@ -612,6 +614,7 @@ impl StateSink for States {
     }
 
     fn output(&mut self, len: usize, fill: f64) -> Option<Vec<f64>> {
+        if self.points.error().is_some() { return None; }
         match self.points.alloc(len, self.allocated_bytes()) {
             Ok(mut values) => {
                 self.output_bytes = values.capacity() as u128 * 8;
@@ -628,6 +631,16 @@ impl StateSink for States {
         self.fail(error);
     }
     fn marks(&self) -> &[usize] { &self.marks }
+    fn restart(&mut self) {
+        if self.points.error().is_some() { return; }
+        self.points.rows.clear();
+        self.points.words.clear();
+        self.before = None;
+        self.after = None;
+        self.output_bytes = 0;
+        self.next_mark = 0;
+        self.next_capture = self.marks.first().copied().unwrap_or(0);
+    }
     fn reserve_points(&mut self, count: usize, words: usize) -> bool {
         if let Err(err) = self.points.try_reserve_exact(count, words) {
             self.fail(err);

@@ -29,3 +29,54 @@ mod window_scale_tests;
 mod window_work;
 pub mod raw;
 pub mod window;
+
+use volas_core::{Result, materialization::AdmittedWorkspace};
+
+/// Advance the sum checkpoint within the consuming request's workspace.
+#[doc(hidden)]
+pub fn sum_step(
+    source: &[f64], period: usize, row: usize, state: &[f64], next: &mut [f64],
+    workspace: Option<&AdmittedWorkspace>, resident: u128,
+) -> Result<Option<f64>> {
+    raw::indicators::sum_step_in(source, period, row, state, next, workspace, resident)
+}
+
+/// Advance the CCI checkpoint within the consuming request's workspace.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn cci_step(
+    high: &[f64], low: &[f64], close: &[f64], period: usize, row: usize,
+    state: &[f64], next: &mut [f64], workspace: Option<&AdmittedWorkspace>, resident: u128,
+) -> Result<Option<f64>> {
+    raw::indicators::cci_step_in(high, low, close, period, row, state, next, workspace, resident)
+}
+
+/// Advance the money-flow checkpoint within the consuming request's workspace.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn cmf_step_in(
+    high: &[f64], low: &[f64], close: &[f64], volume: &[f64], n: usize, row: usize,
+    state: &[f64], next: &mut [f64], workspace: Option<&AdmittedWorkspace>, resident: u128,
+) -> Result<Option<f64>> {
+    raw::indicators::cmf_step_in(high, low, close, volume, n, row, state, next, workspace, resident)
+}
+
+/// Advance the volume-ratio checkpoint within the consuming request's workspace.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn vr_step(
+    close: &[f64], volume: &[f64], n: usize, row: usize,
+    state: &[f64], next: &mut [f64], workspace: Option<&AdmittedWorkspace>, resident: u128,
+) -> Result<Option<f64>> {
+    raw::indicators::vr_step_in(close, volume, n, row, state, next, workspace, resident)
+}
+
+/// Advance the Coppock checkpoint within the consuming request's workspace.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn coppock_step(
+    close: &[f64], w: usize, roc_long: usize, roc_short: usize, row: usize,
+    state: &[f64], next: &mut [f64], workspace: Option<&AdmittedWorkspace>, resident: u128,
+) -> Result<Option<f64>> {
+    raw::indicators::coppock_step_in(close, w, roc_long, roc_short, row, state, next, workspace, resident)
+}

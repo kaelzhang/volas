@@ -55,6 +55,8 @@ mod bounded;
 mod center;
 pub use bounded::SliceSum;
 pub use center::{Center, Compensated, ExactDeviation, StepWeights};
+mod recovery;
+pub use recovery::RecoveryBox;
 mod running;
 pub use running::{Anchors, StreamMean, anchors_at};
 
@@ -63,7 +65,7 @@ pub use running::{Anchors, StreamMean, anchors_at};
 pub mod work;
 
 use crate::ieee::{compensated_add, mean_of_words, product_error_lost, shift, shift_wide_exp, two_prod, two_sum};
-use crate::partials::{NativeGrowth, Partials, grow_native, ordinary, try_box};
+use crate::partials::{NativeGrowth, Partials, grow_native, ordinary};
 use crate::{SpillBudget, SpillExhausted};
 use crate::wide::{
     Wide, divide_partials, expansion_power, grow_product, grow_wide, try_normalized_wide_words,
@@ -88,13 +90,7 @@ pub struct ExactExpansion<'a> {
     /// The sum of the non-finite terms (`0` when there are none).
     special: f64,
     /// Present after a product or an overflowing addition, even if it sums to zero.
-    wide: Option<Box<Partials<'a, Wide>>>,
-}
-
-impl Clone for Exact {
-    fn clone(&self) -> Self {
-        Self { partials: self.partials.clone(), special: self.special, wide: self.wide.clone() }
-    }
+    wide: Option<RecoveryBox<'a, Partials<'a, Wide>>>,
 }
 
 impl Exact {
@@ -224,8 +220,9 @@ impl<'a> ExactExpansion<'a> {
     }
 
     pub(crate) fn try_from_wide_partials(partials: Partials<'a, Wide>) -> Result<Self, SpillExhausted> {
-        let mut sum = Self::with_budget(partials.budget());
-        sum.wide = Some(try_box(partials)?);
+        let budget = partials.budget();
+        let mut sum = Self::with_budget(budget);
+        sum.wide = Some(RecoveryBox::try_new(partials, budget)?);
         Ok(sum)
     }
 
@@ -253,7 +250,7 @@ impl<'a> ExactExpansion<'a> {
     fn try_wide_terms(&mut self) -> Result<&mut Partials<'a, Wide>, SpillExhausted> {
         if self.wide.is_none() {
             let budget = self.partials.budget();
-            self.wide = Some(try_box(self.try_lift_native_words()?)?);
+            self.wide = Some(RecoveryBox::try_new(self.try_lift_native_words()?, budget)?);
             self.partials = Partials::new(budget);
         }
         Ok(self.wide.as_deref_mut().unwrap())
@@ -328,7 +325,7 @@ impl<'a> ExactExpansion<'a> {
         for word in [x, y].into_iter().chain(self.partials[current + 1..].iter().copied()) {
             grow_wide(&mut wide, Wide::of(word))?;
         }
-        self.wide = Some(try_box(wide)?);
+        self.wide = Some(RecoveryBox::try_new(wide, budget)?);
         self.partials = Partials::new(budget);
         Ok(())
     }

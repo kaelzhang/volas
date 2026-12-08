@@ -5,11 +5,11 @@
 
 use super::{abs_dev, win_start};
 use super::operation::spill_error;
-use volas_core::{Result, VolasError};
+use volas_core::Result;
 use volas_core::materialization::AdmittedWorkspace;
-use volas_numeric::exact::Csum;
+use volas_numeric::exact::{Csum, RecoveryBox};
 use crate::missing::is_missing;
-use volas_numeric::wide::{Wide, WideExpansion, WideSum};
+use volas_numeric::wide::{Wide, WideExpansion};
 use volas_numeric::{SpillBudget, SpillExhausted};
 
 #[derive(Default)]
@@ -20,7 +20,6 @@ pub(super) struct Order<'a> {
     modes: Vec<usize>,
     sums: Vec<Total<'a>>,
     budget: Option<&'a SpillBudget>,
-    admitted: bool,
 }
 
 /// Two words hold the usual totals. The full expansion is needed only for
@@ -28,12 +27,12 @@ pub(super) struct Order<'a> {
 #[derive(Default)]
 struct Total<'a> {
     compact: Csum,
-    extended: Option<Box<[WideExpansion<'a>; 1]>>,
+    extended: Option<RecoveryBox<'a, WideExpansion<'a>>>,
 }
 
 impl<'a> Total<'a> {
     #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
-    fn repeated(value: f64, count: usize, admitted: bool, budget: Option<&'a SpillBudget>) -> Result<Self> {
+    fn repeated(value: f64, count: usize, budget: Option<&'a SpillBudget>) -> Result<Self> {
         let mut compact = Csum::default();
         compact.add_prod(value, count as f64);
         if compact.is_exact() && compact.value().is_finite() {
@@ -44,10 +43,10 @@ impl<'a> Total<'a> {
         }
         let mut sum = WideExpansion::with_budget(budget);
         sum.try_add_float_product(Wide::of(value), Wide::of(count as f64)).map_err(spill_error)?;
-        Self::extended(sum, admitted)
+        Self::extended(sum, budget)
     }
 
-    fn join(left: &Self, right: &Self, admitted: bool, budget: Option<&'a SpillBudget>) -> Result<Self> {
+    fn join(left: &Self, right: &Self, budget: Option<&'a SpillBudget>) -> Result<Self> {
         let mut compact = left.compact;
         compact.add_sum(&right.compact);
         if left.extended.is_none()
@@ -63,25 +62,17 @@ impl<'a> Total<'a> {
         let mut sum = WideExpansion::with_budget(budget);
         left.add_to(&mut sum, 1.0).map_err(spill_error)?;
         right.add_to(&mut sum, 1.0).map_err(spill_error)?;
-        Self::extended(sum, admitted)
+        Self::extended(sum, budget)
     }
 
-    fn extended(sum: WideExpansion<'a>, admitted: bool) -> Result<Self> {
-        let storage = if admitted {
-            let mut storage = Vec::new();
-            storage.try_reserve_exact(1)
-                .map_err(|_| VolasError::Memory("cannot reserve a window deviation total".into()))?;
-            storage.push(sum);
-            storage.into_boxed_slice().try_into().expect("one deviation total")
-        } else {
-            Box::new([sum])
-        };
+    fn extended(sum: WideExpansion<'a>, budget: Option<&'a SpillBudget>) -> Result<Self> {
+        let storage = RecoveryBox::try_new(sum, budget).map_err(spill_error)?;
         Ok(Self { compact: Csum::default(), extended: Some(storage) })
     }
 
     fn add_to(&self, sum: &mut WideExpansion<'_>, sign: f64) -> std::result::Result<(), SpillExhausted> {
         if let Some(extended) = &self.extended {
-            sum.try_add_scaled(&extended[0], sign)?;
+            sum.try_add_scaled(extended, sign)?;
         } else {
             let (hi, lo) = self.compact.words();
             let factor = Wide::of(sign);
@@ -129,7 +120,7 @@ impl Order<'_> {
         } else {
             Vec::new()
         };
-        Ok(Self { values, counts, modes, admitted: true, ..Self::default() })
+        Ok(Self { values, counts, modes, ..Self::default() })
     }
 
     #[inline(always)]
@@ -154,7 +145,7 @@ impl Order<'_> {
             self.modes[node] = node;
         }
         if DEV {
-            self.sums[node] = Total::repeated(x, *count, self.admitted, self.budget)?;
+            self.sums[node] = Total::repeated(x, *count, self.budget)?;
         }
         while node > 1 {
             #[cfg(test)]
@@ -173,7 +164,7 @@ impl Order<'_> {
                 };
             }
             if DEV {
-                self.sums[node] = Total::join(&self.sums[left], &self.sums[right], self.admitted, self.budget)?;
+                self.sums[node] = Total::join(&self.sums[left], &self.sums[right], self.budget)?;
             }
         }
         Ok(())
@@ -317,28 +308,7 @@ pub(super) fn dev_scratch_bytes(rows: usize, window: usize) -> u128 {
         return present;
     }
     let (_, nodes) = scratch_sizes(rows, window);
-    // A node's previous total survives while its replacement is built.
-    present + scratch_bytes(rows, window, false) + bytes::<Total<'_>>(nodes) + bytes::<WideSum>(nodes + 1)
-}
-
-pub(super) fn dev_partial_bytes(rows: usize, window: usize, capacity: usize) -> u128 {
-    if rows.min(window) <= super::moments::DIRECT_ROWS {
-        return 0;
-    }
-    let (_, nodes) = scratch_sizes(rows, window);
-    let leaves = nodes / 2;
-    let mut total = 0;
-    // A leaf has at most two product words. At each level the node combines
-    // its leaves' words, and the full layer can be live during an update.
-    for level in 0..=leaves.ilog2() {
-        let width = 1usize << level;
-        let terms = 2 * width.min(window);
-        if terms > WideSum::INLINE_WORDS {
-            let words = terms.next_power_of_two().min(capacity);
-            total += bytes::<Wide>(words) * (leaves / width + 1) as u128;
-        }
-    }
-    total
+    present + scratch_bytes(rows, window, false) + bytes::<Total<'_>>(nodes)
 }
 
 #[derive(Default)]

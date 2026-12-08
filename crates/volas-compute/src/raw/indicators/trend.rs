@@ -6,6 +6,9 @@
 
 mod cascade;
 pub(super) mod finite_linear;
+pub use finite_linear::FiniteComposition;
+#[cfg(any(debug_assertions, feature = "test-work"))]
+pub use finite_linear::measure_finite_composition_work;
 mod generic;
 mod stage;
 pub use stage::{FiniteMeanRecovery, MaSnapshots, MaStage, RecursivePpo, finite_ppo_in_place, finite_ppo_row};

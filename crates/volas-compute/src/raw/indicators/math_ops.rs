@@ -111,7 +111,8 @@ fn try_sum_nonfinite<const INTERNAL: bool>(
     let mut bad = 0usize;
     let (mut nan_cnt, mut pos_inf, mut neg_inf) = (0usize, 0usize, 0usize);
     let mut total = Csum::default();
-    let scratch = std::cell::OnceCell::new();
+    let scratch = std::cell::OnceCell::<volas_numeric::SpillBudget>::new();
+    let workspace = states.workspace();
     let mut amort: Option<volas_numeric::window::SlidingSumState<'_>> = None;
     let memory = |_| volas_core::VolasError::Memory("cannot reserve indicator sum recovery".into());
     let row = |j: usize| data[j];
@@ -145,15 +146,21 @@ fn try_sum_nonfinite<const INTERNAL: bool>(
             track_bad(x, 1, &mut bad, &mut nan_cnt, &mut pos_inf, &mut neg_inf);
         }
         if let Some(a) = &mut amort {
+            let live = crate::pass::output_resident(states, &out);
+            let limit = crate::window::scratch::sum_recovery_limit(n.min(period), workspace.as_ref(), live)?;
+            scratch.get().expect("sliding sum workspace").set_limit(limit).map_err(memory)?;
             a.try_step(i, period, n, &row).map_err(memory)?;
         } else if !total.is_exact() {
             // Try one exact re-sum; if the window sum itself overflows or needs
             // >2 words, switch to amortized O(n) recovery (never rescan per row).
             if scratch.get().is_none() {
-                let live = states.resident_bytes() + out.capacity() as u128 * 8;
-                let budget = crate::window::scratch::sum_recovery_budget(data, period, live)?;
+                let live = crate::pass::output_resident(states, &out);
+                let budget = crate::window::scratch::sum_recovery_budget(data, period, workspace.as_ref(), live)?;
                 let _ = scratch.set(budget);
             }
+            let live = crate::pass::output_resident(states, &out);
+            let limit = crate::window::scratch::sum_recovery_limit(n.min(period), workspace.as_ref(), live)?;
+            scratch.get().expect("sum workspace").set_limit(limit).map_err(memory)?;
             let budget = scratch.get();
             total = Csum::try_of(
                 data[i + 1 - period..=i].iter().copied().filter(|&v| !crate::missing::is_missing(v)), budget,
@@ -188,16 +195,14 @@ fn try_sum_nonfinite<const INTERNAL: bool>(
         } else {
             track_bad(old, -1, &mut bad, &mut nan_cnt, &mut pos_inf, &mut neg_inf);
         }
-        let mut error = None;
-        states.record_sized(i, n, SUM_STATE, |out| {
-            let result = amort.as_ref().map_or(Ok(total), |a| a.try_csum_state_without(old));
-            match result {
-                Ok(sum) => crate::guard::Slide::append_components(out, [sum], bad, origin + i + 1),
-                Err(failure) => error = Some(memory(failure)),
-            }
-        });
-        if let Some(error) = error {
-            return Err(error);
+        if states.next_end(i + 1, n) == i + 1 {
+            let sum = amort.as_ref().map_or(Ok(total), |a| a.try_csum_state_without(old)).map_err(memory)?;
+            let spill_owned = scratch.get().map_or(0, volas_numeric::SpillBudget::live_bytes);
+            states.with_resident(spill_owned, |states| {
+                states.record_sized(i, n, SUM_STATE, |out| {
+                    crate::guard::Slide::append_components(out, [sum], bad, origin + i + 1);
+                });
+            });
         }
     }
     Ok(out)
@@ -222,12 +227,9 @@ fn sum_with(data: &[f64], period: usize, origin: usize, states: &mut impl crate:
         let x = data[i];
         total.add(x);
         if !total.is_exact() {
-            // Once a non-finite row poisons the sum, the caller uses the careful pass.
-            finite &= total.value().is_finite();
-            if finite {
-                total = Csum::of(data[i + 1 - period..=i].iter().copied());
-                finite &= total.is_exact();
-            }
+            // Any re-anchor that can spill belongs to the fallible pass.
+            finite = false;
+            break;
         }
         out[i] = total.value();
         total.sub(data[trailing]);
@@ -555,40 +557,88 @@ pub fn minindex_resume(
 /// total.
 pub(crate) const SUM_STATE: usize = crate::guard::Slide::<1>::STATE;
 
-/// One row of [`sum`] over the series `term` at `row` — the careful [`sum_with`] loop's
-/// row (add, read, drop) — from `state` into `next`.
-pub(crate) fn sum_row(
-    period: usize,
-    row: usize,
-    term: impl Fn(usize) -> f64,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    sum_row_with::<false>(period, row, term, state, next)
-}
-
 /// Step of the internal-term SUM, with its unchanged slide state.
 pub(crate) fn sum_internal_row(period: usize, row: usize, term: impl Fn(usize) -> f64, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    sum_row_with::<true>(period, row, term, state, next)
+    try_sum_row_in::<true>(period, row, term, state, next, None, 0).ok().flatten()
 }
 
-fn sum_row_with<const INTERNAL: bool>(period: usize, row: usize, term: impl Fn(usize) -> f64, state: &[f64], next: &mut [f64]) -> Option<f64> {
+pub(super) fn try_sum_row_in<const INTERNAL: bool>(
+    period: usize, row: usize, term: impl Fn(usize) -> f64, state: &[f64], next: &mut [f64],
+    workspace: Option<&volas_core::materialization::AdmittedWorkspace>, resident: u128,
+) -> volas_core::Result<Option<f64>> {
+    let scratch = std::cell::OnceCell::new();
+    try_sum_row_with_terms::<INTERNAL>(period, row, |j| Ok(term(j)), state, next, || {
+        crate::window::scratch::lazy_sum_recovery(&scratch, period, workspace, resident)
+    })
+}
+
+/// A sum step whose producing term and exact re-sum can share one spill ledger.
+pub(super) fn try_sum_row_with_terms<'a, const INTERNAL: bool>(
+    period: usize, row: usize, term: impl Fn(usize) -> volas_core::Result<f64>,
+    state: &[f64], next: &mut [f64],
+    budget: impl Fn() -> volas_core::Result<&'a volas_numeric::SpillBudget>,
+) -> volas_core::Result<Option<f64>> {
     use crate::guard::{Order, Slide, Window};
-    if period == 0 || next.len() != SUM_STATE {
-        return None;
+    if period == 0 || row == usize::MAX || next.len() != SUM_STATE {
+        return Ok(None);
     }
-    let mut slide = Slide::<1>::from_state(state)?.counting(Order::AddReadDrop, period, row, |j| !crate::missing::is_missing(term(j)))?;
-    let value = match slide.row(Order::AddReadDrop, period, row, |j| {
-        let x = term(j);
-        ([x], !crate::missing::is_missing(x))
+    let Some(slide) = Slide::<1>::from_state(state) else { return Ok(None); };
+    // Validate both sides of the slide before any fallible recovery. A later
+    // memory error must not change whether the outgoing row was present.
+    let entering = term(row)?;
+    let leaving = (row + 1).checked_sub(period).filter(|&j| j < row).map(&term).transpose()?;
+    let sample = |j| if j == row { entering } else { leaving.expect("outgoing row") };
+    let present = |value| !crate::missing::is_missing(value);
+    let Some(mut slide) = slide.counting(Order::AddReadDrop, period, row, |j| present(sample(j))) else { return Ok(None); };
+    let failed = std::cell::RefCell::new(None);
+    let recover_term = |j| {
+        if failed.borrow().is_some() {
+            return f64::NAN;
+        }
+        term(j).unwrap_or_else(|error| {
+            *failed.borrow_mut() = Some(error);
+            f64::NAN
+        })
+    };
+    let retained = std::cell::Cell::new(None);
+    let value = match slide.row_with_recovery(Order::AddReadDrop, period, row, |j| {
+        let x = sample(j);
+        ([x], present(x))
+    }, |rows| {
+        let result = budget().and_then(|budget| {
+            let memory = |_| volas_core::VolasError::Memory("cannot reserve indicator sum recovery".into());
+            let first = *rows.start();
+            let sum = Csum::try_of(rows.map(&recover_term).filter(|&x| present(x)), Some(budget)).map_err(memory)?;
+            if !sum.is_exact() {
+                // A rounded, inexact full sum cannot drop an outgoing term.
+                // Capture the retained window from its original terms instead.
+                retained.set(Some(Csum::try_of(
+                    (first + 1..=row).map(&recover_term).filter(|&x| present(x)), Some(budget),
+                ).map_err(memory)?));
+            }
+            Ok(sum)
+        });
+        match result {
+            Ok(sum) => [sum],
+            Err(error) => {
+                failed.borrow_mut().get_or_insert(error);
+                [Csum::default()]
+            }
+        }
     }) {
         Window::Partial => f64::NAN,
         Window::Sums([total]) => total.value(),
-        Window::Bad if INTERNAL => crate::guard::own_sums(row + 1 - period..=row, |j| [term(j)])[0],
+        Window::Bad if INTERNAL => crate::guard::own_sums(row + 1 - period..=row, |j| [recover_term(j)])[0],
         Window::Bad => f64::NAN,
     };
+    if let Some(error) = failed.into_inner() {
+        return Err(error);
+    }
     slide.write_state(next);
-    Some(value)
+    if let Some(sum) = retained.get() {
+        next[..Csum::STATE].copy_from_slice(&sum.state());
+    }
+    Ok(Some(value))
 }
 
 /// [`sum`]'s state after the rows of `data` (row 0 at absolute position `origin`).
@@ -602,10 +652,17 @@ pub fn sum_state(data: &[f64], period: usize, origin: usize) -> Option<Vec<f64>>
 
 /// One row of [`sum`] at `row`, from `state` into `next`.
 pub fn sum_step(data: &[f64], period: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
+    sum_step_in(data, period, row, state, next, None, 0).ok().flatten()
+}
+
+pub(crate) fn sum_step_in(
+    data: &[f64], period: usize, row: usize, state: &[f64], next: &mut [f64],
+    workspace: Option<&volas_core::materialization::AdmittedWorkspace>, resident: u128,
+) -> volas_core::Result<Option<f64>> {
     if row >= data.len() {
-        return None;
+        return Ok(None);
     }
-    sum_row(period, row, |j| data[j], state, next)
+    try_sum_row_in::<false>(period, row, |j| data[j], state, next, workspace, resident)
 }
 
 /// One extremum-position tracker step, preserving the full tracker's tie and missing

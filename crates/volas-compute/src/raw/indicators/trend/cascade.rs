@@ -211,16 +211,12 @@ pub fn trima_workset(rows: usize, period: usize, source: Option<&[f64]>) -> crat
     }
 }
 
+#[cold]
+#[inline(never)]
 fn trima_value(period: usize, row: usize, term: impl Fn(usize) -> f64) -> f64 {
-    if period > row + 1 { return f64::NAN; }
-    let (inner, outer) = trima_windows(period);
-    let start = row + 1 - period;
-    super::finite_linear::project(
-        (start..=row).enumerate().map(|(index, j)| {
-            (term(j), super::finite_linear::triangle_weight(index, inner, outer))
-        }),
-        inner as f64 * outer as f64,
-    )
+    super::FiniteComposition::trima(period)
+        .and_then(|composition| composition.value(row, |_, j| Some(term(j))))
+        .unwrap_or(f64::NAN)
 }
 
 #[inline]

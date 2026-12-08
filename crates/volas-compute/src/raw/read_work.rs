@@ -32,9 +32,9 @@ fn exact_flat_and_midpoint_steps_read_constant_rows() {
             price[row] = close;
             let mut next = state.clone();
             let (value, rows) = measure_statistic_work(16, || {
-                ind::cmf_step(&high, &low, &price, &volume, period, row, &state, &mut next)
+                ind::cmf_step_in(&high, &low, &price, &volume, period, row, &state, &mut next, None, 0)
             });
-            assert_eq!(value.unwrap().to_bits(), ((close - 1.0) / period as f64).to_bits());
+            assert_eq!(value.unwrap().unwrap().to_bits(), ((close - 1.0) / period as f64).to_bits());
             assert!(rows >= 3);
         }
     }

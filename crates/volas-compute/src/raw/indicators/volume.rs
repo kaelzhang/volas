@@ -290,7 +290,31 @@ pub(super) fn money_flow_volume(high: f64, low: f64, close: f64, volume: f64) ->
     }
 }
 
-fn exact_flow_location(high: f64, low: f64, close: f64) -> volas_numeric::wide::WideSum {
+/// Compute CMF's rounded bar term, asking for spill capacity only on recovery.
+#[inline]
+pub(super) fn money_flow_volume_in<'a>(
+    [high, low, close, volume]: [f64; 4],
+    budget: impl FnOnce() -> volas_core::Result<&'a volas_numeric::SpillBudget>,
+) -> volas_core::Result<f64> {
+    let (value, doubtful) = money_flow_checked(high, low, close, volume);
+    if !doubtful {
+        return Ok(value);
+    }
+    let location = exact_flow_location(high, low, close);
+    if volume == 0.0 {
+        return Ok(if location.is_negative() { -volume } else { volume });
+    }
+    if location.is_empty() {
+        return Ok(0.0);
+    }
+    let budget = budget()?;
+    let mut term = volas_numeric::quotient::QuotientSum::default();
+    add_money_flow_quotient_in(&mut term, location, high, low, volume, budget)
+        .and_then(|()| term.try_total_in(budget))
+        .map_err(|_| volas_core::VolasError::Memory("cannot reserve money flow recovery".into()))
+}
+
+pub(super) fn exact_flow_location(high: f64, low: f64, close: f64) -> volas_numeric::wide::WideSum {
     use volas_numeric::wide::{Wide, WideSum};
     let mut location = WideSum::from_wide(Wide::new(close, 1));
     location.add_f64(-high);
@@ -317,6 +341,18 @@ pub(super) fn add_money_flow_quotient(
     let mut range = WideSum::of(high);
     range.add_f64(-low);
     sum.add_weighted_sum_ratio(location, range, Wide::of(volume));
+}
+
+pub(super) fn add_money_flow_quotient_in(
+    sum: &mut volas_numeric::quotient::QuotientSum,
+    location: volas_numeric::wide::WideSum, high: f64, low: f64, volume: f64,
+    budget: &volas_numeric::SpillBudget,
+) -> Result<(), volas_numeric::SpillExhausted> {
+    use volas_numeric::wide::{Wide, WideSum};
+    // The range and location together contain at most five input words.
+    let mut range = WideSum::of(high);
+    range.add_f64(-low);
+    sum.try_add_weighted_sum_ratio_in(location, range, Wide::of(volume), budget)
 }
 
 /// Chaikin Accumulation/Distribution line (TA-Lib AD): the running total of each
