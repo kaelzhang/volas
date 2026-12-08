@@ -334,8 +334,9 @@ def test_ordinary_inputs_keep_their_columns():
     assert masked.isna().to_list() == [False, True]
     assert volas.DataFrame({"a": np.array([1, 2], "i2")})["a"].to_list() == [1, 2]
     assert volas.DataFrame({"a": np.array([1.5, None], object)})["a"].isna().to_list() == [False, True]
-    with pytest.raises(TypeError, match="^NumPy byte-string and void values hold bytes, and bytes have no volas dtype$"):
+    with pytest.raises(TypeError) as refused:
         volas.DataFrame({"a": np.ma.array(np.zeros(2, "f8,f8"))})
+    assert str(refused.value) == "NumPy byte-string and void values hold bytes, and bytes have no volas dtype"
 
 
 def test_a_zero_stride_array_past_the_host_is_never_materialized_by_overcommit():

@@ -16,7 +16,7 @@ use volas_core::{Column, DType, DataFrame, Index, MemoryBudget, Tz};
 
 use crate::array_like::NumpyKind;
 use crate::coerce::{expect_list, plain_ndarray_to_column, CoerceDepth};
-use crate::frame_budget::materialize_plans;
+use crate::frame_budget::{materialize_plans, note_column_declaration_error};
 use crate::frame_input::{
     check_column_dtype, check_index_dtype, declared as input_declared, object_array_bytes, object_values,
     ColumnBudget, ColumnPlan, Layout, PlannedSource,
@@ -48,17 +48,22 @@ pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>) -> PyRes
         let c = c?;
         let name = c.str()?.to_string();
         if !seen.insert(name.clone()) {
-            return Err(PyValueError::new_err(format!(
+            let error = PyValueError::new_err(format!(
                 "duplicate column name {name:?} after stringification"
-            )));
+            ));
+            note_column_declaration_error(py, &error, Some(&name));
+            return Err(error);
         }
         labels.push((c, name));
     }
     let is_frame = pdf.is_instance(&pd.getattr("DataFrame")?)?;
     if is_frame {
-        for dtype in crate::sequence::sequence_iter(&pdf.getattr("dtypes")?)? {
-            let materializes = declared_dtype(&ctx, &dtype?)?;
-            check_column_dtype(materializes, None)?;
+        for (pos, dtype) in crate::sequence::sequence_iter(&pdf.getattr("dtypes")?)?.enumerate() {
+            dtype.and_then(|dtype| declared_dtype(&ctx, &dtype))
+                .and_then(|materializes| check_column_dtype(materializes, None))
+                .inspect_err(|error| {
+                    note_column_declaration_error(py, error, labels.get(pos).map(|(_, name)| name.as_str()));
+                })?;
         }
     }
     let mut names = Vec::with_capacity(labels.len());
@@ -68,8 +73,9 @@ pub(crate) fn frame_from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>) -> PyRes
         names.push(name);
     }
     if !is_frame {
-        for s in &series {
-            check_column_dtype(input_declared(s)?, None)?;
+        for (s, name) in series.iter().zip(&names) {
+            input_declared(s).and_then(|materializes| check_column_dtype(materializes, None))
+                .inspect_err(|error| note_column_declaration_error(py, error, Some(name)))?;
         }
     }
     let col_plans = series.iter().map(|s| PandasColumnPlan::inspect(&ctx, s, false)).collect::<PyResult<Vec<_>>>()?;
@@ -273,6 +279,14 @@ fn pandas_array<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     Ok(obj.getattr_opt("array")?.unwrap_or_else(|| obj.clone()))
 }
 
+fn checked_pandas_array<'py>(obj: &Bound<'py, PyAny>, planned: &Bound<'py, PyType>) -> PyResult<Bound<'py, PyAny>> {
+    let array = pandas_array(obj)?;
+    if !array.get_type().is(planned) {
+        return Err(PyValueError::new_err("pandas backing array changed type after admission"));
+    }
+    Ok(array)
+}
+
 /// Single plan for one `pandas.Series`, non-Range `pandas.Index` or pandas array:
 /// inspected once, admitted before any expansion (`isna()`, `to_numpy()`, `tolist()`),
 /// and materialized directly along the planned branch, the object and every
@@ -430,12 +444,12 @@ impl<'py> PandasColumnPlan<'py> {
                     None
                 };
                 if let Some((out, layout)) = nullable {
-                    let retained = nullable_bytes(out, len);
-                    // A compatible object or a Series subclass may supply its own
+                    // A compatible object or a Series or Index subclass may supply its own
                     // public missing mask and must see its conversion callbacks.
                     let ty = obj.get_type();
                     let public_mask = !is_pandas_input(&ctx.pd, obj)?
-                        || (obj.is_instance(&ctx.series_cls)? && !ty.is(&ctx.series_cls));
+                        || (obj.is_instance(&ctx.series_cls)? && !ty.is(&ctx.series_cls))
+                        || (obj.is_instance(&ctx.index_cls)? && !ty.is(&ctx.index_cls));
                     let direct = match layout {
                         Some(layout) if !public_mask => Self::direct_masked(ctx, obj, out, layout)?,
                         None if !public_mask && out == DType::Utf8 => {
@@ -448,6 +462,13 @@ impl<'py> PandasColumnPlan<'py> {
                                 .then_some(PandasRead::DirectText { array_type })
                         }
                         _ => None,
+                    };
+                    // Native masks are borrowed. The reader charges a validity bitmap
+                    // against the frame's remaining bytes only when it has missing rows.
+                    let retained = if matches!(direct, Some(PandasRead::DirectMasked { .. })) {
+                        fixed_bytes(out, len, false)
+                    } else {
+                        nullable_bytes(out, len)
                     };
                     let (peak, read) = direct.map_or_else(
                         || {
@@ -602,28 +623,19 @@ impl ColumnPlan for PandasColumnPlan<'_> {
             }
             PandasRead::Datetime => crate::coerce::datetime_array_like_column(&self.obj, planned),
             PandasRead::DirectMasked { array_type, dtype, layout } => {
-                let array = pandas_array(&self.obj)?;
-                if array.get_type().is(&array_type) {
-                    if let Some(column) = read_masked(&array, &self.obj, &contract, dtype, layout, max_bytes)? {
-                        return Ok(column);
-                    }
-                }
-                public_nullable_column(&self.obj, dtype, contract, false, max_bytes)
+                let array = checked_pandas_array(&self.obj, &array_type)?;
+                read_masked(&array, &self.obj, &contract, dtype, layout, max_bytes)
             }
             PandasRead::DirectText { array_type } => {
-                let array = pandas_array(&self.obj)?;
-                if array.get_type().is(&array_type) {
-                    if let Some(cells) = string_cells(&array, contract.rows())? {
-                        contract.check_rows(declared_cells(&self.obj)?.unwrap_or(0))?;
-                        let cells = cells.cast::<numpy::PyArray1<Py<PyAny>>>()?;
-                        let py = self.obj.py();
-                        let read = || (0..contract.rows()).map_while(|i| {
-                            cells.get_owned([i]).map(|cell| cell.into_bound(py))
-                        });
-                        return crate::sequence::declared_column(read, contract.rows(), DType::Utf8, planned);
-                    }
-                }
-                public_nullable_column(&self.obj, DType::Utf8, contract, false, max_bytes)
+                let array = checked_pandas_array(&self.obj, &array_type)?;
+                let cells = string_cells(&array, contract.rows())?;
+                contract.check_rows(declared_cells(&self.obj)?.unwrap_or(0))?;
+                let cells = cells.cast::<numpy::PyArray1<Py<PyAny>>>()?;
+                let py = self.obj.py();
+                let read = || (0..contract.rows()).map_while(|i| {
+                    cells.get_owned([i]).map(|cell| cell.into_bound(py))
+                });
+                crate::sequence::declared_column(read, contract.rows(), DType::Utf8, planned)
             }
             PandasRead::PublicList { dtype, public_mask, .. } => {
                 public_nullable_column(&self.obj, dtype, contract, public_mask, max_bytes)

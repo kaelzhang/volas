@@ -26,16 +26,19 @@ pub(crate) fn fixed_bytes(dtype: DType, rows: usize, nullable: bool) -> u128 {
     BufferKind::FixedColumn { dtype, rows, spare: 0, validity }.bytes()
 }
 
-/// Copy the checked backing of a native nullable array. Missing attributes allow
-/// the caller to admit a public fallback. Present buffers must match the plan.
+/// Copy the checked backing of a native nullable array. Its buffers must exist
+/// and match the plan.
 pub(crate) fn read_masked(
     arr: &Bound<'_, PyAny>, obj: &Bound<'_, PyAny>, contract: &PlannedSource<'_>,
     dtype: DType, layout: (NumpyKind, usize), max_bytes: u64,
-) -> PyResult<Option<Column>> {
-    let Some(data) = arr.getattr_opt("_data")? else { return Ok(None) };
-    let data = data.cast_into::<PyUntypedArray>()?;
-    let Some(mask) = arr.getattr_opt("_mask")? else { return Ok(None) };
-    let mask = mask.cast_into::<PyUntypedArray>()?;
+) -> PyResult<Column> {
+    let backing = |name: &str| -> PyResult<Bound<'_, PyUntypedArray>> {
+        Ok(arr.getattr_opt(name)?
+            .ok_or_else(|| PyValueError::new_err(format!("{PANDAS_MASKED} is missing its {name} buffer")))?
+            .cast_into::<PyUntypedArray>()?)
+    };
+    let data = backing("_data")?;
+    let mask = backing("_mask")?;
     let pair = MaskedPair::admit_declared(PANDAS_MASKED, data.clone(), mask.clone(), None)?;
     let descr = data.dtype();
     if pair.output_dtype() != dtype || (NumpyKind::of_dtype(&descr), descr.itemsize()) != layout {
@@ -56,7 +59,7 @@ pub(crate) fn read_masked(
     if with_bitmap > budget.limit() && has_missing(&mask)? {
         budget.check_transient(rows, with_bitmap, "column values").map_err(pyerr)?;
     }
-    pair.read().map(Some)
+    pair.read()
 }
 
 fn check_stride(array: &Bound<'_, PyUntypedArray>) -> PyResult<()> {
@@ -77,14 +80,16 @@ fn has_missing(mask: &Bound<'_, PyUntypedArray>) -> PyResult<bool> {
     Ok((0..mask.len()).any(|i| unsafe { *data.offset(i as isize * stride) != 0 }))
 }
 
-/// The cells a pandas `string[python]` array `arr` keeps privately — its 1-D `object`
-/// NumPy values of the `rows` it was planned at — or `None` for another string array,
-/// whose text exists only through its public conversion.
-pub(crate) fn string_cells<'py>(arr: &Bound<'py, PyAny>, rows: usize) -> PyResult<Option<Bound<'py, PyUntypedArray>>> {
-    Ok(arr
+/// The checked cells of a pandas `string[python]` array: a 1-D object array of
+/// the planned length.
+pub(crate) fn string_cells<'py>(arr: &Bound<'py, PyAny>, rows: usize) -> PyResult<Bound<'py, PyUntypedArray>> {
+    let cells = arr
         .getattr_opt("_ndarray")?
-        .and_then(|cells| cells.cast_into::<PyUntypedArray>().ok())
-        .filter(|cells| {
-            cells.ndim() == 1 && NumpyKind::of_dtype(&cells.dtype()) == NumpyKind::Object && cells.len() == rows
-        }))
+        .ok_or_else(|| PyValueError::new_err("pandas StringArray is missing its _ndarray buffer"))?;
+    let invalid = || PyValueError::new_err("pandas StringArray backing must be a 1-D object array of the admitted length");
+    let cells = cells.cast_into::<PyUntypedArray>().map_err(|_| invalid())?;
+    if cells.ndim() != 1 || NumpyKind::of_dtype(&cells.dtype()) != NumpyKind::Object || cells.len() != rows {
+        return Err(invalid());
+    }
+    Ok(cells)
 }

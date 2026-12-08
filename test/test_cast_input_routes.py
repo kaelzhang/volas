@@ -1,6 +1,8 @@
 """Observe declared cast refusal and the exact input-plus-output budget."""
 
 import numpy as np
+import pandas as pd
+import pytest
 import volas
 
 from test.host_cap import run_capped
@@ -32,7 +34,7 @@ def test_declared_ingest_error_precedes_sibling_reads(host_cap_library):
             volas.DataFrame({"sibling": sibling, "flags": flags}, dtype="datetime64[s]")
         except TypeError as error:
             assert str(error) == "cannot read a bool column as an epoch timestamp (need int64 / float64)", str(error)
-            assert error.__notes__ == ['column "flags"']
+            assert error.__notes__ == ["column 'flags'"]
         else:
             raise AssertionError("a declared boolean epoch was accepted")
         assert (sibling.length_reads, sibling.value_reads) == (0, 0)
@@ -57,6 +59,60 @@ def test_declared_ingest_error_precedes_sibling_reads(host_cap_library):
     assert not killed, (peak, stdout, stderr)
     assert code == 0, (stdout, stderr)
     assert "declared dtype checked before sibling reads" in stdout
+
+
+@pytest.mark.parametrize("prefix", [{}, {"accepted": np.array([1], dtype="int64")}], ids=["single", "multiple"])
+def test_a_declared_cast_error_names_the_column_using_python_repr(prefix):
+    name = "flag's\x01\n"
+    with pytest.raises(TypeError) as refused:
+        volas.DataFrame({**prefix, name: np.array([True])}, dtype="datetime64[s]")
+    assert str(refused.value) == "cannot read a bool column as an epoch timestamp (need int64 / float64)"
+    assert refused.value.__notes__ == [f"column {name!r}"]
+
+
+@pytest.mark.parametrize("source", ["dict", "pandas", "pandas-compatible"])
+def test_an_unsupported_column_declaration_names_the_spelled_column(source):
+    label = ("bad\x01", 3)
+    name = str(label)
+    data = np.array([1j])
+
+    class CompatibleFrame:
+        columns = [label]
+        index = pd.RangeIndex(1)
+
+        def __getitem__(self, key):
+            assert key == label
+            return pd.Series(data)
+
+    with pytest.raises(TypeError) as refused:
+        if source == "dict":
+            volas.DataFrame({"accepted": [1], name: data})
+        elif source == "pandas":
+            volas.DataFrame.from_pandas(pd.DataFrame({"accepted": [1], label: data}))
+        else:
+            volas.DataFrame.from_pandas(CompatibleFrame())
+    assert str(refused.value) == "complex values have no volas dtype; take .real / .imag / abs() explicitly"
+    assert refused.value.__notes__ == [f"column {name!r}"]
+
+
+@pytest.mark.parametrize("source", ["dict", "pandas"])
+def test_an_error_reading_a_column_dtype_carries_the_column_note(source):
+    column = pd.Series(pd.arrays.IntervalArray.from_tuples([(0, 1)]))
+    with pytest.raises(TypeError) as refused:
+        if source == "dict":
+            volas.DataFrame({"interval": column})
+        else:
+            volas.DataFrame.from_pandas(pd.DataFrame({"interval": column}))
+    assert str(refused.value) == "column values must be a 1-D numeric array, a list of numbers, or a list of strings"
+    assert refused.value.__notes__ == ["column 'interval'"]
+
+
+def test_a_duplicate_pandas_column_declaration_names_the_stringified_label():
+    frame = pd.DataFrame([[1, 2]], columns=[1, "1"])
+    with pytest.raises(ValueError) as refused:
+        volas.DataFrame.from_pandas(frame)
+    assert str(refused.value) == 'duplicate column name "1" after stringification'
+    assert refused.value.__notes__ == ["column '1'"]
 
 
 def test_numeric_ingest_admits_the_exact_column_layout(host_cap_library):
