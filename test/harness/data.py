@@ -13,13 +13,14 @@ from dataclasses import dataclass
 import numpy as np
 from hypothesis import strategies as st
 
+from .inventory import PERIOD_COLUMN, fixture_periods
+
 OHLC = ('open', 'high', 'low', 'close')
 NS = 1_000_000_000
 # A Sunday-morning US DST start (2026-03-08 07:00 UTC = 02:00 EST -> 03:00 EDT) and a
 # plain Monday; aware frames are generated around both.
 EPOCHS = (1_772_953_200 * NS, 1_767_571_200 * NS)
 TIMEZONES = (None, 'UTC', 'Asia/Shanghai', 'America/New_York')
-PERIOD_COLUMN = ('periods', 'float64')
 
 
 @dataclass(frozen=True)
@@ -108,7 +109,7 @@ def make_rows(schema: Schema, regime: tuple[str, int], n: int, prev_close: float
         for k in OHLC:
             cols[k] = cols[k] / base * 1e-6
     if PERIOD_COLUMN in schema.extras:
-        cols['periods'] = 2 + (seed + np.arange(n)) % 7
+        cols[PERIOD_COLUMN[0]] = fixture_periods(n, seed)
     rows = []
     for i in range(n):
         row = {k: float(cols[k][i]) for k in cols}
