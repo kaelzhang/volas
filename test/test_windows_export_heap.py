@@ -5,7 +5,6 @@ overhead. Each band records its inclusive request limits and measurements
 from the named runtime, allocator route and source.
 """
 
-import csv
 import ctypes
 import platform
 import struct
@@ -16,25 +15,18 @@ from pathlib import Path
 import pytest
 
 from volas import DataFrame
+from test.windows_heap_calibration import METADATA, UNCALIBRATED, load_heap_calibration
 
 
 FIXTURE = Path(__file__).with_name('fixtures') / 'windows_export_heap.tsv'
-METADATA = ('runtime', 'abi', 'allocator', 'route', 'method', 'source')
-NUMBERS = ('header', 'bucket', 'first_request', 'last_request', 'request', 'measured', 'expected')
 
 
 @pytest.fixture(scope='module')
 def heap_calibration():
-    with FIXTURE.open(encoding='utf-8', newline='') as source:
-        reader = csv.DictReader(source, delimiter='\t')
-        assert tuple(reader.fieldnames or ()) == METADATA + NUMBERS
-        rows = list(reader)
+    rows = load_heap_calibration(FIXTURE.read_text(encoding='utf-8'))
     if not rows:
-        pytest.skip('independent Windows x64 heap measurements are unavailable')
-    for row in rows:
-        assert all(row.get(field, '').strip() for field in METADATA), row
-        assert row['abi'] == 'windows-x86_64', row
-    return [dict(row, **{field: int(row[field]) for field in NUMBERS}) for row in rows]
+        pytest.skip(UNCALIBRATED)
+    return rows
 
 
 def test_windows_heap_fixture_covers_calibrated_bands(heap_calibration):

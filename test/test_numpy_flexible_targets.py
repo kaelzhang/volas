@@ -7,7 +7,7 @@ import json
 import numpy as np
 import pytest
 
-from test.export_peak_measurement import interval_child_env, required_interval_peak
+from test.export_peak_measurement import required_interval_peak
 from test.host_cap import run_capped
 from volas import DataFrame
 
@@ -61,7 +61,7 @@ for name, operation, char_bytes in operations:
 
 
 def test_flexible_targets_refuse_before_a_trial_conversion(host_cap_library):
-    rc, stdout, stderr, peak_rss, killed = run_capped(_BODY, host_cap_library, env_overrides=interval_child_env())
+    rc, stdout, stderr, peak_rss, killed = run_capped(_BODY, host_cap_library, measure_peak=True)
     assert not killed and rc == 0, (rc, stdout, stderr, peak_rss)
     assert peak_rss < RSS_LIMIT_BYTES, peak_rss
     results = [json.loads(line[len(MARKER):]) for line in stdout.splitlines() if line.startswith(MARKER)]

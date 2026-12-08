@@ -12,38 +12,18 @@ memory-pressure count, which includes compressed pages), on Linux ``VmHWM``
 after its reset. Every input lives in anonymous memory the child owns.
 """
 
-import os
+import json
 import re
-import subprocess
 import sys
 import textwrap
 
 import pytest
 
-from .export_peak_measurement import child_prelude, interval_child_env
+from .export_peak_measurement import required_interval_peak, run_child, run_measuring_child
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="needs an anonymous read-only mmap")
 
 ROWS = 2_000_000
-
-# The interval measurement each child runs: begin the interval right before
-# the measured statement, read the peak while its result is alive. A platform
-# with no resettable peak prints UNMEASURED and its case is skipped.
-PEAK = child_prelude() + """
-def begin():
-    try:
-        return begin_interval()
-    except OSError as error:
-        print("UNMEASURED", error)
-        raise SystemExit(0)
-"""
-
-
-def _measured(out: str) -> str:
-    """The child's output, or a skip of an unmeasured platform configuration."""
-    if out.startswith("UNMEASURED"):
-        pytest.skip(f"unmeasured platform configuration: {out.strip()}")
-    return out
 
 # The arrow type of each input and the statements that build its ROWS values in
 # place (no temporary array raises the peak before the measured operation). The
@@ -114,16 +94,6 @@ def within_plan(peak: float, plan: float) -> bool:
     return peak <= plan * 1.01 and plan <= peak * 1.10
 
 
-def _run(code: str, flags: tuple[str, ...] = (), env: dict[str, str] | None = None) -> str:
-    """Run ``code`` in a fresh interpreter started with ``flags`` and ``env`` added."""
-    result = subprocess.run(
-        [sys.executable, *flags, "-c", code], capture_output=True, text=True, timeout=600,
-        env={**os.environ, **(env or {})},
-    )
-    assert result.returncode == 0, result.stderr[-2000:]
-    return result.stdout
-
-
 def _planned_bytes_per_row(kind: str, operation: str, host_cap_library=None) -> float:
     arrow_type, _ = INPUTS[kind]
     body = textwrap.dedent(f"""
@@ -148,7 +118,7 @@ def _planned_bytes_per_row(kind: str, operation: str, host_cap_library=None) -> 
         assert code == 0 and not killed, (code, stdout, stderr, peak)
         out = stdout.splitlines()[0]
     else:
-        out = _run(body)
+        out = run_child(body)
     rows, message = out.split(" ", 1)
     planned = re.search(r": (\d+) bytes exceed the host's physical memory", message)
     assert planned, message
@@ -165,17 +135,17 @@ def _input_setup(kind: str) -> str:
 
 
 def _peak_bytes(kind: str, operation: str) -> int:
-    out = _run(PEAK + textwrap.dedent(f"""
-        import gc, numpy as np, pyarrow as pa, volas
+    out = run_measuring_child(textwrap.dedent(f"""
+        import gc, json, numpy as np, pyarrow as pa, volas
         {_input_setup(kind)}
         s.iloc[0:2].to_list()
         gc.collect()
         gc.disable()
-        base = begin()
-        out = {operation}
-        print(interval_peak_bytes(base))
-    """), env=interval_child_env())
-    return int(_measured(out))
+        with measure_interval() as measurement:
+            out = {operation}
+        print(json.dumps(measurement))
+    """))
+    return required_interval_peak(json.loads(out.splitlines()[-1]))
 
 
 @pytest.mark.parametrize(("kind", "operation"), CASES)
@@ -216,19 +186,19 @@ def _export_plan_and_peak(
     or frame ``setup`` (one line) builds, in an interpreter started with
     ``flags`` and ``env``."""
     owner, name, statement = OBJECT_EXPORTS[export]
-    out = _run(PEAK + textwrap.dedent(f"""
-        import gc, numpy as np, pyarrow as pa, volas
+    out = run_measuring_child(textwrap.dedent(f"""
+        import gc, json, numpy as np, pyarrow as pa, volas
         {setup}
         plan = {owner}._export_plan({name!r})
         s.iloc[0:2].to_list()
         gc.collect()
         gc.disable()
-        base = begin()
-        out = {statement}
-        print(plan, interval_peak_bytes(base))
-    """), flags, interval_child_env(env))
-    plan, peak = _measured(out).split()
-    return int(plan), int(peak)
+        with measure_interval() as measurement:
+            out = {statement}
+        print(json.dumps({{"plan": plan, **measurement}}))
+    """), flags, env)
+    result = json.loads(out.splitlines()[-1])
+    return result["plan"], required_interval_peak(result)
 
 
 @pytest.fixture(scope="module")
@@ -242,7 +212,7 @@ def arrow_column(tmp_path_factory):
     def make(name: str, rows: int, cell: str) -> str:
         if name not in files:
             path = tmp_path_factory.mktemp("columns") / f"{len(files)}.arrow"
-            _run(textwrap.dedent(f"""
+            run_child(textwrap.dedent(f"""
                 import pyarrow as pa
                 table = pa.table({{"x": pa.array([{cell} for i in range({rows})])}})
                 with pa.OSFile({str(path)!r}, "wb") as sink, pa.ipc.new_file(sink, table.schema) as writer:
@@ -370,7 +340,7 @@ def test_to_dict_plans_its_table_growth():
     # and label object (each as a real export of the same objects measures it)
     # and the final table, never more than every table up to the final one
     # (whose sizes at least halve going back, so they total under two final ones).
-    rows_past = int(_run(textwrap.dedent("""
+    rows_past = int(run_child(textwrap.dedent("""
         import os
         print((os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")) // 8 + 1)
     """)))
