@@ -305,11 +305,6 @@ fn infer_column(cells: StrBuffer, na: &HashSet<String>) -> Result<Column> {
 }
 
 #[cfg(test)]
-fn float_token(t: &str, _scratch: &mut String) -> Option<f64> {
-    inference::parse_float(t)
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
@@ -442,8 +437,8 @@ mod tests {
         // a `nan` spelling that is not an NA token is text
         let na: HashSet<String> = HashSet::new();
         assert!(matches!(infer_column(["1", "nan"].into_iter().collect(), &na).unwrap().view(), ColumnView::Str(..)));
-        assert_eq!(float_token("-", &mut String::new()), None);
-        assert_eq!(float_token("1e3", &mut String::new()), Some(1000.0));
+        assert_eq!(inference::parse_float("-"), None);
+        assert_eq!(inference::parse_float("1e3"), Some(1000.0));
     }
 
     #[test]
