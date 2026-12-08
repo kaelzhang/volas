@@ -60,8 +60,9 @@ masked scalar raises `TypeError`. A masked position or positional slice bound
 raises `TypeError` and an integer or datetime label or instant raises `ValueError`.
 NumPy can hand the hidden value to `__index__` / `__float__`.
 
-NaT scalars raise `TypeError` in arithmetic and logical operations with
-non-datetime columns. Floating NaN does not supply dtype evidence when a list
+NaT scalars raise `TypeError` in arithmetic and bitwise operations with
+non-datetime columns. See [Series bitwise operators](../docs/series-api.md#bitwise-operators).
+Floating NaN does not supply dtype evidence when a list
 contains datetime values or a NaT scalar. A list of only floating NaNs is still
 floating-point. Datetime cell text recognizes `NaT` without regard to case.
 `isin` treats all missing probes as one missing value and matches bool with
