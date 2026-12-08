@@ -76,14 +76,22 @@ impl Scalar {
     }
 }
 
-/// The bitwise output dtype used by both admission and execution.
-pub(super) fn bitwise_output(lhs: DType, rhs: Option<DType>) -> Result<DType> {
-    use DType::{Bool, I32, I64};
-    match (lhs, rhs.unwrap_or(lhs)) {
-        (Bool, Bool | I32 | I64) | (I32 | I64, Bool) => Ok(Bool),
-        (I32, I32) => Ok(I32),
-        (I64, I32 | I64) | (I32, I64) => Ok(I64),
-        _ => Err(VolasError::DType("bitwise operands require boolean or integer dtype".into())),
+impl DType {
+    /// The bitwise output dtype shared by operand admission, pricing and
+    /// execution. A unary operation or untyped missing scalar passes `None`.
+    pub fn bitwise_output(self, rhs: Option<Self>) -> Result<Self> {
+        use DType::{Bool, I32, I64};
+        match (self, rhs.unwrap_or(self)) {
+            (Bool, Bool) => Ok(Bool),
+            (I32, I32) => Ok(I32),
+            (I64, I32 | I64) | (I32, I64) => Ok(I64),
+            (Bool, I32 | I64) | (I32 | I64, Bool) => Err(VolasError::DType(
+                "cannot mix boolean and integer bitwise operands. To combine them, convert explicitly \
+                 with ints.astype(\"bool\") for truth or flags.astype(\"int32\") / flags.astype(\"int64\") \
+                 for bit operations".into(),
+            )),
+            _ => Err(VolasError::DType("bitwise operands require boolean or integer dtype".into())),
+        }
     }
 }
 
@@ -266,7 +274,7 @@ impl Column {
 
     /// Check the dtype used by bitwise operations and single-cell truth.
     pub fn require_bitwise_dtype(&self) -> Result<()> {
-        bitwise_output(self.dtype(), None).map(|_| ())
+        self.dtype().bitwise_output(None).map(|_| ())
     }
 
     /// Apply the bitwise operation inside its admitted output plan.

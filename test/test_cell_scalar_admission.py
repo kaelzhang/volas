@@ -360,12 +360,13 @@ def test_comparison_rejects_scalars_of_an_incompatible_kind():
         operator.eq(DataFrame({"x": [1]})["x"], object())
 
 
-def test_scalar_logic_preserves_kleene_missing_and_numeric_truth():
+def test_scalar_logic_preserves_kleene_missing_and_rejects_integer_mixing():
     s = DataFrame({"x": [True, False]})["x"]
     assert (s & None).to_list() == [NA, False]
     with pytest.raises(TypeError, match="bitwise operands require boolean or integer dtype"):
         s & np.float32(1)
-    assert (s & np.int32(1)).to_list() == [True, False]
+    with pytest.raises(TypeError, match="convert explicitly"):
+        s & np.int32(1)
     with pytest.raises(TypeError, match="unsupported operand for a Series logical op"):
         s & object()
 

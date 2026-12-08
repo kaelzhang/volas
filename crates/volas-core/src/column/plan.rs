@@ -241,9 +241,8 @@ pub fn plan_column_op(col: &Column, op: ColumnOp) -> ColumnOpAction {
             persistent: fixed_dense(DType::Bool, n),
             transient: 0,
         },
-        // Values plus validity from optional cells, through one presence flag per row,
-        // in the dtype the bitwise rule gives the operands; operands it refuses raise
-        // before anything is allocated.
+        // Price values and validity in the admitted dtype, with one scratch
+        // presence flag per row. Refused pairs have no result to price.
         ColumnOp::Logical { rhs } => logical_output(dtype, rhs, n),
         ColumnOp::WindowAgg(kind) => match kind {
             WindowOutputKind::F64 => ColumnOpAction::Materialize {
@@ -297,8 +296,11 @@ fn plan_replace(col: &Column, matched: usize, payload: u128, missing: bool) -> C
 /// The output of a bitwise operation of a `dtype` column with an operand of dtype
 /// `rhs`: the bitwise dtype rule's dtype, nullable, beside one presence flag per row.
 fn logical_output(dtype: DType, rhs: Option<DType>, n: usize) -> ColumnOpAction {
-    match super::ops::bitwise_output(dtype, rhs) {
-        Ok(out) => ColumnOpAction::Materialize { persistent: fixed_maybe_masked(out, n, true), transient: n as u128 },
+    match dtype.bitwise_output(rhs) {
+        Ok(out) => ColumnOpAction::Materialize {
+            persistent: fixed_maybe_masked(out, n, true),
+            transient: n as u128,
+        },
         Err(_) => ColumnOpAction::ZeroCopy,
     }
 }

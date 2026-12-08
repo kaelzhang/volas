@@ -69,6 +69,19 @@ Commit `df389c3` (`fix(python)!`).
   requested dtype is a float or object dtype; `to_pandas()` keeps `pd.NA`.
 - To do: pass `na_value=` (for example `na_value=False`) or `dtype='float64'` / `'object'`.
 
+### Series bitwise operators require explicit casts for mixed dtypes
+
+- Before, `&`, `|` and `^` used integer truth values when paired with a
+  boolean. An `int32` Series paired with a Python `int` produced `int64`.
+- Now, a boolean paired with an integer raises `TypeError` in either operand
+  order. An `int32` Series paired with a Python `int` stays `int32` and raises
+  `OverflowError` if the scalar is out of range. NumPy integer scalars follow
+  the same width rules as integer columns.
+- For truth, use `flags & ints.astype("bool")`. For integer bit operations,
+  use `flags.astype("int32") & ints` or `flags.astype("int64") & ints`.
+  For a mask outside the `int32` range, cast the Series to `int64` first.
+  See [Series bitwise operators](series-api.md#bitwise-operators).
+
 ### Choose when to copy imported data
 
 - Before: `from_arrow` borrowed compatible buffers and had no `copy` argument.

@@ -6,7 +6,6 @@ use volas_core::column::selection::{Keep, Replacement, Selection, selection_peak
 use volas_core::materialization::MemoryBudget;
 use std::sync::Arc;
 
-use numpy::PyArrayDescrMethods;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PySlice, PyString};
@@ -488,44 +487,6 @@ pub(crate) fn select_output_bytes(
     }
 }
 
-/// An integer or boolean scalar becomes one typed cell for a bitwise operation.
-fn bitwise_cell(other: &Bound<'_, PyAny>, lhs: &Column) -> PyResult<Column> {
-    lhs.require_bitwise_dtype().map_err(pyerr)?;
-    let scalar = CellScalar::of(other)?;
-    let dtype_error = || PyTypeError::new_err("bitwise operands require boolean or integer dtype");
-    if scalar.is_text() || scalar.is_instant() {
-        return Err(dtype_error());
-    }
-    if let Some(flag) = scalar.bool_value() {
-        return Ok(Column::bool(vec![flag]));
-    }
-    let value = scalar.value();
-    if let Some(integer) = crate::convert::index_integer(value)? {
-        use crate::array_like::{NumpyKind, numpy_dtype};
-        if numpy_dtype(value)?.is_some_and(|dtype| {
-            NumpyKind::of_dtype(&dtype) == NumpyKind::Signed && dtype.itemsize() == 4
-        }) {
-            return Ok(Column::i32(vec![integer.extract::<i32>()?]));
-        }
-        return match integer.extract::<i64>() {
-            Ok(integer) => Ok(Column::i64(vec![integer])),
-            // An arbitrarily large integer still supplies truth to a bool operand.
-            Err(_) if lhs.dtype() == DType::Bool => Ok(Column::bool(vec![integer.is_truthy()?])),
-            Err(err) => Err(err),
-        };
-    }
-    if scalar.is_na()? {
-        scalar.require_missing_operand_dtype(lhs.dtype())?;
-        // The core recognizes a missing float cell as untyped, keeping the
-        // other operand's dtype.
-        return Ok(Column::f64(vec![f64::NAN]));
-    }
-    if value.get_type().hasattr("__float__")? {
-        return Err(dtype_error());
-    }
-    Err(PyTypeError::new_err("unsupported operand for a Series logical op"))
-}
-
 /// Element-wise bitwise operations over aligned columns or a single scalar cell.
 pub(crate) fn series_logical(s: &Series, other: &Bound<'_, PyAny>, op: BoolOp) -> PyResult<PySeries> {
     let rhs = if let Some(o) = borrowed::<PySeries>(other)? {
@@ -534,7 +495,7 @@ pub(crate) fn series_logical(s: &Series, other: &Bound<'_, PyAny>, op: BoolOp) -
     } else if let Some(values) = array_operand(s, other)? {
         Rhs::Column(values)
     } else {
-        Rhs::Cell(bitwise_cell(other, s.data())?)
+        Rhs::Cell(CellScalar::bitwise_operand(other, s.dtype())?)
     };
     let operand = match &rhs {
         Rhs::Column(column) => Operand::Column(column),

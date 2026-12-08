@@ -1,7 +1,7 @@
 # Series API
 
 `df[col]` and `df[directive]` return a `Series` — a named 1-D column whose API is
-pandas-compatible: arithmetic / comparison / bitwise operators, `.sum()` /
+pandas-compatible: arithmetic / comparison operators, `.sum()` /
 `.mean()` / `.std()` / …, `.shift()` / `.diff()` / `.fillna()`, `.iloc` /
 `.loc`, `.to_numpy()` / `.to_list()`. See
 [the rest of the pandas-compatible API](pandas-compatibility.md#the-rest-of-the-pandas-compatible-api)
@@ -75,6 +75,30 @@ to address an integer label. Linear `series.interpolate()` fills interior
 gaps and leaves leading and trailing gaps missing. For pandas' default
 trailing fill, use `series.interpolate().ffill()`. See
 [Differences from pandas](https://github.com/kaelzhang/volas/blob/main/PANDAS-DIFFERENCES.md#at-a-glance).
+
+## Bitwise operators
+
+volas applies the same dtype rule to both operand orders for `&`, `|` and `^`,
+including Series, scalars, and arrays or lists. Two boolean operands use Kleene
+logic. Two integer operands use bitwise operations at the wider width and
+propagate missing values.
+
+Mixing a boolean and an integer raises `TypeError`. Use
+`flags & ints.astype("bool")` to test truth. The cast maps nonzero integers to
+`True`, zero to `False`, and preserves missing cells. Use
+`flags.astype("int32") & ints` or `flags.astype("int64") & ints` for integer
+bitwise operations.
+
+A Python `int` scalar uses the Series' integer width. With an `int32` Series,
+`s & 1` returns `int32` and `s & 2**31` raises `OverflowError`. A NumPy scalar
+or zero-dimensional array with dtype `int32` or `int64` retains that width for
+promotion.
+
+Unary `~` preserves the boolean or integer dtype and validity. Float, text and
+datetime columns and present scalars of those types raise `TypeError`. Untyped
+missing scalars such as `None`, floating `NaN` and `volas.NA` keep the Series
+dtype. In a boolean result, `False & volas.NA` is `False` and
+`True | volas.NA` is `True`.
 
 ## Floating-point sums and products
 

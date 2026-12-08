@@ -39,13 +39,22 @@ s.to_list()                       # to_numpy has NA caveats -> see its own secti
 s.iloc[...] / s.loc[...]
 s + s, s - 1, -s, ...             # elementwise arithmetic (an equal-length array / list pairs by position)
 s > 0, s == t, s != t, ...        # comparison -> bool Series
-s & t, s | t, ~s, s ^ t           # bitwise -> bool or integer Series
+s & t, s | t, ~s, s ^ t           # volas bitwise operators
 s.sum() / s.mean() / s.min() / s.max() / s.std(ddof=1) / s.var(ddof=1) / s.median()   # skip missing
 s.shift(n=1) / s.diff(n=1) / s.fillna(v) / s.ffill() / s.bfill()           # see Missing values: NA keeps the dtype
 s.isna() / s.notna() / s.dropna() / s.equals(t)
 ```
 
 For `np.asarray(df)` and `np.array(df)`, see the [NumPy export rules](interop.md#numpy-export-rules).
+
+### Series bitwise operators in volas
+
+For `&`, `|` and `^`, boolean pairs use Kleene logic and integer pairs use the
+wider width. A boolean paired with an integer raises `TypeError` in either
+operand order. Cast with `ints.astype("bool")` for truth or
+`flags.astype("int32")` / `flags.astype("int64")` for integer bit operations.
+A Python `int` scalar keeps the Series' integer width and raises
+`OverflowError` if it is out of range. See the [Series bitwise rules](series-api.md#bitwise-operators).
 
 ### Window operations (`rolling` / `expanding` / `ewm`) — compatibility only
 

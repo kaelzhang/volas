@@ -33,6 +33,11 @@ own type system.
 | `Series[int]` on an integer index | reads or writes by label | reads or writes by position. Use `s.loc[k]` for a label |
 | A `timedelta64` array as a column | a `timedelta64[ns]` column | raises `TypeError` — there is no timedelta dtype |
 
+In volas, Series `&`, `|` and `^` require an explicit cast when mixing booleans
+and integers. A Python `int` scalar uses the Series' integer width and raises
+`OverflowError` if it is out of range. See
+[Series bitwise operators](docs/series-api.md#bitwise-operators).
+
 ---
 
 ## 3. The differences in practice

@@ -27,11 +27,14 @@ def test_logical_with_a_missing_scalar_is_kleene(missing):
     assert (s ^ missing).to_list() == [NA, NA]
 
 
-def test_logical_with_missing_numeric_cells_is_kleene():
+def test_logical_with_missing_numeric_cells_requires_explicit_conversion():
     b = _s([True, True, False])
     with pytest.raises(TypeError, match=BITWISE_DTYPE_ERROR):
         b & _s([nan, 1.0, nan])
-    assert (b | _s([None, 0, None])).to_list() == [True, True, NA]
+    ints = _s([None, 0, None])
+    with pytest.raises(TypeError, match="convert explicitly"):
+        b | ints
+    assert (b | ints.astype("bool")).to_list() == [True, True, NA]
     inverted = ~_s([None, 1])
     assert inverted.dtype == "int64"
     assert inverted.to_list() == [NA, -2]

@@ -365,6 +365,15 @@ fn binary_operations_admit_their_plan_for_every_operand_shape() {
 }
 
 #[test]
+fn mixed_bool_and_integer_bitwise_operands_have_no_output_plan() {
+    let flags = Column::bool(vec![true]);
+    let ints = Column::i32(vec![2]);
+    for (left, right) in [(&flags, &ints), (&ints, &flags)] {
+        assert_eq!(plan_peak(left, ColumnOp::Logical { rhs: Some(right.dtype()) }), 0);
+    }
+}
+
+#[test]
 fn integer_floor_division_by_a_present_zero_admits_its_float_promotion() {
     let ints = Column::i64_from_options((0..ROWS).map(|i| (i != 3).then_some(i as i64 - 2000)));
     let zero = Column::i64(vec![0]);

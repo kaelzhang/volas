@@ -311,6 +311,48 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         self.numeric_cell("unsupported operand for a Series operation")
     }
 
+    /// The one-row operand of Series bitwise operations. A Python int is weak
+    /// against int32, and a NumPy integer carries its usual column width.
+    pub(crate) fn bitwise_operand(value: &'a Bound<'py, PyAny>, series_dtype: DType) -> PyResult<Column> {
+        series_dtype.bitwise_output(None).map_err(pyerr)?;
+        let scalar = Self::of(value)?;
+        let dtype_error = || PyTypeError::new_err("bitwise operands require boolean or integer dtype");
+        if scalar.is_text() || scalar.is_instant() {
+            return Err(dtype_error());
+        }
+        if let Some(flag) = scalar.bool_value() {
+            return Ok(Column::bool(vec![flag]));
+        }
+        let item = scalar.value();
+        if let Some(integer) = crate::convert::index_integer(item)? {
+            let dtype = if series_dtype == DType::I32 && value.is_instance_of::<PyInt>() {
+                DType::I32
+            } else {
+                numpy_bitwise_dtype(item)?.unwrap_or(DType::I64)
+            };
+            // Refuse a mixed pair before range checking the integer payload.
+            series_dtype.bitwise_output(Some(dtype)).map_err(pyerr)?;
+            return if dtype == DType::I32 {
+                Ok(Column::i32(vec![integer.extract::<i32>()?]))
+            } else {
+                Ok(Column::i64(vec![integer.extract::<i64>()?]))
+            };
+        }
+        if scalar.is_na()? {
+            scalar.require_missing_operand_dtype(series_dtype)?;
+            // A masked bool or integer array still has its stored dtype. The
+            // core recognizes a missing float cell as untyped.
+            return match numpy_bitwise_dtype(value)? {
+                Some(dtype) => Column::na_of(dtype, 1).map_err(pyerr),
+                None => Ok(Column::f64(vec![f64::NAN])),
+            };
+        }
+        if item.get_type().hasattr("__float__")? {
+            return Err(dtype_error());
+        }
+        Err(PyTypeError::new_err("unsupported operand for a Series logical op"))
+    }
+
     /// A non-missing, non-bool numeric scalar as one cell, preserving NumPy
     /// `int32` / `float32` width and rejecting inexact integers past `i64`.
     /// Shared by Series arithmetic and numeric comparisons.
@@ -509,6 +551,13 @@ fn reject_decimal(item: &Bound<'_, PyAny>) -> PyResult<()> {
         ));
     }
     Ok(())
+}
+
+fn numpy_bitwise_dtype(value: &Bound<'_, PyAny>) -> PyResult<Option<DType>> {
+    let dtype = crate::array_like::numpy_dtype(value)?.and_then(|dtype| {
+        crate::materializes::Materializes::numpy(NumpyKind::of_dtype(&dtype), dtype.itemsize()).dtype()
+    });
+    Ok(dtype.filter(|dtype| matches!(dtype, DType::Bool | DType::I32 | DType::I64)))
 }
 
 fn numpy_numeric_column(

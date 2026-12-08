@@ -193,7 +193,8 @@ def test_zero_dim_numeric_subclass_arithmetic_compare_logic_fill_and_replace(
         with pytest.raises(TypeError, match="^bitwise operands require boolean or integer dtype$"):
             flags & v
     else:
-        assert (flags & v).to_list() == [True, False]
+        with pytest.raises(TypeError, match="convert explicitly"):
+            flags & v
 
     # fillna / where / mask on Series and DataFrame
     with_hole = DataFrame({"x": [base_values[1], None]})

@@ -176,7 +176,7 @@ impl Column {
             Operand::Cell { cell, .. } if cell.dtype().is_float() && !cell.is_valid(0) => None,
             Operand::Cell { cell, .. } => Some(cell.dtype()),
         };
-        let output = super::ops::bitwise_output(self.dtype(), rhs_dtype)?;
+        let output = self.dtype().bitwise_output(rhs_dtype)?;
         self.admitted(ColumnOp::Logical { rhs: rhs_dtype }, budget, |col| col.logical_kernel(rhs, op, output))
     }
 
@@ -219,10 +219,11 @@ impl Column {
     }
 
     /// Bitwise `&` / `|` / `^`. Integer pairs propagate missing values and
-    /// preserve the wider dtype. When either dtype is bool, use Kleene logic:
-    /// false determines AND and true determines OR even against a missing value.
-    /// Other dtypes raise [`VolasError::DType`]. An untyped missing scalar keeps
-    /// the column dtype. Unequal lengths raise [`VolasError::Shape`].
+    /// preserve the wider dtype. Boolean pairs use Kleene logic. False determines
+    /// AND and true determines OR even against a missing value.
+    /// Mixing boolean and integer operands or using another dtype raises
+    /// [`VolasError::DType`]. An untyped missing scalar keeps the column dtype.
+    /// Unequal lengths raise [`VolasError::Shape`].
     pub fn logical<'a>(&self, rhs: impl Into<Operand<'a>>, op: BoolOp) -> Result<Column> {
         self.logical_in_budget(rhs.into(), op, &mut MemoryBudget::host_default())
     }

@@ -181,13 +181,18 @@ covers these differences in detail.
 
 ## A missing value has no truth value
 
-Series bitwise operators accept boolean and integer operands. Integer pairs
-use bitwise `&` / `|` / `^` at the wider width and propagate missing values.
-Unary `~` preserves width and validity. If either operand is boolean, the
-result is boolean and integer values contribute their nonzero truth value.
-Boolean operations use Kleene logic. For example, `True & volas.NA` is
-`volas.NA` and `False & volas.NA` is `False`. Missing scalars such as `None`,
-floating `NaN`, and `volas.NA` preserve the Series dtype.
+In volas, Series `&` / `|` / `^` raise `TypeError` for a boolean paired with
+an integer in either operand order. Cast integers with `ints.astype("bool")`
+for truth or booleans with `flags.astype("int32")` or `flags.astype("int64")`
+for integer bit operations.
+
+Boolean pairs use Kleene logic. For example, `True & volas.NA` is `volas.NA`
+and `False & volas.NA` is `False`. Integer pairs use the wider width and
+propagate missing values. A Python `int` scalar uses the Series' integer
+width and raises `OverflowError` if it is out of range. NumPy integer scalars
+follow the integer width rules. Unary `~` preserves width and validity.
+Untyped missing scalars such as `None`, floating `NaN` and `volas.NA`
+preserve the Series dtype. See the [Series bitwise rules](../docs/series-api.md#bitwise-operators).
 
 Float, text, and datetime columns and present scalars of those types raise
 `TypeError` in bitwise operations. A one-element Series can be converted to

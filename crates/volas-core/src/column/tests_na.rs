@@ -537,10 +537,12 @@ fn na_logical_kleene_and_not() {
     assert_na(&b.logical(&t, BoolOp::Xor).unwrap(), &[0.0, 1.0, f64::NAN]);
     // NOT propagates NA
     assert_na(&b.not().unwrap(), &[0.0, 1.0, f64::NAN]);
-    // Integer complement preserves width. A mixed pair uses boolean truth.
+    // Integer complement preserves width. An explicit cast enables Kleene logic.
     let i = Column::i64(vec![1, 0, 5]);
     assert_eq!(i.not().unwrap(), Column::i64(vec![-2, -1, -6]));
-    assert_na(&b.logical(&i, BoolOp::And).unwrap(), &[1.0, 0.0, f64::NAN]);
+    assert!(matches!(b.logical(&i, BoolOp::And), Err(VolasError::DType(message))
+        if message.contains("convert explicitly")));
+    assert_na(&b.logical(&i.cast(DType::Bool).unwrap(), BoolOp::And).unwrap(), &[1.0, 0.0, f64::NAN]);
 }
 
 #[test]
