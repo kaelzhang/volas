@@ -42,7 +42,7 @@ pub(super) fn kernel_max_len(cmd: &BoundCommand) -> Option<usize> {
     if let Some(codec) = super::recurrence::codec(cmd.name, cmd.sub, cmd.args) {
         return Some(codec.words());
     }
-    if let Some(width) = super::workset::uniform_kernel_words(cmd.name, cmd.sub, cmd.args) {
+    if let Some(width) = super::workset::uniform_kernel_words(cmd) {
         return Some(width);
     }
     let p = |i| arg_usize(cmd.args, i);
@@ -64,7 +64,7 @@ pub(super) fn kernel_max_len(cmd: &BoundCommand) -> Option<usize> {
             ind::stoch_state_len_for(&stages[..k])
         }
         ("apo" | "ppo" | "bias" | "dma" | "macdext", _) => {
-            super::window::composite_state_len(cmd.name, cmd.sub, cmd.args)
+            super::window::composite_state_len(cmd)
         }
         _ => Some(KERNEL_STACK_CAP),
     }
@@ -403,8 +403,8 @@ impl AnchorPlan {
         let warm_span = crate::lookback::warm_span(crate::lookback::lookback(node));
         if rows < warm_span.saturating_add(2) { return None; }
         if first_mark.is_none_or(|mark| mark >= warm_span) && direct_finite_inputs(df, &cmd) {
-            if let Some(kernel) = super::workset::uniform_kernel_words(cmd.name, cmd.sub, cmd.args) {
-                let workset = super::workset::kernel_workset(cmd.name, cmd.sub, cmd.args, rows, true)?;
+            if let Some(kernel) = super::workset::uniform_kernel_words(&cmd) {
+                let workset = super::workset::kernel_workset(&cmd, rows, true)?;
                 return batch_capture_plan(&cmd, rows, count, workset.with_capture(count, kernel));
             }
         }

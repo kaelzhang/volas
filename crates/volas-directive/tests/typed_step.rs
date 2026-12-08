@@ -40,7 +40,7 @@ fn check(d: &str, a: &Column, b: &Column) {
     let full = execute(&df, &node);
     let Some(prev) = initial_state(&df, &node, 11).unwrap() else { assert!(full.is_err(), "no state: {d}"); return; };
     let mut next = prev.clone();
-    let step = execute_resume_step(&df, &node, &prev, (11, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default());
+    let step = execute_resume_step(&df, &node, &prev, (11, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()).unwrap();
     let vector = execute_resume(&df, &node, &prev, 11, 12, 0).unwrap();
     match full {
         Ok(full) => {
@@ -79,7 +79,7 @@ fn zero_literals_keep_their_integer_or_float_sign_in_continuations() {
         let node = parse(&format!("ema:2/{zero}")).unwrap();
         let full = execute(&df, &node).unwrap();
         let state = initial_state(&df, &node, 11).unwrap().unwrap();
-        let step = execute_resume_step(&df, &node, &state, (11, 0), &mut state.clone(), &mut volas_directive::exec::ResumeScratch::default()).unwrap();
+        let step = execute_resume_step(&df, &node, &state, (11, 0), &mut state.clone(), &mut volas_directive::exec::ResumeScratch::default()).unwrap().unwrap();
         let (vector, _) = execute_resume(&df, &node, &state, 11, 12, 0).unwrap().unwrap();
         for got in [full.get_f64(11), step, vector.get_f64(0)] {
             assert_eq!(got.to_bits(), want.to_bits(), "{zero}");
@@ -96,7 +96,7 @@ fn a_scalar_resume_rejects_nonnumeric_columns_even_at_missing_rows() {
     let state = initial_state(&data, &node, 11).unwrap().unwrap();
     for dtype in [DType::Utf8, DType::Datetime] {
         let frame = DataFrame::new(vec!["x".into()], vec![Column::na_of(dtype, 12).unwrap()], None).unwrap();
-        let got = execute_resume_step(&frame, &node, &state, (11, 0), &mut state.clone(), &mut volas_directive::exec::ResumeScratch::default());
+        let got = execute_resume_step(&frame, &node, &state, (11, 0), &mut state.clone(), &mut volas_directive::exec::ResumeScratch::default()).unwrap();
         assert_eq!(got, None, "{dtype}");
     }
 }

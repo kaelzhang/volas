@@ -1,19 +1,17 @@
 //! Directive workspace classification for shared compute kernels.
 
+use crate::complete::BoundCommand;
 use crate::operands::{Frame, SLOTS};
 use crate::types::{Bound, Command, Node};
 use volas_compute::missing::{CompleteRows, Input};
 use volas_compute::raw::{KernelWorkset, indicators as ind};
-use crate::types::ArgValue;
-
-pub(super) fn uses_recovery_window(name: &str) -> bool {
-    matches!(name, "sum" | "cci" | "cmf" | "vr" | "coppock")
-}
-
-pub(super) fn kernel_workset(name: &str, sub: Option<&str>, args: &[ArgValue], rows: usize, capture: bool) -> Option<KernelWorkset> {
+pub(super) fn kernel_workset(cmd: &BoundCommand, rows: usize, capture: bool) -> Option<KernelWorkset> {
+    let (name, sub, args) = (cmd.name, cmd.sub, cmd.args);
+    if cmd.spec.sma_capture_period(args).is_some() {
+        return Some(KernelWorkset::values(rows));
+    }
     let period = |i: usize| args[i].as_usize();
     Some(match (name, sub) {
-        ("sum", _) | ("ma", _) if period(0) > 1 && (name == "sum" || period(1) == 0) => KernelWorkset::values(rows),
         ("hma", _) => ind::hma_workset(rows, period(0), capture),
         ("dkx", sub) => ind::dkx_workset(rows, (sub == Some("ma")).then(|| period(0)), capture),
         ("cmf", _) => ind::cmf_workset(rows),
@@ -29,12 +27,15 @@ pub(super) fn kernel_workset(name: &str, sub: Option<&str>, args: &[ArgValue], r
 }
 
 /// Width of snapshots emitted directly by a single pass.
-pub(super) fn uniform_kernel_words(name: &str, sub: Option<&str>, args: &[ArgValue]) -> Option<usize> {
+pub(super) fn uniform_kernel_words(cmd: &BoundCommand) -> Option<usize> {
+    let (name, sub, args) = (cmd.name, cmd.sub, cmd.args);
+    if cmd.spec.captures_empty_kernel() {
+        return Some(0);
+    }
+    if let Some(period) = cmd.spec.sma_capture_period(args) {
+        return ind::MaStage::new(period, 0).map(|stage| stage.state_len());
+    }
     Some(match (name, sub) {
-        ("willr", _) => 0,
-        ("sum", _) | ("ma", _) if args[0].as_usize() > 1 && (name == "sum" || args[1].as_usize() == 0) => {
-            ind::MaStage::new(args[0].as_usize(), 0)?.state_len()
-        }
         ("hma", _) => ind::hma_state_len(args[0].as_usize()),
         ("dkx", sub) => ind::dkx_state_len((sub == Some("ma")).then(|| args[0].as_usize())),
         ("ultosc", _) => ind::ULTOSC_STATE_WORDS,

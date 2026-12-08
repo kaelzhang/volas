@@ -6,11 +6,11 @@ thread_local! {
     static WINDOW_LAYOUT: Cell<Option<[usize; 3]>> = const { Cell::new(None) };
 }
 
-/// Record layout classifications and the rows visited by domain and span checks.
-pub(super) fn count_window_layout_work(layouts: usize, domain_rows: usize, span_rows: usize) {
+/// Record layout classifications and the rows visited by domain checks.
+pub(super) fn count_window_layout_work(layouts: usize, domain_rows: usize) {
     WINDOW_LAYOUT.with(|count| {
-        if let Some([classified, checked, scanned]) = count.get() {
-            count.set(Some([classified + layouts, checked + domain_rows, scanned + span_rows]));
+        if let Some([classified, checked, _]) = count.get() {
+            count.set(Some([classified + layouts, checked + domain_rows, 0]));
         }
     });
 }
@@ -146,7 +146,7 @@ mod tests {
         let ((output, work), measured) = measure(|| measure_window_layout_work(|| run(high)));
         let output = output.unwrap();
         assert!(measured <= u128::from(high));
-        assert_eq!(work, [3, frame.height(), frame.height() * frame.width()]);
+        assert_eq!(work, [3, frame.height(), 0]);
         for (original, column) in frame.columns().iter().zip(output.columns()) {
             let standalone = request.run(original, None, &mut MemoryBudget::host_default()).unwrap();
             check_values(column, standalone.as_f64().unwrap());

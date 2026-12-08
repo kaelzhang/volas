@@ -57,26 +57,32 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         ("ma", None) => line(const { &[p_req(), matype()] }, &["close"])
             .averages(&[(0, 1)])
             .step()
+            .capture_layout(CaptureLayout::TypedSma(1))
             .runs_as(ma_runs_as)
             .lookback(|a| gml(a, 0, 1)),
         ("ema" | "smma", None) => line(const { &[p_req()] }, &["close"]).recursive().resume_rows(0).step().lookback(|a| m1(n(a, 0))),
         // apo / ppo: fast period, slow period, matype — the later of the two averages.
-        ("apo" | "ppo", None) => line(const { &[p(12), p(26), matype()] }, &["close"])
-            .averages(&[(0, 2), (1, 2)])
-            .rows()
-            .resume_inputs(|a| ma_input_reach(a, 0, 2).max(ma_input_reach(a, 1, 2)))
-            .lookback(|a| gml(a, 0, 2).max(gml(a, 1, 2))),
+        ("apo" | "ppo", None) => {
+            let spec = line(const { &[p(12), p(26), matype()] }, &["close"])
+                .averages(&[(0, 2), (1, 2)])
+                .rows()
+                .resume_inputs(|a| ma_input_reach(a, 0, 2).max(ma_input_reach(a, 1, 2)))
+                .lookback(|a| gml(a, 0, 2).max(gml(a, 1, 2)));
+            if name == "apo" { spec.projected_difference() } else { spec }
+        }
         // macdext: fast, fastmatype, slow, slowmatype[, signal, signalmatype]. Matypes
         // default to SMA (0), unlike macd's fixed EMA.
         ("macdext", None) => line(const { &[p(12), matype(), p(26), matype()] }, &["close"])
             .averages(&[(0, 1), (2, 3)])
             .rows()
+            .projected_difference()
             .resume_inputs(|a| ma_input_reach(a, 0, 1).max(ma_input_reach(a, 2, 3)))
             .lookback(|a| gml(a, 0, 1).max(gml(a, 2, 3))),
         ("macdext", Some("signal" | "histogram")) => {
             line(const { &[p(12), matype(), p(26), matype(), p(9), matype()] }, &["close"])
                 .averages(&[(0, 1), (2, 3), (4, 5)])
                 .rows()
+                .projected_difference()
                 .lookback(|a| gml(a, 0, 1).max(gml(a, 2, 3)) + gml(a, 4, 5))
         }
         ("wma" | "trima", None) => line(const { &[p_req()] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0))),
@@ -228,6 +234,7 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         ("cmf", None) => line(const { &[p(20)] }, &["high", "low", "close", "volume"])
             .accumulating()
             .step()
+            .recovery_window()
             .lookback(|a| m1(n(a, 0))),
         // chop's TR sum needs one prior close, so it warms up one bar past the window.
         ("chop", None) => line(const { &[p2_req()] }, &["high", "low", "close"]).lookback(|a| n(a, 0)),
@@ -250,10 +257,12 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         ("dma", None) => line(const { &[p(10), p(50)] }, &["close"])
             .accumulating()
             .step()
+            .projected_difference()
             .lookback(|a| m1(n(a, 0).max(n(a, 1)))),
         ("dma", Some("ama")) => line(const { &[p(10), p(50), p(10)] }, &["close"])
             .accumulating()
             .step()
+            .projected_difference()
             .lookback(|a| m1(n(a, 0).max(n(a, 1))) + m1(n(a, 2))),
         // Group B convention-sensitive indicators. +VM/−VM/TR each need
         // one prior bar, so the n-sum warms up at bar n.
@@ -262,11 +271,12 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         ("brar", Some("ar")) => line(const { &[p(26)] }, &["open", "high", "low"]).lookback(|a| m1(n(a, 0))),
         ("brar", Some("br")) => line(const { &[p(26)] }, &["high", "low", "close"]).lookback(|a| n(a, 0)),
         // up/down/flat volume is classified vs the prior close, so the n-sum warms up at n.
-        ("vr", None) => line(const { &[p(26)] }, &["close", "volume"]).accumulating().step().lookback(|a| n(a, 0)),
+        ("vr", None) => line(const { &[p(26)] }, &["close", "volume"]).accumulating().step().recovery_window().lookback(|a| n(a, 0)),
         // coppock: wma_period, roc_long, roc_short — the longer ROC plus the WMA warm-up.
         ("coppock", None) => line(const { &[p(10), p(14), p(11)] }, &["close"])
             .accumulating()
             .step()
+            .recovery_window()
             .lookback(|a| n(a, 1).max(n(a, 2)) + m1(n(a, 0))),
         // relative_vigor: swma4 (3) + SMAₙ (n−1) = n+2; the signal adds another swma4 (3).
         ("relative_vigor", None) => line(const { &[p(10)] }, &["open", "high", "low", "close"])
@@ -381,11 +391,12 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         }
         ("midpoint", None) => line(const { &[p_req()] }, &["close"]).lookback(|a| m1(n(a, 0))),
         ("midprice", None) => line(const { &[p_req()] }, &["high", "low"]).lookback(|a| m1(n(a, 0))),
-        ("willr", None) => line(const { &[p_req()] }, &["high", "low", "close"]).step().lookback(|a| m1(n(a, 0))),
+        ("willr", None) => line(const { &[p_req()] }, &["high", "low", "close"])
+            .step().window_operand().capture_layout(CaptureLayout::Empty).lookback(|a| m1(n(a, 0))),
         ("cmo", None) => line(const { &[p_req()] }, &["close"]).recursive().step().lookback(|a| n(a, 0)),
         // cci: window >= 2 — at 1 the numerator (TP - SMA(TP,1)) is identically zero, a
         // constant no-signal column.
-        ("cci", None) => line(const { &[p2_req()] }, &["high", "low", "close"]).accumulating().step().lookback(|a| m1(n(a, 0))),
+        ("cci", None) => line(const { &[p2_req()] }, &["high", "low", "close"]).accumulating().step().recovery_window().lookback(|a| m1(n(a, 0))),
         ("imi", None) => line(const { &[p_req()] }, &["open", "close"]).accumulating().step().lookback(|a| m1(n(a, 0))),
         ("trix", None) => line(const { &[p_req()] }, &["close"]).recursive().resume_rows(0).step().lookback(|a| 3 * m1(n(a, 0)) + 1),
         ("mfi", None) => line(const { &[p_req()] }, &["high", "low", "close", "volume"])
@@ -446,7 +457,8 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         // is always "this bar"), a constant no-signal column.
         ("aroon", Some("up" | "down")) => line(const { &[p2_req()] }, &["high", "low"]).lookback(|a| n(a, 0)),
         ("aroonosc", None) => line(const { &[p2_req()] }, &["high", "low"]).lookback(|a| n(a, 0)),
-        ("sum", None) => line(const { &[p_req()] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0))),
+        ("sum", None) => line(const { &[p_req()] }, &["close"])
+            .accumulating().step().recovery_window().capture_layout(CaptureLayout::Sma).lookback(|a| m1(n(a, 0))),
         // The index family emits absolute positions, from an incremental extreme tracker.
         ("maxindex" | "minindex", None) => line(const { &[p_req()] }, &["close"])
             .position()

@@ -119,7 +119,7 @@ fn faults(df: &DataFrame, node: &Ast) -> Vec<String> {
     let longer = frame(rows + 1);
     let resumed = state.as_ref().and_then(|state| super::execute_resume(&longer, node, state, rows, rows + 1, 0).unwrap());
     faults.extend(resumed.iter().flat_map(|(col, next)| [missing("execute_resume", col), sized("resumed state", Some(next))]).flatten());
-    let stepped = state.as_ref().and_then(|state| super::execute_resume_step(&longer, node, state, (rows, 0), &mut state.clone(), &mut crate::exec::ResumeScratch::default()));
+    let stepped = state.as_ref().and_then(|state| super::execute_resume_step(&longer, node, state, (rows, 0), &mut state.clone(), &mut crate::exec::ResumeScratch::default()).unwrap());
     faults.extend(stepped.filter(|value| unmet && rows < crate::lookback::lookback(node) && !value.is_nan()).map(|value| format!("execute_resume_step: {value} before the lookback")));
     faults
 }
@@ -184,7 +184,7 @@ fn a_line_admits_its_own_states_and_no_admitted_alteration_panics() {
                 let run = || {
                     let _ = super::execute_resume(&longer, &node, &words, 128, 129, 0);
                     let mut next = vec![sentinel; words.len()];
-                    let stepped = super::execute_resume_step(&longer, &node, &words, (128, 0), &mut next, &mut crate::exec::ResumeScratch::default());
+                    let stepped = super::execute_resume_step(&longer, &node, &words, (128, 0), &mut next, &mut crate::exec::ResumeScratch::default()).unwrap();
                     stepped.is_some() || next.iter().all(|x| x.to_bits() == sentinel.to_bits())
                 };
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
@@ -345,7 +345,7 @@ fn mechanical_state_word_sweep_matches_admission_and_never_poisons() {
                     let admitted = super::admits_state(&node, &words);
                     let batch = super::execute_resume(&longer, &node, &words, 128, 129, 0).unwrap();
                     let mut next = vec![sentinel; words.len()];
-                    let stepped = super::execute_resume_step(&longer, &node, &words, (128, 0), &mut next, &mut scratch);
+                    let stepped = super::execute_resume_step(&longer, &node, &words, (128, 0), &mut next, &mut scratch).unwrap();
                     if !admitted {
                         if batch.is_some() {
                             failures.push(format!("{label} ({kind}) word {at}={probe}: rejected by admits_state but accepted by execute_resume"));
@@ -517,6 +517,7 @@ fn supertrend_infinite_bands_admit_and_resume_in_directive() {
 
         let mut next_step = vec![0.0; state2.len()];
         let val = super::execute_resume_step(&df3, &node, &state2, (2, 0), &mut next_step, &mut scratch)
+            .unwrap()
             .unwrap_or_else(|| panic!("{expr}: execute_resume_step refused own infinite-band state"));
         assert_eq!(val, expected, "{expr}: step value");
         assert_eq!(next_step, next_batch, "{expr}: step vs batch state");

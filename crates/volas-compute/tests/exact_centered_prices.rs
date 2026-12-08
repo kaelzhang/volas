@@ -102,10 +102,10 @@ fn cci_avoids_typical_price_rounding_distortion_on_narrow_and_extreme_ranges() {
     assert_eq!(full[3], 100.0);
     assert_bits_eq("cci bounded vs full", &bounded, &full);
 
-    let mut state = ind::cci_state(&high[..2], &low[..2], &close[..2], 3, 0).unwrap();
+    let mut state = ind::cci_state(&high[..2], &low[..2], &close[..2], 3, 0).unwrap().unwrap();
     let mut next = state.clone();
     for (row, &expected) in full.iter().enumerate().skip(2) {
-        let got = ind::cci_step(&high, &low, &close, 3, row, &state, &mut next).unwrap();
+        let got = ind::cci_step_in(&high, &low, &close, 3, row, &state, &mut next, None, 0).unwrap().unwrap();
         assert_eq!(got.to_bits(), expected.to_bits(), "cci step row {row}");
         std::mem::swap(&mut state, &mut next);
     }
@@ -411,9 +411,9 @@ fn cci_wide_window_near_zero_last_deviation_avoids_sign_flip_and_zeroing() {
     assert_eq!(full[2].to_bits(), ctrl[2].to_bits());
     assert_bits_eq("cci sign-flip bounded vs full", &bounded, &full);
 
-    let state = ind::cci_state(&high[..2], &low[..2], &close[..2], 3, 0).unwrap();
+    let state = ind::cci_state(&high[..2], &low[..2], &close[..2], 3, 0).unwrap().unwrap();
     let mut next = state.clone();
-    let step = ind::cci_step(&high, &low, &close, 3, 2, &state, &mut next).unwrap();
+    let step = ind::cci_step_in(&high, &low, &close, 3, 2, &state, &mut next, None, 0).unwrap().unwrap();
     assert_eq!(step.to_bits(), full[2].to_bits());
 
     // Case 2: wide window where rounded typical prices yield num == 0 while exact num < 0.
@@ -469,10 +469,10 @@ fn cci_wide_window_near_zero_last_deviation_avoids_sign_flip_and_zeroing() {
     let hi_l = low.map(|x| x * hi_scale);
     let hi_c = close.map(|x| x * hi_scale);
     assert_eq!(ind::cci(&hi_h, &hi_l, &hi_c, 3, 0)[2].to_bits(), full[2].to_bits());
-    let hi_st = ind::cci_state(&hi_h[..2], &hi_l[..2], &hi_c[..2], 3, 0).unwrap();
+    let hi_st = ind::cci_state(&hi_h[..2], &hi_l[..2], &hi_c[..2], 3, 0).unwrap().unwrap();
     let mut hi_nx = hi_st.clone();
     assert_eq!(
-        ind::cci_step(&hi_h, &hi_l, &hi_c, 3, 2, &hi_st, &mut hi_nx).unwrap().to_bits(),
+        ind::cci_step_in(&hi_h, &hi_l, &hi_c, 3, 2, &hi_st, &mut hi_nx, None, 0).unwrap().unwrap().to_bits(),
         full[2].to_bits()
     );
 
@@ -484,10 +484,10 @@ fn cci_wide_window_near_zero_last_deviation_avoids_sign_flip_and_zeroing() {
     assert_eq!(ind::cci(&wide_hi, &wide_hi, &wide_hi, 4, 0)[3].to_bits(), wide_ref.to_bits());
     let wide_nan = [f64::NAN, wide_hi[0], wide_hi[1], wide_hi[2], wide_hi[3]];
     assert_eq!(ind::cci(&wide_nan, &wide_nan, &wide_nan, 4, 0)[4].to_bits(), wide_ref.to_bits());
-    let w_st = ind::cci_state(&wide_hi[..3], &wide_hi[..3], &wide_hi[..3], 4, 0).unwrap();
+    let w_st = ind::cci_state(&wide_hi[..3], &wide_hi[..3], &wide_hi[..3], 4, 0).unwrap().unwrap();
     let mut w_nx = w_st.clone();
     assert_eq!(
-        ind::cci_step(&wide_hi, &wide_hi, &wide_hi, 4, 3, &w_st, &mut w_nx).unwrap().to_bits(),
+        ind::cci_step_in(&wide_hi, &wide_hi, &wide_hi, 4, 3, &w_st, &mut w_nx, None, 0).unwrap().unwrap().to_bits(),
         wide_ref.to_bits()
     );
 }
@@ -498,9 +498,9 @@ fn cci_recovery_is_prefix_invariant_and_matches_incremental_step() {
     let base_pos = [-1e308, -1e308, 1e308, 1e308];
     for base in [base_neg, base_pos] {
         let short = ind::cci(&base, &base, &base, 4, 0);
-        let st = ind::cci_state(&base[..3], &base[..3], &base[..3], 4, 0).unwrap();
+        let st = ind::cci_state(&base[..3], &base[..3], &base[..3], 4, 0).unwrap().unwrap();
         let mut nx = st.clone();
-        let step = ind::cci_step(&base, &base, &base, 4, 3, &st, &mut nx).unwrap();
+        let step = ind::cci_step_in(&base, &base, &base, 4, 3, &st, &mut nx, None, 0).unwrap().unwrap();
         assert_eq!(step.to_bits(), short[3].to_bits(), "short batch vs step");
 
         for suffix in [1.0, 1e-300, f64::NAN] {
@@ -514,10 +514,10 @@ fn cci_recovery_is_prefix_invariant_and_matches_incremental_step() {
                 short[3],
                 long[3]
             );
-            let mut st_ext = ind::cci_state(&ext[..3], &ext[..3], &ext[..3], 4, 0).unwrap();
+            let mut st_ext = ind::cci_state(&ext[..3], &ext[..3], &ext[..3], 4, 0).unwrap().unwrap();
             let mut nx_ext = st_ext.clone();
             for (r, &want) in long.iter().enumerate().skip(3) {
-                let got = ind::cci_step(&ext, &ext, &ext, 4, r, &st_ext, &mut nx_ext).unwrap();
+                let got = ind::cci_step_in(&ext, &ext, &ext, 4, r, &st_ext, &mut nx_ext, None, 0).unwrap().unwrap();
                 if want.is_nan() {
                     assert!(got.is_nan(), "suffix {suffix} row {r}");
                 } else {
@@ -536,10 +536,10 @@ fn cci_recovery_is_prefix_invariant_and_matches_incremental_step() {
     let after_spike = [1e308, 1e308, 1e308, tail[0], tail[1], tail[2]];
     let full = ind::cci(&after_spike, &after_spike, &after_spike, 3, 0);
     assert_eq!(full[5].to_bits(), standalone.to_bits(), "post-spike tiny window");
-    let mut st = ind::cci_state(&after_spike[..2], &after_spike[..2], &after_spike[..2], 3, 0).unwrap();
+    let mut st = ind::cci_state(&after_spike[..2], &after_spike[..2], &after_spike[..2], 3, 0).unwrap().unwrap();
     let mut nx = st.clone();
     for (r, &want) in full.iter().enumerate().skip(2) {
-        let got = ind::cci_step(&after_spike, &after_spike, &after_spike, 3, r, &st, &mut nx).unwrap();
+        let got = ind::cci_step_in(&after_spike, &after_spike, &after_spike, 3, r, &st, &mut nx, None, 0).unwrap().unwrap();
         assert_eq!(got.to_bits(), want.to_bits(), "post-spike step row {r}");
         std::mem::swap(&mut st, &mut nx);
     }
@@ -554,9 +554,9 @@ fn cci_recovery_is_prefix_invariant_and_matches_incremental_step() {
         let short = ind::cci(&win, &win, &win, 5, 0);
         let long = ind::cci(&ext, &ext, &ext, 5, 0);
         assert_eq!(short[4].to_bits(), long[4].to_bits());
-        let st = ind::cci_state(&win[..4], &win[..4], &win[..4], 5, 0).unwrap();
+        let st = ind::cci_state(&win[..4], &win[..4], &win[..4], 5, 0).unwrap().unwrap();
         let mut nx = st.clone();
-        let step = ind::cci_step(&win, &win, &win, 5, 4, &st, &mut nx).unwrap();
+        let step = ind::cci_step_in(&win, &win, &win, 5, 4, &st, &mut nx, None, 0).unwrap().unwrap();
         assert_eq!(step.to_bits(), short[4].to_bits());
     }
 }

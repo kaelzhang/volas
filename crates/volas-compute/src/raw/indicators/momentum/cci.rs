@@ -1,4 +1,4 @@
-use crate::guard::{all_finite, state_after, Order, Slide, Window};
+use crate::guard::{all_finite, Order, Slide, Window};
 use volas_numeric::exact::{Center, Csum};
 use volas_numeric::wide::{Wide, WideExpansion, WideSum};
 use volas_numeric::{SpillBudget, SpillExhausted};
@@ -277,30 +277,18 @@ fn cci_parts(
 }
 
 /// [`cci`]'s state after the rows: the [`Slide`] of the typical-price sum.
-pub fn cci_state(high: &[f64], low: &[f64], close: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
-    if period == 0 { return None; }
-    if !crate::missing::same_len(&[high, low, close]) { return None; }
-    state_after(Slide::<1>::initial(origin), close.len(), |row, prev, next| {
-        cci_step(high, low, close, period, row, prev, next)
+pub fn cci_state(high: &[f64], low: &[f64], close: &[f64], period: usize, origin: usize) -> volas_core::Result<Option<Vec<f64>>> {
+    if period == 0 { return Ok(None); }
+    if !crate::missing::same_len(&[high, low, close]) { return Ok(None); }
+    crate::guard::try_state_after(Slide::<1>::initial(origin), close.len(), |row, prev, next| {
+        cci_step_in(high, low, close, period, row, prev, next, None, 0)
     })
 }
 
-/// One row of [`cci`] at `row` (add, read, drop), from `state` into `next`.
-pub fn cci_step(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    period: usize,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    cci_step_in(high, low, close, period, row, state, next, None, 0).ok().flatten()
-}
-
 volas_numeric::fma_dispatch! {
+/// One row of [`cci`] at `row` (add, read, drop), from `state` into `next`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn cci_step_in(
+pub fn cci_step_in(
     high: &[f64], low: &[f64], close: &[f64], period: usize, row: usize,
     state: &[f64], next: &mut [f64], workspace: Option<&AdmittedWorkspace>, resident: u128,
 ) -> Result<Option<f64>> {

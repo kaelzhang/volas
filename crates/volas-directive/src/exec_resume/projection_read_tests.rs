@@ -1,13 +1,10 @@
-#![cfg(debug_assertions)]
-
 use std::sync::Arc;
 
 use volas_core::{Column, DataFrame, MemoryBudget};
-use volas_directive::exec::{
-    execute, execute_resume, execute_with_states, initial_state, measure_projection_reads,
-};
-use volas_directive::frame_runtime::{advance_cached, PreparedCache};
-use volas_directive::{Ast, parse};
+use super::window::measure_projection_reads;
+use crate::exec::{execute, execute_resume, execute_with_states, initial_state};
+use crate::frame_runtime::{advance_cached, PreparedCache};
+use crate::{Ast, parse};
 
 const NAME: &str = "signal";
 

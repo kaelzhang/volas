@@ -42,8 +42,8 @@ pub fn execute_resume(
     resume_for(df.into(), node, prev_state, from_row..end, since, super::prefix::Use::Preserve)
 }
 
-#[doc(hidden)]
-pub fn execute_resume_in(
+#[cfg(test)]
+pub(super) fn execute_resume_in(
     df: &DataFrame, node: &Ast, prev_state: &[f64], rows: std::ops::Range<usize>, since: usize,
     budget: &mut MemoryBudget,
 ) -> Result<Option<(Column, Vec<f64>)>> {
@@ -168,7 +168,7 @@ pub(crate) fn resume_into(
     let raw_tail = recursive || from_row >= node.resume_rows();
     let at = out.len();
     let resumed = super::state::resume(df, &bc, start, prev_state, from_row, end, out, raw_tail, |ops, kernel, from, out, resident| {
-        if !recursive && resume == Resume::Step { step_rows(ops, &bc, kernel, from, out, since) }
+        if !recursive && resume == Resume::Step { step_rows(ops, &bc, kernel, from, out, resident) }
         else { resume_rows(ops, &bc, kernel, from, out, since, prefix, resident) }
     });
     if !matches!(resumed, Ok(Some(_))) {
@@ -178,33 +178,27 @@ pub(crate) fn resume_into(
 }
 
 /// Appends a finite-window command's rows `[from, len)` of `ops` to `out`, one step at a time.
-fn step_rows(ops: &Operands, cmd: &BoundCommand, prev_state: &[f64], from: usize, out: &mut Vec<f64>, since: usize) -> Result<Option<Vec<f64>>> {
+fn step_rows(
+    ops: &Operands, cmd: &BoundCommand, prev_state: &[f64], from: usize,
+    out: &mut Vec<f64>, held: u128,
+) -> Result<Option<Vec<f64>>> {
     let rows = from..ops.len();
     if cmd.name == "ma" && !rows.is_empty() {
         let values = continued!(super::propagate_memory(ops.f64(0, "close"))?);
         let (period, matype) = (arg_usize(cmd.args, 0), arg_usize(cmd.args, 1));
-        return step_window(ops.frame(), rows, prev_state, out, |row, prev, next| {
+        return step_window(ops.frame().with_resident(held), rows, prev_state, out, |row, prev, next| {
             ind::ma_step(&values, period, matype, row, prev, next)
         });
     }
-    if let Some(projection) = super::window::finite_composition(cmd.name, cmd.sub, cmd.args) {
+    if cmd.spec.projects_difference(cmd.args) {
+        let projection = continued!(super::window::difference_operator(cmd));
         let prices = continued!(super::propagate_memory(ops.f64(0, "close"))?);
-        let mut frame = ops.frame();
-        let upgraded = if super::window::is_projection_state(&projection, prev_state) {
-            None
-        } else {
-            let bytes = size_of_val(prev_state) as u128;
-            let resident = bytes + out.capacity() as u128 * 8;
-            let words = continued!(super::window::seed_legacy_projection(&projection, ops, &prices, from, since, resident)?);
-            frame = frame.with_resident(bytes);
-            Some(words)
-        };
-        return try_step_window(frame, rows, upgraded.as_deref().unwrap_or(prev_state), out, |row, prev, next, _| {
+        return try_step_window(ops.frame().with_resident(held), rows, prev_state, out, |row, prev, next, _| {
             super::window::projection_step(&projection, &prices, ops.origin(), row, prev, next)
         });
     }
-    let state = try_step_window(ops.frame(), rows, prev_state, out, |row, prev, next, resident| {
-        super::window::step(ops, cmd, prev, row, next, resident)
+    let state = try_step_window(ops.frame().with_resident(held), rows, prev_state, out, |row, prev, next, resident| {
+        super::window::step(ops, cmd, prev, row, next, held + resident)
     })?;
     continued!(super::propagate_memory(ops.check_failed())?);
     Ok(state)
@@ -700,7 +694,7 @@ pub(super) fn resume_rows(
             )
         }
 
-        _ => return step_rows(ops, cmd, prev_state, from_row, out, since),
+        _ => return step_rows(ops, cmd, prev_state, from_row, out, resident),
     })
 }
 
@@ -782,7 +776,7 @@ mod tests {
             volas_compute::raw::kernels::sma_pass(&[1.0, 2.0], 2, 0, states)
         }).unwrap();
         let mut out = vec![-0.0_f64];
-        let result = step_rows(&ops, &cmd, &pass.after, 2, &mut out, df.origin());
+        let result = step_rows(&ops, &cmd, &pass.after, 2, &mut out, 0);
         assert!(matches!(result, Err(volas_core::VolasError::Memory(_))), "{result:?}");
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].to_bits(), (-0.0_f64).to_bits());

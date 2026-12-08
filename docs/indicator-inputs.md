@@ -63,10 +63,11 @@ checkpoint. A scalar or resumed position must also fit the supplied slices.
 `volas_directive::exec::execute_resume_step` takes a reusable
 `ResumeScratch` after its `next` argument. Create one with
 `ResumeScratch::default()` and reuse it across rows. The step stages the
-new state there and writes `next` only when it succeeds, so `next` is
-unchanged on `None`, including when a later node or the final expression
-in a chain declines. The workspace grows only when a state is longer than
-any it staged before, so a reused workspace makes the step allocation-free.
+new state there and returns `Result<Option<f64>>`. It writes `next` only
+on `Ok(Some(_))`. A semantic decline, including a decline by a later node
+or the final expression in a chain, returns `Ok(None)`. Failure to reserve
+scratch or recovery memory returns `Err(VolasError::Memory(_))`.
+The staging buffer grows only when a state is longer than any it staged before.
 
 A marked batch pass can publish states before the first complete window,
 including the state before the first value of SUM, variance, BETA, IMI, CCI and

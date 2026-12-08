@@ -109,8 +109,18 @@ fn run_window_kernel(
     run: impl FnOnce(&mut volas_compute::pass::States) -> Vec<f64>,
 ) -> volas_core::Result<Option<KernelPass>> {
     let workspace = ops.frame().storage();
-    if let Some(width) = super::workset::uniform_kernel_words(cmd.name, cmd.sub, cmd.args) {
-        KernelPass::try_run_uniform_in(marks, width, workspace, run)
+    if let Some(width) = super::workset::uniform_kernel_words(cmd) {
+        KernelPass::try_run_uniform_in(marks, width, workspace, |states| {
+            if cmd.spec.captures_empty_kernel() {
+                let mut from = 0;
+                while from < ops.len() {
+                    let end = states.next_end(from + 1, ops.len());
+                    states.record(end - 1, ops.len(), |_| {});
+                    from = end;
+                }
+            }
+            run(states)
+        })
     } else {
         KernelPass::try_run_in(marks, planned_words, workspace, run)
     }
@@ -231,15 +241,7 @@ pub(super) fn compute(
             let l = ops.f64(1, "low")?;
             let c = ops.f64(2, "close")?;
             let banded = ops.input_fact_with_floor() == Some(InputFact::WithinBand);
-            run_window_kernel(ops, cmd, marks, planned_words, |s| {
-                let mut from = 0;
-                while from < c.len() {
-                    let end = s.next_end(from + 1, c.len());
-                    s.record(end - 1, c.len(), |_| {});
-                    from = end;
-                }
-                ind::willr_with(&h, &l, &c, p(0), banded)
-            })
+            run_window_kernel(ops, cmd, marks, planned_words, |_| ind::willr_with(&h, &l, &c, p(0), banded))
         }
         ("boll" | "accbands", None) => {
             let x = close()?;
@@ -418,9 +420,9 @@ fn averages(ops: &Operands, cmd: &BoundCommand, marks: &[usize], planned_words: 
     if let Some(ppo) = super::window::recursive_ppo(cmd.name, cmd.args) {
         return KernelPass::try_run_in(marks, planned_words, ops.frame().storage(), |s| ppo.pass(&data, ops.origin(), ops.all_bounded(), s));
     }
-    if super::window::has_finite_difference(cmd.name, cmd.sub, cmd.args) {
+    if cmd.spec.projects_difference(cmd.args) {
         return KernelPass::try_run_in(marks, planned_words, ops.frame().storage(), |s| {
-            super::window::composite_causal_pass(ops, data.len(), cmd.name, cmd.sub, cmd.args, s)
+            super::window::composite_causal_pass(ops, data.len(), cmd, s)
         });
     }
     let Some(a) = super::window::averages(cmd.name, cmd.sub, cmd.args) else { return Ok(None); };
@@ -438,7 +440,7 @@ fn averages(ops: &Operands, cmd: &BoundCommand, marks: &[usize], planned_words: 
         {
             drop((fast, slow));
             return KernelPass::try_run_in(marks, planned_words, ops.frame().storage(), |s| {
-                super::window::composite_causal_pass(ops, data.len(), cmd.name, cmd.sub, cmd.args, s)
+                super::window::composite_causal_pass(ops, data.len(), cmd, s)
             });
         }
         for (f, s) in fast.values.iter_mut().zip(slow.values) { *f -= s; }
@@ -455,7 +457,7 @@ fn averages(ops: &Operands, cmd: &BoundCommand, marks: &[usize], planned_words: 
         if !ops.all_bounded() && fast.values.iter().any(|x| x.is_infinite()) {
             drop(fast);
             return KernelPass::try_run_in(marks, planned_words, ops.frame().storage(), |s| {
-                super::window::composite_causal_pass(ops, data.len(), cmd.name, cmd.sub, cmd.args, s)
+                super::window::composite_causal_pass(ops, data.len(), cmd, s)
             });
         }
         let prior = df.with_resident(fast.allocated_bytes());
@@ -463,7 +465,7 @@ fn averages(ops: &Operands, cmd: &BoundCommand, marks: &[usize], planned_words: 
         if !ops.all_bounded() && cmd.sub == Some("histogram") && signal.values.iter().any(|x| x.is_infinite()) {
             drop((fast, signal));
             return KernelPass::try_run_in(marks, planned_words, ops.frame().storage(), |s| {
-                super::window::composite_causal_pass(ops, data.len(), cmd.name, cmd.sub, cmd.args, s)
+                super::window::composite_causal_pass(ops, data.len(), cmd, s)
             });
         }
         if append_tails(prior, &mut signal, &fast.values, smooth.reach())?.is_none() { return Ok(None); }
@@ -765,7 +767,7 @@ mod reservation_tests {
         let frame = Frame::from(&df).with_storage(Some(&workspace));
         let ops = Operands::new(frame, cmd.series);
         let mut sink = volas_compute::pass::States::try_with_workspace(Vec::new(), 0, frame.storage()).unwrap();
-        super::super::window::composite_causal_pass(&ops, df.height(), cmd.name, cmd.sub, cmd.args, &mut sink);
+        super::super::window::composite_causal_pass(&ops, df.height(), &cmd, &mut sink);
         assert!(matches!(sink.take_error(), Err(VolasError::Memory(_))));
         unchanged(&df);
     }

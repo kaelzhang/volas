@@ -52,16 +52,20 @@ pub use history::{admits_checkpoint, capture, checkpoint, checkpoint_raw_columns
 pub(crate) use history::propagate_memory;
 pub use history::inputs_present;
 pub use initial_state::initial_state;
-pub use resume::{execute_resume, execute_resume_in};
+pub use resume::execute_resume;
 pub use scalar::{execute_resume_step, ResumeScratch};
 pub use recurrence::{resume_cache, uses_resume_cache, CacheResume};
 pub(crate) use recurrence::{live_row, resumed_endpoints, LiveRow};
 pub(crate) use recurrence::volatility_values;
 pub use states::{capture as capture_states, execute_with_states, execute_with_states_and_anchors, execute_with_states_and_anchors_in, execute_for_cache, WithStates};
 pub use states::execute_for_live_cache;
-pub(crate) use window::{composite_causal_pass, has_finite_difference};
-#[cfg(debug_assertions)]
-pub use window::measure_projection_reads;
+pub(crate) use window::composite_causal_pass;
+#[cfg(test)]
+#[path = "exec_resume/projection_read_tests.rs"]
+mod projection_read_tests;
+#[cfg(test)]
+#[path = "exec_resume/working_set_tests.rs"]
+mod working_set_tests;
 
 /// The command a continuation of `node` runs: a plain `Node::Command` (borrowed), or a
 /// bare `Node::Name` no-argument command bound on the fly (a tree not bound against a
@@ -87,7 +91,7 @@ fn as_command(node: &BoundNode) -> Option<Cow<'_, Command<Bound>>> {
 }
 
 /// The bound command `cmd` as the missing-row rule and the arms read it.
-fn bound(cmd: &Command<Bound>) -> BoundCommand<'_> {
+pub(crate) fn bound(cmd: &Command<Bound>) -> BoundCommand<'_> {
     BoundCommand {
         name: &cmd.name,
         sub: cmd.sub.as_deref(),
@@ -99,12 +103,7 @@ fn bound(cmd: &Command<Bound>) -> BoundCommand<'_> {
 
 /// The resume `cmd` has under its arguments.
 fn resume_of(cmd: &Command<Bound>) -> Resume {
-    let resume = cmd.args.spec.resume(&cmd.args);
-    if resume == Resume::Rows && window::has_finite_difference(&cmd.name, cmd.sub.as_deref(), &cmd.args.values) {
-        Resume::Step
-    } else {
-        resume
-    }
+    cmd.args.spec.resume(&cmd.args)
 }
 
 /// Whether `cmd` is a recursion: it runs on the complete rows of its inputs.

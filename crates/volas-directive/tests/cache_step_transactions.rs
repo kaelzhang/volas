@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use volas_core::dataframe::{CachePublication, ComputedContinuation, RingLayout, RingSnapshot};
 use volas_core::{Checkpoint, Column, DataFrame, MemoryBudget, Result, VolasError};
-use volas_directive::exec::{execute_with_states, initial_state};
+use volas_directive::exec::{execute_resume_step, execute_with_states, initial_state, ResumeScratch};
 use volas_directive::frame_runtime::{advance_cached, refresh_cached, replay_cached, PreparedCache};
 use volas_directive::{Ast, parse};
 
@@ -12,6 +12,8 @@ const CACHE: &str = "indicator";
 
 thread_local! {
     static WIDE_ALLOCS: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    static STATE_ALLOCS: Cell<Option<[(usize, usize); 2]>> = const { Cell::new(None) };
+    static REFUSE_BYTES: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 struct Allocator;
@@ -22,8 +24,20 @@ static ALLOCATOR: Allocator = Allocator;
 // SAFETY: allocation and deallocation forward the original layout to System.
 unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let refuse = REFUSE_BYTES.try_with(|bytes| {
+            bytes.get() == Some(layout.size()) && bytes.take().is_some()
+        }).unwrap_or(false);
+        if refuse { return std::ptr::null_mut(); }
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() {
+            let _ = STATE_ALLOCS.try_with(|counter| {
+                if let Some(mut allocations) = counter.get() {
+                    for (bytes, count) in &mut allocations {
+                        *count += usize::from(layout.size() == *bytes);
+                    }
+                    counter.set(Some(allocations));
+                }
+            });
             let _ = WIDE_ALLOCS.try_with(|counter| {
                 if let Some((threshold, count)) = counter.get().filter(|(threshold, _)| layout.size() >= *threshold) {
                     counter.set(Some((threshold, count + 1)));
@@ -137,7 +151,7 @@ fn cache_step_covers_slots_seeding_and_long_chains() {
     }
 }
 
-fn decline_frozen(width: usize) -> usize {
+fn stale_frozen_chain(width: usize) -> (DataFrame, Arc<Ast>) {
     // The child can advance, but the top-level window has no scalar row evaluator.
     let expression = format!("minmax.max:2@(ma:{width})");
     let n = 3 * width;
@@ -150,6 +164,12 @@ fn decline_frozen(width: usize) -> usize {
         anchors: Vec::new(),
     }).unwrap();
     cached.append(&frame(n, n + 1, None)).unwrap();
+    (cached, node)
+}
+
+fn decline_frozen(width: usize) -> usize {
+    let n = 3 * width;
+    let (mut cached, node) = stale_frozen_chain(width);
     let before = endpoints(&cached);
     let values = values_bits(&cached);
     assert_eq!(before.valid_rows, n);
@@ -167,6 +187,60 @@ fn a_declined_frozen_step_opens_the_tail_once() {
     for width in [128, 1024, 8192] {
         assert_eq!(decline_frozen(width), 1, "width {width}");
     }
+}
+
+#[test]
+fn refresh_of_a_declined_frozen_step_allocates_only_the_new_chain_state() {
+    for width in [128, 1024, 8192] {
+        let (mut cached, node) = stale_frozen_chain(width);
+        let prior = endpoints(&cached).state.unwrap().1;
+        // The rolling trial allocates one backing array for the MA node and
+        // its output ring. The replay allocates the new canonical endpoint.
+        let ma = RingLayout { reach: prior[3] as usize, slots: 1, kernel_words: prior[2] as usize + 1 };
+        let output = RingLayout { reach: prior[0] as usize, slots: 1, kernel_words: 0 };
+        let ring_bytes = ma.live_bytes().unwrap() + output.live_bytes().unwrap()
+            - 2 * RingLayout::default().live_bytes().unwrap();
+        STATE_ALLOCS.set(Some([(ring_bytes as usize, 0), (size_of_val(prior.as_slice()), 0)]));
+        let (published, result) = refresh_cached(&mut cached, Some(CACHE), None);
+        let [(_, ring_opens), (_, endpoints_allocated)] = STATE_ALLOCS.replace(None).unwrap();
+
+        result.unwrap();
+        assert!(published, "width {width}");
+        assert_eq!(ring_opens, 1, "width {width}");
+        assert_eq!(endpoints_allocated, 1, "width {width}");
+        assert_fresh(&cached, &frame(0, cached.height(), None), &node);
+    }
+}
+
+#[test]
+fn public_step_propagates_recovery_memory_without_writing_next() {
+    const PERIOD: usize = 19;
+    const ROW: usize = 39;
+    let close = (0..=ROW).map(|row| [0.5, 1.25, 1.5, 0.5][row % 4]).collect();
+    let data = DataFrame::new(
+        ["high", "low", "close", "volume"].map(str::to_owned).to_vec(),
+        vec![Column::f64(vec![2.0; ROW + 1]), Column::f64(vec![0.0; ROW + 1]),
+            Column::f64(close), Column::f64(vec![f64::MAX; ROW + 1])],
+        None,
+    ).unwrap();
+    let node = parse("cmf:19").unwrap();
+    let prior = initial_state(&data, &node, ROW).unwrap().unwrap();
+    let mut next = vec![0.0; prior.len()];
+    let mut scratch = ResumeScratch::default();
+    let value = execute_resume_step(&data, &node, &prior, (ROW, 0), &mut next, &mut scratch)
+        .unwrap().unwrap();
+    let (fresh, after, _) = execute_with_states(&data, &node).unwrap();
+    assert_eq!(value.to_bits(), fresh.get_f64(ROW).to_bits());
+    assert_eq!(words_bits(&next), words_bits(&after.unwrap()));
+
+    // The recovery FIFO reserves one Wide per row. Scratch is already warm.
+    next.fill(-0.0);
+    REFUSE_BYTES.set(Some(PERIOD * size_of::<volas_numeric::wide::Wide>()));
+    let failed = execute_resume_step(&data, &node, &prior, (ROW, 0), &mut next, &mut scratch);
+    assert!(REFUSE_BYTES.take().is_none(), "recovery must reserve its FIFO");
+    assert!(matches!(failed, Err(VolasError::Memory(message)) if message == "cannot reserve money flow recovery"));
+    assert!(next.iter().all(|value| value.to_bits() == (-0.0_f64).to_bits()));
+    assert!(execute_resume_step(&data, &node, &[], (ROW, 0), &mut next, &mut scratch).unwrap().is_none());
 }
 
 #[test]

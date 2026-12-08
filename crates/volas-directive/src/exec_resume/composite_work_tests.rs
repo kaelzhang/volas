@@ -14,12 +14,14 @@ fn composed_trima_overflow_keeps_linear_batch_work_and_step_bits() {
     let args = [1, 0, 3, 0, W, 5].map(ArgValue::Usize);
     let name = "macdext";
     let sub = Some("signal");
+    let spec = crate::spec::command_spec(name, sub).unwrap();
+    let cmd = BoundCommand { name, sub, args: &args, series: &[], spec: &spec };
     let mut states = volas_compute::pass::States::with_marks(vec![W + 4]);
-    let (batch, _) = measure_work(12 * N, || composite_causal_pass(&ops, N, name, sub, &args, &mut states));
-    let mut previous = composite_initial(name, sub, &args, N, 0).unwrap();
+    let (batch, _) = measure_work(12 * N, || composite_causal_pass(&ops, N, &cmd, &mut states));
+    let mut previous = composite_initial(&cmd, N, 0).unwrap();
     let mut next = previous.clone();
     for (row, &value) in batch.iter().enumerate() {
-        let expected = composite_step(&ops, name, sub, &args, &previous, row, &mut next).unwrap();
+        let expected = step(&ops, &cmd, &previous, row, &mut next, 0).unwrap().unwrap();
         assert_eq!(value.to_bits(), expected.to_bits(), "row {row}");
         if row + 1 == N {
             assert_eq!(states.after.as_ref().unwrap().iter().map(|x| x.to_bits()).collect::<Vec<_>>(), next.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
@@ -35,7 +37,11 @@ fn composed_pass_rejects_an_unknown_smoothing_type() {
     let ops = Operands::new(&df, &[]);
     let args = [1, 0, 2, 0, 2, 9].map(ArgValue::Usize);
     let mut states = volas_compute::pass::States::default();
-    let out = composite_causal_pass(&ops, 1, "macdext", Some("signal"), &args, &mut states);
+    let name = "macdext";
+    let sub = Some("signal");
+    let spec = crate::spec::command_spec(name, sub).unwrap();
+    let cmd = BoundCommand { name, sub, args: &args, series: &[], spec: &spec };
+    let out = composite_causal_pass(&ops, 1, &cmd, &mut states);
     assert_eq!(out.len(), 1);
     assert!(out[0].is_nan());
     assert!(states.after.is_none());

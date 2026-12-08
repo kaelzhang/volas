@@ -232,12 +232,12 @@ mod tests {
         let st = initial_state(&head, &node, usize::MAX).unwrap().unwrap();
         let full = frame(open.clone());
         let mut next = vec![0.0; st.len()];
-        let value = execute_resume_step(&full, &node, &st, (n - 1, 0), &mut next, &mut crate::exec::ResumeScratch::default()).unwrap();
+        let value = execute_resume_step(&full, &node, &st, (n - 1, 0), &mut next, &mut crate::exec::ResumeScratch::default()).unwrap().unwrap();
         let want = execute(&full, &node).unwrap().to_f64_vec().unwrap()[n - 1];
         assert_eq!(value.to_bits(), want.to_bits());
         let mut gap = open;
         gap[n - 1] = f64::NAN;
-        let value = execute_resume_step(&frame(gap), &node, &st, (n - 1, 0), &mut next, &mut crate::exec::ResumeScratch::default()).unwrap();
+        let value = execute_resume_step(&frame(gap), &node, &st, (n - 1, 0), &mut next, &mut crate::exec::ResumeScratch::default()).unwrap().unwrap();
         assert!(value.is_nan());
         assert_eq!(next, st);
     }
@@ -258,12 +258,12 @@ mod tests {
         let kept = frame(open.clone()).slice_data(18, n).unwrap();
         let mut next = vec![0.0; st.len()];
         assert!(execute_resume(&kept, &node, &st, 12, kept.height(), 0).unwrap().is_some());
-        assert!(execute_resume_step(&kept, &node, &st, (12, 0), &mut next, &mut crate::exec::ResumeScratch::default()).is_some());
+        assert!(execute_resume_step(&kept, &node, &st, (12, 0), &mut next, &mut crate::exec::ResumeScratch::default()).unwrap().is_some());
         // the history starts at row 18: nothing is missing, the resume runs
         assert!(execute_resume(&kept, &node, &st, 12, kept.height(), 18).unwrap().is_some());
-        assert!(execute_resume_step(&kept, &node, &st, (12, 18), &mut next, &mut crate::exec::ResumeScratch::default()).is_some());
+        assert!(execute_resume_step(&kept, &node, &st, (12, 18), &mut next, &mut crate::exec::ResumeScratch::default()).unwrap().is_some());
         // a missing new row needs no history: NaN, the state untouched
-        assert!(execute_resume_step(&kept, &node, &st, (5, 0), &mut next, &mut crate::exec::ResumeScratch::default()).unwrap().is_nan());
+        assert!(execute_resume_step(&kept, &node, &st, (5, 0), &mut next, &mut crate::exec::ResumeScratch::default()).unwrap().unwrap().is_nan());
         // the whole frame holds every complete row: the resume runs, through a row before
         // the last as well (the inputs read up to it, borrowed)
         let whole = frame(open);

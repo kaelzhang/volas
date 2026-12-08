@@ -27,7 +27,7 @@ fn exact_flat_and_midpoint_steps_read_constant_rows() {
         }
         let (high, low, volume) = (vec![2.0; row + 1], vec![0.0; row + 1], vec![1.0; row + 1]);
         let mut price = vec![1.0; row + 1];
-        let state = ind::cmf_state(&high[..row], &low[..row], &price[..row], &volume[..row], period, 0).unwrap();
+        let state = ind::cmf_state(&high[..row], &low[..row], &price[..row], &volume[..row], period, 0).unwrap().unwrap();
         for close in [1.0, 1.0_f64.next_up()] {
             price[row] = close;
             let mut next = state.clone();

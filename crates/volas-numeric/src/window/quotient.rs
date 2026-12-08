@@ -40,32 +40,6 @@ impl<const WEIGHTED: bool> SlidingQuotientSum<WEIGHTED> {
         }
     }
 
-    /// Advance to `row`. Each visited row contributes one exact expression
-    /// or is marked missing. A disjoint window retires the entire old state.
-    pub fn step(&mut self, row: usize, at: impl FnMut(usize) -> Option<QuotientSum>) {
-        self.try_step(row, |_| Ok(()), at).expect("cannot grow quotient window");
-    }
-
-    /// The row table required to process `row` from an empty window.
-    pub fn empty_row_storage(window: usize, row: usize) -> u128 {
-        Self::storage_bytes(row.saturating_add(1).min(window))
-    }
-
-    /// Allowance for the old and new quotient row tables during a growth.
-    pub fn row_storage(&self, row: usize) -> u128 {
-        let need = row.saturating_add(1).min(self.window);
-        let old = self.rows.capacity();
-        let target = need.max(old.saturating_mul(2).min(self.window));
-        let replacement = if self.next == Some(row) && need > old {
-            target
-        } else if self.next != Some(row) && self.next != row.checked_add(1) {
-            need
-        } else {
-            0
-        };
-        Self::storage_bytes(old) + Self::storage_bytes(replacement)
-    }
-
     fn storage_bytes(slots: usize) -> u128 {
         limbs::storage::<Option<LimbRational>>(slots)
     }
@@ -76,20 +50,8 @@ impl<const WEIGHTED: bool> SlidingQuotientSum<WEIGHTED> {
             + limbs::storage::<Factor>(self.factors.capacity())
     }
 
-    /// Admit a row-table growth before reading any new row or evicting old
-    /// terms. If the requested storage is refused, the state is unchanged.
-    pub fn try_step(
-        &mut self,
-        row: usize,
-        admit_rows: impl FnOnce(u128) -> Result<(), SpillExhausted>,
-        mut at: impl FnMut(usize) -> Option<QuotientSum>,
-    ) -> Result<(), SpillExhausted> {
-        admit_rows(self.row_storage(row))?;
-        self.try_step_in(row, &SpillBudget::new(u128::MAX), |i| Ok(at(i)))
-    }
-
-    /// Stage new limbs and table growth while the previous endpoint is live.
-    #[doc(hidden)]
+    /// Advance to `row` under the caller’s budget, holding the previous endpoint
+    /// live until the new row, exact limbs, and table growth succeed.
     pub fn try_step_in(
         &mut self, row: usize, budget: &SpillBudget,
         mut at: impl FnMut(usize) -> Result<Option<QuotientSum>, SpillExhausted>,
@@ -213,15 +175,8 @@ impl<const WEIGHTED: bool> SlidingQuotientSum<WEIGHTED> {
         Ok(())
     }
 
-    /// Divide by an exact finite binary sum and round once. A window holding
-    /// missing data has no result. A zero divisor follows IEEE semantics.
-    pub fn divided_by(&self, divisor: &WideSum) -> Option<f64> {
-        self.try_divided_by_in(divisor, &SpillBudget::new(u128::MAX))
-            .expect("cannot allocate quotient projection")
-    }
-
-    /// Admit the projection with the row table and all exact totals live.
-    #[doc(hidden)]
+    /// Divide by an exact finite binary sum and round once. Missing rows
+    /// give no result. The row table and exact totals stay live under the budget.
     pub fn try_divided_by_in(&self, divisor: &WideSum, budget: &SpillBudget) -> Result<Option<f64>, SpillExhausted> {
         if self.missing != 0 {
             return Ok(None);
@@ -293,38 +248,38 @@ fn zero_divisor_retains_the_sign_of_an_exact_quotient_sum() {
     use crate::wide::Wide;
     let mut sum = SlidingQuotientSum::<false>::new(2);
     let rows = [-1.0, 1.0, -1.0, -1.0];
+    let budget = SpillBudget::new(1 << 20);
     let at = |i: usize| {
         let mut term = QuotientSum::default();
-        term.add_weighted_ratio(Wide::of(rows[i]), Wide::of(3.0), Wide::of(1.0));
-        Some(term)
+        term.try_add_weighted_ratio_in(Wide::of(rows[i]), Wide::of(3.0), Wide::of(1.0), &budget)?;
+        Ok(Some(term))
     };
     let zero = WideSum::default();
-    sum.step(0, at);
-    assert_eq!(sum.divided_by(&zero), Some(f64::NEG_INFINITY));
-    sum.step(1, at);
-    assert!(sum.divided_by(&zero).unwrap().is_nan());
+    sum.try_step_in(0, &budget, at).unwrap();
+    assert_eq!(sum.try_divided_by_in(&zero, &budget), Ok(Some(f64::NEG_INFINITY)));
+    sum.try_step_in(1, &budget, at).unwrap();
+    assert!(sum.try_divided_by_in(&zero, &budget).unwrap().unwrap().is_nan());
 }
 
 #[cfg(test)]
 #[test]
 fn quotient_window_refuses_unadmitted_growth_before_visiting_rows() {
     let mut window = SlidingQuotientSum::<false>::new(16);
-    let bytes = window.row_storage(3);
+    let bytes = SlidingQuotientSum::<false>::storage_bytes(4);
     assert!(bytes > 0);
-    assert_eq!(window.try_step(3, |needed| {
-        assert_eq!(needed, bytes);
-        Err(SpillExhausted)
-    }, |_| panic!("a refused growth must not read the source")), Err(SpillExhausted));
+    let short = SpillBudget::new(bytes - 1);
+    assert_eq!(window.try_step_in(3, &short, |_| {
+        panic!("a refused growth must not read the source")
+    }), Err(SpillExhausted));
     assert_eq!(window.next, None);
     assert_eq!(window.rows.capacity(), 0);
     let mut visited = 0;
-    window.try_step(3, |needed| {
-        assert_eq!(needed, bytes);
-        Ok(())
-    }, |_| {
+    let budget = SpillBudget::new(bytes + 1024);
+    window.try_step_in(3, &budget, |_| {
         visited += 1;
-        None
+        Ok(None)
     }).unwrap();
+    assert_eq!(SlidingQuotientSum::<false>::storage_bytes(window.rows.capacity()), bytes);
     assert_eq!(visited, 4);
     assert_eq!(window.next, Some(4));
 }

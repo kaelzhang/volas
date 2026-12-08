@@ -34,11 +34,7 @@ fn keeps_state(node: &BoundNode) -> bool {
     if !matches!(node, Node::Command(_) | Node::Name(_)) {
         return false;
     }
-    as_command(node).is_some_and(|c| {
-        // A Willr operand is evaluated over its consumer's retained input window.
-        // The standalone command still uses its own row step.
-        c.name != "willr" && resume_of(&c) != Resume::Recompute
-    })
+    as_command(node).is_some_and(|c| c.args.spec.keeps_chain_state(&c.args))
 }
 
 /// The nodes of `node` that keep a state, children first.

@@ -3,24 +3,20 @@
 
 use super::*;
 use volas_core::Result;
-use crate::types::ArgValue;
+use crate::complete::BoundCommand;
 use volas_compute::raw::indicators as ind;
 use volas_core::Column;
 
-pub(super) fn dispatch(
-    ops: &Operands,
-    name: &str,
-    sub: Option<&str>,
-    args: &[ArgValue],
-) -> Result<Column> {
+pub(super) fn dispatch(ops: &Operands, cmd: &BoundCommand) -> Result<Column> {
+    let (name, sub, args) = (cmd.name, cmd.sub, cmd.args);
     let close = |i| ops.f64(i, "close");
     let f64col = |v: Vec<f64>| Ok(Column::f64(v));
     if let Some(values) = crate::exec_resume::volatility_values(ops, name, sub, args) {
         return values;
     }
-    if crate::exec_resume::has_finite_difference(name, sub, args) {
+    if cmd.spec.projects_difference(args) {
         return volas_compute::pass::ValueSink::run(ops.frame().storage(), |states| {
-            f64col(crate::exec_resume::composite_causal_pass(ops, ops.len(), name, sub, args, states))
+            f64col(crate::exec_resume::composite_causal_pass(ops, ops.len(), cmd, states))
         });
     }
     match (name, sub) {
@@ -111,7 +107,7 @@ pub(super) fn dispatch(
             if !ops.all_bounded() && (f.iter().any(|x| x.is_infinite()) || s.iter().any(|x| x.is_infinite())) {
                 drop((f, s));
                 return volas_compute::pass::ValueSink::run(ops.frame().storage(), |states| {
-                            f64col(crate::exec_resume::composite_causal_pass(ops, data.len(), name, sub, args, states))
+                            f64col(crate::exec_resume::composite_causal_pass(ops, data.len(), cmd, states))
                         });
             }
             for (fast, slow) in f.iter_mut().zip(s) { *fast -= slow; }
@@ -133,7 +129,7 @@ pub(super) fn dispatch(
                     if inf_leg {
                         drop(line);
                         return volas_compute::pass::ValueSink::run(ops.frame().storage(), |states| {
-                            f64col(crate::exec_resume::composite_causal_pass(ops, data.len(), name, sub, args, states))
+                            f64col(crate::exec_resume::composite_causal_pass(ops, data.len(), cmd, states))
                         });
                     }
                     f64col(line)
@@ -144,7 +140,7 @@ pub(super) fn dispatch(
                     if inf_leg || (!ops.all_bounded() && line.iter().any(|x| x.is_infinite())) {
                         drop(line);
                         return volas_compute::pass::ValueSink::run(ops.frame().storage(), |states| {
-                            f64col(crate::exec_resume::composite_causal_pass(ops, data.len(), name, sub, args, states))
+                            f64col(crate::exec_resume::composite_causal_pass(ops, data.len(), cmd, states))
                         });
                     }
                     // the MACD line warms up with NaN: not known complete
@@ -152,7 +148,7 @@ pub(super) fn dispatch(
                     if !ops.all_bounded() && hist && signal.iter().any(|x| x.is_infinite()) {
                         drop((line, signal));
                         return volas_compute::pass::ValueSink::run(ops.frame().storage(), |states| {
-                            f64col(crate::exec_resume::composite_causal_pass(ops, data.len(), name, sub, args, states))
+                            f64col(crate::exec_resume::composite_causal_pass(ops, data.len(), cmd, states))
                         });
                     }
                     if !hist {
@@ -208,7 +204,7 @@ pub(super) fn dispatch(
                     if !ops.all_bounded() && line.iter().any(|x| x.is_infinite()) {
                         drop(line);
                         return volas_compute::pass::ValueSink::run(ops.frame().storage(), |states| {
-                            f64col(crate::exec_resume::composite_causal_pass(ops, data.len(), name, sub, args, states))
+                            f64col(crate::exec_resume::composite_causal_pass(ops, data.len(), cmd, states))
                         });
                     }
                     f64col(ma_typed(&line, p2, 0, false, ops.origin()))

@@ -180,7 +180,7 @@ fn kernel_parameters_and_state_words_carry_meaning() {
     }).unwrap();
     assert!(ind::cmf_state_admits(2, &pass.before));
     let mut next = pass.before.clone();
-    assert_eq!(ind::cmf_step(&high, &low, &close, &volume, 2, 3, &pass.before, &mut next), Some(0.5));
+    assert_eq!(ind::cmf_step_in(&high, &low, &close, &volume, 2, 3, &pass.before, &mut next, None, 0).unwrap(), Some(0.5));
     assert_eq!(next, pass.after);
 }
 
@@ -214,7 +214,7 @@ fn ordinary_rows_avoid_wide_recovery() {
 #[test]
 fn exact_windows_take_constant_row_work() {
     let cmf = include_str!("../src/raw/indicators/group_a.rs");
-    let step = cmf.split_once("pub fn cmf_step(").unwrap().1.split_once("pub fn dpo_state(").unwrap().0;
+    let step = cmf.split_once("pub fn cmf_step_in(").unwrap().1.split_once("pub fn dpo_state(").unwrap().0;
     assert!(!step.contains("(row + 1 - n..=row).any("), "a continuation must carry the recovery horizon");
     for period in [16, 2000] {
         for level in [0.0, 12.0] {
@@ -251,9 +251,9 @@ fn exact_windows_take_constant_row_work() {
         for value in [1.0, 1.0_f64.next_up()] {
             close[row] = value;
             let mut next = state.clone();
-            let got = ind::cmf_step(&high, &low, &close, &volume, period, row, &state, &mut next).unwrap();
+            let got = ind::cmf_step_in(&high, &low, &close, &volume, period, row, &state, &mut next, None, 0).unwrap().unwrap();
             assert_eq!(got.to_bits(), ((value - 1.0) / period as f64).to_bits());
-            assert_eq!(next, ind::cmf_state(&high, &low, &close, &volume, period, 0).unwrap());
+            assert_eq!(next, ind::cmf_state(&high, &low, &close, &volume, period, 0).unwrap().unwrap());
         }
 
         let rows = row + period + 1;
@@ -268,7 +268,7 @@ fn exact_windows_take_constant_row_work() {
         let mut previous = state;
         let mut next = previous.clone();
         for (i, expected) in batch.iter().enumerate().skip(row) {
-            let got = ind::cmf_step(&high, &low, &close, &volume, period, i, &previous, &mut next).unwrap();
+            let got = ind::cmf_step_in(&high, &low, &close, &volume, period, i, &previous, &mut next, None, 0).unwrap().unwrap();
             assert_eq!(got.to_bits(), expected.to_bits());
             std::mem::swap(&mut previous, &mut next);
         }

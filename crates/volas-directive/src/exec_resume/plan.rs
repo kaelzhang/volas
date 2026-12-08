@@ -269,12 +269,19 @@ impl DirectiveExecPlan {
     pub(super) fn resume_own_in(
         df: Frame<'_>, node: &Ast, state: &[f64], rows: std::ops::Range<usize>, budget: &mut MemoryBudget,
     ) -> Result<AdmittedWorkspace> {
+        let (extent, bytes) = Self::resume_own_layout(df, node, state, rows);
+        Self::admit_resume(extent, bytes, budget)
+    }
+
+    fn resume_own_layout(
+        df: Frame<'_>, node: &Ast, state: &[f64], rows: std::ops::Range<usize>,
+    ) -> (usize, u128) {
         let start = match node.continuation() {
             Continuation::Own(cmd) => super::window_start(node, cmd, rows.start),
             _ => unreachable!("an owned continuation"),
         };
         let bytes = Self::resume_own_bytes(df, node, state, rows.clone(), start);
-        Self::admit_resume(rows.end - start, bytes, budget)
+        (rows.end - start, bytes + AdmittedWorkspace::owner_bytes())
     }
 
     fn resume_own_bytes(
@@ -313,7 +320,8 @@ impl DirectiveExecPlan {
         let input = command_input_bytes(Some(df), cmd).0.saturating_mul(working as u128);
         let stage_kernel = (width as u128 * 8).max(kernel as u128 * 8);
         let step = if !recursive && super::resume_of(cmd) == crate::spec::Resume::Step { 2 * stage_kernel } else { stage_kernel };
-        let frame = added + next + stage_kernel;
+        // The returned column owns a shared buffer beside the framed next state.
+        let frame = added + next + stage_kernel.max(size_of::<volas_core::Column>() as u128);
         let peak = match gather {
             Some(gather) => {
                 let mapped = gather.map + gather.values;
@@ -331,12 +339,19 @@ impl DirectiveExecPlan {
         let slot = plan.push_workspace(0, bytes);
         let (plan, workspace) = plan.admit_with_conditional_workspace(budget, slot)?;
         plan.finish();
-        Ok(workspace)
+        Ok(workspace.with_resident(AdmittedWorkspace::owner_bytes()))
     }
 
     pub(super) fn resume_chain_in(
         df: Frame<'_>, node: &Ast, state: &[f64], rows: std::ops::Range<usize>, budget: &mut MemoryBudget,
     ) -> Result<AdmittedWorkspace> {
+        let (extent, bytes) = Self::resume_chain_layout(df, node, state, rows);
+        Self::admit_resume(extent, bytes, budget)
+    }
+
+    fn resume_chain_layout(
+        df: Frame<'_>, node: &Ast, state: &[f64], rows: std::ops::Range<usize>,
+    ) -> (usize, u128) {
         let Continuation::Chain(chain) = node.continuation() else { unreachable!("a chained continuation") };
         let span = super::state::chain_span(state).unwrap_or(0);
         let held = rows.start.min(span);
@@ -345,8 +360,13 @@ impl DirectiveExecPlan {
         let added = rows.len() as u128 * 8;
         let mut slice = MaterializationPlan::new("directive continuation inputs", working);
         df.plan_owned_slice(rows.start - held, rows.end, &mut slice);
+        // The owned slice and the slot table keep their shared column owners
+        // live through the next node. The index has its own shared owner.
+        let column = size_of::<volas_core::Column>() as u128;
+        let slice_owners = (df.data().width() as u128 + 1) * column
+            + size_of::<volas_core::Index>() as u128;
         let mut live = slice.peak_bytes() + size_of_val(state) as u128
-            + chain.nodes.len() as u128 * size_of::<volas_core::Column>() as u128;
+            + slice_owners + chain.nodes.len() as u128 * column;
         let next = size_of_val(state) as u128
             + (chain.span.saturating_sub(span) as u128) * (chain.nodes.len() as u128) * 8;
         let mut peak = live;
@@ -357,13 +377,24 @@ impl DirectiveExecPlan {
             let start = (rows.start - held) + super::window_start(own, cmd, held);
             let run = Self::resume_own_bytes(df, own, saved, rows.clone(), start)
                 .saturating_sub(size_of_val(saved) as u128);
-            let handoff = added + working_bytes + size_of_val(saved) as u128;
+            let handoff = added + working_bytes + size_of_val(saved) as u128 + column;
             peak = peak.max(live + next + run.max(handoff));
-            live += working_bytes;
+            live += working_bytes + column;
         }
         let (top, _) = node_bytes(Some(df), &chain.top);
-        peak = peak.max(live + next + top * working as u128);
-        Self::admit_resume(working, peak, budget)
+        peak = peak.max(live + next + top * working as u128 + 2 * column);
+        (working, peak + AdmittedWorkspace::owner_bytes())
+    }
+
+    #[cfg(test)]
+    pub(super) fn continuation_peak(
+        df: Frame<'_>, node: &Ast, state: &[f64], rows: std::ops::Range<usize>,
+    ) -> u128 {
+        match node.continuation() {
+            Continuation::Own(_) => Self::resume_own_layout(df, node, state, rows).1,
+            Continuation::Chain(_) => Self::resume_chain_layout(df, node, state, rows).1,
+            Continuation::None => unreachable!("a planned continuation"),
+        }
     }
 
 }
@@ -422,7 +453,7 @@ fn indicator_scratch(df: Option<Frame<'_>>, node: &BoundNode, rows: usize, origi
     let recurse = |node: &BoundNode| indicator_scratch(df, node, rows, origin, mode);
     let own = |cmd: &Command<Bound>| {
         let capture = !matches!(mode, ExecMode::Stateless);
-        let warm_output = if capture && super::workset::uses_recovery_window(&cmd.name)
+        let warm_output = if capture && cmd.args.spec.uses_recovery_window()
             && rows >= cmd.args.spec.window_resume_reach(&cmd.args)
             && rows < crate::lookback::warm_span(cmd.args.spec.lookback_of(&cmd.args)).saturating_add(2)
         {
@@ -430,7 +461,7 @@ fn indicator_scratch(df: Option<Frame<'_>>, node: &BoundNode, rows: usize, origi
         } else {
             0
         };
-        if let Some(layout) = super::workset::kernel_workset(&cmd.name, cmd.sub.as_deref(), &cmd.args.values, rows, capture) {
+        if let Some(layout) = super::workset::kernel_workset(&super::bound(cmd), rows, capture) {
             return warm_output.saturating_add(layout.peak_bytes.saturating_sub(layout.retained_bytes));
         }
         // The optional booleans and the byte validity scratch coexist with the
@@ -443,7 +474,7 @@ fn indicator_scratch(df: Option<Frame<'_>>, node: &BoundNode, rows: usize, origi
         let candle = if matches!((cmd.name.as_str(), cmd.sub.as_deref()), ("style", Some("doji"))) {
             rows as u128 * size_of::<f64>() as u128
         } else { 0 };
-        let composite = super::window::composite_scratch(&cmd.name, cmd.sub.as_deref(), &cmd.args.values, rows, origin);
+        let composite = super::window::composite_scratch(&super::bound(cmd), rows, origin);
         composite
             .max(super::workset::window_scratch(df, cmd, rows))
             .max(super::workset::trima_scratch(df, cmd, rows, !matches!(mode, ExecMode::Stateless)))
@@ -546,7 +577,7 @@ fn command_input_bytes(df: Option<Frame<'_>>, cmd: &Command<Bound>) -> (u128, u1
 fn command_bytes(df: Option<Frame<'_>>, cmd: &Command<Bound>) -> (u128, u128) {
     let (peak, kept) = command_input_bytes(df, cmd);
     let out = command_output_bytes(cmd);
-    if super::window::has_finite_difference(&cmd.name, cmd.sub.as_deref(), &cmd.args.values) {
+    if cmd.args.spec.projects_difference(&cmd.args) {
         return (peak.max(kept.saturating_add(out)), out);
     }
     let recursive = cmd.args.spec.history(&cmd.args) == crate::spec::History::Recursive;

@@ -228,19 +228,19 @@ pub(crate) mod overlap;
 /// -> `momentum` -> `cycle` chain is an internal split of the one command table. A
 /// recursive line runs on the complete rows of its inputs (see `crate::complete`).
 fn dispatch(df: Frame<'_>, cmd: &Command<Bound>) -> Result<Column> {
-    let (name, sub, args) = (cmd.name.as_str(), cmd.sub.as_deref(), &cmd.args.values[..]);
-    if cmd.args.spec.emits_position() {
+    let bound = crate::exec_resume::bound(cmd);
+    if bound.spec.emits_position() {
         df.check_computed_positions()?;
     }
-    if cmd.args.spec.history(args) == History::Recursive {
-        return crate::complete::compute(df, &cmd.series, |ops| overlap::dispatch(ops, name, sub, args));
+    if bound.spec.history(bound.args) == History::Recursive {
+        return crate::complete::compute(df, &cmd.series, |ops| overlap::dispatch(ops, &bound));
     }
-    overlap::dispatch(&Operands::new(df, &cmd.series), name, sub, args)
+    overlap::dispatch(&Operands::new(df, &cmd.series), &bound)
 }
 
 /// Execute one bound command against inputs already resolved by the continuation owner.
 pub(crate) fn execute_inputs(ops: &Operands, cmd: &crate::complete::BoundCommand) -> Result<Column> {
-    overlap::dispatch(ops, cmd.name, cmd.sub, cmd.args)
+    overlap::dispatch(ops, cmd)
 }
 
 fn window_values(
@@ -255,11 +255,6 @@ pub use crate::exec_resume::{
     replay_live, replay_raw, ResumeScratch, WithStates,
 };
 pub use crate::exec_resume::prefix::requires_prefix_checkpoint;
-#[doc(hidden)]
-pub use crate::exec_resume::execute_resume_in;
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub use crate::exec_resume::measure_projection_reads;
 
 /// `hv`'s annualization factor √(bars per year), from its bound arguments
 /// `[period, time_frame, trading_days, session_minutes]` — the one owner of the rule,
@@ -813,14 +808,15 @@ mod tests {
         // and a `next` of the wrong length all decline, so the refresh takes the Vec path.
         let mut next = [0.0; 2];
         assert!(execute_resume_step(&df, &p("stochrsi.k:14,14,3"), &[1.0], (5, 0), &mut next[..1], &mut crate::exec::ResumeScratch::default())
+            .unwrap()
             .is_none());
-        assert!(execute_resume_step(&df, &p("llv:5"), &[1.0], (5, 0), &mut next[..1], &mut crate::exec::ResumeScratch::default()).is_none());
-        assert!(execute_resume_step(&df, &p("rsi:14"), &[1.0, 1.0], (5, 0), &mut next[..1], &mut crate::exec::ResumeScratch::default()).is_none());
+        assert!(execute_resume_step(&df, &p("llv:5"), &[1.0], (5, 0), &mut next[..1], &mut crate::exec::ResumeScratch::default()).unwrap().is_none());
+        assert!(execute_resume_step(&df, &p("rsi:14"), &[1.0, 1.0], (5, 0), &mut next[..1], &mut crate::exec::ResumeScratch::default()).unwrap().is_none());
         // a composite average declines a state of the wrong length, and a row past the end
-        assert!(execute_resume_step(&df, &p("apo"), &[1.0, 1.0], (5, 0), &mut next[..2], &mut crate::exec::ResumeScratch::default()).is_none());
+        assert!(execute_resume_step(&df, &p("apo"), &[1.0, 1.0], (5, 0), &mut next[..2], &mut crate::exec::ResumeScratch::default()).unwrap().is_none());
         let apo = initial_state(&df, &p("apo"), usize::MAX).unwrap().unwrap();
         let mut n = apo.clone();
-        assert!(execute_resume_step(&df, &p("apo"), &apo, (df.height(), 0), &mut n, &mut crate::exec::ResumeScratch::default()).is_none());
+        assert!(execute_resume_step(&df, &p("apo"), &apo, (df.height(), 0), &mut n, &mut crate::exec::ResumeScratch::default()).unwrap().is_none());
     }
 }
 
