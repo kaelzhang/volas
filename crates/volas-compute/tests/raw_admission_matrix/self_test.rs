@@ -56,7 +56,7 @@ fn seeded_failures() -> Vec<String> {
             case.cascade[0] = 0.0
         }),
         ("mean", Shape { mean: true, ..Shape::default() }, |case| {
-            case.mean.as_mut().unwrap().push(9.0, 9.0, 0);
+            case.mean.as_mut().unwrap().try_push(9.0, 9.0, 0).unwrap();
         }),
         ("smoothing", Shape { smoothing: true, ..Shape::default() }, |case| {
             indicators::SmoothingCodec::ema(3).advance(case.smoothing.as_mut().unwrap(), 9.0).unwrap();
