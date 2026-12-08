@@ -1,25 +1,23 @@
 //! Streaming CSV reader with per-column type inference.
 
+mod inference;
 mod records;
 
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use volas_core::numeric::i64_to_f64_exact;
 use volas_core::{
     datetime, Column, ColumnView, DataFrame, Index, MemoryBudget, Result, StrBuffer,
-    StrBufferBuilder, Tz, Validity, VolasError,
+    StrBufferBuilder, Tz, VolasError,
 };
 
+use inference::infer_column_in_budget;
 use records::{map_bytes, na_bytes, na_tokens, set_bytes, vec_bytes, Live, Records};
 
 // Each shared Buffer wraps its Vec allocation with ownership and tail metadata.
 const BUFFER_OWNER: u128 = (6 * size_of::<usize>()) as u128;
-// The nullable layout holds a shared bitmap in addition to its word buffer.
-const VALIDITY_OWNER: u128 = (16 * size_of::<usize>()) as u128;
 
 /// pandas's default missing-value tokens (`STR_NA_VALUES`). A numeric column
 /// with any of these (trimmed) entries upcasts to `f64` with `NaN`, exactly as
@@ -284,9 +282,7 @@ fn read_csv_table_at(
 
 fn append_record(record: &records::Record<'_>, cells: &mut [StrBufferBuilder], live: &mut Live) -> Result<()> {
     if record.len() != cells.len() {
-        return Err(VolasError::Value(format!(
-            "bad CSV record: found {} fields, expected {}", record.len(), cells.len()
-        )));
+        return Err(record.wrong_width(cells.len()));
     }
     for (builder, token) in cells.iter_mut().zip(record.iter()) {
         let before = builder.capacity_bytes();
@@ -294,126 +290,6 @@ fn append_record(record: &records::Record<'_>, cells: &mut [StrBufferBuilder], l
         live.bytes += builder.capacity_bytes() - before;
     }
     Ok(())
-}
-
-enum Inferred {
-    Pending,
-    Int { float_exact: bool },
-    Float,
-    Bool,
-    Text,
-}
-
-fn decide_type(cells: &StrBuffer, na: &HashSet<String>, live: &mut Live) -> Result<(Inferred, bool, usize)> {
-    // The integer spelling of any finite f64 is at most 309 decimal digits.
-    let mut exact = live.string(309, "CSV float token scratch")?;
-    let mut inferred = Inferred::Pending;
-    let mut missing = false;
-    let mut dropped_bytes = 0;
-    for cell in cells.iter() {
-        if na.contains(cell) {
-            missing = true;
-            dropped_bytes += cell.len();
-            continue;
-        }
-        let t = cell.trim();
-        inferred = match inferred {
-            Inferred::Pending | Inferred::Int { .. } => {
-                let prefix_exact = !matches!(inferred, Inferred::Int { float_exact: false });
-                if let Ok(value) = t.parse::<i64>() {
-                    Inferred::Int { float_exact: prefix_exact && i64_to_f64_exact(value).is_some() }
-                } else if prefix_exact && float_token(t, &mut exact).is_some() {
-                    Inferred::Float
-                } else if matches!(inferred, Inferred::Pending) && boolean_token(t).is_some() {
-                    Inferred::Bool
-                } else {
-                    Inferred::Text
-                }
-            }
-            Inferred::Float if float_token(t, &mut exact).is_some() => Inferred::Float,
-            Inferred::Bool if boolean_token(t).is_some() => Inferred::Bool,
-            _ => Inferred::Text,
-        };
-    }
-    live.release(exact.capacity() as u128);
-    Ok((inferred, missing, dropped_bytes))
-}
-
-fn boolean_token(t: &str) -> Option<bool> {
-    if t.eq_ignore_ascii_case("true") {
-        Some(true)
-    } else if t.eq_ignore_ascii_case("false") {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-fn token_validity(cells: &StrBuffer, na: &HashSet<String>, missing: bool, live: &mut Live) -> Result<Validity> {
-    if !missing {
-        return Ok(Validity::dense());
-    }
-    let n = cells.len();
-    let bytes = n.div_ceil(64) as u128 * size_of::<u64>() as u128 + BUFFER_OWNER + VALIDITY_OWNER;
-    live.retain(n, bytes, "CSV validity")?;
-    Validity::from_valid_iter(n, cells.iter().map(|cell| !na.contains(cell)))
-}
-
-/// Decide from the raw tokens before allocating the winning buffer. Text is
-/// transferred unchanged unless missing tokens have payloads to remove.
-fn infer_column_in_budget(
-    cells: StrBuffer, na: &HashSet<String>, live: &mut Live, raw_bytes: u128,
-) -> Result<Column> {
-    let n = cells.len();
-    if n == 0 {
-        return Column::from_str_buffer(cells, Validity::dense());
-    }
-    let (inferred, missing, dropped_bytes) = decide_type(&cells, na, live)?;
-    let column = match inferred {
-        Inferred::Int { .. } => {
-            let valid = token_validity(&cells, na, missing, live)?;
-            let mut values = live.vec(n, "CSV integer values")?;
-            values.extend(cells.iter().enumerate().map(|(i, cell)| {
-                if valid.is_valid(i) { cell.trim().parse().expect("classified integer") } else { 0 }
-            }));
-            live.retain(1, BUFFER_OWNER, "CSV integer buffer owner")?;
-            Column::i64_with(values, valid)?
-        }
-        Inferred::Float | Inferred::Pending => {
-            let mut values = live.vec(n, "CSV float values")?;
-            values.extend(cells.iter().map(|cell| {
-                if na.contains(cell) { f64::NAN } else { cell.trim().parse().expect("classified float") }
-            }));
-            live.retain(1, BUFFER_OWNER, "CSV float buffer owner")?;
-            Column::f64(values)
-        }
-        Inferred::Bool => {
-            let valid = token_validity(&cells, na, missing, live)?;
-            let mut values = live.vec(n, "CSV boolean values")?;
-            values.extend(cells.iter().enumerate().map(|(i, cell)| {
-                valid.is_valid(i) && boolean_token(cell.trim()).expect("classified boolean")
-            }));
-            live.retain(1, BUFFER_OWNER, "CSV boolean buffer owner")?;
-            Column::bool_with(values, valid)?
-        }
-        Inferred::Text => {
-            let valid = token_validity(&cells, na, missing, live)?;
-            if dropped_bytes == 0 {
-                return Column::from_str_buffer(cells, valid);
-            }
-            let payload = cells.buffers().1.len() - dropped_bytes;
-            let bytes = (n as u128 + 1) * size_of::<i64>() as u128 + payload as u128 + 2 * BUFFER_OWNER;
-            live.retain(n, bytes, "CSV rewritten text")?;
-            let mut rewritten = StrBufferBuilder::try_with_capacities(n, payload)?;
-            for (i, cell) in cells.iter().enumerate() {
-                rewritten.push(if valid.is_valid(i) { cell } else { "" });
-            }
-            Column::from_str_buffer(rewritten.finish(), valid)?
-        }
-    };
-    drop(cells);
-    live.release(raw_bytes);
-    Ok(column)
 }
 
 #[cfg(test)]
@@ -428,21 +304,9 @@ fn infer_column(cells: StrBuffer, na: &HashSet<String>) -> Result<Column> {
     infer_column_in_budget(cells, na, &mut live, raw_bytes)
 }
 
-/// A present cell as the float64 it denotes, or `None` when it is not a number
-/// float64 holds faithfully: not float-parseable, a `nan` spelling (only an NA
-/// token is missing), or an integer literal float64 cannot hold exactly
-/// (`9007199254740993`, `9223372036854775809`). An integer literal is exact when
-/// the float's exact decimal expansion equals it.
-fn float_token(t: &str, exact: &mut String) -> Option<f64> {
-    let x = t.parse::<f64>().ok().filter(|x| !x.is_nan())?;
-    let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
-    if !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Some(x); // a decimal / exponent / inf literal: float precision applies
-    }
-    let magnitude = digits.trim_start_matches('0');
-    exact.clear();
-    write!(exact, "{:.0}", x.abs()).expect("writing to a String cannot fail");
-    (exact == if magnitude.is_empty() { "0" } else { magnitude }).then_some(x)
+#[cfg(test)]
+fn float_token(t: &str, _scratch: &mut String) -> Option<f64> {
+    inference::parse_float(t)
 }
 
 #[cfg(test)]

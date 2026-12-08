@@ -161,11 +161,20 @@ pub fn parse_ns_in_tz(s: &str, tz: &Tz) -> Result<i64> {
         let wall = today.with_time(h, mi, sec.min(59), nano).expect("a parsed time is valid");
         return tz.localize_with_carry(wall, i64::from(sec == 60) * NS_PER_SEC);
     }
-    let (preview, suffix) = match s.char_indices().nth(64) {
-        Some((end, _)) => (&s[..end], "..."),
-        None => (s, ""),
-    };
+    let (preview, suffix) = text_preview(s);
     Err(VolasError::Value(format!("could not parse datetime {preview:?}{suffix}")))
+}
+
+fn text_preview(text: &str) -> (&str, &'static str) {
+    // Leave room for the diagnostic around the preview even when characters escape.
+    let mut escaped_bytes = 0;
+    for (count, (offset, ch)) in text.char_indices().enumerate() {
+        escaped_bytes += ch.escape_debug().map(char::len_utf8).sum::<usize>();
+        if count == 64 || escaped_bytes > 448 {
+            return (&text[..offset], "...");
+        }
+    }
+    (text, "")
 }
 
 /// The instant of the wall clock `wall` read at the fixed offset `offset_secs`
@@ -425,7 +434,10 @@ pub fn epoch_to_ns_f64(value: f64, unit: &str) -> Result<i64> {
 pub fn epoch_text_to_ns(text: &str, unit: &str) -> Result<i64> {
     let scale = epoch_scale(unit)?;
     let t = text.trim();
-    let bad = || VolasError::Value(format!("could not parse epoch {t:?} (a decimal number)"));
+    let bad = || {
+        let (preview, suffix) = text_preview(t);
+        VolasError::Value(format!("could not parse epoch {preview:?}{suffix} (a decimal number)"))
+    };
     let (neg, body) = match t.as_bytes().first() {
         Some(b'-') => (true, &t[1..]),
         Some(b'+') => (false, &t[1..]),
@@ -436,21 +448,32 @@ pub fn epoch_text_to_ns(text: &str, unit: &str) -> Result<i64> {
         None => (body, 0),
     };
     let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
-    if (int.is_empty() && frac.is_empty()) || !digits(int) || !digits(frac) {
+    if int.is_empty() && frac.is_empty() {
         return Err(bad());
     }
-    // value = D × 10^pow (D the significant digits), then × the unit's ns
-    let all = format!("{int}{frac}");
-    let mut sig = all.trim_start_matches('0');
-    let mut pow = exp as i64 - frac.len() as i64 + scale.ilog10() as i64;
-    // past 36 significant digits only the rounding needs the rest (as a sticky bit)
-    let sticky = sig.len() > 36 && sig[36..].bytes().any(|b| b != b'0');
-    if sig.len() > 36 {
-        pow += (sig.len() - 36) as i64;
-        sig = &sig[..36];
+    // Keep enough leading digits for the integer and round digit. The rest
+    // affect rounding only when a discarded digit is nonzero.
+    const KEPT_DIGITS: usize = 36;
+    let mut d = 0i128;
+    let mut significant = 0;
+    let mut sticky = false;
+    for byte in int.bytes().chain(frac.bytes()) {
+        if !byte.is_ascii_digit() {
+            return Err(bad());
+        }
+        let digit = byte - b'0';
+        if significant == 0 && digit == 0 {
+            continue;
+        }
+        significant += 1;
+        if significant <= KEPT_DIGITS {
+            d = d * 10 + i128::from(digit);
+        } else {
+            sticky |= digit != 0;
+        }
     }
-    let d = sig.bytes().fold(0i128, |acc, b| acc * 10 + (b - b'0') as i128); // ≤ 36 digits
+    let discarded = significant.saturating_sub(KEPT_DIGITS) as i64;
+    let pow = i64::from(exp) + (discarded - frac.len() as i64) + i64::from(scale.ilog10());
     let magnitude = if d == 0 {
         Some(0)
     } else if pow >= 0 {
@@ -467,7 +490,10 @@ pub fn epoch_text_to_ns(text: &str, unit: &str) -> Result<i64> {
         .map(|v| if neg { -v } else { v })
         .ok_or_else(out_of_range)
         .and_then(instant_wide)
-        .map_err(|_| epoch_out_of_range(t, unit))
+        .map_err(|_| {
+            let (preview, suffix) = text_preview(t);
+            epoch_out_of_range(format_args!("{preview}{suffix}"), unit)
+        })
 }
 
 /// `p / 2^k` rounded half to even, for `0 ≤ p < 2^83`.

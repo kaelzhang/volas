@@ -95,6 +95,9 @@ pub(super) struct Records<'a, R> {
     end: usize,
     eof: bool,
     first: bool,
+    ordinal: u64,
+    line: u64,
+    after_cr: bool,
     output: Vec<u8>,
     ends: Vec<usize>,
 }
@@ -116,6 +119,9 @@ impl<'a, R: Read> Records<'a, R> {
             end: 0,
             eof: false,
             first: true,
+            ordinal: 0,
+            line: 1,
+            after_cr: false,
             output,
             ends,
         })
@@ -143,6 +149,8 @@ impl<'a, R: Read> Records<'a, R> {
     pub(super) fn next(&mut self, live: &mut Live, context: &'static str) -> Result<Option<Record<'_>>> {
         let mut bytes = 0;
         let mut fields = 0;
+        let mut record_line = None;
+        let mut start_of_file = self.first;
         loop {
             if self.start == self.end && !self.eof {
                 self.refill()?;
@@ -152,6 +160,22 @@ impl<'a, R: Read> Records<'a, R> {
                 &mut self.output[bytes..],
                 &mut self.ends[fields..],
             );
+            let mut input = &self.input[self.start..self.start + consumed];
+            if start_of_file {
+                input = input.strip_prefix(b"\xef\xbb\xbf").unwrap_or(input);
+                start_of_file = false;
+            }
+            // csv-core discards leading blank lines. Count those separately
+            // to locate the first byte of the record, including an opening quote.
+            if record_line.is_none() {
+                let blank = input.iter().take_while(|&&b| matches!(b, b'\r' | b'\n')).count();
+                advance_lines(&input[..blank], &mut self.line, &mut self.after_cr);
+                input = &input[blank..];
+                if !input.is_empty() {
+                    record_line = Some(self.line);
+                }
+            }
+            advance_lines(input, &mut self.line, &mut self.after_cr);
             self.start += consumed;
             bytes += written;
             fields += counted;
@@ -168,13 +192,15 @@ impl<'a, R: Read> Records<'a, R> {
                     self.ends.resize(self.ends.capacity(), 0);
                 }
                 ReadRecordResult::Record => {
-                    let invalid = || VolasError::Value(format!("{context}: invalid UTF-8 in CSV field"));
+                    self.ordinal += 1;
+                    let location = Location { ordinal: self.ordinal, line: record_line.unwrap_or(self.line) };
+                    let invalid = || location.error(context, format_args!("invalid UTF-8 in CSV field"));
                     let text = std::str::from_utf8(&self.output[..bytes]).map_err(|_| invalid())?;
                     let ends = &self.ends[..fields];
                     if ends.iter().any(|&end| !text.is_char_boundary(end)) {
                         return Err(invalid());
                     }
-                    return Ok(Some(Record { text, ends }));
+                    return Ok(Some(Record { text, ends, location }));
                 }
                 ReadRecordResult::End => return Ok(None),
             }
@@ -186,14 +212,44 @@ impl<'a, R: Read> Records<'a, R> {
     }
 }
 
+// Match the tokenizer's CR/LF/CRLF dialect, including pairs split across reads.
+fn advance_lines(input: &[u8], line: &mut u64, after_cr: &mut bool) {
+    let mut count = 0;
+    let mut cr = *after_cr;
+    for &byte in input {
+        count += u64::from(byte == b'\r' || (byte == b'\n' && !cr));
+        cr = byte == b'\r';
+    }
+    *line += count;
+    *after_cr = cr;
+}
+
+#[derive(Clone, Copy)]
+struct Location {
+    ordinal: u64,
+    line: u64,
+}
+
+impl Location {
+    fn error(self, context: &str, detail: std::fmt::Arguments<'_>) -> VolasError {
+        let Self { ordinal, line } = self;
+        VolasError::Value(format!("{context}: record {ordinal} (line {line}): {detail}"))
+    }
+}
+
 pub(super) struct Record<'a> {
     text: &'a str,
     ends: &'a [usize],
+    location: Location,
 }
 
 impl<'a> Record<'a> {
     pub(super) fn len(&self) -> usize {
         self.ends.len()
+    }
+
+    pub(super) fn wrong_width(&self, expected: usize) -> VolasError {
+        self.location.error("bad CSV record", format_args!("found {} fields, expected {expected}", self.len()))
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = &'a str> + 'a {

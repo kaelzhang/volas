@@ -1,0 +1,167 @@
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::path::Path;
+
+use volas_core::{datetime::epoch_text_to_ns, DataFrame, MemoryBudget, VolasError};
+use volas_io::{read_csv_table_from_reader, ReadCsvOptions};
+
+thread_local! {
+    static LIVE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+}
+
+struct MeasureLive;
+
+#[global_allocator]
+static ALLOCATOR: MeasureLive = MeasureLive;
+
+// Use the default moving reallocation, which measures both blocks during the copy.
+unsafe impl GlobalAlloc for MeasureLive {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: System receives the caller's layout unchanged.
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() {
+            let _ = LIVE.try_with(|state| {
+                if let Some((current, peak)) = state.get() {
+                    let current = current + layout.size();
+                    state.set(Some((current, peak.max(current))));
+                }
+            });
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        let _ = LIVE.try_with(|state| {
+            if let Some((current, peak)) = state.get() {
+                state.set(Some((current - layout.size(), peak)));
+            }
+        });
+        // SAFETY: this block was allocated by System with the same layout.
+        unsafe { System.dealloc(ptr, layout) };
+    }
+}
+
+fn measure<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    LIVE.with(|state| state.set(Some((0, 0))));
+    let value = f();
+    let (_, peak) = LIVE.with(|state| state.replace(None)).unwrap();
+    (value, peak)
+}
+
+#[test]
+fn epoch_rounding_is_exact_without_joining_digits() {
+    for (unit, tie) in [("ns", "2.5"), ("us", "0.0025"), ("ms", "0.0000025"), ("s", "0.0000000025")] {
+        for (sign, multiplier) in [("", 1), ("-", -1)] {
+            for (suffix, expected) in [("0", 2), ("1", 3)] {
+                let text = format!("{sign}{tie}{}{suffix}", "0".repeat(128 * 1024));
+                let (value, peak) = measure(|| epoch_text_to_ns(&text, unit));
+                assert_eq!(value.unwrap(), expected * multiplier);
+                assert_eq!(peak, 0, "epoch conversion allocated {peak} bytes");
+            }
+        }
+    }
+    for (text, expected) in [
+        ("+15e-1", 2), ("-15e-1", -2), ("-.5", 0), ("2.499999999999999999999999999999999999999", 2),
+        ("9223372036854775807.4999", i64::MAX), ("-9223372036854775807.4999", i64::MIN + 1),
+    ] {
+        assert_eq!(epoch_text_to_ns(text, "ns").unwrap(), expected);
+    }
+    for text in ["9223372036854775807.5", "-9223372036854775807.5", "-9223372036854775808"] {
+        assert!(matches!(epoch_text_to_ns(text, "ns"), Err(VolasError::Overflow(_))));
+    }
+    for text in ["\u{1}🧪".repeat(64 * 1024), format!("9223372036854775808.{}", "0".repeat(128 * 1024))] {
+        let (error, peak) = measure(|| epoch_text_to_ns(&text, "ns"));
+        assert!(error.is_err());
+        assert!(peak < 2048, "epoch error allocated {peak} live bytes");
+    }
+}
+
+fn csv_frame(input: &str, cap: u64, options: &ReadCsvOptions) -> volas_core::Result<DataFrame> {
+    read_csv_table_from_reader(input.as_bytes(), options, MemoryBudget::with_cap(Some(cap)))?
+        .into_frame(&[], None)
+}
+
+fn assert_cap_tracks_peak(input: &str) {
+    let options = ReadCsvOptions::default();
+    let mut low = 0;
+    let mut high = 4 * 1024 * 1024;
+    while low + 1 < high {
+        let cap = (low + high) / 2;
+        match csv_frame(input, cap, &options) {
+            Ok(_) => high = cap,
+            Err(VolasError::Memory(_)) => low = cap,
+            Err(error) => panic!("unexpected CSV error: {error}"),
+        }
+    }
+    let (frame, peak) = measure(|| csv_frame(input, high, &options));
+    assert!(frame.is_ok());
+    assert!(peak as u64 <= high && high * 10 <= peak as u64 * 11, "cap {high}, peak {peak}");
+    assert!(matches!(csv_frame(input, high - 1, &options), Err(VolasError::Memory(_))));
+}
+
+#[test]
+fn numeric_tokens_are_parsed_once_for_the_winning_candidate() {
+    // Both numeric parsers are called in classification. Materialization must
+    // consume their results instead of calling either parser a second time.
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut source = std::fs::read_to_string(src.join("lib.rs")).unwrap();
+    let inference = src.join("inference.rs");
+    if inference.is_file() {
+        source.push_str(&std::fs::read_to_string(inference).unwrap());
+    }
+    assert_eq!(source.matches(".parse").count(), 2, "extra CSV numeric parse sites");
+
+    const CAP: u64 = 1024 * 1024;
+    let options = ReadCsvOptions::default();
+    let input = "integer,float,mixed\r\n,1.25,-000\r\n-9223372036854775808,+inf,\r\n7,-inf,1.5\r\n-0,NA,18446744073709551616\r\n";
+    let frame = csv_frame(input, CAP, &options).unwrap();
+    let ints = frame.column("integer").unwrap();
+    assert!(!ints.is_valid(0));
+    assert_eq!(&ints.as_i64().unwrap()[1..], &[i64::MIN, 7, 0]);
+    let floats = frame.column("float").unwrap().as_f64().unwrap();
+    assert_eq!(&floats[..3], &[1.25, f64::INFINITY, f64::NEG_INFINITY]);
+    assert!(floats[3].is_nan());
+    let mixed = frame.column("mixed").unwrap().as_f64().unwrap();
+    assert_eq!(mixed[0].to_bits(), (-0.0_f64).to_bits());
+    assert!(mixed[1].is_nan());
+    assert_eq!(&mixed[2..], &[1.5, 18_446_744_073_709_551_616.0]);
+
+    let no_na = ReadCsvOptions { keep_default_na: false, ..Default::default() };
+    let huge_integer = "9".repeat(1024);
+    for tail in ["nan", "9223372036854775809", huge_integer.as_str()] {
+        let input = format!("x\n 001 \n1.25\n{tail}\n");
+        let frame = csv_frame(&input, CAP, &no_na).unwrap();
+        let column = frame.column("x").unwrap();
+        assert_eq!(column.str_at(0), Some(" 001 "));
+        assert_eq!(column.str_at(2), Some(tail));
+    }
+
+    for row in ["1234567\n-54321\n", "\"\"\n-54321\n", "\"\"\n-54321.5\n"] {
+        assert_cap_tracks_peak(&format!("x\n{}", row.repeat(4096)));
+    }
+
+    // After decoding, leave room for the retained strings and frame metadata,
+    // but no room for the candidate. A late text token can still transfer raw storage.
+    let prefix = format!("x\n{}", "12\n".repeat(4094));
+    for (tail, typing_bytes) in [("no", 64 * 1024), ("12", 64 * 1024), (".5", 64 * 1024), (".5", 80 * 1024)] {
+        let input = format!("{prefix}{tail}\n");
+        let mut table = read_csv_table_from_reader(input.as_bytes(), &options, MemoryBudget::with_cap(Some(CAP))).unwrap();
+        table.charge_option_bytes(1, u128::from(CAP - typing_bytes), "fixture bytes").unwrap();
+        let result = table.into_frame(&[], None);
+        match (tail, result) {
+            ("no", Ok(frame)) => {
+                let column = frame.column("x").unwrap();
+                assert_eq!(column.str_at(0), Some("12"));
+                assert_eq!(column.str_at(4094), Some(tail));
+            }
+            (".5", Ok(frame)) if typing_bytes == 80 * 1024 => {
+                let values = frame.column("x").unwrap().as_f64().unwrap();
+                assert_eq!((values[0], values[4094]), (12.0, 0.5));
+            }
+            ("12" | ".5", Err(VolasError::Memory(message))) if typing_bytes == 64 * 1024 => {
+                assert!(message.contains("CSV integer values"));
+            }
+            (_, result) => panic!("unexpected CSV result for {tail} with {typing_bytes} bytes: {result:?}"),
+        }
+    }
+}
