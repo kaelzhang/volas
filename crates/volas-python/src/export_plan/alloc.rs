@@ -17,16 +17,16 @@ use super::{drift, Buffer, Build, Cells};
 
 impl Cells {
     /// What one cell of an array of `dtype` holds.
-    fn of(dtype: &Bound<'_, PyArrayDescr>) -> PyResult<Self> {
-        Ok(match NumpyKind::of_dtype(dtype) {
+    fn of(dtype: &Bound<'_, PyArrayDescr>) -> Self {
+        match NumpyKind::of_dtype(dtype) {
             NumpyKind::Bool => Self::Bool,
             NumpyKind::Object => Self::Object,
             // StringDType's NumPy conversion owns its variable payload. The
             // listed array buffer is its descriptor-sized slots.
             NumpyKind::VarText | NumpyKind::Signed | NumpyKind::Unsigned | NumpyKind::Float | NumpyKind::Complex | NumpyKind::Instant
-            | NumpyKind::Duration | NumpyKind::FixedText | NumpyKind::Bytes | NumpyKind::Void => Self::Typed(dtype.itemsize()),
-            NumpyKind::Other => return Err(drift(format!("it builds unsupported NumPy dtype {dtype}"))),
-        })
+            | NumpyKind::Duration | NumpyKind::FixedText | NumpyKind::Bytes | NumpyKind::Void
+            | NumpyKind::Other => Self::Typed(dtype.itemsize()),
+        }
     }
 }
 
@@ -42,7 +42,7 @@ impl Build {
     ) -> PyResult<Bound<'py, PyAny>> {
         // A zero-cell array holds nothing, whatever its item.
         let cells = if shape.contains(&0) { 0 } else { crate::numpy_array::admit_shape(shape, dtype.itemsize())? };
-        self.take_array(cells, Cells::of(dtype)?)?;
+        self.take_array(cells, Cells::of(dtype))?;
         crate::numpy_array::empty(py, dtype, shape)
     }
 
@@ -50,7 +50,7 @@ impl Build {
     /// writes in place.
     pub(crate) fn zeros<'py, T: Element>(&mut self, py: Python<'py>, shape: &[usize]) -> PyResult<Bound<'py, PyArrayDyn<T>>> {
         let cells = crate::numpy_array::admit_shape(shape, size_of::<T>())?;
-        self.take_array(cells, Cells::of(&T::get_dtype(py))?)?;
+        self.take_array(cells, Cells::of(&T::get_dtype(py)))?;
         crate::numpy_array::zeros::<T>(py, shape)
     }
 
@@ -67,7 +67,7 @@ impl Build {
         if array.dtype().is_equiv_to(dtype) {
             return Ok(values.clone());
         }
-        self.take_array(array.len(), Cells::of(dtype)?)?;
+        self.take_array(array.len(), Cells::of(dtype))?;
         values.call_method1("astype", (dtype,))
     }
 
@@ -128,7 +128,7 @@ impl Build {
         values: impl FnOnce() -> PyResult<Vec<T>>,
         cells: usize,
     ) -> PyResult<Bound<'py, PyAny>> {
-        self.take_array(cells, Cells::of(&T::get_dtype(py))?)?;
+        self.take_array(cells, Cells::of(&T::get_dtype(py)))?;
         let values = values()?;
         if values.len() != cells {
             return Err(drift(format!("it builds {} values where the plan lists {cells}", values.len())));
@@ -146,7 +146,7 @@ impl Build {
         cols: usize,
     ) -> PyResult<Bound<'py, PyAny>> {
         let cells = crate::numpy_array::admit_shape(&[rows, cols], size_of::<T>())?;
-        self.take_array(cells, Cells::of(&T::get_dtype(py))?)?;
+        self.take_array(cells, Cells::of(&T::get_dtype(py)))?;
         Ok(crate::numpy_array::matrix_from_vec(py, values()?, rows, cols)?.into_any())
     }
 

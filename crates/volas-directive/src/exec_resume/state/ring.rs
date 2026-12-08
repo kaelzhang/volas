@@ -121,9 +121,6 @@ fn decode_node<'a>(cmd: &Command<Bound>, words: &'a [f64], handled: &Cell<bool>)
         handled.set(true);
         return None;
     };
-    if super::super::window::is_legacy_projection(&bound, node.kernel) {
-        return None;
-    }
     if node.reach != super::ring_layout(&bound)?.reach {
         return None;
     }

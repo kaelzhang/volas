@@ -71,6 +71,21 @@ def test_void_and_bool_export_keep_numpy_conversion(dtype):
         assert result.tobytes() == expected.tobytes()
 
 
+def test_custom_dtype_export_keeps_numpy_conversion():
+    from numpy._core._multiarray_umath import _get_sfloat_dtype
+
+    dtype_class = _get_sfloat_dtype()
+    requested = dtype_class()
+    assert requested.kind not in set('biufcMmUTSVO')
+    cells = np.array([1.25, -2.5, 0.0], dtype=np.float64)
+    expected = cells.astype(requested)
+    frame = DataFrame({'value': cells})
+    for result in (np.asarray(frame['value'], dtype=requested),
+                   np.asarray(frame, dtype=requested)[:, 0]):
+        assert result.dtype == expected.dtype
+        np.testing.assert_array_equal(result.astype(np.float64), expected.astype(np.float64))
+
+
 @pytest.mark.parametrize('dtype', ['S0', 'S2', 'V0', 'V2'])
 def test_bytes_and_void_declarations_keep_the_same_zero_read_refusal(dtype):
     class Declared:

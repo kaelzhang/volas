@@ -12,7 +12,8 @@ from hypothesis.stateful import initialize, precondition, rule
 import volas
 
 from . import build, contracts
-from .data import EPOCHS, NS, PERIOD_COLUMN, Schema, make_rows, regimes
+from .data import EPOCHS, NS, Schema, make_rows, regimes
+from .inventory import PERIOD_COLUMN
 from .ledger import TF_NS, TfLedger, last_close, period_start
 from .machine_base import FrameMachine
 

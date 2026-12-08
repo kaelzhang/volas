@@ -9,11 +9,10 @@ The generated crate runs offline with an allocation guard and one test thread.
 import argparse
 import json
 from pathlib import Path
+import sys
 
-if __package__:
-    from . import build_config as processes
-else:
-    import build_config as processes
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts import build_config as processes  # noqa: E402
 
 
 def type_name(spec):
@@ -99,7 +98,6 @@ TOTAL = {
     "smoothing::SmoothingCodec::same_binding",
 }
 QUERIES_AND_ACTIONS = {
-    "indicators::FiniteMeanRecovery::push",  # warm-up returns no mean yet
     "indicators::MaStage::initial_width",
     "indicators::MaStage::t3_capture_layout",
     "indicators::adx_fallback_layout",
@@ -117,7 +115,10 @@ NAN_REJECTS = {"indicators::Momentum::at", "indicators::stoch_fastk_at", "indica
 
 def state_capture(name, slots, *parameters):
     args = [*(f"input.prefix({slot})" for slot in slots), *parameters]
-    return f"indicators::{name}({', '.join(args)})"
+    capture = f"indicators::{name}({', '.join(args)})"
+    if name in {"cci_state", "cmf_state", "coppock_state", "sum_state", "vr_state"}:
+        capture += ".unwrap()"
+    return capture
 
 
 # Each predicate uses the producer for its ordinary stage, periods and options.
@@ -140,7 +141,7 @@ STATE_PREDICATE_CAPTURES = {
     "crsi": ("crsi_final_state", (0,), "3", "3", "3"),
     "dema": ("dema_final_state", (0,), "3"),
     "di": ("plus_di_final_state", (2, 0, 1), "3"),
-    "dkx": ("dkx_state", (1, 2, 0, 1), "Some(input.period(0))", "0"),
+    "dkx": ("dkx_state", (0, 1, 2, 3), "Some(input.period(0))", "0"),
     "dm": ("plus_dm_final_state", (2, 0), "3"),
     "dpo": ("dpo_state", (0,), "input.period(0)", "0"),
     "dx": ("dx_final_state", (2, 0, 1), "3"),
@@ -197,6 +198,7 @@ STATE_PREDICATE_CAPTURES = {
 STATE_SOURCES = {
     **{f"indicators::{name}_state_admits": state_capture(*source)
        for name, source in STATE_PREDICATE_CAPTURES.items()},
+    "indicators::dkx_step": state_capture(*STATE_PREDICATE_CAPTURES["dkx"]),
     "indicators::MaStage::admits_own": (
         "{ let stage = input.stage(input.period(0)); let mut words = input.stage_state()?; "
         "words.truncate(stage.state_len() - stage.carried_inputs()); Some(words) }"
@@ -204,6 +206,8 @@ STATE_SOURCES = {
     "indicators::MaStage::admits_state": "input.stage_state()",
     "indicators::MaStage::admits_chained": "input.chained_stage_state()",
     "indicators::MaStage::admits_recursive_scale": "input.chained_stage_state()",
+    "indicators::FiniteComposition::admits": "input.projection_state()",
+    "indicators::FiniteComposition::step": "input.projection_state()",
     "indicators::RecursivePpo::admits": "indicators::RecursivePpo::new(3, 5, 1)?.state(input.prefix(0), 0)",
     **{f"indicators::{name}": "indicators::ht_core_state(input.prefix(0))" for name in (
         "ht_dcperiod_resume", "ht_dcperiod_resume_one", "ht_phasor_resume")},
@@ -228,12 +232,17 @@ STATE_SOURCES = {
 }
 
 RECEIVER_FIXTURES = {
-    "FiniteMeanRecovery": "indicators::FiniteMeanRecovery::new(indicators::MaStage::new(3, 0).unwrap()).unwrap()",
+    "FiniteComposition": "projection_fixture()",
+    "FiniteMeanRecovery": (
+        "indicators::FiniteMeanRecovery::try_new_in(indicators::MaStage::new(3, 0).unwrap(), None, 0)"
+        ".unwrap().unwrap()"
+    ),
     "MaSnapshots": (
         "case.input.snapshot_stage()"
         ".capture_pass(&[1.0; SNAPSHOT_ROWS], 0, &[SNAPSHOT_MARK], None).unwrap().unwrap().1"
     ),
     "Momentum": "indicators::Momentum::Roc",
+    "KernelWorkset": "volas_compute::raw::KernelWorkset::values(case.input.len)",
     "RecursivePpo": "indicators::RecursivePpo::new(3, 5, 1).unwrap()",
     "SmoothingCodec": SMOOTHING_CODEC,
     "SmoothingState": f"{SMOOTHING_CODEC}.capture(&[1.0; 8]).unwrap()",
@@ -274,10 +283,11 @@ def call_for(path, function):
     name = path.split("::")[-1]
     owner = path.split("::")[1] if path.count("::") == 2 else None
     args = []
+    bindings = []
     fields = set()
     columns = 0
     periods = 0
-    recovery = owner == "FiniteMeanRecovery" and name in {"new", "try_new_in"}
+    recovery = owner == "FiniteMeanRecovery" and name == "try_new_in"
     receiver = None
     receiver_period = None
     if path in RECURSIVE_ONLY:
@@ -303,9 +313,11 @@ def call_for(path, function):
 
     # Rustdoc uses canonical definition paths even for re-exported public items.
     target = path.replace("smoothing::", "indicators::", 1) if path.startswith("smoothing::") else path
+    if owner == "KernelWorkset":
+        target = f"volas_compute::raw::KernelWorkset::{name}"
     for argname, arg_type in function["sig"]["inputs"]:
         kind = type_name(arg_type)
-        if kind == "&[f64]" and name == "wide_finite_mean":
+        if kind == "&[f64]" and name == "wide_finite_mean_in":
             # The stage averages a window of its own period.
             arg = f"case.input.window({columns}, {receiver_period})"
             columns += 1
@@ -316,8 +328,10 @@ def call_for(path, function):
             # The stage's carried inputs, the last of them the row being stepped.
             arg = column()
             arg = f"&{arg}[..{receiver}.carried_inputs().min(case.input.column_len({columns - 1}))]"
-        elif kind == "&[f64]" and argname not in {"state", "own", "words", "snapshot"}:
+        elif kind == "&[f64]" and argname not in {"state", "own", "words", "snapshot", "previous"}:
             arg = column()
+        elif kind == "Option<&[f64]>":
+            arg = f"case.input.switch.then(|| {column()})"
         elif kind.startswith("[&[f64]; "):
             arg = "[" + ", ".join(column() for _ in range(int(kind.split("; ")[1][:-1]))) + "]"
         elif kind == "&[f64]":
@@ -407,10 +421,14 @@ def call_for(path, function):
         elif kind == "&[Option<bool>]":
             arg = f"case.input.truth({columns})"
             columns += 1
+        elif kind == "impl Fn" and owner == "FiniteComposition":
+            arg = f"|_, row| {column()}.get(row).copied()"
         elif kind == "impl Fn":
             arg = "|x, _| x" if argname == "project" else "|i| i as f64"
         elif kind == "impl FnOnce" and argname == "wide":
             arg = "|| None"
+        elif kind == "impl FnOnce" and name == "measure_finite_composition_work":
+            arg = "|| ()"
         elif kind == "&mut [f64; S]":
             arg = "&mut case.cascade"
         elif kind in ("Self", "&Self", "&mut Self"):
@@ -431,10 +449,12 @@ def call_for(path, function):
                 target = f"{arg}.{name}"
                 continue
         elif kind == "MaStage" and recovery:
-            fields.add("recovery" if name == "new" else "capped_recovery")
+            fields.add("capped_recovery")
             arg = "case.input.stage(case.input.recovery_period)"
         elif kind == "MaStage":
             arg = f"case.input.stage({period()})"
+        elif kind == "Option<MaStage>":
+            arg = f"case.input.switch.then(|| case.input.stage({period()}))"
         elif kind == "&mut VolatilityState":
             fields.add("volatility")
             arg = "case.volatility.as_mut().unwrap()"
@@ -449,6 +469,9 @@ def call_for(path, function):
             arg = WORKSPACE
         elif kind == "Option<AdmittedWorkspace>":
             arg = f"case.input.switch.then(|| {WORKSPACE})"
+        elif kind == "Option<&AdmittedWorkspace>":
+            bindings.append(f"let workspace = case.input.switch.then(|| {WORKSPACE});")
+            arg = "workspace.as_ref()"
         elif kind in ENUM_FIXTURES:
             arg = f"indicators::{kind}::{ENUM_FIXTURES[kind]}"
         else:
@@ -505,6 +528,8 @@ def call_for(path, function):
     if path == "indicators::candle_pattern_with_input_fact":
         expression = f"case.input.recognize({call})"
         columns = 4
+    if bindings:
+        expression = "{ " + " ".join([*bindings, expression]) + " }"
     return columns, periods, fields, expression
 
 

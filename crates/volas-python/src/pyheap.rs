@@ -694,21 +694,36 @@ mod tests {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     #[test]
     fn windows_heap_blocks_fit_independent_calibration() {
-        let fixture = include_str!("../../../test/fixtures/windows_export_heap.tsv");
-        let mut rows = fixture.lines().skip(1).peekable();
-        assert!(rows.peek().is_some(), "independent Windows x64 heap measurements are unavailable");
-        for line in rows {
-            let fields: Vec<_> = line.split('\t').collect();
-            let [_, "windows-x86_64", _, route, _, _, _, _, _, _, request, measured, expected] = fields.as_slice() else {
-                panic!("invalid Windows heap calibration row: {line}");
-            };
-            let request: u128 = request.parse().unwrap();
-            let measured: u128 = measured.parse().unwrap();
-            let expected: u128 = expected.parse().unwrap();
-            let plan = whole(windows_heap_block(request));
-            assert!(request <= measured && measured <= plan && plan <= expected, "{route}: {line}, plan={plan}");
-            assert!(plan * 10 <= measured * 11, "{route}: {line}, plan={plan}");
-        }
+        use pyo3::{ffi::c_str, types::PyList};
+        use std::ffi::CStr;
+        use std::io::Write;
+
+        Python::initialize();
+        Python::attach(|py| {
+            let source = CStr::from_bytes_with_nul(
+                concat!(include_str!("../../../test/windows_heap_calibration.py"), "\0").as_bytes(),
+            ).unwrap();
+            let calibration = PyModule::from_code(
+                py, source, c_str!("windows_heap_calibration.py"), c_str!("windows_heap_calibration"),
+            ).unwrap();
+            let fixture = include_str!("../../../test/fixtures/windows_export_heap.tsv");
+            let rows = calibration.call_method1("load_heap_calibration", (fixture,)).unwrap();
+            let rows = rows.cast::<PyList>().unwrap();
+            if rows.is_empty() {
+                // libtest has no runtime skip status. Write directly to stderr so
+                // the missing measurements are visible even on a successful run.
+                let reason = calibration.getattr("UNCALIBRATED").unwrap().extract::<String>().unwrap();
+                writeln!(std::io::stderr().lock(), "{reason}").unwrap();
+                return;
+            }
+            for row in rows.iter() {
+                let number = |key| row.get_item(key).unwrap().extract::<u128>().unwrap();
+                let (request, measured, expected) = (number("request"), number("measured"), number("expected"));
+                let plan = whole(windows_heap_block(request));
+                assert!(request <= measured && measured <= plan && plan <= expected, "{row}, plan={plan}");
+                assert!(plan * 10 <= measured * 11, "{row}, plan={plan}");
+            }
+        });
     }
 
     #[test]

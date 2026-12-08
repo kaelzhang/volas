@@ -125,7 +125,9 @@ fn zero_period_resumes_decline_before_writing() {
     decline!(efi_resume_one(&data, &data, 0, 3); 3);
     decline!(tsi_resume_one(&data, 0, 2, 3); 6);
     decline!(tsi_resume_one(&data, 2, 0, 3); 6);
-    decline!(coppock_step(&data, 0, 2, 1, 0); 6);
+    let mut coppock_next = [42.0; 6];
+    assert!(ind::coppock_step_in(&data, 0, 2, 1, 0, &[0.0; 6], &mut coppock_next, None, 0).unwrap().is_none());
+    assert_eq!(coppock_next, [42.0; 6]);
     for (name, result) in [
         ("kdj RSV", ind::kdj_final_state(&data, &data, &data, 0, 2, 2, 50., true)),
         ("kdj K", ind::kdj_final_state(&data, &data, &data, 2, 0, 2, 50., true)),

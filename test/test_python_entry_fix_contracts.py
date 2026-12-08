@@ -135,12 +135,10 @@ def test_filled_object_export_never_builds_cells_for_filled_slots(entry, source)
     # one: the export of an all-missing column holds only the output array and
     # the column's missing mask and its inverse. Measured in a fresh process by
     # the footprint, whatever the interpreter's allocator hooks.
-    from .export_peak_measurement import interval_child_env
-    from .test_export_plans import INTERVAL
-    from .test_series_admission_plans import _run
+    from .export_peak_measurement import run_measuring_child
 
     length = 2_000_000
-    out = _run(INTERVAL + textwrap.dedent(f"""
+    out = run_measuring_child(textwrap.dedent(f"""
         import gc, numpy as np
         from volas import DataFrame
         length, source = {length}, {source!r}
@@ -154,12 +152,12 @@ def test_filled_object_export_never_builds_cells_for_filled_slots(entry, source)
         obj = frame if {entry!r} == 'frame' else frame['x']
         obj.iloc[0:2].to_numpy(dtype='object', na_value=0)
         gc.collect()
-        base = reset()
+        base = begin_interval()
         got = obj.to_numpy(dtype='object', na_value=0)
-        peak = usage()[1] - base
+        peak = interval_peak_bytes(base)
         assert got.dtype == object and got.shape[0] == length and (got == 0).all()
         print(peak)
-    """), env=interval_child_env())
+    """))
     peak = int(out.split()[-1])
     # The output holds one pointer per slot; a second pointer per slot (a list
     # or an intermediate array of discarded cells) fails this budget.

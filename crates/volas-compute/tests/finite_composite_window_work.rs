@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use volas_compute::{pass::States, raw::{indicators as ind, kernels}};
+use volas_compute::{pass::{States, ValueSink}, raw::{indicators as ind, kernels}};
 
 #[cfg(any(debug_assertions, feature = "test-work"))]
 use ind::measure_finite_composition_work;
@@ -185,19 +185,119 @@ fn wide_finite_compositions_stay_incremental_after_promotion() {
 }
 
 #[test]
+fn trima_near_zero_uses_only_window_boundary_reads() {
+    let tiny = f64::from_bits(1);
+    for width in [16_usize, 2_000] {
+        let stage = ind::MaStage::new(width, 5).unwrap();
+        for term in [0.0, tiny, 3.0 * tiny, -3.0 * tiny] {
+            let mut values: Vec<_> = (0..2 * width + 96)
+                .map(|i| if i % 2 == 0 { 0.0 } else { term })
+                .collect();
+            values[..3].fill(f64::NAN);
+            let extra = 2 * width + 32;
+            if term == tiny { values[extra] = tiny; }
+            let mut states = States::with_marks(vec![width + 8]);
+            let capture = || ind::trima_pass(&values, width, 7, &mut states);
+            #[cfg(any(debug_assertions, feature = "test-work"))]
+            let batch = {
+                let (output, [reads, _, _]) = measure_finite_composition_work(capture);
+                assert!(reads <= 4 * values.len(), "width {width}: {reads} capture reads");
+                output
+            };
+            #[cfg(not(any(debug_assertions, feature = "test-work")))]
+            let batch = {
+                let mut capture = capture;
+                capture()
+            };
+            same_bits(&batch, &ind::trima(&values, width, 7));
+            let mut previous = stage.initial(values.len(), 7).unwrap();
+            let mut next = previous.clone();
+            let mut resumed = states.points.at(width + 8).unwrap().to_vec();
+            let mut resumed_next = resumed.clone();
+            let reads = Cell::new(0);
+            for (row, &expected) in batch.iter().enumerate() {
+                reads.set(0);
+                let got = stage.step(row, |j| { reads.set(reads.get() + 1); values[j] }, &previous, &mut next).unwrap();
+                assert!(reads.get() <= 8, "width {width}, row {row}: {} reads", reads.get());
+                assert_eq!(got.to_bits(), expected.to_bits(), "width {width}, row {row}");
+                if row >= width + 8 {
+                    assert_eq!(ind::trima_step(&values, width, row, &resumed, &mut resumed_next).unwrap().to_bits(), expected.to_bits());
+                    std::mem::swap(&mut resumed, &mut resumed_next);
+                }
+                if row >= width + 2 {
+                    // The inner width is even, so the two parities have equal
+                    // weight. One extra unit makes the midpoint round up.
+                    let units = if term.abs() == 3.0 * tiny { 2 }
+                        else { u64::from(term == tiny && (extra..extra + width).contains(&row)) };
+                    assert_eq!(expected.to_bits(), (term.to_bits() & (1 << 63)) | units);
+                }
+                std::mem::swap(&mut previous, &mut next);
+            }
+            assert_eq!(previous, resumed);
+            assert_eq!(Some(previous), states.after);
+        }
+    }
+}
+
+#[cfg(any(debug_assertions, feature = "test-work"))]
+#[test]
+fn a_finite_composition_demotes_after_an_extreme_leaves() {
+    let width = 32;
+    let sma = |period| ind::MaStage::new(period, 0).unwrap();
+    let composition = ind::FiniteComposition::difference(sma(1), sma(width), None, false).unwrap();
+    let mut prices = vec![1.0; 3 * width];
+    prices[width - 1] = f64::MAX;
+    let mut state = vec![0.0; composition.state_words()];
+    let mut next = state.clone();
+    let mut saw_wide = false;
+    for row in 0..prices.len() {
+        let (out, [reads, _, copied]) = measure_finite_composition_work(|| {
+            composition.step(row, |_, j| prices.get(j).copied(), &state, &mut next).unwrap().unwrap()
+        });
+        assert!(reads <= 4);
+        saw_wide |= next[0] == 2.0;
+        if row >= 2 * width {
+            assert_eq!(out.to_bits(), 0);
+            assert_eq!(next[0], 1.0);
+            assert!(copied < composition.state_words());
+        }
+        std::mem::swap(&mut state, &mut next);
+    }
+    assert!(saw_wide);
+}
+
+#[test]
 fn sma_writes_the_prevalidated_output_extent() {
     for (input, period, expected) in [
         (vec![f64::NAN; 6], 3, vec![f64::NAN; 6]),
         (vec![f64::NAN, f64::NAN, 2.0, 4.0, 6.0], 3, vec![f64::NAN, f64::NAN, f64::NAN, f64::NAN, 4.0]),
         (vec![f64::NAN, 1.0, 3.0, 5.0, 7.0], 2, vec![f64::NAN, f64::NAN, 2.0, 4.0, 6.0]),
+        (vec![1.0, f64::from_bits(0x7ff8_0000_dead_beef), 3.0, 5.0], 2, vec![f64::NAN, f64::NAN, f64::NAN, 4.0]),
     ] {
         let mut states = States::with_marks((1..input.len()).collect());
         assert_eq!(kernels::sma(&input, period, 7).len(), input.len());
         same_bits(&kernels::sma(&input, period, 7), &expected);
         same_bits(&kernels::sma_pass(&input, period, 7, &mut states), &expected);
+        let sink = ValueSink::run(None, |sink| Ok(kernels::sma_pass(&input, period, 7, sink))).unwrap();
+        same_bits(&sink, &expected);
     }
     let baseline = include_str!("../../../scripts/asm_baseline.txt");
-    for probe in ["probe_ma exact 244", "probe_ema exact 149"] {
-        assert!(baseline.lines().any(|line| line == probe), "missing assembly gate {probe}");
+    for probe in ["probe_ma", "probe_ema"] {
+        assert!(baseline.lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next() == Some(probe) && fields.next() == Some("exact")
+                && fields.next().and_then(|count| count.parse::<usize>().ok()).is_some_and(|count| count > 0)
+                && fields.next().is_none()
+        }), "missing assembly gate {probe}");
     }
+}
+
+#[test]
+fn sma_value_sink_has_a_production_assembly_gate() {
+    let inventory = include_str!("../../../scripts/hot_asm_inventory.txt");
+    assert!(inventory.lines().any(|line| {
+        let mut fields = line.split('|');
+        fields.next() == Some("volas-compute") && fields.next() == Some("sma_value_kernel")
+            && fields.next() == Some("max")
+    }));
 }

@@ -39,7 +39,7 @@ const SENTINEL: f64 = f64::from_bits(0x7ff8_0000_0000_0042);
 /// every word of `next` as handed in (a step that continues may write it).
 fn step_keeps_next(frame: &volas_core::DataFrame, node: &volas_directive::types::Ast, words: &[f64]) -> bool {
     let mut next = vec![SENTINEL; words.len()];
-    let stepped = execute_resume_step(frame, node, words, (CUT, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default());
+    let stepped = execute_resume_step(frame, node, words, (CUT, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()).unwrap();
     stepped.is_some() || next.iter().all(|x| x.to_bits() == SENTINEL.to_bits())
 }
 
@@ -92,7 +92,7 @@ fn a_pair_of_states_is_not_read_out_of_one() {
         assert_ne!(initial_state(&frame, &node, CUT).unwrap().unwrap().len(), one.len(), "{text}");
         assert!(execute_resume(&frame, &node, &one, CUT, ROWS, 0).unwrap().is_none(), "{text}: resumed from one state");
         let mut next = one.clone();
-        assert!(execute_resume_step(&frame, &node, &one, (CUT, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()).is_none(), "{text}: stepped from one state");
+        assert!(execute_resume_step(&frame, &node, &one, (CUT, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()).unwrap().is_none(), "{text}: stepped from one state");
     }
 }
 
@@ -179,7 +179,7 @@ fn a_rejected_step_preserves_the_output_words() {
         let node = parse(text).unwrap();
         let state = initial_state(&frame, &node, CUT).unwrap().unwrap();
         let mut next = vec![SENTINEL; state.len()];
-        if execute_resume_step(&frame, &node, &state, (CUT, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()).is_none() {
+        if execute_resume_step(&frame, &node, &state, (CUT, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()).unwrap().is_none() {
             failures.push(format!("{text}: its own state does not step"));
         }
         for at in 0..state.len() {
@@ -187,7 +187,7 @@ fn a_rejected_step_preserves_the_output_words() {
                 let mut words = state.clone();
                 words[at] = value;
                 let mut next = vec![SENTINEL; words.len()];
-                match execute_resume_step(&frame, &node, &words, (CUT, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()) {
+                match execute_resume_step(&frame, &node, &words, (CUT, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()).unwrap() {
                     Some(_) => stepped += 1,
                     None if next.iter().all(|x| x.to_bits() == SENTINEL.to_bits()) => declined += 1,
                     None => failures.push(format!("{text}: word {at} = {value}")),
@@ -244,7 +244,7 @@ fn a_missing_row_cannot_step_a_kernel_of_the_wrong_shape() {
     frame.set_column("close", volas_core::Column::f64(close)).unwrap();
     let mut next = vec![SENTINEL; broken.len()];
     assert!(execute_resume_step(&frame, &node, &broken, (CUT, 0), &mut next,
-        &mut volas_directive::exec::ResumeScratch::default()).is_none());
+        &mut volas_directive::exec::ResumeScratch::default()).unwrap().is_none());
     assert!(next.iter().all(|x| x.to_bits() == SENTINEL.to_bits()));
 }
 
@@ -278,7 +278,7 @@ fn missing_rows_preserve_a_valid_unseeded_cursor() {
     assert_eq!(words(&next), words(&state));
     let mut next = vec![SENTINEL; state.len()];
     let value = execute_resume_step(&frame, &node, &state, (1, 0), &mut next,
-        &mut volas_directive::exec::ResumeScratch::default()).unwrap();
+        &mut volas_directive::exec::ResumeScratch::default()).unwrap().unwrap();
     assert!(value.is_nan());
     assert_eq!(words(&next), words(&state));
 }

@@ -188,8 +188,7 @@ pub(super) fn admits(node: &crate::types::Ast, words: &[f64]) -> bool {
 }
 
 fn kernel_max_len(cmd: &BoundCommand) -> usize {
-    let current = super::anchor_plan::kernel_max_len(cmd).unwrap_or(0);
-    current.max(super::window::legacy_projection_words(cmd.name, cmd.sub, cmd.args).unwrap_or(0))
+    super::anchor_plan::kernel_max_len(cmd).unwrap_or(0)
 }
 
 /// [`admits`] over indexed words supplied by `word_at`, validating chain framing,
@@ -277,6 +276,9 @@ fn admits_node_range(
 fn kernel_admits(cmd: &BoundCommand, kernel: &[f64]) -> bool {
     use crate::exec::arg_usize;
     use volas_compute::raw::indicators as ind;
+    if cmd.spec.captures_empty_kernel() {
+        return kernel.is_empty();
+    }
     if cmd.name == "mavp" {
         return super::mavp::Mavp::new(cmd.args).admits(kernel);
     }
@@ -290,7 +292,7 @@ fn kernel_admits(cmd: &BoundCommand, kernel: &[f64]) -> bool {
     let p = |i| arg_usize(cmd.args, i);
     match (cmd.name, cmd.sub) {
         ("avgprice" | "medprice" | "typprice" | "wclprice" | "tr" | "bop", _)
-        | ("mom" | "roc" | "rocp" | "rocr" | "rocr100" | "willr", _) => kernel.is_empty(),
+        | ("mom" | "roc" | "rocp" | "rocr" | "rocr100", _) => kernel.is_empty(),
         ("dema", _) => ind::dema_state_admits(kernel),
         ("tema", _) => ind::tema_state_admits(kernel),
         ("t3", _) => ind::t3_state_admits(kernel),
@@ -363,7 +365,7 @@ fn kernel_admits(cmd: &BoundCommand, kernel: &[f64]) -> bool {
             let (stages, k) = super::window::stoch_stages(cmd.name, cmd.sub, cmd.args);
             ind::stoch_state_admits(&stages[..k], kernel)
         }
-        ("apo" | "ppo" | "bias" | "dma" | "macdext", _) => super::window::composite_admits(cmd.name, cmd.sub, cmd.args, kernel),
+        ("apo" | "ppo" | "bias" | "dma" | "macdext", _) => super::window::composite_admits(cmd, kernel),
         _ => false, // LCOV_EXCL_LINE every resumable command has a state decoder
     }
 }

@@ -4,6 +4,11 @@
 use volas_numeric::exact::Csum;
 use volas_numeric::wide::{Wide, WideSum};
 use crate::guard::Slide;
+use super::finite_linear::TrimaNumerator;
+mod trima_row;
+use trima_row::trima_can_restore_difference;
+pub(super) use trima_row::{TRIMA_STATE_WORDS, trima_admits, trima_write_initial};
+pub(crate) use trima_row::trima_row;
 use crate::raw::kernels;
 use crate::raw::smoothing::{self, ema_k, Weighted};
 
@@ -211,25 +216,6 @@ pub fn trima_workset(rows: usize, period: usize, source: Option<&[f64]>) -> crat
     }
 }
 
-#[cold]
-#[inline(never)]
-fn trima_value(period: usize, row: usize, term: impl Fn(usize) -> f64) -> f64 {
-    super::FiniteComposition::trima(period)
-        .and_then(|composition| composition.value(row, |_, j| Some(term(j))))
-        .unwrap_or(f64::NAN)
-}
-
-#[inline]
-fn trima_near_underflow(rounded: f64, exact: impl FnOnce() -> f64) -> f64 {
-    if rounded.abs() <= f64::MIN_POSITIVE {
-        let candidate = exact();
-        if candidate.abs() <= f64::MIN_POSITIVE {
-            return candidate;
-        }
-    }
-    rounded
-}
-
 volas_numeric::fma_dispatch! {
 /// Fused TRIMA batch pass with terminal-state publication.
 pub fn trima_pass[S: crate::pass::StateSink](data: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
@@ -253,25 +239,25 @@ pub fn trima_pass[S: crate::pass::StateSink](data: &[f64], period: usize, origin
     }
     let Some(mut out) = states.output(n, f64::NAN) else { return Vec::new(); };
     let (a, b) = trima_windows(period);
-    // Move the triangular numerator by the entering and leaving inner sums.
-    // The parallel rounded-means slide preserves the checkpoint layout used by trima_row.
     let af = a as f64;
     let bf = b as f64;
     let mut sum1 = Csum::default();
     let mut sum2 = Csum::default();
     let mut numerator = Csum::default();
+    let mut reproject = false;
     let mut clean = true;
     let Some(mut ring) = crate::pass::scratch(states, b, out.capacity() as u128 * 8) else { return Vec::new(); };
     ring.resize(b, 0.0);
     let mut slot = 0usize;
     let mut inner_cnt = 0usize;
-    // The preceding delayed sum is the unrounded inner numerator leaving this row.
-    // The rounded ring still supplies the outer slide's checkpoint words.
+    // The delayed sum supplies the lagging slide in the continuation state.
     let mut ahead = Csum::default();
     let mut ahead_bad = 0usize;
     let delayed = |j: usize| if j + 1 >= b { data[j + 1 - b] } else { f64::NAN };
     for i in 0..n {
-        if i >= period {
+        // Reuse the inner numerator already maintained by each slide. A
+        // checkpoint also needs the partial convolution before warm-up ends.
+        if i >= if S::CAPTURE { b } else { period } {
             numerator.sub_sum(&ahead);
         }
         for (j, enter) in [(i, true), (i.wrapping_sub(a), false)] {
@@ -304,8 +290,10 @@ pub fn trima_pass[S: crate::pass::StateSink](data: &[f64], period: usize, origin
         if !clean {
             break;
         }
-        if i + 1 >= a {
+        if S::CAPTURE || i + 1 >= a {
             numerator.add_sum(&sum1);
+        }
+        if i + 1 >= a {
             let inner = sum1.mean(af);
             sum2.add(inner);
             if inner_cnt >= b {
@@ -330,22 +318,40 @@ pub fn trima_pass[S: crate::pass::StateSink](data: &[f64], period: usize, origin
                 break;
             }
             if inner_cnt >= b {
-                out[i] = trima_near_underflow(sum2.mean(bf), || {
+                let rounded = sum2.mean(bf);
+                out[i] = rounded;
+                if rounded.abs() <= f64::MIN_POSITIVE {
                     if numerator.is_exact() {
-                        numerator.mean(af * bf)
+                        out[i] = TrimaNumerator::correct_narrow(numerator, rounded, a, b);
+                    } else if S::CAPTURE {
+                        clean = false;
+                        break;
                     } else {
-                        trima_value(period, i, |j| data[j])
+                        reproject = true;
                     }
-                });
+                }
             }
         }
-        states.record_sized(i, n, 3 * kernels::SMA_STATE, |out| {
+        states.record_sized(i, n, TRIMA_STATE_WORDS, |out| {
+            if !numerator.is_exact() || !numerator.is_finite()
+                || !sum1.is_exact() || !sum1.is_finite() || !ahead.is_exact() || !ahead.is_finite()
+            {
+                clean = false;
+                return;
+            }
             Slide::append_components(out, [sum1], 0, origin + i + 1);
             Slide::append_components(out, [sum2], b.min(i + 1).saturating_sub(inner_cnt), origin + i + 1);
             Slide::append_components(out, [ahead], ahead_bad, origin + i + 1);
+            TrimaNumerator::append_narrow(out, (i + 1).min(period), numerator);
         });
+        if !clean { break; }
     }
     if clean && sum1.value().is_finite() && crate::guard::finite_means(&out, period - 1) {
+        // Correct the existing buffer in one pass. A second output would
+        // exceed the fused workset after a narrow numerator loses precision.
+        if reproject {
+            TrimaNumerator::new().project_rows(data, period, 0..n, &mut out);
+        }
         return out;
     }
     drop(ring);
@@ -368,18 +374,32 @@ fn trima_composed<S: crate::pass::StateSink>(data: &[f64], period: usize, origin
     } else {
         kernels::sma_internal_pass(&inner, b, origin, &mut outer_state)
     };
+    states.adopt_errors(&[&inner_state, &outer_state]);
+    if out.len() != data.len() { return Vec::new(); }
+    let live = (inner.capacity() as u128 + out.capacity() as u128) * 8;
+    let projection = std::cell::RefCell::new((TrimaNumerator::new(), 0, out.as_mut_slice()));
+    let project_to = |end, words: Option<&mut Vec<f64>>| {
+        let mut projection = projection.borrow_mut();
+        let (numerator, done, values) = &mut *projection;
+        numerator.project_rows(data, period, *done..end, values);
+        *done = end;
+        if let Some(words) = words {
+            let slides = &words[words.len() - 3 * kernels::SMA_STATE..];
+            let recoverable = trima_can_restore_difference(slides);
+            numerator.append(words, recoverable);
+        }
+    };
     if S::CAPTURE {
         // the inner slide `b − 1` rows behind: the inner SMA of the series delayed so
         let mut lag_state = states.child();
-        let live = (inner.capacity() as u128 + out.capacity() as u128) * 8;
         let Some(mut delayed) = crate::pass::scratch(states, data.len(), live) else { return Vec::new(); };
         delayed.extend((0..data.len()).map(|j| trima_delayed(j, b - 1, |k| data[k])));
         let _ = kernels::sma_slid_pass(&delayed, a, origin, &mut lag_state);
-        states.compose(data.len(), &[&inner_state, &outer_state, &lag_state], 0, |_, _| {});
+        drop(delayed);
+        states.compose(data.len(), &[&inner_state, &outer_state, &lag_state], TrimaNumerator::WORDS,
+            |end, words| project_to(end, Some(words)));
     }
-    for (row, value) in out.iter_mut().enumerate().skip(period - 1) {
-        *value = trima_near_underflow(*value, || trima_value(period, row, |j| data[j]));
-    }
+    project_to(data.len(), None);
     out
 }
 
@@ -754,99 +774,6 @@ pub(crate) fn trima_reach(period: usize) -> usize {
     period
 }
 
-/// The length of [`trima`]'s resumable state: three slides — the inner SMA's, the outer
-/// SMA's over the inner means, and the inner SMA's `b` rows behind — whatever the period.
-pub(crate) fn trima_state_len(_period: usize) -> usize {
-    3 * kernels::SMA_STATE
-}
-
-/// [`trima`]'s state before its first row, at absolute position `origin`.
-pub(crate) fn trima_initial(_period: usize, origin: usize) -> Vec<f64> {
-    Slide::<1>::initial(origin).repeat(3)
-}
-
-volas_numeric::fma_dispatch! {
-/// One row of [`trima`] over the series `term` at `row` — `sma(sma(term, a), b)`, which
-/// the fused pass is bit-identical to — from `state` into `next`.
-///
-/// The outer SMA adds the inner mean of `row` and drops that of `row − b`. Both come
-/// from slides of the series: the inner one, and the same slide over the series delayed
-/// by `b − 1` rows ([`trima_delayed`]), which as of the row before holds the window of
-/// `row − b`. An inner mean is a function of its window's rows alone (an exact sum,
-/// [`volas_numeric::exact`]), so that slide gives the very value the inner slide gave `b` rows
-/// before: three slides carry the state, whatever the period, a row costs `O(1)`, and
-/// no row older than the one an SMA over the whole period drops is read. Only
-/// re-summing an outer window (its exact sum went inexact) reads the window's other
-/// inner means, each from its rows.
-pub(crate) fn trima_row(
-    period: usize,
-    row: usize,
-    term: &impl Fn(usize) -> f64,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    use crate::guard::{Order, Window};
-    const S: usize = kernels::SMA_STATE;
-    let (a, b) = trima_windows(period);
-    if period == 0 || state.len() != 3 * S || next.len() != state.len() {
-        return None;
-    }
-    let (s_in, rest) = state.split_at(S);
-    let (s_out, s_lag) = rest.split_at(S);
-    let mut staged = [0.0; 3 * S];
-    let (n_in, nrest) = staged.split_at_mut(S);
-    let (n_out, n_lag) = nrest.split_at_mut(S);
-    let inner = kernels::sma_step(a, row, term, s_in, n_in)?;
-    // the window of `row − b` as of the row before; then one row on. The step admits the
-    // slide first: a count of missing rows its window holds — the delayed series' first
-    // `b − 1` rows until the window of `row − b` is full — is checked against those rows
-    // ([`Slide::counting`]) before a clean window is read by its start.
-    let ahead = Slide::<1>::from_state(s_lag)?;
-    kernels::sma_step(a, row, |j| trima_delayed(j, b - 1, term), s_lag, n_lag)?;
-    let leaving = if row >= period { trima_window_mean(ahead, a, row - b, term) } else { f64::NAN };
-    let means = |j: usize| if j == row { inner } else if j + b == row { leaving } else { trima_inner_mean(a, j, term) };
-    let finite = |j: usize| !crate::missing::is_missing(means(j));
-    let mut slide = Slide::<1>::from_state(s_out)?.counting(Order::AddDrop, b, row, finite)?;
-    let value = match slide.row(Order::AddDrop, b, row, |j| { let x = means(j); ([x], !crate::missing::is_missing(x)) }) {
-        Window::Partial | Window::Bad => f64::NAN,
-        Window::Sums([sum]) => {
-            let rounded = volas_numeric::algebra::mean(&sum, b as f64, || {
-                (row + 1 - b..=row).map(|j| (1.0, means(j)))
-            });
-            // An inner mean can underflow before the outer stage divides.
-            trima_near_underflow(rounded, || trima_value(period, row, term))
-        }
-    };
-    slide.write_state(n_out);
-    next.copy_from_slice(&staged);
-    Some(value)
-}
-}
-
-/// The inner mean of the window ending at row `j` read from a slide over it: missing for a
-/// window holding a missing row, else the mean of its exact sum (re-summed by the slide if
-/// carried inexact; see [`trima_row`]).
-#[inline(always)]
-fn trima_window_mean(slide: Slide<1>, a: usize, j: usize, term: &impl Fn(usize) -> f64) -> f64 {
-    let rows = j + 1 - a..=j;
-    match slide.window(rows.clone(), |k| [term(k)]) {
-        Some([sum]) => volas_numeric::algebra::mean(&sum, a as f64, || rows.map(|k| (1.0, term(k)))),
-        None => f64::NAN,
-    }
-}
-
-/// The inner mean the inner slide gives at row `j` (see [`trima_row`]): missing before a
-/// full window or for a window holding a missing row, else the mean of its exact sum.
-#[cold]
-#[inline(never)]
-fn trima_inner_mean(a: usize, j: usize, term: &impl Fn(usize) -> f64) -> f64 {
-    if j + 1 < a || (j + 1 - a..=j).any(|k| crate::missing::is_missing(term(k))) {
-        return f64::NAN;
-    }
-    let sum = Csum::of((j + 1 - a..=j).map(term));
-    volas_numeric::algebra::mean(&sum, a as f64, || (j + 1 - a..=j).map(|k| (1.0, term(k))))
-}
-
 /// [`trima`]'s state after the rows of `data` (row 0 at absolute position `origin`).
 pub fn trima_state(data: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
     super::MaStage::new(period, 5)?.state(data.len(), origin, |j| data[j])
@@ -868,125 +795,16 @@ pub fn trima_step(data: &[f64], period: usize, row: usize, state: &[f64], next: 
     if row >= data.len() {
         return None;
     }
-    super::MaStage::new(period, 5)?.step(row, |j| data[j], state, next)
+    if period == 1 {
+        return trima_identity_step(data, row, state, next);
+    }
+    trima_row(period, row, &|j| data[j], state, next)
+}
+
+#[inline(never)]
+fn trima_identity_step(data: &[f64], row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
+    kernels::sma_step(1, row, |j| data[j], state, next)
 }
 
 #[cfg(test)]
-mod publication_tests {
-    use super::*;
-    use crate::pass::KernelPass;
-
-    #[test]
-    fn cascade_spans_publish_exact_anchor_and_terminal_states() {
-        let data: Vec<_> = (0..200).map(|i| 100.0 + (i as f64 / 7.0).sin()).collect();
-        for triple in [false, true] {
-            let pass = KernelPass::run_marked(&[33, 100], |states| {
-                if triple { tema_pass(&data, 5, states) } else { dema_pass(&data, 5, states) }
-            }).unwrap();
-            let values = if triple { tema(&data, 5) } else { dema(&data, 5) };
-            assert!(pass.values.iter().zip(values).all(|(a, b)| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan()));
-            let state = |end| if triple { tema_final_state(&data[..end], 5) } else { dema_final_state(&data[..end], 5) }.unwrap();
-            assert_eq!(pass.after, state(200));
-            assert_eq!(pass.before, state(199));
-            assert_eq!(pass.points.at(33), Some(state(33).as_slice()));
-            assert_eq!(pass.points.at(100), Some(state(100).as_slice()));
-        }
-    }
-
-    /// The fused TRIMA pass publishes, at every row — the warm-up rows included — the
-    /// state the step builds: a row that has no inner mean yet is missing in the ring of
-    /// inner means, as the step leaves it, so a resume from it counts that row out of
-    /// its window when it leaves.
-    #[test]
-    fn the_fused_trima_pass_publishes_the_states_the_step_builds() {
-        let data: Vec<_> = (0..60).map(|i| 100.0 + 9.0 * (i as f64 / 3.0).sin() + (i % 4) as f64).collect();
-        let bits = |v: &[f64]| v.iter().map(|x| if x.is_nan() { None } else { Some(x.to_bits()) }).collect::<Vec<_>>();
-        for period in [2, 5, 8, 9, 16] {
-            let marks: Vec<usize> = (1..data.len()).collect();
-            let pass = KernelPass::run_marked(&marks, |states| trima_pass(&data, period, 3, states)).unwrap();
-            assert_eq!(bits(&pass.values), bits(&trima(&data, period, 3)));
-            for end in 1..=data.len() {
-                let stepped = trima_state(&data[..end], period, 3).unwrap();
-                let published = match end {
-                    e if e == data.len() => pass.after.as_slice(),
-                    e if e + 1 == data.len() => pass.before.as_slice(),
-                    e => pass.points.at(e).unwrap(),
-                };
-                assert_eq!(bits(published), bits(&stepped), "period {period}: the state after {end} rows");
-            }
-            // and a state published inside the warm-up continues like the stepped one
-            let mut state = pass.points.at(period / 2 + 1).unwrap().to_vec();
-            let mut next = state.clone();
-            for (row, want) in pass.values.iter().enumerate().skip(period / 2 + 1) {
-                let got = trima_step(&data, period, row, &state, &mut next).unwrap();
-                assert!(got.to_bits() == want.to_bits() || got.is_nan() && want.is_nan(), "period {period} row {row}");
-                std::mem::swap(&mut state, &mut next);
-            }
-            assert_eq!(bits(&state), bits(&trima_state(&data, period, 3).unwrap()), "period {period}: the resumed state");
-        }
-    }
-
-    /// The delayed slide of a carried state names the window of inner means leaving the
-    /// outer window. One claiming that window clean before the rows can fill it (the delayed
-    /// series is missing for its first `b − 1` rows, so a slide over it counts them) contradicts
-    /// the rows it slid over: the step declines it, never a window start wrapped below row 0.
-    #[test]
-    fn a_trima_state_whose_delayed_slide_claims_a_clean_window_before_its_rows_is_declined() {
-        let data: Vec<_> = (0..20).map(|i| 100.0 + i as f64).collect();
-        for period in [5, 6, 9] {
-            let (a, b) = trima_windows(period);
-            for row in b..a + b - 1 {
-                let own = trima_state(&data[..row], period, 0).unwrap();
-                let lag = 2 * kernels::SMA_STATE;
-                assert!(own[lag + 2] > 0.0, "period {period} row {row}: its own slide counts the missing rows");
-                let mut forged = own.clone();
-                // a sum no mean of its words gives, so the mean is re-read from the window's rows
-                forged[lag..lag + 3].copy_from_slice(&[f64::INFINITY, 0.0, 0.0]);
-                let mut next = own.clone();
-                assert_eq!(trima_step(&data, period, row, &forged, &mut next), None, "period {period} row {row}");
-                assert!(trima_step(&data, period, row, &own, &mut next).is_some(), "period {period} row {row}");
-            }
-        }
-    }
-
-    /// When an inner SMA window needs 3+ non-overlapping words, its serialized lag slide
-    /// carries `comp = NaN`. Stepping past the row where that inner window leaves the outer
-    /// window must re-sum it with the same rule as when it entered, leaving zero residual.
-    #[test]
-    fn trima_step_resumes_inexact_three_word_inner_window_without_residual() {
-        let win5 = [
-            f64::from_bits(0x4358_0000_0000_0000), // 1.5 * 2^54
-            f64::from_bits(0x3ff0_0000_0000_0001), // 1.0 + 2^-52
-            f64::from_bits(0xbc30_0000_0000_0000), // -2^-60
-            -1.5,
-            -3.0,
-        ];
-        let mut data = vec![0.0; 5];
-        data.extend_from_slice(&win5);
-        data.extend(std::iter::repeat_n(0.0, 25));
-
-        let batch = trima(&data, 10, 0);
-        assert_eq!(batch[34].to_bits(), 0.0_f64.to_bits());
-
-        // Resume from k=11 (before win5 leaves outer window) and k=15 (right when s_lag holds win5).
-        for split in [11usize, 15] {
-            let mut state = trima_state(&data[..split], 10, 0).unwrap();
-            let mut next = state.clone();
-            for (row, &want) in batch.iter().enumerate().skip(split) {
-                let got = trima_step(&data, 10, row, &state, &mut next).unwrap();
-                assert_eq!(got.to_bits(), want.to_bits(), "split={split} row={row}: got={got:?} want={want:?}");
-                std::mem::swap(&mut state, &mut next);
-            }
-        }
-
-        // Also check KernelPass::run_marked at len=16 (captures terminal state via trima_row).
-        let pass = KernelPass::run_marked(&[], |states| trima_pass(&data[..16], 10, 0, states)).unwrap();
-        let mut state = pass.after;
-        let mut next = state.clone();
-        for (row, &want) in batch.iter().enumerate().skip(16) {
-            let got = trima_step(&data, 10, row, &state, &mut next).unwrap();
-            assert_eq!(got.to_bits(), want.to_bits(), "pass.after row={row}: got={got:?} want={want:?}");
-            std::mem::swap(&mut state, &mut next);
-        }
-    }
-}
+mod publication_tests;

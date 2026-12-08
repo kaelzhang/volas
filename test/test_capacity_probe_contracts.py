@@ -69,8 +69,8 @@ def test_a_missing_interval_peak_fails_the_ceiling_check(
         override += "measurement.begin_interval = lambda: 0\n"
         override += f"measurement.interval_peak_bytes = lambda baseline: {read_peak}\n"
 
-    def run_with_peak_probe(body, library, *, env_overrides):
-        return run_capped(child_prelude() + override + body, library, env_overrides=env_overrides)
+    def run_with_peak_probe(body, library, **kwargs):
+        return run_capped(child_prelude() + override + body, library, **kwargs)
 
     monkeypatch.setattr(flexible_exports, "run_capped", run_with_peak_probe)
     if failure is None:
@@ -78,6 +78,64 @@ def test_a_missing_interval_peak_fails_the_ceiling_check(
     else:
         with pytest.raises(failure, match=reason):
             flexible_exports.test_flexible_targets_refuse_before_a_trial_conversion(host_cap_library)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="measures the macOS or Linux footprint")
+@pytest.mark.parametrize("probe", ["export", "labelled-export", "precision", "row", "series", "series-export"])
+def test_an_unavailable_interval_peak_fails_the_plan_check(probe, monkeypatch, request, tmp_path):
+    import pyarrow as pa
+
+    from test import test_export_allocation as allocation
+    from test import test_export_peak_precision as precision
+    from test import test_export_plans as plans
+    from test import test_series_admission_plans as series
+
+    reason = "allocator measurement API denied"
+    fault = child_prelude() + textwrap.dedent(f"""
+        from types import SimpleNamespace
+        from test import export_peak_measurement as measurement
+
+        def load_allocator(_):
+            raise OSError({reason!r})
+
+        measurement.ctypes = SimpleNamespace(CDLL=load_allocator)
+    """)
+    run = subprocess.run
+
+    def run_without_measurement(argv, **kwargs):
+        if argv[0] == sys.executable and argv[-2] == "-c":
+            argv = [*argv[:-1], fault + argv[-1]]
+        return run(argv, **kwargs)
+
+    library = request.getfixturevalue("host_cap_library") if probe == "row" else None
+    monkeypatch.setattr(subprocess, "run", run_without_measurement)
+    path = str(tmp_path / "table.arrow")
+    if probe in ("export", "labelled-export"):
+        table = pa.table({"x": [1.0, 2.0], "k": [3, 4]})
+        with pa.OSFile(path, "wb") as sink, pa.ipc.new_file(sink, table.schema) as writer:
+            writer.write_table(table)
+
+    def table_file(*_):
+        return path
+
+    setup = "s = volas.DataFrame({'x': [1.0, 2.0]})['x']"
+    try:
+        with pytest.raises(pytest.fail.Exception, match=reason):
+            if probe == "export":
+                plans.test_an_export_holds_what_its_plan_lists(table_file, "Series", "to_list", "float", "none", False)
+            elif probe == "labelled-export":
+                plans.test_a_labelled_export_holds_what_its_plan_lists(table_file, "items", "int")
+            elif probe == "precision":
+                precision._plan_and_peak(setup, "s._export_plan('to_list')", "s.to_list()", warmup="run()")
+            elif probe == "row":
+                allocation.test_row_exports_are_catalogued_and_admitted(library)
+            elif probe == "series":
+                monkeypatch.setattr(series, "ROWS", 4)
+                series._peak_bytes("float", "s * 2")
+            else:
+                series._export_plan_and_peak(setup, "to_list")
+    except pytest.skip.Exception as error:
+        pytest.fail(f"The missing interval peak skipped the plan check: {error}")
 
 
 def test_host_cap_self_check_has_one_fifo_target(tmp_path, monkeypatch):
@@ -89,7 +147,7 @@ def test_host_cap_self_check_has_one_fifo_target(tmp_path, monkeypatch):
         (tests / name).write_text(f"\ndef {node}():\n    pass\n", encoding="utf-8")
 
     monkeypatch.setattr(cap_self_check, "__file__", str(tests / "test_host_cap_fixture.py"))
-    monkeypatch.setenv("PYTEST_ADDOPTS", "--disable-warnings")
+    monkeypatch.setenv("PYTEST_ADDOPTS", f"-k 'not {node}'")
     calls = []
 
     def capture(argv, **kwargs):
@@ -105,7 +163,9 @@ def test_host_cap_self_check_has_one_fifo_target(tmp_path, monkeypatch):
         sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", f"test/{filename}::{node}",
     ]
     assert kwargs["cwd"] == tmp_path
-    assert kwargs["env"] == dict(os.environ)
+    expected_env = dict(os.environ)
+    del expected_env["PYTEST_ADDOPTS"]
+    assert kwargs["env"] == expected_env
     assert kwargs["timeout"] == 60
 
 
@@ -121,6 +181,46 @@ def test_capped_child_can_load_helpers_outside_the_repository(host_cap_library, 
     assert code == 0 and not killed, (code, stdout, stderr, peak)
     assert "HELPER_PAGES 73 73" in stdout.splitlines(), stdout
     assert 0 < peak < RSS_LIMIT_BYTES, peak
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="exercises the macOS allocator")
+def test_darwin_interval_refuses_a_child_launched_with_the_medium_zone():
+    code = child_prelude() + textwrap.dedent("""
+        try:
+            begin_interval()
+        except OSError as error:
+            print(error)
+    """)
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        env={**os.environ, "MallocMediumZone": "1"}, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "interval peak measurement requires MallocMediumZone=0 at process startup"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="exercises Linux VmHWM")
+def test_linux_interval_measures_resident_pages_without_malloc_trim():
+    code = child_prelude() + textwrap.dedent("""
+        import mmap, os
+        from types import SimpleNamespace
+        from test import export_peak_measurement as measurement
+
+        # Simulate libc's symbol table on musl. The procfs reset and both
+        # resident-set reads still run against the Linux kernel.
+        measurement.ctypes = SimpleNamespace(CDLL=lambda _: object())
+        baseline = begin_interval()
+        with mmap.mmap(-1, 16 << 20) as output:
+            for offset in range(0, len(output), os.sysconf("SC_PAGE_SIZE")):
+                output[offset] = 1
+            print(interval_peak_bytes(baseline))
+    """)
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", code], capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    peak = int(result.stdout)
+    assert 8 << 20 <= peak <= 32 << 20, peak
 
 
 def test_unreadable_input_template_is_self_contained():

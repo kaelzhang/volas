@@ -41,7 +41,7 @@ pub(super) fn deferred_average_pair<'a>(
     ops: &'a Operands<'_>, cmd: &BoundCommand, marks: &[usize],
 ) -> Result<Option<AveragePair<'a>>> {
     if cmd.sub.is_some() || !matches!(cmd.name, "apo" | "ppo" | "macdext") { return Ok(None); }
-    if window::has_finite_difference(cmd.name, cmd.sub, cmd.args) { return Ok(None); }
+    if cmd.spec.projects_difference(cmd.args) { return Ok(None); }
     let Cow::Borrowed(data) = ops.f64(0, "close")? else { unreachable!("prepared complete input") };
     let ppo = window::recursive_ppo(cmd.name, cmd.args);
     let Some(averages) = window::averages(cmd.name, cmd.sub, cmd.args) else { return Ok(None); };

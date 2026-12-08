@@ -116,7 +116,7 @@ fn a_header_whose_scratch_is_not_one_row_past_its_tail_is_refused() {
     moved[4] = 0.0; // no scratch: its words counted into the kernel instead
     moved[0] += ((reach + 1) * slots) as f64;
     assert!(Node::read(&moved).is_none() && !admits(&node, &moved));
-    assert_eq!(crate::exec::execute_resume_step(&df, &node, &moved, (39, 0), &mut moved.clone(), &mut crate::exec::ResumeScratch::default()), None);
+    assert_eq!(crate::exec::execute_resume_step(&df, &node, &moved, (39, 0), &mut moved.clone(), &mut crate::exec::ResumeScratch::default()).unwrap(), None);
     // a chain: its span at most the plan's, each node a state of its own, nothing after
     let chain = crate::parse("ema:3 - ema:5").unwrap();
     assert!(matches!(chain.continuation(), crate::types::Continuation::Chain(_)));
@@ -158,7 +158,7 @@ fn a_tail_counting_rows_before_the_series_is_declined() {
     for prior in [&state, &seeded] {
         assert!(crate::exec::execute_resume(&short, &node, prior, 0, 3, 0).unwrap().is_none());
         assert!(crate::exec::execute_resume_step(&short, &node, prior, (0, 0), &mut prior.clone(),
-            &mut crate::exec::ResumeScratch::default()).is_none());
+            &mut crate::exec::ResumeScratch::default()).unwrap().is_none());
     }
 }
 
@@ -172,13 +172,13 @@ fn a_chain_span_word_that_is_no_count_is_declined() {
     let (_, Some(words), _) = crate::exec::execute_with_states(&df.slice_data(0, 39).unwrap(), &chain).unwrap() else { panic!("a carried chain") };
     let span = decode_state_count(words[0]).unwrap();
     assert!(span > 0 && admits(&chain, &words));
-    assert!(crate::exec::execute_resume_step(&df, &chain, &words, (39, 0), &mut words.clone(), &mut crate::exec::ResumeScratch::default()).is_some());
+    assert!(crate::exec::execute_resume_step(&df, &chain, &words, (39, 0), &mut words.clone(), &mut crate::exec::ResumeScratch::default()).unwrap().is_some());
     assert!(crate::exec::execute_resume(&df, &chain, &words, 39, 40, 0).unwrap().is_some());
     for word in [span as f64 + 0.5, span as f64 - 0.5, -(span as f64), f64::NAN] {
         let mut bad = words.clone();
         bad[0] = word;
         assert!(!admits(&chain, &bad), "{word}");
-        assert_eq!(crate::exec::execute_resume_step(&df, &chain, &bad, (39, 0), &mut bad.clone(), &mut crate::exec::ResumeScratch::default()), None, "{word}");
+        assert_eq!(crate::exec::execute_resume_step(&df, &chain, &bad, (39, 0), &mut bad.clone(), &mut crate::exec::ResumeScratch::default()).unwrap(), None, "{word}");
         assert!(crate::exec::execute_resume(&df, &chain, &bad, 39, 40, 0).unwrap().is_none(), "{word}");
     }
 }

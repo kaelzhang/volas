@@ -82,3 +82,31 @@ fn dirty_stochrsi_k_matches_stateless_and_both_checkpoint_paths() {
         assert!(admits_state(&ast, &before.unwrap()), "{expr}: penultimate");
     }
 }
+
+#[test]
+fn finite_difference_rejects_a_checkpoint_with_separate_average_states() {
+    const CUT: usize = 40;
+    let prices: Vec<_> = (0..64).map(|row| 40.0 + f64::from(row % 13)).collect();
+    let df = DataFrame::new(vec!["close".into()], vec![Column::f64(prices.clone())], None).unwrap();
+    let node = parse("apo:2,6,0").unwrap();
+    let current = initial_state(&df, &node, CUT).unwrap().unwrap();
+    assert!(admits_state(&node, &current));
+    let (tail, _) = execute_resume(&df, &node, &current, CUT, df.height(), 0).unwrap().unwrap();
+    let expected = execute(&df, &node).unwrap();
+    assert_bits(tail.as_f64().unwrap(), &expected.as_f64().unwrap()[CUT..], "apo");
+
+    let mut kernel = Vec::new();
+    for period in [2, 6] {
+        let stage = volas_compute::raw::indicators::MaStage::new(period, 0).unwrap();
+        kernel.extend(stage.state(CUT, 0, |row| prices[row]).unwrap());
+    }
+    // Keep the canonical outer frame and substitute the former split kernel.
+    let mut split = current[..6].to_vec();
+    split[0] = kernel.len() as f64;
+    split.extend(kernel);
+    split.extend_from_slice(&current[6 + current[0] as usize..]);
+    let admitted = admits_state(&node, &split);
+    let indexed = volas_directive::exec::admits_state_by(&node, split.len(), |i| split[i]);
+    let resumed = execute_resume(&df, &node, &split, CUT, df.height(), 0).unwrap();
+    assert!(!admitted && !indexed && resumed.is_none());
+}

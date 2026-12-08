@@ -16,11 +16,6 @@ pub struct FiniteMeanRecovery {
 }
 
 impl FiniteMeanRecovery {
-    /// Create the accumulator for the given finite stage.
-    pub fn new(stage: MaStage) -> Option<Self> {
-        Self::try_new_in(stage, None, 0).ok().flatten()
-    }
-
     fn layout(stage: MaStage) -> Option<(usize, Option<usize>, bool)> {
         let MaKind::Finite(kind) = stage.kind else { return None; };
         let (input, outer) = match kind {
@@ -75,11 +70,6 @@ impl FiniteMeanRecovery {
         if let Some(outer) = &mut self.outer {
             outer.reset();
         }
-    }
-
-    /// Push the next intermediate. Only infinite values read the scaled word.
-    pub fn push(&mut self, plain: f64, scaled: f64, shift: i32) -> Option<Wide> {
-        self.try_push(plain, scaled, shift).ok().flatten()
     }
 
     /// Advance a recovery window while propagating a failed reservation.

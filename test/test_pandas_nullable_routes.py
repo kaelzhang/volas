@@ -26,15 +26,17 @@ def test_masked_native_columns_fit_the_direct_copy_peak(host_cap_library, dtype,
         import pandas as pd
 
         def output_bound(rows):
-            return rows * width + (((rows + 63) // 64) * 8 if bitmap else 0)
+            return rows * width + (((rows + 63) // 64) * 8 if bitmap and missing else 0)
 
         # The host cap is page-granular. Choose the last row count whose output
         # bound fits, and check the very next row count as well.
-        rows = cap * 8 // (8 * width + bitmap)
+        rows = cap * 8 // (8 * width + (bitmap and missing))
         while output_bound(rows) > cap:
             rows -= 1
         assert output_bound(rows) <= cap < output_bound(rows + 1)
         assert cap < output_bound(rows) + np.dtype(np.intp).itemsize * rows
+        if bitmap and not missing:
+            assert cap < output_bound(rows) + ((rows + 63) // 64) * 8
 
         def make(rows):
             native = np.arange(2 * rows, dtype=np.int64).astype(target)
@@ -76,6 +78,29 @@ def test_masked_native_columns_fit_the_direct_copy_peak(host_cap_library, dtype,
     assert code == 0 and not killed, (code, stdout, stderr, rss)
 
 
+def test_frame_floor_refuses_before_reading_pandas_column_values(host_cap_library):
+    code, stdout, stderr, rss, killed = run_capped(textwrap.dedent("""
+        import numpy as np
+        import pandas as pd
+
+        class UnreadSeries(pd.Series):
+            def to_numpy(self, *args, **kwargs):
+                raise AssertionError("column read before frame admission")
+
+        rows = cap // 16 + 1
+        values = np.zeros(rows, dtype=np.int64)
+        assert values.nbytes <= cap < 2 * values.nbytes
+        try:
+            volas.DataFrame({"pandas": UnreadSeries(values), "numpy": values})
+        except MemoryError as error:
+            assert "frame input bytes" in str(error), str(error)
+            assert "physical memory" in str(error), str(error)
+        else:
+            raise AssertionError("the frame's combined buffers exceeded the cap")
+    """), host_cap_library, pages=1)
+    assert code == 0 and not killed, (code, stdout, stderr, rss)
+
+
 @pytest.mark.parametrize(("dtype", "values", "target"), [
     ("Int32", [2, None, -3], "int32"),
     ("Int64", [2**61 + 1, None, -3], "int64"),
@@ -99,6 +124,56 @@ def test_nullable_integer_index_is_preserved():
     for result in (volas.DataFrame({"v": frame["v"]}, index=index), volas.DataFrame.from_pandas(frame)):
         assert list(result.index) == [17, 11, 23]
         assert result["v"].to_list() == [1, 2, 3]
+
+
+def test_nullable_string_index_subclass_uses_public_mask_and_values():
+    calls = []
+    mask = np.array([False, True, False])
+
+    class PublicIndex(pd.Index):
+        def isna(self):
+            calls.append("isna")
+            return mask
+
+        def tolist(self):
+            calls.append("tolist")
+            return ["public first", "public middle", "public last"]
+
+    backing = pd.array(["private first", "private middle", "private last"], dtype="string[python]")
+    index = PublicIndex._simple_new(backing)
+    result = volas.DataFrame({"v": index})["v"]
+    assert result.dtype == "str"
+    assert result.to_list() == ["public first", volas.NA, "public last"]
+    assert result.isna().to_list() == [False, True, False]
+    assert calls == ["isna", "tolist"]
+
+    mask[:] = False
+    calls.clear()
+    result = volas.DataFrame({"v": [1, 2, 3]}, index=index)
+    assert list(result.index) == ["public first", "public middle", "public last"]
+    assert calls == ["isna", "tolist"]
+
+
+def test_native_string_array_with_missing_backing_is_refused(monkeypatch):
+    array = pd.array(["private first", "private last"], dtype="string[python]")
+    array_type = type(array)
+    getattribute = array_type.__getattribute__
+    calls = []
+
+    def without_backing(self, name):
+        if self is array and name == "_ndarray":
+            raise AttributeError(name)
+        return getattribute(self, name)
+
+    def public_values():
+        calls.append("tolist")
+        return ["public first", "public last"]
+
+    monkeypatch.setattr(array, "tolist", public_values)
+    monkeypatch.setattr(array_type, "__getattribute__", without_backing)
+    with pytest.raises(ValueError, match="pandas StringArray is missing its _ndarray buffer"):
+        volas.DataFrame({"v": array})
+    assert calls == []
 
 
 def test_string_series_subclass_observes_public_callbacks(monkeypatch):

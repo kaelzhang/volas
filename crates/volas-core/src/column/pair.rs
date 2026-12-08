@@ -54,18 +54,6 @@ impl<'a> Pair<'a> {
         }
     }
 
-    /// The left row output row `i` reads.
-    pub(super) fn left_row(&self) -> impl Fn(usize) -> usize {
-        let cell = self.cell == Some(CellSide::Left);
-        move |i| if cell { 0 } else { i }
-    }
-
-    /// The right row output row `i` reads.
-    pub(super) fn right_row(&self) -> impl Fn(usize) -> usize {
-        let cell = self.cell == Some(CellSide::Right);
-        move |i| if cell { 0 } else { i }
-    }
-
     /// A homogeneous float result: the row-paired slice kernel, or `f` against
     /// the cell for every row of the column.
     pub(super) fn floats<T: Copy, U>(

@@ -88,7 +88,7 @@ fn advance_words(frame: &mut DataFrame, name: &str, node: &Ast, scratch: &mut Re
     let row = frame.height() - 1;
     frame.advance_computed(name, |frame, session| {
         session.step_words(frame, |frame, prev, _, next| {
-            execute_resume_step(frame, node, prev, (row, 0), next, scratch)
+            execute_resume_step(frame, node, prev, (row, 0), next, scratch).unwrap()
         }).map(drop)
     }).unwrap()
 }

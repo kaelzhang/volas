@@ -17,10 +17,12 @@ def test_default_suite_builds_and_applies_the_cap():
     # that size.
     root = Path(__file__).resolve().parents[1]
     probe = "test/test_csv_datetime_admission.py::test_csv_fifo_refuses_a_field_before_retaining_it"
+    env = os.environ.copy()
+    env.pop("PYTEST_ADDOPTS", None)
     result = subprocess.run(
         [sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", probe],
         cwd=root,
-        env=os.environ.copy(),
+        env=env,
         capture_output=True,
         text=True,
         timeout=60,

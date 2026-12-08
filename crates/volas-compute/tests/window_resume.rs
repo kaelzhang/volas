@@ -215,8 +215,8 @@ fn every_accumulating_kernel_resumes_bit_exactly() {
             check(
                 &tag("sum"),
                 &ind::sum(c, 9, origin),
-                |k| ind::sum_state(&c[..k], 9, origin),
-                |r, s, n| ind::sum_step(c, 9, r, s, n),
+                |k| ind::sum_state(&c[..k], 9, origin).unwrap(),
+                |r, s, n| ind::sum_step_in(c, 9, r, s, n, None, 0).unwrap(),
             );
             for (line, full) in [
                 (LinregLine::Value, ind::linearreg(c, 9, origin)),
@@ -250,8 +250,8 @@ fn every_accumulating_kernel_resumes_bit_exactly() {
             check(
                 &tag("cci"),
                 &ind::cci(h, l, c, 14, origin),
-                |k| ind::cci_state(&h[..k], &l[..k], &c[..k], 14, origin),
-                |r, s, n| ind::cci_step(h, l, c, 14, r, s, n),
+                |k| ind::cci_state(&h[..k], &l[..k], &c[..k], 14, origin).unwrap(),
+                |r, s, n| ind::cci_step_in(h, l, c, 14, r, s, n, None, 0).unwrap(),
             );
             check(
                 &tag("mfi"),
@@ -280,8 +280,8 @@ fn every_accumulating_kernel_resumes_bit_exactly() {
             check(
                 &tag("cmf"),
                 &ind::cmf(h, l, c, v, 20, origin),
-                |k| ind::cmf_state(&h[..k], &l[..k], &c[..k], &v[..k], 20, origin),
-                |r, s, n| ind::cmf_step(h, l, c, v, 20, r, s, n),
+                |k| ind::cmf_state(&h[..k], &l[..k], &c[..k], &v[..k], 20, origin).unwrap(),
+                |r, s, n| ind::cmf_step_in(h, l, c, v, 20, r, s, n, None, 0).unwrap(),
             );
             check(
                 &tag("dpo"),
@@ -304,8 +304,8 @@ fn every_accumulating_kernel_resumes_bit_exactly() {
             check(
                 &tag("coppock"),
                 &ind::coppock(c, 10, 14, 11, origin),
-                |k| ind::coppock_state(&c[..k], 10, 14, 11, origin),
-                |r, s, n| ind::coppock_step(c, 10, 14, 11, r, s, n),
+                |k| ind::coppock_state(&c[..k], 10, 14, 11, origin).unwrap(),
+                |r, s, n| ind::coppock_step_in(c, 10, 14, 11, r, s, n, None, 0).unwrap(),
             );
             for signal in [false, true] {
                 let full = if signal {
@@ -352,8 +352,8 @@ fn every_accumulating_kernel_resumes_bit_exactly() {
             check(
                 &tag("vr"),
                 &ind::vr(c, v, 26, origin),
-                |k| ind::vr_state(&c[..k], &v[..k], 26, origin),
-                |r, s, n| ind::vr_step(c, v, 26, r, s, n),
+                |k| ind::vr_state(&c[..k], &v[..k], 26, origin).unwrap(),
+                |r, s, n| ind::vr_step_in(c, v, 26, r, s, n, None, 0).unwrap(),
             );
             let fastk = ind::stoch_fastk(h, l, c, 5);
             for stages in [vec![(3, 0)], vec![(3, 0), (3, 0)], vec![(4, 2), (6, 5)]] {
@@ -430,24 +430,24 @@ fn a_malformed_state_or_argument_declines() {
     assert!(ind::hv_step(c, 1, 1.0, 1, &[0.0; 3], &mut big[..3]).is_none());
     assert!(ind::accbands_band_step(h, l, 20, true, N, &[0.0; 2], &mut big[..2]).is_none());
     assert!(ind::var_step(c, 0, None, 1, &[0.0; 3], &mut big[..3]).is_none());
-    assert!(ind::sum_step(c, 5, N, &[0.0; 2], &mut big[..2]).is_none());
-    assert!(ind::sum_step(c, 0, 1, &[0.0; 2], &mut big[..2]).is_none());
+    assert!(ind::sum_step_in(c, 5, N, &[0.0; 2], &mut big[..2], None, 0).unwrap().is_none());
+    assert!(ind::sum_step_in(c, 0, 1, &[0.0; 2], &mut big[..2], None, 0).unwrap().is_none());
     assert!(ind::linreg_step(c, 0, LinregLine::Value, 1, &[0.0; 4], &mut big[..4]).is_none());
     assert!(ind::linreg_step(c, 5, LinregLine::Value, 1, &short, &mut big[..4]).is_none());
     assert!(ind::correl_step(c, v, 0, 1, &[0.0; 6], &mut big[..6]).is_none());
     assert!(ind::beta_step(c, v, 0, 1, &[0.0; 5], &mut big[..5]).is_none());
-    assert!(ind::cci_step(h, l, c, 0, 1, &[0.0; 2], &mut big[..2]).is_none());
+    assert!(ind::cci_step_in(h, l, c, 0, 1, &[0.0; 2], &mut big[..2], None, 0).unwrap().is_none());
     assert!(ind::mfi_step(h, l, c, v, 0, 1, &[0.0; 3], &mut big[..3]).is_none());
     assert!(ind::cog_step(c, 0, 1, &[0.0; 6], &mut big[..6]).is_none());
     assert!(ind::cog_step(c, 5, 1, &short, &mut big[..6]).is_none());
-    assert!(ind::cmf_step(h, l, c, v, 5, N, &[0.0; 4], &mut big[..4]).is_none());
+    assert!(ind::cmf_step_in(h, l, c, v, 5, N, &[0.0; 4], &mut big[..4], None, 0).unwrap().is_none());
     assert!(ind::emv_step(h, l, v, 5, N, &[0.0; 2], &mut big[..2]).is_none());
     assert!(ind::kst_step(c, N, &[0.0; 8], &mut big[..8]).is_none());
-    assert!(ind::coppock_step(c, 10, 14, 11, N, &[0.0; 4], &mut big[..4]).is_none());
+    assert!(ind::coppock_step_in(c, 10, 14, 11, N, &[0.0; 4], &mut big[..4], None, 0).unwrap().is_none());
     assert!(ind::relative_vigor_step(o, h, l, c, 10, false, N, &[0.0; 4], &mut big[..4]).is_none());
     assert!(ind::dkx_step(o, h, l, c, None, N, &[0.0; 4], &mut big[..4]).is_none());
     assert!(ind::wvad_step(o, h, l, c, v, 5, N, &[0.0; 2], &mut big[..2]).is_none());
-    assert!(ind::vr_step(c, v, 5, N, &[0.0; 6], &mut big[..6]).is_none());
+    assert!(ind::vr_step_in(c, v, 5, N, &[0.0; 6], &mut big[..6], None, 0).unwrap().is_none());
     assert!(ind::stoch_state(h, l, c, 5, &[], 0).is_none());
     assert!(ind::stoch_step(h, l, c, 5, &[(3, 0)], N, &[0.0; 2], &mut big[..2]).is_none());
     assert!(ind::stoch_step(h, l, c, 5, &[(3, 0)], 1, &short, &mut big[..2]).is_none());

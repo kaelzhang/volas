@@ -4,7 +4,8 @@
 //! ingestion: one [`CastTarget`]) rewrites the columns built.
 
 use pyo3::prelude::*;
-use volas_core::{CastTarget, Column, DType, MemoryBudget};
+use pyo3::types::PyString;
+use volas_core::{CastTarget, Column, DType};
 
 use crate::frame_input::{
     check_column_dtype, check_index_dtype, declared, name_column_error, ColumnBudget, ColumnPlan, Inspected, PyColumnPlan,
@@ -119,16 +120,6 @@ impl<'a> FrameBudget<'a> {
         cast: Option<CastTarget<'_>>,
         names: &[String],
     ) -> PyResult<(Vec<PyColumnPlan<'py>>, Option<PyColumnPlan<'py>>)> {
-        Self::plan_with_floor(values, index, cast, names, None)
-    }
-
-    fn plan_with_floor<'py>(
-        values: &[Bound<'py, PyAny>],
-        index: Option<&Bound<'py, PyAny>>,
-        cast: Option<CastTarget<'_>>,
-        names: &[String],
-        budget: Option<&MemoryBudget>,
-    ) -> PyResult<(Vec<PyColumnPlan<'py>>, Option<PyColumnPlan<'py>>)> {
         preflight(values, index, cast, names)?;
         let inspected = values.iter().map(PyColumnPlan::inspect).collect::<PyResult<Vec<_>>>()?;
         let index = index.map(PyColumnPlan::inspect).transpose()?;
@@ -137,9 +128,6 @@ impl<'a> FrameBudget<'a> {
             index.as_ref().map(Inspected::budget),
             None,
         );
-        if let Some(budget) = budget {
-            budget.check_transient(frame.rows(), frame.peak(), STORAGE).map_err(pyerr)?;
-        }
         let mut columns = Vec::with_capacity(inspected.len());
         for (at, input) in inspected.into_iter().enumerate() {
             let plan = input.read(|| frame.held_peak(Some(at)))?;
@@ -199,21 +187,18 @@ fn preflight(
         check_index_dtype(declared(index)?)?;
     }
     for (pos, value) in values.iter().enumerate() {
-        let materializes = declared(value)?;
-        // Name the incompatible cast when several columns were supplied.
-        // Unsupported source dtypes keep their standalone diagnostic.
-        let column = if values.len() > 1 && cast.is_some() && materializes.dtype().is_some() {
-            names.get(pos)
-        } else {
-            None
-        };
-        check_column_dtype(materializes, cast).inspect_err(|error| {
-            if let Some(name) = column {
-                let _ = error.value(value.py()).call_method1("add_note", (format!("column {name:?}"),));
-            }
-        })?;
+        declared(value).and_then(|materializes| check_column_dtype(materializes, cast))
+            .inspect_err(|error| note_column_declaration_error(value.py(), error, names.get(pos).map(String::as_str)))?;
     }
     Ok(())
+}
+
+/// Append the Python spelling of a named column to its declaration error.
+pub(crate) fn note_column_declaration_error(py: Python<'_>, error: &PyErr, name: Option<&str>) {
+    let Some(name) = name else { return };
+    if let Ok(repr) = PyString::new(py, name).repr() {
+        let _ = error.value(py).call_method1("add_note", (format!("column {repr}"),));
+    }
 }
 
 /// The budget of `plan`, refused by its own admission when it is past the host's `host`
@@ -333,11 +318,11 @@ pub(crate) fn materialize_plans<P: ColumnPlan, E: ColumnPlan>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pyo3::exceptions::{PyMemoryError, PyTypeError};
+    use pyo3::exceptions::PyTypeError;
     use pyo3::ffi::c_str;
 
     #[test]
-    fn declaration_precedes_the_frame_floor_at_zero_capacity() {
+    fn declaration_is_refused_before_reading_sibling_extent_or_values() {
         Python::initialize();
         Python::attach(|py| {
             let inputs = PyModule::from_code(py, c_str!(r#"
@@ -362,25 +347,19 @@ flags = np.array([True], dtype=bool)
 "#), c_str!("frame_floor.py"), c_str!("frame_floor")).unwrap();
             let sibling = inputs.getattr("sibling").unwrap();
             let flags = inputs.getattr("flags").unwrap();
-            let budget = MemoryBudget::with_cap(Some(0));
             let target = Some(crate::coerce::parse_cast_target("datetime64[s]").unwrap());
             let names = ["sibling".to_owned(), "flags".to_owned()];
             let values = [sibling.clone(), flags];
-            let Err(error) = FrameBudget::plan_with_floor(&values, None, target, &names, Some(&budget)) else {
+            let Err(error) = FrameBudget::plan(&values, None, target, &names) else {
                 panic!("the boolean declaration should be refused");
             };
             assert!(error.is_instance_of::<PyTypeError>(py));
             let notes: Vec<String> = error.value(py).getattr("__notes__").unwrap().extract().unwrap();
-            assert_eq!(notes, ["column \"flags\""]);
+            assert_eq!(notes, ["column 'flags'"]);
             assert_eq!(error.value(py).str().unwrap().to_str().unwrap(),
                 "cannot read a bool column as an epoch timestamp (need int64 / float64)");
             assert_eq!(sibling.getattr("length_reads").unwrap().extract::<usize>().unwrap(), 0);
-            let Err(error) = FrameBudget::plan_with_floor(&values[..1], None, target, &names[..1], Some(&budget)) else {
-                panic!("the nonempty sibling needs storage");
-            };
-            assert!(error.is_instance_of::<PyMemoryError>(py));
             assert_eq!(sibling.getattr("value_reads").unwrap().extract::<usize>().unwrap(), 0);
-            assert_eq!(budget.committed(), 0);
         });
     }
 }

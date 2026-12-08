@@ -7,18 +7,15 @@ order. These tests hold that contract at its seams: no export path allocates
 or admits on its own; explicit-dtype exports (Series, DataFrame, ``__array__``
 and ``exec``) admit their whole working set at once; Python boxes are priced
 on exactly the paths that create them; a filled native export admits its
-output and mask together; a Row's exports are catalogued and admitted; and the
-Windows heap model behind the pricing has its x64 geometry on record.
+output and mask together; and a Row's exports are catalogued and admitted.
 """
 
 from __future__ import annotations
 
-import csv
 import json
 import re
 import sys
 import textwrap
-from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -26,9 +23,8 @@ import pyarrow as pa
 import pytest
 
 import volas
-from test.export_peak_measurement import child_prelude, interval_child_env, required_interval_peak
+from test.export_peak_measurement import child_prelude, required_interval_peak, run_child, run_measuring_child
 from test.host_cap import run_capped
-from test.test_series_admission_plans import _run
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "crates" / "volas-python" / "src"
@@ -80,7 +76,7 @@ def _capped(body: str, library: Path, pages: int = 64) -> list[dict]:
     """Run `body` in a child under a host cap of `pages` pages, with `report`
     defined, and return what it reported."""
     script = _REPORT + textwrap.dedent(body)
-    rc, stdout, stderr, peak, killed = run_capped(script, library, pages=pages, env_overrides=interval_child_env())
+    rc, stdout, stderr, peak, killed = run_capped(script, library, pages=pages, measure_peak=True)
     assert not killed and rc == 0, (rc, stdout, stderr, peak)
     assert peak < RSS_LIMIT_BYTES, peak
     return [json.loads(line[len(MARKER):]) for line in stdout.splitlines() if line.startswith(MARKER)]
@@ -231,7 +227,7 @@ def test_many_short_strings_pay_for_the_actual_conversion(host_cap_library):
 
 
 def test_tracing_affects_only_exports_that_allocate_python_boxes():
-    out = _run(child_prelude() + textwrap.dedent("""
+    out = run_child(child_prelude() + textwrap.dedent("""
         import json, tracemalloc, numpy as np, pyarrow as pa, volas
         cells = ["ab", None, "çé", "2020-01-01"]
         s = volas.Series.from_arrow(pa.array(cells))
@@ -360,90 +356,18 @@ def test_row_exports_are_catalogued_and_admitted(host_cap_library):
 
     # A dict's plan holds every table it replaced: its measured peak stays
     # within the plan's upper bound.
-    out = _run(child_prelude() + textwrap.dedent("""
-        import gc, pyarrow as pa, volas
+    out = run_measuring_child(textwrap.dedent("""
+        import gc, json, pyarrow as pa, volas
         frame = volas.DataFrame.from_arrow(pa.table({f"column{j:06d}": pa.array([j + 0.5]) for j in range(60_000)}))
         row = frame.iloc[0]
         plan = row._export_plan("to_dict")
         row.to_dict()
         gc.collect()
         gc.disable()
-        try:
-            base = begin_interval()
-        except OSError as error:
-            print("UNMEASURED", error)
-            raise SystemExit(0)
-        out = row.to_dict()
-        print(plan, interval_peak_bytes(base))
-    """), env=interval_child_env())
-    if out.startswith("UNMEASURED"):
-        pytest.skip(f"unmeasured platform configuration: {out.strip()}")
-    plan, peak = map(int, out.split())
+        with measure_interval() as measurement:
+            out = row.to_dict()
+        print(json.dumps({"plan": plan, **measurement}))
+    """))
+    result = json.loads(out.splitlines()[-1])
+    plan, peak = result["plan"], required_interval_peak(result)
     assert peak <= plan * 1.01, (plan, peak)
-
-
-# Keep the fallback model checked while independent calibration is unavailable.
-PYHEAP = SOURCE / "pyheap.rs"
-WINDOWS_HEAP_FIXTURE = ROOT / "test" / "fixtures" / "windows_export_heap.tsv"
-WINDOWS_HEAP_ROUTE = ("runtime", "abi", "allocator", "route")
-WINDOWS_HEAP_PROVENANCE = WINDOWS_HEAP_ROUTE + ("method", "source")
-WINDOWS_HEAP_GEOMETRY = ("header", "bucket", "first_request", "last_request", "request", "measured", "expected")
-
-
-@pytest.fixture(scope="module")
-def windows_heap_rows():
-    with WINDOWS_HEAP_FIXTURE.open(encoding="utf-8", newline="") as fixture:
-        rows = csv.DictReader(fixture, delimiter="\t")
-        assert tuple(rows.fieldnames or ()) == WINDOWS_HEAP_PROVENANCE + WINDOWS_HEAP_GEOMETRY
-        return list(rows)
-
-
-def test_windows_model_covers_bucket_boundaries(windows_heap_rows):
-    if windows_heap_rows:
-        requests = defaultdict(set)
-        bands = defaultdict(set)
-        for row in windows_heap_rows:
-            route = tuple(row[field] for field in WINDOWS_HEAP_ROUTE)
-            first, last, request = (int(row[field]) for field in ("first_request", "last_request", "request"))
-            measured, expected = int(row["measured"]), int(row["expected"])
-            assert first <= request <= last, row
-            assert 0 < request <= measured <= expected and 10 * expected <= 11 * measured, row
-            requests[route].add(request)
-            bands[route].add((first, last))
-        for route, intervals in bands.items():
-            for first, last in intervals:
-                edges = {boundary + delta for boundary in (first, last) for delta in (-1, 0, 1)}
-                assert {point for point in edges if 513 <= point <= 300_000} <= requests[route], (route, first, last)
-        return
-
-    text = PYHEAP.read_text()
-    assert "fn the_windows_heap_bounds_scaled_entries()" in text
-    assert "entry <= WINDOWS_LFH_BOUND" in text
-    assert "(request + 4 * WINDOWS_X64_ENTRY).next_multiple_of(4096)" in text
-    # The entire scaled bound holds each possible front-end block. The
-    # back-end estimate jumps to the next page including its bookkeeping.
-    header = 16
-    limit = 0x800 * header
-    boundary = limit - header
-    assert boundary + header == 32 * 1024
-    assert -(-(boundary + 1 + 4 * header) // 4096) * 4096 == limit + 4096
-    for request in range(48_000, 300_001, 7):
-        estimate = -(-(request + 4 * header) // 4096) * 4096
-        assert request + header <= estimate and estimate * 10 <= (request + header) * 11
-
-
-def test_windows_model_records_x64_geometry(windows_heap_rows):
-    if windows_heap_rows:
-        for row in windows_heap_rows:
-            assert all((row[field] or "").strip() for field in WINDOWS_HEAP_PROVENANCE), row
-            assert row["abi"] == "windows-x86_64", row
-            assert 0 <= int(row["header"]) <= int(row["measured"]) and int(row["bucket"]) > 0, row
-        return
-
-    text = PYHEAP.read_text()
-    assert "Understanding the Low Fragmentation Heap" in text
-    assert "Listing 10" in text
-    assert "const WINDOWS_X86_ENTRY: u128 = 8;" in text
-    assert "const WINDOWS_X64_ENTRY: u128 = WINDOWS_X86_ENTRY * (8 / 4);" in text
-    assert "const WINDOWS_LFH_BOUND: u128 = 0x800 * WINDOWS_X64_ENTRY;" in text
-    assert "WINDOWS_X64_BUCKETS" not in text

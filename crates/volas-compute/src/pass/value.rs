@@ -32,10 +32,21 @@ impl ValueSink {
         let value = run(&mut sink);
         sink.error.map_or(value, Err)
     }
+
+    // Keep the production ValueSink specialization visible to assembly inspection.
+    #[inline(never)]
+    fn sma_value_kernel(&mut self, data: &[f64], period: usize, origin: usize) -> Vec<f64> {
+        crate::raw::kernels::sma_sink_kernel(data, period, origin, self)
+    }
 }
 
 impl StateSink for ValueSink {
     const CAPTURE: bool = false;
+
+    #[inline]
+    fn sma_kernel(&mut self, data: &[f64], period: usize, origin: usize) -> Vec<f64> {
+        self.sma_value_kernel(data, period, origin)
+    }
 
     fn workspace(&self) -> Option<AdmittedWorkspace> { self.workspace.clone() }
 

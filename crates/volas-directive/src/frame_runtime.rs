@@ -26,6 +26,18 @@
 //! history starts before the frame's row 0 (a bounded window dropped its head) is
 //! recomputed only by replaying its checkpoint (`volas_core::Checkpoint`); without one
 //! a recompute raises rather than restart the recursion on the rows the frame holds.
+//!
+//! ```compile_fail,E0432
+//! use volas_directive::frame_runtime::advance_cached_in;
+//! ```
+//!
+//! ```compile_fail,E0432
+//! use volas_directive::exec::execute_resume_in;
+//! ```
+//!
+//! ```compile_fail,E0432
+//! use volas_directive::exec::measure_projection_reads;
+//! ```
 
 use std::borrow::Cow;
 
@@ -146,35 +158,40 @@ pub struct CacheWindow {
 pub fn advance_cached(
     frame: &mut DataFrame, name: &str, node: &Ast, position: (usize, usize), led: Option<&DataFrame>,
 ) -> Result<Option<f64>> {
-    advance_cached_with(frame, name, node, position, led, None)
+    advance_cached_with(frame, name, node, position, led, None).map(stepped_value)
 }
 
-#[doc(hidden)]
-pub fn advance_cached_in(
+#[cfg(test)]
+pub(crate) fn advance_cached_in(
     frame: &mut DataFrame, name: &str, node: &Ast, position: (usize, usize), led: Option<&DataFrame>,
     workspace: &AdmittedWorkspace,
 ) -> Result<Option<f64>> {
-    advance_cached_with(frame, name, node, position, led, Some(workspace))
+    advance_cached_with(frame, name, node, position, led, Some(workspace)).map(stepped_value)
+}
+
+fn stepped_value(outcome: StepOutcome) -> Option<f64> {
+    match outcome {
+        StepOutcome::Stepped(value) => Some(value),
+        StepOutcome::NotApplicable | StepOutcome::Declined => None,
+    }
 }
 
 fn advance_cached_with(
     frame: &mut DataFrame, name: &str, node: &Ast, position: (usize, usize), led: Option<&DataFrame>,
     workspace: Option<&AdmittedWorkspace>,
-) -> Result<Option<f64>> {
-    let mut stepped = None;
+) -> Result<StepOutcome> {
+    let mut outcome = StepOutcome::NotApplicable;
     let advance = |frame: &DataFrame, session: &mut volas_core::dataframe::CacheSession<'_>| {
         work(1);
-        if let StepOutcome::Stepped(value) = scalar::advance(session, led.unwrap_or(frame), node, position)? {
-            stepped = Some(value.to_bits());
-        }
+        outcome = scalar::advance(session, led.unwrap_or(frame), node, position)?;
         Ok(())
     };
     let published = match workspace {
         Some(workspace) => frame.advance_computed_in(name, workspace, advance)?,
         None => frame.advance_computed(name, advance)?,
     };
-    debug_assert_eq!(published.map(f64::to_bits), stepped);
-    Ok(published)
+    debug_assert_eq!(published.map(f64::to_bits), stepped_value(outcome).map(f64::to_bits));
+    Ok(outcome)
 }
 
 /// Refresh each requested stale column. Report whether any column was published,
@@ -344,11 +361,16 @@ impl CacheRefresh<'_> {
         if warm && vr + offset >= node.resume_inputs() && has_state {
             // One resident row can publish directly through the core scalar write.
             // A recovered slice or a pending checkpoint needs staged publication.
-            if recovered.is_none() && height - vr == 1 && pending.is_none()
-                && advance_cached(self.inner, name, node, (vr + offset, since), led.as_ref())?.is_some()
-            {
-                return Ok(());
-            }
+            let step = if recovered.is_none() && height - vr == 1 && pending.is_none() {
+                advance_cached_with(self.inner, name, node, (vr + offset, since), led.as_ref(), None)?
+            } else {
+                StepOutcome::NotApplicable
+            };
+            let replay_only = match step {
+                StepOutcome::Stepped(_) => return Ok(()),
+                StepOutcome::Declined => true,
+                StepOutcome::NotApplicable => false,
+            };
             let input = led.as_ref().unwrap_or(self.inner);
             let (prior, anchors) = match recovered {
                 Some(((words, _), anchors)) => (Some(StateBuffer::try_from(words)?), anchors),
@@ -359,7 +381,7 @@ impl CacheRefresh<'_> {
                 let resident = StateBuffer::resident_bytes([Some(&prior), self.inner.computed_resume_buffer(name)])
                     + self.inner.computed_resume_resident(name);
                 let mark = pending.map(|row| row + 1 - input.origin());
-                let span = ResumeSpan { rows, since, mark, resident };
+                let span = ResumeSpan { rows, since, mark, resident, replay_only };
                 let dtype = self.inner.column(name)?.dtype();
                 if let Some(prepared) = prepare_resume(
                     input, node, &prior, span, dtype, crate::exec::uses_resume_cache(node), &mut MemoryBudget::host_default(),
@@ -665,6 +687,7 @@ struct ResumeSpan {
     since: usize,
     mark: Option<usize>,
     resident: u128,
+    replay_only: bool,
 }
 
 struct PreparedResume {
@@ -690,10 +713,10 @@ fn prepare_resume(
     input: &DataFrame, node: &Ast, prior: &StateBuffer, span: ResumeSpan, dtype: DType, live: bool,
     budget: &mut MemoryBudget,
 ) -> Result<Option<PreparedResume>> {
-    let ResumeSpan { rows, since, mark, resident } = span;
+    let ResumeSpan { rows, since, mark, resident, replay_only } = span;
     work(rows.len());
     let whole = since >= input.origin();
-    if live {
+    if live && !replay_only {
         if let Some(done) = resume_cache(input, node, prior, rows.clone(), since, mark, resident - prior.allocated_bytes())? {
             let pending = mark.map(|end| checkpoint(input, node, done.marked, end, whole)
                 .and_then(|point| point.map(CheckpointRef::try_from).transpose())).transpose()?;
@@ -711,6 +734,30 @@ fn prepare_resume(
     let slot = plan.push_workspace(0, resident + (rows.len() as u128 + 2 * snapshot.len() as u128) * 8);
     let (admitted, storage) = plan.admit_with_conditional_workspace(&mut budget, slot)?;
     admitted.finish();
+    if replay_only {
+        debug_assert_eq!(rows.len(), 1);
+        debug_assert!(mark.is_none());
+        let saved = size_of_val(snapshot.as_ref()) as u128;
+        // The vector engine accounts for its borrowed input state.
+        let overlap = if prior.words().is_some() { saved } else { 0 };
+        let frame = Frame::from(input).with_storage(Some(&storage)).with_resident(resident - overlap);
+        let Some((output, after)) = crate::exec_resume::resume::resume_for(
+            frame, node, &snapshot, rows, since, crate::exec_resume::prefix::Use::Preserve,
+        )? else { return Ok(None); };
+        let resident = resident + output.storage_bytes();
+        let states = if live {
+            let mut before = storage.alloc_vec(snapshot.len(), resident + size_of_val(after.as_slice()) as u128 + saved - overlap)?;
+            before.extend_from_slice(&snapshot);
+            drop(snapshot);
+            crate::exec::resumed_endpoints(node, after, before, resident)?
+        } else {
+            drop(snapshot);
+            let [after, _] = StateBuffer::word_pair_in_budget([Some(after), None], resident, &mut budget)?;
+            [after, Some(prior.clone())]
+        };
+        budget.commit();
+        return Ok(Some(PreparedResume { output, states, pending: None }));
+    }
     let mut values = storage.alloc_vec(rows.len(), resident)?;
     let mut state = storage.alloc_vec(snapshot.len(), resident + values.capacity() as u128 * 8)?;
     state.extend_from_slice(&snapshot);

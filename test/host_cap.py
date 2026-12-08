@@ -11,11 +11,12 @@ import time
 
 import pytest
 
+from test.export_peak_measurement import measuring_child_env
 from test.test_string_materialization_admission import RSS_LIMIT_BYTES, _child_rss_bytes
 
 
 def run_capped(
-    body: str, library: Path, *, pages: int = 64, env_overrides: dict[str, str] | None = None,
+    body: str, library: Path, *, pages: int = 64, measure_peak: bool = False,
 ) -> tuple[int, str, str, int, bool]:
     if sys.platform == "darwin":
         preload = "DYLD_INSERT_LIBRARIES"
@@ -24,7 +25,8 @@ def run_capped(
     else:
         pytest.skip("host cap interposition requires Linux or macOS")
 
-    env = {**os.environ, **(env_overrides or {}), "VOLAS_TEST_HOST_PAGES": str(pages)}
+    env = measuring_child_env() if measure_peak else os.environ.copy()
+    env["VOLAS_TEST_HOST_PAGES"] = str(pages)
     env[preload] = os.pathsep.join(filter(None, (str(library), env.get(preload))))
 
     root = str(Path(__file__).resolve().parents[1])

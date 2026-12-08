@@ -11,6 +11,9 @@ use volas_core::Result;
 use volas_numeric::{exact::Csum, wide::{Wide, WideSum}};
 use super::{MaStage, cascade::trima_windows, generic::FiniteKind};
 
+mod trima;
+pub(super) use trima::TrimaNumerator;
+
 pub(crate) fn add_terms(
     sum: &mut WideSum, terms: impl IntoIterator<Item = (f64, f64)>,
 ) -> Option<()> {
@@ -262,6 +265,38 @@ impl Dyadic {
         wide
     }
 
+    fn try_csum(&self) -> Option<Csum> {
+        // Split into the leading 53 bits and an exact remainder. Each
+        // fragment must fit the binary64 exponent and significand lattice.
+        fn leading(magnitude: &mut Uint<SUM_WORDS>) -> Option<(f64, usize)> {
+            let shift = magnitude.bits().saturating_sub(53);
+            if shift > 2045 { return None; }
+            let (word, offset) = (shift / 64, shift % 64);
+            let high = (magnitude.0[word] >> offset)
+                | if offset == 0 { 0 } else { magnitude.0[word + 1] << (64 - offset) };
+            magnitude.0[word] &= (1_u64 << offset) - 1;
+            magnitude.0[word + 1..].fill(0);
+            Some((f64::from_bits(((shift as u64) << 52) + high), shift))
+        }
+        let mut remaining = self.magnitude;
+        let (mut high, shift) = leading(&mut remaining)?;
+        let mut remainder = remaining;
+        let (mut low, _) = leading(&mut remainder)?;
+        if remainder != Uint::ZERO {
+            // A value just below an exact power of two may need a negative
+            // low word even though its positive remainder does not fit.
+            high = high.next_up();
+            if !high.is_finite() { return None; }
+            let mut complement: Uint<SUM_WORDS> = Uint::<SUM_WORDS>::ONE.shifted(shift);
+            complement.sub(&remaining);
+            low = -leading(&mut complement)?.0;
+            if complement != Uint::ZERO { return None; }
+        }
+        let sign = if self.negative { -1.0 } else { 1.0 };
+        let sum = Csum::from_parts(sign * high, sign * low, true).canonical();
+        sum.is_exact().then_some(sum)
+    }
+
     #[cold]
     fn round(&self, divisor: &Divisor) -> f64 {
         if self.magnitude == Uint::ZERO { return 0.0; }
@@ -485,6 +520,10 @@ fn read_count(source: &[f64]) -> Option<u64> {
     Some(limb(source[0])? | (limb(source[1])? << 32))
 }
 
+fn clear_padding(words: &[f64]) -> bool {
+    words.iter().fold(0, |bits, word| bits | word.to_bits()) & (u64::MAX >> 1) == 0
+}
+
 // The fixed wide bound is kept on the stack even on promotion.
 #[allow(clippy::large_enum_variant)]
 enum Sums {
@@ -549,6 +588,21 @@ impl Checkpoint {
         }
     }
 
+    #[cold]
+    fn demote(&mut self, order: usize) {
+        if let Sums::Wide(sums) = &self.sums {
+            let mut narrow = [Csum::default(); ORDER];
+            for (target, sum) in narrow[..order].iter_mut().zip(sums) {
+                let Some(sum) = sum.try_csum() else { return; };
+                // The next difference shift adds two retained sums before
+                // applying the boundary terms.
+                if sum.words().0.abs() > f64::MAX / 2.0 { return; }
+                *target = sum;
+            }
+            self.sums = Sums::Narrow(narrow);
+        }
+    }
+
     #[inline(always)]
     fn project(&self, composition: &FiniteComposition, row: usize) -> f64 {
         if self.bad != 0 || row < composition.lookback { return f64::NAN; }
@@ -567,7 +621,11 @@ impl Checkpoint {
     }
 
     fn write(&self, next: &mut [f64], order: usize) {
-        count_work(0, 0, next.len());
+        let active = match &self.sums {
+            Sums::Narrow(_) => HEADER + order * Csum::STATE,
+            Sums::Wide(_) => next.len(),
+        };
+        count_work(0, 0, active);
         let (header, words) = next.split_at_mut(HEADER);
         write_count(&mut header[1..3], self.end as u64);
         write_count(&mut header[3..], self.bad as u64);
@@ -601,8 +659,10 @@ impl Checkpoint {
         let sums = match header[0] {
             0.0 if end == 0 && state.iter().all(|&word| word == 0.0) => return Some(Self::empty()),
             1.0 if end != 0 => {
+                let (active, padding) = words.split_at(order * Csum::STATE);
+                if !clear_padding(padding) { return None; }
                 let mut sums = [Csum::default(); ORDER];
-                for (sum, words) in sums[..order].iter_mut().zip(words.chunks_exact(Csum::STATE)) {
+                for (sum, words) in sums[..order].iter_mut().zip(active.chunks_exact(Csum::STATE)) {
                     let decoded = Csum::from_state(words)?.canonical();
                     if !decoded.is_exact() { return None; }
                     *sum = decoded;
@@ -714,10 +774,6 @@ impl FiniteComposition {
         Self::new(kernel, 4)
     }
 
-    pub(super) fn trima(period: usize) -> Option<Self> {
-        Self::new(Kernel::average(FiniteKind::Trima, period)?, 1)
-    }
-
     /// Number of rows before the first full window.
     pub fn lookback(&self) -> usize { self.lookback }
 
@@ -747,13 +803,32 @@ impl FiniteComposition {
     }
 
     #[cold]
+    fn demote(&self, state: &mut Checkpoint, incoming: [f64; 4]) {
+        // Cancellation can make an endpoint fit even while the incoming
+        // term forces its next update to promote. Require room for the
+        // incoming contribution as well as the retained differences.
+        let magnitude = if self.sources == 1 {
+            incoming[0].abs()
+        } else {
+            3.0 * incoming[0].abs() + incoming[1..].iter().map(|x| x.abs()).sum::<f64>()
+        };
+        if self.incoming[..self.order].iter().all(|weight| {
+            weight.narrow().is_some_and(|weight| magnitude * weight.abs() <= f64::MAX / 2.0)
+        }) {
+            state.demote(self.order);
+        }
+    }
+
+    #[cold]
     #[inline(never)]
     fn cold(&self, row: usize, at: &impl Fn(usize, usize) -> Option<f64>) -> Option<(Checkpoint, f64)> {
         let mut state = Checkpoint::empty();
         state.end = row.checked_add(1)?;
         let first = row.saturating_sub(self.lookback);
+        let mut incoming = [0.0; 4];
         for source_row in first..=row {
             let values = self.read(source_row, at)?;
+            incoming = values;
             if values.iter().all(|x| x.is_finite()) {
                 let lag = row - source_row;
                 for j in 0..self.order {
@@ -763,6 +838,9 @@ impl FiniteComposition {
             } else {
                 state.bad += 1;
             }
+        }
+        if row >= self.lookback && matches!(state.sums, Sums::Wide(_)) {
+            self.demote(&mut state, incoming);
         }
         let value = state.project(self, row);
         Some((state, value))
@@ -801,6 +879,9 @@ impl FiniteComposition {
                 if let Some(leaving) = row.checked_sub(leaving_lag).filter(|_| !counted_leaving) {
                     let finite = composition.read(leaving, at)?.iter().all(|x| x.is_finite());
                     state.bad = state.bad.checked_sub(usize::from(!finite))?;
+                }
+                if row >= composition.lookback && matches!(state.sums, Sums::Wide(_)) {
+                    composition.demote(state, incoming);
                 }
                 (state.bad <= (composition.lookback + 1).min(state.end)).then(|| state.project(composition, row))
             }
@@ -863,11 +944,6 @@ impl FiniteComposition {
             }
             values
         })
-    }
-
-    pub(super) fn value(&self, row: usize, at: impl Fn(usize, usize) -> Option<f64>) -> Option<f64> {
-        if row < self.lookback { return Some(f64::NAN); }
-        self.cold(row, &at).map(|(_, value)| value)
     }
 
     pub(in crate::raw::indicators) fn capture(&self, rows: usize, at: impl Fn(usize, usize) -> Option<f64>) -> Option<Vec<f64>> {

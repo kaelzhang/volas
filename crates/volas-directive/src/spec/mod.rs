@@ -359,6 +359,15 @@ enum LookbackRule {
     Fixed(usize),
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+enum CaptureLayout {
+    #[default]
+    Default,
+    Empty,
+    Sma,
+    TypedSma(usize),
+}
+
 /// The metadata of one output line — a command and its canonical sub-command: its
 /// argument domains and defaults, its operand slots, and the structural facts every
 /// consumer reads from here alone — the history class, the lookback, whether its output
@@ -381,6 +390,10 @@ pub struct CommandSpec {
     /// A count over its window (`increase`): class 3, kept by its window.
     counted: bool,
     resume: Resume,
+    projected_difference: bool,
+    window_operand: bool,
+    recovery_window: bool,
+    capture_layout: CaptureLayout,
     /// The recursive command a line runs as under the given arguments, with its
     /// arguments — `ma` at a recursive MA type is exactly that average's command.
     runs_as: Option<RunsAs>,
@@ -405,6 +418,10 @@ impl CommandSpec {
             resume_inputs: None,
             counted: false,
             resume: Resume::Recompute,
+            projected_difference: false,
+            window_operand: false,
+            recovery_window: false,
+            capture_layout: CaptureLayout::Default,
             runs_as: None,
         }
     }
@@ -471,6 +488,60 @@ impl CommandSpec {
     pub(crate) fn rows(mut self) -> Self {
         self.resume = Resume::Rows;
         self
+    }
+
+    /// A difference of finite averages has a projected row kernel.
+    fn projected_difference(mut self) -> Self {
+        self.projected_difference = true;
+        self
+    }
+
+    /// As an operand this line is evaluated over its consumer's retained window.
+    fn window_operand(mut self) -> Self {
+        self.window_operand = true;
+        self
+    }
+
+    fn recovery_window(mut self) -> Self {
+        self.recovery_window = true;
+        self
+    }
+
+    fn capture_layout(mut self, layout: CaptureLayout) -> Self {
+        self.capture_layout = layout;
+        self
+    }
+
+    pub(crate) fn projects_difference(&self, args: &[ArgValue]) -> bool {
+        self.projected_difference && match self.history {
+            HistoryRule::Averages(slots, _) => slots.iter().all(|&(period, matype)| {
+                volas_compute::raw::indicators::MaStage::new(args[period].as_usize(), args[matype].as_usize())
+                    .is_some_and(|stage| stage.reach() != 0)
+            }),
+            HistoryRule::Fixed(_) => true,
+        }
+    }
+
+    pub(crate) fn keeps_chain_state(&self, args: &[ArgValue]) -> bool {
+        !self.window_operand && self.resume(args) != Resume::Recompute
+    }
+
+    pub(crate) fn uses_recovery_window(&self) -> bool {
+        self.recovery_window
+    }
+
+    pub(crate) fn captures_empty_kernel(&self) -> bool {
+        matches!(self.capture_layout, CaptureLayout::Empty)
+    }
+
+    pub(crate) fn sma_capture_period(&self, args: &[ArgValue]) -> Option<usize> {
+        match self.capture_layout {
+            CaptureLayout::Sma => {}
+            CaptureLayout::TypedSma(slot) if args[slot].as_usize() == 0 => {}
+            _ => return None,
+        }
+        let period = args[0].as_usize();
+        (period > 1).then_some(period)
     }
 
     /// Under some arguments it runs as another (recursive) command.
@@ -561,7 +632,7 @@ impl CommandSpec {
         if let Some((name, args)) = self.runs_as_command(args) {
             return command_spec(name, None).map_or(Resume::Recompute, |spec| spec.resume(&args));
         }
-        self.resume
+        if self.projects_difference(args) { Resume::Step } else { self.resume }
     }
 
     /// The recursive command this line runs as under `args`, with its arguments.
@@ -780,6 +851,24 @@ mod tests {
         let srd = command_spec("stochrsi", Some("d")).unwrap();
         assert_eq!(srd.resume(&[u(14), u(5), u(3), u(0)]), Resume::Rows);
         assert_eq!(srd.resume(&[u(14), u(5), u(3), u(2)]), Resume::Rows);
+    }
+
+    #[test]
+    fn the_spec_reports_the_bound_composite_row_kernel() {
+        for (name, sub, args, expected) in [
+            ("apo", None, &[2, 6, 0][..], Resume::Step),
+            ("apo", None, &[1, 1, 1][..], Resume::Step),
+            ("apo", None, &[2, 6, 1][..], Resume::Rows),
+            ("ppo", None, &[2, 6, 0][..], Resume::Rows),
+            ("macdext", None, &[2, 0, 6, 5][..], Resume::Step),
+            ("macdext", Some("signal"), &[2, 0, 6, 5, 3, 1][..], Resume::Rows),
+            ("macdext", Some("histogram"), &[2, 0, 6, 5, 3, 2][..], Resume::Step),
+            ("dma", Some("ama"), &[2, 6, 3][..], Resume::Step),
+        ] {
+            let spec = command_spec(name, sub).unwrap();
+            let args: Vec<_> = args.iter().copied().map(ArgValue::Usize).collect();
+            assert_eq!(spec.resume(&args), expected, "{name}.{sub:?} {args:?}");
+        }
     }
 
     /// A bare name is usable when every argument and every input has a default.

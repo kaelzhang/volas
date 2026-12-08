@@ -7,15 +7,20 @@ refused, when, and with which error.
 
 ## Refused first: what the inputs declare
 
-Before any value, length or callback of any input is read, every input is refused by
-what it declares, in this order: the `index=` (a kind volas has no dtype for, or a dtype
-that labels no row: float, bool), then each column (a kind volas has no dtype for, or a
-dtype the `dtype=` cast or `to_datetime`'s ingestion does not take — the cast's own
-rule, the one `astype` applies). What an input declares is its NumPy dtype (masked or
-not), a `Series` dtype, a pandas object's dtype, a `range`, or an array-like's declared
-dtype; a list, a tuple or another sequence declares nothing until its cells are read, and
-is checked by the same rule once they decide its dtype. `DataFrame.from_pandas` refuses
-its index and columns the same way before any of them is read.
+The frame checks input declarations before reading values, pricing lengths or calling
+value-conversion callbacks. It checks the `index=` first (a kind volas has no dtype
+for, or a dtype that labels no row such as float or bool), then each column (a kind
+volas has no dtype for, or a dtype the `dtype=` cast or `to_datetime`'s ingestion does
+not take under the same cast rule `astype` applies). What an input declares is its
+NumPy dtype (masked or not), a `Series` dtype, a pandas object's dtype, a `range`, or
+an array-like's declared dtype. A list, a tuple or another sequence declares nothing
+until its cells are read and is checked by the same rule once they decide its dtype.
+`DataFrame.from_pandas` checks its index and columns in the same order.
+
+A declaration error for a named column adds an exception note `column <repr>`, where
+`<repr>` is Python's `repr()` of the column name. `DataFrame.from_pandas` uses the
+stringified name. The note is available in `__notes__` alongside the original exception
+type and message.
 
 ## Planning: every input gets a contract
 
@@ -97,9 +102,12 @@ A pandas `Series` or `Index` of a NumPy dtype is read by its own `to_numpy(copy=
 at its NumPy width (an int32 or float32 one stays int32 or float32), in a dict, an
 assignment, an `index=` and `from_pandas` alike. A pandas nullable or string column is
 planned from its public dtype and length; only its build reads the private backing
-pandas keeps (a masked array's values and mask, a `string[python]` array's cells), after
-checking its rank, dtype, strides, mask and rows, and copies their text within what the
-frame leaves the column; without one it reads the public `tolist()`.
+pandas keeps for the exact classes selected for direct reads. The build checks the
+values and mask of an exact pandas masked array or the cells of an exact
+`string[python]` backing array for rank, dtype, strides and rows. A missing required
+backing buffer raises `ValueError`. Text is copied within what the frame leaves the
+column. Inputs on a public route use that route's callbacks. Nullable `Series` and
+`Index` subclasses call both `isna()` and `tolist()`.
 
 An untyped empty list, tuple, sequence or `range` given as `index=` is an empty integer
 index; an empty float or bool array is refused as labels by its dtype.

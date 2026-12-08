@@ -179,6 +179,7 @@ fn finite_ppo_and_bias_do_not_zero_subnormal_slow_ma() {
             let mut next = vec![0.0; state.len()];
             let mut scratch = exec::ResumeScratch::default();
             let got_i = exec::execute_resume_step(&frame(xs.to_vec()), &node, &state, (1, 0), &mut next, &mut scratch)
+                .unwrap()
                 .unwrap();
             assert_close(got_i, want, 1e-12, &format!("{cmd} inc"));
         }
@@ -541,6 +542,6 @@ fn composite_step_declines_mama_shift_past_admitted_spread() {
 
     let mut next = vec![42.0; state.len()];
     let mut scratch = exec::ResumeScratch::default();
-    let step = exec::execute_resume_step(&frame(xs), &node, &state, (45, 0), &mut next, &mut scratch);
+    let step = exec::execute_resume_step(&frame(xs), &node, &state, (45, 0), &mut next, &mut scratch).unwrap();
     assert!(step.is_none(), "shifting spread=-1095 by -10 must be declined");
 }

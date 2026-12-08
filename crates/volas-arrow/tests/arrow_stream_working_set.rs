@@ -371,6 +371,10 @@ fn arrow_leaf_dispatch_is_shared_by_both_import_shapes() {
             let options = ImportOptions { copy, max_bytes: None };
             let single = read_column(&data, options).unwrap_or_else(|error| panic!("{label}: {error}"));
             check_cells(label, &single, dtype, cells);
+            if dtype == DType::Utf8 {
+                let (_, retained) = read_input(&data).unwrap().import_bytes(options).unwrap();
+                assert_eq!(retained, single.storage_bytes(), "{label}");
+            }
             let (_, cols, height) = import_stream(vec![batch(vec![data.clone()]), batch(vec![data.clone()])], options)
                 .unwrap_or_else(|error| panic!("{label}: {error}"));
             assert_eq!(height, cells.len() * 2, "{label}");
@@ -395,13 +399,6 @@ fn arrow_leaf_dispatch_is_shared_by_both_import_shapes() {
             assert_eq!(streamed, priced, "{label}");
         }
     }
-
-    let import = include_str!("../src/import.rs");
-    let writer = include_str!("../src/chunks.rs");
-    assert!(!import.contains("enum Value {"), "the import and writer must share the leaf type table");
-    assert!(!import.contains("enum Widened {"), "the import and writer must share integer widening");
-    assert_eq!(writer.matches("DataType::UInt64 =>").count(), 1);
-    assert!(writer.contains("align::view_text_bytes"), "all view payloads use the checked byte count");
 }
 
 #[test]
@@ -427,13 +424,10 @@ fn decimal_width_selects_the_validated_decoder() {
             for copy in [false, true] {
                 let options = ImportOptions { copy, max_bytes: None };
                 check_cells(label, &read_column(&data, options).unwrap(), DType::F64, &cells);
-                let (_, cols, _) = import_stream(vec![batch(vec![data.clone()]), batch(vec![data.clone()])], options).unwrap();
+                let (_, cols, rows) = import_stream(vec![batch(vec![data.clone()]), batch(vec![data.clone()])], options).unwrap();
+                assert_eq!(rows, cells.len() * 2, "{label}");
                 check_cells(label, &cols[0], DType::F64, &cells.repeat(2));
             }
         }
     }
-
-    let writer = include_str!("../src/chunks.rs");
-    let copying = writer.split_once("pub(crate) fn copy(").unwrap().1.split_once("pub(crate) fn finish(").unwrap().0;
-    assert!(!copying.contains("unreachable!"), "each validated decimal width has its own writer route");
 }

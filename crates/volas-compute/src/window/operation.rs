@@ -192,7 +192,7 @@ impl WindowRequest<'_> {
 
     fn layout(self, source: &Column, other: Option<&Column>) -> Result<Layout> {
         #[cfg(any(test, feature = "test-work"))]
-        count_window_layout_work(1, 0, 0);
+        count_window_layout_work(1, 0);
         let n = source.len();
         let sizing = self.size_layout(source, other)?;
         let right = other.filter(|other| !std::ptr::eq(source, *other));
@@ -210,13 +210,6 @@ impl WindowRequest<'_> {
                         check_input(source, op)?;
                         if let Some(right) = right.filter(|_| metric.paired()) {
                             check_input(right, op)?;
-                        }
-                        #[cfg(any(test, feature = "test-work"))]
-                        if metric.uses_expansions() {
-                            inspect_column_span(source);
-                            if let Some(right) = right.filter(|_| metric.paired()) {
-                                inspect_column_span(right);
-                            }
                         }
                         let kernel = KernelLayout::new(metric, sizing.input_len, window);
                         Ok(Layout { output: sizing.output, workspace: sizing.staged + kernel.bytes(), kernel })
@@ -328,18 +321,6 @@ impl Layout {
     }
 }
 
-// Keep the span observation exposed by test-work. Runtime admission is structural.
-#[cfg(any(test, feature = "test-work"))]
-fn inspect_column_span(source: &Column) {
-    count_window_layout_work(0, 0, source.len());
-    let span = (0..source.len()).filter(|&i| source.is_valid(i))
-        .filter_map(|i| volas_numeric::ieee::lsb_msb_exponent(source.get_f64(i)))
-        .fold(None, |bounds: Option<(i32, i32)>, (lo, hi)| {
-            Some(bounds.map_or((lo, hi), |(low, high)| (low.min(lo), high.max(hi))))
-        });
-    let _ = std::hint::black_box(span);
-}
-
 fn output_kind(source: &Column, kind: WindowOutputKind) -> BufferKind {
     let ColumnOpAction::Materialize { persistent, .. } = plan_column_op(source, ColumnOp::WindowAgg(kind)) else {
         unreachable!("window output layout always materializes")
@@ -367,7 +348,7 @@ fn check_input(source: &Column, op: &str) -> Result<()> {
     source.require_numeric()?;
     source.check_f64_domain(op)?;
     #[cfg(any(test, feature = "test-work"))]
-    count_window_layout_work(0, usize::from(source.dtype() == DType::I64) * source.len(), 0);
+    count_window_layout_work(0, usize::from(source.dtype() == DType::I64) * source.len());
     Ok(())
 }
 
@@ -511,12 +492,6 @@ pub(super) fn distinct_bytes(capacity: usize) -> u128 {
 }
 
 impl WindowMetric<'_> {
-    #[cfg(any(test, feature = "test-work"))]
-    fn uses_expansions(self) -> bool {
-        matches!(self, Self::Sum | Self::Mean | Self::Var(_) | Self::Std(_) | Self::Sem(_)
-            | Self::Cov(_) | Self::Corr | Self::Skew | Self::Kurt | Self::Dev)
-    }
-
     pub(super) fn validate(self, window: usize, min_periods: usize) -> Result<()> {
         super::validate_window(window, min_periods).map_err(window_error)?;
         match self {

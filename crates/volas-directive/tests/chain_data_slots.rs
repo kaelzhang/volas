@@ -95,6 +95,7 @@ fn scalar_resume_reads_physical_columns_with_colliding_names() {
                 &mut state.clone(),
                 &mut ResumeScratch::default(),
             )
+            .unwrap()
             .unwrap();
             assert_eq!(
                 actual.to_bits(),

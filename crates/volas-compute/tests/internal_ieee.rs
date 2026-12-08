@@ -20,7 +20,7 @@ fn cmf_witness_admits_original_inputs_even_when_the_range_has_no_flow() {
             let mut state = pass.after;
             let mut next = state.clone();
             for (row, expected) in out.iter().enumerate().skip(3) {
-                let got = ind::cmf_step(&high, &low, &close, &volume, 2, row, &state, &mut next).unwrap();
+                let got = ind::cmf_step_in(&high, &low, &close, &volume, 2, row, &state, &mut next, None, 0).unwrap().unwrap();
                 assert_eq!(got.is_nan(), expected.is_nan());
                 if !expected.is_nan() { assert_eq!(got.to_bits(), expected.to_bits()); }
                 std::mem::swap(&mut state, &mut next);

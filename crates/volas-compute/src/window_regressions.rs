@@ -162,7 +162,7 @@ fn trima_overflow_recovery_reads_each_window_row_once() {
     let stage = MaStage::new(W, 5).unwrap();
     let ring = [f64::INFINITY; W];
     let overflowed = [2.0; W];
-    let (value, _) = measure_work(4 * W, || stage.wide_finite_mean(&ring, &overflowed, 1023));
+    let (value, _) = measure_work(4 * W, || stage.wide_finite_mean_in(&ring, &overflowed, 1023, None, 0).unwrap());
     assert_eq!(value.unwrap().at(1023), 2.0);
 }
 

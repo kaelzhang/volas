@@ -1,10 +1,10 @@
 //! The single-row resume step: one new row of a recursive indicator — its value and the
-//! carried state as of that row — with no allocation. Mirrors [`super::execute_resume`]
+//! carried state as of that row — using reusable scratch. Mirrors [`super::execute_resume`]
 //! arm-for-arm for every line whose spec declares a step ([`Resume::Step`]): each arm
 //! calls the scalar twin of that arm's kernel, bit-identical to one iteration of its
 //! loop. A cached recursive column refreshes its newest row through
 //! this step (a plain append, a replaced last row, a time-frame forming row), writing the
-//! advanced state into a buffer it keeps, so the live path allocates nothing.
+//! advanced state into a buffer it keeps.
 
 
 use crate::exec::{arg_f64, arg_usize};
@@ -24,11 +24,15 @@ pub struct ResumeScratch(Vec<f64>);
 
 impl ResumeScratch {
     /// The first `words` words, growing the workspace only when it is too short.
-    fn staged(&mut self, words: usize) -> &mut [f64] {
+    fn staged(&mut self, words: usize) -> Result<&mut [f64]> {
         if self.0.len() < words {
+            volas_core::admit_storage::<f64>(words, "scalar continuation scratch")?;
+            volas_core::reserve_row_storage(words, "scalar continuation scratch", |_| {
+                self.0.try_reserve_exact(words - self.0.len())
+            })?;
             self.0.resize(words, 0.0);
         }
-        &mut self.0[..words]
+        Ok(&mut self.0[..words])
     }
 }
 
@@ -37,14 +41,14 @@ impl ResumeScratch {
 /// into `next` (which must be `prev_state`'s length). It reads a trailing window of the
 /// frame, so it costs that window, not the frame's height. A row missing an input of a
 /// recursive command is NaN and does not advance the state (`next` is `prev_state`).
-/// `None` when the line has no single-row step ([`Resume::Step`]), the chain produces
+/// `Ok(None)` when the line has no single-row step ([`Resume::Step`]), the chain produces
 /// a nullable integer column, or the step declines
 /// (`row` out of range, a state of the wrong shape, or a frame that dropped complete rows
 /// of the history the step reads — `since` as in [`super::execute_resume`]) — the caller
 /// then takes the `Vec` resume. `prev_state` is admitted as [`super::execute_resume`]'s.
-/// `next` is written only on `Some`: on every `None` it is left as it was. The new state
-/// is staged in `scratch`, which allocates only when it must grow past every state it
-/// staged before, so a reused workspace makes the step allocation-free.
+/// Memory errors from staging or recovery are returned to the caller. The step writes
+/// `next` only on `Ok(Some(_))`. The step stages the new state in `scratch`, which
+/// grows to fit the longest state it has seen. A kernel may allocate for recovery.
 pub fn execute_resume_step(
     df: &DataFrame,
     node: &Ast,
@@ -52,10 +56,11 @@ pub fn execute_resume_step(
     (row, since): (usize, usize),
     next: &mut [f64],
     scratch: &mut ResumeScratch,
-) -> Option<f64> {
-    scalar_step(df, node, prev_state, (row, since), next, Some(scratch), None, 0).ok().flatten()
+) -> Result<Option<f64>> {
+    scalar_step(df, node, prev_state, (row, since), next, Some(scratch), None, 0)
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum StepOutcome {
     NotApplicable,
     Declined,
@@ -127,7 +132,7 @@ fn scalar_step(
         _ => Ok(None),
     };
     let Some(scratch) = scratch else { return step(next); };
-    let staged = scratch.staged(prev_state.len());
+    let staged = scratch.staged(prev_state.len())?;
     let value = continued!(step(staged)?);
     next.copy_from_slice(staged);
     Ok(Some(value))

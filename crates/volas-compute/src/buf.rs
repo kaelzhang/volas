@@ -157,6 +157,17 @@ impl OutBuf {
         self.v.as_mut_ptr()
     }
 
+    /// Borrow the complete buffer after the kernel has written every slot.
+    ///
+    /// # Safety
+    ///
+    /// All `n` slots must have been initialized.
+    #[inline]
+    pub(crate) unsafe fn initialized(&self) -> &[f64] {
+        // SAFETY: the allocation owns n slots, initialized by the caller.
+        unsafe { std::slice::from_raw_parts(self.v.as_ptr(), self.n) }
+    }
+
     /// Yield the finished column, asserting (debug) that every valid slot was written.
     #[inline]
     pub(crate) fn finish(mut self) -> Vec<f64> {

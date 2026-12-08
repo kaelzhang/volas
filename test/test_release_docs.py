@@ -101,6 +101,7 @@ def test_migration_guide_covers_breaking_changes(section, details):
         "`execute_refresh`", "`execute_resume_one`", "`execute_resume_one_node`",
         "`execute_resume_default_series`", "`execute_resume_default_series_one`", "`execute_resume_value`",
         "`exec::execute_resume_step`", "`&mut ResumeScratch`", "`next`", "`ResumeScratch::default()`",
+        "`Result<Option<f64>>`", "`Ok(Some(_))`", "`Ok(None)`", "`Err(VolasError::Memory(_))`",
         "`exec::execute_resume`", "`end`", "`since`", "`refresh_frame`",
     )),
     ("Raw input extents and continuation outputs", (

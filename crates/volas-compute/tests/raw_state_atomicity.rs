@@ -25,7 +25,8 @@ fn finite_ma_steps_reject_the_largest_row_before_reading_a_term() {
 }
 
 fn check_step(name: &str, data: &[f64], step: impl Fn(&[f64], &mut [f64], usize) -> Option<f64>, faults: &mut Vec<String>) {
-    for len in 0..=96 {
+    let trima_words = ind::MaStage::new(3, 5).unwrap().state_len();
+    for len in (0..=96).chain(std::iter::once(trima_words)) {
         for word in std::iter::once(len).chain(0..len.min(24)) {
             let mut state = vec![0.0; len];
             if word < len { state[word] = -1.0; }
@@ -84,14 +85,14 @@ fn declined_raw_continuations_preserve_outputs() {
     check_step("pvt_resume_one", &data, |state, next, row| ind::pvt_resume_one(&data, &data, row, state, next), &mut faults);
     check_step("nvi_resume_one", &data, |state, next, row| ind::nvi_resume_one(&data, &data, row, state, next), &mut faults);
     check_step("pvi_resume_one", &data, |state, next, row| ind::pvi_resume_one(&data, &data, row, state, next), &mut faults);
-    check_step("cmf_step", &data, |state, next, row| ind::cmf_step(&data, &data, &data, &data, 3, row, state, next), &mut faults);
+    check_step("cmf_step", &data, |state, next, row| ind::cmf_step_in(&data, &data, &data, &data, 3, row, state, next, None, 0).unwrap(), &mut faults);
     check_step("dpo_step", &data, |state, next, row| ind::dpo_step(&data, 3, row, state, next), &mut faults);
     check_step("kst_step", &data, |state, next, row| ind::kst_step(&data, row, state, next), &mut faults);
-    check_step("coppock_step", &data, |state, next, row| ind::coppock_step(&data, 3, 3, 3, row, state, next), &mut faults);
+    check_step("coppock_step", &data, |state, next, row| ind::coppock_step_in(&data, 3, 3, 3, row, state, next, None, 0).unwrap(), &mut faults);
     check_step("relative_vigor_step", &data, |state, next, row| ind::relative_vigor_step(&data, &data, &data, &data, 3, false, row, state, next), &mut faults);
     check_step("dkx_step", &data, |state, next, row| ind::dkx_step(&data, &data, &data, &data, Some(3), row, state, next), &mut faults);
     check_step("wvad_step", &data, |state, next, row| ind::wvad_step(&data, &data, &data, &data, &data, 3, row, state, next), &mut faults);
-    check_step("vr_step", &data, |state, next, row| ind::vr_step(&data, &data, 3, row, state, next), &mut faults);
+    check_step("vr_step", &data, |state, next, row| ind::vr_step_in(&data, &data, 3, row, state, next, None, 0).unwrap(), &mut faults);
     check_resume("stoch_momentum_resume", &data, |state, out, from| ind::stoch_momentum_resume(&data, &data, &data, 3, 3, Some(3), from, state, out), &mut faults);
     check_resume("asi_resume", &data, |state, out, from| ind::asi_resume(&data, &data, &data, &data, 0.5, from, state.try_into().ok()?, out), &mut faults);
     check_step("asi_resume_one", &data, |state, next, row| ind::asi_resume_one(&data, &data, &data, &data, 0.5, row, state, next), &mut faults);
@@ -111,14 +112,14 @@ fn declined_raw_continuations_preserve_outputs() {
     check_resume("kdj_resume", &data, |state, out, from| ind::kdj_resume(&data, &data, &data, 3, 3, 3, ind::KdjLine::J, from, state, out), &mut faults);
     check_resume("maxindex_resume", &data, |state, out, from| ind::maxindex_resume(&data, 3, from, 0, state, out), &mut faults);
     check_resume("minindex_resume", &data, |state, out, from| ind::minindex_resume(&data, 3, from, 0, state, out), &mut faults);
-    check_step("sum_step", &data, |state, next, row| ind::sum_step(&data, 3, row, state, next), &mut faults);
+    check_step("sum_step", &data, |state, next, row| ind::sum_step_in(&data, 3, row, state, next, None, 0).unwrap(), &mut faults);
     check_step("index_resume_one", &data, |state, next, row| ind::index_resume_one(&data, 3, row, 0, false, state, next), &mut faults);
     check_step("mfi_step", &data, |state, next, row| ind::mfi_step(&data, &data, &data, &data, 3, row, state, next), &mut faults);
     check_resume("trix_resume", &data, |state, out, from| ind::trix_resume(&data, 3, from, state.try_into().ok()?, out), &mut faults);
     check_step("ultosc_step", &data, |state, next, row| ind::ultosc_step(&data, &data, &data, 3, 3, 3, row, state, next), &mut faults);
     check_step("imi_step", &data, |state, next, row| ind::imi_step(&data, &data, 3, row, state, next), &mut faults);
     check_step("trix_resume_one", &data, |state, next, row| ind::trix_resume_one(&data, 3, row, state, next), &mut faults);
-    check_step("cci_step", &data, |state, next, row| ind::cci_step(&data, &data, &data, 3, row, state, next), &mut faults);
+    check_step("cci_step", &data, |state, next, row| ind::cci_step_in(&data, &data, &data, 3, row, state, next, None, 0).unwrap(), &mut faults);
     check_resume("stochrsi_resume", &data, |state, out, from| ind::stochrsi_resume(&data, 3, 3, false, 3, 0, from, state, out), &mut faults);
     check_resume("rsi_resume", &data, |state, out, from| ind::rsi_resume(&data, 3, from, state, out), &mut faults);
     check_resume("cmo_resume", &data, |state, out, from| ind::cmo_resume(&data, 3, from, state, out), &mut faults);

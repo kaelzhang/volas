@@ -21,25 +21,12 @@ import pytest
 
 import volas
 
-from .export_peak_measurement import child_prelude, interval_child_env
-from .test_series_admission_plans import _run, within_plan
+from .export_peak_measurement import required_interval_peak, run_child, run_measuring_child
+from .test_series_admission_plans import within_plan
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="measures the macOS or Linux footprint")
 
 ROWS = 2_000_000
-
-# The process's peak since the interval began, above the resident baseline at
-# its start (``test.export_peak_measurement``): nothing the setup held counts,
-# and the export cannot reuse memory the setup freed unseen. ``reset()`` begins
-# the interval and returns its baseline; ``usage()[1]`` is the peak since.
-INTERVAL = child_prelude() + """
-def reset():
-    return begin_interval()
-
-def usage():
-    peak = interval_peak_bytes(0)
-    return peak, peak
-"""
 
 # The statement each catalog export runs on its owner ``o``, with the keyword
 # arguments ``kw`` (``na_value`` when the case fills); the exports that take a
@@ -152,7 +139,7 @@ def table_file(tmp_path_factory):
             ]
             if INDEXES[index] is not None:
                 fields.append(f"'k': pa.array({INDEXES[index][0]}, type={INDEXES[index][1]})")
-            _run(textwrap.dedent(f"""
+            run_child(textwrap.dedent(f"""
                 import numpy as np, pyarrow as pa
                 N = {max(ROWS_OF.get(kind, ROWS) for kind in columns)}
                 table = pa.table({{{", ".join(fields)}}})
@@ -178,7 +165,7 @@ def _measure(owner: str, name: str, kind: str, missing: str, filled: bool, path:
     plan_kwargs = dict(PLAN_ARGUMENTS.get(name, {}))
     if name in TYPED:
         plan_kwargs["dtype"] = DTYPES[kind]
-    out = _run(INTERVAL + textwrap.dedent(f"""
+    out = run_measuring_child(textwrap.dedent(f"""
         import gc, json, numpy as np, pyarrow as pa, volas
         # The input is copied into memory the child owns, and the mapped
         # file released: its pages never count.
@@ -202,19 +189,13 @@ def _measure(owner: str, name: str, kind: str, missing: str, filled: bool, path:
             pass
         gc.collect()
         gc.disable()
-        try:
-            base = begin_interval()
-        except OSError as error:
-            base, result["unmeasured"] = None, str(error)
-        try:
-            out = run(o)
-        except Exception as error:
-            result["error"] = type(error).__name__
-        else:
-            if base is not None:
-                result["peak"] = interval_peak_bytes(base)
-        print(json.dumps(result))
-    """), env=interval_child_env())
+        with measure_interval() as measurement:
+            try:
+                out = run(o)
+            except Exception as error:
+                result["error"] = type(error).__name__
+        print(json.dumps({{**result, **measurement}}))
+    """))
     return json.loads(out.splitlines()[-1])
 
 
@@ -226,13 +207,14 @@ def test_an_export_holds_what_its_plan_lists(table_file, owner, name, kind, miss
     else:
         path = table_file(MIXED if kind == "mixed" else (kind, kind), missing, "range")
     result = _measure(owner, name, kind, missing, filled, path)
+    if "peak_error" in result:
+        required_interval_peak(result)
     if "plan_error" in result or "error" in result:
         # A plan names the export's own refusal, and only that.
         assert result.get("plan_error") == result.get("error"), result
         return
-    if "unmeasured" in result:
-        pytest.skip(f"unmeasured platform configuration: {result['unmeasured']}")
-    plan, peak = result["plan"], result["peak"]
+    peak = required_interval_peak(result)
+    plan = result["plan"]
     # A dict's plan holds every table it replaced, which the allocator may or
     # may not keep resident: only the upper bound applies.
     held = peak <= plan * 1.01 if name == "to_dict" else within_plan(peak, plan)
@@ -245,9 +227,8 @@ def test_an_export_holds_what_its_plan_lists(table_file, owner, name, kind, miss
 @pytest.mark.parametrize("name", ["items", "to_dict"])
 def test_a_labelled_export_holds_what_its_plan_lists(table_file, name, labels):
     result = _measure("Series", name, "float", "none", False, table_file(("float",), "none", labels), labels)
-    if "unmeasured" in result:
-        pytest.skip(f"unmeasured platform configuration: {result['unmeasured']}")
-    plan, peak = result["plan"], result["peak"]
+    peak = required_interval_peak(result)
+    plan = result["plan"]
     held = peak <= plan * 1.01 if name == "to_dict" else within_plan(peak, plan)
     assert held, f"Series.{name} on a {labels} index: plan {plan} peak {peak} ratio {peak / plan:.4f}"
 
@@ -330,7 +311,7 @@ def test_a_plan_names_only_a_catalog_export():
 def test_an_export_reads_the_allocator_at_every_admission():
     # A first export prices pymalloc; tracemalloc started afterwards wraps the
     # allocator in hooks the model does not know, so the next export refuses.
-    out = _run(textwrap.dedent("""
+    out = run_child(textwrap.dedent("""
         import tracemalloc, numpy as np, volas
         s = volas.DataFrame({"x": np.arange(1000) * 0.5})["x"]
         s.to_list()
