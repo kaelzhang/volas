@@ -151,10 +151,15 @@ fn copy(bytes: &[u8], byte_width: usize, alignment: usize, scratch: &AdmittedWor
 
 /// Item `i` of `a`'s window in its first buffer, `W` bytes wide, read where it lies.
 pub(crate) fn item<const W: usize>(a: &ArrayData, i: usize) -> Result<[u8; W], ArrowError> {
-    let at = a.offset().checked_add(i).and_then(|j| j.checked_mul(W));
-    let bytes = at.and_then(|at| a.buffers().first()?.as_slice().get(at..at.checked_add(W)?));
+    buffer_item(a.buffers().first(), a.offset(), i)
+}
+
+/// Item `i` in a fixed-width window beginning at `offset`.
+pub(crate) fn buffer_item<const W: usize>(buffer: Option<&Buffer>, offset: usize, i: usize) -> Result<[u8; W], ArrowError> {
+    let at = offset.checked_add(i).and_then(|j| j.checked_mul(W));
+    let bytes = at.and_then(|at| buffer?.as_slice().get(at..)?.first_chunk::<W>());
     match bytes {
-        Some(bytes) => Ok(bytes.try_into().expect("W bytes")),
+        Some(bytes) => Ok(*bytes),
         None => malformed(format!("item {i} lies outside its buffer")),
     }
 }
