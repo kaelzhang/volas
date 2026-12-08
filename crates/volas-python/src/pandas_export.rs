@@ -11,9 +11,10 @@
 //! `copy=False`: they are independent of the volas frame, so neither side's
 //! mutation reaches the other. pandas is imported lazily, here only.
 
+use numpy::PyArrayDescr;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyModule};
+use pyo3::types::{PyDict, PyList, PyModule};
 use volas_core::{Column, ColumnView, DataFrame, Index, IndexKind, Series, StrBuffer, Tz, Validity};
 
 use crate::export_plan::{Buffer, Build, ExportPlan};
@@ -32,22 +33,20 @@ fn nullable_backend(dtype_backend: &str) -> PyResult<bool> {
     }
 }
 
-/// How the running pandas stores text it is handed as an object array.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TextStore {
-    /// It keeps the object array.
-    Objects,
-    /// A Python-backed string array, which keeps the object array's boxes.
-    Python,
-    /// An Arrow `large_string` array.
-    Arrow,
+/// A pandas text dtype and whether it uses Arrow buffers.
+struct TextDtype<'py> {
+    dtype: Bound<'py, PyAny>,
+    arrow: bool,
 }
 
-impl TextStore {
-    /// The store of a pandas `StringDtype`.
-    fn of(dtype: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let storage: String = dtype.getattr("storage")?.extract()?;
-        Ok(if storage.starts_with("pyarrow") { Self::Arrow } else { Self::Python })
+impl<'py> TextDtype<'py> {
+    fn of(dtype: Bound<'py, PyAny>) -> PyResult<Self> {
+        let arrow = if dtype.cast::<PyArrayDescr>().is_ok() {
+            false
+        } else {
+            dtype.getattr("storage")?.extract::<String>()?.starts_with("pyarrow")
+        };
+        Ok(Self { dtype, arrow })
     }
 }
 
@@ -72,7 +71,9 @@ impl<'a> ArrowText<'a> {
         }
     }
 
-    fn array<'py>(&self, py: Python<'py>, pd: &Bound<'py, PyModule>, build: &mut Build, nullable: bool) -> PyResult<Bound<'py, PyAny>> {
+    fn array<'py>(
+        &self, py: Python<'py>, pd: &Bound<'py, PyModule>, build: &mut Build, dtype: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         fn copy<T: Copy>(source: &[T]) -> PyResult<Vec<T>> {
             let mut values = volas_core::reserve_rows(source.len(), "pandas string cells").map_err(crate::pyerr)?;
             values.extend_from_slice(source);
@@ -108,13 +109,8 @@ impl<'a> ArrowText<'a> {
             arrow.call_method0("large_string")?, self.text.len(), buffers,
             self.valid.map_or(0, Validity::null_count),
         ))?;
-        let dtype_args = PyDict::new(py);
-        dtype_args.set_item("storage", "pyarrow")?;
-        if !nullable {
-            dtype_args.set_item("na_value", f64::NAN)?;
-        }
         let kwargs = PyDict::new(py);
-        kwargs.set_item("dtype", pd.call_method("StringDtype", (), Some(&dtype_args))?)?;
+        kwargs.set_item("dtype", dtype)?;
         kwargs.set_item("copy", false)?;
         pd.call_method("array", (array,), Some(&kwargs))
     }
@@ -125,37 +121,37 @@ impl<'a> ArrowText<'a> {
 struct Pandas<'py> {
     pd: Bound<'py, PyModule>,
     nullable: bool,
-    /// The store of the nullable backend's `string` dtype.
-    strings: TextStore,
-    /// The store pandas infers for an object array of str handed to a
-    /// constructor with no dtype: its default `str` dtype, when it infers one.
-    inferred: TextStore,
+    /// The nullable backend's explicit `string` dtype.
+    strings: TextDtype<'py>,
+    /// The dtype pandas infers for an object array of strings.
+    inferred: Option<TextDtype<'py>>,
 }
 
 impl<'py> Pandas<'py> {
-    fn new(py: Python<'py>, dtype_backend: &str) -> PyResult<Self> {
+    fn new(py: Python<'py>, dtype_backend: &str, columns: &[Column], index: &Index) -> PyResult<Self> {
         let nullable = nullable_backend(dtype_backend)?;
         let pd = py.import("pandas")?;
-        let strings = TextStore::of(&pd.call_method0("StringDtype")?)?;
-        let infers = pd.call_method1("get_option", ("future.infer_string",)).and_then(|on| on.extract::<bool>()).unwrap_or(false);
-        let inferred = if infers {
-            let kwargs = PyDict::new(py);
-            kwargs.set_item("na_value", f64::NAN)?;
-            TextStore::of(&pd.call_method("StringDtype", (), Some(&kwargs))?)?
+        let strings = TextDtype::of(pd.call_method0("StringDtype")?)?;
+        let infers_text = matches!(index.kind(), IndexKind::Str(_)) || (!nullable && columns.iter().any(|col| {
+            col.dtype() == volas_core::DType::Utf8 && col.null_count() < col.len()
+        }));
+        let inferred = if infers_text {
+            let sample = py.import("numpy")?.call_method1("array", (PyList::new(py, ["x"])?, "object"))?;
+            Some(TextDtype::of(pd.call_method1("Series", (sample,))?.getattr("dtype")?)?)
         } else {
-            TextStore::Objects
+            None
         };
         Ok(Self { pd, nullable, strings, inferred })
     }
 
-    fn arrow_column<'a>(&self, col: &'a Column) -> Option<ArrowText<'a>> {
+    fn arrow_column<'a>(&self, col: &'a Column) -> Option<(ArrowText<'a>, &Bound<'py, PyAny>)> {
         let ColumnView::Str(text, valid) = col.view() else { return None };
-        let arrow = if self.nullable {
-            self.strings == TextStore::Arrow
+        let dtype = if self.nullable {
+            &self.strings
         } else {
-            self.inferred == TextStore::Arrow && col.null_count() < col.len()
+            self.inferred.as_ref().filter(|_| col.null_count() < col.len())?
         };
-        arrow.then(|| ArrowText::new(text, Some(valid)))
+        dtype.arrow.then(|| (ArrowText::new(text, Some(valid)), &dtype.dtype))
     }
 
     fn all_null_object(&self, col: &Column) -> bool {
@@ -190,7 +186,7 @@ impl<'py> Pandas<'py> {
                 plan.hold(Buffer::Mask(n));
             }
             ColumnView::Str(text, valid) => {
-                if let Some(arrow) = self.arrow_column(col) {
+                if let Some((arrow, _)) = self.arrow_column(col) {
                     arrow.list(plan);
                 } else {
                     plan.boxed_array(n, crate::pyheap::text_objects(py, text, valid)?);
@@ -232,15 +228,15 @@ impl<'py> Pandas<'py> {
             // backend, so its declared dtype survives a round-trip even when
             // all-NA / empty (an object array of None carries no dtype).
             ColumnView::Str(text, valid) => {
-                if let Some(arrow) = self.arrow_column(col) {
-                    return arrow.array(py, &self.pd, build, self.nullable);
+                if let Some((arrow, dtype)) = self.arrow_column(col) {
+                    return arrow.array(py, &self.pd, build, dtype);
                 }
                 let objects = crate::numpy_export::string_array(py, build, text, valid)?;
                 if !self.nullable {
                     return Ok(objects);
                 }
                 let kwargs = uncopied()?;
-                kwargs.set_item("dtype", "string")?;
+                kwargs.set_item("dtype", &self.strings.dtype)?;
                 self.pd.call_method("array", (objects,), Some(&kwargs))
             }
             // Integers use the NumPy export (NA becomes NaN); a float holds
@@ -271,9 +267,10 @@ impl<'py> Pandas<'py> {
         crate::timezone::to_python(py, &index.tz())
     }
 
-    fn arrow_labels<'a>(&self, index: &'a Index) -> Option<ArrowText<'a>> {
+    fn arrow_labels<'a>(&self, index: &'a Index) -> Option<(ArrowText<'a>, &Bound<'py, PyAny>)> {
         let IndexKind::Str(labels) = index.kind() else { return None };
-        (self.inferred == TextStore::Arrow).then(|| ArrowText::new(labels, None))
+        let dtype = self.inferred.as_ref()?;
+        dtype.arrow.then(|| (ArrowText::new(labels, None), &dtype.dtype))
     }
 
     /// List the buffers the export of `index` builds: none for a range; the
@@ -287,7 +284,7 @@ impl<'py> Pandas<'py> {
         let n = index.len();
         match index.kind() {
             IndexKind::Str(_) => {
-                if let Some(arrow) = self.arrow_labels(index) {
+                if let Some((arrow, _)) = self.arrow_labels(index) {
                     arrow.list(plan);
                 } else {
                     plan.boxed_array(n, crate::pyheap::label_objects(py, index)?);
@@ -315,7 +312,7 @@ impl<'py> Pandas<'py> {
         } else {
             let arrow = self.arrow_labels(index);
             let values = match &arrow {
-                Some(arrow) => arrow.array(py, &self.pd, build, false)?,
+                Some((arrow, dtype)) => arrow.array(py, &self.pd, build, dtype)?,
                 None => crate::convert::build_index(py, build, index)?,
             };
             let kwargs = PyDict::new(py);
@@ -358,19 +355,19 @@ impl<'py> Pandas<'py> {
 /// The plan of [`frame_to_pandas`] (`nullable`: the `'numpy_nullable'` backend).
 pub(crate) fn frame_plan(py: Python<'_>, df: &DataFrame, nullable: bool) -> PyResult<ExportPlan> {
     let backend = if nullable { "numpy_nullable" } else { "numpy" };
-    Pandas::new(py, backend)?.frame_plan(py, df)
+    Pandas::new(py, backend, df.columns(), df.index())?.frame_plan(py, df)
 }
 
 /// The plan of [`series_to_pandas`] (`nullable`: the `'numpy_nullable'` backend).
 pub(crate) fn series_plan(py: Python<'_>, series: &Series, nullable: bool) -> PyResult<ExportPlan> {
     let backend = if nullable { "numpy_nullable" } else { "numpy" };
-    Pandas::new(py, backend)?.series_plan(py, series)
+    Pandas::new(py, backend, std::slice::from_ref(series.data()), series.index())?.series_plan(py, series)
 }
 
 /// `DataFrame.to_pandas`: every column and the index exported into buffers the
 /// result owns, then one `pandas.DataFrame` built on them without a copy.
 pub(crate) fn frame_to_pandas<'py>(py: Python<'py>, df: &DataFrame, dtype_backend: &str) -> PyResult<Bound<'py, PyAny>> {
-    let pandas = Pandas::new(py, dtype_backend)?;
+    let pandas = Pandas::new(py, dtype_backend, df.columns(), df.index())?;
     let plan = pandas.frame_plan(py, df)?;
     let mut build = plan.admit("pandas export cells")?;
     let data = PyDict::new(py);
@@ -399,7 +396,7 @@ pub(crate) fn frame_to_pandas<'py>(py: Python<'py>, df: &DataFrame, dtype_backen
 /// `Series.to_pandas`: the values and the index exported into buffers the
 /// result owns, then one `pandas.Series` built on them without a copy.
 pub(crate) fn series_to_pandas<'py>(py: Python<'py>, series: &Series, dtype_backend: &str) -> PyResult<Bound<'py, PyAny>> {
-    let pandas = Pandas::new(py, dtype_backend)?;
+    let pandas = Pandas::new(py, dtype_backend, std::slice::from_ref(series.data()), series.index())?;
     let plan = pandas.series_plan(py, series)?;
     let mut build = plan.admit("pandas export cells")?;
     let values = pandas.column(py, &mut build, series.data(), series.name())?;
