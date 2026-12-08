@@ -7,7 +7,7 @@ use crate::operands::{Frame, Operands};
 use crate::spec::Resume;
 use crate::types::Ast;
 use volas_compute::raw::indicators as ind;
-use volas_core::{Column, DataFrame, Result};
+use volas_core::{Column, DataFrame, MemoryBudget, Result};
 
 use super::{bound, recursive, resume_of, shape, window_start};
 
@@ -42,7 +42,27 @@ pub fn execute_resume(
     resume_for(df.into(), node, prev_state, from_row..end, since, super::prefix::Use::Preserve)
 }
 
-pub(super) fn resume_for(
+#[doc(hidden)]
+pub fn execute_resume_in(
+    df: &DataFrame, node: &Ast, prev_state: &[f64], rows: std::ops::Range<usize>, since: usize,
+    budget: &mut MemoryBudget,
+) -> Result<Option<(Column, Vec<f64>)>> {
+    let frame = Frame::from(df);
+    let rows = rows.start..rows.end.min(df.height());
+    if rows.start > rows.end || !super::holds_operands(df, node, rows.start, since) {
+        return Ok(None);
+    }
+    let workspace = match node.continuation() {
+        crate::types::Continuation::Own(_) => super::plan::DirectiveExecPlan::resume_own_in(frame, node, prev_state, rows.clone(), budget)?,
+        crate::types::Continuation::Chain(_) => {
+            super::plan::DirectiveExecPlan::resume_chain_in(frame, node, prev_state, rows.clone(), budget)?
+        }
+        crate::types::Continuation::None => return Ok(None),
+    };
+    resume_for(frame.with_storage(Some(&workspace)), node, prev_state, rows, since, super::prefix::Use::Preserve)
+}
+
+pub(crate) fn resume_for(
     df: Frame<'_>, node: &Ast, prev_state: &[f64], rows: std::ops::Range<usize>, since: usize,
     prefix: super::prefix::Use,
 ) -> Result<Option<(Column, Vec<f64>)>> {
@@ -141,14 +161,14 @@ pub(crate) fn resume_into(
     }
     let start = window_start(node, cmd, from_row);
     let storage = df.storage().is_none().then(|| {
-        super::plan::DirectiveExecPlan::resume_storage_for(df, node, end - start, prev_state, 0)
+        super::plan::DirectiveExecPlan::resume_own_in(df, node, prev_state, from_row..end, &mut MemoryBudget::host_default())
     }).transpose()?;
     let df = df.with_fallback_storage(storage.as_ref());
     let recursive = recursive(cmd);
     let raw_tail = recursive || from_row >= node.resume_rows();
     let at = out.len();
     let resumed = super::state::resume(df, &bc, start, prev_state, from_row, end, out, raw_tail, |ops, kernel, from, out, resident| {
-        if !recursive && resume == Resume::Step { step_rows(ops, &bc, kernel, from, out) }
+        if !recursive && resume == Resume::Step { step_rows(ops, &bc, kernel, from, out, since) }
         else { resume_rows(ops, &bc, kernel, from, out, since, prefix, resident) }
     });
     if !matches!(resumed, Ok(Some(_))) {
@@ -158,7 +178,7 @@ pub(crate) fn resume_into(
 }
 
 /// Appends a finite-window command's rows `[from, len)` of `ops` to `out`, one step at a time.
-fn step_rows(ops: &Operands, cmd: &BoundCommand, prev_state: &[f64], from: usize, out: &mut Vec<f64>) -> Result<Option<Vec<f64>>> {
+fn step_rows(ops: &Operands, cmd: &BoundCommand, prev_state: &[f64], from: usize, out: &mut Vec<f64>, since: usize) -> Result<Option<Vec<f64>>> {
     let rows = from..ops.len();
     if cmd.name == "ma" && !rows.is_empty() {
         let values = continued!(super::propagate_memory(ops.f64(0, "close"))?);
@@ -167,8 +187,24 @@ fn step_rows(ops: &Operands, cmd: &BoundCommand, prev_state: &[f64], from: usize
             ind::ma_step(&values, period, matype, row, prev, next)
         });
     }
-    let state = step_window(ops.frame(), rows, prev_state, out, |row, prev, next| {
-        super::window::step(ops, cmd.name, cmd.sub, cmd.args, prev, row, next)
+    if let Some(projection) = super::window::finite_composition(cmd.name, cmd.sub, cmd.args) {
+        let prices = continued!(super::propagate_memory(ops.f64(0, "close"))?);
+        let mut frame = ops.frame();
+        let upgraded = if super::window::is_projection_state(&projection, prev_state) {
+            None
+        } else {
+            let bytes = size_of_val(prev_state) as u128;
+            let resident = bytes + out.capacity() as u128 * 8;
+            let words = continued!(super::window::seed_legacy_projection(&projection, ops, &prices, from, since, resident)?);
+            frame = frame.with_resident(bytes);
+            Some(words)
+        };
+        return try_step_window(frame, rows, upgraded.as_deref().unwrap_or(prev_state), out, |row, prev, next, _| {
+            super::window::projection_step(&projection, &prices, ops.origin(), row, prev, next)
+        });
+    }
+    let state = try_step_window(ops.frame(), rows, prev_state, out, |row, prev, next, resident| {
+        super::window::step(ops, cmd, prev, row, next, resident)
     })?;
     continued!(super::propagate_memory(ops.check_failed())?);
     Ok(state)
@@ -178,6 +214,13 @@ fn step_window(
     df: Frame<'_>, rows: std::ops::Range<usize>, prev_state: &[f64], out: &mut Vec<f64>,
     mut step: impl FnMut(usize, &[f64], &mut [f64]) -> Option<f64>,
 ) -> Result<Option<Vec<f64>>> {
+    try_step_window(df, rows, prev_state, out, |row, prev, next, _| Ok(step(row, prev, next)))
+}
+
+fn try_step_window(
+    df: Frame<'_>, rows: std::ops::Range<usize>, prev_state: &[f64], out: &mut Vec<f64>,
+    mut step: impl FnMut(usize, &[f64], &mut [f64], u128) -> Result<Option<f64>>,
+) -> Result<Option<Vec<f64>>> {
     let held = size_of_val(prev_state) as u128 + out.capacity() as u128 * 8;
     let mut prev = df.alloc(prev_state.len(), "continuation state", held)?;
     let mut next = df.alloc(prev_state.len(), "continuation state", held + prev.capacity() as u128 * 8)?;
@@ -185,8 +228,10 @@ fn step_window(
     next.extend_from_slice(prev_state);
     let at = out.len();
     df.reserve(out, rows.len(), "directive output values", size_of_val(prev_state) as u128 + (prev.capacity() as u128 + next.capacity() as u128) * 8)?;
+    let resident = size_of_val(prev_state) as u128
+        + (out.capacity() as u128 + prev.capacity() as u128 + next.capacity() as u128) * 8;
     for row in rows {
-        let Some(value) = step(row, &prev, &mut next) else {
+        let Some(value) = step(row, &prev, &mut next, resident)? else {
             out.truncate(at);
             return Ok(None);
         };
@@ -655,7 +700,7 @@ pub(super) fn resume_rows(
             )
         }
 
-        _ => return step_rows(ops, cmd, prev_state, from_row, out),
+        _ => return step_rows(ops, cmd, prev_state, from_row, out, since),
     })
 }
 
@@ -737,7 +782,7 @@ mod tests {
             volas_compute::raw::kernels::sma_pass(&[1.0, 2.0], 2, 0, states)
         }).unwrap();
         let mut out = vec![-0.0_f64];
-        let result = step_rows(&ops, &cmd, &pass.after, 2, &mut out);
+        let result = step_rows(&ops, &cmd, &pass.after, 2, &mut out, df.origin());
         assert!(matches!(result, Err(volas_core::VolasError::Memory(_))), "{result:?}");
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].to_bits(), (-0.0_f64).to_bits());

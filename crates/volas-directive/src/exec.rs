@@ -17,7 +17,7 @@ use volas_time::Span;
 pub use crate::exec_resume::plan::DirectiveExecPlan;
 #[doc(hidden)]
 pub use crate::exec_resume::{execute_for_live_cache, resume_cache, uses_resume_cache, CacheResume};
-pub(crate) use crate::exec_resume::{live_row, resumed_endpoints, LiveRow};
+pub(crate) use crate::exec_resume::resumed_endpoints;
 
 /// Execute a directive node against `df`.
 ///
@@ -64,7 +64,14 @@ pub(crate) fn evaluate_node(df: Frame<'_>, node: &BoundNode) -> Result<Column> {
         Node::Command(cmd) => match cmd.args.slot {
             Some(slot) => {
                 let (column, start) = df.slot(slot);
-                column.slice(start, start + df.height())
+                let end = start + df.height();
+                if start == 0 && end == column.len() {
+                    return Ok(column.clone());
+                }
+                if let Some(workspace) = df.storage() {
+                    workspace.check(df.height(), column.slice_bytes(start, end))?;
+                }
+                column.slice(start, end)
             }
             None => dispatch(df, cmd),
         },
@@ -90,7 +97,10 @@ fn evaluated_bytes(df: Frame<'_>, node: &BoundNode, result: &Column) -> u128 {
     match node {
         Node::Data(_) => 0,
         Node::Name(name) if df.has_column(name) => 0,
-        Node::Command(cmd) if cmd.args.slot.is_some() => 0,
+        Node::Command(cmd) if cmd.args.slot.is_some_and(|slot| {
+            let (column, start) = df.slot(slot);
+            start == 0 && column.len() == df.height()
+        }) => 0,
         _ => result.storage_bytes(),
     }
 }
@@ -245,6 +255,11 @@ pub use crate::exec_resume::{
     replay_live, replay_raw, ResumeScratch, WithStates,
 };
 pub use crate::exec_resume::prefix::requires_prefix_checkpoint;
+#[doc(hidden)]
+pub use crate::exec_resume::execute_resume_in;
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub use crate::exec_resume::measure_projection_reads;
 
 /// `hv`'s annualization factor √(bars per year), from its bound arguments
 /// `[period, time_frame, trading_days, session_minutes]` — the one owner of the rule,

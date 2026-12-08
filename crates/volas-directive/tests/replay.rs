@@ -45,6 +45,29 @@ fn closes(n: usize) -> DataFrame {
 }
 
 #[test]
+fn checkpoint_admission_rejects_a_finite_but_invalid_projection_payload() {
+    use volas_core::Checkpoint;
+    use volas_directive::exec::{admits_checkpoint, initial_state};
+
+    let frame = closes(64);
+    let node = parse("macdext.signal:1,0,3,0,7,5").unwrap();
+    let words = initial_state(&frame, &node, frame.height()).unwrap().unwrap();
+    let at = frame.height() - 1;
+    let good = Checkpoint::with_state(at, words.clone().try_into().unwrap());
+    assert!(admits_checkpoint(&node, &good));
+
+    let tag = words.iter().position(|word| *word == f64::NEG_INFINITY).unwrap();
+    // After the projection tag and base come the representation, end, and missing-row count.
+    for (slot, malformed) in [(2, 3.0), (3, 0.5), (5, 1000.0)] {
+        let mut invalid = words.clone();
+        invalid[tag + slot] = malformed;
+        let bad = Checkpoint::with_state(at, invalid.try_into().unwrap());
+        assert!(!admits_checkpoint(&node, &bad), "invalid payload word {slot}");
+    }
+    assert!(admits_checkpoint(&node, &good));
+}
+
+#[test]
 fn a_single_row_without_continuation_publishes_no_replay_state() {
     let mut frame = closes(1);
     let node = parse("close + 1").unwrap();
@@ -382,6 +405,75 @@ fn warming_integer_checkpoint() -> (DataFrame, std::rc::Rc<volas_directive::Ast>
         volas_directive::lookback::reach(&node)).unwrap();
     frame.keep_computed_anchors(text, anchors).unwrap();
     (frame.rows(550, 580, &Replayer).unwrap(), node)
+}
+
+#[test]
+fn cached_raw_and_deferred_replay_respect_the_request_cap() {
+    use volas_core::{Checkpoint, MemoryBudget, VolasError};
+    use volas_directive::frame_runtime::replay_cached;
+
+    for (text, lead, raw) in [
+        ("ema:3+wma:600", 0, true),
+        ("ema:3+wma:600", 10, true),
+        ("mavp:2,32,3@close,p", 0, true),
+        ("mavp:2,32,3@close,p", 0, false),
+    ] {
+        let node = parse(text).unwrap();
+        let reach = volas_directive::lookback::reach(&node);
+        let source = if text.starts_with("mavp") {
+            let mut frame = closes(640);
+            frame.set_column("p", Column::f64((0..640).map(|i| if i < 580 { 2.0 } else { 32.0 }).collect())).unwrap();
+            frame
+        } else {
+            closes(640)
+        };
+        let values = execute(&source, &node).unwrap();
+        let start = 550;
+        let mut frame = source.slice_data(start, 580).unwrap();
+        frame.set_computed_column(text, values.slice(start, 580).unwrap(), std::sync::Arc::new((*node).clone()), reach).unwrap();
+        let mut carried = frame.continuation().unwrap();
+        let end = start - lead;
+        let data_rows = |first, last| source.names().iter().map(|name| {
+            (name.clone(), source.column(name).unwrap().slice(first, last).unwrap())
+        }).collect();
+        if lead > 0 {
+            carried.lead_rows = lead;
+            carried.lead = data_rows(end, start);
+        }
+        let metadata = &mut carried.computed[0];
+        metadata.since = 0;
+        metadata.checkpoint = if raw {
+            Some(Checkpoint::with_raw(end - 1, end, data_rows(0, end)))
+        } else {
+            volas_directive::exec::capture(&source, &node, end).unwrap()
+        };
+        assert_eq!(metadata.checkpoint.as_ref().unwrap().state.is_none(), raw);
+        let plain = DataFrame::new(frame.names().to_vec(), frame.columns().to_vec(), None).unwrap();
+        let mut frame = plain.with_continuation(carried, |_| Ok((std::sync::Arc::new((*node).clone()), reach)),
+            |_, input| match input {
+                volas_core::dataframe::Carried::Checkpoint(point) => volas_directive::exec::admits_checkpoint(&node, point),
+                volas_core::dataframe::Carried::State(words) => volas_directive::exec::admits_state(&node, words),
+            }).unwrap();
+        frame.append(&source.slice_data(580, 640).unwrap()).unwrap();
+        assert_eq!(frame.lead_rows(), lead);
+        assert!(frame.has_stale_computed());
+        let before = frame.continuation().unwrap();
+        let existing: Vec<_> = frame.column(text).unwrap().as_f64().unwrap().iter().map(|v| v.to_bits()).collect();
+        let span = (30, frame.height(), 0);
+        let cap = if lead == 0 { volas_core::CheckpointRef::HEADER_BYTES as u64 + 32 } else { 4096 };
+        let mut limited = MemoryBudget::with_cap(Some(cap));
+        let result = replay_cached(&mut frame, text, &node, span, None, &mut limited);
+        assert!(matches!(result, Err(VolasError::Memory(_))), "{text}, lead {lead}, raw {raw}");
+        assert_eq!(limited.committed(), 0);
+        assert_eq!(format!("{:?}", frame.continuation().unwrap()), format!("{before:?}"));
+        assert_eq!(frame.column(text).unwrap().as_f64().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), existing);
+
+        replay_cached(&mut frame, text, &node, span, None, &mut MemoryBudget::host_default()).unwrap();
+        let want = &values.as_f64().unwrap()[start..];
+        assert!(frame.column(text).unwrap().as_f64().unwrap().iter().zip(want)
+            .all(|(a, b)| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan()), "{text}");
+        assert!(!frame.has_stale_computed());
+    }
 }
 
 #[test]

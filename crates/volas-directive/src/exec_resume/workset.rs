@@ -6,9 +6,14 @@ use volas_compute::missing::{CompleteRows, Input};
 use volas_compute::raw::{KernelWorkset, indicators as ind};
 use crate::types::ArgValue;
 
+pub(super) fn uses_recovery_window(name: &str) -> bool {
+    matches!(name, "sum" | "cci" | "cmf" | "vr" | "coppock")
+}
+
 pub(super) fn kernel_workset(name: &str, sub: Option<&str>, args: &[ArgValue], rows: usize, capture: bool) -> Option<KernelWorkset> {
     let period = |i: usize| args[i].as_usize();
     Some(match (name, sub) {
+        ("sum", _) | ("ma", _) if period(0) > 1 && (name == "sum" || period(1) == 0) => KernelWorkset::values(rows),
         ("hma", _) => ind::hma_workset(rows, period(0), capture),
         ("dkx", sub) => ind::dkx_workset(rows, (sub == Some("ma")).then(|| period(0)), capture),
         ("cmf", _) => ind::cmf_workset(rows),
@@ -26,6 +31,10 @@ pub(super) fn kernel_workset(name: &str, sub: Option<&str>, args: &[ArgValue], r
 /// Width of snapshots emitted directly by a single pass.
 pub(super) fn uniform_kernel_words(name: &str, sub: Option<&str>, args: &[ArgValue]) -> Option<usize> {
     Some(match (name, sub) {
+        ("willr", _) => 0,
+        ("sum", _) | ("ma", _) if args[0].as_usize() > 1 && (name == "sum" || args[1].as_usize() == 0) => {
+            ind::MaStage::new(args[0].as_usize(), 0)?.state_len()
+        }
         ("hma", _) => ind::hma_state_len(args[0].as_usize()),
         ("dkx", sub) => ind::dkx_state_len((sub == Some("ma")).then(|| args[0].as_usize())),
         ("ultosc", _) => ind::ULTOSC_STATE_WORDS,
@@ -83,9 +92,9 @@ pub(super) fn warm_replay_rows(
 pub(super) fn gather_bytes(df: Option<Frame<'_>>, cmd: &Command<Bound>, rows: usize) -> u128 {
     let series = cmd.args.spec.series;
     let count = series.len();
-    let bytes_per_kept_row = count as u128 * size_of::<f64>() as u128 + size_of::<usize>() as u128;
+    let bytes_per_kept_row = (count + 1) as u128 * size_of::<f64>() as u128 + size_of::<usize>() as u128;
     let upper = rows as u128 * bytes_per_kept_row;
-    let Some(frame) = df.filter(|frame| rows == frame.height()) else { return upper; };
+    let Some(frame) = df.filter(|frame| rows <= frame.height()) else { return upper; };
     let mut inputs = [Input::known(&[], false); SLOTS];
     let mut dirty = 0;
     for (slot, default) in series.iter().enumerate() {
@@ -108,6 +117,75 @@ pub(super) fn gather_bytes(df: Option<Frame<'_>>, cmd: &Command<Bound>, rows: us
     }
     let kept = CompleteRows::sparse_count(&inputs[..dirty]);
     bytes_per_kept_row * kept as u128
+}
+
+pub(super) struct ResumeGather {
+    pub(super) operands: u128,
+    pub(super) map: u128,
+    pub(super) values: u128,
+}
+
+/// Additional heap for resuming a canonical state over the actual operand window.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resume_gather(
+    frame: Frame<'_>, cmd: &Command<Bound>, start: usize, from: usize, end: usize,
+    tail: usize, raw_tail: bool, unseeded: bool,
+) -> Option<ResumeGather> {
+    use crate::spec::History;
+    let recursive = cmd.args.spec.history(&cmd.args) == History::Recursive;
+    let slots = cmd.args.spec.series.len();
+    let mut inputs = [&[][..]; SLOTS];
+    let mut dirty = 0;
+    let mut known = true;
+    if recursive {
+        for (slot, default) in cmd.args.spec.series.iter().enumerate() {
+            let operand = crate::exec::operand(&cmd.series, slot);
+            let Some((column, offset)) = direct_column(frame, operand, default) else {
+                known = false;
+                break;
+            };
+            if !column.has_nonfinite() { continue; }
+            let Some(values) = column.as_f64().and_then(|values| values.get(offset + start..offset + end)) else {
+                known = false;
+                break;
+            };
+            inputs[dirty] = values;
+            dirty += 1;
+        }
+    }
+    let local = from - start;
+    let complete = |row| inputs[..dirty].iter().all(|values| !volas_compute::missing::is_missing(values[row]));
+    if raw_tail && !unseeded && local >= tail
+        && (!recursive || known && (dirty == 0 || (local - tail..end - start).all(complete)
+            || tail == 0 && smoothing(&super::bound(cmd)) && complete_suffix(local..end - start, complete).is_some()))
+    {
+        return None;
+    }
+    let kept = if known && dirty != 0 {
+        (local..end - start).filter(|&row| complete(row)).count()
+    } else {
+        end - from
+    };
+    let joined = tail as u128 + kept as u128;
+    let values = if kept == 0 { 0 } else if unseeded { joined } else { kept as u128 };
+    Some(ResumeGather {
+        operands: joined * slots as u128 * 8,
+        map: kept as u128 * size_of::<usize>() as u128,
+        values: values * 8,
+    })
+}
+
+pub(super) fn smoothing(cmd: &crate::complete::BoundCommand<'_>) -> bool {
+    matches!(super::recurrence::codec(cmd.name, cmd.sub, cmd.args), Some(super::recurrence::Codec::Smoothing(_)))
+}
+
+/// An empty or contiguous complete suffix can be borrowed without a position map.
+pub(super) fn complete_suffix(
+    rows: std::ops::Range<usize>, is_complete: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let end = rows.end;
+    let first = rows.into_iter().find(|&row| is_complete(row)).unwrap_or(end);
+    (first..end).all(is_complete).then_some(first)
 }
 
 fn direct_f64<'a>(df: Option<Frame<'a>>, cmd: &Command<Bound>, rows: usize) -> Option<&'a [f64]> {

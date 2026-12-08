@@ -15,7 +15,8 @@ use crate::exec::{arg_f64, arg_usize, hv_annualization};
 use crate::operands::Operands;
 use crate::complete::BoundCommand;
 use crate::types::ArgValue;
-use volas_compute::raw::indicators::{self as ind, BollLine, MaStage, LinregLine};
+use volas_compute::raw::indicators::{self as ind, BollLine, FiniteComposition, MaStage, LinregLine};
+use volas_core::{Result, materialization::AdmittedWorkspace};
 use volas_numeric::wide::Wide;
 
 /// The resumable state of the window or composite command `name` / `sub` over the rows `ops`
@@ -25,11 +26,23 @@ use volas_numeric::wide::Wide;
 /// sized by the averages' periods — are built only when the rows keep them
 /// ([`super::state::kept`]), after the arm has read its inputs.
 pub(crate) fn state(ops: &Operands, cmd: &BoundCommand) -> volas_core::Result<Option<Vec<f64>>> {
+    if super::workset::uses_recovery_window(cmd.name) && ops.len() >= 2
+        && !ops.probing() && super::state::kept(ops, cmd)
+    {
+        let pass = super::batch::compute(ops, cmd, &[], 0)?;
+        return Ok(pass.map(|pass| pass.after));
+    }
     if recursive_ppo(cmd.name, cmd.args).is_none()
         && matches!(cmd.name, "apo" | "ppo" | "bias" | "dma" | "macdext")
     {
         let data = continued!(super::propagate_memory(ops.f64(0, "close"))?);
         if !super::state::kept(ops, cmd) { return Ok(None); }
+        if let Some(operator) = finite_composition(cmd.name, cmd.sub, cmd.args) {
+            let mut states = volas_compute::pass::States::try_with_workspace(Vec::new(), 0, ops.frame().storage())?;
+            projection_pass(ops, &operator, &data, &mut states)?;
+            states.take_error()?;
+            return Ok(states.after);
+        }
         let a = continued!(averages(cmd.name, cmd.sub, cmd.args));
         let rows = data.len();
         let df = ops.frame();
@@ -74,7 +87,7 @@ fn kernel_state(ops: &Operands, cmd: &BoundCommand) -> Option<Vec<f64>> {
     match (name, sub) {
         // a formula of its own row (and a fixed prior one) carries nothing
         ("avgprice" | "medprice" | "typprice" | "wclprice" | "tr" | "bop", _)
-        | ("mom" | "roc" | "rocp" | "rocr" | "rocr100", _) => Some(Vec::new()),
+        | ("mom" | "roc" | "rocp" | "rocr" | "rocr100" | "willr", _) => Some(Vec::new()),
         ("ma", _) => ind::ma_state(&close()?, p(0), p(1), ops.origin()),
         ("wma", _) => ind::ma_state(&close()?, p(0), 2, ops.origin()),
         ("trima", _) => ind::trima_state(&close()?, p(0), ops.origin()),
@@ -146,17 +159,46 @@ fn kernel_state(ops: &Operands, cmd: &BoundCommand) -> Option<Vec<f64>> {
 }
 
 /// A one-row window kernel borrowing the continuation's logical input tails.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn step_tail(
     df: &volas_core::DataFrame, cmd: &BoundCommand, views: [Option<&[f64]>; 8], origin: usize,
-    prev: &[f64], row: usize, next: &mut [f64],
-) -> Option<f64> {
-    let ops = Operands::borrowed(df, cmd.series, 0, views).with_origin(origin);
-    step(&ops, cmd.name, cmd.sub, cmd.args, prev, row, next)
+    prev: &[f64], row: usize, next: &mut [f64], workspace: Option<&AdmittedWorkspace>, resident: u128,
+) -> Result<Option<f64>> {
+    let frame = crate::operands::Frame::from(df).with_storage(workspace);
+    let ops = Operands::borrowed(frame, cmd.series, 0, views).with_origin(origin);
+    step(&ops, cmd, prev, row, next, resident)
 }
 
-/// One row of the finite-window command `name` / `sub` at `row` (a row of `ops`), from
-/// `prev` into `next` (see [`state`]). `None` when it has no step.
-pub(crate) fn step(
+pub(super) fn step(
+    ops: &Operands, cmd: &BoundCommand, prev: &[f64], row: usize, next: &mut [f64], resident: u128,
+) -> Result<Option<f64>> {
+    let (name, sub, args) = (cmd.name, cmd.sub, cmd.args);
+    if let Some(operator) = finite_composition(name, sub, args) {
+        let data = continued!(super::propagate_memory(ops.f64(0, "close"))?);
+        return projection_step(&operator, &data, ops.origin(), row, prev, next);
+    }
+    macro_rules! read {
+        ($slot:literal, $name:literal) => {
+            continued!(super::propagate_memory(ops.f64($slot, $name))?)
+        };
+    }
+    let p = |i| arg_usize(args, i);
+    let workspace = ops.frame().storage();
+    match name {
+        "sum" => return volas_compute::sum_step(&read!(0, "close"), p(0), row, prev, next, workspace.as_ref(), resident),
+        "cci" => return volas_compute::cci_step(&read!(0, "high"), &read!(1, "low"), &read!(2, "close"), p(0), row, prev, next, workspace.as_ref(), resident),
+        "cmf" => return volas_compute::cmf_step_in(&read!(0, "high"), &read!(1, "low"), &read!(2, "close"), &read!(3, "volume"), p(0), row, prev, next, workspace.as_ref(), resident),
+        "vr" => return volas_compute::vr_step(&read!(0, "close"), &read!(1, "volume"), p(0), row, prev, next, workspace.as_ref(), resident),
+        "coppock" => return volas_compute::coppock_step(&read!(0, "close"), p(0), p(1), p(2), row, prev, next, workspace.as_ref(), resident),
+        _ => {}
+    }
+    let value = step_inline(ops, name, sub, args, prev, row, next);
+    continued!(super::propagate_memory(ops.check_failed())?);
+    Ok(value)
+}
+
+/// One row of a window command using inline kernel state.
+fn step_inline(
     ops: &Operands,
     name: &str,
     sub: Option<&str>,
@@ -211,6 +253,10 @@ pub(crate) fn step(
             let (h, l, c) = hlc()?;
             Some(if row == 0 { f64::NAN } else { ind::tr_at(&h, &l, &c, row) })
         }
+        ("willr", _) => {
+            let (h, l, c) = hlc()?;
+            ind::willr_step(&h, &l, &c, p(0), row)
+        }
         ("mom" | "roc" | "rocp" | "rocr" | "rocr100", _) => Some(ind::Momentum::of(name)?.at(&close()?, p(0), row)),
         ("ma", _) => ind::ma_step(&close()?, p(0), p(1), row, prev, next),
         ("wma", _) => ind::ma_step(&close()?, p(0), 2, row, prev, next),
@@ -232,7 +278,6 @@ pub(crate) fn step(
         ("hv", _) => ind::hv_step(&close()?, p(0), hv_annualization(args), row, prev, next),
         ("var", _) => ind::var_step(&close()?, p(0), None, row, prev, next),
         ("stddev", _) => ind::var_step(&close()?, p(0), Some(arg_f64(args, 1)), row, prev, next),
-        ("sum", _) => ind::sum_step(&close()?, p(0), row, prev, next),
         ("linearreg", _) => ind::linreg_step(&close()?, p(0), LinregLine::Value, row, prev, next),
         ("linearreg_slope", _) => ind::linreg_step(&close()?, p(0), LinregLine::Slope, row, prev, next),
         ("linearreg_intercept", _) => {
@@ -244,10 +289,6 @@ pub(crate) fn step(
             ind::correl_step(&close()?, &ops.f64_required(1).ok()?, p(0), row, prev, next)
         }
         ("beta", _) => ind::beta_step(&close()?, &ops.f64_required(1).ok()?, p(0), row, prev, next),
-        ("cci", _) => {
-            let (h, l, c) = hlc()?;
-            ind::cci_step(&h, &l, &c, p(0), row, prev, next)
-        }
         ("mfi", _) => {
             let (h, l, c) = hlc()?;
             ind::mfi_step(&h, &l, &c, &ops.f64(3, "volume").ok()?, p(0), row, prev, next)
@@ -258,17 +299,12 @@ pub(crate) fn step(
             let (h, l, c) = hlc()?;
             ind::ultosc_step(&h, &l, &c, p(0), p(1), p(2), row, prev, next)
         }
-        ("cmf", _) => {
-            let (h, l, c) = hlc()?;
-            ind::cmf_step(&h, &l, &c, &ops.f64(3, "volume").ok()?, p(0), row, prev, next)
-        }
         ("dpo", _) => ind::dpo_step(&close()?, p(0), row, prev, next),
         ("emv", _) => {
             let (h, l) = hl()?;
             ind::emv_step(&h, &l, &ops.f64(2, "volume").ok()?, p(0), row, prev, next)
         }
         ("kst", _) => ind::kst_step(&close()?, row, prev, next),
-        ("coppock", _) => ind::coppock_step(&close()?, p(0), p(1), p(2), row, prev, next),
         ("relative_vigor", sub) => {
             let (o, h, l, c) = ohlc()?;
             ind::relative_vigor_step(&o, &h, &l, &c, p(0), sub == Some("signal"), row, prev, next)
@@ -281,7 +317,6 @@ pub(crate) fn step(
             let (o, h, l, c) = ohlc()?;
             ind::wvad_step(&o, &h, &l, &c, &ops.f64(4, "volume").ok()?, p(0), row, prev, next)
         }
-        ("vr", _) => ind::vr_step(&close()?, &ops.f64(1, "volume").ok()?, p(0), row, prev, next),
         ("stoch", Some("k" | "d")) | ("stochf", Some("d")) => {
             let (h, l, c) = hlc()?;
             let (stages, k) = stoch_stages(name, sub, args);
@@ -337,10 +372,98 @@ pub(super) fn averages(name: &str, sub: Option<&str>, args: &[ArgValue]) -> Opti
     })
 }
 
+pub(super) fn finite_composition(name: &str, sub: Option<&str>, args: &[ArgValue]) -> Option<FiniteComposition> {
+    if !matches!(name, "dma" | "apo" | "macdext") { return None; }
+    let stages = averages(name, sub, args)?;
+    FiniteComposition::difference(stages.fast, stages.slow, stages.smooth, sub == Some("histogram"))
+}
+
 pub(crate) fn has_finite_difference(name: &str, sub: Option<&str>, args: &[ArgValue]) -> bool {
     matches!(name, "dma" | "apo" | "macdext") && averages(name, sub, args).is_some_and(|a| {
         a.fast.reach() != 0 && a.slow.reach() != 0 && a.smooth.is_none_or(|s| s.reach() != 0)
     })
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static PROJECTION_READS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Observe reads performed by the source callback of a directive projection.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn measure_projection_reads<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) { PROJECTION_READS.set(self.0); }
+    }
+    let _restore = Restore(PROJECTION_READS.replace(Some(0)));
+    let value = f();
+    (value, PROJECTION_READS.get().expect("projection read counter"))
+}
+
+#[inline]
+fn projection_price(prices: &[f64], row: usize) -> Option<f64> {
+    #[cfg(debug_assertions)]
+    PROJECTION_READS.with(|count| {
+        if let Some(reads) = count.get() { count.set(Some(reads + 1)); }
+    });
+    prices.get(row).copied()
+}
+
+// The frame records its absolute first row alongside the projection state.
+const PROJECTION_HEADER: usize = 2;
+const PROJECTION_TAG: f64 = f64::NEG_INFINITY;
+
+fn projection_base(words: &[f64], width: usize) -> Option<usize> {
+    if words.len() != width + PROJECTION_HEADER || words[0] != PROJECTION_TAG { return None; }
+    volas_compute::decode_state_count(words[1])
+}
+
+pub(super) fn is_legacy_projection(cmd: &BoundCommand, kernel: &[f64]) -> bool {
+    finite_composition(cmd.name, cmd.sub, cmd.args)
+        .is_some_and(|operator| projection_base(kernel, operator.state_words()).is_none())
+}
+
+pub(super) fn projection_step(
+    operator: &FiniteComposition, prices: &[f64], origin: usize, row: usize,
+    previous: &[f64], next: &mut [f64],
+) -> Result<Option<f64>> {
+    let base = continued!(projection_base(previous, operator.state_words()));
+    let row = continued!(row.checked_add(origin).and_then(|row| row.checked_sub(base)));
+    let at = |slot, pos: usize| {
+        (slot == 0).then_some(())?;
+        projection_price(prices, base.checked_add(pos)?.checked_sub(origin)?)
+    };
+    if next.len() != previous.len() { return Ok(None); }
+    let value = if row == 0 {
+        operator.seed(row, at, &mut next[PROJECTION_HEADER..])?
+    } else {
+        operator.step(row, at, &previous[PROJECTION_HEADER..], &mut next[PROJECTION_HEADER..])?
+    };
+    if value.is_some() {
+        next[..PROJECTION_HEADER].copy_from_slice(&previous[..PROJECTION_HEADER]);
+    }
+    Ok(value)
+}
+
+pub(super) fn seed_legacy_projection(
+    operator: &FiniteComposition, ops: &Operands, prices: &[f64], from: usize, since: usize, resident: u128,
+) -> Result<Option<Vec<f64>>> {
+    let origin = ops.origin();
+    let prior = continued!(origin.checked_add(from).and_then(|pos| pos.checked_sub(since)).and_then(|pos| pos.checked_sub(1)));
+    let at = |slot, pos: usize| {
+        (slot == 0).then_some(())?;
+        projection_price(prices, since.checked_add(pos)?.checked_sub(origin)?)
+    };
+    let mut words = ops.frame().repeat(0.0, operator.state_words() + PROJECTION_HEADER, "composite state", resident)?;
+    continued!(operator.seed(prior, at, &mut words[PROJECTION_HEADER..])?);
+    words[..PROJECTION_HEADER].copy_from_slice(&[PROJECTION_TAG, since as f64]);
+    Ok(Some(words))
+}
+
+pub(super) fn is_projection_state(operator: &FiniteComposition, kernel: &[f64]) -> bool {
+    projection_base(kernel, operator.state_words()).is_some()
 }
 
 /// Trailing recovery words for a composite's finite window or recursive state.
@@ -356,8 +479,16 @@ fn composite_len(name: &str, sub: Option<&str>, args: &[ArgValue]) -> Option<usi
     a.fast.state_len().checked_add(a.slow.state_len())?.checked_add(smooth)
 }
 
+pub(super) fn legacy_projection_words(name: &str, sub: Option<&str>, args: &[ArgValue]) -> Option<usize> {
+    finite_composition(name, sub, args)?;
+    composite_len(name, sub, args)
+}
+
 pub(super) fn composite_scratch(name: &str, sub: Option<&str>, args: &[ArgValue], rows: usize, origin: usize) -> u128 {
     if !matches!(name, "apo" | "ppo" | "bias" | "dma" | "macdext") { return 0; }
+    if let Some(operator) = finite_composition(name, sub, args) {
+        return (operator.state_words() as u128 + PROJECTION_HEADER as u128) * 16;
+    }
     let Some(a) = averages(name, sub, args) else { return 0; };
     let (Some(fast), Some(slow)) = (a.fast.initial_width(rows, origin), a.slow.initial_width(rows, origin)) else { return 0; };
     if let Some(smooth) = a.smooth.filter(|stage| stage.reach() > 0) {
@@ -383,6 +514,11 @@ fn composite_initial_width(a: &Averages, rows: usize, origin: usize) -> Option<u
 /// each average's own.
 #[cfg(test)]
 fn composite_initial(name: &str, sub: Option<&str>, args: &[ArgValue], rows: usize, origin: usize) -> Option<Vec<f64>> {
+    if let Some(operator) = finite_composition(name, sub, args) {
+        let mut words = vec![0.0; operator.state_words() + PROJECTION_HEADER];
+        words[..PROJECTION_HEADER].copy_from_slice(&[PROJECTION_TAG, origin as f64]);
+        return Some(words);
+    }
     let a = averages(name, sub, args)?;
     let width = composite_len(name, sub, args)?;
     let mut state = volas_core::reserve_rows(width, "composite state").ok()?;
@@ -432,14 +568,9 @@ fn try_composite_pass<S: volas_compute::pass::StateSink>(
     let df = ops.frame().with_resident(states.resident_bytes());
     let nan = || df.repeat(f64::NAN, rows, "composite values", 0);
     let Some(a) = averages(name, sub, args) else { return nan(); };
-    if !S::CAPTURE && has_finite_difference(name, sub, args) {
+    if let Some(operator) = finite_composition(name, sub, args) {
         let data = ops.f64(0, "close")?;
-        let histogram = sub == Some("histogram");
-        let mut values = df.alloc::<f64>(rows, "composite values", 0)?;
-        values.extend((0..rows).map(|row| {
-            a.fast.finite_difference(a.slow, a.smooth, histogram, &data, row).unwrap_or(f64::NAN)
-        }));
-        return Ok(values);
+        return projection_pass(ops, &operator, &data, states);
     }
     if let Some(smooth) = a.smooth.filter(|stage| stage.reach() > 0) {
         let hist = matches!((name, sub), ("macdext", Some("histogram")));
@@ -463,6 +594,30 @@ fn try_composite_pass<S: volas_compute::pass::StateSink>(
         }
     });
     Ok(out)
+}
+
+fn projection_pass<S: volas_compute::pass::StateSink>(
+    ops: &Operands, operator: &FiniteComposition, data: &[f64], states: &mut S,
+) -> Result<Vec<f64>> {
+    let df = ops.frame().with_resident(states.resident_bytes());
+    let width = operator.state_words() + PROJECTION_HEADER;
+    let mut previous = df.repeat(0.0, width, "composite state", 0)?;
+    previous[..PROJECTION_HEADER].copy_from_slice(&[PROJECTION_TAG, ops.origin() as f64]);
+    let mut next = df.repeat(0.0, width, "composite state", previous.capacity() as u128 * 8)?;
+    let buffers = (previous.capacity() as u128 + next.capacity() as u128) * 8;
+    let mut output = df.alloc(data.len(), "composite values", buffers)?;
+    let resident = buffers + output.capacity() as u128 * 8;
+    states.with_resident(resident, |states| -> Result<()> {
+        for row in 0..data.len() {
+            let value = projection_step(operator, data, ops.origin(), row, &previous, &mut next)?
+                .ok_or_else(|| volas_core::VolasError::Value("kernel state rejected".into()))?;
+            output.push(value);
+            states.record_sized(row, data.len(), width, |words| words.extend_from_slice(&next));
+            std::mem::swap(&mut previous, &mut next);
+        }
+        Ok(())
+    })?;
+    Ok(output)
 }
 
 fn composite_finite_pass<S: volas_compute::pass::StateSink>(
@@ -522,10 +677,6 @@ fn composite_finite_pass<S: volas_compute::pass::StateSink>(
     let mut recovery = continued!(ind::FiniteMeanRecovery::try_new_in(smooth, ops.frame().storage(), resident)?);
     let mut last_overflow = None;
     for (row, value) in values.iter_mut().enumerate() {
-        if let Some(projected) = a.fast.finite_difference(a.slow, Some(smooth), hist, &data, row) {
-            *value = projected;
-            continue;
-        }
         let plain = line[row];
         if plain.is_infinite() {
             last_overflow = Some(row);
@@ -595,6 +746,9 @@ fn composite_step(
     row: usize,
     next: &mut [f64],
 ) -> Option<f64> {
+    if let Some(operator) = finite_composition(name, sub, args) {
+        return projection_step(&operator, &ops.f64(0, "close").ok()?, ops.origin(), row, prev, next).ok().flatten();
+    }
     if prev.len() != composite_len(name, sub, args)? || next.len() != prev.len() {
         return None;
     }
@@ -609,9 +763,7 @@ fn composite_step(
     Some(match (name, a.smooth) {
         ("ppo" | "bias", _) => ind::finite_ppo_row(&data, row, a.fast, a.slow, f, s).ok()?,
         (_, None) => {
-            if let Some(value) = a.fast.finite_difference(a.slow, None, false, &data, row) {
-                value
-            } else if (f.is_infinite() || s.is_infinite()) && !f.is_nan() && !s.is_nan() {
+            if (f.is_infinite() || s.is_infinite()) && !f.is_nan() && !s.is_nan() {
                 composite_wide_diff(a.fast, a.slow, n_fast, n_slow, f, s)?.value()
             } else {
                 f - s
@@ -621,8 +773,7 @@ fn composite_step(
             let prev_rest = &prev[lf + ls..];
             let hist = matches!((name, sub), ("macdext", Some("histogram")));
             if smooth.reach() > 0 {
-                let plain = step_finite_smooth(&a, smooth, n_fast, n_slow, f, s, hist, row, prev_rest, n_rest)?;
-                a.fast.finite_difference(a.slow, Some(smooth), hist, &data, row).unwrap_or(plain)
+                step_finite_smooth(&a, smooth, n_fast, n_slow, f, s, hist, row, prev_rest, n_rest)?
             } else {
                 let len = smooth.chained_len();
                 let (prev_smooth, prev_scale) = prev_rest.split_at(len);
@@ -686,12 +837,19 @@ pub(super) fn composite_state_len(name: &str, sub: Option<&str>, args: &[ArgValu
     if let Some(ppo) = recursive_ppo(name, args) {
         return Some(ppo.state_len());
     }
+    if let Some(operator) = finite_composition(name, sub, args) {
+        return operator.state_words().checked_add(PROJECTION_HEADER);
+    }
     composite_len(name, sub, args)
 }
 
 pub(super) fn composite_admits(name: &str, sub: Option<&str>, args: &[ArgValue], state: &[f64]) -> bool {
     if let Some(ppo) = recursive_ppo(name, args) {
         return ppo.admits(state);
+    }
+    if let Some(operator) = finite_composition(name, sub, args).filter(|_| state.first() == Some(&PROJECTION_TAG)) {
+        return projection_base(state, operator.state_words()).is_some()
+            && operator.admits(&state[PROJECTION_HEADER..]);
     }
     let Some(a) = averages(name, sub, args) else { return false };
     let (lf, ls) = (a.fast.state_len(), a.slow.state_len());

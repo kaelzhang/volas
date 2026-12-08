@@ -17,7 +17,7 @@ use std::sync::Arc;
 use crate::column::Column;
 use crate::error::{Result, VolasError};
 use crate::materialization::{
-    AdmittedPlan, BufferKind, Lifetime, MaterializationPlan, MemoryBudget, PlanSlot, SharingMode,
+    AdmittedPlan, AdmittedWorkspace, BufferKind, Lifetime, MaterializationPlan, MemoryBudget, PlanSlot, SharingMode,
 };
 use crate::seeded_hash::SeededHashMap;
 
@@ -823,6 +823,12 @@ impl DataFrame {
     /// the lead does not hold is missing on its rows; one whose dtype changed reads in the
     /// lossless common dtype. Its labels are positions (no computation reads labels).
     pub fn led(&self, frame: &DataFrame, rows: usize) -> Result<DataFrame> {
+        self.materialize_lead(frame, rows, None, 0)
+    }
+
+    fn materialize_lead(
+        &self, frame: &DataFrame, rows: usize, workspace: Option<&AdmittedWorkspace>, resident: u128,
+    ) -> Result<DataFrame> {
         let Some(lead) = self.lead.as_ref().filter(|_| rows > 0) else {
             return Ok(frame.clone());
         };
@@ -831,9 +837,13 @@ impl DataFrame {
             VolasError::Shape(format!("lead of {take} rows exceeds origin {}", frame.origin))
         })?;
         let lead_range = (lead.to - take)..lead.to;
-        let out_rows = frame.height.saturating_add(take);
+        let out_rows = frame.height.checked_add(take).ok_or_else(|| VolasError::Overflow("lead rows".into()))?;
         let mut mat = MaterializationPlan::new("lead history bytes", out_rows);
-        let mut planned = Vec::with_capacity(frame.columns.len());
+        let width = frame.columns.len();
+        let mut planned = match workspace {
+            Some(workspace) => workspace.alloc_vec(width, resident)?,
+            None => Vec::with_capacity(width),
+        };
         for (name, col) in frame.names.iter().zip(&frame.columns) {
             let lead_seg = match lead.column(name) {
                 Some(lc) => ColumnSegment::Slice(lc, lead_range.clone()),
@@ -848,9 +858,17 @@ impl DataFrame {
             );
             planned.push((join_plan, slot));
         }
-        let mut budget = MemoryBudget::host_default();
-        let mut admitted = mat.admit(&mut budget)?;
-        let mut columns = Vec::with_capacity(frame.columns.len());
+        let planning_bytes = planned.capacity() as u128 * size_of::<(JoinSegmentPlan, PlanSlot)>() as u128;
+        let mut admitted = match workspace {
+            Some(workspace) => mat.admit_in_workspace(
+                workspace.clone(), resident + planning_bytes + lead_frame_metadata_bytes(width),
+            )?,
+            None => mat.admit(&mut MemoryBudget::host_default())?,
+        };
+        let mut columns = match workspace {
+            Some(workspace) => workspace.alloc_vec(width, resident + planning_bytes)?,
+            None => Vec::with_capacity(width),
+        };
         for ((name, col), (join_plan, slot)) in frame.names.iter().zip(&frame.columns).zip(planned) {
             let lead_seg = match lead.column(name) {
                 Some(lc) => ColumnSegment::Slice(lc, lead_range.clone()),
@@ -860,8 +878,35 @@ impl DataFrame {
             columns.push(Column::join_segments_admitted(&segs, join_plan, &mut admitted, slot)?);
         }
         admitted.finish();
-        DataFrame::from_columns(frame.names.to_vec(), columns, frame.height + take)?.with_origin(origin)
+        DataFrame {
+            names: Arc::clone(&frame.names),
+            name_to_idx: Arc::clone(&frame.name_to_idx),
+            columns,
+            index: Arc::new(crate::Index::positional(out_rows)?),
+            height: out_rows,
+            origin: 0,
+            computed: SeededHashMap::default(),
+            first_computed: None,
+            stale_by: super::STALE_BY_APPEND,
+            lead: None,
+            raw_checkpoints: 0,
+        }.with_origin(origin)
     }
+}
+
+/// Materialize the replay's lead and visible rows inside its request workspace.
+#[doc(hidden)]
+pub fn lead_frame_in(
+    frame: &DataFrame, rows: usize, workspace: &AdmittedWorkspace, resident: u128,
+) -> Result<DataFrame> {
+    frame.materialize_lead(frame, rows, Some(workspace), resident)
+}
+
+/// Storage retained by a materialized lead in addition to its column buffers.
+#[doc(hidden)]
+pub fn lead_frame_metadata_bytes(width: usize) -> u128 {
+    width as u128 * size_of::<Column>() as u128
+        + (size_of::<crate::Index>() + 2 * size_of::<usize>()) as u128
 }
 
 #[cold]

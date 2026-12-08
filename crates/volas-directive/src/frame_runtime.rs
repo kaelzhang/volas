@@ -31,8 +31,12 @@ use std::borrow::Cow;
 
 use volas_core::{Checkpoint, CheckpointRef, Column, DataFrame, DType, MemoryBudget, Result, Validity, VolasError};
 use volas_core::dataframe::{CachePublication, CacheStates, StateBuffer};
-use crate::exec::{checkpoint, execute_resume, resume_cache};
-use crate::exec_resume::state::{advance_ring, step_prepared};
+use crate::exec::{checkpoint, resume_cache};
+use crate::exec_resume::history::{self, anchors_bytes, checkpoint_bytes};
+use crate::exec_resume::plan::{DirectiveExecPlan, ExecMode};
+use crate::exec_resume::scalar::{self, StepOutcome};
+use crate::operands::Frame;
+use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan};
 use crate::types::Ast;
 
 #[cfg(test)]
@@ -142,29 +146,35 @@ pub struct CacheWindow {
 pub fn advance_cached(
     frame: &mut DataFrame, name: &str, node: &Ast, position: (usize, usize), led: Option<&DataFrame>,
 ) -> Result<Option<f64>> {
-    // The live operands are read before the frame is lent: the step does not change them.
-    let live = crate::exec::live_row(led.unwrap_or(&*frame), node, position);
-    frame.advance_computed(name, |frame, session| {
+    advance_cached_with(frame, name, node, position, led, None)
+}
+
+#[doc(hidden)]
+pub fn advance_cached_in(
+    frame: &mut DataFrame, name: &str, node: &Ast, position: (usize, usize), led: Option<&DataFrame>,
+    workspace: &AdmittedWorkspace,
+) -> Result<Option<f64>> {
+    advance_cached_with(frame, name, node, position, led, Some(workspace))
+}
+
+fn advance_cached_with(
+    frame: &mut DataFrame, name: &str, node: &Ast, position: (usize, usize), led: Option<&DataFrame>,
+    workspace: Option<&AdmittedWorkspace>,
+) -> Result<Option<f64>> {
+    let mut stepped = None;
+    let advance = |frame: &DataFrame, session: &mut volas_core::dataframe::CacheSession<'_>| {
         work(1);
-        let input = led.unwrap_or(frame);
-        // A recurrence with a typed session advances it directly, including warm-up.
-        // Other scalar continuations borrow their rolling tails.
-        match &live {
-            Some(crate::exec::LiveRow::Smoothing(row)) => session.step_live(input, |state| row.open(state), |_, live| row.advance(live)),
-            Some(crate::exec::LiveRow::Volatility(row)) => session.step_live(input, |state| row.open(state), |_, live| row.advance(live)),
-            Some(crate::exec::LiveRow::Unavailable) => Ok(None),
-            None => {
-                let value = advance_ring(session, input, node, position)?;
-                if value.is_some() || session.has_live_ring() {
-                    Ok(value)
-                } else {
-                    // A canonical warm-up can carry a shorter prefix than its seeded layout.
-                    session.step_words(input, |input, prev, _, next| step_prepared(input, node, prev, position, next))
-                }
-            }
+        if let StepOutcome::Stepped(value) = scalar::advance(session, led.unwrap_or(frame), node, position)? {
+            stepped = Some(value.to_bits());
         }
-        .map(drop)
-    })
+        Ok(())
+    };
+    let published = match workspace {
+        Some(workspace) => frame.advance_computed_in(name, workspace, advance)?,
+        None => frame.advance_computed(name, advance)?,
+    };
+    debug_assert_eq!(published.map(f64::to_bits), stepped);
+    Ok(published)
 }
 
 /// Refresh each requested stale column. Report whether any column was published,
@@ -351,7 +361,9 @@ impl CacheRefresh<'_> {
                 let mark = pending.map(|row| row + 1 - input.origin());
                 let span = ResumeSpan { rows, since, mark, resident };
                 let dtype = self.inner.column(name)?.dtype();
-                if let Some(prepared) = prepare_resume(input, node, &prior, span, dtype, crate::exec::uses_resume_cache(node))? {
+                if let Some(prepared) = prepare_resume(
+                    input, node, &prior, span, dtype, crate::exec::uses_resume_cache(node), &mut MemoryBudget::host_default(),
+                )? {
                     return self.publish_tail(name, vr, &prepared.output, prepared.states, anchors, prepared.pending);
                 }
             }
@@ -521,6 +533,7 @@ impl CacheRefresh<'_> {
         pending: Option<usize>,
         budget: &mut MemoryBudget,
     ) -> Result<()> {
+        let mut budget = budget.scope();
         let lost = || {
             VolasError::Shape(format!(
                 "cannot recompute '{name}' exactly: each of its values depends on every row \
@@ -533,17 +546,29 @@ impl CacheRefresh<'_> {
         // over the frame's lead too, when it keeps one: an operand of the recursion reads
         // the rows before row 0 (a checkpoint at a selection's boundary replays from row 0)
         let base = &*self.inner;
-        let led = (self.inner.lead_rows() > 0)
-            .then(|| self.inner.led(base, self.inner.lead_rows()))
-            .transpose()?;
+        let lead = base.lead_rows();
+        let mut plan = MaterializationPlan::new("checkpoint replay publication", height.saturating_add(lead));
+        let owner = AdmittedWorkspace::owner_bytes();
+        let slot = plan.push_workspace(0, owner);
+        let (plan, workspace) = plan.admit_with_conditional_workspace(&mut budget, slot)?;
+        plan.finish();
+        let led = (lead > 0).then(|| volas_core::dataframe::lead_frame_in(base, lead, &workspace, owner)).transpose()?;
+        let led_bytes = led.as_ref().map_or(0, |frame| {
+            volas_core::dataframe::lead_frame_metadata_bytes(frame.width())
+                + frame.columns().iter().map(Column::storage_bytes).sum::<u128>()
+        });
         let df = led.as_ref().unwrap_or(base);
         let off = df.height() - height;
         work(df.height());
+        workspace.check(df.height(), owner + led_bytes)?;
+        let frame = Frame::from(df).with_storage(Some(&workspace)).with_resident(owner + led_bytes);
         // an input the directive cannot read (an int64 past 2^53) is its own error — in the
         // rows the frame holds, or in those dropped without a checkpoint
         let fail = || match self.inner.computed_history_lost(name) {
             Some(e) => e.clone(),
-            None => match crate::execute(df, node) {
+            None => match DirectiveExecPlan::prepare(Some(frame), node, df.height(), ExecMode::Stateless, Default::default(), 0)
+                .admit_replay(frame, None::<std::iter::Empty<usize>>)
+                .and_then(|_| crate::exec::evaluate_node(frame, node.node())) {
                 Err(e) => e,
                 Ok(_) => lost(),
             },
@@ -560,28 +585,40 @@ impl CacheRefresh<'_> {
             // or the history's start, with the rows after it in its lead): replayed to the
             // row before row 0
             _ => {
-                let (point, anchors) = crate::stage_checkpoint_at(&*self.inner, name, origin - 1)?.ok_or_else(fail)?;
+                let at = origin.checked_sub(1).ok_or_else(fail)?;
+                let (point, anchors) = crate::replay::stage_checkpoint_at_in(base, name, frame, at)?.ok_or_else(fail)?;
                 (Cow::Owned(point), anchors)
             }
         };
         // the frame's first row the replay writes (the rows before it keep their values)
         let from = (checkpoint.at + 1).checked_sub(origin).ok_or_else(fail)?;
-        if crate::exec::requires_prefix_checkpoint(node) {
-            let (tail, after, before) =
-                crate::exec::replay_live(df, node, &checkpoint, df.height(), since)?
-                    .ok_or_else(fail)?;
-            return self.inner.publish_computed(name, CachePublication::Rows {
-                from, tail: &tail, continues: true, states: CacheStates::Words([after, before]), anchors, pending: None,
-            });
-        }
-        if checkpoint.state.is_none() {
-            let (tail, last, before, kept) =
-                crate::exec::replay_raw(df, node, &checkpoint, pending)?
-                    .ok_or_else(fail)?;
-            let kept = kept.map(volas_core::CheckpointRef::try_from).transpose()?;
-            return self.inner.publish_computed(name, CachePublication::Rows {
-                from, tail: &tail, continues: true, states: CacheStates::Words([last, before]), anchors, pending: kept.map(Some),
-            });
+        let anchor_resident = anchors_bytes(&anchors, anchors.capacity());
+        let boundary_resident = checkpoint_bytes(checkpoint.as_ref());
+        let frame = frame.with_resident(anchor_resident + boundary_resident);
+        let deferred = crate::exec::requires_prefix_checkpoint(node);
+        if deferred || checkpoint.state.is_none() {
+            let (tail, after, before, kept) = if deferred {
+                let (tail, after, before) =
+                    history::replay_live_in(frame, node, &checkpoint, df.height(), since)?.ok_or_else(fail)?;
+                (tail, after, before, None)
+            } else {
+                history::replay_raw_in(frame, node, &checkpoint, pending)?.ok_or_else(fail)?
+            };
+            let frame = frame.with_resident(tail.storage_bytes() + kept.as_ref().map_or(0, checkpoint_bytes));
+            let before_bytes = before.as_ref().map_or(0, Vec::capacity) as u128 * 8;
+            let after = after.map(|words| history::freeze(frame.with_resident(before_bytes), words)).transpose()?;
+            let after_bytes = after.as_ref().map_or(0, |words| size_of_val(&**words) as u128 + volas_core::StateWords::OWNED_HEADER_BYTES);
+            let before = before.map(|words| history::freeze(frame.with_resident(after_bytes), words)).transpose()?;
+            drop((led, checkpoint, workspace));
+            let mut publication = budget.scope();
+            let raw_resident = kept.as_ref().map_or(0, |point| point.raw.iter().map(|(_, col)| col.storage_bytes()).sum());
+            publication.charge_persistent(tail.len(), raw_resident, "staged replay checkpoints")?;
+            self.inner.publish_computed(name, CachePublication::Rows {
+                from, tail: &tail, continues: true,
+                states: CacheStates::Replay { states: [after.as_ref(), before.as_ref()], pending: kept.as_ref(), budget: &mut publication },
+                anchors, pending: None,
+            })?;
+            return Ok(());
         }
         // the replay's stops, in `df`'s rows: the pending row's, the row before the last, the last
         let stop = pending
@@ -591,13 +628,20 @@ impl CacheRefresh<'_> {
         let mut points = [None, None, None];
         let ends = [stop.map(|t| t + 1), Some(df.height() - 1), Some(df.height())];
         for (slot, end) in ends.into_iter().enumerate().filter_map(|(slot, end)| Some((slot, end?))) {
-            let at = slot.checked_sub(1).and_then(|prev| points[prev].as_ref()).unwrap_or(checkpoint.as_ref());
+            let at = points[..slot].iter().rev().flatten().next().unwrap_or(checkpoint.as_ref());
+            let resident = tail.as_ref().map_or(0, Column::storage_bytes)
+                + points.iter().flatten().map(checkpoint_bytes).sum::<u128>();
             let (part, next) =
-                crate::exec::replay(df, node, at, end, since)?
+                history::replay_in(frame.with_resident(resident), node, at, end, since)?
                     .ok_or_else(fail)?;
             if !part.is_empty() {
                 match &mut tail {
-                    Some(tail) => tail.append(&part)?,
+                    Some(tail) => {
+                        let rows = tail.len() + part.len();
+                        frame.with_resident(resident).storage().expect("checkpoint replay workspace")
+                            .check(rows, checkpoint_bytes(&next) + part.storage_bytes() + 2 * rows as u128 * size_of::<f64>() as u128)?;
+                        tail.append(&part)?;
+                    }
                     None => tail = Some(part),
                 }
             }
@@ -607,9 +651,12 @@ impl CacheRefresh<'_> {
         let [_, before, last] = &points;
         let states = [last, before].map(|point| point.as_ref().and_then(|point| point.state.as_ref()));
         let tail = tail.expect("a replay advances rows");
+        drop((led, checkpoint, workspace));
+        let mut publication = budget.scope();
         self.inner.publish_computed(name, CachePublication::Rows {
-            from, tail: &tail, continues: true, states: CacheStates::Replay { states, pending: kept, budget }, anchors, pending: None,
-        })
+            from, tail: &tail, continues: true, states: CacheStates::Replay { states, pending: kept, budget: &mut publication }, anchors, pending: None,
+        })?;
+        Ok(())
     }
 }
 
@@ -626,10 +673,22 @@ struct PreparedResume {
     pending: Option<Option<CheckpointRef>>,
 }
 
+fn stage_words(
+    current: &mut Vec<f64>, candidate: &mut Vec<f64>, before: &mut Option<()>,
+    step: impl FnOnce(&[f64], &mut [f64]) -> Result<Option<f64>>,
+) -> Result<Option<f64>> {
+    *before = None;
+    let Some(value) = step(current, candidate)? else { return Ok(None); };
+    std::mem::swap(current, candidate);
+    *before = Some(());
+    Ok(Some(value))
+}
+
 #[cold]
 #[inline(never)]
 fn prepare_resume(
     input: &DataFrame, node: &Ast, prior: &StateBuffer, span: ResumeSpan, dtype: DType, live: bool,
+    budget: &mut MemoryBudget,
 ) -> Result<Option<PreparedResume>> {
     let ResumeSpan { rows, since, mark, resident } = span;
     work(rows.len());
@@ -646,62 +705,71 @@ fn prepare_resume(
         }
     }
 
-    let mut budget = MemoryBudget::host_default();
-    let snapshot = prior.snapshot(resident - prior.allocated_bytes(), &mut budget)?;
-    let mut plan = volas_core::MaterializationPlan::new("cache refresh", rows.len());
-    let slot = plan.push_workspace(0, resident + (rows.len() as u128 + 3 * snapshot.len() as u128) * 8);
-    let mut admitted = plan.admit(&mut budget)?;
-    let storage = admitted.workspace(slot)?;
+    let mut budget = budget.scope();
+    let snapshot = prior.snapshot(resident.saturating_sub(prior.allocated_bytes()), &mut budget)?;
+    let mut plan = MaterializationPlan::new("cache refresh", rows.len());
+    let slot = plan.push_workspace(0, resident + (rows.len() as u128 + 2 * snapshot.len() as u128) * 8);
+    let (admitted, storage) = plan.admit_with_conditional_workspace(&mut budget, slot)?;
     admitted.finish();
     let mut values = storage.alloc_vec(rows.len(), resident)?;
     let mut state = storage.alloc_vec(snapshot.len(), resident + values.capacity() as u128 * 8)?;
     state.extend_from_slice(&snapshot);
-    let mut before = storage.alloc_vec(snapshot.len(), resident + (values.capacity() + state.capacity()) as u128 * 8)?;
-    before.resize(snapshot.len(), 0.0);
+    let mut candidate = storage.alloc_vec(snapshot.len(), resident + (values.capacity() + state.capacity()) as u128 * 8)?;
+    candidate.resize(snapshot.len(), 0.0);
     let mut pending = None;
     let mut from = rows.start;
+    let mut before = None;
     while from < rows.end {
-        let Some(value) = step_prepared(input, node, &state, (from, since), &mut before) else { break };
+        let live = resident + (values.capacity() + state.capacity() + candidate.capacity()) as u128 * 8;
+        let Some(value) = stage_words(&mut state, &mut candidate, &mut before, |current, next| {
+            scalar::step_prepared(input, node, current, (from, since), next, Some(&storage), live)
+        })?
+        else { break };
         values.push(value);
-        std::mem::swap(&mut state, &mut before);
         from += 1;
         if mark == Some(from) {
-            pending = Some(checkpoint_from_words(input, node, &state, from, whole)?);
+            pending = Some(checkpoint_from_words(input, node, &state, from, whole, &storage, live)?);
         }
     }
-
+    let mut before = before.map(|()| candidate);
     let mut output = scalar_output(dtype, values)?;
-    // The same word continuation is used if a scalar step declines. Neither the
-    // successful scalar prefix nor a captured boundary is visible at this point.
     let stops = [mark.filter(|&end| end < rows.end - 1), Some(rows.end - 1), Some(rows.end)];
     for end in stops.into_iter().flatten() {
         if end <= from { continue; }
-        let Some((tail, next)) = execute_resume(input, node, &state, from, end, since)? else { return Ok(None); };
+        let live = resident + output.storage_bytes() + before.as_ref().map_or(0, |words| words.capacity() as u128 * 8);
+        let frame = Frame::from(input).with_storage(Some(&storage)).with_resident(live);
+        let Some((tail, next)) = crate::exec_resume::resume::resume_for(frame, node, &state, from..end, since, crate::exec_resume::prefix::Use::Preserve)?
+        else { return Ok(None); };
         if output.is_empty() {
             output = tail;
         } else {
             output.append(&tail)?;
         }
-        before = std::mem::replace(&mut state, next);
+        before = Some(std::mem::replace(&mut state, next));
         from = end;
         if mark == Some(from) {
-            pending = Some(checkpoint_from_words(input, node, &state, from, whole)?);
+            pending = Some(checkpoint_from_words(input, node, &state, from, whole, &storage, live)?);
         }
     }
-    // A recurrence keeps its live session whichever way it resumed.
+    let Some(before) = before else { return Ok(None); };
+    drop(snapshot);
     let resident = resident + output.storage_bytes();
     let states = if live {
         crate::exec::resumed_endpoints(node, state, before, resident)?
     } else {
-        StateBuffer::word_pair([Some(state), Some(before)], resident)?
+        StateBuffer::word_pair_in_budget([Some(state), Some(before)], resident, &mut budget)?
     };
+    budget.commit();
     Ok(Some(PreparedResume { output, states, pending }))
 }
 
 fn checkpoint_from_words(
     df: &DataFrame, node: &Ast, state: &[f64], end: usize, whole: bool,
+    workspace: &AdmittedWorkspace, resident: u128,
 ) -> Result<Option<CheckpointRef>> {
-    let mut words = volas_core::reserve_rows(state.len(), "pending checkpoint state")?;
+    workspace.check(state.len(), resident + size_of_val(state) as u128
+        + volas_core::StateWords::OWNED_HEADER_BYTES + CheckpointRef::HEADER_BYTES as u128)?;
+    let mut words = workspace.alloc_vec(state.len(), resident)?;
     words.extend_from_slice(state);
     checkpoint(df, node, Some(words), end, whole)?.map(CheckpointRef::try_from).transpose()
 }
@@ -732,6 +800,29 @@ pub fn replay_cached(
 #[cfg(test)]
 mod work_tests {
     use super::*;
+
+    #[test]
+    fn a_partial_candidate_never_becomes_a_before_endpoint() {
+        let mut current = vec![-0.0, 7.0];
+        let mut candidate = vec![5.0, 6.0];
+        let mut before = Some(());
+        let result = stage_words(&mut current, &mut candidate, &mut before, |_, candidate| {
+            candidate[0] = 42.0;
+            Ok(None)
+        });
+        assert_eq!(result.unwrap(), None);
+        assert!(before.is_none());
+        assert_eq!(current[0].to_bits(), (-0.0f64).to_bits());
+        assert_eq!(current[1].to_bits(), 7.0f64.to_bits());
+        assert_eq!(candidate[0].to_bits(), 42.0f64.to_bits());
+        let retry = stage_words(&mut current, &mut candidate, &mut before, |current, candidate| {
+            candidate.copy_from_slice(current);
+            candidate[1] = 9.0;
+            Ok(Some(9.0))
+        }).unwrap();
+        assert_eq!(retry, Some(9.0));
+        assert_eq!(before.map(|()| candidate[1].to_bits()), Some(7.0f64.to_bits()));
+    }
 
     fn rows_after_appends(appends: usize) -> usize {
         let missing = || DataFrame::new(vec!["close".into()], vec![Column::f64(vec![f64::NAN])], None).unwrap();

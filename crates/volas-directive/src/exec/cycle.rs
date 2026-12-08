@@ -189,7 +189,10 @@ pub(super) fn dispatch(
             f64col(ind::aroonosc_with(&high, &low, arg_usize(args, 0), ops.all_finite()))
         }
 
-        ("sum", _) => f64col(ind::sum(&close(0)?, arg_usize(args, 0), ops.origin())),
+        ("sum", _) => {
+            let values = close(0)?;
+            super::window_values(ops, |states| ind::sum_pass(&values, arg_usize(args, 0), ops.origin(), states))
+        }
         ("maxindex", _) => {
             let close = close(0)?;
             f64col(ind::maxindex_with(&close, arg_usize(args, 0), ops.origin(), ops.all_finite()))

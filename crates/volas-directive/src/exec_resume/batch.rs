@@ -197,7 +197,7 @@ pub(super) fn compute(
         }
         ("ma", _) if ind::generic_ma_type(p(0), p(1)) == 0 => {
             let x = close()?;
-            KernelPass::try_run_in(marks, planned_words, ops.frame().storage(), |s| kernels::sma_pass(&x, p(0), origin, s))
+            run_window_kernel(ops, cmd, marks, planned_words, |s| kernels::sma_pass(&x, p(0), origin, s))
         }
         ("maxindex" | "minindex" | "minmaxindex", _) => {
             let x = close()?;
@@ -213,7 +213,7 @@ pub(super) fn compute(
         ("ma", _) | ("wma" | "trima" | "sum", _) => {
             let x = close()?;
             let kind = if cmd.name == "ma" { p(1) } else if cmd.name == "wma" { 2 } else { 5 };
-            KernelPass::try_run_in(marks, planned_words, ops.frame().storage(), |s| {
+            run_window_kernel(ops, cmd, marks, planned_words, |s| {
                 if cmd.name == "sum" { ind::sum_pass(&x, p(0), origin, s) }
                 else if kind == 2 && p(0) == 1 { kernels::sma_pass(&x, p(0), origin, s) }
                 else if kind == 2 { ind::wma_pass(&x, p(0), origin, s) }
@@ -225,6 +225,21 @@ pub(super) fn compute(
             let l = ops.f64(1, "low")?;
             let c = ops.f64(2, "close")?;
             run_window_kernel(ops, cmd, marks, planned_words, |s| ind::cci_pass_with(&h, &l, &c, p(0), origin, ops.all_bounded(), s))
+        }
+        ("willr", _) => {
+            let h = ops.f64(0, "high")?;
+            let l = ops.f64(1, "low")?;
+            let c = ops.f64(2, "close")?;
+            let banded = ops.input_fact_with_floor() == Some(InputFact::WithinBand);
+            run_window_kernel(ops, cmd, marks, planned_words, |s| {
+                let mut from = 0;
+                while from < c.len() {
+                    let end = s.next_end(from + 1, c.len());
+                    s.record(end - 1, c.len(), |_| {});
+                    from = end;
+                }
+                ind::willr_with(&h, &l, &c, p(0), banded)
+            })
         }
         ("boll" | "accbands", None) => {
             let x = close()?;
@@ -741,9 +756,9 @@ mod reservation_tests {
     #[test]
     fn workspace_refuses_stochf_default_d_output() { command_refuses("stochf.d", 64 * 8 - 1); }
 
-    fn composite_refuses(bytes: usize) {
+    fn composite_refuses(expression: &str, bytes: usize) {
         let df = frame();
-        let node = crate::parse("macdext.histogram:2,0,3,0,3,0").unwrap();
+        let node = crate::parse(expression).unwrap();
         let crate::types::Continuation::Own(cmd) = node.continuation() else { panic!("expected a command"); };
         let cmd = super::super::bound(cmd);
         let workspace = test_workspace(bytes);
@@ -761,24 +776,29 @@ mod reservation_tests {
 
     #[test]
     fn workspace_refuses_composite_fallback_line() {
-        composite_refuses(composite_leg_bytes() + 64 * 8 - 1);
+        composite_refuses("macdext.histogram:2,0,3,0,3,0", composite_leg_bytes() + 64 * 8 - 1);
     }
 
     #[test]
     fn workspace_refuses_composite_fallback_wide_words() {
-        composite_refuses(composite_leg_bytes() + 2 * 64 * 8 - 1);
+        composite_refuses("macdext.histogram:2,0,3,0,3,0", composite_leg_bytes() + 2 * 64 * 8 - 1);
     }
 
     #[test]
     fn workspace_refuses_composite_fallback_histogram_lines() {
-        composite_refuses(composite_leg_bytes() + 64 * (2 * 8 + size_of::<volas_numeric::wide::Wide>()) - 1);
+        composite_refuses("macdext.histogram:2,0,3,0,3,0",
+            composite_leg_bytes() + 64 * (2 * 8 + size_of::<volas_numeric::wide::Wide>()) - 1);
     }
 
     #[test]
     fn workspace_refuses_composite_fallback_recovery() {
         let mean = ind::MaStage::new(3, 0).unwrap();
         let scratch = ind::FiniteMeanRecovery::storage_bytes(mean).unwrap() as usize;
-        composite_refuses(64 * (3 * 8 + size_of::<volas_numeric::wide::Wide>()) + scratch - 1);
+        // Recursive legs still use the finite-smoother recovery. Two finite
+        // legs now use a fused projection and never allocate these buffers.
+        let legs = (ind::MaStage::ema(2).state_len() + ind::MaStage::ema(3).state_len()) * 16;
+        composite_refuses("macdext.histogram:2,1,3,1,3,0",
+            legs + 64 * (3 * 8 + size_of::<volas_numeric::wide::Wide>()) + scratch - 1);
     }
 
     #[test]

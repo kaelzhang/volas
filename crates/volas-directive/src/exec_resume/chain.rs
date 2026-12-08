@@ -12,7 +12,7 @@ use crate::complete::into_f64;
 use crate::operands::Frame;
 use crate::lookback::lookback_node;
 use crate::spec::Resume;
-use crate::types::{Ast, BoundNode, ChainPlan, Command, Continuation, Node, UnaryOp};
+use crate::types::{Ast, Bound, BoundNode, ChainPlan, Command, Continuation, Node, UnaryOp};
 
 /// The only integer result of a stepped chain is a negated truth. An unknown
 /// truth still belongs to that integer column, even when its scalar value is NA.
@@ -35,7 +35,9 @@ fn keeps_state(node: &BoundNode) -> bool {
         return false;
     }
     as_command(node).is_some_and(|c| {
-        resume_of(&c) != Resume::Recompute
+        // A Willr operand is evaluated over its consumer's retained input window.
+        // The standalone command still uses its own row step.
+        c.name != "willr" && resume_of(&c) != Resume::Recompute
     })
 }
 
@@ -277,18 +279,22 @@ pub(super) fn resume(
     if held < needed { return Ok(None); }
     let prefix_frame = df;
     let storage = df.storage().is_none().then(|| {
-        super::plan::DirectiveExecPlan::resume_storage(df, node, total, chain.len())
+        super::plan::DirectiveExecPlan::resume_chain_in(df, node, chain, from..end, &mut volas_core::MemoryBudget::host_default())
     }).transpose()?;
     let df = df.with_fallback_storage(storage.as_ref());
-    let win = continued!(super::propagate_memory(df.slice_data(from - held, end))?);
-    let mut slots = df.alloc(plan.nodes.len(), "chain slots", 0)?;
+    let workspace = df.storage();
+    let chain_bytes = size_of_val(chain) as u128;
+    let (win, window_bytes) = df.slice_data_for_execution(from - held, end, df.storage(), chain_bytes)?;
+    let df = df.with_resident(window_bytes);
+    let mut slots = df.alloc(plan.nodes.len(), "chain slots", chain_bytes)?;
     let mut df = df.with_resident(slots.capacity() as u128 * size_of::<Column>() as u128);
     let next_l = (l + new).min(plan.span);
-    let mut next = df.repeat(next_l as f64, 1, "continuation state", 0)?;
+    let mut next = df.repeat(next_l as f64, 1, "continuation state", chain_bytes)?;
     let mut at = 1;
     for own in &plan.nodes {
         let (state, ring) = continued!(super::state::chain_node(chain, &mut at, l));
-        let frame = Frame::with_slots(&win, &slots).inherit_storage(df.with_resident(next.capacity() as u128 * 8));
+        let resident = chain_bytes - size_of_val(state) as u128 + next.capacity() as u128 * 8;
+        let frame = Frame::with_slots(&win, &slots).inherit_storage(df.with_resident(resident));
         let Some((col, state)) = super::resume::resume_for(frame, own, state, held..total, since, prefix)? else {
             if rebuild && df.origin() == since && super::state::admits(node, chain)
                 && super::prefix::needs_stage(frame, own, state, held..total)?
@@ -302,50 +308,80 @@ pub(super) fn resume(
         };
         // the node's values over the window: those remembered, then the new rows'
         let appended = continued!(super::propagate_memory(into_f64(col))?);
-        let resident = (next.capacity() as u128 + appended.capacity() as u128 + state.capacity() as u128) * 8;
+        let resident = chain_bytes + (next.capacity() as u128 + appended.capacity() as u128 + state.capacity() as u128) * 8;
         let mut values = df.alloc(total, "chain resume values", resident)?;
         values.extend_from_slice(&ring[l - held..]);
         values.extend(appended);
         let ring = ring.iter().copied().chain(values[held..].iter().copied()).skip(l + new - next_l);
-        super::state::try_push_chain(&mut next, &state, next_l, ring, df.storage())?;
+        let frame = df.with_resident(chain_bytes + values.capacity() as u128 * 8);
+        super::state::try_push_chain(&mut next, &state, next_l, ring, frame.storage())?;
         df = df.with_resident(values.capacity() as u128 * 8);
         slots.push(Column::f64(values));
     }
     if at != chain.len() {
         return Ok(None);
     }
-    let frame = Frame::with_slots(&win, &slots).inherit_storage(df.with_resident(next.capacity() as u128 * 8));
+    let frame = Frame::with_slots(&win, &slots).inherit_storage(df.with_resident(chain_bytes + next.capacity() as u128 * 8));
     let top = continued!(super::propagate_memory(crate::exec::evaluate_node(frame, &plan.top))?);
-    Ok(Some((top.slice(held, held + new)?, next)))
+    drop(slots);
+    drop(win);
+    let output = if held == 0 {
+        top
+    } else {
+        if let Some(workspace) = workspace {
+            let live = chain_bytes + next.capacity() as u128 * 8 + top.storage_bytes();
+            workspace.check(new, live + top.slice_bytes(held, held + new))?;
+        }
+        top.slice(held, held + new)?
+    };
+    Ok(Some((output, next)))
 }
 
-/// One row, directly from node states and scalar plan operands. The published scalar
-/// API represents a truth as 0/1/NaN; callers retain the cached column's dtype.
-pub(super) fn step(df: &DataFrame, node: &Ast, chain: &[f64], row: usize, next: &mut [f64]) -> Option<f64> {
+/// Visit the carried nodes in dependency order and publish the expression only
+/// after all its node outputs exist in the staged representation.
+pub(super) fn advance_row<C>(
+    df: &DataFrame, plan: &ChainPlan, row: usize, stages: &mut C,
+    mut advance: impl FnMut(&mut C, usize, &Command<Bound>) -> volas_core::Result<Option<()>>,
+    output: impl Fn(&C, usize, usize) -> Option<f64>,
+) -> volas_core::Result<Option<f64>> {
+    if plan.integer_result || row >= df.height() { return Ok(None); }
+    for (slot, own) in plan.nodes.iter().enumerate() {
+        let Continuation::Own(cmd) = own.continuation() else { return Ok(None); };
+        if resume_of(cmd) != Resume::Step { return Ok(None); }
+        continued!(advance(stages, slot, cmd)?);
+    }
+    Ok(super::row::evaluate(df, &plan.top, row, &|slot, wanted| output(stages, slot, wanted))
+        .and_then(|value| value.float()))
+}
+
+/// Step with canonical checkpoints while borrowing each node and its output tail.
+pub(super) fn step(
+    df: &DataFrame, node: &Ast, chain: &[f64], row: usize, next: &mut [f64],
+    workspace: Option<&volas_core::materialization::AdmittedWorkspace>, resident: u128,
+) -> volas_core::Result<Option<f64>> {
     let plan = chain_plan(node);
-    if plan.integer_result || chain.len() != next.len() || row >= df.height() { return None; }
-    let l = super::state::chain_span(chain)?;
-    if l != plan.span { return None; }
+    if chain.len() != next.len() || super::state::chain_span(chain) != Some(plan.span) {
+        return Ok(None);
+    }
     next[0] = chain[0];
-    let mut at = 1;
-    for own in &plan.nodes {
-        let begin = at;
-        let (state, prior_ring) = super::state::chain_node(chain, &mut at, plan.span)?;
+    let mut stages = (1, next);
+    let value = advance_row(df, plan, row, &mut stages, |(at, next), _, cmd| {
+        let begin = *at;
+        let (state, prior_ring) = continued!(super::state::chain_node(chain, at, plan.span));
         let (done, pending) = next.split_at_mut(begin);
         let slots = |slot, wanted| ring_value(plan.span, done, slot, wanted, row);
-        let crate::types::Continuation::Own(cmd) = own.continuation() else { return None; };
-        if resume_of(cmd) != Resume::Step { return None; }
         pending[0] = chain[begin];
-        let (next_state, ring) = super::state::chain_part_mut(pending, state.len(), plan.span)?;
-        let value = super::state::planned_step(df, &super::bound(cmd), state, row, next_state, |slot, default, wanted| {
+        let (next_state, ring) = continued!(super::state::chain_part_mut(pending, state.len(), plan.span));
+        let value = continued!(super::state::planned_step(df, &super::bound(cmd), state, row, next_state, workspace, resident, |slot, default, wanted| {
             super::row::operand(df, cmd, slot, default, wanted, &slots)
-        })?;
-        let (newest, prior) = ring.split_last_mut()?;
+        })?);
+        let (newest, prior) = continued!(ring.split_last_mut());
         prior.copy_from_slice(&prior_ring[1..]);
         *newest = value;
-    }
-    if at != chain.len() { return None; }
-    super::row::evaluate(df, &plan.top, row, &|slot, wanted| ring_value(plan.span, next, slot, wanted, row))?.float()
+        Ok(Some(()))
+    }, |(_, next), slot, wanted| ring_value(plan.span, next, slot, wanted, row))?;
+    if stages.0 != chain.len() { return Ok(None); }
+    Ok(value)
 }
 
 /// A value of the chain `words` — of [`step`]'s, which retains `plan.span` output rows.
@@ -355,5 +391,5 @@ fn ring_value(l: usize, words: &[f64], slot: usize, wanted: usize, row: usize) -
         super::state::chain_node(words, &mut at, l)?;
     }
     let (_, ring) = super::state::chain_node(words, &mut at, l)?;
-    ring.get(l.checked_sub(row - wanted + 1)?).copied()
+    ring.get(l.checked_sub(row.checked_sub(wanted)?.checked_add(1)?)?).copied()
 }

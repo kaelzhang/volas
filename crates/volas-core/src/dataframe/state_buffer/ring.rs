@@ -1,6 +1,6 @@
 //! Mirrored circular tails for the two committed endpoints and one trial row.
 
-use crate::{Result, VolasError, materialization::StateWorkspace};
+use crate::{Result, VolasError, materialization::{AdmittedWorkspace, StateWorkspace}};
 
 use super::{Row, StateBuffer, StateStorage, vec_bytes};
 
@@ -23,7 +23,7 @@ pub fn measure_ring_traffic<T>(step: impl FnOnce() -> T) -> (T, [usize; 2]) {
 }
 
 #[cfg(debug_assertions)]
-fn record_traffic(reads: usize, writes: usize) {
+pub(super) fn record_traffic(reads: usize, writes: usize) {
     if let Some([read, written]) = STAGED_WORDS.get() {
         STAGED_WORDS.set(Some([read + reads, written + writes]));
     }
@@ -139,10 +139,14 @@ impl Node {
                 let mirror = first + self.layout.span();
                 words[first..first + tail.len()].copy_from_slice(tail);
                 words[mirror..mirror + tail.len()].copy_from_slice(tail);
+                #[cfg(debug_assertions)]
+                record_traffic(tail.len(), 2 * tail.len());
             }
         }
         let kernel = self.kernel_at();
         words[kernel..kernel + seed.kernel.len()].copy_from_slice(seed.kernel);
+        #[cfg(debug_assertions)]
+        record_traffic(seed.kernel.len(), seed.kernel.len());
     }
 
     fn kernel_at(&self) -> usize {
@@ -396,7 +400,7 @@ impl StateBuffer {
     pub(in crate::dataframe) fn open_ring(
         &self, layouts: &[RingLayout], snapshot_words: usize,
         decode: impl for<'a> FnOnce(&'a [f64], &mut [RingSeed<'a>]) -> Option<()>,
-        encode: Encode, resident: u128,
+        encode: Encode, resident: u128, workspace: Option<&AdmittedWorkspace>,
     ) -> Result<Option<Self>> {
         if layouts.is_empty() {
             return Ok(None);
@@ -418,14 +422,25 @@ impl StateBuffer {
             word_count = word_count.checked_add(layout.storage_words()?)
                 .ok_or_else(|| VolasError::Memory("rolling state capacity overflows".into()))?;
         }
-        let encoded = if shared.is_none() && self.words().is_none() { self.snapshot_bytes() } else { 0 };
+        let encoded = if workspace.is_none() && shared.is_none() && self.words().is_none() {
+            self.snapshot_bytes()
+        } else {
+            0
+        };
         let words = if shared.is_none() {
-            Some(self.snapshot(resident.saturating_sub(self.allocated_bytes()), &mut crate::MemoryBudget::host_default())?)
+            let extra = resident.saturating_sub(self.workspace_resident(workspace));
+            Some(match workspace {
+                Some(workspace) => self.snapshot_in(extra, workspace)?,
+                None => self.snapshot(extra, &mut crate::MemoryBudget::host_default())?,
+            })
         } else {
             None
         };
         let seed_bytes = layouts.len() as u128 * RingLayout::SEED_BYTES_PER_NODE;
-        let mut workspace = StateWorkspace::admit_host("rolling continuation state", resident + encoded, bytes + seed_bytes)?;
+        let mut workspace = match workspace {
+            Some(workspace) => StateWorkspace::within("rolling continuation state", &workspace.with_resident(resident + encoded)),
+            None => StateWorkspace::admit_host("rolling continuation state", resident + encoded, bytes + seed_bytes)?,
+        };
         let mut reservation = workspace.claim(layouts.len(), bytes + seed_bytes)?;
         let mut seeds = reservation.alloc_vec(layouts.len())?;
         seeds.resize(layouts.len(), RingSeed::default());

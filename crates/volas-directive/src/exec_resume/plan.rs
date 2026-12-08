@@ -83,8 +83,10 @@ impl AnchorSchedule {
 /// The execution peak and state publications share one ledger. The mark
 /// storage is allocated directly through the admitted plan.
 pub struct DirectiveExecPlan {
-    layout: MaterializationPlan,
-    workspace: WorkspaceSlot,
+    role: &'static str,
+    rows: usize,
+    output: u128,
+    transient: u128,
     mark_count: usize,
     capture: AnchorPlan,
 }
@@ -102,9 +104,8 @@ impl DirectiveExecPlan {
     ) -> Self {
         if let Some(peak) = capture.complete_peak() {
             let output = (rows as u128).saturating_mul(size_of::<f64>() as u128);
-            let mut layout = MaterializationPlan::new("directive working values", rows);
-            let workspace = layout.push_workspace(output, resident.saturating_add(peak.saturating_sub(output)));
-            return Self { layout, workspace, mark_count: capture.mark_count, capture };
+            let transient = resident.saturating_add(peak.saturating_sub(output));
+            return Self { role: "directive working values", rows, output, transient, mark_count: capture.mark_count, capture };
         }
         let (peak, output) = row_storage(df, node.node(), node.continuation());
         let height = rows as u128;
@@ -127,15 +128,12 @@ impl DirectiveExecPlan {
         let capture_scratch = capture.peak_bytes.saturating_sub(capture_bytes.saturating_add(marks_bytes));
         let operands = peak.saturating_sub(output).saturating_mul(height).saturating_add(resident);
         let output = output.saturating_mul(height).saturating_add(validity);
-        let mut layout = MaterializationPlan::new(
-            if let ExecMode::RawReplay { raw_rows } = mode {
-                debug_assert!(raw_rows <= rows);
-                "checkpoint raw rows"
-            } else {
-                "directive working values"
-            },
-            rows.max(count),
-        );
+        let role = if let ExecMode::RawReplay { raw_rows } = mode {
+            debug_assert!(raw_rows <= rows);
+            "checkpoint raw rows"
+        } else {
+            "directive working values"
+        };
         let chain_slots = match (mode, node.continuation()) {
             (ExecMode::Stateless, _) => 0,
             (_, Continuation::Chain(chain)) => chain.nodes.len() as u128 * size_of::<volas_core::Column>() as u128,
@@ -149,15 +147,12 @@ impl DirectiveExecPlan {
         let replay = if matches!(mode, ExecMode::Stateless) { 0 } else {
             warm_replay_bytes(df, node.continuation(), rows)
         };
-        let retained = output;
         let recurrence = recurrence_working_bytes(node.continuation(), mode);
-        let transient = operands.saturating_add(chain_slots).saturating_add(gathered)
+        let transient = operands.saturating_add(chain_slots).saturating_add(gathered.max(replay))
             .saturating_add(operator_validity).saturating_add(rolling_scratch)
             .saturating_add(capture_scratch).saturating_add(marks_bytes)
-            .saturating_add(carried).saturating_add(capture_bytes).saturating_add(recurrence)
-            .saturating_add(replay);
-        let workspace = layout.push_workspace(retained, transient);
-        Self { layout, workspace, mark_count: count, capture }
+            .saturating_add(carried).saturating_add(capture_bytes).saturating_add(recurrence);
+        Self { role, rows: rows.max(count), output, transient, mark_count: count, capture }
     }
 
     /// Storage incurred by playing the retained prefix, before adding any
@@ -173,7 +168,13 @@ impl DirectiveExecPlan {
     }
 
     pub fn peak_bytes(&self) -> u128 {
-        self.layout.peak_bytes()
+        self.output.saturating_add(self.transient)
+    }
+
+    fn layout(&self, transient: u128) -> (MaterializationPlan, WorkspaceSlot) {
+        let mut layout = MaterializationPlan::new(self.role, self.rows);
+        let slot = layout.push_workspace(self.output, transient);
+        (layout, slot)
     }
 
     pub(crate) fn admit(
@@ -183,8 +184,13 @@ impl DirectiveExecPlan {
             return Err(VolasError::Memory("checkpoint marks exceed the directive plan".into()));
         }
         let mut budget = budget.scope();
-        let mut admitted = self.layout.admit(&mut budget)?;
-        let storage = admitted.workspace_in_state_budget(self.workspace, &mut budget)?;
+        budget.check_transient(self.rows, self.peak_bytes(), self.role)?;
+        // Capture allocates both transient buffers and durable checkpoint owners.
+        // The workspace can spend the request's spare capacity while the owners
+        // continue to charge and release against that same request.
+        let (layout, slot) = self.layout(budget.remaining().saturating_sub(self.output));
+        let mut admitted = layout.admit(&mut budget)?;
+        let storage = admitted.workspace_in_state_budget(slot, &mut budget)?;
         let mut rows = Vec::new();
         if let Some(marks) = marks {
             rows = storage.alloc_vec(self.mark_count, 0)?;
@@ -195,6 +201,24 @@ impl DirectiveExecPlan {
         Ok(AdmittedDirective { marks: rows, capture: self.capture, storage })
     }
 
+    pub(crate) fn admit_replay(
+        self, frame: Frame<'_>, marks: Option<impl ExactSizeIterator<Item = usize>>,
+    ) -> Result<AdmittedDirective> {
+        let Some(storage) = frame.storage() else {
+            return self.admit(&mut MemoryBudget::host_default(), marks);
+        };
+        if marks.as_ref().is_some_and(|marks| marks.len() != self.mark_count) {
+            return Err(VolasError::Memory("checkpoint marks exceed the directive plan".into()));
+        }
+        storage.check(self.rows, self.peak_bytes())?;
+        let mut rows = Vec::new();
+        if let Some(marks) = marks {
+            rows = storage.alloc_vec(self.mark_count, 0)?;
+            rows.extend(marks);
+        }
+        Ok(AdmittedDirective { marks: rows, capture: self.capture, storage })
+    }
+
     pub(crate) fn execution(df: Frame<'_>, node: &Ast, rows: usize, mode: ExecMode) -> Result<AdmittedWorkspace> {
         Self::execution_with_resident(df, node, rows, mode, 0)
     }
@@ -202,9 +226,11 @@ impl DirectiveExecPlan {
     pub(crate) fn execution_with_resident(
         df: Frame<'_>, node: &Ast, rows: usize, mode: ExecMode, resident: u128,
     ) -> Result<AdmittedWorkspace> {
-        Self::prepare(Some(df), node, rows, mode, AnchorPlan::default(), resident)
-            .admit(&mut MemoryBudget::host_default(), None::<std::iter::Empty<usize>>)
-            .map(|plan| plan.storage)
+        let plan = Self::prepare(Some(df), node, rows, mode, AnchorPlan::default(), resident);
+        let (layout, slot) = plan.layout(plan.transient);
+        let (admitted, workspace) = layout.admit_with_conditional_workspace(&mut MemoryBudget::host_default(), slot)?;
+        admitted.finish();
+        Ok(workspace)
     }
 
     pub(super) fn resume_storage(df: Frame<'_>, node: &Ast, rows: usize, carried_words: usize) -> Result<AdmittedWorkspace> {
@@ -234,23 +260,110 @@ impl DirectiveExecPlan {
     }
 
     pub(super) fn resume_storage_in(df: Frame<'_>, node: &Ast, rows: usize, carried_words: usize, live_bytes: u128) -> Result<AdmittedWorkspace> {
-        // A sliced frame can retain a longer ring than the rows it can read.
-        // Account for the retained state and the buffers that advance it.
-        // When the saved tail cannot be read in place, resume owns a row map,
-        // one copied operand per input and a result before scattering it.
-        let slots = match node.continuation() {
-            Continuation::Own(cmd) => cmd.args.spec.series.len(),
-            Continuation::Chain(chain) => chain.nodes.iter().map(|child| match child.continuation() {
-                Continuation::Own(cmd) => cmd.args.spec.series.len(),
-                _ => 0,
-            }).max().unwrap_or(0),
-            Continuation::None => 0,
-        };
-        let gathered = rows as u128 * (size_of::<usize>() + (slots + 1) * size_of::<f64>()) as u128;
-        let retained = (carried_words as u128).saturating_mul(24).saturating_add(live_bytes).saturating_add(gathered);
+        let retained = (carried_words as u128).saturating_mul(24).saturating_add(live_bytes);
         Self::prepare(Some(df), node, rows, ExecMode::WithStates, AnchorPlan::default(), retained)
             .admit(&mut MemoryBudget::host_default(), None::<std::iter::Empty<usize>>)
             .map(|plan| plan.storage)
+    }
+
+    pub(super) fn resume_own_in(
+        df: Frame<'_>, node: &Ast, state: &[f64], rows: std::ops::Range<usize>, budget: &mut MemoryBudget,
+    ) -> Result<AdmittedWorkspace> {
+        let start = match node.continuation() {
+            Continuation::Own(cmd) => super::window_start(node, cmd, rows.start),
+            _ => unreachable!("an owned continuation"),
+        };
+        let bytes = Self::resume_own_bytes(df, node, state, rows.clone(), start);
+        Self::admit_resume(rows.end - start, bytes, budget)
+    }
+
+    fn resume_own_bytes(
+        df: Frame<'_>, node: &Ast, state: &[f64], rows: std::ops::Range<usize>, start: usize,
+    ) -> u128 {
+        let Continuation::Own(cmd) = node.continuation() else { unreachable!("an owned continuation") };
+        let working = rows.end - start;
+        let added = rows.len() as u128 * size_of::<f64>() as u128;
+        let recursive = super::recursive(cmd);
+        let saved = size_of_val(state) as u128;
+        let prior = super::state::Node::read(state);
+        let unseeded = recursive && prior.as_ref().is_some_and(|node| node.kernel.is_empty());
+        let retained = prior.as_ref().map_or(0, super::state::Node::retained_rows);
+        let gather = super::workset::resume_gather(
+            df, cmd, start, rows.start, rows.end, retained, recursive || rows.start >= node.resume_rows(), unseeded,
+        );
+        let bound = super::bound(cmd);
+        let kernel = prior.as_ref().map_or(0, |node| node.kernel.len());
+        let width = if unseeded && retained.saturating_add(working) <= crate::lookback::lookback(node) {
+            kernel
+        } else {
+            super::anchor_plan::kernel_max_len(&bound).unwrap_or(0)
+        };
+        let next = saved.saturating_add(width.saturating_sub(kernel) as u128 * 8);
+        let stage_bytes = if unseeded && super::recurrence::codec(bound.name, bound.sub, bound.args).is_none() {
+            let rows = working.saturating_add(retained);
+            let (peak, output) = command_bytes(Some(df), cmd);
+            peak.saturating_sub(output).saturating_mul(rows as u128)
+                + indicator_scratch(Some(df), node.node(), rows, df.origin(), ExecMode::WithStates)
+        } else if cmd.name == "mavp" {
+            super::mavp::Mavp::new(&cmd.args.values).warm_replay_rows(prior.as_ref().map_or(&[], |node| node.kernel), working)
+                .map_or(0, |joined| (2 * joined as u128 + added / 8) * 8)
+        } else {
+            0
+        };
+        let input = command_input_bytes(Some(df), cmd).0.saturating_mul(working as u128);
+        let stage_kernel = (width as u128 * 8).max(kernel as u128 * 8);
+        let step = if !recursive && super::resume_of(cmd) == crate::spec::Resume::Step { 2 * stage_kernel } else { stage_kernel };
+        let frame = added + next + stage_kernel;
+        let peak = match gather {
+            Some(gather) => {
+                let mapped = gather.map + gather.values;
+                let kernel = gather.operands + mapped + step + stage_bytes + if unseeded { next } else { 0 };
+                let scatter = added + mapped + if unseeded { next } else { stage_kernel };
+                kernel.max(scatter).max(frame)
+            }
+            None => (added + step + stage_bytes).max(frame),
+        };
+        input + saved + peak
+    }
+
+    fn admit_resume(rows: usize, bytes: u128, budget: &mut MemoryBudget) -> Result<AdmittedWorkspace> {
+        let mut plan = MaterializationPlan::new("directive continuation", rows);
+        let slot = plan.push_workspace(0, bytes);
+        let (plan, workspace) = plan.admit_with_conditional_workspace(budget, slot)?;
+        plan.finish();
+        Ok(workspace)
+    }
+
+    pub(super) fn resume_chain_in(
+        df: Frame<'_>, node: &Ast, state: &[f64], rows: std::ops::Range<usize>, budget: &mut MemoryBudget,
+    ) -> Result<AdmittedWorkspace> {
+        let Continuation::Chain(chain) = node.continuation() else { unreachable!("a chained continuation") };
+        let span = super::state::chain_span(state).unwrap_or(0);
+        let held = rows.start.min(span);
+        let working = held + rows.len();
+        let working_bytes = working as u128 * 8;
+        let added = rows.len() as u128 * 8;
+        let mut slice = MaterializationPlan::new("directive continuation inputs", working);
+        df.plan_owned_slice(rows.start - held, rows.end, &mut slice);
+        let mut live = slice.peak_bytes() + size_of_val(state) as u128
+            + chain.nodes.len() as u128 * size_of::<volas_core::Column>() as u128;
+        let next = size_of_val(state) as u128
+            + (chain.span.saturating_sub(span) as u128) * (chain.nodes.len() as u128) * 8;
+        let mut peak = live;
+        let mut at = 1;
+        for own in &chain.nodes {
+            let Some((saved, _)) = super::state::chain_node(state, &mut at, span) else { break; };
+            let Continuation::Own(cmd) = own.continuation() else { break; };
+            let start = (rows.start - held) + super::window_start(own, cmd, held);
+            let run = Self::resume_own_bytes(df, own, saved, rows.clone(), start)
+                .saturating_sub(size_of_val(saved) as u128);
+            let handoff = added + working_bytes + size_of_val(saved) as u128;
+            peak = peak.max(live + next + run.max(handoff));
+            live += working_bytes;
+        }
+        let (top, _) = node_bytes(Some(df), &chain.top);
+        peak = peak.max(live + next + top * working as u128);
+        Self::admit_resume(working, peak, budget)
     }
 
 }
@@ -309,8 +422,16 @@ fn indicator_scratch(df: Option<Frame<'_>>, node: &BoundNode, rows: usize, origi
     let recurse = |node: &BoundNode| indicator_scratch(df, node, rows, origin, mode);
     let own = |cmd: &Command<Bound>| {
         let capture = !matches!(mode, ExecMode::Stateless);
+        let warm_output = if capture && super::workset::uses_recovery_window(&cmd.name)
+            && rows >= cmd.args.spec.window_resume_reach(&cmd.args)
+            && rows < crate::lookback::warm_span(cmd.args.spec.lookback_of(&cmd.args)).saturating_add(2)
+        {
+            rows as u128 * 8
+        } else {
+            0
+        };
         if let Some(layout) = super::workset::kernel_workset(&cmd.name, cmd.sub.as_deref(), &cmd.args.values, rows, capture) {
-            return layout.peak_bytes.saturating_sub(layout.retained_bytes);
+            return warm_output.saturating_add(layout.peak_bytes.saturating_sub(layout.retained_bytes));
         }
         // The optional booleans and the byte validity scratch coexist with the
         // boolean column while the binding packs the final validity bitmap.
@@ -322,16 +443,13 @@ fn indicator_scratch(df: Option<Frame<'_>>, node: &BoundNode, rows: usize, origi
         let candle = if matches!((cmd.name.as_str(), cmd.sub.as_deref()), ("style", Some("doji"))) {
             rows as u128 * size_of::<f64>() as u128
         } else { 0 };
-        let composite = if !capture && super::window::has_finite_difference(&cmd.name, cmd.sub.as_deref(), &cmd.args.values) {
-            0
-        } else {
-            super::window::composite_scratch(&cmd.name, cmd.sub.as_deref(), &cmd.args.values, rows, origin)
-        };
+        let composite = super::window::composite_scratch(&cmd.name, cmd.sub.as_deref(), &cmd.args.values, rows, origin);
         composite
             .max(super::workset::window_scratch(df, cmd, rows))
             .max(super::workset::trima_scratch(df, cmd, rows, !matches!(mode, ExecMode::Stateless)))
             .max(bool_scratch)
             .max(candle)
+            .max(warm_output)
     };
     match node {
         Node::Unary { operand, .. } => recurse(operand),
@@ -408,7 +526,7 @@ fn node_bytes(df: Option<Frame<'_>>, node: &BoundNode) -> (u128, u128) {
     }
 }
 
-fn command_bytes(df: Option<Frame<'_>>, cmd: &Command<Bound>) -> (u128, u128) {
+fn command_input_bytes(df: Option<Frame<'_>>, cmd: &Command<Bound>) -> (u128, u128) {
     let mut kept = 0u128;
     let mut peak = 0u128;
     for (slot, default) in cmd.args.spec.series.iter().enumerate() {
@@ -422,7 +540,15 @@ fn command_bytes(df: Option<Frame<'_>>, cmd: &Command<Bound>) -> (u128, u128) {
         peak = peak.max(kept.saturating_add(eval_peak));
         kept = kept.saturating_add(retained);
     }
+    (peak, kept)
+}
+
+fn command_bytes(df: Option<Frame<'_>>, cmd: &Command<Bound>) -> (u128, u128) {
+    let (peak, kept) = command_input_bytes(df, cmd);
     let out = command_output_bytes(cmd);
+    if super::window::has_finite_difference(&cmd.name, cmd.sub.as_deref(), &cmd.args.values) {
+        return (peak.max(kept.saturating_add(out)), out);
+    }
     let recursive = cmd.args.spec.history(&cmd.args) == crate::spec::History::Recursive;
     let extra = match cmd.name.as_str() {
         // The selection table and one stage output coexist with the final values.

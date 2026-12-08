@@ -381,7 +381,7 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         }
         ("midpoint", None) => line(const { &[p_req()] }, &["close"]).lookback(|a| m1(n(a, 0))),
         ("midprice", None) => line(const { &[p_req()] }, &["high", "low"]).lookback(|a| m1(n(a, 0))),
-        ("willr", None) => line(const { &[p_req()] }, &["high", "low", "close"]).lookback(|a| m1(n(a, 0))),
+        ("willr", None) => line(const { &[p_req()] }, &["high", "low", "close"]).step().lookback(|a| m1(n(a, 0))),
         ("cmo", None) => line(const { &[p_req()] }, &["close"]).recursive().step().lookback(|a| n(a, 0)),
         // cci: window >= 2 — at 1 the numerator (TP - SMA(TP,1)) is identically zero, a
         // constant no-signal column.

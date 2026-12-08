@@ -1,0 +1,88 @@
+#![cfg(debug_assertions)]
+
+use std::sync::Arc;
+
+use volas_core::{Column, DataFrame, MemoryBudget};
+use volas_directive::exec::{
+    execute, execute_resume, execute_with_states, initial_state, measure_projection_reads,
+};
+use volas_directive::frame_runtime::{advance_cached, PreparedCache};
+use volas_directive::{Ast, parse};
+
+const NAME: &str = "signal";
+
+fn prices(values: &[f64]) -> DataFrame {
+    DataFrame::new(vec!["close".into()], vec![Column::f64(values.to_vec())], None).unwrap()
+}
+
+fn bits(values: &[f64]) -> Vec<u64> {
+    values.iter().map(|value| value.to_bits()).collect()
+}
+
+// The numerator is the integer sum of the exact SMA(1) - SMA(3) numerator
+// under the TRIMA weights. These input integers and their products fit i64.
+fn reference(data: &[f64], row: usize, period: usize) -> f64 {
+    if row < period + 1 { return f64::NAN; }
+    let inner = period.div_ceil(2);
+    let outer = period - inner + 1;
+    let mut numerator = 0i64;
+    for (lag, i) in (row + 1 - period..=row).rev().enumerate() {
+        let weight = (lag + 1).min(inner).min(outer).min(period - lag);
+        let difference = 2 * data[i] as i64 - data[i - 1] as i64 - data[i - 2] as i64;
+        numerator += weight as i64 * difference;
+    }
+    numerator as f64 / (3 * inner * outer) as f64
+}
+
+#[test]
+fn trima_signal_preserves_bits_with_linear_window_work() {
+    const ROWS: usize = 5000;
+    const CUT: usize = 1200;
+    const PERIOD: usize = 500;
+    const LIMIT: usize = 40_000;
+    let data: Vec<_> = (0..ROWS).map(|i| 100.0 + ((i * 29 + i / 7) % 83) as f64).collect();
+    let node: Arc<Ast> = Arc::new(parse("macdext.signal:1,0,3,0,500,5").unwrap().as_ref().clone());
+    let frame = prices(&data);
+    let expected: Vec<_> = (0..ROWS).map(|row| reference(&data, row, PERIOD)).collect();
+
+    let (batch, reads) = measure_projection_reads(|| execute(&frame, &node).unwrap());
+    assert!((ROWS..=LIMIT).contains(&reads), "batch read {reads} prices");
+    assert_eq!(bits(batch.as_f64().unwrap()), bits(&expected));
+
+    let ((captured, after, before), reads) = measure_projection_reads(|| execute_with_states(&frame, &node).unwrap());
+    assert!((ROWS..=LIMIT).contains(&reads), "capture read {reads} prices");
+    assert_eq!(bits(captured.as_f64().unwrap()), bits(&expected));
+
+    // The previous checkpoint is obtained independently of the measured resume.
+    let seed = initial_state(&frame, &node, CUT).unwrap().unwrap();
+    let ((resumed, state), reads) = measure_projection_reads(|| {
+        execute_resume(&frame, &node, &seed, CUT, ROWS, 0).unwrap().unwrap()
+    });
+    assert!((ROWS - CUT..=LIMIT).contains(&reads), "block resume read {reads} prices");
+    assert_eq!(bits(resumed.as_f64().unwrap()), bits(&expected[CUT..]));
+    assert_eq!(bits(&state), bits(after.as_deref().unwrap()));
+
+    let mut cached = prices(&data[..CUT]);
+    PreparedCache::prepare(&cached, &node, NAME, 0).unwrap().publish(&mut cached).unwrap();
+    let (_, reads) = measure_projection_reads(|| {
+        for (row, &value) in data.iter().enumerate().skip(CUT) {
+            cached.append(&prices(&[value])).unwrap();
+            let actual = advance_cached(&mut cached, NAME, &node, (row, 0), None).unwrap().unwrap();
+            assert_eq!(actual.to_bits(), expected[row].to_bits(), "row {row}");
+        }
+    });
+    assert!((ROWS - CUT..=LIMIT).contains(&reads), "scalar resume read {reads} prices");
+    let (_, endpoints) = cached.computed_tail(NAME, ROWS - 2).unwrap();
+    let current = endpoints.map(|state| state.map(|state| {
+        bits(state.snapshot(0, &mut MemoryBudget::host_default()).unwrap().as_ref())
+    }));
+    assert_eq!(current, [after, before].map(|state| state.as_deref().map(bits)));
+
+    let replacement = data[ROWS - 1] + 1.0;
+    cached.replace_last_row(&prices(&[replacement]), 0).unwrap();
+    let mut replaced = data.clone();
+    replaced[ROWS - 1] = replacement;
+    let (result, reads) = measure_projection_reads(|| advance_cached(&mut cached, NAME, &node, (ROWS - 1, 0), None));
+    assert_eq!(result.unwrap().unwrap().to_bits(), reference(&replaced, ROWS - 1, PERIOD).to_bits());
+    assert!((1..=8).contains(&reads), "replacement read {reads} prices");
+}
