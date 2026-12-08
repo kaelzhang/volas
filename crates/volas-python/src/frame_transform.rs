@@ -223,22 +223,22 @@ impl PyDataFrame {
         let limit = limit.map(|l| non_negative("limit", l)).transpose()?;
         // the fill is read once, whatever the data: a value that is no fill raises even
         // on a frame without holes
-        let fill = FillScalar::of_frame(value)?;
-        if limit == Some(0) {
+        let Some(fill) = FillScalar::of_frame(value)?.filter(|_| limit != Some(0)) else {
             return cells(&view, view.columns().to_vec());
-        }
+        };
         let keep = volas_core::column::selection::Keep::ValidOrBeyondLimit { limit };
         let total_bytes = sum_column_bytes_checked(view.columns(), |c| {
             if !c.has_missing() {
                 return Ok(0);
             }
-            crate::series_support::select_output_bytes(c, fill.as_ref(), keep.predicate(c))
+            crate::series_support::select_output_bytes(c, Some(&fill), keep.predicate(c))
         })?;
         volas_core::admit_bytes(view.height(), total_bytes, "filled frame bytes").map_err(pyerr)?;
         let cols = view.columns().iter().map(|c| {
-            match &fill {
-                Some(fill) if c.has_missing() => fill.apply_keep(c, keep),
-                _ => Ok(c.clone()),
+            if c.has_missing() {
+                fill.apply_keep(c, keep)
+            } else {
+                Ok(c.clone())
             }
         }).collect::<PyResult<Vec<_>>>()?;
         cells(&view, cols)
