@@ -47,7 +47,7 @@ def test_to_csv_keeps_float_decimal_point():
 
 
 def test_to_csv_na_rep_for_nan():
-    assert _df([1.0, nan]).to_csv(index=False, na_rep="NA") == "a\n1.0\nNA\n"
+    assert _df([1.0, None, nan]).to_csv(index=False, na_rep="NA") == "a\n1.0\nNA\nNaN\n"
 
 
 @pytest.mark.parametrize(

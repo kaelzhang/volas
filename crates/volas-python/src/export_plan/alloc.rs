@@ -113,8 +113,8 @@ impl Build {
     /// Run `construct`, a constructor outside volas (pandas, pyarrow) that
     /// itself allocates the listed `slots`, in the order the plan lists them:
     /// buffers the export prices but does not build.
-    pub(crate) fn constructed<T>(&mut self, slots: &[Buffer], construct: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
-        for &slot in slots {
+    pub(crate) fn constructed<T>(&mut self, slots: impl IntoIterator<Item = Buffer>, construct: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
+        for slot in slots {
             self.take(slot)?;
         }
         construct()

@@ -1,8 +1,8 @@
 //! Compression and bounded-word reads for sliding [`WideSum`] expansions.
 
 use super::{
-    Wide, WideExpansion, WideSum, expansion_power, grow_product, grow_wide, grow_wide_prefix, normalized_wide_words,
-    product_words, try_normalized_wide_words, try_quotient_at_midpoint, try_quotient_estimate,
+    Wide, WideExpansion, WideSum, divide_partials, expansion_power, grow_product, grow_wide, grow_wide_prefix,
+    normalized_wide_words, product_words, try_normalized_wide_words,
 };
 use crate::ieee::{shift_wide_exp, two_sum};
 use crate::partials::{Partials, ordinary};
@@ -226,9 +226,9 @@ impl WideExpansion<'_> {
             let anchor = terms[n - 3].power.min(top.power - 120) - 60;
             let sticky = Wide::new(1.0_f64.copysign(tail.significand), anchor);
             let compact = [sticky, terms[n - 3], terms[n - 2], terms[n - 1]];
-            return divide_slices(&compact, &[divisor], self.budget());
+            return divide_partials(&compact, &[divisor], self.budget());
         }
-        divide_slices(terms, &[divisor], self.budget())
+        divide_partials(terms, &[divisor], self.budget())
     }
 
     /// Divide by a positive exact expansion, compressing copies only if needed.
@@ -242,7 +242,7 @@ impl WideExpansion<'_> {
         } else {
             &divisor.0
         };
-        if div_terms.last().is_none_or(|word| word.significand <= 0.0) {
+        if div_terms.last().is_none_or(|word| !word.is_finite() || word.significand <= 0.0) {
             return Ok(None);
         }
         let num_buf;
@@ -255,7 +255,7 @@ impl WideExpansion<'_> {
         if num_terms.is_empty() {
             return Ok(Some(0.0));
         }
-        Ok(Some(divide_slices(num_terms, div_terms, self.budget())?))
+        Ok(Some(divide_partials(num_terms, div_terms, self.budget())?))
     }
 
     #[cold]
@@ -430,16 +430,6 @@ fn compressed_copy<'a>(
 pub(super) fn is_strictly_nonoverlapping(terms: &[Wide]) -> bool {
     terms.iter().all(|w| !w.is_zero())
         && terms.windows(2).all(|w| w[1].power.saturating_sub(w[0].power) >= 53)
-}
-
-#[cold]
-fn divide_slices(
-    terms: &[Wide], divisor: &[Wide], budget: Option<&SpillBudget>,
-) -> Result<f64, SpillExhausted> {
-    let top = terms[terms.len() - 1];
-    let estimate = try_quotient_estimate(terms, top.power, divisor, budget)?;
-    let mut residual = Partials::new(budget);
-    try_quotient_at_midpoint(terms, divisor, estimate, &mut residual)
 }
 
 fn top_slice(terms: &[Wide]) -> (&[Wide], Option<i64>) {

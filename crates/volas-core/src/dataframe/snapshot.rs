@@ -153,7 +153,7 @@ impl DataFrame {
                     checkpoint: self.computed_checkpoint_ref(name).map(|point| {
                         let mut snapshot = point.copy_in(&mut workspace)?;
                         if snapshot.binding().covered.end < self.origin + self.height {
-                            snapshot.set_phase(CheckpointPhase::Closed);
+                            snapshot.set_phase(CheckpointPhase::Closed)?;
                         }
                         Ok::<_, VolasError>(snapshot)
                     }).transpose()?,
@@ -343,23 +343,22 @@ impl DataFrame {
         // A restored cache changes which columns a fold layout may write.
         if !computed.is_empty() { Arc::make_mut(&mut self.names); }
         let mut restored = crate::seeded_hash::SeededHashMap::with_capacity_and_hasher(computed.len(), Default::default());
+        let lead_start = (lead_rows > 0).then_some(origin - lead_rows);
         for (column, (directive, reach)) in computed.into_iter().zip(bound) {
             let ComputedContinuation { name, options, binding_key, valid_rows, since, first_present, state, state_before_last, checkpoint, lost } = column;
-            let state_at = state.as_ref().map_or(0, |record| record.binding.covered.end - 1);
             let mut state_bindings = [None, None];
             let mut records = [state, state_before_last].into_iter();
             let [state, before] = std::array::from_fn(|index| {
-                records.next().flatten().map(|mut record| {
-                    if record.binding.covered.end < held_end {
-                        record.binding.phase = CheckpointPhase::Closed;
-                    }
+                records.next().flatten().map(|record| {
                     state_bindings[index] = Some(record.binding);
                     record.words
                 })
             });
             let [state, state_before_last] = StateBuffer::word_pair([state, before], 0)?;
+            let state_bindings = super::state_binding::own_state_proofs(state_bindings)?;
+            let checkpoint_raw_rows = checkpoint.as_ref().map_or(0, |point| point.raw_rows_in_lead(lead_start));
             let checkpoint = checkpoint.map(|mut point| {
-                if point.binding().covered.end < held_end { point.set_phase(CheckpointPhase::Closed); }
+                if point.binding().covered.end < held_end { point.set_phase(CheckpointPhase::Closed)?; }
                 CheckpointRef::try_from(point)
             }).transpose()?;
             restored.insert(
@@ -374,8 +373,8 @@ impl DataFrame {
                     state,
                     state_before_last,
                     since,
-                    state_at,
                     checkpoint,
+                    checkpoint_raw_rows,
                     pending: None,
                     anchors: Anchors::default(),
                     lost,
@@ -424,7 +423,7 @@ pub(super) mod tests {
         let meta = &df.computed["m"];
         let states = StateBuffer::word_pair([Some(vec![1.0, 2.0]), Some(vec![0.5])], 0).unwrap();
         let bindings = df.endpoint_bindings(&meta.binding_key, meta.options, meta.since, 8, &states).unwrap();
-        df.computed.get_mut("m").unwrap().attach_endpoints(0, states, bindings);
+        df.computed.get_mut("m").unwrap().attach_endpoints(states, super::super::state_binding::own_state_proofs(bindings).unwrap());
         df.rows(4, 8, &NoReplay).unwrap()
     }
 
@@ -961,7 +960,7 @@ pub(super) mod tests {
         // Direct unheld_lead_bytes boundary cases: zero rows, held data columns, empty zero-column frame.
         assert_eq!(Continuation::unheld_lead_bytes(0, true, [crate::DType::F64], []), 0);
         assert_eq!(Continuation::unheld_lead_bytes(10, true, [], []), 0);
-        assert_eq!(Continuation::unheld_lead_bytes(10, false, [], []), 80);
-        assert_eq!(Continuation::unheld_lead_bytes(10, false, [], [crate::DType::F64, crate::DType::I64]), 168);
+        assert_eq!(Continuation::unheld_lead_bytes(10, false, [], []), 88);
+        assert_eq!(Continuation::unheld_lead_bytes(10, false, [], [crate::DType::F64, crate::DType::I64]), 176);
     }
 }

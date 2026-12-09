@@ -8,7 +8,7 @@ use volas_core::{Column, ColumnIdentity, DType, UnaryOp};
 
 #[allow(unused_imports)]
 use crate::*;
-use crate::series_transform::ReplacedCells;
+use crate::series_transform::{replacement_key, ReplacedCells};
 
 /// Sum per-column output bytes with a 4-slot stack cache keyed on
 /// `ColumnIdentity`, propagating any per-column validation error.
@@ -77,11 +77,11 @@ impl PyDataFrame {
             .iter()
             .map(|c| replaced.matched(c.dtype()))
             .collect::<PyResult<Vec<_>>>()?;
-        let keys: Vec<_> = olds.iter().map(|old| old.as_ref().map(|o| cell_key(o, 0))).collect();
+        let keys: Vec<_> = olds.iter().map(|old| old.as_ref().map(|o| replacement_key(o, 0))).collect();
         let cols = df
             .replace_cells(|pos, col| {
                 let key = &keys[pos];
-                col.plan_replace(move |i| key.as_ref().is_some_and(|k| cell_key(col, i) == *k), || replaced.written(col.dtype()))
+                col.plan_replace(move |i| key.as_ref().is_some_and(|k| replacement_key(col, i) == *k), || replaced.written(col.dtype()))
             })
             .map_err(pyerr)??;
         cells(df, cols)
@@ -306,6 +306,7 @@ impl PyDataFrame {
     // column, pandas df.cumsum() etc.). cumulatives / abs / clip keep dtype;
     // diff / shift / rank are always float. -------------------------------------
 
+    /// Compute the running sum.
     #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
     pub(crate) fn cumsum(
         &self,
@@ -317,6 +318,7 @@ impl PyDataFrame {
         self.cumulative(volas_core::Reduction::Sum, options)
     }
 
+    /// Compute the running product.
     #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
     pub(crate) fn cumprod(
         &self,
@@ -328,6 +330,7 @@ impl PyDataFrame {
         self.cumulative(volas_core::Reduction::Prod, options)
     }
 
+    /// Compute the running minimum.
     #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
     pub(crate) fn cummin(
         &self,
@@ -339,6 +342,7 @@ impl PyDataFrame {
         self.cumulative(volas_core::Reduction::Min, options)
     }
 
+    /// Compute the running maximum.
     #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
     pub(crate) fn cummax(
         &self,
@@ -447,8 +451,25 @@ impl PyDataFrame {
     fn cumulative(
         &self, operation: volas_core::Reduction, options: volas_core::ReductionOptions,
     ) -> PyResult<PyDataFrame> {
+        use volas_core::{ColumnOp, ColumnOpPlan, Reduction};
+
         let df = self.data_view()?;
         let mut budget = volas_core::MemoryBudget::host_default();
+        let role = "cumulative frame values";
+        let plan = match operation {
+            Reduction::Sum | Reduction::Prod => {
+                let op = if operation == Reduction::Sum { UnaryOp::CumSum } else { UnaryOp::CumProd };
+                Some(ColumnOpPlan::for_columns(df.columns(), ColumnOp::Unary(op), role))
+            }
+            Reduction::Min | Reduction::Max => Some(ColumnOpPlan::for_cumulative_extremes(
+                df.columns(), operation == Reduction::Max, options, &budget, role,
+            ).map_err(pyerr)?),
+            _ => None,
+        };
+        if let Some(plan) = plan {
+            // The per-column reduction still admits its own mask and scratch.
+            budget.check_transient(df.height(), plan.persistent_bytes(), role).map_err(pyerr)?;
+        }
         let cols = df.columns().iter().map(|col| {
             crate::reduction::cumulative(col, operation, options, &mut budget)
         }).collect::<PyResult<Vec<_>>>()?;

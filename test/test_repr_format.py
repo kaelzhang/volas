@@ -35,7 +35,8 @@ DF_CASES = {
         lambda: vdf({"a": [1.5, 2.25, 3.125], "b": [0.1 + 0.2, 1.0, 100.0]}),
         "       a      b\n0  1.500    0.3\n1  2.250    1.0\n2  3.125  100.0",
     ),
-    "nan": (lambda: vdf({"a": [1.0, nan, 3.0]}), "     a\n0  1.0\n1 <NA>\n2  3.0"),
+    "na": (lambda: vdf({"a": [1.0, volas.NA, 3.0]}), "     a\n0  1.0\n1 <NA>\n2  3.0"),
+    "nan": (lambda: vdf({"a": [1.0, nan, 3.0]}), "     a\n0  1.0\n1  NaN\n2  3.0"),
     "negative": (lambda: vdf({"x": [1.0, -1.0]}), "     x\n0  1.0\n1 -1.0"),
     "negative_int": (lambda: vdf({"x": [1, -20, 3]}), "    x\n0   1\n1 -20\n2   3"),
     "bool_col": (
@@ -78,7 +79,7 @@ def test_dataframe_repr_and_str(name):
 # --- DataFrame.to_string (params) --------------------------------------------
 
 def _df():
-    return vdf({"open": [1.0, 2.0, 3.0], "close": [4.5, 5.0, nan]})
+    return vdf({"open": [1.0, 2.0, 3.0], "close": [4.5, 5.0, volas.NA]})
 
 
 TO_STRING_CASES = {
@@ -102,6 +103,11 @@ TO_STRING_CASES = {
 def test_dataframe_to_string(name):
     kwargs, expected = TO_STRING_CASES[name]
     assert _df().to_string(**kwargs) == expected
+
+
+def test_to_string_na_rep_only_formats_true_na():
+    frame = vdf({"x": [1., volas.NA, nan]})
+    assert frame.to_string(na_rep="-") == "     x\n0  1.0\n1    -\n2  NaN"
 
 
 def test_to_string_default_is_not_truncated():
@@ -227,8 +233,10 @@ def test_row_uniform_float64_negative_zero_matches_column_formatting():
     row_neg = volas.DataFrame({"a": [-0.0], "b": [-1.0]}).iloc[0]
     assert repr(row_neg) == "a   -0.0\nb   -1.0\nName: 0"
 
-    row_nan = volas.DataFrame({"a": [-0.0], "b": [float("nan")]}).iloc[0]
-    assert repr(row_nan) == "a   -0.0\nb   <NA>\nName: 0"
+    row_na = volas.DataFrame({"a": [-0.0], "b": [volas.NA]}).iloc[0]
+    assert repr(row_na) == "a   -0.0\nb   <NA>\nName: 0"
+    row_nan = volas.DataFrame({"a": [-0.0], "b": [nan]}).iloc[0]
+    assert repr(row_nan) == "a   -0.0\nb    NaN\nName: 0"
 
 
 def test_row_uniform_float32_shares_decimal_places_and_negative_zero_alignment():
@@ -239,8 +247,12 @@ def test_row_uniform_float32_shares_decimal_places_and_negative_zero_alignment()
     row_neg0 = volas.DataFrame({"a": np.array([-0.0], dtype=np.float32), "b": np.array([1.25], dtype=np.float32)}).iloc[0]
     assert repr(row_neg0) == "a   -0.00\nb    1.25\nName: 0"
 
-    row_nan = volas.DataFrame({"a": np.array([np.nan], dtype=np.float32), "b": np.array([1.25], dtype=np.float32)}).iloc[0]
-    assert repr(row_nan) == "a    <NA>\nb    1.25\nName: 0"
+    row_na = volas.DataFrame({"a": np.ma.array([np.nan], dtype=np.float32, mask=[True]),
+                             "b": np.array([1.25], dtype=np.float32)}).iloc[0]
+    assert repr(row_na) == "a    <NA>\nb    1.25\nName: 0"
+    row_nan = volas.DataFrame({"a": np.array([np.nan], dtype=np.float32),
+                              "b": np.array([1.25], dtype=np.float32)}).iloc[0]
+    assert repr(row_nan) == "a     NaN\nb    1.25\nName: 0"
 
     df_f32 = volas.DataFrame({"a": np.array([1.25, 1.0, -0.0], dtype=np.float32)})
     assert repr(df_f32["a"]) == "0    1.25\n1    1.00\n2   -0.00\nName: a, dtype: float32"

@@ -254,6 +254,9 @@ fn money_flow_checked(high: f64, low: f64, close: f64, volume: f64) -> (f64, boo
     let range = high - low;
     let ratio = location / range;
     let flow = ratio * volume;
+    if [high, low, close, volume].iter().any(|value| !value.is_finite()) {
+        return (flow, false);
+    }
     let bound = left.abs().max(right.abs()) * (4.0 * f64::EPSILON);
     let cancellation = location.abs() <= bound && (left != 0.0 || right != 0.0);
     if location == 0.0 && cancellation {

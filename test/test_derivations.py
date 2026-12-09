@@ -517,7 +517,7 @@ def test_empty_frame_row_methods_keep_cached_columns(index, method):
 @pytest.mark.parametrize('method', ['drop', 'nlargest', 'nsmallest', 'dropna'])
 def test_row_methods_selecting_zero_rows_keep_cached_columns(method):
     values = [float('nan'), float('nan')] if method == 'dropna' else [2., 4.]
-    df = DataFrame({'close': values})
+    df = DataFrame({'close': values}, nan_to_na=True)
     df['ma:2']
     args = {'drop': ([0, 1],), 'nlargest': (0, 'close'), 'nsmallest': (0, 'close'), 'dropna': ()}
     got = getattr(df, method)(*args[method])
@@ -575,7 +575,7 @@ def test_a_datetime_index_never_repeats_a_label(minutes):
     with pytest.raises(ValueError, match='duplicate labels'):
         DataFrame.from_pandas(pdf)
     nat = np.array(['NaT', 'NaT', '2024-01-01'], dtype='datetime64[ns]')
-    with pytest.raises(ValueError, match='without NaT'):
+    with pytest.raises(ValueError, match='a missing label has no datetime representation'):
         DataFrame({'close': [1.0, 2.0, 3.0]}, index=nat)
 
 
@@ -674,11 +674,12 @@ def test_a_selection_past_the_anchors_of_an_appended_history_replays_and_keeps_t
 def test_projected_directive_data_shadows_every_expression_operand(spelling):
     df = cached(['atr:14'])
     projected = df[['close', 'atr:14']]
-    values = projected.get_column('atr:14').to_numpy()
+    atr = projected.get_column('atr:14')
+    values = atr.to_numpy()
     np.testing.assert_array_equal(projected[spelling], values)
     np.testing.assert_array_equal(projected.exec(spelling + ' + 0'), values)
     np.testing.assert_array_equal(projected[spelling + ' + 0'], values)
-    oracle = DataFrame({'x': values}).exec('ema:2@x')
+    oracle = DataFrame({'x': atr.to_masked_array()}).exec('ema:2@x')
     np.testing.assert_array_equal(projected['ema:2@(' + spelling + ')'], oracle)
 
 
@@ -868,7 +869,7 @@ def test_timezone_and_continuing_derivations_keep_their_origin_contract():
     assert sliced_dt.iloc[1:].__reduce__()[1][0]['origin'] == 3
     assert sliced_dt.drop(['ma:2@close'], axis=1).__reduce__()[1][0]['origin'] == 2
     assert same(sliced_dt.drop(['ma:2@close'], axis=1).exec('maxindex:2@close'), [np.nan, 3.0, 4.0, 5.0])
-    # Reordered-column boolean mask in where() (new series) and df[mask] = v (in-place).
+    # where() creates a new series from an aligned mask. Mask assignment keeps the origin.
     base_two = DataFrame({'close': _RISING, 'aux': [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]})
     sliced_two = base_two.iloc[2:]
     reordered = DataFrame(
@@ -876,8 +877,11 @@ def test_timezone_and_continuing_derivations_keep_their_origin_contract():
         index=sliced_two.index,
     )
     fresh_two = DataFrame({'close': _RISING[2:], 'aux': [3.0, 4.0, 5.0, 6.0]}, index=sliced_two.index)
+    with pytest.raises(ValueError, match='columns must match the frame in the same order'):
+        sliced_two.where(reordered, 0.0)
+    aligned = reordered[['close', 'aux']]
     _assert_new_series_origin_zero(
-        sliced_two.where(reordered, 0.0), fresh_two.where(reordered, 0.0), 'where_reordered'
+        sliced_two.where(aligned, 0.0), fresh_two.where(aligned, 0.0), 'where_aligned'
     )
     sliced_two[reordered] = 0.0
     assert sliced_two.__reduce__()[1][0]['origin'] == 2

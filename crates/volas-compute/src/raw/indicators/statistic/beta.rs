@@ -259,7 +259,7 @@ fn beta_return<const RECOVER: bool>([prev, current]: [f64; 2]) -> f64 {
 #[cold]
 #[inline(never)]
 fn zero_base_return(current: f64) -> f64 {
-    crate::missing::term(&[current], 0.0)
+    if current.is_finite() { 0.0 } else { f64::NAN }
 }
 
 /// The returns `(rx, ry)` of return `j` (bar `j + 1`).
@@ -307,18 +307,18 @@ fn beta_of_sums(s: &[Csum; 4], (kx, ky): (f64, f64), p: f64, y_peak: f64) -> Opt
 /// Tighten an inconclusive carried bound using only the current window.
 #[cold]
 #[inline(never)]
-fn beta_settle(s: &[Csum; 4], k: (f64, f64), x: &[f64], y: &[f64], j: usize, period: usize) -> f64 {
-    let peak = beta_y_peak(y, k.1, j, period);
-    beta_of_sums(s, k, period as f64, peak).unwrap_or_else(|| beta_recover(x, y, j, period))
+fn beta_settle(
+    s: &[Csum; 4], k: (f64, f64), bar: impl Fn(usize) -> [f64; 2], j: usize, period: usize,
+) -> f64 {
+    let peak = beta_y_peak_at(|i| bar(i)[1], k.1, j, period);
+    beta_of_sums(s, k, period as f64, peak).unwrap_or_else(|| beta_recover_at(bar, j, period))
 }
 
-#[cold]
-#[inline(never)]
-fn beta_y_peak(y: &[f64], ky: f64, j: usize, period: usize) -> f64 {
+fn beta_y_peak_at(y: impl Fn(usize) -> f64, ky: f64, j: usize, period: usize) -> f64 {
     #[cfg(test)]
     volas_numeric::exact::work::count_work((j + 1).min(period));
     ((j + 1).saturating_sub(period)..=j).fold(0.0_f64, |max, i| {
-        let dy = beta_return::<true>([y[i], y[i + 1]]) - ky;
+        let dy = beta_return::<true>([y(i), y(i + 1)]) - ky;
         max.max(dy * dy)
     })
 }
@@ -336,55 +336,58 @@ fn wide_return(prices @ [prev, current]: [f64; 2]) -> Quotient {
 
 #[cold]
 #[inline(never)]
-fn beta_recover(x: &[f64], y: &[f64], j: usize, period: usize) -> f64 {
+fn beta_recover_at(bar: impl Fn(usize) -> [f64; 2], j: usize, period: usize) -> f64 {
     #[cfg(test)]
     volas_numeric::exact::work::count_work(period);
     let rows = j + 1 - period..=j;
-    let returns = |prices: &[f64], i: usize| wide_return([prices[i], prices[i + 1]]);
-    centered_quotient_ratio(rows.map(|i| (returns(x, i), returns(y, i))))
+    centered_quotient_ratio(rows.map(|i| {
+        let [x0, y0] = bar(i);
+        let [x1, y1] = bar(i + 1);
+        (wide_return([x0, x1]), wide_return([y0, y1]))
+    }))
 }
 
 volas_numeric::fma_dispatch! {
 /// One row of [`beta`] over return `j`, resumed from `slide` (add, read, drop).
-fn beta_row(slide: &mut Slide<4>, y_peak: &mut f64, x: &[f64], y: &[f64], period: usize, j: usize) -> f64 {
-    let pos = slide.pos();
-    let k;
-    let window;
-    if anchors_at(pos, period) {
-        k = beta_returns::<true>(x, y, j);
-        (window, *y_peak) = beta_anchor_row(slide, x, y, period, j, k);
-    } else {
-        k = beta_returns::<true>(x, y, shift_row(j, pos, period));
-        let (terms, square) = beta_terms(beta_returns::<true>(x, y, j), k);
-        *y_peak = y_peak.max(square);
-        let incoming = (terms, complete(x, y, j));
-        window = slide.row_shifted(Order::AddReadDrop, period, j, |t| {
-            if t == j { incoming } else {
-                (beta_terms(beta_returns::<true>(x, y, t), k).0, complete(x, y, t))
-            }
-        });
+fn beta_row(slide: &mut Slide<4>, y_peak: &mut f64, bar: impl Fn(usize) -> [f64; 2], period: usize, j: usize,
+    anchor: (usize, bool),
+) -> f64 {
+    let (anchor_row, rebuild) = anchor;
+    let returns = |t| {
+        let [x0, y0] = bar(t);
+        let [x1, y1] = bar(t + 1);
+        (beta_return::<true>([x0, x1]), beta_return::<true>([y0, y1]))
+    };
+    let admits = |t| bar(t).into_iter().chain(bar(t + 1)).all(f64::is_finite);
+    let k = returns(anchor_row);
+    let term = |t| {
+        let (terms, square) = beta_terms(returns(t), k);
+        (terms, square, admits(t))
+    };
+    if rebuild {
+        *slide = Slide::at(slide.pos());
+        *y_peak = 0.0;
+        for t in (j + 1).saturating_sub(period)..j {
+            let (terms, square, valid) = term(t);
+            *y_peak = y_peak.max(square);
+            slide.enter((terms, valid));
+        }
     }
+    let incoming = term(j);
+    *y_peak = y_peak.max(incoming.1);
+    let window = slide.row(Order::AddReadDrop, period, j, |t| {
+        let (terms, _, valid) = if t == j { incoming } else { term(t) };
+        (terms, valid)
+    });
     match window {
         Window::Partial | Window::Bad => f64::NAN,
         Window::Sums(s) => beta_of_sums(&s, k, period as f64, *y_peak)
-            .unwrap_or_else(|| beta_settle(&s, k, x, y, j, period)),
+            .unwrap_or_else(|| beta_settle(&s, k, bar, j, period)),
     }
 }
 }
 
-#[cold]
-#[inline(never)]
-fn beta_anchor_row(slide: &mut Slide<4>, x: &[f64], y: &[f64], period: usize, j: usize, k: (f64, f64)) -> (Window<4>, f64) {
-    let peak = Cell::new(0.0_f64);
-    let window = slide.row_shifted(Order::AddReadDrop, period, j, |t| {
-        let (terms, square) = beta_terms(beta_returns::<true>(x, y, t), k);
-        peak.set(peak.get().max(square));
-        (terms, complete(x, y, t))
-    });
-    (window, peak.get())
-}
-
-const BETA_STATE: usize = Slide::<4>::STATE + 1;
+pub(crate) const BETA_STATE: usize = Slide::<4>::STATE + 1;
 
 /// [`beta`]'s state after the rows of `x` / `y`: the [`Slide`] of its exact sums,
 /// followed by the largest squared y deviation observed under the current anchor.
@@ -419,6 +422,15 @@ pub fn beta_step(
     if x.len() != y.len() || period == 0 || row >= x.len() || next.len() != BETA_STATE || state.len() != next.len() {
         return None;
     }
+    beta_step_at(period, row, 0, |j| [x[j], y[j]], state, next, |j, pos| {
+        (shift_row(j, pos, period), anchors_at(pos, period))
+    })
+}
+
+pub(crate) fn beta_step_at(
+    period: usize, row: usize, first: usize, bar: impl Fn(usize) -> [f64; 2], state: &[f64], next: &mut [f64],
+    anchor: impl FnOnce(usize, usize) -> (usize, bool),
+) -> Option<f64> {
     let (&peak, words) = state.split_last()?;
     if peak.is_nan() || peak < 0.0 {
         return None;
@@ -428,10 +440,19 @@ pub fn beta_step(
         next.copy_from_slice(state);
         return Some(f64::NAN);
     }
-    let mut slide = slide.counting(Order::AddReadDrop, period, row - 1, |t| complete(x, y, t))?;
-    let mut y_peak = peak;
-    let out = beta_row(&mut slide, &mut y_peak, x, y, period, row - 1);
     let (words, tail) = next.split_at_mut(Slide::<4>::STATE);
+    if row == first {
+        // A physical gap ends the preceding run of adjacent prices.
+        Slide::<4>::at(row).write_state(words);
+        tail[0] = 0.0;
+        return Some(f64::NAN);
+    }
+    let j = row - first - 1;
+    let bar = |t| bar(first + t);
+    let mut slide = slide.counting(Order::AddReadDrop, period, j, |t| bar(t).into_iter().chain(bar(t + 1)).all(f64::is_finite))?;
+    let mut y_peak = peak;
+    let shift = anchor(j, slide.pos());
+    let out = beta_row(&mut slide, &mut y_peak, bar, period, j, shift);
     slide.write_state(words);
     tail[0] = y_peak;
     Some(out)

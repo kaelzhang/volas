@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use volas_core::{Column, DataFrame, Derivation, IndexKind, MaterializationPlan, MemoryBudget, Result, RowGroups, Tz, VolasError};
-use crate::fold_plan::{defer_overflow, row_positions, words, FrameFold, GridLabels, ROLE};
+use crate::fold_plan::{defer_overflow, frame_output_floor, row_positions, words, FrameFold, GridLabels, OpenSpare, ROLE};
 use crate::period_aggregate::PeriodPlan;
 
 use crate::agg::AggSpec;
@@ -11,6 +11,9 @@ use crate::open_period::OpenPeriod;
 use crate::RawFineInput;
 use crate::PeriodAggregate;
 use crate::time_frame::TimeFrame;
+
+/// The displayed frame and the state of its optional open period.
+pub type CumulatorParts = (DataFrame, Option<OpenPeriod>, Option<PeriodAggregate>, Option<DataFrame>);
 
 /// A stateful, incremental OHLCV cumulator (the live `cum_append` engine). The
 /// currently-open period's bars are held explicitly as an [`OpenPeriod`] — there is
@@ -94,8 +97,12 @@ impl Cumulator {
         self.spec.check(fine)?;
 
         let mut budget = MemoryBudget::host_default();
-        if self.append_one(fine, &mut budget)? {
-            return Ok(());
+        match self.append_one(fine, &mut budget) {
+            Ok(true) => return Ok(()),
+            // The general fold distinguishes an overflowing open period from
+            // a period that must be finalized before publishing the input.
+            Ok(false) | Err(VolasError::Overflow(_)) => {}
+            Err(error) => return Err(error),
         }
 
         // raw = the still-open period's bars + the incoming bars.
@@ -132,7 +139,7 @@ impl Cumulator {
         // consumes that stored fact instead of rescanning the timeline.
         let runs = PeriodRuns::new(ts, self.tf, tz, &mut budget)?;
         let (closing, open, aggregate) =
-            CumulatePlan::new(&raw, &runs, &self.spec, materializing)?
+            CumulatePlan::new(&raw, &runs, &self.spec, materializing, &budget)?
                 .execute(&mut budget, &self.spec, self.tf, tz)?;
 
         // Commit: one atomic append of the closed rows, then the open period.
@@ -215,7 +222,7 @@ impl Cumulator {
     /// snapshot COW; `from_frame` reserves room for the forming row and live append.
     /// The fourth element is the zero-row raw seed from `from_frame`, if still held.
     /// Errors from the open period retain `last`'s timing.
-    pub fn into_parts(self) -> Result<(DataFrame, Option<OpenPeriod>, Option<PeriodAggregate>, Option<DataFrame>)> {
+    pub fn into_parts(self) -> Result<CumulatorParts> {
         let open_coarse = self.last()?;
         let Self { closed, open, aggregate, empty_seed, .. } = self;
         let frame = match (closed, open_coarse) {
@@ -333,26 +340,40 @@ struct CumulatePlan<'g, 's> {
     open: volas_core::FrameSlicePlan<'s>,
     aggregate: PeriodPlan<'g, 's>,
     source: &'s DataFrame,
-    materializing: bool,
 }
 
 impl<'g, 's> CumulatePlan<'g, 's> {
-    fn new(raw: &'s DataFrame, runs: &'g PeriodRuns, spec: &AggSpec, materializing: bool) -> Result<Self> {
+    fn new(
+        raw: &'s DataFrame, runs: &'g PeriodRuns, spec: &AggSpec, materializing: bool, budget: &MemoryBudget,
+    ) -> Result<Self> {
         let closed = runs.keys.len() - 1;
         let start = runs.starts[closed];
         let mut mat = MaterializationPlan::new(ROLE, closed + raw.height() - start);
         let closing = if closed != 0 {
             let groups = runs.groups(closed, raw.height())?;
-            let (spare, capacity) = if materializing { (closed, (closed * 2).max(4)) } else { (0, closed) };
-            let fold = FrameFold::new(&mut mat, raw, groups, spec, spare, start..raw.height())?;
+            let capacity = if materializing { (closed * 2).max(4) } else { closed };
+            let labels = GridLabels::new(&mut mat, &runs.keys[..closed], capacity);
+            let spare = materializing.then(|| {
+                let open_rows = raw.height() - start;
+                let raw_bytes = frame_output_floor(raw, open_rows, |_, dtype| dtype)
+                    + raw.index().slice_bytes(start, raw.height());
+                OpenSpare {
+                    closed_groups: closed,
+                    rows: closed,
+                    open: start..raw.height(),
+                    coexisting_bytes: raw_bytes + PeriodPlan::output_floor(raw, open_rows, spec),
+                    budget,
+                }
+            });
+            let fold = FrameFold::new(&mut mat, raw, groups, spec, spare)?;
             fold.check()?;
-            Some((fold, GridLabels::new(&mut mat, &runs.keys[..closed], capacity)))
+            Some((fold, labels))
         } else {
             None
         };
         let open = raw.plan_owned_slice(start, raw.height(), &mut mat);
         let aggregate = PeriodPlan::new(&mut mat, raw, &runs.kept[start..], runs.keys[closed..].first_chunk::<1>().unwrap(), spec)?;
-        Ok(Self { mat, closing, open, aggregate, source: raw, materializing })
+        Ok(Self { mat, closing, open, aggregate, source: raw })
     }
 
     fn execute(
@@ -367,11 +388,7 @@ impl<'g, 's> CumulatePlan<'g, 's> {
         };
         let open = OpenPeriod::new(self.open.execute(&mut admitted, name.map(str::to_owned), tz.clone())?)?;
         let aggregate = self.aggregate.execute(&mut admitted, spec, tf, tz, open.last_ts(), &mut budget);
-        let aggregate = if self.materializing {
-            defer_overflow(aggregate)?
-        } else {
-            Some(aggregate?)
-        };
+        let aggregate = defer_overflow(aggregate)?;
         if aggregate.is_some() { admitted.finish(); }
         budget.commit();
         Ok((closing, open, aggregate))
@@ -395,7 +412,7 @@ pub(crate) fn aggregate_period_named(
     let positions = row_positions(period.height(), budget)?;
     let groups = RowGroups::single(&positions, period.height()).map_err(|(_, error)| error)?;
     let mut mat = MaterializationPlan::new(ROLE, 1);
-    let fold = FrameFold::new(&mut mat, period, groups, spec, 0, 0..0)?;
+    let fold = FrameFold::new(&mut mat, period, groups, spec, None)?;
     fold.check()?;
     let labels = GridLabels::new(&mut mat, &key, 1);
     let mut admitted = mat.admit(budget)?;
@@ -427,6 +444,45 @@ mod tests {
     use volas_core::{datetime, Column, Index};
 
     #[test]
+    fn materializing_checks_coexisting_outputs_before_pricing_text() {
+        let spec = AggSpec::new(crate::Agg::Last, []);
+        let keys = [0, 1_000_000_000, 1_000_000_001];
+        let raw = DataFrame::new(
+            vec!["label".into(), "flag".into()],
+            vec![
+                Column::str(vec!["closed".into(), "previous".into(), "open".repeat(64)]),
+                Column::bool(vec![true, false, true]),
+            ],
+            Some(Index::new(None, IndexKind::Datetime(keys.to_vec().into(), Tz::Utc)).unwrap()),
+        ).unwrap();
+        let mut planning = MemoryBudget::host_default();
+        let runs = PeriodRuns::new(&keys, TimeFrame::Sec1, &Tz::Utc, &mut planning).unwrap();
+
+        let columns = (2 * std::mem::size_of::<Column>()) as u128;
+        let closing = columns + 4 * 8 + 4 * 8 + 8;
+        let raw_open = columns + 2 * 8 + 3 * 8 + 2;
+        let endpoints = 2 * (columns + 2 * 8 + 1) + 8
+            + (2 * std::mem::size_of::<(usize, usize, volas_core::CombineOp)>()) as u128;
+        let floor = closing + raw_open + endpoints;
+        let committed = 13;
+        let mut insufficient = MemoryBudget::with_cap(Some((committed + floor - 1) as u64));
+        insufficient.charge_persistent(1, committed, ROLE).unwrap();
+        assert!(matches!(
+            CumulatePlan::new(&raw, &runs, &spec, true, &insufficient),
+            Err(VolasError::Memory(message)) if message.contains(&format!("{} bytes exceed", committed + floor))
+        ));
+        assert_eq!(insufficient.committed(), committed);
+
+        let mut exact_floor = MemoryBudget::with_cap(Some(floor as u64));
+        let plan = CumulatePlan::new(&raw, &runs, &spec, true, &exact_floor).unwrap();
+        assert!(matches!(
+            plan.execute(&mut exact_floor, &spec, TimeFrame::Sec1, &Tz::Utc),
+            Err(VolasError::Memory(message)) if message.contains("memory budget")
+        ));
+        assert_eq!(exact_floor.committed(), 0);
+    }
+
+    #[test]
     fn closing_and_both_open_checkpoints_share_one_budget() {
         let spec = AggSpec::new(crate::Agg::Last, []);
         let keys = [0, 1_000_000_000, 1_000_000_001];
@@ -438,20 +494,20 @@ mod tests {
         let mut planning = MemoryBudget::host_default();
         let runs = PeriodRuns::new(&keys, TimeFrame::Sec1, &Tz::Utc, &mut planning).unwrap();
         let mut measured = MemoryBudget::host_default();
-        CumulatePlan::new(&raw, &runs, &spec, true).unwrap()
+        CumulatePlan::new(&raw, &runs, &spec, true, &measured).unwrap()
             .execute(&mut measured, &spec, TimeFrame::Sec1, &Tz::Utc).unwrap();
         let bytes = measured.committed() as u64;
 
         let mut insufficient = MemoryBudget::with_cap(Some(bytes - 1));
         assert!(matches!(
-            CumulatePlan::new(&raw, &runs, &spec, true).unwrap()
+            CumulatePlan::new(&raw, &runs, &spec, true, &insufficient).unwrap()
                 .execute(&mut insufficient, &spec, TimeFrame::Sec1, &Tz::Utc),
             Err(VolasError::Memory(message)) if message.contains("memory budget")
         ));
         assert_eq!(insufficient.committed(), 0);
 
         let mut exact = MemoryBudget::with_cap(Some(bytes));
-        let (closed, open, aggregate) = CumulatePlan::new(&raw, &runs, &spec, true).unwrap()
+        let (closed, open, aggregate) = CumulatePlan::new(&raw, &runs, &spec, true, &exact).unwrap()
             .execute(&mut exact, &spec, TimeFrame::Sec1, &Tz::Utc).unwrap();
         let values = |frame: &DataFrame, expected: &[&str]| {
             assert_eq!(frame.height(), expected.len());

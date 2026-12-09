@@ -49,7 +49,7 @@ def test_a_missing_mask_of_another_length_is_rejected(dtype):
     values = {'Int64': [1, 2, 3], 'Int32': [1, 2, 3], 'boolean': [True, False, True],
               'string': ['a', 'b', 'c']}[dtype]
     pd_dtype = {'Int64': pd.Int64Dtype(), 'Int32': pd.Int32Dtype(),
-                'boolean': pd.BooleanDtype(), 'string': pd.StringDtype()}[dtype]
+                'boolean': pd.BooleanDtype(), 'string': pd.StringDtype(storage='python')}[dtype]
 
     class FakeSeries:
         def __init__(self, mask):
@@ -118,7 +118,10 @@ def test_assigning_values_converts_losslessly():
         df.iloc[0:2, 2] = np.array([2.5, 1.0])
     assert df['f'].to_list() == [0.0, 0.0] and df['n'].to_list() == [0, 0]
     df.iloc[0:2, 0] = np.array([2**53, 1], dtype='int64')  # exact: stored
-    df.iloc[0:2, 2] = np.array([2.0, np.nan])  # integral -> int, NaN -> NA
+    with pytest.raises(TypeError, match='NaN is not exactly representable as int64'):
+        df.iloc[0:2, 2] = np.array([2.0, np.nan])
+    assert df['n'].to_list() == [0, 0]
+    df.iloc[0:2, 2] = np.ma.array([2.0, np.nan], mask=[False, True])
     assert df['f'].to_list() == [float(2**53), 1.0]
     assert _cells(df['n']) == [2, NA]
 
@@ -182,7 +185,8 @@ def test_bool_and_str_columns_fold_like_the_batch():
                 live.append(fine.iloc[i:i + 1])
         for col in ('f', 's'):
             assert _cells(live[col]) == _cells(batch[col]), (agg, col)
-            assert _cells(batch[col])[0] is NA, (agg, col)  # the period holds a missing value
+        assert _cells(batch['f'])[0] is (agg == 'first')
+        assert _cells(batch['s'])[0] == {'first': 'a', 'last': 'b'}[agg]
         assert _cells(batch['f'])[1] == {'first': True, 'last': False}[agg]
         assert _cells(batch['s'])[1] == {'first': 'c', 'last': 'e'}[agg]
 

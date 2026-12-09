@@ -36,7 +36,7 @@ def test_recursive_mavp_live_state_size_depends_on_selected_periods():
         frame = DataFrame({'close': prices, 'p': periods})
         frame[directive]
         computed, = frame.__reduce__()[1][0]['computed']
-        return len(computed['state'][1]), len(computed['state_before_last'])
+        return tuple(len(computed[field]['words']) for field in ('state', 'state_before_last'))
 
     assert widths(3_000) == widths(10)
 
@@ -51,6 +51,8 @@ def test_recursive_mavp_replays_previously_unselected_periods(kind, missing, nes
     if missing:
         prices[::29] = np.inf
         periods[::31] = np.nan
+        prices = np.ma.array(prices, mask=np.isinf(prices))
+        periods = np.ma.array(periods, mask=np.isnan(periods))
     directive = f'mavp:1,21,{kind}@close,p'
     if nested:
         directive = f'ema:3@(mavp:1,21,{kind}@(ema:4),p)'
@@ -60,7 +62,9 @@ def test_recursive_mavp_replays_previously_unselected_periods(kind, missing, nes
 
     def append(frame, start, end):
         for i in range(start, end):
-            frame.append({'close': prices[i], 'p': periods[i]})
+            price, period = prices[i], periods[i]
+            frame.append({'close': None if np.ma.is_masked(price) else price,
+                          'p': None if np.ma.is_masked(period) else period})
 
     def check(frame, end):
         expected = DataFrame(data(0, end)).exec(directive, dtype='float64')[-len(frame):]

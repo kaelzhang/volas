@@ -68,21 +68,22 @@ fn per_window(
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn present_sums_at<const K: usize>(
-    data: &[f64],
+    data: (usize, impl Fn(usize) -> f64),
     window: usize,
     min_periods: usize,
-    terms: impl Fn(f64) -> [f64; K],
+    (terms, recovery_terms): (impl Fn(f64) -> [f64; K], impl Fn(f64) -> [f64; K]),
     mut read: impl FnMut(usize, &[Csum; K], usize) -> Result<Option<f64>, SpillExhausted>,
     finish: impl FnOnce(usize, &mut Vec<f64>) -> Result<(), SpillExhausted>,
     mut out: Vec<f64>,
     budget: Option<&SpillBudget>,
 ) -> Result<Vec<f64>, SpillExhausted> {
+    let (len, at) = data;
     let rolling = window != usize::MAX;
     let mut sums = [Csum::default(); K];
     let mut count = 0usize;
-    for i in 0..data.len() {
+    for i in 0..len {
         if rolling && i >= window {
-            let x = data[i - window];
+            let x = at(i - window);
             if !crate::missing::is_nan(x) {
                 count -= 1;
                 for (s, t) in sums.iter_mut().zip(terms(x)) {
@@ -90,7 +91,7 @@ fn present_sums_at<const K: usize>(
                 }
             }
         }
-        let x = data[i];
+        let x = at(i);
         if !crate::missing::is_nan(x) {
             count += 1;
             for (s, t) in sums.iter_mut().zip(terms(x)) {
@@ -98,8 +99,8 @@ fn present_sums_at<const K: usize>(
             }
         }
         if !sums.iter().all(Csum::is_exact) {
-            let rows = &data[win_start(i, window)..=i];
-            sums = Csum::try_of_rows(rows.iter().filter(|&&x| !crate::missing::is_nan(x)).map(|&x| terms(x)), budget)?;
+            let rows = (win_start(i, window)..=i).map(&at);
+            sums = Csum::try_of_rows(rows.filter(|&x| !crate::missing::is_nan(x)).map(&recovery_terms), budget)?;
             if !sums.iter().all(Csum::is_exact) {
                 finish(i, &mut out)?;
                 return Ok(out);
@@ -124,10 +125,10 @@ fn sum_into(
     data: &[f64], window: usize, min_periods: usize, out: Vec<f64>, budget: Option<&SpillBudget>,
 ) -> Result<Vec<f64>, SpillExhausted> {
     present_sums_at(
-        data,
+        (data.len(), |row| data[row]),
         window,
         min_periods,
-        |x| [x],
+        (|x| [x], |x| [x]),
         |_, [s], _| Ok(Some(s.value())),
         |start, out| range::finish_sum(data, window, min_periods, start, out, budget),
         out,
@@ -140,10 +141,10 @@ fn mean_into(
     data: &[f64], window: usize, min_periods: usize, out: Vec<f64>, budget: Option<&SpillBudget>,
 ) -> Result<Vec<f64>, SpillExhausted> {
     present_sums_at(
-        data,
+        (data.len(), |row| data[row]),
         window,
         min_periods,
-        |x| [x],
+        (|x| [x], |x| [x]),
         |_, [s], n| {
             let mean = s.mean(n as f64);
             // present rows are finite: only a sum past the f64 range reads non-finite
@@ -227,6 +228,14 @@ fn variance_moment(sums: &[Csum; 3], n: usize, budget: Option<&SpillBudget>) -> 
     try_comoment(n as f64, sum, sum, &sums[1..], budget)
 }
 
+// Exact re-summing calls its iterator from a separately compiled function.
+volas_numeric::fma_dispatch! {
+#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
+fn recovery_square_terms(x: f64) -> [f64; 3] {
+    square_terms(x)
+}
+}
+
 volas_numeric::fma_dispatch! {
 /// The variance with `ddof` degrees of freedom of each window's present values, from
 /// their exact sums `[Σx, Σx²]` ([`square_terms`]): `(n·Σx² − (Σx)²) / (n·(n − ddof))`
@@ -242,15 +251,16 @@ volas_numeric::fma_dispatch! {
 /// of degree `degree` in the data (2 a variance, 1 a standard deviation or error).
 #[allow(clippy::too_many_arguments)]
 fn present_var(
-    data: &[f64], window: usize, min_periods: usize, ddof: usize, degree: u8,
+    data: (usize, impl Fn(usize) -> f64), window: usize, min_periods: usize, ddof: usize, degree: u8,
     read: impl Fn(f64, usize) -> f64, out: Vec<f64>, budget: Option<&SpillBudget>,
 ) -> Result<Vec<f64>, SpillExhausted> {
+    let (len, at) = data;
     let mut run = volas_numeric::window::FlatRun::default();
     present_sums_at(
-        data,
+        (len, &at),
         window,
         min_periods,
-        square_terms,
+        (square_terms, recovery_square_terms),
         |i, sums, n| {
             if n <= ddof {
                 return Ok(Some(f64::NAN));
@@ -261,14 +271,14 @@ fn present_var(
             // Present rows are finite: a moment that is not a trusted number is an
             // overflowed or underflowed sum, or a constant window — never rounding noise.
             if !volas_numeric::ieee::trusted(moment) {
-                if moment.is_finite() && range::is_constant_window(data, window, i, s.0 / nf, &mut run) {
+                if moment.is_finite() && range::is_constant_window(&at, window, i, s.0 / nf, &mut run) {
                     return Ok(Some(read(0.0, n)));
                 }
                 return Ok(None);
             }
             Ok(Some(read(moment / (nf * (n - ddof) as f64), n)))
         },
-        |start, out| range::finish_var(data, window, min_periods, (ddof, degree), start, &read, out, budget),
+        |start, out| range::finish_var((len, &at), window, min_periods, (ddof, degree), start, &read, out, budget),
         out,
         budget,
     )
@@ -440,38 +450,31 @@ fn value_key(x: f64) -> u64 {
 }
 
 fn nunique_into(
-    data: &[f64], window: usize, min_periods: usize, mut out: Vec<f64>, mut counts: HashMap<u64, usize>,
-) -> Vec<f64> {
-    let n = data.len();
-    out.resize(n, f64::NAN);
-    let mut nobs = 0usize;
-    for i in 0..n {
-        if window != usize::MAX && i >= window {
-            let leaving = data[i - window];
-            if !leaving.is_nan() {
-                nobs -= 1;
-                let k = value_key(leaving);
-                let c = counts.get_mut(&k).expect("leaving value was inserted");
-                *c -= 1;
-                if *c == 0 {
-                    counts.remove(&k);
-                }
+    rows: usize, window: usize, forward: usize, get: impl Fn(usize) -> Option<f64>,
+    out: &mut Vec<i64>, mut counts: HashMap<u64, usize>,
+) {
+    let key = |value: f64| if value.is_nan() { f64::NAN.to_bits() } else { value_key(value) };
+    for i in 0..rows {
+        if let Some(leaving) = i.checked_sub(window).and_then(&get) {
+            let k = key(leaving);
+            let c = counts.get_mut(&k).expect("leaving value was inserted");
+            *c -= 1;
+            if *c == 0 {
+                counts.remove(&k);
             }
         }
-        let x = data[i];
-        if !x.is_nan() {
-            nobs += 1;
-            *counts.entry(value_key(x)).or_insert(0) += 1;
+        if let Some(value) = get(i) {
+            *counts.entry(key(value)).or_insert(0) += 1;
         }
-        if nobs >= min_periods {
-            out[i] = counts.len() as f64;
+        if i >= forward {
+            out.push(counts.len() as i64);
         }
     }
-    out
 }
 
 macro_rules! trailing {
     ($name:ident, $metric:expr $(, $arg:ident: $ty:ty)*) => {
+        #[allow(clippy::too_many_arguments)]
         pub fn $name(
             data: &Column, window: usize, min_periods: usize, $($arg: $ty,)*
             options: ReductionOptions, budget: &mut MemoryBudget,
@@ -525,6 +528,7 @@ pub fn corr(
 
 macro_rules! ewm_request {
     ($name:ident, $metric:expr, $data:ident $(, $bias:ident)?) => {
+        #[allow(clippy::too_many_arguments)]
         pub fn $name(
             $data: &Column, alpha: f64, adjust: bool, clock: Clock, $($bias: bool,)*
             min_periods: usize, nan_policy: NanPolicy, budget: &mut MemoryBudget,
@@ -539,6 +543,7 @@ ewm_request!(ewm_mean, EwmMetric::Mean, data);
 ewm_request!(ewm_var, EwmMetric::Var { bias }, x, bias);
 ewm_request!(ewm_std, EwmMetric::Std { bias }, x, bias);
 
+#[allow(clippy::too_many_arguments)]
 pub fn ewm_cov(
     x: &Column, y: &Column, alpha: f64, adjust: bool, clock: Clock, bias: bool,
     min_periods: usize, nan_policy: NanPolicy, budget: &mut MemoryBudget,
@@ -547,6 +552,7 @@ pub fn ewm_cov(
         .run(x, Some(y), budget)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn ewm_corr(
     x: &Column, y: &Column, alpha: f64, adjust: bool, clock: Clock,
     min_periods: usize, nan_policy: NanPolicy, budget: &mut MemoryBudget,

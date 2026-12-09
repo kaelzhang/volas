@@ -37,10 +37,32 @@ pub(super) fn read_sliding(
     )
 }
 
+#[cold]
+#[inline(never)]
+pub(super) fn read_borrowed(
+    rows: impl Iterator<Item = f64> + Clone, period: usize, line: LinregLine, k: f64,
+    sum_x: f64, divisor: f64, project: impl FnOnce(f64, f64) -> f64,
+) -> f64 {
+    let (low, high) = rows.clone().filter_map(volas_numeric::ieee::lsb_msb_exponent)
+        .fold((i32::MAX, i32::MIN), |(low, high), (lsb, msb)| (low.min(lsb), high.max(msb)));
+    linreg_recover_read(
+        lossless_scale_exp((low <= high).then_some((low, high))),
+        k,
+        line == LinregLine::Angle,
+        |s| super::linreg_scaled_sums(rows.clone(), period, s),
+        |ks, sy, sxy| super::linreg_fit_of::<false>(period as f64, sum_x, divisor, ks, sy, sxy),
+        project,
+        || exact_projection_rows(rows.clone(), period, line),
+    )
+}
+
 pub(super) fn exact_projection(rows: &[f64], line: LinregLine) -> f64 {
-    let period = rows.len();
+    exact_projection_rows(rows.iter().copied(), rows.len(), line)
+}
+
+fn exact_projection_rows(rows: impl Iterator<Item = f64>, period: usize, line: LinregLine) -> f64 {
     let (mut sum_y, mut sum_xy) = (WideSum::default(), WideSum::default());
-    for (j, &value) in rows.iter().enumerate() {
+    for (j, value) in rows.enumerate() {
         let w = Wide::of(value);
         sum_y.add_bounded(w);
         sum_xy.add_float_product_bounded(Wide::of((period - 1 - j) as f64), w);

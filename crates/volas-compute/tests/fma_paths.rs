@@ -6,6 +6,7 @@
 
 use volas_compute::{raw::indicators as ind, window};
 use volas_numeric::isa;
+use volas_core::{Clock, Column, MemoryBudget, NanPolicy, ReductionOptions, Validity};
 
 /// Series whose exact sums, products and remainders exercise every `mul_add`: a level
 /// that dwarfs its spread, ties, huge and tiny magnitudes, missing and infinite rows.
@@ -35,25 +36,38 @@ fn bits(v: &[f64]) -> Vec<u64> {
     v.iter().map(|x| if x.is_nan() { f64::NAN.to_bits() } else { x.to_bits() }).collect()
 }
 
+fn input(values: &[f64]) -> Column {
+    Column::f64_with(values.to_vec(), Validity::from_valid_iter(values.len(), values.iter().map(|x| !x.is_nan())).unwrap()).unwrap()
+}
+
+fn column_bits(column: &Column) -> Vec<Option<u64>> {
+    (0..column.len()).map(|row| column.is_valid(row).then(|| {
+        let x = column.get_f64(row);
+        if x.is_nan() { f64::NAN.to_bits() } else { x.to_bits() }
+    })).collect()
+}
+
 #[test]
 fn window_statistics_compute_the_same_bits_on_the_baseline_and_the_fma_build() {
-    type Stat = fn(&[f64], usize) -> Vec<f64>;
+    type Stat = fn(&Column, usize, ReductionOptions, &mut MemoryBudget) -> Column;
     let stats: [(&str, Stat); 7] = [
-        ("mean", |d, w| window::mean(d, w, 1).unwrap()),
-        ("var", |d, w| window::var(d, w, 1, 1).unwrap()),
-        ("std", |d, w| window::std(d, w, 1, 0).unwrap()),
-        ("sem", |d, w| window::sem(d, w, 1, 1).unwrap()),
-        ("skew", |d, w| window::skew(d, w, 1).unwrap()),
-        ("kurt", |d, w| window::kurt(d, w, 1).unwrap()),
-        ("dev", |d, w| window::dev(d, w, 1).unwrap()),
+        ("mean", |d, w, options, budget| window::mean(d, w, 1, options, budget).unwrap()),
+        ("var", |d, w, options, budget| window::var(d, w, 1, 1, options, budget).unwrap()),
+        ("std", |d, w, options, budget| window::std(d, w, 1, 0, options, budget).unwrap()),
+        ("sem", |d, w, options, budget| window::sem(d, w, 1, 1, options, budget).unwrap()),
+        ("skew", |d, w, options, budget| window::skew(d, w, 1, options, budget).unwrap()),
+        ("kurt", |d, w, options, budget| window::kurt(d, w, 1, options, budget).unwrap()),
+        ("dev", |d, w, options, budget| window::dev(d, w, 1, options, budget).unwrap()),
     ];
     let mut compared = 0;
     for data in series() {
+        let data = input(&data);
         for window in [1, 3, 20, usize::MAX] {
             for (name, stat) in stats {
-                let selected = stat(&data, window);
-                let baseline = isa::baseline(|| stat(&data, window));
-                assert_eq!(bits(&selected), bits(&baseline), "{name} over window {window}");
+                let run = || stat(&data, window, ReductionOptions::default(), &mut MemoryBudget::host_default());
+                let selected = run();
+                let baseline = isa::baseline(run);
+                assert_eq!(column_bits(&selected), column_bits(&baseline), "{name} over window {window}");
                 compared += 1;
             }
         }
@@ -63,10 +77,11 @@ fn window_statistics_compute_the_same_bits_on_the_baseline_and_the_fma_build() {
 
 #[test]
 fn a_baseline_selection_ends_when_its_closure_panics() {
-    let data = series().remove(0);
-    let before = window::var(&data, 20, 1, 1).unwrap();
+    let data = input(&series().remove(0));
+    let run = || window::var(&data, 20, 1, 1, ReductionOptions::default(), &mut MemoryBudget::host_default()).unwrap();
+    let before = run();
     assert!(std::panic::catch_unwind(|| isa::baseline(|| panic!("inside"))).is_err());
-    assert_eq!(bits(&window::var(&data, 20, 1, 1).unwrap()), bits(&before));
+    assert_eq!(column_bits(&run()), column_bits(&before));
     assert_eq!(isa::baseline(|| isa::baseline(|| 7)), 7);
 }
 
@@ -75,11 +90,12 @@ fn pairwise_windows_compute_the_same_bits_on_the_baseline_and_the_fma_build() {
     let mut compared = 0;
     for x in series() {
         let y: Vec<_> = x.iter().rev().copied().collect();
+        let (x, y) = (input(&x), input(&y));
         for size in [1, 3, 20, usize::MAX] {
             let evaluate = || {
                 [
-                    bits(&window::cov(&x, &y, size, 1, 1).unwrap()),
-                    bits(&window::corr(&x, &y, size, 1).unwrap()),
+                    column_bits(&window::cov(&x, &y, size, 1, 1, ReductionOptions::default(), &mut MemoryBudget::host_default()).unwrap()),
+                    column_bits(&window::corr(&x, &y, size, 1, ReductionOptions::default(), &mut MemoryBudget::host_default()).unwrap()),
                 ]
             };
             assert_eq!(evaluate(), isa::baseline(evaluate), "pairwise window {size}");
@@ -126,14 +142,15 @@ fn triangular_average_state_and_stochastic_steps_use_the_same_rounding() {
 fn ewm_moments_compute_the_same_bits_on_the_baseline_and_the_fma_build() {
     let x = [1.0, 2.0_f64.powi(54), 0.25 * 2.0_f64.powi(54), 1.0, 2.5];
     let y = [0.0, 0.0, 4.0, -2.0, 3.0];
+    let (x, y) = (input(&x), input(&y));
     for alpha in [0.25, 0.5, 1.0 / 3.0] {
         for adjust in [false, true] {
             let evaluate = || {
                 [
-                    bits(&window::ewm_var(&x, alpha, adjust, false, false, 1).unwrap()),
-                    bits(&window::ewm_std(&x, alpha, adjust, false, true, 1).unwrap()),
-                    bits(&window::ewm_cov(&x, &y, alpha, adjust, false, false, 1).unwrap()),
-                    bits(&window::ewm_corr(&x, &y, alpha, adjust, false, 1).unwrap()),
+                    column_bits(&window::ewm_var(&x, alpha, adjust, Clock::Positions, false, 1, NanPolicy::Propagate, &mut MemoryBudget::host_default()).unwrap()),
+                    column_bits(&window::ewm_std(&x, alpha, adjust, Clock::Positions, true, 1, NanPolicy::Propagate, &mut MemoryBudget::host_default()).unwrap()),
+                    column_bits(&window::ewm_cov(&x, &y, alpha, adjust, Clock::Positions, false, 1, NanPolicy::Propagate, &mut MemoryBudget::host_default()).unwrap()),
+                    column_bits(&window::ewm_corr(&x, &y, alpha, adjust, Clock::Positions, 1, NanPolicy::Propagate, &mut MemoryBudget::host_default()).unwrap()),
                 ]
             };
             assert_eq!(evaluate(), isa::baseline(evaluate), "ewm alpha={alpha} adjust={adjust}");

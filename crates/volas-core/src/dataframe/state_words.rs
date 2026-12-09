@@ -29,7 +29,9 @@ impl WordBlock {
 #[derive(Clone)]
 pub struct StateWords {
     block: WordBlock,
-    range: Range<usize>,
+    // Arena fragments fit in an arena page. A block larger than this index
+    // width is only shared as a whole, marked by a maximal end.
+    range: Range<u32>,
 }
 
 impl StateWords {
@@ -52,6 +54,19 @@ impl StateWords {
         header + self.block.words().capacity() as u128 * 8
     }
 
+    fn new(block: WordBlock, range: Range<usize>) -> Self {
+        debug_assert!(range.end < u32::MAX as usize || range == (0..block.words().len()));
+        Self {
+            block,
+            range: range.start as u32..u32::try_from(range.end).unwrap_or(u32::MAX),
+        }
+    }
+
+    fn word_range(&self) -> Range<usize> {
+        let end = if self.range.end == u32::MAX { self.block.words().len() } else { self.range.end as usize };
+        self.range.start as usize..end
+    }
+
     /// Publish a range of an existing shared allocation. Holding a small range
     /// of a large external block requires an admitted copy of that range.
     pub fn from_shared(words: Arc<Vec<f64>>, range: Range<usize>) -> Result<Option<Self>> {
@@ -59,7 +74,7 @@ impl StateWords {
             return Ok(None);
         }
         if words.capacity() <= StateWordArena::WORDS.max(range.len()) {
-            return Ok(Some(Self { block: WordBlock::External(words), range }));
+            return Ok(Some(Self::new(WordBlock::External(words), range)));
         }
         let count = range.len();
         let bytes = count as u128 * 8 + Self::OWNED_HEADER_BYTES;
@@ -74,7 +89,7 @@ impl StateWords {
     }
 
     fn owned(words: StateShare<Vec<f64>>, range: Range<usize>) -> Self {
-        Self { block: WordBlock::Owned(words), range }
+        Self::new(WordBlock::Owned(words), range)
     }
 
     /// Copy two checkpoint endpoints for a caller that owns the returned vectors.
@@ -139,7 +154,7 @@ impl Deref for StateWords {
     type Target = [f64];
 
     fn deref(&self) -> &[f64] {
-        &self.block.words()[self.range.clone()]
+        &self.block.words()[self.word_range()]
     }
 }
 
@@ -270,7 +285,7 @@ impl StateWordArena {
     pub fn try_with_workspace(states: usize, words: usize, workspace: AdmittedWorkspace) -> Result<Self> {
         let bytes = Self::metadata_bytes(states).saturating_add(words as u128 * 8);
         workspace.check(states, bytes)?;
-        let workspace = StateWorkspace::within("checkpoint snapshots", &workspace);
+        let workspace = StateWorkspace::within("checkpoint snapshots", &workspace)?;
         Self::new(states, words, workspace)
     }
 
@@ -278,7 +293,7 @@ impl StateWordArena {
     #[doc(hidden)]
     pub fn try_with_uniform_workspace(states: usize, width: usize, workspace: AdmittedWorkspace) -> Result<Self> {
         workspace.check(states, Self::uniform_bytes(states, width).0)?;
-        let workspace = StateWorkspace::within("checkpoint snapshots", &workspace);
+        let workspace = StateWorkspace::within("checkpoint snapshots", &workspace)?;
         Self::new(states, states.saturating_mul(width), workspace)
     }
 
@@ -754,7 +769,7 @@ mod growing_tests {
         assert!(!arena.try_write(1, |words| { assert!(words.resize(100_000, 0.0).is_err()); Ok(false) }).unwrap());
         let states = arena.finish().unwrap();
         for state in &states {
-            assert!(state.block.words().len() <= StateWordArena::WORDS || state.range == (0..state.block.words().len()));
+            assert!(state.block.words().len() <= StateWordArena::WORDS || state.word_range() == (0..state.block.words().len()));
             assert!(state.block.words().capacity() <= StateWordArena::WORDS.max(state.len()));
             assert!(state.iter().all(|word| word.to_bits() == (-0.0f64).to_bits()));
         }

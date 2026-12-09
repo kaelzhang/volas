@@ -23,24 +23,27 @@ def test_mavp_hints_and_operands_belong_to_the_inventory():
     for entry in (line, production):
         assert tuple(sample_value(arg, 5) for arg in entry.args) == ("2", "9", "0")
 
-    def compare(frame, generated, original):
+    def compare(frame, generated, original, *, require_finite=True):
         actual = frame.exec(generated, dtype="float64")
         expected = frame.exec(original, dtype="float64")
-        assert np.isfinite(expected).any(), original
+        if require_finite:
+            assert np.isfinite(expected).any(), original
         assert_exact(actual, expected, original)
 
     fixture = _fixture()
     compare(fixture, fixture_form("mavp", min_period=4, max_period=6, matype=2),
             "mavp:4,6,2@close,periods")
 
-    infinite, _ = _data(7)
+    infinite = _data(7)
     infinity_frame = DataFrame(infinite)
+    finite_frame = DataFrame({name: np.ma.masked_invalid(values) for name, values in infinite.items()})
     scaled_frames = [DataFrame(_scaled(10, axis)) for axis in ("price", "volume")]
     for matype in range(9):
         original = f"mavp:2,9,{matype}@close,periods"
         assert original in DIRECTIVES
         generated = fixture_form("mavp", matype=matype)
-        compare(infinity_frame, generated, original)
+        compare(infinity_frame, generated, original, require_finite=False)
+        compare(finite_frame, generated, original)
         for scaled in scaled_frames:
             compare(scaled, generated, original)
 

@@ -5,9 +5,10 @@ use volas_core::IndicatorOptions;
 use crate::operands::Frame;
 
 mod points;
-mod ring;
+pub(super) mod ring;
+pub(super) mod inline;
 pub(crate) use ring::advance as advance_ring;
-pub(super) use points::FramedPoints;
+pub(super) use points::{FramedBatch, FramedPoints};
 
 pub(super) const TYPED_NODE: f64 = -271.0;
 
@@ -52,6 +53,9 @@ pub(super) fn validate_words(
         if let Some((codec, _)) = super::recurrence::typed_codec(&cmd, options)? {
             if len < 2 || word_at(0) != TYPED_NODE { return Err(invalid()); }
             let cursor = codec.inspect_words(len - 1, |i| word_at(1 + i))?;
+            if cmd.name == "mavp" {
+                codec.mavp_retained_to(len - 1, |i| word_at(1 + i))?;
+            }
             if cursor.history_start != since || cursor.next_row != end { return Err(invalid()); }
             return Ok(());
         }
@@ -63,10 +67,13 @@ pub(super) fn validate_words(
         let mut position = 1;
         for own in &plan.nodes {
             let (start, width, stop) = chain_offsets(len, span, position, word_at).ok_or_else(invalid)?;
-            let expected = if let Continuation::Own(cmd) = own.continuation() {
+            let Continuation::Own(cmd) = own.continuation() else { return Err(invalid()); };
+            let expected = if cmd.name == "mavp" {
+                0
+            } else {
                 super::recurrence::typed_codec(&super::bound(cmd), options)?
                     .map(|(codec, _)| codec.ring_node_count()).transpose()?.unwrap_or(0)
-            } else { return Err(invalid()); };
+            };
             if decode_state_count(word_at(start - 1)) != Some(expected) { return Err(invalid()); }
             validate_words(own, options, since, end, width, &|i| word_at(start + i))?;
             validate_chain_output(span, end, &|i| word_at(start + width + i))?;

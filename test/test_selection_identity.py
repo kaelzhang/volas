@@ -20,13 +20,15 @@ def test_frame_missing_fill_shares_columns_under_the_cap(host_cap_library):
         floats = np.arange(n, dtype=np.float64)
         floats[1] = np.nan
         ints = np.arange(n, dtype=np.int32)
+        float_mask = np.zeros(n, dtype=np.bool_)
+        float_mask[1] = True
         mask = np.zeros(n, dtype=np.bool_)
         mask[n // 2] = True
         assert floats.nbytes + ints.nbytes > cap
-        batch = pa.record_batch({"f": pa.array(floats), "i": pa.array(ints, mask=mask)})
+        batch = pa.record_batch({"f": pa.array(floats, mask=float_mask), "i": pa.array(ints, mask=mask)})
         source_reader = pa.RecordBatchReader.from_batches(batch.schema, [batch])
         bitmap_bytes = ((n + 63) // 64) * 8
-        frame = volas.DataFrame.from_arrow(source_reader, copy=False, max_bytes=bitmap_bytes)
+        frame = volas.DataFrame.from_arrow(source_reader, copy=False, max_bytes=2 * bitmap_bytes)
         source = frame.to_arrow()
 
         tracemalloc.start()

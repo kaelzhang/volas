@@ -5,7 +5,7 @@
 //! first; each word set to a value outside a state's domain is the second.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use volas_compute::indicators as ind;
+use volas_compute::raw::indicators as ind;
 
 fn bars(n: usize) -> [Vec<f64>; 4] {
     let wave = |i: usize, k: usize| 100.0 + 9.0 * ((i * (k + 3)) as f64 * 0.37).sin() + (i % 7) as f64;
@@ -33,17 +33,17 @@ fn no_resume_entry_panics_on_a_state_of_any_shape_or_value() {
     let (h, l, c, v) = (&h[..], &l[..], &c[..], &v[..]);
     let (from, row) = (40, 40);
     let resumes: Vec<(&str, Resume)> = vec![
-        ("ad", Box::new(|s, o| { ind::ad_resume(h, l, c, v, from, s, o); })),
+        ("ad", Box::new(|s, o| { if let Ok(state) = s.try_into() { ind::ad_resume(h, l, c, v, from, state, o); } })),
         ("adosc", Box::new(|s, o| { ind::adosc_resume(h, l, c, v, 3, 10, from, s, o); })),
         ("adx", Box::new(|s, o| { ind::adx_resume(h, l, c, 5, from, s, o); })),
         ("adxr", Box::new(|s, o| { ind::adxr_resume(h, l, c, 5, from, s, o); })),
-        ("asi", Box::new(|s, o| { ind::asi_resume(c, h, l, c, 3.0, from, s, o); })),
+        ("asi", Box::new(|s, o| { if let Ok(state) = s.try_into() { ind::asi_resume(c, h, l, c, 3.0, from, state, o); } })),
         ("atr", Box::new(|s, o| { ind::atr_resume(h, l, c, 5, from, s, o); })),
         ("cmo", Box::new(|s, o| { ind::cmo_resume(c, 5, from, s, o); })),
         ("crsi", Box::new(|s, o| { ind::crsi_resume(c, 3, 2, 10, from, s, o); })),
-        ("dema", Box::new(|s, o| { ind::dema_resume(c, 5, from, s, o); })),
+        ("dema", Box::new(|s, o| { if let Ok(state) = s.try_into() { ind::dema_resume(c, 5, from, state, o); } })),
         ("dx", Box::new(|s, o| { ind::dx_resume(h, l, c, 5, from, s, o); })),
-        ("efi", Box::new(|s, o| { ind::efi_resume(c, v, 5, from, s, o); })),
+        ("efi", Box::new(|s, o| { if let Ok(state) = s.try_into() { ind::efi_resume(c, v, 5, from, state, o); } })),
         ("ema", Box::new(|s, o| { ind::ema_resume(c, 5, from, s, o); })),
         ("ht_dcperiod", Box::new(|s, o| { ind::ht_dcperiod_resume(c, from, s, o); })),
         ("ht_dcphase", Box::new(|s, o| { ind::ht_dcphase_resume(c, from, s, o); })),
@@ -56,8 +56,8 @@ fn no_resume_entry_panics_on_a_state_of_any_shape_or_value() {
         ("kdj", Box::new(|s, o| { ind::kdj_resume(h, l, c, 9, 3, 3, ind::KdjLine::J, from, s, o); })),
         ("kdj:0", Box::new(|s, o| { ind::kdj_resume(h, l, c, 9, 0, 0, ind::KdjLine::J, from, s, o); })),
         ("keltner_band", Box::new(|s, o| { ind::keltner_band_resume(c, h, l, 5, 5, 2.0, true, from, s, o); })),
-        ("macd", Box::new(|s, o| { ind::macd_resume(c, 3, 6, from, s, o); })),
-        ("macd_signal", Box::new(|s, o| { ind::macd_signal_resume(c, 3, 6, 4, true, from, s, o); })),
+        ("macd", Box::new(|s, o| { if let Ok(state) = s.try_into() { ind::macd_resume(c, 3, 6, from, state, o); } })),
+        ("macd_signal", Box::new(|s, o| { if let Ok(state) = s.try_into() { ind::macd_signal_resume(c, 3, 6, 4, true, from, state, o); } })),
         ("mama", Box::new(|s, o| { ind::mama_resume(c, 0.5, 0.05, true, from, s, o); })),
         ("mass_index", Box::new(|s, o| { ind::mass_index_resume(h, l, 9, from, s, o); })),
         ("maxindex", Box::new(|s, o| { ind::maxindex_resume(c, 5, from, 0, s, o); })),
@@ -65,12 +65,12 @@ fn no_resume_entry_panics_on_a_state_of_any_shape_or_value() {
         ("minus_di", Box::new(|s, o| { ind::minus_di_resume(h, l, c, 5, from, s, o); })),
         ("minus_dm", Box::new(|s, o| { ind::minus_dm_resume(h, l, 5, from, s, o); })),
         ("natr", Box::new(|s, o| { ind::natr_resume(h, l, c, 5, from, s, o); })),
-        ("nvi", Box::new(|s, o| { ind::nvi_resume(c, v, from, s, o); })),
-        ("obv", Box::new(|s, o| { ind::obv_resume(c, v, from, s, o); })),
+        ("nvi", Box::new(|s, o| { if let Ok(state) = s.try_into() { ind::nvi_resume(c, v, from, state, o); } })),
+        ("obv", Box::new(|s, o| { if let Ok(state) = s.try_into() { ind::obv_resume(c, v, from, state, o); } })),
         ("plus_di", Box::new(|s, o| { ind::plus_di_resume(h, l, c, 5, from, s, o); })),
         ("plus_dm", Box::new(|s, o| { ind::plus_dm_resume(h, l, 5, from, s, o); })),
-        ("pvi", Box::new(|s, o| { ind::pvi_resume(c, v, from, s, o); })),
-        ("pvt", Box::new(|s, o| { ind::pvt_resume(c, v, from, s, o); })),
+        ("pvi", Box::new(|s, o| { if let Ok(state) = s.try_into() { ind::pvi_resume(c, v, from, state, o); } })),
+        ("pvt", Box::new(|s, o| { if let Ok(state) = s.try_into() { ind::pvt_resume(c, v, from, state, o); } })),
         ("rsi", Box::new(|s, o| { ind::rsi_resume(c, 5, from, s, o); })),
         ("sar", Box::new(|s, o| { ind::sar_resume(h, l, 0.02, 0.2, from, s, o); })),
         ("sarext", Box::new(|s, o| { ind::sarext_resume(h, l, 0.0, 0.02, 0.02, 0.2, 0.02, 0.02, 0.2, from, s, o); })),
@@ -78,11 +78,11 @@ fn no_resume_entry_panics_on_a_state_of_any_shape_or_value() {
         ("stoch_momentum", Box::new(|s, o| { ind::stoch_momentum_resume(h, l, c, 5, 3, Some(3), from, s, o); })),
         ("stochrsi", Box::new(|s, o| { ind::stochrsi_resume(c, 5, 5, true, 3, 0, from, s, o); })),
         ("supertrend", Box::new(|s, o| { ind::supertrend_resume(h, l, c, 5, 3.0, true, from, s, o); })),
-        ("t3", Box::new(|s, o| { ind::t3_resume(c, 5, 0.7, from, s, o); })),
-        ("tema", Box::new(|s, o| { ind::tema_resume(c, 5, from, s, o); })),
-        ("trix", Box::new(|s, o| { ind::trix_resume(c, 5, from, s, o); })),
-        ("tsi", Box::new(|s, o| { ind::tsi_resume(c, 6, 3, from, s, o); })),
-        ("wad", Box::new(|s, o| { ind::wad_resume(h, l, c, from, s, o); })),
+        ("t3", Box::new(|s, o| { if let Ok(state) = s.try_into() { ind::t3_resume(c, 5, 0.7, from, state, o); } })),
+        ("tema", Box::new(|s, o| { if let Ok(state) = s.try_into() { ind::tema_resume(c, 5, from, state, o); } })),
+        ("trix", Box::new(|s, o| { if let Ok(state) = s.try_into() { ind::trix_resume(c, 5, from, state, o); } })),
+        ("tsi", Box::new(|s, o| { if let Ok(state) = s.try_into() { ind::tsi_resume(c, 6, 3, from, state, o); } })),
+        ("wad", Box::new(|s, o| { if let Ok(state) = s.try_into() { ind::wad_resume(h, l, c, from, state, o); } })),
     ];
     let steps: Vec<(&str, Step)> = vec![
         ("ad", Box::new(|s, n| { ind::ad_resume_one(h, l, c, v, row, s, n); })),
@@ -166,7 +166,27 @@ fn a_seed_bank_over_a_missing_input_declines() {
             holed[lookback - 1] = bad;
             let mut states = vec![0.0; 9 * width];
             let run = catch_unwind(AssertUnwindSafe(|| stage.advance_periods(2, &holed, None, &mut states)));
-            assert!(matches!(run, Ok(None)), "MA type {matype}, a {bad} in the seed rows: {run:?}");
+            if bad.is_nan() {
+                assert!(matches!(run, Ok(None)), "MA type {matype}, NaN in the seed rows: {run:?}");
+            } else {
+                assert!(matches!(run, Ok(Some(()))), "MA type {matype}, infinity in the seed rows: {run:?}");
+                for (i, got) in states.chunks_exact(width).enumerate() {
+                    let period = i + 2;
+                    let start = lookback - MaStage::new(period, matype).unwrap().lookback();
+                    let prices = &holed[start..];
+                    let expected = match matype {
+                        1 => ind::ema_final_state(prices, period),
+                        3 => ind::dema_final_state(prices, period),
+                        4 => ind::tema_final_state(prices, period),
+                        8 => ind::t3_final_state(prices, period),
+                        _ => unreachable!(),
+                    }.unwrap();
+                    for (&actual, expected) in got.iter().zip(expected) {
+                        assert!(actual.to_bits() == expected.to_bits() || actual.is_nan() && expected.is_nan(),
+                            "MA type {matype}, period {period}: {actual} vs {expected}");
+                    }
+                }
+            }
         }
     }
 }
@@ -217,9 +237,9 @@ fn early_marks_carry_complete_rings() {
     use volas_compute::{pass::KernelPass, raw::indicators as raw};
     let [h, l, c, o] = bars(60);
     let mark = 2;
-    let hma = KernelPass::run_marked(&[mark], |s| raw::hma_pass(&c, 9, 0, s)).unwrap();
-    let dkx = KernelPass::run_marked(&[mark], |s| raw::dkx_ma_pass(&o, &h, &l, &c, 5, 0, s)).unwrap();
-    let rvi = KernelPass::run_marked(&[mark], |s| raw::relative_vigor_signal_pass(&o, &h, &l, &c, 5, 0, s)).unwrap();
+    let hma = KernelPass::run_marked(&[mark], |s| volas_core::Column::f64(raw::hma_pass(&c, 9, 0, s))).unwrap();
+    let dkx = KernelPass::run_marked(&[mark], |s| volas_core::Column::f64(raw::dkx_ma_pass(&o, &h, &l, &c, 5, 0, s))).unwrap();
+    let rvi = KernelPass::run_marked(&[mark], |s| volas_core::Column::f64(raw::relative_vigor_signal_pass(&o, &h, &l, &c, 5, 0, s))).unwrap();
     let mut rejected = Vec::new();
     for (name, pass, step) in [
         ("hma", hma, Box::new(|s: &[f64], n: &mut [f64]| raw::hma_step(&c, 9, mark, s, n)) as CheckedStep<'_>),

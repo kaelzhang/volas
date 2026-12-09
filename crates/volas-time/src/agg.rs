@@ -294,23 +294,23 @@ mod tests {
         let col = Column::f64(vec![3.0, 1.0, 4.0, 1.0]);
         let kept = [0, 1, 2, 3];
         assert_eq!(
-            Agg::First.reduce(&col, &kept).unwrap(),
+            Agg::First.reduce(&col, &kept, ReductionOptions::default()).unwrap(),
             Column::f64(vec![3.0])
         );
         assert_eq!(
-            Agg::Last.reduce(&col, &kept).unwrap(),
+            Agg::Last.reduce(&col, &kept, ReductionOptions::default()).unwrap(),
             Column::f64(vec![1.0])
         );
         assert_eq!(
-            Agg::Max.reduce(&col, &kept).unwrap(),
+            Agg::Max.reduce(&col, &kept, ReductionOptions::default()).unwrap(),
             Column::f64(vec![4.0])
         );
         assert_eq!(
-            Agg::Min.reduce(&col, &kept).unwrap(),
+            Agg::Min.reduce(&col, &kept, ReductionOptions::default()).unwrap(),
             Column::f64(vec![1.0])
         );
         assert_eq!(
-            Agg::Sum.reduce(&col, &kept).unwrap(),
+            Agg::Sum.reduce(&col, &kept, ReductionOptions::default()).unwrap(),
             Column::f64(vec![9.0])
         );
     }
@@ -318,9 +318,9 @@ mod tests {
     #[test]
     fn an_integer_sum_never_wraps() {
         let col = Column::i64(vec![i64::MAX, 1]);
-        let err = Agg::Sum.reduce(&col, &[0, 1]).unwrap_err();
+        let err = Agg::Sum.reduce(&col, &[0, 1], ReductionOptions::default()).unwrap_err();
         assert!(matches!(err, VolasError::Overflow(_)), "{err}");
-        assert_eq!(Agg::Sum.reduce(&col, &[0]).unwrap(), Column::i64(vec![i64::MAX]));
+        assert_eq!(Agg::Sum.reduce(&col, &[0], ReductionOptions::default()).unwrap(), Column::i64(vec![i64::MAX]));
     }
 
     #[test]
@@ -335,10 +335,10 @@ mod tests {
     #[test]
     fn sum_on_string_errors() {
         let col = Column::str(vec!["a".into(), "b".into()]);
-        assert!(Agg::Sum.reduce(&col, &[0, 1]).is_err());
+        assert!(Agg::Sum.reduce(&col, &[0, 1], ReductionOptions::default()).is_err());
         // first/last still work on strings
         assert_eq!(
-            Agg::First.reduce(&col, &[0, 1]).unwrap(),
+            Agg::First.reduce(&col, &[0, 1], ReductionOptions::default()).unwrap(),
             Column::str(vec!["a".into()])
         );
     }
@@ -357,61 +357,64 @@ mod tests {
     fn reduce_over_i64_and_datetime_columns() {
         let ints = Column::i64(vec![3, 1, 4, 1]);
         assert_eq!(
-            Agg::Max.reduce(&ints, &[0, 1, 2, 3]).unwrap(),
+            Agg::Max.reduce(&ints, &[0, 1, 2, 3], ReductionOptions::default()).unwrap(),
             Column::i64(vec![4])
         );
         assert_eq!(
-            Agg::Min.reduce(&ints, &[0, 1, 2, 3]).unwrap(),
+            Agg::Min.reduce(&ints, &[0, 1, 2, 3], ReductionOptions::default()).unwrap(),
             Column::i64(vec![1])
         );
         assert_eq!(
-            Agg::Sum.reduce(&ints, &[0, 1, 2, 3]).unwrap(),
+            Agg::Sum.reduce(&ints, &[0, 1, 2, 3], ReductionOptions::default()).unwrap(),
             Column::i64(vec![9])
         );
 
         // Datetime max/min stay in the datetime dtype.
-        let ts = Column::datetime(vec![100, 500, 200]);
+        let ts = Column::datetime(vec![100, 500, 200]).unwrap();
         assert_eq!(
-            Agg::Max.reduce(&ts, &[0, 1, 2]).unwrap(),
-            Column::datetime(vec![500])
+            Agg::Max.reduce(&ts, &[0, 1, 2], ReductionOptions::default()).unwrap(),
+            Column::datetime(vec![500]).unwrap()
         );
         assert_eq!(
-            Agg::Min.reduce(&ts, &[0, 1, 2]).unwrap(),
-            Column::datetime(vec![100])
+            Agg::Min.reduce(&ts, &[0, 1, 2], ReductionOptions::default()).unwrap(),
+            Column::datetime(vec![100]).unwrap()
         );
 
         // Sum on a bool column is a dtype error (hits the fallback arm).
         let flags = Column::bool(vec![true, false]);
-        assert!(Agg::Sum.reduce(&flags, &[0, 1]).is_err());
+        assert!(Agg::Sum.reduce(&flags, &[0, 1], ReductionOptions::default()).is_err());
     }
 
     #[test]
-    fn a_missing_input_makes_every_aggregate_missing() {
+    fn reductions_skip_na_and_propagate_valid_nan() {
         use volas_core::Validity;
         let all = [0, 1, 2];
-        // float: a NaN anywhere -> NaN (never skipped, never ±inf), first / last too
+        // Default propagation keeps the NaN valid for every aggregate.
         let f = Column::f64(vec![1.0, f64::NAN, 3.0]);
         for agg in [Agg::First, Agg::Last, Agg::Max, Agg::Min, Agg::Sum] {
-            assert!(agg.reduce(&f, &all).unwrap().get_f64(0).is_nan(), "{agg:?}");
+            let out = agg.reduce(&f, &all, ReductionOptions::default()).unwrap();
+            assert!(out.is_valid(0) && out.get_f64(0).is_nan(), "{agg:?}");
         }
-        assert_eq!(Agg::First.reduce(&f, &[0, 2]).unwrap(), Column::f64(vec![1.0]));
-        assert_eq!(Agg::Last.reduce(&f, &[0, 2]).unwrap(), Column::f64(vec![3.0]));
+        assert_eq!(Agg::First.reduce(&f, &[0, 2], ReductionOptions::default()).unwrap(), Column::f64(vec![1.0]));
+        assert_eq!(Agg::Last.reduce(&f, &[0, 2], ReductionOptions::default()).unwrap(), Column::f64(vec![3.0]));
         let s = Column::str_from_options([Some("a".into()), None]);
-        assert!(!Agg::First.reduce(&s, &[0, 1]).unwrap().is_valid(0));
+        assert_eq!(Agg::First.reduce(&s, &[0, 1], ReductionOptions::default()).unwrap(), Column::str(vec!["a".into()]));
+        assert!(!Agg::First.reduce(&s, &[1], ReductionOptions::default()).unwrap().is_valid(0));
         let nan = Column::f64(vec![f64::NAN]);
-        assert!(Agg::Max.reduce(&nan, &[0]).unwrap().get_f64(0).is_nan(), "all-missing");
-        // int / f32 / i32: the same rule, payload-independent, dtype kept
+        let out = Agg::Max.reduce(&nan, &[0], ReductionOptions::default()).unwrap();
+        assert!(out.is_valid(0) && out.get_f64(0).is_nan(), "all NaN");
+        // NA payload does not participate, and the integer dtype is preserved.
         let ints = Column::i64_with(vec![-5, 999, 2], Validity::from_valid_iter(3, [true, false, true]).unwrap()).unwrap();
-        for agg in [Agg::Max, Agg::Min, Agg::Sum] {
-            let out = agg.reduce(&ints, &all).unwrap();
-            assert_eq!((out.dtype(), out.is_valid(0)), (volas_core::DType::I64, false), "{agg:?}");
+        for (agg, expected) in [(Agg::Max, 2), (Agg::Min, -5), (Agg::Sum, -3)] {
+            let out = agg.reduce(&ints, &all, ReductionOptions::default()).unwrap();
+            assert_eq!(out, Column::i64(vec![expected]), "{agg:?}");
         }
-        assert_eq!(Agg::Max.reduce(&ints, &[0, 2]).unwrap(), Column::i64(vec![2]));
-        assert_eq!(Agg::Sum.reduce(&Column::f32(vec![1.5, 2.0]), &[0, 1]).unwrap(), Column::f32(vec![3.5]));
-        assert_eq!(Agg::Min.reduce(&Column::i32(vec![4, -2]), &[0, 1]).unwrap(), Column::i32(vec![-2]));
+        assert_eq!(Agg::Max.reduce(&ints, &[0, 2], ReductionOptions::default()).unwrap(), Column::i64(vec![2]));
+        assert_eq!(Agg::Sum.reduce(&Column::f32(vec![1.5, 2.0]), &[0, 1], ReductionOptions::default()).unwrap(), Column::f32(vec![3.5]));
+        assert_eq!(Agg::Min.reduce(&Column::i32(vec![4, -2]), &[0, 1], ReductionOptions::default()).unwrap(), Column::i32(vec![-2]));
         // the support table: a datetime has no sum
-        let ts = Column::datetime(vec![100, 500]);
-        assert!(Agg::Sum.reduce(&ts, &[0, 1]).is_err());
+        let ts = Column::datetime(vec![100, 500]).unwrap();
+        assert!(Agg::Sum.reduce(&ts, &[0, 1], ReductionOptions::default()).is_err());
     }
 
     #[test]
@@ -440,11 +443,12 @@ mod tests {
             Column::f32(vec![2.0, 9.0, 7.0, 1.0]),
             Column::i64_with(vec![2, 0, 7, 1], Validity::from_valid_iter(4, [true, false, true, true]).unwrap()).unwrap(),
             Column::i32(vec![2, 9, 7, 1]),
-            Column::datetime(vec![2, 9, i64::MIN, 1]),
+            Column::datetime_with(vec![2, 9, 0, 1],
+                Validity::from_valid_iter(4, [true, true, false, true]).unwrap()).unwrap(),
         ];
         for col in &cols {
             for agg in [Agg::First, Agg::Last, Agg::Max, Agg::Min, Agg::Sum] {
-                let (op, batch) = (agg.as_combine_op(), agg.reduce(col, &[0, 1, 2, 3]));
+                let (op, batch) = (agg.as_combine_op(), agg.reduce(col, &[0, 1, 2, 3], ReductionOptions::default()));
                 let mut fold = col.take(&[0]).unwrap();
                 let folded = (1..4).try_for_each(|r| fold.check_fold_cell(0, op, col, r, false).and_then(|write| write.land()));
                 match batch {
@@ -460,7 +464,7 @@ mod tests {
         assert_eq!(AggSpec::default().agg_for("open"), Agg::First);
         // Max / Min on a non-numeric column hit the dtype-error path (exercises name()).
         let flags = Column::bool(vec![true, false]);
-        assert!(Agg::Max.reduce(&flags, &[0, 1]).is_err());
-        assert!(Agg::Min.reduce(&flags, &[0, 1]).is_err());
+        assert!(Agg::Max.reduce(&flags, &[0, 1], ReductionOptions::default()).is_err());
+        assert!(Agg::Min.reduce(&flags, &[0, 1], ReductionOptions::default()).is_err());
     }
 }

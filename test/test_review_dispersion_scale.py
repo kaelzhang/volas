@@ -39,7 +39,7 @@ def test_directive_dispersion_scales_bitwise_in_batch_live_and_window(exponent):
             frame.append(bar)
             frame.fulfill()
             for directive, want in expected.items():
-                value = np.asarray([frame[directive].iloc[-1]], dtype='float64')
+                value = frame[directive].iloc[-1:].to_numpy(dtype='float64')
                 assert_exact(value, want[row:row + 1], f'{directive} {label} row {row}')
 
     for label, frame in (('live', live), ('window', window)):

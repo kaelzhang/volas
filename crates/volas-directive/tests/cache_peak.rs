@@ -102,8 +102,17 @@ fn wide_stochrsi_k_cache_peak_tracks_full_recompute() {
 
 #[test]
 fn late_seed_ema_cache_peak_tracks_full_recompute() {
-    // The long gap delays the seed until the last 16 rows. The case
-    // must pass through sparse input gathering and scatter.
+    // The long run of NA delays the observation-clock seed until the last 16 rows.
+    let mut close = vec![0.0; 6400];
+    close[..639].fill(100.0);
+    close[6384..].fill(101.0);
+    let validity = volas_core::Validity::from_valid_iter(close.len(), (0..close.len()).map(|row| !(639..6384).contains(&row))).unwrap();
+    let df = DataFrame::new(vec!["close".into()], vec![Column::f64_with(close, validity).unwrap()], None).unwrap();
+    assert_cache_peak(&df, "ema:640", 4096);
+}
+
+#[test]
+fn poisoned_seed_ema_cache_peak_tracks_full_recompute() {
     let mut close = vec![f64::NAN; 6400];
     close[..639].fill(100.0);
     close[6384..].fill(101.0);

@@ -2,7 +2,6 @@
 //! order, a state of another shape, inputs of unequal length: a column of missing
 //! values or a declined step, never a panic or an invented value.
 
-use volas_compute::missing::{CompleteRows, Input};
 use volas_compute::raw::indicators as ind;
 use volas_compute::raw::kernels;
 
@@ -66,13 +65,23 @@ fn a_step_declines_a_state_of_another_shape_at_every_row() {
 }
 
 #[test]
-fn inputs_of_unequal_length_line_up_their_common_rows() {
-    let (long, short) = ([1.0, f64::NAN, 3.0, 4.0], [1.0, 2.0]);
-    for inputs in [[Input::new(&long), Input::new(&short)], [Input::new(&short), Input::new(&long)]] {
-        // the rows every input has: row 1 is missing in one of them
-        let rows = CompleteRows::of(&inputs);
-        assert_eq!(rows.before(4), 1, "{rows:?}");
-        assert_eq!(rows.gather(&short).as_ref(), &[1.0]);
+fn inputs_of_unequal_length_are_rejected_before_observation() {
+    use volas_compute::indicators;
+    use volas_core::{Column, IndicatorOptions, MemoryBudget, Validity, VolasError};
+    let long = Column::f64_with(vec![1.0, f64::NAN, 3.0, 4.0],
+        Validity::from_valid_iter(4, [true, false, true, true]).unwrap()).unwrap();
+    let short = Column::f64(vec![1.0, 2.0]);
+    for [x, y] in [[&long, &short], [&short, &long]] {
+        let mut budget = MemoryBudget::host_default();
+        assert!(matches!(indicators::obv(x, y, IndicatorOptions::default(), &mut budget), Err(VolasError::Shape(_))));
+        assert_eq!(budget.committed(), 0);
+    }
+
+    let aligned = Column::f64_with(vec![1.0, 2.0], Validity::from_valid_iter(2, [true, false]).unwrap()).unwrap();
+    for [x, y] in [[&aligned, &short], [&short, &aligned]] {
+        let output = indicators::obv(x, y, IndicatorOptions::default(), &mut MemoryBudget::host_default()).unwrap();
+        assert_eq!((0..2).filter(|&i| output.is_valid(i)).count(), 1);
+        assert_eq!(output.get_f64(0), 1.0);
     }
 }
 
@@ -102,10 +111,13 @@ fn a_hilbert_resume_declines_a_state_outside_the_cycle_range() {
         let mut nan_period = state.clone();
         nan_period[word] = f64::NAN;
         assert!(ind::ht_dcphase_resume(&price, 150, &nan_period, &mut Vec::new()).is_some(), "raw word {word} = NaN");
-        assert!(volas_compute::indicators::ht_dcphase_resume(&price, 150, &nan_period, &mut Vec::new()).is_none(), "complete word {word} = NaN");
-        assert!(volas_compute::indicators::ht_sine_resume(&price, false, 150, &nan_period, &mut Vec::new()).is_none());
-        assert!(volas_compute::indicators::ht_trendline_resume(&price, 150, &nan_period, &mut Vec::new()).is_none());
-        assert!(volas_compute::indicators::ht_dcperiod_resume(&price, 150, &nan_period, &mut Vec::new()).is_none());
+        for line in [ind::HilbertLine::DcPhase, ind::HilbertLine::Sine,
+            ind::HilbertLine::TrendLine, ind::HilbertLine::DcPeriod] {
+            let codec = volas_compute::IndicatorCodec::new(
+                volas_compute::IndicatorKernel::Hilbert { line, second: false }, volas_core::IndicatorOptions::default(),
+            ).unwrap();
+            assert!(codec.inspect_words(nan_period.len(), |i| nan_period[i]).is_err(), "word {word}");
+        }
     }
 }
 
@@ -114,30 +126,30 @@ fn a_hilbert_resume_declines_a_state_outside_the_cycle_range() {
 /// declined with the output untouched, and words of the kernel's own length resume.
 #[test]
 fn a_resume_declines_a_state_of_another_length() {
-    use volas_compute::indicators as pubd;
+    use volas_compute::raw::indicators as pubd;
     type Resume<'a> = Box<dyn Fn(&[f64], &mut Vec<f64>) -> Option<Vec<f64>> + 'a>;
     let [h, l, c, v] = bars(60);
     let (h, l, c, v) = (&h[..], &l[..], &c[..], &v[..]);
     let from = 40;
     let entries: Vec<(&str, usize, Resume)> = vec![
-        ("ad", 3, Box::new(|s, o| pubd::ad_resume(h, l, c, v, from, s, o))),
+        ("ad", 3, Box::new(|s, o| pubd::ad_resume(h, l, c, v, from, s.try_into().ok()?, o))),
         ("adosc", 5, Box::new(|s, o| pubd::adosc_resume(h, l, c, v, 3, 10, from, s, o))),
-        ("asi", 4, Box::new(|s, o| pubd::asi_resume(c, h, l, c, 3.0, from, s, o))),
-        ("dema", 2, Box::new(|s, o| pubd::dema_resume(c, 5, from, s, o))),
-        ("efi", 4, Box::new(|s, o| pubd::efi_resume(c, v, 5, from, s, o))),
+        ("asi", 4, Box::new(|s, o| pubd::asi_resume(c, h, l, c, 3.0, from, s.try_into().ok()?, o))),
+        ("dema", 2, Box::new(|s, o| pubd::dema_resume(c, 5, from, s.try_into().ok()?, o))),
+        ("efi", 4, Box::new(|s, o| pubd::efi_resume(c, v, 5, from, s.try_into().ok()?, o))),
         ("ema", pubd::SmoothingCodec::WORDS, Box::new(|s, o| pubd::ema_resume(c, 5, from, s, o))),
-        ("macd", 2, Box::new(|s, o| pubd::macd_resume(c, 3, 6, from, s, o))),
-        ("macd_signal", 5, Box::new(|s, o| pubd::macd_signal_resume(c, 3, 6, 4, true, from, s, o))),
-        ("nvi", 5, Box::new(|s, o| pubd::nvi_resume(c, v, from, s, o))),
-        ("obv", 4, Box::new(|s, o| pubd::obv_resume(c, v, from, s, o))),
-        ("pvi", 5, Box::new(|s, o| pubd::pvi_resume(c, v, from, s, o))),
-        ("pvt", 4, Box::new(|s, o| pubd::pvt_resume(c, v, from, s, o))),
+        ("macd", 2, Box::new(|s, o| pubd::macd_resume(c, 3, 6, from, s.try_into().ok()?, o))),
+        ("macd_signal", 5, Box::new(|s, o| pubd::macd_signal_resume(c, 3, 6, 4, true, from, s.try_into().ok()?, o))),
+        ("nvi", 5, Box::new(|s, o| pubd::nvi_resume(c, v, from, s.try_into().ok()?, o))),
+        ("obv", 4, Box::new(|s, o| pubd::obv_resume(c, v, from, s.try_into().ok()?, o))),
+        ("pvi", 5, Box::new(|s, o| pubd::pvi_resume(c, v, from, s.try_into().ok()?, o))),
+        ("pvt", 4, Box::new(|s, o| pubd::pvt_resume(c, v, from, s.try_into().ok()?, o))),
         ("smma", pubd::SmoothingCodec::WORDS, Box::new(|s, o| pubd::smma_resume(c, 5, from, s, o))),
-        ("t3", 6, Box::new(|s, o| pubd::t3_resume(c, 5, 0.7, from, s, o))),
-        ("tema", 3, Box::new(|s, o| pubd::tema_resume(c, 5, from, s, o))),
-        ("trix", 5, Box::new(|s, o| pubd::trix_resume(c, 5, from, s, o))),
-        ("tsi", 7, Box::new(|s, o| pubd::tsi_resume(c, 6, 3, from, s, o))),
-        ("wad", 4, Box::new(|s, o| pubd::wad_resume(h, l, c, from, s, o))),
+        ("t3", 6, Box::new(|s, o| pubd::t3_resume(c, 5, 0.7, from, s.try_into().ok()?, o))),
+        ("tema", 3, Box::new(|s, o| pubd::tema_resume(c, 5, from, s.try_into().ok()?, o))),
+        ("trix", 5, Box::new(|s, o| pubd::trix_resume(c, 5, from, s.try_into().ok()?, o))),
+        ("tsi", 7, Box::new(|s, o| pubd::tsi_resume(c, 6, 3, from, s.try_into().ok()?, o))),
+        ("wad", 4, Box::new(|s, o| pubd::wad_resume(h, l, c, from, s.try_into().ok()?, o))),
         ("plus_dm", 3, Box::new(|s, o| pubd::plus_dm_resume(h, l, 5, from, s, o))),
         ("minus_dm", 3, Box::new(|s, o| pubd::minus_dm_resume(h, l, 5, from, s, o))),
         ("plus_di", 5, Box::new(|s, o| pubd::plus_di_resume(h, l, c, 5, from, s, o))),
@@ -159,11 +171,15 @@ fn a_resume_declines_a_state_of_another_length() {
             let mut state = vec![1.0; len];
             if len == *own {
                 match *name {
-                    "ema" | "smma" => state[1..].fill(0.0),
+                    "ema" | "smma" | "efi" => {
+                        let activity = pubd::SmoothingCodec::ema(5).capture(&[1.0; 5]).unwrap();
+                        let mut words = Vec::new();
+                        activity.snapshot_into(&mut words);
+                        state[..words.len()].copy_from_slice(&words);
+                    }
                     "trix" => state[3..5].fill(0.0),
                     "nvi" | "pvi" => state[1..3].fill(0.0),
                     "asi" => state[1] = 0.0,
-                    "efi" => state[1..3].fill(0.0),
                     "ad" | "obv" | "pvt" | "wad" | "plus_dm" | "minus_dm" => state[1..3].copy_from_slice(&volas_numeric::scale::ScalePower::LOWERED.encode()),
                     "adosc" | "macd_signal" | "plus_di" | "minus_di" | "dx" | "adx" | "adxr" => state[3..5].copy_from_slice(&volas_numeric::scale::ScalePower::LOWERED.encode()),
                     "tsi" => state[4..6].copy_from_slice(&volas_numeric::scale::ScalePower::LOWERED.encode()),
@@ -181,8 +197,9 @@ fn a_resume_declines_a_state_of_another_length() {
     }
     // the raw kernels of the always-resuming lines take their state as the array it is
     let mut out = Vec::new();
+    let state = ind::ema_final_state(&c[..from], 5).unwrap();
     assert_eq!(
-        ind::ema_resume(c, 5, from, &[c[from - 1], 0.0, 0.0], &mut out).unwrap().len(),
+        ind::ema_resume(c, 5, from, &state, &mut out).unwrap().len(),
         ind::SmoothingCodec::WORDS,
     );
     assert_eq!(ind::t3_resume(c, 5, 0.7, from, &[1.0; 6], &mut out).unwrap().len(), 6);
@@ -274,13 +291,18 @@ fn keltner_resumes_decline_invalid_extents() {
 }
 
 #[test]
-fn sar_empty_tail_uses_complete_row_history() {
+fn sar_resume_reads_only_the_tail_after_the_validated_state() {
     let data = [1.0, f64::NAN, f64::NAN, f64::NAN, f64::NAN];
     let mut out = vec![42.0];
-    for end in [4, 5] {
-        assert!(volas_compute::indicators::sar_resume(&data[..end], &data[..end], 0.02, 0.2, 4, &[1.; 6], &mut out).is_none());
-        assert_eq!(out, [42.0]);
-    }
+    let state = [1.0; 6];
+    let unchanged = ind::sar_resume(&data[..4], &data[..4], 0.02, 0.2, 4, &state, &mut out).unwrap();
+    assert_eq!(unchanged, state);
+    assert_eq!(out, [42.0]);
+    let next = ind::sar_resume(&data, &data, 0.02, 0.2, 4, &state, &mut out).unwrap();
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0], 42.0);
+    assert_eq!(out[1], 1.0);
+    assert_eq!(next.len(), state.len());
 }
 
 #[test]
@@ -385,8 +407,8 @@ fn mavp_period_keeps_unsigned_bounds() {
     assert_eq!(ind::mavp_period(-5.0, p, usize::MAX), Some(p));
     assert_eq!(ind::mavp_period(7.9, 2, 10), Some(7));
     assert_eq!(ind::mavp_period(f64::NAN, 2, 10), None);
-    assert_eq!(ind::mavp_period(f64::INFINITY, 2, 10), None);
-    assert_eq!(ind::mavp_period(f64::NEG_INFINITY, 2, 10), None);
+    assert_eq!(ind::mavp_period(f64::INFINITY, 2, 10), Some(10));
+    assert_eq!(ind::mavp_period(f64::NEG_INFINITY, 2, 10), Some(2));
     assert_eq!(ind::mavp_period(5.0, p, p - 1), None);
 }
 
@@ -533,7 +555,7 @@ fn sarext_raw_state_and_resume_entries_decline_invalid_parameters() {
 
 #[test]
 fn sarext_complete_entries_decline_invalid_parameters() {
-    use volas_compute::indicators as pubd;
+    use volas_compute::raw::indicators as pubd;
 
     let clean = [1e308; 12];
     let mut gapped = clean;
@@ -668,7 +690,7 @@ fn sarext_wide_exponent_overflow_on_raw_missing_prices_propagates_instead_of_pan
 
 #[test]
 fn sar_raw_and_complete_entries_decline_invalid_parameters() {
-    use volas_compute::indicators as pubd;
+    use volas_compute::raw::indicators as pubd;
 
     let high = [10.0, 12.0, 14.0, 13.0, 15.0];
     let low = [8.0, 9.0, 11.0, 10.0, 12.0];

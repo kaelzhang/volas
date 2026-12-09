@@ -98,6 +98,143 @@ fn measure_allocs<T>(f: impl FnOnce() -> T) -> (T, usize, usize, usize) {
     (out, calls, bytes, largest)
 }
 
+#[test]
+fn fixed_column_realization_prices_the_value_and_validity_owners() {
+    use volas_core::{BufferKind, Lifetime, MaterializationPlan, MemoryBudget, SharingMode, ValiditySpec};
+
+    for (rows, missing) in [(0, 0), (64, 0), (64, 3), (65, 65), (256, 3)] {
+        let validity = if missing == 0 {
+            ValiditySpec::None
+        } else {
+            ValiditySpec::Bitmap { rows }
+        };
+        let kind = BufferKind::FixedColumn {
+            dtype: DType::F64,
+            rows,
+            spare: 0,
+            validity,
+        };
+        let owners = kind.vec_column_owner_bytes().unwrap();
+        let plan = || {
+            let (mut plan, slot) = MaterializationPlan::single("fixed column realization", rows, kind);
+            let owner_slot = plan.push(
+                BufferKind::Overhead { bytes: owners },
+                SharingMode::Owned,
+                Lifetime::Persistent,
+            );
+            (plan, slot, owner_slot)
+        };
+        let (too_small, _, _) = plan();
+        let quoted = too_small.peak_bytes();
+        let mut budget = MemoryBudget::with_cap(Some(quoted as u64 - 1));
+        assert!(matches!(too_small.admit(&mut budget), Err(VolasError::Memory(_))));
+        assert_eq!(budget.committed(), 0);
+
+        let (plan, slot, owner_slot) = plan();
+        let mut budget = MemoryBudget::with_cap(Some(quoted as u64));
+        let mut admitted = plan.admit(&mut budget).unwrap();
+        let (values, payload_allocs, payload_bytes, _) =
+            measure_allocs(|| admitted.alloc_repeat(slot, 7.0, rows).unwrap());
+        let (mask, mask_allocs, mask_bytes, _) = measure_allocs(|| {
+            if missing == 0 {
+                volas_core::Validity::dense()
+            } else {
+                admitted.alloc_validity_from_iter(slot, rows, (0..rows).map(|row| row >= missing)).unwrap()
+            }
+        });
+        let (column, value_allocs, value_bytes, _) = measure_allocs(|| {
+            Column::f64_with(values, mask).unwrap()
+        });
+        assert_eq!(column.null_count(), missing);
+        assert_eq!(column.len(), rows);
+        assert_eq!(payload_allocs, usize::from(rows != 0));
+        assert_eq!(mask_allocs, if missing == 0 { 0 } else { 3 });
+        assert_eq!(value_allocs, 1);
+        let measured = (payload_bytes + mask_bytes + value_bytes) as u128;
+        assert_eq!(quoted, measured, "{rows} rows, {missing} missing. Payload {payload_bytes}, validity {mask_bytes}, value owner {value_bytes}");
+        admitted.claim_external(owner_slot, (mask_bytes + value_bytes) as u128 - validity.bytes());
+        admitted.finish();
+    }
+}
+
+#[test]
+fn admitted_f64_prefix_result_allocates_only_values() {
+    use volas_core::{BufferKind, MaterializationPlan, MemoryBudget};
+
+    for (rows, missing) in [(0, 0), (64, 0), (64, 3), (65, 65), (128, 64), (256, 3)] {
+        let kind = BufferKind::f64_with_missing_prefix(rows);
+        let payload = (8 * rows) as u64;
+        assert_eq!(kind.vec_column_owner_bytes(), Some(0));
+        assert_eq!(kind.bytes(), u128::from(payload));
+        let plan = || MaterializationPlan::single("F64 prefix result", rows, kind);
+        if let Some(cap) = payload.checked_sub(1) {
+            let (plan, _) = plan();
+            let mut budget = MemoryBudget::with_cap(Some(cap));
+            assert!(matches!(plan.admit(&mut budget), Err(VolasError::Memory(_))));
+            assert_eq!(budget.committed(), 0);
+        }
+
+        let (plan, slot) = plan();
+        let mut budget = MemoryBudget::with_cap(Some(payload));
+        let (column, calls, bytes, _) = measure_allocs(|| {
+            let mut admitted = plan.admit(&mut budget).unwrap();
+            let values = admitted.alloc_repeat(slot, 7.0, rows).unwrap();
+            let column = admitted.publish_f64_with_missing_prefix(slot, values, missing).unwrap();
+            admitted.finish();
+            assert_eq!(column.validity().bitmap().map(|mask| mask.null_count()), (missing != 0).then_some(missing));
+            assert!((0..rows).all(|row| column.is_valid(row) == (row >= missing)));
+            column
+        });
+        assert_eq!(calls, usize::from(rows != 0));
+        assert_eq!(bytes, payload as usize);
+        assert_eq!(budget.committed(), u128::from(payload));
+        assert_eq!(column.allocated_bytes(), u128::from(payload));
+        assert_eq!(column.len(), rows);
+    }
+}
+
+#[test]
+fn prefix_result_preserves_slice_sharing_and_copy_on_write() {
+    use volas_core::{BufferKind, MaterializationPlan, MemoryBudget, Scalar};
+
+    let (plan, slot) = MaterializationPlan::single("F64 prefix result", 130, BufferKind::f64_with_missing_prefix(130));
+    let mut budget = MemoryBudget::with_cap(Some(1040));
+    let mut admitted = plan.admit(&mut budget).unwrap();
+    let values = admitted.alloc_repeat(slot, 7.0, 130).unwrap();
+    let ptr = values.as_ptr();
+    let mut column = admitted.publish_f64_with_missing_prefix(slot, values, 65).unwrap();
+    admitted.finish();
+
+    let slice = column.slice(63, 67).unwrap();
+    assert_eq!(slice.null_count(), 2);
+    assert_eq!(slice.numeric_scalar_at(1).unwrap(), Scalar::NA(DType::F64));
+    assert_eq!(slice.numeric_scalar_at(2).unwrap(), Scalar::F64(7.0));
+    assert_eq!(column.slice(65, 130).unwrap().null_count(), 0);
+    assert_eq!(column.slice(0, 64).unwrap().null_count(), 64);
+
+    let ColumnView::F64(buf, _) = column.view() else { unreachable!() };
+    let export = buf.keepalive();
+    let (snapshot, calls, _, _) = measure_allocs(|| column.clone());
+    assert_eq!(calls, 0);
+    assert_eq!(snapshot.storage_identity(), column.storage_identity());
+    assert_eq!(snapshot.as_f64().unwrap().as_ptr(), ptr);
+
+    column.scatter(&[0, 129], &Column::f64(vec![9.0, f64::NAN])).unwrap();
+    assert_ne!(column.as_f64().unwrap().as_ptr(), ptr);
+    assert_eq!(column.numeric_scalar_at(0).unwrap(), Scalar::F64(9.0));
+    assert!(column.valid_float_facts().has_nan);
+    assert_eq!(snapshot.numeric_scalar_at(0).unwrap(), Scalar::NA(DType::F64));
+    assert_eq!(snapshot.numeric_scalar_at(129).unwrap(), Scalar::F64(7.0));
+    assert!(!snapshot.valid_float_facts().has_nan);
+    drop(snapshot);
+    assert_eq!(unsafe { *ptr.add(129) }, 7.0);
+    drop(export);
+
+    column.append(&Column::f64(vec![12.0])).unwrap();
+    assert_eq!(column.numeric_scalar_at(130).unwrap(), Scalar::F64(12.0));
+    assert_eq!(column.null_count(), 64);
+}
+
 fn fail_alloc<T>(min_size: usize, skip: usize, f: impl FnOnce() -> T) -> (T, bool) {
     let _guard = Disarm;
     FIRED.with(|flag| flag.set(false));
@@ -152,12 +289,16 @@ fn check_mapped_fold_checkpoint(replace: bool) {
     )
     .unwrap();
 
+    let raw = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![3, 7])], None).unwrap();
+    let layout = FoldLayout::new(&raw, |_| CombineOp::Sum, Default::default()).unwrap();
+    let mut checkpoint = layout.seed_checkpoint(&raw, &[0, 1], &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let selected = source.select(&["x".into()]).unwrap();
     current
         .fold_with_checkpoint(
             &mut before,
-            &source,
-            &[(0, 1, CombineOp::Sum)],
-            &[false, false],
+            &selected,
+            &[(0, 0, CombineOp::Sum)],
+            &mut checkpoint,
             replace,
         )
         .unwrap();
@@ -194,9 +335,13 @@ fn refold_replace_string_avoids_before_copy_and_dead_na_payload() {
         DataFrame::new(vec!["s".into()], vec![Column::str_from_options([None])], None).unwrap();
     let ops = [(0, 0, CombineOp::Replace)];
 
+    let raw = DataFrame::new(vec!["s".into()], vec![Column::concat(&[before.column("s").unwrap(), current.column("s").unwrap()]).unwrap()], None).unwrap();
+    let options = volas_core::ReductionOptions { skipna: false, ..Default::default() };
+    let layout = FoldLayout::new(&raw, |_| CombineOp::Replace, options).unwrap();
+    let mut checkpoint = layout.seed_checkpoint(&raw, &[0, 1], &mut volas_core::MemoryBudget::host_default()).unwrap();
     // Replacing a short string with another short string must never copy `before`'s 64 KiB payload.
     let (res, _, _, largest) = measure_allocs(|| {
-        current.fold_with_checkpoint(&mut before, &src_short, &ops, &[false], true)
+        current.fold_with_checkpoint(&mut before, &src_short, &ops, &mut checkpoint, true)
     });
     res.unwrap();
     assert!(
@@ -207,7 +352,7 @@ fn refold_replace_string_avoids_before_copy_and_dead_na_payload() {
 
     // Replacing with <NA> must clear `current`'s stored payload rather than copying `before`.
     let (res, _, _, largest) = measure_allocs(|| {
-        current.fold_with_checkpoint(&mut before, &src_na, &ops, &[false], true)
+        current.fold_with_checkpoint(&mut before, &src_na, &ops, &mut checkpoint, true)
     });
     res.unwrap();
     assert!(
@@ -234,9 +379,11 @@ fn refold_keep_new_bar_does_not_overreserve_incoming_string() {
     )
     .unwrap();
     let ops = [(0, 0, CombineOp::Keep)];
+    let layout = FoldLayout::new(&current, |_| CombineOp::Keep, Default::default()).unwrap();
+    let mut checkpoint = layout.seed_checkpoint(&current, &[0], &mut volas_core::MemoryBudget::host_default()).unwrap();
 
     let (res, _, _, largest) = measure_allocs(|| {
-        current.fold_with_checkpoint(&mut before, &incoming, &ops, &[false], false)
+        current.fold_with_checkpoint(&mut before, &incoming, &ops, &mut checkpoint, false)
     });
     res.unwrap();
     assert!(
@@ -269,16 +416,16 @@ fn checkpoint_refold_publishes_target_without_second_admission_or_dead_payload()
         Some(idx),
     )
     .unwrap();
-    let layout = FoldLayout::new(&target, |_| CombineOp::Replace).unwrap();
+    let layout = FoldLayout::new(&target, |_| CombineOp::Replace, Default::default()).unwrap();
     let admitted = layout.admit(&target, &incoming).unwrap();
     let bar = admitted.bar(0).unwrap();
-    let mut cache = None;
+    let mut checkpoint = layout.seed_checkpoint(&current, &[0], &mut volas_core::MemoryBudget::host_default()).unwrap();
     let plan = bar
-        .prepare_checkpoint(&mut current, &mut before, &mut cache, &[false], true, || Ok(()))
+        .prepare_checkpoint(&mut current, &mut before, &[(0, 0, CombineOp::Replace)], &mut checkpoint, true)
         .unwrap();
 
     // No 64 KiB+ allocation should occur when refolding a short cell to <NA> with a large `before`.
-    let (res, fired) = fail_alloc(65_536, 0, || plan.refold(&mut target, true));
+    let (res, fired) = fail_alloc(65_536, 0, || plan.fold(&mut target, &mut volas_core::MemoryBudget::host_default(), |_| Ok(())));
     assert!(
         !fired && res.is_ok(),
         "refold with NA replacement must not allocate before's 70 KiB string (fired={fired}, res={res:?})"

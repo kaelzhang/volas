@@ -88,7 +88,10 @@ fn emv_terms_with_recovery(high: &[f64], low: &[f64], volume: &[f64], terms: &mu
 #[inline]
 fn emv_term(high: &[f64], low: &[f64], volume: &[f64], i: usize) -> f64 {
     if i == 0 { return f64::NAN; }
-    let bar = [high[i], low[i], high[i - 1], low[i - 1], volume[i]];
+    emv_term_at([high[i], low[i], high[i - 1], low[i - 1], volume[i]])
+}
+
+fn emv_term_at(bar: [f64; 5]) -> f64 {
     let (distance, resolved, range, scaled_volume, box_size) = emv_parts(bar);
     let value = distance / box_size;
     if value.is_finite() && (range == 0.0 || (resolved && rounded_box(scaled_volume, box_size))) {
@@ -115,7 +118,7 @@ fn rounded_box(scaled_volume: f64, box_size: f64) -> bool {
 
 #[inline]
 fn wide_distance(distance: f64, resolved: bool, high: f64, low: f64, prior_high: f64, prior_low: f64) -> Wide {
-    if resolved {
+    if resolved || [high, low, prior_high, prior_low].iter().any(|value| !value.is_finite()) {
         Wide::of(distance)
     } else {
         midpoint_diff_wide(high, low, prior_high, prior_low).mean(1)
@@ -125,6 +128,10 @@ fn wide_distance(distance: f64, resolved: bool, high: f64, low: f64, prior_high:
 #[cold]
 #[inline(never)]
 fn emv_window_wide(high: &[f64], low: &[f64], volume: &[f64], row: usize, n: usize) -> f64 {
+    emv_window_wide_at(|i| [high[i], low[i], high[i - 1], low[i - 1], volume[i]], row, n)
+}
+
+fn emv_window_wide_at(bar: impl Fn(usize) -> [f64; 5], row: usize, n: usize) -> f64 {
     use volas_numeric::quotient::QuotientSum;
     use volas_numeric::wide::WideSum;
     let mut sum = QuotientSum::default();
@@ -132,7 +139,7 @@ fn emv_window_wide(high: &[f64], low: &[f64], volume: &[f64], row: usize, n: usi
         if i == 0 {
             return f64::NAN;
         }
-        let bar = [high[i], low[i], high[i - 1], low[i - 1], volume[i]];
+        let bar = bar(i);
         if crate::missing::any_of(&bar) {
             return f64::NAN;
         }
@@ -209,11 +216,19 @@ pub fn emv_step(
     if row >= high.len() {
         return None;
     }
-    let value = kernels::sma_step(n, row, |j| emv_term(high, low, volume, j), state, next)?;
-    Some(if value.is_finite() || row + 1 < n { value } else {
-        emv_window_wide(high, low, volume, row, n)
-    })
+    emv_step_at(n, row, |i| [high[i], low[i], high[i - 1], low[i - 1], volume[i]], state, next)
 }
+}
+
+pub(crate) fn emv_step_at(
+    period: usize, row: usize, bar: impl Fn(usize) -> [f64; 5], state: &[f64], next: &mut [f64],
+) -> Option<f64> {
+    let value = kernels::sma_step(period, row, |j| {
+        if j == 0 { f64::NAN } else { emv_term_at(bar(j)) }
+    }, state, next)?;
+    Some(if value.is_finite() || row + 1 < period { value } else {
+        emv_window_wide_at(bar, row, period)
+    })
 }
 
 #[doc(hidden)]

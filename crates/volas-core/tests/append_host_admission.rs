@@ -102,7 +102,10 @@ fn append_and_replace_admit_cumulative_cross_column_growth_against_host_memory()
 
     // 4. Shared wide frame forming-row fold / write_folded_row / refold_forming_row COW.
     let ops: Vec<(usize, usize, CombineOp)> = (0..ncols).map(|i| (i, i, CombineOp::Sum)).collect();
-    let err = wide.check_forming_fold(nrows - 1, &one, 0, &ops).unwrap().land().unwrap_err();
+    let seed = wide.slice_data(nrows - 1, nrows).unwrap();
+    let layout = volas_core::FoldLayout::new(&seed, |_| CombineOp::Sum, Default::default()).unwrap();
+    let mut fold = layout.seed_checkpoint(&seed, &[0], &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let err = wide.check_forming_fold(nrows - 1, &one, 0, &ops, Default::default(), &mut fold).unwrap().land().unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
     assert_eq!(wide.column("c0").unwrap().get_f64(nrows - 1), 1.0);
 
@@ -110,7 +113,7 @@ fn append_and_replace_admit_cumulative_cross_column_growth_against_host_memory()
     assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
     assert_eq!(wide.column("c0").unwrap().get_f64(nrows - 1), 1.0);
 
-    let err = wide.refold_forming_row(nrows - 1, &one, &ops).unwrap_err();
+    let err = wide.check_refold_forming_row(nrows - 1, &one, &ops, Default::default()).unwrap().land().unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
     assert_eq!(wide.column("c0").unwrap().get_f64(nrows - 1), 1.0);
 
@@ -158,8 +161,10 @@ fn empty_append_multi_write_scatter_and_keep_fold_edge_cases() {
     // Forming-row fold with CombineOp::Keep on a string column keeps the first value.
     let mut str_df = DataFrame::new(vec!["s".into()], vec![Column::str(vec!["keep".into()])], None).unwrap();
     let incoming = DataFrame::new(vec!["s".into()], vec![Column::str(vec!["ignored".into()])], None).unwrap();
+    let layout = volas_core::FoldLayout::new(&str_df, |_| CombineOp::Keep, Default::default()).unwrap();
+    let mut fold = layout.seed_checkpoint(&str_df, &[0], &mut volas_core::MemoryBudget::host_default()).unwrap();
     str_df
-        .check_forming_fold(0, &incoming, 0, &[(0, 0, CombineOp::Keep)])
+        .check_forming_fold(0, &incoming, 0, &[(0, 0, CombineOp::Keep)], Default::default(), &mut fold)
         .unwrap()
         .land()
         .unwrap();

@@ -48,11 +48,24 @@ def test_flexible_text_write_precedes_view_creation():
 
 @pytest.mark.parametrize('dtype', ['U0', '<U2', '>U2', 'S0', 'S2', 'T', 'O'])
 def test_text_export_preserves_numpy_descriptor_and_cells(dtype):
-    cells = ['abc', None, 'xy']
-    fill = 'missing'
-    frame = DataFrame({'text': cells})
     requested = np.dtype(dtype)
-    expected = np.asarray(['abc', fill, 'xy'], dtype=object).astype(requested)
+    long = DataFrame({'text': ['abc', None, 'xy']})
+    long_fill = b'missing' if dtype.startswith('S') else 'missing'
+    if dtype.endswith('2'):
+        fill = b'na' if dtype.startswith('S') else 'na'
+        for obj in (long['text'], long):
+            with pytest.raises(OverflowError, match='a value does not fit'):
+                obj.to_numpy(dtype=dtype, na_value=fill)
+        first = 'ab'
+        frame = DataFrame({'text': [first, None, 'xy']})
+        for obj in (frame['text'], frame):
+            with pytest.raises(OverflowError, match='na_value is not exactly representable'):
+                obj.to_numpy(dtype=dtype, na_value=long_fill)
+    else:
+        first = 'abc'
+        frame = long
+        fill = long_fill
+    expected = np.asarray([first, fill, 'xy'], dtype=object).astype(requested)
     for result in (frame['text'].to_numpy(dtype=dtype, na_value=fill),
                    frame.to_numpy(dtype=dtype, na_value=fill)[:, 0]):
         assert result.dtype == expected.dtype
@@ -64,6 +77,12 @@ def test_text_export_preserves_numpy_descriptor_and_cells(dtype):
 def test_void_and_bool_export_keep_numpy_conversion(dtype):
     cells = np.array([257, 0, -1], dtype=np.int64)
     frame = DataFrame({'value': cells})
+    if dtype == '?':
+        for obj in (frame['value'], frame):
+            with pytest.raises(OverflowError, match='outside the range of bool'):
+                obj.to_numpy(dtype=dtype)
+        cells = np.array([1, 0, 1], dtype=np.int64)
+        frame = DataFrame({'value': cells})
     expected = cells.astype(dtype)
     for result in (frame['value'].to_numpy(dtype=dtype), frame.to_numpy(dtype=dtype)[:, 0]):
         assert result.dtype == expected.dtype
@@ -109,9 +128,11 @@ def test_bytes_and_void_declarations_keep_the_same_zero_read_refusal(dtype):
 
 def test_unsupported_conversions_keep_the_numpy_error_classes():
     frame = DataFrame({'text': ['é', None]})
-    with pytest.raises(UnicodeEncodeError):
+    with pytest.raises(TypeError, match='without na_value'):
         frame.to_numpy(dtype='S2')
-    with pytest.raises(ValueError, match='cannot convert a string column'):
+    with pytest.raises(UnicodeEncodeError):
+        frame.to_numpy(dtype='S2', na_value=b'')
+    with pytest.raises(TypeError, match='cannot convert a string column'):
         frame.to_numpy(dtype='?')
     with pytest.raises(TypeError):
         frame.to_numpy(dtype='unknown-dtype')
@@ -121,8 +142,12 @@ def test_unsupported_conversions_keep_the_numpy_error_classes():
 def test_flexible_text_write_keeps_mask_and_noncontiguous_row_order(dtype, fill):
     frame = DataFrame({'text': ['a', 'unused', None, 'skip', 'long']})
     rows = [4, 2, 0]
-    expected = np.asarray(['long', fill, 'a'], dtype=object).astype(dtype)
     selected = frame.iloc[rows]
+    for obj in (selected['text'], selected):
+        with pytest.raises(OverflowError, match='na_value is not exactly representable'):
+            obj.to_numpy(dtype=dtype, na_value=fill)
+    dtype = dtype[0] + '4'
+    expected = np.asarray(['long', fill, 'a'], dtype=object).astype(dtype)
     series = selected['text'].to_numpy(dtype=dtype, na_value=fill)
     matrix = selected.to_numpy(dtype=dtype, na_value=fill)
     assert series.shape == (3,)

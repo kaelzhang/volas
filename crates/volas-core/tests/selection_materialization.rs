@@ -98,6 +98,7 @@ fn lead_uses_dtype_specific_missing_cells_for_columns_without_history() {
     .unwrap()
     .with_continuation(
         Continuation {
+            source_history: volas_core::SourceHistory { spans: vec![volas_core::GenerationSpan { rows: 0..2, generation: volas_core::SourceGeneration::from_words([0, 0, 1]).unwrap() }] },
             origin: 1,
             stale_by_write: false,
             lead_rows: 1,
@@ -112,14 +113,13 @@ fn lead_uses_dtype_specific_missing_cells_for_columns_without_history() {
     let led = frame.led(&frame, 1).unwrap();
     assert_eq!(led.origin(), 0);
     assert_eq!(led.column("held").unwrap().as_i64().unwrap(), &[2, 4]);
-    assert!(led
-        .column("price")
-        .unwrap()
-        .equals(&Column::f32(vec![f32::NAN, 0.25])));
-    assert_eq!(
-        led.column("instant").unwrap().as_datetime().unwrap(),
-        &[i64::MIN, 42]
-    );
+    let price = led.column("price").unwrap();
+    assert_eq!(price.dtype(), volas_core::DType::F32);
+    assert!(!price.is_valid(0) && price.is_valid(1));
+    assert_eq!(price.get_f64(1), 0.25);
+    let instant = led.column("instant").unwrap();
+    assert!(!instant.is_valid(0) && instant.is_valid(1));
+    assert_eq!(instant.as_datetime().unwrap()[1], 42);
     let tag = led.column("tag").unwrap();
     assert!(!tag.is_valid(0));
     assert!(tag.is_valid(1));

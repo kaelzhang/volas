@@ -7,7 +7,7 @@ use super::{
     Words,
 };
 use crate::raw::indicators as raw;
-use volas_core::Clock;
+use crate::raw::kernels::clock;
 
 #[derive(Default)]
 pub(super) struct TrueRange {
@@ -25,10 +25,10 @@ impl TrueRange {
         options: IndicatorOptions,
     ) -> Result<(bool, Option<f64>)> {
         let policy = options.nan_policy;
-        let prior = self.close.filter(|_| {
-            options.window_clock == Clock::Observations
-                || cursor.last_observation == absolute.checked_sub(1)
-        });
+        if options.window_clock == volas_core::Clock::Observations && !input.complete(3, policy) {
+            return Ok((false, None));
+        }
+        let prior = clock::lagged(cursor.last_observation.zip(self.close), absolute, options.window_clock);
         let output = if let Some(close) = prior {
             read_deferred(
                 [
@@ -99,7 +99,6 @@ impl Macd {
 
     pub(super) fn advance(
         &mut self,
-        fast: usize,
         histogram: bool,
         absolute: usize,
         input: RowInput<'_>,
@@ -110,11 +109,7 @@ impl Macd {
         };
         let mut next = *self;
         let clock = options.recursive_clock;
-        let fast_value = if next.slow.seed_remaining() <= fast {
-            next.fast.advance(absolute, value, clock)
-        } else {
-            None
-        };
+        let fast_value = next.fast.advance(absolute, value, clock);
         let slow_value = next.slow.advance(absolute, value, clock);
         let line = fast_value
             .zip(slow_value)
@@ -128,7 +123,12 @@ impl Macd {
                 super::classify(&[Some(line.value)], options.nan_policy)?;
                 if let Some(value) = signal.advance(absolute, line.value, clock) {
                     output = Some(if histogram {
-                        line.difference(project(*signal, value)).value
+                        let signal = project(*signal, value);
+                        if line.is_extended() || signal.is_extended() {
+                            line.difference(signal).value
+                        } else {
+                            line.value - value
+                        }
                     } else {
                         value
                     });
@@ -170,14 +170,10 @@ impl Macd {
         let slow_stage = stage(slow, 1)?;
         let fast_stage = stage(fast, 0)?;
         let remaining = slow_stage.seed_remaining();
+        let observed = slow - remaining;
         if slow_stage.last_observation() != cursor.last_observation
-            || fast_stage.seed_remaining() != remaining.min(fast)
-            || fast_stage.last_observation()
-                != if remaining >= fast {
-                    None
-                } else {
-                    cursor.last_observation
-                }
+            || fast_stage.last_observation() != cursor.last_observation
+            || fast_stage.seed_remaining() != fast.saturating_sub(observed)
         {
             return None;
         }
@@ -289,35 +285,30 @@ impl Swing {
     pub(super) fn advance(
         &mut self,
         limit: f64,
+        cursor: IndicatorCursor,
+        absolute: usize,
         input: RowInput<'_>,
-        policy: NanPolicy,
+        options: IndicatorOptions,
     ) -> Result<(bool, Option<f64>)> {
-        let [open, close] = [input.deferred(0, policy), input.deferred(3, policy)];
-        let (Some(open), Some(close)) = (open, close) else {
+        let policy = options.nan_policy;
+        let Some([open, high, low, close]) = input.read([0, 1, 2, 3], policy)? else {
             return Ok((false, None));
         };
-        let Some([previous_open, previous_close]) = self.previous else {
-            self.previous = Some([open, close]);
-            return Ok((true, Some(0.0)));
+        let prior = clock::lagged(cursor.last_observation.zip(self.previous), absolute, options.window_clock);
+        let endpoint = [Deferred::Number(open), Deferred::Number(close)];
+        let Some([previous_open, previous_close]) = prior else {
+            let first = self.previous.is_none();
+            self.previous = Some(endpoint);
+            return Ok((true, first.then_some(0.0)));
         };
-        let reads = [
-            Some(open),
-            input.deferred(1, policy),
-            input.deferred(2, policy),
-            Some(close),
-            Some(previous_open),
-            Some(previous_close),
-        ];
-        let Some(bar) = read_deferred(reads, policy)? else {
-            return Ok((false, None));
-        };
+        let bar = [open, high, low, close, previous_open.read(policy)?, previous_close.read(policy)?];
+        self.previous = Some(endpoint);
         let result = if bar.iter().any(|value| value.is_nan()) {
             self.total = [f64::NAN, 0.0];
             f64::NAN
         } else {
             raw::asi_add(&mut self.total, bar, limit)
         };
-        self.previous = Some([open, close]);
         Ok((true, Some(result)))
     }
 
@@ -366,6 +357,9 @@ impl Force {
         input: RowInput<'_>,
         policy: NanPolicy,
     ) -> Result<(bool, Option<f64>)> {
+        if !input.complete(2, policy) {
+            return Ok((false, None));
+        }
         let Some(close) = input.deferred(0, policy) else {
             return Ok((false, None));
         };
@@ -402,6 +396,7 @@ impl Force {
             SmoothingCodec::ema(period),
             &words.array::<{ Stage::WORDS }>(2),
             &cursor.range(),
+            false,
         )?;
         let close = if cursor.last_observation.is_some() {
             Some(Deferred::restore(words.array(0))?)

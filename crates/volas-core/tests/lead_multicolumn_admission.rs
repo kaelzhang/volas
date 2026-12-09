@@ -139,23 +139,27 @@ fn lead_before_with_older_lead_and_raw_checkpoint_admits_total_bytes() {
     let reach = Reach { lookback: 4, resume: 5, continuation: 4, history: History::Carried };
     let mut base = DataFrame::new(names.clone(), cols, None).unwrap();
     base.set_column("rec", Column::f64(vec![0.0; 4])).unwrap();
+    let source = volas_core::SourceGeneration::from_words([0, 0, 1]).unwrap();
     let carried = volas_core::Continuation {
+        source_history: volas_core::SourceHistory { spans: vec![volas_core::GenerationSpan { rows: 6..14, generation: source }] },
         origin: 10,
         stale_by_write: false,
         lead_rows: 2,
         lead: lead_pairs,
         computed: vec![volas_core::ComputedContinuation {
-            name: "rec".to_string(),
+            name: "rec".to_string(), binding_key: "rec".into(), options: Default::default(),
             valid_rows: 4,
             since: 6,
             first_present: Some(6),
             state: None,
             state_before_last: None,
             checkpoint: Some(Checkpoint::with_raw(
-                7,
-                2,
+                volas_core::CheckpointBinding {
+                    key: "rec".into(), options: Default::default(), source,
+                    history_start: 6, covered: 6..8, phase: volas_core::CheckpointPhase::Closed,
+                },
                 vec![("close".to_string(), Column::f64(vec![-2.0, -1.0]))],
-            )),
+            ).unwrap()),
             lost: None,
         }],
     };

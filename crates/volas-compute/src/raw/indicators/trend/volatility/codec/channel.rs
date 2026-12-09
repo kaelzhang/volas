@@ -4,6 +4,7 @@ use volas_numeric::ieee::near_decay;
 use super::super::{ATR_WORDS, atr_seed_small, tr_lowered, tr_value};
 use super::{Atr, Projection, VolatilityCodec, Wilder, channel_band};
 use crate::column_kernel::average::Stage;
+use crate::raw::kernels::clock;
 use crate::resume::activity::RowInput;
 use crate::resume::exact_average::Numerator;
 use crate::resume::{
@@ -12,7 +13,7 @@ use crate::resume::{
 };
 
 impl VolatilityCodec {
-    /// Evaluate a channel with independently observed close and true-range stages.
+    /// Evaluate a channel with independently observed center and range stages.
     pub(crate) fn channel_column(
         self,
         inputs: [&Column; 3],
@@ -26,7 +27,7 @@ impl VolatilityCodec {
     }
 }
 
-/// Separate observation clocks for the center line, range and source lag.
+/// The center observes closes, while the range observes H/L with a prior close.
 pub(crate) struct ChannelActivity {
     midline: Stage,
     prior_close: Option<(usize, f64)>,
@@ -66,20 +67,11 @@ impl ChannelActivity {
         input: RowInput<'_>,
         options: IndicatorOptions,
     ) -> Result<(bool, Option<f64>)> {
-        let close = input.read([2], options.nan_policy)?.map(|[close]| close);
-        let prior = self.prior_close.filter(|(prior, _)| {
-            options.window_clock == Clock::Observations || prior.checked_add(1) == Some(row)
-        });
-        let range = if let Some((_, previous_close)) = prior {
-            input
-                .read([0, 1], options.nan_policy)?
-                .map(|[high, low]| [high, low, previous_close])
-        } else {
-            None
-        };
-        if close.is_some() || options.window_clock == Clock::Positions {
-            self.prior_close = close.map(|close| (row, close));
-        }
+        let policy = options.nan_policy;
+        let bar = input.read([0, 1, 2], policy)?;
+        let close = bar.map(|[_, _, close]| close);
+        let prior = clock::advance_bar(&mut self.prior_close, row, close, options.window_clock);
+        let range = bar.zip(prior).map(|([high, low, _], prior)| [high, low, prior]);
         let mid = close.and_then(|close| {
             self.midline.advance(row, close, options.recursive_clock);
             self.midline.seeded()
@@ -94,7 +86,7 @@ impl ChannelActivity {
             Projection::Width(mult) => atr.kcw(mid.scaled(), mult),
             _ => unreachable!("validated volatility channel"),
         });
-        Ok((close.is_some() || range.is_some(), result))
+        Ok((bar.is_some(), result))
     }
 
     fn advance_range(
@@ -104,37 +96,19 @@ impl ChannelActivity {
         reads: [f64; 3],
         clock: Clock,
     ) -> Option<Atr> {
-        let elapsed = self
-            .prior_range
-            .replace(row)
-            .map_or(1, |previous| row - previous);
+        let elapsed = clock::elapsed(clock, row, self.prior_range.replace(row), 1);
         let nonfinite = reads.iter().any(|value| !value.is_finite());
-        let term = if reads.iter().any(|value| value.is_nan()) {
-            f64::NAN
-        } else {
-            tr_value(reads)
-        };
+        let term = crate::missing::term(&reads, tr_value(reads));
         let wilder = Wilder::new(period);
         let atr = if let Some(live) = self.atr {
-            if nonfinite || live.value().is_nan() {
-                let value = if term.is_nan() || live.value().is_nan() {
-                    f64::NAN
-                } else {
-                    wilder.plain(live.value(), term)
-                };
-                Atr::plain(value)
-            } else if clock == Clock::Positions && elapsed > 1 {
+            if elapsed > 1 {
                 live.advance_positions(period, reads, elapsed)
             } else {
                 live.step(wilder, reads)
             }
-        } else if period == 1 {
+        } else if wilder.is_identity() {
             self.seen = 1;
-            if nonfinite {
-                Atr::plain(term)
-            } else {
-                Atr::plain(f64::NAN).step(wilder, reads)
-            }
+            Atr::plain(f64::NAN).step(wilder, reads)
         } else {
             self.seen += 1;
             self.sum += term;

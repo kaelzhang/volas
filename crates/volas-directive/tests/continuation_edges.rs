@@ -1,4 +1,8 @@
 //! Continuations preserve typed operands, warm-up history and decline foreign states.
+
+#[path = "support/checkpoints.rs"]
+mod checkpoints;
+
 use std::ops::Range;
 
 use volas_core::{Checkpoint, Column, DataFrame, MemoryBudget, Result, VolasError};
@@ -63,7 +67,7 @@ fn a_warmup_checkpoint_keeps_bounded_state_without_raw_columns() {
     let cp = capture(&df, &node, 2, Default::default()).unwrap().unwrap();
     assert!(cp.state.is_some());
     assert!(cp.raw.is_empty());
-    let (got, next) = replay(&df.slice_data(2, 60).unwrap(), &node, &cp, 58, df.origin()).unwrap().unwrap();
+    let (got, next) = replay(&checkpoints::retained(&df, 2), &node, &cp, 58, df.origin()).unwrap().unwrap();
     let full = execute(&df, &node, Default::default()).unwrap();
     assert_eq!(got.to_f64_vec().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
         full.to_f64_vec().unwrap()[2..].iter().map(|v| v.to_bits()).collect::<Vec<_>>());
@@ -119,18 +123,20 @@ fn a_window_remainder_matches_single_and_multiple_row_ranges() {
 }
 
 #[test]
-fn finite_warmup_checkpoints_retain_expression_inputs_for_replay() {
+fn finite_warmup_checkpoints_keep_typed_operand_state_for_replay() {
     let df = frame();
     for text in ["-ma:5 + 2", "ma:5@(close + small)"] {
         let node = parse(text).unwrap();
         let cp = capture(&df, &node, 2, Default::default()).unwrap().unwrap();
-        assert!(cp.state.is_none());
-        assert!(!cp.raw.is_empty());
-        let (got, _) = replay(&df.slice_data(2, 60).unwrap(), &node, &cp, 58, df.origin()).unwrap().unwrap();
+        assert!(cp.state.is_some());
+        assert!(cp.raw.is_empty());
+        let (got, _) = replay(&checkpoints::retained(&df, 2), &node, &cp, 58, df.origin()).unwrap().unwrap();
         let full = execute(&df, &node, Default::default()).unwrap();
         for i in 0..got.len() {
-            let (a, b) = (got.get_f64(i), full.get_f64(i + 2));
-            assert!(a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan(), "{text} at {i}");
+            assert_eq!(got.is_valid(i), full.is_valid(i + 2), "{text} at {i}");
+            if got.is_valid(i) {
+                assert_eq!(got.get_f64(i).to_bits(), full.get_f64(i + 2).to_bits(), "{text} at {i}");
+            }
         }
     }
 }

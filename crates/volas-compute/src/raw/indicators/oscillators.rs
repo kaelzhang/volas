@@ -575,7 +575,7 @@ fn cog_row(close: &[f64], period: usize, i: usize, seen: usize, st: &mut [f64; C
         if (n.is_finite() & d.is_finite()) && (d != 0.0 || den.is_exact()) {
             cog_value(n, d)
         } else {
-            cog_recover(close, i, period)
+            cog_recover((0..period).map(|age| close[i - age]), period)
         }
     };
     st[0..2].copy_from_slice(&num.state());
@@ -602,22 +602,38 @@ fn cog_value(num: f64, den: f64) -> f64 {
 #[cold]
 #[inline(never)]
 fn cog_sums(price: impl Fn(usize) -> f64, i: usize, period: usize) -> [Csum; 2] {
-    Csum::settle(cog_seed(&price, i, period), || cog_seed(&price, i, period))
+    cog_sums_newest_first((0..period).map(|age| price(i - age)))
+}
+
+#[cold]
+#[inline(never)]
+fn cog_sums_newest_first(prices: impl Iterator<Item = f64> + Clone) -> [Csum; 2] {
+    Csum::settle(cog_seed(prices.clone()), || cog_seed(prices))
+}
+
+#[cold]
+pub(crate) fn cog_window(prices: impl Iterator<Item = f64> + Clone, period: usize) -> f64 {
+    let [num, den] = cog_sums_newest_first(prices.clone());
+    let (n, d) = (num.value(), den.value());
+    if n.is_finite() && d.is_finite() && (d != 0.0 || den.is_exact()) {
+        cog_value(n, d)
+    } else {
+        cog_recover(prices, period)
+    }
 }
 
 /// Fit at most `period` prices of at most `period` units of weight each, then
 /// round the two sums and divide in the same order as the ordinary path.
 #[cold]
 #[inline(never)]
-fn cog_recover(close: &[f64], i: usize, period: usize) -> f64 {
+fn cog_recover(prices: impl Iterator<Item = f64> + Clone, period: usize) -> f64 {
     use volas_numeric::ieee::{shift, unbiased_exponent};
     use volas_numeric::wide::{wide_mean, Wide};
 
     let scale = fit(period) * fit(period);
     let inverse = 1.0 / scale;
-    let prices = (0..period).map(|age| close[i - age]);
     if prices.clone().all(|p| (p * scale) * inverse == p) {
-        let [num, den] = cog_sums(|j| close[j] * scale, i, period);
+        let [num, den] = cog_sums_newest_first(prices.map(|p| p * scale));
         return cog_value(num.value(), den.value());
     }
 
@@ -635,10 +651,9 @@ fn cog_recover(close: &[f64], i: usize, period: usize) -> f64 {
 
 volas_numeric::fma_dispatch! {
 /// [`cog_sums`] over an [`Accumulator`], of the prices `price(j)`.
-fn cog_seed[A: Accumulator, P: Fn(usize) -> f64]::[A, P](price: P, i: usize, period: usize) -> [A; 2] {
+fn cog_seed[A: Accumulator, P: Iterator<Item = f64>]::[A, P](prices: P) -> [A; 2] {
     let (mut num, mut den) = (A::default(), A::default());
-    for age in 0..period {
-        let price = price(i - age); // age 0 = newest
+    for (age, price) in prices.enumerate() {
         num.add_prod((1 + age) as f64, price);
         den.add(price);
     }

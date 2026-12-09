@@ -1,50 +1,71 @@
-use volas_compute::window::{self as w, WindowError as E};
+use volas_compute::window::{self as w, WindowError as E, WindowMetric, WindowRequest};
+use volas_core::{Clock, Column, DType, MemoryBudget, NanPolicy, ReductionOptions, VolasError};
+
+fn assert_error<T: std::fmt::Debug>(result: Result<T, VolasError>, expected: E) {
+    let error = result.unwrap_err();
+    assert!(matches!(error, VolasError::Value(ref message) if *message == expected.to_string()), "{error}");
+}
 
 #[test]
 fn ewm_rejects_alpha_outside_its_domain() {
+    let mut budget = MemoryBudget::host_default();
     for a in [0., -1., 2., f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        for data in [&[][..], &[1., 3.][..]] {
-            assert_eq!(w::ewm_mean(data, a, false, false, 0), Err(E::Alpha));
-            assert_eq!(w::ewm_sum(data, a, false, 0), Err(E::Alpha));
-            assert_eq!(w::ewm_var(data, a, true, true, false, 0), Err(E::Alpha));
-            assert_eq!(w::ewm_cov(data, data, a, true, true, false, 0), Err(E::Alpha));
-            assert_eq!(w::ewm_corr(data, data, a, true, true, 0), Err(E::Alpha));
+        for data in [Column::f64(vec![]), Column::f64(vec![1., 3.])] {
+            assert_error(w::ewm_mean(&data, a, false, Clock::Positions, 0, NanPolicy::Propagate, &mut budget), E::Alpha);
+            assert_error(w::ewm_sum(&data, a, Clock::Positions, 0, NanPolicy::Propagate, &mut budget), E::Alpha);
+            assert_error(w::ewm_var(&data, a, true, Clock::Observations, false, 0, NanPolicy::Propagate, &mut budget), E::Alpha);
+            assert_error(w::ewm_cov(&data, &data, a, true, Clock::Observations, false, 0, NanPolicy::Propagate, &mut budget), E::Alpha);
+            assert_error(w::ewm_corr(&data, &data, a, true, Clock::Observations, 0, NanPolicy::Propagate, &mut budget), E::Alpha);
         }
     }
-    assert_eq!(w::ewm_mean(&[1., 3.], 1., false, false, 0).unwrap(), [1., 3.]);
+    let data = Column::f64(vec![1., 3.]);
+    let out = w::ewm_mean(&data, 1., false, Clock::Positions, 0, NanPolicy::Propagate, &mut budget).unwrap();
+    assert_eq!(out.as_f64().unwrap(), [1., 3.]);
 }
 
 #[test]
 fn quantile_rejects_infinite_q_without_panicking() {
+    let mut budget = MemoryBudget::host_default();
     for q in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -1., 2.] {
-        for data in [&[][..], &[1., 3.][..]] {
-            assert_eq!(w::quantile(data, 2, 1, q, "linear"), Err(E::Quantile));
+        for data in [Column::f64(vec![]), Column::f64(vec![1., 3.])] {
+            assert_error(w::quantile(&data, 2, 1, q, "linear", ReductionOptions::default(), &mut budget), E::Quantile);
         }
     }
 }
 
 #[test]
 fn quantile_rejects_unknown_interpolation() {
-    assert_eq!(w::quantile(&[1., 3.], 2, 1, 0.5, "bogus"), Err(E::Interpolation("bogus".into())));
-    assert_eq!(w::quantile(&[], 2, 1, 0.5, "bogus"), Err(E::Interpolation("bogus".into())));
+    let mut budget = MemoryBudget::host_default();
+    let options = ReductionOptions::default();
+    for data in [Column::f64(vec![1., 3.]), Column::f64(vec![])] {
+        assert_error(w::quantile(&data, 2, 1, 0.5, "bogus", options, &mut budget), E::Interpolation("bogus".into()));
+    }
     for mode in ["linear", "lower", "higher", "nearest", "midpoint"] {
-        assert_eq!(w::quantile(&[1., 3.], 2, 1, 0., mode).unwrap(), [1., 1.]);
+        let data = Column::f64(vec![1., 3.]);
+        assert_eq!(w::quantile(&data, 2, 1, 0., mode, options, &mut budget).unwrap().as_f64().unwrap(), [1., 1.]);
     }
 }
 
 #[test]
 fn every_rolling_entry_rejects_zero_and_impossible_min_periods() {
+    let options = ReductionOptions::default();
+    let mut budget = MemoryBudget::host_default();
     for (p, min, err) in [(0, 0, E::Window), (1, 2, E::MinPeriods)] {
-        for data in [&[][..], &[1., 3.][..]] {
-            for result in [w::count(data, p, min, true), w::sum(data, p, min), w::mean(data, p, min),
-                w::min(data, p, min), w::max(data, p, min), w::median(data, p, min),
-                w::var(data, p, min, 1), w::std(data, p, min, 1), w::sem(data, p, min, 1),
-                w::dev(data, p, min), w::mode(data, p, min), w::skew(data, p, min),
-                w::kurt(data, p, min), w::nunique(data, p, min), w::quantile(data, p, min, 0.5, "linear"),
-                w::rank(data, p, min, "average", true, false),
-                w::rank_padded(data, p, min, "average", true, false, data.len()),
-                w::cov(data, data, p, min, 1), w::corr(data, data, p, min)] {
-                assert_eq!(result, Err(err.clone()));
+        for data in [Column::f64(vec![]), Column::f64(vec![1., 3.])] {
+            for result in [w::count(&data, p, min, true, &mut budget), w::sum(&data, p, min, options, &mut budget),
+                w::mean(&data, p, min, options, &mut budget), w::min(&data, p, min, options, &mut budget),
+                w::max(&data, p, min, options, &mut budget), w::median(&data, p, min, options, &mut budget),
+                w::var(&data, p, min, 1, options, &mut budget), w::std(&data, p, min, 1, options, &mut budget),
+                w::sem(&data, p, min, 1, options, &mut budget), w::dev(&data, p, min, options, &mut budget),
+                w::mode(&data, p, min, options, &mut budget), w::skew(&data, p, min, options, &mut budget),
+                w::kurt(&data, p, min, options, &mut budget), w::nunique(&data, p, min, options, &mut budget),
+                w::quantile(&data, p, min, 0.5, "linear", options, &mut budget),
+                w::rank(&data, p, min, "average", true, false, options, &mut budget),
+                WindowRequest::Trailing { window: p, min_periods: min, center: true,
+                    metric: WindowMetric::Rank { method: "average", ascending: true, pct: false }, options }
+                    .run(&data, None, &mut budget),
+                w::cov(&data, &data, p, min, 1, options, &mut budget), w::corr(&data, &data, p, min, options, &mut budget)] {
+                assert_error(result, err.clone());
             }
             assert_eq!(w::edge_positions(&[], p, min, false), Err(err.clone()));
         }
@@ -53,20 +74,32 @@ fn every_rolling_entry_rejects_zero_and_impossible_min_periods() {
 
 #[test]
 fn pairwise_entries_reject_unequal_lengths() {
-    for (x,y) in [(&[1.][..], &[][..]), (&[][..], &[1.][..])] {
-        assert_eq!(w::cov(x,y,2,1,1), Err(E::Shape));
-        assert_eq!(w::corr(x,y,2,1), Err(E::Shape));
-        assert_eq!(w::ewm_cov(x,y,0.5,true,false,false,1), Err(E::Shape));
-        assert_eq!(w::ewm_corr(x,y,0.5,true,false,1), Err(E::Shape));
+    let mut budget = MemoryBudget::host_default();
+    let options = ReductionOptions::default();
+    let full = Column::f64(vec![1.]);
+    let empty = Column::f64(vec![]);
+    for (x,y) in [(&full, &empty), (&empty, &full)] {
+        assert_error(w::cov(x, y, 2, 1, 1, options, &mut budget), E::Shape);
+        assert_error(w::corr(x, y, 2, 1, options, &mut budget), E::Shape);
+        assert_error(w::ewm_cov(x, y, 0.5, true, Clock::Positions, false, 1, NanPolicy::Propagate, &mut budget), E::Shape);
+        assert_error(w::ewm_corr(x, y, 0.5, true, Clock::Positions, 1, NanPolicy::Propagate, &mut budget), E::Shape);
     }
 }
 
 #[test]
-fn rank_rejects_unknown_methods_and_invalid_padding() {
-    assert_eq!(w::rank(&[],2,1,"bogus",true,false), Err(E::Rank("bogus".into())));
-    assert_eq!(w::rank_padded(&[1.],2,1,"min",true,false,0), Err(E::Padding));
-    assert_eq!(w::rank_padded(&[],2,1,"max",true,false,1), Err(E::Padding));
-    assert!(w::rank_padded(&[],2,1,"average",true,false,0).unwrap().is_empty());
+fn rank_rejects_unknown_methods_and_overflowing_centered_padding() {
+    let mut budget = MemoryBudget::host_default();
+    let options = ReductionOptions::default();
+    let empty = Column::f64(vec![]);
+    assert_error(w::rank(&empty, 2, 1, "bogus", true, false, options, &mut budget), E::Rank("bogus".into()));
+    for method in ["min", "max"] {
+        let request = WindowRequest::Trailing { window: 3, min_periods: 1, center: true,
+            metric: WindowMetric::Rank { method, ascending: true, pct: false }, options };
+        assert_error(request.peak_bytes_for_extent(usize::MAX, DType::F64, None), E::Padding);
+    }
+    let request = WindowRequest::Trailing { window: 2, min_periods: 1, center: true,
+        metric: WindowMetric::Rank { method: "average", ascending: true, pct: false }, options };
+    assert!(request.run(&empty, None, &mut budget).unwrap().is_empty());
 }
 
 #[test]
@@ -79,8 +112,12 @@ fn errors_are_typed_and_display_the_public_contract() {
 
 #[test]
 fn a_large_valid_window_does_not_overflow_its_deque_position() {
-    assert_eq!(w::min(&[4.,3.,2.,1.], usize::MAX - 1, 1).unwrap(), [4.,3.,2.,1.]);
-    assert_eq!(w::max(&[1.,2.,3.,4.], usize::MAX - 1, 1).unwrap(), [1.,2.,3.,4.]);
+    let mut budget = MemoryBudget::host_default();
+    let options = ReductionOptions::default();
+    let x = Column::f64(vec![4.,3.,2.,1.]);
+    let y = Column::f64(vec![1.,2.,3.,4.]);
+    assert_eq!(w::min(&x, usize::MAX - 1, 1, options, &mut budget).unwrap().as_f64().unwrap(), [4.,3.,2.,1.]);
+    assert_eq!(w::max(&y, usize::MAX - 1, 1, options, &mut budget).unwrap().as_f64().unwrap(), [1.,2.,3.,4.]);
 }
 
 #[test]

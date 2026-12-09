@@ -136,7 +136,7 @@ fn resume_only_prices_storage_it_materializes() {
         let (refusal, refused_heap) = measure(|| run(cap - 1));
         assert_admission_refused(refusal, "directive continuation", cap - 1, expression);
         let (result, heap) = measure(|| run(cap));
-        let (tail, endpoint) = result.unwrap().unwrap();
+        let (tail, endpoint) = result.unwrap_or_else(|error| panic!("{expression}: {error}")).unwrap();
         let live = heap.peak + size_of_val(seed.state.as_deref().unwrap()) as u128;
         assert!(live * 100 <= u128::from(cap) * 101, "{expression}: measured {live}, cap {cap}");
         assert!(live <= u128::from(cap), "{expression}: measured {live}, cap {cap}");
@@ -231,6 +231,7 @@ fn recovery_respects_the_request_during_capture_and_continuation() {
     let d = 2.0f64.powi(-600);
     let b = 2.0f64.powi(600);
     quotients[n as usize - 8..].copy_from_slice(&[3.0*d, 12.0*d, d, 8.0*d, b, b, 0.0, -b]);
+    let mut cmf_structural_refusal = None;
     for (expression, close) in [
         ("sum:36", &spread), ("cci:36", &spread), ("cmf:20", &turns), ("cmf:4", &turns),
         ("vr:14", &turns), ("coppock:4,4,4", &quotients),
@@ -245,6 +246,7 @@ fn recovery_respects_the_request_during_capture_and_continuation() {
         let expected = execute(&data, &node, Default::default()).unwrap();
         let cut = data.height() - 1;
         let seed = capture(&data, &node, cut, Default::default()).unwrap().unwrap();
+        assert!(seed.state.is_some(), "{expression}: expected a carried state");
         let original = checkpoint_bits(&seed);
         let resume = |cap| {
             let mut budget = MemoryBudget::with_cap(Some(cap));
@@ -253,15 +255,24 @@ fn recovery_respects_the_request_during_capture_and_continuation() {
             result
         };
         let cap = resume_cap(&data, &node, &seed, cut);
+        if expression == "cmf:4" {
+            // A single-point proof now reserves one slot, leaving space for
+            // recovery in the same fixed budget.
+            let (tail, _) = resume(4_464).unwrap().unwrap();
+            assert_eq!(tail.get_f64(0).to_bits(), expected.get_f64(cut).to_bits(), "{expression}");
+        }
+        if expression == "cmf:20" {
+            assert!(matches!(resume(5_104), Err(VolasError::Memory(_))), "{expression}");
+        }
         let (refusal, heap) = measure(|| resume(cap - 1));
         assert_admission_refused(refusal, "directive continuation", cap - 1, expression);
         assert!(heap.largest < size_of_val(close.as_slice()), "{expression}");
         if expression == "cmf:4" {
             // The compact volume FIFO alone needs more than the structural room
             // left after the row, previous kernel and staged kernel are resident.
-            assert!(matches!(resume(cap), Err(VolasError::Memory(message))
-                if message == "cannot reserve 4 directive continuation"));
+            cmf_structural_refusal = Some((cap, resume(cap).map(|_| ())));
         }
+        assert_eq!(checkpoint_bits(&seed), original);
         let (result, heap) = measure(|| resume(cap + RECOVERY_ALLOWANCE));
         assert!(heap.peak + size_of_val(seed.state.as_deref().unwrap()) as u128 <= u128::from(cap + RECOVERY_ALLOWANCE), "{expression}");
         let (tail, state) = result.unwrap().unwrap();
@@ -285,4 +296,7 @@ fn recovery_respects_the_request_during_capture_and_continuation() {
         assert_eq!(checkpoint_bits(&state), bits(after.as_deref().unwrap()), "{expression}");
         assert_eq!(original, bits(before.as_deref().unwrap()), "{expression}");
     }
+    let (cap, exact) = cmf_structural_refusal.expect("CMF:4 was exercised");
+    assert!(matches!(&exact, Err(VolasError::Memory(message))
+        if message == "cannot reserve 4 directive continuation"), "cmf:4 at {cap}: {exact:?}");
 }

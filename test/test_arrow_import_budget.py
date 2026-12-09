@@ -61,7 +61,8 @@ def refused(call):
 """
 
 # 2**40 `null` cells in 513 IPC batches (the IPC writer caps a batch at 2**31 - 1 rows):
-# ~49 KB of messages that pass `validate(full=True)`, 8 TiB of missing floats.
+# ~49 KB of messages that pass validation, with 8 TiB of floats and a validity bitmap.
+_NULL_BYTES = (8 << 40) + (1 << 37)
 _IPC_NULLS = """
 schema = pa.schema([("n", pa.null())])
 sink = io.BytesIO()
@@ -86,13 +87,13 @@ def _over_host(size):
 def test_an_ipc_null_table_of_2_40_rows_is_refused(copy, source):
     data = "table" if source == "table" else "pa.ipc.open_stream(ipc)"
     out = _guarded(_PRELUDE + _IPC_NULLS + f"refused(lambda: volas.DataFrame.from_arrow({data}, copy={copy}))")
-    assert "refused:" in out and _over_host(8 << 40) in out, out
+    assert "refused:" in out and _over_host(_NULL_BYTES) in out, out
 
 
 @pytest.mark.parametrize("copy", [False, True])
 def test_a_raised_max_bytes_never_lifts_the_host_budget(copy):
     out = _guarded(_PRELUDE + _IPC_NULLS + f"refused(lambda: volas.DataFrame.from_arrow(table, copy={copy}, max_bytes=2**64 - 1))")
-    assert "refused:" in out and _over_host(8 << 40) in out, out
+    assert "refused:" in out and _over_host(_NULL_BYTES) in out, out
 
 
 @pytest.mark.parametrize("copy", [False, True])
@@ -101,25 +102,29 @@ def test_a_buffer_less_null_array_of_2_40_cells_is_refused(copy):
 from test.test_arrow_foreign_buffers import _BufferlessNulls
 refused(lambda: volas.Series.from_arrow(_BufferlessNulls(2**40), copy={copy}))
 """)
-    assert "refused:" in out and _over_host(8 << 40) in out, out
+    assert "refused:" in out and _over_host(_NULL_BYTES) in out, out
 
 
 # 2**20 int8 keys over one 1 MiB string: 1 TiB of text once every key copies its value,
-# plus 8 bytes of offset per cell (and one more) and one mask bit per cell.
-_EXPANDED = (1 << 40) + 8 * ((1 << 20) + 1) + (1 << 20) // 8
+# plus 8 bytes of offset per cell and one more. A missing key instead needs a
+# mask and leaves one payload uncopied.
+_EXPANDED = (1 << 40) + 8 * ((1 << 20) + 1)
 _DICTIONARY = """
-keys = pa.array(np.zeros(2**20, np.int8))
+keys = pa.array(np.zeros(2**20, np.int8), mask=mask)
 d = pa.DictionaryArray.from_arrays(keys, pa.array(["x" * 2**20]))
 d.validate(full=True)
 """
 
 
 @pytest.mark.parametrize("copy", [False, True])
+@pytest.mark.parametrize("missing", [False, True])
 @pytest.mark.parametrize("call", ["volas.Series.from_arrow(d, copy={copy})",
                                   "volas.DataFrame.from_arrow(pa.table({{'d': d}}), copy={copy})"])
-def test_a_small_dictionary_expanding_past_the_host_is_refused(copy, call):
-    out = _guarded(_PRELUDE + _DICTIONARY + f"refused(lambda: {call.format(copy=copy)})")
-    assert "refused:" in out and _over_host(_EXPANDED) in out, out
+def test_a_small_dictionary_expanding_past_the_host_is_refused(copy, call, missing):
+    mask = 'np.arange(2**20) == 0' if missing else 'None'
+    out = _guarded(_PRELUDE + f"\nmask = {mask}\n" + _DICTIONARY + f"refused(lambda: {call.format(copy=copy)})")
+    expected = _EXPANDED - (1 << 20) + (1 << 17) if missing else _EXPANDED
+    assert "refused:" in out and _over_host(expected) in out, out
 
 
 # --- under the budget, and `max_bytes` tightening it -----------------------------------

@@ -38,8 +38,9 @@ def test_notna_is_complement(d, n):
 
 
 def test_isna_boundaries():
-    # in-band float NaN is NA; ±inf are ordinary finite-direction values, not NA.
     b = volas.DataFrame({"x": [float("inf"), float("-inf"), float("nan"), 1.0]})["x"]
-    assert b.isna().to_list() == [False, False, True, False]   # pandas treats infinities as present
+    assert b.isna().to_list() == [False, False, False, False]
+    assert b.isnan().to_list() == [False, False, True, False]
+    assert b.isfinite().to_list() == [False, False, False, True]
     # datetime NaT is NA.
     assert A.series("datetime", "N1").isna().to_list() == [False, True, False]

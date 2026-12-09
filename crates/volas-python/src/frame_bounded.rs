@@ -19,7 +19,7 @@
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use volas_core::{History, IndicatorOptions};
+use volas_core::{History, IndicatorOptions, Replay};
 use volas_directive::types::Ast;
 use volas_directive::{parse, stringify};
 
@@ -436,38 +436,42 @@ impl PyDataFrame {
             // the last row before the kept rows whose operands the kept rows recompute
             let end = head + resume - origin; // frame rows the checkpoint covers
             let at = origin + end - 1;
-            if self.inner.has_computed_pending(&name, at) {
-                updates.push((name, volas_core::CompactionCheckpoint::PromotePending { at }));
-                continue; // the refresh already captured this immutable boundary
-            }
-            let directive = std::sync::Arc::clone(
-                self.inner
-                    .computed_directive(&name)
-                    .expect("a cached column"),
-            );
-            let node = bound_directive(&directive);
             let frame = &self.inner;
-            let checkpoint = match self.inner.computed_checkpoint(&name) {
+            let checkpoint_at = if let Some(point) = frame.computed_pending_checkpoint(&name, at) {
+                let directive = frame.computed_directive(&name).expect("a cached column");
+                let raw_start = Replayer.checkpoint_raw_start(directive, point).map_err(pyerr)?;
+                if raw_start.is_none_or(|start| start >= head) {
+                    updates.push((name, volas_core::CompactionCheckpoint::PromotePending { at }));
+                    continue;
+                }
+                at
+            } else {
                 // A carried terminal state may already cover the new boundary.
-                Some(cp) if cp.at >= at => Some(cp.try_clone().map_err(pyerr)?),
-                // The history owner selects the nearest anchor, checkpoint or
-                // retained start. Re-capturing the whole seed here discards its
-                // same-pass publications and makes window construction O(seed).
-                _ => volas_directive::checkpoint_at(frame, &name, at).map_err(pyerr)?,
+                frame.computed_checkpoint(&name).map_or(at, |cp| cp.at.max(at))
             };
-            // none formed: an input the computation cannot read is why, if one is (a reason
-            // found at an earlier drop stays — its row may be gone now)
-            let checkpoint = checkpoint.ok_or_else(|| {
-                self.inner
-                    .computed_history_lost(&name)
-                    .cloned()
-                    .or_else(|| {
-                        let options = frame.computed_columns().into_iter()
-                            .find_map(|(current, meta)| (current == name).then_some(meta.options))
-                            .expect("the carried column is computed");
-                        volas_directive::execute(frame, node, options).err()
-                    })
-            });
+            let checkpoint = match volas_directive::checkpoint_for_retention(frame, &name, checkpoint_at, head) {
+                Ok(None) if checkpoint_at != at => volas_directive::checkpoint_for_retention(frame, &name, at, head),
+                result => result,
+            };
+            let checkpoint = match checkpoint {
+                // An unreadable operand invalidates the cached history. The original
+                // error is still available when the caller next reads the directive.
+                Err(error @ VolasError::Overflow(_)) => Err(Some(error)),
+                Err(error) => return Err(pyerr(error)),
+                Ok(Some(checkpoint)) => Ok(checkpoint),
+                Ok(None) => match frame.computed_history_lost(&name) {
+                    Some(why) => Err(Some(why.clone())),
+                    None => {
+                        let directive = frame.computed_directive(&name).expect("a cached column");
+                        let options = frame.computed_options(&name).expect("the carried column is computed");
+                        match volas_directive::execute(frame, bound_directive(directive), options) {
+                            Ok(_) => Err(None),
+                            Err(error @ VolasError::Overflow(_)) => Err(Some(error)),
+                            Err(error) => return Err(pyerr(error)),
+                        }
+                    }
+                },
+            };
             updates.push((name, volas_core::CompactionCheckpoint::Set(checkpoint)));
         }
         self.inner

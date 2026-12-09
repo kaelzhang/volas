@@ -1,8 +1,10 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use std::sync::Arc;
+
 use volas_core::{Column, DataFrame};
-use volas_directive::{parse, exec::{initial_state, execute_resume_step}};
+use volas_directive::{parse, frame_runtime::{PreparedCache, advance_cached}};
 
 struct Counter;
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -51,20 +53,27 @@ fn allocations(d: &str, height: usize) -> usize {
             Column::i64(vec![100; height]),
             Column::f64(data),
         ],
-        None,
+        Some(volas_core::Index::new(None, volas_core::IndexKind::Datetime(
+            (0..height as i64).collect::<Vec<_>>().into(), volas_core::Tz::Utc,
+        )).unwrap()),
     ).unwrap();
-    let node = parse(d).unwrap();
-    let prev = initial_state(&df, &node, height - 1, Default::default()).unwrap().unwrap();
-    let mut next = prev.clone();
-    // the first step sizes the reused workspace; the measured steps then allocate nothing
-    let mut scratch = volas_directive::exec::ResumeScratch::default();
-    assert!(execute_resume_step(&df, &node, &prev, (height - 1, 0), &mut next, &mut scratch).is_some());
+    let mut frame = df.slice_data(0, height - 2).unwrap();
+    let node = Arc::new(volas_directive::bind_frame(&parse(d).unwrap(), &|name| frame.has_column(name), d).unwrap());
+    PreparedCache::prepare(&frame, &node, d, 0, Default::default()).unwrap().publish(&mut frame).unwrap();
+    frame.append(&df.slice_data(height - 2, height - 1).unwrap()).unwrap();
+    assert!(advance_cached(&mut frame, d, &node, (height - 2, 0), None).unwrap().is_some());
+    let incoming = df.slice_data(height - 1, height).unwrap();
+    let expected = volas_directive::execute(&df, &node, Default::default()).unwrap();
     ALLOCS.store(0, Ordering::Relaxed);
-    ENABLED.store(true, Ordering::Relaxed);
     for _ in 0..1000 {
-        std::hint::black_box(execute_resume_step(&df, &node, &prev, (height - 1, 0), &mut next, &mut scratch));
+        frame.append(&incoming).unwrap();
+        ENABLED.store(true, Ordering::Relaxed);
+        let step = advance_cached(&mut frame, d, &node, (height - 1, 0), None);
+        ENABLED.store(false, Ordering::Relaxed);
+        assert!(step.unwrap().is_some(), "{d}");
+        let value = frame.column(d).unwrap().slice(height - 1, height).unwrap();
+        assert!(value.equals(&expected.slice(height - 1, height).unwrap()), "{d}");
     }
-    ENABLED.store(false, Ordering::Relaxed);
     ALLOCS.load(Ordering::Relaxed)
 }
 

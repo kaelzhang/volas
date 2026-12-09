@@ -1,7 +1,7 @@
 //! Relative Vigor Index and its signal, with batch continuation states.
 
 use super::resume;
-use crate::{guard::Slide, missing};
+use crate::guard::Slide;
 use volas_numeric::algebra::{ratio_needs_recovery, WEIGHTED_FLOOR};
 use volas_numeric::quotient::QuotientSum;
 use volas_numeric::wide::{Wide, WideSum};
@@ -67,56 +67,48 @@ pub fn relative_vigor_batch<S: crate::pass::StateSink>(
 
 #[inline]
 pub(super) fn rvi_ratio([num, den]: [f64; 2], prices: [&[f64]; 4], n: usize, row: usize) -> f64 {
-    let has_window = n > 0 && row >= n.saturating_add(2);
-    if num.is_finite() && den.is_finite() {
-        return rvi_finite_ratio([num, den], has_window, || rvi_wide(prices, n, row));
+    if n == 0 || row < n.saturating_add(2) {
+        return f64::NAN;
     }
-    if has_window { rvi_wide(prices, n, row) } else { f64::NAN }
+    rvi_project_ratio([num, den], || rvi_wide_parts_with(|i| prices.map(|values| values[i]), n, row))
 }
 
 #[inline(always)]
-fn rvi_finite_ratio([num, den]: [f64; 2], has_window: bool, recover: impl FnOnce() -> f64) -> f64 {
+fn rvi_project_ratio([num, den]: [f64; 2], recover: impl FnOnce() -> Option<(WideSum, WideSum)>) -> f64 {
     let ratio = num / den;
-    if has_window && (num.abs() <= WEIGHTED_FLOOR || den.abs() <= WEIGHTED_FLOOR
-        || ratio_needs_recovery(ratio, num, den))
+    if !num.is_finite() || !den.is_finite() || num.abs() <= WEIGHTED_FLOOR || den.abs() <= WEIGHTED_FLOOR
+        || ratio_needs_recovery(ratio, num, den)
     {
-        recover()
+        recover().map_or(ratio, |(num, den)| QuotientSum::ratio_of_sums(num, den))
     } else {
         ratio
     }
 }
 
 #[cold]
-#[inline(never)]
-fn rvi_wide(prices: [&[f64]; 4], n: usize, row: usize) -> f64 {
-    let Some((num, den)) = rvi_wide_parts(prices, n, row) else {
-        return f64::NAN;
-    };
-    QuotientSum::ratio_of_sums(num, den)
-}
-
-#[cold]
-#[inline(never)]
-fn rvi_wide_parts([open, high, low, close]: [&[f64]; 4], n: usize, row: usize) -> Option<(WideSum, WideSum)> {
-    if (row - (n + 2)..=row).any(|i| missing::any_of(&[open[i], high[i], low[i], close[i]])) {
-        return None;
-    }
-    let sum = |left: &[f64], right: &[f64]| {
-        let weights = [1.0, 2.0, 2.0, 1.0];
-        let mut total = WideSum::default();
-        for i in row + 1 - n..=row {
-            for (lag, weight) in weights.into_iter().enumerate() {
-                total.add(Wide::difference(left[i - lag], right[i - lag]) * Wide::of(weight));
+fn rvi_wide_parts_with(bar: impl Fn(usize) -> [f64; 4], n: usize, row: usize) -> Option<(WideSum, WideSum)> {
+    let (mut num, mut den) = (WideSum::default(), WideSum::default());
+    for i in row + 1 - n..=row {
+        for (lag, weight) in [1.0, 2.0, 2.0, 1.0].into_iter().enumerate() {
+            let prices @ [open, high, low, close] = bar(i - lag);
+            if prices.iter().any(|price| !price.is_finite()) {
+                return None;
             }
+            num.add(Wide::difference(close, open) * Wide::of(weight));
+            den.add(Wide::difference(high, low) * Wide::of(weight));
         }
-        total
-    };
-    Some((sum(close, open), sum(high, low)))
+    }
+    Some((num, den))
 }
 
 #[cold]
 #[inline(never)]
 pub(super) fn rvi_signal_wide(rows: [f64; 4], prices: [&[f64]; 4], n: usize, row: usize) -> f64 {
+    rvi_signal_wide_with(rows, n, row, |i| prices.map(|values| values[i]))
+}
+
+#[cold]
+fn rvi_signal_wide_with(rows: [f64; 4], n: usize, row: usize, bar: impl Fn(usize) -> [f64; 4]) -> f64 {
     if rows.iter().all(|v| v.is_finite()) {
         return resume::swma4_wide(rows);
     }
@@ -125,13 +117,45 @@ pub(super) fn rvi_signal_wide(rows: [f64; 4], prices: [&[f64]; 4], n: usize, row
         let weight = Wide::of(weight);
         if value.is_finite() {
             sum.add_product(Wide::of(value), weight);
-        } else if let Some((num, den)) = rvi_wide_parts(prices, n, row - lag) {
+        } else if let Some((num, den)) = rvi_wide_parts_with(&bar, n, row - lag) {
             sum.add_weighted_sum_ratio(num, den, weight);
         } else {
-            return f64::NAN;
+            return resume::swma4_wide(rows);
         }
     }
     sum.divided_by(Wide::of(6.0))
+}
+
+volas_numeric::fma_dispatch! {
+/// Read the line or its signal from a complete, oldest-first bar window.
+#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
+pub(crate) fn rvi_borrowed(n: usize, signal: bool, bar: impl Fn(usize) -> [f64; 4]) -> f64 {
+    use volas_numeric::exact::Csum;
+
+    let line = |row| {
+        let differences = |index| {
+            let [open, high, low, close] = bar(index);
+            [close - open, high - low]
+        };
+        let terms = |i| [
+            resume::swma4_at(|j| differences(j)[0], i),
+            resume::swma4_at(|j| differences(j)[1], i),
+        ];
+        let span = row + 1 - n..=row;
+        let sums = Csum::of_rows(span.clone().map(terms));
+        // Match the rolling SMA legs, including windows whose exact sums
+        // need more words than a Csum or whose sums overflow before division.
+        let means = std::array::from_fn(|leg| {
+            volas_numeric::algebra::mean(&sums[leg], n as f64, || span.clone().map(|i| (1.0, terms(i)[leg])))
+        });
+        rvi_project_ratio(means, || rvi_wide_parts_with(&bar, n, row))
+    };
+    let row = n + 2 + 3 * usize::from(signal);
+    if !signal { return line(row); }
+    let rows = resume::swma4_rows(line, row);
+    let value = resume::swma4_at(|i| rows[row - i], row);
+    if value.is_finite() { value } else { rvi_signal_wide_with(rows, n, row, bar) }
+}
 }
 
 /// RVI signal line = `swma4(RVI)`. Source: Fidelity / MetaTrader — Relative Vigor Index.

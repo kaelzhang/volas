@@ -3,12 +3,15 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use volas_core::dataframe::{CachePublication, ComputedContinuation, RingLayout, RingSnapshot};
-use volas_core::{Checkpoint, Column, DataFrame, MemoryBudget, Result, VolasError};
+use volas_core::{Checkpoint, Clock, Column, DataFrame, IndicatorOptions, MemoryBudget, NanPolicy, Result, VolasError};
 use volas_directive::exec::{capture, execute_resume, execute_with_states, initial_state};
 use volas_directive::frame_runtime::{advance_cached, refresh_cached, replay_cached, PreparedCache};
 use volas_directive::{Ast, parse};
 
 const CACHE: &str = "indicator";
+const POSITIONS: IndicatorOptions = IndicatorOptions {
+    window_clock: Clock::Positions, recursive_clock: Clock::Observations, nan_policy: NanPolicy::Propagate,
+};
 
 thread_local! {
     static WIDE_ALLOCS: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
@@ -63,7 +66,7 @@ fn bound(frame: &DataFrame, expression: &str) -> Arc<Ast> {
 }
 
 fn prepare(frame: &mut DataFrame, node: &Arc<Ast>) {
-    PreparedCache::prepare(frame, node, CACHE, 0).unwrap().publish(frame).unwrap();
+    PreparedCache::prepare(frame, node, CACHE, 0, Default::default()).unwrap().publish(frame).unwrap();
 }
 
 fn words_bits(words: &[f64]) -> Vec<u64> {
@@ -81,26 +84,27 @@ fn endpoints(frame: &DataFrame) -> ComputedContinuation {
 fn assert_endpoints(left: &ComputedContinuation, right: &ComputedContinuation) {
     assert_eq!(left.valid_rows, right.valid_rows);
     assert_eq!(left.since, right.since);
-    let after = |state: &ComputedContinuation| state.state.as_ref().map(|(row, words)| (*row, words_bits(words)));
-    let before = |state: &ComputedContinuation| state.state_before_last.as_deref().map(words_bits);
+    let after = |state: &ComputedContinuation| state.state.as_ref().map(|state| (state.binding.covered.end - 1, words_bits(&state.words)));
+    let before = |state: &ComputedContinuation| state.state_before_last.as_ref().map(|state| words_bits(&state.words));
     assert_eq!(after(left), after(right));
     assert_eq!(before(left), before(right));
 }
 
 fn assert_fresh(frame: &DataFrame, source: &DataFrame, node: &Ast) {
-    let (values, after, before) = execute_with_states(source, node, Default::default()).unwrap();
+    let options = frame.computed_options(CACHE).unwrap();
+    let (values, after, before) = execute_with_states(source, node, options).unwrap();
     assert_eq!(values_bits(frame), words_bits(values.as_f64().unwrap()));
     let got = endpoints(frame);
     assert_eq!(got.valid_rows, frame.height());
-    assert_eq!(got.state.as_ref().map(|(row, _)| *row), after.as_ref().map(|_| frame.height() - 1));
-    assert_eq!(got.state.as_ref().map(|(_, words)| words_bits(words)), after.as_deref().map(words_bits));
-    assert_eq!(got.state_before_last.as_deref().map(words_bits), before.as_deref().map(words_bits));
+    assert_eq!(got.state.as_ref().map(|state| state.binding.covered.end - 1), after.as_ref().map(|_| frame.height() - 1));
+    assert_eq!(got.state.as_ref().map(|state| words_bits(&state.words)), after.as_deref().map(words_bits));
+    assert_eq!(got.state_before_last.as_ref().map(|state| words_bits(&state.words)), before.as_deref().map(words_bits));
 }
 
 #[test]
 fn cache_step_covers_slots_seeding_and_long_chains() {
     let long = (2..=10).map(|period| format!("ema:{period}")).collect::<Vec<_>>().join(" + ");
-    for (expr, seed, missing) in [
+    for (expr, seed, seed_missing) in [
         ("cci:14", 64, false),
         ("willr:14", 64, false),
         ("willr:14", 64, true),
@@ -114,12 +118,24 @@ fn cache_step_covers_slots_seeding_and_long_chains() {
         let mut cached = frame(0, seed, None);
         let node = bound(&cached, expr);
         prepare(&mut cached, &node);
-        for (replace, missing) in [(false, missing), (true, false)] {
-            let input = frame(seed, seed + 1, missing.then_some(seed));
-            if replace { cached.replace_last_row(&input, 0).unwrap(); }
-            else { cached.append(&input).unwrap(); }
+        for (replace, missing) in [(false, seed_missing), (true, false)] {
+            let mut input = frame(seed, seed + 1, missing.then_some(seed));
+            let mut source = frame(0, seed + 1, missing.then_some(seed));
+            if replace {
+                if !seed_missing {
+                    let before = endpoints(&cached);
+                    cached.replace_last_row(&input, 0).unwrap();
+                    assert!(!cached.has_stale_computed(), "{expr}: identical replacement");
+                    assert_endpoints(&endpoints(&cached), &before);
+                    assert_fresh(&cached, &source, &node);
+                    input = frame(seed + 1, seed + 2, None);
+                    source.replace_last_row(&input, 0).unwrap();
+                }
+                cached.replace_last_row(&input, 0).unwrap();
+            } else {
+                cached.append(&input).unwrap();
+            }
             assert!(cached.has_stale_computed(), "{expr}");
-            let source = frame(0, seed + 1, missing.then_some(seed));
             if expr.starts_with("willr:") {
                 let mut refreshed = cached.clone();
                 refresh_cached(&mut refreshed, Some(CACHE), None).1.unwrap();
@@ -127,17 +143,23 @@ fn cache_step_covers_slots_seeding_and_long_chains() {
             }
             let before_step = endpoints(&cached);
             let before_values = values_bits(&cached);
+            let refresh = (expr == "ema:5" && replace).then(|| cached.clone());
             let stepped = advance_cached(&mut cached, CACHE, &node, (seed, 0), None).unwrap();
-            if expr == "ema:5" && replace {
-                // The replacement is the fifth complete input. A warm-up state
-                // cannot publish a seeded endpoint through the shape-preserving
-                // step, so refresh must run the seed and publish both endpoints.
-                assert_eq!(stepped, None);
-                assert_endpoints(&endpoints(&cached), &before_step);
-                assert_eq!(values_bits(&cached), before_values);
-                let (published, result) = refresh_cached(&mut cached, Some(CACHE), None);
+            if let Some(mut refreshed) = refresh {
+                // The fifth complete input seeds the existing live session.
+                let expected = volas_directive::execute(&source, &node, Default::default()).unwrap();
+                assert!(matches!(stepped, Some(volas_core::Scalar::F64(value))
+                    if value.to_bits() == expected.get_f64(seed).to_bits()));
+                assert_eq!(values_bits(&cached)[..seed], before_values[..seed]);
+                let seeded = endpoints(&cached);
+                assert_eq!(
+                    seeded.state_before_last.as_ref().map(|state| words_bits(&state.words)),
+                    before_step.state.as_ref().map(|state| words_bits(&state.words)),
+                );
+                let (published, result) = refresh_cached(&mut refreshed, Some(CACHE), None);
                 result.unwrap();
                 assert!(published);
+                assert_fresh(&refreshed, &source, &node);
             } else {
                 assert!(stepped.is_some(), "{expr}, replace={replace}, missing={missing}");
             }
@@ -152,7 +174,8 @@ fn stale_frozen_chain(width: usize) -> (DataFrame, Arc<Ast>) {
     let n = 3 * width;
     let mut cached = frame(0, n, None);
     let node = bound(&cached, &expression);
-    PreparedCache::prepare(&cached, &node, CACHE, 0, Default::default())
+    // The physical window is reproducible from the child's carried output ring.
+    PreparedCache::prepare(&cached, &node, CACHE, 0, POSITIONS)
         .unwrap().publish(&mut cached).unwrap();
     cached.append(&frame(n, n + 1, None)).unwrap();
     (cached, node)
@@ -269,9 +292,10 @@ fn cache_transaction_contracts_have_independent_behavioral_checks() {
 fn declined_prepare_cannot_publish_partially_written_words() {
     let mut cached = frame(0, 128, None);
     let node = bound(&cached, "minmax.max:2@(ma:32)");
-    prepare(&mut cached, &node);
-    let checkpoint = initial_state(&cached, &node, 128, Default::default()).unwrap().unwrap();
-    cached.set_computed_checkpoint(CACHE, Ok(Checkpoint::with_state(127, checkpoint.try_into().unwrap()))).unwrap();
+    PreparedCache::prepare(&cached, &node, CACHE, 0, POSITIONS).unwrap().publish(&mut cached).unwrap();
+    let checkpoint = initial_state(&cached, &node, 128, POSITIONS).unwrap().unwrap();
+    let binding = cached.computed_state_binding(CACHE, false).unwrap().clone();
+    cached.set_computed_checkpoint(CACHE, Ok(Checkpoint::with_state(binding, checkpoint.try_into().unwrap()).unwrap())).unwrap();
     cached.append(&frame(128, 136, None)).unwrap();
     let before = endpoints(&cached);
     let values = values_bits(&cached);
@@ -297,12 +321,18 @@ fn framed_tail_slots_are_validated_without_renumbering() {
     fn encode(snapshot: RingSnapshot<'_>, words: &mut [f64]) {
         let node = snapshot.node(0).unwrap();
         for (slot, output) in words.chunks_exact_mut(2).enumerate() {
-            output.copy_from_slice(node.tails[slot].unwrap());
+            let tail = node.tails[slot].unwrap();
+            for (i, value) in output.iter_mut().enumerate() {
+                *value = tail.get(i).flatten().unwrap();
+            }
         }
     }
     let mut cached = frame(0, 2, None);
     let node = bound(&cached, "cci:2");
+    let binding_key = volas_directive::exec::checkpoint_key(&node, |name| cached.column(name).ok().map(Column::dtype)).unwrap();
+    let source_binding = Some(cached.checkpoint_binding(binding_key.clone(), Default::default(), 0, 2).unwrap());
     cached.publish_computed(CACHE, CachePublication::Install {
+        options: Default::default(), binding_key, source_binding,
         values: Column::f64(vec![-0.0, 0.0]), directive: node.clone(),
         reach: volas_directive::lookback::reach(&node),
         states: [Some(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0].try_into().unwrap()), None],
@@ -310,22 +340,23 @@ fn framed_tail_slots_are_validated_without_renumbering() {
     }).unwrap();
     cached.append(&frame(2, 3, None)).unwrap();
     let before = endpoints(&cached);
-    let attempt = |cached: &mut DataFrame, malformed: bool| -> Result<Option<f64>> {
+    let attempt = |cached: &mut DataFrame, malformed: bool| -> Result<Option<volas_core::Scalar>> {
         cached.advance_computed(CACHE, |data, session| {
             session.step_ring_words(data, &[LAYOUT], 6, |words, seeds| {
+                seeds[0].positions = &[0.0, 1.0];
                 for (slot, tail) in words.chunks_exact(2).enumerate() {
-                    if !malformed || slot != 1 { seeds[0].tails[slot] = Some(tail); }
+                    if !malformed || slot != 1 { seeds[0].tails[slot] = Some(volas_core::dataframe::RingTail::from_snapshot(tail, &[3.0]).unwrap()); }
                 }
                 Some(())
             }, encode, |_, ring| {
                 assert!(!malformed, "an invalid seed reached the transition");
-                ring.push_row(0, [7.0, 8.0, 9.0, 0.0, 0.0, 0.0, 0.0, 0.0])?;
-                Ok(Some(42.0))
+                ring.push_row(0, 2, [Some(7.0), Some(8.0), Some(9.0), None, None, None, None, None])?;
+                Ok(Some(volas_core::Scalar::F64(42.0)))
             }).map(drop)
         })
     };
     assert_eq!(attempt(&mut cached, true).unwrap(), None);
     assert_endpoints(&endpoints(&cached), &before);
-    assert_eq!(attempt(&mut cached, false).unwrap(), Some(42.0));
-    assert_eq!(&*endpoints(&cached).state.unwrap().1, &[2.0, 7.0, 4.0, 8.0, 6.0, 9.0]);
+    assert_eq!(attempt(&mut cached, false).unwrap(), Some(volas_core::Scalar::F64(42.0)));
+    assert_eq!(&*endpoints(&cached).state.unwrap().words, &[2.0, 7.0, 4.0, 8.0, 6.0, 9.0]);
 }

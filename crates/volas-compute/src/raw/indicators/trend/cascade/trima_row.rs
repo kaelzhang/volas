@@ -181,13 +181,12 @@ fn trima_row_checked(
     kernels::sma_step(a, row, |j| trima_delayed(j, b - 1, term), s_lag, n_lag)?;
     let leaving = if row >= period { trima_window_mean(ahead, a, row - b, term) } else { f64::NAN };
     let means = |j: usize| if j == row { inner } else if j + b == row { leaving } else { trima_inner_mean(a, j, term) };
-    let finite = |j: usize| !crate::missing::is_nan(means(j));
+    let finite = |j: usize| means(j).is_finite();
     let mut slide = Slide::<1>::from_state(s_out)?.counting(Order::AddDrop, b, row, finite)?;
-    let value = match slide.row(Order::AddDrop, b, row, |j| { let x = means(j); ([x], !crate::missing::is_nan(x)) }) {
-        Window::Partial | Window::Bad => f64::NAN,
-        Window::Sums([sum]) => volas_numeric::algebra::mean(&sum, b as f64, || {
-            (row + 1 - b..=row).map(|j| (1.0, means(j)))
-        }),
+    let value = match slide.row(Order::AddDrop, b, row, |j| { let x = means(j); ([x], x.is_finite()) }) {
+        Window::Partial => f64::NAN,
+        Window::Bad => crate::guard::own_sums(row + 1 - b..=row, |j| [means(j)])[0] / b as f64,
+        Window::Sums([sum]) => kernels::mean_from_sum(&sum, b, || (row + 1 - b..=row).map(means)),
     };
     slide.write_state(n_out);
     let (next_slides, next_projection) = next.split_at_mut(3 * S);
@@ -212,8 +211,8 @@ fn trima_row_checked(
 fn trima_window_mean(slide: Slide<1>, a: usize, j: usize, term: &impl Fn(usize) -> f64) -> f64 {
     let rows = j + 1 - a..=j;
     match slide.window(rows.clone(), |k| [term(k)]) {
-        Some([sum]) => volas_numeric::algebra::mean(&sum, a as f64, || rows.map(|k| (1.0, term(k)))),
-        None => f64::NAN,
+        Some([sum]) => kernels::mean_from_sum(&sum, a, || rows.map(term)),
+        None => crate::guard::own_sums(rows, |k| [term(k)])[0] / a as f64,
     }
 }
 
@@ -226,5 +225,5 @@ fn trima_inner_mean(a: usize, j: usize, term: &impl Fn(usize) -> f64) -> f64 {
         return f64::NAN;
     }
     let sum = Csum::of((j + 1 - a..=j).map(term));
-    volas_numeric::algebra::mean(&sum, a as f64, || (j + 1 - a..=j).map(|k| (1.0, term(k))))
+    kernels::mean_from_sum(&sum, a, || (j + 1 - a..=j).map(term))
 }

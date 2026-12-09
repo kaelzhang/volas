@@ -189,7 +189,8 @@ impl Atr {
     #[inline(always)]
     fn from_lowered(lowered: f64) -> Self {
         let value = raise(lowered);
-        if value.is_infinite() {
+        // Keep the lowered units only for a finite quantity outside the f64 range.
+        if lowered.is_finite() && value.is_infinite() {
             Self(ScaledState::scaled([lowered], ScalePower::LOWERED))
         } else {
             Self::plain(value)
@@ -285,6 +286,9 @@ impl Atr {
             let desired = from.for_step(retained, Magnitude::of(tr));
             let prev = desired.convert(self.stored(), from);
             let next = average.plain(prev, desired.input(tr));
+            if next.is_nan() {
+                return Self::plain(next);
+            }
             if !next.is_infinite() {
                 return Self(ScaledState::scaled([next], desired));
             }
@@ -367,8 +371,10 @@ pub(crate) fn tr_value([h, l, prev_close]: [f64; 3]) -> f64 {
 /// only when `|prev_close − high|` or `|prev_close − low|` is strictly greater.
 #[cold]
 #[inline(never)]
-pub(crate) fn tr_wide([h, l, prev_close]: [f64; 3]) -> volas_numeric::wide::Wide {
-    use volas_numeric::wide::Wide;
+pub(crate) fn tr_wide(reads @ [h, l, prev_close]: [f64; 3]) -> volas_numeric::wide::Wide {
+    if reads.iter().any(|value| !value.is_finite()) {
+        return Wide::of(missing::term(&reads, tr_value(reads)));
+    }
     let mut range = Wide::difference(h, l);
     let high_gap = Wide::difference(prev_close.max(h), prev_close.min(h));
     if range < high_gap {

@@ -1,9 +1,11 @@
-use volas_core::{Column, DataFrame, Index, Tz};
+use volas_core::{Column, DataFrame, Index, ReductionOptions, Tz};
 use volas_time::{aggregate_period, Agg, AggSpec, Cumulator, RawFineInput, TimeFrame};
 
 #[test]
-fn empty_reduction_returns_an_error() {
-    assert!(Agg::First.reduce(&Column::f64(vec![]), &[]).is_err());
+fn empty_reduction_returns_a_missing_cell() {
+    let result = Agg::First.reduce(&Column::f64(vec![]), &[], ReductionOptions::default()).unwrap();
+    assert_eq!(result.len(), 1);
+    assert!(!result.is_valid(0));
 }
 
 #[test]
@@ -17,9 +19,9 @@ fn one_period_aggregator_rejects_multiple_periods() {
 fn reduction_rejects_out_of_range_positions_for_every_aggregator() {
     for agg in [Agg::First, Agg::Last, Agg::Min, Agg::Max, Agg::Sum] {
         let col = Column::i64(vec![1,2]);
-        assert!(agg.reduce(&col, &[]).is_err());
-        assert!(agg.reduce(&col, &[0,2]).is_err());
-        assert!(agg.reduce(&col, &[usize::MAX]).is_err());
+        assert!(!agg.reduce(&col, &[], ReductionOptions::default()).unwrap().is_valid(0));
+        assert!(agg.reduce(&col, &[0,2], ReductionOptions::default()).is_err());
+        assert!(agg.reduce(&col, &[usize::MAX], ReductionOptions::default()).is_err());
     }
 }
 

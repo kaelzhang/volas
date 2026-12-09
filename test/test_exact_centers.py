@@ -272,7 +272,7 @@ def test_ewm_native_to_wide_promotion_carries_the_center_residual():
     gap = [math.nan] * 60
     x = [1., upper, *gap, upper]
     y = [upper, 1., *gap, 1.]
-    frame = DataFrame({'x': x, 'y': y})
+    frame = DataFrame({'x': x, 'y': y}, nan_to_na=True)
     ewm = frame['x'].ewm(alpha=.5, adjust=False, ignore_na=False)
     _assert_moment(ewm.var(bias=True).iloc[-1], _ewm_reference('var', x, x, .5, False, True))
     _assert_moment(ewm.cov(frame['y'], bias=True).iloc[-1], _ewm_reference('cov', x, y, .5, False, True))
@@ -281,7 +281,7 @@ def test_ewm_native_to_wide_promotion_carries_the_center_residual():
 
 def test_ewm_anchors_at_new_observation_after_long_gap_with_large_jump():
     x = [1., *([math.nan] * 500), 1e20, 1e20]
-    series = DataFrame({'x': x})['x']
+    series = DataFrame({'x': x}, nan_to_na=True)['x']
     actual = series.ewm(alpha=.5, adjust=False, ignore_na=False).var(bias=True).iloc[-1]
     want = _ewm_reference('var', x, x, .5, False, True)
     _assert_moment(actual, want)
@@ -326,7 +326,7 @@ def test_ewm_mixed_magnitude_survives_native_to_wide_promotion(bias):
     gap = [math.nan] * 60
     x = [1., 2.**54, *gap, .5 * 2.**54]
     y = [0., 0., *gap, 4.]
-    frame = DataFrame({'x': x, 'y': y})
+    frame = DataFrame({'x': x, 'y': y}, nan_to_na=True)
     ewm = frame['x'].ewm(alpha=.5, adjust=False, ignore_na=False)
     want_cov = _ewm_reference('cov', x, y, .5, False, bias, ignore_na=False)
     _assert_moment(ewm.cov(frame['y'], bias=bias).iloc[-1], want_cov)

@@ -773,8 +773,10 @@ pub(crate) fn render_row(df: &DataFrame, footer: bool) -> PyResult<String> {
     let values: Vec<String> = match uniform {
         Some(volas_core::DType::F64 | volas_core::DType::F32) => {
             let xs: Vec<f64> = df.columns().iter().map(|c| c.get_f64(0)).collect();
+            let valid = volas_core::Validity::from_valid_iter(xs.len(), df.columns().iter().map(|c| c.is_valid(0)))
+                .map_err(crate::pyerr)?;
             let rows: Vec<usize> = (0..xs.len()).collect();
-            data_cells(&Column::f64(xs), &rows, NA_REPR, None)?
+            float_cells(&xs, &valid, &rows, NA_REPR, None)
         }
         _ => df
             .columns()

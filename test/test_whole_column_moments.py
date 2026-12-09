@@ -30,8 +30,8 @@ def test_whole_column_covariance_scales_each_side_after_pairwise_drop(exponents)
     x = np.tile([0.7, 3.3], 200)
     y = np.tile([3.1, 0.9], 200)
     x[0], y[1] = np.nan, np.nan
-    normal = DataFrame(dict(x=x, y=y))
-    large = DataFrame(dict(x=np.ldexp(x, exponents[0]), y=np.ldexp(y, exponents[1])))
+    normal = DataFrame(dict(x=x, y=y), nan_to_na=True)
+    large = DataFrame(dict(x=np.ldexp(x, exponents[0]), y=np.ldexp(y, exponents[1])), nan_to_na=True)
     with np.errstate(over='ignore'):
         want = np.ldexp(normal['x'].cov(normal['y']), sum(exponents))
     assert large['x'].cov(large['y']) == want
@@ -41,7 +41,7 @@ def test_whole_column_covariance_scales_each_side_after_pairwise_drop(exponents)
 
 @pytest.mark.parametrize('infinite', [np.inf, -np.inf])
 def test_whole_column_moments_keep_inf_as_a_present_value(infinite):
-    frame = DataFrame(dict(x=[infinite, 1., 3.], y=[2., 1., 3.], z=[np.nan, 1., 3.]))
+    frame = DataFrame(dict(x=[infinite, 1., 3.], y=[2., 1., 3.], z=[None, 1., 3.]))
     assert np.isnan(frame['x'].var())
     assert np.isnan(frame['x'].std())
     assert np.isnan(frame['x'].cov(frame['y']))

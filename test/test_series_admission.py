@@ -61,7 +61,6 @@ REFUSED = [
     "s.items()",
     "s.to_dict()",
     "s.astype('int64')",
-    "s.astype('datetime64[ns]')",
     "volas.to_datetime(s)",
     "volas.to_datetime(s, unit='s')",
     "df.astype({'close': 'int64'})",
@@ -83,6 +82,22 @@ def test_series_operation_past_host_memory_is_refused_before_allocating(operatio
         signal.setitimer(signal.ITIMER_VIRTUAL, 0)
 """)
     assert not killed and rc == 0, (operation, rc, stdout, stderr, peak)
+    assert peak < RSS_LIMIT_BYTES
+
+
+def test_float_astype_datetime_refuses_the_source_dtype_before_allocating():
+    rc, stdout, stderr, peak, killed = _run_guarded(PAST_HOST_SERIES + """
+    signal.setitimer(signal.ITIMER_VIRTUAL, 0.5)
+    try:
+        s.astype('datetime64[ns]')
+    except TypeError as error:
+        assert 'epoch timestamp (need int64)' in str(error), str(error)
+    else:
+        raise AssertionError('expected the float source dtype to be refused')
+    finally:
+        signal.setitimer(signal.ITIMER_VIRTUAL, 0)
+""")
+    assert not killed and rc == 0, (rc, stdout, stderr, peak)
     assert peak < RSS_LIMIT_BYTES
 
 

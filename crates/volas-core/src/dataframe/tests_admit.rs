@@ -130,9 +130,9 @@ fn set_last_na_marks_each_dtype_missing() {
     }
     let src = DataFrame::new(vec!["other".into()], vec![Column::f64(vec![1.0])], None).unwrap();
     df.replace_last_row(&src, 0).unwrap();
-    assert!(df.column("f64").unwrap().get_f64(1).is_nan());
-    assert!(df.column("f32").unwrap().get_f64(1).is_nan());
-    assert_eq!(df.column("dt").unwrap().get_i64(1), i64::MIN);
+    assert!(!df.column("f64").unwrap().is_valid(1));
+    assert!(!df.column("f32").unwrap().is_valid(1));
+    assert!(!df.column("dt").unwrap().is_valid(1));
     assert_eq!(df.column("dt").unwrap().dtype(), DType::Datetime);
 }
 
@@ -418,14 +418,15 @@ fn a_fold_that_overflows_changes_nothing() {
     // untracked: the publication is refused and changes nothing
     assert!(matches!(df.set_computed_states("x", None, None), Err(VolasError::ColumnNotFound(_))));
     let before = snapshot(&df);
+    let mut fold = crate::dataframe::test_fold::seed_fold(&df, 1, &ops);
     let bar = ints(&["high", "volume"], &[vec![50, 6]]);
     assert!(matches!(
-        df.fold_forming_row(1, &bar, 0, &ops, true),
+        df.check_forming_fold(1, &bar, 0, &ops, Default::default(), &mut fold).unwrap().land(),
         Err(VolasError::Overflow(_))
     ));
     assert_eq!(snapshot(&df), before);
     let fits = ints(&["high", "volume"], &[vec![50, 5]]);
-    df.fold_forming_row(1, &fits, 0, &ops, true).unwrap();
+    df.check_forming_fold(1, &fits, 0, &ops, Default::default(), &mut fold).unwrap().land().unwrap();
     assert_eq!(
         (df.columns()[0].get_i64(1), df.columns()[1].get_i64(1)),
         (50, i64::MAX)
@@ -433,16 +434,19 @@ fn a_fold_that_overflows_changes_nothing() {
     // a re-cumulation that overflows changes nothing either
     let before = snapshot(&df);
     let period = ints(&["high", "volume"], &[vec![3, i64::MAX], vec![4, 1]]);
-    assert!(df.refold_forming_row(1, &period, &ops).is_err());
+    assert!(df.check_refold_forming_row(1, &period, &ops, Default::default()).unwrap().land().is_err());
     assert_eq!(snapshot(&df), before);
     // checked with the re-sent bar standing in for the period's last bar
     let resent = ints(&["high", "volume"], &[vec![4, 0]]);
-    df.check_refold(1, &period, &resent, &ops).unwrap();
-    let missing = ints(&["high"], &[vec![4]]); // the period keeps its own volume
-    assert!(df.check_refold(1, &period, &missing, &ops).is_err());
-    assert!(df
-        .check_refold(1, &ints(&["high", "volume"], &[]), &resent, &ops)
-        .is_ok());
+    let mut revised = period;
+    revised.replace_last_row(&resent, 0).unwrap();
+    let mut probe = df.clone();
+    probe.check_refold_forming_row(1, &revised, &ops, Default::default()).unwrap().land().unwrap();
+    assert_eq!(probe.columns()[1].get_i64(1), i64::MAX);
+    let missing = ints(&["high"], &[vec![4]]);
+    assert!(df.check_refold_forming_row(1, &missing, &ops, Default::default()).is_err());
+    let empty = ints(&["high", "volume"], &[]);
+    assert!(df.check_refold_forming_row(1, &empty, &ops, Default::default()).is_ok());
 }
 
 #[test]
@@ -475,11 +479,14 @@ fn refolding_the_forming_row_is_the_period_reduce() {
     )
     .unwrap();
     let before = snapshot(&df);
-    df.check_refold(1, &period, &period.slice_data(2, 3).unwrap(), &ops).unwrap();
+    let mut revised = period.clone();
+    revised.replace_last_row(&period.slice_data(2, 3).unwrap(), 0).unwrap();
+    let _checked = df.check_refold_forming_row(1, &revised, &ops, Default::default()).unwrap();
     assert_eq!(snapshot(&df), before); // float / NaN validation leaves cells and cache states alone
-    df.refold_forming_row(1, &period, &ops).unwrap();
+    df.check_refold_forming_row(1, &period, &ops, Default::default()).unwrap().land().unwrap();
     assert_eq!(df.column("first").unwrap().get_f64(1), 4.0);
-    // a missing input makes the period's max missing (no skipped value)
+    // A valid NaN propagates through the period maximum.
+    assert!(df.column("max").unwrap().is_valid(1));
     assert!(df.column("max").unwrap().get_f64(1).is_nan());
     assert_eq!(df.column("sum").unwrap().get_f64(1), 0.875);
     // only the forming row went stale; the state before it is the column's state again
@@ -487,9 +494,9 @@ fn refolding_the_forming_row_is_the_period_reduce() {
     // a str column folds its first / last in place at the forming (last) row
     let bars = DataFrame::new(vec!["s".into()], vec![Column::str(vec!["x".into(), "y".into()])], None).unwrap();
     let mut s = DataFrame::new(vec!["s".into()], vec![Column::str(vec!["a".into()])], None).unwrap();
-    s.refold_forming_row(0, &bars, &[(0, 0, CombineOp::Replace)]).unwrap();
+    s.check_refold_forming_row(0, &bars, &[(0, 0, CombineOp::Replace)], Default::default()).unwrap().land().unwrap();
     assert_eq!(s.column("s").unwrap().str_at(0), Some("y"));
-    assert!(s.refold_forming_row(0, &bars, &[(0, 0, CombineOp::Max)]).is_err()); // unsupported
+    assert!(s.check_refold_forming_row(0, &bars, &[(0, 0, CombineOp::Max)], Default::default()).is_err()); // unsupported
 }
 
 #[test]

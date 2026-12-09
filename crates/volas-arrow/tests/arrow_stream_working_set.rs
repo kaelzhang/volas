@@ -227,7 +227,8 @@ fn traced_import(copy: bool, cap: usize, malformed: Option<usize>) -> (StreamRes
 #[test]
 fn only_the_current_arrow_batch_owns_realigned_buffers() {
     let present_rows: usize = BATCH_ROWS.iter().map(|&rows| (1..=rows).filter(|&row| present(row)).count()).sum();
-    let retained = ROWS * size_of::<f64>() + (ROWS + 1) * 8 + present_rows * LONG.len() + ROWS.div_ceil(64) * 8;
+    let masks = 2 * ROWS.div_ceil(64) * 8;
+    let retained = ROWS * size_of::<f64>() + (ROWS + 1) * 8 + present_rows * LONG.len() + masks;
     let scratch = 2 * WORD * BATCH_ROWS[2];
     let peak = retained + scratch;
 
@@ -241,10 +242,11 @@ fn only_the_current_arrow_batch_owns_realigned_buffers() {
             for row in 1..=rows {
                 let i = start + row - 1;
                 if present(row) {
+                    assert!(cols[0].is_valid(i));
                     assert_eq!(cols[0].get_f64(i).to_bits(), ((1000 * batch + row) as f64).to_bits());
                     assert_eq!(cols[1].str_at(i), Some(LONG));
                 } else {
-                    assert!(cols[0].get_f64(i).is_nan());
+                    assert!(!cols[0].is_valid(i));
                     assert!(!cols[1].is_valid(i));
                 }
             }

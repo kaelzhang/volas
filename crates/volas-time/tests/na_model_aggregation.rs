@@ -317,13 +317,16 @@ fn raw_source_directory_reservation_shares_the_fold_budget() {
     let mut raw_layout = None;
     let original = raw.continuation().unwrap();
 
-    // The candidate branch fits. The forked raw frame must also seal its old span.
-    let branch_bytes = std::mem::size_of::<(Vec<()>, usize, usize)>() as u64;
-    let mut budget = MemoryBudget::with_cap(Some(branch_bytes));
+    // Price the candidate in the same layout with the raw append absent.
+    // The forked raw frame then has to seal its old span in the same budget.
+    let branch_bytes = bar.prepare_checkpoint(
+        &mut current.clone(), &mut before.clone(), &[], &mut checkpoint.clone(), false,
+    ).unwrap().land(&mut MemoryBudget::host_default(), |budget| Ok(budget.committed())).unwrap();
+    let mut budget = MemoryBudget::with_cap(Some(u64::try_from(branch_bytes).unwrap()));
     let append = bar.prepare_append_cached(&mut raw, &mut raw_layout).unwrap();
     let error = bar.prepare_checkpoint(&mut current, &mut before, &[], &mut checkpoint, false).unwrap()
         .land(&mut budget, |budget| append.reserve(budget)).err().unwrap();
-    assert!(matches!(error, VolasError::Memory(message) if message.contains("source history")));
+    assert!(matches!(&error, VolasError::Memory(message) if message.contains("source history")), "{error:?}");
     assert_eq!(budget.committed(), 0);
     assert_eq!(raw.height(), 1);
     assert_eq!(raw.continuation().unwrap(), original);

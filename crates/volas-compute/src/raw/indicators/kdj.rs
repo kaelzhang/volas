@@ -303,12 +303,19 @@ mod sentinel_tests {
             let mut h = high;
             h[0] = bad;
             let got = kdj_rsv(&h, &low, &close, 3);
-            assert!(got[..3].iter().all(|v| v.is_nan()));
+            for (i, &value) in got[..3].iter().enumerate() {
+                if bad.is_nan() { assert!(value.is_nan()); }
+                else { assert_eq!(value, rsv_value(close[i], h[..=i].iter().copied().fold(f64::NEG_INFINITY, f64::max), low[0])); }
+            }
             assert_eq!(got[3], 75.0);
             let mut l = low;
             l[0] = bad;
             let got = kdj_rsv(&high, &l, &close, 3);
-            assert!(got[..3].iter().all(|v| v.is_nan()));
+            for (i, &value) in got[..3].iter().enumerate() {
+                let expected = rsv_value(close[i], high[i], l[..=i].iter().copied().fold(f64::INFINITY, f64::min));
+                if bad.is_nan() || expected.is_nan() { assert!(value.is_nan()); }
+                else { assert_eq!(value, expected); }
+            }
             assert_eq!(got[3], 75.0);
         }
     }

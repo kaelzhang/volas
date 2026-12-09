@@ -270,7 +270,7 @@ def test_na_str_column():
     assert s.dropna().to_list() == ["x", "z"]
     assert s.shift(1).to_list() == [NA, "x", NA]
     arr = s.to_numpy()  # object array with None at the missing cell
-    assert arr[0] == "x" and arr[1] is None
+    assert arr[0] == "x" and arr[1] is volas.NA
     assert "<NA>" in repr(s)
     # round-trip through a pandas nullable string column
     import pandas as pd

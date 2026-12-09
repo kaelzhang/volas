@@ -83,7 +83,8 @@ impl PySeries {
         }
         if !dropna && col.has_missing() {
             return Err(PyValueError::new_err(
-                "value_counts(dropna=False) cannot represent NA because the Index has no missing-label slot",
+                "value_counts(dropna=False) is unsupported: a volas index has no \
+                 missing-label slot; count NA separately via isna().sum()",
             ));
         }
         let mut budget = volas_core::MemoryBudget::host_default();

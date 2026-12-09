@@ -39,10 +39,8 @@ df = DataFrame.from_arrow(polars_df)       # polars.DataFrame  -> DataFrame
 `np.asarray(df)` 和 `np.array(df)` 遵循 `df.to_numpy()` 的二维导出规则，接受 NumPy dtype 并创建新数组。与 Series 一样，传入 `copy=False` 会抛出 `ValueError`。DataFrame 可通过 Arrow 借用列缓冲区。
 
 同质数值或布尔 frame 保持原 dtype。纯 datetime frame 导出为
-`datetime64[ns]`。受支持的混合列导出为含类型化单元格的 object 数组。
-含 NA 的整数或布尔数据直接导出时抛出 `TypeError`。显式设置
-`dtype='object'` 可保留 `volas.NA`。目标 dtype 无法表达缺失时，须给出
-目标可表示的 `na_value`。填充值只替换 NA。
+`datetime64[ns]`。受支持的混合列导出为含类型化单元格的 object 数组。含 NA 的整数或布尔数据直接导出时抛出 `TypeError`。显式设置
+`dtype='object'` 可保留 `volas.NA`。目标 dtype 无法表达缺失时，须给出目标可表示的 `na_value`。填充值只替换 NA。
 
 <!-- doc-example: illustrative -->
 ```py
@@ -179,11 +177,21 @@ s = Series.from_arrow(pa_array, name='close')   # pyarrow.Array -> Series
 ### series.to_numpy(dtype=None, na_value=...) -> np.ndarray
 
 稠密数值列和布尔列保留原 dtype。含 NA 的整数列和布尔列直接导出时抛出
-`TypeError`。显式指定包含 NA 表示的 dtype，或用 `na_value` 填充 NA。
-普通浮点数组将 NA 与有效 NaN 均编码为 NaN。
+`TypeError`。显式指定包含 NA 表示的 dtype，或用 `na_value` 填充 NA。普通浮点数组将 NA 与有效 NaN 均编码为 NaN。
 
-`series.to_masked_array()` 返回一维 NumPy 掩码数组，保留区分 NA 与有效
-NaN 所需的信息。掩码为真表示该槽是 NA。
+`series.to_masked_array()` 返回一维 NumPy 掩码数组，保留区分 NA 与有效 NaN 所需的信息。掩码为真表示该槽是 NA。
+
+文本列默认导出为保留 `volas.NA` 的 object 数组。
+
+```py
+from volas import DataFrame, NA
+
+frame = DataFrame({'text': ['a', None], 'integer': [1, None]})
+text, integer = frame['text'], frame['integer']
+assert text.to_numpy()[1] is NA
+assert text.to_numpy(dtype='object')[1] is NA
+assert integer.to_numpy(dtype='object')[1] is NA
+```
 
 ### series.to_arrow() -> pyarrow.Array
 
@@ -191,6 +199,9 @@ NaN 所需的信息。掩码为真表示该槽是 NA。
 
 ```py
 import pyarrow as pa
+from volas import DataFrame
+
+series = DataFrame({'value': [1.5, 2.0]})['value']
 arr = series.to_arrow()    # -> pyarrow.Array（共享缓冲区）
 arr = pa.array(series)     # 等价，经 __arrow_c_array__ 协议
 ```
@@ -223,23 +234,19 @@ from volas import DataFrame
 
 df = DataFrame.from_pandas(pandas_df)  # numeric / bool / str / datetime 原生；带时区 DatetimeIndex 可无损往返；
                                    # nullable Int64 / boolean / string 列会读回为 int / bool / str + volas.NA
-pdf = df.to_pandas()                              # 保留可空列的掩码
-pdf_numpy = df.to_pandas(dtype_backend='numpy')    # 浮点两态合为 NaN
+pdf = df.to_pandas()                              # Int64 和 boolean 保留 pd.NA
+pdf_numpy = df.to_pandas(dtype_backend='numpy')    # 含 NA 的 int 导出为含 NaN 的 float64
 df.to_csv('out.csv', index=True)   # pandas to_csv 的一个子集；path=None 时返回一个 str
 ```
 
 ### 导入与导出时的 NA 和 NaN
 
-列表、普通 NumPy 数组中的浮点 NaN 默认有效，`None` 为 NA。pandas 的
-NumPy 后端浮点列和 object 列默认把 NaN 读为 NA。NumPy 掩码数组、pandas
-可空或 Arrow 后端和 Arrow 保留来源掩码及有效 NaN。CSV 空字段和指定文本
-标记读为 NA，其他浮点 NaN 文本读为有效值。缺失文本标记与原字段精确匹配。仅含空白的字段须把原样文本列入 `na_values` 才算缺失，否则按文本保留，在日期列中则抛出 `ValueError`。
+列表、普通 NumPy 数组中的浮点 NaN 默认有效，`None` 为 NA。pandas 的 NumPy 后端浮点列和 object 列默认把 NaN 读为 NA。NumPy 掩码数组、pandas
+可空或 Arrow 后端和 Arrow 保留来源掩码及有效 NaN。CSV 空字段和指定文本标记读为 NA，其他浮点 NaN 文本读为有效值。缺失文本标记与原字段精确匹配。仅含空白的字段须把原样文本列入 `na_values` 才算缺失，否则按文本保留，在日期列中则抛出 `ValueError`。
 
 普通 NumPy datetime 数组和掩码数组中未被遮蔽的 `NaT` 都读为 NA。被掩码遮蔽的槽直接读为 NA，无需读取载荷。
 
-`nan_to_na=True` 将有效 NaN 转成 NA。`False` 保留来源中的有效 NaN，
-也可覆盖 pandas NumPy 后端的默认分类。来源中原有的缺失槽仍是 NA。读取
-Parquet 时，先得到 Arrow 表，再调用 `DataFrame.from_arrow(table)`。
+`nan_to_na=True` 将有效 NaN 转成 NA。`False` 保留来源中的有效 NaN，也可覆盖 pandas NumPy 后端的默认分类。来源中原有的缺失槽仍是 NA。读取 Parquet 时，先得到 Arrow 表，再调用 `DataFrame.from_arrow(table)`。
 
 ```py
 import math
@@ -332,8 +339,7 @@ np.from_dlpack(df['close'])        # 零拷贝 ndarray 视图
 - **空值位图**（每行一位），用于含 NA 的列；
 - 仅在**导入时**：`string_view`（物化为连续字节）、粗于纳秒的时间戳（重新缩放）、`Decimal128` / `Decimal256`（→ `f64`，超过约 15 位**有损**——精确价格请上游保持字符串）、窄/无符号整数（→ `i64`；超过 `i64::MAX` 的 `UInt64` 无法无损表示，会报错）、字典 / 类别（categorical）列（解码为其取值）、无类型的 `Null` 列（→ 全 NA 的 `f64` 列）、`Date32` / `Date64`（→ 纳秒 datetime）。其余 Arrow 类型在读取任何缓冲区之前抛出 `ValueError`，并给出其 C 格式（例如 `unsupported Arrow column format "w:64"`）；schema 不是列结构体（struct）的 stream 同样被拒绝。
 
-**边界上的 NA。** Arrow 将 NA 写入空值位图，有效 NaN 保留在数据缓冲区。
-DLPack 接受带有效 NaN 的稠密数值列，遇 NA 则报错。
+**边界上的 NA。** Arrow 将 NA 写入空值位图，有效 NaN 保留在数据缓冲区。 DLPack 接受带有效 NaN 的稠密数值列，遇 NA 则报错。
 
 <!-- doc-example: setup
 df = DataFrame({'qty': [1, None, 3]})
@@ -364,8 +370,6 @@ Arrow C-Data 与 C-Stream 接口交过来的是裸指针，以及生产方为它
 
 ### NumPy 逐列目标转换
 
-浮点导出保留 F32 或 F64 宽度，普通浮点数组用 NaN 代表 NA 和有效 NaN。
-显式 dtype 按列读取有效槽，并检查目标能否表达有效值。`na_value` 只填 NA。
-目标没有缺失表示时，须提供可表示的填充值。
+浮点导出保留 F32 或 F64 宽度，普通浮点数组用 NaN 代表 NA 和有效 NaN。显式 dtype 按列读取有效槽，并检查目标能否表达有效值。`na_value` 只填 NA。目标没有缺失表示时，须提供可表示的填充值。
 
 显式 dtype 与 `na_value` 一起使用时，每列保留自己的源 dtype，只选择有效槽。由 NumPy 统一解析共同目标的单位、kind 和 itemsize，再从各列源表示转换，在目标中填缺失槽，最后组装。datetime 与数值混合时，datetime 仍按源 ns 单位转换，数值 epoch 计数按解析后的目标单位解释；不先压成裸 i64／f64／object 矩阵。未定宽 U／S 的宽度同时容纳有效值和填充值；定宽仍遵守 NumPy 截断规则。

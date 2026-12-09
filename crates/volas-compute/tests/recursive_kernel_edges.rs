@@ -1,4 +1,4 @@
-use volas_compute::indicators::*;
+use volas_compute::raw::indicators::*;
 
 #[test]
 fn ema_and_smma_single_rows_require_the_full_checkpoint() {
@@ -17,7 +17,7 @@ fn tsi_with_one_unit_weight_continues_a_multirow_tail() {
     for (long, short) in [(1, 3), (3, 1)] {
         let state = tsi_final_state(&close[..cut], long, short).unwrap();
         let mut tail = Vec::new();
-        let after = tsi_resume(&close, long, short, cut, &state, &mut tail).unwrap();
+        let after = tsi_resume(&close, long, short, cut, state.as_slice().try_into().unwrap(), &mut tail).unwrap();
         assert_eq!(tail, tsi(&close, long, short)[cut..]);
         assert_eq!(after, tsi_final_state(&close, long, short).unwrap());
     }
@@ -34,7 +34,7 @@ fn adosc_with_two_unit_periods_emits_on_the_first_row() {
 }
 
 #[test]
-fn asi_single_row_skips_missing_open() {
+fn asi_single_row_carries_an_observed_nan_open() {
     let open = [10.0, f64::NAN];
     let high = [12.0, 12.0];
     let low = [8.0, 8.0];
@@ -43,12 +43,15 @@ fn asi_single_row_skips_missing_open() {
     let mut next = vec![0.0; state.len()];
     let value = asi_resume_one(&open, &high, &low, &close, 3.0, 1, &state, &mut next).unwrap();
     assert!(value.is_nan());
-    assert_eq!(next, state);
+    let expected = asi_final_state(&open, &high, &low, &close, 3.0).unwrap();
+    assert_eq!(next.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
 }
 
 fn check_hilbert_single_row(
     capture: impl Fn(&[f64]) -> Option<Vec<f64>>,
     step: impl Fn(&[f64], usize, &[f64], &mut [f64]) -> Option<f64>,
+    evaluate: impl Fn(&[f64]) -> Vec<f64>,
 ) {
     let price: Vec<_> = (0..40).map(|i| 100.0 + f64::sin(f64::from(i))).collect();
     let mut gapped = price.to_vec();
@@ -56,18 +59,23 @@ fn check_hilbert_single_row(
     let state = capture(&price[..37]).unwrap();
     let mut next = vec![0.0; state.len()];
     assert!(step(&gapped, 37, &state, &mut next).unwrap().is_nan());
-    assert_eq!(next, state);
+    let bits = |words: &[f64]| words.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&next), bits(&capture(&gapped[..38]).unwrap()));
 
     let state = capture(&price[..39]).unwrap();
     let mut expected = vec![0.0; state.len()];
     let value = step(&price, 39, &state, &mut expected).unwrap();
-    assert_eq!(step(&gapped, 40, &state, &mut next), Some(value));
-    assert_eq!(next, expected);
+    assert!(value.is_finite());
+    assert_eq!(bits(&expected), bits(&capture(&price).unwrap()));
+    let gapped_state = capture(&gapped[..40]).unwrap();
+    let value = step(&gapped, 40, &gapped_state, &mut next).unwrap();
+    assert_eq!(value.to_bits(), evaluate(&gapped)[40].to_bits());
+    assert_eq!(bits(&next), bits(&capture(&gapped).unwrap()));
 }
 
 #[test]
 fn ht_dcperiod_single_row_uses_complete_history() {
-    check_hilbert_single_row(ht_core_state, ht_dcperiod_resume_one);
+    check_hilbert_single_row(ht_core_state, ht_dcperiod_resume_one, ht_dcperiod);
 }
 
 #[test]
@@ -75,6 +83,7 @@ fn mama_single_row_uses_complete_history() {
     check_hilbert_single_row(
         |p| mama_state(p, 0.5, 0.05),
         |p, i, s, n| mama_resume_one(p, 0.5, 0.05, false, i, s, n),
+        |p| mama(p, 0.5, 0.05).0,
     );
 }
 

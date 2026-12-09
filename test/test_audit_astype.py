@@ -11,12 +11,11 @@ Expected conversions:
   * <anything> -> str — stringify is defined in outcome (ok, dtype=str) but the
     exact string *format* is a volas design choice; value deferred.
   * numeric -> bool (owner ruling 2026-06-12) — pandas-nullable truthiness:
-    nonzero -> True (incl ±inf), zero -> False, NA stays NA (a float NaN IS NA);
-    never numpy's NaN-is-truthy footgun.
+    nonzero -> True (including infinity and valid NaN), zero -> False, NA stays NA.
   * str -> bool (owner ruling) — no parse policy: raises.
   * datetime <-> numeric (owner-approved disposition) — the exact-ns channels
-    are kept (i64 -> datetime epoch-ns; f64/i64 with an explicit unit suffix is
-    the documented ingestion divergence; datetime -> i64 exact ns, NaT -> NA where pandas raises); every lossy/ambiguous pair raises (i32/f32/bool <->
+    are kept (i64 -> datetime epoch-ns and datetime -> i64 exact ns). Float
+    epochs use to_datetime. Every lossy/ambiguous pair raises (i32/f32/bool <->
     datetime, datetime -> f64/f32/i32/bool).
 
 Cell IDs:  ASTYPE:<src>-><dst>/N=<n>
@@ -25,6 +24,7 @@ Cell IDs:  ASTYPE:<src>-><dst>/N=<n>
 from __future__ import annotations
 
 import pytest
+import volas
 
 from . import audit_dims as A
 
@@ -39,7 +39,7 @@ def _astype_oracle(src: str, dst: str):
       ("identity", dst)  src==dst non-op (exact, incl. str/datetime)
       ("stringify",)     ok + dtype=str, value format deferred
       ("boolify",)       numeric -> bool truthiness, NA-preserving
-      ("epoch", dir)     i64/f64 <-> datetime via exact epoch nanoseconds
+      ("epoch", dir)     i64 <-> datetime via exact epoch nanoseconds
       ("raise", Exc)     a guard rejects the conversion
     """
     if src == dst:
@@ -57,24 +57,14 @@ def _astype_oracle(src: str, dst: str):
     if dst == "str":                                     # numeric/bool/datetime -> str
         return ("stringify",)                            # ok+str; format deferred
     if dst == "datetime":
-        # i64 -> datetime is the exact epoch-ns read (# pandas); f64 keeps the
-        # documented float-epoch ingestion divergence (truncated to ns). The
-        # narrow/unordered sources (i32 / f32 / bool) raise.
-        return ("epoch", "to") if src in ("i64", "f64") else ("raise", TypeError)
+        # The implicit datetime cast accepts exact int64 epoch counts.
+        return ("epoch", "to") if src == "i64" else ("raise", TypeError)
     if src == "datetime":
         # datetime -> i64 is the exact ns; NaT -> NA (pandas raises).
         # Every lossy target (f64/f32 quantize past 2^53, i32 overflows, bool
         # is meaningless) raises.
         return ("epoch", "from") if dst == "i64" else ("raise", TypeError)
     return ("raise", TypeError)  # pragma: no cover — no remaining pair
-
-
-# stringify carries EVERY source's missing cells into the str target's
-# validity (incl the in-band float-NaN / datetime-NaT sentinels) — no more
-# literal 'NaN'/'NaT' placeholder collapse. (float->INT with NA correctly raises
-# ValueError, lossless conversion — handled below.)
-_FLOAT = ("f64", "f32")
-_INT = ("i64", "i32")
 
 
 def _ids():
@@ -89,11 +79,18 @@ def test_astype_matrix(src, dst, n):
     kind = _astype_oracle(src, dst)
     s = A.series(src, n)
 
-    # float NaN cannot be represented as an integer: NA-bearing float->int must
-    # raise (lossless conversion), while a dense float->int converts exactly.
-    if src in _FLOAT and dst in _INT and n in ("N1", "N2"):
-        with pytest.raises(ValueError):
+    if src in ("f64", "f32") and dst in ("i64", "i32") and n in ("N1", "N2"):
+        valid_nan = A._typed(src, [1.0, float("nan"), 3.0] if n == "N1" else [float("nan")] * 3)
+        assert valid_nan.isna().to_list() == [False] * 3
+        with pytest.raises(TypeError, match="NaN"):
+            valid_nan.astype(A._DTYPE_STR[dst])
+    if src == "f64" and dst == "datetime":
+        with pytest.raises(TypeError, match=r"need int64\)"):
             s.astype(A._DTYPE_STR[dst])
+        out = volas.to_datetime(s)
+        assert out.dtype == "datetime64[ns]"
+        assert out.isna().to_list() == s.isna().to_list()
+        assert out.astype("int64").to_list() == [volas.NA if v is volas.NA else int(v) for v in s.to_list()]
         return
 
     if kind[0] == "raise":
@@ -131,7 +128,7 @@ def test_astype_matrix(src, dst, n):
             back = out.astype("int64")
             for sv, bv, m in zip(s.to_list(), back.to_list(), back.isna().to_list()):
                 if not m:
-                    assert int(bv) == int(float(sv))     # f64 basis is integer-valued
+                    assert int(bv) == sv
         else:
             assert out.dtype == "int64"
             assert [str(x) for x in out.astype("datetime64[ns]").to_list()] == \

@@ -41,6 +41,7 @@ pub(crate) fn pyerr(e: VolasError) -> PyErr {
         | VolasError::Index(m)
         | VolasError::Value(m)
         | VolasError::Parse(m) => PyValueError::new_err(m),
+        VolasError::SafeRescaleNotApplicable => PyValueError::new_err(e.to_string()),
         // `OSError(errno, strerror, filename)`: Python picks the subclass the error
         // number names (`FileNotFoundError`, `PermissionError`, `IsADirectoryError`, …).
         VolasError::Io(failure) => PyOSError::new_err((failure.errno, failure.message, failure.path)),

@@ -70,12 +70,17 @@ def test_unsized_text_retains_resolved_width_and_fits_fill(entry, all_missing, d
     mask = np.array([all_missing, True])
     # All explicit entry points retain the same native source array.
     native = source
+    frame = DataFrame({'x': np.ma.array(source, mask=mask)})
+    if np.dtype(dtype).kind == 'S':
+        with pytest.raises(OverflowError, match='na_value is not exactly representable'):
+            export(frame, entry, dtype, fill)
+        fill = fill.encode('ascii')
     converted = native[~mask].astype(dtype)
     resolved = np.result_type(converted.dtype, np.asarray(fill, dtype=dtype).dtype)
     expected = np.empty(2, dtype=resolved)
     expected[~mask] = converted
     expected[mask] = fill
-    got = export(DataFrame({'x': np.ma.array(source, mask=mask)}), entry, dtype, fill)
+    got = export(frame, entry, dtype, fill)
     assert_metadata_and_data(got, expected)
 
 
@@ -115,6 +120,17 @@ def test_numpy_target_kind_resolution_sweep(entry, all_missing, dtype):
     assert_metadata_and_data(got, expected)
 
 
+@pytest.mark.parametrize('entry', ['frame', 'series', 'exec'])
+def test_complex_fills_check_both_components(entry):
+    frame = DataFrame({'x': [3, None]})
+    fill = np.complex128(1.25 + 2.5j)
+    actual = export(frame, entry, 'complex64', fill)
+    assert_metadata_and_data(actual, np.array([3, fill], dtype='complex64'))
+    rounded = np.complex128(complex(1.25, 1.0 + 2**-40))
+    with pytest.raises(OverflowError, match='na_value is not exactly representable'):
+        export(frame, entry, 'complex64', rounded)
+
+
 @pytest.mark.parametrize('integer_dtype,float_dtype', [('int64', 'float64'), ('int32', 'float32'), ('int64', 'float32')])
 def test_frame_void_converts_columns_before_numpy_promotion(integer_dtype, float_dtype):
     integer = 2**53 + 1 if integer_dtype == 'int64' else 2**24 + 1
@@ -144,5 +160,5 @@ def test_frame_void_converts_columns_before_numpy_promotion(integer_dtype, float
 
 def test_frame_void_without_fill_keeps_boolean_na_rejection():
     frame = DataFrame({'x': [True, None]})
-    with pytest.raises(ValueError, match='na_value'):
+    with pytest.raises(TypeError, match='NumPy dtype .* without na_value'):
         frame.to_numpy(dtype='V')

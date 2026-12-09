@@ -86,7 +86,7 @@ fn ema_bank(
     lo: usize, lookback: usize, data: &[f64], cursor: Option<usize>, bounded: bool, states: &mut [f64],
 ) {
     let lanes = || states.chunks_exact(SmoothingCodec::WORDS);
-    if bounded && (cursor.is_none() || lanes().all(|snapshot| Smoothed::plain_snapshot(snapshot)))
+    if bounded && (cursor.is_none() || lanes().all(Smoothed::plain_snapshot))
         && smoothing::weighted_prices_in_range(
         data.iter().copied().chain(lanes().filter_map(|snapshot| {
             cursor.and_then(|_| SmoothingCodec::ema(lo).restore(snapshot).map(Smoothed::value))

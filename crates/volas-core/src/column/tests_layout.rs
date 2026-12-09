@@ -80,11 +80,11 @@ fn a_missing_mask_is_checked_and_applied_in_each_dtype() {
 fn select_checks_every_length_before_reading() {
     let a = Column::i64(vec![1, 2, 3]);
     let shape = |r: Result<Column>| matches!(r, Err(VolasError::Shape(_)));
-    assert!(shape(a.select(&[true, false, true], &Column::i64(vec![9]), DType::I64)));
-    assert!(shape(a.select(&[true], &Column::i64(vec![7, 8, 9]), DType::I64)));
-    assert!(shape(a.select(&[true; 5], &Column::f64(vec![0.0; 3]), DType::F64)));
+    assert!(shape(select_aligned(&a, &[true, false, true], &Column::i64(vec![9]))));
+    assert!(shape(select_aligned(&a, &[true], &Column::i64(vec![7, 8, 9]))));
+    assert!(shape(select_aligned(&a, &[true; 5], &Column::f64(vec![0.0; 3]))));
     assert_eq!(
-        a.select(&[true, false, true], &Column::i64(vec![7, 8, 9]), DType::I64).unwrap(),
+        select_aligned(&a, &[true, false, true], &Column::i64(vec![7, 8, 9])).unwrap(),
         Column::i64(vec![1, 8, 3])
     );
 }
@@ -122,7 +122,7 @@ fn scatter_stores_another_dtype_only_losslessly() {
     assert!(matches!(g.scattered(&[0], &Column::i64(vec![(1 << 24) + 1])), Err(VolasError::DType(_))));
     let i = Column::i32(vec![0, 0]);
     assert!(matches!(i.scattered(&[0], &Column::i64(vec![1 << 40])), Err(VolasError::Overflow(_))));
-    let out = i.scattered(&[0, 1], &Column::f64(vec![3.0, f64::NAN])).unwrap();
+    let out = i.scattered(&[0, 1], &nullable_f64([Some(3.0), None])).unwrap();
     assert_eq!((out.get_i64(0), out.is_valid(1)), (3, false));
 }
 
@@ -142,11 +142,11 @@ fn row_order_is_exact_and_missing_aware() {
 
 #[test]
 fn reduction_scalars_keep_bool_and_missing() {
-    let bools = Column::from_scalars(&[(DType::Bool, Scalar::Bool(true)), (DType::Bool, Scalar::F64(f64::NAN))]).unwrap();
+    let bools = Column::from_scalars(&[(DType::Bool, Scalar::Bool(true)), (DType::Bool, Scalar::NA(DType::Bool))]).unwrap();
     assert_eq!((bools.dtype(), bools.truth_at(0), bools.is_valid(1)), (DType::Bool, Some(true), false));
     let mixed = Column::from_scalars(&[(DType::Bool, Scalar::Bool(true)), (DType::I64, Scalar::I64(3))]).unwrap();
     assert_eq!(mixed, Column::i64(vec![1, 3]));
-    let ints = Column::from_scalars(&[(DType::I64, Scalar::F64(f64::NAN))]).unwrap();
+    let ints = Column::from_scalars(&[(DType::I64, Scalar::NA(DType::I64))]).unwrap();
     assert!(!ints.is_valid(0));
 }
 
@@ -164,10 +164,10 @@ fn concatenated_cells_keep_a_shared_dtype_or_take_the_supertype_exactly() {
 }
 
 #[test]
-fn top_positions_keep_missing_rows_last_in_position_order() {
+fn top_positions_exclude_missing_rows_and_keep_ties_in_position_order() {
     let col = Column::i64_from_options([Some(2), None, Some(3), Some(2), None]);
-    assert_eq!(col.top_positions(10, false).unwrap(), vec![2, 0, 3, 1, 4]);
-    assert_eq!(col.top_positions(4, true).unwrap(), vec![0, 3, 2, 1]);
+    assert_eq!(col.top_positions(10, false).unwrap(), vec![2, 0, 3]);
+    assert_eq!(col.top_positions(4, true).unwrap(), vec![0, 3, 2]);
     assert!(matches!(Column::str(vec!["a".into()]).top_positions(1, false), Err(VolasError::DType(_))));
 }
 
@@ -286,7 +286,7 @@ fn a_float64_export_reads_only_an_in_bounds_range_for_every_dtype() {
 fn a_float32_fill_is_stored_by_the_lossless_conversion() {
     // A float32 column takes a fill the way every other write narrows to float32:
     // rounded to float32 precision, but never a finite value turned to infinity.
-    let col = Column::f32(vec![1.0, f32::NAN]);
+    let col = nullable_f32([Some(1.0), None]);
     assert!(matches!(col.fillna(1e100), Err(VolasError::Overflow(_))));
     assert!(matches!(col.fillna(-1e100), Err(VolasError::Overflow(_))));
     assert_eq!(col.fillna(0.1).unwrap(), Column::f32(vec![1.0, 0.1]));

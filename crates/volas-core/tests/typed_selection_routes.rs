@@ -43,7 +43,7 @@ fn bitwise_routes() {
     use DType::{Bool, I32, I64};
 
     let cases = DType::ALL.map(|dtype| (dtype, operands(dtype)));
-    let untyped_missing = Column::f64(vec![f64::NAN]);
+    let untyped_missing = Column::na_of(DType::F64, 1).unwrap();
     for (lhs_dtype, (lhs, _)) in &cases {
         let mut short = MemoryBudget::with_cap(Some(0));
         match lhs_dtype {

@@ -166,12 +166,12 @@ def test_reduction_series_frame_parity(f):
 # The lossless round-trip targets the *nullable* backend; the default numpy
 # backend is intentionally legacy-lossy (NA forces int->float etc.) at the
 # export boundary, so it is NOT the round-trip oracle.
-def test_default_backend_is_legacy_lossy():
-    """An NA-bearing int demotes to float under the default numpy backend —
-    documenting the intended boundary behaviour, not a fidelity guarantee."""
+def test_default_backend_preserves_nullable_integers():
+    """Both default and explicit numpy_nullable keep the integer dtype."""
     df = A.frame("i64", "N1")
-    assert df.to_pandas()["x"].dtype == "float64"           # numpy legacy NA path
-    assert df.to_pandas(dtype_backend="numpy_nullable")["x"].dtype == "Int64"  # faithful
+    default = df.to_pandas()["x"]
+    assert default.dtype == "Int64"
+    assert default.equals(df.to_pandas(dtype_backend="numpy_nullable")["x"])
 
 
 # from_pandas imports a nullable column through the typed masked
@@ -199,7 +199,8 @@ def test_a_rename_is_a_new_series_without_the_cached_columns():
     with pytest.raises(volas.DirectiveValueError, match='column "close" not found'):
         renamed["ma:2"]
     got = renamed["ma:2@px"].to_list()
-    assert all((math.isnan(g) and math.isnan(c)) or g == c for g, c in zip(got, cached))
+    assert got[0] is cached[0] is volas.NA
+    assert got[1:] == cached[1:]
 
 
 def test_cumulators_typo_fails_loud():
@@ -224,7 +225,7 @@ def test_nat_guard_symmetry():
     nat = volas.DataFrame({"close": [1.0, 2.0]})
     nat["t"] = volas.DataFrame(
         {"t": np.array(["2021-01-01", "NaT"], dtype="datetime64[ns]")})["t"]
-    with pytest.raises(ValueError, match="without NaT"):
+    with pytest.raises(ValueError, match=r"containing volas\.NA"):
         nat.set_index("t")  # earliest checked admission, before any cumulation
 
 

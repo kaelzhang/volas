@@ -72,8 +72,14 @@ impl KernelPoints {
     /// Reserve metadata and all words once for a fixed-width producing pass.
     pub fn try_with_uniform_workspace(count: usize, width: usize, workspace: Option<AdmittedWorkspace>) -> volas_core::Result<Self> {
         let words = count.saturating_mul(width);
-        let mut points = Self { max_rows: count, max_words: words, uniform_width: Some(width), workspace, ..Self::default() };
-        points.check(words.max(count), Self::uniform_capture_bytes(count, width).1)?;
+        let mut points = Self::try_with_reserved_workspace(count, words, workspace)?;
+        points.uniform_width = Some(width);
+        Ok(points)
+    }
+
+    pub(crate) fn try_with_reserved_workspace(count: usize, words: usize, workspace: Option<AdmittedWorkspace>) -> volas_core::Result<Self> {
+        let mut points = Self { max_rows: count, max_words: words, workspace, ..Self::default() };
+        points.check(words.max(count), Self::storage_bytes(count, words))?;
         points.rows = points.alloc(count, 0)?;
         points.words = points.alloc(words, points.allocated_bytes())?;
         Ok(points)
@@ -833,7 +839,14 @@ mod tests {
             let values = ema_pass(&data, period, &mut states);
             assert_eq!(values.len(), data.len());
             assert!(values.iter().all(|v| v.is_nan()));
-            assert!(states.after.is_none() && states.before.is_none());
+            if period != 0 && data.len() > period && data.iter().all(|value| value.is_nan()) {
+                // An admitted NaN poisons the seed and is carried in both snapshots.
+                let codec = crate::raw::indicators::SmoothingCodec::ema(period);
+                assert!(codec.restore(states.after.as_ref().unwrap()).unwrap().value().is_nan());
+                assert!(codec.restore(states.before.as_ref().unwrap()).unwrap().value().is_nan());
+            } else {
+                assert!(states.after.is_none() && states.before.is_none());
+            }
         }
         // A seed on the final row has no preceding seeded terminal state; the
         // continuation owner must retain its partial seed through the warm path.

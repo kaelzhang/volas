@@ -17,7 +17,7 @@ fn datetime_column_rejects_out_of_order_labels() {
 #[test]
 fn datetime_column_rejects_nat() {
     let err = Index::from_column(&{ let values = vec![NAT]; let valid = crate::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }).unwrap_err();
-    assert!(err.to_string().contains("without NaT"));
+    assert!(matches!(err, crate::VolasError::Value(message) if message.contains("datetime column containing volas.NA")));
 }
 
 #[test]

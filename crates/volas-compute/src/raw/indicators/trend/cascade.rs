@@ -29,6 +29,7 @@ pub fn dema_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, states:
     if out.last().is_none_or(|v| v.is_finite()) {
         return out;
     }
+    drop(out);
     states.restart();
     dema_pass_with::<true, false, S>(data, period, states)
 }
@@ -128,6 +129,7 @@ pub fn tema_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, states:
     if out.last().is_none_or(|v| v.is_finite()) {
         return out;
     }
+    drop(out);
     states.restart();
     tema_pass_with::<true, false, S>(data, period, states)
 }
@@ -372,7 +374,8 @@ fn trima_composed<S: crate::pass::StateSink>(data: &[f64], period: usize, origin
     let mut out = if S::CAPTURE {
         kernels::sma_slid_pass(&inner, b, origin, &mut outer_state)
     } else {
-        kernels::sma_internal_pass(&inner, b, origin, &mut outer_state)
+        let resident = inner.capacity() as u128 * size_of::<f64>() as u128;
+        outer_state.with_resident(resident, |sink| kernels::sma_internal_pass(&inner, b, origin, sink))
     };
     states.adopt_errors(&[&inner_state, &outer_state]);
     if out.len() != data.len() { return Vec::new(); }

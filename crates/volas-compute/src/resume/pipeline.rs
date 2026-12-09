@@ -1,19 +1,22 @@
 //! Typed stage graphs and transactional owned advancement.
 
-use super::activity::{Deferred, RowInput, read_deferred};
+use super::activity::{Deferred, RowInput};
 use crate::raw::indicators::Momentum as Rate;
 use super::exact_average::Numerator;
-use super::ring::{WindowKind, WindowSpec, WindowUpdate};
+use super::ring::{WindowSpec, WindowUpdate};
 use super::{
-    AdmittedWorkspace, GainLossActivity, GainLossCodec, HilbertActivity, IndicatorCursor,
-    IndicatorKernel, IndicatorOptions, KdjLine, MaStage, Momentum, Result,
-    Stage, StageSpec, StageState, Streak, Words, capacity_error, classify, invalid_state,
+    AdmittedWorkspace, GainLossActivity, HilbertActivity, IndicatorCursor, IndicatorOptions,
+    KdjLine, MaStage, Momentum, Result, Stage, StageSpec, StageState, Streak, Words,
     read_optional_row, write_optional_row,
 };
-use crate::missing::{KernelClock, KernelRow, classify_row, validate_inputs};
-use std::ops::Range;
-use volas_core::{Clock, Column};
+#[cfg(test)]
+use super::IndicatorKernel;
+use volas_core::Clock;
+#[cfg(test)]
+use volas_core::Column;
 use volas_numeric::wide::{Wide, WideSum};
+
+mod spec;
 
 pub(super) const LOCAL: usize = 3;
 const MAX_STAGES: usize = 4;
@@ -23,7 +26,7 @@ pub(super) struct Projection {
     pub(super) value: f64,
     pub(super) low: f64,
     exact: Option<(Numerator, [usize; 2])>,
-    wide: Wide,
+    wide: Option<Wide>,
     pub(super) residual: Wide,
     deferred: Option<[Deferred; 2]>,
 }
@@ -34,8 +37,8 @@ impl Projection {
             value,
             low: 0.0,
             exact,
-            wide: Wide::of(value),
-            residual: Wide::of(0.0),
+            wide: None,
+            residual: Wide::default(),
             deferred: None,
         }
     }
@@ -61,24 +64,47 @@ impl Projection {
     }
 
     pub(super) fn wide(value: f64, wide: Wide) -> Self {
+        let (plain, plain_power) = Wide::of(value).parts();
+        let (scaled, scaled_power) = wide.parts();
         Self {
-            wide,
-            ..Self::value(value)
+            value,
+            wide: (scaled.to_bits() != plain.to_bits() || scaled_power != plain_power).then_some(wide),
+            low: 0.0,
+            exact: None,
+            residual: Wide::default(),
+            deferred: None,
         }
     }
 
     pub(super) fn difference(self, other: Self) -> Self {
         if self.is_extended() || other.is_extended() {
-            let wide = self.wide - other.wide;
-            return Self::wide(wide.value(), wide);
+            let mut difference = WideSum::from_wide(self.wide_value());
+            difference.add(-other.wide_value());
+            difference.add(self.exact_residual());
+            difference.add(-other.exact_residual());
+            let value = difference.clone().divided_by(Wide::of(1.0));
+            if !value.is_finite() {
+                let wide = difference.rounded_wide();
+                if !wide.is_finite() { return Self::wide(value, wide); }
+                difference.add(-wide);
+                return Self::wide(value, wide).with_residual(difference.rounded_wide());
+            }
+            difference.add_f64(-value);
+            return Self { residual: difference.rounded_wide(), ..Self::value(value) };
         }
-        let (value, residual) = if self.exact.is_some() || other.exact.is_some() {
+        let (value, residual, wide) = if self.exact.is_some() || other.exact.is_some() {
             crate::raw::indicators::mixed_average_difference(
                 (self.value, self.exact),
                 (other.value, other.exact),
             )
         } else if self.residual.is_zero() && other.residual.is_zero() {
-            (self.value - other.value, Wide::of(0.0))
+            let (value, error) = volas_numeric::ieee::two_diff(self.value, other.value);
+            if value.is_infinite() && self.value.is_finite() && other.value.is_finite() {
+                return Self::wide(value, self.wide_value() - other.wide_value());
+            }
+            return Self::value(value).with_residual(
+                if value.is_finite() { Wide::of(error) } else { Wide::default() },
+            );
         } else {
             let mut difference = WideSum::of(self.value);
             difference.add_f64(-other.value);
@@ -93,26 +119,56 @@ impl Projection {
             difference.add(-other.residual);
             return Self::value(difference.divided_by(Wide::of(1.0)));
         }
-        Self {
-            residual,
-            ..Self::value(value)
-        }
+        Self::wide(value, wide).with_residual(residual)
     }
 
-    fn is_extended(self) -> bool {
-        self.wide.is_finite() && self.wide != Wide::of(self.value)
+    fn rounded_difference(self, other: Self) -> Self {
+        let value = self.value - other.value;
+        if self.value.is_finite() && other.value.is_finite() && value.is_finite() {
+            return Self::value(value);
+        }
+        let left = if self.value.is_finite() { Wide::of(self.value) } else { self.wide_value() };
+        let right = if other.value.is_finite() { Wide::of(other.value) } else { other.wide_value() };
+        let wide = left.combine(right, |a, b| a - b);
+        Self::wide(wide.value(), wide)
+    }
+
+    fn exact_residual(self) -> Wide {
+        if self.exact.is_none() { return self.residual; }
+        let (_, remainder, _) = crate::raw::indicators::mixed_average_difference((self.value, self.exact), (0.0, None));
+        remainder
+    }
+
+    fn signal_value(self) -> Wide {
+        let wide = self.wide_value();
+        if self.residual.is_zero() { return wide; }
+        wide + self.residual
+    }
+
+    fn signal_terms(self) -> [f64; 6] {
+        let [head, head_lo, head_hi] = self.wide_value().state_words();
+        let [tail, tail_lo, tail_hi] = self.residual.state_words();
+        [head, head_lo, head_hi, tail, tail_lo, tail_hi]
+    }
+
+    pub(super) fn is_extended(self) -> bool {
+        self.wide.is_some_and(|wide| wide.is_finite() && wide != Wide::of(self.value))
+    }
+
+    fn wide_value(self) -> Wide {
+        self.wide.unwrap_or_else(|| Wide::of(self.value))
     }
 
     pub(super) fn percentage(self, slow: Self) -> f64 {
-        let fast = self.wide;
-        let base = slow.wide;
-        if fast.is_finite()
-            && base.is_finite()
+        if self.wide.map_or(self.value.is_finite(), Wide::is_finite)
+            && slow.wide.map_or(slow.value.is_finite(), Wide::is_finite)
             && (self.is_extended()
                 || slow.is_extended()
                 || volas_numeric::ieee::near_decay(self.value)
                 || volas_numeric::ieee::near_decay(slow.value))
         {
+            let fast = self.wide_value();
+            let base = slow.wide_value();
             if base.is_zero() {
                 return 0.0;
             }
@@ -140,6 +196,7 @@ pub(super) enum PipelineSpec {
     ConnorsRsi { rsi_len: usize, streak_len: usize, rank_len: usize },
     LaggedMomentum { period: usize, metric: Rate },
     WilliamsR { period: usize },
+    MassIndex { period: usize },
     HistoricalVolatility { period: usize, annualization: f64 },
     DetrendedPrice { period: usize },
     StochasticMomentum {
@@ -147,532 +204,6 @@ pub(super) enum PipelineSpec {
         smoothing: usize,
         signal: Option<usize>,
     },
-}
-
-impl PipelineSpec {
-    pub(super) fn of(kernel: &IndicatorKernel) -> Option<Self> {
-        match *kernel {
-            IndicatorKernel::MovingAverageDifference {
-                fast,
-                slow,
-                signal,
-                histogram,
-            } => Some(Self::Difference {
-                fast,
-                slow,
-                signal,
-                histogram,
-            }),
-            IndicatorKernel::Stochastic {
-                period,
-                stages,
-                rsi_period,
-            } => Some(Self::Stochastic {
-                period,
-                stages,
-                rsi_period,
-            }),
-            IndicatorKernel::StochasticMomentum {
-                period,
-                smoothing,
-                signal,
-            } => Some(Self::StochasticMomentum {
-                period,
-                smoothing,
-                signal,
-            }),
-            IndicatorKernel::Kdj { period_rsv, period_k, period_d, init, line } => {
-                Some(Self::Kdj { period_rsv, period_k, period_d, init, line })
-            }
-            IndicatorKernel::ConnorsRsi { rsi_len, streak_len, rank_len } => {
-                Some(Self::ConnorsRsi { rsi_len, streak_len, rank_len })
-            }
-            IndicatorKernel::LaggedMomentum { period, metric } => Some(Self::LaggedMomentum { period, metric }),
-            IndicatorKernel::WilliamsR { period } => Some(Self::WilliamsR { period }),
-            IndicatorKernel::HistoricalVolatility { period, annualization } => {
-                Some(Self::HistoricalVolatility { period, annualization })
-            }
-            IndicatorKernel::DetrendedPrice { period } => Some(Self::DetrendedPrice { period }),
-            _ => None,
-        }
-    }
-
-    pub(super) fn len(self) -> usize {
-        match self {
-            Self::HistoricalVolatility { .. } | Self::DetrendedPrice { .. } => 2,
-            Self::LaggedMomentum { .. } | Self::WilliamsR { .. } => 1,
-            Self::ConnorsRsi { .. } => 4,
-            Self::Kdj { line, .. } => if matches!(line, KdjLine::K) { 2 } else { 3 },
-            Self::Difference { signal, .. } => 2 + usize::from(signal.is_some()),
-            Self::StochasticMomentum { signal, .. } => 2 + usize::from(signal.is_some()),
-            Self::Stochastic {
-                stages, rsi_period, ..
-            } => {
-                1 + usize::from(rsi_period.is_some_and(|period| period != 0))
-                    + stages.iter().flatten().count()
-            }
-        }
-    }
-
-    pub(super) fn at(self, index: usize) -> StageSpec {
-        match self {
-            Self::DetrendedPrice { period } => match index {
-                0 => StageSpec::Window(WindowSpec::new(period / 2 + 2, 2, WindowKind::LaggedPair)),
-                _ => StageSpec::Window(WindowSpec::new(period, 1, WindowKind::Average(0)).bank_average()),
-            },
-            Self::HistoricalVolatility { period, annualization } => match index {
-                0 => StageSpec::Window(WindowSpec::new(2, 2, WindowKind::LaggedPair)),
-                _ => StageSpec::Window(WindowSpec::new(period, 1, WindowKind::StandardDeviation {
-                    multiplier: annualization, ddof: 1,
-                })),
-            },
-            Self::WilliamsR { period } => StageSpec::Window(WindowSpec::new(period, 2, WindowKind::Extrema)),
-            Self::LaggedMomentum { period, .. } => {
-                StageSpec::Window(WindowSpec::new(period + 1, 2, WindowKind::LaggedPair))
-            }
-            Self::ConnorsRsi { rsi_len, streak_len, rank_len } => match index {
-                0 => StageSpec::Streak,
-                1 => StageSpec::GainLoss(GainLossCodec::rsi(streak_len)),
-                2 => StageSpec::GainLoss(GainLossCodec::rsi(rsi_len)),
-                _ => StageSpec::Window(WindowSpec::new(rank_len + 2, 1, WindowKind::ConnorsRank)),
-            },
-            Self::Kdj { period_rsv, period_k, period_d, init, .. } => match index {
-                0 => StageSpec::Window(WindowSpec::new(period_rsv, 2, WindowKind::PartialExtrema)),
-                1 => StageSpec::Initialized { period: period_k, init },
-                _ => StageSpec::Initialized { period: period_d, init },
-            },
-            Self::Difference {
-                fast, slow, signal, ..
-            } => {
-                let stage = match index {
-                    0 => fast,
-                    1 => slow,
-                    _ => signal.expect("configured signal"),
-                };
-                let (period, kind) = stage.parameters();
-                if index == 2 && kind == 0 && period > 1 {
-                    StageSpec::Window(WindowSpec::new(period, 2, WindowKind::Average(0)).bank_average())
-                } else {
-                    StageSpec::ma(stage).bank()
-                }
-            }
-            Self::StochasticMomentum {
-                period,
-                smoothing,
-                signal,
-            } => match index {
-                0 => StageSpec::Window(WindowSpec::new(period, 2, WindowKind::Extrema)),
-                1 => StageSpec::Momentum(smoothing),
-                _ => StageSpec::ma(MaStage::ema(
-                    signal.expect("configured stochastic momentum signal"),
-                )),
-            },
-            Self::Stochastic {
-                period,
-                stages,
-                rsi_period,
-            } => {
-                let rsi = rsi_period.filter(|&period| period != 0);
-                let first_window = usize::from(rsi.is_some());
-                if index < first_window {
-                    StageSpec::GainLoss(GainLossCodec::rsi(rsi.expect("configured RSI")))
-                } else if index == first_window {
-                    StageSpec::Window(WindowSpec::new(period, 2, WindowKind::Extrema))
-                } else {
-                    StageSpec::ma(
-                        stages[index - first_window - 1].expect("configured stochastic average"),
-                    )
-                    .bank()
-                }
-            }
-        }
-    }
-
-    pub(super) fn has_window(self) -> bool {
-        (0..self.len()).any(|index| matches!(self.at(index), StageSpec::Window(_)))
-    }
-
-    pub(super) fn advance_words(
-        self,
-        cursor: IndicatorCursor,
-        absolute: usize,
-        input: RowInput<'_>,
-        options: IndicatorOptions,
-        current: &[f64],
-        candidate: &mut [f64],
-        workspace: &AdmittedWorkspace,
-    ) -> Result<(bool, Option<f64>)> {
-        const WORDS: usize = MAX_STAGES * (LOCAL + HilbertActivity::MAX_WORDS);
-        let mut scratch = [0.0; WORDS];
-        let staged = &mut scratch[..current.len()];
-        let mut offset = 0;
-        let result = self.advance(input, options, |_, spec, values| {
-            let width = LOCAL + spec.word_len()?;
-            let source = &current[offset..offset + width];
-            let destination = &mut staged[offset..offset + width];
-            let local = local_cursor(
-                cursor,
-                source[..LOCAL].try_into().expect("stage cursor width"),
-            )
-            .ok_or_else(invalid_state)?;
-            let last = if values.iter().all(Option::is_some) {
-                Some(absolute)
-            } else {
-                local.last_observation
-            };
-            write_optional_row(last, &mut destination[..LOCAL]);
-            offset += width;
-            super::borrowed::advance_stage(
-                spec,
-                local,
-                absolute,
-                values[0],
-                options.recursive_clock,
-                options.nan_policy,
-                &source[LOCAL..],
-                &mut destination[LOCAL..],
-            )
-        })?;
-        workspace.check(1, (WORDS * size_of::<f64>()) as u128)?;
-        candidate.copy_from_slice(staged);
-        Ok(result)
-    }
-
-    pub(super) fn sizes(self) -> Result<(usize, u128)> {
-        let mut words = 0usize;
-        let mut live = self.len() as u128 * size_of::<PipelineStage>() as u128;
-        for i in 0..self.len() {
-            let spec = self.at(i);
-            let width = spec.word_len()?;
-            words = words
-                .checked_add(LOCAL)
-                .and_then(|words| words.checked_add(width))
-                .ok_or_else(capacity_error)?;
-            live += spec.live_bytes();
-        }
-        Ok((
-            words,
-            live + size_of::<[Option<Pending>; MAX_STAGES]>() as u128,
-        ))
-    }
-
-    pub(super) fn advance(
-        self,
-        input: RowInput<'_>,
-        options: IndicatorOptions,
-        mut step: impl FnMut(usize, StageSpec, &[Option<f64>]) -> Result<Option<Projection>>,
-    ) -> Result<(bool, Option<f64>)> {
-        let scalar = |value: Option<Projection>| {
-            let value = value.map(|output| output.value);
-            Ok::<_, volas_core::VolasError>(if classify(&[value], options.nan_policy)? {
-                value
-            } else {
-                None
-            })
-        };
-        match self {
-            Self::WilliamsR { .. } => {
-                let extremes = input.read([0, 1], options.nan_policy)?;
-                let range = step(0, self.at(0), &extremes.map_or([None; 2], |values| values.map(Some)))?;
-                let value = if let Some(range) = range {
-                    input.read([2], options.nan_policy)?.map(|[close]| {
-                        if close.is_nan() || range.value.is_nan() || range.low.is_nan() {
-                            f64::NAN
-                        } else {
-                            crate::raw::indicators::willr_value::<false>(range.value, range.low, close)
-                        }
-                    })
-                } else {
-                    None
-                };
-                Ok((extremes.is_some(), value))
-            }
-            Self::LaggedMomentum { .. } | Self::HistoricalVolatility { .. } | Self::DetrendedPrice { .. } => {
-                let price = if matches!(self, Self::DetrendedPrice { .. }) {
-                    input.read([0], options.nan_policy)?.map(|[price]| price)
-                } else {
-                    None
-                };
-                let value = input.deferred(0, options.nan_policy);
-                let operands = value.map_or([None; 2], |value| {
-                    let mut words = [0.0; 2];
-                    value.write(&mut words);
-                    words.map(Some)
-                });
-                let pair = step(0, self.at(0), &operands)?;
-                let reads = if let Some(pair) = pair {
-                    let operands = pair.deferred.expect("lagged endpoint pair");
-                    read_deferred(operands.map(Some), options.nan_policy)?
-                } else {
-                    None
-                };
-                let result = if let Self::LaggedMomentum { metric, .. } = self {
-                    reads.map(|[current, prior]| metric.value(current, prior))
-                } else if matches!(self, Self::DetrendedPrice { .. }) {
-                    let mean = step(1, self.at(1), &[price])?;
-                    reads.zip(mean).map(|([_, previous], mean)| Projection::value(previous).difference(mean).value)
-                } else {
-                    let change = reads.map(|[current, prior]| {
-                        Projection::value(crate::raw::indicators::log_return_value(current, prior))
-                    });
-                    step(1, self.at(1), &[scalar(change)?])?.map(|std| std.value)
-                };
-                Ok((value.is_some(), result))
-            }
-            Self::ConnorsRsi { .. } => {
-                let close = input.read([0], options.nan_policy)?.map(|[close]| close);
-                let streak = step(0, self.at(0), &[close])?.map(|line| line.value);
-                let streak_rsi = step(1, self.at(1), &[streak])?;
-                let close_rsi = step(2, self.at(2), &[close])?;
-                let rank = step(3, self.at(3), &[close])?;
-                let result = close_rsi.zip(streak_rsi).zip(rank)
-                    .map(|((close, streak), rank)| (close.value + streak.value + rank.value) / 3.0);
-                Ok((close.is_some(), result))
-            }
-            Self::Kdj { line, .. } => {
-                let close = input.deferred(2, options.nan_policy);
-                let bar = if close.is_some() { input.read([0, 1], options.nan_policy)? } else { None };
-                let range = step(0, self.at(0), &bar.map_or([None; 2], |values| values.map(Some)))?;
-                let rsv = if let Some((range, close)) = range.zip(close) {
-                    let close = close.read(options.nan_policy)?;
-                    Some(Projection::value(crate::raw::indicators::rsv_value(close, range.value, range.low)))
-                } else {
-                    None
-                };
-                let k = step(1, self.at(1), &[scalar(rsv)?])?;
-                let output = match line {
-                    KdjLine::K => k,
-                    KdjLine::D | KdjLine::J => {
-                        let d = step(2, self.at(2), &[scalar(k)?])?;
-                        if matches!(line, KdjLine::D) { d } else {
-                            k.zip(d).map(|(k, d)| Projection::value(crate::raw::indicators::kdj_j_value(k.value, d.value)))
-                        }
-                    }
-                };
-                Ok((bar.is_some(), output.map(|output| output.value)))
-            }
-            Self::Difference {
-                signal, histogram, ..
-            } => {
-                let source = input.read([0], options.nan_policy)?.map(|[value]| value);
-                let fast = step(0, self.at(0), &[source])?;
-                let slow = step(1, self.at(1), &[source])?;
-                let line = fast.zip(slow).map(|(fast, slow)| fast.difference(slow));
-                let result = if let Some(signal_spec) = signal {
-                    let input = scalar(line)?;
-                    let (period, kind) = signal_spec.parameters();
-                    let signal = if kind == 0 && period > 1 {
-                        let residual = input.and(line).map(|line| line.residual.value());
-                        step(2, self.at(2), &[input, residual])?
-                    } else {
-                        step(2, self.at(2), &[input])?
-                    };
-                    let signal = if signal_spec.parameters().0 == 1 && signal.is_some() {
-                        line
-                    } else {
-                        signal
-                    };
-                    if histogram {
-                        line.zip(signal)
-                            .map(|(line, signal)| line.difference(signal))
-                    } else {
-                        signal
-                    }
-                } else {
-                    line
-                };
-                Ok((source.is_some(), result.map(|output| output.value)))
-            }
-            Self::StochasticMomentum { signal, .. } => {
-                let extremes = input.read([0, 1], options.nan_policy)?;
-                let operands = extremes.map_or([None; 2], |values| values.map(Some));
-                let window = step(0, self.at(0), &operands)?;
-                let reads = if let Some(window) = window {
-                    if let Some([close]) = input.read([2], options.nan_policy)? {
-                        [Some(close), Some(window.value), Some(window.low)]
-                    } else {
-                        [None; 3]
-                    }
-                } else {
-                    [None; 3]
-                };
-                let line = step(1, self.at(1), &reads)?;
-                let result = if signal.is_some() {
-                    step(2, self.at(2), &[scalar(line)?])?
-                } else {
-                    line
-                };
-                Ok((extremes.is_some(), result.map(|result| result.value)))
-            }
-            Self::Stochastic { rsi_period, .. } => {
-                let mut window = 0;
-                let (high, low, price, observed) = if let Some(period) = rsi_period {
-                    let price = input.read([0], options.nan_policy)?.map(|[price]| price);
-                    let observed = price.is_some();
-                    let price = if period == 0 {
-                        price
-                    } else {
-                        window = 1;
-                        scalar(step(0, self.at(0), &[price])?)?
-                    };
-                    (price, price, price, observed)
-                } else {
-                    let extremes = input.read([0, 1], options.nan_policy)?;
-                    (
-                        extremes.map(|[high, _]| high),
-                        extremes.map(|[_, low]| low),
-                        None,
-                        extremes.is_some(),
-                    )
-                };
-                let extremes = step(window, self.at(window), &[high, low])?;
-                let mut output = if let Some(extremes) = extremes {
-                    let price = if rsi_period.is_some() {
-                        price
-                    } else {
-                        input.read([2], options.nan_policy)?.map(|[price]| price)
-                    };
-                    price.map(|price| {
-                        Projection::value(crate::raw::indicators::stochastic_value(
-                            price,
-                            extremes.value,
-                            extremes.low,
-                        ))
-                    })
-                } else {
-                    None
-                };
-                for i in window + 1..self.len() {
-                    output = step(i, self.at(i), &[scalar(output)?])?;
-                }
-                Ok((observed, output.map(|output| output.value)))
-            }
-        }
-    }
-
-    pub(super) fn validate_inputs(
-        self,
-        inputs: &[&Column],
-        rows: &Range<usize>,
-        options: IndicatorOptions,
-    ) -> Result<()> {
-        match self {
-            Self::Stochastic {
-                period,
-                rsi_period: None,
-                ..
-            }
-            | Self::StochasticMomentum { period, .. }
-            | Self::WilliamsR { period } => {
-                let extremes = &inputs[..2];
-                validate_inputs(inputs, &(0..0), KernelClock::Pointwise, options.nan_policy)?;
-                if rows.start > rows.end || rows.end > inputs[0].len() {
-                    return Err(volas_core::VolasError::Shape(
-                        "invalid stochastic observation range".into(),
-                    ));
-                }
-                validate_inputs(
-                    extremes,
-                    rows,
-                    KernelClock::Window { span: period },
-                    options.nan_policy,
-                )?;
-                let mut used = 0;
-                for row in rows.clone() {
-                    if classify_row(extremes, row, options.nan_policy) == KernelRow::Gap {
-                        if options.window_clock == Clock::Positions {
-                            used = 0;
-                        }
-                    } else {
-                        used = (used + 1).min(period);
-                        if used == period {
-                            validate_inputs(
-                                &[inputs[2]],
-                                &(row..row + 1),
-                                KernelClock::Pointwise,
-                                options.nan_policy,
-                            )?;
-                        }
-                    }
-                }
-                Ok(())
-            }
-            Self::Kdj { period_rsv, .. } => {
-                validate_inputs(inputs, &(0..0), KernelClock::Pointwise, options.nan_policy)?;
-                if rows.start > rows.end || rows.end > inputs[0].len() {
-                    return Err(volas_core::VolasError::Shape("invalid KDJ observation range".into()));
-                }
-                if options.nan_policy == volas_core::NanPolicy::Raise || inputs.iter().any(|input| input.as_i64().is_some()) {
-                    let mut consecutive = 0usize;
-                    for row in rows.clone() {
-                        let input = RowInput::Columns { inputs, row };
-                        let Some(close) = input.deferred(2, options.nan_policy) else {
-                            consecutive = 0;
-                            continue;
-                        };
-                        if input.read([0, 1], options.nan_policy)
-                            .map_err(|error| crate::missing::input_error_at_row(error, row))?.is_none() {
-                            consecutive = 0;
-                            continue;
-                        }
-                        consecutive = (consecutive + 1).min(period_rsv);
-                        if options.window_clock == volas_core::Clock::Observations
-                            || consecutive == (row - rows.start + 1).min(period_rsv)
-                        {
-                            close.read(options.nan_policy)
-                                .map_err(|error| crate::missing::input_error_at_row(error, row))?;
-                        }
-                    }
-                }
-                Ok(())
-            }
-            Self::LaggedMomentum { .. } | Self::HistoricalVolatility { .. } => {
-                let period = if let Self::LaggedMomentum { period, .. } = self { period } else { 1 };
-                let source = inputs[0];
-                validate_inputs(inputs, &(0..0), KernelClock::Pointwise, options.nan_policy)?;
-                if rows.start > rows.end || rows.end > source.len() {
-                    return Err(volas_core::VolasError::Shape("invalid lagged observation range".into()));
-                }
-                if options.nan_policy == volas_core::NanPolicy::Raise || source.as_i64().is_some() {
-                    let value = |row| RowInput::Columns { inputs, row }.deferred(0, options.nan_policy);
-                    let check = |(prior, current)| {
-                        read_deferred([value(current), value(prior)], options.nan_policy)
-                            .map_err(|error| crate::missing::input_error_at_row(error, current))
-                            .map(|_| ())
-                    };
-                    if options.window_clock == volas_core::Clock::Positions {
-                        rows.clone().skip(period).map(|row| (row - period, row)).try_for_each(check)?;
-                    } else {
-                        let observed = rows.clone().filter(|&row| value(row).is_some());
-                        observed.clone().zip(observed.skip(period)).try_for_each(check)?;
-                    }
-                }
-                Ok(())
-            }
-            _ => validate_inputs(inputs, rows, KernelClock::Pointwise, options.nan_policy),
-        }
-    }
-
-    pub(super) fn inspect(self, words: Words<'_>, cursor: IndicatorCursor) -> Result<()> {
-        let mut offset = 0;
-        let mut preceding = cursor.last_observation;
-        for i in 0..self.len() {
-            let spec = self.at(i);
-            let width = spec.word_len()?;
-            let local =
-                local_cursor(cursor, &words.array::<LOCAL>(offset)).ok_or_else(invalid_state)?;
-            let source = i == 0 || matches!(self, Self::Difference { .. }) && i == 1;
-            if (source && local.last_observation != cursor.last_observation)
-                || local.last_observation > preceding
-                || !spec.inspect(words.sub(offset + LOCAL, width), local)
-            {
-                return Err(invalid_state());
-            }
-            preceding = local.last_observation;
-            offset += LOCAL + width;
-        }
-        Ok(())
-    }
 }
 
 pub(super) fn local_cursor(
@@ -698,6 +229,7 @@ struct PipelineStage {
     last: Option<usize>,
 }
 
+#[allow(clippy::large_enum_variant, reason = "retain inline storage without an additional heap allocation")]
 pub(super) enum Update {
     Hold,
     Smooth([Stage; 6]),
@@ -733,15 +265,61 @@ struct Pending {
 }
 
 impl Pipeline {
-    pub(super) fn start(spec: PipelineSpec, workspace: &AdmittedWorkspace) -> Result<Self> {
+    pub(super) fn start(spec: PipelineSpec, rows: usize, workspace: &AdmittedWorkspace) -> Result<Self> {
+        Self::allocate(spec, rows, workspace, false)
+    }
+
+    pub(super) fn start_scalar_capture(spec: PipelineSpec, rows: usize, workspace: &AdmittedWorkspace) -> Result<Self> {
+        debug_assert!(spec.can_finish_from_scalar_tail());
+        Self::allocate(spec, rows, workspace, true)
+    }
+
+    fn allocate(spec: PipelineSpec, rows: usize, workspace: &AdmittedWorkspace, packed: bool) -> Result<Self> {
+        workspace.check(rows, spec.sizes(rows)?.1)?;
         let mut stages = workspace.alloc_vec(spec.len(), 0)?;
         for i in 0..spec.len() {
-            stages.push(PipelineStage {
-                state: spec.at(i).start(workspace)?,
-                last: None,
-            });
+            let stage = spec.at(i).for_prefix(rows);
+            let state = match stage {
+                StageSpec::Window(window) if packed => StageState::Window(super::Window::scalar_capture(window, workspace)?),
+                _ => stage.start(workspace)?,
+            };
+            stages.push(PipelineStage { state, last: None });
         }
         Ok(Self { stages })
+    }
+
+    pub(super) fn capture_scalar_tail(mut self, spec: PipelineSpec, cursor: IndicatorCursor,
+        width: usize, workspace: &AdmittedWorkspace,
+    ) -> Result<Vec<f64>> {
+        let final_stage = self.stages.pop().expect("scalar extrema stage");
+        let StageState::Window(mut window) = final_stage.state else { unreachable!("scalar extrema stage") };
+        window.discard_derived_queues();
+        let prior_stages = self.stages.len();
+        let mut prefix = [0.0; 2 * LOCAL + GainLossActivity::WORDS];
+        let start = if let Some(stage) = self.stages.first() {
+            write_optional_row(stage.last, &mut prefix[..LOCAL]);
+            let end = LOCAL + GainLossActivity::WORDS;
+            stage.state.write(spec.at(0), &mut prefix[LOCAL..end]);
+            end
+        } else {
+            0
+        };
+        write_optional_row(final_stage.last, &mut prefix[start..start + LOCAL]);
+        drop(self);
+        let mut words = workspace.alloc_vec(width, window.allocated_bytes())?;
+        words.resize(width, 0.0);
+        let offset = super::HEADER + start + LOCAL;
+        words[super::HEADER..offset].copy_from_slice(&prefix[..start + LOCAL]);
+        let StageSpec::Window(window_spec) = spec.at(prior_stages) else { unreachable!("scalar extrema specification") };
+        window.write(window_spec.for_prefix(cursor.range().len()), &mut words[offset..]);
+        Ok(words)
+    }
+
+    pub(super) fn allocated_bytes(&self) -> u128 {
+        self.stages.capacity() as u128 * size_of::<PipelineStage>() as u128
+            + self.stages.iter().map(|stage| {
+                if let StageState::Window(window) = &stage.state { window.allocated_bytes() } else { 0 }
+            }).sum::<u128>()
     }
 
     pub(super) fn advance(
@@ -751,13 +329,59 @@ impl Pipeline {
         absolute: usize,
         input: RowInput<'_>,
         options: IndicatorOptions,
+        workspace: Option<&AdmittedWorkspace>,
     ) -> Result<(bool, Option<f64>)> {
+        let mut resident = self.allocated_bytes();
+        if let Some(workspace) = workspace { workspace.check(1, resident)?; }
+        let stochastic_tail = match spec {
+            PipelineSpec::Stochastic { rsi_period: None, stages: [Some(_), None], .. } =>
+                matches!(spec.at(1), StageSpec::Smooth { .. }),
+            PipelineSpec::StochasticMomentum { signal: None, .. } => true,
+            _ => false,
+        };
+        if stochastic_tail && options.nan_policy != volas_core::NanPolicy::Raise {
+            return self.advance_stochastic_pair(spec, cursor, absolute, input, options, workspace, resident);
+        }
+        if let PipelineSpec::Difference { signal: None, .. } = spec {
+            if options.nan_policy != volas_core::NanPolicy::Raise {
+                let [fast, slow] = self.stages.as_mut_slice() else { unreachable!("two average legs") };
+                if let (StageState::Smooth(fast_state), StageState::Smooth(slow_state)) =
+                    (&mut fast.state, &mut slow.state)
+                {
+                    let Some([value]) = input.read([0], options.nan_policy)? else { return Ok((false, None)); };
+                    // Both cascades are infallible once their shared input is
+                    // admitted and generated NaNs cannot raise.
+                    let value = Wide::of(value);
+                    let a = super::borrowed::advance_smooth(fast_state, spec.at(0), absolute, value,
+                        options.recursive_clock, options.nan_policy)?;
+                    let b = super::borrowed::advance_smooth(slow_state, spec.at(1), absolute, value,
+                        options.recursive_clock, options.nan_policy)?;
+                    fast.last = Some(absolute);
+                    slow.last = Some(absolute);
+                    return Ok((true, a.zip(b).map(|(a, b)| a.difference(b).value)));
+                }
+            }
+        }
         let mut pending: [Option<Pending>; MAX_STAGES] = std::array::from_fn(|_| None);
         let result = spec.advance(input, options, |index, stage, values| {
             let local = IndicatorCursor {
                 last_observation: self.stages[index].last,
                 ..cursor
             };
+            if spec.can_finish_from_scalar_tail() {
+                if let (StageState::Window(window), StageSpec::Window(window_spec)) =
+                    (&mut self.stages[index].state, stage)
+                {
+                    // The last stage of this pipeline has no following
+                    // conversion or fallible publication.
+                    if let Some(output) = window.advance_flat_scalar(window_spec, cursor.history_start, absolute,
+                        values[0], options.window_clock)
+                    {
+                        pending[index] = Some(Pending { update: Update::Hold, last: Some(absolute) });
+                        return Ok(output);
+                    }
+                }
+            }
             let (update, output) = preview(
                 &self.stages[index].state,
                 stage,
@@ -766,9 +390,19 @@ impl Pipeline {
                 values,
                 options,
             )?;
+            if let Update::Window(window_spec, _) = update {
+                let StageState::Window(window) = &mut self.stages[index].state else { unreachable!() };
+                let needed = window_spec.for_prefix(absolute + 1 - cursor.history_start);
+                if window.needs_extent(needed) {
+                    resident -= window.allocated_bytes();
+                    let storage = workspace.map(|workspace| workspace.with_resident(resident));
+                    window.reserve_extent(needed, storage.as_ref())?;
+                    resident += window.allocated_bytes();
+                }
+            }
             pending[index] = Some(Pending {
                 update,
-                last: if values.iter().all(Option::is_some) {
+                last: if stage.observes(values) {
                     Some(absolute)
                 } else {
                     local.last_observation
@@ -784,9 +418,70 @@ impl Pipeline {
         Ok(result)
     }
 
-    pub(super) fn write(&self, spec: PipelineSpec, mut words: &mut [f64]) {
+    #[allow(clippy::too_many_arguments)]
+    fn advance_stochastic_pair(&mut self, spec: PipelineSpec, cursor: IndicatorCursor,
+        absolute: usize, input: RowInput<'_>, options: IndicatorOptions,
+        workspace: Option<&AdmittedWorkspace>, resident: u128,
+    ) -> Result<(bool, Option<f64>)> {
+        let [extrema, average] = self.stages.as_mut_slice() else { unreachable!("extrema and one average") };
+        let StageState::Window(window) = &mut extrema.state else { unreachable!("stochastic window") };
+        let StageSpec::Window(window_spec) = spec.at(0) else { unreachable!("stochastic window spec") };
+        let needed = window_spec.for_prefix(absolute + 1 - cursor.history_start);
+        let mut flat = None;
+        let mut pending = None;
+        let result = spec.advance(input, options, |index, stage, values| {
+            if index != 0 {
+                let Some(value) = values[0] else { return Ok(None); };
+                // The price reads precede this final stage. Under these
+                // policies the projection cannot reject an IEEE NaN.
+                let output = match &mut average.state {
+                    StageState::Smooth(stages) => super::borrowed::advance_smooth(
+                        stages, stage, absolute, Wide::of(value), options.recursive_clock, options.nan_policy,
+                    )?,
+                    StageState::Momentum(momentum) => {
+                        momentum.advance(absolute, values, options)?.map(Projection::value)
+                    }
+                    _ => unreachable!("stochastic tail stage"),
+                };
+                average.last = Some(absolute);
+                return Ok(output);
+            }
+            if let [Some(high), Some(low)] = values {
+                let prices = [*high, *low];
+                if !window.needs_extent(needed)
+                    && window.is_full_flat_pair(window_spec, absolute, prices, options.window_clock)
+                {
+                    flat = Some(prices);
+                }
+            }
+            if let Some([high, low]) = flat {
+                let zero = crate::raw::kernels::canonical_zero;
+                return Ok(Some(Projection::extremes(zero(high), zero(low))));
+            }
+            let local = IndicatorCursor { last_observation: extrema.last, ..cursor };
+            let Some(update) = window.preview(window_spec, local, absolute, values,
+                options.window_clock, options.recursive_clock)? else { return Ok(None); };
+            let output = window.project_pending(window.storage_spec(window_spec), &update,
+                options.window_clock, cursor.history_start);
+            if window.needs_extent(needed) {
+                let workspace = workspace.map(|workspace| workspace.with_resident(resident - window.allocated_bytes()));
+                window.reserve_extent(needed, workspace.as_ref())?;
+            }
+            pending = Some(update);
+            Ok(output)
+        })?;
+        if let Some(prices) = flat {
+            window.advance_full_flat_pair(absolute, prices);
+        } else if let Some(update) = pending {
+            window.commit_pending(window_spec, update);
+        }
+        if result.0 { extrema.last = Some(absolute); }
+        Ok(result)
+    }
+
+    pub(super) fn write(&self, spec: PipelineSpec, cursor: IndicatorCursor, mut words: &mut [f64]) {
         for (i, stage) in self.stages.iter().enumerate() {
-            let math = spec.at(i);
+            let math = spec.at(i).for_prefix(cursor.range().len());
             let width = math.word_len().expect("admitted stage width");
             write_optional_row(stage.last, &mut words[..LOCAL]);
             stage.state.write(math, &mut words[LOCAL..LOCAL + width]);
@@ -797,7 +492,7 @@ impl Pipeline {
     pub(super) fn read(&mut self, spec: PipelineSpec, words: Words<'_>, cursor: IndicatorCursor) {
         let mut offset = 0;
         for (i, stage) in self.stages.iter_mut().enumerate() {
-            let math = spec.at(i);
+            let math = spec.at(i).for_prefix(cursor.range().len());
             let width = math.word_len().expect("admitted stage width");
             let local = local_cursor(cursor, &words.array::<LOCAL>(offset))
                 .expect("validated stage cursor");
@@ -830,7 +525,7 @@ pub(super) fn preview(
         else {
             return Ok((Update::Hold, None));
         };
-        let output = window.project_pending(spec, &update, options.window_clock, cursor.history_start);
+        let output = window.project_pending(window.storage_spec(spec), &update, options.window_clock, cursor.history_start);
         return Ok((Update::Window(spec, update), output));
     }
     let Some(value) = values[0] else {
@@ -839,24 +534,24 @@ pub(super) fn preview(
     let (update, value) = match (state, spec) {
         (
             StageState::Smooth(stages),
-            StageSpec::Smooth {
-                codec,
-                kind,
-                stages: count,
-            },
+            StageSpec::Smooth { .. },
         ) => {
             let mut stages = *stages;
             let result = super::borrowed::advance_smooth(
                 &mut stages,
-                codec,
-                kind,
-                count,
+                spec,
                 row,
-                value,
+                super::borrowed::smooth_input(value, values),
                 options.recursive_clock,
                 options.nan_policy,
             )?;
             (Update::Smooth(stages), result)
+        }
+        (StageState::Smooth(stages), StageSpec::MassCascade) => {
+            let mut stages = *stages;
+            let value = mass_ratio(&mut stages[..2], row, super::borrowed::smooth_input(value, values),
+                options.recursive_clock, options.nan_policy)?;
+            (Update::Smooth(stages), value)
         }
         (StageState::Streak(state), StageSpec::Streak) => {
             let mut next = *state;
@@ -870,15 +565,13 @@ pub(super) fn preview(
         }
         (StageState::Mama(activity), StageSpec::Mama) => {
             let mut activity = activity.clone();
-            let result = activity
-                .advance(value)
-                .map(|pair| Projection::wide(pair[0], activity.mama_wide()));
+            let result = activity.advance_mama_wide(super::borrowed::smooth_input(value, values)).map_err(volas_core::VolasError::from)?
+                .map(|wide| Projection::wide(wide.value(), wide));
             (Update::Mama(activity), result)
         }
         (StageState::Momentum(activity), StageSpec::Momentum(_)) => {
             let mut activity = *activity;
-            let prices = std::array::from_fn(|i| values[i].expect("joint momentum prices"));
-            let result = activity.advance(row, prices, options)?;
+            let result = activity.advance(row, values, options)?;
             (Update::Momentum(activity), result.map(Projection::value))
         }
         (StageState::GainLoss(activity), StageSpec::GainLoss(codec)) => {
@@ -892,10 +585,61 @@ pub(super) fn preview(
     Ok((update, value))
 }
 
+pub(super) fn mass_ratio(
+    stages: &mut [Stage], row: usize, range: Wide, clock: Clock, policy: volas_core::NanPolicy,
+) -> Result<Option<Projection>> {
+    Ok(super::borrowed::advance_cascade(stages, row, range, clock, policy, true)?
+        .map(|values| {
+            let first = values.scaled[0].unwrap_or_else(|| Wide::of(values.rounded[0]));
+            let second = values.scaled[1].unwrap_or_else(|| Wide::of(values.rounded[1]));
+            Projection::value((first / second).value())
+        }))
+}
+
 pub(super) fn elapsed(cursor: IndicatorCursor, absolute: usize, clock: volas_core::Clock) -> usize {
-    if clock == volas_core::Clock::Positions {
-        cursor.last_observation.map_or(1, |row| absolute - row)
-    } else {
-        1
+    crate::raw::kernels::clock::elapsed(clock, absolute, cursor.last_observation, 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use volas_core::{MaterializationPlan, MemoryBudget, NanPolicy, Validity};
+
+    #[test]
+    fn packed_scalar_capture_matches_owned_history_across_wrap_and_missing_values() {
+        let rows = 145;
+        let mut values: Vec<_> = (0..rows).map(|row| (row % 13) as f64).collect();
+        values[80] = f64::NAN;
+        let validity = Validity::from_valid_iter(rows, (0..rows).map(|row| !matches!(row, 10 | 81))).unwrap();
+        let input = Column::f64_with(values, validity).unwrap();
+        let inputs = [&input];
+        let mut plan = MaterializationPlan::new("packed scalar checkpoint", rows);
+        let slot = plan.push_workspace(0, 1 << 20);
+        let mut admitted = plan.admit(&mut MemoryBudget::host_default()).unwrap();
+        let workspace = admitted.workspace(slot).unwrap();
+        admitted.finish();
+        let origin = 200;
+        let marks = [64, 65, 66, 126];
+        for rsi_period in [0, 2] {
+            for clock in [Clock::Observations, Clock::Positions] {
+                for nan_policy in [NanPolicy::Propagate, NanPolicy::Omit] {
+                    let options = IndicatorOptions { nan_policy, window_clock: clock, recursive_clock: clock };
+                    let kernel = IndicatorKernel::Stochastic { period: 65, stages: [None; 2], rsi_period: Some(rsi_period) };
+                    let codec = super::super::IndicatorCodec::new(kernel, options).unwrap();
+                    let pass = codec.capture_pass(&inputs, origin, 0..rows, &marks, &workspace).unwrap();
+                    for (end, actual) in pass.points.iter().chain([
+                        (origin + rows - 1, pass.before.as_slice()),
+                        (origin + rows, pass.after.as_slice()),
+                    ]) {
+                        let fresh = codec.capture(&inputs, origin, 0..end - origin, &workspace).unwrap();
+                        let mut expected = vec![0.0; fresh.word_len()];
+                        codec.write_words(&fresh, &mut expected).unwrap();
+                        assert_eq!(actual.len(), expected.len());
+                        assert!(actual.iter().zip(expected).all(|(a, b)| a.to_bits() == b.to_bits()),
+                            "rsi={rsi_period} {clock:?} {nan_policy:?}, endpoint {end}");
+                    }
+                }
+            }
+        }
     }
 }

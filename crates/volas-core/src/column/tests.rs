@@ -233,7 +233,7 @@ fn bool_get_false_branch_and_bool_append() {
 fn epoch_to_datetime_and_to_string_vec() {
     // epoch_to_datetime over int64 and float64 epochs; non-numeric dtypes error.
     assert!(Column::i64(vec![1, 2]).epoch_to_datetime("s").is_ok());
-    assert!(Column::f64(vec![1.0, 2.0]).epoch_to_datetime("s").is_ok());
+    assert!(Column::f64(vec![1.0, 2.0]).epoch_to_datetime("s").is_err());
     assert!(Column::bool(vec![true]).epoch_to_datetime("s").is_err());
     // epoch_to_datetime_rounded preserves a fractional second; integers agree.
     assert_eq!(
@@ -243,7 +243,7 @@ fn epoch_to_datetime_and_to_string_vec() {
         Column::datetime(vec![1_500_000_000]).unwrap()
     );
     assert_eq!(
-        Column::f64(vec![2.0]).epoch_to_datetime("s").unwrap(),
+        Column::i64(vec![2]).epoch_to_datetime("s").unwrap(),
         Column::datetime(vec![2_000_000_000]).unwrap()
     );
     assert_eq!(
@@ -259,15 +259,15 @@ fn epoch_to_datetime_and_to_string_vec() {
     assert!(Column::bool(vec![true])
         .astype(crate::CastTarget::Ingest { unit: "s", format: None, tz: &crate::Tz::Utc, errors: crate::DatetimeParseErrors::Raise, nan_to_na: crate::FloatNaNMode::Preserve })
         .is_err());
-    // A missing epoch maps to NaT (i64::MIN), not 1970 / an error: a float NaN
-    // and an int64 NA-bit both yield NaT, in both the truncating and rounded
-    // variants; a present value still converts, and a bad unit still errors.
-    let fnan = Column::f64(vec![f64::NAN, 2.0])
-        .epoch_to_datetime("s")
-        .unwrap();
+    // Explicit ingestion can mask a non-finite epoch in coercing mode.
+    let options = |errors| crate::CastTarget::Ingest { unit: "s", format: None, tz: &crate::Tz::Utc, errors, nan_to_na: crate::FloatNaNMode::Preserve };
+    let floating = Column::f64(vec![f64::NAN, 2.0]);
+    assert!(floating.epoch_to_datetime("s").is_err());
+    assert!(matches!(floating.astype(options(crate::DatetimeParseErrors::Raise)), Err(VolasError::Value(_))));
+    let fnan = floating.astype(options(crate::DatetimeParseErrors::Coerce)).unwrap();
     assert!(!fnan.is_valid(0) && fnan.is_valid(1) && fnan.null_count() == 1);
-    let fnan_r = Column::f64(vec![f64::NAN, 1.5])
-        .astype(crate::CastTarget::Ingest { unit: "s", format: None, tz: &crate::Tz::Utc, errors: crate::DatetimeParseErrors::Raise, nan_to_na: crate::FloatNaNMode::Preserve })
+    let fnan_r = nullable_f64([None, Some(1.5)])
+        .astype(options(crate::DatetimeParseErrors::Raise))
         .unwrap();
     assert!(!fnan_r.is_valid(0) && fnan_r.is_valid(1));
     let ina = Column::i64_masked(vec![0, 100], Validity::from_valid_iter(2, [false, true]).unwrap())
@@ -280,8 +280,8 @@ fn epoch_to_datetime_and_to_string_vec() {
     assert!(ina_r.is_valid(0) && !ina_r.is_valid(1));
     // an all-NA float column is all NaT
     assert_eq!(
-        Column::f64(vec![f64::NAN, f64::NAN])
-            .epoch_to_datetime("s")
+        nullable_f64([None, None])
+            .astype(options(crate::DatetimeParseErrors::Raise))
             .unwrap()
             .null_count(),
         2
@@ -323,7 +323,7 @@ fn scatter_follows_dtype_rules() {
         Column::i64(vec![0, 2, 3])
     );
     // I64 + NaN keeps int64, marking that cell NA (the NA model; no float upcast).
-    let na = i.scattered(&[1], &Column::f64(vec![f64::NAN])).unwrap();
+    let na = i.scattered(&[1], &nullable_f64([None])).unwrap();
     assert_eq!(na.dtype(), DType::I64);
     assert!(na.is_valid(0) && !na.is_valid(1) && na.is_valid(2));
     // I64 + a non-integral number is lossy -> error.
@@ -360,23 +360,23 @@ fn cumulatives_preserve_dtype() {
         Column::i64(vec![1, 2, 3]).cumprod().unwrap(),
         Column::i64(vec![1, 2, 6])
     );
-    // f64 keeps NaN in place (compare with equals: NaN == NaN)
-    assert!(Column::f64(vec![1.0, f64::NAN, 2.0, 4.0])
-        .cumsum()
-        .unwrap()
-        .equals(&Column::f64(vec![1.0, f64::NAN, 3.0, 7.0])));
-    assert!(Column::f64(vec![1.0, f64::NAN, 4.0, 2.0])
-        .cummax()
-        .unwrap()
-        .equals(&Column::f64(vec![1.0, f64::NAN, 4.0, 4.0])));
-    assert!(Column::f64(vec![3.0, f64::NAN, 1.0])
-        .cummin()
-        .unwrap()
-        .equals(&Column::f64(vec![3.0, f64::NAN, 1.0])));
-    assert!(Column::f64(vec![2.0, f64::NAN, 3.0])
-        .cumprod()
-        .unwrap()
-        .equals(&Column::f64(vec![2.0, f64::NAN, 6.0])));
+    // A real NA leaves a gap while keeping the state across it.
+    for (operation, inputs, expected) in [
+        (crate::Reduction::Sum, vec![1., 2., 4.], vec![1., 3., 7.]),
+        (crate::Reduction::Max, vec![1., 4., 2.], vec![1., 4., 4.]),
+        (crate::Reduction::Min, vec![3., 1.], vec![3., 1.]),
+        (crate::Reduction::Prod, vec![2., 3.], vec![2., 6.]),
+    ] {
+        let mut source: Vec<_> = inputs.into_iter().map(Some).collect();
+        source.insert(1, None);
+        let mut output: Vec<_> = expected.into_iter().map(Some).collect();
+        output.insert(1, None);
+        let input = nullable_f64(source);
+        assert_eq!(input.cumulatively_reduce(operation, Default::default(), &mut crate::MemoryBudget::host_default()).unwrap(),
+            nullable_f64(output));
+    }
+    let poisoned = Column::f64(vec![1.0, f64::NAN, 2.0, 4.0]).cumsum().unwrap();
+    assert!((1..4).all(|row| poisoned.is_valid(row) && poisoned.get_f64(row).is_nan()));
     // bool is treated as i64 (pandas bool.cumsum -> int64); str -> error
     assert_eq!(
         Column::bool(vec![true, false, true]).cumsum().unwrap(),
@@ -491,31 +491,28 @@ fn clip_preserves_dtype_or_promotes() {
 }
 
 #[test]
-fn select_picks_in_target_dtype() {
+fn selection_infers_dtype_from_the_picked_replacement() {
     let cond = [true, false, true];
     let a = Column::i64(vec![1, 2, 3]);
-    // target I64: other is i64 (direct) and f64-integral (lossless narrow)
+    // Aligned integers preserve I64 and an aligned float replacement promotes to F64.
     assert_eq!(
-        a.select(&cond, &Column::i64(vec![10, 20, 30]), DType::I64)
+        select_aligned(&a, &cond, &Column::i64(vec![10, 20, 30]))
             .unwrap(),
         Column::i64(vec![1, 20, 3])
     );
     assert_eq!(
-        a.select(&cond, &Column::f64(vec![10.0, 20.0, 30.0]), DType::I64)
-            .unwrap(),
-        Column::i64(vec![1, 20, 3])
+        select_aligned(&a, &cond, &Column::f64(vec![10.0, 20.0, 30.0])).unwrap(),
+        Column::f64(vec![1.0, 20.0, 3.0])
     );
     // target F64
     assert_eq!(
-        Column::f64(vec![1.0, 2.0, 3.0])
-            .select(&cond, &Column::f64(vec![10.0, 20.0, 30.0]), DType::F64)
+        select_aligned(&Column::f64(vec![1.0, 2.0, 3.0]), &cond, &Column::f64(vec![10.0, 20.0, 30.0]))
             .unwrap(),
         Column::f64(vec![1.0, 20.0, 3.0])
     );
-    // as_i64_vec error: target I64 but a value is non-integral
-    assert!(a
-        .select(&cond, &Column::f64(vec![1.5, 2.0, 3.0]), DType::I64)
-        .is_err());
+    // An unselected fractional replacement does not participate.
+    assert_eq!(select_aligned(&a, &cond, &Column::f64(vec![1.5, 2.0, 3.0])).unwrap(),
+        Column::f64(vec![1.0, 2.0, 3.0]));
 }
 
 #[test]
@@ -545,14 +542,15 @@ fn binary_and_div_dtype() {
 fn reductions_carry_result_dtype() {
     use Scalar::{Bool as SB, F64, I64};
     // sum / prod: float -> F64; int / bool -> I64; non-numeric -> F64 (f64 fallback)
-    assert_eq!(Column::f64(vec![1.0, f64::NAN, 2.0]).sum().unwrap(), F64(3.0));
+    assert_eq!(nullable_f64([Some(1.), None, Some(2.)]).sum().unwrap(), F64(3.0));
+    assert!(matches!(Column::f64(vec![1., f64::NAN, 2.]).sum().unwrap(), F64(value) if value.is_nan()));
     assert_eq!(Column::i64(vec![1, 2, 3]).sum().unwrap(), I64(6));
     assert_eq!(Column::bool(vec![true, false, true]).sum().unwrap(), I64(2));
-    assert!(matches!(Column::str(vec!["a".into()]).sum().unwrap(), F64(_)));
+    assert!(Column::str(vec!["a".into()]).sum().is_err());
     assert_eq!(Column::f64(vec![2.0, 3.0]).prod().unwrap(), F64(6.0));
     assert_eq!(Column::i64(vec![2, 3, 4]).prod().unwrap(), I64(24));
     assert_eq!(Column::bool(vec![true, true]).prod().unwrap(), I64(1));
-    assert!(matches!(Column::str(vec!["a".into()]).prod().unwrap(), F64(_)));
+    assert!(Column::str(vec!["a".into()]).prod().is_err());
     // min / max keep dtype: int -> I64, bool -> Bool, float -> F64
     assert_eq!(Column::i64(vec![3, 1, 2]).extreme(false), I64(1));
     assert_eq!(Column::i64(vec![3, 1, 2]).extreme(true), I64(3));
@@ -567,12 +565,12 @@ fn reductions_carry_result_dtype() {
     assert_eq!(Column::f64(vec![3.0, 1.0]).extreme(false), F64(1.0));
     assert!(matches!(
         Column::str(vec!["a".into()]).extreme(true),
-        F64(_)
+        Scalar::NA(DType::Utf8)
     ));
-    // empty / all-missing extreme -> NaN (F64)
-    assert!(matches!(Column::i64(vec![]).extreme(false), F64(x) if x.is_nan()));
-    assert!(matches!(Column::bool(vec![]).extreme(true), F64(x) if x.is_nan()));
-    assert!(matches!(Column::f64(vec![]).extreme(true), F64(x) if x.is_nan()));
+    // Empty extrema retain their dtype in the missing scalar.
+    assert!(matches!(Column::i64(vec![]).extreme(false), Scalar::NA(DType::I64)));
+    assert!(matches!(Column::bool(vec![]).extreme(true), Scalar::NA(DType::Bool)));
+    assert!(matches!(Column::f64(vec![]).extreme(true), Scalar::NA(DType::F64)));
 }
 
 #[test]
@@ -636,12 +634,12 @@ fn f32_i32_columns() {
     // select (where/mask) in f32 / i32 target
     let cond = [true, false, true];
     assert_eq!(
-        f.select(&cond, &Column::f32(vec![0.0, 0.0, 0.0]), DType::F32)
+        select_aligned(&f, &cond, &Column::f32(vec![0.0, 0.0, 0.0]))
             .unwrap(),
         Column::f32(vec![1.5, 0.0, 3.5])
     );
     assert_eq!(
-        i.select(&cond, &Column::i32(vec![0, 0, 0]), DType::I32)
+        select_aligned(&i, &cond, &Column::i32(vec![0, 0, 0]))
             .unwrap(),
         Column::i32(vec![3, 0, 4])
     );
@@ -659,7 +657,7 @@ fn f32_i32_columns() {
         i.scattered(&[1], &Column::f64(vec![9.0])).unwrap(),
         Column::i32(vec![3, 9, 4])
     );
-    let i_na = i.scattered(&[0], &Column::f64(vec![f64::NAN])).unwrap();
+    let i_na = i.scattered(&[0], &nullable_f64([None])).unwrap();
     assert!(i_na.dtype() == DType::I32 && !i_na.is_valid(0) && i_na.is_valid(1));
     assert!(i.scattered(&[0], &Column::f64(vec![2.5])).is_err());
     assert_eq!(
@@ -673,7 +671,7 @@ fn f32_i32_columns() {
     assert_eq!(f.take(&[2, 0]).unwrap(), Column::f32(vec![3.5, 1.5]));
     assert_eq!(f.to_string_vec(), vec!["1.5", "2.5", "3.5"]);
     assert_eq!(f.prod().unwrap(), F32(13.125));
-    assert!(matches!(Column::i32(vec![]).extreme(false), Scalar::F64(x) if x.is_nan()));
+    assert!(matches!(Column::i32(vec![]).extreme(false), Scalar::NA(DType::I32)));
     assert_eq!(
         f.binary(&f, BinOp::Sub).unwrap(),
         Column::f32(vec![0.0, 0.0, 0.0])
@@ -696,15 +694,11 @@ fn f32_i32_columns() {
             .unwrap(),
         Column::i32(vec![4, 1, 5])
     );
-    // as_i32_vec f64 fallback (lossless narrow + lossy error)
-    assert_eq!(
-        i.select(&cond, &Column::f64(vec![0.0, 0.0, 0.0]), DType::I32)
-            .unwrap(),
-        Column::i32(vec![3, 0, 4])
-    );
-    assert!(i
-        .select(&cond, &Column::f64(vec![2.5, 0.0, 0.0]), DType::I32)
-        .is_err());
+    // Aligned floats determine the output dtype; unused values are immaterial.
+    assert_eq!(select_aligned(&i, &cond, &Column::f64(vec![0.0, 0.0, 0.0])).unwrap(),
+        Column::f64(vec![3.0, 0.0, 4.0]));
+    assert_eq!(select_aligned(&i, &cond, &Column::f64(vec![2.5, 0.0, 0.0])).unwrap(),
+        Column::f64(vec![3.0, 0.0, 4.0]));
     assert_eq!(
         f.scattered(&[0], &Column::bool(vec![true])).unwrap(),
         Column::f32(vec![1.0, 2.5, 3.5])
@@ -720,7 +714,8 @@ fn f32_i32_columns() {
     assert_eq!(fa.len(), 2, "unchanged");
     let mut fm = Column::f32(vec![1.0]);
     fm.append_na(2);
-    assert!(matches!(&fm, Column { data: ColumnData::F32(v, _) } if v.len() == 3 && v[1].is_nan()));
+    assert_eq!((fm.dtype(), fm.len()), (DType::F32, 3));
+    assert!(fm.is_valid(0) && !fm.is_valid(1) && !fm.is_valid(2));
 }
 
 #[test]
@@ -761,7 +756,7 @@ fn bool_matches_pandas() {
     // where/mask with a bool fill stays bool (Column::select Bool target)
     let cond = [true, false, true];
     assert_eq!(
-        b().select(&cond, &Column::bool(vec![false, false, false]), DType::Bool)
+        select_aligned(&b(), &cond, &Column::bool(vec![false, false, false]))
             .unwrap(),
         Column::bool(vec![true, false, true])
     );

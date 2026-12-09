@@ -45,6 +45,8 @@ enum WriteAction {
     Replace(Column),
 }
 
+type SourceEdit = (usize, super::generation::SourceDirectory, Vec<(std::sync::Arc<str>, super::Anchors)>);
+
 /// A batch of [`CellWrite`]s checked against a frame ([`DataFrame::check_writes`]),
 /// holding that frame: each write selects at least one row, and its values are of its
 /// column's dtype. It lands on that frame alone ([`land`](Self::land)), which cannot
@@ -56,7 +58,7 @@ pub struct CellWrites<'a> {
     staged_validity: Vec<(usize, Option<std::sync::Arc<crate::Bitmap>>)>,
     next_lead: Option<Option<super::lead::Lead>>,
     next_names: Option<std::sync::Arc<Vec<String>>>,
-    source_edit: Option<(usize, super::generation::SourceDirectory, Vec<(std::sync::Arc<str>, super::Anchors)>)>,
+    source_edit: Option<SourceEdit>,
 }
 
 impl CellWrites<'_> {

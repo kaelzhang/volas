@@ -20,8 +20,8 @@ use crate::pickle_admit::{
     budgeted_str_items, budgeted_str_pairs, ColumnPlan, FramePlan, IndexPlan, PickleBudget, RawSchemaPlan,
 };
 use crate::pickle_continuation::{
-    admit_origin_range, admits_carried, nan_policy_name, read_options, read_source_history,
-    write_computed, write_source_history, ComputedPlan, LeadPlan,
+    admit_origin_range, admit_retained_start, admits_carried, nan_policy_name, read_options,
+    read_source_history, write_computed, write_source_history, ComputedPlan, LeadPlan,
 };
 use crate::sequence::sequence_iter;
 #[allow(unused_imports)]
@@ -142,6 +142,7 @@ pub(crate) fn error_state(error: &VolasError) -> (&'static str, String) {
         VolasError::Overflow(m) => ("overflow", m.clone()),
         VolasError::Memory(m) => ("memory", m.clone()),
         VolasError::Parse(m) => ("parse", m.clone()),
+        VolasError::SafeRescaleNotApplicable => ("safe_rescale_not_applicable", String::new()),
         // no computation raises an I/O error; one would read back as its text
         VolasError::Value(_) | VolasError::Io(_) => ("value", match error {
             VolasError::Value(m) => m.clone(),
@@ -160,6 +161,7 @@ pub(crate) enum ErrorKind {
     Index,
     Key,
     Value,
+    SafeRescaleNotApplicable,
     Overflow,
     Memory,
     Parse,
@@ -174,6 +176,7 @@ impl ErrorKind {
             "index" => Ok(Self::Index),
             "key" => Ok(Self::Key),
             "value" => Ok(Self::Value),
+            "safe_rescale_not_applicable" => Ok(Self::SafeRescaleNotApplicable),
             "overflow" => Ok(Self::Overflow),
             "memory" => Ok(Self::Memory),
             "parse" => Ok(Self::Parse),
@@ -189,6 +192,7 @@ impl ErrorKind {
             Self::Index => VolasError::Index(message),
             Self::Key => VolasError::Key(message),
             Self::Value => VolasError::Value(message),
+            Self::SafeRescaleNotApplicable => VolasError::SafeRescaleNotApplicable,
             Self::Overflow => VolasError::Overflow(message),
             Self::Memory => VolasError::Memory(message),
             Self::Parse => VolasError::Parse(message),
@@ -422,9 +426,7 @@ impl PyDataFrame {
         let stale_by_write: bool = entry(state, "stale_by_write")?.extract()?;
         let lead_rows: usize = entry(state, "lead_rows")?.extract()?;
         let held_end = admit_origin_range(origin, height, !raw_computed.is_empty())?;
-        let retained_start = origin.checked_sub(lead_rows).ok_or_else(|| {
-            malformed("the lead starts before the source history")
-        })?;
+        let retained_start = admit_retained_start(origin, lead_rows)?;
         let source_history = read_source_history(&entry(state, "source_history")?, retained_start..held_end, budget)?;
         let computed_dtypes: Vec<volas_core::DType> = raw_computed
             .iter()
@@ -433,7 +435,6 @@ impl PyDataFrame {
         let mut history_dtypes = data_dtypes;
         let lead_plan = LeadPlan::admit(
             &entry(state, "lead")?,
-            origin,
             lead_rows,
             &history_dtypes,
             &computed_dtypes,
@@ -738,6 +739,7 @@ mod tests {
             VolasError::Index("i".into()),
             VolasError::Key("k".into()),
             VolasError::Value("v".into()),
+            VolasError::SafeRescaleNotApplicable,
             VolasError::Overflow("o".into()),
             VolasError::Memory("allocation".into()),
             VolasError::Parse("p".into()),

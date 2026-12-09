@@ -35,33 +35,25 @@ impl RecursivePpo {
     pub(crate) fn dense_column(
         self, data: &volas_core::Column, origin: usize, budget: &mut volas_core::MemoryBudget,
     ) -> volas_core::Result<Option<volas_core::Column>> {
-        use crate::column_kernel::{admit, contiguous_input, contiguous_input_bytes, is_dense_float, output};
+        use crate::column_kernel::{contiguous_input, contiguous_input_bytes, dense_output, is_dense_float};
 
-        if !is_dense_float(data) { return Ok(None); }
+        if !is_dense_float(data) || data.input_fact_with_floor() != volas_core::missing::InputFact::WithinBand {
+            return Ok(None);
+        }
         let fact = data.input_fact();
         let len = data.len();
         origin.checked_add(len).ok_or_else(|| volas_core::VolasError::Value("PPO range overflows".into()))?;
         let lookback = self.fast.lookback().max(self.slow.lookback());
-        if len <= lookback {
-            return admit(len, 1, 0, budget, |_, admitted, slot| {
-                output(admitted, slot, len, std::iter::repeat_n(None, len)).map(Some)
-            });
-        }
-        let value_bytes = len as u128 * 2 * size_of::<f64>() as u128;
+        let line_bytes = len as u128 * size_of::<f64>() as u128;
         let state_bytes = self.state_len() as u128 * 4 * size_of::<f64>() as u128;
         let input_bytes = contiguous_input_bytes(data);
-        admit(len, 1, value_bytes + state_bytes + input_bytes, budget, |workspace, admitted, slot| {
+        let kernel_peak = (2 * line_bytes).max(line_bytes + state_bytes);
+        dense_output(len, lookback, input_bytes + kernel_peak, budget, |workspace| {
             let prices = contiguous_input(data, workspace, 0)?;
-            let values = crate::pass::ValueSink::run(Some(workspace.with_resident(input_bytes)), |sink| {
+            crate::pass::ValueSink::run(Some(workspace.with_resident(input_bytes)), |sink| {
                 Ok(self.pass(&prices, origin, fact.is_bounded(), sink))
-            })?;
-            if values.len() != len {
-                return Err(volas_core::VolasError::Value("incomplete PPO output".into()));
-            }
-            output(admitted, slot, len, values.into_iter().enumerate().map(|(row, value)| {
-                (row >= lookback).then_some(value)
-            })).map(Some)
-        })
+            })
+        }).map(Some)
     }
 
     /// Evaluate and publish the same two stages used by continuation.

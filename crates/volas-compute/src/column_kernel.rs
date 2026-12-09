@@ -35,28 +35,82 @@ pub(crate) fn contiguous_input_bytes(input: &Column) -> u128 {
     if input.dtype() == DType::F32 { input.len() as u128 * size_of::<f64>() as u128 } else { 0 }
 }
 
+/// Publish a contiguous batch kernel whose only allocation is the result Vec.
+pub(crate) fn dense_batch_output(
+    rows: usize, lookback: usize, budget: &mut MemoryBudget,
+    calculate: impl FnOnce(&mut AdmittedPlan, PlanSlot) -> Result<Vec<f64>>,
+) -> Result<Column> {
+    try_dense_batch_output(rows, lookback, budget, |admitted, slot| {
+        calculate(admitted, slot).map(Some)
+    }).map(|column| column.expect("the batch calculation provides its output"))
+}
+
+/// Release the output reservation if a value-only kernel needs recovery.
+pub(crate) fn try_dense_batch_output(
+    rows: usize, lookback: usize, budget: &mut MemoryBudget,
+    calculate: impl FnOnce(&mut AdmittedPlan, PlanSlot) -> Result<Option<Vec<f64>>>,
+) -> Result<Option<Column>> {
+    let kind = BufferKind::f64_with_missing_prefix(rows);
+    let (plan, slot) = MaterializationPlan::single("contiguous indicator column bytes", rows, kind);
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope)?;
+    let missing = lookback.min(rows);
+    let mut values = if rows <= lookback {
+        admitted.alloc_repeat(slot, 0.0, rows)?
+    } else {
+        let Some(values) = calculate(&mut admitted, slot)? else { return Ok(None); };
+        values
+    };
+    values[..missing].fill(0.0);
+    let column = admitted.publish_f64_with_missing_prefix(slot, values, missing)?;
+    admitted.finish();
+    scope.commit();
+    Ok(Some(column))
+}
+
+/// Admit the kernel's total live storage and publish its final allocation in place.
+/// `kernel_peak` includes the result payload. Only the excess over that payload is scratch.
 pub(crate) fn dense_output(
-    rows: usize, lookback: usize, scratch: u128, budget: &mut MemoryBudget,
+    rows: usize, lookback: usize, kernel_peak: u128, budget: &mut MemoryBudget,
     calculate: impl FnOnce(&AdmittedWorkspace) -> Result<Vec<f64>>,
 ) -> Result<Column> {
-    admit(rows, 1, scratch, budget, |workspace, admitted, slot| {
-        if rows <= lookback {
-            return output(admitted, slot, rows, std::iter::repeat_n(None, rows));
-        }
-        let mut values = calculate(workspace)?;
+    let role = "contiguous indicator column bytes";
+    let result_kind = BufferKind::f64_with_missing_prefix(rows);
+    let payload = result_kind.bytes();
+    let owner = AdmittedWorkspace::owner_bytes();
+    let scratch = if rows <= lookback { 0 } else { kernel_peak.saturating_sub(payload) };
+    let mut plan = MaterializationPlan::new(role, rows);
+    let slot = plan.push_workspace(payload, owner + scratch);
+    let mut scope = budget.scope();
+    let (admitted, workspace) = plan.admit_with_conditional_workspace(&mut scope, slot)?;
+    let workspace = workspace.with_resident(owner);
+    let (result_plan, result_slot) = MaterializationPlan::single(role, rows, result_kind);
+    let mut result = result_plan.admit_in_workspace(workspace.clone(), 0)?;
+    let missing = lookback.min(rows);
+    let mut values = if rows <= lookback {
+        result.alloc_repeat(result_slot, 0.0, rows)?
+    } else {
+        let values = calculate(&workspace)?;
         if values.len() != rows {
             return Err(VolasError::Value("incomplete contiguous indicator output".into()));
         }
-        if values.capacity() != rows {
-            return output(admitted, slot, rows, values.into_iter().enumerate().map(|(row, value)| {
-                (row >= lookback).then_some(value)
-            }));
+        if values.capacity() == rows {
+            result.claim_external(result_slot, payload);
+            values
+        } else {
+            // A compact copy requires space for the first allocation until the copy is done.
+            workspace.check(rows, values.capacity() as u128 * size_of::<f64>() as u128 + payload)?;
+            let mut compact = result.alloc_vec(result_slot, rows)?;
+            compact.extend(values);
+            compact
         }
-        admitted.claim_external(slot, rows as u128 * size_of::<f64>() as u128);
-        values[..lookback].fill(0.0);
-        let validity = admitted.alloc_validity_with_missing_prefix(slot, rows, lookback)?;
-        Column::f64_with(values, validity)
-    })
+    };
+    values[..missing].fill(0.0);
+    let column = result.publish_f64_with_missing_prefix(result_slot, values, missing)?;
+    result.finish();
+    admitted.finish();
+    scope.commit();
+    Ok(column)
 }
 
 pub(crate) fn period(value: usize) -> Result<()> {

@@ -105,7 +105,8 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
             .recursive().resume_rows(0)
             .step()
             .lookback(|a| 6 * m1(n(a, 0))),
-        ("kama", None) => line(const { &[p_req()] }, &["close"]).recursive().step().reads_past_lookback().lookback(|a| n(a, 0)),
+        ("kama", None) => line(const { &[p_req()] }, &["close"]).recursive().step().reads_past_lookback()
+            .lookback(|a| Rows(ind::generic_ma_lookback(n(a, 0).0, 6))),
         // mavp: min_period, max_period (each period value is clamped into this range),
         // matype; real defaults to close, periods is the required second series. min <=
         // max is cross-checked when binding. It warms up over the maximum period's MA.
@@ -196,7 +197,7 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         ("tr", None) => line(&[], &["high", "low", "close"]).step().fixed_lookback(1),
         ("atr", None) => line(const { &[p_req()] }, &["high", "low", "close"]).recursive().step().resume_inputs(|_| Rows(0)).lookback(|a| n(a, 0)),
         ("llv", None) => line(const { &[p_req()] }, &["low"]).lookback(|a| m1(n(a, 0))),
-        ("hhv", None) => line(const { &[p_req()] }, &["high"]).lookback(|a| m1(n(a, 0))),
+        ("hhv", None) => line(const { &[p_req()] }, &["high"]).step().lookback(|a| m1(n(a, 0))),
         // donchian: required period — 20 (Turtle) is common, but so are 10 / 55, so no
         // single dominant default.
         ("donchian", None) => line(const { &[p_req()] }, &["high", "low"]).lookback(|a| m1(n(a, 0))),
@@ -386,7 +387,7 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         // change: % change over a window spanning `period` bars — `period` 2 compares with
         // the previous bar; 1 compares a bar with itself (identically 0), 0 underflowed
         // the kernel, so the domain is >= 2.
-        ("change", None) => line(const { &[p2(2)] }, &["close"]).lookback(|a| m1(n(a, 0))),
+        ("change", None) => line(const { &[p2(2)] }, &["close"]).step().lookback(|a| m1(n(a, 0))),
         ("mom" | "roc" | "rocp" | "rocr" | "rocr100", None) => {
             line(const { &[p_req()] }, &["close"]).step().lookback(|a| n(a, 0))
         }

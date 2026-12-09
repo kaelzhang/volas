@@ -9,7 +9,7 @@ use volas_core::{
 
 use crate::{AggSpec, OpenPeriod, TimeFrame};
 use crate::cumulate::{aggregate_period_named, period_key};
-use crate::fold_plan::{row_positions, words, FrameFold, FrameFoldError, GridLabels, ROLE};
+use crate::fold_plan::{frame_output_floor, row_positions, words, FrameFold, FrameFoldError, GridLabels, ROLE};
 
 /// The aggregate of an open period, plus the aggregate excluding its latest bar.
 /// Kept separately from the raw [`OpenPeriod`] value: writes or schema changes
@@ -35,6 +35,15 @@ pub(crate) struct PeriodPlan<'g, 's> {
 }
 
 impl<'g, 's> PeriodPlan<'g, 's> {
+    pub(crate) fn output_floor(bars: &DataFrame, rows: usize, spec: &AggSpec) -> u128 {
+        let frames = 1 + u128::from(rows > 1);
+        let frame = frame_output_floor(bars, 1, |name, dtype| {
+            spec.agg_for(name).as_combine_op().result_dtype(dtype)
+        });
+        frame * frames + std::mem::size_of::<i64>() as u128
+            + bars.width() as u128 * std::mem::size_of::<(usize, usize, CombineOp)>() as u128
+    }
+
     pub(crate) fn new(
         mat: &mut MaterializationPlan,
         bars: &'s DataFrame,
@@ -43,10 +52,10 @@ impl<'g, 's> PeriodPlan<'g, 's> {
         spec: &AggSpec,
     ) -> Result<Self> {
         let groups = RowGroups::single(positions, bars.height()).map_err(|(_, e)| e)?;
-        let current = FrameFold::new(mat, bars, groups, spec, 0, 0..0)?;
+        let current = FrameFold::new(mat, bars, groups, spec, None)?;
         let before = if positions.len() > 1 {
             let groups = RowGroups::single(&positions[..positions.len() - 1], bars.height()).map_err(|(_, e)| e)?;
-            Some(FrameFold::new(mat, bars, groups, spec, 0, 0..0)?)
+            Some(FrameFold::new(mat, bars, groups, spec, None)?)
         } else {
             None
         };
@@ -211,6 +220,8 @@ impl PeriodAggregate {
     }
 
     /// Publish the full candidate to the forming row and the raw period.
+    /// The bound fold checks each displayed column's numeric result and retained
+    /// history in destination order before either the display or raw period changes.
     pub fn fold_bar(
         &mut self,
         target: &mut DataFrame,

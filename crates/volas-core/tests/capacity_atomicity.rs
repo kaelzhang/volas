@@ -646,13 +646,16 @@ fn admitted_append_prepares_index_before_land() {
         Some(Index::new(None, IndexKind::Datetime(vec![8192 * 1_000_000_000].into(), Tz::Utc)).unwrap()),
     )
     .unwrap();
-    let layout = FoldLayout::new(&target, |_| CombineOp::Sum).unwrap();
+    let layout = FoldLayout::new(&target, |_| CombineOp::Sum, Default::default()).unwrap();
     let admitted = layout.admit(&target, &next).unwrap();
     let bar = admitted.bar(0).unwrap();
 
-    // Column x copy succeeds first; Datetime index copy fails second inside prepare_append.
+    // Column x copy succeeds first; Datetime index copy fails during reservation.
+    let mut cache = None;
+    let mut budget = volas_core::MemoryBudget::host_default();
+    let push = bar.prepare_append_cached(&mut target, &mut cache).unwrap();
     FAIL_LARGE.with(|n| n.set(2));
-    let result = bar.prepare_append(&mut target, &layout).map(|_| ());
+    let result = push.reserve(&mut budget).map(drop);
     let remaining = FAIL_LARGE.with(|n| n.replace(0));
     assert_eq!(remaining, 0);
     assert!(
@@ -663,11 +666,10 @@ fn admitted_append_prepares_index_before_land() {
     assert!(Arc::ptr_eq(target.index(), before.index()));
 
     // Once prepared, land() commits with zero allocations.
-    let push = bar.prepare_append(&mut target, &layout).unwrap();
+    let push = bar.prepare_append_cached(&mut target, &mut cache).unwrap().reserve(&mut budget).unwrap();
     start_recording();
-    let landed = push.land();
+    push.land();
     let (allocations, _) = stop_recording();
-    landed.unwrap();
     assert_eq!(allocations, 0, "AdmittedAppend::land must not allocate after prepare");
     assert_eq!((target.height(), target.index().len()), (8193, 8193));
 }
@@ -732,14 +734,17 @@ fn cell_write_and_forming_fold_cow_reservation_failure_preserve_frame() {
     )
     .unwrap();
     let ops = [(0, 0, CombineOp::Sum), (1, 1, CombineOp::Sum)];
+    let seed = fold_target.slice_data(8191, 8192).unwrap();
+    let layout = FoldLayout::new(&seed, |_| CombineOp::Sum, Default::default()).unwrap();
+    let mut fold = layout.seed_checkpoint(&seed, &[0], &mut volas_core::MemoryBudget::host_default()).unwrap();
     FAIL_LARGE.with(|n| n.set(2));
-    let err = fold_target.check_forming_fold(8191, &bar, 0, &ops).unwrap().land().unwrap_err();
+    let err = fold_target.check_forming_fold(8191, &bar, 0, &ops, Default::default(), &mut fold).unwrap().land().unwrap_err();
     let remaining = FAIL_LARGE.with(|n| n.replace(0));
     assert_eq!(remaining, 0);
     assert!(matches!(err, VolasError::Overflow(_)));
     assert_eq!(fold_target.column("a").unwrap().get_f64(8191), 1.0);
     assert!(fold_target.equals(&fold_before));
-    fold_target.check_forming_fold(8191, &bar, 0, &ops).unwrap().land().unwrap();
+    fold_target.check_forming_fold(8191, &bar, 0, &ops, Default::default(), &mut fold).unwrap().land().unwrap();
     assert_eq!(fold_target.column("a").unwrap().get_f64(8191), 11.0);
     assert_eq!(fold_target.column("b").unwrap().get_f64(8191), 22.0);
 }
@@ -763,9 +768,11 @@ fn checkpoint_refold_and_computed_tail_reservation_failures_preserve_state() {
     )
     .unwrap();
     let ops = [(0, 0, CombineOp::Sum), (1, 1, CombineOp::Replace)];
-    FAIL_LARGE.with(|n| n.set(1));
+    let layout = FoldLayout::new(&current, |name| if name == "a" { CombineOp::Sum } else { CombineOp::Replace }, Default::default()).unwrap();
+    let mut fold = layout.seed_checkpoint(&current, &[0], &mut volas_core::MemoryBudget::host_default()).unwrap();
+    FAIL_LARGE.with(|n| n.set(2));
     let err = current
-        .fold_with_checkpoint(&mut before_cp, &src, &ops, &[false, false], false)
+        .fold_with_checkpoint(&mut before_cp, &src, &ops, &mut fold, false)
         .unwrap_err();
     assert_eq!(FAIL_LARGE.with(|n| n.replace(0)), 0);
     assert!(matches!(err, VolasError::Overflow(_)), "{err:?}");
@@ -784,17 +791,17 @@ fn checkpoint_refold_and_computed_tail_reservation_failures_preserve_state() {
     let mut prev = target.clone();
     let layout = FoldLayout::new(&target, |name| {
         if name == "a" { CombineOp::Sum } else { CombineOp::Replace }
-    })
+    }, Default::default())
     .unwrap();
     let admitted = layout.admit(&target, &src).unwrap();
     let bar = admitted.bar(0).unwrap();
-    let mut cache = None;
+    let mut fold = layout.seed_checkpoint(&cur, &[0], &mut volas_core::MemoryBudget::host_default()).unwrap();
     let plan = bar
-        .prepare_checkpoint(&mut cur, &mut prev, &mut cache, &[false, false], false, || Ok(()))
+        .prepare_checkpoint(&mut cur, &mut prev, &ops, &mut fold, false)
         .unwrap();
     // Target string payload succeeds first; current string payload fails second inside commit.
-    FAIL_LARGE.with(|n| n.set(2));
-    let err = plan.refold(&mut target, false).unwrap_err();
+    FAIL_LARGE.with(|n| n.set(3));
+    let err = plan.fold(&mut target, &mut volas_core::MemoryBudget::host_default(), |_| Ok(())).unwrap_err();
     assert_eq!(FAIL_LARGE.with(|n| n.replace(0)), 0);
     assert!(matches!(err, VolasError::Overflow(_)), "{err:?}");
     assert!(target.equals(&target_snap));

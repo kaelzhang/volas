@@ -1,0 +1,252 @@
+use volas_core::dataframe::CachePublication;
+use volas_core::{Column, DataFrame, History, IndicatorOptions, MemoryBudget, Reach, Scalar, VolasError};
+
+#[test]
+fn growing_ring_preserves_each_endpoints_snapshot_width() {
+    use volas_core::dataframe::{RingLayout, RingSnapshot, RingTail};
+
+    const LAYOUT: RingLayout = RingLayout { reach: 3, slots: 1, kernel_words: 0 };
+
+    fn encode(snapshot: RingSnapshot<'_>, words: &mut [f64]) {
+        let node = snapshot.node(0).unwrap();
+        assert_eq!(words.len(), 2 * node.count + 1);
+        let (values, rest) = words.split_at_mut(node.count);
+        let (positions, bitmap) = rest.split_at_mut(node.count);
+        let tail = node.tails[0].unwrap();
+        let mut validity = 0_u32;
+        for (i, word) in values.iter_mut().enumerate() {
+            let value = tail.get(i).unwrap();
+            *word = value.unwrap_or(0.0);
+            validity |= u32::from(value.is_some()) << i;
+        }
+        positions.copy_from_slice(node.positions);
+        bitmap[0] = f64::from(validity);
+    }
+
+    let make = |value| DataFrame::new(vec!["x".into()], vec![Column::f64(vec![value])], None).unwrap();
+    let mut frame = make(10.0);
+    let key: std::sync::Arc<str> = "growing".into();
+    let options = IndicatorOptions::default();
+    let binding = frame.checkpoint_binding(key.clone(), options, 0, 1).unwrap();
+    frame.publish_computed(&key, CachePublication::Install {
+        values: Column::f64(vec![10.0]),
+        directive: std::sync::Arc::new(()),
+        reach: Reach { lookback: 0, resume: 0, continuation: 0, history: History::Carried },
+        states: [Some(vec![10.0, 0.0, 1.0].try_into().unwrap()), None],
+        anchors: Vec::new(),
+        options,
+        binding_key: key.clone(),
+        source_binding: Some(binding),
+    }).unwrap();
+
+    let step = |frame: &mut DataFrame, row: usize, value: f64, reject| {
+        frame.advance_computed(&key, |data, session| {
+            assert_eq!(session.snapshot_words(), 2 * row + 1);
+            session.step_ring_words(data, &[LAYOUT], 2 * (row + 1) + 1, |words, seeds| {
+                let (values, rest) = words.split_at(row);
+                let (positions, validity) = rest.split_at(row);
+                seeds[0].tails[0] = Some(RingTail::from_snapshot(values, validity).ok()?);
+                seeds[0].positions = positions;
+                Some(())
+            }, encode, |_, ring| {
+                let mut values = [None; 8];
+                values[0] = Some(value);
+                ring.push_row(0, row, values)?;
+                Ok(Some(Scalar::F64(value)))
+            })?;
+            if reject { return Err(VolasError::Value("reject growing ring".into())); }
+            Ok(())
+        })
+    };
+    let endpoints = |frame: &DataFrame| frame.computed_tail(&key, 0).unwrap().1.map(|state| {
+        state.map(|state| state.snapshot(0, &mut MemoryBudget::host_default()).unwrap().into_owned())
+    });
+    frame.append(&make(20.0)).unwrap();
+    assert_eq!(step(&mut frame, 1, 20.0, false).unwrap(), Some(Scalar::F64(20.0)));
+    let saved = [Some(vec![10.0, 20.0, 0.0, 1.0, 3.0]), Some(vec![10.0, 0.0, 1.0])];
+    assert_eq!(endpoints(&frame), saved);
+    let shared = frame.clone();
+    frame.append(&make(30.0)).unwrap();
+    assert!(matches!(step(&mut frame, 2, 30.0, true), Err(VolasError::Value(_))));
+    assert_eq!(endpoints(&frame), saved);
+    assert_eq!(endpoints(&shared), saved);
+    drop(shared);
+    assert_eq!(step(&mut frame, 2, 30.0, false).unwrap(), Some(Scalar::F64(30.0)));
+    assert_eq!(endpoints(&frame), [
+        Some(vec![10.0, 20.0, 30.0, 0.0, 1.0, 2.0, 7.0]), saved[0].clone(),
+    ]);
+    frame.replace_last_row(&make(40.0), 0).unwrap();
+    assert_eq!(step(&mut frame, 2, 40.0, false).unwrap(), Some(Scalar::F64(40.0)));
+    assert_eq!(endpoints(&frame), [
+        Some(vec![10.0, 20.0, 40.0, 0.0, 1.0, 2.0, 7.0]), saved[0].clone(),
+    ]);
+}
+
+#[test]
+fn borrowed_ring_snapshot_can_be_encoded_twice() {
+    use std::sync::Arc;
+    use volas_core::dataframe::{RingLayout, RingSnapshot, RingTail};
+
+    const WIDTH: usize = 6;
+    const LAYOUT: RingLayout = RingLayout { reach: 2, slots: 1, kernel_words: 1 };
+
+    fn write_snapshot(snapshot: RingSnapshot<'_>, words: &mut [f64]) {
+        let node = snapshot.node(0).unwrap();
+        assert_eq!(node.count, 2);
+        let tail = node.tails[0].unwrap();
+        let mut validity = 0_u32;
+        for (index, word) in words[..2].iter_mut().enumerate() {
+            let value = tail.get(index).unwrap();
+            *word = value.unwrap_or(0.0);
+            validity |= u32::from(value.is_some()) << index;
+        }
+        words[2..4].copy_from_slice(node.positions);
+        words[4] = f64::from(validity);
+        words[5] = node.kernel[0];
+    }
+
+    fn encode(snapshot: RingSnapshot<'_>, words: &mut [f64]) {
+        write_snapshot(snapshot, words);
+        let mut second = [f64::INFINITY; WIDTH];
+        write_snapshot(snapshot, &mut second);
+        assert!(words.iter().zip(second).all(|(first, second)| first.to_bits() == second.to_bits()));
+    }
+
+    let make = |value| DataFrame::new(vec!["x".into()], vec![Column::f64(vec![value])], None).unwrap();
+    let nan = f64::from_bits(0x7ff8_0000_0000_0123);
+    let mut frame = make(nan);
+    let key: Arc<str> = Arc::from("y");
+    let options = IndicatorOptions::default();
+    let binding = frame.checkpoint_binding(key.clone(), options, 0, 1).unwrap();
+    frame.publish_computed("y", CachePublication::Install {
+        values: Column::f64(vec![1.0]),
+        directive: Arc::new(()),
+        reach: Reach { lookback: 1, resume: 0, continuation: 2, history: History::Carried },
+        states: [Some(vec![nan, 0.0, 0.0, 0.0, 1.0, 7.0].try_into().unwrap()), None],
+        anchors: Vec::new(),
+        options,
+        binding_key: key,
+        source_binding: Some(binding),
+    }).unwrap();
+
+    frame.append(&make(2.0)).unwrap();
+    let published = frame.advance_computed("y", |data, session| {
+        session.step_ring_words(data, &[LAYOUT], WIDTH, |words, seeds| {
+            seeds[0].tails[0] = Some(RingTail::from_snapshot(&words[..1], &words[4..5]).ok()?);
+            seeds[0].positions = &words[2..3];
+            seeds[0].kernel = &words[5..];
+            Some(())
+        }, encode, |_, ring| {
+            ring.push_row(0, 1, [None; 8])?;
+            ring.operands(0).unwrap().next_kernel[0] = -0.0;
+            Ok(Some(Scalar::F64(2.0)))
+        }).map(drop)
+    }).unwrap();
+    assert_eq!(published, Some(Scalar::F64(2.0)));
+    let words = frame.copy_computed_checkpoint_words("y").unwrap().unwrap();
+    let expected = [nan, 0.0, 0.0, 1.0, 1.0, -0.0].map(f64::to_bits);
+    assert_eq!(words.into_iter().map(f64::to_bits).collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn rejected_incremental_kernel_step_preserves_both_queue_endpoints() {
+    use std::sync::Arc;
+    use volas_core::dataframe::{RingLayout, RingSnapshot, RingStep};
+
+    const WIDTH: usize = 10;
+    const LAYOUT: RingLayout = RingLayout { reach: 0, slots: 0, kernel_words: WIDTH };
+
+    fn encode(snapshot: RingSnapshot<'_>, words: &mut [f64]) {
+        words.copy_from_slice(snapshot.node(0).unwrap().kernel);
+    }
+
+    fn advance(
+        frame: &mut DataFrame,
+        update: impl FnOnce(&mut RingStep<'_>) -> volas_core::Result<Option<Scalar>>,
+        reject: bool,
+    ) -> volas_core::Result<Option<Scalar>> {
+        frame.advance_computed("queue", |data, session| {
+            session.step_ring_words(data, &[LAYOUT], WIDTH, |words, seeds| {
+                seeds[0].kernel = words;
+                Some(())
+            }, encode, |_, ring| {
+                ring.hold_row(0)?;
+                update(ring)
+            })?;
+            if reject {
+                return Err(VolasError::Value("reject queue update".into()));
+            }
+            Ok(())
+        })
+    }
+
+    fn endpoints(frame: &DataFrame) -> [Vec<u64>; 2] {
+        let (_, states) = frame.computed_tail("queue", 0).unwrap();
+        states.map(|state| {
+            state.unwrap().snapshot(0, &mut MemoryBudget::host_default()).unwrap()
+                .iter().map(|word| word.to_bits()).collect()
+        })
+    }
+
+    let make = |values| DataFrame::new(vec!["x".into()], vec![Column::f64(values)], None).unwrap();
+    let mut frame = make(vec![3.0, -0.0, -1.0, -2.0]);
+    let options = IndicatorOptions::default();
+    let key: Arc<str> = Arc::from("queue");
+    let binding = frame.checkpoint_binding(key.clone(), options, 0, 4).unwrap();
+    // A full deque wrapped at slot three, with head, length and four (row, value) pairs.
+    let seed: [f64; WIDTH] = [3.0, 4.0, 1.0, -0.0, 2.0, -1.0, 3.0, -2.0, 0.0, 3.0];
+    frame.publish_computed("queue", CachePublication::Install {
+        values: Column::f64(vec![3.0; 4]),
+        directive: Arc::new(()),
+        reach: Reach { lookback: 3, resume: 0, continuation: 4, history: History::Carried },
+        states: [Some(seed.to_vec().try_into().unwrap()), None],
+        anchors: Vec::new(), options, binding_key: key, source_binding: Some(binding),
+    }).unwrap();
+
+    frame.append(&make(vec![-3.0])).unwrap();
+    assert_eq!(advance(&mut frame, |ring| {
+        ring.operands_prefix(0, 2).unwrap().next_kernel[0] = 0.0;
+        ring.set_kernel_word(0, 8, 4.0)?;
+        ring.set_kernel_word(0, 9, -3.0)?;
+        Ok(Some(Scalar::F64(-0.0)))
+    }, false).unwrap(), Some(Scalar::F64(-0.0)));
+    let last: [f64; WIDTH] = [0.0, 4.0, 1.0, -0.0, 2.0, -1.0, 3.0, -2.0, 4.0, -3.0];
+    let original = [last.map(f64::to_bits).to_vec(), seed.map(f64::to_bits).to_vec()];
+    assert_eq!(endpoints(&frame), original);
+
+    let replace_queue = |ring: &mut RingStep<'_>| {
+        ring.set_kernel_word(0, 0, 1.0)?;
+        ring.set_kernel_word(0, 1, 1.0)?;
+        for word in 2..WIDTH {
+            ring.set_kernel_word(0, word, 0.0)?;
+        }
+        ring.set_kernel_word(0, 4, 5.0)?;
+        ring.set_kernel_word(0, 5, 9.0)?;
+        assert_eq!(ring.kernel_word(0, 5), Some(9.0));
+        Ok(Some(Scalar::F64(9.0)))
+    };
+    frame.append(&make(vec![9.0])).unwrap();
+    assert_eq!(advance(&mut frame, |ring| {
+        replace_queue(ring)?;
+        Ok(None)
+    }, false).unwrap(), None);
+    assert_eq!(endpoints(&frame), original);
+    assert!(matches!(advance(&mut frame, replace_queue, true), Err(VolasError::Value(_))));
+    assert_eq!(endpoints(&frame), original);
+    assert_eq!(advance(&mut frame, replace_queue, false).unwrap(), Some(Scalar::F64(9.0)));
+    let popped: [f64; WIDTH] = [1.0, 1.0, 0.0, 0.0, 5.0, 9.0, 0.0, 0.0, 0.0, 0.0];
+    assert_eq!(endpoints(&frame), [popped.map(f64::to_bits).to_vec(), original[0].clone()]);
+
+    frame.replace_last_row(&make(vec![-4.0]), 0).unwrap();
+    assert_eq!(advance(&mut frame, |ring| {
+        assert_eq!(ring.kernel_word(0, 3).map(f64::to_bits), Some((-0.0_f64).to_bits()));
+        ring.set_kernel_word(0, 2, 5.0)?;
+        ring.set_kernel_word(0, 3, -4.0)?;
+        let queue = ring.operands_prefix(0, 4).unwrap();
+        assert_eq!(&*queue.next_kernel, &[0.0, 4.0, 5.0, -4.0]);
+        queue.next_kernel[0] = 1.0;
+        Ok(Some(Scalar::F64(-1.0)))
+    }, false).unwrap(), Some(Scalar::F64(-1.0)));
+    let retry: [f64; WIDTH] = [1.0, 4.0, 5.0, -4.0, 2.0, -1.0, 3.0, -2.0, 4.0, -3.0];
+    assert_eq!(endpoints(&frame), [retry.map(f64::to_bits).to_vec(), original[0].clone()]);
+}

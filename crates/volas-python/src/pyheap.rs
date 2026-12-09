@@ -22,7 +22,7 @@
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDict, PyFloat, PyInt, PyString, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyFloat, PyInt, PyString, PyTuple};
 use volas_core::{Column, ColumnView, Index, IndexKind, StrBuffer, Validity};
 
 use crate::*;
@@ -38,6 +38,18 @@ const SHARE: u128 = 1 << 16;
 /// Whole bytes of a cost counted in [`SHARE`]s, rounded up.
 fn whole(shares: u128) -> u128 {
     shares.div_ceil(SHARE)
+}
+
+/// The resident size of a separately allocated native export buffer.
+pub(crate) fn native_buffer_bytes(request: u128) -> u128 {
+    #[cfg(target_vendor = "apple")]
+    {
+        whole(system_block(request))
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        request
+    }
 }
 
 /// pymalloc's geometry, as the interpreter's own allocator statistics report it.
@@ -69,9 +81,10 @@ impl Pymalloc {
         os.call_method1("close", (saved,))?;
         reported?;
         sink.call_method1("seek", (0,))?;
-        let text: Vec<u8> = sink.call_method0("read")?.extract()?;
+        let data = sink.call_method0("read")?;
+        let text = data.cast::<PyBytes>()?.as_bytes();
         sink.call_method0("close")?;
-        Self::parse(&String::from_utf8_lossy(&text))
+        Self::parse(&String::from_utf8_lossy(text))
             .map_err(|line| PyRuntimeError::new_err(format!("cannot read pymalloc's geometry from sys._debugmallocstats(): {line}")))
     }
 

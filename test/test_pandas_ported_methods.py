@@ -103,11 +103,11 @@ class TestQuantile:
                 _s([1.0, 2.0, 3.0]).quantile(invalid)
 
     def test_quantile_nan(self):
-        # GH#13098 — NaN is skipped
-        assert _s([1.0, 2.0, 3.0, 4.0, nan]).quantile(0.5) == 2.5
-        # all-NaN / empty -> NaN
+        # GH#13098 — explicitly omit NaN for the pandas comparison.
+        assert _s([1.0, 2.0, 3.0, 4.0, nan]).quantile(0.5, nan_policy='omit') == 2.5
         assert np.isnan(_s([nan, nan]).quantile(0.5))
-        assert np.isnan(_s([]).quantile(0.5))
+        assert _s([nan, nan]).quantile(0.5, nan_policy='omit') is volas.NA
+        assert _s([]).quantile(0.5) is volas.NA
 
 
 # === pandas/tests/series/test_cumulative.py ================================
@@ -118,11 +118,11 @@ class TestCumsum:
         np.testing.assert_allclose(_s(data).cumsum().to_numpy(), np.cumsum(data))
 
     def test_cumsum_skips_missing(self):
-        # ts[::2] = nan; cumsum(ts)[1::2] == cumsum(ts.dropna())
+        # ts[::2] = NA; cumsum(ts)[1::2] == cumsum(ts.dropna())
         odd = [1.0, 2.0, 3.0, 4.0, 5.0]
         ts = []
         for v in odd:
-            ts += [nan, v]
+            ts += [volas.NA, v]
         got = _s(ts).cumsum().to_numpy()[1::2]
         np.testing.assert_allclose(got, np.cumsum(odd))
 
@@ -137,9 +137,10 @@ class TestAnyAll:
         assert bool_series.any()
 
     def test_all_any_numeric_skipna(self):
-        # volas (float model): NaN is skipped, like pandas skipna=True
+        assert _s([volas.NA, 1.0]).all()
+        assert not _s([volas.NA, 0.0]).any()
         assert _s([nan, 1.0]).all()
-        assert not _s([nan, 0.0]).any()
+        assert _s([nan, 0.0]).any()
 
 
 class TestIdxMinMax:
@@ -147,14 +148,14 @@ class TestIdxMinMax:
         # Series(range(20), float64) with [5:15] = NaN
         vals = [nan if 5 <= i < 15 else float(i) for i in range(20)]
         s = _s(vals)
-        assert s.to_numpy()[s.idxmin()] == np.nanmin(s.to_numpy())
-        assert s.to_numpy()[s.idxmax()] == np.nanmax(s.to_numpy())
+        assert s.to_numpy()[s.idxmin(nan_policy='omit')] == np.nanmin(s.to_numpy())
+        assert s.to_numpy()[s.idxmax(nan_policy='omit')] == np.nanmax(s.to_numpy())
 
-    def test_idxmin_idxmax_all_na_raises(self):
-        with pytest.raises(ValueError, match="Encountered all NA values"):
-            _s([nan, nan, nan]).idxmin()
-        with pytest.raises(ValueError, match="Encountered all NA values"):
-            _s([nan, nan, nan]).idxmax()
+    def test_idxmin_idxmax_all_na_returns_na(self):
+        missing = _s([volas.NA] * 3)
+        ieee = _s([nan] * 3)
+        assert missing.idxmin() is volas.NA and missing.idxmax() is volas.NA
+        assert ieee.idxmin(nan_policy='omit') is volas.NA and ieee.idxmax(nan_policy='omit') is volas.NA
 
     def test_idxmin_idxmax_over_datetime_values(self):
         # Series(date_range("20130102", periods=6)) -> RangeIndex labels

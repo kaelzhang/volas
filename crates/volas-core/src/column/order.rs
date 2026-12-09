@@ -30,6 +30,9 @@ impl Column {
     /// First-appearance indices bounded by `budget`.
     pub fn unique_indices_in_budget(&self, budget: &MemoryBudget) -> Result<Vec<usize>> {
         let records = self.group_records_in_budget(budget)?;
+        let bytes = records.capacity() as u128 * size_of::<(usize, usize, bool)>() as u128
+            + records.len() as u128 * size_of::<usize>() as u128;
+        budget.check_transient(records.len(), bytes, "unique value positions")?;
         let mut out = crate::reserve_rows(records.len(), "unique value positions")?;
         out.extend(records.into_iter().map(|(first, _, _)| first));
         Ok(out)
@@ -42,7 +45,12 @@ impl Column {
         &self,
         budget: &MemoryBudget,
     ) -> Result<Vec<(usize, usize, bool)>> {
-        group_by(self.len(), budget, |i| self.cell_key(i))
+        match &self.data {
+            ColumnData::I32(values, valid) => group_by(self.len(), budget, |i| {
+                valid.is_valid_in_bounds(i).then(|| values[i])
+            }),
+            _ => group_by(self.len(), budget, |i| self.cell_key(i)),
+        }
     }
 
     /// Stably order positions with independently placed NA and NaN groups.
@@ -150,7 +158,8 @@ impl Column {
     /// missing (skipped, not filled — pandas `cummax([3, NA, 5]) == [3, NA, 5]`).
     /// Built by gathering the running extreme of each valid row.
     pub fn cum_extreme(&self, want_max: bool) -> Result<Column> {
-        self.cumulative_extreme_in_budget(want_max, crate::ReductionOptions::default(), &mut MemoryBudget::host_default())
+        let operation = if want_max { crate::Reduction::Max } else { crate::Reduction::Min };
+        self.cumulatively_reduce(operation, crate::ReductionOptions::default(), &mut MemoryBudget::host_default())
     }
 
     pub(super) fn rank_kernel(&self, method: stats::RankMethod, ascending: bool, pct: bool) -> Result<Column> {

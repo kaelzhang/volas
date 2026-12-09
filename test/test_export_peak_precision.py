@@ -50,11 +50,8 @@ def _plan_and_peak(
     return result["plan"], required_interval_peak(result) // repeats
 
 
-# Cells of 1000 characters converted to a width-1 target. Written directly
-# into U1 / S1, each takes its 4 or 1 output bytes and no box; converted into a
-# narrow number or datetime, each is boxed as a 1041-byte str first (a valid
-# number: 999 leading zeros and a digit; a datetime: a date padded by spaces
-# NumPy's parser does not accept, so the number stands for it).
+# U1 / S1 writes each admitted cell directly. Conversion to a narrow number
+# boxes the full text first, using a valid number with 999 leading zeros.
 NARROW_ROWS = 65_536
 NARROW = {
     "U1": ("to_numpy_dtype", "dict(dtype='U1')"),
@@ -64,12 +61,12 @@ NARROW = {
 }
 
 
-def _narrow_setup(rows: int | str, copy: bool) -> str:
+def _narrow_setup(rows: int | str, copy: bool, width: int) -> str:
     return "\n".join((
         f"rows = {rows}",
-        "offsets = np.arange(rows + 1, dtype=np.int64) * 1000",
-        "data = bytearray(b'0') * (rows * 1000)",
-        "data[999::1000] = ((np.arange(rows, dtype=np.int64) % 10) + 48).astype(np.uint8).tobytes()",
+        f"offsets = np.arange(rows + 1, dtype=np.int64) * {width}",
+        f"data = bytearray(b'0') * (rows * {width})",
+        f"data[{width - 1}::{width}] = ((np.arange(rows, dtype=np.int64) % 10) + 48).astype(np.uint8).tobytes()",
         "a = pa.Array.from_buffers(pa.large_string(), rows, [None, pa.py_buffer(offsets), pa.py_buffer(data)])",
         f"s = volas.Series.from_arrow(a, copy={copy})",
     ))
@@ -79,11 +76,18 @@ def _narrow_setup(rows: int | str, copy: bool) -> str:
 def test_narrow_text_export_models_the_actual_boxing_stage(target, host_cap_library):
     export, kwargs = NARROW[target]
     boxed = target not in ("U1", "S1")
+    width = 1000 if boxed else 1
+    if not boxed:
+        oversized = volas.Series.from_arrow(pa.array(["0" * 999 + "1"] * NARROW_ROWS))
+        with pytest.raises(OverflowError, match="does not fit"):
+            oversized._export_plan(export, dtype=target)
+        with pytest.raises(OverflowError, match="does not fit"):
+            oversized.to_numpy(dtype=target)
     plan, peak = _plan_and_peak(
-        _narrow_setup(NARROW_ROWS, True) + f"\nkw = {kwargs}",
+        _narrow_setup(NARROW_ROWS, True, width) + f"\nkw = {kwargs}",
         f"s._export_plan({export!r}, **kw)",
         "s.to_numpy(**kw)",
-        warmup='volas.Series.from_arrow(pa.array(["0001"])).to_numpy(**kw)',
+        warmup='volas.Series.from_arrow(pa.array(["1"])).to_numpy(**kw)',
         repeats=1024 if not boxed else 1,
     )
     assert within_plan(peak, plan), (target, plan, peak, peak / plan)
@@ -102,7 +106,7 @@ def test_narrow_text_export_models_the_actual_boxing_stage(target, host_cap_libr
         import json, numpy as np, pyarrow as pa
         from test.export_peak_measurement import measure_interval
 
-        {textwrap.indent(_narrow_setup('cap // 1024', False), '        ').lstrip()}
+        {textwrap.indent(_narrow_setup('cap // 1024', False, width), '        ').lstrip()}
         kw = {kwargs}
         plan = s._export_plan({export!r}, **kw)
         with measure_interval() as measurement:
@@ -162,7 +166,10 @@ PANDAS_SETUP = {
         "inputs = pa.array(text, type=pa.large_string()); o = volas.Series.from_arrow(inputs, copy=True)"
     ),
 }
-PANDAS_BACKENDS = {"numpy": ("to_pandas", "o.to_pandas()"), "numpy_nullable": ("to_pandas_nullable", "o.to_pandas(dtype_backend='numpy_nullable')")}
+PANDAS_BACKENDS = {
+    "numpy": ("to_pandas_numpy", "o.to_pandas(dtype_backend='numpy')"),
+    "numpy_nullable": ("to_pandas", "o.to_pandas(dtype_backend='numpy_nullable')"),
+}
 
 
 def _pandas_values_agree(frame, pdf) -> None:
@@ -278,6 +285,41 @@ def test_linux_peak_ignores_earlier_allocations():
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="exercises the macOS allocator")
+def test_darwin_measuring_child_uses_the_warmed_allocator():
+    out = run_measuring_child(
+        'import os\nprint(os.environ["MallocMediumZone"], os.environ["MallocMaxMagazines"])',
+        env={"MallocMediumZone": "1", "MallocMaxMagazines": "2"},
+    )
+    assert out.split() == ["0", "1"]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="exercises the macOS allocator")
+def test_darwin_peak_excludes_sampler_initialization():
+    out = run_measuring_child(textwrap.dedent("""
+        import ctypes, json, mmap, os
+
+        page = os.sysconf("SC_PAGE_SIZE")
+        pages = mmap.mmap(-1, 8 * page)
+        load = ctypes.CDLL
+        offset = 0
+
+        def load_and_touch_page(*args, **kwargs):
+            global offset
+            # Force a fresh page fault on each library binding, regardless
+            # of the allocator's placement of the loader's bookkeeping.
+            pages[offset] = 1
+            offset += page
+            return load(*args, **kwargs)
+
+        ctypes.CDLL = load_and_touch_page
+        with measure_interval() as measurement:
+            pass
+        print(json.dumps(measurement))
+    """))
+    assert required_interval_peak(json.loads(out)) == 0
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="exercises the macOS allocator")
 def test_darwin_peak_counts_pages_reused_after_reset():
     out = run_measuring_child(textwrap.dedent("""
         import ctypes as c
@@ -320,8 +362,8 @@ def test_precision_matrix_includes_narrow_types():
         for name, kind, missing in itertools.product(names, ("int32", "float32"), plans.MISSING):
             assert (owner, name, kind, missing) in cells, (owner, name, kind, missing)
 
-    # Natural exports keep the narrow width; a missing int32 is float64 NaN;
-    # explicit and object exports hold the values.
+    # Dense exports keep their width. Nullable int32 needs an explicit target
+    # or fill, and the masked export also keeps the original width.
     dense_i = volas.Series.from_arrow(pa.array(np.arange(5, dtype=np.int32) + (1 << 20)))
     dense_f = volas.Series.from_arrow(pa.array(np.arange(5, dtype=np.float32) * np.float32(0.5)))
     holes = volas.Series.from_arrow(pa.array([1, None, 3], type=pa.int32()))
@@ -329,12 +371,17 @@ def test_precision_matrix_includes_narrow_types():
     assert dense_f.to_numpy().dtype == np.float32 and dense_f.to_numpy().itemsize == 4
     assert dense_i.to_numpy().tolist() == (np.arange(5) + (1 << 20)).tolist()
     assert dense_f.to_numpy().tolist() == (np.arange(5, dtype=np.float32) * np.float32(0.5)).tolist()
-    got = holes.to_numpy()
+    with pytest.raises(TypeError, match="missing values"):
+        holes.to_numpy()
+    got = holes.to_numpy(dtype="float64")
     assert got.dtype == np.float64 and got[0] == 1.0 and np.isnan(got[1]) and got[2] == 3.0
+    masked = holes.to_masked_array()
+    assert masked.dtype == np.int32 and masked.mask.tolist() == [False, True, False]
+    assert masked.compressed().tolist() == [1, 3]
     assert dense_i.to_numpy(dtype=plans.DTYPES["int32"]).dtype == np.int64
     assert dense_f.to_numpy(dtype=plans.DTYPES["float32"]).dtype == np.float64
     assert holes.to_numpy(dtype="int64", na_value=0).tolist() == [1, 0, 3]
     assert holes.to_numpy(dtype="object").tolist()[::2] == [1, 3]
     frame = volas.DataFrame.from_arrow(pa.table({"x": pa.array(np.arange(3, dtype=np.int32))}))
-    assert frame.to_numpy().dtype == np.float64 and frame.exec("x").dtype == np.int32
+    assert frame.to_numpy().dtype == np.int32 and frame.exec("x").dtype == np.int32
     assert frame.exec("x", dtype="int64").tolist() == [0, 1, 2]

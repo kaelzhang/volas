@@ -47,7 +47,7 @@ pub fn lines() -> Vec<Line> {
         let mut subs: Vec<Option<String>> = vec![None];
         subs.extend(tokens.iter().map(|t| Some(t.clone())));
         if cmd == "style" {
-            subs.extend(volas_compute::indicators::CANDLE_PATTERNS.iter().map(|p| Some(p.to_string())));
+            subs.extend(volas_compute::raw::indicators::CANDLE_PATTERNS.iter().map(|p| Some(p.to_string())));
         }
         for sub in subs {
             let canon = canon_sub(cmd, sub.as_deref()).map(|c| c.into_owned());

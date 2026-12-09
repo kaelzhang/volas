@@ -332,7 +332,9 @@ fn an_array_extent_is_bounded_by_its_own_item_width() {
     // SAFETY: the exported array is live; no cell past the first is ever read.
     unsafe { (*(&mut *array as *mut FFI_ArrowArray).cast::<RawArray>()).length = 1 << 58 };
     let error = import(&mut *array, &*schema);
-    assert!(error.contains("would materialize 2341871806232657920 bytes, over the host's physical memory"), "{error}");
+    // The dense int8 input widens to one i64 per row without allocating a bitmap.
+    let bytes = (1u128 << 58) * 8;
+    assert!(error.contains(&format!("would materialize {bytes} bytes, over the host's physical memory")), "{error}");
     let (mut array, schema) = c_data(Arc::new(Int8Array::from(vec![1i8])));
     // SAFETY: as above; this window's one-byte cells (and the one past it) pass an `isize`.
     unsafe { (*(&mut *array as *mut FFI_ArrowArray).cast::<RawArray>()).length = i64::MAX };

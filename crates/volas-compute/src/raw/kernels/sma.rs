@@ -11,7 +11,12 @@ use crate::guard::{Order, Slide, Window};
 /// NaN is NaN.
 #[inline]
 pub fn sma(data: &[f64], period: usize, origin: usize) -> Vec<f64> {
-    sma_pass_with::<false, true, ()>(data, period, origin, false, &mut ())
+    sma_pass_with::<false, true, false, ()>(data, period, origin, false, &mut ())
+}
+
+/// SMA over an all-valid slice whose nonzero inputs lie within the ordinary band.
+pub(crate) fn sma_in_band(data: &[f64], period: usize, origin: usize) -> Vec<f64> {
+    sma_pass_with::<false, true, true, ()>(data, period, origin, false, &mut ())
 }
 
 /// SMA batch pass with optional terminal-state publication.
@@ -24,7 +29,7 @@ pub fn sma_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, origin: 
 pub(crate) fn sma_sink_kernel<S: crate::pass::StateSink>(
     data: &[f64], period: usize, origin: usize, states: &mut S,
 ) -> Vec<f64> {
-    sma_pass_with::<false, false, S>(data, period, origin, false, states)
+    sma_pass_with::<false, false, false, S>(data, period, origin, false, states)
 }
 
 /// Window mean of terms produced inside one indicator: preserve arithmetic infinities.
@@ -43,12 +48,12 @@ pub(crate) fn sma_internal_pass<S: crate::pass::StateSink>(data: &[f64], period:
 pub(crate) fn sma_internal_admitted_pass<S: crate::pass::StateSink>(
     data: &[f64], period: usize, origin: usize, bounded: bool, states: &mut S,
 ) -> Vec<f64> {
-    sma_pass_with::<true, false, S>(data, period, origin, bounded, states)
+    sma_pass_with::<true, false, false, S>(data, period, origin, bounded, states)
 }
 
 volas_numeric::fma_dispatch! {
 #[inline]
-fn sma_pass_with[const INTERNAL: bool, const DIRECT: bool, S: crate::pass::StateSink]::[INTERNAL, DIRECT, S](data: &[f64], period: usize, origin: usize, bounded: bool, states: &mut S) -> Vec<f64> {
+fn sma_pass_with[const INTERNAL: bool, const DIRECT: bool, const IN_BAND: bool, S: crate::pass::StateSink]::[INTERNAL, DIRECT, IN_BAND, S](data: &[f64], period: usize, origin: usize, bounded: bool, states: &mut S) -> Vec<f64> {
     let n = data.len();
     if period == 0 || period > n || (S::CAPTURE && origin.checked_add(n).is_none()) {
         return states.output(n, f64::NAN).unwrap_or_default();
@@ -59,7 +64,7 @@ fn sma_pass_with[const INTERNAL: bool, const DIRECT: bool, S: crate::pass::State
     // Accepted rows agree bit for bit with the careful slide ([`sma_row`]).
     {
         let src = data;
-        let start = src.iter().position(|x| !x.is_nan()).unwrap_or(n);
+        let start = if IN_BAND { 0 } else { src.iter().position(|x| !x.is_nan()).unwrap_or(n) };
         let first = start + period - 1;
         let mut out = if DIRECT {
             crate::buf::OutBuf::warmup(n, first)
@@ -136,7 +141,7 @@ fn sma_pass_with[const INTERNAL: bool, const DIRECT: bool, S: crate::pass::State
         if clean && (!S::CAPTURE || sum.value().is_finite()) {
             // SAFETY: warm-up initialized the prefix and the loop wrote each
             // subsequent slot.
-            if let Some(values) = unsafe { finish_sma::<INTERNAL, S>(out, src, first, bounded) } {
+            if let Some(values) = unsafe { finish_sma::<INTERNAL, S>(out, src, first, bounded || IN_BAND) } {
                 return values;
             }
         }
@@ -348,7 +353,7 @@ fn sma_careful<S: crate::pass::StateSink>(data: &[f64], period: usize, origin: u
                     if let Some(a) = &amort {
                         let c = a.csum_state();
                         let m = c.mean(pf);
-                        if m.is_finite() { m } else { a.mean_value(pf) }
+                        if c.is_exact() && m.is_finite() { m } else { a.mean_value(pf) }
                     } else {
                         let m = sum.mean(pf);
                         if m.is_finite() {
@@ -398,6 +403,17 @@ pub(crate) fn sma_row(
     sma_row_with(slide, period, i, term)
 }
 
+/// Project a retained sum only when both words represent it exactly.
+#[inline(always)]
+pub(crate) fn mean_from_sum<I: Iterator<Item = f64>>(sum: &Csum, period: usize, rows: impl FnOnce() -> I) -> f64 {
+    let divisor = period as f64;
+    if sum.is_exact() && sum.is_finite() {
+        sum.mean(divisor)
+    } else {
+        volas_numeric::algebra::mean_of(rows().map(|value| (1.0, value)), divisor)
+    }
+}
+
 volas_numeric::fma_dispatch! {
 #[inline]
 fn sma_row_with(slide: &mut Slide<1>, period: usize, i: usize, term: impl Fn(usize) -> f64) -> f64 {
@@ -406,7 +422,7 @@ fn sma_row_with(slide: &mut Slide<1>, period: usize, i: usize, term: impl Fn(usi
         ([x], x.is_finite())
     }) {
         Window::Partial => f64::NAN,
-        Window::Sums([sum]) => volas_numeric::algebra::mean(&sum, period as f64, || (i + 1 - period..=i).map(|j| (1.0, term(j)))),
+        Window::Sums([sum]) => mean_from_sum(&sum, period, || (i + 1 - period..=i).map(term)),
         Window::Bad => crate::guard::own_sums(i + 1 - period..=i, |j| [term(j)])[0] / period as f64,
     }
 }
@@ -474,7 +490,7 @@ impl Slide<1> {
             Window::Bad => crate::guard::own_sums(row + 1 - period..=row, |j| [term(j)])[0] / divisor,
             Window::Sums([sum]) => {
                 let mean = sum.mean(divisor);
-                if mean.is_finite() {
+                if sum.is_exact() && mean.is_finite() {
                     mean
                 } else {
                     volas_numeric::exact::ExactExpansion::try_mean_of_unit_terms(

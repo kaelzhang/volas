@@ -1,3 +1,9 @@
+#[path = "support/checkpoints.rs"]
+mod checkpoints;
+#[path = "support/anchor_binding.rs"]
+mod anchor_binding;
+use anchor_binding::anchor_binding;
+use checkpoints::{binding, state_at};
 #[path = "support/publish.rs"]
 mod publish;
 use publish::Publish as _;
@@ -310,16 +316,38 @@ fn frozen_words_keep_their_full_charge_until_the_last_owner_drops() {
 }
 
 #[test]
-fn frozen_endpoints_without_a_caller_budget_share_one_account() {
+fn frozen_endpoints_without_a_caller_budget_share_one_owner() {
     let words = [Some(vec![-0.0]), Some(vec![2.0])];
     ALLOCATIONS.set(Allocations::default());
     let pair = StateBuffer::word_pair(words, 0).unwrap();
     let measured = ALLOCATIONS.replace(Allocations::default());
     let [after, before] = pair;
-    assert_eq!(after.unwrap().words().unwrap()[0].to_bits(), (-0.0f64).to_bits());
-    assert_eq!(before.unwrap().words(), Some(&[2.0][..]));
-    // Two state holders and their shared account. The payloads already exist.
-    assert_eq!(measured.count, 3);
+    let (after, before) = (after.unwrap(), before.unwrap());
+    assert_eq!(after.words().unwrap()[0].to_bits(), (-0.0f64).to_bits());
+    assert_eq!(before.words(), Some(&[2.0][..]));
+    assert_eq!(StateBuffer::resident_bytes([Some(&after), Some(&before)]), after.allocated_bytes());
+    // One state holder and its account. The payloads already exist.
+    assert_eq!(measured.count, 2);
+}
+
+#[test]
+fn budgeted_endpoint_pair_keeps_both_widths_and_refunds_once() {
+    let words = || [Some(vec![3.0, 4.0]), Some(vec![2.0])];
+    let bytes = StateBuffer::FROZEN_HEADER_BYTES as u64 + 24;
+    let mut short = MemoryBudget::with_cap(Some(bytes - 1));
+    assert!(matches!(StateBuffer::word_pair_in_budget(words(), 0, &mut short), Err(VolasError::Memory(_))));
+    assert_eq!(short.committed(), 0);
+
+    let mut exact = MemoryBudget::with_cap(Some(bytes));
+    let [Some(after), Some(before)] = StateBuffer::word_pair_in_budget(words(), 0, &mut exact).unwrap()
+    else { panic!("both endpoints were admitted"); };
+    assert_eq!(after.words(), Some(&[3.0, 4.0][..]));
+    assert_eq!(before.words(), Some(&[2.0][..]));
+    assert_eq!(exact.committed(), u128::from(bytes));
+    drop(after);
+    assert_eq!(exact.committed(), u128::from(bytes));
+    drop(before);
+    assert_eq!(exact.committed(), 0);
 }
 
 #[test]
@@ -329,8 +357,8 @@ fn failed_checkpoint_header_allocation_does_not_replace_the_old_checkpoint() {
 
     let mut frame = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2.0; 4])], None).unwrap();
     frame.set_computed_column("ema", Column::f64(vec![2.0; 4]), std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Carried }, std::sync::Arc::from("ema"), Default::default()).unwrap();
-    frame.set_computed_checkpoint("ema", Ok(Checkpoint::with_raw(0, 0, Vec::new()))).unwrap();
-    let checkpoint = Checkpoint::with_state(2, vec![-0.0].try_into().unwrap());
+    frame.set_computed_checkpoint("ema", Ok(Checkpoint::with_raw(binding(&frame, "ema", 0, 0), Vec::new()).unwrap())).unwrap();
+    let checkpoint = state_at(&frame, "ema", 2, vec![-0.0]);
 
     ALLOCATIONS.set(Allocations { fail_at: 1, ..Allocations::default() });
     let result = frame.set_computed_checkpoint("ema", Ok(checkpoint));
@@ -347,27 +375,29 @@ fn failed_anchor_reservations_do_not_commit_values_or_the_directory() {
     let make_frame = || {
         let mut frame = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2.0; 4])], None).unwrap();
         frame.set_computed_column("ema", Column::f64(vec![2.0; 4]), std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Carried }, std::sync::Arc::from("ema"), Default::default()).unwrap();
-        frame.keep_computed_anchors("ema", vec![Checkpoint::with_raw(0, 0, Vec::new())]).unwrap();
+        frame.keep_computed_anchors("ema", vec![Checkpoint::with_raw(binding(&frame, "ema", 0, 0), Vec::new()).unwrap()]).unwrap();
         frame
     };
-    let new_anchors = || vec![Checkpoint::with_raw(1, 0, Vec::new()), Checkpoint::with_raw(2, 0, Vec::new())];
+    let new_anchors = |frame: &DataFrame| [1, 2].map(|at| Checkpoint::with_raw(binding(frame, "ema", 0, at), Vec::new()).unwrap()).to_vec();
     let tail = Column::f64(vec![9.0]);
-    let publish = |frame: &mut DataFrame, anchors| frame.publish_computed("ema", CachePublication::Rows {
-        from: 3, tail: &tail, continues: false, states: CacheStates::Unchanged, anchors, pending: None,
+    let publish = |frame: &mut DataFrame, anchors, source_binding| frame.publish_computed("ema", CachePublication::Rows {
+        from: 3, tail: &tail, continues: false, states: CacheStates::Unchanged, anchors, pending: None, source_binding,
     });
     let mut measured = make_frame();
-    let points = new_anchors();
+    let points = new_anchors(&measured);
+    let proof = binding(&measured, "ema", 0, 3);
     ALLOCATIONS.set(Allocations::default());
-    publish(&mut measured, points).unwrap();
+    publish(&mut measured, points, Some(proof)).unwrap();
     let steps = ALLOCATIONS.replace(Allocations::default()).count;
     assert!(steps >= 4);
     assert_eq!(measured.computed_anchors_ref("ema").unwrap().nearest(2).unwrap().at, 2);
 
     for fail_at in 1..=steps {
         let mut frame = make_frame();
-        let points = new_anchors();
+        let points = new_anchors(&frame);
+        let proof = binding(&frame, "ema", 0, 3);
         ALLOCATIONS.set(Allocations { fail_at, ..Allocations::default() });
-        let result = publish(&mut frame, points);
+        let result = publish(&mut frame, points, Some(proof));
         ALLOCATIONS.set(Allocations::default());
         assert!(matches!(result, Err(VolasError::Memory(_))));
         assert_eq!(frame.computed_anchors_ref("ema").unwrap().nearest(2).unwrap().at, 0);
@@ -419,7 +449,7 @@ fn a_shared_raw_checkpoint_admits_its_names_and_slots_together() {
     use volas_core::{Checkpoint, CheckpointRef, Column};
 
     let raw = Column::f64(vec![2.0, 3.0]);
-    let source = CheckpointRef::try_from(Checkpoint::with_raw(1, 2, vec![("close".into(), raw)])).unwrap();
+    let source = CheckpointRef::try_from(Checkpoint::with_raw(anchor_binding(1), vec![("close".into(), raw)]).unwrap()).unwrap();
     let peak = (size_of::<(String, Column)>() + "close".len()) as u64;
     let mut short = MemoryBudget::with_cap(Some(peak - 1));
     assert!(matches!(source.clone().into_owned_in(&mut short), Err(VolasError::Memory(_))));
@@ -439,7 +469,7 @@ fn failed_raw_name_copy_preserves_the_pending_checkpoint() {
 
     let mut frame = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2.0; 4])], None).unwrap();
     frame.set_computed_column("ema", Column::f64(vec![2.0; 4]), std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Carried }, std::sync::Arc::from("ema"), Default::default()).unwrap();
-    let point = Checkpoint::with_raw(0, 1, vec![("close".into(), Column::f64(vec![2.0]))]);
+    let point = Checkpoint::with_raw(binding(&frame, "ema", 0, 0), vec![("close".into(), Column::f64(vec![2.0]))]).unwrap();
     frame.set_computed_pending("ema", Some(point.clone())).unwrap();
     let alias = frame.clone();
 
@@ -475,10 +505,10 @@ fn a_cached_word_step_snapshots_the_live_state_until_publication() {
 
     let mut frame = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2.0; 2])], None).unwrap();
     frame.set_computed_column("ema", Column::f64(vec![2.0; 2]), std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Carried }, std::sync::Arc::from("ema"), Default::default()).unwrap();
-    let tail = Column::f64(Vec::new());
+    let tail = Column::f64(vec![2.0]);
     frame.publish_computed("ema", CachePublication::Rows {
-        from: 2, tail: &tail, continues: false, states: CacheStates::Endpoints([Some(make_queue(1, 2.0)), Some(make_queue(1, 1.0))]),
-        anchors: Vec::new(), pending: None,
+        from: 1, tail: &tail, continues: false, states: CacheStates::Endpoints([Some(make_queue(1, 2.0)), Some(make_queue(1, 1.0))]),
+        anchors: Vec::new(), pending: None, source_binding: Some(binding(&frame, "ema", 0, 1)),
     }).unwrap();
     assert_eq!(frame.copy_computed_checkpoint_words("ema").unwrap(), Some(vec![2.0]));
     let bar = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![3.0])], None).unwrap();
@@ -569,7 +599,7 @@ fn continuation_export_and_frozen_adoption_propagate_a_declined_workspace() {
     let tail = Column::f64(Vec::new());
     let refused = frame.publish_computed("unknown", CachePublication::Rows {
         from: 0, tail: &tail, continues: false, states: CacheStates::Endpoints([Some(StateBuffer::try_from(vec![2.0]).unwrap()), None]),
-        anchors: Vec::new(), pending: None,
+        anchors: Vec::new(), pending: None, source_binding: None,
     });
     assert!(matches!(refused, Err(VolasError::ColumnNotFound(_))));
     frame.set_computed_pending("unknown", None).unwrap();
@@ -585,8 +615,8 @@ fn shared_raw_anchor_copy_failure_keeps_the_open_bank_and_index() {
     use volas_core::{Checkpoint, CheckpointRef, Column, dataframe::Anchors};
 
     let anchors = Anchors::default();
-    anchors.keep(Checkpoint::with_raw(0, 1, vec![("close".into(), Column::f64(vec![2.0]))])).unwrap();
-    let next = CheckpointRef::try_from(Checkpoint::with_raw(1, 2, vec![("close".into(), Column::f64(vec![2.0, 3.0]))])).unwrap();
+    anchors.keep(Checkpoint::with_raw(anchor_binding(0), vec![("close".into(), Column::f64(vec![2.0]))]).unwrap()).unwrap();
+    let next = CheckpointRef::try_from(Checkpoint::with_raw(anchor_binding(1), vec![("close".into(), Column::f64(vec![2.0, 3.0]))]).unwrap()).unwrap();
     ALLOCATIONS.set(Allocations { fail_at: 4, ..Allocations::default() });
     let result = anchors.keep(next.clone());
     ALLOCATIONS.set(Allocations::default());
@@ -608,7 +638,8 @@ fn a_refused_word_session_copy_keeps_the_cached_column() {
         frame.set_computed_column("ema", Column::f64(vec![2.0; 2]), std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Carried }, std::sync::Arc::from("ema"), Default::default()).unwrap();
         frame.set_computed_states("ema", Some(vec![2.0; 37]), Some(vec![1.0; 37])).unwrap();
         frame.append(&DataFrame::new(vec!["close".into()], vec![Column::f64(vec![3.0])], None).unwrap()).unwrap();
-        frame
+        let held = frame.computed_resume_buffer("ema").unwrap().clone();
+        (frame, held)
     };
     let step = |_: &DataFrame, prior: &[f64], _: usize, next: &mut [f64]| {
         next.copy_from_slice(prior);
@@ -617,15 +648,15 @@ fn a_refused_word_session_copy_keeps_the_cached_column() {
     };
     // Every fault injection starts with the same cold thread-local scratch pool.
     let steps = std::thread::spawn(move || {
-        let mut measured = make();
+        let (mut measured, _held) = make();
         ALLOCATIONS.set(Allocations::default());
         assert_eq!(measured.resume_computed_value("ema", step).unwrap(), Some(3.0));
         ALLOCATIONS.replace(Allocations::default()).count
     }).join().unwrap();
-    assert!(steps >= 2, "the first step copies the frozen words once: {steps}");
+    assert!(steps >= 2, "the first step copies the shared frozen words once: {steps}");
     for fail_at in 1..=steps {
         std::thread::spawn(move || {
-            let mut frame = make();
+            let (mut frame, held) = make();
             let before = format!("{:?}", frame.continuation().unwrap());
             ALLOCATIONS.set(Allocations { fail_at, ..Allocations::default() });
             let result = frame.resume_computed_value("ema", step);
@@ -633,6 +664,7 @@ fn a_refused_word_session_copy_keeps_the_cached_column() {
             assert!(matches!(result, Err(VolasError::Memory(_))), "allocation {fail_at}: {result:?}");
             assert_eq!(format!("{:?}", frame.continuation().unwrap()), before, "allocation {fail_at}");
             assert!(frame.has_stale_computed());
+            assert_eq!(held.words(), Some(&[2.0; 37][..]));
         }).join().unwrap();
     }
 }

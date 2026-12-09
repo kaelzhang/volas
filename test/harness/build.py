@@ -23,14 +23,6 @@ _ARROW = {
 }
 
 
-def _arrow_column(values: list, dtype: str) -> pa.Array:
-    if dtype in ('float64', 'float32'):
-        # A float NA is NaN in volas; Arrow nulls would also be accepted, but NaN is
-        # the representation the frame itself stores.
-        return pa.array([np.nan if v is None else v for v in values], type=_ARROW[dtype])
-    return pa.array(values, type=_ARROW[dtype])
-
-
 def frame(schema: Schema, rows: list[dict], index: list[int] | None, columns=None,
           storage: str = 'arrow', dtypes: dict[str, str] | None = None) -> volas.DataFrame:
     """A frame of ``rows`` (``columns`` defaults to the schema's) indexed by the
@@ -39,13 +31,17 @@ def frame(schema: Schema, rows: list[dict], index: list[int] | None, columns=Non
     columns = tuple(columns or schema.columns)
     dtype = {c: (dtypes or {}).get(c) or schema.dtype(c) for c in columns}
     if storage == 'numpy' and all(dtype[c] in ('float64', 'float32') for c in columns):
-        data = {c: np.array([np.nan if r[c] is None else r[c] for r in rows], dtype=dtype[c])
-                for c in columns}
+        data = {}
+        for c in columns:
+            values = [r[c] for r in rows]
+            cells = np.array(values, dtype=dtype[c])
+            mask = [value is None for value in values]
+            data[c] = np.ma.array(cells, mask=mask) if any(mask) else cells
         if index is None:
             return volas.DataFrame(data)
         data = {INDEX_NAME: np.array(index, dtype='datetime64[ns]'), **data}
         return _tz(volas.DataFrame(data).set_index(INDEX_NAME), schema)
-    arrays = {c: _arrow_column([_cast(r[c], dtype[c]) for r in rows], dtype[c]) for c in columns}
+    arrays = {c: pa.array([_cast(r[c], dtype[c]) for r in rows], type=_ARROW[dtype[c]]) for c in columns}
     if index is None:
         return volas.DataFrame.from_arrow(pa.table(arrays))
     arrays = {INDEX_NAME: pa.array(index, type=pa.timestamp('ns')), **arrays}

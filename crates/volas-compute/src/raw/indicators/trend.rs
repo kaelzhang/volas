@@ -7,7 +7,7 @@
 mod cascade;
 pub(super) mod finite_linear;
 pub use finite_linear::FiniteComposition;
-pub(crate) use finite_linear::mixed_average_difference;
+pub(crate) use finite_linear::{mixed_average_difference, wide_window_sum};
 pub(crate) use finite_linear::{exact_linear_window, exact_pair_moments, exact_window_moment, PowerSums};
 #[cfg(any(debug_assertions, feature = "test-work"))]
 pub use finite_linear::measure_finite_composition_work;

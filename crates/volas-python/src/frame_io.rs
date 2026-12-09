@@ -168,7 +168,7 @@ impl PyDataFrame {
     ///
     /// The result is exported exactly like ``Series.to_numpy``: a boolean result
     /// holding a missing truth (e.g. the warm-up rows of ``'close > ma:20'``) raises
-    /// unless ``dtype`` or ``na_value`` specify the missing representation.
+    /// ``TypeError`` unless ``dtype`` or ``na_value`` specifies the missing representation.
     /// A nullable integer result follows the same rule.
     ///
     /// Args:
@@ -380,7 +380,8 @@ impl PyDataFrame {
 
     /// Export visible rows as a 2-D NumPy array.
     /// A homogeneous frame keeps its dtype. A mixed frame uses Python objects.
-    /// Nullable integer and boolean columns require `dtype` or `na_value`.
+    /// With a nullable integer or boolean column, omitting both `dtype` and
+    /// `na_value` raises `TypeError`. An inexact numeric cast raises `OverflowError`.
     #[pyo3(signature = (dtype = None, na_value = None))]
     pub(crate) fn to_numpy<'py>(
         &self,
@@ -420,7 +421,7 @@ impl PyDataFrame {
         let fill = na_value.as_ref();
         let explicit = |cols: &[Column], height: usize, dtype: &str, frame: bool| -> PyResult<u128> {
             let dtype = PyString::new(py, dtype).into_any();
-            Ok(crate::numpy_export::explicit_export(py, cols, height, &dtype, fill, frame)?.peak())
+            crate::numpy_export::explicit_export(py, cols, height, &dtype, fill, frame)?.peak(cols)
         };
         let exec = || -> PyResult<Column> {
             let directive = directive.ok_or_else(|| PyValueError::new_err("an exec plan needs its directive"))?;
@@ -477,7 +478,8 @@ impl PyDataFrame {
     ///
     /// The destination must be a writable float32 or float64 array of shape
     /// `(len(df), len(columns))`. An NA becomes NaN unless `na_value` is provided.
-    /// The complete selection and its conversion are checked before any write.
+    /// The export checks every column before writing. An inexact numeric conversion
+    /// raises `OverflowError` and leaves the destination unchanged.
     #[pyo3(signature = (out, columns = None, *, na_value = None))]
     pub(crate) fn fill_into(&self, out: &Bound<'_, PyAny>, columns: Option<FillNames<'_>>, na_value: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
         let view = self.read()?;
@@ -549,7 +551,9 @@ impl PyDataFrame {
         let node = parse(directive).map_err(directive_err)?;
         let frame = self.binding_frame()?;
         let bound = Self::bind(&frame, &node, directive)?;
-        self.require_cached_options(&volas_directive::stringify(&bound), options)?;
+        if self.inner.has_computed() {
+            self.require_cached_options(&volas_directive::stringify(&bound), options)?;
+        }
         self.admit_bound(&bound, directive)?;
         let start = self.retained_start();
         let col = if start == 0 {

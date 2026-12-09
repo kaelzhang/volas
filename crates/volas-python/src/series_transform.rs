@@ -7,9 +7,7 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use volas_core::column::selection::Keep;
 use volas_core::materialization::MemoryBudget;
-use volas_core::{
-    stats, BoolOp, CmpOp, Column, Series,
-};
+use volas_core::{stats, BoolOp, CmpOp, Column, DType, Series};
 
 #[allow(unused_imports)]
 use crate::*;
@@ -131,20 +129,23 @@ pub(crate) fn replaced_cell(operand: &CellScalar<'_, '_>, dtype: volas_core::DTy
         return match operand.datetime_candidate() {
             None => Ok(None),
             Some(Err(_)) if operand.is_text() => Ok(None),
-            Some(instant) => {
-                let instant = instant?;
-                if instant == volas_core::datetime::NAT {
-                    Column::na_of(dtype, 1).map(Some).map_err(pyerr)
-                } else {
-                    Column::datetime(vec![instant]).map(Some).map_err(pyerr)
-                }
-            }
+            Some(instant) => CellScalar::datetime_cell(instant?).map(Some),
         };
     }
     if operand.is_instant() || (dtype == volas_core::DType::Utf8) != operand.is_text() {
         return Ok(None);
     }
     operand.comparison(dtype).map(Some)
+}
+
+/// Integral floats and integers match exactly in replacements. Bool keeps its
+/// own keys, while NA and NaN keep the two distinct missing/value keys.
+pub(crate) fn replacement_key(col: &Column, row: usize) -> Option<CellKey<'_>> {
+    if col.dtype() == DType::Bool {
+        col.cell_key(row)
+    } else {
+        col.membership_key(row)
+    }
 }
 
 #[pymethods]
@@ -195,8 +196,8 @@ impl PySeries {
         let Some(old) = cells.matched(col.dtype())? else {
             return col_to_series(&self.inner, col.clone());
         };
-        let key = cell_key(&old, 0);
-        let planned = col.plan_replace(|i| cell_key(col, i) == key, || cells.written(col.dtype()))?;
+        let key = replacement_key(&old, 0);
+        let planned = col.plan_replace(|i| replacement_key(col, i) == key, || cells.written(col.dtype()))?;
         col_to_series(&self.inner, planned.run().map_err(pyerr)?)
     }
 
@@ -427,6 +428,7 @@ impl PySeries {
         })
     }
 
+    /// Compute the running sum.
     #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
     pub(crate) fn cumsum(
         &self,
@@ -438,6 +440,7 @@ impl PySeries {
         self.cumulative(volas_core::Reduction::Sum, options)
     }
 
+    /// Compute the running product.
     #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
     pub(crate) fn cumprod(
         &self,
@@ -449,6 +452,7 @@ impl PySeries {
         self.cumulative(volas_core::Reduction::Prod, options)
     }
 
+    /// Compute the running minimum.
     #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
     pub(crate) fn cummin(
         &self,
@@ -460,6 +464,7 @@ impl PySeries {
         self.cumulative(volas_core::Reduction::Min, options)
     }
 
+    /// Compute the running maximum.
     #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
     pub(crate) fn cummax(
         &self,
@@ -606,8 +611,12 @@ impl PySeries {
         }
         require_aligned(self.inner.index(), cond.inner.index())?;
         let keep = Keep::Condition { values, keep_on_true };
-        let other = other.filter(|_| needs_replacement(values, keep_on_true));
-        self.apply_fill(keep, other)
+        let replacement = if needs_replacement(values, keep_on_true) {
+            Fill::of(other, &self.inner)?
+        } else {
+            Fill::Na
+        };
+        col_to_series(&self.inner, replacement.apply_keep(self.inner.data(), keep)?)
     }
 
     fn apply_fill(&self, keep: Keep<'_>, other: Option<&Bound<'_, PyAny>>) -> PyResult<PySeries> {

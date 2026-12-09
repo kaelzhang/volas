@@ -87,6 +87,30 @@ impl Column {
         })
     }
 
+    /// A live cache column will acquire missing rows when inputs are appended.
+    /// Reserve their bitmap together with the writable value slice.
+    pub(crate) fn slice_cached_float_admitted(
+        &self,
+        start: usize,
+        end: usize,
+        spare: usize,
+        admitted: &mut crate::AdmittedPlan,
+        slot: crate::PlanSlot,
+    ) -> Result<Column> {
+        let data = match &self.data {
+            ColumnData::F64(values, validity) => ColumnData::F64(
+                values.try_live_slice(start, end, spare, admitted, slot)?,
+                validity.live_slice_admitted(start, end, spare, admitted, slot)?,
+            ),
+            ColumnData::F32(values, validity) => ColumnData::F32(
+                values.try_live_slice(start, end, spare, admitted, slot)?,
+                validity.live_slice_admitted(start, end, spare, admitted, slot)?,
+            ),
+            _ => return self.slice_with_spare_admitted(start, end, spare, admitted, slot),
+        };
+        Ok(Column { data })
+    }
+
     /// Prepare the fallible half of compacting `[start, end)` with `spare` live float
     /// capacity: `Ok(None)` when the column can shift in place without allocating
     /// (committed by [`compact_in_place`](Self::compact_in_place)), or `Ok(Some(col))`
@@ -124,22 +148,24 @@ impl Column {
         if let Column { data: ColumnData::Str(v, val) } = self {
             if !idx.is_empty() {
                 let count = idx.len();
+                let validity = if val.has_nulls() {
+                    crate::ValiditySpec::Bitmap { rows: count }
+                } else {
+                    crate::ValiditySpec::None
+                };
+                let layout = |payload_bytes| crate::BufferKind::StrColumn {
+                    rows: count,
+                    spare_rows: 1,
+                    payload_bytes,
+                    spare_bytes: 8,
+                    validity,
+                };
+                let mut budget = crate::MemoryBudget::host_default();
+                budget.check_transient(count, layout(0).bytes(), "column values")?;
                 let size: u128 = idx.iter().map(|&i| if val.is_valid_in_bounds(i) { v.get(i).len() as u128 } else { 0 }).sum();
                 let data_len = usize::try_from(size)
                     .map_err(|_| crate::materialization::reservation_error(count, "string bytes"))?;
-                let kind = crate::BufferKind::StrColumn {
-                    rows: count,
-                    spare_rows: 1,
-                    payload_bytes: size,
-                    spare_bytes: 8,
-                    validity: if val.has_nulls() {
-                        crate::ValiditySpec::Bitmap { rows: count }
-                    } else {
-                        crate::ValiditySpec::None
-                    },
-                };
-                let mut budget = crate::MemoryBudget::host_default();
-                let (plan, slot) = crate::MaterializationPlan::single("column values", count, kind);
+                let (plan, slot) = crate::MaterializationPlan::single("column values", count, layout(size));
                 let mut admitted = plan.admit(&mut budget)?;
                 let mut builder = admitted.alloc_str_builder(slot, count, 1, data_len, 8)?;
                 for &i in idx {
@@ -165,6 +191,11 @@ impl Column {
         bytes: usize,
     ) -> Result<Column> {
         let mut budget = crate::MemoryBudget::host_default();
+        if self.dtype() == DType::Utf8 {
+            let count = rows.len();
+            let lower = str_gather_buffer_kind(count, 0, spare, bytes, self.has_missing())?;
+            budget.check_transient(count, lower.bytes(), "column values")?;
+        }
         let kind = self.gather_buffer_kind(rows.clone(), spare, bytes)?;
         let (plan, slot) = crate::MaterializationPlan::single("column values", rows.len(), kind);
         let mut admitted = plan.admit(&mut budget)?;
@@ -261,11 +292,9 @@ impl Column {
         let len = idx.len();
         let has_missing_pos = idx.iter().any(Option::is_none);
         let has_validity = len > 0 && (has_missing_pos || self.has_missing());
-        let validity_spec = if has_validity {
-            crate::ValiditySpec::Bitmap { rows: len }
-        } else {
-            crate::ValiditySpec::None
-        };
+        let layout = |payload| super::selection::storage(self.dtype(), len, has_validity, payload);
+        let mut budget = crate::MemoryBudget::host_default();
+        budget.check_transient(len, layout(0).bytes(), "column values")?;
         let str_payload = match &self.data {
             ColumnData::Str(v, _) => idx
                 .iter()
@@ -273,24 +302,7 @@ impl Column {
                 .sum(),
             _ => 0,
         };
-        let kind = if self.dtype() == DType::Utf8 {
-            crate::BufferKind::StrColumn {
-                rows: len,
-                spare_rows: 0,
-                payload_bytes: str_payload,
-                spare_bytes: 0,
-                validity: validity_spec,
-            }
-        } else {
-            crate::BufferKind::FixedColumn {
-                dtype: self.dtype(),
-                rows: len,
-                spare: 0,
-                validity: validity_spec,
-            }
-        };
-        let mut budget = crate::MemoryBudget::host_default();
-        let (plan, slot) = crate::MaterializationPlan::single("column values", len, kind);
+        let (plan, slot) = crate::MaterializationPlan::single("column values", len, layout(str_payload));
         let mut admitted = plan.admit(&mut budget)?;
         let valid = if has_validity {
             admitted.alloc_validity_from_iter(
@@ -347,6 +359,19 @@ impl Column {
 
 /// Single owner of the `(row_cap, data_cap)` reservation plan shared by string
 /// gather, endpoint reduction, and pre-allocation byte admission.
+pub(super) fn str_gather_buffer_kind(
+    rows: usize, payload_bytes: u128, spare: usize, bytes: usize, masked: bool,
+) -> Result<crate::BufferKind> {
+    let (row_cap, data_cap) = str_gather_capacities(rows, payload_bytes, spare, bytes)?;
+    Ok(crate::BufferKind::StrColumn {
+        rows,
+        spare_rows: row_cap - rows,
+        payload_bytes,
+        spare_bytes: data_cap - payload_bytes,
+        validity: if masked { crate::ValiditySpec::Bitmap { rows } } else { crate::ValiditySpec::None },
+    })
+}
+
 pub(crate) fn str_gather_capacities(
     rows_len: usize,
     size: u128,

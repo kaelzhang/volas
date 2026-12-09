@@ -2,6 +2,14 @@
 use std::cmp::Ordering::{Equal, Greater, Less};
 use volas_core::{CmpOp, Column, DType, VolasError};
 
+use volas_core::column::selection::{Keep, Replacement, Selection};
+
+fn select(source: &Column, condition: &[bool], replacement: Replacement<'_>) -> volas_core::Result<Column> {
+    let values = Column::bool(condition.to_vec());
+    Selection::new(source, Keep::Condition { values: &values, keep_on_true: true }, replacement)?
+        .execute(&mut volas_core::MemoryBudget::host_default())
+}
+
 #[test]
 fn homogeneous_selection_preserves_every_picked_bit() {
     let a = [
@@ -17,26 +25,24 @@ fn homogeneous_selection_preserves_every_picked_bit() {
         f64::from_bits(0xfff8_0000_0000_0001),
     ];
     for cond in [[true; 4], [false; 4], [true, false, false, true]] {
-        let out = Column::f64(a.to_vec())
-            .select(&cond, &Column::f64(b.to_vec()), DType::F64)
+        let out = select(&Column::f64(a.to_vec()), &cond, Replacement::Aligned(&Column::f64(b.to_vec())))
             .unwrap();
         for (i, &x) in out.as_f64().unwrap().iter().enumerate() {
             assert_eq!(x.to_bits(), if cond[i] { a[i] } else { b[i] }.to_bits());
         }
         let a = [0.0f32, -0.0, f32::from_bits(0x7fc0_0024), f32::NEG_INFINITY];
         let b = [-0.0f32, 0.0, f32::INFINITY, f32::from_bits(0xffc0_0001)];
-        let out = Column::f32(a.to_vec())
-            .select(&cond, &Column::f32(b.to_vec()), DType::F32)
+        let out = select(&Column::f32(a.to_vec()), &cond, Replacement::Aligned(&Column::f32(b.to_vec())))
             .unwrap();
         for (i, &x) in out.to_f32_vec().iter().enumerate() {
             assert_eq!(x.to_bits(), if cond[i] { a[i] } else { b[i] }.to_bits());
         }
     }
     let a = Column::f64(vec![]);
-    assert_eq!(a.select(&[], &a, DType::F64).unwrap().len(), 0);
+    assert_eq!(select(&a, &[], Replacement::Aligned(&a)).unwrap().len(), 0);
     // Operand shape wins over condition shape and dtype errors.
     assert!(
-        matches!(a.select(&[true], &Column::str(vec!["x".into()]), DType::F64), Err(VolasError::Shape(s)) if s.contains("operands"))
+        matches!(select(&a, &[true], Replacement::Aligned(&Column::str(vec!["x".into()]))), Err(VolasError::Shape(s)) if s.contains("operands"))
     );
 }
 
@@ -90,7 +96,7 @@ fn floating_comparisons_keep_ieee_and_nullable_order_semantics() {
 }
 
 #[test]
-fn float_casts_normalize_missing_and_keep_signed_zero_and_range_errors() {
+fn float_casts_keep_valid_nan_signed_zero_and_range_errors() {
     let xs = [
         -0.,
         0.,
@@ -105,7 +111,7 @@ fn float_casts_normalize_missing_and_keep_signed_zero_and_range_errors() {
     for (&x, &y) in xs.iter().zip(&out.to_f32_vec()) {
         assert_eq!(
             y.to_bits(),
-            if x.is_nan() { f32::NAN } else { x as f32 }.to_bits()
+            (x as f32).to_bits()
         );
     }
     let xs = [
@@ -119,7 +125,7 @@ fn float_casts_normalize_missing_and_keep_signed_zero_and_range_errors() {
     for (&x, &y) in xs.iter().zip(out.as_f64().unwrap()) {
         assert_eq!(
             y.to_bits(),
-            if x.is_nan() { f64::NAN } else { x as f64 }.to_bits()
+            (x as f64).to_bits()
         );
     }
     let c = Column::f64(vec![f64::NAN, 1e300, -1e300]);
@@ -138,12 +144,12 @@ fn float_casts_normalize_missing_and_keep_signed_zero_and_range_errors() {
         if dtype == DType::F32 {
             assert!(matches!(c.astype(volas_core::CastTarget::DType(dtype)), Err(VolasError::DType(_))));
         } else {
-            assert!(c.astype(volas_core::CastTarget::DType(dtype)).unwrap().get_f64(0).is_nan());
+            assert!(!c.astype(volas_core::CastTarget::DType(dtype)).unwrap().is_valid(0));
         }
         let b = Column::bool_from_options([None, Some(true), Some(false)])
             .astype(volas_core::CastTarget::DType(dtype))
             .unwrap();
-        assert!(b.get_f64(0).is_nan());
+        assert!(!b.is_valid(0));
         assert_eq!((b.get_f64(1), b.get_f64(2)), (1., 0.));
     }
 }

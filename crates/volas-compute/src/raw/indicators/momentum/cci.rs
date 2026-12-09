@@ -124,7 +124,7 @@ fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, origin: usize, st
         let pf = period as f64;
         for i in 0..n {
             let x = tp[i];
-            if !crate::missing::is_nan(x) {
+            if x.is_finite() {
                 if amort.is_none() {
                     sum.add(x);
                 }
@@ -139,7 +139,7 @@ fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, origin: usize, st
             } else if full && !sum.is_exact() {
                 let budget = recovery(live)?;
                 sum = Csum::try_of(
-                    tp[i + 1 - period..=i].iter().copied().filter(|&v| !crate::missing::is_nan(v)), budget,
+                    tp[i + 1 - period..=i].iter().copied().filter(|&v| v.is_finite()), budget,
                 ).map_err(recovery_memory)?;
                 if !sum.is_exact() {
                     let mut a = volas_numeric::window::SlidingSumState::with_budget(budget);
@@ -163,7 +163,7 @@ fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, origin: usize, st
                         cci_exact_window(bars, i + 1 - period..=i, || recovery(live))
                     })?;
                 }
-                if !crate::missing::is_nan(leaving) {
+                if leaving.is_finite() {
                     if amort.is_none() {
                         sum.sub(leaving);
                     }
@@ -250,7 +250,11 @@ fn cci_value_with<E>(
             return Ok(value);
         }
     }
-    let peak = prices.clone().fold(0.0_f64, |peak, price| peak.max(price.abs()));
+    let Some(peak) = prices.clone().try_fold(0.0_f64, |peak, price| {
+        price.is_finite().then(|| peak.max(price.abs()))
+    }) else {
+        return Ok(f64::NAN);
+    };
     if !center.high().is_finite() || !((period as f64) * (peak + center.high().abs())).is_finite() {
         let unit = volas_numeric::window::window_max_exp(prices.clone());
         let center = scaled_center(unit)?;
@@ -298,7 +302,7 @@ pub fn cci_step_in(
     }
     let tp = |j: usize| typical(high, low, close, j);
     let Some(mut slide) = Slide::<1>::from_state(state)
-        .and_then(|slide| slide.counting(Order::AddReadDrop, period, row, |j| !crate::missing::is_nan(tp(j))))
+        .and_then(|slide| slide.counting(Order::AddReadDrop, period, row, |j| tp(j).is_finite()))
     else { return Ok(None); };
     let scratch = std::cell::OnceCell::new();
     let recovery = || {
@@ -372,6 +376,27 @@ fn cci_parts_trusted(num: f64, sum_dev: f64, center: Center, period: usize) -> b
     sum_dev > bound && n * num.abs() > bound
 }
 
+volas_numeric::fma_dispatch! {
+/// Read a complete CCI operand window in chronological order.
+#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
+pub(crate) fn cci_borrowed(
+    period: usize, bar: impl Fn(usize) -> [f64; 3], budget: &SpillBudget,
+) -> Result<f64> {
+    let rows = 0..=period - 1;
+    let tp = |i| typical_checked(bar(i));
+    let prices = rows.clone().map(tp);
+    if prices.clone().any(|price| !price.is_finite()) {
+        return Ok(f64::NAN);
+    }
+    let sum = Csum::try_of(prices.clone(), Some(budget)).map_err(recovery_memory)?;
+    cci_value_with(prices, period, &sum, |unit| {
+        let mut slider = volas_numeric::window::SlidingSumState::with_budget(Some(budget));
+        slider.try_step(period - 1, period, period, &tp).map_err(recovery_memory)?;
+        slider.try_scaled_center_at(unit, period as f64).map_err(recovery_memory)
+    }, || cci_exact_window_with(&bar, rows, || Ok(Some(budget))))
+}
+}
+
 /// Exact CCI over one finite window without rounding `(h + l + c) / 3` or its window mean.
 /// Uses `Δ_j = n·(H_j + L_j + C_j) - Σ_k (H_k + L_k + C_k)` and evaluates
 /// `(n · Δ_last) / (0.015 · Σ_j |Δ_j|)` in exact expansions.
@@ -381,26 +406,29 @@ fn cci_exact_window<'a>(
     [high, low, close]: [&[f64]; 3], rows: std::ops::RangeInclusive<usize>,
     budget: impl FnOnce() -> Result<Option<&'a SpillBudget>>,
 ) -> Result<f64> {
-    if rows.clone().any(|j| crate::missing::any_of(&[high[j], low[j], close[j]])) {
+    cci_exact_window_with(|j| [high[j], low[j], close[j]], rows, budget)
+}
+
+fn cci_exact_window_with<'a>(
+    bar: impl Fn(usize) -> [f64; 3], rows: std::ops::RangeInclusive<usize>,
+    budget: impl FnOnce() -> Result<Option<&'a SpillBudget>>,
+) -> Result<f64> {
+    if rows.clone().any(|j| bar(j).iter().any(|value| !value.is_finite())) {
         return Ok(f64::NAN);
     }
-    let last = *rows.end();
-    if rows.clone().all(|j| high[j] == high[last] && low[j] == low[last] && close[j] == close[last]) {
-        return Ok(0.0);
-    }
-    cci_exact_deviation([high, low, close], rows, budget()?).map_err(recovery_memory)
+    let last = bar(*rows.end());
+    if rows.clone().all(|j| bar(j) == last) { return Ok(0.0); }
+    cci_exact_deviation(bar, rows, budget()?).map_err(recovery_memory)
 }
 
 fn cci_exact_deviation(
-    [high, low, close]: [&[f64]; 3], rows: std::ops::RangeInclusive<usize>, budget: Option<&SpillBudget>,
+    bar: impl Fn(usize) -> [f64; 3], rows: std::ops::RangeInclusive<usize>, budget: Option<&SpillBudget>,
 ) -> std::result::Result<f64, SpillExhausted> {
     let last = *rows.end();
     let pf = rows.clone().count() as f64;
     let mut total = WideExpansion::with_budget(budget);
     for j in rows.clone() {
-        total.try_add_f64(high[j])?;
-        total.try_add_f64(low[j])?;
-        total.try_add_f64(close[j])?;
+        for value in bar(j) { total.try_add_f64(value)?; }
     }
     let mut neg_total = WideExpansion::with_budget(budget);
     neg_total.try_add_signed_sum(&total, -1.0)?;
@@ -410,9 +438,7 @@ fn cci_exact_deviation(
     let p_wide = Wide::of(pf);
     for j in rows {
         let mut dev = neg_total.try_clone()?;
-        dev.try_add_float_product(p_wide, Wide::of(high[j]))?;
-        dev.try_add_float_product(p_wide, Wide::of(low[j]))?;
-        dev.try_add_float_product(p_wide, Wide::of(close[j]))?;
+        for value in bar(j) { dev.try_add_float_product(p_wide, Wide::of(value))?; }
         let sign = if dev.is_negative() { -1.0 } else { 1.0 };
         sum_dev.try_add_signed_sum(&dev, sign)?;
         if j == last {

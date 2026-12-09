@@ -180,9 +180,10 @@ def test_an_index_of_the_wrong_length_and_dtype_names_its_dtype():
      "cannot cast a datetime column to int32 (epoch nanoseconds do not fit); use astype('int64') for the exact epoch nanoseconds"),
     ({'t': np.array([0], 'datetime64[ns]')}, 'bool', 'cannot cast a datetime64[ns] column to bool'),
     ({'s': np.array(['x'])}, 'bool', 'cannot cast a str column to bool'),
-    ({'i': np.array([0], 'i4')}, 'datetime64[s]', 'cannot read a int32 column as an epoch timestamp (need int64 / float64)'),
-    ({'f': np.array([0.0], 'f4')}, 'datetime64[ms]', 'cannot read a float32 column as an epoch timestamp (need int64 / float64)'),
-    ({'b': np.array([True])}, 'datetime64[ns]', 'cannot read a bool column as an epoch timestamp (need int64 / float64)'),
+    ({'i': np.array([0], 'i4')}, 'datetime64[s]', 'cannot read a int32 column as an epoch timestamp (need int64)'),
+    ({'f': np.array([0.0], 'f4')}, 'datetime64[ms]', 'cannot read a float32 column as an epoch timestamp (need int64)'),
+    ({'b': np.array([True])}, 'datetime64[ns]', 'cannot read a bool column as an epoch timestamp (need int64)'),
+    ({'f': np.array([1.5], 'f8')}, 'datetime64[ms]', 'cannot read a float64 column as an epoch timestamp (need int64)'),
     # the second column's dtype refuses before the first column is read
     ({'u': np.array([2**63], 'u8'), 't': np.array([0], 'datetime64[ns]')}, 'float64', FLOAT_CAST),
 ])
@@ -203,7 +204,7 @@ def test_a_frame_cast_refuses_by_dtype_before_casting_any_column():
 @pytest.mark.parametrize('values, dtype, want', [
     # every accepted dtype-level combination still converts by value
     (np.array([1, 2], 'i8'), 'datetime64[s]', [1_000_000_000, 2_000_000_000]),
-    (np.array([1.5], 'f8'), 'datetime64[ms]', [1_000_000]),
+    (np.array([1], 'i8'), 'datetime64[ms]', [1_000_000]),
     (np.array(['1970-01-01T00:00:01']), 'datetime64[ns]', [1_000_000_000]),
     (np.array([5], 'datetime64[ns]'), 'datetime64[s]', [5]),
     (np.array([5], 'datetime64[ns]'), 'int64', [5]),
@@ -211,6 +212,10 @@ def test_a_frame_cast_refuses_by_dtype_before_casting_any_column():
 def test_casts_the_dtype_accepts_still_convert(values, dtype, want):
     got = volas.DataFrame({'x': values}, dtype=dtype)['x'].to_numpy()
     assert got.view('int64').tolist() == want
+
+
+def test_floating_epoch_milliseconds_use_explicit_datetime_ingestion():
+    assert volas.to_datetime(np.array([1.5], 'f8'), unit='ms')[0].value == 1_500_000
 
 
 def test_casting_to_the_same_dtype_or_a_column_with_no_known_dtype_is_unchanged():

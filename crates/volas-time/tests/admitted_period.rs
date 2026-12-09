@@ -15,7 +15,7 @@ fn admitted_push_and_correction_match_the_raw_period() {
     assert!(aggregate.prefix(false).is_some());
     assert!(aggregate.prefix(true).is_none());
     assert_eq!(open.select(&["volume".into()]).unwrap().bars().width(), 1);
-    let layout = FoldLayout::new(&target, |_| CombineOp::Sum).unwrap();
+    let layout = FoldLayout::new(&target, |_| CombineOp::Sum, Default::default()).unwrap();
     for (t, value, resent) in [(MIN, 2., false), (MIN, 4., true), (2*MIN, 8., false)] {
         let rows = bar(t, value);
         let admitted = layout.admit(&target, &rows).unwrap();
@@ -24,8 +24,7 @@ fn admitted_push_and_correction_match_the_raw_period() {
         assert_eq!(timed.key(), 0);
         let push = open.check_timed(&timed).unwrap();
         assert_eq!(push.replaces(), resent);
-        aggregate.refold_bar(&mut target, &push).unwrap();
-        push.land().unwrap();
+        aggregate.fold_bar(&mut target, push).unwrap();
         assert!(target.equals(aggregate.current()));
         assert!(aggregate.prefix(true).is_some());
     }
@@ -39,32 +38,31 @@ fn first_correction_and_invalid_time_or_spec_preserve_checkpoints() {
     let spec = AggSpec::ohlcv();
     let mut aggregate = PeriodAggregate::new(&open, &spec, TimeFrame::Min5, &Tz::Utc).unwrap();
     let mut target = aggregate.current().clone();
-    let layout = FoldLayout::new(&target, |_| CombineOp::Sum).unwrap();
+    let layout = FoldLayout::new(&target, |_| CombineOp::Sum, Default::default()).unwrap();
     let rows = bar(0, 4.);
     let admitted = layout.admit(&target, &rows).unwrap();
     let proof = admitted.bar(0).unwrap();
     let timed = TimedBar::new(&proof, TimeFrame::Min5, &Tz::Utc).unwrap();
     let push = open.check_timed(&timed).unwrap();
     assert!(push.replaces());
-    aggregate.refold_bar(&mut target, &push).unwrap();
-    push.land().unwrap();
+    aggregate.fold_bar(&mut target, push).unwrap();
     open.push_bar(&proof).unwrap();
     assert_eq!(target.columns()[0].get_f64(0), 4.);
     let wrong_grid = TimedBar::new(&proof, TimeFrame::Min1, &Tz::Utc).unwrap();
-    assert!(aggregate.push_bar(&open.check_timed(&wrong_grid).unwrap()).is_err());
+    assert!(aggregate.push_bar(open.check_timed(&wrong_grid).unwrap()).is_err());
     let late = bar(5*MIN, 6.);
     let admitted = layout.admit(&target, &late).unwrap();
     let proof = admitted.bar(0).unwrap();
     let timed = TimedBar::new(&proof, TimeFrame::Min5, &Tz::Utc).unwrap();
-    assert!(aggregate.push_bar(&open.check_timed(&timed).unwrap()).is_err());
+    assert!(aggregate.push_bar(open.check_timed(&timed).unwrap()).is_err());
     assert_eq!(aggregate.current().columns()[0].get_f64(0), 4.);
-    let wrong_layout = FoldLayout::new(&target, |_| CombineOp::Replace).unwrap();
+    let wrong_layout = FoldLayout::new(&target, |_| CombineOp::Replace, Default::default()).unwrap();
     let admitted = wrong_layout.admit(&target, &rows).unwrap();
     let proof = admitted.bar(0).unwrap();
     let timed = TimedBar::new(&proof, TimeFrame::Min5, &Tz::Utc).unwrap();
-    assert!(aggregate.push_bar(&open.check_timed(&timed).unwrap()).is_err());
+    assert!(aggregate.push_bar(open.check_timed(&timed).unwrap()).is_err());
     let ranged = DataFrame::new(vec!["volume".into()], vec![Column::f64(vec![1.])], None).unwrap();
-    let ranged_layout = FoldLayout::new(&ranged, |_| CombineOp::Sum).unwrap();
+    let ranged_layout = FoldLayout::new(&ranged, |_| CombineOp::Sum, Default::default()).unwrap();
     let admitted = ranged_layout.admit(&ranged, &ranged).unwrap();
     let proof = admitted.bar(0).unwrap();
     assert!(TimedBar::new(&proof, TimeFrame::Min5, &Tz::Utc).is_err());
@@ -85,7 +83,7 @@ fn rollover_consumes_the_existing_bar_and_grid_admissions() {
     let open = OpenPeriod::new(seed).unwrap();
     let mut aggregate = PeriodAggregate::new(&open, &AggSpec::ohlcv(), TimeFrame::Min5, &Tz::Utc).unwrap();
     let mut target = aggregate.current().clone();
-    let layout = FoldLayout::new(&target, |_| CombineOp::Sum).unwrap();
+    let layout = FoldLayout::new(&target, |_| CombineOp::Sum, Default::default()).unwrap();
     let rows = bar(5*MIN, f64::INFINITY);
     let admitted = layout.admit(&target, &rows).unwrap();
     let proof = admitted.bar(0).unwrap();
@@ -94,8 +92,8 @@ fn rollover_consumes_the_existing_bar_and_grid_admissions() {
     assert!(aggregate.restart_bar(&mut target, &wrong).is_err());
     aggregate.restart_bar(&mut target, &timed).unwrap();
     assert_eq!(target.height(), 2);
-    assert!(target.columns()[0].get_f64(1).is_nan());
-    assert!(aggregate.current().columns()[0].get_f64(0).is_nan());
+    assert_eq!(target.columns()[0].get_f64(1), f64::INFINITY);
+    assert_eq!(aggregate.current().columns()[0].get_f64(0), f64::INFINITY);
     assert!(aggregate.restart_bar(&mut target, &timed).is_err());
     assert!(proof.reduced(Index::positional(0).unwrap()).is_err());
 }
@@ -113,7 +111,7 @@ fn rollover_rejects_schema_changes_before_touching_either_frame() {
         let mut aggregate = PeriodAggregate::new(&open, &AggSpec::ohlcv(), TimeFrame::Min5, &Tz::Utc).unwrap();
         let mut target = DataFrame::new(names.clone(), columns.clone(), Some((**seed.index()).clone())).unwrap();
         let source = DataFrame::new(names, columns, Some((**rows.index()).clone())).unwrap();
-        let layout = FoldLayout::new(&target, |_| CombineOp::Sum).unwrap();
+        let layout = FoldLayout::new(&target, |_| CombineOp::Sum, Default::default()).unwrap();
         let admitted = layout.admit(&target, &source).unwrap();
         let proof = admitted.bar(0).unwrap();
         let timed = TimedBar::new(&proof, TimeFrame::Min5, &Tz::Utc).unwrap();
@@ -146,7 +144,7 @@ fn named_bar(t: i64, name: Option<&str>) -> DataFrame {
 fn starting_a_period_uses_the_destination_index_name() {
     let mut target = named_bar(0, Some("target"));
     let rows = named_bar(5 * MIN, None);
-    let layout = FoldLayout::new(&target, |_| CombineOp::Sum).unwrap();
+    let layout = FoldLayout::new(&target, |_| CombineOp::Sum, Default::default()).unwrap();
     let admitted = layout.admit(&target, &rows).unwrap();
     let proof = admitted.bar(0).unwrap();
     let timed = TimedBar::new(&proof, TimeFrame::Min5, &Tz::Utc).unwrap();
@@ -162,7 +160,7 @@ fn restarting_with_an_admitted_bar_retains_the_aggregates_index_name() {
     let open = OpenPeriod::new(named_bar(0, Some("aggregate"))).unwrap();
     let mut aggregate = PeriodAggregate::new(&open, &spec, TimeFrame::Min5, &Tz::Utc).unwrap();
     let rows = named_bar(5 * MIN, None);
-    let layout = FoldLayout::new(&target, |_| CombineOp::Sum).unwrap();
+    let layout = FoldLayout::new(&target, |_| CombineOp::Sum, Default::default()).unwrap();
     let admitted = layout.admit(&target, &rows).unwrap();
     let proof = admitted.bar(0).unwrap();
     let timed = TimedBar::new(&proof, TimeFrame::Min5, &Tz::Utc).unwrap();

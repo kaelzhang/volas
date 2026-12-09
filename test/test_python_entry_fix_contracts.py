@@ -8,18 +8,25 @@ import pytest
 from volas import DataFrame
 
 
+def export_text(df, entry, dtype, fill):
+    if entry == 'frame':
+        return df.to_numpy(dtype=dtype, na_value=fill)
+    if entry == 'series':
+        return df['x'].to_numpy(dtype=dtype, na_value=fill)
+    return df.exec('x', dtype=dtype, na_value=fill)
+
+
 @pytest.mark.parametrize('entry', ['frame', 'series', 'exec'])
 @pytest.mark.parametrize('dtype', ['U', 'str', 'S', 'U0', 'S0'])
 @pytest.mark.parametrize('values, fill', [([1, None], 0.5), (['a', None], 'missing'),
                                          ([None, 'longer valid'], 'NA'), ([None, None], 'missing')])
 def test_unsized_text_export_sizes_valid_values_and_fill(entry, dtype, values, fill):
     df = DataFrame({'x': values})
-    if entry == 'frame':
-        got = df.to_numpy(dtype=dtype, na_value=fill)
-    elif entry == 'series':
-        got = df['x'].to_numpy(dtype=dtype, na_value=fill)
-    else:
-        got = df.exec('x', dtype=dtype, na_value=fill)
+    if not isinstance(fill, str) or dtype.startswith('S'):
+        with pytest.raises(OverflowError, match='na_value is not exactly representable'):
+            export_text(df, entry, dtype, fill)
+    fill = str(fill)
+    got = export_text(df, entry, dtype, fill.encode('ascii') if dtype.startswith('S') else fill)
     expected = np.array([str(fill) if v is None else str(v) for v in values], dtype=dtype)
     source = df['x'].dtype
     resolved = np.empty(0, dtype='object' if source == 'str' else source).astype(dtype).dtype
@@ -34,10 +41,14 @@ def test_unsized_text_export_sizes_valid_values_and_fill(entry, dtype, values, f
 @pytest.mark.parametrize('dtype', ['U2', 'S2'])
 def test_fixed_width_text_export_keeps_requested_width(entry, dtype):
     df = DataFrame({'x': ['abcd', None]})
-    got = (df.to_numpy(dtype=dtype, na_value='missing') if entry == 'frame' else
-           df['x'].to_numpy(dtype=dtype, na_value='missing') if entry == 'series' else
-           df.exec('x', dtype=dtype, na_value='missing'))
-    expected = np.array(['abcd', 'missing'], dtype=dtype)
+    fill = b'na' if dtype.startswith('S') else 'na'
+    with pytest.raises(OverflowError, match='a value does not fit'):
+        export_text(df, entry, dtype, fill)
+    df = DataFrame({'x': ['ab', None]})
+    with pytest.raises(OverflowError, match='na_value is not exactly representable'):
+        export_text(df, entry, dtype, b'missing' if dtype.startswith('S') else 'missing')
+    got = export_text(df, entry, dtype, fill)
+    expected = np.array(['ab', 'na'], dtype=dtype)
     np.testing.assert_array_equal(got.reshape(-1), expected)
     assert got.dtype == expected.dtype
 
@@ -97,7 +108,7 @@ def test_series_atomicity_regressions_detect_target_corruption(monkeypatch, find
     def corrupt(target, mask, entry, write=False):
         series = target['x'] if isinstance(target, DataFrame) else target
         series[0] = 99
-        raise ValueError('different indexes' if finding == 'alignment' else 'unknown signal')
+        raise ValueError('different indexes' if finding == 'alignment' else 'boolean assignment mask contains volas.NA')
 
     monkeypatch.setattr(cases, 'select', corrupt)
     with pytest.raises(AssertionError):
@@ -146,9 +157,11 @@ def test_filled_object_export_never_builds_cells_for_filled_slots(entry, source)
             frame = DataFrame({{'x': np.zeros(length, dtype='int64')}})
             frame['x'] = frame['x'].where(frame['x'] != 0)
             assert frame['x'].isna().all()
+        elif source == 'float64':
+            values = np.ma.array(np.full(length, np.nan, dtype=source), mask=np.ones(length, dtype=bool))
+            frame = DataFrame({{'x': values}})
         else:
-            missing = np.nan if source == 'float64' else np.datetime64('NaT')
-            frame = DataFrame({{'x': np.full(length, missing, dtype=source)}})
+            frame = DataFrame({{'x': np.full(length, np.datetime64('NaT'), dtype=source)}})
         obj = frame if {entry!r} == 'frame' else frame['x']
         obj.iloc[0:2].to_numpy(dtype='object', na_value=0)
         gc.collect()

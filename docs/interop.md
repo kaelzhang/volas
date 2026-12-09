@@ -13,8 +13,8 @@ from volas import DataFrame
 
 df = DataFrame.from_pandas(pandas_df)  # numeric / bool / str / datetime native; a (tz-aware) DatetimeIndex round-trips;
                                    # a nullable Int64 / boolean / string column reads back as int / bool / str + volas.NA
-pdf = df.to_pandas()                              # nullable arrays with independent masks
-pdf_numpy = df.to_pandas(dtype_backend='numpy')    # NumPy floating columns merge NA and NaN
+pdf = df.to_pandas()                              # Int64 and boolean keep pd.NA
+pdf_numpy = df.to_pandas(dtype_backend='numpy')    # nullable int exports as float64 with NaN
 pdf_arrow = df.to_pandas(dtype_backend='pyarrow')  # Arrow-backed columns preserve validity
 df.to_csv('out.csv', index=True)   # subset of pandas to_csv; returns a str if path=None
 ```
@@ -375,6 +375,18 @@ frame uses typed object cells. A bare export of nullable integer or bool data
 raises `TypeError`. For example, an integer export can supply a fill with
 `to_numpy(dtype="int64", na_value=0)`; an object export can keep `volas.NA`.
 An ordinary floating array represents both NA and valid NaN as NaN.
+
+A bare text export uses object dtype and preserves `volas.NA`.
+
+```py
+from volas import DataFrame, NA
+
+frame = DataFrame({'text': ['a', None], 'integer': [1, None]})
+text, integer = frame['text'], frame['integer']
+assert text.to_numpy()[1] is NA
+assert text.to_numpy(dtype='object')[1] is NA
+assert integer.to_numpy(dtype='object')[1] is NA
+```
 
 Explicit dtype conversion reads valid values in their native representation and
 checks that the target admits them. A dtype without a missing representation

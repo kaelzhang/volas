@@ -83,9 +83,10 @@ def test_declared_window_chain_keeps_exact_history_across_large_appends(
 
     def assert_matches_full_history(end):
         actual = np.asarray(w[d], dtype=np.float64)
-        expected = np.asarray(frame(0, end).exec(d, dtype='float64'))
+        full = frame(0, end)
+        expected = np.asarray(full.exec(d, dtype='float64'))
         np.testing.assert_array_equal(actual.view(np.uint64), expected[-window:].view(np.uint64))
-        assert w.ready == np.isfinite(expected[:end - window + 1]).any()
+        assert w.ready == full[d].iloc[:end - window + 1].notna().any()
 
     w = DataFrame(frame(0, 300), window=window, max_lookback=[d])
     w.append(frame(300, 550))

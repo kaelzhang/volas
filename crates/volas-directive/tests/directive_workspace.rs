@@ -77,9 +77,8 @@ fn frame(rows: usize, converted: bool, missing: Option<usize>) -> DataFrame {
         if converted {
             Column::i64_from_options(values.enumerate().map(|(i, value)| (Some(i) != missing).then_some(value)))
         } else {
-            Column::f64(values.enumerate().map(|(i, value)| {
-                if Some(i) == missing { f64::NAN } else { value as f64 }
-            }).collect())
+            let valid = volas_core::Validity::from_valid_iter(rows, (0..rows).map(|i| Some(i) != missing)).unwrap();
+            Column::f64_with(values.map(|value| value as f64).collect(), valid).unwrap()
         }
     };
     DataFrame::new(
@@ -135,7 +134,7 @@ fn borrowed_operands_do_not_consume_owned_storage() {
     let node = parse("willr:14").unwrap();
     let borrowed = stateless_ceiling(&input, &node);
     let converted = stateless_ceiling(&typed, &node);
-    assert_eq!(converted - borrowed, 3 * rows as u64 * size_of::<f64>() as u64);
+    assert_eq!(converted, borrowed, "the typed Williams %R kernel reads both input dtypes without whole-column copies");
     for data in [frame(0, false, None), frame(rows, false, Some(23)), frame(rows, true, Some(23))] {
         let node = parse("ema:9@(close+1)").unwrap();
         let owned = execute(&data, &node, Default::default()).unwrap();
@@ -152,26 +151,33 @@ fn window_directives_use_admitted_scratch() {
     const PERIOD: usize = 37;
     let rows = 16_384;
     let input = frame(rows, false, Some(40));
-    let close = input.column("close").unwrap().as_f64().unwrap();
-    for (expr, metric, reference) in [
-        ("median:37", Median, window::median(close, PERIOD, PERIOD).unwrap()),
-        ("quantile:37,0.4", Quantile { q: 0.4, interpolation: "linear" }, window::quantile(close, PERIOD, PERIOD, 0.4, "linear").unwrap()),
-        ("rank:37", Rank { method: "max", ascending: true, pct: true }, window::rank(close, PERIOD, PERIOD, "max", true, true).unwrap()),
-        ("skew:37", Skew, window::skew(close, PERIOD, PERIOD).unwrap()),
-        ("kurt:37", Kurt, window::kurt(close, PERIOD, PERIOD).unwrap()),
-        ("sem:37", Sem(1), window::sem(close, PERIOD, PERIOD, 1).unwrap()),
-        ("dev:37", Dev, window::dev(close, PERIOD, PERIOD).unwrap()),
-        ("mode:37", Mode, window::mode(close, PERIOD, PERIOD).unwrap()),
+    let source = input.column("close").unwrap();
+    let close = source.as_f64().unwrap();
+    for (expr, metric) in [
+        ("median:37", Median),
+        ("quantile:37,0.4", Quantile { q: 0.4, interpolation: "linear" }),
+        ("rank:37", Rank { method: "max", ascending: true, pct: true }),
+        ("skew:37", Skew),
+        ("kurt:37", Kurt),
+        ("sem:37", Sem(1)),
+        ("dev:37", Dev),
+        ("mode:37", Mode),
     ] {
+        let request = window::WindowRequest::Trailing {
+            window: PERIOD, min_periods: PERIOD, center: false, metric,
+            options: volas_core::ReductionOptions { min_count: PERIOD, ..Default::default() },
+        };
         let name = expr.split_once(':').unwrap().0;
         assert!(COMMANDS.contains(&name));
         let node = parse(expr).unwrap();
-        let working = metric.plan_f64(close, PERIOD, PERIOD).unwrap();
-        let guessed = working.retained_bytes() as u64;
-        let actual = working.peak_bytes() as u64;
+        let output_only = window::WindowRequest::Trailing {
+            window: PERIOD, min_periods: PERIOD, center: false, metric: window::WindowMetric::Count,
+            options: volas_core::ReductionOptions { min_count: PERIOD, ..Default::default() },
+        };
+        let guessed = output_only.peak_bytes(source, None).unwrap() as u64;
+        let actual = request.peak_bytes(source, None).unwrap() as u64;
         if matches!(metric, Sem(_)) {
-            // Ordinary SEM uses a stack state. Its spill is admitted only if
-            // the input actually needs recovery.
+            // Ordinary SEM needs no workspace beyond the fixed-width output.
             assert_eq!(actual, guessed, "{expr}");
         } else {
             assert!(actual > guessed + 1, "{expr}");
@@ -181,23 +187,19 @@ fn window_directives_use_admitted_scratch() {
         assert!(matches!(refused, Err(VolasError::Memory(_))), "{expr}");
         assert!(measurement.largest < guessed as usize, "{expr}: refusal must precede the output allocation");
         let result = run_with_cap(&input, &node, actual).unwrap();
+        let direct = request.run(source, None, &mut MemoryBudget::with_cap(Some(actual))).unwrap();
+        assert!(result.equals(&direct), "{expr}");
         let got = result.as_f64().unwrap();
-        assert_values(got, &reference, expr);
-        let mut layout = volas_core::MaterializationPlan::new("window operands", close.len());
-        let slot = layout.push_workspace(0, u128::from(actual));
-        let mut admitted = layout.admit(&mut MemoryBudget::with_cap(Some(actual))).unwrap();
-        let workspace = admitted.workspace(slot).unwrap();
-        admitted.finish();
-        let direct = working.run(close, &workspace, 0).unwrap();
-        assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), direct.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{expr}");
+        assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            direct.as_f64().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{expr}");
         let (short, heap) = measure(|| run_with_cap(&input, &node, actual - 1));
         assert!(matches!(short, Err(VolasError::Memory(_))), "{expr}");
         assert!(heap.largest < guessed as usize, "{expr}");
-        assert!(got[..PERIOD - 1].iter().chain(&got[40..40 + PERIOD]).all(|x| x.is_nan()));
+        assert!((0..PERIOD - 1).chain(40..40 + PERIOD).all(|row| !result.is_valid(row)));
 
         let derived = parse(&format!("{expr}@(close+1)")).unwrap();
         let values = close.iter().map(|value| value + 1.0).collect();
-        let shifted = DataFrame::new(vec!["close".into()], vec![Column::f64(values)], None).unwrap();
+        let shifted = DataFrame::new(vec!["close".into()], vec![Column::f64_with(values, source.validity().clone()).unwrap()], None).unwrap();
         let expected = execute(&shifted, &node, Default::default()).unwrap();
         let computed = execute(&input, &derived, Default::default()).unwrap();
         assert_values(computed.as_f64().unwrap(), expected.as_f64().unwrap(), expr);
@@ -245,7 +247,7 @@ fn kernel_working_sets_bound_the_real_peak() {
         assert_values(values.as_f64().unwrap(), expected.as_f64().unwrap(), expression);
         let mark = &marks[0];
         let from = mark.at + 1;
-        let (tail, _) = execute_resume(&data, &node, mark.state.as_deref().unwrap(), from, rows, 0).unwrap().unwrap();
+        let (tail, _) = execute_resume(&data, &node, mark, from..rows, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
         assert_values(tail.as_f64().unwrap(), &expected.as_f64().unwrap()[from..], expression);
     }
 }
@@ -280,8 +282,7 @@ fn complete_short_k_checkpoints_have_measured_bounds() {
             assert!(ceiling as u128 * 10 <= heap.peak as u128 * 11, "{expr}: measured {}, planned {ceiling}", heap.peak);
             for point in points.iter().take(2) {
                 let begin = point.at + 1;
-                let state = point.state.as_deref().unwrap();
-                let (tail, _) = execute_resume(&data, &node, state, begin, rows, 0).unwrap().unwrap();
+                let (tail, _) = execute_resume(&data, &node, point, begin..rows, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
                 assert_values(tail.as_f64().unwrap(), &expected.as_f64().unwrap()[begin..], expr);
             }
         }
@@ -294,12 +295,7 @@ fn nonrecursive_capture_honors_uniform_width() {
     use volas_core::materialization::MaterializationPlan;
 
     let data = frame(4096, false, None);
-    let sma_words = volas_compute::raw::indicators::MaStage::new(20, 0).unwrap().state_len();
-    for (expression, kernel_words) in [
-        ("sum:20", sma_words), ("ma:20", sma_words),
-        ("vr:14", volas_compute::raw::indicators::VR_STATE_WORDS),
-        ("cci:14", volas_compute::raw::indicators::CCI_STATE_WORDS),
-    ] {
+    for expression in ["sum:20", "ma:20", "vr:14", "cci:14"] {
         let node = parse(expression).unwrap();
         let peak = u64::try_from(DirectiveExecPlan::checkpoint_capture_peak(&data, &node)).unwrap();
         let mut short = MemoryBudget::with_cap(Some(peak - size_of::<f64>() as u64));
@@ -309,13 +305,19 @@ fn nonrecursive_capture_honors_uniform_width() {
         assert!(heap.largest < data.height() * size_of::<f64>(), "{expression}");
         let mut exact = MemoryBudget::with_cap(Some(peak));
         let (values, after, before, points) = execute_with_states_and_anchors_in(&data, &node, Default::default(), &mut exact).unwrap();
-        let values = values.as_f64().unwrap();
-        assert!(values[0].is_nan() && values.last().unwrap().is_finite(), "{expression}");
+        let last = values.len() - 1;
+        assert!(!values.is_valid(0) && values.is_valid(last) && values.get_f64(last).is_finite(), "{expression}");
         assert!(points.len() >= 2, "{expression}");
-        for words in after.into_iter().chain(before).map(|words| words[0]).chain(
-            points.iter().map(|point| point.state.as_ref().unwrap()[0]),
+        let after = after.expect("fixed-width terminal state");
+        let before = before.expect("fixed-width previous state");
+        let width = after.len();
+        for (end, words) in [(data.height(), &*after), (data.height() - 1, &*before)].into_iter().chain(
+            points.iter().map(|point| (point.at + 1, point.state.as_deref().unwrap())),
         ) {
-            assert_eq!(words, kernel_words as f64, "{expression}");
+            let expected = volas_directive::exec::initial_state(&data, &node, end, Default::default()).unwrap().unwrap();
+            assert_eq!(words.len(), width, "{expression} at {end}");
+            assert!(words.iter().map(|word| word.to_bits()).eq(expected.iter().map(|word| word.to_bits())),
+                "{expression} at {end}");
         }
     }
 

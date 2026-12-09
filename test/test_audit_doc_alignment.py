@@ -59,10 +59,13 @@ def test_documented_na_model_claims():
     s = volas.DataFrame({"qty": [1, None, 3]})["qty"]
     assert s.dtype == "int64"
     assert s.to_list() == [1, volas.NA, 3]
-    # "a float hole stays np.nan" (README) — the dtype-specific NA surface.
+    # Float cells expose NA and valid NaN independently.
     import math
-    f = volas.DataFrame({"x": [1.0, None, 3.0]})["x"]
-    assert math.isnan(f.to_list()[1])
+    f = volas.DataFrame({"x": [1.0, None, float("nan"), 3.0]})["x"]
+    assert f.to_list()[1] is volas.NA
+    assert math.isnan(f.to_list()[2])
+    assert f.notna().to_list() == [True, False, True, True]
+    assert math.isnan(f.to_numpy()[1])
     # "the +1 survives" where pandas (2**53+1 -> float) loses it.
     big = volas.DataFrame({"x": [2 ** 53 + 1, None]})["x"]
     assert big.to_list()[0] == 2 ** 53 + 1
@@ -82,7 +85,9 @@ def test_remove_candidates_doc_state():
     references to them."""
     text = _doc_text()
     assert "tf.unify" not in text and ".unify(" not in text, "dangling unify doc reference"
-    assert ".tolist(" not in text, "dangling tolist doc reference"
+    # NumPy arrays and masks have their own tolist method.
+    native_calls = r"\.(?:to_numpy\([^()\n]*\)|to_masked_array\(\)\.mask)\.tolist\("
+    assert ".tolist(" not in re.sub(native_calls, "", text), "dangling tolist doc reference"
 
 
 def test_talib_parity_table_rows_have_a_talib_original():
@@ -143,10 +148,10 @@ def test_chinese_readme_describes_naive_and_aware_datetime_labels():
 
 
 def test_chinese_readme_explains_missing_directive_booleans():
-    df = volas.DataFrame({"close": [float("nan"), 1.0]})
-    assert df["close > 0"].to_list() == [volas.NA, True]
-    assert df["(close > 0) & 0"].to_list() == [False, False]
-    assert df["(close > 0) | 1"].to_list() == [True, True]
+    df = volas.DataFrame({"close": [None, float("nan"), 1.0]})
+    assert df["close > 0"].to_list() == [volas.NA, False, True]
+    assert df["(close > 0) & 0"].to_list() == [False, False, False]
+    assert df["(close > 0) | 1"].to_list() == [True, True, True]
     readme = (_REPO / "README.zh-CN.md").read_text()
     operators = readme.split("\n#### 运算符\n", 1)[1].split("\n## ", 1)[0]
     assert "`volas.NA`" in operators and "Kleene" in operators
@@ -170,8 +175,9 @@ def test_csv_signature_documents_the_runtime_delimiter_position(page):
 ])
 def test_arrow_import_signatures_show_copy_and_max_bytes_as_keyword_only(page, cls):
     parameters = signature(cls.from_arrow).parameters
-    assert parameters["copy"].kind == parameters["max_bytes"].kind == Parameter.KEYWORD_ONLY
-    assert re.search(rf"{cls.__name__}\.from_arrow\([^()\n]+, \*, copy=False, max_bytes=None\)", (_REPO / page).read_text())
+    assert all(parameters[name].kind == Parameter.KEYWORD_ONLY for name in ("copy", "max_bytes", "nan_to_na"))
+    assert re.search(rf"{cls.__name__}\.from_arrow\([^()\n]+, \*, copy=False, max_bytes=None, nan_to_na=None\)",
+                     (_REPO / page).read_text())
 
 
 def test_migration_names_the_rust_statistics_owner():

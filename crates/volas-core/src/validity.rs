@@ -1,22 +1,20 @@
 //! Validity for every column dtype. A fully present column requires no bitmap.
-//! A nullable column uses one bit per cell, with set bits marking present values.
+//! A nullable column uses a packed mask or an inline missing-prefix range.
 //! Float NaN and infinity are values. Only the validity mask marks a cell missing.
 //!
 //! A mask is a **view**, under the same rule as the values it masks
 //! (`buffer/shared.rs`): a clone is a snapshot of the bits it was taken with, and
-//! the live mask appends past every snapshot in the same storage. Bits are packed
-//! 64 to a word, so the rule is kept per word: every word but the last is full and
-//! lives in a shared [`Buffer<u64>`] — a word a snapshot can read is never written
-//! (a cell write there copies first, as for any value row) — and the last, partly
-//! filled word is the one word both a snapshot and the next append touch, so each
-//! view holds its own copy of it by value. A [`Validity`] keeps that small header
-//! (the last word and the counts) behind an `Arc`, so a clone is a pointer bump; a
-//! write through a header another view shares copies the header — the one shared
-//! word, O(1) — and never the full words.
+//! the live mask appends past every snapshot in the same storage. Materialized
+//! masks keep all words in a shared [`Buffer<u64>`], so exports can borrow them.
+//! Growing masks keep the last word in the view's header so an append or forming
+//! row write only copies a word when snapshots are held. Writes to a buffer word
+//! a snapshot or export can read copy the buffer first.
 
 use std::sync::{Arc, OnceLock, atomic::{AtomicU64, Ordering}};
 use crate::buffer::Buffer;
 use crate::error::{Result, VolasError};
+
+mod selection;
 
 /// A packed validity mask: 1 bit per element, **set = present (valid)**, clear =
 /// missing (`volas.NA`). Bits are stored LSB-first in `u64` words; bits beyond
@@ -33,10 +31,9 @@ use crate::error::{Result, VolasError};
 /// ```
 #[derive(Clone, Debug)]
 pub struct Bitmap {
-    /// Every word but the last (`words_for(len) - 1` of them, none when empty): full
-    /// words, shared by every view of this mask.
+    /// All packed words, or all but the last for a growing mask.
     full: Buffer<u64>,
-    /// The last word — bits `64 * full.len()` to `len` — held by this view alone.
+    /// The growing mask's last word, zero when all words live in the buffer.
     last: u64,
     len: usize,
     /// The number of clear bits among the first `len`.
@@ -46,21 +43,44 @@ pub struct Bitmap {
     // A Column transaction may reserve a first mask before writing its hole.
     // Keep that capacity across replacement writes until append or cancellation.
     prepared: bool,
+    // A live cache reserves validity for its next append cycle even when
+    // all its currently visible cells are present.
+    keep_capacity: bool,
 }
 
 /// Words needed to hold `len` bits.
-fn words_for(len: usize) -> usize {
+pub(crate) const fn words_for(len: usize) -> usize {
     len.div_ceil(64)
 }
 
 impl Bitmap {
+    pub(crate) const SHARED_BYTES: usize = size_of::<Self>() + 2 * size_of::<usize>();
     /// A mask of `len` bits from all of its packed words (the last one included).
-    fn from_words(mut words: Vec<u64>, len: usize, nulls: usize) -> Bitmap {
+    fn from_words(words: Vec<u64>, len: usize, nulls: usize) -> Bitmap {
         debug_assert_eq!(words.len(), words_for(len));
-        let last = words.pop().unwrap_or(0);
         Bitmap {
-            full: Buffer::from_vec(words), last, len, nulls, fact_version: OnceLock::new(), prepared: false,
+            full: Buffer::from_vec(words), last: 0, len, nulls, fact_version: OnceLock::new(),
+            prepared: false, keep_capacity: false,
         }
+    }
+
+    fn split_tail(&mut self) {
+        if self.len != 0 && self.full.len() == words_for(self.len) {
+            let tail = self.full.len() - 1;
+            self.last = self.full[tail];
+            self.full.truncate(tail);
+        }
+    }
+
+    /// Buffer range and spare needed to grow after moving the final word inline.
+    fn growth_range(&self, total: usize) -> Option<(usize, usize)> {
+        let prefix = if self.len.is_multiple_of(64) {
+            self.full.len()
+        } else {
+            self.len / 64
+        };
+        let target = words_for(total).saturating_sub(1);
+        (target > prefix).then(|| (prefix, target.saturating_sub(self.full.len())))
     }
 
     /// An all-present mask of `len` bits (every value valid), admitted against
@@ -95,7 +115,7 @@ impl Bitmap {
         self.len == 0
     }
 
-    /// Word `w` of the mask (`w <= full.len()`): a shared full word, or this view's
+    /// Word `w` of the mask: a shared buffer word, or this view's
     /// last word — one compare and select on the per-cell read.
     #[inline]
     fn word(&self, w: usize) -> u64 {
@@ -120,7 +140,7 @@ impl Bitmap {
     }
 
     /// Mark element `i` present (`valid = true`) or missing, keeping the missing
-    /// count. `i` in bounds. The last word is this view's own; a full word is
+    /// count. `i` in bounds. An inline word is this view's own; a buffer word is
     /// written in place unless a snapshot can read it, which copies first.
     pub(crate) fn set(&mut self, i: usize, valid: bool) {
         if self.get_in_bounds(i) == valid {
@@ -161,16 +181,23 @@ impl Bitmap {
     /// `len` are already clear, and a last word that fills up joins the full words,
     /// appended past every snapshot.
     fn grow_missing(&mut self, count: usize) {
-        if count != 0 {
-            self.fact_version.take();
+        if count == 0 {
+            return;
         }
+        self.fact_version.take();
+        if !self.len.is_multiple_of(64) {
+            self.split_tail();
+        }
+        let inline = self.full.len() < words_for(self.len);
         self.len += count;
         self.nulls += count;
         let full = words_for(self.len).saturating_sub(1);
         if full > self.full.len() {
-            self.full.extend_from_slice(&[self.last]);
+            if inline {
+                self.full.extend_from_slice(&[self.last]);
+                self.last = 0;
+            }
             self.full.extend_repeated(0, full - self.full.len());
-            self.last = 0;
         }
     }
 }
@@ -194,7 +221,11 @@ impl PartialEq for Bitmap {
     /// Equal when the same length and the same present/missing pattern (unused
     /// high bits are always clear, so a plain word comparison is exact).
     fn eq(&self, other: &Self) -> bool {
-        self.len == other.len && self.last == other.last && self.full == other.full
+        self.len == other.len && if self.full.len() == other.full.len() {
+            self.last == other.last && self.full == other.full
+        } else {
+            (0..words_for(self.len)).all(|w| self.word(w) == other.word(w))
+        }
     }
 }
 
@@ -203,6 +234,51 @@ pub struct ValidityBuilder {
     words: Vec<u64>,
     len: usize,
     written: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MissingPrefix {
+    len: usize,
+    missing: usize,
+}
+
+impl MissingPrefix {
+    fn fill(self, words: &mut Vec<u64>) {
+        fill_present(words, self.len);
+        let full = self.missing / 64;
+        words[..full].fill(0);
+        if let Some(word) = words.get_mut(full) {
+            *word &= u64::MAX << (self.missing % 64);
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+enum ValidityStorage {
+    #[default]
+    Dense,
+    Packed(Arc<Bitmap>),
+    Prefix(MissingPrefix),
+}
+
+/// Read-only view of a nullable mask, whether packed or stored as a prefix.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BitmapView<'a>(&'a Validity);
+
+impl BitmapView<'_> {
+    /// Number of cells covered by the mask.
+    pub fn len(self) -> usize {
+        self.0.covered_len().expect("bitmap view has an extent")
+    }
+
+    /// Whether the mask covers no cells.
+    pub fn is_empty(self) -> bool { self.len() == 0 }
+
+    /// Whether the specified cell is present. Panics outside the mask's extent.
+    pub fn get(self, i: usize) -> bool { self.0.is_valid(i) }
+
+    /// Number of missing cells covered by the mask.
+    pub fn null_count(self) -> usize { self.0.null_count() }
 }
 
 impl ValidityBuilder {
@@ -245,12 +321,77 @@ impl ValidityBuilder {
 /// let mut validity = Validity::from_valid_iter(2, [false, false]).unwrap();
 /// validity.extend_missing(63, 1);
 /// ```
-#[derive(Clone, Debug, Default)]
-pub struct Validity(Option<Arc<Bitmap>>);
+#[derive(Debug, Default)]
+pub struct Validity(ValidityStorage);
+
+impl Clone for Validity {
+    fn clone(&self) -> Self {
+        match &self.0 {
+            ValidityStorage::Packed(bitmap) if !bitmap.keep_capacity || bitmap.nulls != 0 => {
+                Self(ValidityStorage::Packed(Arc::clone(bitmap)))
+            }
+            ValidityStorage::Prefix(prefix) => Self(ValidityStorage::Prefix(*prefix)),
+            _ => Self::dense(),
+        }
+    }
+}
 
 impl Validity {
+    /// Encode missing cells in an owned export buffer, preserving all valid values.
+    ///
+    /// Panics if a nullable mask and the output have different lengths.
+    pub fn fill_missing<T: Copy>(&self, values: &mut [T], fill: T) {
+        match &self.0 {
+            ValidityStorage::Dense => {}
+            ValidityStorage::Prefix(prefix) => {
+                assert_eq!(values.len(), prefix.len);
+                values[..prefix.missing].fill(fill);
+            }
+            ValidityStorage::Packed(bitmap) => {
+                assert_eq!(values.len(), bitmap.len());
+                let mut remaining = bitmap.null_count();
+                for (word, chunk) in values.chunks_mut(64).enumerate() {
+                    if remaining == 0 { break; }
+                    let mut missing = !bitmap.word(word) & (u64::MAX >> (64 - chunk.len()));
+                    if missing == u64::MAX {
+                        chunk.fill(fill);
+                        remaining -= 64;
+                    } else {
+                        remaining -= missing.count_ones() as usize;
+                        while missing != 0 {
+                            chunk[missing.trailing_zeros() as usize] = fill;
+                            missing &= missing - 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn packed(&self) -> Option<&Arc<Bitmap>> {
+        match &self.0 {
+            ValidityStorage::Packed(bitmap) => Some(bitmap),
+            _ => None,
+        }
+    }
+
+    fn packed_mut(&mut self) -> Option<&mut Arc<Bitmap>> {
+        match &mut self.0 {
+            ValidityStorage::Packed(bitmap) => Some(bitmap),
+            _ => None,
+        }
+    }
+
+    fn covered_len(&self) -> Option<usize> {
+        match &self.0 {
+            ValidityStorage::Dense => None,
+            ValidityStorage::Packed(bitmap) => Some(bitmap.len()),
+            ValidityStorage::Prefix(prefix) => Some(prefix.len),
+        }
+    }
+
     pub(crate) fn allocated_bytes(&self) -> u128 {
-        self.bitmap().map_or(0, |bitmap| {
+        self.packed().map_or(0, |bitmap| {
             crate::column::capacity::buffer_allocated_bytes(&bitmap.full)
                 + size_of::<u64>() as u128
         })
@@ -276,14 +417,14 @@ impl Validity {
         Self::from_bitmap(Bitmap::from_words(words, len, len))
     }
 
-    pub(crate) fn from_present_suffix_words(mut words: Vec<u64>, len: usize, missing: usize) -> Self {
-        let word = missing / 64;
-        words[..word].fill(0);
-        words[word] &= u64::MAX << (missing % 64);
-        if !len.is_multiple_of(64) {
-            *words.last_mut().unwrap() &= u64::MAX >> (64 - len % 64);
-        }
-        Self::from_bitmap(Bitmap::from_words(words, len, missing))
+    pub(crate) fn missing_prefix(len: usize, missing: usize) -> Self {
+        let missing = missing.min(len);
+        if missing == 0 { return Self::dense(); }
+        Self(ValidityStorage::Prefix(MissingPrefix { len, missing }))
+    }
+
+    pub(crate) fn has_inline_missing_prefix(&self) -> bool {
+        matches!(self.0, ValidityStorage::Prefix(_))
     }
 
     pub(crate) fn from_valid_words_iter(
@@ -295,16 +436,16 @@ impl Validity {
     }
     /// A fully-present (dense) validity — no allocation.
     pub fn dense() -> Validity {
-        Validity(None)
+        Validity(ValidityStorage::Dense)
     }
 
     /// Wrap a bitmap, collapsing an all-present one back to dense so the dense
     /// fast path is always taken when there are no missing values.
     pub fn from_bitmap(bm: Bitmap) -> Validity {
         if bm.null_count() == 0 {
-            Validity(None)
+            Self::dense()
         } else {
-            Validity(Some(Arc::new(bm)))
+            Self(ValidityStorage::Packed(Arc::new(bm)))
         }
     }
 
@@ -349,17 +490,26 @@ impl Validity {
     ///
     /// # Panics
     ///
-    /// Panics if a backing bitmap exists and `i` is outside its length.
+    /// Panics if a nullable mask exists and `i` is outside its length.
     pub fn is_valid(&self, i: usize) -> bool {
-        self.0.as_ref().is_none_or(|bm| bm.get(i))
+        match &self.0 {
+            ValidityStorage::Dense => true,
+            ValidityStorage::Packed(bitmap) if bitmap.keep_capacity && bitmap.nulls == 0 => true,
+            ValidityStorage::Packed(bitmap) => bitmap.get(i),
+            ValidityStorage::Prefix(prefix) => {
+                assert!(i < prefix.len, "validity index {i} out of bounds for length {}", prefix.len);
+                i >= prefix.missing
+            }
+        }
     }
 
     /// Read a cell whose bounds the owning column has established.
     #[inline]
     pub(crate) fn is_valid_in_bounds(&self, i: usize) -> bool {
         match &self.0 {
-            None => true,
-            Some(bm) => bm.get_in_bounds(i),
+            ValidityStorage::Dense => true,
+            ValidityStorage::Packed(bm) => bm.get_in_bounds(i),
+            ValidityStorage::Prefix(prefix) => i >= prefix.missing,
         }
     }
 
@@ -374,8 +524,23 @@ impl Validity {
         if i >= len {
             return Err(VolasError::Index(format!("validity index {i} out of bounds for length {len}")));
         }
-        if self.0.is_none() {
+        if self.is_unmasked_storage() {
             return if valid { Ok(()) } else { self.materialize_missing(i, len) };
+        }
+        if let ValidityStorage::Prefix(prefix) = self.0 {
+            if self.is_valid_in_bounds(i) == valid { return Ok(()); }
+            if valid && i + 1 == prefix.missing {
+                *self = Self::missing_prefix(len, i);
+                return Ok(());
+            }
+            if !valid && i == prefix.missing {
+                *self = Self::missing_prefix(len, i + 1);
+                return Ok(());
+            }
+            self.prepare_scatter(len, i, !valid)?;
+            self.set_in_bounds(i, len, valid);
+            self.finish_growth();
+            return Ok(());
         }
         self.set_in_bounds(i, len, valid);
         Ok(())
@@ -384,22 +549,23 @@ impl Validity {
     /// Update a cell whose bounds and mask length the owning column established.
     pub(crate) fn set_in_bounds(&mut self, i: usize, len: usize, valid: bool) {
         match &mut self.0 {
-            None => {
+            ValidityStorage::Dense => {
                 if !valid {
                     self.materialize_missing_in_bounds(i, len);
                 }
             }
-            Some(arc) => {
+            ValidityStorage::Packed(arc) => {
                 // Filling the last hole empties the mask, so it re-collapses to
                 // dense — preserving the "Some ⇒ has a missing value" invariant that
                 // `has_nulls` / `null_count` / `PartialEq` / the NA-aware export paths
                 // rely on. The bitmap keeps its missing count, so this is O(1).
                 let bm = Arc::make_mut(arc);
                 bm.set(i, valid);
-                if bm.null_count() == 0 && !bm.prepared {
-                    self.0 = None;
+                if bm.null_count() == 0 && !bm.prepared && !bm.keep_capacity {
+                    self.0 = ValidityStorage::Dense;
                 }
             }
+            ValidityStorage::Prefix(_) => self.set(i, len, valid).expect("column length fits validity bitmap"),
         }
     }
 
@@ -408,7 +574,7 @@ impl Validity {
     fn materialize_missing(&mut self, i: usize, len: usize) -> Result<()> {
         let mut bm = Bitmap::all_valid(len)?;
         bm.set(i, false);
-        self.0 = Some(Arc::new(bm));
+        self.0 = ValidityStorage::Packed(Arc::new(bm));
         Ok(())
     }
 
@@ -421,32 +587,31 @@ impl Validity {
     /// Bytes [`prepare_growth`](Self::prepare_growth) will require for its full-word
     /// storage (`0` when no bitmap allocation or growth is needed).
     pub(crate) fn growth_bytes(&self, len: usize, added: usize, missing: bool) -> Result<u128> {
-        if self.0.is_none() && !missing {
+        if self.is_unmasked_storage() && !missing {
             return Ok(0);
         }
         let total = len.checked_add(added).ok_or_else(crate::column::capacity::capacity_error)?;
         let full = words_for(total).saturating_sub(1);
-        if let Some(arc) = &self.0 {
-            let cur = arc.full.len();
-            let add = full.saturating_sub(cur);
+        if let Some(arc) = self.packed() {
+            let Some((from, add)) = arc.growth_range(total) else { return Ok(0); };
             if Arc::strong_count(arc) > 1 {
                 // `Arc::make_mut` will clone `arc.full`, so the allocation will no longer
                 // be uniquely owned even if `arc.full` currently has a single owner.
-                return arc.full.growth_bytes_after_clone(cur, add);
+                return arc.full.growth_bytes_after_clone(from, add);
             }
-            return arc.full.growth_bytes(cur, add);
+            return arc.full.growth_bytes(from, add);
         }
         let target = crate::materialization::growth_capacity(words_for(len), full + 1);
-        Ok((target as u128).saturating_mul(std::mem::size_of::<u64>() as u128))
+        Ok(self.new_bitmap_bytes(target))
     }
 
     /// Bytes [`prepare_scatter`](Self::prepare_scatter) will require to make bits
     /// from `from` on exclusively writable (`0` when already writable).
     pub(crate) fn scatter_growth_bytes(&self, len: usize, from: usize, missing: bool) -> Result<u128> {
-        if self.0.is_none() && !missing {
+        if self.is_unmasked_storage() && !missing {
             return Ok(0);
         }
-        if let Some(arc) = &self.0 {
+        if let Some(arc) = self.packed() {
             let cur = arc.full.len();
             let word = (from / 64).min(cur);
             if Arc::strong_count(arc) > 1 {
@@ -454,7 +619,30 @@ impl Validity {
             }
             return arc.full.growth_bytes(word, 0);
         }
-        Ok((words_for(len) as u128).saturating_mul(std::mem::size_of::<u64>() as u128))
+        Ok(self.new_bitmap_bytes(words_for(len)))
+    }
+
+    fn new_bitmap_bytes(&self, words: usize) -> u128 {
+        let owners = if self.has_inline_missing_prefix() {
+            Buffer::<u64>::VEC_OWNER_BYTES + Bitmap::SHARED_BYTES
+        } else {
+            0
+        };
+        words as u128 * size_of::<u64>() as u128 + owners as u128
+    }
+
+    fn build_writable_bitmap(&self, mut words: Vec<u64>, len: usize) -> Bitmap {
+        let missing = if let ValidityStorage::Prefix(prefix) = self.0 {
+            debug_assert_eq!(prefix.len, len);
+            prefix.fill(&mut words);
+            prefix.missing
+        } else {
+            fill_present(&mut words, len);
+            0
+        };
+        let mut bitmap = Bitmap::from_words(words, len, missing);
+        bitmap.prepared = true;
+        bitmap
     }
 
     /// Fallibly make bits from `from` on exclusively writable without publishing
@@ -483,31 +671,28 @@ impl Validity {
         admitted: &mut crate::AdmittedPlan,
         slot: crate::PlanSlot,
     ) -> Result<Option<Arc<Bitmap>>> {
-        if self.0.is_none() && !missing {
+        if self.is_unmasked_storage() && !missing {
             return Ok(None);
         }
-        if let Some(arc) = &mut self.0 {
+        if let Some(arc) = self.packed_mut() {
             let word = (from / 64).min(arc.full.len());
             let bitmap = Arc::make_mut(arc);
             bitmap.full.try_reserve_from_admitted(word, 0, admitted, slot)?;
             return Ok(None);
         }
         let target = words_for(len);
-        admitted.claim_external(slot, (target as u128).saturating_mul(std::mem::size_of::<u64>() as u128));
+        admitted.claim_external(slot, self.new_bitmap_bytes(target));
         let mut words = Vec::new();
         words.try_reserve_exact(target).map_err(crate::column::capacity::allocation_error)?;
-        fill_present(&mut words, len);
-        let mut bitmap = Bitmap::from_words(words, len, 0);
-        bitmap.prepared = true;
-        Ok(Some(Arc::new(bitmap)))
+        Ok(Some(Arc::new(self.build_writable_bitmap(words, len))))
     }
 
     /// Install a bitmap staged by [`stage_scatter`](Self::stage_scatter) or mark
     /// an already-exclusive bitmap prepared for a multi-write commit without allocating.
     pub(crate) fn install_staged(&mut self, staged: Option<Arc<Bitmap>>) {
         if let Some(arc) = staged {
-            self.0 = Some(arc);
-        } else if let Some(bm) = self.0.as_mut().and_then(Arc::get_mut) {
+            self.0 = ValidityStorage::Packed(arc);
+        } else if let Some(bm) = self.packed_mut().and_then(Arc::get_mut) {
             bm.prepared = true;
         }
     }
@@ -544,40 +729,48 @@ impl Validity {
         admitted: &mut crate::AdmittedPlan,
         slot: crate::PlanSlot,
     ) -> Result<()> {
-        if self.0.is_none() && !missing { return Ok(()); }
+        if self.is_unmasked_storage() && !missing { return Ok(()); }
         let total = len.checked_add(added).ok_or_else(crate::column::capacity::capacity_error)?;
         let full = words_for(total).saturating_sub(1);
-        if let Some(arc) = &mut self.0 {
+        if let Some(arc) = self.packed_mut() {
             let bitmap = Arc::make_mut(arc);
-            bitmap
-                .full
-                .try_reserve_from_admitted(bitmap.full.len(), full.saturating_sub(bitmap.full.len()), admitted, slot)?;
+            if let Some((from, add)) = bitmap.growth_range(total) {
+                bitmap.full.try_reserve_from_admitted(from, add, admitted, slot)?;
+            }
             bitmap.prepared = true;
             return Ok(());
         }
         let target = crate::materialization::growth_capacity(words_for(len), full + 1);
-        admitted.claim_external(slot, (target as u128).saturating_mul(std::mem::size_of::<u64>() as u128));
+        admitted.claim_external(slot, self.new_bitmap_bytes(target));
         let mut words = Vec::new();
-        words.try_reserve(target).map_err(crate::column::capacity::allocation_error)?;
-        fill_present(&mut words, len);
-        let mut bitmap = Bitmap::from_words(words, len, 0);
-        bitmap.prepared = true;
-        self.0 = Some(Arc::new(bitmap));
+        if self.has_inline_missing_prefix() {
+            words.try_reserve_exact(target)
+        } else {
+            words.try_reserve(target)
+        }
+        .map_err(crate::column::capacity::allocation_error)?;
+        let mut bitmap = self.build_writable_bitmap(words, len);
+        bitmap.split_tail();
+        self.0 = ValidityStorage::Packed(Arc::new(bitmap));
         Ok(())
     }
 
     pub(crate) fn finish_growth(&mut self) {
-        if let Some(b) = self.0.as_mut().and_then(Arc::get_mut) { b.prepared = false; }
-        if self.0.as_ref().is_some_and(|b| b.nulls == 0) { self.0 = None; }
+        if let Some(b) = self.packed_mut().and_then(Arc::get_mut) { b.prepared = false; }
+        if self.packed().is_some_and(|b| b.nulls == 0 && !b.keep_capacity) {
+            self.0 = ValidityStorage::Dense;
+        }
     }
 
     /// Append prepared validity bits without a temporary per-row flags vector.
     pub(crate) fn append_from(&mut self, len: usize, source: &Self, rows: std::ops::Range<usize>) {
-        if self.0.is_none() && !source.has_nulls() { return; }
+        if self.is_unmasked_storage() && !source.has_nulls() { return; }
         let count = rows.len();
-        let bitmap = Arc::make_mut(
-            self.0.get_or_insert_with(|| Arc::new(Bitmap::all_valid(len).expect("admitted column length"))),
-        );
+        if count == 0 {
+            self.finish_growth();
+            return;
+        }
+        let bitmap = self.bitmap_for_append(len);
         bitmap.grow_missing(count);
         for (offset, row) in rows.enumerate() { if source.is_valid_in_bounds(row) { bitmap.set(len + offset, true); } }
         self.finish_growth();
@@ -590,56 +783,94 @@ impl Validity {
         if count == 0 {
             return;
         }
-        match &mut self.0 {
-            Some(arc) => {
-                debug_assert_eq!(arc.len(), len, "the mask covers the column");
-                Arc::make_mut(arc).grow_missing(count)
-            }
-            None => {
-                let mut bm = Bitmap::all_valid(len).expect("admitted column length");
-                bm.grow_missing(count);
-                self.0 = Some(Arc::new(bm));
-            }
-        }
+        self.bitmap_for_append(len).grow_missing(count);
         self.finish_growth();
+    }
+
+    fn bitmap_for_append(&mut self, len: usize) -> &mut Bitmap {
+        if self.is_unmasked_storage() {
+            let bitmap = Bitmap::all_valid(len).expect("admitted column length");
+            self.0 = ValidityStorage::Packed(Arc::new(bitmap));
+        } else if self.has_inline_missing_prefix() {
+            self.prepare_scatter(len, len, false).expect("admitted column length");
+        }
+        let arc = self.packed_mut().expect("bitmap prepared for append");
+        debug_assert_eq!(arc.len(), len, "the mask covers the column");
+        Arc::make_mut(arc)
     }
 
     /// Whether this validity masks exactly `len` values: a dense validity fits every
     /// length; a bitmap must cover `len` bits — a shorter one would read past its
     /// end, a longer one would count missing values the column does not have.
     pub fn covers(&self, len: usize) -> bool {
-        self.0.as_ref().is_none_or(|bm| bm.len() == len)
+        self.covered_len().is_none_or(|extent| extent == len)
     }
 
     /// Whether any value is missing (cheap: dense ⇒ false).
     pub fn has_nulls(&self) -> bool {
-        self.0.is_some()
+        self.null_count() != 0
+    }
+
+    pub(crate) fn is_unmasked_storage(&self) -> bool {
+        matches!(self.0, ValidityStorage::Dense)
     }
 
     /// Identify the exact view of the validity bits for the buffer's fact memo.
     /// All-present views share revision zero. If the revision space is exhausted,
     /// new revisions simply do not memoize.
     pub(crate) fn fact_version(&self) -> Option<u64> {
-        let Some(bitmap) = self.bitmap().filter(|bitmap| bitmap.nulls != 0) else {
+        // Facts belong to a fixed-length value view. For that length the
+        // prefix size uniquely determines the validity pattern. Use odd
+        // versions for prefixes and even versions for mutable bitmaps.
+        if let ValidityStorage::Prefix(prefix) = self.0 {
+            return (prefix.missing as u64).checked_mul(2)?.checked_add(1);
+        }
+        let Some(bitmap) = self.packed().filter(|bitmap| bitmap.nulls != 0) else {
             return Some(0);
         };
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let version = *bitmap.fact_version.get_or_init(|| {
             NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
-                (id < (u64::MAX >> crate::buffer::FLOAT_FACT_BITS)).then_some(id + 1)
+                (id < (u64::MAX >> (crate::buffer::FLOAT_FACT_BITS + 1))).then_some(id + 1)
             }).unwrap_or(0)
         });
-        (version != 0).then_some(version)
+        (version != 0).then_some(version * 2)
     }
 
     /// Number of missing values (dense ⇒ 0).
     pub fn null_count(&self) -> usize {
-        self.0.as_ref().map_or(0, |bm| bm.null_count())
+        match &self.0 {
+            ValidityStorage::Dense => 0,
+            ValidityStorage::Packed(bitmap) => bitmap.null_count(),
+            ValidityStorage::Prefix(prefix) => prefix.missing,
+        }
     }
 
-    /// Borrow the backing bitmap, if any (`None` when dense).
-    pub fn bitmap(&self) -> Option<&Bitmap> {
-        self.0.as_deref()
+    /// View the nullable mask without materializing a prefix into packed words.
+    pub fn bitmap(&self) -> Option<BitmapView<'_>> {
+        match &self.0 {
+            ValidityStorage::Prefix(_) => Some(BitmapView(self)),
+            ValidityStorage::Packed(bitmap) if !bitmap.keep_capacity || bitmap.nulls != 0 => Some(BitmapView(self)),
+            _ => None,
+        }
+    }
+
+    /// Complete packed validity at bit zero, with LSB-first bits set for present
+    /// rows and all unused tail bits clear. A buffer keepalive freezes its words
+    /// across later appends and writes. Dense masks, inline missing prefixes and
+    /// masks with a separated last word have no contiguous buffer to borrow.
+    pub fn contiguous_words(&self) -> Option<&Buffer<u64>> {
+        let bitmap = self.packed()?;
+        (bitmap.nulls != 0 && bitmap.full.len() == words_for(bitmap.len)).then_some(&bitmap.full)
+    }
+
+    pub(crate) fn identity(&self) -> Option<(usize, u64)> {
+        match &self.0 {
+            // A packed mask's u64 buffer always has an aligned pointer.
+            ValidityStorage::Prefix(prefix) => Some((1, prefix.missing as u64)),
+            ValidityStorage::Packed(bitmap) if !bitmap.keep_capacity || bitmap.nulls != 0 => Some(bitmap.identity()),
+            _ => None,
+        }
     }
 
     /// Debug-build layout check (compiled out of release builds): a bitmap covers
@@ -647,69 +878,25 @@ impl Validity {
     /// (the canonical form `has_nulls` / equality / the exports rely on).
     #[cfg(debug_assertions)]
     pub(crate) fn debug_check(&self, len: usize, column: &str) {
-        if let Some(bm) = &self.0 {
+        assert!(self.covers(len), "validity of {column:?} covers the wrong length");
+        if let Some(bm) = self.packed() {
             assert_eq!(bm.len(), len, "validity of {column:?} covers the wrong length");
-            assert!(bm.null_count() > 0, "validity of {column:?} is a bitmap without a hole");
+            assert!(bm.null_count() > 0 || bm.keep_capacity, "validity of {column:?} is a bitmap without a hole");
         }
     }
 
     /// Combined validity of two equal-length columns: present only where **both**
     /// are present — the missing-value rule for a binary op (`x ∘ NA = NA`).
     pub fn and(&self, other: &Validity) -> Result<Validity> {
-        match (&self.0, &other.0) {
-            (None, None) => Ok(Validity::dense()),
-            // One side dense ⇒ the other's holes win (a `Some` already has a hole).
-            (Some(a), None) | (None, Some(a)) => Ok(Validity(Some(Arc::clone(a)))),
-            (Some(a), Some(b)) => {
-                let n = a.len();
-                Validity::from_valid_iter(n, (0..n).map(|i| a.get(i) && b.get(i)))
+        if !self.has_nulls() { return Ok(other.clone()); }
+        if !other.has_nulls() { return Ok(self.clone()); }
+        if let (ValidityStorage::Prefix(a), ValidityStorage::Prefix(b)) = (&self.0, &other.0) {
+            if a.len == b.len {
+                return Ok(Self::missing_prefix(a.len, a.missing.max(b.missing)));
             }
         }
-    }
-
-    /// Gather present-flags at `idx` (fancy indexing / dropna). Dense stays dense.
-    pub fn take(&self, idx: &[usize]) -> Result<Validity> {
-        self.take_indices(idx.iter().copied())
-    }
-
-    pub(crate) fn take_indices(&self, rows: impl ExactSizeIterator<Item = usize>) -> Result<Validity> {
-        match &self.0 {
-            None => Ok(Validity::dense()),
-            Some(bm) => Validity::from_valid_iter(rows.len(), rows.map(|i| bm.get(i))),
-        }
-    }
-
-    pub(crate) fn take_indices_admitted(
-        &self,
-        rows: impl ExactSizeIterator<Item = usize>,
-        admitted: &mut crate::AdmittedPlan,
-        slot: crate::PlanSlot,
-    ) -> Result<Validity> {
-        match &self.0 {
-            None => Ok(Validity::dense()),
-            Some(bm) => admitted.alloc_validity_from_iter(slot, rows.len(), rows.map(|i| bm.get(i))),
-        }
-    }
-
-    /// Present-flags over `[start, end)` (slicing). Dense stays dense.
-    pub fn slice(&self, start: usize, end: usize) -> Result<Validity> {
-        match &self.0 {
-            None => Ok(Validity::dense()),
-            Some(bm) => Validity::from_valid_iter(end - start, (start..end).map(|i| bm.get(i))),
-        }
-    }
-
-    pub(crate) fn slice_admitted(
-        &self,
-        start: usize,
-        end: usize,
-        admitted: &mut crate::AdmittedPlan,
-        slot: crate::PlanSlot,
-    ) -> Result<Validity> {
-        match &self.0 {
-            None => Ok(Validity::dense()),
-            Some(bm) => admitted.alloc_validity_from_iter(slot, end - start, (start..end).map(|i| bm.get(i))),
-        }
+        let len = self.covered_len().expect("mask with holes has an extent");
+        Validity::from_valid_iter(len, (0..len).map(|i| self.is_valid_in_bounds(i) && other.is_valid(i)))
     }
 }
 
@@ -717,9 +904,16 @@ impl PartialEq for Validity {
     /// Dense compares equal to an all-present bitmap (the constructors keep
     /// `Some` non-trivial, so in practice this reduces to comparing patterns).
     fn eq(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
+        match (self.bitmap(), other.bitmap()) {
             (None, None) => true,
-            (Some(a), Some(b)) => a == b,
+            (Some(a), Some(b)) => {
+                if a.len() != b.len() || a.null_count() != b.null_count() { return false; }
+                match (&self.0, &other.0) {
+                    (ValidityStorage::Packed(a), ValidityStorage::Packed(b)) => a == b,
+                    (ValidityStorage::Prefix(_), ValidityStorage::Prefix(_)) => true,
+                    _ => (0..a.len()).all(|row| a.get(row) == b.get(row)),
+                }
+            }
             // Constructors collapse all-present to `None`, so a `Some` here has a
             // missing value and can never equal a dense `None`.
             (Some(_), None) | (None, Some(_)) => false,
@@ -728,269 +922,16 @@ impl PartialEq for Validity {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn take_gathers_mask_bits_in_the_requested_order() {
-        assert_eq!(Validity::dense().take(&[0, 1]).unwrap(), Validity::dense());
-        let mask = Validity::from_valid_iter(3, [true, false, true]).unwrap();
-        let taken = mask.take(&[2, 1, 0, 1]).unwrap();
-        assert_eq!(taken.null_count(), 2);
-        assert!(taken.is_valid(0) && !taken.is_valid(1) && taken.is_valid(2) && !taken.is_valid(3));
-    }
-
-    #[test]
-    fn present_bit_count_holds_past_u32_max() {
-        // 2^26 full words = 2^32 present bits (a 2^32-row all-valid bitmap), without
-        // allocating the 512 MiB bitmap itself.
-        let words = std::iter::repeat_n(&u64::MAX, 1 << 26);
-        assert_eq!(present_bits(words), 1usize << 32);
-    }
-
-    #[test]
-    fn checked_validity_writes_preserve_counts_and_reject_invalid_positions() {
-        let mut validity = Validity::from_valid_iter(2, [false, false]).unwrap();
-        let before = validity.clone();
-        assert_eq!(validity.set(63, 2, true), Err(VolasError::Index(
-            "validity index 63 out of bounds for length 2".into()
-        )));
-        assert_eq!(validity, before);
-        assert_eq!(validity.set(0, 3, true), Err(VolasError::Shape(
-            "validity mask does not cover 3 values".into()
-        )));
-        assert_eq!(validity, before);
-        let column = crate::Column::i64_with(vec![1, 2], validity).unwrap();
-        assert_eq!(column.count(), (0..2).filter(|&i| column.is_valid(i)).count());
-        assert_eq!(column.null_count(), 2);
-
-        let mut dense = Validity::dense();
-        for (position, length) in [(0, 0), (3, 3)] {
-            assert!(matches!(dense.set(position, length, false), Err(VolasError::Index(_))));
-            assert!(dense.bitmap().is_none());
-        }
-        let mut changed = before.clone();
-        changed.set(0, 2, true).unwrap();
-        assert_eq!((changed.null_count(), before.null_count()), (1, 2));
-        assert!(changed.is_valid(0) && !before.is_valid(0));
-    }
-
-    #[test]
-    fn validity_set_cell_in_place() {
-        let mut v = Validity::dense();
-        v.set(1, 3, true).unwrap(); // dense + still present -> stays dense (no allocation)
-        assert!(!v.has_nulls());
-        v.set(1, 3, false).unwrap(); // first missing value -> materialize a bitmap
-        assert!(v.has_nulls());
-        assert!(!v.is_valid(1) && v.is_valid(0));
-        v.set(1, 3, true).unwrap(); // Some(bitmap) branch -> back to present
-        assert!(v.is_valid(1));
-        // Clearing the LAST hole re-collapses to dense: the `Some ⇒ has a
-        // missing value` invariant holds, so has_nulls/null_count stay canonical.
-        assert!(!v.has_nulls() && v.bitmap().is_none() && v.null_count() == 0);
-    }
-
-    #[test]
-    fn validity_set_collapses_only_on_last_hole() {
-        // Two holes: filling one stays Some (still a hole); filling the second
-        // re-collapses to dense. A no-op set-present must not collapse spuriously.
-        let mut v = Validity::from_valid_iter(4, [true, false, true, false]).unwrap();
-        assert_eq!(v.null_count(), 2);
-        v.set(3, 4, true).unwrap(); // fill one hole -> still Some (idx 1 missing)
-        assert!(v.has_nulls() && v.null_count() == 1);
-        v.set(0, 4, true).unwrap(); // no-op set-present (already valid) -> stays Some
-        assert!(v.has_nulls() && v.null_count() == 1);
-        v.set(1, 4, true).unwrap(); // fill the last hole -> collapse to dense
-        assert!(!v.has_nulls() && v.bitmap().is_none());
-    }
-
-    #[test]
-    fn bitmap_get_set_and_null_count() {
-        let mut bm = Bitmap::all_valid(70).unwrap(); // spans two words
-        assert_eq!(bm.len(), 70);
-        assert!(!bm.is_empty());
-        assert_eq!(bm.null_count(), 0);
-        assert!(bm.get(0) && bm.get(69));
-        bm.set(3, false);
-        bm.set(64, false);
-        assert!(!bm.get(3) && !bm.get(64));
-        assert_eq!(bm.null_count(), 2);
-        bm.set(3, true);
-        assert!(bm.get(3));
-        assert_eq!(bm.null_count(), 1);
-    }
-
-    #[test]
-    fn bitmap_keeps_its_missing_count_as_bits_change() {
-        let mut bm = Bitmap::from_valid_iter(130, (0..130).map(|i| i % 7 != 0)).unwrap();
-        assert_eq!(bm.null_count(), 19);
-        bm.set(0, false); // already missing: unchanged
-        bm.set(1, true); // already present: unchanged
-        assert_eq!(bm.null_count(), 19);
-        bm.set(0, true);
-        bm.set(129, false);
-        bm.set(128, false);
-        assert_eq!(bm.null_count(), 20);
-        bm.grow_missing(70);
-        assert_eq!((bm.len(), bm.null_count()), (200, 90));
-        let words: Vec<u64> = (0..words_for(bm.len())).map(|w| bm.word(w)).collect();
-        assert_eq!(bm.null_count(), bm.len() - present_bits(&words));
-    }
-
-    #[test]
-    fn bitmap_null_count_past_u32() {
-        // 2^32 present bits (512 MiB): the popcount must not wrap a 32-bit
-        // accumulator (release reported 2^32 nulls, debug panicked).
-        let n = 1usize << 32;
-        let mut bm = Bitmap::all_valid(n + 1).unwrap();
-        assert_eq!(bm.null_count(), 0);
-        bm.set(n, false);
-        assert_eq!(bm.null_count(), 1);
-    }
-
-    #[test]
-    fn bitmap_empty_and_full_word_boundary() {
-        assert!(Bitmap::all_valid(0).unwrap().is_empty());
-        // exactly 64 bits: no partial-word masking, popcount == len
-        assert_eq!(Bitmap::all_valid(64).unwrap().null_count(), 0);
-    }
-
-    #[test]
-    fn bitmap_from_valid_iter_and_eq() {
-        let a = Bitmap::from_valid_iter(3, [true, false, true]).unwrap();
-        let b = Bitmap::from_valid_iter(3, [true, false, true]).unwrap();
-        assert_eq!(a, b);
-        assert_eq!(a.null_count(), 1);
-        assert!(!a.get(1));
-        assert_ne!(a, Bitmap::from_valid_iter(3, [true, true, true]).unwrap());
-        assert_ne!(a, Bitmap::from_valid_iter(2, [true, false]).unwrap()); // length differs
-    }
-
-    #[test]
-    fn validity_dense_is_all_valid() {
-        let v = Validity::dense();
-        assert!(!v.has_nulls());
-        assert_eq!(v.null_count(), 0);
-        assert!(v.is_valid(0) && v.is_valid(999));
-        assert!(v.bitmap().is_none());
-    }
-
-    #[test]
-    fn validity_collapses_all_present_to_dense() {
-        // an all-present bitmap becomes dense (None)
-        let v = Validity::from_valid_iter(3, [true, true, true]).unwrap();
-        assert!(!v.has_nulls());
-        assert!(v.bitmap().is_none());
-        // a bitmap with a hole stays Some
-        let v = Validity::from_valid_iter(3, [true, false, true]).unwrap();
-        assert!(v.has_nulls());
-        assert_eq!(v.null_count(), 1);
-        assert!(!v.is_valid(1) && v.is_valid(0));
-        assert!(v.bitmap().is_some());
-    }
-
-    #[test]
-    fn validity_from_bitmap_and_default() {
-        assert_eq!(Validity::default(), Validity::dense());
-        let v = Validity::from_bitmap(Bitmap::all_valid(4).unwrap());
-        assert!(!v.has_nulls()); // collapsed to dense
-    }
-
-    #[test]
-    fn validity_eq() {
-        let dense = Validity::dense();
-        let holed = Validity::from_valid_iter(2, [true, false]).unwrap();
-        assert_eq!(dense, Validity::dense());
-        assert_eq!(holed, Validity::from_valid_iter(2, [true, false]).unwrap());
-        assert_ne!(dense, holed);
-        assert_ne!(holed, dense);
-        assert_ne!(holed, Validity::from_valid_iter(2, [false, true]).unwrap());
-    }
-
-    #[test]
-    fn validity_and_combines_holes() {
-        let dense = Validity::dense();
-        let a = Validity::from_valid_iter(3, [true, false, true]).unwrap();
-        let b = Validity::from_valid_iter(3, [true, true, false]).unwrap();
-        assert_eq!(dense.and(&dense).unwrap(), Validity::dense()); // both dense
-        assert_eq!(dense.and(&a).unwrap(), a); // dense ∧ holed -> holed
-        assert_eq!(a.and(&dense).unwrap(), a); // holed ∧ dense -> holed
-        // hole from either side wins
-        assert_eq!(a.and(&b).unwrap(), Validity::from_valid_iter(3, [true, false, false]).unwrap());
-    }
-
-    #[test]
-    fn validity_and_bitmap_constructors_refuse_lengths_past_host_memory() {
-        let host = crate::host_memory();
-        let over_words = usize::try_from(host / 8).unwrap() + 1;
-        let over_bits = over_words.saturating_mul(64);
-        for len in [over_bits, usize::MAX] {
-            assert!(matches!(Bitmap::all_valid(len), Err(VolasError::Memory(m)) if m.contains("physical memory")));
-            assert!(matches!(Bitmap::from_valid_iter(len, std::iter::empty()), Err(VolasError::Memory(m)) if m.contains("physical memory")));
-            assert!(matches!(Validity::from_valid_iter(len, std::iter::empty()), Err(VolasError::Memory(m)) if m.contains("physical memory")));
-            assert!(matches!(Validity::all_missing(len), Err(VolasError::Memory(m)) if m.contains("physical memory")));
-            let mut dense = Validity::dense();
-            assert!(matches!(dense.set(0, len, false), Err(VolasError::Memory(m)) if m.contains("physical memory")));
-            assert!(!dense.has_nulls());
-        }
-    }
-}
+#[path = "validity/tests.rs"]
+mod tests;
 
 #[cfg(test)]
 #[path = "validity/tests_views.rs"]
 mod tests_views;
 
 #[cfg(test)]
-mod growth_spare_tests {
-    use super::*;
-    #[test]
-    fn append_reserves_a_shared_bitmap_copy_for_another_full_word() {
-        let len = 64;
-        let added = 65;
-        let snapshot = Validity::from_valid_iter(len, (0..len).map(|i| i != 0)).unwrap();
-        let mut mask = snapshot.clone();
-        // The append requires two full words, past the original allocation's tail room.
-        mask.prepare_growth(len, added, true).unwrap();
-        mask.extend_missing(len, added);
-
-        assert_eq!(mask.bitmap().unwrap().len(), len + added);
-        assert_eq!(mask.null_count(), 1 + added);
-        assert!(mask.is_valid(len - 1));
-        assert!(!mask.is_valid(len));
-        assert_eq!(snapshot.bitmap().unwrap().len(), len);
-        assert_eq!(snapshot.null_count(), 1);
-    }
-
-    #[test]
-    fn shared_and_first_masks_keep_the_next_words_spare() {
-        let sparse = Validity::from_valid_iter(512, (0..512).map(|i| i != 0)).unwrap();
-        let snapshot = sparse.clone();
-        // A shared mask grows past its snapshot in place, by amortized steps: a long
-        // run of appends moves its words only a logarithmic number of times.
-        let mut shared = sparse.clone();
-        let mut moves = std::collections::HashSet::new();
-        for len in 512..512 + 64 * 64 {
-            shared.prepare_growth(len, 1, true).unwrap();
-            shared.extend_missing(len, 1);
-            moves.insert(shared.bitmap().unwrap().words_ptr());
-        }
-        assert!(moves.len() <= 8, "mask growth must retain the next words' spare: {} moves", moves.len());
-        assert_eq!(shared.null_count(), 1 + 64 * 64);
-        // A first mask is created with growth spare past the word it needs.
-        let mut first = Validity::dense();
-        first.prepare_growth(512, 1, true).unwrap();
-        assert!(first.bitmap().unwrap().full.capacity() >= words_for(577) - 1, "mask growth must retain the next word's spare");
-        for mut mask in [sparse, first] {
-            let nulls = mask.null_count();
-            mask.prepare_growth(512, 1, true).unwrap();
-            mask.extend_missing(512, 1);
-            assert_eq!(mask.null_count(), nulls + 1);
-            assert!(!mask.is_valid(512));
-        }
-        assert_eq!(snapshot.bitmap().unwrap().len(), 512);
-        assert_eq!(snapshot.null_count(), 1);
-    }
-}
+#[path = "validity/growth_spare_tests.rs"]
+mod growth_spare_tests;
 
 #[cfg(test)]
 mod slice_tests {

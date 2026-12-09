@@ -425,7 +425,7 @@ pub(crate) fn holds_window(row: usize, seen: usize, period: usize) -> bool {
 /// `term`'s values with the default finiteness test: every term finite.
 #[inline]
 pub(crate) fn all_finite<const K: usize>(t: [f64; K]) -> ([f64; K], bool) {
-    (t, !crate::missing::any_of(&t))
+    (t, t.iter().all(|value| value.is_finite()))
 }
 
 /// Rebuild the first moment using a removable window after the fast sum
@@ -482,6 +482,7 @@ pub(crate) fn own_sums<const K: usize>(
     for j in rows {
         let values = term(j);
         for (o, v) in own.iter_mut().zip(values) { *o += v; }
+        if own.iter().all(|value| value.is_nan()) { break; }
     }
     own
 }
@@ -611,8 +612,8 @@ mod tests {
     fn window_sums_confine_a_bad_term_to_its_windows() {
         let got = sums(&[1.0, 2.0, f64::INFINITY, 4.0, 5.0], 2);
         assert_eq!(got[0], (1, 3.0));
-        assert!(got[1].1.is_nan());
-        assert!(got[2].1.is_nan());
+        assert_eq!(got[1], (2, f64::INFINITY));
+        assert_eq!(got[2], (3, f64::INFINITY));
         assert_eq!(got[3], (4, 9.0));
         let got = sums(&[1.0, f64::NAN, 3.0, 4.0], 2);
         assert!(got[0].1.is_nan() && got[1].1.is_nan());

@@ -43,12 +43,14 @@ fn session(total: Total) -> StateBuffer {
 fn replaced(column: Column) -> DataFrame {
     let mut df = DataFrame::new(vec!["x".into(), "c".into()], vec![Column::f64(vec![1.0, 2.0, 4.0]), column], None).unwrap();
     let reach = Reach { lookback: 0, resume: 0, continuation: 0, history: History::Carried };
-    df.set_computed("c", std::sync::Arc::new(()), reach).unwrap();
+    df.set_computed("c", Arc::new(()), reach).unwrap();
     let state = session(Total { sum: 7.0, undo: Some(3.0) });
     let before = state.previous();
-    let tail = df.column("c").unwrap().slice(3, 3).unwrap();
-    df.publish_computed("c", CachePublication::Rows {
-        from: 3, tail: &tail, continues: false, states: CacheStates::Endpoints([Some(state), before]), anchors: Vec::new(), pending: None,
+    let source_binding = df.checkpoint_binding("c".into(), Default::default(), 0, 3).unwrap();
+    df.publish_computed("c", CachePublication::Install {
+        values: df.column("c").unwrap().clone(), directive: Arc::new(()), reach,
+        states: [Some(state), before], anchors: Vec::new(), options: Default::default(),
+        binding_key: "c".into(), source_binding: Some(source_binding),
     }).unwrap();
     assert_eq!(df.computed_state_bytes("c"), df.computed_resume_buffer("c").unwrap().allocated_bytes());
     let bar = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![5.0])], None).unwrap();
@@ -78,7 +80,7 @@ fn a_replaced_row_resumes_in_place_from_the_session_record() {
     let state = df.computed_resume_buffer("c").unwrap();
     assert_eq!(state.live::<Total>(), Some(Total { sum: 8.0, undo: Some(3.0) }));
     let continuation = df.continuation().unwrap();
-    assert_eq!(continuation.computed[0].state_before_last.as_deref(), Some(&[3.0][..]));
+    assert_eq!(continuation.computed[0].state_before_last.as_ref().map(|record| record.words.as_slice()), Some(&[3.0][..]));
     assert_eq!(df.computed_state_bytes("c"), state.allocated_bytes());
 }
 
@@ -217,7 +219,7 @@ fn carried_words(df: &DataFrame) -> String {
     let words = |state: &Option<StateBuffer>| {
         state.as_ref().map(|state| state.snapshot(0, &mut crate::MemoryBudget::host_default()).unwrap().to_vec())
     };
-    format!("{:?} {:?} {} {:?}", words(&meta.state), words(&meta.state_before_last), meta.state_at, df.column("ema").unwrap().as_f64().unwrap())
+    format!("{:?} {:?} {} {:?}", words(&meta.state), words(&meta.state_before_last), df.computed_state_binding("ema", false).map_or(0, |binding| binding.covered.end - 1), df.column("ema").unwrap().as_f64().unwrap())
 }
 
 #[test]
@@ -284,7 +286,7 @@ fn a_word_session_is_copied_only_while_another_owner_holds_it() {
             let metadata = df.computed.get("ema").unwrap();
             assert_eq!(words(&metadata.state), Some(if success { vec![5.0] } else { vec![4.0] }));
             assert_eq!(words(&metadata.state_before_last), Some(if success { vec![4.0] } else { vec![3.0] }));
-            assert_eq!(metadata.state_at, if success { 5 } else { 4 });
+            assert_eq!(df.computed_state_binding("ema", false).unwrap().covered.end - 1, if success { 5 } else { 4 });
             assert!(metadata.state_before_last.as_ref().unwrap().same_allocation(metadata.state.as_ref().unwrap()));
             if let Some(held) = held {
                 assert_eq!(words(&Some(held.clone())), Some(vec![4.0]));

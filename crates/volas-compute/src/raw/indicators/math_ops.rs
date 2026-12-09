@@ -16,6 +16,18 @@ pub fn sum(data: &[f64], period: usize, _origin: usize) -> Vec<f64> {
     sum_pass(data, period, _origin, &mut ())
 }
 
+/// A values-only sum that declines when its sliding total needs recovery.
+pub(crate) fn sum_without_recovery(data: &[f64], period: usize, reserved: Vec<f64>) -> Option<Vec<f64>> {
+    let n = data.len();
+    let warm = if period == 0 { n } else { period - 1 };
+    let mut out = crate::buf::OutBuf::from_reserved(reserved, n, warm);
+    let exact = period == 0 || period > n || sum_slide(data, period, 0, &mut (), |row, value| {
+        // SAFETY: sum_slide visits rows in [period - 1, data.len()).
+        unsafe { out.set(row, value) };
+    });
+    exact.then(|| out.finish())
+}
+
 /// SUM batch pass with terminal-state publication.
 pub fn sum_pass(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
     sum_pass_with_finiteness(data, period, origin, states).0
@@ -195,7 +207,13 @@ fn sum_with(data: &[f64], period: usize, origin: usize, states: &mut impl crate:
     if period == 0 || period > n {
         return (out, true);
     }
-    let mut finite = true;
+    let exact = sum_slide(data, period, origin, states, |row, value| out[row] = value);
+    (out, exact)
+}
+
+#[inline]
+fn sum_slide(data: &[f64], period: usize, origin: usize, states: &mut impl StateSink, mut emit: impl FnMut(usize, f64)) -> bool {
+    let n = data.len();
     let mut total = Csum::default();
     for (i, &x) in data[..period - 1].iter().enumerate() {
         total.add(x);
@@ -208,15 +226,14 @@ fn sum_with(data: &[f64], period: usize, origin: usize, states: &mut impl crate:
         total.add(x);
         if !total.is_exact() {
             // Any re-anchor that can spill belongs to the fallible pass.
-            finite = false;
-            break;
+            return false;
         }
-        out[i] = total.value();
+        emit(i, total.value());
         total.sub(data[trailing]);
         states.record_sized(i, n, SUM_STATE, |out| crate::guard::Slide::append_components(out, [total], 0, origin + i + 1));
         trailing += 1;
     }
-    (out, finite && total.value().is_finite())
+    total.value().is_finite()
 }
 
 /// A resumed position row: the tracker's absolute position `at`, or NaN while the

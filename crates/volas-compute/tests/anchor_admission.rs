@@ -1,5 +1,7 @@
 //! Host-memory admission for kernel snapshot capture arenas.
 
+use volas_core::Column;
+
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -80,12 +82,12 @@ fn wide_stage_marked_pass_past_host_memory_declines_without_aborting() {
     let data = vec![100.0; len];
     let marks: Vec<usize> = (1..=mark_count).collect();
     assert!(
-        KernelPass::run_marked(&marks, |s| stage.pass(&data, 0, s).unwrap_or_default()).is_none(),
+        KernelPass::run_marked(&marks, |s| Column::f64(stage.pass(&data, 0, s).unwrap_or_default())).is_none(),
         "marked pass exceeding host memory must decline cleanly instead of aborting"
     );
     assert!(
         matches!(
-            KernelPass::try_run_marked(&marks, 0, |s| stage.pass(&data, 0, s).unwrap_or_default()),
+            KernelPass::try_run_marked(&marks, 0, |s| Column::f64(stage.pass(&data, 0, s).unwrap_or_default())),
             Err(volas_core::VolasError::Memory(msg)) if msg.contains("physical memory")
         ),
         "fallible marked pass exceeding host memory must return VolasError::Memory"
@@ -94,7 +96,7 @@ fn wide_stage_marked_pass_past_host_memory_declines_without_aborting() {
     let ppo = RecursivePpo::new(2, period, 8).expect("valid T3 recursive PPO");
     assert!(
         matches!(
-            KernelPass::try_run_marked(&marks, 0, |s| ppo.pass(&data, 0, true, s)),
+            KernelPass::try_run_marked(&marks, 0, |s| Column::f64(ppo.pass(&data, 0, true, s))),
             Err(volas_core::VolasError::Memory(_))
         ),
         "recursive PPO must propagate child stage memory error"
@@ -109,7 +111,7 @@ fn wide_stage_marked_pass_past_host_memory_declines_without_aborting() {
     assert!(
         matches!(
             KernelPass::try_run_marked(&smi_marks, 0, |s| {
-                stoch_momentum_pass_with(&smi_data, &smi_data, &smi_data, 1, smi_period, Some(2), true, s)
+                Column::f64(stoch_momentum_pass_with(&smi_data, &smi_data, &smi_data, 1, smi_period, Some(2), true, s))
             }),
             Err(volas_core::VolasError::Memory(_))
         ),

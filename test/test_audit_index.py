@@ -56,16 +56,13 @@ def test_iloc_present_values(d, n):
             assert float(got) == float(s.to_list()[pos])
 
 
-# The NA *element* surface is dtype-specific by dtype: a float hole
-# reads back as np.nan (NaN-as-NA), every other dtype as the volas.NA singleton.
 @pytest.mark.parametrize("d", A.DTYPES)
 def test_iloc_na_element_surface(d):
-    s = A.series(d, "N1")           # [v0, NA, v2]; position 1 is NA
-    elem = s.iloc[1]
+    s = A.series(d, "N1")
+    assert s.iloc[1] is volas.NA
     if d in ("f64", "f32"):
-        assert isinstance(elem, (float, np.floating)) and math.isnan(elem)   # Float missing values are NaN
-    else:
-        assert elem is volas.NA                                # validity / NaT
+        value = volas.DataFrame({"x": np.array([np.nan], dtype=s.dtype)})["x"].iloc[0]
+        assert type(value) is float and math.isnan(value)
 
 
 # --- bounds guard (V_IDX): clean IndexError, never a panic -------------

@@ -7,6 +7,8 @@
 //! checkpoint — and the classification must agree with what the kernels carry: a
 //! recursion is `Carried` exactly when it has a carried state.
 
+#[path = "support/checkpoints.rs"]
+mod checkpoints;
 mod matrix;
 
 use std::collections::BTreeSet;
@@ -52,8 +54,8 @@ fn check(df: &DataFrame, node: &Ast, operands: usize) -> Vec<String> {
         assert_eq!(cp.at, cut - 1);
         // the same history kept from a carried state by a frame holding its last rows only
         if let Some(state) = cp.state.clone() {
-            let part = df.slice_data(cut / 2, n).unwrap();
-            if let Some(kept) = checkpoint(&part, node, Some(state.to_vec()), cut - cut / 2, false).unwrap() {
+            let part = checkpoints::retained(df, cut / 2);
+            if let Ok(kept) = volas_core::Checkpoint::with_state(cp.binding().clone(), state) {
                 FROM_STATE.with(|c| c.set(c.get() + 1));
                 match replay(&part, node, &kept, part.height(), df.origin()).unwrap() {
                     Some((got, _)) => {
@@ -66,7 +68,7 @@ fn check(df: &DataFrame, node: &Ast, operands: usize) -> Vec<String> {
             }
         }
         // the frame a bounded window keeps: from the rows its operands read before the cut
-        let frame = df.slice_data(cut - operands, n).unwrap();
+        let frame = checkpoints::retained(df, cut - operands);
         let end = frame.height();
         match replay(&frame, node, &cp, end, df.origin()).unwrap() {
             Some((got, next)) => {
@@ -266,12 +268,12 @@ fn a_warm_up_checkpoint_keeps_bounded_seed_state() {
     let cp = capture(&df, &node, 4, Default::default()).unwrap().unwrap();
     assert!(cp.state.is_some());
     assert!(cp.raw.is_empty());
-    let (got, next) = replay(&df.slice_data(4, 40).unwrap(), &node, &cp, 36, df.origin()).unwrap().unwrap();
+    let (got, next) = replay(&checkpoints::retained(&df, 4), &node, &cp, 36, df.origin()).unwrap().unwrap();
     let want = execute(&df, &node, Default::default()).unwrap().to_f64_vec().unwrap();
     assert!(first_diff(&got.to_f64_vec().unwrap(), &want[4..]).is_none());
     assert!(next.state.is_some());
     // a replay with nothing after the checkpoint keeps it
-    let (none, same_cp) = replay(&df.slice_data(4, 40).unwrap(), &node, &cp, 0, df.origin()).unwrap().unwrap();
+    let (none, same_cp) = replay(&checkpoints::retained(&df, 4), &node, &cp, 0, df.origin()).unwrap().unwrap();
     assert_eq!(none.len(), 0);
     assert_eq!(same_cp.at, cp.at);
     assert_eq!(same_cp.state.unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -293,23 +295,30 @@ fn a_replay_that_cannot_run_declines() {
     assert!(replay(&df, &ema, &cp, 41, df.origin()).unwrap().is_none()); // past the frame
     assert!(replay(&df, &ema, &cp, 5, df.origin()).unwrap().is_none()); // ends before the checkpoint
     let atr = parse("atr:5").unwrap();
-    assert!(replay(&df, &atr, &cp, 40, df.origin()).unwrap().is_none()); // reads high / low: no column
+    assert!(matches!(replay(&df, &atr, &cp, 40, df.origin()),
+        Err(volas_core::VolasError::ColumnNotFound(name)) if name == "high"));
     let mut other = cp.clone();
     let mut malformed = other.state.take().unwrap().to_vec();
     malformed.push(0.0);
     other.state = Some(malformed.try_into().unwrap());
     assert!(replay(&df, &ema, &other, 40, df.origin()).unwrap().is_none()); // malformed serialized state
-    assert!(capture(&df, &atr, 10, Default::default()).unwrap().is_none());
+    assert!(matches!(capture(&df, &atr, 10, Default::default()),
+        Err(volas_core::VolasError::ColumnNotFound(name)) if name == "high"));
     // A carried state includes its input tail; without a state, only whole history
     // can supply a warm-up checkpoint's raw rows.
     let state = cp.state.as_ref().map(|state| state.to_vec());
-    assert!(checkpoint(&df.slice_data(9, 40).unwrap(), &ema, state.clone(), 1, false).unwrap().is_some());
-    assert!(checkpoint(&df.slice_data(0, 40).unwrap(), &ema, None, 1, false).unwrap().is_none());
-    assert_eq!(checkpoint(&df, &ema, None, 1, true).unwrap().unwrap().state, None);
-    assert!(checkpoint(&df, &ema, state.clone(), 0, true).unwrap().is_none());
-    assert!(checkpoint(&df, &ema, state.clone(), 41, true).unwrap().is_none());
-    assert!(checkpoint(&df, &parse("llv:5").unwrap(), state.clone(), 10, true).unwrap().is_none());
-    assert!(replay(&df, &atr, &checkpoint(&df, &atr, state, 10, true).unwrap().unwrap(), 40, df.origin()).unwrap().is_none());
+    let retained = checkpoints::retained(&df, 9);
+    let kept = volas_core::Checkpoint::with_state(cp.binding().clone(), cp.state.clone().unwrap()).unwrap();
+    assert!(retained.proves_checkpoint(kept.binding()));
+    assert!(replay(&retained, &ema, &kept, retained.height(), df.origin()).unwrap().is_some());
+    assert!(checkpoint(&df.slice_data(0, 40).unwrap(), &ema, None, 1, false, Default::default()).unwrap().is_none());
+    assert_eq!(checkpoint(&df, &ema, None, 1, true, Default::default()).unwrap().unwrap().state, None);
+    assert!(checkpoint(&df, &ema, state.clone(), 0, true, Default::default()).unwrap().is_none());
+    assert!(checkpoint(&df, &ema, state.clone(), 41, true, Default::default()).unwrap().is_none());
+    assert!(checkpoint(&df, &parse("llv:5").unwrap(), state.clone(), 10, true, Default::default()).unwrap().is_none());
+    assert!(checkpoint(&df, &atr, state, 10, true, Default::default()).is_err());
+    let foreign = frame(df.column("close").unwrap().to_f64_vec().unwrap());
+    assert!(replay(&foreign, &atr, &cp, 40, df.origin()).unwrap().is_none());
 }
 
 /// A line without a recursion depends on its lookback's rows alone: computed over just

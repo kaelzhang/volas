@@ -1,10 +1,11 @@
-use volas_core::{Clock, Column, IndicatorOptions, MemoryBudget, NanPolicy, Result, VolasError};
+use volas_core::{Column, IndicatorOptions, MemoryBudget, NanPolicy, Result, VolasError};
 
 use volas_numeric::scale::ScalePower;
 
 use super::{ScaledState, Wide, adx_next, di_read, dm_values, dx_read, smoothing, wilder_advance, wilder_seed_bar};
 use crate::resume::{IndicatorCodec, IndicatorCursor, IndicatorKernel, Words, read_integer, read_optional_row, read_u32, write_integer, write_optional_row};
 use crate::resume::activity::{Deferred, RowInput};
+use crate::raw::kernels::clock;
 
 /// The requested projection of Wilder's directional activity.
 #[derive(Clone, Copy)]
@@ -43,6 +44,12 @@ impl DirectionalLine {
 }
 
 #[derive(Clone, Copy)]
+struct Extremes {
+    values: [f64; 2],
+    close: Option<Deferred>,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct DirectionalStage {
     line: DirectionalLine,
     period: usize,
@@ -53,54 +60,56 @@ pub(crate) struct DirectionalStage {
     adx: f64,
     adx_seen: usize,
     previous_dx: Option<usize>,
-    extremes: Option<(usize, [f64; 2])>,
-    close: Option<(usize, Deferred)>,
+    extremes: Option<(usize, Extremes)>,
     poisoned: bool,
 }
 
 impl DirectionalStage {
-    const SUMS: usize = 23;
+    const EXTREMES: usize = 12;
+    const CLOSE: usize = Self::EXTREMES + 5;
+    const POISONED: usize = Self::CLOSE + 2;
+    const SUMS: usize = Self::POISONED + 1;
     pub(crate) const WORDS: usize = Self::SUMS + ScaledState::<3>::WORDS;
 
     pub(crate) fn new(line: DirectionalLine, period: usize) -> Self {
         Self {
             line, period, seen: 0, previous: None, sums: ScaledState::plain([0.0; 3]),
-            dx: 0.0, adx: 0.0, adx_seen: 0, previous_dx: None, extremes: None, close: None, poisoned: false,
+            dx: 0.0, adx: 0.0, adx_seen: 0, previous_dx: None, extremes: None, poisoned: false,
         }
+    }
+
+    pub(crate) fn rating_endpoint(&self) -> (usize, f64) {
+        let count = self.adx_seen.saturating_sub(self.period - 1).min(self.period);
+        (count, self.adx)
     }
 
     pub(crate) fn advance(
         &mut self, row: usize, input: RowInput<'_>, options: IndicatorOptions,
     ) -> Result<(bool, Option<f64>)> {
-        let extremes = input.read([0, 1], options.nan_policy)?;
-        let adjacent = |prior: usize| options.window_clock == Clock::Observations || prior.checked_add(1) == Some(row);
-        let reads = if let (Some([high, low]), Some((_, [prior_high, prior_low]))) =
-            (extremes, self.extremes.filter(|(prior, _)| adjacent(*prior)))
-        {
-            if self.line.movement() {
-                Some([high, prior_high, low, prior_low, 0.0])
-            } else if let Some((_, close)) = self.close.filter(|(prior, _)| adjacent(*prior)) {
-                let close = close.read(options.nan_policy)?;
-                Some([high, prior_high, low, prior_low, close])
-            } else {
-                None
-            }
+        let policy = options.nan_policy;
+        let movement = self.line.movement();
+        let current = if movement {
+            input.read([0, 1], policy)?.map(|values| Extremes { values, close: None })
         } else {
-            None
+            input.read([0, 1, 2], policy)?.map(|[high, low, close]| Extremes {
+                values: [high, low],
+                close: Some(Deferred::Number(close)),
+            })
         };
         let mut next = *self;
+        let prior = clock::advance_bar(&mut next.extremes, row, current, options.window_clock);
+        let mut reads = None;
+        if let Some((current, prior)) = current.zip(prior) {
+            let [high, low] = current.values;
+            let [prior_high, prior_low] = prior.values;
+            let close = if movement { Some(Deferred::Number(0.0)) } else { prior.close };
+            if let Some(close) = close {
+                reads = Some([high, prior_high, low, prior_low, close.read(policy)?]);
+            }
+        }
         let mut rejected = false;
         let result = reads.and_then(|reads| next.advance_math(row, reads, options, &mut rejected));
         if rejected { return Err(VolasError::Value("NaN in the directional index".into())); }
-        if extremes.is_some() || options.window_clock == Clock::Positions {
-            next.extremes = extremes.map(|extremes| (row, extremes));
-        }
-        if !self.line.movement() {
-            let close = input.deferred(2, options.nan_policy);
-            if close.is_some() || options.window_clock == Clock::Positions {
-                next.close = close.map(|close| (row, close));
-            }
-        }
         *self = next;
         Ok((reads.is_some(), result))
     }
@@ -112,11 +121,15 @@ impl DirectionalStage {
         words[5..7].copy_from_slice(&[self.dx, self.adx]);
         write_integer(self.adx_seen, &mut words[7..9]);
         write_optional_row(self.previous_dx, &mut words[9..12]);
-        write_optional_row(self.extremes.map(|(row, _)| row), &mut words[12..15]);
-        if let Some((_, extremes)) = self.extremes { words[15..17].copy_from_slice(&extremes); }
-        write_optional_row(self.close.map(|(row, _)| row), &mut words[17..20]);
-        if let Some((_, close)) = self.close { close.write(&mut words[20..22]); }
-        words[22] = f64::from(u8::from(self.poisoned));
+        let extremes = Self::EXTREMES;
+        write_optional_row(self.extremes.map(|(row, _)| row), &mut words[extremes..extremes + 3]);
+        if let Some((_, bar)) = self.extremes {
+            words[extremes + 3..Self::CLOSE].copy_from_slice(&bar.values);
+            if let Some(close) = bar.close {
+                close.write(&mut words[Self::CLOSE..Self::POISONED]);
+            }
+        }
+        words[Self::POISONED] = f64::from(u8::from(self.poisoned));
         self.sums.write_state(&mut words[Self::SUMS..Self::WORDS]);
     }
 
@@ -126,23 +139,33 @@ impl DirectionalStage {
         let seen = read_integer(&words.array::<2>(0))?;
         let previous = read_optional_row(&words.array::<3>(2))?;
         let previous_dx = read_optional_row(&words.array::<3>(9))?;
-        let extremes_row = read_optional_row(&words.array::<3>(12))?;
-        let close_row = read_optional_row(&words.array::<3>(17))?;
+        let bar_row = read_optional_row(&words.array::<3>(Self::EXTREMES))?;
         let adx_seen = read_integer(&words.array::<2>(7))?;
-        let poisoned = match read_u32(words.get(22))? { 0 => false, 1 => true, _ => return None };
-        let close = if let Some(row) = close_row {
-            if line.movement() { return None; }
-            Some((row, Deferred::restore(words.array::<2>(20))?))
-        } else {
-            if !words.sub(20, 2).is_zero() { return None; }
+        let dx = words.get(5);
+        let adx = words.get(6);
+        // DX is a percentage. ADX carries a sum until its seed is complete,
+        // then Wilder averages percentages. Either stage can propagate NaN.
+        if !(dx.is_nan() || (0.0..=100.0).contains(&dx))
+            || !(adx.is_nan() || (adx.is_finite() && adx >= 0.0))
+        {
+            return None;
+        }
+        let poisoned = match read_u32(words.get(Self::POISONED))? { 0 => false, 1 => true, _ => return None };
+        let close = if words.sub(Self::CLOSE, 2).is_zero() {
             None
+        } else {
+            Some(Deferred::restore(words.array(Self::CLOSE))?)
         };
-        let extremes = extremes_row.map(|row| (row, words.array::<2>(15)));
+        let extremes = bar_row.map(|row| (row, Extremes {
+            values: words.array(Self::EXTREMES + 3), close,
+        }));
         if previous != cursor.last_observation || (seen == 0) != previous.is_none()
             || seen > previous.map_or(0, |row| row - cursor.history_start + 1)
-            || [previous_dx, extremes_row, close_row].into_iter().flatten().any(|row| !cursor.range().contains(&row))
+            || [previous_dx, bar_row].into_iter().flatten().any(|row| !cursor.range().contains(&row))
             || adx_seen > seen || previous_dx.is_some() && adx_seen == 0
-            || (extremes.is_none() && !words.sub(15, 2).is_zero())
+            || (extremes.is_none() && !words.sub(Self::EXTREMES + 3, 5).is_zero())
+            || close.is_some() != (extremes.is_some() && !line.movement())
+            || matches!(close, Some(Deferred::OutsideFloatDomain(_)))
         {
             return None;
         }
@@ -154,8 +177,8 @@ impl DirectionalStage {
             return None;
         }
         Some(Self {
-            line, period, seen, previous, sums, dx: words.get(5), adx: words.get(6),
-            adx_seen, previous_dx, extremes, close, poisoned,
+            line, period, seen, previous, sums, dx, adx,
+            adx_seen, previous_dx, extremes, poisoned,
         })
     }
 
@@ -164,10 +187,10 @@ impl DirectionalStage {
         let period = self.period;
         self.seen = self.seen.saturating_add(1);
         let seen = self.seen;
-        let elapsed = self.previous.replace(row).map_or(1, |last| row - last);
+        let elapsed = clock::elapsed(options.recursive_clock, row, self.previous.replace(row), 1);
         let movement = matches!(self.line, PlusMovement | MinusMovement);
         let warmup = if movement { wilder_seed_bar(period).expect("positive period") } else { period };
-        self.poisoned |= reads.iter().any(|value| value.is_nan());
+        self.poisoned = (period > 1 && self.poisoned) || crate::missing::any_of(&reads);
         let plus_movement = matches!(self.line, PlusMovement);
         let poisoned = self.poisoned;
         let terms = |units: f64| {
@@ -183,7 +206,7 @@ impl DirectionalStage {
         if period == 1 { self.sums = ScaledState::plain([0.0; 3]); }
         wilder_advance(&mut self.sums, terms(1.0), terms, |sum, term| {
             if seeding { sum + term }
-            else if period > 1 && options.recursive_clock == Clock::Positions && elapsed > 1 {
+            else if period > 1 && elapsed > 1 {
                 let alpha = 1.0 / period as f64;
                 let old = (1.0 - alpha).powf(elapsed as f64);
                 ((Wide::of(sum) * old + Wide::of(term)) / (old + alpha)).value()
@@ -213,7 +236,7 @@ impl DirectionalStage {
                 self.adx_seen = self.adx_seen.saturating_add(1);
                 let first = period;
                 let elapsed = if dx.is_some() {
-                    self.previous_dx.replace(row).map_or(1, |last| row - last)
+                    clock::elapsed(options.recursive_clock, row, self.previous_dx.replace(row), 1)
                 } else {
                     1
                 };
@@ -221,7 +244,7 @@ impl DirectionalStage {
                     self.adx += dx.unwrap_or(0.0);
                     if self.adx_seen < first { return None; }
                     self.adx /= period as f64;
-                } else if period > 1 && options.recursive_clock == Clock::Positions && elapsed > 1 {
+                } else if period > 1 && elapsed > 1 {
                     let alpha = 1.0 / period as f64;
                     let old = (1.0 - alpha).powf(elapsed as f64);
                     self.adx = (self.adx * old + dx.expect("elapsed DX observation") * alpha) / (old + alpha);

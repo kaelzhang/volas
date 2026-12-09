@@ -86,11 +86,8 @@ def test_arrow_array_with_null_is_a_dict_column(value, arrow_dtype, dtype):
     pa = pytest.importorskip("pyarrow")
     col = volas.DataFrame({"x": pa.array([value, None], type=pa.type_for_alias(arrow_dtype))})["x"]
     assert col.dtype == dtype
-    if dtype == "float64":
-        assert col.to_list()[0] == value
-        assert np.isnan(col.to_list()[1])
-    else:
-        assert col.to_list() == [value, volas.NA]
+    assert col.to_list() == [value, volas.NA]
+    assert col.isna().to_list() == [False, True]
 
 
 @pytest.mark.parametrize("values", [pd.array([1, None], dtype="Int64"), [1, pd.NA]])

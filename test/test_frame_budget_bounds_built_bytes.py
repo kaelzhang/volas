@@ -20,6 +20,7 @@ Each probe runs in a child process and prints its outcome, under an RSS watchdog
 ([`run_probe`]); none allocates host-sized memory.
 """
 
+import struct
 import subprocess
 import sys
 import time
@@ -159,9 +160,9 @@ def test_a_masked_object_array_given_longer_strings_after_admission_is_refused()
 
 
 def test_a_pandas_object_series_given_longer_strings_after_admission_is_refused():
-    # an `object` Series in a dict is an array-like: its `object` values are read in place
+    # An object Series is planned through its pandas backing.
     setup = 'col = pd.Series(["a"] * n, dtype=object)\ndef change(): col.iloc[:] = "bb"'
-    assert outcome(setup) == changed('array-like', text_bytes(1), text_bytes(2))
+    assert outcome(setup) == changed('pandas Series', text_bytes(1), text_bytes(2))
 
 
 def test_a_pandas_python_string_series_is_read_from_its_backing_when_built():
@@ -280,7 +281,8 @@ col = Values()''',
 @pytest.mark.parametrize('source', UNPRICED)
 def test_text_a_conversion_makes_past_the_frame_budget_is_refused_before_it_is_built(source):
     filler_rows = (_host_memory_bytes() - SPARE) // 8
-    left = _host_memory_bytes() - 8 * filler_rows
+    # The conversion keeps one object slot per row while it builds the string column.
+    left = _host_memory_bytes() - 8 * filler_rows - struct.calcsize('P') * N
     setup = BUDGET.format(filler_rows=filler_rows, setup=UNPRICED[source])
     built = text_bytes(1000)
     assert outcome(setup, 'volas.DataFrame({"a": col, "b": filler})') == (
@@ -447,7 +449,10 @@ def test_an_assigned_sequence_yielding_past_its_length_is_refused_at_the_first_e
     assert outcome(setup, build, after='print("yielded", yielded)') == f'{more("sequence")}\nyielded {N + 1}'
 
 
-def test_a_sequence_without_a_length_is_still_read_where_one_column_is_built():
-    # assignment builds one column, admitted as its items are read
+def test_a_sequence_needs_a_length_before_a_single_column_is_built():
     setup = LENGTHLESS['sequence'] + '\ndf = volas.DataFrame({"a": list(range(n))})\ndef change(): pass'
-    assert outcome(setup, 'df.__setitem__("b", Col()) or df') == "built 6 {'a': 'int64', 'b': 'int64'}"
+    assert outcome(setup, 'df.__setitem__("b", Col()) or df', after='print(df.columns)') == f"{NO_LENGTH}\n['a']"
+    setup += '\nclass Sized(Col):\n    def __len__(self): return n'
+    assert outcome(setup, 'df.__setitem__("b", Sized()) or df', after='print(df["b"].to_list())') == (
+        "built 6 {'a': 'int64', 'b': 'int64'}\n[0, 1, 2, 3, 4, 5]"
+    )

@@ -85,8 +85,9 @@ impl StateCredit {
     ) -> Result<Self> {
         workspace.check(1, resident.saturating_add(bytes))?;
         let bytes = u64::try_from(bytes).map_err(|_| reservation_error(1, role))?;
-        let occupied = workspace.state_capacity().get().limit as u128 - workspace.capacity();
-        let credit = Credit::reserve(workspace.state_capacity(), 1, bytes, resident.saturating_add(occupied), role)?;
+        let capacity = workspace.state_capacity(role)?;
+        let occupied = capacity.get().limit as u128 - workspace.capacity();
+        let credit = Credit::reserve(capacity, 1, bytes, resident.saturating_add(occupied), role)?;
         Ok(Self { role, credit: Some(credit), budget: workspace.state_budget().cloned() })
     }
 }
@@ -143,17 +144,17 @@ impl StateWorkspace {
 
     /// Share the upstream accounting for a phased operation whose earlier
     /// allocations can stay resident while it builds replacement buffers.
-    pub(crate) fn within(role: &'static str, workspace: &AdmittedWorkspace) -> Self {
-        let capacity = workspace.state_capacity().clone();
+    pub(crate) fn within(role: &'static str, workspace: &AdmittedWorkspace) -> Result<Self> {
+        let capacity = workspace.state_capacity(role)?.clone();
         let local_resident = capacity.get().limit as u128 - workspace.capacity();
-        Self {
+        Ok(Self {
             role, capacity, budget: workspace.state_budget().cloned(), upstream: None,
             local_resident, budget_resident: 0,
-        }
+        })
     }
 
     pub(crate) fn set_phase(&mut self, workspace: &AdmittedWorkspace) -> Result<()> {
-        if self.capacity.identity() != workspace.state_capacity().identity() {
+        if self.capacity.identity() != workspace.state_capacity(self.role)?.identity() {
             return Err(reservation_error(1, self.role));
         }
         self.local_resident = self.capacity.get().limit as u128 - workspace.capacity();
@@ -241,7 +242,7 @@ impl StateReservation<'_> {
 
 }
 
-fn try_box<T>(value: T, role: &'static str) -> Result<Box<T>> {
+pub(crate) fn try_box<T>(value: T, role: &'static str) -> Result<Box<T>> {
     let layout = Layout::new::<T>();
     if layout.size() == 0 {
         return Ok(Box::new(value));

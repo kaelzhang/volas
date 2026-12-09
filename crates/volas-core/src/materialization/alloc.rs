@@ -2,7 +2,7 @@
 
 use crate::error::Result;
 use crate::strbuf::StrBufferBuilder;
-use crate::validity::{Validity, ValidityBuilder};
+use crate::validity::{words_for, Validity, ValidityBuilder};
 
 use super::plan::PlanSlot;
 use super::reservation_error;
@@ -25,11 +25,21 @@ impl WorkspaceSlot {
 pub struct AdmittedWorkspace {
     role: &'static str,
     remaining: Option<u64>,
-    state_capacity: super::state::StateShare<super::state::Capacity>,
+    state_capacity: Option<super::state::StateShare<super::state::Capacity>>,
     state_budget: Option<super::state::StateShare<super::state::Capacity>>,
 }
 
 impl AdmittedWorkspace {
+    /// Host headroom for transient scratch, with no state credit ledger to allocate.
+    pub(crate) fn host_scratch(role: &'static str, resident: u128) -> Result<Self> {
+        let budget = super::MemoryBudget::host_default();
+        budget.check_transient(1, resident, role)?;
+        Ok(Self {
+            role, remaining: Some((budget.remaining() - resident) as u64),
+            state_capacity: None, state_budget: None,
+        })
+    }
+
     /// Heap storage for the workspace's shared capacity token.
     #[doc(hidden)]
     pub const fn owner_bytes() -> u128 {
@@ -52,8 +62,8 @@ impl AdmittedWorkspace {
         Ok(super::MemoryBudget::with_cap(Some((self.capacity() - live_bytes) as u64)))
     }
 
-    pub(super) fn state_capacity(&self) -> &super::state::StateShare<super::state::Capacity> {
-        &self.state_capacity
+    pub(super) fn state_capacity(&self, role: &'static str) -> Result<&super::state::StateShare<super::state::Capacity>> {
+        self.state_capacity.as_ref().ok_or_else(|| reservation_error(1, role))
     }
 
     pub(super) fn state_budget(&self) -> Option<&super::state::StateShare<super::state::Capacity>> {
@@ -229,7 +239,7 @@ impl AdmittedPlan {
         )?;
         self.charge_slot(persistent_slot, persistent);
         self.charge_slot(transient_slot, transient);
-        Ok(AdmittedWorkspace { role: self.role, remaining: Some(capacity), state_capacity, state_budget: None })
+        Ok(AdmittedWorkspace { role: self.role, remaining: Some(capacity), state_capacity: Some(state_capacity), state_budget: None })
     }
 
     /// Account for state allocations as they materialize in this workspace.
@@ -339,18 +349,21 @@ impl AdmittedPlan {
 
     /// Redeem an all-missing [`Validity`] bitmap for `len` cells.
     pub fn alloc_validity_all_missing(&mut self, slot: PlanSlot, len: usize) -> Result<Validity> {
-        let words = if len == 0 { 0 } else { len.div_ceil(64) };
-        let storage = self.alloc_repeat::<u64>(slot, 0, words)?;
+        let storage = self.alloc_repeat::<u64>(slot, 0, words_for(len))?;
         Ok(Validity::from_all_missing_words(storage, len))
     }
 
-    /// Redeem a bitmap for a known warm-up prefix and a fully valid suffix.
+    /// Redeem inline validity for a known warm-up prefix and a fully valid suffix.
     pub fn alloc_validity_with_missing_prefix(&mut self, slot: PlanSlot, len: usize, missing: usize) -> Result<Validity> {
-        let missing = missing.min(len);
-        if missing == 0 { return Ok(Validity::dense()); }
-        if missing == len { return self.alloc_validity_all_missing(slot, len); }
-        let storage = self.alloc_repeat::<u64>(slot, u64::MAX, len.div_ceil(64))?;
-        Ok(Validity::from_present_suffix_words(storage, len, missing))
+        self.charge_slot(slot, 0);
+        Ok(Validity::missing_prefix(len, missing))
+    }
+
+    /// Publish the values already allocated under the result slot without
+    /// another allocation. The first clone or export can share the values in place.
+    pub fn publish_f64_with_missing_prefix(&mut self, slot: PlanSlot, values: Vec<f64>, missing: usize) -> Result<crate::Column> {
+        let validity = self.alloc_validity_with_missing_prefix(slot, values.len(), missing)?;
+        crate::Column::from_f64_buffer(crate::Buffer::from_unique_vec(values), validity)
     }
 
     /// Redeem a [`Validity`] bitmap built from `iter` (`true` = present) for `len` cells.
@@ -360,14 +373,13 @@ impl AdmittedPlan {
         len: usize,
         iter: impl IntoIterator<Item = bool>,
     ) -> Result<Validity> {
-        let words = if len == 0 { 0 } else { len.div_ceil(64) };
-        let storage = self.alloc_repeat::<u64>(slot, 0, words)?;
+        let storage = self.alloc_repeat::<u64>(slot, 0, words_for(len))?;
         Ok(Validity::from_valid_words_iter(storage, len, iter))
     }
 
     /// Redeem a validity bitmap whose flags arrive in consecutive batches.
     pub fn alloc_validity_builder(&mut self, slot: PlanSlot, len: usize) -> Result<ValidityBuilder> {
-        let storage = self.alloc_repeat::<u64>(slot, 0, len.div_ceil(64))?;
+        let storage = self.alloc_repeat::<u64>(slot, 0, words_for(len))?;
         Ok(ValidityBuilder::new(storage, len))
     }
 

@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 
 from volas import DataFrame
+from test.harness.continuation import raw_checkpoint_for
 
 
 def held_history(mode, order=('close', 'volume')):
@@ -110,7 +111,9 @@ def test_multibar_position_overflow_keeps_the_open_period_and_cache():
     fine = incoming(stamp, 10)
     live = DataFrame(fine, time_frame='1d', cumulators={'close': 'sum'})
     restore, (state,) = live.__reduce__()
-    live = restore({**state, 'origin': 2**53 - 2})
+    origin = 2**53 - 2
+    directory = [(start + origin, end + origin, generation) for start, end, generation in state['source_history']]
+    live = restore({**state, 'origin': origin, 'source_history': directory})
     live['ma:2']
     before = pickle.dumps(live)
     bars = DataFrame({'close': [1, 20, 30], 'volume': [0, 0, 0]},
@@ -128,20 +131,27 @@ def test_multibar_position_overflow_keeps_the_open_period_and_cache():
 
 def test_multibar_fold_checks_each_intermediate_value_against_raw_history():
     stamp = pd.Timestamp('2024-01-01')
-    live = DataFrame(incoming(stamp, 2**53), time_frame='1d', cumulators={'close': 'sum'})
-    live['ema:2']
+    source = DataFrame(
+        {'close': [1, 2**53], 'volume': [0, 0]},
+        index=[stamp - pd.Timedelta(days=1), stamp],
+        time_frame='1d', cumulators={'close': 'sum'},
+    )
+    source['ema:2']
+    live = source.iloc[1:]
     restore, (state,) = live.__reduce__()
     cache, = state['computed']
-    checkpoint = {'at': 0, 'state': None, 'raw_rows': 1, 'raw': [
-        ('close', ('float64', np.array([1.0]), None)),
-    ]}
-    live = restore({**state, 'origin': 1, 'computed': [
+    checkpoint = raw_checkpoint_for(state, cache, 1, [
+        ('close', ('int64', np.array([1], dtype=np.int64), None)),
+    ])
+    # The checkpoint matches the bound dtype. The lead records the earlier
+    # floating representation and still makes every intermediate sum exact.
+    live = restore({**state, 'lead': [('close', ('float64', np.array([1.0]), None))], 'computed': [
         {**cache, 'checkpoint': checkpoint, 'state': None, 'state_before_last': None},
     ]})
     before = pickle.dumps(live)
     bars = DataFrame({'close': [0, 1, -2], 'volume': [0, 0, 0]},
                      index=pd.date_range(stamp + pd.Timedelta(minutes=1), periods=3, freq='min'))
-    with pytest.raises(TypeError, match='reads its checkpoint'):
+    with pytest.raises(TypeError, match='9007199254740993 is not exactly representable as float64'):
         live.append(bars)
     assert pickle.dumps(live) == before
     live.append(incoming(stamp + pd.Timedelta(minutes=2), -1))
@@ -163,18 +173,39 @@ def test_multibar_commit_matches_single_bar_folds(first_minute):
         frame.fulfill()
         frame.append(incoming(stamp + pd.Timedelta(days=1, minutes=3), -1))
         frame.fulfill()
-    assert pickle.dumps(batch) == pickle.dumps(serial)
+    def comparable_state(frame):
+        _, (state,) = frame.__reduce__()
+        generations = {}
+        directory = []
+        for start, end, source in state['source_history']:
+            directory.append((start, end, generations.setdefault(source, len(generations))))
+        state['source_history'] = directory
+        for column in state['computed']:
+            for field in ('state', 'state_before_last', 'checkpoint'):
+                if point := column[field]:
+                    binding = point['binding']
+                    generation = generations[binding['source']]
+                    at = binding['covered'][1] - 1
+                    assert any(start <= at < end and source == generation for start, end, source in directory)
+                    binding['source'] = generation
+        return pickle.dumps(state)
+
+    assert comparable_state(batch) == comparable_state(serial)
 
 
 def test_integer_write_with_exact_integer_history_stays_exact():
     stamp = pd.Timestamp('2024-01-01')
-    live = DataFrame(incoming(stamp, 1, volume=3), time_frame='1d')
-    live['ema:2@volume']
+    source = DataFrame(
+        {'close': [1, 1], 'volume': [1, 3]},
+        index=[stamp - pd.Timedelta(days=1), stamp], time_frame='1d',
+    )
+    source['ema:2@volume']
+    live = source.iloc[1:]
     restore, (state,) = live.__reduce__()
     cache, = state['computed']
     history = [('volume', ('int64', np.array([1], dtype=np.int64), None))]
-    checkpoint = {'at': 0, 'state': None, 'raw_rows': 1, 'raw': history}
-    live = restore({**state, 'origin': 1, 'lead_rows': 1, 'lead': history, 'computed': [
+    checkpoint = raw_checkpoint_for(state, cache, 1, history)
+    live = restore({**state, 'lead_rows': 1, 'lead': history, 'computed': [
         {**cache, 'checkpoint': checkpoint, 'state': None, 'state_before_last': None},
     ]})
     value = 2**53 + 1

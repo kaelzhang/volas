@@ -79,9 +79,17 @@ impl<'a> RowGroups<'a> {
     }
 
     fn reduce_inner(&self, source: &Column, op: CombineOp, spare: usize, bytes: usize, headroom: bool) -> GroupResult<Column> {
-        let mut mat = MaterializationPlan::new("column values", self.len());
-        let fold = self.plan_fold_inner(&mut mat, source, op, ReductionOptions::default(), spare, bytes, headroom)?;
-        let mut admitted = mat.admit(&mut MemoryBudget::host_default()).map_err(|error| (0, error))?;
+        let count = self.len();
+        let capacity = FoldCapacity { spare, bytes, headroom };
+        let role = "column values";
+        let mut budget = MemoryBudget::host_default();
+        if source.len() == self.source_len && op.supports(source.dtype()) && op.result_dtype(source.dtype()) == DType::Utf8 {
+            let lower = capacity.text_storage(count, 0, false).map_err(|error| (0, error))?;
+            budget.check_transient(count, lower.buffer_kind(DType::Utf8).bytes(), role).map_err(|error| (0, error))?;
+        }
+        let mut mat = MaterializationPlan::new(role, count);
+        let fold = self.plan_fold_inner(&mut mat, source, op, ReductionOptions::default(), capacity)?;
+        let mut admitted = mat.admit(&mut budget).map_err(|error| (0, error))?;
         let reduced = fold.execute(&mut admitted)?;
         admitted.finish();
         Ok(reduced)
@@ -97,7 +105,7 @@ impl<'a> RowGroups<'a> {
         spare: usize,
         bytes: usize,
     ) -> GroupResult<FoldPlan<'a, 'c>> {
-        self.plan_fold_inner(mat, source, op, options, spare, bytes, false)
+        self.plan_fold_inner(mat, source, op, options, FoldCapacity { spare, bytes, headroom: false })
     }
 
     fn selections(self) -> impl ExactSizeIterator<Item = &'a [usize]> {
@@ -114,10 +122,9 @@ impl<'a> RowGroups<'a> {
         source: &'c Column,
         op: CombineOp,
         options: ReductionOptions,
-        spare: usize,
-        bytes: usize,
-        headroom: bool,
+        capacity: FoldCapacity,
     ) -> GroupResult<FoldPlan<'a, 'c>> {
+        let spare = capacity.spare;
         if source.len() != self.source_len { return Err(group_error(0)); }
         let dtype = source.dtype();
         if !op.supports(dtype) { return Err((0, op.unsupported(dtype))); }
@@ -133,17 +140,7 @@ impl<'a> RowGroups<'a> {
                     None => missing = true,
                 }
             }
-            let validity = bitmap(count, missing);
-            let (rows, bytes) = if headroom && count != 0 {
-                (count + 1, payload.saturating_add(8))
-            } else {
-                super::gather::str_gather_capacities(count, payload, spare, bytes)
-                    .map_err(|error| (0, error))?
-            };
-            FoldStorage {
-                rows: count, spare_rows: rows - count, payload_bytes: payload,
-                spare_bytes: bytes - payload, validity,
-            }
+            capacity.text_storage(count, payload, missing).map_err(|error| (0, error))?
         } else {
             let missing = count != 0 && op != CombineOp::Count && (source.has_missing()
                 || (dtype.is_float() && options.nan_policy == NanPolicy::Omit)
@@ -159,14 +156,35 @@ impl<'a> RowGroups<'a> {
             FoldStorage { rows, validity, ..FoldStorage::empty() }
         };
         let slot = mat.push(capacity.buffer_kind(output), SharingMode::Owned, Lifetime::Persistent);
-        let workspace = if count != 0 && dtype.is_numeric() && op.numeric_reduction().is_some() {
-            let bytes = std::mem::size_of::<crate::NumericFold>() as u64;
+        let workspace = op.numeric_reduction().filter(|_| count != 0 && dtype.is_numeric()).map(|operation| {
+            let bytes = crate::NumericFold::workspace_bytes(dtype, operation) as u64;
             let slot = mat.push(BufferKind::Overhead { bytes: u128::from(bytes) }, SharingMode::Owned, Lifetime::Transient { stage: 0 });
-            Some((slot, bytes))
-        } else {
-            None
-        };
+            (slot, bytes)
+        });
         Ok(FoldPlan { groups: *self, source, op, options, capacity, slot, workspace })
+    }
+}
+
+struct FoldCapacity {
+    spare: usize,
+    bytes: usize,
+    headroom: bool,
+}
+
+impl FoldCapacity {
+    fn text_storage(&self, count: usize, payload: u128, missing: bool) -> Result<FoldStorage> {
+        let (rows, bytes) = if self.headroom && count != 0 {
+            (count + 1, payload.saturating_add(8))
+        } else {
+            super::gather::str_gather_capacities(count, payload, self.spare, self.bytes)?
+        };
+        Ok(FoldStorage {
+            rows: count,
+            spare_rows: rows - count,
+            payload_bytes: payload,
+            spare_bytes: bytes - payload,
+            validity: bitmap(count, missing),
+        })
     }
 }
 
@@ -215,7 +233,8 @@ impl FoldPlan<'_, '_> {
             bytes
         });
         let mut budget = MemoryBudget::with_cap(Some(bytes));
-        source.reduce_groups_admitted(op, options, groups.selections(), capacity, admitted, slot, &mut budget)
+        let output = super::fold::FoldOutput { capacity, admitted, slot };
+        source.reduce_groups_admitted(op, options, groups.selections(), output, &mut budget)
     }
 }
 

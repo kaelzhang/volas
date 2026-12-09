@@ -80,6 +80,79 @@ fn refresh(frame: &mut DataFrame) {
 }
 
 #[test]
+fn observation_ring_checkpoints_retain_gapped_inputs_at_absolute_positions() {
+    let rows = 36;
+    let columns = (0..4).map(|slot| {
+        let valid = Validity::from_valid_iter(rows, (0..rows).map(|row| {
+            !matches!(row, 9..=12 | 20..=22) && (row + slot) % 11 != 3
+        })).unwrap();
+        Column::f64_with((0..rows).map(|row| {
+            50.0 + (row * (slot + 3) % 19) as f64 / 8.0 + slot as f64
+        }).collect(), valid).unwrap()
+    }).collect();
+    let data = DataFrame::new(["open", "high", "low", "close"].map(str::to_owned).into(), columns, None)
+        .unwrap().with_origin(200).unwrap();
+    let options = IndicatorOptions::default();
+    for text in ["cci:3", "relative_vigor:3", "relative_vigor.signal:3", "hhv:3", "change:3"] {
+        let node = parse(text).unwrap();
+        let full = execute(&data, &node, options).unwrap();
+        for cut in [13, 21, 29] {
+            let point = capture(&data, &node, cut, options).unwrap().unwrap();
+            assert!(point.state.is_some() && point.raw.is_empty(), "{text} at {cut}");
+            let tail = retained_with_source_proof(&data, cut);
+            let (values, end) = resume(&tail, &node, &point, 0..tail.height(), data.origin());
+            assert_same(&values, &full.slice(cut, rows).unwrap());
+            assert_eq!(end.binding().covered, 200..236, "{text} at {cut}");
+            let expected = capture(&data, &node, rows, options).unwrap().unwrap();
+            assert_eq!(words_bits(end.state.as_deref().unwrap()), words_bits(expected.state.as_deref().unwrap()));
+        }
+    }
+}
+
+#[test]
+fn hhv_compares_wide_integer_observations_before_projecting_the_maximum() {
+    let low = -(1_i64 << 53) - 1;
+    let data = DataFrame::new(vec!["high".into()], vec![Column::i64_from_options([
+        Some(low), None, Some(low + 1), Some(low), Some(8),
+    ])], None).unwrap();
+    let node = parse("hhv:2").unwrap();
+    let options = IndicatorOptions::default();
+    let expected = [None, None, Some((low + 1) as f64), Some((low + 1) as f64), Some(8.0)];
+    let (values, after, before) = execute_with_states(&data, &node, options).unwrap();
+    assert_eq!(float_bits(&values), expected.map(|value| value.map(f64::to_bits)));
+    assert!(after.is_none() && before.is_none());
+    assert_same(&values, &execute(&data, &node, options).unwrap());
+}
+
+#[test]
+fn mavp_cache_keeps_covered_endpoints_through_the_warmup_boundary() {
+    let data = DataFrame::new(vec!["close".into(), "periods".into()], vec![
+        Column::f64((1..=19).map(f64::from).collect()), Column::f64(vec![3.0; 19]),
+    ], None).unwrap();
+    let node = directive("mavp:2,16,1@close,periods");
+    let options = IndicatorOptions::default();
+    let batch = execute(&data, &node, options).unwrap();
+    let mut cached = data.slice_data(0, 10).unwrap();
+    install(&mut cached, &node, options);
+    for end in 11..=data.height() {
+        cached.append(&data.slice_data(end - 1, end).unwrap()).unwrap();
+        refresh(&mut cached);
+        assert_same(cached.column(CACHE).unwrap(), &batch.slice(0, end).unwrap());
+        let (_, endpoints) = cached.computed_tail(CACHE, end - 1).unwrap();
+        let (_, after, before, _) =
+            volas_directive::exec::execute_for_cache(&data.slice_data(0, end).unwrap(), &node, options).unwrap();
+        for ((state, expected), at) in endpoints.into_iter().zip([after, before]).zip([end, end - 1]) {
+            let state = state.unwrap();
+            let snapshot = state.snapshot(0, &mut MemoryBudget::host_default()).unwrap();
+            assert_eq!(words_bits(snapshot.as_ref()), words_bits(expected.as_deref().unwrap()), "end {end}, endpoint {at}");
+        }
+        if end >= 16 {
+            assert!(cached.computed_resume_buffer(CACHE).unwrap().words().is_some(), "end {end} should carry an owned covered state");
+        }
+    }
+}
+
+#[test]
 fn inverse_keeps_unknown_and_nan_has_numeric_truth() {
     let data = frame(&[Some(NAN), None, Some(1.0), Some(0.0)]);
     assert_eq!(bools(&eval(&data, "~close")), [Some(false), None, Some(false), Some(true)]);
@@ -530,47 +603,12 @@ fn advance_one(data: &mut DataFrame, node: &Ast) -> volas_core::Result<Option<Sc
 }
 
 fn assert_cache_endpoints(data: &DataFrame, node: &Ast, options: IndicatorOptions) {
-    let (values, after, before) = execute_with_states(data, node, options).unwrap();
+    let (values, after, before, _) = volas_directive::exec::execute_for_cache(data, node, options).unwrap();
     assert_same(data.column(CACHE).unwrap(), &values);
     let saved = data.continuation().unwrap();
     let cache = &saved.computed[0];
     assert_eq!(words_bits(&cache.state.as_ref().unwrap().words), words_bits(&after.unwrap()));
     assert_eq!(words_bits(&cache.state_before_last.as_ref().unwrap().words), words_bits(&before.unwrap()));
-}
-
-fn step_workspace(bytes: u128) -> volas_core::materialization::AdmittedWorkspace {
-    let mut plan = volas_core::MaterializationPlan::new("cache step", 1);
-    let slot = plan.push_workspace(0, bytes);
-    let mut admitted = plan.admit(&mut MemoryBudget::host_default()).unwrap();
-    let workspace = admitted.workspace(slot).unwrap();
-    admitted.finish();
-    workspace
-}
-
-#[test]
-fn adaptive_cache_steps_in_its_ring_without_owned_restore_capacity() {
-    use volas_compute::raw::indicators::MaStage;
-    use volas_compute::resume::{IndicatorCodec, IndicatorKernel};
-    use volas_directive::frame_runtime::advance_cached_in;
-
-    let options = IndicatorOptions::default();
-    let period = 2048;
-    let codec = IndicatorCodec::new(IndicatorKernel::MovingAverage(MaStage::new(period, 6).unwrap()), options).unwrap();
-    assert_eq!(codec.ring_node_count().unwrap(), 1);
-    let mut data = frame(&(0..period + 2).map(|row| Some(20.0 + (row % 17) as f64)).collect::<Vec<_>>());
-    let node = install_for_step(&mut data, "kama:2048", options);
-    data.append(&frame(&[Some(31.0)])).unwrap();
-    assert!(advance_one(&mut data, &node).unwrap().is_some());
-
-    data.append(&frame(&[Some(27.0)])).unwrap();
-    let row = data.height() - 1;
-    let state = data.computed_resume_buffer(CACHE).unwrap();
-    // Leave room for the candidate and borrowed scratch, below the owned restore peak.
-    let bytes = state.allocated_bytes() + codec.max_state_words().unwrap() as u128 * 8
-        + codec.peak_state_bytes().unwrap() - period as u128 * 8;
-    assert!(advance_cached_in(&mut data, CACHE, &node, (row, 0), None, &step_workspace(bytes))
-        .unwrap().is_some());
-    assert_cache_endpoints(&data, &node, options);
 }
 
 #[test]
@@ -602,7 +640,7 @@ fn multi_ring_chain_publishes_and_restores_both_endpoints() {
 }
 
 #[test]
-fn large_mavp_bank_and_mixed_ppo_advance_in_borrowed_rings() {
+fn covered_mavp_and_mixed_ppo_advance_with_their_own_storage() {
     use volas_core::Clock;
     use volas_core::dataframe::RingLayout;
 
@@ -618,7 +656,7 @@ fn large_mavp_bank_and_mixed_ppo_advance_in_borrowed_rings() {
     for (price, period) in [(19.0, f64::INFINITY), (7.0, f64::NEG_INFINITY), (13.0, 4.5)] {
         mavp.append(&mavp_frame(vec![price], vec![period])).unwrap();
         assert!(advance_one(&mut mavp, &node).unwrap().is_some());
-        assert!(mavp.computed_resume_state(CACHE).is_none());
+        assert!(mavp.computed_resume_state(CACHE).is_some());
         assert_cache_endpoints(&mavp, &node, options);
     }
 
@@ -632,141 +670,8 @@ fn large_mavp_bank_and_mixed_ppo_advance_in_borrowed_rings() {
     }
 }
 
-fn nullable_bars() -> DataFrame {
-    nullable_bars_with_nan(None)
-}
-
-fn nullable_bars_with_nan(nan_row: Option<usize>) -> DataFrame {
-    let names = ["high", "low", "close", "volume", "open"];
-    let columns = names.iter().enumerate().map(|(slot, _)| {
-        let values = (0..96).map(|row| {
-            let close = 50.0 + (row as f64 * 0.43).sin() + row as f64 / 32.0;
-            match slot {
-                0 => close + 1.0 + (row % 5) as f64 / 8.0,
-                1 => close - 1.0 - (row % 3) as f64 / 8.0,
-                2 if nan_row == Some(row) => NAN,
-                2 => close,
-                3 => 100.0 + ((row * 13) % 23) as f64,
-                _ => close + (row as f64 * 0.21).cos() / 4.0,
-            }
-        }).collect::<Vec<_>>();
-        let gaps = [[0, 37, 90], [0, 43, 91], [1, 41, 92], [0, 47, 93], [2, 45, 94]];
-        let validity = Validity::from_valid_iter(values.len(), (0..values.len()).map(|row| {
-            !gaps[slot].contains(&row)
-        })).unwrap();
-        Column::f64_with(values, validity).unwrap()
-    }).collect();
-    DataFrame::new(names.map(str::to_owned).to_vec(), columns, None).unwrap().with_origin(120).unwrap()
-}
-
-fn assert_indicator_continuation(expressions: &[&str]) {
-    assert_indicator_continuation_with_clocks(expressions, true);
-}
-
-fn assert_indicator_continuation_with_clocks(expressions: &[&str], position_recursion: bool) {
-    use volas_core::Clock;
-
-    let data = nullable_bars();
-    let since = data.origin();
-    let end = data.height();
-    for (recursive_clock, window_clock) in [
-        (Clock::Observations, Clock::Observations),
-        (Clock::Positions, Clock::Positions),
-        (Clock::Positions, Clock::Observations),
-    ] {
-        if !position_recursion && recursive_clock == Clock::Positions { continue; }
-        let options = IndicatorOptions { recursive_clock, window_clock, ..IndicatorOptions::default() };
-        for &expression in expressions {
-            let node = directive(expression);
-            let full = execute(&data, &node, options).unwrap_or_else(|error| panic!("{expression}: {error}"));
-            let (captured, after, _) = execute_with_states(&data, &node, options).unwrap();
-            assert_eq!(float_bits(&captured), float_bits(&full), "{expression} capture");
-            assert!((80..end).any(|row| full.is_valid(row)), "{expression} never became ready");
-            let after = words_bits(&after.expect("final math state"));
-            for cut in [1, 2, 37, 41, 42, 43, 89, 92, 93] {
-                let prior = capture(&data, &node, cut, options).unwrap().expect("typed seed or active state");
-                assert!(prior.state.is_some(), "{expression} used raw replay at {cut}");
-                let (tail, point) = execute_resume(
-                    &data, &node, &prior, cut..end, since, options, &mut MemoryBudget::host_default(),
-                ).unwrap_or_else(|error| panic!("{expression} at {cut}: {error}")).expect("range continuation");
-                assert_eq!(float_bits(&tail), float_bits(&full.slice(cut, end).unwrap()), "{expression} at {cut}");
-                assert_eq!(words_bits(point.state.as_deref().unwrap()), after, "{expression} state at {cut}");
-            }
-
-            let mut cached = data.slice_data(0, 89).unwrap();
-            let node = install_for_step(&mut cached, expression, options);
-            for row in 89..end {
-                cached.append(&data.slice_data(row, row + 1).unwrap()).unwrap();
-                let output = advance_one(&mut cached, &node).unwrap().expect("cache step publishes NA or a value");
-                match (output, full.numeric_scalar_at(row).unwrap()) {
-                    (Scalar::NA(actual), Scalar::NA(expected)) => assert_eq!(actual, expected, "{expression} at {row}"),
-                    (Scalar::F64(actual), Scalar::F64(expected)) => {
-                        assert_eq!(actual.to_bits(), expected.to_bits(), "{expression} at {row}");
-                    }
-                    pair => panic!("{expression} at {row}: {pair:?}"),
-                }
-            }
-            assert_cache_endpoints(&cached, &node, options);
-        }
-    }
-}
-
-#[test]
-fn average_difference_and_percentage_resume_across_na_gaps() {
-    assert_indicator_continuation(&[
-        "apo:6,2,1", "apo:6,2,0", "macdext:6,0,2,1", "macdext.signal:6,0,2,1,3,5",
-        "macdext.histogram:6,0,2,1,3,1", "ppo:6,2,0", "ppo:6,2,2", "ppo:6,2,1", "bias:4", "dma.ama:5,2,3",
-    ]);
-}
-
-#[test]
-fn stochastic_observes_extrema_on_rows_without_close() {
-    assert_indicator_continuation(&[
-        "stochf.d:3,2,0", "stoch.k:3,2,1", "stoch.d:3,2,0,2,1",
-        "stochrsi.k:3,3", "stochrsi.d:3,3,2,1", "stoch_momentum:3,2", "stoch_momentum.signal:3,2,2",
-    ]);
-}
-
-#[test]
-fn gain_loss_and_directional_resume_across_independent_na_gaps() {
-    assert_indicator_continuation(&[
-        "rsi:3", "cmo:3", "plus_dm:3", "minus_dm:3", "plus_di:3", "minus_di:3", "dx:3", "adx:3", "adxr:3",
-    ]);
-}
-
-#[test]
-fn hilbert_outputs_resume_across_na_gaps() {
-    assert_indicator_continuation_with_clocks(&[
-        "ht_dcperiod", "ht_dcphase", "ht_phasor", "ht_phasor.quadrature", "ht_sine", "ht_sine.leadsine",
-        "ht_trendline", "ht_trendmode", "mama", "mama.fama",
-    ], false);
-}
-
-#[test]
-fn volatility_resumes_close_only_and_true_range_only_observations() {
-    assert_indicator_continuation(&[
-        "atr:3", "natr:3", "keltner:3", "keltner.upper:3,2", "keltner.lower:3,2", "kcw:3,2",
-        "supertrend:3", "supertrend.direction:3",
-    ]);
-}
-
-#[test]
-fn cumulative_lines_resume_across_independent_na_gaps() {
-    assert_indicator_continuation(&["ad", "adosc:2,4", "obv", "pvt", "nvi", "pvi", "wad"]);
-}
-
-#[test]
-fn raw_stochastic_lines_keep_typed_warmup_and_remain_stateless() {
-    let data = nullable_bars();
-    let options = IndicatorOptions::default();
-    let expected = eval(&data, "stochf.d:3,1,0");
-    for expression in ["rsv:3", "stochf.k:3"] {
-        let node = directive(expression);
-        let (values, after, before) = execute_with_states(&data, &node, options).unwrap();
-        assert_same(&values, &expected);
-        assert!(after.is_none() && before.is_none());
-    }
-}
+// Keep these cases in this test target under their existing libtest names.
+include!("na_model_continuation/nullable_indicators.rs");
 
 #[test]
 fn six_comparisons_distinguish_nan_from_na() {
@@ -784,142 +689,6 @@ fn six_comparisons_distinguish_nan_from_na() {
 }
 
 #[test]
-fn nullable_indicators_do_not_read_the_na_payload() {
-    let bars = |payload| {
-        let close = vec![5.0, 6.0, 8.0, 9.0, 10.0, payload, 11.0, 13.0, 13.5, 14.0, 16.0, 17.0];
-        let mask = Validity::from_valid_iter(close.len(), (0..close.len()).map(|row| row != 5)).unwrap();
-        DataFrame::new(
-            vec!["high".into(), "low".into(), "close".into()],
-            vec![Column::f64(vec![20.0; close.len()]), Column::f64(vec![1.0; close.len()]),
-                 Column::f64_with(close, mask).unwrap()],
-            None,
-        ).unwrap()
-    };
-    let data = bars(0.0);
-    let changed_payload = bars(NAN);
-    for text in ["willr:2", "dpo:3", "cci:3", "mom:2"] {
-        let actual = eval(&data, text);
-        assert!(!actual.is_valid(0), "{text} warm-up");
-        assert!(!actual.is_valid(5), "{text} gap");
-        assert!(actual.is_valid(actual.len() - 1), "{text} recovery");
-        assert_same(&actual, &eval(&changed_payload, text));
-    }
-    for text in ["willr:2", "cci:3"] {
-        let node = directive(text);
-        let point = capture(&data, &node, 5, IndicatorOptions::default()).unwrap().unwrap();
-        assert_eq!(point.state.is_some(), text == "willr:2", "{text} checkpoint");
-        let (tail, _) = resume(&data, &node, &point, 5..data.height(), 0);
-        assert_same(&tail, &eval(&data, text).slice(5, data.height()).unwrap());
-    }
-}
-
-#[test]
-fn registered_classic_kernels_share_values_and_borrowed_endpoints() {
-    assert_indicator_continuation(&[
-        "tr", "kdj.k:4,2", "kdj.d:4,2,2", "kdj.j:4,2,2",
-        "macd:6,2", "macd.signal:6,2,3", "macd.histogram:6,2,3",
-        "macdfix", "macdfix.signal:3", "macdfix.histogram:3",
-        "mom:3", "roc:3", "rocp:3", "rocr:3", "rocr100:3", "hv:3", "vwma:3",
-        "willr:3", "dpo:5", "maxindex:4", "minindex:4", "minmaxindex.max:4", "minmaxindex.min:4",
-        "linearreg:4", "linearreg_slope:4", "linearreg_intercept:4", "linearreg_angle:4", "tsf:4",
-        "correl:4@close,open", "stddev:4,2", "cog:4",
-        "avgprice", "medprice", "typprice", "wclprice", "bop",
-        "hma:4", "bbi:2,3,4,5", "dkx@open,high,low,close", "dkx.ma:3",
-    ]);
-    assert_indicator_continuation_with_clocks(&["crsi:3,2,4", "sar", "sarext", "asi", "efi:3"], false);
-
-    let data = nullable_bars();
-    let [o, h, l, c] = ["open", "high", "low", "close"].map(|name| data.column(name).unwrap());
-    let expected = volas_compute::indicators::dkx_ma(o, h, l, c, 3, data.origin(),
-        IndicatorOptions::default(), &mut MemoryBudget::host_default()).unwrap();
-    assert_same(&eval(&data, "dkx.ma:3@open,high,low,close"), &expected);
-}
-
-#[test]
-fn unregistered_state_kernels_resume_with_priced_nullable_columns() {
-    let data = nullable_bars_with_nan(Some(64));
-    let since = data.origin();
-    let end = data.height();
-    let cut = 60;
-    let retained = retained_with_source_proof(&data, cut);
-    for nan_policy in [NanPolicy::Propagate, NanPolicy::Omit] {
-        let options = IndicatorOptions { nan_policy, ..IndicatorOptions::default() };
-        for text in [
-            "accbands.upper:3", "accbands.lower:3", "tsi:4,3", "mass_index:3", "trix:3", "vr:3",
-            "coppock:3,4,2", "relative_vigor:3", "relative_vigor.signal:3", "wvad:3",
-            "mfi:3", "ultosc:3,4,5", "cci:3", "imi:3", "cmf:3", "kst", "emv:3", "beta:3@close,open",
-        ] {
-            let node = directive(text);
-            let full = execute(&data, &node, options).unwrap();
-            let point = capture(&data, &node, cut, options).unwrap().unwrap();
-            assert!(point.state.is_none() && point.raw_rows == cut, "{text}");
-            let mut budget = MemoryBudget::with_cap(Some(1));
-            let remaining = budget.remaining();
-            let result = execute_resume(&retained, &node, &point, 0..retained.height(), since, options, &mut budget);
-            assert!(matches!(result, Err(VolasError::Memory(_))), "{text}");
-            assert_eq!(budget.remaining(), remaining);
-            let (tail, next) = execute_resume(
-                &retained, &node, &point, 0..retained.height(), since, options, &mut MemoryBudget::host_default(),
-            ).unwrap().unwrap();
-            assert_eq!(float_bits(&tail), float_bits(&full.slice(cut, end).unwrap()), "{text}");
-            assert!(next.state.is_none() && next.at == since + end - 1, "{text}");
-        }
-    }
-}
-
-#[test]
-fn momentum_converts_only_the_endpoints_it_reads() {
-    let large = (1i64 << 53) + 1;
-    let data = DataFrame::new(
-        vec!["close".into()], vec![Column::i64(vec![1, large, 4, 8])], None,
-    ).unwrap().with_origin(120).unwrap();
-    let options = IndicatorOptions::default();
-    let text = "mom:2";
-    let node = directive(text);
-    let good = data.slice_data(0, 3).unwrap();
-    assert_eq!(float_bits(&execute(&good, &node, options).unwrap()), [None, None, Some(3.0f64.to_bits())]);
-
-    let prior = capture(&data, &node, 2, options).unwrap().unwrap();
-    let (ok, next) = resume(&data, &node, &prior, 2..3, 120);
-    assert_eq!(float_bits(&ok), [Some(3.0f64.to_bits())]);
-    let bad = execute_resume(&data, &node, &next, 3..4, 120, options, &mut MemoryBudget::host_default()).unwrap_err();
-    assert!(matches!(bad, VolasError::Overflow(ref message) if message.ends_with("at row 123")));
-
-    let mut cached = data.slice_data(0, 2).unwrap();
-    let bound = install_for_step(&mut cached, text, options);
-    cached.append(&data.slice_data(2, 3).unwrap()).unwrap();
-    assert!(matches!(advance_one(&mut cached, &bound).unwrap(), Some(Scalar::F64(value)) if value == 3.0));
-    let mut saved = cached.computed_state_binding(CACHE, false).unwrap().clone();
-    assert_eq!(saved.phase, volas_core::CheckpointPhase::Forming);
-    cached.append(&data.slice_data(3, 4).unwrap()).unwrap();
-    saved.phase = volas_core::CheckpointPhase::Closed;
-    let bad = advance_one(&mut cached, &bound).unwrap_err();
-    assert!(matches!(bad, VolasError::Overflow(ref message) if message.ends_with("at row 123")));
-    assert_eq!(cached.computed_state_binding(CACHE, false), Some(&saved));
-}
-
-#[test]
-fn true_range_does_not_convert_an_unread_bar() {
-    let large = (1i64 << 53) + 1;
-    let data = DataFrame::new(
-        vec!["high".into(), "low".into(), "close".into()],
-        vec![Column::i64_from_options([Some(large), None, Some(7)]),
-            Column::i64(vec![large, 1, 3]), Column::i64(vec![large, 2, 5])],
-        None,
-    ).unwrap();
-    let text = "tr";
-    let expected = [None, None, Some(5.0f64.to_bits())];
-    assert_eq!(float_bits(&eval(&data, text)), expected);
-    let mut cached = data.slice_data(0, 1).unwrap();
-    let node = install_for_step(&mut cached, text, IndicatorOptions::default());
-    for row in 1..data.height() {
-        cached.append(&data.slice_data(row, row + 1).unwrap()).unwrap();
-        assert!(advance_one(&mut cached, &node).unwrap().is_some());
-    }
-    assert_eq!(float_bits(cached.column(CACHE).unwrap()), expected);
-}
-
-#[test]
 fn increase_uses_exact_integers_and_nullable_kleene_runs() {
     let large = 1i64 << 53;
     let data = DataFrame::new(vec!["close".into()], vec![Column::i64_from_options([
@@ -933,22 +702,6 @@ fn increase_uses_exact_integers_and_nullable_kleene_runs() {
     ]);
     let floats = frame(&[Some(1.0), Some(NAN), Some(2.0), Some(1.0)]);
     assert_eq!(bools(&eval(&floats, "increase:1,-1")), [None, None, None, Some(true)]);
-}
-
-#[test]
-fn candle_registry_dispatches_plain_and_bound_penetration_entries() {
-    use volas_compute::indicators::{cdl_doji, cdl_morningstar};
-
-    let data = nullable_bars();
-    let [o, h, l, c] = ["open", "high", "low", "close"].map(|name| data.column(name).unwrap());
-    let options = IndicatorOptions::default();
-    let mut budget = MemoryBudget::host_default();
-    let doji = cdl_doji(o, h, l, c, data.origin(), options, &mut budget).unwrap();
-    assert_same(&eval(&data, "style.doji"), &doji);
-    for (text, penetration) in [("style.morningstar", 0.3), ("style.morningstar:0.6", 0.6)] {
-        let expected = cdl_morningstar(o, h, l, c, penetration, data.origin(), options, &mut budget).unwrap();
-        assert_same(&eval(&data, text), &expected);
-    }
 }
 
 #[test]

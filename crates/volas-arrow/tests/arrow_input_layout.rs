@@ -114,7 +114,7 @@ fn decimals(format: &str) -> ArrayRef {
 /// stream import requested.
 fn decimal_imports(format: &str) -> ([Result<f64, String>; 3], usize) {
     let first = |column: Result<Column, String>| column.map(|column| {
-        assert!(column.get_f64(1).is_nan(), "{format}: the missing cell stays missing");
+        assert!(!column.is_valid(1), "{format}: the missing cell stays missing");
         column.get_f64(0)
     });
     let (array, _) = to_ffi(&decimals(format).to_data()).unwrap();
@@ -228,7 +228,7 @@ fn eight_aligned_view_imports_with_and_without_copy() {
     // the window's views copied, then the column built from them
     let peak = 16 * 5 + str_column_bytes(&expected);
     for copy in [false, true] {
-        let options = |max_bytes| ImportOptions { copy, max_bytes };
+        let options = |max_bytes| ImportOptions { copy, max_bytes, ..COPY };
         let (array, schema) = to_ffi(&window).unwrap();
         // SAFETY: a live C-Data pair over buffers this test keeps alive.
         let column = unsafe { column_from_c_data_with(array, &schema, options(Some(peak as u64))) }.unwrap();
@@ -274,7 +274,7 @@ fn eight_aligned_view_imports_with_and_without_copy() {
     let expected = [Some("first value, past twelve bytes"), None, None, Some("ab"), Some("first value, past twelve bytes")];
     let peak = 16 * 3 + str_column_bytes(&expected);
     for copy in [false, true] {
-        let options = |max_bytes| ImportOptions { copy, max_bytes };
+        let options = |max_bytes| ImportOptions { copy, max_bytes, ..COPY };
         let (array, schema) = to_ffi(&dictionary).unwrap();
         // SAFETY: as above.
         let column = unsafe { column_from_c_data_with(array, &schema, options(Some(peak as u64))) }.unwrap();
@@ -299,7 +299,7 @@ fn eight_aligned_view_imports_with_and_without_copy() {
     ];
     let peak = 16 * std::cmp::max(5u128, 2) + str_column_bytes(&expected);
     for copy in [false, true] {
-        let options = |max_bytes| ImportOptions { copy, max_bytes };
+        let options = |max_bytes| ImportOptions { copy, max_bytes, ..COPY };
         let batches = || vec![batch(first.clone()), batch(second.clone())];
         let (columns, _) = import_stream("vu", batches(), options(Some(peak as u64)));
         assert_eq!(cells(&columns.unwrap()[0]), expected, "copy={copy}, stream");

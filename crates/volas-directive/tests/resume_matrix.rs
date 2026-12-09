@@ -21,7 +21,7 @@ mod matrix;
 use std::collections::{BTreeMap, BTreeSet};
 
 use volas_core::{Column, DataFrame};
-use volas_directive::exec::{execute, execute_resume, execute_resume_step, initial_state};
+use volas_directive::exec::{execute, execute_resume, capture, initial_state};
 use volas_directive::lookback::lookback;
 use volas_directive::parse;
 use volas_directive::types::Ast;
@@ -55,14 +55,18 @@ fn check_single_row_continuation(lines: &[&str]) {
         let df = &data.frame;
         for &text in lines {
             let node = parse(text).unwrap();
-            let mut state = initial_state(df, &node, 75, Default::default()).unwrap().unwrap();
+            let mut state = capture(df, &node, 75, Default::default()).unwrap().unwrap();
+            let full = execute(df, &node, Default::default()).unwrap();
             for row in 75..END {
-                let (tail, want_state) = execute_resume(df, &node, &state, row, row + 1, 0).unwrap().unwrap();
-                let mut next = vec![0.0; state.len()];
-                let got = execute_resume_step(df, &node, &state, (row, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default())
-                    .unwrap_or_else(|| panic!("{text} on {} at {row} declined a seeded step", data.name));
-                assert_eq!(got.to_bits(), tail.get_f64(0).to_bits(), "{text} on {} at {row}", data.name);
-                assert!(next.iter().map(|x| x.to_bits()).eq(want_state.iter().map(|x| x.to_bits())),
+                let (tail, next) = execute_resume(df, &node, &state, row..row + 1, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
+                let want = full.slice(row, row + 1).unwrap();
+                assert!(tail.equals(&want), "{text} on {} at {row}", data.name);
+                if want.is_valid(0) {
+                    assert_eq!(tail.get_f64(0).to_bits(), want.get_f64(0).to_bits());
+                }
+                let want_state = capture(df, &node, row + 1, Default::default()).unwrap().unwrap();
+                assert!(next.state.as_deref().unwrap().iter().map(|x| x.to_bits())
+                    .eq(want_state.state.as_deref().unwrap().iter().map(|x| x.to_bits())),
                     "{text} on {} at {row} changed its continuation state", data.name);
                 state = next;
             }
@@ -104,7 +108,7 @@ fn check(df: &DataFrame, node: &Ast) -> Vec<String> {
         if execute(&head, node, Default::default()).is_err() {
             continue;
         }
-        let Some(mut state) = initial_state(&head, node, usize::MAX, Default::default()).unwrap() else { continue };
+        let Some(mut state) = capture(df, node, from, Default::default()).unwrap() else { continue };
         let mut at = from;
         for end in [from + 1, (from + 4).min(n), n] {
             if end <= at {
@@ -113,7 +117,7 @@ fn check(df: &DataFrame, node: &Ast) -> Vec<String> {
             let frame = df.slice_data(0, end).unwrap();
             let Some(want) = full(&frame, node) else { break };
             // `None` is a legitimate decline: the caller falls back to a full compute.
-            let Some((tail, next)) = execute_resume(&frame, node, &state, at, frame.height(), 0).unwrap() else { break };
+            let Some((tail, next)) = execute_resume(&frame, node, &state, at..frame.height(), 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap() else { break };
             if let Some(d) = first_diff(&values(&tail), &want[at..end]) {
                 fails.push(format!("from {from}: chunk [{at},{end}) {d}"));
                 break;
@@ -123,7 +127,7 @@ fn check(df: &DataFrame, node: &Ast) -> Vec<String> {
         }
         if at == n {
             if let Some(fresh) = initial_state(df, node, usize::MAX, Default::default()).unwrap() {
-                if first_diff(&state, &fresh).is_some() {
+                if first_diff(state.state.as_deref().unwrap_or_default(), &fresh).is_some() {
                     fails.push(format!("from {from}: carried state {state:?} != fresh {fresh:?}"));
                 }
             }
@@ -141,19 +145,30 @@ fn forming(df: &DataFrame, node: &Ast, from: usize) -> Vec<String> {
     if execute(&head, node, Default::default()).is_err() {
         return fails;
     }
-    let Some(anchor) = initial_state(&head, node, usize::MAX, Default::default()).unwrap() else { return fails };
+    let Some(anchor) = capture(df, node, from, Default::default()).unwrap() else { return fails };
     for bump in [1.01, 0.97] {
-        let frame = with_last_row_scaled(&df.slice_data(0, from + 1).unwrap(), bump);
-        let Some(want) = full(&frame, node) else { continue };
-        if let Some((tail, _)) = execute_resume(&frame, node, &anchor, from, frame.height(), 0).unwrap() {
-            if let Some(d) = first_diff(&values(&tail), &want[from..]) {
+        let mut frame = df.slice_data(0, from).unwrap();
+        let scaled = with_last_row_scaled(&df.slice_data(0, from + 1).unwrap(), bump);
+        frame.append(&scaled.slice_data(from, from + 1).unwrap()).unwrap();
+        let Ok(want) = execute(&frame, node, Default::default()) else { continue };
+        let expected = want.is_valid(from).then(|| want.get_f64(from));
+        if let Some((tail, _)) = execute_resume(&frame, node, &anchor, from..frame.height(), 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap() {
+            let want = want.slice(from, frame.height()).unwrap();
+            if tail.validity_mask(true) != want.validity_mask(true) {
+                fails.push(format!("forming x{bump} at {from}: vec validity differs"));
+            } else if let Some(d) = first_diff(&values(&tail), &values(&want)) {
                 fails.push(format!("forming x{bump} at {from}: vec {d}"));
             }
         }
-        let mut next = vec![0.0; anchor.len()];
-        if let Some(v) = execute_resume_step(&frame, node, &anchor, (from, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()) {
-            if !same(v, want[from]) {
-                fails.push(format!("forming x{bump} at {from}: scalar {v:?} != {:?}", want[from]));
+        if let Some((one, _)) = execute_resume(&frame, node, &anchor, from..from + 1, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap() {
+            let value = one.is_valid(0).then(|| one.get_f64(0));
+            let matches = match (value, expected) {
+                (Some(value), Some(expected)) => same(value, expected),
+                (None, None) => true,
+                _ => false,
+            };
+            if !matches {
+                fails.push(format!("forming x{bump} at {from}: scalar {value:?} != {expected:?}"));
             }
         }
     }
@@ -244,13 +259,17 @@ fn a_computation_with_its_states_is_the_full_computation() {
                     if let Some(d) = first_diff(&values(&col), &whole) {
                         fails.push(format!("{text} [{} {rows}]: values {d}", data.name));
                     }
-                    let want = (initial_state(df, &node, rows, Default::default()).unwrap(), initial_state(df, &node, rows - 1, Default::default()).unwrap());
-                    let same_state = |a: &Option<Vec<f64>>, b: &Option<Vec<f64>>| match (a, b) {
+                    // A batch checkpoint, like a sealed prefix, can retain a
+                    // finite seed before the public initial state is available.
+                    let endpoint = |end| capture(df, &node, end, Default::default()).unwrap()
+                        .and_then(|point| point.state);
+                    let want = (endpoint(rows), endpoint(rows - 1));
+                    let same_state = |a: Option<&[f64]>, b: Option<&[f64]>| match (a, b) {
                         (Some(a), Some(b)) => first_diff(a, b).is_none(),
                         (None, None) => true,
                         _ => false,
                     };
-                    if !same_state(&state, &want.0) || (state.is_some() && !same_state(&before, &want.1)) {
+                    if !same_state(state.as_deref(), want.0.as_deref()) || (state.is_some() && !same_state(before.as_deref(), want.1.as_deref())) {
                         fails.push(format!("{text} [{} {rows}]: states {state:?} / {before:?} != {want:?}", data.name));
                     }
                     one_pass += usize::from(state.is_some());
@@ -290,13 +309,13 @@ fn a_continuation_far_into_the_series_reads_a_window_exactly() {
                     if execute(&head, &node, Default::default()).is_err() {
                         continue;
                     }
-                    let Some(state) = initial_state(&head, &node, usize::MAX, Default::default()).unwrap() else {
+                    let Some(state) = capture(df, &node, from, Default::default()).unwrap() else {
                         if declared != Resume::Recompute {
                             fails.push(format!("{text} [{}] from {from}: no state", data.name));
                         }
                         continue;
                     };
-                    match execute_resume(df, &node, &state, from, usize::MAX, 0).unwrap() {
+                    match execute_resume(df, &node, &state, from..df.height(), 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap() {
                         Some((tail, _)) => {
                             if let Some(d) = first_diff(&values(&tail), &whole[from..]) {
                                 fails.push(format!("{text} [{}] from {from}: vec {d}", data.name));
@@ -304,9 +323,9 @@ fn a_continuation_far_into_the_series_reads_a_window_exactly() {
                         }
                         None => fails.push(format!("{text} [{}] from {from}: the vec resume declined", data.name)),
                     }
-                    let mut next = vec![0.0; state.len()];
-                    match execute_resume_step(df, &node, &state, (from, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()) {
-                        Some(v) => {
+                    match execute_resume(df, &node, &state, from..from + 1, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap() {
+                        Some((one, _)) => {
+                            let v = one.get_f64(0);
                             stepped += 1;
                             if !same(v, whole[from]) {
                                 fails.push(format!("{text} [{}] from {from}: step {v:?} != {:?}", data.name, whole[from]));
@@ -333,14 +352,13 @@ fn a_continuation_far_into_the_series_reads_a_window_exactly() {
             let df = &data.frame;
             let whole = full(df, &node).unwrap();
             for from in [LONG - 40, LONG - 1] {
-                let head = df.slice_data(0, from).unwrap();
-                let state = initial_state(&head, &node, usize::MAX, Default::default()).unwrap().unwrap();
-                let (tail, _) = execute_resume(df, &node, &state, from, usize::MAX, 0).unwrap().unwrap();
+                let state = capture(df, &node, from, Default::default()).unwrap().unwrap();
+                let (tail, _) = execute_resume(df, &node, &state, from..df.height(), 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
                 if let Some(d) = first_diff(&values(&tail), &whole[from..]) {
                     fails.push(format!("{text} [{}] from {from}: vec {d}", data.name));
                 }
-                let mut next = vec![0.0; state.len()];
-                let v = execute_resume_step(df, &node, &state, (from, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()).unwrap();
+                let (one, _) = execute_resume(df, &node, &state, from..from + 1, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
+                let v = one.get_f64(0);
                 if !same(v, whole[from]) {
                     fails.push(format!("{text} [{}] from {from}: step {v:?} != {:?}", data.name, whole[from]));
                 }

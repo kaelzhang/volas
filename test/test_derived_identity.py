@@ -341,6 +341,6 @@ def test_time_frame_restore_rejects_legacy_cached_cumulator():
     f = DataFrame({'open': [0., 0., 0.], 'close': [1., 2., 3.]}, index=idx, time_frame='5m')
     f['close>open']
     restore, (legacy,) = f.__reduce__()
-    legacy['time_frame']['cumulators'].append(('close>open', 'sum'))
+    legacy['time_frame']['by_name'].append(('close>open', 'sum'))
     with pytest.raises(ValueError, match=r'cumulators.*close>open.*cached directive'):
         restore(legacy)

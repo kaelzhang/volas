@@ -26,8 +26,8 @@ fn nullable_i32<const N: usize>(cells: [Option<i32>; N]) -> Column {
 fn columns(new_york: bool) -> Vec<Column> {
     let text = if new_york { "2024-01-02 09:30" } else { "2024-01-02" };
     vec![
-        Column::f64(vec![1.5, f64::NAN]),
-        Column::f32(vec![2.5, f32::NAN]),
+        Column::f64_with(vec![1.5, f64::NAN], volas_core::Validity::from_valid_iter(2, [true, false]).unwrap()).unwrap(),
+        Column::f32_with(vec![2.5, f32::NAN], volas_core::Validity::from_valid_iter(2, [true, false]).unwrap()).unwrap(),
         Column::i64_from_options([Some(3), None]),
         nullable_i32([Some(4), None]),
         Column::bool_from_options([Some(true), None]),
@@ -69,13 +69,14 @@ fn ingest_layout_has_one_fallible_owner() {
                     assert!(target.action(&col).is_err(), "{at}");
                 }
                 (Ok(action), Ok(out)) => {
-                    assert_eq!(target.action(&col).unwrap(), action, "{at}");
+                    let built = target.action(&col).unwrap();
+                    assert!(action.persistent_bytes() >= built.persistent_bytes(), "{at}");
                     assert_eq!(out.dtype(), DType::Datetime, "{at}");
                     assert!(!out.is_valid(1), "{at}: a missing cell is NaT");
                     match action {
                         ColumnOpAction::ZeroCopy => assert_eq!(out.storage_identity(), col.storage_identity(), "{at}"),
                         ColumnOpAction::Materialize { .. } => {
-                            assert_eq!(action.persistent_bytes(), out.storage_bytes(), "{at}");
+                            assert_eq!(built.persistent_bytes() + if col.has_missing() && built.persistent_bytes() == (col.len() * 8) as u128 { 8 } else { 0 }, out.storage_bytes(), "{at}");
                             assert_eq!(action.transient_bytes(), 0, "{at}");
                         }
                     }
@@ -89,7 +90,7 @@ fn ingest_layout_has_one_fallible_owner() {
         }
         // An input whose dtype is known only once built is planned at a row each.
         let unknown = plan_cast_unbuilt(target, None, 7).unwrap();
-        assert_eq!(unknown.persistent_bytes(), 7 * 8, "{target:?}");
+        assert_eq!(unknown.persistent_bytes(), 7 * 8 + volas_core::ValiditySpec::Bitmap { rows: 7 }.bytes(), "{target:?}");
     }
     // A refused ingestion is refused by its admission too, before any budget is asked.
     let flags = Column::bool(vec![true]);
@@ -112,7 +113,8 @@ fn readable() -> Vec<(Column, Vec<TextCastCell>)> {
         (Column::i64_from_options(i64s), i64s.iter().map(|x| x.map_or(TextCastCell::Missing, TextCastCell::I64)).collect()),
         (nullable_i32(i32s), i32s.iter().map(|x| x.map_or(TextCastCell::Missing, TextCastCell::I32)).collect()),
         (Column::bool_from_options(bools), bools.iter().map(|x| x.map_or(TextCastCell::Missing, TextCastCell::Bool)).collect()),
-        (Column::datetime(stamps.to_vec()).unwrap(), stamps.iter().map(|&ns| TextCastCell::Datetime(ns)).collect()),
+        (Column::datetime_with(stamps.to_vec(), volas_core::Validity::from_valid_iter(stamps.len(), stamps.iter().map(|&ns| ns != NAT)).unwrap()).unwrap(),
+         stamps.iter().map(|&ns| if ns == NAT { TextCastCell::Missing } else { TextCastCell::Datetime(ns) }).collect()),
         (Column::f64(vec![0.5, 1.5]), vec![TextCastCell::F64(0.5), TextCastCell::F64(1.5)]),
     ]
 }

@@ -1,5 +1,11 @@
 use volas_compute::raw::indicators::{SmoothingCodec, SmoothingState};
 
+fn carried_scale(words: &[f64]) -> volas_numeric::scale::ScalePower {
+    // Finite activity adds a tag above the high half of the scale word.
+    let high_half = words[2] - f64::from(u32::MAX) - 1.0;
+    volas_numeric::scale::ScalePower::decode(&[words[1], high_half]).unwrap()
+}
+
 #[test]
 fn deep_decay_preserves_activity_past_the_binary64_projection() {
     for (codec, period) in [(SmoothingCodec::ema(3), 3), (SmoothingCodec::wilder(2), 2)] {
@@ -13,7 +19,7 @@ fn deep_decay_preserves_activity_past_the_binary64_projection() {
         live.snapshot_into(&mut words);
         let (significand, exponent) = (
             words[0],
-            volas_numeric::scale::ScalePower::decode(&words[1..]).unwrap(),
+            carried_scale(&words),
         );
         assert_ne!(significand, 0.0);
         assert_eq!(
@@ -29,8 +35,7 @@ fn deep_decay_preserves_activity_past_the_binary64_projection() {
         restored.snapshot_into(&mut next);
         assert_eq!(next.len(), SmoothingCodec::WORDS);
         assert_eq!(
-            volas_numeric::scale::ScalePower::decode(&next[1..])
-                .unwrap()
+            carried_scale(&next)
                 .to_wide(next[0])
                 .parts(),
             (1.0, -601 - (prices.len() - period) as i64),
@@ -69,7 +74,7 @@ fn bound_checkpoint_refuses_wrong_output_width_without_writing() {
 }
 
 #[test]
-fn zero_period_ema_has_no_values_and_missing_identity_has_no_checkpoint() {
+fn zero_period_ema_has_no_values_and_nan_identity_publishes_activity() {
     use volas_compute::pass::KernelPass;
     use volas_compute::raw::indicators::{ema, ema_pass};
 
@@ -77,7 +82,28 @@ fn zero_period_ema_has_no_values_and_missing_identity_has_no_checkpoint() {
     assert_eq!(result.len(), 2);
     assert!(result.into_iter().all(f64::is_nan));
     let data = [f64::NAN; 2];
-    assert!(KernelPass::run(|states| ema_pass(&data, 1, states)).is_none());
+    let pass = KernelPass::run(|states| volas_core::Column::f64(ema_pass(&data, 1, states))).unwrap();
+    let codec = SmoothingCodec::ema(1);
+    let activity = codec.capture(&data).unwrap();
+    assert!(activity.value().is_nan());
+    let mut expected = Vec::new();
+    activity.snapshot_into(&mut expected);
+    assert_eq!(pass.before, expected);
+    assert_eq!(pass.after, expected);
+    assert!((0..data.len()).all(|row| pass.values.is_valid(row) && pass.values.get_f64(row).is_nan()));
+}
+
+#[test]
+fn output_only_ema_propagates_a_nan_inside_the_seed() {
+    use volas_compute::raw::indicators::ema;
+
+    let mut prices = [3.0, 6.0, 9.0, 12.0, 15.0];
+    for row in 0..3 {
+        let saved = prices[row];
+        prices[row] = f64::NAN;
+        assert!(ema(&prices, 3).into_iter().all(f64::is_nan));
+        prices[row] = saved;
+    }
 }
 
 #[test]

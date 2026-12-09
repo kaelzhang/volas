@@ -41,9 +41,7 @@ def _present_values(d: str, n: str):
 
 
 # --- to_list: dtype-specific NA representation, full D×N --------------------
-# The NA *surface* is dtype-specific by design: float holes
-# stay np.nan (NaN-as-NA), every other dtype surfaces the volas.NA singleton
-# (validity bitmap / NaT). isna() unifies them; the scalar surface does not.
+# Missing cells surface as the NA singleton for every dtype.
 @pytest.mark.parametrize("n", A.NA_STATES)
 @pytest.mark.parametrize("d", A.DTYPES)
 def test_to_list_matrix(d, n):
@@ -51,16 +49,21 @@ def test_to_list_matrix(d, n):
     lst = s.to_list()
     assert isinstance(lst, list)
     assert len(lst) == len(s)
-    # missing surfaces as nan for float, else as volas.NA.
-    if d in ("f64", "f32"):
-        miss = [isinstance(x, float) and math.isnan(x) for x in lst]
-    else:
-        miss = [x is volas.NA for x in lst]
+    miss = [x is volas.NA for x in lst]
     assert miss == s.isna().to_list(), f"TOLIST:{d}/{n} NA surface"
     # present numeric values survive exactly (the integer-valued N-basis).
     if d in ("f64", "f32", "i64", "i32", "bool"):
         present = [float(x) for x, m in zip(lst, s.isna().to_list()) if not m]
         assert present == [float(v) for v in _present_values(d, n)]
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_to_list_preserves_a_valid_nan_beside_na(dtype):
+    s = volas.DataFrame({"x": np.ma.array(np.array([np.nan, np.nan], dtype=dtype), mask=[False, True])})["x"]
+    value, missing = s.to_list()
+    assert type(value) is float and math.isnan(value)
+    assert missing is volas.NA
+    assert s.isna().to_list() == [False, True]
 
 
 # --- to_numpy: typed array + values, no-NA states --------------------------
@@ -93,16 +96,17 @@ def test_array_protocol_matches_to_numpy(d):
 
 
 def test_to_numpy_na_representation():
-    """The NA-bearing export representation, per the NA-model interop ruling:
-    float keeps float64+NaN; int demotes to float64+NaN (numpy int has no NA);
-    BOOL has no bare NumPy form (a nan / None placeholder would read True / False),
-    so it exports only with a stated fill — object (volas.NA) or float64 (NaN); str
-    is object with None; datetime keeps NaT."""
+    """Float and datetime have missing encodings. Integers and bool need a target."""
     for n in ("N1", "N2"):
         assert A.series("f64", n).to_numpy().dtype == np.float64
-        assert A.series("i64", n).to_numpy().dtype == np.float64    # NaN-demoted
+        ints = A.series("i64", n)
+        with pytest.raises(TypeError, match="int64 column with missing values"):
+            ints.to_numpy()
+        numeric = ints.to_numpy(dtype="float64")
+        assert numeric.dtype == np.float64
+        assert np.isnan(numeric).tolist() == ints.isna().to_list()
         s = A.series("bool", n)
-        with pytest.raises(ValueError, match="bool column with missing values"):
+        with pytest.raises(TypeError, match="bool column with missing values"):
             s.to_numpy()
         b = s.to_numpy(dtype="object")
         if n == "N1":

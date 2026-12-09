@@ -117,13 +117,13 @@ def test_series_and_window_statistics_follow_the_scale(e):
             assert got == pytest.approx(scaled, rel=1e-11), f'Series.{name} at 2^{e}'
         for kind in ('rolling', 'expanding'):
             make = (lambda s: s.rolling(5)) if kind == 'rolling' else (lambda s: s.expanding())
-            want = np.asarray(getattr(make(base['close']), name)().to_list(), dtype='float64')
-            got = np.asarray(getattr(make(data['close']), name)().to_list(), dtype='float64')
+            want = getattr(make(base['close']), name)().to_numpy(dtype='float64')
+            got = getattr(make(data['close']), name)().to_numpy(dtype='float64')
             _follows(got, want, e, degree, f'{kind}.{name} at 2^{e}')
-    want = np.asarray(base['close'].ewm(span=5).std().to_list(), dtype='float64')
-    _follows(np.asarray(data['close'].ewm(span=5).std().to_list(), dtype='float64'), want, e, 1, f'ewm.std at 2^{e}')
-    want = np.asarray(base['close'].ewm(span=5).corr(base['other']).to_list(), dtype='float64')
-    got = np.asarray(data['close'].ewm(span=5).corr(base['other']).to_list(), dtype='float64')
+    want = base['close'].ewm(span=5).std().to_numpy(dtype='float64')
+    _follows(data['close'].ewm(span=5).std().to_numpy(dtype='float64'), want, e, 1, f'ewm.std at 2^{e}')
+    want = base['close'].ewm(span=5).corr(base['other']).to_numpy(dtype='float64')
+    got = data['close'].ewm(span=5).corr(base['other']).to_numpy(dtype='float64')
     np.testing.assert_allclose(got, want, rtol=1e-11, atol=0, equal_nan=True, err_msg=f'ewm.corr at 2^{e}')
     assert data.std()['close'] == data['close'].std()
 
@@ -131,20 +131,21 @@ def test_series_and_window_statistics_follow_the_scale(e):
 def test_an_ewm_variance_of_zero_is_a_constant_series_only():
     tiny = DataFrame({'a': [1e-200, 2e-200, 1.5e-200, 3e-200], 'b': [2e-200] * 4})
     assert tiny['a'].ewm(alpha=0.5).corr(tiny['a']).to_list()[1:] == [1.0, 1.0, 1.0]
-    assert all(math.isnan(v) for v in tiny['b'].ewm(alpha=0.5).corr(tiny['a']).to_list())
+    assert np.isnan(tiny['b'].ewm(alpha=0.5).corr(tiny['a']).to_numpy(dtype='float64')).all()
     assert tiny['b'].ewm(alpha=0.5).std().to_list()[1:] == [0.0, 0.0, 0.0]
     assert all(v > 0 for v in tiny['a'].ewm(alpha=0.5).std().to_list()[1:])
 
 
 def test_a_whole_column_correlation_keeps_an_infinity_as_a_value():
-    """Whole-column reductions follow IEEE (as `sum` and `mean` do, and as pandas does):
-    a pair holding an infinity has no finite moments. Window computations drop it."""
+    """A pair holding infinity has no finite moments. Filtering selects finite inputs."""
     inf = float('inf')
     df = DataFrame({'x': [1.0, 2.0, 4.0, inf, 3.0], 'y': [1.0, 3.0, 2.0, 5.0, 4.0]})
     assert math.isnan(df['x'].corr(df['y'])) and math.isnan(df['y'].corr(df['x']))
     assert math.isnan(df['x'].cov(df['y'])) and df['x'].sum() == inf
-    clean = DataFrame({'x': [1.0, 2.0, 4.0, float('nan'), 3.0], 'y': df['y'].to_list()})
-    rolled = df['x'].rolling(5, min_periods=3).corr(df['y']).to_list()
+    assert math.isnan(df['x'].rolling(5, min_periods=3).corr(df['y']).to_list()[-1])
+    clean = DataFrame({'x': [1.0, 2.0, 4.0, None, 3.0], 'y': df['y'].to_list()})
+    observed = df['x'].where(df['x'].isfinite())
+    rolled = observed.rolling(5, min_periods=3).corr(df['y']).to_list()
     assert rolled[-1] == clean['x'].rolling(5, min_periods=3).corr(clean['y']).to_list()[-1]
     assert math.isfinite(rolled[-1])
 

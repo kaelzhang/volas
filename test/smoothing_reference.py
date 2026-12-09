@@ -345,9 +345,12 @@ def tsi(close, long, short):
 
 
 def _fast_k_rows(h, l, c, period):
-    """`ta_STOCHF.c`'s raw %K over each full window: `diff = (hh − ll) / 100.0`, then
-    `(close − ll) / diff`, 0 on a flat range. A window holding a missing value is missing
-    (volas's finite-window rule)."""
+    """`ta_STOCHF.c`'s raw %K over each full window of the supplied sequence.
+
+    Callers pass jointly filtered HLC for observation windows or NaN placeholders
+    for missing physical slots. The C order is `diff = (hh − ll) / 100.0`, then
+    `(close − ll) / diff`, with 0 on a flat range.
+    """
     n = len(c)
     out = [NAN] * n
     for i in range(period - 1, n):

@@ -52,6 +52,7 @@ INPUTS = {
     "asi": ("open", "high", "low", "close"),
 }
 SUB_INPUTS = {"keltner.upper": _HLC, "keltner.lower": _HLC}
+_DIRECTIONAL_HLC = {"plus_di", "minus_di", "dx", "adx", "adxr"}
 
 # A TA-Lib MA-type argument that selects a recursive average makes the command recursive.
 # These forms share input with the missing-row and magnitude matrices.
@@ -114,7 +115,7 @@ BASE = dict(
 )
 BASE[PERIOD_COLUMN[0]] = fixture_periods(N, max_period=MAVP_MATRIX_MAX_PERIOD)
 
-# name -> {column: rows set to NaN}
+# name -> {column: rows set to NA}
 PATTERNS = {
     "row": {c: [100] for c in OHLCV},
     "run": {c: list(range(120, 125)) for c in OHLCV},
@@ -167,6 +168,23 @@ def test_missing_rows_are_deleted_rows(directive, pattern):
     data = _mutated(pattern)
     got = np.asarray(DataFrame(data).exec(directive, dtype='float64'), float)
     _bit_exact(got, _deleted(directive, data, CASES[directive]), f"{directive} [{pattern}]")
+
+
+def test_wad_missing_high_skips_the_entire_rising_bar():
+    gap = {"high": [2.0, volas.NA, 8.0], "low": [0.0, 0.0, 6.0], "close": [1.0, 4.0, 7.0]}
+    kept = {name: [values[0], values[2]] for name, values in gap.items()}
+    expected = DataFrame(kept).exec("wad", dtype="float64")
+    assert_exact(expected, [0.0, 6.0])
+    full = DataFrame(gap)["wad"]
+    assert full.iloc[1] is volas.NA
+    assert_exact(full.to_numpy(dtype="float64")[[0, 2]], expected)
+    for stop in (1, 2):
+        live = _plain_frame(gap, slice(None, stop))
+        live["wad"]
+        live.append(_plain_frame(gap, slice(stop, None)))
+        resumed = live["wad"]
+        assert resumed.iloc[1] is volas.NA
+        assert_exact(resumed.to_numpy(dtype="float64")[[0, 2]], expected)
 
 
 def test_recursion_continues_from_the_last_complete_row():
@@ -279,6 +297,12 @@ def test_inputs_are_what_the_command_reads(directive):
     for col in OHLCV:
         data = _masked_rows({col: [row]})
         frame = DataFrame(data)
+        if col == 'close' and _sub_key(directive) in _DIRECTIONAL_HLC:
+            result = frame.exec(directive, dtype='object')
+            assert result[row] is volas.NA, f"{directive}: missing HLC observation"
+            want = _deleted(directive, data, _HLC)
+            _bit_exact(result[row:row + 2], want[row:row + 2], f"{directive}: skips the missing HLC row")
+            continue
         if col in CASES[directive]:
             assert frame.exec(directive, dtype='object')[row] is volas.NA, f"{directive}: missing input {col}"
         else:
@@ -345,10 +369,10 @@ def test_plain_append_resumes_past_missing_rows_into_a_clean_tail(directive):
 
 @pytest.mark.parametrize("directive", sorted(CASES))
 def test_a_frame_whose_columns_are_known_to_miss_rows(directive):
-    """Once a frame column remembers it holds a NaN, the command skips its in-place run
+    """Once a frame column remembers it holds an NA, the command skips its in-place run
     and goes to the complete rows straight away — with the same result."""
     df = DataFrame(_mutated("lead_and_interior"))
-    first = np.asarray(df.exec(directive, dtype='float64'), float)  # the columns' NaN facts are now known
+    first = np.asarray(df.exec(directive, dtype='float64'), float)
     _bit_exact(np.asarray(df.exec(directive, dtype='float64'), float), first, directive)
 
 
@@ -361,19 +385,17 @@ def _fine(n_bars, missing_periods, missing_fine):
     cols = dict(open=close - 0.1, high=close + 0.5 + 0.1 * np.cos(x), low=close - 0.6,
                 close=close, volume=100.0 + (x % 7))
     cols[PERIOD_COLUMN[0]] = fixture_periods(n_bars, max_period=MAVP_MATRIX_MAX_PERIOD).repeat(15)
+    missing = np.zeros(n, dtype=bool)
     for p in missing_periods:
-        for c in cols:
-            cols[c][15 * p:15 * (p + 1)] = np.nan
-    for i in missing_fine:
-        for c in cols:
-            cols[c][i] = np.nan
+        missing[15 * p:15 * (p + 1)] = True
+    missing[list(missing_fine)] = True
     ts = (np.datetime64("2026-01-05") + x.astype("timedelta64[m]")).astype("datetime64[ns]")
-    return cols, ts
+    return {name: np.ma.array(values, mask=missing) for name, values in cols.items()}, ts
 
 
 def _fold_ref(live):
-    inputs = {c: np.asarray(live[c], dtype=float) for c in (*OHLCV, PERIOD_COLUMN[0])}
-    return DataFrame(inputs, index=np.asarray(live.index)), inputs
+    inputs = {c: live[c].to_masked_array() for c in (*OHLCV, PERIOD_COLUMN[0])}
+    return DataFrame(inputs, index=np.asarray(live.index))
 
 
 # Periods 70, 71 and 85 fold to missing bars: the forming row is missing while each
@@ -395,11 +417,11 @@ def test_tf_fold_matches_a_full_recompute(directive):
         live.append(volas.DataFrame({k: v[i:i + 1] for k, v in cols.items()}, index=ts[i:i + 1]))
         live.fulfill()
         if i in checks:
-            ref, ohlcv = _fold_ref(live)
-            seen_missing_forming |= bool(np.isnan(ohlcv["close"][-1]))
+            ref = _fold_ref(live)
+            seen_missing_forming |= ref["close"].iloc[-1] is volas.NA
             _live_matches(live[directive], ref[directive], f"{directive} i={i}")
     assert seen_missing_forming, "the scenario must fold a missing forming row"
-    assert np.isnan(np.asarray(live["close"], float)).sum() >= len(_MISSING_PERIODS)
+    assert live["close"].isna().sum() >= len(_MISSING_PERIODS)
 
 
 @pytest.mark.parametrize("directive", _LIVE)
@@ -414,18 +436,18 @@ def test_constructed_tf_frame_rolls_over_a_missing_closed_bar(directive):
     cols = dict(open=close - 0.3, high=close + 1.0, low=close - 1.0, close=close,
                 volume=1000.0 + x)
     cols[PERIOD_COLUMN[0]] = periods
-    for c in cols:
-        cols[c][[40, 60, 61, n_closed - 1]] = np.nan
+    missing = np.zeros(n_closed + n_fine, dtype=bool)
+    missing[[40, 60, 61, n_closed - 1]] = True
+    missing[n_closed + 5:n_closed + 10] = True  # second folded period
+    cols = {name: np.ma.array(values, mask=missing) for name, values in cols.items()}
     minutes = np.r_[np.arange(n_closed) * 5, 5 * n_closed + np.arange(n_fine)]
     ts = (np.datetime64("2026-01-01") + minutes.astype("timedelta64[m]")).astype("datetime64[ns]")
-    for c in cols:  # the fine bars of the second folded period are all missing
-        cols[c][n_closed + 5:n_closed + 10] = np.nan
     live = volas.DataFrame({k: v[:n_closed] for k, v in cols.items()}, index=ts[:n_closed], time_frame="5m")
     live[directive]
     for i in range(n_closed, n_closed + n_fine):
         live.append(volas.DataFrame({k: v[i:i + 1] for k, v in cols.items()}, index=ts[i:i + 1]))
         live.fulfill()
-        ref, _ = _fold_ref(live)
+        ref = _fold_ref(live)
         _live_matches(live[directive], ref[directive], f"{directive} i={i}")
 
 
@@ -438,12 +460,9 @@ _UNREADABLE = sorted((d, bad) for d, inputs in CASES.items() for bad in inputs i
 
 def _with_unreadable(bad, missing=(), big=()):
     """`BASE` with `bad` an int64 column holding `BIG` at the rows `big`, and every
-    other column NaN at the rows `missing`."""
-    data = {k: v.copy() for k, v in BASE.items()}
-    for col in data:
-        if col != bad:
-            data[col][list(missing)] = np.nan
-    data[bad] = np.round(data[bad] * 100).astype("int64")
+    other column NA at the rows `missing`."""
+    data = _masked_rows({col: list(missing) for col in BASE if col != bad})
+    data[bad] = np.round(BASE[bad] * 100).astype("int64")
     data[bad][list(big)] = BIG
     return data
 
@@ -457,14 +476,13 @@ def _error(fn):
 @pytest.mark.parametrize("directive,bad", _UNREADABLE)
 def test_an_unreadable_input_beside_missing_rows_is_the_same_error(directive, bad):
     """Other inputs missing rows change nothing: the command raises the error it raises
-    on complete rows — whether their NaN facts are still unknown (the in-place run) or
-    already known (the record-completing probe)."""
+    on complete rows, both on first read and after the columns have been scanned."""
     want = _error(lambda: DataFrame(_with_unreadable(bad, big=[7])).exec(directive))
     assert want[0] is OverflowError, want
     for missing in ([0], [100], [N - 1]):
         df = DataFrame(_with_unreadable(bad, missing, big=[7]))
         assert _error(lambda: df.exec(directive)) == want, missing
-        assert _error(lambda: df.exec(directive)) == want, f"{missing}, NaN facts known"
+        assert _error(lambda: df.exec(directive)) == want, f"{missing}, reread"
 
 
 @pytest.mark.parametrize("bars", [1, 3])

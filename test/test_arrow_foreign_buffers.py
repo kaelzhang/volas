@@ -192,8 +192,9 @@ class _BufferlessNulls:
 @pytest.mark.parametrize("copy", [False, True])
 @pytest.mark.parametrize("length", [1 << 60, (1 << 63) - 2])
 def test_a_null_array_too_long_to_hold_is_refused(copy, length):
-    # its floats (8 bytes a cell) are counted against the import's budget first
-    with pytest.raises(ValueError, match=f"would materialize {8 * length} bytes, over the host's physical memory"):
+    # Count the float payload and one validity bit per row, packed into words.
+    size = 8 * length + 8 * ((length + 63) // 64)
+    with pytest.raises(ValueError, match=f"would materialize {size} bytes, over the host's physical memory"):
         volas.Series.from_arrow(_BufferlessNulls(length), copy=copy)
 
 
@@ -205,13 +206,14 @@ def test_a_stream_of_null_columns_too_long_to_hold_is_refused(copy):
         child = ctypes.cast(struct.children, ctypes.POINTER(ctypes.POINTER(_CArray)))[0].contents
         child.length = child.null_count = (1 << 60) - 1
     batch = pa.record_batch({"n": pa.array([None], type=pa.null())})
-    with pytest.raises(ValueError, match=f"would materialize {8 * ((1 << 60) - 1)} bytes"):
+    size = 8 * ((1 << 60) - 1) + (1 << 57)
+    with pytest.raises(ValueError, match=f"would materialize {size} bytes"):
         volas.DataFrame.from_arrow(_OneBatchStream(batch, huge), copy=copy)
 
 
 def test_a_short_null_array_still_imports():
     values = volas.Series.from_arrow(_BufferlessNulls(3)).to_list()
-    assert len(values) == 3 and all(v is volas.NA or v != v for v in values)
+    assert len(values) == 3 and all(v is volas.NA for v in values)
 
 
 @pytest.mark.parametrize("copy", [False, True])

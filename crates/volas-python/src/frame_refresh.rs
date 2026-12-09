@@ -14,6 +14,9 @@ impl PyDataFrame {
     /// placeholder — and is never resolved differently from a later refresh. Borrowed
     /// when the frame caches nothing.
     pub(crate) fn binding_frame(&self) -> PyResult<Cow<'_, DataFrame>> {
+        if !self.inner.has_computed() {
+            return Ok(Cow::Borrowed(&self.inner));
+        }
         self.frame_without(|n| self.inner.is_computed(n))
     }
 

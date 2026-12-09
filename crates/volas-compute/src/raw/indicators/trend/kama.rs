@@ -238,7 +238,7 @@ fn kama_sc(period_roc: f64, sum_roc1: f64) -> f64 {
 }
 
 #[inline]
-fn kama_sc_ratio(er: f64) -> f64 {
+pub(crate) fn kama_sc_ratio(er: f64) -> f64 {
     const CONST_MAX: f64 = 2.0 / (30.0 + 1.0); // slow smoothing constant
     let const_diff = 2.0 / (2.0 + 1.0) - CONST_MAX; // fast − slow
     let sc = er * const_diff + CONST_MAX;

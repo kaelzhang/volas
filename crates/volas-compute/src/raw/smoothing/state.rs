@@ -22,14 +22,15 @@ pub(crate) fn ema_values<S: StateSink>(data: &[f64], period: usize, states: &mut
         return ema_short(data, period, states);
     }
     let Some(mut out) = states.output(data.len(), f64::NAN) else { return Vec::new(); };
-    let Some((row, seed)) = data.get(..period).and_then(|prefix| sma_seed(prefix, period)) else {
+    let Some((row, seed)) = sma_seed(data, period) else {
         return out;
     };
     let mut previous = seed;
     let mut smallest = seed.abs();
     let factor = ema_k(period);
     *out.get_mut(row).expect("EMA seed row belongs to the output") = seed;
-    for i in row + 1..data.len() {
+    let seeded = row + 1;
+    for i in seeded..data.len() {
         previous = ema_blend_plain(previous, data[i], factor);
         let magnitude = previous.abs();
         if magnitude < smallest {
@@ -37,10 +38,10 @@ pub(crate) fn ema_values<S: StateSink>(data: &[f64], period: usize, states: &mut
         }
         out[i] = previous;
     }
-    // In a non-unit EMA, a non-finite intermediate poisons the last
-    // value. A zero also needs review, as it can hide a live subnormal.
-    if previous.abs().to_bits() >= f64::INFINITY.to_bits() || !ScalePower::ordinary_input(smallest) {
-        repair_ema(data, period, row, &mut out);
+    // A seed past the first period skipped a valid NaN. Rebuild from the
+    // true warmup boundary, as well as after overflow or near underflow.
+    if seeded != period || previous.abs().to_bits() >= f64::INFINITY.to_bits() || !ScalePower::ordinary_input(smallest) {
+        repair_ema(data, period, &mut out);
     }
     out
 }
@@ -71,9 +72,9 @@ fn ema_short<S: StateSink>(data: &[f64], period: usize, states: &mut S) -> Vec<f
 
 #[cold]
 #[inline(never)]
-fn repair_ema(data: &[f64], period: usize, row: usize, out: &mut [f64]) {
+fn repair_ema(data: &[f64], period: usize, out: &mut [f64]) {
     let codec = SmoothingCodec::ema(period);
-    let Some((_, mut live)) = codec.start(data) else { return; };
+    let Some((row, mut live)) = codec.start(data) else { return; };
     out[row] = live.value();
     codec.advance_checked_block(&mut live, &data[row + 1..], &mut out[row + 1..]);
 }
@@ -228,6 +229,7 @@ impl SmoothingCodec {
     }
 
     /// Seed from an operand span whose first row is part of the recurrence.
+    #[inline(never)]
     pub(crate) fn start(self, data: &[f64]) -> Option<(usize, Smoothed)> {
         let end = self.period.checked_sub(1)?;
         let seed = data.get(..self.period)?;
@@ -280,10 +282,10 @@ impl SmoothingCodec {
     #[inline]
     pub(crate) fn step(self, state: &mut Smoothed, price: f64) -> f64 {
         let [prev] = state.0.words();
-        if let Some(special) = super::weighted_special(prev, price, self.alpha()) {
-            *state = Smoothed::plain(special);
-        } else if self.period == 1 {
+        if self.period == 1 {
             *state = Smoothed::plain(self.identity(price));
+        } else if let Some(special) = super::weighted_special(prev, price, self.alpha()) {
+            *state = Smoothed::plain(special);
         } else if state.0.scale().is_plain() && !near_decay(prev) && !near_decay(price) {
             let next = self.plain_step(prev, price);
             if next.is_finite() && !near_decay(next) {
@@ -302,17 +304,21 @@ impl SmoothingCodec {
     pub(crate) fn advance_across_gap(
         self, state: &mut Smoothed, price: f64, alpha: f64, elapsed: usize,
     ) -> f64 {
-        if let Some(special) = super::weighted_special(state.0.words()[0], price, alpha) {
-            *state = Smoothed::plain(special);
-        } else if alpha == 1.0 {
+        if alpha == 1.0 {
             *state = Smoothed::plain(self.identity(price));
+        } else if let Some(special) = super::weighted_special(state.0.words()[0], price, alpha) {
+            *state = Smoothed::plain(special);
         } else {
-            let old = (1.0 - alpha).powf(elapsed as f64);
-            let [previous] = state.0.wide_values();
-            let weighted = previous * old + Wide::of(price) * alpha;
-            *state = Smoothed::from_wide(weighted / (old + alpha));
+            *state = Self::weighted_gap(*state, Wide::of(price), alpha, elapsed);
         }
         state.value()
+    }
+
+    fn weighted_gap(state: Smoothed, price: Wide, alpha: f64, elapsed: usize) -> Smoothed {
+        let old = (1.0 - alpha).powf(elapsed as f64);
+        let [previous] = state.0.wide_values();
+        let weighted = previous * old + price * alpha;
+        Smoothed::from_wide(weighted / (old + alpha))
     }
 
     #[inline(always)]
@@ -340,9 +346,11 @@ impl SmoothingCodec {
     /// Advance with a derived input whose exponent cannot be projected to f64.
     #[cold]
     #[inline(never)]
-    pub(crate) fn advance_extended(self, state: &mut Smoothed, price: Wide) -> f64 {
+    pub(crate) fn advance_extended(self, state: &mut Smoothed, price: Wide, elapsed: usize) -> f64 {
         *state = if self.period == 1 {
             Smoothed::from_wide(price)
+        } else if elapsed > 1 {
+            Self::weighted_gap(*state, price, self.alpha(), elapsed)
         } else {
             self.wide_step(*state, price)
         };

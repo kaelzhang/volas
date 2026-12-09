@@ -6,14 +6,9 @@ fn check_terminal_replay_cost(text: &str, start: usize) {
     let mut frame = DataFrame::new(vec!["close".into(), "p".into()],
         vec![Column::f64((0..800).map(|x| 10. + f64::from(x).sin()).collect()),
              Column::f64(vec![2.; 800])], None).unwrap();
-    let (values, state, before, _) = crate::exec::execute_for_cache(&frame, &node, volas_core::IndicatorOptions::default()).unwrap();
-    frame.set_column(text, values).unwrap();
-    frame.set_computed(text, std::sync::Arc::new((*node).clone()), crate::lookback::reach(&node)).unwrap();
-    let tail = Column::f64(Vec::new());
-    frame.publish_computed(text, volas_core::dataframe::CachePublication::Rows {
-        from: frame.height(), tail: &tail, continues: false,
-        states: volas_core::dataframe::CacheStates::Words([state, before].map(|words| words.map(|words| words.to_vec()))), anchors: Vec::new(), pending: None,
-    }).unwrap();
+    let node = std::sync::Arc::new((*node).clone());
+    crate::frame_runtime::PreparedCache::prepare(&frame, &node, text, 0, Default::default())
+        .unwrap().publish(&mut frame).unwrap();
 
     let slice = frame.rows(start, 700, &crate::Replayer).unwrap();
     let work = BOUNDARY_ADVANCES.replace(0);

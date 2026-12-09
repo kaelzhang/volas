@@ -27,6 +27,7 @@ use crate::materialization::{
 use super::{SourceGeneration, ComputedMeta, DataFrame, StateBuffer, StateWords};
 
 mod anchors;
+mod proof;
 mod role;
 
 pub use anchors::{Anchors, ANCHOR_CHUNK_POINTS, ANCHOR_SPACING};
@@ -99,7 +100,7 @@ impl CheckpointBinding {
 /// own rows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Checkpoint {
-    binding: CheckpointBinding,
+    binding: proof::Proof,
     /// The absolute position of the last row the checkpoint covers; a replay continues
     /// from the row after it.
     pub at: usize,
@@ -134,12 +135,66 @@ enum CheckpointBank {
 }
 
 impl Checkpoint {
+    /// Exact proof storage for a batch of `count` checkpoints. Quote a separately
+    /// constructed checkpoint as its own one-point publication.
+    #[doc(hidden)]
+    pub fn binding_storage_for_batch(count: usize) -> u128 {
+        proof::ProofBatch::new(count).allocated_bytes()
+    }
+
+    /// Live proof storage, counting adjacent references to the same page once.
+    #[doc(hidden)]
+    pub fn binding_storage_for_points(points: &[Self]) -> u128 {
+        let mut page = None;
+        points.iter().map(|point| point.binding.resident_bytes(&mut page)).sum()
+    }
+
+    /// Form exactly `count` seeded checkpoints in a preallocated empty output.
+    /// The caller admits this output and `binding_storage_for_batch(count)`
+    /// together with its live input. Records are consumed in order.
+    #[doc(hidden)]
+    pub fn with_state_batch(
+        mut points: Vec<Self>,
+        count: usize,
+        records: impl IntoIterator<Item = Result<(CheckpointBinding, StateWords)>>,
+    ) -> Result<Vec<Self>> {
+        if !points.is_empty() || points.capacity() < count {
+            return Err(VolasError::Value("checkpoint batch output must be empty and preallocated".into()));
+        }
+        let mut records = records.into_iter();
+        proof::ProofBatch::new(count).publish(|| {
+            let (binding, state) = records.next()
+                .ok_or_else(|| VolasError::Value("checkpoint batch count does not match its records".into()))??;
+            Self::check_state_extent(&binding)?;
+            Ok((binding, state))
+        }, |binding, state| points.push(Self::state_record(binding, state)))?;
+        if records.next().is_some() {
+            return Err(VolasError::Value("checkpoint batch count does not match its records".into()));
+        }
+        Ok(points)
+    }
+
     /// A seeded state checkpoint at the binding's endpoint.
     pub fn with_state(binding: CheckpointBinding, state: StateWords) -> Result<Self> {
+        Self::check_state_extent(&binding)?;
+        Ok(Self::state_record(proof::Proof::new(binding)?, state))
+    }
+
+    fn check_state_extent(binding: &CheckpointBinding) -> Result<()> {
         if !binding.valid_extent() {
             return Err(VolasError::Value("invalid checkpoint extent".into()));
         }
-        Ok(Self { at: binding.covered.end - 1, binding, state: Some(state), raw_rows: 0, raw: Vec::new() })
+        Ok(())
+    }
+
+    fn state_record(binding: proof::Proof, state: StateWords) -> Self {
+        Self { at: binding.covered.end - 1, binding, state: Some(state), raw_rows: 0, raw: Vec::new() }
+    }
+
+    // A state installed without Replay can still borrow any of the existing lead.
+    pub(super) fn raw_rows_in_lead(&self, lead_start: Option<usize>) -> usize {
+        lead_start.filter(|_| self.state.is_some())
+            .map_or(0, |start| self.binding().covered.end.saturating_sub(start))
     }
 
     /// Raw warm-up rows covering the binding, including a zero-column prefix.
@@ -154,13 +209,21 @@ impl Checkpoint {
             }
             column.check_layout()?;
         }
-        Ok(Self { at: binding.covered.end - 1, binding, state: None, raw_rows, raw })
+        Ok(Self { at: binding.covered.end - 1, binding: proof::Proof::new(binding)?, state: None, raw_rows, raw })
     }
 
     pub fn binding(&self) -> &CheckpointBinding { &self.binding }
 
-    pub(super) fn set_phase(&mut self, phase: CheckpointPhase) {
-        self.binding.phase = phase;
+    fn rebind_phase(&self, phase: CheckpointPhase) -> Result<proof::Proof> {
+        if self.binding.phase == phase {
+            return Ok(self.binding.clone());
+        }
+        proof::Proof::new(CheckpointBinding { phase, ..self.binding().clone() })
+    }
+
+    pub(super) fn set_phase(&mut self, phase: CheckpointPhase) -> Result<()> {
+        self.binding = self.rebind_phase(phase)?;
+        Ok(())
     }
 
     pub(super) fn valid_record(&self) -> bool {
@@ -219,6 +282,13 @@ impl Checkpoint {
     pub(super) fn raw_copy_bytes(&self) -> u128 {
         self.raw.len() as u128 * size_of::<(String, Column)>() as u128
             + self.raw.iter().map(|(name, _)| name.len() as u128).sum::<u128>()
+    }
+
+    pub(super) fn allocated_bytes(&self) -> u128 {
+        self.binding.allocated_bytes() + self.state.as_ref().map_or(0, StateWords::allocated_bytes)
+            + self.raw.capacity() as u128 * size_of::<(String, Column)>() as u128
+            + self.raw.iter().map(|(name, _)| name.capacity() as u128).sum::<u128>()
+            + crate::sum_column_bytes(self.raw.iter().map(|(_, column)| column), Column::allocated_bytes)
     }
 
     /// Copy raw names and slots while sharing the underlying values and state words.
@@ -297,11 +367,16 @@ impl TryFrom<Checkpoint> for CheckpointRef {
     type Error = VolasError;
 
     fn try_from(point: Checkpoint) -> Result<Self> {
+        Self::admit_owned(point, 0, &mut MemoryBudget::host_default())
+    }
+}
+
+impl CheckpointRef {
+    pub(super) fn admit_owned(point: Checkpoint, resident: u128, budget: &mut MemoryBudget) -> Result<Self> {
         if !point.valid_record() {
             return Err(VolasError::Value("invalid checkpoint record".into()));
         }
-        let resident = point.state.as_ref().map_or(0, StateWords::allocated_bytes)
-            + crate::sum_column_bytes(point.raw.iter().map(|(_, column)| column), Column::allocated_bytes);
+        let resident = resident + point.allocated_bytes();
         let mut plan = MaterializationPlan::new("checkpoint reference", 1);
         let existing = plan.push(
             BufferKind::Overhead { bytes: resident }, SharingMode::Owned, Lifetime::Transient { stage: 0 },
@@ -310,7 +385,7 @@ impl TryFrom<Checkpoint> for CheckpointRef {
             BufferKind::Overhead { bytes: Self::HEADER_BYTES as u128 },
             SharingMode::Owned, Lifetime::Persistent,
         );
-        let mut admitted = plan.admit(&mut MemoryBudget::host_default())?;
+        let mut admitted = plan.admit(budget)?;
         admitted.claim_external(existing, resident);
         let at = point.at;
         let points = admitted.share(header, CheckpointBank::One(point))?;
@@ -358,8 +433,11 @@ impl PartialEq for CheckpointRef {
 }
 
 impl ComputedMeta {
-    fn record_checkpoint(&mut self, checkpoint: std::result::Result<CheckpointRef, Option<VolasError>>) -> bool {
+    fn record_checkpoint(
+        &mut self, checkpoint: std::result::Result<CheckpointRef, Option<VolasError>>, lead_start: Option<usize>,
+    ) -> bool {
         let was_raw = self.has_raw_checkpoint();
+        self.checkpoint_raw_rows = checkpoint.as_ref().ok().map_or(0, |point| point.raw_rows_in_lead(lead_start));
         (self.checkpoint, self.lost) = match checkpoint {
             Ok(cp) => (Some(cp), None), Err(why) => (None, why),
         };
@@ -371,8 +449,9 @@ impl ComputedMeta {
             directive: Arc::clone(&self.directive), reach: self.reach, options: self.options, binding_key: self.binding_key.clone(), valid_rows: self.valid_rows,
             state_bindings: self.state_bindings.clone(),
             state: self.state.clone(), state_before_last: self.state_before_last.clone(),
-            since: self.since, state_at: self.state_at,
-            checkpoint: self.checkpoint.clone(), pending: self.pending.clone(), anchors,
+            since: self.since,
+            checkpoint: self.checkpoint.clone(), checkpoint_raw_rows: self.checkpoint_raw_rows,
+            pending: self.pending.clone(), anchors,
             lost: self.lost.clone(), first_present: self.first_present,
         }
     }
@@ -442,10 +521,11 @@ impl DataFrame {
     pub fn set_computed_checkpoint(&mut self, name: &str, checkpoint: std::result::Result<Checkpoint, Option<VolasError>>) -> Result<()> {
         if let Some(meta) = self.computed.get(name) {
             if let Ok(point) = &checkpoint { self.validate_checkpoint(meta, point)?; }
+            let lead_start = self.lead.as_ref().map(|lead| self.origin - lead.len());
             let meta = self.computed.get_mut(name).expect("tracked column");
             let is_raw = checkpoint.as_ref().is_ok_and(Checkpoint::has_raw_rows);
             let checkpoint = match checkpoint { Ok(point) => Ok(point.try_into()?), Err(error) => Err(error) };
-            let was_raw = meta.record_checkpoint(checkpoint);
+            let was_raw = meta.record_checkpoint(checkpoint, lead_start);
             self.adjust_raw_checkpoints(was_raw, is_raw);
         }
         Ok(())
@@ -492,10 +572,13 @@ impl DataFrame {
         let end = self.origin + self.height;
         if !self.has_computed_pending(name, at) { return Ok(None); }
         let meta = self.computed.get_mut(name).expect("tracked column");
-        let Some(point) = meta.pending.take_if(|point| point.position() == at) else { return Ok(None); };
+        let Some(point) = meta.pending.as_ref().filter(|point| point.position() == at) else { return Ok(None); };
+        let closed = (point.binding().covered.end < end && point.binding().phase != CheckpointPhase::Closed)
+            .then(|| point.rebind_phase(CheckpointPhase::Closed)).transpose()?;
+        let point = meta.pending.take().expect("validated pending checkpoint");
         match point.take_owned_in(&mut MemoryBudget::host_default()) {
             Ok(mut point) => {
-                if point.binding().covered.end < end { point.set_phase(CheckpointPhase::Closed); }
+                if let Some(closed) = closed { point.binding = closed; }
                 Ok(Some(point))
             }
             Err((error, point)) => {
@@ -509,10 +592,11 @@ impl DataFrame {
     #[doc(hidden)]
     pub fn promote_computed_pending(&mut self, name: &str, at: usize) -> bool {
         if !self.has_computed_pending(name, at) { return false; }
+        let lead_start = self.lead.as_ref().map(|lead| self.origin - lead.len());
         let meta = self.computed.get_mut(name).expect("tracked column");
         let Some(cp) = meta.pending.take_if(|p| p.position() == at) else { return false; };
         let is_raw = cp.has_raw_rows();
-        let was_raw = meta.record_checkpoint(Ok(cp));
+        let was_raw = meta.record_checkpoint(Ok(cp), lead_start);
         self.adjust_raw_checkpoints(was_raw, is_raw);
         true
     }
@@ -529,6 +613,15 @@ impl DataFrame {
         self.computed.get(name).and_then(|meta| meta.pending.as_ref())
             .is_some_and(|point| point.position() == at)
     }
+
+    /// Borrow the pending point at `at` to prepare it for a retention boundary.
+    #[doc(hidden)]
+    pub fn computed_pending_checkpoint(&self, name: &str, at: usize) -> Option<&Checkpoint> {
+        let meta = self.computed.get(name)?;
+        let point = meta.pending.as_ref().filter(|point| point.position() == at)?;
+        self.validate_checkpoint(meta, point).ok()?;
+        Some(point)
+    }
 }
 
 /// Copy frozen replay endpoints and the pending boundary the replay passed under
@@ -543,15 +636,13 @@ pub(super) fn stage_replay(
         (!sources[..i].iter().flatten().any(|prior| prior.identity() == words.identity()))
             .then(|| words.allocated_bytes())
     }).sum::<u128>();
-    let copies = sources[..2].iter().flatten().map(|words| {
-        StateBuffer::FROZEN_HEADER_BYTES as u128 + words.len() as u128 * 8
-    }).sum::<u128>();
+    let copies = state.map_or(0, |_| StateBuffer::FROZEN_HEADER_BYTES as u128)
+        + [state, before].into_iter().flatten().map(|words| words.len() as u128 * 8).sum::<u128>();
     let raw = pending.map_or(0, Checkpoint::raw_copy_bytes);
     let header = pending.map_or(0, |_| CheckpointRef::HEADER_BYTES as u128);
     let resident = resident + sources_bytes + raw;
     let mut workspace = StateWorkspace::admit("checkpoint replay publication", resident, copies + raw + header, budget)?;
-    let mut copy = |words: Option<&[f64]>| words.map(|words| StateBuffer::copy_words_in(words, &mut workspace)).transpose();
-    let states = [copy(state.map(|words| &**words))?, copy(before.map(|words| &**words))?];
+    let states = StateBuffer::copy_word_pair_in([state.map(|words| &**words), before.map(|words| &**words)], &mut workspace)?;
     let pending = pending.map(|point| {
         let at = point.at;
         let mut reservation = workspace.claim(1, raw + header)?;

@@ -14,8 +14,11 @@ fn one_final_allocation_per_dense_or_nullable_float_column() {
             Arc::new(Float64Array::from((0..N).map(|i| (i != 42).then_some(i as f64)).collect::<Vec<_>>()))
         } else { Arc::new(Float64Array::from(vec![1.; N])) };
         let (c, _, bytes) = allocation::measure(|| column_from_arrow_with(&a, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: true, max_bytes: None }).unwrap());
-        assert!((N * 8..N * 8 + 1024).contains(&bytes), "{bytes}");
+        let mask_bytes = if nullable { N.div_ceil(64) * 8 } else { 0 };
+        let retained = N * 8 + mask_bytes;
+        assert!((retained..retained + 1024).contains(&bytes), "{bytes}");
         assert_eq!(c.len(), N);
+        assert_eq!(c.validity().null_count(), usize::from(nullable));
     }
 }
 

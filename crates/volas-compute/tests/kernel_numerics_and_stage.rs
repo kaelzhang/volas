@@ -2,7 +2,8 @@
 //! moving-average intermediate overflow, small-magnitude underflow/squeeze, and
 //! public raw / stage entry admission and boundary consistency.
 
-use volas_compute::indicators as complete;
+use volas_compute::{IndicatorCodec, IndicatorKernel};
+use volas_core::{Clock, Column, IndicatorOptions, MemoryBudget, MaterializationPlan, NanPolicy, Validity};
 use volas_compute::pass::States;
 use volas_compute::raw::indicators as raw;
 use volas_compute::window;
@@ -471,18 +472,18 @@ fn wvad_asi_and_ewm_mean_preserve_subnormal_precision() {
     // window::ewm_mean on [q, 2q] with alpha=0.5:
     // adjust=False -> (0.5*q + 0.5*2q) = 1.5*q -> rounds to even = 2*q
     // adjust=True  -> (0.5*q + 1.0*2q) / 1.5 = (5/3)*q -> rounds to 2*q
-    let e_f = window::ewm_mean(&[q, 2.0 * q], 0.5, false, false, 1).unwrap();
-    let e_t = window::ewm_mean(&[q, 2.0 * q], 0.5, true, false, 1).unwrap();
-    assert_eq!(e_f[1], 2.0 * q, "ewm_mean adjust=false");
-    assert_eq!(e_t[1], 2.0 * q, "ewm_mean adjust=true");
+    let e_f = window::ewm_mean(&Column::f64_with(vec![q, 2.0 * q], Validity::from_valid_iter(2, [true, true]).unwrap()).unwrap(), 0.5, false, Clock::Positions, 1, NanPolicy::Propagate, &mut MemoryBudget::host_default()).unwrap();
+    let e_t = window::ewm_mean(&Column::f64_with(vec![q, 2.0 * q], Validity::from_valid_iter(2, [true, true]).unwrap()).unwrap(), 0.5, true, Clock::Positions, 1, NanPolicy::Propagate, &mut MemoryBudget::host_default()).unwrap();
+    assert_eq!(e_f.get_f64(1), 2.0 * q, "ewm_mean adjust=false");
+    assert_eq!(e_t.get_f64(1), 2.0 * q, "ewm_mean adjust=true");
     // Huge finite values overflowing weighted numerator recover cleanly; missing gaps after
     // promotion to Wide respect both ignore_na=false and ignore_na=true.
-    let e_big = window::ewm_mean(&[1.7e308, 1.5e308], 0.5, true, false, 1).unwrap();
-    assert!(e_big[1].is_finite() && e_big[1] > 1.5e308);
-    let e_gap_f = window::ewm_mean(&[q, 2.0 * q, f64::NAN, 3.0 * q], 0.5, true, false, 1).unwrap();
-    let e_gap_t = window::ewm_mean(&[q, 2.0 * q, f64::NAN, 3.0 * q], 0.5, true, true, 1).unwrap();
-    assert_eq!(e_gap_f[2], 2.0 * q);
-    assert_eq!(e_gap_t[2], 2.0 * q);
+    let e_big = window::ewm_mean(&Column::f64_with(vec![1.7e308, 1.5e308], Validity::from_valid_iter(2, [true, true]).unwrap()).unwrap(), 0.5, true, Clock::Positions, 1, NanPolicy::Propagate, &mut MemoryBudget::host_default()).unwrap();
+    assert!(e_big.get_f64(1).is_finite() && e_big.get_f64(1) > 1.5e308);
+    let e_gap_f = window::ewm_mean(&Column::f64_with(vec![q, 2.0 * q, f64::NAN, 3.0 * q], Validity::from_valid_iter(4, [true, true, false, true]).unwrap()).unwrap(), 0.5, true, Clock::Positions, 1, NanPolicy::Propagate, &mut MemoryBudget::host_default()).unwrap();
+    let e_gap_t = window::ewm_mean(&Column::f64_with(vec![q, 2.0 * q, f64::NAN, 3.0 * q], Validity::from_valid_iter(4, [true, true, false, true]).unwrap()).unwrap(), 0.5, true, Clock::Observations, 1, NanPolicy::Propagate, &mut MemoryBudget::host_default()).unwrap();
+    assert_eq!(e_gap_f.get_f64(2), 2.0 * q);
+    assert_eq!(e_gap_t.get_f64(2), 2.0 * q);
 }
 
 // --- Public raw / MaStage admission gaps ---
@@ -569,8 +570,20 @@ fn paired_entry_guards_match_across_raw_and_complete_wrappers() {
     let mut out = Vec::new();
     assert!(raw::stochrsi_resume(&xs, 2, 2, false, 0, 0, 5, st.as_deref().unwrap(), &mut out).is_some());
 
-    // 3. raw::smma_final_state(&[NaN], 1) returns None like ema_final_state
-    assert!(raw::smma_final_state(&[f64::NAN], 1).is_none());
+    // 3. Both period-one raw recurrences serialize the NaN seed and resume the identity.
+    let seed = [f64::NAN, 5.0];
+    let wilder_snapshot = raw::smma_final_state(&seed[..1], 1).unwrap();
+    let ema_snapshot = raw::ema_final_state(&seed[..1], 1).unwrap();
+    let mut wilder_tail = Vec::new();
+    let mut ema_tail = Vec::new();
+    raw::smma_resume(&seed, 1, 1, &wilder_snapshot, &mut wilder_tail).unwrap();
+    raw::ema_resume(&seed, 1, 1, &ema_snapshot, &mut ema_tail).unwrap();
+    assert_eq!(wilder_tail.len(), 1);
+    assert_eq!(ema_tail.len(), 1);
+    assert!(raw::smma(&seed[..1], 1)[0].is_nan());
+    assert!(raw::ema(&seed[..1], 1)[0].is_nan());
+    assert_eq!(wilder_tail[0].to_bits(), 5.0_f64.to_bits());
+    assert_eq!(ema_tail[0].to_bits(), 5.0_f64.to_bits());
     assert_eq!(raw::smma_final_state(&[-0.0], 1).unwrap()[0].to_bits(), (-0.0f64).to_bits());
 
     // 4. crsi_pass aligns with crsi_final_state on rank_len == 0 and boundary length rank_len + 2
@@ -584,11 +597,7 @@ fn paired_entry_guards_match_across_raw_and_complete_wrappers() {
     assert!(states_b.after.is_some());
 
     // 5. raw::*_resume rejects from == 0 and complete::*_resume_one rejects [NaN, NaN] at row 1
-    let missing2 = [f64::NAN, f64::NAN];
-    let vol2 = [100.0, 100.0];
-    let mut index_next = [42.0; 5];
     let mut next4 = [42.0; 4];
-    let mut next7 = [42.0; 7];
     let mut out = Vec::new();
     assert!(raw::efi_resume(&xs, &xs, 2, 0, &[1.0, 0.0, 0.0, 10.0], &mut out).is_none());
     assert!(raw::nvi_resume(&xs, &xs, 0, &[1.953125, 9.0, 0.0, 10.0, 10.0], &mut out).is_none());
@@ -602,16 +611,29 @@ fn paired_entry_guards_match_across_raw_and_complete_wrappers() {
     assert!(raw::asi_resume(&xs, &xs, &xs, &xs, 3.0, 0, &[0.0, 0.0, 10.0, 10.0], &mut out).is_none());
     assert!(raw::asi_resume_one(&xs, &xs, &xs, &xs, 3.0, 0, &[0.0, 0.0, 10.0, 10.0], &mut next4).is_none());
 
-    assert!(complete::efi_resume_one(&missing2, &vol2, 2, 1, &[1.0, 0.0, 0.0, 10.0], &mut next4).is_none());
-    assert!(complete::nvi_resume_one(&missing2, &vol2, 1, &[1.953125, 9.0, 0.0, 10.0, 10.0], &mut index_next).is_none());
-    assert_eq!(index_next, [42.0; 5]);
-    assert!(complete::obv_resume_one(&missing2, &vol2, 1, &[0.0, 0.0, 0.0, 10.0], &mut next4).is_none());
-    assert!(complete::pvi_resume_one(&missing2, &vol2, 1, &[1.953125, 9.0, 0.0, 10.0, 10.0], &mut index_next).is_none());
-    assert_eq!(index_next, [42.0; 5]);
-    assert!(complete::pvt_resume_one(&missing2, &vol2, 1, &[0.0, 0.0, 0.0, 10.0], &mut next4).is_none());
-    assert!(complete::tsi_resume_one(&missing2, 2, 2, 1, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0], &mut next7).is_none());
-    assert!(complete::wad_resume_one(&missing2, &missing2, &missing2, 1, &[0.0, 0.0, 0.0, 10.0], &mut next4).is_none());
-    assert!(complete::asi_resume_one(&missing2, &missing2, &missing2, &missing2, 3.0, 1, &[0.0, 0.0, 10.0, 10.0], &mut next4).is_none());
+    use raw::CumulativeVolume as Volume;
+    let mut plan = MaterializationPlan::new("missing-row checkpoint rejection", 2);
+    let scratch = plan.push_workspace(0, 1 << 20);
+    let mut admitted = plan.admit(&mut MemoryBudget::host_default()).unwrap();
+    let workspace = admitted.workspace(scratch).unwrap();
+    admitted.finish();
+    for (kernel, operands, old) in [
+        (IndicatorKernel::ElderForce { period: 2 }, &[None, Some(100.0)][..], &[1.0, 0.0, 0.0, 10.0][..]),
+        (IndicatorKernel::CumulativeVolume(Volume::Nvi), &[None, Some(100.0)], &[1.953125, 9.0, 0.0, 10.0, 10.0]),
+        (IndicatorKernel::CumulativeVolume(Volume::Obv), &[None, Some(100.0)], &[0.0, 0.0, 0.0, 10.0]),
+        (IndicatorKernel::CumulativeVolume(Volume::Pvi), &[None, Some(100.0)], &[1.953125, 9.0, 0.0, 10.0, 10.0]),
+        (IndicatorKernel::CumulativeVolume(Volume::Pvt), &[None, Some(100.0)], &[0.0, 0.0, 0.0, 10.0]),
+        (IndicatorKernel::CumulativeVolume(Volume::Wad), &[None, None, None], &[0.0, 0.0, 0.0, 10.0]),
+        (IndicatorKernel::AccumulativeSwing { limit: 3.0 }, &[None, None, None, None], &[0.0, 0.0, 10.0, 10.0]),
+    ] {
+        let codec = IndicatorCodec::new(kernel, IndicatorOptions::default()).unwrap();
+        let mut candidate = vec![42.0; old.len()];
+        assert!(codec.advance_words(old, &mut candidate, 1, operands, Clock::Observations, &workspace).is_err());
+        assert_eq!(candidate, vec![42.0; old.len()]);
+    }
+    let mut next = [42.0; 7];
+    assert!(raw::tsi_resume_one(&[f64::NAN; 2], 2, 2, 0, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0], &mut next).is_none());
+    assert_eq!(next, [42.0; 7]);
 }
 
 // --- Boundary consistency tail items ---
@@ -640,10 +662,16 @@ fn kama_and_kama_final_state_agree_on_leading_nan() {
 
 #[test]
 fn tsi_and_mass_index_wide_recovery_handles_embedded_nan() {
-    // TSI: embedded NaN during warmup + huge jump later triggering wide_series
+    use volas_core::{Column, IndicatorOptions, MemoryBudget, Validity};
+    let with_gap = |values: &[f64]| {
+        let valid = Validity::from_valid_iter(values.len(), values.iter().map(|value| !value.is_nan())).unwrap();
+        Column::f64_with(values.to_vec(), valid).unwrap()
+    };
+    // An absent warm-up price is skipped before the later overflow recovery.
     let tsi_in = [10.0, 11.0, f64::NAN, 12.0, 13.0, 14.0, -1e308, 1e308, 1e308];
-    let tsi_out = raw::tsi(&tsi_in, 2, 2);
-    assert!(tsi_out.last().unwrap().is_finite(), "tsi wide embedded NaN: {tsi_out:?}");
+    let mut budget = MemoryBudget::host_default();
+    let tsi_out = volas_compute::indicators::tsi(&with_gap(&tsi_in), 2, 2, IndicatorOptions::default(), &mut budget).unwrap();
+    assert!(tsi_out.get_f64(tsi_in.len() - 1).is_finite(), "tsi wide embedded NA: {tsi_out:?}");
 
     // Mass Index: embedded NaN during warmup + huge range later triggering mass_index_wide
     let mut h = vec![12.0; 25];
@@ -652,8 +680,8 @@ fn tsi_and_mass_index_wide_recovery_handles_embedded_nan() {
     l[3] = f64::NAN;
     h[22] = 1e308;
     l[22] = -1e308;
-    let mi = raw::mass_index(&h, &l, 3, 0);
-    assert!(mi.last().unwrap().is_finite(), "mass_index wide embedded NaN: {mi:?}");
+    let mi = volas_compute::indicators::mass_index(&with_gap(&h), &with_gap(&l), 3, 0, IndicatorOptions::default(), &mut budget).unwrap();
+    assert!(mi.get_f64(h.len() - 1).is_finite(), "mass_index wide embedded NA: {mi:?}");
 }
 
 #[test]
@@ -671,7 +699,8 @@ fn kcw_and_asi_preserve_special_values() {
     let c_kcw = [2.0_f64.powi(-899), 2.0_f64.powi(-899), -2.0_f64.powi(-898) + 2.0_f64.powi(-910)];
     let h_kcw = [1.75e308; 3];
     let l_kcw = [-1.75e308; 3];
-    let st_kcw = [1.0, 0.0, 0.0, 2.0_f64.powi(-950), 0.0, 0.0];
+    let mut st_kcw = raw::atr_final_state(&[1.0; 2], &[0.0; 2], &[0.0; 2], 1).unwrap();
+    st_kcw.extend(raw::ema_final_state(&[2.0_f64.powi(-950)], 1).unwrap());
     let mut out_kcw = Vec::new();
     raw::kcw_resume(&c_kcw, &h_kcw, &l_kcw, ep, 2, f64::INFINITY, 1, &st_kcw, &mut out_kcw).unwrap();
     assert_eq!(out_kcw[1], f64::INFINITY, "kcw_resume infinite mult with lowered ATR and subnormal lowered EMA");

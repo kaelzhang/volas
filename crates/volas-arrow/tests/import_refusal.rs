@@ -91,8 +91,12 @@ fn dictionary(values: ArrayRef) -> ArrayRef {
 
 #[test]
 fn refused_float_values() {
-    refused_import(Arc::new((0..LEN).map(|i| present(i).then_some(i as f64)).collect::<Float64Array>()), false, 8 * LEN);
-    refused_import(Arc::new((0..LEN).map(|i| present(i).then_some(i as f32)).collect::<Float32Array>()), false, 4 * LEN);
+    let f64s = || Arc::new((0..LEN).map(|i| present(i).then_some(i as f64)).collect::<Float64Array>()) as ArrayRef;
+    let f32s = || Arc::new((0..LEN).map(|i| present(i).then_some(i as f32)).collect::<Float32Array>()) as ArrayRef;
+    refused_import(f64s(), true, 8 * LEN);
+    refused_import(f32s(), true, 4 * LEN);
+    refused_import(f64s(), false, MASK);
+    refused_import(f32s(), false, MASK);
     refused_import(dictionary(Arc::new(Float64Array::from(vec![1.0, 2.0]))), false, 8 * LEN);
 }
 
@@ -198,15 +202,16 @@ fn import_two_batches(max_bytes: u64) -> (String, (usize, bool)) {
 
 #[test]
 fn stream_refusal_reports_the_whole_total_before_allocating_values() {
-    // A 268-byte float destination, a 536-byte integer destination and its 16-byte bitmap.
-    let (error, state_at_release) = import_two_batches(819);
-    assert!(error.contains("would materialize 820 bytes, over max_bytes=819"), "{error}");
+    // Both columns are dense. The 268-byte float destination and the 536-byte integer
+    // destination must be admitted together before any value allocation or conversion.
+    let (error, state_at_release) = import_two_batches(803);
+    assert!(error.contains("would materialize 804 bytes, over max_bytes=803"), "{error}");
     assert_eq!(state_at_release, (0, false));
 }
 
 #[test]
 fn stream_releases_the_first_batch_before_copying_the_second() {
-    let (error, (address, live)) = import_two_batches(820);
+    let (error, (address, live)) = import_two_batches(804);
     assert!(error.contains("exceeds i64::MAX"), "{error}");
     assert_ne!(address, 0, "the admitted value buffers were reserved");
     assert!(live, "the first producer batch was held until the later conversion failed");

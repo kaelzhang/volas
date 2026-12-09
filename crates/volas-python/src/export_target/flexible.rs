@@ -14,7 +14,7 @@ use numpy::datetime::{units::Nanoseconds, Datetime};
 use numpy::{PyArrayDescr, PyArrayDescrMethods};
 use pyo3::exceptions::{PyOverflowError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyString, PyTuple};
+use pyo3::types::{PyBytes, PyComplex, PyString, PyTuple};
 use volas_core::{Column, ColumnView};
 
 use super::{ExportTarget, TextCells};
@@ -63,7 +63,9 @@ pub(crate) fn default_missing<'py>(py: Python<'py>, dtype: &Bound<'py, PyArrayDe
     match NumpyKind::of_dtype(dtype) {
         NumpyKind::Instant => np.call_method1("datetime64", ("NaT",)),
         NumpyKind::Duration => np.call_method1("timedelta64", ("NaT",)),
-        _ => Ok(f64::NAN.into_pyobject(py)?.into_any()),
+        NumpyKind::Object | NumpyKind::Float | NumpyKind::Complex | NumpyKind::Bool
+        | NumpyKind::Signed | NumpyKind::Unsigned | NumpyKind::FixedText | NumpyKind::VarText
+        | NumpyKind::Bytes | NumpyKind::Void | NumpyKind::Other => Ok(f64::NAN.into_pyobject(py)?.into_any()),
     }
 }
 
@@ -77,12 +79,16 @@ pub(crate) fn admit_fill<'py>(fill: &Bound<'py, PyAny>, dtype: &Bound<'py, PyArr
     };
     probe(payload.saturating_add(dtype.itemsize()), || {
         let np = py.import("numpy")?;
+        let complex = kind == NumpyKind::Complex && (fill.is_instance_of::<PyComplex>()
+            || (crate::array_like::is_numpy_scalar(fill)
+                && crate::array_like::dtype_kind(fill)? == Some(NumpyKind::Complex)));
         let (expected, compare) = match kind {
             NumpyKind::Bool => {
                 let scalar = crate::cell_scalar::CellScalar::of(fill)?;
                 let value = scalar.bool_value().ok_or_else(|| PyTypeError::new_err("na_value must be a bool"))?;
                 (value.into_pyobject(py)?.to_owned().into_any(), true)
             }
+            NumpyKind::Complex if complex => (fill.clone(), true),
             NumpyKind::Signed | NumpyKind::Unsigned | NumpyKind::Float | NumpyKind::Complex => {
                 if let Some(value) = crate::convert::index_integer(fill)? {
                     (value.into_any(), true)
@@ -100,7 +106,7 @@ pub(crate) fn admit_fill<'py>(fill: &Bound<'py, PyAny>, dtype: &Bound<'py, PyArr
                     (fill.clone(), false)
                 }
             }
-            _ => (fill.clone(), false),
+            NumpyKind::Duration | NumpyKind::Void | NumpyKind::Object | NumpyKind::Other => (fill.clone(), false),
         };
         let array = np.call_method1("empty", (1, dtype))?;
         array.set_item(0, &expected)?;
@@ -110,11 +116,11 @@ pub(crate) fn admit_fill<'py>(fill: &Bound<'py, PyAny>, dtype: &Bound<'py, PyArr
             } else {
                 array.call_method1("item", (0,))?
             };
-            let equal = if let Ok(x) = expected.extract::<f64>() {
-                (x.is_nan() && stored.extract::<f64>().is_ok_and(f64::is_nan))
-                    || expected.eq(&stored)?
+            let equal = if complex {
+                equal_fill(&expected.getattr("real")?, &stored.getattr("real")?)?
+                    && equal_fill(&expected.getattr("imag")?, &stored.getattr("imag")?)?
             } else {
-                expected.eq(&stored)?
+                equal_fill(&expected, &stored)?
             };
             if !equal {
                 return Err(PyOverflowError::new_err(format!("na_value is not exactly representable as {dtype}")));
@@ -122,6 +128,11 @@ pub(crate) fn admit_fill<'py>(fill: &Bound<'py, PyAny>, dtype: &Bound<'py, PyArr
         }
         array.get_item(0)
     })
+}
+
+fn equal_fill(expected: &Bound<'_, PyAny>, stored: &Bound<'_, PyAny>) -> PyResult<bool> {
+    Ok((expected.extract::<f64>().is_ok_and(f64::is_nan) && stored.extract::<f64>().is_ok_and(f64::is_nan))
+        || expected.eq(stored)?)
 }
 
 // The reusable object slot, empty array, scalar result array, and descriptors
@@ -133,7 +144,7 @@ fn probe<T>(payload: usize, operation: impl FnOnce() -> PyResult<T>) -> PyResult
     let mut plan = ExportPlan::new(1);
     plan.priced(slot, PROBE_OVERHEAD + 8 * payload as u128);
     let mut build = plan.admit("NumPy dtype probe")?;
-    let result = build.constructed(&[slot], operation)?;
+    let result = build.constructed([slot], operation)?;
     build.finish()?;
     Ok(result)
 }
@@ -201,12 +212,12 @@ pub(crate) fn resolve<'py>(
     cols: &[Column],
     routes: &[Route],
     na_value: Option<&Bound<'py, PyAny>>,
+    infer: bool,
 ) -> PyResult<Bound<'py, PyArrayDescr>> {
     let py = requested.py();
     let np = py.import("numpy")?;
     // A fully specified descriptor already is the common target. Promotion
     // would normalize explicit byte order (notably unit datetime / timedelta).
-    let infer = requested.itemsize() == 0 || generic_time_unit(requested)?;
     if !infer || cols.is_empty() {
         return Ok(requested.clone());
     }

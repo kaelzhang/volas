@@ -1,9 +1,10 @@
-use volas_core::{Clock, Column, IndicatorOptions, MemoryBudget, NanPolicy, Result, VolasError};
+use volas_core::{Column, IndicatorOptions, MemoryBudget, NanPolicy, Result, VolasError};
 use volas_numeric::{SpillBudget, wide::Wide};
 
 use super::{Adosc, ScaledState, Total, adosc_weights, money_flow_volume_in, obv_move, smoothing};
 use super::super::{group_a::{index_advance, pvt_add}, group_b::wad_add};
 use crate::column_kernel::period;
+use crate::raw::kernels::clock;
 use crate::resume::{IndicatorCodec, IndicatorCursor, IndicatorKernel, Words, read_integer, write_integer};
 use crate::resume::activity::RowInput;
 use volas_core::materialization::AdmittedWorkspace;
@@ -126,10 +127,10 @@ impl CumulativeActivity {
             (Self::Oscillator { activity, seen }, AdOsc { fast, slow }) => {
                 let Some(flow) = flow(input, policy, workspace)? else { return Ok((false, None)); };
                 let mut candidate = Adosc(activity.0);
-                let elapsed = cursor.last_observation.map_or(1, |prior| row - prior);
+                let elapsed = clock::elapsed(options.recursive_clock, row, cursor.last_observation, 1);
                 if first {
                     candidate.0 = ScaledState::plain([flow; 3]);
-                } else if options.recursive_clock == Clock::Positions && elapsed > 1 {
+                } else if elapsed > 1 {
                     candidate.0.advance(|[line, previous_fast, previous_slow], scale| {
                         let line = line + flow * scale;
                         let average = |previous, period| {
@@ -161,6 +162,7 @@ impl CumulativeActivity {
                 return Ok((true, result));
             }
             (Self::Total { total, previous }, Obv) => {
+                if !input.complete(2, policy) { return Ok((false, None)); }
                 let Some([price]) = input.read([0], policy)? else { return Ok((false, None)); };
                 let term = if !first && *previous == price {
                     -0.0
@@ -174,6 +176,7 @@ impl CumulativeActivity {
                 total.value()
             }
             (Self::Total { total, previous }, Pvt) => {
+                if !input.complete(2, policy) { return Ok((false, None)); }
                 let Some([price]) = input.read([0], policy)? else { return Ok((false, None)); };
                 if !first {
                     let Some([volume]) = input.read([1], policy)? else { return Ok((false, None)); };
@@ -183,16 +186,16 @@ impl CumulativeActivity {
                 total.value()
             }
             (Self::Total { total, previous }, Wad) => {
-                let Some([close]) = input.read([2], policy)? else { return Ok((false, None)); };
+                let Some([high, low, close]) = input.read([0, 1, 2], policy)? else {
+                    return Ok((false, None));
+                };
                 if close.is_nan() || (!first && previous.is_nan()) {
                     total.add(f64::NAN);
                 } else if !first && close != *previous {
-                    let rising = close > *previous;
-                    let Some([extent]) = input.read([usize::from(rising)], policy)? else { return Ok((false, None)); };
+                    let extent = if close > *previous { low } else { high };
                     if extent.is_nan() {
                         total.add(f64::NAN);
                     } else {
-                        let (high, low) = if rising { (0.0, extent) } else { (extent, 0.0) };
                         wad_add(total, high, low, close, *previous);
                     }
                 }
@@ -217,6 +220,7 @@ impl CumulativeActivity {
 }
 
 fn flow(input: RowInput<'_>, policy: NanPolicy, workspace: Option<&AdmittedWorkspace>) -> Result<Option<f64>> {
+    if !input.complete(4, policy) { return Ok(None); }
     let Some([high, low]) = input.read([0, 1], policy)? else { return Ok(None); };
     if high <= low { return Ok(Some(0.0)); }
     let Some(values @ [high, low, close, volume]) = input.read([0, 1, 2, 3], policy)? else { return Ok(None); };

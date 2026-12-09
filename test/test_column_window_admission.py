@@ -17,7 +17,10 @@ import pyarrow as pa
 n = cap // 8 + 1024
 data = np.ones(n, dtype=np.float64)
 data[1] = np.nan
-s = volas.Series.from_arrow(pa.array(data), copy=False, max_bytes=0)
+missing = np.zeros(n, dtype=bool)
+missing[1] = True
+bitmap_bytes = ((n + 63) // 64) * 8
+s = volas.Series.from_arrow(pa.array(data, mask=missing), copy=False, max_bytes=bitmap_bytes)
 mask = np.arange(n) % 2 == 0
 cond = volas.Series.from_arrow(pa.array(mask))
 operations = {
@@ -46,8 +49,15 @@ n = cap // 12
 values = np.arange(n, dtype=np.float64)
 df = volas.DataFrame.from_arrow(pa.table({"a": values, "b": values.copy()}), copy=False, max_bytes=0)
 mask = np.arange(n) % 2 == 0
-cond = volas.DataFrame({"b": ~mask, "a": mask})
+cond = volas.DataFrame({"a": mask, "b": ~mask})
+reversed_cond = volas.DataFrame({"b": ~mask, "a": mask})
 for name, run in (("where", df.where), ("mask", df.mask)):
+    try:
+        run(reversed_cond)
+    except ValueError as exc:
+        assert "columns must match the frame in the same order" in str(exc), (name, exc)
+    else:
+        raise AssertionError(f"{name} accepted reversed columns")
     try:
         run(cond)
     except MemoryError as exc:

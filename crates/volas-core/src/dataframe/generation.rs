@@ -97,6 +97,9 @@ impl SourceHistory {
 #[derive(Debug)]
 pub(super) struct SourceDirectory {
     sealed: Option<Arc<Vec<GenerationSpan>>>,
+    // Live retention of one generation can seal it without a directory allocation.
+    sealed_base: Option<GenerationSpan>,
+    inline_seal: bool,
     tail: Option<GenerationSpan>,
     forming: Option<GenerationSpan>,
     extends: bool,
@@ -117,21 +120,21 @@ impl SourceDirectory {
         } else {
             Some(GenerationSpan { rows, generation: SourceGeneration::issue()? })
         };
-        Ok(Self { sealed: None, tail, forming: None, extends: true })
+        Ok(Self { sealed: None, sealed_base: None, inline_seal: false, tail, forming: None, extends: true })
     }
 
     pub(super) fn fork(&self) -> Self {
-        Self { sealed: self.sealed.clone(), tail: self.tail.clone(), forming: self.forming.clone(), extends: false }
+        Self { sealed: self.sealed.clone(), sealed_base: self.sealed_base.clone(), inline_seal: self.inline_seal, tail: self.tail.clone(), forming: self.forming.clone(), extends: false }
     }
 
     pub(super) fn restored(mut history: SourceHistory) -> Self {
         let tail = history.spans.pop();
         let sealed = (!history.spans.is_empty()).then(|| Arc::new(history.spans));
-        Self { sealed, tail, forming: None, extends: false }
+        Self { sealed, sealed_base: None, inline_seal: false, tail, forming: None, extends: false }
     }
 
     fn sealed(&self) -> &[GenerationSpan] {
-        self.sealed.as_deref().map_or(&[], Vec::as_slice)
+        self.sealed.as_deref().map_or(self.sealed_base.as_slice(), Vec::as_slice)
     }
 
     fn spans(&self) -> impl Iterator<Item = GenerationSpan> + '_ {
@@ -165,12 +168,16 @@ impl SourceDirectory {
     }
 
     pub(super) fn select(
-        &self, retained: Range<usize>, hidden: impl Iterator<Item = Range<usize>>, budget: &mut MemoryBudget,
+        &self, mut retained: Range<usize>, hidden: impl Iterator<Item = Range<usize>>, budget: &mut MemoryBudget,
     ) -> Result<Self> {
-        let mut hidden = hidden.peekable();
-        if hidden.peek().is_none() && self.sealed.is_none() && self.forming.is_none() {
+        let mut hidden = hidden.filter(|range| !range.is_empty()).peekable();
+        while let Some(range) = hidden.next_if(|range| range.start <= retained.end && range.end >= retained.start) {
+            retained.start = retained.start.min(range.start);
+            retained.end = retained.end.max(range.end);
+        }
+        if hidden.peek().is_none() && self.sealed().is_empty() && self.forming.is_none() {
             let tail = self.tail.as_ref().and_then(|span| intersect(span, &retained));
-            return Ok(Self { sealed: None, tail, forming: None, extends: false });
+            return Ok(Self { sealed: None, sealed_base: None, inline_seal: false, tail, forming: None, extends: false });
         }
         let mut ranges = Vec::<Range<usize>>::new();
         let selected = if hidden.peek().is_none() {
@@ -210,7 +217,7 @@ impl SourceDirectory {
         let mut probe = spans();
         let tail = probe.next();
         if probe.next().is_none() {
-            return Ok(Self { sealed: None, tail, forming: None, extends: false });
+            return Ok(Self { sealed: None, sealed_base: None, inline_seal: false, tail, forming: None, extends: false });
         }
         let count = spans().count();
         let scratch = ranges.capacity() as u128 * size_of::<Range<usize>>() as u128;
@@ -220,6 +227,13 @@ impl SourceDirectory {
         let selected = Self::restored(SourceHistory { spans: out });
         scope.commit();
         Ok(selected)
+    }
+
+    /// Preserve the selected generation on existing rows. The first append to
+    /// this independent live window starts a fresh generation.
+    pub(super) fn with_live_tail(mut self) -> Self {
+        self.inline_seal = true;
+        self
     }
 
     fn reserve_spans(
@@ -234,7 +248,7 @@ impl SourceDirectory {
     pub(super) fn rewrite(&self, from: usize, end: usize, budget: &mut MemoryBudget) -> Result<Self> {
         if from.checked_add(1) == Some(end) {
             let forming = Some(GenerationSpan { rows: from..end, generation: SourceGeneration::issue()? });
-            return Ok(Self { sealed: self.sealed.clone(), tail: self.tail.clone(), forming, extends: self.extends });
+            return Ok(Self { sealed: self.sealed.clone(), sealed_base: self.sealed_base.clone(), inline_seal: self.inline_seal, tail: self.tail.clone(), forming, extends: self.extends });
         }
         let Some(old_tail) = self.forming.as_ref().or(self.tail.as_ref()) else {
             return Self::new(from..end);
@@ -289,8 +303,12 @@ impl SourceDirectory {
     }
 
     fn seal(&mut self, span: GenerationSpan) {
-        Arc::get_mut(self.sealed.as_mut().expect("reserved source history"))
-            .expect("exclusive source history").push(span);
+        if let Some(sealed) = &mut self.sealed {
+            Arc::get_mut(sealed).expect("exclusive source history").push(span);
+        } else {
+            debug_assert!(self.inline_seal && self.sealed_base.is_none());
+            self.sealed_base = Some(span);
+        }
     }
 
     fn can_extend(&self) -> bool {
@@ -320,7 +338,7 @@ impl SourceDirectory {
                 forming.is_none_or(|forming| tail.rows.start < forming.rows.start)
             });
             let added = usize::from(seals_tail) + usize::from(forming.is_some());
-            if added > 0 {
+            if added > 0 && !(added == 1 && self.inline_seal && self.sealed().is_empty()) {
                 prepared.sealed = self.reserve_sealed(added, budget)?;
             }
         }
@@ -337,6 +355,7 @@ impl SourceDirectory {
         };
         if let Some(sealed) = sealed {
             self.sealed = Some(sealed);
+            self.sealed_base = None;
         }
         if let Some(mut tail) = self.tail.take() {
             if let Some(forming) = &self.forming {
@@ -363,17 +382,13 @@ impl DataFrame {
         self.source.prepare_append(end..appended_end, changed)
     }
 
-    pub(super) fn commit_source_append(&mut self, prepared: PreparedSourceAppend) {
+    pub(super) fn commit_source_append(&mut self, prepared: PreparedSourceAppend) -> bool {
         let changed = prepared.forming.is_some();
-        let appended = !prepared.appended.is_empty();
-        let end = prepared.appended.start;
         self.source.commit_append(prepared);
         if changed {
             self.invalidate_computed_forming_row(self.height - 1);
         }
-        if appended {
-            self.close_source_endpoint(end);
-        }
+        changed
     }
 
     /// Storage retained by this frame's source generation directory.
@@ -395,6 +410,8 @@ impl DataFrame {
         })
     }
 
+    /// Check the endpoint against this source's generation and frame boundary.
+    /// The endpoint may precede row zero when a selection retains its proof.
     pub fn proves_checkpoint(&self, binding: &CheckpointBinding) -> bool {
         binding.valid_extent()
             && binding.fits_frame(self.origin, self.height)

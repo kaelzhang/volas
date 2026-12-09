@@ -376,11 +376,23 @@ pub fn accbands_band_step(
     if row >= high.len() {
         return None;
     }
-    let value = kernels::sma_step(period, row, |j| accband_edge::<false>(high[j], low[j], upper), state, next)?;
-    Some(if value.is_finite() || row + 1 < period { value } else {
-        volas_numeric::wide::wide_mean((row + 1 - period..=row).map(|i| accband_wide(high[i], low[i], upper)), period).value()
-    })
+    accbands_step_at(period, upper, row, |j| [high[j], low[j]], state, next)
 }
+}
+
+pub(crate) fn accbands_step_at(
+    period: usize, upper: bool, row: usize, get: impl Fn(usize) -> [f64; 2], state: &[f64], next: &mut [f64],
+) -> Option<f64> {
+    let value = kernels::sma_step(period, row, |j| {
+        let [high, low] = get(j);
+        accband_edge::<false>(high, low, upper)
+    }, state, next)?;
+    Some(if value.is_finite() || row + 1 < period { value } else {
+        volas_numeric::wide::wide_mean((row + 1 - period..=row).map(|j| {
+            let [high, low] = get(j);
+            accband_wide(high, low, upper)
+        }), period).value()
+    })
 }
 
 #[doc(hidden)]

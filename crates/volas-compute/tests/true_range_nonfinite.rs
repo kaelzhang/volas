@@ -1,6 +1,7 @@
 //! Arithmetic NaNs in true range are values of the computation, not missing inputs.
 
-use volas_compute::{indicators as ind, raw::indicators as raw};
+use volas_compute::raw::indicators as raw;
+use volas_compute::raw::indicators as ind;
 
 fn same(got: &[f64], want: &[f64]) {
     assert_eq!(got.len(), want.len());
@@ -16,8 +17,9 @@ fn true_range_keeps_the_initial_nan_and_zero_sign() {
         same(&tr, &[f64::NAN, f64::NAN, 2.]);
     }
     same(&raw::tr(&[0., -0.], &[0., 0.], &[0., 0.]), &[f64::NAN, -0.]);
-    // A missing input blanks every true-range term that reads it.
     same(&raw::tr(&[3., f64::INFINITY], &[1., 1.], &[f64::INFINITY, 2.]),
+         &[f64::NAN, f64::INFINITY]);
+    same(&raw::tr(&[3., f64::INFINITY], &[1., 1.], &[f64::NAN, 2.]),
          &[f64::NAN, f64::NAN]);
 }
 
@@ -76,20 +78,33 @@ fn atr_and_natr_captures_and_both_resumes_match_full_at_every_split() {
 #[test]
 fn smma_one_skips_missing_inputs_and_resumes() {
     let x = [-0., f64::INFINITY, 2., f64::NAN, f64::NEG_INFINITY, 3., -0.];
-    let want = x.map(|v| if v.is_finite() { v } else { f64::NAN });
-    same(&ind::smma(&x, 1), &want);
+    use volas_compute::{IndicatorCodec, IndicatorKernel};
+    use volas_core::{Clock, Column, IndicatorOptions, MaterializationPlan, MemoryBudget, NanPolicy};
+    let want = x.map(|v| (!v.is_nan()).then_some(v));
+    let options = IndicatorOptions { nan_policy: NanPolicy::Omit, ..IndicatorOptions::default() };
+    let codec = IndicatorCodec::new(IndicatorKernel::Smoothing(raw::SmoothingCodec::wilder(1)), options).unwrap();
+    let mut plan = MaterializationPlan::new("SMMA checkpoint convergence", x.len());
+    let scratch = plan.push_workspace(0, 1 << 20);
+    let mut admitted = plan.admit(&mut MemoryBudget::host_default()).unwrap();
+    let workspace = admitted.workspace(scratch).unwrap();
+    admitted.finish();
+    let input = Column::f64(x.to_vec());
+    let pass = codec.capture_pass(&[&input], 0, 0..x.len(), &[], &workspace).unwrap();
+    for (row, expected) in want.into_iter().enumerate() {
+        assert_eq!(pass.values.is_valid(row), expected.is_some());
+        if let Some(expected) = expected { same(&[pass.values.get_f64(row)], &[expected]); }
+    }
     for from in 1..x.len() {
-        let state = ind::smma_final_state(&x[..from], 1).unwrap();
-        let mut tail = Vec::new();
-        let end = ind::smma_resume(&x, 1, from, &state, &mut tail).unwrap();
-        same(&tail, &want[from..]);
-        same(&end, &[-0., 0., 0.]);
-        let mut live = state;
-        for row in from..x.len() {
-            let mut next = [0.; ind::SmoothingCodec::WORDS];
-            same(&[ind::smma_resume_one(&x, 1, row, &live, &mut next).unwrap()], &want[row..=row]);
-            live.copy_from_slice(&next);
+        let state = codec.capture(&[&input], 0, 0..from, &workspace).unwrap();
+        let mut words = vec![0.0; state.word_len()];
+        codec.write_words(&state, &mut words).unwrap();
+        let mut live = codec.restore(&words, &workspace).unwrap();
+        for (row, (&input, expected)) in x.iter().zip(want).enumerate().skip(from) {
+            let value = live.advance(row, Some(input), Clock::Observations).unwrap();
+            assert_eq!(value.map(f64::to_bits), expected.map(f64::to_bits));
         }
-        same(&live, &end);
+        codec.write_words(&live, &mut words).unwrap();
+        same(&words, &pass.after);
+        same(&[live.advance(x.len(), Some(-0.0), Clock::Observations).unwrap().unwrap()], &[-0.0]);
     }
 }

@@ -67,7 +67,9 @@ def test_na_values_match_the_cell_as_written(tmp_path):
 
 def test_a_declared_date_column_reads_blank_cells_as_missing(tmp_path):
     path = csv(tmp_path, 't,x\n2024-01-01,1\n" ",2\n,3\nNA,4\n')
-    df = volas.read_csv(path, parse_dates=['t'])
+    with pytest.raises(ValueError, match='could not parse datetime'):
+        volas.read_csv(path, parse_dates=['t'])
+    df = volas.read_csv(path, parse_dates=['t'], na_values=['', ' ', 'NA'])
     assert df['t'].isna().to_list() == [False, True, True, True]
     with pytest.raises(ValueError):
         volas.read_csv(csv(tmp_path, 't\n NA\n'), parse_dates=['t'])

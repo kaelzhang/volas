@@ -6,6 +6,7 @@ use crate::missing;
 /// The length of [`hma`]'s state.
 #[doc(hidden)]
 pub fn hma_state_len(period: usize) -> usize {
+    if period == 1 { return 0; }
     FiniteComposition::hma(period).map_or(0, |composition| composition.state_words())
 }
 

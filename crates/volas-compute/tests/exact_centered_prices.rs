@@ -18,6 +18,46 @@ fn assert_bits_eq(label: &str, actual: &[f64], expected: &[f64]) {
 }
 
 #[test]
+fn dense_squeeze_momentum_retains_the_periodic_anchor_bits() {
+    let close: Vec<_> = (0..12).map(|row| 100.0 + f64::from(row * 11 % 17) * 0.125).collect();
+    let high: Vec<_> = close.iter().map(|value| value + 1.0).collect();
+    let low: Vec<_> = close.iter().map(|value| value - 1.0).collect();
+    let out = ind::ttm_squeeze_momentum(&high, &low, &close, 3, 0);
+    assert_eq!(out[4].to_bits(), 0x3fc8_71c7_1c71_c71c);
+    assert_eq!(out[7].to_bits(), 0x3fd3_aaaa_aaaa_aaac);
+}
+
+#[test]
+fn squeeze_momentum_uses_the_same_residual_fit_after_compacting_missing_rows() {
+    use volas_compute::indicators::ttm_squeeze_momentum;
+    use volas_core::{Clock, Column, IndicatorOptions, MemoryBudget, Validity};
+
+    let prices: Vec<_> = (0..64).map(|row| 100.0 + (f64::from(row) * 0.3).sin() * 2.0).collect();
+    let bar = |offset, start: usize| {
+        let values: Vec<_> = prices[start..].iter().map(|value| value + offset).collect();
+        let valid = Validity::from_valid_iter(values.len(), (start..prices.len()).map(|row| row != 3 && row != 31)).unwrap();
+        Column::f64_with(values, valid).unwrap()
+    };
+    for clock in [Clock::Observations, Clock::Positions] {
+        let options = IndicatorOptions { window_clock: clock, ..Default::default() };
+        let compute = |start| ttm_squeeze_momentum(&bar(1.0, start), &bar(-1.0, start), &bar(0.0, start),
+            3, start, options, &mut MemoryBudget::host_default()).unwrap();
+        let full = compute(0);
+        for from in [25, 31, 35] {
+            let suffix = compute(from);
+            let lookback = 4 + usize::from(from == 31);
+            for row in lookback..suffix.len() {
+                assert_eq!(suffix.is_valid(row), full.is_valid(from + row), "{clock:?}, row {}", from + row);
+                if suffix.is_valid(row) {
+                    assert_eq!(suffix.get_f64(row).to_bits(), full.get_f64(from + row).to_bits(),
+                        "{clock:?}, row {}", from + row);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn smi_preserves_midpoint_residual_on_one_ulp_range() {
     let low = 1.0_f64;
     let high = low.next_up();
@@ -558,6 +598,46 @@ fn cci_recovery_is_prefix_invariant_and_matches_incremental_step() {
         let mut nx = st.clone();
         let step = ind::cci_step_in(&win, &win, &win, 5, 4, &st, &mut nx, None, 0).unwrap().unwrap();
         assert_eq!(step.to_bits(), short[4].to_bits());
+    }
+}
+
+#[test]
+fn cci_keeps_infinite_windows_valid_and_recovers_after_eviction() {
+    use volas_compute::resume::{IndicatorCodec, IndicatorKernel};
+    use volas_core::{Clock, Column, IndicatorOptions, MaterializationPlan, MemoryBudget};
+
+    let mut budget = MemoryBudget::host_default();
+    let mut plan = MaterializationPlan::new("CCI checkpoint", 5);
+    let slot = plan.push_workspace(0, 1 << 16);
+    let mut admitted = plan.admit(&mut budget).unwrap();
+    let workspace = admitted.workspace(slot).unwrap();
+    admitted.finish();
+    let codec = IndicatorCodec::new(
+        IndicatorKernel::CommodityChannel { period: 2 }, IndicatorOptions::default(),
+    ).unwrap();
+    for infinity in [f64::INFINITY, f64::NEG_INFINITY] {
+        let highs = [2.0, 3.0, infinity, 5.0, 6.0];
+        let lows = [1.0, 2.0, 3.0, 4.0, 5.0];
+        let closes = lows;
+        let columns = [highs, lows, closes].map(|data| Column::f64(data.to_vec()));
+        let inputs = [&columns[0], &columns[1], &columns[2]];
+        let full = codec.column(&inputs, 0, &mut budget).unwrap();
+        assert!(!full.is_valid(0));
+        for row in 1..5 {
+            assert!(full.is_valid(row));
+        }
+        let payload = full.as_f64().unwrap();
+        let clean = ind::cci(&highs[3..], &lows[3..], &closes[3..], 2, 3);
+        assert_bits_eq("batch", &payload[2..], &[f64::NAN, f64::NAN, clean[1]]);
+        let pass = codec.capture_pass(&inputs, 0, 0..3, &[], &workspace).unwrap();
+        assert!(pass.values.is_valid(2));
+        assert!(pass.values.get_f64(2).is_nan());
+        let mut state = codec.restore(&pass.after, &workspace).unwrap();
+        for row in 3..5 {
+            let bar = [highs[row], lows[row], closes[row]].map(Some);
+            let value = codec.advance_row(&mut state, row, &bar, Clock::Observations, &workspace).unwrap().unwrap();
+            assert_bits_eq("resume", &[value], &payload[row..=row]);
+        }
     }
 }
 

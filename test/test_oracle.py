@@ -65,6 +65,12 @@ def test_directive_matches_reference(ohlcv, directive, fn, tol):
 _MISSING = {'close': [120, 200, 270], 'high': [160, 270], 'low': [230, 270], 'volume': [180, 270],
             'open': [250, 270]}
 
+# These references advance each finite window on the observations it reads.
+_OBSERVATION_REFERENCES = {
+    'asi', 'crsi', 'efi', 'keltner', 'mass_index', 'nvi', 'pvi', 'pvt',
+    'stoch_momentum', 'supertrend', 'tsi', 'wad',
+}
+
 
 @pytest.fixture(scope="module")
 def ohlcv_missing(ohlcv):
@@ -79,6 +85,10 @@ def test_directive_matches_reference_on_missing_rows(ohlcv_missing, directive, f
     """With interior missing values the directive still matches its reference, which
     follows the documented rules on its own: a finite window holding a missing row is
     missing, a recursive indicator skips a row missing any input it reads."""
-    got = np.asarray(DataFrame(dict(ohlcv_missing))[directive].to_numpy(), dtype=float)
+    inputs = DataFrame(ohlcv_missing, nan_to_na=True)
+    name = directive.split(':', 1)[0].split('.', 1)[0]
+    basis = 'observations' if name in _OBSERVATION_REFERENCES else 'rows'
+    df = DataFrame(inputs, columns=[*ohlcv_missing, directive], window_basis=basis)
+    got = np.asarray(df[directive].to_numpy(), dtype=float)
     want = _reference(fn, ohlcv_missing)
     np.testing.assert_allclose(got, want, rtol=tol, atol=tol, equal_nan=True)

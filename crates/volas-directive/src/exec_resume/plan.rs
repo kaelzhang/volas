@@ -84,16 +84,35 @@ impl DirectiveExecPlan {
         df: Option<Frame<'_>>, node: &Ast, rows: usize, mode: ExecMode, capture: AnchorPlan,
         resident: u128,
     ) -> Self {
+        Self::prepare_for_prefix(df, node, rows, rows, mode, capture, resident)
+    }
+
+    pub(crate) fn prepare_for_prefix(
+        df: Option<Frame<'_>>, node: &Ast, rows: usize, prefix: usize, mode: ExecMode, capture: AnchorPlan,
+        resident: u128,
+    ) -> Self {
         let (peak, output) = row_storage(df, node.node(), node.continuation());
         let height = rows as u128;
-        let direct_bitmap = u128::from(output != 0);
+        let stateless = matches!(mode, ExecMode::Stateless);
+        let direct_bitmap = u128::from(output != 0 && !stateless);
         let validity = direct_bitmap * height.div_ceil(64) * 8;
-        let operator_validity = nullable_operators(node.node()) * height.div_ceil(64) * 8;
-        let rolling_scratch = indicator_scratch(df, node.node(), rows);
+        let operator_validity = if stateless { 0 } else { nullable_operators(node.node()) * height.div_ceil(64) * 8 };
+        let options = df.map_or_else(volas_core::IndicatorOptions::default, Frame::options);
+        let own_capture = match node.continuation() {
+            Continuation::Own(cmd) if !stateless && super::can_carry(node, options) => {
+                super::recurrence::typed_codec(&super::bound(cmd), options).ok().flatten()
+                    .map(|(codec, _)| (cmd, codec))
+            }
+            _ => None,
+        };
+        let rolling_scratch = own_capture.as_ref().map_or_else(
+            || if stateless { 0 } else { indicator_scratch(df, node.node(), rows) },
+            |(cmd, _)| cmd.series.iter().map(|operand| indicator_scratch(df, operand, rows)).max().unwrap_or(0),
+        );
         let carried = match mode {
             ExecMode::Stateless => 0,
             ExecMode::WithStates | ExecMode::ForCache { .. } | ExecMode::RawReplay { .. } => {
-                super::anchor_plan::terminal_bytes(node, rows)
+                super::anchor_plan::terminal_bytes(node, prefix, options)
             }
         };
         let count = match mode {
@@ -101,27 +120,142 @@ impl DirectiveExecPlan {
             _ => capture.mark_count,
         };
         let capture_bytes = capture.framed_words.saturating_mul(8);
-        let marks_bytes = (count as u128).saturating_mul(size_of::<usize>() as u128);
-        let capture_scratch = capture.peak_bytes.saturating_sub(capture_bytes.saturating_add(marks_bytes));
-        let operands = peak.saturating_sub(output).saturating_mul(height).saturating_add(resident);
-        let output = output.saturating_mul(height).saturating_add(validity);
         let role = if let ExecMode::RawReplay { raw_rows } = mode {
             debug_assert!(raw_rows <= rows);
             "checkpoint raw rows"
         } else {
             "directive working values"
         };
+        let marks_bytes = (count as u128).saturating_mul(size_of::<usize>() as u128);
+        let fixed_f64 = volas_core::BufferKind::FixedColumn {
+            dtype: volas_core::DType::F64, rows, spare: 0,
+            validity: volas_core::ValiditySpec::Bitmap { rows },
+        };
+        let column_owners = fixed_f64.vec_column_owner_bytes().unwrap_or(0);
+        if let Some((cmd, codec)) = own_capture.filter(|_| !matches!(mode, ExecMode::RawReplay { .. })) {
+            let output = output.saturating_mul(height).saturating_add(validity);
+            let (operand_peak, retained_per_row) = command_input_bytes(df, cmd, true);
+            let retained = retained_per_row.saturating_mul(height);
+            let mavp = cmd.name == "mavp";
+            let words = |rows| if mavp { 0 } else {
+                codec.state_words_for_prefix(rows).map_or(u128::MAX, |words| words as u128 * 8)
+            };
+            let terminal = words(prefix);
+            let before = words(prefix.saturating_sub(1));
+            let raw_points = volas_compute::pass::KernelPoints::uniform_capture_bytes(count, 0).0
+                .saturating_add(capture_bytes.saturating_sub(count as u128 * 8));
+            let activity = if mavp { codec.mavp_quote_scratch_bytes(rows) }
+                else { codec.peak_state_bytes_for_prefix(prefix) }.unwrap_or(u128::MAX);
+            let terminal_pair = terminal.saturating_add(before);
+            // The typed pass writes validity directly into the admitted column.
+            // Its column owner is also live while endpoints and marks are framed
+            // and published.
+            let capture = terminal_pair
+                .saturating_add(raw_points).saturating_add(activity)
+                .saturating_add(32 * size_of::<usize>() as u128);
+            let framed = terminal_pair.saturating_add(16);
+            let fixed_width = (!mavp).then(|| codec.state_words_for_prefix(prefix).ok()).flatten().and_then(|words| words.checked_add(1))
+                .filter(|&width| codec.state_words_for_prefix(0).ok() == Some(width - 1));
+            let (build, seal, retained_words) = if let Some(width) = fixed_width {
+                (super::state::FramedPoints::uniform_build_bytes(count, width),
+                 super::state::FramedPoints::uniform_finish_bytes(count, width),
+                 volas_core::dataframe::StateWordArena::uniform_bytes(count, width).1)
+            } else {
+                let upper = capture_bytes.saturating_add(super::state::FramedPoints::metadata_bytes(count));
+                let retained = capture_bytes.saturating_add(count as u128 * volas_core::StateWords::OWNED_HEADER_BYTES);
+                (upper, upper, retained)
+            };
+            let framing = framed.saturating_add(raw_points.saturating_add(terminal.max(before).max(build)).max(seal))
+                .saturating_add(32 * size_of::<usize>() as u128);
+            let publish = framed.saturating_add(retained_words)
+                .saturating_add(count as u128 * (size_of::<volas_core::Checkpoint>()
+                    + size_of::<(usize, volas_core::StateWords)>()) as u128)
+                .saturating_add(volas_core::Checkpoint::binding_storage_for_batch(count))
+                .saturating_add(2 * volas_core::StateWords::OWNED_HEADER_BYTES);
+            let typed_peak = operand_peak.max(retained_per_row.saturating_add(8));
+            let operands = typed_peak.saturating_mul(height).saturating_sub(retained).saturating_add(rolling_scratch)
+                .saturating_add(operator_validity).saturating_sub(output);
+            // The bound tree owns both the root command and its boxed continuation.
+            let command_bytes = size_of::<Command<Bound>>() as u128 + 2 * (
+                size_of_val(cmd.args.values.as_ref()) + cmd.name.len()
+                    + cmd.sub.as_ref().map_or(0, String::len)
+            ) as u128;
+            let transient = capture.max(framing).max(publish).saturating_add(column_owners).max(operands)
+                .saturating_add(retained).saturating_add(marks_bytes).saturating_add(resident)
+                .saturating_add(command_bytes)
+                .saturating_add(2 * AdmittedWorkspace::owner_bytes());
+            return Self { role, rows: rows.max(count), output, transient, mark_count: count };
+        }
+        if let Continuation::Chain(chain) = node.continuation() {
+            if matches!(mode, ExecMode::ForCache { .. } | ExecMode::WithStates) && super::can_carry(node, options) {
+                let slots = chain.nodes.len() as u128 * size_of::<volas_core::Column>() as u128;
+                let base = resident.saturating_add(marks_bytes).saturating_add(slots)
+                    .saturating_add(2 * AdmittedWorkspace::owner_bytes());
+                let one_word = size_of::<f64>() as u128;
+                let mut endpoints = 2 * one_word;
+                let mut points = count as u128 * one_word;
+                let metadata = super::state::FramedPoints::metadata_bytes(count);
+                let mut columns = 0u128;
+                let mut working = base;
+                for stage in &chain.nodes {
+                    let stage_capture = AnchorPlan::for_periodic(stage, count);
+                    let live = base.saturating_add(columns).saturating_add(endpoints)
+                        .saturating_add(points).saturating_add(metadata);
+                    let stage_plan = Self::prepare_for_prefix(df, stage, rows, prefix, ExecMode::WithStates, stage_capture, live);
+                    working = working.max(stage_plan.peak_bytes());
+                    let output_bytes = fixed_f64.bytes().saturating_add(column_owners);
+                    columns = columns.saturating_add(output_bytes);
+                    let math_words = super::anchor_plan::terminal_bytes(stage, prefix, options) / 24;
+                    let tail_words = super::state::chain_output_words(chain.span.min(rows)).unwrap_or(usize::MAX) as u128 + 2;
+                    let added = math_words.saturating_add(tail_words).saturating_mul(one_word);
+                    endpoints = endpoints.saturating_add(added.saturating_mul(2));
+                    let next_points = points.saturating_add(stage_capture.framed_words.saturating_mul(one_word))
+                        .saturating_add((count as u128).saturating_mul(tail_words).saturating_mul(one_word));
+                    let framing = live.saturating_add(output_bytes).saturating_add(endpoints)
+                        .saturating_add(stage_capture.peak_bytes).saturating_add(next_points)
+                        .saturating_add(metadata).saturating_add(marks_bytes);
+                    working = working.max(framing);
+                    points = next_points;
+                }
+                let live = base.saturating_add(columns).saturating_add(endpoints)
+                    .saturating_add(points).saturating_add(metadata);
+                let output = output.saturating_mul(height).saturating_add(validity);
+                let (top, _) = node_bytes(df, &chain.top);
+                let top = live.saturating_add(top.saturating_mul(height))
+                    .saturating_add(operator_validity).saturating_add(validity)
+                    .saturating_add(3 * column_owners)
+                    .saturating_add(indicator_scratch(df, &chain.top, rows));
+                let publish = live.saturating_add(output).saturating_add(2 * volas_core::StateWords::OWNED_HEADER_BYTES)
+                    .saturating_add(volas_core::Checkpoint::binding_storage_for_batch(count))
+                    .saturating_add((count as u128).saturating_mul(size_of::<volas_core::Checkpoint>() as u128));
+                let transient = working.max(top).max(publish).saturating_sub(output);
+                return Self { role, rows: rows.max(count), output, transient, mark_count: count };
+            }
+        }
+        let terminal_proof = if matches!(mode, ExecMode::RawReplay { .. }) && rows != 0 {
+            super::history::terminal_proof_bytes()
+        } else {
+            0
+        };
+        let anchor_proof = volas_core::Checkpoint::binding_storage_for_batch(count);
+        let capture_scratch = capture.peak_bytes.saturating_sub(capture_bytes.saturating_add(marks_bytes));
+        let operands = peak.saturating_sub(output).saturating_mul(height).saturating_add(resident);
+        let output = output.saturating_mul(height).saturating_add(validity);
         let chain_slots = match (mode, node.continuation()) {
             (ExecMode::Stateless, _) => 0,
             (_, Continuation::Chain(chain)) => chain.nodes.len() as u128 * size_of::<volas_core::Column>() as u128,
             _ => 0,
         };
-        let options = df.map_or_else(volas_core::IndicatorOptions::default, Frame::options);
-        let recurrence = typed_working_bytes(node.continuation(), options, rows, count);
+        let recurrence = if matches!(mode, ExecMode::Stateless) {
+            0
+        } else {
+            typed_working_bytes(node.continuation(), options, rows, prefix)
+        };
         let transient = operands.saturating_add(chain_slots)
             .saturating_add(operator_validity).saturating_add(rolling_scratch)
             .saturating_add(capture_scratch).saturating_add(marks_bytes)
-            .saturating_add(carried).saturating_add(capture_bytes).saturating_add(recurrence);
+            .saturating_add(carried).saturating_add(capture_bytes).saturating_add(recurrence)
+            .saturating_add(anchor_proof).saturating_add(terminal_proof);
         Self { role, rows: rows.max(count), output, transient, mark_count: count }
     }
 
@@ -134,7 +268,9 @@ impl DirectiveExecPlan {
     /// Byte ceiling used by explicit checkpoint capture for this frame.
     #[doc(hidden)]
     pub fn checkpoint_capture_peak(df: &volas_core::DataFrame, node: &Ast) -> u128 {
-        super::states::scheduled_plan(df, node, true).0.peak_bytes()
+        crate::bind::bind_for_execution(df, node).map_or(u128::MAX, |node| {
+            super::states::scheduled_plan(df, &node, true).0.peak_bytes()
+        })
     }
 
     pub fn peak_bytes(&self) -> u128 {
@@ -204,14 +340,16 @@ impl DirectiveExecPlan {
     }
 
     pub(super) fn resume_storage_for(
-        df: Frame<'_>, node: &Ast, rows: usize, state: &[f64], live_bytes: u128,
+        df: Frame<'_>, node: &Ast, rows: usize, new_rows: usize, state: &[f64], live_bytes: u128,
     ) -> Result<AdmittedWorkspace> {
-        Self::resume_storage_in(df, node, rows, state.len(), live_bytes)
+        let prefix = resume_prefix(node, df.options(), state, new_rows).max(rows);
+        Self::resume_storage_in(df, node, rows, prefix, state.len(), live_bytes)
     }
 
-    pub(super) fn resume_storage_in(df: Frame<'_>, node: &Ast, rows: usize, carried_words: usize, live_bytes: u128) -> Result<AdmittedWorkspace> {
-        let retained = (carried_words as u128).saturating_mul(24).saturating_add(live_bytes);
-        Self::prepare(Some(df), node, rows, ExecMode::WithStates, AnchorPlan::default(), retained)
+    pub(super) fn resume_storage_in(df: Frame<'_>, node: &Ast, rows: usize, prefix: usize, carried_words: usize, live_bytes: u128) -> Result<AdmittedWorkspace> {
+        let retained = (carried_words as u128).saturating_mul(24).saturating_add(live_bytes)
+            .saturating_add(volas_core::Checkpoint::binding_storage_for_batch(1));
+        Self::prepare_for_prefix(Some(df), node, rows, prefix, ExecMode::WithStates, AnchorPlan::default(), retained)
             .admit(&mut MemoryBudget::host_default(), None::<std::iter::Empty<usize>>)
             .map(|plan| plan.storage)
     }
@@ -229,9 +367,36 @@ impl DirectiveExecPlan {
         let Continuation::Own(cmd) = node.continuation() else { unreachable!("an owned continuation"); };
         let start = super::window_start(cmd, rows.start);
         let working = rows.end - start;
-        let bytes = Self::prepare(Some(df), node, working, ExecMode::WithStates, AnchorPlan::default(),
-            df.resident() + size_of_val(state) as u128 * 2).peak_bytes();
-        (working, bytes + size_of::<volas_core::Column>() as u128 + AdmittedWorkspace::owner_bytes())
+        let prefix = resume_prefix(node, df.options(), state, rows.len()).max(working);
+        let proof = volas_core::Checkpoint::binding_storage_for_batch(1);
+        let owner = AdmittedWorkspace::owner_bytes();
+        if cmd.name == "mavp" {
+            return (working, df.resident().saturating_add(size_of_val(state) as u128) + proof + owner);
+        }
+        let direct = command_input_bytes(Some(df), cmd, true).1 == 0;
+        let codec = super::recurrence::typed_codec(&super::bound(cmd), df.options());
+        if let (true, Ok(Some((codec, _)))) = (direct, codec) {
+            let output = volas_core::BufferKind::FixedColumn {
+                dtype: volas_core::DType::F64, rows: rows.len(), spare: 0,
+                validity: volas_core::ValiditySpec::Bitmap { rows: rows.len() },
+            };
+            let math = codec.peak_state_bytes_for_prefix(prefix).unwrap_or(u128::MAX);
+            let terminal = codec.state_words_for_prefix(prefix).map_or(u128::MAX, |width| (width as u128 + 1) * 8);
+            let advance = math.saturating_add(terminal).saturating_add(rows.len() as u128).saturating_add(proof);
+            let publish = terminal.saturating_add(volas_core::StateWords::OWNED_HEADER_BYTES)
+                .saturating_add(proof);
+            let bytes = df.resident().saturating_add(size_of_val(state) as u128)
+                .saturating_add(output.bytes()).saturating_add(output.vec_column_owner_bytes().unwrap_or(0))
+                .saturating_add(advance.max(publish)).saturating_add(owner);
+            return (working, bytes);
+        }
+        let plan = Self::prepare_for_prefix(Some(df), node, working, prefix, ExecMode::WithStates, AnchorPlan::default(),
+            df.resident() + size_of_val(state) as u128);
+        (working, plan.peak_bytes() + size_of::<volas_core::Column>() as u128 + owner + proof)
+    }
+
+    pub(super) fn mavp_workspace(rows: usize, resident: u128, budget: &mut MemoryBudget) -> Result<AdmittedWorkspace> {
+        Self::admit_resume(rows, resident.saturating_add(AdmittedWorkspace::owner_bytes()), budget)
     }
 
     fn admit_resume(rows: usize, bytes: u128, budget: &mut MemoryBudget) -> Result<AdmittedWorkspace> {
@@ -256,16 +421,25 @@ impl DirectiveExecPlan {
         let span = super::state::chain_span(state).unwrap_or(0);
         let held = rows.start.min(span);
         let working = held + rows.len();
-        let working_bytes = working as u128 * 8;
-        let added = rows.len() as u128 * 8;
+        let column_bytes = |rows| {
+            let output = volas_core::BufferKind::FixedColumn {
+                dtype: volas_core::DType::F64, rows, spare: 0,
+                validity: volas_core::ValiditySpec::Bitmap { rows },
+            };
+            output.bytes() + output.vec_column_owner_bytes().expect("fixed chain stage")
+        };
+        let working_bytes = column_bytes(working);
+        let added = column_bytes(rows.len());
         let mut slice = MaterializationPlan::new("directive continuation inputs", working);
         df.plan_owned_slice(rows.start - held, rows.end, &mut slice);
         let column = size_of::<volas_core::Column>() as u128;
         let slice_owners = (df.data().width() as u128 + 1) * column + size_of::<volas_core::Index>() as u128;
-        let mut live = df.resident() + slice.peak_bytes() + size_of_val(state) as u128
+        let proof = volas_core::Checkpoint::binding_storage_for_batch(1);
+        let mut live = df.resident() + proof + slice.peak_bytes() + size_of_val(state) as u128
             + slice_owners + chain.nodes.len() as u128 * column;
-        let next = size_of_val(state) as u128
-            + super::state::chain_output_words(chain.span.saturating_sub(span)).unwrap_or(usize::MAX) as u128
+        let next_span = span.saturating_add(rows.len()).min(chain.span);
+        let mut next = size_of_val(state) as u128
+            + super::state::chain_output_words(next_span.saturating_sub(span)).unwrap_or(usize::MAX) as u128
                 * chain.nodes.len() as u128 * 8;
         let mut peak = live;
         let mut at = 1;
@@ -273,7 +447,14 @@ impl DirectiveExecPlan {
             let Some((saved, _)) = super::state::chain_node(state, &mut at, span) else { break; };
             let Continuation::Own(cmd) = own.continuation() else { break; };
             let start = (rows.start - held) + super::window_start(cmd, held);
-            let run = Self::prepare(Some(df), own, rows.end - start, ExecMode::WithStates,
+            let prefix = resume_prefix(own, df.options(), saved, rows.len()).max(rows.end - start);
+            if let Ok(Some((codec, _))) = (cmd.name != "mavp")
+                .then(|| super::recurrence::typed_codec(&super::bound(cmd), df.options())).transpose().map(Option::flatten)
+            {
+                let width = codec.state_words_for_prefix(prefix).unwrap_or(usize::MAX).saturating_add(1);
+                next = next.saturating_add(width.saturating_sub(saved.len()) as u128 * 8);
+            }
+            let run = Self::prepare_for_prefix(Some(df), own, rows.end - start, prefix, ExecMode::WithStates,
                 AnchorPlan::default(), 0).peak_bytes();
             let handoff = added + working_bytes + size_of_val(saved) as u128 + column;
             peak = peak.max(live + next + run.max(handoff));
@@ -281,8 +462,7 @@ impl DirectiveExecPlan {
         }
         let (top, _) = node_bytes(Some(df), &chain.top);
         peak = peak.max(live + next + top * working as u128 + 2 * column);
-        let typed = typed_working_bytes(node.continuation(), df.options(), working, 0);
-        (working, peak.saturating_add(typed).saturating_add(AdmittedWorkspace::owner_bytes()))
+        (working, peak.saturating_add(AdmittedWorkspace::owner_bytes()))
     }
 
     #[cfg(test)]
@@ -296,6 +476,25 @@ impl DirectiveExecPlan {
         }
     }
 
+}
+
+fn resume_prefix(node: &Ast, options: volas_core::IndicatorOptions, state: &[f64], new_rows: usize) -> usize {
+    match node.continuation() {
+        Continuation::Own(cmd) => {
+            let Ok(Some((codec, _))) = super::recurrence::typed_codec(&super::bound(cmd), options) else { return new_rows; };
+            let Some(words) = super::state::typed_words(state) else { return new_rows; };
+            codec.inspect_words(words.len(), |i| words[i]).map_or(new_rows, |cursor| {
+                (cursor.next_row - cursor.history_start).saturating_add(new_rows)
+            })
+        }
+        Continuation::Chain(chain) => {
+            let mut cursor = 1;
+            let span = super::state::chain_span(state).unwrap_or(0);
+            chain.nodes.iter().filter_map(|own| super::state::chain_node(state, &mut cursor, span)
+                .map(|(saved, _)| resume_prefix(own, options, saved, new_rows))).max().unwrap_or(new_rows)
+        }
+        _ => new_rows,
+    }
 }
 
 fn nullable_operators(node: &BoundNode) -> u128 {
@@ -315,7 +514,10 @@ fn indicator_scratch(df: Option<Frame<'_>>, node: &BoundNode, rows: usize) -> u1
             return super::workset::window_scratch(df, cmd, rows).unwrap_or(0);
         }
         let codec = super::recurrence::typed_codec(&super::bound(cmd), options);
-        let math = codec.and_then(|codec| codec.map(|(codec, _)| codec.peak_state_bytes()).transpose())
+        let math = codec.and_then(|codec| codec.map(|(codec, _)| {
+            if cmd.name == "mavp" { codec.mavp_quote_scratch_bytes(rows) }
+            else { codec.peak_state_bytes_for_prefix(rows) }
+        }).transpose())
             .map(|bytes| bytes.unwrap_or(0)).unwrap_or(u128::MAX);
         let rows = rows as u128;
         // Numeric lanes, row classes and intermediate columns can coexist.
@@ -345,14 +547,15 @@ fn indicator_scratch(df: Option<Frame<'_>>, node: &BoundNode, rows: usize) -> u1
 }
 
 fn typed_working_bytes(
-    continuation: &Continuation, options: volas_core::IndicatorOptions, rows: usize, marks: usize,
+    continuation: &Continuation, options: volas_core::IndicatorOptions, rows: usize, prefix: usize,
 ) -> u128 {
     match continuation {
         Continuation::None => 0,
-        Continuation::Own(cmd) => super::recurrence::typed_work_bytes(&super::bound(cmd), options, rows, marks)
+        Continuation::Own(cmd) if cmd.name == "mavp" => 0,
+        Continuation::Own(cmd) => super::recurrence::typed_work_bytes(&super::bound(cmd), options, rows, prefix)
             .map(|work| work.unwrap_or(0)).unwrap_or(u128::MAX),
         Continuation::Chain(chain) => chain.nodes.iter().fold(0u128, |bytes, node| {
-            bytes.saturating_add(typed_working_bytes(node.continuation(), options, rows, marks))
+            bytes.saturating_add(typed_working_bytes(node.continuation(), options, rows, prefix))
         }),
     }
 }
@@ -396,12 +599,21 @@ fn node_bytes(df: Option<Frame<'_>>, node: &BoundNode) -> (u128, u128) {
     }
 }
 
-fn command_input_bytes(df: Option<Frame<'_>>, cmd: &Command<Bound>) -> (u128, u128) {
+fn command_input_bytes(df: Option<Frame<'_>>, cmd: &Command<Bound>, typed: bool) -> (u128, u128) {
+    // A typed pass borrows physical columns. Compute prices any conversion
+    // its selected value kernel needs after resolving the operands.
+    let native_comparison = cmd.name == "style" && matches!(cmd.sub.as_deref(), Some("bullish" | "bearish"));
     let mut kept = 0u128;
     let mut peak = 0u128;
     for (slot, default) in cmd.args.spec.series.iter().enumerate() {
+        if typed && crate::operands::repeated_literal(&cmd.series, slot).is_some() {
+            continue;
+        }
         let (eval_peak, retained) = match crate::exec::operand(&cmd.series, slot) {
-            Some(op) => operand_bytes(df, op),
+            Some(op) if native_comparison => node_bytes(df, op),
+            None if native_comparison => (0, 0),
+            Some(op) => operand_bytes(df, op, typed),
+            None if typed => (0, 0),
             None => {
                 let copy = column_copy_bytes(df, default);
                 (copy, copy)
@@ -414,11 +626,11 @@ fn command_input_bytes(df: Option<Frame<'_>>, cmd: &Command<Bound>) -> (u128, u1
 }
 
 fn command_bytes(df: Option<Frame<'_>>, cmd: &Command<Bound>) -> (u128, u128) {
-    let (peak, kept) = command_input_bytes(df, cmd);
+    let typed = super::recurrence::typed_codec(&super::bound(cmd), volas_core::IndicatorOptions::default())
+        .is_ok_and(|codec| codec.is_some());
+    let (peak, kept) = command_input_bytes(df, cmd, typed);
     let out = command_output_bytes(cmd);
-    if super::recurrence::typed_codec(&super::bound(cmd), volas_core::IndicatorOptions::default())
-        .is_ok_and(|codec| codec.is_some())
-    {
+    if typed {
         return (peak.max(kept.saturating_add(out)), out);
     }
     let recursive = cmd.args.spec.history(&cmd.args) == crate::spec::History::Recursive;
@@ -426,19 +638,19 @@ fn command_bytes(df: Option<Frame<'_>>, cmd: &Command<Bound>) -> (u128, u128) {
     (peak.max(kept.saturating_add(out).saturating_add(extra)), out)
 }
 
-fn operand_bytes(df: Option<Frame<'_>>, op: &BoundNode) -> (u128, u128) {
+fn operand_bytes(df: Option<Frame<'_>>, op: &BoundNode, typed: bool) -> (u128, u128) {
     match op {
         Node::Scalar(_) => (8, 8),
         Node::Data(name) => {
-            let copy = column_copy_bytes(df, name);
+            let copy = if typed { 0 } else { column_copy_bytes(df, name) };
             (copy, copy)
         }
         Node::Name(name) if df.is_some_and(|frame| frame.has_column(name)) => {
-            let copy = column_copy_bytes(df, name);
+            let copy = if typed { 0 } else { column_copy_bytes(df, name) };
             (copy, copy)
         }
         Node::Command(cmd) if let Some(slot) = cmd.args.slot => {
-            let copy = df.and_then(|frame| frame.try_slot(slot))
+            let copy = df.filter(|_| !typed).and_then(|frame| frame.try_slot(slot))
                 .map_or(0, |(column, _)| if column.dtype() == volas_core::DType::F64 { 0 } else { 8 });
             (copy, copy)
         }
@@ -490,7 +702,7 @@ mod tests {
     #[test]
     fn mismatched_mark_count_refuses_without_charging_the_budget() {
         let node = crate::parse("ema:2@(1)").unwrap();
-        let capture = AnchorPlan::for_marks(&node, &[512]);
+        let capture = AnchorPlan::for_marks(&node, &[512], Default::default());
         let plan = DirectiveExecPlan::prepare(None, &node, 513, ExecMode::WithStates, capture, 0);
         let mut budget = MemoryBudget::host_default();
         assert!(matches!(plan.admit(&mut budget, Some(std::iter::empty())), Err(VolasError::Memory(_))));
@@ -505,7 +717,7 @@ mod tests {
     }
 
     #[test]
-    fn admission_accounts_for_borrowed_columns_conversions_and_ast_shapes() {
+    fn admission_accounts_for_borrowed_typed_columns_and_ast_shapes() {
         let df = DataFrame::new(
             vec!["close".into(), "i".into()],
             vec![Column::f64(vec![1.0]), Column::i64(vec![2])],
@@ -516,18 +728,26 @@ mod tests {
             let parsed = crate::parse(expr).unwrap();
             crate::bind_frame_resolved(&parsed, &|n| df.has_column(n).then(|| n.to_string()), expr).unwrap()
         };
-        let half_host = usize::try_from(volas_core::host_memory() / 24).unwrap() + 2;
-
-        // Borrowing the operand removes its conversion from the working set.
         let ema_f64 = bind("ema:5@close");
-        assert_eq!(row_storage(None, ema_f64.node(), ema_f64.continuation()).0, 24);
-        assert_eq!(row_storage(Some((&df).into()), ema_f64.node(), ema_f64.continuation()).0, 16);
-        assert!(DirectiveExecPlan::execution((&df).into(), &ema_f64, half_host, ExecMode::WithStates).is_ok());
-
-        // Non-f64 operand needs an 8 B/row f64 copy plus 8 B/row output -> refused past half host RAM.
         let ema_i64 = bind("ema:5@i");
-        assert_eq!(row_storage(Some((&df).into()), ema_i64.node(), ema_i64.continuation()).0, 24);
-        assert!(matches!(DirectiveExecPlan::execution((&df).into(), &ema_i64, half_host, ExecMode::WithStates), Err(VolasError::Memory(_))));
+
+        // The typed kernel prices its own recurrence scratch. Operand and
+        // output prices no longer include a second recurrence work vector.
+        assert_eq!(row_storage(None, ema_f64.node(), ema_f64.continuation()).0, 8);
+        assert_eq!(row_storage(Some((&df).into()), ema_f64.node(), ema_f64.continuation()).0, 8);
+        assert_eq!(row_storage(Some((&df).into()), ema_i64.node(), ema_i64.continuation()).0, 8);
+        let rows = 1024;
+        let make_plan = |node: &Ast| DirectiveExecPlan::prepare(Some((&df).into()), node, rows,
+            ExecMode::WithStates, AnchorPlan::default(), 0);
+        let f64_plan = make_plan(&ema_f64);
+        let i64_plan = make_plan(&ema_i64);
+        assert_eq!(i64_plan.peak_bytes(), f64_plan.peak_bytes());
+        let cap = u64::try_from(f64_plan.peak_bytes()).unwrap();
+        for node in [&ema_f64, &ema_i64] {
+            assert!(make_plan(node).admit(&mut MemoryBudget::with_cap(Some(cap)), None::<std::iter::Empty<usize>>).is_ok());
+            assert!(matches!(make_plan(node).admit(&mut MemoryBudget::with_cap(Some(cap - 1)), None::<std::iter::Empty<usize>>),
+                Err(VolasError::Memory(_))));
+        }
 
         // Passthrough Data / Name, bare command, boolean and candle outputs, operators, and chains.
         assert_eq!(row_storage(Some((&df).into()), bind("close").node(), bind("close").continuation()).0, 0);
@@ -545,7 +765,7 @@ mod tests {
         let unary_neg = crate::parse("-(1)").unwrap();
         assert_eq!(row_storage(Some((&df).into()), unary_neg.node(), unary_neg.continuation()).0, 16);
         let chain = crate::parse("ma:5@(ema:5@(1))").unwrap();
-        assert_eq!(row_storage(Some((&df).into()), chain.node(), chain.continuation()).0, 24);
+        assert_eq!(row_storage(Some((&df).into()), chain.node(), chain.continuation()).0, 16);
     }
 
     #[test]

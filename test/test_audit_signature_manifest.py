@@ -70,6 +70,7 @@ GLOBAL_OUT = {
 
 # --- per-method waivers (naming divergence or a fixed local policy) ----------
 PER_METHOD = {
+    "Series.rank": {"na_option"}, "DataFrame.rank": {"na_option"},  # NA and NaN ranks use fixed policies.
     "Series.shift": {"periods"},      # volas names it n (positional parity)
     "Series.diff": {"periods"},       # volas names it n
     "DataFrame.shift": {"periods"},

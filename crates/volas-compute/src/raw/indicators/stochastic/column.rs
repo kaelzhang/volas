@@ -19,9 +19,5 @@ pub(crate) fn stochastic_column(
 }
 
 pub(crate) fn stochastic_value(price: f64, high: f64, low: f64) -> f64 {
-    if [price, high, low].iter().any(|price| price.is_nan()) {
-        f64::NAN
-    } else {
-        super::fastk::<false>(price, high, low)
-    }
+    super::fastk_value::<false>(price, high, low)
 }

@@ -800,12 +800,26 @@ impl PyDataFrame {
                 // the raw bars before replaying the bucket and rebuilding its checkpoints.
                 let mut next = open.clone();
                 next.push_bar(&proof).map_err(pyerr)?;
+                // Core checks each reduction against the destination's retained
+                // history before moving to the next column. Rebuild the typed
+                // checkpoints only after this ordered replay succeeds.
+                {
+                    let mut probe = inner.forming_fold_probe().map_err(pyerr)?;
+                    let layout = FoldLayout::new(
+                        next.bars(), |name| tfs.cumulators.agg_for(name).as_combine_op(),
+                        tfs.cumulators.reduction_options(),
+                    ).and_then(|layout| layout.project(&probe)).map_err(pyerr)?;
+                    layout.check_refold(&mut probe, next.bars()).and_then(|fold| fold.land()).map_err(pyerr)?;
+                }
                 let aggregate = PeriodAggregate::new(&next, &tfs.cumulators, frame, &tz).map_err(pyerr)?;
-                let layout = FoldLayout::new(
-                    next.bars(), |name| tfs.cumulators.agg_for(name).as_combine_op(),
-                    tfs.cumulators.reduction_options(),
-                ).and_then(|layout| layout.project(inner)).map_err(pyerr)?;
-                layout.check_refold(inner, next.bars()).and_then(|fold| fold.land()).map_err(pyerr)?;
+                let row = aggregate.current();
+                let mut ops = volas_core::reserve_rows(row.width(), "refold columns").map_err(pyerr)?;
+                for (from, name) in row.names().iter().enumerate() {
+                    let dst = inner.column_pos(name).expect("projected fold output column");
+                    let op = proof.operation(from).expect("admitted raw column");
+                    ops.push((dst, from, op));
+                }
+                inner.check_folded_row(row, &ops).and_then(|fold| fold.land()).map_err(pyerr)?;
                 *open = next;
                 tfs.aggregate = Some(aggregate);
             }
@@ -840,161 +854,4 @@ fn fold_order_error(inner: &DataFrame, state: &TfState, incoming: &[i64], error:
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const TAG_BYTES: usize = 137;
-
-    fn bar(timestamp: i64, volume: f64, tag: &str) -> DataFrame {
-        DataFrame::new(
-            ["volume", "tag", "open", "high", "low"].map(str::to_owned).into(),
-            vec![Column::f64(vec![volume]), Column::str(vec![tag.into()]),
-                Column::f64(vec![4.]), Column::f64(vec![5.]), Column::f64(vec![3.])],
-            Some(volas_core::Index::new(None, IndexKind::Datetime(vec![timestamp].into(), volas_core::Tz::Utc)).unwrap()),
-        ).unwrap()
-    }
-
-    fn forming_frame() -> PyDataFrame {
-        let tag = "x".repeat(TAG_BYTES);
-        let mut displayed = bar(0, 10., &tag);
-        let directive = "ema:1@volume";
-        let parsed = volas_directive::parse(directive).unwrap();
-        let node = PyDataFrame::bind(&displayed, &parsed, directive).unwrap();
-        volas_directive::frame_runtime::PreparedCache::prepare(
-            &displayed, &std::sync::Arc::new(node), directive, 0, volas_core::IndicatorOptions::default(),
-        ).unwrap().publish(&mut displayed).unwrap();
-        let open = OpenPeriod::new(bar(0, 10., &tag)).unwrap();
-        let frame = TimeFrame::from_label("1h").unwrap();
-        let mut spec = AggSpec::ohlcv();
-        spec.set("tag", volas_time::Agg::First);
-        let aggregate = PeriodAggregate::new(&open, &spec, frame, &volas_core::Tz::Utc).unwrap();
-        let tf = TfState::from_cumulated(frame, spec, Some(open), Some(aggregate), None);
-        PyDataFrame::from_parts(displayed, Some(Box::new(tf)), None)
-    }
-
-    #[test]
-    fn refused_batch_probe_leaves_frame_unchanged() {
-        crate::entry_budget::initialize();
-        Python::attach(|py| {
-            let mut frame = forming_frame();
-            let before = frame.inner.try_clone().unwrap();
-            let continuation = frame.inner.continuation().unwrap();
-            let mut incoming = bar(1, 2., "");
-            incoming.append_new(&bar(2, 3., "")).unwrap();
-            let tf = frame.tf.as_ref().unwrap();
-            let mut layout = None;
-            let bars = FoldLayout::admit_cached(
-                &mut layout, Some(&frame.inner), tf.raw_bars_or_seed(), &incoming,
-                |name| tf.cumulators.agg_for(name).as_combine_op(), tf.cumulators.reduction_options(),
-            ).unwrap();
-            let error = frame.fold_batch(&bars, &mut MemoryBudget::with_cap(Some(0))).unwrap_err();
-            assert!(error.is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
-            assert!(frame.inner.equals(&before));
-            assert_eq!(frame.inner.continuation().unwrap(), continuation);
-            assert_eq!(frame.tf.as_ref().unwrap().open.as_ref().unwrap().last_ts(), 0);
-        });
-    }
-
-    fn assert_checkpoint_refusal_is_atomic(size: usize, align: usize) {
-        crate::entry_budget::initialize();
-        Python::attach(|py| {
-            let mut frame = forming_frame();
-            let mut reference = forming_frame();
-            // The tag is kept in the displayed row; the raw append adds zero payload bytes.
-            let incoming = bar(1, 2., "");
-            let (result, fired) = crate::entry_budget::refuse_next_layout(size, align, || frame.append_rows(&incoming));
-            assert!(fired, "checkpoint allocation was not attempted");
-            assert_eq!(frame.inner.column("volume").unwrap().get_f64(0), 10., "refused append changed displayed volume (append result: {result:?})");
-            assert!(result.unwrap_err().is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
-            assert!(frame.inner.equals(&reference.inner));
-            assert_eq!(frame.inner.continuation().unwrap(), reference.inner.continuation().unwrap());
-            assert!(!frame.inner.has_stale_computed());
-            assert_eq!(frame.revision(), 0);
-
-            let state = frame.tf.as_ref().unwrap();
-            let open = state.open.as_ref().unwrap();
-            let aggregate = state.aggregate.as_ref().unwrap();
-            assert!(open.bars().equals(reference.tf.as_ref().unwrap().open.as_ref().unwrap().bars()));
-            assert_eq!(open.last_ts(), 0);
-            assert_eq!(state.open_key, None);
-            assert!(aggregate.current().equals(open.bars()));
-            assert!(aggregate.prefix(true).is_none());
-
-            frame.append_rows(&incoming).unwrap();
-            reference.append_rows(&incoming).unwrap();
-            assert_eq!(frame.inner.column("volume").unwrap().get_f64(0), 12.);
-            assert!(frame.inner.equals(&reference.inner));
-            assert!(frame.inner.has_stale_computed());
-            let state = frame.tf.as_ref().unwrap();
-            let expected = reference.tf.as_ref().unwrap();
-            assert!(state.open.as_ref().unwrap().bars().equals(expected.open.as_ref().unwrap().bars()));
-            assert_eq!(state.open.as_ref().unwrap().last_ts(), 1);
-            let aggregate = state.aggregate.as_ref().unwrap();
-            assert!(aggregate.current().equals(expected.aggregate.as_ref().unwrap().current()));
-            assert_eq!(aggregate.prefix(true).unwrap().column("volume").unwrap().get_f64(0), 10.);
-        });
-    }
-
-    #[test]
-    fn same_period_append_reservation_failure_leaves_frame_unchanged() {
-        // The shared checkpoint must copy the exact first tag before it can overwrite it.
-        assert_checkpoint_refusal_is_atomic(TAG_BYTES, 1);
-    }
-
-    #[test]
-    #[cfg(debug_assertions)]
-    fn same_period_append_admission_failure_leaves_frame_unchanged() {
-        // Five columns need ten snapshot slots. The ninth debug audit slot grows
-        // its vector out of the eight inline entries (two u128s plus flags/padding).
-        assert_checkpoint_refusal_is_atomic(9 * 3 * size_of::<u128>(), align_of::<u128>());
-    }
-
-    #[test]
-    fn rust_cumulator_propagates_same_period_checkpoint_reservation_failure() {
-        let tag = "x".repeat(TAG_BYTES);
-        let seed = bar(0, 10., &tag);
-        let incoming = bar(1, 2., "");
-        let frame = TimeFrame::from_label("1h").unwrap();
-        let mut spec = AggSpec::ohlcv();
-        spec.set("tag", volas_time::Agg::First);
-        let mut cum = volas_time::Cumulator::new(frame, spec);
-        cum.append(&seed).unwrap();
-
-        let (result, fired) = crate::entry_budget::refuse_next_layout(TAG_BYTES, 1, || cum.append(&incoming));
-        assert!(fired, "checkpoint allocation was not attempted");
-        assert!(matches!(result, Err(volas_core::VolasError::Memory(_))), "{result:?}");
-        assert!(cum.last().unwrap().unwrap().equals(&seed));
-        cum.append(&incoming).unwrap();
-        let (output, open, _, _) = cum.into_parts().unwrap();
-        assert_eq!(output.column("volume").unwrap().get_f64(0), 12.);
-        assert_eq!(open.unwrap().last_ts(), 1);
-    }
-
-    #[test]
-    fn restored_rejects_non_datetime_frame_at_owner() {
-        crate::entry_budget::initialize();
-        Python::attach(|_py| {
-            let plain = DataFrame::new(
-                vec!["close".into()],
-                vec![Column::f64(vec![1.0, 2.0])],
-                None,
-            )
-            .unwrap();
-            let tf = TimeFrame::from_label("1h").unwrap();
-            let spec = AggSpec::new(volas_time::Agg::Last, Vec::new());
-            assert!(TfState::restored(&plain, tf, spec, None, false, None).is_err());
-        });
-    }
-
-    #[test]
-    fn defer_non_memory_propagates_memory_and_defers_other_errors() {
-        crate::entry_budget::initialize();
-        Python::attach(|py| {
-            let mem = defer_non_memory::<usize>(Err(volas_core::VolasError::Memory("oom".into())));
-            assert!(mem.unwrap_err().is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
-            let ovf = defer_non_memory::<usize>(Err(volas_core::VolasError::Overflow("ovf".into())));
-            assert_eq!(ovf.unwrap(), None);
-            assert_eq!(defer_non_memory::<usize>(Ok(7)).unwrap(), Some(7));
-        });
-    }
-}
+mod tests;

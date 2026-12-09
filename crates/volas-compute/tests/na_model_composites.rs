@@ -33,13 +33,14 @@ fn admits_workspace(bytes: u128) -> AdmittedWorkspace {
 }
 
 #[test]
-fn keltner_midline_reads_close_even_when_true_range_has_a_gap() {
+fn keltner_skips_a_gap_in_either_stage() {
     let close = Column::f64(vec![10.0, 12.0, 14.0, 16.0, 18.0]);
-    let high = samples(&[f64::NAN, 13.0, f64::NAN, 17.0, 19.0], &[true, true, false, true, true]);
+    let high = samples(&[f64::NAN, 13.0, f64::NAN, 17.0, 19.0], &[false, true, false, true, true]);
     let low = Column::f64(vec![f64::NAN, 11.0, 13.0, 15.0, 17.0]);
     let mut budget = MemoryBudget::host_default();
     let band = indicators::keltner_band(&close, &high, &low, 2, 2, 1.0, true, raise(), &mut budget).unwrap();
-    for (row, value) in [None, None, None, Some(18.0), Some(20.0)].into_iter().enumerate() {
+    let compact = raw::keltner_band(&[12.0, 16.0, 18.0], &[13.0, 17.0, 19.0], &[11.0, 15.0, 17.0], 2, 2, 1.0, true);
+    for (row, value) in [None, None, None, None, Some(compact[2])].into_iter().enumerate() {
         exact(&band, row, value);
     }
     let mut thin = MemoryBudget::with_cap(Some(0));
@@ -56,14 +57,16 @@ fn keltner_midline_reads_close_even_when_true_range_has_a_gap() {
 }
 
 #[test]
-fn true_range_advances_at_a_missing_current_close() {
+fn true_range_and_channel_do_not_advance_at_a_missing_close() {
     let close = samples(&[10.0, f64::NAN, 14.0, 16.0], &[true, false, true, true]);
-    let high = Column::f64(vec![f64::NAN, 13.0, 15.0, 17.0]);
-    let low = Column::f64(vec![f64::NAN, 11.0, 13.0, 15.0]);
+    let high = Column::f64(vec![11.0, 13.0, 15.0, 17.0]);
+    let low = Column::f64(vec![9.0, 11.0, 13.0, 15.0]);
     let band = indicators::keltner_band(&close, &high, &low, 2, 2, 1.0, true, raise(),
         &mut MemoryBudget::host_default()).unwrap();
     exact(&band, 1, None);
-    exact(&band, 2, Some(16.0));
+    exact(&band, 2, None);
+    let compact = raw::keltner_band(&[10.0, 14.0, 16.0], &[11.0, 15.0, 17.0], &[9.0, 13.0, 15.0], 2, 2, 1.0, true);
+    exact(&band, 3, Some(compact[2]));
 }
 
 #[test]
@@ -173,14 +176,20 @@ fn macdext_signal_raises_on_a_nan_generated_by_the_actual_legs() {
 }
 
 #[test]
-fn stochastic_uses_past_extrema_and_reads_close_only_on_ready_rows() {
+fn stochastic_warms_up_on_joint_observations() {
     let high = Column::f64(vec![10.0, 6.0, 7.0]);
     let low = Column::f64(vec![0.0, 1.0, 2.0]);
     let close = samples(&[f64::NAN, f64::NAN, 7.0], &[true, false, true]);
-    let result = indicators::stoch_fastk(&high, &low, &close, 3, raise(), &mut MemoryBudget::host_default()).unwrap();
+    assert!(matches!(indicators::stoch_fastk(&high, &low, &close, 3, raise(), &mut MemoryBudget::host_default()),
+        Err(VolasError::Value(_))));
+    let result = indicators::stoch_fastk(&high, &low, &close, 3, IndicatorOptions::default(),
+        &mut MemoryBudget::host_default()).unwrap();
     exact(&result, 0, None);
     exact(&result, 1, None);
-    exact(&result, 2, Some(70.0));
+    exact(&result, 2, None);
+    let complete = Column::f64(vec![0.0, 0.0, 7.0]);
+    let full = indicators::stoch_fastk(&high, &low, &complete, 3, raise(), &mut MemoryBudget::host_default()).unwrap();
+    exact(&full, 2, Some(70.0));
     let close = samples(&[0.0, 0.0, f64::NAN], &[true, true, true]);
     assert!(matches!(indicators::stoch_fastk(&high, &low, &close, 3, raise(), &mut MemoryBudget::with_cap(Some(0))),
         Err(VolasError::Value(_))));
@@ -261,9 +270,9 @@ fn rsi_hilbert_and_directional_validate_their_actual_inputs_before_budget() {
     let mut thin = MemoryBudget::with_cap(Some(0));
     assert!(matches!(indicators::rsi(&price, 2, raise(), &mut thin), Err(VolasError::Value(_))));
     assert!(matches!(indicators::ht_dcperiod(&price, raise(), &mut thin), Err(VolasError::Value(_))));
-    assert!(matches!(indicators::adx(&high, &low, &price, 1, raise(), &mut thin), Err(VolasError::Memory(_))));
+    assert!(matches!(indicators::adx(&high, &low, &price, 1, raise(), &mut thin), Err(VolasError::Value(_))));
     let mut budget = MemoryBudget::host_default();
-    let adx = indicators::adx(&high, &low, &price, 1, raise(), &mut budget).unwrap();
+    let adx = indicators::adx(&high, &low, &price, 1, IndicatorOptions::default(), &mut budget).unwrap();
     exact(&adx, 2, Some(100.0));
     let prior_nan = Column::f64(vec![1.0, f64::NAN, 3.0]);
     assert!(matches!(indicators::adx(&high, &low, &prior_nan, 1, raise(), &mut thin), Err(VolasError::Value(_))));
@@ -360,9 +369,9 @@ fn check_borrowed_columns(kernel: IndicatorKernel, inputs: &[&Column], options: 
 }
 
 #[test]
-fn independent_channel_observations_match_owned_indexed_and_borrowed_endpoints() {
+fn joint_channel_observations_match_owned_indexed_and_borrowed_endpoints() {
     let close = samples(&[10.0, 12.0, 14.0, 16.0, 18.0], &[true, false, true, true, true]);
-    let high = samples(&[f64::NAN, 13.0, 15.0, 17.0, 19.0], &[true, true, true, false, true]);
+    let high = samples(&[f64::NAN, 13.0, 15.0, 17.0, 19.0], &[false, true, true, false, true]);
     let low = Column::f64(vec![f64::NAN, 11.0, 13.0, 15.0, 17.0]);
     for clock in [Clock::Observations, Clock::Positions] {
         let options = IndicatorOptions { recursive_clock: clock, window_clock: clock, ..raise() };
@@ -376,11 +385,32 @@ fn independent_channel_observations_match_owned_indexed_and_borrowed_endpoints()
     let mut current = vec![0.0; state.word_len()];
     let mut candidate = vec![12.0; state.word_len()];
     codec.write_words(&state, &mut current).unwrap();
+    assert_eq!(codec.advance_words(&current, &mut candidate, 1, &[Some(f64::NAN), Some(11.0), None],
+        Clock::Observations, &storage).unwrap(), None);
+    assert_eq!(codec.inspect_words(candidate.len(), |i| candidate[i]).unwrap().last_observation, None);
+    candidate.fill(12.0);
     assert!(matches!(
-        codec.advance_words(&current, &mut candidate, 1, &[Some(f64::NAN), Some(11.0), None], Clock::Observations, &storage),
+        codec.advance_words(&current, &mut candidate, 1, &[Some(f64::NAN), Some(11.0), Some(12.0)], Clock::Observations, &storage),
         Err(VolasError::Value(_))
     ));
     assert!(candidate.iter().all(|word| *word == 12.0));
+}
+
+#[test]
+fn volatility_checkpoints_preserve_an_actual_infinite_range_after_a_finite_bar() {
+    let close = Column::f64(vec![10.0, 12.0, 14.0, 16.0, 18.0]);
+    let high = Column::f64(vec![11.0, 13.0, 15.0, 17.0, 19.0]);
+    let low = Column::f64(vec![9.0, 11.0, 13.0, f64::NEG_INFINITY, 17.0]);
+    let kernel = IndicatorKernel::Volatility(raw::VolatilityCodec::keltner(2, 2, 1.0, false));
+    let codec = IndicatorCodec::new(kernel.clone(), raise()).unwrap();
+    let column = codec.column(&[&high, &low, &close], 0, &mut MemoryBudget::host_default()).unwrap();
+    for (row, expected) in [None, None, Some(10.0), Some(f64::NEG_INFINITY), Some(f64::NEG_INFINITY)].into_iter().enumerate() {
+        exact(&column, row, expected);
+    }
+    check_borrowed_columns(kernel, &[&high, &low, &close], raise());
+    for volatility in [raw::VolatilityCodec::atr(2), raw::VolatilityCodec::supertrend(2, 1.0, false)] {
+        check_borrowed_columns(IndicatorKernel::Volatility(volatility), &[&high, &low, &close], raise());
+    }
 }
 
 #[test]
@@ -407,7 +437,7 @@ fn gain_loss_hilbert_direction_and_volume_keep_the_same_current_words() {
     ] {
         check_borrowed_columns(kernel, &[&price], options);
     }
-    for line in [raw::DirectionalLine::Dx, raw::DirectionalLine::Adx, raw::DirectionalLine::Adxr] {
+    for line in [raw::DirectionalLine::Dx, raw::DirectionalLine::Adx] {
         check_borrowed_columns(IndicatorKernel::Directional { line, period: 3 }, &[&high, &low, &price], options);
     }
     for kind in [raw::CumulativeVolume::Obv, raw::CumulativeVolume::Pvt, raw::CumulativeVolume::Nvi, raw::CumulativeVolume::Pvi] {
@@ -417,6 +447,34 @@ fn gain_loss_hilbert_direction_and_volume_keep_the_same_current_words() {
         check_borrowed_columns(IndicatorKernel::CumulativeVolume(kind), &[&high, &low, &price, &volume], options);
     }
     check_borrowed_columns(IndicatorKernel::CumulativeVolume(raw::CumulativeVolume::Wad), &[&high, &low, &price], options);
+}
+
+#[test]
+fn moving_average_signals_keep_finite_results_through_intermediate_overflow() {
+    let mut apo = vec![-1.75e308; 25];
+    apo.extend([1.75e308; 8]);
+    let mut macd = vec![-1.7e308; 12];
+    macd.extend([1.7e308, -1.7e308, 100.0]);
+    let dma = vec![-1.7e308, -1.7e308, -1.7e308, -1.7e308, 1.7e308, f64::MIN_POSITIVE];
+    let ma = |period, kind| raw::MaStage::new(period, kind).unwrap();
+    let storage = admits_workspace(1 << 22);
+    for (data, fast, slow, signal, row, expected) in [
+        (apo, ma(3, 3), ma(6, 3), None, 27, 4.0096574344023345e307_f64),
+        (macd, ma(1, 1), ma(10, 1), Some(ma(2, 1)), 13, 2.8099173553719006e307),
+        (dma, ma(1, 0), ma(3, 0), Some(ma(2, 0)), 4, 1.1333333333333334e308),
+    ] {
+        let source = Column::f64(data);
+        let codec = IndicatorCodec::new(IndicatorKernel::MovingAverageDifference { fast, slow, signal, histogram: false },
+            IndicatorOptions::default()).unwrap();
+        let result = codec.column(&[&source], 0, &mut MemoryBudget::host_default()).unwrap();
+        let prefix = codec.capture_pass(&[&source], 0, 0..row, &[], &storage).unwrap();
+        let mut restored = codec.restore(&prefix.after, &storage).unwrap();
+        let continued = codec.advance_row(&mut restored, row, &[Some(source.get_f64(row))], Clock::Observations, &storage).unwrap();
+        assert!(result.is_valid(row));
+        exact(&result, row, continued);
+        let actual = continued.unwrap();
+        assert!(actual.is_finite() && (actual / expected - 1.0).abs() <= 1e-12, "row {row}, {actual} vs {expected}");
+    }
 }
 
 #[test]
@@ -533,13 +591,16 @@ fn stochastic_warmup_and_skipped_close_restore_each_stage_at_every_split() {
         },
         IndicatorKernel::StochasticMomentum { period: 3, smoothing: 2, signal: Some(2) },
     ] {
-        let codec = IndicatorCodec::new(kernel, raise()).unwrap();
+        let strict = IndicatorCodec::new(kernel.clone(), raise()).unwrap();
+        assert!(matches!(strict.column(&homes, 80, &mut MemoryBudget::host_default()), Err(VolasError::Value(_))));
+        let codec = IndicatorCodec::new(kernel, IndicatorOptions::default()).unwrap();
         let expected = codec.column(&homes, 80, &mut MemoryBudget::host_default()).unwrap();
         for split in 0..close.len() {
             let pass = codec.capture_pass(&homes, 80, 0..split, &[], &storage).unwrap();
             let mut restored = codec.restore(&pass.after, &storage).unwrap();
             let mut seeds = vec![RingSeed::default(); codec.ring_node_count().unwrap()];
-            codec.seed_ring(&pass.after, &mut seeds).unwrap();
+            let seeded = codec.seed_ring(&pass.after, &mut seeds);
+            assert_eq!(seeded.is_ok(), pass.after.len() == codec.ring_state_words().unwrap());
             for row in split..close.len() {
                 let inputs = homes.map(|column| column.is_valid(row).then(|| column.get_f64(row)));
                 let value = codec.advance_row(&mut restored, 80 + row, &inputs, Clock::Observations, &storage).unwrap();
@@ -550,20 +611,20 @@ fn stochastic_warmup_and_skipped_close_restore_each_stage_at_every_split() {
 }
 
 #[test]
-fn macd_seeds_both_legs_at_the_slow_boundary() {
+fn macd_observes_both_seeds_and_projects_at_the_slow_boundary() {
     let close = samples(&[1.0, 10.0, 0.0, 100.0, 1000.0], &[true, true, false, true, true]);
     let options = IndicatorOptions::default();
     let mut budget = MemoryBudget::host_default();
     let main = indicators::macd(&close, 2, 3, options, &mut budget).unwrap();
     exact(&main, 2, None);
-    exact(&main, 3, Some(18.0));
-    exact(&main, 4, Some(166.5));
+    exact(&main, 3, Some(31.5));
+    exact(&main, 4, Some(171.0));
 
     let signal = indicators::macd_signal(&close, 3, 2, 2, options, &mut budget).unwrap();
     let histogram = indicators::macd_histogram(&close, 2, 3, 2, options, &mut budget).unwrap();
     exact(&signal, 3, None);
-    exact(&signal, 4, Some(92.25));
-    exact(&histogram, 4, Some(74.25));
+    exact(&signal, 4, Some(101.25));
+    exact(&histogram, 4, Some(69.75));
     check_borrowed_columns(IndicatorKernel::Macd { fast: 2, slow: 3, signal: Some(2), histogram: true },
         &[&close], options);
 }
@@ -574,10 +635,10 @@ fn true_range_uses_the_previous_close_on_its_window_clock() {
     let high = Column::f64(vec![f64::NAN, 15.0, 16.0, 18.0]);
     let low = Column::f64(vec![f64::NAN, 13.0, 15.0, 17.0]);
     let inputs = [&high, &low, &close];
-    for (clock, after_gap) in [(Clock::Positions, None), (Clock::Observations, Some(6.0))] {
+    for (clock, at_gap, after_gap) in [(Clock::Positions, Some(5.0), None), (Clock::Observations, None, Some(6.0))] {
         let options = IndicatorOptions { window_clock: clock, ..raise() };
         let actual = indicators::tr(&high, &low, &close, options, &mut MemoryBudget::host_default()).unwrap();
-        for (row, expected) in [None, Some(5.0), after_gap, Some(4.0)].into_iter().enumerate() {
+        for (row, expected) in [None, at_gap, after_gap, Some(4.0)].into_iter().enumerate() {
             exact(&actual, row, expected);
         }
         check_borrowed_columns(IndicatorKernel::TrueRange, &inputs, options);
@@ -698,4 +759,73 @@ fn mixed_average_difference_retains_residual_through_the_sma_signal() {
     exact(&dense, 3, Some(expected));
     assert_eq!(codec.advance_row(&mut state, 3, &[Some(5.0)], Clock::Observations, &storage).unwrap()
         .map(f64::to_bits), Some(expected.to_bits()));
+}
+
+#[test]
+fn mixed_average_difference_preserves_weighted_and_triangular_signal_remainders() {
+    let fast = raw::MaStage::new(2, 1).unwrap();
+    let slow = raw::MaStage::new(3, 0).unwrap();
+    let storage = admits_workspace(1 << 22);
+    let input = Column::f64(vec![0.0, 0.0, 3.0, 5.0, 7.0]);
+    // The unrounded input differences are 1, 4/3, and 1.
+    for (kind, period, row, expected) in [(2, 2, 3, 11.0 / 9.0), (5, 3, 4, 7.0 / 6.0)] {
+        let signal = raw::MaStage::new(period, kind);
+        let codec = IndicatorCodec::new(
+            IndicatorKernel::MovingAverageDifference { fast, slow, signal, histogram: false }, raise(),
+        ).unwrap();
+        let pass = codec.capture_pass(&[&input], 0, 0..row + 1, &[row], &storage).unwrap();
+        let dense = codec.column(&[&input], 0, &mut MemoryBudget::host_default()).unwrap();
+        let mut state = codec.restore(pass.points.at(row).unwrap(), &storage).unwrap();
+        exact(&pass.values, row, Some(expected));
+        exact(&dense, row, Some(expected));
+        assert_eq!(codec.advance_row(&mut state, row, &[Some(input.get_f64(row))], Clock::Observations, &storage).unwrap()
+            .map(f64::to_bits), Some(expected.to_bits()));
+    }
+}
+
+#[test]
+fn mixed_signal_rounds_after_accumulating_below_the_subnormal_unit() {
+    let quantum = f64::from_bits(1);
+    let input = Column::f64(vec![0.0, quantum, 3.0 * quantum]);
+    let fast = raw::MaStage::new(1, 0).unwrap();
+    let slow = raw::MaStage::new(2, 1).unwrap();
+    let signal = raw::MaStage::new(2, 0);
+    let codec = IndicatorCodec::new(
+        IndicatorKernel::MovingAverageDifference { fast, slow, signal, histogram: false }, raise(),
+    ).unwrap();
+    let storage = admits_workspace(1 << 22);
+    let pass = codec.capture_pass(&[&input], 0, 0..3, &[2], &storage).unwrap();
+    let mut state = codec.restore(pass.points.at(2).unwrap(), &storage).unwrap();
+    // 1/2 and about 5/6 of a quantum average to above the rounding midpoint.
+    exact(&pass.values, 2, Some(quantum));
+    let resumed = codec.advance_row(&mut state, 2, &[Some(3.0 * quantum)], Clock::Observations, &storage).unwrap();
+    assert_eq!(resumed.map(f64::to_bits), Some(quantum.to_bits()));
+}
+
+#[test]
+fn mixed_kama_signal_keeps_wide_differences_across_a_checkpoint() {
+    let storage = admits_workspace(1 << 22);
+    let fast = raw::MaStage::new(1, 0).unwrap();
+    let slow = raw::MaStage::new(3, 0).unwrap();
+    let signal = raw::MaStage::new(4, 6);
+    let codec = IndicatorCodec::new(
+        IndicatorKernel::MovingAverageDifference { fast, slow, signal, histogram: false }, raise(),
+    ).unwrap();
+    let mut prices = vec![0.0; 5];
+    prices.extend([-f64::MAX, -f64::MAX, f64::MAX]);
+    let low = 2.0_f64.powi(-1012);
+    let step = f64::from_bits(1 << 12);
+    prices.extend((0..40).map(|i| low + f64::from(i % 2) * step));
+    let scaled = Column::f64(prices.iter().map(|price| price * 0.25).collect());
+    let prices = Column::f64(prices);
+    let pass = codec.capture_pass(&[&prices], 0, 0..prices.len(), &[8], &storage).unwrap();
+    let expected = codec.column(&[&scaled], 0, &mut MemoryBudget::host_default()).unwrap();
+    let mut state = codec.restore(pass.points.at(8).unwrap(), &storage).unwrap();
+    for row in 8..prices.len() {
+        let observed = codec.advance_row(&mut state, row, &[Some(prices.get_f64(row))], Clock::Observations, &storage).unwrap();
+        exact(&pass.values, row, observed);
+        if expected.is_valid(row) {
+            assert_eq!(observed.unwrap().to_bits(), (4.0 * expected.get_f64(row)).to_bits());
+        }
+    }
 }

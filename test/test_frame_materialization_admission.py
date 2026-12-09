@@ -8,6 +8,25 @@ from test.test_string_materialization_admission import RSS_LIMIT_BYTES, _run_gua
 import volas
 
 
+@pytest.mark.parametrize(("operation", "extreme", "other"), [("cummin", "a", "z"), ("cummax", "z", "a")])
+def test_frame_cumulative_extremes_admit_non_default_outputs_together(host_cap_library, operation, extreme, other):
+    from test.host_cap import run_capped
+
+    rc, stdout, stderr, peak, killed = run_capped(f"""
+        extreme = {extreme!r} * (cap // 8)
+        one = volas.DataFrame({{'value': [extreme, {other!r}]}})
+        assert one.{operation}(min_count=2)['value'].to_list() == [volas.NA, extreme]
+        frame = volas.DataFrame({{f'c{{i}}': one['value'] for i in range(9)}})
+        try:
+            frame.{operation}(min_count=2)
+        except MemoryError as exc:
+            assert 'cumulative frame values' in str(exc), str(exc)
+        else:
+            raise AssertionError('expected the combined cumulative output to be refused')
+    """, host_cap_library)
+    assert rc == 0 and not killed, (rc, stdout, stderr, peak)
+
+
 @pytest.mark.parametrize(
     ("case_name", "body"),
     [

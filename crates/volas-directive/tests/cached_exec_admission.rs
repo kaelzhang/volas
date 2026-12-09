@@ -1,6 +1,9 @@
 //! Host-memory admission for cached directive execution, anchor allocation,
 //! chain evaluation, prefix checkpoints, raw-checkpoint anchor replay, and resume.
 
+#[path = "support/checkpoints.rs"]
+mod checkpoints;
+
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -155,9 +158,9 @@ fn chain_capture_and_resume_refuse_huge_zero_col_frame() {
 
     for expr in ["ema:5@(1)", "ma:5@(1)", "avgprice@(1),(1),(1),(1)", "ma:5@(ema:5@(1))"] {
         let node = parse(expr).unwrap();
-        let state = initial_state(&small, &node, small.height(), Default::default()).unwrap().expect("small state");
+        let state = volas_directive::exec::capture(&huge, &node, small.height(), Default::default()).unwrap().expect("small state");
         assert!(
-            matches!(execute_resume(&huge, &node, &state, 20, huge.height(), 0), Err(VolasError::Memory(_))),
+            matches!(execute_resume(&huge, &node, &state, 20..huge.height(), 0, Default::default(), &mut volas_core::MemoryBudget::host_default()), Err(VolasError::Memory(_))),
             "{expr}: resume over huge zero-column frame must decline without aborting"
         );
     }
@@ -180,16 +183,18 @@ fn raw_warmup_checkpoint_anchor_replay_refuses_huge_zero_col_frame() {
     let small = zero_col_frame(10);
     let col = execute(&small, &node, Default::default()).unwrap();
     let mut cached = small.clone();
-    cached
-        .set_computed_column(expr, col.clone(), std::sync::Arc::new((*node).clone()), reach)
-        .unwrap();
+    let key = volas_directive::exec::checkpoint_key(&node, |_| None).unwrap();
+    cached.set_computed_column(expr, col.clone(), std::sync::Arc::new((*node).clone()), reach,
+        key, Default::default()).unwrap();
     let mut carried = cached.continuation().unwrap();
     carried.origin = origin;
     carried.computed[0].since = 0;
     carried.computed[0].valid_rows = 10;
     carried.computed[0].state = None;
     carried.computed[0].state_before_last = None;
-    carried.computed[0].checkpoint = Some(Checkpoint::with_raw(origin - 1, origin, Vec::new()));
+    let full = zero_col_frame(origin + 10);
+    carried.source_history = full.continuation().unwrap().source_history;
+    carried.computed[0].checkpoint = Some(Checkpoint::with_raw(checkpoints::binding(&full, &node, 0, origin), Vec::new()).unwrap());
 
     let base = DataFrame::new(vec![expr.to_string()], vec![col.clone()], None).unwrap();
     assert_memory_error(
@@ -203,7 +208,9 @@ fn raw_warmup_checkpoint_anchor_replay_refuses_huge_zero_col_frame() {
 
     let over_work = usize::try_from(volas_core::host_memory()).unwrap() / 24 + 16;
     carried.origin = over_work;
-    carried.computed[0].checkpoint = Some(Checkpoint::with_raw(over_work - 1, over_work, Vec::new()));
+    let full = zero_col_frame(over_work + 10);
+    carried.source_history = full.continuation().unwrap().source_history;
+    carried.computed[0].checkpoint = Some(Checkpoint::with_raw(checkpoints::binding(&full, &node, 0, over_work), Vec::new()).unwrap());
     let base2 = DataFrame::new(vec![expr.to_string()], vec![col], None).unwrap();
     let frame = base2
         .with_continuation(

@@ -4,6 +4,11 @@ use std::cell::Cell;
 use std::hint::black_box;
 use std::time::Instant;
 use volas_compute::{raw::indicators as ind, window};
+use volas_core::{Column, MemoryBudget, NanPolicy, ReductionOptions, VolasError};
+
+fn options() -> ReductionOptions {
+    ReductionOptions { nan_policy: NanPolicy::Omit, ..ReductionOptions::default() }
+}
 
 type CostCase<'a> = (&'a str, Box<dyn Fn() -> Vec<f64> + 'a>);
 
@@ -69,7 +74,8 @@ fn low_variance_has_no_per_window_heap_allocation() {
                 .map(|i| 12345.67 + (i as f64 * 0.1).sin() * 1e-6)
                 .collect(),
         ] {
-            let (_, count, _) = counted(|| window::var(&data, 20, 20, 1).unwrap());
+            let data = Column::f64(data);
+            let (_, count, _) = counted(|| window::var(&data, 20, 20, 1, options(), &mut MemoryBudget::host_default()).unwrap());
             assert_eq!(count, 1, "only the result may allocate, n={n}");
         }
     }
@@ -185,9 +191,9 @@ fn obv_does_not_zero_the_output_before_writing_it() {
 
 #[test]
 fn finite_moments_borrow_the_windows() {
-    let c = prices(10_000);
+    let c = Column::f64(prices(10_000));
     for kernel in [window::skew, window::kurt] {
-        let (_, count, bytes) = counted(|| kernel(&c, 2000, 2000));
+        let (_, count, bytes) = counted(|| kernel(&c, 2000, 2000, options(), &mut MemoryBudget::host_default()));
         assert!(
             count == 1 && bytes == 8 * c.len(),
             "{count} allocations, {bytes} bytes"
@@ -207,9 +213,12 @@ fn measure_kernel_costs() {
         let low: Vec<_> = (0..n)
             .map(|i| 12345.67 + (i as f64 * 0.1).sin() * 1e-6)
             .collect();
+        let flat = Column::f64(flat);
+        let low = Column::f64(low);
+        let moment_prices = Column::f64(c.clone());
         let mut cases: Vec<CostCase<'_>> = vec![
-            ("var_flat", Box::new(|| window::var(&flat, 20, 20, 1).unwrap())),
-            ("var_low", Box::new(|| window::var(&low, 20, 20, 1).unwrap())),
+            ("var_flat", Box::new(|| window::var(&flat, 20, 20, 1, options(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap())),
+            ("var_low", Box::new(|| window::var(&low, 20, 20, 1, options(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap())),
             (
                 "adx_capture",
                 Box::new(|| ind::adx_final_state(&h, &l, &c, 14).unwrap()),
@@ -231,8 +240,8 @@ fn measure_kernel_costs() {
                     200 => "skew200",
                     _ => "skew2000",
                 };
-                let data = &c;
-                cases.push((name, Box::new(move || window::skew(data, p, p).unwrap())));
+                let data = &moment_prices;
+                cases.push((name, Box::new(move || window::skew(data, p, p, options(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap())));
             }
         }
         for (name, f) in cases {
@@ -310,26 +319,27 @@ fn snapshot_kernel_bits() {
         }
         let h: Vec<_> = c.iter().map(|x| x + 1.0).collect();
         let l: Vec<_> = c.iter().map(|x| x - 1.0).collect();
+        let moment_prices = Column::f64(c.clone());
         for p in [1, 2, 3, 4, 20, 200, usize::MAX] {
             for min in [0, 1, 3, 20] {
                 if min > p {
-                    assert_eq!(window::skew(&c, p, min), Err(window::WindowError::MinPeriods));
-                    assert_eq!(window::kurt(&c, p, min), Err(window::WindowError::MinPeriods));
-                    assert_eq!(window::var(&c, p, min, 1), Err(window::WindowError::MinPeriods));
+                    assert!(matches!(window::skew(&moment_prices, p, min, options(), &mut MemoryBudget::host_default()), Err(VolasError::Value(message)) if message == window::WindowError::MinPeriods.to_string()));
+                    assert!(matches!(window::kurt(&moment_prices, p, min, options(), &mut MemoryBudget::host_default()), Err(VolasError::Value(message)) if message == window::WindowError::MinPeriods.to_string()));
+                    assert!(matches!(window::var(&moment_prices, p, min, 1, options(), &mut MemoryBudget::host_default()), Err(VolasError::Value(message)) if message == window::WindowError::MinPeriods.to_string()));
                     continue;
                 }
                 for (name, kernel) in [
-                    ("skew", window::skew as fn(&[f64], usize, usize) -> Result<Vec<f64>, window::WindowError>),
+                    ("skew", window::skew as fn(&Column, usize, usize, ReductionOptions, &mut MemoryBudget) -> volas_core::Result<Column>),
                     ("kurt", window::kurt),
                 ] {
                     println!(
                         "BITS,{fixture},{p},{min},{name},{:016x}",
-                        checksum(&kernel(&c, p, min).unwrap())
+                        checksum(&kernel(&moment_prices, p, min, options(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap())
                     );
                 }
                 println!(
                     "BITS,{fixture},{p},{min},var,{:016x}",
-                    checksum(&window::var(&c, p, min, 1).unwrap())
+                    checksum(&window::var(&moment_prices, p, min, 1, options(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap())
                 );
             }
         }

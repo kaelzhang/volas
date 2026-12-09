@@ -101,6 +101,8 @@ def test_install_preserves_satisfied_runtime_dependencies(tmp_path, release_whee
     )
     python = venv / "bin/python"
     env = clean_env()
+    # The install probe must resolve the wheel it just installed in this venv.
+    env.pop("PYTHONPATH", None)
     probe = [str(python), "-c", "import numpy; print(numpy.__version__,numpy.__file__)"]
     before = subprocess.check_output(probe, env=env, text=True)
     data = tmp_path / "wheel.json"

@@ -28,10 +28,12 @@ fn outputs(o: &[f64], h: &[f64], l: &[f64], c: &[f64], v: &[f64]) -> Vec<Vec<f64
 }
 
 #[test]
-fn every_read_term_treats_either_infinity_as_nan() {
+fn nonfinite_operands_preserve_their_ieee_values_and_read_footprints() {
     let c: Vec<_> = (0..80).map(|i| 100.0 + (i as f64 * 0.1).sin()).collect();
     let original = [c.iter().map(|x| x - 1.0).collect(), c.iter().map(|x| x + 2.0).collect(),
         c.iter().map(|x| x - 2.0).collect(), c, vec![1000.0; 80]];
+    let evaluate = |x: &[Vec<f64>; 5]| outputs(&x[0], &x[1], &x[2], &x[3], &x[4]);
+    let baseline = evaluate(&original);
     for slot in 0..5 {
         for lane in [0, 1, 31, 63, 79] {
             for bad in [f64::INFINITY, f64::NEG_INFINITY] {
@@ -39,12 +41,34 @@ fn every_read_term_treats_either_infinity_as_nan() {
                 let mut nan = original.clone();
                 inf[slot][lane] = bad;
                 nan[slot][lane] = f64::NAN;
-                let a = outputs(&inf[0], &inf[1], &inf[2], &inf[3], &inf[4]);
-                let b = outputs(&nan[0], &nan[1], &nan[2], &nan[3], &nan[4]);
-                for (kernel, (a, b)) in a.iter().zip(&b).enumerate() {
-                    for (row, (&x, &y)) in a.iter().zip(b).enumerate() {
-                        assert!(x.to_bits() == y.to_bits() || x.is_nan() && y.is_nan(),
-                            "kernel={kernel}, slot={slot}, lane={lane}, row={row}: {x} vs {y}");
+                let infinite = evaluate(&inf);
+                let poisoned = evaluate(&nan);
+                for (kernel, ((infinite, poisoned), finite)) in infinite.iter().zip(&poisoned).zip(&baseline).enumerate() {
+                    assert_eq!((infinite.len(), poisoned.len()), (finite.len(), finite.len()));
+                    let operands = match kernel {
+                        0..=2 | 8 | 11 | 12 | 14 | 15 => &[3][..],
+                        3 | 7 => &[0, 1, 2, 3],
+                        4 => &[1, 2],
+                        9 => &[1, 2, 3, 4],
+                        10 => &[1, 2, 4],
+                        13 => &[0, 1, 2, 3, 4],
+                        16 | 17 => &[0, 3],
+                        _ => &[1, 2, 3],
+                    };
+                    let first_read = if !operands.contains(&slot) {
+                        finite.len()
+                    } else {
+                        lane
+                    };
+                    for (row, ((&inf, &nan), &value)) in infinite.iter().zip(poisoned).zip(finite).enumerate().take(first_read) {
+                        assert!(inf.to_bits() == value.to_bits() || inf.is_nan() && value.is_nan(),
+                            "infinity outside the read range: kernel={kernel}, slot={slot}, lane={lane}, row={row}");
+                        assert!(nan.to_bits() == value.to_bits() || nan.is_nan() && value.is_nan(),
+                            "NaN outside the read range: kernel={kernel}, slot={slot}, lane={lane}, row={row}");
+                    }
+                    if matches!(kernel, 3..=6 | 14) && operands.contains(&slot) {
+                        assert_eq!(infinite[lane].to_bits(), bad.to_bits());
+                        assert!(poisoned[lane].is_nan());
                     }
                 }
             }

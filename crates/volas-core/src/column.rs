@@ -238,7 +238,12 @@ use pair::{CellSide, Pair};
 
 impl Column {
     pub fn f64_with(values: Vec<f64>, validity: Validity) -> Result<Self> {
-        Self::from_f64_buffer(Buffer::from_vec(values), validity)
+        let values = if validity.has_inline_missing_prefix() {
+            Buffer::from_unique_vec(values)
+        } else {
+            Buffer::from_vec(values)
+        };
+        Self::from_f64_buffer(values, validity)
     }
 
     pub fn f32_with(values: Vec<f32>, validity: Validity) -> Result<Self> {
@@ -328,30 +333,6 @@ impl Column {
                 col.is_valid_in_bounds(row) && col.valid_float_at(row).is_none_or(f64::is_finite)
             }).collect()))
         })
-    }
-
-    pub fn drop_nans_in_budget(&self, budget: &mut MemoryBudget) -> Result<Column> {
-        if !self.dtype().is_float() || !self.has_nan() {
-            return Ok(self.clone());
-        }
-        let is_kept = |row| !self.valid_float_at(row).is_some_and(f64::is_nan);
-        let rows = (0..self.len()).filter(|&row| is_kept(row)).count();
-        let positions = crate::BufferKind::RawWords { count: rows, elem_bytes: size_of::<usize>() };
-        let kind = crate::BufferKind::FixedColumn {
-            dtype: self.dtype(), rows, spare: 0,
-            validity: if self.has_missing() { crate::ValiditySpec::Bitmap { rows } } else { crate::ValiditySpec::None },
-        };
-        let mut plan = crate::MaterializationPlan::new("drop NaN values", rows);
-        let out = plan.push(kind, crate::SharingMode::Owned, crate::Lifetime::Persistent);
-        let indices = plan.push(positions, crate::SharingMode::Owned, crate::Lifetime::Transient { stage: 0 });
-        let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
-        let mut kept = admitted.alloc_vec(indices, rows)?;
-        kept.extend((0..self.len()).filter(|&row| is_kept(row)));
-        let result = self.gather_admitted(kept.iter().copied(), 0, 0, &mut admitted, out)?;
-        admitted.finish();
-        scope.commit();
-        Ok(result)
     }
 
     pub fn na_count(&self) -> usize {
@@ -632,8 +613,8 @@ impl Column {
     /// image is not the value, so the result would not be a function of the input.
     /// int32 / bool / float inputs always fit; missing cells read as `NaN`.
     pub fn to_f64_domain(&self, op: &str) -> Result<Vec<f64>> {
-        self.check_f64_domain(op)?;
         self.admit_f64_copy()?;
+        self.check_f64_domain(op)?;
         Ok(self.project_f64_vec())
     }
 
@@ -829,9 +810,6 @@ fn ifloordiv(a: i64, b: i64) -> Option<i64> {
     Some(if r != 0 && (r < 0) != (b < 0) { q - 1 } else { q })
 }
 
-/// `-0.0` is canonicalized to `+0.0` so the two zeros count as one value.
-
-
 /// Group `0..len` by `key(i)` (a `None` key is the single NA group), returning
 /// `(first_index, count, is_na)` per distinct value in order of first appearance.
 /// Admits hash table and group vector growth progressively against `budget`.
@@ -849,7 +827,7 @@ fn group_by<K: Eq + std::hash::Hash>(
                 Some(g) => order[g].1 += 1,
                 None => {
                     if order.len() == order.capacity() {
-                        let map_bytes = crate::hashmap_table_bytes::<K, usize>(seen.len());
+                        let map_bytes = crate::hashmap_table_bytes::<K, usize>(seen.capacity());
                         crate::grow_vec_with_base(budget, map_bytes, &mut order, len, "distinct group records")?;
                     }
                     na = Some(order.len());
@@ -865,7 +843,7 @@ fn group_by<K: Eq + std::hash::Hash>(
                         crate::grow_hashmap_with_base(budget, vec_bytes, &mut seen, len, "distinct value table")?;
                     }
                     if order.len() == order.capacity() {
-                        let map_bytes = crate::hashmap_table_bytes::<K, usize>(seen.len());
+                        let map_bytes = crate::hashmap_table_bytes::<K, usize>(seen.capacity());
                         crate::grow_vec_with_base(budget, map_bytes, &mut order, len, "distinct group records")?;
                     }
                     seen.insert(k, order.len());
@@ -920,6 +898,26 @@ fn binary_kernel<T: Numeric>(
             Ok(T::ZERO)
         }
     }))
+}
+
+#[cfg(test)]
+pub(crate) fn nullable_f64(values: impl IntoIterator<Item = Option<f64>>) -> Column {
+    let (data, valid): (Vec<_>, Vec<_>) = values.into_iter().map(|value| (value.unwrap_or_default(), value.is_some())).unzip();
+    Column::f64_with(data, Validity::from_valid_iter(valid.len(), valid).unwrap()).unwrap()
+}
+
+#[cfg(test)]
+fn nullable_f32(values: impl IntoIterator<Item = Option<f32>>) -> Column {
+    let (data, valid): (Vec<_>, Vec<_>) = values.into_iter().map(|value| (value.unwrap_or_default(), value.is_some())).unzip();
+    Column::f32_with(data, Validity::from_valid_iter(valid.len(), valid).unwrap()).unwrap()
+}
+
+#[cfg(test)]
+fn select_aligned(source: &Column, condition: &[bool], other: &Column) -> Result<Column> {
+    use selection::{Keep, Replacement, Selection};
+    let values = Column::bool(condition.to_vec());
+    Selection::new(source, Keep::Condition { values: &values, keep_on_true: true }, Replacement::Aligned(other))?
+        .execute(&mut crate::MemoryBudget::host_default())
 }
 
 #[cfg(test)]

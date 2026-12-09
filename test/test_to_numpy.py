@@ -2,13 +2,16 @@
 
 import numpy as np
 import pytest
-from volas import DataFrame
+from volas import NA, DataFrame
 
 
-def test_all_numeric_is_float64_matrix():
+def test_heterogeneous_numeric_frame_is_object_matrix():
     df = DataFrame({'a': [1.0, 2.0], 'b': np.array([10, 20], dtype=np.int64)})
     arr = df.to_numpy()
-    assert arr.dtype == np.float64 and arr.shape == (2, 2)
+    assert arr.dtype == object and arr.shape == (2, 2)
+    assert arr.tolist() == [[1.0, 10], [2.0, 20]]
+    assert type(arr[0, 0]) is float and type(arr[0, 1]) is int
+    assert df.to_numpy(dtype='float64').dtype == np.float64
 
 
 def test_mixed_frame_is_object_array_lossless():
@@ -44,6 +47,14 @@ def test_series_to_numpy_dtype_and_array_protocol():
 ])
 def test_dataframe_array_protocol_matches_to_numpy(data, dtype):
     frame = DataFrame(data)
+    if dtype is None and data and data['a'][1] is None:
+        with pytest.raises(TypeError, match='missing values'):
+            frame.to_numpy()
+        with pytest.raises(TypeError, match='missing values'):
+            np.asarray(frame)
+        with pytest.raises(TypeError, match='missing values'):
+            np.array(frame, copy=True)
+        dtype = np.dtype('object')
     expected = frame.to_numpy(dtype=None if dtype is None else str(np.dtype(dtype)))
     actual = np.asarray(frame, dtype=dtype)
     assert actual.ndim == 2 and actual.dtype == expected.dtype
@@ -63,17 +74,18 @@ def test_dataframe_array_protocol_refuses_zero_copy_like_series():
 
 
 def test_dataframe_to_numpy_int_bool_na_is_nan():
-    # 2-D row-major export must honor the validity bitmap: a missing int/bool cell
-    # becomes NaN, not 0.0. Regression — to_row_major_f64 used get_f64, which drops
-    # validity, so NA poisoned NumPy / torch pipelines with a real-looking 0.
+    # Explicit floating export must honor the validity bitmap in 2-D and 1-D.
     df = DataFrame({'i': [1, None, 3], 'b': [True, None, False]})
-    arr = df.to_numpy()
+    with pytest.raises(TypeError, match='missing values'):
+        df.to_numpy()
+    assert all(cell is NA for cell in df.to_numpy(dtype='object')[1])
+    arr = df.to_numpy(dtype='float64')
     assert arr.dtype == np.float64
     assert arr[0].tolist() == [1.0, 1.0]
     assert np.isnan(arr[1]).all()                       # NA row -> [nan, nan], not [0, 0]
     assert arr[2, 0] == 3.0 and arr[2, 1] == 0.0        # b[2] is False -> a real 0.0, not NA
     # parity with the (already-correct) 1-D Series export
-    assert np.isnan(df['i'].to_numpy()[1]) and np.isnan(df['b'].to_numpy(dtype='float64')[1])
+    assert np.isnan(df['i'].to_numpy(dtype='float64')[1]) and np.isnan(df['b'].to_numpy(dtype='float64')[1])
 
 
 def test_dataframe_to_numpy_dtype_arg_keeps_na_as_nan():
@@ -84,7 +96,12 @@ def test_dataframe_to_numpy_dtype_arg_keeps_na_as_nan():
 
 def test_row_to_numpy_int_bool_na_is_nan():
     df = DataFrame({'i': [1, None, 3], 'b': [True, None, False]})
-    row = df.iloc[1].to_numpy()
+    with pytest.raises(TypeError, match='missing values'):
+        df.iloc[1].to_numpy()
+    assert all(cell is NA for cell in df.iloc[1].to_numpy(dtype='object'))
+    row = df.iloc[1].to_numpy(dtype='float64')
     assert np.isnan(row).all()                          # [nan, nan], not [0, 0]
     # a present row is unaffected
-    assert df.iloc[0].to_numpy().tolist() == [1.0, 1.0]   # 1-D record
+    assert df.iloc[0].to_numpy(dtype='float64').tolist() == [1.0, 1.0]
+    present = df.iloc[0].to_numpy()
+    assert present.dtype == object and present[0] == 1 and present[1] is True

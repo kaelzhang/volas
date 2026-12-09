@@ -95,9 +95,13 @@ pub mod time {
 
 /// Checked values cannot be assembled through raw storage variants.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0603
 /// use volas::{Column, Validity};
-/// let _ = Column::I64(vec![1].into(), Validity::from_valid_iter(2, [true, false]).unwrap());
+/// let _ = Column {
+///     data: volas_core::column::ColumnData::I64(
+///         vec![1].into(), Validity::from_valid_iter(2, [true, false]).unwrap()
+///     ),
+/// };
 /// ```
 ///
 /// Series structure is private, so a caller cannot bypass its length check.
@@ -120,11 +124,12 @@ mod invariant_examples {}
 
 /// Raw append commits are not a published write path.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0624
 /// use volas::{Column, DataFrame};
 /// let mut dst = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1])], None).unwrap();
 /// let src = DataFrame::new(vec!["x".into()], vec![Column::str(vec!["bad".into()])], None).unwrap();
-/// dst.append_admitted(&src).unwrap();
+/// let commit = DataFrame::commit_prepared_rows;
+/// let _ = (commit, &mut dst, &src);
 /// ```
 mod write_admission_examples {}
 
@@ -150,23 +155,26 @@ mod cell_admission_examples {}
 
 /// Running aggregate restarts also require their checked admission.
 ///
-/// ```compile_fail,E0624
+/// ```compile_fail,E0616
 /// use volas::{Column, DataFrame, Index, IndexKind, TimeFrame, Tz};
 /// use volas::time::{AggSpec, Cumulator};
-/// let bar = DataFrame::new(vec!["close".into()], vec![Column::i64(vec![1])],
-///     Some(Index::new(None, IndexKind::Datetime(vec![1].into(), Tz::Utc)).unwrap())).unwrap();
-/// let (_, _, aggregate, _) = Cumulator::from_frame(&bar, TimeFrame::Min1, AggSpec::ohlcv()).unwrap().into_parts().unwrap();
-/// aggregate.unwrap().restart(bar.clone(), &bar);
+/// let make_bar = |ts| DataFrame::new(vec!["close".into()], vec![Column::i64(vec![1])],
+///     Some(Index::new(None, IndexKind::Datetime(vec![ts].into(), Tz::Utc)).unwrap())).unwrap();
+/// let bar = make_bar(1);
+/// let spec = AggSpec::ohlcv();
+/// let (_, _, aggregate, _) = Cumulator::from_frame(&bar, TimeFrame::Min1, spec.clone()).unwrap().into_parts().unwrap();
+/// let mut aggregate = aggregate.unwrap();
+/// let mut restart = aggregate.check_restart(&make_bar(60_000_000_001), &spec).unwrap();
+/// restart.current = bar;
+/// restart.land();
 /// ```
 mod aggregate_admission_examples {}
 
 /// Forming-row commits cannot be called without their checked position plan.
 ///
-/// ```compile_fail
-/// use volas::{Column, DataFrame};
-/// let mut dst = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1])], None).unwrap();
-/// let src = dst.clone();
-/// dst.fold_forming_row(0, &src, 0, &[], true).unwrap();
+/// ```compile_fail,E0423
+/// use volas_core::dataframe::FormingFold;
+/// let _ = FormingFold;
 /// ```
 mod forming_admission_examples {}
 
@@ -197,10 +205,10 @@ mod last_cell_admission_examples {}
 ///
 /// Grouped construction cannot trust a user-supplied ExactSizeIterator.
 ///
-/// ```compile_fail
-/// use volas::{Column, time::Agg};
+/// ```compile_fail,E0308
+/// use volas::{Column, RowGroups};
 /// let src = Column::i64(vec![1]);
-/// src.reduce_groups(Agg::Last.as_combine_op(), [&[0][..]].into_iter()).unwrap();
+/// let _ = RowGroups::new([vec![0]].into_iter(), src.len()).unwrap();
 /// ```
 mod stable_selection_examples {}
 

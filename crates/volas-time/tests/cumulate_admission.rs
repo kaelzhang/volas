@@ -59,9 +59,12 @@ fn single_period_aggregate_and_period_aggregate_admit_total_bytes() {
     let single = shared_str_dt_frame(vec![0, 500_000_000], cell_len, over_cols, false);
     assert!(matches!(aggregate_period(&single, &spec, TimeFrame::Sec1, &Tz::Utc), Err(VolasError::Memory(_))));
 
-    // When a period contains a missing cell, endpoint reduction writes empty "" placeholders
-    // rather than copying hidden backing payloads, so it succeeds with zero leaked bytes.
-    let single_missing = shared_str_dt_frame(vec![0, 500_000_000], cell_len, over_cols, true);
+    // A partial gap still admits the valid endpoint payload and refuses the oversized output.
+    let partial = shared_str_dt_frame(vec![0, 500_000_000], cell_len, over_cols, true);
+    assert!(matches!(aggregate_period(&partial, &spec, TimeFrame::Sec1, &Tz::Utc), Err(VolasError::Memory(_))));
+
+    // An all-NA group stores an invalid cell with zero payload bytes.
+    let single_missing = shared_str_dt_frame(vec![0], cell_len, over_cols, true);
     let out_missing = aggregate_period(&single_missing, &spec, TimeFrame::Sec1, &Tz::Utc).unwrap();
     assert!(!out_missing.columns()[0].is_valid(0));
     if let volas_core::ColumnView::Str(buf, _) = out_missing.columns()[0].view() {

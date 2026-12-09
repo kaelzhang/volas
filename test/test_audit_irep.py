@@ -63,18 +63,20 @@ def test_int_boundary_exact(label, val):
 def test_float_boundary(label, val):
     s = _col([val, 1.0])
     assert s.dtype == "float64"
-    # only nan is NA; ±inf / -0 / subnormal / big are ordinary values.
-    assert s.isna().to_list()[0] is (isinstance(val, float) and math.isnan(val))
+    assert s.isna().to_list() == [False, False]
+    assert s.isnan().to_list()[0] is (isinstance(val, float) and math.isnan(val))
 
 
 # --- V-axis: boundary semantics in reductions -------------------------------
 def test_boundary_reduction_semantics():
     # 2^53 sum stays exact (int64 path, not a lossy float accumulation).
     assert _col([2 ** 53, 1]).sum() == 2 ** 53 + 1
-    # ±inf are values: max sees +inf, min sees -inf; nan is skipped.
+    # ±inf participate in the explicit omit policy and default NaN propagates.
     s = _col([1.0, float("inf"), float("-inf"), float("nan")])
-    assert s.max() == float("inf") and s.min() == float("-inf")
-    assert s.isna().to_list() == [False, False, False, True]
+    assert s.max(nan_policy="omit") == float("inf") and s.min(nan_policy="omit") == float("-inf")
+    assert math.isnan(s.max()) and math.isnan(s.min())
+    assert s.isna().to_list() == [False, False, False, False]
+    assert s.isnan().to_list() == [False, False, False, True]
 
 
 # --- int with no exact volas dtype must RAISE --

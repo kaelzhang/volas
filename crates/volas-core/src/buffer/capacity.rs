@@ -97,17 +97,47 @@ impl<T: Element + Clone> Buffer<T> {
             .len()
             .checked_add(spare)
             .ok_or_else(|| crate::materialization::reservation_error(source.len(), "buffer slice values"))?;
-        let mut values = admitted.alloc_vec::<T>(slot, total)?;
-        values.extend_from_slice(source);
         let nan = if self.nan_state() == NO_NAN {
             NO_NAN
         } else {
             UNKNOWN
         };
+        let mut values = admitted.alloc_vec::<T>(slot, total)?;
+        values.extend_from_slice(source);
         let out = Buffer::from_vec(values);
         out.set_nan_state(nan);
-        out.input.set(self.subrange_input_state());
+        out.set_input_state(self.subrange_input_state());
         Ok(out)
+    }
+
+    pub(crate) fn try_live_slice(
+        &self,
+        start: usize,
+        end: usize,
+        spare: usize,
+        admitted: &mut crate::AdmittedPlan,
+        slot: crate::PlanSlot,
+    ) -> crate::Result<Self> {
+        let source = &self.as_slice()[start..end];
+        let capacity = source.len().saturating_add(spare);
+        if capacity > shared::INLINE_CAPACITY {
+            return self.try_slice_with_spare(start, end, spare, admitted, slot);
+        }
+        admitted.claim_external(slot, Self::live_slice_bytes(capacity));
+        let owner = SharedAllocation::from_short_slice(source, capacity);
+        let nan = if self.nan_state() == NO_NAN { NO_NAN } else { UNKNOWN };
+        let ptr = owner.header().expect("short buffer has an owner").ptr();
+        let result = Self::with(ptr, source.len(), Owner::Shared(owner), nan);
+        result.set_input_state(self.subrange_input_state());
+        Ok(result)
+    }
+
+    pub(crate) fn live_slice_bytes(capacity: usize) -> u128 {
+        if capacity <= shared::INLINE_CAPACITY {
+            SharedAllocation::<T>::SHORT_BYTES as u128
+        } else {
+            capacity as u128 * size_of::<T>() as u128
+        }
     }
 
     /// Whether compacting `[start, end)` with `spare` can shift values in place without
@@ -133,8 +163,8 @@ impl<T: Element + Clone> Buffer<T> {
         });
         debug_assert!(compacted.is_some(), "compact_in_place requires a sole owner");
         self.forget_valid_float_facts();
-        self.nan.set(if nan == NO_NAN { NO_NAN } else { UNKNOWN });
-        self.input.set(input);
+        self.set_nan_state(if nan == NO_NAN { NO_NAN } else { UNKNOWN });
+        self.set_input_state(input);
     }
 
     /// Bytes [`try_reserve_from`](Self::try_reserve_from) will require for its new

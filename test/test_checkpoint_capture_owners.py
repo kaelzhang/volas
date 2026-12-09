@@ -10,16 +10,28 @@ def test_checkpoint_capture_prices_the_allocations_at_their_owners():
     planner = (RESUME / "plan.rs").read_text()
     anchors = (RESUME / "anchor_plan.rs").read_text()
     states = (RESUME / "states.rs").read_text()
-    pair = (RESUME / "batch/average_pair.rs").read_text()
-    batch = (RESUME / "batch.rs").read_text()
+    recurrence = (RESUME / "recurrence.rs").read_text()
     planning = planner + anchors
+    arms = re.split(r"^ {8}(?=\()", recurrence, flags=re.MULTILINE)
 
     violations = []
+    # Every formerly specialized capture now resolves through the typed
+    # kernel, whose sizing owns the mathematical state and scratch storage.
+    for directive, codec in [
+        ("adx", "DirectionalLine::Adx"),
+        ("t3", "IndicatorKernel::Tillson"),
+        ("stochrsi", "IndicatorKernel::Stochastic"),
+        ("stoch_momentum", "IndicatorKernel::StochasticMomentum"),
+    ]:
+        if not any(f'"{directive}"' in arm and re.search(rf"\b{re.escape(codec)}\b", arm) for arm in arms):
+            violations.append(f"capture planning must resolve the typed owner for {directive}")
     for owner, source in [
-        ("adx_fallback_layout", planning),
-        ("t3_capture_layout", pair),
-        ("stochrsi_capture_layout", batch),
-        ("stoch_momentum_capture_layout", planning),
+        ("typed_codec", planner),
+        ("typed_codec", anchors),
+        ("state_words_for_prefix", anchors),
+        ("state_words_for_prefix", planner),
+        ("peak_state_bytes_for_prefix", planner),
+        ("uniform_capture_bytes", planner),
     ]:
         if f"{owner}(" not in source:
             violations.append(f"capture planning must call {owner}")
@@ -34,8 +46,10 @@ def test_checkpoint_capture_prices_the_allocations_at_their_owners():
     cache_plan = states.split("fn cache_plan", 1)[1].split("fn scheduled_marks", 1)[0]
     if re.search(r"\.range\s*\(", cache_plan):
         violations.append("scheduled cache builds the general anchor estimate eagerly")
-    if not re.search(r"\.unwrap_or_else\(\|\|[^;]*for_(?:grid|periodic)\(", planner + anchors + cache_plan):
-        violations.append("scheduled cache must defer the general anchor estimate")
+    if "cache_range(" not in cache_plan or not re.search(
+        r"if count == 0 \{\s*return Self::default\(\);", anchors,
+    ):
+        violations.append("scheduled cache must price the requested marks and bypass empty capture")
     if re.search(r'(?:cmd|bc)\.name\s*==\s*"adx"', states):
         violations.append("prefix borrowing is selected by the ADX name")
 

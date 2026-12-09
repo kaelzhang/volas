@@ -101,7 +101,7 @@ def test_real_llvm_tabs_targets_and_relocation(tmp_path, monkeypatch, arch):
         )
         (tmp_path / f"objdump{padding}.txt").write_text(text)
         # Symbol spelling is the sole adapter; instruction text is untouched.
-        text = text.replace("<_execute>:", "<volas_core::frame::execute>:")
+        text = text.replace("<_execute>:", "<volas_directive::exec::execute>:")
         assert "\t" in text
         site = tmp_path / "site"
         site.mkdir(exist_ok=True)
@@ -122,7 +122,7 @@ def test_real_llvm_tabs_targets_and_relocation(tmp_path, monkeypatch, arch):
             with pytest.raises(ValueError, match="missing inventory symbols"):
                 pgo_asm.main()
         f = json.loads((report / "report.json").read_text())["functions"][
-            "volas_core::frame::execute"
+            "volas_directive::exec::execute"
         ]
         assert len(f["cfg_edges"]) == len(branches), f["cfg_edges"]
         assert f["cfg_edges"] == [
@@ -181,11 +181,13 @@ def test_real_cargo_redirect_with_stale_probes(tmp_path, gate):
     (tmp_path / ".cargo/config.toml").write_text(
         "[build]\ntarget-dir=" + json.dumps(str(redirect)) + "\n"
     )
+    cargo_env = clean_env()
+    cargo_env.pop("CARGO_TARGET_DIR", None)
     metadata = json.loads(
         subprocess.check_output(
             ["cargo", "metadata", "--no-deps", "--format-version=1"],
             cwd=tmp_path,
-            env=clean_env(),
+            env=cargo_env,
             text=True,
         )
     )
@@ -221,12 +223,12 @@ def test_real_cargo_redirect_with_stale_probes(tmp_path, gate):
     # git is only used to locate the shell's source root; Cargo is never replaced.
     (bin_ / "git").write_text('#!/bin/sh\nprintf "%s\\n" ' + str(tmp_path) + "\n")
     (bin_ / "git").chmod(0o755)
-    env = clean_env(
+    env = dict(
+        cargo_env,
         PATH=str(bin_) + os.pathsep + os.environ["PATH"],
         VOLAS_PYTHON=sys.executable,
         OBJDUMP=str(LLVM / "llvm-objdump"),
     )
-    env.pop("CARGO_TARGET_DIR", None)
     result = subprocess.run(
         ["bash", str(scripts / gate), "check"],
         cwd=tmp_path,

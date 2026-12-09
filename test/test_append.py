@@ -93,7 +93,7 @@ def test_append_dict_missing_column_is_missing_like_every_form(stock):
     head = stock.iloc[:10]
     head.append(bar)
     # padded with a missing value, as a DataFrame / Row bar leaving it out is
-    assert len(head) == 11 and np.isnan(head['close'].to_list()[-1])
+    assert len(head) == 11 and head['close'].iloc[-1] is volas.NA
     assert head['open'].to_list()[-1] == bar['open']
 
 

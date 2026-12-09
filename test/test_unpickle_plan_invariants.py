@@ -80,6 +80,41 @@ def peak_mib():
 def host_bytes():
     return os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGESIZE')
 
+def dataframe_state(columns=None):
+    return volas.DataFrame({} if columns is None else columns).__reduce__()[1][0]
+
+class ResizingColumns:
+    def __init__(self, target, column, rows, after_resize):
+        self.target = target
+        self.column = column
+        self.rows = rows
+        self.after_resize = after_resize
+
+    def __getitem__(self, i):
+        if i == 0:
+            return self.column
+        if i == 1:
+            self.target.resize(self.rows, refcheck=False)
+            self.after_resize[0] = peak_mib()
+            return ('str', ['a', 'b'], None)
+        raise IndexError(i)
+
+def lost_state(n_cols, message):
+    empty = np.array([], dtype=np.float64)
+    st = dataframe_state({'close': empty})
+    names = [f'ema:{i}' for i in range(2, 2 + n_cols)]
+    st['names'] = ['close', *names]
+    st['columns'] = [('float64', empty, None)] * len(st['names'])
+    for name in names:
+        df = volas.DataFrame({'close': [1.0, 2.0, 3.0]})
+        df[name]
+        template = df.__reduce__()[1][0]['computed'][0]
+        st['computed'].append(dict(
+            template, valid_rows=0, since=0, first_present=None,
+            state=None, state_before_last=None, checkpoint=None, lost=('value', message),
+        ))
+    return st
+
 def run_expect(payload, expected_exc, needle, roundtrip=False):
     state = pickle.loads(pickle.dumps(payload, protocol=5)) if roundtrip else payload
     before = peak_mib()
@@ -105,24 +140,7 @@ def test_computed_lost_memo_sharing_over_host_memory_refuses_before_allocating()
     script = """
 big = 'X' * (8 * 1024 * 1024)
 n_cols = host_bytes() // len(big) + 2
-empty_f = np.array([], dtype=np.float64)
-names = ['close'] + [f'ema:{i}' for i in range(2, 2 + n_cols)]
-cols = [('float64', empty_f, None)] * len(names)
-computed = [
-    {
-        'name': f'ema:{i}', 'valid_rows': 0, 'since': 0, 'first_present': None,
-        'state': None, 'state_before_last': None, 'checkpoint': None,
-        'lost': ('value', big),
-    }
-    for i in range(2, 2 + n_cols)
-]
-st = {
-    'format': 5, 'volas': volas.__version__, 'type': 'DataFrame',
-    'names': names,
-    'index': {'kind': 'range', 'name': None, 'start': 0, 'len': 0},
-    'columns': cols, 'origin': 0, 'stale_by_write': False,
-    'lead_rows': 0, 'lead': [], 'computed': computed, 'time_frame': None, 'window': None,
-}
+st = lost_state(n_cols, big)
 run_expect(st, MemoryError, 'physical memory', roundtrip=True)
 """
     rc, stdout, stderr, peak, killed = _run_under_rss_cap(CHILD_PRELUDE + script, cap_mib=220)
@@ -135,26 +153,9 @@ run_expect(st, MemoryError, 'physical memory', roundtrip=True)
 def test_computed_lost_invalid_payload_refuses_before_copying():
     script = """
 big = 'X' * (8 * 1024 * 1024)
-empty_f = np.array([], dtype=np.float64)
 n_cols = 40
-names = ['close'] + [f'ema:{i}' for i in range(2, 2 + n_cols)]
-cols = [('float64', empty_f, None)] * len(names)
-computed = [
-    {
-        'name': f'ema:{i}', 'valid_rows': 0, 'since': 0, 'first_present': None,
-        'state': None, 'state_before_last': None, 'checkpoint': None,
-        'lost': ('value', big),
-    }
-    for i in range(2, 2 + n_cols)
-]
-computed[-1]['valid_rows'] = 1  # exceeds height 0 on the final column
-st = {
-    'format': 5, 'volas': volas.__version__, 'type': 'DataFrame',
-    'names': names,
-    'index': {'kind': 'range', 'name': None, 'start': 0, 'len': 0},
-    'columns': cols, 'origin': 0, 'stale_by_write': False,
-    'lead_rows': 0, 'lead': [], 'computed': computed, 'time_frame': None, 'window': None,
-}
+st = lost_state(n_cols, big)
+st['computed'][-1]['valid_rows'] = 1  # exceeds height 0 on the final column
 run_expect(st, ValueError, f'the cached column "ema:{1 + n_cols}"', roundtrip=True)
 """
     rc, stdout, stderr, peak, killed = _run_under_rss_cap(CHILD_PRELUDE + script, cap_mib=140)
@@ -169,44 +170,22 @@ run_expect(st, ValueError, f'the cached column "ema:{1 + n_cols}"', roundtrip=Tr
 
 @pytest.mark.parametrize('field', ['state', 'state_before_last', 'checkpoint_state'])
 def test_strided_state_words_rejected_without_materializing(field):
-    scripts = {
-        'state': """
-z_f = np.broadcast_to(np.array([1.0], dtype=np.float64), (25_000_000,))
-data_f = np.array([1.0, 2.0, 3.0], dtype=np.float64)
-st = {
-    'format': 5, 'volas': volas.__version__, 'type': 'DataFrame',
-    'names': ['close', 'ema:2'],
-    'index': {'kind': 'range', 'name': None, 'start': 0, 'len': 3},
-    'columns': [('float64', data_f, None), ('float64', data_f, None)],
-    'origin': 0, 'stale_by_write': False, 'lead_rows': 0, 'lead': [],
-    'computed': [{
-        'name': 'ema:2', 'valid_rows': 3, 'since': 0, 'first_present': 1,
-        'state': (2, z_f), 'state_before_last': None, 'checkpoint': None, 'lost': None,
-    }],
-    'time_frame': None, 'window': None,
-}
-run_expect(st, ValueError, '"state" of the cached column "ema:2"')
-""",
-        'state_before_last': """
-df = volas.DataFrame({'close': [1.0, 2.0, 3.0, 4.0]})
+    script = f"""
+field = {field!r}
+close = [1.0, 2.0, 3.0] if field == 'state' else [1.0, 2.0, 3.0, 4.0]
+df = volas.DataFrame({{'close': close}})
 df['ema:2']
 st = dict(df.__reduce__()[1][0])
 z_f = np.broadcast_to(np.array([1.0], dtype=np.float64), (25_000_000,))
-st['computed'] = [dict(st['computed'][0], state_before_last=z_f)]
-run_expect(st, ValueError, '"state_before_last" of the cached column "ema:2"')
-""",
-        'checkpoint_state': """
-df = volas.DataFrame({'close': [1.0, 2.0, 3.0, 4.0]})
-df['ema:2']
-st = dict(df.__reduce__()[1][0])
-z_f = np.broadcast_to(np.array([1.0], dtype=np.float64), (25_000_000,))
-st['computed'] = [
-    dict(st['computed'][0], checkpoint={'at': 2, 'state': z_f, 'raw_rows': 0, 'raw': []})
-]
-run_expect(st, ValueError, '"checkpoint.state" of the cached column "ema:2"')
-""",
-    }
-    rc, stdout, stderr, peak, killed = _run_under_rss_cap(CHILD_PRELUDE + scripts[field], cap_mib=140)
+computed = st['computed'][0]
+if field == 'checkpoint_state':
+    computed['checkpoint'] = dict(binding=computed['state_before_last']['binding'], kind='state', state=z_f)
+    field = 'checkpoint.state'
+else:
+    computed[field] = dict(computed[field], words=z_f)
+run_expect(st, ValueError, f'"{{field}}" of the cached column "ema:2"')
+"""
+    rc, stdout, stderr, peak, killed = _run_under_rss_cap(CHILD_PRELUDE + script, cap_mib=140)
     assert not killed, f'{field}: killed over RSS cap (peak={peak:.1f} MiB)'
     assert rc == 0, f'{field}: rc={rc}, stdout={stdout!r}, stderr={stderr[-400:]!r}'
     assert 'ValueError' in stdout, stdout
@@ -220,13 +199,8 @@ run_expect(st, ValueError, '"checkpoint.state" of the cached column "ema:2"')
 def test_strided_datetime_index_rejected_without_materializing(case, val, needle):
     script = f"""
 z_i = np.broadcast_to(np.array([{val}], dtype=np.int64), (25_000_000,))
-st = {{
-    'format': 5, 'volas': volas.__version__, 'type': 'DataFrame',
-    'names': [],
-    'index': {{'kind': 'datetime', 'name': None, 'labels': z_i, 'tz': None}},
-    'columns': [], 'origin': 0, 'stale_by_write': False,
-    'lead_rows': 0, 'lead': [], 'computed': [], 'time_frame': None, 'window': None,
-}}
+st = dataframe_state()
+st['index'] = {{'kind': 'datetime', 'name': None, 'labels': z_i, 'tz': None}}
 run_expect(st, ValueError, {needle!r})
 """
     rc, stdout, stderr, peak, killed = _run_under_rss_cap(CHILD_PRELUDE + script, cap_mib=140)
@@ -238,123 +212,34 @@ run_expect(st, ValueError, {needle!r})
 
 @pytest.mark.parametrize('kind', ['swapped_float64', 'bool_values', 'bool_validity'])
 def test_resized_array_refused_before_allocating_on_materialize(kind):
-    scripts = {
-        'swapped_float64': """
-import collections.abc
-arr = np.array([1.0, 2.0], dtype='>f8')
+    script = f"""
+st = dataframe_state({{'x': [1, 2], 's': ['a', 'b']}})
 after_resize = [0.0]
-
-class MutatingStrSeq(collections.abc.Sequence):
-    def __init__(self):
-        self._pass = 0
-    def __len__(self): return 2
-    def __getitem__(self, i):
-        if i == 0:
-            self._pass += 1
-            if self._pass == 2:
-                arr.resize(25_000_000, refcheck=False)
-                after_resize[0] = peak_mib()
-        return ('a', 'b')[i]
-
-st = {
-    'format': 5, 'volas': volas.__version__, 'type': 'DataFrame',
-    'names': ['s', 'x'],
-    'index': {'kind': 'range', 'name': None, 'start': 0, 'len': 2},
-    'columns': [('str', MutatingStrSeq(), None), ('float64', arr, None)],
-    'origin': 0, 'stale_by_write': False, 'lead_rows': 0, 'lead': [], 'computed': [],
-    'time_frame': None, 'window': None,
-}
+kind = {kind!r}
+if kind == 'swapped_float64':
+    arr = np.array([1.0, 2.0], dtype='>f8')
+    column, rows = ('float64', arr, None), 25_000_000
+elif kind == 'bool_values':
+    arr = np.array([True, False], dtype=bool)
+    column, rows = ('bool', arr, None), 200_000_000
+else:
+    arr = np.array([True, True], dtype=bool)
+    column, rows = ('int64', np.array([1, 2], dtype=np.int64), arr), 200_000_000
+st['columns'] = ResizingColumns(arr, column, rows, after_resize)
 try:
     volas_rs._unpickle(st)
 except ValueError as exc:
     assert 'state mutated while unpickling' in str(exc), str(exc)
+    assert arr.size == rows
     after = peak_mib()
-    print(f'EXC=ValueError: {exc}')
-    print(f'AFTER_RESIZE_MIB={after_resize[0]:.1f}')
-    print(f'PEAK_MIB={after:.1f}')
-    print(f'POST_RESIZE_DELTA_MIB={after - after_resize[0]:.1f}')
+    print(f'EXC=ValueError: {{exc}}')
+    print(f'AFTER_RESIZE_MIB={{after_resize[0]:.1f}}')
+    print(f'PEAK_MIB={{after:.1f}}')
+    print(f'POST_RESIZE_DELTA_MIB={{after - after_resize[0]:.1f}}')
 else:
     raise AssertionError('expected ValueError')
-""",
-        'bool_values': """
-import collections.abc
-arr = np.array([True, False], dtype=bool)
-after_resize = [0.0]
-
-class MutatingStrSeq(collections.abc.Sequence):
-    def __init__(self):
-        self._pass = 0
-    def __len__(self): return 2
-    def __getitem__(self, i):
-        if i == 0:
-            self._pass += 1
-            if self._pass == 2:
-                arr.resize(200_000_000, refcheck=False)
-                after_resize[0] = peak_mib()
-        return ('a', 'b')[i]
-
-st = {
-    'format': 5, 'volas': volas.__version__, 'type': 'DataFrame',
-    'names': ['s', 'b'],
-    'index': {'kind': 'range', 'name': None, 'start': 0, 'len': 2},
-    'columns': [('str', MutatingStrSeq(), None), ('bool', arr, None)],
-    'origin': 0, 'stale_by_write': False, 'lead_rows': 0, 'lead': [], 'computed': [],
-    'time_frame': None, 'window': None,
-}
-try:
-    volas_rs._unpickle(st)
-except ValueError as exc:
-    assert 'state mutated while unpickling' in str(exc), str(exc)
-    after = peak_mib()
-    print(f'EXC=ValueError: {exc}')
-    print(f'AFTER_RESIZE_MIB={after_resize[0]:.1f}')
-    print(f'PEAK_MIB={after:.1f}')
-    print(f'POST_RESIZE_DELTA_MIB={after - after_resize[0]:.1f}')
-else:
-    raise AssertionError('expected ValueError')
-""",
-        'bool_validity': """
-import collections.abc
-mask = np.array([True, True], dtype=bool)
-after_resize = [0.0]
-
-class MutatingStrSeq(collections.abc.Sequence):
-    def __init__(self):
-        self._pass = 0
-    def __len__(self): return 2
-    def __getitem__(self, i):
-        if i == 0:
-            self._pass += 1
-            if self._pass == 2:
-                mask.resize(200_000_000, refcheck=False)
-                after_resize[0] = peak_mib()
-        return ('a', 'b')[i]
-
-st = {
-    'format': 5, 'volas': volas.__version__, 'type': 'DataFrame',
-    'names': ['s', 'x'],
-    'index': {'kind': 'range', 'name': None, 'start': 0, 'len': 2},
-    'columns': [
-        ('str', MutatingStrSeq(), None),
-        ('int64', np.array([1, 2], dtype=np.int64), mask),
-    ],
-    'origin': 0, 'stale_by_write': False, 'lead_rows': 0, 'lead': [], 'computed': [],
-    'time_frame': None, 'window': None,
-}
-try:
-    volas_rs._unpickle(st)
-except ValueError as exc:
-    assert 'state mutated while unpickling' in str(exc), str(exc)
-    after = peak_mib()
-    print(f'EXC=ValueError: {exc}')
-    print(f'AFTER_RESIZE_MIB={after_resize[0]:.1f}')
-    print(f'PEAK_MIB={after:.1f}')
-    print(f'POST_RESIZE_DELTA_MIB={after - after_resize[0]:.1f}')
-else:
-    raise AssertionError('expected ValueError')
-""",
-    }
-    rc, stdout, stderr, peak, killed = _run_under_rss_cap(CHILD_PRELUDE + scripts[kind], cap_mib=320)
+"""
+    rc, stdout, stderr, peak, killed = _run_under_rss_cap(CHILD_PRELUDE + script, cap_mib=320)
     assert not killed, f'{kind}: killed over RSS cap (peak={peak:.1f} MiB)'
     assert rc == 0, f'{kind}: rc={rc}, stdout={stdout!r}, stderr={stderr[-400:]!r}'
     assert 'ValueError' in stdout, stdout
@@ -390,6 +275,36 @@ class _MutatingStrSeq(collections.abc.Sequence):
         return self._items[idx]
 
 
+class _MutatingColumns(collections.abc.Sequence):
+    def __init__(self, columns, callback):
+        self._columns = columns
+        self._callback = callback
+
+    def __len__(self):
+        return len(self._columns)
+
+    def __getitem__(self, idx):
+        if idx == 1:
+            self._callback()
+        return self._columns[idx]
+
+
+def _hourly_string_frame_state(main_ts, open_ts):
+    df = volas.DataFrame(
+        {'s': ['a', 'b'], 'close': [10.0, 20.0]},
+        index=[volas.Timestamp(int(ts), tz='UTC') for ts in main_ts],
+        time_frame='1h',
+    )
+    state = df.__reduce__()[1][0]
+    state['index']['labels'] = main_ts
+    state['time_frame']['open'] = {
+        'names': ['s', 'close'],
+        'index': {'kind': 'datetime', 'name': None, 'labels': open_ts, 'tz': 'UTC'},
+        'columns': [('str', ['b', 'b'], None), ('float64', np.array([20.0, 21.0]), None)],
+    }
+    return state
+
+
 def test_time_frame_toctou_str_column_pass2_mutation_rejected():
     main_ts = np.array([0, HOUR_NS], dtype=np.int64)
     open_ts = np.array([HOUR_NS, HOUR_NS + 1], dtype=np.int64)
@@ -398,25 +313,10 @@ def test_time_frame_toctou_str_column_pass2_mutation_rejected():
         open_ts[0] = 0
         open_ts[1] = DAY_NS
 
-    state = {
-        'format': 5, 'volas': volas.__version__, 'type': 'DataFrame',
-        'names': ['s', 'close'],
-        'index': {'kind': 'datetime', 'name': None, 'labels': main_ts, 'tz': 'UTC'},
-        'columns': [
-            ('str', _MutatingStrSeq(['a', 'b'], 2, mutate_open), None),
-            ('float64', np.array([10.0, 20.0]), None),
-        ],
-        'origin': 0, 'stale_by_write': False, 'lead_rows': 0, 'lead': [], 'computed': [],
-        'time_frame': {
-            **_hourly_time_frame_state(),
-            'open': {
-                'names': ['s', 'close'],
-                'index': {'kind': 'datetime', 'name': None, 'labels': open_ts, 'tz': 'UTC'},
-                'columns': [('str', ['b', 'b'], None), ('float64', np.array([20.0, 21.0]), None)],
-            },
-        },
-        'window': None,
-    }
+    state = _hourly_string_frame_state(main_ts, open_ts)
+    # The open bar has been admitted when the reader inspects window declarations.
+    # String column buffers are exact lists and cannot run callbacks as they copy.
+    state['window'] = {'window': 2, 'max_lookback': 0, 'declared': _MutatingStrSeq([], 1, mutate_open)}
     with pytest.raises(ValueError, match='"open" holds other bars than the forming period'):
         volas_rs._unpickle(state)
 
@@ -463,7 +363,7 @@ def test_time_frame_toctou_window_declared_mutation_rejected(mutate_open):
 
 
 def test_time_frame_toctou_open_str_column_mutation_rejected():
-    # Phase-1 mutation during open's str-column scan changes open_ts before admit_open_timestamps.
+    # Phase-1 mutation after the open string column is scanned precedes timestamp validation.
     main_ts = np.array([0, HOUR_NS], dtype=np.int64)
     open_ts = np.array([HOUR_NS, HOUR_NS + 1], dtype=np.int64)
 
@@ -471,73 +371,38 @@ def test_time_frame_toctou_open_str_column_mutation_rejected():
         open_ts[0] = 2 * DAY_NS
         open_ts[1] = 2 * DAY_NS + 1
 
-    state = {
-        'format': 5, 'volas': volas.__version__, 'type': 'DataFrame',
-        'names': ['s', 'close'],
-        'index': {'kind': 'datetime', 'name': None, 'labels': main_ts, 'tz': 'UTC'},
-        'columns': [
-            ('str', ['a', 'b'], None),
-            ('float64', np.array([10.0, 20.0]), None),
-        ],
-        'origin': 0, 'stale_by_write': False, 'lead_rows': 0, 'lead': [], 'computed': [],
-        'time_frame': {
-            **_hourly_time_frame_state(),
-            'open': {
-                'names': ['s', 'close'],
-                'index': {'kind': 'datetime', 'name': None, 'labels': open_ts, 'tz': 'UTC'},
-                'columns': [
-                    ('str', _MutatingStrSeq(['b', 'b'], 1, mutate_open), None),
-                    ('float64', np.array([20.0, 21.0]), None),
-                ],
-            },
-        },
-        'window': None,
-    }
+    state = _hourly_string_frame_state(main_ts, open_ts)
+    opened = state['time_frame']['open']
+    columns = opened['columns']
+    opened['columns'] = _MutatingColumns(columns, mutate_open)
     with pytest.raises(ValueError, match='"open" holds other bars than the forming period'):
         volas_rs._unpickle(state)
 
-    # A pass-2 mutation on open's str column runs after open.index is already materialized,
-    # so the restored frame retains the validated forming-period timestamps.
+    # The current string record rejects callbacks in its payload. The restored
+    # index also retains the validated timestamps when the input is later mutated.
     open_ts2 = np.array([HOUR_NS, HOUR_NS + 1], dtype=np.int64)
 
     def mutate_open2():
         open_ts2[0] = 2 * DAY_NS
         open_ts2[1] = 2 * DAY_NS + 1
 
-    state2 = {
-        **state,
-        'time_frame': {
-            **state['time_frame'],
-            'open': {
-                **state['time_frame']['open'],
-                'index': {'kind': 'datetime', 'name': None, 'labels': open_ts2, 'tz': 'UTC'},
-                'columns': [
-                    ('str', _MutatingStrSeq(['b', 'b'], 2, mutate_open2), None),
-                    ('float64', np.array([20.0, 21.0]), None),
-                ],
-            },
-        },
-    }
+    state2 = _hourly_string_frame_state(main_ts, open_ts2)
+    opened2 = state2['time_frame']['open']
+    opened2['columns'] = [('str', _MutatingStrSeq(['b', 'b'], 2, mutate_open2), None), columns[1]]
+    with pytest.raises(TypeError, match='list'):
+        volas_rs._unpickle(state2)
+    assert open_ts2.tolist() == [HOUR_NS, HOUR_NS + 1]
+    opened2['columns'] = columns
     restored = volas_rs._unpickle(state2)
+    mutate_open2()
     _, (st_after,) = restored.__reduce__()
     assert st_after['time_frame']['open']['index']['labels'].tolist() == [HOUR_NS, HOUR_NS + 1]
 
-    # Resizing open_ts during open's Phase-1 column scan is caught by admit_open_timestamps.
+    # Resizing after the open string scan is caught before open timestamps are read.
     open_ts3 = np.array([HOUR_NS, HOUR_NS + 1], dtype=np.int64)
-    state3 = {
-        **state,
-        'time_frame': {
-            **state['time_frame'],
-            'open': {
-                **state['time_frame']['open'],
-                'index': {'kind': 'datetime', 'name': None, 'labels': open_ts3, 'tz': 'UTC'},
-                'columns': [
-                    ('str', _MutatingStrSeq(['b', 'b'], 1, lambda: open_ts3.resize(1, refcheck=False)), None),
-                    ('float64', np.array([20.0, 21.0]), None),
-                ],
-            },
-        },
-    }
+    state3 = _hourly_string_frame_state(main_ts, open_ts3)
+    opened3 = state3['time_frame']['open']
+    opened3['columns'] = _MutatingColumns(columns, lambda: open_ts3.resize(1, refcheck=False))
     with pytest.raises(ValueError, match='state mutated while unpickling'):
         volas_rs._unpickle(state3)
 
@@ -570,22 +435,14 @@ else:
         'unpickle_int64_index': """
 arr = np.ones(15_000_000, dtype=np.int64)
 arr[0] = 2
-st = {
-    'format': 5, 'volas': volas.__version__, 'type': 'DataFrame', 'names': [],
-    'index': {'kind': 'int64', 'name': None, 'labels': arr},
-    'columns': [], 'origin': 0, 'stale_by_write': False,
-    'lead_rows': 0, 'lead': [], 'computed': [], 'time_frame': None, 'window': None,
-}
+st = dataframe_state()
+st['index'] = {'kind': 'int64', 'name': None, 'labels': arr}
 run_expect(st, ValueError, 'duplicate labels')
 """,
         'unpickle_strided_int64_index': """
 arr = np.broadcast_to(np.array([1], dtype=np.int64), (25_000_000,))
-st = {
-    'format': 5, 'volas': volas.__version__, 'type': 'DataFrame', 'names': [],
-    'index': {'kind': 'int64', 'name': None, 'labels': arr},
-    'columns': [], 'origin': 0, 'stale_by_write': False,
-    'lead_rows': 0, 'lead': [], 'computed': [], 'time_frame': None, 'window': None,
-}
+st = dataframe_state()
+st['index'] = {'kind': 'int64', 'name': None, 'labels': arr}
 run_expect(st, ValueError, 'duplicate labels')
 """,
     }
@@ -617,12 +474,8 @@ class RepeatingStrSeq(collections.abc.Sequence):
             raise IndexError(i)
         return tokens[i % 3]
 
-st = {
-    'format': 5, 'volas': volas.__version__, 'type': 'DataFrame', 'names': [],
-    'index': {'kind': 'str', 'name': None, 'labels': RepeatingStrSeq()},
-    'columns': [], 'origin': 0, 'stale_by_write': False,
-    'lead_rows': 0, 'lead': [], 'computed': [], 'time_frame': None, 'window': None,
-}
+st = dataframe_state()
+st['index'] = {'kind': 'str', 'name': None, 'labels': RepeatingStrSeq()}
 run_expect(st, MemoryError, 'physical memory')
 """
     rc, stdout, stderr, peak, killed = _run_under_rss_cap(CHILD_PRELUDE + script, cap_mib=220)
@@ -649,15 +502,21 @@ def test_valid_lost_empty_tf_and_non_regular_indexes_round_trip():
     df = volas.DataFrame({'close': [1.0, 2.0, 3.0]})
     df['ema:2']
     st = dict(df.__reduce__()[1][0])
-    for kind in ('column', 'dtype', 'shape', 'index', 'key', 'value', 'overflow', 'memory', 'parse'):
-        c0 = dict(st['computed'][0], checkpoint=None, lost=(kind, f'lost-{kind}'))
+    kinds = ('column', 'dtype', 'shape', 'index', 'key', 'value', 'overflow', 'memory', 'parse')
+    errors = [(kind, f'lost-{kind}') for kind in kinds]
+    errors.append(('safe_rescale_not_applicable', ''))
+    for error in errors:
+        c0 = dict(st['computed'][0], checkpoint=None, lost=error)
         restored_lost = volas_rs._unpickle({**st, 'computed': [c0]})
         assert restored_lost.equals(df)
         _, (st2,) = restored_lost.__reduce__()
-        assert st2['computed'][0]['lost'] == (kind, f'lost-{kind}')
+        assert st2['computed'][0]['lost'] == error
 
     bad_lost = dict(st['computed'][0], checkpoint=None, lost=('bogus', 'nope'))
     with pytest.raises(ValueError, match='error kind'):
+        volas_rs._unpickle({**st, 'computed': [bad_lost]})
+    bad_lost = dict(st['computed'][0], checkpoint=None, lost=('safe_rescale_not_applicable', 'extra'))
+    with pytest.raises(ValueError, match='safe_rescale_not_applicable must have an empty message'):
         volas_rs._unpickle({**st, 'computed': [bad_lost]})
 
     # Empty int64 index round-trips cleanly via zero-copy scan_order.
@@ -669,15 +528,15 @@ def test_valid_lost_empty_tf_and_non_regular_indexes_round_trip():
     df_chain['ema:2 - ema:3']
     st_chain = dict(df_chain.__reduce__()[1][0])
     cc = dict(st_chain['computed'][0])
-    at, words = cc['state']
-    cc['state'] = (at, words.astype('>f8'))
-    cc['state_before_last'] = cc['state_before_last'].astype('>f8')
+    for field in ('state', 'state_before_last'):
+        endpoint = cc[field]
+        cc[field] = dict(endpoint, words=endpoint['words'].astype('>f8'))
     assert volas_rs._unpickle({**st_chain, 'computed': [cc]}).equals(df_chain)
 
     for idx_labels in ([1, 2, 3], [3, 2, 1], [2, 0, 1]):
         df_i = volas.DataFrame({'x': [10.0, 20.0, 30.0]}, index=idx_labels)
         st_i = dict(df_i.__reduce__()[1][0])
-        st_i['index'] = {**st_i['index'], 'labels': st_i['index']['labels'].astype('>i8')}
+        st_i['index'] = {'kind': 'int64', 'name': None, 'labels': np.array(idx_labels, dtype='>i8')}
         assert volas_rs._unpickle(st_i).equals(df_i)
 
     for str_labels in (['a', 'b', 'c'], ['c', 'b', 'a'], ['b', 'a', 'c']):

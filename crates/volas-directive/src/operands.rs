@@ -7,9 +7,19 @@ use volas_core::materialization::AdmittedWorkspace;
 use volas_core::{Column, DataFrame, IndicatorOptions, Result, VolasError};
 
 use crate::exec::{evaluate_node, operand, require_numeric};
-use crate::types::{BoundNode, Node};
+use crate::types::{BoundNode, Node, Number};
 
 pub(crate) const SLOTS: usize = 8;
+
+/// Earlier slot with the same typed literal, including the sign of float zero.
+pub(crate) fn repeated_literal(series: &[BoundNode], slot: usize) -> Option<usize> {
+    let Some(Node::Scalar(value)) = series.get(slot) else { return None; };
+    series[..slot].iter().position(|node| match (value, node) {
+        (Number::Int(a), Node::Scalar(Number::Int(b))) => a == b,
+        (Number::Float(a), Node::Scalar(Number::Float(b))) => a.to_bits() == b.to_bits(),
+        _ => false,
+    })
+}
 
 /// A read-only frame and the chain outputs available for the same rows. Slicing
 /// the data keeps slot coordinates relative to the original output columns.
@@ -19,6 +29,7 @@ pub(crate) struct Frame<'a> {
     proof: &'a DataFrame,
     slots: &'a [Column],
     offset: usize,
+    chain_stage: bool,
     storage: Option<&'a AdmittedWorkspace>,
     resident: u128,
     options: IndicatorOptions,
@@ -40,12 +51,12 @@ impl std::ops::Deref for Frame<'_> {
 
 impl<'a> Frame<'a> {
     pub(crate) fn with_slots(data: &'a DataFrame, slots: &'a [Column]) -> Self {
-        Self { data, proof: data, slots, offset: 0, storage: None, resident: 0, options: IndicatorOptions::default() }
+        Self { data, proof: data, slots, offset: 0, chain_stage: false, storage: None, resident: 0, options: IndicatorOptions::default() }
     }
 
     pub(crate) fn with_storage<'b>(self, storage: Option<&'b AdmittedWorkspace>) -> Frame<'b>
     where 'a: 'b {
-        Frame { data: self.data, proof: self.proof, slots: self.slots, offset: self.offset, storage, resident: 0, options: self.options }
+        Frame { data: self.data, proof: self.proof, slots: self.slots, offset: self.offset, chain_stage: self.chain_stage, storage, resident: 0, options: self.options }
     }
 
     pub(crate) fn inherit_storage<'b>(self, source: Frame<'b>) -> Frame<'b>
@@ -112,8 +123,15 @@ impl<'a> Frame<'a> {
     where
         'a: 'b,
     {
-        Frame { data, proof: self.proof, slots: self.slots, offset: self.offset + (data.origin() - self.data.origin()), storage: self.storage, resident: self.resident, options: self.options }
+        Frame { data, proof: self.proof, slots: self.slots, offset: self.offset + (data.origin() - self.data.origin()), chain_stage: self.chain_stage, storage: self.storage, resident: self.resident, options: self.options }
     }
+
+    pub(crate) fn in_chain(mut self) -> Self {
+        self.chain_stage = true;
+        self
+    }
+
+    pub(crate) fn is_chain_stage(self) -> bool { self.chain_stage }
 
     pub(crate) fn slot(self, slot: usize) -> (&'a Column, usize) {
         (&self.slots[slot], self.offset)
@@ -195,35 +213,41 @@ impl<'a> Operands<'a> {
     }
 
     pub(crate) fn column_in(&self, slot: usize, default: &str, resident: u128) -> Result<Cow<'_, Column>> {
-        let budgeted = self.df.with_resident(resident);
-        let (input, start, end) = match operand(self.series, slot) {
-            Some(Node::Data(name)) => (self.df.column(name)?, self.start, self.end),
-            Some(Node::Name(name)) if self.df.has_column(name) => (self.df.column(name)?, self.start, self.end),
+        let (input, start) = self.input_in(slot, default, resident)?;
+        let end = start + self.len();
+        if start == 0 && end == input.len() {
+            return Ok(input);
+        }
+        if let Some(workspace) = self.df.with_resident(resident).storage() {
+            workspace.check(self.len(), input.slice_bytes(start, end))?;
+        }
+        input.slice(start, end).map(Cow::Owned)
+    }
+
+    /// Resolve a typed operand and the first row of its requested range.
+    pub(crate) fn input_in(&self, slot: usize, default: &str, resident: u128) -> Result<(Cow<'_, Column>, usize)> {
+        let (input, start) = match operand(self.series, slot) {
+            Some(Node::Data(name)) => (self.df.column(name)?, self.start),
+            Some(Node::Name(name)) if self.df.has_column(name) => (self.df.column(name)?, self.start),
             Some(Node::Command(cmd)) if let Some(slot) = cmd.args.slot => {
                 let (column, offset) = self.df.slot(slot);
-                (column, offset + self.start, offset + self.end)
+                (column, offset + self.start)
             }
             Some(node) => {
-                let column = evaluate_node(self.operand_frame(budgeted)?, node)?;
+                let column = evaluate_node(self.operand_frame(self.df.with_resident(resident))?, node)?;
                 require_numeric(&column)?;
                 self.fit(slot, column.len(), self.len())?;
-                return Ok(Cow::Owned(column));
+                return Ok((Cow::Owned(column), 0));
             }
             None if default.is_empty() => {
                 return Err(VolasError::Value(format!("series argument #{slot} is required")));
             }
-            None => (self.df.column(default)?, self.start, self.end),
+            None => (self.df.column(default)?, self.start),
         };
         require_numeric(input)?;
-        if end > input.len() {
+        if start.checked_add(self.len()).is_none_or(|end| end > input.len()) {
             return Err(VolasError::Shape(format!("series argument #{slot} does not cover the requested rows")));
         }
-        if start == 0 && end == input.len() {
-            return Ok(Cow::Borrowed(input));
-        }
-        if let Some(workspace) = budgeted.storage() {
-            workspace.check(self.len(), input.slice_bytes(start, end))?;
-        }
-        input.slice(start, end).map(Cow::Owned)
+        Ok((Cow::Borrowed(input), start))
     }
 }

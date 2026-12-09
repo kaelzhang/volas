@@ -1,4 +1,4 @@
-use volas_compute::indicators::atr;
+use volas_compute::raw::indicators::atr;
 
 #[test]
 fn wilder_decay_does_not_freeze_at_two_subnormal_units() {
@@ -12,7 +12,7 @@ fn wilder_decay_does_not_freeze_at_two_subnormal_units() {
 
 #[test]
 fn underflowing_wilder_seed_is_multiplied_before_rounding() {
-    use volas_compute::indicators::keltner_band;
+    use volas_compute::raw::indicators::keltner_band;
 
     let base = f64::MIN_POSITIVE;
     let close = [base; 6];
@@ -25,7 +25,7 @@ fn underflowing_wilder_seed_is_multiplied_before_rounding() {
 
 #[test]
 fn supertrend_reverses_after_the_subnormal_band_decays() {
-    use volas_compute::indicators::supertrend;
+    use volas_compute::raw::indicators::supertrend;
 
     let base = f64::MIN_POSITIVE;
     let mut close = [base; 31];
@@ -37,7 +37,7 @@ fn supertrend_reverses_after_the_subnormal_band_decays() {
 
 #[test]
 fn kama_inexact_compensation_does_not_block_return_to_price_units() {
-    use volas_compute::indicators::MaStage;
+    use volas_compute::raw::indicators::MaStage;
     let stage = MaStage::new(5, 6).unwrap();
     let data = [1.0, 0.0, 2.0_f64.powi(-60), 0.0, 2.0_f64.powi(-120), 0.0];
     let state = stage.state(data.len(), 0, |i| data[i]).unwrap();
@@ -47,7 +47,7 @@ fn kama_inexact_compensation_does_not_block_return_to_price_units() {
 
 #[test]
 fn lowering_kama_marks_a_lost_compensation_word_inexact() {
-    use volas_compute::indicators::MaStage;
+    use volas_compute::raw::indicators::MaStage;
     let stage = MaStage::new(2, 6).unwrap();
     let data = [1.0, 0.0, f64::from_bits(1)];
     let state = stage.state(data.len(), 0, |i| data[i]).unwrap();
@@ -58,7 +58,7 @@ fn lowering_kama_marks_a_lost_compensation_word_inexact() {
 
 #[test]
 fn mama_magnitude_includes_its_lowered_prices() {
-    use volas_compute::indicators::MaStage;
+    use volas_compute::raw::indicators::MaStage;
     let stage = MaStage::new(4, 7).unwrap();
     let data = [f64::MAX / 4.0; 34];
     let mut state = stage.state(data.len(), 0, |i| data[i]).unwrap();
@@ -70,7 +70,7 @@ fn mama_magnitude_includes_its_lowered_prices() {
 
 #[test]
 fn wide_kama_seed_keeps_its_prior_and_skips_missing_inputs() {
-    use volas_compute::indicators::MaStage;
+    use volas_compute::raw::indicators::MaStage;
     use volas_numeric::wide::Wide;
 
     let stage = MaStage::new(2, 6).unwrap();
@@ -100,7 +100,7 @@ fn wide_kama_seed_keeps_its_prior_and_skips_missing_inputs() {
 
 #[test]
 fn wide_kama_releases_its_scale_when_the_average_returns_below_headroom() {
-    use volas_compute::indicators::MaStage;
+    use volas_compute::raw::indicators::MaStage;
     use volas_numeric::wide::Wide;
 
     let stage = MaStage::new(2, 6).unwrap();
@@ -126,7 +126,7 @@ fn wide_kama_releases_its_scale_when_the_average_returns_below_headroom() {
 
 #[test]
 fn period_one_keeps_a_tiny_range_for_the_keltner_multiplier() {
-    use volas_compute::indicators::keltner_band;
+    use volas_compute::raw::indicators::keltner_band;
     let close = [f64::MIN_POSITIVE; 2];
     let high = [close[0], f64::from_bits(close[1].to_bits() + 1)];
     let expected = f64::from_bits(1) * 1e300;
@@ -135,7 +135,7 @@ fn period_one_keeps_a_tiny_range_for_the_keltner_multiplier() {
 
 #[test]
 fn wide_kama_can_seed_from_a_finite_prior_after_an_overflowing_window_start() {
-    use volas_compute::indicators::MaStage;
+    use volas_compute::raw::indicators::MaStage;
     use volas_numeric::wide::Wide;
 
     let stage = MaStage::new(2, 6).unwrap();
@@ -166,7 +166,7 @@ fn wide_kama_can_seed_from_a_finite_prior_after_an_overflowing_window_start() {
 
 #[test]
 fn gain_and_loss_return_to_price_units_once_both_averages_fit() {
-    use volas_compute::indicators::{rsi, rsi_final_state};
+    use volas_compute::raw::indicators::{rsi, rsi_final_state};
 
     let q = f64::from_bits(1);
     let move_ = 2.0_f64.powi(-1019);
@@ -179,7 +179,7 @@ fn gain_and_loss_return_to_price_units_once_both_averages_fit() {
 
 #[test]
 fn stoch_momentum_returns_to_price_units_after_the_oversized_range_decays() {
-    use volas_compute::indicators::stoch_momentum_final_state;
+    use volas_compute::raw::indicators::stoch_momentum_final_state;
 
     let mut high = [1.0; 14];
     let mut low = [-1.0; 14];
@@ -193,7 +193,7 @@ fn stoch_momentum_returns_to_price_units_after_the_oversized_range_decays() {
 
 #[test]
 fn finite_range_overflow_replays_only_the_rest_of_the_wilder_span() {
-    use volas_compute::indicators::{atr_final_state, atr_resume, kcw_final_state, kcw_resume};
+    use volas_compute::raw::indicators::{atr_final_state, atr_resume, kcw_final_state, kcw_resume};
 
     let range = 2.0_f64.powi(1022);
     let close = [1.0; 6];

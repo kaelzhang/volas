@@ -13,13 +13,14 @@ pub(super) fn evaluate(
     slots: &impl Fn(usize, usize) -> Option<Option<f64>>,
 ) -> Result<Option<Value>> {
     let eval = |n, r| evaluate(df, n, r, slots);
+    let at_row = |error| super::recurrence::row_error(error, df.origin() + row);
     Ok(Some(match node {
         Node::Scalar(Number::Int(i)) => Value::Int(*i),
         Node::Scalar(Number::Float(f)) => Value::Float(*f),
         Node::Data(n) | Node::Name(n) => Value::from_scalar(continued!(column(df, n, row))),
         Node::Unary { op, operand } => {
             let v = continued!(eval(operand, row)?);
-            element::unary(*op, v)?
+            element::unary(*op, v).map_err(at_row)?
         }
         Node::Binary { left, op, right } => {
             let a = continued!(eval(left, row)?);
@@ -27,7 +28,7 @@ pub(super) fn evaluate(
             let previous = if matches!(op, Op::Cross | Op::CrossUp | Op::CrossDown) && row > 0 {
                 Some((continued!(eval(left, row - 1)?), continued!(eval(right, row - 1)?)))
             } else { None };
-            element::binary(*op, a, b, previous)?
+            element::binary(*op, a, b, previous).map_err(at_row)?
         }
         // Pure window commands without a continuation still use their published full
         // evaluator on a bounded window. Their stateful operands are handled by the plan.

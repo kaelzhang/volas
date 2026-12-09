@@ -1,7 +1,7 @@
 use volas_core::{Column, DataFrame};
 use volas_directive::{
     bind_command,
-    exec::{capture_states, execute_for_cache, execute_resume, execute_resume_step, ResumeScratch},
+    exec::{capture, capture_states, execute_for_cache, execute_resume},
     execute,
     types::{Command, Cst, Node, Op},
     Ast,
@@ -64,8 +64,8 @@ fn first_cache_reads_physical_columns_with_colliding_names() {
 fn vector_resume_reads_physical_columns_with_colliding_names() {
     for slot in [0, 1, 2] {
         let (frame, node) = fixture(slot);
-        let (_, state, _, _) = execute_for_cache(&frame.slice_data(0, 28).unwrap(), &node, Default::default()).unwrap();
-        let (actual, _) = execute_resume(&frame, &node, &state.unwrap(), 28, 32, 0).unwrap().unwrap();
+        let point = capture(&frame, &node, 28, Default::default()).unwrap().unwrap();
+        let (actual, _) = execute_resume(&frame, &node, &point, 28..32, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
         let expected = execute(&frame, &node, Default::default()).unwrap();
         for (actual, expected) in actual
             .as_f64()
@@ -87,17 +87,13 @@ fn scalar_resume_reads_physical_columns_with_colliding_names() {
         let (captured, _) = capture_states(&head, &node, Default::default()).unwrap();
         let expected = execute(&frame, &node, Default::default()).unwrap();
         for state in [cached.unwrap(), captured.unwrap()] {
-            let actual = execute_resume_step(
-                &frame,
-                &node,
-                &state,
-                (31, 0),
-                &mut state.clone(),
-                &mut ResumeScratch::default(),
-            )
-            .unwrap();
+            let prior = capture(&frame, &node, 31, Default::default()).unwrap().unwrap();
+            let point = volas_core::Checkpoint::with_state(prior.binding().clone(), state.to_vec().try_into().unwrap()).unwrap();
+            let (actual, _) = execute_resume(&frame, &node, &point, 31..32, 0, Default::default(),
+                &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
+            assert!(actual.is_valid(0));
             assert_eq!(
-                actual.to_bits(),
+                actual.get_f64(0).to_bits(),
                 expected.as_f64().unwrap()[31].to_bits(),
                 "slot {slot}"
             );

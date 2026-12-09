@@ -6,11 +6,15 @@ use super::{Clock, Math, Reduction, Result, Sample, WindowKind, WindowSpec, Word
 
 impl WindowKind {
     pub(super) fn has_extrema_pair(self) -> bool {
-        matches!(self, Self::Extrema | Self::PartialExtrema)
+        matches!(self, Self::Extrema | Self::PartialExtrema | Self::ScalarExtrema)
     }
 
     pub(super) fn has_extrema_queue(self) -> bool {
         self.has_extrema_pair() || self.extreme_minimum().is_some()
+    }
+
+    pub(super) fn indexed_extrema(self) -> bool {
+        matches!(self, Self::ScalarExtrema)
     }
 
     pub(super) fn extreme_minimum(self) -> Option<bool> {
@@ -25,6 +29,7 @@ impl WindowKind {
 
 pub(super) enum QueueWords<'a, 'ring> {
     Slice(&'a mut [f64]),
+    Growing(&'a mut Vec<f64>),
     Ring { ring: &'a mut RingStep<'ring>, node: usize, offset: usize },
 }
 
@@ -32,6 +37,7 @@ impl QueueWords<'_, '_> {
     pub(super) fn read(&self, word: usize) -> f64 {
         match self {
             Self::Slice(words) => words[word],
+            Self::Growing(words) => words[word],
             Self::Ring { ring, node, offset } => ring.kernel_word(*node, *offset + word)
                 .expect("validated extrema kernel layout and staged row"),
         }
@@ -43,31 +49,69 @@ impl QueueWords<'_, '_> {
                 words[word] = value;
                 Ok(())
             }
+            Self::Growing(words) => {
+                // The queue can reach one new physical slot at a time.
+                if word == words.len() {
+                    debug_assert!(word < words.capacity());
+                    words.push(value);
+                } else {
+                    words[word] = value;
+                }
+                Ok(())
+            }
             Self::Ring { ring, node, offset } => ring.set_kernel_word(*node, *offset + word, value),
         }
     }
 
-    fn write_slot(&mut self, at: usize, row: f64, value: f64) -> Result<()> {
+    fn write_slot(&mut self, width: usize, at: usize, row: f64, value: f64) -> Result<()> {
         self.write(at, row)?;
-        self.write(at + 1, value)
+        if width == 2 { self.write(at + 1, value)?; }
+        Ok(())
     }
 
     pub(super) fn advance(&mut self, period: usize, minimum: bool, first: usize, row: usize, value: Option<f64>) -> Result<()> {
+        self.advance_entries(2, period, minimum, first, row, value, |queue, at| queue.read(at + 1))
+    }
+
+    pub(super) fn advance_indexed(&mut self, period: usize, minimum: bool, first: usize, row: usize,
+        value: Option<f64>, read: impl Fn(&Self, usize) -> f64,
+    ) -> Result<()> {
+        self.advance_entries(1, period, minimum, first, row, value, |queue, at| read(queue, queue.read(at) as usize))
+    }
+
+    pub(super) fn replace_single_index(&mut self, row: usize) {
+        debug_assert_eq!(self.read(1), 1.0);
+        self.write(2 + self.read(0) as usize, row as f64).expect("owned scalar queue");
+    }
+
+    pub(super) fn prior_scalar(&self, back: usize) -> f64 {
+        self.prior_slot(back).expect("the queue points to a retained scalar")
+    }
+
+    pub(super) fn prior_slot(&self, back: usize) -> Option<f64> {
+        let Self::Ring { ring, node, .. } = self else { unreachable!("borrowed scalar queue"); };
+        ring.prior_value(*node, 0, back).expect("the queue points to a retained row")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn advance_entries(&mut self, width: usize, period: usize, minimum: bool, first: usize,
+        row: usize, value: Option<f64>, read: impl Fn(&Self, usize) -> f64,
+    ) -> Result<()> {
         let mut head = self.read(0) as usize;
         let mut len = self.read(1) as usize;
-        while len != 0 && (self.read(index(period, head, 0)) as usize) < first {
-            self.write_slot(index(period, head, 0), 0.0, 0.0)?;
+        while len != 0 && (self.read(index(width, period, head, 0)) as usize) < first {
+            self.write_slot(width, index(width, period, head, 0), 0.0, 0.0)?;
             head = (head + 1) % period;
             len -= 1;
         }
         if let Some(value) = value.filter(|x| !x.is_nan()) {
             while len != 0 {
-                let at = index(period, head, len - 1);
-                if !better(value, self.read(at + 1), minimum) { break; }
-                self.write_slot(at, 0.0, 0.0)?;
+                let at = index(width, period, head, len - 1);
+                if !better(value, read(self, at), minimum) { break; }
+                self.write_slot(width, at, 0.0, 0.0)?;
                 len -= 1;
             }
-            self.write_slot(index(period, head, len), row as f64, value)?;
+            self.write_slot(width, index(width, period, head, len), row as f64, value)?;
             len += 1;
         }
         self.write(0, head as f64)?;
@@ -75,12 +119,14 @@ impl QueueWords<'_, '_> {
     }
 }
 
-pub(super) fn words(period: usize) -> usize {
-    period.saturating_mul(2).saturating_add(2)
+pub(super) fn words(period: usize, indexed: bool) -> usize {
+    period.saturating_mul(entry_width(indexed)).saturating_add(2)
 }
 
-fn index(period: usize, head: usize, offset: usize) -> usize {
-    2 + 2 * ((head + offset) % period)
+fn entry_width(indexed: bool) -> usize { if indexed { 1 } else { 2 } }
+
+fn index(width: usize, period: usize, head: usize, offset: usize) -> usize {
+    2 + width * ((head + offset) % period)
 }
 
 fn better(incoming: f64, previous: f64, minimum: bool) -> bool {
@@ -95,16 +141,18 @@ pub(super) fn project(
     if math.nans != 0 { return Some(f64::NAN); }
     let field = if matches!(spec.kind, WindowKind::ExtremeIndex(_)) { 2 } else { 3 };
     debug_assert!(word(1) > 0.0);
-    Some(word(field + 2 * word(0) as usize))
+    let value = word(field + 2 * word(0) as usize);
+    Some(if field == 2 { value } else { crate::raw::kernels::canonical_zero(value) })
 }
 
 pub(super) fn inspect(
-    words: Words<'_>, period: usize, minimum: bool, count: usize, slot: usize, get: impl Fn(usize) -> Sample,
+    words: Words<'_>, period: usize, minimum: bool, count: usize, slot: usize,
+    get: impl Fn(usize) -> Sample,
 ) -> bool {
-    let Some(head) = read_position(words.get(0)).filter(|&head| head < period) else { return false; };
+    let Some(head) = read_position(words.get(0)).filter(|&head| head < period.max(1)) else { return false; };
     let Some(mut len) = read_position(words.get(1)).filter(|&len| len <= count) else { return false; };
     for offset in len..period {
-        if !words.sub(index(period, head, offset), 2).is_zero() { return false; }
+        if !words.sub(index(2, period, head, offset), 2).is_zero() { return false; }
     }
     let mut best = None;
     for i in (0..count).rev() {
@@ -112,7 +160,7 @@ pub(super) fn inspect(
         let Some(value) = sample.values[slot].filter(|x| !x.is_nan()) else { continue; };
         if best.is_some_and(|old| better(old, value, minimum)) { continue; }
         let Some(last) = len.checked_sub(1) else { return false; };
-        let at = index(period, head, last);
+        let at = index(2, period, head, last);
         if read_position(words.get(at)) != Some(sample.row) || words.get(at + 1).to_bits() != value.to_bits() {
             return false;
         }
@@ -134,7 +182,7 @@ pub(super) fn project_pair(
     } else {
         spec.period
     };
-    if newest.values[..2].iter().any(Option::is_none) || math.gaps != 0
+    if newest.values[..spec.slots].iter().any(Option::is_none) || math.gaps != 0
         || (!partial && math.len != spec.period)
         || (clock == Clock::Positions && (math.len != required || newest.row - first != required - 1))
     {
@@ -153,13 +201,22 @@ pub(super) fn front(word: impl Fn(usize) -> f64) -> f64 {
     word(3 + 2 * word(0) as usize)
 }
 
-pub(super) fn preview_front(words: &[f64], period: usize, first: usize, incoming: f64, minimum: bool) -> f64 {
+pub(super) fn indexed_front(word: impl Fn(usize) -> f64) -> usize {
+    debug_assert!(word(1) > 0.0);
+    word(2 + word(0) as usize) as usize
+}
+
+pub(super) fn preview_front(words: &[f64], period: usize, first: usize, incoming: f64, minimum: bool,
+    indexed_value: Option<impl Fn(usize) -> f64>,
+) -> f64 {
+    let width = entry_width(indexed_value.is_some());
     let head = words[0] as usize;
     let len = words[1] as usize;
     for offset in 0..len {
-        let at = index(period, head, offset);
-        if words[at] as usize >= first {
-            let old = words[at + 1];
+        let at = index(width, period, head, offset);
+        let position = words[at] as usize;
+        if position >= first {
+            let old = indexed_value.as_ref().map_or_else(|| words[at + 1], |value| value(position));
             return if better(incoming, old, minimum) { incoming } else { old };
         }
     }

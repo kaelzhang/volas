@@ -16,7 +16,7 @@ use arrow_data::ArrayData;
 use arrow_schema::{ArrowError, DataType, Field, Schema, TimeUnit};
 use volas_core::{
     AdmittedPlan, Buffer, BufferKind, Column, ColumnIdentity, ColumnView, DType, Lifetime,
-    MaterializationPlan, MemoryBudget, PlanSlot, ShareKey, SharingMode, Tz, Validity,
+    MaterializationPlan, MemoryBudget, PlanSlot, ShareKey, SharingMode, StrBuffer, Tz, Validity,
 };
 
 use crate::{arrow_buffer_of, refused};
@@ -27,20 +27,20 @@ pub fn column_to_arrow(col: &Column) -> Result<ArrayRef, ArrowError> {
     export_column(col, |col, bitmap| bitmap.array(col))
 }
 
-/// C-Data export builds dense primitive arrays directly, saving the allocation of
-/// an ArrayRef when the caller only needs its ArrayData.
+/// C-Data export can move a stack array's buffers into ArrayData without an ArrayRef.
 pub(crate) fn column_to_data(col: &Column) -> Result<ArrayData, ArrowError> {
     export_column(col, |col, mut bitmap| match col.view() {
         ColumnView::F64(v, val) => Ok(PrimitiveArray::<Float64Type>::new(
             scalar(v),
-            bitmap.validity(v.len(), val)?,
+            bitmap.validity(val)?,
         )
         .into_data()),
         ColumnView::F32(v, val) => Ok(PrimitiveArray::<Float32Type>::new(
             scalar(v),
-            bitmap.validity(v.len(), val)?,
+            bitmap.validity(val)?,
         )
         .into_data()),
+        ColumnView::Str(v, val) => Ok(bitmap.text(v, val)?.into_data()),
         _ => Ok(bitmap.array(col)?.to_data()),
     })
 }
@@ -49,9 +49,9 @@ fn export_column<T>(
     col: &Column,
     build: impl FnOnce(&Column, ColumnExport<'_>) -> Result<T, ArrowError>,
 ) -> Result<T, ArrowError> {
-    let layout = BitmapLayout::of(col);
+    let layout = ColumnExportPlan::new(col);
     let (plan, slot) =
-        MaterializationPlan::single("Arrow export", col.len(), layout.kind(col.len()));
+        MaterializationPlan::single("Arrow export", col.len(), layout.kind());
     let mut admitted = plan
         .admit(&mut MemoryBudget::host_default())
         .map_err(refused)?;
@@ -78,7 +78,7 @@ struct ArrowExportPlan {
 
 struct UniqueColumn {
     first: usize,
-    layout: BitmapLayout,
+    layout: ColumnExportPlan,
     slot: PlanSlot,
 }
 
@@ -112,9 +112,9 @@ impl ArrowExportPlan {
             unique
                 .try_reserve(1)
                 .map_err(|err| ArrowError::MemoryError(err.to_string()))?;
-            let layout = BitmapLayout::of(col);
+            let layout = ColumnExportPlan::new(col);
             let slot = buffers.push(
-                layout.kind(col.len()),
+                layout.kind(),
                 SharingMode::Shared(ShareKey::Column(identity)),
                 Lifetime::Persistent,
             );
@@ -204,32 +204,49 @@ pub(crate) fn export_stream(
     )
 }
 
+/// The bitmap allocations required by a single Arrow column export.
 #[derive(Clone, Copy)]
-struct BitmapLayout {
+pub struct ColumnExportPlan {
+    len: usize,
     values: bool,
-    nulls: bool,
+    pack_nulls: bool,
 }
 
-impl BitmapLayout {
-    fn of(col: &Column) -> Self {
+impl ColumnExportPlan {
+    /// Inspect the source layout without reading column values.
+    pub fn new(col: &Column) -> Self {
+        let validity = col.validity();
         Self {
+            len: col.len(),
             values: col.dtype() == DType::Bool,
-            nulls: col.has_missing(),
+            pack_nulls: validity.has_nulls() && borrowed_validity(validity).is_none(),
         }
     }
 
-    fn kind(self, len: usize) -> BufferKind {
+    /// Bytes requested by each bitmap allocation, in build order.
+    pub fn bitmap_allocations(self) -> impl Iterator<Item = usize> {
+        [self.values, self.pack_nulls]
+            .into_iter()
+            .filter(move |&copy| copy && self.len != 0)
+            .map(move |_| self.words() * size_of::<u64>())
+    }
+
+    fn words(self) -> usize {
+        self.len.div_ceil(64)
+    }
+
+    fn kind(self) -> BufferKind {
         BufferKind::ArrowBitmaps {
-            len,
+            len: self.len,
             value_bitmap: self.values,
-            null_bitmap: self.nulls,
+            null_bitmap: self.pack_nulls,
         }
     }
 }
 
 struct ColumnExport<'a> {
     admitted: &'a mut AdmittedPlan,
-    layout: BitmapLayout,
+    layout: ColumnExportPlan,
     slot: PlanSlot,
 }
 
@@ -238,72 +255,64 @@ impl ColumnExport<'_> {
         Ok(match col.view() {
             ColumnView::F64(v, val) => Arc::new(PrimitiveArray::<Float64Type>::new(
                 scalar(v),
-                self.validity(v.len(), val)?,
+                self.validity(val)?,
             )),
             ColumnView::F32(v, val) => Arc::new(PrimitiveArray::<Float32Type>::new(
                 scalar(v),
-                self.validity(v.len(), val)?,
+                self.validity(val)?,
             )),
             ColumnView::I64(v, val) => Arc::new(PrimitiveArray::<Int64Type>::new(
                 scalar(v),
-                self.validity(v.len(), val)?,
+                self.validity(val)?,
             )),
             ColumnView::I32(v, val) => Arc::new(PrimitiveArray::<Int32Type>::new(
                 scalar(v),
-                self.validity(v.len(), val)?,
+                self.validity(val)?,
             )),
             ColumnView::Bool(v, val) => {
-                let bits = self.bitmap(v.len(), |i| val.is_valid(i) && v[i])?;
-                Arc::new(BooleanArray::new(bits, self.validity(v.len(), val)?))
+                let bits = self.bitmap(|i| val.is_valid(i) && v[i])?;
+                Arc::new(BooleanArray::new(bits, self.validity(val)?))
             }
-            ColumnView::Str(v, val) => {
-                let (offsets, data) = v.buffers();
-                let off = ScalarBuffer::new(arrow_buffer_of(offsets), 0, offsets.len());
-                let nulls = self.validity(v.len(), val)?;
-                // SAFETY: StrBuffer owns monotonic, in-bounds offsets and valid UTF-8.
-                let offsets = unsafe { OffsetBuffer::new_unchecked(off) };
-                Arc::new(unsafe {
-                    LargeStringArray::new_unchecked(offsets, arrow_buffer_of(data), nulls)
-                })
-            }
+            ColumnView::Str(v, val) => Arc::new(self.text(v, val)?),
             ColumnView::Datetime(v, val) => Arc::new(
                 PrimitiveArray::<TimestampNanosecondType>::new(
                     scalar(v),
-                    self.validity(v.len(), val)?,
+                    self.validity(val)?,
                 )
                 .with_timezone(Tz::DATETIME_COLUMN.name()),
             ),
         })
     }
 
-    fn validity(
-        &mut self,
-        len: usize,
-        validity: &Validity,
-    ) -> Result<Option<NullBuffer>, ArrowError> {
-        self.nulls(len, |i| validity.is_valid(i))
+    fn text(&mut self, values: &StrBuffer, validity: &Validity) -> Result<LargeStringArray, ArrowError> {
+        let (offsets, data) = values.buffers();
+        let offsets = ScalarBuffer::new(arrow_buffer_of(offsets), 0, offsets.len());
+        let nulls = self.validity(validity)?;
+        // SAFETY: StrBuffer owns monotonic, in-bounds offsets and valid UTF-8.
+        let offsets = unsafe { OffsetBuffer::new_unchecked(offsets) };
+        Ok(unsafe { LargeStringArray::new_unchecked(offsets, arrow_buffer_of(data), nulls) })
     }
 
-    fn nulls(
-        &mut self,
-        len: usize,
-        valid: impl FnMut(usize) -> bool,
-    ) -> Result<Option<NullBuffer>, ArrowError> {
-        if self.layout.nulls {
-            Ok(Some(NullBuffer::new(self.bitmap(len, valid)?)))
+    fn validity(&mut self, validity: &Validity) -> Result<Option<NullBuffer>, ArrowError> {
+        let bits = if self.layout.pack_nulls {
+            self.bitmap(|i| validity.is_valid(i))?
+        } else if let Some(words) = borrowed_validity(validity) {
+            BooleanBuffer::new(arrow_buffer_of(words), 0, self.layout.len)
         } else {
-            Ok(None)
-        }
+            return Ok(None);
+        };
+        // SAFETY: both layouts expose the same validity bits over this column.
+        Ok(Some(unsafe { NullBuffer::new_unchecked(bits, validity.null_count()) }))
     }
 
     fn bitmap(
         &mut self,
-        len: usize,
         mut bit: impl FnMut(usize) -> bool,
     ) -> Result<BooleanBuffer, ArrowError> {
+        let len = self.layout.len;
         let mut words = self
             .admitted
-            .alloc_vec(self.slot, len.div_ceil(64))
+            .alloc_vec(self.slot, self.layout.words())
             .map_err(refused)?;
         for start in (0..len).step_by(64) {
             let mut packed = 0u64;
@@ -313,6 +322,14 @@ impl ColumnExport<'_> {
             words.push(packed.to_le());
         }
         Ok(BooleanBuffer::new(ArrowBuffer::from_vec(words), 0, len))
+    }
+}
+
+fn borrowed_validity(validity: &Validity) -> Option<&Buffer<u64>> {
+    if cfg!(target_endian = "little") {
+        validity.contiguous_words()
+    } else {
+        None
     }
 }
 
@@ -346,7 +363,13 @@ mod tests {
 
     #[test]
     fn the_export_budget_admits_shared_bitmaps_once_and_refuses_distinct_bitmaps() {
-        let col = || Column::f64_with(vec![1.0, 0.0], Validity::from_valid_iter(2, [true, false]).unwrap()).unwrap();
+        // Appending leaves the last bitmap word separate, so export must pack it.
+        let col = || {
+            let mut col = Column::f64(vec![1.0]);
+            col.append(&Column::na_of(DType::F64, 1).unwrap()).unwrap();
+            assert!(col.validity().contiguous_words().is_none());
+            col
+        };
         let names = [String::from("first"), String::from("second")];
         let first = col();
         let shared = [first.clone(), first];
@@ -361,5 +384,24 @@ mod tests {
         let result = distinct_plan.build(&names, &distinct, 2, &mut budget);
         assert!(matches!(result, Err(ArrowError::MemoryError(_))));
         assert_eq!(budget.committed(), 0);
+    }
+
+    #[cfg(target_endian = "little")]
+    #[test]
+    fn export_borrows_the_whole_bitmap_across_append_and_drop() {
+        let valid = Validity::from_valid_iter(65, (0..65).map(|row| row != 2)).unwrap();
+        let mut col = Column::f64_with(vec![1.0; 65], valid).unwrap();
+        let words = col.validity().contiguous_words().unwrap().as_ptr();
+        assert_eq!(ColumnExportPlan::new(&col).bitmap_allocations().count(), 0);
+
+        let array = column_to_arrow(&col).unwrap();
+        assert_eq!(array.nulls().unwrap().inner().values().as_ptr(), words.cast());
+        col.append(&Column::na_of(DType::F64, 1).unwrap()).unwrap();
+        drop(col);
+
+        assert_eq!(array.len(), 65);
+        assert_eq!(array.null_count(), 1);
+        assert!(array.is_null(2));
+        assert!(array.is_valid(64));
     }
 }

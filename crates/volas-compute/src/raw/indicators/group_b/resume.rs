@@ -5,7 +5,7 @@
 
 use crate::guard::{ring_push, state_after, Slide};
 use crate::missing;
-use crate::raw::indicators::{read_wma_state, wma_initial, wma_row, FiniteComposition, WMA_STATE};
+use crate::raw::indicators::{read_wma_state, wma_initial, wma_row_in, FiniteComposition, WMA_STATE};
 use crate::raw::kernels::{self, SMA_STATE};
 use crate::window::scratch::QuotientRecovery;
 use volas_core::materialization::AdmittedWorkspace;
@@ -64,7 +64,10 @@ pub(super) fn wvad_plain<const WITHIN_BAND: bool>([o, h, l, c, v]: [f64; 5]) -> 
 
 #[inline]
 pub(super) fn wvad_term(open: &[f64], high: &[f64], low: &[f64], close: &[f64], volume: &[f64], i: usize) -> f64 {
-    let reads = [open[i], high[i], low[i], close[i], volume[i]];
+    wvad_term_at([open[i], high[i], low[i], close[i], volume[i]])
+}
+
+fn wvad_term_at(reads: [f64; 5]) -> f64 {
     let value = wvad_plain::<false>(reads);
     if value.is_finite() { missing::term(&reads, value) } else { wvad_wide(reads) }
 }
@@ -93,7 +96,11 @@ pub(super) fn vr_volumes<const COMPLETE: bool>(close: &[f64], volume: &[f64], i:
     if i == 0 {
         return [f64::NAN; 3];
     }
-    let (c, prev, v) = (close[i], close[i - 1], volume[i]);
+    vr_bar::<COMPLETE>(close[i], close[i - 1], volume[i])
+}
+
+#[inline]
+fn vr_bar<const COMPLETE: bool>(c: f64, prev: f64, v: f64) -> [f64; 3] {
     use std::hint::select_unpredictable;
     let (up, down) = (c > prev, c < prev);
     let split = [
@@ -138,17 +145,55 @@ pub(super) fn coppock_row<const COMPLETE: bool>(
     if w == 0 || row >= close.len() || state.len() != WMA_STATE || next.len() != WMA_STATE {
         return Ok(None);
     }
-    let [long, short] = lags;
-    let sum = |j: usize| {
-        crate::raw::indicators::momentum::unguarded_roc::<COMPLETE>(close, long, j)
-            + crate::raw::indicators::momentum::unguarded_roc::<COMPLETE>(close, short, j)
+    coppock_step_from(w, lags, row, state, next, workspace, live,
+        |lag, j| crate::raw::indicators::momentum::unguarded_roc::<COMPLETE>(close, lag, j),
+        || super::coppock_recover(close, w, lags, row, recovery, workspace, live),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn coppock_step_at(
+    close: impl Fn(usize) -> f64, w: usize, lags: [usize; 2], row: usize,
+    state: &[f64], next: &mut [f64], workspace: Option<&AdmittedWorkspace>, live: u128,
+) -> volas_core::Result<Option<f64>> {
+    coppock_step_from(w, lags, row, state, next, workspace, live, |lag, j| {
+        j.checked_sub(lag).map_or(f64::NAN, |prior| {
+            let [current, prior] = [close(j), close(prior)];
+            missing::term(&[current, prior], super::super::momentum::unguarded_roc_value(current, prior))
+        })
+    }, || {
+        // The exact quotient owner takes a contiguous source. Materialize only
+        // its current operand window, and only after the WMA detects recovery.
+        let span = w + lags[0].max(lags[1]);
+        let start = row + 1 - span;
+        let mut retained = match workspace {
+            Some(workspace) => workspace.alloc_vec(span, live)?,
+            None => volas_core::reserve_rows(span, "weighted change recovery")?,
+        };
+        retained.extend((start..=row).map(&close));
+        let live = live + retained.capacity() as u128 * size_of::<f64>() as u128;
+        super::coppock_recover(&retained, w, lags, span - 1, &mut None, workspace, live)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn coppock_step_from(
+    w: usize, lags: [usize; 2], row: usize, state: &[f64], next: &mut [f64],
+    workspace: Option<&AdmittedWorkspace>, live: u128,
+    roc: impl Fn(usize, usize) -> f64, recover: impl FnOnce() -> volas_core::Result<f64>,
+) -> volas_core::Result<Option<f64>> {
+    let sum = |j| {
+        let value = roc(lags[0], j) + roc(lags[1], j);
+        if value.is_finite() { value } else { f64::NAN }
     };
     let mut staged = [0.0; WMA_STATE];
-    let Some(value) = wma_row(w, row, &sum, state, &mut staged) else { return Ok(None); };
-    let first = long.max(short).saturating_add(w - 1);
-    let value = if value.is_finite() || row < first { value } else {
-        super::coppock_recover(close, w, lags, row, recovery, workspace, live)?
-    };
+    let budget = workspace.and_then(AdmittedWorkspace::remaining_bytes)
+        .map(|bytes| volas_numeric::SpillBudget::new(u128::from(bytes).saturating_sub(live)));
+    let value = wma_row_in(w, row, &sum, state, &mut staged, budget.as_ref())
+        .map_err(|_| volas_core::VolasError::Memory("weighted moving average recovery exceeds request capacity".into()))?;
+    let Some(value) = value else { return Ok(None); };
+    let first = lags[0].max(lags[1]).saturating_add(w - 1);
+    let value = if value.is_finite() || row < first { value } else { recover()? };
     next.copy_from_slice(&staged);
     Ok(Some(value))
 }
@@ -314,8 +359,14 @@ pub fn wvad_step(
     if row >= close.len() {
         return None;
     }
-    super::super::math_ops::sum_internal_row(n, row, |j| wvad_term(open, high, low, close, volume, j), state, next)
+    wvad_step_at(n, row, |j| [open[j], high[j], low[j], close[j], volume[j]], state, next)
 }
+}
+
+pub(crate) fn wvad_step_at(
+    period: usize, row: usize, bar: impl Fn(usize) -> [f64; 5], state: &[f64], next: &mut [f64],
+) -> Option<f64> {
+    super::super::math_ops::sum_internal_row(period, row, |j| wvad_term_at(bar(j)), state, next)
 }
 
 /// [`super::vr`]'s state after the rows: its three rolling sums'.
@@ -367,6 +418,47 @@ pub(super) fn vr_row[const COMPLETE: bool]::[COMPLETE](
     }
     let value = super::vr_of(means, n, row, close, volume, wide, workspace, live)?;
     next.copy_from_slice(&staged);
+    Ok(Some(value))
+}
+}
+
+volas_numeric::fma_dispatch! {
+/// Volume-ratio slide over retained observations, with recovery charged only when used.
+pub(crate) fn vr_step_at(
+    at: impl Fn(usize) -> [f64; 2], n: usize, row: usize, state: &[f64], next: &mut [f64],
+    workspace: &AdmittedWorkspace, resident: u128,
+) -> volas_core::Result<Option<f64>> {
+    use volas_numeric::wide::Wide;
+    use volas_numeric::window::SlidingWideSum;
+
+    let bar = |j: usize| {
+        if j == 0 { return [f64::NAN; 3]; }
+        let [close, volume] = at(j);
+        vr_bar::<false>(close, at(j - 1)[0], volume)
+    };
+    let mut means = [0.0; 3];
+    for (channel, (mean, destination)) in means.iter_mut().zip(next.chunks_exact_mut(SMA_STATE)).enumerate() {
+        let source = &state[channel * SMA_STATE..(channel + 1) * SMA_STATE];
+        let slide = Slide::<1>::from_state(source).expect("validated volume-ratio slide");
+        let Some(value) = slide.try_sma_internal_step(n, row, |j| bar(j)[channel],
+            destination, Some(workspace), resident)? else { return Ok(None); };
+        *mean = value;
+    }
+    if row < n { return Ok(None); }
+    let (num, den) = super::vr_parts(means, super::vr_scale(n));
+    if num.is_finite() && den.is_finite() && !super::ratio_operands_need_tail_recovery(num, den) {
+        return Ok(Some(volas_numeric::algebra::ratio_product(num, den, 100.0)));
+    }
+    let memory = |_| volas_core::VolasError::Memory("cannot reserve volume ratio recovery".into());
+    let bytes = SlidingWideSum::compact_storage(n).ok_or_else(|| memory(()))?;
+    workspace.check(n, resident + 2 * bytes as u128)?;
+    let ring = || SlidingWideSum::try_new(n, bytes).map_err(|_| memory(()));
+    let mut rings = [ring()?, ring()?];
+    let value = super::read_ratio(&mut rings, row, 100.0, |i| {
+        let [up, down, flat] = bar(i);
+        let half = Wide::new(flat, -1);
+        [Wide::of(up) + half, Wide::of(down) + half]
+    }).map_err(|_| memory(()))?;
     Ok(Some(value))
 }
 }

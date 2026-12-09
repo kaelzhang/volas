@@ -30,7 +30,7 @@ def _params(fn):
 def test_signature_reflection_is_feasible():
     """The sublayer is possible: volas methods expose reflectable signatures,
     so a pandas-vs-volas parameter differential is machine-generable."""
-    assert _params(_S.sort_values) == {"ascending", "na_position"}
+    assert _params(_S.sort_values) == {"ascending", "na_position", "nan_position"}
 
 
 # the verified-important pandas kwargs are accepted and behave.
@@ -44,11 +44,12 @@ def test_sort_values_na_position():
 
 def test_rank_na_option():
     s = volas.DataFrame({"x": [3.0, None, 1.0]})["x"]
-    assert s.rank(na_option="keep").isna().to_list() == [False, True, False]
-    top = s.rank(na_option="top").to_list()
-    assert top == [3.0, 1.0, 2.0]                  # NA takes rank 1, others shift
-    bottom = s.rank(na_option="bottom").to_list()
-    assert bottom == [2.0, 3.0, 1.0]               # NA takes the last rank
+    ranked = s.rank()
+    assert ranked.isna().to_list() == [False, True, False]
+    assert ranked.to_list() == [2.0, volas.NA, 1.0]
+    for option in ("keep", "top", "bottom"):
+        with pytest.raises(TypeError, match="na_option"):
+            s.rank(na_option=option)
 
 
 def test_fillna_limit():

@@ -2,9 +2,11 @@
 
 use std::collections::HashSet;
 
+use crate::buffer::Buffer;
 use crate::column::ColumnIdentity;
 use crate::dtype::DType;
 use crate::error::Result;
+use crate::validity::{self, Bitmap};
 
 use super::alloc::{AdmittedPlan, AdmittedWorkspace, WorkspaceSlot};
 #[cfg(debug_assertions)]
@@ -47,6 +49,8 @@ pub enum Lifetime {
 pub enum ValiditySpec {
     /// No validity bitmap is allocated or grown.
     None,
+    /// A known missing prefix stored inline with a unique F64 result.
+    MissingPrefix,
     /// A new bitmap covering `rows` cells (word-aligned `rows.div_ceil(64) * 8`).
     Bitmap { rows: usize },
     /// Existing bitmap growth or copy-on-write to `target_words` 64-bit words.
@@ -58,14 +62,8 @@ impl ValiditySpec {
     #[inline]
     pub const fn bytes(self) -> u128 {
         match self {
-            ValiditySpec::None => 0,
-            ValiditySpec::Bitmap { rows } => {
-                if rows == 0 {
-                    0
-                } else {
-                    (rows as u128).div_ceil(64).saturating_mul(8)
-                }
-            }
+            ValiditySpec::None | ValiditySpec::MissingPrefix => 0,
+            ValiditySpec::Bitmap { rows } => validity::words_for(rows) as u128 * size_of::<u64>() as u128,
             ValiditySpec::Growth { target_words } => (target_words as u128).saturating_mul(8),
         }
     }
@@ -74,7 +72,8 @@ impl ValiditySpec {
 /// Typed description of every buffer materialized under a [`MaterializationPlan`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BufferKind {
-    /// Fixed-width column values (`(rows + spare) * elem_bytes`) plus optional validity.
+    /// Fixed-width value and validity arrays. For a column built from owned Vecs,
+    /// also plan the heap headers via [`Self::vec_column_owner_bytes`].
     FixedColumn {
         dtype: DType,
         rows: usize,
@@ -141,6 +140,36 @@ pub(crate) const fn fixed_elem_bytes(dtype: DType) -> usize {
 }
 
 impl BufferKind {
+    /// A fresh F64 result with its Vec ownership and missing prefix held inline.
+    /// Realize it with [`AdmittedPlan::publish_f64_with_missing_prefix`].
+    pub const fn f64_with_missing_prefix(rows: usize) -> Self {
+        Self::FixedColumn { dtype: DType::F64, rows, spare: 0, validity: ValiditySpec::MissingPrefix }
+    }
+
+    /// Ownership bytes when these arrays are realized as a fixed-width column
+    /// from a Vec of values and, for a nonempty `Bitmap`, a Vec of mask words.
+    /// Add these to [`Self::bytes`] while the completed column is live. Mask
+    /// builders that finish dense can use the nullable cost as an upper bound.
+    /// Returns `None` for layouts other than a fresh Vec-backed fixed column.
+    #[doc(hidden)]
+    pub const fn vec_column_owner_bytes(self) -> Option<u128> {
+        let Self::FixedColumn { dtype, validity, .. } = self else {
+            return None;
+        };
+        if matches!(dtype, DType::Utf8) {
+            return None;
+        }
+        let owner = Buffer::<u64>::VEC_OWNER_BYTES as u128;
+        let bitmap = match validity {
+            ValiditySpec::None | ValiditySpec::Bitmap { rows: 0 } => 0,
+            ValiditySpec::MissingPrefix => return if matches!(dtype, DType::F64) { Some(0) } else { None },
+            // Bitmap::from_words keeps the Vec allocation after popping its last word.
+            ValiditySpec::Bitmap { .. } => owner + Bitmap::SHARED_BYTES as u128,
+            ValiditySpec::Growth { .. } => return None,
+        };
+        Some(owner + bitmap)
+    }
+
     /// Exact byte cost of this buffer specification.
     #[inline]
     pub const fn bytes(self) -> u128 {

@@ -58,11 +58,15 @@ fn combine_at_numeric_ops_in_place() {
         c.combine_at(0, op, &Column::i32(vec![5]), 0).unwrap();
         assert_eq!(c.get_i64(0), want, "i32 {op:?}");
     }
-    // a NaT on either side makes a datetime Max / Min NaT
-    for (acc, x) in [(3, i64::MIN), (i64::MIN, 3)] {
-        let mut c = Column::datetime(vec![acc]).unwrap();
-        c.combine_at(0, CombineOp::Max, &Column::datetime(vec![x]).unwrap(), 0).unwrap();
-        assert_eq!(c.get_i64(0), i64::MIN);
+    // Datetime extrema skip a missing instant on either side.
+    for op in [CombineOp::Max, CombineOp::Min] {
+        for (acc, x) in [(3, i64::MIN), (i64::MIN, 3)] {
+            let instant = |value| Column::datetime_with(vec![value], Validity::from_valid_iter(1, [value != i64::MIN]).unwrap()).unwrap();
+            let mut c = instant(acc);
+            c.combine_at(0, op, &instant(x), 0).unwrap();
+            assert!(c.is_valid(0));
+            assert_eq!(c.get_i64(0), 3);
+        }
     }
 }
 
@@ -95,16 +99,16 @@ fn an_int_fold_reads_presence_never_the_placeholder() {
     use CombineOp::*;
     let na = |x: i64| Column::i64_masked(vec![x], Validity::from_valid_iter(1, [false]).unwrap());
     for op in [Max, Min, Sum] {
-        // a missing source makes the aggregate missing, whatever its payload
+        // A missing source leaves the aggregate unchanged, whatever its payload.
         let mut c = Column::i64(vec![-5]);
         c.combine_at(0, op, &na(999), 0).unwrap();
-        assert!(!c.is_valid(0), "{op:?}");
-        // a missing aggregate stays missing through later present values
+        assert_eq!(c, Column::i64(vec![-5]), "{op:?}");
         c.combine_at(0, op, &Column::i64(vec![7]), 0).unwrap();
-        assert!(!c.is_valid(0), "{op:?} sticky");
+        let expected = match op { Max => 7, Min => -5, Sum => 2, _ => unreachable!() };
+        assert_eq!(c, Column::i64(vec![expected]), "{op:?}");
         let mut c = Column::i32(vec![-5]);
         c.combine_at(0, op, &na(0).convert_lossless(DType::I32).unwrap(), 0).unwrap();
-        assert!(!c.is_valid(0), "i32 {op:?}");
+        assert_eq!(c, Column::i32(vec![-5]), "{op:?}");
     }
     // a source of another dtype converts losslessly: 2.0 folds as 2, 2.5 raises
     let mut c = Column::i64(vec![1]);
@@ -127,6 +131,8 @@ fn combine_at_i64_replace_copies_validity() {
     let na = Column::i64_masked(vec![0], Validity::from_valid_iter(1, [false]).unwrap());
     let mut c = Column::i64(vec![1, 2]);
     c.combine_at(1, CombineOp::Replace, &na, 0).unwrap();
+    assert_eq!(c, Column::i64(vec![1, 2]));
+    c.init_at(1, CombineOp::Replace, &na, 0).unwrap();
     assert!(!c.is_valid(1));
     // Sum keeps the destination present (all-valid result, like the batch reduce).
     let mut c = Column::i64(vec![1, 2]);
@@ -144,9 +150,9 @@ fn bool_and_str_fold_their_first_and_last_in_place() {
     b.combine_at(0, Keep, &Column::bool(vec![false]), 0).unwrap();
     assert_eq!(b.truth_at(0), Some(true));
     b.combine_at(0, Keep, &Column::bool_from_options([None]), 0).unwrap();
-    assert_eq!(b.truth_at(0), None, "a missing input makes `first` missing");
+    assert_eq!(b.truth_at(0), Some(true), "first skips a missing input");
     b.combine_at(0, Replace, &Column::bool(vec![true]), 0).unwrap();
-    assert_eq!(b.truth_at(0), None, "and it stays missing");
+    assert_eq!(b.truth_at(0), Some(true));
     let mut s = Column::str(vec!["a".into(), "b".into()]);
     s.combine_at(1, Replace, &Column::str(vec!["z".into()]), 0).unwrap();
     assert_eq!(s.str_at(1), Some("z"));
@@ -156,6 +162,8 @@ fn bool_and_str_fold_their_first_and_last_in_place() {
     }
     assert!(matches!(s.combine_at(0, Keep, &Column::str_from_options([None]), 0), Err(VolasError::Shape(_))));
     s.combine_at(1, Replace, &Column::str_from_options([None]), 0).unwrap();
+    assert_eq!(s.str_at(1), Some("z"));
+    s.init_at(1, Replace, &Column::str_from_options([None]), 0).unwrap();
     assert!(!s.is_valid(1));
     assert_eq!(Max.unsupported(DType::Bool), VolasError::DType("cannot max a bool column".into()));
     assert_eq!([Keep, Replace, Max, Min, Sum].map(CombineOp::name), ["first", "last", "max", "min", "sum"]);
@@ -206,7 +214,7 @@ fn a_one_pass_reduce_equals_init_then_combine() {
 }
 
 #[test]
-fn first_and_last_are_missing_when_any_input_is() {
+fn first_and_last_propagate_valid_nan_and_skip_missing() {
     use CombineOp::*;
     for op in [Keep, Replace] {
         let mut c = Column::f64(vec![1.0]);
@@ -216,10 +224,11 @@ fn first_and_last_are_missing_when_any_input_is() {
         assert!(c.get_f64(0).is_nan(), "{op:?} sticky");
         let mut d = Column::datetime(vec![1]).unwrap();
         d.combine_at(0, op, &{ let values = vec![i64::MIN]; let valid = crate::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }, 0).unwrap();
-        assert_eq!(d.get_i64(0), i64::MIN, "{op:?}");
+        assert!(d.is_valid(0));
+        assert_eq!(d.get_i64(0), 1, "{op:?}");
         let mut i = Column::i32(vec![1]);
         i.combine_at(0, op, &Column::i32_masked(vec![9], Validity::from_valid_iter(1, [false]).unwrap()), 0).unwrap();
-        assert!(!i.is_valid(0), "{op:?}");
+        assert_eq!(i, Column::i32(vec![1]), "{op:?}");
     }
 }
 

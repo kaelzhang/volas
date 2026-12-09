@@ -75,9 +75,16 @@ def test_embed_link_arguments_apply_only_to_final_test(monkeypatch, tmp_path):
 
 def test_driver_runs_every_discovered_binding_unit_test(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('CARGO_TARGET_DIR', 'custom-target')
     monkeypatch.setattr(DRIVER, 'interpreter_environment', lambda: {})
-    monkeypatch.setattr(DRIVER, 'build', lambda *_: 'cargo-test-executable')
     names = (*NAMES, 'numpy_export::tests::a_shape_is_admitted_while_its_bytes_fit_numpy')
+
+    def build(_, target):
+        assert target == tmp_path.resolve() / 'custom-target'
+        assert target.is_dir()
+        return 'cargo-test-executable'
+
+    monkeypatch.setattr(DRIVER, 'build', build)
 
     def run(command, **_):
         assert 'entry_budget::' not in command

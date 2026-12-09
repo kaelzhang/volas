@@ -381,8 +381,13 @@ impl<'py> PandasColumnPlan<'py> {
             "pandas array"
         };
         let dtype = obj.getattr("dtype")?;
-        let native_extension = obj.is_instance(&ctx.numpy_array_cls)?;
-        let read_dtype = if native_extension { dtype.getattr("numpy_dtype")? } else { dtype.clone() };
+        // StringArray also derives from NumpyExtensionArray, but its StringDtype
+        // must take the nullable string route.
+        let read_dtype = if obj.is_instance(&ctx.numpy_array_cls)? {
+            dtype.getattr_opt("numpy_dtype")?.unwrap_or_else(|| dtype.clone())
+        } else {
+            dtype.clone()
+        };
         let mode = mode.unwrap_or(if read_dtype.is_instance_of::<PyArrayDescr>() || dtype.is_instance(&ctx.sparse_dtype_cls)? {
             FloatNaNMode::AsNA
         } else {
@@ -424,8 +429,13 @@ impl<'py> PandasColumnPlan<'py> {
             storage.extract::<String>().is_ok_and(|storage| storage == "pyarrow")
         });
         if dtype.is_instance(&ctx.arrow_dtype_cls)? || arrow_string {
-            // For Arrow-backed pandas arrays this protocol shares their existing
-            // Arrow data. Keep the same immutable source through materialization.
+            if arrow_string {
+                // An owned string column needs its offsets even before pricing text or NA.
+                let offsets = crate::sequence::str_column_bytes(len, 0, false);
+                volas_core::admit_bytes(len, offsets, "column values").map_err(pyerr)?;
+            }
+            // The protocol shares the existing Arrow data. Keep that object to
+            // recognize an unchanged source at materialization.
             let values = pandas_array(obj)?.call_method0("__arrow_array__")?;
             let actual_type = values.getattr("type")?;
             let changed_dtype = match arrow_type {
@@ -666,9 +676,29 @@ impl ColumnPlan for PandasColumnPlan<'_> {
         let contract = self.contract.within(max_bytes);
         let planned = Some(&contract);
         match self.read {
-            PandasRead::Arrow { values } => crate::arrow::column_from_arrow_obj(
-                &values, volas_arrow::ImportOptions { copy: true, max_bytes: Some(max_bytes), nan_to_na: contract.mode() },
-            ),
+            PandasRead::Arrow { values } => {
+                const CONVERSION: &str = "__arrow_array__()";
+                let current = pandas_array(&self.obj)?.call_method0("__arrow_array__")?;
+                if !current.is(&values) {
+                    if !current.get_type().is(values.get_type()) {
+                        return Err(contract.returned_other(CONVERSION, &current, "Arrow")?);
+                    }
+                    if !current.getattr("type")?.eq(values.getattr("type")?)? {
+                        return Err(contract.changed_dtype());
+                    }
+                    contract.check_rows(current.len()?)?;
+                    let planned = contract.budget();
+                    let current_budget = crate::arrow::owned_column_budget(&current, contract.mode())?;
+                    if current_budget.peak > planned.peak || current_budget.retained > planned.retained {
+                        return Err(PyValueError::new_err(format!(
+                            "{} Arrow values changed their memory use after admission", contract.source()
+                        )));
+                    }
+                }
+                crate::arrow::column_from_arrow_obj(
+                    &current, volas_arrow::ImportOptions { copy: true, max_bytes: Some(max_bytes), nan_to_na: contract.mode() },
+                )
+            }
             PandasRead::Categorical { categories } => {
                 let budget = MemoryBudget::with_cap(Some(max_bytes));
                 let array = pandas_array(&self.obj)?;

@@ -79,7 +79,7 @@ fn a_write_selecting_no_row_is_dropped_unchecked() {
 #[test]
 fn landing_writes_drops_the_written_cached_column_and_stales_the_rest() {
     let mut df = frame();
-    df.check_writes(vec![w(1, &[0, 3], Column::f64(vec![1.0, f64::NAN])), w(2, &[1, 1], Column::i64(vec![60, 61]))])
+    df.check_writes(vec![w(1, &[0, 3], crate::column::nullable_f64([Some(1.0), None])), w(2, &[1, 1], Column::i64(vec![60, 61]))])
         .unwrap()
         .land();
     let n = df.column("n").unwrap();
@@ -97,7 +97,7 @@ fn the_row_a_batch_leaves_is_read_without_landing_it() {
     let writes = df
         .check_writes(vec![
             w(0, &[3, 0, 3], Column::f64(vec![10.0, 11.0, 12.0])),
-            w(1, &[3], Column::f64(vec![f64::NAN])),
+            w(1, &[3], crate::column::nullable_f64([None])),
             w(2, &[0], Column::f64(vec![99.0])),
         ])
         .unwrap();

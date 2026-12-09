@@ -1,6 +1,6 @@
 use super::*;
 use crate::column_kernel::{admit, output, run};
-use crate::missing::{KernelClock, KernelRow, ObservationPlan, ObservationRows, classify_row, validate_inputs};
+use crate::missing::{KernelClock, KernelRow, ObservationPlan, ObservationRows, classify_row, input_error_at_row, validate_inputs};
 use volas_core::{Clock, NanPolicy};
 
 fn lagged(
@@ -21,12 +21,12 @@ fn lagged(
                 return Ok(());
             }
             if options.nan_policy == NanPolicy::Raise && (previous == KernelRow::NaN || current == KernelRow::NaN) {
-                return Err(VolasError::Value("NaN in a lagged indicator operand".into()));
+                return Err(input_error_at_row(VolasError::Value("NaN in an indicator operand".into()), row));
             }
             if let Some(values) = data.as_i64() {
                 for value in [values[prior], values[row]] {
                     if !volas_core::numeric::in_f64_domain(value) {
-                        return Err(volas_core::numeric::outside_f64_domain(value, "a lagged indicator"));
+                        return Err(input_error_at_row(volas_core::numeric::outside_f64_domain(value, "a lagged indicator"), row));
                     }
                 }
             }
@@ -88,9 +88,7 @@ pub fn change(
     data: &Column, period: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     validate_period(period)?;
-    lagged(data, period - 1, options, budget, |current, prior| {
-        if prior == 0.0 { f64::NAN } else { volas_numeric::algebra::relative_change(current, prior) + 0.0 }
-    })
+    lagged(data, period - 1, options, budget, |current, prior| Momentum::Change.value(current, prior))
 }
 
 pub fn tr(
@@ -147,6 +145,7 @@ pub fn generic_ma(
     IndicatorCodec::new(IndicatorKernel::MovingAverage(stage), options)?.column(&[data], origin, budget)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn ichimoku(
     high: &Column, low: &Column, close: &Column, tenkan: usize, kijun: usize, senkou_b: usize,
     line: IchimokuLine, options: IndicatorOptions, budget: &mut MemoryBudget,
@@ -164,7 +163,7 @@ pub fn ichimoku(
         IchimokuLine::SenkouA | IchimokuLine::SenkouB => {
             let period = if matches!(line, IchimokuLine::SenkouA) { tenkan.max(kijun) } else { senkou_b };
             let lookback = warmup(period).saturating_add(kijun);
-            batch::evaluate([high, low], Footprint::Trailing(lookback), options, budget, |[high, low], _| {
+            batch::evaluate_with_support([high, low], lookback, [&[(kijun, lookback)]; 2], options, budget, |[high, low], _| {
                 // These two lines do not use the close.
                 Ok(raw::ichimoku(high, low, high, tenkan, kijun, senkou_b, line))
             })
@@ -216,6 +215,7 @@ pub fn pivot(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn kdj_k(
     high: &Column, low: &Column, close: &Column, period_rsv: usize, period_k: usize, init: f64,
     options: IndicatorOptions, budget: &mut MemoryBudget,

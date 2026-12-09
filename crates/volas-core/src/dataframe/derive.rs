@@ -11,8 +11,8 @@
 //!   before its first row (one the source keeps, one of its anchors, or the history's
 //!   start — taken, not replayed, when it is within `ANCHOR_SPACING` rows; replayed
 //!   through [`Replay`] otherwise), and the **lead**: the data rows before row 0 that
-//!   recomputing its first rows reads, back to that checkpoint. Every recursion carries
-//!   continuation state; the directive layer owns that state's representation.
+//!   recomputing its first rows reads, including any raw rows the checkpoint borrows.
+//!   The directive layer owns the representation of each recursion's continuation state.
 //! - A **column projection** keeps the rows and the listed columns, each as data: a
 //!   listed cached column's values, never continued. A **column removal** keeps
 //!   every other column's values. Cached columns continue if all their inputs survive.
@@ -35,6 +35,13 @@ use crate::index::{Index, IndexKind};
 
 use super::{admit_layout, Checkpoint, ComputedMeta, DataFrame, Directive, Reach, STALE_BY_APPEND};
 use super::generation::SourceDirectory;
+
+fn gather_columns_lower_bytes(columns: &[Column], rows: usize) -> u128 {
+    columns.iter().fold(0u128, |bytes, col| {
+        let layout = crate::column::selection::storage(col.dtype(), rows, col.has_missing(), 0);
+        bytes.saturating_add(layout.bytes())
+    })
+}
 
 /// Whether a derived frame continues the source series or starts a new one.
 ///
@@ -89,10 +96,18 @@ pub enum CompactionCheckpoint {
 /// near. The core knows where a column's history is; only the directive layer can replay
 /// it.
 pub trait Replay {
+    /// The first absolute row a checkpoint still borrows from raw inputs, beyond
+    /// the directive's fixed resume reach. Owned state and warm-up return `None`.
+    /// An invalid state record returns `VolasError::Value`.
+    fn checkpoint_raw_start(&self, _directive: &Directive, _point: &Checkpoint) -> Result<Option<usize>> {
+        Ok(None)
+    }
+
     /// For the recursive cached column `name` of `frame` (carried by its state): the
     /// checkpoint of its history as of the row before `frame`'s row `start` — replayed
     /// from the history `frame` holds of the column (the nearest anchor, its checkpoint
-    /// or the history's start), reading the rows in place. `Ok(None)` when it cannot be
+    /// or the history's start), reading the rows in place. Seal borrowed raw inputs
+    /// that would be lost at that boundary. `Ok(None)` when it cannot be
     /// replayed; `Err(VolasError::Memory(_))` when replay exceeds host memory.
     fn boundary(&self, frame: &DataFrame, name: &str, start: usize) -> Result<Option<Checkpoint>>;
 
@@ -288,8 +303,7 @@ impl DataFrame {
         df.computed.reserve(self.computed.len());
         for (name, meta) in &self.computed {
             let valid = meta.valid_rows.saturating_sub(start).min(end - start);
-            let mut view = ComputedMeta { valid_rows: valid, ..meta.view(held_end) };
-            view.state_at = (self.origin + start + valid).saturating_sub(1);
+            let view = ComputedMeta { valid_rows: valid, ..meta.view(held_end) };
             df.computed.insert(name.clone(), view);
         }
         df.first_computed = self.first_computed;
@@ -417,9 +431,9 @@ impl DataFrame {
     /// The rows at `positions` as a new series: the data columns only, row 0 at position
     /// 0. Index and column allocations are admitted together in one [`crate::MaterializationPlan`].
     pub fn take_data(&self, positions: &[usize]) -> Result<DataFrame> {
-        let index_kind = self.index.validate_take(positions)?;
+        self.index.validate_take(positions)?;
         let (names, columns) = self.data_parts();
-        let (columns, index) = self.gather_columns_and_index(&columns, positions, index_kind)?;
+        let (columns, index) = self.gather_columns_and_index(&columns, positions)?;
         DataFrame::new_series(names, columns, index)
     }
 
@@ -430,7 +444,10 @@ impl DataFrame {
         if let Some(index) = self.index.strided_range(stride)? {
             let (names, columns) = self.data_parts();
             let count = stride.iter().len();
-            let mut mat = crate::MaterializationPlan::new("gathered frame bytes", count);
+            let role = "gathered frame bytes";
+            let mut budget = MemoryBudget::host_default();
+            budget.check_transient(count, gather_columns_lower_bytes(&columns, count), role)?;
+            let mut mat = crate::MaterializationPlan::new(role, count);
             let mut cache: [Option<(crate::ColumnIdentity, crate::BufferKind)>; 4] = [None; 4];
             let mut next_cache = 0usize;
             let first_slot = mat.next_slot();
@@ -446,7 +463,6 @@ impl DataFrame {
                 };
                 mat.push(kind, crate::SharingMode::Owned, crate::Lifetime::Persistent);
             }
-            let mut budget = crate::MemoryBudget::host_default();
             let mut admitted = mat.admit(&mut budget)?;
             let out = columns
                 .iter()
@@ -464,8 +480,8 @@ impl DataFrame {
     /// — a read of the rows (a row, a column's values), never a frame that continues: it
     /// carries no cached column.
     pub fn take(&self, positions: &[usize]) -> Result<DataFrame> {
-        let index_kind = self.index.validate_take(positions)?;
-        let (columns, index) = self.gather_columns_and_index(&self.columns, positions, index_kind)?;
+        self.index.validate_take(positions)?;
+        let (columns, index) = self.gather_columns_and_index(&self.columns, positions)?;
         self.same_schema(columns, index, 0)
     }
 
@@ -473,9 +489,14 @@ impl DataFrame {
         &self,
         columns: &[Column],
         positions: &[usize],
-        index_kind: crate::BufferKind,
     ) -> Result<(Vec<Column>, Index)> {
-        let mut mat = crate::MaterializationPlan::new("gathered frame bytes", positions.len());
+        let role = "gathered frame bytes";
+        let count = positions.len();
+        let mut budget = MemoryBudget::host_default();
+        let labels = self.index.take_layout_for_count(count).buffer_kind().bytes();
+        budget.check_transient(count, labels.saturating_add(gather_columns_lower_bytes(columns, count)), role)?;
+        let index_kind = self.index.take_layout(positions.iter().copied()).buffer_kind();
+        let mut mat = crate::MaterializationPlan::new(role, count);
         let index_slot = mat.push(index_kind, crate::SharingMode::Owned, crate::Lifetime::Persistent);
         let mut cache: [Option<(crate::ColumnIdentity, crate::BufferKind)>; 4] = [None; 4];
         let mut next_cache = 0usize;
@@ -492,7 +513,6 @@ impl DataFrame {
             };
             mat.push(kind, crate::SharingMode::Owned, crate::Lifetime::Persistent);
         }
-        let mut budget = crate::MemoryBudget::host_default();
         let mut admitted = mat.admit(&mut budget)?;
         let index = self.index.take_admitted(positions, &mut admitted, index_slot)?;
         let out = columns
@@ -704,18 +724,16 @@ impl DataFrame {
     /// first one is produced. The one frame-level cast admission.
     pub fn cast_columns(&self, targets: &[(usize, crate::CastTarget<'_>)], live_bytes: u128) -> Result<DataFrame> {
         // every column's dtype is checked before any column is admitted or cast
+        let mut retained = live_bytes;
+        let mut scratch = 0;
         for &(pos, target) in targets {
-            target.check(self.columns()[pos].dtype())?;
+            let layout = crate::column::plan::cast_lower_bound(&self.columns()[pos], target)?;
+            retained = retained.saturating_add(layout.persistent_bytes());
+            scratch = scratch.max(layout.transient_bytes());
         }
         let role = "cast frame bytes";
         let mut budget = crate::MemoryBudget::host_default();
-        let mandatory = targets.iter().fold(0u128, |bytes, &(pos, target)| {
-            let column = &self.columns()[pos];
-            bytes.saturating_add(target.pre_read_bytes(column.dtype(), column.len()))
-        });
-        if mandatory != 0 {
-            budget.check_transient(self.height(), live_bytes.saturating_add(mandatory), role)?;
-        }
+        budget.check_transient(self.height(), retained.saturating_add(scratch), role)?;
         let plan = crate::ColumnOpPlan::for_astype(self.columns(), targets, live_bytes, role);
         let mut admitted = plan.admit(&mut budget)?;
         if targets.is_empty() {
@@ -743,8 +761,18 @@ impl DataFrame {
         role: &'static str,
         mut apply: impl FnMut(usize, &Column) -> std::result::Result<Column, E>,
     ) -> Result<std::result::Result<Vec<Column>, E>> {
+        let mut budget = crate::MemoryBudget::host_default();
+        let mut retained = 0u128;
+        let mut scratch = 0u128;
+        for col in self.columns() {
+            let lower = crate::column::plan::scan_lower_bound(col, op)
+                .unwrap_or_else(|| crate::column::plan_column_op(col, op));
+            retained = retained.saturating_add(lower.persistent_bytes());
+            scratch = scratch.max(lower.transient_bytes());
+        }
+        budget.check_transient(self.height(), retained.saturating_add(scratch), role)?;
         let plan = crate::ColumnOpPlan::for_columns(self.columns(), op, role);
-        let mut admitted = plan.admit(&mut crate::MemoryBudget::host_default())?;
+        let mut admitted = plan.admit(&mut budget)?;
         let mut columns = Vec::with_capacity(self.width());
         for (pos, col) in self.columns().iter().enumerate() {
             match apply(pos, col) {

@@ -6,9 +6,14 @@
 
 use volas_compute::raw::indicators as ind;
 use volas_compute::window;
+use volas_core::{Clock, Column, MemoryBudget, NanPolicy, ReductionOptions, Validity};
 
 const NAN: f64 = f64::NAN;
 const INF: f64 = f64::INFINITY;
+
+fn input(values: &[f64]) -> Column {
+    Column::f64_with(values.to_vec(), Validity::from_valid_iter(values.len(), values.iter().map(|x| !x.is_nan())).unwrap()).unwrap()
+}
 
 fn same(got: &[f64], want: &[f64]) {
     assert_eq!(got.len(), want.len());
@@ -24,24 +29,24 @@ fn close_to(got: f64, want: f64) {
 #[test]
 fn a_spread_whose_squares_overflow_is_never_zero() {
     let data = [1e154, 2e154, 3e154];
-    let var = window::var(&data, 2, 2, 1).unwrap();
+    let var = window::var(&input(&data), 2, 2, 1, ReductionOptions::default(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap();
     assert!(var[0].is_nan());
     close_to(var[1], 5e307);
     close_to(var[2], 5e307);
-    let std = window::std(&data, 2, 2, 1).unwrap();
+    let std = window::std(&input(&data), 2, 2, 1, ReductionOptions::default(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap();
     close_to(std[1], 0.5f64.sqrt() * 1e154);
-    let sem = window::sem(&data, 2, 2, 1).unwrap();
+    let sem = window::sem(&input(&data), 2, 2, 1, ReductionOptions::default(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap();
     close_to(sem[2], 5e153);
     // a variance past the range is infinite; its root is an ordinary number
     let data = [1e160, 2e160, 3e160, 4e160];
-    same(&window::var(&data, 3, 3, 1).unwrap(), &[NAN, NAN, INF, INF]);
-    close_to(window::std(&data, 3, 3, 1).unwrap()[3], 1e160);
-    close_to(window::sem(&data, usize::MAX, 2, 1).unwrap()[1], 0.5f64.sqrt() * 1e160 / 2f64.sqrt());
-    same(&window::var(&data, usize::MAX, 1, 1).unwrap()[..2], &[NAN, INF]);
+    same(&window::var(&input(&data), 3, 3, 1, ReductionOptions::default(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap(), &[NAN, NAN, INF, INF]);
+    close_to(window::std(&input(&data), 3, 3, 1, ReductionOptions::default(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap()[3], 1e160);
+    close_to(window::sem(&input(&data), usize::MAX, 2, 1, ReductionOptions::default(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap()[1], 0.5f64.sqrt() * 1e160 / 2f64.sqrt());
+    same(&window::var(&input(&data), usize::MAX, 1, 1, ReductionOptions::default(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap()[..2], &[NAN, INF]);
     // a constant window is exactly flat at any magnitude, and missing rows stay out
-    same(&window::var(&[1e200, NAN, 1e200, INF, 1e200], 5, 1, 1).unwrap(), &[NAN, NAN, 0.0, 0.0, 0.0]);
+    same(&window::var(&input(&[1e200, NAN, 1e200, INF, 1e200]), 5, 1, 1, ReductionOptions::default(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap(), &[NAN, NAN, 0.0, NAN, NAN]);
     // the windows clear of a huge row read exactly what they read without it
-    let mixed = window::var(&[1.0, 2.0, 4.0, 1e200, 3.0, 5.0, 9.0], 2, 2, 1).unwrap();
+    let mixed = window::var(&input(&[1.0, 2.0, 4.0, 1e200, 3.0, 5.0, 9.0]), 2, 2, 1, ReductionOptions::default(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap();
     same(&mixed[1..3], &[0.5, 2.0]);
     same(&mixed[5..], &[2.0, 8.0]);
 }
@@ -49,39 +54,39 @@ fn a_spread_whose_squares_overflow_is_never_zero() {
 #[test]
 fn a_mean_whose_sum_overflows_is_the_mean() {
     let data = [1e308, 1e308, 1.5e308, -1e308, NAN];
-    same(&window::mean(&data, 2, 2).unwrap(), &[NAN, 1e308, 1.25e308, 2.5e307, NAN]);
-    same(&window::mean(&data, usize::MAX, 1).unwrap()[..2], &[1e308, 1e308]);
-    same(&window::sum(&data, 2, 2).unwrap()[..3], &[NAN, INF, INF]);
+    same(&window::mean(&input(&data), 2, 2, ReductionOptions::default(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap(), &[NAN, 1e308, 1.25e308, 2.5e307, NAN]);
+    same(&window::mean(&input(&data), usize::MAX, 1, ReductionOptions::default(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap()[..2], &[1e308, 1e308]);
+    same(&window::sum(&input(&data), 2, 2, ReductionOptions::default(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap()[..3], &[NAN, INF, INF]);
     // the deviation-based statistics center on that mean
-    same(&window::dev(&[1e308, 1e308, 1.5e308], 2, 2).unwrap(), &[NAN, 0.0, 2.5e307]);
-    same(&window::cov(&[1e308, 1e308, 1.5e308], &[1.0, 1.0, 3.0], 2, 2, 1).unwrap()[..2], &[NAN, 0.0]);
+    same(&window::dev(&input(&[1e308, 1e308, 1.5e308]), 2, 2, ReductionOptions::default(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap(), &[NAN, 0.0, 2.5e307]);
+    same(&window::cov(&input(&[1e308, 1e308, 1.5e308]), &input(&[1.0, 1.0, 3.0]), 2, 2, 1, ReductionOptions::default(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap()[..2], &[NAN, 0.0]);
 }
 
 #[test]
 fn a_window_correlation_does_not_depend_on_scale_and_stays_within_one() {
     let (x, y) = ([1.0, 2.0, 3.0, 5.0], [1.0, 3.0, 2.0, 5.0]);
-    let want = window::corr(&x, &y, 4, 4).unwrap()[3];
-    let ewm = window::ewm_corr(&x, &y, 0.5, true, false, 0).unwrap();
+    let want = window::corr(&input(&x), &input(&y), 4, 4, ReductionOptions::default(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap()[3];
+    let ewm = window::ewm_corr(&input(&x), &input(&y), 0.5, true, Clock::Positions, 0, NanPolicy::Propagate, &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap();
     let scaled = |v: &[f64], k: f64| v.iter().map(|a| a * k).collect::<Vec<_>>();
     for (kx, ky) in [(1e100, 1e100), (1e-100, 1e-100), (1e160, 1e160), (1e-170, 1e-170), (1e100, 1e160), (1e300, 1e-300)] {
         let (sx, sy) = (scaled(&x, kx), scaled(&y, ky));
-        let got = window::corr(&sx, &sy, 4, 4).unwrap()[3];
+        let got = window::corr(&input(&sx), &input(&sy), 4, 4, ReductionOptions::default(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap()[3];
         assert!((got - want).abs() <= 1e-14, "{kx} {ky}: {got}");
         if kx.min(ky) > 1e-161 {
-            let got = window::ewm_corr(&sx, &sy, 0.5, true, false, 0).unwrap();
+            let got = window::ewm_corr(&input(&sx), &input(&sy), 0.5, true, Clock::Positions, 0, NanPolicy::Propagate, &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap();
             for (g, w) in got.iter().zip(&ewm).skip(1) {
                 assert!((g - w).abs() <= 1e-13, "{kx} {ky}: {g} != {w}");
             }
         }
     }
     // rounding cannot carry a correlation past one
-    same(&window::corr(&[1e100, 2e100, 3e100], &[1e100, 2e100, 3e100], 3, 3).unwrap(), &[NAN, NAN, 1.0]);
+    same(&window::corr(&input(&[1e100, 2e100, 3e100]), &input(&[1e100, 2e100, 3e100]), 3, 3, ReductionOptions::default(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap(), &[NAN, NAN, 1.0]);
     let tiny = [1e-100, 3e-100, 2e-100];
-    let got = window::ewm_corr(&[1e-100, 2e-100, 3e-100], &tiny, 0.5, true, false, 0).unwrap();
+    let got = window::ewm_corr(&input(&[1e-100, 2e-100, 3e-100]), &input(&tiny), 0.5, true, Clock::Positions, 0, NanPolicy::Propagate, &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap();
     assert!(got[1..].iter().all(|r| (-1.0..=1.0).contains(r)) && got[1] == 1.0, "{got:?}");
     // no correlation: a constant side, a single row
-    assert!(window::corr(&[1e-200; 4], &y, 4, 1).unwrap().iter().all(|r| r.is_nan()));
-    assert!(window::corr(&x, &y, 1, 1).unwrap().iter().all(|r| r.is_nan()));
+    assert!(window::corr(&input(&[1e-200; 4]), &input(&y), 4, 1, ReductionOptions::default(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap().iter().all(|r| r.is_nan()));
+    assert!(window::corr(&input(&x), &input(&y), 1, 1, ReductionOptions::default(), &mut MemoryBudget::host_default()).unwrap().to_f64_vec().unwrap().iter().all(|r| r.is_nan()));
 }
 
 #[test]

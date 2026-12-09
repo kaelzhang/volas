@@ -1,3 +1,4 @@
+use volas_core::{Column, IndicatorOptions, MemoryBudget, VolasError};
 use volas_compute::{pass::KernelPoints, raw::indicators as ind};
 use volas_numeric::ieee::{mean_of_ordinary_words, mean_of_words};
 
@@ -64,7 +65,7 @@ fn uniform_capture_does_not_reallocate_each_mark() {
             if bytes != previous {
                 allocated_words += (bytes - metadata) / 8;
                 copied_words += (previous - metadata) / 8;
-                assert!(bytes + previous - metadata <= volas_compute::pass::capture_arena_bytes(count, width).1);
+                assert!(bytes + previous - metadata <= (count * (width + 64) * 8) as u128 + metadata);
             }
             previous = bytes;
         }
@@ -127,18 +128,17 @@ fn one_cascade_seed_drives_ordinary_and_wide_states() {
 
 #[test]
 fn missing_shape_does_not_depend_on_indicators() {
-    use volas_compute::missing::{Input, on_complete_rows};
-
+    let long = Column::f64(vec![1.0, 2.0]);
     for short in [&[1.0][..], &[f64::NAN][..], &[][..]] {
-        let inputs = [Input::new(&[1.0, 2.0]), Input::new(short)];
-        assert!(on_complete_rows::<Vec<f64>>(&inputs, |_| panic!("unequal lengths")).is_empty());
+        let column = Column::f64(short.to_vec());
+        let mut budget = MemoryBudget::host_default();
+        assert!(matches!(volas_compute::indicators::obv(&long, &column,
+            IndicatorOptions::default(), &mut budget), Err(VolasError::Shape(_))));
+        assert_eq!(budget.committed(), 0);
         assert!(ind::cdp(&[1.0, 2.0], short, &[1.0, 2.0], ind::CdpLine::Cdp).is_empty());
     }
-    let empty = [Input::new(&[]), Input::new(&[])];
-    let result = on_complete_rows(&empty, |inputs| {
-        assert_eq!(inputs, &[&[] as &[f64], &[] as &[f64]]);
-        Vec::<f64>::new()
-    });
+    let empty = Column::f64(vec![]);
+    let result = volas_compute::indicators::obv(&empty, &empty, IndicatorOptions::default(), &mut MemoryBudget::host_default()).unwrap();
     assert!(result.is_empty());
     assert!(!include_str!("../src/missing.rs").contains("raw::indicators"));
     assert!(!include_str!("../src/raw/indicators/mod.rs").contains("fn same_len"));
@@ -176,7 +176,7 @@ fn kernel_parameters_and_state_words_carry_meaning() {
     let volume = [10.0; 4];
     assert_eq!(ind::iii(&high, &low, &close, &volume), [5.0; 4]);
     let pass = volas_compute::pass::KernelPass::run(|sink| {
-        ind::cmf_pass(&high, &low, &close, &volume, 2, 0, sink)
+        Column::f64(ind::cmf_pass(&high, &low, &close, &volume, 2, 0, sink))
     }).unwrap();
     assert!(ind::cmf_state_admits(2, &pass.before));
     let mut next = pass.before.clone();
@@ -244,7 +244,7 @@ fn exact_windows_take_constant_row_work() {
         let mut close = vec![1.0; period + 3];
         let row = close.len() - 1;
         let pass = volas_compute::pass::KernelPass::run(|sink| {
-            ind::cmf_pass(&high[..row], &low[..row], &close[..row], &volume[..row], period, 0, sink)
+            Column::f64(ind::cmf_pass(&high[..row], &low[..row], &close[..row], &volume[..row], period, 0, sink))
         }).unwrap();
         let state = pass.after;
         assert!(ind::cmf_state_admits(period, &state));

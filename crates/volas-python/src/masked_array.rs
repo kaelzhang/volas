@@ -14,7 +14,7 @@ use crate::coerce::{
     base_ndarray, column_rank_error, int64_overflow, ndarray_method, numpy_ma, numpy_time_dtype,
     CoerceDepth,
 };
-use crate::frame_input::{mask_bytes, ColumnBudget, Layout, PlannedSource};
+use crate::frame_input::{mask_bytes, object_array_bytes, ColumnBudget, Layout, PlannedSource};
 use crate::materializes::Materializes;
 use crate::numpy_input::numpy_bools;
 use crate::pyerr;
@@ -141,7 +141,7 @@ pub(crate) struct MaskedArrayPlan<'py> {
 }
 
 impl<'py> MaskedArrayPlan<'py> {
-    /// Inspect only the array's metadata. Hidden object and text cells are never priced from their payload.
+    /// Price object text only when NumPy's mask proves every cell is visible.
     pub(crate) fn inspect(v: &Bound<'py, PyAny>, mode: FloatNaNMode) -> PyResult<Option<Self>> {
         let Some(ma) = numpy_ma(v)? else { return Ok(None) };
         let array = v.cast::<PyUntypedArray>()?;
@@ -152,11 +152,27 @@ impl<'py> MaskedArrayPlan<'py> {
         let layout = MaskedLayout::from_dtype(&dtype)?;
         let numpy_layout = (NumpyKind::of_dtype(&dtype), dtype.itemsize());
         let rows = array.len();
-        let retained = layout.retained_bytes(numpy_layout, rows);
+        let base = layout.retained_bytes(numpy_layout, rows);
         let peak = layout.peak_bytes(numpy_layout, rows, true);
+        let text = if numpy_layout.0 == NumpyKind::Object
+            && array.get_type().is(&ma.getattr("MaskedArray")?)
+            && array.getattr("_mask")?.is(&ma.getattr("nomask")?)
+        {
+            volas_core::admit_bytes(rows, peak, "NumPy values").map_err(pyerr)?;
+            let data = base_ndarray(v)?.cast_into::<PyUntypedArray>()?;
+            let price = object_array_bytes(&data, mode)?;
+            price.read.then(|| price.bytes.saturating_add(mask_bytes(rows)))
+        } else {
+            None
+        };
+        let retained = text.unwrap_or(base).max(base);
         let materializes = Materializes::numpy(numpy_layout.0, numpy_layout.1);
-        let budget = ColumnBudget::owned(rows, peak, retained, materializes);
+        let budget = ColumnBudget::owned(rows, peak - base + retained, retained, materializes);
         let contract = PlannedSource::of_array(NUMPY_MASKED, array, budget).with_mode(mode);
+        let contract = match text {
+            Some(bytes) => contract.with_text(bytes),
+            None => contract,
+        };
         Ok(Some(Self { v: array.clone(), ma, contract, layout }))
     }
 

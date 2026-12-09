@@ -139,8 +139,9 @@ retires the previous fold layout.
 `volas_core::AdmittedBar::prepare_append_cached` and `prepare_checkpoint` return plans holding
 exclusive destination borrows through commit. Column storage and bitmap growth
 are prepared before labels, replacement values or cache cursors are published.
-`check_forming_fold`, `check_refold` and `refold_forming_row` require the target's
-last row. `PeriodAggregate::restart_bar` requires the same column names, order,
+`check_forming_fold` and `check_refold_forming_row` require the target's last row.
+`check_forming_fold` also takes reduction options and a typed checkpoint from
+`FoldLayout::seed_checkpoint`. `PeriodAggregate::restart_bar` requires the same column names, order,
 dtypes and aggregation operations as the running aggregate.
 Reduction admissions retain an immutable positions slice or an owned range.
 `RowGroups::new` and `RowGroups::from_offsets` validate group counts, nonempty

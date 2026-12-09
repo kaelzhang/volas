@@ -36,7 +36,9 @@ def test_idxmax_numeric_unchanged():
 
 def test_idxmax_skips_na():
     s = _s([1.0, float('nan'), 5.0, float('nan')])
-    assert s.idxmax() == 2 and s.idxmin() == 0
+    assert s.idxmax(nan_policy='omit') == 2 and s.idxmin(nan_policy='omit') == 0
+    missing = _s([1.0, volas.NA, 5.0, volas.NA])
+    assert missing.idxmax() == 2 and missing.idxmin() == 0
 
 
 # --- min / max (typed VALUE, not f64) -----------------------------------------
@@ -110,7 +112,7 @@ def test_cummax_str_keeps_interior_na():
     # a missing cell stays missing; the running max ignores it (pandas semantics)
     s = _s(['b', None, 'a', 'd'])
     out = list(s.cummax().to_numpy())
-    assert out[0] == 'b' and out[1] is None and out[2] == 'b' and out[3] == 'd'
+    assert out[0] == 'b' and out[1] is volas.NA and out[2] == 'b' and out[3] == 'd'
 
 
 def test_cummax_cummin_numeric_unchanged():

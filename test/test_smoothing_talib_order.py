@@ -102,19 +102,46 @@ def _assert_bits(got, want, what):
 @pytest.mark.parametrize('directive', list(CASES))
 def test_every_path_is_the_c_source_order_bit_for_bit(directive, kind):
     data = _ohlcv(kind)
-    # External infinities are missing inputs; the independent C transcription
-    # still preserves IEEE arithmetic inside each indicator.
-    oracle_data = {k: np.where(np.isfinite(v), v, np.nan) for k, v in data.items()}
-    want = CASES[directive](oracle_data)
-    _assert_bits(_frame(data).exec(directive), want, f'{directive} {kind} full')
-    head = 70
-    live = _frame(data, 0, head)
-    live[directive]  # cached: every append resumes it
-    for i, j in ((head, head + 25), (head + 25, head + 60)):
-        live.append(_frame(data, i, j))
-    for i in range(head + 60, N):
-        live.append(_frame(data, i, i + 1))
-    _assert_bits(live[directive], want, f'{directive} {kind} resume')
+    missing = {k: np.ma.array(v, mask=~np.isfinite(v)) for k, v in data.items()}
+    oracle_data = {k: v.filled(np.nan) for k, v in missing.items()}
+    reference = CASES[directive]
+    check_both_bases = directive in ('stochf.k:5', 'stoch.k:5,3') and kind in ('gapped', 'inf')
+    if check_both_bases:
+        hlc = ('high', 'low', 'close')
+        kept = ~np.logical_or.reduce([missing[k].mask for k in hlc])
+        want = np.full(N, np.nan)
+        want[kept] = reference({k: oracle_data[k][kept] for k in hlc})
+    else:
+        want = reference(oracle_data)
+
+    def resumed(bars, *, window_basis=None):
+        head = 70
+        live = _frame(bars, 0, head)
+        if window_basis is not None:
+            live = volas.DataFrame(live, window=N, max_lookback=[directive], window_basis=window_basis)
+        live[directive]
+        for i, j in ((head, head + 25), (head + 25, head + 60)):
+            live.append(_frame(bars, i, j))
+        for i in range(head + 60, N):
+            live.append(_frame(bars, i, i + 1))
+        return live[directive]
+
+    full = _frame(missing)
+    _assert_bits(full.exec(directive), want, f'{directive} {kind} full')
+    actual = resumed(missing)
+    _assert_bits(actual, want, f'{directive} {kind} resume')
+    if check_both_bases:
+        assert all(value is volas.NA for value in full.exec(directive, dtype='object')[~kept])
+        assert actual.isna().to_numpy()[~kept].all()
+        want_rows = reference(oracle_data)
+        _assert_bits(full.exec(directive, window_basis='rows'), want_rows, f'{directive} {kind} rows full')
+        live_rows = resumed(missing, window_basis='rows')
+        _assert_bits(live_rows, want_rows, f'{directive} {kind} rows resume')
+    if kind in ('gapped', 'inf'):
+        ieee = _frame(data).exec(directive, dtype='object')
+        actual = resumed(data)
+        assert actual.isna().to_list() == [value is volas.NA for value in ieee]
+        _assert_bits(actual.to_numpy(dtype='object'), ieee, f'{directive} {kind} IEEE resume')
 
 
 talib = pytest.importorskip('talib')

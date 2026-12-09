@@ -422,7 +422,7 @@ fn a_malformed_state_or_argument_declines() {
     assert!(state.is_empty());
     assert!(ind::hma_state_admits(1, &state));
     assert_eq!(ind::hma_step(&identity, 1, 0, &state, &mut []).unwrap().to_bits(), (-0.0_f64).to_bits());
-    assert!(ind::hma_step(&identity, 1, 1, &state, &mut []).unwrap().is_nan());
+    assert_eq!(ind::hma_step(&identity, 1, 1, &state, &mut []).unwrap(), f64::INFINITY);
     assert_eq!(ind::hma(&identity, 1, 0)[0].to_bits(), (-0.0_f64).to_bits());
     assert!(ind::hma_step(c, 9, 1, &short, &mut n1).is_none());
     assert!(ind::bbi_step(c, 3, 6, 12, 24, N, &[0.0; 8], &mut big[..8]).is_none());
@@ -458,7 +458,7 @@ fn a_malformed_state_or_argument_declines() {
     // missing row too
     let mut empty: [f64; 0] = [];
     assert!(
-        volas_compute::indicators::ema_resume_one(&[f64::NAN], 3, 0, &[1.0, 0.0, 0.0], &mut empty).is_none()
+        volas_compute::raw::indicators::ema_resume_one(&[f64::NAN], 3, 0, &[1.0, 0.0, 0.0], &mut empty).is_none()
     );
     // a flat window's standard deviation is zero
     let flat = [5.0; 8];

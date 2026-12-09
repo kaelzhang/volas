@@ -107,12 +107,14 @@ fn numeric_tokens_are_parsed_once_for_the_winning_candidate() {
     let ints = frame.column("integer").unwrap();
     assert!(!ints.is_valid(0));
     assert_eq!(&ints.as_i64().unwrap()[1..], &[i64::MIN, 7, 0]);
-    let floats = frame.column("float").unwrap().as_f64().unwrap();
+    let float_column = frame.column("float").unwrap();
+    let floats = float_column.as_f64().unwrap();
     assert_eq!(&floats[..3], &[1.25, f64::INFINITY, f64::NEG_INFINITY]);
-    assert!(floats[3].is_nan());
-    let mixed = frame.column("mixed").unwrap().as_f64().unwrap();
+    assert!(!float_column.is_valid(3));
+    let mixed_column = frame.column("mixed").unwrap();
+    let mixed = mixed_column.as_f64().unwrap();
     assert_eq!(mixed[0].to_bits(), (-0.0_f64).to_bits());
-    assert!(mixed[1].is_nan());
+    assert!(!mixed_column.is_valid(1));
     assert_eq!(&mixed[2..], &[1.5, 18_446_744_073_709_551_616.0]);
 
     let no_na = ReadCsvOptions { keep_default_na: false, ..Default::default() };
@@ -121,8 +123,13 @@ fn numeric_tokens_are_parsed_once_for_the_winning_candidate() {
         let input = format!("x\n 001 \n1.25\n{tail}\n");
         let frame = csv_frame(&input, CAP, &no_na).unwrap();
         let column = frame.column("x").unwrap();
-        assert_eq!(column.str_at(0), Some(" 001 "));
-        assert_eq!(column.str_at(2), Some(tail));
+        if tail == "nan" {
+            assert_eq!(&column.as_f64().unwrap()[..2], &[1.0, 1.25]);
+            assert!(column.is_valid(2) && column.get_f64(2).is_nan());
+        } else {
+            assert_eq!(column.str_at(0), Some(" 001 "));
+            assert_eq!(column.str_at(2), Some(tail));
+        }
     }
 
     for row in ["1234567\n-54321\n", "\"\"\n-54321\n", "\"\"\n-54321.5\n"] {

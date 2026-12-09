@@ -115,7 +115,7 @@ Use the existing saved rows for `test_calc`, `test_first_cache`, `test_append`,
 `test_ewm_moment`, `test_api_interop` and `test_explicit_export` where they
 match the workload. Record the complete row name, parameters and repetition
 count in the paired timing manifest. Run two rounds of 200 AB/BA CPU samples
-and retain the worker CPU ratio median, P25, P75 and wall-clock ratios.
+and retain the worker CPU ratio median, 25th and 75th percentiles, and wall-clock ratios.
 
 Inspect the release extension's loop back edges as well as the existing
 assembly probes. Record machine code and instruction counts with addresses,

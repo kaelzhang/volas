@@ -63,12 +63,12 @@ def test_series_top_n_legal_prefix_of_illegal_full_sort(method, values, expected
 @pytest.mark.parametrize("method", ["nlargest", "nsmallest"])
 @pytest.mark.parametrize("values", [[3.0, float("nan"), 1.0], [None, 2, None, 1], [None, None], [float("nan"), float("nan")]])
 @pytest.mark.parametrize("n", [1, 3, 10])
-def test_series_top_n_keeps_missing_last(method, values, n):
+def test_series_top_n_keeps_only_regular_values(method, values, n):
     import pandas as pd
 
     s = volas.DataFrame({"value": values})["value"]
     result = getattr(s, method)(n)
-    expected = getattr(pd.Series(values, dtype="Float64"), method)(n)
+    expected = getattr(pd.Series(values, dtype="Float64").dropna(), method)(n)
     assert result.dtype == s.dtype
     assert result.index.tolist() == expected.index.tolist()
     pd.testing.assert_series_equal(pd.Series([None if value is volas.NA else value for value in result.to_list()], dtype="Float64"), expected.reset_index(drop=True))
@@ -77,12 +77,12 @@ def test_series_top_n_keeps_missing_last(method, values, n):
 @pytest.mark.parametrize("method", ["nlargest", "nsmallest"])
 @pytest.mark.parametrize("values", [[3.0, float("nan"), 1.0], [None, 2, None, 1], [None, None], [float("nan"), float("nan")]])
 @pytest.mark.parametrize("n", [1, 3, 10])
-def test_frame_top_n_keeps_missing_rows_last_like_the_series(method, values, n):
+def test_frame_top_n_keeps_only_regular_rows_like_the_series(method, values, n):
     import pandas as pd
 
     df = volas.DataFrame({"value": values, "row": list(range(len(values)))})
     result = getattr(df, method)(n, "value")
-    expected = getattr(pd.DataFrame({"value": pd.Series(values, dtype="Float64")}), method)(n, "value")
+    expected = getattr(pd.DataFrame({"value": pd.Series(values, dtype="Float64")}).dropna(), method)(n, "value")
     assert result.index.tolist() == expected.index.tolist()
     assert result.index.tolist() == getattr(df["value"], method)(n).index.tolist()
     assert result["row"].to_list() == expected.index.tolist()
@@ -136,17 +136,20 @@ def test_range_append_refusal_keeps_index_columns_and_cache(cached, exc, message
 
 
 @pytest.mark.parametrize("method", ["nlargest", "nsmallest"])
-def test_top_n_datetime_keeps_stable_all_missing_rows(method):
+def test_top_n_datetime_preserves_the_label_dtype_for_an_empty_result(method):
     labels = volas.to_datetime(["2021-01-01", "2021-01-02"])
     s = volas.DataFrame({"value": [None, None]}, index=labels.to_numpy())["value"]
     result = getattr(s, method)(10)
-    assert result.index.tolist() == s.index.tolist()
-    assert result.isna().to_list() == [True, True]
+    assert result.index.dtype == s.index.dtype
+    assert result.index.tolist() == []
+    assert s.isna().to_list() == [True, True]
 
 
-def test_top_n_checks_final_missing_row_labels_too():
+def test_top_n_checks_monotonic_labels_of_the_selected_rows():
     labels = volas.to_datetime(["2021-01-01", "2021-01-02", "2021-01-03"])
     s = volas.DataFrame({"value": [3, None, 1]}, index=labels.to_numpy())["value"]
     assert s.nlargest(2).to_list() == [3, 1]
+    assert s.nlargest(3).to_list() == [3, 1]
+    regular = volas.DataFrame({"value": [3, 0, 1]}, index=labels.to_numpy())["value"]
     with pytest.raises(ValueError, match="monotonic"):
-        s.nlargest(3)
+        regular.nlargest(3)

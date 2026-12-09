@@ -368,14 +368,16 @@ fn bank_sizes(mut points: &[Checkpoint]) -> impl Iterator<Item = usize> + '_ {
 
 fn points_resident<'a>(points: impl Iterator<Item = &'a Checkpoint>) -> u128 {
     let mut prior = None;
+    let mut proof_page = None;
     points.fold(0u128, |total, point| {
+        let proof = point.binding.resident_bytes(&mut proof_page);
         let words = point.state.as_ref().map_or(0, |state| {
             let identity = state.identity();
             if prior.replace(identity) == Some(identity) { 0 } else { state.allocated_bytes() }
         });
         let raw = point.raw.capacity() as u128 * size_of::<(String, Column)>() as u128
             + point.raw.iter().map(|(name, column)| name.capacity() as u128 + column.allocated_bytes()).sum::<u128>();
-        total.saturating_add(words).saturating_add(raw)
+        total.saturating_add(words).saturating_add(raw).saturating_add(proof)
     })
 }
 
@@ -726,7 +728,7 @@ impl Anchors {
         self.keep_all_after(checkpoints, None, |_| Ok(()))
     }
 
-    pub(super) fn keep_all_after<T>(
+    pub(in crate::dataframe) fn keep_all_after<T>(
         &self, mut incoming: Vec<Checkpoint>, cap: Option<u64>, commit: impl FnOnce(u128) -> Result<T>,
     ) -> Result<T> {
         if incoming.is_empty() { return commit(0); }

@@ -13,7 +13,8 @@ use volas_numeric::wide::Wide;
 use crate::guard::Slide;
 use crate::guard::state_after;
 use crate::raw::kernels;
-use volas_core::missing::InputFact;
+mod choppiness;
+pub use choppiness::{chop, chop_with, chop_with_fact};
 
 /// PSY (心理线): `100 * mean(up, n)`, where `up[i] = 1` when `close[i] > close[i-1]`. The
 /// first bar has no prior close, so no flag: the first full window of `n` flags ends at
@@ -249,7 +250,7 @@ pub fn cmf_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f
     let term_scratch = std::cell::OnceCell::new();
     let term_budget = || crate::window::scratch::lazy_sum_recovery(&term_scratch, rows, workspace.as_ref(), live + flow_bytes);
     for row in 0..rows {
-        match mfv_in(bars, row, term_budget) {
+        match mfv_in(bars.map(|column| column[row]), term_budget) {
             Ok(value) => flow.push(value),
             Err(error) => {
                 states.allocation_failed(error);
@@ -270,7 +271,7 @@ pub fn cmf_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f
         let (scanned, mut horizon) = captured.get();
         // Composition visits available marks and terminals in row order.
         for row in scanned..end {
-            horizon = cmf_recovery_horizon(bars, n, row, horizon);
+            horizon = cmf_recovery_horizon(bars.map(|column| column[row]), n, horizon);
         }
         captured.set((end, horizon));
         out.push(horizon as f64);
@@ -280,7 +281,7 @@ pub fn cmf_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f
     let mut wide = None;
     let mut horizon = 0;
     for (i, (flow, vol)) in sum_mfv.iter_mut().zip(sum_vol).enumerate() {
-        horizon = cmf_recovery_horizon(bars, n, i, horizon);
+        horizon = cmf_recovery_horizon(bars.map(|column| column[i]), n, horizon);
         let value = *flow / vol;
         *flow = if n > 0 && i + 1 >= n && (horizon != 0
             || (!volume_finite && vol.is_infinite())
@@ -307,10 +308,10 @@ pub fn cmf_workset(rows: usize) -> crate::raw::KernelWorkset {
 }
 
 #[inline]
-fn cmf_recovery_horizon(bars: [&[f64]; 4], n: usize, row: usize, previous: usize) -> usize {
+fn cmf_recovery_horizon(bar: [f64; 4], n: usize, previous: usize) -> usize {
     #[cfg(test)]
     volas_numeric::exact::work::count_statistic_work(1);
-    if super::volume::money_flow_needs_recovery(bars.map(|column| column[row])) {
+    if super::volume::money_flow_needs_recovery(bar) {
         n
     } else {
         previous.saturating_sub(1)
@@ -324,13 +325,30 @@ fn cmf_wide(
     wide: &mut Option<(crate::window::scratch::QuotientRecovery<false>, SlidingWideSum)>,
     workspace: Option<&volas_core::materialization::AdmittedWorkspace>, live: u128,
 ) -> volas_core::Result<f64> {
-    use crate::window::scratch::{QuotientRecovery, recovery_capacity};
+    cmf_wide_at(|row| [high[row], low[row], close[row], volume[row]], n, i, value, wide, workspace, live)
+}
+
+fn cmf_recovery_storage(
+    n: usize, workspace: Option<&volas_core::materialization::AdmittedWorkspace>, live: u128,
+) -> volas_core::Result<(usize, u128)> {
+    let ring = SlidingWideSum::compact_storage(n)
+        .ok_or_else(|| volas_core::VolasError::Memory("cannot reserve money flow recovery".into()))?;
+    let spill = crate::window::scratch::recovery_capacity(workspace, live + ring as u128, n, "money flow recovery")?;
+    Ok((ring, spill))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmf_wide_at(
+    bar: impl Fn(usize) -> [f64; 4], n: usize, i: usize, value: f64,
+    wide: &mut Option<(crate::window::scratch::QuotientRecovery<false>, SlidingWideSum)>,
+    workspace: Option<&volas_core::materialization::AdmittedWorkspace>, live: u128,
+) -> volas_core::Result<f64> {
+    use crate::window::scratch::QuotientRecovery;
     use volas_numeric::quotient::QuotientSum;
     use volas_numeric::wide::Wide;
 
     let failure = || volas_core::VolasError::Memory("cannot reserve money flow recovery".into());
-    let ring_bytes = SlidingWideSum::compact_storage(n).ok_or_else(failure)?;
-    let limit = recovery_capacity(workspace, live + ring_bytes as u128, n, "money flow recovery")?;
+    let (ring_bytes, limit) = cmf_recovery_storage(n, workspace, live)?;
     if wide.is_none() {
         let ring = SlidingWideSum::try_new(n, ring_bytes).map_err(|_| failure())?;
         *wide = Some((QuotientRecovery::new(n), ring));
@@ -338,98 +356,22 @@ fn cmf_wide(
     let (flow, total_volume) = wide.as_mut().expect("admitted recovery workspaces");
     flow.budget.set_limit(limit).map_err(|_| failure())?;
     flow.sum.try_step_in(i, &flow.budget, |j| {
-        let [h, l, c, v] = [high[j], low[j], close[j], volume[j]];
+        let [h, l, c, v] = bar(j);
         if missing::any_of(&[h, l, c, v]) {
             return Ok(None);
         }
         let mut term = QuotientSum::default();
         if h > l && v != 0.0 {
+            if [h, l, c, v].iter().any(|value| !value.is_finite()) { return Ok(None); }
             let location = super::volume::exact_flow_location(h, l, c);
             super::volume::add_money_flow_quotient_in(&mut term, location, h, l, v, &flow.budget)?;
         }
         Ok(Some(term))
     }).map_err(|_| failure())?;
-    total_volume.try_step(i, |j| Wide::of(volume[j])).map_err(|_| failure())?;
+    total_volume.try_step(i, |j| Wide::of(bar(j)[3])).map_err(|_| failure())?;
+    if !total_volume.total().is_finite() { return Ok(value); }
     let divisor = total_volume.finite_expansion().expect("compact input domain");
     Ok(flow.sum.try_divided_by_in(divisor, &flow.budget).map_err(|_| failure())?.unwrap_or(value))
-}
-
-/// CHOP Choppiness Index: `100 * log10( sum_n(TR) / (HHV_n(high) - LLV_n(low)) ) / log10(n)`.
-/// Source: TradingView — Choppiness Index.
-pub fn chop(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize) -> Vec<f64> {
-    chop_with(high, low, close, n, origin, false)
-}
-
-/// CHOP with a remembered bound on the price inputs.
-pub fn chop_with(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize, bounded: bool) -> Vec<f64> {
-    chop_with_fact(high, low, close, n, origin, bounded.then_some(InputFact::Bounded))
-}
-
-/// Batch CHOP with any magnitude proof already established by the caller.
-#[doc(hidden)]
-pub fn chop_with_fact(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize, fact: Option<InputFact>) -> Vec<f64> {
-    if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
-    let tr = super::tr_with(high, low, close, fact.is_some_and(|fact| fact != InputFact::NonFinite));
-    let mut ratios = super::sum_internal(&tr, n, origin);
-    let (hh, ll) = kernels::rolling_max_min(&high[..close.len()], &low[..close.len()], n);
-    let denom = (n as f64).log10();
-    let first = n.min(ratios.len());
-    let ready = &mut ratios[first..];
-    let extents = hh[first..].iter().zip(&ll[first..]);
-    // In-band prices lie on a 2^-452 grid. A nonzero TR sum is between
-    // 2^-452 and 2^465, and a nonzero width is between 2^-452 and 2^401.
-    // All nonzero finite quotients are normal.
-    if fact == Some(InputFact::WithinBand) {
-        for (total, (&high, &low)) in ready.iter_mut().zip(extents) {
-            *total = 100.0 * (*total / (high - low)).log10() / denom;
-        }
-        return ratios;
-    }
-    // TR starts at row 1. Form and mark quotients in a separate arithmetic
-    // pass so the division can vectorize and the ordinary log loop stays plain.
-    for (total, (&high, &low)) in ready.iter_mut().zip(extents) {
-        let ratio = *total / (high - low);
-        // An overflowing width gives a zero quotient (or NaN if the total also
-        // overflowed). A subnormal sum can lose precision even for a normal ratio.
-        let recover = total.is_infinite()
-            | (total.abs() < f64::MIN_POSITIVE)
-            | (ratio.abs() < f64::MIN_POSITIVE);
-        *total = std::hint::select_unpredictable(recover, f64::INFINITY, ratio);
-    }
-    if volas_core::missing::any_nonfinite(ready) {
-        chop_finish_wide([high, low, close], &tr, [&hh, &ll], n, denom, ready);
-    } else {
-        for ratio in ready {
-            *ratio = 100.0 * ratio.log10() / denom;
-        }
-    }
-    ratios
-}
-
-#[cold]
-#[inline(never)]
-fn chop_finish_wide([high, low, close]: [&[f64]; 3], tr: &[f64], [hh, ll]: [&[f64]; 2], n: usize, denom: f64, ratios: &mut [f64]) {
-    use volas_numeric::wide::Wide;
-
-    let mut ranges = SlidingWideSum::new(n.max(1));
-    let mut fitted = SlidingWideSum::new(n.max(1));
-    let scale = volas_numeric::algebra::fit(n.saturating_mul(2));
-    for (i, ratio) in (n..).zip(ratios) {
-        let log = if ratio.is_infinite() {
-            ranges.step(i, |j| Wide::of(tr[j]));
-            let plain = ranges.total();
-            let total = if plain.is_finite() || plain.value().is_nan() {
-                plain
-            } else {
-                fitted.step(i, |j| Wide::of(super::tr_scaled([high[j], low[j], close[j - 1]], scale)));
-                Wide::of(fitted.total().value()) / Wide::of(scale)
-            };
-            (total / Wide::difference(hh[i], ll[i])).log10()
-        } else {
-            ratio.log10()
-        };
-        *ratio = 100.0 * log / denom;
-    }
 }
 
 /// KST Know Sure Thing (Pring): `1*RCMA1 + 2*RCMA2 + 3*RCMA3 + 4*RCMA4`, where
@@ -467,24 +409,54 @@ fn kst_weighted_sum([a, b, c, d]: [f64; 4]) -> f64 {
     a + 2.0 * b + 3.0 * c + 4.0 * d
 }
 
+#[inline]
+fn kst_roc<const COMPLETE: bool>(current: f64, prior: f64) -> f64 {
+    if COMPLETE || (current.is_finite() && prior.is_finite()) {
+        super::momentum::unguarded_roc_value(current, prior)
+    } else {
+        ((current - prior) / prior) * 100.0
+    }
+}
+
 #[cold]
 #[inline(never)]
-fn kst_value_wide(close: &[f64], row: usize, legs: [f64; 4]) -> f64 {
+fn kst_value_wide(
+    close: impl Fn(usize) -> f64, row: usize, legs: [f64; 4], budget: &volas_numeric::SpillBudget,
+) -> Result<f64, volas_numeric::SpillExhausted> {
     if legs.iter().all(|v| v.is_finite()) {
-        return volas_numeric::scale::widened(legs, 1, kst_weighted_sum);
+        return Ok(volas_numeric::scale::widened(legs, 1, kst_weighted_sum));
     }
     use volas_numeric::quotient::QuotientSum;
     use volas_numeric::wide::Wide;
+    let term = |bar, lag| {
+        let [current, prior] = [close(bar), close(bar - lag)];
+        kst_roc::<false>(current, prior)
+    };
+    if KST_LEGS.into_iter().any(|(lag, width)| (row + 1 - width..=row).any(|bar| term(bar, lag).is_nan())) {
+        return Ok(f64::NAN);
+    }
     let mut sum = QuotientSum::default();
-    // A common denominator keeps the weighted legs together until rounding.
-    const DIVISOR: usize = 30;
+    const DIVISOR: f64 = 30.0;
     for (leg, (lag, width)) in KST_LEGS.into_iter().enumerate() {
-        let weight = ((leg + 1) * DIVISOR / width) as f64;
+        let weight = ((leg + 1) * 30 / width) as f64;
         for bar in row + 1 - width..=row {
-            super::momentum::add_wide_roc(&mut sum, close, lag, bar, weight);
+            let [current, prior] = [close(bar), close(bar - lag)];
+            let value = kst_roc::<false>(current, prior);
+            if value.is_infinite() && current.is_finite() && prior.is_finite() && prior != 0.0 {
+                let weight = Wide::of(weight * 100.0);
+                let mut scaled = volas_numeric::wide::WideSum::default();
+                scaled.try_add_float_product_bounded(Wide::of(prior), Wide::of(DIVISOR))?;
+                sum.try_add_weighted_sum_ratio_in(
+                    volas_numeric::wide::WideSum::from_wide(Wide::of(current)),
+                    scaled, weight, budget,
+                )?;
+                sum.try_add_weighted_ratio_in(-weight, Wide::of(DIVISOR), Wide::of(1.0), budget)?;
+            } else {
+                sum.try_add_weighted_ratio_in(Wide::of(value), Wide::of(DIVISOR), Wide::of(weight), budget)?;
+            }
         }
     }
-    sum.divided_by(Wide::of(DIVISOR as f64))
+    sum.try_total_in(budget)
 }
 
 mod emv;
@@ -691,11 +663,11 @@ pub fn pvi_resume_one(
 /// One bar's money-flow volume, as [`cmf`] sums it: AD's own term.
 #[inline]
 fn mfv_in<'a>(
-    bars: [&[f64]; 4], row: usize, budget: impl FnOnce() -> volas_core::Result<&'a volas_numeric::SpillBudget>,
+    bar: [f64; 4], budget: impl FnOnce() -> volas_core::Result<&'a volas_numeric::SpillBudget>,
 ) -> volas_core::Result<f64> {
     #[cfg(test)]
     volas_numeric::exact::work::count_statistic_work(1);
-    super::volume::money_flow_volume_in(bars.map(|column| column[row]), budget)
+    super::volume::money_flow_volume_in(bar, budget)
 }
 
 /// [`cmf`]'s state after the rows: its two sums' states.
@@ -723,8 +695,17 @@ pub fn cmf_step_in(
     state: &[f64], next: &mut [f64], workspace: Option<&volas_core::materialization::AdmittedWorkspace>, resident: u128,
 ) -> volas_core::Result<Option<f64>> {
     if !crate::missing::same_len(&[high, low, close, volume]) { return Ok(None); }
+    if row >= close.len() { return Ok(None); }
+    cmf_step_at(|j| [high[j], low[j], close[j], volume[j]], n, row, state, next, workspace, resident)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cmf_step_at(
+    bar: impl Fn(usize) -> [f64; 4], n: usize, row: usize,
+    state: &[f64], next: &mut [f64], workspace: Option<&volas_core::materialization::AdmittedWorkspace>, resident: u128,
+) -> volas_core::Result<Option<f64>> {
     const S: usize = super::SUM_STATE;
-    if row >= close.len() || state.len() != CMF_STATE_WORDS || next.len() != CMF_STATE_WORDS {
+    if n == 0 || row == usize::MAX || state.len() != CMF_STATE_WORDS || next.len() != CMF_STATE_WORDS {
         return Ok(None);
     }
     let Some(previous) = crate::guard::decode_state_count(state[2 * S]).filter(|&horizon| horizon <= n) else {
@@ -732,22 +713,43 @@ pub fn cmf_step_in(
     };
     let mut staged = [0.0; CMF_STATE_WORDS];
     let (n_mfv, n_vol) = staged[..2 * S].split_at_mut(S);
-    let bars = [high, low, close, volume];
+    let horizon = cmf_recovery_horizon(bar(row), n, previous);
+    let full = (row + 1 >= n).then_some(row + 1);
+    let quote_fifo = || cmf_recovery_storage(n, workspace, resident);
+    if full.is_some() && horizon != 0 { quote_fifo()?; }
+    let volume = |j| {
+        #[cfg(test)]
+        volas_numeric::exact::work::count_statistic_work(1);
+        bar(j)[3]
+    };
+    let volume_scratch = std::cell::OnceCell::new();
+    let Some(vol) = super::math_ops::try_sum_row_with_terms(
+        n, row, |j| Ok(volume(j)), &state[S..2 * S], n_vol, || {
+            // The staged sum may need an exact re-sum before it can report
+            // overflow. If the FIFO cannot fit, decide that prerequisite with
+            // a fixed-size sum of the same finite terms.
+            if let (Some(end), Err(refusal)) = (full, quote_fifo()) {
+                let mut total = volas_numeric::exact::SliceSum::default();
+                let all_finite = (end - n..end).map(volume).all(|value| {
+                    if !value.is_finite() { return false; }
+                    total.add(value);
+                    true
+                });
+                if all_finite && total.total().is_infinite() { return Err(refusal); }
+            }
+            crate::window::scratch::lazy_sum_recovery(&volume_scratch, n, workspace, resident)
+        },
+    )? else { return Ok(None); };
+    if vol.is_infinite() { quote_fifo()?; }
     let scratch = std::cell::OnceCell::new();
     let budget = || crate::window::scratch::lazy_sum_recovery(&scratch, n, workspace, resident);
     let Some(flow) = super::math_ops::try_sum_row_with_terms(
-        n, row, |j| mfv_in(bars, j, budget), &state[..S], n_mfv, budget,
+        n, row, |j| mfv_in(bar(j), budget), &state[..S], n_mfv, budget,
     )? else { return Ok(None); };
-    let Some(vol) = super::try_sum_row_in(n, row, |j| {
-        #[cfg(test)]
-        volas_numeric::exact::work::count_statistic_work(1);
-        volume[j]
-    }, &state[S..2 * S], n_vol, workspace, resident)? else { return Ok(None); };
     let value = flow / vol;
-    let horizon = cmf_recovery_horizon(bars, n, row, previous);
     staged[2 * S] = horizon as f64;
-    let recover = n > 0 && row + 1 >= n && (flow.is_infinite() || vol.is_infinite() || horizon != 0);
-    let value = if recover { cmf_wide(bars, n, row, value, &mut None, workspace, resident)? } else { value };
+    let recover = full.is_some() && (flow.is_infinite() || vol.is_infinite() || horizon != 0);
+    let value = if recover { cmf_wide_at(bar, n, row, value, &mut None, workspace, resident)? } else { value };
     next.copy_from_slice(&staged);
     Ok(Some(value))
 }
@@ -787,7 +789,7 @@ pub fn dpo_step(close: &[f64], n: usize, row: usize, state: &[f64], next: &mut [
 
 /// KST's four `(rate-of-change period, SMA period)` pairs.
 const KST_LEGS: [(usize, usize); 4] = [(10, 10), (15, 10), (20, 10), (30, 15)];
-const KST_FIRST: usize = KST_LEGS[3].0 + KST_LEGS[3].1 - 1;
+pub(crate) const KST_FIRST: usize = KST_LEGS[3].0 + KST_LEGS[3].1 - 1;
 
 /// [`kst`]'s state after the rows of `close`: its four SMAs'.
 pub fn kst_state(close: &[f64], origin: usize) -> Option<Vec<f64>> {
@@ -807,20 +809,43 @@ pub const KST_STATE_WORDS: usize = 4 * kernels::SMA_STATE;
 volas_numeric::fma_dispatch! {
 #[inline]
 fn kst_row[const COMPLETE: bool]::[COMPLETE](close: &[f64], row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    const S: usize = kernels::SMA_STATE;
-    if row >= close.len() || state.len() != 4 * S || next.len() != 4 * S {
-        return None;
-    }
-    let mut staged = [0.0; 4 * S];
-    let mut r = [0.0; 4];
-    for (k, (roc, sma)) in KST_LEGS.into_iter().enumerate() {
-        let (s, n) = (&state[k * S..(k + 1) * S], &mut staged[k * S..(k + 1) * S]);
-        r[k] = kernels::sma_step(sma, row, |j| super::momentum::unguarded_roc::<COMPLETE>(close, roc, j), s, n)?;
-    }
-    next.copy_from_slice(&staged);
-    let value = kst_weighted_sum(r);
-    Some(if value.is_finite() || row < KST_FIRST { value } else { kst_value_wide(close, row, r) })
+    if row >= close.len() { return None; }
+    kst_step_at::<COMPLETE>(|j| close[j], row, state, next, None, 0)
+        .expect("unrestricted KST recovery")
 }
+}
+
+pub(crate) fn kst_step_at<const COMPLETE: bool>(
+    close: impl Fn(usize) -> f64, row: usize, state: &[f64], next: &mut [f64],
+    workspace: Option<&volas_core::materialization::AdmittedWorkspace>, resident: u128,
+) -> volas_core::Result<Option<f64>> {
+    const S: usize = kernels::SMA_STATE;
+    if state.len() != KST_STATE_WORDS || next.len() != KST_STATE_WORDS { return Ok(None); }
+    let mut staged = [0.0; KST_STATE_WORDS];
+    let mut legs = [0.0; 4];
+    for (k, (roc, sma)) in KST_LEGS.into_iter().enumerate() {
+        let range = k * S..(k + 1) * S;
+        let term = |j: usize| j.checked_sub(roc).map_or(f64::NAN, |prior| {
+            kst_roc::<COMPLETE>(close(j), close(prior))
+        });
+        let Some(leg) = kernels::sma_step(sma, row, term, &state[range.clone()], &mut staged[range]) else {
+            return Ok(None);
+        };
+        legs[k] = leg;
+    }
+    let value = kst_weighted_sum(legs);
+    let value = if value.is_finite() || row < KST_FIRST {
+        value
+    } else {
+        let budget = volas_numeric::SpillBudget::new(workspace.map_or(u128::MAX, |workspace| {
+            u128::from(workspace.remaining_bytes().unwrap_or(u64::MAX)).saturating_sub(resident)
+        }));
+        kst_value_wide(close, row, legs, &budget).map_err(|_| {
+            volas_core::VolasError::Memory("KST recovery exceeds request capacity".into())
+        })?
+    };
+    next.copy_from_slice(&staged);
+    Ok(Some(value))
 }
 
 #[doc(hidden)]

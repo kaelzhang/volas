@@ -58,7 +58,7 @@ def test_value_counts():
 def test_mode_isin_between():
     assert _s().mode().to_list() == [2.0]
     assert _s().isin([2.0, 3.0]).to_list() == [True, False, True, True, False]
-    assert _s().between(1.5, 2.5).to_list() == [False, False, True, True, False]
+    assert _s().between(1.5, 2.5).to_list() == [False, False, True, True, volas.NA]
 
 
 def test_replace_keeps_dtype():
@@ -102,7 +102,10 @@ def test_rolling_matches_pandas():
         got = getattr(s.rolling(2), m)().to_list()
         want = getattr(p.rolling(2), m)().tolist()
         for g, w in zip(got, want):
-            assert (math.isnan(g) and math.isnan(w)) or g == pytest.approx(w), m
+            if math.isnan(w):
+                assert g is volas.NA, m
+            else:
+                assert g == pytest.approx(w), m
 
 
 def test_expanding_and_ewm_match_pandas():
@@ -129,7 +132,7 @@ def test_interpolate():
     s = volas.DataFrame({"x": [1.0, None, 3.0, None]})["x"]
     out = s.interpolate()
     assert out.to_list()[:3] == [1.0, 2.0, 3.0]
-    assert math.isnan(out.to_list()[3])              # trailing gap stays missing
+    assert out.iloc[3] is volas.NA
 
 
 # --- frame-level utilities ---------------------------------------------------

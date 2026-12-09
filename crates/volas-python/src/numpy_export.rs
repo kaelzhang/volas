@@ -3,7 +3,7 @@
 //! builds from the plan it admits ([`crate::export_plan`]).
 
 use numpy::datetime::{units::Nanoseconds, Datetime};
-use numpy::{PyArray1, PyArrayDescr, PyArrayMethods};
+use numpy::{PyArray1, PyArrayDescr, PyArrayDescrMethods, PyArrayMethods};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PySlice;
@@ -19,9 +19,9 @@ use crate::{scalar_to_py, ExportTarget};
 
 type Instant = Datetime<Nanoseconds>;
 
-/// Move a fresh dense result into NumPy, or encode its validity before export.
+/// Move a fresh result into NumPy, encoding missing float cells in its owned buffer.
 pub(crate) fn column_into_numpy<'py>(py: Python<'py>, col: Column, name: &str) -> PyResult<Bound<'py, PyAny>> {
-    if col.has_missing() {
+    if col.has_missing() && !col.dtype().is_float() {
         return column_to_numpy(py, &col, Some(name), None);
     }
     let mut build = default_plan(py, &col, None)?.admit("NumPy array cells")?;
@@ -421,13 +421,17 @@ enum Explicit<'py> {
     /// directly ([`TextCells`]), every other one converted by NumPy from its
     /// source cells. A `direct` export is a single complete column whose
     /// conversion is the output.
-    Converted { resolved: Bound<'py, PyArrayDescr>, routes: Vec<Route>, writes: Vec<Option<TextCells>>, direct: bool },
+    Converted {
+        resolved: Bound<'py, PyArrayDescr>, routes: Vec<Route>, writes: Vec<Option<TextCells>>, direct: bool,
+        checked_before_resolution: bool,
+    },
 }
 
 /// An explicit-dtype export of some columns, its target decided and its
 /// buffers planned before any row-sized array exists.
 pub(crate) struct ExplicitExport<'py> {
     explicit: Explicit<'py>,
+    requested: Bound<'py, PyArrayDescr>,
     fill: Option<Bound<'py, PyAny>>,
     shape: Vec<usize>,
     frame: bool,
@@ -453,14 +457,10 @@ pub(crate) fn explicit_export<'py>(
         )));
     }
     let shape = if frame { vec![height, cols.len()] } else { vec![height] };
-    let export = |explicit, fill, plan| ExplicitExport { explicit, fill, shape: shape.clone(), frame, plan };
+    let export = |explicit, fill, plan| ExplicitExport { explicit, requested: requested.clone(), fill, shape: shape.clone(), frame, plan };
     if target == ExportTarget::Object {
         admit_shape(&shape, size_of::<usize>())?;
         return Ok(export(Explicit::Objects, na_value.cloned(), object_export_plan(py, cols, height)?));
-    }
-    for col in cols {
-        admit_missing(target, na_value.is_some(), dtype, col.has_missing())?;
-        crate::export_target::admit_values(col, &requested)?;
     }
     if let Some(native) = NativeTarget::of(&requested).filter(|_| cols.iter().all(crate::export_target::reads)) {
         let cells = admit_shape(&shape, 8)?;
@@ -478,11 +478,12 @@ pub(crate) fn explicit_export<'py>(
     for col in cols {
         routes.push(Route::of(col));
     }
-    // Resolve the written descriptor before any row-sized array.
-    let resolved = flexible::resolve(&requested, target, cols, &routes, na_value)?;
-    for col in cols {
-        flexible::admit_resolved(col, &resolved)?;
+    // A value-dependent descriptor must reject incompatible cells before it can read them to infer its layout.
+    let infer = requested.itemsize() == 0 || flexible::generic_time_unit(&requested)?;
+    if infer {
+        ExplicitExport::validate_requested(&requested, na_value.is_some(), cols)?;
     }
+    let resolved = flexible::resolve(&requested, target, cols, &routes, na_value, infer)?;
     let fill = na_value.filter(|_| routes.iter().any(|route| route.masked))
         .map(|value| flexible::admit_fill(value, &resolved)).transpose()?;
     // NumPy's boolean assignment supports a fill on an unspecified time unit
@@ -497,13 +498,37 @@ pub(crate) fn explicit_export<'py>(
     // copying it again merely to assemble a single column.
     let direct = !frame && !routes[0].masked && writes[0].is_none();
     let plan = flexible::plan(py, &shape, &resolved, cols, &routes, &writes, direct)?;
-    Ok(export(Explicit::Converted { resolved, routes, writes, direct }, fill, plan))
+    Ok(export(Explicit::Converted { resolved, routes, writes, direct, checked_before_resolution: infer }, fill, plan))
 }
 
 impl<'py> ExplicitExport<'py> {
-    /// The most bytes the export holds at once.
-    pub(crate) fn peak(&self) -> u128 {
-        self.plan.peak()
+    /// The most bytes the export holds at once, if the values fit its target.
+    pub(crate) fn peak(&self, cols: &[Column]) -> PyResult<u128> {
+        Self::validate_values(&self.explicit, &self.requested, self.fill.is_some(), cols)?;
+        Ok(self.plan.peak())
+    }
+
+    fn validate_requested(requested: &Bound<'_, PyArrayDescr>, filled: bool, cols: &[Column]) -> PyResult<()> {
+        let target = ExportTarget::of(requested);
+        for col in cols {
+            admit_missing(target, filled, requested.as_any(), col.has_missing())?;
+            crate::export_target::admit_values(col, requested)?;
+        }
+        Ok(())
+    }
+
+    fn validate_values(
+        explicit: &Explicit<'_>, requested: &Bound<'_, PyArrayDescr>, filled: bool, cols: &[Column],
+    ) -> PyResult<()> {
+        if !matches!(explicit, Explicit::Objects | Explicit::Converted { checked_before_resolution: true, .. }) {
+            Self::validate_requested(requested, filled, cols)?;
+        }
+        if let Explicit::Converted { resolved, .. } = explicit {
+            for col in cols {
+                flexible::admit_resolved(col, resolved)?;
+            }
+        }
+        Ok(())
     }
 
     /// Admit the plan, then build the export of `cols` by it, `na_value` at
@@ -516,10 +541,11 @@ impl<'py> ExplicitExport<'py> {
             Explicit::Converted { .. } => "NumPy array cells and conversion workspace",
         };
         let mut build = self.plan.admit(role)?;
+        Self::validate_values(&self.explicit, &self.requested, na_value.is_some(), cols)?;
         let out = match &self.explicit {
             Explicit::Objects => object_array(py, &mut build, cols, self.shape[0], self.frame, na_value)?,
             Explicit::Native(native) => native_to_numpy(py, &mut build, *native, cols, &self.shape, na_value, self.frame)?,
-            Explicit::Converted { resolved, routes, writes, direct } => {
+            Explicit::Converted { resolved, routes, writes, direct, .. } => {
                 converted_to_numpy(py, &mut build, cols, &self.shape, resolved, routes, writes, *direct, na_value, self.frame)?
             }
         };
@@ -658,24 +684,35 @@ pub(crate) fn array_dtype<'py>(py: Python<'py>, dtype: Option<Py<PyAny>>, copy: 
     dtype.map(|dt| py.import("numpy")?.call_method1("dtype", (dt,))?.getattr("base")).transpose()
 }
 
-/// Transfer dense storage to the admitted NumPy array.
+/// Transfer owned storage to the admitted NumPy array.
 struct NumpyExport<'py, 'a>(Python<'py>, &'a mut Build);
 
 impl<'py> ColumnExport for NumpyExport<'py, '_> {
     type Output = PyResult<Bound<'py, PyAny>>;
 
-    fn f64(self, v: ColumnBuffer<f64>) -> Self::Output { self.values(v) }
-    fn f32(self, v: ColumnBuffer<f32>) -> Self::Output { self.values(v) }
+    fn f64(self, v: ColumnBuffer<f64>, valid: &Validity) -> Self::Output { self.float_values(v, valid, f64::NAN) }
+    fn f32(self, v: ColumnBuffer<f32>, valid: &Validity) -> Self::Output { self.float_values(v, valid, f32::NAN) }
     fn i64(self, v: ColumnBuffer<i64>, _: &Validity) -> Self::Output { self.values(v) }
     fn i32(self, v: ColumnBuffer<i32>, _: &Validity) -> Self::Output { self.values(v) }
     fn bool(self, v: ColumnBuffer<bool>, _: &Validity) -> Self::Output { self.values(v) }
     fn str(self, v: &StrBuffer, valid: &Validity) -> Self::Output { string_array(self.0, self.1, v, valid) }
-    fn datetime(self, v: ColumnBuffer<i64>) -> Self::Output {
+    fn datetime(self, v: ColumnBuffer<i64>, _: &Validity) -> Self::Output {
         self.values(v)?.call_method1("view", ("datetime64[ns]",))
     }
 }
 
 impl<'py> NumpyExport<'py, '_> {
+    fn float_values<T: numpy::Element + volas_core::Element + Copy + Send + Sync>(
+        self, v: ColumnBuffer<T>, valid: &Validity, nan: T,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let n = v.len();
+        self.1.values(self.0, || {
+            let mut values = v.into_vec();
+            valid.fill_missing(&mut values, nan);
+            Ok(values)
+        }, n)
+    }
+
     fn values<T: numpy::Element + volas_core::Element + Send + Sync>(self, v: ColumnBuffer<T>) -> PyResult<Bound<'py, PyAny>> {
         let n = v.len();
         self.1.values(self.0, || Ok(v.into_vec()), n)

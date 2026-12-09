@@ -16,6 +16,7 @@ use crate::bind::bind_bare;
 use crate::complete::BoundCommand;
 use crate::spec::Resume;
 use crate::types::{Ast, Bound, BoundNode, Command, Node};
+use states::can_carry;
 
 // A declined continuation is distinct from a failed allocation.
 macro_rules! continued {
@@ -30,8 +31,9 @@ mod chain;
 pub(crate) mod plan;
 pub(crate) use chain::plan as continuation_for;
 pub(crate) mod history;
+pub(crate) mod window_context;
 mod initial_state;
-mod mavp;
+pub(crate) mod mavp;
 pub(crate) use mavp::values as mavp_values;
 pub(crate) mod prefix;
 pub(crate) mod resume;
@@ -55,6 +57,7 @@ pub use recurrence::{resume_cache, uses_resume_cache, CacheResume};
 pub(crate) use recurrence::typed_values;
 pub use states::{capture_states, execute_with_states, execute_with_states_and_anchors, execute_with_states_and_anchors_in, execute_for_cache, TerminalStates, WithCheckpoints, WithStates};
 pub use states::execute_for_live_cache;
+pub(crate) use states::{freeze_endpoints, publication_endpoints};
 
 /// The bound command run by a continuation, including a bare command name.
 fn as_command(node: &BoundNode) -> Option<Cow<'_, Command<Bound>>> {
@@ -94,37 +97,12 @@ fn operand_lookback(cmd: &Command<Bound>) -> usize {
     cmd.series.iter().map(crate::lookback::lookback_node).max().unwrap_or(0)
 }
 
-/// A fixed physical tail cannot reconstruct an arbitrary observation window.
-fn can_carry(node: &Ast, options: volas_core::IndicatorOptions) -> bool {
-    if options.window_clock == volas_core::Clock::Positions {
-        return true;
-    }
-    match node.continuation() {
-        crate::types::Continuation::Own(cmd) => !cmd.series.iter().any(|node| needs_observation_prefix(node, options)),
-        crate::types::Continuation::Chain(plan) => {
-            !needs_observation_prefix(&plan.top, options) && plan.nodes.iter().all(|child| can_carry(child, options))
-        }
-        crate::types::Continuation::None => false,
-    }
-}
-
-pub(crate) fn needs_observation_prefix(node: &BoundNode, options: volas_core::IndicatorOptions) -> bool {
-    match node {
-        Node::Command(cmd) if cmd.args.slot.is_some() => false,
-        Node::Unary { operand, .. } => needs_observation_prefix(operand, options),
-        Node::Binary { left, right, .. } => needs_observation_prefix(left, options) || needs_observation_prefix(right, options),
-        _ => as_command(node).is_some_and(|cmd| {
-            let generic_window = crate::exec::cycle::window_request(&cmd.name, &cmd.args.values, options).is_some();
-            (cmd.args.spec.lookback_of(&cmd.args) > 0 && !generic_window)
-                || cmd.series.iter().any(|node| needs_observation_prefix(node, options))
-        }),
-    }
-}
+use window_context::needs_observation_prefix;
 
 fn holds_operands(df: &volas_core::DataFrame, node: &Ast, from: usize, since: usize, options: volas_core::IndicatorOptions) -> bool {
-    can_carry(node, options) && from >= crate::lookback::first_real_row(df.origin(), since, || match node.continuation() {
-        crate::types::Continuation::Own(cmd) if recurrence::typed_codec(&bound(cmd), options)
-            .is_ok_and(|codec| codec.is_some()) => operand_lookback(cmd),
+    let full_prefix = (df.origin() == since).then_some(from);
+    states::can_carry_prefix(node, options, full_prefix) && from >= crate::lookback::first_real_row(df.origin(), since, || match node.continuation() {
+        crate::types::Continuation::Own(cmd) => operand_lookback(cmd),
         _ => node.resume_inputs(),
     })
 }

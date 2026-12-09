@@ -68,14 +68,18 @@ def test_value_counts_kwargs():
     assert asc.to_list() == [1, 3]                       # least frequent first
     # dropna=False: a volas index has no missing-label slot -> clean error,
     # never a silent drop (documented divergence; use isna().sum()).
-    with pytest.raises(ValueError):
-        s.value_counts(dropna=False)
+    assert s.value_counts(dropna=False).equals(s.value_counts())
+    missing = volas.DataFrame({"x": [*s.to_list(), volas.NA]})["x"]
+    with pytest.raises(ValueError, match="missing-label slot"):
+        missing.value_counts(dropna=False)
 
 
-# DataFrame and Series parameter parity: rank na_option + fillna limit
+# DataFrame and Series parameter parity: rank and fillna limit
 def test_frame_kwarg_symmetry():
     df = volas.DataFrame({"a": [3.0, None, 1.0]})
-    assert df.rank(na_option="top")["a"].to_list() == [3.0, 1.0, 2.0]
+    with pytest.raises(TypeError, match="na_option"):
+        df.rank(na_option="top")
+    assert df.rank()["a"].to_list() == [2.0, volas.NA, 1.0]
     assert df.fillna(0.0, limit=0)["a"].isna().to_list() == [False, True, False]
 
 
@@ -93,4 +97,6 @@ def test_rolling_zero_waiver():
 def test_ewm_full_decay_quartet():
     import inspect
     assert set(inspect.signature(_s().ewm).parameters) == {
-        "com", "span", "halflife", "alpha", "min_periods", "adjust", "ignore_na"}
+        "com", "span", "halflife", "alpha", "min_periods", "adjust", "ignore_na", "nan_policy"}
+    with pytest.raises(ValueError, match="nan_policy"):
+        _s().ewm(alpha=0.5, nan_policy="unknown")

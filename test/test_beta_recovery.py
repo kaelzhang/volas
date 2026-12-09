@@ -187,7 +187,7 @@ def test_beta_overflow_recovery_feeds_the_recursive_period_bank():
     beta = 'beta:2@x,y'
     mavp = f'mavp:2,4,1@({beta}),p'
     cols = {'x': prices, 'y': prices, 'p': periods}
-    expected = DataFrame({'returns': [math.nan, math.nan] + [1.] * 14, 'p': periods}).exec(
+    expected = DataFrame({'returns': [None, None] + [1.] * 14, 'p': periods}).exec(
         'mavp:2,4,1@returns,p',
     )
     np.testing.assert_array_equal(DataFrame(cols).exec(mavp), expected)

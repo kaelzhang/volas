@@ -38,12 +38,20 @@ fn tracker(series: &[f64], period: usize, up: bool) -> Vec<f64> {
     out
 }
 
-/// The missing-window rule: a window holding a NaN / infinite bar is NaN.
-fn blanked(mut out: Vec<f64>, series: &[f64], window: usize) -> Vec<f64> {
-    for (i, cell) in out.iter_mut().enumerate() {
-        if i + 1 >= window && series[i + 1 - window..=i].iter().any(|x| !x.is_finite()) {
-            *cell = f64::NAN;
+/// A NaN invalidates the result for its window. Infinities compete with other extrema.
+fn ieee_window(series: &[f64], period: usize, up: bool) -> Vec<f64> {
+    let mut out = vec![f64::NAN; series.len()];
+    if period == 0 || period >= series.len() { return out; }
+    for (end, value) in out.iter_mut().enumerate().skip(period) {
+        let bar = &series[end - period..=end];
+        if bar.iter().any(|value| value.is_nan()) { continue; }
+        let mut extreme = 0;
+        for (i, &candidate) in bar.iter().enumerate().skip(1) {
+            if (up && candidate >= bar[extreme]) || (!up && candidate <= bar[extreme]) {
+                extreme = i;
+            }
         }
+        *value = (100.0 / period as f64) * extreme as f64;
     }
     out
 }
@@ -86,7 +94,7 @@ fn check(series: &[f64], period: usize) {
             // The fact a caller may state: clean prices give the tracker itself.
             assert!(same(&line(true), &raw), "up={up} period={period} complete: {series:?}");
         }
-        assert!(same(&line(false), &blanked(raw, series, period + 1)), "up={up} period={period}: {series:?}");
+        assert!(same(&line(false), &ieee_window(series, period, up)), "up={up} period={period}: {series:?}");
     }
 }
 

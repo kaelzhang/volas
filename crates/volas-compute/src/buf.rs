@@ -112,6 +112,21 @@ impl OutBuf {
         }
     }
 
+    /// Initialize the warm-up of a result already reserved by its caller.
+    #[inline]
+    pub(crate) fn from_reserved(mut v: Vec<f64>, n: usize, warm: usize) -> Self {
+        assert!(v.is_empty() && v.capacity() >= n);
+        let warm = warm.min(n);
+        for slot in &mut v.spare_capacity_mut()[..warm] {
+            slot.write(f64::NAN);
+        }
+        #[cfg(debug_assertions)]
+        for slot in &mut v.spare_capacity_mut()[warm..n] {
+            slot.write(POISON);
+        }
+        Self { v, n, #[cfg(debug_assertions)] warm }
+    }
+
     /// Reuse output already reserved and initialized by the pass sink.
     #[inline]
     pub(crate) fn from_initialized(v: Vec<f64>, _warm: usize) -> Self {

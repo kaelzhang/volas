@@ -1,5 +1,8 @@
 //! Numeric windows and technical indicators over validated columns.
 //!
+//! `volas-core` provides the input columns, their validity, and the memory
+//! admission and allocation APIs used by these kernels.
+//!
 //! The indicator and kernel APIs preserve validity independently of the
 //! payload. The resume module owns the live arithmetic and checkpoint format.
 //! The raw module supplies contiguous kernels and numerical recovery.

@@ -10,7 +10,7 @@ pub(crate) enum Use {
 }
 
 pub(crate) fn seal(df: Frame<'_>, node: &Ast, end: usize) -> volas_core::Result<Option<Vec<f64>>> {
-    super::initial_state::initial_state_in(df, node, end)
+    super::initial_state::capture_prefix(df, node, end)
 }
 
 /// A replay hands its complete current snapshot to the live cache.

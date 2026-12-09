@@ -66,10 +66,8 @@ pub fn alma(close: &[f64], period: usize, offset: f64, sigma: f64) -> Vec<f64> {
         return tiny_prices(out, close, &w, floor);
     }
     for (value, prices) in out[start..].iter_mut().zip(close.windows(period)) {
-        *value = dot(prices, &w);
-    }
-    if missing::any_nan(&out[start..]) {
-        volas_numeric::algebra::settle(&mut out, start, |i| alma_wide(&close[i - start..=i], &w));
+        let plain = dot(prices, &w);
+        *value = if plain.is_finite() { plain } else { alma_wide(prices, &w) };
     }
     out
 }

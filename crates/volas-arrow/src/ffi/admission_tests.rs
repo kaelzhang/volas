@@ -329,16 +329,16 @@ fn a_struct_window_lies_inside_its_children() {
     }
 }
 
-/// A `null` array has no buffers, so any length is representable: one whose floats
-/// (8 bytes a cell) exceed the import's budget is refused before anything is allocated,
-/// never a capacity-overflow panic nor an overcommitted reservation.
+/// A `null` array has no buffers. Import must check the budget for its float
+/// values and validity bits before reserving either buffer.
 #[test]
 fn a_null_array_too_long_to_hold_is_refused() {
     let mut none: [*const c_void; 0] = [];
     for length in [1i64 << 40, 1i64 << 60, i64::MAX - 1] {
         let raw = RawArray { null_count: length, ..raw_array(length, 0, &mut none) };
         let error = import_raw(&DataType::Null, raw).unwrap_err();
-        let bytes = 8 * u128::from(length.unsigned_abs());
+        let rows = u128::from(length.unsigned_abs());
+        let bytes = 8 * rows + 8 * rows.div_ceil(64);
         assert!(error.contains(&format!("would materialize {bytes} bytes, over the host's physical memory")), "{error}");
     }
     assert_eq!(import_raw(&DataType::Null, RawArray { null_count: 3, ..raw_array(3, 0, &mut none) }), Ok(vec![None; 3]));

@@ -63,7 +63,7 @@ fn convert_lossless_to_floats() {
     use DType::{F32, F64};
     let ints = Column::i64_masked(vec![1, 0], Validity::from_valid_iter(2, [true, false]).unwrap());
     let f = ints.convert_lossless(F64).unwrap();
-    assert!(f.equals(&Column::f64(vec![1.0, f64::NAN])));
+    assert!(f.equals(&nullable_f64([Some(1.0), None])));
     assert!(dtype_err(Column::i64(vec![B]).convert_lossless(F64)));
     assert!(dtype_err(Column::i64(vec![(1 << 24) + 1]).convert_lossless(F32)));
     assert!(Column::bool(vec![true]).convert_lossless(F32).unwrap().equals(&Column::f32(vec![1.0])));
@@ -78,7 +78,8 @@ fn convert_lossless_to_floats() {
 #[test]
 fn convert_lossless_to_ints() {
     use DType::{I32, I64};
-    let f = Column::f64(vec![2.0, f64::NAN]);
+    let f = nullable_f64([Some(2.0), None]);
+    assert!(dtype_err(Column::f64(vec![f64::NAN]).convert_lossless(I64)));
     let i = f.convert_lossless(I64).unwrap();
     assert_eq!(i.as_i64().unwrap()[0], 2);
     assert!(!i.is_valid(1));

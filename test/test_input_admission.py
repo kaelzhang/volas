@@ -11,10 +11,8 @@ one owner of a NumPy kind's meaning decides every dtype and refusal.
 from pathlib import Path
 import re
 
-import numpy as np
 import pytest
 
-import volas
 from test.input_admission_fixtures import FILLER_READ, UNREADABLE
 from test.test_frame_budget_bounds_built_bytes import BUDGET, SPARE, run_probe
 from test.test_numpy_export_kinds import EXPORT_CONSUMERS, raw_descriptor_dispatches
@@ -96,7 +94,7 @@ FIXED_LIST = 8 * ROWS + ROWS // 64 * 8
 
 def test_fixed_list_pricing_does_not_depend_on_the_first_cell_kind():
     source = (SOURCE / "frame_input.rs").read_text()
-    assert re.search(r"fn sequence\(cells: SequenceCells[^}]*layout\(\)\?;", source)
+    assert re.search(r"fn sequence\(cells: SequenceCells[^}]*cells\.layout\(mode\)\?;", source)
     assert "let retained = layout.column_bytes();" in source
 
 

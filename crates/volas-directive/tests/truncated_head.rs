@@ -2,16 +2,23 @@
 //! reads before its first new row must be rows the frame holds. A frame holding fewer
 //! of them declines — it never computes on a window missing rows its history has.
 
+#[path = "support/checkpoints.rs"]
+mod checkpoints;
+
 #[allow(dead_code)]
 mod matrix;
 
-use volas_core::{Column, DataFrame};
-use volas_directive::exec::{capture, execute, execute_resume, execute_resume_step, initial_state, replay};
+use volas_core::{Clock, Column, DataFrame, IndicatorOptions};
+use volas_directive::exec::{capture, execute, execute_resume, replay};
 use volas_directive::lookback::{lookback, reach};
 use volas_directive::parse;
 
 const ROWS: usize = 80;
 const CUT: usize = 40;
+
+fn clocks() -> [IndicatorOptions; 2] {
+    [IndicatorOptions::default(), IndicatorOptions { window_clock: Clock::Positions, ..Default::default() }]
+}
 
 fn frame() -> DataFrame {
     let names = ["open", "high", "low", "close"];
@@ -46,28 +53,35 @@ const LINES: [&str; 6] = [
 #[test]
 fn a_replay_over_a_frame_missing_the_rows_it_reads_declines() {
     let df = frame();
-    for text in LINES {
+    for (options, text) in clocks().into_iter().flat_map(|options| LINES.map(|text| (options, text))) {
         let node = parse(text).unwrap();
         let need = operands(text);
         assert!(need > 0, "{text} reads no row before its own");
-        let whole = bits(&execute(&df, &node, Default::default()).unwrap());
-        let cp = capture(&df, &node, CUT, Default::default()).unwrap().unwrap_or_else(|| panic!("{text}: no checkpoint"));
-        // every lead shorter than the rows it reads: declined, never a wrong column
+        let inputs = node.resume_inputs();
+        if text.contains("hhv:") { assert_eq!(inputs, 1, "the cross needs one external lead row"); }
+        let whole = bits(&execute(&df, &node, options).unwrap());
+        let cp = capture(&df, &node, CUT, options).unwrap().unwrap_or_else(|| panic!("{text}: no checkpoint"));
+        let raw = options.window_clock == Clock::Observations && text.contains("llv:");
+        assert_eq!(cp.state.is_none(), raw, "{text}");
+        // A raw observation checkpoint supplies the complete prefix itself.
         for lead in 0..need {
-            let short = df.slice_data(CUT - lead, ROWS).unwrap();
-            if let Some((got, _)) = replay(&short, &node, &cp, short.height(), df.origin()).unwrap() {
+            let short = checkpoints::retained(&df, CUT - lead);
+            let result = replay(&short, &node, &cp, short.height(), df.origin()).unwrap();
+            if raw || lead >= inputs {
+                let (got, _) = result.unwrap_or_else(|| panic!("{text}: replay declined with {lead} lead rows"));
                 assert_eq!(bits(&got), whole[CUT..], "{text}: a replay with {lead} of {need} lead rows");
-                panic!("{text}: a replay with {lead} of {need} lead rows must decline");
+            } else {
+                assert!(result.is_none(), "{text}: a replay with {lead} of {need} lead rows must decline");
             }
         }
         // the rows it reads: exact, and so is the replay continued from its checkpoint
-        let held = df.slice_data(CUT - need, ROWS).unwrap();
+        let held = checkpoints::retained(&df, CUT - need);
         let (got, next) = replay(&held, &node, &cp, held.height(), df.origin()).unwrap().unwrap_or_else(|| panic!("{text}: declined with its lead"));
         assert_eq!(bits(&got), whole[CUT..], "{text}");
         assert_eq!(next.at, ROWS - 1);
         let mid = CUT + 17;
         let (head, cp2) = replay(&held, &node, &cp, mid - (CUT - need), df.origin()).unwrap().unwrap();
-        let (tail, _) = replay(&df.slice_data(mid - need, ROWS).unwrap(), &node, &cp2, ROWS - (mid - need), df.origin()).unwrap().unwrap();
+        let (tail, _) = replay(&checkpoints::retained(&df, mid - need), &node, &cp2, ROWS - (mid - need), df.origin()).unwrap().unwrap();
         let joined: Vec<_> = bits(&head).into_iter().chain(bits(&tail)).collect();
         assert_eq!(joined, whole[CUT..], "{text}: chained");
     }
@@ -76,27 +90,29 @@ fn a_replay_over_a_frame_missing_the_rows_it_reads_declines() {
 #[test]
 fn a_resume_over_a_frame_missing_the_rows_it_reads_declines() {
     let df = frame();
-    for text in LINES {
+    for (options, text) in clocks().into_iter().flat_map(|options| LINES.map(|text| (options, text))) {
         let node = parse(text).unwrap();
         let need = operands(text);
-        let whole = bits(&execute(&df, &node, Default::default()).unwrap());
-        let state = initial_state(&df, &node, CUT, Default::default()).unwrap().unwrap_or_else(|| panic!("{text}: no state"));
+        let inputs = node.resume_inputs();
+        if text.contains("hhv:") { assert_eq!(inputs, 1, "the cross needs one external lead row"); }
+        let whole = bits(&execute(&df, &node, options).unwrap());
+        let state = capture(&df, &node, CUT, options).unwrap().unwrap_or_else(|| panic!("{text}: no state"));
+        let raw = options.window_clock == Clock::Observations && text.contains("llv:");
+        assert_eq!(state.state.is_none(), raw, "{text}");
         for lead in 0..=need {
-            let part = df.slice_data(CUT - lead, ROWS).unwrap();
-            let rows = execute_resume(&part, &node, &state, lead, part.height(), 0).unwrap();
-            let mut next = state.clone();
-            let one = execute_resume_step(&part, &node, &state, (lead, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default());
-            if lead < need {
+            let part = checkpoints::retained(&df, CUT - lead);
+            let rows = execute_resume(&part, &node, &state, lead..part.height(), 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap();
+            let one = execute_resume(&part, &node, &state, lead..lead + 1, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap();
+            if lead < inputs && !raw {
                 assert!(rows.is_none(), "{text}: a resume with {lead} of {need} lead rows must decline");
                 assert!(one.is_none(), "{text}: a step with {lead} of {need} lead rows must decline");
                 continue;
             }
             let (got, _) = rows.unwrap_or_else(|| panic!("{text}: declined with its lead"));
             assert_eq!(bits(&got), whole[CUT..], "{text}");
-            if let Some(value) = one {
-                let want = whole[CUT].map_or(f64::NAN, f64::from_bits);
-                assert!(value.to_bits() == want.to_bits() || value.is_nan() && want.is_nan(), "{text}: step {value} != {want}");
-            }
+            let (one, _) = one.expect("one-row resume with sufficient lead");
+            assert_eq!(bits(&one), whole[CUT..CUT + 1], "{text}");
+
         }
     }
 }
@@ -111,16 +127,16 @@ fn a_history_starting_at_the_frame_is_continued_from_its_first_rows() {
         let whole = bits(&execute(&df, &node, Default::default()).unwrap());
         let since = 0;
         for from in 1..=lookback(&node) + 2 {
-            let Some(state) = initial_state(&df, &node, from, Default::default()).unwrap() else { continue };
-            let Some((got, _)) = execute_resume(&df, &node, &state, from, ROWS, since).unwrap() else { continue };
+            let Some(state) = capture(&df, &node, from, Default::default()).unwrap() else { continue };
+            let Some((got, _)) = execute_resume(&df, &node, &state, from..ROWS, since, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap() else { continue };
             assert_eq!(bits(&got), whole[from..], "{text} from {from}");
         }
         // the same rows as a slice that is its own history: its origin is where it starts
         let own = df.slice_data(CUT, ROWS).unwrap();
         let alone = bits(&execute(&own, &node, Default::default()).unwrap());
         for from in 1..=lookback(&node) + 2 {
-            let Some(state) = initial_state(&own, &node, from, Default::default()).unwrap() else { continue };
-            let Some((got, _)) = execute_resume(&own, &node, &state, from, own.height(), own.origin()).unwrap() else { continue };
+            let Some(state) = capture(&own, &node, from, Default::default()).unwrap() else { continue };
+            let Some((got, _)) = execute_resume(&own, &node, &state, from..own.height(), own.origin(), Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap() else { continue };
             assert_eq!(bits(&got), alone[from..], "{text} from {from} of its own history");
         }
     }
@@ -135,7 +151,7 @@ fn a_replay_over_no_rows_keeps_the_directives_dtype() {
         let node = parse(text).unwrap();
         assert_eq!(execute(&df, &node, Default::default()).unwrap().dtype(), dtype, "{text}");
         let cp = capture(&df, &node, CUT, Default::default()).unwrap().unwrap();
-        let rest = df.slice_data(CUT - operands(text), ROWS).unwrap();
+        let rest = checkpoints::retained(&df, CUT - operands(text));
         let (none, same) = replay(&rest, &node, &cp, operands(text), df.origin()).unwrap().unwrap();
         assert_eq!((none.len(), none.dtype(), same.at), (0, dtype, cp.at), "{text}");
     }
@@ -178,12 +194,12 @@ fn every_resume_accepts_its_declared_input_reach() {
     let directives = lines.iter().flat_map(matrix::variants).chain(["adosc:1,1".into()]);
     for text in directives {
         let node = parse(&text).unwrap();
-        let Some(state) = initial_state(&df, &node, CUT, Default::default()).unwrap() else { continue; };
+        let Some(state) = capture(&df, &node, CUT, Default::default()).unwrap() else { continue; };
         let lead = node.resume_inputs().min(CUT);
-        let view = df.slice_data(CUT - lead, ROWS).unwrap();
+        let view = checkpoints::retained(&df, CUT - lead);
         let whole = bits(&execute(&df, &node, Default::default()).unwrap());
         tested += 1;
-        match execute_resume(&view, &node, &state, lead, view.height(), 0).unwrap() {
+        match execute_resume(&view, &node, &state, lead..view.height(), 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap() {
             Some((value, _)) if bits(&value) == whole[CUT..] => {}
             Some(_) => failures.push(format!("{text}: different values with {lead} lead rows")),
             None => failures.push(format!("{text}: declined with its {lead} lead rows")),

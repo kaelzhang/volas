@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import json
 import re
-import sys
 import textwrap
 from pathlib import Path
 
@@ -119,9 +118,13 @@ def test_explicit_export_uses_one_admitted_working_set(host_cap_library):
     # Explicit exports keep NumPy's values, dtypes and shapes.
     ints, floats = [1, None, 3, 2**20], [0.5, None, -2.25, 1e6]
     numeric = volas.DataFrame.from_arrow(pa.table({"i": pa.array(ints, type=pa.int64()), "f": pa.array(floats)}))
+    with pytest.raises(OverflowError, match="not an exact integer"):
+        numeric.to_numpy(dtype="int32", na_value=7)
     for dtype, fill in [("float32", 0.0), ("int32", 7), ("float64", -1.0), ("U", "")]:
-        got = numeric.to_numpy(dtype=dtype, na_value=fill)
-        reference = np.stack([_explicit_reference(column, dtype, fill) for column in (ints, floats)], axis=1)
+        values = [2.0, None, -2.0, 1e6] if dtype == "int32" else floats
+        frame = numeric if values is floats else volas.DataFrame({"i": ints, "f": values})
+        got = frame.to_numpy(dtype=dtype, na_value=fill)
+        reference = np.stack([_explicit_reference(column, dtype, fill) for column in (ints, values)], axis=1)
         if dtype == "U":
             # NumPy sizes an unsized target from the native source descriptors.
             width = np.result_type(np.empty(0, np.int64).astype(dtype), np.empty(0, np.float64).astype(dtype))
@@ -132,11 +135,25 @@ def test_explicit_export_uses_one_admitted_working_set(host_cap_library):
         fill = b"" if dtype.startswith("S") else ""
         cells = ["ab", None, "çé", "xyz"] if not dtype.startswith("S") else ["ab", None, "c", "xyz"]
         series = volas.Series.from_arrow(pa.array(cells))
+        if dtype in ("U2", "S1"):
+            with pytest.raises(OverflowError, match="does not fit"):
+                series.to_numpy(dtype=dtype, na_value=fill)
+            cells = [x[:int(dtype[1:])] if x is not None else None for x in cells]
+            series = volas.Series.from_arrow(pa.array(cells))
         got = series.to_numpy(dtype=dtype, na_value=fill)
         reference = _explicit_reference(cells, dtype, fill)
         assert got.dtype == reference.dtype and got.shape == reference.shape, dtype
         assert got.tolist() == reference.tolist(), dtype
-        assert np.asarray(series, dtype=dtype if dtype != "object" else None).shape == (4,)
+        if dtype != "object":
+            with pytest.raises(TypeError, match="without na_value"):
+                series.__array__(np.dtype(dtype))
+        if dtype in ("U2", "S1"):
+            with pytest.raises(TypeError, match="without na_value"):
+                np.asarray(series, dtype=dtype)
+            dense = series.fillna("")
+            assert np.asarray(dense, dtype=dtype).shape == (4,)
+        else:
+            assert np.asarray(series, dtype=dtype if dtype != "object" else None).shape == (4,)
     exec_frame = volas.DataFrame({"x": np.array([0.5, 1.5, -3.0])})
     assert exec_frame.exec("x", dtype="float32").tolist() == np.array([0.5, 1.5, -3.0], dtype="float32").tolist()
     assert exec_frame.exec("x", dtype="float32").dtype == np.float32
@@ -200,11 +217,17 @@ def test_many_short_strings_pay_for_the_actual_conversion(host_cap_library):
         cases = [
             ("U", text, dict(dtype="U", na_value="")),
             ("S", text, dict(dtype="S", na_value=b"")),
-            ("U2 missing", text, dict(dtype="U2")),
+            ("U2 missing", text, dict(dtype="U2", na_value="")),
             ("M8", dates, dict(dtype="datetime64[s]")),
             ("text object", text, dict(dtype="object")),
             ("number object", numbers, dict(dtype="object")),
         ]
+        try:
+            text.to_numpy(dtype="U2")
+        except TypeError as error:
+            assert "without na_value" in str(error)
+        else:
+            raise AssertionError("a fixed-width text target needs a fill value")
         for name, series, kwargs in cases:
             export = "to_numpy_object" if kwargs["dtype"] == "object" else "to_numpy_dtype"
             plan_kwargs = {k: v for k, v in kwargs.items() if not (export == "to_numpy_object" and k == "dtype")}
@@ -228,17 +251,20 @@ def test_many_short_strings_pay_for_the_actual_conversion(host_cap_library):
 
 def test_tracing_affects_only_exports_that_allocate_python_boxes():
     out = run_child(child_prelude() + textwrap.dedent("""
-        import json, tracemalloc, numpy as np, pyarrow as pa, volas
+        import json, tracemalloc, numpy as np, pyarrow as pa, pytest, volas
         cells = ["ab", None, "çé", "2020-01-01"]
         s = volas.Series.from_arrow(pa.array(cells))
+        short = volas.Series.from_arrow(pa.array(cells[:3] + ["2020"]))
         frame = volas.DataFrame({"x": pa.array(["ab", None, "çé"])})
         direct = {
             "U": lambda: s.to_numpy(dtype="U", na_value=""),
-            "U4": lambda: s.to_numpy(dtype="U4", na_value="-"),
+            "U4": lambda: short.to_numpy(dtype="U4", na_value="-"),
             "S": lambda: volas.Series.from_arrow(pa.array(["ab", None, "c"])).to_numpy(dtype="S", na_value=b""),
             "frame U": lambda: frame.to_numpy(dtype="U", na_value=""),
             "exec U": lambda: frame.exec("x", dtype="U", na_value=""),
         }
+        with pytest.raises(OverflowError, match="does not fit"):
+            s.to_numpy(dtype="U4", na_value="-")
         dates = volas.Series.from_arrow(pa.array(["2020-01-01", None]))
         numbers = volas.Series.from_arrow(pa.array(["1.5", "2"]))
         boxed = {
@@ -274,17 +300,15 @@ def test_filled_native_export_prices_output_and_mask_together(host_cap_library):
     # exists. Dense columns, and no fill, hold only the output; a plan exactly
     # at the cap is admitted.
     results = _capped("""
-        import numpy as np
+        import numpy as np, pyarrow as pa
         n = cap // 8 - 1
-        holes = np.arange(n) * 0.5
-        holes[3::7] = np.nan
         dense = np.arange(n) * 0.5
-        s = volas.DataFrame({"x": holes})["x"]
-        d = volas.DataFrame({"x": dense})["x"]
+        s = volas.Series.from_arrow(pa.array(dense, mask=np.arange(n) % 7 == 3), copy=False)
+        d = volas.Series.from_arrow(pa.array(dense), copy=False)
         h = cap // 16 - 1
-        both = volas.DataFrame({"x": holes[:h], "y": holes[:h]})
-        mixed = volas.DataFrame({"x": holes[:h], "y": dense[:h]})
-        exact = volas.DataFrame({"x": holes[: cap // 9]})["x"]
+        both = volas.DataFrame({"x": s.iloc[:h], "y": s.iloc[:h]})
+        mixed = volas.DataFrame({"x": s.iloc[:h], "y": d.iloc[:h]})
+        exact = s.iloc[: cap // 9]
         cases = [
             ("series filled", s, dict(dtype="float64", na_value=0.0)),
             ("series unfilled", s, dict(dtype="float64")),
@@ -314,7 +338,7 @@ def test_filled_native_export_prices_output_and_mask_together(host_cap_library):
 
 
 def test_row_exports_are_catalogued_and_admitted(host_cap_library):
-    assert volas.Row._export_catalog() == ["to_numpy", "to_dict"]
+    assert volas.Row._export_catalog() == ["to_numpy", "to_numpy_object", "to_numpy_dtype", "to_dict"]
     frame = volas.DataFrame.from_arrow(pa.table({
         "b": pa.array([2.5]), "a": pa.array([7], type=pa.int64()), "t": pa.array(["xy"]),
         "d": pa.array([0], type=pa.timestamp("ns")), "k": pa.array([True]), "n": pa.array([None], type=pa.int64()),
@@ -327,12 +351,23 @@ def test_row_exports_are_catalogued_and_admitted(host_cap_library):
     assert got["t"] == "xy" and isinstance(got["d"], volas.Timestamp) and got["k"] is True
     assert got["n"] is volas.NA
     assert row._export_plan("to_dict") > 0
+    with pytest.raises(TypeError, match="missing values"):
+        row.to_numpy()
+    with pytest.raises(TypeError, match="missing values"):
+        row._export_plan("to_numpy")
+    assert row.to_numpy(dtype="object")[-1] is volas.NA
+    assert row._export_plan("to_numpy_object") > 0
     numeric = volas.DataFrame.from_arrow(pa.table({"x": pa.array([1.5]), "y": pa.array([3], type=pa.int32())})).iloc[0]
-    assert numeric.to_numpy().tolist() == [1.5, 3.0] and numeric.to_numpy().dtype == np.float64
-    assert numeric._export_plan("to_numpy") == 2 * 8
+    result = numeric.to_numpy()
+    assert result.tolist() == [1.5, 3] and result.dtype == object and type(result[1]) is int
+    assert numeric.to_numpy(dtype="float64").tolist() == [1.5, 3.0]
+    assert numeric._export_plan("to_numpy_dtype", dtype="float64") == 2 * 8
     wide = volas.DataFrame.from_arrow(pa.table({"x": pa.array([2**60], type=pa.int64())})).iloc[0]
-    with pytest.raises(TypeError, match="outside the float64-exact range"):
-        wide.to_numpy()
+    assert wide.to_numpy().dtype == np.int64 and wide.to_numpy().tolist() == [2**60]
+    assert wide.to_numpy(dtype="float64").tolist() == [float(2**60)]
+    inexact = volas.DataFrame({"x": [2**60 + 1]}).iloc[0]
+    with pytest.raises(OverflowError, match="not exactly representable"):
+        inexact.to_numpy(dtype="float64")
     with pytest.raises(ValueError):
         row._export_plan("items")
 

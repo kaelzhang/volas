@@ -4,10 +4,13 @@
 //! computation with its states — bit for bit the full computation, on every data class,
 //! and the chain it carries equals the one captured afresh.
 
+#[path = "support/checkpoints.rs"]
+mod checkpoints;
+
 #[allow(dead_code)] // the shared matrix module: this test reads its data classes only
 mod matrix;
 
-use volas_directive::exec::{execute, execute_resume, execute_resume_step, execute_with_states, initial_state};
+use volas_directive::exec::{execute, execute_resume, capture, execute_with_states, initial_state};
 use volas_directive::parse;
 
 const CHAINED: &[&str] = &[
@@ -37,7 +40,7 @@ fn same(a: f64, b: f64) -> bool {
     a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
 }
 
-fn same_chain(a: Option<&Vec<f64>>, b: Option<&Vec<f64>>) -> bool {
+fn same_chain(a: Option<&[f64]>, b: Option<&[f64]>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same(*x, *y)),
         (a, b) => a.is_none() && b.is_none(),
@@ -68,42 +71,35 @@ fn a_chain_continues_bit_for_bit() {
             }
             if after.is_some() {
                 chains += 1;
-                if !same_chain(after.as_ref(), initial_state(df, &node, n, Default::default()).unwrap().as_ref())
-                    || !same_chain(before.as_ref(), initial_state(df, &node, n - 1, Default::default()).unwrap().as_ref())
+                if !same_chain(after.as_deref(), initial_state(df, &node, n, Default::default()).unwrap().as_deref())
+                    || !same_chain(before.as_deref(), initial_state(df, &node, n - 1, Default::default()).unwrap().as_deref())
                 {
                     fails.push(format!("{text} [{}]: chains differ from a fresh capture", data.name));
                 }
             }
-            let span = volas_directive::lookback::warm_span(volas_directive::lookback::lookback(&node));
             for from in [40, 66, 75, 119] {
-                let Some(mut chain) = initial_state(df, &node, from, Default::default()).unwrap() else { continue };
-                if from < span {
-                    // A partial chain can resume a range and grows its retained window.
-                    let mut next = chain.clone();
-                    assert!(execute_resume_step(df, &node, &chain, (from, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()).is_none());
-                } else {
-                    for (row, &want) in whole.iter().enumerate().skip(from) {
-                        let mut next = chain.clone();
-                        match execute_resume_step(df, &node, &chain, (row, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()) {
-                            Some(v) if same(v, want) => chain = next,
-                            other => {
-                                fails.push(format!("{text} [{}] step at {row}: {other:?} != {want}", data.name));
-                                break;
-                            }
+                let Some(mut chain) = capture(df, &node, from, Default::default()).unwrap() else { continue };
+                for (row, &want) in whole.iter().enumerate().skip(from) {
+                    match execute_resume(df, &node, &chain, row..row + 1, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap() {
+                        Some((one, next)) if same(values(&one)[0], want) => chain = next,
+                        other => {
+                            fails.push(format!("{text} [{}] step at {row}: {other:?} != {want}", data.name));
+                            break;
                         }
                     }
-                    if !same_chain(Some(&chain), initial_state(df, &node, n, Default::default()).unwrap().as_ref()) {
-                        fails.push(format!("{text} [{}] from {from}: stepped chain != fresh", data.name));
-                    }
+                }
+                if !same_chain(chain.state.as_deref(),
+                    initial_state(df, &node, n, Default::default()).unwrap().as_deref()) {
+                    fails.push(format!("{text} [{}] from {from}: stepped chain != fresh", data.name));
                 }
                 // several rows at once
-                let start = initial_state(df, &node, from, Default::default()).unwrap().unwrap();
-                match execute_resume(df, &node, &start, from, n, 0).unwrap() {
+                let start = capture(df, &node, from, Default::default()).unwrap().unwrap();
+                match execute_resume(df, &node, &start, from..n, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap() {
                     Some((tail, last)) => {
                         if !values(&tail).iter().zip(&whole[from..]).all(|(a, b)| same(*a, *b)) {
                             fails.push(format!("{text} [{}] from {from}: vec resume differs", data.name));
                         }
-                        if !same_chain(Some(&last), initial_state(df, &node, n, Default::default()).unwrap().as_ref()) {
+                        if !same_chain(last.state.as_deref(), initial_state(df, &node, n, Default::default()).unwrap().as_deref()) {
                             fails.push(format!("{text} [{}] from {from}: vec chain != fresh", data.name));
                         }
                     }
@@ -123,12 +119,14 @@ fn a_chain_declines_what_does_not_fit_it() {
     let data = matrix::classes(80).into_iter().next().unwrap();
     let df = &data.frame;
     let node = parse("ema:5@(ema:3)").unwrap();
-    let chain = initial_state(df, &node, 60, Default::default()).unwrap().unwrap();
-    assert!(execute_resume(df, &node, &chain, 61, 60, 0).unwrap().is_none());
-    let mut longer = chain.clone();
-    longer.push(0.0);
-    assert!(execute_resume(df, &node, &longer, 60, 80, 0).unwrap().is_none());
-    assert!(execute_resume(df, &node, &chain, 60, 80, 0).unwrap().is_some());
+    let chain = capture(df, &node, 60, Default::default()).unwrap().unwrap();
+    let range = std::ops::Range { start: 61, end: 60 };
+    assert!(matches!(execute_resume(df, &node, &chain, range, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()), Err(volas_core::VolasError::Shape(_))));
+    let mut words = chain.state.as_deref().unwrap().to_vec();
+    words.push(0.0);
+    let longer = volas_core::Checkpoint::with_state(chain.binding().clone(), words.try_into().unwrap()).unwrap();
+    assert!(execute_resume(df, &node, &longer, 60..80, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().is_none());
+    assert!(execute_resume(df, &node, &chain, 60..80, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().is_some());
 }
 
 /// CRSI now composes through the ordinary continuation plan.
@@ -143,7 +141,7 @@ fn a_crsi_operand_carries_its_continuation() {
 
 #[test]
 fn chains_replay_from_a_window_checkpoint() {
-    use volas_directive::exec::{capture, checkpoint, replay};
+    use volas_directive::exec::{capture, replay};
     for data in matrix::classes(120) {
         for &text in CHAINED {
             let node = parse(text).unwrap();
@@ -157,10 +155,7 @@ fn chains_replay_from_a_window_checkpoint() {
                     reach.lookback + 1
                 };
                 let start = cut.saturating_sub(span);
-                let frame = data.frame.slice_data(start, 120).unwrap();
-                let cp = if cp.state.is_some() {
-                    checkpoint(&frame, &node, cp.state.map(|state| state.to_vec()), cut - start, false).unwrap().unwrap()
-                } else { cp };
+                let frame = checkpoints::retained(&data.frame, start);
                 let (got, _) = replay(&frame, &node, &cp, frame.height(), data.frame.origin()).unwrap().unwrap_or_else(|| panic!("{text} [{}] {cut} replay declined", data.name));
                 assert!(values(&got).iter().zip(&whole[cut..]).all(|(a,b)| same(*a,*b)), "{text} [{}] {cut}", data.name);
             }
@@ -169,15 +164,15 @@ fn chains_replay_from_a_window_checkpoint() {
 }
 
 #[test]
-fn rows_only_chain_nodes_decline_scalar_execution() {
+fn rows_only_chain_nodes_resume_single_row_ranges() {
     let df = matrix::classes(300).remove(0).frame;
     for text in ["kdj.k > 50", "ht_trendline > 20", "ht_dcphase > 0"] {
         let node = parse(text).unwrap();
-        let state = initial_state(&df, &node, 200, Default::default()).unwrap().unwrap();
-        let mut next = state.clone();
-        assert!(execute_resume_step(&df, &node, &state, (200, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()).is_none());
-        let (got, _) = execute_resume(&df, &node, &state, 200, 300, 0).unwrap().unwrap();
+        let state = capture(&df, &node, 200, Default::default()).unwrap().unwrap();
+        let (one, _) = execute_resume(&df, &node, &state, 200..201, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
+        let (got, _) = execute_resume(&df, &node, &state, 200..300, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
         let full = values(&execute(&df, &node, Default::default()).unwrap());
+        assert!(same(values(&one)[0], full[200]), "{text}");
         assert!(values(&got).iter().zip(&full[200..]).all(|(a,b)| same(*a,*b)), "{text}");
     }
 }

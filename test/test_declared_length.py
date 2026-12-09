@@ -210,7 +210,9 @@ def test_a_count_past_the_address_space_is_refused_like_any_other():
     ("outcome(lambda: df.append(DataFrame({'a': F, 'b': F})))", 8),
 ])
 def test_a_zero_stride_array_past_the_host_is_refused_before_it_is_read(code, size):
-    _refused(code, 2**45, size, "NumPy values")
+    count = 2**45
+    bitmap = count // 8 if "'M8[ns]'" in code else 0
+    _refused(code, count, size, "NumPy values", held=bitmap)
 
 
 # Int64 positions are read where the array holds them, straight into the positions they
@@ -302,7 +304,8 @@ class Shaped:
     ("outcome(lambda: DataFrame({'a': np.ma.array(zero_stride('f8', Z), mask=zero_stride('bool', Z))}))", Z, 9, "NumPy values"),
 ])
 def test_what_python_or_numpy_would_expand_is_admitted_first(code, count, size, storage):
-    _refused(_SHAPED + code, count, size, storage)
+    bitmap = count // 8 if "'>M8[ns]'" in code or "np.ma.array" in code else 0
+    _refused(_SHAPED + code, count, size, storage, held=bitmap)
 
 
 def test_a_mask_of_another_length_is_refused_before_the_values_expand():
@@ -353,7 +356,7 @@ def test_a_zero_stride_array_past_the_host_is_never_materialized_by_overcommit()
     ("st['names'] = Lying('a')", "MemoryError: cannot reserve 1125899906842624 column labels"),
     ("st['columns'] = [('float64', F, None)]", "MemoryError: cannot reserve 35184372088832 NumPy values"),
     ("st['columns'] = [('int64', B, M)]", "MemoryError: cannot reserve 35184372088832 NumPy values"),
-    ("st['columns'] = [('str', Lying('a'), None)]", "MemoryError: cannot reserve 1125899906842624 str values"),
+    ("st['columns'] = [('str', Lying('a'), None)]", "TypeError: 'Lying' object is not an instance of 'list'"),
 ])
 def test_a_pickle_state_declaring_lengths_without_memory_is_refused(edit, expected):
     code = f"{edit}\noutcome(lambda: unpickle(st))"

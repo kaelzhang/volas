@@ -32,16 +32,17 @@ fn cascades(momentum: &[f64], long: usize, short: usize) -> [Vec<f64>; 4] {
         output[..start].fill(f64::NAN);
         output
     };
-    let inner = ema_at(momentum, 1, long);
-    let abs_inner = ema_at(&absolute, 1, long);
-    let outer_start = if long == 0 { momentum.len() } else { long };
+    let start = momentum.iter().position(|value| !value.is_nan()).unwrap_or(momentum.len());
+    let inner = ema_at(momentum, start, long);
+    let abs_inner = ema_at(&absolute, start, long);
+    let outer_start = if long == 0 { momentum.len() } else { start.saturating_add(long - 1) };
     let outer = ema_at(&inner, outer_start, short);
     let abs_outer = ema_at(&abs_inner, outer_start, short);
     [inner, outer, abs_inner, abs_outer]
 }
 
 #[inline(always)]
-fn percent(num: f64, den: f64) -> f64 {
+pub(crate) fn tsi_percent(num: f64, den: f64) -> f64 {
     let product = 100.0 * num;
     if product.is_infinite() {
         volas_numeric::scale::widened([num, den], 0, |[n, d]| 100.0 * n / d)
@@ -70,7 +71,7 @@ pub fn tsi_with(close: &[f64], long: usize, short: usize, bounded: bool) -> Vec<
     if bounded {
         num.into_iter().zip(den).map(|(n, d)| 100.0 * n / d).collect()
     } else {
-        num.into_iter().zip(den).map(|(n, d)| percent(n, d)).collect()
+        num.into_iter().zip(den).map(|(n, d)| tsi_percent(n, d)).collect()
     }
 }
 
@@ -98,7 +99,8 @@ fn cascade_seed_end(input: &[f64], first_period: usize, second_period: usize) ->
     if first_period == 0 || second_period == 0 {
         return None;
     }
-    let end = first_period.checked_add(second_period)?;
+    let first = input.iter().position(|value| !value.is_nan())?;
+    let end = first.checked_add(first_period)?.checked_add(second_period - 1)?;
     (end <= input.len()).then_some(end)
 }
 
@@ -128,7 +130,7 @@ fn wide_series(close: &[f64], long: usize, short: usize, plain: Vec<f64>) -> (Ve
     }
     let mut averages = ScaledState::from_wide_decay([inner, outer, abs_inner, abs_outer]);
     let [_, n, _, d] = averages.words();
-    out[seed - 1] = percent(n, d);
+    out[seed - 1] = tsi_percent(n, d);
     let factors = [smoothing::ema_k(long), smoothing::ema_k(short)];
     for row in seed..close.len() {
         out[row] = advance(&mut averages, factors, close[row], close[row - 1]);
@@ -145,7 +147,7 @@ fn advance(averages: &mut ScaledState<4>, [kl, ks]: [f64; 2], current: f64, prio
         cascade_step(words, [kl, ks], change, smoothing::ema, smoothing::ema)
     });
     let [_, n, _, d] = averages.words();
-    percent(n, d)
+    tsi_percent(n, d)
 }
 
 #[inline(always)]

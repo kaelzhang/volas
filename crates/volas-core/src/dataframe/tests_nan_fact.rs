@@ -76,13 +76,17 @@ fn append_by_name_pads_missing_columns_without_nan() {
 #[test]
 fn fold_forming_row_writing_a_nan() {
     let mut df = known_clean();
-    df.fold_forming_row(2, &row(NAN, NAN), 0, &[(0, 0, CombineOp::Replace)], true)
-        .unwrap();
+    let ops = [(0, 0, CombineOp::Replace)];
+    let mut fold = super::test_fold::seed_fold(&df, 2, &ops);
+    df.check_forming_fold(2, &row(NAN, NAN), 0, &ops, Default::default(), &mut fold)
+        .unwrap().land().unwrap();
     assert!(x(&df).has_nan());
     // a running max / sum folding in a NaN too
     let mut df = known_clean();
-    df.fold_forming_row(2, &row(NAN, NAN), 0, &[(0, 0, CombineOp::Sum)], true)
-        .unwrap();
+    let ops = [(0, 0, CombineOp::Sum)];
+    let mut fold = super::test_fold::seed_fold(&df, 2, &ops);
+    df.check_forming_fold(2, &row(NAN, NAN), 0, &ops, Default::default(), &mut fold)
+        .unwrap().land().unwrap();
     assert!(x(&df).has_nan());
 }
 
@@ -93,10 +97,12 @@ fn fold_forming_row_over_the_only_nan() {
     let src = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![5.0])], None).unwrap();
     // a missing aggregate stays missing through a fold; re-cumulating the period
     // (its re-sent bar) writes the value and clears the fact
-    df.fold_forming_row(1, &src, 0, &[(0, 0, CombineOp::Replace)], true)
-        .unwrap();
+    let ops = [(0, 0, CombineOp::Replace)];
+    let mut fold = super::test_fold::seed_fold(&df, 1, &ops);
+    df.check_forming_fold(1, &src, 0, &ops, Default::default(), &mut fold)
+        .unwrap().land().unwrap();
     assert!(x(&df).has_nan());
-    df.refold_forming_row(1, &src, &[(0, 0, CombineOp::Replace)]).unwrap();
+    df.check_refold_forming_row(1, &src, &ops, Default::default()).unwrap().land().unwrap();
     assert!(!x(&df).has_nan());
 }
 
@@ -123,12 +129,12 @@ fn update_computed_tail_writing_a_nan() {
 fn a_one_row_publication_writing_and_clearing_a_nan() {
     let mut df = known_clean();
     df.set_computed_states("c", Some(vec![6.0]), Some(vec![5.0])).unwrap();
-    let bar = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![3.0])], None).unwrap();
+    let bar = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![7.0])], None).unwrap();
     // The replaced last row resumes from the state before it and publishes its value.
     df.replace_last_row(&bar, 0).unwrap();
     df.resume_computed_value("c", |_, _, _, next| { next[0] = 0.0; Ok(Some(crate::Scalar::F64(NAN))) }).unwrap();
     assert!(df.column("c").unwrap().has_nan());
-    df.replace_last_row(&bar, 0).unwrap();
+    df.replace_last_row(&row(8.0, 0.0), 0).unwrap();
     df.resume_computed_value("c", |_, _, _, next| { next[0] = 0.0; Ok(Some(crate::Scalar::F64(1.0))) }).unwrap();
     assert!(!df.column("c").unwrap().has_nan());
     assert_eq!(df.column("c").unwrap().known_has_nan(), Some(false));

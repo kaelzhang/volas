@@ -89,7 +89,7 @@ fn efi_step(codec: SmoothingCodec, ema: &mut Smoothed, close: f64, prev: f64, vo
 #[cold]
 #[inline(never)]
 fn efi_step_wide(codec: SmoothingCodec, ema: &mut Smoothed, close: f64, prev: f64, volume: f64, force: f64) -> f64 {
-    codec.advance_extended(ema, efi_wide_force(close, prev, volume, force))
+    codec.advance_extended(ema, efi_wide_force(close, prev, volume, force), 1)
 }
 
 /// Continuation state after a full [`efi`], or `None` before the EMA seeds.

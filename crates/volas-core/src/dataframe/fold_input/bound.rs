@@ -1,11 +1,19 @@
 //! Budgeted branches of an open-period reduction.
 use super::*;
-use crate::column::fold::{ColumnFold, FoldCellValue, FoldValue};
+use crate::column::fold::{numeric_result, numeric_value, ColumnFold, FoldCellValue, FoldValue};
 use crate::dataframe::admit_prepare::FoldTargetPlan;
+use crate::materialization::state::{share_bytes, StateShare};
 use crate::Scalar;
 
-type FoldState = ColumnFold<Arc<str>>;
-type FoldBranch = Arc<Vec<FoldState>>;
+#[derive(Clone)]
+struct FoldText(StateShare<String>);
+
+impl AsRef<str> for FoldText {
+    fn as_ref(&self) -> &str { self.0.get() }
+}
+
+type FoldState = ColumnFold<FoldText>;
+type FoldBranch = StateShare<Vec<FoldState>>;
 
 /// The full current reduction and the state immediately before the latest bar.
 /// Cloning shares immutable branches. A candidate only copies the selected branch.
@@ -44,8 +52,7 @@ impl FoldLayout {
             }
             let mut state = state.try_map_text(|text| retain_text(text, &mut budget))?;
             if let Some(previous) = &mut previous {
-                let mut scratch = budget.scope();
-                previous.push(state.try_clone_in(&mut scratch)?);
+                previous.push(state.try_clone_in(&mut budget)?);
             }
             state.push(observation(col, last, source.op), &mut budget, retain_text)?;
             current.push(state);
@@ -54,8 +61,8 @@ impl FoldLayout {
         Ok(CheckpointFold {
             source: self.source.clone(),
             options: self.options,
-            current: Arc::new(current),
-            previous: previous.map(Arc::new),
+            current: own_branch(current)?,
+            previous: previous.map(own_branch).transpose()?,
         })
     }
 }
@@ -172,6 +179,8 @@ impl CheckpointFold {
         Ok(())
     }
 
+    // Keep per-column state advancement measurable separately from landing.
+    #[inline(never)]
     fn candidate(
         &self,
         raw: &DataFrame,
@@ -179,24 +188,23 @@ impl CheckpointFold {
         ops: &[(usize, usize, CombineOp)],
         replace: bool,
         budget: &mut MemoryBudget,
-    ) -> Result<(FoldBranch, Vec<FoldCellValue<Arc<str>>>)> {
-        let base = if replace { self.previous.as_deref() } else { Some(self.current.as_ref()) };
+        history: &mut CandidateHistory<'_>,
+    ) -> Result<(FoldBranch, Vec<FoldCellValue<FoldText>>)> {
+        let base = if replace { self.previous.as_ref().map(StateShare::get) } else { Some(self.current.get()) };
         let width = self.source.len();
         let mut values = reserve_values(width, budget)?;
         let mut candidate = reserve_branch(width, budget)?;
-        for (i, (source, &(_, from, _))) in self.source.iter().zip(ops).enumerate() {
+        for (i, (source, &(dst, from, _))) in self.source.iter().zip(ops).enumerate() {
             let mut state = match base {
-                Some(base) => {
-                    let mut scratch = budget.scope();
-                    base[i].try_clone_in(&mut scratch)?
-                }
+                Some(base) => base[i].try_clone_in(budget)?,
                 None => ColumnFold::new(source.dtype, source.op, self.options, budget)?,
             };
-            state.push(observation(&raw.columns[from], raw_row, source.op), budget, retain_text)?;
-            values.push(state.finish()?);
+            let input = observation(&raw.columns[from], raw_row, source.op);
+            let value = history.advance_column(&mut state, input, budget, i, dst)?;
+            values.push(value);
             candidate.push(state);
         }
-        Ok((Arc::new(candidate), values))
+        Ok((own_branch(candidate)?, values))
     }
 }
 
@@ -234,7 +242,74 @@ pub struct PreparedCheckpoint<'f, 'r> {
     layout: Option<&'r FoldLayout>,
 }
 
+struct CandidateHistory<'a> {
+    current: &'a DataFrame,
+    current_branch: &'a FoldBranch,
+    previous: Option<(&'a DataFrame, &'a mut Vec<FoldCellValue<FoldText>>)>,
+    display: Option<(&'a DataFrame, &'a FoldTarget)>,
+}
+
+impl CandidateHistory<'_> {
+    // Advance and check one column before the candidate visits the next one.
+    #[inline(never)]
+    fn advance_column(
+        &mut self,
+        state: &mut FoldState,
+        input: FoldValue<'_>,
+        budget: &mut MemoryBudget,
+        i: usize,
+        dst: usize,
+    ) -> Result<FoldCellValue<FoldText>> {
+        state.push(input, budget, retain_text)?;
+        let value = state.finish()?;
+        self.current.check_fold_history(dst, value.as_fold_value())?;
+        if let Some((before, previous)) = &mut self.previous {
+            let value = self.current_branch.get()[i].finish()?;
+            before.check_fold_history(dst, value.as_fold_value())?;
+            previous.push(value);
+        }
+        if let Some((frame, projected)) = self.display {
+            frame.check_fold_history(projected.ops[i].0, value.as_fold_value())?;
+        }
+        Ok(value)
+    }
+}
+
 impl PreparedCheckpoint<'_, '_> {
+    // Keep the live forming entry, including branch reuse, visible in release assembly.
+    #[inline(never)]
+    pub(in crate::dataframe) fn land_forming(mut self, budget: &mut MemoryBudget) -> Result<()> {
+        if self.reuse_forming_branch(budget)? {
+            return Ok(());
+        }
+        self.land(budget, |_| Ok(()))
+    }
+
+    fn reuse_forming_branch(&mut self, budget: &mut MemoryBudget) -> Result<bool> {
+        let [op @ (dst, from, _)] = *self.ops else { return Ok(false) };
+        let Some(previous) = self.checkpoint.previous.as_mut() else { return Ok(false) };
+        let Some(previous_states) = previous.get_mut() else { return Ok(false) };
+        let ColumnFold::Numeric { dtype, fold } = &self.checkpoint.current.get()[0] else { return Ok(false) };
+        let ColumnFold::Numeric { fold: next, .. } = &mut previous_states[0] else { return Ok(false) };
+        let frame = &mut self.current;
+        let value = numeric_value(*dtype, self.raw.columns[from].fold_value_at(self.raw_row));
+        let committed = fold.reuse_sum_branch(next, value, budget, |output, budget| {
+            let output = numeric_result::<&str>(*dtype, output)?;
+            let value = output.as_fold_value();
+            if !value.is_valid() || !frame.columns[dst].growth_is_prepared(0, true) {
+                return Ok(false);
+            }
+            frame.check_fold_history(dst, value)?;
+            let source = frame.prepare_fold_source(frame.fold_value_changed(dst, value), budget)?;
+            frame.commit_fold_values(&[op], [value], source);
+            Ok(true)
+        })?;
+        if committed {
+            std::mem::swap(&mut self.checkpoint.current, previous);
+        }
+        Ok(committed)
+    }
+
     pub fn land<T>(self, budget: &mut MemoryBudget, reserve_raw: impl FnOnce(&mut MemoryBudget) -> Result<T>) -> Result<T> {
         self.commit(None, budget, reserve_raw)
     }
@@ -274,33 +349,18 @@ impl PreparedCheckpoint<'_, '_> {
         };
 
         let mut budget = budget.scope();
-        let (candidate, values) = checkpoint.candidate(raw, raw_row, ops, replace, &mut budget)?;
-        let previous = if replace || before.is_none() {
-            None
-        } else {
-            let mut values = reserve_values(ops.len(), &mut budget)?;
-            for state in checkpoint.current.iter() {
-                values.push(state.finish()?);
-            }
-            Some(values)
+        let mut previous = (!replace && before.is_some())
+            .then(|| reserve_values(ops.len(), &mut budget)).transpose()?;
+        let mut history = CandidateHistory {
+            current,
+            current_branch: &checkpoint.current,
+            previous: before.as_deref().zip(previous.as_mut()),
+            display: target.as_deref().zip(projected.as_deref()),
         };
+        let (candidate, values) = checkpoint.candidate(raw, raw_row, ops, replace, &mut budget, &mut history)?;
         let previous_output = || previous.iter().flatten().map(FoldCellValue::as_fold_value);
         let mut mat = MaterializationPlan::new("column write bytes", current.height);
         let output = || values.iter().map(FoldCellValue::as_fold_value);
-
-        for (&(dst, _, _), value) in ops.iter().zip(output()) {
-            current.check_fold_history(dst, value)?;
-        }
-        if let Some(before) = before.as_deref() {
-            for (&(dst, _, _), value) in ops.iter().zip(previous_output()) {
-                before.check_fold_history(dst, value)?;
-            }
-        }
-        if let (Some(frame), Some(projected)) = (target.as_deref(), projected.as_deref()) {
-            for (&(dst, _, _), value) in projected.ops.iter().zip(output()) {
-                frame.check_fold_history(dst, value)?;
-            }
-        }
 
         let current_plan = FoldTargetPlan::new(current, ops, output(), &mut mat)?;
         let before_plan = match before.as_deref().filter(|_| previous.is_some()) {
@@ -346,9 +406,9 @@ fn observation(col: &Column, row: usize, op: CombineOp) -> FoldValue<'_> {
     }
 }
 
-fn reserve_values(width: usize, budget: &mut MemoryBudget) -> Result<Vec<FoldCellValue<Arc<str>>>> {
+fn reserve_values(width: usize, budget: &mut MemoryBudget) -> Result<Vec<FoldCellValue<FoldText>>> {
     budget.charge_persistent(
-        width, width as u128 * std::mem::size_of::<FoldCellValue<Arc<str>>>() as u128,
+        width, width as u128 * std::mem::size_of::<FoldCellValue<FoldText>>() as u128,
         "fold candidate values",
     )?;
     crate::reserve_rows(width, "fold candidate values")
@@ -356,15 +416,26 @@ fn reserve_values(width: usize, budget: &mut MemoryBudget) -> Result<Vec<FoldCel
 
 fn reserve_branch(width: usize, budget: &mut MemoryBudget) -> Result<Vec<FoldState>> {
     let bytes = width as u128 * std::mem::size_of::<FoldState>() as u128
-        + std::mem::size_of::<(Vec<FoldState>, usize, usize)>() as u128;
+        + share_bytes::<Vec<FoldState>>() as u128;
     budget.charge_persistent(width, bytes, "fold checkpoint state")?;
     crate::reserve_rows(width, "fold checkpoint state")
 }
 
-fn retain_text(text: &str, budget: &mut MemoryBudget) -> Result<Arc<str>> {
-    let bytes = text.len() as u128 + std::mem::size_of::<[usize; 2]>() as u128;
-    budget.charge_persistent(1, bytes, "fold checkpoint text")?;
-    Ok(Arc::from(text))
+fn own_branch(states: Vec<FoldState>) -> Result<FoldBranch> {
+    StateShare::try_new(states, None, "fold checkpoint state")
+}
+
+fn retain_text(text: &str, budget: &mut MemoryBudget) -> Result<FoldText> {
+    const ROLE: &str = "fold checkpoint text";
+    let mut scope = budget.scope();
+    scope.charge_persistent(1, text.len() as u128 + share_bytes::<String>() as u128, ROLE)?;
+    let mut copy = String::new();
+    copy.try_reserve_exact(text.len())
+        .map_err(|_| crate::materialization::reservation_error(text.len(), ROLE))?;
+    copy.push_str(text);
+    let text = FoldText(StateShare::try_new(copy, None, ROLE)?);
+    scope.commit();
+    Ok(text)
 }
 
 fn spec_error() -> VolasError {

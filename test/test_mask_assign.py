@@ -8,7 +8,7 @@ identical:
 - a string / datetime-string fill targets str / datetime columns (  typed scalar assignment is uniform across every surface);
 - a value that cannot fit a *selected* column is a hard error and nothing is
   written (atomic), but a column with no selected cells is left untouched;
-- `None` / `NaN` marks the selected cells NA, keeping each column's dtype.
+- `None` or `volas.NA` marks the selected cells NA, keeping each column's dtype.
 """
 
 import numpy as np
@@ -93,5 +93,9 @@ def test_row_mask_none_marks_na_keeping_dtype():
 
 def test_cell_mask_nan_marks_na_keeping_int():
     df = DataFrame({'a': [1, 2, 3]})
-    df[DataFrame({'a': [False, True, True]})] = float('nan')
+    mask = DataFrame({'a': [False, True, True]})
+    with pytest.raises(TypeError, match='NaN is not exactly representable as int64'):
+        df[mask] = float('nan')
+    assert df['a'].to_list() == [1, 2, 3]
+    df[mask] = vs.NA
     assert df['a'].dtype == 'int64' and df.isna()['a'].to_list() == [False, True, True]

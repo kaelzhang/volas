@@ -202,7 +202,7 @@ fn sliding_moments_match_direct_windows_bit_for_bit() {
 
 #[test]
 fn recursive_ewm_keeps_constants_exact_and_uses_com_one_gap_weights() {
-    let data = [1.0, f64::NAN, f64::INFINITY, 1.0, f64::NAN, 3.0];
+    let mut data = [1.0, f64::NAN, f64::NAN, 1.0, f64::NAN, 3.0];
     let actual = ewm_mean(&data, 0.5, false, false, 0).unwrap();
     for (actual, expected) in actual.into_iter().zip([1.0_f64, 1.0, 1.0, 1.0, 1.0, 2.5]) {
         assert_eq!(actual.to_bits(), expected.to_bits());
@@ -211,6 +211,13 @@ fn recursive_ewm_keeps_constants_exact_and_uses_com_one_gap_weights() {
     let actual = ewm_mean(&data, 0.5, false, true, 0).unwrap();
     for (actual, expected) in actual.into_iter().zip([1.0_f64, 1.0, 1.0, 1.0, 1.0, 2.0]) {
         assert_eq!(actual.to_bits(), expected.to_bits());
+    }
+    assert_eq!(ewm_mean(&[1.0, f64::NAN, f64::NAN, 3.0], 0.5, false, false, 0).unwrap()[3], 2.75);
+    data[2] = f64::INFINITY;
+    for ignore in [false, true] {
+        let actual = ewm_mean(&data, 0.5, false, ignore, 0).unwrap();
+        assert_eq!(&actual[..2], &[1.0, 1.0]);
+        assert_eq!(&actual[2..], &[f64::INFINITY; 4]);
     }
 }
 
@@ -399,8 +406,17 @@ fn long_pairwise_windows_recover_the_scale_and_remove_missing_pairs() {
             assert_eq!(got.to_bits(), volas_numeric::ieee::shift(original, 610).to_bits());
         }
         let got = corr(&scaled, &y, window, 4).unwrap();
-        for &got in &got[3..] {
-            assert!((got - 1.0).abs() < 2e-15);
+        for (row, &got) in got.iter().enumerate().skip(3) {
+            if row >= 255 && row - 255 < window {
+                assert!(got.is_nan(), "row {row}, window {window}");
+            } else {
+                assert!((got - 1.0).abs() < 2e-15);
+            }
+        }
+        let mut omitted = y.clone();
+        omitted[255] = f64::NAN;
+        for &value in &corr(&scaled, &omitted, window, 4).unwrap()[3..] {
+            assert!((value - 1.0).abs() < 2e-15);
         }
     }
 

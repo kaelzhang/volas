@@ -314,9 +314,9 @@ fn column_op_plan_exact_dtypes_zero_copy_and_tight_caps() {
         "clip",
     );
     assert_eq!(clip_plan.persistent_bytes(), (n * 8) as u128);
-    assert_eq!(clip_plan.peak_bytes(), (n * 16) as u128);
+    assert_eq!(clip_plan.peak_bytes(), (n * 8) as u128);
     let mut adm = clip_plan
-        .admit(&mut MemoryBudget::with_cap(Some((n * 16) as u64)))
+        .admit(&mut MemoryBudget::with_cap(Some((n * 8) as u64)))
         .unwrap();
     let clipped = bool_col.clip(Some(ClipBound::Float(0.5)), None).unwrap();
     adm.record_output(0, &bool_col, &clipped);
@@ -329,7 +329,7 @@ fn column_op_plan_exact_dtypes_zero_copy_and_tight_caps() {
         (n * 8) as u128 + ValiditySpec::Bitmap { rows: n }.bytes()
     );
     assert!(diff_action.transient_bytes() >= (n * 8) as u128);
-    assert_eq!(plan_column_op(&bool_col, ColumnOp::Unary(UnaryOp::Diff { n: 1 })), ColumnOpAction::ZeroCopy);
+    assert_eq!(plan_column_op(&bool_col, ColumnOp::Unary(UnaryOp::Diff { n: 1 })).persistent_bytes(), n as u128 + ValiditySpec::Bitmap { rows: n }.bytes());
     assert_eq!(plan_column_op(&f64_col, ColumnOp::Unary(UnaryOp::Diff { n: 1 })).transient_bytes(), 0);
 
     // FillDir on dense column is ZeroCopy; on masked column bills values + transient.
@@ -341,13 +341,13 @@ fn column_op_plan_exact_dtypes_zero_copy_and_tight_caps() {
 
     // CumMax / CumMin, Shift, Interpolate, Rank, IsNa, Compare, IsIn, WindowAgg.
     assert!(plan_column_op(&str_col, ColumnOp::Unary(UnaryOp::CumMax)).persistent_bytes() > 0);
-    assert!(plan_column_op(&dt_col, ColumnOp::Unary(UnaryOp::CumMin)).transient_bytes() > 0);
+    assert_eq!(plan_column_op(&dt_col, ColumnOp::Unary(UnaryOp::CumMin)).transient_bytes(), 0);
     assert_eq!(plan_column_op(&f32_col, ColumnOp::Unary(UnaryOp::CumMax)).transient_bytes(), 0);
     assert_eq!(plan_column_op(&str_col, ColumnOp::Interpolate), ColumnOpAction::ZeroCopy);
     assert_eq!(plan_column_op(&i32_col, ColumnOp::Interpolate).persistent_bytes(), (n * 8) as u128);
-    assert_eq!(plan_column_op(&f64_col, ColumnOp::Unary(UnaryOp::Rank { method: RankMethod::Average, ascending: true, pct: false, na_top: None })).persistent_bytes(), (n * 8) as u128);
+    assert_eq!(plan_column_op(&f64_col, ColumnOp::Unary(UnaryOp::Rank { method: RankMethod::Average, ascending: true, pct: false })).persistent_bytes(), (n * 8) as u128);
     assert_eq!(plan_column_op(&f64_col, ColumnOp::Unary(UnaryOp::NaMask { present: false })).persistent_bytes(), n as u128);
-    assert_eq!(plan_column_op(&f64_col, ColumnOp::Compare).persistent_bytes(), n as u128);
+    assert_eq!(f64_col.plan_comparison((&f64_col).into()).unwrap().peak_bytes(), n as u128);
     assert_eq!(plan_column_op(&f64_col, ColumnOp::IsIn).persistent_bytes(), n as u128);
     assert_eq!(plan_column_op(&str_col, ColumnOp::Unary(UnaryOp::Shift { n: 1 })).persistent_bytes(), str_col.shift_bytes(1));
     assert_eq!(
@@ -448,7 +448,7 @@ fn progressive_hash_and_order_growth_respect_tight_memory_budget() {
         Err(VolasError::Memory(_))
     ));
     assert!(matches!(
-        col.argsort_in_budget(true, &mut tight),
+        col.argsort_in_budget(volas_core::SortOptions { ascending: true, ..Default::default() }, &mut tight),
         Err(VolasError::Memory(_))
     ));
 

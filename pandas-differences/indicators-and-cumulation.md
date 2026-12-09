@@ -48,4 +48,4 @@ Batch and live folding skip NA by default. A bucket with no participating
 values returns NA under the default `min_count=1`. A valid NaN propagates by
 default. The `nan_policy` option can omit it or raise an error. Positive and
 negative infinity participate in arithmetic. `count` counts all valid cells.
-[Cumulation](../docs/cumulation.md#cumulation-and-datetimeindex)
+See [live cumulation](../docs/cumulation.md#live-cumulation-api).

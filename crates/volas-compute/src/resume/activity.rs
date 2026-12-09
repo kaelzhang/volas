@@ -1,13 +1,16 @@
-//! Stage-local operand admission and fixed mathematical checkpoint bodies.
+//! Operand reads and fixed mathematical checkpoint bodies.
 
 use super::{
-    AdmittedWorkspace, Clock, Column, IndicatorCursor, IndicatorKernel, IndicatorOptions,
+    AdmittedWorkspace, Column, IndicatorCursor, IndicatorKernel, IndicatorOptions,
     NanPolicy, Result, Scalar, SmoothingCodec, Stage, VolasError, Words,
 };
 use super::classic::{Force, Macd, Swing, TrueRange, pointwise};
+use super::ema_oscillator::{Trix, Tsi};
 use crate::raw::indicators::{
     ChannelActivity, CumulativeActivity, GainLossActivity, HilbertActivity, Parabolic,
 };
+use crate::missing::{KernelRow, WindowClass};
+use crate::raw::kernels::clock;
 
 #[derive(Clone, Copy)]
 pub(crate) enum RowInput<'a> {
@@ -22,26 +25,38 @@ pub(crate) enum RowInput<'a> {
 #[derive(Clone, Copy)]
 pub(crate) enum Deferred {
     Number(f64),
-    OutsideFloatDomain,
+    OutsideFloatDomain(i64),
 }
 
 impl Deferred {
+    fn class(value: Option<Self>) -> WindowClass {
+        match value {
+            Some(Self::OutsideFloatDomain(_)) => WindowClass::Finite,
+            Some(Self::Number(value)) => WindowClass::value(Some(value)),
+            None => WindowClass::Gap,
+        }
+    }
+
     pub(crate) fn read(self, policy: NanPolicy) -> Result<f64> {
+        self.read_as(policy, "an indicator")
+    }
+
+    pub(crate) fn read_as(self, policy: NanPolicy, role: &str) -> Result<f64> {
         match self {
             Self::Number(number) if number.is_nan() && policy == NanPolicy::Raise => Err(
                 volas_core::VolasError::Value("NaN in an indicator operand".into()),
             ),
             Self::Number(number) => Ok(number),
-            Self::OutsideFloatDomain => Err(volas_core::VolasError::Overflow(
-                "integer outside the float input domain".into(),
-            )),
+            Self::OutsideFloatDomain(value) => Err(volas_core::numeric::outside_f64_domain(value, role)),
         }
     }
 
     pub(crate) fn restore([tag, value]: [f64; 2]) -> Option<Self> {
         match super::read_u32(tag)? {
             1 => Some(Self::Number(value)),
-            2 if value.to_bits() == 0 => Some(Self::OutsideFloatDomain),
+            2 if !volas_core::numeric::in_f64_domain(value.to_bits() as i64) => {
+                Some(Self::OutsideFloatDomain(value.to_bits() as i64))
+            }
             _ => None,
         }
     }
@@ -49,7 +64,7 @@ impl Deferred {
     pub(crate) fn write(self, words: &mut [f64]) {
         words.copy_from_slice(&match self {
             Self::Number(value) => [1.0, value],
-            Self::OutsideFloatDomain => [2.0, 0.0],
+            Self::OutsideFloatDomain(value) => [2.0, f64::from_bits(value as u64)],
         });
     }
 }
@@ -59,13 +74,12 @@ pub(super) fn read_deferred<const N: usize>(
     values: [Option<Deferred>; N],
     policy: NanPolicy,
 ) -> Result<Option<[f64; N]>> {
-    if values.iter().any(Option::is_none) {
-        return Ok(None);
-    }
-    if policy == NanPolicy::Raise
-        && values.iter().any(|value| matches!(value, Some(Deferred::Number(x)) if x.is_nan()))
-    {
-        return Err(VolasError::Value("NaN in an indicator operand".into()));
+    match clock::participation(values.into_iter().map(Deferred::class), policy) {
+        KernelRow::Gap => return Ok(None),
+        KernelRow::NaN if policy == NanPolicy::Raise => {
+            return Err(VolasError::Value("NaN in an indicator operand".into()));
+        }
+        _ => {}
     }
     let mut output = [0.0; N];
     for (destination, value) in output.iter_mut().zip(values) {
@@ -92,7 +106,7 @@ impl RowInput<'_> {
             if volas_core::numeric::in_f64_domain(value) {
                 Deferred::Number(value as f64)
             } else {
-                Deferred::OutsideFloatDomain
+                Deferred::OutsideFloatDomain(value)
             }
         };
         let value = match self {
@@ -126,22 +140,21 @@ impl RowInput<'_> {
         indices: [usize; N],
         policy: NanPolicy,
     ) -> Result<Option<[f64; N]>> {
-        read_deferred(indices.map(|i| self.deferred(i, policy)), policy)
+        read_deferred(indices.map(|i| self.deferred(i, NanPolicy::Propagate)), policy)
+    }
+
+    pub(crate) fn complete(self, count: usize, policy: NanPolicy) -> bool {
+        let classes = (0..count).map(|slot| Deferred::class(self.deferred(slot, NanPolicy::Propagate)));
+        clock::participation(classes, policy) != KernelRow::Gap
     }
 
     pub(super) fn joint(
-        self, count: usize, first_close: bool, policy: NanPolicy,
+        self, count: usize, policy: NanPolicy,
     ) -> Result<[Option<f64>; 8]> {
         let mut values = [None; 8];
-        if first_close {
-            if let Some([close]) = self.read([2], policy)? {
-                values[..3].copy_from_slice(&[Some(0.0), Some(0.0), Some(close)]);
-            }
-            return Ok(values);
-        }
         let mut read = [Some(Deferred::Number(0.0)); 8];
         for (slot, value) in read[..count].iter_mut().enumerate() {
-            *value = self.deferred(slot, policy);
+            *value = self.deferred(slot, NanPolicy::Propagate);
         }
         if let Some(row) = read_deferred(read, policy)? {
             for (value, input) in values[..count].iter_mut().zip(row) {
@@ -152,6 +165,7 @@ impl RowInput<'_> {
     }
 }
 
+#[allow(clippy::large_enum_variant, reason = "retain inline storage without an additional heap allocation")]
 pub(super) enum Activity {
     Channel(ChannelActivity),
     GainLoss(GainLossActivity),
@@ -164,6 +178,8 @@ pub(super) enum Activity {
     Parabolic(Parabolic),
     Swing(Swing),
     Force(Force),
+    Tsi(Tsi),
+    Trix(Trix),
 }
 
 impl Activity {
@@ -179,6 +195,8 @@ impl Activity {
             IndicatorKernel::AccumulativeSwing { .. } => Some(Swing::WORDS),
             IndicatorKernel::ElderForce { .. } => Some(Force::WORDS),
             IndicatorKernel::Macd { .. } => Some(Macd::WORDS),
+            IndicatorKernel::Tsi { .. } => Some(Tsi::WORDS),
+            IndicatorKernel::Trix { .. } => Some(Trix::WORDS),
             IndicatorKernel::AveragePrice | IndicatorKernel::MedianPrice | IndicatorKernel::TypicalPrice
             | IndicatorKernel::WeightedClosePrice | IndicatorKernel::BalanceOfPower => Some(0),
             _ => None,
@@ -205,6 +223,8 @@ impl Activity {
             IndicatorKernel::AccumulativeSwing { .. } => Some(Self::Swing(Swing::default())),
             IndicatorKernel::ElderForce { period } => Some(Self::Force(Force::new(period))),
             IndicatorKernel::Macd { fast, slow, signal, .. } => Some(Self::Macd(Macd::new(fast, slow, signal))),
+            IndicatorKernel::Tsi { long, short } => Some(Self::Tsi(Tsi::new(long, short))),
+            IndicatorKernel::Trix { period } => Some(Self::Trix(Trix::new(period))),
             IndicatorKernel::AveragePrice | IndicatorKernel::MedianPrice | IndicatorKernel::TypicalPrice
             | IndicatorKernel::WeightedClosePrice | IndicatorKernel::BalanceOfPower => Some(Self::Pointwise),
             _ => None,
@@ -221,6 +241,14 @@ impl Activity {
         workspace: Option<&AdmittedWorkspace>,
     ) -> Result<(bool, Option<f64>)> {
         match (self, kernel) {
+            (Self::Tsi(state), IndicatorKernel::Tsi { .. }) => {
+                let Some([close]) = input.read([0], options.nan_policy)? else { return Ok((false, None)); };
+                Ok((true, state.advance(absolute, close, cursor, options.recursive_clock)))
+            }
+            (Self::Trix(state), IndicatorKernel::Trix { .. }) => {
+                let Some([close]) = input.read([0], options.nan_policy)? else { return Ok((false, None)); };
+                Ok((true, state.advance(absolute, close, options.recursive_clock)))
+            }
             (Self::Channel(state), IndicatorKernel::Volatility(codec)) => {
                 state.advance(*codec, absolute, input, options)
             }
@@ -228,11 +256,9 @@ impl Activity {
                 let Some([value]) = input.read([0], options.nan_policy)? else {
                     return Ok((false, None));
                 };
-                let elapsed = if options.recursive_clock == Clock::Positions {
-                    cursor.last_observation.map_or(1, |row| absolute - row)
-                } else {
-                    1
-                };
+                let elapsed = crate::raw::kernels::clock::elapsed(
+                    options.recursive_clock, absolute, cursor.last_observation, 1,
+                );
                 Ok((true, state.advance(*codec, value, elapsed)))
             }
             (Self::Hilbert(state), IndicatorKernel::Hilbert { second, .. }) => {
@@ -255,12 +281,13 @@ impl Activity {
                 let output = super::borrowed::advance_cascade(
                     &mut next,
                     absolute,
-                    value,
+                    volas_numeric::wide::Wide::of(value),
                     options.recursive_clock,
                     options.nan_policy,
+                    true,
                 )?
-                .map(|(values, _)| {
-                    crate::raw::indicators::t3_projection(*period, *vfactor, &values)
+                .map(|values| {
+                    crate::raw::indicators::t3_projection(*period, *vfactor, &values.rounded)
                 });
                 *stages = next;
                 Ok((true, output))
@@ -268,15 +295,15 @@ impl Activity {
             (Self::TrueRange(state), IndicatorKernel::TrueRange) => {
                 state.advance(cursor, absolute, input, options)
             }
-            (Self::Macd(state), IndicatorKernel::Macd { fast, histogram, .. }) => {
-                state.advance(*fast, *histogram, absolute, input, options)
+            (Self::Macd(state), IndicatorKernel::Macd { histogram, .. }) => {
+                state.advance(*histogram, absolute, input, options)
             }
             (Self::Parabolic(state), IndicatorKernel::Sar { .. } | IndicatorKernel::SarExt { .. }) => {
                 let Some(bar) = input.read([0, 1], options.nan_policy)? else { return Ok((false, None)); };
                 Ok((true, state.advance(kernel, bar)?))
             }
             (Self::Swing(state), IndicatorKernel::AccumulativeSwing { limit }) => {
-                state.advance(*limit, input, options.nan_policy)
+                state.advance(*limit, cursor, absolute, input, options)
             }
             (Self::Force(state), IndicatorKernel::ElderForce { .. }) => {
                 state.advance(absolute, input, options.nan_policy)
@@ -305,6 +332,8 @@ impl Activity {
             Self::Parabolic(state) => state.write(words),
             Self::Swing(state) => state.write(words),
             Self::Force(state) => state.write(words),
+            Self::Tsi(state) => state.write(words),
+            Self::Trix(state) => state.write(words),
             Self::Pointwise => {}
         }
     }
@@ -353,6 +382,8 @@ impl Activity {
             IndicatorKernel::Sar { .. } | IndicatorKernel::SarExt { .. } => Parabolic::read(kernel, words, cursor).map(Self::Parabolic),
             IndicatorKernel::AccumulativeSwing { .. } => Swing::read(words, cursor).map(Self::Swing),
             IndicatorKernel::ElderForce { period } => Force::read(period, words, cursor).map(Self::Force),
+            IndicatorKernel::Tsi { long, short } => Tsi::read(long, short, words, cursor).map(Self::Tsi),
+            IndicatorKernel::Trix { period } => Trix::read(period, words, cursor).map(Self::Trix),
             IndicatorKernel::Macd { fast, slow, signal, .. } => {
                 Macd::read(fast, slow, signal, words, cursor).map(Self::Macd)
             }

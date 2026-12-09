@@ -82,8 +82,8 @@ fn grouped_reductions_keep_missing_endpoints_and_the_first_failure_position() {
                 assert_eq!(got.unwrap_err().0, 0);
                 continue;
             }
-            let mut want = agg.reduce(&col, &rows[0]).unwrap();
-            want.append(&agg.reduce(&col, &rows[1]).unwrap()).unwrap();
+            let mut want = agg.reduce(&col, &rows[0], Default::default()).unwrap();
+            want.append(&agg.reduce(&col, &rows[1], Default::default()).unwrap()).unwrap();
             same_bits(&frame(&[0, MINUTE], vec![got.unwrap()]), &frame(&[0, MINUTE], vec![want]));
         }
     }
@@ -186,26 +186,46 @@ fn rollover_keeps_the_original_grid_when_incoming_bars_use_another_zone() {
 }
 
 #[test]
-fn nonfinite_inputs_are_missing_in_initial_fold_and_resend_checkpoints() {
+fn ieee_inputs_participate_in_initial_fold_and_resend_checkpoints() {
     for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
         for col in [Column::f64(vec![bad, 2., 3.]), Column::f32(vec![bad as f32, 2., 3.])] {
             for agg in [Agg::First, Agg::Last, Agg::Max, Agg::Min, Agg::Sum] {
                 let op = agg.as_combine_op();
                 let mut initial = col.take(&[1]).unwrap();
                 initial.check_fold_cell(0, op, &col, 0, true).unwrap().land().unwrap();
-                assert!(initial.get_f64(0).is_nan(), "initial {agg:?} {bad}");
+                assert_ieee(&initial, bad, "initial", agg);
                 let mut fold = col.take(&[1]).unwrap();
                 fold.check_fold_cell(0, op, &col, 0, false).unwrap().land().unwrap();
-                assert!(fold.get_f64(0).is_nan(), "fold {agg:?} {bad}");
+                let combined = match (agg, bad) {
+                    (_, bad) if bad.is_nan() => bad,
+                    (Agg::First, _) | (Agg::Min, f64::INFINITY) | (Agg::Max, f64::NEG_INFINITY) => 2.,
+                    _ => bad,
+                };
+                assert_ieee(&fold, combined, "fold", agg);
                 let mut checkpoint = col.take(&[1]).unwrap();
-                checkpoint.check_reduced_cell(0, op, &col, 0, false).unwrap().land().unwrap();
-                assert!(checkpoint.get_f64(0).is_nan(), "checkpoint {agg:?} {bad}");
+                checkpoint.check_reduction(0, op, &col, &[0]).unwrap().land().unwrap();
+                assert_ieee(&checkpoint, bad, "checkpoint", agg);
                 let raw = frame(&[0, MINUTE, 2 * MINUTE], vec![col.clone()]);
                 let spec = spec(agg, 1);
                 let mut live = Cumulator::from_frame(&raw, TimeFrame::Min5, spec.clone()).unwrap();
                 live.append(&frame(&[2 * MINUTE], vec![col.slice(1, 2).unwrap()])).unwrap();
-                assert!(live.last().unwrap().unwrap().columns()[0].get_f64(0).is_nan());
+                let expected = match (agg, bad) {
+                    (_, bad) if bad.is_nan() => bad,
+                    (Agg::Last, _) | (Agg::Min, f64::INFINITY) | (Agg::Max, f64::NEG_INFINITY) => 2.,
+                    _ => bad,
+                };
+                assert_ieee(&live.last().unwrap().unwrap().columns()[0], expected, "resend", agg);
             }
         }
+    }
+}
+
+fn assert_ieee(column: &Column, expected: f64, stage: &str, agg: Agg) {
+    assert!(column.is_valid(0), "{stage} {agg:?} {expected}");
+    let actual = column.get_f64(0);
+    if expected.is_nan() {
+        assert!(actual.is_nan(), "{stage} {agg:?} {actual}");
+    } else {
+        assert_eq!(actual, expected, "{stage} {agg:?}");
     }
 }

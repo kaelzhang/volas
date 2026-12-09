@@ -525,7 +525,7 @@ def test_dataframe_projection_preserves_cached_column_replaced_by_equal_data_in_
     assert source.columns == ['close', 'ema:2']
     source['close'] = [10.0, 20.0, 30.0]
     values = source['ema:2'].to_list()
-    assert math.isnan(values[0])
+    assert values[0] is volas.NA
     assert values[1:] == [1.5, 2.5]
 
 

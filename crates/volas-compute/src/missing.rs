@@ -49,12 +49,12 @@ impl WindowClass {
     }
 
     fn column(column: &Column, row: usize) -> Self {
+        if !column.is_valid(row) { return Self::Gap; }
         if !column.dtype().is_float() { return Self::Finite; }
         Self::value(Some(column.get_f64(row)))
     }
 
     pub(crate) fn columns(inputs: &[&Column], row: usize) -> Self {
-        if inputs.iter().any(|input| !input.is_valid(row)) { return Self::Gap; }
         Self::joint(inputs.iter().map(|input| Self::column(input, row)))
     }
 
@@ -185,7 +185,7 @@ pub fn offset_input_error(error: VolasError, origin: usize) -> VolasError {
 }
 
 pub(crate) fn classify_row(inputs: &[&Column], row: usize, policy: NanPolicy) -> KernelRow {
-    WindowClass::columns(inputs, row).row(policy)
+    crate::raw::kernels::clock::participation(inputs.iter().map(|input| WindowClass::column(input, row)), policy)
 }
 
 impl ObservationPlan {

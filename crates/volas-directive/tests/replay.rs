@@ -1,6 +1,9 @@
 //! The directive layer's half of a derived frame: the frame a cached directive is
 //! computed over, and the replay of a recursion's states a middle selection asks for.
 
+#[path = "support/checkpoints.rs"]
+mod checkpoints;
+
 use std::borrow::Cow;
 
 use volas_core::{Column, DataFrame, Replay};
@@ -8,9 +11,6 @@ use volas_directive::{execute, parse, refresh_frame, Replayer};
 
 #[path = "../../volas-core/tests/support/allocation.rs"]
 mod allocation;
-#[path = "../../volas-core/tests/support/publish.rs"]
-mod publish;
-use publish::Publish as _;
 
 #[test]
 fn a_replayed_boundary_allocates_no_checkpoint_reference_until_publication() {
@@ -24,7 +24,7 @@ fn a_replayed_boundary_allocates_no_checkpoint_reference_until_publication() {
     let seed = capture(&frame, &node, 3, Default::default()).unwrap().unwrap();
     let expected = capture(&frame, &node, 4, Default::default()).unwrap().unwrap();
     frame.set_computed_column(text, execute(&frame, &node, Default::default()).unwrap(), std::sync::Arc::new((*node).clone()),
-        volas_directive::lookback::reach(&node)).unwrap();
+        volas_directive::lookback::reach(&node), seed.binding().key.clone(), Default::default()).unwrap();
     frame.set_computed_checkpoint(text, Ok(seed)).unwrap();
     let ((result, fired), calls, bytes) = allocation::measure(|| {
         allocation::refuse_next_layout(CheckpointRef::HEADER_BYTES, align_of::<usize>(), || {
@@ -46,33 +46,47 @@ fn closes(n: usize) -> DataFrame {
 
 #[test]
 fn checkpoint_admission_rejects_a_finite_but_invalid_projection_payload() {
+    use volas_compute::{raw::indicators::MaStage, resume::{IndicatorCodec, IndicatorKernel}};
+    use volas_core::dataframe::RingSeed;
     use volas_core::Checkpoint;
-    use volas_directive::exec::{admits_checkpoint, initial_state};
+    use volas_directive::exec::{validate_checkpoint_record, initial_state};
 
     let frame = closes(64);
     let node = parse("macdext.signal:1,0,3,0,7,5").unwrap();
     let words = initial_state(&frame, &node, frame.height(), Default::default()).unwrap().unwrap();
     let at = frame.height() - 1;
-    let good = Checkpoint::with_state(at, words.clone().try_into().unwrap());
-    assert!(admits_checkpoint(&node, &good));
+    let good = checkpoints::raw_state(&frame, &node, frame.origin(), at + 1, &words);
+    let valid = |point: &Checkpoint| validate_checkpoint_record(&node, &good.binding().key,
+        Default::default(), frame.origin(), point).is_ok();
+    assert!(valid(&good));
 
-    let tag = words.iter().position(|word| *word == f64::NEG_INFINITY).unwrap();
-    // After the projection tag and base come the representation, end, and missing-row count.
-    for (slot, malformed) in [(2, 3.0), (3, 0.5), (5, 1000.0)] {
+    // The finite difference and its signal now share a composed input ring.
+    // Locate the position track through the current codec before corrupting
+    // an ordered position, a fractional position, and the final validity word.
+    let codec = IndicatorCodec::new(IndicatorKernel::MovingAverageDifference {
+        fast: MaStage::new(1, 0).unwrap(), slow: MaStage::new(3, 0).unwrap(),
+        signal: MaStage::new(7, 5), histogram: false,
+    }, Default::default()).unwrap();
+    let mut rings = vec![RingSeed::default(); codec.ring_node_count().unwrap()];
+    codec.seed_ring(&words[1..], &mut rings).unwrap();
+    let positions = rings.last().unwrap().positions;
+    assert!(positions.len() >= 7);
+    let first_position = (positions.as_ptr().addr() - words.as_ptr().addr()) / size_of::<f64>();
+    for (slot, malformed) in [(first_position + 1, 3.0), (first_position + 6, 0.5), (words.len() - 1, 1000.0)] {
         let mut invalid = words.clone();
-        invalid[tag + slot] = malformed;
-        let bad = Checkpoint::with_state(at, invalid.try_into().unwrap());
-        assert!(!admits_checkpoint(&node, &bad), "invalid payload word {slot}");
+        invalid[slot] = malformed;
+        let bad = Checkpoint::with_state(good.binding().clone(), invalid.try_into().unwrap()).unwrap();
+        assert!(!valid(&bad), "invalid payload word {slot}");
     }
-    assert!(admits_checkpoint(&node, &good));
+    assert!(valid(&good));
 }
 
 #[test]
 fn a_single_row_without_continuation_publishes_no_replay_state() {
     let mut frame = closes(1);
     let node = parse("close + 1").unwrap();
-    frame.set_computed_column("cache", execute(&frame, &node, Default::default()).unwrap(), std::sync::Arc::new((*node).clone()),
-        volas_directive::lookback::reach(&node)).unwrap();
+    let values = execute(&frame, &node, Default::default()).unwrap();
+    checkpoints::install_words(&mut frame, "cache", &node, values, [None, None], Vec::new());
     assert!(volas_directive::states_at(&frame, "cache", 1).unwrap().is_none());
     assert!(frame.computed_anchors_ref("cache").unwrap().nearest(0).is_none());
 }
@@ -92,18 +106,28 @@ fn an_unseeded_mavp_checkpoint_keeps_only_the_rows_read() {
     for point in [&checkpoint, &huge_checkpoint] {
         let state = point.state.as_ref().expect("a short prefix has a state checkpoint");
         assert!(point.raw.is_empty());
-        assert!(state.len() <= end + 10, "the state holds the prefix once");
+        const COVERED_HEADER: usize = 40; // directive tag and covered math framing
+        assert!(state.len() <= COVERED_HEADER + 3 * end, "the state holds each absolute row and price once");
     }
 
     let warm_end = end + 3;
     let (warm, advanced) = replay(&df, &node, &checkpoint, warm_end, 0).unwrap().unwrap();
     assert_eq!(advanced, capture(&df, &node, warm_end, Default::default()).unwrap().unwrap());
     let (warm_live, live, _) = replay_live(&df, &node, &checkpoint, warm_end, 0).unwrap().unwrap();
-    assert_eq!(live, volas_directive::exec::initial_state(&df, &node, warm_end, Default::default()).unwrap());
+    assert_eq!(live.as_deref(), volas_directive::exec::initial_state(&df, &node, warm_end, Default::default()).unwrap().as_deref());
     for values in [warm, warm_live] {
         assert_eq!(values.len(), warm_end - end);
         assert!(values.to_f64_vec().unwrap().iter().all(|x| x.is_nan()));
     }
+    let mut budget = volas_core::MemoryBudget::with_cap(Some(32_768));
+    let (warm, advanced) = volas_directive::exec::execute_resume(
+        &df, &huge, &huge_checkpoint, end..warm_end, 0, Default::default(), &mut budget,
+    ).unwrap().unwrap();
+    assert_eq!(warm.null_count(), warm_end - end);
+    assert_eq!(advanced, capture(&df, &huge, warm_end, Default::default()).unwrap().unwrap());
+    let (warm_live, live, _) = replay_live(&df, &huge, &huge_checkpoint, warm_end, 0).unwrap().unwrap();
+    assert!(warm_live.equals(&warm));
+    assert_eq!(live.as_deref(), advanced.state.as_deref());
 
     let (tail, seeded) = replay(&df, &node, &checkpoint, df.height(), 0).unwrap().unwrap();
     assert!(seeded.state.is_some());
@@ -125,24 +149,24 @@ fn a_frame_with_only_data_columns_is_its_own_refresh_frame() {
 #[test]
 fn a_replay_gives_the_states_a_full_computation_ends_with() {
     let mut df = closes(30);
-    let node = parse("ema:5").unwrap();
-    df.set_column("ema:5", execute(&df, &node, Default::default()).unwrap()).unwrap();
-    df.set_computed("ema:5", std::sync::Arc::new((*node).clone()), volas_directive::lookback::reach(&node)).unwrap();
+    let node = volas_directive::bind_frame(&parse("ema:5").unwrap(), &|name| df.has_column(name), "ema:5").unwrap();
+    let values = execute(&df, &node, Default::default()).unwrap();
+    checkpoints::install_words(&mut df, "ema:5", &node, values, [None, None], Vec::new());
     let ends = volas_directive::states_at(&df, "ema:5", 20).unwrap();
-    let carried = volas_directive::resume_states(&df.slice_data(0, 20).unwrap(), &node).unwrap();
+    let carried = volas_directive::resume_states(&df.slice_data(0, 20).unwrap(), &node, Default::default()).unwrap();
     assert_eq!(ends, Some((carried.state.unwrap(), carried.before)));
     // a selection's first row: replayed over its lead, with no state before it
     let sub = df.rows(10, 30, &Replayer).unwrap();
-    let first = volas_directive::resume_states(&df.slice_data(0, 11).unwrap(), &node).unwrap().state;
+    let first = volas_directive::resume_states(&df.slice_data(0, 11).unwrap(), &node, Default::default()).unwrap().state;
     assert_eq!(volas_directive::states_at(&sub, "ema:5", 1).unwrap(), Some((first.unwrap(), None)));
     let boundary = Replayer.boundary(&df, "ema:5", 7).unwrap().unwrap();
-    assert_eq!((boundary.at, boundary.state.map(|state| state.to_vec())), (6, volas_directive::resume_states(&df.slice_data(0, 7).unwrap(), &node).unwrap().state));
+    assert_eq!((boundary.at, boundary.state.map(|state| state.to_vec())), (6, volas_directive::resume_states(&df.slice_data(0, 7).unwrap(), &node, Default::default()).unwrap().state));
     assert_eq!(Replayer.boundary(&df, "ema:5", 0).unwrap(), None); // no row before the first
     // states farther than the anchor spacing from the nearest point the frame keeps (a
     // history with no anchors) are not replayed
     let mut long = closes(2 * volas_core::dataframe::ANCHOR_SPACING);
     long.set_column("ema:5", execute(&long, &node, Default::default()).unwrap()).unwrap();
-    long.set_computed("ema:5", std::sync::Arc::new((*node).clone()), volas_directive::lookback::reach(&node)).unwrap();
+    long.set_computed("ema:5", std::sync::Arc::new(node.clone()), volas_directive::lookback::reach(&node)).unwrap();
     assert_eq!(volas_directive::states_at(&long, "ema:5", long.height()).unwrap(), None);
     // a name that is not a cached column, or one that does not parse, has no history
     assert_eq!(Replayer.boundary(&df, "close", 7).unwrap(), None);
@@ -161,7 +185,7 @@ fn a_computation_over_a_long_history_keeps_its_anchors() {
     let df = closes(n);
     for text in ["ema:5", "ema:5@(ma:3)"] {
         let node = parse(text).unwrap();
-        let carried = volas_directive::resume_states(&df, &node).unwrap();
+        let carried = volas_directive::resume_states(&df, &node, Default::default()).unwrap();
         let rows: Vec<usize> = carried.anchors.iter().map(|cp| cp.at).collect();
         assert_eq!(rows, vec![S - 1, 2 * S - 1, 3 * S - 1], "{text}");
         for cp in &carried.anchors {
@@ -172,14 +196,14 @@ fn a_computation_over_a_long_history_keeps_its_anchors() {
     }
     let node = parse("ema:5").unwrap();
     let later = df.slice_data(10, n).unwrap();
-    let rows: Vec<usize> = volas_directive::resume_states(&later, &node).unwrap().anchors.iter().map(|cp| cp.at).collect();
+    let rows: Vec<usize> = volas_directive::resume_states(&later, &node, Default::default()).unwrap().anchors.iter().map(|cp| cp.at).collect();
     assert_eq!(rows, vec![S - 1, 2 * S - 1, 3 * S - 1]);
     let finite = parse("ma:5").unwrap();
-    assert!(volas_directive::resume_states(&df, &finite).unwrap().anchors.is_empty());
+    assert!(volas_directive::resume_states(&df, &finite, Default::default()).unwrap().anchors.is_empty());
     assert_eq!(volas_directive::exec::execute_with_states_and_anchors(&df, &finite, Default::default()).unwrap().3.len(), 3);
     // an anchor at the row before the last: the state before the last is the anchor's
     let short = closes(S + 1);
-    let carried = volas_directive::resume_states(&short, &node).unwrap();
+    let carried = volas_directive::resume_states(&short, &node, Default::default()).unwrap();
     assert_eq!(carried.anchors.iter().map(|cp| cp.at).collect::<Vec<_>>(), vec![S - 1]);
     assert_eq!(carried.before, initial_state(&short, &node, S, Default::default()).unwrap());
     assert_eq!(carried.state, initial_state(&short, &node, S + 1, Default::default()).unwrap());
@@ -240,7 +264,9 @@ fn relative_vigor_uses_columns_with_a_known_input_band() {
     let (carried, state, _, _) = volas_directive::exec::execute_with_states_and_anchors(&df, &node, Default::default()).unwrap();
     assert!(state.is_some());
     for column in [direct, carried] {
-        let values = column.as_f64().unwrap();
+        assert!(column.as_f64().is_some());
+        assert!((0..5).all(|row| !column.is_valid(row)));
+        let values = column.to_f64_vec().unwrap();
         assert!(values[..5].iter().all(|value| value.is_nan()));
         assert_eq!(values[5..], [0.25; 7]);
     }
@@ -252,8 +278,8 @@ fn replay_starts_from_the_newest_available_checkpoint() {
     use volas_directive::exec::{capture, initial_state};
     let mut df = closes(1200);
     let node = parse("ema:5").unwrap();
-    df.set_column("ema:5", execute(&df, &node, Default::default()).unwrap()).unwrap();
-    df.set_computed("ema:5", std::sync::Arc::new((*node).clone()), volas_directive::lookback::reach(&node)).unwrap();
+    let values = execute(&df, &node, Default::default()).unwrap();
+    checkpoints::install_words(&mut df, "ema:5", &node, values, [None, None], Vec::new());
     df.keep_computed_anchors("ema:5", vec![capture(&df, &node, 512, Default::default()).unwrap().unwrap()]).unwrap();
     df.set_computed_checkpoint("ema:5", Ok(capture(&df, &node, 901, Default::default()).unwrap().unwrap())).unwrap();
     let (state, before) = Replayer.continuation(&df, "ema:5", 1101).unwrap().unwrap();
@@ -273,10 +299,7 @@ fn checkpoint_replay_keeps_stateless_operand_prefix_rows() {
         let mut df=DataFrame::new(vec!["close".into(),"open".into()],vec![Column::f64(close),Column::f64(open)],None).unwrap();
         let node=parse(text).unwrap();
         let (column,state,before,anchors)=execute_with_states_and_anchors(&df, &node, Default::default()).unwrap();
-        df.set_column(text,column).unwrap();
-        df.set_computed(text,std::sync::Arc::new((*node).clone()),volas_directive::lookback::reach(&node)).unwrap();
-        df.set_computed_states(text,state,before).unwrap();
-        df.keep_computed_anchors(text,anchors).unwrap();
+        checkpoints::install_words(&mut df, text, &node, column, [state, before], anchors);
         let part=df.rows(900,1100,&Replayer).unwrap();
         let got=Replayer.continuation(&part,text,part.height()).unwrap().unwrap();
         assert_eq!(format!("{:?}",Some(got.0)),format!("{:?}",initial_state(&df, &node, 1100, Default::default()).unwrap()),"{text}");
@@ -319,8 +342,8 @@ fn persisted_anchor_states_share_one_framed_word_pool() {
     }
 }
 
-/// Periodic anchors start at the first seeded boundary. Slices before it still
-/// carry the partial seed needed to resume.
+/// Periodic anchors start at the first grid boundary after structural warm-up.
+/// Slices before it still carry the partial seed needed to resume.
 #[test]
 fn anchor_boundaries_before_a_long_seed_remain_resumable() {
     use volas_directive::exec::{execute_with_states_and_anchors, execute_resume, initial_state};
@@ -333,13 +356,12 @@ fn anchor_boundaries_before_a_long_seed_remain_resumable() {
             }).collect();
             let source = DataFrame::new(vec!["close".into()], vec![Column::f64(close)], None).unwrap().with_origin(origin).unwrap();
             for (text, spacing) in [("ema:1000", 512), ("rsi:1000", 512),
-                ("crsi:3,2,1000", 2139), ("crsi:1000,2,100", 2137)] {
+                ("crsi:3,2,1000", 2160), ("crsi:1000,2,100", 512)] {
                 let node = parse(text).unwrap();
                 let (column, state, before, anchors) = execute_with_states_and_anchors(&source, &node, Default::default()).unwrap();
                 let seed = volas_directive::lookback::lookback(&node) + 1;
                 let ends: Vec<_> = (spacing - origin % spacing..n).step_by(spacing)
-                    .filter(|&end| source.column("close").unwrap().as_f64().unwrap()[..end]
-                        .iter().filter(|x| x.is_finite()).count() >= seed)
+                    .filter(|&end| (0..end).filter(|&row| source.column("close").unwrap().is_valid(row)).count() >= seed)
                     .collect();
                 assert_eq!(anchors.iter().map(|cp| cp.at + 1 - origin).collect::<Vec<_>>(), ends, "{text}, {mode}, origin{origin}");
                 for cp in &anchors {
@@ -348,18 +370,17 @@ fn anchor_boundaries_before_a_long_seed_remain_resumable() {
                 }
                 let expected = execute(&source, &node, Default::default()).unwrap().to_f64_vec().unwrap();
                 let mut cached = source.clone();
-                cached.set_column(text, column).unwrap();
-                cached.set_computed(text, std::sync::Arc::new((*node).clone()), volas_directive::lookback::reach(&node)).unwrap();
-                cached.set_computed_states(text, state, before).unwrap();
-                cached.keep_computed_anchors(text, anchors).unwrap();
+                checkpoints::install_words(&mut cached, text, &node, column, [state, before], anchors);
                 let mut part = cached.rows(600, 900, &Replayer).unwrap();
                 let (carried, _) = Replayer.continuation(&part, text, part.height()).unwrap().unwrap();
                 assert_eq!(format!("{carried:?}"), format!("{:?}", initial_state(&source, &node, 900, Default::default()).unwrap().unwrap()), "derived {text}, {mode}, origin{origin}");
+                let binding = checkpoints::binding(&part, &node, origin, origin + 900);
+                let carried = volas_core::Checkpoint::with_state(binding, carried.try_into().unwrap()).unwrap();
                 let rows = DataFrame::new(vec!["close".into()], vec![source.column("close").unwrap().slice(900, 1800).unwrap()], None).unwrap();
                 part.append(&rows).unwrap();
-                let (tail, next) = execute_resume(&part, &node, &carried, 300, part.height(), part.origin()).unwrap().unwrap();
+                let (tail, next) = execute_resume(&part, &node, &carried, 300..part.height(), origin, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
                 assert!(tail.to_f64_vec().unwrap().iter().zip(&expected[900..1800]).all(|(a,b)| a.to_bits()==b.to_bits() || a.is_nan() && b.is_nan()), "append {text}, {mode}, origin{origin}");
-                assert_eq!(format!("{next:?}"), format!("{:?}", initial_state(&source, &node, 1800, Default::default()).unwrap().unwrap()), "append state {text}, {mode}, origin{origin}");
+                assert_eq!(format!("{:?}", next.state.as_deref().unwrap()), format!("{:?}", initial_state(&source, &node, 1800, Default::default()).unwrap().unwrap()), "append state {text}, {mode}, origin{origin}");
             }
         }
     }
@@ -380,10 +401,7 @@ fn a_short_first_anchor_replays_when_the_frame_holds_its_nonzero_history_start()
     assert_eq!(anchors[0].at, 1023);
     let seed = initial_state(&frame, &node, 1024 - frame.origin(), Default::default()).unwrap().unwrap();
     assert_eq!(anchors[0].state.as_deref(), Some(seed.as_slice()));
-    frame.set_column(text, column).unwrap();
-    frame.set_computed(text, std::sync::Arc::new((*node).clone()), volas_directive::lookback::reach(&node)).unwrap();
-    frame.set_computed_states(text, state, before).unwrap();
-    frame.keep_computed_anchors(text, anchors).unwrap();
+    checkpoints::install_words(&mut frame, text, &node, column, [state, before], anchors);
 
     let end = 17;
     let absolute = frame.origin() + end - 1;
@@ -398,13 +416,26 @@ fn a_short_first_anchor_replays_when_the_frame_holds_its_nonzero_history_start()
 fn warming_integer_checkpoint() -> (DataFrame, std::rc::Rc<volas_directive::Ast>) {
     let text = "ema:3+wma:600";
     let node = parse(text).unwrap();
-    let mut frame = DataFrame::new(vec!["close".into()],
+    let full = DataFrame::new(vec!["close".into()],
         vec![Column::i64((1..=580).collect())], None).unwrap();
-    let (values, _, _, anchors) = volas_directive::exec::execute_for_cache(&frame, &node, Default::default()).unwrap();
+    let point = volas_directive::exec::checkpoint(&full, &node, None, 550, true, Default::default()).unwrap().unwrap();
+    let values = execute(&full, &node, Default::default()).unwrap().slice(550, 580).unwrap();
+    let mut frame = checkpoints::retained(&full, 550);
+    let reach = volas_directive::lookback::reach(&node);
     frame.set_computed_column(text, values, std::sync::Arc::new((*node).clone()),
-        volas_directive::lookback::reach(&node)).unwrap();
-    frame.keep_computed_anchors(text, anchors).unwrap();
-    (frame.rows(550, 580, &Replayer).unwrap(), node)
+        reach, point.binding().key.clone(), Default::default()).unwrap();
+    let mut snapshot = frame.continuation().unwrap();
+    snapshot.source_history = full.continuation().unwrap().source_history;
+    snapshot.computed[0].since = 0;
+    snapshot.computed[0].checkpoint = Some(point);
+    let frame = DataFrame::new(frame.names().to_vec(), frame.columns().to_vec(), None).unwrap()
+        .with_continuation(snapshot, |_| Ok((std::sync::Arc::new((*node).clone()), reach)),
+            |_, carried| match carried {
+                volas_core::dataframe::Carried::Checkpoint(point) => volas_directive::exec::validate_checkpoint_record(
+                    &node, &point.binding().key, point.binding().options, point.binding().history_start, point).is_ok(),
+                volas_core::dataframe::Carried::State { .. } => false,
+            }).unwrap();
+    (frame, node)
 }
 
 #[test]
@@ -429,8 +460,11 @@ fn cached_raw_and_deferred_replay_respect_the_request_cap() {
         };
         let values = execute(&source, &node, Default::default()).unwrap();
         let start = 550;
-        let mut frame = source.slice_data(start, 580).unwrap();
-        frame.set_computed_column(text, values.slice(start, 580).unwrap(), std::sync::Arc::new((*node).clone()), reach).unwrap();
+        let prefix = source.slice_data(0, 580).unwrap();
+        let mut frame = checkpoints::retained(&prefix, start);
+        let key = checkpoints::binding(&source, &node, 0, 580).key;
+        frame.set_computed_column(text, values.slice(start, 580).unwrap(), std::sync::Arc::new((*node).clone()),
+            reach, key, Default::default()).unwrap();
         let mut carried = frame.continuation().unwrap();
         let end = start - lead;
         let data_rows = |first, last| source.names().iter().map(|name| {
@@ -442,8 +476,9 @@ fn cached_raw_and_deferred_replay_respect_the_request_cap() {
         }
         let metadata = &mut carried.computed[0];
         metadata.since = 0;
+        carried.source_history = prefix.continuation().unwrap().source_history;
         metadata.checkpoint = if raw {
-            Some(Checkpoint::with_raw(end - 1, end, data_rows(0, end)))
+            Some(Checkpoint::with_raw(checkpoints::binding(&source, &node, 0, end), data_rows(0, end)).unwrap())
         } else {
             volas_directive::exec::capture(&source, &node, end, Default::default()).unwrap()
         };
@@ -451,8 +486,10 @@ fn cached_raw_and_deferred_replay_respect_the_request_cap() {
         let plain = DataFrame::new(frame.names().to_vec(), frame.columns().to_vec(), None).unwrap();
         let mut frame = plain.with_continuation(carried, |_| Ok((std::sync::Arc::new((*node).clone()), reach)),
             |_, input| match input {
-                volas_core::dataframe::Carried::Checkpoint(point) => volas_directive::exec::admits_checkpoint(&node, point),
-                volas_core::dataframe::Carried::State(words) => volas_directive::exec::admits_state(&node, words),
+                volas_core::dataframe::Carried::Checkpoint(point) => volas_directive::exec::validate_checkpoint_record(
+                    &node, &point.binding().key, Default::default(), 0, point).is_ok(),
+                volas_core::dataframe::Carried::State { binding, words } => volas_directive::exec::validate_state_record_by(
+                    &node, &binding.key, Default::default(), 0, binding, words.len(), |i| words[i]).is_ok(),
             }).unwrap();
         frame.append(&source.slice_data(580, 640).unwrap()).unwrap();
         assert_eq!(frame.lead_rows(), lead);
@@ -477,15 +514,52 @@ fn cached_raw_and_deferred_replay_respect_the_request_cap() {
 }
 
 #[test]
-fn raw_checkpoint_replay_accepts_lossless_numeric_widening() {
+fn numeric_widening_requires_a_new_raw_checkpoint_binding() {
     let (mut frame, node) = warming_integer_checkpoint();
     let text = "ema:3+wma:600";
     let checkpoint = frame.computed_checkpoint(text).unwrap().clone();
     assert!(!checkpoint.raw.is_empty());
     frame.set_column("close", Column::f64(vec![100.5; 30])).unwrap();
-    let (values, _) = volas_directive::exec::replay(&frame, &node, &checkpoint, frame.height(), 0).unwrap().unwrap();
+    assert!(volas_directive::exec::replay(&frame, &node, &checkpoint, frame.height(), 0).unwrap().is_none());
+    let mut widened = (1..=550).map(f64::from).collect::<Vec<_>>();
+    widened.extend([100.5; 30]);
+    let source = DataFrame::new(vec!["close".into()], vec![Column::f64(widened)], None).unwrap();
+    let point = volas_directive::exec::checkpoint(&source, &node, None, 550, true, Default::default()).unwrap().unwrap();
+    let tail = checkpoints::retained(&source, 550);
+    let (values, _) = volas_directive::exec::replay(&tail, &node, &point, tail.height(), 0).unwrap().unwrap();
     assert_eq!(values.len(), 30);
-    assert!(values.to_f64_vec().unwrap().into_iter().all(f64::is_nan));
+    assert_eq!(values.null_count(), 30);
+}
+
+#[test]
+fn refreshing_a_widened_suffix_rebinds_its_raw_boundary() {
+    use volas_directive::frame_runtime::refresh_cached;
+
+    let (mut frame, node) = warming_integer_checkpoint();
+    let text = "ema:3+wma:600";
+    let extra = DataFrame::new(vec!["close".into()], vec![Column::i64((581..=620).collect())], None).unwrap();
+    frame.append(&extra).unwrap();
+    refresh_cached(&mut frame, Some(text), None).1.unwrap();
+    assert!(frame.computed_resume_buffer(text).is_some());
+    let old = frame.computed_checkpoint(text).unwrap().binding().clone();
+
+    let edit = frame.height() - 1;
+    let mut prices: Vec<f64> = (1..620).map(f64::from).collect();
+    prices.push(620.5);
+    frame.set_column_preserving_prefix("close", Column::f64(prices[550..].to_vec()), edit).unwrap();
+    let (published, refresh) = refresh_cached(&mut frame, Some(text), None);
+    refresh.unwrap();
+    assert!(published);
+    let boundary = frame.computed_checkpoint(text).unwrap();
+    assert_ne!(boundary.binding().key, old.key);
+    assert_eq!(boundary.binding().source, old.source);
+    assert_eq!(boundary.binding().covered, old.covered);
+    assert_eq!(boundary.raw[0].1.dtype(), volas_core::DType::F64);
+    assert_eq!(frame.computed_state_binding(text, false).unwrap().key, boundary.binding().key);
+
+    let full = DataFrame::new(vec!["close".into()], vec![Column::f64(prices)], None).unwrap();
+    let expected = execute(&full, &node, Default::default()).unwrap().slice(550, 620).unwrap();
+    assert!(frame.column(text).unwrap().equals(&expected));
 }
 
 #[test]
@@ -512,8 +586,9 @@ fn data_writes_cannot_make_a_widened_raw_checkpoint_inexact() {
     let node = parse(text).unwrap();
     let mut source = closes(580);
     let (values, _, _, anchors) = volas_directive::exec::execute_for_cache(&source, &node, Default::default()).unwrap();
+    let key = checkpoints::binding(&source, &node, source.origin(), source.origin() + source.height()).key;
     source.set_computed_column(text, values, std::sync::Arc::new((*node).clone()),
-        volas_directive::lookback::reach(&node)).unwrap();
+        volas_directive::lookback::reach(&node), key, Default::default()).unwrap();
     source.keep_computed_anchors(text, anchors).unwrap();
     let mut frame = source.rows(550, 580, &Replayer).unwrap();
     frame.set_column("close", Column::i64(vec![1; 30])).unwrap();
@@ -525,11 +600,13 @@ fn data_writes_cannot_make_a_widened_raw_checkpoint_inexact() {
 
 #[test]
 fn recomputing_from_row_zero_retires_the_previous_historys_checkpoint() {
-    let (mut frame, _) = warming_integer_checkpoint();
+    let (mut frame, node) = warming_integer_checkpoint();
     let text = "ema:3+wma:600";
     assert!(frame.computed_checkpoint(text).is_some());
     let tail = Column::f64(vec![f64::NAN; frame.height()]);
+    let source_binding = Some(checkpoints::binding(&frame, &node, frame.origin(), frame.origin() + frame.height()));
     frame.publish_computed(text, volas_core::dataframe::CachePublication::Rows {
+        source_binding,
         from: 0, tail: &tail, continues: false, states: volas_core::dataframe::CacheStates::Unchanged, anchors: Vec::new(), pending: None,
     }).unwrap();
     let continuation = frame.continuation().unwrap();

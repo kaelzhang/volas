@@ -10,29 +10,45 @@ pub fn ttm_squeeze_momentum(high: &[f64], low: &[f64], close: &[f64], n: usize, 
     ttm_squeeze_momentum_with(high, low, close, n, origin, false)
 }
 
-volas_numeric::fma_dispatch! {
 /// TTM momentum with a proof that the inputs are finite and within the input magnitude limit.
 pub fn ttm_squeeze_momentum_with(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize, bounded: bool) -> Vec<f64> {
+    ttm_squeeze_fit([high, low, close], n, origin, bounded, None)
+}
+
+pub(crate) fn ttm_squeeze_momentum_selected(bars: [&[f64]; 3], n: usize, origin: usize, positions: &[usize]) -> Vec<f64> {
+    ttm_squeeze_fit(bars, n, origin, false, Some(positions))
+}
+
+volas_numeric::fma_dispatch! {
+fn ttm_squeeze_fit(bars: [&[f64]; 3], n: usize, origin: usize, bounded: bool, positions: Option<&[usize]>) -> Vec<f64> {
+    let [high, low, close] = bars;
     if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
     let len = high.len();
-    if n == 0 || n > len || origin.checked_add(len).is_none() { return vec![f64::NAN; len]; }
+    let reach = positions.and_then(|rows| rows.last()).map_or(len, |last| last.saturating_add(1));
+    if n == 0 || n > len || origin.checked_add(reach).is_none() { return vec![f64::NAN; len]; }
     let hh = ind::hhv(high, n);
     let ll = ind::llv(low, n);
     let unusual = |j: usize| [high[j], low[j], close[j]].iter()
         .any(|&x| x.is_finite() && x != 0.0 && !volas_numeric::ieee::is_ordinary(x));
     let first_unusual = if n > 1 { (0..len).find(|&j| unusual(j)) } else { None };
     let warmup = n - 1;
-    let (mut delta, start, bounded) = if bounded && n >= 2 {
+    let mut delta = if bounded && n >= 2 {
         // Extrema and means stay within the prices' 2^400 bound. The difference
         // can reach 2^401, still inside the regression's arithmetic range:
         // even its cubic-in-period numerator stays below 2^600 on 64-bit hosts.
-        (squeeze_delta_bounded(close, &hh, &ll, n), warmup, true)
+        squeeze_delta_bounded(close, &hh, &ll, n)
     } else {
         squeeze_delta_checked(close, &hh, &ll, n)
     };
-    if start < len {
-        let sub = ind::linreg_pass_with(&delta[start..], n, ind::LinregLine::Value, origin + start, bounded, &mut ());
-        delta[start..].copy_from_slice(&sub);
+    // The residual's support fixes its start and projection. An IEEE NaN
+    // remains a residual slot and cannot select the fit used by other windows.
+    if warmup < len {
+        let sub = if let Some(positions) = positions {
+            ind::statistic::linreg_residuals(&delta[warmup..], n, origin, &positions[warmup..], false)
+        } else {
+            ind::linreg_pass_with(&delta[warmup..], n, ind::LinregLine::Value, origin + warmup, false, &mut ())
+        };
+        delta[warmup..].copy_from_slice(&sub);
     }
     if let Some(first) = first_unusual {
         settle_unusual_windows(&mut delta, close, &hh, &ll, n, first, unusual);
@@ -164,17 +180,16 @@ fn squeeze_delta_bounded(close: &[f64], hh: &[f64], ll: &[f64], n: usize) -> Vec
 
 #[cold]
 #[inline(never)]
-fn squeeze_delta_checked(close: &[f64], hh: &[f64], ll: &[f64], n: usize) -> (Vec<f64>, usize, bool) {
+fn squeeze_delta_checked(close: &[f64], hh: &[f64], ll: &[f64], n: usize) -> Vec<f64> {
     use crate::guard::{NonFiniteRows, RowGuard};
     use volas_numeric::window::SlidingShiftedSums;
 
     let len = close.len();
     let mut slide = SlidingShiftedSums::<1>::default();
     let mut guard = NonFiniteRows::default();
-    let mut maximum = 0_u64;
     let mut wide = SlidingWideSum::new(n);
     let term = |i: usize| close[i].is_finite().then_some([close[i]]);
-    let delta: Vec<f64> = (0..len).map(|i| {
+    (0..len).map(|i| {
         let entering = guard.enter(close[i].is_finite()).then_some([close[i]]);
         let leaving = if i >= n && guard.leave(close[i - n].is_finite()) { Some([close[i - n]]) } else { None };
         let full = i + 1 >= n;
@@ -185,15 +200,9 @@ fn squeeze_delta_checked(close: &[f64], hh: &[f64], ll: &[f64], n: usize) -> (Ve
         // Only finite input values are accumulated, so these are the
         // completed window's sum words even after wide promotion.
         let [sum] = slide.state_sums();
-        let value = volas_numeric::algebra::value_minus_window_midpoint_mean(
-            close[i], hh[i], ll[i], &sum, n, || squeeze_wide_delta(close, [hh, ll], n, i, &mut wide));
-        maximum = maximum.max(value.abs().to_bits());
-        value
-    }).collect();
-    // Missing inputs can extend the leading NaN run. Linear regression starts
-    // at the first available difference, at its original absolute position.
-    let start = delta.iter().position(|x| !x.is_nan()).unwrap_or(len);
-    (delta, start, maximum <= volas_core::missing::INPUT_MAGNITUDE_LIMIT.to_bits())
+        volas_numeric::algebra::value_minus_window_midpoint_mean(
+            close[i], hh[i], ll[i], &sum, n, || squeeze_wide_delta(close, [hh, ll], n, i, &mut wide))
+    }).collect()
 }
 
 /// TTM Squeeze on/off: `1.0` when the Bollinger Bands (n, `bb_mult`·σ) sit inside the Keltner

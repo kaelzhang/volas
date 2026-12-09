@@ -45,7 +45,7 @@ mod request;
 mod rows;
 mod stream;
 
-pub use export::column_to_arrow;
+pub use export::{ColumnExportPlan, column_to_arrow};
 pub use ffi::{
     ArrowInput, column_from_c_capsules, column_from_c_capsules_with, column_from_c_data,
     column_from_c_data_with, column_to_c_data, column_to_c_schema,
@@ -97,7 +97,7 @@ mod tests {
     use super::*;
     use arrow_buffer::NullBuffer;
     use arrow_array::cast::AsArray;
-    use arrow_array::types::{Float64Type, Int64Type};
+    use arrow_array::types::{Float32Type, Float64Type, Int64Type};
     use arrow_array::{
         Array, ArrayRef, BooleanArray, Float64Array, Int64Array, LargeStringArray, StringArray,
         TimestampNanosecondArray,
@@ -108,11 +108,15 @@ mod tests {
         Validity::from_valid_iter(len, (0..len).map(|i| !na.contains(&i))).unwrap()
     }
 
+    fn assert_nullable_datetime(src: ArrayRef, epoch_ns: i64) {
+        let expected = Column::datetime_with(vec![epoch_ns, i64::MIN], na_at(2, &[1])).unwrap();
+        assert!(column_from_arrow(&src).unwrap().equals_exact(&expected));
+    }
+
     #[test]
     fn f64_dense_roundtrip_is_zero_copy_both_ways() {
-        // A NaN-free float column round-trips zero-copy in both directions (no null
-        // bitmap, so import borrows). A column WITH a missing value is covered by
-        // `float_missing_exports_as_arrow_null` (import materialises, by design).
+        // A dense float column round-trips zero-copy. Nullable float round-trips
+        // are covered by `float_missing_exports_as_arrow_null`.
         let col = Column::f64(vec![1.0, 2.0, 3.0]);
         let src_ptr = col.as_f64().unwrap().as_ptr();
         let arr = column_to_arrow(&col).unwrap();
@@ -126,25 +130,22 @@ mod tests {
 
     #[test]
     fn float_missing_exports_as_arrow_null() {
-        // A missing float (in-band NaN) must cross as a real Arrow null — visible to
-        // `is_null` / `null_count` — so int and float "missing" are consistent at the
-        // boundary (not a NaN value that looks present to a null-aware consumer).
-        let arr = column_to_arrow(&Column::f64(vec![1.0, f64::NAN, 3.0])).unwrap();
+        let original = Column::f64_with(vec![1.0, f64::NAN, 3.0, f64::NAN], na_at(4, &[1])).unwrap();
+        let arr = column_to_arrow(&original).unwrap();
         assert_eq!(arr.null_count(), 1);
         assert!(arr.is_null(1) && !arr.is_null(0));
-        // and it round-trips back to NaN-as-missing
+        assert!(!arr.is_null(3) && arr.as_primitive::<Float64Type>().value(3).is_nan());
         let back = column_from_arrow(&arr).unwrap();
-        assert!(back.as_f64().unwrap()[1].is_nan());
+        assert!(!back.is_valid(1));
         assert_eq!(back.as_f64().unwrap()[0], 1.0);
+        assert!(back.equals_exact(&original));
         // dense floats stay null-free
         assert_eq!(column_to_arrow(&Column::f64(vec![1.0, 2.0])).unwrap().null_count(), 0);
-        // same for f32 (export null + the f32-with-nulls import branch)
-        let f32 = column_to_arrow(&Column::f32(vec![1.5, f32::NAN])).unwrap();
+        let original = Column::f32_with(vec![1.5, f32::NAN, f32::NAN], na_at(3, &[1])).unwrap();
+        let f32 = column_to_arrow(&original).unwrap();
         assert_eq!(f32.null_count(), 1);
-        match column_from_arrow(&f32).unwrap().view() {
-            ColumnView::F32(b, _) => assert!(b[1].is_nan() && b[0] == 1.5),
-            _ => unreachable!(), // LCOV_EXCL_LINE
-        }
+        assert!(f32.is_null(1) && !f32.is_null(2) && f32.as_primitive::<Float32Type>().value(2).is_nan());
+        assert!(column_from_arrow(&f32).unwrap().equals_exact(&original));
         // a dense (null-free) f32 imports via the borrow branch
         let dense_f32: ArrayRef = Arc::new(arrow_array::Float32Array::from(vec![1.0f32, 2.0]));
         match column_from_arrow(&dense_f32).unwrap().view() {
@@ -170,7 +171,7 @@ mod tests {
     #[test]
     fn bool_roundtrips_through_bitpacking() {
         let col = Column::bool_with(vec![true, false, true], na_at(3, &[2])).unwrap();
-        assert_eq!(column_from_arrow(&column_to_arrow(&col).unwrap()).unwrap(), col);
+        assert!(column_from_arrow(&column_to_arrow(&col).unwrap()).unwrap().equals_exact(&col));
     }
 
     #[test]
@@ -199,12 +200,12 @@ mod tests {
     }
 
     #[test]
-    fn external_float_null_bitmap_imports_as_nan() {
+    fn external_float_null_bitmap_imports_as_na() {
         let arr: ArrayRef = Arc::new(Float64Array::from(vec![Some(1.0), None, Some(3.0)]));
         let col = column_from_arrow(&arr).unwrap();
         let v = col.as_f64().unwrap();
         assert_eq!(v[0], 1.0);
-        assert!(v[1].is_nan());
+        assert!(!col.is_valid(1));
         assert_eq!(v[2], 3.0);
     }
 
@@ -229,7 +230,7 @@ mod tests {
         let b: ArrayRef = Arc::new(BooleanArray::from(vec![Some(true), None]));
         assert_eq!(column_from_arrow(&b).unwrap(), Column::bool_with(vec![true, false], na_at(2, &[1])).unwrap());
         let ts: ArrayRef = Arc::new(TimestampNanosecondArray::from(vec![Some(5), None]));
-        assert_eq!(column_from_arrow(&ts).unwrap(), { let values = vec![5, i64::MIN]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() });
+        assert_nullable_datetime(ts, 5);
     }
 
     #[test]
@@ -251,7 +252,7 @@ mod tests {
         let col = column_from_arrow(&arr).unwrap();
         let v = col.as_f64().unwrap();
         assert_eq!(v[0], 1.5);
-        assert!(v[1].is_nan());
+        assert!(!col.is_valid(1));
         assert_eq!(v[2], 2.5);
     }
 
@@ -342,14 +343,14 @@ mod tests {
                 na_at(4, &[3]),
             ).unwrap()
         );
-        // decimal256(_, 2): 150 -> 1.50 (lossy → f64), NA stays NaN
+        // decimal256(_, 2): 150 -> 1.50 (lossy → f64), NA stays missing.
         let dec = Decimal256Array::from(vec![Some(i256::from_i128(150)), None])
             .with_precision_and_scale(20, 2)
             .unwrap();
         let v = column_from_arrow(&(Arc::new(dec) as ArrayRef)).unwrap();
         let f = v.as_f64().unwrap();
         assert_eq!(f[0], 1.5);
-        assert!(f[1].is_nan());
+        assert!(!v.is_valid(1));
     }
 
     #[test]
@@ -364,7 +365,7 @@ mod tests {
         // a typeless `Null` column carries no dtype → an all-NA f64 column.
         let nulls: ArrayRef = Arc::new(NullArray::new(3));
         match column_from_arrow(&nulls).unwrap().view() {
-            ColumnView::F64(b, _) => assert!(b.len() == 3 && b.iter().all(|x| x.is_nan())),
+            ColumnView::F64(b, validity) => assert!(b.len() == 3 && validity.null_count() == 3),
             _ => unreachable!(), // LCOV_EXCL_LINE
         }
     }
@@ -374,16 +375,10 @@ mod tests {
         use arrow_array::{Date32Array, Date64Array};
         // Date32 = days since epoch: day 1 -> 86_400 s -> 86_400_000_000_000 ns
         let d32: ArrayRef = Arc::new(Date32Array::from(vec![Some(1), None]));
-        assert_eq!(
-            column_from_arrow(&d32).unwrap(),
-            { let values = vec![86_400_000_000_000, i64::MIN]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }
-        );
+        assert_nullable_datetime(d32, 86_400_000_000_000);
         // Date64 = ms since epoch: 2 ms -> 2_000_000 ns
         let d64: ArrayRef = Arc::new(Date64Array::from(vec![Some(2), None]));
-        assert_eq!(
-            column_from_arrow(&d64).unwrap(),
-            { let values = vec![2_000_000, i64::MIN]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }
-        );
+        assert_nullable_datetime(d64, 2_000_000);
     }
 
     #[test]
@@ -420,13 +415,12 @@ mod tests {
             let (array, schema) = column_to_c_data(col).unwrap();
             // SAFETY: `array`/`schema` are a fresh, valid C-Data pair from `to_ffi`.
             let back = unsafe { column_from_c_data(array, &schema).unwrap() };
-            // floats carry NaN, which `!=` itself — compare via dtype + null structure there
+            // Check the floating-point payload in the valid NaN slot.
             if matches!(col.view(), ColumnView::F64(_, _)) {
-                assert!(back.as_f64().unwrap()[1].is_nan());
+                assert!(back.is_valid(1) && back.as_f64().unwrap()[1].is_nan());
                 assert_eq!(back.as_f64().unwrap()[0], 1.0);
-            } else {
-                assert_eq!(&back, col);
             }
+            assert!(back.equals_exact(col));
         }
     }
 
@@ -501,19 +495,21 @@ mod tests {
             _ => unreachable!(), // LCOV_EXCL_LINE
         };
         let arr = column_to_arrow(&col).unwrap();
-        assert_eq!(arr.as_primitive::<arrow_array::types::Float32Type>().values().as_ptr(), src);
+        assert_eq!(arr.as_primitive::<Float32Type>().values().as_ptr(), src);
+        assert_eq!(arr.null_count(), 0);
         let back = column_from_arrow(&arr).unwrap();
         match back.view() {
-            ColumnView::F32(b, _) => {
+            ColumnView::F32(b, validity) => {
+                assert_eq!(b.as_ptr(), src);
                 assert_eq!(b[0], 1.5);
-                assert!(b[1].is_nan());
+                assert!(validity.is_valid(1) && b[1].is_nan());
             }
             _ => unreachable!(), // LCOV_EXCL_LINE
         }
-        // an external f32 null bitmap collapses to NaN
+        // An external f32 null bitmap becomes a Volas validity bitmap.
         let ext: ArrayRef = Arc::new(arrow_array::Float32Array::from(vec![Some(2.0), None]));
         match column_from_arrow(&ext).unwrap().view() {
-            ColumnView::F32(b, _) => assert!(b[1].is_nan()),
+            ColumnView::F32(_, validity) => assert!(!validity.is_valid(1)),
             _ => unreachable!(), // LCOV_EXCL_LINE
         }
     }
@@ -539,11 +535,11 @@ mod tests {
             TimestampMicrosecondArray, TimestampMillisecondArray, TimestampSecondArray,
         };
         let us: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![Some(2), None]));
-        assert_eq!(column_from_arrow(&us).unwrap(), { let values = vec![2_000, i64::MIN]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() });
+        assert_nullable_datetime(us, 2_000);
         let ms: ArrayRef = Arc::new(TimestampMillisecondArray::from(vec![Some(3), None]));
-        assert_eq!(column_from_arrow(&ms).unwrap(), { let values = vec![3_000_000, i64::MIN]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() });
+        assert_nullable_datetime(ms, 3_000_000);
         let s: ArrayRef = Arc::new(TimestampSecondArray::from(vec![Some(4), None]));
-        assert_eq!(column_from_arrow(&s).unwrap(), { let values = vec![4_000_000_000, i64::MIN]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() });
+        assert_nullable_datetime(s, 4_000_000_000);
     }
 
     #[test]
@@ -553,17 +549,26 @@ mod tests {
         // (a missing cell the source never had) nor a wrapped instant.
         let ok: ArrayRef = Arc::new(TimestampSecondArray::from(vec![1_000_i64]));
         assert_eq!(column_from_arrow(&ok).unwrap(), Column::datetime(vec![1_000_000_000_000]).unwrap());
-        let out: Vec<ArrayRef> = vec![
+        let scaled: [ArrayRef; 3] = [
             Arc::new(TimestampSecondArray::from(vec![1_000_i64, 10_000_000_000_i64])),
             Arc::new(Date32Array::from(vec![i32::MAX])),
             Arc::new(Date64Array::from(vec![i64::MAX])),
+        ];
+        let sentinel: [ArrayRef; 2] = [
             // a present ns value on the NaT sentinel, dense (borrow path) or nullable
             Arc::new(TimestampNanosecondArray::from(vec![i64::MIN])),
             Arc::new(TimestampNanosecondArray::from(vec![None, Some(i64::MIN)])),
         ];
-        for arr in out {
+        for arr in scaled {
             let err = column_from_arrow(&arr).unwrap_err().to_string();
             assert!(err.contains("outside the datetime64[ns] range"), "{err}");
+        }
+        for arr in sentinel {
+            let err = column_from_arrow(&arr).unwrap_err();
+            assert!(matches!(&err, ArrowError::ExternalError(error)
+                if matches!(error.downcast_ref::<volas_core::VolasError>(),
+                    Some(volas_core::VolasError::Overflow(message)) if message == "datetime epoch is out of range")),
+                "{err}");
         }
     }
 

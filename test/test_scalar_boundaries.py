@@ -574,11 +574,16 @@ def test_text_is_rounded_directly_to_float32_and_keeps_explicit_infinity():
 @pytest.mark.parametrize('name', ['foo', 'Close', 'CLOSE_', 'notACommand'])
 def test_a_name_that_is_neither_a_column_nor_a_command_keeps_its_spelling(name):
     df = DataFrame({'close': [1.0, 2.0, 3.0]})
-    for read in (lambda: df[name], lambda: df[[name]], lambda: df.exec(name),
-                 lambda: df[f'{name} > 1'], lambda: df[f'ma:2@{name}']):
+    missing_column = f'column "{name}" not found'
+    unknown_directive = f'"{name}" is neither a column nor a built-in command'
+    for read, message in (
+        (lambda: df[name], missing_column), (lambda: df[[name]], missing_column),
+        (lambda: df.exec(name), unknown_directive), (lambda: df[f'{name} > 1'], missing_column),
+        (lambda: df[f'ma:2@{name}'], missing_column),
+    ):
         with pytest.raises(DirectiveValueError) as info:
             read()
-        assert str(info.value) == f'"{name}" is neither a column nor a built-in command'
+        assert str(info.value) == message
         assert isinstance(info.value, ValueError) and not isinstance(info.value, KeyError)
     assert df.columns == ['close']
 

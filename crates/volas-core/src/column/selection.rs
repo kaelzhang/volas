@@ -98,6 +98,8 @@ impl<'a> Selection<'a> {
             return Ok(self.source.clone());
         }
         let rows = self.source.len();
+        let role = "selected column bytes";
+        budget.check_transient(rows, self.retained, role)?;
         let source = self.source;
         let replacement = &self.replacement;
         let replace_nan = self.replace_nan;
@@ -110,7 +112,7 @@ impl<'a> Selection<'a> {
             }))
         };
         let kind = layout(self.target, rows, cells());
-        let (plan, slot) = MaterializationPlan::single("selected column bytes", rows, kind);
+        let (plan, slot) = MaterializationPlan::single(role, rows, kind);
         debug_assert_eq!(plan.peak_bytes(), self.retained);
         let mut scope = budget.scope();
         let mut admitted = plan.admit(&mut scope)?;
@@ -144,7 +146,7 @@ fn target_dtype(source: &Column, replacement: &Replacement<'_>, mut keep: impl F
     if matches!(replacement, Replacement::Text(_)) {
         return Ok(DType::Utf8);
     }
-    if dtype.is_float() || dtype == DType::Bool {
+    if dtype == DType::Bool || dtype.is_float() && !matches!(replacement, Replacement::Aligned(_)) {
         return Ok(dtype);
     }
     let other = match replacement {
@@ -267,7 +269,7 @@ fn picked<'a>(source: &'a Column, replacement: &'a Replacement<'_>, i: usize, ke
     }
 }
 
-fn storage(target: DType, rows: usize, missing: bool, payload_bytes: u128) -> BufferKind {
+pub(crate) fn storage(target: DType, rows: usize, missing: bool, payload_bytes: u128) -> BufferKind {
     let validity = if missing {
         ValiditySpec::Bitmap { rows }
     } else {
@@ -348,14 +350,34 @@ fn build<'a, I: Iterator<Item = Cell<'a>>>(
 
 impl Column {
     pub fn fill_nan_in_budget(&self, replacement: Replacement<'_>, budget: &mut MemoryBudget) -> Result<Column> {
+        match self.known_has_nan() {
+            Some(false) => {
+                check_shape(self, &replacement)?;
+                return Ok(self.clone());
+            }
+            Some(true) => {
+                check_shape(self, &replacement)?;
+                // Any replacement of a valid NaN requires a new column, and
+                // neither promotion nor UTF-8 offsets can make its rows narrower.
+                let lower = storage(self.dtype(), self.len(), false, 0);
+                budget.check_transient(self.len(), lower.bytes(), "selected column bytes")?;
+            }
+            None => {}
+        }
         Selection::plan(self, Keep::ValidOrBeyondLimit { limit: None }, replacement, true)?.execute(budget)
     }
 
     /// Price a dtype-preserving gather whose missing positions have no source row.
     #[doc(hidden)]
-    pub fn optional_gather_kind(&self, positions: impl ExactSizeIterator<Item = Option<usize>>) -> BufferKind {
+    pub fn optional_gather_kind(&self, mut positions: impl ExactSizeIterator<Item = Option<usize>>) -> BufferKind {
         let rows = positions.len();
-        layout(self.dtype(), rows, positions.map(|i| i.map_or(Cell::Missing, |i| Cell::read(self, i))))
+        let dtype = self.dtype();
+        if dtype == DType::Utf8 {
+            layout(dtype, rows, positions.map(|i| i.map_or(Cell::Missing, |i| Cell::read(self, i))))
+        } else {
+            let missing = positions.any(|i| i.is_none_or(|i| !self.is_valid_in_bounds(i)));
+            storage(dtype, rows, missing, 0)
+        }
     }
 
     /// Build the optional gather directly in the admitted result slot.

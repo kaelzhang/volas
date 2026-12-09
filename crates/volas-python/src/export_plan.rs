@@ -37,6 +37,8 @@ pub(crate) enum Buffer {
     Mask(usize),
     /// A typed NumPy array of `cells` values of `itemsize` bytes.
     Values { cells: usize, itemsize: usize },
+    /// The native allocation for one packed Arrow bitmap.
+    ArrowBitmap(usize),
 }
 
 /// What one cell of an allocated array holds, read from its dtype.
@@ -59,6 +61,7 @@ impl Buffer {
             Self::Pointers(n) => Some(cells(n, 1) * POINTER),
             Self::Mask(n) => Some(cells(n, 1)),
             Self::Values { cells: n, itemsize } => Some(cells(n, itemsize)),
+            Self::ArrowBitmap(bytes) => Some(crate::pyheap::native_buffer_bytes(bytes as u128)),
             Self::Objects(_) | Self::Pairs(_) | Self::Tables(_) => None,
         }
     }
@@ -71,7 +74,7 @@ impl Buffer {
             }
             Self::Mask(n) => n == count && cells == Cells::Bool,
             Self::Pointers(n) => n == count && cells == Cells::Object,
-            Self::Objects(_) | Self::Pairs(_) | Self::Tables(_) => false,
+            Self::Objects(_) | Self::Pairs(_) | Self::Tables(_) | Self::ArrowBitmap(_) => false,
         }
     }
 }

@@ -6,12 +6,18 @@
 //! differences add the next old difference, while the highest reads only
 //! the nonzero coefficients of Q. Incoming values update all d terms.
 
-use std::cmp::Ordering;
 use volas_core::Result;
 use volas_numeric::{exact::Csum, wide::{Wide, WideSum}};
 use super::{MaStage, cascade::trima_windows, generic::FiniteKind};
 
+mod integer;
+mod moments;
+mod polynomial;
 mod trima;
+
+use integer::{Coeff, Divisor, Dyadic, SUM_BITS, SUM_WORDS, Uint};
+pub(crate) use moments::{PowerSums, exact_pair_moments, exact_window_moment};
+use polynomial::{Kernel, Polynomial};
 pub(super) use trima::TrimaNumerator;
 
 pub(crate) fn add_terms(
@@ -51,284 +57,11 @@ pub(crate) fn project_with(
 }
 
 const ORDER: usize = 4;
-// Two legs have at most eight taps after lifting to a common order.
-// An outer histogram has at most seven, including the lifted identity.
-const TAPS: usize = 64;
-// At most three WMA denominators (degree six), 2^4 from differencing,
-// and at most three additional powers of a lag during cold initialization.
-const COEFFICIENT_BITS: usize = 9 * usize::BITS as usize + 16;
-const COEFFICIENT_WORDS: usize = COEFFICIENT_BITS.div_ceil(64);
-// Binary64 spans 2098 bits in units of the smallest subnormal. Allow a
-// usize-sized source window, all four price terms, and temporary carries.
-const SUM_BITS: usize = 2098 + COEFFICIENT_BITS + usize::BITS as usize + 8;
-const SUM_WORDS: usize = (SUM_BITS + 64).div_ceil(64);
-const PRODUCT_WORDS: usize = (COEFFICIENT_BITS + f64::MANTISSA_DIGITS as usize).div_ceil(64);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Uint<const N: usize>([u64; N]);
-
-impl<const N: usize> Uint<N> {
-    const ZERO: Self = Self([0; N]);
-    const ONE: Self = Self::from_word(1);
-
-    const fn from_word(word: u64) -> Self {
-        let mut n = Self::ZERO;
-        n.0[0] = word;
-        n
-    }
-
-    fn from_double_word(word: u128) -> Self {
-        let mut n = Self::from_word(word as u64);
-        n.0[1] = (word >> 64) as u64;
-        n
-    }
-
-    fn double_word(&self) -> Option<u128> {
-        self.0[2..].iter().all(|&word| word == 0)
-            .then(|| (u128::from(self.0[1]) << 64) | u128::from(self.0[0]))
-    }
-
-    fn bits(&self) -> usize {
-        self.0.iter().rposition(|&w| w != 0)
-            .map_or(0, |i| 64 * (i + 1) - self.0[i].leading_zeros() as usize)
-    }
-
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.0.iter().rev().cmp(other.0.iter().rev())
-    }
-
-    fn add(&mut self, other: &Self) {
-        let mut carry = false;
-        for (word, &rhs) in self.0.iter_mut().zip(&other.0) {
-            let sum = u128::from(*word) + u128::from(rhs) + u128::from(carry);
-            *word = sum as u64;
-            carry = sum >> 64 != 0;
-        }
-        assert!(!carry, "finite numerator capacity");
-    }
-
-    fn sub(&mut self, other: &Self) {
-        let mut borrow = false;
-        for (word, &rhs) in self.0.iter_mut().zip(&other.0) {
-            let (difference, first) = word.overflowing_sub(rhs);
-            let (difference, second) = difference.overflowing_sub(u64::from(borrow));
-            *word = difference;
-            borrow = first || second;
-        }
-        debug_assert!(!borrow);
-    }
-
-    fn mul_word(&mut self, factor: u64) {
-        let mut carry = 0;
-        for word in &mut self.0 {
-            let product = u128::from(*word) * u128::from(factor) + carry;
-            *word = product as u64;
-            carry = product >> 64;
-        }
-        assert_eq!(carry, 0, "finite product capacity");
-    }
-
-    fn div_word(&mut self, divisor: u64) {
-        let mut remainder = 0;
-        for word in self.0.iter_mut().rev() {
-            let value = (remainder << 64) | u128::from(*word);
-            *word = (value / u128::from(divisor)) as u64;
-            remainder = value % u128::from(divisor);
-        }
-        debug_assert_eq!(remainder, 0);
-    }
-
-    fn shifted<const M: usize>(&self, shift: usize) -> Uint<M> {
-        let mut value = Uint::ZERO;
-        let (offset, bits) = (shift / 64, shift % 64);
-        for (i, &word) in self.0.iter().enumerate().filter(|&(_, &word)| word != 0) {
-            value.0[offset + i] |= word << bits;
-            if bits != 0 && word >> (64 - bits) != 0 {
-                value.0[offset + i + 1] |= word >> (64 - bits);
-            }
-        }
-        value
-    }
-
-    fn mul(&self, other: &Self) -> Self {
-        if let Some(product) = self.double_word().zip(other.double_word()).and_then(|(a, b)| a.checked_mul(b)) {
-            return Self::from_double_word(product);
-        }
-        let mut result = Self::ZERO;
-        for (i, &word) in other.0.iter().enumerate().filter(|&(_, &word)| word != 0) {
-            let mut term = *self;
-            term.mul_word(word);
-            result.add(&term.shifted(64 * i));
-        }
-        result
-    }
-
-    fn div_rem(mut self, divisor: Self) -> (Self, Self) {
-        let mut quotient = Self::ZERO;
-        for shift in (0..=self.bits().saturating_sub(divisor.bits())).rev() {
-            let term = divisor.shifted(shift);
-            if self.cmp(&term).is_ge() {
-                self.sub(&term);
-                quotient.0[shift / 64] |= 1 << (shift % 64);
-            }
-        }
-        (quotient, self)
-    }
-
-    fn gcd(mut self, mut other: Self) -> Self {
-        if let Some((mut a, mut b)) = self.double_word().zip(other.double_word()) {
-            while b != 0 {
-                (a, b) = (b, a % b);
-            }
-            return Self::from_double_word(a);
-        }
-        while other != Self::ZERO && other != Self::ONE {
-            let rem = self.div_rem(other).1;
-            self = other;
-            other = rem;
-        }
-        if other == Self::ONE { other } else { self }
-    }
-
-    fn divided(self, divisor: Self) -> Self {
-        if divisor == Self::ONE { return self; }
-        if let Some((a, b)) = self.double_word().zip(divisor.double_word()) {
-            debug_assert_eq!(a % b, 0);
-            return Self::from_double_word(a / b);
-        }
-        let (quotient, remainder) = self.div_rem(divisor);
-        debug_assert_eq!(remainder, Self::ZERO);
-        quotient
-    }
-
-    fn narrow(&self) -> Option<f64> {
-        const EXACT: u64 = 1 << f64::MANTISSA_DIGITS;
-        (self.0[0] <= EXACT && self.0[1..].iter().all(|&word| word == 0)).then_some(self.0[0] as f64)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Int<const N: usize> {
-    magnitude: Uint<N>,
-    negative: bool,
-}
-
-impl<const N: usize> Int<N> {
-    const ZERO: Self = Self { magnitude: Uint::ZERO, negative: false };
-    const ONE: Self = Self { magnitude: Uint::ONE, negative: false };
-
-    fn new(magnitude: Uint<N>, negative: bool) -> Self {
-        Self { magnitude, negative: negative && magnitude != Uint::ZERO }
-    }
-
-    fn add(&mut self, other: &Self) {
-        if self.negative == other.negative {
-            self.magnitude.add(&other.magnitude);
-        } else if self.magnitude.cmp(&other.magnitude).is_ge() {
-            self.magnitude.sub(&other.magnitude);
-            self.negative &= self.magnitude != Uint::ZERO;
-        } else {
-            let mut magnitude = other.magnitude;
-            magnitude.sub(&self.magnitude);
-            *self = Self { magnitude, negative: other.negative };
-        }
-    }
-
-    fn scaled(&self, magnitude: &Uint<N>, negative: bool) -> Self {
-        Self::new(self.magnitude.mul(magnitude), self.negative ^ negative)
-    }
-
-    fn narrow(&self) -> Option<f64> {
-        self.magnitude.narrow().map(|value| if self.negative { -value } else { value })
-    }
-}
-
-type Coeff = Int<COEFFICIENT_WORDS>;
-type Divisor = Uint<COEFFICIENT_WORDS>;
-type Dyadic = Int<SUM_WORDS>;
-
-impl Dyadic {
-    fn add_product(&mut self, x: f64, coefficient: &Coeff) {
-        if x == 0.0 || *coefficient == Coeff::ZERO { return; }
-        let bits = x.to_bits();
-        let exponent = (bits >> 52) as usize & 0x7ff;
-        let mantissa = (bits & ((1 << 52) - 1)) | (u64::from(exponent != 0) << 52);
-        let mut integer: Uint<PRODUCT_WORDS> = coefficient.magnitude.shifted(0);
-        integer.mul_word(mantissa);
-        let term = Self::new(integer.shifted(exponent.saturating_sub(1)), x.is_sign_negative() ^ coefficient.negative);
-        self.add(&term);
-    }
-
-    fn from_sum(sum: Csum) -> Self {
-        let (hi, lo) = sum.words();
-        let mut wide = Self::ZERO;
-        wide.add_product(hi, &Coeff::ONE);
-        wide.add_product(lo, &Coeff::ONE);
-        wide
-    }
-
-    fn try_csum(&self) -> Option<Csum> {
-        // Split into the leading 53 bits and an exact remainder. Each
-        // fragment must fit the binary64 exponent and significand lattice.
-        fn leading(magnitude: &mut Uint<SUM_WORDS>) -> Option<(f64, usize)> {
-            let shift = magnitude.bits().saturating_sub(53);
-            if shift > 2045 { return None; }
-            let (word, offset) = (shift / 64, shift % 64);
-            let high = (magnitude.0[word] >> offset)
-                | if offset == 0 { 0 } else { magnitude.0[word + 1] << (64 - offset) };
-            magnitude.0[word] &= (1_u64 << offset) - 1;
-            magnitude.0[word + 1..].fill(0);
-            Some((f64::from_bits(((shift as u64) << 52) + high), shift))
-        }
-        let mut remaining = self.magnitude;
-        let (mut high, shift) = leading(&mut remaining)?;
-        let mut remainder = remaining;
-        let (mut low, _) = leading(&mut remainder)?;
-        if remainder != Uint::ZERO {
-            // A value just below an exact power of two may need a negative
-            // low word even though its positive remainder does not fit.
-            high = high.next_up();
-            if !high.is_finite() { return None; }
-            let mut complement: Uint<SUM_WORDS> = Uint::<SUM_WORDS>::ONE.shifted(shift);
-            complement.sub(&remaining);
-            low = -leading(&mut complement)?.0;
-            if complement != Uint::ZERO { return None; }
-        }
-        let sign = if self.negative { -1.0 } else { 1.0 };
-        let sum = Csum::from_parts(sign * high, sign * low, true).canonical();
-        sum.is_exact().then_some(sum)
-    }
-
-    #[cold]
-    fn round(&self, divisor: &Divisor) -> f64 {
-        if self.magnitude == Uint::ZERO { return 0.0; }
-        let numerator = self.magnitude;
-        let sign = u64::from(self.negative) << 63;
-        let mut exponent = numerator.bits().saturating_sub(divisor.bits());
-        let threshold: Uint<SUM_WORDS> = divisor.shifted(exponent);
-        if numerator.cmp(&threshold).is_lt() { exponent = exponent.saturating_sub(1); }
-        // The quotient is in subnormal units. For normal results retain 53
-        // bits, and compare the exact remainder with half the last unit.
-        let shift = exponent.saturating_sub(52);
-        if shift > 2045 { return f64::from_bits(sign | f64::INFINITY.to_bits()); }
-        let unit = divisor.shifted(shift);
-        let (quotient, mut remainder) = numerator.div_rem(unit);
-        remainder.mul_word(2);
-        let q = quotient.0[0];
-        let rounded = q + u64::from(remainder.cmp(&unit).is_gt() || (remainder == unit && q & 1 != 0));
-        f64::from_bits(sign | (((shift as u64) << 52) + rounded))
-    }
-
-    fn round_wide(&self, divisor: &Divisor) -> Wide {
-        let magnitude = wide_integer_ratio(self.magnitude, divisor.shifted(0), -1074);
-        if self.negative { -magnitude } else { magnitude }
-    }
-}
-
 pub(crate) fn mixed_average_difference(
     fast: (f64, Option<(crate::resume::exact_average::Numerator, [usize; 2])>),
     slow: (f64, Option<(crate::resume::exact_average::Numerator, [usize; 2])>),
-) -> (f64, Wide) {
+) -> (f64, Wide, Wide) {
+    use crate::resume::exact_average::REMAINDER_BITS;
     let integer = |(rounded, exact): (f64, Option<(crate::resume::exact_average::Numerator, [usize; 2])>)| {
         if let Some((numerator, factors)) = exact {
             let (negative, magnitude) = numerator.magnitude();
@@ -337,26 +70,39 @@ pub(crate) fn mixed_average_difference(
             Some((Dyadic::new(Uint(magnitude).shifted(0), negative), divisor))
         } else if rounded.is_finite() {
             let mut numerator = Dyadic::ZERO;
-            numerator.add_product(rounded, &Coeff::ONE);
+            numerator.add_product_shifted(rounded, &Coeff::ONE, REMAINDER_BITS);
             Some((numerator, Divisor::ONE))
         } else {
             None
         }
     };
     let (Some((a, a_divisor)), Some((b, b_divisor))) = (integer(fast), integer(slow)) else {
-        return (fast.0 - slow.0, Wide::of(0.0));
+        let value = fast.0 - slow.0;
+        return (value, Wide::of(0.0), Wide::of(value));
     };
     let mut numerator = a.scaled(&b_divisor.shifted(0), false);
     numerator.add(&b.scaled(&a_divisor.shifted(0), true));
     let divisor = a_divisor.mul(&b_divisor);
-    let rounded = numerator.round(&divisor);
+    let rounded = numerator.round_with_remainder_bits(&divisor, REMAINDER_BITS);
+    let project_wide = |numerator: Dyadic| numerator.round_wide(&divisor).scale_pow2(-(REMAINDER_BITS as i64));
+    let wide = if rounded.is_infinite() { project_wide(numerator) } else { Wide::of(rounded) };
     let residual = if rounded.is_finite() {
-        numerator.add_product(-rounded, &Coeff::new(divisor, false));
-        numerator.round_wide(&divisor)
+        numerator.add_product_shifted(-rounded, &Coeff::new(divisor, false), REMAINDER_BITS);
+        project_wide(numerator)
+    } else if wide.is_finite() {
+        let (significand, power) = wide.parts();
+        numerator.add_product_shifted(-significand, &Coeff::new(divisor, false), REMAINDER_BITS + power as usize);
+        project_wide(numerator)
     } else {
         Wide::of(0.0)
     };
-    (rounded, residual)
+    (rounded, residual, wide)
+}
+
+pub(crate) fn wide_window_sum(numerator: crate::resume::exact_average::Numerator) -> Wide {
+    let (negative, magnitude) = numerator.magnitude();
+    Dyadic::new(Uint(magnitude).shifted(0), negative).round_wide(&Divisor::ONE)
+        .scale_pow2(-(crate::resume::exact_average::REMAINDER_BITS as i64))
 }
 
 /// Recover an integer-weighted window's exact quotient without heap storage.
@@ -381,401 +127,6 @@ pub(crate) fn exact_linear_window(
 
 // A product of two prices occupies at most 4196 bits in squared subnormal
 // units. The centered numerator multiplies by the count twice.
-const MOMENT_WORDS: usize = (4196 + 2 * usize::BITS as usize + 64).div_ceil(64);
-type Moment = Int<MOMENT_WORDS>;
-
-fn accumulate_product(total: &mut Moment, x: f64, y: f64) {
-    let parts = |value: f64| {
-        debug_assert!(value.is_finite());
-        let bits = value.to_bits();
-        let exponent = (bits >> 52) as usize & 0x7ff;
-        let mantissa = (bits & ((1 << 52) - 1)) | (u64::from(exponent != 0) << 52);
-        (u128::from(mantissa), exponent.saturating_sub(1))
-    };
-    let (x_mantissa, x_shift) = parts(x);
-    let (y_mantissa, y_shift) = parts(y);
-    let product = Uint::<2>::from_double_word(x_mantissa * y_mantissa);
-    total.add(&Moment::new(product.shifted(x_shift + y_shift), x.is_sign_negative() != y.is_sign_negative()));
-}
-
-fn center_product(mut total: Moment, x: Dyadic, y: Dyadic, count: usize) -> Wide {
-    total.magnitude.mul_word(count as u64);
-    let xm: Uint<MOMENT_WORDS> = x.magnitude.shifted(0);
-    let ym: Uint<MOMENT_WORDS> = y.magnitude.shifted(0);
-    total.add(&Moment::new(xm.mul(&ym), x.negative == y.negative));
-    let value = wide_ratio(total.magnitude, 1, -2148);
-    if total.negative { -value } else { value }
-}
-
-/// Recover the exact first and second moments of finite binary64 prices.
-#[cold]
-pub(crate) fn exact_window_moment(rows: impl Iterator<Item = f64>, count: usize) -> (Wide, Wide) {
-    let mut sum = Dyadic::ZERO;
-    let mut squared = Moment::ZERO;
-    for value in rows {
-        sum.add_product(value, &Coeff::ONE);
-        accumulate_product(&mut squared, value, value);
-    }
-    let mean = wide_ratio(sum.magnitude, count as u64, -1074);
-    (if sum.negative { -mean } else { mean }, center_product(squared, sum, sum, count))
-}
-
-#[cold]
-pub(crate) fn exact_pair_moments<const CORRELATION: bool>(
-    rows: impl Iterator<Item = (f64, f64)>, count: usize,
-) -> [Wide; 3] {
-    let [mut x, mut y] = [Dyadic::ZERO; 2];
-    let [mut xx, mut yy, mut xy] = [Moment::ZERO; 3];
-    for (a, b) in rows {
-        x.add_product(a, &Coeff::ONE);
-        y.add_product(b, &Coeff::ONE);
-        accumulate_product(&mut xy, a, b);
-        if CORRELATION {
-            accumulate_product(&mut xx, a, a);
-            accumulate_product(&mut yy, b, b);
-        }
-    }
-    if CORRELATION {
-        [center_product(xx, x, x, count), center_product(yy, y, y, count), center_product(xy, x, y, count)]
-    } else {
-        [Wide::of(0.0), Wide::of(0.0), center_product(xy, x, y, count)]
-    }
-}
-
-// A fourth power needs fewer than 8392 bits in subnormal units. The
-// centered polynomial can contain three further factors of the count.
-const POWER_WORDS: usize = (8392 + 4 * usize::BITS as usize + 8).div_ceil(64);
-
-#[derive(Default, PartialEq, Eq)]
-pub(crate) struct PowerSums {
-    first: Int<POWER_WORDS>,
-    second: Int<POWER_WORDS>,
-    third: Int<POWER_WORDS>,
-    fourth: Int<POWER_WORDS>,
-}
-
-impl<const N: usize> Default for Int<N> {
-    fn default() -> Self { Self::ZERO }
-}
-
-impl PowerSums {
-    fn words_for(degree: usize) -> usize {
-        (2098 * degree + usize::BITS as usize).div_ceil(64)
-    }
-
-    pub(crate) fn word_len(kurtosis: bool) -> usize {
-        (1..=3 + usize::from(kurtosis)).map(|degree| 1 + 2 * Self::words_for(degree)).sum()
-    }
-
-    pub(crate) fn update(&mut self, value: f64, enter: bool, kurtosis: bool) {
-        let bits = value.to_bits();
-        let exponent = ((bits >> 52) & 0x7ff) as usize;
-        let mantissa = (bits & ((1 << 52) - 1)) | (u64::from(exponent != 0) << 52);
-        if mantissa == 0 { return; }
-        let shift = exponent.saturating_sub(1);
-        let mut power = Uint::<4>::ONE;
-        for (i, total) in [&mut self.first, &mut self.second, &mut self.third, &mut self.fourth]
-            .into_iter().take(3 + usize::from(kurtosis)).enumerate()
-        {
-            power.mul_word(mantissa);
-            let degree = i + 1;
-            let negative = (degree % 2 == 1 && value.is_sign_negative()) != !enter;
-            total.add(&Int::new(power.shifted(shift * degree), negative));
-        }
-    }
-
-    pub(crate) fn read(words: crate::resume::Words<'_>, kurtosis: bool) -> Option<Self> {
-        let mut sums = Self::default();
-        let mut offset = 0;
-        for (i, total) in [&mut sums.first, &mut sums.second, &mut sums.third, &mut sums.fourth]
-            .into_iter().take(3 + usize::from(kurtosis)).enumerate()
-        {
-            let sign = crate::resume::read_u32(words.get(offset))?;
-            offset += 1;
-            if sign > 1 { return None; }
-            for word in &mut total.magnitude.0[..Self::words_for(i + 1)] {
-                *word = u64::from(crate::resume::read_u32(words.get(offset))?)
-                    | (u64::from(crate::resume::read_u32(words.get(offset + 1))?) << 32);
-                offset += 2;
-            }
-            total.negative = sign != 0;
-            if total.negative && total.magnitude == Uint::ZERO { return None; }
-        }
-        Some(sums)
-    }
-
-    pub(crate) fn write(&self, mut words: &mut [f64], kurtosis: bool) {
-        for (i, total) in [&self.first, &self.second, &self.third, &self.fourth]
-            .into_iter().take(3 + usize::from(kurtosis)).enumerate()
-        {
-            let (part, rest) = words.split_at_mut(1 + 2 * Self::words_for(i + 1));
-            part[0] = f64::from(u8::from(total.negative));
-            for (word, pair) in total.magnitude.0.iter().zip(part[1..].chunks_exact_mut(2)) {
-                pair.copy_from_slice(&[f64::from(*word as u32), f64::from((*word >> 32) as u32)]);
-            }
-            words = rest;
-        }
-    }
-
-    pub(crate) fn project(&self, count: usize, kurtosis: bool) -> f64 {
-        let n = Uint::from_word(count as u64);
-        let second = self.second.scaled(&n, false);
-        let first_squared = self.first.magnitude.mul(&self.first.magnitude);
-        let mut centered = second;
-        centered.add(&Int::new(first_squared, true));
-        if centered.magnitude == Uint::ZERO { return if kurtosis { -3.0 } else { 0.0 }; }
-        let nf = count as f64;
-        let variance = wide_ratio(centered.magnitude, count as u64, -2148) / Wide::of(nf);
-
-        if !kurtosis {
-            let mut third = self.third.scaled(&n.mul(&n), false);
-            let mut inner = second.scaled(&Uint::from_word(3), false);
-            inner.add(&Int::new(first_squared, true).scaled(&Uint::from_word(2), false));
-            third.add(&self.first.scaled(&inner.magnitude, !inner.negative));
-            // Keep the integer cube exact until the statistic applies its bias
-            // correction and divides by the variance in the same scale.
-            let mut cube = volas_numeric::wide::WideSum::default();
-            for (i, &word) in third.magnitude.0.iter().enumerate() {
-                let sign = if third.negative { -1.0 } else { 1.0 };
-                let units = -3222 + 64 * i as i64;
-                cube.add_bounded(Wide::new(sign * f64::from(word as u32), units));
-                cube.add_bounded(Wide::new(sign * f64::from((word >> 32) as u32), units + 32));
-            }
-            return volas_numeric::moments::read_wide_skew(variance, cube, count);
-        }
-
-        let n2 = n.mul(&n);
-        let mut inner = second.scaled(&Uint::from_word(6), false);
-        inner.add(&Int::new(first_squared, true).scaled(&Uint::from_word(3), false));
-        let mut middle = self.third.scaled(&n2, false).scaled(&Uint::from_word(4), false);
-        middle.add(&self.first.scaled(&inner.magnitude, !inner.negative));
-        let mut fourth = self.fourth.scaled(&n2.mul(&n), false);
-        fourth.add(&self.first.scaled(&middle.magnitude, !middle.negative));
-        let nw = Wide::of(nf);
-        let higher = wide_ratio(fourth.magnitude, count as u64, -4296) / nw / nw / nw;
-        let (v, exponent) = variance.parts();
-        let m2 = if exponent & 1 == 0 { v } else { v * 2.0 };
-        volas_numeric::window::read_kurt(nf, m2, higher.at(exponent.div_euclid(2) * 4))
-    }
-}
-
-/// Round an integer quotient to one normalized significand before applying
-/// its binary exponent, even when its projected float is out of range.
-fn wide_ratio<const N: usize>(numerator: Uint<N>, divisor: u64, units: i64) -> Wide {
-    wide_integer_ratio(numerator, Uint::from_word(divisor), units)
-}
-
-fn wide_integer_ratio<const N: usize>(numerator: Uint<N>, denominator: Uint<N>, units: i64) -> Wide {
-    if numerator == Uint::ZERO { return Wide::of(0.0); }
-    let mut power = numerator.bits() as i64 - denominator.bits() as i64;
-    let above = if power >= 0 {
-        numerator.cmp(&denominator.shifted(power as usize)).is_ge()
-    } else {
-        numerator.shifted::<N>((-power) as usize).cmp(&denominator).is_ge()
-    };
-    if !above { power -= 1; }
-    let shift = 52 - power;
-    let (scaled, unit) = if shift >= 0 {
-        (numerator.shifted(shift as usize), denominator)
-    } else {
-        (numerator, denominator.shifted((-shift) as usize))
-    };
-    let (quotient, mut remainder) = scaled.div_rem(unit);
-    remainder.mul_word(2);
-    let value = quotient.0[0];
-    let rounded = value + u64::from(remainder.cmp(&unit).is_gt() || (remainder == unit && value & 1 != 0));
-    Wide::new(rounded as f64, units - shift)
-}
-
-
-#[derive(Clone, Copy)]
-struct Tap {
-    lag: usize,
-    weight: Coeff,
-}
-
-impl Tap {
-    const ZERO: Self = Self { lag: 0, weight: Coeff::ZERO };
-}
-
-#[derive(Clone)]
-struct Polynomial {
-    taps: [Tap; TAPS],
-    len: usize,
-}
-
-impl Polynomial {
-    fn empty() -> Self { Self { taps: [Tap::ZERO; TAPS], len: 0 } }
-
-    fn taps(&self) -> &[Tap] { &self.taps[..self.len] }
-
-    fn add(&mut self, lag: usize, weight: Coeff) {
-        if weight == Coeff::ZERO { return; }
-        match self.taps().binary_search_by_key(&lag, |tap| tap.lag) {
-            Ok(i) => {
-                self.taps[i].weight.add(&weight);
-                if self.taps[i].weight == Coeff::ZERO {
-                    self.taps.copy_within(i + 1..self.len, i);
-                    self.len -= 1;
-                }
-            }
-            Err(i) => {
-                self.taps.copy_within(i..self.len, i + 1);
-                self.taps[i] = Tap { lag, weight };
-                self.len += 1;
-            }
-        }
-    }
-
-    fn accumulate(&mut self, other: &Self, factor: Coeff) {
-        for tap in other.taps() {
-            self.add(tap.lag, tap.weight.scaled(&factor.magnitude, factor.negative));
-        }
-    }
-
-    fn times(&self, other: &Self) -> Option<Self> {
-        let mut result = Self::empty();
-        for a in self.taps() {
-            for b in other.taps() {
-                result.add(a.lag.checked_add(b.lag)?, a.weight.scaled(&b.weight.magnitude, b.weight.negative));
-            }
-        }
-        Some(result)
-    }
-
-    fn difference(lag: usize) -> Self {
-        let mut polynomial = Self::empty();
-        polynomial.add(0, Coeff::ONE);
-        polynomial.add(lag, Coeff::new(Uint::ONE, true));
-        polynomial
-    }
-
-    // Divide by (1-z) only when the antiderivative is also sparse. In
-    // particular, equal-normalization legs can cancel a pole of a signal.
-    fn sparse_integral(&self) -> Option<Self> {
-        let mut total = Coeff::ZERO;
-        let mut result = Self::empty();
-        for pair in self.taps().windows(2) {
-            total.add(&pair[0].weight);
-            if total != Coeff::ZERO {
-                if result.len + (pair[1].lag - pair[0].lag).min(TAPS) > self.len { return None; }
-                for lag in pair[0].lag..pair[1].lag {
-                    result.add(lag, total);
-                }
-            }
-        }
-        if let Some(tap) = self.taps().last() { total.add(&tap.weight); }
-        (total == Coeff::ZERO).then_some(result)
-    }
-
-    // The coefficient at lag l of Q(z)/(1-z)^order. For cold capture we
-    // also evaluate its successive forward differences (lower orders).
-    fn coefficient(&self, lag: usize, order: usize) -> Coeff {
-        let mut result = Coeff::ZERO;
-        for tap in self.taps().iter().take_while(|tap| tap.lag <= lag) {
-            let distance = (lag - tap.lag) as u64;
-            let mut binomial = Divisor::ONE;
-            for j in 1..order as u64 {
-                // Each factor is <= usize::MAX because lag is at most
-                // lookback + derivative and lookback + order was checked.
-                binomial.mul_word(distance + j);
-                binomial.div_word(j);
-            }
-            result.add(&tap.weight.scaled(&binomial, false));
-        }
-        result
-    }
-}
-
-struct Kernel {
-    numerator: Polynomial,
-    divisor: Divisor,
-    order: usize,
-    lookback: usize,
-}
-
-impl Kernel {
-    fn identity() -> Self {
-        let mut numerator = Polynomial::empty();
-        numerator.add(0, Coeff::ONE);
-        Self { numerator, divisor: Divisor::ONE, order: 0, lookback: 0 }
-    }
-
-    fn average(kind: FiniteKind, period: usize) -> Option<Self> {
-        let lookback = period.checked_sub(1)?;
-        let n = Divisor::from_word(period as u64);
-        match kind {
-            FiniteKind::Sma => Some(Self { numerator: Polynomial::difference(period), divisor: n, order: 1, lookback }),
-            FiniteKind::Wma => {
-                let n1 = Divisor::from_word(period.checked_add(1)? as u64);
-                let mut numerator = Polynomial::empty();
-                numerator.add(0, Coeff::new(n, false));
-                numerator.add(1, Coeff::new(n1, true));
-                numerator.add(period + 1, Coeff::ONE);
-                let mut divisor = n.mul(&n1);
-                divisor.div_word(2);
-                Some(Self { numerator, divisor, order: 2, lookback })
-            }
-            FiniteKind::Trima => {
-                let (a, b) = trima_windows(period);
-                Self::average(FiniteKind::Sma, a)?.convolve(Self::average(FiniteKind::Sma, b)?)
-            }
-        }
-    }
-
-    fn lift(&mut self, order: usize) -> Option<()> {
-        let diff = Polynomial::difference(1);
-        for _ in self.order..order {
-            self.numerator = self.numerator.times(&diff)?;
-        }
-        self.order = order;
-        Some(())
-    }
-
-    fn combine(mut self, mut other: Self, subtract: bool) -> Option<Self> {
-        let order = self.order.max(other.order);
-        self.lift(order)?;
-        other.lift(order)?;
-        let gcd = self.divisor.gcd(other.divisor);
-        let lhs = other.divisor.divided(gcd);
-        let rhs = self.divisor.divided(gcd);
-        let mut numerator = Polynomial::empty();
-        numerator.accumulate(&self.numerator, Coeff::new(lhs, false));
-        numerator.accumulate(&other.numerator, Coeff::new(rhs, subtract));
-        Some(Self {
-            numerator, order,
-            divisor: self.divisor.mul(&lhs),
-            lookback: self.lookback.max(other.lookback),
-        })
-    }
-
-    fn convolve(self, other: Self) -> Option<Self> {
-        Some(Self {
-            numerator: self.numerator.times(&other.numerator)?,
-            divisor: self.divisor.mul(&other.divisor),
-            order: self.order + other.order,
-            lookback: self.lookback.checked_add(other.lookback)?,
-        })
-    }
-
-    fn reduce(&mut self) {
-        let mut common = self.divisor;
-        for tap in self.numerator.taps() {
-            if common == Uint::ONE { break; }
-            common = common.gcd(tap.weight.magnitude);
-        }
-        self.divisor = self.divisor.divided(common);
-        for tap in &mut self.numerator.taps[..self.numerator.len] {
-            tap.weight.magnitude = tap.weight.magnitude.divided(common);
-        }
-        while self.order > 1 {
-            let Some(integral) = self.numerator.sparse_integral() else { break; };
-            self.numerator = integral;
-            self.order -= 1;
-        }
-    }
-}
-
 const HEADER: usize = 5;
 const WIDE_WORDS: usize = 1 + 2 * SUM_WORDS;
 pub(super) const BBI_WORDS: usize = HEADER + WIDE_WORDS;
@@ -1030,20 +381,33 @@ impl FiniteComposition {
 
     /// Compose the two averages and, when supplied, a signal or histogram.
     pub fn difference(fast: MaStage, slow: MaStage, smooth: Option<MaStage>, histogram: bool) -> Option<Self> {
+        let (fp, fm) = fast.parameters();
+        let (sp, sm) = slow.parameters();
+        let (op, om) = smooth.map_or((0, 0), MaStage::parameters);
+        Self::new(Self::difference_kernel(fast, slow, smooth, histogram)?, 1,
+            [1, fp, fm, sp, sm, op, om, usize::from(histogram), 0])
+    }
+
+    #[inline(never)]
+    fn difference_kernel(fast: MaStage, slow: MaStage, smooth: Option<MaStage>, histogram: bool) -> Option<Kernel> {
         let stage = |stage: MaStage| {
             let (kind, period) = stage.finite_parts()?;
             Kernel::average(kind, period)
         };
-        let legs = stage(fast)?.combine(stage(slow)?, true)?;
-        let outer = match smooth {
+        let mut legs = stage(fast)?;
+        legs.combine_with(&mut stage(slow)?, true)?;
+        let mut outer = match smooth {
             Some(smooth) => stage(smooth)?,
             None => Kernel::identity(),
         };
-        let outer = if histogram { Kernel::identity().combine(outer, true)? } else { outer };
-        let (fp, fm) = fast.parameters();
-        let (sp, sm) = slow.parameters();
-        let (op, om) = smooth.map_or((0, 0), MaStage::parameters);
-        Self::new(legs.convolve(outer)?, 1, [1, fp, fm, sp, sm, op, om, usize::from(histogram), 0])
+        if histogram {
+            let mut identity = Kernel::identity();
+            identity.combine_with(&mut outer, true)?;
+            legs.convolve_with(&identity)?;
+        } else {
+            legs.convolve_with(&outer)?;
+        }
+        Some(legs)
     }
 
     /// The exact finite Hull moving average.
@@ -1054,7 +418,7 @@ impl FiniteComposition {
         let (half, full, outer) = (period / 2, period, (period as f64).sqrt().round() as usize);
         let wma = |period| Kernel::average(FiniteKind::Wma, period);
         let mut fast = wma(half)?;
-        for tap in &mut fast.numerator.taps[..fast.numerator.len] {
+        for tap in fast.numerator.taps_mut() {
             tap.weight.magnitude.mul_word(2);
         }
         Self::new(fast.combine(wma(full)?, true)?.convolve(wma(outer)?)?, 1, [2, half, full, outer, 0, 0, 0, 0, 0])
@@ -1151,6 +515,10 @@ impl LinearComposition {
     #[inline(never)]
     fn cold(&self, row: usize, at: &impl Fn(usize, usize) -> Option<f64>) -> Option<(Checkpoint, f64)> {
         let mut state = Checkpoint::empty();
+        if self.order == 0 {
+            let value = Self::identity_row(row, at, &mut state)?;
+            return Some((state, value));
+        }
         state.end = row.checked_add(1)?;
         let first = row.saturating_sub(self.lookback);
         let mut incoming = [0.0; 4];
@@ -1174,7 +542,17 @@ impl LinearComposition {
         Some((state, value))
     }
 
+    fn identity_row(row: usize, at: &impl Fn(usize, usize) -> Option<f64>, state: &mut Checkpoint) -> Option<f64> {
+        let value = at(0, row)?;
+        state.end = row.checked_add(1)?;
+        state.bad = usize::from(!value.is_finite());
+        Some(value)
+    }
+
     fn advance(&self, row: usize, at: &impl Fn(usize, usize) -> Option<f64>, state: &mut Checkpoint) -> Option<f64> {
+        if self.order == 0 {
+            return Self::identity_row(row, at, state);
+        }
         volas_numeric::fma_dispatch! {
             fn advance_projection[A: Fn(usize, usize) -> Option<f64>]::[A](
                 composition: &LinearComposition, row: usize, at: &A, state: &mut Checkpoint,

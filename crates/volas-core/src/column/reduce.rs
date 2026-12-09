@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 use crate::{BufferKind, Column, DType, MemoryBudget, NanPolicy, Result, Scalar, VolasError};
 use volas_numeric::{exact::SliceSum, moments, product::ScaledProduct};
 
-use super::{compare_numeric, CmpOp};
+use super::{compare_numeric, plan::fixed_maybe_masked, CmpOp, ColumnOp, UnaryOp};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReductionOptions {
@@ -64,17 +64,51 @@ impl Column {
         }
         self.require_numeric()?;
         let dtype = result_dtype(self.dtype(), operation);
+        // A NaN can short-circuit the reduction or change the number of
+        // participating pairs. Use only participation proven before the scan.
+        let no_nan_shortcut = |column: &Column| {
+            options.nan_policy == NanPolicy::Raise || column.known_has_nan() == Some(false)
+        };
+        if no_nan_shortcut(self) && other.is_none_or(no_nan_shortcut) {
+            let count = self.len() - self.null_count();
+            let count = count.saturating_sub(other.map_or(0, Column::null_count));
+            let lower = Participation { count, na: self.has_missing() || other.is_some_and(Column::has_missing), ..Participation::default() };
+            if !lower.empty(operation, options) {
+                if paired {
+                    budget.check_transient(count, reduction_values_bytes(count), "paired reduction values")?;
+                } else if matches!(operation, Reduction::Sum) {
+                    budget.check_transient(1, sum_workspace(self.dtype(), operation), "exact reduction accumulator")?;
+                } else if !matches!(operation, Reduction::Prod | Reduction::Min | Reduction::Max) {
+                    budget.check_transient(count, reduction_values_bytes(count), "reduction values")?;
+                }
+            }
+        }
         let mut participation = Participation::default();
         for row in 0..self.len() {
             participation.add(classify_row(self, other, row, options.nan_policy)?);
         }
         if let Some(result) = participation.special(dtype, operation, options) {
+            // A missing statistic still requires its participating integers to
+            // be valid inputs to float64 arithmetic.
+            if matches!(result, Scalar::NA(_)) && dtype == DType::F64 {
+                match other {
+                    None => self.check_f64_domain("reduction")?,
+                    Some(other) if self.dtype() == DType::I64 || other.dtype() == DType::I64 => {
+                        for row in 0..self.len() {
+                            if matches!(classify_row(self, Some(other), row, options.nan_policy)?, Row::Value | Row::Infinite) {
+                                as_f64(self.numeric_scalar_at(row)?)?;
+                                as_f64(other.numeric_scalar_at(row)?)?;
+                            }
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
             return Ok(result);
         }
         if let Some(other) = other {
             let count = participation.count;
-            let bytes = count as u128 * 2 * size_of::<f64>() as u128;
-            budget.check_transient(count, bytes, "paired reduction values")?;
+            budget.check_transient(count, reduction_values_bytes(count), "paired reduction values")?;
             let mut left = crate::reserve_rows(count, "paired reduction values")?;
             let mut right = crate::reserve_rows(count, "paired reduction values")?;
             for row in 0..self.len() {
@@ -96,7 +130,9 @@ impl Column {
 
         // Buffered statistics release their input workspace as soon as the scalar is returned.
         let mut scope = budget.scope();
-        let mut fold = NumericFold::new(self.dtype(), operation, options, &mut scope)?;
+        let mut sum = SliceSum::default();
+        scope.check_transient(1, sum_workspace(self.dtype(), operation), "exact reduction accumulator")?;
+        let mut fold = FoldAccumulator::temporary(self.dtype(), operation, options, &mut sum)?;
         for row in 0..self.len() {
             fold.push(self.numeric_scalar_at(row)?, &mut scope)?;
         }
@@ -147,33 +183,34 @@ impl Column {
             (DType::Bool, Reduction::Sum | Reduction::Prod) => DType::I64,
             (dtype, _) => dtype,
         };
-        let mut present = Participation::default();
-        let mut masked = false;
-        for row in 0..self.len() {
-            let class = classify_row(self, None, row, options.nan_policy)?;
-            present.add(class);
-            masked |= matches!(class, Row::NA | Row::Omitted) || present.empty(operation, options);
-        }
         let rows = self.len();
-        let kind = BufferKind::FixedColumn {
-            dtype, rows, spare: 0,
-            validity: if masked { crate::ValiditySpec::Bitmap { rows } } else { crate::ValiditySpec::None },
-        };
         if rows == 0 {
             return Column::na_of(dtype, 0);
         }
+        let scratch = if operation == Reduction::Sum { crate::stats::sum_scratch_bytes(dtype, rows) } else { 0 };
+        const ROLE: &str = "cumulative reduction values";
+        let known_mask = self.cumulative_known_mask(options);
+        budget.check_transient(rows, fixed_maybe_masked(dtype, rows, known_mask).bytes() + scratch, ROLE)?;
+
+        if options.nan_policy == NanPolicy::Raise && dtype.is_float() && self.known_has_nan() != Some(false) {
+            for row in 0..rows {
+                classify_row(self, None, row, NanPolicy::Raise)?;
+            }
+        }
+        let masked = self.cumulative_mask(options);
+        let kind = fixed_maybe_masked(dtype, rows, masked);
         let mut scope = budget.scope();
-        let mut fold = NumericFold::new(self.dtype(), operation, options, &mut scope)?;
+        let mut sum = SliceSum::default();
+        let mut fold = FoldAccumulator::temporary(self.dtype(), operation, options, &mut sum)?;
         fold.dtype = dtype;
-        let (mut plan, slot) = crate::MaterializationPlan::single("cumulative reduction values", rows, kind);
-        let scratch = crate::stats::sum_scratch_bytes(dtype, rows);
+        let (mut plan, slot) = crate::MaterializationPlan::single(ROLE, rows, kind);
         let scratch_slot = plan.push(
-            BufferKind::Overhead { bytes: if operation == Reduction::Sum { scratch } else { 0 } },
+            BufferKind::Overhead { bytes: scratch },
             crate::SharingMode::Owned,
             crate::Lifetime::Transient { stage: 0 },
         );
         let mut admitted = plan.admit(&mut scope)?;
-        admitted.claim_external(scratch_slot, if operation == Reduction::Sum { scratch } else { 0 });
+        admitted.claim_external(scratch_slot, scratch);
         let mut mask = if masked { Some(admitted.alloc_validity_builder(slot, rows)?) } else { None };
         macro_rules! build {
             ($ty:ty, $variant:ident, $new:ident, $convert:expr) => {{
@@ -212,15 +249,48 @@ impl Column {
         Ok(out)
     }
 
+    pub(super) fn cumulative_unary_in_budget(&self, op: UnaryOp, budget: &mut MemoryBudget) -> Result<Column> {
+        let (reduction, dense): (_, fn(&Self) -> Result<Self>) = match op {
+            UnaryOp::CumSum => (Reduction::Sum, Self::cumsum_kernel),
+            UnaryOp::CumProd => (Reduction::Prod, Self::cumprod_kernel),
+            UnaryOp::CumMin => (Reduction::Min, Self::cummin_kernel),
+            UnaryOp::CumMax => (Reduction::Max, Self::cummax_kernel),
+            _ => unreachable!("cumulative operation"),
+        };
+        match self.dtype() {
+            DType::Utf8 | DType::Datetime if matches!(reduction, Reduction::Min | Reduction::Max) => {
+                return self.cumulatively_reduce(reduction, Default::default(), budget);
+            }
+            dtype if (dtype.is_numeric() || dtype == DType::Bool) && self.has_missing() => {
+                return self.cumulatively_reduce(reduction, Default::default(), budget);
+            }
+            dtype if dtype.is_float() => {
+                let operation = ColumnOp::Unary(op);
+                let plan = super::ColumnOpPlan::for_columns(std::slice::from_ref(self), operation, operation.role());
+                budget.check_transient(self.len(), plan.peak_bytes(), operation.role())?;
+                if self.has_nan() {
+                    return self.cumulatively_reduce(reduction, Default::default(), budget);
+                }
+                return self.admitted_plan(plan, budget, dense);
+            }
+            _ => {}
+        }
+        self.admitted(ColumnOp::Unary(op), budget, dense)
+    }
+
     pub(super) fn cumulative_extreme_in_budget(
         &self,
         want_max: bool,
         options: ReductionOptions,
         budget: &mut MemoryBudget,
     ) -> Result<Column> {
+        const ROLE: &str = "cumulative extreme values";
+        let rows = self.len();
+        let lower = self.cumulative_extreme_lower_kind(options);
+        budget.check_transient(rows, lower.bytes(), ROLE)?;
         let positions = self.cumulative_extreme_positions(want_max, options);
-        let kind = self.optional_gather_kind(positions.clone());
-        let (plan, slot) = crate::MaterializationPlan::single("cumulative extreme values", self.len(), kind);
+        let kind = self.cum_extreme_buffer_kind(want_max, options);
+        let (plan, slot) = crate::MaterializationPlan::single(ROLE, rows, kind);
         let mut scope = budget.scope();
         let mut admitted = plan.admit(&mut scope)?;
         let out = self.optional_gather_admitted(positions, kind, &mut admitted, slot)?;
@@ -229,7 +299,28 @@ impl Column {
         Ok(out)
     }
 
-    pub(super) fn cumulative_extreme_positions(
+    fn cumulative_known_mask(&self, options: ReductionOptions) -> bool {
+        self.has_missing() || (!self.is_empty() && options.min_count > 1)
+            || (options.nan_policy == NanPolicy::Omit && self.known_has_nan() == Some(true))
+    }
+
+    fn cumulative_mask(&self, options: ReductionOptions) -> bool {
+        self.cumulative_known_mask(options) || (options.nan_policy == NanPolicy::Omit && self.has_nan())
+    }
+
+    pub(super) fn cumulative_extreme_lower_kind(&self, options: ReductionOptions) -> BufferKind {
+        super::selection::storage(self.dtype(), self.len(), self.cumulative_known_mask(options), 0)
+    }
+
+    /// Output storage for a cumulative min/max under the execution's participation rules.
+    pub(super) fn cum_extreme_buffer_kind(&self, want_max: bool, options: ReductionOptions) -> BufferKind {
+        if self.dtype() == DType::Utf8 {
+            return self.optional_gather_kind(self.cumulative_extreme_positions(want_max, options));
+        }
+        fixed_maybe_masked(self.dtype(), self.len(), self.cumulative_mask(options))
+    }
+
+    fn cumulative_extreme_positions(
         &self,
         want_max: bool,
         options: ReductionOptions,
@@ -249,6 +340,10 @@ impl Column {
             None
         })
     }
+}
+
+fn reduction_values_bytes(count: usize) -> u128 {
+    count as u128 * 2 * size_of::<f64>() as u128
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -406,6 +501,11 @@ pub fn reduce_scalars(values: &[Scalar], reduction: Reduction, options: Reductio
     let source = source.or(empty_source).unwrap_or(DType::F64);
     let dtype = result_dtype(source, reduction);
     if let Some(result) = participation.special(dtype, reduction, options) {
+        if matches!(result, Scalar::NA(_)) && result_dtype(DType::I64, reduction) == DType::F64 {
+            for value in values.iter().copied().filter(|value| matches!(value, Scalar::I64(_))) {
+                as_f64(value)?;
+            }
+        }
         return Ok(result);
     }
     if participation.undefined_moment(reduction) {
@@ -413,7 +513,9 @@ pub fn reduce_scalars(values: &[Scalar], reduction: Reduction, options: Reductio
     }
 
     let mut scope = budget.scope();
-    let mut fold = NumericFold::new(source, reduction, options, &mut scope)?;
+    let mut sum = SliceSum::default();
+    scope.check_transient(1, sum_workspace(source, reduction), "exact reduction accumulator")?;
+    let mut fold = FoldAccumulator::temporary(source, reduction, options, &mut sum)?;
     for &value in values {
         if matches!(classify(value, options.nan_policy)?, Row::Value | Row::Infinite) {
             fold.accumulate(value, &mut scope)?;
@@ -445,17 +547,22 @@ fn promote(source: &mut Option<DType>, dtype: DType) {
     });
 }
 
-pub struct NumericFold {
+/// An independently retained numeric reduction.
+pub type NumericFold = FoldAccumulator<Box<SliceSum>>;
+
+/// Reduction logic shared by retained and temporary accumulators.
+#[doc(hidden)]
+pub struct FoldAccumulator<S> {
     source: DType,
     dtype: DType,
     operation: Reduction,
     options: ReductionOptions,
     participation: Participation,
-    state: FoldState,
+    state: FoldState<S>,
 }
 
-enum FoldState {
-    Sum(SliceSum),
+enum FoldState<S> {
+    Sum(S),
     Product(ScaledProduct),
     Integer(Option<i64>),
     Extreme(Option<Scalar>),
@@ -469,41 +576,41 @@ impl NumericFold {
         options: ReductionOptions,
         budget: &mut MemoryBudget,
     ) -> Result<Self> {
-        check_operation(operation)?;
-        if !source_dtype.is_numeric() && source_dtype != DType::Bool {
-            return Err(VolasError::DType(format!("cannot reduce a {source_dtype} column")));
-        }
-        if matches!(operation, Reduction::Corr | Reduction::Cov { .. }) {
-            return Err(VolasError::Shape("paired reduction requires two operands".into()));
-        }
-        let dtype = result_dtype(source_dtype, operation);
-        if dtype.is_float() && operation == Reduction::Sum {
-            budget.check_transient(1, size_of::<SliceSum>() as u128, "exact reduction accumulator")?;
-        }
-        let state = match operation {
-            Reduction::Sum if dtype.is_float() => FoldState::Sum(SliceSum::default()),
-            Reduction::Prod if dtype.is_float() => FoldState::Product(ScaledProduct::default()),
-            Reduction::Sum => FoldState::Integer(Some(0)),
-            Reduction::Prod => FoldState::Integer(Some(1)),
-            Reduction::Min | Reduction::Max => FoldState::Extreme(None),
-            _ => FoldState::Values(Vec::new()),
-        };
-        Ok(Self { source: source_dtype, dtype, operation, options, participation: Participation::default(), state })
+        Self::new_with_sum(source_dtype, operation, options, || {
+            const ROLE: &str = "exact reduction accumulator";
+            let mut scope = budget.scope();
+            scope.charge_persistent(1, size_of::<SliceSum>() as u128, ROLE)?;
+            let sum = crate::materialization::try_box(SliceSum::default(), ROLE)?;
+            scope.commit();
+            Ok(sum)
+        })
     }
 
     /// Copy the current accumulator and reserve budget for the independent state.
     pub fn try_clone_in(&self, budget: &mut MemoryBudget) -> Result<Self> {
+        let mut scope = budget.scope();
+        scope.charge_persistent(1, size_of::<Self>() as u128, "reduction state copy")?;
+        let copy = self.try_clone_payload_in(&mut scope)?;
+        scope.commit();
+        Ok(copy)
+    }
+
+    /// Copy allocations whose enclosing fold slot has already been admitted.
+    pub(super) fn try_clone_payload_in(&self, budget: &mut MemoryBudget) -> Result<Self> {
         const ROLE: &str = "reduction state copy";
         let buffered = match &self.state {
             FoldState::Values(values) => values.len(),
             _ => 0,
         };
         // Match the buffered fold's admission of the values and its statistics workspace.
-        let bytes = size_of::<Self>() as u128 + buffered as u128 * 2 * size_of::<f64>() as u128;
+        let bytes = match &self.state {
+            FoldState::Sum(_) => size_of::<SliceSum>() as u128,
+            _ => buffered as u128 * 2 * size_of::<f64>() as u128,
+        };
         let mut scope = budget.scope();
         scope.charge_persistent(1, bytes, ROLE)?;
         let state = match &self.state {
-            FoldState::Sum(sum) => FoldState::Sum(sum.clone()),
+            FoldState::Sum(sum) => FoldState::Sum(crate::materialization::try_box((**sum).clone(), ROLE)?),
             FoldState::Product(product) => FoldState::Product(product.clone()),
             FoldState::Integer(acc) => FoldState::Integer(*acc),
             FoldState::Extreme(best) => FoldState::Extreme(*best),
@@ -517,6 +624,73 @@ impl NumericFold {
         };
         scope.commit();
         Ok(Self { state, ..*self })
+    }
+
+    /// Trial a floating sum in stack storage and reuse the retired branch only
+    /// when the caller has committed its admitted output.
+    pub(crate) fn reuse_sum_branch(
+        &self,
+        next: &mut Self,
+        value: Scalar,
+        budget: &mut MemoryBudget,
+        commit: impl FnOnce(Scalar, &mut MemoryBudget) -> Result<bool>,
+    ) -> Result<bool> {
+        let (FoldState::Sum(sum), FoldState::Sum(next_sum)) = (&self.state, &mut next.state) else {
+            return Ok(false);
+        };
+        budget.check_transient(1, size_of::<SliceSum>() as u128, "exact reduction accumulator")?;
+        let mut scratch = (**sum).clone();
+        let mut trial = FoldAccumulator { state: FoldState::Sum(&mut scratch),
+            source: self.source, dtype: self.dtype, operation: self.operation,
+            options: self.options, participation: self.participation };
+        trial.push(value, budget)?;
+        if !commit(trial.finish()?, budget)? {
+            return Ok(false);
+        }
+        next.participation = trial.participation;
+        **next_sum = scratch;
+        Ok(true)
+    }
+
+    pub(super) fn workspace_bytes(source: DType, operation: Reduction) -> usize {
+        size_of::<Self>() + sum_workspace(source, operation) as usize
+    }
+}
+
+pub(super) fn sum_workspace(source: DType, operation: Reduction) -> u128 {
+    if source.is_float() && operation == Reduction::Sum { size_of::<SliceSum>() as u128 } else { 0 }
+}
+
+impl<'a> FoldAccumulator<&'a mut SliceSum> {
+    pub(super) fn temporary(source: DType, operation: Reduction, options: ReductionOptions, sum: &'a mut SliceSum) -> Result<Self> {
+        Self::new_with_sum(source, operation, options, || Ok(sum))
+    }
+}
+
+impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
+    fn new_with_sum(
+        source_dtype: DType,
+        operation: Reduction,
+        options: ReductionOptions,
+        sum: impl FnOnce() -> Result<S>,
+    ) -> Result<Self> {
+        check_operation(operation)?;
+        if !source_dtype.is_numeric() && source_dtype != DType::Bool {
+            return Err(VolasError::DType(format!("cannot reduce a {source_dtype} column")));
+        }
+        if matches!(operation, Reduction::Corr | Reduction::Cov { .. }) {
+            return Err(VolasError::Shape("paired reduction requires two operands".into()));
+        }
+        let dtype = result_dtype(source_dtype, operation);
+        let state = match operation {
+            Reduction::Sum if dtype.is_float() => FoldState::Sum(sum()?),
+            Reduction::Prod if dtype.is_float() => FoldState::Product(ScaledProduct::default()),
+            Reduction::Sum => FoldState::Integer(Some(0)),
+            Reduction::Prod => FoldState::Integer(Some(1)),
+            Reduction::Min | Reduction::Max => FoldState::Extreme(None),
+            _ => FoldState::Values(Vec::new()),
+        };
+        Ok(Self { source: source_dtype, dtype, operation, options, participation: Participation::default(), state })
     }
 
     pub fn push(&mut self, value: Scalar, budget: &mut MemoryBudget) -> Result<()> {
@@ -557,10 +731,9 @@ impl NumericFold {
                 let value = as_f64(value)?;
                 if values.len() == values.capacity() {
                     let increment = values.capacity().max(4);
-                    let bytes = increment as u128 * size_of::<f64>() as u128;
                     let mut scope = budget.scope();
                     // Charge space for the buffered values and the statistics' working copy.
-                    scope.charge_persistent(values.len() + 1, bytes * 2, "reduction values")?;
+                    scope.charge_persistent(values.len() + 1, reduction_values_bytes(increment), "reduction values")?;
                     values.try_reserve_exact(increment)
                         .map_err(|_| crate::materialization::reservation_error(values.len(), "reduction values"))?;
                     scope.commit();

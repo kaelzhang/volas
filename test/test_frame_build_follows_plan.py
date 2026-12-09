@@ -163,13 +163,13 @@ def test_a_pandas_series_whose_type_changed_after_admission_is_refused():
 
 TO_NUMPY = '''
 class Hands(pd.Series):
-    """A categorical Series whose `to_numpy()` hands back {result}."""
+    """A NumPy-backed Series whose `to_numpy()` hands back {result}."""
     @property
     def _constructor(self):
         return Hands
     def to_numpy(self, *args, **kwargs):
         return {result}
-col = Hands(pd.Categorical(["a"] * n))
+col = Hands(np.ones(n, dtype=np.float64))
 def change(): pass
 '''
 
@@ -191,7 +191,12 @@ def test_a_two_dimensional_to_numpy_array_is_refused():
 
 
 def test_a_to_numpy_numpy_array_is_built():
-    setup = TO_NUMPY.format(result='np.array(["x"] * n, dtype=object)')
+    setup = TO_NUMPY.format(result='np.arange(n, dtype=np.float64)')
+    assert outcome(setup, 'volas.DataFrame({"a": col})') == "built 6 {'a': 'float64'}"
+
+
+def test_a_categorical_build_uses_codes_and_categories():
+    setup = TO_NUMPY.format(result='1 / 0').replace('np.ones(n, dtype=np.float64)', 'pd.Categorical(["a"] * n)')
     assert outcome(setup, 'volas.DataFrame({"a": col})') == "built 6 {'a': 'str'}"
 
 

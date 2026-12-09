@@ -74,20 +74,17 @@ Rust 写入会在发布前检查完整选择：`Column::scatter` 检查位置和
 
 组合式实时 fold 使用不可伪造的 `volas_core::FoldLayout`、`volas_core::AdmittedBars`、`volas_time::TimedBar` 与 `volas_time::OpenBar` 凭证：schema、位置与浮点 fold 不失败的结论接纳一次，周期 key 计算一次，下游消费凭证；schema 变更使旧计划失效，独立受检写入口保留。单条替换消费不增长索引的凭证，Range 延长仅执行一次常数时间受检步骤。DLPack tensor、shape 和 keepalive 共用一份分配；Series factory 继承物理列存储的长度可表示性，任意独立位置长度仍需受检；源缓存列若属于目标的数据列，会按普通值接纳，源计算身份与历史不会进入 open period。
 
-单元格 fold 经 `Column::check_fold_cell` / `check_reduced_cell` 接纳，操作参数为 `volas_core::CombineOp`（可由 `volas::time::Agg::as_combine_op` 获得）。已有目标的完整归约经 `check_reduction` 接纳；返回的凭证绑定原目标，通过 `land()` 完成检查和提交，原始 fold 提交方法为私有。运行中聚合对象经 `check_push(bar, resent).land()` 接纳单条 fine bar，并检查 schema、周期与重发时间；`check_restart(bar, &spec)` 只归约一次新周期首条 bar，可先追加其 `current()`，再以 `land()` 发布 restart。
+单元格折叠由 `Column::check_fold_cell` 准入，操作参数为 `volas_core::CombineOp`（可由 `volas::time::Agg::as_combine_op` 获得）。已有目标的完整归约由 `check_reduction` 准入，返回的凭证绑定原目标，通过 `land()` 提交。运行中的聚合对象经 `check_push(bar, resent).land()` 准入单条细周期数据，并检查 schema、周期与重发时间。`check_restart(bar, &spec)` 只归约一次新周期的首条数据，可先追加其 `current()`，再调用 `land()` 发布新周期。
 
 Rust 归约接纳保存不可变位置切片或拥有型 Range，不能依赖任意 Clone 迭代器。`RowGroups::new` / `from_offsets` 一次验证分组数量、非空及每个位置；不可变凭证经 `groups.reduce(&column, op)` / `groups.reduce_with_spare(&column, op, spare_rows, spare_bytes)` 可供同一已接纳源高度的各列复用。密集选择复用输入有限性事实，稀疏选择不会扫描整列。
 
 `DataFrame::set_computed_column` 一次安装列值和 computed 身份；`volas_core::FoldLayout::admit_cached` 一次选择并接纳缓存 schema，`volas_core::AdmittedBar::prepare_append_cached` / `prepare_checkpoint` 返回持有目标独占借用的提交计划。列值缓冲区和 validity 的增长容量先准备完毕，随后才发布索引、替换值和缓存游标。
 
-`DataFrame::set_computed` 只标记已有列，传入未知列名时保持 frame 原样。通过 `with_continuation` 恢复计算列身份会使旧的 fold 布局失效。`check_forming_fold`、`check_refold` 和 `refold_forming_row` 要求目标为最后一行。`PeriodAggregate::restart_bar` 要求沿用当前聚合器的列名、列顺序、dtype 和聚合操作。
+`DataFrame::set_computed` 只标记已有列，传入未知列名时保持 frame 原样。通过 `with_continuation` 恢复计算列身份会使旧的 fold 布局失效。`check_forming_fold` 和 `check_refold_forming_row` 要求目标为最后一行。`check_forming_fold` 还接收归约选项及 `FoldLayout::seed_checkpoint` 创建的类型化检查点。`PeriodAggregate::restart_bar` 要求沿用当前聚合器的列名、列顺序、dtype 和聚合操作。
 
 ### 缺失值(NA)
 
-所有 dtype 均用有效性位图记录缺失，全有效列无需分配位图。浮点 NaN 和正负无穷可以是有效值。
-用 `is_valid` 检查单元格，用 `null_count` 统计缺失。
-`Column::f64_with` 和 `Column::datetime_with` 接收载荷与同长度的 `Validity`。
-日期构造返回 `Result`，拒绝超出范围的有效值。
+所有 dtype 均用有效性位图记录缺失，全有效列无需分配位图。浮点 NaN 和正负无穷可以是有效值。用 `is_valid` 检查单元格，用 `null_count` 统计缺失。`Column::f64_with` 和 `Column::datetime_with` 接收载荷与同长度的 `Validity`。日期构造返回 `Result`，拒绝超出范围的有效值。
 
 底层缺失占位增长仅供已接纳的 frame 写入内部使用；公开列扩展经 `Column::append` 追加同 dtype 的缺失列。
 
@@ -184,8 +181,7 @@ assert_eq!(lookback(&ast), 19); // 20 周期 SMA 有 19 个预热行
 
 ### 列计算内核
 
-directive 和 `compute` 的列入口分别读取有效位与载荷。`IndicatorOptions` 指定有效 NaN 的处理方式与时钟。
-观测时钟跳过缺失行，位置时钟按经过的行推进。正负无穷作为有效值参与计算。
+directive 和 `compute` 的列入口分别读取有效位与载荷。`IndicatorOptions` 指定有效 NaN 的处理方式与时钟。观测时钟跳过缺失行，位置时钟按经过的行推进。正负无穷作为有效值参与计算。
 [缺失与非有限输入](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#missing-and-non-finite-inputs)
 
 窗口调用与参数错误示例见 [compute crate 指南](https://github.com/kaelzhang/volas/blob/main/crates/volas-compute/README.md)。

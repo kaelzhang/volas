@@ -905,12 +905,9 @@ aware.tz_localize('UTC')                     # TypeError ——已锚定；请�
 
 ## 缺失值（`volas.NA`）
 
-每种 dtype 的有效位独立于数据。缺失单元格读作 `volas.NA`，显示为
-`<NA>`。有效 NaN 显示为 `NaN`，正负无穷正常参与算术。
+每种 dtype 的有效位独立于数据。缺失单元格读作 `volas.NA`，显示为 `<NA>`。有效 NaN 显示为 `NaN`，正负无穷正常参与算术。
 
-`isna`、`fillna` 和 `dropna` 只处理 NA，`isnan`、`fill_nan` 和
-`drop_nans` 只处理有效 NaN。`na_count()` 和 `nan_count()` 分别计数，
-`count()` 统计所有有效槽。`isfinite()` 排除 NA、NaN 和正负无穷。
+`isna`、`fillna` 和 `dropna` 只处理 NA，`isnan`、`fill_nan` 和 `drop_nans` 只处理有效 NaN。`na_count()` 和 `nan_count()` 分别计数，`count()` 统计所有有效槽。`isfinite()` 排除 NA、NaN 和正负无穷。
 
 ```py
 from volas import DataFrame, NA
@@ -922,10 +919,13 @@ assert s.isnan().to_list() == [False, False, True]
 assert s.sum(nan_policy='omit') == 1.5
 ```
 
-默认归约跳过 NA，要求至少一个参与值，且传播有效 NaN。可用
-`skipna`、`min_count`、`nan_policy` 调整。布尔运算遵循 Kleene 逻辑。
-`bool(series)` 和 `bool(frame)` 都会抛出 `ValueError`。
-[导入与导出时的 NA 和 NaN](docs/zh-CN/interop.md#导入与导出时的-na-和-nan)
+默认归约跳过 NA，要求至少一个参与值，且传播有效 NaN。可用 `skipna`、`min_count`、`nan_policy` 调整。
+
+**比较与逻辑**。比较中任一操作数是 NA 时，结果为布尔 NA。有效 NaN 按 IEEE 754 比较，只有 `!=` 返回真。`&` / `|` / `^` 的布尔结果遵循 Kleene 三值逻辑，`~NA` 仍为 NA。指令逻辑运算遵循 [Kleene 三值逻辑](#运算符)。布尔掩码只保留条件为真的行，`where` 和 `mask` 在条件未知处输出 NA。`bool(series)` 和 `bool(frame)` 都会抛出 `ValueError`。
+
+整数位运算和一元 `~` 传播缺失值。对位运算，浮点、文本和 datetime 列及这些类型的非缺失标量抛出 `TypeError`，布尔与整数混用也会抛出 `TypeError`。NaT 标量与非 datetime 列做算术或位运算时抛出 `TypeError`。详见 [Series 位运算](docs/series-api.md#bitwise-operators)。
+
+NumPy 导出中的目标 dtype 与缺失值填充规则见 [DataFrame.to_numpy](docs/zh-CN/interop.md#dfto_numpydtypenone-na_value---npndarray) 和 [Series.to_numpy](docs/zh-CN/interop.md#seriesto_numpydtypenone-na_value---npndarray)。其他格式见 [导入与导出时的 NA 和 NaN](docs/zh-CN/interop.md#导入与导出时的-na-和-nan)。
 
 ## 错误处理
 

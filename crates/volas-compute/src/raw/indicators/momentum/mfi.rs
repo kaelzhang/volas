@@ -224,9 +224,10 @@ fn mfi_span<const BANDED: bool>(running: MfiLoop, bars @ [high, low, close, volu
 /// MFI's signed money flow of bar `j + 1` (term `j`): `[positive, negative]`.
 #[inline]
 fn mfi_flow(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], j: usize) -> [f64; 2] {
-    let cur = [high[j + 1], low[j + 1], close[j + 1]];
-    let prev = [high[j], low[j], close[j]];
-    let vol = volume[j + 1];
+    mfi_flow_at([high[j + 1], low[j + 1], close[j + 1]], [high[j], low[j], close[j]], volume[j + 1])
+}
+
+fn mfi_flow_at(cur: [f64; 3], prev: [f64; 3], vol: f64) -> [f64; 2] {
     if missing::any_of(&cur) || missing::any_of(&prev) || missing::is_nan(vol) {
         return [f64::NAN; 2];
     }
@@ -237,8 +238,7 @@ fn mfi_flow(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], j: usize) 
     } else {
         volas_numeric::algebra::checked_product(now, vol)
     };
-    let bars = [high, low, close, volume];
-    signed_flow_at(now, prev_tp, flow, &bars, j + 1)
+    signed_flow(now, prev_tp, flow, || volas_numeric::algebra::compare_sum3(cur, prev))
 }
 
 // The sliding loop witnesses the range of all products, even flat bars whose
@@ -268,6 +268,11 @@ fn observed_flow<const BANDED: bool>(h: f64, l: f64, c: f64, tp: f64, volume: f6
 /// decide direction from the exact unrounded triple sums instead.
 #[inline(always)]
 fn signed_flow_at(tp: f64, prev_tp: f64, flow: f64, bars: &[&[f64]; 4], i: usize) -> [f64; 2] {
+    signed_flow(tp, prev_tp, flow, || compare_typical_at(bars, i))
+}
+
+#[inline(always)]
+fn signed_flow(tp: f64, prev_tp: f64, flow: f64, compare: impl FnOnce() -> Option<std::cmp::Ordering>) -> [f64; 2] {
     let diff = tp - prev_tp;
     let tol = (tp.abs() + prev_tp.abs()) * (8.0 * f64::EPSILON);
     if diff > tol {
@@ -275,30 +280,34 @@ fn signed_flow_at(tp: f64, prev_tp: f64, flow: f64, bars: &[&[f64]; 4], i: usize
     } else if diff < -tol {
         [0.0, flow]
     } else {
-        match compare_typical_at(bars, i) {
-            std::cmp::Ordering::Greater => [flow, 0.0],
-            std::cmp::Ordering::Less => [0.0, flow],
-            std::cmp::Ordering::Equal => [0.0, 0.0],
+        match compare().or_else(|| tp.partial_cmp(&prev_tp)) {
+            Some(std::cmp::Ordering::Greater) => [flow, 0.0],
+            Some(std::cmp::Ordering::Less) => [0.0, flow],
+            Some(std::cmp::Ordering::Equal) => [0.0, 0.0],
+            None => [f64::NAN; 2],
         }
     }
 }
 
 #[cold]
 #[inline(never)]
-fn compare_typical_at(bars: &[&[f64]; 4], i: usize) -> std::cmp::Ordering {
+fn compare_typical_at(bars: &[&[f64]; 4], i: usize) -> Option<std::cmp::Ordering> {
     let [high, low, close, _] = *bars;
     volas_numeric::algebra::compare_sum3(
         [high[i], low[i], close[i]],
         [high[i - 1], low[i - 1], close[i - 1]],
-    ).unwrap_or(std::cmp::Ordering::Equal)
+    )
 }
+
+// Two flow totals and the count of each sign of infinity in each total.
+type WideFlows = SlidingWideSums<6>;
 
 /// A window's MFI `value` (flows `j + 1 - period ..= j`) from its sums, or — where
 /// finite prices and volumes carried a flow or subtotal outside float64 — from
 /// the original bars. A window reading a missing input keeps its value.
 #[inline]
 fn mfi_settled(
-    bars: [&[f64]; 4], period: usize, j: usize, value: f64, wide: &mut Option<SlidingWideSums<2>>,
+    bars: [&[f64]; 4], period: usize, j: usize, value: f64, wide: &mut Option<WideFlows>,
 ) -> f64 {
     if value.is_finite() { value } else { mfi_wide(bars, period, j, value, wide) }
 }
@@ -307,9 +316,8 @@ fn mfi_settled(
 #[inline(never)]
 fn mfi_wide(
     [high, low, close, volume]: [&[f64]; 4], period: usize, j: usize, value: f64,
-    wide: &mut Option<SlidingWideSums<2>>,
+    wide: &mut Option<WideFlows>,
 ) -> f64 {
-    use std::cmp::Ordering;
     use volas_numeric::quotient::QuotientSum;
     use volas_numeric::wide::{Wide, WideSum};
 
@@ -318,26 +326,62 @@ fn mfi_wide(
         let b = i + 1;
         let cur = [high[b], low[b], close[b]];
         let prev = [high[i], low[i], close[i]];
-        if missing::any_of(&cur) || missing::any_of(&prev) || missing::is_nan(volume[b]) {
-            return [None, None];
+        let (terms, specials) = exact_mfi_terms(cur, prev, volume[b]);
+        let mut result = std::array::from_fn(|_| Some(WideSum::default()));
+        for (target, term) in result[..2].iter_mut().zip(terms) { *target = term; }
+        for (target, flag) in result[2..].iter_mut().zip(specials.into_iter().flatten()) {
+            if flag { *target = Some(WideSum::of(1.0)); }
         }
-        let mut terms = [WideSum::default(), WideSum::default()];
-        let direction = volas_numeric::algebra::compare_sum3(cur, prev).unwrap();
-        if direction != Ordering::Equal {
-            let target = &mut terms[usize::from(direction == Ordering::Less)];
-            let v = Wide::of(volume[b]);
-            for price in cur {
-                target.add_float_product(Wide::of(price), v);
-            }
-        }
-        terms.map(Some)
+        result
     });
     let (Some(pos), Some(neg)) = (sums.sum(0), sums.sum(1)) else {
         return value;
     };
+    let special = |channel: usize| {
+        let has = |sign: usize| !sums.sum(2 + 2 * channel + sign).expect("infinity count").is_empty();
+        match (has(0), has(1)) {
+            (true, true) => Some(Wide::NAN),
+            (true, false) => Some(Wide::of(f64::INFINITY)),
+            (false, true) => Some(Wide::of(f64::NEG_INFINITY)),
+            (false, false) => None,
+        }
+    };
+    let (pos_special, neg_special) = (special(0), special(1));
+    if pos_special.is_some() || neg_special.is_some() {
+        let pos = pos_special.unwrap_or_else(|| pos.rounded_wide());
+        let neg = neg_special.unwrap_or_else(|| neg.rounded_wide());
+        return ((pos * 100.0) / (pos + neg)).value();
+    }
     let mut total = pos.clone();
     total.add_scaled(neg, 1.0);
     if total.is_empty() { 0.0 } else { QuotientSum::ratio_of_sums(pos.scaled(100.0), total) }
+}
+
+/// Form one flow in triple-price units. A row contains at most three exact
+/// products, so forming the term fits the expansion's inline storage.
+fn exact_mfi_terms(
+    current: [f64; 3], prior: [f64; 3], volume: f64,
+) -> ([Option<volas_numeric::wide::WideSum>; 2], [[bool; 2]; 2]) {
+    use std::cmp::Ordering;
+    use volas_numeric::wide::{Wide, WideSum};
+
+    let mut terms = std::array::from_fn(|_| Some(WideSum::default()));
+    let mut specials = [[false; 2]; 2];
+    if let Some(direction) = volas_numeric::algebra::compare_sum3(current, prior).filter(|_| volume.is_finite()) {
+        if direction != Ordering::Equal {
+            let target = terms[usize::from(direction == Ordering::Less)].as_mut().expect("finite flow term");
+            for price in current { target.add_float_product(Wide::of(price), Wide::of(volume)); }
+        }
+    } else {
+        for (channel, flow) in mfi_flow_at(current, prior, volume).into_iter().enumerate() {
+            if flow.is_infinite() {
+                specials[channel][usize::from(flow.is_sign_negative())] = true;
+            } else {
+                terms[channel] = (!flow.is_nan()).then(|| WideSum::of(flow).scaled(3.0));
+            }
+        }
+    }
+    (terms, specials)
 }
 
 /// MFI from its window's flow sums: `100·pos/(pos+neg)`, 0 when no money flowed (both
@@ -415,6 +459,77 @@ pub fn mfi_step(
     };
     slide.write_state(next);
     Some(out)
+}
+
+pub(crate) const MFI_SLIDE_WORDS: usize = Slide::<2>::STATE;
+
+pub(crate) fn mfi_step_at(
+    bar: impl Fn(usize) -> [f64; 4], period: usize, row: usize, state: &[f64], next: &mut [f64],
+    workspace: &volas_core::materialization::AdmittedWorkspace, resident: u128,
+) -> volas_core::Result<Option<f64>> {
+    use volas_numeric::exact::Csum;
+    use volas_numeric::wide::WideExpansion;
+
+    if row == 0 {
+        next.copy_from_slice(state);
+        return Ok(None);
+    }
+    let prices = |i| { let [h, l, c, _] = bar(i); [h, l, c] };
+    let flow = |i| mfi_flow_at(prices(i + 1), prices(i), bar(i + 1)[3]);
+    let terms = |i| all_finite(flow(i));
+    let mut slide = Slide::<2>::from_state_for(Order::DropAdd, period, state)
+        .and_then(|slide| slide.counting(Order::DropAdd, period, row - 1, |i| terms(i).1))
+        .ok_or_else(crate::resume::invalid_state)?;
+    let allowance = workspace.remaining_bytes().map_or(0, |bytes| u128::from(bytes).saturating_sub(resident));
+    let scratch = volas_numeric::SpillBudget::new(allowance);
+    let memory = |_| volas_core::VolasError::Memory("cannot reserve money flow index recovery".into());
+    let failure = std::cell::Cell::new(false);
+    let window = slide.row_with_recovery(Order::DropAdd, period, row - 1, terms, |rows| {
+        Csum::try_of_rows(rows.filter_map(|i| { let (terms, finite) = terms(i); finite.then_some(terms) }),
+            Some(&scratch)).unwrap_or_else(|_| {
+            failure.set(true);
+            [Csum::default(); 2]
+        })
+    });
+    if failure.get() { return Err(memory(volas_numeric::SpillExhausted)); }
+    slide.write_state(next);
+    let value = match window {
+        Window::Partial => return Ok(None),
+        Window::Sums(sums) => mfi_value::<false>(sums.map(|sum| sum.value())),
+        Window::Bad => f64::NAN,
+    };
+    if value.is_finite() { return Ok(Some(value)); }
+
+    let mut totals = std::array::from_fn::<_, 2, _>(|_| WideExpansion::with_budget(Some(&scratch)));
+    let mut specials = [[false; 2]; 2];
+    for i in row - period..row {
+        let (terms, flags) = exact_mfi_terms(prices(i + 1), prices(i), bar(i + 1)[3]);
+        for (channel, term) in terms.into_iter().enumerate() {
+            let Some(term) = term else { return Ok(Some(f64::NAN)); };
+            totals[channel].try_add_signed_sum(&term, 1.0).map_err(memory)?;
+            for (target, flag) in specials[channel].iter_mut().zip(flags[channel]) { *target |= flag; }
+        }
+    }
+    if specials[0] != [false, false] || specials[1] == [true, true] {
+        return Ok(Some(f64::NAN));
+    }
+    if specials[1] != [false, false] {
+        let negative = totals[0].is_negative() ^ specials[1][1];
+        return Ok(Some(if negative { -0.0 } else { 0.0 }));
+    }
+    let [pos, mut total] = totals;
+    total.try_add_signed_sum(&pos, 1.0).map_err(memory)?;
+    let sign = if total.is_negative() { -1.0 } else { 1.0 };
+    let mut numerator = WideExpansion::with_budget(Some(&scratch));
+    numerator.try_add_scaled(&pos, sign * 100.0).map_err(memory)?;
+    let value = if total.is_empty() { 0.0 } else if sign < 0.0 {
+        let mut denominator = WideExpansion::with_budget(Some(&scratch));
+        denominator.try_add_scaled(&total, sign).map_err(memory)?;
+        numerator.try_divided_by_exact_ref(&denominator).map_err(memory)?.unwrap_or(f64::NAN)
+    } else {
+        numerator.try_divided_by_exact_ref(&total).map_err(memory)?.unwrap_or(f64::NAN)
+    };
+    Ok(Some(value))
 }
 
 #[doc(hidden)]

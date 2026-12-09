@@ -87,6 +87,10 @@ impl Column {
         budget: &mut MemoryBudget,
         kernel: impl FnOnce(&Column) -> Result<Column>,
     ) -> Result<Column> {
+        if let Some(action) = plan::scan_lower_bound(self, op) {
+            let bytes = action.persistent_bytes().saturating_add(action.transient_bytes());
+            budget.check_transient(self.len(), bytes, op.role())?;
+        }
         let plan = ColumnOpPlan::for_columns(std::slice::from_ref(self), op, op.role());
         self.admitted_plan(plan, budget, kernel)
     }
@@ -104,20 +108,6 @@ impl Column {
     /// Apply the self-contained operation `op` after admitting its planned
     /// output and scratch against `budget`; a refused plan allocates nothing.
     pub fn unary_in_budget(&self, op: UnaryOp, budget: &mut MemoryBudget) -> Result<Column> {
-        use reduce::Reduction;
-        let cumulative = match op {
-            UnaryOp::CumSum => Some(Reduction::Sum),
-            UnaryOp::CumProd => Some(Reduction::Prod),
-            UnaryOp::CumMin => Some(Reduction::Min),
-            UnaryOp::CumMax => Some(Reduction::Max),
-            _ => None,
-        };
-        if let Some(reduction) = cumulative {
-            let dtype = self.dtype();
-            if (dtype.is_numeric() || dtype == DType::Bool) && (self.has_missing() || self.has_nan()) {
-                return self.cumulatively_reduce(reduction, Default::default(), budget);
-            }
-        }
         let operation = ColumnOp::Unary(op);
         match op {
             UnaryOp::Abs => self.admitted(operation, budget, Self::abs_kernel),
@@ -127,10 +117,9 @@ impl Column {
                 self.admitted(operation, budget, |_| Self::not_kernel(operand))
             }
             UnaryOp::Round { decimals } => self.admitted(operation, budget, |col| col.round_kernel(decimals)),
-            UnaryOp::CumSum => self.admitted(operation, budget, Self::cumsum_kernel),
-            UnaryOp::CumProd => self.admitted(operation, budget, Self::cumprod_kernel),
-            UnaryOp::CumMax => self.admitted(operation, budget, Self::cummax_kernel),
-            UnaryOp::CumMin => self.admitted(operation, budget, Self::cummin_kernel),
+            UnaryOp::CumSum | UnaryOp::CumProd | UnaryOp::CumMax | UnaryOp::CumMin => {
+                self.cumulative_unary_in_budget(op, budget)
+            }
             UnaryOp::Clip { lower, upper } => self.admitted(operation, budget, |col| col.clip_kernel(lower, upper)),
             UnaryOp::Diff { n } => self.admitted(operation, budget, |col| col.diff_kernel(n)),
             UnaryOp::Shift { n } => self.admitted(operation, budget, |col| col.shift_kernel(n)),
@@ -158,10 +147,20 @@ impl Column {
         pair.left.require_numeric()?;
         pair.right.require_numeric()?;
         let mode = plan::ArithmeticMode::Column { zero_divisor: false };
-        if plan::arithmetic_dtype(pair.left.dtype(), pair.right.dtype(), op, mode).is_none() {
+        let Some(dtype) = plan::arithmetic_dtype(pair.left.dtype(), pair.right.dtype(), op, mode) else {
             return Err(VolasError::DType("arithmetic operator is unsupported for two Boolean operands".into()));
+        };
+        let mut shape = rhs.shape();
+        if op == ArithOp::FloorDiv && matches!(dtype, DType::I32 | DType::I64) {
+            // A present zero divisor can change both the output width and the
+            // conversions. Refuse only if neither layout fits before looking for it.
+            let action = |rhs| plan_column_op(self, ColumnOp::Arith { op, rhs });
+            let integer = action(shape);
+            let float = action(OperandShape { zero_divisor: true, ..shape });
+            let peak = |action: ColumnOpAction| action.persistent_bytes().saturating_add(action.transient_bytes());
+            budget.check_transient(self.len(), peak(integer).min(peak(float)), "arithmetic values")?;
+            shape.zero_divisor = pair.zero_divisor();
         }
-        let shape = self.arith_shape(rhs, op);
         let operand = match rhs {
             Operand::Column(column) => Some(column),
             Operand::Cell { .. } => None,
@@ -186,25 +185,20 @@ impl Column {
         shape
     }
 
-    /// Compare matching cells, admitting the Boolean output and its validity.
-    pub fn compare_in_budget(&self, rhs: Operand<'_>, op: CmpOp, budget: &mut MemoryBudget) -> Result<Column> {
+    /// Plan a Boolean comparison from the validity of both operands.
+    pub fn plan_comparison(&self, rhs: Operand<'_>) -> Result<ColumnOpPlan> {
         rhs.require_rows(self.len())?;
         let pair = Pair::of(self, rhs);
         pair.check_comparable()?;
-        let n = self.len();
-        let masked = pair.left.has_missing() || pair.right.has_missing();
-        let kind = crate::BufferKind::FixedColumn {
-            dtype: DType::Bool, rows: n, spare: 0,
-            validity: if masked { crate::ValiditySpec::Bitmap { rows: n } } else { crate::ValiditySpec::None },
-        };
-        let (plan, slot) = crate::MaterializationPlan::single("comparison result", n, kind);
-        let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
-        let out = self.compare_kernel(rhs, op)?;
-        admitted.claim_external(slot, self.newly_allocated_bytes(Some(pair.right), &out));
-        admitted.finish();
-        scope.commit();
-        Ok(out)
+        Ok(ColumnOpPlan::for_fixed_output(
+            DType::Bool, self.len(), pair.allocates_validity(), "comparison result",
+        ))
+    }
+
+    /// Compare matching cells, admitting the Boolean output and its validity.
+    pub fn compare_in_budget(&self, rhs: Operand<'_>, op: CmpOp, budget: &mut MemoryBudget) -> Result<Column> {
+        let plan = self.plan_comparison(rhs)?;
+        self.admitted_plan_beside(plan, Some(Pair::of(self, rhs).right), budget, |column| column.compare_kernel(rhs, op))
     }
 
     /// Bitwise operations with `rhs` after admitting the typed result against `budget`.

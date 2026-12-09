@@ -20,7 +20,9 @@ def test_append_missing_int_column_keeps_int_na():
     assert df['i'].dtype == 'int64'                # stays int64 — no upcast to float
     assert df['i'].to_list() == [10, 20, volas.NA]
     df.fulfill()
-    col = df['i'].to_numpy()                        # NumPy export: int NA -> NaN
+    with pytest.raises(TypeError, match='missing values'):
+        df['i'].to_numpy()
+    col = df['i'].to_numpy(dtype='float64')         # Explicit float export maps NA to NaN.
     assert col[0] == 10.0 and col[1] == 20.0 and np.isnan(col[2])
 
 

@@ -6,13 +6,14 @@ use volas_core::dataframe::{RingLayout, RingNode, RingSeed, RingSnapshot, RingSt
 
 use super::{
     AdmittedWorkspace, Clock, FiniteComposition, IndicatorCursor, Math, Result, SUMMARY,
-    Sample, WindowKind, WindowSpec, capacity_error, extrema, invalid_state, read_position, write_payload,
+    Rolling, Sample, WindowKind, WindowSpec, capacity_error, extrema, invalid_state, read_position, write_payload,
 };
 use crate::resume::{BINDING, HEADER, IndicatorCodec, SCHEMA, StageSpec, StageSpecs, read_integer};
 use crate::resume::borrowed::advance_stage;
 use crate::resume::activity::RowInput;
+use crate::resume::direction::Direction;
 use crate::resume::pipeline::{LOCAL, PipelineSpec, Projection, local_cursor};
-use crate::resume::{Words, write_optional_row};
+use crate::resume::{DirectionalLine, IndicatorKernel, Words, write_optional_row};
 use crate::resume::stochastic_momentum::Momentum;
 
 #[derive(Clone, Copy)]
@@ -36,9 +37,15 @@ impl<'a> NodeSpec<'a> {
         }
     }
 
-    fn layout(self, header: usize) -> Result<RingLayout> {
+    fn layout(self, header: usize, rows: usize) -> Result<RingLayout> {
         let (reach, slots, body) = match self {
-            Self::Window(spec, composition) => (spec.period, spec.slots as u8, spec.math_width(composition)),
+            Self::Window(spec, composition) => {
+                let compact = spec.for_prefix(rows);
+                let derived = if spec.kind.indexed_extrema() && compact.extent == spec.period {
+                    spec.auxiliary_width()
+                } else { 0 };
+                (compact.extent, spec.slots as u8, compact.math_width(composition) + derived)
+            }
             Self::Math(spec) => (0, 0, spec.word_len()?),
         };
         Ok(RingLayout { reach, slots, kernel_words: header + body })
@@ -53,7 +60,7 @@ impl<'a> NodeSpec<'a> {
                 let mut tails = [None; 8];
                 for (slot, tail) in tails[..spec.slots].iter_mut().enumerate() {
                     let base = spec.payload(width, slot);
-                    let bitmap = base + spec.period;
+                    let bitmap = base + spec.extent;
                     *tail = Some(RingTail::from_snapshot(&body[base..base + math.len],
                         &body[bitmap..bitmap + math.len.div_ceil(32)])?);
                 }
@@ -84,9 +91,28 @@ impl<'a> Nodes<'a> {
         self.local() + if index == 0 { HEADER } else { 0 }
     }
 
+    fn physical_prefix(self, rows: usize) -> usize {
+        if matches!(self, Self::Stages(StageSpecs::Mavp { .. })) { usize::MAX } else { rows }
+    }
 }
 
 impl IndicatorCodec {
+    fn has_ultimate_close(&self) -> bool {
+        matches!(self.kernel, IndicatorKernel::UltimateOscillator { .. })
+    }
+
+    /// Size emitted by a seeded ring. A MAVP warm-up record has no live ring yet.
+    pub fn ring_state_words(&self) -> Result<usize> {
+        self.kernel.sizes().map(|(words, _)| words)
+    }
+
+    fn rating_period(&self) -> Option<usize> {
+        match self.kernel {
+            IndicatorKernel::Directional { line: DirectionalLine::Adxr, period } => Some(period),
+            _ => None,
+        }
+    }
+
     fn nodes(&self) -> Option<Nodes<'_>> {
         if let Some(spec) = self.kernel.window() {
             return Some(Nodes::Window(spec, self.kernel.composition()));
@@ -104,26 +130,61 @@ impl IndicatorCodec {
     }
 
     pub fn ring_node_count(&self) -> Result<usize> {
-        self.max_state_words()?;
-        Ok(self.nodes().map_or(0, Nodes::len))
+        Ok(if self.rating_period().is_some() { 2 } else {
+            self.nodes().map_or(0, Nodes::len) + usize::from(self.has_ultimate_close())
+        })
     }
 
     pub fn ring_layouts(&self, out: &mut [RingLayout]) -> Result<()> {
+        self.ring_layouts_for_prefix(usize::MAX, out)
+    }
+
+    /// Admit the ring for a successor with at most `rows` physical rows since
+    /// its history start. Re-admit when a successor needs a larger layout.
+    pub fn ring_layouts_for_prefix(&self, rows: usize, out: &mut [RingLayout]) -> Result<()> {
         if out.len() != self.ring_node_count()? { return Err(invalid_state()); }
-        if let Some(nodes) = self.nodes() {
-            for i in 0..nodes.len() { nodes.node(i).layout(nodes.prefix(i))?.live_bytes()?; }
-            for (i, layout) in out.iter_mut().enumerate() { *layout = nodes.node(i).layout(nodes.prefix(i))?; }
+        if let Some(period) = self.rating_period() {
+            let layouts = Direction::rating_layouts(period, rows);
+            for layout in layouts { layout.live_bytes()?; }
+            out.copy_from_slice(&layouts);
+        } else if let Some(nodes) = self.nodes() {
+            let rows = nodes.physical_prefix(rows);
+            for i in 0..nodes.len() { nodes.node(i).layout(nodes.prefix(i), rows)?.live_bytes()?; }
+            for (i, layout) in out.iter_mut().take(nodes.len()).enumerate() {
+                *layout = nodes.node(i).layout(nodes.prefix(i), rows)?;
+            }
+            if self.has_ultimate_close() {
+                let layout = RingLayout { reach: 0, slots: 0, kernel_words: Rolling::CLOSE_WORDS };
+                layout.live_bytes()?;
+                out[nodes.len()] = layout;
+            }
         }
         Ok(())
     }
 
     pub fn seed_ring<'a>(&self, words: &'a [f64], out: &mut [RingSeed<'a>]) -> Result<()> {
-        if out.len() != self.ring_node_count()? { return Err(invalid_state()); }
-        self.inspect_words(words.len(), |i| words[i])?;
+        if out.len() != self.ring_node_count()?
+            || (matches!(self.kernel, IndicatorKernel::Kst) && words.len() != self.ring_state_words()?)
+            || words.first().map(|word| word.to_bits()) != Some(SCHEMA.to_bits()) { return Err(invalid_state()); }
+        let cursor = self.inspect_words(words.len(), |i| words[i])?;
+        if self.rating_period().is_some() {
+            return Direction::seed_rating(words, out);
+        }
         if let Some(nodes) = self.nodes() {
             let mut offset = HEADER;
-            for (i, seed) in out.iter_mut().enumerate() {
-                let node = nodes.node(i);
+            for (i, seed) in out.iter_mut().take(nodes.len()).enumerate() {
+                let node = match nodes.node(i) {
+                    NodeSpec::Window(spec, composition) => {
+                        let compact = spec.for_prefix(nodes.physical_prefix(cursor.range().len()));
+                        // Extrema with serialized queues keep fixed offsets in
+                        // the live kernel. Other compact windows share its layout.
+                        if compact.math_width(composition) != spec.math_width(composition) {
+                            return Err(invalid_state());
+                        }
+                        NodeSpec::Window(compact, composition)
+                    }
+                    node => node,
+                };
                 let (body_width, math_width) = match node {
                     NodeSpec::Window(spec, composition) => (spec.word_len(composition)?, spec.math_width(composition)),
                     NodeSpec::Math(spec) => {
@@ -136,10 +197,15 @@ impl IndicatorCodec {
                 *seed = node.seed(&words[math_start..math_start + body_width], &words[start..math_start + math_width])?;
                 offset = math_start + body_width;
             }
+            if self.has_ultimate_close() {
+                let kernel = &words[words.len() - Rolling::CLOSE_WORDS..];
+                out[nodes.len()] = RingSeed { kernel, ..RingSeed::default() };
+            }
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn advance_ring(&self, ring: &mut RingStep<'_>, first_node: usize, absolute: usize,
         values: &[Option<f64>], clock: Clock, workspace: &AdmittedWorkspace,
         resident: u128) -> Result<Option<f64>> {
@@ -147,6 +213,7 @@ impl IndicatorCodec {
     }
 
     /// Stage a borrowed ring update from native numeric slots.
+    #[allow(clippy::too_many_arguments)]
     pub fn advance_scalar_ring(
         &self, ring: &mut RingStep<'_>, first_node: usize, absolute: usize,
         values: &[volas_core::Scalar], clock: Clock, workspace: &AdmittedWorkspace,
@@ -155,27 +222,47 @@ impl IndicatorCodec {
         self.advance_input_ring(ring, first_node, absolute, RowInput::Scalars(values), clock, workspace, resident)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn advance_input_ring(
         &self, ring: &mut RingStep<'_>, first_node: usize, absolute: usize,
         input: RowInput<'_>, clock: Clock, workspace: &AdmittedWorkspace,
         resident: u128,
     ) -> Result<Option<f64>> {
-        let nodes = self.nodes().ok_or_else(invalid_state)?;
         let slots = self.kernel.inputs();
         input.check_width(slots)?;
-        let mut scratch = 0;
+        if let Some(period) = self.rating_period() {
+            workspace.check(1, resident)?;
+            let mut options = self.options;
+            options.recursive_clock = clock;
+            return Direction::advance_rating(self, ring, first_node, period, absolute, input, options);
+        }
+        let nodes = self.nodes().ok_or_else(invalid_state)?;
+        let recovery = workspace.remaining_bytes().map_or(0, |bytes| u128::from(bytes).saturating_sub(resident));
         let end_node = first_node.checked_add(nodes.len()).ok_or_else(invalid_state)?;
         for (i, index) in (first_node..end_node).enumerate() {
             let node = nodes.node(i);
-            scratch = scratch.max(match node {
-                NodeSpec::Window(..) => (2 * size_of::<Math>() + 2 * size_of::<Sample>()) as u128,
-                NodeSpec::Math(spec) => spec.advance_scratch(),
-            });
-            let layout = node.layout(nodes.prefix(i))?;
-            if ring.kernel_len(index) != Some(layout.kernel_words) { return Err(invalid_state()); }
+            let layout = node.layout(nodes.prefix(i), usize::MAX)?;
+            let active = ring.kernel_len(index).ok_or_else(invalid_state)?;
+            let compact_scalar = match node {
+                NodeSpec::Window(spec, composition) if spec.kind.indexed_extrema() =>
+                    active == nodes.prefix(i) + spec.math_width(composition),
+                _ => false,
+            };
+            if active != layout.kernel_words && !compact_scalar { return Err(invalid_state()); }
         }
-        workspace.check(1, resident.saturating_add(scratch))?;
+        workspace.check(1, resident)?;
 
+        if self.has_ultimate_close() {
+            let close_node = end_node;
+            if ring.kernel_len(close_node) != Some(Rolling::CLOSE_WORDS) { return Err(invalid_state()); }
+            ring.hold_row(close_node)?;
+            let close = ring.operands(close_node).ok_or_else(invalid_state)?;
+            let (values, next) = Rolling::ultimate_input(absolute, input, clock, self.options.nan_policy, close.prev_kernel)?;
+            close.next_kernel.copy_from_slice(&next);
+            let (_, result) = self.advance_node(ring, first_node, absolute, values[0].is_some(),
+                None, nodes.node(0), &values, clock, clock, false, workspace, resident, recovery)?;
+            return Ok(result.map(|projection| projection.value));
+        }
         if let Nodes::Pipeline(spec) = nodes {
             let mut cursor = None;
             let mut global = None;
@@ -185,19 +272,25 @@ impl IndicatorCodec {
                 let observed = values.iter().all(Option::is_some);
                 if i == 0 { global = Some(observed); }
                 let (prior, result) = self.advance_node(ring, first_node + i, absolute, global.unwrap_or(false), cursor,
-                    NodeSpec::stage(stage), values, clock, options.window_clock, true)?;
+                    NodeSpec::stage(stage), values, clock, options.window_clock, true, workspace, resident, recovery)?;
                 cursor = Some(prior);
                 Ok(result)
             })?;
             return Ok(value);
         }
-        let values = input.joint(slots, false, self.options.nan_policy)?;
+        let values = if let Some(rolling) = self.kernel.rolling() {
+            let has_price = rolling.prior_prices()
+                .all(|slot| ring.prior_value(first_node, slot, 0).flatten().is_some());
+            rolling.input(input, has_price, clock, self.options.nan_policy)?
+        } else {
+            input.joint(slots, self.options.nan_policy)?
+        };
         let values = &values[..slots];
         let observed = values.iter().all(Option::is_some);
         let mut cursor = None;
         let mut step = |index, spec, values: &[Option<f64>], window_clock| {
             let (prior, value) = self.advance_node(ring, first_node + index, absolute, observed, cursor,
-                spec, values, clock, window_clock, false)?;
+                spec, values, clock, window_clock, false, workspace, resident, recovery)?;
             cursor = Some(prior);
             Ok(value)
         };
@@ -212,9 +305,10 @@ impl IndicatorCodec {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn advance_node(&self, ring: &mut RingStep<'_>, index: usize, absolute: usize, observed: bool,
         cursor: Option<IndicatorCursor>, node: NodeSpec<'_>, values: &[Option<f64>],
-        clock: Clock, window_clock: Clock, stage_local: bool) -> Result<(IndicatorCursor, Option<Projection>)> {
+        clock: Clock, window_clock: Clock, stage_local: bool, workspace: &AdmittedWorkspace, resident: u128, recovery: u128) -> Result<(IndicatorCursor, Option<Projection>)> {
         let newest = Sample::new(absolute, values);
         let window_clock = match node {
             NodeSpec::Window(spec, _) => spec.clock(window_clock),
@@ -228,7 +322,8 @@ impl IndicatorCodec {
             NodeSpec::Window(spec, _) if spec.kind.has_extrema_queue() => {
                 let header = if cursor.is_none() { HEADER } else { 0 };
                 let local = if stage_local { LOCAL } else { 0 };
-                Some(header + local + spec.auxiliary_offset())
+                let offset = header + local + spec.auxiliary_offset();
+                (ring.kernel_len(index).is_some_and(|len| len > offset)).then_some(offset)
             }
             _ => None,
         };
@@ -254,7 +349,11 @@ impl IndicatorCodec {
             let (local, current) = current.split_at(LOCAL);
             let (next_local, candidate) = candidate.split_at_mut(LOCAL);
             let math_cursor = local_cursor(cursor, local.try_into().expect("stage cursor width")).ok_or_else(invalid_state)?;
-            let last = if values.iter().all(Option::is_some) { Some(absolute) } else { math_cursor.last_observation };
+            let observes = match node {
+                NodeSpec::Math(stage) => stage.observes(values),
+                NodeSpec::Window(..) => values.iter().all(Option::is_some),
+            };
+            let last = if observes { Some(absolute) } else { math_cursor.last_observation };
             write_optional_row(last, next_local);
             (math_cursor, current, candidate)
         } else {
@@ -263,22 +362,21 @@ impl IndicatorCodec {
 
         let value = match node {
             NodeSpec::Math(StageSpec::Momentum(period)) => {
-                if values.iter().any(Option::is_none) {
+                if values[0].is_none() {
                     candidate.copy_from_slice(current);
                     None
                 } else {
                     let at = |i| current[i];
                     let words = Words { at: &at, start: 0, len: current.len() };
                     let mut activity = Momentum::read(period, words, math_cursor).ok_or_else(invalid_state)?;
-                    let prices = std::array::from_fn(|i| values[i].expect("joint momentum prices"));
                     let mut options = self.options;
                     options.recursive_clock = clock;
-                    let result = activity.advance(absolute, prices, options)?.map(Projection::value);
+                    let result = activity.advance(absolute, values, options)?.map(Projection::value);
                     activity.write(candidate);
                     result
                 }
             }
-            NodeSpec::Math(spec) => advance_stage(spec, math_cursor, absolute, values[0], clock,
+            NodeSpec::Math(spec) => advance_stage(spec, math_cursor, absolute, values, clock,
                 self.options.nan_policy, current, candidate)?,
             NodeSpec::Window(spec, composition) if push => {
                 let at = |i| current[i];
@@ -301,20 +399,63 @@ impl IndicatorCodec {
                         let value = extrema::project(spec, math, newest, window_clock, || first, |word| high.read(word));
                         return Ok((cursor, value.map(Projection::value)));
                     }
+                    let queue_words = spec.queue_words();
+                    if spec.kind.indexed_extrema() {
+                        let oldest = math.seen - math.len + 1;
+                        let read = |queue: &extrema::QueueWords<'_, '_>, id| queue.prior_scalar(old.seen - id);
+                        let rebuild = old.len > old.gaps + old.nans && high.read(1) == 0.0;
+                        let restore = |queue: &mut extrema::QueueWords<'_, '_>, minimum| -> Result<()> {
+                            if rebuild {
+                                for back in (0..old.len - expired).rev() {
+                                    let value = queue.prior_slot(back);
+                                    queue.advance_indexed(spec.period, minimum, oldest, old.seen - back, value, read)?;
+                                }
+                            }
+                            Ok(())
+                        };
+                        restore(&mut high, false)?;
+                        high.advance_indexed(spec.period, false, oldest, math.seen, newest.values[0], read)?;
+                        let high_id = (high.read(1) != 0.0).then(|| extrema::indexed_front(|i| high.read(i)));
+                        let mut low = extrema::QueueWords::Ring { ring, node: index, offset: offset + queue_words };
+                        restore(&mut low, true)?;
+                        low.advance_indexed(spec.period, true, oldest, math.seen, newest.values[0], read)?;
+                        let value = extrema::project_pair(spec, math, newest, window_clock, cursor.history_start, first, || {
+                            let get = |id| {
+                                if id == math.seen { newest.values[0].expect("incoming scalar") }
+                                else { read(&low, id) }
+                            };
+                            (get(high_id.expect("full scalar extrema")), get(extrema::indexed_front(|i| low.read(i))))
+                        });
+                        return Ok((cursor, value));
+                    }
                     high.advance(spec.period, false, first, newest.row, newest.values[0])?;
-                    let mut low = extrema::QueueWords::Ring { ring, node: index, offset: offset + extrema::words(spec.period) };
+                    let mut low = extrema::QueueWords::Ring { ring, node: index, offset: offset + queue_words };
                     low.advance(spec.period, true, first, newest.row, newest.values[1])?;
                     let value = extrema::project_pair(spec, math, newest, window_clock, cursor.history_start, first, || {
                         let word = |word| ring.kernel_word(index, offset + word).expect("validated range queue");
                         let high = extrema::front(word);
-                        let low = extrema::front(|i| word(extrema::words(spec.period) + i));
+                        let low = extrema::front(|i| word(queue_words + i));
                         (high, low)
                     });
+                    return Ok((cursor, value));
+                }
+                if spec.kind.indexed_extrema() {
+                    let value = spec.project_scalar_tail(math, newest, window_clock, cursor.history_start, |i| {
+                        if i + 1 == math.len { newest } else { get(expired + i) }
+                    });
+                    math.write(spec, candidate);
                     return Ok((cursor, value));
                 }
                 let value = if let Some(kernel) = composition {
                     spec.step_composition(kernel, cursor, window_clock, &current[SUMMARY..],
                         &mut candidate[SUMMARY..], math, old, newest, get)?.map(Projection::value)
+                } else if let WindowKind::Rolling(rolling) = spec.kind {
+                    rolling.step(spec, old, math, newest, window_clock, cursor.history_start, get,
+                        &current[SUMMARY..], &mut candidate[SUMMARY..], Some(workspace), resident)?.map(Projection::value)
+                } else if spec.kind.bar_window() {
+                    spec.project_bars(math, newest, window_clock, recovery, |i| {
+                        if i == math.len - 1 { newest } else { get(expired + i) }
+                    })?.map(Projection::value)
                 } else {
                     let auxiliary = &mut candidate[spec.auxiliary_offset()..spec.math_width(None)];
                     spec.advance_auxiliary(auxiliary, old, expired, newest, get)?;
@@ -340,13 +481,14 @@ fn borrowed_sample(tails: &[Option<RingTail<'_>>; 8], positions: &[f64], index: 
     Some(sample)
 }
 
-fn snapshot_window(node: &RingNode<'_>, header: usize) -> Result<(WindowSpec, usize, usize)> {
-    let width = node.kernel.len().checked_sub(header).filter(|&width| width >= SUMMARY)
+fn snapshot_window(node: &RingNode<'_>, header: usize, prefix: usize, scalar_extrema: bool) -> Result<(WindowSpec, usize, usize)> {
+    let kernel_width = if scalar_extrema { header + SUMMARY } else { node.kernel.len() };
+    let width = kernel_width.checked_sub(header).filter(|&width| width >= SUMMARY)
         .ok_or_else(invalid_state)?;
-    let spec = WindowSpec::new(node.layout.reach, usize::from(node.layout.slots), WindowKind::Composition);
+    let spec = WindowSpec::new(node.layout.reach, usize::from(node.layout.slots), WindowKind::Composition).for_prefix(prefix);
     let math = Math::from_slice(spec, &node.kernel[header..]).ok_or_else(invalid_state)?;
     let start = node.count.checked_sub(math.len).ok_or_else(invalid_state)?;
-    if math.len > spec.period || node.positions.len() != node.count { return Err(invalid_state()); }
+    if math.len > spec.extent || node.positions.len() != node.count { return Err(invalid_state()); }
     Ok((spec, width, start))
 }
 
@@ -354,6 +496,12 @@ pub fn write_ring_state(snapshot: RingSnapshot<'_>, nodes: Range<usize>, words: 
     if nodes.is_empty() || nodes.end > snapshot.len() { return Err(invalid_state()); }
     let first = snapshot.node(nodes.start).ok_or_else(invalid_state)?;
     let binding = first.kernel.get(..BINDING).ok_or_else(invalid_state)?;
+    if binding[4] == 14.0 && read_integer(&binding[6..8]) == Some(DirectionalLine::Adxr.tag()) {
+        if nodes.len() != 2 || binding[0].to_bits() != SCHEMA.to_bits() { return Err(invalid_state()); }
+        let period = read_integer(&binding[8..10]).filter(|&period| period != 0).ok_or_else(invalid_state)?;
+        let lag = snapshot.node(nodes.start + 1).ok_or_else(invalid_state)?;
+        return Direction::snapshot_rating(first, lag, period, words);
+    }
     let count = match binding[4] {
         7.0 => 2,
         8.0 => {
@@ -370,16 +518,22 @@ pub fn write_ring_state(snapshot: RingSnapshot<'_>, nodes: Range<usize>, words: 
         15.0 => 2 + usize::from(read_integer(&binding[10..12]).ok_or_else(invalid_state)? != 0),
         24.0 => 2 + usize::from(read_integer(&binding[12..14]).ok_or_else(invalid_state)? != 0),
         25.0 => 4,
-        35.0 | 39.0 => 2,
+        35.0 | 39.0 | 46.0 | 53.0 => 2,
         _ => 1,
     };
-    let local = if matches!(binding[4], 12.0 | 13.0 | 15.0 | 24.0 | 25.0 | 29.0 | 33.0 | 35.0 | 39.0) { LOCAL } else { 0 };
+    let local = if matches!(binding[4], 12.0 | 13.0 | 15.0 | 24.0 | 25.0 | 29.0 | 33.0 | 35.0 | 39.0 | 46.0) { LOCAL } else { 0 };
     if count != nodes.len() { return Err(invalid_state()); }
+    let cursor = IndicatorCursor::read(first.kernel.get(BINDING..HEADER).ok_or_else(invalid_state)?)
+        .ok_or_else(invalid_state)?;
+    let prefix = if binding[4] == 8.0 { usize::MAX } else { cursor.range().len() };
+    let scalar_window = (binding[4] == 13.0 && read_integer(&binding[8..10]) == Some(1))
+        .then(|| usize::from(read_integer(&binding[10..12]).is_some_and(|period| period != 0)));
     let mut expected = 0usize;
     for (i, index) in nodes.clone().enumerate() {
         let node = snapshot.node(index).ok_or_else(invalid_state)?;
         let header = local + if i == 0 { HEADER } else { 0 };
-        if node.kernel.len() != node.layout.kernel_words
+        let kernel_width = if scalar_window == Some(i) { header + SUMMARY } else { node.layout.kernel_words };
+        if (node.kernel.len() != node.layout.kernel_words && node.kernel.len() != kernel_width)
             || (i == 0 && (node.kernel.len() < HEADER || node.kernel[0].to_bits() != SCHEMA.to_bits()))
         {
             return Err(invalid_state());
@@ -388,7 +542,7 @@ pub fn write_ring_state(snapshot: RingSnapshot<'_>, nodes: Range<usize>, words: 
             if node.count != 0 || node.layout.reach != 0 { return Err(invalid_state()); }
             node.kernel.len()
         } else {
-            let (spec, width, start) = snapshot_window(&node, header)?;
+            let (spec, width, start) = snapshot_window(&node, header, prefix, scalar_window == Some(i))?;
             for j in start..node.count {
                 borrowed_sample(&node.tails, node.positions, j, spec.slots).ok_or_else(invalid_state)?;
             }
@@ -401,12 +555,14 @@ pub fn write_ring_state(snapshot: RingSnapshot<'_>, nodes: Range<usize>, words: 
     for (i, index) in nodes.enumerate() {
         let node = snapshot.node(index).expect("validated ring node");
         let header = local + if i == 0 { HEADER } else { 0 };
-        let (kernel, tail) = remaining.split_at_mut(node.kernel.len());
-        kernel.copy_from_slice(node.kernel);
+        let scalar_extrema = scalar_window == Some(i);
+        let kernel_width = if scalar_extrema { header + SUMMARY } else { node.kernel.len() };
+        let (kernel, tail) = remaining.split_at_mut(kernel_width);
+        kernel.copy_from_slice(&node.kernel[..kernel_width]);
         remaining = if node.layout.slots == 0 {
             tail
         } else {
-            let (spec, _, start) = snapshot_window(&node, header).expect("validated window");
+            let (spec, _, start) = snapshot_window(&node, header, prefix, scalar_extrema).expect("validated window");
             let payload_width = spec.word_len(None).expect("validated width") - SUMMARY;
             let (payload, tail) = tail.split_at_mut(payload_width);
             write_payload(spec, |i| {
@@ -416,4 +572,42 @@ pub fn write_ring_state(snapshot: RingSnapshot<'_>, nodes: Range<usize>, words: 
         };
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raw::indicators::RecursivePpo;
+    use volas_core::{Column, MaterializationPlan, MemoryBudget};
+
+    #[test]
+    fn ppo_kama_open_and_seed_use_the_reachable_physical_prefix() {
+        let codec = IndicatorCodec::new(
+            IndicatorKernel::RecursivePpo(RecursivePpo::new(100_000_000, 5, 6).unwrap()),
+            Default::default(),
+        ).unwrap();
+        let mut plan = MaterializationPlan::new("compact PPO KAMA state", 11);
+        let slot = plan.push_workspace(0, 64 * 1024);
+        let mut storage = plan.admit(&mut MemoryBudget::host_default()).unwrap();
+        let workspace = storage.workspace(slot).unwrap();
+        storage.finish();
+
+        let prices = Column::f64((0..10).map(|row| 100.0 + row as f64).collect());
+        let pass = codec.capture_pass(&[&prices], 40, 0..10, &[], &workspace).unwrap();
+        assert_eq!(pass.values.null_count(), 10);
+        assert_eq!(pass.after.len(), codec.state_words_for_prefix(10).unwrap());
+        assert!(codec.peak_state_bytes_for_prefix(11).unwrap() < 64 * 1024);
+
+        let mut layouts = [RingLayout::default(); 2];
+        codec.ring_layouts_for_prefix(11, &mut layouts).unwrap();
+        assert_eq!(layouts.map(|layout| layout.reach), [6, 11]);
+        let mut seeds = [RingSeed::default(); 2];
+        codec.seed_ring(&pass.after, &mut seeds).unwrap();
+        assert_eq!(seeds[0].positions, &[44.0, 45.0, 46.0, 47.0, 48.0, 49.0]);
+        assert_eq!(seeds[1].positions, &[40.0, 41.0, 42.0, 43.0, 44.0, 45.0, 46.0, 47.0, 48.0, 49.0]);
+
+        let mut state = codec.restore(&pass.after, &workspace).unwrap();
+        assert_eq!(codec.advance_row(&mut state, 50, &[Some(110.0)], codec.clock(), &workspace).unwrap(), None);
+        assert_eq!(state.word_len(), codec.state_words_for_prefix(11).unwrap());
+    }
 }

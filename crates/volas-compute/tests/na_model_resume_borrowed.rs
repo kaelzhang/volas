@@ -3,7 +3,7 @@ use std::sync::Arc;
 use volas_compute::pass::KernelPass;
 use volas_compute::raw::indicators::{MaStage, RecursivePpo, SmoothingCodec, VolatilityCodec};
 use volas_compute::resume::{IndicatorCodec, IndicatorKernel, IndicatorState, write_ring_state};
-use volas_core::dataframe::{CachePublication, History, Reach, RingLayout, RingSeed, RingSnapshot, StateBuffer};
+use volas_core::dataframe::{CachePublication, CacheStates, History, Reach, RingLayout, RingSeed, RingSnapshot, StateBuffer};
 use volas_core::materialization::AdmittedWorkspace;
 use volas_core::{
     Clock, Column, DType, DataFrame, IndicatorOptions, MaterializationPlan, MemoryBudget,
@@ -22,7 +22,7 @@ fn workspace(bytes: u128) -> AdmittedWorkspace {
 }
 
 fn state_words(codec: &IndicatorCodec, state: &IndicatorState) -> Vec<f64> {
-    let mut words = vec![0.0; codec.max_state_words().unwrap()];
+    let mut words = vec![0.0; state.word_len()];
     codec.write_words(state, &mut words).unwrap();
     words
 }
@@ -89,7 +89,7 @@ fn borrowed_words_match_owned_seed_gap_and_poison_and_preserve_rejected_candidat
 }
 
 #[test]
-fn borrowed_volatility_checks_first_close_and_admits_seed_scratch_before_writing() {
+fn borrowed_volatility_skips_incomplete_bars_and_admits_seed_scratch_before_writing() {
     let storage = workspace(1 << 20);
     let thin = workspace(1);
     let options = IndicatorOptions { recursive_clock: Clock::Positions, nan_policy: NanPolicy::Raise,
@@ -105,7 +105,7 @@ fn borrowed_volatility_checks_first_close_and_admits_seed_scratch_before_writing
         (103, [Some(f64::NAN), None, Some(4.0)]),
         (105, [Some(9.0), Some(6.0), Some(8.0)]),
     ] {
-        if row == 102 {
+        if row == 105 {
             let untouched = candidate.clone();
             assert!(matches!(
                 codec.advance_words(&current, &mut candidate, row, &bar, Clock::Positions, &thin),
@@ -150,11 +150,12 @@ fn encode(snapshot: RingSnapshot<'_>, words: &mut [f64]) {
     write_ring_state(snapshot, 0..count, words).unwrap();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step(frame: &mut DataFrame, workspace: &AdmittedWorkspace, codec: &IndicatorCodec,
     layouts: &[RingLayout], row: usize, values: &[Option<f64>], clock: Clock, reject: bool,
 ) -> Result<Option<Scalar>> {
     frame.advance_computed_in(CACHE, workspace, |df, session| {
-        let value = session.step_ring_words_in(df, layouts, codec.max_state_words()?,
+        let value = session.step_ring_words_in(df, layouts, codec.ring_state_words()?,
             |words, seeds| codec.seed_ring(words, seeds).ok(), encode,
             |_, ring, storage, resident| {
                 let next = codec.advance_ring(ring, 0, row, values, clock, storage.unwrap(), resident)?;
@@ -163,6 +164,28 @@ fn step(frame: &mut DataFrame, workspace: &AdmittedWorkspace, codec: &IndicatorC
         assert!(value.is_some(), "cache step must publish NA or a value");
         if reject { Err(VolasError::Value("refused candidate".into())) } else { Ok(()) }
     })
+}
+
+fn publish_compact(
+    frame: &mut DataFrame, options: IndicatorOptions, codec: &IndicatorCodec, storage: &AdmittedWorkspace,
+    row: usize, slots: &[Scalar], previous: &[f64],
+) -> Result<Option<Scalar>> {
+    let mut compact = codec.restore(previous, storage)?;
+    let absolute = compact.cursor().next_row;
+    let value = codec.advance_scalar_row(&mut compact, absolute, slots, codec.clock(), storage)?;
+    let next = state_words(codec, &compact);
+    assert!(next.len() <= codec.state_words_for_prefix(row + 1).unwrap());
+    let tail = match value {
+        Some(value) => Column::f64(vec![value]),
+        None => Column::f64_with(vec![0.0], volas_core::Validity::from_valid_iter(1, [false])?)?,
+    };
+    let binding = frame.checkpoint_binding(Arc::from("average(price)"), options, frame.origin(), frame.origin() + row + 1)?;
+    frame.publish_computed(CACHE, CachePublication::Rows {
+        from: row, tail: &tail, continues: true,
+        states: CacheStates::Words([Some(next), Some(previous.to_vec())]),
+        anchors: Vec::new(), pending: None, source_binding: Some(binding),
+    })?;
+    tail.numeric_scalar_at(0).map(Some)
 }
 
 fn assert_scalar(got: Result<Option<Scalar>>, expected: Option<f64>) {
@@ -304,7 +327,7 @@ fn borrowed_extrema_stage_only_edited_words_and_retry_from_committed_endpoints()
                 advance()
             };
             let oldest = row + 1 - period;
-            let expected = Some(if returns_index { oldest as f64 } else { value_at(oldest) });
+            let expected = Some(if returns_index { oldest as f64 } else { value_at(oldest) + 0.0 });
             assert_scalar(result, expected);
             assert_value(codec.advance_row(&mut owned, row, &values, clock, &storage).unwrap(), expected);
             assert_words(&endpoints(&frame)[0], &state_words(&codec, &owned));
@@ -385,6 +408,92 @@ fn position_jump_and_exact_weighted_recovery_touch_a_bounded_number_of_ring_word
         }
         assert_value(codec.advance_row(&mut restored, restart + period - 1, &values, clock, &storage).unwrap(),
             Some(f64::MAX));
+    }
+}
+
+#[test]
+fn directional_rating_borrows_its_lag_with_bounded_traffic_and_keeps_both_snapshots() {
+    use volas_compute::raw::indicators::DirectionalLine;
+    use volas_core::Validity;
+
+    let storage = workspace(1 << 22);
+    for clock in [Clock::Positions, Clock::Observations] {
+        let options = IndicatorOptions { recursive_clock: clock, window_clock: clock, nan_policy: NanPolicy::Raise };
+        for (period, origin, end, start, gap) in [
+            (1, 0, 8, 3, Some(5)),
+            (3, 71, 70, 1, None),
+            (257, 0, 776, 771, Some(773)),
+        ] {
+            let codec = IndicatorCodec::new(IndicatorKernel::Directional { line: DirectionalLine::Adxr, period }, options).unwrap();
+            let prices: Vec<_> = (0..end).map(|row| 8.0 + ((row * 7) % 13) as f64).collect();
+            let high = Column::f64(prices.iter().map(|v| v + 1.0).collect());
+            let low = Column::f64(prices.iter().map(|v| v - 1.0).collect());
+            let close = Column::f64_with(prices.clone(), Validity::from_valid_iter(end, (0..end).map(|row| Some(row) != gap)).unwrap()).unwrap();
+            let inputs = [&high, &low, &close];
+            let column = codec.column(&inputs, origin, &mut MemoryBudget::host_default()).unwrap();
+            let full = codec.capture_pass(&inputs, origin, 0..end, &[], &storage).unwrap();
+            let pass = codec.capture_pass(&inputs, origin, 0..start, &[], &storage).unwrap();
+            for row in 0..start {
+                let expected = full.values.is_valid(row).then(|| full.values.get_f64(row));
+                assert_value(pass.values.is_valid(row).then(|| pass.values.get_f64(row)), expected);
+                assert_value(column.is_valid(row).then(|| column.get_f64(row)), expected);
+            }
+            let empty = state_words(&codec, &codec.start(origin, &storage).unwrap());
+            assert_eq!(codec.inspect_words(empty.len(), |i| empty[i]).unwrap().next_row, origin);
+            let mut owned = codec.restore(&pass.after, &storage).unwrap();
+            let mut frame = install(&Column::f64(prices[..start].to_vec()), options, pass);
+            let layout = layouts(&codec);
+            let mut previous = state_words(&codec, &owned);
+            #[cfg(debug_assertions)]
+            let mut opened = false;
+            for (row, &price) in prices.iter().enumerate().skip(start) {
+                let values = inputs.map(|input| input.is_valid(row).then(|| input.get_f64(row)));
+                append(&mut frame, price);
+                let expected = codec.advance_row(&mut owned, origin + row, &values, clock, &storage).unwrap();
+                let ready = previous.len() == codec.ring_state_words().unwrap();
+                let advance = || {
+                    if ready {
+                        return step(&mut frame, &storage, &codec, &layout, origin + row, &values, clock, false);
+                    }
+                    let slots = values.map(|value| value.map_or(Scalar::NA(DType::F64), Scalar::F64));
+                    publish_compact(&mut frame, options, &codec, &storage, row, &slots, &previous)
+                };
+                #[cfg(debug_assertions)]
+                let (result, [reads, writes]) = volas_core::dataframe::measure_ring_traffic(advance);
+                #[cfg(not(debug_assertions))]
+                let result = { let mut advance = advance; advance() };
+                assert_scalar(result, expected);
+                assert_value(column.is_valid(row).then(|| column.get_f64(row)), expected);
+                assert_value(full.values.is_valid(row).then(|| full.values.get_f64(row)), expected);
+                #[cfg(debug_assertions)]
+                {
+                    if opened || !ready {
+                        assert!(reads < 100 && writes < 100, "period {period}, row {row}, {reads} reads and {writes} writes");
+                    } else {
+                        let opening = 4 * codec.ring_state_words().unwrap() + 100;
+                        assert!(reads < opening && writes < opening, "opening period {period}, {reads} reads and {writes} writes");
+                    }
+                    opened |= ready;
+                }
+                let continuation = frame.continuation().unwrap();
+                let endpoint = &continuation.computed[0];
+                let current = endpoint.state.as_ref().unwrap().words.to_vec();
+                assert_words(&current, &state_words(&codec, &owned));
+                assert_words(&endpoint.state_before_last.as_ref().unwrap().words.to_vec(), &previous);
+                let strided: Vec<_> = current.iter().flat_map(|word| [*word, f64::NAN]).collect();
+                assert_eq!(codec.inspect_words(current.len(), |i| strided[2 * i]).unwrap().next_row, origin + row + 1);
+                previous = current;
+            }
+            let mut seed = [RingSeed::default(); 2];
+            assert_words(&previous, &full.after);
+            codec.seed_ring(&previous, &mut seed).unwrap();
+            let count = seed[1].positions.len();
+            assert_eq!(count, period);
+            let last = layout[0].kernel_words + 2 + period + count - 1;
+            let mut forged = previous;
+            forged[last] = -1.0;
+            assert!(codec.inspect_words(forged.len(), |i| forged[i]).is_err());
+        }
     }
 }
 
@@ -489,6 +598,10 @@ fn native_slots_defer_true_range_close_and_reject_only_on_use() {
     assert_eq!(codec.advance_scalar_words(&current, &mut candidate, 1, &skipped,
         Clock::Observations, &storage).unwrap(), None);
     let mut restored = codec.restore(&candidate, &storage).unwrap();
+    assert!(matches!(codec.advance_scalar_row(&mut restored, 2, &used, Clock::Observations, &storage),
+        Err(VolasError::Overflow(_))));
+    let mut restored = codec.start(0, &storage).unwrap();
+    assert_eq!(codec.advance_scalar_row(&mut restored, 0, &used, Clock::Observations, &storage).unwrap(), None);
     assert_eq!(codec.advance_scalar_row(&mut restored, 2, &used, Clock::Observations, &storage).unwrap(), Some(4.0));
 }
 
@@ -524,7 +637,11 @@ fn borrowed_pipeline_keeps_native_operand_reads_and_snapshot_layouts() {
                     else if let Some(values) = input.as_i64() { Scalar::I64(values[row]) }
                     else { Scalar::F64(input.get_f64(row)) }
                 }).collect();
-                let result = frame.advance_computed_in(CACHE, &storage, |df, session| {
+                let previous = frame.copy_computed_checkpoint_words(CACHE).unwrap().unwrap();
+                let result = if previous.len() != codec.ring_state_words().unwrap() {
+                    publish_compact(&mut frame, options, &codec, &storage, row, &slots, &previous)
+                } else {
+                    frame.advance_computed_in(CACHE, &storage, |df, session| {
                     session.step_ring_words_in(df, &layout, codec.max_state_words()?,
                         |words, seeds| codec.seed_ring(words, seeds).ok(), encode,
                         |_, ring, storage, resident| {
@@ -533,7 +650,8 @@ fn borrowed_pipeline_keeps_native_operand_reads_and_snapshot_layouts() {
                             Ok(Some(value.map_or(Scalar::NA(DType::F64), Scalar::F64)))
                         })?;
                     Ok(())
-                });
+                    })
+                };
                 assert_scalar(result, full.values.is_valid(row).then(|| full.values.get_f64(row)));
                 let borrowed = frame.copy_computed_checkpoint_words(CACHE).unwrap().unwrap();
                 let owned = codec.capture(inputs, 0, 0..row + 1, &storage).unwrap();
@@ -562,7 +680,10 @@ fn borrowed_lag_only_converts_the_selected_endpoints() {
     for (row, input, expected) in [(1, i64::MAX, None), (2, 3, Some(2.0)), (3, 4, None)] {
         let before = frame.copy_computed_checkpoint_words(CACHE).unwrap().unwrap();
         append(&mut frame, row as f64);
-        let result = frame.advance_computed_in(CACHE, &storage, |df, session| {
+        let result = if before.len() != codec.ring_state_words().unwrap() {
+            publish_compact(&mut frame, options, &codec, &storage, row, &[Scalar::I64(input)], &before)
+        } else {
+            frame.advance_computed_in(CACHE, &storage, |df, session| {
             session.step_ring_words_in(df, &layout, codec.max_state_words()?,
                 |words, seeds| codec.seed_ring(words, seeds).ok(), encode,
                 |_, ring, storage, resident| {
@@ -571,12 +692,69 @@ fn borrowed_lag_only_converts_the_selected_endpoints() {
                     Ok(Some(next.map_or(Scalar::NA(DType::F64), Scalar::F64)))
                 })?;
             Ok(())
-        });
+            })
+        };
         if row == 3 {
             assert!(matches!(result, Err(VolasError::Overflow(_))));
             assert_words(&frame.copy_computed_checkpoint_words(CACHE).unwrap().unwrap(), &before);
         } else {
             assert_scalar(result, expected);
+        }
+    }
+}
+
+#[test]
+fn observation_windows_replay_their_complete_history_after_a_head_cut() {
+    use volas_compute::raw::indicators::{self as raw, Momentum};
+    use volas_core::{Reduction, Validity};
+
+    let storage = workspace(1 << 22);
+    let options = IndicatorOptions::default();
+    let keep = |row| !matches!(row, 2 | 4 | 9 | 10 | 12 | 16 | 21);
+    let rows = 30;
+    let data = [0, 4, -2, 1].map(|offset| (0..rows).map(|i| {
+        6.0 * (20 + offset + (i % 5) as i32 + if offset == 1 { (i % 3) as i32 } else { 0 }) as f64
+    }).collect::<Vec<_>>());
+    let compact = data.each_ref().map(|values| values.iter().copied().enumerate()
+        .filter_map(|(row, value)| keep(row).then_some(value)).collect::<Vec<_>>());
+    let columns = data.clone().map(|values| Column::f64_with(values,
+        Validity::from_valid_iter(rows, (0..rows).map(keep)).unwrap()).unwrap());
+    let [open, high, low, close] = columns.each_ref();
+    let [o, h, l, c] = compact.each_ref().map(Vec::as_slice);
+    let bars = [open, high, low, close];
+    let hlc = [high, low, close];
+    let price = [close];
+    let cases = [
+        (IndicatorKernel::CommodityChannel { period: 4 }, hlc.as_slice(), raw::cci(h, l, c, 4, 0), 3),
+        (IndicatorKernel::RelativeVigor { period: 4, signal: false }, bars.as_slice(), raw::relative_vigor(o, h, l, c, 4, 0), 6),
+        (IndicatorKernel::RelativeVigor { period: 4, signal: true }, bars.as_slice(), raw::relative_vigor_signal(o, h, l, c, 4, 0), 9),
+        (IndicatorKernel::WindowReduction { period: 4, reduction: Reduction::Max }, price.as_slice(), raw::hhv(c, 4), 3),
+        (IndicatorKernel::LaggedMomentum { period: 3, metric: Momentum::Change }, price.as_slice(), raw::change(c, 4), 3),
+    ];
+    for (kernel, inputs, expected, warmup) in cases {
+        let codec = IndicatorCodec::new(kernel, options).unwrap();
+        let layout = layouts(&codec);
+        let cut = 11;
+        let column = codec.column(inputs, 0, &mut MemoryBudget::host_default()).unwrap();
+        let pass = codec.capture_pass(inputs, 0, 0..cut, &[], &storage).unwrap();
+        let mut owned = codec.restore(&pass.after, &storage).unwrap();
+        let mut frame = install(&Column::f64(data[3][..cut].to_vec()), options, pass);
+        let mut observed = 0;
+        for (row, &price) in data[3].iter().enumerate() {
+            let expected = keep(row).then(|| {
+                let i = observed;
+                observed += 1;
+                (i >= warmup).then_some(expected[i])
+            }).flatten();
+            assert_value(column.is_valid(row).then(|| column.get_f64(row)), expected);
+            if row < cut { continue; }
+            append(&mut frame, price);
+            let values = inputs.iter().map(|input| input.is_valid(row).then(|| input.get_f64(row))).collect::<Vec<_>>();
+            let actual = codec.advance_row(&mut owned, row, &values, Clock::Observations, &storage).unwrap();
+            assert_value(actual, expected);
+            assert_scalar(step(&mut frame, &storage, &codec, &layout, row, &values, Clock::Observations, false), expected);
+            let words = frame.copy_computed_checkpoint_words(CACHE).unwrap().unwrap();
+            assert_words(&words, &state_words(&codec, &owned));
         }
     }
 }

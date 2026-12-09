@@ -29,8 +29,9 @@ fn winning_numeric_cells_are_not_reparsed() {
     let ints = frame.column("integer").unwrap();
     assert!(!ints.is_valid(0));
     assert_eq!(&ints.as_i64().unwrap()[1..], &[i64::MIN, 7, 0]);
-    let floats = frame.column("promoted").unwrap().as_f64().unwrap();
+    let promoted = frame.column("promoted").unwrap();
+    let floats = promoted.as_f64().unwrap();
     assert_eq!(floats[0].to_bits(), (-0.0_f64).to_bits());
-    assert!(floats[1].is_nan());
+    assert!(!promoted.is_valid(1));
     assert_eq!(&floats[2..], &[1000.0, 18_446_744_073_709_551_616.0]);
 }

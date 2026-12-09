@@ -2,16 +2,17 @@
 //! Recursive warm-up uses the same bounded continuation model as seeded history.
 //! A raw checkpoint retains typed inputs for lines without a state codec.
 
-use std::collections::HashSet;
-use std::fmt::Write;
-use std::sync::Arc;
-use volas_core::{Checkpoint, CheckpointBinding, Column, DataFrame, DType, IndicatorOptions, Result, StateWords, VolasError};
-use crate::types::{Ast, BoundNode, Node};
+use volas_core::{Checkpoint, CheckpointBinding, Column, DataFrame, IndicatorOptions, Result, StateWords, VolasError};
+use crate::types::Ast;
 use super::anchor_plan::AnchorPlan;
 use super::plan::{AdmittedDirective, AnchorSchedule, DirectiveExecPlan, ExecMode};
 use crate::operands::Frame;
-#[cfg(test)]
-use volas_core::MemoryBudget;
+
+mod binding;
+
+use binding::{all_columns, binding_for_key};
+pub use binding::{checkpoint_key, checkpoint_raw_columns, inputs_present, validate_checkpoint_record};
+pub(crate) use binding::{applicable, key_for, source_binding};
 
 /// Propagate schema, policy and allocation errors through checkpoint replay.
 #[inline]
@@ -27,169 +28,54 @@ fn supported(node: &Ast) -> bool {
     !matches!(node.continuation(), crate::types::Continuation::None)
 }
 
-fn all_columns(node: &BoundNode, accepts: &mut impl FnMut(&str) -> bool) -> bool {
-    match node {
-        Node::Data(n) => accepts(n),
-        Node::Name(n) if super::as_command(node).is_none() => accepts(n),
-        Node::Command(_) | Node::Name(_) => {
-            let cmd = super::as_command(node).expect("a bound command or a command name");
-            cmd.args.spec.series.iter().enumerate().all(|(i, default)| {
-                match crate::exec::operand(&cmd.series, i) {
-                    Some(s) => all_columns(s, accepts),
-                    None => accepts(default),
-                }
-            })
-        }
-        Node::Unary { operand, .. } => all_columns(operand, accepts),
-        Node::Binary { left, right, .. } => all_columns(left, accepts) && all_columns(right, accepts),
-        Node::Scalar(_) => true,
-    }
-}
-
-/// Whether the retained schema contains every physical input of the bound directive.
-pub fn inputs_present(node: &Ast, frame: &DataFrame) -> bool {
-    all_columns(node.node(), &mut |name| frame.has_column(name))
-}
-
-/// Identity of a bound directive and its ordered resolved input schema.
-pub fn checkpoint_key(node: &Ast, source_dtype: impl Fn(&str) -> Option<DType>) -> Result<Arc<str>> {
-    fn field(key: &mut String, value: &str) {
-        write!(key, "{}:", value.len()).expect("writing to a String");
-        key.push_str(value);
-    }
-
-    fn source(key: &mut String, name: &str, dtype: &impl Fn(&str) -> Option<DType>) -> Result<()> {
-        let dtype = dtype(name).ok_or_else(|| VolasError::ColumnNotFound(name.to_owned()))?;
-        field(key, "data");
-        field(key, name);
-        field(key, &dtype.to_string());
-        Ok(())
-    }
-
-    fn inputs(key: &mut String, node: &BoundNode, dtype: &impl Fn(&str) -> Option<DType>) -> Result<()> {
-        let command = |key: &mut String, cmd: &crate::types::Command<crate::types::Bound>| {
-            field(key, "command");
-            field(key, &cmd.name);
-            field(key, cmd.sub.as_deref().unwrap_or_default());
-            field(key, &cmd.args.values.len().to_string());
-            for arg in &cmd.args.values {
-                field(key, &arg.to_token());
-            }
-            field(key, &cmd.args.spec.series.len().to_string());
-            for (slot, role) in cmd.args.spec.series.iter().enumerate() {
-                field(key, role);
-                match crate::exec::operand(&cmd.series, slot) {
-                    Some(operand) => inputs(key, operand, dtype)?,
-                    None => source(key, role, dtype)?,
-                }
-            }
-            Ok(())
-        };
-        match node {
-            Node::Data(name) => source(key, name, dtype),
-            Node::Name(name) => {
-                if dtype(name).is_some() {
-                    source(key, name, dtype)
-                } else if let Ok(cmd) = crate::bind::bind_bare(name) {
-                    command(key, &cmd)
-                } else {
-                    source(key, name, dtype)
-                }
-            }
-            Node::Command(cmd) => command(key, cmd),
-            Node::Scalar(number) => {
-                field(key, "literal");
-                field(key, if matches!(number, crate::types::Number::Int(_)) { "int" } else { "float" });
-                field(key, &number.token());
-                Ok(())
-            }
-            Node::Unary { op, operand } => {
-                field(key, match op { crate::types::UnaryOp::Not => "not", crate::types::UnaryOp::Neg => "neg" });
-                inputs(key, operand, dtype)
-            }
-            Node::Binary { left, op, right } => {
-                field(key, op.token());
-                inputs(key, left, dtype)?;
-                inputs(key, right, dtype)
-            }
-        }
-    }
-
-    let mut key = String::new();
-    field(&mut key, &crate::stringify(node));
-    inputs(&mut key, node.node(), &source_dtype)?;
-    Ok(key.into())
-}
-
-pub(crate) fn key_for(frame: &DataFrame, node: &Ast) -> Result<Arc<str>> {
-    checkpoint_key(node, |name| {
-        (!frame.is_computed(name)).then(|| frame.column(name).ok().map(Column::dtype)).flatten()
+pub(crate) fn raw_boundary_schema_changed(frame: &DataFrame, point: &Checkpoint) -> bool {
+    point.at < frame.origin() && point.raw.iter().any(|(name, source)| {
+        frame.column(name).is_ok_and(|column| column.dtype() != source.dtype())
     })
 }
 
-pub(crate) fn source_binding(
-    frame: Frame<'_>, node: &Ast, since: usize, end: usize,
-) -> Result<CheckpointBinding> {
-    let end = frame.origin().checked_add(end)
-        .ok_or_else(|| VolasError::Value("checkpoint end is out of range".into()))?;
-    frame.proof().checkpoint_binding(key_for(frame.data(), node)?, frame.options(), since, end)
-}
-
-pub(crate) fn applicable(
+/// Rebind a proven raw boundary preceding the held rows. Ordinary replay
+/// requires a checkpoint already bound to the current schema.
+pub(crate) fn widen_raw_boundary(
     frame: Frame<'_>, node: &Ast, since: usize, point: &Checkpoint,
-) -> Result<bool> {
-    if !frame.proof().proves_checkpoint(point.binding()) {
-        return Ok(false);
-    }
-    let key = key_for(frame.data(), node)?;
-    Ok(validate_checkpoint_record(node, &key, frame.options(), since, point).is_ok())
-}
-
-pub fn validate_checkpoint_record(
-    node: &Ast, key: &str, options: IndicatorOptions, since: usize, point: &Checkpoint,
-) -> Result<()> {
-    let binding = point.binding();
-    let invalid = || VolasError::Value("invalid directive checkpoint".into());
-    if binding.key.as_ref() != key || binding.options != options || binding.history_start != since
-        || binding.covered.start != since || binding.covered.is_empty()
-        || point.at.checked_add(1) != Some(binding.covered.end)
+) -> Result<Option<Checkpoint>> {
+    let Some((_, next)) = point.raw_span() else { return Ok(None); };
+    let prior = point.binding();
+    if !raw_boundary_schema_changed(frame.proof(), point) || next < frame.origin()
+        || !frame.proof().proves_checkpoint(prior)
     {
-        return Err(invalid());
+        return Ok(None);
     }
-    if let Some(words) = point.state.as_deref() {
-        if point.raw_rows != 0 || !point.raw.is_empty() {
-            return Err(invalid());
+    let key = key_for(frame.proof(), node)?;
+    if key == prior.key { return Ok(None); }
+    validate_checkpoint_record(node, &prior.key, frame.options(), since, point)?;
+
+    let proof = terminal_proof_bytes();
+    let mut raw = frame.alloc(point.raw.len(), "raw checkpoint widening", proof)?;
+    let mut resident = proof + raw.capacity() as u128 * size_of::<(String, Column)>() as u128;
+    for (name, source) in &point.raw {
+        let target = frame.proof().column(name)?.dtype();
+        if Column::history_join_dtype(source.dtype(), target)? != target {
+            return Err(VolasError::DType(format!("cannot widen raw checkpoint column {name:?} to {target}")));
         }
-        return super::state::validate_state_record_by(node, key, options, since, binding, words.len(), |i| words[i]);
+        let mut plan = volas_core::MaterializationPlan::new("raw checkpoint widening", source.len());
+        let cast = source.plan_lossless_cast(target, &mut plan, volas_core::Lifetime::Persistent, 0)?;
+        if let Some(storage) = frame.storage() {
+            storage.check(source.len(), resident + plan.peak_bytes())?;
+        }
+        let mut admitted = plan.admit(&mut volas_core::MemoryBudget::host_default())?;
+        let column = cast.execute(&mut admitted)?;
+        admitted.finish();
+        resident += column.allocated_bytes();
+        let mut bytes = frame.alloc(name.len(), "raw checkpoint input name", resident)?;
+        bytes.extend_from_slice(name.as_bytes());
+        resident += bytes.capacity() as u128;
+        raw.push((String::from_utf8(bytes).expect("copied UTF-8 column name"), column));
     }
-    let mut expected = checkpoint_raw_columns(node).ok_or_else(invalid)?;
-    if point.raw_span() != Some((since, binding.covered.end))
-        || point.raw.len() != expected.len()
-        || !point.raw.iter().all(|(name, col)| col.len() == point.raw_rows && expected.remove(name))
-    {
-        return Err(invalid());
-    }
-    let raw_key = checkpoint_key(node, |name| {
-        point.raw.iter().find(|(input, _)| input == name).map(|(_, column)| column.dtype())
-    }).map_err(|_| invalid())?;
-    if raw_key.as_ref() != key {
-        return Err(invalid());
-    }
-    Ok(())
-}
-
-/// The data column names a raw (unseeded) checkpoint of `node` carries, or `None`
-/// when `node` has no continuation and therefore never carries a checkpoint.
-pub fn checkpoint_raw_columns(node: &Ast) -> Option<HashSet<String>> {
-    if !supported(node) {
-        return None;
-    }
-    let mut seen = HashSet::new();
-    all_columns(node.node(), &mut |name| {
-        seen.insert(name.to_owned());
-        true
-    });
-    Some(seen)
+    let binding = frame.proof().checkpoint_binding(key.clone(), frame.options(), since, next)?;
+    let boundary = Checkpoint::with_raw(binding, raw)?;
+    validate_checkpoint_record(node, &key, frame.options(), since, &boundary)?;
+    Ok(Some(boundary))
 }
 
 pub fn capture(df: &DataFrame, node: &Ast, end: usize, options: IndicatorOptions) -> Result<Option<Checkpoint>> {
@@ -218,24 +104,55 @@ pub fn checkpoint_cached(df: &DataFrame, name: &str) -> Result<Option<Checkpoint
     let Some(words) = df.copy_computed_checkpoint_words(name)? else { return Ok(None); };
     super::state::validate_state_record_by(node, &binding.key, binding.options, binding.history_start,
         binding, words.len(), |i| words[i])?;
-    Checkpoint::with_state(binding.clone(), freeze(Frame::from(df), words)?).map(Some)
+    let frame = Frame::from(df).with_resident(Checkpoint::binding_storage_for_batch(1));
+    Checkpoint::with_state(binding.clone(), freeze(frame, words)?).map(Some)
 }
 
 pub(crate) fn checkpoint_in(df: Frame<'_>, node: &Ast, state: Option<Vec<f64>>, end: usize, whole: bool) -> Result<Option<Checkpoint>> {
-    checkpoint_since(df, node, state, end, whole, df.origin())
+    checkpoint_since(df, node, state, end, whole, df.origin(), None)
 }
 
 pub(crate) fn checkpoint_since(
     df: Frame<'_>, node: &Ast, state: Option<Vec<f64>>, end: usize, whole: bool, since: usize,
+    keep_from: Option<usize>,
 ) -> Result<Option<Checkpoint>> {
-    if !supported(node) || end > df.height() { return Ok(None); }
+    let frame = df.with_resident(Checkpoint::binding_storage_for_batch(1));
+    let state = match (state, keep_from) {
+        (Some(words), Some(keep)) if end <= frame.height() => {
+            Some(super::mavp::seal_record(frame, node, &words, end, keep)?.unwrap_or(words))
+        }
+        (state, _) => state,
+    };
+    seal_checkpoint(frame, node, state, end, whole, since)
+}
+
+pub(crate) fn retain_checkpoint(
+    frame: Frame<'_>, node: &Ast, point: Checkpoint, keep_from: usize,
+) -> Result<Checkpoint> {
+    Ok(seal_retained_checkpoint(frame, node, &point, keep_from)?.unwrap_or(point))
+}
+
+pub(crate) fn seal_retained_checkpoint(
+    frame: Frame<'_>, node: &Ast, point: &Checkpoint, keep_from: usize,
+) -> Result<Option<Checkpoint>> {
+    let Some(words) = point.state.as_deref() else { return Ok(None); };
+    let Some(end) = point.binding().covered.end.checked_sub(frame.origin()) else { return Ok(None); };
+    let Some(sealed) = super::mavp::seal_record(frame, node, words, end, keep_from)? else { return Ok(None); };
+    let frame = frame.with_resident(checkpoint_bytes(point));
+    Checkpoint::with_state(point.binding().clone(), freeze(frame, sealed)?).map(Some)
+}
+
+fn seal_checkpoint(
+    df: Frame<'_>, node: &Ast, state: Option<Vec<f64>>, end: usize, whole: bool, since: usize,
+) -> Result<Option<Checkpoint>> {
+    if !supported(node) || end == 0 || end > df.height() { return Ok(None); }
     if let Some(state) = state {
         let binding = source_binding(df, node, since, end)?;
         super::state::validate_state_record_by(node, &binding.key, df.options(), since, &binding,
             state.len(), |i| state[i])?;
         return Checkpoint::with_state(binding, freeze(df, state)?).map(Some);
     }
-    if !whole || end == 0 || since != df.origin() { return Ok(None); }
+    if !whole || since != df.origin() { return Ok(None); }
     let mut raw: Vec<(String, Column)> = Vec::new();
     let mut resident = 0;
     let mut save = |name: &str| -> Result<()> {
@@ -256,18 +173,27 @@ pub(crate) fn checkpoint_since(
         result.is_ok()
     });
     continued!(propagate_memory(result)?);
+    let bytes = resident + raw.capacity() as u128 * size_of::<(String, Column)>() as u128;
+    if let Some(storage) = df.storage() {
+        storage.check(end, bytes)?;
+    } else {
+        volas_core::admit_bytes(end, df.resident().saturating_add(bytes), "raw checkpoint")?;
+    }
     Checkpoint::with_raw(source_binding(df, node, since, end)?, raw).map(Some)
 }
 
 pub(crate) fn freeze(frame: Frame<'_>, words: Vec<f64>) -> Result<StateWords> {
+    let compact = if words.capacity() > words.len() { words.len() as u128 * 8 } else { 0 };
+    let bytes = words.capacity() as u128 * 8 + compact + StateWords::OWNED_HEADER_BYTES;
     if let Some(workspace) = frame.storage() {
-        let compact = if words.capacity() > words.len() { words.len() as u128 * 8 } else { 0 };
-        workspace.check(words.len(), words.capacity() as u128 * 8 + compact + StateWords::OWNED_HEADER_BYTES)?;
+        workspace.check(words.len(), bytes)?;
+    } else {
+        volas_core::admit_bytes(words.len(), frame.resident().saturating_add(bytes), "checkpoint state")?;
     }
     words.try_into()
 }
 
-fn slice_column(frame: Frame<'_>, column: &Column, start: usize, end: usize) -> Result<Column> {
+pub(crate) fn slice_column(frame: Frame<'_>, column: &Column, start: usize, end: usize) -> Result<Column> {
     if let Some(workspace) = frame.storage() {
         workspace.check(end - start, column.slice_bytes(start, end))?;
     }
@@ -292,28 +218,39 @@ pub(crate) fn clone_checkpoint(frame: Frame<'_>, point: &Checkpoint) -> Result<C
 pub fn checkpoints(df: &DataFrame, node: &Ast, states: Vec<(usize, volas_core::StateWords)>, options: IndicatorOptions) -> Vec<Checkpoint> {
     let Ok(node) = crate::bind::bind_for_execution(df, node) else { return Vec::new(); };
     checkpoint_words(Frame::from(df).with_options(options), &node, states)
+        .map(|record| record.and_then(|(binding, state)| Checkpoint::with_state(binding, state)))
         .filter_map(Result::ok).collect()
 }
 
-pub(super) fn publish_checkpoints(df: Frame<'_>, node: &Ast, states: Vec<(usize, volas_core::StateWords)>) -> Result<Vec<Checkpoint>> {
-    let live = states.capacity() as u128 * size_of::<(usize, StateWords)>() as u128
-        + states.iter().map(|(_, words)| size_of_val(&**words) as u128).sum::<u128>();
-    let mut points = df.alloc(states.len(), "checkpoint anchors", live)?;
-    for point in checkpoint_words(df, node, states) {
-        points.push(point?);
-    }
-    Ok(points)
+pub(super) fn publish_checkpoints(df: Frame<'_>, node: &Ast, states: super::state::FramedBatch) -> Result<(Vec<Checkpoint>, u128)> {
+    let count = if supported(node) {
+        states.iter().filter(|(end, _)| valid_checkpoint_end(df, *end)).count()
+    } else { 0 };
+    if count == 0 { return Ok((Vec::new(), 0)); }
+    let proof = Checkpoint::binding_storage_for_batch(count);
+    let output = df.alloc(count, "checkpoint anchors", states.allocated_bytes() + proof)?;
+    let word_bytes = states.word_bytes;
+    let points = Checkpoint::with_state_batch(output, count, checkpoint_words(df, node, states.into_records()))?;
+    let retained = word_bytes + Checkpoint::binding_storage_for_points(&points)
+        + points.capacity() as u128 * size_of::<Checkpoint>() as u128;
+    Ok((points, retained))
+}
+
+fn valid_checkpoint_end(df: Frame<'_>, end: usize) -> bool {
+    end > 0 && end <= df.height()
 }
 
 fn checkpoint_words<'a>(
-    df: Frame<'a>, node: &'a Ast, states: Vec<(usize, volas_core::StateWords)>,
-) -> impl Iterator<Item = Result<Checkpoint>> + 'a {
-    let (supported, height) = (supported(node), df.height());
-    states.into_iter().filter(move |(end, _)| supported && *end > 0 && *end <= height).map(move |(end, state)| {
-        let binding = source_binding(df, node, df.origin(), end)?;
+    df: Frame<'a>, node: &'a Ast,
+    states: impl IntoIterator<Item = (usize, StateWords), IntoIter: 'a>,
+) -> impl Iterator<Item = Result<(CheckpointBinding, StateWords)>> + 'a {
+    let supported = supported(node);
+    let mut key = None;
+    states.into_iter().filter(move |(end, _)| supported && valid_checkpoint_end(df, *end)).map(move |(end, state)| {
+        let binding = binding_for_key(df, df.origin(), end, || key.get_or_insert_with(|| key_for(df.data(), node)).clone())?;
         super::state::validate_state_record_by(node, &binding.key, df.options(), df.origin(), &binding,
             state.len(), |i| state[i])?;
-        Checkpoint::with_state(binding, state)
+        Ok((binding, state))
     })
 }
 
@@ -321,7 +258,11 @@ fn checkpoint_words<'a>(
 /// `since` is the absolute first row of the directive's history.
 pub fn replay(df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize, since: usize) -> Result<Option<(Column, Checkpoint)>> {
     let node = crate::bind::bind_for_execution(df, node)?;
-    replay_in(Frame::from(df).with_options(cp.binding().options), &node, cp, end, since)
+    let frame = Frame::from(df).with_options(cp.binding().options);
+    let (values, point) = continued!(replay_in(frame, &node, cp, end, since)?);
+    let frame = frame.with_resident(values.allocated_bytes() + checkpoint_bytes(cp));
+    let point = retain_checkpoint(frame, &node, point, frame.origin() + end)?;
+    Ok(Some((values, point)))
 }
 
 pub(crate) fn replay_in(df: Frame<'_>, node: &Ast, cp: &Checkpoint, end: usize, since: usize) -> Result<Option<(Column, Checkpoint)>> {
@@ -336,13 +277,17 @@ pub fn replay_live(df: &DataFrame, node: &Ast, cp: &Checkpoint, end: usize, sinc
     let node = crate::bind::bind_for_execution(df, node)?;
     let frame = Frame::from(df).with_options(cp.binding().options);
     let (values, after, before) = continued!(replay_live_in(frame, &node, cp, end, since)?);
-    let (after, before) = super::states::freeze_endpoints(frame.with_resident(values.storage_bytes()), after, before)?;
+    let frame = frame.with_resident(values.storage_bytes() + checkpoint_bytes(cp));
+    let (after, before) = super::mavp::seal_endpoints(frame, &node, end, after, before)?;
+    let (after, before) = super::states::freeze_endpoints(frame, after, before)?;
     Ok(Some((values, after, before)))
 }
 
+type LiveReplay = (Column, Option<Vec<f64>>, Option<Vec<f64>>);
+
 pub(crate) fn replay_live_in(
     df: Frame<'_>, node: &Ast, cp: &Checkpoint, end: usize, since: usize,
-) -> Result<Option<(Column, Option<Vec<f64>>, Option<Vec<f64>>)>> {
+) -> Result<Option<LiveReplay>> {
     let run = |end, live| -> Result<Option<(Column, Option<Vec<f64>>)>> {
         let Some(replayed) = replay_for(df, node, cp, end, since, super::prefix::Use::Values, live)? else {
             return Ok(None);
@@ -368,6 +313,7 @@ enum RawMarks {
     None,
     Pending(Option<usize>),
     Periodic { at: usize, last_row: usize },
+    Rebind(Option<usize>),
 }
 
 struct RawInputs {
@@ -403,7 +349,7 @@ fn join_raw(df: Frame<'_>, node: &Ast, cp: &Checkpoint, end: usize, marks: RawMa
     let mode = ExecMode::RawReplay { raw_rows: held };
     let prepare = |capture| DirectiveExecPlan::prepare(Some(df), node, total, mode, capture, joined_bytes);
     let pending = match marks {
-        RawMarks::Pending(at) => at
+        RawMarks::Pending(at) | RawMarks::Rebind(at) => at
             .and_then(|at| at.checked_add(1)?.checked_sub(raw_start))
             .filter(|&end| end > held && end <= total),
         _ => None,
@@ -416,9 +362,13 @@ fn join_raw(df: Frame<'_>, node: &Ast, cp: &Checkpoint, end: usize, marks: RawMa
             let (ends, capture) = schedule.range(node, raw_start, raw_start, next, stop, false);
             prepare(capture).admit_replay(df, Some(ends))?
         }
+        RawMarks::Rebind(_) => {
+            let (ends, capture) = AnchorSchedule::new(node).range(node, raw_start, raw_start, next, total, false);
+            prepare(capture).admit_replay(df, Some(ends))?
+        }
         _ => {
             let mark = pending.filter(|&end| end + 1 < total);
-            let capture = AnchorPlan::for_marks(node, mark.as_slice());
+            let capture = AnchorPlan::for_marks(node, mark.as_slice(), df.options());
             prepare(capture).admit_replay(df, Some(mark.into_iter()))?
         }
     };
@@ -450,6 +400,12 @@ fn join_raw(df: Frame<'_>, node: &Ast, cp: &Checkpoint, end: usize, marks: RawMa
 /// Values, terminal states, and optional pending checkpoint from a raw warm-up replay.
 pub type RawReplay = (Column, Option<Vec<f64>>, Option<Vec<f64>>, Option<Checkpoint>);
 
+pub(crate) struct RawReplayPass {
+    pub replay: RawReplay,
+    pub anchors: Vec<Checkpoint>,
+    pub anchor_bytes: u128,
+}
+
 /// Replay a raw warm-up checkpoint over `df` through its last row in one pass, returning
 /// the rows after the checkpoint, the terminal and penultimate states, and an optional
 /// checkpoint at absolute row `pending`.
@@ -460,23 +416,37 @@ pub fn replay_raw(
     pending: Option<usize>,
 ) -> Result<Option<RawReplay>> {
     let node = crate::bind::bind_for_execution(df, node)?;
-    replay_raw_in(Frame::from(df).with_options(cp.binding().options), &node, cp, pending)
+    replay_raw_in(Frame::from(df).with_options(cp.binding().options), &node, cp, df.height(), pending)
 }
 
-pub(crate) fn replay_raw_in(df: Frame<'_>, node: &Ast, cp: &Checkpoint, pending: Option<usize>) -> Result<Option<RawReplay>> {
+pub(crate) fn replay_raw_in(
+    df: Frame<'_>, node: &Ast, cp: &Checkpoint, end: usize, pending: Option<usize>,
+) -> Result<Option<RawReplay>> {
+    replay_raw_pass(df, node, cp, end, RawMarks::Pending(pending)).map(|result| result.map(|pass| pass.replay))
+}
+
+pub(crate) fn replay_rebound_raw(
+    df: Frame<'_>, node: &Ast, cp: &Checkpoint, end: usize, pending: Option<usize>,
+) -> Result<Option<RawReplayPass>> {
+    replay_raw_pass(df, node, cp, end, RawMarks::Rebind(pending))
+}
+
+fn replay_raw_pass(
+    df: Frame<'_>, node: &Ast, cp: &Checkpoint, end: usize, marks: RawMarks,
+) -> Result<Option<RawReplayPass>> {
     if !supported(node) || cp.state.is_some() { return Ok(None); }
     let Some(RawInputs { frame: joined, held, pending: pending_end, admitted, resident }) =
-        join_raw(df, node, cp, df.height(), RawMarks::Pending(pending), 0)?
+        join_raw(df, node, cp, end, marks, 0)?
     else { return Ok(None); };
     let frame = Frame::from(&joined).with_proof(df.proof()).with_storage(Some(&admitted.storage)).with_resident(resident).with_options(df.options());
+    let periodic = matches!(marks, RawMarks::Rebind(_));
     let Some((values, last, before, snapshots)) =
-        propagate_memory(super::states::execute_planned(frame, node, &admitted.marks, false))?
+        propagate_memory(super::states::execute_planned(frame, node, &admitted.marks, periodic))?
     else { return Ok(None); };
     let kept = if let Some(end) = pending_end {
-        let live = values.storage_bytes()
+        let live = values.allocated_bytes()
             + (last.as_ref().map_or(0, Vec::capacity) as u128 + before.as_ref().map_or(0, Vec::capacity) as u128) * 8
-            + snapshots.capacity() as u128 * size_of::<(usize, volas_core::StateWords)>() as u128
-            + snapshots.iter().map(|(_, words)| size_of_val(&**words) as u128).sum::<u128>();
+            + snapshots.allocated_bytes();
         let frame = frame.with_resident(live);
         let copy = |words: &[f64]| -> Result<Vec<f64>> {
             let mut state = frame.alloc(words.len(), "checkpoint state copy", 0)?;
@@ -490,22 +460,32 @@ pub(crate) fn replay_raw_in(df: Frame<'_>, node: &Ast, cp: &Checkpoint, pending:
         } else {
             match snapshots.iter().find(|(at, _)| *at == end) {
                 Some((_, words)) => Some(copy(words)?),
-                None => super::initial_state::initial_state_in(frame, node, end)?,
+                None => super::prefix::seal(frame, node, end)?,
             }
         };
-        checkpoint_in(frame, node, state, end, true)?
+        let keep = frame.origin() + end - crate::lookback::reach(node).resume;
+        checkpoint_since(frame, node, state, end, true, frame.origin(), Some(keep))?
     } else { None };
-    drop(snapshots);
     let live = replay_values_bytes(&values, last.as_ref(), before.as_ref()) + kept.as_ref().map_or(0, checkpoint_bytes);
-    let tail = slice_column(frame.with_resident(live), &values, held, joined.height())?;
-    Ok(Some((tail, last, before, kept)))
+    let (anchors, anchor_bytes) = if periodic {
+        publish_checkpoints(frame.with_resident(live), node, snapshots)?
+    } else {
+        drop(snapshots);
+        (Vec::new(), 0)
+    };
+    let tail = slice_column(frame.with_resident(live + anchor_bytes), &values, held, joined.height())?;
+    Ok(Some(RawReplayPass { replay: (tail, last, before, kept), anchors, anchor_bytes }))
 }
 
 fn replay_values_bytes(values: &Column, after: Option<&Vec<f64>>, before: Option<&Vec<f64>>) -> u128 {
-    values.storage_bytes() + (after.map_or(0, Vec::capacity) as u128 + before.map_or(0, Vec::capacity) as u128) * 8
+    values.allocated_bytes() + (after.map_or(0, Vec::capacity) as u128 + before.map_or(0, Vec::capacity) as u128) * 8
 }
 
 pub(crate) fn checkpoint_bytes(point: &Checkpoint) -> u128 {
+    checkpoint_payload_bytes(point) + Checkpoint::binding_storage_for_points(std::slice::from_ref(point))
+}
+
+fn checkpoint_payload_bytes(point: &Checkpoint) -> u128 {
     point.state.as_ref().map_or(0, |words| size_of_val(&**words) as u128 + StateWords::OWNED_HEADER_BYTES)
         + point.raw.capacity() as u128 * size_of::<(String, Column)>() as u128
         + point.raw.iter().map(|(name, col)| name.capacity() as u128 + col.allocated_bytes()).sum::<u128>()
@@ -530,17 +510,8 @@ pub(crate) fn replay_raw_anchors(
     let Some((_, after, _, snapshots)) =
         propagate_memory(super::states::execute_planned(frame, node, &admitted.marks, true))?
     else { return Ok(None); };
-    let mut anchors = publish_checkpoints(frame.with_resident(after.as_ref().map_or(0, Vec::capacity) as u128 * 8), node, snapshots)?;
-    let live = anchors_bytes(&anchors, anchors.capacity());
-    let Some(point) = checkpoint_in(frame.with_resident(live), node, after, joined.height(), true)? else { return Ok(None); };
-    if point.at < last_row && schedule.contains(joined.origin(), point.at + 1)
-        && point.state.is_some()
-    {
-        let live = anchors.iter().map(checkpoint_bytes).sum::<u128>() + checkpoint_bytes(&point);
-        frame.reserve(&mut anchors, 1, "checkpoint anchors", live)?;
-        anchors.push(point.clone());
-    }
-    Ok(Some((point, anchors)))
+    let (anchors, retained) = publish_checkpoints(frame.with_resident(after.as_ref().map_or(0, Vec::capacity) as u128 * 8), node, snapshots)?;
+    finish_anchor_replay(frame, node, anchors, retained, after, last_row, schedule)
 }
 
 /// Recover the terminal and optional penultimate states at absolute row `last` from a
@@ -575,26 +546,38 @@ pub(crate) fn replay_anchored_prefix(
     let stop = last_row.min(at + 1).saturating_sub(since);
     let (marks, capture) = schedule.range(node, since, since, since, stop, false);
     let resident = if input.storage().is_some() { 0 } else { bytes };
-    let admitted = DirectiveExecPlan::prepare(Some(input), node, prefix.height(), ExecMode::WithStates, capture, resident)
+    let peak_resident = resident + terminal_proof_bytes();
+    let admitted = DirectiveExecPlan::prepare(Some(input), node, prefix.height(), ExecMode::WithStates, capture, peak_resident)
         .admit_replay(input, Some(marks))?;
     let frame = input.with_storage(Some(&admitted.storage))
         .with_resident(resident + admitted.marks.capacity() as u128 * size_of::<usize>() as u128);
     let (_, after, _, states) = super::states::execute_planned(frame, node, &admitted.marks, true)?;
-    let mut anchors = publish_checkpoints(frame.with_resident(after.as_ref().map_or(0, Vec::capacity) as u128 * 8), node, states)?;
-    let live = anchors.iter().map(checkpoint_bytes).sum::<u128>();
-    let Some(point) = checkpoint_in(frame.with_resident(live + anchors.capacity() as u128 * size_of::<Checkpoint>() as u128),
-        node, after, prefix.height(), true)? else { return Ok(None); };
-    if point.at < last_row && schedule.contains(since, point.at + 1)
-        && point.state.is_some()
-    {
-        frame.reserve(&mut anchors, 1, "checkpoint anchors", live + checkpoint_bytes(&point))?;
+    let (anchors, retained) = publish_checkpoints(frame.with_resident(after.as_ref().map_or(0, Vec::capacity) as u128 * 8), node, states)?;
+    finish_anchor_replay(frame, node, anchors, retained, after, last_row, schedule)
+}
+
+fn finish_anchor_replay(
+    frame: Frame<'_>, node: &Ast, mut anchors: Vec<Checkpoint>, retained: u128, after: Option<Vec<f64>>,
+    last_row: usize, schedule: AnchorSchedule,
+) -> Result<Option<(Checkpoint, Vec<Checkpoint>)>> {
+    let table = anchors.capacity() as u128 * size_of::<Checkpoint>() as u128;
+    let Some(point) = seal_checkpoint(frame.with_resident(retained + terminal_proof_bytes()), node, after,
+        frame.height(), true, frame.origin())? else { return Ok(None); };
+    if point.at < last_row && schedule.contains(frame.origin(), point.at + 1) && point.state.is_some() {
+        frame.reserve(&mut anchors, 1, "checkpoint anchors", retained - table + checkpoint_bytes(&point))?;
         anchors.push(point.clone());
     }
     Ok(Some((point, anchors)))
 }
 
+pub(super) fn terminal_proof_bytes() -> u128 {
+    Checkpoint::binding_storage_for_batch(1)
+}
+
 pub(crate) fn anchors_bytes(anchors: &[Checkpoint], capacity: usize) -> u128 {
-    capacity as u128 * size_of::<Checkpoint>() as u128 + anchors.iter().map(checkpoint_bytes).sum::<u128>()
+    capacity as u128 * size_of::<Checkpoint>() as u128
+        + anchors.iter().map(checkpoint_payload_bytes).sum::<u128>()
+        + Checkpoint::binding_storage_for_points(anchors)
 }
 
 struct Replayed {
@@ -618,10 +601,10 @@ fn replay_for(
         _ => {}
     }
     let for_copy = |input: Frame<'_>, rows, state: &[f64]| {
-        if input.storage().is_some() || prefix == super::prefix::Use::Preserve {
-            return Ok(input.storage());
+        if let Some(storage) = input.storage() {
+            return Ok(Some(storage));
         }
-        DirectiveExecPlan::resume_storage_for(input, node, rows, state, live_bytes).map(Some)
+        DirectiveExecPlan::resume_storage_for(input, node, rows, end - first, state, live_bytes).map(Some)
     };
     if first == end {
         // no rows: no values, of the dtype the directive's own rows have
@@ -640,6 +623,7 @@ fn replay_for(
         return Ok(Some(Replayed { values, point, copy_workspace }));
     }
     if let Some(state) = &cp.state {
+        let prior_bytes = size_of_val(&**state) as u128;
         // A lead kept by another directive may predate this history. Those rows
         // cannot warm up the replay's stateless operands.
         let skip = since.saturating_sub(df.origin());
@@ -656,14 +640,17 @@ fn replay_for(
         };
         let workspace = for_copy(input, working_rows, state)?;
         let input = input.with_storage(workspace.as_ref()).with_resident(live_bytes);
-        let Some((values, state)) = super::resume::resume_for(input, node, state, rows, since, prefix)? else {
+        // Keep room for the result proof throughout this transaction. Numeric
+        // recovery draws only on the remaining request allowance.
+        let proof = Checkpoint::binding_storage_for_batch(1);
+        let Some((values, state)) = super::resume::resume_for(input.with_resident(proof), node, state, rows, since, prefix)? else {
             return Ok(None);
         };
-        let copy_workspace = input.with_resident(values.storage_bytes()).storage();
-        let point = Checkpoint::with_state(
-            source_binding(df, node, since, end)?,
-            freeze(input.with_resident(values.storage_bytes()), state)?,
-        )?;
+        let resident = prior_bytes + values.allocated_bytes();
+        let copy_workspace = input.with_resident(resident).storage();
+        let point = Checkpoint::with_state(source_binding(df, node, since, end)?, freeze(
+            input.with_resident(resident + proof), state,
+        )?)?;
         return Ok(Some(Replayed { values, point, copy_workspace }));
     }
     let Some(RawInputs { frame: joined, held, admitted, resident, .. }) = join_raw(df, node, cp, end, RawMarks::None, live_bytes)?
@@ -679,404 +666,4 @@ fn replay_for(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn replay_live_refuses_the_retained_copy_without_consuming_the_checkpoint() {
-        let df = DataFrame::new(vec!["close".into()], vec![Column::f64((1..=12).map(f64::from).collect())], None).unwrap();
-        let node = crate::parse("ema:3").unwrap();
-        let state = super::super::initial_state(&df, &node, 8).unwrap().unwrap();
-        let checkpoint = Checkpoint::with_state(7, state.clone().try_into().unwrap());
-        let cap = super::super::plan::test_workspace(size_of_val(state.as_slice()) * 2 - 1);
-        let frame = Frame::from(&df).with_storage(Some(&cap));
-        let replayed = replay_for(frame, &node, &checkpoint, 8, 0, super::super::prefix::Use::Values, 0).unwrap().unwrap();
-        assert!(replayed.values.is_empty());
-        assert_eq!(replayed.point.state.as_deref(), Some(state.as_slice()));
-        assert!(matches!(replay_live_in(frame, &node, &checkpoint, 9, 0), Err(VolasError::Memory(_))));
-        assert_eq!(checkpoint.state.as_deref(), Some(state.as_slice()));
-        assert_eq!(df.column("close").unwrap().as_f64().unwrap()[8], 9.0);
-    }
-
-    #[test]
-    fn chain_live_refuses_to_grow_the_copy_beside_retained_words() {
-        let df = DataFrame::new(vec!["close".into()], vec![Column::f64((1..=32).map(f64::from).collect())], None).unwrap();
-        let node = crate::parse("ema:3@(ma:2)").unwrap();
-        let state = super::super::initial_state(&df, &node, df.height()).unwrap().unwrap();
-        let checkpoint = Checkpoint::with_state(df.height() - 1, state.clone().try_into().unwrap());
-        let words = checkpoint.state.as_deref().unwrap();
-        let cap = super::super::plan::test_workspace(size_of_val(words) + size_of::<f64>());
-        let frame = Frame::from(&df).with_storage(Some(&cap));
-        assert!(matches!(super::super::chain::live(frame, &node, words), Err(VolasError::Memory(_))));
-        assert_eq!(words, state.as_slice());
-        assert_eq!(df.column("close").unwrap().as_f64().unwrap()[31], 32.0);
-    }
-
-    #[test]
-    fn a_wide_prefix_replay_publishes_a_checkpoint_on_its_final_grid_row() {
-        let node = crate::parse("apo:2,100,8@(1)").unwrap();
-        let df = DataFrame::from_columns(Vec::new(), Vec::new(), 627).unwrap();
-        let (last, anchors) = replay_anchored_prefix((&df).into(), &node, 0, 624, 626).unwrap().unwrap();
-        assert_eq!(last.at, 624);
-        assert_eq!(anchors.len(), 1);
-        let bits = |checkpoint: &Checkpoint| checkpoint.state.as_deref().unwrap().iter().map(|word| word.to_bits()).collect::<Vec<_>>();
-        assert_eq!(bits(&last), bits(&anchors[0]));
-        let published = checkpoints(&df, &node, vec![(625, last.state.clone().unwrap())]);
-        assert_eq!(published[0].at, 624);
-        assert_eq!(bits(&published[0]), bits(&last));
-    }
-
-    #[test]
-    fn raw_anchor_replay_declines_when_the_next_grid_point_overflows() {
-        let origin = usize::MAX - 2;
-        let col = Column::f64(vec![1.0, 2.0]);
-        let df = DataFrame::new(vec!["close".into()], vec![col.clone()], None)
-            .unwrap().with_origin(origin).unwrap();
-        let raw = Checkpoint::with_raw(origin, 1, vec![("close".into(), col.slice(0, 1).unwrap())]);
-        let node = crate::parse("ema:2").unwrap();
-        assert!(join_raw((&df).into(), &node, &raw, 2, RawMarks::None, 0).unwrap().is_some());
-        assert!(replay_raw_anchors((&df).into(), &node, &raw, origin + 1, origin + 1, false).unwrap().is_none());
-    }
-
-    #[test]
-    fn checkpoint_rejects_an_end_outside_the_frame_before_offsetting_it() {
-        let df = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0])], None)
-            .unwrap().with_origin(1).unwrap();
-        let node = crate::parse("ema:5").unwrap();
-        assert!(checkpoint(&df, &node, Some(vec![]), usize::MAX, true).unwrap().is_none());
-    }
-
-    /// A checkpoint is a caller's: the row it names and the rows it holds are checked
-    /// against each other and the frame, never trusted — a row past every `usize`, or more
-    /// raw rows than the history has up to its row, is no checkpoint to replay.
-    #[test]
-    fn a_checkpoint_whose_row_and_rows_disagree_is_not_replayed() {
-        let df = DataFrame::new(vec!["close".into()], vec![Column::f64((0..30).map(|i| 100.0 + i as f64).collect())], None).unwrap();
-        let node = crate::parse("ema:5").unwrap();
-        let raw = |n| vec![("close".to_string(), df.column("close").unwrap().slice(0, n).unwrap())];
-        let own = Checkpoint::with_raw(9, 10, raw(10));
-        assert!(replay(&df, &node, &own, 20, 0).unwrap().is_some());
-        let sealed = capture(&df, &node, 10).unwrap().unwrap();
-        assert!(sealed.state.is_some() && replay(&df, &node, &sealed, 20, 0).unwrap().is_some());
-        for cp in [Checkpoint::with_raw(usize::MAX, 10, raw(10)),
-                   Checkpoint { at: usize::MAX, ..sealed },
-                   Checkpoint::with_raw(2, 10, raw(10))] {
-            assert!(replay(&df, &node, &cp, 20, 0).unwrap().is_none(), "at {}", cp.at);
-            assert!(replay_live(&df, &node, &cp, 20, 0).unwrap().is_none(), "at {}", cp.at);
-        }
-    }
-
-    #[test]
-    fn checkpoint_admission_enforces_state_xor_raw_and_exact_column_set() {
-        let df = DataFrame::new(
-            vec!["high".into(), "low".into(), "close".into(), "extra".into()],
-            vec![
-                Column::f64(vec![2., 3., 4., 5., 6., 7.]),
-                Column::f64(vec![0., 1., 2., 3., 4., 5.]),
-                Column::f64(vec![1., 2., 3., 4., 5., 6.]),
-                Column::f64(vec![9., 9., 9., 9., 9., 9.]),
-            ],
-            None,
-        ).unwrap();
-        let bind = |expr: &str| {
-            let parsed = crate::parse(expr).unwrap();
-            crate::bind_frame_resolved(&parsed, &|n| df.has_column(n).then(|| n.to_string()), expr).unwrap()
-        };
-        let col = || Column::f64(vec![1., 2., 3.]);
-
-        // Single recursive directive (ema:3)
-        let ema = bind("ema:3");
-        let expected = checkpoint_raw_columns(&ema).unwrap();
-        assert_eq!(expected, HashSet::from(["close".to_string()]));
-        let sealed = capture(&df, &ema, 4).unwrap().unwrap();
-        assert!(admits_checkpoint(&ema, &sealed));
-        assert!(!admits_checkpoint(&ema, &Checkpoint {
-            raw: vec![("close".into(), col())],
-            ..sealed.clone()
-        }));
-        assert!(!admits_checkpoint(&ema, &Checkpoint::with_state(3, vec![99.0].try_into().unwrap())));
-        assert!(admits_checkpoint(&ema, &Checkpoint::with_raw(2, 3, vec![("close".into(), col())])));
-        assert!(!admits_checkpoint(&ema, &Checkpoint::with_raw(2, 0, Vec::new())));
-        assert!(!admits_checkpoint(&ema, &Checkpoint::with_raw(2, 3, vec![("close".into(), col()), ("extra".into(), col())])));
-        assert!(!admits_checkpoint(&ema, &Checkpoint::with_raw(2, 3, vec![("close".into(), col()), ("close".into(), col())])));
-
-        // Multi-column directive (atr:3)
-        let atr = bind("atr:3");
-        assert!(admits_checkpoint(&atr, &Checkpoint::with_raw(
-            2, 3, vec![("high".into(), col()), ("low".into(), col()), ("close".into(), col())],
-        )));
-        assert!(!admits_checkpoint(&atr, &Checkpoint::with_raw(
-            2, 3, vec![("high".into(), col()), ("low".into(), col())],
-        )));
-
-        // Stateless directive (close + 1)
-        let plain = bind("close + 1");
-        assert!(checkpoint_raw_columns(&plain).is_none());
-        assert!(!admits_checkpoint(&plain, &Checkpoint::with_raw(2, 3, vec![("close".into(), col())])));
-    }
-
-    #[test]
-    fn raw_warmup_replay_handles_pending_anchors_and_deferred_prefix() {
-        let full_close: Vec<f64> = (1..=1040).map(|i| i as f64).collect();
-        let full = DataFrame::new(vec!["close".into()], vec![Column::f64(full_close.clone())], None).unwrap();
-        let node = crate::parse("ema:3+wma:600+hhv:100@close").unwrap();
-        let raw_cp = Checkpoint::with_raw(549, 550, vec![("close".into(), Column::i64((1..=550).collect()))]);
-        let tail_short = DataFrame::new(
-            vec!["close".into()],
-            vec![Column::f64(full_close[550..604].to_vec())],
-            None,
-        ).unwrap().with_origin(550).unwrap();
-        let expected = crate::execute(&full.slice_data(0, 604).unwrap(), &node).unwrap().to_f64_vec().unwrap();
-
-        // Reject unsupported directives and state checkpoints
-        assert!(replay_raw(&tail_short, &crate::parse("close + 1").unwrap(), &raw_cp, None).unwrap().is_none());
-        let seeded_cp = Checkpoint::with_state(549, vec![1.0].try_into().unwrap());
-        assert!(replay_raw(&tail_short, &node, &seeded_cp, None).unwrap().is_none());
-
-        // Pending before height-1 (both fallback and same-pass snapshot), at height-2, and at height-1
-        for pending in [None, Some(600), Some(602), Some(603)] {
-            let (values, last, before, kept) = replay_raw(&tail_short, &node, &raw_cp, pending).unwrap().unwrap();
-            let got = values.to_f64_vec().unwrap();
-            assert_eq!(got.len(), 54);
-            assert!(got.iter().zip(&expected[550..]).all(|(a, b)| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())));
-            assert!(last.is_some() && before.is_some());
-            assert_eq!(kept.as_ref().map(|cp| cp.at), pending);
-        }
-        let short_node = crate::parse("ema:3+wma:20").unwrap();
-        let short_raw = Checkpoint::with_raw(14, 15, vec![("close".into(), Column::i64((1..=15).collect()))]);
-        let short_tail = DataFrame::new(
-            vec!["close".into()],
-            vec![Column::f64((16..=80).map(|i| i as f64).collect())],
-            None,
-        ).unwrap().with_origin(15).unwrap();
-        let (_, _, _, snap_kept) = replay_raw(&short_tail, &short_node, &short_raw, Some(60)).unwrap().unwrap();
-        assert_eq!(snap_kept.as_ref().map(|cp| cp.at), Some(60));
-        assert!(snap_kept.unwrap().state.is_some());
-
-        // Single-pass state recovery from a raw warm-up checkpoint
-        let bits = |v: Option<Vec<f64>>| v.map(|w| w.into_iter().map(f64::to_bits).collect::<Vec<_>>());
-        let (after, before) = replay_raw_states((&tail_short).into(), &node, &raw_cp, 603, true).unwrap().unwrap();
-        assert_eq!(bits(Some(after)), bits(super::super::initial_state(&full.slice_data(0, 604).unwrap(), &node, 604).unwrap()));
-        assert_eq!(bits(before), bits(super::super::initial_state(&full.slice_data(0, 603).unwrap(), &node, 603).unwrap()));
-
-        // Cross the first adaptive boundary and stop both on and after it.
-        let anchor = AnchorSchedule::new(&node).spacing - 1;
-        assert_eq!(anchor, 3749);
-        let last = anchor + 226;
-        let tail_long = DataFrame::new(
-            vec!["close".into()],
-            vec![Column::f64((551..=last + 1).map(|i| i as f64).collect())],
-            None,
-        ).unwrap().with_origin(550).unwrap();
-        let (pt_after, anchors_after) = replay_raw_anchors((&tail_long).into(), &node, &raw_cp, anchor + 7, last, false).unwrap().unwrap();
-        assert_eq!(pt_after.at, anchor + 7);
-        assert!(pt_after.state.is_some());
-        assert_eq!(anchors_after.iter().map(|cp| cp.at).collect::<Vec<_>>(), vec![anchor]);
-        let (pt_warm, anchors_warm) = replay_raw_anchors((&tail_long).into(), &node, &raw_cp, anchor + 217, last, false).unwrap().unwrap();
-        assert_eq!(pt_warm.at, anchor + 217);
-        assert_eq!(anchors_warm.iter().map(|cp| cp.at).collect::<Vec<_>>(), vec![anchor]);
-        let (pt_exact, anchors_exact) = replay_raw_anchors((&tail_long).into(), &node, &raw_cp, anchor, last, false).unwrap().unwrap();
-        assert_eq!(pt_exact.at, anchor);
-        assert_eq!(anchors_exact.iter().map(|cp| cp.at).collect::<Vec<_>>(), vec![anchor]);
-        let wide = DataFrame::new(vec!["close".into()],
-            vec![Column::f64((1..=last + 1).map(|i| i as f64).collect())], None).unwrap();
-        let expected = crate::exec::initial_state(&wide, &node, anchor + 1).unwrap();
-        assert_eq!(bits(Some(pt_exact.state.unwrap().to_vec())), bits(expected));
-
-        // Deferred prefix checkpoint (recursive mavp) through replay_raw_anchors
-        let mavp = crate::parse("ma:550@(mavp:2,10,1@close,p)").unwrap();
-        let mavp_tail = DataFrame::new(
-            vec!["close".into(), "p".into()],
-            vec![Column::f64(full_close[520..560].to_vec()), Column::f64(vec![3.0; 40])],
-            None,
-        ).unwrap().with_origin(520).unwrap();
-        let mavp_raw = Checkpoint::with_raw(
-            519,
-            520,
-            vec![
-                ("close".into(), Column::f64(full_close[..520].to_vec())),
-                ("p".into(), Column::f64(vec![3.0; 520])),
-            ],
-        );
-        let (mavp_pt, mavp_anchors) = replay_raw_anchors((&mavp_tail).into(), &mavp, &mavp_raw, 555, 559, true).unwrap().unwrap();
-        assert_eq!(mavp_pt.at, 555);
-        assert!(mavp_pt.state.is_some() && mavp_anchors.is_empty());
-    }
-
-    #[test]
-    fn replay_raw_seals_pending_checkpoint_for_deferred_prefix_directives() {
-        let close: Vec<f64> = (1..=40).map(|i| 10.0 + (i as f64) * 0.25).collect();
-        let periods: Vec<f64> = (0..40).map(|i| if i < 25 { 2.0 } else { 8.0 }).collect();
-        let full = DataFrame::new(
-            vec!["close".into(), "p".into()],
-            vec![Column::f64(close.clone()), Column::f64(periods.clone())],
-            None,
-        ).unwrap();
-        let tail = full.slice_data(10, 40).unwrap();
-        let raw_cp = Checkpoint::with_raw(
-            9,
-            10,
-            vec![
-                ("close".into(), Column::f64(close[..10].to_vec())),
-                ("p".into(), Column::f64(periods[..10].to_vec())),
-            ],
-        );
-        let node = crate::parse("mavp:2,10,1@close,p").unwrap();
-        let expected = crate::execute(&full, &node).unwrap().to_f64_vec().unwrap();
-
-        // Pending at row 24 (before period 8 first appears at row 25) must carry dormant seeds.
-        for pending in [24, 38, 39] {
-            let (values, _, _, kept) = replay_raw(&tail, &node, &raw_cp, Some(pending)).unwrap().unwrap();
-            assert_eq!(values.to_f64_vec().unwrap(), expected[10..]);
-            let kept = kept.expect("pending checkpoint");
-            assert_eq!(kept.at, pending);
-            let (after, _) = replay(&tail, &node, &kept, tail.height(), 0)
-                .unwrap()
-                .expect("sealed pending checkpoint must replay newly selected period 8");
-            assert_eq!(after.to_f64_vec().unwrap(), expected[pending + 1..]);
-        }
-    }
-
-    #[test]
-    fn zero_column_raw_checkpoint_admits_and_replays_at_zero_and_nonzero_origin() {
-        for origin in [0usize, 100] {
-            for expr in ["ma:550@(mavp:2,3,1@(1),(2))", "mavp:2,3,1@(ma:550@(1)),(2)"] {
-                let full = DataFrame::new(
-                    vec!["unused".into()],
-                    vec![Column::f64((0..560).map(|i| i as f64).collect())],
-                    None,
-                ).unwrap().with_origin(origin).unwrap();
-                let node = crate::parse(expr).unwrap();
-                let expected = crate::execute(&full, &node).unwrap().to_f64_vec().unwrap();
-
-                let cp = checkpoint(&full, &node, None, 520, true).unwrap().unwrap();
-                assert_eq!((cp.at, cp.raw_rows, cp.raw.len()), (origin + 519, 520, 0));
-                assert!(admits_checkpoint(&node, &cp));
-                assert!(!admits_checkpoint(&node, &Checkpoint::with_raw(origin + 519, 0, vec![])));
-                assert!(!admits_checkpoint(&node, &Checkpoint { at: origin + 519, state: Some(vec![1.0].try_into().unwrap()), raw_rows: 1, raw: vec![] }));
-
-                let tail = full.slice_data(520, 560).unwrap();
-                let (vals, next) = replay(&tail, &node, &cp, tail.height(), origin).unwrap().unwrap();
-                assert_eq!(next.at, origin + 559);
-                assert!(next.state.is_some() && next.raw_rows == 0 && next.raw.is_empty());
-                assert!(vals.to_f64_vec().unwrap().iter().zip(&expected[520..]).all(|(a, b)| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())));
-
-                let (live_vals, after, before) = replay_live(&tail, &node, &cp, tail.height(), origin).unwrap().unwrap();
-                assert!(after.is_some() && before.is_some());
-                assert!(live_vals.to_f64_vec().unwrap().iter().zip(&expected[520..]).all(|(a, b)| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())));
-
-                let (raw_vals, _, _, kept) = replay_raw(&tail, &node, &cp, Some(origin + 555)).unwrap().unwrap();
-                assert!(raw_vals.to_f64_vec().unwrap().iter().zip(&expected[520..]).all(|(a, b)| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())));
-                assert_eq!(kept.as_ref().map(|c| c.at), Some(origin + 555));
-                assert!(kept.unwrap().state.is_some());
-
-                let (anchor_pt, _) = replay_raw_anchors((&tail).into(), &node, &cp, origin + 555, origin + 559, true).unwrap().unwrap();
-                assert_eq!(anchor_pt.at, origin + 555);
-                assert!(anchor_pt.state.is_some());
-
-                let (st_after, st_before) = replay_raw_states((&tail).into(), &node, &cp, origin + 559, true).unwrap().unwrap();
-                assert!(!st_after.is_empty() && st_before.is_some());
-            }
-        }
-        // Mismatched column length vs raw_rows declines cleanly in join_raw.
-        let df = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0; 10])], None).unwrap();
-        let ema = crate::parse("ema:3").unwrap();
-        let bad_cp = Checkpoint::with_raw(4, 5, vec![("close".into(), Column::f64(vec![1.0; 3]))]);
-        assert!(replay_raw(&df, &ema, &bad_cp, None).unwrap().is_none());
-        assert!(replay_raw_states((&df).into(), &ema, &bad_cp, 9, true).unwrap().is_none());
-        assert!(!admits_checkpoint(&ema, &bad_cp));
-    }
-
-    #[test]
-    fn raw_replay_plans_the_scalar_operand_and_its_output_together() {
-        let node = crate::parse("ema:5@(1)").unwrap();
-        let plan = DirectiveExecPlan::raw_replay_working_plan(&node, 10);
-        assert!(plan.peak_bytes() >= 240);
-        assert!(matches!(
-            plan.admit(&mut MemoryBudget::with_cap(Some(239)), None::<std::iter::Empty<usize>>),
-            Err(VolasError::Memory(_)),
-        ));
-    }
-
-    #[test]
-    fn oversized_raw_warmup_checkpoint_and_unbacked_frame_propagate_memory_error() {
-        let host = volas_core::host_memory() as usize;
-        // Fits raw_rows * 8 (< host RAM) while 3 * 8 * (over_work - 1) exceeds host RAM.
-        let over_work = host / 24 + 16;
-        assert!((over_work as u128) * 8 < host as u128);
-        let over_raw = host / 8 + 1;
-
-        let ema = crate::parse("ema:5@(1)").unwrap();
-        let tail = DataFrame::from_columns(vec![], vec![], 1).unwrap().with_origin(over_work).unwrap();
-        let cp = Checkpoint::with_raw(over_work - 1, over_work, vec![]);
-
-        for res in [
-            replay_raw(&tail, &ema, &cp, None).map(|_| ()),
-            replay(&tail, &ema, &cp, tail.height(), 0).map(|_| ()),
-            replay_live(&tail, &ema, &cp, tail.height(), 0).map(|_| ()),
-            replay_raw_anchors((&tail).into(), &ema, &cp, over_work, over_work, false).map(|_| ()),
-            replay_raw_states((&tail).into(), &ema, &cp, over_work, true).map(|_| ()),
-        ] {
-            assert!(matches!(res, Err(VolasError::Memory(_))), "{res:?}");
-        }
-
-        // Deferred prefix directive over physical memory propagates MemoryError through replay_live and replay_raw_anchors.
-        let mavp = crate::parse("ma:550@(mavp:2,3,1@(1),(2))").unwrap();
-        let tail_over = DataFrame::from_columns(vec![], vec![], 1).unwrap().with_origin(over_raw).unwrap();
-        let cp_over = Checkpoint::with_raw(over_raw - 1, over_raw, vec![]);
-        assert!(matches!(replay_live(&tail_over, &mavp, &cp_over, 1, 0), Err(VolasError::Memory(_))));
-        assert!(matches!(replay_raw_anchors((&tail_over).into(), &mavp, &cp_over, over_raw, over_raw, true), Err(VolasError::Memory(_))));
-
-        // Unbacked zero-column frame over working-set budget refuses direct execution and state replay without allocating.
-        let huge = DataFrame::from_columns(vec![], vec![], over_work).unwrap();
-        assert!(matches!(crate::execute(&huge, &ema), Err(VolasError::Memory(_))));
-        assert!(matches!(super::super::execute_for_cache(&huge, &ema), Err(VolasError::Memory(_))));
-        let small = DataFrame::from_columns(vec![], vec![], 10).unwrap();
-        let state = super::super::initial_state(&small, &ema, 1).unwrap().unwrap();
-        assert!(matches!(super::super::execute_resume(&huge, &ema, &state, 1, over_work, 0), Err(VolasError::Memory(_))));
-        let state_cp = Checkpoint::with_state(0, state.try_into().unwrap());
-        assert!(matches!(replay(&huge, &ema, &state_cp, over_work, 0), Err(VolasError::Memory(_))));
-
-        // Semantic failures in join_raw / replay still decline cleanly as Ok(None).
-        let df_f64 = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0; 5])], None)
-            .unwrap().with_origin(2).unwrap();
-        let ema_close = crate::parse("ema:3").unwrap();
-        let missing_col_cp = Checkpoint::with_raw(1, 2, vec![("other".into(), Column::f64(vec![1.0; 2]))]);
-        assert!(replay_raw(&df_f64, &ema_close, &missing_col_cp, None).unwrap().is_none());
-        let bad_dtype_cp = Checkpoint::with_raw(1, 2, vec![("close".into(), Column::datetime(vec![1, 2]))]);
-        assert!(replay_raw(&df_f64, &ema_close, &bad_dtype_cp, None).unwrap().is_none());
-        let dup_col_cp = Checkpoint::with_raw(1, 2, vec![
-            ("close".into(), Column::f64(vec![1.0; 2])),
-            ("close".into(), Column::f64(vec![1.0; 2])),
-        ]);
-        assert!(replay_raw(&df_f64, &ema_close, &dup_col_cp, None).unwrap().is_none());
-        // Missing required input column on an otherwise valid zero-column raw checkpoint declines cleanly.
-        let no_col_cp = Checkpoint::with_raw(1, 2, vec![]);
-        let empty_df = DataFrame::from_columns(vec![], vec![], 3).unwrap().with_origin(2).unwrap();
-        assert!(replay_raw(&empty_df, &ema_close, &no_col_cp, None).unwrap().is_none());
-        assert!(replay_raw_anchors((&empty_df).into(), &ema_close, &no_col_cp, 4, 4, false).unwrap().is_none());
-        assert!(replay_raw_states((&empty_df).into(), &ema_close, &no_col_cp, 4, true).unwrap().is_none());
-        assert!(replay(&empty_df, &ema_close, &no_col_cp, 3, 0).unwrap().is_none());
-        assert!(replay(&empty_df, &ema_close, &no_col_cp, 0, 0).unwrap().is_none());
-    }
-
-    #[test]
-    fn replay_raw_anchors_refuses_huge_zero_column_frames_before_allocating_marks() {
-        let huge_rows = (1usize << 53) - 10;
-        let tail = DataFrame::from_columns(Vec::new(), Vec::new(), huge_rows - 10)
-            .unwrap()
-            .with_origin(10)
-            .unwrap();
-        let raw_cp = Checkpoint::with_raw(9, 10, Vec::new());
-        let ema = crate::parse("ema:5@(1)").unwrap();
-        assert!(matches!(
-            replay_raw_anchors((&tail).into(), &ema, &raw_cp, huge_rows - 2, huge_rows - 1, false),
-            Err(VolasError::Memory(_))
-        ));
-        let mavp = crate::parse("mavp:2,6,1@(1),(2)").unwrap();
-        assert!(matches!(
-            replay_raw_anchors((&tail).into(), &mavp, &raw_cp, huge_rows - 2, huge_rows - 1, true),
-            Err(VolasError::Memory(_))
-        ));
-    }
-}
+mod tests;

@@ -45,7 +45,7 @@ s.shift(n=1) / s.diff(n=1) / s.fillna(v) / s.ffill() / s.bfill()           # see
 s.isna() / s.notna() / s.dropna() / s.equals(t)
 ```
 
-For `np.asarray(df)` and `np.array(df)`, see the [NumPy export rules](interop.md#numpy-export-rules).
+For `np.asarray(df)` and `np.array(df)`, see [DataFrame NumPy export](dataframe-api.md#dfto_numpydtypenone-na_value---npndarray). For one column, see [Series NumPy export](series-api.md#seriesto_numpydtypenone-na_value---npndarray).
 
 ### Series bitwise operators in volas
 

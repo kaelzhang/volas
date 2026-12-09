@@ -1,3 +1,4 @@
+use volas_core::{Clock, Column, MemoryBudget, NanPolicy, ReductionOptions};
 use volas_compute::{raw::indicators as raw, window};
 
 fn assert_same_bits(actual: &[f64], expected: &[f64]) {
@@ -17,8 +18,10 @@ fn window_correlation_recovers_underflowed_cross_products() {
     let expected = volas_numeric::moments::corr(&x, &y);
     assert_ne!(expected, 0.0);
     for window in [4, usize::MAX] {
-        let actual = window::corr(&x, &y, window, 4).unwrap();
-        assert_same_bits(&actual, &[f64::NAN, f64::NAN, f64::NAN, expected]);
+        let actual = window::corr(&Column::f64(x.to_vec()), &Column::f64(y.to_vec()), window, 4, ReductionOptions::default(), &mut MemoryBudget::host_default()).unwrap();
+        assert!((0..3).all(|row| !actual.is_valid(row)));
+        assert!(actual.is_valid(3));
+        assert_same_bits(&[actual.get_f64(3)], &[expected]);
     }
 }
 
@@ -153,6 +156,6 @@ fn natr_resume_can_smooth_a_lowered_atr_at_the_largest_period() {
 fn ewm_sum_recovers_after_overflow_and_decay() {
     let max = f64::MAX;
     let data = [max, max, 0.0, 0.0];
-    let actual = window::ewm_sum(&data, 0.5, false, 1).unwrap();
-    assert_same_bits(&actual, &[max, f64::INFINITY, max * 0.75, max * 0.375]);
+    let actual = window::ewm_sum(&Column::f64(data.to_vec()), 0.5, Clock::Positions, 1, NanPolicy::Propagate, &mut MemoryBudget::host_default()).unwrap();
+    assert_same_bits(actual.as_f64().unwrap(), &[max, f64::INFINITY, max * 0.75, max * 0.375]);
 }

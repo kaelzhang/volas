@@ -374,6 +374,9 @@ impl<'a> ExactExpansion<'a> {
     }
 
     pub(crate) fn try_narrow_words(&self) -> Result<(f64, f64, bool), SpillExhausted> {
+        if self.special != 0.0 {
+            return Ok((self.special, 0.0, false));
+        }
         let (hi, n, rest) = Self::round(&self.partials);
         let mut r = Self::with_budget(self.partials.budget());
         for &w in self.partials[..n].iter().chain([&rest]) {

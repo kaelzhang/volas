@@ -88,8 +88,9 @@ def test_logical_operators_keep_documented_truth_conversion_and_kleene_missing()
     with pytest.raises(TypeError, match='^bitwise operands require boolean or integer dtype$'):
         ~frame['s']
     assert (frame['x'] & 1).to_list() == [0, 0, volas.NA]
-    with pytest.raises(TypeError, match='^bitwise operands require boolean or integer dtype$'):
+    with pytest.raises(ValueError, match='The truth value of a Series is ambiguous'):
         bool(frame['s'].iloc[:1])
+    assert bool(frame['s'].iloc[0])
 
 
 @pytest.mark.parametrize('values,expected', [([True], [True, False]), ([0, True], [True, True]), ([0.0, True], [True, True])])
@@ -137,7 +138,9 @@ def test_csv_declared_datetime_reads_nat_text(tmp_path):
     path = tmp_path / 'dates.csv'
     path.write_text('t\n2024-01-01\nNaT\n')
     stamp = volas.Timestamp('2024-01-01', tz='UTC')
-    assert volas.read_csv(path, parse_dates=['t'])['t'].to_list() == [stamp, volas.NA]
+    with pytest.raises(OverflowError, match='datetime epoch is out of range'):
+        volas.read_csv(path, parse_dates=['t'])
+    assert volas.read_csv(path, parse_dates=['t'], na_values=['NaT'])['t'].to_list() == [stamp, volas.NA]
 
 
 def test_datetime_cell_text_nat_can_be_written_and_used_as_a_replacement_key():
@@ -163,10 +166,16 @@ def test_datetime_comparison_rejects_nat_text_as_a_missing_operand():
     (np.float64('nan'), volas.Timestamp('2024-01-01', tz='UTC')),
     (pd.NaT, np.float32('nan')),
 ])
-def test_nan_does_not_displace_datetime_list_inference(first, second):
-    series = volas.DataFrame({'t': [first, second]})['t']
-    assert series.dtype == 'datetime64[ns]'
+def test_valid_nan_cannot_populate_a_datetime_column(first, second):
+    values = [first, second]
+    if not any(isinstance(x, volas.Timestamp) for x in values):
+        values.append(volas.Timestamp('2024-01-01', tz='UTC'))
+    with pytest.raises(TypeError):
+        volas.DataFrame({'t': values})
     expected = [x if isinstance(x, volas.Timestamp) else volas.NA for x in (first, second)]
+    source = [x if isinstance(x, volas.Timestamp) else pd.NaT for x in (first, second)]
+    series = volas.DataFrame({'t': source})['t']
+    assert series.dtype == 'datetime64[ns]'
     assert series.to_list() == expected
 
 
@@ -179,6 +188,13 @@ def test_isin_matches_missing_cells_when_the_probe_contains_a_missing_value(valu
     frame = volas.DataFrame({'x': [value, missing]})
     assert frame['x'].isin([probe]).to_list() == [False, True]
     assert frame.isin([probe])['x'].to_list() == [False, True]
+
+
+def test_isin_distinguishes_a_nan_key_from_a_missing_key():
+    frame = volas.DataFrame({'x': [1.0, None, np.nan]})
+    for probe, expected in [(volas.NA, [False, True, False]), (np.nan, [False, False, True])]:
+        assert frame['x'].isin([probe]).to_list() == expected
+        assert frame.isin([probe])['x'].to_list() == expected
 
 
 def test_frame_describe_includes_the_same_numeric_bool_summary_as_series():

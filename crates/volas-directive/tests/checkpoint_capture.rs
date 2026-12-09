@@ -1,7 +1,10 @@
+#[path = "support/checkpoints.rs"]
+mod checkpoints;
+
 use volas_core::{Checkpoint, Column, DataFrame, MemoryBudget};
 use volas_directive::exec::{
-    admits_state, capture, execute, execute_for_cache, execute_resume, validate_checkpoint_record, validate_state_record_by,
-    execute_with_states_and_anchors_in, initial_state,
+    capture, execute, execute_for_cache, execute_resume, validate_checkpoint_record, validate_state_record_by,
+    execute_with_states_and_anchors_in,
 };
 use volas_directive::parse;
 
@@ -37,17 +40,18 @@ fn seeded_checkpoints_require_the_current_input_reach() {
         ("stochrsi.k:3,6", 5, &["close"][..]),
     ] {
         let ast = parse(expr).unwrap();
-        let canonical = initial_state(&df, &ast, end, Default::default()).unwrap().unwrap();
-        let kernel_len = canonical[0] as usize;
-        assert!(kernel_len > 0, "{expr}");
-        assert_ne!(canonical[1] as usize, reach, "{expr}");
-        assert_eq!(canonical[2] as usize, (1 << inputs.len()) - 1, "{expr}");
-        assert!(admits_state(&ast, &canonical), "{expr}");
-        let (resumed, _) = execute_resume(&df, &ast, &canonical, end, rows, 0).unwrap().unwrap();
+        let point = capture(&df, &ast, end, Default::default()).unwrap().unwrap();
+        let canonical = point.state.as_deref().unwrap();
+        assert!(canonical.len() > 6, "{expr}");
+        assert_eq!(point.binding().covered, 0..end, "{expr}");
+        assert!(validate_checkpoint_record(&ast, &point.binding().key, Default::default(), 0, &point).is_ok(), "{expr}");
+        let (resumed, _) = execute_resume(&df, &ast, &point, end..rows, 0, Default::default(), &mut MemoryBudget::host_default()).unwrap().unwrap();
         let stateless = execute(&df, &ast, Default::default()).unwrap();
         assert_bits(resumed.as_f64().unwrap(), &stateless.as_f64().unwrap()[end..], expr);
 
-        let mut legacy = canonical[..6 + kernel_len].to_vec();
+        let mut legacy = canonical.to_vec();
+        legacy[0] = (canonical.len() - 6) as f64;
+        legacy[2] = ((1usize << inputs.len()) - 1) as f64;
         legacy[1] = reach as f64;
         legacy[3] = reach as f64;
         legacy[4] = (reach + 1) as f64;
@@ -56,8 +60,9 @@ fn seeded_checkpoints_require_the_current_input_reach() {
             legacy.extend_from_slice(&values[end - reach..end]);
         }
         legacy.resize(legacy.len() + inputs.len() * (reach + 1), 0.0);
-        assert!(!admits_state(&ast, &legacy), "{expr}");
-        assert!(execute_resume(&df, &ast, &legacy, end, rows, 0).unwrap().is_none(), "{expr}");
+        let legacy = Checkpoint::with_state(point.binding().clone(), legacy.try_into().unwrap()).unwrap();
+        assert!(validate_checkpoint_record(&ast, &point.binding().key, Default::default(), 0, &legacy).is_err(), "{expr}");
+        assert!(execute_resume(&df, &ast, &legacy, end..rows, 0, Default::default(), &mut MemoryBudget::host_default()).unwrap().is_none(), "{expr}");
     }
 }
 
@@ -78,8 +83,10 @@ fn dirty_stochrsi_k_matches_stateless_and_both_checkpoint_paths() {
     for (column, after, before, anchors) in [cache, explicit] {
         assert_bits(column.as_f64().unwrap(), expected, expr);
         assert!(!anchors.is_empty(), "{expr}");
-        assert!(admits_state(&ast, &after.unwrap()), "{expr}: terminal");
-        assert!(admits_state(&ast, &before.unwrap()), "{expr}: penultimate");
+        for (end, words, label) in [(df.height(), after, "terminal"), (df.height() - 1, before, "penultimate")] {
+            let point = checkpoints::raw_state(&df, &ast, 0, end, &words.unwrap());
+            assert!(validate_checkpoint_record(&ast, &point.binding().key, Default::default(), 0, &point).is_ok(), "{expr}: {label}");
+        }
     }
 }
 

@@ -3,6 +3,8 @@
 
 use std::borrow::Cow;
 
+type Float64Operands<'a> = (Cow<'a, [f64]>, Cow<'a, [f64]>);
+
 use super::*;
 use super::ops::{float_floordiv, float_floordiv_slice, mapped_orders, with_float_binop};
 
@@ -95,6 +97,14 @@ impl<'a> Pair<'a> {
     /// Present only where both operands are: the missing-value rule for a
     /// dtype-preserving binary op. A present cell keeps the column's validity; a
     /// missing cell makes every row missing.
+    pub(super) fn allocates_validity(&self) -> bool {
+        match self.cell {
+            None => self.left.has_missing() && self.right.has_missing(),
+            Some(CellSide::Left) => !self.left.is_valid(0),
+            Some(CellSide::Right) => !self.right.is_valid(0),
+        }
+    }
+
     pub(super) fn nulls(&self) -> Result<Validity> {
         let (column, cell) = match self.cell {
             None => {
@@ -157,7 +167,7 @@ impl<'a> Pair<'a> {
         }
     }
 
-    fn float64_operands(&self, op: ArithOp, valid: &Validity) -> Result<(Cow<'a, [f64]>, Cow<'a, [f64]>)> {
+    fn float64_operands(&self, op: ArithOp, valid: &Validity) -> Result<Float64Operands<'a>> {
         let name = op.float_domain_name();
         let values = |column: &'a Column, side| -> Result<Cow<'a, [f64]>> {
             if let Some(values) = column.as_f64() {

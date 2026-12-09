@@ -2,6 +2,9 @@
 //! kernels, unseeded warm-up anchors, one-pass fallback, chains, explicit prefix
 //! anchors, and anchor replay.
 
+#[path = "support/checkpoints.rs"]
+mod checkpoints;
+
 #[path = "support/session.rs"]
 mod session;
 use std::process::{Command, Stdio};
@@ -49,7 +52,7 @@ fn resident_smoothing_captures_only_the_requested_endpoint() {
     let state = |end| initial_state(&df, &node, end, Default::default()).unwrap().unwrap();
     let base = StateBuffer::try_from(state(3)).unwrap();
     for mark in [4, 6] {
-        let result = resume_cache(&df, &node, &base, 3..6, 0, Some(mark), 0)
+        let result = resume_cache(&df, &node, &base, 3..6, 0, Some(mark), Default::default(), 0)
             .unwrap().unwrap();
         assert_eq!(result.output.as_f64().unwrap(), &[6.0, 8.0, 10.0]);
         assert_eq!(
@@ -67,10 +70,13 @@ fn resident_smoothing_captures_only_the_requested_endpoint() {
 fn cached_after_append(name: &str) -> DataFrame {
     let frame = |closes: Vec<f64>| DataFrame::new(vec!["close".into()], vec![Column::f64(closes)], None).unwrap();
     let mut df = frame(vec![2.0, 4.0, 6.0]);
-    let node = parse(name).unwrap();
+    let node = volas_directive::bind_frame(&parse(name).unwrap(), &|column| df.has_column(column), name).unwrap();
     let (values, state, before, _) = volas_directive::exec::execute_for_live_cache(&df, &node, Default::default(), 0).unwrap();
+    let proof = checkpoints::binding(&df, &node, 0, df.height());
     df.publish_computed(name, volas_core::dataframe::CachePublication::Install {
-        values, directive: Arc::new(()), reach: volas_directive::lookback::reach(&node), states: [state, before], anchors: Vec::new(),
+        values, directive: Arc::new(node.clone()), reach: volas_directive::lookback::reach(&node),
+        states: [state, before], anchors: Vec::new(), options: Default::default(),
+        binding_key: proof.key.clone(), source_binding: Some(proof),
     }).unwrap();
     df.append(&frame(vec![8.0])).unwrap();
     df
@@ -86,7 +92,7 @@ fn resident_smoothing_refuses_foreign_binding_and_checkpoint_position() {
     let smma = parse("smma:3").unwrap();
     let rsi = parse("rsi:2").unwrap();
     let other = parse("close + 1").unwrap();
-    assert!(!uses_resume_cache(&other));
+    assert!(!uses_resume_cache(&other, Default::default()));
     let mut df = cached_after_append("ema:3");
     // Debug text compares NaN words by their spelling.
     let continuation = format!("{:?}", df.continuation().unwrap());
@@ -97,10 +103,10 @@ fn resident_smoothing_refuses_foreign_binding_and_checkpoint_position() {
     assert_eq!(advance_cached_session(&mut df, None, "ema:3", &ema, (3, 0)).unwrap(), Some(6.0));
     assert!(!df.has_stale_computed());
     let base = StateBuffer::try_from(initial_state(&df, &ema, 3, Default::default()).unwrap().unwrap()).unwrap();
-    assert!(resume_cache(&df, &other, &base, 3..4, 0, None, 0).unwrap().is_none());
-    assert!(resume_cache(&df, &rsi, &base, 3..4, 0, None, 0).unwrap().is_none());
-    assert!(resume_cache(&df, &ema, &base, 3..3, 0, None, 0).unwrap().is_none());
-    assert!(resume_cache(&df, &ema, &base, 3..4, 0, Some(3), 0).unwrap().is_none());
+    assert!(resume_cache(&df, &other, &base, 3..4, 0, None, Default::default(), 0).unwrap().is_none());
+    assert!(resume_cache(&df, &rsi, &base, 3..4, 0, None, Default::default(), 0).unwrap().is_none());
+    assert!(resume_cache(&df, &ema, &base, 3..3, 0, None, Default::default(), 0).unwrap().is_none());
+    assert!(resume_cache(&df, &ema, &base, 3..4, 0, Some(3), Default::default(), 0).unwrap().is_none());
 }
 
 #[test]
@@ -108,15 +114,22 @@ fn a_resident_step_reuses_its_staged_slot() {
     use session::advance_cached_session;
 
     // EMA(3) seeds at the mean 4 of 2, 4, 6; with weight 1/2 the price 8
-    // moves it to 6. Replacing that bar with the same close steps the same
-    // row again from the session's last-row record and gives the same value.
+    // moves it to 6. An identical bar preserves the source proof. A changed
+    // bar uses the session's last-row record and the original seed.
     let ema = parse("ema:3").unwrap();
     let mut df = cached_after_append("ema:3");
     assert_eq!(advance_cached_session(&mut df, None, "ema:3", &ema, (3, 0)).unwrap(), Some(6.0));
+    let proof = df.computed_state_binding("ema:3", false).unwrap().clone();
     let replacement = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![8.0])], None).unwrap();
     df.replace_last_row(&replacement, 0).unwrap();
-    assert_eq!(advance_cached_session(&mut df, None, "ema:3", &ema, (3, 0)).unwrap(), Some(6.0));
+    assert_eq!(advance_cached_session(&mut df, None, "ema:3", &ema, (3, 0)).unwrap(), None);
     assert_eq!(df.column("ema:3").unwrap().get_f64(3), 6.0);
+    assert_eq!(df.computed_state_binding("ema:3", false), Some(&proof));
+
+    let replacement = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![10.0])], None).unwrap();
+    df.replace_last_row(&replacement, 0).unwrap();
+    assert_eq!(advance_cached_session(&mut df, None, "ema:3", &ema, (3, 0)).unwrap(), Some(7.0));
+    assert_eq!(df.column("ema:3").unwrap().get_f64(3), 7.0);
 }
 
 #[test]
@@ -125,16 +138,17 @@ fn a_resident_block_passes_a_missing_close_without_advancing() {
     use volas_directive::exec::resume_cache;
 
     // From the seed 4 of 2, 4, 6: the close 8 moves EMA(3) to 6, the missing
-    // close leaves it there and yields NaN, and the close 12 moves it to 9.
+    // close leaves it there and yields NA, and the close 12 moves it to 9.
+    let valid = volas_core::Validity::from_valid_iter(6, [true, true, true, true, false, true]).unwrap();
     let df = DataFrame::new(
-        vec!["close".into()], vec![Column::f64(vec![2.0, 4.0, 6.0, 8.0, f64::NAN, 12.0])], None,
+        vec!["close".into()], vec![Column::f64_with(vec![2.0, 4.0, 6.0, 8.0, 0.0, 12.0], valid).unwrap()], None,
     ).unwrap();
     let ema = parse("ema:3").unwrap();
     let base = StateBuffer::try_from(initial_state(&df, &ema, 3, Default::default()).unwrap().unwrap()).unwrap();
-    let result = resume_cache(&df, &ema, &base, 3..6, 0, None, 0).unwrap().unwrap();
+    let result = resume_cache(&df, &ema, &base, 3..6, 0, None, Default::default(), 0).unwrap().unwrap();
     let values = result.output.as_f64().unwrap();
     assert_eq!(values[0], 6.0);
-    assert!(values[1].is_nan());
+    assert!(!result.output.is_valid(1));
     assert_eq!(values[2], 9.0);
 }
 
@@ -330,15 +344,26 @@ fn chained_anchor_rings_and_explicit_mavp_anchors_refuse_before_capture() {
         return;
     }
 
-    // This explicit prefix still exceeds the watchdog's entire budget after
-    // sparsification. The plan must refuse it before allocating a stage table.
-    let df = zero_col_frame(10_000_000);
+    // Only period 2 is selected. The explicit capture fits the watchdog
+    // budget, while a cap below the output alone still refuses before capture.
+    let rows = 10_000_000;
+    let df = zero_col_frame(rows);
     let node = parse("mavp:2,100000,8@(1),(2)").unwrap();
-    let mut budget = volas_core::MemoryBudget::with_cap(Some(RSS_LIMIT_BYTES));
+    let output_floor = (rows * size_of::<f64>()) as u64;
+    let mut budget = volas_core::MemoryBudget::with_cap(Some(output_floor - 1));
     let result = execute_with_states_and_anchors_in(&df, &node, Default::default(), &mut budget);
     assert!(matches!(result, Err(VolasError::Memory(message))
         if message.contains("cannot reserve") && message.contains("memory budget")));
     assert_eq!(budget.committed(), 0);
+
+    let mut budget = volas_core::MemoryBudget::with_cap(Some(RSS_LIMIT_BYTES));
+    let (values, after, before, _) =
+        execute_with_states_and_anchors_in(&df, &node, Default::default(), &mut budget).unwrap();
+    assert_eq!(values.len(), rows);
+    assert!(!values.is_valid(6 * (100_000 - 1) - 1));
+    assert!(values.is_valid(rows - 1));
+    assert!((values.get_f64(rows - 1) - 1.0).abs() < 1e-12);
+    assert!(after.is_some() && before.is_some());
 }
 
 #[test]
@@ -352,17 +377,20 @@ fn raw_warmup_and_lazy_checkpoint_anchor_replay_refuse_over_memory_anchors() {
 
     // Both an unanchored frame and a frame with a short raw warm-up checkpoint
     // need to replay from the history's start.
-    let mut frame = zero_col_frame(rows - case * 10).with_origin(case * 10).unwrap();
+    let full = zero_col_frame(rows);
+    let point_binding = checkpoints::binding(&full, &node, 0, 10);
+    let mut frame = checkpoints::retained(&full, case * 10);
     frame.set_computed_column(
         &expr,
         Column::f64(vec![f64::NAN; frame.height()]),
         Arc::new((*node).clone()),
-        reach,
+        reach, point_binding.key.clone(), Default::default(),
     ).unwrap();
     if case == 1 {
         let mut carried = frame.continuation().unwrap();
         carried.computed[0].since = 0;
-        carried.computed[0].checkpoint = Some(Checkpoint::with_raw(9, 10, Vec::new()));
+        carried.source_history = full.continuation().unwrap().source_history;
+        carried.computed[0].checkpoint = Some(Checkpoint::with_raw(point_binding, Vec::new()).unwrap());
         let base = DataFrame::new(frame.names().to_vec(), frame.columns().to_vec(), None).unwrap();
         frame = base.with_continuation(carried, |_| Ok((Arc::new((*node).clone()), reach)), |_, _| true).unwrap();
     }
@@ -384,18 +412,17 @@ fn raw_warmup_and_lazy_checkpoint_anchor_replay_refuse_over_memory_anchors() {
 fn small_recursive_anchors_and_non_anchored_exec_stay_exact() {
     let df = finite_anchor_frame(6000);
     let n = df.height();
-    for (expr, spacing, first) in [
-        ("ema:600", 512, 1024),
-        ("adx:300", 512, 1024),
-        ("apo:2,100,8", 625, 625),
-        ("stochrsi.k:2,600", 612, 612),
-        ("stoch_momentum:2,100", 512, 512),
-        ("ema:600 + 1", 1214, 1214),
+    for expr in [
+        "ema:600", "adx:300", "apo:2,100,8", "stochrsi.k:2,600",
+        "stoch_momentum:2,100", "ema:600 + 1",
     ] {
         let node = parse(expr).unwrap();
         let plain = execute(&df, &node, Default::default()).unwrap().to_f64_vec().unwrap();
         measure_anchor_capture(&df, &node, expr);
         let (cached, after, before, anchors) = execute_for_cache(&df, &node, Default::default()).unwrap();
+        let terminal = initial_state(&df, &node, n, Default::default()).unwrap().unwrap();
+        let spacing = volas_core::dataframe::ANCHOR_SPACING.max(terminal.len());
+        let first = (volas_directive::lookback::lookback(&node) + 1).div_ceil(spacing) * spacing;
         let got = cached.to_f64_vec().unwrap();
         assert!(
             got.iter().zip(&plain).all(|(a, b)| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan()),
@@ -415,7 +442,7 @@ fn small_recursive_anchors_and_non_anchored_exec_stay_exact() {
                 cp.at
             );
         }
-        assert_eq!(after.as_deref().map(bits), initial_state(&df, &node, n, Default::default()).unwrap().as_deref().map(bits), "{expr}: after state");
+        assert_eq!(after.as_deref().map(bits), Some(bits(&terminal)), "{expr}: after state");
         assert_eq!(before.as_deref().map(bits), initial_state(&df, &node, n - 1, Default::default()).unwrap().as_deref().map(bits), "{expr}: before state");
     }
 }
@@ -520,7 +547,7 @@ fn ema_200000_plan_covers_co_resident_allocations() {
     }
 }
 
-type Capture = (Column, Option<Vec<f64>>, Option<Vec<f64>>, Vec<Checkpoint>);
+type Capture = volas_directive::exec::WithCheckpoints;
 
 fn measure_anchor_capture(
     frame: &DataFrame, node: &volas_directive::types::Ast, expr: &str,

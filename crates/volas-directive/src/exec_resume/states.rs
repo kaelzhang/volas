@@ -1,13 +1,13 @@
 //! Execute directives and capture typed checkpoints from the same pass.
 
 use volas_core::{Checkpoint, Column, DataFrame, IndicatorOptions, Result, StateWords};
-use volas_core::dataframe::StateBuffer;
+use volas_core::dataframe::{RingLayout, StateBuffer};
 
 use crate::operands::{Frame, Operands};
 use crate::types::{Ast, Continuation};
 use super::anchor_plan::AnchorPlan;
 use super::plan::{AdmittedDirective, AnchorSchedule, DirectiveExecPlan, ExecMode};
-use volas_core::materialization::MemoryBudget;
+use volas_core::materialization::{MemoryBudget, StateWorkspace};
 
 /// The terminal and penultimate continuation states, when available.
 pub type TerminalStates = (Option<StateWords>, Option<StateWords>);
@@ -15,9 +15,20 @@ pub type TerminalStates = (Option<StateWords>, Option<StateWords>);
 /// A column's values and its carried states `(state, state_before_last)`.
 pub type WithStates = (Column, Option<StateWords>, Option<StateWords>);
 /// Values, terminal states, and same-pass framed continuation snapshots.
-pub(super) type WithAnchors = (Column, Option<Vec<f64>>, Option<Vec<f64>>, Vec<(usize, volas_core::StateWords)>);
+pub(super) type WithAnchors = (Column, Option<Vec<f64>>, Option<Vec<f64>>, super::state::FramedBatch);
 /// Public result with checkpoints owned by the continuation representation.
 pub type WithCheckpoints<T = StateWords> = (Column, Option<T>, Option<T>, Vec<Checkpoint>);
+
+/// Terminal states selected for the destination's valid rows. Replay inputs can
+/// include hidden lead and raw history, including the penultimate row of a
+/// one-row destination.
+pub(crate) fn publication_endpoints<T>([after, before]: [Option<T>; 2], valid_rows: usize) -> [Option<T>; 2] {
+    if valid_rows == 0 {
+        return [None, None];
+    }
+    let before = before.filter(|_| valid_rows >= 2 && after.is_some());
+    [after, before]
+}
 
 pub(super) fn scheduled_plan<'a>(
     df: &'a DataFrame, node: &'a Ast, want_anchors: bool,
@@ -51,6 +62,7 @@ pub fn execute_with_states(df: &DataFrame, node: &Ast, options: IndicatorOptions
     crate::exec::validate_clocks(frame, node.node())?;
     let (column, state, before, _) = execute_marked(frame, &node, &[])?;
     let frame = frame.with_resident(column.storage_bytes());
+    let (state, before) = super::mavp::seal_endpoints(frame, &node, df.height(), state, before)?;
     let (state, before) = freeze_endpoints(frame, state, before)?;
     Ok((column, state, before))
 }
@@ -69,8 +81,10 @@ pub fn execute_with_states_and_anchors_in(df: &DataFrame, node: &Ast, options: I
     let requested = scheduled_marks(frame, &node, true, &mut scope)?;
     let frame = frame.with_storage(Some(&requested.storage));
     let (column, state, before, points) = execute_planned(frame, &node, &requested.marks, true)?;
-    let anchors = super::history::publish_checkpoints(frame, &node, points)?;
-    let frame = frame.with_resident(column.storage_bytes() + super::history::anchors_bytes(&anchors, anchors.capacity()));
+    drop(requested.marks);
+    let live = publication_inputs(&column, state.as_ref(), before.as_ref());
+    let (anchors, anchor_bytes) = super::history::publish_checkpoints(frame.with_resident(live), &node, points)?;
+    let frame = frame.with_resident(column.allocated_bytes() + anchor_bytes);
     let (state, before) = freeze_endpoints(frame, state, before)?;
     scope.commit();
     Ok((column, state, before, anchors))
@@ -90,11 +104,53 @@ pub fn execute_for_cache(df: &DataFrame, node: &Ast, options: IndicatorOptions) 
 #[doc(hidden)]
 pub fn execute_for_live_cache(df: &DataFrame, node: &Ast, options: IndicatorOptions, resident: u128) -> Result<WithCheckpoints<StateBuffer>> {
     let node = crate::bind::bind_for_execution(df, node)?;
-    cache_pass(df, &node, options, resident, super::recurrence::CACHE_ENDPOINT_HEADERS,
-        |frame, after, before| super::recurrence::cache_endpoints(frame, after, before))
+    use super::state::inline::{self, InlineRecurrence};
+    let recurrence = match node.continuation() {
+        Continuation::Own(command) if matches!(command.name.as_str(), "ema" | "atr") => {
+            super::recurrence::typed_codec(&super::bound(command), options)?
+                .map(|(codec, _)| {
+                    let width = codec.ring_state_words()?;
+                    let base = df.height().saturating_sub(1).max(1);
+                    let both_full = codec.state_words_for_prefix(base)? == width;
+                    Ok::<_, volas_core::VolasError>((command.name.as_str(), width, both_full))
+                }).transpose()?
+        }
+        _ => None,
+    };
+    let inline = recurrence.is_some_and(|(name, width, _)| InlineRecurrence::supports(name, width.saturating_add(1)));
+    let wide_atr = recurrence.filter(|(name, _, full)| *name == "atr" && !inline && *full && df.height() > 0)
+        .map(|(_, width, _)| width);
+    let headers = if inline {
+        inline::HEADER_BYTES
+    } else if let Some(kernel_words) = wide_atr {
+        RingLayout::HEADER_BYTES + RingLayout { reach: 0, slots: 0, kernel_words }.live_bytes()?
+    } else {
+        super::recurrence::CACHE_ENDPOINT_HEADERS
+    };
+    cache_pass(df, &node, options, resident, headers, |frame, after, before| {
+        if let (true, Some(after)) = (inline, after.as_ref()) {
+            return inline::cache_endpoints(frame, after, before.as_ref());
+        }
+        if let (Some(width), Some(after_words)) = (wide_atr, after.as_ref()) {
+            let kernel = super::state::typed_words(after_words).filter(|words| words.len() == width);
+            let previous = before.as_deref().and_then(super::state::typed_words)
+                .filter(|words| words.len() == width);
+            if let Some(kernel) = kernel.filter(|_| before.is_none() || previous.is_some()) {
+                let input = (after_words.capacity() + before.as_ref().map_or(0, Vec::capacity)) as u128 * 8;
+                let storage = frame.storage().expect("cache execution is admitted");
+                let mut workspace = StateWorkspace::admit_in(&mut storage.state_credit(
+                    "cache ATR endpoints", input, headers,
+                )?)?;
+                return StateBuffer::kernel_ring_in_workspace(
+                    kernel, previous, after_words.len(), super::state::ring::encode_recurrence, &mut workspace,
+                );
+            }
+        }
+        super::recurrence::cache_endpoints(frame, after, before)
+    })
 }
 
-pub(super) fn freeze_endpoints(
+pub(crate) fn freeze_endpoints(
     frame: Frame<'_>, after: Option<Vec<f64>>, before: Option<Vec<f64>>,
 ) -> Result<TerminalStates> {
     let before_bytes = before.as_ref().map_or(0, |words| words.capacity() as u128 * 8);
@@ -116,16 +172,22 @@ fn cache_pass<T>(
     let requested = plan.admit(&mut MemoryBudget::host_default(), Some(marks))?;
     let frame = frame.with_storage(Some(&requested.storage)).with_resident(resident);
     let (column, state, before, points) = execute_planned(frame, node, &requested.marks, true)?;
-    let anchors = super::history::publish_checkpoints(frame, node, points)?;
-    let publication = column.storage_bytes()
-        + requested.marks.capacity() as u128 * size_of::<usize>() as u128
-        + anchors.capacity() as u128 * size_of::<volas_core::Checkpoint>() as u128;
+    drop(requested.marks);
+    let [state, before] = publication_endpoints([state, before], df.height());
+    let live = publication_inputs(&column, state.as_ref(), before.as_ref());
+    let (anchors, anchor_bytes) = super::history::publish_checkpoints(frame.with_resident(live), node, points)?;
+    let publication = column.allocated_bytes() + anchor_bytes;
     let [state, before] = endpoints(frame.with_resident(publication), state, before)?;
     Ok((column, state, before, anchors))
 }
 
+fn publication_inputs(column: &Column, after: Option<&Vec<f64>>, before: Option<&Vec<f64>>) -> u128 {
+    column.allocated_bytes()
+        + (after.map_or(0, Vec::capacity) as u128 + before.map_or(0, Vec::capacity) as u128) * 8
+}
+
 pub(super) fn execute_marked(df: Frame<'_>, node: &Ast, requested: &[usize]) -> Result<WithAnchors> {
-    let capture = AnchorPlan::for_marks(node, requested);
+    let capture = AnchorPlan::for_marks(node, requested, df.options());
     if df.storage().is_some() {
         return execute_planned(df, node, requested, false);
     }
@@ -134,24 +196,44 @@ pub(super) fn execute_marked(df: Frame<'_>, node: &Ast, requested: &[usize]) -> 
     execute_planned(df.with_storage(Some(&plan.storage)), node, requested, false)
 }
 
+/// The kernel carries its own history. Any unevaluated operand must be readable
+/// from a bounded physical tail or from an earlier node's output ring.
+pub(super) fn can_carry(node: &Ast, options: IndicatorOptions) -> bool {
+    can_carry_prefix(node, options, None)
+}
+
+pub(super) fn can_carry_prefix(node: &Ast, options: IndicatorOptions, full_prefix: Option<usize>) -> bool {
+    let needs_prefix = |node: &crate::types::BoundNode| super::needs_observation_prefix(node, options);
+    match node.continuation() {
+        Continuation::Own(cmd) => !cmd.series.iter().any(needs_prefix)
+            && super::recurrence::typed_codec(&super::bound(cmd), options).is_ok_and(|codec| codec.is_some()),
+        Continuation::Chain(plan) => {
+            // An observation window can evaluate from a complete output prefix.
+            (!needs_prefix(&plan.top) || full_prefix.is_some_and(|rows| rows <= plan.span))
+                && plan.nodes.iter().all(|child| can_carry(child, options))
+        }
+        Continuation::None => false,
+    }
+}
+
 pub(super) fn execute_planned(df: Frame<'_>, node: &Ast, requested: &[usize], periodic: bool) -> Result<WithAnchors> {
-    if !super::can_carry(node, df.options()) {
+    if !can_carry(node, df.options()) {
         let column = crate::exec::evaluate_node(df, node.node())?;
-        return Ok((column, None, None, Vec::new()));
+        return Ok((column, None, None, Default::default()));
     }
     if super::chain::chained(node) {
-        return super::chain::evaluate(df, node, requested, false, periodic);
+        return super::chain::evaluate(df, node, requested, false);
     }
     if let Continuation::Own(cmd) = node.continuation() {
         let cmd = super::bound(cmd);
         crate::exec::cycle::validate_clocks(&cmd, df.options())?;
         let ops = Operands::new(df, cmd.series);
-        if let Some(pass) = super::recurrence::typed_pass(&ops, &cmd, requested)? {
+        if let Some(pass) = super::recurrence::typed_pass(&ops, &cmd, requested, periodic)? {
             return Ok(pass);
         }
     }
     let column = crate::exec::evaluate_node(df, node.node())?;
-    Ok((column, None, None, Vec::new()))
+    Ok((column, None, None, Default::default()))
 }
 
 /// The carried states of `node` over `df`'s rows: the state as of the row before the
@@ -163,20 +245,23 @@ pub fn capture_states(df: &DataFrame, node: &Ast, options: IndicatorOptions) -> 
     let storage = DirectiveExecPlan::execution(frame, &node, df.height(), ExecMode::WithStates)?;
     let frame = frame.with_storage(Some(&storage));
     let (state, before) = capture_in(frame, &node)?;
+    let (state, before) = super::mavp::seal_endpoints(frame, &node, df.height(), state, before)?;
     freeze_endpoints(frame, state, before)
 }
 
-fn capture_in(df: Frame<'_>, node: &Ast) -> Result<(Option<Vec<f64>>, Option<Vec<f64>>)> {
+pub(super) type EndpointWords = (Option<Vec<f64>>, Option<Vec<f64>>);
+
+fn capture_in(df: Frame<'_>, node: &Ast) -> Result<EndpointWords> {
     let h = df.height();
     if h == 0 {
         return Ok((None, None));
     }
-    let before = super::initial_state::initial_state_in(df, node, h - 1)?;
+    let before = super::initial_state::capture_prefix(df, node, h - 1)?;
     let resumed = match &before {
         Some(words) => super::resume::resume_carried(df, node, words, h - 1..h, df.origin(), super::prefix::Use::Preserve)?,
         None => None,
     };
-    let after = match resumed { Some((_, state)) => Some(state), None => super::initial_state::initial_state_in(df, node, h)? };
+    let after = match resumed { Some((_, state)) => Some(state), None => super::initial_state::capture_prefix(df, node, h)? };
     Ok(match after {
         Some(after) => (Some(after), before),
         None => (None, None),

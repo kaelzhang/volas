@@ -4,7 +4,7 @@
 use pyo3::exceptions::{PyIndexError, PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PySlice;
-use volas_core::{Column, DataFrame, Derivation, IndicatorOptions};
+use volas_core::{Column, DType, DataFrame, Derivation, IndicatorOptions};
 use volas_directive::parse;
 
 #[allow(unused_imports)]
@@ -109,7 +109,7 @@ impl PyDataFrame {
         if converts_cached_column && this.window.is_some() {
             this.require_fresh()?;
         }
-        let col = this.whole_column(&name, values)?;
+        let (col, protected_rows) = this.whole_column(&name, values)?;
         // A data column under a name a cached directive reads as a command is refused;
         // replacing a column stales the caches that may read it (inside `set_column`).
         let names = [name.as_str()];
@@ -121,13 +121,13 @@ impl PyDataFrame {
         match this.tf.as_mut() {
             Some(tfs) => {
                 let mut next = this.inner.try_clone().map_err(pyerr)?; // shares every buffer the write keeps
-                next.set_column(&name, col).map_err(pyerr)?;
+                next.set_column_preserving_prefix(&name, col, protected_rows).map_err(pyerr)?;
                 tfs.write(TfWrite::Frame {
                     inner: &mut this.inner,
                     next,
                 })?
             }
-            None => this.inner.set_column(&name, col).map_err(pyerr)?,
+            None => this.inner.set_column_preserving_prefix(&name, col, protected_rows).map_err(pyerr)?,
         }
         this.record_write();
         if converts_cached_column {
@@ -336,10 +336,10 @@ impl PyDataFrame {
     /// windowed frame writes its visible rows only: its hidden margin keeps the history it
     /// holds — an existing column's own values, in the new values' dtype, which must hold
     /// them exactly — or, for a new column, missing values.
-    fn whole_column(&self, name: &str, values: Column) -> PyResult<Column> {
+    fn whole_column(&self, name: &str, values: Column) -> PyResult<(Column, usize)> {
         let (start, rows) = self.logical_range();
         if start == 0 {
-            return Ok(values);
+            return Ok((values, 0));
         }
         if values.len() != rows {
             return Err(PyValueError::new_err(format!(
@@ -354,33 +354,36 @@ impl PyDataFrame {
                  hidden rows (the max_lookback margin) hold values {dtype} cannot hold exactly"
             ))
         };
-        let mut col = match self.inner.column(name) {
+        let (mut col, protected_rows) = match self.inner.column(name) {
             Ok(old) => {
                 let hidden = old.slice(0, start).map_err(pyerr)?;
                 let kept = hidden.convert_lossless(dtype).map_err(|_| inexact())?;
-                // a float narrowing rounds by design: every hidden value must survive it
-                if dtype.is_float() && hidden.dtype().is_float() {
-                    let (was, now) = (hidden.to_f64_vec().map_err(pyerr)?, kept.to_f64_vec().map_err(pyerr)?);
-                    if was
-                        .iter()
-                        .zip(&now)
-                        .any(|(a, b)| a.to_bits() != b.to_bits() && !(a.is_nan() && b.is_nan()))
-                    {
-                        return Err(inexact());
+                let narrows_float = old.dtype() == DType::F64 && dtype == DType::F32;
+                if narrows_float && (0..start).any(|row| {
+                    if !hidden.is_valid(row) {
+                        return false;
                     }
+                    let was = hidden.get_f64(row);
+                    let now = kept.get_f64(row);
+                    was.to_bits() != now.to_bits() && !(was.is_nan() && now.is_nan())
+                }) {
+                    return Err(inexact());
                 }
-                kept
+                let preserves_raw = !self.inner.is_computed(name)
+                    && (narrows_float
+                        || Column::history_join_dtype(old.dtype(), dtype).is_ok_and(|joined| joined == dtype));
+                (kept, if preserves_raw { start } else { 0 })
             }
             Err(_) => {
                 let total_rows = start.saturating_add(values.len());
                 let total_bytes = volas_core::na_storage_bytes(dtype, start)
                     .saturating_add(values.storage_bytes());
                 volas_core::admit_bytes(total_rows, total_bytes, "window column values").map_err(pyerr)?;
-                Column::na_of(dtype, start).map_err(pyerr)?
+                (Column::na_of(dtype, start).map_err(pyerr)?, 0)
             }
         };
         col.append(&values).map_err(pyerr)?;
-        Ok(col)
+        Ok((col, protected_rows))
     }
 
     /// The one path every append form takes once its rows are built: a time-frame frame

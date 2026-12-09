@@ -31,13 +31,13 @@ use std::any::Any;
 use std::fmt;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 #[path = "buffer/shared.rs"]
 mod shared;
 pub(crate) use shared::Appender;
-use shared::Allocation;
+use shared::{Allocation, SharedAllocation};
 use crate::missing::{self, InputFact, scan_nan};
 
 #[path = "buffer/input_fact.rs"]
@@ -46,7 +46,7 @@ mod input_fact;
 /// What keeps a view's bytes alive.
 enum Owner<T> {
     /// A volas-owned growable allocation, shared by every view cloned from it.
-    Shared(Arc<Allocation<T>>),
+    Shared(SharedAllocation<T>),
     /// The guard of a zero-copy range of foreign or immutable Rust-owned memory.
     Foreign(Arc<dyn Any + Send + Sync>),
 }
@@ -60,43 +60,42 @@ const IMMUTABLE_UNKNOWN: u8 = 5;
 // A bounded immutable range was checked for the lower bound and did not meet it.
 const TESTED_FLOOR: u8 = 0x80;
 
-/// Where a buffer keeps its NaN fact: an atomic fact for a float element (with an unknown
-/// immutable-range marker; a query
-/// records it through `&self` on a `Sync` buffer; every thread derives the same value
-/// from the same immutable bytes, so `Relaxed` suffices), nothing at all for an
-/// element that cannot be NaN.
+// The two unmasked facts each occupy a byte. The upper bits cache a
+// validity-versioned observation; versions beyond the field are scanned.
+const NAN_SHIFT: u32 = 0;
+const INPUT_SHIFT: u32 = 8;
+const VALID_SHIFT: u32 = 16;
+const VALID_FIELDS: u64 = u64::MAX << VALID_SHIFT;
+
+/// Storage for a float buffer's facts. Non-floating buffers carry no memo.
 pub trait NanFact: Send + Sync {
     #[doc(hidden)]
-    fn new(state: u8) -> Self;
+    fn new(bits: u64) -> Self;
     #[doc(hidden)]
-    fn get(&self) -> u8;
+    fn load(&self) -> u64;
     #[doc(hidden)]
-    fn set(&self, state: u8);
+    fn update(&self, mask: u64, bits: u64);
 }
 
 impl NanFact for () {
     #[inline]
-    fn new(_: u8) -> Self {}
+    fn new(_: u64) -> Self {}
     #[inline]
-    fn get(&self) -> u8 {
-        UNKNOWN
-    }
+    fn load(&self) -> u64 { 0 }
     #[inline]
-    fn set(&self, _: u8) {}
+    fn update(&self, _: u64, _: u64) {}
 }
 
-impl NanFact for AtomicU8 {
+impl NanFact for AtomicU64 {
     #[inline]
-    fn new(state: u8) -> Self {
-        AtomicU8::new(state)
-    }
+    fn new(bits: u64) -> Self { Self::new(bits) }
+
     #[inline]
-    fn get(&self) -> u8 {
-        self.load(Ordering::Relaxed)
-    }
+    fn load(&self) -> u64 { self.load(Ordering::Relaxed) }
+
     #[inline]
-    fn set(&self, state: u8) {
-        self.store(state, Ordering::Relaxed);
+    fn update(&self, mask: u64, bits: u64) {
+        let _ = self.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| Some((current & !mask) | bits));
     }
 }
 
@@ -109,7 +108,7 @@ pub trait Element: Copy {
 macro_rules! element {
     ($nan:ty: $($t:ty),*) => { $(impl Element for $t { type Nan = $nan; })* };
 }
-element!(AtomicU8: f64, f32);
+element!(AtomicU64: f64, f32);
 element!((): i64, i32, u8, u64, bool);
 
 /// A typed contiguous buffer: a view of a shared volas-owned allocation, or a
@@ -120,9 +119,7 @@ pub struct Buffer<T: Element> {
     len: usize,
     owner: Owner<T>,
     /// The memoized NaN fact (`UNKNOWN` / `NO_NAN` / `SOME_NAN`) of a float buffer.
-    nan: T::Nan,
-    input: T::Nan,
-    valid_facts: AtomicU64,
+    facts: T::Nan,
 }
 
 // SAFETY: a foreign view is only constructed (via `from_foreign`) with a `Send + Sync`
@@ -138,9 +135,7 @@ impl<T: Element> Buffer<T> {
             ptr,
             len,
             owner,
-            nan: T::Nan::new(nan),
-            input: T::Nan::new(if nan == IMMUTABLE_UNKNOWN { IMMUTABLE_UNKNOWN } else { UNKNOWN }),
-            valid_facts: AtomicU64::new(0),
+            facts: T::Nan::new(u64::from(nan) | (u64::from(if nan == IMMUTABLE_UNKNOWN { IMMUTABLE_UNKNOWN } else { UNKNOWN }) << INPUT_SHIFT)),
         }
     }
 
@@ -149,7 +144,7 @@ impl<T: Element> Buffer<T> {
     pub fn from_vec(v: Vec<T>) -> Self {
         let len = v.len();
         let alloc = Allocation::new(v);
-        Buffer::with(alloc.ptr(), len, Owner::Shared(Arc::new(alloc)), UNKNOWN)
+        Buffer::with(alloc.ptr(), len, Owner::Shared(SharedAllocation::from_vec_owner(alloc)), UNKNOWN)
     }
 
     /// An owned buffer from a `Vec` whose values are already known to hold no NaN.
@@ -157,7 +152,11 @@ impl<T: Element> Buffer<T> {
     pub(crate) fn from_vec_no_nan(v: Vec<T>) -> Self {
         let len = v.len();
         let alloc = Allocation::new(v);
-        Buffer::with(alloc.ptr(), len, Owner::Shared(Arc::new(alloc)), NO_NAN)
+        Buffer::with(alloc.ptr(), len, Owner::Shared(SharedAllocation::from_vec_owner(alloc)), NO_NAN)
+    }
+
+    pub(crate) fn empty() -> Self {
+        Buffer::with(NonNull::dangling(), 0, Owner::Shared(SharedAllocation::empty()), UNKNOWN)
     }
 
     /// A zero-copy borrow of foreign memory.
@@ -208,22 +207,32 @@ impl<T: Element> Buffer<T> {
 
     #[inline]
     fn nan_state(&self) -> u8 {
-        self.nan.get()
+        (self.facts.load() >> NAN_SHIFT) as u8
     }
 
     #[inline]
     fn set_nan_state(&self, state: u8) {
-        self.nan.set(state);
+        self.facts.update(0xff << NAN_SHIFT, u64::from(state) << NAN_SHIFT);
+    }
+
+    #[inline]
+    fn input_state(&self) -> u8 {
+        (self.facts.load() >> INPUT_SHIFT) as u8
+    }
+
+    #[inline]
+    fn set_input_state(&self, state: u8) {
+        self.facts.update(0xff << INPUT_SHIFT, u64::from(state) << INPUT_SHIFT);
     }
 
     #[inline]
     fn forget_valid_float_facts(&mut self) {
-        *self.valid_facts.get_mut() = 0;
+        self.facts.update(VALID_FIELDS, 0);
     }
 
     #[inline]
     fn subrange_input_state(&self) -> u8 {
-        let state = self.input.get() & !TESTED_FLOOR;
+        let state = self.input_state() & !TESTED_FLOOR;
         InputFact::from_state(state).and_then(InputFact::subrange).map_or(UNKNOWN, |fact| fact as u8)
     }
 }
@@ -249,7 +258,7 @@ impl<T: Element + Send + Sync + 'static> Buffer<T> {
         let buffer = Self::from_shared_range(owner, range)?;
         let absence = input.and_then(InputFact::subrange);
         if nan_free || absence.is_some() { buffer.set_nan_state(NO_NAN); }
-        if let Some(fact) = absence { buffer.input.set(fact as u8); }
+        if let Some(fact) = absence { buffer.set_input_state(fact as u8); }
         Some(buffer)
     }
 
@@ -263,11 +272,25 @@ impl<T: Element + Send + Sync + 'static> Buffer<T> {
     pub fn keepalive(&self) -> Arc<dyn Any + Send + Sync> {
         match &self.owner {
             Owner::Shared(alloc) => {
-                alloc.publish(self.len);
-                alloc.clone()
+                alloc.keepalive(self.ptr, self.len)
             },
             Owner::Foreign(guard) => guard.clone(),
         }
+    }
+}
+
+impl Buffer<f64> {
+    /// Adopt an admitted result Vec. The shared header is created by the first
+    /// clone or export, while writes through the sole owner can use the Vec directly.
+    pub(crate) fn from_unique_vec(values: Vec<f64>) -> Self {
+        let (ptr, len, owner) = SharedAllocation::take_unique_vec(values);
+        Self::with(ptr, len, Owner::Shared(owner), UNKNOWN)
+    }
+}
+
+impl<T: Element> Drop for Buffer<T> {
+    fn drop(&mut self) {
+        self.release_unique_storage();
     }
 }
 
@@ -336,36 +359,6 @@ pub(crate) struct ValidFloatFacts(u64);
 impl ValidFloatFacts {
     const EMPTY: Self = Self(InputFact::WithinBand as u64);
 
-    fn scan<T: Float + Into<f64>>(values: &[T], valid: &crate::Validity, start: usize) -> Self {
-        let dense = valid.null_count() == 0;
-        let mut facts = Self::EMPTY;
-        for (offset, &value) in values.iter().enumerate() {
-            if dense || valid.is_valid_in_bounds(start + offset) {
-                let value = value.into();
-                let input = InputFact::of(value);
-                let input = if input == InputFact::Bounded
-                    && (value == 0.0 || value.abs() >= missing::INPUT_MAGNITUDE_FLOOR)
-                {
-                    InputFact::WithinBand
-                } else {
-                    input
-                };
-                let flags = if value.is_nan() {
-                    NAN_BIT
-                } else if value.is_infinite() {
-                    INFINITY_BIT
-                } else {
-                    0
-                };
-                facts = facts.merge(Self(input as u64 | flags));
-                if facts.0 == (InputFact::NonFinite as u64 | NAN_BIT | INFINITY_BIT) {
-                    break;
-                }
-            }
-        }
-        facts
-    }
-
     fn merge(self, other: Self) -> Self {
         let flags = (self.0 | other.0) & !INPUT_BITS;
         Self(flags | (self.0 & INPUT_BITS).max(other.0 & INPUT_BITS))
@@ -396,7 +389,7 @@ impl<T: Float + Into<f64>> Buffer<T> {
     }
 
     pub(crate) fn known_valid_float_facts(&self, valid: &crate::Validity) -> Option<ValidFloatFacts> {
-        let state = self.valid_facts.load(Ordering::Relaxed);
+        let state = self.facts.load() >> VALID_SHIFT;
         if state == 0 || Some(state >> FLOAT_FACT_BITS) != valid.fact_version() {
             return None;
         }
@@ -404,9 +397,10 @@ impl<T: Float + Into<f64>> Buffer<T> {
     }
 
     fn remember_valid_float_facts(&self, valid: &crate::Validity, facts: ValidFloatFacts) {
-        if !self.is_borrowed() || self.input.get() == IMMUTABLE_UNKNOWN || self.known_input_fact().is_some() {
-            if let Some(version) = valid.fact_version() {
-                self.valid_facts.store((version << FLOAT_FACT_BITS) | facts.0, Ordering::Relaxed);
+        if !self.is_borrowed() || self.input_state() == IMMUTABLE_UNKNOWN || self.known_input_fact().is_some() {
+            if let Some(version) = valid.fact_version().filter(|&v| v <= u64::MAX >> (VALID_SHIFT + FLOAT_FACT_BITS)) {
+                let fields = ((version << FLOAT_FACT_BITS) | facts.0) << VALID_SHIFT;
+                self.facts.update(VALID_FIELDS, fields);
             }
         }
     }
@@ -449,8 +443,8 @@ impl<T: Float> Buffer<T> {
     #[inline(never)]
     fn learn_input_fact(&self) -> InputFact {
         let fact = T::scan_input(self.as_slice());
-        if self.input.get() == IMMUTABLE_UNKNOWN || !self.is_borrowed() {
-            self.input.set(fact as u8);
+        if self.input_state() == IMMUTABLE_UNKNOWN || !self.is_borrowed() {
+            self.set_input_state(fact as u8);
             // Finiteness proves structural NaN absence. Only a non-finite column
             // may need a structural NaN scan, because it can hold infinities alone.
             if fact != InputFact::NonFinite {
@@ -465,7 +459,7 @@ impl<T: Float> Buffer<T> {
     /// The computation input fact without a scan.
     #[inline]
     pub fn known_input_fact(&self) -> Option<InputFact> {
-        InputFact::from_state(self.input.get() & !TESTED_FLOOR)
+        InputFact::from_state(self.input_state() & !TESTED_FLOOR)
     }
 
     /// Whether any computation input is non-finite.
@@ -524,7 +518,7 @@ impl<T: Float> Buffer<T> {
         let state = if fact == InputFact::NonFinite && scan_nan(&owned) { SOME_NAN } else { NO_NAN };
         self.replace_storage(owned);
         self.set_nan_state(state);
-        self.input.set(fact as u8);
+        self.set_input_state(fact as u8);
     }
 
     /// Append `other`'s values (in place when this view sits at the end of its
@@ -547,13 +541,13 @@ impl<T: Float> Buffer<T> {
         let state = self.nan_state().max(if nan { SOME_NAN } else { UNKNOWN });
         self.push_slice(other);
         self.set_nan_state(state);
-        self.input.set(input);
+        self.set_input_state(input);
     }
 
     /// Append `len` copies of `value`, keeping the NaN fact.
     pub fn append_repeated(&mut self, value: T, len: usize) {
         self.own();
-        let input = if len > 0 { self.input_after_append(T::input_fact(value)) } else { self.input.get() };
+        let input = if len > 0 { self.input_after_append(T::input_fact(value)) } else { self.input_state() };
         let added = if len > 0 && value.is_nan_value() {
             SOME_NAN
         } else {
@@ -562,12 +556,12 @@ impl<T: Float> Buffer<T> {
         let state = self.nan_state().max(added);
         self.push_repeated(value, len);
         self.set_nan_state(state);
-        self.input.set(input);
+        self.set_input_state(input);
     }
 
     #[inline]
     fn input_after_append(&self, added: InputFact) -> u8 {
-        let before = self.input.get() & !TESTED_FLOOR;
+        let before = self.input_state() & !TESTED_FLOOR;
         if before == UNKNOWN && added != InputFact::NonFinite { UNKNOWN }
         else { before.max(added as u8) }
     }
@@ -592,7 +586,7 @@ impl<T: Float> Buffer<T> {
     pub fn scatter(&mut self, positions: &[usize], value: impl Fn(usize) -> T) {
         self.own();
         let before = self.nan_state();
-        let input_before = self.input.get() & !TESTED_FLOOR;
+        let input_before = self.input_state() & !TESTED_FLOOR;
         // The rows from the lowest written position on are the ones a write touches.
         let from = positions.iter().copied().min().unwrap_or(self.len);
         let w = self.tail_mut(from);
@@ -607,7 +601,7 @@ impl<T: Float> Buffer<T> {
         }
         let left_input = positions.iter().map(|&p| T::input_fact(w[p - from])).max().unwrap_or(InputFact::Bounded);
         let left_nan = positions.iter().any(|&p| w[p - from].is_nan_value());
-        self.input.set(if left_input == InputFact::NonFinite { left_input as u8 }
+        self.set_input_state(if left_input == InputFact::NonFinite { left_input as u8 }
             else if covered_nonfinite || input_before == UNKNOWN { UNKNOWN }
             else { input_before.max(left_input as u8) });
         self.set_nan_state(if left_nan {
@@ -635,15 +629,11 @@ impl<T: Element + Clone> Clone for Buffer<T> {
     fn clone(&self) -> Self {
         let owner = match &self.owner {
             Owner::Shared(alloc) => {
-                alloc.publish(self.len);
-                Owner::Shared(Arc::clone(alloc))
+                Owner::Shared(alloc.share(self.ptr, self.len))
             },
             Owner::Foreign(guard) => Owner::Foreign(Arc::clone(guard)),
         };
-        let mut out = Buffer::with(self.ptr, self.len, owner, self.nan_state());
-        out.input.set(self.input.get());
-        *out.valid_facts.get_mut() = self.valid_facts.load(Ordering::Relaxed);
-        out
+        Buffer { ptr: self.ptr, len: self.len, owner, facts: T::Nan::new(self.facts.load()) }
     }
 }
 
@@ -675,393 +665,8 @@ impl<T: Element> FromIterator<T> for Buffer<T> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn copied_ranges_preserve_absence_facts_and_forget_presence() {
-        let owner = Arc::new(vec![1.0, f64::INFINITY, 3.0]);
-        let structural = Buffer::from_shared_known_range(Arc::clone(&owner), 0..3, true, None).unwrap();
-        assert_eq!(structural.known_has_nan(), Some(false));
-        assert_eq!(structural.known_has_nonfinite(), None);
-        assert!(structural.has_nonfinite());
-        let mut clean = Buffer::from_shared_known_range(Arc::clone(&owner), 2..3, true, Some(InputFact::Bounded)).unwrap();
-        assert_eq!(clean.known_has_nonfinite(), Some(false));
-        clean.set(0, f64::NEG_INFINITY);
-        assert_eq!(clean.known_has_nonfinite(), Some(true));
-        assert_eq!(owner[2], 3.0);
-        let selected = structural.slice(2, 3).unwrap();
-        assert_eq!(selected.known_has_nonfinite(), None);
-        assert!(!selected.has_nonfinite());
-        assert!(Buffer::from_shared_known_range(owner, 0..4, false, None).is_none());
-    }
-
-    #[test]
-    fn immutable_and_foreign_ranges_keep_distinct_computation_facts() {
-        let mut foreign = borrowed(vec![1.0, f64::INFINITY]);
-        assert!(foreign.has_nonfinite());
-        assert_eq!(foreign.known_has_nonfinite(), None);
-        assert_eq!(foreign.clone().known_has_nonfinite(), None);
-        foreign.set(1, 2.0);
-        assert!(!foreign.has_nonfinite());
-        assert_eq!(foreign.known_has_nonfinite(), Some(false));
-        let owner = Arc::new(vec![1.0, f64::NEG_INFINITY, 3.0]);
-        let clean = Buffer::from_shared_range(owner.clone(), 2..3).unwrap();
-        assert!(!clean.has_nonfinite());
-        assert_eq!(clean.known_has_nonfinite(), Some(false));
-        let dirty = Buffer::from_shared_range(owner, 0..3).unwrap();
-        assert!(dirty.has_nonfinite());
-        assert_eq!(dirty.known_has_nonfinite(), Some(true));
-        assert_eq!(dirty.slice(2, 3).unwrap().known_has_nonfinite(), None);
-        assert!(!dirty.has_nan());
-    }
-
-    #[test]
-    fn computation_facts_follow_every_write_and_leave_nan_validity_alone() {
-        let mut b = Buffer::from_vec(vec![1.0, 2.0, 3.0]);
-        assert_eq!(b.known_has_nonfinite(), None);
-        assert!(!b.has_nonfinite());
-        assert_eq!(b.known_has_nonfinite(), Some(false));
-        b.append(&[f64::INFINITY]);
-        assert!(b.has_nonfinite());
-        assert!(!b.has_nan());
-        b.set(3, 4.0);
-        assert_eq!(b.known_has_nonfinite(), None);
-        assert!(!b.has_nonfinite());
-        let clean = b.clone();
-        b.scatter(&[1, 1], |i| if i == 0 { f64::NEG_INFINITY } else { 2.0 });
-        assert_eq!(b.known_has_nonfinite(), Some(false));
-        b.append_repeated(f64::NEG_INFINITY, 2);
-        assert!(b.has_nonfinite());
-        assert_eq!(clean.known_has_nonfinite(), Some(false));
-        assert_eq!(clean.slice(0, 2).unwrap().known_has_nonfinite(), Some(false));
-        b.truncate(4);
-        assert_eq!(b.known_has_nonfinite(), None);
-        assert!(!b.has_nonfinite());
-        let mut f = Buffer::from_vec(vec![1.0f32]);
-        assert!(!f.has_nonfinite());
-        f.set(0, f32::INFINITY);
-        assert!(f.has_nonfinite());
-        assert!(!f.has_nan());
-    }
-
-    #[test]
-    fn shared_ranges_keep_only_their_values_independent_of_owner_writes() {
-        let mut owner = Arc::new(vec![9.0, 1.0, 2.0, 8.0]);
-        let mut range = Buffer::from_shared_range(Arc::clone(&owner), 1..3).unwrap();
-        let old = Arc::downgrade(&owner);
-        Arc::make_mut(&mut owner)[1] = 7.0;
-        assert_eq!(range.as_slice(), &[1.0, 2.0]);
-        assert!(!range.has_nan());
-        assert_eq!(range.known_has_nan(), Some(false));
-        range.set(0, 3.0);
-        assert!(!range.is_borrowed());
-        assert_eq!(range.as_slice(), &[3.0, 2.0]);
-        assert_eq!(owner.as_slice(), &[9.0, 7.0, 2.0, 8.0]);
-        assert!(old.upgrade().is_none());
-    }
-
-    #[test]
-    fn shared_ranges_validate_bounds_and_keep_exports_alive() {
-        let owner = Arc::new(vec![1.0, f64::NAN]);
-        assert!(Buffer::from_shared_range(Arc::clone(&owner), 2..2).unwrap().is_empty());
-        assert!(Buffer::from_shared_range(Arc::clone(&owner), 2..3).is_none());
-        let reversed = std::ops::Range { start: 1, end: 0 };
-        assert!(Buffer::from_shared_range(Arc::clone(&owner), reversed).is_none());
-        let range = Buffer::from_shared_range(Arc::clone(&owner), 1..2).unwrap();
-        assert!(range.has_nan());
-        assert_eq!(range.known_has_nan(), Some(true));
-        let weak = Arc::downgrade(&owner);
-        let export = range.keepalive();
-        drop(owner);
-        drop(range);
-        assert!(weak.upgrade().unwrap()[1].is_nan());
-        drop(export);
-        assert!(weak.upgrade().is_none());
-    }
-
-    #[test]
-    fn shared_range_nan_facts_describe_only_the_selected_range() {
-        let owner = Arc::new(vec![f64::NAN, 1.0, 2.0]);
-        let missing = Buffer::from_shared_range(Arc::clone(&owner), 0..1).unwrap();
-        let clean = Buffer::from_shared_range(Arc::clone(&owner), 1..3).unwrap();
-        assert_eq!(missing.known_has_nan(), None);
-        assert_eq!(clean.known_has_nan(), None);
-        assert!(missing.has_nan());
-        assert!(!clean.has_nan());
-        assert_eq!(missing.clone().known_has_nan(), Some(true));
-        assert_eq!(clean.clone().known_has_nan(), Some(false));
-        let known = Buffer::from_shared_known_range(owner, 1..2, true, None).unwrap();
-        assert_eq!(known.known_has_nan(), Some(false));
-    }
-
-    /// A `Borrowed` buffer that points into `v`'s data, with `v` (as an `Arc`) as
-    /// the guard keeping it alive — the shape an Arrow import produces.
-    pub(super) fn borrowed(v: Vec<f64>) -> Buffer<f64> {
-        let arc = Arc::new(v);
-        let ptr = NonNull::new(arc.as_slice().as_ptr() as *mut f64).unwrap();
-        let len = arc.len();
-        // SAFETY: `arc` owns the `len` f64 and is moved in as the guard.
-        unsafe { Buffer::from_foreign(ptr, len, arc) }
-    }
-
-    #[test]
-    fn owned_basics() {
-        let b = Buffer::from_vec(vec![1.0, 2.0, 3.0]);
-        assert_eq!(b.len(), 3);
-        assert!(!b.is_empty());
-        assert_eq!(b.as_slice(), &[1.0, 2.0, 3.0]);
-        assert_eq!(&*b, &[1.0, 2.0, 3.0]); // Deref
-        assert!(Buffer::<f64>::from_vec(vec![]).is_empty());
-        assert_eq!(Buffer::from(vec![1.0]).into_vec(), vec![1.0]); // From + into_vec (no copy)
-        assert_eq!(format!("{:?}", b), "[1.0, 2.0, 3.0]"); // Debug
-        assert_eq!(b, b.clone()); // Clone + PartialEq (Owned)
-    }
-
-    #[test]
-    fn borrowed_reads_zero_copy() {
-        let b = borrowed(vec![1.0, 2.0, 3.0]);
-        assert_eq!(b.len(), 3);
-        assert!(!b.is_empty());
-        assert_eq!(b.as_slice(), &[1.0, 2.0, 3.0]);
-        let c = b.clone(); // Clone (Borrowed): shares the guard, no copy
-        assert!(c.is_borrowed());
-        assert_eq!(c.as_slice(), &[1.0, 2.0, 3.0]);
-        assert_eq!(b, c); // PartialEq across two borrowed views
-        assert_eq!(format!("{:?}", b), "[1.0, 2.0, 3.0]");
-    }
-
-    #[test]
-    fn borrowed_write_materialises_cow() {
-        let mut b = borrowed(vec![1.0, 2.0]);
-        assert!(b.is_borrowed());
-        b.extend_from_slice(&[3.0]); // copy-on-write: becomes Owned
-        assert!(!b.is_borrowed());
-        assert_eq!(b.as_slice(), &[1.0, 2.0, 3.0]);
-        // an owned buffer grows in place
-        let at = b.as_ptr();
-        b.extend_from_slice(&[4.0]);
-        assert_eq!((b.as_slice(), b.as_ptr()), (&[1.0, 2.0, 3.0, 4.0][..], at));
-        let mut w = borrowed(vec![1.0, 2.0]);
-        w.tail_mut(1)[0] = 5.0; // a write copies foreign bytes too
-        assert!(!w.is_borrowed());
-        assert_eq!(w.as_slice(), &[1.0, 5.0]);
-    }
-
-    #[test]
-    fn borrowed_into_vec_copies() {
-        assert_eq!(borrowed(vec![7.0, 8.0]).into_vec(), vec![7.0, 8.0]);
-        // owned-but-shared into_vec clones (try_unwrap fails)
-        let a = Buffer::from_vec(vec![5.0]);
-        let _alias = a.clone();
-        assert_eq!(a.into_vec(), vec![5.0]);
-    }
-
-    // --- the NaN fact: a stale `false` would hide a missing row, so every write
-    // --- path must leave it either right or unknown.
-
-    const NAN: f64 = f64::NAN;
-
-    #[test]
-    fn the_nan_fact_is_computed_once_and_remembered() {
-        let b = Buffer::from_vec(vec![1.0; 20]);
-        assert_eq!(b.known_has_nan(), None);
-        assert!(!b.has_nan());
-        assert_eq!(b.known_has_nan(), Some(false));
-        let mut v = vec![1.0; 20];
-        v[17] = NAN;
-        let c = Buffer::from_vec(v);
-        assert!(c.has_nan());
-        assert_eq!(c.known_has_nan(), Some(true));
-        assert!(c.has_nan()); // remembered
-        assert!(borrowed(vec![1.0, NAN]).has_nan());
-        assert!(!Buffer::from_vec(vec![f32::INFINITY]).has_nan()); // structural NaN validity keeps IEEE infinity
-        assert!(Buffer::from_vec(vec![f32::NAN]).has_nan());
-    }
-
-    /// Borrowed bytes conservatively never memoize the NaN fact —
-    /// and once copied in by a write, the owned copy may remember again.
-    #[test]
-    fn a_borrowed_buffer_never_remembers() {
-        let arc = Arc::new(vec![NAN, 2.0]);
-        let ptr = NonNull::new(arc.as_ptr() as *mut f64).unwrap();
-        // SAFETY: `arc` owns the 2 f64 and is the guard.
-        let b = unsafe { Buffer::from_foreign(ptr, 2, arc.clone()) };
-        assert!(b.has_nan());
-        assert_eq!(b.known_has_nan(), None);
-        assert!(b.has_nan());
-        assert_eq!(b.clone().known_has_nan(), None);
-        assert_eq!(b.slice(1, 2).unwrap().known_has_nan(), None);
-        let mut owned = b.clone();
-        owned.append(&[3.0]); // copied in: owned now, its fact taken from the copy
-        assert!(!owned.is_borrowed());
-        assert_eq!(owned.known_has_nan(), Some(true));
-    }
-
-    /// A tracked write copies foreign bytes in and learns their fact from the copy —
-    /// volas's own memory now — so an imported column appended live gets the clean
-    /// fast path.
-    #[test]
-    fn a_tracked_write_learns_the_fact_of_the_foreign_bytes_it_copies() {
-        let mut a = borrowed(vec![1.0, 2.0]);
-        a.append(&[3.0]);
-        assert_eq!(a.known_has_nan(), Some(false));
-        let mut r = borrowed(vec![1.0]);
-        r.append_repeated(2.0, 2);
-        assert_eq!(r.known_has_nan(), Some(false));
-        let mut s = borrowed(vec![1.0, 2.0]);
-        s.set(0, 5.0);
-        assert_eq!(s.known_has_nan(), Some(false));
-        let mut n = borrowed(vec![NAN, 2.0]);
-        n.set(0, 5.0); // the copy held the NaN being overwritten: forget it
-        assert_eq!(n.known_has_nan(), None);
-        assert!(!n.has_nan());
-        let mut m = borrowed(vec![NAN]);
-        m.append(&[1.0]);
-        assert_eq!(m.known_has_nan(), Some(true));
-    }
-
-    #[test]
-    fn an_untracked_write_forgets_the_fact() {
-        let mut b = Buffer::from_vec(vec![1.0, 2.0]);
-        assert!(!b.has_nan());
-        b.tail_mut(0)[0] = NAN;
-        assert_eq!(b.known_has_nan(), None);
-        assert!(b.has_nan());
-        // copy-on-write of a borrowed buffer, too
-        let mut f = borrowed(vec![1.0]);
-        assert!(!f.has_nan());
-        f.extend_from_slice(&[NAN]);
-        assert!(f.has_nan());
-        let mut r = Buffer::from_vec(vec![1.0]);
-        assert!(!r.has_nan());
-        r.extend_repeated(NAN, 2);
-        assert_eq!(r.known_has_nan(), None);
-        assert!(r.has_nan());
-        let mut w = Buffer::from_vec(vec![1.0, 2.0, 3.0]);
-        assert!(!w.has_nan());
-        w.write_at(&[2, 1, 2], |k| [7.0, NAN, 9.0][k]); // a later repeat wins
-        assert_eq!(w.known_has_nan(), None);
-        assert_eq!(w.as_slice()[2], 9.0);
-        assert!(w.has_nan());
-    }
-
-    #[test]
-    fn a_clone_carries_the_fact_and_a_write_to_one_side_does_not_leak() {
-        let a = Buffer::from_vec(vec![1.0, 2.0]);
-        assert!(!a.has_nan());
-        let mut b = a.clone();
-        assert_eq!(b.known_has_nan(), Some(false));
-        b.set(0, NAN); // copy-on-write: `a` keeps its bytes and its fact
-        assert!(b.has_nan());
-        assert!(!a.has_nan());
-        assert_eq!(a.as_slice(), &[1.0, 2.0]);
-    }
-
-    #[test]
-    fn append_keeps_the_fact() {
-        let mut b = Buffer::from_vec(vec![1.0]);
-        b.append(&[2.0]);
-        assert_eq!(b.known_has_nan(), None); // unknown stays unknown without a NaN
-        assert!(!b.has_nan());
-        b.append(&[3.0, 4.0]);
-        assert_eq!(b.known_has_nan(), Some(false));
-        b.append(&[NAN]);
-        assert_eq!(b.known_has_nan(), Some(true));
-        b.append(&[5.0]);
-        assert_eq!(b.known_has_nan(), Some(true));
-        let mut u = Buffer::from_vec(vec![1.0]);
-        u.append(&[NAN]);
-        assert_eq!(u.known_has_nan(), Some(true));
-    }
-
-    #[test]
-    fn append_repeated_keeps_the_fact() {
-        let mut b = Buffer::from_vec(vec![1.0]);
-        assert!(!b.has_nan());
-        b.append_repeated(2.0, 3);
-        assert_eq!(b.known_has_nan(), Some(false));
-        b.append_repeated(NAN, 0);
-        assert_eq!(b.known_has_nan(), Some(false));
-        b.append_repeated(NAN, 2);
-        assert_eq!(b.known_has_nan(), Some(true));
-        let mut u = Buffer::from_vec(vec![1.0]);
-        u.append_repeated(2.0, 1);
-        assert_eq!(u.known_has_nan(), None);
-        let mut s = Buffer::from_vec(vec![NAN]);
-        assert!(s.has_nan());
-        s.append_repeated(1.0, 1);
-        assert_eq!(s.known_has_nan(), Some(true));
-    }
-
-    #[test]
-    fn set_keeps_the_fact_where_one_write_decides_it() {
-        let mut b = Buffer::from_vec(vec![1.0, 2.0]);
-        assert!(!b.has_nan());
-        b.set(1, 3.0);
-        assert_eq!(b.known_has_nan(), Some(false));
-        b.set(0, NAN);
-        assert_eq!(b.known_has_nan(), Some(true));
-        b.set(0, 1.0); // the only NaN may be gone: forget, never claim either way
-        assert_eq!(b.known_has_nan(), None);
-        assert!(!b.has_nan());
-        let mut u = Buffer::from_vec(vec![NAN, 1.0]);
-        u.set(1, 2.0); // unknown stays unknown
-        assert_eq!(u.known_has_nan(), None);
-        assert!(u.has_nan());
-    }
-
-    #[test]
-    fn scatter_writes_many_cells_in_place_keeping_the_fact() {
-        let mut b = Buffer::from_vec(vec![1.0, 2.0, 3.0, 4.0]);
-        assert!(!b.has_nan());
-        let at = b.as_ptr();
-        b.scatter(&[3, 0, 3], |k| [7.0, 8.0, 9.0][k]); // a later repeat wins
-        assert_eq!((b.as_slice(), b.as_ptr()), (&[8.0, 2.0, 3.0, 9.0][..], at));
-        assert_eq!(b.known_has_nan(), Some(false));
-        b.scatter(&[1, 2], |k| if k == 0 { NAN } else { 0.0 });
-        assert_eq!(b.known_has_nan(), Some(true));
-        b.scatter(&[1], |_| 1.0); // the only NaN may be gone: forget
-        assert_eq!(b.known_has_nan(), None);
-        let mut f = borrowed(vec![1.0, NAN]); // foreign bytes are copied in first
-        f.scatter(&[0], |_| 5.0);
-        assert!(!f.is_borrowed());
-        assert_eq!(f.known_has_nan(), Some(true));
-        assert!(f.has_nan());
-    }
-
-    #[test]
-    fn scatter_judges_the_fact_by_the_values_a_repeated_position_keeps() {
-        // a NaN written and then overwritten at the same position leaves no NaN
-        let mut b = Buffer::from_vec(vec![1.0, 2.0, 3.0]);
-        assert!(!b.has_nan());
-        b.scatter(&[1, 1], |k| [NAN, 5.0][k]);
-        assert_eq!(b.as_slice(), &[1.0, 5.0, 3.0]);
-        assert_eq!(b.known_has_nan(), Some(false));
-        // the other order keeps the NaN
-        b.scatter(&[2, 2], |k| [6.0, NAN][k]);
-        assert_eq!(b.known_has_nan(), Some(true));
-        // over a buffer holding a NaN, numbers written may have removed the last one
-        b.scatter(&[2, 0, 2], |k| [NAN, 7.0, 8.0][k]);
-        assert_eq!(b.known_has_nan(), None);
-        assert!(!b.has_nan());
-    }
-
-    #[test]
-    fn a_slice_of_a_nan_free_buffer_is_nan_free() {
-        let b = Buffer::from_vec(vec![1.0, 2.0, 3.0]);
-        assert_eq!(b.slice(0, 2).unwrap().known_has_nan(), None);
-        assert!(!b.has_nan());
-        let s = b.slice(1, 3).unwrap();
-        assert_eq!(s.as_slice(), &[2.0, 3.0]);
-        assert_eq!(s.known_has_nan(), Some(false));
-        let n = Buffer::from_vec(vec![NAN, 1.0]);
-        assert!(n.has_nan());
-        let t = n.slice(1, 2).unwrap(); // the NaN may be outside the slice
-        assert_eq!(t.known_has_nan(), None);
-        assert!(!t.has_nan());
-    }
-}
+#[path = "buffer/tests.rs"]
+mod tests;
 
 #[cfg(test)]
 #[path = "buffer/capacity_tests.rs"]

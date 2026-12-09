@@ -12,7 +12,6 @@ from __future__ import annotations
 
 from fractions import Fraction
 import pickle
-import re
 import subprocess
 import sys
 
@@ -407,9 +406,9 @@ def state_of(value):
     return state
 
 
-def restored_column(dtype, values, valid=None):
+def restored_column(dtype, values, na=None):
     state = state_of(DataFrame({'x': [1.0, 2.0, 3.0]})['x'])
-    state['column'] = (dtype, values, valid)
+    state['column'] = (dtype, values, na)
     return volas_rs._unpickle(state)
 
 
@@ -444,25 +443,30 @@ def test_the_restore_reads_bool_values_and_validity_by_byte_value(offset, stride
         backing = laid_out(raw, 'uint8', offset, stride)
         return np.ndarray((len(raw),), dtype=bool, buffer=backing.base, offset=offset, strides=(stride,))
 
-    s = restored_column('bool', bools([0, 2, 255]), bools([2, 255, 1]))
+    s = restored_column('bool', bools([0, 2, 255]))
     assert s.to_list() == [False, True, True]
     assert s.astype('int64').to_list() == [0, 1, 1]
     assert s.sum() == 2 and (~s).to_list() == [True, False, False]
-    masked = restored_column('int64', laid_out([10, 20, 30], 'int64', 1, 9), bools([3, 0, 128]))
+    masked = restored_column('int64', laid_out([10, 20, 30], 'int64', 1, 9), bools([0, 128, 0]))
     assert masked.isna().to_list() == [False, True, False]
     assert masked.to_list()[0] == 10 and masked.to_list()[2] == 30
 
 
 def test_the_restore_refuses_a_validity_of_another_length_or_dtype():
-    with pytest.raises(ValueError, match='validity of 1 cells for 3 values'):
+    with pytest.raises(ValueError, match='NA bitmap of 1 cells for 3 values'):
         restored_column('int64', np.array([10, 20, 30]), np.array([True]))
-    with pytest.raises(ValueError, match='validity of 4 cells for 3 values'):
+    with pytest.raises(ValueError, match='NA bitmap of 4 cells for 3 values'):
         restored_column('str', ['a', 'b', 'c'], np.ones(4, dtype=bool))
     for dtype, values in (('float64', np.array([1.0, 2.0, 3.0])), ('float32', np.ones(3, 'float32')),
                           ('datetime64[ns]', np.arange(3))):
-        with pytest.raises(ValueError, match=re.escape(f'a {dtype} column carries no validity')):
-            restored_column(dtype, values, np.ones(3, dtype=bool))
-    with pytest.raises(ValueError, match='validity is not a 1-D bool array'):
+        restored = restored_column(dtype, values, np.array([False, True, False]))
+        assert restored.isna().to_list() == [False, True, False]
+        assert str(restored.dtype) == dtype
+        with pytest.raises(ValueError, match='a dense column must omit its NA bitmap'):
+            restored_column(dtype, values, np.zeros(3, dtype=bool))
+        with pytest.raises(ValueError, match='NA bitmap of 1 cells for 3 values'):
+            restored_column(dtype, values, np.ones(1, dtype=bool))
+    with pytest.raises(ValueError, match='NA bitmap is not a 1-D bool array'):
         restored_column('int64', np.array([10, 20, 30]), np.ones(3, dtype='uint8'))
     with pytest.raises(ValueError, match='int64 values are not a 1-D int64 array'):
         restored_column('int64', np.array([1.0, 2.0, 3.0]))
@@ -486,9 +490,9 @@ def words_of(state):
     for column in state['computed']:
         name = column['name']
         if column['state'] is not None:
-            found[name, 'state'] = column['state'][1]
+            found[name, 'state'] = column['state']['words']
         if column['state_before_last'] is not None:
-            found[name, 'state_before_last'] = column['state_before_last']
+            found[name, 'state_before_last'] = column['state_before_last']['words']
         if column['checkpoint'] is not None and column['checkpoint']['state'] is not None:
             found[name, 'checkpoint'] = column['checkpoint']['state']
     return found
@@ -497,11 +501,12 @@ def words_of(state):
 def relaid(state, offset, stride):
     """`state` with every continuation word array moved to the layout."""
     for column in state['computed']:
-        if column['state'] is not None:
-            at, words = column['state']
-            column['state'] = (at, laid_out(words, 'float64', offset, stride).view(Overriding))
-        if column['state_before_last'] is not None:
-            column['state_before_last'] = laid_out(column['state_before_last'], 'float64', offset, stride)
+        at = column['state']
+        if at is not None:
+            at['words'] = laid_out(at['words'], 'float64', offset, stride).view(Overriding)
+        previous = column['state_before_last']
+        if previous is not None:
+            previous['words'] = laid_out(previous['words'], 'float64', offset, stride)
         point = column['checkpoint']
         if point is not None and point['state'] is not None:
             point['state'] = laid_out(point['state'], 'float64', offset, stride).view(Overriding)
@@ -558,7 +563,7 @@ def test_protocol_five_bool_buffers_holding_other_bytes_read_by_value():
     shifted = []
     for buffer in buffers:
         raw = bytearray(b'\0' + bytes(buffer.raw()))
-        if raw[1:] == b'\x01\x00\x01':   # the bool values and the validity
+        if raw[1:] in (b'\x01\x00\x01', b'\x00\x01\x00'):  # bool values and NA bitmap
             raw[1:] = bytes(2 * b for b in raw[1:])   # bytes 1 -> 2: still True
         shifted.append(memoryview(raw)[1:])
     loaded = pickle.loads(payload, buffers=shifted)

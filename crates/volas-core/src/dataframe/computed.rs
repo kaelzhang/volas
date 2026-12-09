@@ -6,7 +6,7 @@
 //! - rows `[0, valid_rows)` hold valid values, and only a contiguous extension of
 //!   them (a write starting at or before `valid_rows`, ending inside the frame) moves
 //!   the cursor;
-//! - a carried state is resumed only from the row it describes (`state_at`), which is
+//! - a carried state is resumed only from the row its proof describes, which is
 //!   the last valid row;
 //! - warm-up is counted on the column's processed history (`since` to the last valid
 //!   row, absolute positions), never on a slice's local row numbers.
@@ -15,9 +15,9 @@ use std::sync::Arc;
 
 use crate::column::Column;
 use crate::error::{Result, VolasError};
-use crate::IndicatorOptions;
+use crate::{DType, IndicatorOptions};
 
-use super::{Anchors, Checkpoint, CheckpointBinding, CheckpointPhase, ComputedMeta, DataFrame, Directive, Reach, StateBuffer, STALE_BY_APPEND, STALE_BY_WRITE};
+use super::{Anchors, Checkpoint, CheckpointBinding, ComputedMeta, DataFrame, Directive, Reach, StateBuffer, STALE_BY_APPEND, STALE_BY_WRITE};
 
 #[cfg(test)]
 thread_local! { pub(super) static WRITE_CURSOR_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
@@ -52,7 +52,7 @@ pub struct StaleComputed<Name = String> {
 
 impl ComputedMeta {
     pub(super) fn resume_ready(&self, origin: usize) -> bool {
-        self.state.is_some() && self.state_bindings[0].is_some() && self.last_valid(origin) == Some(self.state_at)
+        self.state.is_some() && self.last_valid(origin).is_some_and(|at| self.proof_at(at + 1, false).is_some())
     }
 
     #[inline]
@@ -68,7 +68,7 @@ impl ComputedMeta {
         self.first_present = self.first_present.filter(|&at| at < origin);
         self.state = None;
         self.state_before_last = None;
-        self.state_bindings = [None, None];
+        self.state_bindings = None;
         self.checkpoint = None;
         self.pending = None;
         self.anchors = Anchors::default();
@@ -133,13 +133,14 @@ impl DataFrame {
     pub fn set_computed(&mut self, name: &str, directive: Directive, reach: Reach) -> Result<()> {
         let Some(pos) = self.column_pos(name) else { return Ok(()) };
         self.check_computed_positions()?;
-        self.replace_column_role(pos, name, None, Some((directive, reach, Arc::from(name), Default::default())))
+        self.replace_column_role(pos, name, None, Some((directive, reach, Arc::from(name), Default::default())), 0)
     }
 
     /// Prepare history before publishing a whole-column write or marking existing
     /// values as computed. Replacing a cache starts its history at the current origin.
     pub(super) fn replace_column_role(
         &mut self, pos: usize, name: &str, values: Option<Column>, computed: Option<(Directive, Reach, Arc<str>, IndicatorOptions)>,
+        protected_rows: usize,
     ) -> Result<()> {
         let was_computed = self.is_computed(name);
         let promoting = !was_computed && computed.is_some();
@@ -159,7 +160,7 @@ impl DataFrame {
             None
         };
         let identity = computed.as_ref().map(|(_, _, key, options)| (key, *options));
-        let from = self.column_replacement_start(pos, name, values.as_ref(), identity);
+        let from = self.column_replacement_start(pos, name, values.as_ref(), identity, protected_rows);
         let changed = from.map(|at| {
             Ok::<_, VolasError>((self.source.rewrite(at, self.origin + self.height, &mut crate::MemoryBudget::host_default())?, self.prepare_cached_suffix(at)?))
         }).transpose()?;
@@ -185,7 +186,9 @@ impl DataFrame {
         if let (Some(at), Some((source, anchors))) = (from, changed) {
             self.source = source;
             self.install_kept_anchors(anchors);
-            self.invalidate_cached_suffix(at, STALE_BY_WRITE);
+            if !self.computed.is_empty() || computed.is_none() {
+                self.invalidate_cached_suffix(at, STALE_BY_WRITE);
+            }
         }
         if let Some(identity) = computed {
             self.record_computed(name, identity);
@@ -197,16 +200,22 @@ impl DataFrame {
 
     pub(super) fn column_replacement_start(
         &self, pos: usize, name: &str, values: Option<&Column>,
-        identity: Option<(&Arc<str>, IndicatorOptions)>,
+        identity: Option<(&Arc<str>, IndicatorOptions)>, protected_rows: usize,
     ) -> Option<usize> {
         let old = self.computed.get(name);
+        let column = &self.columns[pos];
         match (old, identity, values) {
             (Some(meta), Some((key, options)), _) if meta.binding_key == *key && meta.options == options
-                && values.is_none_or(|col| self.columns[pos].dtype() == col.dtype()) => None,
+                && values.is_none_or(|col| column.dtype() == col.dtype()) => None,
             (Some(_), _, _) => Some(self.origin),
             (None, Some(_), _) => Some(self.origin),
-            (_, _, Some(col)) if self.columns[pos].dtype() != col.dtype() => Some(self.changed_column_start(name)),
-            (_, _, Some(col)) => (0..self.height).find(|&row| !same_cell(&self.columns[pos], row, col, row))
+            // A checked conversion keeps the protected rows' generation. Older
+            // raw records keep their original schema until replay.
+            (_, _, Some(col)) if column.dtype() != col.dtype()
+                && (protected_rows != 0 || lossless_widening(column.dtype(), col.dtype())) =>
+                Some(self.origin + protected_rows),
+            (_, _, Some(col)) if column.dtype() != col.dtype() => Some(self.changed_column_start(name)),
+            (_, _, Some(col)) => (protected_rows..self.height).find(|&row| !same_cell(column, row, col, row))
                 .map(|row| self.origin + row),
             (_, _, None) => None,
         }
@@ -246,13 +255,13 @@ impl DataFrame {
                 reach,
                 options,
                 binding_key,
-                state_bindings: [None, None],
+                state_bindings: None,
                 valid_rows: self.height,
                 state: None,
                 state_before_last: None,
                 since: self.origin,
-                state_at: 0,
                 checkpoint: None,
+                checkpoint_raw_rows: 0,
                 pending: None,
                 anchors: Anchors::default(),
                 lost: None,
@@ -272,9 +281,16 @@ impl DataFrame {
         Some(self.computed.get(name)?.options)
     }
 
+    /// Schema key currently installed for this cached directive.
+    pub fn computed_binding_key(&self, name: &str) -> Option<&str> {
+        Some(&self.computed.get(name)?.binding_key)
+    }
+
     pub fn computed_state_binding(&self, name: &str, previous: bool) -> Option<&CheckpointBinding> {
         let meta = self.computed.get(name)?;
-        let binding = meta.state_bindings[usize::from(previous)].as_ref()?;
+        if previous && meta.state_before_last.is_none() { return None; }
+        let end = (self.origin + meta.valid_rows).checked_sub(usize::from(previous))?;
+        let binding = meta.proof_at(end, end == self.origin + self.height)?;
         (meta.matches_binding(binding) && self.proves_checkpoint(binding)).then_some(binding)
     }
 
@@ -474,13 +490,15 @@ impl DataFrame {
         self.invalidate_cached_suffix(self.origin + last_row, STALE_BY_APPEND);
     }
 
-    pub(super) fn close_source_endpoint(&mut self, end: usize) {
+    /// A same-label append still asks to publish the forming row. When the
+    /// input bits were identical, its source generation and checkpoints survive.
+    pub(super) fn revisit_computed_forming_row(&mut self) {
+        if !self.is_stale_by_write() || !self.has_stale_computed() {
+            self.stale_by = STALE_BY_APPEND;
+        }
+        let row = self.height - 1;
         for meta in self.computed.values_mut() {
-            for binding in meta.state_bindings.iter_mut().flatten() {
-                if binding.covered.end == end {
-                    binding.phase = CheckpointPhase::Closed;
-                }
-            }
+            meta.rewind_endpoint(self.origin + row, row);
         }
     }
 
@@ -539,22 +557,66 @@ impl DataFrame {
             if meta.pending.as_ref().is_some_and(|point| point.position() >= at) {
                 meta.pending = None;
             }
-            meta.first_present = meta.first_present.filter(|&first| first < at);
-            if meta.valid_rows <= row { continue; }
-            meta.valid_rows = row;
-            let before = meta.state_bindings[1].take().filter(|binding| binding.covered.end == at && row > 0);
-            meta.state = meta.state_before_last.take().filter(|_| before.is_some());
-            meta.state_bindings[0] = before;
-            meta.state_at = at.saturating_sub(1);
+            meta.rewind_endpoint(at, row);
         }
         self.raw_checkpoints -= removed_raw;
     }
 }
 
 impl ComputedMeta {
+    fn rewind_endpoint(&mut self, at: usize, row: usize) {
+        self.first_present = self.first_present.filter(|&first| first < at);
+        if self.valid_rows <= row { return; }
+        self.valid_rows = row;
+        let before = row > 0 && self.proof_at(at, false).is_some();
+        self.state = self.state_before_last.take().filter(|_| before);
+        if self.state.is_none() {
+            self.state_bindings = None;
+        }
+    }
+
     pub(super) fn matches_binding(&self, binding: &CheckpointBinding) -> bool {
         binding.same_history(&self.binding_key, self.options, self.since)
     }
+}
+
+fn lossless_widening(old: DType, new: DType) -> bool {
+    old != new && Column::history_join_dtype(old, new).is_ok_and(|dtype| dtype == new)
+}
+
+pub(super) fn same_protected_prefix(old: &Column, new: &Column, rows: usize) -> bool {
+    if old.dtype() != DType::F64 || new.dtype() != DType::F32 {
+        return same_lossless_prefix(old, new, rows);
+    }
+    (0..rows).all(|row| match (old.is_valid(row), new.is_valid(row)) {
+        (false, false) => true,
+        (true, true) => {
+            let was = old.get_f64(row);
+            let now = new.get_f64(row);
+            was.to_bits() == now.to_bits() || (was.is_nan() && now.is_nan())
+        }
+        _ => false,
+    })
+}
+
+/// Check an unchanged prefix whose representation may have widened. Hidden NA payloads
+/// are irrelevant, while present floating values retain their bits at the wider width.
+pub(super) fn same_lossless_prefix(old: &Column, new: &Column, rows: usize) -> bool {
+    if old.dtype() == new.dtype() {
+        return (0..rows).all(|row| same_cell(old, row, new, row));
+    }
+    let float = new.dtype() == DType::F64;
+    if !lossless_widening(old.dtype(), new.dtype()) || float && old.inexact_i64_for_float(0, rows).is_some() {
+        return false;
+    }
+    (0..rows).all(|row| {
+        let present = old.is_valid(row);
+        present == new.is_valid(row) && (!present || if float {
+            old.get_f64(row).to_bits() == new.get_f64(row).to_bits()
+        } else {
+            old.membership_key(row) == new.membership_key(row)
+        })
+    })
 }
 
 pub(super) fn same_cell(left: &Column, row: usize, right: &Column, other: usize) -> bool {

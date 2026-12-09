@@ -88,8 +88,8 @@ impl DatetimeColumn<'_> {
         let (plan, slot) = volas_core::MaterializationPlan::single(role, n, kind);
         let mut admitted = plan.admit(&mut budget).map_err(pyerr)?;
         let mut out = admitted.alloc_vec::<i64>(slot, n).map_err(pyerr)?;
-        for row in 0..n {
-            out.push(if source_validity.is_valid(row) { f(ns[row]).map_err(pyerr)? } else { 0 });
+        for (row, instant) in ns.iter().enumerate() {
+            out.push(if source_validity.is_valid(row) { f(*instant).map_err(pyerr)? } else { 0 });
         }
         let validity = if has_nulls {
             admitted
@@ -124,8 +124,8 @@ impl DatetimeColumn<'_> {
         let (plan, slot) = volas_core::MaterializationPlan::single("datetime predicate bytes", n, kind);
         let mut admitted = plan.admit(&mut budget).map_err(pyerr)?;
         let mut out = admitted.alloc_vec::<bool>(slot, n).map_err(pyerr)?;
-        for row in 0..n {
-            out.push(source_validity.is_valid(row) && f(&Tz::DATETIME_COLUMN.civil(ns[row])));
+        for (row, instant) in ns.iter().enumerate() {
+            out.push(source_validity.is_valid(row) && f(&Tz::DATETIME_COLUMN.civil(*instant)));
         }
         let validity = if has_nulls {
             admitted
@@ -313,10 +313,10 @@ impl PyDt {
             (present as u128).saturating_mul(per_row)
         } else {
             let mut sum = 0u128;
-            for row in 0..n {
+            for (row, instant) in ns.iter().enumerate() {
                 if source_validity.is_valid(row) {
                     let each = formatter
-                        .output_bytes(ns[row], &Tz::DATETIME_COLUMN)
+                        .output_bytes(*instant, &Tz::DATETIME_COLUMN)
                         .map_err(pyerr)?;
                     sum = sum.saturating_add(each);
                 }
@@ -325,12 +325,12 @@ impl PyDt {
         };
         let mut builder = StrBufferBuilder::try_with_total(n, total_bytes).map_err(pyerr)?;
         let mut scratch = String::new();
-        for row in 0..n {
+        for (row, instant) in ns.iter().enumerate() {
             if !source_validity.is_valid(row) {
                 builder.push("");
             } else {
                 formatter
-                    .format_into(ns[row], &Tz::DATETIME_COLUMN, &mut scratch)
+                    .format_into(*instant, &Tz::DATETIME_COLUMN, &mut scratch)
                     .map_err(pyerr)?;
                 builder.push(&scratch);
             }
@@ -395,13 +395,13 @@ impl PyDt {
         let mut weeks = admitted.alloc_vec::<i64>(week_slot, n).map_err(pyerr)?;
         let mut days = admitted.alloc_vec::<i64>(day_slot, n).map_err(pyerr)?;
         // One civil decomposition per element directly into the three output columns.
-        for row in 0..n {
+        for (row, instant) in ns.iter().enumerate() {
             if !source_validity.is_valid(row) {
                 years.push(0);
                 weeks.push(0);
                 days.push(0);
             } else {
-                let (y, w, d) = Tz::DATETIME_COLUMN.civil(ns[row]).iso_calendar();
+                let (y, w, d) = Tz::DATETIME_COLUMN.civil(*instant).iso_calendar();
                 years.push(y);
                 weeks.push(w);
                 days.push(d);

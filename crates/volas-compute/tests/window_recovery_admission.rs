@@ -225,6 +225,28 @@ fn vr_step_admits_its_sma_recovery_before_publishing() {
 }
 
 #[test]
+fn window_admission_prices_scratch_before_learning_float_facts() {
+    use volas_compute::window::{WindowMetric, WindowRequest};
+    use volas_core::{Column, NanPolicy, ReductionOptions};
+
+    let request = |min_periods| WindowRequest::Trailing {
+        window: 32,
+        min_periods,
+        center: false,
+        metric: WindowMetric::Median,
+        options: ReductionOptions { nan_policy: NanPolicy::Raise, ..Default::default() },
+    };
+    let quote = request(2).peak_bytes(&Column::f64(vec![1.0; 64]), None).unwrap();
+    let source = Column::f64(vec![f64::NAN; 64]);
+    assert!(source.known_input_fact().is_none());
+    let mut budget = MemoryBudget::with_cap(Some(u64::try_from(quote - 1).unwrap()));
+    assert!(matches!(request(33).run(&source, None, &mut budget), Err(VolasError::Value(_))));
+    assert!(matches!(request(2).run(&source, None, &mut budget), Err(VolasError::Memory(_))));
+    assert!(source.known_input_fact().is_none());
+    assert_eq!(budget.committed(), 0);
+}
+
+#[test]
 fn small_window_plans_track_live_storage() {
     use volas_compute::window::{WindowMetric, WindowRequest};
     use volas_core::Column;

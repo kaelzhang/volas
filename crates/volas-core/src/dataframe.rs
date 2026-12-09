@@ -50,7 +50,7 @@ pub struct ComputedMeta {
     /// Participation and clock options of the bound directive.
     pub options: IndicatorOptions,
     binding_key: Arc<str>,
-    state_bindings: [Option<CheckpointBinding>; 2],
+    state_bindings: Option<state_binding::StateProofs>,
     /// Rows `[0, valid_rows)` currently hold valid values.
     pub valid_rows: usize,
     /// Carried recursive state for an O(new-rows) append resume: a small,
@@ -76,14 +76,12 @@ pub struct ComputedMeta {
     /// valid_rows)` have been processed, so warm-up is judged on that count, never on
     /// a slice's local row number.
     pub since: usize,
-    /// The absolute position of the row [`state`](Self::state) describes (the one
-    /// before it for `state_before_last`). A state is only ever resumed from that
-    /// row: one whose recorded row is not the last valid row is refused.
-    state_at: usize,
     /// The history of a recursion before the frame's row 0, once the frame dropped the
     /// rows it started on ([`Checkpoint`]): a recompute replays from it. Shared: a
     /// checkpoint never changes once formed.
     checkpoint: Option<CheckpointRef>,
+    /// Borrowed raw rows before the retained checkpoint's next row.
+    checkpoint_raw_rows: usize,
     /// The checkpoint the next drop of the head will keep, captured as the refresh passed
     /// its row (so the drop need not replay to it); dropped by any change to the rows it
     /// covers.
@@ -121,13 +119,13 @@ impl ComputedMeta {
             reach: self.reach,
             options: self.options,
             binding_key: self.binding_key.clone(),
-            state_bindings: [None, None],
+            state_bindings: None,
             valid_rows: self.valid_rows,
             state: None,
             state_before_last: None,
             since: self.since,
-            state_at: self.state_at,
             checkpoint: None,
+            checkpoint_raw_rows: 0,
             pending: None,
             anchors: Anchors::default(),
             lost: None,
@@ -366,14 +364,12 @@ impl DataFrame {
             assert!(meta.first_present.is_none_or(|at| at < self.origin + self.height), "computed {name:?} first value after its rows");
             assert!(meta.valid_rows <= self.height, "computed {name:?} cursor past the height");
             for (slot, state) in [&meta.state, &meta.state_before_last].into_iter().enumerate() {
-                assert_eq!(state.is_some(), meta.state_bindings[slot].is_some(), "computed {name:?} endpoint is unbound");
-                if let Some(binding) = &meta.state_bindings[slot] {
+                if state.is_some() {
+                    let end = self.origin + meta.valid_rows - slot;
+                    let binding = meta.proof_at(end, end == self.origin + self.height)
+                        .expect("computed state has an endpoint proof");
                     assert!(meta.matches_binding(binding) && self.proves_checkpoint(binding), "computed {name:?} has an invalid proof");
-                    assert_eq!(binding.covered.end.checked_add(slot), Some(self.origin + meta.valid_rows));
                 }
-            }
-            if meta.state.is_some() {
-                assert_eq!(meta.last_valid(self.origin), Some(meta.state_at), "computed {name:?} state is out of step");
             }
         }
         if let Some(lead) = &self.lead {
@@ -508,6 +504,26 @@ impl DataFrame {
         self.install_column(name, col, None)
     }
 
+    /// Replace a raw column while preserving the first `rows` held inputs. The
+    /// replacement includes those inputs in the same dtype, a lossless wider
+    /// dtype, or an F32 that exactly represents the protected F64 values.
+    #[doc(hidden)]
+    pub fn set_column_preserving_prefix(&mut self, name: &str, col: Column, rows: usize) -> Result<()> {
+        if rows == 0 {
+            return self.set_column(name, col);
+        }
+        let pos = self.column_pos(name).filter(|_| !self.is_computed(name))
+            .ok_or_else(|| VolasError::Value(format!("cannot preserve a raw prefix of column \"{name}\"")))?;
+        admit_layout(name, &col)?;
+        if col.len() != self.height || rows >= self.height {
+            return Err(VolasError::Shape("column replacement and its written suffix must fit the frame".into()));
+        }
+        if !computed::same_protected_prefix(&self.columns[pos], &col, rows) {
+            return Err(VolasError::Value(format!("column replacement changes the protected prefix of \"{name}\"")));
+        }
+        self.replace_column_role(pos, name, Some(col), None, rows)
+    }
+
     /// Install values and computed identity in one schema transaction.
     /// When replacing data, discard its raw lead. A raw checkpoint, pending
     /// checkpoint or anchor that reads the column prevents the change.
@@ -541,7 +557,7 @@ impl DataFrame {
             )));
         }
         if let Some(pos) = self.column_pos(name) {
-            return self.replace_column_role(pos, name, Some(col), computed);
+            return self.replace_column_role(pos, name, Some(col), computed, 0);
         }
         Arc::make_mut(&mut self.name_to_idx).insert(name.to_string(), self.columns.len());
         Arc::make_mut(&mut self.names).push(name.to_string());
@@ -671,10 +687,11 @@ pub use lead::{lead_frame_in, lead_frame_metadata_bytes};
 mod computed;
 pub use computed::StaleComputed;
 mod publish;
-pub use publish::{CachePublication, CacheSession, CacheStates};
+pub use publish::{CachePublication, CacheSession, CacheStates, RawCheckpointRebind};
 #[cfg(debug_assertions)]
 pub use state_buffer::ring::measure_ring_traffic;
 pub use state_buffer::ring::{RingLayout, RingNode, RingOperands, RingSeed, RingSnapshot, RingStep, RingTail};
+mod state_binding;
 mod state_buffer;
 mod state_words;
 pub use state_buffer::{LiveState, StateBuffer, StateSnapshot};
@@ -707,3 +724,12 @@ mod tests_derive;
 mod tests_live;
 #[cfg(test)]
 mod test_publish;
+
+#[cfg(test)]
+#[path = "../tests/support/checkpoints.rs"]
+mod test_checkpoints;
+#[cfg(test)]
+mod test_fold;
+#[cfg(test)]
+#[path = "../tests/support/anchor_binding.rs"]
+mod test_anchor_binding;

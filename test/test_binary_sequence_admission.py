@@ -140,7 +140,7 @@ def test_pickle_sequence_fields_reject_binary_objects(bad):
         time_frame="1d",
     )
     tf_state = dict(tf_frame.__reduce_ex__(4)[1][0])
-    bad_tf = dict(tf_state, time_frame=dict(tf_state["time_frame"], cumulators=bad))
+    bad_tf = dict(tf_state, time_frame=dict(tf_state["time_frame"], by_name=bad))
     with pytest.raises(TypeError):
         volas_rs._unpickle(bad_tf)
 

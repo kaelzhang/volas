@@ -227,6 +227,14 @@ pub(crate) fn admit_origin_range(origin: usize, height: usize, carried: bool) ->
     Ok(end)
 }
 
+pub(crate) fn admit_retained_start(origin: usize, lead_rows: usize) -> PyResult<usize> {
+    origin.checked_sub(lead_rows).ok_or_else(|| {
+        PyValueError::new_err(format!(
+            "the frame's continuation is not its own: {lead_rows} rows before row 0, at position {origin}; the lead starts before the source history"
+        ))
+    })
+}
+
 /// Indexed preflight over the original array, with copying deferred to materialization.
 struct StateWordsPlan<'py> {
     binding: CheckpointBinding,
@@ -242,16 +250,23 @@ impl<'py> StateWordsPlan<'py> {
         binding: CheckpointBinding,
         node: &Ast,
         (key, options, since): (&str, IndicatorOptions, usize),
+        (column, field): (&str, &str),
         holder_bytes: u128,
         budget: &mut PickleBudget,
     ) -> PyResult<Self> {
+        let invalid = |reason: &str| PyValueError::new_err(format!(
+            "the frame's continuation is not its own: {field:?} of the cached column {column:?}: {reason}"
+        ));
         let view = NumpyView::<f64>::inspect(&array)?
-            .ok_or_else(|| malformed("the state words are not a 1-D float64 array"))?;
+            .ok_or_else(|| invalid("the state words are not a 1-D float64 array"))?;
         let len = view.len();
         let bytes = len as u128 * 8 + holder_bytes;
         budget.charge(len, bytes, "NumPy values")?;
         validate_state_record_by(node, key, options, since, &binding, len, |i| view.get(i))
-            .map_err(pyerr)?;
+            .map_err(|err| match err {
+                VolasError::Value(reason) => invalid(&reason),
+                other => pyerr(other),
+            })?;
         drop(view);
         Ok(Self { binding, array, len })
     }
@@ -278,6 +293,9 @@ impl<'py> LostPlan<'py> {
         };
         let kind = ErrorKind::parse(kind_py.to_str()?)?;
         let msg_bytes = crate::sequence::Utf8Counter::default().count(&message)? as u128;
+        if matches!(kind, ErrorKind::SafeRescaleNotApplicable) && msg_bytes != 0 {
+            return Err(malformed("safe_rescale_not_applicable must have an empty message"));
+        }
         let bytes = std::mem::size_of::<VolasError>() as u128 + msg_bytes;
         budget.charge(1, bytes, "lost error")?;
         Ok(Some(Self { kind, message }))
@@ -376,7 +394,6 @@ pub(crate) struct LeadPlan<'py>(Vec<(String, ColumnPlan<'py>)>);
 impl<'py> LeadPlan<'py> {
     pub(crate) fn admit(
         state: &Bound<'py, PyAny>,
-        origin: usize,
         lead_rows: usize,
         history_dtypes: &HashMap<&str, DType>,
         computed_dtypes: &[DType],
@@ -422,11 +439,6 @@ impl<'py> LeadPlan<'py> {
             budget.charge(lead_rows, unheld_bytes, "lead rows")?;
         }
         volas_core::admit_rows(lead_rows).map_err(crate::pyerr)?;
-        if lead_rows > origin {
-            return Err(PyValueError::new_err(format!(
-                "the frame's continuation is not its own: {lead_rows} rows before row 0, at position {origin}"
-            )));
-        }
         for (name, plan) in &planned {
             if plan.len() != lead_rows {
                 return Err(PyValueError::new_err(format!(
@@ -559,7 +571,7 @@ impl<'py> ComputedPlan<'py> {
             }
             let plan = StateWordsPlan::admit(
                 entry(record, "words")?, binding, node, (key, options, since),
-                StateBuffer::FROZEN_HEADER_BYTES as u128, budget,
+                (&name, field_name), StateBuffer::FROZEN_HEADER_BYTES as u128, budget,
             )?;
             Ok(Some(plan))
         };
@@ -583,7 +595,7 @@ impl<'py> ComputedPlan<'py> {
                     "state" => {
                         let state = StateWordsPlan::admit(
                             entry(point, "state")?, binding, node, (key, options, since),
-                            StateWords::OWNED_HEADER_BYTES, budget,
+                            (&name, "checkpoint.state"), StateWords::OWNED_HEADER_BYTES, budget,
                         )?;
                         CheckpointPlan::State(state)
                     }

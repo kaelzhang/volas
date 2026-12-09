@@ -101,16 +101,33 @@ TEXT_CASES = [
 @pytest.mark.parametrize(("cells", "dtype", "kwargs", "expected"), TEXT_CASES)
 def test_series_text_target_matches_numpy_sequence_conversion(cells, dtype, kwargs, expected):
     series = DataFrame({"x": cells})["x"]
+    if None in cells and not kwargs:
+        with pytest.raises(TypeError, match="without na_value"):
+            series.to_numpy(dtype=dtype)
+        fill = b"None" if dtype == "S" else "None"
+        kwargs = {"na_value": fill}
+        expected = [fill if cell is None else cell for cell in expected]
     _assert_same(series.to_numpy(dtype=dtype, **kwargs), _reference(expected, dtype))
 
 
 @pytest.mark.parametrize(("cells", "dtype", "kwargs", "expected"), TEXT_CASES)
 def test_frame_text_target_matches_numpy_sequence_conversion(cells, dtype, kwargs, expected):
     frame = DataFrame({"x": cells, "y": ["w"] * len(cells)})
+    if None in cells and not kwargs:
+        with pytest.raises(TypeError, match="without na_value"):
+            frame.to_numpy(dtype=dtype)
+        if dtype == ">U8":
+            with pytest.raises(TypeError, match="without na_value"):
+                np.asarray(frame, dtype=dtype)
+        fill = b"None" if dtype == "S" else "None"
+        kwargs = {"na_value": fill}
+        expected = [fill if cell is None else cell for cell in expected]
     reference = _reference([[cell, "w"] for cell in expected], dtype)
     _assert_same(frame.to_numpy(dtype=dtype, **kwargs), reference)
-    if not kwargs and (None not in cells or dtype == ">U8"):
+    if not kwargs:
         _assert_same(np.asarray(frame, dtype=dtype), reference)
+    elif dtype == ">U8":
+        _assert_same(np.asarray(frame.fillna("None"), dtype=dtype), reference)
 
 
 @pytest.mark.parametrize("dtype", ["U", "S"])
@@ -122,7 +139,10 @@ def test_empty_text_target_matches_numpy_sequence_conversion(dtype):
 @pytest.mark.parametrize("dtype", ["U", "S"])
 def test_all_missing_text_target_matches_numpy_sequence_conversion(dtype):
     series = DataFrame({"x": ["a", None, None]})["x"].iloc[1:]
-    _assert_same(series.to_numpy(dtype=dtype), _reference([None, None], dtype))
+    with pytest.raises(TypeError, match="without na_value"):
+        series.to_numpy(dtype=dtype)
+    fill = b"None" if dtype == "S" else "None"
+    _assert_same(series.to_numpy(dtype=dtype, na_value=fill), _reference([None, None], dtype))
 
 
 def test_typed_source_keeps_numpy_dtype_sized_width():

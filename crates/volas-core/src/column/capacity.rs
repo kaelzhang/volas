@@ -53,7 +53,7 @@ pub struct ColumnIdentity(u8, usize, usize, Option<(usize, u64)>, usize);
 
 #[inline]
 fn validity_id(v: &Validity) -> Option<(usize, u64)> {
-    v.bitmap().map(crate::Bitmap::identity)
+    v.identity()
 }
 
 /// Exact byte footprint of an all-missing column of `dtype` with `len` rows
@@ -128,7 +128,16 @@ impl Column {
         if in_id == out_id {
             return 0;
         }
+        // Reinterpreting datetime ticks as integers retains both buffers.
+        if matches!((self.dtype(), output.dtype()), (DType::Datetime, DType::I64))
+            && in_id.1 == out_id.1 && in_id.3 == out_id.3 && in_id.4 == out_id.4
+        {
+            return 0;
+        }
         let total = output.storage_bytes();
+        if output.validity().has_inline_missing_prefix() {
+            return total;
+        }
         let shares_mask = |id: ColumnIdentity| id.3.is_some() && id.3 == out_id.3;
         if shares_mask(in_id) || operand.is_some_and(|o| shares_mask(o.storage_identity())) {
             total.saturating_sub(crate::ValiditySpec::Bitmap { rows: output.len() }.bytes())
@@ -161,65 +170,55 @@ impl Column {
     #[inline]
     pub(crate) fn slice_buffer_kind(&self, start: usize, end: usize, spare: usize) -> crate::BufferKind {
         let count = end - start;
+        let validity = self.validity();
+        let validity = if validity.has_nulls() && !validity.has_inline_missing_prefix() {
+            crate::ValiditySpec::Bitmap { rows: count }
+        } else {
+            crate::ValiditySpec::None
+        };
         match &self.data {
-            ColumnData::F64(_, v) => crate::BufferKind::FixedColumn {
+            ColumnData::F64(..) => crate::BufferKind::FixedColumn {
                 dtype: DType::F64,
                 rows: count,
                 spare,
-                validity: if v.has_nulls() { crate::ValiditySpec::Bitmap { rows: count } } else { crate::ValiditySpec::None },
+                validity,
             },
-            ColumnData::F32(_, v) => crate::BufferKind::FixedColumn {
+            ColumnData::F32(..) => crate::BufferKind::FixedColumn {
                 dtype: DType::F32,
                 rows: count,
                 spare,
-                validity: if v.has_nulls() { crate::ValiditySpec::Bitmap { rows: count } } else { crate::ValiditySpec::None },
+                validity,
             },
-            ColumnData::Datetime(_, v) => crate::BufferKind::FixedColumn {
+            ColumnData::Datetime(..) => crate::BufferKind::FixedColumn {
                 dtype: DType::Datetime,
                 rows: count,
                 spare: 0,
-                validity: if v.has_nulls() { crate::ValiditySpec::Bitmap { rows: count } } else { crate::ValiditySpec::None },
+                validity,
             },
-            ColumnData::Bool(_, v) => crate::BufferKind::FixedColumn {
+            ColumnData::Bool(..) => crate::BufferKind::FixedColumn {
                 dtype: DType::Bool,
                 rows: count,
                 spare: 0,
-                validity: if v.has_nulls() {
-                    crate::ValiditySpec::Bitmap { rows: count }
-                } else {
-                    crate::ValiditySpec::None
-                },
+                validity,
             },
-            ColumnData::I64(_, v) => crate::BufferKind::FixedColumn {
+            ColumnData::I64(..) => crate::BufferKind::FixedColumn {
                 dtype: DType::I64,
                 rows: count,
                 spare: 0,
-                validity: if v.has_nulls() {
-                    crate::ValiditySpec::Bitmap { rows: count }
-                } else {
-                    crate::ValiditySpec::None
-                },
+                validity,
             },
-            ColumnData::I32(_, v) => crate::BufferKind::FixedColumn {
+            ColumnData::I32(..) => crate::BufferKind::FixedColumn {
                 dtype: DType::I32,
                 rows: count,
                 spare: 0,
-                validity: if v.has_nulls() {
-                    crate::ValiditySpec::Bitmap { rows: count }
-                } else {
-                    crate::ValiditySpec::None
-                },
+                validity,
             },
-            ColumnData::Str(b, v) => crate::BufferKind::StrColumn {
+            ColumnData::Str(b, _) => crate::BufferKind::StrColumn {
                 rows: count,
                 spare_rows: 0,
                 payload_bytes: b.slice_payload_bytes(start, end),
                 spare_bytes: 0,
-                validity: if v.has_nulls() {
-                    crate::ValiditySpec::Bitmap { rows: count }
-                } else {
-                    crate::ValiditySpec::None
-                },
+                validity,
             },
         }
     }
@@ -240,8 +239,8 @@ impl Column {
     #[inline]
     pub(crate) fn can_compact_in_place(&self, start: usize, end: usize, spare: usize) -> bool {
         match &self.data {
-            ColumnData::F64(v, valid) => !valid.has_nulls() && v.can_compact_in_place(start, end, spare),
-            ColumnData::F32(v, valid) => !valid.has_nulls() && v.can_compact_in_place(start, end, spare),
+            ColumnData::F64(v, valid) => valid.is_unmasked_storage() && v.can_compact_in_place(start, end, spare),
+            ColumnData::F32(v, valid) => valid.is_unmasked_storage() && v.can_compact_in_place(start, end, spare),
             _ => false,
         }
     }
@@ -314,18 +313,7 @@ impl Column {
         Ok(match &self.data {
             ColumnData::Str(b, v) => {
                 let data: u128 = rows.filter(|&i| v.is_valid_in_bounds(i)).map(|i| b.get(i).len() as u128).sum();
-                let (row_cap, data_cap) = super::gather::str_gather_capacities(count, data, spare, bytes)?;
-                crate::BufferKind::StrColumn {
-                    rows: count,
-                    spare_rows: row_cap.saturating_sub(count),
-                    payload_bytes: data,
-                    spare_bytes: data_cap.saturating_sub(data),
-                    validity: if v.has_nulls() {
-                        crate::ValiditySpec::Bitmap { rows: count }
-                    } else {
-                        crate::ValiditySpec::None
-                    },
-                }
+                super::gather::str_gather_buffer_kind(count, data, spare, bytes, v.has_nulls())?
             }
             _ => {
                 let total = count
@@ -386,7 +374,12 @@ impl Column {
                     },
                 }
             }
-            _ => self.slice_buffer_kind(0, len, 0),
+            _ => crate::BufferKind::FixedColumn {
+                dtype: self.dtype(),
+                rows: len,
+                spare: 0,
+                validity: crate::ValiditySpec::Bitmap { rows: len },
+            },
         }
     }
 
@@ -396,14 +389,9 @@ impl Column {
         self.fill_dir_buffer_kind(forward).bytes()
     }
 
-    /// Exact [`crate::BufferKind`] for materializing [`Column::cum_extreme`].
-    pub(crate) fn cum_extreme_buffer_kind(&self, want_max: bool) -> crate::BufferKind {
-        self.optional_gather_kind(self.cumulative_extreme_positions(want_max, crate::ReductionOptions::default()))
-    }
-
     /// Exact byte footprint of materializing [`Column::cum_extreme`].
     pub fn cum_extreme_bytes(&self, want_max: bool) -> u128 {
-        self.cum_extreme_buffer_kind(want_max).bytes()
+        self.cum_extreme_buffer_kind(want_max, crate::ReductionOptions::default()).bytes()
     }
 
     /// Whether growing by `added` rows (rewriting the last one when `replaces`) needs
@@ -414,9 +402,9 @@ impl Column {
     #[inline]
     pub(crate) fn growth_is_prepared(&self, added: usize, replaces: bool) -> bool {
         match &self.data {
-            ColumnData::F64(b, v) => !v.has_nulls() && b.is_reserved_from(written_from(b.len(), replaces), added),
-            ColumnData::F32(b, v) => !v.has_nulls() && b.is_reserved_from(written_from(b.len(), replaces), added),
-            ColumnData::Datetime(b, v) => !v.has_nulls() && b.is_reserved_from(written_from(b.len(), replaces), added),
+            ColumnData::F64(b, v) => v.is_unmasked_storage() && b.is_reserved_from(written_from(b.len(), replaces), added),
+            ColumnData::F32(b, v) => v.is_unmasked_storage() && b.is_reserved_from(written_from(b.len(), replaces), added),
+            ColumnData::Datetime(b, v) => v.is_unmasked_storage() && b.is_reserved_from(written_from(b.len(), replaces), added),
             _ => false,
         }
     }

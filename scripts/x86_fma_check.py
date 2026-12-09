@@ -3,6 +3,8 @@
 
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
+import os
+from pathlib import Path
 import re
 import shutil
 import sys
@@ -15,12 +17,15 @@ else:
     from build_config import child_output, run_child
     from toolchain import ROOT, RUST
 
-CRATES = ("volas-numeric", "volas-compute", "volas-directive")
+# Directive batch and resume call into compute's indicator codecs and raw
+# kernels. The baseline/fused pairs are emitted by compute and numeric.
+KERNEL_CRATES = ("volas-numeric", "volas-compute")
+CRATES = (*KERNEL_CRATES, "volas-directive")
 
 
 def build_assembly():
     target = "x86_64-apple-darwin" if sys.platform == "darwin" else "x86_64-unknown-linux-gnu"
-    out = ROOT / "target" / "x86-fma-check"
+    out = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target").resolve() / "x86-fma-check"
     out.mkdir(parents=True, exist_ok=True)
     paths = [out / (crate + ".s") for crate in CRATES]
     cargo = ["rustup", "run", RUST, "cargo"]
@@ -264,7 +269,9 @@ def check(paths):
             f"{software} libm references, {hardware} FMA instructions",
             flush=True,
         )
-        if not (functions and software and hardware):
+        if not functions:
+            raise SystemExit(f"{path.stem}: no functions found in assembly")
+        if path.stem != "volas-directive" and not (software and hardware):
             raise SystemExit(f"{path.stem}: expected both baseline and FMA code")
         modules.append((functions, cold))
     fused, violations = inspect(modules)

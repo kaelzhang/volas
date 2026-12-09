@@ -2,8 +2,8 @@
 //! read to recompute their first rows. A contiguous selection keeps it (see `derive`):
 //! each cached column whose history starts before the selection needs the fewer of its
 //! [`Reach::lead`](super::Reach::lead) and its history's rows there — and a recursion the
-//! rows after the point of its history it replays from: its checkpoint, or its whole
-//! history when it keeps no checkpoint (a recursion whose history starts nearby).
+//! rows it needs to replay from its checkpoint, including any borrowed raw inputs,
+//! or its whole history when it keeps no checkpoint.
 //!
 //! The lead is history: it is never written. Its values keep the dtype they had; when a
 //! data column is later replaced by one of another dtype, a recompute reads both in their
@@ -86,7 +86,7 @@ fn wanted_of<'a>(metas: impl Iterator<Item = &'a ComputedMeta>, first: usize) ->
                     // A warm-up checkpoint already holds its raw prefix. A state
                     // checkpoint reads its resume operands from the frame or lead.
                     let resume = if point.state.is_some() { m.reach.resume } else { 0 };
-                    (point.position() + 1).saturating_sub(resume)
+                    (point.position() + 1).saturating_sub(resume.max(m.checkpoint_raw_rows))
                 });
                 first.saturating_sub(from.max(m.since))
             }

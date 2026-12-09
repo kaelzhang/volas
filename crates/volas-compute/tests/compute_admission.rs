@@ -1,3 +1,4 @@
+use volas_core::Column;
 use volas_compute::pass::{KernelPass, StateSink, States};
 use volas_compute::raw::{indicators as ind, kernels};
 
@@ -228,10 +229,10 @@ fn smi_normalizes_marks_at_the_pass_boundary() {
     let highs: Vec<_> = prices.iter().map(|x| x + 1.0).collect();
     let lows: Vec<_> = prices.iter().map(|x| x - 1.0).collect();
     let run =
-        |states: &mut _| ind::stoch_momentum_pass(&highs, &lows, &prices, 3, 2, Some(2), states);
+        |states: &mut _| Column::f64(ind::stoch_momentum_pass(&highs, &lows, &prices, 3, 2, Some(2), states));
     let canonical = KernelPass::run_marked(&[10, 15], run).unwrap();
     let actual = KernelPass::run_marked(&[15, 10, 15, usize::MAX, 0], run).unwrap();
-    assert_eq!(bits(&actual.values), bits(&canonical.values));
+    assert_eq!(bits(actual.values.as_f64().unwrap()), bits(canonical.values.as_f64().unwrap()));
     assert_eq!(bits(&actual.before), bits(&canonical.before));
     assert_eq!(bits(&actual.after), bits(&canonical.after));
     assert_eq!(
@@ -292,7 +293,7 @@ fn first_complete_window_keeps_early_checkpoints() {
         (
             "sum",
             (
-                KernelPass::run_marked(&marks, |s| ind::sum_pass(&x[..3], 3, origin, s)),
+                KernelPass::run_marked(&marks, |s| Column::f64(ind::sum_pass(&x[..3], 3, origin, s))),
                 ind::sum_state(&x[..1], 3, origin).unwrap(),
                 ind::sum_state(&x[..2], 3, origin).unwrap(),
                 ind::sum_state(&x[..3], 3, origin).unwrap(),
@@ -301,7 +302,7 @@ fn first_complete_window_keeps_early_checkpoints() {
         (
             "var",
             (
-                KernelPass::run_marked(&marks, |s| ind::var_pass(&x[..3], 3, origin, s)),
+                KernelPass::run_marked(&marks, |s| Column::f64(ind::var_pass(&x[..3], 3, origin, s))),
                 ind::var_state(&x[..1], 3, origin),
                 ind::var_state(&x[..2], 3, origin),
                 ind::var_state(&x[..3], 3, origin),
@@ -310,7 +311,7 @@ fn first_complete_window_keeps_early_checkpoints() {
         (
             "beta",
             (
-                KernelPass::run_marked(&marks, |s| ind::beta_pass(&x, &y, 3, origin, s)),
+                KernelPass::run_marked(&marks, |s| Column::f64(ind::beta_pass(&x, &y, 3, origin, s))),
                 ind::beta_state(&x[..1], &y[..1], 3, origin),
                 ind::beta_state(&x[..3], &y[..3], 3, origin),
                 ind::beta_state(&x, &y, 3, origin),
@@ -319,7 +320,7 @@ fn first_complete_window_keeps_early_checkpoints() {
         (
             "imi",
             (
-                KernelPass::run_marked(&marks, |s| ind::imi_pass(&x[..3], &y[..3], 3, origin, s)),
+                KernelPass::run_marked(&marks, |s| Column::f64(ind::imi_pass(&x[..3], &y[..3], 3, origin, s))),
                 ind::imi_state(&x[..1], &y[..1], 3, origin),
                 ind::imi_state(&x[..2], &y[..2], 3, origin),
                 ind::imi_state(&x[..3], &y[..3], 3, origin),
@@ -329,7 +330,7 @@ fn first_complete_window_keeps_early_checkpoints() {
             "cci",
             (
                 KernelPass::run_marked(&marks, |s| {
-                    ind::cci_pass(&x[..3], &y[..3], &x[..3], 3, origin, s)
+                    Column::f64(ind::cci_pass(&x[..3], &y[..3], &x[..3], 3, origin, s))
                 }),
                 ind::cci_state(&x[..1], &y[..1], &x[..1], 3, origin).unwrap(),
                 ind::cci_state(&x[..2], &y[..2], &x[..2], 3, origin).unwrap(),
@@ -339,7 +340,7 @@ fn first_complete_window_keeps_early_checkpoints() {
         (
             "mfi",
             (
-                KernelPass::run_marked(&marks, |s| ind::mfi_pass(&x, &y, &x, &y, 3, origin, s)),
+                KernelPass::run_marked(&marks, |s| Column::f64(ind::mfi_pass(&x, &y, &x, &y, 3, origin, s))),
                 ind::mfi_state(&x[..1], &y[..1], &x[..1], &y[..1], 3, origin),
                 ind::mfi_state(&x[..3], &y[..3], &x[..3], &y[..3], 3, origin),
                 ind::mfi_state(&x, &y, &x, &y, 3, origin),
@@ -369,7 +370,7 @@ fn empty_history_does_not_admit_zero_period() {
 fn position_bounds_are_checked_before_state_capture() {
     let prices = [1.0, 2.0, 3.0];
     assert!(ind::var_state(&prices, 2, usize::MAX - 1).is_none());
-    assert!(KernelPass::run(|s| ind::sum_pass(&prices, 2, usize::MAX - 1, s)).is_none());
+    assert!(KernelPass::run(|s| Column::f64(ind::sum_pass(&prices, 2, usize::MAX - 1, s))).is_none());
 }
 
 #[test]
@@ -380,7 +381,7 @@ fn missing_first_flow_preserves_the_cold_beta_and_mfi_checkpoints() {
     assert_warmup_capture(
         "beta",
         (
-            KernelPass::run_marked(&[1], |s| ind::beta_pass(&x, &y, 3, origin, s)),
+            KernelPass::run_marked(&[1], |s| Column::f64(ind::beta_pass(&x, &y, 3, origin, s))),
             ind::beta_state(&x[..1], &y[..1], 3, origin),
             ind::beta_state(&x[..3], &y[..3], 3, origin),
             ind::beta_state(&x, &y, 3, origin),
@@ -389,7 +390,7 @@ fn missing_first_flow_preserves_the_cold_beta_and_mfi_checkpoints() {
     assert_warmup_capture(
         "mfi",
         (
-            KernelPass::run_marked(&[1], |s| ind::mfi_pass(&x, &y, &x, &y, 3, origin, s)),
+            KernelPass::run_marked(&[1], |s| Column::f64(ind::mfi_pass(&x, &y, &x, &y, 3, origin, s))),
             ind::mfi_state(&x[..1], &y[..1], &x[..1], &y[..1], 3, origin),
             ind::mfi_state(&x[..3], &y[..3], &x[..3], &y[..3], 3, origin),
             ind::mfi_state(&x, &y, &x, &y, 3, origin),
@@ -406,7 +407,7 @@ fn sma_values_need_no_absolute_position() {
             bits(&kernels::sma(&data, 2, 0))
         );
         assert!(
-            KernelPass::run(|states| kernels::sma_pass(&data, 2, value_only_origin, states))
+            KernelPass::run(|states| Column::f64(kernels::sma_pass(&data, 2, value_only_origin, states)))
                 .is_none()
         );
     }
@@ -482,4 +483,34 @@ fn trima_repairs_an_outer_sum_that_overflows_before_the_old_mean_leaves() {
         f64::NAN.to_bits(), f64::NAN.to_bits(), f64::NAN.to_bits(),
         quarter.to_bits(), quarter.to_bits(),
     ]);
+}
+
+#[test]
+fn finite_sum_reserves_its_result_without_a_recovery_workspace() {
+    use volas_compute::{IndicatorCodec, IndicatorKernel};
+    use volas_core::{BufferKind, IndicatorOptions, MemoryBudget, Reduction, VolasError};
+
+    let prices = Column::f64(vec![1.0, 2.0, 4.0, 8.0, 16.0, 32.0]);
+    let codec = IndicatorCodec::new(
+        IndicatorKernel::WindowReduction { period: 3, reduction: Reduction::Sum },
+        IndicatorOptions::default(),
+    ).unwrap();
+    let bytes = BufferKind::f64_with_missing_prefix(prices.len()).bytes() as u64;
+    let mut exact = MemoryBudget::with_cap(Some(bytes));
+    let result = codec.column(&[&prices], 0, &mut exact).unwrap();
+    assert_eq!(exact.committed(), u128::from(bytes));
+    assert!(!result.is_valid(0) && !result.is_valid(1));
+    assert_eq!(&result.as_f64().unwrap()[2..], &[7.0, 14.0, 28.0, 56.0]);
+    let mut short = MemoryBudget::with_cap(Some(bytes - 1));
+    assert!(matches!(codec.column(&[&prices], 0, &mut short), Err(VolasError::Memory(_))));
+    assert_eq!(short.committed(), 0);
+
+    let wide = [2.0_f64.powi(200), 2.0_f64.powi(100), 1.0, -2.0_f64.powi(100), 2.0, 3.0];
+    let prices = Column::f64(wide.to_vec());
+    let mut no_recovery = MemoryBudget::with_cap(Some(bytes));
+    assert!(matches!(codec.column(&[&prices], 0, &mut no_recovery), Err(VolasError::Memory(_))));
+    assert_eq!(no_recovery.committed(), 0);
+    let result = codec.column(&[&prices], 0, &mut MemoryBudget::host_default()).unwrap();
+    assert!(!result.is_valid(0) && !result.is_valid(1));
+    assert_eq!(bits(&result.as_f64().unwrap()[2..]), bits(&ind::sum(&wide, 3, 0)[2..]));
 }

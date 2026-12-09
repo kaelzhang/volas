@@ -411,7 +411,7 @@ def test_scalar_string_operations_stay_bounded_when_output_fits_memory(case_name
             "MemoryError",
             """
             big = "a" * CELL_LEN
-            df = volas.DataFrame({"x": [float("nan")] * ROWS})
+            df = volas.DataFrame({"x": [float("nan")] * ROWS}, nan_to_na=True)
             try:
                 df.to_string(na_rep=big)
             except MemoryError as exc:
@@ -426,7 +426,7 @@ def test_scalar_string_operations_stay_bounded_when_output_fits_memory(case_name
             "MemoryError",
             """
             big = "a" * CELL_LEN
-            s = volas.DataFrame({"x": [float("nan")] * ROWS})["x"]
+            s = volas.DataFrame({"x": [float("nan")] * ROWS}, nan_to_na=True)["x"]
             try:
                 s.to_string(na_rep=big)
             except MemoryError as exc:
@@ -515,10 +515,10 @@ def test_ordinary_string_operations_and_rendering_unchanged():
         index=["r0", "r1", "r2", "r3"],
     )
     s = df["s"]
-    assert (s == "a").to_list() == [False, False, True, False]
-    assert (s != "a").to_list() == [True, True, False, True]
-    assert (s < "b").to_list() == [False, False, True, False]
-    assert (df[["s"]] == "中")["s"].to_list() == [False, False, False, True]
+    assert (s == "a").to_list() == [False, volas.NA, True, False]
+    assert (s != "a").to_list() == [True, volas.NA, False, True]
+    assert (s < "b").to_list() == [False, volas.NA, True, False]
+    assert (df[["s"]] == "中")["s"].to_list() == [False, volas.NA, False, True]
 
     assert s.fillna("fill", limit=1).to_list() == ["b", "fill", "a", "中"]
     assert s.fillna("fill", limit=0).to_list() == ["b", volas.NA, "a", "中"]
@@ -557,9 +557,9 @@ def test_ordinary_string_operations_and_rendering_unchanged():
     assert ".." in repr(narrow_s)
 
     # Ordinary Series/DataFrame paths sharing take, broadcast and array comparison.
-    assert (s == ["b", "", "a", "中"]).to_list() == [True, False, True, True]
+    assert (s == ["b", "", "a", "中"]).to_list() == [True, volas.NA, True, True]
     assert (df["n"] + (1 << 64)).iloc[0] == float(1 << 64)
     assert s.value_counts().sum() == 3
     assert s.sort_index(ascending=False).iloc[0] == "中"
     assert df.mode().shape == (1, 2)
-    assert volas.DataFrame({"x": [float("nan"), float("nan")]}).mode().shape == (0, 1)
+    assert volas.DataFrame({"x": [float("nan"), float("nan")]}, nan_to_na=True).mode().shape == (0, 1)

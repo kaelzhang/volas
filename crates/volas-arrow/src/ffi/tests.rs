@@ -345,13 +345,15 @@ fn an_arrow_input_prices_its_import_and_its_text_cast_before_reading() {
     let window = unsafe { decimals.clone().into_builder().buffers(vec![moved]).build_unchecked() }.slice(1, 3);
     let decimal = input(&window);
     assert_eq!(decimal.rows(), 3);
-    // the window's three values copied, then three floats retained
-    assert_eq!(decimal.import_bytes(ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: false, max_bytes: None }).unwrap(), (16 * 3 + 8 * 3, 8 * 3));
-    assert_eq!(decimal.owned_bytes().unwrap(), 8 * 3);
-    let cells = [Cell::F64(f64::NAN), Cell::F64(-0.25), Cell::F64(0.07)];
+    // The window's three values are copied, then three floats and a validity word are retained.
+    let retained = 8 * 3 + 8;
+    let peak = 16 * 3 + retained;
+    assert_eq!(decimal.import_bytes(ImportOptions::default()).unwrap(), (u128::from(peak), u128::from(retained)));
+    assert_eq!(decimal.owned_bytes().unwrap(), u128::from(retained));
+    let cells = [Cell::Missing, Cell::F64(-0.25), Cell::F64(0.07)];
     assert_eq!(decimal.text_cast_price(volas_core::FloatNaNMode::Preserve).unwrap(), Some(text_cast_price(cells)));
-    let column = decimal.into_column(ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: false, max_bytes: Some(16 * 3 + 8 * 3) }).unwrap();
-    assert!(column.get_f64(0).is_nan());
+    let column = decimal.into_column(ImportOptions { max_bytes: Some(peak), ..ImportOptions::default() }).unwrap();
+    assert!(!column.is_valid(0));
     assert_eq!((column.get_f64(1), column.get_f64(2)), (-0.25, 0.07));
 
     let price = |array: &ArrayRef| input(&array.to_data()).text_cast_price(volas_core::FloatNaNMode::Preserve);
@@ -365,13 +367,13 @@ fn an_arrow_input_prices_its_import_and_its_text_cast_before_reading() {
         (Arc::new(BooleanArray::from(vec![Some(true), None, Some(false)])), vec![Cell::Bool(true), Cell::Missing, Cell::Bool(false)]),
         (
             Arc::new(TimestampMillisecondArray::from(vec![Some(1), None])),
-            vec![Cell::Datetime(1_000_000), Cell::Datetime(volas_core::datetime::NAT)],
+            vec![Cell::Datetime(1_000_000), Cell::Missing],
         ),
         (Arc::new(Date32Array::from(vec![Some(1)])), vec![Cell::Datetime(86_400_000_000_000)]),
-        (Arc::new(Float32Array::from(vec![Some(1.5), None])), vec![Cell::F32(1.5), Cell::F32(f32::NAN)]),
+        (Arc::new(Float32Array::from(vec![Some(1.5), None])), vec![Cell::F32(1.5), Cell::Missing]),
         (Arc::new(UInt16Array::from(vec![Some(3)])), vec![Cell::I64(3)]),
         (Arc::new(Int32Array::from(vec![Some(-2), None])), vec![Cell::I32(-2), Cell::Missing]),
-        (Arc::new(NullArray::new(2)), vec![Cell::F64(f64::NAN); 2]),
+        (Arc::new(NullArray::new(2)), vec![Cell::Missing; 2]),
     ];
     for (array, cells) in cases {
         assert_eq!(price(&array).unwrap(), Some(text_cast_price(cells)), "{:?}", array.data_type());

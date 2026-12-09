@@ -1,3 +1,4 @@
+use volas_core::StateWords;
 use volas_core::dataframe::{StateWordArena, StateWordWriter};
 use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan, MemoryBudget};
 
@@ -9,14 +10,59 @@ pub(in crate::exec_resume) struct FramedPoints {
     workspace: AdmittedWorkspace,
 }
 
+#[derive(Default)]
+pub(in crate::exec_resume) struct FramedBatch {
+    rows: Vec<usize>,
+    states: Vec<StateWords>,
+    pub word_bytes: u128,
+}
+
+impl FramedBatch {
+    pub fn allocated_bytes(&self) -> u128 {
+        self.word_bytes + self.rows.capacity() as u128 * size_of::<usize>() as u128
+            + self.states.capacity() as u128 * size_of::<StateWords>() as u128
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (usize, &StateWords)> {
+        self.rows.iter().copied().zip(&self.states)
+    }
+
+    pub fn into_records(self) -> impl Iterator<Item = (usize, StateWords)> {
+        self.rows.into_iter().zip(self.states)
+    }
+}
+
 impl FramedPoints {
+    pub(in crate::exec_resume) fn metadata_bytes(count: usize) -> u128 {
+        StateWordArena::metadata_bytes(count)
+            + count as u128 * size_of::<usize>() as u128
+    }
+
+    pub(in crate::exec_resume) fn uniform_build_bytes(count: usize, width: usize) -> u128 {
+        StateWordArena::uniform_bytes(count, width).0 + count as u128 * size_of::<usize>() as u128
+    }
+
+    pub(in crate::exec_resume) fn uniform_finish_bytes(count: usize, width: usize) -> u128 {
+        let (open, _) = StateWordArena::uniform_bytes(count, width);
+        let rows = count as u128 * size_of::<usize>() as u128;
+        let states = count as u128 * size_of::<StateWords>() as u128;
+        open + rows + states
+    }
+
+    pub(in crate::exec_resume) fn try_with_uniform(
+        count: usize, width: usize, workspace: AdmittedWorkspace,
+    ) -> volas_core::Result<Self> {
+        let rows = workspace.alloc_vec(count, 0)?;
+        let arena = workspace.with_resident(rows.capacity() as u128 * size_of::<usize>() as u128);
+        let words = StateWordArena::try_with_uniform_workspace(count, width, arena)?;
+        Ok(Self { rows, words, workspace })
+    }
+
     pub fn try_with_plan(
         count: usize, planned_words: usize, workspace: Option<AdmittedWorkspace>,
     ) -> volas_core::Result<Self> {
         let row_bytes = count as u128 * size_of::<usize>() as u128;
-        let arena = StateWordArena::metadata_bytes(count)
-            + count as u128 * size_of::<(usize, volas_core::StateWords)>() as u128 + planned_words as u128 * 8;
-        let bytes = row_bytes + arena;
+        let bytes = Self::metadata_bytes(count) + planned_words as u128 * 8;
         let workspace = match workspace {
             Some(workspace) => {
                 workspace.check(count, bytes)?;
@@ -54,6 +100,16 @@ impl FramedPoints {
         Ok(())
     }
 
+    pub fn push_typed(&mut self, end: usize, state: &[f64]) -> volas_core::Result<()> {
+        self.words.try_write(state.len().saturating_add(1), |words| {
+            words.push(super::TYPED_NODE)?;
+            words.extend_from_slice(state)?;
+            Ok(true)
+        })?;
+        self.rows.push(end);
+        Ok(())
+    }
+
     /// Compose a chain while preserving this owner's wire layout.
     pub fn try_transform(
         &mut self,
@@ -75,16 +131,17 @@ impl FramedPoints {
         Ok(())
     }
 
-    pub fn finish(self) -> volas_core::Result<Vec<(usize, volas_core::StateWords)>> {
-        if self.rows.is_empty() { return Ok(Vec::new()); }
+    pub fn finish(self) -> volas_core::Result<FramedBatch> {
+        let workspace = self.workspace.clone();
+        self.finish_in(workspace)
+    }
+
+    pub(in crate::exec_resume) fn finish_in(self, workspace: AdmittedWorkspace) -> volas_core::Result<FramedBatch> {
+        if self.rows.is_empty() { return Ok(FramedBatch::default()); }
         let retained = self.words.retained_bytes();
         let rows = self.rows.capacity() as u128 * size_of::<usize>() as u128;
-        let states = self.words.finish()?;
-        let workspace = self.workspace;
-        let live = retained + rows
-            + states.capacity() as u128 * size_of::<volas_core::StateWords>() as u128;
-        let mut out = workspace.alloc_vec(self.rows.len(), live)?;
-        out.extend(self.rows.into_iter().zip(states));
-        Ok(out)
+        let states = self.words.finish_in(&workspace.with_resident(rows))?;
+        debug_assert_eq!(self.rows.len(), states.len());
+        Ok(FramedBatch { rows: self.rows, states, word_bytes: retained })
     }
 }

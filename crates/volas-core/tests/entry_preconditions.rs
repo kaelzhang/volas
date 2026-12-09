@@ -19,7 +19,9 @@ fn cached(values: Vec<f64>) -> DataFrame {
 #[test]
 fn continuing_a_cached_column_of_an_empty_frame_carries_no_state() {
     let mut df = cached(Vec::new());
-    df.continue_computed("value", 0, &Column::f64(Vec::new()), Some(vec![1.0]), Some(vec![2.0])).unwrap();
+    let empty = Column::f64(Vec::new());
+    assert!(matches!(df.continue_computed("value", 0, &empty, Some(vec![1.0]), Some(vec![2.0])), Err(volas_core::VolasError::Value(_))));
+    df.continue_computed("value", 0, &empty, None, None).unwrap();
     let meta = &df.computed_columns()[0].1;
     assert_eq!((meta.valid_rows, meta.state.is_some(), meta.state_before_last.is_some()), (0, false, false));
     // and with rows it keeps both

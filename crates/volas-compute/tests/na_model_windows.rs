@@ -26,9 +26,9 @@ fn assert_f64(output: &Column, expected: &[Option<f64>]) {
 #[test]
 fn first_observation_ewm_displays_its_estimate_in_the_gap() {
     let data = samples(&[1.0, f64::NAN, 3.0, 4.0], &[true, false, true, true]);
-    for (clock, expected) in [
-        (Clock::Observations, [Some(1.0), Some(1.0), Some(2.0), Some(3.0)]),
-        (Clock::Positions, [Some(1.0), Some(1.0), Some(7.0 / 3.0), Some(19.0 / 6.0)]),
+    for (clock, expected, technical_expected) in [
+        (Clock::Observations, [Some(1.0), Some(1.0), Some(2.0), Some(3.0)], [None, Some(2.0), Some(3.0)]),
+        (Clock::Positions, [Some(1.0), Some(1.0), Some(2.5), Some(3.25)], [None, Some(7.0 / 3.0), Some(19.0 / 6.0)]),
     ] {
         let actual = window::ewm_mean(
             &data, 0.5, false, clock, 1, NanPolicy::Propagate, &mut MemoryBudget::host_default(),
@@ -36,7 +36,8 @@ fn first_observation_ewm_displays_its_estimate_in_the_gap() {
         assert_f64(&actual, &expected);
         let options = IndicatorOptions { recursive_clock: clock, ..IndicatorOptions::default() };
         let technical = kernels::ewma_with_init(&data, 2, 1.0, options, &mut MemoryBudget::host_default()).unwrap();
-        assert_f64(&technical, &[expected[0], None, expected[2], expected[3]]);
+        let [gap, resumed, next] = technical_expected;
+        assert_f64(&technical, &[Some(1.0), gap, resumed, next]);
     }
 }
 
@@ -333,6 +334,37 @@ fn mavp_restores_phases_that_the_selector_has_never_used() {
 }
 
 #[test]
+fn short_mavp_records_share_only_jointly_observed_prices() {
+    use volas_compute::resume::{IndicatorCodec, IndicatorKernel};
+
+    let options = IndicatorOptions { nan_policy: NanPolicy::Omit, ..Default::default() };
+    let codec = IndicatorCodec::new(
+        IndicatorKernel::Mavp { min_period: 2, max_period: 100_000, matype: 3 }, options,
+    ).unwrap();
+    let workspace = admitted_math(codec.peak_state_bytes_for_prefix(10).unwrap() + 4096);
+    let prices = Column::f64(vec![5.0; 10]);
+    let selectors = Column::f64(vec![2.0; 10]);
+    let pass = codec.capture_pass(&[&prices, &selectors], 40, 0..10, &[1, 3, 10], &workspace).unwrap();
+    assert_eq!(pass.after.len(), 19);
+    assert_eq!(pass.before.len(), 18);
+    assert_eq!(pass.points.iter().map(|(end, words)| (end, words.len())).collect::<Vec<_>>(),
+        [(41, 10), (43, 12), (50, 19)]);
+    assert_eq!(pass.values.null_count(), 10);
+
+    let selectors = samples(&[2.0; 3], &[false, false, true]);
+    let prices = Column::f64(vec![2.0, 4.0, 6.0]);
+    let state = codec.capture(&[&prices, &selectors], 73, 0..3, &workspace).unwrap();
+    let mut record = vec![0.0; state.word_len()];
+    codec.write_words(&state, &mut record).unwrap();
+    let restored = codec.restore(&record, &workspace).unwrap();
+    assert_eq!(restored.cursor().last_observation, Some(75));
+    assert_eq!(restored.cursor().next_row, 76);
+    let mut words = vec![0.0; restored.word_len()];
+    codec.write_words(&restored, &mut words).unwrap();
+    assert_eq!(words, record);
+}
+
+#[test]
 fn indexed_checkpoint_preflight_refuses_wrong_binding_counts_or_mask_without_a_write() {
     use volas_compute::raw::indicators::MaStage;
     use volas_compute::resume::{IndicatorCodec, IndicatorKernel};
@@ -467,7 +499,7 @@ fn borrowed_bitmap_ring_keeps_both_endpoints_and_bounds_dense_step_traffic() {
 }
 
 #[test]
-fn atr_raise_checks_only_the_close_of_the_first_observed_bar() {
+fn atr_raise_checks_the_first_complete_bar_and_skips_an_incomplete_one() {
     use volas_compute::raw::indicators::VolatilityCodec;
     use volas_compute::resume::{IndicatorCodec, IndicatorKernel};
 
@@ -477,10 +509,13 @@ fn atr_raise_checks_only_the_close_of_the_first_observed_bar() {
     let options = IndicatorOptions { nan_policy: NanPolicy::Raise, ..IndicatorOptions::default() };
     let workspace = admitted_math(1 << 20);
     let codec = IndicatorCodec::new(IndicatorKernel::Volatility(VolatilityCodec::atr(2)), options).unwrap();
+    assert!(matches!(codec.capture_pass(&[&high, &low, &close], 700, 0..4, &[1, 2, 3], &workspace),
+        Err(VolasError::Value(_))));
+    let high = samples(&[f64::NAN, 6.0, 7.0, 9.0], &[false, true, true, true]);
     let pass = codec.capture_pass(&[&high, &low, &close], 700, 0..4, &[1, 2, 3], &workspace).unwrap();
-    assert_f64(&pass.values, &[None, None, Some(3.5), Some(3.25)]);
+    assert_f64(&pass.values, &[None, None, None, Some(3.0)]);
     let batch = indicators::atr(&high, &low, &close, 2, options, &mut MemoryBudget::host_default()).unwrap();
-    let expected = [None, None, Some(3.5), Some(3.25)];
+    let expected = [None, None, None, Some(3.0)];
     for (row, value) in expected.into_iter().enumerate() { exact_row(&batch, row, value); }
     for split in 1..4 {
         let prior = pass.points.at(700 + split).unwrap();
@@ -619,7 +654,7 @@ fn ewm_omit_handles_valid_nan_as_a_gap_and_raise_leaves_the_budget_unchanged() {
     let mut budget = MemoryBudget::host_default();
     for (clock, expected) in [
         (Clock::Observations, [Some(1.0), Some(1.0), Some(2.0), Some(3.0)]),
-        (Clock::Positions, [Some(1.0), Some(1.0), Some(7.0 / 3.0), Some(19.0 / 6.0)]),
+        (Clock::Positions, [Some(1.0), Some(1.0), Some(2.5), Some(3.25)]),
     ] {
         let output = window::ewm_mean(&data, 0.5, false, clock, 1, NanPolicy::Omit, &mut budget).unwrap();
         assert_f64(&output, &expected);
@@ -829,6 +864,46 @@ fn higher_moments_agree_after_gaps_at_extreme_magnitudes() {
             for row in 3..data.len() {
                 assert!(dense.is_valid(row) && sparse.is_valid(row + 1));
                 assert_eq!(dense.get_f64(row).to_bits(), sparse.get_f64(row + 1).to_bits(), "exponent {exponent}, row {row}");
+            }
+        }
+    }
+}
+
+#[test]
+fn higher_moments_keep_result_bits_across_window_sizes_and_ieee_states() {
+    let values = [1.113_234_005, -2.123_543_189, 0.123_521_283, 3.683_231_452, -8.412_549_176, 2.818_245_614, -1.251_230_097, 0.733_758_112];
+    for exponent in [-550, 0, 530] {
+        for replacements in [None, Some([f64::NAN, f64::INFINITY]), Some([f64::INFINITY, f64::NEG_INFINITY])] {
+            let mut data = (0..320).map(|i| volas_numeric::ieee::shift(values[i % values.len()], exponent)).collect::<Vec<_>>();
+            if let Some([first, second]) = replacements {
+                data[41] = first;
+                data[48] = second;
+            }
+            let dense = Column::f64(data.clone());
+            data.insert(0, 0.0);
+            let sparse = samples(&data, &(0..data.len()).map(|row| row != 0).collect::<Vec<_>>());
+            for window in [3, 4, 5, 11, 64, 257] {
+                for metric in [WindowMetric::Skew, WindowMetric::Kurt, WindowMetric::Std(1)] {
+                    for nan_policy in [NanPolicy::Propagate, NanPolicy::Omit, NanPolicy::Raise] {
+                        let request = WindowRequest::Trailing { window, min_periods: window, center: false,
+                            metric, options: ReductionOptions { nan_policy, ..ReductionOptions::default() } };
+                        let mut budget = MemoryBudget::host_default();
+                        if nan_policy == NanPolicy::Raise && replacements.is_some_and(|values| values.iter().any(|value| value.is_nan())) {
+                            assert!(matches!(request.run(&dense, None, &mut budget), Err(VolasError::Value(_))));
+                            assert!(matches!(request.run(&sparse, None, &mut budget), Err(VolasError::Value(_))));
+                            assert_eq!(budget.committed(), 0);
+                            continue;
+                        }
+                        let contiguous = request.run(&dense, None, &mut budget).unwrap();
+                        let gapped = request.run(&sparse, None, &mut budget).unwrap();
+                        for row in 0..contiguous.len() {
+                            assert_eq!(gapped.is_valid(row + 1), contiguous.is_valid(row), "window {window}, row {row}");
+                            if contiguous.is_valid(row) {
+                                exact_row(&gapped, row + 1, Some(contiguous.get_f64(row)));
+                            }
+                        }
+                    }
+                }
             }
         }
     }

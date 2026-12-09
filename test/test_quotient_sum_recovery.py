@@ -108,7 +108,7 @@ def test_change_subtracts_prices_before_dividing(path, prior, current, expected)
     (math.ulp(0.0), 2 * math.ulp(0.0), 1.0),
     (1e-320, 1e308, math.inf),
     (math.inf, 1.0, math.nan),
-    (1.0, -math.inf, math.nan),
+    (1.0, -math.inf, -math.inf),
     (1.0, math.nan, math.nan),
 ])
 def test_change_and_rocp_agree_for_nonzero_bases(prior, current, expected):

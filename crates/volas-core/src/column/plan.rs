@@ -13,7 +13,7 @@ use crate::materialization::{
 };
 use super::{BinOp, ClipBound};
 use crate::stats::RankMethod;
-use crate::FloatNaNMode;
+use crate::{FloatNaNMode, ReductionOptions};
 
 /// Output storage class for a frame-level window aggregation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,7 +172,7 @@ fn fixed_dense(dtype: DType, rows: usize) -> BufferKind {
 }
 
 #[inline]
-fn fixed_maybe_masked(dtype: DType, rows: usize, masked: bool) -> BufferKind {
+pub(super) fn fixed_maybe_masked(dtype: DType, rows: usize, masked: bool) -> BufferKind {
     BufferKind::FixedColumn {
         dtype,
         rows,
@@ -245,6 +245,42 @@ pub fn plan_column_op(col: &Column, op: ColumnOp) -> ColumnOpAction {
     }
 }
 
+// These layouts scan cells to refine their price. Use the same fixed storage
+// and temporary buffers to reject an impossible operation before refinement.
+pub(crate) fn scan_lower_bound(col: &Column, op: ColumnOp) -> Option<ColumnOpAction> {
+    let dtype = col.dtype();
+    let rows = col.len();
+    match op {
+        ColumnOp::Astype(target) if dtype.check_cast(target).is_ok() => {
+            Some(cast_layout(CastTarget::DType(target), dtype, rows).preflight())
+        }
+        ColumnOp::Unary(UnaryOp::CumMin | UnaryOp::CumMax) => {
+            Some(ColumnOpAction::Materialize {
+                persistent: col.cumulative_extreme_lower_kind(ReductionOptions::default()),
+                transient: 0,
+            })
+        }
+        ColumnOp::Unary(UnaryOp::FillDir { .. }) if dtype == DType::Utf8 && col.has_missing() => {
+            Some(ColumnOpAction::Materialize {
+                persistent: super::selection::storage(dtype, rows, false, 0),
+                transient: rows_of::<Option<usize>>(rows),
+            })
+        }
+        ColumnOp::Unary(UnaryOp::Shift { n }) if dtype == DType::Utf8 => {
+            Some(ColumnOpAction::Materialize {
+                persistent: super::selection::storage(dtype, rows, n != 0 || col.has_missing(), 0),
+                transient: 0,
+            })
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn cast_lower_bound(col: &Column, target: CastTarget<'_>) -> Result<ColumnOpAction> {
+    target.check(col.dtype())?;
+    Ok(cast_layout(target, col.dtype(), col.len()).preflight())
+}
+
 /// A replacement copies the column once (copy-on-write of the shared values) and
 /// writes the matched rows, listed in one exactly sized position buffer; text is
 /// rebuilt from one borrowed cell per row.
@@ -304,7 +340,7 @@ fn plan_unary(col: &Column, op: UnaryOp) -> ColumnOpAction {
         UnaryOp::CumSum | UnaryOp::CumProd => match dtype {
             DType::Bool => ColumnOpAction::Materialize {
                 persistent: fixed_maybe_masked(DType::I64, n, col.has_missing()),
-                transient: rows_of::<i64>(n),
+                transient: if col.has_missing() { 0 } else { rows_of::<i64>(n) },
             },
             // A floating cumsum runs one exact accumulator beside its output.
             DType::F64 | DType::F32 | DType::I64 | DType::I32 => ColumnOpAction::Materialize {
@@ -313,22 +349,21 @@ fn plan_unary(col: &Column, op: UnaryOp) -> ColumnOpAction {
             },
             DType::Utf8 | DType::Datetime => ColumnOpAction::ZeroCopy,
         },
-        UnaryOp::CumMax => plan_cum_extreme(col, true),
-        UnaryOp::CumMin => plan_cum_extreme(col, false),
+        UnaryOp::CumMax => plan_cum_extreme(col, true, ReductionOptions::default()),
+        UnaryOp::CumMin => plan_cum_extreme(col, false, ReductionOptions::default()),
         UnaryOp::Clip { lower, upper } => match ClipBound::output_dtype(dtype, lower, upper) {
             None => ColumnOpAction::ZeroCopy,
             Some(out_dtype) => {
-                let transient = if out_dtype == DType::F64 && dtype != DType::F64 { rows_of::<f64>(n) } else { 0 };
                 ColumnOpAction::Materialize {
                     persistent: fixed_dense(out_dtype, n),
-                    transient,
+                    transient: 0,
                 }
             }
         },
         UnaryOp::Diff { n: step } => match dtype {
             DType::F64 | DType::F32 | DType::Bool | DType::I64 | DType::I32 => ColumnOpAction::Materialize {
                 persistent: fixed_maybe_masked(dtype, n, step != 0 || col.has_missing()),
-                transient: col.shift_buffer_kind(step).bytes().saturating_add(n as u128),
+                transient: if matches!(dtype, DType::I32 | DType::I64) { col.shift_buffer_kind(step).bytes() } else { 0 },
             },
             DType::Utf8 | DType::Datetime => ColumnOpAction::ZeroCopy,
         },
@@ -364,22 +399,21 @@ fn plan_fillna(col: &Column, value: f64) -> ColumnOpAction {
     if !col.has_missing() {
         return ColumnOpAction::ZeroCopy;
     }
-    let float = |transient| ColumnOpAction::Materialize { persistent: fixed_dense(DType::F64, n), transient };
+    let float = || ColumnOpAction::Materialize { persistent: fixed_dense(DType::F64, n), transient: 0 };
     match col.dtype() {
         DType::F64 | DType::F32 => ColumnOpAction::Materialize { persistent: fixed_dense(col.dtype(), n), transient: 0 },
         DType::I64 if <i64 as crate::numeric::Numeric>::try_from_f64(value).is_some() => {
             ColumnOpAction::Materialize { persistent: fixed_dense(DType::I64, n), transient: 0 }
         }
-        // A fractional fill first converts the column to float64.
-        DType::I64 => float(rows_of::<f64>(n)),
+        DType::I64 => float(),
         DType::I32 if <i32 as crate::numeric::Numeric>::try_from_f64(value).is_some() => {
             ColumnOpAction::Materialize { persistent: fixed_dense(DType::I32, n), transient: 0 }
         }
-        DType::I32 => float(0),
+        DType::I32 => float(),
         DType::Bool if value == 0.0 || value == 1.0 => {
             ColumnOpAction::Materialize { persistent: fixed_dense(DType::Bool, n), transient: 0 }
         }
-        DType::Bool => float(rows_of::<f64>(n)),
+        DType::Bool => float(),
         DType::Utf8 | DType::Datetime => ColumnOpAction::ZeroCopy,
     }
 }
@@ -438,17 +472,10 @@ fn plan_arith(col: &Column, op: ArithOp, rhs: OperandShape) -> ColumnOpAction {
     }
 }
 
-fn plan_cum_extreme(col: &Column, want_max: bool) -> ColumnOpAction {
-    let n = col.len();
-    match col.dtype() {
-        DType::Utf8 | DType::Datetime => ColumnOpAction::Materialize {
-            persistent: col.cum_extreme_buffer_kind(want_max),
-            transient: 0,
-        },
-        dtype => ColumnOpAction::Materialize {
-            persistent: fixed_maybe_masked(dtype, n, col.has_missing()),
-            transient: 0,
-        },
+fn plan_cum_extreme(col: &Column, want_max: bool, options: ReductionOptions) -> ColumnOpAction {
+    ColumnOpAction::Materialize {
+        persistent: col.cum_extreme_buffer_kind(want_max, options),
+        transient: 0,
     }
 }
 
@@ -461,22 +488,18 @@ fn plan_astype(col: &Column, target: DType) -> ColumnOpAction {
 #[derive(Clone, Copy)]
 pub(super) enum CastLayout {
     Known(ColumnOpAction),
-    Nullable { dtype: DType, rows: usize, check_before_read: bool },
+    EpochIntegers { rows: usize },
     Text { rows: usize },
 }
 
 impl CastLayout {
     fn action(
         self,
-        missing: impl FnOnce() -> bool,
         text: impl FnOnce() -> TextCastPrice,
     ) -> ColumnOpAction {
         match self {
             Self::Known(action) => action,
-            Self::Nullable { dtype, rows, .. } => ColumnOpAction::Materialize {
-                persistent: fixed_maybe_masked(dtype, rows, missing()),
-                transient: 0,
-            },
+            Self::EpochIntegers { .. } => ColumnOpAction::ZeroCopy,
             Self::Text { rows } => {
                 let price = text();
                 ColumnOpAction::Materialize {
@@ -497,53 +520,48 @@ impl CastLayout {
         }
     }
 
-    fn mandatory(self) -> ColumnOpAction {
-        self.action(|| false, TextCastPrice::default)
+    pub(super) fn mandatory(self) -> ColumnOpAction {
+        self.action(TextCastPrice::default)
     }
 
-    /// The epoch-to-integer cast checks its destination before scanning for NaT.
-    pub(super) fn pre_read_bytes(self) -> u128 {
+    /// Check the target I64 extent even when the epoch storage can be reused.
+    /// The final allocation quote still charges zero for the shared storage.
+    pub(super) fn preflight(self) -> ColumnOpAction {
         match self {
-            Self::Nullable { check_before_read: true, .. } => self.mandatory().persistent_bytes(),
-            _ => 0,
+            Self::EpochIntegers { rows } => ColumnOpAction::Materialize {
+                persistent: fixed_dense(DType::I64, rows),
+                transient: 0,
+            },
+            _ => self.mandatory(),
         }
     }
 
     /// Price the conditional bitmap or text payload only when the layout needs it.
     pub(super) fn for_column(self, col: &Column) -> ColumnOpAction {
-        self.action(|| col.has_missing(), || col.text_cast_price())
+        self.action(|| col.text_cast_price())
     }
 }
 
 /// The common layout rule for built and unbuilt casts. The fallible entry points
 /// check the declared dtype before refining this layout with values.
 pub(super) fn cast_layout(target: CastTarget<'_>, dtype: DType, n: usize) -> CastLayout {
-    let can_mask_float_epoch = dtype.is_float() && matches!(
-        target,
-        CastTarget::Ingest { errors: DatetimeParseErrors::Coerce, .. }
-        | CastTarget::Ingest { nan_to_na: FloatNaNMode::AsNA, .. }
-    );
+    let can_mask_epoch = matches!(target, CastTarget::Ingest { errors: DatetimeParseErrors::Coerce, .. })
+        || dtype.is_float() && matches!(target, CastTarget::Ingest { nan_to_na: FloatNaNMode::AsNA, .. });
     let target = target.dtype();
     if dtype == target {
         return CastLayout::Known(ColumnOpAction::ZeroCopy);
     }
     let action = match (target, dtype) {
         (DType::Utf8, _) => return CastLayout::Text { rows: n },
-        (DType::Datetime, source) if source == DType::Utf8 || can_mask_float_epoch => ColumnOpAction::Materialize {
+        (DType::Datetime, source) if source == DType::Utf8 || can_mask_epoch => ColumnOpAction::Materialize {
             persistent: fixed_maybe_masked(target, n, true),
             transient: 0,
         },
-        (DType::I64, DType::Datetime) => ColumnOpAction::Materialize {
-            persistent: fixed_dense(target, n),
-            transient: 0,
-        },
+        (DType::I64, DType::Datetime) => return CastLayout::EpochIntegers { rows: n },
         (DType::F32 | DType::F64 | DType::I64 | DType::I32, DType::Utf8) => ColumnOpAction::Materialize {
             persistent: fixed_maybe_masked(target, n, true),
             transient: (n as u128).saturating_add(if target == DType::I32 { rows_of::<i64>(n) } else { 0 }),
         },
-        (DType::Bool, DType::F32 | DType::F64) => {
-            return CastLayout::Nullable { dtype: target, rows: n, check_before_read: false };
-        }
         (DType::F32 | DType::F64 | DType::I32 | DType::I64 | DType::Datetime | DType::Bool, _) => {
             ColumnOpAction::Materialize { persistent: fixed_dense(target, n), transient: 0 }
         }
@@ -585,7 +603,6 @@ fn unbuilt_cast_layout(
 ) -> ColumnOpAction {
     let unbuilt = |dtype: DType| {
         cast_layout(target, dtype, rows).action(
-            || text.is_none_or(|price| price.has_missing),
             || text.unwrap_or_else(|| TextCastPrice {
                 payload_bytes: (rows as u128).saturating_mul(astype_str_cell_max(dtype)),
                 has_missing: true,
@@ -632,12 +649,26 @@ impl ColumnOpPlan {
 
     /// Plan applying one uniform [`ColumnOp`] across every column in `cols`.
     pub fn for_columns(cols: &[Column], op: ColumnOp, role: &'static str) -> Self {
-        Self::for_targets(cols, cols.iter().enumerate().map(|(pos, _)| (pos, op)), 0, role)
+        Self::for_targets(cols, cols.iter().enumerate().map(|(pos, _)| (pos, op)), plan_column_op, role)
     }
 
     /// Plan applying `ops[pos]` to `cols[pos]`, one operation per column.
     pub fn for_ops(cols: &[Column], ops: &[ColumnOp], role: &'static str) -> Self {
-        Self::for_targets(cols, ops.iter().copied().enumerate(), 0, role)
+        Self::for_targets(cols, ops.iter().copied().enumerate(), plan_column_op, role)
+    }
+
+    /// Quote cumulative min/max across columns under the supplied participation rules.
+    /// Check the mandatory output of all columns before inspecting any payload.
+    pub fn for_cumulative_extremes(
+        cols: &[Column], want_max: bool, options: ReductionOptions, budget: &MemoryBudget, role: &'static str,
+    ) -> Result<Self> {
+        let rows = cols.first().map_or(0, Column::len);
+        let lower = cols.iter().fold(0u128, |bytes, col| {
+            bytes.saturating_add(col.cumulative_extreme_lower_kind(options).bytes())
+        });
+        budget.check_transient(rows, lower, role)?;
+        let targets = cols.iter().enumerate().map(|(pos, _)| (pos, want_max));
+        Ok(Self::for_targets(cols, targets, |col, want_max| plan_cum_extreme(col, want_max, options), role))
     }
 
     /// Plan one column operation of `rows` rows whose storage `action` the caller
@@ -704,19 +735,18 @@ impl ColumnOpPlan {
         Self { plan, first_col_slot, base_bytes, max_col_transient }
     }
 
-    /// One output slot per `(pos, op)` target, in order, beside `base_bytes` the
-    /// caller holds. A 4-slot stack cache plans an `Arc`-shared column under the
+    /// One output slot per `(pos, op)` target, in order. A 4-slot stack cache plans an `Arc`-shared column under the
     /// same operation once (every output is still billed).
-    fn for_targets(
+    fn for_targets<O: Copy + PartialEq>(
         cols: &[Column],
-        targets: impl Iterator<Item = (usize, ColumnOp)>,
-        base_bytes: u128,
+        targets: impl Iterator<Item = (usize, O)>,
+        quote: impl Fn(&Column, O) -> ColumnOpAction,
         role: &'static str,
     ) -> Self {
         let rows = cols.first().map_or(0, Column::len);
         let mut plan = MaterializationPlan::new(role, rows);
         let first_col_slot = plan.next_slot();
-        let mut cache: [Option<(ColumnIdentity, ColumnOp, ColumnOpAction)>; 4] = [None; 4];
+        let mut cache: [Option<(ColumnIdentity, O, ColumnOpAction)>; 4] = [None; 4];
         let mut next_cache = 0usize;
         let mut max_col_transient = 0u128;
         for (pos, op) in targets {
@@ -725,7 +755,7 @@ impl ColumnOpPlan {
             let action = if let Some((_, _, cached)) = cache.iter().flatten().find(|(k, o, _)| *k == id && *o == op) {
                 *cached
             } else {
-                let computed = plan_column_op(col, op);
+                let computed = quote(col, op);
                 cache[next_cache] = Some((id, op, computed));
                 next_cache = (next_cache + 1) & 3;
                 computed
@@ -735,7 +765,7 @@ impl ColumnOpPlan {
         Self {
             plan,
             first_col_slot,
-            base_bytes,
+            base_bytes: 0,
             max_col_transient,
         }
     }

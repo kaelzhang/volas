@@ -158,7 +158,9 @@ impl PyDataFrame {
 
 #[pymethods]
 impl PyDataFrame {
+    /// Sum the participating values.
     #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=0, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    #[expect(clippy::too_many_arguments, reason = "the public Python signature binds these arguments separately")]
     pub(crate) fn sum(
         &self,
         py: Python<'_>,
@@ -175,7 +177,9 @@ impl PyDataFrame {
         self.reduce_result(py, over, Reduction::Sum, options)
     }
 
+    /// Multiply the participating values.
     #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=0, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    #[expect(clippy::too_many_arguments, reason = "the public Python signature binds these arguments separately")]
     pub(crate) fn prod(
         &self,
         py: Python<'_>,
@@ -192,7 +196,9 @@ impl PyDataFrame {
         self.reduce_result(py, over, Reduction::Prod, options)
     }
 
+    /// Compute the arithmetic mean.
     #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=0, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    #[expect(clippy::too_many_arguments, reason = "the public Python signature binds these arguments separately")]
     pub(crate) fn mean(
         &self,
         py: Python<'_>,
@@ -209,7 +215,9 @@ impl PyDataFrame {
         self.reduce_result(py, over, Reduction::Mean, options)
     }
 
+    /// Find the smallest participating value.
     #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=0, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    #[expect(clippy::too_many_arguments, reason = "the public Python signature binds these arguments separately")]
     pub(crate) fn min(
         &self,
         py: Python<'_>,
@@ -226,7 +234,9 @@ impl PyDataFrame {
         self.reduce_result(py, over, Reduction::Min, options)
     }
 
+    /// Find the largest participating value.
     #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=0, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    #[expect(clippy::too_many_arguments, reason = "the public Python signature binds these arguments separately")]
     pub(crate) fn max(
         &self,
         py: Python<'_>,
@@ -243,7 +253,9 @@ impl PyDataFrame {
         self.reduce_result(py, over, Reduction::Max, options)
     }
 
+    /// Compute variance with the given degrees-of-freedom correction.
     #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, ddof = 1, keepdims = false, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=0, dtype=None, out=None, ddof=1, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    #[expect(clippy::too_many_arguments, reason = "the public Python signature binds these arguments separately")]
     pub(crate) fn var(
         &self,
         py: Python<'_>,
@@ -261,7 +273,9 @@ impl PyDataFrame {
         self.reduce_result(py, over, Reduction::Var { ddof: non_negative("ddof", ddof)? }, options)
     }
 
+    /// Compute the standard deviation with the given degrees-of-freedom correction.
     #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, ddof = 1, keepdims = false, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=0, dtype=None, out=None, ddof=1, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    #[expect(clippy::too_many_arguments, reason = "the public Python signature binds these arguments separately")]
     pub(crate) fn std(
         &self,
         py: Python<'_>,
@@ -279,6 +293,7 @@ impl PyDataFrame {
         self.reduce_result(py, over, Reduction::Std { ddof: non_negative("ddof", ddof)? }, options)
     }
 
+    /// Compute the median of the participating values.
     #[pyo3(signature = (axis = Axis::Index, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=0, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn median(
         &self,
@@ -293,6 +308,7 @@ impl PyDataFrame {
         self.reduce_result(py, over, Reduction::Median, options)
     }
 
+    /// Compute the standard error of the mean.
     #[pyo3(signature = (axis = Axis::Index, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=0, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn sem(
         &self,
@@ -307,6 +323,7 @@ impl PyDataFrame {
         self.reduce_result(py, over, Reduction::Sem { ddof: 1 }, options)
     }
 
+    /// Compute sample skewness.
     #[pyo3(signature = (axis = Axis::Index, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=0, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn skew(
         &self,
@@ -321,6 +338,7 @@ impl PyDataFrame {
         self.reduce_result(py, over, Reduction::Skew, options)
     }
 
+    /// Compute sample excess kurtosis.
     #[pyo3(signature = (axis = Axis::Index, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=0, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn kurt(
         &self,
@@ -335,6 +353,7 @@ impl PyDataFrame {
         self.reduce_result(py, over, Reduction::Kurt, options)
     }
 
+    /// Compute the requested quantile.
     #[pyo3(signature = (q = 0.5, axis = Axis::Index, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, q=0.5, axis=0, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn quantile(
         &self,
@@ -349,6 +368,7 @@ impl PyDataFrame {
         self.reduce_columns(reduction::quantile(q)?, options)
     }
 
+    /// Return the label of the first maximum.
     #[pyo3(signature = (axis = Axis::Index, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=0, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn idxmax(
         &self,
@@ -362,6 +382,7 @@ impl PyDataFrame {
         self.idx_extreme(true, options)
     }
 
+    /// Return the label of the first minimum.
     #[pyo3(signature = (axis = Axis::Index, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=0, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn idxmin(
         &self,
@@ -375,6 +396,7 @@ impl PyDataFrame {
         self.idx_extreme(false, options)
     }
 
+    /// Compute Pearson correlation from paired observations.
     #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
     pub(crate) fn corr(
         &self,
@@ -386,6 +408,7 @@ impl PyDataFrame {
         self.pairwise(Reduction::Corr, options)
     }
 
+    /// Compute covariance from paired observations.
     #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
     pub(crate) fn cov(
         &self,
@@ -397,6 +420,7 @@ impl PyDataFrame {
         self.pairwise(Reduction::Cov { ddof: 1 }, options)
     }
 
+    /// Summarize the numeric data with counts, moments, and quantiles.
     #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
     pub(crate) fn describe(
         &self,
@@ -432,6 +456,7 @@ impl PyDataFrame {
     }
 
 
+    /// Return whether any participating value is true.
     #[pyo3(signature = (axis = Axis::Index, out = None, keepdims = false, *, skipna = true), text_signature = "($self, /, axis=0, out=None, keepdims=False, *, skipna=True)")]
     pub(crate) fn any(
         &self, py: Python<'_>, axis: Axis, out: Option<&Bound<'_, PyAny>>, keepdims: bool, skipna: bool,
@@ -440,6 +465,7 @@ impl PyDataFrame {
         self.bool_result(py, over, true, skipna)
     }
 
+    /// Return whether all participating values are true.
     #[pyo3(signature = (axis = Axis::Index, out = None, keepdims = false, *, skipna = true), text_signature = "($self, /, axis=0, out=None, keepdims=False, *, skipna=True)")]
     pub(crate) fn all(
         &self, py: Python<'_>, axis: Axis, out: Option<&Bound<'_, PyAny>>, keepdims: bool, skipna: bool,
@@ -448,16 +474,19 @@ impl PyDataFrame {
         self.bool_result(py, over, false, skipna)
     }
 
+    /// Count valid cells, including floating-point NaN.
     #[pyo3(signature = (axis = Axis::Index), text_signature = "($self, /, axis=0)")]
     pub(crate) fn count(&self, axis: Axis) -> PyResult<PySeries> {
         self.count_slots("count", &axis, Column::count)
     }
 
+    /// Count missing cells.
     #[pyo3(signature = (axis = Axis::Index), text_signature = "($self, /, axis=0)")]
     pub(crate) fn na_count(&self, axis: Axis) -> PyResult<PySeries> {
         self.count_slots("na_count", &axis, Column::na_count)
     }
 
+    /// Count valid floating-point NaN cells.
     #[pyo3(signature = (axis = Axis::Index), text_signature = "($self, /, axis=0)")]
     pub(crate) fn nan_count(&self, axis: Axis) -> PyResult<PySeries> {
         self.count_slots("nan_count", &axis, Column::nan_count)

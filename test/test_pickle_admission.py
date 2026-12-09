@@ -19,6 +19,9 @@ import pytest
 
 import volas_rs
 from volas import DataFrame
+from test.harness.continuation import (
+    KAMA_ACTIVITY, MASS_CASCADE, MAVP_LANE_INDEX_WORDS, WINDOW_SUMMARY, endpoint_with_words, kernel_words, mavp_body,
+)
 
 N = 240
 CLOSE = 100 + np.cumsum(np.random.default_rng(3).standard_normal(N))
@@ -47,11 +50,12 @@ def mavp_frame(periods=3.0):
 
 
 def mavp_words(state):
-    """The state words of the MAVP column and where its first stage's period is: after
-    the frame header (6 words) the kernel's rows seen, tail length and tail."""
-    at, words = state['computed'][0]['state']
-    words = np.array(words)
-    return at, words, 6 + 2 + int(words[6 + 1])
+    """The first period is the low word of the typed binding's minimum period."""
+    endpoint = state['computed'][0]['state']
+    words = endpoint['words'].copy()
+    mavp_body(words)
+    assert words[7:9].tolist() == [2.0, 0.0]
+    return endpoint, words, 7
 
 
 # --- the review's abort: a period word the directive does not declare ------------
@@ -59,12 +63,12 @@ def mavp_words(state):
 TAMPERED_PERIOD = r'''
 import numpy as np, volas_rs
 from volas import DataFrame
-from test.test_pickle_admission import MAVP, N, mavp_frame, mavp_words, state_of, with_column
+from test.test_pickle_admission import MAVP, N, endpoint_with_words, mavp_frame, mavp_words, state_of, with_column
 state = state_of(mavp_frame())
-at, words, first = mavp_words(state)
+endpoint, words, first = mavp_words(state)
 words[first] = {period!r}
 try:
-    back = volas_rs._unpickle(with_column(state, state=(at, words), state_before_last=None))
+    back = volas_rs._unpickle(with_column(state, state=endpoint_with_words(endpoint, words), state_before_last=None))
 except ValueError as refused:
     print('refused:', refused)
 else:
@@ -87,26 +91,36 @@ def test_a_mavp_period_word_far_past_its_limits_is_refused_not_allocated(period)
 @pytest.mark.parametrize('period', [np.nan, -0.0, 1.0, 11.0, 2.5, 3.0 + 2.0**-40])
 def test_a_mavp_period_word_outside_its_declared_stages_is_refused(period):
     state = state_of(mavp_frame())
-    at, words, first = mavp_words(state)
+    endpoint, words, first = mavp_words(state)
     words[first] = period
     with pytest.raises(ValueError, match=f'{NOT_OWN}: "state" of the cached column'):
-        volas_rs._unpickle(with_column(state, state=(at, words), state_before_last=None))
+        volas_rs._unpickle(with_column(state, state=endpoint_with_words(endpoint, words), state_before_last=None))
 
 
 def test_mavp_stages_out_of_order_or_twice_are_refused():
     df = DataFrame({'close': CLOSE, 'p': np.where(np.arange(N) % 2 == 0, 3.0, 5.0)})
     df[MAVP]
     state = state_of(df)
-    at, words, first = mavp_words(state)
-    # the kernel is words[6:6 + words[0]]: its stage entries, one stride each, end it
-    stride = (6 + int(words[0]) - first) // 2
-    periods = [first, first + stride]
-    assert [abs(words[i]) for i in periods] == [3.0, 5.0]
-    for a, b in [(3.0, 3.0), (5.0, 3.0)]:
-        bad = words.copy()
-        bad[periods[0]], bad[periods[1]] = a, b
+    endpoint, words, _ = mavp_words(state)
+    observed, body = mavp_body(words)
+    assert len(observed) == 0  # This frame still holds all of its raw input rows.
+    # Only selected periods have lanes. Each lane starts with its index relative
+    # to the minimum period, followed by the KAMA activity for that period.
+    stages = {}
+    start = 0
+    for period in (3, 5):
+        reach = period + 1
+        assert body[start:start + MAVP_LANE_INDEX_WORDS].tolist() == [period - 2, 0.0]
+        assert body[start + MAVP_LANE_INDEX_WORDS] == reach
+        width = MAVP_LANE_INDEX_WORDS + WINDOW_SUMMARY + KAMA_ACTIVITY + 2 * reach + 1
+        stages[period] = body[start:start + width]
+        start += width
+    assert start == len(body)
+    prefix = words[:len(words) - len(body)]
+    for a, b in [(3, 3), (5, 3)]:
+        bad = np.concatenate([prefix, stages[a], stages[b]])
         with pytest.raises(ValueError, match=f'{NOT_OWN}: "state" of the cached column'):
-            volas_rs._unpickle(with_column(state, state=(at, bad), state_before_last=None))
+            volas_rs._unpickle(with_column(state, state=endpoint_with_words(endpoint, bad), state_before_last=None))
 
 
 # --- every field of a real pickle -----------------------------------------------
@@ -126,11 +140,13 @@ def test_each_state_word_field_names_itself():
     state = state_of(windowed())
     column = state['computed'][0]
     assert column['checkpoint'] is not None and column['state_before_last'] is not None
-    at, words = column['state']
+    current, previous = column['state'], column['state_before_last']
+    words = current['words']
+    prev_words = previous['words']
     for field, change in [
-        ('state', {'state': (at, np.concatenate([[1e300], words[1:]]))}),
-        ('state', {'state': (at, words[:-1]), 'state_before_last': None}),
-        ('state_before_last', {'state_before_last': np.concatenate([words[:2], [np.nan], words[3:]])}),
+        ('state', {'state': dict(current, words=np.concatenate([[1e300], words[1:]]))}),
+        ('state', {'state': dict(current, words=words[:-1]), 'state_before_last': None}),
+        ('state_before_last', {'state_before_last': dict(previous, words=np.concatenate([prev_words[:2], [np.nan], prev_words[3:]]))}),
         ('checkpoint.state', {'checkpoint': {**column['checkpoint'],
                                              'state': np.concatenate([[-1.0], column['checkpoint']['state'][1:]])}}),
     ]:
@@ -139,29 +155,51 @@ def test_each_state_word_field_names_itself():
 
 
 def test_a_checkpoint_outside_the_history_and_the_rows_is_refused():
-    state = state_of(windowed())
+    df = DataFrame({'close': SERIES})
+    df['ema:5']
+    state = state_of(df.iloc[40:])
     column = state['computed'][0]
-    end = state['origin'] + len(state['columns'][0][1])   # one past the frame's last row
-    # a history 20 rows before the frame's: its first present value in it too
-    shifted = dict(column, since=state['origin'] - 20, first_present=state['origin'] - 20)
-    for changed, at in [(column, 2**64 - 1), (column, end), (shifted, state['origin'] - 21)]:
-        with pytest.raises(ValueError, match=f'{NOT_OWN}: "checkpoint.at" of the cached column "ema:5"'):
-            volas_rs._unpickle({**state, 'computed': [dict(changed, checkpoint={**column['checkpoint'], 'at': at})]})
-    # the frame's last row and the history's first are its bounds, both admitted
-    for at in (end - 1, state['origin'] - 20):
-        assert volas_rs._unpickle({**state, 'computed': [dict(shifted, checkpoint={**column['checkpoint'], 'at': at})]}).is_computed('ema:5')
+    end = state['origin'] + len(state['columns'][0][1])
+    since = state['origin'] - 20
+    shifted = dict(column, since=since, first_present=since, state=None, state_before_last=None)
+    # A raw record lets the binding interval be tested independently of the
+    # kernel cursor. Take the source generation and key from the real writer.
+    base = column['state']['binding']
+
+    def checkpoint(at, start):
+        stop = at + 1
+        binding = dict(base, history_start=start, covered=(start, stop),
+                       phase='forming' if stop == end else 'closed')
+        return dict(kind='raw', binding=binding,
+                    columns=[('close', ('float64', SERIES[start:min(stop, end)].copy(), None))])
+
+    with pytest.raises(OverflowError, match='too big to convert'):
+        volas_rs._unpickle(with_column(state, checkpoint=checkpoint(2**64 - 1, 0)))
+    for changed, start, at in [(column, 0, 2**64 - 2), (column, 0, end), (shifted, since, since - 1)]:
+        with pytest.raises(ValueError, match=rf'{NOT_OWN}: "checkpoint\.binding" of the cached column "ema:5"'):
+            volas_rs._unpickle({**state, 'computed': [dict(changed, checkpoint=checkpoint(at, start))]})
+    for at in (end - 1, since):
+        assert volas_rs._unpickle(
+            {**state, 'computed': [dict(shifted, checkpoint=checkpoint(at, since))]},
+        ).is_computed('ema:5')
 
 
 def test_raw_checkpoint_rows_are_admitted_only_as_the_history_up_to_the_checkpoint():
     state = state_of(windowed())
     column = state['computed'][0]
-    at, since = column['checkpoint']['at'], column['since']
-    rows = lambda n: ('float64', SERIES[at + 1 - n:at + 1].copy(), None)   # noqa: E731
-    raw = lambda *columns: {**column['checkpoint'], 'state': None, 'raw_rows': len(columns[0][1][1]) if columns else 0, 'raw': list(columns)}   # noqa: E731
+    binding = column['checkpoint']['binding']
+    since, end = binding['covered']
+
+    def rows(n):
+        return ('float64', SERIES[end - n:end].copy(), None)
+
+    def raw(*columns):
+        return dict(binding=binding, kind='raw', columns=list(columns))
+
     # the history's own rows up to the checkpoint: a checkpoint that replays from them
-    whole = volas_rs._unpickle(with_column(state, checkpoint=raw(('close', rows(at + 1 - since)))))
+    whole = volas_rs._unpickle(with_column(state, checkpoint=raw(('close', rows(end - since)))))
     assert whole.is_computed('ema:5')
-    for bad in (raw(('close', ('float64', np.zeros(at + 2 - since), None))),
+    for bad in (raw(('close', ('float64', np.zeros(end + 1 - since), None))),
                 raw(('close', rows(5)), ('open', rows(4)))):
         with pytest.raises(ValueError, match=f'{NOT_OWN}: "checkpoint.raw" of the cached column "ema:5"'):
             volas_rs._unpickle(with_column(state, checkpoint=bad))
@@ -186,11 +224,12 @@ def test_a_chain_state_names_its_field():
     df = DataFrame({'close': CLOSE})
     df['ema:3 - ema:5']
     state = state_of(df)
-    at, words = state['computed'][0]['state']
+    endpoint = state['computed'][0]['state']
+    words = endpoint['words']
     for bad in (np.concatenate([[1e300], words[1:]]), np.concatenate([[words[0] + 1], words[1:]]),
                 np.concatenate([words, [0.0]])):
         with pytest.raises(ValueError, match=f'{NOT_OWN}: "state" of the cached column "ema:3-ema:5"'):
-            volas_rs._unpickle(with_column(state, state=(at, bad), state_before_last=None))
+            volas_rs._unpickle(with_column(state, state=dict(endpoint, words=bad), state_before_last=None))
     assert volas_rs._unpickle(state).equals(df)
 
 
@@ -202,7 +241,7 @@ def tf_frame(rows=4):
 
 def test_an_open_period_on_a_frame_without_rows_is_refused():
     state = state_of(tf_frame().iloc[0:0])
-    state['time_frame'] = state_of(tf_frame())['time_frame']
+    state['time_frame']['open'] = state_of(tf_frame())['time_frame']['open']
     with pytest.raises(ValueError, match='time_frame state is not the frame\'s own: "open"'):
         volas_rs._unpickle(state)
 
@@ -249,7 +288,7 @@ def words_of(state):
     out = []
     for column in state['computed']:
         checkpoint = column['checkpoint'] or {}
-        for words in (column['state'] and column['state'][1], column['state_before_last'],
+        for words in ((column['state'] or {}).get('words'), (column['state_before_last'] or {}).get('words'),
                       checkpoint.get('state')):
             out.append(None if words is None else np.asarray(words).tobytes())
     return out
@@ -273,21 +312,55 @@ def boundary_mavp():
     warm-up: few complete rows (two of every three closes missing) when the head drops."""
     n = 30
     close = 100 + np.cumsum(np.random.default_rng(1).standard_normal(n))
-    close[1:20:3] = close[2:20:3] = np.nan
+    mask = np.zeros(n, dtype=bool)
+    mask[1:20:3] = mask[2:20:3] = True
+    close = np.ma.array(close, mask=mask)
     return DataFrame(DataFrame({'close': close, 'p': np.full(n, 5.0)}), window=2,
                      max_lookback=['mavp:2,10,1@close,p'])
 
 
 @pytest.mark.parametrize('word', [np.nan, np.inf, -np.inf])
 def test_a_boundary_mavp_tail_holding_a_non_finite_input_is_refused(word):
-    state = state_of(boundary_mavp())
+    df = boundary_mavp()
+    state = state_of(df)
     column = state['computed'][0]
-    words = np.array(column['checkpoint']['state'])
-    seen, tail = int(words[6]), int(words[7])
-    assert 0 < seen <= 9   # before the warm-up of its widest average (EMA 10)
-    words[8 + tail - seen] = word   # the oldest complete input the tail holds
+    checkpoint = column['checkpoint']
+    words = checkpoint['state'].copy()
+    observed, lanes = mavp_body(words)
+    assert 0 < len(observed) <= 9 and len(lanes) == 0  # still before the EMA(10) warm-up ends
+    observed[0, 2] = word
+    # IEEE values may participate even during warm-up. Their serialized bits and
+    # the rest of the state survive a round trip.
+    back = volas_rs._unpickle(with_column(state, checkpoint={**checkpoint, 'state': words}))
+    actual = state_of(back)['computed'][0]['checkpoint']['state']
+    np.testing.assert_array_equal(actual.view(np.uint64), words.view(np.uint64))
+    # The corresponding warm-up row must still belong to the bound source span.
+    bad = words.copy()
+    bad_observed, _ = mavp_body(bad)
+    bad_observed[0, :2] = [checkpoint['binding']['covered'][1], 0.0]
     with pytest.raises(ValueError, match=f'{NOT_OWN}: "checkpoint.state" of the cached column "mavp:2,10,1@,p"'):
-        volas_rs._unpickle(with_column(state, checkpoint={**column['checkpoint'], 'state': words}))
+        volas_rs._unpickle(with_column(state, checkpoint={**checkpoint, 'state': bad}))
+
+
+def test_compaction_seals_a_carried_mavp_checkpoint_to_the_new_head():
+    state = state_of(mavp_frame())
+    endpoint = state['computed'][0]['state_before_last']
+    checkpoint = {'kind': 'state', 'binding': endpoint['binding'], 'state': endpoint['words']}
+    observed, _ = mavp_body(checkpoint['state'])
+    assert len(observed) == 0
+    source = volas_rs._unpickle(with_column(state, checkpoint=checkpoint))
+
+    bounded = DataFrame(source, window=20, max_lookback=[MAVP])
+    compacted = state_of(bounded)
+    head = compacted['origin']
+    retained = compacted['computed'][0]['checkpoint']
+    assert retained['binding']['covered'] == (0, N - 1)
+    assert 0 < head < N - 1
+    observed, _ = mavp_body(retained['state'])
+    assert len(observed) == head
+    np.testing.assert_array_equal(observed[:, 0], np.arange(head))
+    np.testing.assert_array_equal(observed[:, 1], np.zeros(head))
+    np.testing.assert_array_equal(observed[:, 2].view('u8'), CLOSE[:head].view('u8'))
 
 
 def test_a_cached_column_of_another_dtype_than_its_directive_computes_is_refused():
@@ -355,10 +428,10 @@ def test_a_trend_mode_run_at_the_longest_count_continues():
     df = DataFrame({'close': close[:200]})
     df['ht_trendmode']
     state = state_of(df)
-    at, words = state['computed'][0]['state']
-    words = np.array(words)
-    words[6 + int(words[0]) - 4] = 2**31 - 1   # the run's last four kernel words: days first
-    back = volas_rs._unpickle(with_column(state, state=(at, words), state_before_last=None))
+    endpoint = state['computed'][0]['state']
+    words = endpoint['words'].copy()
+    kernel_words(words)[-4] = 2**31 - 1   # the run's last four kernel words: days first
+    back = volas_rs._unpickle(with_column(state, state=endpoint_with_words(endpoint, words), state_before_last=None))
     back.append(DataFrame({'close': close[200:]}, index=[200]))
     back.fulfill()
     assert back['ht_trendmode'].to_numpy()[-1] in (0.0, 1.0)
@@ -375,40 +448,38 @@ def test_lead_rows_of_a_column_given_twice_are_refused():
 def test_raw_checkpoint_rows_of_other_columns_are_refused():
     state = state_of(windowed())
     column = state['computed'][0]
-    at, since = column['checkpoint']['at'], column['since']
-    rows = ('float64', SERIES[since:at + 1].copy(), None)
+    binding = column['checkpoint']['binding']
+    since, end = binding['covered']
+    rows = ('float64', SERIES[since:end].copy(), None)
     for raw in ([('close', rows), ('close', rows)], [('ema:5', rows)], [('absent', rows)],
                 [('close', ('str', [str(x) for x in rows[1]], None))]):
         with pytest.raises(ValueError, match=f'{NOT_OWN}: "checkpoint.raw" of the cached column "ema:5"'):
-            volas_rs._unpickle(with_column(state, checkpoint={**column['checkpoint'], 'state': None, 'raw_rows': at + 1 - since, 'raw': raw}))
+            volas_rs._unpickle(with_column(state, checkpoint=dict(binding=binding, kind='raw', columns=raw)))
 
 
 # --- round 14j: strict producer-matching admission and O(C+D) validation --------
 
 def _grow_kernel(words, extra=1):
-    """Add `extra` words to a single-node state's kernel while keeping header totals consistent."""
-    arr = np.array(words, dtype=float)
-    k = int(arr[0])
-    hdr = arr[:6].copy()
-    hdr[0] = k + extra
-    return np.concatenate([hdr, arr[6:6 + k], np.zeros(extra), arr[6 + k:]])
+    """Extend only the math payload of a typed node."""
+    kernel_words(words)
+    return np.append(words, np.zeros(extra))
 
 
 def test_an_extra_kernel_word_is_refused_across_all_state_fields():
-    # Smallest hand-built series past warm-up for ema:3 (1 kernel word), ma:2 (4), mom:2 (0).
     df = DataFrame({'close': [1., 2., 3., 4., 5., 6.]})
-    for directive in ('ema:3', 'ma:2', 'mom:2'):
-        f = df.copy()
-        f[directive]
-        st = state_of(f)
-        at, words = st['computed'][0]['state']
-        wider = _grow_kernel(words, 1)
+    for expr in ('ema:3', 'ma:2', 'mom:2'):
+        cached = df.copy()
+        cached[expr]
+        st = state_of(cached)
+        entry = st['computed'][0]
+        current, previous = entry['state'], entry['state_before_last']
         for field, changes in [
-            ('state', {'state': (at, wider), 'state_before_last': None, 'checkpoint': None}),
-            ('state_before_last', {'state_before_last': wider, 'checkpoint': None}),
-            ('checkpoint.state', {'checkpoint': {'at': at, 'state': wider, 'raw_rows': 0, 'raw': []}}),
+            ('state', {'state': endpoint_with_words(current, _grow_kernel(current['words']))}),
+            ('state_before_last', {'state_before_last': endpoint_with_words(previous, _grow_kernel(previous['words']))}),
+            ('checkpoint.state', {'checkpoint': dict(binding=previous['binding'], kind='state',
+                                                     state=_grow_kernel(previous['words']))}),
         ]:
-            with pytest.raises(ValueError, match=f'{NOT_OWN}: "{field}" of the cached column "{directive}"'):
+            with pytest.raises(ValueError, match=f'{NOT_OWN}: "{field}" of the cached column "{expr}"'):
                 volas_rs._unpickle(with_column(st, **changes))
 
 
@@ -416,13 +487,21 @@ def test_a_chain_node_with_an_oversized_kernel_is_refused():
     df = DataFrame({'close': [1., 2., 3., 4., 5., 6.]})
     df['ema:2 - ema:3']
     st = state_of(df)
-    at, words = st['computed'][0]['state']
-    arr = np.array(words, dtype=float)
+    endpoint = st['computed'][0]['state']
+    arr = endpoint['words']
     node0_len = int(arr[1])
-    wider_node0 = _grow_kernel(arr[2:2 + node0_len], 1)
-    bad = np.concatenate([[arr[0], float(len(wider_node0))], wider_node0, arr[2 + node0_len:]])
+    start = 3  # span, node width, and node ring count precede the math record
+    stop = start + node0_len
+    wider_node0 = _grow_kernel(arr[start:stop])
+    bad = np.concatenate([[arr[0], float(len(wider_node0)), arr[2]], wider_node0, arr[stop:]])
     with pytest.raises(ValueError, match=f'{NOT_OWN}: "state" of the cached column "ema:2-ema:3"'):
-        volas_rs._unpickle(with_column(st, state=(at, bad), state_before_last=None, checkpoint=None))
+        volas_rs._unpickle(with_column(st, state=endpoint_with_words(endpoint, bad), state_before_last=None,
+                                       checkpoint=None))
+
+
+def raw_checkpoint(column, rows, end=3):
+    return {'kind': 'raw', 'binding': dict(column['binding'], covered=(0, end), phase='closed'),
+            'columns': rows}
 
 
 def test_checkpoint_raw_with_an_unread_or_missing_column_is_refused():
@@ -437,62 +516,56 @@ def test_checkpoint_raw_with_an_unread_or_missing_column_is_refused():
     f_ema = df.copy()
     f_ema['ema:3']
     st_ema = state_of(f_ema)
+    endpoint = st_ema['computed'][0]['state']
     for raw in ([('close', rows), ('x', rows)], [('x', rows)], []):
         with pytest.raises(ValueError, match=f'{NOT_OWN}: "checkpoint.raw" of the cached column "ema:3"'):
-            volas_rs._unpickle(with_column(st_ema, checkpoint={'at': 2, 'state': None, 'raw_rows': 3, 'raw': raw}))
+            volas_rs._unpickle(with_column(st_ema, checkpoint=raw_checkpoint(endpoint, raw)))
 
     f_atr = df.copy()
     f_atr['atr:3']
     st_atr = state_of(f_atr)
+    endpoint = st_atr['computed'][0]['state']
     with pytest.raises(ValueError, match=f'{NOT_OWN}: "checkpoint.raw" of the cached column "atr:3"'):
-        volas_rs._unpickle(with_column(
-            st_atr, checkpoint={'at': 2, 'state': None, 'raw_rows': 3, 'raw': [('high', rows), ('low', rows)]},
-        ))
+        volas_rs._unpickle(with_column(st_atr, checkpoint=raw_checkpoint(endpoint, [('high', rows), ('low', rows)])))
 
-    # A stateless directive (Continuation::None) never carries a checkpoint.
     f_plain = df.copy()
     f_plain['close + 1']
     st_plain = state_of(f_plain)
-    with pytest.raises(ValueError, match=f'{NOT_OWN}: "checkpoint.raw" of the cached column "close\\+1"'):
-        volas_rs._unpickle(with_column(
-            st_plain, checkpoint={'at': 2, 'state': None, 'raw_rows': 3, 'raw': [('close', rows)]},
-        ))
+    plain = st_plain['computed'][0]
+    endpoint = {'binding': dict(endpoint['binding'], key=plain['binding_key'], options=plain['options'])}
+    with pytest.raises(ValueError, match=rf'{NOT_OWN}: "checkpoint.raw" of the cached column "close\+1"'):
+        volas_rs._unpickle(with_column(st_plain, checkpoint=raw_checkpoint(endpoint, [('close', rows)])))
 
 
 def test_checkpoint_raw_alongside_state_is_refused():
     df = DataFrame({'close': [1., 2., 3., 4., 5., 6.], 'x': [0., 0., 0., 0., 0., 0.]})
     df['ema:3']
     st = state_of(df)
-    at, words = st['computed'][0]['state']
+    endpoint = st['computed'][0]['state']
     zero = ('float64', np.zeros(0), None)
     for raw in ([('close', zero)], [('x', zero)]):
-        with pytest.raises(ValueError, match=f'{NOT_OWN}: "checkpoint.raw" of the cached column "ema:3"'):
-            volas_rs._unpickle(with_column(st, checkpoint={'at': at, 'state': words, 'raw_rows': 0, 'raw': raw}))
+        with pytest.raises(ValueError, match=f'{NOT_OWN}: "checkpoint" of the cached column "ema:3"'):
+            volas_rs._unpickle(with_column(st, checkpoint=dict(
+                binding=endpoint['binding'], kind='state', state=endpoint['words'], columns=raw,
+            )))
 
 
 def test_memo_shared_raw_across_many_cached_columns_refuses_in_bounded_work():
     d, c = 80, 80
     names = [f'c{i}' for i in range(d)]
-    base = DataFrame({'c0': [1., 2., 3.]})
-    base['ema:2@c0']
+    base = DataFrame(dict.fromkeys(names, [1., 2., 3.]))
+    for k in range(2, c + 2):
+        base[f'ema:{k}@c0']
     st = state_of(base)
-    c0 = dict(st['computed'][0])
-    col = st['columns'][0]
+    comp = st['computed']
     zero = ('float64', np.zeros(0), None)
-
-    # 1. Real memo-shared pickle payload is refused.
     shared_raw = [(n, zero) for n in names]
-    comp = [
-        dict(c0, name=f'ema:{k}@c0', state=None, state_before_last=None,
-             checkpoint={'at': 0, 'state': None, 'raw_rows': 1, 'raw': shared_raw},
-             valid_rows=0, since=0, first_present=None)
-        for k in range(2, c + 2)
-    ]
-    payload = {**st, 'names': names + [x['name'] for x in comp], 'columns': [col] * (d + c), 'computed': comp}
+    payload = {**st, 'computed': [
+        dict(item, checkpoint=raw_checkpoint(item['state'], shared_raw, end=1)) for item in comp
+    ]}
     with pytest.raises(ValueError, match=f'{NOT_OWN}: "checkpoint.raw" of the cached column "ema:2@c0"'):
         volas_rs._unpickle(pickle.loads(pickle.dumps(payload)))
 
-    # 2. Instrument reads and conversions: refusal happens on the first unread column with 0 conversions.
     conversions = 0
 
     class CountingCol:
@@ -501,49 +574,49 @@ def test_memo_shared_raw_across_many_cached_columns_refuses_in_bounded_work():
             conversions += 1
             return iter(zero)
 
-    class CountingSeq:
-        def __init__(self, items):
-            self._items = items
-            self.reads = 0
-
-        def __len__(self):
-            return len(self._items)
+    class CountingSeq(list):
+        reads = 0
 
         def __getitem__(self, idx):
-            if idx >= len(self._items):
-                raise IndexError(idx)
             self.reads += 1
-            return self._items[idx]
+            return super().__getitem__(idx)
 
-    counted_raw = CountingSeq([(n, CountingCol()) for n in names])
-    for item in comp:
-        item['checkpoint'] = {'at': 0, 'state': None, 'raw_rows': 1, 'raw': counted_raw}
-    with pytest.raises(ValueError, match=f'{NOT_OWN}: "checkpoint.raw" of the cached column "ema:2@c0"'):
+        def __iter__(self):
+            for index in range(len(self)):
+                yield self[index]
+
+    counted_raw = CountingSeq((n, CountingCol()) for n in names)
+    payload['computed'] = [
+        dict(item, checkpoint=raw_checkpoint(item['state'], counted_raw, end=1)) for item in comp
+    ]
+    # The current format requires an exact list. An executable sequence is rejected before its
+    # first read, and the real list above is rejected on arity before conversions.
+    with pytest.raises(TypeError, match='list'):
         volas_rs._unpickle(payload)
-    # Reads only c0 (admitted) and c1 (unread -> refused), converting zero columns.
-    assert counted_raw.reads == 2
+    assert counted_raw.reads == 0
     assert conversions == 0
 
-    # 3. Non-empty raw alongside state stops on the very first item with 0 conversions.
-    at, words = c0['state']
     counted_with_state = CountingSeq([('c0', CountingCol()), ('c1', CountingCol())])
-    with pytest.raises(ValueError, match=f'{NOT_OWN}: "checkpoint.raw" of the cached column "ema:2@c0"'):
-        volas_rs._unpickle(with_column(st, checkpoint={'at': at, 'state': words, 'raw_rows': 0, 'raw': counted_with_state}))
-    assert counted_with_state.reads == 1
+    endpoint = comp[0]['state']
+    with pytest.raises(ValueError, match=f'{NOT_OWN}: "checkpoint" of the cached column "ema:2@c0"'):
+        volas_rs._unpickle(with_column(st, checkpoint=dict(
+            binding=endpoint['binding'], kind='state', state=endpoint['words'], columns=counted_with_state,
+        )))
+    assert counted_with_state.reads == 0
     assert conversions == 0
 
 
 @pytest.mark.parametrize(('directive', 'slot', 'bad_value'), [
-    ('atr:2', 0, -1.0),                 # invalid negative Atr word
-    ('rsi:2', 2, 2.0),                  # invalid GainLoss scale tag
-    ('obv', 1, 2.0),                    # invalid Total scale tag
-    ('mass_index:2', 6, np.nan),        # invalid Slide<1> bad-count inside mass_index
-    ('stoch_momentum:2,2', 0, 99.0),    # invalid EMA seen count inside stoch_momentum
-    ('ma:2', 2, -1.0),                  # invalid Slide<1> count
-    ('efi:2', 1, 5.0),                  # invalid Wide exponent
+    ('atr:2', 3, -1.0),                 # invalid negative Atr word
+    ('rsi:2', 6, 2.0),                  # invalid GainLoss scale high limb
+    ('obv', 1, 2.0),                    # invalid Total scale low limb
+    ('mass_index:2', MASS_CASCADE + 3 + 6, np.nan),  # invalid NaN count in the ratio window
+    ('stoch_momentum:2,2', 59, 99.0),   # invalid EMA warm-up count inside stoch_momentum
+    ('ma:2', 2, -1.0),                  # invalid window seen count
+    ('efi:2', 8, 5.0),                  # invalid smoothing scale high limb
     ('asi:3', 1, 5.0),                  # invalid Wide exponent
-    ('mavp:2,5,0@close,p', 5, -1.0),    # invalid finite MaStage Slide<1> count inside mavp
-    ('mavp:2,5,1@close,p', 7, 99.0),    # invalid recursive EMA seen > seed_len inside mavp
+    ('mavp:2,5,0@close,p', 0, -1.0),    # invalid window length in the selected finite stage
+    ('mavp:2,5,1@close,p', 4, 99.0),    # invalid first recursive stage warm-up count
 ])
 def test_malformed_kernel_decoders_are_refused(directive, slot, bad_value):
     n = 30
@@ -558,11 +631,22 @@ def test_malformed_kernel_decoders_are_refused(directive, slot, bad_value):
     })
     df[directive]
     st = state_of(df)
-    at, words = st['computed'][0]['state']
-    bad = np.array(words, dtype=float)
-    bad[6 + slot] = bad_value
+    endpoint = st['computed'][0]['state']
+    assert endpoint is not None, f"{directive} did not publish typed continuation words"
+    bad = endpoint['words'].copy()
+    if directive.startswith('mavp:'):
+        _, lanes = mavp_body(bad)
+        assert lanes[:MAVP_LANE_INDEX_WORDS].tolist() == [1.0, 0.0]  # selected period 3
+        body = lanes[MAVP_LANE_INDEX_WORDS:]
+    else:
+        body = kernel_words(bad)
+    if directive in ('stoch_momentum:2,2', 'mavp:2,5,1@close,p'):
+        # Switch to the warm-up activity so that the payload is read as a count.
+        body[slot - 4] = 0.0
+    body[slot] = bad_value
     with pytest.raises(ValueError, match=f'{NOT_OWN}: "state" of the cached column'):
-        volas_rs._unpickle(with_column(st, state=(at, bad), state_before_last=None, checkpoint=None))
+        volas_rs._unpickle(with_column(st, state=endpoint_with_words(endpoint, bad),
+                                       state_before_last=None, checkpoint=None))
 
 
 def test_sweep_other_pickle_admission_entries():
@@ -575,10 +659,11 @@ def test_sweep_other_pickle_admission_entries():
         volas_rs._unpickle(with_column(st, lost=('bogus', 'nope')))
 
     # 2. checkpoint and lost are mutually exclusive.
-    at, words = st['computed'][0]['state']
+    endpoint = st['computed'][0]['state']
     with pytest.raises(ValueError, match=f'{NOT_OWN}: "lost" of the cached column "ema:3"'):
         volas_rs._unpickle(with_column(
-            st, checkpoint={'at': at, 'state': words, 'raw_rows': 0, 'raw': []}, lost=('overflow', 'boom'),
+            st, checkpoint=dict(binding=endpoint['binding'], kind='state', state=endpoint['words']),
+            lost=('overflow', 'boom'),
         ))
 
     # 3. Duplicate declared entries in window state are refused.
@@ -592,7 +677,7 @@ def test_sweep_other_pickle_admission_entries():
     with pytest.raises(ValueError, match="the time_frame state is not the frame's own"):
         volas_rs._unpickle({
             **tf_st,
-            'time_frame': {**tf_st['time_frame'], 'cumulators': [('close', 'last'), ('close', 'last')]},
+            'time_frame': {**tf_st['time_frame'], 'by_name': [('close', 'last'), ('close', 'last')]},
         })
 
     # 5. Excess columns past names are refused without converting trailing items.
@@ -665,10 +750,10 @@ def test_columns_and_computed_require_real_sequences():
         with pytest.raises(TypeError):
             pickle.loads(pickle.dumps(_FakeUnpickle({**one_col_state, 'computed': bad})))
 
-    # time_frame.cumulators and window.declared also go through shared sequence admission.
+    # time_frame.by_name and window.declared also go through shared sequence admission.
     tf_st = state_of(tf_frame())
     with pytest.raises(TypeError):
-        volas_rs._unpickle({**tf_st, 'time_frame': {**tf_st['time_frame'], 'cumulators': ''}})
+        volas_rs._unpickle({**tf_st, 'time_frame': {**tf_st['time_frame'], 'by_name': ''}})
     win_st = state_of(windowed())
     with pytest.raises(TypeError):
         volas_rs._unpickle({**win_st, 'window': {**win_st['window'], 'declared': ''}})
@@ -691,11 +776,11 @@ def test_computed_stage_one_bounds_to_frame_columns_without_draining():
         volas_rs._unpickle({**st, 'computed': bogus})
     assert bogus.reads == 1
 
-    # Cross-version frames also stop on the first bogus entry rather than draining.
+    # An obsolete schema fails integrity admission before reading computed entries.
     bogus_cross = CountingSeq([{'name': f'bogus_{i}'} for i in range(500)])
-    with pytest.raises(ValueError, match=f'{NOT_OWN}: the cached column "bogus_0"'):
-        volas_rs._unpickle({**st, 'volas': '0.0.1', 'computed': bogus_cross})
-    assert bogus_cross.reads == 1
+    with pytest.raises(ValueError, match='format or schema version does not match'):
+        volas_rs._unpickle({**st, 'version': st['version'] - 1, 'computed': bogus_cross})
+    assert bogus_cross.reads == 0
 
     # Duplicate real column stops on the second item.
     dups = CountingSeq([{'name': 'close'}, {'name': 'close'}, {'name': 'bogus_2'}])
@@ -712,53 +797,50 @@ def test_computed_stage_one_bounds_to_frame_columns_without_draining():
 def test_lead_and_raw_checkpoint_inexact_int64_float_conflict_is_refused_without_panic(
     lead_dtype, lead_fill, raw_dtype, raw_fill,
 ):
-    df = DataFrame({'close': np.arange(1180, dtype=np.int64)})
+    lead = np.arange(1180, dtype=lead_dtype)
+    df = DataFrame({'close': lead})
     df['ema:3+wma:600+hhv:600@close']
     df['ma:20@close']
     payload = state_of(df.iloc[550:])
-    lname, (_, ldata, lvalid) = payload['lead'][0]
-    np_lead = {'int64': np.int64, 'float64': np.float64, 'float32': np.float32}[lead_dtype]
-    np_raw = {'int64': np.int64, 'float64': np.float64}[raw_dtype]
-    payload['lead'] = [(lname, (lead_dtype, np.full(len(ldata), lead_fill, dtype=np_lead), lvalid))]
-    computed = []
-    for col in payload['computed']:
-        col = dict(col)
-        cp = col.get('checkpoint')
-        if cp and cp['raw']:
-            rname, (_, rdata, rvalid) = cp['raw'][0]
-            col['checkpoint'] = {
-                **cp,
-                'raw': [(rname, (raw_dtype, np.full(len(rdata), raw_fill, dtype=np_raw), rvalid))],
-            }
-        computed.append(col)
-    payload['computed'] = computed
+    lname, (_, ldata, valid) = payload['lead'][0]
+    assert lname == 'close' and ldata.dtype == lead.dtype
+    payload['lead'] = [(lname, (lead_dtype, np.full_like(ldata, lead_fill), valid))]
+    column = payload['computed'][0]
+    binding = column['checkpoint']['binding']
+    start, end = binding['covered']
+    checkpoint = dict(binding=binding, kind='raw', columns=[
+        ('close', (raw_dtype, np.full(end - start, raw_fill, dtype=raw_dtype), None)),
+    ])
     with pytest.raises(ValueError, match=f'{NOT_OWN}: "checkpoint.raw" of the cached column'):
-        volas_rs._unpickle(payload)
+        volas_rs._unpickle(with_column(payload, checkpoint=checkpoint))
 
 
 def test_checkpoint_raw_rows_admission_rejects_invalid_and_mismatched_extents():
     df = DataFrame({'close': [1., 2., 3., 4., 5., 6.]})
     df['ema:3']
     st = state_of(df)
-    at, words = st['computed'][0]['state']
+    endpoint = st['computed'][0]['state']
     rows = ('float64', np.array([1., 2., 3.]), None)
+    state_cp = dict(kind='state', binding=endpoint['binding'], state=endpoint['words'])
 
-    # State checkpoint with non-zero raw_rows is refused.
-    with pytest.raises(ValueError, match=f'{NOT_OWN}: "checkpoint.raw" of the cached column "ema:3"'):
-        volas_rs._unpickle(with_column(st, checkpoint={'at': at, 'state': words, 'raw_rows': 1, 'raw': []}))
+    with pytest.raises(ValueError, match=f'{NOT_OWN}: "checkpoint" of the cached column "ema:3"'):
+        volas_rs._unpickle(with_column(st, checkpoint=dict(state_cp, raw_rows=1)))
 
-    # Raw checkpoint with zero, oversized, or mismatched raw_rows is refused.
-    for bad_cp in (
-        {'at': 2, 'state': None, 'raw_rows': 0, 'raw': [('close', ('float64', np.zeros(0), None))]},
-        {'at': 2, 'state': None, 'raw_rows': 4, 'raw': [('close', ('float64', np.zeros(4), None))]},
-        {'at': 2, 'state': None, 'raw_rows': 2, 'raw': [('close', rows)]},
+    # The binding is the single extent field. Empty coverage fails before the
+    # raw columns, while oversized or short payloads fail the extent comparison.
+    empty = raw_checkpoint(endpoint, [('close', ('float64', np.zeros(0), None))], end=0)
+    with pytest.raises(ValueError, match=rf'{NOT_OWN}: "checkpoint\.binding" of the cached column "ema:3"'):
+        volas_rs._unpickle(with_column(st, checkpoint=empty))
+    for point in (
+        raw_checkpoint(endpoint, [('close', ('float64', np.zeros(4), None))]),
+        raw_checkpoint(endpoint, [('close', rows)], end=2),
     ):
-        with pytest.raises(ValueError, match=f'{NOT_OWN}: "checkpoint.raw" of the cached column "ema:3"'):
-            volas_rs._unpickle(with_column(st, checkpoint=bad_cp))
+        with pytest.raises(ValueError, match=rf'{NOT_OWN}: "checkpoint\.raw" of the cached column "ema:3"'):
+            volas_rs._unpickle(with_column(st, checkpoint=point))
 
-    # Missing raw_rows key is refused as malformed format.
-    with pytest.raises(ValueError, match='no "raw_rows" entry'):
-        volas_rs._unpickle(with_column(st, checkpoint={'at': at, 'state': words, 'raw': []}))
+    binding = {key: value for key, value in endpoint['binding'].items() if key != 'covered'}
+    with pytest.raises(ValueError, match='invalid checkpoint binding record'):
+        volas_rs._unpickle(with_column(st, checkpoint=dict(state_cp, binding=binding)))
 
 
 def test_lead_rows_admission_rejects_invalid_and_mismatched_extents():
@@ -783,10 +865,13 @@ def test_lead_rows_admission_rejects_invalid_and_mismatched_extents():
     with pytest.raises(ValueError, match=f'{NOT_OWN}: rows of "close" before row 0'):
         volas_rs._unpickle({**st, 'lead_rows': 3})
 
-    # Missing lead_rows key is refused as malformed format.
+    # Leaving out the key fails the record layout check. An equally sized
+    # record with a misspelled key also reaches the named field diagnostic.
     without_lead_rows = {k: v for k, v in st.items() if k != 'lead_rows'}
-    with pytest.raises(ValueError, match='no "lead_rows" entry'):
+    with pytest.raises(ValueError, match='invalid object record fields'):
         volas_rs._unpickle(without_lead_rows)
+    with pytest.raises(ValueError, match='no "lead_rows" entry'):
+        volas_rs._unpickle({**without_lead_rows, 'lead_row_count': 4})
 
 
 
@@ -798,12 +883,13 @@ def test_raw_checkpoint_must_cover_the_entire_history_from_since(keep):
     frame.fulfill()
     loader, (snapshot,) = frame.__reduce__()
     computed = snapshot['computed'][0]
-    at = computed['checkpoint']['at']
-    assert keep < at + 1
+    binding = computed['checkpoint']['binding']
+    since, end = binding['covered']
+    assert keep < end - since
     computed['state'] = computed['state_before_last'] = None
     computed['checkpoint'] = {
-        'at': at, 'state': None, 'raw_rows': keep,
-        'raw': [('close', ('float64', np.arange(at - keep + 1, at + 1, dtype=float), None))],
+        'binding': binding, 'kind': 'raw',
+        'columns': [('close', ('float64', np.arange(end - keep, end, dtype=float), None))],
     }
     with pytest.raises(ValueError, match=r'checkpoint.raw.*ema:5'):
         loader(snapshot)

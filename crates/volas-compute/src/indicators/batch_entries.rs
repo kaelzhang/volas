@@ -25,7 +25,7 @@ macro_rules! indicator {
         $name:ident($($input:ident),+; $($param:ident: $kind:ty),*)
         -> $result:ty, $reach:expr;
         periods [$($period:ident),*], finite [$($number:ident),*]
-        $(, workspace $estimate:expr)?
+        $(, workspace $estimate:expr)? $(, support [$($support:expr),+])?
     ) => {
         #[allow(clippy::too_many_arguments)]
         pub fn $name(
@@ -34,13 +34,21 @@ macro_rules! indicator {
         ) -> $result {
             $(validate_period($period)?;)*
             require_finite(&[$($number),*])?;
-            evaluate([$($input),+], $reach, options, budget, |[$($input),+], workspace| {
+            indicator!(@evaluate [$($input),+] $reach, options, budget $(, [$($support),+])?, |[$($input),+], workspace| {
                 let rows = [$($input.len()),+][0];
                 let peak = priced_peak!(rows $(, $estimate)?);
                 workspace.check(rows, peak)?;
                 Ok(raw::$name($($input,)+ $($param),*))
             })
         }
+    };
+    (@evaluate $inputs:tt $reach:expr, $options:ident, $budget:ident, [$($support:expr),+], $kernel:expr) => {
+        crate::column_kernel::batch::evaluate_with_support(
+            $inputs, $reach.lookback(), [$($support),+], $options, $budget, $kernel,
+        )
+    };
+    (@evaluate $inputs:tt $reach:expr, $options:ident, $budget:ident, $kernel:expr) => {
+        evaluate($inputs, $reach, $options, $budget, $kernel)
     };
 }
 
@@ -69,6 +77,7 @@ pub fn atr(
 ) -> Result<Column> {
     volatility([high, low, close], raw::VolatilityCodec::atr(period), options, budget)
 }
+#[allow(clippy::too_many_arguments)]
 pub fn bbi(
     close: &Column, a: usize, b: usize, c: usize, d: usize, origin: usize,
     options: IndicatorOptions, budget: &mut MemoryBudget,
@@ -80,11 +89,41 @@ indicator!(beta(x, y; period: usize, origin: usize) -> Result<Column>,
 indicator!(brar_ar(open, high, low; n: usize, origin: usize) -> Result<Column>,
     Footprint::Trailing(warmup(n)); periods [n], finite [], workspace raw_lines(open.len(), 3));
 indicator!(brar_br(high, low, close; n: usize, origin: usize) -> Result<Column>,
-    Footprint::Trailing(n); periods [n], finite [], workspace raw_lines(high.len(), 3));
-indicator!(cci(high, low, close; period: usize, origin: usize) -> Result<Column>,
-    Footprint::Trailing(warmup(period)); periods [period], finite [], workspace raw::cci_workset(high.len(), period));
+    Footprint::Trailing(n); periods [n], finite [], workspace raw_lines(high.len(), 3),
+    support [&[(0, n - 1)], &[(0, n - 1)], &[(1, n)]]);
+pub fn cci(
+    high: &Column, low: &Column, close: &Column, period: usize, origin: usize,
+    options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    use crate::column_kernel::{contiguous_input, contiguous_input_bytes, dense_output, is_dense_float};
+
+    validate_period(period)?;
+    let inputs = [high, low, close];
+    let lookback = warmup(period);
+    if inputs.iter().all(|input| is_dense_float(input)) {
+        let rows = high.len();
+        let clock = crate::missing::KernelClock::Window { span: period };
+        crate::missing::validate_inputs(&inputs, &(0..rows), clock, options.nan_policy)?;
+        let staging = inputs.map(contiguous_input_bytes);
+        let resident = staging.into_iter().sum::<u128>();
+        let peak = resident + raw::cci_workset(rows, period).peak_bytes;
+        return dense_output(rows, lookback, peak, budget, |workspace| {
+            let high = contiguous_input(high, workspace, 0)?;
+            let low = contiguous_input(low, workspace, staging[0])?;
+            let close = contiguous_input(close, workspace, staging[0] + staging[1])?;
+            crate::pass::ValueSink::run(Some(workspace.with_resident(resident)), |sink| {
+                Ok(raw::cci_pass(&high, &low, &close, period, origin, sink))
+            })
+        });
+    }
+    evaluate(inputs, Footprint::Trailing(lookback), options, budget, |[high, low, close], workspace| {
+        workspace.check(high.len(), raw::cci_workset(high.len(), period).peak_bytes)?;
+        Ok(raw::cci(high, low, close, period, origin))
+    })
+}
 indicator!(chop(high, low, close; n: usize, origin: usize) -> Result<Column>,
-    Footprint::Trailing(n); periods [n], finite [], workspace raw_lines(close.len(), 6));
+    Footprint::Trailing(n); periods [n], finite [], workspace raw_lines(close.len(), 6),
+    support [&[(0, n - 1)], &[(0, n - 1)], &[(1, n)]]);
 indicator!(cmf(high, low, close, volume; n: usize, origin: usize) -> Result<Column>,
     Footprint::Trailing(warmup(n)); periods [n], finite [], workspace raw::cmf_workset(high.len()));
 pub fn cog(
@@ -93,7 +132,8 @@ pub fn cog(
     IndicatorCodec::new(IndicatorKernel::CenterOfGravity { period }, options)?.column(&[close], _origin, budget)
 }
 indicator!(coppock(close; w: usize, roc_long: usize, roc_short: usize, origin: usize) -> Result<Column>,
-    Footprint::Trailing(roc_long.max(roc_short).saturating_add(warmup(w))); periods [w, roc_long, roc_short], finite [], workspace raw_lines(close.len(), 4));
+    Footprint::Trailing(roc_long.max(roc_short).saturating_add(warmup(w))); periods [w, roc_long, roc_short], finite [], workspace raw_lines(close.len(), 4),
+    support [&[(0, warmup(w)), (roc_long, roc_long.saturating_add(warmup(w))), (roc_short, roc_short.saturating_add(warmup(w)))]]);
 pub fn correl(
     x: &Column, y: &Column, period: usize, origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
@@ -118,6 +158,7 @@ pub fn dkx(
 ) -> Result<Column> {
     finite_composition(raw::FiniteComposition::dkx(None), &[close, low, open, high], origin, options, budget)
 }
+#[allow(clippy::too_many_arguments)]
 pub fn dkx_ma(
     open: &Column, high: &Column, low: &Column, close: &Column, m: usize, origin: usize,
     options: IndicatorOptions, budget: &mut MemoryBudget,
@@ -205,8 +246,29 @@ indicator!(mfi(high, low, close, volume; period: usize, origin: usize) -> Result
     Footprint::Trailing(period); periods [period], finite [], workspace crate::raw::KernelWorkset::with_scratch::<[f64; 2]>(close.len(), period.min(close.len())));
 indicator!(mfi_complete(high, low, close, volume; period: usize, origin: usize) -> Result<Column>,
     Footprint::Trailing(period); periods [period], finite [], workspace crate::raw::KernelWorkset::with_scratch::<[f64; 2]>(close.len(), period.min(close.len())));
-indicator!(mike(high, low, close; n: usize, line: MikeLine) -> Result<Column>,
-    Footprint::Trailing(warmup(n)); periods [n], finite []);
+pub fn mike(
+    high: &Column, low: &Column, close: &Column, n: usize, line: MikeLine,
+    options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    use crate::column_kernel::batch::evaluate_with_support;
+
+    validate_period(n)?;
+    let span = [(0, warmup(n))];
+    let current = [(0, 0)];
+    match line {
+        MikeLine::StrongR | MikeLine::StrongS => {
+            evaluate([high, low], Footprint::Trailing(warmup(n)), options, budget, |[high, low], _| {
+                Ok(raw::mike(high, low, high, n, line))
+            })
+        }
+        _ => {
+            let high_lags = if matches!(line, MikeLine::WeakR) { &current } else { &span };
+            let low_lags = if matches!(line, MikeLine::WeakS) { &current } else { &span };
+            evaluate_with_support([high, low, close], warmup(n), [high_lags, low_lags, &current], options,
+                budget, |[high, low, close], _| Ok(raw::mike(high, low, close, n, line)))
+        }
+    }
+}
 pub fn minindex(
     data: &Column, period: usize, origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
@@ -235,6 +297,7 @@ pub fn sar(
     IndicatorCodec::new(IndicatorKernel::Sar { acceleration, maximum }, options)?
         .column(&[high, low], 0, budget)
 }
+#[allow(clippy::too_many_arguments)]
 pub fn sarext(
     high: &Column, low: &Column, start_value: f64, offset_on_reverse: f64,
     accel_init_long: f64, accel_long: f64, accel_max_long: f64,
@@ -253,6 +316,7 @@ pub fn stddev(
 ) -> Result<Column> {
     IndicatorCodec::new(IndicatorKernel::StandardDeviation { period, multiplier: nbdev }, options)?.column(&[data], origin, budget)
 }
+#[allow(clippy::too_many_arguments)]
 pub fn supertrend(
     high: &Column, low: &Column, close: &Column, period: usize, mult: f64, want_direction: bool,
     options: IndicatorOptions, budget: &mut MemoryBudget,
@@ -273,19 +337,49 @@ pub fn trima(
 ) -> Result<Column> {
     generic_ma(data, period, 5, origin, options, budget)
 }
-indicator!(trix(close; period: usize) -> Result<Column>,
-    Footprint::Recursive(warmup(period).saturating_mul(3).saturating_add(1)); periods [period], finite [], workspace raw_lines(close.len(), 2));
+pub fn trix(close: &Column, period: usize, options: IndicatorOptions, budget: &mut MemoryBudget) -> Result<Column> {
+    IndicatorCodec::new(IndicatorKernel::Trix { period }, options)?.column(&[close], 0, budget)
+}
 
-indicator!(tsi(close; long: usize, short: usize) -> Result<Column>,
-    Footprint::Recursive(long.saturating_add(warmup(short))); periods [long, short], finite [], workspace raw_lines(close.len(), 3));
-indicator!(ttm_squeeze_momentum(high, low, close; n: usize, origin: usize) -> Result<Column>,
-    Footprint::Trailing(warmup(n).saturating_mul(2)); periods [n], finite [], workspace raw_lines(close.len(), 8));
+pub fn tsi(
+    close: &Column, long: usize, short: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    IndicatorCodec::new(IndicatorKernel::Tsi { long, short }, options)?.column(&[close], 0, budget)
+}
+pub fn ttm_squeeze_momentum(
+    high: &Column, low: &Column, close: &Column, n: usize, origin: usize,
+    options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    use crate::column_kernel::batch::{Layout, evaluate_with_layout};
+
+    validate_period(n)?;
+    evaluate_with_layout([high, low, close], Footprint::Trailing(warmup(n).saturating_mul(2)), None, options, budget,
+        |bars, workspace, layout| {
+            let len = bars[2].len();
+            workspace.check(len, raw_lines(len, 8).peak_bytes)?;
+            Ok(match layout {
+                Layout::Positions(rows) => {
+                    let [high, low, close] = bars;
+                    raw::ttm_squeeze_momentum(high, low, close, n, origin.saturating_add(rows.start))
+                }
+                Layout::Selected(positions) => raw::ttm_squeeze_momentum_selected(bars, n, origin, positions),
+            })
+        })
+}
 indicator!(ttm_squeeze_on(high, low, close; n: usize, bb_mult: f64, kc_mult: f64, origin: usize) -> Result<Column>,
-    Footprint::Trailing(n); periods [n], finite [bb_mult, kc_mult], workspace raw_lines(close.len(), 9));
-indicator!(ultosc(high, low, close; p1: usize, p2: usize, p3: usize, origin: usize) -> Result<Column>,
-    Footprint::Trailing(p1.max(p2).max(p3)); periods [p1, p2, p3], finite [], workspace raw::ultosc_workset(high.len(), [p1, p2, p3]));
+    Footprint::Trailing(n); periods [n], finite [bb_mult, kc_mult], workspace raw_lines(close.len(), 9),
+    support [&[(0, n - 1)], &[(0, n - 1)], &[(0, n)]]);
+#[allow(clippy::too_many_arguments)]
+pub fn ultosc(
+    high: &Column, low: &Column, close: &Column, p1: usize, p2: usize, p3: usize,
+    origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    IndicatorCodec::new(IndicatorKernel::UltimateOscillator { periods: [p1, p2, p3] }, options)?
+        .column(&[high, low, close], origin, budget)
+}
 indicator!(vortex(high, low, close; n: usize, plus: bool, origin: usize) -> Result<Column>,
-    Footprint::Trailing(n); periods [n], finite [], workspace raw_lines(close.len(), 8));
+    Footprint::Trailing(n); periods [n], finite [], workspace raw_lines(close.len(), 8),
+    support [&[(0, if plus { n - 1 } else { n })], &[(0, if plus { n } else { n - 1 })], &[(1, n)]]);
 indicator!(vr(close, volume; n: usize, origin: usize) -> Result<Column>,
     Footprint::Trailing(n); periods [n], finite []);
 pub fn vwma(

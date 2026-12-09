@@ -112,11 +112,15 @@ def test_integer_index_slice_documentation_accepts_float_bounds():
 
 
 def test_pandas_differences_documents_trailing_linear_interpolation():
-    frame = volas.DataFrame({"v": [2., float("nan")]})
-    assert np.isnan(frame.interpolate()["v"][1])
-    assert np.isnan(frame["v"].interpolate()[1])
+    frame = volas.DataFrame({"v": [2., volas.NA]})
+    assert frame.interpolate()["v"][1] is volas.NA
+    assert frame["v"].interpolate()[1] is volas.NA
     assert pd.Series([2., float("nan")]).interpolate().tolist() == [2., 2.]
     assert frame.interpolate().ffill()["v"].to_list() == [2., 2.]
+    nan = volas.DataFrame({"v": [2., float("nan")]})
+    for result in (nan.interpolate()["v"], nan["v"].interpolate(), nan.interpolate().ffill()["v"]):
+        assert result.notna().to_list() == [True, True]
+        assert np.isnan(result.iloc[1])
     differences = (_REPO / "PANDAS-DIFFERENCES.md").read_text(encoding="utf-8")
     assert re.search(r"interpolate\(\).*?trailing.*?ffill\(\)", differences, re.S)
     assert "trailing gaps stay missing" in volas.DataFrame.interpolate.__doc__

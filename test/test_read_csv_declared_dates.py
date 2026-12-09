@@ -63,7 +63,7 @@ def test_missing_epoch_token_is_nat():
     text = "ts,x\n1,1\nNA,2\n"
     column = volas.to_datetime(_read(text)["ts"], unit="s")
     assert column.to_numpy().view("i8").tolist() == [10**9, -(2**63)]
-    with pytest.raises(ValueError, match="without NaT"):
+    with pytest.raises(ValueError, match="a missing label has no datetime representation"):
         _read(text, index_col="ts", date_unit="s")
 
 

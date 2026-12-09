@@ -1,5 +1,8 @@
 //! Atomicity and fallible spare-capacity admission for live tail compaction.
 
+#[path = "support/checkpoints.rs"]
+mod checkpoints;
+use checkpoints::{binding, state_at};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Arc;
@@ -120,7 +123,7 @@ fn a_declined_anchor_directory_leaves_compaction_unpublished() {
     let mut frame = DataFrame::new(vec!["cache".into()], vec![Column::f64(vec![1.0; count])], None).unwrap();
     let reach = Reach { lookback: 0, resume: 0, continuation: 0, history: History::Carried };
     frame.set_computed("cache", Arc::new(()), reach).unwrap();
-    let points = (0..count - 1).map(|at| Checkpoint::with_state(at, vec![1.0].try_into().unwrap())).collect();
+    let points = (0..count - 1).map(|at| state_at(&frame, "cache", at, vec![1.0])).collect();
     frame.keep_computed_anchors("cache", points).unwrap();
     let before = frame.continuation().unwrap();
 
@@ -297,6 +300,40 @@ fn retain_tail_and_compact_tail_admit_2x_float_spare_before_allocating() {
 }
 
 #[test]
+fn a_staged_invalid_checkpoint_compacts_without_replaying_the_boundary() {
+    struct UnreadableBoundary;
+
+    impl Replay for UnreadableBoundary {
+        fn boundary(&self, _: &DataFrame, _: &str, _: usize) -> Result<Option<Checkpoint>> {
+            Err(VolasError::Overflow("boundary read repeated".into()))
+        }
+
+        fn continuation(&self, _: &DataFrame, _: &str, _: usize) -> Result<Option<CarriedStates>> {
+            Ok(None)
+        }
+    }
+
+    let drop = volas_core::dataframe::ANCHOR_SPACING + 1;
+    let mut frame = DataFrame::new(
+        vec!["close".into(), "m".into()],
+        vec![Column::i64(vec![1; drop + 2]), Column::f64(vec![2.; drop + 2])],
+        None,
+    ).unwrap();
+    frame.set_computed("m", Arc::new(()), Reach {
+        lookback: 1, resume: 0, continuation: 1, history: History::Carried,
+    }).unwrap();
+    let lost = VolasError::Overflow("input exceeds 2^53".into());
+    frame.compact_tail_with_checkpoints(2, &UnreadableBoundary, vec![
+        ("m".into(), CompactionCheckpoint::Set(Err(Some(lost.clone())))),
+    ]).unwrap();
+
+    assert_eq!((frame.origin(), frame.height()), (drop, 2));
+    assert_eq!(frame.column("close").unwrap().as_i64(), Some(&[1, 1][..]));
+    assert!(frame.computed_checkpoint("m").is_none());
+    assert_eq!(frame.computed_history_lost("m"), Some(&lost));
+}
+
+#[test]
 fn compact_tail_with_checkpoints_atomicity_and_transitions() {
     let reach = Reach {
         lookback: 2,
@@ -329,23 +366,24 @@ fn compact_tail_with_checkpoints_atomicity_and_transitions() {
     for name in ["ema_promote", "ema_set", "ema_lost", "ema_mismatch"] {
         frame.set_computed(name, Arc::new(()), reach).unwrap();
     }
-    let old_promote = Checkpoint::with_state(1, vec![1.0].try_into().unwrap());
+    let old_promote = state_at(&frame, "ema_promote", 1, vec![1.0]);
     let pending_state = volas_core::StateWords::try_from(vec![30.0]).unwrap();
     let pending_ptr = pending_state.as_ptr();
-    let old_set = Checkpoint::with_state(1, vec![2.0].try_into().unwrap());
-    let old_lost = Checkpoint::with_state(1, vec![3.0].try_into().unwrap());
-    let old_mismatch = Checkpoint::with_state(1, vec![4.0].try_into().unwrap());
+    let old_set = state_at(&frame, "ema_set", 1, vec![2.0]);
+    let old_lost = state_at(&frame, "ema_lost", 1, vec![3.0]);
+    let old_mismatch = state_at(&frame, "ema_mismatch", 1, vec![4.0]);
 
     frame.set_computed_checkpoint("ema_promote", Ok(old_promote.clone())).unwrap();
-    frame.set_computed_pending("ema_promote", Some(Checkpoint::with_state(3, pending_state))).unwrap();
+    frame.set_computed_pending("ema_promote", Some(Checkpoint::with_state(binding(&frame, "ema_promote", 0, 3), pending_state).unwrap())).unwrap();
     frame.set_computed_checkpoint("ema_set", Ok(old_set.clone())).unwrap();
     frame.set_computed_checkpoint("ema_lost", Ok(old_lost.clone())).unwrap();
     frame.set_computed_checkpoint("ema_mismatch", Ok(old_mismatch.clone())).unwrap();
 
+    let new_set = state_at(&frame, "ema_set", 3, vec![20.0]);
     let updates = || {
         vec![
             ("ema_promote".into(), CompactionCheckpoint::PromotePending { at: 3 }),
-            ("ema_set".into(), CompactionCheckpoint::Set(Ok(Checkpoint::with_state(3, vec![20.0].try_into().unwrap())))),
+            ("ema_set".into(), CompactionCheckpoint::Set(Ok(new_set.clone()))),
             (
                 "ema_lost".into(),
                 CompactionCheckpoint::Set(Err(Some(VolasError::Value("lost history".into())))),
@@ -391,7 +429,7 @@ fn compact_tail_with_checkpoints_atomicity_and_transitions() {
     let promoted = frame.computed_checkpoint("ema_promote").unwrap();
     assert_eq!(promoted.at, 3);
     assert_eq!(promoted.state.as_ref().unwrap().as_ptr(), pending_ptr);
-    assert_eq!(frame.computed_checkpoint("ema_set"), Some(&Checkpoint::with_state(3, vec![20.0].try_into().unwrap())));
+    assert_eq!(frame.computed_checkpoint("ema_set"), Some(&new_set));
     assert!(frame.computed_checkpoint("ema_lost").is_none());
     assert_eq!(
         frame.computed_history_lost("ema_lost"),
@@ -564,18 +602,24 @@ fn lead_before_bytes_covers_older_lead_missing_cols_and_raw_checkpoints() {
     raw_frame.set_computed("ema_pad", Arc::new(()), reach_car).unwrap();
     raw_frame.set_computed("ema_exact", Arc::new(()), reach_car).unwrap();
     let mut cont = raw_frame.continuation().unwrap();
+    cont.source_history.spans[0].rows.start = 0;
+    let source = cont.source_history.generation_at(5).unwrap();
     cont.computed[0].since = 2;
     cont.computed[0].checkpoint = Some(Checkpoint::with_raw(
-        5,
-        4,
+        volas_core::CheckpointBinding {
+            key: "ema_pad".into(), options: Default::default(), source,
+            history_start: 2, covered: 2..6, phase: volas_core::CheckpointPhase::Closed,
+        },
         vec![("close".into(), Column::f64(vec![1.0; 4]))],
-    ));
+    ).unwrap());
     cont.computed[1].since = 0;
     cont.computed[1].checkpoint = Some(Checkpoint::with_raw(
-        5,
-        6,
+        volas_core::CheckpointBinding {
+            key: "ema_exact".into(), options: Default::default(), source,
+            history_start: 0, covered: 0..6, phase: volas_core::CheckpointPhase::Closed,
+        },
         vec![("tag".into(), Column::str(vec!["p".into(); 6]))],
-    ));
+    ).unwrap());
     let mut restored = DataFrame::new(
         raw_frame.names().to_vec(),
         raw_frame.columns().to_vec(),
@@ -592,8 +636,8 @@ fn lead_before_bytes_covers_older_lead_missing_cols_and_raw_checkpoints() {
             6,
             &NoReplay,
             vec![
-                ("ema_pad".into(), CompactionCheckpoint::Set(Ok(Checkpoint::with_state(7, vec![1.0].try_into().unwrap())))),
-                ("ema_exact".into(), CompactionCheckpoint::Set(Ok(Checkpoint::with_state(7, vec![1.0].try_into().unwrap())))),
+                ("ema_pad".into(), CompactionCheckpoint::Set(Ok(Checkpoint::with_state(binding(&restored, "ema_pad", 2, 7), vec![1.0].try_into().unwrap()).unwrap()))),
+                ("ema_exact".into(), CompactionCheckpoint::Set(Ok(Checkpoint::with_state(binding(&restored, "ema_exact", 0, 7), vec![1.0].try_into().unwrap()).unwrap()))),
             ],
         )
         .unwrap();

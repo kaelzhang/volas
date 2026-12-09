@@ -221,6 +221,7 @@ pub fn ad(
     raw::CumulativeVolume::Ad.column(&[high, low, close, volume], options, budget)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn adosc(
     high: &Column, low: &Column, close: &Column, volume: &Column, fast: usize, slow: usize,
     options: IndicatorOptions, budget: &mut MemoryBudget,
@@ -264,6 +265,7 @@ pub fn stoch_momentum(
     stochastic_momentum([high, low, close], k, d, None, options, budget)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn stoch_momentum_signal(
     high: &Column, low: &Column, close: &Column, k: usize, d: usize, signal: usize,
     options: IndicatorOptions, budget: &mut MemoryBudget,
@@ -328,6 +330,7 @@ fn stochrsi_column(
     IndicatorCodec::new(kernel, options)?.column(&[input], origin, budget)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn keltner_band(
     close: &Column, high: &Column, low: &Column, ema_period: usize, atr_period: usize, mult: f64, upper: bool,
     options: IndicatorOptions, budget: &mut MemoryBudget,
@@ -335,6 +338,7 @@ pub fn keltner_band(
     raw::VolatilityCodec::keltner(ema_period, atr_period, mult, upper).channel_column([high, low, close], options, budget)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn kcw(
     close: &Column, high: &Column, low: &Column, ema_period: usize, atr_period: usize, mult: f64,
     options: IndicatorOptions, budget: &mut MemoryBudget,

@@ -135,14 +135,15 @@ def test_int_series_assignment_keeps_int64():
 
 
 def test_int_series_assignment_na_keeps_int_dtype():
-    # writing NA (NaN) into an int series via a boolean mask keeps the int dtype
-    # (the NA model: a missing int stays int with a validity bit, no float upcast)
     z = _si([1, 2, 3, 4])
-    z[z > 2] = float("nan")
+    with pytest.raises(TypeError, match="NaN is not exactly representable as int64"):
+        z[z > 2] = float("nan")
+    assert z.to_list() == [1, 2, 3, 4]
+    z[z > 2] = volas.NA
     assert z.dtype == "int64"
     assert z.isna().to_list() == [False, False, True, True]
-    # to_numpy still exports the NA as NaN (float), like pandas Int64.to_numpy()
-    np.testing.assert_array_equal(z.to_numpy(), [1, 2, nan, nan])
+    assert z.to_list() == [1, 2, volas.NA, volas.NA]
+    np.testing.assert_array_equal(z.to_numpy(dtype="float64"), [1, 2, nan, nan])
 
 
 def test_int_series_lossy_assignment_raises():
@@ -209,9 +210,13 @@ def test_frame_row_mask_assignment_sets_whole_rows():
 
 
 def test_frame_cell_mask_assignment():
-    d = volas.DataFrame({"a": [1.0, nan, 3.0], "b": [nan, 5.0, 6.0]})
+    d = volas.DataFrame({"a": [1.0, None, 3.0], "b": [None, 5.0, 6.0]})
     d[d.isna()] = 0.0
     np.testing.assert_array_equal(d.to_numpy(), [[1, 0], [0, 5], [3, 6]])
+    d = volas.DataFrame({"a": [1.0, nan, 3.0], "b": [nan, 5.0, 6.0]})
+    d[d.isna()] = 0.0
+    np.testing.assert_array_equal(d.to_numpy(), [[1, nan], [nan, 5], [3, 6]])
+    assert d["a"].notna().to_list() == d["b"].notna().to_list() == [True, True, True]
 
 
 def test_frame_column_assignment_still_works():

@@ -226,9 +226,19 @@ def test_real_parameters_reject_non_real_types_before_numeric_hooks(owner, metho
 
     df = volas.DataFrame({"x": [0.0, 8.0]})
     obj = df["x"] if owner == "series" else df
+    real_input = _object_scalar(value) if wrapped else value
+    if base.__name__ == "NAType":
+        expected = _call_real_parameter(obj, method, arg, numeric_value)
+        actual = _call_real_parameter(obj, method, arg, real_input)
+        if hasattr(expected, "equals"):
+            assert actual.equals(expected)
+        else:
+            assert actual == expected
+        assert calls == [protocol]
+        return
     match = "Decimal has no exact volas dtype" if base is Decimal else None
     with pytest.raises(TypeError, match=match):
-        _call_real_parameter(obj, method, arg, _object_scalar(value) if wrapped else value)
+        _call_real_parameter(obj, method, arg, real_input)
     assert calls == []
 
 
@@ -473,8 +483,11 @@ def test_large_integer_overflow_keeps_its_type_in_numeric_operators(operation):
 
 
 def test_float_int32_cast_still_rejects_non_finite_values():
-    with pytest.raises(ValueError):
-        volas.DataFrame({"x": [float("inf")]})["x"].astype("int32")
+    for value in (float("inf"), float("-inf")):
+        with pytest.raises(OverflowError, match="out of the int32 range"):
+            volas.DataFrame({"x": [value]})["x"].astype("int32")
+    with pytest.raises(TypeError, match="cannot convert NaN to int32"):
+        volas.DataFrame({"x": [float("nan")]})["x"].astype("int32")
 
 
 @pytest.mark.parametrize("dtype", ["i1", ">i2"])

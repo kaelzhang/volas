@@ -11,6 +11,7 @@ use super::{IndicatorCursor, SmoothingCodec, Stage, Words, classify};
 pub(super) struct Momentum {
     stages: [Stage; 4],
     scale: ScalePower,
+    identity: bool,
 }
 
 impl Momentum {
@@ -20,23 +21,34 @@ impl Momentum {
         Self {
             stages: [Stage::periodic(SmoothingCodec::ema(period)); 4],
             scale: ScalePower::PLAIN,
+            identity: period == 1,
         }
     }
 
     pub(super) fn advance(
         &mut self,
         row: usize,
-        prices: [f64; 3],
+        values: &[Option<f64>],
         options: IndicatorOptions,
     ) -> Result<Option<f64>> {
-        let differences =
-            |[close, high, low]: [f64; 3]| [doubled_minus_midpoint(close, high, low), high - low];
+        let high = values[0].expect("ready stochastic high");
+        let low = values[1].expect("ready stochastic low");
+        let close = values[2].expect("ready stochastic close");
+        let prices = [high, low, close];
+        let differences = |[high, low, price]: [f64; 3]| {
+            [doubled_minus_midpoint(price, high, low), high - low]
+        };
         let plain = differences(prices);
-        let carried = self.stages.map(|stage| stage.unit_magnitude());
-        let next_scale = if plain.iter().any(|value| value.is_infinite())
+        let carried = self.stages.each_ref().map(Stage::unit_magnitude);
+        let next_scale = if self.scale.is_plain() && plain == [0.0; 2] && carried == [0.0; 4] {
+            // An all-zero group already uses its canonical scale.
+            self.scale
+        } else if plain.iter().any(|value| value.is_infinite())
             && prices.iter().all(|value| value.is_finite())
         {
             ScalePower::LOWERED
+        } else if self.identity {
+            ScalePower::PLAIN.for_channels(Magnitude::ZERO, false, &plain)
         } else if self.scale == ScalePower::LOWERED {
             if carried
                 .iter()
@@ -60,20 +72,18 @@ impl Momentum {
             }
             self.scale = next_scale;
         }
-        let scaled = prices.map(|price| self.scale.input(price));
-        let terms = if scaled
-            .iter()
-            .zip(prices)
-            .any(|(scaled, raw)| scaled.is_infinite() && raw.is_finite())
-        {
-            plain.map(|value| self.scale.input(value))
+        let terms = if self.scale.is_plain() {
+            plain
         } else {
-            differences(scaled)
+            let scaled = prices.map(|price| self.scale.input(price));
+            if scaled.iter().zip(prices).any(|(scaled, raw)| scaled.is_infinite() && raw.is_finite()) {
+                plain.map(|value| self.scale.input(value))
+            } else {
+                differences(scaled)
+            }
         };
         let mut result = [None; 2];
-        for ((stages, term), destination) in
-            self.stages.chunks_exact_mut(2).zip(terms).zip(&mut result)
-        {
+        for ((stages, term), destination) in self.stages.chunks_exact_mut(2).zip(terms).zip(&mut result) {
             if !classify(&[Some(term)], options.nan_policy)? {
                 continue;
             }
@@ -86,9 +96,14 @@ impl Momentum {
                 }
             }
         }
-        Ok(result[0].zip(result[1]).map(|(numerator, width)| {
+        Ok(result[0].zip(result[1]).and_then(|(numerator, width)| {
+            // With no span and no displacement there is no SMI observation
+            // for the signal to consume.
+            if width.is_zero() && numerator.is_zero() {
+                return None;
+            }
             let (a, b) = (numerator.value(), width.value());
-            if (!a.is_finite() && numerator.is_finite())
+            Some(if (!a.is_finite() && numerator.is_finite())
                 || (!b.is_finite() && width.is_finite())
                 || (a == 0.0 && !numerator.is_zero())
                 || (b == 0.0 && !width.is_zero())
@@ -96,7 +111,7 @@ impl Momentum {
                 ((numerator / width) * 100.0).value()
             } else {
                 ratio_product(a, b, 100.0)
-            }
+            })
         }))
     }
 

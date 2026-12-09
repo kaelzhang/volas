@@ -393,24 +393,24 @@
     #[test]
     fn a_step_advances_the_two_states() {
         let mut df = ten_rows();
-        assert_eq!(df.resume_computed_value("close", |_, _, _, _| Some(1.0)).unwrap(), None); // no state
-        let missing = df.resume_computed_value("missing", |_, _, _, _| Some(1.0));
+        assert_eq!(df.resume_computed_value("close", |_, _, _, _| Ok(Some(crate::Scalar::F64(1.0)))).unwrap(), None); // no state
+        let missing = df.resume_computed_value("missing", |_, _, _, _| Ok(Some(crate::Scalar::F64(1.0))));
         assert!(matches!(missing, Err(VolasError::ColumnNotFound(_))));
         let mut df2 = stale_last_row();
         let got = df2.resume_computed_value("close", |frame, prev, origin, next| {
             assert_eq!((frame.height(), prev, origin, next.len()), (10, &[8.0][..], 0, 1));
             next[0] = 9.0;
-            Some(9.0)
+            Ok(Some(crate::Scalar::F64(9.0)))
         }).unwrap();
-        assert_eq!(got, Some(9.0));
+        assert_eq!(got, Some(crate::Scalar::F64(9.0)));
         assert_eq!(df2.column("close").unwrap().as_f64().unwrap()[9], 9.0);
         assert_eq!((meta(&df2).state.as_ref().map(|words| words.words().unwrap().to_vec()), meta(&df2).state_before_last.as_ref().map(|words| words.words().unwrap().to_vec())), (Some(vec![9.0]), Some(vec![8.0])));
         // a fresh column has no row to advance: untouched
-        assert_eq!(df2.resume_computed_value("close", |_, _, _, _| Some(1.0)).unwrap(), None);
+        assert_eq!(df2.resume_computed_value("close", |_, _, _, _| Ok(Some(crate::Scalar::F64(1.0)))).unwrap(), None);
         assert_eq!((meta(&df2).state.as_ref().map(|words| words.words().unwrap().to_vec()), meta(&df2).state_before_last.as_ref().map(|words| words.words().unwrap().to_vec())), (Some(vec![9.0]), Some(vec![8.0])));
         // declined: untouched
         let mut df3 = stale_last_row();
-        assert_eq!(df3.resume_computed_value("close", |_, _, _, _| None).unwrap(), None);
+        assert_eq!(df3.resume_computed_value("close", |_, _, _, _| Ok(None)).unwrap(), None);
         assert_eq!((meta(&df3).state.as_ref().map(|words| words.words().unwrap().to_vec()), meta(&df3).state_before_last.as_ref().map(|words| words.words().unwrap().to_vec())), (Some(vec![8.0]), Some(vec![7.0])));
         assert_eq!(meta(&df3).valid_rows, 9);
         df3.set_computed_states("close", Some(vec![1.0]), None).unwrap();
@@ -419,7 +419,7 @@
         assert!(matches!(df3.set_computed_states("missing", None, None), Err(VolasError::ColumnNotFound(_))));
         // a column with no valid row carries no state
         df3.invalidate_computed_on_write("x").unwrap();
-        df3.set_computed_states("close", Some(vec![1.0]), Some(vec![0.0])).unwrap();
+        assert!(matches!(df3.set_computed_states("close", Some(vec![1.0]), Some(vec![0.0])), Err(VolasError::Value(_))));
         assert_eq!((meta(&df3).state.as_ref().map(|words| words.words().unwrap().to_vec()), meta(&df3).state_before_last.as_ref().map(|words| words.words().unwrap().to_vec())), (None, None));
     }
 
@@ -433,7 +433,7 @@
         // while the last valid row is 9
         df.update_computed_value("close", 9, 9.0).unwrap();
         assert_eq!(df.computed_resume_state("close"), None);
-        assert_eq!(df.resume_computed_value("close", |_, _, _, _| Some(1.0)).unwrap(), None);
+        assert_eq!(df.resume_computed_value("close", |_, _, _, _| Ok(Some(crate::Scalar::F64(1.0)))).unwrap(), None);
         // endpoints attached with a later write describe the last valid row again
         df.set_computed_states("close", Some(vec![9.0]), Some(vec![8.0])).unwrap();
         assert_eq!(df.computed_resume_state("close"), Some((&[9.0][..], 0)));
@@ -455,7 +455,7 @@
         // the step after the replacement recycles the dropped buffer
         df.resume_computed_value("close", |_, _, _, next| {
             next[0] = 9.5;
-            Some(9.5)
+            Ok(Some(crate::Scalar::F64(9.5)))
         }).unwrap();
         assert_eq!((meta(&df).state.as_ref().map(|words| words.words().unwrap().to_vec()), meta(&df).state_before_last.as_ref().map(|words| words.words().unwrap().to_vec())), (Some(vec![9.5]), Some(vec![8.0])));
         // a replacement without a state before it leaves none
@@ -584,11 +584,10 @@
     }
 
     #[test]
-    fn write_cells_nan_into_int_keeps_int_na() {
+    fn write_cells_na_into_int_keeps_int_na() {
         let mut df = sample();
-        // a NaN write into the I64 column keeps int64 and marks the cell NA
-        // (no float widening, the native-NA model)
-        df.write_one(1, &[0], &Column::f64(vec![f64::NAN]))
+        assert!(matches!(df.write_one(1, &[0], &Column::f64(vec![f64::NAN])), Err(VolasError::DType(_))));
+        df.write_one(1, &[0], &crate::column::nullable_f64([None]))
             .unwrap();
         let b = df.column("b").unwrap();
         assert_eq!(b.dtype(), DType::I64);
@@ -780,12 +779,15 @@
             None,
         )
         .unwrap();
-        df.fold_forming_row(1, &bar, 0, &[(0, 0, CombineOp::Max), (1, 1, CombineOp::Sum)], true)
-            .unwrap();
+        let ops = [(0, 0, CombineOp::Max), (1, 1, CombineOp::Sum)];
+        let mut fold = crate::dataframe::test_fold::seed_fold(&df, 1, &ops);
+        df.check_forming_fold(1, &bar, 0, &ops, Default::default(), &mut fold)
+            .unwrap().land().unwrap();
         assert_eq!(df.columns()[0].get_f64(1), 5.0); // max(2, 5)
         assert_eq!(df.columns()[1].get_f64(1), 23.0); // 20 + 3
         // an empty plan is a no-op (and skips the invalidation).
-        df.fold_forming_row(1, &bar, 0, &[], true).unwrap();
+        let mut empty = crate::dataframe::test_fold::seed_fold(&df, 1, &[]);
+        df.check_forming_fold(1, &bar, 0, &[], Default::default(), &mut empty).unwrap().land().unwrap();
         assert_eq!(df.columns()[0].get_f64(1), 5.0);
     }
 

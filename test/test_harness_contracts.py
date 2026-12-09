@@ -1,6 +1,7 @@
 """Contracts for the directive matrices and the public test inventory."""
 
 import numpy as np
+from volas import DataFrame
 
 
 def _mavp_period_ranges(forms):
@@ -33,11 +34,13 @@ def test_mavp_varies_periods_in_missing_and_magnitude_matrices():
     assert {kind for kind, _, _ in scale_forms} == set(range(9)), scale_forms
     assert any(kind == 0 for kind, _, _ in extreme_forms), extreme_forms
 
-    infinite, missing = infinity._data(7)
+    infinite = infinity._data(7)
     periods = infinite["periods"]
     assert np.isposinf(periods).any() and np.isneginf(periods).any()
     finite = np.isfinite(periods)
-    np.testing.assert_array_equal(np.where(finite, periods, np.nan), missing["periods"])
+    period_series = DataFrame({"periods": periods})["periods"]
+    missing = period_series.where(period_series.isfinite())
+    np.testing.assert_array_equal(np.where(finite, periods, np.nan), missing.to_numpy())
     _assert_varying_periods(periods[finite], missing_forms)
 
     for axis, control in (("price", "close"), ("volume", "volume")):

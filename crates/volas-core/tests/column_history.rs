@@ -18,7 +18,7 @@ fn f64_history_promotes_nullable_narrow_columns_losslessly() {
         let output = narrow.join_lossless(&float).unwrap();
         let data = output.as_f64().unwrap();
         assert_eq!(data[0], present);
-        assert!(data[1].is_nan());
+        assert!(!output.is_valid(1));
         assert_eq!(data[2], 0.5);
     }
     let output = Column::f32(vec![0.25]).join_lossless(&float).unwrap();

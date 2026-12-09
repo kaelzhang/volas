@@ -1,10 +1,14 @@
 //! Reversible integer numerators for sliding averages of finite binary64 values.
 
 use super::{Words, read_u32};
+use volas_numeric::wide::Wide;
 
 // Binary64 values use at most 2098 bits in units of the smallest subnormal.
 // A weighted window has at most usize::MAX terms of weight at most usize::MAX.
-const LIMBS: usize = (2099 + 2 * usize::BITS as usize).div_ceil(64);
+// Leave room below the subnormal unit for a difference of two finite means,
+// each normalized by up to two machine words, and its wide significand.
+pub(crate) const REMAINDER_BITS: usize = (4 * usize::BITS as usize + 53).next_multiple_of(64);
+const LIMBS: usize = (2120 + 2 * usize::BITS as usize).div_ceil(64) + REMAINDER_BITS / 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Numerator([u64; LIMBS]);
@@ -17,14 +21,23 @@ impl Numerator {
     pub(crate) const WORDS: usize = 2 * LIMBS;
 
     pub(crate) fn add_product(&mut self, value: f64, weight: usize) {
+        self.add_scaled_product(value, 0, weight);
+    }
+
+    pub(crate) fn add_wide_product(&mut self, value: Wide, weight: usize) {
+        let (significand, power) = value.parts();
+        self.add_scaled_product(significand, power, weight);
+    }
+
+    fn add_scaled_product(&mut self, value: f64, power: i64, weight: usize) {
         debug_assert!(value.is_finite());
-        let bits = value.to_bits();
-        let exponent = ((bits >> 52) & 0x7ff) as usize;
-        let mantissa = (bits & ((1 << 52) - 1)) | (u64::from(exponent != 0) << 52);
+        let (mantissa, exponent) = volas_numeric::ieee::finite_parts(value);
+        let shift = i64::from(exponent) + 1074 + REMAINDER_BITS as i64 + power;
+        let mantissa = mantissa.checked_shr((-shift.min(0)).min(64) as u32).unwrap_or(0);
         let product = u128::from(mantissa) * weight as u128;
         if product == 0 { return; }
 
-        let shift = exponent.saturating_sub(1);
+        let shift = shift.max(0) as usize;
         let offset = shift % 64;
         let lo = product as u64;
         let hi = (product >> 64) as u64;
@@ -82,14 +95,17 @@ impl Numerator {
     }
 
     /// Divide in subnormal units and round once, including halfway cases.
-    pub(crate) fn mean(mut self, factors: [usize; 2]) -> f64 {
+    pub(crate) fn mean(self, factors: [usize; 2]) -> f64 {
+        self.divide(factors[0] as u128 * factors[1] as u128)
+    }
+
+    pub(crate) fn divide(mut self, divisor: u128) -> f64 {
         let negative = self.0[LIMBS - 1] >> 63 != 0;
         if negative {
             let mut magnitude = Self::default();
             magnitude.sub(self);
             self = magnitude;
         }
-        let divisor = factors[0] as u128 * factors[1] as u128;
         let mut remainder = 0_u128;
         for word in self.0.iter_mut().rev().skip_while(|word| **word == 0) {
             if divisor == 1 { break; }
@@ -113,33 +129,28 @@ impl Numerator {
         }
         let bits = self.0.iter().rposition(|&word| word != 0)
             .map_or(0, |i| 64 * (i + 1) - self.0[i].leading_zeros() as usize);
-        let shift = bits.saturating_sub(53);
+        let shift = bits.saturating_sub(53).max(REMAINDER_BITS);
         let sign = u64::from(negative) << 63;
-        if shift > 2045 { return f64::from_bits(sign | f64::INFINITY.to_bits()); }
+        if shift - REMAINDER_BITS > 2045 { return f64::from_bits(sign | f64::INFINITY.to_bits()); }
 
         let (word, offset) = (shift / 64, shift % 64);
         let mut retained = self.0[word] >> offset;
         if offset != 0 && word + 1 < LIMBS {
             retained |= self.0[word + 1] << (64 - offset);
         }
-        let (half, sticky) = if shift == 0 {
-            let doubled = remainder * 2;
-            (doubled >= divisor, doubled > divisor)
-        } else {
-            let (word, bit) = ((shift - 1) / 64, (shift - 1) % 64);
-            let mask = 1_u64 << bit;
-            (self.0[word] & mask != 0,
-                remainder != 0 || self.0[word] & (mask - 1) != 0
-                    || self.0[..word].iter().any(|&limb| limb != 0))
-        };
+        let (word, bit) = ((shift - 1) / 64, (shift - 1) % 64);
+        let mask = 1_u64 << bit;
+        let half = self.0[word] & mask != 0;
+        let sticky = remainder != 0 || self.0[word] & (mask - 1) != 0
+            || self.0[..word].iter().any(|&limb| limb != 0);
         let rounded = retained + u64::from(half && (sticky || retained & 1 != 0));
-        f64::from_bits(sign | (((shift as u64) << 52) + rounded))
+        f64::from_bits(sign | ((((shift - REMAINDER_BITS) as u64) << 52) + rounded))
     }
 }
 
 /// The exact finite leg of a contiguous oscillator. It advances directly
 /// over the borrowed input alongside the original rounded batch values.
-pub(super) struct RollingNumerator<'a> {
+pub(crate) struct RollingNumerator<'a> {
     source: &'a [f64],
     period: usize,
     kind: usize,
@@ -150,14 +161,14 @@ pub(super) struct RollingNumerator<'a> {
 }
 
 impl<'a> RollingNumerator<'a> {
-    pub(super) fn new(source: &'a [f64], period: usize, kind: usize) -> Option<Self> {
+    pub(crate) fn new(source: &'a [f64], period: usize, kind: usize) -> Option<Self> {
         matches!(kind, 0 | 2 | 5).then(|| Self {
             source, period, kind, total: Numerator::default(), weighted: Numerator::default(),
             left: Numerator::default(), right: Numerator::default(),
         })
     }
 
-    pub(super) fn advance(&mut self, row: usize) -> Option<(Numerator, [usize; 2])> {
+    pub(crate) fn advance(&mut self, row: usize) -> Option<(Numerator, [usize; 2])> {
         let period = self.period;
         let half = period.div_ceil(2);
         let suffix = period - (half - 1);
@@ -196,7 +207,7 @@ impl<'a> RollingNumerator<'a> {
         if row + 1 < period { return None; }
         Some(match self.kind {
             0 => (self.total, [period, 1]),
-            2 => (self.weighted, [half, period + usize::from(period % 2 == 0)]),
+            2 => (self.weighted, [half, period + usize::from(period.is_multiple_of(2))]),
             5 => (self.weighted, [half, period / 2 + 1]),
             _ => unreachable!("validated finite average"),
         })

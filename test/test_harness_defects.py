@@ -152,7 +152,7 @@ def test_a_naive_bar_onto_an_aware_frame_raises():
 
 
 def test_a_nat_bar_onto_a_plain_frame_raises():
-    with pytest.raises(ValueError, match='without NaT'):
+    with pytest.raises(ValueError, match='a missing label has no datetime representation'):
         volas.DataFrame({'close': [4.0]}, index=np.array(['NaT'], 'datetime64[ns]'))
 
 

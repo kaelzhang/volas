@@ -182,7 +182,7 @@ def test_a_pandas_datetime_index_given_longer_values_is_refused():
 def test_a_pandas_object_index_given_longer_values_is_refused():
     setup = ('col = pd.Index([str(i) for i in range(n)], dtype=object)\n'
              'def change(): object.__setattr__(col, "_data", np.array(["x"] * N, dtype=object))')
-    assert outcome(setup) == grown('array-like')
+    assert outcome(setup) == grown('pandas Index')
 
 
 def test_a_pandas_nullable_list_array_given_longer_values_is_refused():
@@ -193,9 +193,21 @@ def test_a_pandas_nullable_list_array_given_longer_values_is_refused():
 
 def test_a_pandas_sparse_array_whose_dense_values_outgrow_it_is_refused():
     # its length still reads six; `to_numpy()` hands back 6000 values
-    setup = ('col = pd.arrays.SparseArray([1.0, 0, 0, 2, 0, 3])\n'
-             'def change(): col._sparse_values = np.ones(N)')
+    setup = '''
+class Sparse(pd.arrays.SparseArray):
+    def to_numpy(self, *args, **kwargs):
+        if self.grown:
+            return np.ones(N, dtype=self.dtype.subtype)
+        return super().to_numpy(*args, **kwargs)
+
+col = Sparse([1.0, 0, 0, 2, 0, 3], fill_value=0.0)
+col.grown = False
+def change(): col.grown = True
+'''
     assert outcome(setup) == grown('pandas array')
+    mutated = ('col = pd.arrays.SparseArray([1.0, 0, 0, 2, 0, 3])\n'
+               'def change(): col._sparse_values = np.ones(N)')
+    assert outcome(mutated) == retyped('pandas array')
 
 
 SERIES = '''
@@ -243,11 +255,10 @@ CONVERSIONS = [
 CONVERSION_IDS = ['datetime', 'object', 'nullable-string']
 
 
-@pytest.mark.parametrize(('conversion', 'source'), zip(CONVERSIONS, ['pandas Series', 'array-like', 'pandas Series']),
-                         ids=CONVERSION_IDS)
-def test_a_pandas_series_column_whose_conversion_outgrows_it_is_refused(conversion, source):
+@pytest.mark.parametrize('conversion', CONVERSIONS, ids=CONVERSION_IDS)
+def test_a_pandas_series_column_whose_conversion_outgrows_it_is_refused(conversion):
     values, methods = conversion
-    assert outcome(SERIES.format(values=values, methods=methods)) == grown(source)
+    assert outcome(SERIES.format(values=values, methods=methods)) == grown('pandas Series')
 
 
 @pytest.mark.parametrize('conversion', CONVERSIONS, ids=CONVERSION_IDS)

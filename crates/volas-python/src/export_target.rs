@@ -272,16 +272,24 @@ pub(crate) fn admit_values(col: &Column, requested: &Bound<'_, PyArrayDescr>) ->
     let kind = NumpyKind::of_dtype(requested);
     let width = requested.itemsize() * 8;
     match kind {
-        NumpyKind::Float | NumpyKind::Complex if col.dtype() != volas_core::DType::Utf8 => {
+        NumpyKind::Float | NumpyKind::Complex => {
+            if col.dtype() == volas_core::DType::Utf8 {
+                return Ok(());
+            }
             let real = if kind == NumpyKind::Complex { width / 2 } else { width };
             let digits = match real { 16 => 11, 32 => 24, 64 => 53, _ => 53 };
             check_float(col, 0..col.len(), digits)
         }
-        NumpyKind::Bool | NumpyKind::Signed | NumpyKind::Unsigned if col.dtype() != volas_core::DType::Utf8 => {
-            let (min, max) = match kind {
-                NumpyKind::Bool => (0, 1),
-                NumpyKind::Unsigned => (0, (1_i128 << width) - 1),
-                _ => (-(1_i128 << (width - 1)), (1_i128 << (width - 1)) - 1),
+        NumpyKind::Bool | NumpyKind::Signed | NumpyKind::Unsigned => {
+            if col.dtype() == volas_core::DType::Utf8 {
+                return Ok(());
+            }
+            let (min, max) = if kind == NumpyKind::Bool {
+                (0, 1)
+            } else if kind == NumpyKind::Unsigned {
+                (0, (1_i128 << width) - 1)
+            } else {
+                (-(1_i128 << (width - 1)), (1_i128 << (width - 1)) - 1)
             };
             for row in (0..col.len()).filter(|&row| col.is_valid(row)) {
                 let value = integer_value(col, row)?;
@@ -304,7 +312,8 @@ pub(crate) fn admit_values(col: &Column, requested: &Bound<'_, PyArrayDescr>) ->
             }
             Ok(())
         }
-        _ => Ok(()),
+        NumpyKind::FixedText | NumpyKind::VarText | NumpyKind::Bytes | NumpyKind::Void
+        | NumpyKind::Object | NumpyKind::Other => Ok(()),
     }
 }
 

@@ -93,20 +93,27 @@ impl Series {
 
     /// Drop missing values and preserve the labels at the retained positions.
     pub fn drop_missing(&self, budget: &mut MemoryBudget) -> Result<Self> {
-        let positions = || (0..self.len()).filter(|&i| self.data.is_valid(i));
-        let count = positions().count();
+        let count = self.len() - self.data.null_count();
         if count == self.len() {
             return Ok(self.clone());
         }
-        let rows = RetainedRows { positions: positions(), remaining: count };
+        let role = "drop missing series bytes";
+        let positions = BufferKind::RawWords { count, elem_bytes: size_of::<usize>() };
+        let lower = crate::column::selection::storage(self.dtype(), count, false, 0);
+        let index = self.index.take_layout_for_count(count).buffer_kind();
+        budget.check_transient(count, lower.bytes() + index.bytes() + positions.bytes(), role)?;
+        let rows = RetainedRows {
+            positions: (0..self.len()).filter(|&i| self.data.is_valid(i)),
+            remaining: count,
+        };
         let data_kind = self.data.optional_gather_kind(rows.clone().map(Some));
         // Filtering the positional range preserves bounds, uniqueness and order.
         let index_layout = self.index.take_layout(rows.clone());
-        let mut plan = MaterializationPlan::new("drop missing series bytes", count);
+        let mut plan = MaterializationPlan::new(role, count);
         let data_slot = plan.push(data_kind, SharingMode::Owned, Lifetime::Persistent);
         let index_slot = plan.push(index_layout.buffer_kind(), SharingMode::Owned, Lifetime::Persistent);
         let position_slot = plan.push(
-            BufferKind::RawWords { count, elem_bytes: size_of::<usize>() },
+            positions,
             SharingMode::Owned,
             Lifetime::Transient { stage: 0 },
         );

@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from test.exact import same_exact
-from volas import DataFrame
+from volas import DataFrame, NA
 
 
 def _frame(low, high):
@@ -61,14 +61,14 @@ def test_drop_can_remove_a_cached_column_that_cannot_refresh(kind, bad_input):
 def test_window_ready_advances_without_reading_any_column(directive, batch, missing):
     full = _frame(0, 48)
     if missing:
-        full.iloc[1:4, 0] = np.nan
-    expected = np.asarray(full.exec(directive))
+        full.iloc[1:4, 0] = NA
+    expected = full.exec(directive, dtype='object')
     frame = DataFrame(full.iloc[:1], window=4, max_lookback=[directive])
     assert not frame.ready
     for start in range(1, len(full), batch):
         end = min(start + batch, len(full))
         frame.append(full.iloc[start:end])
-        assert frame.ready == bool(np.isfinite(expected[max(0, end - 4)])), (directive, end)
+        assert frame.ready == (expected[max(0, end - 4)] is not NA), (directive, end)
     with pytest.raises(ValueError, match='stale computed'):
         frame.tail(1)
 
@@ -203,7 +203,7 @@ def test_reintroduced_ohlcv_columns_use_the_default_on_append(operation, name, v
 
 
 @pytest.mark.parametrize(('missing', 'error'), [
-    ('ohlcv_defaults', r'no "ohlcv_defaults" entry'),
+    ('ohlcv_defaults', r'invalid time frame record fields'),
     ('volume', r'cumulators.*missing OHLCV assignment.*volume'),
 ])
 def test_time_frame_restore_rejects_incomplete_aggregator_snapshots(missing, error):
@@ -213,7 +213,7 @@ def test_time_frame_restore_rejects_incomplete_aggregator_snapshots(missing, err
     if missing == 'ohlcv_defaults':
         held.pop('ohlcv_defaults', None)
     else:
-        held['cumulators'] = [(name, agg) for name, agg in held['cumulators'] if name != missing]
+        held['by_name'] = [(name, agg) for name, agg in held['by_name'] if name != missing]
     with pytest.raises(ValueError, match=error):
         restore(state)
 
@@ -224,8 +224,8 @@ def test_time_frame_restore_rejects_overrides_for_absent_columns(name, agg):
     restore, (state,) = source.__reduce__()
     held = state['time_frame']
     # The snapshot already contains the five OHLCV defaults.
-    held['cumulators'] = [(col, rule) for col, rule in held['cumulators'] if col != name]
-    held['cumulators'].append((name, agg))
+    held['by_name'] = [(col, rule) for col, rule in held['by_name'] if col != name]
+    held['by_name'].append((name, agg))
     message = rf'cumulators: column "{name}" does not exist in the frame'
     with pytest.raises(ValueError, match=message):
         DataFrame({'keep': [1.]}, index=_timestamps(0), time_frame='5m', cumulators={name: agg})
@@ -237,7 +237,7 @@ def test_time_frame_restore_rejects_absent_baseline_name_in_literal_policy():
     source = DataFrame({'keep': [1.]}, index=_timestamps(0), time_frame='5m')
     restore, (state,) = source.__reduce__()
     state['time_frame']['ohlcv_defaults'] = False
-    state['time_frame']['cumulators'] = [('volume', 'sum')]
+    state['time_frame']['by_name'] = [('volume', 'sum')]
     with pytest.raises(ValueError, match=r'cumulators: column "volume" does not exist in the frame'):
         restore(state)
 

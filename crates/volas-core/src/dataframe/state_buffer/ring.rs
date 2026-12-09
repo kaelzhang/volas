@@ -1,6 +1,7 @@
 //! Mirrored circular tails for the two committed endpoints and one trial row.
 
 use crate::{Result, VolasError, materialization::{AdmittedWorkspace, StateWorkspace}};
+use crate::materialization::state::StateReservation;
 
 use super::{Row, StateBuffer, StateStorage, vec_bytes};
 
@@ -56,7 +57,7 @@ impl RingLayout {
         let words = self.storage_words()?;
         Ok(size_of::<Node>() as u128
             + words as u128 * size_of::<f64>() as u128
-            + self.kernel_words as u128 * size_of::<KernelEdit>() as u128
+            + self.journal_words()? as u128 * size_of::<u32>() as u128
             + self.bitmap_words()? as u128 * size_of::<u32>() as u128)
     }
 
@@ -74,6 +75,16 @@ impl RingLayout {
         self.reach.checked_add(3).and_then(|span| span.checked_mul(2))
             .and_then(|cells| cells.div_ceil(32).checked_mul(usize::from(self.slots)))
             .ok_or_else(|| VolasError::Memory("rolling validity capacity overflows".into()))
+    }
+
+    fn journal_index_words(self) -> usize {
+        // Entries address one kernel. Large kernels can still use full-width indices.
+        if u32::try_from(self.kernel_words).is_ok() { 1 } else { 2 }
+    }
+
+    fn journal_words(self) -> Result<usize> {
+        self.kernel_words.checked_mul(3 * self.journal_index_words())
+            .ok_or_else(|| VolasError::Memory("rolling journal capacity overflows".into()))
     }
 
     fn span(self) -> usize { self.reach + 3 }
@@ -194,35 +205,56 @@ struct Edits {
     sparse: usize,
 }
 
-#[derive(Clone, Copy, Default)]
-struct KernelEdit {
-    indices: [usize; 2],
-    trial_index: usize,
+#[derive(Clone, Copy)]
+struct Journal {
+    offset: usize,
+    index_words: usize,
+}
+
+impl Journal {
+    // The first two fields store the committed and trial lists. The third maps a
+    // kernel word to its trial-list entry for constant-time membership checks.
+    const TRIAL_INDEX: usize = 2;
+
+    fn get(self, words: &[u32], entry: usize, field: usize) -> usize {
+        let at = self.offset + (3 * entry + field) * self.index_words;
+        let low = words[at];
+        if self.index_words == 1 { return low as usize; }
+        (u64::from(low) | (u64::from(words[at + 1]) << 32)) as usize
+    }
+
+    fn set(self, words: &mut [u32], entry: usize, field: usize, index: usize) {
+        let at = self.offset + (3 * entry + field) * self.index_words;
+        words[at] = index as u32;
+        if self.index_words == 2 {
+            words[at + 1] = ((index as u64) >> 32) as u32;
+        }
+    }
 }
 
 impl Edits {
-    fn contains(self, journal: &[KernelEdit], side: usize, word: usize) -> bool {
-        let index = journal[word].trial_index;
+    fn contains(self, journal: Journal, indices: &[u32], side: usize, word: usize) -> bool {
+        let index = journal.get(indices, word, Journal::TRIAL_INDEX);
         #[cfg(debug_assertions)]
         record_traffic(1 + usize::from(index < self.sparse), 0);
-        index < self.sparse && journal[index].indices[side] == word
+        index < self.sparse && journal.get(indices, index, side) == word
     }
 
-    fn insert(&mut self, journal: &mut [KernelEdit], side: usize, word: usize) {
-        if word >= self.prefix && !self.contains(journal, side, word) {
+    fn insert(&mut self, journal: Journal, indices: &mut [u32], side: usize, word: usize) {
+        if word >= self.prefix && !self.contains(journal, indices, side, word) {
             // A stale index is ignored unless it points back into the active list.
-            journal[word].trial_index = self.sparse;
-            journal[self.sparse].indices[side] = word;
+            journal.set(indices, word, Journal::TRIAL_INDEX, self.sparse);
+            journal.set(indices, self.sparse, side, word);
             self.sparse += 1;
             #[cfg(debug_assertions)]
             record_traffic(0, 2);
         }
     }
 
-    fn copy(self, journal: &[KernelEdit], side: usize, words: &mut [f64], from: usize, to: usize) {
+    fn copy(self, journal: Journal, indices: &[u32], side: usize, words: &mut [f64], from: usize, to: usize) {
         words.copy_within(from..from + self.prefix, to);
-        for edit in &journal[..self.sparse] {
-            let word = edit.indices[side];
+        for index in 0..self.sparse {
+            let word = journal.get(indices, index, side);
             if word >= self.prefix {
                 words[to + word] = words[from + word];
                 #[cfg(debug_assertions)]
@@ -256,6 +288,10 @@ struct Node {
 }
 
 impl Node {
+    fn journal(&self) -> Journal {
+        Journal { offset: self.edit_offset, index_words: self.layout.journal_index_words() }
+    }
+
     fn cursor(&self, row: Row) -> Cursor {
         match row {
             Row::Last => self.last,
@@ -335,7 +371,7 @@ impl Node {
         &words[start..start + self.kernel_len]
     }
 
-    fn commit(&mut self, from: Row, words: &mut [f64], journal: &[KernelEdit]) {
+    fn commit(&mut self, from: Row, words: &mut [f64], indices: &[u32]) {
         let trial = self.trial.take().expect("each rolling node staged");
         let base = self.cursor(from);
         let other = match from {
@@ -347,10 +383,11 @@ impl Node {
             // Reuse the superseded endpoint. Only differences from the base and
             // this trial have to be written for its kernel to be complete.
             let target = self.kernel_slot(other.kernel);
+            let journal = self.journal();
             self.committed_edits.copy(
-                journal, 1 - self.trial_side, words, self.kernel_slot(base.kernel), target,
+                journal, indices, 1 - self.trial_side, words, self.kernel_slot(base.kernel), target,
             );
-            trial.edits.copy(journal, self.trial_side, words, self.kernel_slot(next.kernel), target);
+            trial.edits.copy(journal, indices, self.trial_side, words, self.kernel_slot(next.kernel), target);
             next.kernel = other.kernel;
         }
         self.committed_edits = trial.edits;
@@ -421,15 +458,17 @@ pub(super) struct RingBuffer {
     nodes: Vec<Node>,
     words: Vec<f64>,
     validity: Vec<u32>,
-    journal: Vec<KernelEdit>,
-    snapshot_words: usize,
+    journal: Vec<u32>,
+    snapshot_words: [usize; 2],
     encode: Encode,
     has_previous: bool,
-    staged_from: Option<Row>,
+    staged: Option<(Row, usize)>,
 }
 
 impl RingBuffer {
-    pub(super) fn snapshot_len(&self) -> usize { self.snapshot_words }
+    pub(super) fn snapshot_len(&self, row: Row) -> usize {
+        self.snapshot_words[if row == Row::Last { 0 } else { 1 }]
+    }
 
     pub(super) fn write_snapshot(&self, row: Row, output: &mut [f64]) {
         (self.encode)(RingSnapshot { buffer: self, row }, output);
@@ -438,17 +477,17 @@ impl RingBuffer {
     pub(super) fn has_previous(&self) -> bool { self.has_previous }
 
     pub(super) fn commit_staged(&mut self) -> bool {
-        let Some(from) = self.staged_from.take() else { return false; };
+        let Some((from, width)) = self.staged.take() else { return false; };
         for node in &mut self.nodes {
-            let journal = &self.journal[node.edit_offset..][..node.kernel_len];
-            node.commit(from, &mut self.words, journal);
+            node.commit(from, &mut self.words, &self.journal);
         }
+        self.snapshot_words = [width, self.snapshot_len(from)];
         self.has_previous = true;
         true
     }
 
     pub(super) fn discard_staged(&mut self) {
-        self.staged_from = None;
+        self.staged = None;
         for node in &mut self.nodes {
             node.discard(&mut self.words, &mut self.validity);
         }
@@ -459,6 +498,7 @@ impl RingBuffer {
 pub struct RingStep<'a> {
     buffer: &'a mut RingBuffer,
     row: Row,
+    next_snapshot_words: usize,
     prepared: bool,
 }
 
@@ -545,6 +585,7 @@ impl RingStep<'_> {
             return None;
         }
         let prev = node.cursor(self.row).kernel;
+        let journal = node.journal();
         let width = node.layout.kernel_words;
         let kernel_at = node.kernel_at();
         let trial = node.trial.as_mut()?;
@@ -560,9 +601,8 @@ impl RingStep<'_> {
                 #[cfg(debug_assertions)]
                 record_traffic(len - prefix, len - prefix);
             } else {
-                let journal = &self.buffer.journal[node.edit_offset..][..node.kernel_len];
                 for word in prefix..len {
-                    if !trial.edits.contains(journal, node.trial_side, word) {
+                    if !trial.edits.contains(journal, &self.buffer.journal, node.trial_side, word) {
                         words[to + word] = words[from + word];
                         #[cfg(debug_assertions)]
                         record_traffic(1, 1);
@@ -592,8 +632,9 @@ impl RingStep<'_> {
         if word >= node.kernel_len {
             return None;
         }
-        let journal = &self.buffer.journal[node.edit_offset..][..node.kernel_len];
-        let cursor = if word < trial.edits.prefix || trial.edits.contains(journal, node.trial_side, word) {
+        let cursor = if word < trial.edits.prefix
+            || trial.edits.contains(node.journal(), &self.buffer.journal, node.trial_side, word)
+        {
             trial.cursor
         } else {
             node.cursor(self.row)
@@ -608,10 +649,10 @@ impl RingStep<'_> {
         let node = self.buffer.nodes.get_mut(index).filter(|node| word < node.kernel_len)
             .ok_or_else(|| VolasError::Value("invalid rolling kernel word".into()))?;
         let kernel_at = node.kernel_at();
+        let journal = node.journal();
         let trial = node.trial.as_mut()
             .ok_or_else(|| VolasError::Value("rolling state node has no staged row".into()))?;
-        let journal = &mut self.buffer.journal[node.edit_offset..][..node.kernel_len];
-        trial.edits.insert(journal, node.trial_side, word);
+        trial.edits.insert(journal, &mut self.buffer.journal, node.trial_side, word);
         let at = kernel_at + usize::from(trial.cursor.kernel) * node.layout.kernel_words + word;
         self.buffer.words[at] = value;
         #[cfg(debug_assertions)]
@@ -655,7 +696,7 @@ impl RingStep<'_> {
     pub(in crate::dataframe) fn prepare(mut self) -> bool {
         self.prepared = self.buffer.nodes.iter().all(|node| node.trial.is_some());
         if self.prepared {
-            self.buffer.staged_from = Some(self.row);
+            self.buffer.staged = Some((self.row, self.next_snapshot_words));
         }
         self.prepared
     }
@@ -679,13 +720,13 @@ impl StateBuffer {
         self.ring_mut().is_some()
     }
 
-    pub(in crate::dataframe) fn exclusive_ring(&mut self) -> Option<RingStep<'_>> {
+    pub(in crate::dataframe) fn exclusive_ring(&mut self, next_snapshot_words: usize) -> Option<RingStep<'_>> {
         let row = self.1;
-        Some(RingStep { buffer: self.ring_mut()?, row, prepared: false })
+        Some(RingStep { buffer: self.ring_mut()?, row, next_snapshot_words, prepared: false })
     }
 
     pub(in crate::dataframe) fn open_ring(
-        &self, layouts: &[RingLayout], snapshot_words: usize,
+        &self, layouts: &[RingLayout],
         decode: impl for<'a> FnOnce(&'a [f64], &mut [RingSeed<'a>]) -> Option<()>,
         encode: Encode, resident: u128, workspace: Option<&AdmittedWorkspace>,
     ) -> Result<Option<Self>> {
@@ -702,19 +743,7 @@ impl StateBuffer {
         }) {
             return Ok(None);
         }
-        let mut bytes = RingLayout::HEADER_BYTES;
-        let mut word_count = 0usize;
-        let mut bitmap_count = 0usize;
-        let mut edit_count = 0usize;
-        for layout in layouts {
-            bytes = bytes.checked_add(layout.live_bytes()?)
-                .ok_or_else(|| VolasError::Memory("rolling state bytes overflow".into()))?;
-            bitmap_count = bitmap_count.checked_add(layout.bitmap_words()?)
-                .ok_or_else(|| VolasError::Memory("rolling validity capacity overflows".into()))?;
-            word_count = word_count.checked_add(layout.storage_words()?)
-                .ok_or_else(|| VolasError::Memory("rolling state capacity overflows".into()))?;
-            edit_count += layout.kernel_words;
-        }
+        let capacity = RingCapacity::new(layouts)?;
         let encoded = if workspace.is_none() && shared.is_none() && self.words().is_none() {
             self.snapshot_bytes()
         } else {
@@ -730,13 +759,18 @@ impl StateBuffer {
             None
         };
         let seed_bytes = layouts.len() as u128 * RingLayout::SEED_BYTES_PER_NODE;
+        let peak = capacity.bytes + seed_bytes;
         let mut workspace = match workspace {
-            Some(workspace) => StateWorkspace::within("rolling continuation state", &workspace.with_resident(resident + encoded)),
-            None => StateWorkspace::admit_host("rolling continuation state", resident + encoded, bytes + seed_bytes)?,
+            Some(workspace) => StateWorkspace::within("rolling continuation state", &workspace.with_resident(resident + encoded))?,
+            None => StateWorkspace::admit_host("rolling continuation state", resident + encoded, peak)?,
         };
-        let mut reservation = workspace.claim(layouts.len(), bytes + seed_bytes)?;
-        let mut seeds = reservation.alloc_vec(layouts.len())?;
-        seeds.resize(layouts.len(), RingSeed::default());
+        let (mut seeds, _seed_charge) = {
+            let mut reservation = workspace.claim(layouts.len(), seed_bytes)?;
+            let mut seeds = reservation.alloc_vec(layouts.len())?;
+            seeds.resize(layouts.len(), RingSeed::default());
+            (seeds, reservation.charge())
+        };
+        let mut reservation = workspace.claim(layouts.len(), capacity.bytes)?;
         if let Some(shared) = shared {
             for (index, seed) in seeds.iter_mut().enumerate() {
                 let node = shared.node(index).expect("matched rolling layouts");
@@ -749,17 +783,82 @@ impl StateBuffer {
             return Ok(None);
         }
 
+        let buffer = capacity.seed(layouts, &seeds, self.snapshot_len(), encode, &mut reservation)?;
+        Self::own_ring(buffer, reservation).map(Some)
+    }
+
+    /// Install two already validated kernels into one live, tail-free ring.
+    /// The workspace covers the live holder and lanes, beside the source words.
+    #[doc(hidden)]
+    pub fn kernel_ring_in_workspace(
+        last: &[f64], previous: Option<&[f64]>, snapshot_words: usize,
+        encode: Encode, workspace: &mut StateWorkspace,
+    ) -> Result<[Option<Self>; 2]> {
+        if previous.is_some_and(|words| words.len() != last.len()) {
+            return Err(VolasError::Value("rolling kernel endpoints have different widths".into()));
+        }
+        let layouts = [RingLayout { reach: 0, slots: 0, kernel_words: last.len() }];
+        let capacity = RingCapacity::new(&layouts)?;
+        let mut reservation = workspace.claim(1, capacity.bytes)?;
+        let seed = RingSeed { kernel: last, ..RingSeed::default() };
+        let mut buffer = capacity.seed(&layouts, &[seed], snapshot_words, encode, &mut reservation)?;
+        if let Some(previous) = previous {
+            let node = &mut buffer.nodes[0];
+            let at = node.kernel_slot(node.previous.kernel);
+            buffer.words[at..][..previous.len()].copy_from_slice(previous);
+            // The supplied endpoints may differ at any word.
+            node.committed_edits.prefix = node.kernel_len;
+            buffer.snapshot_words[1] = snapshot_words;
+            buffer.has_previous = true;
+        }
+        let last = Self::own_ring(buffer, reservation)?;
+        let previous = last.previous();
+        Ok([Some(last), previous])
+    }
+
+    fn own_ring(buffer: RingBuffer, mut reservation: StateReservation<'_>) -> Result<Self> {
+        let bytes = RingLayout::HEADER_BYTES + vec_bytes(&buffer.nodes) + vec_bytes(&buffer.words)
+            + vec_bytes(&buffer.validity) + vec_bytes(&buffer.journal);
+        let buffer = reservation.alloc_box(buffer)?;
+        reservation.share(StateStorage::Ring { buffer, bytes }).map(|state| Self(state, Row::Last))
+    }
+}
+
+struct RingCapacity {
+    bytes: u128,
+    words: usize,
+    bitmap: usize,
+    edits: usize,
+}
+
+impl RingCapacity {
+    fn new(layouts: &[RingLayout]) -> Result<Self> {
+        let mut capacity = Self { bytes: RingLayout::HEADER_BYTES, words: 0, bitmap: 0, edits: 0 };
+        let overflow = || VolasError::Memory("rolling state capacity overflows".into());
+        for layout in layouts {
+            capacity.bytes = capacity.bytes.checked_add(layout.live_bytes()?).ok_or_else(overflow)?;
+            capacity.words = capacity.words.checked_add(layout.storage_words()?).ok_or_else(overflow)?;
+            capacity.bitmap = capacity.bitmap.checked_add(layout.bitmap_words()?).ok_or_else(overflow)?;
+            capacity.edits = capacity.edits.checked_add(layout.journal_words()?).ok_or_else(overflow)?;
+        }
+        Ok(capacity)
+    }
+
+    fn seed(
+        self, layouts: &[RingLayout], seeds: &[RingSeed<'_>], snapshot_words: usize,
+        encode: Encode, reservation: &mut StateReservation<'_>,
+    ) -> Result<RingBuffer> {
         let mut nodes = reservation.alloc_vec(layouts.len())?;
-        let mut storage = reservation.alloc_vec(word_count)?;
-        storage.resize(word_count, 0.0);
-        let mut validity = reservation.alloc_vec(bitmap_count)?;
-        validity.resize(bitmap_count, 0);
-        let mut journal = reservation.alloc_vec(edit_count)?;
-        journal.resize(edit_count, KernelEdit::default());
+        let mut storage = reservation.alloc_vec(self.words)?;
+        storage.resize(self.words, 0.0);
+        let mut validity = reservation.alloc_vec(self.bitmap)?;
+        validity.resize(self.bitmap, 0);
+        let mut journal = reservation.alloc_vec(self.edits)?;
+        journal.resize(self.edits, 0);
         let mut offset = 0;
         let mut bitmap_offset = 0;
         let mut edit_offset = 0;
-        for (&layout, seed) in layouts.iter().zip(seeds) {
+        for (&layout, &seed) in layouts.iter().zip(seeds) {
             let mut node = Node {
                 layout, offset, bitmap_offset, edit_offset, kernel_len: 0,
                 last: Cursor::default(), previous: Cursor { kernel: 1, ..Cursor::default() }, trial: None,
@@ -769,195 +868,14 @@ impl StateBuffer {
             nodes.push(node);
             offset += layout.storage_words()?;
             bitmap_offset += layout.bitmap_words()?;
-            edit_offset += layout.kernel_words;
+            edit_offset += layout.journal_words()?;
         }
-        let bytes = RingLayout::HEADER_BYTES + vec_bytes(&nodes) + vec_bytes(&storage)
-            + vec_bytes(&validity) + vec_bytes(&journal);
-        let buffer = reservation.alloc_box(RingBuffer {
-            nodes, words: storage, validity, journal, snapshot_words, encode, has_previous: false, staged_from: None,
-        })?;
-        reservation.share(StateStorage::Ring { buffer, bytes }).map(|state| Some(Self(state, Row::Last)))
+        Ok(RingBuffer {
+            nodes, words: storage, validity, journal, snapshot_words: [snapshot_words, 0],
+            encode, has_previous: false, staged: None,
+        })
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{MaterializationPlan, MemoryBudget};
-
-    const REACH: usize = 65;
-    const BITMAP: usize = REACH.div_ceil(32);
-    const WIDTH: usize = 2 * REACH + BITMAP + 1;
-    const LAYOUT: RingLayout = RingLayout { reach: REACH, slots: 1, kernel_words: 1 };
-
-    fn seed(at: impl Fn(usize) -> f64) -> Vec<f64> {
-        let mut words = vec![0.0; WIDTH];
-        for index in 0..REACH {
-            words[index] = at(index);
-            words[REACH + index] = (index * 2) as f64;
-        }
-        words[2 * REACH..][..BITMAP].copy_from_slice(&[u32::MAX as f64, 1.0, 1.0]);
-        words[WIDTH - 1] = 42.0;
-        words
-    }
-
-    fn decode<'a>(words: &'a [f64], seeds: &mut [RingSeed<'a>]) -> Option<()> {
-        let tail = RingTail::from_snapshot(&words[..REACH], &words[2 * REACH..][..BITMAP]).ok()?;
-        let mut tails = [None; 8];
-        tails[0] = Some(tail);
-        seeds[0] = RingSeed { tails, positions: &words[REACH..2 * REACH], kernel: &words[WIDTH - 1..] };
-        Some(())
-    }
-
-    fn encode(snapshot: RingSnapshot<'_>, words: &mut [f64]) {
-        let node = snapshot.node(0).unwrap();
-        assert_eq!(node.count, REACH);
-        let tail = node.tails[0].unwrap();
-        words[2 * REACH..][..BITMAP].fill(0.0);
-        for index in 0..tail.len() {
-            let present = tail.get(index).unwrap();
-            words[index] = tail.values[index];
-            if present.is_some() {
-                let word = &mut words[2 * REACH + index / 32];
-                *word = ((*word as u32) | 1 << (index % 32)) as f64;
-            }
-        }
-        words[REACH..2 * REACH].copy_from_slice(node.positions);
-        words[WIDTH - 1] = node.kernel[0];
-    }
-
-    fn frozen(words: Vec<f64>) -> StateBuffer {
-        StateBuffer::word_pair([Some(words), None], 0).unwrap()[0].clone().unwrap()
-    }
-
-    fn snapshot(state: &StateBuffer) -> Vec<u64> {
-        state.snapshot(0, &mut MemoryBudget::host_default()).unwrap()
-            .iter().map(|word| word.to_bits()).collect()
-    }
-
-    #[test]
-    fn ring_rolls_back_both_endpoints_across_validity_words_and_wrap() {
-        let source = frozen(seed(|index| if index == 64 { f64::NAN } else { index as f64 }));
-        let mut ring = source.open_ring(&[LAYOUT], WIDTH, decode, encode, source.allocated_bytes(), None).unwrap().unwrap();
-        for index in 0..5 {
-            let mut step = ring.exclusive_ring().unwrap();
-            if index == 0 {
-                assert_eq!(step.prior_value(0, 0, 33), Some(Some(31.0)));
-                assert_eq!(step.prior_value(0, 0, 32), Some(Some(32.0)));
-                assert_eq!(step.prior_value(0, 0, 31), Some(None));
-                assert!(matches!(step.prior_value(0, 0, 0), Some(Some(value)) if value.is_nan()));
-                assert_eq!(step.prior_value(0, 0, 65), None);
-            }
-            let mut row = [None; 8];
-            row[0] = (index != 4).then_some(index as f64);
-            step.push_row(0, 130 + index, row).unwrap();
-            let operands = step.operands(0).unwrap();
-            assert_eq!(operands.count, REACH);
-            assert_eq!(operands.positions.last().copied(), Some((130 + index) as f64));
-            operands.next_kernel[0] += 1.0;
-            assert!(step.prepare());
-            assert!(ring.commit_staged());
-        }
-        let last = snapshot(&ring);
-        let prior = snapshot(&ring.previous().unwrap());
-        {
-            let mut step = ring.exclusive_ring().unwrap();
-            let mut row = [None; 8];
-            row[0] = Some(f64::INFINITY);
-            step.push_row(0, 135, row).unwrap();
-            assert_eq!(step.tail_position(0, 0), Some(135));
-            assert_eq!(step.tail_value(0, 0, 1), Some(None));
-            step.operands(0).unwrap().next_kernel[0] = 100.0;
-            assert!(step.prepare());
-        }
-        ring.discard_staged();
-        assert_eq!(snapshot(&ring), last);
-        assert_eq!(snapshot(&ring.previous().unwrap()), prior);
-
-        let mut before = ring.previous().unwrap();
-        drop(ring);
-        let mut trial = before.exclusive_ring().unwrap();
-        let mut row = [None; 8];
-        row[0] = Some(-7.0);
-        trial.push_row(0, 134, row).unwrap();
-        trial.hold_row(0).unwrap();
-        assert_eq!(trial.tail_position(0, 0), Some(133));
-        assert_eq!(trial.tail_value(0, 0, 0), Some(Some(3.0)));
-        assert_eq!(trial.operands(0).unwrap().next_kernel[0], 46.0);
-        drop(trial);
-        assert_eq!(snapshot(&before), prior);
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    fn trial_and_undo_traffic_includes_the_validity_and_position_mirrors() {
-        let source = frozen(seed(|n| n as f64));
-        let mut state = source.open_ring(&[LAYOUT], WIDTH, decode, encode, source.allocated_bytes(), None).unwrap().unwrap();
-        let (_, traffic) = measure_ring_traffic(|| {
-            let mut trial = state.exclusive_ring().unwrap();
-            trial.push_row(0, 130, [None; 8]).unwrap();
-        });
-        assert_eq!(traffic, [8, 12]);
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    fn staging_kernel_words_has_constant_traffic_for_a_fixed_edit() {
-        fn traffic(period: usize) -> [[usize; 2]; 4] {
-            let width = 2 + 2 * period;
-            let layout = RingLayout { reach: period, slots: 1, kernel_words: width };
-            let source = frozen(vec![0.0; width]);
-            let mut state = source.open_ring(&[layout], width, |words, seeds| {
-                seeds[0].kernel = words;
-                seeds[0].tails[0] = Some(RingTail::from_snapshot(&[], &[]).ok()?);
-                Some(())
-            }, |_, _| {}, source.allocated_bytes(), None).unwrap().unwrap();
-
-            let (_, begin) = measure_ring_traffic(|| {
-                state.exclusive_ring().unwrap().push_row(0, 1, [None; 8]).unwrap();
-            });
-            let mut edit = |row, commit| measure_ring_traffic(|| {
-                let mut step = state.exclusive_ring().unwrap();
-                step.push_row(0, row, [None; 8]).unwrap();
-                step.operands_prefix(0, 2).unwrap().next_kernel[1] = 1.0;
-                let prior: f64 = if row == 1 { 0.0 } else { -0.0 };
-                assert_eq!(step.kernel_word(0, width - 1).map(f64::to_bits), Some(prior.to_bits()));
-                step.set_kernel_word(0, width - 2, row as f64).unwrap();
-                step.set_kernel_word(0, width - 1, 3.0).unwrap();
-                step.set_kernel_word(0, width - 1, -0.0).unwrap();
-                if commit {
-                    assert!(step.prepare());
-                    assert!(state.commit_staged());
-                }
-            }).1;
-            [begin, edit(1, true), edit(2, true), edit(3, false)]
-        }
-
-        let small = traffic(8);
-        assert_eq!(small, traffic(8192));
-        assert_eq!(small[0], [7, 12]);
-    }
-
-    #[test]
-    fn opening_rejects_short_budgets_and_invalid_snapshot_geometry() {
-        let source = frozen(seed(|n| n as f64));
-        let resident = source.allocated_bytes();
-        let minimum = RingLayout::HEADER_BYTES + LAYOUT.live_bytes().unwrap() + RingLayout::SEED_BYTES_PER_NODE;
-        let mut plan = MaterializationPlan::new("ring workspace", 1);
-        let slot = plan.push_workspace(0, resident + minimum - 1);
-        let mut budget = MemoryBudget::host_default();
-        let mut admitted = plan.admit(&mut budget).unwrap();
-        let workspace = admitted.workspace(slot).unwrap();
-        let before = snapshot(&source);
-        assert!(matches!(source.open_ring(&[LAYOUT], WIDTH, decode, encode, resident, Some(&workspace)), Err(VolasError::Memory(_))));
-        assert_eq!(snapshot(&source), before);
-
-        for (slot, value) in [(REACH + 1, 0.0), (REACH + 1, 0.5), (2 * REACH, -1.0), (2 * REACH + 2, 2.0)] {
-            let mut words = seed(|n| n as f64);
-            words[slot] = value;
-            assert!(frozen(words).open_ring(&[LAYOUT], WIDTH, decode, encode, 0, None).unwrap().is_none());
-        }
-        assert!(RingTail::from_snapshot(&[1.0], &[]).is_err());
-        assert!(RingLayout { reach: usize::MAX, slots: 1, kernel_words: 1 }.live_bytes().is_err());
-    }
-}
+mod tests;

@@ -7,10 +7,10 @@ use std::collections::VecDeque;
 use volas_core::materialization::AdmittedWorkspace;
 use volas_core::{DType, NanPolicy, Reduction, ReductionOptions, Result, Scalar, VolasError};
 use volas_numeric::exact::{Csum, SliceSum, comoment};
-use volas_numeric::wide::{Wide, WideExpansion};
+use volas_numeric::wide::Wide;
 use crate::missing::WindowClass;
 use crate::resume::exact_average::Numerator;
-use volas_numeric::window::{PairStatistic, SlidingPairSums, SlidingPowerSums, variance_from_moment};
+use volas_numeric::window::{PairStatistic, SlidingPairSums, SlidingPowerSums, UnanchoredVariance, variance_from_moment};
 
 #[derive(Clone, Copy)]
 pub(super) enum SlidingObservation {
@@ -27,13 +27,56 @@ struct Entry {
     y: f64,
 }
 
+#[allow(clippy::large_enum_variant, reason = "retain inline storage without an additional heap allocation")]
 enum Accumulator {
     Integer(i128),
     Sum { total: SliceSum, narrow: Csum, exact: Numerator },
     Extreme(VecDeque<(usize, Scalar)>),
-    Variance { narrow: [Csum; 3], sum: WideExpansion<'static>, squares: WideExpansion<'static> },
+    Variance { narrow: [Csum; 3], recovery: RefCell<VarianceRecovery> },
     Pair(SlidingPairSums, RefCell<DirectScratch<(f64, f64)>>),
     Power(SlidingPowerSums, RefCell<DirectScratch<f64>>),
+}
+
+// Retain the scaled moment between consecutive reads. The old first entry
+// supplies the departing observation after the deque has removed it.
+struct VarianceRecovery {
+    moment: UnanchoredVariance<'static>,
+    base: usize,
+    first: usize,
+    end: usize,
+    removed: Option<Entry>,
+}
+
+impl VarianceRecovery {
+    fn new() -> Self {
+        Self { moment: UnanchoredVariance::with_budget(None), base: 0, first: 0, end: 0, removed: None }
+    }
+
+    fn read(&mut self, rows: &VecDeque<Entry>, end: usize, window: usize) -> Result<Wide> {
+        let first = end - rows.len();
+        if self.end != end || self.first != first {
+            let continued = self.end.checked_add(1) == Some(end)
+                && first == self.base.max(end.saturating_sub(window))
+                && (self.first == first || self.first + 1 == first && self.removed.is_some());
+            if !continued {
+                self.moment = UnanchoredVariance::with_budget(None);
+                self.base = first;
+            }
+            let base = self.base;
+            self.moment.try_advance(end - base - 1, window, end - base, &|index| {
+                let index = base + index;
+                let entry = if index < first {
+                    self.removed.as_ref().expect("the previous window supplies its departing entry")
+                } else {
+                    &rows[index - first]
+                };
+                if entry.class == WindowClass::Finite { entry.x } else { f64::NAN }
+            }).map_err(super::operation::spill_error)?;
+            self.first = first;
+            self.end = end;
+        }
+        self.moment.try_moment().map_err(super::operation::spill_error)
+    }
 }
 
 struct DirectScratch<T> {
@@ -59,6 +102,7 @@ pub(super) struct SlidingReduction {
     window: usize,
     rows: VecDeque<Entry>,
     last: Option<usize>,
+    inserted: usize,
     present: usize,
     gaps: usize,
     nans: usize,
@@ -115,14 +159,14 @@ impl SlidingReduction {
             Reduction::Skew | Reduction::Kurt => {
                 Accumulator::Power(SlidingPowerSums::default(), DirectScratch::new(window, workspace, resident)?)
             }
-            _ => Accumulator::Variance { narrow: [Csum::default(); 3], sum: WideExpansion::default(), squares: WideExpansion::default() },
+            _ => Accumulator::Variance { narrow: [Csum::default(); 3], recovery: RefCell::new(VarianceRecovery::new()) },
         };
         let result_dtype = match reduction {
             Reduction::Sum if integer(dtype) => DType::I64,
             Reduction::Sum | Reduction::Min | Reduction::Max => dtype,
             _ => DType::F64,
         };
-        Ok(Self { reduction, options, dtype, other, result_dtype, window, rows, last: None, present: 0,
+        Ok(Self { reduction, options, dtype, other, result_dtype, window, rows, last: None, inserted: 0, present: 0,
             gaps: 0, nans: 0, positive: 0, negative: 0, accumulator })
     }
 
@@ -134,6 +178,7 @@ impl SlidingReduction {
         self.update(entry, true);
         self.rows.push_back(entry);
         self.last = Some(row);
+        self.inserted += 1;
         Ok(())
     }
 
@@ -141,6 +186,9 @@ impl SlidingReduction {
         let entry = self.rows.front().copied().filter(|entry| entry.row == row && equal(entry.original, observation))
             .ok_or_else(|| VolasError::Value("sliding removal does not match the oldest observation".into()))?;
         self.update(entry, false);
+        if let Accumulator::Variance { recovery, .. } = &mut self.accumulator {
+            recovery.get_mut().removed = Some(entry);
+        }
         self.rows.pop_front();
         Ok(())
     }
@@ -165,192 +213,197 @@ impl SlidingReduction {
     }
 
     fn update(&mut self, entry: Entry, entering: bool) {
-        #[cfg(test)]
-        super::tests::count_statistic_work(1);
-        let count = |n: &mut usize| if entering { *n += 1 } else { *n -= 1 };
-        match entry.class {
-            WindowClass::Gap => { count(&mut self.gaps); return; }
-            WindowClass::Nan => {
-                if self.options.nan_policy != NanPolicy::Omit {
-                    count(&mut self.present);
-                    count(&mut self.nans);
-                }
-                return;
-            }
-            class => {
-                count(&mut self.present);
-                if matches!(class, WindowClass::Positive | WindowClass::Mixed) { count(&mut self.positive); }
-                if matches!(class, WindowClass::Negative | WindowClass::Mixed) { count(&mut self.negative); }
-                if class != WindowClass::Finite && !matches!(&self.accumulator, Accumulator::Extreme(_)) {
+        volas_numeric::fma_dispatch! {
+        #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
+        fn update(this: &mut SlidingReduction, entry: Entry, entering: bool) {
+            #[cfg(test)]
+            super::tests::count_statistic_work(1);
+            let count = |n: &mut usize| if entering { *n += 1 } else { *n -= 1 };
+            match entry.class {
+                WindowClass::Gap => { count(&mut this.gaps); return; }
+                WindowClass::Nan => {
+                    if this.options.nan_policy != NanPolicy::Omit {
+                        count(&mut this.present);
+                        count(&mut this.nans);
+                    }
                     return;
                 }
-            }
-        }
-        let sign = if entering { 1.0 } else { -1.0 };
-        match &mut self.accumulator {
-            Accumulator::Integer(sum) => {
-                let value = i128::from(as_integer(left(entry.original)));
-                if entering { *sum += value; } else { *sum -= value; }
-            }
-            Accumulator::Sum { total, narrow, exact } => {
-                total.add(sign * entry.x);
-                narrow.add(sign * entry.x);
-                exact.add_product(sign * entry.x, 1);
-                if self.present == 0 { *narrow = Csum::default(); }
-            }
-            Accumulator::Extreme(queue) => {
-                let value = left(entry.original);
-                if entering {
-                    let better = if self.reduction == Reduction::Min { Ordering::Less } else { Ordering::Greater };
-                    while queue.back().is_some_and(|&(_, old)| {
-                        let order = compare(value, old);
-                        order == better || order == Ordering::Equal
-                    }) {
-                        queue.pop_back();
+                class => {
+                    count(&mut this.present);
+                    if matches!(class, WindowClass::Positive | WindowClass::Mixed) { count(&mut this.positive); }
+                    if matches!(class, WindowClass::Negative | WindowClass::Mixed) { count(&mut this.negative); }
+                    if class != WindowClass::Finite && !matches!(&this.accumulator, Accumulator::Extreme(_)) {
+                        return;
                     }
-                    queue.push_back((entry.row, value));
-                } else if queue.front().is_some_and(|&(row, _)| row == entry.row) {
-                    queue.pop_front();
                 }
             }
-            Accumulator::Variance { narrow, sum, squares } => {
-                for (total, term) in narrow.iter_mut().zip(volas_numeric::exact::square_terms(entry.x)) {
-                    total.add(sign * term);
+            let sign = if entering { 1.0 } else { -1.0 };
+            match &mut this.accumulator {
+                Accumulator::Integer(sum) => {
+                    let value = i128::from(as_integer(left(entry.original)));
+                    if entering { *sum += value; } else { *sum -= value; }
                 }
-                let signed = Wide::of(sign * entry.x);
-                sum.add(signed);
-                squares.add_float_product(signed, Wide::of(entry.x));
-                if self.present == 0 { *narrow = [Csum::default(); 3]; }
-            }
-            Accumulator::Pair(sums, _) => sums.update((entry.x, entry.y), entering, self.reduction == Reduction::Corr),
-            Accumulator::Power(sums, _) => {
-                if self.reduction == Reduction::Kurt { sums.update::<true>(entry.x, entering); }
-                else { sums.update::<false>(entry.x, entering); }
+                Accumulator::Sum { total, narrow, exact } => {
+                    total.add(sign * entry.x);
+                    narrow.add(sign * entry.x);
+                    exact.add_product(sign * entry.x, 1);
+                    if this.present == 0 { *narrow = Csum::default(); }
+                }
+                Accumulator::Extreme(queue) => {
+                    let value = left(entry.original);
+                    if entering {
+                        let better = if this.reduction == Reduction::Min { Ordering::Less } else { Ordering::Greater };
+                        while queue.back().is_some_and(|&(_, old)| {
+                            let order = compare(value, old);
+                            order == better || order == Ordering::Equal
+                        }) {
+                            queue.pop_back();
+                        }
+                        queue.push_back((entry.row, value));
+                    } else if queue.front().is_some_and(|&(row, _)| row == entry.row) {
+                        queue.pop_front();
+                    }
+                }
+                Accumulator::Variance { narrow, .. } => {
+                    for (total, term) in narrow.iter_mut().zip(volas_numeric::exact::square_terms(entry.x)) {
+                        total.add(sign * term);
+                    }
+                    if this.present == 0 { *narrow = [Csum::default(); 3]; }
+                }
+                Accumulator::Pair(sums, _) => sums.update((entry.x, entry.y), entering, this.reduction == Reduction::Corr),
+                Accumulator::Power(sums, _) => {
+                    if this.reduction == Reduction::Kurt { sums.update::<true>(entry.x, entering); }
+                    else { sums.update::<false>(entry.x, entering); }
+                }
             }
         }
+        }
+        update(self, entry, entering)
     }
 
     pub(super) fn current(&self) -> Result<Scalar> {
-        let minimum = self.options.min_count.max(match self.reduction {
-            Reduction::Sum => 0,
-            Reduction::Cov { ddof } | Reduction::Var { ddof } | Reduction::Std { ddof } | Reduction::Sem { ddof } => ddof.saturating_add(1),
-            Reduction::Corr => 2,
-            Reduction::Skew => 3,
-            Reduction::Kurt => 4,
-            _ => 1,
-        });
-        if self.present < minimum || (!self.options.skipna && self.gaps != 0) {
-            return Ok(Scalar::NA(self.result_dtype));
-        }
-        if self.nans != 0 {
-            return Ok(self.float(f64::NAN));
-        }
-        if self.positive != 0 || self.negative != 0 {
-            match self.reduction {
-                Reduction::Min | Reduction::Max => {}
-                Reduction::Mean | Reduction::Sum => {
-                    return Ok(self.float(match (self.positive != 0, self.negative != 0) {
-                        (true, false) => f64::INFINITY,
-                        (false, true) => f64::NEG_INFINITY,
-                        _ => f64::NAN,
-                    }));
-                }
-                _ => return Ok(Scalar::F64(f64::NAN)),
+        volas_numeric::fma_dispatch! {
+        #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
+        fn current(this: &SlidingReduction) -> Result<Scalar> {
+            let minimum = this.options.min_count.max(match this.reduction {
+                Reduction::Sum => 0,
+                Reduction::Cov { ddof } | Reduction::Var { ddof } | Reduction::Std { ddof } | Reduction::Sem { ddof } => ddof.saturating_add(1),
+                Reduction::Corr => 2,
+                Reduction::Skew => 3,
+                Reduction::Kurt => 4,
+                _ => 1,
+            });
+            if this.present < minimum || (!this.options.skipna && this.gaps != 0) {
+                return Ok(Scalar::NA(this.result_dtype));
             }
-        }
-        Ok(match &self.accumulator {
-            Accumulator::Integer(sum) => Scalar::I64(i64::try_from(*sum).map_err(|_| volas_core::numeric::overflow(DType::I64, "sliding sum"))?),
-            Accumulator::Sum { total, narrow, exact } => {
-                match self.reduction {
-                    Reduction::Sum if self.result_dtype == DType::F32 => Scalar::F32(0.0 + total.total_f32()),
-                    Reduction::Sum => Scalar::F64(0.0 + total.total()),
-                    Reduction::Mean => {
-                        let mean = if narrow.is_exact() {
-                            narrow.mean(self.present as f64)
-                        } else {
-                            exact.mean([self.present, 1])
-                        };
-                        Scalar::F64(mean)
+            if this.nans != 0 {
+                return Ok(this.float(f64::NAN));
+            }
+            if this.positive != 0 || this.negative != 0 {
+                match this.reduction {
+                    Reduction::Min | Reduction::Max => {}
+                    Reduction::Mean | Reduction::Sum => {
+                        return Ok(this.float(match (this.positive != 0, this.negative != 0) {
+                            (true, false) => f64::INFINITY,
+                            (false, true) => f64::NEG_INFINITY,
+                            _ => f64::NAN,
+                        }));
                     }
-                    _ => unreachable!(),
+                    _ => return Ok(Scalar::F64(f64::NAN)),
                 }
             }
-            Accumulator::Extreme(queue) => queue.front().expect("an eligible window has an extremum").1,
-            Accumulator::Variance { narrow, sum, squares } => Scalar::F64(self.variance(narrow, sum, squares)?),
-            Accumulator::Pair(sums, scratch) => {
-                let statistic = match self.reduction {
-                    Reduction::Cov { ddof } => PairStatistic::Covariance(ddof),
-                    _ => PairStatistic::Correlation,
-                };
-                let value = if self.rows.len() <= super::moments::DIRECT_ROWS {
-                    let DirectScratch { values, normalized } = &mut *scratch.borrow_mut();
-                    values.clear();
-                    values.extend(self.rows.iter().filter(|entry| entry.class == WindowClass::Finite)
-                        .map(|entry| (entry.x, entry.y)));
-                    super::pair::direct_present(values, minimum, statistic, normalized, None)
-                        .map_err(super::operation::spill_error)?
-                } else {
-                    sums.read(statistic)
-                };
-                Scalar::F64(value)
-            }
-            Accumulator::Power(sums, scratch) => {
-                let kurtosis = self.reduction == Reduction::Kurt;
-                let value = if self.rows.len() <= super::moments::DIRECT_ROWS {
-                    let DirectScratch { values, normalized } = &mut *scratch.borrow_mut();
-                    values.clear();
-                    values.extend(self.rows.iter().filter(|entry| entry.class == WindowClass::Finite)
-                        .map(|entry| entry.x));
-                    if kurtosis {
-                        super::moments::direct_present::<true>(values, normalized, minimum, None)
+            Ok(match &this.accumulator {
+                Accumulator::Integer(sum) => Scalar::I64(i64::try_from(*sum).map_err(|_| volas_core::numeric::overflow(DType::I64, "sliding sum"))?),
+                Accumulator::Sum { total, narrow, exact } => {
+                    match this.reduction {
+                        Reduction::Sum if this.result_dtype == DType::F32 => Scalar::F32(0.0 + total.total_f32()),
+                        Reduction::Sum => Scalar::F64(0.0 + total.total()),
+                        Reduction::Mean => {
+                            let mean = if narrow.is_exact() {
+                                narrow.mean(this.present as f64)
+                            } else {
+                                exact.mean([this.present, 1])
+                            };
+                            Scalar::F64(mean)
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                Accumulator::Extreme(queue) => queue.front().expect("an eligible window has an extremum").1,
+                Accumulator::Variance { narrow, recovery } => Scalar::F64(this.variance(narrow, recovery)?),
+                Accumulator::Pair(sums, scratch) => {
+                    let statistic = match this.reduction {
+                        Reduction::Cov { ddof } => PairStatistic::Covariance(ddof),
+                        _ => PairStatistic::Correlation,
+                    };
+                    let value = if this.rows.len() <= super::moments::DIRECT_ROWS {
+                        let DirectScratch { values, normalized } = &mut *scratch.borrow_mut();
+                        values.clear();
+                        values.extend(this.rows.iter().filter(|entry| entry.class == WindowClass::Finite)
+                            .map(|entry| (entry.x, entry.y)));
+                        super::pair::direct_present(values, minimum, statistic, normalized, None)
+                            .map_err(super::operation::spill_error)?
                     } else {
-                        super::moments::direct_present::<false>(values, normalized, minimum, None)
-                    }.map_err(super::operation::spill_error)?
-                } else if kurtosis {
-                    sums.read::<true>()
-                } else {
-                    sums.read::<false>()
-                };
-                Scalar::F64(value)
-            }
-        })
+                        sums.read(statistic)
+                    };
+                    Scalar::F64(value)
+                }
+                Accumulator::Power(sums, scratch) => {
+                    let kurtosis = this.reduction == Reduction::Kurt;
+                    let value = if this.rows.len() <= super::moments::DIRECT_ROWS {
+                        let DirectScratch { values, normalized } = &mut *scratch.borrow_mut();
+                        values.clear();
+                        values.extend(this.rows.iter().filter(|entry| entry.class == WindowClass::Finite)
+                            .map(|entry| entry.x));
+                        if kurtosis {
+                            super::moments::direct_present::<true>(values, normalized, minimum, None)
+                        } else {
+                            super::moments::direct_present::<false>(values, normalized, minimum, None)
+                        }.map_err(super::operation::spill_error)?
+                    } else if kurtosis {
+                        sums.read::<true>()
+                    } else {
+                        sums.read::<false>()
+                    };
+                    Scalar::F64(value)
+                }
+            })
+        }
+        }
+        current(self)
     }
 
-    fn variance(&self, narrow: &[Csum; 3], sum: &WideExpansion<'static>, squares: &WideExpansion<'static>) -> Result<f64> {
-        let ddof = match self.reduction {
-            Reduction::Var { ddof } | Reduction::Std { ddof } | Reduction::Sem { ddof } => ddof,
-            _ => unreachable!(),
-        };
-        let n = self.present;
-        let nf = n as f64;
-        let moment = comoment(nf, narrow[0].words(), narrow[0].words(), &narrow[1..]);
-        let finish = |value: f64| match self.reduction {
-            Reduction::Sem { .. } => (value / nf).sqrt(),
-            Reduction::Std { .. } => value.sqrt(),
-            _ => value,
-        };
-        if narrow.iter().all(Csum::is_exact) && volas_numeric::ieee::trusted(moment) {
-            return Ok(finish(moment / (nf * (n - ddof) as f64)));
+    fn variance(&self, narrow: &[Csum; 3], recovery: &RefCell<VarianceRecovery>) -> Result<f64> {
+        volas_numeric::fma_dispatch! {
+        #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
+        fn variance(this: &SlidingReduction, narrow: &[Csum; 3], recovery: &RefCell<VarianceRecovery>) -> Result<f64> {
+            let ddof = match this.reduction {
+                Reduction::Var { ddof } | Reduction::Std { ddof } | Reduction::Sem { ddof } => ddof,
+                _ => unreachable!(),
+            };
+            let n = this.present;
+            let nf = n as f64;
+            let moment = comoment(nf, narrow[0].words(), narrow[0].words(), &narrow[1..]);
+            let finish = |value: f64| match this.reduction {
+                Reduction::Sem { .. } => (value / nf).sqrt(),
+                Reduction::Std { .. } => value.sqrt(),
+                _ => value,
+            };
+            if narrow.iter().all(Csum::is_exact) && volas_numeric::ieee::trusted(moment) {
+                return Ok(finish(moment / (nf * (n - ddof) as f64)));
+            }
+            let moment = recovery.borrow_mut().read(&this.rows, this.inserted, this.window)?;
+            let (normalize, root) = match this.reduction {
+                Reduction::Var { .. } => (2, false),
+                _ => (1, true),
+            };
+            Ok(variance_from_moment(moment, n, ddof, normalize, &|value, count| {
+                if matches!(this.reduction, Reduction::Sem { .. }) { return (value / count as f64).sqrt(); }
+                if root { value.sqrt() } else { value }
+            }))
         }
-        let moment = if self.rows.len() <= super::moments::DIRECT_ROWS {
-            let len = self.rows.len();
-            let mut recovery = volas_numeric::window::UnanchoredVariance::with_budget(None);
-            recovery.try_advance(len - 1, len, len, &|row| {
-                let entry = &self.rows[row];
-                if entry.class == WindowClass::Finite { entry.x } else { f64::NAN }
-            }).map_err(super::operation::spill_error)?;
-            recovery.try_moment().map_err(super::operation::spill_error)?
-        } else {
-            squares.comoment_wide_bounded(sum, sum, nf)
-        };
-        let (normalize, root) = match self.reduction {
-            Reduction::Var { .. } => (2, false),
-            _ => (1, true),
-        };
-        Ok(variance_from_moment(moment, n, ddof, normalize, &|value, count| {
-            if matches!(self.reduction, Reduction::Sem { .. }) { return (value / count as f64).sqrt(); }
-            if root { value.sqrt() } else { value }
-        }))
+        }
+        variance(self, narrow, recovery)
     }
 
     fn float(&self, value: f64) -> Scalar {

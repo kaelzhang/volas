@@ -168,6 +168,7 @@ macro_rules! candle_column {
         }
     };
     ($entry:ident, $reach:literal, $default:literal) => {
+        #[allow(clippy::too_many_arguments)]
         pub fn $entry(
             o: &Column, h: &Column, l: &Column, c: &Column, pen: f64, origin: usize,
             options: IndicatorOptions, budget: &mut MemoryBudget,

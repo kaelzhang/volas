@@ -50,12 +50,17 @@ mod tests {
         assert_eq!(work, [1, source.len(), 0]);
 
         let ordinary = Column::f64(vec![1.0; 4]);
-        let mixed = Column::f64(vec![f64::from_bits(1), f64::MAX, f64::NAN, -f64::MAX]);
+        let mixed = Column::f64(vec![f64::from_bits(1), f64::MAX, -0.0, -f64::MAX]);
+        let with_nan = Column::f64(vec![f64::from_bits(1), f64::MAX, f64::NAN, -f64::MAX]);
         let (ordinary_bytes, ordinary_work) = measure_window_layout_work(|| request.peak_bytes(&ordinary, None));
         let (mixed_bytes, mixed_work) = measure_window_layout_work(|| request.peak_bytes(&mixed, None));
-        assert_eq!(ordinary_bytes.unwrap(), mixed_bytes.unwrap());
+        let ordinary_bytes = ordinary_bytes.unwrap();
+        assert_eq!(ordinary_bytes, mixed_bytes.unwrap());
         assert_eq!(ordinary_work, [1, 0, 0]);
         assert_eq!(mixed_work, ordinary_work);
+        let (nan_bytes, nan_work) = measure_window_layout_work(|| request.peak_bytes(&with_nan, None));
+        assert!(nan_bytes.unwrap() > ordinary_bytes);
+        assert_eq!(nan_work, ordinary_work);
     }
 
     thread_local! {

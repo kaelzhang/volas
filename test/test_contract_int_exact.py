@@ -33,8 +33,8 @@ def test_int_compare_is_exact():
     assert (s > float(T)).to_list() == [True]
     assert (_s([float(T)]) < s).to_list() == [True]
     assert (_s([2]) < 2.5).to_list() == [True]
-    assert (_s([1, None]) == _s([1.0, float("nan")])).to_list() == [True, False]
-    assert (_s([1, None]) != _s([1, 2])).to_list() == [False, True]
+    assert (_s([1, None]) == _s([1.0, float("nan")])).to_list() == [True, volas.NA]
+    assert (_s([1, None]) != _s([1, 2])).to_list() == [False, volas.NA]
     assert (_s(np.array([3], dtype=np.int32)) == _s([True])).to_list() == [False]
 
 
@@ -61,7 +61,7 @@ def test_frame_nlargest_nsmallest_are_exact():
     df = volas.DataFrame({"a": [T, B, None]})
     assert df.nlargest(1, "a")["a"].to_list() == [B]
     assert df.nsmallest(1, "a")["a"].to_list() == [T]
-    assert df.nlargest(5, "a")["a"].to_list() == [B, T, volas.NA]
+    assert df.nlargest(5, "a")["a"].to_list() == [B, T]
 
 
 # --- exact reductions --------------------------------------------------------
@@ -95,10 +95,11 @@ def test_fills_keep_large_integers_exact():
     assert s.where(m, B).to_list() == [1, B]
     assert s.mask(m, B).to_list() == [B, volas.NA]
     with pytest.raises(TypeError, match="not exactly representable"):
-        _s([1.0, float("nan")]).fillna(B)  # into float64: inexact raises
+        _s([1.0, None]).fillna(B)  # into float64: inexact raises
     with pytest.raises(TypeError, match="not exactly representable"):
         _s([B, None]).fillna(0.5)  # promoting the int column to float64 is inexact
-    assert _s([1.0, float("nan")]).fillna(2**60).to_list() == [1.0, 2.0**60]
+    assert _s([1.0, None]).fillna(2**60).to_list() == [1.0, 2.0**60]
+    assert _s([1.0, float("nan")]).fillna(B).isnan().to_list() == [False, True]
     df = volas.DataFrame({"a": [1, None]})
     assert df.fillna(B)["a"].to_list() == [1, B]
 

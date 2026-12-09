@@ -98,9 +98,9 @@ def test_narrow_epoch_ingestion_preserves_units_and_rounds_to_ns(dtype, value, u
 @pytest.mark.parametrize("dtype", ["int32", "float32"])
 def test_narrow_epoch_astype_is_rejected_for_series_and_frames(dtype):
     frame = volas.DataFrame({"t": np.array([1], dtype=dtype)})
-    with pytest.raises(TypeError, match="need int64 / float64"):
+    with pytest.raises(TypeError, match=r"need int64\)"):
         frame["t"].astype("datetime64[s]")
-    with pytest.raises(TypeError, match="need int64 / float64"):
+    with pytest.raises(TypeError, match=r"need int64\)"):
         frame.astype({"t": "datetime64[s]"})
 
 
@@ -109,8 +109,13 @@ def test_narrow_epoch_astype_is_rejected_for_series_and_frames(dtype):
     np.array([np.nan], dtype="float32"),
 ])
 def test_a_missing_narrow_epoch_is_nat(values):
-    assert volas.to_datetime(values, unit="s").isna().to_list() == [True]
-    assert volas.to_datetime(volas.DataFrame({"t": values})["t"], unit="s").isna().to_list() == [True]
+    for source in (values, volas.DataFrame({"t": values})["t"]):
+        if values.dtype.kind == "f":
+            with pytest.raises(ValueError, match="NaN is not a finite epoch"):
+                volas.to_datetime(source, unit="s")
+        result = volas.to_datetime(source, unit="s", errors="coerce")
+        assert result.isna().to_list() == [True]
+        assert result.to_list() == [volas.NA]
 
 
 def test_a_present_float32_epoch_outside_the_nanosecond_range_overflows():

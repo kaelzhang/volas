@@ -52,8 +52,8 @@ fn replay_preserves_the_error_when_reserving_a_missing_tail() {
 
 #[test]
 fn mavp_initial_state_preserves_a_failed_kernel_reservation() {
-    // The three-row moving average fits. Give its output reservation a size
-    // distinct from either the operand metadata or the selected-period bank.
+    // Initial capture reserves a framed checkpoint and the selected-period
+    // bank. Use the current framed width to fail the checkpoint reservation.
     let rows = 37;
     let frame = DataFrame::new(
         vec!["close".into(), "periods".into()],
@@ -62,9 +62,9 @@ fn mavp_initial_state_preserves_a_failed_kernel_reservation() {
     ).unwrap();
     let expression = "mavp:2,3,1@close,periods";
     let node = bind_frame(&parse(expression).unwrap(), &|name| frame.has_column(name), expression).unwrap();
-    assert!(initial_state(&frame, &node, rows, Default::default()).unwrap().is_some());
+    let state = initial_state(&frame, &node, rows, Default::default()).unwrap().expect("initial MAVP state");
 
-    REJECT_BYTES.set(rows * size_of::<f64>());
+    REJECT_BYTES.set(state.len() * size_of::<f64>());
     let result = initial_state(&frame, &node, rows, Default::default());
     assert_eq!(REJECT_BYTES.replace(0), 0, "the reservation must reach the allocator");
     assert!(matches!(result, Err(VolasError::Memory(_))), "{result:?}");

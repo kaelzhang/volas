@@ -11,7 +11,17 @@ fn cmf_witness_admits_original_inputs_even_when_the_range_has_no_flow() {
             let out = ind::cmf(&high, &low, &close, &volume, 2, 0);
             assert!(out[0].is_nan());
             assert_eq!(out[1], 0.0);
-            assert!(out[2].is_nan() && out[3].is_nan());
+            let expected = if bad.is_nan() {
+                f64::NAN
+            } else {
+                let flow = if high[2] > low[2] {
+                    ((close[2] - low[2]) - (high[2] - close[2])) / (high[2] - low[2]) * volume[2]
+                } else { 0.0 };
+                (0.0 + flow) / (10.0 + volume[2])
+            };
+            for &value in &out[2..4] {
+                assert!(value.to_bits() == expected.to_bits() || value.is_nan() && expected.is_nan());
+            }
             assert_eq!(out[4], 0.0);
             assert_eq!(out[5], 0.0);
             let pass = volas_compute::pass::KernelPass::run(|s| volas_core::Column::f64(ind::cmf_pass(
@@ -53,7 +63,24 @@ fn mfi_missing_moving_inputs_expire_at_the_original_read_window() {
             let [high, low, close, volume] = inputs;
             let out = ind::mfi(&high, &low, &close, &volume, 2, 0);
             let recovered = if column == 3 { 4 } else { 5 };
-            assert!(out[..recovered].iter().all(|v| v.is_nan()));
+            if bad.is_nan() {
+                assert!(out[..recovered].iter().all(|v| v.is_nan()));
+            } else {
+                assert!(out[..2].iter().all(|v| v.is_nan()));
+                let typical = |i| (high[i] + low[i] + close[i]) / 3.0;
+                for (row, &actual) in out.iter().enumerate().take(recovered).skip(2) {
+                    let (mut pos, mut neg) = (0.0, 0.0);
+                    for (i, &volume) in volume.iter().enumerate().take(row + 1).skip(row - 1) {
+                        let current = typical(i);
+                        let previous = typical(i - 1);
+                        if current > previous { pos += current * volume; }
+                        else if current < previous { neg += current * volume; }
+                    }
+                    let expected = if pos + neg == 0.0 { 0.0 } else { 100.0 * pos / (pos + neg) };
+                    assert!(actual.to_bits() == expected.to_bits() || actual.is_nan() && expected.is_nan(),
+                        "input {column}, row {row}, infinity {bad}: {actual} vs {expected}");
+                }
+            }
             assert!(out[recovered..].iter().all(|v| v.to_bits() == 100.0_f64.to_bits()));
         }
         let prices = [1.0, 2.0, 3.0, 4.0];
@@ -105,7 +132,9 @@ fn price_admission_forms_finite_overflow_in_range_and_keeps_signed_zero() {
     }
     let x = [f64::INFINITY, f64::NAN, f64::NEG_INFINITY, 1.0];
     for out in [ind::avgprice(&x, &x, &x, &x), ind::medprice(&x, &x), ind::typprice(&x, &x, &x), ind::wclprice(&x, &x, &x)] {
-        assert!(out[..3].iter().all(|v| v.is_nan()));
+        assert_eq!(out[0], f64::INFINITY);
+        assert!(out[1].is_nan());
+        assert_eq!(out[2], f64::NEG_INFINITY);
         assert_eq!(out[3], 1.0);
     }
 }
@@ -123,7 +152,8 @@ fn tr_fused_admission_does_not_hide_a_missing_prior_close() {
         let close = [0.0, missing, 0.0, 0.0];
         let out = ind::tr(&high, &low, &close);
         assert_eq!(out[1], f64::INFINITY);
-        assert!(out[2].is_nan());
+        if missing.is_nan() { assert!(out[2].is_nan()); }
+        else { assert_eq!(out[2], f64::INFINITY); }
         assert_eq!(out[3], 3.0);
     }
 }
@@ -136,14 +166,17 @@ fn mfi_unknown_admission_cannot_hide_a_nonfinite_flat_flow() {
         volume[4] = missing;
         let out = ind::mfi_pass_with(&price, &price, &price, &volume, 2, 0, None, &mut ());
         for (row, value) in out.into_iter().enumerate() {
-            if row < 2 || row == 4 || row == 5 {
+            if row < 2 || missing.is_nan() && (row == 4 || row == 5) {
                 assert!(value.is_nan(), "row {row}, volume {missing}");
             } else {
                 assert_eq!(value, 0.0, "row {row}, volume {missing}");
             }
         }
         let prices = [missing; 8];
-        assert!(ind::mfi(&prices, &prices, &prices, &price, 2, 0).iter().all(|v| v.is_nan()));
+        let out = ind::mfi(&prices, &prices, &prices, &price, 2, 0);
+        assert!(out[..2].iter().all(|v| v.is_nan()));
+        if missing.is_nan() { assert!(out[2..].iter().all(|v| v.is_nan())); }
+        else { assert_eq!(&out[2..], &[0.0; 6]); }
     }
 }
 
@@ -233,7 +266,7 @@ fn generated_stochastic_infinity_declines_the_fused_sum_and_recovers_at_the_stag
     assert!(ind::stoch_d_default_sma(&h, &l, &c, false).is_none());
     let stage = ind::MaStage::new(3, 0).unwrap();
     let d = stage.pass(&k, 0, &mut ()).unwrap();
-    assert!(d[6..9].iter().all(|x| x.is_nan()));
+    assert_eq!(&d[6..9], &[f64::INFINITY; 3]);
     assert!(d[9..].iter().all(|&x| x.to_bits() == 50.0f64.to_bits()));
 }
 
@@ -249,7 +282,8 @@ fn emv_preserves_generated_midpoint_infinity_and_recovers() {
     assert_eq!(out[3].to_bits(), 0.0f64.to_bits());
     let external = [2.0, f64::INFINITY, 2.0, 2.0];
     let out = ind::emv(&external, &low, &volume, 1, 0);
-    assert!(out[..3].iter().all(|x| x.is_nan()));
+    assert!(out[0].is_nan());
+    assert_eq!(&out[1..3], &[f64::INFINITY, f64::NEG_INFINITY]);
     assert_eq!(out[3].to_bits(), 0.0f64.to_bits());
 }
 
@@ -267,7 +301,14 @@ fn admitted_momentum_entries_keep_zero_bases_and_finite_input_overflow() {
 
 #[test]
 fn psy_raw_entry_recovers_after_both_missing_comparisons_leave() {
-    let close = [0.0, 1.0, 2.0, f64::INFINITY, 3.0, 4.0, 5.0];
+    let mut close = [0.0, 1.0, 2.0, f64::INFINITY, 3.0, 4.0, 5.0];
+    let out = ind::psy(&close, 2, 0);
+    assert!(out[..2].iter().all(|x| x.is_nan()));
+    assert_eq!(out[2], 100.0);
+    assert_eq!(&out[3..6], &[100.0, 50.0, 50.0]);
+    assert_eq!(out[6], 100.0);
+
+    close[3] = f64::NAN;
     let out = ind::psy(&close, 2, 0);
     assert!(out[..2].iter().all(|x| x.is_nan()));
     assert_eq!(out[2], 100.0);
@@ -373,11 +414,29 @@ fn mike_specialized_lines_keep_read_sets_and_ieee_order() {
                 let got = ind::mike(&h, &l, &c, 2, line);
                 assert!(got[0].is_nan());
                 assert_eq!(got[1], expected[k][0]);
-                if field == 2 && (k == 2 || k == 5) { assert_eq!(got[2], expected[k][1]); }
-                else { assert!(got[2].is_nan()); }
-                if field == 2 || (field == 0 && k == 0) || (field == 1 && k == 3) {
-                    assert_eq!(got[3], expected[k][2]);
-                } else { assert!(got[3].is_nan()); }
+                if bad.is_nan() {
+                    if field == 2 && (k == 2 || k == 5) { assert_eq!(got[2], expected[k][1]); }
+                    else { assert!(got[2].is_nan()); }
+                    if field == 2 || (field == 0 && k == 0) || (field == 1 && k == 3) {
+                        assert_eq!(got[3], expected[k][2]);
+                    } else { assert!(got[3].is_nan()); }
+                } else {
+                    for row in [2, 3] {
+                        let hh = h[row - 1].max(h[row]);
+                        let ll = l[row - 1].min(l[row]);
+                        let [a, b, c] = [h[row], l[row], c[row]];
+                        let expected = match line {
+                            ind::MikeLine::WeakR => (2.0 * a + 2.0 * b + 2.0 * c - 3.0 * ll) / 3.0,
+                            ind::MikeLine::MidR => (a + b + c + 3.0 * hh - 3.0 * ll) / 3.0,
+                            ind::MikeLine::StrongR => 2.0 * hh - ll,
+                            ind::MikeLine::WeakS => (2.0 * a + 2.0 * b + 2.0 * c - 3.0 * hh) / 3.0,
+                            ind::MikeLine::MidS => (a + b + c - 3.0 * hh + 3.0 * ll) / 3.0,
+                            ind::MikeLine::StrongS => 2.0 * ll - hh,
+                        };
+                        assert!(got[row].to_bits() == expected.to_bits() || got[row].is_nan() && expected.is_nan(),
+                            "line {k}, input {field}, row {row}, infinity {bad}: {} vs {expected}", got[row]);
+                    }
+                }
             }
         }
     }

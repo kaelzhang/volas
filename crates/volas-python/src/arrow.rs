@@ -77,30 +77,23 @@ pub(crate) fn column_c_array<'py>(
         // the check only reads it.
         unsafe { check_column_request(requested_schema(requested)?, col.dtype()) }.map_err(arrow_err)?;
     }
-    let (array, schema) = column_to_c_data(col).map_err(arrow_err)?;
-    let schema_cap = PyCapsule::new_with_value(py, schema, SCHEMA_NAME)?;
-    let array_cap = PyCapsule::new_with_value(py, array, ARRAY_NAME)?;
+    let (schema_cap, array_cap) = column_c_capsules(py, col)?;
     PyTuple::new(py, [schema_cap.into_any(), array_cap.into_any()])
 }
 
-#[pyclass(frozen)]
-struct ArrowColumn {
-    column: Column,
-}
-
-#[pymethods]
-impl ArrowColumn {
-    #[pyo3(signature = (requested_schema = None))]
-    fn __arrow_c_array__<'py>(
-        &self, py: Python<'py>, requested_schema: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, PyTuple>> {
-        column_c_array(py, &self.column, requested_schema)
-    }
+fn column_c_capsules<'py>(
+    py: Python<'py>, col: &Column,
+) -> PyResult<(Bound<'py, PyCapsule>, Bound<'py, PyCapsule>)> {
+    let (array, schema) = column_to_c_data(col).map_err(arrow_err)?;
+    let schema_cap = PyCapsule::new_with_value(py, schema, SCHEMA_NAME)?;
+    let array_cap = PyCapsule::new_with_value(py, array, ARRAY_NAME)?;
+    Ok((schema_cap, array_cap))
 }
 
 pub(crate) fn column_to_pyarrow<'py>(py: Python<'py>, column: &Column) -> PyResult<Bound<'py, PyAny>> {
-    let source = Bound::new(py, ArrowColumn { column: column.clone() })?;
-    py.import("pyarrow")?.call_method1("array", (source,))
+    let array = py.import(pyo3::intern!(py, "pyarrow"))?.getattr(pyo3::intern!(py, "Array"))?;
+    let (schema_cap, array_cap) = column_c_capsules(py, column)?;
+    array.call_method1(pyo3::intern!(py, "_import_from_c_capsule"), (schema_cap, array_cap))
 }
 
 /// Build a `Column` from any object exposing the `__arrow_c_array__` protocol

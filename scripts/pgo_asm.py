@@ -48,6 +48,30 @@ def _unique_callsite(text, callee):
     return hits[0] if len(hits) == 1 else None
 
 
+def _execute_callsite(text):
+    if _forwarding_wrapper_call(text, "execute", "execute_with_resident") is None:
+        return None
+    match = re.search(
+        r"^pub fn execute_with_resident\b[^{}]*\{([^{}]*)\}", text, re.MULTILINE
+    )
+    if match is None:
+        return None
+    body = match[1].strip().splitlines()
+    if len(body) != 2 or not re.fullmatch(
+        r"let node = crate::bind::bind_for_execution\(df, node\)\?;", body[0].strip()
+    ):
+        return None
+    statement = body[1].strip()
+    if statement != "execute_node(df, &node, options, resident)":
+        return None
+    line = text.count("\n", 0, match.start(1) + match[1].index(statement)) + 1
+    return line, statement
+
+
+def _exact_symbol(symbol, path):
+    return re.fullmatch(r"_?" + re.escape(path) + r"(?:::h[0-9a-f]{16})?", symbol)
+
+
 def inline_carriers(source, functions):
     """Locate source-reviewed containers, never count an absent body as zero.
 
@@ -56,41 +80,49 @@ def inline_carriers(source, functions):
     count is not an isolated count for the missing inventory function.
     Source provenance is checked by the entry point before using mappings.
     """
-    mappings = {
-        "fold_forming_row": (
-            "crates/volas-core/src/dataframe/fold_input.rs",
-            _unique_callsite,
-            ("fold_forming_row",),
-            (
-                "volas_rs::frame_tf::_$LT$impl$u20$volas_rs..frame..PyDataFrame$GT$::fold_bars",
-                "volas_rs::frame_tf::<impl volas_rs::frame::PyDataFrame>::fold_bars",
-            ),
-            "source-callsite-container",
-        ),
-        "execute": (
-            "crates/volas-directive/src/exec.rs",
-            _forwarding_wrapper_call,
-            ("execute", "execute_node"),
-            ("volas_directive::exec::execute_node",),
-            "forwarding-wrapper-target",
-        ),
-    }
-    evidence = {}
-    for name, (path, locate, locate_args, symbols, kind) in mappings.items():
-        location = locate((source / path).read_text(), *locate_args)
-        # LLVM can retain legacy Rust escapes and a Mach-O leading underscore.
-        # Only these exact display forms and an optional Rust hash are admitted.
-        pattern = r"_?(?:" + "|".join(re.escape(s) for s in symbols) + r")(?:::h[0-9a-f]{16})?"
-        hits = [symbol for symbol in functions if re.fullmatch(pattern, symbol)]
-        if location and hits:
-            line, statement = location
-            evidence[name] = {
-                "kind": kind,
-                "source": {"path": path, "line": line, "statement": statement},
-                "containers": hits,
-                "isolated_instruction_count": None,
+    path = "crates/volas-directive/src/exec.rs"
+    location = _execute_callsite((source / path).read_text())
+    hits = [s for s in functions if _exact_symbol(s, "volas_directive::exec::execute_node")]
+    if not location or not hits:
+        return {}
+    line, statement = location
+    return {"execute": {
+        "kind": "forwarding-wrapper-target",
+        "source": {"path": path, "line": line, "statement": statement},
+        "containers": hits,
+        "isolated_instruction_count": None,
+    }}
+
+
+FORMING_PATHS = {
+    "CheckpointFold::candidate": "volas_core::dataframe::fold_input::bound::CheckpointFold::candidate",
+    "BucketReplay::replay_bucket_columns": "volas_core::dataframe::admit::BucketReplay::replay_bucket_columns",
+    "PreparedCheckpoint::land_forming": "volas_core::dataframe::fold_input::bound::PreparedCheckpoint::land_forming",
+}
+
+
+def inventory_functions(name, functions, crate=None):
+    if name in FORMING_PATHS:
+        path = FORMING_PATHS[name]
+        hits = {s: f for s, f in functions.items() if _exact_symbol(s, path)}
+        if name == "CheckpointFold::candidate":
+            # A second specialization can serve a different fold entry. Resolve
+            # the call from land_forming as in the per-crate assembly gate.
+            calls = {
+                int(target[1], 16)
+                for s, f in functions.items()
+                if _exact_symbol(s, FORMING_PATHS["PreparedCheckpoint::land_forming"])
+                for instruction in f["instructions"]
+                if is_call(instruction["text"]) and (target := target_operand(instruction["text"]))
             }
-    return evidence
+            hits = {s: f for s, f in hits.items() if f["address"] in calls}
+            if len(hits) != 1:
+                return {}
+        return hits
+    if (crate, name) == ("volas-directive", "execute"):
+        return {s: f for s, f in functions.items() if _exact_symbol(s, "volas_directive::exec::execute")}
+    pattern = re.compile(r"::" + re.escape(name) + r"(?:\(|::|$)")
+    return {s: f for s, f in functions.items() if pattern.search(s)}
 
 
 def inventory_complete(functions, missing):
@@ -142,7 +174,7 @@ def main():
     functions = parse(text)
     references = References(text, functions)
     inventory = [
-        line.split("|")[1]
+        line.split("|", 2)[:2]
         for line in Path(__file__)
         .with_name("hot_asm_inventory.txt")
         .read_text()
@@ -151,12 +183,8 @@ def main():
     ]
     carriers = inline_carriers(args.source, functions) if args.source else {}
     selected, missing, standalone_missing, inline_sites = {}, [], [], {}
-    for name in inventory:
-        hits = {
-            s: f
-            for s, f in functions.items()
-            if re.search(r"::" + name + r"(?:\(|::|$)", s)
-        }
+    for crate, name in inventory:
+        hits = inventory_functions(name, functions, crate)
         if not hits:
             standalone_missing.append(name)
             if name in carriers:

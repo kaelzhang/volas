@@ -4,6 +4,9 @@ mod matrix;
 use volas_core::{Column, DataFrame};
 use volas_directive::{parse, exec::{execute, execute_with_states, execute_resume}, lookback::lookback};
 
+#[path = "support/checkpoints.rs"]
+mod checkpoints;
+
 fn frame(n: usize) -> DataFrame {
     let names = ["open", "high", "low", "close", "volume", "periods"];
     let cols = names.iter().enumerate().map(|(k, _)| Column::f64((0..n).map(|i| if k == 5 { 3.0 } else { 100.0 + ((i * 7) % 13) as f64 + k as f64 }).collect())).collect();
@@ -37,7 +40,8 @@ fn every_command_publishes_safe_short_history_states() {
             assert!(same(&got.to_f64_vec().unwrap(), &execute(&head, &node, Default::default()).unwrap().to_f64_vec().unwrap()), "{text} n={n}");
             if let Some(state) = after {
                 let next = frame(n + 1);
-                if let Some((tail, _)) = execute_resume(&next, &node, &state, n, n+1, 0).unwrap() {
+                let point = checkpoints::raw_state(&next, &node, 0, n, &state);
+                if let Some((tail, _)) = execute_resume(&next, &node, &point, n..n+1, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap() {
                     assert!(same(&tail.to_f64_vec().unwrap(), &execute(&next, &node, Default::default()).unwrap().to_f64_vec().unwrap()[n..]), "{text} n={n}");
                 }
             }
@@ -49,6 +53,9 @@ fn every_command_publishes_safe_short_history_states() {
 fn a_single_row_chain_publishes_no_state_before_its_first_row() {
     let node = parse("ema:3@(ema:2)").unwrap();
     let (_, after, before) = execute_with_states(&frame(1), &node, Default::default()).unwrap();
-    assert!(volas_directive::exec::admits_state(&node, &after.unwrap()));
+    let data = frame(1);
+    let point = checkpoints::raw_state(&data, &node, 0, 1, &after.unwrap());
+    assert!(volas_directive::exec::validate_checkpoint_record(&node, &point.binding().key,
+        Default::default(), 0, &point).is_ok());
     assert!(before.is_none(), "published an empty chain cursor: {before:?}");
 }

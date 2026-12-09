@@ -3,6 +3,7 @@
 mod alloc;
 pub(crate) mod state;
 pub use state::{StateCredit, StateWorkspace};
+pub(crate) use state::try_box;
 mod budget;
 mod plan;
 
@@ -148,7 +149,9 @@ pub fn grow_vec_with_base<T>(
     storage: &'static str,
 ) -> Result<()> {
     let target = next_hash_target(vec.len(), vec.capacity(), total);
-    let bytes = (target as u128).saturating_mul(std::mem::size_of::<T>() as u128);
+    // A realloc that moves the vector may keep the old allocation until its copy finishes.
+    let elements = vec.capacity() as u128 + target as u128;
+    let bytes = elements.saturating_mul(std::mem::size_of::<T>() as u128);
     budget.check_transient(target, base_bytes.saturating_add(bytes), storage)?;
     let additional = target.saturating_sub(vec.len());
     reserve_row_storage(target, storage, |_| vec.try_reserve_exact(additional))

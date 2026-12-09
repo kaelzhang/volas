@@ -31,7 +31,7 @@ def test_ewm_moments_recover_after_an_unrepresentable_row(kind, adjust, ignore_n
     normalized = np.r_[0., 1., np.nan, np.zeros(160)]
 
     def compute(values):
-        series = DataFrame({"x": values})["x"]
+        series = DataFrame({"x": values}, nan_to_na=True)["x"]
         ewm = series.ewm(alpha=.99, adjust=adjust, ignore_na=ignore_na)
         return (ewm.cov(series, bias=True) if kind == "cov" else ewm.var(bias=True)).to_numpy()
 

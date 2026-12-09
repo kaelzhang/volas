@@ -242,35 +242,49 @@ def test_fill_into_matches_to_numpy():
     wf = _windowed(data, 10, window=5, max_lookback=3)
     _feed(wf, data, 10, 60)
     cols = ['open', 'high', 'low', 'close', 'volume']
-    for dt in (np.float32, np.float64):
-        out = np.empty((5, len(cols)), dtype=dt)
-        wf.fill_into(out, columns=cols)
-        ref = wf[cols].to_numpy(dtype=dt.__name__)
-        assert same_exact(out, ref)
+    out64 = np.empty((5, len(cols)), dtype=np.float64)
+    wf.fill_into(out64, columns=cols)
+    assert same_exact(out64, wf[cols].to_numpy(dtype='float64'))
+    out32 = np.full((5, len(cols)), -1, dtype=np.float32)
+    with pytest.raises(OverflowError, match='not exactly representable'):
+        wf.fill_into(out32, columns=cols)
+    np.testing.assert_array_equal(out32, -1)
+    data32 = {name: values.astype(np.float32) for name, values in data.items()}
+    wf32 = _windowed(data32, 10, window=5, max_lookback=3)
+    _feed(wf32, data32, 10, 60)
+    wf32.fill_into(out32, columns=cols)
+    assert same_exact(out32, wf32[cols].to_numpy(dtype='float32'))
 
 
 def test_fill_into_default_columns():
     data = _ohlcv(60)
     wf = _windowed(data, 10, window=5, max_lookback=3)
     _feed(wf, data, 10, 60)
-    out = np.empty((5, 5), dtype=np.float32)
-    wf.fill_into(out)
-    assert np.allclose(out, wf.to_numpy(dtype='float32'))
+    out = np.full((5, 5), -1, dtype=np.float32)
+    with pytest.raises(OverflowError, match='not exactly representable'):
+        wf.fill_into(out)
+    np.testing.assert_array_equal(out, -1)
+    data32 = {name: values.astype(np.float32) for name, values in data.items()}
+    wf32 = _windowed(data32, 10, window=5, max_lookback=3)
+    _feed(wf32, data32, 10, 60)
+    wf32.fill_into(out)
+    assert np.allclose(out, wf32.to_numpy(dtype='float32'))
 
 
-def test_fill_into_reuses_buffer_across_appends():
+@pytest.mark.parametrize('dtype', [np.float32, np.float64])
+def test_fill_into_reuses_buffer_across_appends(dtype):
     # The live loop: one preallocated buffer, refilled each round (zero per-bar alloc).
-    data = _ohlcv(200, seed=2)
+    data = {name: values.astype(dtype) for name, values in _ohlcv(200, seed=2).items()}
     cols = ['close', 'high']
     wf = _windowed(data, 30, window=30, max_lookback=['atr:14'])
-    out = np.empty((30, len(cols)), dtype=np.float32)
+    out = np.empty((30, len(cols)), dtype=dtype)
     for k in range(30, 200):
         one = DataFrame({c: [data[c][k]] for c in data}, index=np.array([_ts(1, start=k)[0]]))
         wf.append(one)
         _ = wf['atr:14']
         wf.fill_into(out, columns=cols)
     full = _full(data, 200)
-    assert np.allclose(out[:, 0], full['close'].to_numpy()[-30:].astype(np.float32))
+    assert np.allclose(out[:, 0], full['close'].to_numpy()[-30:].astype(dtype))
 
 
 def test_fill_into_shape_mismatch_raises():
@@ -285,7 +299,7 @@ def test_fill_into_shape_mismatch_raises():
 def test_fill_into_string_column_rejected(dtype):
     df = DataFrame({'a': [1.0, 2.0], 's': ['x', 'y']}, window=2, max_lookback=0)
     out = np.full((2, 2), -1, dtype=dtype)
-    with pytest.raises(ValueError, match="string column"):
+    with pytest.raises(TypeError, match="string column"):
         df.fill_into(out)
     assert np.all(out == -1)
 
@@ -343,13 +357,19 @@ def test_fill_into_native_values_match_float64_export(source, dest, bits, missin
     assert df['x'].dtype == dtype
     out = np.full(df.shape, -1, dtype=dest, order='F')[::-1, ::-1]
     if source.endswith('-outside-domain'):
-        with pytest.raises(TypeError, match='column "x".*outside the float64-exact range'):
+        with pytest.raises(OverflowError, match='not exactly representable in the floating dtype'):
             df.fill_into(out)
         np.testing.assert_array_equal(out, -1)
         return
 
-    # Compare the float32 narrowing bit for bit to the allocated float64 export.
-    expected = df.to_numpy(dtype='float64').astype(dest)
+    # The explicit floating destination must represent every present value exactly.
+    wide = df.to_numpy(dtype='float64')
+    expected = wide.astype(dest)
+    if not np.array_equal(wide, expected.astype(np.float64), equal_nan=True):
+        with pytest.raises(OverflowError, match='not exactly representable'):
+            df.fill_into(out)
+        np.testing.assert_array_equal(out, -1)
+        return
     df.fill_into(out)
     np.testing.assert_array_equal(out.view(bits), expected.view(bits))
 
@@ -366,7 +386,7 @@ def test_fill_into_keeps_named_order_duplicates_and_atomic_errors(selection):
     before = wide.copy()
     with pytest.raises(KeyError, match='missing'):
         df.fill_into(out, columns=selection(['a', 's', 'missing']))
-    with pytest.raises(ValueError, match='string column'):
+    with pytest.raises(TypeError, match='string column'):
         df.fill_into(out, columns=selection(['a', 'b', 's']))
     np.testing.assert_array_equal(wide, before)
 
@@ -377,7 +397,7 @@ def test_fill_into_preserves_float32_conversion_bits(dest, bits):
     df = DataFrame({'x': values})
     out = np.empty(df.shape, dtype=dest)
     with np.errstate(invalid='ignore'):
-        expected = df.to_numpy(dtype='float64').astype(dest)
+        expected = (values[:, None] if dest == np.float32 else df.to_numpy(dtype='float64'))
     df.fill_into(out)
     np.testing.assert_array_equal(out.view(bits), expected.view(bits))
 

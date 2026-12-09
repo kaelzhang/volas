@@ -705,13 +705,8 @@ impl Index {
         }
     }
 
-    /// Validate `idx` for [`Index::take`] and return the exact [`crate::BufferKind`]
-    /// required to materialize the gathered index labels.
-    pub(crate) fn validate_take(&self, idx: &[usize]) -> Result<BufferKind> {
-        Ok(self.validate_take_layout(idx)?.buffer_kind())
-    }
-
-    fn validate_take_layout(&self, idx: &[usize]) -> Result<IndexTakeLayout<'_>> {
+    /// Validate positions for [`Index::take`] without reading the index labels.
+    pub(crate) fn validate_take(&self, idx: &[usize]) -> Result<()> {
         if idx.iter().any(|&i| i >= self.len()) {
             return Err(VolasError::Shape("index selection position out of bounds".into()));
         }
@@ -738,19 +733,22 @@ impl Index {
                 }
             }
         }
-        Ok(self.take_layout(idx.iter().copied()))
+        Ok(())
     }
 
     /// Price the output for positions already known to satisfy this index's
     /// bounds, uniqueness, and ordering rules.
     pub(crate) fn take_layout(&self, positions: impl ExactSizeIterator<Item = usize>) -> IndexTakeLayout<'_> {
-        let rows = positions.len();
-        let labels = self.kind.labels();
-        let str_payload = match &labels {
-            IndexLabels::Str(values) => positions.map(|i| values.get(i).len() as u128).sum(),
-            _ => 0,
-        };
-        IndexTakeLayout { name: &self.name, rows, labels, str_payload }
+        let mut layout = self.take_layout_for_count(positions.len());
+        if let IndexLabels::Str(values) = &layout.labels {
+            layout.str_payload = positions.map(|i| values.get(i).len() as u128).sum();
+        }
+        layout
+    }
+
+    /// Price the fixed labels or string offsets before reading selected labels.
+    pub(crate) fn take_layout_for_count(&self, rows: usize) -> IndexTakeLayout<'_> {
+        IndexTakeLayout { name: &self.name, rows, labels: self.kind.labels(), str_payload: 0 }
     }
 
     /// Materialize an already-validated [`Self::validate_take`] selection from `admitted`.
@@ -812,9 +810,12 @@ impl Index {
     }
 
     pub(super) fn take_validated(&self, idx: &[usize]) -> Result<Index> {
-        let layout = self.validate_take_layout(idx)?;
+        self.validate_take(idx)?;
         let mut budget = crate::MemoryBudget::host_default();
-        let (plan, slot) = crate::MaterializationPlan::single(self.growth_role(), idx.len(), layout.buffer_kind());
+        let role = self.growth_role();
+        budget.check_transient(idx.len(), self.take_layout_for_count(idx.len()).buffer_kind().bytes(), role)?;
+        let layout = self.take_layout(idx.iter().copied());
+        let (plan, slot) = crate::MaterializationPlan::single(role, idx.len(), layout.buffer_kind());
         let mut admitted = plan.admit(&mut budget)?;
         let out = Self::take_prepriced_admitted(idx, layout, &mut admitted, slot)?;
         admitted.finish();

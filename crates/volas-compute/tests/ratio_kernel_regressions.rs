@@ -11,7 +11,7 @@ fn bop_repairs_overflowing_differences_without_changing_other_rows() {
     let close = [m, 0.0, 2.0, 2.0];
     let got = bop(&open, &high, &low, &close);
     assert_eq!(got[..3], [1.0, 0.0, 1.0]);
-    assert!(got[3].is_nan());
+    assert_eq!(got[3], f64::NEG_INFINITY);
     assert_eq!(bop_value(open[0], high[0], low[0], close[0]), 1.0);
 }
 
@@ -52,10 +52,10 @@ fn squeeze_containment_propagates_nan_widths_with_an_overflowed_atr() {
 #[test]
 fn relative_vigor_pass_captures_the_row_before_its_first_ready_row() {
     let pass = KernelPass::run(|states| {
-        relative_vigor_pass(&[1.0; 4], &[3.0; 4], &[1.0; 4], &[2.0; 4], 1, 0, states)
+        volas_core::Column::f64(relative_vigor_pass(&[1.0; 4], &[3.0; 4], &[1.0; 4], &[2.0; 4], 1, 0, states))
     })
     .expect("both terminal states must be present on the first ready row");
-    assert_eq!(pass.values[3], 0.5);
+    assert_eq!(pass.values.get_f64(3), 0.5);
 }
 
 #[test]
@@ -63,7 +63,7 @@ fn sma_pass_captures_marks_in_the_leading_missing_prefix() {
     let mut data = vec![f64::NAN; 520];
     data.extend([4.0; 40]);
     let pass = KernelPass::run_marked(&[256, 512, 520, 524], |states| {
-        sma_pass(&data, 5, 17, states)
+        volas_core::Column::f64(sma_pass(&data, 5, 17, states))
     })
     .unwrap();
     for end in [256, 512, 520, 524] {

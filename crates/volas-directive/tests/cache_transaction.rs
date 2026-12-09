@@ -2,16 +2,16 @@
 //! row before: a warm step advances it in place, a shared session is copied once,
 //! and a refused copy leaves every frame exactly as it was.
 
+#[path = "support/checkpoints.rs"]
+mod checkpoints;
+
 #[path = "../../volas-core/tests/support/allocation.rs"]
 mod allocation;
 
 use std::sync::Arc;
 
 use volas_core::dataframe::{CachePublication, StateBuffer};
-use volas_core::{Column, DataFrame, VolasError};
-#[path = "../../volas-core/tests/support/publish.rs"]
-mod publish;
-use publish::Publish as _;
+use volas_core::{Column, DataFrame, Scalar, VolasError};
 #[path = "support/session.rs"]
 mod session;
 use session::advance_cached_session;
@@ -25,8 +25,11 @@ fn bars(prices: Vec<f64>) -> DataFrame {
 fn cache(df: &mut DataFrame, name: &str) {
     let node = parse(name).unwrap();
     let (values, state, before, _) = execute_for_live_cache(df, &node, Default::default(), 0).unwrap();
+    let proof = checkpoints::binding(df, &node, df.origin(), df.origin() + df.height());
     df.publish_computed(name, CachePublication::Install {
-        values, directive: Arc::new(()), reach: volas_directive::lookback::reach(&node), states: [state, before], anchors: Vec::new(),
+        values, directive: Arc::new((*node).clone()), reach: volas_directive::lookback::reach(&node),
+        states: [state, before], anchors: Vec::new(), options: Default::default(),
+        binding_key: proof.key.clone(), source_binding: Some(proof),
     }).unwrap();
 }
 
@@ -37,6 +40,14 @@ fn carried(df: &DataFrame) -> String {
 
 fn resident(df: &DataFrame, name: &str) -> u128 {
     df.computed_resume_buffer(name).map_or(0, StateBuffer::allocated_bytes)
+}
+
+fn scalar_bits(value: Scalar) -> Option<u64> {
+    match value {
+        Scalar::NA(volas_core::DType::F64) => None,
+        Scalar::F64(value) => Some(value.to_bits()),
+        other => panic!("expected a nullable F64, got {other:?}"),
+    }
 }
 
 #[test]
@@ -58,9 +69,9 @@ fn a_warm_step_advances_one_session_in_place() {
     // The previous row is the session's record: closes 2..12 leave EMA 10.
     let continuation = df.continuation().unwrap();
     let column = &continuation.computed[0];
-    assert_eq!(column.state.as_ref().unwrap().0, 6);
+    assert_eq!(column.state.as_ref().unwrap().binding.covered.end - 1, 6);
     let previous = volas_directive::exec::initial_state(&df, &node, 6, Default::default()).unwrap().unwrap();
-    assert_eq!(column.state_before_last.as_deref(), Some(previous.as_slice()));
+    assert_eq!(column.state_before_last.as_ref().map(|state| state.words.as_slice()), Some(previous.as_slice()));
 }
 
 /// A chain (an EMA of an RSI) and a state-word line (an RSI) advance through the same
@@ -92,8 +103,8 @@ fn a_chain_advances_one_word_session_in_place() {
         let column = &continuation.computed[0];
         let fresh = |end| volas_directive::exec::initial_state(&close(0..46), &node, end, Default::default()).unwrap().unwrap();
         let bits = |words: &[f64]| words.iter().map(|word| word.to_bits()).collect::<Vec<_>>();
-        assert_eq!(bits(&column.state.as_ref().unwrap().1), bits(&fresh(46)), "{name}");
-        assert_eq!(column.state_before_last.as_deref().map(bits), Some(bits(&fresh(45))), "{name}");
+        assert_eq!(bits(&column.state.as_ref().unwrap().words), bits(&fresh(46)), "{name}");
+        assert_eq!(column.state_before_last.as_ref().map(|state| state.words.as_slice()).map(bits), Some(bits(&fresh(45))), "{name}");
     }
 }
 
@@ -106,7 +117,7 @@ fn a_refreshed_chain_steps_one_word_session_in_place() {
     for name in ["ema:5@(rsi:5)", "rsi:5"] {
         let mut df = close(0..40);
         let node = Arc::new(volas_directive::bind_frame(&parse(name).unwrap(), &|column| column == "close", name).unwrap());
-        PreparedCache::prepare(&df, &node, name, 0).unwrap().publish(&mut df).unwrap();
+        PreparedCache::prepare(&df, &node, name, 0, Default::default()).unwrap().publish(&mut df).unwrap();
         for row in 40..46 {
             df.append(&close(row..row + 1)).unwrap();
             let ((published, result), calls, _) = allocation::measure(|| refresh_cached(&mut df, Some(name), None));
@@ -160,15 +171,17 @@ fn a_declined_replay_publication_keeps_the_cached_column() {
     // EMA(3) over closes 1..8 with a placeholder column of -10, a checkpoint at row 2
     // and a pending boundary at row 1: a replay refused by a zero cap publishes
     // nothing, and the same replay under the host budget writes rows 3..8.
-    use volas_core::{Checkpoint, MemoryBudget};
+    use volas_core::{ MemoryBudget};
     let name = "ema:3";
     let mut df = DataFrame::new(vec!["close".into()], vec![Column::f64((1..=8).map(f64::from).collect())], None).unwrap();
     let node = volas_directive::bind_frame(&parse(name).unwrap(), &|column| df.has_column(column), name).unwrap();
     let state = volas_directive::exec::initial_state(&df, &node, 3, Default::default()).unwrap().unwrap();
-    df.set_computed_column(name, Column::f64(vec![-10.0; 8]), Arc::new(node.clone()), volas_directive::lookback::reach(&node)).unwrap();
-    df.set_computed_states(name, Some(vec![12.0]), Some(vec![11.0])).unwrap();
-    df.set_computed_checkpoint(name, Ok(Checkpoint::with_state(2, state.try_into().unwrap()))).unwrap();
-    df.set_computed_pending(name, Some(Checkpoint::with_state(1, vec![10.0].try_into().unwrap()))).unwrap();
+    let point = checkpoints::raw_state(&df, &node, 0, 3, &state);
+    let pending = checkpoints::raw_state(&df, &node, 0, 2, &[10.0]);
+    checkpoints::install_words(&mut df, name, &node, Column::f64(vec![-10.0; 8]),
+        [Some(vec![12.0].try_into().unwrap()), Some(vec![11.0].try_into().unwrap())], Vec::new());
+    df.set_computed_checkpoint(name, Ok(point)).unwrap();
+    df.set_computed_pending(name, Some(pending)).unwrap();
     let before = carried(&df);
     let mut refused = MemoryBudget::with_cap(Some(0));
     let error = volas_directive::frame_runtime::replay_cached(&mut df, name, &node, (3, 8, 0), Some(4), &mut refused);
@@ -197,9 +210,11 @@ fn an_unseeded_recurrence_keeps_one_live_session() {
         for row in 3..6 {
             closes.push(f64::NAN);
             df.append(&bars(vec![f64::NAN])).unwrap();
-            let (stepped, calls, _) = allocation::measure(|| advance_cached_session(&mut df, None, name, &node, (row, 0)));
-            let expected = volas_directive::execute(&bars(closes.clone()), &node, Default::default()).unwrap().get_f64(row);
-            assert_eq!(stepped.unwrap().map(f64::to_bits), Some(expected.to_bits()), "{name} row {row}");
+            let (stepped, calls, _) = allocation::measure(||
+                volas_directive::frame_runtime::advance_cached(&mut df, name, &node, (row, 0), None));
+            let expected = volas_directive::execute(&bars(closes.clone()), &node, Default::default()).unwrap();
+            let bits = expected.is_valid(row).then(|| expected.get_f64(row).to_bits());
+            assert_eq!(stepped.unwrap().map(scalar_bits), Some(bits), "{name} row {row}");
             assert_eq!(calls, 0, "{name} row {row}: an unseeded step allocates nothing");
             let state = df.computed_resume_buffer(name).unwrap();
             assert!(state.words().is_none(), "{name} row {row}: one live session");
@@ -209,8 +224,8 @@ fn an_unseeded_recurrence_keeps_one_live_session() {
         let column = &continuation.computed[0];
         let fresh = |end| volas_directive::exec::initial_state(&bars(closes.clone()), &node, end, Default::default()).unwrap().unwrap();
         let bits = |words: &[f64]| words.iter().map(|word| word.to_bits()).collect::<Vec<_>>();
-        assert_eq!(bits(&column.state.as_ref().unwrap().1), bits(&fresh(6)), "{name}");
-        assert_eq!(column.state_before_last.as_deref().map(bits), Some(bits(&fresh(5))), "{name}");
+        assert_eq!(bits(&column.state.as_ref().unwrap().words), bits(&fresh(6)), "{name}");
+        assert_eq!(column.state_before_last.as_ref().map(|state| state.words.as_slice()).map(bits), Some(bits(&fresh(5))), "{name}");
     }
 }
 
@@ -224,7 +239,7 @@ fn a_recurrence_keeps_one_live_session_through_its_warm_up() {
     for name in ["ema:5", "atr:5"] {
         let mut df = bars(closes[..3].to_vec());
         let node = Arc::new(volas_directive::bind_frame(&parse(name).unwrap(), &|column| ["high", "low", "close"].contains(&column), name).unwrap());
-        PreparedCache::prepare(&df, &node, name, 0).unwrap().publish(&mut df).unwrap();
+        PreparedCache::prepare(&df, &node, name, 0, Default::default()).unwrap().publish(&mut df).unwrap();
         for row in 3..24 {
             df.append(&bars(vec![closes[row]])).unwrap();
             let ((published, result), calls, _) = allocation::measure(|| refresh_cached(&mut df, Some(name), None));
@@ -253,14 +268,20 @@ fn frozen_recurrence_words_become_one_live_session_at_the_first_step() {
         let rows = closes.len();
         let words = |end| volas_directive::exec::initial_state(&df, &node, end, Default::default()).unwrap().unwrap();
         let (state, before) = (words(rows), words(rows - 1));
-        df.set_computed_states(name, Some(state), Some(before)).unwrap();
+        let values = df.column(name).unwrap().clone();
+        let mut frozen = bars(closes.clone());
+        checkpoints::install_words(&mut frozen, name, &node, values,
+            [Some(state.try_into().unwrap()), Some(before.try_into().unwrap())], Vec::new());
+        df = frozen;
         assert!(df.computed_resume_buffer(name).unwrap().words().is_some(), "{name}: frozen words");
         for row in rows..rows + 2 {
             closes.push(f64::NAN);
             df.append(&bars(vec![f64::NAN])).unwrap();
-            let (stepped, calls, _) = allocation::measure(|| advance_cached_session(&mut df, None, name, &node, (row, 0)));
-            let expected = volas_directive::execute(&bars(closes.clone()), &node, Default::default()).unwrap().get_f64(row);
-            assert_eq!(stepped.unwrap().map(f64::to_bits), Some(expected.to_bits()), "{name} row {row}");
+            let (stepped, calls, _) = allocation::measure(||
+                volas_directive::frame_runtime::advance_cached(&mut df, name, &node, (row, 0), None));
+            let expected = volas_directive::execute(&bars(closes.clone()), &node, Default::default()).unwrap();
+            let bits = expected.is_valid(row).then(|| expected.get_f64(row).to_bits());
+            assert_eq!(stepped.unwrap().map(scalar_bits), Some(bits), "{name} row {row}");
             assert!(df.computed_resume_buffer(name).unwrap().words().is_none(), "{name} row {row}: one live session");
             if row > rows {
                 assert_eq!(calls, 0, "{name} row {row}: the live session steps in place");

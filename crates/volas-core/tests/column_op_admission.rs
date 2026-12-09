@@ -7,7 +7,8 @@ mod allocation;
 use allocation::{measure, measure_peak};
 use volas_core::{
     stats::RankMethod, ArithOp, BinOp, BoolOp, CastTarget, ClipBound, CmpOp, Column, ColumnOp, ColumnOpPlan,
-    ColumnView, DType, DataFrame, MemoryBudget, Operand, Tz, UnaryOp, VolasError, WindowOutputKind,
+    ColumnView, DType, DataFrame, MemoryBudget, NanPolicy, Operand, Reduction, ReductionOptions,
+    Scalar, Tz, UnaryOp, VolasError, WindowOutputKind,
 };
 
 /// 65536 float64 rows (512 KiB) keep every row-sized buffer — a bool mask
@@ -17,7 +18,8 @@ use volas_core::{
 const ROWS: usize = 65536;
 
 fn values() -> Column {
-    Column::f64((0..ROWS).map(|i| if i == 3 { f64::NAN } else { i as f64 * 0.5 - 7.0 }).collect())
+    Column::f64_with((0..ROWS).map(|i| i as f64 * 0.5 - 7.0).collect(),
+        volas_core::Validity::from_valid_iter(ROWS, (0..ROWS).map(|i| i != 3)).unwrap()).unwrap()
 }
 
 fn plan_peak(col: &Column, op: ColumnOp) -> u64 {
@@ -43,7 +45,8 @@ fn within_plan(peak: u64, live: usize) -> bool {
 fn check(name: &str, peak: u64, run: impl Fn(&mut MemoryBudget) -> volas_core::Result<Column>) {
     let mut short = MemoryBudget::with_cap(Some(peak - 1));
     let (refused, _, bytes) = measure(|| run(&mut short));
-    assert!(matches!(refused, Err(VolasError::Memory(ref m)) if m.contains("memory budget")), "{name}: {refused:?}");
+    assert!(matches!(refused, Err(VolasError::Memory(ref m)) if m.contains("memory budget")),
+        "{name}: {:?}", refused.as_ref().map(Column::len));
     assert!(bytes < 1024, "{name}: {bytes} bytes allocated before the refusal");
     let mut exact = MemoryBudget::with_cap(Some(peak));
     let (out, live) = measure_peak(|| run(&mut exact));
@@ -59,7 +62,8 @@ fn every_kind() -> Vec<(&'static str, Column)> {
     vec![
         ("f64", values()),
         ("dense f64", Column::f64((0..ROWS).map(|i| i as f64 * 0.5 + 0.25).collect())),
-        ("f32", Column::f32((0..ROWS).map(|i| if present(i) { i as f32 * 0.5 - 7.0 } else { f32::NAN }).collect())),
+        ("f32", Column::f32_with((0..ROWS).map(|i| i as f32 * 0.5 - 7.0).collect(),
+            volas_core::Validity::from_valid_iter(ROWS, (0..ROWS).map(present)).unwrap()).unwrap()),
         ("dense f32", Column::f32((0..ROWS).map(|i| (i % 1024) as f32 * 0.5 + 0.25).collect())),
         ("i64", Column::i64((0..ROWS as i64).map(|i| i - 2000).collect())),
         ("nonzero i64", Column::i64((0..ROWS as i64).map(|i| i + 1).collect())),
@@ -68,7 +72,7 @@ fn every_kind() -> Vec<(&'static str, Column)> {
         ("nonzero i32", Column::i32((0..ROWS as i32).map(|i| i + 1).collect())),
         ("masked bool", Column::bool_from_options((0..ROWS).map(|i| present(i).then_some(i % 3 == 0)))),
         ("dense bool", Column::bool((0..ROWS).map(|i| i % 3 == 0).collect())),
-        ("datetime", { let values = (0..ROWS as i64).map(|i| if i == 3 { i64::MIN } else { i * 1_000_000_007 }).collect(); let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }),
+        ("datetime", { let values: Vec<_> = (0..ROWS as i64).map(|i| if i == 3 { i64::MIN } else { i * 1_000_000_007 }).collect(); let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }),
         ("dense datetime", Column::datetime((0..ROWS as i64).map(|i| i * 1_000_000_007).collect()).unwrap()),
         ("str", Column::str_from_options((0..ROWS).map(|i| present(i).then(|| format!("cell-{}", i % 97))))),
         ("dense str", Column::str((0..ROWS).map(|i| format!("cell-{}", i % 97)).collect())),
@@ -107,7 +111,7 @@ fn unary_float_operations_admit_their_plan_before_allocating() {
         UnaryOp::Shift { n: 1 },
         UnaryOp::FillDir { forward: true },
         UnaryOp::FillNa { value: 0.0 },
-        UnaryOp::Rank { method: RankMethod::Average, ascending: true, pct: false, na_top: None },
+        UnaryOp::Rank { method: RankMethod::Average, ascending: true, pct: false },
         UnaryOp::NaMask { present: false },
     ];
     let mut empty = MemoryBudget::with_cap(Some(0));
@@ -117,6 +121,103 @@ fn unary_float_operations_admit_their_plan_before_allocating() {
     for op in ops {
         let peak = plan_peak(&col, ColumnOp::Unary(op));
         check(&format!("{op:?}"), peak, |budget| col.unary_in_budget(op, budget));
+    }
+}
+
+#[test]
+fn cumulative_lower_bound_precedes_nan_policy_reads() {
+    let col = Column::f64(vec![1.0, f64::NAN]);
+    let options = ReductionOptions { nan_policy: NanPolicy::Raise, ..ReductionOptions::default() };
+    for (op, unary) in [
+        (Reduction::Sum, UnaryOp::CumSum),
+        (Reduction::Prod, UnaryOp::CumProd),
+        (Reduction::Min, UnaryOp::CumMin),
+        (Reduction::Max, UnaryOp::CumMax),
+    ] {
+        let peak = plan_peak(&col, ColumnOp::Unary(unary));
+        let mut short = MemoryBudget::with_cap(Some(peak));
+        short.charge_persistent(1, 1, "prior result").unwrap();
+        assert!(matches!(col.cumulatively_reduce(op, options, &mut short), Err(VolasError::Memory(_))), "{op:?}");
+        assert_eq!(short.committed(), 1);
+
+        let mut exact = MemoryBudget::with_cap(Some(peak));
+        assert!(matches!(col.cumulatively_reduce(op, options, &mut exact), Err(VolasError::Value(message))
+            if message.contains("contains NaN")), "{op:?}");
+        assert_eq!(exact.committed(), 0);
+    }
+}
+
+#[test]
+fn unary_cumulative_refusal_does_not_scan_unknown_float_facts() {
+    let col = Column::f64(vec![1.0, f64::NAN]);
+    assert_eq!(col.known_has_nan(), None);
+    for op in [UnaryOp::CumSum, UnaryOp::CumProd, UnaryOp::CumMin, UnaryOp::CumMax] {
+        let mut budget = MemoryBudget::with_cap(Some(0));
+        assert!(matches!(col.unary_in_budget(op, &mut budget), Err(VolasError::Memory(_))), "{op:?}");
+        assert_eq!(col.known_has_nan(), None, "{op:?}");
+    }
+}
+
+#[test]
+fn cumulative_omit_admits_the_actual_bitmap_after_the_lower_bound() {
+    let col = Column::f64(vec![2.0, f64::NAN, 3.0]);
+    let options = ReductionOptions { nan_policy: NanPolicy::Omit, ..ReductionOptions::default() };
+    for (op, unary, last) in [
+        (Reduction::Sum, UnaryOp::CumSum, 5.0),
+        (Reduction::Prod, UnaryOp::CumProd, 6.0),
+        (Reduction::Min, UnaryOp::CumMin, 2.0),
+        (Reduction::Max, UnaryOp::CumMax, 3.0),
+    ] {
+        let bitmap = size_of::<u64>() as u64;
+        let peak = plan_peak(&col, ColumnOp::Unary(unary)) + bitmap;
+        let mut short = MemoryBudget::with_cap(Some(peak - 1));
+        assert!(matches!(col.cumulatively_reduce(op, options, &mut short), Err(VolasError::Memory(_))), "{op:?}");
+        assert_eq!(short.committed(), 0);
+
+        let mut exact = MemoryBudget::with_cap(Some(peak));
+        let result = col.cumulatively_reduce(op, options, &mut exact).unwrap();
+        assert_eq!(result.validity_mask(true), [true, false, true]);
+        assert_eq!(result.get_f64(0), 2.0);
+        assert_eq!(result.get_f64(2), last);
+        assert_eq!(exact.committed(), col.len() as u128 * size_of::<f64>() as u128 + u128::from(bitmap));
+    }
+}
+
+#[test]
+fn paired_reduction_only_checks_a_guaranteed_workspace_before_classification() {
+    let left = Column::f64(vec![f64::NAN, 2.0]);
+    let right = Column::f64(vec![1.0, 2.0]);
+    let op = Reduction::Corr;
+    let peak = (left.len() * 2 * size_of::<f64>()) as u64;
+    let raise = ReductionOptions { nan_policy: NanPolicy::Raise, ..ReductionOptions::default() };
+    let mut short = MemoryBudget::with_cap(Some(peak - 1));
+    assert!(matches!(left.reduce(op, Some(&right), raise, &mut short), Err(VolasError::Memory(_))));
+    let mut exact = MemoryBudget::with_cap(Some(peak));
+    assert!(matches!(left.reduce(op, Some(&right), raise, &mut exact), Err(VolasError::Value(_))));
+
+    let mut empty = MemoryBudget::with_cap(Some(0));
+    let propagated = left.reduce(op, Some(&right), ReductionOptions::default(), &mut empty);
+    assert!(matches!(propagated, Ok(Scalar::F64(value)) if value.is_nan()));
+    let omit = ReductionOptions { nan_policy: NanPolicy::Omit, ..ReductionOptions::default() };
+    assert_eq!(left.reduce(op, Some(&right), omit, &mut empty), Ok(Scalar::NA(DType::F64)));
+    assert_eq!(empty.committed(), 0);
+}
+
+#[test]
+fn float_transforms_admit_before_checking_integer_precision() {
+    let col = Column::i64(vec![(1 << 53) + 1]);
+    for run in [
+        Column::interpolate as fn(&Column, &mut MemoryBudget) -> volas_core::Result<Column>,
+        |col, budget| col.math_transform(f64::abs, budget),
+    ] {
+        let mut short = MemoryBudget::with_cap(Some(7));
+        assert!(matches!(run(&col, &mut short), Err(VolasError::Memory(_))));
+        assert_eq!(short.committed(), 0);
+
+        let mut exact = MemoryBudget::with_cap(Some(8));
+        assert!(matches!(run(&col, &mut exact), Err(VolasError::Overflow(message))
+            if message.contains("outside the float64-exact range")));
+        assert_eq!(exact.committed(), 0);
     }
 }
 
@@ -136,7 +237,7 @@ fn float_arithmetic_admits_its_plan_for_column_and_cell_operands() {
             let peak = plan_peak(&col, col.arith_op(rhs, op));
             check(&format!("{op:?} {side}"), peak, |budget| col.arith_in_budget(rhs, op, budget));
         }
-        let peak = plan_peak(&col, ColumnOp::Compare);
+        let peak = col.plan_comparison(rhs).unwrap().peak_bytes() as u64;
         check(&format!("compare {side}"), peak, |budget| col.compare_in_budget(rhs, CmpOp::Lt, budget));
         assert_eq!(plan_peak(&col, ColumnOp::Logical { rhs: Some(DType::F64) }), 0);
         for op in [BoolOp::And, BoolOp::Or, BoolOp::Xor] {
@@ -186,9 +287,12 @@ fn a_frame_refuses_its_combined_outputs_before_producing_a_column() {
 }
 
 fn same_bits(a: &Column, b: &Column) -> bool {
+    if a.validity_mask(true) != b.validity_mask(true) {
+        return false;
+    }
     match (a.view(), b.view()) {
-        (ColumnView::F64(x, _), ColumnView::F64(y, _)) => x.iter().zip(y.iter()).all(|(p, q)| p.to_bits() == q.to_bits()),
-        (ColumnView::F32(x, _), ColumnView::F32(y, _)) => x.iter().zip(y.iter()).all(|(p, q)| p.to_bits() == q.to_bits()),
+        (ColumnView::F64(x, _), ColumnView::F64(y, _)) => x.iter().zip(y.iter()).enumerate().all(|(row, (p, q))| !a.is_valid(row) || p.to_bits() == q.to_bits()),
+        (ColumnView::F32(x, _), ColumnView::F32(y, _)) => x.iter().zip(y.iter()).enumerate().all(|(row, (p, q))| !a.is_valid(row) || p.to_bits() == q.to_bits()),
         _ => a.equals(b),
     }
 }
@@ -230,8 +334,11 @@ fn a_cell_operand_matches_the_repeated_column_bit_for_bit() {
                 let host = MemoryBudget::host_default;
                 let right = Operand::Cell { cell, reflected: false };
                 let left = Operand::Cell { cell, reflected: true };
-                same(&name(format!("{op:?}")), col.arith_in_budget(right, op, &mut host()), col.arith_in_budget(Operand::Column(&repeated), op, &mut host()));
-                same(&name(format!("reflected {op:?}")), col.arith_in_budget(left, op, &mut host()), repeated.arith_in_budget(Operand::Column(col), op, &mut host()));
+                let expected = |column_result: volas_core::Result<Column>| column_result.and_then(|result| {
+                    if cell.is_valid(0) { Ok(result) } else { Column::na_of(col.dtype(), col.len()) }
+                });
+                same(&name(format!("{op:?}")), col.arith_in_budget(right, op, &mut host()), expected(col.arith_in_budget(Operand::Column(&repeated), op, &mut host())));
+                same(&name(format!("reflected {op:?}")), col.arith_in_budget(left, op, &mut host()), expected(repeated.arith_in_budget(Operand::Column(col), op, &mut host())));
             }
             if !cell.is_valid(0) {
                 continue;
@@ -340,7 +447,7 @@ fn unary_operations_admit_their_plan_on_every_storage_kind() {
         UnaryOp::FillDir { forward: false },
         UnaryOp::FillNa { value: 1.5 },
         UnaryOp::FillNa { value: 1.0 },
-        UnaryOp::Rank { method: RankMethod::Dense, ascending: false, pct: true, na_top: Some(true) },
+        UnaryOp::Rank { method: RankMethod::Dense, ascending: false, pct: true },
         UnaryOp::NaMask { present: true },
     ];
     for (kind, col) in every_kind() {
@@ -370,7 +477,7 @@ fn binary_operations_admit_their_plan_for_every_operand_shape() {
                     let peak = plan_peak(col, col.arith_op(rhs, op));
                     check_or_refused(&format!("{left} {op:?} {right} {side}"), peak, |budget| col.arith_in_budget(rhs, op, budget));
                 }
-                let peak = plan_peak(col, ColumnOp::Compare);
+                let peak = col.plan_comparison(rhs).map_or(0, |plan| plan.peak_bytes() as u64);
                 check_or_refused(&format!("{left} < {right} {side}"), peak, |budget| col.compare_in_budget(rhs, CmpOp::Lt, budget));
                 let peak = plan_peak(col, ColumnOp::Logical { rhs: Some(other.dtype()) });
                 check_or_refused(&format!("{left} ^ {right} {side}"), peak, |budget| col.logical_in_budget(rhs, BoolOp::Xor, budget));
@@ -446,7 +553,7 @@ fn an_explicit_format_parses_into_one_exact_buffer_inside_its_admission() {
     }));
     let target = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: "ns", format: Some("%Y/%m/%d"), tz: &Tz::Utc };
     let peak = cast_peak(&stamps, target);
-    assert_eq!(peak, (ROWS * 8) as u64);
+    assert_eq!(peak, (ROWS * 8) as u64 + volas_core::ValiditySpec::Bitmap { rows: ROWS }.bytes() as u64);
     check("formatted str as datetime", peak, |budget| stamps.astype_in_budget(target, budget));
     let out = stamps.astype(target).unwrap();
     assert!([3, 5, 7].iter().all(|&i| !out.is_valid(i)) && out.is_valid(0));
@@ -515,12 +622,12 @@ fn an_ingested_epoch_of_every_width_collects_one_exact_buffer() {
     // The rounding ingestion reads int32 and float32 epochs too (`astype` reads
     // only int64 / float64); each lands in one exactly sized buffer.
     let narrow = Column::i32(vec![1, 2, 3]);
-    let single = Column::f32(vec![1.5, f32::NAN, 3.0]);
+    let single = Column::f32_with(vec![1.5, f32::NAN, 3.0], volas_core::Validity::from_valid_iter(3, [true, false, true]).unwrap()).unwrap();
     let target = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: "s", format: None, tz: &Tz::Utc };
     for (col, want) in [(narrow, [1_000_000_000, 2_000_000_000, 3_000_000_000]), (single, [1_500_000_000, i64::MIN, 3_000_000_000])] {
         assert_eq!(cast_peak(&col, target), 3 * 8);
         let (out, live) = measure_peak(|| col.astype(target).unwrap());
-        assert!(out.equals(&Column::datetime(want.to_vec()).unwrap()), "{out:?}");
+        assert!(out.equals(&Column::datetime_with(want.to_vec(), volas_core::Validity::from_valid_iter(3, want.map(|epoch| epoch != i64::MIN)).unwrap()).unwrap()), "{out:?}");
         assert!(live <= 3 * 8 + 64, "{live}");
     }
     // A datetime is shared back; a bool has no epoch: its cast is refused before any plan.
@@ -554,7 +661,7 @@ fn an_ingestion_is_planned_from_the_input_dtype_before_the_input_exists() {
         assert_eq!(plan(Some(col.dtype()), ROWS).unwrap(), u128::from(cast_peak(col, target)), "{:?}", col.dtype());
     }
     // A dtype known only once the input is built is planned at one row each.
-    assert_eq!(plan(None, ROWS).unwrap(), (ROWS * 8) as u128);
+    assert_eq!(plan(None, ROWS).unwrap(), (ROWS * 8) as u128 + volas_core::ValiditySpec::Bitmap { rows: ROWS }.bytes());
     let flags = Column::bool(vec![true; 4]);
     let (Err(VolasError::DType(planned)), Err(VolasError::DType(ran))) = (plan(Some(DType::Bool), usize::MAX), flags.astype(target)) else {
         panic!("a bool input is a dtype error");

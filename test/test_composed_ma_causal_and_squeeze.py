@@ -89,12 +89,12 @@ def test_composed_ma_boolean_expression_preserves_tiny_prefix_truth() -> None:
         head_val = DataFrame({"close": head}).exec(expr, dtype="float64")[row]
         full_df = DataFrame({"close": head + tail})
         full_exec = full_df.exec(expr, dtype="float64")[row]
-        full_cached = full_df[expr].to_numpy(na_value=np.nan)[row]
+        full_cached = full_df[expr].to_numpy(dtype="float64", na_value=np.nan)[row]
 
         live = DataFrame({"close": head})
         _ = live[expr]
         live.append(DataFrame({"close": tail}))
-        live_val = live[expr].to_numpy(na_value=np.nan)[row]
+        live_val = live[expr].to_numpy(dtype="float64", na_value=np.nan)[row]
 
         assert head_val == 1.0
         assert full_exec == 1.0
@@ -162,11 +162,11 @@ def test_finite_composed_ma_boolean_recovers_after_extreme_leaves() -> None:
     for expr in ("dma.ama:1,3,1 > 0", "macdext.signal:1,0,3,0,1,0 > 0"):
         full = DataFrame({"close": extreme + tail})
         assert full.exec(expr, dtype="float64")[-1] == 1.0
-        assert full[expr].to_numpy(na_value=np.nan)[-1] == 1.0
+        assert full[expr].to_numpy(dtype="float64", na_value=np.nan)[-1] == 1.0
         live = DataFrame({"close": extreme})
         _ = live[expr]
         live.append(DataFrame({"close": tail}))
-        assert live[expr].to_numpy(na_value=np.nan)[-1] == 1.0
+        assert live[expr].to_numpy(dtype="float64", na_value=np.nan)[-1] == 1.0
 
 
 @pytest.mark.parametrize("power", [0, 1023, -1070])

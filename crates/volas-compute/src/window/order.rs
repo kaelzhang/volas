@@ -392,12 +392,6 @@ fn try_slide_into<const MODE: bool, const DEV: bool>(
     Ok(out)
 }
 
-#[cfg(test)]
-pub(super) fn dev(data: &[f64], window: usize, minimum: usize) -> Vec<f64> {
-    dev_into(data, window, minimum, Vec::with_capacity(data.len()), DevStorage::default())
-        .expect("ordinary deviation storage can grow")
-}
-
 volas_numeric::fma_dispatch! {
 pub(super) fn dev_into(data: &[f64], window: usize, minimum: usize, out: Vec<f64>, storage: DevStorage<'_>) -> Result<Vec<f64>> {
     let DevStorage { mut present, order } = storage;

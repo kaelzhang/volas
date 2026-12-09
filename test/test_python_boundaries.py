@@ -263,7 +263,7 @@ def test_integer_arguments_use_index_and_propagate_its_exception():
 def test_empty_time_frame_column_write_checks_the_aggregator():
     df = vl.DataFrame({}, index=pd.DatetimeIndex([], tz="UTC"),
                       time_frame="1h")
-    with pytest.raises(TypeError, match="cumulators: cannot sum"):
+    with pytest.raises(TypeError, match=r"cannot sum a datetime64\[ns\] column"):
         df["volume"] = np.array([], dtype="datetime64[ns]")
     assert df.shape == (0, 0)
     assert pickle.loads(pickle.dumps(df)).tz == "UTC"

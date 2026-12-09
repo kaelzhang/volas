@@ -135,7 +135,7 @@ impl PyRow {
             RowExport::Numpy => crate::numpy_export::matrix_plan(py, cols, 1, na_value.as_ref())?.peak(),
             RowExport::NumpyObject | RowExport::NumpyDtype => {
                 let dtype = PyString::new(py, dtype.unwrap_or("object")).into_any();
-                crate::numpy_export::explicit_export(py, cols, 1, &dtype, na_value.as_ref(), true)?.peak()
+                crate::numpy_export::explicit_export(py, cols, 1, &dtype, na_value.as_ref(), true)?.peak(cols)?
             }
             RowExport::Dict => self.dict_plan(py)?.peak(),
         };

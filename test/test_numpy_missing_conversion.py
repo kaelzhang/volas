@@ -62,7 +62,7 @@ def test_all_missing_converts_only_fill(entry, values, dtype, fill):
     frame = DataFrame({'x': values})
     # String -> numeric is a deliberate Frame contract, even with all NA.
     if entry == 'frame' and isinstance(values, np.ma.MaskedArray) and values.dtype.kind == 'U' and dtype in ('float16', 'int64'):
-        with pytest.raises(ValueError, match='string column'):
+        with pytest.raises(TypeError, match='string column'):
             export(frame, entry, dtype, fill)
         return
     with warnings.catch_warnings(), np.errstate(all='raise'):
@@ -80,7 +80,7 @@ def test_all_missing_converts_only_fill(entry, values, dtype, fill):
 @pytest.mark.parametrize('entry', ['frame', 'series', 'exec'])
 def test_valid_overflow_and_invalid_fill_still_raise(entry):
     with np.errstate(all='raise'):
-        with pytest.raises(FloatingPointError, match='overflow'):
+        with pytest.raises(OverflowError, match='not exactly representable'):
             export(DataFrame({'x': [2**63 - 1, None]}), entry, 'float16', 0)
         with pytest.raises((ValueError, TypeError)):
             export(DataFrame({'x': [1, None]}), entry, 'int64', 'invalid')
@@ -94,8 +94,12 @@ def test_arbitrary_integer_missing_bits_never_affect_export(entry, dtype):
     values[::4] = 1
     mask = np.arange(64) % 4 != 0
     frame = DataFrame({'x': np.ma.array(values, mask=mask)})
+    fill = b'0' if dtype == 'S' else '0' if dtype == 'U' else 0
     with warnings.catch_warnings(), np.errstate(all='raise'):
         warnings.simplefilter('error')
-        got = export(frame, entry, dtype, 0)
+        if dtype in ('S', 'U'):
+            with pytest.raises(OverflowError, match='na_value is not exactly representable'):
+                export(frame, entry, dtype, 0)
+        got = export(frame, entry, dtype, fill)
     expected = np.array(np.where(mask, 0, 1), dtype=dtype)
     np.testing.assert_array_equal(got, expected)

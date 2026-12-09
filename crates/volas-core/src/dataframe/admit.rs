@@ -82,13 +82,13 @@ impl FormingFold<'_> {
     /// Reserve and publish the candidate within the caller's budget.
     pub fn land_with_budget(self, budget: &mut MemoryBudget) -> Result<()> {
         match self.0 {
-            FormingInput::Continue(checkpoint) => checkpoint.land(budget, |_| Ok(())),
+            FormingInput::Continue(checkpoint) => checkpoint.land_forming(budget),
             FormingInput::Replay(replay) => replay.land(budget),
         }
     }
 }
 
-impl BucketReplay<'_> {
+impl<'a> BucketReplay<'a> {
     fn land(self, budget: &mut MemoryBudget) -> Result<()> {
         let mut budget = budget.scope();
         budget.charge_persistent(
@@ -97,18 +97,29 @@ impl BucketReplay<'_> {
             "forming fold values",
         )?;
         let mut values = crate::reserve_rows(self.ops.len(), "forming fold values")?;
-        for &(dst, src, op) in self.ops {
-            let source = &self.source.columns[src];
-            let value = source.reduce_positions(op, 0..self.source.height, self.options, &mut budget)?;
-            self.frame.check_fold_history(dst, value)?;
-            values.push(value);
-        }
+        self.replay_bucket_columns(&mut values, &mut budget)?;
         let mut mat = MaterializationPlan::new("column write bytes", self.frame.height);
         let writes = FoldTargetPlan::new(self.frame, self.ops, values.iter().copied(), &mut mat)?;
         let mut admitted = mat.admit(&mut budget)?;
         let target = writes.reserve(self.frame, self.ops, &mut admitted, &mut budget)?;
         target.land(values);
         admitted.finish();
+        Ok(())
+    }
+
+    // One back edge per admitted column. The row loop belongs to reduce_positions.
+    #[inline(never)]
+    fn replay_bucket_columns(
+        &self,
+        values: &mut Vec<FoldValue<'a>>,
+        budget: &mut MemoryBudget,
+    ) -> Result<()> {
+        for &(dst, src, op) in self.ops {
+            let source = &self.source.columns[src];
+            let value = source.reduce_positions(op, 0..self.source.height, self.options, budget)?;
+            self.frame.check_fold_history(dst, value)?;
+            values.push(value);
+        }
         Ok(())
     }
 }
@@ -356,7 +367,9 @@ impl DataFrame {
             }
             RowPlan::Replacement(_) => {
                 self.write_last_row(rows, 0, leads);
-                self.commit_source_append(prepared.source);
+                if !self.commit_source_append(prepared.source) {
+                    self.revisit_computed_forming_row();
+                }
                 for col in &mut self.columns { col.finish_growth(); }
                 #[cfg(debug_assertions)]
                 self.debug_check();
@@ -490,7 +503,7 @@ impl DataFrame {
                 None => (&src.columns[j], src_row),
             }
         });
-        let prepared = self.prepare_source_append(0, self.last_row_changes(&source))?;
+        let prepared = self.prepare_source_append(0, self.last_row_changes(source))?;
         self.prepare_columns(src, leads, 0, true, Some(src_row), &mut MemoryBudget::host_default())?;
         self.write_last_row_with(source);
         self.commit_source_append(prepared);
@@ -623,15 +636,7 @@ impl DataFrame {
 
     pub(super) fn fold_value_changed(&self, dst: usize, value: FoldValue<'_>) -> bool {
         let current = self.columns[dst].fold_value_at(self.height - 1);
-        match (current, value) {
-            (FoldValue::Missing, FoldValue::Missing) => false,
-            (FoldValue::Number(Scalar::F32(a)), FoldValue::Number(Scalar::F32(b))) => a.to_bits() != b.to_bits(),
-            (FoldValue::Number(Scalar::F64(a)), FoldValue::Number(Scalar::F64(b))) => a.to_bits() != b.to_bits(),
-            (FoldValue::Number(a), FoldValue::Number(b)) => a != b,
-            (FoldValue::Datetime(a), FoldValue::Datetime(b)) => a != b,
-            (FoldValue::Text(a), FoldValue::Text(b)) => a != b,
-            _ => true,
-        }
+        !crate::column::fold::same_fold_value(current, value)
     }
 
     /// Stage the new generation in its directory before any fold values are written.

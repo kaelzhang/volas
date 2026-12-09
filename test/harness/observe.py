@@ -125,8 +125,7 @@ def raw_state(df: volas.DataFrame) -> dict:
         if s is None:
             state[c] = ('refresh raises',)
             continue
-        state[c] = (_bytes(s.to_numpy(dtype='object') if s.dtype in ('str', 'bool') else s.to_numpy()),
-                    _bytes(s.isna().to_numpy()))
+        state[c] = _column_state(s)
     return state
 
 
@@ -141,13 +140,12 @@ def fresh_view(df: volas.DataFrame) -> dict:
         if not refresh_raises(e):
             raise
         return {'refresh raises': str(e)}
-    return {c: _bytes(_column(view, c)) for c in view.columns}
+    return {c: _column_state(view.get_column(c)) for c in view.columns}
 
 
-def _column(df: volas.DataFrame, c: str) -> np.ndarray:
-    s = df.get_column(c)
-    return s.to_numpy(dtype='object') if s.dtype in ('str', 'bool', 'int64', 'int32', 'datetime64[ns]') \
-        else s.to_numpy()
+def _column_state(s: volas.Series):
+    values = s.to_numpy(dtype='object') if s.dtype in ('str', 'bool', 'int64', 'int32', 'datetime64[ns]') else s.to_numpy()
+    return _bytes(values), _bytes(s.isna().to_numpy())
 
 
 def _bytes(a: np.ndarray):

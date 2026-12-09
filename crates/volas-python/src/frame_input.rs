@@ -780,7 +780,13 @@ impl<'py> PyColumnPlan<'py> {
                 // the column its dtype decided, or — when its values decide — what values of
                 // its declared layout hold
                 let priced = if materializes.dtype().is_some() { materializes } else { Materializes::numpy(kind, itemsize) };
-                let retained = priced.retained_bytes((kind, itemsize), len).saturating_add(mask_bytes(len));
+                // A plain unsigned ndarray has no mask and an unreadable declaration
+                // has no path that can materialize validity.
+                let mask = match route {
+                    Some(ValuesRoute::Datetime | ValuesRoute::Items(_) | ValuesRoute::Listed) => mask_bytes(len),
+                    Some(ValuesRoute::Objects | ValuesRoute::Unsigned) | None => 0,
+                };
+                let retained = priced.retained_bytes((kind, itemsize), len).saturating_add(mask);
                 let scratch = if matches!(route, Some(ValuesRoute::Items(_) | ValuesRoute::Listed)) {
                     (len as u128).saturating_mul(LIST_SLOT as u128)
                 } else {

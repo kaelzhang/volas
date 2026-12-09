@@ -485,7 +485,7 @@ impl<'a> WideExpansion<'a> {
         }
         let power = expansion_power(&self.0);
         let (hi, lo, _) = try_normalized_wide_words(&self.0, power, self.budget())?;
-        let e = unbiased_exponent(hi).unwrap();
+        let Some(e) = unbiased_exponent(hi) else { return Ok(Wide::of(hi / denom)); };
         let m = mean_of_words((shift(hi, -e), shift(lo, -e)), denom);
         Ok(Wide::new(m, power.saturating_add(i64::from(e))))
     }
@@ -695,6 +695,9 @@ pub fn wide_mean(terms: impl IntoIterator<Item = Wide>, count: usize) -> Wide {
 fn product_words(a: Wide, b: Wide) -> [Wide; 2] {
     let power = a.power.saturating_add(b.power);
     let hi = a.significand * b.significand;
+    if !hi.is_finite() {
+        return [Wide::of(hi), Wide::default()];
+    }
     let lo = a.significand.mul_add(b.significand, -hi);
     [Wide::new(hi, power), Wide::new(lo, power)]
 }
@@ -704,6 +707,9 @@ pub(crate) fn grow_product(
     terms: &mut Partials<'_, Wide>, a: Wide, b: Wide,
 ) -> Result<(), SpillExhausted> {
     let [hi, lo] = product_words(a, b);
+    if terms.last().is_some_and(|word| !word.is_finite()) {
+        return grow_wide(terms, hi);
+    }
     if hi.is_zero() || lo.is_zero() {
         return grow_wide(terms, if hi.is_zero() { lo } else { hi });
     }
@@ -728,6 +734,16 @@ pub(crate) fn grow_product(
 pub(crate) fn grow_wide(partials: &mut Partials<'_, Wide>, term: Wide) -> Result<(), SpillExhausted> {
     if term.is_zero() {
         return Ok(());
+    }
+    // Error-free sums only apply to finite words. A special value absorbs the
+    // finite expansion and combines with any prior special by IEEE addition.
+    if let Some(&special) = partials.last().filter(|word| !word.is_finite()) {
+        partials[0] = Wide::of(special.significand + term.significand);
+        partials.truncate(1);
+        return Ok(());
+    }
+    if !term.is_finite() {
+        return partials.try_replace(&[term]);
     }
     if partials.len() == partials.capacity() {
         let (len, tail) = update_wide_prefix(partials, term, false);
@@ -850,6 +866,9 @@ pub(crate) fn divide_partials(
 ) -> Result<f64, SpillExhausted> {
     let Some(top) = terms.last() else { return Ok(0.0) };
     let estimate = try_quotient_estimate(terms, top.parts().1, divisor, budget)?;
+    if !estimate.is_finite() {
+        return Ok(estimate);
+    }
     let mut residual = Partials::new(budget);
     let rounded = try_quotient_at_midpoint(terms, divisor, estimate, &mut residual)?;
     #[cfg(debug_assertions)]
@@ -877,6 +896,9 @@ pub(crate) fn try_quotient_estimate(
         (hi, lo)
     };
     let q = hi / d;
+    if !hi.is_finite() || !d.is_finite() {
+        return Ok(q);
+    }
     // Correct the division before restoring the exponent. The compensated
     // quotient is within one neighboring float even after subnormal rounding.
     let remainder = (-q).mul_add(d, hi) + (-q).mul_add(tail, lo);

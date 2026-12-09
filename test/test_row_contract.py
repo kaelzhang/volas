@@ -1,6 +1,5 @@
-"""Row contract: Row.to_numpy() is only valid for an
-all-numeric row (a str/datetime cell can't go to float64 without a silent NaN);
-an index-label scalar under a DatetimeIndex is a typed volas.Timestamp.
+"""Row contract: Row.to_numpy() preserves typed cells in a heterogeneous row.
+An index-label scalar under a DatetimeIndex is a typed volas.Timestamp.
 The Row repr has no dtype line."""
 
 import numpy as np
@@ -8,11 +7,12 @@ import pytest
 from volas import DataFrame
 
 
-def test_row_to_numpy_mixed_raises():
-    # a row with a str column must not silently export str -> float64 NaN
+def test_row_to_numpy_mixed_preserves_typed_cells():
     df = DataFrame({'close': [1.0, 2.0], 'sym': ['a', 'b']})
-    with pytest.raises(Exception):
-        df.iloc[0].to_numpy()
+    arr = df.iloc[0].to_numpy()
+    assert arr.dtype == object and arr.tolist() == [1.0, 'a']
+    with pytest.raises(TypeError, match='cannot convert a string column to float64'):
+        df.iloc[0].to_numpy(dtype='float64')
 
 
 def test_row_to_numpy_all_numeric_works():

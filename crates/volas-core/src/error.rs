@@ -25,6 +25,10 @@ pub enum VolasError {
     /// A bad argument value.
     Value(String),
 
+    /// The requested rescale would take a valid numerical state outside its
+    /// supported range. The state remains unchanged.
+    SafeRescaleNotApplicable,
+
     /// A value outside the range its operation is defined on: an integer result
     /// past its dtype, or an integer past the float64-exact range
     /// fed to float64 math.
@@ -79,6 +83,7 @@ impl fmt::Display for VolasError {
             Self::Index(message) => write!(f, "index error: {message}"),
             Self::Key(message) => write!(f, "key error: {message}"),
             Self::Value(message) => write!(f, "value error: {message}"),
+            Self::SafeRescaleNotApplicable => f.write_str("safe rescale not applicable"),
             Self::Overflow(message) => write!(f, "overflow: {message}"),
             Self::Memory(message) => write!(f, "memory error: {message}"),
             Self::Parse(message) => write!(f, "parse error: {message}"),
@@ -111,6 +116,7 @@ mod tests {
             (VolasError::Index("detail".into()), "index error: detail"),
             (VolasError::Key("detail".into()), "key error: detail"),
             (VolasError::Value("detail".into()), "value error: detail"),
+            (VolasError::SafeRescaleNotApplicable, "safe rescale not applicable"),
             (VolasError::Overflow("detail".into()), "overflow: detail"),
             (VolasError::Memory("detail".into()), "memory error: detail"),
             (VolasError::Parse("detail".into()), "parse error: detail"),

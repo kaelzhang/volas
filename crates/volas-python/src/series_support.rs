@@ -389,6 +389,11 @@ impl<'a, 'py> FillScalar<'a, 'py> {
     }
 
     pub(crate) fn apply_keep(&self, col: &Column, keep: Keep<'_>) -> PyResult<Column> {
+        if let Keep::ValidOrBeyondLimit { limit } = keep {
+            if limit == Some(0) || !col.has_missing() {
+                return Ok(col.clone());
+            }
+        }
         self.with_replacement(col.dtype(), |replacement| apply_selection(col, keep, replacement))
     }
 

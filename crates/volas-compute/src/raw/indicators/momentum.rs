@@ -23,6 +23,8 @@ pub enum Momentum {
     Rocr,
     /// `100·current / prior` (TA-Lib ROCR100).
     Rocr100,
+    /// Fractional change with an undefined result at a zero denominator.
+    Change,
 }
 
 impl Momentum {
@@ -52,6 +54,7 @@ impl Momentum {
     pub(crate) fn ieee_value(self, current: f64, prior: f64) -> f64 {
         let value = match self {
             Momentum::Mom => return current - prior,
+            Momentum::Change => return if prior == 0.0 { f64::NAN } else { relative_change(current, prior) + 0.0 },
             Momentum::Roc => (current / prior - 1.0) * 100.0,
             Momentum::Rocp => relative_change(current, prior) + 0.0,
             Momentum::Rocr => current / prior,
@@ -82,7 +85,7 @@ impl Momentum {
         }
         let reads = |i| [data[i], data[i - period]];
         match self {
-            Self::Mom => missing::map_terms(n, period, complete, reads, |_, [c, p]| Self::Mom.ieee_value(c, p)),
+            Self::Mom | Self::Change => missing::map_terms(n, period, complete, reads, |_, [c, p]| self.ieee_value(c, p)),
             Self::Roc => if complete { roc_with::<false, true>(data, period) } else { roc_with::<false, false>(data, period) },
             Self::Rocp => {
                 let mut out = missing::map_terms(n, period, complete, reads, |_, [c, p]| rocp_fast(c, p));
@@ -156,7 +159,7 @@ fn roc_with<const INTERNAL: bool, const COMPLETE: bool>(data: &[f64], period: us
 /// ROC of an internal cascade term: warm-up NaN is unpublished; infinity
 /// produced by the cascade retains the indicator's IEEE arithmetic.
 #[inline(always)]
-fn roc_internal_value(current: f64, prior: f64) -> f64 {
+pub(crate) fn roc_internal_value(current: f64, prior: f64) -> f64 {
     // A select keeps the batch loop vectorisable even when period is the known
     // constant 1 in TRIX. Canonical NaN and the internal infinity/zero rules are
     // identical to the scalar branch, including a NaN over a zero prior.
@@ -171,32 +174,8 @@ pub(super) fn unguarded_roc<const COMPLETE: bool>(close: &[f64], p: usize, i: us
     if COMPLETE { value } else { missing::term(&[close[i], close[i - p]], value) }
 }
 #[inline(always)]
-pub(super) fn unguarded_roc_value(current: f64, prior: f64) -> f64 {
+pub(crate) fn unguarded_roc_value(current: f64, prior: f64) -> f64 {
     (current / prior - 1.0) * 100.0
-}
-
-/// Accumulate a weighted ROC term, retaining the exact quotient and offset when
-/// `(current / prior - 1) * 100` overflows float64. Returns `false` on missing
-/// inputs or zero prior.
-pub(super) fn add_wide_roc(
-    sum: &mut volas_numeric::quotient::QuotientSum,
-    close: &[f64],
-    lag: usize,
-    row: usize,
-    weight: f64,
-) -> bool {
-    use volas_numeric::wide::Wide;
-    let (current, prior) = (close[row], close[row - lag]);
-    let value = missing::term(&[current, prior], unguarded_roc_value(current, prior));
-    if value.is_infinite() && prior != 0.0 {
-        let scaled = Wide::of(weight * 100.0);
-        sum.add_weighted_ratio(Wide::of(current), Wide::of(prior), scaled);
-        sum.add_wide(Wide::of(-weight * 100.0));
-        true
-    } else {
-        sum.add_product(Wide::of(value), Wide::of(weight));
-        value.is_finite()
-    }
 }
 
 /// Branchless bounded or first-pass ROCP, with TA-Lib's zero-base convention.
@@ -537,7 +516,7 @@ fn ultosc_slide<const BOUNDED: bool, S: crate::pass::StateSink>(
     let Some(mut values) = states.output(n, f64::NAN) else { return Vec::new(); };
     for (row, value) in values.iter_mut().enumerate() {
         *value = ultosc_row::<BOUNDED>(
-            |j| terms[j], bars, periods, lookback, row, &mut slides, &mut wide, &mut slide_recovery,
+            |j| terms[j], |i| [bars[0][i], bars[1][i], bars[2][i], bars[2][i - 1]], periods, lookback, row, &mut slides, &mut wide, &mut slide_recovery,
         );
         states.record(row, n, |out| {
             for slide in &slides { slide.append_state(out); }
@@ -567,8 +546,7 @@ fn ultosc_terms(high: &[f64], low: &[f64], close: &[f64], terms: &mut Vec<[f64; 
 /// per-row term rule, [`missing::term`]): `f64::min` would step over a missing prior
 /// close.
 #[inline]
-fn ultosc_term(high: &[f64], low: &[f64], close: &[f64], i: usize) -> [f64; 2] {
-    let (h, l, c, prev) = (high[i], low[i], close[i], close[i - 1]);
+fn ultosc_term_at([h, l, c, prev]: [f64; 4]) -> [f64; 2] {
     let values = ultosc_values([h, l, c, prev]);
     // Any missing input makes this witness non-finite. Finite-input overflow
     // can do so too: only the cold path checks admission, preserving IEEE terms.
@@ -606,7 +584,7 @@ fn ultosc_nonfinite_terms(h: f64, l: f64, c: f64, prev: f64, bp: f64, tr: f64) -
 /// advancing the three periods' slides.
 #[allow(clippy::too_many_arguments)]
 fn ultosc_row<const BOUNDED: bool>(
-    term: impl Fn(usize) -> [f64; 2], bars: [&[f64]; 3], periods: [usize; 3], lookback: usize,
+    term: impl Fn(usize) -> [f64; 2], bar: impl Fn(usize) -> [f64; 4], periods: [usize; 3], lookback: usize,
     row: usize, slides: &mut [Slide<2>; 3], wide: &mut [Option<SlidingWideSums<2>>; 3],
     slide_recovery: &mut [Option<SlidingWideSums<2>>; 3],
 ) -> f64 {
@@ -625,7 +603,7 @@ fn ultosc_row<const BOUNDED: bool>(
             Window::Bad => [f64::NAN; 2],
         };
         if !BOUNDED && row >= lookback && (!w[0].is_finite() | !w[1].is_finite()) {
-            w = ultosc_wide(bars, p, row, &mut wide[k]);
+            w = ultosc_wide(&bar, p, row, &mut wide[k]);
         }
         sums[2 * k..2 * k + 2].copy_from_slice(&w);
     }
@@ -635,12 +613,11 @@ fn ultosc_row<const BOUNDED: bool>(
 #[cold]
 #[inline(never)]
 fn ultosc_wide(
-    [h, l, c]: [&[f64]; 3], period: usize, row: usize, wide: &mut Option<SlidingWideSums<2>>,
+    bar: impl Fn(usize) -> [f64; 4], period: usize, row: usize, wide: &mut Option<SlidingWideSums<2>>,
 ) -> [f64; 2] {
     let scale = volas_numeric::algebra::fit(period.saturating_mul(2));
     difference_window(wide, period, row - 1, |j| {
-        let i = j + 1;
-        let reads = [h[i], l[i], c[i], c[i - 1]];
+        let reads = bar(j + 1);
         let [bp, tr] = ultosc_values(reads.map(|x| x * scale));
         ultosc_nonfinite_terms(reads[0], reads[1], reads[2], reads[3], bp, tr)
     })
@@ -684,7 +661,14 @@ pub fn ultosc_step(
     if periods.contains(&0) || row >= close.len() || state.len() != 3 * S || next.len() != 3 * S {
         return None;
     }
-    let term = |j: usize| ultosc_term(high, low, close, j + 1);
+    ultosc_step_at(periods, row, |i| [high[i], low[i], close[i], close[i - 1]], state, next)
+}
+
+pub(crate) fn ultosc_step_at(
+    periods: [usize; 3], row: usize, bar: impl Fn(usize) -> [f64; 4], state: &[f64], next: &mut [f64],
+) -> Option<f64> {
+    const S: usize = Slide::<2>::STATE;
+    let term = |j: usize| ultosc_term_at(bar(j + 1));
     let mut slides = [Slide::<2>::at(0); 3];
     for (k, slide) in slides.iter_mut().enumerate() {
         *slide = Slide::from_state_for(Order::AddReadDrop, periods[k], &state[k * S..(k + 1) * S])?;
@@ -693,7 +677,7 @@ pub fn ultosc_step(
         }
     }
     let value = ultosc_row::<false>(
-        term, [high, low, close], periods, p1.max(p2).max(p3), row, &mut slides,
+        term, &bar, periods, *periods.iter().max()?, row, &mut slides,
         &mut [None, None, None], &mut [None, None, None],
     );
     for (k, slide) in slides.iter().enumerate() {
@@ -716,21 +700,29 @@ pub fn imi_step(open: &[f64], close: &[f64], period: usize, row: usize, state: &
     if period == 0 || row >= close.len() || open.len() != close.len() || next.len() != Slide::<2>::STATE {
         return None;
     }
-    let mut slide = Slide::<2>::from_state(state)?.counting(Order::AddReadDrop, period, row, |j| all_finite(imi_updown(open[j], close[j])).1)?;
-    let sums = match slide.row(Order::AddReadDrop, period, row, |j| {
-        // A missing price makes the selected difference non-finite. The slide
-        // rejects it; only the cold re-sum needs original-price admission.
-        all_finite(imi_updown(open[j], close[j]))
-    }) {
+    imi_step_at(period, row, |j| [open[j], close[j]], state, next)
+}
+
+pub(crate) fn imi_step_at(
+    period: usize, row: usize, get: impl Fn(usize) -> [f64; 2], state: &[f64], next: &mut [f64],
+) -> Option<f64> {
+    let term = |j| {
+        let [open, close] = get(j);
+        all_finite(imi_updown(open, close))
+    };
+    let mut slide = Slide::<2>::from_state(state)?.counting(Order::AddReadDrop, period, row, |j| term(j).1)?;
+    let sums = match slide.row(Order::AddReadDrop, period, row, term) {
         Window::Partial => [f64::NAN; 2],
         Window::Sums(sums) => sums.map(|s| s.value()),
-        Window::Bad => {
-            slide.write_state(next);
-            return Some(imi_wide(open, close, period, row, &mut None));
-        }
+        Window::Bad => [f64::INFINITY; 2],
     };
     slide.write_state(next);
-    Some(imi_read(open, close, period, row, sums, &mut None))
+    let [up, down] = sums;
+    Some(if (up + down).is_infinite() {
+        imi_wide_at(get, period, row, &mut None)
+    } else {
+        imi_value(up, down)
+    })
 }
 
 /// IMI's `[up, down]` move of a bar: `close − open` on an up bar, `open − close` else.
@@ -765,8 +757,17 @@ fn imi_read(
 fn imi_wide(
     open: &[f64], close: &[f64], period: usize, row: usize, wide: &mut Option<SlidingWideSums<2>>,
 ) -> f64 {
+    imi_wide_at(|i| [open[i], close[i]], period, row, wide)
+}
+
+fn imi_wide_at(
+    get: impl Fn(usize) -> [f64; 2], period: usize, row: usize, wide: &mut Option<SlidingWideSums<2>>,
+) -> f64 {
     let scale = volas_numeric::algebra::fit(period.saturating_mul(2));
-    let [up, down] = difference_window(wide, period, row, |i| imi_term(open[i] * scale, close[i] * scale));
+    let [up, down] = difference_window(wide, period, row, |i| {
+        let [open, close] = get(i);
+        imi_term(open * scale, close * scale)
+    });
     imi_value(up, down)
 }
 

@@ -4,11 +4,11 @@ fn reach() -> Reach { Reach { lookback: 0, resume: 0, continuation: 0, history: 
 #[test]
 fn computed_installation_publishes_one_schema_change() {
     let mut frame = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.])], None).unwrap();
-    let old = FoldLayout::new(&frame, |_| CombineOp::Sum).unwrap();
+    let old = FoldLayout::new(&frame, |_| CombineOp::Sum, Default::default()).unwrap();
     frame.set_computed_column("signal", Column::f64(vec![2.]), Arc::new(()), reach(), std::sync::Arc::from("signal"), Default::default()).unwrap();
     assert!(!old.matches(&frame));
     assert!(frame.is_computed("signal"));
-    let installed = FoldLayout::new(&frame, |_| CombineOp::Sum).unwrap();
+    let installed = FoldLayout::new(&frame, |_| CombineOp::Sum, Default::default()).unwrap();
     frame.set_computed_column("signal", Column::f64(vec![3.]), Arc::new(()), reach(), std::sync::Arc::from("signal"), Default::default()).unwrap();
     assert!(installed.matches(&frame));
     let before = frame.clone();

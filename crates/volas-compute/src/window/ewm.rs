@@ -47,6 +47,13 @@ impl Weights {
     fn decays_gap(self, observations: usize) -> bool {
         !self.ignore_na && observations != 0
     }
+
+    #[inline(always)]
+    fn mean_new_weight<T: Number>(self, old: T) -> T {
+        // pandas' recursive mean with com=1 assigns the decayed weight's
+        // complement to the new observation. Moments use the fixed alpha.
+        if !self.adjust && self.new == 0.5 { T::from(1.0) - old } else { T::from(self.new) }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -347,7 +354,7 @@ fn mean_into(data: &[f64], w: Weights, out: &mut [f64]) {
             } else {
                 let old = w.decayed(weight);
                 if mean != x {
-                    let new = w.new;
+                    let new = w.mean_new_weight(old);
                     let om = old * mean;
                     let nx = new * x;
                     let num = om + nx;
@@ -391,7 +398,7 @@ fn extend_mean(out: &mut [f64], data: &[f64], mut mean: Wide, mut weight: Wide, 
             observations += 1;
             let x = Wide::from(x);
             let old = w.decayed(weight);
-            let new = Wide::from(w.new);
+            let new = w.mean_new_weight(old);
             let total = old + new;
             if mean != x {
                 mean = (old * mean + new * x) / total;

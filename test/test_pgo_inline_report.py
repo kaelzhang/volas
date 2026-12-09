@@ -15,6 +15,39 @@ FOLD_CONTAINER = (
     "volas_rs::frame_tf::_$LT$impl$u20$volas_rs..frame..PyDataFrame$GT$::fold_bars"
 )
 EXECUTE_CONTAINER = "volas_directive::exec::execute_node"
+FORMING_CANDIDATE = "volas_core::dataframe::fold_input::bound::CheckpointFold::candidate"
+FORMING_LAND = "volas_core::dataframe::fold_input::bound::PreparedCheckpoint::land_forming"
+FORMING_REPLAY = "volas_core::dataframe::admit::BucketReplay::replay_bucket_columns"
+INVENTORY = (
+    "volas-core|CheckpointFold::candidate|max,column-span|fold proposal\n"
+    "volas-core|BucketReplay::replay_bucket_columns|max,column-span|fold replay\n"
+    "volas-core|PreparedCheckpoint::land_forming|max|fold publication\n"
+    "volas-directive|execute|-|eval\n"
+)
+
+
+def linked_text(
+    *, candidate=FORMING_CANDIDATE, replay=FORMING_REPLAY, land=FORMING_LAND,
+    execute=EXECUTE_CONTAINER, prefix="", suffix="", retired=None,
+):
+    text = f"""Sections:
+Idx Name Size VMA Type
+  0 .text 00004004 00001000 TEXT
+
+Disassembly of section .text:
+00001000 <{prefix}{candidate}{suffix}>:
+1000: ret
+00002000 <{prefix}{land}{suffix}>:
+2000: bl 0x1000
+2004: ret
+00003000 <{prefix}{replay}{suffix}>:
+3000: ret
+00004000 <{prefix}{execute}{suffix}>:
+4000: ret
+"""
+    if retired is not None:
+        text += f"00005000 <{prefix}{retired}{suffix}>:\n5000: ret\n"
+    return text
 
 
 def build_with_symbols(tmp_path, source):
@@ -35,24 +68,23 @@ def test_final_report_covers_inlined_inventory_without_zero_counts(tmp_path, mon
     source = source_hash(ROOT)
     build = build_with_symbols(tmp_path, source)
     monkeypatch.setattr(pgo_asm, "manifest", lambda _: build)
-    monkeypatch.setattr(pgo_asm, "disassemble", lambda *a: f"""00001000 <{prefix}{fold}{suffix}>:
-1000: bl 0x2000
-1004: ret
-00002000 <{prefix}{EXECUTE_CONTAINER}{suffix}>:
-2000: ret
-""")
+    monkeypatch.setattr(pgo_asm, "disassemble", lambda *a: linked_text(prefix=prefix, suffix=suffix, retired=fold))
     inventory = tmp_path / "hot_asm_inventory.txt"
-    inventory.write_text("core|fold_forming_row|max|fold\ndirective|execute|-|eval\n")
+    inventory.write_text(INVENTORY)
     monkeypatch.setattr(pgo_asm, "__file__", str(tmp_path / "pgo_asm.py"))
     monkeypatch.setattr(sys, "argv", ["pgo_asm", "--site", str(site), "--output", str(tmp_path / "report"), "--source", str(ROOT)])
     pgo_asm.main()
     report = json.loads((tmp_path / "report/report.json").read_text())
-    assert set(report["inline_sites"]) == {"fold_forming_row", "execute"}
-    assert report["standalone_missing_symbols"] == ["fold_forming_row", "execute"]
+    assert set(report["inline_sites"]) == {"execute"}
+    assert report["standalone_missing_symbols"] == ["execute"]
     assert report["missing_symbols"] == []
     assert report["status"] == "review-required"
     assert all(f["non_nop"] > 0 for f in report["functions"].values())
-    assert prefix + fold + suffix in report["functions"]
+    assert set(report["functions"]) == {
+        prefix + symbol + suffix
+        for symbol in (FORMING_CANDIDATE, FORMING_REPLAY, FORMING_LAND, EXECUTE_CONTAINER)
+    }
+    assert prefix + fold + suffix not in report["functions"]
     assert all(e["isolated_instruction_count"] is None for e in report["inline_sites"].values())
     assert all("source" in evidence for evidence in report["inline_sites"].values())
 
@@ -106,16 +138,12 @@ def test_incomplete_base_report_cannot_claim_complete_comparison(tmp_path, monke
     (site / "volas_rs.so").touch()
     build = build_with_symbols(tmp_path, source_hash(ROOT))
     monkeypatch.setattr(pgo_asm, "manifest", lambda _: build)
-    monkeypatch.setattr(pgo_asm, "disassemble", lambda *a: f"""00001000 <{FOLD_CONTAINER}>:
-1000: ret
-00002000 <volas_directive::exec::execute_node>:
-2000: ret
-""")
-    (tmp_path / "hot_asm_inventory.txt").write_text("core|fold_forming_row|max|fold\ndirective|execute|-|eval\n")
+    monkeypatch.setattr(pgo_asm, "disassemble", lambda *a: linked_text(retired=FOLD_CONTAINER))
+    (tmp_path / "hot_asm_inventory.txt").write_text(INVENTORY)
     monkeypatch.setattr(pgo_asm, "__file__", str(tmp_path / "pgo_asm.py"))
     base = tmp_path / "base"
     base.mkdir()
-    missing = ["fold_forming_row", "execute"]
+    missing = ["CheckpointFold::candidate", "execute"]
     (base / "report.json").write_text(json.dumps({
         "functions": {}, "missing_symbols": missing, "comparison_complete": False,
     }))
@@ -139,17 +167,12 @@ def inline_report_entry(tmp_path, monkeypatch):
     monkeypatch.setattr(pgo_asm, "output", lambda cmd: (
         "host: aarch64-apple-darwin" if "-Vv" in cmd else "/toolchain"
     ))
-    (tmp_path / "hot_asm_inventory.txt").write_text(
-        "core|fold_forming_row|max|fold\ndirective|execute|-|eval\n"
-    )
+    (tmp_path / "hot_asm_inventory.txt").write_text(INVENTORY)
     monkeypatch.setattr(pgo_asm, "__file__", str(tmp_path / "pgo_asm.py"))
     report_path = tmp_path / "report/report.json"
 
-    def run(fold=FOLD_CONTAINER, execute=EXECUTE_CONTAINER, base=None):
-        monkeypatch.setattr(pgo_asm, "disassemble", lambda *a: (
-            f"00001000 <{fold}>:\n1000: ret\n"
-            f"00002000 <{execute}>:\n2000: ret\n"
-        ))
+    def run(base=None, **symbols):
+        monkeypatch.setattr(pgo_asm, "disassemble", lambda *a: linked_text(**symbols))
         argv = ["pgo_asm", "--site", str(site), "--output", str(report_path.parent), "--source", str(ROOT)]
         if base is not None:
             base_path = tmp_path / "base"
@@ -162,30 +185,50 @@ def inline_report_entry(tmp_path, monkeypatch):
     return run, report_path
 
 
-@pytest.mark.parametrize("item,symbol", [
-    ("execute", "other_volas_directive::exec::execute_node"),
-    ("execute", "other::volas_directive::exec::execute_node"),
-    ("execute", "volas_directive::wrong::execute_node"),
-    ("execute", EXECUTE_CONTAINER + "_other"),
-    ("execute", EXECUTE_CONTAINER + "::h0123456789abcdeg"),
-    ("execute", EXECUTE_CONTAINER + "::h0123456789abcdef_extra"),
-    ("fold_forming_row", "volas_rs::frame_tf::WrongType::fold_bars"),
-    ("fold_forming_row", FOLD_CONTAINER.replace("PyDataFrame", "WrongType")),
-    ("fold_forming_row", "volas_rs::frame_tf::<impl volas_rs::frame::WrongType>::fold_bars"),
-    ("fold_forming_row", "other_" + FOLD_CONTAINER),
-    ("fold_forming_row", FOLD_CONTAINER.replace("..frame..", "..wrong..")),
-    ("fold_forming_row", FOLD_CONTAINER + "_other"),
+@pytest.mark.parametrize("symbol", [
+    "other_volas_directive::exec::execute_node",
+    "other::volas_directive::exec::execute_node",
+    "volas_directive::wrong::execute_node",
+    EXECUTE_CONTAINER + "_other",
+    EXECUTE_CONTAINER + "::h0123456789abcdeg",
+    EXECUTE_CONTAINER + "::h0123456789abcdef_extra",
 ])
-def test_final_entry_rejects_unrelated_inline_container(inline_report_entry, item, symbol):
+def test_final_entry_rejects_unrelated_inline_container(inline_report_entry, symbol):
     run, report_path = inline_report_entry
-    kwargs = {"execute" if item == "execute" else "fold": symbol}
     with pytest.raises(ValueError, match="missing inventory symbols"):
-        run(**kwargs)
+        run(execute=symbol)
     report = json.loads(report_path.read_text())
-    assert report["missing_symbols"] == [item]
+    assert report["missing_symbols"] == ["execute"]
     assert report["comparison_complete"] is False
-    assert item not in report["inline_sites"]
+    assert "execute" not in report["inline_sites"]
     assert symbol not in report["functions"]
+
+
+@pytest.mark.parametrize("entry,symbol,retired,missing", [
+    ("candidate", FORMING_CANDIDATE.replace("CheckpointFold", "WrongType"),
+     "volas_rs::frame_tf::WrongType::fold_bars", ["CheckpointFold::candidate"]),
+    ("replay", FORMING_REPLAY.replace("BucketReplay", "WrongType"),
+     FOLD_CONTAINER.replace("PyDataFrame", "WrongType"), ["BucketReplay::replay_bucket_columns"]),
+    ("land", FORMING_LAND.replace("PreparedCheckpoint", "WrongType"),
+     "volas_rs::frame_tf::<impl volas_rs::frame::WrongType>::fold_bars",
+     ["CheckpointFold::candidate", "PreparedCheckpoint::land_forming"]),
+    ("candidate", "other_" + FORMING_CANDIDATE,
+     "other_" + FOLD_CONTAINER, ["CheckpointFold::candidate"]),
+    ("replay", FORMING_REPLAY.replace("::admit::", "::wrong::"),
+     FOLD_CONTAINER.replace("..frame..", "..wrong.."), ["BucketReplay::replay_bucket_columns"]),
+    ("land", FORMING_LAND + "_other", FOLD_CONTAINER + "_other",
+     ["CheckpointFold::candidate", "PreparedCheckpoint::land_forming"]),
+])
+def test_final_entry_rejects_unrelated_forming_symbols(inline_report_entry, entry, symbol, retired, missing):
+    run, report_path = inline_report_entry
+    with pytest.raises(ValueError, match="missing inventory symbols"):
+        run(**{entry: symbol}, retired=retired)
+    report = json.loads(report_path.read_text())
+    assert report["missing_symbols"] == missing
+    assert report["comparison_complete"] is False
+    assert all(item not in report["inline_sites"] for item in missing)
+    assert symbol not in report["functions"]
+    assert retired not in report["functions"]
 
 
 @pytest.mark.parametrize("missing", [

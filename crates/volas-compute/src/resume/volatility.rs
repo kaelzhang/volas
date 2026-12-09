@@ -5,38 +5,43 @@ use super::{AdmittedWorkspace, IndicatorCursor, Result, VolatilityCodec, Words,
 
 pub(super) struct VolatilityActivity {
     seed: Vec<[f64; 3]>,
-    scratch: [Vec<f64>; 3],
     live: Option<crate::raw::indicators::VolatilityState>,
     poisoned: bool,
     pub(super) seen: usize,
 }
 
 impl VolatilityActivity {
-    pub(super) fn word_len(codec: VolatilityCodec) -> Result<usize> {
-        codec.seed_rows().checked_mul(3)
+    pub(super) fn admits_width(codec: VolatilityCodec, words: usize) -> bool {
+        let Some(payload) = words.checked_sub(3) else { return false; };
+        Self::word_len(codec, payload / 3).ok() == Some(words)
+    }
+
+    pub(super) fn word_len(codec: VolatilityCodec, rows: usize) -> Result<usize> {
+        // The seed stores only the observations before the row that binds it.
+        rows.min(codec.seed_rows() - 1).checked_mul(3)
             .and_then(|words| words.max(codec.bound_words()).checked_add(3)).ok_or_else(capacity_error)
     }
 
-    pub(super) fn live_bytes(codec: VolatilityCodec) -> u128 { codec.seed_rows() as u128 * 48 }
-
-    pub(super) fn new(codec: VolatilityCodec, workspace: &AdmittedWorkspace) -> Result<Self> {
-        let rows = codec.seed_rows();
-        let seed = workspace.alloc_vec::<[f64; 3]>(rows, 0)?;
-        let live = seed.capacity() as u128 * 24;
-        let scratch = [
-            workspace.alloc_vec(rows, live)?,
-            workspace.alloc_vec(rows, live + rows as u128 * 8)?,
-            workspace.alloc_vec(rows, live + rows as u128 * 16)?,
-        ];
-        Ok(Self { seed, scratch, live: None, poisoned: false, seen: 0 })
+    pub(super) fn peak_bytes(codec: VolatilityCodec, rows: usize) -> u128 {
+        let seed_rows = codec.seed_rows();
+        let seed = rows.min(seed_rows - 1) as u128 * size_of::<[f64; 3]>() as u128;
+        if rows >= seed_rows { seed + seed_rows as u128 * size_of::<[f64; 3]>() as u128 }
+        else { seed }
     }
 
-    pub(super) fn advance(&mut self, codec: VolatilityCodec, values: [f64; 3], elapsed: usize) -> Result<Option<f64>> {
+    pub(super) fn new(codec: VolatilityCodec, rows: usize, workspace: &AdmittedWorkspace) -> Result<Self> {
+        let seed = workspace.alloc_vec(rows.min(codec.seed_rows() - 1), 0)?;
+        Ok(Self { seed, live: None, poisoned: false, seen: 0 })
+    }
+
+    pub(super) fn advance(&mut self, codec: VolatilityCodec, values: [f64; 3], elapsed: usize,
+        workspace: &AdmittedWorkspace,
+    ) -> Result<Option<f64>> {
         let minimum = codec.seed_rows();
         let seen = self.seen.saturating_add(1).min(minimum);
         if self.poisoned || values.iter().any(|value| value.is_nan()) {
             self.poisoned = true;
-            self.seed.clear();
+            self.seed = Vec::new();
             self.live = None;
             self.seen = seen;
             return Ok((seen == minimum).then_some(f64::NAN));
@@ -46,20 +51,35 @@ impl VolatilityActivity {
             self.live = Some(live);
             return Ok(Some(value));
         }
+        if seen < minimum {
+            workspace.reserve(&mut self.seed, 1, 0)?;
+            self.seed.push(values);
+            self.seen = seen;
+            return Ok(None);
+        }
+        let resident = self.seed.capacity() as u128 * size_of::<[f64; 3]>() as u128;
+        self.live = Self::seed(codec, values, |slot, scratch| {
+            scratch.extend(self.seed.iter().map(|bar| bar[slot]));
+        }, workspace, resident)?;
+        self.seed = Vec::new();
         self.seen = seen;
-        self.seed.push(values);
-        if seen < minimum { return Ok(None); }
-        for (slot, scratch) in self.scratch.iter_mut().enumerate() {
-            scratch.clear();
-            scratch.extend(self.seed.iter().map(|values| values[slot]));
-        }
-        let bars = std::array::from_fn(|slot| self.scratch[slot].as_slice());
-        self.live = codec.capture(bars);
-        self.seed.clear();
-        if self.live.is_none() {
-            self.poisoned = true;
-        }
+        self.poisoned = self.live.is_none();
         Ok(Some(self.live.map_or(f64::NAN, |live| codec.project(live, values[2]))))
+    }
+
+    fn seed(
+        codec: VolatilityCodec, values: [f64; 3], prior: impl Fn(usize, &mut Vec<f64>),
+        workspace: &AdmittedWorkspace, resident: u128,
+    ) -> Result<Option<crate::raw::indicators::VolatilityState>> {
+        let rows = codec.seed_rows();
+        let capacity = rows.checked_mul(3).ok_or_else(capacity_error)?;
+        let mut scratch = workspace.alloc_vec(capacity, resident)?;
+        for (slot, value) in values.into_iter().enumerate() {
+            prior(slot, &mut scratch);
+            scratch.push(value);
+        }
+        let bars = std::array::from_fn(|slot| &scratch[slot * rows..(slot + 1) * rows]);
+        Ok(codec.capture(bars))
     }
 
     pub(super) fn advance_words(codec: VolatilityCodec, current: &[f64], candidate: &mut [f64],
@@ -77,7 +97,8 @@ impl VolatilityActivity {
             return Ok((next_seen == minimum).then_some(f64::NAN));
         }
         if current[0] == 0.0 && next_seen < minimum {
-            candidate.copy_from_slice(current);
+            candidate.fill(0.0);
+            candidate[..3 + seen * 3].copy_from_slice(&current[..3 + seen * 3]);
             write_integer(next_seen, &mut candidate[1..3]);
             candidate[3 + seen * 3..3 + next_seen * 3].copy_from_slice(&values);
             return Ok(None);
@@ -89,14 +110,9 @@ impl VolatilityActivity {
             let result = codec.advance_typed(&mut live, values, elapsed)?;
             (Some(live), result)
         } else {
-            // The codec consumes three contiguous slices on the one step that completes its seed.
-            let mut scratch = workspace.alloc_vec(3 * minimum, 0)?;
-            for (slot, value) in values.into_iter().enumerate() {
+            let live = Self::seed(codec, values, |slot, scratch| {
                 scratch.extend(current[3..3 + seen * 3].chunks_exact(3).map(|bar| bar[slot]));
-                scratch.push(value);
-            }
-            let bars = std::array::from_fn(|slot| &scratch[slot * minimum..(slot + 1) * minimum]);
-            let live = codec.capture(bars);
+            }, workspace, 0)?;
             (live, live.map_or(f64::NAN, |state| codec.project(state, values[2])))
         };
         // Encode into a fixed local buffer before touching the candidate.

@@ -213,14 +213,14 @@ def test_cog_dense_and_nan_paths_agree():
 
 
 def test_cog_zero_window_sum_is_na():
-    """A window whose values sum to exactly 0 has no center of gravity -> NA
+    """A complete window whose values sum to exactly zero yields a valid NaN
     (exercises the den==0 guard on both the dense-slide and fallback paths)."""
     # dense, sums to 0 over the whole 4-window
     dense = volas.DataFrame({"c": [1.0, -1.0, 1.0, -1.0]})["cog:4@c"]
-    assert dense.isna().to_list()[-1]
-    # with a NaN elsewhere -> fallback path, same zero-sum window -> NA
+    assert dense.isnan().to_list()[-1] and not dense.isna().to_list()[-1]
+    # With a NaN elsewhere, the same zero-sum window still yields valid NaN.
     nanin = volas.DataFrame({"c": [1.0, -1.0, 1.0, -1.0, float("nan")]})["cog:4@c"]
-    assert nanin.isna().to_list()[3]
+    assert nanin.isnan().to_list()[3] and not nanin.isna().to_list()[3]
 
 
 def test_cog_zero_window_sum_in_recurrence_is_na():

@@ -199,6 +199,24 @@ fn divided_by_wide_matches_full_exact_division_at_ties() {
 }
 
 #[test]
+fn a_wide_quotient_keeps_the_ieee_special_from_its_numerator() {
+    let divisor = Wide::of(1.0);
+    for special in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        let mut sum = WideSum::default();
+        sum.add(Wide::new(1.2307692307692308, -56));
+        sum.add_float_product_bounded(Wide::of(special), Wide::of(1.0));
+        let rounded = sum.clone().divided_by(divisor);
+        let borrowed = sum.divided_by_wide(divisor);
+        if special.is_nan() {
+            assert!(rounded.is_nan() && borrowed.is_nan());
+        } else {
+            assert_eq!(rounded, special);
+            assert_eq!(borrowed, special);
+        }
+    }
+}
+
+#[test]
 fn bounded_comoment_matches_full_comoment_for_multi_band_expansions() {
     let mut a = WideSum::default();
     let mut s = WideSum::default();

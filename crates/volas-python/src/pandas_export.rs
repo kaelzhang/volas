@@ -108,7 +108,7 @@ struct Pandas<'py> {
     pd: Bound<'py, PyModule>,
     backend: PandasBackend,
     /// The nullable backend's explicit `string` dtype.
-    strings: TextDtype<'py>,
+    strings: Option<TextDtype<'py>>,
     /// The dtype pandas infers for an object array of strings.
     inferred: Option<TextDtype<'py>>,
 }
@@ -116,7 +116,11 @@ struct Pandas<'py> {
 impl<'py> Pandas<'py> {
     fn new(py: Python<'py>, backend: PandasBackend, columns: &[Column], index: &Index) -> PyResult<Self> {
         let pd = py.import("pandas")?;
-        let strings = TextDtype::of(pd.call_method0("StringDtype")?)?;
+        let strings = if backend == PandasBackend::NumpyNullable {
+            Some(TextDtype::of(pd.call_method0("StringDtype")?)?)
+        } else {
+            None
+        };
         let infers_text = matches!(index.kind(), IndexKind::Str(_)) || (backend == PandasBackend::Numpy && columns.iter().any(|col| {
             col.dtype() == volas_core::DType::Utf8 && col.null_count() < col.len()
         }));
@@ -132,7 +136,7 @@ impl<'py> Pandas<'py> {
     fn arrow_column<'a>(&self, col: &'a Column) -> Option<(ArrowText<'a>, &Bound<'py, PyAny>)> {
         let ColumnView::Str(text, valid) = col.view() else { return None };
         let dtype = if self.backend == PandasBackend::NumpyNullable {
-            &self.strings
+            self.strings.as_ref().expect("nullable string dtype")
         } else {
             self.inferred.as_ref().filter(|_| col.null_count() < col.len())?
         };
@@ -156,7 +160,9 @@ impl<'py> Pandas<'py> {
     fn list_column(&self, plan: &mut ExportPlan, py: Python<'_>, col: &Column) -> PyResult<()> {
         let n = col.len();
         if self.backend == PandasBackend::PyArrow {
-            plan.hold(arrow_buffers(col));
+            for buffer in arrow_buffers(col) {
+                plan.hold(buffer);
+            }
             return Ok(());
         }
         match col.view() {
@@ -193,9 +199,12 @@ impl<'py> Pandas<'py> {
     /// by `build`.
     fn column(&self, py: Python<'py>, build: &mut Build, col: &Column, name: Option<&str>) -> PyResult<Bound<'py, PyAny>> {
         if self.backend == PandasBackend::PyArrow {
-            return build.constructed(&[arrow_buffers(col)], || {
+            return build.constructed(arrow_buffers(col), || {
                 let array = crate::arrow::column_to_pyarrow(py, col)?;
-                self.pd.getattr("arrays")?.getattr("ArrowExtensionArray")?.call1((array,))
+                self.pd
+                    .getattr(pyo3::intern!(py, "arrays"))?
+                    .getattr(pyo3::intern!(py, "ArrowExtensionArray"))?
+                    .call1((array,))
             });
         }
         let n = col.len();
@@ -211,7 +220,7 @@ impl<'py> Pandas<'py> {
             ColumnView::Datetime(..) => {
                 let naive = crate::numpy_export::build_default(py, build, col, name, None)?;
                 let naive = self.pd.call_method("array", (naive,), Some(&uncopied()?))?;
-                build.constructed(&[Buffer::Values { cells: n, itemsize: 8 }], || {
+                build.constructed([Buffer::Values { cells: n, itemsize: 8 }], || {
                     naive.call_method1("tz_localize", (Tz::DATETIME_COLUMN.name(),))
                 })
             }
@@ -245,7 +254,7 @@ impl<'py> Pandas<'py> {
                     return Ok(objects);
                 }
                 let kwargs = uncopied()?;
-                kwargs.set_item("dtype", &self.strings.dtype)?;
+                kwargs.set_item("dtype", &self.strings.as_ref().expect("nullable string dtype").dtype)?;
                 self.pd.call_method("array", (objects,), Some(&kwargs))
             }
             // Integers use the NumPy export (NA becomes NaN); a float holds
@@ -332,7 +341,7 @@ impl<'py> Pandas<'py> {
             let labels = self.pd.call_method("Index", (values,), Some(&kwargs))?;
             match Self::zone(py, index)? {
                 Some(zone) => build
-                    .constructed(&[Buffer::Values { cells: index.len(), itemsize: 8 }], || labels.call_method1("tz_localize", ("UTC",)))?
+                    .constructed([Buffer::Values { cells: index.len(), itemsize: 8 }], || labels.call_method1("tz_localize", ("UTC",)))?
                     .call_method1("tz_convert", (&zone,))?,
                 None => labels,
             }
@@ -361,9 +370,8 @@ impl<'py> Pandas<'py> {
     }
 }
 
-fn arrow_buffers(col: &Column) -> Buffer {
-    let bitmaps = usize::from(col.has_missing()) + usize::from(col.dtype() == volas_core::DType::Bool);
-    Buffer::Values { cells: bitmaps * col.len().div_ceil(64), itemsize: size_of::<u64>() }
+fn arrow_buffers(col: &Column) -> impl Iterator<Item = Buffer> {
+    volas_arrow::ColumnExportPlan::new(col).bitmap_allocations().map(Buffer::ArrowBitmap)
 }
 
 pub(crate) fn frame_plan(py: Python<'_>, df: &DataFrame, backend: PandasBackend) -> PyResult<ExportPlan> {

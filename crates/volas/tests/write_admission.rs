@@ -1,5 +1,6 @@
-use volas::{Column, DataFrame, Index, IndexKind, Tz};
+use volas::{Column, DataFrame, Index, IndexKind, MemoryBudget, ReductionOptions, Tz};
 use volas::time::OpenPeriod;
+use volas_core::FoldLayout;
 
 #[test]
 fn rejected_append_cannot_publish_an_extended_index() {
@@ -51,18 +52,18 @@ fn folded_rows_check_every_column_before_publishing_any_value() {
 
 fn invalid_column_write(action: usize) {
     let op = volas::time::Agg::Sum.as_combine_op();
-        let mut col = Column::i64(vec![1, 2]);
-        let src = Column::i64(vec![9]);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match action {
-            0 => col.set_last_from(&src, 1),
-            1 => col.write_rows(3, &src),
-            2 => col.check_fold_cell(0, op, &src, 1, true).and_then(|write| write.land()),
-            3 => col.check_fold_cell(2, op, &src, 0, false).and_then(|write| write.land()),
-            _ => col.check_reduced_cell(0, op, &src, 1, false).and_then(|write| write.land()),
-        }));
-        assert!(result.is_ok(), "action {action} panicked");
-        assert!(result.unwrap().is_err());
-        assert_eq!(col.as_i64(), Some(&[1, 2][..]));
+    let mut col = Column::i64(vec![1, 2]);
+    let src = Column::i64(vec![9]);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match action {
+        0 => col.set_last_from(&src, 1),
+        1 => col.write_rows(3, &src),
+        2 => col.check_fold_cell(0, op, &src, 1, true).and_then(|write| write.land()),
+        3 => col.check_fold_cell(2, op, &src, 0, false).and_then(|write| write.land()),
+        _ => col.check_fold_cell(0, op, &src, 1, false).and_then(|write| write.land()),
+    }));
+    assert!(result.is_ok(), "action {action} panicked");
+    assert!(result.unwrap().is_err());
+    assert_eq!(col.as_i64(), Some(&[1, 2][..]));
 }
 
 #[test] fn last_write_rejects_invalid_source() { invalid_column_write(0); }
@@ -116,23 +117,32 @@ fn checked_fold_plans_reject_bad_shapes_and_positions_atomically() {
     let src = make("x", vec![2]);
     let op = volas::time::Agg::Last.as_combine_op();
     let before = target.clone();
+    let options = ReductionOptions::default();
+    let mut budget = MemoryBudget::host_default();
+    let layout = FoldLayout::new(&before, |_| op, options).unwrap();
+    let mut checkpoint = layout.seed_checkpoint(&before, &[0], &mut budget).unwrap();
+    let ops = [(0, 0, op)];
     for ops in [vec![(1, 0, op)], vec![(0, 1, op)], vec![(0, 0, op), (0, 0, op)]] {
         assert!(target.check_folded_row(&src, &ops).is_err());
         assert!(target.equals(&before));
     }
-    assert!(target.check_forming_fold(1, &src, 0, &[(0, 0, op)]).is_err());
+    assert!(target.check_forming_fold(1, &src, 0, &ops, options, &mut checkpoint).is_err());
     assert!(target.check_folded_row(&make("x", vec![]), &[(0, 0, op)]).is_err());
     let mut empty = make("x", vec![]);
     assert!(empty.check_folded_row(&src, &[(0, 0, op)]).is_err());
-    for mut checkpoint in [make("y", vec![1]), make("x", vec![1, 2])] {
-        assert!(target.fold_with_checkpoint(&mut checkpoint, &src, &[(0, 0, op)], &[false], false).is_err());
+    for mut previous in [make("y", vec![1]), make("x", vec![1, 2])] {
+        assert!(target.fold_with_checkpoint(&mut previous, &src, &ops, &mut checkpoint, false).is_err());
         assert!(target.equals(&before));
     }
-    assert!(target.fold_with_checkpoint(&mut before.clone(), &src, &[(0, 0, op)], &[], false).is_err());
+    // The operation list must cover the typed checkpoint's raw schema.
+    assert!(target.fold_with_checkpoint(&mut before.clone(), &src, &[], &mut checkpoint, false).is_err());
+    assert!(target.equals(&before));
     target.check_folded_row(&src, &[(0, 0, op)]).unwrap().land().unwrap();
     assert_eq!(target.columns()[0].as_i64(), Some(&[2][..]));
     let sum = volas::time::Agg::Sum.as_combine_op();
-    target.check_forming_fold(0, &src, 0, &[(0, 0, sum)]).unwrap().land().unwrap();
+    let sum_layout = FoldLayout::new(&target, |_| sum, options).unwrap();
+    let mut sum_checkpoint = sum_layout.seed_checkpoint(&target, &[0], &mut budget).unwrap();
+    target.check_forming_fold(0, &src, 0, &[(0, 0, sum)], options, &mut sum_checkpoint).unwrap().land().unwrap();
     assert_eq!(target.columns()[0].as_i64(), Some(&[4][..]));
 }
 

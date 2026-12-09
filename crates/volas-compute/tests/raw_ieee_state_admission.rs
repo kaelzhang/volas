@@ -9,7 +9,31 @@
 //! admit exactly the states reachable from finite inputs (including Supertrend's
 //! infinite bands) and refuse non-finite forged states.
 
-use volas_compute::indicators as complete;
+use volas_compute::{IndicatorCodec, IndicatorKernel as K};
+use volas_core::materialization::AdmittedWorkspace;
+use volas_core::{Clock, Column, IndicatorOptions, MaterializationPlan, MemoryBudget};
+
+fn workspace() -> AdmittedWorkspace {
+    let mut plan = MaterializationPlan::new("IEEE checkpoint tests", 80);
+    let scratch = plan.push_workspace(0, 1 << 20);
+    let mut admitted = plan.admit(&mut MemoryBudget::host_default()).unwrap();
+    let workspace = admitted.workspace(scratch).unwrap();
+    admitted.finish();
+    workspace
+}
+
+fn reject_words(kernel: K, state: &[f64], row: usize, operands: usize) {
+    let codec = IndicatorCodec::new(kernel, IndicatorOptions::default()).unwrap();
+    let workspace = workspace();
+    assert!(codec.restore(state, &workspace).is_err());
+    assert!(codec.inspect_words(state.len(), |i| state[i]).is_err());
+    if codec.ring_node_count().unwrap() == 0 {
+        let mut candidate = vec![SENTINEL; state.len()];
+        assert!(codec.advance_words(state, &mut candidate, row, &vec![None; operands],
+            Clock::Observations, &workspace).is_err());
+        assert_next_untouched(&candidate, "rejected typed checkpoint");
+    }
+}
 use volas_compute::raw::indicators as raw;
 
 const SENTINEL: f64 = f64::from_bits(0x7ff8_0000_0000_0042);
@@ -82,18 +106,20 @@ fn supertrend_finite_infinite_bands_resume_in_both_domains() {
         assert_bits_scalar(val, expected_bar2, "raw supertrend_resume_one");
         assert_bits(&step_next, &next_raw, "raw supertrend_resume_one next");
 
-        // Complete-input batch resume and scalar step.
-        let mut comp_out = vec![SENTINEL];
-        let next_comp = complete::supertrend_resume(&h, &l, &c, 1, 3.0, want_direction, 2, &state, &mut comp_out)
-            .expect("complete supertrend_resume must admit finite-input infinite bands");
-        assert_bits(&comp_out[1..], &full[2..], "complete supertrend_resume");
-        assert_bits(&next_comp, &next_raw, "complete supertrend_resume next");
-
-        let mut comp_step_next = vec![SENTINEL; 7];
-        let comp_val = complete::supertrend_resume_one(&h, &l, &c, 1, 3.0, want_direction, 2, &state, &mut comp_step_next)
-            .expect("complete supertrend_resume_one");
-        assert_bits_scalar(comp_val, expected_bar2, "complete supertrend_resume_one");
-        assert_bits(&comp_step_next, &next_raw, "complete supertrend_resume_one next");
+        let codec = IndicatorCodec::new(K::Volatility(raw::VolatilityCodec::supertrend(1, 3.0, want_direction)),
+            IndicatorOptions::default()).unwrap();
+        let workspace = workspace();
+        let inputs = [Column::f64(h.to_vec()), Column::f64(l.to_vec()), Column::f64(c.to_vec())];
+        let pass = codec.capture_pass(&inputs.each_ref(), 0, 0..3, &[2], &workspace).unwrap();
+        assert!(pass.values.is_valid(2));
+        assert_bits(&[pass.values.get_f64(2)], &full[2..], "typed supertrend capture");
+        let mut restored = codec.restore(pass.points.at(2).unwrap(), &workspace).unwrap();
+        let value = codec.advance_row(&mut restored, 2, &[Some(h[2]), Some(l[2]), Some(c[2])],
+            Clock::Observations, &workspace).unwrap().unwrap();
+        assert_bits_scalar(value, expected_bar2, "typed supertrend step");
+        let mut next = vec![SENTINEL; restored.word_len()];
+        codec.write_words(&restored, &mut next).unwrap();
+        assert_bits(&next, &pass.after, "typed supertrend terminal state");
     }
 
     // Complete domain still refuses NaN bands and non-finite close; both domains refuse invalid trend/ATR.
@@ -104,11 +130,11 @@ fn supertrend_finite_infinite_bands_resume_in_both_domains() {
         [-1.0, 2.0, 1.0, 1.0, f64::NAN, 0.0],
     ] {
         assert!(!raw::supertrend_state_admits(&bad_complete));
-        let mut out = vec![SENTINEL];
-        assert!(complete::supertrend_resume(&h, &l, &c, 1, 3.0, false, 2, &bad_complete, &mut out).is_none());
+        let out = vec![SENTINEL];
+        reject_words(K::Volatility(raw::VolatilityCodec::supertrend(1, 3.0, false)), &bad_complete, 2, 3);
         assert_out_untouched(&out, "complete supertrend refusal");
-        let mut next = vec![SENTINEL; 7];
-        assert!(complete::supertrend_resume_one(&h, &l, &c, 1, 3.0, false, 2, &bad_complete, &mut next).is_none());
+        let next = vec![SENTINEL; 7];
+        reject_words(K::Volatility(raw::VolatilityCodec::supertrend(1, 3.0, false)), &bad_complete, 2, 3);
         assert_next_untouched(&next, "complete supertrend step refusal");
     }
     for bad_both in [
@@ -177,11 +203,11 @@ fn crsi_raw_ieee_state_resumes_and_refusal_preserves_out() {
 
     // Complete-input API still refuses the NaN close-RSI state without mutating out/next.
     assert!(!raw::crsi_state_admits(&s4));
-    let mut comp_out = vec![SENTINEL];
-    assert!(complete::crsi_resume(&x, 1, 1, 1, 4, &s4, &mut comp_out).is_none());
+    let comp_out = vec![SENTINEL];
+    reject_words(K::ConnorsRsi { rsi_len: 1, streak_len: 1, rank_len: 1 }, &s4, 4, 1);
     assert_out_untouched(&comp_out, "complete crsi refusal");
-    let mut comp_next = vec![SENTINEL; 9];
-    assert!(complete::crsi_resume_one(&x, 1, 1, 1, 4, &s4, &mut comp_next).is_none());
+    let comp_next = vec![SENTINEL; 9];
+    reject_words(K::ConnorsRsi { rsi_len: 1, streak_len: 1, rank_len: 1 }, &s4, 4, 1);
     assert_next_untouched(&comp_next, "complete crsi step refusal");
 
     // Raw CRSI still refuses forged structural states (fractional/non-finite streak, negative gain, bad scale).
@@ -212,7 +238,9 @@ fn ema_smma_and_cascade_raw_ieee_states_resume() {
 
         // EMA
         let s = raw::ema_final_state(&x[..from], period).unwrap();
-        assert!(!s[0].is_finite() && !raw::ema_state_admits(&s));
+        assert_eq!(&s[..2], &[0.0, 0.0]);
+        assert_eq!(s[2], if x[from - 1].is_nan() { -1.0 } else { -2.0 });
+        assert!(raw::ema_state_admits(&s));
         let full = raw::ema(x, period);
         let mut out = vec![SENTINEL];
         let next_s = raw::ema_resume(x, period, from, &s, &mut out).expect("raw ema_resume");
@@ -224,16 +252,18 @@ fn ema_smma_and_cascade_raw_ieee_states_resume() {
         let v = raw::ema_resume_one(x, period, from, &s, &mut next).expect("raw ema_resume_one");
         assert_bits_scalar(v, full[from], "raw ema_resume_one");
         assert_bits(&next, &next_s, "raw ema_resume_one next");
-        let mut comp_out = vec![SENTINEL];
-        assert!(complete::ema_resume(x, period, from, &s, &mut comp_out).is_none());
+        let comp_out = vec![SENTINEL];
+        reject_words(K::Smoothing(raw::SmoothingCodec::ema(period)), &s, from, 1);
         assert_out_untouched(&comp_out, "complete ema refusal");
-        let mut comp_next = [SENTINEL; raw::SmoothingCodec::WORDS];
-        assert!(complete::ema_resume_one(x, period, from, &s, &mut comp_next).is_none());
+        let comp_next = [SENTINEL; raw::SmoothingCodec::WORDS];
+        reject_words(K::Smoothing(raw::SmoothingCodec::ema(period)), &s, from, 1);
         assert_next_untouched(&comp_next, "complete ema step refusal");
 
         // SMMA
         let s = raw::smma_final_state(&x[..from], period).unwrap();
-        assert!(!s[0].is_finite() && !raw::smma_state_admits(&s));
+        assert_eq!(&s[..2], &[0.0, 0.0]);
+        assert_eq!(s[2], if x[from - 1].is_nan() { -1.0 } else { -2.0 });
+        assert!(raw::smma_state_admits(&s));
         let full = raw::smma(x, period);
         let mut out = vec![SENTINEL];
         let next_s = raw::smma_resume(x, period, from, &s, &mut out).expect("raw smma_resume");
@@ -242,8 +272,8 @@ fn ema_smma_and_cascade_raw_ieee_states_resume() {
         let v = raw::smma_resume_one(x, period, from, &s, &mut next).expect("raw smma_resume_one");
         assert_bits_scalar(v, full[from], "raw smma_resume_one");
         assert_bits(&next, &next_s, "raw smma_resume_one next");
-        let mut comp_out = vec![SENTINEL];
-        assert!(complete::smma_resume(x, period, from, &s, &mut comp_out).is_none());
+        let comp_out = vec![SENTINEL];
+        reject_words(K::Smoothing(raw::SmoothingCodec::wilder(period)), &s, from, 1);
         assert_out_untouched(&comp_out, "complete smma refusal");
     }
 
@@ -260,7 +290,7 @@ fn ema_smma_and_cascade_raw_ieee_states_resume() {
     let mut next = [SENTINEL; 2];
     assert_bits_scalar(raw::dema_resume_one(&x, 2, from, &s, &mut next).unwrap(), full[from], "raw dema_resume_one");
     assert_bits(&next, &ns, "raw dema_resume_one next");
-    assert!(complete::dema_resume(&x, 2, from, &s, &mut vec![SENTINEL]).is_none());
+    reject_words(K::MovingAverage(raw::MaStage::new(2, 3).unwrap()), &s, from, 1);
 
     let s = raw::tema_final_state(&x[..from], 2).unwrap();
     assert!(!raw::tema_state_admits(&s));
@@ -271,7 +301,7 @@ fn ema_smma_and_cascade_raw_ieee_states_resume() {
     let mut next = [SENTINEL; 3];
     assert_bits_scalar(raw::tema_resume_one(&x, 2, from, &s, &mut next).unwrap(), full[from], "raw tema_resume_one");
     assert_bits(&next, &ns, "raw tema_resume_one next");
-    assert!(complete::tema_resume(&x, 2, from, &s, &mut vec![SENTINEL]).is_none());
+    reject_words(K::MovingAverage(raw::MaStage::new(2, 4).unwrap()), &s, from, 1);
 
     let s = raw::t3_final_state(&x[..from], 2).unwrap();
     assert!(!raw::t3_state_admits(&s));
@@ -282,7 +312,7 @@ fn ema_smma_and_cascade_raw_ieee_states_resume() {
     let mut next = [SENTINEL; 6];
     assert_bits_scalar(raw::t3_resume_one(&x, 2, 0.7, from, &s, &mut next).unwrap(), full[from], "raw t3_resume_one");
     assert_bits(&next, &ns, "raw t3_resume_one next");
-    assert!(complete::t3_resume(&x, 2, 0.7, from, &s, &mut vec![SENTINEL]).is_none());
+    reject_words(K::Tillson { period: 2, vfactor: 0.7 }, &s, from, 1);
 }
 
 /// MACD (main / signal / histogram), TRIX, and KAMA raw IEEE states resume
@@ -303,7 +333,7 @@ fn macd_trix_and_kama_raw_ieee_states_resume() {
     let mut next = [SENTINEL; 2];
     assert_bits_scalar(raw::macd_resume_one(&x, 2, 3, from, &s, &mut next).unwrap(), full[from], "raw macd_resume_one");
     assert_bits(&next, &ns, "raw macd_resume_one next");
-    assert!(complete::macd_resume(&x, 2, 3, from, &s, &mut vec![SENTINEL]).is_none());
+    reject_words(K::Macd { fast: 2, slow: 3, signal: None, histogram: false }, &s, from, 1);
 
     // MACD signal & histogram
     let s = raw::macd_signal_final_state(&x[..from], 2, 3, 2).unwrap();
@@ -320,7 +350,7 @@ fn macd_trix_and_kama_raw_ieee_states_resume() {
             "raw macd_signal_resume_one",
         );
         assert_bits(&next, &ns, "raw macd_signal_resume_one next");
-        assert!(complete::macd_signal_resume(&x, 2, 3, 2, hist, from, &s, &mut vec![SENTINEL]).is_none());
+        reject_words(K::Macd { fast: 2, slow: 3, signal: Some(2), histogram: hist }, &s, from, 1);
     }
     let bad_scale = [1.0, 1.0, 1.0, 2.0, 0.0];
     let mut out = vec![SENTINEL];
@@ -337,8 +367,7 @@ fn macd_trix_and_kama_raw_ieee_states_resume() {
     let mut next = [SENTINEL; 5];
     assert_bits_scalar(raw::trix_resume_one(&x, 2, from, &s, &mut next).unwrap(), full[from], "raw trix_resume_one");
     assert_bits(&next, &ns, "raw trix_resume_one next");
-    assert!(complete::trix_resume(&x, 2, from, &s, &mut vec![SENTINEL]).is_none());
-    assert!(complete::trix_resume_one(&x, 2, from, &s, &mut [SENTINEL; 5]).is_none());
+    assert!(!raw::trix_state_admits(&s));
     let mut out = vec![SENTINEL];
     assert!(raw::trix_resume(&x, 2, from, &[1.0, 1.0, 1.0, 513.0, 0.0], &mut out).is_none());
     assert_out_untouched(&out, "raw trix bad scale");
@@ -353,8 +382,7 @@ fn macd_trix_and_kama_raw_ieee_states_resume() {
     let mut next = [SENTINEL; 3];
     assert_bits_scalar(raw::kama_resume_one(&x, 2, from, &s, &mut next).unwrap(), full[from], "raw kama_resume_one");
     assert_bits(&next, &ns, "raw kama_resume_one next");
-    assert!(complete::kama_resume(&x, 2, from, &s, &mut vec![SENTINEL]).is_none());
-    assert!(complete::kama_resume_one(&x, 2, from, &s, &mut [SENTINEL; 3]).is_none());
+    reject_words(K::MovingAverage(raw::MaStage::new(2, 6).unwrap()), &s, from, 1);
     let mut out = vec![SENTINEL];
     assert!(raw::kama_resume(&x, 2, from, &[1.0, -1.0, 0.0], &mut out).is_none());
     assert_out_untouched(&out, "raw kama negative volatility");
@@ -381,13 +409,19 @@ fn volatility_family_raw_ieee_states_resume() {
         let mut next = [SENTINEL; 3];
         assert_bits_scalar(raw::atr_resume_one(&h, &l, &c, period, from, &s, &mut next).unwrap(), full[from], "raw atr_resume_one");
         assert_bits(&next, &ns, "raw atr_resume_one next");
-        assert!(complete::atr_resume(&h, &l, &c, period, from, &s, &mut vec![SENTINEL]).is_none());
-        assert!(complete::atr_resume_one(&h, &l, &c, period, from, &s, &mut [SENTINEL; 3]).is_none());
-        // Forged ±inf and unlowered negative ATR are refused even in raw mode.
+        reject_words(K::Volatility(raw::VolatilityCodec::atr(period)), &s, from, 3);
+        // Positive infinity participates as a nonnegative true range.
         for forged in [f64::INFINITY, f64::NEG_INFINITY, -1.0] {
             let mut out = vec![SENTINEL];
-            assert!(raw::atr_resume(&h, &l, &c, period, from, &[forged, 0.0, 0.0], &mut out).is_none());
-            assert_out_untouched(&out, "raw atr forged refusal");
+            let result = raw::atr_resume(&h, &l, &c, period, from, &[forged, 0.0, 0.0], &mut out);
+            if forged.is_sign_positive() {
+                let expected = if period == 1 { 3.0 } else { f64::INFINITY };
+                assert_bits(&out, &[SENTINEL, expected], "raw atr with a positive infinite state");
+                assert_bits(&result.unwrap(), &[expected, 0.0, 0.0], "raw atr continued state");
+            } else {
+                assert!(result.is_none());
+                assert_out_untouched(&out, "raw atr forged refusal");
+            }
         }
     }
 
@@ -401,9 +435,11 @@ fn volatility_family_raw_ieee_states_resume() {
     let mut next = [SENTINEL; 3];
     assert_bits_scalar(raw::natr_resume_one(&h, &l, &c, 1, from, &s, &mut next).unwrap(), full[from], "raw natr_resume_one");
     assert_bits(&next, &ns, "raw natr_resume_one next");
-    assert!(complete::natr_resume(&h, &l, &c, 1, from, &s, &mut vec![SENTINEL]).is_none());
-    assert!(complete::natr_resume_one(&h, &l, &c, 1, from, &s, &mut [SENTINEL; 3]).is_none());
-    assert!(raw::natr_resume(&h, &l, &c, 1, from, &[f64::INFINITY, 0.0, 0.0], &mut vec![SENTINEL]).is_none());
+    reject_words(K::Volatility(raw::VolatilityCodec::natr(1)), &s, from, 3);
+    let mut out = vec![SENTINEL];
+    let continued = raw::natr_resume(&h, &l, &c, 1, from, &[f64::INFINITY, 0.0, 0.0], &mut out).unwrap();
+    assert_bits(&continued, &[3.0, 0.0, 0.0], "raw natr continued state");
+    assert_bits(&out, &[SENTINEL, (3.0 / 13.0) * 100.0], "raw natr output");
     assert!(raw::natr_resume(&h, &l, &c, 1, from, &[1.0, 513.0, 0.0], &mut vec![SENTINEL]).is_none());
 
     // KCW
@@ -416,8 +452,7 @@ fn volatility_family_raw_ieee_states_resume() {
     let mut next = [SENTINEL; 6];
     assert_bits_scalar(raw::kcw_resume_one(&c, &h, &l, 1, 1, 2.0, from, &s, &mut next).unwrap(), full[from], "raw kcw_resume_one");
     assert_bits(&next, &ns, "raw kcw_resume_one next");
-    assert!(complete::kcw_resume(&c, &h, &l, 1, 1, 2.0, from, &s, &mut vec![SENTINEL]).is_none());
-    assert!(complete::kcw_resume_one(&c, &h, &l, 1, 1, 2.0, from, &s, &mut [SENTINEL; 6]).is_none());
+    reject_words(K::Volatility(raw::VolatilityCodec::width(1, 1, 2.0)), &s, from, 3);
     assert!(raw::kcw_resume(&c, &h, &l, 1, 1, 2.0, from, &[1.0, 0.0, 0.0, 1.0, 513.0, 0.0], &mut vec![SENTINEL]).is_none());
 
     // Keltner Band
@@ -434,7 +469,7 @@ fn volatility_family_raw_ieee_states_resume() {
         "raw keltner_band_resume_one",
     );
     assert_bits(&next, &ns, "raw keltner_band_resume_one next");
-    assert!(complete::keltner_band_resume(&c, &h, &l, 1, 1, 2.0, true, from, &s, &mut vec![SENTINEL]).is_none());
+    reject_words(K::Volatility(raw::VolatilityCodec::keltner(1, 1, 2.0, true)), &s, from, 3);
     assert!(raw::keltner_band_resume(&c, &h, &l, 1, 1, 2.0, true, from, &[1.0, 0.0, 0.0, f64::INFINITY, 0.0, 0.0], &mut vec![SENTINEL]).is_none());
 }
 
@@ -445,15 +480,13 @@ fn rsi_cmo_and_stochrsi_raw_ieee_states_resume() {
     let x = [10.0, 12.0, 11.0, f64::NAN, 13.0, 15.0];
     let from = 4;
 
-    for (name, full, state_fn, resume_fn, step_fn, comp_resume, comp_step) in [
+    for (name, full, state_fn, resume_fn, step_fn) in [
         (
             "rsi",
             raw::rsi(&x, 2),
             raw::rsi_final_state as fn(&[f64], usize) -> Option<Vec<f64>>,
             raw::rsi_resume as fn(&[f64], usize, usize, &[f64], &mut Vec<f64>) -> Option<Vec<f64>>,
             raw::rsi_resume_one as fn(&[f64], usize, usize, &[f64], &mut [f64]) -> Option<f64>,
-            complete::rsi_resume as fn(&[f64], usize, usize, &[f64], &mut Vec<f64>) -> Option<Vec<f64>>,
-            complete::rsi_resume_one as fn(&[f64], usize, usize, &[f64], &mut [f64]) -> Option<f64>,
         ),
         (
             "cmo",
@@ -461,8 +494,6 @@ fn rsi_cmo_and_stochrsi_raw_ieee_states_resume() {
             raw::cmo_final_state,
             raw::cmo_resume,
             raw::cmo_resume_one,
-            complete::cmo_resume,
-            complete::cmo_resume_one,
         ),
     ] {
         let s = state_fn(&x[..from], 2).unwrap();
@@ -477,9 +508,9 @@ fn rsi_cmo_and_stochrsi_raw_ieee_states_resume() {
             cur = next.to_vec();
         }
         assert_bits(&cur, &ns, name);
-        assert!(comp_resume(&x, 2, from, &s, &mut vec![SENTINEL]).is_none());
-        let mut cnext = [SENTINEL; 4];
-        assert!(comp_step(&x, 2, from, &s, &mut cnext).is_none());
+        reject_words(K::GainLoss(if name == "rsi" { raw::GainLossCodec::rsi(2) } else { raw::GainLossCodec::cmo(2) }), &s, from, 1);
+        let cnext = [SENTINEL; 4];
+        reject_words(K::GainLoss(if name == "rsi" { raw::GainLossCodec::rsi(2) } else { raw::GainLossCodec::cmo(2) }), &s, from, 1);
         assert_next_untouched(&cnext, name);
         for forged in [[-1.0, 0.0, 0.0, 0.0], [f64::NEG_INFINITY, 0.0, 0.0, 0.0], [1.0, 1.0, 2.0, 0.0]] {
             let mut out = vec![SENTINEL];
@@ -496,7 +527,7 @@ fn rsi_cmo_and_stochrsi_raw_ieee_states_resume() {
     let ns1 = raw::cmo_resume(&x, 1, from, &s1, &mut out1).unwrap();
     assert_bits(&out1[1..], &full1[from..], "raw cmo_resume period=1");
     assert_bits(&ns1, &raw::cmo_final_state(&x, 1).unwrap(), "raw cmo_resume period=1 state");
-    assert!(complete::cmo_resume(&x, 1, from, &s1, &mut vec![SENTINEL]).is_none());
+    reject_words(K::GainLoss(raw::GainLossCodec::cmo(1)), &s1, from, 1);
     let mut bad_out1 = vec![SENTINEL];
     assert!(raw::cmo_resume(&x, 1, from, &[-1.0, 0.0, 0.0, 0.0], &mut bad_out1).is_none());
     assert_out_untouched(&bad_out1, "raw cmo_resume period=1 forged");
@@ -513,7 +544,7 @@ fn rsi_cmo_and_stochrsi_raw_ieee_states_resume() {
         let mut out = vec![SENTINEL];
         assert!(raw::stochrsi_resume(&x, 2, 2, is_d, 2, 0, from, &s, &mut out).is_some());
         assert_bits(&out[1..], &full[from..], "raw stochrsi_resume");
-        assert!(complete::stochrsi_resume(&x, 2, 2, is_d, 2, 0, from, &s, &mut vec![SENTINEL]).is_none());
+        reject_words(K::Stochastic { period: 2, stages: [if is_d { raw::MaStage::new(2, 0) } else { None }, None], rsi_period: Some(2) }, &s, from, 1);
         let mut bad_rsi = s.clone();
         bad_rsi[3] = 150.0; // out of [0, 100]
         let mut out = vec![SENTINEL];
@@ -534,7 +565,7 @@ fn directional_family_raw_ieee_states_resume() {
     // +DM / -DM (use -inf low for -DM so its running sum carries +inf)
     let h_fin = [10.0, 12.0, 14.0, 13.0, 15.0, 16.0, 16.5, 17.0];
     let l_neg = [8.0, 9.0, 10.0, 11.0, 12.0, 13.0, f64::NEG_INFINITY, 15.0];
-    for (name, hh, ll, full, sp, res, step, comp, comp_step) in [
+    for (name, hh, ll, full, sp, res, step) in [
         (
             "plus_dm",
             &h[..],
@@ -543,8 +574,6 @@ fn directional_family_raw_ieee_states_resume() {
             raw::plus_dm_final_state(&h[..from], &l[..from], 2).unwrap(),
             raw::plus_dm_resume as fn(&[f64], &[f64], usize, usize, &[f64], &mut Vec<f64>) -> Option<Vec<f64>>,
             raw::plus_dm_resume_one as fn(&[f64], &[f64], usize, usize, &[f64], &mut [f64]) -> Option<f64>,
-            complete::plus_dm_resume as fn(&[f64], &[f64], usize, usize, &[f64], &mut Vec<f64>) -> Option<Vec<f64>>,
-            complete::plus_dm_resume_one as fn(&[f64], &[f64], usize, usize, &[f64], &mut [f64]) -> Option<f64>,
         ),
         (
             "minus_dm",
@@ -554,8 +583,6 @@ fn directional_family_raw_ieee_states_resume() {
             raw::minus_dm_final_state(&h_fin[..from], &l_neg[..from], 2).unwrap(),
             raw::minus_dm_resume,
             raw::minus_dm_resume_one,
-            complete::minus_dm_resume,
-            complete::minus_dm_resume_one,
         ),
     ] {
         assert!(!raw::dm_state_admits(&sp), "{name}");
@@ -565,23 +592,21 @@ fn directional_family_raw_ieee_states_resume() {
         let mut next = [SENTINEL; 3];
         assert_bits_scalar(step(hh, ll, 2, from, &sp, &mut next).unwrap(), full[from], name);
         assert_bits(&next, &ns, name);
-        assert!(comp(hh, ll, 2, from, &sp, &mut vec![SENTINEL]).is_none(), "{name}");
-        let mut cnext = [SENTINEL; 3];
-        assert!(comp_step(hh, ll, 2, from, &sp, &mut cnext).is_none(), "{name}");
+        reject_words(K::Directional { line: if name == "plus_dm" { raw::DirectionalLine::PlusMovement } else { raw::DirectionalLine::MinusMovement }, period: 2 }, &sp, from, 2);
+        let cnext = [SENTINEL; 3];
+        reject_words(K::Directional { line: if name == "plus_dm" { raw::DirectionalLine::PlusMovement } else { raw::DirectionalLine::MinusMovement }, period: 2 }, &sp, from, 2);
         assert_next_untouched(&cnext, name);
         assert!(res(hh, ll, 2, from, &[-1.0, 0.0, 0.0], &mut vec![SENTINEL]).is_none(), "{name}");
     }
 
     // +DI / -DI
-    for (name, full, sdi, res, step, comp, comp_step) in [
+    for (name, full, sdi, res, step) in [
         (
             "plus_di",
             raw::plus_di(&h, &l, &c, 2),
             raw::plus_di_final_state(&h[..from], &l[..from], &c[..from], 2).unwrap(),
             raw::plus_di_resume as fn(&[f64], &[f64], &[f64], usize, usize, &[f64], &mut Vec<f64>) -> Option<Vec<f64>>,
             raw::plus_di_resume_one as fn(&[f64], &[f64], &[f64], usize, usize, &[f64], &mut [f64]) -> Option<f64>,
-            complete::plus_di_resume as fn(&[f64], &[f64], &[f64], usize, usize, &[f64], &mut Vec<f64>) -> Option<Vec<f64>>,
-            complete::plus_di_resume_one as fn(&[f64], &[f64], &[f64], usize, usize, &[f64], &mut [f64]) -> Option<f64>,
         ),
         (
             "minus_di",
@@ -589,8 +614,6 @@ fn directional_family_raw_ieee_states_resume() {
             raw::minus_di_final_state(&h[..from], &l[..from], &c[..from], 2).unwrap(),
             raw::minus_di_resume,
             raw::minus_di_resume_one,
-            complete::minus_di_resume,
-            complete::minus_di_resume_one,
         ),
     ] {
         assert!(!raw::di_state_admits(&sdi), "{name}");
@@ -600,21 +623,18 @@ fn directional_family_raw_ieee_states_resume() {
         let mut next = [SENTINEL; 5];
         assert_bits_scalar(step(&h, &l, &c, 2, from, &sdi, &mut next).unwrap(), full[from], name);
         assert_bits(&next, &ns, name);
-        assert!(comp(&h, &l, &c, 2, from, &sdi, &mut vec![SENTINEL]).is_none(), "{name}");
-        assert!(comp_step(&h, &l, &c, 2, from, &sdi, &mut [SENTINEL; 5]).is_none(), "{name}");
+        reject_words(K::Directional { line: if name == "plus_di" { raw::DirectionalLine::PlusIndicator } else { raw::DirectionalLine::MinusIndicator }, period: 2 }, &sdi, from, 3);
         assert!(res(&h, &l, &c, 2, from, &[-1.0, 1.0, 1.0, 0.0, 0.0], &mut vec![SENTINEL]).is_none(), "{name}");
     }
 
     // DX / ADX
-    for (name, full, s, res, step, comp, comp_step) in [
+    for (name, full, s, res, step) in [
         (
             "dx",
             raw::dx(&h, &l, &c, 2),
             raw::dx_final_state(&h[..from], &l[..from], &c[..from], 2).unwrap(),
             raw::dx_resume as fn(&[f64], &[f64], &[f64], usize, usize, &[f64], &mut Vec<f64>) -> Option<Vec<f64>>,
             raw::dx_resume_one as fn(&[f64], &[f64], &[f64], usize, usize, &[f64], &mut [f64]) -> Option<f64>,
-            complete::dx_resume as fn(&[f64], &[f64], &[f64], usize, usize, &[f64], &mut Vec<f64>) -> Option<Vec<f64>>,
-            complete::dx_resume_one as fn(&[f64], &[f64], &[f64], usize, usize, &[f64], &mut [f64]) -> Option<f64>,
         ),
         (
             "adx",
@@ -622,8 +642,6 @@ fn directional_family_raw_ieee_states_resume() {
             raw::adx_final_state(&h[..from], &l[..from], &c[..from], 2).unwrap(),
             raw::adx_resume,
             raw::adx_resume_one,
-            complete::adx_resume,
-            complete::adx_resume_one,
         ),
     ] {
         assert!(!raw::dx_state_admits(&s));
@@ -633,8 +651,7 @@ fn directional_family_raw_ieee_states_resume() {
         let mut next = [SENTINEL; 6];
         assert_bits_scalar(step(&h, &l, &c, 2, from, &s, &mut next).unwrap(), full[from], name);
         assert_bits(&next, &ns, name);
-        assert!(comp(&h, &l, &c, 2, from, &s, &mut vec![SENTINEL]).is_none());
-        assert!(comp_step(&h, &l, &c, 2, from, &s, &mut [SENTINEL; 6]).is_none());
+        reject_words(K::Directional { line: if name == "dx" { raw::DirectionalLine::Dx } else { raw::DirectionalLine::Adx }, period: 2 }, &s, from, 3);
         for bad_prev in [-1.0, 101.0, f64::INFINITY] {
             let mut forged = [1.0, 1.0, 2.0, 0.0, 0.0, bad_prev];
             let mut out = vec![SENTINEL];
@@ -655,8 +672,7 @@ fn directional_family_raw_ieee_states_resume() {
     let mut next = [SENTINEL; 7];
     assert_bits_scalar(raw::adxr_resume_one(&h, &l, &c, 2, from, &sadxr, &mut next).unwrap(), full[from], "raw adxr_resume_one");
     assert_bits(&next, &ns, "raw adxr_resume_one next");
-    assert!(complete::adxr_resume(&h, &l, &c, 2, from, &sadxr, &mut vec![SENTINEL]).is_none());
-    assert!(complete::adxr_resume_one(&h, &l, &c, 2, from, &sadxr, &mut [SENTINEL; 7]).is_none());
+    reject_words(K::Directional { line: raw::DirectionalLine::Adxr, period: 2 }, &sadxr, from, 3);
     assert!(raw::adxr_resume(&h, &l, &c, 2, from, &[1.0, 1.0, 2.0, 0.0, 0.0, 50.0, 150.0], &mut vec![SENTINEL]).is_none());
 }
 
@@ -681,7 +697,7 @@ fn volume_cumulative_oscillator_and_wide_families_raw_ieee_states_resume() {
     let mut next = [SENTINEL; 4];
     assert_bits_scalar(raw::obv_resume_one(&c, &v, from, &s, &mut next).unwrap(), full[from], "raw obv_resume_one");
     assert_bits(&next, &ns, "raw obv_resume_one next");
-    assert!(complete::obv_resume(&c, &v, from, &s, &mut vec![SENTINEL]).is_none());
+    reject_words(K::CumulativeVolume(raw::CumulativeVolume::Obv), &s, from, 2);
     assert!(raw::obv_resume(&c, &v, from, &[1.0, 2.0, 0.0, 1.0], &mut vec![SENTINEL]).is_none());
 
     // AD
@@ -694,8 +710,7 @@ fn volume_cumulative_oscillator_and_wide_families_raw_ieee_states_resume() {
     let mut next = [SENTINEL; 3];
     assert_bits_scalar(raw::ad_resume_one(&h, &l, &c, &v, from, &s, &mut next).unwrap(), full[from], "raw ad_resume_one");
     assert_bits(&next, &ns, "raw ad_resume_one next");
-    assert!(complete::ad_resume(&h, &l, &c, &v, from, &s, &mut vec![SENTINEL]).is_none());
-    assert!(complete::ad_resume_one(&h, &l, &c, &v, from, &s, &mut [SENTINEL; 3]).is_none());
+    reject_words(K::CumulativeVolume(raw::CumulativeVolume::Ad), &s, from, 4);
     assert!(raw::ad_resume(&h, &l, &c, &v, from, &[1.0, 2.0, 0.0], &mut vec![SENTINEL]).is_none());
 
     // ADOSC
@@ -705,7 +720,7 @@ fn volume_cumulative_oscillator_and_wide_families_raw_ieee_states_resume() {
     let mut out = vec![SENTINEL];
     assert!(raw::adosc_resume(&h, &l, &c, &v, 1, 2, from, &s, &mut out).is_some());
     assert_bits(&out[1..], &full[from..], "raw adosc_resume");
-    assert!(complete::adosc_resume(&h, &l, &c, &v, 1, 2, from, &s, &mut vec![SENTINEL]).is_none());
+    reject_words(K::CumulativeVolume(raw::CumulativeVolume::AdOsc { fast: 1, slow: 2 }), &s, from, 4);
     assert!(raw::adosc_resume(&h, &l, &c, &v, 1, 2, from, &[1.0, 1.0, 1.0, 2.0, 0.0], &mut vec![SENTINEL]).is_none());
 
     // WAD
@@ -718,7 +733,7 @@ fn volume_cumulative_oscillator_and_wide_families_raw_ieee_states_resume() {
     let mut next = [SENTINEL; 4];
     assert_bits_scalar(raw::wad_resume_one(&h, &l, &c, from, &s, &mut next).unwrap(), full[from], "raw wad_resume_one");
     assert_bits(&next, &ns, "raw wad_resume_one next");
-    assert!(complete::wad_resume(&h, &l, &c, from, &s, &mut vec![SENTINEL]).is_none());
+    reject_words(K::CumulativeVolume(raw::CumulativeVolume::Wad), &s, from, 3);
     assert!(raw::wad_resume(&h, &l, &c, from, &[1.0, 2.0, 0.0, 1.0], &mut vec![SENTINEL]).is_none());
 
     // PVT / NVI / PVI (prior close / volume non-finite in raw mode)
@@ -731,18 +746,16 @@ fn volume_cumulative_oscillator_and_wide_families_raw_ieee_states_resume() {
     let mut next = [SENTINEL; 4];
     assert_bits_scalar(raw::pvt_resume_one(&c, &v, from, &s, &mut next).unwrap(), full[from], "raw pvt_resume_one");
     assert_bits(&next, &ns, "raw pvt_resume_one next");
-    assert!(complete::pvt_resume(&c, &v, from, &s, &mut vec![SENTINEL]).is_none());
+    reject_words(K::CumulativeVolume(raw::CumulativeVolume::Pvt), &s, from, 2);
     assert!(raw::pvt_resume(&c, &v, from, &[0.0, 2.0, 0.0, 1.0], &mut vec![SENTINEL]).is_none());
 
-    for (name, full, s, res, step, comp, comp_step) in [
+    for (name, full, s, res, step) in [
         (
             "nvi",
             raw::nvi(&c, &v),
             raw::nvi_final_state(&c[..from], &v[..from]).unwrap(),
             raw::nvi_resume as fn(&[f64], &[f64], usize, &[f64; 5], &mut Vec<f64>) -> Option<Vec<f64>>,
             raw::nvi_resume_one as fn(&[f64], &[f64], usize, &[f64], &mut [f64]) -> Option<f64>,
-            complete::nvi_resume as fn(&[f64], &[f64], usize, &[f64], &mut Vec<f64>) -> Option<Vec<f64>>,
-            complete::nvi_resume_one as fn(&[f64], &[f64], usize, &[f64], &mut [f64]) -> Option<f64>,
         ),
         (
             "pvi",
@@ -750,8 +763,6 @@ fn volume_cumulative_oscillator_and_wide_families_raw_ieee_states_resume() {
             raw::pvi_final_state(&c[..from], &v[..from]).unwrap(),
             raw::pvi_resume,
             raw::pvi_resume_one,
-            complete::pvi_resume,
-            complete::pvi_resume_one,
         ),
     ] {
         assert_eq!(s.len(), 5, "{name}: captured width");
@@ -764,11 +775,11 @@ fn volume_cumulative_oscillator_and_wide_families_raw_ieee_states_resume() {
         let mut next = [SENTINEL; 5];
         assert_bits_scalar(step(&c, &v, from, &s, &mut next).unwrap(), full[from], name);
         assert_bits(&next, &ns, name);
-        let mut refused = vec![SENTINEL];
-        assert!(comp(&c, &v, from, &s, &mut refused).is_none());
+        let refused = vec![SENTINEL];
+        reject_words(K::CumulativeVolume(if name == "nvi" { raw::CumulativeVolume::Nvi } else { raw::CumulativeVolume::Pvi }), &s, from, 2);
         assert_bits(&refused, &[SENTINEL], name);
-        let mut refused_next = [SENTINEL; 5];
-        assert!(comp_step(&c, &v, from, &s, &mut refused_next).is_none());
+        let refused_next = [SENTINEL; 5];
+        reject_words(K::CumulativeVolume(if name == "nvi" { raw::CumulativeVolume::Nvi } else { raw::CumulativeVolume::Pvi }), &s, from, 2);
         assert_bits(&refused_next, &[SENTINEL; 5], name);
     }
 
@@ -783,7 +794,7 @@ fn volume_cumulative_oscillator_and_wide_families_raw_ieee_states_resume() {
         let mut out = vec![SENTINEL];
         assert!(raw::kdj_resume(&h, &l, &c, 2, 2, 2, line, from, &s, &mut out).is_some());
         assert_bits(&out[1..], &full[from..], "raw kdj_resume");
-        assert!(complete::kdj_resume(&h, &l, &c, 2, 2, 2, line, from, &s, &mut vec![SENTINEL]).is_none());
+        reject_words(K::Kdj { period_rsv: 2, period_k: 2, period_d: 2, init: 50.0, line }, &s, from, 3);
     }
 
     // EFI (needs one finite force bar to seed before the NaN bar)
@@ -799,7 +810,7 @@ fn volume_cumulative_oscillator_and_wide_families_raw_ieee_states_resume() {
     let mut next = [SENTINEL; 4];
     assert_bits_scalar(raw::efi_resume_one(&ce, &ve, 1, from_e, &s, &mut next).unwrap(), full[from_e], "raw efi_resume_one");
     assert_bits(&next, &ns, "raw efi_resume_one next");
-    assert!(complete::efi_resume(&ce, &ve, 1, from_e, &s, &mut vec![SENTINEL]).is_none());
+    reject_words(K::ElderForce { period: 1 }, &s, from_e, 2);
     assert!(raw::efi_resume(&ce, &ve, 1, from_e, &[1.5, 500.0, 0.0, 10.0], &mut vec![SENTINEL]).is_none());
     assert!(raw::efi_resume(&ce, &ve, 1, from_e, &[0.5, 2048.0, 0.0, 10.0], &mut vec![SENTINEL]).is_none());
 
@@ -813,7 +824,7 @@ fn volume_cumulative_oscillator_and_wide_families_raw_ieee_states_resume() {
     let mut next = [SENTINEL; 4];
     assert_bits_scalar(raw::asi_resume_one(&o, &h, &l, &c, 3.0, from, &s, &mut next).unwrap(), full[from], "raw asi_resume_one");
     assert_bits(&next, &ns, "raw asi_resume_one next");
-    assert!(complete::asi_resume(&o, &h, &l, &c, 3.0, from, &s, &mut vec![SENTINEL]).is_none());
+    reject_words(K::AccumulativeSwing { limit: 3.0 }, &s, from, 4);
     assert!(raw::asi_resume(&o, &h, &l, &c, 3.0, from, &[1.5, 500.0, 10.0, 9.0], &mut vec![SENTINEL]).is_none());
 
     // TSI
@@ -827,7 +838,7 @@ fn volume_cumulative_oscillator_and_wide_families_raw_ieee_states_resume() {
     let mut next = [SENTINEL; 7];
     assert_bits_scalar(raw::tsi_resume_one(&ct, 1, 1, 4, &s, &mut next).unwrap(), full[4], "raw tsi_resume_one");
     assert_bits(&next, &ns, "raw tsi_resume_one next");
-    assert!(complete::tsi_resume(&ct, 1, 1, 4, &s, &mut vec![SENTINEL]).is_none());
+    assert!(!raw::tsi_state_admits(&s));
     assert!(raw::tsi_resume(&ct, 1, 1, 4, &[1.0, 1.0, -1.0, 1.0, 0.0, 0.0, 10.0], &mut vec![SENTINEL]).is_none());
     assert!(raw::tsi_resume(&ct, 1, 1, 4, &[1.0, 1.0, 1.0, 1.0, 513.0, 0.0, 10.0], &mut vec![SENTINEL]).is_none());
 
@@ -844,8 +855,7 @@ fn volume_cumulative_oscillator_and_wide_families_raw_ieee_states_resume() {
     let mut next = vec![SENTINEL; s.len()];
     assert_bits_scalar(raw::mass_index_resume_one(&hm, &lm, 3, 21, &s, &mut next).unwrap(), full[21], "raw mass_index_resume_one");
     assert_bits(&next, &ns, "raw mass_index_resume_one next");
-    assert!(complete::mass_index_resume(&hm, &lm, 3, 21, &s, &mut vec![SENTINEL]).is_none());
-    assert!(complete::mass_index_resume_one(&hm, &lm, 3, 21, &s, &mut vec![SENTINEL; s.len()]).is_none());
+    assert!(!raw::mass_index_state_admits(3, &s));
     // Mass Index uses Order::AddReadDrop (max bad = n - 1): bad == n must be refused everywhere.
     let mut clean_h = hm.clone();
     clean_h[20] = 13.0;
@@ -876,8 +886,7 @@ fn sar_hilbert_and_mama_raw_ieee_states_resume() {
     let mut next = [SENTINEL; 6];
     assert_bits_scalar(raw::sar_resume_one(&h, &l, 0.02, 0.2, from, &s, &mut next).unwrap(), full[from], "raw sar_resume_one");
     assert_bits(&next, &ns, "raw sar_resume_one next");
-    assert!(complete::sar_resume(&h, &l, 0.02, 0.2, from, &s, &mut vec![SENTINEL]).is_none());
-    assert!(complete::sar_resume_one(&h, &l, 0.02, 0.2, from, &s, &mut [SENTINEL; 6]).is_none());
+    reject_words(K::Sar { acceleration: 0.02, maximum: 0.2 }, &s, from, 2);
     for bad_dir in [-1.0, 2.0, f64::NAN] {
         let mut forged = s.clone();
         forged[0] = bad_dir;
@@ -897,8 +906,7 @@ fn sar_hilbert_and_mama_raw_ieee_states_resume() {
         "raw sarext_resume_one",
     );
     assert_bits(&next, &ns, "raw sarext_resume_one next");
-    assert!(complete::sarext_resume(&h, &l, 0.0, 0.02, 0.02, 0.2, 0.02, 0.02, 0.2, from, &se, &mut vec![SENTINEL]).is_none());
-    assert!(complete::sarext_resume_one(&h, &l, 0.0, 0.02, 0.02, 0.2, 0.02, 0.02, 0.2, from, &se, &mut [SENTINEL; 7]).is_none());
+    reject_words(K::SarExt { start_value: 0.0, offset_on_reverse: 0.0, long: [0.02, 0.02, 0.2], short: [0.02, 0.02, 0.2] }, &se, from, 2);
     for bad_dir in [-1.0, 2.0, 500.0, f64::NAN] {
         let mut forged = se.clone();
         forged[0] = bad_dir;
@@ -920,8 +928,7 @@ fn sar_hilbert_and_mama_raw_ieee_states_resume() {
     assert_bits_scalar(raw::ht_dcperiod_resume_one(&price, from, &core, &mut next).unwrap(), full[from], "raw ht_dcperiod_resume_one");
     assert_bits(&next, &raw::ht_core_state(&price[..=from]).unwrap(), "raw ht_dcperiod_resume_one next");
     assert_bits(&ns, &raw::ht_core_state(&price).unwrap(), "raw ht_dcperiod final state");
-    assert!(complete::ht_dcperiod_resume(&price, from, &core, &mut vec![SENTINEL]).is_none());
-    assert!(complete::ht_dcperiod_resume_one(&price, from, &core, &mut vec![SENTINEL; core.len()]).is_none());
+    reject_words(K::Hilbert { line: raw::HilbertLine::DcPeriod, second: false }, &core, from, 1);
     // Out-of-range period (> 50 or ±inf) and bad ring cursor remain refused in raw mode.
     for (idx, bad) in [(3, 3.0), (4, 2.0), (45, 51.0), (46, f64::INFINITY)] {
         let mut forged = core.clone();
@@ -932,32 +939,32 @@ fn sar_hilbert_and_mama_raw_ieee_states_resume() {
     let mut out = vec![SENTINEL];
     assert!(raw::ht_phasor_resume(&price, false, from, &core, &mut out).is_some());
     assert_bits(&out[1..], &raw::ht_phasor_line(&price, false)[from..], "raw ht_phasor_resume");
-    assert!(complete::ht_phasor_resume(&price, false, from, &core, &mut vec![SENTINEL]).is_none());
+    reject_words(K::Hilbert { line: raw::HilbertLine::Phasor, second: false }, &core, from, 1);
 
     let dc = raw::ht_dcphase_state(&price[..from]).unwrap();
     assert!(!raw::ht_dcphase_state_admits(&dc));
     let mut out = vec![SENTINEL];
     assert!(raw::ht_dcphase_resume(&price, from, &dc, &mut out).is_some());
     assert_bits(&out[1..], &raw::ht_dcphase(&price)[from..], "raw ht_dcphase_resume");
-    assert!(complete::ht_dcphase_resume(&price, from, &dc, &mut vec![SENTINEL]).is_none());
+    reject_words(K::Hilbert { line: raw::HilbertLine::DcPhase, second: false }, &dc, from, 1);
     let mut out = vec![SENTINEL];
     assert!(raw::ht_sine_resume(&price, false, from, &dc, &mut out).is_some());
     assert_bits(&out[1..], &raw::ht_sine(&price).0[from..], "raw ht_sine_resume");
-    assert!(complete::ht_sine_resume(&price, false, from, &dc, &mut vec![SENTINEL]).is_none());
+    reject_words(K::Hilbert { line: raw::HilbertLine::Sine, second: false }, &dc, from, 1);
 
     let tl = raw::ht_trendline_state(&price[..from]).unwrap();
     assert!(!raw::ht_trendline_state_admits(&tl));
     let mut out = vec![SENTINEL];
     assert!(raw::ht_trendline_resume(&price, from, &tl, &mut out).is_some());
     assert_bits(&out[1..], &raw::ht_trendline(&price)[from..], "raw ht_trendline_resume");
-    assert!(complete::ht_trendline_resume(&price, from, &tl, &mut vec![SENTINEL]).is_none());
+    reject_words(K::Hilbert { line: raw::HilbertLine::TrendLine, second: false }, &tl, from, 1);
 
     let tm = raw::ht_trendmode_state(&price[..from]).unwrap();
     assert!(!raw::ht_trendmode_state_admits(&tm));
     let mut out = vec![SENTINEL];
     assert!(raw::ht_trendmode_resume(&price, from, &tm, &mut out).is_some());
     assert_bits(&out[1..], &raw::ht_trendmode(&price)[from..], "raw ht_trendmode_resume");
-    assert!(complete::ht_trendmode_resume(&price, from, &tm, &mut vec![SENTINEL]).is_none());
+    reject_words(K::Hilbert { line: raw::HilbertLine::TrendMode, second: false }, &tm, from, 1);
     let mut forged_tm = tm.clone();
     let tm_len = forged_tm.len();
     forged_tm[tm_len - 2] = 2.0; // sine outside [-1, 1]
@@ -972,8 +979,7 @@ fn sar_hilbert_and_mama_raw_ieee_states_resume() {
     let mut next = vec![SENTINEL; mama.len()];
     assert_bits_scalar(raw::mama_resume_one(&price, 0.5, 0.05, false, from, &mama, &mut next).unwrap(), full[from], "raw mama_resume_one");
     assert_bits(&ns, &raw::mama_state(&price, 0.5, 0.05).unwrap(), "raw mama_resume final");
-    assert!(complete::mama_resume(&price, 0.5, 0.05, false, from, &mama, &mut vec![SENTINEL]).is_none());
-    assert!(complete::mama_resume_one(&price, 0.5, 0.05, false, from, &mama, &mut vec![SENTINEL; mama.len()]).is_none());
+    reject_words(K::Hilbert { line: raw::HilbertLine::Mama { fast_limit: 0.5, slow_limit: 0.05 }, second: false }, &mama, from, 1);
     let mut forged_mama = mama.clone();
     *forged_mama.last_chunk_mut::<2>().unwrap() = [32.0, 0.0]; // scale not in {-64, 0, 64}
     assert!(raw::mama_resume(&price, 0.5, 0.05, false, from, &forged_mama, &mut vec![SENTINEL]).is_none());

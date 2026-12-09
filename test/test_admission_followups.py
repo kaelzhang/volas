@@ -238,8 +238,8 @@ def test_from_pandas_sparse_integer_and_other_extension_columns_roundtrip():
     assert df["ni64"].dtype == "int64" and df["ni64"].to_list() == [10, volas.NA, 30]
     assert df["ni32"].dtype == "int32" and df["ni32"].to_list() == [11, volas.NA, 31]
     assert df["nu32"].dtype == "int64" and df["nu32"].to_list() == [12, volas.NA, 32]
-    assert df["nf64"].dtype == "float64" and np.isnan(df["nf64"].to_list()[1])
-    assert df["nf32"].dtype == "float32" and np.isnan(df["nf32"].to_list()[1])
+    assert df["nf64"].dtype == "float64" and df["nf64"].to_list() == [1.25, volas.NA, 3.25]
+    assert df["nf32"].dtype == "float32" and df["nf32"].to_list() == [1.5, volas.NA, 3.5]
     assert df["nb"].dtype == "bool" and df["nb"].to_list() == [True, volas.NA, False]
     assert df["cat_str"].dtype == "str" and df["cat_str"].to_list() == ["x", "y", "x"]
     assert df["cat_obj"].dtype == "str" and df["cat_obj"].to_list() == ["p", "q", "p"]
@@ -268,11 +268,12 @@ def test_cumulate_missing_string_period_does_not_leak_first_payload():
         pd.Timestamp("2025-01-01 00:01", tz="UTC"),
         pd.Timestamp("2025-01-02 00:00", tz="UTC"),
     ]
-    # Multi-period (closed period has [secret, None]) with both "last" and "first"
+    # The default selects the valid text. An explicit strict fold suppresses
+    # its bytes when the aggregate is invalid.
     for agg in ("last", "first"):
-        c = volas.DataFrame({"s": ["TOP_SECRET_PAYLOAD", None, "ok"]}, index=ts3).cumulate(
-            "1d", cumulators={"s": agg}
-        )
+        base = volas.DataFrame({"s": ["TOP_SECRET_PAYLOAD", None, "ok"]}, index=ts3)
+        assert base.cumulate("1d", cumulators={"s": agg})["s"].to_list() == ["TOP_SECRET_PAYLOAD", "ok"]
+        c = base.cumulate("1d", cumulators={"s": agg}, skipna=False)
         assert c["s"].to_list() == [volas.NA, "ok"]
         pickled_col = c.__reduce__()[1][0]["columns"][0]
         assert "TOP_SECRET_PAYLOAD" not in repr(pickled_col)
@@ -281,7 +282,7 @@ def test_cumulate_missing_string_period_does_not_leak_first_payload():
 
     # Single-period (open period only has [secret, None])
     c1 = volas.DataFrame({"s": ["TOP_SECRET_PAYLOAD", None]}, index=ts3[:2]).cumulate(
-        "1d", cumulators={"s": "last"}
+        "1d", cumulators={"s": "last"}, skipna=False
     )
     assert c1["s"].to_list() == [volas.NA]
     assert "TOP_SECRET_PAYLOAD" not in repr(c1.__reduce__()[1][0]["columns"][0])
@@ -289,7 +290,7 @@ def test_cumulate_missing_string_period_does_not_leak_first_payload():
 
     # Live time-frame fold turning a forming string cell missing
     tf = volas.DataFrame(
-        {"s": ["TOP_SECRET_PAYLOAD"]}, index=ts3[:1], time_frame="1d", cumulators={"s": "last"}
+        {"s": ["TOP_SECRET_PAYLOAD"]}, index=ts3[:1], time_frame="1d", cumulators={"s": "last"}, skipna=False
     )
     tf.append(volas.DataFrame({"s": [None]}, index=ts3[1:2], dtype="str"))
     assert tf["s"].to_list() == [volas.NA]
@@ -309,7 +310,14 @@ ts3 = [
 col = volas.DataFrame({"s": [c80, None, "z"]}, index=ts3)["s"]
 df = volas.DataFrame({f"c{i}": col for i in range(w)}, index=col.index)
 def go():
-    out = df.cumulate("1d", cumulators={f"c{i}": "last" for i in range(w)})
+    cumulators = {f"c{i}": "last" for i in range(w)}
+    try:
+        df.cumulate("1d", cumulators=cumulators)
+    except MemoryError:
+        pass
+    else:
+        raise AssertionError("a selected payload must be charged")
+    out = df.cumulate("1d", cumulators=cumulators, skipna=False)
     assert out["c0"].to_list() == [volas.NA, "z"]
     assert bytes(pa.array(out["c0"]).buffers()[2]) == b"z"
     return len(out)
@@ -505,7 +513,8 @@ def test_masked_array_direct_reader_correctness_across_dtypes():
         col = volas.DataFrame({"x": ma})["x"]
         assert col.dtype == want_dt
         vals = col.to_list()
-        assert vals[0] == 1.5 and vals[1] == 0.0 and np.isnan(vals[2]) and vals[3] == 2.5
+        assert vals[0] == 1.5 and vals[1] == 0.0 and vals[2] is volas.NA and vals[3] == 2.5
+        assert np.signbit(vals[1])
 
     # Subnormal, infinity, NaN float16 and scalar masks
     special_f16 = np.ma.array(

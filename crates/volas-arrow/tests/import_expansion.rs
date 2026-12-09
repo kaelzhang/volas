@@ -60,7 +60,7 @@ fn a_null_column_the_host_refuses_is_an_import_error() {
 }
 
 /// The text an expanded string column holds is counted exactly, past what a 32-bit
-/// address space holds (2^32 bytes here, from 4097 keys over one 1 MiB value): a
+/// address space holds (4097 keys over one 1 MiB value): a
 /// count that stopped at `usize::MAX` there would sit under a larger budget.
 #[test]
 fn an_expansion_past_a_32_bit_address_space_is_counted_exactly() {
@@ -72,6 +72,8 @@ fn an_expansion_past_a_32_bit_address_space_is_counted_exactly() {
     ];
     for column in columns {
         let error = volas_arrow::column_from_arrow_with(&column, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: false, max_bytes: Some(1) }).unwrap_err().to_string();
-        assert!(error.contains("would materialize 4296049176 bytes, over max_bytes=1"), "{error}");
+        // The dictionary is dense, so the plan only holds offsets and text.
+        let bytes = 4097 * (1u64 << 20) + (4097 + 1) * 8;
+        assert!(error.contains(&format!("would materialize {bytes} bytes, over max_bytes=1")), "{error}");
     }
 }

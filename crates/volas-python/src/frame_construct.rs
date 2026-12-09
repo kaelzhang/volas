@@ -150,7 +150,7 @@ impl PyDataFrame {
                 let projected = staged.derive_frame(inner, Derivation::NewSeries, TfDerivation::Project)?;
                 (projected.inner, projected.tf)
             };
-            let cache = revision.and_then(|revision| staged.into_projection_cache().map(|cache| (cache, revision)));
+            let cache = staged.into_projection_cache().zip(revision);
             let result = Self::assemble(projected_inner, projected_tf, index, dtype, time_frame, cumulators, reduction_options, bounds)?;
             if let Some((cache, revision)) = cache {
                 let mut source = cell.try_borrow_mut()?;

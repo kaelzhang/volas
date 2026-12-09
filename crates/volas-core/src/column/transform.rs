@@ -138,7 +138,6 @@ impl Column {
     pub(super) fn cummax_kernel(&self) -> Result<Column> {
         match &self.data {
             ColumnData::Bool(values, _) => Ok(Column::bool(bool_running(values, true))),
-            ColumnData::Str(..) | ColumnData::Datetime(..) => self.cum_extreme(true),
             _ => numeric_dispatch!(self, values => Numeric::into_column(stats::cummax(values))),
         }
     }
@@ -146,7 +145,6 @@ impl Column {
     pub(super) fn cummin_kernel(&self) -> Result<Column> {
         match &self.data {
             ColumnData::Bool(values, _) => Ok(Column::bool(bool_running(values, false))),
-            ColumnData::Str(..) | ColumnData::Datetime(..) => self.cum_extreme(false),
             _ => numeric_dispatch!(self, values => Numeric::into_column(stats::cummin(values))),
         }
     }
@@ -332,11 +330,12 @@ impl Column {
         self.require_numeric()?;
         let rows = self.len();
         if let ColumnData::Bool(values, _) = &self.data {
-            return Ok(Column::bool_from_options((0..rows).map(|row| {
-                let previous = super::shift_source(row, n, rows)?;
-                (self.is_valid_in_bounds(row) && self.is_valid_in_bounds(previous))
-                    .then(|| values[row] ^ values[previous])
-            })));
+            let present = |row| super::shift_source(row, n, rows).filter(|&previous| {
+                self.is_valid_in_bounds(row) && self.is_valid_in_bounds(previous)
+            });
+            let data = (0..rows).map(|row| present(row).is_some_and(|previous| values[row] ^ values[previous])).collect();
+            let valid = Validity::from_valid_iter(rows, (0..rows).map(|row| present(row).is_some()))?;
+            return Column::bool_with(data, valid);
         }
         macro_rules! difference {
             ($values:expr, $new:ident) => {{
@@ -471,10 +470,40 @@ impl Column {
         })
     }
 
+    pub fn drop_nans_in_budget(&self, budget: &mut crate::MemoryBudget) -> Result<Column> {
+        let role = "drop NaN values";
+        let layout = |rows| (
+            super::plan::fixed_maybe_masked(self.dtype(), rows, self.has_missing()),
+            crate::BufferKind::RawWords { count: rows, elem_bytes: size_of::<usize>() },
+        );
+        // A known NaN rules out zero-copy. All NA rows must survive the gather.
+        if self.known_has_nan() == Some(true) {
+            let rows = self.null_count();
+            let (kind, positions) = layout(rows);
+            budget.check_transient(rows, kind.bytes() + positions.bytes(), role)?;
+        }
+        if !self.dtype().is_float() || !self.has_nan() {
+            return Ok(self.clone());
+        }
+        let is_kept = |row| !self.valid_float_at(row).is_some_and(f64::is_nan);
+        let rows = (0..self.len()).filter(|&row| is_kept(row)).count();
+        let (kind, positions) = layout(rows);
+        let mut plan = crate::MaterializationPlan::new(role, rows);
+        let out = plan.push(kind, crate::SharingMode::Owned, crate::Lifetime::Persistent);
+        let indices = plan.push(positions, crate::SharingMode::Owned, crate::Lifetime::Transient { stage: 0 });
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
+        let mut kept = admitted.alloc_vec(indices, rows)?;
+        kept.extend((0..self.len()).filter(|&row| is_kept(row)));
+        let result = self.gather_admitted(kept.iter().copied(), 0, 0, &mut admitted, out)?;
+        admitted.finish();
+        scope.commit();
+        Ok(result)
+    }
+
     /// Interpolate between present neighbors in one admitted float buffer.
     pub fn interpolate(&self, budget: &mut crate::MemoryBudget) -> Result<Column> {
         self.require_numeric()?;
-        self.check_f64_domain("interpolate")?;
         let plan = super::ColumnOpPlan::for_columns(
             std::slice::from_ref(self), super::ColumnOp::Interpolate, "interpolated column bytes",
         );
@@ -520,10 +549,10 @@ impl Column {
     /// Evaluate a float-domain transform directly in its admitted result buffer.
     pub fn math_transform(&self, map: impl Fn(f64) -> f64, budget: &mut crate::MemoryBudget) -> Result<Column> {
         self.require_numeric()?;
-        self.check_f64_domain("a math transform")?;
         let plan = super::ColumnOpPlan::for_fixed_output(DType::F64, self.len(), false, "math transform bytes");
         let mut scope = budget.scope();
         let mut admitted = plan.admit(&mut scope)?;
+        self.check_f64_domain("a math transform")?;
         let slot = admitted.slot(0);
         let mut out = admitted.plan_mut().alloc_vec(slot, self.len())?;
         out.extend((0..self.len()).map(|i| {

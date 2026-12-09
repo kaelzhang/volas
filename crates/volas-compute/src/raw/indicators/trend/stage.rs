@@ -109,15 +109,12 @@ impl MaStage {
         })
     }
 
-    /// Upper bound for the raw output and simultaneous recovery buffers.
+    /// Peak storage of a value-only batch, including its result.
     pub(crate) fn contiguous_bytes(self, rows: usize) -> u128 {
-        let (_, kind) = self.parameters();
-        let buffers = match kind {
-            0 | 2 => 1,
-            1 | 3 | 4 | 6 | 8 => 2,
-            5 => return super::trima_workset(rows, self.period, None).peak_bytes,
-            7 => 4,
-            _ => unreachable!("validated moving average kind"),
+        let buffers = match self.kind {
+            MaKind::Finite(FiniteKind::Trima) => return super::trima_workset(rows, self.period, None).peak_bytes,
+            MaKind::Recursive(RecursiveKind::Mama) => 2,
+            MaKind::Finite(_) | MaKind::Recursive(_) => 1,
         };
         rows as u128 * buffers * size_of::<f64>() as u128
     }
@@ -603,11 +600,10 @@ impl RecursiveKind {
             Self::T3 => super::t3_state_admits(kernel),
         }
     }
-    /// Whether the raw kernel starts at the first non-NaN input itself (the EMA cascades
-    /// do; KAMA and MAMA read their first rows as given), so a series with a leading-NaN
-    /// prefix runs through it as it is.
+    /// Whether the raw kernel can consume a leading NaN warm-up prefix directly.
+    /// Raw EMA admits its first physical seed, so this adapter gathers its suffix.
     fn skips_leading_nan(self) -> bool {
-        !matches!(self, Self::Kama | Self::Mama)
+        !matches!(self, Self::Ema | Self::Kama | Self::Mama)
     }
     fn seed_len(self, period: usize) -> usize { self.lookback(period).saturating_add(1) }
     fn state_len(self, period: usize) -> usize { self.seed_len(period).saturating_add(self.kernel_len() + 2) }
@@ -792,32 +788,41 @@ mod nonfinite_tests {
     use super::*;
 
     #[test]
-    fn stage_inputs_treat_infinity_as_nan_in_batch_and_step() {
-        for stage in [MaStage::new(3, 1).unwrap(), MaStage::ema(3)] {
-            for bad in [f64::INFINITY, f64::NEG_INFINITY] {
+    fn stage_inputs_preserve_infinity_and_nan_in_batch_and_step() {
+        use crate::resume::{IndicatorCodec, IndicatorKernel};
+        use volas_core::{Clock, Column, IndicatorOptions, MaterializationPlan, MemoryBudget};
+
+        let mut budget = MemoryBudget::host_default();
+        let mut plan = MaterializationPlan::new("EMA continuation test", 8);
+        let slot = plan.push_workspace(0, 65536);
+        let mut admitted = plan.admit(&mut budget).unwrap();
+        let workspace = admitted.workspace(slot).unwrap();
+        admitted.finish();
+        let options = IndicatorOptions::default();
+        let kernels = [IndicatorKernel::MovingAverage(MaStage::new(3, 1).unwrap()),
+            IndicatorKernel::Smoothing(SmoothingCodec::ema(3))];
+        for kernel in kernels {
+            let codec = IndicatorCodec::new(kernel, options).unwrap();
+            for nonfinite in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
                 for lane in [0, 1, 6] {
-                    let mut inf = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
-                    let mut nan = inf.clone();
-                    inf[lane] = bad;
-                    nan[lane] = f64::NAN;
-                    let mut passes = Vec::new();
-                    for data in [&inf, &nan] {
-                        let batch = stage.pass(data, 0, &mut ()).unwrap();
-                        let mut state = stage.initial(data.len(), 0).unwrap();
-                        let mut next = state.clone();
-                        let mut values = Vec::new();
-                        for row in 0..data.len() {
-                            values.push(stage.step(row, |i| data[i], &state, &mut next).unwrap());
-                            std::mem::swap(&mut state, &mut next);
+                    let mut prices = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+                    prices[lane] = nonfinite;
+                    let input = Column::f64(prices.clone());
+                    let column = codec.column(&[&input], 0, &mut budget).unwrap();
+                    let mut state = codec.capture(&[&input], 0, 0..0, &workspace).unwrap();
+                    for (row, price) in prices.into_iter().enumerate() {
+                        let got = codec.advance_row(&mut state, row, &[Some(price)], Clock::Observations, &workspace).unwrap();
+                        match (column.is_valid(row), got) {
+                            (true, Some(value)) => {
+                                let batch = column.get_f64(row);
+                                assert!(batch.to_bits() == value.to_bits() || batch.is_nan() && value.is_nan());
+                                if row >= lane.max(2) {
+                                    assert!(value == nonfinite || value.is_nan() && nonfinite.is_nan());
+                                }
+                            }
+                            (false, None) => assert!(row < 2),
+                            response => panic!("unexpected row {row}: {response:?}"),
                         }
-                        passes.push((batch, values));
-                    }
-                    for (a, b) in passes[0].0.iter().zip(&passes[0].1)
-                        .chain(passes[1].0.iter().zip(&passes[1].1))
-                        .chain(passes[0].0.iter().zip(&passes[1].0))
-                        .chain(passes[0].1.iter().zip(&passes[1].1)) {
-                        assert!(a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan(),
-                            "lane={lane}, bad={bad}: {a} vs {b}");
                     }
                 }
             }

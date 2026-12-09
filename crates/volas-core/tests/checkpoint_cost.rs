@@ -5,8 +5,14 @@ use publish::Publish as _;
 #[path = "support/allocation.rs"]
 mod allocation;
 use allocation::measure;
-use volas_core::{Anchors, Checkpoint, CheckpointRef, Column, DataFrame, History, Reach, Replay};
+use volas_core::{Anchors, Checkpoint, CheckpointRef, Column, DataFrame, History, Reach, Replay, StateWords};
 
+#[path = "support/checkpoints.rs"]
+mod checkpoints;
+#[path = "support/anchor_binding.rs"]
+mod anchor_binding;
+use anchor_binding::anchor_binding;
+use checkpoints::{binding, state_at};
 struct NoReplay;
 impl Replay for NoReplay {
     fn boundary(&self, _: &DataFrame, _: &str, _: usize) -> volas_core::Result<Option<Checkpoint>> { Ok(None) }
@@ -74,16 +80,81 @@ fn a_single_shared_stale_snapshot_allocates_nothing() {
 
 #[test]
 fn a_live_checkpoint_allocates_one_shared_owner() {
-    let point = Checkpoint::with_raw(7, 0, vec![]);
+    let point = Checkpoint::with_raw(anchor_binding(7), vec![]).unwrap();
     let (shared, calls, _) = measure(|| CheckpointRef::try_from(point).unwrap());
     assert_eq!(shared.at, 7);
     assert_eq!(calls, 1, "a live checkpoint needs no intermediate one-element Vec");
 }
 
 #[test]
+fn known_checkpoint_batches_allocate_only_their_proof_slots() {
+    let frame = DataFrame::new(vec!["input".into()], vec![Column::f64(vec![1.0; 392])], None).unwrap();
+    let other = DataFrame::new(vec!["input".into()], vec![Column::f64(vec![2.0; 392])], None).unwrap();
+    let words = StateWords::try_from(vec![1.25]).unwrap();
+    let key: std::sync::Arc<str> = std::sync::Arc::from("ema");
+    for (count, pages) in [(0, 0), (1, 1), (11, 1), (32, 1), (33, 2), (391, 13)] {
+        let records = (0..count).map(|at| {
+            let source = if at == 5 { &other } else { &frame };
+            source.checkpoint_binding(key.clone(), Default::default(), 0, at + 1)
+                .map(|binding| (binding, words.clone()))
+        }).collect::<Vec<_>>();
+        let output = Vec::with_capacity(count);
+        let (points, calls, bytes) = measure(|| Checkpoint::with_state_batch(output, count, records).unwrap());
+        assert_eq!(points.len(), count);
+        assert_eq!(calls, pages);
+        assert_eq!(bytes as u128, Checkpoint::binding_storage_for_batch(count));
+        assert_eq!(bytes as u128, Checkpoint::binding_storage_for_points(&points));
+        if count == 11 {
+            assert!(bytes <= 928, "11 proofs allocated {bytes} bytes");
+            #[cfg(target_pointer_width = "64")]
+            assert_eq!(size_of::<Checkpoint>(), 9 * size_of::<usize>());
+        }
+        for (at, point) in points.iter().enumerate() {
+            assert_eq!(point.at, at);
+            assert_eq!(point.binding().covered, 0..at + 1);
+            assert_eq!(point.state.as_ref().unwrap()[0].to_bits(), 1.25_f64.to_bits());
+            assert_eq!(frame.proves_checkpoint(point.binding()), at != 5);
+            assert_eq!(other.proves_checkpoint(point.binding()), at == 5);
+        }
+        if let Some(point) = points.last().cloned() {
+            drop(points);
+            assert_eq!(point.binding().covered, 0..count);
+            assert!(frame.proves_checkpoint(point.binding()));
+        }
+    }
+}
+
+#[test]
+fn a_single_checkpoint_uses_the_admitted_one_point_page() {
+    let seeded = StateWords::try_from(vec![1.25]).unwrap();
+    let binding = anchor_binding(7);
+    let (one, calls, bytes) = measure(|| Checkpoint::with_state(binding.clone(), seeded).unwrap());
+    assert_eq!(calls, 1);
+    assert_eq!(bytes as u128, Checkpoint::binding_storage_for_batch(1));
+    let (raw, calls, raw_bytes) = measure(|| Checkpoint::with_raw(binding, Vec::new()).unwrap());
+    assert_eq!((calls, raw_bytes), (1, bytes));
+    assert_eq!(Checkpoint::binding_storage_for_points(&[one, raw]), 2 * bytes as u128);
+}
+
+#[test]
+fn checkpoint_batch_rejects_inconsistent_records() {
+    let state = StateWords::try_from(vec![1.0]).unwrap();
+    let proof = anchor_binding(7);
+    let key = proof.key.clone();
+    let record = || Ok((proof.clone(), state.clone()));
+    assert!(Checkpoint::with_state_batch(Vec::with_capacity(2), 2, [record()]).is_err());
+    assert!(Checkpoint::with_state_batch(Vec::new(), 0, [record()]).is_err());
+    assert!(Checkpoint::with_state_batch(Vec::new(), 1, [record()]).is_err());
+    let mut invalid = proof.clone();
+    invalid.history_start = 8;
+    assert!(Checkpoint::with_state_batch(Vec::with_capacity(2), 2, [record(), Ok((invalid, state))]).is_err());
+    assert_eq!(std::sync::Arc::strong_count(&key), 2, "failed batches released their proofs");
+}
+
+#[test]
 fn a_computing_pass_pools_its_points_and_selections_allocate_nothing() {
     let anchors = Anchors::default();
-    let points = (1..=2000).map(|k| Checkpoint::with_raw(k * 512 - 1, 0, vec![])).collect();
+    let points = (1..=2000).map(|k| Checkpoint::with_raw(anchor_binding(k * 512 - 1), vec![]).unwrap()).collect();
     let (_, calls, _) = measure(|| anchors.keep_all(points));
     // Independent immutable chunks replace the whole-pass owner. Two allocations
     // per chunk (Vec + Arc), plus the chunk index and memo lock publication.
@@ -104,7 +175,7 @@ fn another_full_frame_copy_reuses_the_published_anchor_directory() {
     let anchors = parent.computed_anchors_ref("ema").unwrap();
     for (at, value) in [(511, -0.0), (1023, 2.0)] {
         // Separate publications create two banks, the minimum heap directory.
-        anchors.keep_all(vec![Checkpoint::with_state(at, vec![value].try_into().unwrap())]).unwrap();
+        anchors.keep_all(vec![state_at(&parent, "ema", at, vec![value])]).unwrap();
     }
     let (first, first_calls, first_bytes) = measure(|| parent.try_clone().unwrap());
     let (second, calls, bytes) = measure(|| parent.try_clone().unwrap());
@@ -112,7 +183,7 @@ fn another_full_frame_copy_reuses_the_published_anchor_directory() {
     assert_eq!((calls, bytes), (frame_calls, frame_bytes),
         "another copy of the same publication must share its admitted directory");
 
-    let next = CheckpointRef::try_from(Checkpoint::with_state(1024, vec![3.0].try_into().unwrap())).unwrap();
+    let next = CheckpointRef::try_from(state_at(&parent, "ema", 1024, vec![3.0])).unwrap();
     // A third bank grows the two-entry directory to four descriptors.
     // Each descriptor is a bank pointer and two positions.
     let (declined, fired) = allocation::refuse_next_layout(12 * size_of::<usize>(), align_of::<usize>(), || {
@@ -135,7 +206,7 @@ fn another_full_frame_copy_reuses_the_published_anchor_directory() {
     // When the last snapshot goes away, the publisher can write its directory in place.
     drop(parent.try_clone().unwrap());
     let open_bank = anchors.nearest(1024).unwrap();
-    let last = CheckpointRef::try_from(Checkpoint::with_state(1025, vec![4.0].try_into().unwrap())).unwrap();
+    let last = CheckpointRef::try_from(state_at(&parent, "ema", 1025, vec![4.0])).unwrap();
     let (_, calls, bytes) = measure(|| anchors.keep(last).unwrap());
     assert_eq!((calls, bytes), (0, 0));
     assert_eq!(open_bank.at, 1024);
@@ -146,7 +217,7 @@ fn another_full_frame_copy_reuses_the_published_anchor_directory() {
 fn grid_publication_and_append_do_not_allocate_per_anchor_handles() {
     let anchors = Anchors::default();
     let batch = |start: usize| (start..start + 2000)
-        .map(|k| Checkpoint::with_raw(k * 512 - 1, 0, vec![])).collect();
+        .map(|k| Checkpoint::with_raw(anchor_binding(k * 512 - 1), vec![]).unwrap()).collect();
     let first = batch(1);
     let (_, _, bytes) = measure(|| anchors.keep_all(first));
     assert!(bytes < 2000 * 80, "publication should allocate chunks rather than per-point handles: {bytes} bytes");
@@ -169,7 +240,7 @@ fn first_publication_has_one_lazy_owner_and_one_chunk_index() {
     let platform_lock = std::sync::Mutex::new(());
     let (_, platform_calls, _) = measure(|| drop(platform_lock.lock().unwrap()));
     let anchors = Anchors::default();
-    let point = CheckpointRef::try_from(Checkpoint::with_raw(511, 0, vec![])).unwrap();
+    let point = CheckpointRef::try_from(Checkpoint::with_raw(anchor_binding(511), vec![]).unwrap()).unwrap();
     let (_, calls, _) = measure(|| anchors.keep(point));
     assert!(calls <= platform_calls + 2,
         "first publication needs only its owner and chunk index beyond the platform lock: {calls} allocations, platform {platform_calls}");
@@ -186,7 +257,7 @@ fn promoting_a_pending_boundary_allocates_nothing_and_clears_only_its_loss() {
     frame.set_computed_checkpoint("ema", Err(Some(volas_core::VolasError::DType("old loss".into())))).unwrap();
     let state = volas_core::StateWords::try_from(vec![-0.0, f64::from_bits(0x7ff8000000000123)]).unwrap();
     let words = state.as_ptr();
-    frame.set_computed_pending("ema", Some(Checkpoint::with_state(0, state))).unwrap();
+    frame.set_computed_pending("ema", Some(Checkpoint::with_state(binding(&frame, "ema", 0, 0), state).unwrap())).unwrap();
     assert!(!frame.promote_computed_pending("missing", 0));
     assert!(!frame.promote_computed_pending("ema", 1));
     assert!(frame.computed_history_lost("ema").is_some());
@@ -231,7 +302,7 @@ fn a_compacted_float_window_owns_writable_columns_until_its_next_drop() {
         frame.set_computed("ema", std::sync::Arc::new(()),
             Reach { lookback: 11, resume: 0, continuation: 11, history: History::Carried }).unwrap();
         frame.set_computed_states("ema", Some(vec![1.0]), Some(vec![1.0])).unwrap();
-        frame.set_computed_checkpoint("ema", Ok(Checkpoint::with_state(15, vec![1.0].try_into().unwrap()))).unwrap();
+        frame.set_computed_checkpoint("ema", Ok(state_at(&frame, "ema", 15, vec![1.0]))).unwrap();
         let (mut kept, retain_calls, retain_bytes) = measure(|| frame.retain_tail(16, &NoReplay).unwrap());
         let borrowed = ["close", "ema"].iter().filter(|name| {
             matches!(kept.column(name).unwrap().view(), volas_core::ColumnView::F64(values, _) if values.is_borrowed())

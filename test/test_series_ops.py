@@ -10,7 +10,7 @@ import math
 
 import numpy as np
 
-from volas import DataFrame
+from volas import NA, DataFrame
 
 # a = [1.0, nan, 3.0, 4.0], b = [2.0, 2.0, 2.0, 5.0]
 
@@ -63,7 +63,7 @@ def test_reflected_logical_operand():
 
 
 def test_reductions():
-    s = make()['a']                 # [1.0, nan, 3.0, 4.0] -> non-NaN [1, 3, 4]
+    s = DataFrame({'a': [1.0, None, 3.0, 4.0]})['a']
     assert s.sum() == 8.0
     assert math.isclose(s.mean(), 8.0 / 3.0)
     assert s.min() == 1.0
@@ -71,15 +71,18 @@ def test_reductions():
     assert math.isclose(s.var(), 7.0 / 3.0)         # ddof=1 over [1,3,4]
     assert math.isclose(s.std(), math.sqrt(7.0 / 3.0))
     assert s.median() == 3.0                         # median of [1,3,4]
+    ieee = make()['a']
+    assert math.isnan(ieee.sum()) and ieee.sum(nan_policy='omit') == 8.0
 
 
 def test_reduction_edge_cases():
     allnan = DataFrame({'x': [np.nan, np.nan]})['x']
-    assert allnan.sum() == 0.0                    # pandas: sum of all-NaN is 0
+    assert math.isnan(allnan.sum())
+    assert allnan.sum(nan_policy='omit', min_count=0) == 0.0
     assert np.isnan(allnan.mean())
     assert np.isnan(allnan.min()) and np.isnan(allnan.max())
-    one = DataFrame({'x': [5.0, np.nan]})['x']
-    assert np.isnan(one.var()) and np.isnan(one.std())   # ddof=1 needs >=2 values
+    one = DataFrame({'x': [5.0, None]})['x']
+    assert one.var() is NA and one.std() is NA  # ddof=1 needs >=2 observations
     # even-length median = mean of the two middle values
     even = DataFrame({'x': [1.0, 2.0, 3.0, 4.0]})['x']
     assert even.median() == 2.5

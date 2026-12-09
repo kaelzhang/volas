@@ -22,7 +22,12 @@ INF = float('inf')
 def _same(got, want):
     assert len(got) == len(want)
     for g, w in zip(got, want):
-        assert (math.isnan(g) and math.isnan(w)) or g == w, (got, want)
+        if w is volas.NA:
+            assert g is volas.NA, (got, want)
+        elif math.isnan(w):
+            assert g is not volas.NA and math.isnan(g), (got, want)
+        else:
+            assert g == w, (got, want)
 
 
 def _var(values, ddof=1):
@@ -172,17 +177,17 @@ def test_window_spread_of_huge_values_is_never_zero():
     close = volas.DataFrame({'close': values})
     pairs = [values[:2], values[1:]]
     assert 4.9e307 < float(_var(pairs[0])) < 5.1e307
-    _same(close['close'].rolling(2).var().to_list(), [NAN] + [float(_var(p)) for p in pairs])
+    _same(close['close'].rolling(2).var().to_list(), [volas.NA] + [float(_var(p)) for p in pairs])
     assert close['close'].rolling(2).std().to_list()[1:] == pytest.approx([_root(_var(p)) for p in pairs], rel=4e-16)
     for sem in (close['sem:2'].to_list(), close['close'].rolling(2).sem().to_list()):
-        assert math.isnan(sem[0]) and sem[1:] == pytest.approx([_root(_var(p) / 2) for p in pairs], rel=4e-16)
+        assert sem[0] is volas.NA and sem[1:] == pytest.approx([_root(_var(p) / 2) for p in pairs], rel=4e-16)
     values = [1e160, 2e160, 3e160, 4e160]
     huge = volas.DataFrame({'close': values})['close']
-    _same(huge.rolling(3).var().to_list(), [NAN, NAN, INF, INF])  # 1e320 is past the range
+    _same(huge.rolling(3).var().to_list(), [volas.NA, volas.NA, INF, INF])  # 1e320 is past the range
     assert huge.rolling(3).std().to_list()[2:] == pytest.approx([_root(_var(values[:3])), _root(_var(values[1:]))], rel=4e-16)
-    _same(huge.expanding().var().to_list(), [NAN, INF, INF, INF])
+    _same(huge.expanding().var().to_list(), [volas.NA, INF, INF, INF])
     got = huge.expanding().std().to_list()
-    assert math.isnan(got[0]) and got[1:] == pytest.approx([_root(_var(values[:n])) for n in (2, 3, 4)], rel=4e-16)
+    assert got[0] is volas.NA and got[1:] == pytest.approx([_root(_var(values[:n])) for n in (2, 3, 4)], rel=4e-16)
     assert huge.rolling(3).sem().to_list()[2:] == pytest.approx(
         [_root(_var(values[:3]) / 3), _root(_var(values[1:]) / 3)], rel=4e-16)
     # one row past the range does not disturb the windows that do not hold it
@@ -196,9 +201,9 @@ def test_window_mean_of_an_overflowing_sum_is_the_mean():
     values = [1e308, 1e308, 1.5e308, -1e308]
     top = volas.DataFrame({'close': values})['close']
     mean = lambda rows: float(sum(Fraction(v) for v in rows) / len(rows))  # noqa: E731
-    _same(top.rolling(2).mean().to_list(), [NAN, 1e308, mean(values[1:3]), mean(values[2:])])
+    _same(top.rolling(2).mean().to_list(), [volas.NA, 1e308, mean(values[1:3]), mean(values[2:])])
     _same(top.expanding().mean().to_list(), [mean(values[:n]) for n in (1, 2, 3, 4)])
-    _same(top.rolling(2).sum().to_list(), [NAN, INF, INF, 5e307])
+    _same(top.rolling(2).sum().to_list(), [volas.NA, INF, INF, 5e307])
 
 
 def test_correlation_does_not_depend_on_scale():
@@ -226,48 +231,75 @@ def test_window_correlations_stay_within_one():
                           'u': [1e-100, 2e-100, 3e-100], 'v': [1e-100, 3e-100, 2e-100]})
     assert df['x'].corr(df['y']) == 1.0
     assert df['u'].corr(df['v']) == 0.5
-    _same(df['x'].rolling(3).corr(df['y']).to_list(), [NAN, NAN, 1.0])
+    _same(df['x'].rolling(3).corr(df['y']).to_list(), [volas.NA, volas.NA, 1.0])
     assert df['u'].ewm(span=3).corr(df['u']).to_list()[1:] == [1.0, 1.0]
     rng = np.random.default_rng(7)
     for _ in range(200):
         a = rng.normal(size=12) * 10.0 ** rng.integers(-120, 120)
         b = a * rng.choice([-1.0, 1.0]) * 10.0 ** rng.integers(-120, 120) + rng.normal(size=12) * 1e-9
         f = volas.DataFrame({'a': a, 'b': b})
-        for got in (f['a'].rolling(5).corr(f['b']).to_list(), f['a'].ewm(span=4).corr(f['b']).to_list()):
-            assert all(math.isnan(r) or -1.0 <= r <= 1.0 for r in got)
+        for got, warmup in ((f['a'].rolling(5).corr(f['b']), 4), (f['a'].ewm(span=4).corr(f['b']), 1)):
+            assert got.isna().to_list() == [True] * warmup + [False] * (len(a) - warmup)
+            assert all(math.isnan(r) or -1.0 <= r <= 1.0 for r in got.to_list()[warmup:])
 
 
 # --- missing inputs --------------------------------------------------------------------
 
-@pytest.mark.parametrize('bad', [NAN, INF, -INF])
-def test_correl_and_beta_windows_holding_a_missing_row_are_missing(bad):
-    _same(volas.DataFrame({'x': [1.0, 1.0, 1.0, 1.0], 'y': [1.0, bad, 2.0, 3.0]}).exec('correl:2@x,y').tolist(),
-          [NAN, NAN, NAN, 0.0])
-    _same(volas.DataFrame({'x': [1.0, bad, 2.0, 3.0], 'y': [1.0, 1.0, 1.0, 1.0]}).exec('correl:2@x,y').tolist(),
-          [NAN, NAN, NAN, 0.0])
-    _same(volas.DataFrame({'x': [1.0] * 6, 'y': [1.0, 2.0, bad, 3.0, 4.0, 5.0]}).exec('beta:2@x,y').tolist(),
-          [NAN, NAN, NAN, NAN, NAN, 0.0])
+@pytest.mark.parametrize('bad', [volas.NA, NAN, INF, -INF])
+def test_correl_and_beta_windows_distinguish_missing_rows_from_ieee_values(bad):
+    unavailable = volas.NA if bad is volas.NA else NAN
+    options = {'window_basis': 'rows'}
+    first = volas.DataFrame({'x': [1.0] * 4, 'y': [1.0, bad, 2.0, 3.0]})
+    _same(first.exec('correl:2@x,y', dtype='object', **options),
+          [volas.NA, unavailable, unavailable, 0.0])
+    if bad is volas.NA:
+        _same(first.exec('correl:2@x,y', dtype='object'), [volas.NA, volas.NA, 0.0, 0.0])
+    second = volas.DataFrame({'x': [1.0, bad, 2.0, 3.0], 'y': [1.0] * 4})
+    _same(second.exec('correl:2@x,y', dtype='object', **options),
+          [volas.NA, unavailable, unavailable, 0.0])
+    third = volas.DataFrame({'x': [1.0] * 6, 'y': [1.0, 2.0, bad, 3.0, 4.0, 5.0]})
+    _same(third.exec('beta:2@x,y', dtype='object', **options),
+          [volas.NA, volas.NA, unavailable, unavailable, unavailable, 0.0])
     # a return after a zero price is 0 only when the price it leads to is present
-    got = volas.DataFrame({'x': [10.0, 20.0, 0.0, bad, 5.0, 6.0, 9.0], 'y': [10.0, 20.0, 30.0, 40.0, 50.0, 70.0, 80.0]})
-    full = got.exec('beta:2@x,y').tolist()
-    assert [math.isnan(v) for v in full] == [True, True, False, True, True, True, False]
-    live = volas.DataFrame({'x': [10.0, 20.0, 0.0], 'y': [10.0, 20.0, 30.0]})
-    live['beta:2@x,y']
-    for x, y in [(bad, 40.0), (5.0, 50.0), (6.0, 70.0), (9.0, 80.0)]:
+    data = {'x': [10.0, 20.0, 0.0, bad, 5.0, 6.0, 9.0], 'y': [10.0, 20.0, 30.0, 40.0, 50.0, 70.0, 80.0]}
+    got = volas.DataFrame(data)
+    directive = 'beta:2@x,y'
+    full = got.exec(directive, dtype='object', **options).tolist()
+    assert full[:2] == [volas.NA, volas.NA]
+    assert math.isfinite(full[2]) and math.isfinite(full[6])
+    _same(full[3:6], [unavailable] * 3)
+    live = volas.DataFrame({name: values[:3] for name, values in data.items()})
+    position_live = volas.DataFrame(live, window=len(data['x']), max_lookback=[directive], **options)
+    live[directive]
+    for x, y in zip(data['x'][3:], data['y'][3:]):
         live.append({'x': x, 'y': y})
-    _same(live['beta:2@x,y'].to_list(), full)
+        position_live.append({'x': x, 'y': y})
+    _same(position_live[directive].to_list(), full)
+    _same(live[directive].to_list(), got.exec(directive, dtype='object'))
 
 
-def test_dpo_carries_an_infinite_displaced_price_as_missing():
+def test_dpo_carries_an_infinite_displaced_price_into_ieee_arithmetic():
+    def expected(cells, period):
+        shift = period // 2 + 1
+        return [
+            volas.NA if row < max(shift, period - 1)
+            else cells[row - shift] - sum(cells[row + 1 - period:row + 1]) / period
+            for row in range(len(cells))
+        ]
+
     for n in (1, 2, 3, 4):
-        inf = volas.DataFrame({'close': [INF, 10.0, 20.0, 30.0, 40.0, 50.0]})[f'dpo:{n}'].to_list()
-        nan = volas.DataFrame({'close': [NAN, 10.0, 20.0, 30.0, 40.0, 50.0]})[f'dpo:{n}'].to_list()
-        _same(inf, nan)
+        for first in (INF, -INF, NAN):
+            cells = [first, 10.0, 20.0, 30.0, 40.0, 50.0]
+            data = volas.DataFrame({'close': cells})
+            _same(data.exec(f'dpo:{n}', dtype='object').tolist(), expected(cells, n))
+            _same(data[f'dpo:{n}'].to_list(), expected(cells, n))
     live = volas.DataFrame({'close': [10.0, 20.0]})
     live['dpo:2']
-    for close in (INF, 30.0, 40.0, 50.0):
+    cells = [10.0, 20.0, INF, 30.0, 40.0, 50.0]
+    for close in cells[2:]:
         live.append({'close': close})
-    _same(live['dpo:2'].to_list(), volas.DataFrame({'close': [10.0, 20.0, NAN, 30.0, 40.0, 50.0]})['dpo:2'].to_list())
+    _same(live['dpo:2'].to_list(), expected(cells, 2))
+    _same(live['dpo:2'].to_list(), volas.DataFrame({'close': cells})['dpo:2'].to_list())
 
 
 def test_asi_has_no_swing_on_a_bar_without_range():

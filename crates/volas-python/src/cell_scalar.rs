@@ -188,6 +188,14 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         )))
     }
 
+    pub(crate) fn datetime_cell(instant: i64) -> PyResult<Column> {
+        if instant == NAT {
+            Column::na_of(DType::Datetime, 1).map_err(pyerr)
+        } else {
+            Column::datetime(vec![instant]).map_err(pyerr)
+        }
+    }
+
     /// The value a numeric protocol may read: `None` for text, which is never read as a
     /// number; an instant is refused.
     pub(crate) fn numeric_operand(&self) -> PyResult<Option<&Bound<'py, PyAny>>> {
@@ -235,7 +243,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
                 let s = self.text()?.ok_or_else(|| PyTypeError::new_err("expected a string"))?;
                 crate::sequence::repeated_str_column(s, 1, None)
             }
-            DType::Datetime => Column::datetime(vec![self.datetime()?]).map_err(pyerr),
+            DType::Datetime => Self::datetime_cell(self.datetime()?),
         }
     }
 
@@ -266,7 +274,13 @@ impl<'a, 'py> CellScalar<'a, 'py> {
                 })?;
                 crate::sequence::repeated_str_column(text, 1, None)
             }
-            DType::Datetime => Column::datetime(vec![self.datetime()?]).map_err(pyerr),
+            DType::Datetime => {
+                let instant = self.datetime()?;
+                if instant == NAT {
+                    return Err(PyTypeError::new_err("cannot compare with a missing value"));
+                }
+                Self::datetime_cell(instant)
+            }
             _ => {
                 if let Some(b) = self.bool_value() {
                     return Ok(Column::bool(vec![b]));

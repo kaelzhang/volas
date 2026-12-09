@@ -36,7 +36,11 @@ X[[5, 50, 51, 120]] = np.nan
 Y = rng.normal(0, 1, 300)
 Y[[8, 50, 200]] = np.nan
 
-_VDF = volas.DataFrame({"x": X, "y": Y})
+def with_gaps(values):
+    return np.ma.array(values, mask=np.isnan(values))
+
+
+_VDF = volas.DataFrame({"x": with_gaps(X), "y": with_gaps(Y)})
 VS, VO = _VDF["x"], _VDF["y"]
 PS, PO = pd.Series(X), pd.Series(Y)
 
@@ -45,7 +49,7 @@ METHODS = ["count", "sum", "mean", "median", "min", "max", "var", "std", "sem",
 
 
 def _cmp(a, b, rtol=1e-9):
-    a = np.asarray(a.to_numpy(), dtype=float)
+    a = a.to_numpy(dtype="float64")
     b = np.asarray(b.to_numpy(), dtype=float)
     np.testing.assert_allclose(a, b, rtol=rtol, atol=1e-9, equal_nan=True)
 
@@ -55,14 +59,27 @@ def _cmp(a, b, rtol=1e-9):
 @pytest.mark.parametrize("m", METHODS)
 def test_rolling_differential(m, window, mp, center):
     rtol = 1e-6 if m == "kurt" else 1e-9  # pandas's power-sum kurt noise
-    _cmp(getattr(VS.rolling(window, min_periods=mp, center=center), m)(),
-         getattr(PS.rolling(window, min_periods=mp, center=center), m)(), rtol)
+    actual = getattr(VS.rolling(window, min_periods=mp, center=center), m)()
+    if m == "count":
+        count = PS.rolling(window, min_periods=mp, center=center).count()
+        expected = count.where(count >= 1)
+        assert actual.isna().to_list() == expected.isna().tolist()
+    else:
+        expected = getattr(PS.rolling(window, min_periods=mp, center=center), m)()
+    _cmp(actual, expected, rtol)
 
 
 @pytest.mark.parametrize("m", METHODS)
 def test_expanding_differential(m):
     rtol = 1e-6 if m == "kurt" else 1e-9
-    _cmp(getattr(VS.expanding(3), m)(), getattr(PS.expanding(3), m)(), rtol)
+    actual = getattr(VS.expanding(3), m)()
+    if m == "count":
+        count = PS.expanding(3).count()
+        expected = count.where(count >= 1)
+        assert actual.isna().to_list() == expected.isna().tolist()
+    else:
+        expected = getattr(PS.expanding(3), m)()
+    _cmp(actual, expected, rtol)
 
 
 @pytest.mark.parametrize("interp", ["linear", "lower", "higher", "nearest", "midpoint"])
@@ -173,7 +190,7 @@ def test_frame_window_str_column_errors():
 
 # --- frame variants delegate per column ---------------------------------------
 def test_frame_rolling_matches_series():
-    df = volas.DataFrame({"a": X, "b": Y})
+    df = volas.DataFrame({"a": with_gaps(X), "b": with_gaps(Y)})
     out = df.rolling(7, min_periods=2).mean()
     _cmp(out["a"], PS.rolling(7, min_periods=2).mean())
     _cmp(out["b"], PO.rolling(7, min_periods=2).mean())
@@ -358,9 +375,13 @@ def test_window_and_dt_on_empty_and_allna():
     assert len(e.rolling(3).median()) == 0
     assert len(e.ewm(span=2).mean()) == 0
     assert len(e.expanding().nunique()) == 0
-    allna = volas.DataFrame({"x": [float("nan")] * 4})["x"]
+    allna = volas.DataFrame({"x": [None] * 4})["x"]
     assert allna.rolling(2).median().isna().to_list() == [True] * 4
-    assert allna.rolling(2, min_periods=1).count().to_list()[1:] == [0, 0, 0]
+    assert allna.rolling(2, min_periods=1).count().to_list() == [volas.NA] * 4
+    assert allna.rolling(2, min_periods=0, min_count=0).count().to_list() == [0] * 4
+    valid_nan = volas.DataFrame({"x": [float("nan")] * 4})["x"]
+    assert valid_nan.rolling(2).median().isnan().to_list() == [False, True, True, True]
+    assert valid_nan.rolling(2, min_periods=1).count().to_list()[1:] == [2, 2, 2]
     # dt accessor on empty / all-NaT
     dt_empty = volas.to_datetime(volas.DataFrame({"t": np.array([], dtype="datetime64[ns]")})["t"])
     assert len(dt_empty.dt.year) == 0 and len(dt_empty.dt.floor("D")) == 0
@@ -392,8 +413,9 @@ def test_frame_window_guard_and_series_parity():
               "var", "std", "sem", "skew", "kurt", "first", "last"):
         fr = getattr(df.rolling(5, min_periods=2), m)()
         se = getattr(df["a"].rolling(5, min_periods=2), m)()
+        assert fr["a"].isna().to_list() == se.isna().to_list(), m
         np.testing.assert_allclose(
-            np.asarray(fr["a"].to_numpy(), float), np.asarray(se.to_numpy(), float),
+            fr["a"].to_numpy(dtype="float64"), se.to_numpy(dtype="float64"),
             rtol=1e-12, equal_nan=True, err_msg=m)
     for m in ("mean", "sum", "var", "std"):
         fr = getattr(df.ewm(span=6), m)()

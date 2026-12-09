@@ -90,11 +90,6 @@ impl CastTarget<'_> {
         Ok(super::plan::cast_layout(self, col.dtype(), col.len()).for_column(col))
     }
 
-    /// Mandatory destination before the datetime validity scan can refine its bitmap.
-    pub(crate) fn pre_read_bytes(self, dtype: DType, rows: usize) -> u128 {
-        super::plan::cast_layout(self, dtype, rows).pre_read_bytes()
-    }
-
     /// Whether this cast takes a column of `dtype`, decided by the dtype alone — the
     /// rules the cast applies before reading a value ([`DType::check_cast`], the epoch
     /// read of [`DType::check_epoch_cast`]), for a caller to refuse a cast before it
@@ -265,10 +260,8 @@ impl Column {
         let dtype = self.dtype();
         target.check(dtype)?;
         let layout = super::plan::cast_layout(target, dtype, self.len());
-        let mandatory = layout.pre_read_bytes();
-        if mandatory != 0 {
-            budget.check_transient(self.len(), mandatory, target.role())?;
-        }
+        let lower = layout.preflight();
+        budget.check_transient(self.len(), lower.persistent_bytes() + lower.transient_bytes(), target.role())?;
         let plan = super::plan::ColumnOpPlan::for_action(self.len(), layout.for_column(self), target.role());
         self.admitted_plan(plan, budget, |col| col.cast_to(target))
     }

@@ -69,7 +69,7 @@ fn derive_slice_and_columns_obey_continue_versus_new_series_coordinates() {
     let mut tail = sliced_cached_frame();
     assert_eq!((tail.origin(), tail.has_computed(), tail.is_stale_by_write()), (2, true, false));
     // Trigger stale_by_write on a plain write to verify Continue preserves it while NewSeries clears it.
-    tail.set_column("close", Column::f64(vec![30.0, 40.0, 50.0, 60.0])).unwrap();
+    tail.set_column("close", Column::f64(vec![31.0, 40.0, 50.0, 60.0])).unwrap();
     assert!(tail.is_stale_by_write());
 
     // derive_slice: full-height shares buffers; Continue preserves origin and stale_by_write,
@@ -129,7 +129,7 @@ fn derive_data_handles_cached_and_plain_frames_under_both_modes() {
 #[test]
 fn derive_new_series_columns_resets_coordinates_retires_schema_and_validates_shape() {
     let mut base = sliced_cached_frame().derive_data(0, 4, Derivation::Continue).unwrap();
-    base.set_column("close", Column::f64(vec![30.0, 40.0, 50.0, 60.0])).unwrap();
+    base.set_column("close", Column::f64(vec![31.0, 40.0, 50.0, 60.0])).unwrap();
     assert_eq!((base.origin(), base.is_stale_by_write()), (2, true));
 
     let cast = base

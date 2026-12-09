@@ -40,7 +40,9 @@ STATEMENTS = {
     ("Series", "index"): "o.index",
     ("Series", "to_numpy_dtype"): "o.to_numpy(dtype=DTYPE, **kw)",
     ("Series", "to_pandas"): "o.to_pandas()",
-    ("Series", "to_pandas_nullable"): "o.to_pandas(dtype_backend='numpy_nullable')",
+    ("Series", "to_pandas_numpy"): "o.to_pandas(dtype_backend='numpy')",
+    ("Series", "to_pandas_arrow"): "o.to_pandas(dtype_backend='pyarrow')",
+    ("Series", "to_masked_array"): "o.to_masked_array()",
     ("DataFrame", "to_numpy"): "o.to_numpy(**kw)",
     ("DataFrame", "to_numpy_object"): "o.to_numpy(dtype='object', **kw)",
     ("DataFrame", "index"): "o.index",
@@ -49,8 +51,12 @@ STATEMENTS = {
     ("DataFrame", "to_numpy_dtype"): "o.to_numpy(dtype=DTYPE, **kw)",
     ("DataFrame", "exec_dtype"): "o.exec('x', dtype=DTYPE, **kw)",
     ("DataFrame", "to_pandas"): "o.to_pandas()",
-    ("DataFrame", "to_pandas_nullable"): "o.to_pandas(dtype_backend='numpy_nullable')",
+    ("DataFrame", "to_pandas_numpy"): "o.to_pandas(dtype_backend='numpy')",
+    ("DataFrame", "to_pandas_arrow"): "o.to_pandas(dtype_backend='pyarrow')",
+    ("DataFrame", "to_masked_array"): "o.to_masked_array()",
     ("Row", "to_numpy"): "o.to_numpy()",
+    ("Row", "to_numpy_object"): "o.to_numpy(dtype='object')",
+    ("Row", "to_numpy_dtype"): "o.to_numpy(dtype=DTYPE, **kw)",
     ("Row", "to_dict"): "o.to_dict()",
 }
 FILLED = {"to_numpy", "to_numpy_object", "exec", "exec_object", "to_numpy_dtype", "exec_dtype"}
@@ -218,7 +224,7 @@ def test_an_export_holds_what_its_plan_lists(table_file, owner, name, kind, miss
     # A dict's plan holds every table it replaced, which the allocator may or
     # may not keep resident: only the upper bound applies.
     held = peak <= plan * 1.01 if name == "to_dict" else within_plan(peak, plan)
-    assert held, f"{owner}.{name} {kind} {missing} filled={filled}: plan {plan} peak {peak} ratio {peak / plan:.4f}"
+    assert held, f"{owner}.{name} {kind} {missing} filled={filled}: plan {plan} peak {peak}"
 
 
 # The exports that box each row's label beside its value, on every kind of
@@ -244,7 +250,8 @@ ENTRY_POINTS = {
         "to_numpy": ("to_numpy", "to_numpy_object", "to_numpy_dtype"),
         "__array__": ("to_numpy", "to_numpy_object", "to_numpy_dtype"),
         "astype": "exempt: a column operation, admitted by the core's column-op plan",
-        "to_pandas": ("to_pandas", "to_pandas_nullable"),
+        "to_pandas": ("to_pandas", "to_pandas_numpy", "to_pandas_arrow"),
+        "to_masked_array": "to_masked_array",
         "to_arrow": "exempt: hands the column to pyarrow without a copy",
         "from_arrow": "exempt: an import",
         "__arrow_c_array__": "exempt: borrows the column's buffers",
@@ -258,7 +265,8 @@ ENTRY_POINTS = {
         "__array__": ("to_numpy", "to_numpy_object", "to_numpy_dtype"),
         "astype": "exempt: a column operation, admitted by the core's column-op plan",
         "fill_into": "exempt: writes into the caller's array",
-        "to_pandas": ("to_pandas", "to_pandas_nullable"),
+        "to_pandas": ("to_pandas", "to_pandas_numpy", "to_pandas_arrow"),
+        "to_masked_array": "to_masked_array",
         "to_csv": "exempt: text, admitted by its own byte count",
         "to_arrow": "exempt: hands the frame to pyarrow without a copy",
         "from_arrow": "exempt: an import",
@@ -266,7 +274,9 @@ ENTRY_POINTS = {
         "__arrow_c_stream__": "exempt: borrows the frame's buffers",
     },
     "Row": {
-        "to_numpy": "to_numpy", "to_dict": "to_dict",
+        "to_numpy": ("to_numpy", "to_numpy_object", "to_numpy_dtype"),
+        "__array__": ("to_numpy", "to_numpy_object", "to_numpy_dtype"),
+        "to_dict": "to_dict",
         "items": "exempt: a mapping view over the row's cells",
     },
 }
@@ -279,7 +289,7 @@ def test_the_catalog_covers_every_export(owner):
     exports = {m for m, subject in CLASSIFICATION[owner].items() if subject == "conversion and interchange"}
     if owner == "Row":
         # A Row's members are audited as one subject; its materializing ones.
-        exports = {"to_numpy", "to_dict"} & set(CLASSIFICATION[owner])
+        exports = {"to_numpy", "__array__", "to_dict"} & set(CLASSIFICATION[owner])
     entries = ENTRY_POINTS[owner]
     assert exports | ({"items", "to_dict", "index", "exec"} & set(CLASSIFICATION[owner])) == set(entries), (
         "an export member is neither in the plan catalog nor exempt"
@@ -294,7 +304,7 @@ def test_the_catalog_covers_every_export(owner):
 def test_a_plan_names_only_a_catalog_export():
     import numpy as np
 
-    s = volas.DataFrame({"x": np.array([0.5, np.nan, 2.5])})["x"]
+    s = volas.DataFrame({"x": [0.5, None, np.nan, 2.5]})["x"]
     df = volas.DataFrame({"x": np.array([0.5, np.nan, 2.5])})
     for owner, export, kwargs in [
         (s, "to_numpy_objects", {}), (df, "to_list", {}), (s, "to_list", {"na_value": 0}),
@@ -303,7 +313,10 @@ def test_a_plan_names_only_a_catalog_export():
         with pytest.raises((ValueError, TypeError)):
             owner._export_plan(export, **kwargs)
     # A fill changes a plan only where a cell is missing.
-    assert s._export_plan("to_numpy", na_value=0) > s._export_plan("to_numpy")
+    assert s._export_plan("to_numpy", na_value=0) == s._export_plan("to_numpy")
+    assert s._export_plan("to_numpy_dtype", dtype="float64", na_value=0) > s._export_plan("to_numpy_dtype", dtype="float64")
+    valid_nan = df["x"]
+    assert valid_nan._export_plan("to_numpy_dtype", dtype="float64", na_value=0) == valid_nan._export_plan("to_numpy_dtype", dtype="float64")
     full = volas.DataFrame({"x": np.array([0.5, 1.5])})
     assert full._export_plan("to_numpy_object", na_value=0) == full._export_plan("to_numpy_object")
 

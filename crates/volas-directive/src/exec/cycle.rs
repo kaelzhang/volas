@@ -56,6 +56,45 @@ pub(super) fn window(ops: &Operands<'_>, request: WindowRequest<'_>) -> Result<C
         .map_err(|error| absolute_input_error(error, ops.origin()))
 }
 
+pub(super) fn hhv(ops: &Operands<'_>, period: usize) -> Result<Column> {
+    let high = ops.column(0, "high")?;
+    let frame = ops.frame().with_resident(owned_bytes(&high));
+    let options = frame.options();
+    if !crate::exec_resume::recurrence::wide_hhv(&high, 0..high.len()) {
+        return volas_compute::indicators::hhv(&high, period, options, &mut budget(frame))
+            .map_err(|error| absolute_input_error(error, ops.origin()));
+    }
+    let request = WindowRequest::Trailing {
+        window: period, min_periods: period, center: false, metric: WindowMetric::Max,
+        options: volas_core::ReductionOptions {
+            skipna: false, min_count: period, nan_policy: options.nan_policy,
+        },
+    };
+    if options.window_clock == Clock::Positions || !high.validity().has_nulls() {
+        return request.run(&high, None, &mut budget(frame));
+    }
+    // Keep integer operands native while mapping an observation window back to physical rows.
+    let present = high.len() - high.null_count();
+    let mut positions = frame.alloc(present, "HHV observation positions", 0)?;
+    positions.extend((0..high.len()).filter(|&row| high.is_valid(row)));
+    let frame = frame.with_resident(positions.capacity() as u128 * size_of::<usize>() as u128);
+    if let Some(workspace) = frame.storage() {
+        workspace.check(present, high.gather_bytes(positions.iter().copied()))?;
+    }
+    let compact = high.take(&positions)?;
+    let values = request.run(&compact, None, &mut budget(frame.with_resident(compact.storage_bytes())))?;
+    let frame = frame.with_resident(values.storage_bytes());
+    let mut mapping = frame.alloc(high.len(), "HHV output positions", 0)?;
+    mapping.resize(high.len(), None);
+    for (at, row) in positions.into_iter().enumerate() { mapping[row] = Some(at); }
+    if let Some(workspace) = frame.storage() {
+        workspace.check(high.len(), mapping.capacity() as u128 * size_of::<Option<usize>>() as u128
+            + values.optional_gather_kind(mapping.iter().copied()).bytes())?;
+    }
+    values.take_optional(&mapping)
+}
+
+#[expect(clippy::ptr_arg, reason = "budgeting depends on whether the operand owns its column")]
 pub(super) fn owned_bytes(input: &std::borrow::Cow<'_, Column>) -> u128 {
     match input {
         std::borrow::Cow::Owned(column) => column.storage_bytes(),
@@ -72,7 +111,7 @@ pub(super) fn style(ops: &Operands<'_>, bullish: bool) -> Result<Column> {
     let close = ops.column_in(1, "close", owned_bytes(&open))?;
     let op = if bullish { crate::types::Op::Gt } else { crate::types::Op::Lt };
     let frame = ops.frame().with_resident(owned_bytes(&open) + owned_bytes(&close));
-    crate::element::binary_column(op, &close, &open, frame.storage())
+    crate::element::binary_column(op, &close, &open, ops.origin(), frame.storage())
 }
 
 pub(super) fn repeat(ops: &Operands<'_>, period: usize) -> Result<Column> {

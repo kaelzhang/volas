@@ -1,7 +1,7 @@
 //! The closed-form sums over a window's positions hold for every period: the
 //! linear-regression `Σx²` once overflowed `usize` from period 2,097,153.
 
-use volas_compute::indicators as ind;
+use volas_compute::raw::indicators as ind;
 
 #[test]
 fn a_huge_period_regression_keeps_its_slope() {

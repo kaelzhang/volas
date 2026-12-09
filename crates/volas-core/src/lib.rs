@@ -4,6 +4,9 @@
 //! it builds and unit-tests with plain `cargo test` and is reusable as a library.
 
 pub mod buffer;
+#[cfg(test)]
+extern crate self as volas_core;
+
 pub mod materialization;
 pub use materialization::{
     admit_bytes, admit_hashmap, admit_hashset, admit_storage, grow_hashmap,
@@ -49,7 +52,7 @@ pub use column::selection::Replacement;
 pub use missing::{Clock, FloatFacts, FloatNaNMode, IndicatorOptions, NanPolicy};
 pub use stats::RankMethod;
 pub use numeric::{binary_supertype, fits, Numeric};
-pub use validity::{Bitmap, Validity, ValidityBuilder};
+pub use validity::{Bitmap, BitmapView, Validity, ValidityBuilder};
 pub use dataframe::{
     AdmittedAppend, AdmittedBar, AdmittedBars, BarReduction, BoundStateWords, Carried, CarriedStates, CheckpointFold, CompactionCheckpoint, Derivation, FoldLayout, FrameSlicePlan, GenerationSpan, Anchors, CellWrite, CellWrites, Checkpoint, CheckpointBinding, CheckpointPhase, CheckpointRef, ComputedContinuation, Continuation, DataFrame, Directive, History, Reach, Replay, Retained, SourceGeneration, SourceHistory, StaleComputed, StateWords,
 };

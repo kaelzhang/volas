@@ -47,7 +47,10 @@ def test_get_column_refreshes_a_stale_cached_column():
 def test_dlpack_of_a_column_read_is_fresh():
     df = stale()
     s = df.get_column('ema:3')
-    assert same_exact(np.from_dlpack(s), full('ema:3'))
+    with pytest.raises(BufferError, match='missing values'):
+        np.from_dlpack(s)
+    assert s.to_list()[:2] == [volas.NA, volas.NA]
+    assert same_exact(np.from_dlpack(s.iloc[2:]), full('ema:3')[2:])
 
 
 @pytest.mark.parametrize('read', [

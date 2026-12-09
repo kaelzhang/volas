@@ -6,6 +6,38 @@ use volas_core::{
     RowGroups, StrBuffer, StrBufferBuilder, Tz, Validity, VolasError,
 };
 
+use volas_core::column::selection::{Keep, Replacement, Selection};
+
+#[test]
+fn frame_extreme_quote_matches_non_default_column_outputs() {
+    use volas_core::{ColumnOpPlan, MemoryBudget, NanPolicy, Reduction, ReductionOptions};
+
+    let text = Column::str_from_options([Some("a long key".into()), Some("b".into()), None, Some("c".into())]);
+    let float = Column::f64(vec![1.0, f64::NAN, 2.0, 3.0]);
+    let columns = [text.clone(), text, float];
+    for options in [
+        ReductionOptions::default(),
+        ReductionOptions { min_count: 2, nan_policy: NanPolicy::Omit, ..Default::default() },
+        ReductionOptions { skipna: false, ..Default::default() },
+    ] {
+        for (want_max, operation) in [(false, Reduction::Min), (true, Reduction::Max)] {
+            let role = "cumulative frame values";
+            let mut budget = MemoryBudget::host_default();
+            let plan = ColumnOpPlan::for_cumulative_extremes(&columns, want_max, options, &budget, role).unwrap();
+            let bytes: u128 = columns.iter().map(|column| {
+                column.cumulatively_reduce(operation, options, &mut budget).unwrap().storage_bytes()
+            }).sum();
+            assert_eq!(plan.persistent_bytes(), bytes, "{options:?} {operation:?}");
+        }
+    }
+}
+
+fn select(source: &Column, condition: &[bool], replacement: Replacement<'_>) -> volas_core::Result<Column> {
+    let values = Column::bool(condition.to_vec());
+    Selection::new(source, Keep::Condition { values: &values, keep_on_true: true }, replacement)?
+        .execute(&mut volas_core::MemoryBudget::host_default())
+}
+
 fn oversized_rows(cell_len: usize) -> usize {
     (host_memory() / cell_len as u64 + 2) as usize
 }
@@ -63,9 +95,9 @@ fn column_string_gather_optional_fill_and_scatter_admit_total_bytes() {
     // Column::select on DType::Utf8 (present left, present right, missing)
     let lhs = Column::str_from_options([Some("L".into()), None, Some("keep".into())]);
     let rhs = Column::str_from_options([Some("R".into()), Some("fill".into()), None]);
-    let picked = lhs.select(&[true, true, false], &rhs, volas_core::DType::Utf8).unwrap();
+    let picked = select(&lhs, &[true, true, false], Replacement::Aligned(&rhs)).unwrap();
     assert!(picked.is_valid(0) && !picked.is_valid(1) && !picked.is_valid(2));
-    let picked2 = lhs.select(&[false, false, true], &rhs, volas_core::DType::Utf8).unwrap();
+    let picked2 = select(&lhs, &[false, false, true], Replacement::Aligned(&rhs)).unwrap();
     assert!(picked2.equals(&Column::str(vec!["R".into(), "fill".into(), "keep".into()])));
 
     // fill_dir (ffill)
@@ -91,20 +123,21 @@ fn column_string_gather_optional_fill_and_scatter_admit_total_bytes() {
 
     // select_str_scalar: 1 slot succeeds, all slots refused
     let keep_most: Vec<bool> = (0..rows).map(|i| i != 1).collect();
-    let one = holey.select_str_scalar(&keep_most, &big).unwrap();
+    let one = select(&holey, &keep_most, Replacement::Text(&big)).unwrap();
     assert!(one.is_valid(0) && one.is_valid(1) && !one.is_valid(2));
     let keep_none = vec![false; rows];
     assert!(matches!(
-        holey.select_str_scalar(&keep_none, &big),
+        select(&holey, &keep_none, Replacement::Text(&big)),
         Err(VolasError::Memory(_))
     ));
     assert!(matches!(
-        holey.select_str_scalar(&[true], &big),
+        select(&holey, &[true], Replacement::Text(&big)),
         Err(VolasError::Shape(_))
     ));
+    assert_eq!(select(&Column::i64(vec![1]), &[false], Replacement::Text("x")).unwrap(),
+        Column::str(vec!["x".into()]));
     assert!(matches!(
-        Column::i64(vec![1]).select_str_scalar(&[false], "x"),
-        Err(VolasError::DType(_))
+        select(&Column::i64(vec![1, 2]), &[false, true], Replacement::Text("x")), Err(VolasError::DType(_))
     ));
 }
 
@@ -114,7 +147,8 @@ fn compare_str_scalar_and_check_writes_string_atomicity() {
     let eq = col.compare_str_scalar("a", CmpOp::Eq).unwrap();
     assert_eq!(eq.as_bool().unwrap(), &[false, false, true]);
     let ne = col.compare_str_scalar("a", CmpOp::Ne).unwrap();
-    assert_eq!(ne.as_bool().unwrap(), &[true, true, false]);
+    assert_eq!(ne, Column::bool_from_options([Some(true), None, Some(false)]));
+    assert!(!eq.is_valid(1));
     assert!(matches!(
         Column::i64(vec![1]).compare_str_scalar("a", CmpOp::Eq),
         Err(VolasError::DType(_))
@@ -327,8 +361,9 @@ fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
     );
 
     // Streaming Column::cast(DType::Utf8) across every dtype + missing cells.
-    let f_cast = Column::f64(vec![1.5, f64::NAN]).astype(volas_core::CastTarget::DType(DType::Utf8)).unwrap();
-    assert!(f_cast.is_valid(0) && !f_cast.is_valid(1));
+    let f_cast = Column::f64_with(vec![1.5, f64::NAN, 0.0], Validity::from_valid_iter(3, [true, true, false]).unwrap()).unwrap().astype(volas_core::CastTarget::DType(DType::Utf8)).unwrap();
+    assert!(f_cast.is_valid(0) && f_cast.is_valid(1) && !f_cast.is_valid(2));
+    assert_eq!(f_cast.str_at(1), Some("NaN"));
     assert_eq!(f_cast.str_at(0).unwrap(), "1.5");
     let i_cast = m1.astype(volas_core::CastTarget::DType(DType::Utf8)).unwrap();
     assert!(i_cast.is_valid(0) && !i_cast.is_valid(1));

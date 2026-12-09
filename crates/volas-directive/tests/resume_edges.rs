@@ -1,6 +1,6 @@
 use volas_core::{Column, DataFrame};
 use volas_directive::{
-    exec::{execute, execute_resume, execute_resume_step, initial_state},
+    exec::{execute, execute_resume, capture, initial_state},
     parse,
 };
 
@@ -47,9 +47,9 @@ fn resume_matches_full(df: &DataFrame, directive: &str, from: usize) {
     let node = parse(directive).unwrap();
     let head = df.slice_data(0, from).unwrap();
     execute(&head, &node, Default::default()).unwrap();
-    let state = initial_state(&head, &node, usize::MAX, Default::default()).unwrap()
+    let state = capture(df, &node, from, Default::default()).unwrap()
         .unwrap_or_else(|| panic!("no initial state for {directive}"));
-    let (tail, _) = execute_resume(df, &node, &state, from, df.height(), 0).unwrap()
+    let (tail, _) = execute_resume(df, &node, &state, from..df.height(), 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap()
         .unwrap_or_else(|| panic!("no resume for {directive}"));
     let full = execute(df, &node, Default::default()).unwrap().to_f64_vec().unwrap();
     assert_f64_same(&tail.to_f64_vec().unwrap(), &full[from..]);
@@ -58,10 +58,9 @@ fn resume_matches_full(df: &DataFrame, directive: &str, from: usize) {
 /// One step of `directive` at `row` from its state over the rows before.
 fn step(df: &DataFrame, directive: &str, row: usize) -> Option<f64> {
     let node = parse(directive).unwrap();
-    let head = df.slice_data(0, row).unwrap();
-    let state = initial_state(&head, &node, usize::MAX, Default::default()).unwrap()?;
-    let mut next = state.clone();
-    execute_resume_step(df, &node, &state, (row, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default())
+    let point = capture(df, &node, row, Default::default()).unwrap()?;
+    execute_resume(df, &node, &point, row..row + 1, df.origin(), Default::default(), &mut volas_core::MemoryBudget::host_default())
+        .unwrap().map(|(column, _)| column.to_f64_vec().unwrap()[0])
 }
 
 /// A formula of its own row (the price transforms, TR, the momentum family) steps one
@@ -84,7 +83,9 @@ fn a_row_formula_steps_like_its_kernel() {
     }
     // a row past the end declines; TR has no prior bar at row 0
     let node = parse("avgprice").unwrap();
-    assert!(execute_resume_step(&df, &node, &[], (20, 0), &mut [], &mut volas_directive::exec::ResumeScratch::default()).is_none());
+    let point = capture(&df, &node, df.height(), Default::default()).unwrap().unwrap();
+    assert!(matches!(execute_resume(&df, &node, &point, 20..21, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()),
+        Err(volas_core::VolasError::Shape(_))));
     assert!(step(&df, "tr", 0).is_none());
     let zero_prior = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![0.0, 1.0, 2.0])], None).unwrap();
     assert_eq!(step(&zero_prior, "roc:2", 2).unwrap(), 0.0);
@@ -97,11 +98,11 @@ fn a_row_formula_resumes_its_tail_like_its_kernel() {
         "avgprice", "medprice", "typprice", "wclprice", "bop", "tr", "mom:3", "roc:3", "rocp:3", "rocr:3", "rocr100:3",
     ] {
         let node = parse(directive).unwrap();
-        let from = volas_directive::lookback::lookback(&node);
-        let seed = initial_state(&df, &node, from, Default::default()).unwrap().unwrap();
-        let (tail, state) = execute_resume(&df, &node, &seed, from, usize::MAX, 0).unwrap()
+        let from = volas_directive::lookback::lookback(&node).max(1);
+        let seed = capture(&df, &node, from, Default::default()).unwrap().unwrap();
+        let (tail, state) = execute_resume(&df, &node, &seed, from..df.height(), 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap()
             .unwrap_or_else(|| panic!("tail resume failed for {directive}"));
-        assert_eq!(state, initial_state(&df, &node, usize::MAX, Default::default()).unwrap().unwrap());
+        assert_eq!(state, capture(&df, &node, df.height(), Default::default()).unwrap().unwrap());
         assert_f64_same(&tail.to_f64_vec().unwrap(), &execute(&df, &node, Default::default()).unwrap().to_f64_vec().unwrap()[from..]);
     }
 }
@@ -284,17 +285,13 @@ fn recursive_moving_averages_and_kcw_continue_from_a_state() {
             let full = execute(&df, &node, Default::default()).unwrap().to_f64_vec().unwrap();
             let exact = |a: f64, b: f64| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
             for from in [100, 121, 159] {
-                let head = df.slice_data(0, from).unwrap();
-                let state = initial_state(&head, &node, usize::MAX, Default::default()).unwrap().unwrap();
-                let (tail, _) = execute_resume(&df, &node, &state, from, usize::MAX, 0).unwrap().unwrap();
+                let state = capture(&df, &node, from, Default::default()).unwrap().unwrap();
+                let (tail, _) = execute_resume(&df, &node, &state, from..df.height(), 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
                 let tail = tail.to_f64_vec().unwrap();
                 assert!(tail.iter().zip(&full[from..]).all(|(&a, &b)| exact(a, b)), "{directive} from {from}");
-                let mut next = state.clone();
-                if let Some(v) = execute_resume_step(&df.slice_data(0, from + 1).unwrap(), &node, &state, (from, 0), &mut next, &mut volas_directive::exec::ResumeScratch::default()) {
-                    assert!(exact(v, full[from]), "{directive} step at {from}: {v} vs {}", full[from]);
-                } else {
-                    assert_eq!(directive, "ma:5,7", "only MAMA has no single-row step");
-                }
+                let (one, _) = execute_resume(&df, &node, &state, from..from + 1, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
+                let v = one.get_f64(0);
+                assert!(exact(v, full[from]), "{directive} step at {from}: {v} vs {}", full[from]);
             }
         }
     }
@@ -308,11 +305,11 @@ fn recursive_moving_averages_and_kcw_continue_from_a_state() {
 fn resume_decline_paths_cover_question_mark_branches() {
     let df = ohlcv(80);
     let p = |directive: &str| parse(directive).unwrap();
-    let tr = initial_state(&df, &p("tr"), 1, Default::default()).unwrap().unwrap();
-    let mom = initial_state(&df, &p("mom:30"), 30, Default::default()).unwrap().unwrap();
+    let tr = capture(&df, &p("tr"), 1, Default::default()).unwrap().unwrap();
+    let mom = capture(&df, &p("mom:30"), 30, Default::default()).unwrap().unwrap();
 
-    assert!(execute_resume(&df, &p("tr"), &tr, 1, df.height(), 0).unwrap().is_some());
-    assert!(execute_resume(&df, &p("mom:30"), &mom, 30, df.height(), 0).unwrap().is_some());
+    assert!(execute_resume(&df, &p("tr"), &tr, 1..df.height(), 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().is_some());
+    assert!(execute_resume(&df, &p("mom:30"), &mom, 30..df.height(), 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().is_some());
 
     for directive in [
         "kama:30",
@@ -332,8 +329,12 @@ fn resume_decline_paths_cover_question_mark_branches() {
         // supertrend's resume composes the ATR resume, which declines at from 0.
         "supertrend:10,3",
     ] {
+        let node = p(directive);
+        let key = volas_directive::exec::checkpoint_key(&node, |name| df.column(name).ok().map(Column::dtype)).unwrap();
+        let binding = df.checkpoint_binding(key, Default::default(), 0, 1).unwrap();
+        let point = volas_core::Checkpoint::with_state(binding, vec![0.0; 8].try_into().unwrap()).unwrap();
         assert!(
-            execute_resume(&df, &p(directive), &[0.0; 8], 0, df.height(), 0).unwrap().is_none(),
+            execute_resume(&df, &node, &point, 0..df.height(), 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().is_none(),
             "{directive}"
         );
     }
@@ -343,10 +344,25 @@ fn resume_decline_paths_cover_question_mark_branches() {
 fn a_huge_window_does_not_allocate_its_declared_size_before_warmup() {
     let df = ohlcv(20);
     for text in ["ma:999999999999", "close-ma:999999999999+obv"] {
-        assert!(initial_state(&df, &parse(text).unwrap(), df.height(), Default::default()).unwrap().is_none(), "{text}");
+        let node = parse(text).unwrap();
+        assert!(initial_state(&df, &node, df.height(), Default::default()).unwrap().is_none(), "{text}");
+        let point = volas_directive::exec::capture(&df, &node, df.height(), Default::default()).unwrap().unwrap();
+        let state = point.state.as_deref().unwrap();
+        assert!(state.len() < 256, "{text}: {} words for {} rows", state.len(), df.height());
     }
     let seed = initial_state(&df, &parse("ema:999999999999").unwrap(), df.height(), Default::default()).unwrap().unwrap();
     assert!(seed.len() < 100);
-    let chain = initial_state(&df, &parse("llv:999999999999@(ema:3)").unwrap(), df.height(), Default::default()).unwrap().unwrap();
+    let node = parse("llv:999999999999@(ema:3)").unwrap();
+    let chain = initial_state(&df, &node, df.height(), Default::default()).unwrap().unwrap();
     assert!(chain.len() < 100);
+
+    let extended = ohlcv(21);
+    let options = volas_core::IndicatorOptions::default();
+    let point = volas_directive::exec::capture(&extended, &node, 20, options).unwrap().unwrap();
+    let (tail, next) = execute_resume(
+        &extended, &node, &point, 20..21, 0, options, &mut volas_core::MemoryBudget::host_default(),
+    ).unwrap().unwrap();
+    let expected = volas_directive::exec::execute(&extended, &node, options).unwrap().slice(20, 21).unwrap();
+    assert!(tail.equals(&expected));
+    assert_eq!(next.at, 20);
 }

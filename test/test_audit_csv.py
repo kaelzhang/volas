@@ -157,13 +157,17 @@ def test_to_csv_round_trips_every_shape(tmp_path, names, rows, index, sep):
         assert list(back.index) == [10, 20, 30][:rows]
     for n in names:
         assert back[n].isna().to_list() == df[n].isna().to_list()
-        assert back[n].dropna().to_list() == df[n].dropna().to_list()
+        if n == "x":
+            assert back[n].isnan().to_list() == df[n].isnan().to_list()
+            np.testing.assert_array_equal(back[n].dropna().to_numpy(), df[n].dropna().to_numpy())
+        else:
+            assert back[n].dropna().to_list() == df[n].dropna().to_list()
 
 
 @pytest.mark.parametrize(
     ("frame", "kwargs"),
     [
-        (volas.DataFrame({"close": [1.0, float("nan"), 3.0]}), {"index": False}),
+        (volas.DataFrame({"close": [1.0, None, 3.0]}), {"index": False}),
         (volas.DataFrame({"s": ["a", "", None]}), {"index": False}),
         (volas.DataFrame({"": [1, 2]}), {"index": False}),
         (volas.DataFrame({}, index=[0, 1]), {}),
@@ -177,6 +181,11 @@ def test_to_csv_writes_a_lone_empty_field_as_pandas_does(frame, kwargs):
                             index=list(frame.index)).to_csv(**{k: v for k, v in kwargs.items() if k != "columns"})
     assert frame.to_csv(**kwargs) == expected
     assert '\n\n' not in frame.to_csv(**kwargs)
+
+
+def test_to_csv_distinguishes_a_valid_nan_from_an_empty_field():
+    frame = volas.DataFrame({"close": [1.0, None, float("nan"), 3.0]})
+    assert frame.to_csv(index=False).splitlines() == ['close', '1.0', '""', 'NaN', '3.0']
 
 
 @pytest.mark.parametrize("sep", ["", ",,", '"', "\n", "\r", "é"])

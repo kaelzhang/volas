@@ -12,7 +12,6 @@ Cell IDs:  reductions.<reduction>/D=<d>/N=<n>
 
 from __future__ import annotations
 
-import math
 
 import pytest
 
@@ -28,14 +27,9 @@ _VALUES = {
     "min": {"N0": 1, "N1": 1}, "max": {"N0": 3, "N1": 3},
     "count": {"N0": 3, "N1": 2}, "nunique": {"N0": 3, "N1": 2},
 }
-# For all-missing and empty inputs, the algebraic identities are defined. Mean/min/max
-# /median are missing.
+# Count and nunique have empty identities. Sum and product require min_count=0.
 _DEFINED_EDGE = {"sum": 0, "prod": 1, "count": 0, "nunique": 0}
 _MISSING_EDGE = ("mean", "min", "max", "median")
-
-
-def _is_missing(x):
-    return x is volas.NA or (isinstance(x, float) and math.isnan(x))
 
 
 @pytest.mark.parametrize("n", ("N0", "N1"))
@@ -49,23 +43,21 @@ def test_reduce_values(reduction, d, n):
 @pytest.mark.parametrize("n", ("N2", "N3"))
 @pytest.mark.parametrize("reduction", list(_DEFINED_EDGE) + list(_MISSING_EDGE))
 def test_reduce_allna_empty(reduction, n):
-    got = getattr(A.series("i64", n), reduction)()
-    if reduction in _DEFINED_EDGE:
+    operation = getattr(A.series("i64", n), reduction)
+    got = operation()
+    if reduction in ("sum", "prod"):
+        assert got is volas.NA
+        assert float(operation(min_count=0)) == float(_DEFINED_EDGE[reduction])
+    elif reduction in _DEFINED_EDGE:
         assert float(got) == float(_DEFINED_EDGE[reduction]), f"reductions.{reduction}/N={n}"
     else:
-        assert _is_missing(got), f"reductions.{reduction}/N={n} should be missing, got {got!r}"
+        assert got is volas.NA, f"reductions.{reduction}/N={n} should be missing, got {got!r}"
 
 
-# A reduction with no surviving value returns a *missing numpy scalar*
-# (np.float64 nan). This preserves the input dtype for the float-typed results
-# (mean/median are always float -> NaN-as-NA). Whether int min/max should
-# instead yield a typed NA (volas.NA) rather than float nan is an owner decision
-# (the contract has reductions return numpy scalars, and numpy int has no NA) —
-# Float reductions use NumPy's NaN representation at the scalar boundary.
 @pytest.mark.parametrize("reduction", _MISSING_EDGE)
-def test_reduce_allna_is_missing_numpy_scalar(reduction):
+def test_reduce_allna_is_na_singleton(reduction):
     got = getattr(A.series("i64", "N2"), reduction)()
-    assert isinstance(got, float) and math.isnan(got)
+    assert got is volas.NA
 
 
 # --- idxmax / idxmin: the index *label* of the extreme (value-faithful) -----

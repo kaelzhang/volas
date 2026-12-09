@@ -3,7 +3,7 @@ use std::cell::Cell;
 use std::ptr;
 
 use volas_compute::window::{self as w, EwmMetric, WindowMetric, WindowRequest};
-use volas_core::{Column, DataFrame, DType, MemoryBudget, VolasError};
+use volas_core::{Clock, Column, DataFrame, DType, MemoryBudget, NanPolicy, ReductionOptions, Validity, VolasError};
 use volas_numeric::wide::{Wide, WideSum};
 
 thread_local! {
@@ -102,65 +102,73 @@ fn trailing_windows_admit_result_and_kernel_workspace_at_the_measured_peak() {
     let mut values = (0..N).map(|i| ((i * 97) % N) as f64).collect::<Vec<_>>();
     values[9] = f64::NAN;
     let others = (0..N).map(|i| (i % 37) as f64).collect::<Vec<_>>();
-    let x = Column::f64(values.clone());
+    let x = Column::f64_with(values.clone(), Validity::from_valid_iter(N, values.iter().map(|v| !v.is_nan())).unwrap()).unwrap();
     let y = Column::f64(others.clone());
     let window = 32;
     let minimum = 4;
     use WindowMetric::*;
+    let opts = ReductionOptions::default();
+    let mut budget = MemoryBudget::host_default();
     let unpaired = [
-        (Count, w::count(&values, window, minimum, false), DType::I64),
-        (Sum, w::sum(&values, window, minimum), DType::F64),
-        (Mean, w::mean(&values, window, minimum), DType::F64),
-        (Var(1), w::var(&values, window, minimum, 1), DType::F64),
-        (Std(1), w::std(&values, window, minimum, 1), DType::F64),
-        (Sem(1), w::sem(&values, window, minimum, 1), DType::F64),
-        (Min, w::min(&values, window, minimum), DType::F64),
-        (Max, w::max(&values, window, minimum), DType::F64),
-        (Skew, w::skew(&values, window, minimum), DType::F64),
-        (Kurt, w::kurt(&values, window, minimum), DType::F64),
-        (Median, w::median(&values, window, minimum), DType::F64),
-        (Mode, w::mode(&values, window, minimum), DType::F64),
-        (Nunique, w::nunique(&values, window, minimum), DType::I64),
+        (Count, w::count(&x, window, minimum, false, &mut budget), DType::I64),
+        (Sum, w::sum(&x, window, minimum, opts, &mut budget), DType::F64),
+        (Mean, w::mean(&x, window, minimum, opts, &mut budget), DType::F64),
+        (Var(1), w::var(&x, window, minimum, 1, opts, &mut budget), DType::F64),
+        (Std(1), w::std(&x, window, minimum, 1, opts, &mut budget), DType::F64),
+        (Sem(1), w::sem(&x, window, minimum, 1, opts, &mut budget), DType::F64),
+        (Min, w::min(&x, window, minimum, opts, &mut budget), DType::F64),
+        (Max, w::max(&x, window, minimum, opts, &mut budget), DType::F64),
+        (Skew, w::skew(&x, window, minimum, opts, &mut budget), DType::F64),
+        (Kurt, w::kurt(&x, window, minimum, opts, &mut budget), DType::F64),
+        (Median, w::median(&x, window, minimum, opts, &mut budget), DType::F64),
+        (Mode, w::mode(&x, window, minimum, opts, &mut budget), DType::F64),
+        (Nunique, w::nunique(&x, window, minimum, opts, &mut budget), DType::I64),
         (
             Quantile { q: 0.3, interpolation: "linear" },
-            w::quantile(&values, window, minimum, 0.3, "linear"), DType::F64,
+            w::quantile(&x, window, minimum, 0.3, "linear", opts, &mut budget), DType::F64,
         ),
     ];
     for (metric, expected, dtype) in unpaired {
-        let request = WindowRequest::Trailing { window, min_periods: minimum, center: false, metric };
-        check(request, &x, None, &expected.unwrap(), dtype);
+        let request = WindowRequest::Trailing { window, min_periods: minimum, center: false, metric, options: opts };
+        check(request, &x, None, &expected.unwrap().to_f64_vec().unwrap(), dtype);
     }
     let valid = values.iter().map(|v| v.is_finite()).collect::<Vec<_>>();
     for (metric, last) in [(First, false), (Last, true)] {
         let positions = w::edge_positions(&valid, window, minimum, last).unwrap();
         let expected = positions.into_iter().map(|i| i.map_or(f64::NAN, |i| values[i])).collect::<Vec<_>>();
-        let request = WindowRequest::Trailing { window, min_periods: minimum, center: false, metric };
+        let request = WindowRequest::Trailing { window, min_periods: minimum, center: false, metric, options: opts };
         check(request, &x, None, &expected, DType::F64);
     }
     let pairs = [
-        (Cov(1), w::cov(&values, &others, window, minimum, 1)),
-        (Corr, w::corr(&values, &others, window, minimum)),
+        (Cov(1), w::cov(&x, &y, window, minimum, 1, opts, &mut budget)),
+        (Corr, w::corr(&x, &y, window, minimum, opts, &mut budget)),
     ];
     for (metric, expected) in pairs {
-        let request = WindowRequest::Trailing { window, min_periods: minimum, center: false, metric };
-        check(request, &x, Some(&y), &expected.unwrap(), DType::F64);
+        let request = WindowRequest::Trailing { window, min_periods: minimum, center: false, metric, options: opts };
+        check(request, &x, Some(&y), &expected.unwrap().to_f64_vec().unwrap(), DType::F64);
     }
 
-    let mut padded = values.clone();
     let forward = N - N / 2 - 1;
-    padded.resize(N + forward, f64::NAN);
-    let rank = w::rank_padded(&padded, N, minimum, "average", true, false, N).unwrap();
+    let trailing = w::rank(&x, N, minimum, "average", true, false, opts, &mut budget)
+        .unwrap().to_f64_vec().unwrap();
+    let mut expected = trailing[forward..].to_vec();
+    let target = values[N - 1];
+    let mut rank = values.iter().filter(|&&v| v <= target).count();
+    for &leaving in &values[..forward] {
+        rank -= usize::from(leaving <= target);
+        expected.push(rank as f64);
+    }
     let request = WindowRequest::Trailing {
         window: N, center: true, min_periods: minimum,
-        metric: Rank { method: "average", ascending: true, pct: false },
+        metric: Rank { method: "average", ascending: true, pct: false }, options: opts,
     };
-    check(request, &x, None, &rank[forward..], DType::F64);
+    check(request, &x, None, &expected, DType::F64);
     for (metric, expected, dtype) in [
-        (Median, w::median(&values, usize::MAX, minimum), DType::F64),
-        (Nunique, w::nunique(&values, usize::MAX, minimum), DType::I64),
+        (Median, w::median(&x, usize::MAX, minimum, opts, &mut budget), DType::F64),
+        (Nunique, w::nunique(&x, usize::MAX, minimum, opts, &mut budget), DType::I64),
     ] {
-        let request = WindowRequest::Trailing { window: usize::MAX, min_periods: minimum, center: false, metric };
-        check(request, &x, None, &expected.unwrap(), dtype);
+        let request = WindowRequest::Trailing { window: usize::MAX, min_periods: minimum, center: false, metric, options: opts };
+        check(request, &x, None, &expected.unwrap().to_f64_vec().unwrap(), dtype);
     }
 }
 
@@ -168,21 +176,23 @@ fn trailing_windows_admit_result_and_kernel_workspace_at_the_measured_peak() {
 fn ewm_admits_an_output_and_only_the_needed_conversions() {
     let narrow = (0..8192).map(|i| if i == 4 { f32::NAN } else { (i % 97) as f32 }).collect::<Vec<_>>();
     let values = narrow.iter().copied().map(f64::from).collect::<Vec<_>>();
-    let x = Column::f32(narrow);
-    let y = Column::f64(values.clone());
+    let validity = Validity::from_valid_iter(values.len(), values.iter().map(|x| !x.is_nan())).unwrap();
+    let x = Column::f32_with(narrow, validity.clone()).unwrap();
+    let y = Column::f64_with(values.clone(), validity).unwrap();
     let alpha = 0.15;
     let minimum = 3;
+    let mut budget = MemoryBudget::host_default();
     let metrics = [
-        (EwmMetric::Sum, None, w::ewm_sum(&values, alpha, true, minimum)),
-        (EwmMetric::Mean, None, w::ewm_mean(&values, alpha, true, true, minimum)),
-        (EwmMetric::Var { bias: false }, None, w::ewm_var(&values, alpha, true, true, false, minimum)),
-        (EwmMetric::Std { bias: true }, None, w::ewm_std(&values, alpha, true, true, true, minimum)),
-        (EwmMetric::Cov { bias: true }, Some(&y), w::ewm_cov(&values, &values, alpha, true, true, true, minimum)),
-        (EwmMetric::Corr, Some(&y), w::ewm_corr(&values, &values, alpha, true, true, minimum)),
+        (EwmMetric::Sum, None, w::ewm_sum(&y, alpha, Clock::Observations, minimum, NanPolicy::Propagate, &mut budget)),
+        (EwmMetric::Mean, None, w::ewm_mean(&y, alpha, true, Clock::Observations, minimum, NanPolicy::Propagate, &mut budget)),
+        (EwmMetric::Var { bias: false }, None, w::ewm_var(&y, alpha, true, Clock::Observations, false, minimum, NanPolicy::Propagate, &mut budget)),
+        (EwmMetric::Std { bias: true }, None, w::ewm_std(&y, alpha, true, Clock::Observations, true, minimum, NanPolicy::Propagate, &mut budget)),
+        (EwmMetric::Cov { bias: true }, Some(&y), w::ewm_cov(&y, &y, alpha, true, Clock::Observations, true, minimum, NanPolicy::Propagate, &mut budget)),
+        (EwmMetric::Corr, Some(&y), w::ewm_corr(&y, &y, alpha, true, Clock::Observations, minimum, NanPolicy::Propagate, &mut budget)),
     ];
     for (metric, other, expected) in metrics {
-        let request = WindowRequest::Ewm { alpha, adjust: true, ignore_na: true, min_periods: minimum, metric };
-        check(request, &x, other, &expected.unwrap(), DType::F64);
+        let request = WindowRequest::Ewm { alpha, adjust: true, clock: Clock::Observations, nan_policy: NanPolicy::Propagate, min_periods: minimum, metric };
+        check(request, &x, other, &expected.unwrap().to_f64_vec().unwrap(), DType::F64);
     }
 }
 
@@ -192,7 +202,7 @@ fn frame_admission_counts_all_results_before_materializing_a_column() {
     let source = Column::f64((0..rows).map(|i| i as f64).collect());
     let frame = DataFrame::new(vec!["x".into(), "y".into()], vec![source.clone(), source.clone()], None).unwrap();
     let request = WindowRequest::Trailing {
-        window: usize::MAX, min_periods: 1, center: false, metric: WindowMetric::Median,
+        window: usize::MAX, min_periods: 1, center: false, metric: WindowMetric::Median, options: ReductionOptions::default(),
     };
     let single = request.peak_bytes(&source, None).unwrap() as u64;
     let mut budget = MemoryBudget::with_cap(Some(single));
@@ -207,6 +217,27 @@ fn frame_admission_counts_all_results_before_materializing_a_column() {
 }
 
 #[test]
+fn centered_frame_admits_the_typed_workset_of_unclassified_floats() {
+    let rows = 8192;
+    let input = || {
+        let mut values = (0..rows).map(|row| row as f64).collect::<Vec<_>>();
+        values[rows / 2] = f64::NAN;
+        Column::f64(values)
+    };
+    let request = WindowRequest::Trailing {
+        window: 3, min_periods: 3, center: true, metric: WindowMetric::Mean, options: ReductionOptions::default(),
+    };
+    let cap = request.peak_bytes(&input(), None).unwrap() as u64 + 1024;
+    let source = input();
+    assert!(source.known_input_fact().is_none());
+    let frame = DataFrame::new(vec!["x".into()], vec![source], None).unwrap();
+    let result = request.run_frame(&frame, &mut MemoryBudget::with_cap(Some(cap))).unwrap();
+    let output = &result.columns()[0];
+    assert_eq!(output.get_f64(2).to_bits(), 2.0_f64.to_bits());
+    assert!(output.is_valid(rows / 2) && output.get_f64(rows / 2).is_nan());
+}
+
+#[test]
 fn exponent_spread_and_normalized_recovery_fit_the_admitted_workspace() {
     let x = (-1000..=1000).step_by(57).map(|e| 2.0_f64.powi(e)).collect::<Vec<_>>();
     let y = x.iter().rev().copied().collect::<Vec<_>>();
@@ -215,17 +246,19 @@ fn exponent_spread_and_normalized_recovery_fit_the_admitted_workspace() {
     let window = usize::MAX;
     let minimum = 4;
     use WindowMetric::*;
+    let opts = ReductionOptions::default();
+    let mut budget = MemoryBudget::host_default();
 
     for (metric, right, expected) in [
-        (Sum, None, w::sum(&x, window, minimum)),
-        (Mean, None, w::mean(&x, window, minimum)),
-        (Std(1), None, w::std(&x, window, minimum, 1)),
-        (Skew, None, w::skew(&x, window, minimum)),
-        (Kurt, None, w::kurt(&x, window, minimum)),
-        (Cov(1), Some(&other), w::cov(&x, &y, window, minimum, 1)),
-        (Corr, Some(&other), w::corr(&x, &y, window, minimum)),
+        (Sum, None, w::sum(&source, window, minimum, opts, &mut budget)),
+        (Mean, None, w::mean(&source, window, minimum, opts, &mut budget)),
+        (Std(1), None, w::std(&source, window, minimum, 1, opts, &mut budget)),
+        (Skew, None, w::skew(&source, window, minimum, opts, &mut budget)),
+        (Kurt, None, w::kurt(&source, window, minimum, opts, &mut budget)),
+        (Cov(1), Some(&other), w::cov(&source, &other, window, minimum, 1, opts, &mut budget)),
+        (Corr, Some(&other), w::corr(&source, &other, window, minimum, opts, &mut budget)),
     ] {
-        let request = WindowRequest::Trailing { window, min_periods: minimum, center: false, metric };
+        let request = WindowRequest::Trailing { window, min_periods: minimum, center: false, metric, options: opts };
         let quote = request.peak_bytes(&source, right).unwrap() as u64;
         let attempt = |cap| {
             let mut budget = MemoryBudget::with_cap(Some(cap));
@@ -248,7 +281,7 @@ fn exponent_spread_and_normalized_recovery_fit_the_admitted_workspace() {
         let (actual, measured) = attempt(high);
         assert!(measured <= peak, "measured {measured}, admitted {peak}");
         assert!(peak * 10 <= measured * 11, "measured {measured}, admitted {peak}");
-        for (actual, expected) in actual.unwrap().as_f64().unwrap().iter().zip(expected.unwrap()) {
+        for (actual, expected) in actual.unwrap().to_f64_vec().unwrap().iter().zip(expected.unwrap().to_f64_vec().unwrap()) {
             assert!(actual.is_nan() && expected.is_nan() || actual.to_bits() == expected.to_bits());
         }
     }

@@ -406,11 +406,9 @@ impl PyDataFrame {
             )));
         }
         let conditions = cond_df.columns();
-        let fill = if conditions.iter().any(|condition| needs_replacement(condition, is_where)) {
-            other.map(FillScalar::of_frame).transpose()?.flatten()
-        } else {
-            None
-        };
+        let fill = other
+            .filter(|_| conditions.iter().any(|condition| needs_replacement(condition, is_where)))
+            .map(FillScalar::of_frame).transpose()?.flatten();
         let selections = || base.columns().iter().zip(conditions).map(|(col, condition)| {
             let keep = volas_core::column::selection::Keep::Condition {
                 values: condition,

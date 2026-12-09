@@ -492,7 +492,7 @@ def test_a_state_that_is_not_a_frames_own_is_refused():
     names = ['EMA:12' if n == 'ema:12' else n for n in state['names']]
     with pytest.raises(ValueError, match='"EMA:12" is not the directive of that name'):
         volas_rs._unpickle(altered(df, computed=renamed, names=names))
-    with pytest.raises(ValueError, match='not its own'):
+    with pytest.raises(ValueError, match='the lead starts before the source history'):
         volas_rs._unpickle(altered(df, origin=0))
     with pytest.raises(ValueError, match='window must be a positive integer'):
         volas_rs._unpickle(altered(df, window={**state['window'], 'window': 0}))

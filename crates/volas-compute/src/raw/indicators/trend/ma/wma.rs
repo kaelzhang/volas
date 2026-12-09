@@ -131,3 +131,20 @@ pub(super) fn wma_careful[S: crate::pass::StateSink](
     out.finish()
 }
 }
+
+/// Reversible integer numerators keep the full binary64 span without growing
+/// spill storage after a finite pass has left the two-word lattice.
+#[cold]
+pub(super) fn wma_finite_wide(data: &[f64], period: usize) -> Vec<f64> {
+    use crate::resume::exact_average::RollingNumerator;
+    let divisor = wma_weight_sum(period) as u128;
+    let mut average = RollingNumerator::new(data, period, 2).expect("finite weighted average");
+    let mut out = crate::buf::OutBuf::warmup(data.len(), period - 1);
+    for row in 0..data.len() {
+        if let Some((weighted, _)) = average.advance(row) {
+            // SAFETY: the output has the input's length.
+            unsafe { out.set(row, weighted.divide(divisor)) };
+        }
+    }
+    out.finish()
+}

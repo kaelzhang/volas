@@ -158,6 +158,7 @@ nullable integer or bool column raises `TypeError`. You can fill NA in the
 requested dtype with `na_value`, or preserve it using `dtype="object"`. A fill
 only affects NA. An ordinary floating array represents both NA and valid NaN
 as NaN. Datetime exports use `NaT` for missing instants.
+A bare string export preserves `volas.NA` in its object array.
 
 <!-- doc-example: illustrative -->
 ```py
@@ -198,6 +199,9 @@ through the standard `__arrow_c_array__` PyCapsule protocol.
 
 ```py
 import pyarrow as pa
+from volas import DataFrame
+
+series = DataFrame({'value': [1.5, 2.0]})['value']
 arr = series.to_arrow()    # -> pyarrow.Array (shares the buffer)
 arr = pa.array(series)     # identical, via the __arrow_c_array__ protocol
 ```

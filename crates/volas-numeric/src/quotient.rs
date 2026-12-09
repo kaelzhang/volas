@@ -153,6 +153,10 @@ pub struct QuotientSum {
 }
 
 impl QuotientSum {
+    pub(crate) fn special(&self) -> Option<f64> {
+        (self.special != 0.0).then_some(self.special)
+    }
+
     fn term_storage(&self) -> u128 {
         let boxes = self.terms.iter().filter(|term| matches!(term, ExactTerm::WeightedSumRatio { .. })).count();
         limbs::storage::<ExactTerm>(self.terms.capacity()) + limbs::storage::<(WideSum, WideSum)>(boxes)

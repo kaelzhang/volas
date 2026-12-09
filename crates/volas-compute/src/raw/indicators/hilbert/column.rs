@@ -109,7 +109,16 @@ pub(crate) struct HilbertActivity {
     trend: ITrend,
     mode: TrendMode,
     adaptive: MamaState,
+    input_scale: volas_numeric::scale::ScalePower,
     poisoned: bool,
+}
+
+/// The live discriminator cannot be represented in the requested price units.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct MamaScaleDeclined;
+
+impl From<MamaScaleDeclined> for VolasError {
+    fn from(_: MamaScaleDeclined) -> Self { Self::SafeRescaleNotApplicable }
 }
 
 impl HilbertActivity {
@@ -117,16 +126,16 @@ impl HilbertActivity {
         Self {
             line, prices: [0.0; SMOOTH_PRICE_SIZE], used: 0, seen: 0, core: None,
             phase: DcPhase::new(), trend: ITrend::default(), mode: TrendMode::default(),
-            adaptive: MamaState::default(), poisoned: false,
+            adaptive: MamaState::default(), input_scale: volas_numeric::scale::ScalePower::PLAIN, poisoned: false,
         }
     }
 
     pub(crate) fn mama_wide(&self) -> volas_numeric::wide::Wide {
         if self.poisoned { volas_numeric::wide::Wide::NAN }
-        else { self.adaptive.scale.to_wide(self.adaptive.mama) }
+        else { self.adaptive.scale.to_wide(self.adaptive.mama).scale_pow2(-self.input_scale.exponent()) }
     }
 
-    const HEAD: usize = 3 + SMOOTH_PRICE_SIZE;
+    const HEAD: usize = 3 + SMOOTH_PRICE_SIZE + volas_numeric::scale::ScalePower::WORDS;
     pub(crate) const MAX_WORDS: usize = Self::HEAD + TrendModeRun::STATE_LEN;
 
     fn payload_words(line: HilbertLine) -> usize {
@@ -152,6 +161,7 @@ impl HilbertActivity {
         }
         words[2] = self.used as f64;
         words[3..3 + self.used].copy_from_slice(&self.prices[..self.used]);
+        words[3 + SMOOTH_PRICE_SIZE..Self::HEAD].copy_from_slice(&self.input_scale.encode());
         if let Some(core) = &self.core {
             words[1] = 1.0;
             let (core_words, tail) = words[Self::HEAD..].split_at_mut(CORE_STATE_LEN);
@@ -223,10 +233,50 @@ impl HilbertActivity {
         }
         state.used = used;
         state.prices = words.array(3);
+        use volas_numeric::scale::ScalePower;
+        state.input_scale = ScalePower::decode(&words.array::<{ ScalePower::WORDS }>(3 + SMOOTH_PRICE_SIZE))?;
+        if !state.input_scale.is_plain()
+            && (!matches!(line, HilbertLine::Mama { .. }) || state.input_scale != ScalePower::LOWERED || used == 0)
+        {
+            return None;
+        }
         if state.prices[..used].iter().any(|v| v.is_nan()) || !crate::resume::zero(&state.prices[used..]) {
             return None;
         }
         Some(state)
+    }
+
+    pub(crate) fn advance_mama_wide(&mut self, price: volas_numeric::wide::Wide) -> std::result::Result<Option<volas_numeric::wide::Wide>, MamaScaleDeclined> {
+        use volas_numeric::scale::ScalePower;
+        let desired = if self.poisoned || !price.is_finite() {
+            self.input_scale
+        } else if price.value().is_infinite() {
+            ScalePower::LOWERED
+        } else if self.input_scale == ScalePower::LOWERED {
+            let limit = self.input_scale.input(f64::from_bits((1023 + 1012) << 52));
+            let fits = |value: f64| value.abs() <= limit;
+            if self.prices[..self.used].iter().copied().all(fits)
+                && self.core.as_ref().is_none_or(|core| core.within_magnitude(limit))
+                && fits(self.adaptive.value(false)) && fits(self.adaptive.value(true))
+            {
+                ScalePower::PLAIN
+            } else {
+                self.input_scale
+            }
+        } else {
+            self.input_scale
+        };
+        if desired != self.input_scale {
+            let change = (desired.exponent() - self.input_scale.exponent()) as i32;
+            if let Some(core) = &mut self.core {
+                core.rescale_units(change).ok_or(MamaScaleDeclined)?;
+            }
+            for value in self.prices[..self.used].iter_mut().chain([&mut self.adaptive.mama, &mut self.adaptive.fama]) {
+                *value = volas_numeric::ieee::shift(*value, change);
+            }
+            self.input_scale = desired;
+        }
+        Ok(self.advance(price.at(-desired.exponent())).map(|_| self.mama_wide()))
     }
 
     pub(crate) fn advance(&mut self, price: f64) -> Option<[f64; 2]> {

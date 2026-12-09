@@ -3,11 +3,21 @@
 use std::sync::Arc;
 
 use crate::column::{Column, ColumnData};
-use crate::error::Result;
+use crate::error::{Result, VolasError};
 use crate::seeded_hash::SeededHashMap;
 
 use super::derive::{CompactionCheckpoint, Replay};
 use super::{CheckpointPhase, CheckpointRef, ComputedMeta, DataFrame, ANCHOR_SPACING};
+
+struct HistoryPoint {
+    checkpoint: CheckpointRef,
+    raw_rows: usize,
+}
+
+enum NearbyHistory {
+    Point(HistoryPoint),
+    Start,
+}
 
 impl DataFrame {
     /// The rows `[start, end)` as a continuation of this frame's series (see `derive`
@@ -122,21 +132,46 @@ impl DataFrame {
             return Ok(df);
         }
         let first_col_slot = mat.next_slot();
-        for c in &self.columns {
+        let reserve_validity = |pos: usize| {
+            spare != 0 && computed.contains_key(self.names[pos].as_str())
+                && matches!(self.columns[pos].dtype(), crate::DType::F32 | crate::DType::F64)
+        };
+        for (pos, c) in self.columns.iter().enumerate() {
+            let kind = if reserve_validity(pos) {
+                let capacity = kept.saturating_add(spare);
+                let values = if c.dtype() == crate::DType::F64 {
+                    crate::Buffer::<f64>::live_slice_bytes(capacity)
+                } else {
+                    crate::Buffer::<f32>::live_slice_bytes(capacity)
+                };
+                crate::BufferKind::Overhead {
+                    bytes: values + crate::Validity::live_slice_bytes(kept, spare),
+                }
+            } else {
+                c.slice_buffer_kind(start, end, spare)
+            };
             mat.push(
-                c.slice_buffer_kind(start, end, spare),
+                kind,
                 crate::SharingMode::Owned,
                 crate::Lifetime::Persistent,
             );
         }
         let lead_plan = self.plan_lead_before(start, &computed, &mut mat)?;
         let source = self.source_for_selection(&computed, self.origin + start, kept, lead_plan.rows(), &mut budget)?;
+        let source = if live { source.with_live_tail() } else { source };
         let mut admitted = mat.admit(&mut budget)?;
         let columns: Vec<Column> = self
             .columns
             .iter()
             .enumerate()
-            .map(|(i, c)| c.slice_with_spare_admitted(start, end, spare, &mut admitted, first_col_slot.offset(i)))
+            .map(|(i, c)| {
+                let slot = first_col_slot.offset(i);
+                if reserve_validity(i) {
+                    c.slice_cached_float_admitted(start, end, spare, &mut admitted, slot)
+                } else {
+                    c.slice_with_spare_admitted(start, end, spare, &mut admitted, slot)
+                }
+            })
             .collect::<Result<Vec<_>>>()?;
         let index = self.index.try_slice_admitted(start, end, &mut admitted, index_slot)?;
         let lead = self.execute_lead_before(lead_plan, &computed, &mut admitted)?;
@@ -190,8 +225,8 @@ impl DataFrame {
     }
 
     /// The last `rows` rows, as a bounded window keeps them when it drops its older ones:
-    /// the contiguous selection ending at the last row (which never replays — every
-    /// column's states describe its last valid row, which it keeps).
+    /// the contiguous selection ending at the last row. End states follow the
+    /// last valid rows, and replay can seal a boundary when needed.
     pub fn retain_tail(&self, rows: usize, replay: &dyn Replay) -> Result<DataFrame> {
         self.copied_rows(self.height.saturating_sub(rows), self.height, replay, true)
     }
@@ -240,7 +275,7 @@ impl DataFrame {
             }
             self.height = kept;
             self.origin += start;
-            self.source = source;
+            self.source = source.with_live_tail();
             #[cfg(debug_assertions)]
             self.debug_check();
             return Ok(());
@@ -300,7 +335,7 @@ impl DataFrame {
         self.lead = lead;
         self.height = kept;
         self.origin += start;
-        self.source = source;
+        self.source = source.with_live_tail();
         #[cfg(debug_assertions)]
         self.debug_check();
         Ok(())
@@ -327,6 +362,7 @@ impl DataFrame {
         replay: &dyn Replay,
         update: Option<CompactionCheckpoint>,
     ) -> Result<ComputedMeta> {
+        let capture_failed = matches!(&update, Some(CompactionCheckpoint::Set(Err(_))));
         let (override_cp, clear_pending, override_lost) = match update {
             None => (None, false, None),
             Some(CompactionCheckpoint::PromotePending { at }) => {
@@ -340,7 +376,9 @@ impl DataFrame {
             }
             Some(CompactionCheckpoint::Set(Ok(cp))) => {
                 self.validate_checkpoint(meta, &cp)?;
-                (Some(Some(CheckpointRef::try_from(cp)?)), false, Some(None))
+                let replaces_pending = meta.pending.as_ref()
+                    .is_some_and(|pending| pending.position() == cp.at);
+                (Some(Some(CheckpointRef::try_from(cp)?)), replaces_pending, Some(None))
             }
             Some(CompactionCheckpoint::Set(Err(why))) => (Some(None), false, Some(why)),
         };
@@ -353,39 +391,49 @@ impl DataFrame {
         let valid = meta.valid_rows.saturating_sub(start).min(end - start);
         let last = first + valid; // one past the selection's last valid row
         let own = self.computed_state_binding(name, false).is_some()
-            && meta.resume_ready(self.origin) && meta.state_at + 1 == last && valid > 0;
+            && meta.resume_ready(self.origin) && self.origin + meta.valid_rows == last && valid > 0;
         // a checkpoint is replayed from over the rows after it: kept when the selection
         // holds them (its rows, whatever its output cursor says)
         let covers = |at: usize| (first..=held_end).contains(&(at + 1));
         let effective_cp = effective_cp.filter(|point| self.validate_checkpoint(meta, point).is_ok());
-        let kept = effective_cp.filter(|cp| covers(cp.position())).cloned();
+        let kept = match effective_cp.filter(|cp| covers(cp.position())) {
+            Some(point) => self.retained_history_point(meta, point.clone(), replay)?,
+            None => None,
+        };
         // a recursion carried by its state whose history starts before the selection: what
         // every recompute of its rows replays from — the nearest point of its history
         // before the selection (a checkpoint of this frame's, one of its anchors, or the
-        // history's start), kept with the rows after it in the lead, when it is within
+        // history's start), kept with the raw rows it needs in the lead, when it is within
         // `ANCHOR_SPACING` rows; else its checkpoint at the selection's boundary, replayed
         // now (forming the anchors it passes)
         let carried = meta.reach.history.recursive() && meta.since < first;
-        let boundary_needed = carried && kept.is_none();
+        // A staged failure already resolved this boundary. The retained anchors
+        // and endpoints are still checked, but capturing the boundary again can
+        // propagate the same calculation error out of an otherwise valid drop.
+        let boundary_needed = carried && kept.is_none() && !capture_failed;
         let anchor_end = last.min(held_end.saturating_sub(1));
         let (mut anchors, nearest) = meta.anchors.selection(
             first, anchor_end, boundary_needed.then(|| first - 1),
         )?;
-        let lazy = match carried && kept.is_none() {
-            true => self.nearest_history(meta, effective_cp, first, nearest.filter(|point| self.validate_checkpoint(meta, point).is_ok())),
-            false => None,
-        };
-        let boundary = match boundary_needed && lazy.is_none() {
-            true => {
-                let boundary = replay.boundary(self, name, start)?.map(|point| {
-                    self.validate_checkpoint(meta, &point)?;
-                    CheckpointRef::try_from(point)
-                }).transpose()?;
-                // A distant replay may publish new anchors on the selected rows.
-                anchors = meta.anchors.bounded(first, anchor_end)?;
-                boundary
+        let history = if boundary_needed {
+            match self.nearest_history(meta, effective_cp, first, nearest, replay)? {
+                Some(NearbyHistory::Point(point)) => Some(point),
+                Some(NearbyHistory::Start) => None,
+                None => {
+                    let boundary = match replay.boundary(self, name, start)? {
+                        Some(point) => {
+                            self.validate_checkpoint(meta, &point)?;
+                            self.retained_history_point(meta, CheckpointRef::try_from(point)?, replay)?
+                        }
+                        None => None,
+                    };
+                    // Replay may publish new anchors on the selected rows.
+                    anchors = meta.anchors.bounded(first, anchor_end)?;
+                    boundary
+                }
             }
-            false => None,
+        } else {
+            kept
         };
         // the states as of its last valid row: this frame's when it is the same row; else
         // none — a continuation of the column computes them from what the selection keeps
@@ -396,14 +444,9 @@ impl DataFrame {
         // the state before describes the row before the last, which must be held (the
         // boundary checkpoint stands for the row before the first)
         let before = before.filter(|_| state.is_some() && last - 1 > first);
-        let mut state_bindings = [
-            meta.state_bindings[0].clone().filter(|_| state.is_some()),
-            meta.state_bindings[1].clone().filter(|_| before.is_some()),
-        ];
-        for binding in state_bindings.iter_mut().flatten() {
-            binding.phase = if binding.covered.end == held_end { CheckpointPhase::Forming } else { CheckpointPhase::Closed };
-        }
-        let checkpoint = self.selection_point(kept.or(lazy.flatten()).or(boundary), held_end, end > start)?;
+        let state_bindings = meta.state_bindings.clone().filter(|_| state.is_some());
+        let checkpoint_raw_rows = history.as_ref().map_or(0, |point| point.raw_rows);
+        let checkpoint = self.selection_point(history.map(|point| point.checkpoint), held_end, end > start)?;
         let pending = if clear_pending {
             None
         } else {
@@ -422,8 +465,8 @@ impl DataFrame {
             state,
             state_before_last: before,
             since: meta.since,
-            state_at: last.saturating_sub(1),
             checkpoint,
+            checkpoint_raw_rows,
             anchors,
             pending,
             lost: match override_lost {
@@ -434,40 +477,65 @@ impl DataFrame {
         })
     }
 
-    fn selection_point(
+    pub(super) fn selection_point(
         &self, point: Option<CheckpointRef>, end: usize, has_rows: bool,
     ) -> Result<Option<CheckpointRef>> {
         let Some(point) = point else { return Ok(None); };
         let phase = if has_rows && point.binding().covered.end == end { CheckpointPhase::Forming } else { CheckpointPhase::Closed };
         if point.binding().phase == phase { return Ok(Some(point)); }
         let mut point = point.into_owned()?;
-        point.set_phase(phase);
+        point.set_phase(phase)?;
         Ok(Some(CheckpointRef::try_from(point)?))
     }
 
-    /// The nearest point of recursion `meta`'s history before absolute row `first` that a
-    /// replay can start from over rows this frame holds (its own or its lead's), within
-    /// `ANCHOR_SPACING` rows of `first`: `Some(Some(checkpoint))` — this frame's
-    /// checkpoint or the nearest of its anchors, the later — or `Some(None)`, the
-    /// history's start, when it has no checkpoint before `first`. `None` when the
-    /// nearest is farther (or not held).
+    /// The nearest recoverable point of the history within `ANCHOR_SPACING` rows of
+    /// `first`, or the history's start when that is held and nearby.
     fn nearest_history(
         &self,
         meta: &ComputedMeta,
         checkpoint: Option<&CheckpointRef>,
         first: usize,
-        anchor: Option<CheckpointRef>,
-    ) -> Option<Option<CheckpointRef>> {
-        let held = self.origin - self.lead_rows(); // the first row this frame holds
-        let near = |from: usize| from >= held && first - from <= ANCHOR_SPACING;
-        let own = checkpoint.filter(|cp| cp.position() < first).cloned();
-        let nearest = match (own, anchor) {
-            (Some(a), Some(b)) => Some(if a.position() >= b.position() { a } else { b }),
-            (a, b) => a.or(b),
-        };
-        match nearest {
-            Some(cp) => near(cp.position() + 1).then_some(Some(cp)),
-            None => near(meta.since).then_some(None),
+        mut anchor: Option<CheckpointRef>,
+        replay: &dyn Replay,
+    ) -> Result<Option<NearbyHistory>> {
+        let held = self.origin - self.lead_rows();
+        let earliest = held.max(first.saturating_sub(ANCHOR_SPACING));
+        let mut own = checkpoint.filter(|cp| cp.position() < first);
+        loop {
+            let take_own = own.is_some_and(|cp| {
+                anchor.as_ref().is_none_or(|point| point.position() <= cp.position())
+            });
+            let candidate = if take_own { own.take().cloned() } else { anchor.take() };
+            let Some(point) = candidate.filter(|cp| cp.position() + 1 >= earliest) else { break; };
+            let at = point.position();
+            if take_own || self.validate_checkpoint(meta, &point).is_ok() {
+                if let Some(point) = self.retained_history_point(meta, point, replay)? {
+                    return Ok(Some(NearbyHistory::Point(point)));
+                }
+            }
+            if !take_own {
+                anchor = at.checked_sub(1).and_then(|at| meta.anchors.nearest(at));
+            }
         }
+        Ok((meta.since >= earliest).then_some(NearbyHistory::Start))
+    }
+
+    fn retained_history_point(
+        &self, meta: &ComputedMeta, checkpoint: CheckpointRef, replay: &dyn Replay,
+    ) -> Result<Option<HistoryPoint>> {
+        let raw_start = match replay.checkpoint_raw_start(&meta.directive, &checkpoint) {
+            Ok(start) => start,
+            Err(VolasError::Value(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let held = self.origin - self.lead_rows();
+        let end = checkpoint.position() + 1;
+        if raw_start.is_some_and(|start| !(held.max(meta.since)..=end).contains(&start)) {
+            return Ok(None);
+        }
+        Ok(Some(HistoryPoint {
+            checkpoint,
+            raw_rows: raw_start.map_or(0, |start| end - start),
+        }))
     }
 }

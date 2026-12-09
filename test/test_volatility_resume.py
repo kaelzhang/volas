@@ -5,7 +5,7 @@ import pickle
 import numpy as np
 import pytest
 
-from volas import DataFrame
+from volas import NA, DataFrame
 
 from .exact import assert_exact
 
@@ -127,6 +127,7 @@ def test_a_missing_high_in_a_cached_block_leaves_the_prior_close_intact():
     assert_exact(frame["atr:2"][-1:], [3.0])
     # The missing high makes the close of 100 irrelevant to the following
     # true range. That range is 12 - 8 and averages with the carried 3.
-    frame.append(DataFrame({"high": [float("nan"), 12.0], "low": [100.0, 12.0], "close": [100.0, 12.0]}, index=[3, 4]))
+    frame.append(DataFrame({"high": [None, 12.0], "low": [100.0, 12.0], "close": [100.0, 12.0]}, index=[3, 4]))
     frame.fulfill()
+    assert frame["atr:2"].iloc[-2] is NA
     assert_exact(frame["atr:2"][-2:], [float("nan"), 3.5])

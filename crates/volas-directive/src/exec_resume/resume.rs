@@ -51,9 +51,14 @@ pub fn execute_resume(
         }
         _ => return Ok(None),
     };
-    let Some((values, point)) =
-        super::history::replay_in(frame.with_storage(Some(&storage)), &node, state, end, since)?
+    let admitted = frame.with_storage(Some(&storage));
+    let Some((values, point)) = super::history::replay_in(admitted, &node, state, end, since)?
     else { return Ok(None); };
+    // An explicit checkpoint can be taken to a frame whose covered head was
+    // removed. The cache path keeps raw coverage for as long as it is available.
+    let resident = values.allocated_bytes() + super::history::checkpoint_bytes(state);
+    let closed_at = point.binding().covered.end;
+    let point = super::history::retain_checkpoint(admitted.with_resident(resident), &node, point, closed_at)?;
     scope.charge_persistent(
         values.len(),
         values.storage_bytes() + super::history::checkpoint_bytes(&point),
@@ -98,8 +103,9 @@ mod tests {
     }
 
     #[test]
-    fn a_sink_keeps_its_prefix_through_retries_scatter_and_empty_tails() {
+    fn range_resume_preserves_previous_output_across_retries_and_empty_tails() {
         let node = crate::parse("rsi:3@open").unwrap();
+        let options = IndicatorOptions::default();
         let clean: Vec<f64> = (0..50).map(|i| 40.0 + (i as f64 * 0.3).cos()).collect();
         for missing in [vec![], vec![18, 22, 24], (20..50).collect()] {
             let mut open = clean.clone();
@@ -107,52 +113,63 @@ mod tests {
                 open[i] = f64::NAN;
             }
             let df = frame(open);
-            let state = super::super::initial_state(&df, &node, 20).unwrap().unwrap();
+            let state = super::super::capture(&df, &node, 20, options).unwrap().unwrap();
+            let mut budget = MemoryBudget::host_default();
+            let (tail, next) = execute_resume(&df, &node, &state, 20..49, 0, options, &mut budget).unwrap().unwrap();
+            let (final_row, last) = execute_resume(&df, &node, &next, 49..50, 0, options, &mut budget).unwrap().unwrap();
+            let (empty, end) = execute_resume(&df, &node, &last, 50..50, 0, options, &mut budget).unwrap().unwrap();
             let mut out = vec![-0.0, f64::from_bits(0x7ff8_0000_0000_1234)];
-            let prefix: Vec<u64> = out.iter().map(|v| v.to_bits()).collect();
-            use super::super::prefix::Use::Preserve;
-            let next = resume_into((&df).into(), &node, &state, 20..49, df.origin(), Preserve, &mut out).unwrap().unwrap();
-            let last = resume_into((&df).into(), &node, &next, 49..50, df.origin(), Preserve, &mut out).unwrap().unwrap();
-            let end = resume_into((&df).into(), &node, &last, 50..50, df.origin(), Preserve, &mut out).unwrap().unwrap();
-            assert_eq!(out[..2].iter().map(|v| v.to_bits()).collect::<Vec<_>>(), prefix);
-            let full = crate::exec::execute(&df, &node).unwrap().to_f64_vec().unwrap();
+            out.extend(tail.to_f64_vec().unwrap());
+            out.extend(final_row.to_f64_vec().unwrap());
+            assert_eq!(out[..2].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                [(-0.0_f64).to_bits(), 0x7ff8_0000_0000_1234]);
+            let full = crate::exec::execute(&df, &node, options).unwrap();
             assert_eq!(out.len(), 32);
-            assert!(out[2..].iter().zip(&full[20..]).all(|(a, b)| a.to_bits() == b.to_bits()));
-            assert_eq!(end, last);
+            for (result, start) in [(&tail, 20), (&final_row, 49)] {
+                assert!(result.equals(&full.slice(start, start + result.len()).unwrap()));
+            }
+            assert!(out[2..].iter().zip(&full.to_f64_vec().unwrap()[20..]).all(|(a, b)| a.to_bits() == b.to_bits()));
+            assert!(empty.is_empty());
+            assert_eq!(end.binding(), last.binding());
+            let bits = |point: &Checkpoint| point.state.as_deref().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&end), bits(&last));
         }
     }
 
     #[test]
-    fn sparse_smoothing_resume_counts_converted_and_gathered_inputs_together() {
+    fn sparse_integer_smoothing_resume_charges_its_working_set() {
         let node = crate::parse("ema:2@open").unwrap();
         let cells = [Some(2), Some(4), Some(8), Some(16)].into_iter()
             .chain((0..32).map(|i| (i % 2 == 0).then_some(i + 32)));
         let df = DataFrame::new(vec!["open".into()], vec![Column::i64_from_options(cells)], None).unwrap();
-        let state = super::super::initial_state(&df, &node, 4).unwrap().unwrap();
-        let storage = super::super::plan::test_workspace(100 * size_of::<f64>());
-        let frame = Frame::from(&df).with_storage(Some(&storage));
-        let mut out = vec![-0.0_f64];
-        let result = resume_into(frame, &node, &state, 4..36, 0, super::super::prefix::Use::Preserve, &mut out);
+        let options = IndicatorOptions::default();
+        let state = super::super::capture(&df, &node, 4, options).unwrap().unwrap();
+        let mut budget = MemoryBudget::with_cap(Some((100 * size_of::<f64>()) as u64));
+        let result = execute_resume(&df, &node, &state, 4..36, 0, options, &mut budget);
         assert!(matches!(result, Err(volas_core::VolasError::Memory(_))), "{result:?}");
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(budget.committed(), 0);
+        assert_eq!(state.at, 3);
     }
 
     #[test]
-    fn a_declined_sink_keeps_its_prefix_after_an_in_place_attempt() {
-        let node = crate::parse("rsi:3@open").unwrap();
+    fn malformed_own_and_chain_resume_preserve_the_checkpoint_and_budget() {
         let mut open: Vec<f64> = (0..40).map(|i| 40.0 + (i as f64 * 0.3).cos()).collect();
-        let mut state = super::super::initial_state(&frame(open.clone()), &node, 20).unwrap().unwrap();
-        state.push(0.0); // an invalid serialized state declines without touching the sink
         open[20..30].fill(f64::NAN);
-        let df = frame(open).slice_data(18, 40).unwrap();
-        let mut out = vec![-0.0];
-        use super::super::prefix::Use::Preserve;
-        assert!(resume_into((&df).into(), &node, &state, 12..df.height(), df.origin(), Preserve, &mut out).unwrap().is_none());
-        assert_eq!(out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), vec![(-0.0f64).to_bits()]);
-        let chained = crate::parse("rsi:3@open > 50").unwrap();
-        assert!(resume_into((&df).into(), &chained, &state, 12..df.height(), df.origin(), Preserve, &mut out).unwrap().is_none());
-        assert_eq!(out.len(), 1);
+        let source = frame(open);
+        let df = crate::checkpoint_fixtures::retained(&source, 18);
+        let options = IndicatorOptions::default();
+        for text in ["rsi:3@open", "rsi:3@open > 50"] {
+            let node = crate::parse(text).unwrap();
+            let state = super::super::capture(&source, &node, 30, options).unwrap().unwrap();
+            let mut words = state.state.as_deref().unwrap().to_vec();
+            words.push(0.0);
+            let invalid = Checkpoint::with_state(state.binding().clone(), words.clone().try_into().unwrap()).unwrap();
+            let mut budget = MemoryBudget::host_default();
+            assert!(execute_resume(&df, &node, &invalid, 12..df.height(), 0, options, &mut budget).unwrap().is_none());
+            assert_eq!(invalid.state.as_deref().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                words.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+            assert_eq!(budget.committed(), 0);
+        }
     }
 
     #[test]
@@ -172,25 +189,27 @@ mod tests {
     #[test]
     fn stochrsi_resume_refuses_the_rsi_window_without_publishing_values() {
         let node = crate::parse("stochrsi.k:2,5,3,0@open").unwrap();
-        let crate::types::Continuation::Own(cmd) = node.continuation() else { panic!("expected a command"); };
-        let cmd = bound(cmd);
         let close = [2.0, 3.0, 1.0, 4.0, 4.5, 3.5, 4.0, 5.0];
-        let state = ind::stochrsi_final_state(&close[..7], 2, 5, false, 3, 0, 0).unwrap();
         let df = frame(close.to_vec());
-        let storage = super::super::plan::test_workspace(5 * size_of::<f64>());
-        let ops = Operands::new(Frame::from(&df).with_storage(Some(&storage)), cmd.series);
-        let mut out = vec![-0.0_f64];
-        let result = resume_rows(&ops, &cmd, &state, 7, &mut out, 0, super::super::prefix::Use::Preserve, 0);
+        let options = IndicatorOptions::default();
+        let point = super::super::capture(&df, &node, 7, options).unwrap().unwrap();
+        let mut budget = MemoryBudget::with_cap(Some((5 * size_of::<f64>()) as u64));
+        let result = execute_resume(&df, &node, &point, 7..8, 0, options, &mut budget);
         assert!(matches!(result, Err(volas_core::VolasError::Memory(_))), "{result:?}");
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(budget.committed(), 0);
+        assert_eq!(point.at, 6);
     }
 
     #[test]
-    fn step_window_refuses_over_host_row_ranges_without_modifying_sink() {
-        let mut out = vec![1.0];
+    fn resume_refuses_over_host_row_ranges_without_publishing_output() {
         let df = frame(Vec::new());
-        assert!(step_window(Frame::from(&df), 0..(1usize << 53), &[1.0], &mut out, |_, _, _| Some(0.0)).is_err());
-        assert_eq!(out, vec![1.0]);
+        let source = frame(vec![1.0]);
+        let node = crate::parse("ma:2@open").unwrap();
+        let options = IndicatorOptions::default();
+        let point = super::super::capture(&source, &node, 1, options).unwrap().unwrap();
+        let mut budget = MemoryBudget::host_default();
+        assert!(execute_resume(&df, &node, &point, 0..(1usize << 53), 0, options, &mut budget).is_err());
+        assert_eq!(budget.committed(), 0);
+        assert_eq!(point.at, 0);
     }
 }

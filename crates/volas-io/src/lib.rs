@@ -339,7 +339,7 @@ mod tests {
     fn late_type_changes_keep_tokens_missing_and_signed_zero() {
         let c = infer(&["NA", "-000", " +007 ", "1.25", "-0", "null"]);
         let v = c.as_f64().unwrap();
-        assert!(v[0].is_nan() && v[5].is_nan());
+        assert!(!c.is_valid(0) && !c.is_valid(5));
         assert_eq!((v[1].to_bits(), v[4].to_bits()), ((-0f64).to_bits(), (-0f64).to_bits()));
         assert_eq!((v[2], v[3]), (7., 1.25));
         for tokens in [
@@ -399,9 +399,9 @@ mod tests {
     }
 
     #[test]
-    fn all_na_column_is_f64_all_nan() {
+    fn all_na_column_is_f64_with_no_valid_values() {
         match infer(&["NA", "null", ""]).view() {
-            ColumnView::F64(v, _) => assert!(v.iter().all(|x| x.is_nan())),
+            ColumnView::F64(v, validity) => assert!(v.len() == 3 && validity.null_count() == 3),
             other => panic!("expected F64, got {other:?}"), // LCOV_EXCL_LINE
         }
     }
@@ -440,9 +440,10 @@ mod tests {
         // exact integer literals (any spelling) next to a float are float64
         assert!(infer(&["9007199254740992", "-007", "+0", "1.5", "18446744073709551616"])
             .equals(&Column::f64(vec![9007199254740992.0, -7.0, 0.0, 1.5, 18446744073709551616.0])));
-        // a `nan` spelling that is not an NA token is text
+        // A `nan` spelling outside the missing-token vocabulary is a floating-point value.
         let na: HashSet<String> = HashSet::new();
-        assert!(matches!(infer_column(["1", "nan"].into_iter().collect(), &na).unwrap().view(), ColumnView::Str(..)));
+        let with_nan = infer_column(["1", "nan"].into_iter().collect(), &na).unwrap();
+        assert!(with_nan.equals_exact(&Column::f64(vec![1.0, f64::NAN])));
         assert_eq!(inference::parse_float("-"), None);
         assert_eq!(inference::parse_float("1e3"), Some(1000.0));
     }
@@ -503,9 +504,9 @@ mod tests {
         let df = read_csv(path.to_str().unwrap(), &ReadCsvOptions::default()).unwrap();
         assert_eq!((df.height(), df.width()), (2, 3));
         assert_eq!(df.column("a").unwrap().as_i64().unwrap(), &[1, 2]);
-        let b = df.column("b").unwrap().as_f64().unwrap();
-        assert_eq!(b[0], 1.5);
-        assert!(b[1].is_nan());
+        let b = df.column("b").unwrap();
+        assert_eq!(b.as_f64().unwrap()[0], 1.5);
+        assert!(!b.is_valid(1));
         let c = df.column("c").unwrap();
         assert_eq!((c.str_at(0).unwrap(), c.str_at(1).unwrap()), ("x", "y"));
         std::fs::remove_file(&path).ok();
@@ -527,8 +528,10 @@ mod tests {
             ("e".to_string(), DateParse::Epoch("ns".into())),
         ];
         let df = table.into_frame(&dates, None).unwrap();
-        // an all-missing date column is NaT, epoch tokens are exact
-        assert_eq!(df.column("t").unwrap().as_datetime().unwrap(), &[datetime::NAT; 2]);
+        // An all-missing date column retains its dtype. Epoch tokens stay exact.
+        let dates = df.column("t").unwrap();
+        assert_eq!(dates.as_datetime().unwrap().len(), 2);
+        assert_eq!(dates.null_count(), 2);
         assert_eq!(
             df.column("e").unwrap().as_datetime().unwrap(),
             &[1_704_067_200_000_000_001, 1_704_067_200_000_000_500]

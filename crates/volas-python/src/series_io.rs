@@ -15,8 +15,9 @@ use crate::export_plan::{Buffer as Planned, ExportPlan};
 impl PySeries {
 
     /// Export the values as a NumPy array. A floating array represents missing
-    /// values as NaN. A nullable integer or boolean column needs an explicit
-    /// dtype or filler. An object array preserves the NA singleton.
+    /// values as NaN. An object array preserves the NA singleton.
+    /// A nullable integer or boolean column raises `TypeError` if both `dtype`
+    /// and `na_value` are omitted. An inexact numeric cast raises `OverflowError`.
     #[pyo3(signature = (dtype = None, na_value = None))]
     pub(crate) fn to_numpy<'py>(
         &self,
@@ -182,7 +183,7 @@ impl PySeries {
             SeriesExport::NumpyObject | SeriesExport::NumpyDtype => {
                 let dtype = PyString::new(py, dtype.unwrap_or("object")).into_any();
                 let explicit = crate::numpy_export::explicit_export(py, std::slice::from_ref(col), col.len(), &dtype, na_value.as_ref(), false)?;
-                return Ok(explicit.peak());
+                return explicit.peak(std::slice::from_ref(col));
             }
             SeriesExport::Index => crate::convert::index_plan(py, self.inner.index())?,
             SeriesExport::Masked => crate::numpy_export::masked_plan(py, std::slice::from_ref(col), col.len(), false)?,

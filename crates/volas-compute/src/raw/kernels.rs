@@ -18,10 +18,11 @@ use crate::missing;
 use volas_numeric::wide::{Wide, WideSum};
 use crate::raw::smoothing;
 
+pub(crate) mod clock;
 mod sma;
 pub use sma::{sma, sma_pass};
-pub(crate) use sma::sma_sink_kernel;
-pub(crate) use sma::{sma_internal_pair, sma_row, sma_slid_pass, sma_step, sma_internal, sma_internal_pass, SMA_STATE};
+pub(crate) use sma::{sma_in_band, sma_sink_kernel};
+pub(crate) use sma::{mean_from_sum, sma_internal_pair, sma_row, sma_slid_pass, sma_step, sma_internal, sma_internal_pass, SMA_STATE};
 
 /// The seed of an SMA-seeded smoother over `data` (TA-Lib's EMA / Wilder shape): the row
 /// of its `period`-th present (non-NaN) value and the mean of the first `period` present

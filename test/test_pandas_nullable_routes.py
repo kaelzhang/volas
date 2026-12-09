@@ -13,8 +13,8 @@ from test.host_cap import run_capped
 @pytest.mark.parametrize(("dtype", "target", "width", "bitmap", "missing"), [
     ("Int32", "int32", 4, True, True),
     ("Int64", "int64", 8, True, True),
-    ("Float32", "float32", 4, False, True),
-    ("Float64", "float64", 8, False, True),
+    ("Float32", "float32", 4, True, True),
+    ("Float64", "float64", 8, True, True),
     ("boolean", "bool", 1, True, True),
     ("boolean", "bool", 1, True, False),
 ], ids=["int32", "int64", "float32", "float64", "masked-bool", "dense-bool"])

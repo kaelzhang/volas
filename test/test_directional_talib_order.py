@@ -190,9 +190,8 @@ def test_resume_paths_are_talib_bit_for_bit(name):
 
 
 @pytest.mark.parametrize('name', FAMILY)
-def test_an_infinite_input_is_skipped_and_recursion_continues(name):
-    # Non-finite input bars are skipped before the TA-Lib-ordered arithmetic.
-    # Delete then reinsert the missing rows into the independent finite oracle.
+def test_a_missing_input_is_skipped_and_recursion_continues(name):
+    # Delete then reinsert the true gaps in the independent finite oracle.
     p, n = 5, 120
     h, l, c = _ohlc(n, 11)
     h[40] = np.inf
@@ -201,9 +200,24 @@ def test_an_infinite_input_is_skipped_and_recursion_continues(name):
     want = np.full(n, np.nan)
     want[keep] = _oracle(name, h[keep], l[keep], c[keep], p)
     assert np.isfinite(want[80:]).all()
-    _assert_bits(_frame(h, l, c).exec(f'{name}:{p}'), want, f'{name}:{p} full')
-    live = _frame(h[:30], l[:30], c[:30])
-    live[f'{name}:{p}']
-    for i in range(30, n):
-        live.append(_frame(h[i:i + 1], l[i:i + 1], c[i:i + 1]))
-    _assert_bits(live[f'{name}:{p}'], want, f'{name}:{p} live')
+    directive = f'{name}:{p}'
+
+    def run(high, low):
+        full = _frame(high, low, c)
+        live = _frame(high[:30], low[:30], c[:30])
+        live[directive]
+        for i in range(30, n):
+            live.append(_frame(high[i:i + 1], low[i:i + 1], c[i:i + 1]))
+        return full, live[directive]
+
+    masked, resumed = run(np.ma.masked_where(np.isinf(h), h), np.ma.masked_where(np.isinf(l), l))
+    _assert_bits(masked.exec(directive), want, f'{directive} full')
+    _assert_bits(resumed, want, f'{directive} live')
+    assert resumed.isna().iloc[[40, 70]].to_list() == [True, True]
+
+    ieee, resumed = run(h, l)
+    assert ieee['high'].iloc[40] == np.inf and ieee['high'].notna().iloc[40]
+    assert ieee['low'].iloc[70] == -np.inf and ieee['low'].notna().iloc[70]
+    actual = ieee[directive]
+    _assert_bits(actual, resumed, f'{directive} infinity full and live')
+    assert actual.isna().to_list() == resumed.isna().to_list()
