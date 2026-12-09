@@ -95,7 +95,8 @@ impl PySeries {
     /// **read-only** view; an older consumer gets an independent **copy** (it has no
     /// read-only flag, so a shared borrow could bypass copy-on-write). `copy=True` forces a
     /// writable copy. A non-CPU `dl_device` or a `stream` is refused with `BufferError`, as
-    /// is a missing value in an int/bool column or a str / datetime column.
+    /// is any column with `NA` missing values (dense float columns with valid `NaN` are
+    /// allowed) or a str / datetime column.
     #[pyo3(signature = (stream = None, max_version = None, dl_device = None, copy = None))]
     pub(crate) fn __dlpack__<'py>(
         &self,

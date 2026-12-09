@@ -95,19 +95,22 @@ to a datetime column. A numeric scalar cannot be interpreted as an epoch when
 used as a datetime cell value or compared with a datetime column.
 
 `astype('int64')` from a float still truncates toward zero (`2.7 → 2`, as pandas),
-but a value past int64 raises instead of saturating to `±2⁶³`; a float epoch past
-int64 is unconvertible for `astype('datetime64[...]')` likewise. An explicit
-float-to-int32 cast raises `ValueError` for a non-finite value.
+but a value past int64 raises instead of saturating to `±2⁶³`. Floating-point columns
+(`float32` / `float64`) cannot be cast with `astype('datetime64[...]')` and raise
+`TypeError` (use `to_datetime` for float epochs). An explicit float-to-int32 cast
+raises `TypeError` for `NaN` and `OverflowError` for `±inf`.
 Text `astype('float32')` rounds directly to float32 and raises for numeric
 overflow (`'1e400'`). A float32 column clipped with a bound outside the float32
 range returns float64. See [numeric conversions](pandas-compatibility.md).
-`clip` treats bool values as `0` and `1` and uses float64 for any bound outside those two values, with `NaN` for missing cells.
+`clip` treats bool values as `0` and `1` and uses float64 for any bound outside those two values, keeping `volas.NA` for missing cells.
 
 `read_csv` never rounds an integer token either: a column whose integer tokens
 float64 cannot hold exactly (past int64, or past 2⁵³ next to a float token) is read
 as text, losslessly — pandas reads `uint64` / `object` or rounds to float64. A
-`nan` token that is not an NA token (`keep_default_na=False`) is text, and an NA
-token in a `True` / `False` column is a missing bool rather than a literal.
+`nan` token is parsed as a valid floating-point `NaN` (including with
+`keep_default_na=False`, unless listed in `na_values` or converted via
+`nan_to_na=True`), and an NA token in a `True` / `False` column is a missing bool
+rather than a literal.
 
 ## Float `round` is the correctly rounded decimal
 

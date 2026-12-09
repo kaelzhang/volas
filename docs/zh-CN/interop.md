@@ -1,6 +1,6 @@
 # pandas、NumPy、Arrow 与 DLPack 互操作
 
-本指南说明 DataFrame / Series 的构造和导出，以及 Row 的边界表示。选择和写入时会校验布尔 Series 键的索引；MaskedArray 的未知布尔信号会抛错。相等检查包含索引，并拒绝混合无时区与有时区的 datetime 索引。返回[中文 README](../../README.zh-CN.md)。
+本指南说明 DataFrame / Series 的构造和导出，以及 Row 的边界表示。选择和写入时会校验布尔 Series 键的索引；布尔 `MaskedArray` 的掩蔽槽按 `volas.NA` 处理，读取时仅选择 `True` 行，写入赋值时抛出 `ValueError`。相等检查包含索引，并拒绝混合无时区与有时区的 datetime 索引。返回[中文 README](../../README.zh-CN.md)。
 
 显式指定 NumPy dtype 和 `na_value` 时，仅转换有效槽，`na_value` 在目标数组中填充；缺失载荷不触发转换错误或警告，全缺失列也如此。例如 `DataFrame({'qty': [1, None]})['qty'].to_numpy(dtype='float64', na_value=0.5)` 返回 `[1.0, 0.5]`。原生整数直接转换，`dtype='int64', na_value=0` 保留超过 2⁵³ 的整数精度；NumPy 调用失败会把原异常传播给调用方。Frame、Series 和 `exec` 的未定宽文本 dtype（`U` / `str` / `S`）保留 NumPy 对有效槽解析的宽度，并按填充值需要扩宽；`U2` 等显式宽度保留用户指定宽度，遵循 NumPy 的截断行为。分配前保留转换所得的实际 dtype：通用 `datetime64` / `M`、`timedelta64` / `m` 保留 datetime 源的单位，`V` / `V0` 保留原生 itemsize；全缺失列通过源 dtype 的空数组交给 NumPy 解析，不读取缺失载荷。
 
@@ -360,7 +360,7 @@ Arrow C-Data 与 C-Stream 接口交过来的是裸指针，以及生产方为它
 
 **缓冲区对齐。**Arrow 按缓冲区元素的宽度对齐缓冲区，最多对齐到 8 字节；这样对齐的缓冲区无论位于何处都合法：IPC 流或文件把每个缓冲区填充到 8 字节，因此内存映射的 `string_view`、`decimal128` 或 `decimal256` 列可能从 16 字节边界之后 8 字节处开始。这样的列经 `__arrow_c_array__` 与 `__arrow_c_stream__` 都能导入，`copy=False` 与 `copy=True` 均可。volas 只能在 16 字节边界上原地读取视图或 decimal 值，因此先复制该缓冲区中数组窗口内的部分：每个视图或 `decimal128` 单元格 16 字节、每个 `decimal256` 单元格 32 字节，窗口之外的单元格从不复制；导入在将该批写入最终列后释放对齐副本。下文的内存预算计入最终列存储和单批对齐副本的最大总量。低于 Arrow 对齐的缓冲区（`int32` 键或 offsets 不在 4 字节边界上，8 字节元素、视图或 decimal 不在 8 字节边界上）属于格式错误：`ValueError` 会写明该缓冲区及这条规则，例如 `the views buffer is not aligned to 8 bytes (Arrow aligns a buffer to the width of its items, at most 8 bytes)`。
 
-**内存预算。**有些布局声明的单元格不由任何内存支撑：`null` 列根本没有缓冲区，字典编码列则把取值复制进其键指向的每个单元格。几 KB 的合法 Arrow 就能这样声明出数 TB，而允许内存超额分配（overcommit）的操作系统会批准这样的分配，等到写入时再杀死进程。因此导入在分配列存储之前，先统计它将物化的字节数，覆盖所有批次的所有列：每个单元格 8 字节（`int32` 与 `float32` 为 4 字节，`bool` 为 1 字节）；`str` 列另计其文本，以及每个单元格一个、再加一个的 8 字节 offset；有缺失值的列还计每个单元格 1 位、按 8 字节字取整的有效性位图。借用导入的列只计它构建的掩码；为原地读取而复制的缓冲区计入其窗口的字节数（见上文的缓冲区对齐）。超出预算时导入抛出 `ValueError` 并给出该大小（`the Arrow import would materialize N bytes, over …`）。预算是宿主机的物理内存，`from_arrow(..., max_bytes=n)` 可将其降到 `n` 字节；更大的 `n` 不会抬高预算。预算之内的分配若仍被宿主机拒绝，同样抛出 `ValueError`。
+**内存预算。**有些布局声明的单元格不由任何内存支撑：`null` 列根本没有缓冲区，字典编码列则把取值复制进其键指向的每个单元格。几 KB 的合法 Arrow 就能这样声明出数 TB，而允许内存超额分配（overcommit）的操作系统会批准这样的分配，等到写入时再杀死进程。因此导入在分配列存储之前，先统计它将物化的字节数，覆盖所有批次的所有列：每个单元格 8 字节（`int32` 与 `float32` 为 4 字节，`bool` 为 1 字节）；`str` 列另计其文本，以及每个单元格一个、再加一个的 8 字节 offset；有缺失值的列还计每个单元格 1 位、按 8 字节字取整的有效性位图。借用导入的列只计它构建的掩码；为原地读取而复制的缓冲区计入其窗口的字节数（见上文的缓冲区对齐）。超出预算时导入抛出 `ValueError` 并给出该大小（`the Arrow import would materialize N bytes, over …`）。预算是宿主机的物理内存，`from_arrow(..., max_bytes=n)` 可将其降到 `n` 字节；更大的 `n` 不会抬高预算。预算之内的分配若仍被宿主机拒绝，则抛出 `MemoryError`。
 
 多批次导入在计算物化峰值时保留生产方已分配的缓冲区。通过预算检查后，先分配最终列，再逐批对齐、校验并写入，在处理下一批之前释放该批的缓冲区。
 

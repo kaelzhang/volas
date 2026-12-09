@@ -94,7 +94,7 @@ with_amount['amount'] = with_amount['close'] * with_amount['volume']
 with_amount.cumulate('1h', cumulators={'amount': 'sum'})
 ```
 
-支持的聚合器包括 `first`、`max`、`min`、`last` 和 `sum`。
+支持的聚合器包括 `first`、`max`、`min`、`last`、`sum` 和 `count`。其中 `count` 对任意输入 dtype 返回 `int64`（统计有效单元格，含有效 NaN 与正负无穷）；其余聚合器保持列 dtype。
 
 `time_frame` 可以是字符串标签，也可以是 `TimeFrame` 常量；完整列表见 [TimeFrame](#timeframe)。
 

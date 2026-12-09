@@ -701,7 +701,7 @@ fn increase_uses_exact_integers_and_nullable_kleene_runs() {
         None, None, Some(false), Some(false), None, None, Some(true),
     ]);
     let floats = frame(&[Some(1.0), Some(NAN), Some(2.0), Some(1.0)]);
-    assert_eq!(bools(&eval(&floats, "increase:1,-1")), [None, None, None, Some(true)]);
+    assert_eq!(bools(&eval(&floats, "increase:1,-1")), [None, Some(false), Some(false), Some(true)]);
 }
 
 #[test]

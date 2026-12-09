@@ -13,7 +13,7 @@ use crate::resume::{
 };
 
 impl VolatilityCodec {
-    /// Evaluate a channel with independently observed center and range stages.
+    /// Evaluate a channel over jointly observed HLC bars.
     pub(crate) fn channel_column(
         self,
         inputs: [&Column; 3],
@@ -27,7 +27,7 @@ impl VolatilityCodec {
     }
 }
 
-/// The center observes closes, while the range observes H/L with a prior close.
+/// Jointly observed HLC bars advance both the midline close EMA and the true-range ATR stage.
 pub(crate) struct ChannelActivity {
     midline: Stage,
     prior_close: Option<(usize, f64)>,

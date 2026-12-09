@@ -14,7 +14,7 @@ BUILD_ENV = $(PYTHON) "$(BUILD_DRIVER)" --
 PY_PREFIX = $(shell $(PYTHON) -c "import sys; print(sys.prefix)")
 MATURIN_DEVELOP_ENV = VIRTUAL_ENV="$(PY_PREFIX)" CONDA_PREFIX="$(PY_PREFIX)"
 
-.PHONY: release help install install-rust build build-pkg build-ext clean test test-quick count-indicators coverage coverage-html audit-harness audit-harness-release audit-harness-checked docs benchmark perf-ab asm-diff asm-diff-update hot-asm hot-asm-check hot-asm-update x86-fma-check anime-fonts anime lint types fix fmt check cargo-test cargo-publish upload publish bump dev ci
+.PHONY: release help install install-rust build build-pkg build-ext clean test test-quick count-indicators coverage coverage-html audit-harness audit-harness-release audit-harness-checked docs benchmark perf-ab asm-diff asm-diff-update hot-asm hot-asm-check hot-asm-update x86-fma-check anime-fonts anime lint types fix fmt check cargo-test miri cargo-publish upload publish bump dev ci
 
 # Both local provisioning and CI read the repository pins through one reader.
 RUST_TOOLCHAIN = $(shell $(PYTHON) scripts/check_toolchain.py --value rust)
@@ -308,6 +308,12 @@ check:
 cargo-test:
 	$(BUILD_ENV) cargo test --workspace --exclude volas-python
 	$(BUILD_ENV) cargo test -p volas-python --test dlpack_metadata
+
+# Run Miri over the core buffer and history proof tests (Stacked Borrows and Tree Borrows).
+miri:
+	cargo +nightly miri test -p volas-core --lib buffer::
+	cargo +nightly miri test -p volas-core --lib dataframe::history::proof
+	MIRIFLAGS="-Zmiri-tree-borrows" cargo +nightly miri test -p volas-core --lib buffer::
 
 # Releases have one publish path: pushing a version tag (`make bump`) runs
 # .github/workflows/release.yml, which builds every wheel and the sdist and publishes

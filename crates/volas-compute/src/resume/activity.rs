@@ -306,7 +306,7 @@ impl Activity {
                 state.advance(*limit, cursor, absolute, input, options)
             }
             (Self::Force(state), IndicatorKernel::ElderForce { .. }) => {
-                state.advance(absolute, input, options.nan_policy)
+                state.advance(absolute, input, options)
             }
             (Self::Pointwise, kernel) => {
                 let result = pointwise(kernel, input, options.nan_policy)?;

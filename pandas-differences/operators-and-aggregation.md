@@ -115,9 +115,8 @@ The window API is pandas-aligned and differential-tested method by method
   The adjusted EWM sum keeps an overflowing subtotal at a wider scale so decay or cancellation can bring later results back into float64 range.
 - **`count()` / `nunique()` return `int64`** with native NA in the warm-up
   region. pandas returns `float64` (NaN-padded) because numpy ints cannot hold
-  a missing value; volas ints can, so a count is an integer. volas counts only
-  finite inputs; pandas 3.0.3's `count()` also counts infinities because it builds
-  the non-NA mask before preparing window values.
+  a missing value; volas ints can, so a count is an integer. `count()` counts
+  every valid (non-NA) cell, including valid `NaN` and `±inf`.
 - **Central moments preserve precision when the mean dwarfs the spread.** Whole-column
   reductions, short-window `skew()`, `kurt()`, `cov()` and `corr()`, and EWM
   moments (`var()`, `std()`, `cov()`, `corr()`) retain the mean's residual in

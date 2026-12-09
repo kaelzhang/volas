@@ -695,7 +695,7 @@ class DataFrame:
         spellings can allocate during parsing, and a supported sequence other
         than a built-in list or tuple is snapshotted once when passed as columns.
         An integer or datetime epoch nanosecond count outside ±2**53 raises
-        TypeError before any destination cell is written.
+        OverflowError before any destination cell is written.
         """
         ...
     # A requested_schema capsule is served best-effort by the native dtypes; an

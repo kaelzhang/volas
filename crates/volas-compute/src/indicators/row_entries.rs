@@ -76,11 +76,8 @@ macro_rules! momentum {
 }
 
 momentum!(mom, Mom);
-momentum!(mom_complete, Mom);
 momentum!(roc, Roc);
 momentum!(rocp, Rocp);
-momentum!(rocp_bounded, Rocp);
-momentum!(rocp_complete, Rocp);
 momentum!(rocr, Rocr);
 momentum!(rocr100, Rocr100);
 
@@ -92,12 +89,6 @@ pub fn change(
 }
 
 pub fn tr(
-    high: &Column, low: &Column, close: &Column, options: IndicatorOptions, budget: &mut MemoryBudget,
-) -> Result<Column> {
-    IndicatorCodec::new(IndicatorKernel::TrueRange, options)?.column(&[high, low, close], 0, budget)
-}
-
-pub fn tr_complete(
     high: &Column, low: &Column, close: &Column, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     IndicatorCodec::new(IndicatorKernel::TrueRange, options)?.column(&[high, low, close], 0, budget)
@@ -121,15 +112,68 @@ fn prior_level(
     project: impl Fn([f64; 3]) -> f64,
 ) -> Result<Column> {
     let len = inputs[0].len();
-    let rows = 0..len.saturating_sub(1);
-    validate_inputs(&inputs, &rows, KernelClock::Pointwise, options.nan_policy)?;
+    if options.window_clock == Clock::Positions {
+        let rows = 0..len.saturating_sub(1);
+        validate_inputs(&inputs, &rows, KernelClock::Pointwise, options.nan_policy)?;
+        return admit(len, 1, 0, budget, |_, admitted, slot| {
+            output(admitted, slot, len, (0..len).map(|row| {
+                let previous = row.checked_sub(1)?;
+                match classify_row(&inputs, previous, options.nan_policy) {
+                    KernelRow::Gap => None,
+                    KernelRow::NaN => Some(f64::NAN),
+                    KernelRow::Value => Some(project(inputs.map(|input| input.get_f64(previous)))),
+                }
+            }))
+        });
+    }
+    if inputs.iter().any(|input| input.len() != len) {
+        return Err(VolasError::Shape("operand lengths or observation range differ".into()));
+    }
+    for input in inputs {
+        input.require_numeric()?;
+    }
+    let classify = |row| classify_row(&inputs, row, options.nan_policy);
+    let integers = inputs.iter().any(|input| input.dtype() == volas_core::DType::I64);
+    if integers || options.nan_policy == NanPolicy::Raise {
+        let mut previous = None;
+        for row in 0..len {
+            let class = classify(row);
+            if class == KernelRow::Gap {
+                continue;
+            }
+            if let Some((prior, prior_class)) = previous {
+                if options.nan_policy == NanPolicy::Raise && prior_class == KernelRow::NaN {
+                    return Err(VolasError::Value(format!("NaN in an indicator input at row {prior}")));
+                }
+                if integers {
+                    for input in inputs {
+                        if let Some(values) = input.as_i64() {
+                            let value = values[prior];
+                            if !volas_core::numeric::in_f64_domain(value) {
+                                return Err(input_error_at_row(
+                                    volas_core::numeric::outside_f64_domain(value, "an indicator"),
+                                    prior,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            previous = Some((row, class));
+        }
+    }
     admit(len, 1, 0, budget, |_, admitted, slot| {
+        let mut previous = None;
         output(admitted, slot, len, (0..len).map(|row| {
-            let previous = row.checked_sub(1)?;
-            match classify_row(&inputs, previous, options.nan_policy) {
+            let class = classify(row);
+            if class == KernelRow::Gap {
+                return None;
+            }
+            let (prior, prior_class) = previous.replace((row, class))?;
+            match prior_class {
                 KernelRow::Gap => None,
                 KernelRow::NaN => Some(f64::NAN),
-                KernelRow::Value => Some(project(inputs.map(|input| input.get_f64(previous)))),
+                KernelRow::Value => Some(project(inputs.map(|input| input.get_f64(prior)))),
             }
         }))
     })
@@ -275,16 +319,17 @@ pub fn increase(
     let integers = data.as_i64();
     let (mut last_false, mut last_unknown) = (None, None);
     for row in 0..rows {
-        let comparison = row.checked_sub(1)
-            .filter(|&previous| data.is_valid(previous) && data.is_valid(row))
-            .and_then(|previous| match integers {
-                Some(values) => Some(values[row].cmp(&values[previous])),
-                None => data.get_f64(row).partial_cmp(&data.get_f64(previous)),
-            });
-        match comparison {
-            Some(order) if Some(order) != desired => last_false = Some(row),
+        match row.checked_sub(1).filter(|&previous| data.is_valid(previous) && data.is_valid(row)) {
             None => last_unknown = Some(row),
-            _ => {}
+            Some(previous) => {
+                let order = match integers {
+                    Some(values) => Some(values[row].cmp(&values[previous])),
+                    None => data.get_f64(row).partial_cmp(&data.get_f64(previous)),
+                };
+                if !desired.is_some_and(|want| order == Some(want)) {
+                    last_false = Some(row);
+                }
+            }
         }
         let left = (row + 1).saturating_sub(repeat);
         let has_false = last_false.is_some_and(|at| at >= left);

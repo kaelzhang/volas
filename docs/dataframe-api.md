@@ -278,7 +278,7 @@ Contract:
 - NA becomes `NaN` by default. Set `na_value` to fill only NA slots. Values are read from native storage
   without a temporary float64 column. Conversion follows the float64 export:
   booleans become 0/1. A present integer or datetime epoch nanosecond count outside
-  `±2**53` raises `TypeError` naming the column and leaves the destination untouched.
+  `±2**53` raises `OverflowError` naming the column and leaves the destination untouched.
   Use `to_numpy(dtype='int64')` or `dtype='object'` for exact export. A float32 target rounds the checked float64 value.
 - An `append` leaves the cached indicators stale, so **call `fulfill()` before
   `fill_into()`** — exporting with an unrefreshed directive column raises.
@@ -536,11 +536,11 @@ Cumulate (resample) the data frame to a coarser `time_frame`, returning a new
 - **cumulators?** `dict[str, str] | None = None` per-column aggregator overrides
   (e.g. `{'amount': 'sum'}`). Defaults to OHLCV semantics (`open`=first, `high`=max,
   `low`=min, `close`=last, `volume`=sum; any other column `last`). Each dict **value**
-  is `'first'`, `'last'`, `'max'`, `'min'` or `'sum'`, as for the constructor's `cumulators`.
+  is `'first'`, `'last'`, `'max'`, `'min'`, `'sum'` or `'count'`, as for the constructor's `cumulators`.
 
-  Every aggregate of a bucket holding a missing value is missing, and an aggregator
-  the column's dtype does not support raises up front (see
-  [Cumulation](cumulation.md)).
+  By default, each column skips NA and returns NA when participating cells are fewer
+  than `min_count` (1), and an aggregator the column's dtype does not support raises
+  up front (see [Cumulation](cumulation.md)).
 
 Only the data columns are cumulated: a cached directive column of the caller (say
 `ma:20` over 1-minute closes) is not carried into the coarse frame — requested there,

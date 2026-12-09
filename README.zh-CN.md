@@ -170,7 +170,7 @@ df['close'].to_numpy()           # 1 维 ndarray
 df.to_numpy()                    # 2 维 ndarray（行 x 列）
 ```
 
-`np.asarray(df, dtype=...)` 遵循 `df.to_numpy()` 的 dtype 和缺失值规则。NumPy 导出会创建新数组，传入 `copy=False` 会抛出 `ValueError`。同质数值矩阵保留 dtype，受支持的混合列导出为 object。含 NA 的整数或布尔数据直接导出会抛出 `TypeError`。
+`np.asarray(df, dtype=...)` 遵循 `df.to_numpy()` 的 dtype 和缺失值规则。NumPy 导出会创建新数组，传入 `copy=False` 会抛出 `ValueError`。同质数值矩阵保留原生 dtype，受支持的混合列导出为 `object`（空帧导出为 `float64`）；显式 `dtype='float64'` 导出对超出 `±2**53` 的整数抛出 `OverflowError`。含 NA 的整数或布尔数据直接导出会抛出 `TypeError`。
 
 ## 用法
 
@@ -233,6 +233,7 @@ df['ma:2']
   - `'max'`——最大值
   - `'min'`——最小值
   - `'sum'`——求和
+  - `'count'`——有效单元格个数（含有效 NaN 与正负无穷），返回 `int64`
 
   实时折叠与批量 `cumulate` 共用 `skipna=True`、`min_count=1` 和 `nan_policy="propagate"`。默认跳过 NA，参与量不足时输出 NA。有效 NaN 默认传播，正负无穷按值参与。`count` 统计有效单元格。导入时用 `nan_to_na` 覆盖来源的 NaN 分类，持久指令的递推和有限窗分别使用 `ignore_na` 和 `window_basis`。
 - **dtype** `Optional[str] = None` 构造时把每一列都转换为这一个 dtype（例如 `'float32'`），与 pandas 的 `DataFrame(data, dtype=...)` 相同。
@@ -301,7 +302,7 @@ ValueError: cannot compute 'ema:10' on this windowed frame: each of its values d
 契约：
 
 - **只导出已存在的列**。先通过 `name = wf['atr:14'].name` 生成指标列并取得存储的确切列名，在实盘循环中用该名称或 `df.columns` 中的名称选择列。等价的 directive 写法仍指向同一列。在 `max_lookback=['atr:14']` 中声明的 directive 会在构造时缓存，`fill_into` 直接读取列的原生存储。
-- **`out`** 必须是 `float32` **或** `float64` 二维数组，形状**严格等于** `(len(df), k)`，其中 `k` 是导出的列数（尊重 strides，非连续、反向或 Fortran-order 视图也可）。形状或 dtype 不符会报错。选中列的可见整数或 datetime 纪元纳秒值超出 `±2**53` 时会抛出带列名的 `TypeError`，数组保持原样。`fill_into` 直接写这块数组，所以它必须可写：只读数组（`np.broadcast_to` 视图、`flags.writeable = False`）、内存不是按整元素对齐排布的数组（紧凑结构体的字段、从奇数偏移读出的缓冲区），或通过两个下标到达同一元素的数组（零步长或互相重叠的步长，`np.lib.stride_tricks.as_strided` 可造出），会抛 `ValueError`，数组保持原样。
+- **`out`** 必须是 `float32` **或** `float64` 二维数组，形状**严格等于** `(len(df), k)`，其中 `k` 是导出的列数（尊重 strides，非连续、反向或 Fortran-order 视图也可）。形状或 dtype 不符会报错。选中列的可见整数或 datetime 纪元纳秒值超出 `±2**53` 时会抛出 `OverflowError`，数组保持原样。`fill_into` 直接写这块数组，所以它必须可写：只读数组（`np.broadcast_to` 视图、`flags.writeable = False`）、内存不是按整元素对齐排布的数组（紧凑结构体的字段、从奇数偏移读出的缓冲区），或通过两个下标到达同一元素的数组（零步长或互相重叠的步长，`np.lib.stride_tricks.as_strided` 可造出），会抛 `ValueError`，数组保持原样。
 - **`columns`** 按顺序选择要导出的列（默认全部列）。**字符串列没有浮点含义、会被拒绝**——在 `columns=` 里只列出数值列以排除它。
 - 缺失单元格默认写为 `NaN`。`na_value` 只填充 NA 槽。
 - `append` 之后缓存指标是脏的，所以**先 `fulfill()` 再 `fill_into()`**——带着未刷新的 directive 列导出会报错。
@@ -394,6 +395,7 @@ dict 中没有给出的数据列，就是这根 bar 在该列上的缺失值，�
   - `'max'`——最大值
   - `'min'`——最小值
   - `'sum'`——求和
+  - `'count'`——有效单元格个数（含有效 NaN 与正负无穷），返回 `int64`
 
 ```py
 # 从 1 分钟 K 线到 5 分钟 K 线
@@ -760,7 +762,7 @@ left operator right
 - `<` `<=` `==` `!=` `>=` `>` ——对同一条记录比较 `left` 和 `right` 的值，返回可含 `volas.NA` 的布尔 Series。
 - 算术 `+ - * /`、逻辑 `& | ^`，以及一元 `~`（非）/ `-`（取负）。
 
-指令保留有效 NaN 和正负无穷，比较遵循 IEEE 规则。比较有缺失操作数时返回 `volas.NA`，例如 `close > ma:20` 的预热行。穿越需要相邻两行，当前行已经排除穿越时可以直接返回 `False`。逻辑运算遵循 Kleene 三值逻辑，`False & NA = False`、`True | NA = True`，其余涉及未知真值的情况仍为 `volas.NA`。追加及刷新都会保留未知真值。`df[df['close > ma:20'].fillna(False)]` 将未知行视为不匹配。含缺失值的布尔结果在默认 NumPy 导出时会抛错，可指定 `na_value=False`、`dtype='float64'`（缺失为 `NaN`）或 `dtype='object'`（缺失为 `volas.NA`）。详见[指令运算符参考](docs/directives.md#operators)。
+指令保留有效 NaN 和正负无穷，比较遵循 IEEE 规则。比较有缺失操作数时返回 `volas.NA`，例如 `close > ma:20` 的预热行。穿越需要相邻两行，当前行已经排除穿越时可以直接返回 `False`。逻辑运算遵循 Kleene 三值逻辑，`False & NA = False`、`True | NA = True`，其余涉及未知真值的情况仍为 `volas.NA`。追加及刷新都会保留未知真值。直接用作行掩码 `df[df['close > ma:20']]` 时只保留 `True` 行并排除 `volas.NA` 行；用于布尔赋值掩码或需要显式指定未知行语义时再调用 `.fillna(False)`。含缺失值的布尔结果在默认 NumPy 导出时会抛错，可指定 `na_value=False`、`dtype='float64'`（缺失为 `NaN`）或 `dtype='object'`（缺失为 `volas.NA`）。详见[指令运算符参考](docs/directives.md#operators)。
 
 `df[directive]` 会把结果**缓存**成真正的列，因此重复读取不再重复计算；`append` 之后再次访问时，它会自动刷新过期尾部。若只想把 directive 计算成 NumPy 数组而**不**缓存，请用 `df.exec(directive)`（见[用法](#用法)）。指令计算和历史回放所需的操作数、结果或续算状态超过内存预算，或预留失败时，会抛出 `MemoryError`。
 

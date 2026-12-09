@@ -304,7 +304,7 @@ impl PySeries {
         })
     }
 
-    /// Shift the values by ``n`` rows, padding vacated cells with NaN.
+    /// Shift the values by ``n`` rows, padding vacated cells with NA.
     ///
     /// Args:
     ///     n (int): rows to shift; positive shifts down (default 1), negative up.
@@ -324,7 +324,7 @@ impl PySeries {
     /// Discrete difference ``x[i] - x[i-n]`` (equivalent to ``s - s.shift(n)``).
     ///
     /// Args:
-    ///     n (int): periods to difference; the first ``n`` rows are NaN
+    ///     n (int): periods to difference; the first ``n`` rows are NA
     ///         (default 1). Negative ``n`` differences against later rows.
     ///
     /// Returns:
@@ -517,7 +517,7 @@ impl PySeries {
     }
 
     /// pandas `Series.where`: keep self where `cond` is True, else `other`
-    /// (default NaN). `cond` is a boolean Series; `other` is a scalar or a
+    /// (default NA). `cond` is a boolean Series; `other` is a scalar or a
     /// (same-index) Series.
     #[pyo3(name = "where", signature = (cond, other = None))]
     pub(crate) fn where_(&self, cond: &PySeries, other: Option<&Bound<'_, PyAny>>) -> PyResult<PySeries> {

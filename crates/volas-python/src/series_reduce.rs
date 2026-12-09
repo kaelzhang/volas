@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use pyo3::prelude::*;
-use volas_core::{Column, DType, Index, IndexKind, MemoryBudget, NumericFold, Reduction, ReductionOptions, Scalar, Series};
+use volas_core::{Column, DType, Index, IndexKind, MemoryBudget, Reduction, ReductionOptions, Scalar, Series};
 
 use crate::*;
 use crate::reduction::{self, Axis, NumpyArgs, Of};
@@ -30,16 +30,12 @@ impl PySeries {
         let col = self.inner.data();
         col.require_numeric().map_err(pyerr)?;
         let mut budget = MemoryBudget::host_default();
-        let mut minimum = NumericFold::new(col.dtype(), Reduction::Min, options, &mut budget).map_err(pyerr)?;
-        for row in 0..col.len() {
-            minimum.push(col.numeric_scalar_at(row).map_err(pyerr)?, &mut budget).map_err(pyerr)?;
-        }
         let mut reduce = |operation| col.reduce(operation, None, options, &mut budget).map_err(pyerr);
         let values = [
-            Scalar::F64(minimum.count() as f64),
+            Scalar::F64(col.count() as f64),
             reduce(Reduction::Mean)?,
             reduce(Reduction::Std { ddof: 1 })?,
-            minimum.finish().map_err(pyerr)?,
+            reduce(Reduction::Min)?,
             reduce(reduction::quantile(0.25)?)?,
             reduce(Reduction::Median)?,
             reduce(reduction::quantile(0.75)?)?,

@@ -99,7 +99,7 @@ assert!(prices.is_valid(0));
 assert!(!prices.is_valid(1));
 assert!(prices.is_valid(2) && prices.get_f64(2).is_nan());
 
-// 整数 / 布尔 / 字符串列用有效性掩码，而非哨兵值。
+// 所有列 dtype 均使用有效性掩码；`from_options` 可直接构造带缺失位的列。
 let volume = Column::i64_from_options([Some(100), None, Some(300)]); // 第 1 格是 NA
 assert_eq!(volume.null_count(), 1);
 assert!(!volume.is_valid(1));

@@ -154,11 +154,13 @@ def test_datetime_cell_text_nat_can_be_written_and_used_as_a_replacement_key():
         volas.Timestamp('NaT')
 
 
-def test_datetime_comparison_rejects_nat_text_as_a_missing_operand():
+def test_datetime_comparison_with_nat_text_returns_nullable_na():
     series = volas.DataFrame({'t': [volas.Timestamp('2024-01-01')]})['t']
     assert operator.eq(series, '2024-01-01').to_list() == [True]
-    with pytest.raises(TypeError, match='cannot compare with a missing value'):
-        operator.eq(series, 'NaT')
+    for op in (operator.eq, operator.ne, operator.lt):
+        result = op(series, 'NaT')
+        assert result.dtype == 'bool'
+        assert result.to_list() == [volas.NA]
 
 
 @pytest.mark.parametrize('first,second', [

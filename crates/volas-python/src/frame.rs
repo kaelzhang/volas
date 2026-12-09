@@ -184,7 +184,7 @@ impl<'a> Meta<'a> {
 ///         after success, and if evaluating arguments such as ``index=`` left the
 ///         source unchanged. Dict sources
 ///         require existing keys. Duplicate identities raise, an empty list keeps no
-///         column, and absent columns are never NaN-filled.
+///         column, and absent columns are never NA-filled.
 ///     index (Sequence, optional): row labels (int64, str or datetime), one per row,
 ///         unique as ``set_index`` requires them: a repeated label raises (``NaT`` is no
 ///         label).

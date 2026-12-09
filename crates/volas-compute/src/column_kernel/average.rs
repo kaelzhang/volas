@@ -115,10 +115,6 @@ impl Stage {
         self.advance_input(row, value, clock, 0, None, true)
     }
 
-    pub(crate) fn advance_observed_wide(&mut self, row: usize, wide: Wide) -> Option<f64> {
-        self.advance_wide(row, wide, Clock::Observations)
-    }
-
     pub(crate) fn advance_wide(&mut self, row: usize, wide: Wide, clock: Clock) -> Option<f64> {
         let value = wide.value();
         let extended = (wide.is_finite() && wide != Wide::of(value)).then_some(wide);

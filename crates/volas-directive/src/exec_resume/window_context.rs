@@ -13,18 +13,8 @@ fn uses_observations(cmd: &Command<Bound>, options: IndicatorOptions) -> bool {
     // MAVP's bank needs enough complete inputs to leave its warm-up even
     // when the seeded averages subsequently consume physical positions.
     name == "mavp" || (options.window_clock == Clock::Observations
-        && !matches!(name, "increase" | "repeat" | "cdp" | "pivot_points")
+        && !matches!(name, "increase" | "repeat")
         && crate::exec::cycle::window_request(name, &cmd.args.values, options).is_none())
-}
-
-/// These slots advance the trailing window. Other inputs can affect the
-/// result at its own row, such as the current close read by Williams %R.
-fn history_slots(cmd: &Command<Bound>) -> Range<usize> {
-    match (cmd.name.as_str(), cmd.sub.as_deref()) {
-        ("tr", _) => 2..3,
-        ("willr" | "rsv", _) | ("stochf", Some("k")) => 0..2,
-        _ => input_slots(cmd),
-    }
 }
 
 fn input_slots(cmd: &Command<Bound>) -> Range<usize> {
@@ -77,9 +67,8 @@ fn command_exact_from(
             _ => None,
         };
         if let Some((slot, name, sub)) = average {
-            // A smoothing stage consumes the preceding stage's actual output.
-            // A missing close need not stop the extrema from advancing, and
-            // an omitted K value need not advance the moving average.
+            // A smoothing stage consumes the preceding stage's actual output;
+            // an omitted K value does not advance the moving average.
             let mut input = cmd.clone();
             input.name = name.into();
             input.sub = sub.map(str::to_owned);
@@ -100,25 +89,21 @@ fn command_exact_from(
         }
     }
     let prior = cmd.args.spec.lookback_of(&cmd.args.values);
-    let history = history_slots(cmd);
-    let (mut first, mut first_history) = (0, 0);
-    for slot in input_slots(cmd) {
+    let slots = input_slots(cmd);
+    let mut first = 0;
+    for slot in slots.clone() {
         if let Some(node) = operand(&cmd.series, slot) {
-            let exact = exact_from(df, node, end, options, resident)?;
-            if history.contains(&slot) {
-                first_history = first_history.max(exact);
-            }
-            first = first.max(exact);
+            first = first.max(exact_from(df, node, end, options, resident)?);
         }
     }
     if prior == 0 || !uses_observations(cmd, options) {
-        return Ok(first.max(first_history.saturating_add(prior)));
+        return Ok(first.saturating_add(prior));
     }
-    if first > end || end.saturating_sub(first_history) < prior {
+    if first > end || end.saturating_sub(first) < prior {
         return Ok(usize::MAX);
     }
     let mut inputs: [Option<Cow<'_, Column>>; crate::operands::SLOTS] = std::array::from_fn(|_| None);
-    for slot in history.clone() {
+    for slot in slots.clone() {
         let column = match operand(&cmd.series, slot) {
             Some(Node::Data(name)) => Cow::Borrowed(df.column(name)?),
             Some(node) => {
@@ -132,7 +117,7 @@ fn command_exact_from(
         };
         inputs[slot] = Some(column);
     }
-    let inputs = &inputs[history];
+    let inputs = &inputs[slots];
     if cmd.name == "hv" && options.nan_policy == NanPolicy::Omit {
         // A return participates only when both neighboring observations are
         // finite positive prices. A missing price skips the observation,
@@ -140,7 +125,7 @@ fn command_exact_from(
         let close = inputs[0].as_ref().expect("HV has one price input");
         let mut previous = false;
         let mut remaining = prior - 1;
-        for row in first_history..end {
+        for row in first..end {
             if !participates(close, row, options.nan_policy) { continue; }
             let price = close.get_f64(row);
             let positive = price.is_finite() && price > 0.0;
@@ -154,7 +139,7 @@ fn command_exact_from(
         }
         return Ok(usize::MAX);
     }
-    Ok(first.max(observation_end(first_history..end, prior, |row| {
+    Ok(first.max(observation_end(first..end, prior, |row| {
         inputs.iter().flatten().all(|input| participates(input, row, options.nan_policy))
     })))
 }

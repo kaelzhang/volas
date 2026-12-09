@@ -99,25 +99,38 @@ unsafe impl<T: Send + Sync> Send for InlineAllocation<T> {}
 unsafe impl<T: Send + Sync> Sync for InlineAllocation<T> {}
 
 impl<T> InlineAllocation<T> {
-    fn from_slice(source: &[T], capacity: usize) -> Arc<Self>
+    fn from_slice(source: &[T], capacity: usize) -> *mut Self
     where T: Copy {
         debug_assert!(source.len() <= capacity && capacity <= INLINE_CAPACITY);
-        let mut shared = Arc::new(Self {
-            header: ManuallyDrop::new(Allocation::new(Vec::new())),
-            values: UnsafeCell::new([MaybeUninit::uninit(); INLINE_CAPACITY]),
+        let mut values = [MaybeUninit::uninit(); INLINE_CAPACITY];
+        // SAFETY: `source.len() <= capacity <= INLINE_CAPACITY` and `T: Copy`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                source.as_ptr(),
+                values.as_mut_ptr().cast::<T>(),
+                source.len(),
+            );
+        }
+        let shared = Arc::new(Self {
+            header: ManuallyDrop::new(Allocation {
+                ptr: NonNull::dangling(),
+                cap: capacity,
+                tail: AtomicUsize::new(source.len()),
+                published: AtomicUsize::new(0),
+            }),
+            values: UnsafeCell::new(values),
         });
-        let block = Arc::get_mut(&mut shared).expect("new buffer owner");
-        let ptr = block.values.get().cast::<T>();
-        // SAFETY: the inline array holds at least source.len() cells and has no reader.
-        unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), ptr, source.len()) };
-        block.header.ptr = NonNull::new(ptr).expect("inline buffer address");
-        block.header.cap = capacity;
-        *block.header.tail.get_mut() = source.len();
-        shared
-    }
-
-    fn header(&self) -> &Allocation<T> {
-        &self.header
+        let raw = Arc::into_raw(shared).cast_mut();
+        // SAFETY: `raw` is the sole unshared `Arc` allocation. Deriving `values`
+        // directly from `raw` via raw-pointer projection avoids creating an
+        // `&mut InlineAllocation<T>` whose Stacked Borrows tag would be popped
+        // by later header accesses.
+        unsafe {
+            let values_ptr = UnsafeCell::raw_get(std::ptr::addr_of!((*raw).values)).cast::<T>();
+            let header_ptr = std::ptr::addr_of_mut!((*raw).header).cast::<Allocation<T>>();
+            std::ptr::addr_of_mut!((*header_ptr).ptr).write(NonNull::new_unchecked(values_ptr));
+        }
+        raw
     }
 }
 
@@ -145,7 +158,7 @@ impl<T> SharedAllocation<T> {
 
     pub(super) fn from_short_slice(source: &[T], capacity: usize) -> Self
     where T: Copy {
-        let raw = Arc::into_raw(InlineAllocation::from_slice(source, capacity)).cast_mut();
+        let raw = InlineAllocation::from_slice(source, capacity);
         let ptr = raw.cast::<Allocation<T>>();
         Self(AtomicPtr::new(ptr.map_addr(|addr| addr | Self::INLINE)))
     }
@@ -201,7 +214,11 @@ impl<T> SharedAllocation<T> {
         // SAFETY: each nonempty handle owns its tagged Arc reference.
         unsafe {
             match Self::tag(raw) {
-                Self::INLINE => Some((&*Self::inline_ptr(raw)).header()),
+                Self::INLINE => {
+                    let header: &ManuallyDrop<Allocation<T>> =
+                        &*std::ptr::addr_of!((*Self::inline_ptr(raw)).header);
+                    Some(&**header)
+                }
                 Self::EMPTY | Self::UNIQUE => None,
                 _ => Some(&*raw),
             }

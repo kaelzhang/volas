@@ -342,7 +342,7 @@ place counts its window's bytes (see buffer alignment above). Over the budget, t
 raises `ValueError` naming the size (`the Arrow import would materialize N bytes, over
 …`). The budget is the host's physical memory, and `from_arrow(..., max_bytes=n)`
 lowers it to `n` bytes; a larger `n` does not raise it. An allocation within the
-budget that the host still refuses raises `ValueError` too.
+budget that the host still refuses raises `MemoryError`.
 
 A multi-batch import reads and retains the producer's existing buffers while it
 computes the materialization peak. Those buffers are already allocated by the

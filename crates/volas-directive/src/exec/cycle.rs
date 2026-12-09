@@ -83,6 +83,7 @@ pub(super) fn hhv(ops: &Operands<'_>, period: usize) -> Result<Column> {
     }
     let compact = high.take(&positions)?;
     let values = request.run(&compact, None, &mut budget(frame.with_resident(compact.storage_bytes())))?;
+    drop(compact);
     let frame = frame.with_resident(values.storage_bytes());
     let mut mapping = frame.alloc(high.len(), "HHV output positions", 0)?;
     mapping.resize(high.len(), None);

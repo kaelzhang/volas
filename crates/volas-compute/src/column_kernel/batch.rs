@@ -12,15 +12,13 @@ use super::{admit, contiguous_input, contiguous_input_bytes, is_dense_float, out
 
 #[derive(Clone, Copy)]
 pub(crate) enum Footprint {
-    Recursive(usize),
     Trailing(usize),
 }
 
 impl Footprint {
     pub(crate) fn lookback(self) -> usize {
-        match self {
-            Self::Recursive(before) | Self::Trailing(before) => before,
-        }
+        let Self::Trailing(before) = self;
+        before
     }
 }
 
@@ -132,10 +130,8 @@ pub(crate) fn evaluate_with_layout<const N: usize, T: Lines>(
     kernel: impl FnOnce([&[f64]; N], AdmittedWorkspace, &Layout<'_>) -> Result<T>,
 ) -> Result<T::Columns> {
     let len = inputs[0].len();
-    let recursive = matches!(footprint, Footprint::Recursive(_));
     let lookback = footprint.lookback();
-    let clock = if recursive { KernelClock::Recursive }
-        else { KernelClock::Window { span: lookback.saturating_add(1) } };
+    let clock = KernelClock::Window { span: lookback.saturating_add(1) };
     if inputs.iter().all(|input| is_dense_float(input)) {
         validate_inputs(&inputs, &(0..len), clock, volas_core::NanPolicy::Propagate)?;
         let staging: u128 = inputs.iter().map(|input| contiguous_input_bytes(input)).sum();
@@ -154,7 +150,7 @@ pub(crate) fn evaluate_with_layout<const N: usize, T: Lines>(
         });
     }
     run(&inputs, clock, options, T::COUNT, budget, |plan, workspace, admitted, first| {
-        let layout = if !recursive && options.window_clock == Clock::Positions {
+        let layout = if options.window_clock == Clock::Positions {
             Layout::Positions(0..len)
         } else {
             match plan.observations() {
@@ -165,21 +161,19 @@ pub(crate) fn evaluate_with_layout<const N: usize, T: Lines>(
         let count = layout.len();
         let positional_support = support.is_some() && options.window_clock == Clock::Positions;
         let class = |input: &Column, row| crate::missing::classify_row(&[input], row, options.nan_policy);
-        let poison = recursive.then(|| (0..count).find(|&i| plan.row(layout.position(i)) == KernelRow::NaN)).flatten();
-        let end = poison.unwrap_or(count);
         let mut live = 0;
         let mut values: [Cow<'_, [f64]>; N] = std::array::from_fn(|_| Cow::Borrowed(&[] as &[f64]));
         for (destination, input) in values.iter_mut().zip(inputs) {
             if let Layout::Positions(rows) = &layout {
-                if recursive || plan.observed_before(rows.end) - plan.observed_before(rows.start) == rows.len() {
+                if plan.observed_before(rows.end) - plan.observed_before(rows.start) == rows.len() {
                     if let Some(data) = input.as_f64() {
-                        *destination = Cow::Borrowed(&data[rows.start..rows.start + end]);
+                        *destination = Cow::Borrowed(&data[rows.start..rows.end]);
                         continue;
                     }
                 }
             }
-            let mut data = workspace.alloc_vec(end, live)?;
-            data.extend((0..end).map(|row| {
+            let mut data = workspace.alloc_vec(count, live)?;
+            data.extend((0..count).map(|row| {
                 let position = layout.position(row);
                 let row = if positional_support { class(input, position) } else { plan.row(position) };
                 if row == KernelRow::Gap { 0.0 } else { input.get_f64(position) }
@@ -191,7 +185,7 @@ pub(crate) fn evaluate_with_layout<const N: usize, T: Lines>(
         // Tally the actual operand supports when they differ by lag.
         let mut classes = Vec::new();
         let mut operand_classes = Vec::new();
-        if !recursive && (0..count).any(|i| plan.row(layout.position(i)) != KernelRow::Value) {
+        if (0..count).any(|i| plan.row(layout.position(i)) != KernelRow::Value) {
             let capacity = count.checked_add(1).ok_or_else(|| VolasError::Memory("indicator span is too large".into()))?;
             if support.is_some() {
                 operand_classes = workspace.alloc_vec(capacity, live)?;
@@ -224,7 +218,7 @@ pub(crate) fn evaluate_with_layout<const N: usize, T: Lines>(
                 live += classes.capacity() as u128 * size_of::<(usize, usize)>() as u128;
             }
         }
-        workspace.check(end, live + end as u128 * T::COUNT as u128 * size_of::<f64>() as u128)?;
+        workspace.check(count, live + count as u128 * T::COUNT as u128 * size_of::<f64>() as u128)?;
         let result = kernel(std::array::from_fn(|i| values[i].as_ref()), workspace.with_resident(live), &layout)?;
         result.publish(admitted, first, len, |output, row| {
             if !positional_support && plan.row(row) == KernelRow::Gap {
@@ -233,9 +227,6 @@ pub(crate) fn evaluate_with_layout<const N: usize, T: Lines>(
             let i = layout.index(row, plan)?;
             if i < lookback {
                 return None;
-            }
-            if poison.is_some_and(|poison| i >= poison) {
-                return Some(f64::NAN);
             }
             if let Some(support) = support.filter(|_| !operand_classes.is_empty()) {
                 let mut nan = false;

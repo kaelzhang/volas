@@ -241,8 +241,10 @@ df.to_numpy()                    # 2-D ndarray (rows x columns)
 A bare export of nullable int or bool raises `TypeError`. An ordinary float
 array merges NA and valid NaN. `to_masked_array()` preserves the two states.
 [Import and export rules](https://github.com/kaelzhang/volas/blob/main/docs/interop.md#na-and-nan-at-import-and-export)
-The default numeric matrix is `float64` and raises `TypeError` for integers outside
-`±2**53`. Use `dtype='int64'` or `dtype='object'` to keep large integers exact.
+Homogeneous non-string matrices keep their native dtype, and mixed columns export as
+`object` (an empty frame exports as `float64`). An explicit `dtype='float64'` export
+raises `OverflowError` for integers outside `±2**53`; use `dtype='int64'` or `dtype='object'`
+to keep large integers exact.
 
 Floating-point `sum` and `cumsum` round exact totals to the result dtype.
 `prod` and `cumprod` retain the binary exponent across overflowing or

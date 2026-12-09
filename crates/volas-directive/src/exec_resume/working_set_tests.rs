@@ -300,3 +300,36 @@ fn recovery_respects_the_request_during_capture_and_continuation() {
     assert!(matches!(&exact, Err(VolasError::Memory(message))
         if message == "cannot reserve 4 directive continuation"), "cmf:4 at {cap}: {exact:?}");
 }
+
+#[test]
+fn wide_i64_hhv_observation_window_drops_compact_before_mapping() {
+    const ROWS: usize = 8192;
+    let base = (1i64 << 53) + 1;
+    let high = Column::i64_from_options(
+        (0..ROWS).map(|row| (row != 0).then_some(base + row as i64)),
+    );
+    let data = DataFrame::new(vec!["high".into()], vec![high], None).unwrap();
+    let node = parse("hhv:3").unwrap();
+    let (result, heap) = measure(|| execute(&data, &node, Default::default()));
+    let output = result.unwrap();
+
+    assert!(!output.is_valid(0));
+    assert!(!output.is_valid(1));
+    assert!(!output.is_valid(2));
+    assert_eq!(output.as_i64().unwrap()[3], base + 3);
+    assert_eq!(output.as_i64().unwrap()[ROWS - 1], base + (ROWS - 1) as i64);
+
+    let present = ROWS - 1;
+    let values_bytes = present * size_of::<i64>() + present.div_ceil(8);
+    let mapping_bytes = ROWS * size_of::<Option<usize>>();
+    let output_bytes = ROWS * size_of::<i64>() + ROWS.div_ceil(8);
+    // Peak occurs while values, mapping, and either positions or output are live;
+    // compact (present * 8 = 65_528 B) must already be dropped before mapping is allocated.
+    let expected_peak_upper = (values_bytes + mapping_bytes + output_bytes + 8192) as u128;
+    assert!(
+        heap.peak <= expected_peak_upper,
+        "peak {} exceeded {} (compact was not dropped before mapping)",
+        heap.peak,
+        expected_peak_upper,
+    );
+}

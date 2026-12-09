@@ -223,12 +223,16 @@ def test_na_nan_and_infinity_have_independent_classification_and_fill():
     assert math.isnan(series.dropna().iat[0])
 
 
-def test_describe_counts_valid_nan_only_when_it_participates():
-    series = volas.DataFrame({"value": [None, float("nan"), 2.0, 4.0]})["value"]
+def test_describe_count_includes_valid_nan_even_when_omitted():
+    frame = volas.DataFrame({"value": [3.0, None, float("nan"), 1.0]})
+    series = frame["value"]
     assert series.describe().loc["count"] == 3.0
     omitted = series.describe(nan_policy="omit", min_count=3)
-    assert omitted.loc["count"] == 2.0
+    assert omitted.loc["count"] == 3.0
     assert omitted.loc["min"] is volas.NA
+    frame_omitted = frame.describe(nan_policy="omit")["value"]
+    assert frame_omitted.loc["count"] == 3.0
+    assert frame_omitted.loc["mean"] == 2.0
 
 
 def test_value_counts_preserves_dense_discrete_groups_and_index_domain():

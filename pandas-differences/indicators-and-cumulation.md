@@ -7,7 +7,7 @@ is an *indicator*, and indicators live in the directive engine (one computation
 path). The equivalent of pandas `df['close'].pct_change()` is:
 
 ```py
-df['change']          # (close - prev_close) / prev_close, first row NaN
+df['change']          # (close - prev_close) / prev_close, first row NA
 df.exec('change')     # same values as a raw ndarray
 ```
 

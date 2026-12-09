@@ -299,3 +299,94 @@ fn candle_registry_dispatches_plain_and_bound_penetration_entries() {
         assert_same(&eval(&data, text), &expected);
     }
 }
+
+#[test]
+fn cached_tr_and_willr_refresh_require_complete_hlc_observations() {
+    let f64_col = |values: &[Option<f64>]| {
+        let valid = Validity::from_valid_iter(values.len(), values.iter().map(Option::is_some)).unwrap();
+        Column::f64_with(values.iter().map(|v| v.unwrap_or(0.0)).collect(), valid).unwrap()
+    };
+    let hlc = |h: &[Option<f64>], l: &[Option<f64>], c: &[Option<f64>]| {
+        DataFrame::new(
+            vec!["high".into(), "low".into(), "close".into()],
+            vec![f64_col(h), f64_col(l), f64_col(c)],
+            None,
+        ).unwrap()
+    };
+    let options = IndicatorOptions::default();
+
+    // tr (lookback = 1, warm_span = 4): rows 1..=4 have close only (high/low NA).
+    // Modifying row 5 forces recompute_stale with vr = 5 > 4 over short slice 1..7.
+    let mut cached_tr = hlc(
+        &[Some(10.0), None, None, None, None, Some(12.0), Some(14.0)],
+        &[Some(8.0), None, None, None, None, Some(10.0), Some(11.0)],
+        &[Some(9.0), Some(9.0), Some(9.0), Some(9.0), Some(9.0), Some(11.0), Some(12.0)],
+    );
+    let tr_node = directive("tr");
+    install(&mut cached_tr, &tr_node, options);
+    cached_tr.set_column(
+        "high",
+        f64_col(&[Some(10.0), None, None, None, None, Some(13.0), Some(14.0)]),
+    ).unwrap();
+    refresh(&mut cached_tr);
+    let tr_expected = [None, None, None, None, None, Some(4.0f64.to_bits()), Some(3.0f64.to_bits())];
+    assert_eq!(float_bits(cached_tr.column(CACHE).unwrap()), tr_expected);
+    assert_same(cached_tr.column(CACHE).unwrap(), &eval(&cached_tr, "tr"));
+
+    // willr:3 (lookback = 2, warm_span = 6): rows 2..=6 have high/low only (close NA).
+    // Modifying row 7 forces recompute_stale with vr = 7 > 6 over short slice 1..9.
+    let mut cached_willr = hlc(
+        &[Some(10.0), Some(12.0), Some(11.0), Some(11.0), Some(11.0), Some(11.0), Some(11.0), Some(14.0), Some(16.0)],
+        &[Some(8.0), Some(9.0), Some(9.0), Some(9.0), Some(9.0), Some(9.0), Some(9.0), Some(10.0), Some(11.0)],
+        &[Some(9.0), Some(10.0), None, None, None, None, None, Some(12.0), Some(13.0)],
+    );
+    let willr_node = directive("willr:3");
+    install(&mut cached_willr, &willr_node, options);
+    cached_willr.set_column(
+        "high",
+        f64_col(&[Some(10.0), Some(12.0), Some(11.0), Some(11.0), Some(11.0), Some(11.0), Some(11.0), Some(16.0), Some(16.0)]),
+    ).unwrap();
+    refresh(&mut cached_willr);
+    assert_eq!(float_bits(cached_willr.column(CACHE).unwrap())[7], Some((-50.0f64).to_bits()));
+    assert_same(cached_willr.column(CACHE).unwrap(), &eval(&cached_willr, "willr:3"));
+
+    // Stateless rsv:3 and stochf.k:3 hit recompute_stale directly on append with vr = 7 > 6.
+    let rsv_data = cached_willr.slice_data(0, 8).unwrap();
+    for expr in ["rsv:3", "stochf.k:3"] {
+        let mut cached = rsv_data.slice_data(0, 7).unwrap();
+        let node = directive(expr);
+        install(&mut cached, &node, options);
+        cached.append(&rsv_data.slice_data(7, 8).unwrap()).unwrap();
+        refresh(&mut cached);
+        assert_eq!(float_bits(cached.column(CACHE).unwrap())[7], Some(50.0f64.to_bits()), "{expr}");
+        assert_same(cached.column(CACHE).unwrap(), &eval(&rsv_data, expr));
+    }
+}
+
+#[test]
+fn cached_cdp_and_pivot_points_match_batch_under_observation_clock() {
+    let f64_col = |values: &[Option<f64>]| {
+        let valid = Validity::from_valid_iter(values.len(), values.iter().map(Option::is_some)).unwrap();
+        Column::f64_with(values.iter().map(|v| v.unwrap_or(0.0)).collect(), valid).unwrap()
+    };
+    let data = DataFrame::new(
+        vec!["high".into(), "low".into(), "close".into()],
+        vec![
+            f64_col(&[Some(10.0), None, None, None, None, Some(12.0)]),
+            f64_col(&[Some(8.0), None, None, None, None, Some(10.0)]),
+            f64_col(&[Some(9.0), None, None, None, None, Some(11.0)]),
+        ],
+        None,
+    ).unwrap();
+    let options = IndicatorOptions::default();
+    let expected = [None, None, None, None, None, Some(9.0f64.to_bits())];
+    for expr in ["cdp", "pivot_points"] {
+        let mut cached = data.slice_data(0, 5).unwrap();
+        let node = directive(expr);
+        install(&mut cached, &node, options);
+        cached.append(&data.slice_data(5, 6).unwrap()).unwrap();
+        refresh(&mut cached);
+        assert_eq!(float_bits(cached.column(CACHE).unwrap()), expected, "{expr}");
+        assert_same(cached.column(CACHE).unwrap(), &eval(&data, expr));
+    }
+}

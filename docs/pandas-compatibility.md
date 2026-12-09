@@ -239,8 +239,9 @@ multidimensional bool selectors raise. An empty list selects no rows or columns.
 A boolean Series key must have the same labels as the selected axis, in the same
 order (row masks use only the visible window; column masks use column names).
 Index names and display zones are ignored; mixing naive and aware datetime
-indexes raises. NumPy masked arrays preserve their mask: any unknown boolean
-signal raises until explicitly filled or dropped. This applies to reads and writes.
+indexes raises. NumPy masked arrays preserve their mask as `volas.NA`: reading
+selects only `True` rows (excluding masked cells), while assignment raises
+`ValueError` until masked cells are explicitly filled.
 Label-based entries (`.loc`, `.at`, `Series.loc`, `Series.at`, `drop`, and label
 slices) match labels by value equality, as in pandas, and never call `__index__`
 or `__float__`.

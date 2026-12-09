@@ -274,13 +274,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
                 })?;
                 crate::sequence::repeated_str_column(text, 1, None)
             }
-            DType::Datetime => {
-                let instant = self.datetime()?;
-                if instant == NAT {
-                    return Err(PyTypeError::new_err("cannot compare with a missing value"));
-                }
-                Self::datetime_cell(instant)
-            }
+            DType::Datetime => Self::datetime_cell(self.datetime()?),
             _ => {
                 if let Some(b) = self.bool_value() {
                     return Ok(Column::bool(vec![b]));

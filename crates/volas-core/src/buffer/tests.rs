@@ -383,3 +383,31 @@ fn a_slice_of_a_nan_free_buffer_is_nan_free() {
     assert_eq!(t.known_has_nan(), None);
     assert!(!t.has_nan());
 }
+
+#[test]
+fn inline_allocation_survives_share_and_append_under_miri() {
+    let source = Buffer::from_vec(vec![1i64, 2, 3]);
+    let mut budget = crate::MemoryBudget::host_default();
+    let (plan, slot) = crate::MaterializationPlan::single(
+        "inline buffer",
+        4,
+        crate::BufferKind::Overhead { bytes: Buffer::<i64>::live_slice_bytes(4) },
+    );
+    let mut admitted = plan.admit(&mut budget).unwrap();
+    let mut live = source.try_live_slice(0, 3, 1, &mut admitted, slot).unwrap();
+    admitted.finish();
+
+    let shared = live.clone();
+    assert_eq!(shared.as_slice(), &[1, 2, 3]);
+
+    let addr = live.as_ptr();
+    live.extend_from_slice(&[4]);
+    assert_eq!(live.as_ptr(), addr);
+    assert_eq!(live.as_slice(), &[1, 2, 3, 4]);
+    assert_eq!(shared.as_slice(), &[1, 2, 3]);
+
+    live.put(3, 5);
+    assert_eq!(live.as_ptr(), addr);
+    assert_eq!(live.as_slice(), &[1, 2, 3, 5]);
+    assert_eq!(shared.as_slice(), &[1, 2, 3]);
+}

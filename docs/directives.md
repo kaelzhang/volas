@@ -97,9 +97,11 @@ Kleene logic: a present `False` decides `&`, a present `True` decides `|`, and
 anything else involving a missing truth stays missing (`~` of a missing truth is
 missing, never `True`). `increase`, `style` and `repeat` follow the same rule. A
 cached boolean keeps its missing rows through `append` and refresh, exactly as a
-full recompute gives them. To use such a signal as a row mask, state what an
-unknown row means first: `df[df['close > ma:20'].fillna(False)]`. The same holds at
-the NumPy boundary: a boolean result holding a missing truth has no bare NumPy form
+full recompute gives them. Using such a signal as a row mask
+(`df[df['close > ma:20']]`) keeps only `True` rows and excludes `NA` rows; use
+`.fillna(False)` (or `.fillna(True)`) when you need an explicit boolean for
+assignment masks or to treat unknown rows as matching. At the NumPy boundary,
+a boolean result holding a missing truth has no bare NumPy form
 (a `nan` placeholder would read `True` in `np.where` or indexing), so
 `df.exec('close > ma:20')`, `np.asarray(df['close > ma:20'])` and `.to_numpy()`
 raise until you pass `na_value=` (e.g. `False`), `dtype='float64'` (missing → `NaN`)

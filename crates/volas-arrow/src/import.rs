@@ -105,22 +105,7 @@ impl Imported {
     }
 
     pub(crate) fn needs_validity(&self, mode: FloatNaNMode) -> Result<bool, ArrowError> {
-        match self {
-            Self::Readable(src) => Ok(chunks::needs_validity(src, mode)),
-            Self::Unaligned { data, .. } => {
-                if data.null_count() != 0 {
-                    return Ok(true);
-                }
-                if matches!(data.data_type(), DataType::Dictionary(..)) {
-                    for row in 0..data.len() {
-                        if !align::leaf_row(data, row)?.is_some_and(|(leaf, i)| leaf.is_valid(i)) {
-                            return Ok(true);
-                        }
-                    }
-                }
-                Ok(false)
-            }
-        }
+        chunks::needs_validity_data(&self.data(), mode)
     }
 
     pub(crate) fn data(&self) -> Cow<'_, ArrayData> {
@@ -250,7 +235,7 @@ fn plan<B: AsRef<[Imported]>>(batches: &[B], rows: usize, options: ImportOptions
         let (storage, kind, sharing) = if let Some((src, layout)) =
             column.array().filter(|_| single && !options.copy).and_then(|src| shared(src).map(|layout| (src, layout)))
         {
-            let mask = chunks::needs_validity(src, options.nan_to_na);
+            let mask = column.needs_validity(options.nan_to_na)?;
             let (kind, sharing) = borrowed_storage(src.len(), mask);
             (Storage::Borrow { src, layout, mask }, kind, sharing)
         } else {
@@ -402,5 +387,51 @@ mod tests {
     #[test]
     fn a_mask_holds_one_bit_per_cell_in_whole_words() {
         assert_eq!([0, 1, 64, 65, 1 << 20].map(|rows| ValiditySpec::Bitmap { rows }.bytes()), [0, 8, 8, 16, 1 << 17]);
+    }
+
+    #[test]
+    fn unaligned_needs_validity_matches_readable_for_null_and_nan_as_na() {
+        use std::sync::Arc;
+        use arrow_array::types::Int8Type;
+        use arrow_array::{DictionaryArray, Float32Array, Float64Array, Int8Array, NullArray};
+
+        let f64_array = Float64Array::from(vec![1.0_f64, f64::NAN]);
+        let f64_unaligned = Imported::Unaligned { data: f64_array.to_data(), copies: 0 };
+        let f64_readable = Imported::Readable(Arc::new(f64_array));
+        assert!(f64_unaligned.needs_validity(FloatNaNMode::AsNA).unwrap());
+        assert!(!f64_unaligned.needs_validity(FloatNaNMode::Preserve).unwrap());
+        assert_eq!(
+            f64_unaligned.needs_validity(FloatNaNMode::AsNA).unwrap(),
+            f64_readable.needs_validity(FloatNaNMode::AsNA).unwrap(),
+        );
+        assert_eq!(
+            f64_unaligned.needs_validity(FloatNaNMode::Preserve).unwrap(),
+            f64_readable.needs_validity(FloatNaNMode::Preserve).unwrap(),
+        );
+
+        let f32_unaligned = Imported::Unaligned {
+            data: Float32Array::from(vec![1.0_f32, f32::NAN]).to_data(),
+            copies: 0,
+        };
+        assert!(f32_unaligned.needs_validity(FloatNaNMode::AsNA).unwrap());
+        assert!(!f32_unaligned.needs_validity(FloatNaNMode::Preserve).unwrap());
+
+        let null_unaligned = Imported::Unaligned { data: NullArray::new(2).to_data(), copies: 0 };
+        assert!(null_unaligned.needs_validity(FloatNaNMode::Preserve).unwrap());
+        assert!(null_unaligned.needs_validity(FloatNaNMode::AsNA).unwrap());
+
+        let empty_null = Imported::Unaligned { data: NullArray::new(0).to_data(), copies: 0 };
+        assert!(!empty_null.needs_validity(FloatNaNMode::Preserve).unwrap());
+
+        let dict_values: ArrayRef = Arc::new(Float64Array::from(vec![1.0_f64, f64::NAN]));
+        let dict = DictionaryArray::<Int8Type>::try_new(Int8Array::from(vec![0i8, 1]), dict_values).unwrap();
+        let dict_unaligned = Imported::Unaligned { data: dict.to_data(), copies: 0 };
+        assert!(dict_unaligned.needs_validity(FloatNaNMode::AsNA).unwrap());
+        assert!(!dict_unaligned.needs_validity(FloatNaNMode::Preserve).unwrap());
+
+        let null_values: ArrayRef = Arc::new(NullArray::new(1));
+        let null_dict = DictionaryArray::<Int8Type>::try_new(Int8Array::from(vec![0i8]), null_values).unwrap();
+        let null_dict_unaligned = Imported::Unaligned { data: null_dict.to_data(), copies: 0 };
+        assert!(null_dict_unaligned.needs_validity(FloatNaNMode::Preserve).unwrap());
     }
 }

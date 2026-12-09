@@ -256,16 +256,56 @@ pub(crate) fn present(src: &ArrayRef, i: usize, mode: FloatNaNMode) -> bool {
     }
 }
 
-pub(crate) fn needs_validity(src: &ArrayRef, mode: FloatNaNMode) -> bool {
-    if src.null_count() != 0 {
-        return true;
+fn leaf_present(leaf: &ArrayData, i: usize, mode: FloatNaNMode) -> Result<bool, ArrowError> {
+    if !leaf.is_valid(i) {
+        return Ok(false);
     }
-    match src.data_type() {
-        DataType::Null => !src.is_empty(),
-        DataType::Dictionary(..) => (0..src.len()).any(|i| !present(src, i, mode)),
-        DataType::Float32 if mode == FloatNaNMode::AsNA => src.as_primitive::<Float32Type>().values().iter().any(|&v| mode.is_na(v)),
-        DataType::Float64 if mode == FloatNaNMode::AsNA => src.as_primitive::<Float64Type>().values().iter().any(|&v| mode.is_na(v)),
-        _ => false,
+    Ok(match leaf.data_type() {
+        DataType::Null => false,
+        DataType::Float32 if mode == FloatNaNMode::AsNA => {
+            !mode.is_na(f32::from_ne_bytes(align::item::<4>(leaf, i)?))
+        }
+        DataType::Float64 if mode == FloatNaNMode::AsNA => {
+            !mode.is_na(f64::from_ne_bytes(align::item::<8>(leaf, i)?))
+        }
+        _ => true,
+    })
+}
+
+pub(crate) fn needs_validity_data(data: &ArrayData, mode: FloatNaNMode) -> Result<bool, ArrowError> {
+    if data.null_count() != 0 {
+        return Ok(true);
+    }
+    match data.data_type() {
+        DataType::Null => Ok(!data.is_empty()),
+        DataType::Dictionary(..) => {
+            for row in 0..data.len() {
+                let Some((leaf, i)) = align::leaf_row(data, row)? else {
+                    return Ok(true);
+                };
+                if !leaf_present(leaf, i, mode)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        DataType::Float32 if mode == FloatNaNMode::AsNA => {
+            for row in 0..data.len() {
+                if mode.is_na(f32::from_ne_bytes(align::item::<4>(data, row)?)) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        DataType::Float64 if mode == FloatNaNMode::AsNA => {
+            for row in 0..data.len() {
+                if mode.is_na(f64::from_ne_bytes(align::item::<8>(data, row)?)) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
     }
 }
 

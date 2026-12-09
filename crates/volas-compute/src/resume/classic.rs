@@ -355,8 +355,9 @@ impl Force {
         &mut self,
         absolute: usize,
         input: RowInput<'_>,
-        policy: NanPolicy,
+        options: IndicatorOptions,
     ) -> Result<(bool, Option<f64>)> {
+        let policy = options.nan_policy;
         if !input.complete(2, policy) {
             return Ok((false, None));
         }
@@ -377,7 +378,7 @@ impl Force {
             return Ok((true, None));
         }
         let force = raw::efi_wide_force(price, prior, volume, force);
-        let value = self.average.advance_observed_wide(absolute, force);
+        let value = self.average.advance_wide(absolute, force, options.recursive_clock);
         self.close = Some(close);
         Ok((true, value))
     }

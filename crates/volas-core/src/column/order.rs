@@ -128,20 +128,17 @@ impl Column {
     /// dtype-aware via [`cmp_at`](Self::cmp_at) — numeric by value, `str`
     /// lexically, `datetime` by raw `i64` (so sub-256ns ordering survives, unlike
     /// the `to_f64_vec` funnel which collapses it past 2^53). Ties keep the FIRST
-    /// occurrence (pandas `idxmax`/`idxmin`). `None` if every value is missing.
+    /// occurrence (pandas `idxmax`/`idxmin`). `None` if every value is missing or
+    /// a valid `NaN` propagates under the default `NanPolicy::Propagate`.
     /// The typed basis of `idxmax` / `idxmin` / `min` / `max`.
     pub fn arg_extreme(&self, want_max: bool) -> Option<usize> {
-        let mut best: Option<usize> = None;
-        for i in 0..self.len() {
-            if !self.is_valid(i) {
-                continue;
-            }
-            if self.valid_float_at(i).is_some_and(f64::is_nan) {
-                return Some(i);
-            }
-            self.update_extreme(&mut best, i, want_max);
-        }
-        best
+        self.arg_extreme_with_options(
+            want_max,
+            crate::ReductionOptions::default(),
+            &mut MemoryBudget::host_default(),
+        )
+        .ok()
+        .flatten()
     }
 
     pub(super) fn update_extreme(&self, best: &mut Option<usize>, row: usize, want_max: bool) {

@@ -829,3 +829,88 @@ fn mixed_kama_signal_keeps_wide_differences_across_a_checkpoint() {
         }
     }
 }
+
+#[test]
+fn increase_treats_valid_nan_comparison_as_false_not_na() {
+    let mut budget = MemoryBudget::host_default();
+    let options = IndicatorOptions::default();
+
+    let values = Column::f64(vec![1.0, 2.0, f64::NAN]);
+    let out = indicators::increase(&values, 1, 1, options, &mut budget).unwrap();
+    let actual: Vec<Option<bool>> = (0..out.len())
+        .map(|row| out.is_valid(row).then(|| out.as_bool().unwrap()[row]))
+        .collect();
+    assert_eq!(actual, vec![None, Some(true), Some(false)]);
+
+    let kleene = Column::f64(vec![1.0, f64::NAN, 2.0, 3.0]);
+    let out = indicators::increase(&kleene, 2, 1, options, &mut budget).unwrap();
+    let actual: Vec<Option<bool>> = (0..out.len())
+        .map(|row| out.is_valid(row).then(|| out.as_bool().unwrap()[row]))
+        .collect();
+    assert_eq!(actual, vec![None, Some(false), Some(false), Some(false)]);
+}
+
+#[test]
+fn mass_index_batch_matches_codec_under_position_window_clock() {
+    let high_values: Vec<f64> = (0..20).map(|i| 10.0 + i as f64).collect();
+    let low_values: Vec<f64> = (0..20).map(|i| 8.0 + 0.5 * i as f64).collect();
+    let present: Vec<bool> = (0..20).map(|i| i != 17).collect();
+    let high = samples(&high_values, &present);
+    let low = samples(&low_values, &present);
+    let options = IndicatorOptions { window_clock: Clock::Positions, ..IndicatorOptions::default() };
+    let mut budget = MemoryBudget::host_default();
+
+    let batch = indicators::mass_index(&high, &low, 2, 0, options, &mut budget).unwrap();
+    let codec = IndicatorCodec::new(IndicatorKernel::MassIndex { period: 2 }, options)
+        .unwrap()
+        .column(&[&high, &low], 0, &mut budget)
+        .unwrap();
+    assert_eq!(batch.len(), codec.len());
+    for row in 0..batch.len() {
+        exact(&batch, row, codec.is_valid(row).then(|| codec.get_f64(row)));
+    }
+    assert!(!batch.is_valid(18));
+}
+
+#[test]
+fn cdp_and_pivot_points_follow_observation_clock_by_default() {
+    let high = samples(&[10.0, 0.0, 12.0], &[true, false, true]);
+    let low = samples(&[8.0, 0.0, 10.0], &[true, false, true]);
+    let close = samples(&[9.0, 0.0, 11.0], &[true, false, true]);
+    let mut budget = MemoryBudget::host_default();
+
+    let observed = IndicatorOptions::default();
+    let cdp_obs = indicators::cdp(&high, &low, &close, indicators::CdpLine::Cdp, observed, &mut budget).unwrap();
+    let pp_obs = indicators::pivot_points(&high, &low, &close, indicators::PivotLine::Pp, observed, &mut budget).unwrap();
+    for (row, expected) in [None, None, Some(9.0)].into_iter().enumerate() {
+        exact(&cdp_obs, row, expected);
+        exact(&pp_obs, row, expected);
+    }
+
+    let positioned = IndicatorOptions { window_clock: Clock::Positions, ..IndicatorOptions::default() };
+    let cdp_pos = indicators::cdp(&high, &low, &close, indicators::CdpLine::Cdp, positioned, &mut budget).unwrap();
+    let pp_pos = indicators::pivot_points(&high, &low, &close, indicators::PivotLine::Pp, positioned, &mut budget).unwrap();
+    for (row, expected) in [None, Some(9.0), None].into_iter().enumerate() {
+        exact(&cdp_pos, row, expected);
+        exact(&pp_pos, row, expected);
+    }
+}
+
+#[test]
+fn efi_honors_recursive_clock_positions_across_na_gap() {
+    let close = samples(&[0.0, 1.0, 4.0, 9.0, 0.0, 18.0], &[true, true, true, true, false, true]);
+    let volume = samples(&[1.0, 1.0, 1.0, 1.0, 0.0, 1.0], &[true, true, true, true, false, true]);
+    let mut budget = MemoryBudget::host_default();
+
+    let observed = IndicatorOptions::default();
+    let efi_obs = indicators::efi(&close, &volume, 3, observed, &mut budget).unwrap();
+    exact(&efi_obs, 3, Some(3.0));
+    exact(&efi_obs, 4, None);
+    exact(&efi_obs, 5, Some(6.0));
+
+    let positioned = IndicatorOptions { recursive_clock: Clock::Positions, ..IndicatorOptions::default() };
+    let efi_pos = indicators::efi(&close, &volume, 3, positioned, &mut budget).unwrap();
+    exact(&efi_pos, 3, Some(3.0));
+    exact(&efi_pos, 4, None);
+    exact(&efi_pos, 5, Some(7.0));
+}

@@ -188,7 +188,7 @@ assert!(prices.is_valid(0));
 assert!(!prices.is_valid(1));
 assert!(prices.is_valid(2) && prices.get_f64(2).is_nan());
 
-// Integer / bool / string columns carry a validity mask instead of a sentinel.
+// Every column dtype uses a validity mask; `from_options` builds one directly.
 let volume = Column::i64_from_options([Some(100), None, Some(300)]); // cell 1 is NA
 assert_eq!(volume.null_count(), 1);
 assert!(!volume.is_valid(1));

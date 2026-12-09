@@ -235,16 +235,18 @@ fn macd_with_signal(
     macd_column(close, fast, slow, Some(signal), histogram, options, budget)
 }
 
-indicator!(mass_index(high, low; n: usize, origin: usize) -> Result<Column>,
-    Footprint::Recursive(n.saturating_add(15)); periods [n], finite [], workspace raw_lines(high.len(), 3));
+pub fn mass_index(
+    high: &Column, low: &Column, n: usize, origin: usize,
+    options: IndicatorOptions, budget: &mut MemoryBudget,
+) -> Result<Column> {
+    IndicatorCodec::new(IndicatorKernel::MassIndex { period: n }, options)?.column(&[high, low], origin, budget)
+}
 pub fn maxindex(
     data: &Column, period: usize, origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     IndicatorCodec::new(IndicatorKernel::ExtremeIndex { period, maximum: true }, options)?.column(&[data], origin, budget)
 }
 indicator!(mfi(high, low, close, volume; period: usize, origin: usize) -> Result<Column>,
-    Footprint::Trailing(period); periods [period], finite [], workspace crate::raw::KernelWorkset::with_scratch::<[f64; 2]>(close.len(), period.min(close.len())));
-indicator!(mfi_complete(high, low, close, volume; period: usize, origin: usize) -> Result<Column>,
     Footprint::Trailing(period); periods [period], finite [], workspace crate::raw::KernelWorkset::with_scratch::<[f64; 2]>(close.len(), period.min(close.len())));
 pub fn mike(
     high: &Column, low: &Column, close: &Column, n: usize, line: MikeLine,

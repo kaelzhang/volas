@@ -219,7 +219,7 @@ impl PyDataFrame {
     /// stays unique (a row labelled like an earlier row raises), the frame unchanged on
     /// an error; unlabelled rows (a ``RangeIndex``) take the next labels.
     ///
-    /// Missing columns are NaN-padded; cached directive columns go stale until
+    /// Missing columns are NA-padded; cached directive columns go stale until
     /// ``fulfill()``. The rows may carry only the frame's data columns (a cached
     /// directive column raises ``ValueError`` — select the data columns first), values
     /// its dtypes hold exactly (a lossy value raises ``TypeError``), and labels of its

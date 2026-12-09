@@ -6,7 +6,8 @@ Datetimes are stored as true `i64` UTC epoch-ns and **never** pushed through an 
 channel. A contemporary epoch-ns value (~1.7×10¹⁸) is far past 2⁵³, where `f64` steps
 in ~256 ns increments — so any timestamp routed through `f64` is quantised and
 corrupted. volas keeps datetime a distinct logical type (so it is never summed,
-averaged, or compared through the float funnel), with `NaT` as its missing value and
+averaged, or compared through the float funnel), with an independent validity
+bitmap (`volas.NA` for missing cells, mapped to `NaT` only at NumPy/pandas boundaries) and
 a per-frame timezone that governs display and matching while storage stays UTC.
 
 Partial-date label slices and standalone year or month keys on a DatetimeIndex
@@ -80,9 +81,10 @@ even) — pandas' result for `s` / `ms` / `us`, while pandas truncates a fractio
 a second-precision offset (`+05:21:10`); a `tzinfo` offset with a sub-second part
 raises rather than being truncated.
 
-`to_datetime` accepts `int32` and `float32` epochs. A datetime `astype` cast
-of one of these columns raises `TypeError`. As in pandas, `to_datetime(format="%f")`
-defaults omitted whole seconds to zero.
+`to_datetime` accepts `int32`, `int64`, `float32` and `float64` epochs. A datetime
+`astype` cast accepts only `int64` epoch columns; `int32`, `float32` and `float64`
+columns raise `TypeError` (use `to_datetime` for float epochs). As in pandas,
+`to_datetime(format="%f")` defaults omitted whole seconds to zero.
 
 Aware timestamps and displayed datetime index labels include their instant's
 UTC offset. Datetime data columns use UTC wall times without a zone suffix in

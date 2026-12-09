@@ -59,6 +59,19 @@ fn extreme_positions_respect_numeric_nan_policy_and_first_ties() {
 }
 
 #[test]
+fn arg_extreme_matches_default_options_on_valid_nan() {
+    let with_nan = Column::f64(vec![2.0, f64::NAN, 3.0]);
+    let with_nan_f32 = Column::f32(vec![2.0, f32::NAN, 3.0]);
+    let masked = Column::f64_with(vec![f64::NAN, 2.0, 3.0], mask(&[false, true, true])).unwrap();
+    assert_eq!(with_nan.arg_extreme(true), None);
+    assert_eq!(with_nan.arg_extreme(false), None);
+    assert_eq!(with_nan_f32.arg_extreme(true), None);
+    assert_eq!(with_nan_f32.arg_extreme(false), None);
+    assert_eq!(masked.arg_extreme(true), Some(2));
+    assert_eq!(masked.arg_extreme(false), Some(1));
+}
+
+#[test]
 fn reductions_distinguish_empty_identity_nan_and_exact_integer_results() {
     let mut budget = MemoryBudget::host_default();
     let defaults = ReductionOptions::default();

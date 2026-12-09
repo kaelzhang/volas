@@ -147,7 +147,7 @@ fn comparison_and_rank_branches_keep_their_row_semantics_at_nonzero_origin() {
         }
         match expression {
             "rank:8" => assert!(full.is_valid(BAD) && full.get_f64(BAD).is_nan()),
-            "increase:1" => assert!(!full.is_valid(BAD)),
+            "increase:1" => assert!(full.is_valid(BAD) && !full.as_bool().unwrap()[BAD]),
             _ => assert!(full.is_valid(BAD)),
         }
     }

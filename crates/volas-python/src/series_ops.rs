@@ -173,9 +173,9 @@ impl PySeries {
     }
 
     /// In-place assignment by boolean mask (`s[mask] = v`) or integer position
-    /// (`s[i] = v`). Follows pandas 3.0 dtype rules: the column dtype is kept when
-    /// the value fits (an integral number stays in an int series), `NaN` upcasts
-    /// an int series to float, and a lossy write (e.g. `2.5` into an int series)
+    /// (`s[i] = v`). Keeps the column dtype: an integral number stays in an int
+    /// series, `volas.NA` / `None` marks the cell missing in-place without changing
+    /// dtype, and a lossy write (e.g. `2.5` or `float('nan')` into an int series)
     /// raises `TypeError`.
     pub(crate) fn __setitem__(slf: &Bound<'_, Self>, key: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyResult<()> {
         // `s[s] = v` / `s[k] = s`: key or value aliases this series, which the write
