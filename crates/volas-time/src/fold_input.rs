@@ -25,21 +25,23 @@ pub(crate) struct FoldLayout {
 }
 
 /// Slice a single row from `frame`, borrowing when `frame.height() == 1`.
-pub(crate) fn single_row_slice(
-    frame: &DataFrame,
+pub(crate) fn single_row_slice<'a>(
+    frame: &'a DataFrame,
     row: usize,
     out_of_bounds: impl FnOnce() -> VolasError,
-) -> Result<Cow<'_, DataFrame>> {
+    budget: &mut MemoryBudget,
+) -> Result<Cow<'a, DataFrame>> {
     if row >= frame.height() {
         return Err(out_of_bounds());
     }
     if frame.height() == 1 {
         Ok(Cow::Borrowed(frame))
     } else {
-        Ok(Cow::Owned(frame.slice_rows(
+        Ok(Cow::Owned(frame.slice_rows_in_budget(
             row,
             row + 1,
             SliceMode::ReadOnly,
+            budget,
         )?))
     }
 }
@@ -57,7 +59,12 @@ impl AdmittedBars<'_, '_> {
     }
 
     pub(crate) fn bar(&self, row: usize) -> Result<AdmittedBar<'_, '_>> {
-        let rows = single_row_slice(self.rows.as_ref(), row, schema_error)?;
+        let rows = single_row_slice(
+            self.rows.as_ref(),
+            row,
+            schema_error,
+            &mut MemoryBudget::host_default(),
+        )?;
         Ok(AdmittedBar {
             rows,
             layout: self.layout,
@@ -160,6 +167,7 @@ impl FoldLayout {
         rows: &'a DataFrame,
         operation: impl Fn(&str) -> CombineOp,
         options: ReductionOptions,
+        budget: &mut MemoryBudget,
     ) -> Result<AdmittedBars<'a, 'p>> {
         let reuse = cache.as_ref().is_some_and(|p| {
             p.options == options
@@ -167,7 +175,7 @@ impl FoldLayout {
                 && Arc::ptr_eq(&p.raw, raw.names_arc())
                 && p.check_schema(raw).is_ok()
         });
-        let rows = raw.admit_data_rows(rows)?;
+        let rows = raw.admit_data_rows_in_budget(rows, budget)?;
         if !reuse {
             *cache = Some(Self::new(raw, operation, options)?);
         }

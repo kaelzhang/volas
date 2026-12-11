@@ -233,8 +233,7 @@ fn iloc_row_axis_labels(sel: &Bound<'_, PyAny>, labels: &Labels<'_>, writing: bo
         return Ok(RowAxis::One(norm_idx(i, height)?));
     }
     if let Some(idxs) = position_list(sel)? {
-        let positions = idxs.into_iter().map(|i| norm_idx(i, height)).collect::<PyResult<_>>()?;
-        return Ok(RowAxis::Rows(RowSel::Positions(positions)));
+        return Ok(RowAxis::Rows(RowSel::Positions(norm_positions(idxs, height, "row positions")?)));
     }
     Err(crate::errors::type_err(
         "iloc row selector must be an int, slice, int list, or boolean mask",
@@ -288,11 +287,7 @@ fn iloc_col_axis(sel: &Bound<'_, PyAny>, df: &DataFrame) -> PyResult<ColumnAxis>
         return Ok(ColumnAxis::One(norm_idx(j, width)?));
     }
     if let Some(idxs) = position_list(sel)? {
-        return Ok(ColumnAxis::Projection(
-            idxs.into_iter()
-                .map(|j| norm_idx(j, width))
-                .collect::<PyResult<_>>()?,
-        ));
+        return Ok(ColumnAxis::Projection(norm_positions(idxs, width, "column positions")?));
     }
     Err(crate::errors::type_err(
         "iloc column selector must be an int, slice, or int list",
@@ -321,21 +316,25 @@ pub(crate) fn period_rows(key: &Bound<'_, PyAny>, labels: &Labels<'_>) -> PyResu
     let Some((lo, hi, _)) = tz.period_of_text(&text, 2).map_err(pyerr)? else {
         return Ok(None);
     };
-    let positions: Vec<usize> = labels
-        .rows
-        .clone()
-        .filter(|&i| {
-            labels
-                .index
-                .label_at(i)
-                .as_i64()
-                .is_some_and(|ns| ns >= lo && ns < hi)
-        })
-        .map(|i| i - labels.rows.start)
-        .collect();
-    if positions.is_empty() {
+    let in_period = |i: usize| {
+        labels
+            .index
+            .label_at(i)
+            .as_i64()
+            .is_some_and(|ns| ns >= lo && ns < hi)
+    };
+    let count = labels.rows.clone().filter(|&i| in_period(i)).count();
+    if count == 0 {
         return Err(crate::errors::key_err(format!("label {text:?} not found")));
     }
+    let mut positions = volas_core::reserve_rows(count, "datetime label positions").map_err(pyerr)?;
+    positions.extend(
+        labels
+            .rows
+            .clone()
+            .filter(|&i| in_period(i))
+            .map(|i| i - labels.rows.start),
+    );
     // contiguous on an increasing index: the selection continues
     Ok(Some(RowSel::Positions(positions)))
 }
@@ -512,6 +511,20 @@ impl CachedScalar {
     }
 }
 
+pub(crate) fn clone_positions(positions: &[usize]) -> PyResult<Vec<usize>> {
+    let mut out = volas_core::reserve_rows(positions.len(), "cell-write positions").map_err(pyerr)?;
+    out.extend_from_slice(positions);
+    Ok(out)
+}
+
+fn norm_positions(idxs: Vec<isize>, len: usize, role: &'static str) -> PyResult<Vec<usize>> {
+    let mut positions = volas_core::reserve_rows(idxs.len(), role).map_err(pyerr)?;
+    for i in idxs {
+        positions.push(norm_idx(i, len)?);
+    }
+    Ok(positions)
+}
+
 impl PyDataFrame {
     /// Resolve every target value before the existing atomic cell-write owner runs.
     fn assign_columns(&mut self, columns: AssignmentColumns, positions: Vec<usize>, value: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -540,7 +553,7 @@ impl PyDataFrame {
         let mut writes = Vec::with_capacity(count);
         for (i, j) in columns.into_iter().enumerate() {
             let values = scalar_cache.get(value, self.inner.frame().columns()[j].dtype())?;
-            let rows = if i + 1 == count { std::mem::take(&mut positions) } else { positions.clone() };
+            let rows = if i + 1 == count { std::mem::take(&mut positions) } else { clone_positions(&positions)? };
             writes.push((j, rows, values));
         }
         self.write_cells(writes)
@@ -892,4 +905,77 @@ pub(crate) fn scalar_label_position<'py>(
         return Err(crate::errors::type_err("at requires a single row label").into());
     }
     labels.locate(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pyo3::exceptions::PyMemoryError;
+
+    #[test]
+    fn assign_columns_returns_memory_error_when_allocator_refuses() {
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let n = 1003usize;
+            let mut df = PyDataFrame::plain(
+                DataFrame::new(
+                    vec!["a".into(), "b".into()],
+                    vec![Column::i64(vec![0; n]), Column::i64(vec![0; n])],
+                    None,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let positions: Vec<usize> = (0..n).collect();
+            let val = 9i64.into_pyobject(py).unwrap().into_any();
+            let (res, fired) = crate::entry_budget::refuse_next_layout(
+                n * std::mem::size_of::<usize>(),
+                std::mem::align_of::<usize>(),
+                || df.assign_columns(AssignmentColumns::Many(vec![0, 1]), positions, &val),
+            );
+            assert!(fired, "expected assign_columns positions clone to hit refusal");
+            assert!(res.unwrap_err().is_instance_of::<PyMemoryError>(py));
+        });
+    }
+
+    #[test]
+    fn period_rows_returns_memory_error_when_allocator_refuses() {
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let n = 1003usize;
+            let base = 1_735_689_600_000_000_000i64; // 2025-01-01T00:00:00Z
+            let ts: Vec<i64> = (0..n as i64).map(|i| base + i * 1_000_000_000).collect();
+            let index = Index::new(None, IndexKind::Datetime(ts.into(), volas_core::Tz::Utc)).unwrap();
+            let labels = Labels::whole(&index);
+            let key = "2025".into_pyobject(py).unwrap().into_any();
+            let (res, fired) = crate::entry_budget::refuse_next_layout(
+                n * std::mem::size_of::<usize>(),
+                std::mem::align_of::<usize>(),
+                || period_rows(&key, &labels),
+            );
+            assert!(fired, "expected period_rows allocation to hit refusal");
+            let Err(err) = res else { panic!("expected MemoryError") };
+            assert!(err.is_instance_of::<PyMemoryError>(py));
+        });
+    }
+
+    #[test]
+    fn iloc_position_list_returns_memory_error_when_allocator_refuses() {
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let n = 5003usize;
+            // Python list exceeds INITIAL_ITEMS (4096) in sequence_with so its buffer
+            // grows 4096 -> 8192; exact n * usize only matches the normalized Vec<usize>.
+            let list = pyo3::types::PyList::new(py, 0..n).unwrap();
+            let index = Index::new(None, IndexKind::Range { start: 0, len: n }).unwrap();
+            let (res, fired) = crate::entry_budget::refuse_next_layout(
+                n * std::mem::size_of::<usize>(),
+                std::mem::align_of::<usize>(),
+                || iloc_row_axis(list.as_any(), &index),
+            );
+            assert!(fired, "expected iloc position list normalization to hit refusal");
+            let Err(err) = res else { panic!("expected MemoryError") };
+            assert!(err.is_instance_of::<PyMemoryError>(py));
+        });
+    }
 }

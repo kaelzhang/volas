@@ -824,11 +824,12 @@ impl LiveFrame {
         let lead_range = (lead.to - take)..lead.to;
         let out_rows = target.frame.height().checked_add(take).ok_or_else(|| VolasError::Overflow("lead rows".into()))?;
         WindowState::admit_origin(origin, out_rows, false)?;
-        let source = self.source_for_selection(&self.computed, origin, out_rows, 0, budget)?;
+        let mut scope = budget.scope();
+        let source = self.source_for_selection(&self.computed, origin, out_rows, 0, &mut scope)?;
         let mut mat = MaterializationPlan::new("lead history bytes", out_rows);
         let width = target.frame.width();
         let plan_size = size_of::<(JoinSegmentPlan, PlanSlot)>() as u128;
-        budget.check_transient(width, width as u128 * plan_size, "lead join plans")?;
+        scope.check_transient(width, width as u128 * plan_size, "lead join plans")?;
         let mut planned: Vec<(JoinSegmentPlan, PlanSlot)> = volas_core::reserve_rows(width, "lead join plans")?;
         let planning_bytes = planned.capacity() as u128 * plan_size;
         let planning_slot = mat.push(
@@ -852,7 +853,7 @@ impl LiveFrame {
             );
             planned.push((join_plan, slot));
         }
-        let mut admitted = mat.admit(budget)?;
+        let mut admitted = mat.admit(&mut scope)?;
         admitted.claim_external(planning_slot, planning_bytes);
         let mut columns = volas_core::reserve_rows(width, "lead frame columns")?;
         admitted.claim_external(metadata_slot, metadata_bytes);
@@ -866,6 +867,7 @@ impl LiveFrame {
         }
         admitted.finish();
         let frame = target.frame.same_schema(columns, Index::positional(out_rows)?)?;
+        scope.commit();
         Ok(LiveFrame {
             frame,
             computed: SeededHashMap::default(),

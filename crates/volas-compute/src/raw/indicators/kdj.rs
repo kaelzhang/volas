@@ -44,7 +44,8 @@ pub fn kdj_k(
 ) -> Vec<f64> {
     if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
     let rsv = kdj_rsv(high, low, close, period_rsv);
-    kernels::ewma_with_init(&rsv, period_k, init)
+    let ws = crate::raw::codec_test_support::workspace();
+    kernels::ewma_with_init_in(&rsv, period_k, init, &ws, 0).expect("kdj_k ewma allocation")
 }
 
 /// KDJ %D line.
@@ -60,8 +61,9 @@ pub fn kdj_d(
 ) -> Vec<f64> {
     if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
     let rsv = kdj_rsv(high, low, close, period_rsv);
-    let k = kernels::ewma_with_init(&rsv, period_k, init);
-    kernels::ewma_with_init(&k, period_d, init)
+    let ws = crate::raw::codec_test_support::workspace();
+    let k = kernels::ewma_with_init_in(&rsv, period_k, init, &ws, 0).expect("kdj_d ewma allocation");
+    kernels::ewma_with_init_in(&k, period_d, init, &ws, 0).expect("kdj_d ewma allocation")
 }
 
 /// KDJ %J line (`3K - 2D`).
@@ -77,8 +79,9 @@ pub fn kdj_j(
 ) -> Vec<f64> {
     if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
     let rsv = kdj_rsv(high, low, close, period_rsv);
-    let k = kernels::ewma_with_init(&rsv, period_k, init);
-    let d = kernels::ewma_with_init(&k, period_d, init);
+    let ws = crate::raw::codec_test_support::workspace();
+    let k = kernels::ewma_with_init_in(&rsv, period_k, init, &ws, 0).expect("kdj_j ewma allocation");
+    let d = kernels::ewma_with_init_in(&k, period_d, init, &ws, 0).expect("kdj_j ewma allocation");
     let mut out = k;
     for (k, d) in out.iter_mut().zip(d) { *k = kdj_j_value(*k, d); }
     out

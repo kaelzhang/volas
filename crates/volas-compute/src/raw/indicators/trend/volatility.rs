@@ -16,8 +16,7 @@ pub fn tr(high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
 /// Batch TR with a remembered fact, or admission folded into its existing reads.
 #[cfg(test)]
 pub fn tr_with(high: &[f64], low: &[f64], close: &[f64], complete: bool) -> Vec<f64> {
-    if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
-    missing::map_terms(high.len(), 1, complete, |i| [high[i], low[i], close[i - 1]], |_, inputs| tr_value(inputs))
+    tr_with_workspace(high, low, close, complete, None, 0).expect("tr allocation")
 }
 
 /// Fallible workspace-admitted version of [`tr_with`].

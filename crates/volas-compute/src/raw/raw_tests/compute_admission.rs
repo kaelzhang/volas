@@ -22,7 +22,8 @@ fn cascade_seeds_at_its_first_complete_row() {
     let second = kernels::ema_seeded(&first, 3);
     let mut expected = vec![f64::NAN];
     expected.extend(second);
-    assert_eq!(bits(&kernels::ema_cascade::<2>(&data, 3)), bits(&expected));
+    let ws = crate::raw::codec_test_support::workspace();
+    assert_eq!(bits(&kernels::ema_cascade_in::<2>(&data, 3, &ws, 0).unwrap()), bits(&expected));
     assert!(kernels::ema_cascade_final::<2>(&data[..5], 3).is_none());
     assert_eq!(
         kernels::ema_cascade_final::<2>(&data[..6], 3),

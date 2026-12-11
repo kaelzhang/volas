@@ -6,16 +6,9 @@ use super::ma::{wma_initial, wma_row, Smoothed, SmoothingCodec, WMA_STATE};
 use crate::guard::{ring_push, state_after, Order, Slide};
 use crate::raw::kernels;
 
-mod bank;
-mod chained;
-mod finite_ppo;
 mod ppo;
 mod snapshots;
-mod wide_mean;
-#[cfg(test)]
-pub use finite_ppo::finite_ppo_in_place;
 pub use ppo::RecursivePpo;
-pub use wide_mean::FiniteMeanRecovery;
 
 /// A moving average of any TA-Lib MA type (0 through 8) as a resumable stage over any series, for the commands composed of them
 /// (`ma`, `apo`, `ppo`, `macdext`, `bias`, `dma`, `mavp`, the stochastics). Its step is
@@ -437,35 +430,6 @@ impl MaStage {
         }
     }
 
-    /// Evaluate a finite stage's current window average in `Wide` precision from its unit-scale
-    /// `ring` and the `2^shift`-lowered values stored in `wide_ring` for slots where `ring` holds `±inf`.
-    #[doc(hidden)]
-    #[cold]
-    #[inline(never)]
-    pub fn wide_finite_mean_in(
-        &self,
-        ring: &[f64],
-        wide_ring: &[f64],
-        shift: i32,
-        workspace: Option<volas_core::materialization::AdmittedWorkspace>,
-        resident: u128,
-    ) -> volas_core::Result<Option<volas_numeric::wide::Wide>> {
-        if ring.len() != self.period || wide_ring.len() != self.period {
-            return Ok(None);
-        }
-        let Some(mut recovery) = FiniteMeanRecovery::try_new_in(*self, workspace, resident)? else {
-            return Ok(None);
-        };
-        let mut value = None;
-        for (&plain, &wide) in ring.iter().zip(wide_ring) {
-            if plain.is_nan() || (plain.is_infinite() && (!wide.is_finite() || wide == 0.0)) {
-                return Ok(None);
-            }
-            value = recovery.try_push(plain, wide, shift)?;
-        }
-        Ok(value)
-    }
-
     /// Whether every price-valued word in an admitted recursive stage's state lies strictly
     /// below `limit`, so it can safely return to unit scale.
     #[doc(hidden)]
@@ -493,45 +457,6 @@ impl MaStage {
                 .all(|(i, w)| (i == 2 && w.is_nan()) || w.abs() < limit),
             _ => state[1..].iter().all(|w| w.abs() < limit),
         }
-    }
-
-    /// Shift every price-valued word in a recursive stage's state by `2^shift`, keeping counts,
-    /// positions, and dimensionless filter parameters unchanged.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn scale_chained_state(&self, state: &[f64], shift: i32) -> Option<Vec<f64>> {
-        let MaKind::Recursive(kind) = self.kind else { return None; };
-        if !self.admits_chained(state) {
-            return None;
-        }
-        let mut out = state.to_vec();
-        let desired = volas_numeric::scale::ScalePower::from_exponent(i64::from(shift));
-        let scale = |slice: &mut [f64]| {
-            volas_numeric::scale::rescale_slice(slice, volas_numeric::scale::ScalePower::PLAIN, desired);
-        };
-        let own = self.state_len();
-        match kind {
-            RecursiveKind::Mama => {
-                let seed = RecursiveKind::Mama.seed_len(self.period);
-                let seen = RecursiveKind::Mama.seen(self.period, out[0])?;
-                let end = 1 + crate::raw::indicators::MAMA_STATE_LEN;
-                if seen == seed {
-                    crate::raw::indicators::hilbert::mama_scale_state(&mut out[1..end], shift)?;
-                }
-                scale(&mut out[end..own]);
-            }
-            RecursiveKind::Kama => {
-                let sum = volas_numeric::exact::Csum::from_state(&state[2..4])?;
-                out[1] = volas_numeric::ieee::shift(out[1], shift);
-                out[2..4].copy_from_slice(&sum.scaled(shift).state());
-                scale(&mut out[4..own]);
-            }
-            RecursiveKind::Ema => {
-                self.rebase_ema(&mut out[..own], volas_numeric::scale::ScalePower::PLAIN, desired)?;
-            }
-            _ => scale(&mut out[1..own]),
-        }
-        Some(out)
     }
 
     /// One row of the average of a series produced one row at a time — `newest` is its
@@ -959,7 +884,7 @@ mod leading_missing_tests {
 
 #[cfg(test)]
 mod boundary_tests {
-    use super::{MaStage, RecursiveKind, StepRows};
+    use super::{RecursiveKind, StepRows};
 
     #[test]
     fn a_recursive_seed_without_enough_values_leaves_the_kernel_untouched() {
@@ -974,13 +899,5 @@ mod boundary_tests {
         let rows = StepRows::Contiguous(&[1.0, 2.0, 3.0]);
         assert_eq!(RecursiveKind::Ema.advance(2, 2, &[2.0], rows, &mut next), None);
         assert_eq!(next, [7.0, 8.0]);
-    }
-
-    #[test]
-    fn scaling_rejects_a_truncated_recursive_stage() {
-        let stage = MaStage::ema(2);
-        let initial = stage.initial(2, 0).unwrap();
-        assert!(stage.admits_chained(&initial));
-        assert!(stage.scale_chained_state(&initial[..initial.len() - 1], 1).is_none());
     }
 }

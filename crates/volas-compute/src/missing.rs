@@ -16,7 +16,7 @@ pub(crate) fn any_nan(values: &[f64]) -> bool { volas_core::missing::any_nan(val
 mod pointwise;
 #[cfg(test)]
 pub(crate) use pointwise::repair_slots;
-pub(crate) use pointwise::{map_terms, map_terms_in, Finiteness};
+pub(crate) use pointwise::{map_terms_in, Finiteness};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KernelRow {

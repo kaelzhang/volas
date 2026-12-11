@@ -60,10 +60,10 @@ impl Iterator for KeptRows<'_> {
 impl ExactSizeIterator for KeptRows<'_> {}
 
 /// The cells of `rows`, each mapped by `cell`, in one exactly sized vector.
-fn kept<T: Copy, U>(values: &[T], rows: KeptRows<'_>, cell: impl Fn(T) -> U) -> Vec<U> {
-    let mut out = Vec::with_capacity(rows.len());
+fn kept<T: Copy, U>(values: &[T], rows: KeptRows<'_>, cell: impl Fn(T) -> U) -> PyResult<Vec<U>> {
+    let mut out = volas_core::reserve_rows(rows.len(), "NumPy export values").map_err(crate::pyerr)?;
     out.extend(rows.map(|row| cell(values[row])));
-    out
+    Ok(out)
 }
 
 /// The cells a route converts, built directly in the source representation
@@ -81,18 +81,18 @@ fn column_values<'py>(
     let mut rows = KeptRows::new(col, route);
     let n = route.kept;
     match col.view() {
-        ColumnView::F64(v, _) => build.values(py, || Ok(kept(v, rows, |x| x)), n),
-        ColumnView::F32(v, _) => build.values(py, || Ok(kept(v, rows, |x| x)), n),
-        ColumnView::I64(v, _) => build.values(py, || Ok(kept(v, rows, |x| x)), n),
-        ColumnView::I32(v, _) => build.values(py, || Ok(kept(v, rows, |x| x)), n),
-        ColumnView::Bool(v, _) => build.values(py, || Ok(kept(v, rows, |x| x)), n),
+        ColumnView::F64(v, _) => build.values(py, || kept(v, rows, |x| x), n),
+        ColumnView::F32(v, _) => build.values(py, || kept(v, rows, |x| x), n),
+        ColumnView::I64(v, _) => build.values(py, || kept(v, rows, |x| x), n),
+        ColumnView::I32(v, _) => build.values(py, || kept(v, rows, |x| x), n),
+        ColumnView::Bool(v, _) => build.values(py, || kept(v, rows, |x| x), n),
         // Text converts from its Python objects, each kept cell boxed
         // straight into a NumPy-owned object array.
         ColumnView::Str(..) => build.object_array(py, n, move |_| {
             let row = rows.next().expect("text export row count");
             scalar_to_py(py, col, row)
         }),
-        ColumnView::Datetime(v, _) => build.values(py, || Ok(kept(v, rows, Instant::from)), n),
+        ColumnView::Datetime(v, _) => build.values(py, || kept(v, rows, Instant::from), n),
     }
 }
 
@@ -575,4 +575,34 @@ fn converted_to_numpy<'py>(
         }
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pyo3::exceptions::PyMemoryError;
+
+    #[test]
+    fn explicit_export_kept_returns_memory_error_when_allocator_refuses() {
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let np = py.import("numpy").unwrap();
+            let n = 1003usize;
+            let col = Column::i64((0..n as i64).collect());
+            let target = np.getattr("dtype").unwrap().call1(("float16",)).unwrap();
+
+            let (res, fired) = crate::entry_budget::refuse_next_layout(
+                n * std::mem::size_of::<i64>(),
+                std::mem::align_of::<i64>(),
+                || column_to_numpy_with(py, &col, None, Some(&target), None),
+            );
+            assert!(fired, "expected kept() buffer allocation to hit refusal");
+            assert!(res.unwrap_err().is_instance_of::<PyMemoryError>(py));
+
+            // Normal explicit export succeeds with exact values.
+            let small = Column::i64(vec![1, 2, 3]);
+            let out = column_to_numpy_with(py, &small, None, Some(&target), None).unwrap();
+            assert_eq!(out.call_method0("tolist").unwrap().extract::<Vec<f64>>().unwrap(), vec![1.0, 2.0, 3.0]);
+        });
+    }
 }

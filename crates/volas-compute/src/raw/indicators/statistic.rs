@@ -677,13 +677,6 @@ pub fn var(data: &[f64], period: usize, origin: usize) -> Vec<f64> {
     var_pass(data, period, origin, &mut ())
 }
 
-/// Rolling standard deviation: `nbdev · sqrt(variance)` over `period` (TA-Lib STDDEV),
-/// the variance of [`rolling_var`]; a flat window (zero variance) yields 0. Lookback
-/// period-1.
-pub fn stddev(data: &[f64], period: usize, nbdev: f64, origin: usize) -> Vec<f64> {
-    stddev_pass(data, period, nbdev, origin, &mut ())
-}
-
 // ---------------------------------------------------------------------------
 // Statistic — two-series relationships
 // ---------------------------------------------------------------------------

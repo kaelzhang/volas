@@ -450,15 +450,20 @@ impl PyDataFrame {
         let mut has_rows = false;
         let writes: Vec<CellWrite> = writes
             .into_iter()
-            .map(|(col, rows, values)| {
+            .map(|(col, mut rows, values)| {
                 if !rows.is_empty() {
                     has_rows = true;
                     let name = self.inner.frame().names()[col].as_str();
                     if self.inner.is_computed(name) {
                         introduced.push(name);
                     }
+                    if start != 0 {
+                        for r in &mut rows {
+                            *r += start;
+                        }
+                    }
                 }
-                CellWrite { col, rows: rows.into_iter().map(|r| r + start).collect(), values }
+                CellWrite { col, rows, values }
             })
             .collect();
         self.admit_assignment(&introduced, false)?;
@@ -522,13 +527,17 @@ impl PyDataFrame {
             volas_core::admit_bytes(width, pos_bytes, "cell-write positions")
                 .map_err(pyerr)?;
             let mut scalar_cache = crate::frame_index::CachedScalar::new();
-            self.inner
-                .frame()
-                .columns()
-                .iter()
-                .enumerate()
-                .map(|(j, c)| Ok((j, rows.clone(), scalar_cache.get(value, c.dtype())?)))
-                .collect::<PyResult<Vec<_>>>()?
+            let mut writes = Vec::with_capacity(width);
+            for (j, c) in self.inner.frame().columns().iter().enumerate() {
+                let values = scalar_cache.get(value, c.dtype())?;
+                let target = if j + 1 == width {
+                    std::mem::take(&mut rows)
+                } else {
+                    crate::frame_index::clone_positions(&rows)?
+                };
+                writes.push((j, target, values));
+            }
+            writes
         };
         self.write_cells(writes)
     }
@@ -594,8 +603,10 @@ impl PyDataFrame {
             let ColumnView::Bool(vals, _) = cond_col.view() else {
                 unreachable!("validated boolean frame above"); // LCOV_EXCL_LINE
             };
-            let rows: Vec<usize> = vals.iter().enumerate().filter_map(|(i, &m)| m.then_some(i)).collect();
-            if !rows.is_empty() {
+            let col_true = vals.iter().filter(|&&m| m).count();
+            if col_true > 0 {
+                let mut rows = volas_core::reserve_rows(col_true, "cell-write positions").map_err(pyerr)?;
+                rows.extend(vals.iter().enumerate().filter_map(|(i, &m)| m.then_some(i)));
                 writes.push((j, rows, scalar_cache.get(value, col.dtype())?));
             }
         }
@@ -713,5 +724,68 @@ impl PyDataFrame {
             None => DataFrame::from_columns(names, cols, 1),
         }
         .map_err(pyerr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pyo3::exceptions::PyMemoryError;
+
+    #[test]
+    fn assign_cell_mask_returns_memory_error_when_allocator_refuses() {
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let n = 1003usize;
+            let mut df = PyDataFrame::plain(
+                DataFrame::new(vec!["a".into()], vec![Column::i64(vec![0; n])], None).unwrap(),
+            )
+            .unwrap();
+            let cond = PyDataFrame::plain(
+                DataFrame::new(vec!["a".into()], vec![Column::bool(vec![true; n])], None).unwrap(),
+            )
+            .unwrap();
+            let val = 7i64.into_pyobject(py).unwrap().into_any();
+
+            let (res, fired) = crate::entry_budget::refuse_next_layout(
+                n * std::mem::size_of::<usize>(),
+                std::mem::align_of::<usize>(),
+                || df.assign_cell_mask(&cond, &val),
+            );
+            assert!(fired, "expected assign_cell_mask positions allocation to hit refusal");
+            assert!(res.unwrap_err().is_instance_of::<PyMemoryError>(py));
+        });
+    }
+
+    #[test]
+    fn assign_row_mask_single_column_avoids_redundant_positions_clone() {
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let n = 4096usize;
+            let mut df_base = PyDataFrame::plain(
+                DataFrame::new(vec!["a".into()], vec![Column::i64(vec![0; n])], None).unwrap(),
+            )
+            .unwrap();
+            let base_rows: Vec<usize> = (0..n).collect();
+            let (_, _, write_bytes) = crate::entry_budget::measure(|| {
+                df_base.write_cells(vec![(0, base_rows, Column::i64(vec![5]))]).unwrap();
+            });
+
+            let mut df = PyDataFrame::plain(
+                DataFrame::new(vec!["a".into()], vec![Column::i64(vec![0; n])], None).unwrap(),
+            )
+            .unwrap();
+            let mask = vec![true; n];
+            let val = 5i64.into_pyobject(py).unwrap().into_any();
+            let (res, _, mask_bytes) = crate::entry_budget::measure(|| df.assign_row_mask(&mask, &val));
+            res.unwrap();
+            // Only the single positions vector (n * usize) should be added over write_cells;
+            // no second redundant clone of positions.
+            let extra = mask_bytes.saturating_sub(write_bytes);
+            assert!(
+                extra < 2 * n * std::mem::size_of::<usize>(),
+                "assign_row_mask allocated redundant copy: mask_bytes={mask_bytes}, write_bytes={write_bytes}, extra={extra}"
+            );
+        });
     }
 }

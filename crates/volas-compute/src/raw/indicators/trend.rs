@@ -15,8 +15,6 @@ pub(crate) use finite_linear::{
 pub(crate) use finite_linear::{mixed_average_difference, wide_window_sum};
 mod generic;
 mod stage;
-#[cfg(test)]
-pub use stage::{finite_ppo_in_place, FiniteMeanRecovery};
 pub use stage::{MaStage, RecursivePpo};
 mod kama;
 mod ma;

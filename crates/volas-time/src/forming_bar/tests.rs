@@ -871,3 +871,80 @@ fn fold_batch_rejects_tz_awareness_mismatch_including_empty_batch() {
     assert_eq!(out.height(), 0);
     assert!(!replaces);
 }
+
+#[test]
+fn from_bars_releases_row_positions_and_rolls_back_on_failure() {
+    use crate::{Agg, AggSpec, TimeFrame};
+    use volas_core::{Column, Index, IndexKind, Tz};
+
+    let make_bars = |n: usize| {
+        let idx = Index::new(None, IndexKind::Datetime((0..n as i64).collect::<Vec<_>>().into(), Tz::Utc)).unwrap();
+        DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.0; n])], Some(idx)).unwrap()
+    };
+    let spec = AggSpec::new(Agg::Sum, []);
+
+    // Failure rollback: 850B fits 100 * 8B row_positions, but not RunningAggregatePlan.
+    let mut tight = MemoryBudget::with_cap(Some(850));
+    let err = FormingBar::from_bars(make_bars(100), TimeFrame::Min1, spec.clone(), &mut tight)
+        .err().expect("from_bars must fail under tight budget");
+    assert!(matches!(err, VolasError::Memory(_)), "expected Memory, got {err}");
+    assert_eq!(tight.committed(), 0, "failed from_bars must roll back row_positions");
+
+    // Success non-leak: persistent committed bytes for Sum(f64) must not include 8 * rows positions.
+    let mut b10 = MemoryBudget::host_default();
+    let _ = FormingBar::from_bars(make_bars(10), TimeFrame::Min1, spec.clone(), &mut b10).unwrap();
+    let mut b1000 = MemoryBudget::host_default();
+    let _ = FormingBar::from_bars(make_bars(1000), TimeFrame::Min1, spec, &mut b1000).unwrap();
+    assert_eq!(b1000.committed(), b10.committed(), "transient row_positions must not remain in committed()");
+}
+
+#[test]
+fn fold_bar_rollover_and_projected_enforce_caller_budget_on_admit_and_slice() {
+    use crate::{Agg, AggSpec, TimeFrame};
+    use volas_core::{Column, Index, IndexKind, Tz};
+
+    const SEC: i64 = 1_000_000_000;
+    let width = 500;
+    let names: Vec<String> = (0..width).map(|i| format!("c{i}")).collect();
+    let dt = |ts: Vec<i64>| Some(Index::new(None, IndexKind::Datetime(ts.into(), Tz::Utc)).unwrap());
+    let wide_i64 = |ts: i64| DataFrame::new(names.clone(), (0..width).map(|_| Column::i64(vec![2])).collect(), dt(vec![ts])).unwrap();
+    let open_df = DataFrame::new(names.clone(), (0..width).map(|_| Column::f64(vec![1.0])).collect(), dt(vec![0])).unwrap();
+    let spec = AggSpec::new(Agg::Sum, []);
+    let mut fb = FormingBar::from_bars(open_df, TimeFrame::Min1, spec.clone(), &mut MemoryBudget::host_default()).unwrap();
+
+    // Earlier-period timestamp: bypassing budget in admit_cached would return Value instead of Memory.
+    let mut tiny = MemoryBudget::with_cap(Some(512));
+    let err = fb.fold_bar(&wide_i64(-SEC), 0, &mut tiny).unwrap_err();
+    assert!(matches!(err, VolasError::Memory(_)), "fold_bar must enforce budget on admit_cached, got {err}");
+    assert_eq!(tiny.committed(), 0);
+
+    // Same-period timestamp on rollover: bypassing budget in admit_cached would return Value.
+    let wide_same = wide_i64(0);
+    let mut tiny = MemoryBudget::with_cap(Some(512));
+    let err = fb.rollover(&wide_same, 0, &mut tiny).unwrap_err();
+    assert!(matches!(err, VolasError::Memory(_)), "rollover must enforce budget on admit_cached, got {err}");
+    assert_eq!(tiny.committed(), 0);
+
+    // EmptySeed start_first_bar path must also enforce budget on admit_cached.
+    let empty_seed = DataFrame::new(names.clone(), (0..width).map(|_| Column::f64(vec![])).collect(), dt(vec![])).unwrap();
+    let mut seeded = FormingBar::from_cumulated(TimeFrame::Min1, spec, None, Some(empty_seed)).unwrap();
+    let mut tiny = MemoryBudget::with_cap(Some(512));
+    let err = seeded.fold_bar(&wide_same, 0, &mut tiny).unwrap_err();
+    assert!(matches!(err, VolasError::Memory(_)), "start_first_bar must enforce budget on admit_cached, got {err}");
+    assert_eq!(tiny.committed(), 0);
+
+    // Multi-row slice with large string cell & earlier period timestamp:
+    // bypassing budget in single_row_slice would return Value instead of Memory.
+    let str_open = DataFrame::new(vec!["s".into()], vec![Column::str(vec!["a".into()])], dt(vec![0])).unwrap();
+    let mut str_fb = FormingBar::from_bars(str_open, TimeFrame::Min1, AggSpec::new(Agg::Last, []), &mut MemoryBudget::host_default()).unwrap();
+    let multi = DataFrame::new(vec!["s".into()], vec![Column::str(vec!["a".into(), "x".repeat(4096)])], dt(vec![-2 * SEC, -SEC])).unwrap();
+    let mut tiny = MemoryBudget::with_cap(Some(512));
+    let err = str_fb.fold_bar(&multi, 1, &mut tiny).unwrap_err();
+    assert!(matches!(err, VolasError::Memory(_)), "fold_bar must enforce budget on single_row_slice, got {err}");
+    assert_eq!(tiny.committed(), 0);
+
+    let mut tiny = MemoryBudget::with_cap(Some(512));
+    let err = str_fb.projected(&multi, &mut tiny).err().expect("projected must enforce budget on slice_rows");
+    assert!(matches!(err, VolasError::Memory(_)), "projected must enforce budget on slice_rows, got {err}");
+    assert_eq!(tiny.committed(), 0);
+}

@@ -126,6 +126,34 @@ fn checkpoint_for_retention(
     )
 }
 
+pub(crate) fn stage_checkpoint_for_retention_in(
+    frame: &LiveFrame,
+    name: &str,
+    at: usize,
+    keep_from: usize,
+    budget: &mut volas_core::MemoryBudget,
+) -> volas_core::Result<Option<(Checkpoint, Vec<Checkpoint>)>> {
+    let Some(history) = History::for_column(frame, name) else { return Ok(None); };
+    let mut scope = budget.scope();
+    let rows = history.rows_with_lead_in(&mut scope)?;
+    if let Some(pending) = frame.computed_pending_checkpoint(name, at) {
+        let input = Frame::from(rows.as_ref()).with_proof(frame).with_options(history.options);
+        if history::applicable(input, history.node, history.since, pending)? {
+            let point = history::clone_checkpoint_in(input, pending, &mut scope)?;
+            let retained = history::retain_checkpoint_in(input, history.node, point, keep_from, &mut scope)?;
+            return Ok(Some((retained, Vec::new())));
+        }
+    }
+    let Some(ready) = history.over_rows(rows) else { return Ok(None); };
+    let Some((point, anchors)) = ready.stage_at_in_budget(Frame::from(ready.rows.as_ref()), at, &mut scope)? else { return Ok(None); };
+    let history = &ready.history;
+    let input = Frame::from(ready.rows.as_ref()).with_proof(frame).with_options(history.options);
+    let anchor_bytes = anchors.iter().map(history::checkpoint_bytes).sum::<u128>()
+        + anchors.capacity() as u128 * size_of::<Checkpoint>() as u128;
+    let point = history::retain_checkpoint_in(input.with_resident(anchor_bytes), history.node, point, keep_from, &mut scope)?;
+    Ok(Some((point, anchors)))
+}
+
 pub(crate) fn checkpoint_for_retention_in(
     frame: &LiveFrame,
     name: &str,
@@ -133,25 +161,8 @@ pub(crate) fn checkpoint_for_retention_in(
     keep_from: usize,
     budget: &mut volas_core::MemoryBudget,
 ) -> volas_core::Result<Option<Checkpoint>> {
-    let Some(history) = History::for_column(frame, name) else { return Ok(None); };
-    let (point, anchors) = {
-        let mut scope = budget.scope();
-        let rows = history.rows_with_lead_in(&mut scope)?;
-        if let Some(pending) = frame.computed_pending_checkpoint(name, at) {
-            let input = Frame::from(rows.as_ref()).with_proof(frame).with_options(history.options);
-            if history::applicable(input, history.node, history.since, pending)? {
-                let point = history::clone_checkpoint_in(input, pending, &mut scope)?;
-                return history::retain_checkpoint_in(input, history.node, point, keep_from, &mut scope).map(Some);
-            }
-        }
-        let Some(ready) = history.over_rows(rows) else { return Ok(None); };
-        let Some((point, anchors)) = ready.stage_at_in_budget(Frame::from(ready.rows.as_ref()), at, &mut scope)? else { return Ok(None); };
-        let history = &ready.history;
-        let input = Frame::from(ready.rows.as_ref()).with_proof(frame).with_options(history.options);
-        let anchor_bytes = anchors.iter().map(history::checkpoint_bytes).sum::<u128>()
-            + anchors.capacity() as u128 * size_of::<Checkpoint>() as u128;
-        let point = history::retain_checkpoint_in(input.with_resident(anchor_bytes), history.node, point, keep_from, &mut scope)?;
-        (point, anchors)
+    let Some((point, anchors)) = stage_checkpoint_for_retention_in(frame, name, at, keep_from, budget)? else {
+        return Ok(None);
     };
     frame.keep_computed_anchors_in(name, anchors, budget)?;
     Ok(Some(point))

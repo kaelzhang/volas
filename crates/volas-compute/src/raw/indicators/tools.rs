@@ -39,9 +39,10 @@ pub fn change(data: &[f64], period: usize) -> Vec<f64> {
         return vec![f64::NAN; data.len()];
     };
     let reads = |i| [data[i], data[i - shift]];
-    let mut result = missing::map_terms(data.len(), shift, false, reads, |_, [current, prior]| {
+    let mut result = missing::map_terms_in(data.len(), shift, false, None, 0, reads, |_, [current, prior]| {
         std::hint::select_unpredictable(prior == 0.0, f64::NAN, relative_change_rounded(current, prior) + 0.0)
-    });
+    })
+    .expect("change allocation");
     if volas_core::missing::any_nonfinite(&result[shift..]) {
         volas_numeric::algebra::settle(&mut result, shift, |i| {
             let [current, prior] = reads(i);

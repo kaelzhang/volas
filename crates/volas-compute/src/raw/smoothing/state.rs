@@ -651,10 +651,6 @@ impl Smoothed {
         words.extend(snapshot);
     }
 
-    pub(crate) fn plain_snapshot(snapshot: &[f64]) -> bool {
-        snapshot.get(1..) == Some([0.0, SCALE_WORD].as_slice())
-    }
-
     pub(crate) fn write_snapshot(self, words: &mut [f64]) -> bool {
         if words.len() != SmoothingCodec::WORDS {
             return false;

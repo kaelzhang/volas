@@ -11,7 +11,7 @@ fn dispersion_threshold_crossings_keep_linear_work_and_step_bits() {
     let data: Vec<_> = (0..N)
         .map(|i| shift(1.0, (500 + 300 * i / (W - 1) + i % 2) as i32))
         .collect();
-    let (batch, used) = measure_work(48 * N, || ind::stddev(&data, W, 1.0, 0));
+    let (batch, used) = measure_work(48 * N, || ind::stddev_pass(&data, W, 1.0, 0, &mut ()));
     assert!(used >= W);
     for (row, value) in batch.iter().enumerate().skip(W - 1) {
         let anchor = data[row / W * W];
@@ -131,17 +131,6 @@ fn beta_sparse_recovery_keeps_linear_work() {
             }
         });
     }
-}
-
-#[test]
-fn trima_overflow_recovery_reads_each_window_row_once() {
-    use ind::MaStage;
-    const W: usize = 48;
-    let stage = MaStage::new(W, 5).unwrap();
-    let ring = [f64::INFINITY; W];
-    let overflowed = [2.0; W];
-    let (value, _) = measure_work(4 * W, || stage.wide_finite_mean_in(&ring, &overflowed, 1023, None, 0).unwrap());
-    assert_eq!(value.unwrap().at(1023), 2.0);
 }
 
 #[test]

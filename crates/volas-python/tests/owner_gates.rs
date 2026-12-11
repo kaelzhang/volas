@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 #[path = "../../test-support/prod_source.rs"]
 mod prod_source;
 
-use prod_source::{collect_rs_files, is_test_file, prod_source, tokenize_rust, Token};
+use prod_source::{
+    check_duplicate_policy_or_clock_tables, collect_rs_files, is_test_file, prod_source,
+    tokenize_rust, Token,
+};
 
 fn python_src_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
@@ -357,30 +360,14 @@ fn static_gate_nan_policy_clock_and_keep_single_owners() {
     let mut offenders = Vec::new();
     for path in prod_python_files() {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let text = prod_source(&fs::read_to_string(&path).expect("read"));
+        let raw_text = fs::read_to_string(&path).expect("read");
+        offenders.extend(check_duplicate_policy_or_clock_tables(name, &raw_text));
+        let text = prod_source(&raw_text);
         for (idx, line) in text.lines().enumerate() {
             let lineno = idx + 1;
-            if line.contains("\"propagate\" =>") {
-                offenders.push(format!(
-                    "{name}:{lineno}: duplicate NanPolicy::parse table: {}",
-                    line.trim()
-                ));
-            }
             if line.contains("Clock::Observations => \"observations\"") {
                 offenders.push(format!(
                     "{name}:{lineno}: duplicate Clock::state_name table: {}",
-                    line.trim()
-                ));
-            }
-            if line.contains("NanPolicy::Propagate => 0") {
-                offenders.push(format!(
-                    "{name}:{lineno}: duplicate NanPolicy::code table: {}",
-                    line.trim()
-                ));
-            }
-            if line.contains("Clock::Observations => 0") {
-                offenders.push(format!(
-                    "{name}:{lineno}: duplicate Clock::code table: {}",
                     line.trim()
                 ));
             }

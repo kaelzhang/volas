@@ -302,10 +302,6 @@ fn recursive_ppo_handles_overshooting_mas_above_f64_max() {
     let mut next0 = vec![0.0; st0.len()];
     let v0 = ppo0.step(1.75e308, 10, &st0, &mut next0).unwrap();
     assert_eq!(v0, 0.0, "overshooting fast with zero slow DEMA");
-    assert!(raw::MaStage::new(3, 0).unwrap().scale_chained_state(&[], -10).is_none());
-    let mama_stage = raw::MaStage::new(2, 7).unwrap();
-    let mama_unseeded = mama_stage.chained_initial(40, 0).unwrap();
-    assert!(mama_stage.scale_chained_state(&mama_unseeded, -10).is_some());
 }
 
 // --- Small-magnitude rounding/underflow & TTM Squeeze ---
@@ -494,16 +490,6 @@ fn zero_period_and_stoch_step_are_rejected() {
     assert!(raw::stoch_step(&data, &data, &data, 0, &[(2, 0)], 2, &[0.0; 4], &mut next[..4]).is_none());
     assert!(raw::stoch_step_complete(&data, &data, &data, 0, &[(2, 0)], 2, &[0.0; 4], &mut next[..4]).is_none());
     assert!(raw::stoch_step(&data, &data, &data, 2, &[(0, 1), (2, 0)], 2, &[0.0; 10], &mut next).is_none());
-}
-
-#[test]
-fn advance_periods_mama_rejects_missing_data() {
-    let stage = raw::MaStage::new(2, 7).unwrap();
-    let mut data = vec![10.0; 40];
-    data[5] = f64::NAN;
-    let mut states = vec![42.0; raw::MAMA_STATE_LEN];
-    assert!(stage.advance_periods(2, &data, None, &mut states).is_none());
-    assert_eq!(states, vec![42.0; raw::MAMA_STATE_LEN]);
 }
 
 #[test]
@@ -837,69 +823,9 @@ fn ma_stage_read_wide_refuses_malformed_states() {
     let ema_st = ema.state(3, 0, |i| i as f64).unwrap();
     assert_eq!(ema.read_wide(&ema_st, f64::INFINITY).unwrap().value(), f64::INFINITY);
 
-    // wide_finite_mean and recursive_within_magnitude reject mismatched kinds and shapes.
-    assert!(ema.wide_finite_mean_in(&[1.0, 2.0], &[0.0, 0.0], 16, None, 0).unwrap().is_none());
-    assert!(sma.wide_finite_mean_in(&[1.0], &[0.0, 0.0, 0.0], 16, None, 0).unwrap().is_none());
-    assert!(sma.wide_finite_mean_in(&[f64::INFINITY, f64::NAN, 1.0], &[1.0, 0.0, 0.0], 16, None, 0).unwrap().is_none());
-    assert!(sma.wide_finite_mean_in(&[f64::INFINITY, 1.0, 2.0], &[0.0, 0.0, 0.0], 16, None, 0).unwrap().is_none());
-    assert!(sma.wide_finite_mean_in(&[f64::INFINITY, 1.0, 2.0], &[f64::NAN, 0.0, 0.0], 16, None, 0).unwrap().is_none());
+    // recursive_within_magnitude rejects mismatched kinds and shapes.
     assert!(!sma.recursive_within_magnitude(&sma_st, 1e100));
     assert!(!ema.recursive_within_magnitude(&[], 1e100));
-}
-
-#[test]
-fn mama_scale_chained_state_validates_exponent_range_and_resumes_accurately() {
-    let stage = raw::MaStage::new(2, 7).unwrap();
-    let state = stage.state(33, 0, |_| 0.0).unwrap();
-    assert!(stage.admits_chained(&state));
-
-    // Out-of-range shifts must be declined rather than returning an inadmissible state.
-    for shift in [-1101, 1101, i32::MIN, i32::MAX] {
-        assert!(
-            stage.scale_chained_state(&state, shift).is_none(),
-            "shift={shift} must be declined"
-        );
-    }
-
-    // Boundary shifts +/-1100 remain admissible; a further shift of +/-1 must be declined.
-    let hi = stage.scale_chained_state(&state, 600).unwrap();
-    let hi = stage.scale_chained_state(&hi, 500).unwrap();
-    assert!(stage.admits_chained(&hi));
-    assert!(stage.scale_chained_state(&hi, 1).is_none());
-
-    let lo = stage.scale_chained_state(&state, -600).unwrap();
-    let lo = stage.scale_chained_state(&lo, -500).unwrap();
-    assert!(stage.admits_chained(&lo));
-    assert!(stage.scale_chained_state(&lo, -1).is_none());
-
-    // Overflowing `spread + shift` in either direction must return None without panicking.
-    let shifted_pos = stage.scale_chained_state(&state, 1).unwrap();
-    let res = std::panic::catch_unwind(|| stage.scale_chained_state(&shifted_pos, i32::MAX));
-    assert!(res.is_ok(), "1 + i32::MAX must not panic");
-    assert!(res.unwrap().is_none(), "1 + i32::MAX must return None");
-
-    let shifted_neg = stage.scale_chained_state(&state, -1).unwrap();
-    let res = std::panic::catch_unwind(|| stage.scale_chained_state(&shifted_neg, i32::MIN));
-    assert!(res.is_ok(), "-1 + i32::MIN must not panic");
-    assert!(res.unwrap().is_none(), "-1 + i32::MIN must return None");
-
-    // Valid scaling of an ordinary non-constant MAMA history followed by stepping on scaled
-    // ordinary inputs must match direct MAMA evaluation on the scaled series.
-    let prices: Vec<f64> = (0..50)
-        .map(|i| 100.0 + 4.0 * (i as f64 * 0.37).sin() + 1.5 * (i as f64 * 0.13).cos())
-        .collect();
-    let scaled_prices: Vec<f64> = prices.iter().map(|&x| x * 2.0_f64.powi(-10)).collect();
-    let want = stage.pass(&scaled_prices, 0, &mut ()).unwrap();
-
-    let mut st = stage.state(36, 0, |i| prices[i]).unwrap();
-    st = stage.scale_chained_state(&st, -10).unwrap();
-    assert!(stage.admits_chained(&st));
-    let mut next = vec![0.0; st.len()];
-    for (row, &price) in scaled_prices.iter().enumerate().skip(36) {
-        let got = stage.step_chained(row, price, &st, &mut next).unwrap();
-        assert_close(got, want[row], 1e-12, &format!("scaled mama step row {row}"));
-        std::mem::swap(&mut st, &mut next);
-    }
 }
 
 #[test]

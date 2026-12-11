@@ -111,9 +111,11 @@ impl ValidatedSlice<'_> {
             self.len(),
             self.buffer_kind(),
         );
-        let mut admitted = plan.admit(budget)?;
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
         let out = self.to_index_admitted(name, &mut admitted, slot)?;
         admitted.finish();
+        scope.commit();
         Ok(out)
     }
 

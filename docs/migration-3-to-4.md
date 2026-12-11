@@ -279,7 +279,8 @@ assert_eq!(std_ddof(values, 1), 2.0);
   the infallible wrappers `SlidingPairSums::{update, read}`,
   `SlidingPowerSums::{update, read}`,
   `SlidingSum::{advance, step, sum_value, mean_value, wide_mean, scaled_center_at}`,
-  and `SlidingWmaState::{advance, wide_mean}`.
+  `SlidingWmaState::{advance, wide_mean}`,
+  and `WideSum::{try_weighted_window_sum, WEIGHTED_WINDOW_TERMS}`.
 - Now: those items are removed because nothing in the published crates used them.
 - To do: use `SlidingPairState::with_budget` with `{try_update, try_read}`,
   `SlidingCorrel::with_budget` with `try_step`, `SlidingPowerState::with_budget`

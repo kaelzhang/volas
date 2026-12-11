@@ -87,6 +87,11 @@ impl Clone for LiveFrame {
     }
 }
 
+type ContinuedColumns = (
+    SeededHashMap<Arc<str>, ComputedMeta>,
+    Vec<(Arc<str>, Vec<Checkpoint>)>,
+);
+
 impl LiveFrame {
     /// Wrap a pure tabular [`DataFrame`] in a fresh [`LiveFrame`].
     pub fn new(frame: DataFrame) -> Result<Self> {
@@ -304,7 +309,7 @@ impl LiveFrame {
         end: usize,
         updates: Vec<(String, CompactionCheckpoint)>,
         budget: &mut MemoryBudget,
-    ) -> Result<SeededHashMap<Arc<str>, ComputedMeta>> {
+    ) -> Result<ContinuedColumns> {
         let new_origin = self.origin + start;
         let new_height = end - start;
 
@@ -325,6 +330,7 @@ impl LiveFrame {
         let held = self.origin.saturating_sub(self.lead_rows());
         let earliest = held.max(new_origin.saturating_sub(ANCHOR_SPACING));
         let mut next_computed = SeededHashMap::default();
+        let mut staged_anchors: Vec<(Arc<str>, Vec<Checkpoint>)> = Vec::new();
         if !self.computed.is_empty() {
             volas_core::reserve_row_storage(self.computed.len(), "computed metadata", |n| {
                 next_computed.try_reserve(n)
@@ -430,14 +436,14 @@ impl LiveFrame {
                     record.checkpoint_raw_rows = raw_rows;
                     record.checkpoint = Some(point);
                 } else if meta.since < earliest {
-                    match crate::replay::checkpoint_for_retention_in(
+                    match crate::replay::stage_checkpoint_for_retention_in(
                         self,
                         name,
                         new_origin - 1,
                         new_origin,
                         budget,
                     ) {
-                        Ok(Some(cp)) => {
+                        Ok(Some((cp, anchors))) => {
                             let raw_rows = if cp.has_raw_rows() {
                                 cp.raw_rows_in_lead(Some(held))
                             } else {
@@ -446,6 +452,12 @@ impl LiveFrame {
                             };
                             record.checkpoint_raw_rows = raw_rows;
                             record.checkpoint = Some(CheckpointRef::admit_owned(cp, 0, budget)?);
+                            if !anchors.is_empty() {
+                                volas_core::reserve_row_storage(1, "staged slice anchors", |n| {
+                                    staged_anchors.try_reserve(n)
+                                })?;
+                                staged_anchors.push((Arc::clone(name), anchors));
+                            }
                         }
                         Ok(None) => {}
                         Err(error @ (VolasError::Overflow(_) | VolasError::PrecisionLoss(_))) => {
@@ -469,7 +481,7 @@ impl LiveFrame {
             record.first_present = record.first_present_before(new_origin + new_height);
             next_computed.insert(Arc::clone(name), record);
         }
-        Ok(next_computed)
+        Ok((next_computed, staged_anchors))
     }
 
     pub(super) fn slice_rows_with_updates(
@@ -486,7 +498,8 @@ impl LiveFrame {
         let new_height = end - start;
 
         let mut scope = budget.scope();
-        let next_computed = self.prepare_continued_columns(start, end, updates, &mut scope)?;
+        let (next_computed, staged_anchors) =
+            self.prepare_continued_columns(start, end, updates, &mut scope)?;
 
         let use_float_slab = new_height > 0
             && self.frame.width() > 1
@@ -586,6 +599,9 @@ impl LiveFrame {
             };
             admitted.finish();
             let sliced = self.frame.same_schema(columns, index)?;
+            for (name, anchors) in staged_anchors {
+                self.keep_computed_anchors_in(&name, anchors, &mut scope)?;
+            }
             scope.commit();
             let mut live = Self {
                 frame: sliced,
@@ -628,6 +644,9 @@ impl LiveFrame {
             lead_rows,
             &mut scope,
         )?;
+        for (name, anchors) in staged_anchors {
+            self.keep_computed_anchors_in(&name, anchors, &mut scope)?;
+        }
         scope.commit();
 
         let mut live = Self {

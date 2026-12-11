@@ -587,3 +587,41 @@ fn append_one_rollover_failure_preserves_forming_period_and_budget() {
     assert_eq!(cum.forming_bar().unwrap().open_key(), before_open_key);
     assert_eq!(tight.committed(), 0);
 }
+
+#[test]
+fn aggregate_period_named_releases_row_positions_and_rolls_back_on_failure() {
+    let make_period = |n: usize| {
+        DataFrame::new(
+            vec!["x".into()],
+            vec![Column::f64(vec![1.0; n])],
+            Some(
+                Index::new(
+                    None,
+                    IndexKind::Datetime((0..n as i64).collect::<Vec<_>>().into(), Tz::Utc),
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap()
+    };
+    let spec = AggSpec::new(crate::Agg::Sum, []);
+
+    // Failure rollback: 850B fits 100 * 8B row_positions but not the output frame + labels.
+    let p100 = make_period(100);
+    let mut tight = MemoryBudget::with_cap(Some(810));
+    let err = super::aggregate_period_named(&p100, &spec, TimeFrame::Min1, &Tz::Utc, None, &mut tight)
+        .unwrap_err();
+    assert!(matches!(err, VolasError::Memory(_)), "expected Memory, got {err}");
+    assert_eq!(tight.committed(), 0, "failed aggregate_period_named must roll back row_positions");
+
+    // Success non-leak: committed bytes must reflect only the 1-row output, independent of input height.
+    let mut b_small = MemoryBudget::host_default();
+    let _ = super::aggregate_period_named(&make_period(10), &spec, TimeFrame::Min1, &Tz::Utc, None, &mut b_small).unwrap();
+    let mut b_large = MemoryBudget::host_default();
+    let _ = super::aggregate_period_named(&make_period(1000), &spec, TimeFrame::Min1, &Tz::Utc, None, &mut b_large).unwrap();
+    assert_eq!(
+        b_large.committed(),
+        b_small.committed(),
+        "transient row_positions must not remain in committed()"
+    );
+}

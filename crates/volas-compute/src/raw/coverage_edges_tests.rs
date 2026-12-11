@@ -39,7 +39,7 @@ fn ohlc(n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
 #[test]
 fn rolling_max_min_van_herk_fast_path_matches_separate_kernels() {
     let (_, high, low, _) = ohlc(64);
-    let (hh, ll) = kernels::rolling_max_min(&high, &low, 17);
+    let (hh, ll) = kernels::rolling_max_min_in(&high, &low, 17, None, 0).unwrap();
     let want_h = kernels::rolling_max(&high, 17);
     let want_l = kernels::rolling_min(&low, 17);
     assert_f64_same(&hh, &want_h);

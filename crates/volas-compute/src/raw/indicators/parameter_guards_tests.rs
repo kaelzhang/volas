@@ -84,11 +84,6 @@ fn ema_stage_declines_when_the_carried_seed_is_missing_a_value() {
 }
 
 #[test]
-fn period_bank_declines_a_range_starting_at_zero() {
-    assert!(MaStage::ema(usize::MAX).advance_periods(0, &[], None, &mut []).is_none());
-}
-
-#[test]
 fn trima_reach_does_not_overflow() {
     assert_eq!(MaStage::new(usize::MAX, 5).unwrap().reach(), usize::MAX);
 }

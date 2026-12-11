@@ -391,12 +391,12 @@ fn cross_dtype_append_releases_transient_conversion_from_budget() {
 
     // DataFrame::append_in_window: committed must not retain dropped converted column.
     let mut df = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![])], None).unwrap();
-    let batch1 = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1; 1000])], None).unwrap();
-    let batch2 = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![2; 500])], None).unwrap();
+    let first_rows = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1; 1000])], None).unwrap();
+    let second_rows = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![2; 500])], None).unwrap();
     let mut df_budget = crate::MemoryBudget::with_cap(Some(28_000));
-    df.append_in_window(&batch1, 0, 0, &mut df_budget).unwrap();
+    df.append_in_window(&first_rows, 0, 0, &mut df_budget).unwrap();
     assert_eq!(df_budget.committed(), 8_000);
-    df.append_in_window(&batch2, 0, 0, &mut df_budget).unwrap();
+    df.append_in_window(&second_rows, 0, 0, &mut df_budget).unwrap();
     assert_eq!(df.height(), 1500);
 
     // DataFrame::append_new_with_budget: committed must not retain dropped converted column.

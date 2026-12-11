@@ -433,9 +433,11 @@ impl Column {
             self.len().saturating_add(added),
             crate::BufferKind::Overhead { bytes },
         );
-        let mut admitted = plan.admit(budget)?;
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
         self.prepare_growth_with_admitted(added, str_bytes, has_missing, replaces, &mut admitted, slot)?;
         admitted.finish();
+        scope.commit();
         Ok(())
     }
 

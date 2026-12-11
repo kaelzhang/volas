@@ -1,5 +1,5 @@
 use crate::pass::{KernelPass, States};
-use crate::raw::indicators::{boll_lower, boll_upper, bop, bop_value, natr, relative_vigor_pass, stddev};
+use crate::raw::indicators::{boll_lower, boll_upper, bop, bop_value, natr, relative_vigor_pass, stddev_pass};
 use crate::raw::kernels::sma_pass;
 
 #[test]
@@ -34,7 +34,7 @@ fn bollinger_edges_with_infinite_multipliers_keep_their_ieee_result() {
 
 #[test]
 fn multiplied_standard_deviation_keeps_a_flat_window_at_zero_after_rescaling() {
-    assert_eq!(stddev(&[f64::MAX; 2], 2, f64::INFINITY, 0)[1], 0.0);
+    assert_eq!(stddev_pass(&[f64::MAX; 2], 2, f64::INFINITY, 0, &mut ())[1], 0.0);
 }
 
 #[test]

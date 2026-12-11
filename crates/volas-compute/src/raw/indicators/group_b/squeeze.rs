@@ -464,6 +464,8 @@ pub(crate) fn ttm_squeeze_on_with_workspace(
                 };
                 wide = Some(SqueezeWidths {
                     len,
+                    live: live + ring_bytes,
+                    workspace,
                     deviation: UnanchoredVariance::with_budget(Some(budget)),
                     range,
                 });
@@ -486,6 +488,8 @@ pub(crate) fn ttm_squeeze_on_with_workspace(
 
 struct SqueezeWidths<'a> {
     len: usize,
+    live: u128,
+    workspace: Option<&'a AdmittedWorkspace>,
     deviation: UnanchoredVariance<'a>,
     range: SlidingWideSum,
 }
@@ -531,7 +535,12 @@ impl SqueezeWidths<'_> {
         if recover_sd && bb.is_finite() && kc.is_finite() && !bb.is_zero() && !kc.is_zero() {
             let bound = Wide::of((64.0 * n as f64 + 128.0) * f64::EPSILON);
             if (bb - kc).abs() <= bb.abs().max(kc.abs()) * bound {
-                bb = Wide::of(bb_mult) * scaled_deviation_at_boundary(&close[i + 1 - n..=i]);
+                let boundary = scaled_deviation_at_boundary(
+                    &close[i + 1 - n..=i],
+                    self.workspace,
+                    self.live,
+                )?;
+                bb = Wide::of(bb_mult) * boundary;
             }
         }
         Ok(if bb.is_nan() || kc.is_nan() {
@@ -544,19 +553,23 @@ impl SqueezeWidths<'_> {
 
 #[cold]
 #[inline(never)]
-fn scaled_deviation_at_boundary(window: &[f64]) -> Wide {
+fn scaled_deviation_at_boundary(
+    window: &[f64],
+    workspace: Option<&AdmittedWorkspace>,
+    live: u128,
+) -> volas_core::Result<Wide> {
     #[cfg(all(test, volas_test_work))]
     volas_numeric::exact::work::count_work(window.len());
     let power = volas_numeric::window::window_max_exp(window.iter().copied());
-    let scaled: Vec<_> = window
-        .iter()
-        .map(|&x| volas_numeric::ieee::shift(x, -power))
-        .collect();
     let period = window.len();
-    Wide::new(
-        ind::stddev(&scaled, period, 1.0, 0)[period - 1],
-        i64::from(power),
-    )
+    let mut scaled = alloc_squeeze_vec(period, workspace, live, "ttm squeeze boundary scale")?;
+    scaled.extend(window.iter().map(|&x| volas_numeric::ieee::shift(x, -power)));
+    let scaled_live = live + scaled.capacity() as u128 * 8;
+    let stddev = crate::pass::ValueSink::run(
+        workspace.map(|w| w.with_resident(scaled_live)),
+        |sink| Ok(ind::stddev_pass(&scaled, period, 1.0, 0, sink)),
+    )?;
+    Ok(Wide::new(stddev[period - 1], i64::from(power)))
 }
 
 #[cfg(all(test, volas_test_work))]

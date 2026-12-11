@@ -433,17 +433,24 @@ pub(crate) fn aggregate_period_named(
     budget: &mut MemoryBudget,
 ) -> Result<DataFrame> {
     let key = [period_key(period, tf, tz)?];
-    let positions = row_positions(period.height(), budget)?;
-    let groups = RowGroups::single(&positions, period.height()).map_err(|(_, error)| error)?;
-    let mut mat = MaterializationPlan::new(ROLE, 1);
-    let fold = FrameFold::new(&mut mat, period, groups, spec, None)?;
-    fold.check()?;
-    let labels = GridLabels::new(&mut mat, &key, 1);
-    let mut scope = budget.scope();
-    let mut admitted = mat.admit(&mut scope)?;
-    let output = fold.execute(labels.execute(name, tz, &mut admitted)?, &mut admitted)?;
-    admitted.finish();
-    scope.commit();
+    let (output, growth) = {
+        let mut scope = budget.scope();
+        let positions = row_positions(period.height(), &mut scope)?;
+        let after_positions = scope.committed();
+        let groups = RowGroups::single(&positions, period.height()).map_err(|(_, error)| error)?;
+        let mut mat = MaterializationPlan::new(ROLE, 1);
+        let fold = FrameFold::new(&mut mat, period, groups, spec, None)?;
+        fold.check()?;
+        let labels = GridLabels::new(&mut mat, &key, 1);
+        let mut admitted = mat.admit(&mut scope)?;
+        let output = fold.execute(labels.execute(name, tz, &mut admitted)?, &mut admitted)?;
+        admitted.finish();
+        let growth = scope.committed().saturating_sub(after_positions);
+        (output, growth)
+    };
+    if growth > 0 {
+        budget.charge_persistent(1, growth, ROLE)?;
+    }
     Ok(output)
 }
 

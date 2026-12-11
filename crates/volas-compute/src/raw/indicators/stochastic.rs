@@ -59,7 +59,7 @@ fn stoch_fastk_rows<const BOUNDED: bool, const COMPLETE: bool>(
     }
     // One fused pass for max(high) and min(low) instead of two separate van Herk sweeps
     // (NaN while a window holds a missing high / low).
-    let (mut hh, ll) = kernels::rolling_max_min(high, low, period);
+    let (mut hh, ll) = kernels::rolling_max_min_in(high, low, period, None, 0).expect("stochastic extrema allocation");
     for ((hi, lo), &value) in hh.iter_mut().zip(ll).zip(close) {
         *hi = fastk_value::<BOUNDED>(value, *hi, lo);
     }

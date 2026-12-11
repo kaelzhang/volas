@@ -695,13 +695,14 @@ fn the_recursive_kernels_run_on_the_complete_rows() {
             kern::ema_diff_seeded(&x[0], 3, 6, options(), &mut MemoryBudget::host_default()).unwrap().flat()
         }, &|x| raw_kern::ema_diff_seeded(x[0], 3, 6).flat(),
     );
+    let ws = workspace();
     series("ewma_with_init", &x, &|x| {
             kern::ewma_with_init(&x[0], 3, 50.0, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw_kern::ewma_with_init(x[0], 3, 50.0).flat(),
+        }, &|x| raw_kern::ewma_with_init_in(x[0], 3, 50.0, &ws, 0).unwrap().flat(),
     );
     series("ema_cascade", &x, &|x| {
             kern::ema_cascade::<3>(&x[0], 4, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw_kern::ema_cascade::<3>(x[0], 4).flat(),
+        }, &|x| raw_kern::ema_cascade_in::<3>(x[0], 4, &ws, 0).unwrap().flat(),
     );
     assert!(raw_kern::ema_cascade_final::<3>(&deleted(&x, &kept(&x))[0], 4).is_some());
     let both: Vec<f64> = d.close.iter().flat_map(|&v| [v, 0.0]).collect();

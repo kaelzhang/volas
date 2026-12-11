@@ -329,7 +329,8 @@ fn cache_pass_in_budget<T>(
         want_anchors,
         resident.saturating_add(endpoint_headers),
     );
-    let requested = plan.admit(budget, Some(marks))?;
+    let mut scope = budget.scope();
+    let requested = plan.admit(&mut scope, Some(marks))?;
     let frame = frame
         .with_storage(Some(&requested.storage))
         .with_resident(resident);
@@ -341,6 +342,7 @@ fn cache_pass_in_budget<T>(
         super::history::publish_checkpoints(frame.with_resident(live), node, points)?;
     let publication = column.allocated_bytes() + anchor_bytes;
     let [state, before] = endpoints(frame.with_resident(publication), state, before)?;
+    scope.commit();
     Ok((column, state, before, anchors))
 }
 

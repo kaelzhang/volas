@@ -105,9 +105,10 @@ impl Momentum {
         let reads = |i| [data[i], data[i - period]];
         match self {
             Self::Mom | Self::Change => {
-                missing::map_terms(n, period, complete, reads, |_, [c, p]| {
+                missing::map_terms_in(n, period, complete, None, 0, reads, |_, [c, p]| {
                     self.ieee_value(c, p)
                 })
+                .expect("momentum allocation")
             }
             Self::Roc => {
                 if complete {
@@ -118,7 +119,8 @@ impl Momentum {
             }
             Self::Rocp => {
                 let mut out =
-                    missing::map_terms(n, period, complete, reads, |_, [c, p]| rocp_fast(c, p));
+                    missing::map_terms_in(n, period, complete, None, 0, reads, |_, [c, p]| rocp_fast(c, p))
+                        .expect("rocp allocation");
                 if volas_core::missing::any_nonfinite(&out[period..]) {
                     volas_numeric::algebra::settle(&mut out, period, |i| {
                         Self::Rocp.value(data[i], data[i - period])
@@ -126,9 +128,10 @@ impl Momentum {
                 }
                 out
             }
-            Self::Rocr => missing::map_terms(n, period, complete, reads, |_, [c, p]| {
+            Self::Rocr => missing::map_terms_in(n, period, complete, None, 0, reads, |_, [c, p]| {
                 Self::Rocr.ieee_value(c, p)
-            }),
+            })
+            .expect("rocr allocation"),
             Self::Rocr100 => {
                 let mut out = Vec::with_capacity(n);
                 out.resize(period, f64::NAN);
@@ -802,13 +805,16 @@ pub fn rocp_bounded(data: &[f64], period: usize) -> Vec<f64> {
     if period >= n {
         return vec![f64::NAN; n];
     }
-    missing::map_terms(
+    missing::map_terms_in(
         n,
         period,
         true,
+        None,
+        0,
         |i| [data[i], data[i - period]],
         |_, [c, p]| rocp_fast(c, p),
     )
+    .expect("rocp_bounded allocation")
 }
 
 pub fn imi_state_admits(period: usize, state: &[f64]) -> bool {

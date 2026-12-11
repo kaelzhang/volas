@@ -25,6 +25,7 @@ pub(crate) use squeeze::*;
 pub use resume::*;
 pub use rvi::*;
 pub use channels::*;
+pub(crate) use channels::ichimoku_with_workspace;
 use resume::vr_volumes;
 
 /// The ratio `Σa / Σb` of two `n`-bar window sums read as their means `a`, `b` times
@@ -167,28 +168,35 @@ fn vortex_settle(
 ) -> volas_core::Result<Vec<f64>> {
     // A missing term makes its whole window missing. In a complete window
     // the same NaN can come from normalizing finite sum words past MAX.
-    let live = (means.capacity() + terms.capacity()) as u128 * 16 + means.len() as u128 * 8;
+    let base_live = (means.capacity() + terms.capacity()) as u128 * 16;
+    let mut out = match workspace {
+        Some(workspace) => workspace.alloc_vec(means.len(), base_live)?,
+        None => volas_core::reserve_rows(means.len(), "vortex output")?,
+    };
+    let live = base_live + out.capacity() as u128 * 8;
     let mut last_missing = 0;
     let mut sums = None;
     let mut fitted = None;
     let mut recovery_bytes = 0u128;
-    means.into_iter().zip(terms).enumerate().map(|(i, ([vm, tr], [movement, range]))| {
+    for (i, ([vm, tr], [movement, range])) in means.into_iter().zip(terms).enumerate() {
         if movement.is_nan() || range.is_nan() {
             last_missing = i;
         }
-        if n == 0 || i < n || i - n < last_missing {
-            Ok(f64::NAN)
+        let value = if n == 0 || i < n || i - n < last_missing {
+            f64::NAN
         } else if !(vm.is_finite() && tr.is_finite()) {
-            try_vortex_wide([high, low, close], i, n, plus, &mut fitted, workspace, live, &mut recovery_bytes)
+            try_vortex_wide([high, low, close], i, n, plus, &mut fitted, workspace, live, &mut recovery_bytes)?
         } else if ratio_operands_need_tail_recovery(vm, tr) {
             try_ratio_of_terms(&mut sums, n, i, 1.0, workspace, live, &mut recovery_bytes, "vortex recovery", |j| {
                 [vortex_movement(high, low, j, plus, 1.0), super::tr_scaled([high[j], low[j], close[j - 1]], 1.0)]
                     .map(Wide::of)
-            })
+            })?
         } else {
-            Ok(sum_ratio::<false>(vm, tr, n))
-        }
-    }).collect()
+            sum_ratio::<false>(vm, tr, n)
+        };
+        out.push(value);
+    }
+    Ok(out)
 }
 
 #[inline(always)]
@@ -245,16 +253,29 @@ fn brar_with_workspace<const CLAMP: bool>(
     len: usize, n: usize, origin: usize, workspace: Option<&AdmittedWorkspace>, prices: impl Fn(usize) -> [f64; 3],
 ) -> volas_core::Result<Vec<f64>> {
     let start = usize::from(CLAMP);
-    let inputs: Vec<_> = (0..len).map(|i| {
+    let mut inputs = match workspace {
+        Some(workspace) => workspace.alloc_vec(len, 0)?,
+        None => volas_core::reserve_rows(len, "brar inputs")?,
+    };
+    inputs.extend((0..len).map(|i| {
         if i < start { return [f64::NAN; 2]; }
         let [high, low, base] = prices(i);
         let clamp = |x: f64| if CLAMP { x.max(0.0) } else { x };
         [missing::term(&[high, base], clamp(high - base)), missing::term(&[base, low], clamp(base - low))]
-    }).collect();
-    let means = kernels::sma_internal_pair(&inputs, n, origin, start, &mut (), |pair| pair);
+    }));
+    let inputs_live = inputs.capacity() as u128 * size_of::<[f64; 2]>() as u128;
+    let means = crate::pass::ValueSink::run(workspace.map(|w| w.with_resident(inputs_live)), |sink| {
+        Ok(kernels::sma_internal_pair(&inputs, n, origin, start, sink, |pair| pair))
+    })?;
     drop(inputs);
     if normal_ratio_operands::<true>(&means, start.saturating_add(n.saturating_sub(1))) {
-        return Ok(means.into_iter().map(|[a, b]| sum_ratio::<false>(a, b, n) * 100.0).collect());
+        let means_live = means.capacity() as u128 * size_of::<[f64; 2]>() as u128;
+        let mut out = match workspace {
+            Some(workspace) => workspace.alloc_vec(means.len(), means_live)?,
+            None => volas_core::reserve_rows(means.len(), "brar output")?,
+        };
+        out.extend(means.into_iter().map(|[a, b]| sum_ratio::<false>(a, b, n) * 100.0));
+        return Ok(out);
     }
     brar_settle::<CLAMP>(means, n, workspace, prices)
 }
@@ -265,32 +286,39 @@ fn brar_settle<const CLAMP: bool>(
     means: Vec<[f64; 2]>, n: usize, workspace: Option<&AdmittedWorkspace>, prices: impl Fn(usize) -> [f64; 3],
 ) -> volas_core::Result<Vec<f64>> {
     let start = usize::from(CLAMP);
-    let live = means.capacity() as u128 * 16 + means.len() as u128 * 8;
+    let means_live = means.capacity() as u128 * 16;
+    let mut out = match workspace {
+        Some(workspace) => workspace.alloc_vec(means.len(), means_live)?,
+        None => volas_core::reserve_rows(means.len(), "brar output")?,
+    };
+    let live = means_live + out.capacity() as u128 * 8;
     let mut sums = None;
     let mut recovery_bytes = 0u128;
-    means.into_iter().enumerate().map(|(i, [a, b])| {
-        if a.is_finite() && b.is_finite() && !ratio_operands_need_tail_recovery(a, b) {
-            return Ok(sum_ratio::<true>(a, b, n));
-        }
-        if n == 0 || i + 1 < n || i + 1 - n < start {
-            return Ok(f64::NAN);
-        }
-        // Form the differences before any fitting can erase their tiny
-        // remainder, and retain their exponents through the two sums.
-        try_ratio_of_terms(&mut sums, n, i, 100.0, workspace, live, &mut recovery_bytes, "brar recovery", |j| {
-            let [high, low, base] = prices(j);
-            let delta = |a, b| {
-                if missing::is_nan(a) || missing::is_nan(b) {
-                    Wide::of(f64::NAN)
-                } else if CLAMP && a < b {
-                    Wide::of(0.0)
-                } else {
-                    Wide::difference(a, b)
-                }
-            };
-            [delta(high, base), delta(base, low)]
-        })
-    }).collect()
+    for (i, [a, b]) in means.into_iter().enumerate() {
+        let value = if a.is_finite() && b.is_finite() && !ratio_operands_need_tail_recovery(a, b) {
+            sum_ratio::<true>(a, b, n)
+        } else if n == 0 || i + 1 < n || i + 1 - n < start {
+            f64::NAN
+        } else {
+            // Form the differences before any fitting can erase their tiny
+            // remainder, and retain their exponents through the two sums.
+            try_ratio_of_terms(&mut sums, n, i, 100.0, workspace, live, &mut recovery_bytes, "brar recovery", |j| {
+                let [high, low, base] = prices(j);
+                let delta = |a, b| {
+                    if missing::is_nan(a) || missing::is_nan(b) {
+                        Wide::of(f64::NAN)
+                    } else if CLAMP && a < b {
+                        Wide::of(0.0)
+                    } else {
+                        Wide::difference(a, b)
+                    }
+                };
+                [delta(high, base), delta(base, low)]
+            })?
+        };
+        out.push(value);
+    }
+    Ok(out)
 }
 
 /// VR 成交量比率 = `(UVS + ½·PVS) / (DVS + ½·PVS) × 100` over `n` bars, where UVS / DVS / PVS
@@ -549,8 +577,17 @@ pub fn wvad_pass_with<S: crate::pass::StateSink>(open: &[f64],
     let workspace = states.workspace();
     let resident = states.resident_bytes();
     let w = if fact == Some(InputFact::WithinBand) {
-        missing::map_terms(len, 0, true, |i| [open[i], high[i], low[i], close[i], volume[i]],
-            |_, rows| resume::wvad_plain::<true>(rows))
+        match missing::map_terms_in(
+            len, 0, true, workspace.as_ref(), resident,
+            |i| [open[i], high[i], low[i], close[i], volume[i]],
+            |_, rows| resume::wvad_plain::<true>(rows),
+        ) {
+            Ok(flows) => flows,
+            Err(err) => {
+                states.allocation_failed(err);
+                return Vec::new();
+            }
+        }
     } else {
         match wvad_flows(open, high, low, close, volume, workspace.as_ref(), resident) {
             Ok((flows, _)) => flows,
@@ -579,7 +616,7 @@ fn wvad_flows(
     let len = close.len();
     let mut flows = match workspace {
         Some(ws) => ws.alloc_vec(len, resident)?,
-        None => Vec::with_capacity(len),
+        None => volas_core::reserve_rows(len, "wvad flows")?,
     };
     flows.extend(
         close.iter().zip(&open[..len]).zip(&high[..len]).zip(&low[..len]).zip(&volume[..len])

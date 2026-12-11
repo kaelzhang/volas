@@ -39,9 +39,20 @@ impl DataFrame {
     /// already are exactly this frame's columns in order (the live bar), so the
     /// per-bar path allocates nothing.
     pub fn admit_data_rows<'a>(&self, rows: &'a DataFrame) -> Result<Cow<'a, DataFrame>> {
-        let mut budget = crate::MemoryBudget::host_default();
-        let admitted = self.admit_rows(rows, &mut budget)?;
+        self.admit_data_rows_in_budget(rows, &mut crate::MemoryBudget::host_default())
+    }
+
+    /// [`admit_data_rows`](Self::admit_data_rows) admitted against `budget`.
+    #[doc(hidden)]
+    pub fn admit_data_rows_in_budget<'a>(
+        &self,
+        rows: &'a DataFrame,
+        budget: &mut MemoryBudget,
+    ) -> Result<Cow<'a, DataFrame>> {
+        let mut scope = budget.scope();
+        let admitted = self.admit_rows(rows, &mut scope)?;
         if admitted.leads && admitted.rows.width() == self.width() {
+            scope.commit();
             return Ok(admitted.rows);
         }
         let rows = admitted.rows.as_ref();
@@ -57,7 +68,7 @@ impl DataFrame {
                 pad_slots.push((name.as_str(), col.dtype(), slot));
             }
         }
-        let mut admitted_plan = plan.admit(&mut budget)?;
+        let mut admitted_plan = plan.admit(&mut scope)?;
         let (mut names, mut columns) = (Vec::new(), Vec::new());
         let mut next_pad = pad_slots.into_iter();
         for (name, _col) in self.names.iter().zip(&self.columns) {
@@ -71,7 +82,9 @@ impl DataFrame {
             names.push(name.clone());
         }
         admitted_plan.finish();
-        DataFrame::new(names, columns, Some((*rows.index).clone())).map(Cow::Owned)
+        let out = DataFrame::new(names, columns, Some((*rows.index).clone())).map(Cow::Owned)?;
+        scope.commit();
+        Ok(out)
     }
 
     /// Admit `rows` for appending to (or replacing the last row of) this frame — the
@@ -123,7 +136,8 @@ impl DataFrame {
                 casts.push((k, name.as_str(), cast));
             }
         }
-        let mut admitted_plan = plan.admit(budget)?;
+        let mut scope = budget.scope();
+        let mut admitted_plan = plan.admit(&mut scope)?;
         let mut columns = rows.columns.clone();
         for (k, name, cast) in casts {
             columns[k] = cast
@@ -135,6 +149,7 @@ impl DataFrame {
         // `convert` already proves a dtype changed. Retire the schema here,
         // rather than re-reading every dtype on all schema-preserving derivations.
         converted.names = Arc::new((*rows.names).clone());
+        scope.commit();
         Ok(Admitted { rows: Cow::Owned(converted), leads: prefix, index })
     }
 
@@ -166,8 +181,10 @@ impl DataFrame {
                 "retained rows must satisfy from <= shown <= frame height".into(),
             ));
         }
-        let Admitted { rows, leads, index } = self.admit_rows(other, budget)?;
+        let mut scope = budget.scope();
+        let Admitted { rows, leads, index } = self.admit_rows(other, &mut scope)?;
         let plan = index.row_plan(from, shown)?;
+        scope.commit();
         Ok((rows, leads, plan))
     }
 

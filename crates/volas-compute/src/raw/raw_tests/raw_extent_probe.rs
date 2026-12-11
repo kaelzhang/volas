@@ -96,8 +96,7 @@ fn raw_entries_do_not_index_past_an_input() {
     probe!("mike_with", 3, |input, _state| ind::mike_with(input[0], input[1], input[2], 3, ind::MikeLine::WeakR, false));
     probe!("stoch_momentum", 3, |input, _state| ind::stoch_momentum(input[0], input[1], input[2], 3, 3));
     probe!("stoch_momentum_signal", 3, |input, _state| ind::stoch_momentum_signal(input[0], input[1], input[2], 3, 3, 3));
-    probe!("ichimoku", 3, |input, _state| ind::ichimoku(input[0], input[1], input[2], 3, 3, 3, ind::IchimokuLine::Tenkan));
-    probe!("ichimoku_with", 3, |input, _state| ind::ichimoku_with(input[0], input[1], input[2], 3, 3, 3, ind::IchimokuLine::Tenkan, false));
+    probe!("ichimoku_with_workspace", 3, |input, _state| ind::ichimoku_with_workspace(input[0], input[1], input[2], 3, 3, 3, ind::IchimokuLine::Tenkan, false, None).unwrap());
     probe!("supertrend", 3, |input, _state| ind::supertrend(input[0], input[1], input[2], 3, 0.5, false));
     probe!("kdj_k", 3, |input, _state| ind::kdj_k(input[0], input[1], input[2], 3, 3, 0.5));
     probe!("kdj_d", 3, |input, _state| ind::kdj_d(input[0], input[1], input[2], 3, 3, 3, 0.5));
@@ -130,9 +129,6 @@ fn raw_entries_do_not_index_past_an_input() {
     probe!("cci_state", 3, |input, _state| ind::cci_state(input[0], input[1], input[2], 3, 0).unwrap());
     probe!("cci_step", 3, |input, state| ind::cci_step_in(input[0], input[1], input[2], 3, 20, &state, &mut state.clone(), None, 0).unwrap());
     probe!("rsv", 3, |input, _state| ind::rsv(input[0], input[1], input[2], 3));
-    probe!("donchian", 2, |input, _state| ind::donchian(input[0], input[1], 3));
-    probe!("midprice", 2, |input, _state| ind::midprice(input[0], input[1], 3));
-    probe!("midprice_with", 2, |input, _state| ind::midprice_with(input[0], input[1], 3, false));
     probe!("correl", 2, |input, _state| ind::correl(input[0], input[1], 3, 0));
     probe!("beta", 2, |input, _state| ind::beta(input[0], input[1], 3, 0));
     probe!("correl_state", 2, |input, _state| ind::correl_state(input[0], input[1], 3, 0));
@@ -179,7 +175,7 @@ fn raw_entries_do_not_index_past_an_input() {
     probe!("ad", 4, |input, _state| ind::ad(input[0], input[1], input[2], input[3]));
     probe!("adosc", 4, |input, _state| ind::adosc(input[0], input[1], input[2], input[3], 3, 3));
     probe!("iii", 4, |input, _state| ind::iii(input[0], input[1], input[2], input[3]));
-    probe!("rolling_max_min", 2, |input, _state| kernels::rolling_max_min(input[0], input[1], 3));
+    probe!("rolling_max_min_in", 2, |input, _state| kernels::rolling_max_min_in(input[0], input[1], 3, None, 0).unwrap());
     probe!("correl_pass", 2, |input, _state| ind::correl_pass(input[0], input[1], 3, 0, &mut ()));
     probe!("beta_pass", 2, |input, _state| ind::beta_pass(input[0], input[1], 3, 0, &mut ()));
     // the entries that take their aligned columns as one array

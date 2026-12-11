@@ -27,7 +27,8 @@ fn a_zero_period_is_a_column_of_missing_values() {
     for (fast, slow) in [(0, 10), (3, 0), (0, 0)] {
         assert!(all_missing(&ind::adosc(&h, &l, &c, &v, fast, slow), 40), "adosc:{fast},{slow}");
     }
-    assert!(all_missing(&kernels::ewma_with_init(&c, 0, 50.0), 40), "ewma_with_init");
+    let ws = crate::raw::codec_test_support::workspace();
+    assert!(all_missing(&kernels::ewma_with_init_in(&c, 0, 50.0, &ws, 0).unwrap(), 40), "ewma_with_init");
     for (k, d, signal) in [(5, 0, None), (0, 3, None), (5, 3, Some(0)), (0, 0, Some(0))] {
         assert!(all_missing(&ind::stoch_momentum_pass(&h, &l, &c, k, d, signal, &mut ()), 40), "stoch_momentum:{k},{d},{signal:?}");
     }

@@ -27,10 +27,7 @@ pub fn psy(close: &[f64], n: usize, origin: usize) -> Vec<f64> {
 /// PSY using the caller's remembered all-finite input fact.
 #[cfg(test)]
 pub fn psy_with(close: &[f64], n: usize, origin: usize, complete: bool) -> Vec<f64> {
-    let up = missing::map_terms(close.len(), 1, complete, |i| [close[i], close[i - 1]], |_, [c, p]| psy_value(c, p));
-    let mut out = kernels::sma(&up, n, origin);
-    for x in &mut out { *x *= 100.0; }
-    out
+    psy_with_workspace(close, n, origin, complete, None).expect("psy allocation")
 }
 
 /// Fallible workspace-admitted version of [`psy_with`].

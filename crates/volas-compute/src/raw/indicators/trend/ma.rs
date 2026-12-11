@@ -135,7 +135,7 @@ pub fn wma_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, _origin:
         return Vec::new();
     }
     if start == 0 { values } else {
-        let Some(mut out) = states.output(n, f64::NAN) else {
+        let Some(mut out) = states.with_resident(values.capacity() as u128 * 8, |states| states.output(n, f64::NAN)) else {
             return Vec::new();
         };
         out[start..].copy_from_slice(&values);
@@ -154,16 +154,20 @@ fn wma_nonfinite<S: crate::pass::StateSink>(data: &[f64], period: usize, states:
     }
     // The finite accumulator excludes infinities. Preserve their IEEE results
     // and the exact same cache words as single-row continuation.
+    let Some(mut out) = states.reserve_output(data_tail.len()) else {
+        return Vec::new();
+    };
     let mut prev = WMA_INITIAL;
     let mut next = WMA_INITIAL;
-    data_tail.iter().enumerate().map(|(i, _)| {
+    for i in 0..data_tail.len() {
         let row = start + i;
         let value = wma_row(period, row, &|j| data[j], &prev, &mut next)
             .expect("WMA state from the preceding row");
         states.record(row, data.len(), |out| out.extend_from_slice(&next));
         std::mem::swap(&mut prev, &mut next);
-        value
-    }).collect()
+        out.push(value);
+    }
+    out
 }
 
 /// Skipped leading NaNs carry the initial WMA state, including requested anchors.

@@ -175,15 +175,20 @@ pub fn ichimoku(
         IchimokuLine::Kijun => midprice(high, low, kijun, origin, options, budget),
         IchimokuLine::Chikou => pointwise([close], origin, options, budget, |[close]| close),
         IchimokuLine::SenkouA | IchimokuLine::SenkouB => {
-            let (period, lines) = match line {
-                IchimokuLine::SenkouA => (tenkan.max(kijun), 4),
-                _ => (senkou_b, 2),
+            let (period, lines, suffix_period) = match line {
+                IchimokuLine::SenkouA => (tenkan.max(kijun), 4, kijun),
+                _ => (senkou_b, 2, senkou_b),
             };
             let lookback = warmup(period).saturating_add(kijun);
             batch::evaluate_with_support([high, low], lookback, [&[(kijun, lookback)]; 2], origin, options, budget, |[high, low], workspace| {
-                workspace.check(high.len(), crate::raw::KernelWorkset::values(high.len()).peak_bytes * lines)?;
+                let suffix = if suffix_period <= high.len() {
+                    suffix_period as u128 * size_of::<(f64, f64)>() as u128
+                } else {
+                    0
+                };
+                workspace.check(high.len(), crate::raw::KernelWorkset::values(high.len()).peak_bytes * lines + suffix)?;
                 // These two lines do not use the close.
-                Ok(raw::ichimoku(high, low, high, tenkan, kijun, senkou_b, line))
+                raw::ichimoku_with_workspace(high, low, high, tenkan, kijun, senkou_b, line, false, Some(&workspace))
             })
         }
     }

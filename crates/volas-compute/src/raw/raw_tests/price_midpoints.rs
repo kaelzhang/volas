@@ -1,16 +1,22 @@
 //! Price midpoints preserve a finite result even when the price sum overflows.
 
+use crate::indicators as prod;
 use crate::raw::indicators as ind;
+use volas_core::{Column, IndicatorOptions, MemoryBudget};
 
 #[test]
 fn channel_midpoints_stay_finite_at_both_price_extremes() {
+    let opts = IndicatorOptions::default();
+    let mut budget = MemoryBudget::host_default();
     for sign in [1.0, -1.0] {
         let high = [sign * f64::MAX; 6];
         let low = high;
+        let h_col = Column::f64(high.to_vec());
+        let l_col = Column::f64(low.to_vec());
         let out = [
-            ind::midpoint(&high, 2),
-            ind::midprice(&high, &low, 2),
-            ind::donchian(&high, &low, 2),
+            super::col_to_f64(prod::midpoint(&h_col, 2, 0, opts, &mut budget).unwrap()),
+            super::col_to_f64(prod::midprice(&h_col, &l_col, 2, 0, opts, &mut budget).unwrap()),
+            super::col_to_f64(prod::donchian(&h_col, &l_col, 2, opts, &mut budget).unwrap()),
         ];
         assert!(out.iter().all(|line| line[0].is_nan()));
         assert_eq!(out.map(|line| line[1..].to_vec()), [high[1..].to_vec(), low[1..].to_vec(), high[1..].to_vec()]);
@@ -19,11 +25,16 @@ fn channel_midpoints_stay_finite_at_both_price_extremes() {
 
 #[test]
 fn midprice_rejects_unequal_high_and_low_extents() {
+    let opts = IndicatorOptions::default();
+    let mut budget = MemoryBudget::host_default();
     let high = [2.0, 4.0, 3.0, 8.0];
     let low = [1.0, 3.0];
-    assert!(ind::midprice(&high, &low, 2).is_empty());
-    assert!(ind::midprice(&low, &high, 2).is_empty());
-    let out = ind::midprice(&high[..2], &low, 2);
+    let h_col = Column::f64(high.to_vec());
+    let l_col = Column::f64(low.to_vec());
+    assert!(prod::midprice(&h_col, &l_col, 2, 0, opts, &mut budget).is_err());
+    assert!(prod::midprice(&l_col, &h_col, 2, 0, opts, &mut budget).is_err());
+    let h2 = Column::f64(high[..2].to_vec());
+    let out = super::col_to_f64(prod::midprice(&h2, &l_col, 2, 0, opts, &mut budget).unwrap());
     assert!(out[0].is_nan());
     assert_eq!(out[1..], [2.5]);
 }
@@ -35,7 +46,7 @@ fn ichimoku_displaces_finite_midpoints_near_max() {
     let lo = hi * 0.75;
     let mid = hi * 0.5 + lo * 0.5;
     let out = [(Tenkan, 1), (Kijun, 2), (SenkouA, 5), (SenkouB, 6)].map(|(line, start)| {
-        let out = ind::ichimoku(&[hi; 8], &[lo; 8], &[mid; 8], 2, 3, 4, line);
+        let out = ind::ichimoku_with_workspace(&[hi; 8], &[lo; 8], &[mid; 8], 2, 3, 4, line, false, None).unwrap();
         assert!(out[..start].iter().all(|x| x.is_nan()));
         out[start..].to_vec()
     });

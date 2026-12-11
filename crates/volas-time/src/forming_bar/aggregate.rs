@@ -168,14 +168,21 @@ impl RunningAggregate {
     ) -> Result<Self> {
         let key = [period_key(bars, tf, tz)?];
         let last_ts = last_timestamp(bars)?;
-        let positions = row_positions(bars.height(), budget)?;
-        let mut mat = MaterializationPlan::new(ROLE, 1 + usize::from(bars.height() > 1));
-        let plan = RunningAggregatePlan::new(&mut mat, bars, &positions, &key, spec)?;
-        let mut scope = budget.scope();
-        let mut admitted = mat.admit(&mut scope)?;
-        let aggregate = plan.execute(&mut admitted, spec, tf, tz, last_ts, &mut scope)?;
-        admitted.finish();
-        scope.commit();
+        let (aggregate, growth) = {
+            let mut scope = budget.scope();
+            let positions = row_positions(bars.height(), &mut scope)?;
+            let after_positions = scope.committed();
+            let mut mat = MaterializationPlan::new(ROLE, 1 + usize::from(bars.height() > 1));
+            let plan = RunningAggregatePlan::new(&mut mat, bars, &positions, &key, spec)?;
+            let mut admitted = mat.admit(&mut scope)?;
+            let aggregate = plan.execute(&mut admitted, spec, tf, tz, last_ts, &mut scope)?;
+            admitted.finish();
+            let growth = scope.committed().saturating_sub(after_positions);
+            (aggregate, growth)
+        };
+        if growth > 0 {
+            budget.charge_persistent(1, growth, ROLE)?;
+        }
         Ok(aggregate)
     }
 

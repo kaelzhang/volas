@@ -1,0 +1,361 @@
+use super::*;
+use crate::live::{CachePublication, LiveFrame};
+use volas_core::{Column, DataFrame, IndicatorOptions, MemoryBudget, VolasError};
+
+fn f64_frame(rows: usize, offset: usize) -> DataFrame {
+    DataFrame::new(
+        vec!["close".into()],
+        vec![Column::f64((offset..offset + rows).map(|i| 10.0 + (i % 19) as f64).collect())],
+        None,
+    )
+    .unwrap()
+}
+
+fn i64_frame(rows: usize, offset: usize) -> DataFrame {
+    DataFrame::new(
+        vec!["close".into()],
+        vec![Column::i64((offset..offset + rows).map(|i| 10 + (i % 19) as i64).collect())],
+        None,
+    )
+    .unwrap()
+}
+
+fn multi_col_f64_frame(rows: usize) -> DataFrame {
+    DataFrame::new(
+        vec!["close".into(), "x1".into(), "x2".into(), "x3".into()],
+        vec![
+            Column::f64((0..rows).map(|i| 10.0 + (i % 19) as f64).collect()),
+            Column::f64(vec![1.0; rows]),
+            Column::f64(vec![2.0; rows]),
+            Column::f64(vec![3.0; rows]),
+        ],
+        None,
+    )
+    .unwrap()
+}
+
+fn install_unanchored_ema(data: &mut LiveFrame, name: &str) {
+    let options = IndicatorOptions::default();
+    let node = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|c| data.frame().has_column(c)).unwrap();
+    let prepared = PreparedCache::prepare(data, &node, name, 0, options).unwrap();
+    let binding = crate::exec_resume::history::source_binding(
+        crate::operands::Frame::from(&*data).with_proof(data).with_options(options),
+        &node,
+        0,
+        data.height(),
+    )
+    .unwrap();
+    let reach = crate::lookback::reach(&node);
+    let col = crate::exec::execute(data.frame(), &node, options).unwrap();
+    let binding_key = std::sync::Arc::clone(&prepared.binding_key);
+    data.publish_computed(
+        name,
+        CachePublication::Install {
+            values: col,
+            directive: node,
+            reach,
+            states: [None, None],
+            anchors: Vec::new(),
+            options,
+            binding_key,
+            source_binding: Some(binding),
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn append_rows_in_does_not_leak_transient_lossless_cast_bytes() {
+    let base = f64_frame(16, 0);
+    let batch_f64 = f64_frame(500, 16);
+    let batch_i64 = i64_frame(500, 16);
+
+    let mut live_f64 = LiveFrame::new(base.clone()).unwrap();
+    let mut budget_f64 = MemoryBudget::with_cap(Some(4 * 1024 * 1024));
+    live_f64.append_rows_in(&batch_f64, &mut budget_f64).unwrap();
+
+    let mut live_i64 = LiveFrame::new(base).unwrap();
+    let mut budget_i64 = MemoryBudget::with_cap(Some(4 * 1024 * 1024));
+    live_i64.append_rows_in(&batch_i64, &mut budget_i64).unwrap();
+
+    assert_eq!(
+        budget_i64.committed(),
+        budget_f64.committed(),
+        "transient lossless-cast rows must not stay permanently committed to caller budget",
+    );
+}
+
+fn indexed_f64_frame(start: i64, rows: usize) -> DataFrame {
+    let idx = volas_core::Index::new(
+        None,
+        volas_core::IndexKind::Int64((start..start + rows as i64).collect::<Vec<_>>().into()),
+    )
+    .unwrap();
+    DataFrame::new(
+        vec!["close".into()],
+        vec![Column::f64((0..rows).map(|i| 10.0 + (i % 19) as f64).collect())],
+        Some(idx),
+    )
+    .unwrap()
+}
+
+fn indexed_i64_frame(start: i64, rows: usize) -> DataFrame {
+    let idx = volas_core::Index::new(
+        None,
+        volas_core::IndexKind::Int64((start..start + rows as i64).collect::<Vec<_>>().into()),
+    )
+    .unwrap();
+    DataFrame::new(
+        vec!["close".into()],
+        vec![Column::i64((0..rows).map(|i| 10 + (i % 19) as i64).collect())],
+        Some(idx),
+    )
+    .unwrap()
+}
+
+#[test]
+fn append_folded_in_does_not_leak_transient_slices_or_casts() {
+    let base = indexed_f64_frame(0, 16);
+    let batch_f64 = indexed_f64_frame(15, 500);
+    let batch_i64 = indexed_i64_frame(15, 500);
+
+    // Baseline: plain append replacing row 15 and appending 499 rows (identical net mutation).
+    let mut baseline_live = LiveFrame::new(base.clone()).unwrap();
+    let mut baseline_budget = MemoryBudget::with_cap(Some(4 * 1024 * 1024));
+    baseline_live
+        .append_rows_in(&batch_f64, &mut baseline_budget)
+        .unwrap();
+
+    let mut folded_f64 = LiveFrame::new(base.clone()).unwrap();
+    let mut budget_f64 = MemoryBudget::with_cap(Some(4 * 1024 * 1024));
+    folded_f64
+        .append_folded_in(&batch_f64, true, &mut budget_f64)
+        .unwrap();
+    assert_eq!(
+        budget_f64.committed(),
+        baseline_budget.committed(),
+        "folded same-dtype append must not permanently commit transient first_row/tail_slice bytes",
+    );
+
+    let mut folded_i64 = LiveFrame::new(base).unwrap();
+    let mut budget_i64 = MemoryBudget::with_cap(Some(4 * 1024 * 1024));
+    folded_i64
+        .append_folded_in(&batch_i64, true, &mut budget_i64)
+        .unwrap();
+    assert_eq!(
+        budget_i64.committed(),
+        baseline_budget.committed(),
+        "folded cross-dtype append must not permanently commit transient slice/cast bytes",
+    );
+}
+
+#[test]
+fn slice_rows_in_budget_does_not_mutate_source_anchors_on_failure() {
+    let mut data = LiveFrame::new(multi_col_f64_frame(1200)).unwrap();
+    install_unanchored_ema(&mut data, "ema5");
+    assert!(data.computed_anchors_ref("ema5").unwrap().nearest(599).is_none());
+
+    let mut lo = 0_u64;
+    let mut hi = 4 * 1024 * 1024_u64;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let probe = data.clone();
+        let mut b = MemoryBudget::with_cap(Some(mid));
+        if probe.slice_rows_in_budget(600, 1200, &mut b).is_ok() {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    assert!(lo > 0);
+    let mut tight = MemoryBudget::with_cap(Some(lo - 1));
+    let Err(err) = data.slice_rows_in_budget(600, 1200, &mut tight) else {
+        panic!("tight budget must refuse slice_rows_in_budget");
+    };
+    assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");
+    assert_eq!(tight.committed(), 0, "refused slice_rows_in_budget must roll back budget");
+    assert!(
+        data.computed_anchors_ref("ema5").unwrap().nearest(599).is_none(),
+        "refused slice_rows_in_budget must not leave uncharged anchors in source frame",
+    );
+}
+
+#[test]
+fn compact_to_is_atomic_when_retention_replay_produces_anchors() {
+    let mut data = LiveFrame::new(multi_col_f64_frame(1200)).unwrap();
+    install_unanchored_ema(&mut data, "ema5");
+    assert!(data.computed_anchors_ref("ema5").unwrap().nearest(599).is_none());
+
+    let mut lo = 0_u64;
+    let mut hi = 4 * 1024 * 1024_u64;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let mut probe = data.clone();
+        let mut b = MemoryBudget::with_cap(Some(mid));
+        if probe.compact_to(600, &mut b).is_ok() {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    assert!(lo > 0);
+    let _pin = data.clone();
+    let mut tight = MemoryBudget::with_cap(Some(lo - 1));
+    let err = data
+        .compact_to(600, &mut tight)
+        .expect_err("tight budget must refuse compact_to");
+    assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");
+    assert_eq!(tight.committed(), 0, "refused compact_to must roll back budget completely");
+    assert!(
+        data.computed_anchors_ref("ema5").unwrap().nearest(599).is_none(),
+        "refused compact_to must leave self.anchors completely unchanged",
+    );
+}
+
+#[test]
+fn compact_to_does_not_leak_discarded_execute_probe_budget() {
+    let options = IndicatorOptions::default();
+    let full = LiveFrame::new(f64_frame(200, 0)).unwrap();
+    let node = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|c| full.frame().has_column(c)).unwrap();
+    let mut full = full;
+    PreparedCache::prepare(&full, &node, "ema5", 0, options)
+        .unwrap()
+        .publish(&mut full)
+        .unwrap();
+    // Slice at start=50, then strip checkpoint/anchors by re-installing with origin=50, since=0.
+    let mut sliced = full.slice_rows(50, 200).unwrap();
+    let mut cont = sliced.continuation().unwrap();
+    cont.computed[0].checkpoint = None;
+    cont.lead.clear();
+    cont.lead_rows = 0;
+    let base = LiveFrame::new(sliced.frame().clone()).unwrap();
+    let bound = node.clone();
+    let reach = crate::lookback::reach(&bound);
+    sliced = base
+        .with_continuation(cont, |_| Ok((bound.clone(), reach)), |_, _| true)
+        .unwrap();
+
+    // Baseline: same frame but with history_lost already recorded, so compact_to skips execute_in.
+    let mut with_lost = sliced.clone();
+    with_lost
+        .set_computed_checkpoint("ema5", Err(Some(VolasError::Overflow("lost".into()))))
+        .unwrap();
+    let _pin_lost = with_lost.clone();
+    let mut lost_budget = MemoryBudget::with_cap(Some(4 * 1024 * 1024));
+    with_lost.compact_to(100, &mut lost_budget).unwrap();
+
+    let _pin = sliced.clone();
+    let mut budget = MemoryBudget::with_cap(Some(4 * 1024 * 1024));
+    sliced.compact_to(100, &mut budget).unwrap();
+
+    assert_eq!(
+        budget.committed(),
+        lost_budget.committed(),
+        "compact_to must not leak discarded execute_in probe bytes",
+    );
+}
+
+#[test]
+fn append_rows_in_with_compaction_and_state_share_does_not_double_charge() {
+    let options = IndicatorOptions::default();
+    let make_live = || {
+        let base = indexed_f64_frame(0, 64);
+        let mut live = LiveFrame::new(base).unwrap();
+        let node =
+            crate::bind_frame(&crate::parse("ema:5").unwrap(), &|c| live.frame().has_column(c))
+                .unwrap();
+        PreparedCache::prepare(&live, &node, "ema5", 0, options)
+            .unwrap()
+            .publish(&mut live)
+            .unwrap();
+        live.set_window(crate::live::WindowState::new(32, 0).unwrap());
+        live
+    };
+    let mut live_f64 = make_live();
+    let mut live_i64 = make_live();
+
+    // Label 0 lies in the hidden margin (0..32) of the 64-row window (capacity 32),
+    // forcing plan.compact_from() > 0 inside append_rows_in so candidate.compact_to
+    // runs and allocates a StateShare checkpoint under the same scope.
+    let batch_f64 = indexed_f64_frame(0, 10);
+    let batch_i64 = indexed_i64_frame(0, 10);
+
+    let mut budget_f64 = MemoryBudget::with_cap(Some(4 * 1024 * 1024));
+    live_f64.append_rows_in(&batch_f64, &mut budget_f64).unwrap();
+
+    let mut budget_i64 = MemoryBudget::with_cap(Some(4 * 1024 * 1024));
+    live_i64.append_rows_in(&batch_i64, &mut budget_i64).unwrap();
+
+    assert_eq!(live_f64.origin(), 32, "expected compact > 0 inside append_rows_in");
+    assert_eq!(live_i64.origin(), 32, "expected compact > 0 inside append_rows_in");
+    assert_eq!(
+        budget_i64.committed(),
+        budget_f64.committed(),
+        "compacting cross-dtype append must not leak transient cast or double-charge StateShare",
+    );
+}
+
+#[test]
+fn cache_pass_in_budget_rolls_back_on_execution_error() {
+    let df = DataFrame::new(
+        vec!["close".into()],
+        vec![Column::i64(vec![(1_i64 << 53) + 1; 64])],
+        None,
+    )
+    .unwrap();
+    let live = LiveFrame::new(df).unwrap();
+    let node = crate::bind_frame(&crate::parse("ma:3").unwrap(), &|c| live.frame().has_column(c)).unwrap();
+    let mut budget = MemoryBudget::with_cap(Some(4 * 1024 * 1024));
+    let err = PreparedCache::prepare_in(&live, &node, "ma3", 0, IndicatorOptions::default(), &mut budget)
+        .err()
+        .expect("inexact i64 must fail precision check");
+    assert!(matches!(err, VolasError::PrecisionLoss(_)), "expected PrecisionLoss, got {err:?}");
+    assert_eq!(
+        budget.committed(),
+        0,
+        "failed cache_pass_in_budget must roll back admitted output budget",
+    );
+}
+
+#[test]
+fn retained_cache_in_does_not_leak_transient_slice_or_values() {
+    let mut vals = vec![(1_i64 << 53) + 1; 10];
+    vals.extend((0..500).map(|i| 10 + i));
+    let df = DataFrame::new(vec!["close".into()], vec![Column::i64(vals)], None).unwrap();
+    let live = LiveFrame::new(df).unwrap();
+    let node = crate::bind_frame(&crate::parse("close + 1.0").unwrap(), &|c| live.frame().has_column(c)).unwrap();
+    let mut budget = MemoryBudget::with_cap(Some(4 * 1024 * 1024));
+    let prepared = PreparedCache::prepare_in(&live, &node, "plus1", 10, IndicatorOptions::default(), &mut budget)
+        .expect("retained window cache should succeed");
+    let (_, col) = prepared.into_values();
+    assert_eq!(
+        budget.committed(),
+        col.storage_bytes(),
+        "retained_cache_in must commit only final prepended column bytes, not transient slice + pre-prepend values",
+    );
+}
+
+#[test]
+fn install_computed_live_rolls_back_prepare_budget_on_publish_failure() {
+    let ast = (*crate::parse("ema:5").unwrap()).clone();
+    let df_with_conflict = DataFrame::new(
+        vec!["close".into(), "target".into()],
+        vec![
+            Column::f64((0..64).map(|i| 10.0 + i as f64).collect()),
+            Column::f64(vec![0.0; 64]),
+        ],
+        None,
+    )
+    .unwrap();
+    let mut conflicting = LiveFrame::new(df_with_conflict).unwrap();
+    let mut budget = MemoryBudget::with_cap(Some(4 * 1024 * 1024));
+    let err = conflicting
+        .install_computed("target", ast, IndicatorOptions::default(), &mut budget)
+        .expect_err("installing over conflicting data column must fail");
+    assert!(matches!(err, VolasError::Value(_)), "expected Value error, got {err:?}");
+    assert_eq!(
+        budget.committed(),
+        0,
+        "failed install_computed must roll back PreparedCache::prepare_in budget",
+    );
+}

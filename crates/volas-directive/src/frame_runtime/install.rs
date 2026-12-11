@@ -148,19 +148,22 @@ pub(super) fn retained_cache_in(
     budget: &mut MemoryBudget,
 ) -> Result<CachePass> {
     let df = input.frame();
-    let sliced = df.slice_rows_in_budget(retained, df.height(), SliceMode::ReadOnly, budget)?;
-    let (values, state, before, _) = crate::exec_resume::execute_for_live_cache_in(
-        crate::operands::Frame::from(&sliced).with_options(options),
-        node,
-        0,
-        budget,
-    )?;
-    drop(sliced);
-    let resident = StateBuffer::resident_bytes([state.as_ref(), before.as_ref()]);
-    Ok((
-        values.prepend_missing_in_budget(retained, resident, budget)?,
-        None,
-        None,
-        Vec::new(),
-    ))
+    let out = {
+        let mut scope = budget.scope();
+        let sliced =
+            df.slice_rows_in_budget(retained, df.height(), SliceMode::ReadOnly, &mut scope)?;
+        let (values, state, before, _) = crate::exec_resume::execute_for_live_cache_in(
+            crate::operands::Frame::from(&sliced).with_options(options),
+            node,
+            0,
+            &mut scope,
+        )?;
+        drop((sliced, state, before));
+        values.prepend_missing_in_budget(retained, 0, &mut scope)?
+    };
+    let out_bytes = out.storage_bytes();
+    if out_bytes > 0 {
+        budget.charge_persistent(out.len(), out_bytes, "retained cache column")?;
+    }
+    Ok((out, None, None, Vec::new()))
 }

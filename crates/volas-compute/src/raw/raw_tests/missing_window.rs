@@ -69,7 +69,7 @@ fn a_future_missing_value_never_changes_an_earlier_extremum() {
             let b = f(&later, 3).to_vec();
             assert_eq!(bits(&a), bits(&b[..3]), "{x:?}");
         }
-        let (hh, ll) = kernels::rolling_max_min(&later, &later, 3);
+        let (hh, ll) = kernels::rolling_max_min_in(&later, &later, 3, None, 0).unwrap();
         assert_eq!(bits(&hh[..3]), bits(&kernels::rolling_max(&x, 3)));
         assert_eq!(bits(&ll[..3]), bits(&kernels::rolling_min(&x, 3)));
     }

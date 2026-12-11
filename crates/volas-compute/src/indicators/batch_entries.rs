@@ -130,7 +130,7 @@ pub fn brar_ar(
 ) -> Result<Column> {
     validate_period(n)?;
     evaluate([open, high, low], warmup(n), origin, options, budget, |[open, high, low], workspace| {
-        workspace.check(open.len(), raw_lines(open.len(), 3).peak_bytes)?;
+        workspace.check(open.len(), raw_lines(open.len(), 4).peak_bytes)?;
         raw::brar_ar_with_workspace(open, high, low, n, origin, Some(&workspace))
     })
 }
@@ -144,7 +144,7 @@ pub fn brar_br(
     crate::column_kernel::batch::evaluate_with_support(
         [high, low, close], n, [support.as_slice(), support.as_slice(), close_support.as_slice()],
         origin, options, budget, |[high, low, close], workspace| {
-            workspace.check(high.len(), raw_lines(high.len(), 3).peak_bytes)?;
+            workspace.check(high.len(), raw_lines(high.len(), 4).peak_bytes)?;
             raw::brar_br_with_workspace(high, low, close, n, origin, Some(&workspace))
         },
     )

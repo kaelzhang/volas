@@ -233,15 +233,6 @@ fn a_declined_mama_stage_preserves_both_ordinary_and_shared_tail_outputs() {
 }
 
 #[test]
-fn bank_resume_at_the_largest_single_period_preserves_an_empty_tail() {
-    let stage = ind::MaStage::ema(usize::MAX);
-    let words = [42.0, 0.0, 0.0];
-    let mut state = words;
-    assert!(stage.advance_periods(usize::MAX, &[], Some(0), &mut state).is_some());
-    assert_eq!(state, words);
-}
-
-#[test]
 fn recursive_ppo_declined_step_preserves_caller_next_buffer() {
     let seed: Vec<f64> = (0..40).map(|i| 10.0 + (i % 5) as f64).collect();
     let mut faults = Vec::new();

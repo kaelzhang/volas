@@ -481,33 +481,6 @@ impl MamaState {
     }
 }
 
-pub(super) fn mama_continue_state(
-    price: &[f64], fast: f64, slow: f64, from: usize, state: &[f64],
-) -> Option<Vec<f64>> {
-    mama_continue::<true>(price, fast, slow, from, state, |_, _| {})
-}
-
-fn mama_continue<const COMPLETE: bool>(
-    price: &[f64], fast_limit: f64, slow_limit: f64, from: usize, state: &[f64],
-    mut emit: impl FnMut(usize, &MamaState),
-) -> Option<Vec<f64>> {
-    let mut core = ht_core_resume_setup::<COMPLETE>(state, from, price.len(), PERIOD_START, MamaState::WORDS)?;
-    let mut average = MamaState::read_in::<COMPLETE>(state.get(CORE_STATE_LEN..)?)?;
-    let n = price.len();
-    for today in from..n {
-        let b = core.step(price, today);
-        mama_step(
-            &b,
-            price[today],
-            fast_limit,
-            slow_limit,
-            &mut average,
-        );
-        emit(today, &average);
-    }
-    Some(core.serialize_with_tail(&average.words()))
-}
-
 /// One MAMA/FAMA row written into caller-owned state, with no allocation.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mama_resume_one(price: &[f64], fast: f64, slow: f64, fama_line: bool, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
@@ -533,21 +506,6 @@ pub fn mama_state_admits(state: &[f64]) -> bool {
 /// The scale of the MAMA value when the adaptive PPO leg projects its result.
 pub(crate) fn mama_decay_scale(state: &[f64]) -> Option<ScalePower> {
     Some(MamaState::read_in::<true>(state.get(CORE_STATE_LEN..)?)?.scale)
-}
-
-/// Shift every price-valued word in a serialized MAMA kernel by `2^shift`.
-#[cold]
-#[inline(never)]
-pub(crate) fn mama_scale_state(kernel: &mut [f64], shift: i32) -> Option<()> {
-    let core_slice: &[f64; CORE_STATE_LEN] = kernel.get(..CORE_STATE_LEN)?.try_into().ok()?;
-    let mut core = HtCoreState::deserialize_in::<true>(core_slice)?;
-    let mut average = MamaState::read_in::<true>(&kernel[CORE_STATE_LEN..])?;
-    core.rescale_units(shift)?;
-    average.mama = volas_numeric::ieee::shift(average.mama, shift);
-    average.fama = volas_numeric::ieee::shift(average.fama, shift);
-    core.write_state(&mut kernel[..CORE_STATE_LEN]);
-    kernel[CORE_STATE_LEN..].copy_from_slice(&average.words());
-    Some(())
 }
 
 /// Whether every stored price-valued word in a serialized MAMA kernel lies below `limit`.

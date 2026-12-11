@@ -3,7 +3,7 @@ use crate::pass::States;
 use crate::raw::codec_test_support::{capture_words, resume_batch, resume_one};
 use crate::raw::indicators::{
     adosc, alma, cmo, cmo_pass_with, generic_ma, kdj_d, kdj_j, kdj_k, rsi, rsi_pass_with, swma,
-    t3, t3_final_state, t3_pass, t3_resume_one, CumulativeVolume, KdjLine, MaStage,
+    t3, t3_final_state, t3_pass, t3_resume_one, CumulativeVolume, KdjLine,
 };
 use crate::IndicatorKernel;
 
@@ -66,20 +66,6 @@ fn t3_combines_subnormal_stages_before_rounding() {
 fn generic_t3_preserves_subnormal_constants() {
     for q in [Q, -Q] {
         assert_eq!(&generic_ma(&[q; 16], 3, 8, 0)[12..], &[q; 4]);
-    }
-}
-
-#[test]
-fn t3_period_bank_preserves_subnormal_constants_in_seed_and_continuation() {
-    let stage = MaStage::new(4, 8).unwrap();
-    for q in [Q, -Q] {
-        let data = [q; 21];
-        let from = 19;
-        let mut state = [0.0; 12];
-        stage.advance_periods(3, &data[..from], None, &mut state).unwrap();
-        assert_eq!(state, [q; 12]);
-        stage.advance_periods(3, &data, Some(from), &mut state).unwrap();
-        assert_eq!(state, [q; 12]);
     }
 }
 

@@ -118,28 +118,12 @@ fn van_herk_in(
 }
 
 /// Fused rolling max of `high` and rolling min of `low` over `period` in a single van
-/// Herk traversal. Hold only the preceding block's suffix extrema, and combine them
-/// with the current block's running prefix extrema. The scratch stays proportional to
-/// the period; the two output columns are written directly. A window holding a missing
-/// value is NaN (the reduction itself steps
-/// over it, then [`missing::blank_windows`] blanks the windows holding it). Bit-identical
-/// to [`rolling_max`] and [`rolling_min`] — min/max are exact and order-independent.
-pub fn rolling_max_min(high: &[f64], low: &[f64], period: usize) -> (Vec<f64>, Vec<f64>) {
-    let n = high.len();
-    if n != low.len() {
-        return (Vec::new(), Vec::new());
-    }
-    let mut hh = vec![f64::NAN; n];
-    let mut ll = vec![f64::NAN; n];
-    if period == 0 || period > n {
-        return (hh, ll);
-    }
-    let mut suffix = vec![(f64::NEG_INFINITY, f64::INFINITY); period];
-    rolling_max_min_into(high, low, period, &mut hh, &mut ll, &mut suffix);
-    (hh, ll)
-}
-
-/// Fallible workspace-admitted version of [`rolling_max_min`].
+/// Herk traversal with workspace admission. Hold only the preceding block's suffix extrema,
+/// and combine them with the current block's running prefix extrema. The scratch stays
+/// proportional to the period; the two output columns are written directly. A window
+/// holding a missing value is NaN (the reduction itself steps over it, then
+/// [`missing::blank_windows`] blanks the windows holding it). Bit-identical to
+/// [`rolling_max_in`] and [`rolling_min_in`] — min/max are exact and order-independent.
 pub(crate) fn rolling_max_min_in(
     high: &[f64],
     low: &[f64],

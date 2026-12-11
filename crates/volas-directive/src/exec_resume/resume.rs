@@ -73,7 +73,13 @@ pub(crate) fn execute_resume_in(
     // removed. The cache path keeps raw coverage for as long as it is available.
     let resident = values.allocated_bytes() + super::history::checkpoint_bytes(state);
     let closed_at = point.binding().covered.end;
-    let point = super::history::retain_checkpoint(admitted.with_resident(resident), &node, point, closed_at)?;
+    let point = super::history::retain_checkpoint_in(
+        admitted.with_resident(resident),
+        &node,
+        point,
+        closed_at,
+        &mut scope,
+    )?;
     scope.charge_persistent(
         values.len(),
         values.storage_bytes() + super::history::checkpoint_bytes(&point),

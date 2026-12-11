@@ -137,11 +137,21 @@ pub fn stoch_momentum_signal(
     stoch_momentum_pass(high, low, close, k, d, Some(signal), &mut ())
 }
 
-/// Shift a series forward by `k` bars: `out[i] = x[i-k]` (NaN for the first `k`). Used to
-/// displace Ichimoku's leading spans to the bar where they are read (a causal, leading-NaN
-/// line — the future projection beyond the data is a charting concern, not a value one).
-fn shift_forward(x: &[f64], k: usize) -> Vec<f64> {
-    (0..x.len()).map(|i| if i >= k { x[i - k] } else { f64::NAN }).collect()
+/// Shift a series forward in place by `k` bars: `out[i] = x[i-k]` (NaN for the first `k`).
+/// Used to displace Ichimoku's leading spans to the bar where they are read (a causal,
+/// leading-NaN line — the future projection beyond the data is a charting concern, not a
+/// value one).
+fn shift_forward_in_place(buf: &mut [f64], k: usize) {
+    let n = buf.len();
+    if k == 0 || n == 0 {
+        return;
+    }
+    if k >= n {
+        buf.fill(f64::NAN);
+        return;
+    }
+    buf.copy_within(..n - k, k);
+    buf[..k].fill(f64::NAN);
 }
 
 /// Which Ichimoku line to emit.
@@ -159,21 +169,8 @@ pub enum IchimokuLine {
 /// bars to the bar where they apply; Chikou = the close (the lagging span — plotted `kijun`
 /// bars back, returned causally so it never depends on a future bar). Source: StockCharts /
 /// Fidelity — Ichimoku Cloud.
-pub fn ichimoku(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    tenkan: usize,
-    kijun: usize,
-    senkou_b: usize,
-    line: IchimokuLine,
-) -> Vec<f64> {
-    ichimoku_with(high, low, close, tenkan, kijun, senkou_b, line, false)
-}
-
-/// Ichimoku with an admitted Chikou copy (`true` requires finite inputs).
 #[allow(clippy::too_many_arguments)]
-pub fn ichimoku_with(
+pub(crate) fn ichimoku_with_workspace(
     high: &[f64],
     low: &[f64],
     close: &[f64],
@@ -182,23 +179,36 @@ pub fn ichimoku_with(
     senkou_b: usize,
     line: IchimokuLine,
     complete: bool,
-) -> Vec<f64> {
-    if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
-    let midpoint = |period| super::super::midprice(high, low, period);
+    workspace: Option<&volas_core::materialization::AdmittedWorkspace>,
+) -> volas_core::Result<Vec<f64>> {
+    if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
+    let midpoint = |period| -> volas_core::Result<Vec<f64>> {
+        let (mut out, ll) = kernels::rolling_max_min_in(high, low, period, workspace, 0)?;
+        for (h, l) in out.iter_mut().zip(ll) {
+            *h = volas_numeric::algebra::midpoint(*h, l);
+        }
+        Ok(out)
+    };
     match line {
         IchimokuLine::Tenkan => midpoint(tenkan),
         IchimokuLine::Kijun => midpoint(kijun),
         IchimokuLine::SenkouA => {
-            let (mut th, tl) = kernels::rolling_max_min(high, low, tenkan);
-            let (kh, kl) = kernels::rolling_max_min(high, low, kijun);
+            let (mut th, tl) = kernels::rolling_max_min_in(high, low, tenkan, workspace, 0)?;
+            let live = (th.capacity() + tl.capacity()) as u128 * size_of::<f64>() as u128;
+            let (kh, kl) = kernels::rolling_max_min_in(high, low, kijun, workspace, live)?;
             for (i, high) in th.iter_mut().enumerate() {
                 *high = mean_of_four_extrema([*high, tl[i], kh[i], kl[i]]);
             }
             drop((tl, kh, kl));
-            shift_forward(&th, kijun)
+            shift_forward_in_place(&mut th, kijun);
+            Ok(th)
         }
-        IchimokuLine::SenkouB => shift_forward(&midpoint(senkou_b), kijun),
-        IchimokuLine::Chikou => missing::map_terms(close.len(), 0, complete, |i| [close[i]], |_, [c]| c),
+        IchimokuLine::SenkouB => {
+            let mut out = midpoint(senkou_b)?;
+            shift_forward_in_place(&mut out, kijun);
+            Ok(out)
+        }
+        IchimokuLine::Chikou => missing::map_terms_in(close.len(), 0, complete, workspace, 0, |i| [close[i]], |_, [c]| c),
     }
 }
 

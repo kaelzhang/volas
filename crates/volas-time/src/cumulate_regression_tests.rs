@@ -456,6 +456,7 @@ mod fold_layout_admission {
             &rows,
             |_| CombineOp::Sum,
             Default::default(),
+            &mut MemoryBudget::host_default(),
         )
         .unwrap();
         let bar = bars.bar(0).unwrap();
@@ -480,6 +481,7 @@ mod fold_layout_admission {
             &rows,
             |_| CombineOp::Sum,
             Default::default(),
+            &mut MemoryBudget::host_default(),
         )
         .unwrap();
         assert_eq!(bars.rows().column("x").unwrap().dtype(), DType::I64);
@@ -496,6 +498,7 @@ mod fold_layout_admission {
             &rows,
             |_| CombineOp::Sum,
             Default::default(),
+            &mut MemoryBudget::host_default(),
         )
         .unwrap();
         let bar = bars.bar(0).unwrap();

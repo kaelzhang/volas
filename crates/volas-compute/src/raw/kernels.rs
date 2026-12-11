@@ -31,7 +31,6 @@ pub(crate) use extrema::{
 pub(super) use extrema::{rolling_extrema, rolling_max_min_into};
 #[cfg(test)]
 pub use extrema::{rolling_max, rolling_min};
-pub use extrema::rolling_max_min;
 pub(crate) use sma::{
     mean_from_sum, sma_internal_pair, sma_internal_pass, sma_row, sma_slid_pass,
     sma_step, try_window_sum_careful, SMA_STATE,
@@ -488,40 +487,11 @@ pub(crate) fn cascade_final<const S: usize>(
 /// output), fused into a single pass — a lattice where every bar advances all stages,
 /// stage `j` consuming stage `j-1`'s *current* output. Returns the final stage.
 ///
-/// Staggered warmup ([`cascade_warmup`]): the output is valid from `S·(period-1)` rows
-/// after the first present input. Bit-identical to chaining [`ema_seeded`] `S` times
-/// (same SMA seed, same step), but one traversal and one allocation instead of `S` of
-/// each. `S` is a const generic so the per-bar `[f64; S]` cascade is scalarised into
-/// registers and unrolled (no per-stage memory traffic). For cascaded-EMA indicators
-/// (TRIX).
-pub fn ema_cascade<const S: usize>(data: &[f64], period: usize) -> Vec<f64> {
-    ema_cascade_with_state::<S>(data, period).0
-}
-
-pub(crate) fn ema_cascade_with_state<const S: usize>(
-    data: &[f64],
-    period: usize,
-) -> (Vec<f64>, Option<[f64; S]>) {
-    let n = data.len();
-    let mut out = vec![f64::NAN; n];
-    let k = smoothing::ema_k(period);
-    let step = |prev: f64, x: f64| smoothing::ema(prev, x, k);
-    let Some((lookback, mut e)) = cascade_warmup_f64::<S>(data, period, false, step) else {
-        return (out, None);
-    };
-    out[lookback] = e[S - 1];
-    for (i, slot) in out.iter_mut().enumerate().skip(lookback + 1) {
-        cascade_step(&mut e, data[i], step);
-        *slot = e[S - 1];
-    }
-    (out, Some(e))
-}
-
-/// The seeded stage vector `[e0..e_{S-1}]` of [`ema_cascade`] *after consuming all of
+/// The seeded stage vector `[e0..e_{S-1}]` of [`ema_cascade_in`] *after consuming all of
 /// `data`* — the cascade state as of the last row, the seed a TRIX resume needs to
 /// continue at row `n`. `None` if the cascade never fully seeds (the output is all-NaN →
 /// keep the full-recompute fallback). Runs the exact warmup + per-bar lattice of
-/// [`ema_cascade`], so the captured stages are bit-identical.
+/// [`ema_cascade_in`], so the captured stages are bit-identical.
 pub fn ema_cascade_final<const S: usize>(data: &[f64], period: usize) -> Option<[f64; S]> {
     let k = smoothing::ema_k(period);
     cascade_final(data, period, move |prev: f64, x: f64| {
@@ -531,7 +501,7 @@ pub fn ema_cascade_final<const S: usize>(data: &[f64], period: usize) -> Option<
 
 /// Advance an `S`-deep EMA cascade one bar from the carried stage vector `e` (each stage
 /// consumes the previous stage's *current* output), each an EMA over `period`. The exact
-/// lattice step of [`ema_cascade`] / [`ema_cascade_final`], shared by the TRIX / DEMA /
+/// lattice step of [`ema_cascade_in`] / [`ema_cascade_final`], shared by the TRIX / DEMA /
 /// TEMA resumes. The period is nonzero by its type: a zero period has no EMA weight.
 ///
 /// ```compile_fail,E0308
@@ -544,13 +514,47 @@ pub fn ema_cascade_step<const S: usize>(e: &mut [f64; S], x: f64, period: NonZer
     cascade_step(e, x, |prev: f64, x: f64| smoothing::ema(prev, x, k));
 }
 
-/// EWMA seeded with an explicit initial value (used by KDJ).
-#[inline]
-pub fn ewma_with_init(data: &[f64], period: usize, init: f64) -> Vec<f64> {
+/// Staggered warmup ([`cascade_warmup`]): the output is valid from `S·(period-1)` rows
+/// after the first present input. Bit-identical to chaining [`ema_seeded`] `S` times
+/// (same SMA seed, same step), but one traversal and one allocation instead of `S` of
+/// each. `S` is a const generic so the per-bar `[f64; S]` cascade is scalarised into
+/// registers and unrolled (no per-stage memory traffic). For cascaded-EMA indicators
+/// (TRIX).
+pub(crate) fn ema_cascade_in<const S: usize>(
+    data: &[f64],
+    period: usize,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+    resident: u128,
+) -> volas_core::Result<Vec<f64>> {
     let n = data.len();
-    let mut result = vec![f64::NAN; n];
-    if n == 0 || period == 0 {
-        return result; // a zero period has no weight
+    let mut out = workspace.alloc_vec(n, resident)?;
+    out.resize(n, f64::NAN);
+    let k = smoothing::ema_k(period);
+    let step = |prev: f64, x: f64| smoothing::ema(prev, x, k);
+    let Some((lookback, mut e)) = cascade_warmup_f64::<S>(data, period, false, step) else {
+        return Ok(out);
+    };
+    out[lookback] = e[S - 1];
+    for (i, slot) in out.iter_mut().enumerate().skip(lookback + 1) {
+        cascade_step(&mut e, data[i], step);
+        *slot = e[S - 1];
+    }
+    Ok(out)
+}
+
+/// EWMA seeded with an explicit initial value (used by KDJ), workspace-admitted.
+pub(crate) fn ewma_with_init_in(
+    data: &[f64],
+    period: usize,
+    init: f64,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+    resident: u128,
+) -> volas_core::Result<Vec<f64>> {
+    let n = data.len();
+    let mut result = workspace.alloc_vec(n, resident)?;
+    result.resize(n, f64::NAN);
+    if data.is_empty() || period == 0 {
+        return Ok(result); // a zero period has no weight
     }
     let weight = smoothing::Weighted::new(1.0 / period as f64);
     if smoothing::weighted_prices_in_range(std::iter::once(init).chain(data.iter().copied())) {
@@ -566,7 +570,7 @@ pub fn ewma_with_init(data: &[f64], period: usize, init: f64) -> Vec<f64> {
             *target = prev;
         }
     }
-    result
+    Ok(result)
 }
 
 /// The length of [`mean_std_row`]'s resumable state: the [`Slide`] of `[Σx, Σ(x − K)²]`.
@@ -684,7 +688,8 @@ mod tests {
     fn empty_input_and_invalid_periods_return_nan() {
         let empty = Vec::<f64>::new();
         assert_eq!(sma(&empty, 3, 0).len(), 0);
-        assert_eq!(ewma_with_init(&empty, 3, 0.0).len(), 0);
+        let ws = crate::raw::codec_test_support::workspace();
+        assert_eq!(ewma_with_init_in(&empty, 3, 0.0, &ws, 0).unwrap().len(), 0);
 
         let d = vec![1.0, 2.0];
         assert!(rolling_min(&d, 5).iter().all(|x| x.is_nan())); // period > n
@@ -874,17 +879,19 @@ mod tests {
             .iter()
             .all(|x| x.is_nan()));
 
-        // ema_cascade: zero period, and lookback exceeding the input length.
-        assert!(ema_cascade::<3>(&[1.0, 2.0], 0).iter().all(|x| x.is_nan()));
-        assert!(ema_cascade::<3>(&[1.0, 2.0, 3.0], 5)
+        // ema_cascade_in: zero period, and lookback exceeding the input length.
+        let ws = crate::raw::codec_test_support::workspace();
+        assert!(ema_cascade_in::<3>(&[1.0, 2.0], 0, &ws, 0).unwrap().iter().all(|x| x.is_nan()));
+        assert!(ema_cascade_in::<3>(&[1.0, 2.0, 3.0], 5, &ws, 0)
+            .unwrap()
             .iter()
             .all(|x| x.is_nan()));
 
-        // rolling_max_min: invalid period, then an interior missing value, blanked in
+        // rolling_max_min_in: invalid period, then an interior missing value, blanked in
         // the windows holding it only.
-        let (hh, ll) = rolling_max_min(&[1.0, 2.0], &[1.0, 2.0], 0);
+        let (hh, ll) = rolling_max_min_in(&[1.0, 2.0], &[1.0, 2.0], 0, None, 0).unwrap();
         assert!(hh.iter().all(|x| x.is_nan()) && ll.iter().all(|x| x.is_nan()));
-        let (hh, ll) = rolling_max_min(&[1.0, f64::NAN, 3.0, 4.0], &[1.0, 2.0, 3.0, 4.0], 2);
+        let (hh, ll) = rolling_max_min_in(&[1.0, f64::NAN, 3.0, 4.0], &[1.0, 2.0, 3.0, 4.0], 2, None, 0).unwrap();
         assert!(hh[1].is_nan() && hh[2].is_nan());
         assert_eq!(hh[3], 4.0);
         assert_eq!(ll[1..], [1.0, 2.0, 3.0]);

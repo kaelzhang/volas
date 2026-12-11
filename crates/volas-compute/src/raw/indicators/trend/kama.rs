@@ -1,9 +1,8 @@
 //! Kaufman Adaptive Moving Average (KAMA) and its adaptive smoothing constant.
 
 use volas_numeric::exact::Csum;
-use volas_numeric::ieee::compensated_add;
 use volas_numeric::scale::{ScalePower, Magnitude};
-use volas_numeric::wide::{Wide, WideSum};
+use volas_numeric::wide::Wide;
 use crate::raw::smoothing;
 
 /// Kaufman Adaptive Moving Average (TA-Lib KAMA). The smoothing constant adapts each
@@ -235,33 +234,6 @@ fn kama_sc_wide_by(len: usize, at: impl Fn(usize) -> f64) -> f64 {
     kama_sc(period_roc, sum.value())
 }
 
-/// Advance a composed KAMA without imposing the average's units on its volatility window.
-pub(super) fn kama_chained_wide(
-    len: usize, at: impl Fn(usize) -> Wide, value: f64,
-    from: ScalePower, next: &mut [f64],
-) -> (Wide, ScalePower) {
-    let newest = at(len - 1);
-    let raw = newest.value();
-    let mut sum = Csum::default();
-    for i in 1..len {
-        sum.add(price_change(at(i - 1).value(), at(i).value()));
-    }
-    let start = at(0);
-    let sc = kama_sc_for::<false>(raw, start.value(), sum.value(), || {
-        let mut volatility = WideSum::default();
-        for i in 1..len {
-            volatility.add(at(i).combine(at(i - 1), |a, b| a - b).abs());
-        }
-        kama_sc_wide_values(newest.combine(start, |a, b| a - b).abs(), volatility.rounded_wide())
-    });
-    let (stored, wide, scale) = kama_step_wide(
-        value, from.unscale(value).is_finite(), from, |desired| desired.convert(value, from),
-        newest, sc, 1,
-    );
-    KamaState { kama: stored, sum_roc1: sum }.write_state(next);
-    (if stored.is_finite() { wide } else { Wide::of(stored) }, scale)
-}
-
 /// KAMA's adaptive smoothing constant `SC = (ER·(fast−slow) + slow)²` from the period
 /// ROC and the sliding sum of 1-bar changes, with `ER` clamped to 1 where the sum is no
 /// larger than the absolute ROC (TA-Lib's guard; the exact sum is zero only with the ROC, so its
@@ -280,114 +252,6 @@ fn kama_sc_ratio(er: f64) -> f64 {
     let const_diff = 2.0 / (2.0 + 1.0) - CONST_MAX; // fast − slow
     let sc = er * const_diff + CONST_MAX;
     sc * sc
-}
-
-/// Advance a KAMA bank over complete inputs. Each lane carries its own average
-/// and compensated volatility, and its window reads from the shared price series.
-pub(super) fn advance_periods(
-    lo: usize, lookback: usize, data: &[f64], cursor: Option<usize>, bounded: bool,
-    states: &mut [f64],
-) {
-    if bounded {
-        advance_as::<true>(lo, lookback, data, cursor, states);
-    } else {
-        advance_as::<false>(lo, lookback, data, cursor, states);
-    }
-}
-
-#[inline(never)]
-fn advance_as<const BOUNDED: bool>(
-    lo: usize, lookback: usize, data: &[f64], cursor: Option<usize>, states: &mut [f64],
-) {
-    let [mut averages, mut sums, mut comps]: [Vec<_>; KAMA_STATE] =
-        std::array::from_fn(|s| states.chunks_exact(KAMA_STATE).map(|entry| entry[s]).collect());
-    let hi = lo + averages.len() - 1;
-    let from = cursor.unwrap_or_else(|| {
-        let mut bad = false;
-        for row in lookback - hi + 1..=lookback {
-            let start = (lookback + 1 - row).saturating_sub(lo);
-            let x = change(data, row);
-            for (sum, comp) in sums[start..].iter_mut().zip(&mut comps[start..]) {
-                let (s, c, ok) = compensated_add(*sum, *comp, x);
-                *sum = s;
-                *comp = if ok { c } else { f64::NAN };
-                bad |= !ok;
-            }
-        }
-        averages.fill(data[lookback - 1]);
-        let start = lookback - hi;
-        let oldest = &data[start..=lookback - lo];
-        if bad {
-            repair_row(&mut averages, &mut sums, &mut comps, data, lookback, lo);
-        } else {
-            advance_row::<BOUNDED>(&mut averages, &sums, &comps, data[lookback], oldest,
-                || &data[start..=lookback]);
-        }
-        lookback + 1
-    });
-    for row in from..data.len() {
-        let x = data[row];
-        let newest = change(data, row);
-        let start = row - hi;
-        let oldest = &data[start..=row - lo];
-        let prior = &data[start - 1..row - lo];
-        let mut bad = false;
-        for (((sum, comp), &old), &prev) in sums.iter_mut().zip(&mut comps).zip(oldest.iter().rev()).zip(prior.iter().rev()) {
-            let (s, c, exact) = Csum::slide_words(*sum, *comp, price_change(prev, old), newest);
-            *sum = s;
-            *comp = if exact { c } else { f64::NAN };
-            bad |= !exact;
-        }
-        if bad {
-            repair_row(&mut averages, &mut sums, &mut comps, data, row, lo);
-        } else {
-            advance_row::<BOUNDED>(&mut averages, &sums, &comps, x, oldest, || &data[start..=row]);
-        }
-    }
-    for (i, state) in states.chunks_exact_mut(KAMA_STATE).enumerate() {
-        let sum_roc1 = Csum::from_parts(sums[i], comps[i], !comps[i].is_nan());
-        KamaState { kama: averages[i], sum_roc1 }.write_state(state);
-    }
-}
-
-#[inline(always)]
-fn advance_row<'a, const BOUNDED: bool>(
-    averages: &mut [f64], sums: &[f64], comps: &[f64], x: f64, oldest: &[f64],
-    window: impl FnOnce() -> &'a [f64],
-) {
-    let lanes = averages.iter_mut().zip(sums).zip(comps).zip(oldest.iter().rev());
-    if BOUNDED {
-        // Without a window index, the bounded updates can vectorize across periods.
-        for (((prev, sum), comp), &old) in lanes {
-            *prev = kama_step::<true>(*prev, x, old, sum + comp, || unreachable!());
-        }
-    } else {
-        let window = window();
-        let last = oldest.len() - 1;
-        for (i, (((prev, sum), comp), &old)) in lanes.enumerate() {
-            *prev = kama_step::<false>(*prev, x, old, sum + comp, || kama_sc_wide(&window[last - i..]));
-        }
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn repair_row(
-    averages: &mut [f64], sums: &mut [f64], comps: &mut [f64], data: &[f64], row: usize, lo: usize,
-) {
-    let x = data[row];
-    for (i, ((prev, sum), comp)) in averages.iter_mut().zip(sums).zip(comps).enumerate() {
-        let period = lo + i;
-        let total = if comp.is_nan() {
-            let v = volatility(&data[row - period..=row]);
-            [*sum, *comp] = v.state();
-            v.value()
-        } else {
-            *sum + *comp
-        };
-        let start = row - period;
-        *prev = kama_step::<false>(*prev, x, data[start], total, || kama_sc_wide(&data[start..=row]));
-    }
 }
 
 /// Final KAMA state `[kama, sum_roc1, comp]` as of the last row: the KAMA value at

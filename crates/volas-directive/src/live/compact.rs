@@ -63,6 +63,7 @@ impl LiveFrame {
         let held = origin.saturating_sub(self.lead_rows());
         let earliest = held.max(head.saturating_sub(super::ANCHOR_SPACING));
         let mut updates: Vec<(String, CompactionCheckpoint)> = Vec::new();
+        let mut staged_anchors: Vec<(String, Vec<super::Checkpoint>)> = Vec::new();
         for (name_arc, meta) in &self.computed {
             if !meta.reach.history.recursive() || meta.since >= head {
                 continue;
@@ -113,7 +114,7 @@ impl LiveFrame {
             let checkpoint_at = self
                 .computed_checkpoint(name)
                 .map_or(at, |cp| cp.at.max(at));
-            let checkpoint = match crate::replay::checkpoint_for_retention_in(
+            let staged = match crate::replay::stage_checkpoint_for_retention_in(
                 self,
                 name,
                 checkpoint_at,
@@ -121,34 +122,48 @@ impl LiveFrame {
                 budget,
             ) {
                 Ok(None) if checkpoint_at != at => {
-                    crate::replay::checkpoint_for_retention_in(self, name, at, head, budget)
+                    crate::replay::stage_checkpoint_for_retention_in(self, name, at, head, budget)
                 }
                 result => result,
             };
-            let checkpoint = match checkpoint {
+            let (checkpoint, anchors) = match staged {
                 Err(error @ (VolasError::Overflow(_) | VolasError::PrecisionLoss(_))) => {
-                    Err(Some(error))
+                    (Err(Some(error)), Vec::new())
                 }
                 Err(error) => return Err(error),
-                Ok(Some(cp)) => Ok(cp),
+                Ok(Some((cp, anchors))) => (Ok(cp), anchors),
                 Ok(None) => match self.computed_history_lost(name) {
-                    Some(why) => Err(Some(why.clone())),
+                    Some(why) => (Err(Some(why.clone())), Vec::new()),
                     None => {
-                        match crate::exec::execute_in(
-                            &self.frame,
-                            &meta.directive,
-                            meta.options,
-                            budget,
-                        ) {
-                            Ok(_) => Err(None),
+                        let probe = {
+                            let mut probe_scope = budget.scope();
+                            crate::exec::execute_in(
+                                &self.frame,
+                                &meta.directive,
+                                meta.options,
+                                &mut probe_scope,
+                            )
+                        };
+                        match probe {
+                            Ok(_) => (Err(None), Vec::new()),
                             Err(
                                 error @ (VolasError::Overflow(_) | VolasError::PrecisionLoss(_)),
-                            ) => Err(Some(error)),
+                            ) => (Err(Some(error)), Vec::new()),
                             Err(error) => return Err(error),
                         }
                     }
                 },
             };
+            let kept_anchors: Vec<super::Checkpoint> = anchors
+                .into_iter()
+                .filter(|point| point.at >= head && point.at < head + kept)
+                .collect();
+            if !kept_anchors.is_empty() {
+                volas_core::reserve_row_storage(1, "compaction anchors", |n| {
+                    staged_anchors.try_reserve(n)
+                })?;
+                staged_anchors.push((name.to_owned(), kept_anchors));
+            }
             volas_core::reserve_row_storage(1, "compaction checkpoints", |n| {
                 updates.try_reserve(n)
             })?;
@@ -156,7 +171,19 @@ impl LiveFrame {
         }
 
         let mut scope = budget.scope();
-        let next_computed = self.prepare_continued_columns(start, height, updates, &mut scope)?;
+        let (mut next_computed, _) =
+            self.prepare_continued_columns(start, height, updates, &mut scope)?;
+        for (name, anchors) in staged_anchors {
+            if let (Some(meta), Some(record)) =
+                (self.computed.get(name.as_str()), next_computed.get_mut(name.as_str()))
+            {
+                for point in &anchors {
+                    self.validate_checkpoint(meta, point)?;
+                    self.check_anchor_endpoint(point)?;
+                }
+                record.anchors.keep_all_in(anchors, &mut scope)?;
+            }
+        }
         let mut mat = volas_core::MaterializationPlan::new("frame slice bytes", kept);
         let lead_plan = self.plan_lead_before(start, &next_computed, &mut mat)?;
         let can_reuse = |pos: usize| !lead_plan.shares_column(pos, self, &next_computed);

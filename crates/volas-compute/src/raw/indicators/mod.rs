@@ -33,7 +33,7 @@ pub use group_b::*;
 pub use hilbert::*;
 pub(crate) use math_ops::*;
 pub use momentum::*;
-pub use oscillators::*;
+pub(crate) use oscillators::*;
 pub use kdj::*;
 pub use statistic::*;
 pub(crate) use stochastic::*;
@@ -209,7 +209,7 @@ mod tests {
         assert!(minus_di(&f, &f, &f, 14).contains(&0.0));
         assert!(dx(&f, &f, &f, 14).contains(&0.0));
         // statistics: zero variance / zero regression denominator.
-        assert!(stddev(&f, 5, 1.0, 0).contains(&0.0));
+        assert!(stddev_pass(&f, 5, 1.0, 0, &mut ()).contains(&0.0));
         assert!(correl(&f, &f, 30, 0).contains(&0.0));
         assert!(beta(&f, &f, 5, 0).contains(&0.0));
         // oscillators: flat stochastic range; CMO's flat-window guard; volume: zero

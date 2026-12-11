@@ -26,10 +26,10 @@ impl RowSel {
     }
 
     /// The positions these rows are, in order.
-    pub(crate) fn positions(&self) -> PyResult<Vec<usize>> {
+    pub(crate) fn positions(self) -> PyResult<Vec<usize>> {
         match self {
             RowSel::Stride(stride) => stride.positions().map_err(pyerr),
-            RowSel::Positions(p) => Ok(p.clone()),
+            RowSel::Positions(p) => Ok(p),
         }
     }
 
@@ -154,4 +154,20 @@ pub(crate) fn uncarried_cached(name: &str) -> PyErr {
          a new series, which does not carry it. Read its values as a Series — \
          df.loc[rows, '{name}'] — or compute it on the selected frame."
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_sel_positions_moves_without_copy() {
+        let positions: Vec<usize> = (0..4096).collect();
+        let ptr = positions.as_ptr();
+        let sel = RowSel::Positions(positions);
+        let (out, _, bytes) = crate::entry_budget::measure(|| sel.positions().unwrap());
+        assert_eq!(out.len(), 4096);
+        assert_eq!(out.as_ptr(), ptr, "RowSel::positions copied instead of moving");
+        assert_eq!(bytes, 0, "RowSel::positions allocated {bytes} bytes on move");
+    }
 }

@@ -35,10 +35,14 @@ pub(crate) fn smooth<const N: usize>(
         let scratch = len as u128 * size_of::<f64>() as u128 + contiguous_input_bytes(data);
         return dense_output(len, lookback, scratch, budget, |workspace| {
             let values = contiguous_input(data, workspace, 0)?;
-            Ok(match average {
-                Average::Initialized(init) => crate::raw::kernels::ewma_with_init(&values, length, init),
-                _ => crate::raw::kernels::ema_cascade::<N>(&values, length),
-            })
+            let resident = match &values {
+                std::borrow::Cow::Borrowed(_) => 0,
+                std::borrow::Cow::Owned(buf) => buf.capacity() as u128 * size_of::<f64>() as u128,
+            };
+            match average {
+                Average::Initialized(init) => crate::raw::kernels::ewma_with_init_in(&values, length, init, workspace, resident),
+                _ => crate::raw::kernels::ema_cascade_in::<N>(&values, length, workspace, resident),
+            }
         });
     }
     let initial = match average {

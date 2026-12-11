@@ -125,14 +125,14 @@ fn a_deviation_follows_its_inputs_scale() {
     let base = walk(60, 6);
     for e in EXPONENTS {
         let data = scaled(&base, e);
-        follows("stddev", &ind::stddev(&data, P, 2.0, 0), &ind::stddev(&base, P, 2.0, 0), e, 1);
+        follows("stddev", &ind::stddev_pass(&data, P, 2.0, 0, &mut ()), &ind::stddev_pass(&base, P, 2.0, 0, &mut ()), e, 1);
         follows("var", &ind::var(&data, P, 0), &ind::var(&base, P, 0), e, 2);
         follows("boll", &ind::boll(&data, 20, 0), &ind::boll(&base, 20, 0), e, 1);
         follows("boll_upper", &ind::boll_upper(&data, 20, 2.0, 0), &ind::boll_upper(&base, 20, 2.0, 0), e, 1);
         follows("boll_lower", &ind::boll_lower(&data, 20, 2.0, 0), &ind::boll_lower(&base, 20, 2.0, 0), e, 1);
         follows("bbw", &ind::bbw(&data, 20, 0), &ind::bbw(&base, 20, 0), e, 0);
         for nbdev in [None, Some(2.0)] {
-            let full = if nbdev.is_some() { ind::stddev(&data, P, 2.0, 0) } else { ind::var(&data, P, 0) };
+            let full = if nbdev.is_some() { ind::stddev_pass(&data, P, 2.0, 0, &mut ()) } else { ind::var(&data, P, 0) };
             let step = resumed(60, 20, ind::var_state(&data[..20], P, 0), |r, s, n| ind::var_step(&data, P, nbdev, r, s, n));
             same("var_step", &step, &full[20..]);
         }
@@ -195,7 +195,7 @@ fn every_window_of_mixed_magnitudes_reads_its_own_rows() {
     let data = stretches();
     let n = data.len();
     let p = 4;
-    let std = ind::stddev(&data, p, 1.0, 0);
+    let std = ind::stddev_pass(&data, p, 1.0, 0, &mut ());
     let var = ind::var(&data, p, 0);
     let (mean, upper) = (ind::boll(&data, p, 0), ind::boll_upper(&data, p, 1.0, 0));
     for i in p - 1..n {

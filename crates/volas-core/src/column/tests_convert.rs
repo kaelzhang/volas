@@ -173,3 +173,47 @@ fn convert_lossless_and_assignable_enforce_caller_budget() {
     assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err}");
     assert_eq!(tiny.committed(), 0, "refused assignable conversion must not charge budget");
 }
+
+#[test]
+fn convert_lossless_and_plan_append_roll_back_budget_on_error() {
+    let mut budget = MemoryBudget::with_cap(Some(64 * 1024));
+    let err = Column::f64(vec![1.5; 256])
+        .convert_lossless(DType::I64, &mut budget)
+        .unwrap_err();
+    assert!(matches!(err, VolasError::PrecisionLoss(_)), "expected PrecisionLoss, got {err}");
+    assert_eq!(budget.committed(), 0, "failed convert_lossless must roll back budget");
+
+    let target_i64 = crate::DataFrame::new(
+        vec!["x".into()],
+        vec![Column::i64(vec![1])],
+        Some(crate::Index::new(None, crate::IndexKind::Datetime(vec![100].into(), crate::Tz::Utc)).unwrap()),
+    ).unwrap();
+    let bad_cast = crate::DataFrame::new(
+        vec!["x".into()],
+        vec![Column::f64(vec![1.5; 128])],
+        Some(crate::Index::new(
+            None,
+            crate::IndexKind::Datetime((200..328).collect::<Vec<_>>().into(), crate::Tz::Utc),
+        ).unwrap()),
+    ).unwrap();
+    let err = target_i64.plan_append_in_window(&bad_cast, 0, 0, &mut budget).err().expect("cast must fail");
+    assert!(matches!(err, VolasError::PrecisionLoss(_)), "expected PrecisionLoss, got {err}");
+    assert_eq!(budget.committed(), 0, "failed admit_rows cast must roll back budget");
+
+    let target_f64 = crate::DataFrame::new(
+        vec!["x".into()],
+        vec![Column::f64(vec![1.0, 2.0])],
+        Some(crate::Index::new(None, crate::IndexKind::Datetime(vec![100, 200].into(), crate::Tz::Utc)).unwrap()),
+    ).unwrap();
+    let out_of_order = crate::DataFrame::new(
+        vec!["x".into()],
+        vec![Column::i64(vec![3; 128])],
+        Some(crate::Index::new(
+            None,
+            crate::IndexKind::Datetime((1..129).collect::<Vec<_>>().into(), crate::Tz::Utc),
+        ).unwrap()),
+    ).unwrap();
+    let err = target_f64.plan_append_in_window(&out_of_order, 0, 0, &mut budget).err().expect("row_plan must fail");
+    assert!(matches!(err, VolasError::Value(_)), "expected Value, got {err}");
+    assert_eq!(budget.committed(), 0, "failed row_plan must roll back admit_rows budget");
+}

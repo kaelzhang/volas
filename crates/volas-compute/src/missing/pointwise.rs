@@ -22,27 +22,9 @@ impl Finiteness {
     }
 }
 
-/// Compute terms in IEEE order. An unknown input's finite check is an OR reduction
-/// alongside the value writes, so it needs neither an extra pass nor per-row result
-/// masks. Only a pass with a non-finite witness checks its terms afterwards.
-#[inline(always)]
-pub(crate) fn map_terms<const K: usize>(
-    len: usize,
-    warmup: usize,
-    complete: bool,
-    reads: impl Fn(usize) -> [f64; K],
-    value: impl Fn(usize, [f64; K]) -> f64,
-) -> Vec<f64> {
-    map_terms_impl(len, warmup, complete, reads, |i, inputs| {
-        // Any NaN or infinity makes this witness non-finite. Finite inputs
-        // may overflow it too: the cold check distinguishes that and preserves
-        // the IEEE value. Its additions vectorise with the maths.
-        let witness = inputs.into_iter().reduce(|a, b| a + b).unwrap_or(0.0);
-        (value(i, inputs), witness)
-    })
-}
-
-/// Fallible workspace-admitted version of [`map_terms`].
+/// Compute terms in IEEE order with workspace admission. An unknown input's finite check
+/// is an OR reduction alongside the value writes, so it needs neither an extra pass nor
+/// per-row result masks. Only a pass with a non-finite witness checks its terms afterwards.
 #[inline(always)]
 pub(crate) fn map_terms_in<const K: usize>(
     len: usize,
@@ -66,23 +48,6 @@ pub(crate) fn map_terms_in<const K: usize>(
         (value(i, inputs), witness)
     });
     Ok(out)
-}
-
-#[inline(always)]
-fn map_terms_impl<const K: usize>(
-    len: usize,
-    warmup: usize,
-    complete: bool,
-    reads: impl Fn(usize) -> [f64; K],
-    value_and_witness: impl Fn(usize, [f64; K]) -> (f64, f64),
-) -> Vec<f64> {
-    // This explicit bound also proves every trailing read's index nonnegative.
-    if warmup >= len {
-        return vec![f64::NAN; len];
-    }
-    let mut out = Vec::with_capacity(len);
-    fill_terms(&mut out, len, warmup, complete, reads, value_and_witness);
-    out
 }
 
 #[inline(always)]

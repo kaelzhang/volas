@@ -432,9 +432,11 @@ impl Column {
         if self.dtype() == to { return Ok(self.clone()); }
         let mut mat = crate::MaterializationPlan::new("lossless cast bytes", self.len());
         let cast = self.plan_lossless_cast(to, &mut mat, crate::Lifetime::Persistent, 0)?;
-        let mut admitted = mat.admit(budget)?;
+        let mut scope = budget.scope();
+        let mut admitted = mat.admit(&mut scope)?;
         let out = cast.execute(&mut admitted)?;
         admitted.finish();
+        scope.commit();
         Ok(out)
     }
 

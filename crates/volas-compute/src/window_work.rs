@@ -112,7 +112,7 @@ mod tests {
             let (out, used) = measure_work(BUDGET, || ind::trima(data, W, 0));
             assert!(out[N - 1].is_finite(), "trima {label}: used={used}");
 
-            let (out, used) = measure_work(BUDGET, || ind::stddev(data, W, 1.0, 0));
+            let (out, used) = measure_work(BUDGET, || ind::stddev_pass(data, W, 1.0, 0, &mut ()));
             assert!(out[N - 1].is_finite(), "stddev {label}: used={used}");
 
             let (out, used) = measure_work(BUDGET, || ind::var(data, W, 0));
@@ -190,7 +190,7 @@ mod tests {
         let ref_ma = ind::ma(&base_x, p, 0);
         let ref_wma = ind::wma(&base_x, p, 0);
         let ref_trima = ind::trima(&base_x, p, 0);
-        let ref_stddev = ind::stddev(&base_x, p, 1.0, 0);
+        let ref_stddev = ind::stddev_pass(&base_x, p, 1.0, 0, &mut ());
         let ref_var = ind::var(&base_x, p, 0);
         let ref_boll = ind::boll(&base_x, p, 0);
         let ref_upper = ind::boll_upper(&base_x, p, 2.0, 0);
@@ -221,7 +221,7 @@ mod tests {
             check_scaled("ma", &ind::ma(&sx, p, 0), &ref_ma, exp, 1);
             check_scaled("wma", &ind::wma(&sx, p, 0), &ref_wma, exp, 1);
             check_scaled("trima", &ind::trima(&sx, p, 0), &ref_trima, exp, 1);
-            check_scaled("stddev", &ind::stddev(&sx, p, 1.0, 0), &ref_stddev, exp, 1);
+            check_scaled("stddev", &ind::stddev_pass(&sx, p, 1.0, 0, &mut ()), &ref_stddev, exp, 1);
             check_scaled("var", &ind::var(&sx, p, 0), &ref_var, exp, 2);
             check_scaled("boll", &ind::boll(&sx, p, 0), &ref_boll, exp, 1);
             check_scaled("boll_upper", &ind::boll_upper(&sx, p, 2.0, 0), &ref_upper, exp, 1);
@@ -247,12 +247,12 @@ mod tests {
         assert_eq!(window_values(&spike, 4, 4, window::WindowMetric::Std(1))[3], shift(1.0, 1016));
         // Population std of [1, 1, big, 1]: sqrt(3/16) * (big - 1) -> sqrt(3)/4 * big.
         let want_pop_std = (3.0_f64.sqrt() * 0.25) * big;
-        assert!((ind::stddev(&spike, 4, 1.0, 0)[3] - want_pop_std).abs() <= want_pop_std * 2.0 * f64::EPSILON);
+        assert!((ind::stddev_pass(&spike, 4, 1.0, 0, &mut ())[3] - want_pop_std).abs() <= want_pop_std * 2.0 * f64::EPSILON);
         // After spike leaves at row 6? Row 5 window is [big, 1, 1, 1]; row 6 isn't present.
         // Add one more row so spike leaves completely at row 6 -> exact [1, 1, 1, 1]: mean=1, std=0!
         let spike_leave = [1.0, 1.0, big, 1.0, 1.0, 1.0, 1.0];
         assert_eq!(ind::ma(&spike_leave, 4, 0)[6], 1.0);
-        assert_eq!(ind::stddev(&spike_leave, 4, 1.0, 0)[6], 0.0);
+        assert_eq!(ind::stddev_pass(&spike_leave, 4, 1.0, 0, &mut ())[6], 0.0);
         assert_eq!(window_values(&spike_leave, 4, 4, window::WindowMetric::Std(1))[6], 0.0);
         assert_eq!(ind::wma(&spike_leave, 4, 0)[6], 1.0);
         assert_eq!(ind::linearreg(&spike_leave, 4, 0)[6], 1.0);
@@ -525,7 +525,7 @@ mod tests {
         );
         assert_eq!(
             volas_numeric::window::window_shifted_var_stat([1.0, 1.0, 2.0_f64.powi(600)].into_iter(), 1.0, 3, Some(1.0)),
-            ind::stddev(&[1.0, 1.0, 2.0_f64.powi(600)], 3, 1.0, 0)[2]
+            ind::stddev_pass(&[1.0, 1.0, 2.0_f64.powi(600)], 3, 1.0, 0, &mut ())[2]
         );
         assert_eq!(
             volas_numeric::window::window_shifted_mean_std([1.0, 1.0, 2.0_f64.powi(600)].into_iter(), 1.0, 3, 0).1,
@@ -564,7 +564,7 @@ mod tests {
         let p = 5usize;
 
         let ref_var = ind::var(&base, p, 0);
-        let ref_std = ind::stddev(&base, p, 1.0, 0);
+        let ref_std = ind::stddev_pass(&base, p, 1.0, 0, &mut ());
         let ref_up = ind::boll_upper(&base, p, 2.0, 0);
         let ref_lo = ind::boll_lower(&base, p, 2.0, 0);
         let ref_bbw = ind::bbw(&base, p, 0);
@@ -588,7 +588,7 @@ mod tests {
         for exp in [-900, -520, 504, 508, 513, 900] {
             let scaled: Vec<f64> = base.iter().map(|&x| shift(x, exp)).collect();
             let got_var = ind::var(&scaled, p, 0);
-            let got_std = ind::stddev(&scaled, p, 1.0, 0);
+            let got_std = ind::stddev_pass(&scaled, p, 1.0, 0, &mut ());
             let got_up = ind::boll_upper(&scaled, p, 2.0, 0);
             let got_lo = ind::boll_lower(&scaled, p, 2.0, 0);
             let got_bbw = ind::bbw(&scaled, p, 0);
@@ -635,7 +635,7 @@ mod tests {
         ];
         let tp = 3usize;
         let t_var = ind::var(&trans, tp, 0);
-        let t_std = ind::stddev(&trans, tp, 1.0, 0);
+        let t_std = ind::stddev_pass(&trans, tp, 1.0, 0, &mut ());
         let _t_up = ind::boll_upper(&trans, tp, 2.0, 0);
         let mut vst = ind::var_state(&trans[..tp], tp, 0).unwrap();
         let mut vnx = vst.clone();

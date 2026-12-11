@@ -8,7 +8,7 @@ fn outputs(o: &[f64], h: &[f64], l: &[f64], c: &[f64], v: &[f64]) -> Vec<Vec<f64
         ind::wclprice(h, l, c), ind::bop(o, h, l, c), ind::change(c, 2),
         ind::iii(h, l, c, v), ind::emv(h, l, v, 5, 0), ind::kst(c, 0),
         ind::coppock(c, 5, 14, 11, 0), ind::wvad(o, h, l, c, v, 5, 0),
-        ind::ichimoku(h, l, c, 9, 26, 52, ind::IchimokuLine::Chikou),
+        ind::ichimoku_with_workspace(h, l, c, 9, 26, 52, ind::IchimokuLine::Chikou, false, None).unwrap(),
     ];
     let inc_col = crate::indicators::increase(
         &volas_core::Column::f64(c.to_vec()),

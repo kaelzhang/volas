@@ -240,40 +240,6 @@ fn gain_loss_series<const BOUNDED: bool, S: crate::pass::StateSink>(close: &[f64
     out
 }
 
-/// Donchian middle channel (`(hhv + llv) / 2`).
-#[cfg(test)]
-pub fn donchian(high: &[f64], low: &[f64], period: usize) -> Vec<f64> {
-    midprice(high, low, period)
-}
-
-/// Midpoint over `period` of a single series: `(max + min) / 2` (TA-Lib MIDPOINT).
-/// Lookback `period-1`.
-#[cfg(test)]
-pub fn midpoint(data: &[f64], period: usize) -> Vec<f64> {
-    midprice(data, data, period)
-}
-
-/// Midpoint price over `period`: `(max(high) + min(low)) / 2` (TA-Lib MIDPRICE).
-/// Lookback `period-1`. (Same arithmetic as the Donchian middle channel.)
-pub fn midprice(high: &[f64], low: &[f64], period: usize) -> Vec<f64> {
-    midprice_with(high, low, period, false)
-}
-
-/// Midpoint price with an optional trusted input bound that keeps any pair sum finite.
-pub fn midprice_with(high: &[f64], low: &[f64], period: usize, bounded: bool) -> Vec<f64> {
-    let (mut out, ll) = kernels::rolling_max_min(high, low, period);
-    if bounded {
-        for (h, l) in out.iter_mut().zip(ll) {
-            *h = volas_numeric::algebra::midpoint_with::<true>(*h, l);
-        }
-    } else {
-        for (h, l) in out.iter_mut().zip(ll) {
-            *h = volas_numeric::algebra::midpoint(*h, l);
-        }
-    }
-    out
-}
-
 /// Center of Gravity oscillator (TradingView `ta.cog`, John Ehlers):
 /// `-Σ((1+i)·close[i]) / Σ(close[i])` over the trailing `period`, where `close[i]`
 /// is `i` bars back (newest weighted 1, oldest weighted `period`). A zero window

@@ -263,3 +263,38 @@ fn utf8_check_writes_merges_repeated_writes_to_same_column() {
     assert_eq!(tight2.committed(), u128::from(final_rebuilt));
     assert_eq!(df2.column("s").unwrap().str_at(0), Some("B"));
 }
+
+#[test]
+fn check_writes_releases_transient_cross_dtype_conversion_budget() {
+    let n = 1000;
+    let mut df = DataFrame::new(
+        vec!["x".into()],
+        vec![Column::f64(vec![0.0; n])],
+        None,
+    ).unwrap();
+    let rows: Vec<usize> = (0..n).collect();
+
+    // Tight budget below the 8000-byte transient conversion must refuse and leave committed at 0.
+    let mut too_small = crate::MemoryBudget::with_cap(Some(4_000));
+    let err = df
+        .check_writes(
+            vec![CellWrite { col: 0, rows: rows.clone(), values: Column::i64(vec![1; n]) }],
+            &mut too_small,
+        )
+        .unwrap_err();
+    assert!(matches!(err, VolasError::Memory(_)), "expected Memory, got {err}");
+    assert_eq!(too_small.committed(), 0);
+
+    // Budget fits one 8000-byte transient conversion; repeated writes must not leak into committed().
+    let mut budget = crate::MemoryBudget::with_cap(Some(12_000));
+    for v in 1..=3 {
+        df.check_writes(
+            vec![CellWrite { col: 0, rows: rows.clone(), values: Column::i64(vec![v; n]) }],
+            &mut budget,
+        )
+        .unwrap()
+        .land();
+        assert_eq!(budget.committed(), 0, "transient conversion bytes leaked on write {v}");
+    }
+    assert_eq!(df.column("x").unwrap().as_f64().unwrap()[0], 3.0);
+}

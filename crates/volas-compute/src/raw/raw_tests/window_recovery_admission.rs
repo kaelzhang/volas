@@ -21,22 +21,6 @@ fn check_bits(actual: &[f64], expected: &[f64]) {
 }
 
 #[test]
-fn finite_mean_recovery_reports_the_request_memory_error() {
-    let stage = raw::MaStage::new(3, 5).unwrap();
-    let ring = [f64::INFINITY; 3];
-    let wide = [2.0; 3];
-    let resident = size_of_val(&ring) as u128 + size_of_val(&wide) as u128;
-    let cap = (resident + raw::FiniteMeanRecovery::storage_bytes(stage).unwrap()) as u64;
-    assert!(matches!(
-        stage.wide_finite_mean_in(&ring, &wide, 1023, Some(workspace(cap - 1)), resident),
-        Err(VolasError::Memory(_))
-    ));
-    let result = stage.wide_finite_mean_in(&ring, &wide, 1023, Some(workspace(cap)), resident)
-        .unwrap().unwrap();
-    assert_eq!(result.at(1023), 2.0);
-}
-
-#[test]
 fn restoring_a_window_pass_reports_refusal_and_captures_points() {
     let prices = (0..72).map(|i| 2.0_f64.powi(-1020 + (i % 35) * 60)).collect::<Vec<_>>();
     let period = 36;
@@ -841,4 +825,147 @@ fn recursive_value_pass_admits_nan_rows_gather_and_scatter() {
         .expect("generous workspace must admit sparse value-only pass")
         .unwrap();
     check_bits(&got_sparse, &expected_sparse);
+}
+
+#[test]
+fn ichimoku_senkou_admits_suffix_buffer_against_budget() {
+    use volas_core::{Column, IndicatorOptions, MemoryBudget};
+    let n = 64;
+    let high_v: Vec<f64> = (0..n).map(|i| 100.0 + (i as f64 * 0.3).sin() * 5.0 + 2.0).collect();
+    let low_v: Vec<f64> = (0..n).map(|i| 100.0 + (i as f64 * 0.3).sin() * 5.0 - 2.0).collect();
+    let close_v: Vec<f64> = (0..n).map(|i| 100.0 + (i as f64 * 0.3).sin() * 5.0).collect();
+    let (high, low, close) = (
+        Column::f64(high_v.clone()),
+        Column::f64(low_v.clone()),
+        Column::f64(close_v.clone()),
+    );
+    let opts = IndicatorOptions::default();
+
+    // Measure exact budget consumed by SenkouB with small senkou_b (suffix = 32 B)
+    // vs large senkou_b = n (suffix = n * 16 = 1024 B).
+    let mut probe = MemoryBudget::with_cap(Some(1 << 20));
+    let _ = crate::indicators::ichimoku(&high, &low, &close, 9, 26, n, crate::indicators::IchimokuLine::SenkouB, 0, opts, &mut probe).unwrap();
+    let base_output = probe.limit() - probe.remaining();
+
+    // Budget that covers output + 2 * n * 8 + overhead, but NOT the n * 16 van Herk suffix buffer.
+    // Specifically: output + 2 * n * 8 + 512 < output + 2 * n * 8 + 1024.
+    let line = (n * size_of::<f64>()) as u64;
+    let tight_b = base_output as u64 + 2 * line + 512;
+    let mut budget_b = MemoryBudget::with_cap(Some(tight_b));
+    assert!(
+        matches!(
+            crate::indicators::ichimoku(&high, &low, &close, 9, 26, n, crate::indicators::IchimokuLine::SenkouB, 0, opts, &mut budget_b),
+            Err(VolasError::Memory(_))
+        ),
+        "ichimoku SenkouB must admit van Herk suffix buffer against budget"
+    );
+
+    // Same for SenkouA with kijun = n (4 lines + n * 16 suffix).
+    let tight_a = base_output as u64 + 4 * line + 512;
+    let mut budget_a = MemoryBudget::with_cap(Some(tight_a));
+    assert!(
+        matches!(
+            crate::indicators::ichimoku(&high, &low, &close, 8, n, n, crate::indicators::IchimokuLine::SenkouA, 0, opts, &mut budget_a),
+            Err(VolasError::Memory(_))
+        ),
+        "ichimoku SenkouA must admit van Herk suffix buffer against budget"
+    );
+
+    // Generous budget must succeed and match raw::ichimoku_with_workspace bit-for-bit.
+    for (line_kind, tenkan, kijun, sb) in [
+        (crate::indicators::IchimokuLine::SenkouA, 8, 16, 32),
+        (crate::indicators::IchimokuLine::SenkouB, 8, 16, 32),
+    ] {
+        let mut generous = MemoryBudget::with_cap(Some(1 << 20));
+        let col = crate::indicators::ichimoku(&high, &low, &close, tenkan, kijun, sb, line_kind, 0, opts, &mut generous).unwrap();
+        let got: Vec<f64> = (0..n).map(|i| if col.is_valid(i) { col.get_f64(i) } else { f64::NAN }).collect();
+        let expected = raw::ichimoku_with_workspace(&high_v, &low_v, &close_v, tenkan, kijun, sb, line_kind, false, None).unwrap();
+        check_bits(&got, &expected);
+    }
+}
+
+#[test]
+fn brar_and_vortex_settle_admit_all_buffers_against_workspace() {
+    let n = 32;
+    let open: Vec<f64> = (0..n).map(|i| 100.0 + i as f64).collect();
+    let high: Vec<f64> = (0..n).map(|i| 105.0 + i as f64).collect();
+    let low: Vec<f64> = (0..n).map(|i| 95.0 + i as f64).collect();
+    let close: Vec<f64> = (0..n).map(|i| 101.0 + i as f64).collect();
+    let line = (n * size_of::<f64>()) as u64;
+
+    // BRAR holds inputs (2 lines) + means (2 lines) = 4 lines simultaneously.
+    assert!(
+        matches!(
+            raw::brar_ar_with_workspace(&open, &high, &low, 4, 0, Some(&workspace(4 * line - 1))),
+            Err(VolasError::Memory(_))
+        ),
+        "brar_ar must admit inputs + means against workspace"
+    );
+    assert!(
+        matches!(
+            raw::brar_br_with_workspace(&high, &low, &close, 4, 0, Some(&workspace(4 * line - 1))),
+            Err(VolasError::Memory(_))
+        ),
+        "brar_br must admit inputs + means against workspace"
+    );
+    let brar_ar_ref = raw::brar_ar_with_workspace(&open, &high, &low, 4, 0, None).unwrap();
+    let brar_ar_got = raw::brar_ar_with_workspace(&open, &high, &low, 4, 0, Some(&workspace(4 * line))).unwrap();
+    check_bits(&brar_ar_got, &brar_ar_ref);
+
+    // Vortex settle path (triggered by an interior NaN) holds terms (2 lines) + means (2 lines) + out (1 line) = 5 lines.
+    let mut vh = high.clone();
+    vh[10] = f64::NAN;
+    assert!(
+        matches!(
+            raw::vortex_with_workspace([&vh, &low, &close], 4, true, 0, false, Some(&workspace(5 * line - 1))),
+            Err(VolasError::Memory(_))
+        ),
+        "vortex_settle must admit output buffer against workspace"
+    );
+    let vortex_ref = raw::vortex_with_workspace([&vh, &low, &close], 4, true, 0, false, None).unwrap();
+    let vortex_got = raw::vortex_with_workspace([&vh, &low, &close], 4, true, 0, false, Some(&workspace(8 * line))).unwrap();
+    check_bits(&vortex_got, &vortex_ref);
+}
+
+#[test]
+fn wma_pass_infinite_input_admits_output_against_workspace() {
+    let data = [1.0, f64::INFINITY, 2.0, 3.0, 4.0, 5.0];
+    let line = (data.len() * size_of::<f64>()) as u64;
+    assert!(
+        matches!(
+            ValueSink::run(Some(workspace(line - 1)), |sink| Ok(raw::wma_pass(&data, 2, 0, sink))),
+            Err(VolasError::Memory(_))
+        ),
+        "wma_pass infinite-input path must admit output against workspace"
+    );
+    let expected = raw::wma_pass(&data, 2, 0, &mut ());
+    let got = ValueSink::run(Some(workspace(line)), |sink| Ok(raw::wma_pass(&data, 2, 0, sink))).unwrap();
+    check_bits(&got, &expected);
+}
+
+#[test]
+fn wvad_pass_with_within_band_admits_against_workspace() {
+    let n = 16;
+    let open = vec![10.0; n];
+    let high = vec![12.0; n];
+    let low = vec![8.0; n];
+    let close = vec![11.0; n];
+    let volume = vec![100.0; n];
+    let line = (n * size_of::<f64>()) as u64;
+    let fact = Some(volas_core::missing::InputFact::WithinBand);
+    assert!(
+        matches!(
+            ValueSink::run(Some(workspace(line - 1)), |sink| {
+                Ok(raw::wvad_pass_with(&open, &high, &low, &close, &volume, 4, 0, fact, sink))
+            }),
+            Err(VolasError::Memory(_))
+        ),
+        "wvad_pass_with(WithinBand) must admit flows buffer against workspace"
+    );
+    let expected = raw::wvad_pass_with(&open, &high, &low, &close, &volume, 4, 0, fact, &mut ());
+    let got = ValueSink::run(Some(workspace(2 * line)), |sink| {
+        Ok(raw::wvad_pass_with(&open, &high, &low, &close, &volume, 4, 0, fact, sink))
+    })
+    .unwrap();
+    check_bits(&got, &expected);
 }

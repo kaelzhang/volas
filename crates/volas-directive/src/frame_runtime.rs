@@ -944,8 +944,10 @@ pub(crate) fn install_computed_live(
     options: IndicatorOptions,
     budget: &mut MemoryBudget,
 ) -> Result<()> {
-    let prepared = PreparedCache::prepare_in(frame, &ast, name, 0, options, budget)?;
-    prepared.publish_in(frame, budget)?;
+    let mut scope = budget.scope();
+    let prepared = PreparedCache::prepare_in(frame, &ast, name, 0, options, &mut scope)?;
+    prepared.publish_in(frame, &mut scope)?;
+    scope.commit();
     Ok(())
 }
 
@@ -954,3 +956,6 @@ mod work_tests;
 
 #[cfg(test)]
 mod ring_budget_tests;
+
+#[cfg(test)]
+mod budget_lifecycle_tests;

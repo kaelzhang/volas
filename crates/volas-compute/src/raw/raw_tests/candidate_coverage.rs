@@ -108,22 +108,6 @@ fn bounded_sar_resuming_at_the_end_preserves_state_and_output() {
 }
 
 #[test]
-fn recursive_period_banks_reject_incomplete_inputs_before_writing_state() {
-    let data = [1.0; 4];
-    let ema = ind::MaStage::new(3, 1).unwrap();
-    let mut words = [42.0; 2];
-    assert!(ema.advance_periods(2, &data[..2], None, &mut words).is_none());
-    assert!(ema.advance_periods(2, &data, Some(5), &mut words).is_none());
-    assert!(ema.advance_periods(2, &data, Some(4), &mut words[..1]).is_none());
-    same(&words, &[42.0; 2]);
-
-    let mama = ind::MaStage::new(2, 7).unwrap();
-    let mut words = vec![42.0; mama.state_len() - mama.carried_inputs() - 1];
-    assert!(mama.advance_periods(2, &data, Some(0), &mut words).is_none());
-    assert!(words.iter().all(|word| *word == 42.0));
-}
-
-#[test]
 fn keltner_width_defers_overflow_of_twice_the_multiplier_until_projection() {
     let mult = 2f64.powi(1023);
     let finite = [1.0; 2];
