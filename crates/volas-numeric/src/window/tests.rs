@@ -2,7 +2,7 @@
 mod moved_tests {
     use crate::algebra::*;
     use crate::ieee::{level, shift, slice_is_ordinary, trusted, unbiased_exponent, within};
-    use crate::moments::scaled;
+    use crate::moments::scale_in_place;
     use crate::window::{constant, FlatRun};
 
     #[test]
@@ -17,8 +17,8 @@ mod moved_tests {
     #[test]
     fn an_all_zero_window_needs_no_binary_shift_for_its_center() {
         let rows = [-0.0, 0.0];
-        let mut sum = crate::window::SlidingSum::default();
-        sum.step(1, 2, rows.len(), &|i| rows[i]);
+        let mut sum = crate::window::SlidingSumState::with_budget(None);
+        sum.try_step(1, 2, rows.len(), &|i| rows[i]).unwrap();
         let center = sum.try_scaled_center_at(0, 2.0).unwrap();
         assert_eq!(center.deviation(0.0).to_bits(), 0.0_f64.to_bits());
     }
@@ -98,7 +98,9 @@ mod moved_tests {
         assert_eq!(mean(&small, 2.0, std::iter::empty::<(f64, f64)>), 1.5);
         // weighted: (1·a + 2·b) / 3
         assert_eq!(mean_of([(1.0, 1e308), (2.0, 1e308)].into_iter(), 3.0), 1e308);
-        assert_eq!(scaled([3.0, -8.0].into_iter()), (vec![0.375, -1.0], 8.0));
+        let mut normalized = [3.0, -8.0];
+        let scale = scale_in_place(&mut normalized);
+        assert_eq!((normalized, scale), ([0.375, -1.0], 8.0));
     }
 }
 
@@ -152,8 +154,8 @@ fn variance_read_passes_zero_when_the_moment_is_zero() {
 #[test]
 fn zero_window_has_a_zero_center_in_unscaled_units() {
     let rows = [0.0, -0.0];
-    let mut sum = crate::window::SlidingSum::default();
-    sum.step(1, 2, rows.len(), &|i| rows[i]);
+    let mut sum = crate::window::SlidingSumState::with_budget(None);
+    sum.try_step(1, 2, rows.len(), &|i| rows[i]).unwrap();
     let center = sum.try_scaled_center_at(0, 2.0).unwrap();
     assert_eq!((center.high().to_bits(), center.low().to_bits()), (0, 0));
 }

@@ -114,12 +114,13 @@ impl LiveFrame {
                 )?;
                 self.check_publication_records(&anchors, &binding_key, options, since, end)?;
                 Self::check_endpoint_slots(&states, values.len())?;
+                let mut scope = budget.scope();
                 let bindings = super::state_binding::own_state_proofs_in(
                     self.endpoint_bindings(&binding_key, options, since, end, &states)?,
-                    budget,
+                    &scope,
                 )?;
                 let history = Anchors::default();
-                history.keep_all_in(anchors, budget)?;
+                history.keep_all_in(anchors, &mut scope)?;
                 if self.frame.column_pos(name).is_some_and(|pos| {
                     self.column_replacement_start(
                         pos,
@@ -134,7 +135,12 @@ impl LiveFrame {
                         "cache installation would change its source".into(),
                     ));
                 }
-                self.set_computed_column(name, values, directive, reach, binding_key, options)?;
+                self.set_computed_column(
+                    name,
+                    values,
+                    (directive, reach, binding_key, options),
+                    &mut scope,
+                )?;
                 let meta = self
                     .computed
                     .get_mut(name)
@@ -142,6 +148,7 @@ impl LiveFrame {
                 meta.since = since;
                 meta.attach_endpoints(states, bindings);
                 self.install_computed_anchors(name, history);
+                scope.commit();
                 Ok(())
             }
             CachePublication::Rows {
@@ -228,9 +235,11 @@ impl LiveFrame {
                 }
                 let anchor_cap = match &states {
                     CacheStates::Replay { budget, .. } => {
-                        Some(budget.remaining().saturating_sub(tail.allocated_bytes()) as u64)
+                        u64::try_from(budget.remaining().saturating_sub(tail.allocated_bytes()))
+                            .ok()
                     }
-                    _ => None,
+                    _ => u64::try_from(budget.remaining().saturating_sub(tail.allocated_bytes()))
+                        .ok(),
                 };
                 self.update_computed_anchors_with(
                     name,

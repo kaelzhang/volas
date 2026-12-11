@@ -478,7 +478,11 @@ impl Index {
         use admission::IndexLabels;
         match self.kind.labels() {
             IndexLabels::Range(labels) => labels.materialize(labels.len()),
-            IndexLabels::Int64(v) | IndexLabels::Datetime(v, _) => Ok(v.to_vec()),
+            IndexLabels::Int64(v) | IndexLabels::Datetime(v, _) => {
+                let mut out = crate::reserve_rows(v.len(), "index labels")?;
+                out.extend_from_slice(v);
+                Ok(out)
+            }
             IndexLabels::Str(_) => Err(VolasError::DType("string indexes have no int64 labels".into())),
         }
     }

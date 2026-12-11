@@ -927,10 +927,8 @@ mod history_seam_tests {
         df.set_computed_column(
             "x",
             Column::f64(vec![10.0, 11.0, 12.0, 13.0]),
-            dummy_ast(),
-            reach,
-            Arc::from("x"),
-            Default::default(),
+            (dummy_ast(), reach, Arc::from("x"), Default::default()),
+            &mut MemoryBudget::host_default(),
         )
         .unwrap();
         let saved = df.continuation().unwrap();

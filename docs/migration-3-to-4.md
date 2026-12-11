@@ -273,14 +273,25 @@ assert_eq!(std_ddof(values, 1), 2.0);
 ### Unused volas-numeric helpers are removed
 
 - Before: `volas-numeric` exported `algebra::{percentages, compose, compose_rows}`,
-  `scale::totals`, `window::SlidingSum::scaled_center_at`, `exact::Center::of_rows`,
-  and `wide::WideExpansion::{comoment, comoment_numerator, centered_cube, mean_floor, mean_abs_deviation}`.
+  `scale::totals`, `moments::{sem, scaled}`, `exact::Center::of_rows`,
+  `wide::WideExpansion::{comoment, comoment_numerator, centered_cube, mean_floor, mean_abs_deviation}`,
+  `window::{SlidingPairSums, SlidingPowerSums, SlidingSum, correl_window_recover}`,
+  the infallible wrappers `SlidingPairSums::{update, read}`,
+  `SlidingPowerSums::{update, read}`,
+  `SlidingSum::{advance, step, sum_value, mean_value, wide_mean, scaled_center_at}`,
+  and `SlidingWmaState::{advance, wide_mean}`.
 - Now: those items are removed because nothing in the published crates used them.
-- To do: use `SlidingSum::try_scaled_center_at`, `WideExpansion::try_mean_floor`,
+- To do: use `SlidingPairState::with_budget` with `{try_update, try_read}`,
+  `SlidingCorrel::with_budget` with `try_step`, `SlidingPowerState::with_budget`
+  with `{try_update, try_read}`, `SlidingSumState::with_budget` with
+  `{try_step, try_sum_value, try_mean_value, try_scaled_center_at}`,
+  `SlidingWmaState::{try_advance, try_mean}`, `WideExpansion::try_mean_floor`,
   and `WideExpansion::try_mean_abs_deviation` (each returning
-  `Result<_, SpillExhausted>`) for the fallible equivalents; use `Center::of` for
-  a single series and `exact::{comoment, try_comoment}` for `Csum`-based
-  comoments. The other removed helpers have no replacement.
+  `Result<_, SpillExhausted>`) for the fallible equivalents; use
+  `moments::std_ddof(v, 1) / (n as f64).sqrt()` for standard error of the mean,
+  `moments::sample_scale` for binade scaling, `Center::of` for a single series,
+  and `exact::{comoment, try_comoment}` for `Csum`-based comoments. The other
+  removed helpers have no replacement.
 
 ### Column storage is opaque and Series construction is checked
 

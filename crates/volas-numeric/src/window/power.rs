@@ -1,12 +1,8 @@
 //! Exact removable power sums for central moments.
 
 use crate::wide::{Wide, WideExpansion, WideSum};
-use crate::partials::ordinary;
 use crate::{SpillBudget, SpillExhausted};
 use super::charge_statistic;
-
-/// Removable, compressed first through fourth power sums of finite samples.
-pub type SlidingPowerSums = SlidingPowerState<'static>;
 
 /// Power sums with optional request-owned spill storage.
 #[derive(Default)]
@@ -16,16 +12,6 @@ pub struct SlidingPowerState<'a> {
     p2: WideExpansion<'a>,
     p3: WideExpansion<'a>,
     p4: WideExpansion<'a>,
-}
-
-impl SlidingPowerSums {
-    pub fn update<const KURTOSIS: bool>(&mut self, x: f64, enter: bool) {
-        ordinary(self.try_update::<KURTOSIS>(x, enter))
-    }
-
-    pub fn read<const KURTOSIS: bool>(&self) -> f64 {
-        ordinary(self.try_read::<KURTOSIS>())
-    }
 }
 
 impl<'a> SlidingPowerState<'a> {

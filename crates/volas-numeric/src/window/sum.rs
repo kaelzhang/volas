@@ -1,22 +1,18 @@
 use crate::exact::{Center, Csum, RecoveryBox};
 use crate::ieee::shift;
 use crate::wide::{Wide, WideExpansion};
-use crate::partials::ordinary;
 use crate::{SpillBudget, SpillExhausted};
 
 use super::{
     LINEAR_SPAN, ScaleChoice, SegmentAction, SlidingWideSum, charge, csum_from_scaled,
     csum_to_wide_sum, decide_segment, exact_mean_from_csum, fits_scale,
-    pick_scale, segment_end, wide_mean_from_csum, win_start,
+    pick_scale, segment_end, win_start,
 };
 
 enum SumMode<'a> {
     Scaled { exp: i32, sum: Csum },
     Wide { sum: RecoveryBox<'a, WideExpansion<'a>> },
 }
-
-/// Amortized O(n) sliding exact sum over rolling or expanding windows.
-pub type SlidingSum = SlidingSumState<'static>;
 
 /// Sliding sum with an optional request-owned expansion allowance.
 pub struct SlidingSumState<'a> {
@@ -187,46 +183,6 @@ impl<'a> SlidingSumState<'a> {
                 Ok(Csum::from_parts(hi, lo, exact))
             }
         }
-    }
-}
-
-impl SlidingSum {
-    /// Ensure the sliding sum covers `[win_start(i, window)..=i]` (skipping missing rows),
-    /// sliding across gaps smaller than `window` so arbitrary sparse triggers stay amortized O(n).
-    pub fn advance(&mut self, i: usize, window: usize, n: usize, row: &impl Fn(usize) -> f64) {
-        if self.next_row < i && i - self.next_row < window {
-            for k in self.next_row..i {
-                self.step(k, window, n, row);
-            }
-        }
-        self.step(i, window, n, row);
-    }
-
-    /// Ensure the sliding sum covers the current window.
-    pub fn step(&mut self, i: usize, window: usize, n: usize, row: &impl Fn(usize) -> f64) {
-        ordinary(self.try_step(i, window, n, row))
-    }
-
-    pub fn sum_value(&self) -> f64 {
-        ordinary(self.try_sum_value())
-    }
-
-    pub fn mean_value(&self, denom: f64) -> f64 {
-        ordinary(self.try_mean_value(denom))
-    }
-
-    /// Exact 53-bit `Wide` mean of the current window divided by `denom`.
-    pub fn wide_mean(&self, denom: f64) -> Wide {
-        crate::fma_dispatch! {
-        #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
-        fn wide_mean(this: &SlidingSum, denom: f64) -> Wide {
-            match &this.mode {
-                SumMode::Scaled { exp, sum } => wide_mean_from_csum(*sum, *exp, denom),
-                SumMode::Wide { sum } => sum.mean_by(denom),
-            }
-        }
-        }
-        wide_mean(self, denom)
     }
 }
 

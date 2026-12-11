@@ -254,23 +254,15 @@ impl LiveFrame {
         &mut self,
         name: &str,
         values: Column,
-        directive: Ast,
-        reach: Reach,
-        binding_key: Arc<str>,
-        options: IndicatorOptions,
+        computed: (Ast, Reach, Arc<str>, IndicatorOptions),
+        budget: &mut MemoryBudget,
     ) -> Result<()> {
         self.check_computed_positions()?;
         if let Some(pos) = self.frame.column_pos(name) {
-            self.replace_column_role(
-                pos,
-                name,
-                Some(values),
-                Some((directive, reach, binding_key, options)),
-                0,
-            )
+            self.replace_column_role(pos, name, Some(values), Some(computed), 0, budget)
         } else {
             self.frame.set_column(name, values)?;
-            self.record_computed(name, (directive, reach, binding_key, options));
+            self.record_computed(name, computed);
             Ok(())
         }
     }
@@ -493,7 +485,8 @@ impl LiveFrame {
         let new_origin = self.origin + start;
         let new_height = end - start;
 
-        let next_computed = self.prepare_continued_columns(start, end, updates, budget)?;
+        let mut scope = budget.scope();
+        let next_computed = self.prepare_continued_columns(start, end, updates, &mut scope)?;
 
         let use_float_slab = new_height > 0
             && self.frame.width() > 1
@@ -534,7 +527,6 @@ impl LiveFrame {
             let planned_lead = lead_plan
                 .as_ref()
                 .map_or(lead_rows, lead::LeadBeforePlan::rows);
-            let mut scope = budget.scope();
             let source = self.source_for_selection(
                 &next_computed,
                 new_origin,
@@ -616,13 +608,12 @@ impl LiveFrame {
 
         // Admit the combined visible slice and lead history footprint before allocating either.
         let slice_bytes = self.frame.slice_footprint(start, end, 0, false);
-        budget.check_transient(
+        scope.check_transient(
             new_height,
             slice_bytes.saturating_add(mat.peak_bytes()),
             "frame slice bytes",
         )?;
 
-        let mut scope = budget.scope();
         let sliced =
             self.frame
                 .slice_rows_in_budget(start, end, SliceMode::ReadOnly, &mut scope)?;

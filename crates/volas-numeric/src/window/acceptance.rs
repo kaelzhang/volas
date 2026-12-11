@@ -18,16 +18,16 @@ fn scalar_windows(
     let n = data.len();
     let row = |i| data[i];
     work("sum", n, || {
-        let mut sum = SlidingSum::default();
+        let mut sum = SlidingSumState::with_budget(None);
         for i in period - 1..n {
-            sum.step(i, period, n, &row);
+            sum.try_step(i, period, n, &row).unwrap();
             if read {
                 emit(
                     i,
                     "sum",
                     vec![
-                        sum.sum_value().to_bits(),
-                        sum.mean_value(period as f64).to_bits(),
+                        sum.try_sum_value().unwrap().to_bits(),
+                        sum.try_mean_value(period as f64).unwrap().to_bits(),
                     ],
                 );
             }
@@ -123,11 +123,11 @@ fn scalar_windows(
         }
     });
     work("weighted mean", n, || {
-        let mut sum = SlidingWmaState::default();
+        let mut sum = SlidingWmaState::with_budget(None);
         for i in period - 1..n {
-            sum.step(i, period, data);
+            sum.try_step(i, period, data).unwrap();
             if read {
-                emit(i, "weighted mean", wide_bits([sum.wide_mean(1.0)]));
+                emit(i, "weighted mean", vec![sum.try_mean(1.0).unwrap().to_bits()]);
             }
         }
     });
@@ -217,15 +217,15 @@ fn paired_windows(data: &[f64], period: usize, emit: &mut impl FnMut(usize, &str
         }
     });
     let ((), visits) = measure_statistic_work(8 * n, || {
-        let mut pair = SlidingPairSums::default();
-        let mut powers = SlidingPowerSums::default();
+        let mut pair = SlidingPairState::with_budget(None);
+        let mut powers = SlidingPowerState::with_budget(None);
         for (i, &value) in data.iter().enumerate() {
             if let Some(old) = i.checked_sub(period) {
-                pair.update((data[old], -data[old]), false, true);
-                powers.update::<true>(data[old], false);
+                pair.try_update((data[old], -data[old]), false, true).unwrap();
+                powers.try_update::<true>(data[old], false).unwrap();
             }
-            pair.update((value, -value), true, true);
-            powers.update::<true>(value, true);
+            pair.try_update((value, -value), true, true).unwrap();
+            powers.try_update::<true>(value, true).unwrap();
         }
     });
     eprintln!(
@@ -316,17 +316,21 @@ fn every_sliding_read_matches_every_prefix_bit_for_bit() {
         }
         paired_windows(prefix, W, &mut check);
         let read = |data: &[f64]| {
-            let mut pair = SlidingPairSums::default();
-            let mut powers = SlidingPowerSums::default();
+            let mut pair = SlidingPairState::with_budget(None);
+            let mut powers = SlidingPowerState::with_budget(None);
             for (i, &value) in data.iter().enumerate() {
                 if let Some(old) = i.checked_sub(W) {
-                    pair.update((data[old], -data[old]), false, true);
-                    powers.update::<true>(data[old], false);
+                    pair.try_update((data[old], -data[old]), false, true).unwrap();
+                    powers.try_update::<true>(data[old], false).unwrap();
                 }
-                pair.update((value, -value), true, true);
-                powers.update::<true>(value, true);
+                pair.try_update((value, -value), true, true).unwrap();
+                powers.try_update::<true>(value, true).unwrap();
             }
-            [pair.read(PairStatistic::Correlation), powers.read::<true>()].map(f64::to_bits)
+            [
+                pair.try_read(PairStatistic::Correlation).unwrap(),
+                powers.try_read::<true>().unwrap(),
+            ]
+            .map(f64::to_bits)
         };
         assert_eq!(
             read(prefix),

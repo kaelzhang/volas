@@ -444,3 +444,222 @@ fn prepare_resume_chain_enforces_caller_budget_on_output_append() {
     assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err}");
     assert_eq!(tight.committed(), 0, "refused prepare_resume must not leak budget");
 }
+
+#[test]
+fn publish_computed_in_install_enforces_budget_on_lead_trimming() {
+    let options = IndicatorOptions::default();
+    let values: Vec<Option<f64>> = (0..1200).map(|i| Some(10.0 + (i % 17) as f64)).collect();
+    let mut data = LiveFrame::new(frame(&values)).unwrap();
+    let long_node = crate::bind_frame(&crate::parse("ma:1000").unwrap(), &|name| data.frame().has_column(name)).unwrap();
+    let short_node = crate::bind_frame(&crate::parse("ma:400").unwrap(), &|name| data.frame().has_column(name)).unwrap();
+    PreparedCache::prepare(&data, &long_node, "long", 0, options).unwrap().publish(&mut data).unwrap();
+    PreparedCache::prepare(&data, &short_node, "short", 0, options).unwrap().publish(&mut data).unwrap();
+    // Slice to the last 100 rows so lead holds 1000 rows; reinstalling "long" triggers Lead::trimmed to 400 rows.
+    let mut sliced = data.slice_rows(1100, 1200).unwrap();
+    assert_eq!(sliced.lead_rows(), 1000);
+    let col = sliced.frame().column("long").unwrap().clone();
+    let binding_key: std::sync::Arc<str> = std::sync::Arc::from(sliced.computed_binding_key("long").unwrap());
+    let reach = crate::lookback::reach(&long_node);
+    let binding = crate::exec_resume::history::source_binding(
+        crate::operands::Frame::from(&sliced).with_proof(&sliced).with_options(options),
+        &long_node,
+        sliced.origin(),
+        sliced.height(),
+    ).unwrap();
+    // 400 trimmed f64 lead rows need 3200 bytes; 1024 bytes covers empty proofs/anchors but not Lead::trimmed.
+    let mut tight = MemoryBudget::with_cap(Some(1024));
+    let err = sliced.publish_computed_in("long", crate::live::CachePublication::Install {
+        values: col,
+        directive: long_node.clone(),
+        reach,
+        states: [None, None],
+        anchors: Vec::new(),
+        options,
+        binding_key,
+        source_binding: Some(binding),
+    }, &mut tight).expect_err("Lead::trimmed in publish_computed_in(Install) must obey caller budget");
+    assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err}");
+    assert_eq!(tight.committed(), 0, "refused install must not leak budget");
+}
+
+#[test]
+fn publish_computed_in_install_rolls_back_anchor_budget_on_rejection() {
+    let options = IndicatorOptions::default();
+    let values: Vec<Option<f64>> = (0..600).map(|i| Some(10.0 + (i % 19) as f64)).collect();
+    let mut data = LiveFrame::new(frame(&values)).unwrap();
+    let node = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|name| data.frame().has_column(name)).unwrap();
+    PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap().publish(&mut data).unwrap();
+    let anchor = crate::replay::checkpoint_at(&data, CACHE, 511).unwrap().unwrap();
+    let col = data.frame().column(CACHE).unwrap().clone();
+    let binding_key: std::sync::Arc<str> = std::sync::Arc::from(data.computed_binding_key(CACHE).unwrap());
+    let reach = crate::lookback::reach(&node);
+    let binding = crate::exec_resume::history::source_binding(
+        crate::operands::Frame::from(&data).with_proof(&data).with_options(options),
+        &node,
+        0,
+        data.height(),
+    ).unwrap();
+    // Installing into raw column "close" passes anchor admission then fails column_replacement_start.
+    let mut budget = MemoryBudget::with_cap(Some(1024 * 1024));
+    let err = data.publish_computed_in("close", crate::live::CachePublication::Install {
+        values: col,
+        directive: node.clone(),
+        reach,
+        states: [None, None],
+        anchors: vec![anchor],
+        options,
+        binding_key,
+        source_binding: Some(binding),
+    }, &mut budget).expect_err("installing computed cache over raw column must be rejected");
+    assert!(matches!(err, VolasError::Value(_)), "expected Value error, got {err}");
+    assert_eq!(budget.committed(), 0, "rejected install must roll back anchor budget");
+}
+
+#[test]
+fn publish_computed_in_rows_enforces_budget_on_non_replay_anchors() {
+    let options = IndicatorOptions::default();
+    let values: Vec<Option<f64>> = (0..600).map(|i| Some(10.0 + (i % 19) as f64)).collect();
+    let mut data = LiveFrame::new(frame(&values)).unwrap();
+    let node = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|name| data.frame().has_column(name)).unwrap();
+    PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap().publish(&mut data).unwrap();
+    let anchor = crate::replay::checkpoint_at(&data, CACHE, 511).unwrap().unwrap();
+    let tail = Column::f64(vec![data.frame().column(CACHE).unwrap().get_f64(599)]);
+    let binding = crate::exec_resume::history::source_binding(
+        crate::operands::Frame::from(&data).with_proof(&data).with_options(options),
+        &node,
+        0,
+        data.height(),
+    ).unwrap();
+    // Cap covers tail bytes + 1 byte, far below the anchor allocation.
+    let mut tight = MemoryBudget::with_cap(Some(tail.allocated_bytes() as u64 + 1));
+    let err = data.publish_computed_in(CACHE, crate::live::CachePublication::Rows {
+        from: 599,
+        tail: &tail,
+        continues: true,
+        states: crate::live::CacheStates::Unchanged,
+        anchors: vec![anchor],
+        pending: None,
+        source_binding: Some(binding),
+    }, &mut tight).expect_err("non-Replay anchor publication in publish_computed_in(Rows) must obey caller budget");
+    assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err}");
+}
+
+#[test]
+fn compact_to_rolls_back_continued_column_budget_on_failure() {
+    let options = IndicatorOptions::default();
+    // 500 rows (< ANCHOR_SPACING=512): compact_to(400) has head=100, at=99 so
+    // checkpoint_for_retention_in produces 0 anchors and returns Ok(Some(cp));
+    // prepare_continued_columns then commits CheckpointRef::admit_owned before mat.admit fails.
+    let rows = 500;
+    let df = DataFrame::new(
+        vec!["close".into(), "x1".into(), "x2".into(), "x3".into()],
+        vec![
+            Column::f64((0..rows).map(|i| 10.0 + (i % 19) as f64).collect()),
+            Column::f64(vec![1.0; rows]),
+            Column::f64(vec![2.0; rows]),
+            Column::f64(vec![3.0; rows]),
+        ],
+        None,
+    ).unwrap();
+    let mut data = LiveFrame::new(df).unwrap();
+    let node = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|name| data.frame().has_column(name)).unwrap();
+    PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap().publish(&mut data).unwrap();
+    let mut lo = 0_u64;
+    let mut hi = 4 * 1024 * 1024_u64;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let mut probe = data.clone();
+        let mut b = MemoryBudget::with_cap(Some(mid));
+        if probe.compact_to(400, &mut b).is_ok() {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    assert!(lo > 0);
+    // Keep a clone alive so column sharing matches the binary-search probe.
+    let _pin = data.clone();
+    let mut tight = MemoryBudget::with_cap(Some(lo - 1));
+    let err = data.compact_to(400, &mut tight)
+        .expect_err("tight budget must refuse compact_to");
+    assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err}");
+    assert_eq!(tight.committed(), 0, "refused compact_to must not leak prepare_continued_columns budget");
+}
+
+#[test]
+fn slice_rows_in_budget_rolls_back_continued_column_budget_on_failure() {
+    let options = IndicatorOptions::default();
+    // 800 rows with a Closed pending checkpoint at row 699 (covered.end = 700):
+    // slice_rows_in_budget(0, 700) rebinds pending phase from Closed to Forming via
+    // CheckpointRef::admit_owned inside prepare_continued_columns before the float slab fails.
+    let rows = 800;
+    let df = DataFrame::new(
+        vec!["close".into(), "x1".into(), "x2".into(), "x3".into()],
+        vec![
+            Column::f64((0..rows).map(|i| 10.0 + (i % 19) as f64).collect()),
+            Column::f64(vec![1.0; rows]),
+            Column::f64(vec![2.0; rows]),
+            Column::f64(vec![3.0; rows]),
+        ],
+        None,
+    ).unwrap();
+    let mut data = LiveFrame::new(df).unwrap();
+    let node = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|name| data.frame().has_column(name)).unwrap();
+    PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap().publish(&mut data).unwrap();
+    let pending = crate::replay::checkpoint_at(&data, CACHE, 699).unwrap().unwrap();
+    data.set_computed_pending(CACHE, Some(pending)).unwrap();
+    let mut lo = 0_u64;
+    let mut hi = 4 * 1024 * 1024_u64;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let mut b = MemoryBudget::with_cap(Some(mid));
+        if data.slice_rows_in_budget(0, 700, &mut b).is_ok() {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    assert!(lo > 0);
+    let mut tight = MemoryBudget::with_cap(Some(lo - 1));
+    let Err(err) = data.slice_rows_in_budget(0, 700, &mut tight) else {
+        panic!("tight budget must refuse slice_rows_in_budget");
+    };
+    assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err}");
+    assert_eq!(tight.committed(), 0, "refused slice_rows_in_budget must not leak prepare_continued_columns budget");
+}
+
+#[test]
+fn checkpoint_for_retention_in_charges_persisted_anchors_to_budget() {
+    let options = IndicatorOptions::default();
+    let values: Vec<Option<f64>> = (0..1200).map(|i| Some(10.0 + (i % 19) as f64)).collect();
+    let mut data = LiveFrame::new(frame(&values)).unwrap();
+    let node = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|name| data.frame().has_column(name)).unwrap();
+    let prepared = PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap();
+    // Install without pre-populated anchors so checkpoint_for_retention_in replays and persists anchors.
+    let binding = crate::exec_resume::history::source_binding(
+        crate::operands::Frame::from(&data).with_proof(&data).with_options(options),
+        &node,
+        0,
+        data.height(),
+    ).unwrap();
+    let reach = crate::lookback::reach(&node);
+    let col = crate::exec::execute(data.frame(), &node, options).unwrap();
+    let binding_key = std::sync::Arc::clone(&prepared.binding_key);
+    data.publish_computed(CACHE, crate::live::CachePublication::Install {
+        values: col,
+        directive: node.clone(),
+        reach,
+        states: [None, None],
+        anchors: Vec::new(),
+        options,
+        binding_key,
+        source_binding: Some(binding),
+    }).unwrap();
+    let mut budget = MemoryBudget::with_cap(Some(4 * 1024 * 1024));
+    let cp = crate::replay::checkpoint_for_retention_in(&data, CACHE, 1100, 1101, &mut budget).unwrap();
+    assert!(cp.is_some());
+    assert!(
+        budget.committed() > 0,
+        "checkpoint_for_retention_in must charge persisted anchors to caller budget, got 0",
+    );
+}

@@ -603,13 +603,23 @@ impl Validity {
     /// Bytes [`prepare_scatter`](Self::prepare_scatter) will require to make bits
     /// from `from` on exclusively writable (`0` when already writable).
     pub(crate) fn scatter_growth_bytes(&self, len: usize, from: usize, missing: bool) -> Result<u128> {
+        self.scatter_growth_bytes_with(len, from, missing, false)
+    }
+
+    /// Bytes [`stage_scatter_admitted`](Self::stage_scatter_admitted) will require
+    /// on a clone of `self` (where any packed `Arc<Bitmap>` is guaranteed shared).
+    pub(crate) fn scatter_growth_bytes_after_clone(&self, len: usize, from: usize, missing: bool) -> Result<u128> {
+        self.scatter_growth_bytes_with(len, from, missing, true)
+    }
+
+    fn scatter_growth_bytes_with(&self, len: usize, from: usize, missing: bool, cloned: bool) -> Result<u128> {
         if self.is_unmasked_storage() && !missing {
             return Ok(0);
         }
         if let Some(arc) = self.packed() {
             let cur = arc.full.len();
             let word = (from / 64).min(cur);
-            if Arc::strong_count(arc) > 1 {
+            if cloned || Arc::strong_count(arc) > 1 {
                 return arc.full.growth_bytes_after_clone(word, 0);
             }
             return arc.full.growth_bytes(word, 0);

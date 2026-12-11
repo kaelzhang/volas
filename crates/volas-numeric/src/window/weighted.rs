@@ -9,7 +9,7 @@ use crate::{SpillBudget, SpillExhausted};
 use super::{
     ExpWindow, LINEAR_SPAN, ScaleChoice, SegmentAction, charge, csum_from_scaled, csum_from_wide,
     csum_to_wide, decide_segment, exact_mean_from_csum, fits_scale, lossless_scale_exp,
-    pick_scale, segment_end, wide_mean_from_csum,
+    pick_scale, segment_end,
 };
 
 // --- Linear weights in observation order ---------------------------
@@ -181,15 +181,6 @@ impl<'a> SlidingWmaState<'a> {
         ordinary(self.try_mean(denom))
     }
 
-    /// Exact 53-bit `Wide` weighted mean of the current window divided by `denom`.
-    #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
-    pub fn wide_mean(&self, denom: f64) -> Wide {
-        match &self.mode {
-            WmaMode::Scaled { exp, wsum, .. } => wide_mean_from_csum(*wsum, *exp, denom),
-            WmaMode::Wide { wsum, .. } => ordinary(wsum.try_mean_by(denom)),
-        }
-    }
-
     pub fn try_csum_states(&self) -> Result<(Csum, Csum), SpillExhausted> {
         match &self.mode {
             WmaMode::Scaled { exp, sum, wsum } => {
@@ -205,12 +196,6 @@ impl<'a> SlidingWmaState<'a> {
 }
 
 impl SlidingWmaState<'static> {
-    /// Advance to row `i`, sliding across gaps smaller than `period` so arbitrary
-    /// sparse triggers remain amortized O(n).
-    pub fn advance(&mut self, i: usize, period: usize, data: &[f64]) {
-        ordinary(self.try_advance(i, period, data));
-    }
-
     /// Ensure the sliding WMA sums cover `[i + 1 - period ..= i]` (clean window).
     pub fn step(&mut self, i: usize, period: usize, data: &[f64]) {
         ordinary(self.try_step(i, period, data));

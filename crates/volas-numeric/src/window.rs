@@ -30,13 +30,12 @@ mod wide_ring;
 use exp::ExpWindow;
 pub use exp::PeakWindow;
 pub use pair::{
-    correl_read_shifted, correl_window_recover, PairStatistic, SlidingBetaState, SlidingCorrel,
-    SlidingPairState, SlidingPairSums,
+    correl_read_shifted, PairStatistic, SlidingBetaState, SlidingCorrel, SlidingPairState,
 };
-pub use power::{read_kurt, SlidingPowerState, SlidingPowerSums};
+pub use power::{read_kurt, SlidingPowerState};
 pub use quotient::SlidingQuotientSum;
 pub use shifted::SlidingShiftedSums;
-pub use sum::{try_repair_wide_means, SlidingSum, SlidingSumState};
+pub use sum::{try_repair_wide_means, SlidingSumState};
 pub use variance::{
     window_shifted_mean_std, window_shifted_var_stat, SlidingVariance, UnanchoredVariance,
 };

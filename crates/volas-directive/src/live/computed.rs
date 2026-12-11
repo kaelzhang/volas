@@ -135,7 +135,7 @@ impl LiveFrame {
     pub fn set_computed(&mut self, name: &str, directive: Ast, reach: Reach) -> Result<()> {
         let Some(pos) = self.frame.column_pos(name) else { return Ok(()) };
         self.check_computed_positions()?;
-        self.replace_column_role(pos, name, None, Some((directive, reach, Arc::from(name), Default::default())), 0)
+        self.replace_column_role(pos, name, None, Some((directive, reach, Arc::from(name), Default::default())), 0, &mut MemoryBudget::host_default())
     }
 
     pub(super) fn replace_column_role(
@@ -145,6 +145,7 @@ impl LiveFrame {
         values: Option<Column>,
         computed: Option<(Ast, Reach, Arc<str>, IndicatorOptions)>,
         protected_rows: usize,
+        budget: &mut MemoryBudget,
     ) -> Result<()> {
         if let Some(col) = &values {
             if col.len() != self.frame.height() {
@@ -167,7 +168,7 @@ impl LiveFrame {
             Vec::new()
         };
         let next_lead = if was_computed {
-            self.prepared_trimmed_lead(|k| k == name, &mut MemoryBudget::host_default())?
+            self.prepared_trimmed_lead(|k| k == name, budget)?
         } else {
             None
         };
@@ -175,8 +176,8 @@ impl LiveFrame {
         let from = self.column_replacement_start(pos, name, values.as_ref(), identity, protected_rows);
         let changed = from.map(|at| {
             Ok::<_, VolasError>((
-                self.source.rewrite(at, self.origin + self.frame.height(), &mut MemoryBudget::host_default())?,
-                self.prepare_cached_suffix(at)?,
+                self.source.rewrite(at, self.origin + self.frame.height(), budget)?,
+                self.prepare_cached_suffix_in(at, budget)?,
             ))
         }).transpose()?;
         if promoting {
@@ -489,10 +490,6 @@ impl LiveFrame {
         self.install_kept_anchors(anchors);
         self.invalidate_cached_suffix(at, STALE_BY_WRITE);
         Ok(())
-    }
-
-    pub(super) fn prepare_cached_suffix(&self, at: usize) -> Result<Vec<(Arc<str>, Anchors)>> {
-        self.prepare_cached_suffix_in(at, &mut MemoryBudget::host_default())
     }
 
     pub(super) fn prepare_cached_suffix_in(

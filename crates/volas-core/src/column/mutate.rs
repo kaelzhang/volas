@@ -17,12 +17,18 @@ impl Column {
     #[doc(hidden)]
     pub fn append_in_budget(&mut self, other: &Column, budget: &mut MemoryBudget) -> Result<()> {
         if self.dtype() != other.dtype() {
-            let mut scope = budget.scope();
-            let converted = other
-                .convert_lossless(self.dtype(), &mut scope)
-                .map_err(|e| self.append_error(other, e))?;
-            self.append_same_dtype_in_budget(&converted, &mut scope)?;
-            scope.commit();
+            let growth = {
+                let mut scope = budget.scope();
+                let converted = other
+                    .convert_lossless(self.dtype(), &mut scope)
+                    .map_err(|e| self.append_error(other, e))?;
+                let after_convert = scope.committed();
+                self.append_same_dtype_in_budget(&converted, &mut scope)?;
+                scope.committed().saturating_sub(after_convert)
+            };
+            if growth > 0 {
+                budget.charge_persistent(self.len(), growth, "column growth")?;
+            }
             return Ok(());
         }
         self.append_same_dtype_in_budget(other, budget)
@@ -321,15 +327,46 @@ impl Column {
 
     /// [`scatter`](Self::scatter) of a source already of this column's dtype (from
     /// [`assignable`](Self::assignable)). A later repeat of a position wins, as a
-    /// sequence of single writes would. String scatter admits the rebuilt byte count
-    /// before allocating, leaving `self` unchanged on refusal.
+    /// sequence of single writes would. String scatter admits the rebuilt byte count,
+    /// transient cell-slot vector, and validity bitmap copy before allocating, leaving
+    /// `self` unchanged on refusal.
     pub(crate) fn scatter_assignable(&mut self, positions: &[usize], src: &Column) -> Result<()> {
-        if let (ColumnValues::Str(v), ColumnValues::Str(s)) = (&self.data, &src.data) {
+        if self.dtype() == DType::Utf8 {
             if positions.is_empty() {
                 return Ok(());
             }
-            let (rebuilt, next_val) = scatter_str(v, &self.validity, positions, s, &src.validity)?;
-            *self = Column { data: ColumnValues::Str(rebuilt), validity: next_val };
+            let writes = [(positions, src)];
+            let mut budget = MemoryBudget::host_default();
+            let len = self.len();
+            let payload_bytes = self.scatter_str_payload_bytes(&writes, &budget)?;
+            let from = positions.iter().copied().min().unwrap();
+            let val_bytes = self.validity.scatter_growth_bytes_after_clone(len, from, src.has_missing())?;
+            let mut mat = crate::MaterializationPlan::new("string scatter bytes", len);
+            let cells_slot = mat.push(
+                crate::BufferKind::RawWords { count: len, elem_bytes: std::mem::size_of::<&str>() },
+                crate::SharingMode::Owned,
+                crate::Lifetime::Transient { stage: 0 },
+            );
+            let str_slot = mat.push(
+                crate::BufferKind::StrColumn {
+                    rows: len,
+                    spare_rows: 0,
+                    payload_bytes,
+                    spare_bytes: 0,
+                    validity: crate::ValiditySpec::None,
+                },
+                crate::SharingMode::Owned,
+                crate::Lifetime::Persistent,
+            );
+            let val_slot = mat.push(
+                crate::BufferKind::Overhead { bytes: val_bytes },
+                crate::SharingMode::Owned,
+                crate::Lifetime::Persistent,
+            );
+            let mut admitted = mat.admit(&mut budget)?;
+            let rebuilt = self.scatter_str_admitted(&writes, &mut admitted, cells_slot, str_slot, val_slot)?;
+            admitted.finish();
+            *self = rebuilt;
             return Ok(());
         }
         if let Some(from) = positions.iter().copied().min() {
@@ -338,6 +375,119 @@ impl Column {
             self.finish_growth();
         }
         Ok(())
+    }
+
+    /// Upper-bound UTF-8 payload byte count of rebuilding this `Utf8` column after
+    /// applying `writes` in order (a later write to the same row wins).
+    pub(crate) fn scatter_str_payload_bytes(
+        &self,
+        writes: &[(&[usize], &Column)],
+        budget: &MemoryBudget,
+    ) -> Result<u128> {
+        let ColumnValues::Str(v) = &self.data else {
+            unreachable!("caller checked DType::Utf8"); // LCOV_EXCL_LINE
+        };
+        let base_payload = v.slice_payload_bytes(0, v.len());
+        let cell_len = |src: &Column, k: usize| {
+            let ColumnValues::Str(s) = &src.data else {
+                unreachable!("caller checked DType::Utf8"); // LCOV_EXCL_LINE
+            };
+            let i = if s.len() == 1 { 0 } else { k };
+            if src.validity.is_valid(i) { s.get(i).len() as u128 } else { 0 }
+        };
+        if let &[(rows, values)] = writes {
+            if let &[p] = rows {
+                return Ok(base_payload
+                    .saturating_sub(v.get(p).len() as u128)
+                    .saturating_add(cell_len(values, 0)));
+            }
+            if rows.windows(2).all(|w| w[0] < w[1]) {
+                let mut delta_sub = 0u128;
+                let mut delta_add = 0u128;
+                for (k, &p) in rows.iter().enumerate() {
+                    delta_sub = delta_sub.saturating_add(v.get(p).len() as u128);
+                    delta_add = delta_add.saturating_add(cell_len(values, k));
+                }
+                return Ok(base_payload.saturating_sub(delta_sub).saturating_add(delta_add));
+            }
+        }
+        let total_positions: usize = writes.iter().map(|(r, _)| r.len()).sum();
+        let mut latest = crate::SeededHashMap::default();
+        for &(rows, values) in writes {
+            for (k, &p) in rows.iter().enumerate() {
+                if latest.len() == latest.capacity() {
+                    crate::materialization::grow_hashmap_with_base(
+                        budget,
+                        0,
+                        &mut latest,
+                        total_positions,
+                        "scatter string positions",
+                    )?;
+                }
+                latest.insert(p, cell_len(values, k));
+            }
+        }
+        let mut delta_sub = 0u128;
+        let mut delta_add = 0u128;
+        for (p, new_len) in latest {
+            delta_sub = delta_sub.saturating_add(v.get(p).len() as u128);
+            delta_add = delta_add.saturating_add(new_len);
+        }
+        Ok(base_payload.saturating_sub(delta_sub).saturating_add(delta_add))
+    }
+
+    /// Rebuild a `Utf8` column by applying one or more `(positions, src)` writes in
+    /// order, redeeming every buffer (`Vec<&str>`, `StrBuffer`, and validity bitmap)
+    /// from `admitted`.
+    pub(crate) fn scatter_str_admitted(
+        &self,
+        writes: &[(&[usize], &Column)],
+        admitted: &mut crate::AdmittedPlan,
+        cells_slot: crate::PlanSlot,
+        str_slot: crate::PlanSlot,
+        val_slot: crate::PlanSlot,
+    ) -> Result<Column> {
+        let ColumnValues::Str(v) = &self.data else {
+            unreachable!("caller checked DType::Utf8"); // LCOV_EXCL_LINE
+        };
+        let len = v.len();
+        let mut cells: Vec<&str> = admitted.alloc_vec(cells_slot, len)?;
+        cells.extend((0..len).map(|row| if self.validity.is_valid_in_bounds(row) { v.get(row) } else { "" }));
+        for &(positions, src) in writes {
+            let ColumnValues::Str(s) = &src.data else {
+                unreachable!("caller checked DType::Utf8"); // LCOV_EXCL_LINE
+            };
+            let sv = &src.validity;
+            let pick = |k: usize| if s.len() == 1 { 0 } else { k };
+            for (k, &p) in positions.iter().enumerate() {
+                let src_i = pick(k);
+                cells[p] = if sv.is_valid(src_i) { s.get(src_i) } else { "" };
+            }
+        }
+        let data_bytes: u128 = cells.iter().map(|s| s.len() as u128).sum();
+        let data_len = usize::try_from(data_bytes)
+            .map_err(|_| crate::materialization::reservation_error(len, "string bytes"))?;
+        let mut builder = admitted.alloc_str_builder(str_slot, len, 0, data_len, 0)?;
+        for s in &cells {
+            builder.push(s);
+        }
+        let rebuilt = builder.finish();
+        drop(cells);
+        let mut next_val = self.validity.clone();
+        if let Some(from) = writes.iter().flat_map(|(rows, _)| rows.iter().copied()).min() {
+            let has_missing = writes.iter().any(|(_, src)| src.has_missing());
+            let staged = next_val.stage_scatter_admitted(len, from, has_missing, admitted, val_slot)?;
+            next_val.install_staged(staged);
+        }
+        for &(positions, src) in writes {
+            let sv = &src.validity;
+            let pick = |k: usize| if src.len() == 1 { 0 } else { k };
+            for (k, &p) in positions.iter().enumerate() {
+                next_val.set_in_bounds(p, len, sv.is_valid(pick(k)));
+            }
+        }
+        next_val.finish_growth();
+        Ok(Column { data: ColumnValues::Str(rebuilt), validity: next_val })
     }
 
     /// In-place scatter for fixed-width columns whose source already matches `self`'s
@@ -374,34 +524,4 @@ impl Column {
             self.validity.set_in_bounds(p, len, sv.is_valid(pick(k)));
         }
     }
-}
-
-fn scatter_str(
-    v: &StrBuffer,
-    val: &Validity,
-    positions: &[usize],
-    s: &StrBuffer,
-    sv: &Validity,
-) -> Result<(StrBuffer, Validity)> {
-    let len = v.len();
-    let pick = |k: usize| if s.len() == 1 { 0 } else { k };
-    let mut cells: Vec<&str> = crate::reserve_rows(len, "string cells")?;
-    cells.extend((0..len).map(|row| if val.is_valid_in_bounds(row) { v.get(row) } else { "" }));
-    for (k, &p) in positions.iter().enumerate() {
-        let src_i = pick(k);
-        cells[p] = if sv.is_valid(src_i) { s.get(src_i) } else { "" };
-    }
-    // A slice iterator: cloning it to size the payload copies nothing (a
-    // `Vec` iterator's clone would copy every cell).
-    let rebuilt = StrBuffer::try_from_slices(cells.iter().copied())?;
-    drop(cells);
-    let mut next_val = val.clone();
-    if let Some(from) = positions.iter().copied().min() {
-        next_val.prepare_scatter(len, from, sv.has_nulls())?;
-    }
-    for (k, &p) in positions.iter().enumerate() {
-        next_val.set_in_bounds(p, len, sv.is_valid(pick(k)));
-    }
-    next_val.finish_growth();
-    Ok((rebuilt, next_val))
 }

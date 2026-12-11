@@ -126,7 +126,7 @@ impl PySeries {
                     Index::from_column(&i64_vals).map_err(pyerr)?
                 }
                 ColumnView::Datetime(v, _) => {
-                    Index::new(None, IndexKind::Datetime(v.to_vec().into(), Tz::DATETIME_COLUMN))
+                    Index::new(None, IndexKind::Datetime(v.clone(), Tz::DATETIME_COLUMN))
                         .map_err(|_| pyerr(volas_core::VolasError::DType(
                             concat!(
                                 "datetime value_counts requires increasing timestamp labels. ",
@@ -368,5 +368,53 @@ fn placement(parameter: &str, value: &str) -> PyResult<volas_core::Placement> {
         _ => Err(crate::errors::val_err(format!(
             "{parameter} must be 'first' or 'last', got {value:?}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn datetime_value_counts_shares_label_buffer_without_copy() {
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let n = 4096usize;
+            let col = Column::datetime((0..n as i64).collect()).unwrap();
+            let index = Arc::new(Index::new(None, IndexKind::Range { start: 0, len: n }).unwrap());
+            let series = PySeries { inner: Series::new(None, col.clone(), index).unwrap() };
+
+            let (core_res, _, core_bytes) = crate::entry_budget::measure(|| {
+                let mut budget = MemoryBudget::host_default();
+                col.value_counts(false, false, true, &mut budget).unwrap()
+            });
+            drop(core_res);
+
+            let (vc, _, series_bytes) = crate::entry_budget::measure(|| {
+                series.value_counts(py, false, false, false, true).unwrap()
+            });
+            assert_eq!(vc.inner.len(), n);
+            assert!(matches!(vc.inner.index().kind(), IndexKind::Datetime(..)));
+            let extra = series_bytes.saturating_sub(core_bytes);
+            assert!(
+                extra < n * std::mem::size_of::<i64>(),
+                "datetime value_counts copied label buffer: series_bytes={series_bytes}, core_bytes={core_bytes}, extra={extra}"
+            );
+
+            // Non-increasing datetime labels still map to the value_counts DType error.
+            let unsorted = Column::datetime(vec![10, 20, 20]).unwrap();
+            let s_unsorted = PySeries {
+                inner: Series::new(
+                    None,
+                    unsorted,
+                    Arc::new(Index::new(None, IndexKind::Range { start: 0, len: 3 }).unwrap()),
+                )
+                .unwrap(),
+            };
+            let Err(err) = s_unsorted.value_counts(py, false, true, false, true) else {
+                panic!("unsorted datetime value_counts should fail");
+            };
+            assert!(err.to_string().contains("datetime value_counts requires increasing timestamp labels"));
+        });
     }
 }

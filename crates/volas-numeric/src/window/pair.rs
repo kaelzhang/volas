@@ -3,11 +3,10 @@
 mod beta;
 pub use beta::SlidingBetaState;
 
-use super::{charge, charge_statistic, unbiased_exponent, ExpWindow};
+use super::{charge, charge_statistic, ExpWindow};
 use crate::exact::{centred, deviation, Csum};
 use crate::ieee::shift;
 use crate::moments;
-use crate::partials::ordinary;
 use crate::wide::{Wide, WideExpansion, WideSum};
 use crate::{SpillBudget, SpillExhausted};
 
@@ -15,12 +14,6 @@ use crate::{SpillBudget, SpillExhausted};
 const CORREL_WIN_SPAN: i32 = 300;
 /// Keep the shifted sums through smaller excursions outside the read band.
 const CORREL_RETAIN_SPAN: i32 = 400;
-
-#[inline(always)]
-fn correl_terms(x: f64, y: f64, (kx, ky): (f64, f64)) -> [f64; 5] {
-    let (dx, dy) = (x - kx, y - ky);
-    [x, y, dx * dx, dy * dy, dx * dy]
-}
 
 /// Read ordinary shifted sums only when both variances and the cross term are resolved.
 #[inline(always)]
@@ -72,9 +65,6 @@ impl PairStatistic {
     }
 }
 
-/// Removable, compressed sums and products for finite pairs.
-pub type SlidingPairSums = SlidingPairState<'static>;
-
 /// Pair sums with optional request-owned spill storage.
 #[derive(Default)]
 pub struct SlidingPairState<'a> {
@@ -84,36 +74,6 @@ pub struct SlidingPairState<'a> {
     sxx: WideExpansion<'a>,
     syy: WideExpansion<'a>,
     sxy: WideExpansion<'a>,
-}
-
-impl SlidingPairSums {
-    fn from_window(x: &[f64], y: &[f64], start: usize, end_inclusive: usize) -> Self {
-        let mut wc = Self::default();
-        charge(end_inclusive + 1 - start);
-        for j in start..=end_inclusive {
-            wc.update((x[j], y[j]), true, true);
-        }
-        wc.compress();
-        wc
-    }
-
-    #[inline]
-    pub fn update(&mut self, row: (f64, f64), enter: bool, correlation: bool) {
-        ordinary(self.try_update(row, enter, correlation))
-    }
-
-    pub fn read(&self, statistic: PairStatistic) -> f64 {
-        ordinary(self.try_read(statistic))
-    }
-
-    fn directive_correlation(&self) -> f64 {
-        let value = self.read(PairStatistic::Correlation);
-        if value.is_nan() {
-            0.0
-        } else {
-            value
-        }
-    }
 }
 
 impl<'a> SlidingPairState<'a> {
@@ -245,44 +205,6 @@ impl<'a> SlidingPairState<'a> {
     pub fn count(&self) -> usize {
         self.n
     }
-}
-
-/// Recover Pearson correlation over one window. The scale selection matches
-/// [`SlidingCorrel`] so that streaming and window reads agree bit for bit.
-#[cold]
-#[inline(never)]
-pub fn correl_window_recover(x: &[f64], y: &[f64], k: (f64, f64)) -> f64 {
-    let n = x.len();
-    let span = |rows: &[f64]| -> Option<(i32, i32)> {
-        let (mut lo, mut hi) = (i32::MAX, i32::MIN);
-        for &v in rows {
-            if let Some(e) = unbiased_exponent(v) {
-                lo = lo.min(e);
-                hi = hi.max(e);
-            }
-        }
-        (lo <= hi).then_some((lo, hi))
-    };
-    charge(n);
-    let (sx, sy) = (span(x), span(y));
-    let (Some((xl, xh)), Some((yl, yh))) = (sx, sy) else {
-        return 0.0;
-    };
-    let p = n as f64;
-    if xh - xl <= CORREL_WIN_SPAN && yh - yl <= CORREL_WIN_SPAN {
-        let ks = (shift(k.0, -xh), shift(k.1, -yh));
-        let sums = Csum::of_rows(
-            x.iter()
-                .zip(y)
-                .map(|(&a, &b)| correl_terms(shift(a, -xh), shift(b, -yh), ks)),
-        );
-        if sums.iter().all(Csum::is_exact) {
-            if let Some(value) = correl_read_shifted(&sums, ks, p) {
-                return value;
-            }
-        }
-    }
-    SlidingPairSums::from_window(x, y, 0, n - 1).directive_correlation()
 }
 
 /// Sliding recovery for rolling Pearson correlation. Unshifted products survive
@@ -503,7 +425,7 @@ fn try_shifted_csum(sum: &WideExpansion<'_>, exp: i32) -> Result<Option<Csum>, S
 
 #[cfg(test)]
 mod tests {
-    use super::{correl_window_recover, try_shifted_csum, SlidingCorrel};
+    use super::{try_shifted_csum, PairStatistic, SlidingCorrel, SlidingPairState};
     use crate::ieee::shift;
     use crate::wide::WideSum;
 
@@ -521,7 +443,11 @@ mod tests {
         let rows = [1.0, shift(1.0, -120), shift(1.0, -240)];
         let mut correl = SlidingCorrel::default();
         assert_eq!(correl.try_step(2, 3, &rows, &rows, (0.0, 0.0)).unwrap(), 1.0);
-        assert_eq!(correl_window_recover(&rows, &rows, (0.0, 0.0)), 1.0);
+        let mut pair = SlidingPairState::with_budget(None);
+        for &v in &rows {
+            pair.try_update((v, v), true, true).unwrap();
+        }
+        assert_eq!(pair.try_read(PairStatistic::Correlation).unwrap(), 1.0);
     }
 
     #[test]

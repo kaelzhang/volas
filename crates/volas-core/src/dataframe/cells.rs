@@ -12,7 +12,7 @@
 //! buffer is written where it lies (copied once only while shared, copy-on-write), never
 //! rebuilt.
 
-use crate::column::{CellReplacement, Column, ColumnView};
+use crate::column::{CellReplacement, Column};
 use crate::dtype::DType;
 use crate::error::{Result, VolasError};
 
@@ -33,16 +33,15 @@ pub struct CellWrite {
 #[derive(Debug)]
 struct CheckedWrite {
     col: usize,
-    rows: Vec<usize>,
     action: WriteAction,
 }
 
 #[derive(Debug)]
 enum WriteAction {
     /// Fixed-width in-place scatter (cannot fail once admitted).
-    InPlace(Column),
+    InPlace { rows: Vec<usize>, values: Column },
     /// Pre-admitted and rebuilt string column (swapped in O(1) on land).
-    Replace(Column),
+    Replace { rows: Vec<Vec<usize>>, column: Column },
 }
 
 /// A batch of [`CellWrite`]s checked against a frame ([`DataFrame::check_writes`]),
@@ -64,7 +63,10 @@ impl CellWrites<'_> {
 
     /// Whether these writes touch row `row`. O(cells written).
     pub fn may_change_data_row(&self, row: usize) -> bool {
-        self.writes.iter().any(|w| w.rows.contains(&row))
+        self.writes.iter().any(|w| match &w.action {
+            WriteAction::InPlace { rows, .. } => rows.contains(&row),
+            WriteAction::Replace { rows, .. } => rows.iter().any(|r| r.contains(&row)),
+        })
     }
 
     /// Row `row` of the frame as the writes leave it, before they land: a one-row
@@ -81,19 +83,21 @@ impl CellWrites<'_> {
             .map(|c| c.slice(row, row + 1))
             .collect::<Result<Vec<_>>>()?;
         for w in &self.writes {
-            let Some(k) = w.rows.iter().rposition(|&r| r == row) else {
-                continue;
-            };
             match &w.action {
-                WriteAction::InPlace(values) => {
+                WriteAction::InPlace { rows, values } => {
+                    let Some(k) = rows.iter().rposition(|&r| r == row) else {
+                        continue;
+                    };
                     let value = match values.len() {
                         1 => values.clone(),
                         _ => values.slice(k, k + 1)?,
                     };
                     cells[w.col].scatter_fixed(&[0], &value);
                 }
-                WriteAction::Replace(column) => {
-                    cells[w.col] = column.slice(row, row + 1)?;
+                WriteAction::Replace { rows, column } => {
+                    if rows.iter().any(|r| r.contains(&row)) {
+                        cells[w.col] = column.slice(row, row + 1)?;
+                    }
                 }
             }
         }
@@ -102,19 +106,19 @@ impl CellWrites<'_> {
 
     /// Land the writes in place on their frame — the second phase of a cell write;
     /// cannot fail.
-    pub fn land(self) {
+    pub fn land(mut self) {
         let frame = self.frame;
-        for (col, staged) in self.staged_validity {
-            frame.columns[col].install_staged_validity(staged);
+        for (col, staged) in &mut self.staged_validity {
+            frame.columns[*col].install_staged_validity(staged.take());
         }
-        for w in &self.writes {
-            match &w.action {
-                WriteAction::InPlace(values) => frame.columns[w.col].scatter_fixed(&w.rows, values),
-                WriteAction::Replace(column) => frame.columns[w.col] = column.clone(),
+        for w in self.writes {
+            match w.action {
+                WriteAction::InPlace { rows, values } => frame.columns[w.col].scatter_fixed(&rows, &values),
+                WriteAction::Replace { column, .. } => frame.columns[w.col] = column,
             }
         }
-        for w in &self.writes {
-            frame.columns[w.col].finish_growth();
+        for (col, _) in self.staged_validity {
+            frame.columns[col].finish_growth();
         }
         #[cfg(debug_assertions)]
         frame.debug_check();
@@ -162,38 +166,67 @@ impl DataFrame {
             validated.push((col, rows, values));
         }
 
-        // Phase 2: build one MaterializationPlan across the whole batch
-        // (rebuilt strings, fixed-width COW, and newly materialized validity masks)
-        // before allocating any buffer.
+        // Phase 2: group Utf8 writes by column so repeated writes rebuild once, and
+        // build one MaterializationPlan across the whole batch (rebuilt strings +
+        // transient cell slots + bitmap copies, fixed-width COW, and newly
+        // materialized validity masks) before allocating any buffer.
         let mut mat = crate::MaterializationPlan::new("cell write bytes", validated.len());
-        let mut str_slots = Vec::new();
+        let mut str_groups: Vec<(usize, Vec<_>)> = Vec::new();
+        let mut str_index: crate::SeededHashMap<usize, usize> = Default::default();
+        let mut fixed_writes: Vec<(usize, Vec<usize>, Column)> = Vec::new();
         let mut fixed_prep: crate::SeededHashMap<usize, (usize, bool)> = Default::default();
-        for (idx, (col, rows, values)) in validated.iter().enumerate() {
-            let column = &self.columns[*col];
-            if column.dtype() == DType::Utf8 {
-                let extra_val = if !column.has_missing() && values.has_missing() {
-                    crate::ValiditySpec::Bitmap { rows: column.len() }.bytes()
+        for (col, rows, values) in validated {
+            if self.columns[col].dtype() == DType::Utf8 {
+                if let Some(&pos) = str_index.get(&col) {
+                    str_groups[pos].1.push((rows, values));
                 } else {
-                    0
-                };
-                let bytes = scatter_str_bytes(column, rows, values, &scope)?.saturating_add(extra_val);
-                let slot = mat.push(
-                    crate::BufferKind::Overhead { bytes },
-                    crate::SharingMode::Owned,
-                    crate::Lifetime::Persistent,
-                );
-                str_slots.push((idx, bytes, slot));
+                    str_index.insert(col, str_groups.len());
+                    str_groups.push((col, vec![(rows, values)]));
+                }
             } else {
                 let min_row = rows.iter().copied().min().unwrap();
                 let missing = values.has_missing();
                 fixed_prep
-                    .entry(*col)
+                    .entry(col)
                     .and_modify(|(from, has_missing)| {
                         *from = (*from).min(min_row);
                         *has_missing |= missing;
                     })
                     .or_insert((min_row, missing));
+                fixed_writes.push((col, rows, values));
             }
+        }
+        let mut str_slots = Vec::with_capacity(str_groups.len());
+        for (col, group) in &str_groups {
+            let column = &self.columns[*col];
+            let len = column.len();
+            let pairs: Vec<(&[usize], &Column)> = group.iter().map(|(r, v)| (r.as_slice(), v)).collect();
+            let payload_bytes = column.scatter_str_payload_bytes(&pairs, &scope)?;
+            let from = pairs.iter().flat_map(|(r, _)| r.iter().copied()).min().unwrap();
+            let has_missing = pairs.iter().any(|(_, v)| v.has_missing());
+            let val_bytes = column.validity().scatter_growth_bytes_after_clone(len, from, has_missing)?;
+            let cells_slot = mat.push(
+                crate::BufferKind::RawWords { count: len, elem_bytes: std::mem::size_of::<&str>() },
+                crate::SharingMode::Owned,
+                crate::Lifetime::Transient { stage: 0 },
+            );
+            let str_slot = mat.push(
+                crate::BufferKind::StrColumn {
+                    rows: len,
+                    spare_rows: 0,
+                    payload_bytes,
+                    spare_bytes: 0,
+                    validity: crate::ValiditySpec::None,
+                },
+                crate::SharingMode::Owned,
+                crate::Lifetime::Persistent,
+            );
+            let val_slot = mat.push(
+                crate::BufferKind::Overhead { bytes: val_bytes },
+                crate::SharingMode::Owned,
+                crate::Lifetime::Persistent,
+            );
+            str_slots.push((cells_slot, str_slot, val_slot));
         }
         let mut fixed_slots = Vec::with_capacity(fixed_prep.len());
         for (col, (from, has_missing)) in fixed_prep {
@@ -209,29 +242,21 @@ impl DataFrame {
 
         // Phase 3: rebuild admitted string columns and prepare fixed-width COW +
         // validity masks fallibly so `CellWrites::land` cannot allocate or fail.
-        let mut checked: Vec<CheckedWrite> = Vec::with_capacity(validated.len());
-        let mut next_str = str_slots.into_iter().peekable();
-        for (idx, (col, rows, values)) in validated.into_iter().enumerate() {
-            let column = &self.columns[col];
-            let action = if column.dtype() == DType::Utf8 {
-                let (_, bytes, slot) = next_str
-                    .next_if(|&(i, _, _)| i == idx)
-                    .expect("planned string slot");
-                admitted.claim_external(slot, bytes);
-                let mut next = checked
-                    .iter()
-                    .rev()
-                    .find_map(|w| match (&w.action, w.col == col) {
-                        (WriteAction::Replace(c), true) => Some(c.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| column.clone());
-                next.scatter_assignable(&rows, &values)?;
-                WriteAction::Replace(next)
-            } else {
-                WriteAction::InPlace(values)
-            };
-            checked.push(CheckedWrite { col, rows, action });
+        let mut checked: Vec<CheckedWrite> = Vec::with_capacity(str_groups.len() + fixed_writes.len());
+        for ((col, group), (cells_slot, str_slot, val_slot)) in str_groups.into_iter().zip(str_slots) {
+            let pairs: Vec<(&[usize], &Column)> = group.iter().map(|(r, v)| (r.as_slice(), v)).collect();
+            let rebuilt = self.columns[col].scatter_str_admitted(
+                &pairs,
+                &mut admitted,
+                cells_slot,
+                str_slot,
+                val_slot,
+            )?;
+            let rows: Vec<Vec<usize>> = group.into_iter().map(|(r, _)| r).collect();
+            checked.push(CheckedWrite { col, action: WriteAction::Replace { rows, column: rebuilt } });
+        }
+        for (col, rows, values) in fixed_writes {
+            checked.push(CheckedWrite { col, action: WriteAction::InPlace { rows, values } });
         }
         let mut staged_validity = Vec::with_capacity(fixed_slots.len());
         for (col, from, has_missing, slot) in fixed_slots {
@@ -287,54 +312,6 @@ impl DataFrame {
         let names = keep.iter().map(|&j| self.names[j].clone()).collect();
         DataFrame::new(names, cells, Some(self.index.try_slice(start, end)?))
     }
-}
-
-fn scatter_str_bytes(
-    column: &Column,
-    rows: &[usize],
-    values: &Column,
-    budget: &crate::MemoryBudget,
-) -> Result<u128> {
-    let (ColumnView::Str(v, _), ColumnView::Str(s, sv)) = (column.view(), values.view()) else {
-        unreachable!("caller checked DType::Utf8"); // LCOV_EXCL_LINE
-    };
-    let cell_len = |k: usize| {
-        let i = if s.len() == 1 { 0 } else { k };
-        if sv.is_valid(i) { s.get(i).len() as u128 } else { 0 }
-    };
-    if let &[p] = rows {
-        return Ok(v
-            .storage_bytes()
-            .saturating_sub(v.get(p).len() as u128)
-            .saturating_add(cell_len(0)));
-    }
-    let mut delta_sub = 0u128;
-    let mut delta_add = 0u128;
-    if rows.windows(2).all(|w| w[0] < w[1]) {
-        for (k, &p) in rows.iter().enumerate() {
-            delta_sub = delta_sub.saturating_add(v.get(p).len() as u128);
-            delta_add = delta_add.saturating_add(cell_len(k));
-        }
-        return Ok(v.storage_bytes().saturating_sub(delta_sub).saturating_add(delta_add));
-    }
-    let mut latest = crate::SeededHashMap::default();
-    for (k, &p) in rows.iter().enumerate() {
-        if latest.len() == latest.capacity() {
-            crate::materialization::grow_hashmap_with_base(
-                budget,
-                0,
-                &mut latest,
-                rows.len(),
-                "scatter string positions",
-            )?;
-        }
-        latest.insert(p, cell_len(k));
-    }
-    for (p, new_len) in latest {
-        delta_sub = delta_sub.saturating_add(v.get(p).len() as u128);
-        delta_add = delta_add.saturating_add(new_len);
-    }
-    Ok(v.storage_bytes().saturating_sub(delta_sub).saturating_add(delta_add))
 }
 
 #[cfg(test)]

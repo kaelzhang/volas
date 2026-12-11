@@ -414,7 +414,7 @@ impl Column {
     /// Prepare COW and allocation before index/replacement/cache publication.
     /// Values and input facts stay unchanged, including on a reservation error.
     pub(crate) fn prepare_growth(&mut self, added: usize, source: Option<&Column>, cell: Option<usize>, replaces: bool) -> Result<()> {
-        self.prepare_growth_with(added, source_str_bytes(source, cell), missing(source, cell), replaces)
+        self.prepare_growth_in_budget(added, source, cell, replaces, &mut crate::MemoryBudget::host_default())
     }
 
     pub(crate) fn prepare_growth_in_budget(
@@ -455,16 +455,6 @@ impl Column {
             replaces,
             admitted,
             slot,
-        )
-    }
-
-    pub(crate) fn prepare_growth_with(&mut self, added: usize, str_bytes: usize, has_missing: bool, replaces: bool) -> Result<()> {
-        let bytes = self.growth_bytes_with(added, str_bytes, has_missing, replaces)?;
-        crate::materialization::with_single_admitted(
-            "column growth",
-            self.len().saturating_add(added),
-            crate::BufferKind::Overhead { bytes },
-            |admitted, slot| self.prepare_growth_with_admitted(added, str_bytes, has_missing, replaces, admitted, slot),
         )
     }
 

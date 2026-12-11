@@ -155,7 +155,8 @@ impl LiveFrame {
             updates.push((name.to_owned(), CompactionCheckpoint::Set(checkpoint)));
         }
 
-        let next_computed = self.prepare_continued_columns(start, height, updates, budget)?;
+        let mut scope = budget.scope();
+        let next_computed = self.prepare_continued_columns(start, height, updates, &mut scope)?;
         let mut mat = volas_core::MaterializationPlan::new("frame slice bytes", kept);
         let lead_plan = self.plan_lead_before(start, &next_computed, &mut mat)?;
         let can_reuse = |pos: usize| !lead_plan.shares_column(pos, self, &next_computed);
@@ -170,7 +171,6 @@ impl LiveFrame {
             self.frame
                 .plan_compact_tail(start, height, kept, can_reuse, is_cached_float, &mut mat);
 
-        let mut scope = budget.scope();
         let source = self
             .source_for_selection(&next_computed, head, kept, lead_plan.rows(), &mut scope)?
             .with_live_tail();

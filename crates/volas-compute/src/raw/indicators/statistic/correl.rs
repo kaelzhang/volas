@@ -6,8 +6,6 @@ use crate::guard::{Order, Window};
 #[cfg(test)]
 use volas_numeric::exact::shift_row;
 use volas_numeric::exact::{Anchors, Csum};
-#[cfg(test)]
-use volas_numeric::window::correl_window_recover;
 use volas_numeric::window::{correl_read_shifted, SlidingCorrel};
 
 /// Rolling Pearson correlation `Σ(x−x̄)(y−ȳ) / sqrt(Σ(x−x̄)²·Σ(y−ȳ)²)` over each window.
@@ -174,7 +172,9 @@ pub(super) fn correl_row(slide: &mut Slide<5>, x: &[f64], y: &[f64], period: usi
         Window::Partial => f64::NAN,
         Window::Sums(s) => correl_read_shifted(&s, k, period as f64).unwrap_or_else(|| {
             let start = i + 1 - period;
-            correl_window_recover(&x[start..=i], &y[start..=i], k)
+            SlidingCorrel::with_budget(None)
+                .try_step(period - 1, period, &x[start..=i], &y[start..=i], k)
+                .unwrap()
         }),
         Window::Bad => f64::NAN,
     }

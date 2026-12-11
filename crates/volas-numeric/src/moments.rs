@@ -113,12 +113,6 @@ pub fn std_ddof(v: &[f64], ddof: usize) -> f64 {
     root_of_var(v, ddof, 1.0)
 }
 
-/// Standard error of the mean (pandas `sem`, ddof=1): `sample_std / sqrt(n)`.
-/// NaN with fewer than two finite values.
-pub fn sem(v: &[f64]) -> f64 {
-    root_of_var(v, 1, v.iter().filter(|x| !x.is_nan()).count() as f64)
-}
-
 /// Take the root before restoring the sample's scale. The root can fit even
 /// when the variance itself overflows or underflows.
 fn root_of_var(v: &[f64], ddof: usize, over: f64) -> f64 {
@@ -514,14 +508,6 @@ pub fn correlation_wide([sxx, syy, sxy]: [Wide; 3]) -> f64 {
     (sxy / (sxx * syy).sqrt()).value().clamp(-1.0, 1.0)
 }
 
-/// `rows` divided by the binade of their largest magnitude (which lands in `[1, 2)`),
-/// and that power of two.
-pub fn scaled(rows: impl Iterator<Item = f64>) -> (Vec<f64>, f64) {
-    let mut normalized: Vec<f64> = rows.collect();
-    let scale = scale_in_place(&mut normalized);
-    (normalized, scale)
-}
-
 /// Normalize an already staged sample by its largest binade.
 #[doc(hidden)]
 pub fn scale_in_place(rows: &mut [f64]) -> f64 {
@@ -618,7 +604,8 @@ mod tests {
         assert_eq!(Center::of([101.37; 20].into_iter()).deviation(101.37), 0.0);
         assert_eq!(Center::of([1.0, 2.0].into_iter()).deviation(1.5), 0.0);
         let flat = [101.37; 20];
-        assert_eq!((var_ddof(&flat, 1), sem(&flat), skew(&flat), kurt(&flat)), (0.0, 0.0, 0.0, 0.0));
+        let sem_of = |xs: &[f64]| std_ddof(xs, 1) / (xs.iter().filter(|x| !x.is_nan()).count() as f64).sqrt();
+        assert_eq!((var_ddof(&flat, 1), sem_of(&flat), skew(&flat), kurt(&flat)), (0.0, 0.0, 0.0, 0.0));
         assert_eq!(cov(&flat, &flat, 1), 0.0);
         assert!(corr(&flat, &flat).is_nan());
         assert!(var_ddof(&[1.0], 1).is_nan());
@@ -632,13 +619,14 @@ mod tests {
     fn moments_match_pandas() {
         // values cross-checked against pandas 3.0
         let v = [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0];
-        assert!(close(sem(&v), 0.755_928_946_018));
+        let sem_of = |xs: &[f64]| std_ddof(xs, 1) / (xs.iter().filter(|x| !x.is_nan()).count() as f64).sqrt();
+        assert!(close(sem_of(&v), 0.755_928_946_018));
         assert!(close(skew(&v), 0.818_487_553_4));
         assert!(close(kurt(&v), 0.940_625));
         // NaN is skipped before counting
-        assert!(close(sem(&[2.0, nan(), 4.0]), sem(&[2.0, 4.0])));
+        assert!(close(sem_of(&[2.0, nan(), 4.0]), sem_of(&[2.0, 4.0])));
         // too-few-values guards
-        assert!(sem(&[5.0]).is_nan());
+        assert!(sem_of(&[5.0]).is_nan());
         assert!(skew(&[1.0, 2.0]).is_nan());
         assert!(kurt(&[1.0, 2.0, 3.0]).is_nan());
         // zero-variance samples -> 0.0

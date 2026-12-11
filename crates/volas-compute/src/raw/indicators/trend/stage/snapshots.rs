@@ -39,7 +39,7 @@ impl NaNRows {
         }).unwrap()
     }
 
-    fn try_of(values: &[f64], workspace: &AdmittedWorkspace) -> Result<Self> {
+    pub(super) fn try_of(values: &[f64], workspace: &AdmittedWorkspace) -> Result<Self> {
         Self::classify(values, |values, start| {
             let indices = (start..values.len()).filter(|&row| !values[row].is_nan());
             let mut rows = workspace.alloc_vec(indices.clone().count(), 0)?;

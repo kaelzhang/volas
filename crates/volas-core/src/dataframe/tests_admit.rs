@@ -378,3 +378,46 @@ fn zero_rows_pad_the_columns_they_lack_with_canonical_empty_columns() {
         assert_eq!(col, &Column::na_of(col.dtype(), 0).unwrap(), "{name}");
     }
 }
+
+#[test]
+fn cross_dtype_append_releases_transient_conversion_from_budget() {
+    // Column::append_in_budget: peak covers converted + growth, committed keeps only growth.
+    let mut col = Column::f64(vec![]);
+    let mut budget = crate::MemoryBudget::with_cap(Some(28_000));
+    col.append_in_budget(&Column::i64(vec![1; 1000]), &mut budget).unwrap();
+    assert_eq!(budget.committed(), 8_000);
+    col.append_in_budget(&Column::i64(vec![2; 500]), &mut budget).unwrap();
+    assert_eq!(col.len(), 1500);
+
+    // DataFrame::append_in_window: committed must not retain dropped converted column.
+    let mut df = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![])], None).unwrap();
+    let batch1 = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1; 1000])], None).unwrap();
+    let batch2 = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![2; 500])], None).unwrap();
+    let mut df_budget = crate::MemoryBudget::with_cap(Some(28_000));
+    df.append_in_window(&batch1, 0, 0, &mut df_budget).unwrap();
+    assert_eq!(df_budget.committed(), 8_000);
+    df.append_in_window(&batch2, 0, 0, &mut df_budget).unwrap();
+    assert_eq!(df.height(), 1500);
+
+    // DataFrame::append_new_with_budget: committed must not retain dropped converted column.
+    let mut df_new = DataFrame::new(
+        vec!["x".into()],
+        vec![Column::f64(vec![])],
+        Some(Index::new(None, crate::IndexKind::Int64(Vec::new().into())).unwrap()),
+    ).unwrap();
+    let new1 = DataFrame::new(
+        vec!["x".into()],
+        vec![Column::i64(vec![1; 1000])],
+        Some(Index::new(None, crate::IndexKind::Int64((0..1000).collect::<Vec<i64>>().into())).unwrap()),
+    ).unwrap();
+    let new2 = DataFrame::new(
+        vec!["x".into()],
+        vec![Column::i64(vec![2; 500])],
+        Some(Index::new(None, crate::IndexKind::Int64((1000..1500).collect::<Vec<i64>>().into())).unwrap()),
+    ).unwrap();
+    let mut new_budget = crate::MemoryBudget::with_cap(Some(56_000));
+    df_new.append_new_with_budget(&new1, Some(&mut new_budget)).unwrap();
+    assert_eq!(new_budget.committed(), 16_000);
+    df_new.append_new_with_budget(&new2, Some(&mut new_budget)).unwrap();
+    assert_eq!(df_new.height(), 1500);
+}

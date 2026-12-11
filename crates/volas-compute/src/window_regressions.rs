@@ -176,7 +176,9 @@ fn correl_threshold_crossings_keep_linear_work() {
     for (i, value) in (W - 1..N).zip(values) {
         let anchor = data[i / W * W];
         let rows = &data[i + 1 - W..=i];
-        let expected = volas_numeric::window::correl_window_recover(rows, rows, (anchor, anchor));
+        let expected = volas_numeric::window::SlidingCorrel::with_budget(None)
+            .try_step(rows.len() - 1, rows.len(), rows, rows, (anchor, anchor))
+            .unwrap();
         assert_eq!(value.to_bits(), expected.to_bits(), "row {i}");
     }
 }

@@ -72,11 +72,16 @@ impl PyTimestamp {
                 let me = Py::new(py, PyTimestamp { ns: self.ns, tz: self.tz.clone() })?;
                 crate::sequence::admit_cells(cells, crate::sequence::LIST_SLOT, "NumPy values")?;
                 let flat = crate::array_like::ndarray_method(&base, "ravel", &[], None)?;
-                let cells = flat
-                    .try_iter()?
-                    .map(|x| operator.call_method1(name, (&me, x?))?.is_truthy())
-                    .collect::<PyResult<Vec<bool>>>()?;
-                Ok(crate::numpy_array::from_vec(py, cells)?.call_method1("reshape", (&shape,))?.unbind())
+                let mut out = volas_core::reserve_rows::<bool>(cells.unwrap_or(0), "NumPy values")
+                    .map_err(pyerr)?;
+                for item in flat.try_iter()? {
+                    if out.len() == out.capacity() {
+                        out.try_reserve(1)
+                            .map_err(|_| crate::errors::memory_err("out of memory while comparing NumPy values"))?;
+                    }
+                    out.push(operator.call_method1(name, (&me, item?))?.is_truthy()?);
+                }
+                Ok(crate::numpy_array::from_vec(py, out)?.call_method1("reshape", (&shape,))?.unbind())
             }
             NumpyKind::Bool
             | NumpyKind::Signed
@@ -94,5 +99,63 @@ impl PyTimestamp {
                 _ => Ok(py.NotImplemented()),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pyo3::basic::CompareOp;
+    use pyo3::exceptions::PyMemoryError;
+
+    #[test]
+    fn object_array_comparison_returns_memory_error_when_allocator_refuses() {
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let np = py.import("numpy").unwrap();
+            let ts = PyTimestamp { ns: 10, tz: volas_core::Tz::Naive };
+            let n = 1003usize;
+            let obj_dtype = np.getattr("dtype").unwrap().call1(("object",)).unwrap();
+            let raw = np.call_method1("full", ((n,), 0i64, &obj_dtype)).unwrap();
+            let arr = raw.cast::<numpy::PyUntypedArray>().unwrap();
+
+            let (res, fired) = crate::entry_budget::refuse_next_layout(
+                n * std::mem::size_of::<bool>(),
+                std::mem::align_of::<bool>(),
+                || ts.compare_array(py, &np, arr, CompareOp::Eq),
+            );
+            assert!(fired, "expected object comparison result allocation to hit refusal");
+            assert!(res.unwrap_err().is_instance_of::<PyMemoryError>(py));
+
+            // 2-D object array preserves shape and compares elements accurately.
+            let me = Py::new(py, PyTimestamp { ns: 10, tz: volas_core::Tz::Naive }).unwrap();
+            let other = Py::new(py, PyTimestamp { ns: 20, tz: volas_core::Tz::Naive }).unwrap();
+            let mat = np
+                .call_method1("empty", ((2usize, 2usize), &obj_dtype))
+                .unwrap();
+            mat.set_item((0, 0), &me).unwrap();
+            mat.set_item((0, 1), &other).unwrap();
+            mat.set_item((1, 0), 0i64).unwrap();
+            mat.set_item((1, 1), &me).unwrap();
+            let out = ts
+                .compare_array(py, &np, mat.cast::<numpy::PyUntypedArray>().unwrap(), CompareOp::Eq)
+                .unwrap();
+            let out = out.bind(py);
+            assert_eq!(out.getattr("shape").unwrap().extract::<(usize, usize)>().unwrap(), (2, 2));
+            assert_eq!(
+                out.call_method0("tolist").unwrap().extract::<Vec<Vec<bool>>>().unwrap(),
+                vec![vec![true, false], vec![false, true]]
+            );
+
+            // Empty multi-dimensional object array succeeds with zero elements.
+            let empty = np.call_method1("empty", ((0usize, 3usize), &obj_dtype)).unwrap();
+            let out = ts
+                .compare_array(py, &np, empty.cast::<numpy::PyUntypedArray>().unwrap(), CompareOp::Ne)
+                .unwrap();
+            assert_eq!(
+                out.bind(py).getattr("shape").unwrap().extract::<(usize, usize)>().unwrap(),
+                (0, 3)
+            );
+        });
     }
 }

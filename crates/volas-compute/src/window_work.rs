@@ -442,7 +442,7 @@ mod tests {
         let alt = [f64::NAN, -1e308, 1e308, -1e308, 1e308, -1e308];
         let cci_alt = ind::cci(&alt, &alt, &alt, 4, 0);
         assert!(cci_alt[4..].iter().all(|v| v.is_finite()));
-        // Exact cancelling mean == 0 in SlidingSum::Scaled + all-zero window.
+        // Exact cancelling mean == 0 in SlidingSumState + all-zero window.
         let cancel_sum = [1e308, 1e308, -1e308, -1e308, 0.0, 0.0, 0.0, 0.0];
         assert_eq!(window_values(&cancel_sum, 4, 2, window::WindowMetric::Mean)[3], 0.0);
         assert_eq!(window_values(&cancel_sum, 4, 2, window::WindowMetric::Mean)[7], 0.0);
@@ -469,7 +469,12 @@ mod tests {
         assert!(window_values(&three_band, 3, 3, window::WindowMetric::Std(1))[2].is_finite());
         assert!(volas_numeric::window::window_shifted_var_stat(three_band.into_iter(), r_lo, 3, None) > 0.0);
         assert!(volas_numeric::window::window_shifted_mean_std(three_band.into_iter(), r_lo, 3, 0).1 > 0.0);
-        assert!(volas_numeric::window::correl_window_recover(&three_band, &[r_mid, r_lo, r_hi], (r_lo, r_mid)).is_finite());
+        let correl_window = |xs: &[f64], ys: &[f64], k| {
+            volas_numeric::window::SlidingCorrel::with_budget(None)
+                .try_step(xs.len() - 1, xs.len(), xs, ys, k)
+                .unwrap()
+        };
+        assert!(correl_window(&three_band, &[r_mid, r_lo, r_hi], (r_lo, r_mid)).is_finite());
         assert!(ind::correl(&three_band, &[r_mid, r_lo, r_hi], 3, 0)[2].is_finite());
 
         // 8. Correl Wide -> Scaled transition BEFORE seg_end, narrow lookahead skipping NaN then
@@ -485,7 +490,7 @@ mod tests {
         let ox = [1e200, 2e200, 1e200, 2e200];
         let oy = [1e200, 1e200, 2e200, 2e200];
         assert_eq!(ind::correl(&ox, &oy, 4, 0)[3], 0.0);
-        assert_eq!(volas_numeric::window::correl_window_recover(&ox, &oy, (1e200, 1e200)), 0.0);
+        assert_eq!(correl_window(&ox, &oy, (1e200, 1e200)), 0.0);
 
         // 9. TRIMA with S::CAPTURE hitting delayed `ahead` inexact re-sum and overflow break.
         let tr = [1e20, 1.0, 1e-20, 1.0, 1.0, 1.0, 1.0, 1.0];
@@ -527,15 +532,15 @@ mod tests {
             crate::raw::kernels::rolling_std(&[1.0, 1.0, 2.0_f64.powi(600)], 3, 0, 0)[2]
         );
         assert_eq!(
-            volas_numeric::window::correl_window_recover(&[0.0, 0.0, 0.0], &[1.0, 2.0, 3.0], (0.0, 1.0)),
+            correl_window(&[0.0, 0.0, 0.0], &[1.0, 2.0, 3.0], (0.0, 1.0)),
             0.0
         );
         assert_eq!(
-            volas_numeric::window::correl_window_recover(&[1e200, 1e200, 1e200], &[1e200, 2e200, 3e200], (1e200, 1e200)),
+            correl_window(&[1e200, 1e200, 1e200], &[1e200, 2e200, 3e200], (1e200, 1e200)),
             0.0
         );
         assert_eq!(
-            volas_numeric::window::correl_window_recover(&[1e200, 1e200, 1e200], &[1e-200, 1e200, 2e200], (1e200, 1e-200)),
+            correl_window(&[1e200, 1e200, 1e200], &[1e-200, 1e200, 2e200], (1e200, 1e-200)),
             0.0
         );
     }

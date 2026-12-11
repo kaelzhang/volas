@@ -4,8 +4,6 @@
 #[cfg(test)]
 use volas_numeric::ieee::MOMENT_LOWEST;
 #[cfg(test)]
-use volas_numeric::window::{SlidingSum, SlidingWmaState};
-#[cfg(test)]
 use super::{FiniteKind, FiniteMeanRecovery, MaKind, MaStage};
 #[cfg(test)]
 use volas_core::Result;
@@ -43,8 +41,8 @@ fn percent_oscillator_wide(fast: Wide, slow: Wide) -> f64 {
 #[cfg(test)]
 enum FiniteWideMa {
     Identity,
-    Sma { period: usize, sum: SlidingSum },
-    Wma { period: usize, denom: f64, wma: SlidingWmaState<'static> },
+    Sma { period: usize },
+    Wma { period: usize, denom: f64 },
     Trima { period: usize, mean: FiniteMeanRecovery, next: Option<usize> },
 }
 
@@ -68,11 +66,10 @@ impl FiniteWideMa {
             return Ok(Some(Self::Identity));
         }
         Ok(Some(match kind {
-            FiniteKind::Sma => Self::Sma { period: stage.period, sum: SlidingSum::default() },
+            FiniteKind::Sma => Self::Sma { period: stage.period },
             FiniteKind::Wma => Self::Wma {
                 period: stage.period,
                 denom: wma_weight_sum(stage.period),
-                wma: SlidingWmaState::default(),
             },
             FiniteKind::Trima => {
                 let Some(mean) = FiniteMeanRecovery::try_new_in(stage, None, live)? else { return Ok(None); };
@@ -88,14 +85,16 @@ impl FiniteWideMa {
         fn wide_ma_step(this: &mut FiniteWideMa, row: usize, data: &[f64]) -> Result<Wide> {
             Ok(match this {
                 FiniteWideMa::Identity => Wide::of(data[row]),
-                FiniteWideMa::Sma { period, sum } => {
-                    let at = |j: usize| data[j];
-                    sum.advance(row, *period, data.len(), &at);
-                    sum.wide_mean(*period as f64)
+                FiniteWideMa::Sma { period } => {
+                    let first = row + 1 - *period;
+                    volas_numeric::wide::wide_mean(data[first..=row].iter().copied().map(Wide::of), *period)
                 }
-                FiniteWideMa::Wma { period, denom, wma } => {
-                    wma.advance(row, *period, data);
-                    wma.wide_mean(*denom)
+                FiniteWideMa::Wma { period, denom } => {
+                    let first = row + 1 - *period;
+                    volas_numeric::wide::wide_mean(
+                        data[first..=row].iter().enumerate().map(|(k, &v)| Wide::of(v) * Wide::of((k + 1) as f64)),
+                        1,
+                    ) / Wide::of(*denom)
                 }
                 FiniteWideMa::Trima { period, mean, next } => {
                     let first = row + 1 - *period;

@@ -8,6 +8,7 @@ authors.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
+exclude = ["tests/owner_gates.rs"]
 
 [lints]
 workspace = true

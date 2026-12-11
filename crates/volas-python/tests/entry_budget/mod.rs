@@ -1,7 +1,7 @@
 //! Observe entry-point work through buffer facts and the allocator, without hooks.
 #[path = "../../../volas-core/tests/support/allocation.rs"]
 mod allocation;
-pub(crate) use allocation::refuse_next_layout;
+pub(crate) use allocation::{measure, refuse_next_layout};
 
 mod numpy_import;
 

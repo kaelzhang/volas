@@ -440,12 +440,12 @@ impl LiveFrame {
                     "column replacement changes the protected prefix of \"{name}\""
                 )));
             }
-            self.replace_column_role(pos, name, Some(col), None, preserved_prefix)?;
+            self.replace_column_role(pos, name, Some(col), None, preserved_prefix, &mut MemoryBudget::host_default())?;
             self.prune_window_declarations();
             return Ok(());
         }
         if let Some(pos) = self.frame.column_pos(name) {
-            self.replace_column_role(pos, name, Some(col), None, preserved_prefix)?;
+            self.replace_column_role(pos, name, Some(col), None, preserved_prefix, &mut MemoryBudget::host_default())?;
             self.prune_window_declarations();
             Ok(())
         } else {

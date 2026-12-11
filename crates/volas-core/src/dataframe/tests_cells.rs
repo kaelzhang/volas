@@ -143,3 +143,123 @@ fn unsorted_str_check_writes_respects_tight_budget() {
         Err(VolasError::Memory(_))
     ));
 }
+
+#[test]
+fn utf8_check_writes_prices_transient_cell_slots_against_budget() {
+    let n = 4096;
+    let mut df = DataFrame::new(
+        vec!["s".into()],
+        vec![Column::str(vec![String::new(); n])],
+        None,
+    ).unwrap();
+    let rebuilt_bytes = ((n + 1) * std::mem::size_of::<i64>() + 1) as u64;
+    let slots_bytes = (n * std::mem::size_of::<&str>()) as u64;
+    let mut tight = crate::MemoryBudget::with_cap(Some(rebuilt_bytes + slots_bytes - 1));
+    assert!(matches!(
+        df.check_writes(vec![w(0, &[0], Column::str(vec!["a".into()]))], &mut tight),
+        Err(VolasError::Memory(_))
+    ));
+    assert_eq!(tight.committed(), 0);
+
+    let mut exact = crate::MemoryBudget::with_cap(Some(rebuilt_bytes + slots_bytes));
+    df.check_writes(vec![w(0, &[0], Column::str(vec!["a".into()]))], &mut exact).unwrap().land();
+    assert_eq!(exact.committed(), u128::from(rebuilt_bytes));
+    assert_eq!(df.column("s").unwrap().str_at(0), Some("a"));
+}
+
+#[test]
+fn utf8_check_writes_prices_existing_missing_bitmap_cow_and_prefix() {
+    let n = 4096;
+    let rebuilt_bytes = ((n + 1) * std::mem::size_of::<i64>() + 1) as u64;
+    let slots_bytes = (n * std::mem::size_of::<&str>()) as u64;
+
+    // Packed(Arc<Bitmap>) target: writing row 0 with a non-missing value still forces COW.
+    let mut packed_valid = vec![true; n];
+    packed_valid[100] = false;
+    let packed_col = Column::str_masked(
+        vec![String::new(); n],
+        Validity::from_valid_iter(n, packed_valid).unwrap(),
+    );
+    let mut df_packed = DataFrame::new(vec!["s".into()], vec![packed_col], None).unwrap();
+    let mut tight = crate::MemoryBudget::with_cap(Some(rebuilt_bytes + slots_bytes));
+    assert!(matches!(
+        df_packed.check_writes(vec![w(0, &[0], Column::str(vec!["a".into()]))], &mut tight),
+        Err(VolasError::Memory(_))
+    ));
+    assert_eq!(tight.committed(), 0);
+
+    // Inline Prefix missing target: writing row 0 materializes a full bitmap.
+    let prefix_col = Column::str_masked(
+        vec![String::new(); n],
+        Validity::missing_prefix(n, 1),
+    );
+    let mut df_prefix = DataFrame::new(vec!["s".into()], vec![prefix_col], None).unwrap();
+    let mut tight_prefix = crate::MemoryBudget::with_cap(Some(rebuilt_bytes + slots_bytes));
+    assert!(matches!(
+        df_prefix.check_writes(vec![w(0, &[0], Column::str(vec!["a".into()]))], &mut tight_prefix),
+        Err(VolasError::Memory(_))
+    ));
+    assert_eq!(tight_prefix.committed(), 0);
+}
+
+#[test]
+fn utf8_check_writes_merges_repeated_writes_to_same_column() {
+    let n = 1000;
+    let mut df = DataFrame::new(
+        vec!["s".into()],
+        vec![Column::str(vec![String::new(); n])],
+        None,
+    ).unwrap();
+    let big = "A".repeat(100_000);
+    let rebuilt_bytes = ((n + 1) * std::mem::size_of::<i64>() + 100_001) as u64;
+    let slots_bytes = (n * std::mem::size_of::<&str>()) as u64;
+
+    let mut tight = crate::MemoryBudget::with_cap(Some(rebuilt_bytes + slots_bytes - 1));
+    assert!(matches!(
+        df.check_writes(
+            vec![
+                w(0, &[0], Column::str(vec![big.clone()])),
+                w(0, &[1], Column::str(vec!["B".into()])),
+            ],
+            &mut tight,
+        ),
+        Err(VolasError::Memory(_))
+    ));
+    assert_eq!(tight.committed(), 0);
+
+    let mut exact = crate::MemoryBudget::with_cap(Some(rebuilt_bytes + slots_bytes));
+    let batch = df.check_writes(
+        vec![
+            w(0, &[0], Column::str(vec![big.clone()])),
+            w(0, &[1], Column::str(vec!["B".into()])),
+        ],
+        &mut exact,
+    ).unwrap();
+    assert_eq!(exact.committed(), u128::from(rebuilt_bytes));
+    assert!(batch.may_change_data_row(0));
+    assert!(batch.may_change_data_row(1));
+    assert!(!batch.may_change_data_row(2));
+    assert_eq!(batch.data_row_after(0).unwrap().column("s").unwrap().str_at(0), Some(big.as_str()));
+    assert_eq!(batch.data_row_after(1).unwrap().column("s").unwrap().str_at(0), Some("B"));
+    batch.land();
+    assert_eq!(df.column("s").unwrap().str_at(0), Some(big.as_str()));
+    assert_eq!(df.column("s").unwrap().str_at(1), Some("B"));
+
+    // Overwriting the same row in a second write uses the final payload size, not the first.
+    let mut df2 = DataFrame::new(
+        vec!["s".into()],
+        vec![Column::str(vec![String::new(); n])],
+        None,
+    ).unwrap();
+    let final_rebuilt = ((n + 1) * std::mem::size_of::<i64>() + 1) as u64;
+    let mut tight2 = crate::MemoryBudget::with_cap(Some(final_rebuilt + slots_bytes));
+    df2.check_writes(
+        vec![
+            w(0, &[0], Column::str(vec![big])),
+            w(0, &[0], Column::str(vec!["B".into()])),
+        ],
+        &mut tight2,
+    ).unwrap().land();
+    assert_eq!(tight2.committed(), u128::from(final_rebuilt));
+    assert_eq!(df2.column("s").unwrap().str_at(0), Some("B"));
+}

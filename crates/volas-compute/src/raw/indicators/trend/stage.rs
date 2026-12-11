@@ -753,8 +753,31 @@ impl RecursiveKind {
         }
         let identity = self.is_ema_identity(p);
         if !S::CAPTURE {
-            let rows = NaNRows::of(data);
-            if identity { return Some(rows.scatter(data.len(), rows.gather(data).into_owned())); }
+            let space = states.workspace();
+            let rows = match &space {
+                Some(space) => match NaNRows::try_of(data, space) {
+                    Ok(rows) => rows,
+                    Err(err) => { states.allocation_failed(err); return None; }
+                },
+                None => NaNRows::of(data),
+            };
+            if identity {
+                let res = match space {
+                    Some(space) => rows.try_gather(data, space.clone()).and_then(|gathered| {
+                        let values = match gathered {
+                            std::borrow::Cow::Owned(v) => v,
+                            std::borrow::Cow::Borrowed(s) => {
+                                let mut v = space.alloc_vec(s.len(), rows.allocated_bytes())?;
+                                v.extend_from_slice(s);
+                                v
+                            }
+                        };
+                        rows.try_scatter(data.len(), values, space.with_resident(rows.allocated_bytes()))
+                    }),
+                    None => Ok(rows.scatter(data.len(), rows.gather(data).into_owned())),
+                };
+                return res.map_err(|err| states.allocation_failed(err)).ok();
+            }
             // A value-only pass needs no terminal-state publications. Preserve the
             // raw kernel's NaN warm-up prefix without a second output allocation — for
             // a kernel that skips such a prefix itself. Other kernels borrow
@@ -764,12 +787,30 @@ impl RecursiveKind {
                     return Some(self.compute_in(data, p, 0, states));
                 }
             }
-            let gathered = rows.gather(data);
-            let values = self.compute_in(&gathered, p, 0, states);
+            let gathered = match &space {
+                Some(space) => match rows.try_gather(data, space.clone()) {
+                    Ok(gathered) => gathered,
+                    Err(err) => { states.allocation_failed(err); return None; }
+                },
+                None => rows.gather(data),
+            };
+            let gathered_bytes = match &gathered {
+                std::borrow::Cow::Borrowed(_) => 0,
+                std::borrow::Cow::Owned(v) => v.capacity() as u128 * 8,
+            };
+            let values = states.with_resident(rows.allocated_bytes() + gathered_bytes, |states| {
+                self.compute_in(&gathered, p, 0, states)
+            });
             if values.len() != gathered.len() {
                 return None;
             }
-            return Some(rows.scatter(data.len(), values));
+            drop(gathered);
+            return match space {
+                Some(space) => rows.try_scatter(data.len(), values, space.with_resident(rows.allocated_bytes()))
+                    .map_err(|err| states.allocation_failed(err))
+                    .ok(),
+                None => Some(rows.scatter(data.len(), values)),
+            };
         }
         let marks = states.marks();
         let terminal = data.len().saturating_sub(1);
