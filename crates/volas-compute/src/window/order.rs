@@ -124,6 +124,10 @@ impl Order<'_> {
         rows: usize, window: usize, mode: bool, workspace: &AdmittedWorkspace, live: u128,
     ) -> Result<Self> {
         let (coordinates, nodes) = scratch_sizes(rows, window);
+        let coordinates = usize::try_from(coordinates)
+            .map_err(|_| volas_core::VolasError::Memory("window order workspace too large".into()))?;
+        let nodes = usize::try_from(nodes)
+            .map_err(|_| volas_core::VolasError::Memory("window order workspace too large".into()))?;
         let values = workspace.alloc_vec(coordinates, live)?;
         let live = live + bytes::<f64>(coordinates);
         let counts = workspace.alloc_vec(nodes, live)?;
@@ -293,19 +297,20 @@ fn block_size(rows: usize, window: usize) -> usize {
     window.saturating_mul(2).min(rows).max(256)
 }
 
-fn scratch_sizes(rows: usize, window: usize) -> (usize, usize) {
+fn scratch_sizes(rows: usize, window: usize) -> (u128, u128) {
     if rows == 0 {
         return (0, 0);
     }
-    let coordinates = rows.min(block_size(rows, window).saturating_add(window - 1));
-    (coordinates, coordinates.next_power_of_two() * 2)
+    let coordinates = rows.min(block_size(rows, window).saturating_add(window - 1)) as u128;
+    (coordinates, coordinates.next_power_of_two().saturating_mul(2))
 }
 
 use super::operation::bytes;
 
 pub(super) fn scratch_bytes(rows: usize, window: usize, mode: bool) -> u128 {
     let (coordinates, nodes) = scratch_sizes(rows, window);
-    bytes::<f64>(coordinates) + bytes::<usize>(nodes) * (1 + u128::from(mode))
+    coordinates.saturating_mul(size_of::<f64>() as u128)
+        .saturating_add(nodes.saturating_mul(size_of::<usize>() as u128).saturating_mul(1 + u128::from(mode)))
 }
 
 fn dev_present_capacity(rows: usize, window: usize) -> usize {
@@ -318,7 +323,9 @@ pub(super) fn dev_scratch_bytes(rows: usize, window: usize) -> u128 {
         return present;
     }
     let (_, nodes) = scratch_sizes(rows, window);
-    present + scratch_bytes(rows, window, false) + bytes::<Total<'_>>(nodes)
+    present
+        .saturating_add(scratch_bytes(rows, window, false))
+        .saturating_add(nodes.saturating_mul(size_of::<Total<'_>>() as u128))
 }
 
 #[derive(Default)]
@@ -340,6 +347,8 @@ impl<'a> DevStorage<'a> {
         let mut order = Order::admitted(rows, window, false, workspace, live)?;
         order.budget = Some(budget);
         let (_, nodes) = scratch_sizes(rows, window);
+        let nodes = usize::try_from(nodes)
+            .map_err(|_| volas_core::VolasError::Memory("window order workspace too large".into()))?;
         order.sums = workspace.alloc_vec(nodes, live + scratch_bytes(rows, window, false))?;
         Ok(Self { present, order })
     }

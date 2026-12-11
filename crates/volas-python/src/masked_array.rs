@@ -256,6 +256,7 @@ impl<'py> MaskedArrayPlan<'py> {
         self.contract.check_array(&data)?;
         let dtype = data.dtype();
         let na = dtype.getattr_opt("na_object")?;
+        let na_is_nan = na.as_ref().is_some_and(crate::array_like::is_float_nan);
         let mut cells = volas_core::reserve_rows(rows, "unmasked NumPy values").map_err(pyerr)?;
         let py = self.v.py();
         let mut held = (rows as u128).saturating_mul(2 + LIST_SLOT as u128);
@@ -269,7 +270,7 @@ impl<'py> MaskedArrayPlan<'py> {
                     &[row.into_pyobject(py)?.into_any()],
                     None,
                 )?;
-                if na.as_ref().is_some_and(|na| value.is(na)) {
+                if crate::array_like::matches_na_sentinel(&value, na.as_ref(), na_is_nan) {
                     py.None().into_bound(py)
                 } else {
                     value

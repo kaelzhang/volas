@@ -147,12 +147,18 @@ impl WindowRequest {
 
     pub fn run_frame(self, frame: &DataFrame, budget: &mut MemoryBudget) -> Result<DataFrame> {
         self.validate_parameters()?;
+        let paired = match self {
+            Self::Trailing { metric, .. } => metric.paired(),
+            Self::Ewm { metric, .. } => metric.paired(),
+        };
+        if paired {
+            return Err(VolasError::Value("a pairwise window requires two inputs".into()));
+        }
         // All outputs coexist, while inputs and kernel scratch are staged one
         // column at a time. Check these size-derived costs before reading values.
         let mut floor = 0u128;
         let mut transient_floor = 0;
         for source in frame.columns() {
-            source.require_numeric()?;
             let sizing = self.size_layout(source, None, false)?;
             let (output, workspace) = sizing.preflight();
             floor = floor.saturating_add(output.bytes() + column_owners(output));
@@ -530,7 +536,7 @@ fn sliding_values(
     let active = window.min(n);
     let spill = crate::admission::admit_wide_spill(
         active,
-        Some(workspace),
+        workspace,
         SlidingReduction::resident_bytes_for(reduction, source, active),
         "sliding reduction recovery",
     )?;

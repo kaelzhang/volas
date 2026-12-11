@@ -355,7 +355,6 @@ fn comparison_and_rank_branches_keep_their_row_semantics_at_nonzero_origin() {
         "style.bullish",
         "style.bearish",
         "rank:8",
-        "increase:1",
         "repeat:2@close",
     ] {
         let node = parse(expression).unwrap();
@@ -374,8 +373,21 @@ fn comparison_and_rank_branches_keep_their_row_semantics_at_nonzero_origin() {
         }
         match expression {
             "rank:8" => assert!(full.is_valid(BAD) && full.get_f64(BAD).is_nan()),
-            "increase:1" => assert!(full.is_valid(BAD) && !full.as_bool().unwrap()[BAD]),
             _ => assert!(full.is_valid(BAD)),
+        }
+    }
+    let increase_node = parse("increase:1").unwrap();
+    let expected = format!(" at row {}", ORIGIN + BAD);
+    for clock in [volas_core::Clock::Observations, volas_core::Clock::Positions] {
+        let clock_options = IndicatorOptions { window_clock: clock, ..options };
+        for frame in [&data, &retained] {
+            let error = frame
+                .execute_at(frame.frame(), 0, &increase_node, clock_options, 0)
+                .unwrap_err();
+            assert!(
+                matches!(&error, VolasError::Value(message) if message.ends_with(&expected)),
+                "{clock:?}: {error}"
+            );
         }
     }
 }

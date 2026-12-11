@@ -233,7 +233,7 @@ impl WideExpansion<'_> {
             a,
             b,
             count,
-            Self::try_rounded_wide,
+            |x| x.try_rounded_wide(),
             |x, y| x.parts().0.to_bits() == y.parts().0.to_bits() && x.parts().1 == y.parts().1,
         )
     }
@@ -244,7 +244,7 @@ impl WideExpansion<'_> {
         a: &Self,
         b: &Self,
         count: f64,
-        read: impl Fn(&Self) -> Result<T, SpillExhausted>,
+        read: impl Fn(&WideExpansion<'_>) -> Result<T, SpillExhausted>,
         same: impl Fn(T, T) -> bool,
     ) -> Result<T, SpillExhausted> {
         let len_max = self.0.len().max(a.0.len()).max(b.0.len());

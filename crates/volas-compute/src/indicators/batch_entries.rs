@@ -115,12 +115,17 @@ pub fn beta(
     x: &Column, y: &Column, period: usize, origin: usize,
     options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
+    use crate::column_kernel::batch::{Layout, evaluate_with_layout};
+
     validate_period(period)?;
-    evaluate([x, y], period, origin, options, budget, |[x, y], workspace| {
+    evaluate_with_layout([x, y], period, None, origin, options, budget, |[x, y], workspace, layout| {
         let peak = crate::raw::KernelWorkset::with_scratch::<(f64, f64)>(x.len(), period.min(x.len())).peak_bytes;
         workspace.check(x.len(), peak)?;
         crate::pass::ValueSink::run(Some(workspace), |sink| {
-            Ok(raw::beta_pass(x, y, period, origin, sink))
+            Ok(match layout {
+                Layout::Positions(rows) => raw::beta_pass(x, y, period, origin.saturating_add(rows.start), sink),
+                Layout::Selected(positions) => raw::beta_selected_pass(x, y, period, origin, positions, sink),
+            })
         })
     })
 }
@@ -571,17 +576,24 @@ pub fn ttm_squeeze_on(
     high: &Column, low: &Column, close: &Column, n: usize, bb_mult: f64, kc_mult: f64, origin: usize,
     options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
+    use crate::column_kernel::batch::{Layout, evaluate_with_layout};
+
     validate_period(n)?;
     require_finite(&[bb_mult, kc_mult])?;
     let hl = [(0, n - 1)];
     let cl = [(0, n)];
-    crate::column_kernel::batch::evaluate_with_support(
-        [high, low, close], n, [hl.as_slice(), hl.as_slice(), cl.as_slice()], origin, options, budget,
-        |[high, low, close], workspace| {
+    evaluate_with_layout(
+        [high, low, close], n, Some([hl.as_slice(), hl.as_slice(), cl.as_slice()]), origin, options, budget,
+        |[high, low, close], workspace, layout| {
             workspace.check(close.len(), raw_lines(close.len(), 9).peak_bytes)?;
-            raw::ttm_squeeze_on_with_workspace(
-                [high, low, close], n, [bb_mult, kc_mult], origin, Some(&workspace),
-            )
+            match layout {
+                Layout::Positions(rows) => raw::ttm_squeeze_on_with_workspace(
+                    [high, low, close], n, [bb_mult, kc_mult], origin.saturating_add(rows.start), Some(&workspace),
+                ),
+                Layout::Selected(positions) => raw::ttm_squeeze_on_selected_with_workspace(
+                    [high, low, close], n, [bb_mult, kc_mult], origin, positions, Some(&workspace),
+                ),
+            }
         },
     )
 }

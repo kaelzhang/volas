@@ -382,6 +382,8 @@ enum FillKind<'py> {
     /// A `Timestamp`, `datetime` / `date` or `np.datetime64`, parsed for the datetime
     /// column it fills.
     Instant,
+    /// `NaT` (`pd.NaT` / `np.datetime64('NaT')`), valid only for a datetime column.
+    MissingInstant,
     Bool(bool),
     Int(i64),
     Float(f64),
@@ -418,6 +420,13 @@ impl<'a, 'py> FillScalar<'a, 'py> {
     fn admit(value: &'a Bound<'py, PyAny>, target: FillTarget) -> PyResult<Option<Self>> {
         let scalar = CellScalar::of(value)?;
         if scalar.is_missing_symbol() {
+            if scalar.is_missing_instant() {
+                return Ok(Some(FillScalar {
+                    scalar,
+                    kind: FillKind::MissingInstant,
+                    target,
+                }));
+            }
             return Ok(None);
         }
         let value = scalar.value();
@@ -494,6 +503,14 @@ impl<'a, 'py> FillScalar<'a, 'py> {
         dtype: DType,
         apply: impl FnOnce(Replacement<'_>) -> PyResult<T>,
     ) -> PyResult<T> {
+        if matches!(self.kind, FillKind::MissingInstant) {
+            if dtype == DType::Datetime {
+                return apply(Replacement::Missing);
+            }
+            return Err(pyerr(volas_core::VolasError::DType(
+                "a datetime scalar requires a datetime column".into(),
+            )));
+        }
         if dtype == DType::Utf8 {
             let text = self.text()?.ok_or_else(|| {
                 pyerr(volas_core::VolasError::DType(
@@ -513,6 +530,11 @@ impl<'a, 'py> FillScalar<'a, 'py> {
                 Column::datetime(vec![instant]).map_err(pyerr)?
             }
             (_, FillKind::Text | FillKind::Instant) => return Err(self.not_numeric_err()),
+            (_, FillKind::MissingInstant) => {
+                return Err(pyerr(volas_core::VolasError::DType(
+                    "a datetime scalar requires a datetime column".into(),
+                )))
+            }
             (DType::Bool, FillKind::Bool(b)) => Column::bool(vec![*b]),
             (DType::Bool, FillKind::Int(i)) if *i == 0 || *i == 1 => Column::bool(vec![*i == 1]),
             (DType::Bool, FillKind::Float(x)) if *x == 0.0 || *x == 1.0 => {

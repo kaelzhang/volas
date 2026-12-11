@@ -136,11 +136,14 @@ def test_datetime_conversion_reads_nat_text_with_or_without_an_explicit_format(f
 
 def test_csv_declared_datetime_reads_nat_text(tmp_path):
     path = tmp_path / 'dates.csv'
-    path.write_text('t\n2024-01-01\nNaT\n')
+    path.write_text('t\n2024-01-01\nNaT\nnAt\n')
     stamp = volas.Timestamp('2024-01-01', tz='UTC')
-    with pytest.raises(OverflowError, match='datetime epoch is out of range'):
-        volas.read_csv(path, parse_dates=['t'])
-    assert volas.read_csv(path, parse_dates=['t'], na_values=['NaT'])['t'].to_list() == [stamp, volas.NA]
+    assert volas.read_csv(path, parse_dates=['t'])['t'].to_list() == [stamp, volas.NA, volas.NA]
+    assert volas.read_csv(path, parse_dates=['t'], keep_default_na=False)['t'].to_list() == [
+        stamp,
+        volas.NA,
+        volas.NA,
+    ]
 
 
 def test_datetime_cell_text_nat_can_be_written_and_used_as_a_replacement_key():

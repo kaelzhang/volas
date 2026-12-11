@@ -137,7 +137,8 @@ mod tests {
             let (out, used) = measure_work(BUDGET, || p_trima(data, W));
             assert!(out[N - 1].is_finite(), "trima {label}: used={used}");
 
-            let (out, used) = measure_work(BUDGET, || ind::stddev_pass(data, W, 1.0, 0, &mut ()));
+            let ws = crate::raw::codec_test_support::workspace();
+            let (out, used) = measure_work(BUDGET, || crate::pass::ValueSink::run(Some(ws), |s| Ok(ind::stddev_pass(data, W, 1.0, 0, s))).unwrap());
             assert!(out[N - 1].is_finite(), "stddev {label}: used={used}");
 
             let (out, used) = measure_work(BUDGET, || p_var(data, W));
@@ -215,7 +216,8 @@ mod tests {
         let ref_ma = p_ma(&base_x, p);
         let ref_wma = p_wma(&base_x, p);
         let ref_trima = p_trima(&base_x, p);
-        let ref_stddev = ind::stddev_pass(&base_x, p, 1.0, 0, &mut ());
+        let ws = crate::raw::codec_test_support::workspace();
+        let ref_stddev = crate::pass::ValueSink::run(Some(ws.clone()), |s| Ok(ind::stddev_pass(&base_x, p, 1.0, 0, s))).unwrap();
         let ref_var = p_var(&base_x, p);
         let ref_boll = p_boll(&base_x, p);
         let ref_upper = p_bu(&base_x, p, 2.0);
@@ -246,7 +248,7 @@ mod tests {
             check_scaled("ma", &p_ma(&sx, p), &ref_ma, exp, 1);
             check_scaled("wma", &p_wma(&sx, p), &ref_wma, exp, 1);
             check_scaled("trima", &p_trima(&sx, p), &ref_trima, exp, 1);
-            check_scaled("stddev", &ind::stddev_pass(&sx, p, 1.0, 0, &mut ()), &ref_stddev, exp, 1);
+            check_scaled("stddev", &crate::pass::ValueSink::run(Some(ws.clone()), |s| Ok(ind::stddev_pass(&sx, p, 1.0, 0, s))).unwrap(), &ref_stddev, exp, 1);
             check_scaled("var", &p_var(&sx, p), &ref_var, exp, 2);
             check_scaled("boll", &p_boll(&sx, p), &ref_boll, exp, 1);
             check_scaled("boll_upper", &p_bu(&sx, p, 2.0), &ref_upper, exp, 1);
@@ -272,12 +274,12 @@ mod tests {
         assert_eq!(window_values(&spike, 4, 4, window::WindowMetric::Std(1))[3], shift(1.0, 1016));
         // Population std of [1, 1, big, 1]: sqrt(3/16) * (big - 1) -> sqrt(3)/4 * big.
         let want_pop_std = (3.0_f64.sqrt() * 0.25) * big;
-        assert!((ind::stddev_pass(&spike, 4, 1.0, 0, &mut ())[3] - want_pop_std).abs() <= want_pop_std * 2.0 * f64::EPSILON);
+        assert!((crate::pass::ValueSink::run(Some(ws.clone()), |s| Ok(ind::stddev_pass(&spike, 4, 1.0, 0, s))).unwrap()[3] - want_pop_std).abs() <= want_pop_std * 2.0 * f64::EPSILON);
         // After spike leaves at row 6? Row 5 window is [big, 1, 1, 1]; row 6 isn't present.
         // Add one more row so spike leaves completely at row 6 -> exact [1, 1, 1, 1]: mean=1, std=0!
         let spike_leave = [1.0, 1.0, big, 1.0, 1.0, 1.0, 1.0];
         assert_eq!(p_ma(&spike_leave, 4)[6], 1.0);
-        assert_eq!(ind::stddev_pass(&spike_leave, 4, 1.0, 0, &mut ())[6], 0.0);
+        assert_eq!(crate::pass::ValueSink::run(Some(ws.clone()), |s| Ok(ind::stddev_pass(&spike_leave, 4, 1.0, 0, s))).unwrap()[6], 0.0);
         assert_eq!(window_values(&spike_leave, 4, 4, window::WindowMetric::Std(1))[6], 0.0);
         assert_eq!(p_wma(&spike_leave, 4)[6], 1.0);
         assert_eq!(p_lr(&spike_leave, 4)[6], 1.0);
@@ -360,9 +362,10 @@ mod tests {
 
         // 2. Internal sum & dispersion with -inf entering and leaving, plus constant 1e200 window.
         let neg_inf_series = [1.0, f64::NEG_INFINITY, 1e200, 1e200, 1e200, 2.0];
-        let (sum_int, _) = ind::sum_pass_with_finiteness(&neg_inf_series, 2, 0, &mut ());
+        let ws = crate::raw::codec_test_support::workspace();
+        let (sum_int, _) = crate::pass::ValueSink::run(Some(ws.clone()), |s| Ok(ind::sum_pass_with_finiteness(&neg_inf_series, 2, 0, s))).unwrap();
         assert_eq!(sum_int[1], f64::NEG_INFINITY);
-        let sma_int = kernels::sma_internal_pass(&neg_inf_series, 2, 0, &mut ());
+        let sma_int = crate::pass::ValueSink::run(Some(ws.clone()), |s| Ok(kernels::sma_internal_pass(&neg_inf_series, 2, 0, s))).unwrap();
         assert_eq!(sma_int[1], f64::NEG_INFINITY);
         let boll_neg = p_bu(&neg_inf_series, 2, 1.0);
         assert!(boll_neg[1].is_nan() && boll_neg[3] == 1e200);
@@ -460,12 +463,16 @@ mod tests {
         assert_eq!(p_lra(&sym, 4)[3], 0.0);
         // Large period (2^28) exercises i128 hi+lo split in linreg_exact_from_wide in O(1).
         let one_ws = volas_numeric::wide::WideSum::of(1.0);
-        let large_p = crate::raw::indicators::statistic::linreg_recovery::linreg_exact_from_wide(
+        let spill = volas_numeric::SpillBudget::new(1 << 20);
+        let large_p = crate::raw::indicators::statistic::linreg_recovery::try_linreg_exact_with_unit(
             &one_ws,
             &one_ws,
             1 << 28,
             crate::raw::indicators::LinregLine::Value,
-        );
+            1.0,
+            &spill,
+        )
+        .unwrap();
         assert!(large_p.is_finite());
 
         // 6. CCI entering cci_nonfinite via leading NaN, then exact zero sum with overflowing |tp - mean|.
@@ -555,7 +562,9 @@ mod tests {
         );
         assert_eq!(
             volas_numeric::window::window_shifted_var_stat([1.0, 1.0, 2.0_f64.powi(600)].into_iter(), 1.0, 3, Some(1.0)),
-            ind::stddev_pass(&[1.0, 1.0, 2.0_f64.powi(600)], 3, 1.0, 0, &mut ())[2]
+            crate::pass::ValueSink::run(Some(crate::raw::codec_test_support::workspace()), |s| {
+                Ok(ind::stddev_pass(&[1.0, 1.0, 2.0_f64.powi(600)], 3, 1.0, 0, s))
+            }).unwrap()[2]
         );
         assert_eq!(
             volas_numeric::window::window_shifted_mean_std([1.0, 1.0, 2.0_f64.powi(600)].into_iter(), 1.0, 3, 0).1,
@@ -845,6 +854,53 @@ mod tests {
         let data: Vec<f64> = (0..N).map(|i| if i % 4 == 2 { 1.0 } else { a }).collect();
         let (out, used) = measure_work(BUDGET, || p_lr(&data, W));
         assert!(out[W - 1..].iter().all(|v| v.is_finite()), "linreg subnormal-scaled used={used}");
+    }
+
+    #[test]
+    fn linreg_resume_stays_linear_on_extreme_magnitudes() {
+        use crate::{IndicatorCodec, IndicatorKernel};
+        use volas_core::{Clock, MaterializationPlan, MemoryBudget};
+
+        let a = 2.0_f64.powi(1023);
+        let b = 2.0_f64.powi(-1020);
+        let data: Vec<f64> = (0..N)
+            .map(|i| match i % 4 {
+                0 => a,
+                1 => 1.0,
+                2 => b,
+                _ => -a,
+            })
+            .collect();
+        let batch = p_lr(&data, W);
+        let codec = IndicatorCodec::new(
+            IndicatorKernel::LinearRegression { period: W, line: ind::LinregLine::Value },
+            prop_options(),
+        ).unwrap();
+        let mut plan = MaterializationPlan::new("linreg resume work", 1);
+        let slot = plan.push_workspace(0, 0);
+        let mut mem = MemoryBudget::host_default();
+        let mut scope = mem.scope();
+        let (admitted, ws) = plan.admit_with_conditional_workspace(&mut scope, slot).unwrap();
+        admitted.finish();
+        scope.commit();
+        let pc = col(&data);
+        let (resumed, used) = measure_work(BUDGET, || {
+            let mut state = codec.capture(&[&pc], 0, 0..0, &ws).unwrap();
+            let mut out = Vec::with_capacity(N);
+            for (row, &x) in data.iter().enumerate() {
+                let step = codec.advance_row(&mut state, row, &[Some(x)], Clock::Observations, &ws).unwrap();
+                let crate::resume::StepOutcome::Value(val) = step else { unreachable!("value step") };
+                out.push(val.unwrap_or(f64::NAN));
+            }
+            out
+        });
+        assert!(used <= BUDGET, "linreg resume exceeded linear work budget: used={used} > {BUDGET}");
+        for (row, (&got, &want)) in resumed.iter().zip(&batch).enumerate() {
+            assert!(
+                (got.is_nan() && want.is_nan()) || got.to_bits() == want.to_bits(),
+                "linreg resume mismatch at row {row}: got={got:?} want={want:?}"
+            );
+        }
     }
 
     #[test]

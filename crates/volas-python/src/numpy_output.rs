@@ -86,9 +86,11 @@ pub(crate) struct NumpyCells<'a, T> {
 
 impl<T> NumpyCells<'_, T> {
     /// Column `j`'s cells, top to bottom, as a Rust view borrowed from `self`.
-    pub(crate) fn column_mut(&mut self, j: usize) -> ndarray::ArrayViewMut1<'_, T> {
+    pub(crate) fn column_mut(&mut self, j: usize) -> Option<ndarray::ArrayViewMut1<'_, T>> {
         use ndarray::ShapeBuilder;
-        assert!(j < self.columns, "column {j} of {}", self.columns);
+        if j >= self.columns {
+            return None;
+        }
         let step = self.row_step.unsigned_abs() / std::mem::size_of::<T>();
         // SAFETY: NumPy's own description of the live destination [`numpy_output`]
         // admitted — aligned, whole-element strides, no element reached through two
@@ -105,7 +107,7 @@ impl<T> NumpyCells<'_, T> {
         if self.row_step < 0 {
             column.invert_axis(ndarray::Axis(0));
         }
-        column
+        Some(column)
     }
 }
 

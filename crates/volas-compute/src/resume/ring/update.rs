@@ -67,14 +67,6 @@ impl WindowSpec {
                 }
                 for i in 0..expired { math.account(get(i), this, false); }
             }
-            if matches!(this.kind, WindowKind::LinearRegression(_)) && remaining != 0 {
-                math.sums[7].add_sum(&old.sums[0]);
-                for i in 0..expired {
-                    if let Some(value) = get(i).values[0].filter(|value| value.is_finite()) {
-                        math.sums[7].sub_prod((old.len - i) as f64, value);
-                    }
-                }
-            }
             math.len = remaining + 1;
             math.seen += 1;
             math.flat = if last_equal { math.flat.min(remaining) + 1 } else { 1 };
@@ -88,35 +80,22 @@ impl WindowSpec {
                 if !this.signal_terms() { this.advance_triangle_means(&old, &mut math, newest, expired, &get); }
                 this.advance_triangle(&mut math, newest, expired, get);
             } else if matches!(this.kind, WindowKind::LinearRegression(_)) {
-                if remaining != 0 {
-                    let mut sum = old.sums[0];
-                    if let Some(value) = newest.values[0].filter(|value| value.is_finite()) {
-                        sum.add(value);
-                    }
-                    for i in 0..expired {
-                        if let Some(value) = get(i).values[0].filter(|value| value.is_finite()) {
-                            sum.sub(value);
-                        }
-                    }
-                    math.sums[0] = sum;
-                }
-                let first_in_block = cursor.last_observation
-                    .is_none_or(|previous| previous / this.period != newest.row / this.period);
-                let reanchor = remaining == 0 || (newest.values[0].is_some() && first_in_block);
-                let k = if reanchor { newest.values[0].unwrap_or(f64::NAN) } else { old.sums[4].words().0 };
+                let entering = newest.values[0].filter(|value| value.is_finite());
+                let leaving = (0..expired).filter_map(|i| {
+                    get(i).values[0].filter(|value| value.is_finite()).map(|v| (old.len - i, v))
+                });
+                let [sum_y, .., sum_xy] = &mut math.sums;
+                crate::raw::indicators::linreg_slide_step(
+                    sum_y, sum_xy, entering, leaving, remaining != 0,
+                );
+                let (k, _) = crate::raw::indicators::block_anchor_step(
+                    this.period, cursor.last_observation, newest.row, newest.values[0], remaining == 0, old.sums[4].words().0,
+                );
                 math.sums[4] = Csum::from_parts(k, 0.0, k.is_finite());
-                if math.len == this.period && !(math.sums[0].is_exact() && math.sums[7].is_exact()) {
-                    let values = (expired..old.len).map(&get).chain(std::iter::once(newest))
-                        .map(|row| row.values[0].filter(|x| x.is_finite()));
-                    let (sum_y, sum_xy) = crate::raw::indicators::linreg_sums_iter(values, math.len);
-                    math.sums[0] = sum_y;
-                    math.sums[7] = sum_xy;
-                }
             } else if matches!(this.kind, WindowKind::Boll(..)) {
-                let first_in_block = cursor.last_observation
-                    .is_none_or(|previous| previous / this.period != newest.row / this.period);
-                let reanchor = remaining == 0 || (newest.values[0].is_some() && first_in_block);
-                let k = if reanchor { newest.values[0].unwrap_or(f64::NAN) } else { old.sums[4].words().0 };
+                let (k, reanchor) = crate::raw::indicators::block_anchor_step(
+                    this.period, cursor.last_observation, newest.row, newest.values[0], remaining == 0, old.sums[4].words().0,
+                );
                 math.sums[4] = Csum::from_parts(k, 0.0, k.is_finite());
                 let square = |sample: Sample| sample.values[0].filter(|value| value.is_finite())
                     .map_or(0.0, |x| shifted_terms(x, k)[1]);

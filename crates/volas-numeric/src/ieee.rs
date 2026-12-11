@@ -134,24 +134,29 @@ fn mean_of_words_exact(mut hi: f64, mut lo: f64, divisor: f64) -> f64 {
     let Some((sa, ma, ea)) = decompose_finite(hi) else {
         return 0.0;
     };
-    let (neg, num, exp, tail): (bool, u128, i32, i8) = match decompose_finite(lo) {
-        None => (sa, u128::from(ma), ea, 0),
+    let (neg, num, exp): (bool, u128, i32) = match decompose_finite(lo) {
+        None => (sa, u128::from(ma), ea),
         Some((sb, mb, eb)) => {
             let gap = ea - eb;
             if gap <= 74 {
                 let a_scaled = u128::from(ma) << (gap as u32);
                 let b_val = u128::from(mb);
                 if sa == sb {
-                    (sa, a_scaled + b_val, eb, 0)
+                    (sa, a_scaled + b_val, eb)
                 } else {
                     match a_scaled.cmp(&b_val) {
                         Ordering::Equal => return 0.0,
-                        Ordering::Greater => (sa, a_scaled - b_val, eb, 0),
-                        Ordering::Less => (sb, b_val - a_scaled, eb, 0),
+                        Ordering::Greater => (sa, a_scaled - b_val, eb),
+                        Ordering::Less => (sb, b_val - a_scaled, eb),
                     }
                 }
             } else {
-                (sa, u128::from(ma) << 74, ea - 74, if sa == sb { 1 } else { -1 })
+                return crate::wide::divide_partials(
+                    &[crate::wide::Wide::of(lo), crate::wide::Wide::of(hi)],
+                    &[crate::wide::Wide::of(divisor)],
+                    None,
+                )
+                .expect("unbudgeted two-word quotient");
             }
         }
     };
@@ -164,8 +169,7 @@ fn mean_of_words_exact(mut hi: f64, mut lo: f64, divisor: f64) -> f64 {
         num.cmp(&(d_mant << (diff as u32)))
     } else {
         (num << ((-diff) as u32)).cmp(&d_mant)
-    }
-    .then_with(|| tail.cmp(&0));
+    };
     let mut k = (exp - d_exp) + diff - i32::from(ord == Ordering::Less);
     let sign = u64::from(neg) << 63;
     if k > 1023 {
@@ -185,18 +189,12 @@ fn mean_of_words_exact(mut hi: f64, mut lo: f64, divisor: f64) -> f64 {
         let rshift = (-s) as u32;
         if den_bits + rshift as i32 <= 128 {
             let d = d_mant << rshift;
-            let mut q = num / d;
+            let q = num / d;
             let r = num % d;
-            let rem_ord = if r == 0 && tail < 0 {
-                q -= 1;
-                Ordering::Greater
-            } else {
-                r.cmp(&(d >> 1)).then_with(|| tail.cmp(&0))
-            };
-            (q as u64, rem_ord)
+            (q as u64, r.cmp(&(d >> 1)))
         } else if den_bits + rshift as i32 == 129 {
             let half = d_mant << (rshift - 1);
-            (0u64, num.cmp(&half).then_with(|| tail.cmp(&0)))
+            (0u64, num.cmp(&half))
         } else {
             (0u64, Ordering::Less)
         }

@@ -288,25 +288,28 @@ fn rsi_hilbert_and_directional_validate_their_actual_inputs_before_budget() {
 }
 
 #[test]
-fn money_flow_and_obv_ignore_unused_values_and_reject_used_nan() {
+fn money_flow_and_obv_reject_nan_in_every_input_slot() {
     let price = Column::f64(vec![3.0, 3.0, 4.0]);
     let volume = Column::f64(vec![5.0, f64::NAN, 7.0]);
     let low = Column::f64(vec![1.0, 3.0, 2.0]);
     let high = Column::f64(vec![3.0, 3.0, 4.0]);
     let mut budget = MemoryBudget::host_default();
-    let obv = indicators::obv(&price, &volume, raise(), &mut budget).unwrap();
-    let ad = indicators::ad(&high, &low, &price, &volume, raise(), &mut budget).unwrap();
-    for line in [&obv, &ad] {
+    assert!(matches!(indicators::obv(&price, &volume, raise(), &mut budget), Err(VolasError::Value(_))));
+    assert!(matches!(indicators::ad(&high, &low, &price, &volume, raise(), &mut budget), Err(VolasError::Value(_))));
+    let obv_prop = indicators::obv(&price, &volume, IndicatorOptions::default(), &mut budget).unwrap();
+    let ad_prop = indicators::ad(&high, &low, &price, &volume, IndicatorOptions::default(), &mut budget).unwrap();
+    for line in [&obv_prop, &ad_prop] {
         exact(line, 0, Some(5.0));
-        exact(line, 1, Some(5.0));
-        exact(line, 2, Some(12.0));
+        assert!(line.is_valid(1) && line.get_f64(1).is_nan());
+        assert!(line.is_valid(2) && line.get_f64(2).is_nan());
     }
+    let clean_volume = Column::f64(vec![5.0, 6.0, 7.0]);
     let mut thin = MemoryBudget::with_cap(Some(0));
-    assert!(matches!(indicators::obv(&price, &volume, raise(), &mut thin), Err(VolasError::Memory(_))));
-    assert!(matches!(indicators::ad(&high, &low, &price, &volume, raise(), &mut thin), Err(VolasError::Memory(_))));
-    let volume = Column::f64(vec![5.0, 6.0, f64::NAN]);
-    assert!(matches!(indicators::ad(&high, &low, &price, &volume, raise(), &mut thin), Err(VolasError::Value(_))));
-    assert!(matches!(indicators::obv(&price, &volume, raise(), &mut thin), Err(VolasError::Value(_))));
+    assert!(matches!(indicators::obv(&price, &clean_volume, raise(), &mut thin), Err(VolasError::Memory(_))));
+    assert!(matches!(indicators::ad(&high, &low, &price, &clean_volume, raise(), &mut thin), Err(VolasError::Memory(_))));
+    let tail_nan = Column::f64(vec![5.0, 6.0, f64::NAN]);
+    assert!(matches!(indicators::ad(&high, &low, &price, &tail_nan, raise(), &mut thin), Err(VolasError::Value(_))));
+    assert!(matches!(indicators::obv(&price, &tail_nan, raise(), &mut thin), Err(VolasError::Value(_))));
     assert_eq!(thin.committed(), 0);
 }
 
@@ -677,8 +680,13 @@ fn candle_registry_and_increase_keep_column_validity() {
     let validity = Validity::from_valid_iter(6, [true, true, true, false, true, true]).unwrap();
     let values = Column::i64_with(vec![base, base + 1, base + 2, 0, base + 3, base + 2], validity).unwrap();
     let output = indicators::increase(&values, 2, 1, IndicatorOptions::default(), &mut budget).unwrap();
-    assert_eq!(output.as_bool().unwrap(), &[false, false, true, false, false, false]);
+    assert_eq!(output.as_bool().unwrap(), &[false, false, true, false, true, false]);
     assert_eq!((0..6).map(|row| output.is_valid(row)).collect::<Vec<_>>(),
+        [false, false, true, false, true, true]);
+    let pos_opts = IndicatorOptions { window_clock: Clock::Positions, ..IndicatorOptions::default() };
+    let pos_out = indicators::increase(&values, 2, 1, pos_opts, &mut budget).unwrap();
+    assert_eq!(pos_out.as_bool().unwrap(), &[false, false, true, false, false, false]);
+    assert_eq!((0..6).map(|row| pos_out.is_valid(row)).collect::<Vec<_>>(),
         [false, false, true, false, false, true]);
 }
 

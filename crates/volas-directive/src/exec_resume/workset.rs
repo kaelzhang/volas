@@ -38,5 +38,11 @@ pub(super) fn window_scratch(df: Option<Frame<'_>>, cmd: &Command<Bound>, rows: 
         Some(source) => request.peak_bytes(source, None),
         None => request.peak_bytes_for_extent(rows, DType::F64, None),
     };
-    Some(peak.map_or(0, |peak| peak.saturating_sub(output.bytes())))
+    let scratch = peak.map_or(0, |peak| peak.saturating_sub(output.bytes()));
+    let compact = if options.window_clock == volas_core::Clock::Observations {
+        rows as u128 * (size_of::<usize>() as u128 + 8)
+    } else {
+        0
+    };
+    Some(scratch.saturating_add(compact))
 }

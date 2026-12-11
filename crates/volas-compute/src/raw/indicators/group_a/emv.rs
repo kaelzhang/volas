@@ -47,14 +47,10 @@ pub fn emv_pass_with<S: crate::pass::StateSink>(
     });
     drop(terms);
     if !finite && n != 0 {
-        let workspace = states.workspace();
         let out_bytes = out.capacity() as u128 * 8;
-        match crate::admission::admit_wide_spill(
-            n,
-            workspace.as_ref(),
-            live + out_bytes,
-            "emv quotient recovery",
-        ) {
+        let spill = crate::admission::require_workspace(states.workspace(), "emv quotient recovery")
+            .and_then(|ws| crate::admission::admit_wide_spill(n, &ws, live + out_bytes, "emv quotient recovery"));
+        match spill {
             Ok(spill) => {
                 let err = std::cell::RefCell::new(None);
                 volas_numeric::algebra::settle(&mut out, n - 1, |row| {
@@ -304,8 +300,10 @@ pub(crate) fn emv_step_at(
     bar: impl Fn(usize) -> [f64; 5],
     state: &[f64],
     next: &mut [f64],
-) -> Option<f64> {
-    let value = kernels::sma_step(
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+    resident: u128,
+) -> volas_core::Result<Option<f64>> {
+    let Some(value) = kernels::sma_step(
         period,
         row,
         |j| {
@@ -317,15 +315,16 @@ pub(crate) fn emv_step_at(
         },
         state,
         next,
-    )?;
-    Some(if value.is_finite() || row + 1 < period {
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(if value.is_finite() || row + 1 < period {
         value
     } else {
-        let spill = crate::admission::admit_wide_spill(period, None, 0, "emv quotient recovery")
-            .expect("emv quotient recovery budget");
+        let spill = crate::admission::admit_wide_spill(period, workspace, resident, "emv quotient recovery")?;
         emv_window_wide_at(bar, row, period, &spill)
-            .expect("emv quotient recovery within budget")
-    })
+            .map_err(|_| volas_core::VolasError::Memory("cannot reserve emv quotient recovery".into()))?
+    }))
 }
 
 pub fn emv_state_admits(n: usize, state: &[f64]) -> bool {

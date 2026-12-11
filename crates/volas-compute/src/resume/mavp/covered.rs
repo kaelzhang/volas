@@ -407,6 +407,33 @@ impl Covered {
         Ok(())
     }
 
+    pub(in crate::resume) fn decode_peak_bytes(
+        codec: &IndicatorCodec,
+        specs: StageSpecs,
+        words: Words<'_>,
+    ) -> Result<u128> {
+        let (cursor, count, _, _, kept) = read_header(codec, words)?;
+        let prefix_bytes = (kept as u128).saturating_mul(size_of::<Observation>() as u128);
+        let mut peak = prefix_bytes;
+        let mut cap = 0usize;
+        let mut len = 0usize;
+        let mut lane_live = 0u128;
+        Self::walk_lanes(specs, cursor, words, kept, count, |_, spec, _| {
+            let needed = len + 1;
+            if needed > cap {
+                let next_cap = grown_capacity(cap, needed);
+                let vec_peak = (cap as u128 + next_cap as u128) * size_of::<Lane>() as u128;
+                peak = peak.max(prefix_bytes + lane_live + vec_peak);
+                cap = next_cap;
+            }
+            lane_live += spec.live_bytes();
+            peak = peak.max(prefix_bytes + lane_live + cap as u128 * size_of::<Lane>() as u128);
+            len += 1;
+            Ok(())
+        })?;
+        Ok(peak)
+    }
+
     pub(in crate::resume) fn inspect(
         codec: &IndicatorCodec,
         specs: StageSpecs,

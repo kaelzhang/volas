@@ -336,7 +336,7 @@ impl IndicatorCodec {
     fn decode_peak_bytes(&self, reader: Words<'_>) -> Result<u128> {
         if let Some(specs @ StageSpecs::Mavp { .. }) = self.kernel.stage_specs() {
             if mavp::covered::Covered::is_record(reader) {
-                return self.peak_state_bytes();
+                return mavp::covered::Covered::decode_peak_bytes(self, specs, reader);
             }
             if mavp::Warmup::is_record(reader) {
                 let (history_start, next_row, ..) = mavp::Warmup::read_header(specs, self.options, reader)?;
@@ -634,7 +634,7 @@ impl IndicatorCodec {
                         &body[words.clone()], &mut destination[words])
                 })
             };
-            if self.options.nan_policy == NanPolicy::Raise && specs.len() > 1 {
+            if specs.len() > 1 {
                 let mut scratch = [0.0; 2 * HilbertActivity::MAX_WORDS];
                 let words = &mut scratch[..next_body.len()];
                 let result = process(words)?;

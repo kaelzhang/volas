@@ -42,10 +42,9 @@ fn ultosc_slide<const BOUNDED: bool, S: crate::pass::StateSink>(
     let n = terms.len() + 1;
     let Some(mut values) = states.output(n, f64::NAN) else { return Vec::new(); };
     let live = crate::pass::output_resident(states, &values);
-    let workspace = states.workspace();
-    let spill = match crate::admission::admit_wide_spill(
-        lookback, workspace.as_ref(), live, "ultimate oscillator recovery",
-    ) {
+    let spill = match crate::admission::require_workspace(states.workspace(), "ultimate oscillator recovery")
+        .and_then(|ws| crate::admission::admit_wide_spill(lookback, &ws, live, "ultimate oscillator recovery"))
+    {
         Ok(budget) => budget,
         Err(error) => {
             states.allocation_failed(error);
@@ -203,8 +202,9 @@ pub(crate) fn ultosc_step_at(
         }
     }
     let lookback = *periods.iter().max().expect("three periods");
+    let ws = workspace.ok_or_else(|| volas_core::VolasError::Memory("cannot reserve ultimate oscillator recovery".into()))?;
     let spill = crate::admission::admit_wide_spill(
-        lookback, workspace, resident, "ultimate oscillator recovery",
+        lookback, ws, resident, "ultimate oscillator recovery",
     )?;
     let value = ultosc_row::<false>(
         term, &bar, periods, lookback, row, &mut slides,

@@ -251,7 +251,7 @@ impl CacheRefresh<'_> {
             match result {
                 Ok(()) => *published = true,
                 Err(error @ VolasError::Memory(_)) => return Err(error),
-                Err(error) if cold && options.nan_policy != volas_core::NanPolicy::Raise => {
+                Err(error) if cold => {
                     self.refresh_cold(&stale.name, node, height, error, published, options)?
                 }
                 Err(error) => return Err(error),
@@ -268,7 +268,10 @@ impl CacheRefresh<'_> {
     fn refresh_cold(
         &mut self, name: &std::sync::Arc<str>, node: &Ast, height: usize, error: VolasError, published: &mut bool, options: IndicatorOptions,
     ) -> Result<()> {
-        if self.observe && self.publish_valid_prefix(name, height)? {
+        if self.observe
+            && options.nan_policy != volas_core::NanPolicy::Raise
+            && self.publish_valid_prefix(name, height)?
+        {
             *published = true;
         }
         let stale = self.inner.shared_stale_computed_columns(Some(name)).next().expect("a failed column stays stale");
@@ -316,9 +319,8 @@ impl CacheRefresh<'_> {
             .ok_or_else(position_error)?;
         let since = staged.computed_since(name).ok_or_else(position_error)?;
         let options = staged.computed_options(name).ok_or_else(position_error)?;
-        let publication_since = if vr == 0 { staged.origin() } else { since };
         let source_binding = publication_binding(
-            Frame::from(&staged).with_proof(self.inner).with_options(options), node, publication_since, done, vr,
+            Frame::from(&staged).with_proof(self.inner).with_options(options), node, since, done, vr,
         )?;
         self.inner.publish_computed(name, CachePublication::Rows {
             from: vr, tail: &tail, continues: false, states: CacheStates::Endpoints(states), anchors: Vec::new(), pending: None, source_binding,
@@ -522,7 +524,11 @@ impl CacheRefresh<'_> {
         drop(retained);
         if vr < start {
             let endpoints: u128 = [&state, &before].into_iter().flatten().map(|state| state.allocated_bytes()).sum();
-            values = values.prepend_missing(start - vr, resident.saturating_add(endpoints))?;
+            values = values.prepend_missing_in_budget(
+                start - vr,
+                resident.saturating_add(endpoints),
+                &mut MemoryBudget::host_default(),
+            )?;
         } else {
             values = values.slice(vr - start, values.len())?;
         }
@@ -706,13 +712,16 @@ impl CacheRefresh<'_> {
 
     fn pending_boundary(&self, reach: Reach, from: usize) -> Option<usize> {
         let w = self.window.as_ref().filter(|_| reach.history.recursive())?;
+        if w.capacity == 0 {
+            return None;
+        }
         // Compare frame-relative rows first: an ordinary append is already past
         // this boundary and needs neither absolute-coordinate sums nor an owner read.
-        let row = w.capacity - 1 + reach.resume;
+        let row = (w.capacity - 1).saturating_add(reach.resume);
         if row < from || row >= self.inner.height() {
             return None;
         }
-        Some(self.inner.origin() + row)
+        self.inner.origin().checked_add(row)
     }
 
     /// Recompute recursive column `name`, whose history starts before the frame's row 0,

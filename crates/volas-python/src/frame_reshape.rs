@@ -107,49 +107,8 @@ impl PyDataFrame {
     pub(crate) fn mode(&self, py: Python<'_>) -> PyResult<PyDataFrame> {
         let view = self.read()?;
         py.detach(|| {
-            let df = view.as_ref();
             let mut budget = MemoryBudget::host_default();
-            let mut cache: volas_core::SeededHashMap<volas_core::ColumnIdentity, Option<Column>> = Default::default();
-            let mut winners = Vec::with_capacity(df.width());
-            let mut any_present = false;
-            for col in df.columns() {
-                let id = col.storage_identity();
-                let winner = match cache.get(&id) {
-                    Some(cached) => cached.clone(),
-                    None => {
-                        let modes = col.mode(true, &mut budget).map_err(pyerr)?;
-                        let first = if modes.is_empty() {
-                            None
-                        } else {
-                            Some(modes.take(&[0]).map_err(pyerr)?)
-                        };
-                        cache.insert(id, first.clone());
-                        first
-                    }
-                };
-                any_present |= winner.is_some();
-                winners.push(winner);
-            }
-            if !any_present {
-                return PyDataFrame::plain(
-                    DataFrame::new(
-                        df.names().to_vec(),
-                        df.columns().iter().map(|c| c.take(&[])).collect::<Result<Vec<_>, _>>().map_err(pyerr)?,
-                        None,
-                    )
-                    .map_err(pyerr)?,
-                );
-            }
-            let mut cols = Vec::with_capacity(df.width());
-            for (col, winner) in df.columns().iter().zip(winners) {
-                cols.push(match winner {
-                    Some(c) => c,
-                    None => Column::na_of(col.dtype(), 1).map_err(pyerr)?,
-                });
-            }
-            PyDataFrame::plain(
-                DataFrame::new(df.names().to_vec(), cols, None).map_err(pyerr)?,
-            )
+            Self::mode_frame_in_budget(view.as_ref(), &mut budget)
         })
     }
     /// Counts of unique values (pandas `df.value_counts()`); volas has no
@@ -472,10 +431,103 @@ impl PyDataFrame {
 }
 
 impl PyDataFrame {
+    pub(crate) fn mode_frame_in_budget(df: &DataFrame, budget: &mut MemoryBudget) -> PyResult<PyDataFrame> {
+        let mut cache: volas_core::SeededHashMap<volas_core::ColumnIdentity, Option<Column>> = Default::default();
+        let mut winners = Vec::with_capacity(df.width());
+        let mut any_present = false;
+        for col in df.columns() {
+            let id = col.storage_identity();
+            let winner = match cache.get(&id) {
+                Some(cached) => cached.clone(),
+                None => {
+                    let mut col_scope = budget.scope();
+                    let modes = col.mode(true, &mut col_scope).map_err(pyerr)?;
+                    let first = if modes.is_empty() {
+                        None
+                    } else {
+                        Some(modes.take(&[0]).map_err(pyerr)?)
+                    };
+                    drop(modes);
+                    let retained = first.as_ref().map_or(0, Column::storage_bytes);
+                    col_scope
+                        .commit_net(usize::from(first.is_some()), retained, "mode winner")
+                        .map_err(pyerr)?;
+                    cache.insert(id, first.clone());
+                    first
+                }
+            };
+            any_present |= winner.is_some();
+            winners.push(winner);
+        }
+        if !any_present {
+            return PyDataFrame::plain(
+                DataFrame::new(
+                    df.names().to_vec(),
+                    df.columns().iter().map(|c| c.take(&[])).collect::<Result<Vec<_>, _>>().map_err(pyerr)?,
+                    None,
+                )
+                .map_err(pyerr)?,
+            );
+        }
+        let mut cols = Vec::with_capacity(df.width());
+        for (col, winner) in df.columns().iter().zip(winners) {
+            cols.push(match winner {
+                Some(c) => c,
+                None => Column::na_of(col.dtype(), 1).map_err(pyerr)?,
+            });
+        }
+        PyDataFrame::plain(
+            DataFrame::new(df.names().to_vec(), cols, None).map_err(pyerr)?,
+        )
+    }
+
     /// The `n` extreme rows by `column` (ascending for nsmallest).
     fn extreme_rows(&self, df: &Fresh<'_>, n: usize, column: &str, ascending: bool) -> PyResult<PyDataFrame> {
         let pos = Self::column_position(df, column)?;
         let order = df.columns()[pos].top_positions(n, ascending).map_err(pyerr)?;
         self.derive_rows(df, &RowSel::Positions(order))
+    }
+}
+
+#[cfg(test)]
+mod mode_budget_tests {
+    use super::*;
+
+    #[test]
+    fn mode_releases_discarded_per_column_modes_across_columns() {
+        crate::entry_budget::initialize();
+        Python::attach(|_py| {
+            let rows = 1024;
+            let width = 8;
+            let names: Vec<String> = (0..width).map(|c| format!("c{c}")).collect();
+            let cols: Vec<Column> = (0..width)
+                .map(|c| {
+                    Column::f64(
+                        (0..rows)
+                            .map(|r| (c * rows + r) as f64)
+                            .collect(),
+                    )
+                })
+                .collect();
+            let df = DataFrame::new(names, cols, None).unwrap();
+
+            let mut single_budget = MemoryBudget::host_default();
+            let one_modes = df.columns()[0].mode(true, &mut single_budget).unwrap();
+            let one_col_bytes = one_modes.storage_bytes();
+            assert_eq!(one_modes.len(), rows);
+            assert!(one_col_bytes >= (rows * std::mem::size_of::<f64>()) as u128);
+
+            // With per-column transient release, committed() after 8 columns must stay
+            // far below the sum of 8 discarded full `modes` columns.
+            let mut wide_budget = MemoryBudget::host_default();
+            let out = PyDataFrame::mode_frame_in_budget(&df, &mut wide_budget).unwrap();
+            assert_eq!(out.inner.height(), 1);
+            assert!(
+                wide_budget.committed() < one_col_bytes,
+                "PyDataFrame::mode leaked discarded per-column modes into shared budget: committed={}, single_col={}",
+                wide_budget.committed(),
+                one_col_bytes,
+            );
+        });
     }
 }

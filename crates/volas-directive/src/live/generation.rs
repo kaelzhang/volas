@@ -237,11 +237,11 @@ impl SourceDirectory {
     }
 
     fn reserve_spans(
-        count: usize, scratch: u128, role: &'static str, budget: &mut MemoryBudget,
+        count: usize, scratch: u128, role: &'static str, scope: &mut volas_core::BudgetScope<'_>,
     ) -> Result<Vec<GenerationSpan>> {
         let header = (size_of::<Vec<GenerationSpan>>() + 2 * size_of::<usize>()) as u128;
         let bytes = count as u128 * size_of::<GenerationSpan>() as u128 + header;
-        budget.admit_peak_and_commit(count, bytes + scratch, bytes, role)?;
+        scope.admit_peak_and_commit(count, bytes + scratch, bytes, role)?;
         volas_core::reserve_rows(count, role)
     }
 

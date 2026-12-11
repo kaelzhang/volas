@@ -2,13 +2,13 @@
 
 use crate::exact::{Csum, RecoveryBox};
 use crate::ieee::shift;
-use crate::partials::ordinary;
+use crate::partials::{BudgetRef, ordinary};
 use crate::wide::{Wide, WideExpansion};
 use crate::{SpillBudget, SpillExhausted};
 
 use super::{
     ExpWindow, LINEAR_SPAN, ScaleChoice, SegmentAction, charge, csum_from_scaled, csum_from_wide,
-    csum_to_wide, decide_segment, exact_mean_from_csum, fits_scale, lossless_scale_exp,
+    decide_segment, exact_mean_from_csum, fits_scale, lossless_scale_exp,
     pick_scale, segment_end,
 };
 
@@ -220,7 +220,7 @@ enum LinregMode<'a> {
 
 /// Sliding linear regression sums with an optional request-owned expansion allowance.
 pub struct SlidingLinearState<'a> {
-    budget: Option<&'a SpillBudget>,
+    budget: Option<BudgetRef<'a>>,
     mode: LinregMode<'a>,
     bounds: ExpWindow<'a, true>,
     next_row: usize,
@@ -233,12 +233,22 @@ impl Default for SlidingLinearState<'_> {
     }
 }
 
+impl SlidingLinearState<'static> {
+    pub fn with_shared_budget(budget: std::sync::Arc<SpillBudget>) -> Self {
+        Self::with_budget_ref(Some(BudgetRef::Shared(budget)))
+    }
+}
+
 impl<'a> SlidingLinearState<'a> {
     pub fn with_budget(budget: Option<&'a SpillBudget>) -> Self {
+        Self::with_budget_ref(budget.map(BudgetRef::Borrowed))
+    }
+
+    fn with_budget_ref(budget: Option<BudgetRef<'a>>) -> Self {
         Self {
+            bounds: ExpWindow::with_budget_ref(budget.clone()),
             budget,
             mode: LinregMode::Scaled { exp: 0, sum_y: Csum::default(), sum_xy: Csum::default() },
-            bounds: ExpWindow::with_budget(budget),
             next_row: usize::MAX,
             seg_end: 0,
         }
@@ -251,23 +261,67 @@ impl<'a> SlidingLinearState<'a> {
             LinregMode::Scaled { exp, .. } => exp,
             LinregMode::Wide { .. } => 0,
         };
+        let start = i + 1 - period;
         match decide_segment(self.next_row, &mut self.seg_end, i, period, data.len(), is_wide, |range| {
             fits_scale(exp, LINEAR_SPAN, range, &row)
         }) {
-            SegmentAction::Slide => self.slide_one(i, period, data),
-            SegmentAction::Rebuild => self.rebuild(i, period, data),
+            SegmentAction::Slide => self.slide_one_values(
+                i, period, data[i], data[i - period], segment_end(i, period, data.len()),
+                &|j| data[start + j],
+            ),
+            SegmentAction::Rebuild => {
+                let seg_end = segment_end(i, period, data.len());
+                self.rebuild_values(i, period, seg_end, pick_scale(start..seg_end, LINEAR_SPAN, &row), &|j| data[start + j])
+            }
         }
     }
 
-    fn slide_one(&mut self, i: usize, period: usize, data: &[f64]) -> Result<(), SpillExhausted> {
+    /// Advance a streaming window at sequential index `seq` (`window(0..period)` oldest-first).
+    /// Amortized O(1) per step: slides in O(1) when consecutive and within scale or in wide mode;
+    /// rebuilds at most once per `period` rows.
+    pub fn try_step_stream(
+        &mut self,
+        seq: usize,
+        period: usize,
+        entering: f64,
+        leaving: Option<f64>,
+        window: impl Fn(usize) -> f64,
+    ) -> Result<(), SpillExhausted> {
+        if self.next_row == seq {
+            if let Some(leaving) = leaving {
+                let can_slide = match self.mode {
+                    LinregMode::Wide { .. } => true,
+                    LinregMode::Scaled { exp, .. } => fits_scale(exp, LINEAR_SPAN, 0..1, &|_| entering),
+                };
+                if can_slide {
+                    return self.slide_one_values(seq, period, entering, leaving, self.seg_end, &window);
+                }
+                if seq < self.seg_end {
+                    return self.promote_wide_values(seq, period, seq.saturating_add(period), &window);
+                }
+            }
+        }
+        let seg_end = seq.saturating_add(period);
+        let choice = pick_scale(0..period, LINEAR_SPAN, &window);
+        self.rebuild_values(seq, period, seg_end, choice, &window)
+    }
+
+    fn slide_one_values(
+        &mut self,
+        i: usize,
+        period: usize,
+        entering: f64,
+        leaving: f64,
+        seg_end: usize,
+        window: &impl Fn(usize) -> f64,
+    ) -> Result<(), SpillExhausted> {
         crate::fma_dispatch! {
         #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
         fn slide_weighted['a](
-            this: &mut SlidingLinearState<'a>, i: usize, period: usize, data: &[f64],
+            this: &mut SlidingLinearState<'a>, i: usize, period: usize, entering: f64, leaving: f64,
+            seg_end: usize, window: &impl Fn(usize) -> f64,
         ) -> Result<(), SpillExhausted> {
             let p = period as f64;
-            let entering = data[i];
-            let leaving = data[i - period];
             let has_in = entering.is_finite();
             let has_out = leaving.is_finite();
             this.bounds.try_advance(i, period, if has_in { entering } else { 0.0 })?;
@@ -286,7 +340,7 @@ impl<'a> SlidingLinearState<'a> {
                         sum_y.sub(shift(leaving, -e));
                     }
                     if !(sum_y.is_exact() && sum_xy.is_exact()) {
-                        return this.promote_wide(i, period, data);
+                        return this.promote_wide_values(i, period, seg_end, window);
                     }
                 }
                 LinregMode::Wide { sum_y, sum_xy } => {
@@ -301,26 +355,38 @@ impl<'a> SlidingLinearState<'a> {
                     if has_out {
                         sum_y.try_add_bounded(Wide::of(-leaving))?;
                     }
+                    if sum_y.word_count() > 96 {
+                        sum_y.compress();
+                    }
+                    if sum_xy.word_count() > 96 {
+                        sum_xy.compress();
+                    }
                 }
             }
             this.next_row = i + 1;
             Ok(())
         }
         }
-        slide_weighted(self, i, period, data)
+        slide_weighted(self, i, period, entering, leaving, seg_end, window)
     }
 
     #[cold]
     #[inline(never)]
-    fn rebuild(&mut self, i: usize, period: usize, data: &[f64]) -> Result<(), SpillExhausted> {
+    fn rebuild_values(
+        &mut self,
+        i: usize,
+        period: usize,
+        seg_end: usize,
+        choice: ScaleChoice,
+        window: &impl Fn(usize) -> f64,
+    ) -> Result<(), SpillExhausted> {
         let start = i + 1 - period;
-        let seg_end = segment_end(i, period, data.len());
-        let row = |j: usize| data[j];
-        self.bounds.try_rebuild(start, i, &row)?;
-        if let ScaleChoice::Common(exp) = pick_scale(start..seg_end, LINEAR_SPAN, &row) {
+        self.bounds.try_rebuild(start, i, &|j| window(j - start))?;
+        if let ScaleChoice::Common(exp) = choice {
             let (mut sum_y, mut sum_xy) = (Csum::default(), Csum::default());
             charge(period);
-            for (j, &y) in data[start..=i].iter().enumerate() {
+            for j in 0..period {
+                let y = window(j);
                 if y.is_finite() {
                     let s = shift(y, -exp);
                     sum_y.add(s);
@@ -334,17 +400,23 @@ impl<'a> SlidingLinearState<'a> {
                 return Ok(());
             }
         }
-        self.promote_wide(i, period, data)
+        self.promote_wide_values(i, period, seg_end, window)
     }
 
     #[cold]
     #[inline(never)]
-    fn promote_wide(&mut self, i: usize, period: usize, data: &[f64]) -> Result<(), SpillExhausted> {
-        let start = i + 1 - period;
-        let mut sum_y = WideExpansion::with_budget(self.budget);
-        let mut sum_xy = WideExpansion::with_budget(self.budget);
+    fn promote_wide_values(
+        &mut self,
+        i: usize,
+        period: usize,
+        seg_end: usize,
+        window: &impl Fn(usize) -> f64,
+    ) -> Result<(), SpillExhausted> {
+        let mut sum_y = WideExpansion::with_budget_ref(self.budget.clone());
+        let mut sum_xy = WideExpansion::with_budget_ref(self.budget.clone());
         charge(period);
-        for (j, &y) in data[start..=i].iter().enumerate() {
+        for j in 0..period {
+            let y = window(j);
             if y.is_finite() {
                 let w = Wide::of(y);
                 sum_y.try_add_bounded(w)?;
@@ -353,10 +425,10 @@ impl<'a> SlidingLinearState<'a> {
         }
         sum_y.compress();
         sum_xy.compress();
-        let sum_y = RecoveryBox::try_new(sum_y, self.budget)?;
-        let sum_xy = RecoveryBox::try_new(sum_xy, self.budget)?;
+        let sum_y = RecoveryBox::try_new_ref(sum_y, self.budget.clone())?;
+        let sum_xy = RecoveryBox::try_new_ref(sum_xy, self.budget.clone())?;
         self.mode = LinregMode::Wide { sum_y, sum_xy };
-        self.seg_end = segment_end(i, period, data.len());
+        self.seg_end = seg_end;
         self.next_row = i + 1;
         Ok(())
     }
@@ -392,8 +464,17 @@ impl<'a> SlidingLinearState<'a> {
     pub fn with_sums<T>(&self, read: impl FnOnce(&WideExpansion<'a>, &WideExpansion<'a>) -> T) -> T {
         match &self.mode {
             LinregMode::Scaled { exp, sum_y, sum_xy } => {
-                let sy = csum_to_wide(*sum_y, *exp, self.budget);
-                let sxy = csum_to_wide(*sum_xy, *exp, self.budget);
+                let to_wide = |sum: Csum| {
+                    let mut out = WideExpansion::with_budget_ref(self.budget.clone());
+                    let (hi, lo) = sum.words();
+                    let _ = out.try_add_bounded(Wide::new(hi, i64::from(*exp)));
+                    if lo != 0.0 {
+                        let _ = out.try_add_bounded(Wide::new(lo, i64::from(*exp)));
+                    }
+                    out
+                };
+                let sy = to_wide(*sum_y);
+                let sxy = to_wide(*sum_xy);
                 read(&sy, &sxy)
             }
             LinregMode::Wide { sum_y, sum_xy } => read(sum_y, sum_xy),

@@ -95,8 +95,11 @@ fn coverage_excludes_a_derived_operands_synthetic_warmup() {
     assert!(!window_context_is_exact(&df, &nested, 3, options, 0).unwrap());
     assert!(window_context_is_exact(&df, &nested, 4, options, 0).unwrap());
     let direct = crate::parse("increase:3").unwrap();
-    assert!(!window_context_is_exact(&df, &direct, 2, options, 0).unwrap());
-    assert!(window_context_is_exact(&df, &direct, 3, options, 0).unwrap());
+    assert!(!window_context_is_exact(&df, &direct, 3, options, 0).unwrap());
+    assert!(window_context_is_exact(&df, &direct, 4, options, 0).unwrap());
+    let positions = IndicatorOptions { window_clock: volas_core::Clock::Positions, ..options };
+    assert!(!window_context_is_exact(&df, &direct, 2, positions, 0).unwrap());
+    assert!(window_context_is_exact(&df, &direct, 3, positions, 0).unwrap());
 }
 
 fn rows_after_appends(appends: usize) -> usize {

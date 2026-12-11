@@ -88,6 +88,27 @@ pub(crate) fn py_int_range(integer: &Bound<'_, PyInt>) -> PyIntRange {
     }
 }
 
+/// True when `obj` is a Python `float` or NumPy floating scalar whose value is NaN.
+/// Never invokes `__float__` on arbitrary user types.
+pub(crate) fn is_float_nan(obj: &Bound<'_, PyAny>) -> bool {
+    if let Ok(f) = obj.cast::<pyo3::types::PyFloat>() {
+        return f.value().is_nan();
+    }
+    is_numpy_scalar(obj)
+        && dtype_kind(obj).ok().flatten() == Some(NumpyKind::Float)
+        && obj.extract::<f64>().is_ok_and(f64::is_nan)
+}
+
+/// True when `cell` matches an NA sentinel by identity, or by NaN value when
+/// `sentinel_is_nan` is true.
+pub(crate) fn matches_na_sentinel(
+    cell: &Bound<'_, PyAny>,
+    sentinel: Option<&Bound<'_, PyAny>>,
+    sentinel_is_nan: bool,
+) -> bool {
+    sentinel.is_some_and(|na| cell.is(na) || (sentinel_is_nan && is_float_nan(cell)))
+}
+
 /// Compare a Python `int` (exact or subclass) against a finite integral `f64` using
 /// the base `int.__eq__` slot, never calling a subclass's `__eq__`.
 pub(crate) fn py_int_equals_f64(integer: &Bound<'_, PyInt>, value: f64) -> PyResult<bool> {

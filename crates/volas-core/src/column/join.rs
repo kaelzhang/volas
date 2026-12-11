@@ -340,12 +340,6 @@ impl Column {
         self.join_lossless_planned(tail, None, 0)
     }
 
-    /// Place missing rows before this column, accounting for storage held by the caller.
-    #[doc(hidden)]
-    pub fn prepend_missing(&self, rows: usize, resident: u128) -> Result<Column> {
-        self.prepend_missing_in_budget(rows, resident, &mut crate::MemoryBudget::host_default())
-    }
-
     /// Place missing rows before this column under the caller's memory budget.
     #[doc(hidden)]
     pub fn prepend_missing_in_budget(

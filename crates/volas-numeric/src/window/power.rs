@@ -27,9 +27,9 @@ impl<'a> SlidingPowerState<'a> {
         }
         self.n = if enter { self.n + 1 } else { self.n - 1 };
         let sign = if enter { 1.0 } else { -1.0 };
-        let mut input = WideExpansion::with_budget(self.p1.budget());
+        let mut input = WideExpansion::with_budget_ref(self.p1.budget_ref());
         input.try_add_f64(x)?;
-        let mut square = WideExpansion::with_budget(self.p1.budget());
+        let mut square = WideExpansion::with_budget_ref(self.p1.budget_ref());
         square.try_add_product(&input, &input, 1.0)?;
         self.p1.try_add_bounded(Wide::of(sign * x))?;
         self.p2.try_add_signed_sum(&square, sign)?;
@@ -105,7 +105,7 @@ impl<'a> SlidingPowerState<'a> {
     pub fn count(&self) -> usize { self.n }
 
     fn sum_squared(&self) -> Result<WideExpansion<'a>, SpillExhausted> {
-        let mut square = WideExpansion::with_budget(self.p1.budget());
+        let mut square = WideExpansion::with_budget_ref(self.p1.budget_ref());
         square.try_add_product(&self.p1, &self.p1, 1.0)?;
         Ok(square)
     }

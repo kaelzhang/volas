@@ -113,16 +113,6 @@ pub(super) fn money_flow_needs_recovery([high, low, close, volume]: [f64; 4]) ->
     money_flow_checked(high, low, close, volume).1
 }
 
-/// One close-location flow, shared by AD, ADOSC, III and CMF.
-#[inline]
-pub(super) fn money_flow_volume(high: f64, low: f64, close: f64, volume: f64) -> f64 {
-    let cell = std::cell::OnceCell::new();
-    money_flow_volume_in([high, low, close, volume], || {
-        crate::admission::lazy_sum_recovery(&cell, 1, None, 0)
-    })
-    .expect("money flow recovery within host budget")
-}
-
 /// Compute CMF's rounded bar term, asking for spill capacity only on recovery.
 #[inline]
 pub(crate) fn money_flow_volume_in<'a>(
@@ -223,7 +213,15 @@ pub(crate) fn iii_with_workspace(
         Some(workspace) => workspace.alloc_vec(close.len(), 0)?,
         None => volas_core::reserve_rows(close.len(), "iii output")?,
     };
-    out.extend((0..close.len()).map(|i| money_flow_volume(high[i], low[i], close[i], volume[i])));
+    let live = out.capacity() as u128 * 8;
+    let cell = std::cell::OnceCell::new();
+    let budget = || {
+        let ws = workspace.ok_or_else(|| volas_core::VolasError::Memory("cannot reserve money flow recovery".into()))?;
+        crate::admission::lazy_sum_recovery(&cell, 1, ws, live)
+    };
+    for i in 0..close.len() {
+        out.push(money_flow_volume_in([high[i], low[i], close[i], volume[i]], budget)?);
+    }
     Ok(out)
 }
 

@@ -141,44 +141,37 @@ fn check_export_owns_the_complete_dtype_matrix() {
         ExportFamily::Float,
         ExportFamily::Integer,
         ExportFamily::Bool,
+        ExportFamily::Instant,
+        ExportFamily::Duration,
     ] {
         assert!(matches!(
-            check_export(DType::Utf8, family, false),
-            Err(VolasError::DType(_))
-        ));
-        assert!(matches!(
-            check_export(DType::Utf8, family, true),
+            check_export(DType::Utf8, family),
             Err(VolasError::DType(_))
         ));
     }
     for family in [ExportFamily::Instant, ExportFamily::Duration] {
-        assert!(check_export(DType::Utf8, family, false).is_ok());
         assert!(matches!(
-            check_export(DType::Utf8, family, true),
+            check_export(DType::F64, family),
             Err(VolasError::DType(_))
         ));
         assert!(matches!(
-            check_export(DType::F64, family, false),
+            check_export(DType::F32, family),
             Err(VolasError::DType(_))
         ));
         assert!(matches!(
-            check_export(DType::F32, family, false),
-            Err(VolasError::DType(_))
-        ));
-        assert!(matches!(
-            check_export(DType::Bool, family, false),
+            check_export(DType::Bool, family),
             Err(VolasError::DType(_))
         ));
     }
     assert!(matches!(
-        check_export(DType::Datetime, ExportFamily::Duration, false),
+        check_export(DType::Datetime, ExportFamily::Duration),
         Err(VolasError::DType(_))
     ));
     assert!(matches!(
-        check_export(DType::Datetime, ExportFamily::Bool, false),
+        check_export(DType::Datetime, ExportFamily::Bool),
         Err(VolasError::DType(_))
     ));
-    assert!(check_export(DType::Datetime, ExportFamily::Instant, true).is_ok());
-    assert!(check_export(DType::I64, ExportFamily::Instant, true).is_ok());
-    assert!(check_export(DType::Bool, ExportFamily::Bool, true).is_ok());
+    assert!(check_export(DType::Datetime, ExportFamily::Instant).is_ok());
+    assert!(check_export(DType::I64, ExportFamily::Instant).is_ok());
+    assert!(check_export(DType::Bool, ExportFamily::Bool).is_ok());
 }

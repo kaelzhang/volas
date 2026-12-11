@@ -722,7 +722,7 @@ pub(crate) fn array_dtype<'py>(
         ));
     }
     dtype
-        .map(|dt| requested_descr(py, dt.bind(py))?.as_any().getattr("base"))
+        .map(|dt| Ok(crate::export_target::element_dtype(&requested_descr(py, dt.bind(py))?)?.into_any()))
         .transpose()
 }
 

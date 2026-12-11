@@ -392,8 +392,16 @@ impl<'a> WideExpansion<'a> {
         Self(Partials::new(budget))
     }
 
-    pub(crate) fn budget(&self) -> Option<&'a SpillBudget> {
+    pub(crate) fn with_budget_ref(budget: Option<crate::partials::BudgetRef<'a>>) -> Self {
+        Self(Partials::with_budget_ref(budget))
+    }
+
+    pub(crate) fn budget(&self) -> Option<&SpillBudget> {
         self.0.budget()
+    }
+
+    pub(crate) fn budget_ref(&self) -> Option<crate::partials::BudgetRef<'a>> {
+        self.0.budget_ref()
     }
 
     pub fn try_clone(&self) -> Result<Self, SpillExhausted> {
@@ -483,7 +491,7 @@ impl<'a> WideExpansion<'a> {
 
     #[cold]
     pub(crate) fn try_scaled(&self, factor: f64) -> Result<Self, SpillExhausted> {
-        let mut result = Self::with_budget(self.budget());
+        let mut result = Self::with_budget_ref(self.budget_ref());
         result.try_add_scaled(self, factor)?;
         Ok(result)
     }
@@ -596,11 +604,27 @@ impl<'a> WideExpansion<'a> {
         let mut numerator = self.try_scaled(2.0 * prefix_count as f64)?;
         numerator.try_add_scaled(prefix, -2.0 * count as f64)?;
         let count = Wide::of(count as f64);
-        let mut square = Self::with_budget(self.budget());
+        let mut square = Self::with_budget_ref(self.budget_ref());
         square.try_add_float_product(count, count)?;
         Ok(numerator
             .try_divided_by_exact_ref(&square)?
             .unwrap_or(f64::NAN))
+    }
+
+    pub fn negate_in_place(&mut self) {
+        for word in &mut *self.0 {
+            *word = -*word;
+        }
+    }
+
+    pub(crate) fn try_to_wide_sum_and_spill_bytes(&self) -> Result<(WideSum, u128), SpillExhausted> {
+        let copy = self.0.try_clone_in(None)?;
+        let bytes = if copy.len() > crate::partials::INLINE {
+            copy.len() as u128 * size_of::<Wide>() as u128
+        } else {
+            0
+        };
+        Ok((WideExpansion(copy), bytes))
     }
 }
 

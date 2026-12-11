@@ -27,7 +27,7 @@ impl Column {
         let matched = (0..self.len()).filter(|&i| hit(i)).count();
         let value = if matched == 0 { None } else { Some(value()?) };
         let payload = match (&self.data, &value) {
-            (ColumnValues::Str(v), Some(cell)) => {
+            (ColumnValues::Str(v), Some(cell)) if cell.len() == 1 => {
                 let valid = &self.validity;
                 let written = match &cell.data {
                     ColumnValues::Str(s) if cell.validity.is_valid(0) => s.get(0).len() as u128,
@@ -44,13 +44,24 @@ impl Column {
 impl<F: Fn(usize) -> bool> CellReplacement<'_, F> {
     /// The planned operation; nothing is stored when no row matches.
     pub fn op(&self) -> ColumnOp {
-        let missing = self.value.as_ref().is_some_and(|cell| !cell.is_valid(0));
+        let missing = self
+            .value
+            .as_ref()
+            .is_some_and(|cell| cell.len() == 1 && !cell.is_valid(0));
         ColumnOp::Replace { matched: self.matched, payload: self.payload, missing }
     }
 
     /// Replace after admitting the rewritten column against `budget`; a refused
     /// plan allocates nothing.
     pub fn run_in_budget(self, budget: &mut MemoryBudget) -> Result<Column> {
+        if let Some(cell) = &self.value {
+            if cell.len() != 1 {
+                return Err(VolasError::Shape(format!(
+                    "replacement cell must have length 1, got {}",
+                    cell.len()
+                )));
+            }
+        }
         let (column, op) = (self.column, self.op());
         column.admitted(op, budget, |_| self.execute())
     }
@@ -64,6 +75,12 @@ impl<F: Fn(usize) -> bool> CellReplacement<'_, F> {
     /// buffer, then one copy-on-write scatter of the cell.
     pub(crate) fn execute(self) -> Result<Column> {
         let Some(cell) = self.value else { return Ok(self.column.clone()) };
+        if cell.len() != 1 {
+            return Err(VolasError::Shape(format!(
+                "replacement cell must have length 1, got {}",
+                cell.len()
+            )));
+        }
         let mut positions = crate::reserve_rows(self.matched, "replacement positions")?;
         positions.extend((0..self.column.len()).filter(|&i| (self.hit)(i)));
         let mut out = self.column.clone();

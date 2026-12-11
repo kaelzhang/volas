@@ -264,8 +264,10 @@ pub(crate) fn convert_to_datetime(
         let (mut columns, _, resident) = materialize_plans(plans, labels, Some(target), &[])?;
         let input = columns.pop().expect("one datetime input");
         let rows = input.len();
-        budget.charge_persistent(rows, resident, "datetime input values").map_err(pyerr)?;
+        let mut scope = budget.scope();
+        scope.charge_persistent(rows, resident, "datetime input values").map_err(pyerr)?;
         let index = Index::new(None, IndexKind::Range { start: 0, len: rows }).map_err(pyerr)?;
+        scope.commit();
         (input, None, Arc::new(index))
     };
     let output = obj.py().detach(|| input.astype_in_budget(target, &mut budget)).map_err(pyerr)?;

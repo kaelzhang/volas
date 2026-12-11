@@ -172,75 +172,77 @@ def reference(columns, dtype, filled, frame):
         return np.column_stack(arrays) if frame else arrays[0]
 
     target = np.dtype(dtype)
-    if (target.kind in 'biufc' or (frame and target.kind in 'Mm')) and any(s.kind == 'U' for s in columns):
-        raise TypeError('string column has no numeric meaning')
+    elem = target.base
+    if elem.kind in 'biufcMm' and any(s.kind == 'U' for s in columns):
+        raise TypeError('string column has no numeric or temporal meaning')
     arrays, holes = [], []
     for s in columns:
-        if not filled and s.mask.any() and target.kind not in 'fcMmO':
+        if not filled and s.mask.any() and elem.kind not in 'fcMmO':
             raise TypeError('target needs a fill for NA')
-        if s.kind == 'f' and target.kind in 'Mm':
+        if s.kind == 'f' and elem.kind in 'Mm':
             raise TypeError('floating values have no temporal unit')
-        if s.kind == 'b' and target.kind in 'Mm':
+        if s.kind == 'b' and elem.kind in 'Mm':
             raise TypeError('boolean values cannot be exported as datetime or timedelta')
-        if s.kind == 'M' and target.kind == 'm':
+        if s.kind == 'M' and elem.kind == 'm':
             raise TypeError('datetime values cannot be exported as timedelta')
         # The oracle converts native valid slots; it never calls default() for
         # explicit targets. Missing representations are independent source data.
-        native = s.objects() if target.kind == 'O' else s.native
-        if s.kind == 'U' and target.kind != 'O':
+        native = s.objects() if elem.kind == 'O' else s.native
+        if s.kind == 'U' and elem.kind != 'O':
             native = native.astype(object)  # storage is variable-width text
         values = native[~s.mask] if s.mask.any() else native
-        if target.kind in 'biufc':
-            check_exact_numeric(s, values, target)
-        if target.kind == 'S' and s.kind == 'U':
+        if elem.kind in 'biufc':
+            check_exact_numeric(s, values, elem)
+        if elem.kind == 'S' and s.kind == 'U':
             if any(not value.isascii() for value in values):
                 raise errors.InvalidCastValueError('non-ASCII text into bytes target')
         arrays.append(values)
         if filled:
             holes.append(None)
-        elif target.kind == 'O':
+        elif elem.kind == 'O':
             holes.append(s.objects()[s.mask])
-        elif target.kind in 'Mm':
-            holes.append(np.full(s.mask.sum(), 'NaT', dtype=target))
+        elif elem.kind in 'Mm':
+            holes.append(np.full(s.mask.sum(), 'NaT', dtype=elem))
         else:
             holes.append(np.full(s.mask.sum(), np.nan))
 
     # NumPy determines source-dependent target metadata; combine metadata before
     # converting any numeric epoch count into the agreed time unit. Subarray
     # astype expands dimensions, so its requested descriptor must remain intact.
-    if target.itemsize == 0 or (target.kind in 'Mm' and np.datetime_data(target)[0] == 'generic'):
+    if target.itemsize == 0 or (elem.kind in 'Mm' and np.datetime_data(elem)[0] == 'generic'):
         resolved = np.result_type(*(a.astype(target).dtype for a in arrays))
-        if target.kind in 'US' and filled and any(s.mask.any() for s in columns):
+        if elem.kind in 'US' and filled and any(s.mask.any() for s in columns):
             resolved = np.result_type(resolved, np.asarray(fill, dtype=target).dtype)
     else:
         resolved = target
+    resolved_elem = resolved.base
     for a, s in zip(arrays, columns):
-        if s.kind == 'M' and resolved.kind == 'M' and np.any(a.astype(resolved).astype('M8[ns]') != a):
-            if np.datetime_data(resolved)[0] in ('ps', 'fs', 'as'):
+        if s.kind == 'M' and resolved_elem.kind == 'M' and np.any(a.astype(resolved_elem).astype('M8[ns]') != a):
+            if np.datetime_data(resolved_elem)[0] in ('ps', 'fs', 'as'):
                 raise OverflowError('datetime overflows finer unit')
             raise ValueError('datetime loses its original precision')
 
-    if filled and resolved.kind != 'O' and any(s.mask.any() for s in columns):
-        if resolved.kind == 'S' and isinstance(fill, str) and not fill.isascii():
+    if filled and resolved_elem.kind != 'O':
+        if resolved_elem.kind == 'S' and isinstance(fill, str) and not fill.isascii():
             raise errors.InvalidCastValueError('non-ASCII fill into bytes target')
         if (
-            resolved.kind in 'Mm'
+            resolved_elem.kind in 'Mm'
             and isinstance(fill, (np.datetime64, np.timedelta64))
             and not np.isnat(fill)
-            and np.datetime_data(resolved)[0] != 'generic'
+            and np.datetime_data(resolved_elem)[0] != 'generic'
         ):
-            unit = np.datetime_data(resolved)[0]
-            if resolved.kind == 'm' and unit in ('Y', 'M'):
+            unit = np.datetime_data(resolved_elem)[0]
+            if resolved_elem.kind == 'm' and unit in ('Y', 'M'):
                 raise TypeError('nonlinear timedelta unit')
-            src_dtype = 'M8[ns]' if resolved.kind == 'M' else 'm8[ns]'
-            if fill.astype(resolved).astype(src_dtype) != fill:
+            src_dtype = 'M8[ns]' if resolved_elem.kind == 'M' else 'm8[ns]'
+            if fill.astype(resolved_elem).astype(src_dtype) != fill:
                 if unit in ('ps', 'fs', 'as'):
                     raise OverflowError('temporal fill overflows finer unit')
                 raise ValueError('temporal fill loses its original precision')
+        if resolved_elem.kind == 'T' and not isinstance(fill, str):
+            raise TypeError('na_value for StringDType must be a str or na_object')
         entered = np.empty(1, dtype=resolved)
         entered[0] = fill
-        if resolved.kind == 'T' and entered.item() != fill:
-            raise OverflowError('fill is not exactly representable')
         fill = entered[0]
 
     outputs = []

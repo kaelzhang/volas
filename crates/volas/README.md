@@ -74,9 +74,7 @@ Column constructors: `Column::f64`, `Column::i64`, `Column::bool`,
 Checked float64 exports accept an integer or datetime epoch nanosecond count
 only if `float64` holds it exactly (every integer within `±2**53` is exact;
 outside, exact values such as `2**60` succeed while inexact values such as
-`2**53 + 1` return `VolasError::PrecisionLoss`). `DataFrame::to_row_major_i64`
-returns a `Result` and preserves the original epoch nanoseconds, including the
-NaT sentinel.
+`2**53 + 1` return `VolasError::PrecisionLoss`).
 `Column::validity_mask(true)?` marks present rows in a dense boolean vector
 (returning `Result<Vec<bool>>`). Use `Column::validity_mask(false)?` to mark
 missing rows.
@@ -337,7 +335,7 @@ with output capacity for consuming materialization and the first live append.
 It validates like `new` followed by `append`, including deferred open-period errors.
 Ordinary `new` / `append` builders retain their existing snapshot capacity budget.
 
-`time::Agg::reduce` rejects empty or out-of-range selections.
+`time::Agg::reduce` yields `NA` (`0` for `Agg::Count`) for an empty selection and rejects out-of-range positions.
 `time::aggregate_period` requires non-empty, strictly increasing, NaT-free datetime
 bars within one period; ordinary `Index` and `DataFrame` construction always
 enforce unique labels.

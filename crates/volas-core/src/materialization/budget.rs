@@ -3,7 +3,7 @@
 //! # Accounting Invariant
 //!
 //! Every [`MemoryBudget`] maintains one unified ledger against `limit`:
-//! - **Plan/scope charges** (`MaterializationPlan::admit`, [`MemoryBudget::charge_persistent`]):
+//! - **Plan/scope charges** (`MaterializationPlan::admit`, [`BudgetScope::charge_persistent`]):
 //!   scoped to an enclosing [`BudgetScope`]. Dropping an uncommitted `BudgetScope`
 //!   refunds its plan charges automatically with zero heap allocation.
 //! - **RAII state shares** (`StateWorkspace` / `StateShare`): charged when allocated and
@@ -179,16 +179,9 @@ impl MemoryBudget {
     /// `StateShare` allocations returned by `f` remain governed by their own
     /// ownership lifetime.
     #[inline]
-    pub fn transient<R>(&mut self, f: impl FnOnce(&mut MemoryBudget) -> R) -> R {
+    pub fn transient<R>(&mut self, f: impl FnOnce(&mut BudgetScope<'_>) -> R) -> R {
         let mut scope = self.scope();
         f(&mut scope)
-    }
-
-    /// Charge `bytes` of persistent storage immediately (for streaming /
-    /// progressive paths). Leaves `committed` unchanged on error.
-    #[inline]
-    pub fn charge_persistent(&mut self, count: usize, bytes: u128, role: &'static str) -> Result<()> {
-        self.admit_peak_and_commit(count, bytes, bytes, role)
     }
 
     /// Verify that `committed + bytes <= limit` without increasing `committed`.
@@ -210,8 +203,7 @@ impl MemoryBudget {
 
     /// Atomically check `committed + peak <= limit`, then commit `persistent`.
     #[inline]
-    #[doc(hidden)]
-    pub fn admit_peak_and_commit(
+    fn admit_peak_and_commit(
         &mut self,
         count: usize,
         peak: u128,
@@ -276,6 +268,28 @@ impl MemoryBudget {
 }
 
 impl BudgetScope<'_> {
+    /// Charge `bytes` of persistent storage to this scope (for streaming /
+    /// progressive paths). Rolled back automatically if the scope is dropped
+    /// uncommitted; leaves `committed` unchanged on error.
+    #[inline]
+    pub fn charge_persistent(&mut self, count: usize, bytes: u128, role: &'static str) -> Result<()> {
+        self.budget.admit_peak_and_commit(count, bytes, bytes, role)
+    }
+
+    /// Atomically check `committed + peak <= limit` and charge `persistent` to
+    /// this scope (rolled back automatically if the scope is dropped uncommitted).
+    #[inline]
+    #[doc(hidden)]
+    pub fn admit_peak_and_commit(
+        &mut self,
+        count: usize,
+        peak: u128,
+        persistent: u128,
+        role: &'static str,
+    ) -> Result<()> {
+        self.budget.admit_peak_and_commit(count, peak, persistent, role)
+    }
+
     /// Mark all plan charges made since entering this scope as transient
     /// preparation. They stay charged while subsequent persistent allocations
     /// execute (so the combined peak `transient + persistent` is enforced), and
@@ -365,12 +379,20 @@ mod tests {
     use crate::materialization::state::{share_bytes, StateWorkspace};
     use crate::materialization::{BufferKind, MaterializationPlan};
 
+    fn charge_base(budget: &mut MemoryBudget, bytes: u128, role: &'static str) {
+        let mut scope = budget.scope();
+        scope.charge_persistent(1, bytes, role).unwrap();
+        scope.commit();
+    }
+
     #[test]
     fn admit_peak_and_commit_enforces_peak_at_least_persistent() {
         let mut budget = MemoryBudget::with_cap(Some(100));
-        let err = budget
+        let mut scope = budget.scope();
+        let err = scope
             .admit_peak_and_commit(1, 50, 200, "test")
             .unwrap_err();
+        drop(scope);
         assert!(
             matches!(err, VolasError::Memory(_)),
             "unexpected error: {err:?}"
@@ -398,7 +420,7 @@ mod tests {
             "dropping an uncommitted BudgetScope with an abandoned AdmittedPlan must refund its persistent charge",
         );
 
-        budget.charge_persistent(1, 32, "baseline").unwrap();
+        charge_base(&mut budget, 32, "baseline");
         {
             let mut scope = budget.scope();
             let (plan2, _slot2) = MaterializationPlan::single(
@@ -416,7 +438,7 @@ mod tests {
     #[test]
     fn transient_scope_releases_on_success_and_error_and_checks_peak() {
         let mut budget = MemoryBudget::with_cap(Some(200));
-        budget.charge_persistent(1, 50, "base").unwrap();
+        charge_base(&mut budget, 50, "base");
 
         // Peak checked and released on success.
         let val = budget.transient(|b| {
@@ -441,7 +463,7 @@ mod tests {
     #[test]
     fn mark_transient_commits_only_net_persistent_and_checks_coexisting_peak() {
         let mut budget = MemoryBudget::with_cap(Some(200));
-        budget.charge_persistent(1, 20, "base").unwrap();
+        charge_base(&mut budget, 20, "base");
 
         // Transient (100) + persistent (90) = 190 > remaining (180) must fail and roll back.
         let fail: Result<()> = (|| {
@@ -522,7 +544,7 @@ mod tests {
         // 1. Uncommitted scope (abandoned plan), without existing state_capacity (stays inline, zero extra alloc).
         {
             let mut budget = MemoryBudget::with_cap(Some(256));
-            budget.charge_persistent(1, base_plan, "base").unwrap();
+            charge_base(&mut budget, base_plan, "base");
             assert!(budget.state_capacity.is_none());
             assert_eq!(budget.committed(), base_plan);
 
@@ -541,7 +563,7 @@ mod tests {
         // 2. Committed scope (finished plan), without existing state_capacity (stays inline, zero extra alloc).
         {
             let mut budget = MemoryBudget::with_cap(Some(256));
-            budget.charge_persistent(1, base_plan, "base").unwrap();
+            charge_base(&mut budget, base_plan, "base");
             assert!(budget.state_capacity.is_none());
 
             {
@@ -561,7 +583,7 @@ mod tests {
         // 3. Uncommitted scope (abandoned plan), with existing state_capacity (and live StateShare).
         {
             let mut budget = MemoryBudget::with_cap(Some(512));
-            budget.charge_persistent(1, base_plan, "base").unwrap();
+            charge_base(&mut budget, base_plan, "base");
             let mut ws = StateWorkspace::admit("state", 0, share_cost, &mut budget).unwrap();
             let mut claim = ws.claim(1, share_cost).unwrap();
             let held = claim.share(7u64).unwrap();
@@ -584,7 +606,7 @@ mod tests {
         // 4. Committed scope (finished plan), with existing state_capacity (and live StateShare).
         {
             let mut budget = MemoryBudget::with_cap(Some(512));
-            budget.charge_persistent(1, base_plan, "base").unwrap();
+            charge_base(&mut budget, base_plan, "base");
             let mut ws = StateWorkspace::admit("state", 0, share_cost, &mut budget).unwrap();
             let mut claim = ws.claim(1, share_cost).unwrap();
             let held = claim.share(9u64).unwrap();

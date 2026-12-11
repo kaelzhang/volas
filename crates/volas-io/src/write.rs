@@ -98,7 +98,9 @@ pub fn frame_to_csv_string(
     let out = writer.out;
     let bytes = out.capacity() as u128;
     if bytes > 0 {
-        budget.charge_persistent(frame.height(), bytes, "CSV bytes")?;
+        let mut scope = budget.scope();
+        scope.charge_persistent(frame.height(), bytes, "CSV bytes")?;
+        scope.commit();
     }
     Ok(out)
 }
@@ -408,7 +410,7 @@ mod tests {
         let opts = WriteCsvOptions::default();
 
         let mut budget = MemoryBudget::with_cap(Some(1100));
-        budget.charge_persistent(1, 800, "preexisting").unwrap();
+        { let mut scope = budget.scope(); scope.charge_persistent(1, 800, "preexisting").unwrap(); scope.commit(); }
         assert_eq!(budget.remaining(), 300);
 
         let csv = frame_to_csv_string(&df, &opts, &mut budget).unwrap();

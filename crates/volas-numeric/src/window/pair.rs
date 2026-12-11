@@ -380,30 +380,32 @@ impl<'a> SlidingCorrel<'a> {
         x: &[f64],
         y: &[f64],
     ) -> Result<f64, SpillExhausted> {
-        let p = period as f64;
-        if let Some((ex, ey)) = self.units(CORREL_WIN_SPAN) {
-            let shifted = match &mut self.shifted {
-                Some(shifted) => shifted,
-                None => self.shifted.insert(Self::try_build_shifted(
-                    i + 1 - period,
-                    i,
-                    x,
-                    y,
-                    self.anchor,
-                    self.budget,
-                )?),
-            };
-            let sums = [
-                try_shifted_csum(&self.totals.sx, ex)?,
-                try_shifted_csum(&self.totals.sy, ey)?,
-                try_shifted_csum(&shifted[0], 2 * ex)?,
-                try_shifted_csum(&shifted[1], 2 * ey)?,
-                try_shifted_csum(&shifted[2], ex + ey)?,
-            ];
-            if let [Some(sx), Some(sy), Some(xx), Some(yy), Some(xy)] = sums {
-                let anchor = (shift(self.anchor.0, -ex), shift(self.anchor.1, -ey));
-                if let Some(value) = correl_read_shifted(&[sx, sy, xx, yy, xy], anchor, p) {
-                    return Ok(value);
+        if self.totals.count() == period {
+            if let Some((ex, ey)) = self.units(CORREL_WIN_SPAN) {
+                let p = period as f64;
+                let shifted = match &mut self.shifted {
+                    Some(shifted) => shifted,
+                    None => self.shifted.insert(Self::try_build_shifted(
+                        i + 1 - period,
+                        i,
+                        x,
+                        y,
+                        self.anchor,
+                        self.budget,
+                    )?),
+                };
+                let sums = [
+                    try_shifted_csum(&self.totals.sx, ex)?,
+                    try_shifted_csum(&self.totals.sy, ey)?,
+                    try_shifted_csum(&shifted[0], 2 * ex)?,
+                    try_shifted_csum(&shifted[1], 2 * ey)?,
+                    try_shifted_csum(&shifted[2], ex + ey)?,
+                ];
+                if let [Some(sx), Some(sy), Some(xx), Some(yy), Some(xy)] = sums {
+                    let anchor = (shift(self.anchor.0, -ex), shift(self.anchor.1, -ey));
+                    if let Some(value) = correl_read_shifted(&[sx, sy, xx, yy, xy], anchor, p) {
+                        return Ok(value);
+                    }
                 }
             }
         }

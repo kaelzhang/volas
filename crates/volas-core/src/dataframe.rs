@@ -3,7 +3,7 @@
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::Arc;
 
-use crate::column::{Column, ColumnView};
+use crate::column::Column;
 use crate::error::{Result, VolasError};
 use crate::index::Index;
 use crate::materialization::MemoryBudget;
@@ -49,15 +49,22 @@ impl Clone for DataFrame {
 impl DataFrame {
     /// Copy the frame, sharing schema and copy-on-write column/index buffers.
     pub fn try_clone(&self) -> Result<Self> {
-        let mut columns = crate::reserve_rows(self.columns.len(), "frame columns")?;
+        let columns = crate::reserve_rows(self.columns.len(), "frame columns")?;
+        Ok(self.clone_into_vec(columns))
+    }
+
+    /// Copy the frame into pre-reserved column storage without allocating when
+    /// `columns.capacity() >= self.width()`.
+    pub fn clone_into_vec(&self, mut columns: Vec<Column>) -> Self {
+        columns.clear();
         columns.extend_from_slice(&self.columns);
-        Ok(Self {
+        Self {
             names: Arc::clone(&self.names),
             columns,
             name_to_idx: Arc::clone(&self.name_to_idx),
             index: Arc::clone(&self.index),
             height: self.height,
-        })
+        }
     }
 }
 
@@ -707,42 +714,6 @@ impl DataFrame {
                         column: j,
                     },
                 )?;
-            }
-        }
-        Ok((out, h, w))
-    }
-
-    /// Flatten to a row-major (C-order) 2-D `i64` buffer for an **exact** integer
-    /// (or `datetime64[ns]`) NumPy export, returning `(data, height, width)`. A
-    /// datetime column contributes its raw epoch-ns, including `NaT`
-    /// (the `i64::MIN` datetime64 sentinel), and an `i64` column its exact value (no
-    /// float round-trip past 2^53). A float column truncates toward zero. A `str`
-    /// column has no integer meaning; the export boundary rejects it before
-    /// calling this, so it contributes a `0` placeholder it never reaches.
-    pub fn to_row_major_i64(&self) -> Result<(Vec<i64>, usize, usize)> {
-        let h = self.height;
-        let w = self.columns.len();
-        let mut out = reserve_matrix(0i64, h, w)?;
-        for (j, c) in self.columns.iter().enumerate() {
-            let view = c.view();
-            for i in 0..h {
-                if !c.is_valid_in_bounds(i) {
-                    out[i * w + j] = if c.dtype() == crate::DType::Datetime {
-                        crate::datetime::NAT
-                    } else {
-                        0
-                    };
-                    continue;
-                }
-                out[i * w + j] = match view {
-                    ColumnView::Datetime(v, _) => v[i],
-                    ColumnView::I64(v, _) => v[i],
-                    ColumnView::I32(v, _) => v[i] as i64,
-                    ColumnView::Bool(v, _) => v[i] as i64,
-                    ColumnView::F64(v, _) => v[i] as i64,
-                    ColumnView::F32(v, _) => v[i] as i64,
-                    ColumnView::Str(..) => 0,
-                };
             }
         }
         Ok((out, h, w))

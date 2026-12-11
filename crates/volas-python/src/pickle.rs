@@ -427,7 +427,6 @@ impl PyDataFrame {
                     None => None,
                 };
                 held.set_item("open", bars)?;
-                held.set_item("refold_next", false)?;
                 if frame.height() == 0 {
                     let seed = empty_raw_seed
                         .ok_or_else(|| malformed("empty time frame has no raw_schema"))?;
@@ -562,7 +561,7 @@ impl PyDataFrame {
                 } else {
                     None
                 };
-                let fields = if raw_schema.is_some() { 10 } else { 9 };
+                let fields = if raw_schema.is_some() { 9 } else { 8 };
                 if held.len() != fields {
                     return Err(malformed("invalid time frame record fields"));
                 }
@@ -602,7 +601,6 @@ impl PyDataFrame {
                 let label_py: Bound<'_, PyString> = entry(held, "label")?.extract()?;
                 let tf_frame =
                     volas_time::TimeFrame::from_label(label_py.to_str()?).map_err(pyerr)?;
-                let refold_next: bool = entry(held, "refold_next")?.extract()?;
                 let open_obj = entry(held, "open")?;
                 let has_open = !open_obj.is_none();
                 let (main_tz, main_last_ns) = match frame_plan.index().admit_tf_labels(tf_frame)? {
@@ -639,7 +637,7 @@ impl PyDataFrame {
                     .as_ref()
                     .map(|raw| RawSchemaPlan::admit(raw, &data_names, budget))
                     .transpose()?;
-                Some((tf_frame, cumulators, open_plan, refold_next, raw_schema))
+                Some((tf_frame, cumulators, open_plan, raw_schema))
             }
         };
         let window = match entry(state, "window")? {
@@ -680,12 +678,12 @@ impl PyDataFrame {
             .map(ComputedPlan::materialize)
             .collect::<PyResult<Vec<_>>>()?;
         let tf_materialized = tf_plan
-            .map(|(time_frame, spec, open, refold_next, raw_schema)| {
+            .map(|(time_frame, spec, open, raw_schema)| {
                 let open = open.map(FramePlan::materialize).transpose()?;
                 let raw_seed = raw_schema
                     .map(|raw| raw.materialize(data_names, frame.index()))
                     .transpose()?;
-                Ok::<_, PyErr>((time_frame, spec, open, refold_next, raw_seed))
+                Ok::<_, PyErr>((time_frame, spec, open, raw_seed))
             })
             .transpose()?;
         let continuation = LiveContinuation {
@@ -714,7 +712,7 @@ impl PyDataFrame {
         validate_schema(&inner).map_err(pyerr)?;
         let tf = match tf_materialized {
             None => None,
-            Some((tf_frame, cumulators, open, _refold_next, raw_seed)) => {
+            Some((tf_frame, cumulators, open, raw_seed)) => {
                 let data_only = inner.data_frame().map_err(pyerr)?;
                 Some(Box::new(
                     FormingBar::from_restored(

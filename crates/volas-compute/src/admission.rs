@@ -7,7 +7,7 @@ use volas_numeric::{SpillBudget, window::{SlidingQuotientSum, SlidingWideSum}};
 pub(crate) fn sum_recovery_budget(
     input: &[f64],
     period: usize,
-    workspace: Option<&AdmittedWorkspace>,
+    workspace: &AdmittedWorkspace,
     resident: u128,
 ) -> Result<SpillBudget> {
     Ok(SpillBudget::new(sum_recovery_limit(
@@ -19,7 +19,7 @@ pub(crate) fn sum_recovery_budget(
 
 pub(crate) fn sum_recovery_limit(
     rows: usize,
-    workspace: Option<&AdmittedWorkspace>,
+    workspace: &AdmittedWorkspace,
     resident: u128,
 ) -> Result<u128> {
     recovery_capacity(workspace, resident, rows, "indicator sum recovery")
@@ -28,7 +28,7 @@ pub(crate) fn sum_recovery_limit(
 pub(crate) fn lazy_sum_recovery<'a>(
     slot: &'a std::cell::OnceCell<Result<SpillBudget>>,
     rows: usize,
-    workspace: Option<&AdmittedWorkspace>,
+    workspace: &AdmittedWorkspace,
     resident: u128,
 ) -> Result<&'a SpillBudget> {
     slot.get_or_init(|| sum_recovery_limit(rows, workspace, resident).map(SpillBudget::new))
@@ -37,29 +37,28 @@ pub(crate) fn lazy_sum_recovery<'a>(
 }
 
 pub(crate) fn recovery_capacity(
-    workspace: Option<&AdmittedWorkspace>,
+    workspace: &AdmittedWorkspace,
     resident: u128,
     rows: usize,
-    role: &'static str,
+    _role: &'static str,
 ) -> Result<u128> {
-    match workspace {
-        Some(workspace) => {
-            workspace.check(rows, resident)?;
-            Ok(u128::from(workspace.remaining_bytes().expect("checked workspace")) - resident)
-        }
-        None => {
-            let host = volas_core::materialization::MemoryBudget::host_default();
-            host.check_transient(rows, resident, role)?;
-            Ok(host.remaining() - resident)
-        }
-    }
+    workspace.check(rows, resident)?;
+    Ok(u128::from(workspace.remaining_bytes().expect("checked workspace")) - resident)
+}
+
+/// Require an admitted workspace from a state sink before entering recovery.
+pub(crate) fn require_workspace(
+    workspace: Option<AdmittedWorkspace>,
+    role: &'static str,
+) -> Result<AdmittedWorkspace> {
+    workspace.ok_or_else(|| VolasError::Memory(format!("cannot reserve {role}")))
 }
 
 /// Admit and construct `N` compact `SlidingWideSum` rings under `workspace`,
 /// charging `live + N * compact_storage(period)` against `recovery_capacity`.
 pub(crate) fn admit_wide_rings<const N: usize>(
     period: usize,
-    workspace: Option<&AdmittedWorkspace>,
+    workspace: &AdmittedWorkspace,
     live: u128,
     role: &'static str,
 ) -> Result<([SlidingWideSum; N], u128)> {
@@ -79,7 +78,7 @@ pub(crate) fn admit_wide_rings<const N: usize>(
 /// Reserve a `SpillBudget` for `SlidingWideSums` / `WideExpansion` recovery under `workspace`.
 pub(crate) fn admit_wide_spill(
     rows: usize,
-    workspace: Option<&AdmittedWorkspace>,
+    workspace: &AdmittedWorkspace,
     live: u128,
     role: &'static str,
 ) -> Result<SpillBudget> {

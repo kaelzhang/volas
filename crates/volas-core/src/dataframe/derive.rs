@@ -443,7 +443,13 @@ impl DataFrame {
         let mut retained = live_bytes;
         let mut scratch = 0;
         for &(pos, target) in targets {
-            let layout = crate::column::plan::cast_lower_bound(&self.columns()[pos], target)?;
+            let col = self.columns().get(pos).ok_or_else(|| {
+                VolasError::Index(format!(
+                    "column position {pos} is out of bounds for width {}",
+                    self.width()
+                ))
+            })?;
+            let layout = crate::column::plan::cast_lower_bound(col, target)?;
             retained = retained.saturating_add(layout.persistent_bytes());
             scratch = scratch.max(layout.transient_bytes());
         }

@@ -422,3 +422,156 @@ fn compact_to_counts_staged_checkpoints_across_multiple_recursive_columns() {
         "two-column compact_to peak ({cap_both}) must include first column's staged checkpoint/anchors ({staged_one}) above single-replay peak ({cap_one})",
     );
 }
+
+#[test]
+fn execute_in_downstream_failure_rolls_back_admitted_output_budget() {
+    let df = DataFrame::new(
+        vec!["close".into()],
+        vec![Column::f64(vec![1.0, 2.0, f64::NAN, 4.0, 5.0, 6.0, 7.0, 8.0])],
+        None,
+    )
+    .unwrap();
+    let node = crate::parse("ema:3 + close").unwrap();
+    let options = IndicatorOptions {
+        nan_policy: volas_core::NanPolicy::Raise,
+        ..IndicatorOptions::default()
+    };
+    let mut budget = MemoryBudget::with_cap(Some(1024 * 1024));
+    let err = crate::exec::execute_in(&df, &node, options, &mut budget).unwrap_err();
+    assert!(matches!(err, VolasError::Value(_)), "expected NaN raise error, got {err:?}");
+    assert_eq!(
+        budget.committed(),
+        0,
+        "failed execute_in must roll back admitted persistent output bytes",
+    );
+}
+
+#[test]
+fn slice_rows_in_budget_counts_staged_checkpoints_across_multiple_recursive_columns() {
+    // Use 4096 rows and build a fresh LiveFrame per probe because slice_rows_in_budget
+    // publishes staged anchors into `self.computed[name].anchors` (interior mutability).
+    let rows = 4096;
+    let keep = 16;
+    let head = rows - keep;
+    let options = IndicatorOptions::default();
+
+    let make_one_unanchored = || {
+        let mut frame = LiveFrame::new(f64_frame(rows, 0)).unwrap();
+        let node = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|c| frame.frame().has_column(c)).unwrap();
+        PreparedCache::prepare(&frame, &node, "ema5", 0, options)
+            .unwrap()
+            .publish(&mut frame)
+            .unwrap();
+        install_unanchored_ema(&mut frame, "ema5_b");
+        frame
+    };
+    let make_both_unanchored = || {
+        let mut frame = LiveFrame::new(f64_frame(rows, 0)).unwrap();
+        install_unanchored_ema(&mut frame, "ema5");
+        install_unanchored_ema(&mut frame, "ema5_b");
+        frame
+    };
+
+    let min_cap = |make_frame: &dyn Fn() -> LiveFrame| -> u64 {
+        let mut lo = 0_u64;
+        let mut hi = 4 * 1024 * 1024_u64;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let frame = make_frame();
+            let mut b = MemoryBudget::with_cap(Some(mid));
+            if frame.slice_rows_in_budget(head, rows, &mut b).is_ok() {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    };
+
+    let sample = make_both_unanchored();
+    let mut stage_budget = MemoryBudget::host_default();
+    let (cp, anchors) = crate::replay::stage_checkpoint_for_retention_in(
+        &sample,
+        "ema5",
+        head - 1,
+        head,
+        &mut stage_budget,
+    )
+    .unwrap()
+    .expect("unanchored ema must stage a retention checkpoint");
+    let staged_one = crate::exec_resume::history::checkpoint_bytes(&cp)
+        + anchors.iter().map(crate::exec_resume::history::checkpoint_bytes).sum::<u128>();
+    assert!(staged_one > 0, "staged checkpoint + anchors must be non-empty");
+
+    let cap_one = min_cap(&make_one_unanchored);
+    let cap_both = min_cap(&make_both_unanchored);
+    assert!(
+        u128::from(cap_both) >= u128::from(cap_one) + staged_one,
+        "two-column slice_rows_in_budget peak ({cap_both}) must include first column's staged checkpoint/anchors ({staged_one}) above single-replay peak ({cap_one})",
+    );
+}
+
+#[test]
+fn compact_to_counts_live_checkpoints_during_final_slice_admission() {
+    // Keep 4000 of 4096 rows so the final frame-slice `mat.admit` peak dominates
+    // the 96-row retention replay peak. Compare identical unanchored frames where
+    // `pre_checkpointed` already holds the retention checkpoints (0 new staged)
+    // while `unanchored` must stage both checkpoints and keep them live through `mat.admit`.
+    let rows = 4096;
+    let keep = 4000;
+    let head = rows - keep;
+
+    let mut unanchored = LiveFrame::new(f64_frame(rows, 0)).unwrap();
+    install_unanchored_ema(&mut unanchored, "ema5");
+    install_unanchored_ema(&mut unanchored, "ema5_b");
+
+    let mut stage_budget = MemoryBudget::host_default();
+    let (cp1, _) = crate::replay::stage_checkpoint_for_retention_in(
+        &unanchored,
+        "ema5",
+        head,
+        head,
+        &mut stage_budget,
+    )
+    .unwrap()
+    .expect("unanchored ema must stage a retention checkpoint");
+    let (cp2, _) = crate::replay::stage_checkpoint_for_retention_in(
+        &unanchored,
+        "ema5_b",
+        head,
+        head,
+        &mut stage_budget,
+    )
+    .unwrap()
+    .expect("unanchored ema5_b must stage a retention checkpoint");
+    let staged_two = crate::exec_resume::history::checkpoint_bytes(&cp1)
+        + crate::exec_resume::history::checkpoint_bytes(&cp2);
+    assert!(staged_two > 0);
+
+    let mut pre_checkpointed = unanchored.clone();
+    pre_checkpointed.set_computed_checkpoint("ema5", Ok(cp1)).unwrap();
+    pre_checkpointed.set_computed_checkpoint("ema5_b", Ok(cp2)).unwrap();
+
+    let min_cap = |frame: &LiveFrame| -> u64 {
+        let mut lo = 0_u64;
+        let mut hi = 4 * 1024 * 1024_u64;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let mut probe = frame.clone();
+            let mut b = MemoryBudget::with_cap(Some(mid));
+            if probe.compact_to(keep, &mut b).is_ok() {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    };
+
+    let cap_pre = min_cap(&pre_checkpointed);
+    let cap_unanchored = min_cap(&unanchored);
+    assert!(
+        u128::from(cap_unanchored) >= u128::from(cap_pre) + staged_two,
+        "compact_to final slice admission ({cap_unanchored}) must include live staged checkpoints ({staged_two}) above pre-checkpointed baseline ({cap_pre})",
+    );
+}

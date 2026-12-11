@@ -73,8 +73,11 @@ pub(crate) fn execute_frame_in(frame: Frame<'_>, node: &Ast, resident: u128, bud
             return result;
         }
     }
-    let storage = DirectiveExecPlan::execution_with_resident_in(frame, node, frame.height(), ExecMode::Stateless, resident, budget)?;
-    evaluate_node(frame.with_storage(Some(&storage)).with_resident(resident), node.node())
+    let mut scope = budget.scope();
+    let storage = DirectiveExecPlan::execution_with_resident_in(frame, node, frame.height(), ExecMode::Stateless, resident, &mut scope)?;
+    let out = evaluate_node(frame.with_storage(Some(&storage)).with_resident(resident), node.node())?;
+    scope.commit();
+    Ok(out)
 }
 
 /// A full borrowed input needs only the column kernel's own admission.
@@ -339,7 +342,7 @@ fn execute_typed(operands: &Operands<'_>, cmd: &crate::exec_resume::BoundCommand
         ("chop", _) => compute!(column_indicators::chop, [high = 0 => "high", low = 1 => "low", close = 2 => "close"], period(), origin),
         ("rci", _) => compute!(column_indicators::rci, [close = 0 => "close"], period(), origin),
         ("iii", _) => compute!(column_indicators::iii, [high = 0 => "high", low = 1 => "low", close = 2 => "close", volume = 3 => "volume"], origin),
-        ("increase", _) => compute!(column_indicators::increase, [close = 0 => "close"], period(), args[1].as_i64() as i32),
+        ("increase", _) => compute!(column_indicators::increase_from, [close = 0 => "close"], period(), args[1].as_i64() as i32, origin),
         _ => return typed_values(operands, cmd).transpose(),
     })
 }

@@ -300,8 +300,15 @@ pub(super) fn evaluate(
                     )
             }));
         }
+        let transform_live = df.with_resident(
+            slot_bytes
+                + col.allocated_bytes()
+                + carried
+                + b.as_ref().map_or(0, Vec::capacity) as u128 * 8
+                + snapshots.allocated_bytes(),
+        );
         let mut captured = snapshots.iter().peekable();
-        points.try_transform(widths, |end, chain, words| {
+        points.try_transform(widths, transform_live.storage(), |end, chain, words| {
             // The transform visits only the nonzero widths planned by state_at.
             let state = state_at(end, &mut captured).expect("planned checkpoint state");
             let span = end.min(plan.span);

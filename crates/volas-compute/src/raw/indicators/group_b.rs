@@ -89,7 +89,8 @@ fn try_ratio_of_terms(
     terms: impl Fn(usize) -> [Wide; 2],
 ) -> volas_core::Result<f64> {
     if sums.is_none() {
-        let (rings, bytes) = admit_wide_rings::<2>(period, workspace, live + *recovery_bytes, role)?;
+        let ws = workspace.ok_or_else(|| volas_core::VolasError::Memory(format!("cannot reserve {role}")))?;
+        let (rings, bytes) = admit_wide_rings::<2>(period, ws, live + *recovery_bytes, role)?;
         *recovery_bytes += bytes;
         *sums = Some(rings);
     }
@@ -215,7 +216,8 @@ fn try_vortex_wide(
 ) -> volas_core::Result<f64> {
     let scale = volas_numeric::algebra::fit(n.saturating_mul(2));
     if sums.is_none() {
-        let (rings, bytes) = admit_wide_rings::<2>(n, workspace, live + *recovery_bytes, "vortex recovery")?;
+        let ws = workspace.ok_or_else(|| volas_core::VolasError::Memory("cannot reserve vortex recovery".into()))?;
+        let (rings, bytes) = admit_wide_rings::<2>(n, ws, live + *recovery_bytes, "vortex recovery")?;
         *recovery_bytes += bytes;
         *sums = Some(rings);
     }
@@ -224,6 +226,10 @@ fn try_vortex_wide(
     vm.try_step(row, |i| Wide::of(vortex_movement(high, low, i, plus, scale))).map_err(memory)?;
     tr.try_step(row, |i| Wide::of(super::tr_scaled([high[i], low[i], close[i - 1]], scale))).map_err(memory)?;
     let mean = |sum: &SlidingWideSum| {
+        let total = sum.total();
+        if !total.is_finite() {
+            return total.value();
+        }
         let (hi, lo, exact) = sum.finite_expansion().expect("compact input domain").csum_words();
         volas_numeric::exact::Csum::from_parts(hi, lo, exact).mean(n as f64)
     };
@@ -395,8 +401,9 @@ fn vr_wide(
 ) -> volas_core::Result<f64> {
     let memory = || volas_core::VolasError::Memory("cannot reserve volume ratio recovery".into());
     if sums.is_none() {
+        let ws = workspace.ok_or_else(memory)?;
         // A sum of two binary64 volumes, one halved, remains in the compact domain.
-        *sums = Some(admit_wide_rings::<2>(n, workspace, live, "volume ratio recovery")?.0);
+        *sums = Some(admit_wide_rings::<2>(n, ws, live, "volume ratio recovery")?.0);
     }
     read_ratio(sums.as_mut().expect("admitted ratio rings"), row, 100.0, |i| {
         let [up, down, flat] = vr_volumes::<false>(close, volume, i);
@@ -440,7 +447,8 @@ fn coppock_recover(
     use volas_numeric::quotient::QuotientSum;
     use volas_numeric::wide::WideSum;
 
-    let limit = recovery_capacity(workspace, live, w, "weighted change recovery")?;
+    let ws = workspace.ok_or_else(|| volas_core::VolasError::Memory("cannot reserve weighted change recovery".into()))?;
+    let limit = recovery_capacity(ws, live, w, "weighted change recovery")?;
     let memory = |_| volas_core::VolasError::Memory("cannot reserve weighted change recovery".into());
     let recovery = recovery.get_or_insert_with(|| QuotientRecovery::new(w));
     recovery.budget.set_limit(limit).map_err(memory)?;
@@ -450,13 +458,11 @@ fn coppock_recover(
         for lag in lags {
             let (current, prior) = (close[bar], close[bar - lag]);
             let value = missing::term(&[current, prior], super::momentum::unguarded_roc_value(current, prior));
-            if value.is_infinite() && prior != 0.0 {
+            if value.is_infinite() && current.is_finite() && prior.is_finite() && prior != 0.0 {
                 terms.try_add_weighted_ratio_in(Wide::of(current), Wide::of(prior), Wide::of(100.0), &recovery.budget)?;
                 terms.try_add_weighted_ratio_in(Wide::of(-100.0), one, one, &recovery.budget)?;
-            } else if value.is_finite() {
-                terms.try_add_weighted_ratio_in(Wide::of(value), one, one, &recovery.budget)?;
             } else {
-                return Ok(None);
+                terms.try_add_weighted_ratio_in(Wide::of(value), one, one, &recovery.budget)?;
             }
         }
         Ok(Some(terms))
@@ -612,7 +618,8 @@ mod wvad_admission_tests {
             matches!(err, Err(VolasError::Memory(_))),
             "expected Memory error for wvad_wide under zero workspace, got {err:?}"
         );
-        let ok = resume::wvad_wide([-1e308, 1e308, 0.0, 1e308, 1.0], None, 0).unwrap();
+        let ample = crate::raw::codec_test_support::workspace();
+        let ok = resume::wvad_wide([-1e308, 1e308, 0.0, 1e308, 1.0], Some(&ample), 0).unwrap();
         assert_eq!(ok, 2.0);
     }
 }

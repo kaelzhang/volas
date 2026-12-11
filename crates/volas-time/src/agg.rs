@@ -2,7 +2,9 @@
 
 use std::collections::HashMap;
 
-use volas_core::{Column, CombineOp, DType, DataFrame, ReductionOptions, Result, VolasError};
+use volas_core::{
+    Column, CombineOp, DType, DataFrame, Index, IndexKind, ReductionOptions, Result, Tz, VolasError,
+};
 
 /// A column aggregator over a period's rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,6 +185,26 @@ impl AggSpec {
             columns,
             Some((**source.index()).clone()),
         )
+    }
+
+    /// Build a 0-row aggregated frame matching `source`'s schema on `(tz, index_name)`.
+    pub(crate) fn empty_aggregate_frame_on(
+        &self,
+        source: &DataFrame,
+        tz: &Tz,
+        index_name: Option<&str>,
+    ) -> Result<DataFrame> {
+        let columns = source
+            .names()
+            .iter()
+            .zip(source.columns())
+            .map(|(name, column)| Column::na_of(self.result_dtype(name, column.dtype()), 0))
+            .collect::<Result<Vec<_>>>()?;
+        let index = Index::new(
+            index_name.map(str::to_owned),
+            IndexKind::Datetime(Vec::new().into(), tz.clone()),
+        )?;
+        DataFrame::new(source.names().to_vec(), columns, Some(index))
     }
 
     /// Column names with assignments other than the built-in OHLCV baseline.

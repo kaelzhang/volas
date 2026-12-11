@@ -738,7 +738,7 @@ mod tests {
     #[test]
     fn exact_integer_min_and_sum_remove_the_original_scalar() {
         let space = workspace();
-        let spill = crate::admission::admit_wide_spill(2, Some(&space), 0, "sliding test").unwrap();
+        let spill = crate::admission::admit_wide_spill(2, &space, 0, "sliding test").unwrap();
         let options = ReductionOptions::default();
         let large = SlidingObservation::Single(Scalar::I64((1 << 54) + 1));
         let next = SlidingObservation::Single(Scalar::I64((1 << 54) + 2));
@@ -765,7 +765,7 @@ mod tests {
     #[test]
     fn pair_admission_raises_only_for_joint_observations_and_rejects_wrong_removal() {
         let space = workspace();
-        let spill = crate::admission::admit_wide_spill(3, Some(&space), 0, "sliding test").unwrap();
+        let spill = crate::admission::admit_wide_spill(3, &space, 0, "sliding test").unwrap();
         let options = ReductionOptions {
             nan_policy: NanPolicy::Raise,
             ..ReductionOptions::default()

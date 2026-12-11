@@ -466,10 +466,17 @@ pub fn f16_bits_to_f64(bits: u16) -> f64 {
 #[inline]
 pub fn exact_into(value: ExactValue, target: ExactTarget) -> crate::Result<ExactConverted> {
     const FLOAT16_MAX_INT: u128 = 65_504;
-    const FLOAT16_MAX_FLOAT: f64 = 65_504.0;
+    // IEEE binary16 max finite is 65504 (odd significand, ULP = 32); round-to-nearest-even
+    // overflows to +/-inf at |x| >= 65504 + 16 = 65520.
+    const FLOAT16_OVERFLOW: f64 = 65_520.0;
+    let integer_bounds = |target: ExactTarget| {
+        target.integer_bounds().ok_or_else(|| {
+            VolasError::UnsupportedDType(format!("unsupported integer target {target:?}"))
+        })
+    };
     match (value, target) {
         (ExactValue::Int(n), ExactTarget::Signed { .. } | ExactTarget::Unsigned { .. }) => {
-            let (min, max) = target.integer_bounds().expect("integer target has bounds");
+            let (min, max) = integer_bounds(target)?;
             if (min..=max).contains(&n) {
                 Ok(ExactConverted::Int(n))
             } else {
@@ -477,6 +484,7 @@ pub fn exact_into(value: ExactValue, target: ExactTarget) -> crate::Result<Exact
             }
         }
         (ExactValue::Float(x), ExactTarget::Signed { .. } | ExactTarget::Unsigned { .. }) => {
+            let (min, max) = integer_bounds(target)?;
             if x.is_nan() {
                 return Err(err_invalid_cast(&x, target));
             }
@@ -492,7 +500,6 @@ pub fn exact_into(value: ExactValue, target: ExactTarget) -> crate::Result<Exact
                 return Err(err_overflow(&x, target));
             }
             let n = x as i128; // -0.0 becomes 0
-            let (min, max) = target.integer_bounds().expect("integer target has bounds");
             if (min..=max).contains(&n) {
                 Ok(ExactConverted::Int(n))
             } else {
@@ -526,11 +533,11 @@ pub fn exact_into(value: ExactValue, target: ExactTarget) -> crate::Result<Exact
             if int_bits(n) > 64 {
                 Err(err_precision_loss(&n, target))
             } else {
-                Ok(ExactConverted::F64(n as f64))
+                Ok(ExactConverted::Int(n))
             }
         }
         (ExactValue::Float(x), ExactTarget::Float16) => {
-            if x.is_finite() && x.abs() > FLOAT16_MAX_FLOAT {
+            if x.is_finite() && x.abs() >= FLOAT16_OVERFLOW {
                 Err(err_overflow(&x, target))
             } else {
                 Ok(ExactConverted::F32(x as f32))

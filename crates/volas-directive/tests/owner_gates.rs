@@ -5,8 +5,8 @@ use std::path::Path;
 mod prod_source;
 
 use prod_source::{
-    check_budget_committed_arithmetic, check_duplicate_policy_or_clock_tables, collect_rs_files,
-    is_test_file, prod_source,
+    check_budget_committed_arithmetic, check_duplicate_policy_or_clock_tables,
+    check_materialization_admission_signatures, collect_rs_files, is_test_file, prod_source,
 };
 use volas_core::{Column, DataFrame};
 use volas_directive::{execute, parse};
@@ -220,4 +220,31 @@ fn budget_accounting_stays_inside_materialization_owner() {
     "#;
     let caught = check_budget_committed_arithmetic("volas-core/src/synthetic.rs", bad);
     assert_eq!(caught.len(), 5, "expected all 5 anti-patterns caught, got: {caught:?}");
+
+    let mut sig_violations = Vec::new();
+    for rel_path in [
+        "volas-core/src/materialization/plan.rs",
+        "volas-core/src/materialization/budget.rs",
+        "volas-core/src/materialization/alloc.rs",
+        "volas-core/src/materialization/mod.rs",
+        "volas-core/src/column/plan.rs",
+    ] {
+        let path = crates_root.join(rel_path);
+        let content = fs::read_to_string(&path).expect("read materialization source");
+        sig_violations.extend(check_materialization_admission_signatures(rel_path, &content));
+    }
+    assert!(
+        sig_violations.is_empty(),
+        "public admission entry points must require &mut BudgetScope instead of &mut MemoryBudget:\n{}",
+        sig_violations.join("\n"),
+    );
+
+    let bad_sig = r#"
+        impl MaterializationPlan {
+            pub fn admit_with_conditional_workspace(self, budget: &mut MemoryBudget, slot: WorkspaceSlot) {}
+            pub fn admit_peak_and_commit(&mut self, budget: &mut super::MemoryBudget) {}
+        }
+    "#;
+    let caught_sig = check_materialization_admission_signatures("volas-core/src/materialization/plan.rs", bad_sig);
+    assert_eq!(caught_sig.len(), 2, "expected both bare-MemoryBudget admission signatures caught, got: {caught_sig:?}");
 }

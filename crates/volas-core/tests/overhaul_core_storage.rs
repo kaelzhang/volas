@@ -7,9 +7,10 @@
 use std::sync::Arc;
 
 use volas_core::{
-    f16_bits_to_f64, frame_shell_bytes, hashtable_bytes, index_storage_bytes, reduce_scalars,
+    f16_bits_to_f64, frame_shell_bytes, hashtable_bytes, index_storage_bytes, reduce_bool_scalars,
+    BoolReduction,
     validate_quantile, CastTarget, Column, DType, DataFrame, DuplicateKeep, Index, IndexKind,
-    MemoryBudget, Reduction, ReductionOptions, Scalar, Series, SliceMode, StrBufferBuilder, Tz,
+    MemoryBudget, Scalar, Series, SliceMode, StrBufferBuilder, Tz,
     Validity, VolasError, BUFFER_OWNER_BYTES, VALIDITY_OWNER_BYTES,
 };
 
@@ -46,10 +47,6 @@ fn strbuf_try_push_admits_doubling_reallocation_peak() {
 
 #[test]
 fn reduction_any_and_all_follow_kleene_three_valued_logic() {
-    let mut budget = MemoryBudget::host_default();
-    let skip = ReductionOptions { skipna: true, ..ReductionOptions::default() };
-    let keep = ReductionOptions { skipna: false, ..ReductionOptions::default() };
-
     let tf_na = Column::bool_with(
         vec![true, false, false],
         Validity::from_valid_iter(3, [true, true, false]).unwrap(),
@@ -67,35 +64,35 @@ fn reduction_any_and_all_follow_kleene_three_valued_logic() {
     .unwrap();
 
     // Kleene OR: true | NA == true even when skipna=false; false | NA == NA when skipna=false
-    assert_eq!(tf_na.reduce(Reduction::Any, None, keep, &mut budget).unwrap(), Scalar::Bool(true));
-    assert_eq!(f_na.reduce(Reduction::Any, None, keep, &mut budget).unwrap(), Scalar::NA(DType::Bool));
-    assert_eq!(f_na.reduce(Reduction::Any, None, skip, &mut budget).unwrap(), Scalar::Bool(false));
+    assert_eq!(tf_na.reduce_bool(BoolReduction::Any, false), Scalar::Bool(true));
+    assert_eq!(f_na.reduce_bool(BoolReduction::Any, false), Scalar::NA(DType::Bool));
+    assert_eq!(f_na.reduce_bool(BoolReduction::Any, true), Scalar::Bool(false));
 
     // Kleene AND: false & NA == false even when skipna=false; true & NA == NA when skipna=false
-    assert_eq!(tf_na.reduce(Reduction::All, None, keep, &mut budget).unwrap(), Scalar::Bool(false));
-    assert_eq!(t_na.reduce(Reduction::All, None, keep, &mut budget).unwrap(), Scalar::NA(DType::Bool));
-    assert_eq!(t_na.reduce(Reduction::All, None, skip, &mut budget).unwrap(), Scalar::Bool(true));
+    assert_eq!(tf_na.reduce_bool(BoolReduction::All, false), Scalar::Bool(false));
+    assert_eq!(t_na.reduce_bool(BoolReduction::All, false), Scalar::NA(DType::Bool));
+    assert_eq!(t_na.reduce_bool(BoolReduction::All, true), Scalar::Bool(true));
 
     // Non-bool dtypes follow Scalar::truth
     let ints = Column::i64(vec![0, 5, 0]);
-    assert_eq!(ints.reduce(Reduction::Any, None, skip, &mut budget).unwrap(), Scalar::Bool(true));
-    assert_eq!(ints.reduce(Reduction::All, None, skip, &mut budget).unwrap(), Scalar::Bool(false));
+    assert_eq!(ints.reduce_bool(BoolReduction::Any, true), Scalar::Bool(true));
+    assert_eq!(ints.reduce_bool(BoolReduction::All, true), Scalar::Bool(false));
 
     // Scalar slice reduction matches Column reduction
     assert_eq!(
-        reduce_scalars(&[Scalar::Bool(false), Scalar::NA(DType::Bool)], Reduction::Any, keep, &mut budget).unwrap(),
+        reduce_bool_scalars(&[Scalar::Bool(false), Scalar::NA(DType::Bool)], BoolReduction::Any, false),
         Scalar::NA(DType::Bool)
     );
     assert_eq!(
-        reduce_scalars(&[Scalar::Bool(true), Scalar::NA(DType::Bool)], Reduction::Any, keep, &mut budget).unwrap(),
+        reduce_bool_scalars(&[Scalar::Bool(true), Scalar::NA(DType::Bool)], BoolReduction::Any, false),
         Scalar::Bool(true)
     );
     assert_eq!(
-        reduce_scalars(&[Scalar::Bool(false), Scalar::NA(DType::Bool)], Reduction::All, keep, &mut budget).unwrap(),
+        reduce_bool_scalars(&[Scalar::Bool(false), Scalar::NA(DType::Bool)], BoolReduction::All, false),
         Scalar::Bool(false)
     );
     assert_eq!(
-        reduce_scalars(&[Scalar::Bool(true), Scalar::NA(DType::Bool)], Reduction::All, keep, &mut budget).unwrap(),
+        reduce_bool_scalars(&[Scalar::Bool(true), Scalar::NA(DType::Bool)], BoolReduction::All, false),
         Scalar::NA(DType::Bool)
     );
 }

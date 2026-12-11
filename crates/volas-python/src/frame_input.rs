@@ -559,7 +559,7 @@ impl ColumnPlan for PyColumnPlan<'_> {
                 ..
             } => ColumnBudget {
                 text: *text,
-                ..ColumnBudget::owned(input.rows(), *peak, *retained, Materializes::Undecided)
+                ..ColumnBudget::owned(input.rows(), *peak, *retained, Materializes::To(input.dtype()))
             },
             Self::Range { len, .. } => {
                 let bytes = (*len as u128).saturating_mul(8);

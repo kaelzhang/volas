@@ -58,7 +58,7 @@ impl PreparedCache {
             budget,
         ) {
             Err(VolasError::Overflow(_) | VolasError::PrecisionLoss(_))
-                if reach.history == History::Window && retained > 0 =>
+                if matches!(reach.history, History::Window | History::Accumulating) && retained > 0 =>
             {
                 retained_cache_in(input, &bound, retained, options, budget)?
             }
@@ -151,8 +151,15 @@ pub(super) fn retained_cache_in(
     let mut scope = budget.scope();
     let sliced =
         df.slice_rows_in_budget(retained, df.height(), SliceMode::ReadOnly, &mut scope)?;
+    let origin = input
+        .origin()
+        .checked_add(retained)
+        .ok_or_else(position_error)?;
     let (values, state, before, _) = crate::exec_resume::execute_for_live_cache_in(
-        crate::operands::Frame::from(&sliced).with_options(options),
+        crate::operands::Frame::from(&sliced)
+            .with_origin(origin)
+            .with_proof(input)
+            .with_options(options),
         node,
         0,
         &mut scope,

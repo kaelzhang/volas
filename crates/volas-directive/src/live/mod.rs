@@ -308,7 +308,7 @@ impl LiveFrame {
         start: usize,
         end: usize,
         updates: Vec<(String, CompactionCheckpoint)>,
-        budget: &mut MemoryBudget,
+        budget: &mut volas_core::BudgetScope<'_>,
     ) -> Result<ContinuedColumns> {
         let new_origin = self.origin + start;
         let new_height = end - start;
@@ -450,8 +450,20 @@ impl LiveFrame {
                                 crate::replay::checkpoint_raw_start(&meta.directive, &cp)?
                                     .map_or(0, |s| (cp.at + 1) - s)
                             };
+                            let mut staged_bytes = crate::exec_resume::history::checkpoint_bytes(&cp);
+                            if !anchors.is_empty() {
+                                staged_bytes = staged_bytes.saturating_add(
+                                    anchors
+                                        .iter()
+                                        .map(crate::exec_resume::history::checkpoint_bytes)
+                                        .sum::<u128>(),
+                                );
+                            }
                             record.checkpoint_raw_rows = raw_rows;
                             record.checkpoint = Some(CheckpointRef::admit_owned(cp, 0, budget)?);
+                            if staged_bytes > 0 {
+                                budget.charge_persistent(1, staged_bytes, "staged slice checkpoints")?;
+                            }
                             if !anchors.is_empty() {
                                 volas_core::reserve_row_storage(1, "staged slice anchors", |n| {
                                     staged_anchors.try_reserve(n)

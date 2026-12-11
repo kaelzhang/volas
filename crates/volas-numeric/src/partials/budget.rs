@@ -37,6 +37,25 @@ impl Drop for Charge<'_> {
     }
 }
 
+/// Borrowed or shared handle to a request's [`SpillBudget`].
+#[derive(Clone, Debug)]
+pub(crate) enum BudgetRef<'a> {
+    Borrowed(&'a SpillBudget),
+    Shared(std::sync::Arc<SpillBudget>),
+}
+
+impl std::ops::Deref for BudgetRef<'_> {
+    type Target = SpillBudget;
+
+    #[inline]
+    fn deref(&self) -> &SpillBudget {
+        match self {
+            Self::Borrowed(budget) => budget,
+            Self::Shared(budget) => budget,
+        }
+    }
+}
+
 /// The request or allocator could not supply expansion storage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpillExhausted;

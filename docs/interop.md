@@ -118,7 +118,8 @@ Every column export that can state a zone states **UTC**:
 
 | export | a datetime column becomes |
 |---|---|
-| `to_pandas()` (all backends) | `datetime64[ns, UTC]` |
+| `to_pandas()` (`numpy_nullable` / `numpy`) | `datetime64[ns, UTC]` |
+| `to_pandas(dtype_backend='pyarrow')` | `timestamp[ns, tz=UTC][pyarrow]` |
 | `pa.table(df)` / `pa.array(s)` / `to_arrow()` | `timestamp[ns, tz=UTC]` |
 | `s.to_list()` / `to_dict()` / `items()`, cells, `to_numpy(dtype='object')` | `Timestamp(..., tz='UTC')` (`volas.NA` for a missing cell) |
 | `s.dt.tz` | `'UTC'` (`.dt` fields read the UTC wall clock) |
@@ -391,9 +392,9 @@ assert integer.to_numpy(dtype='object')[1] is NA
 Explicit dtype conversion reads valid values in their native representation and
 checks that the target admits them. A dtype without a missing representation
 requires a representable `na_value`. A fill changes only NA slots. Exporting a
-string column to a numeric or bool target (or from a frame or row to a temporal
-target; `Series.to_numpy` and `exec` parse string columns via NumPy for temporal
-targets), exporting a datetime column to a `timedelta64` target, exporting a
+string column to a numeric, bool, or temporal (`datetime64` / `timedelta64`)
+target (across `DataFrame.to_numpy`, `Series.to_numpy`, row export, and `exec`;
+call `to_datetime` first for datetime text), exporting a datetime column to a `timedelta64` target, exporting a
 float or bool column to a `datetime64` or `timedelta64` target, or passing a
 `str` `na_value` for a numeric or temporal target (or an `int` `na_value` for a
 temporal target) raises `DTypeError` (a `TypeError`).

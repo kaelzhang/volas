@@ -34,9 +34,14 @@ pub enum Reduction {
     Quantile { q: f64, interpolation: QuantileInterpolation },
     Corr,
     Cov { ddof: usize },
-    /// Three-valued Kleene OR reduction (honors [`ReductionOptions::skipna`]).
+}
+
+/// Three-valued Kleene boolean reduction (`Any` / `All`), honoring only `skipna`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoolReduction {
+    /// Three-valued Kleene OR reduction.
     Any,
-    /// Three-valued Kleene AND reduction (honors [`ReductionOptions::skipna`]).
+    /// Three-valued Kleene AND reduction.
     All,
 }
 
@@ -75,6 +80,12 @@ pub enum QuantileInterpolation {
 }
 
 impl Column {
+    /// Apply three-valued Kleene `Any` / `All` reduction over this column's truth values.
+    pub fn reduce_bool(&self, operation: BoolReduction, skipna: bool) -> Scalar {
+        let want_any = matches!(operation, BoolReduction::Any);
+        kleene_truth((0..self.len()).map(|row| self.truth_at(row)), want_any, skipna)
+    }
+
     pub fn reduce(
         &self,
         operation: Reduction,
@@ -86,10 +97,6 @@ impl Column {
         let paired = matches!(operation, Reduction::Corr | Reduction::Cov { .. });
         if paired != other.is_some() {
             return Err(VolasError::Shape("incorrect number of reduction operands".into()));
-        }
-        if matches!(operation, Reduction::Any | Reduction::All) {
-            let want_any = matches!(operation, Reduction::Any);
-            return Ok(kleene_truth((0..self.len()).map(|row| self.truth_at(row)), want_any, options.skipna));
         }
         if let Some(other) = other {
             self.require_same_len(other)?;
@@ -495,7 +502,6 @@ fn result_dtype(source: DType, operation: Reduction) -> DType {
             DType::I64
         }
         Reduction::Sum | Reduction::Prod | Reduction::Min | Reduction::Max => source,
-        Reduction::Any | Reduction::All => DType::Bool,
         _ => DType::F64,
     }
 }
@@ -512,18 +518,18 @@ fn as_f64(value: Scalar) -> Result<f64> {
     })
 }
 
-/// Reduce heterogeneous numeric values using the participating inputs' common dtype,
-/// or apply three-valued Kleene `Any` / `All` reduction over scalar truth values.
-/// For numeric reductions when none participate, use the common numeric dtype of the
-/// skipped inputs, or F64.
+/// Apply three-valued Kleene `Any` / `All` reduction over scalar truth values.
+pub fn reduce_bool_scalars(values: &[Scalar], operation: BoolReduction, skipna: bool) -> Scalar {
+    let want_any = matches!(operation, BoolReduction::Any);
+    kleene_truth(values.iter().map(Scalar::truth), want_any, skipna)
+}
+
+/// Reduce heterogeneous numeric values using the participating inputs' common dtype.
+/// When none participate, use the common numeric dtype of the skipped inputs, or F64.
 pub fn reduce_scalars(values: &[Scalar], reduction: Reduction, options: ReductionOptions, budget: &mut MemoryBudget) -> Result<Scalar> {
     check_operation(reduction)?;
     if matches!(reduction, Reduction::Corr | Reduction::Cov { .. }) {
         return Err(VolasError::Shape("paired reduction requires two operands".into()));
-    }
-    if matches!(reduction, Reduction::Any | Reduction::All) {
-        let want_any = matches!(reduction, Reduction::Any);
-        return Ok(kleene_truth(values.iter().map(Scalar::truth), want_any, options.skipna));
     }
 
     let mut participation = Participation::default();
@@ -727,11 +733,6 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
         if matches!(operation, Reduction::Corr | Reduction::Cov { .. }) {
             return Err(VolasError::Shape("paired reduction requires two operands".into()));
         }
-        if matches!(operation, Reduction::Any | Reduction::All) {
-            return Err(VolasError::Value(
-                "boolean reduction is not a numeric fold".into(),
-            ));
-        }
         let dtype = result_dtype(source_dtype, operation);
         let state = match operation {
             Reduction::Sum if dtype.is_float() => FoldState::Sum(sum()?),
@@ -795,10 +796,6 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
             }
         }
         Ok(())
-    }
-
-    pub fn finish(&self) -> Result<Scalar> {
-        self.finish_in_budget(&MemoryBudget::host_default())
     }
 
     pub fn finish_in_budget(&self, budget: &MemoryBudget) -> Result<Scalar> {
@@ -872,96 +869,48 @@ mod tests_numeric_fold {
     use super::*;
 
     #[test]
-    fn numeric_fold_rejects_boolean_kleene_reductions_without_panicking() {
-        let mut budget = MemoryBudget::host_default();
-        for op in [Reduction::Any, Reduction::All] {
-            let err =
-                match NumericFold::new(DType::Bool, op, ReductionOptions::default(), &mut budget) {
-                    Ok(_) => {
-                        panic!("NumericFold::new must reject {op:?} instead of panicking in finish")
-                    }
-                    Err(err) => err,
-                };
-            assert!(
-                matches!(err, VolasError::Value(_)),
-                "unexpected error for {op:?}: {err:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn reduce_scalars_kleene_any_and_all_match_three_valued_logic() {
-        let mut budget = MemoryBudget::host_default();
-        let skip = ReductionOptions {
-            skipna: true,
-            min_count: 0,
-            nan_policy: NanPolicy::Propagate,
-        };
-        let keep = ReductionOptions {
-            skipna: false,
-            min_count: 0,
-            nan_policy: NanPolicy::Propagate,
-        };
-
+    fn reduce_bool_scalars_kleene_any_and_all_match_three_valued_logic() {
         assert_eq!(
-            reduce_scalars(&[], Reduction::Any, skip, &mut budget).unwrap(),
+            reduce_bool_scalars(&[], BoolReduction::Any, true),
             Scalar::Bool(false)
         );
         assert_eq!(
-            reduce_scalars(&[], Reduction::All, skip, &mut budget).unwrap(),
+            reduce_bool_scalars(&[], BoolReduction::All, true),
             Scalar::Bool(true)
         );
         assert_eq!(
-            reduce_scalars(&[], Reduction::Any, keep, &mut budget).unwrap(),
+            reduce_bool_scalars(&[], BoolReduction::Any, false),
             Scalar::Bool(false)
         );
         assert_eq!(
-            reduce_scalars(&[], Reduction::All, keep, &mut budget).unwrap(),
+            reduce_bool_scalars(&[], BoolReduction::All, false),
             Scalar::Bool(true)
         );
 
         let na = Scalar::NA(DType::Bool);
         assert_eq!(
-            reduce_scalars(
-                &[Scalar::Bool(false), na],
-                Reduction::Any,
-                skip,
-                &mut budget
-            )
-            .unwrap(),
+            reduce_bool_scalars(&[Scalar::Bool(false), na], BoolReduction::Any, true),
             Scalar::Bool(false)
         );
         assert_eq!(
-            reduce_scalars(
-                &[Scalar::Bool(false), na],
-                Reduction::Any,
-                keep,
-                &mut budget
-            )
-            .unwrap(),
+            reduce_bool_scalars(&[Scalar::Bool(false), na], BoolReduction::Any, false),
             na
         );
         assert_eq!(
-            reduce_scalars(&[Scalar::Bool(true), na], Reduction::Any, keep, &mut budget).unwrap(),
+            reduce_bool_scalars(&[Scalar::Bool(true), na], BoolReduction::Any, false),
             Scalar::Bool(true)
         );
 
         assert_eq!(
-            reduce_scalars(&[Scalar::Bool(true), na], Reduction::All, skip, &mut budget).unwrap(),
+            reduce_bool_scalars(&[Scalar::Bool(true), na], BoolReduction::All, true),
             Scalar::Bool(true)
         );
         assert_eq!(
-            reduce_scalars(&[Scalar::Bool(true), na], Reduction::All, keep, &mut budget).unwrap(),
+            reduce_bool_scalars(&[Scalar::Bool(true), na], BoolReduction::All, false),
             na
         );
         assert_eq!(
-            reduce_scalars(
-                &[Scalar::Bool(false), na],
-                Reduction::All,
-                keep,
-                &mut budget
-            )
-            .unwrap(),
+            reduce_bool_scalars(&[Scalar::Bool(false), na], BoolReduction::All, false),
             Scalar::Bool(false)
         );
     }

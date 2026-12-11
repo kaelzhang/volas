@@ -116,19 +116,25 @@ impl FramedPoints {
     pub fn try_transform(
         &mut self,
         widths: Vec<usize>,
+        workspace: Option<AdmittedWorkspace>,
         mut write: impl FnMut(usize, &[f64], &mut StateWordWriter<'_>) -> volas_core::Result<bool>,
     ) -> volas_core::Result<()> {
         let planned_words = widths.iter().copied().fold(0usize, usize::saturating_add);
-        let resident = (self.rows.capacity() + widths.capacity()) as u128 * size_of::<usize>() as u128;
-        let workspace = self.workspace.with_resident(resident);
-        let mut next = Self::try_with_plan(self.rows.len(), planned_words, Some(workspace))?;
+        let resident = self.allocated_bytes()
+            + widths.capacity() as u128 * size_of::<usize>() as u128;
+        let base = workspace.unwrap_or_else(|| self.workspace.clone());
+        let mut next = Self::try_with_plan(
+            self.rows.len(),
+            planned_words,
+            Some(base.with_resident(resident)),
+        )?;
         for ((end, state), width) in self.iter().zip(widths) {
             if width == 0 { continue; }
             if next.words.try_write(width, |words| write(end, state, words))? {
                 next.rows.push(end);
             }
         }
-        next.workspace = self.workspace.clone();
+        next.workspace = base;
         *self = next;
         Ok(())
     }
@@ -145,5 +151,46 @@ impl FramedPoints {
         let states = self.words.finish_in(&workspace.with_resident(rows))?;
         debug_assert_eq!(self.rows.len(), states.len());
         Ok(FramedBatch { rows: self.rows, states, word_bytes: retained })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_transform_counts_existing_arena_bytes_against_budget() {
+        let count = 64usize;
+        let width = 1024usize;
+        let single_bytes = FramedPoints::metadata_bytes(count) + (count * width) as u128 * 8;
+        // Cap fits one arena plus chunk overhead and widths, but NOT two concurrent arenas.
+        let cap = single_bytes + single_bytes / 2 + 131072;
+        let mut plan = MaterializationPlan::new("points transform test", count);
+        let slot = plan.push_workspace(0, cap);
+        let mut budget = MemoryBudget::with_cap(Some(cap as u64 + 131072));
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope).unwrap();
+        let workspace = admitted.workspace(slot).unwrap();
+        admitted.finish();
+        scope.commit();
+
+        let mut points = FramedPoints::try_with_plan(count, count * width, Some(workspace)).unwrap();
+        let payload = vec![1.0; width];
+        for row in 0..count {
+            points.push(row, &payload).unwrap();
+        }
+        assert!(
+            points.allocated_bytes() * 2 > cap,
+            "test setup must have 2 * allocated_bytes > cap"
+        );
+        let widths = vec![width; count];
+        let err = points.try_transform(widths, None, |_, state, words| {
+            words.extend_from_slice(state)?;
+            Ok(true)
+        });
+        assert!(
+            matches!(err, Err(volas_core::VolasError::Memory(_))),
+            "expected Memory error when old and new arenas together exceed cap, got {err:?}"
+        );
     }
 }

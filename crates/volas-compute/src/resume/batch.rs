@@ -593,7 +593,7 @@ fn admitted_generic_ma(
         }),
         2 => {
             let spill = crate::admission::sum_recovery_budget(
-                data, period, Some(workspace), resident + output_bytes,
+                data, period, workspace, resident + output_bytes,
             )?;
             raw::wma_finite_in(data, period, &spill).map_err(|_| {
                 VolasError::Memory("weighted moving average recovery exceeds request capacity".into())

@@ -603,10 +603,26 @@ impl Column {
             (0..v.len()).map(|i| val.is_valid(i) && !v.get(i).trim().is_empty()),
         )?;
         let bad = |i: usize, target: &str| {
-            VolasError::Value(format!(
+            VolasError::InvalidCastValue(format!(
                 "cannot convert string {:?} to {target} (astype)",
                 v.get(i)
             ))
+        };
+        let overflow = |i: usize, target: &str| {
+            VolasError::Overflow(format!(
+                "string {:?} is out of the {target} range (astype)",
+                v.get(i)
+            ))
+        };
+        let parse_int_err = |i: usize, target: &str, err: std::num::ParseIntError| {
+            if matches!(
+                err.kind(),
+                std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow
+            ) {
+                overflow(i, target)
+            } else {
+                bad(i, target)
+            }
         };
         let validity = Validity::from_valid_iter(v.len(), parse_me.iter().copied())?;
         match to {
@@ -617,7 +633,7 @@ impl Column {
                         let text = v.get(i).trim();
                         let value = text.parse::<f64>().map_err(|_| bad(i, "float64"))?;
                         if value.is_infinite() && !explicit_infinity(text) {
-                            return Err(bad(i, "float64"));
+                            return Err(overflow(i, "float64"));
                         }
                         *slot = value;
                     }
@@ -631,7 +647,7 @@ impl Column {
                         let text = v.get(i).trim();
                         let value = text.parse::<f32>().map_err(|_| bad(i, "float32"))?;
                         if value.is_infinite() && !explicit_infinity(text) {
-                            return Err(bad(i, "float32"));
+                            return Err(overflow(i, "float32"));
                         }
                         *slot = value;
                     }
@@ -644,7 +660,11 @@ impl Column {
                 let mut out = crate::repeat_rows(0i32, v.len(), "cast values")?;
                 for (i, slot) in out.iter_mut().enumerate() {
                     if parse_me[i] {
-                        *slot = v.get(i).trim().parse::<i32>().map_err(|_| bad(i, "int32"))?;
+                        *slot = v
+                            .get(i)
+                            .trim()
+                            .parse::<i32>()
+                            .map_err(|err| parse_int_err(i, "int32", err))?;
                     }
                 }
                 Ok(Column::i32_masked(out, validity))
@@ -653,7 +673,11 @@ impl Column {
                 let mut out = crate::repeat_rows(0i64, v.len(), "cast values")?;
                 for (i, slot) in out.iter_mut().enumerate() {
                     if parse_me[i] {
-                        *slot = v.get(i).trim().parse::<i64>().map_err(|_| bad(i, "int64"))?;
+                        *slot = v
+                            .get(i)
+                            .trim()
+                            .parse::<i64>()
+                            .map_err(|err| parse_int_err(i, "int64", err))?;
                     }
                 }
                 Ok(Column::i64_masked(out, validity))

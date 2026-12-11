@@ -1,7 +1,7 @@
 use volas_core::{
     grow_vec_with_base, reserve_row_storage, BufferKind, Column, DType, DataFrame, IndexKind,
-    Lifetime, LosslessCast, MaterializationPlan, MemoryBudget, PlanSlot, Result, SharingMode,
-    SliceMode, Tz, VolasError,
+    Lifetime, LosslessCast, MaterializationPlan, MemoryBudget, PlanSlot, Result, SharingMode, Tz,
+    VolasError,
 };
 
 use crate::fold_input::{single_row_slice, FoldLayout};
@@ -105,6 +105,13 @@ impl FormingBar {
             if !op.supports(dtype) {
                 return Err(VolasError::DType(format!(
                     "cumulators: cannot {} the {dtype} column {name:?}",
+                    op.name()
+                )));
+            }
+            let expected = op.result_dtype(dtype);
+            if expected != dtype {
+                return Err(VolasError::DType(format!(
+                    "cumulators: {} column {name:?} requires {expected}, got {dtype}",
                     op.name()
                 )));
             }
@@ -269,7 +276,9 @@ impl FormingBar {
         }
         if fine.height() == 0 {
             let schema_src = self.bars().or(self.empty_raw_seed()).unwrap_or(fine);
-            let empty = schema_src.slice_rows_in_budget(0, 0, SliceMode::ReadOnly, budget)?;
+            let empty =
+                self.spec
+                    .empty_aggregate_frame_on(schema_src, target_tz, target_index_name)?;
             return Ok((empty, false));
         }
 
@@ -348,6 +357,64 @@ impl FormingBar {
         scope.commit();
         *self = staged;
         Ok((combined, replaces_forming))
+    }
+
+    /// Like [`fold_batch_checked`](Self::fold_batch_checked), passing the folded
+    /// coarse rows `(rows, replaces_forming)` to `publish` before dropping them.
+    ///
+    /// Only genuinely transient coarse batch rows (and rolled-over intermediate
+    /// periods) are released by lifetime when `publish` finishes; this forming
+    /// bar's retained state and `publish`'s own persistent charges stay committed
+    /// on `budget`. On any error, `self` and `budget` are unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fold_batch_into<T, E>(
+        &mut self,
+        target: &mut T,
+        fine: &DataFrame,
+        target_tz: &Tz,
+        target_index_name: Option<&str>,
+        budget: &mut MemoryBudget,
+        mut check_i64: impl FnMut(&T, &str, i64) -> Result<()>,
+        publish: impl FnOnce(&mut T, &DataFrame, bool, &mut MemoryBudget) -> std::result::Result<(), E>,
+        mut map_err: impl FnMut(VolasError) -> E,
+    ) -> std::result::Result<(), E> {
+        let mut outer = budget.scope();
+        let mut staged = self.clone();
+        let mut stage_scope = outer.scope();
+        let (rows, replaces_forming) = staged
+            .fold_batch_checked(
+                fine,
+                target_tz,
+                target_index_name,
+                &mut stage_scope,
+                |name, value| check_i64(target, name, value),
+            )
+            .map_err(&mut map_err)?;
+        if rows.height() == 0 {
+            drop(rows);
+            drop(stage_scope);
+            outer.commit();
+            return Ok(());
+        }
+        if rows.height() == 1 {
+            stage_scope.commit();
+            publish(target, &rows, replaces_forming, &mut outer)?;
+            drop(rows);
+            *self = staged;
+            outer.commit();
+            return Ok(());
+        }
+        stage_scope.mark_transient();
+        publish(target, &rows, replaces_forming, &mut stage_scope)?;
+        drop(rows);
+        stage_scope.commit();
+        let open_rows = staged.bars().map_or(0, DataFrame::height);
+        outer
+            .charge_persistent(open_rows, staged.retained_bytes(), "forming bar state")
+            .map_err(&mut map_err)?;
+        *self = staged;
+        outer.commit();
+        Ok(())
     }
 
     fn fold_bar_on_grid(
@@ -450,8 +517,7 @@ impl FormingBar {
         for (name, display) in frame.names().iter().zip(frame.columns()) {
             let op = self.spec.agg_for(name).as_combine_op();
             let dtype = held
-                .column(name)
-                .ok()
+                .and_then(|h| h.column(name).ok())
                 .map(Column::dtype)
                 .filter(|&dtype| op.supports(dtype) && op.result_dtype(dtype) == display.dtype())
                 .unwrap_or(display.dtype());

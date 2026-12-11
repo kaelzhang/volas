@@ -192,19 +192,20 @@ impl Rolling {
         let bar = |j| {
             sample(j).values.map(|value| value.unwrap_or(f64::NAN))
         };
+        let ws = workspace.expect("rolling workspace");
         let value = match rolling {
-            Rolling::Chaikin(period) => raw::cmf_step_at(|j| { let [a, b, c, d, ..] = bar(j); [a, b, c, d] }, period, row, current, candidate, workspace, resident)?,
+            Rolling::Chaikin(period) => raw::cmf_step_at(|j| { let [a, b, c, d, ..] = bar(j); [a, b, c, d] }, period, row, current, candidate, ws, resident)?,
             Rolling::VolumeRatio(period) => raw::vr_step_at(|j| {
                 let [close, volume, ..] = bar(j);
                 [close, volume]
-            }, period, row, current, candidate, workspace.expect("multi-input workspace"), resident)?,
+            }, period, row, current, candidate, ws, resident)?,
             Rolling::Coppock { period, lags } => raw::coppock_step_at(|j| bar(j)[0],
                 period, lags, row, current, candidate, workspace, resident)?,
-            Rolling::Kst => raw::kst_step_at::<false>(|j| bar(j)[0], row, current, candidate, workspace, resident)?,
+            Rolling::Kst => raw::kst_step_at::<false>(|j| bar(j)[0], row, current, candidate, ws, resident)?,
             Rolling::MoneyFlow(period) => raw::mfi_step_at(|j| {
                 let [a, b, c, d, ..] = bar(j);
                 [a, b, c, d]
-            }, period, row, current, candidate, workspace.expect("multi-input workspace"), resident)?,
+            }, period, row, current, candidate, ws, resident)?,
             Rolling::AccelerationBand { period, upper } => raw::accbands_step_at(period, upper, row, |j| {
                 let [high, low, ..] = bar(j);
                 [high, low]
@@ -217,7 +218,7 @@ impl Rolling {
                 let [high, low, volume, ..] = bar(j);
                 let [prior_high, prior_low, ..] = bar(j - 1);
                 [high, low, prior_high, prior_low, volume]
-            }, current, candidate),
+            }, current, candidate, ws, resident)?,
             Rolling::UltimateOscillator(periods) => raw::ultosc_step_at(periods, row + 1, |j| {
                 let [high, low, close, prior, ..] = bar(j - 1);
                 [high, low, close, prior]
@@ -225,7 +226,7 @@ impl Rolling {
             Rolling::WilliamsVariableAccumulationDistribution(period) => raw::wvad_step_at(period, row, |j| {
                 let [open, high, low, close, volume, ..] = bar(j);
                 [open, high, low, close, volume]
-            }, current, candidate),
+            }, current, candidate, ws, resident)?,
             Rolling::Beta(period) => {
                 let first = if clock == Clock::Positions {
                     first_matching(row + 1 - next.len, row, |j| newest.row - sample(j).row == row - j)
@@ -246,7 +247,7 @@ impl Rolling {
                     let retained = (row - previous.len).saturating_sub(first);
                     let lo = j.saturating_sub(absolute - boundary).max(retained);
                     (first_matching(lo, j, |t| position(t) >= boundary), rebuild)
-                })
+                }, ws, resident)?
             }
         };
         if next.len != spec.period { return Ok(None); }

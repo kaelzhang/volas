@@ -911,3 +911,59 @@ fn checkpoint_batch_rejects_inconsistent_records() {
         "failed batches released their proofs"
     );
 }
+
+#[test]
+fn replay_raw_pass_saturates_keep_when_end_below_resume_reach() {
+    let df = DataFrame::new(
+        vec!["close".into()],
+        vec![Column::f64(vec![1.0, 2.0, 3.0, 4.0])],
+        None,
+    )
+    .unwrap();
+    let live = LiveFrame::new(df.clone()).unwrap();
+    let node = crate::bind_frame(&crate::parse("ema:5@(ma:10@close)").unwrap(), &|n| {
+        df.has_column(n)
+    })
+    .unwrap();
+    let raw_cp = checkpoint_in(Frame::from(&live), &node, None, 1, true)
+        .unwrap()
+        .unwrap();
+    let tail = retained(&live, 1);
+    let res = replay_raw_in(
+        Frame::from(&tail),
+        &node,
+        &raw_cp,
+        3,
+        Some(2),
+    );
+    assert!(res.is_ok(), "replay_raw_in must not underflow when origin + end < resume: {res:?}");
+}
+
+#[test]
+fn replay_anchored_prefix_includes_periodic_anchor_when_at_equals_last_row() {
+    let node = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|n| n == "close").unwrap();
+    let spacing = AnchorSchedule::new(&node).spacing;
+    let last_row = spacing;
+    let df = DataFrame::new(
+        vec!["close".into()],
+        vec![Column::f64((1..=last_row + 1).map(|i| i as f64).collect())],
+        None,
+    )
+    .unwrap();
+    let live = LiveFrame::new(df).unwrap();
+    let (_, anchors) = replay_anchored_prefix(
+        Frame::from(&live),
+        &node,
+        0,
+        last_row,
+        last_row,
+        &mut MemoryBudget::host_default(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        anchors.iter().map(|cp| cp.at).collect::<Vec<_>>(),
+        vec![spacing - 1],
+        "periodic anchor at spacing - 1 must not be dropped when at == last_row"
+    );
+}

@@ -43,16 +43,12 @@ pub(crate) enum ExportFamily {
 
 /// Single owner of dtype-level explicit export admission before any row is read.
 /// Refuses incompatible `(source dtype, target family)` pairs with `VolasError::DType`.
-pub(crate) fn check_export(
-    dtype: DType,
-    target: ExportFamily,
-    frame: bool,
-) -> volas_core::Result<()> {
+pub(crate) fn check_export(dtype: DType, target: ExportFamily) -> volas_core::Result<()> {
     match (dtype, target) {
         (DType::Utf8, ExportFamily::Float | ExportFamily::Integer | ExportFamily::Bool) => {
             Err(VolasError::DType("cannot export str values to non-text dtype".into()))
         }
-        (DType::Utf8, ExportFamily::Instant | ExportFamily::Duration) if frame => {
+        (DType::Utf8, ExportFamily::Instant | ExportFamily::Duration) => {
             Err(VolasError::DType("cannot export str values to temporal dtype".into()))
         }
         (DType::F32 | DType::F64, ExportFamily::Instant | ExportFamily::Duration) => {
@@ -90,13 +86,27 @@ pub(crate) enum ExportTarget {
     Fixed,
 }
 
+/// Unwrap a subarray descriptor (`(shape,)base`) to its scalar element
+/// descriptor (`.base`), matching `__array__` (`numpy_export::array_dtype`).
+/// Non-subarray descriptors (including plain and structured void) are returned as is.
+pub(crate) fn element_dtype<'py>(
+    dtype: &Bound<'py, PyArrayDescr>,
+) -> PyResult<Bound<'py, PyArrayDescr>> {
+    if dtype.has_subarray() {
+        Ok(dtype.as_any().getattr("base")?.cast_into::<PyArrayDescr>()?)
+    } else {
+        Ok(dtype.clone())
+    }
+}
+
 impl ExportTarget {
-    pub(crate) fn of(dt: &Bound<'_, PyArrayDescr>) -> Self {
-        match NumpyKind::of_dtype(dt) {
+    pub(crate) fn of(dt: &Bound<'_, PyArrayDescr>) -> PyResult<Self> {
+        let elem = element_dtype(dt)?;
+        Ok(match NumpyKind::of_dtype(&elem) {
             NumpyKind::Float | NumpyKind::Complex => ExportTarget::Float,
             NumpyKind::Instant | NumpyKind::Duration => ExportTarget::Temporal,
             NumpyKind::Object => ExportTarget::Object,
-            NumpyKind::FixedText | NumpyKind::Bytes if dt.itemsize() == 0 => {
+            NumpyKind::FixedText | NumpyKind::Bytes if elem.itemsize() == 0 => {
                 ExportTarget::UnsizedText
             }
             NumpyKind::Signed
@@ -107,7 +117,7 @@ impl ExportTarget {
             | NumpyKind::Bytes
             | NumpyKind::Void
             | NumpyKind::Other => ExportTarget::Fixed,
-        }
+        })
     }
 
     /// Whether the target has no representation for a missing value.
@@ -240,9 +250,10 @@ pub(crate) fn float_value(col: &Column, row: usize) -> f64 {
     }
 }
 
-pub(crate) fn exact_target(dtype: &Bound<'_, PyArrayDescr>) -> Option<ExactTarget> {
-    let itemsize = dtype.itemsize();
-    match NumpyKind::of_dtype(dtype) {
+pub(crate) fn exact_target(dtype: &Bound<'_, PyArrayDescr>) -> PyResult<Option<ExactTarget>> {
+    let elem = element_dtype(dtype)?;
+    let itemsize = elem.itemsize();
+    Ok(match NumpyKind::of_dtype(&elem) {
         NumpyKind::Signed => Some(ExactTarget::Signed { bits: (itemsize * 8) as u16 }),
         NumpyKind::Unsigned => Some(ExactTarget::Unsigned { bits: (itemsize * 8) as u16 }),
         NumpyKind::Float => Some(float_target_from_bytes(itemsize)),
@@ -256,7 +267,7 @@ pub(crate) fn exact_target(dtype: &Bound<'_, PyArrayDescr>) -> Option<ExactTarge
         | NumpyKind::Void
         | NumpyKind::Object
         | NumpyKind::Other => None,
-    }
+    })
 }
 
 fn float_target_from_bytes(bytes: usize) -> ExactTarget {
@@ -268,8 +279,9 @@ fn float_target_from_bytes(bytes: usize) -> ExactTarget {
     }
 }
 
-fn export_family(requested: &Bound<'_, PyArrayDescr>) -> ExportFamily {
-    match NumpyKind::of_dtype(requested) {
+fn export_family(requested: &Bound<'_, PyArrayDescr>) -> PyResult<ExportFamily> {
+    let elem = element_dtype(requested)?;
+    Ok(match NumpyKind::of_dtype(&elem) {
         NumpyKind::Float | NumpyKind::Complex => ExportFamily::Float,
         NumpyKind::Signed | NumpyKind::Unsigned => ExportFamily::Integer,
         NumpyKind::Bool => ExportFamily::Bool,
@@ -279,7 +291,7 @@ fn export_family(requested: &Bound<'_, PyArrayDescr>) -> ExportFamily {
         NumpyKind::FixedText | NumpyKind::VarText | NumpyKind::Bytes | NumpyKind::Void | NumpyKind::Other => {
             ExportFamily::Text
         }
-    }
+    })
 }
 
 /// Delegate dtype-level export admission to [`check_export`],
@@ -287,13 +299,12 @@ fn export_family(requested: &Bound<'_, PyArrayDescr>) -> ExportFamily {
 pub(crate) fn admit_dtypes<'a>(
     requested: &Bound<'_, PyArrayDescr>,
     dtypes: impl IntoIterator<Item = (DType, Option<&'a str>)>,
-    frame: bool,
     refuse_text: impl FnOnce(Option<&'a str>) -> String,
 ) -> PyResult<()> {
-    let family = export_family(requested);
+    let family = export_family(requested)?;
     let mut first_err: Option<VolasError> = None;
     for (dtype, name) in dtypes {
-        if let Err(err) = check_export(dtype, family, frame) {
+        if let Err(err) = check_export(dtype, family) {
             if dtype == DType::Utf8 {
                 return Err(pyerr(err.with_message(refuse_text(name))));
             }
@@ -348,7 +359,10 @@ pub(crate) fn check_float(
             Ok(())
         }
         ColumnView::Bool(..) => Ok(()),
-        ColumnView::Str(..) => unreachable!("text was refused before numeric admission"),
+        ColumnView::Str(..) => Err(crate::pyerr(
+            VolasError::DType("cannot export str values to non-text dtype".into())
+                .with_optional_column(column_name),
+        )),
     }
 }
 
@@ -409,10 +423,11 @@ pub(crate) fn admit_values(
     requested: &Bound<'_, PyArrayDescr>,
     column_name: Option<&str>,
 ) -> PyResult<()> {
-    let kind = NumpyKind::of_dtype(requested);
+    let elem = element_dtype(requested)?;
+    let kind = NumpyKind::of_dtype(&elem);
     match kind {
         NumpyKind::Float | NumpyKind::Complex => {
-            let target = exact_target(requested).expect("float/complex target has an ExactTarget");
+            let target = exact_target(&elem)?.expect("float/complex target has an ExactTarget");
             check_float(col, 0..col.len(), target, column_name)
         }
         NumpyKind::Bool => match col.view() {
@@ -439,12 +454,17 @@ pub(crate) fn admit_values(
                 }
                 Ok(())
             }
-            ColumnView::Datetime(..) | ColumnView::Str(..) => {
-                unreachable!("incompatible dtype was refused by admit_dtypes")
-            }
+            ColumnView::Datetime(..) => Err(crate::pyerr(
+                VolasError::DType("cannot convert datetime to bool".into())
+                    .with_optional_column(column_name),
+            )),
+            ColumnView::Str(..) => Err(crate::pyerr(
+                VolasError::DType("cannot export str values to non-text dtype".into())
+                    .with_optional_column(column_name),
+            )),
         },
         NumpyKind::Signed | NumpyKind::Unsigned => {
-            let target = exact_target(requested).expect("integer target has an ExactTarget");
+            let target = exact_target(&elem)?.expect("integer target has an ExactTarget");
             for row in (0..col.len()).filter(|&row| col.is_valid(row)) {
                 let value = match col.view() {
                     ColumnView::Datetime(values, _) | ColumnView::I64(values, _) => {
@@ -454,7 +474,12 @@ pub(crate) fn admit_values(
                     ColumnView::Bool(values, _) => ExactValue::Int(i128::from(values[row])),
                     ColumnView::F64(values, _) => ExactValue::Float(values[row]),
                     ColumnView::F32(values, _) => ExactValue::Float(f64::from(values[row])),
-                    ColumnView::Str(..) => unreachable!("incompatible dtype was refused by admit_dtypes"),
+                    ColumnView::Str(..) => {
+                        return Err(crate::pyerr(
+                            VolasError::DType("cannot export str values to non-text dtype".into())
+                                .with_optional_column(column_name),
+                        ));
+                    }
                 };
                 exact_into(value, target).map_err(|err| crate::pyerr(err.with_optional_column(column_name)))?;
             }

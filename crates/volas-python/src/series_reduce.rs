@@ -354,7 +354,7 @@ impl PySeries {
     pub(crate) fn any(
         &self, py: Python<'_>, axis: Axis, out: Option<&Bound<'_, PyAny>>, keepdims: bool, skipna: bool,
     ) -> PyResult<Py<PyAny>> {
-        self.reduce_bool(py, "any", Reduction::Any, &axis, NumpyArgs { dtype: None, out, keepdims }, skipna)
+        self.reduce_bool(py, "any", volas_core::BoolReduction::Any, &axis, NumpyArgs { dtype: None, out, keepdims }, skipna)
     }
 
     /// Return whether all participating values are true.
@@ -362,7 +362,7 @@ impl PySeries {
     pub(crate) fn all(
         &self, py: Python<'_>, axis: Axis, out: Option<&Bound<'_, PyAny>>, keepdims: bool, skipna: bool,
     ) -> PyResult<Py<PyAny>> {
-        self.reduce_bool(py, "all", Reduction::All, &axis, NumpyArgs { dtype: None, out, keepdims }, skipna)
+        self.reduce_bool(py, "all", volas_core::BoolReduction::All, &axis, NumpyArgs { dtype: None, out, keepdims }, skipna)
     }
 
     /// Count valid cells, including floating-point NaN.
@@ -391,7 +391,7 @@ impl PySeries {
         &self,
         py: Python<'_>,
         op: &'static str,
-        reduction: Reduction,
+        reduction: volas_core::BoolReduction,
         axis: &Axis,
         args: NumpyArgs<'_, '_>,
         skipna: bool,
@@ -399,14 +399,7 @@ impl PySeries {
         series_args(op, axis, args)?;
         let col = self.inner.data();
         col.require_numeric().map_err(pyerr)?;
-        let options = ReductionOptions {
-            skipna,
-            min_count: 0,
-            nan_policy: volas_core::NanPolicy::Propagate,
-        };
-        let result = py.detach(|| {
-            col.reduce(reduction, None, options, &mut MemoryBudget::host_default())
-        }).map_err(pyerr)?;
+        let result = py.detach(|| col.reduce_bool(reduction, skipna));
         scalar_to_numpy(py, result)
     }
 }

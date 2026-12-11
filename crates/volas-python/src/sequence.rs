@@ -367,13 +367,15 @@ fn budgeted_strings<'py, T, I: Iterator<Item = Bound<'py, PyAny>>>(
     for item in items() {
         bytes = bytes.saturating_add(utf8.count(item.cast::<PyString>()?)? as u128);
     }
-    budget.check_transient(capacity, bytes.saturating_add(temporary), role).map_err(crate::pyerr)?;
-    budget.charge_persistent(capacity, bytes, role).map_err(crate::pyerr)?;
+    let mut scope = budget.scope();
+    scope.check_transient(capacity, bytes.saturating_add(temporary), role).map_err(crate::pyerr)?;
+    scope.charge_persistent(capacity, bytes, role).map_err(crate::pyerr)?;
     let mut out = Vec::new();
     volas_core::reserve_row_storage(capacity, role, |n| out.try_reserve_exact(n)).map_err(crate::pyerr)?;
     for item in items() {
         out.push(convert(code_point_copy(item.cast::<PyString>()?, role)?));
     }
+    scope.commit();
     Ok(out)
 }
 
@@ -612,12 +614,15 @@ pub(crate) fn numpy_str_column(array: &Bound<'_, numpy::PyUntypedArray>, planned
     let rows = array.len();
     admit_cells(Some(rows), LIST_SLOT, "NumPy values")?;
     let sentinel = array.dtype().getattr_opt("na_object")?;
+    let sentinel_is_nan = sentinel.as_ref().is_some_and(crate::array_like::is_float_nan);
     let raw = ndarray_method(array.as_any(), "tolist", &[], None)?;
     let list = expect_list(&raw, "tolist()")?;
     if list.len() != rows {
         return Err(crate::errors::val_err("NumPy string values changed length during conversion"));
     }
-    let present = |cell: &Bound<'_, PyAny>| !sentinel.as_ref().is_some_and(|na| cell.is(na));
+    let present = |cell: &Bound<'_, PyAny>| {
+        !crate::array_like::matches_na_sentinel(cell, sentinel.as_ref(), sentinel_is_nan)
+    };
     let mut data_bytes = 0u128;
     let mut missing = false;
     let mut utf8 = Utf8Counter::default();
@@ -706,4 +711,26 @@ pub(crate) fn dict_items<'py>(
     dict: &Bound<'py, PyDict>,
 ) -> impl ExactSizeIterator<Item = PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)>> + 'py {
     dict.items().into_iter().map(|entry| entry.extract())
+}
+
+#[cfg(test)]
+mod budgeted_strings_tests {
+    use super::*;
+
+    #[test]
+    fn lone_surrogate_copy_failure_rolls_back_budgeted_strings_charge() {
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let list = py.eval(c"['ok', '\\ud800']", None, None).unwrap();
+            let mut budget = volas_core::MemoryBudget::with_cap(Some(1024 * 1024));
+            let before = budget.committed();
+            let res = string_items_in_budget(&list, &mut budget, 0, "test strings", |s| s);
+            assert!(res.is_err(), "lone surrogate must fail string copy");
+            assert_eq!(
+                budget.committed(),
+                before,
+                "failed budgeted_strings must not leak persistent bytes into budget",
+            );
+        });
+    }
 }

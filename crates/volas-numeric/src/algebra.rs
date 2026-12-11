@@ -33,9 +33,6 @@ pub fn doubled_minus_midpoint_with<const BOUNDED: bool>(value: f64, a: f64, b: f
 #[cold]
 #[inline(never)]
 fn doubled_minus_midpoint_wide(value: f64, a: f64, b: f64) -> f64 {
-    if !value.is_finite() || !a.is_finite() || !b.is_finite() {
-        return f64::NAN;
-    }
     let mut sum = WideSum::default();
     sum.add(Wide::new(value, 1));
     sum.add(Wide::of(-a));

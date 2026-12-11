@@ -180,6 +180,10 @@ impl LiveFrame {
                 self.prepare_cached_suffix_in(at, budget)?,
             ))
         }).transpose()?;
+        let has_values = values.is_some();
+        if let Some(col) = values {
+            self.frame.replace_column_at(pos, col)?;
+        }
         if promoting {
             self.frame.bump_schema_identity();
             self.discard_raw_lead_column(name);
@@ -190,11 +194,8 @@ impl LiveFrame {
         if let Some(lead) = next_lead {
             self.lead = lead;
         }
-        if let Some(col) = values {
-            self.frame.replace_column_at(pos, col)?;
-            if computed.is_none() {
-                self.remove_computed_role(pos);
-            }
+        if has_values && computed.is_none() {
+            self.remove_computed_role(pos);
         }
         if let (Some(at), Some((source, anchors))) = (from, changed) {
             self.source = source;
@@ -516,7 +517,9 @@ impl LiveFrame {
     }
 
     pub(super) fn invalidate_cached_suffix(&mut self, at: usize, cause: &'static str) {
-        self.stale_by = cause;
+        if cause == STALE_BY_WRITE || !self.is_stale_by_write() || !self.has_stale_computed() {
+            self.stale_by = cause;
+        }
         let row = at.saturating_sub(self.origin);
         let mut removed_raw = 0;
         for meta in self.computed.values_mut() {

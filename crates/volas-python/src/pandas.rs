@@ -768,10 +768,11 @@ impl ColumnPlan for PandasColumnPlan<'_> {
                 let cells = cells.cast::<numpy::PyArray1<Py<PyAny>>>()?;
                 let py = self.obj.py();
                 let sentinel = self.dtype.getattr_opt("na_value")?;
+                let sentinel_is_nan = sentinel.as_ref().is_some_and(crate::array_like::is_float_nan);
                 let read = || (0..contract.rows()).map_while(|i| {
                     cells.get_owned([i]).map(|cell| {
                         let cell = cell.into_bound(py);
-                        if sentinel.as_ref().is_some_and(|na| cell.is(na)) { py.None().into_bound(py) } else { cell }
+                        if crate::array_like::matches_na_sentinel(&cell, sentinel.as_ref(), sentinel_is_nan) { py.None().into_bound(py) } else { cell }
                     })
                 });
                 crate::sequence::declared_column(read, contract.rows(), DType::Utf8, planned)
@@ -814,11 +815,11 @@ fn gather_slots(rows: usize) -> u128 {
 fn gather(
     categories: Column, positions: &[Option<usize>], slots: u128, mut budget: MemoryBudget,
 ) -> PyResult<Column> {
-    budget.charge_persistent(categories.len(), categories.storage_bytes(), "gather source").map_err(pyerr)?;
-    budget.charge_persistent(positions.len(), slots, "gather positions").map_err(pyerr)?;
+    let mut scope = budget.scope();
+    scope.charge_persistent(categories.len(), categories.storage_bytes(), "gather source").map_err(pyerr)?;
+    scope.charge_persistent(positions.len(), slots, "gather positions").map_err(pyerr)?;
     let kind = categories.optional_gather_kind(positions.iter().copied());
     let (plan, slot) = MaterializationPlan::single("column values", positions.len(), kind);
-    let mut scope = budget.scope();
     let mut admitted = plan.admit(&mut scope).map_err(pyerr)?;
     let result = categories.optional_gather_admitted(positions.iter().copied(), kind, &mut admitted, slot).map_err(pyerr)?;
     admitted.finish();
@@ -879,12 +880,9 @@ fn nullable_from_list(
         DType::I64 | DType::F64 | DType::Bool | DType::Utf8 | DType::Datetime => dtype,
     };
     let sentinel = if dtype == DType::Utf8 { obj.getattr("dtype")?.getattr_opt("na_value")? } else { None };
+    let sentinel_is_nan = sentinel.as_ref().is_some_and(crate::array_like::is_float_nan);
     let cells = || list.iter().enumerate().map(|(i, cell)| {
-        if mask.is_some_and(|mask| mask[i]) || sentinel.as_ref().is_some_and(|na| cell.is(na)) {
-            obj.py().None().into_bound(obj.py())
-        } else {
-            cell
-        }
+        if mask.is_some_and(|mask| mask[i]) || crate::array_like::matches_na_sentinel(&cell, sentinel.as_ref(), sentinel_is_nan) { obj.py().None().into_bound(obj.py()) } else { cell }
     });
     let col = crate::sequence::declared_column(cells, list.len(), read_as, Some(contract))?;
     if read_as == dtype {

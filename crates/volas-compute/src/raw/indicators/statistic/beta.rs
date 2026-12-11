@@ -7,6 +7,25 @@ use volas_numeric::exact::{deviation, Anchors, Csum};
 use volas_numeric::quotient::{centered_quotient_ratio, Quotient};
 use volas_numeric::wide::Wide;
 
+/// Batch computation with terminal-state publication on sparse observed positions.
+pub(crate) fn beta_selected_pass<S: crate::pass::StateSink>(
+    x: &[f64],
+    y: &[f64],
+    period: usize,
+    origin: usize,
+    positions: &[usize],
+    states: &mut S,
+) -> Vec<f64> {
+    let Some(n) = (x.len() == y.len() && x.len() == positions.len()).then_some(x.len()) else {
+        return Vec::new();
+    };
+    let reach = positions.last().copied().unwrap_or(0);
+    if period == 0 || period >= n || origin.checked_add(reach).is_none() {
+        return states.output(n, f64::NAN).unwrap_or_default();
+    }
+    beta_careful_with(x, y, period, origin, Some(positions), states)
+}
+
 /// Batch computation with terminal-state publication.
 pub fn beta_pass<S: crate::pass::StateSink>(
     x: &[f64],
@@ -153,6 +172,19 @@ fn beta_careful(
     origin: usize,
     states: &mut impl crate::pass::StateSink,
 ) -> Vec<f64> {
+    beta_careful_with(x, y, period, origin, None, states)
+}
+
+#[cold]
+#[inline(never)]
+fn beta_careful_with(
+    x: &[f64],
+    y: &[f64],
+    period: usize,
+    origin: usize,
+    positions: Option<&[usize]>,
+    states: &mut impl crate::pass::StateSink,
+) -> Vec<f64> {
     let n = x.len();
     let n_ret = n - 1;
     let p = period as f64;
@@ -160,9 +192,10 @@ fn beta_careful(
     let Some(mut out) = states.output(n, f64::NAN) else {
         return Vec::new();
     };
-    let workspace = states.workspace();
     let live = crate::pass::output_resident(states, &out);
-    let spill = match crate::admission::admit_wide_spill(period, workspace.as_ref(), live, "beta recovery") {
+    let spill = match crate::admission::require_workspace(states.workspace(), "beta recovery")
+        .and_then(|ws| crate::admission::admit_wide_spill(period, &ws, live, "beta recovery"))
+    {
         Ok(spill) => spill,
         Err(err) => {
             states.allocation_failed(err);
@@ -192,7 +225,16 @@ fn beta_careful(
         buf.push(y_peak);
     });
     for j in 0..n_ret {
-        let anchor = anchors.step();
+        let anchor = match positions {
+            Some(pos) => {
+                if j == 0 {
+                    (origin + pos[0]).is_multiple_of(period)
+                } else {
+                    (origin + pos[j - 1]) / period != (origin + pos[j]) / period
+                }
+            }
+            None => anchors.step(),
+        };
         if anchor {
             k = beta_returns::<true>(x, y, j);
             y_peak = 0.0;
@@ -378,9 +420,14 @@ fn beta_settle(
     bar: impl Fn(usize) -> [f64; 2],
     j: usize,
     period: usize,
-) -> f64 {
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+    resident: u128,
+) -> volas_core::Result<f64> {
     let peak = beta_y_peak_at(|i| bar(i)[1], k.1, j, period);
-    beta_of_sums(s, k, period as f64, peak).unwrap_or_else(|| beta_recover_at(bar, j, period))
+    match beta_of_sums(s, k, period as f64, peak) {
+        Some(value) => Ok(value),
+        None => beta_recover_at(bar, j, period, workspace, resident),
+    }
 }
 
 fn beta_y_peak_at(y: impl Fn(usize) -> f64, ky: f64, j: usize, period: usize) -> f64 {
@@ -405,11 +452,16 @@ fn wide_return(prices @ [prev, current]: [f64; 2]) -> Quotient {
 
 #[cold]
 #[inline(never)]
-fn beta_recover_at(bar: impl Fn(usize) -> [f64; 2], j: usize, period: usize) -> f64 {
+fn beta_recover_at(
+    bar: impl Fn(usize) -> [f64; 2],
+    j: usize,
+    period: usize,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+    resident: u128,
+) -> volas_core::Result<f64> {
     #[cfg(all(test, volas_test_work))]
     volas_numeric::exact::work::count_work(period);
-    let spill = crate::admission::admit_wide_spill(period, None, 0, "beta quotient recovery")
-        .expect("beta quotient recovery budget");
+    let spill = crate::admission::admit_wide_spill(period, workspace, resident, "beta quotient recovery")?;
     let rows = j + 1 - period..=j;
     centered_quotient_ratio(
         rows.map(|i| {
@@ -419,14 +471,15 @@ fn beta_recover_at(bar: impl Fn(usize) -> [f64; 2], j: usize, period: usize) -> 
         }),
         Some(&spill),
     )
-    .expect("beta quotient recovery within budget")
+    .map_err(|_| volas_core::VolasError::Memory("cannot reserve beta quotient recovery".into()))
 }
 
 volas_numeric::fma_dispatch! {
 /// One row of [`beta`] over return `j`, resumed from `slide` (add, read, drop).
+#[allow(clippy::too_many_arguments)]
 fn beta_row(slide: &mut Slide<4>, y_peak: &mut f64, bar: impl Fn(usize) -> [f64; 2], period: usize, j: usize,
-    anchor: (usize, bool),
-) -> f64 {
+    anchor: (usize, bool), workspace: &volas_core::materialization::AdmittedWorkspace, resident: u128,
+) -> volas_core::Result<f64> {
     let (anchor_row, rebuild) = anchor;
     let returns = |t| {
         let [x0, y0] = bar(t);
@@ -455,9 +508,11 @@ fn beta_row(slide: &mut Slide<4>, y_peak: &mut f64, bar: impl Fn(usize) -> [f64;
         (terms, valid)
     });
     match window {
-        Window::Partial | Window::Bad => f64::NAN,
-        Window::Sums(s) => beta_of_sums(&s, k, period as f64, *y_peak)
-            .unwrap_or_else(|| beta_settle(&s, k, bar, j, period)),
+        Window::Partial | Window::Bad => Ok(f64::NAN),
+        Window::Sums(s) => match beta_of_sums(&s, k, period as f64, *y_peak) {
+            Some(value) => Ok(value),
+            None => beta_settle(&s, k, bar, j, period, workspace, resident),
+        },
     }
 }
 }
@@ -473,6 +528,7 @@ pub fn beta_state_admits(period: usize, state: &[f64]) -> bool {
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn beta_step_at(
     period: usize,
     row: usize,
@@ -481,32 +537,38 @@ pub(crate) fn beta_step_at(
     state: &[f64],
     next: &mut [f64],
     anchor: impl FnOnce(usize, usize) -> (usize, bool),
-) -> Option<f64> {
-    let (&peak, words) = state.split_last()?;
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+    resident: u128,
+) -> volas_core::Result<Option<f64>> {
+    let Some((&peak, words)) = state.split_last() else { return Ok(None); };
     if peak.is_nan() || peak < 0.0 {
-        return None;
+        return Ok(None);
     }
-    let slide = Slide::<4>::from_state_for(Order::AddReadDrop, period, words)?;
+    let Some(slide) = Slide::<4>::from_state_for(Order::AddReadDrop, period, words) else {
+        return Ok(None);
+    };
     if row == 0 {
         next.copy_from_slice(state);
-        return Some(f64::NAN);
+        return Ok(Some(f64::NAN));
     }
     let (words, tail) = next.split_at_mut(Slide::<4>::STATE);
     if row == first {
         // A physical gap ends the preceding run of adjacent prices.
         Slide::<4>::at(row).write_state(words);
         tail[0] = 0.0;
-        return Some(f64::NAN);
+        return Ok(Some(f64::NAN));
     }
     let j = row - first - 1;
     let bar = |t| bar(first + t);
-    let mut slide = slide.counting(Order::AddReadDrop, period, j, |t| {
+    let Some(mut slide) = slide.counting(Order::AddReadDrop, period, j, |t| {
         bar(t).into_iter().chain(bar(t + 1)).all(f64::is_finite)
-    })?;
+    }) else {
+        return Ok(None);
+    };
     let mut y_peak = peak;
     let shift = anchor(j, slide.pos());
-    let out = beta_row(&mut slide, &mut y_peak, bar, period, j, shift);
+    let out = beta_row(&mut slide, &mut y_peak, bar, period, j, shift, workspace, resident)?;
     slide.write_state(words);
     tail[0] = y_peak;
-    Some(out)
+    Ok(Some(out))
 }

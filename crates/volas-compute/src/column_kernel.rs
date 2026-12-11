@@ -128,9 +128,30 @@ pub(crate) fn run<T>(
     budget: &mut MemoryBudget,
     calculate: impl FnOnce(&ObservationPlan, &AdmittedWorkspace, &mut AdmittedPlan, PlanSlot) -> Result<T>,
 ) -> Result<T> {
+    run_with_validation(inputs, origin, clock, options, output_count, true, budget, calculate)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_with_validation<T>(
+    inputs: &[&Column],
+    origin: usize,
+    clock: KernelClock,
+    options: IndicatorOptions,
+    output_count: usize,
+    validate_rows: bool,
+    budget: &mut MemoryBudget,
+    calculate: impl FnOnce(&ObservationPlan, &AdmittedWorkspace, &mut AdmittedPlan, PlanSlot) -> Result<T>,
+) -> Result<T> {
     let len = inputs.first().map_or(0, |input| input.len());
     let range = 0..len;
-    validate_inputs_at(inputs, &range, origin, clock, options.nan_policy)?;
+    if validate_rows {
+        validate_inputs_at(inputs, &range, origin, clock, options.nan_policy)?;
+    } else {
+        validate_inputs_at(inputs, &(0..0), origin, clock, volas_core::NanPolicy::Propagate)?;
+        if origin.checked_add(len).is_none() {
+            return Err(VolasError::Value("indicator range overflows".into()));
+        }
+    }
     admit(len, output_count, ObservationPlan::scratch_bytes(len), budget, |workspace, admitted, first| {
         let observations = ObservationPlan::classify(range, workspace, |row| classify_row(inputs, row, options.nan_policy))?;
         let workspace = workspace.with_resident(observations.allocated_bytes());

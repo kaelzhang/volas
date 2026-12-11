@@ -12,10 +12,11 @@ fn encode_words(codec: &IndicatorCodec, state: &crate::IndicatorState) -> Vec<f6
 fn workspace(cap: u64) -> AdmittedWorkspace {
     let mut plan = MaterializationPlan::new("kernel recovery", 1);
     let slot = plan.push_workspace(0, 0);
-    let (admitted, workspace) = plan.admit_with_conditional_workspace(
-        &mut MemoryBudget::with_cap(Some(cap)), slot,
-    ).unwrap();
+    let mut budget = MemoryBudget::with_cap(Some(cap));
+    let mut scope = budget.scope();
+    let (admitted, workspace) = plan.admit_with_conditional_workspace(&mut scope, slot).unwrap();
     admitted.finish();
+    scope.commit();
     workspace
 }
 
@@ -964,7 +965,7 @@ fn wma_pass_infinite_input_admits_output_against_workspace() {
         ),
         "wma_pass infinite-input path must admit output against workspace"
     );
-    let expected = raw::wma_pass(&data, 2, 0, &mut ());
+    let expected = ValueSink::run(Some(workspace(1 << 20)), |sink| Ok(raw::wma_pass(&data, 2, 0, sink))).unwrap();
     let got = ValueSink::run(Some(workspace(line)), |sink| Ok(raw::wma_pass(&data, 2, 0, sink))).unwrap();
     check_bits(&got, &expected);
 }

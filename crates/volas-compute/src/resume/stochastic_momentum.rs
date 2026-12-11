@@ -140,7 +140,7 @@ impl Momentum {
             .map_or(cursor.history_start, |row| row + 1);
         let range = cursor.history_start..end;
         for (i, stage) in activity.stages.iter_mut().enumerate() {
-            *stage = Stage::read(
+            *stage = Stage::read_extended(
                 codec,
                 &words.array::<{ Stage::WORDS }>(i * Stage::WORDS),
                 &range,

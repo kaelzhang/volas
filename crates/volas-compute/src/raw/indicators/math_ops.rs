@@ -19,7 +19,7 @@ pub(crate) fn sum_without_recovery(data: &[f64], period: usize, reserved: Vec<f6
 
 /// Rolling sum of internal arithmetic terms that may carry leading warm-up NaNs:
 /// skips the leading NaNs on the fast path while preserving generated infinities
-/// on the window-local careful fallback, matching [`sum_internal_row`] bit for bit.
+/// on the window-local careful fallback, matching [`try_sum_row_with_terms`] bit for bit.
 pub(crate) fn sum_internal(
     data: &[f64], period: usize, origin: usize,
     workspace: Option<&volas_core::materialization::AdmittedWorkspace>, live: u128,
@@ -137,21 +137,6 @@ fn sum_slide(data: &[f64], period: usize, origin: usize, states: &mut impl State
 /// The length of [`sum`]'s resumable state: the [`Slide`](crate::guard::Slide) of the
 /// total.
 pub(crate) const SUM_STATE: usize = crate::guard::Slide::<1>::STATE;
-
-/// Step of the internal-term SUM, with its unchanged slide state.
-pub(crate) fn sum_internal_row(period: usize, row: usize, term: impl Fn(usize) -> f64, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    try_sum_row_in(period, row, term, state, next, None, 0).ok().flatten()
-}
-
-pub(super) fn try_sum_row_in(
-    period: usize, row: usize, term: impl Fn(usize) -> f64, state: &[f64], next: &mut [f64],
-    workspace: Option<&volas_core::materialization::AdmittedWorkspace>, resident: u128,
-) -> volas_core::Result<Option<f64>> {
-    let scratch = std::cell::OnceCell::new();
-    try_sum_row_with_terms(period, row, |j| Ok(term(j)), state, next, || {
-        crate::admission::lazy_sum_recovery(&scratch, period, workspace, resident)
-    })
-}
 
 /// A sum step whose producing term and exact re-sum can share one spill ledger.
 pub(super) fn try_sum_row_with_terms<'a>(
@@ -288,7 +273,8 @@ mod tests {
         // (1e35, 1e20, 1.3) whose running Csum loses exactness and re-sums inside
         // the fast loop, plus a non-finite window that falls back to sum_nonfinite.
         let clean = [f64::NAN, 1e35, 1e20, 1.3, -1e35, 2.0];
-        let got = sum_internal(&clean, 3, 0, None, 0).unwrap();
+        let ws = crate::raw::codec_test_support::workspace();
+        let got = sum_internal(&clean, 3, 0, Some(&ws), 0).unwrap();
         assert!(got[..3].iter().all(|x| x.is_nan()));
         assert_eq!(got[3], 1e35 + 1e20 + 1.3);
         assert_eq!(got[4], 1e20 + 1.3 - 1e35);
@@ -296,15 +282,15 @@ mod tests {
         // Three scales entering and leaving a 2-row window: exact re-sum recovers
         // exactness once the spike leaves without leaving the fast loop.
         let spike = [f64::NAN, 1e35, 1e20, 1.3, 2.5];
-        let got_spike = sum_internal(&spike, 2, 0, None, 0).unwrap();
+        let got_spike = sum_internal(&spike, 2, 0, Some(&ws), 0).unwrap();
         assert!(got_spike[..2].iter().all(|x| x.is_nan()));
         assert_eq!(got_spike[2], 1e35 + 1e20);
         assert_eq!(got_spike[3], 1e20 + 1.3);
         assert_eq!(got_spike[4], 3.8);
-        assert!(sum_internal(&clean, 0, 0, None, 0).unwrap().iter().all(|x| x.is_nan()));
-        assert!(sum_internal(&clean, 6, 0, None, 0).unwrap().iter().all(|x| x.is_nan()));
+        assert!(sum_internal(&clean, 0, 0, Some(&ws), 0).unwrap().iter().all(|x| x.is_nan()));
+        assert!(sum_internal(&clean, 6, 0, Some(&ws), 0).unwrap().iter().all(|x| x.is_nan()));
         let with_inf = [f64::NAN, 1.0, f64::INFINITY, 2.0, 3.0];
-        let got_inf = sum_internal(&with_inf, 2, 0, None, 0).unwrap();
+        let got_inf = sum_internal(&with_inf, 2, 0, Some(&ws), 0).unwrap();
         assert!(got_inf[..2].iter().all(|x| x.is_nan()));
         assert_eq!(got_inf[2], f64::INFINITY);
         assert_eq!(got_inf[3], f64::INFINITY);

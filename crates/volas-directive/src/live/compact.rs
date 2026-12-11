@@ -9,23 +9,51 @@ impl LiveFrame {
     /// Seal any recursive cached column whose history started before this frame's
     /// retained rows and that carries a terminal state without an explicit checkpoint.
     pub fn checkpoint_carried_states(&mut self) -> Result<()> {
+        let staged = self.stage_carried_checkpoints()?;
+        self.commit_carried_checkpoints(staged);
+        Ok(())
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(super) fn stage_carried_checkpoints(
+        &self,
+    ) -> Result<Vec<(String, std::result::Result<CheckpointRef, Option<VolasError>>, bool)>> {
         let origin = self.origin;
         let held = origin.saturating_sub(self.lead_rows());
-        let targets: Vec<String> = self
-            .computed
-            .iter()
-            .filter(|(name, meta)| {
-                meta.reach.history.recursive()
-                    && meta.since < held
-                    && self.computed_checkpoint(name.as_ref()).is_none()
-            })
-            .map(|(name, _)| name.as_ref().to_owned())
-            .collect();
-        for name in targets {
-            let cp = crate::exec_resume::history::checkpoint_cached(self, &name)?;
-            self.set_computed_checkpoint(&name, cp.ok_or(None))?;
+        let mut staged = Vec::new();
+        for (name, meta) in &self.computed {
+            if !(meta.reach.history.recursive()
+                && meta.since < held
+                && self.computed_checkpoint(name.as_ref()).is_none())
+            {
+                continue;
+            }
+            let cp = crate::exec_resume::history::checkpoint_cached(self, name.as_ref())?;
+            let is_raw = cp.as_ref().is_some_and(super::Checkpoint::has_raw_rows);
+            let record = match cp {
+                Some(point) => {
+                    self.validate_checkpoint(meta, &point)?;
+                    Ok(point.try_into()?)
+                }
+                None => Err(None),
+            };
+            staged.push((name.as_ref().to_owned(), record, is_raw));
         }
-        Ok(())
+        Ok(staged)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(super) fn commit_carried_checkpoints(
+        &mut self,
+        staged: Vec<(String, std::result::Result<CheckpointRef, Option<VolasError>>, bool)>,
+    ) {
+        let lead_start = self.lead.as_ref().map(|lead| self.origin - lead.len());
+        for (name, checkpoint, is_raw) in staged {
+            if let Some(meta) = self.computed.get_mut(name.as_str()) {
+                let was_raw = meta.record_checkpoint(checkpoint, lead_start);
+                self.adjust_raw_checkpoints(was_raw, is_raw);
+            }
+        }
     }
 
     /// Compact the head of this frame down to the last `keep` rows, moving every
@@ -62,10 +90,10 @@ impl LiveFrame {
 
         let held = origin.saturating_sub(self.lead_rows());
         let earliest = held.max(head.saturating_sub(super::ANCHOR_SPACING));
-        let (updates, staged_anchors) = budget.transient(|staging| -> Result<_> {
-            let mut updates: Vec<(String, CompactionCheckpoint)> = Vec::new();
-            let mut staged_anchors: Vec<(String, Vec<super::Checkpoint>)> = Vec::new();
-            for (name_arc, meta) in &self.computed {
+        let mut scope = budget.scope();
+        let mut updates: Vec<(String, CompactionCheckpoint)> = Vec::new();
+        let mut staged_anchors: Vec<(String, Vec<super::Checkpoint>)> = Vec::new();
+        for (name_arc, meta) in &self.computed {
                 if !meta.reach.history.recursive() || meta.since >= head {
                     continue;
                 }
@@ -120,10 +148,10 @@ impl LiveFrame {
                     name,
                     checkpoint_at,
                     head,
-                    staging,
+                    &mut scope,
                 ) {
                     Ok(None) if checkpoint_at != at => {
-                        crate::replay::stage_checkpoint_for_retention_in(self, name, at, head, staging)
+                        crate::replay::stage_checkpoint_for_retention_in(self, name, at, head, &mut scope)
                     }
                     result => result,
                 };
@@ -136,7 +164,7 @@ impl LiveFrame {
                     Ok(None) => match self.computed_history_lost(name) {
                         Some(why) => (Err(Some(why.clone())), Vec::new()),
                         None => {
-                            let probe = staging.transient(|probe_scope| {
+                            let probe = scope.transient(|probe_scope| {
                                 crate::exec::execute_in(
                                     &self.frame,
                                     &meta.directive,
@@ -175,17 +203,14 @@ impl LiveFrame {
                     staged_anchors.push((name.to_owned(), kept_anchors));
                 }
                 if staged_bytes > 0 {
-                    staging.charge_persistent(1, staged_bytes, "compaction staged checkpoints")?;
+                    scope.charge_persistent(1, staged_bytes, "compaction staged checkpoints")?;
                 }
                 volas_core::reserve_row_storage(1, "compaction checkpoints", |n| {
                     updates.try_reserve(n)
                 })?;
                 updates.push((name.to_owned(), CompactionCheckpoint::Set(checkpoint)));
             }
-            Ok((updates, staged_anchors))
-        })?;
 
-        let mut scope = budget.scope();
         let (mut next_computed, _) =
             self.prepare_continued_columns(start, height, updates, &mut scope)?;
         for (name, anchors) in staged_anchors {

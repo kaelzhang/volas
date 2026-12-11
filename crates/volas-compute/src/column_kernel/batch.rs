@@ -8,7 +8,7 @@ use volas_core::{AdmittedPlan, Clock, Column, IndicatorOptions, MemoryBudget, Pl
 
 use crate::missing::{KernelClock, KernelRow, ObservationPlan, ObservationRows, validate_inputs_at};
 
-use super::{admit, contiguous_input, contiguous_input_bytes, output, run};
+use super::{admit, contiguous_input, contiguous_input_bytes, output};
 use crate::missing::is_dense_float;
 
 pub(crate) enum Layout<'a> {
@@ -137,7 +137,8 @@ pub(crate) fn evaluate_with_layout<const N: usize, T: Lines>(
             })
         });
     }
-    run(&inputs, origin, clock, options, T::COUNT, budget, |plan, workspace, admitted, first| {
+    let positional_support = support.is_some() && options.window_clock == Clock::Positions;
+    super::run_with_validation(&inputs, origin, clock, options, T::COUNT, !positional_support, budget, |plan, workspace, admitted, first| {
         let layout = if options.window_clock == Clock::Positions {
             Layout::Positions(0..len)
         } else {
@@ -147,7 +148,6 @@ pub(crate) fn evaluate_with_layout<const N: usize, T: Lines>(
             }
         };
         let count = layout.len();
-        let positional_support = support.is_some() && options.window_clock == Clock::Positions;
         let class = |input: &Column, row| crate::missing::classify_row(&[input], row, options.nan_policy);
         let mut live = 0;
         let mut values: [Cow<'_, [f64]>; N] = std::array::from_fn(|_| Cow::Borrowed(&[] as &[f64]));
@@ -204,6 +204,38 @@ pub(crate) fn evaluate_with_layout<const N: usize, T: Lines>(
                     classes.push((gaps, nans));
                 }
                 live += classes.capacity() as u128 * size_of::<(usize, usize)>() as u128;
+            }
+        }
+        if positional_support {
+            let integers = inputs.iter().any(|input| input.dtype() == volas_core::DType::I64);
+            if options.nan_policy == volas_core::NanPolicy::Raise || integers {
+                let ranges_by_slot = support.expect("positional support");
+                let mut checked = [0usize; 16];
+                for i in lookback..count {
+                    if !operand_classes.is_empty() {
+                        let has_gap = ranges_by_slot.iter().enumerate().any(|(slot, ranges)| {
+                            ranges.iter().any(|&(nearest, farthest)| {
+                                operand_classes[i - nearest + 1][slot].0 != operand_classes[i - farthest][slot].0
+                            })
+                        });
+                        if has_gap { continue; }
+                    }
+                    let mut range_idx = 0usize;
+                    for (slot, ranges) in ranges_by_slot.iter().enumerate() {
+                        for &(nearest, farthest) in *ranges {
+                            let lo = i - farthest;
+                            let hi = i - nearest;
+                            let start = if range_idx < checked.len() { lo.max(checked[range_idx]) } else { lo };
+                            for j in start..=hi {
+                                crate::missing::validate_row_at(&[inputs[slot]], j, origin + j, options.nan_policy)?;
+                            }
+                            if range_idx < checked.len() {
+                                checked[range_idx] = hi + 1;
+                            }
+                            range_idx += 1;
+                        }
+                    }
+                }
             }
         }
         workspace.check(count, live + count as u128 * T::COUNT as u128 * size_of::<f64>() as u128)?;

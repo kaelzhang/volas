@@ -28,10 +28,9 @@ pub(crate) fn rolling_dispersion_projected(
         return Vec::new();
     };
     let live = crate::pass::output_resident(states, &out);
-    let workspace = states.workspace();
-    let spill = match crate::admission::admit_wide_spill(
-        period, workspace.as_ref(), live, "dispersion recovery",
-    ) {
+    let spill = match crate::admission::require_workspace(states.workspace(), "dispersion recovery")
+        .and_then(|ws| crate::admission::admit_wide_spill(period, &ws, live, "dispersion recovery"))
+    {
         Ok(budget) => budget,
         Err(error) => {
             states.allocation_failed(error);
@@ -168,9 +167,10 @@ fn rolling_mean_std_careful<const FLAT: bool>(
     let n = data.len();
     let p = period as f64;
     let denom = (period - ddof) as f64;
-    let workspace = states.workspace();
     let live = states.resident_bytes();
-    let spill = match crate::admission::admit_wide_spill(period, workspace.as_ref(), live, "dispersion recovery") {
+    let spill = match crate::admission::require_workspace(states.workspace(), "dispersion recovery")
+        .and_then(|ws| crate::admission::admit_wide_spill(period, &ws, live, "dispersion recovery"))
+    {
         Ok(spill) => spill,
         Err(err) => {
             states.allocation_failed(err);

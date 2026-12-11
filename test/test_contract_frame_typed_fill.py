@@ -49,7 +49,7 @@ def test_series_where_checks_only_selected_bool_replacements():
     keep = DataFrame({"b": [True, False]})["b"]
     result = series.where(keep, other)
     assert result.dtype == "bool" and result.to_list() == [False, True]
-    with pytest.raises(TypeError):
+    with pytest.raises(volas.errors.InvalidCastValueError):
         series.where(~keep, other)
     assert series.dtype == "bool" and series.to_list() == [False, False]
 

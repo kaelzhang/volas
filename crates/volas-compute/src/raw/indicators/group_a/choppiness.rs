@@ -44,6 +44,7 @@ pub(crate) fn chop_with_workspace(
         *total = std::hint::select_unpredictable(recover, f64::INFINITY, ratio);
     }
     if volas_core::missing::any_nonfinite(ready) {
+        let workspace = workspace.ok_or_else(|| volas_core::VolasError::Memory("cannot reserve choppiness recovery".into()))?;
         chop_finish_wide([high, low, close], &tr, [&hh, &ll], n, denom, ready, workspace, live)?;
     } else {
         for ratio in ready {
@@ -58,7 +59,7 @@ pub(crate) fn chop_with_workspace(
 #[allow(clippy::too_many_arguments)]
 fn chop_finish_wide(
     [high, low, close]: [&[f64]; 3], tr: &[f64], [hh, ll]: [&[f64]; 2], n: usize, denom: f64,
-    ratios: &mut [f64], workspace: Option<&AdmittedWorkspace>, live: u128,
+    ratios: &mut [f64], workspace: &AdmittedWorkspace, live: u128,
 ) -> volas_core::Result<()> {
     let memory = |_| volas_core::VolasError::Memory("cannot reserve choppiness recovery".into());
     let width = n.max(1);

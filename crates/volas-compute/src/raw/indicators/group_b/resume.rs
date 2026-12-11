@@ -107,6 +107,7 @@ pub(super) fn wvad_wide(
     if h <= l {
         return Ok(0.0);
     }
+    let workspace = workspace.ok_or_else(|| volas_core::VolasError::Memory("cannot reserve wvad quotient recovery".into()))?;
     let spill = crate::admission::admit_wide_spill(1, workspace, live, "wvad quotient recovery")?;
     let memory = |_| volas_core::VolasError::Memory("cannot reserve wvad quotient recovery".into());
     let mut term = volas_numeric::quotient::QuotientSum::default();
@@ -277,12 +278,12 @@ volas_numeric::fma_dispatch! {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn relative_vigor_row[const BOUNDED: bool]::[BOUNDED](
     open: &[f64], high: &[f64], low: &[f64], close: &[f64], n: usize, signal: bool,
-    row: usize, state: &[f64], next: &mut [f64],
-) -> Option<f64> {
-    if !crate::missing::same_len(&[open, high, low, close]) { return None; }
+    row: usize, state: &[f64], next: &mut [f64], workspace: Option<&AdmittedWorkspace>, live: u128,
+) -> volas_core::Result<Option<f64>> {
+    if !crate::missing::same_len(&[open, high, low, close]) { return Ok(None); }
     const S: usize = SMA_STATE;
     if row >= close.len() || state.len() != rvi_state_len(signal) || next.len() != state.len() {
-        return None;
+        return Ok(None);
     }
     let difference = |a: f64, b: f64| if BOUNDED { a - b } else { missing::term(&[a, b], a - b) };
     let co = |j: usize| difference(close[j], open[j]);
@@ -290,12 +291,12 @@ pub(super) fn relative_vigor_row[const BOUNDED: bool]::[BOUNDED](
     let mut staged = [0.0; 2 * S];
     let (n_num, rest) = staged.split_at_mut(S);
     let n_den = rest;
-    let num = kernels::sma_step(n, row, |j| swma4_at(co, j), &state[..S], n_num)?;
-    let den = kernels::sma_step(n, row, |j| swma4_at(hl, j), &state[S..2 * S], n_den)?;
+    let Some(num) = kernels::sma_step(n, row, |j| swma4_at(co, j), &state[..S], n_num) else { return Ok(None); };
+    let Some(den) = kernels::sma_step(n, row, |j| swma4_at(hl, j), &state[S..2 * S], n_den) else { return Ok(None); };
     next[..2 * S].copy_from_slice(&staged);
-    let rvi = super::rvi::rvi_ratio([num, den], [open, high, low, close], n, row);
+    let rvi = super::rvi::rvi_ratio([num, den], [open, high, low, close], n, row, workspace, live)?;
     if !signal {
-        return Some(rvi);
+        return Ok(Some(rvi));
     }
     // the RVI at row j: `ring` holds rows `row-3 .. row-1`, oldest first
     let ring = &state[2 * S..];
@@ -304,10 +305,10 @@ pub(super) fn relative_vigor_row[const BOUNDED: bool]::[BOUNDED](
     let value = if value.is_finite() || row < n.saturating_add(5) {
         value
     } else {
-        super::rvi::rvi_signal_wide(swma4_rows(at, row), [open, high, low, close], n, row)
+        super::rvi::rvi_signal_wide(swma4_rows(at, row), [open, high, low, close], n, row, workspace, live)?
     };
     ring_push(ring, rvi, &mut next[2 * S..]);
-    Some(value)
+    Ok(Some(value))
 }
 }
 
@@ -317,8 +318,14 @@ pub(crate) fn wvad_step_at(
     bar: impl Fn(usize) -> [f64; 5],
     state: &[f64],
     next: &mut [f64],
-) -> Option<f64> {
-    super::super::math_ops::sum_internal_row(period, row, |j| wvad_term_at(bar(j), None, 0).expect("wvad quotient recovery"), state, next)
+    workspace: &AdmittedWorkspace,
+    resident: u128,
+) -> volas_core::Result<Option<f64>> {
+    let scratch = std::cell::OnceCell::new();
+    let budget = || crate::admission::lazy_sum_recovery(&scratch, period, workspace, resident);
+    super::super::math_ops::try_sum_row_with_terms(
+        period, row, |j| wvad_term_at(bar(j), Some(workspace), resident), state, next, budget,
+    )
 }
 
 pub const VR_STATE_WORDS: usize = 3 * SMA_STATE;
@@ -383,7 +390,7 @@ pub(crate) fn vr_step_at(
         return Ok(Some(volas_numeric::algebra::ratio_product(num, den, 100.0)));
     }
     let memory = |_| volas_core::VolasError::Memory("cannot reserve volume ratio recovery".into());
-    let (mut rings, _) = admit_wide_rings::<2>(n, Some(workspace), resident, "volume ratio recovery")?;
+    let (mut rings, _) = admit_wide_rings::<2>(n, workspace, resident, "volume ratio recovery")?;
     let value = super::read_ratio(&mut rings, row, 100.0, |i| {
         let [up, down, flat] = bar(i);
         let half = Wide::new(flat, -1);

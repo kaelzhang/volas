@@ -884,12 +884,17 @@ impl Validity {
     /// Combined validity of two equal-length columns: present only where **both**
     /// are present — the missing-value rule for a binary op (`x ∘ NA = NA`).
     pub fn and(&self, other: &Validity) -> Result<Validity> {
+        if let (Some(a), Some(b)) = (self.covered_len(), other.covered_len()) {
+            if a != b {
+                return Err(VolasError::Shape(format!(
+                    "validity length mismatch: {a} vs {b}"
+                )));
+            }
+        }
         if !self.has_nulls() { return Ok(other.clone()); }
         if !other.has_nulls() { return Ok(self.clone()); }
         if let (ValidityStorage::Prefix(a), ValidityStorage::Prefix(b)) = (&self.0, &other.0) {
-            if a.len == b.len {
-                return Ok(Self::missing_prefix(a.len, a.missing.max(b.missing)));
-            }
+            return Ok(Self::missing_prefix(a.len, a.missing.max(b.missing)));
         }
         let len = self.covered_len().expect("mask with holes has an extent");
         Validity::from_valid_iter(len, (0..len).map(|i| self.is_valid_in_bounds(i) && other.is_valid(i)))

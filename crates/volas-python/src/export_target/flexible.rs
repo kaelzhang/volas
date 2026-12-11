@@ -71,12 +71,13 @@ pub(crate) fn default_missing<'py>(
     py: Python<'py>,
     dtype: &Bound<'py, PyArrayDescr>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let elem = super::element_dtype(dtype)?;
     let np = crate::scalar::numpy_module(py)?;
-    match NumpyKind::of_dtype(dtype) {
+    match NumpyKind::of_dtype(&elem) {
         NumpyKind::Instant => np.call_method1("datetime64", ("NaT",)),
         NumpyKind::Duration => np.call_method1("timedelta64", ("NaT",)),
-        NumpyKind::Object
-        | NumpyKind::Float
+        NumpyKind::Object => Ok(crate::scalar::na(py).into_bound(py)),
+        NumpyKind::Float
         | NumpyKind::Complex
         | NumpyKind::Bool
         | NumpyKind::Signed
@@ -108,7 +109,7 @@ fn admit_numeric_fill<'py>(
             "na_value cannot be a str for {dtype}"
         ))));
     }
-    let target = super::exact_target(dtype).expect("numeric target has an ExactTarget");
+    let target = super::exact_target(dtype)?.expect("numeric target has an ExactTarget");
     if let Some(value) = crate::convert::index_integer(fill)? {
         if integer {
             crate::cell_scalar::py_int_to_int(&value, target)?;
@@ -156,7 +157,8 @@ pub(crate) fn admit_fill<'py>(
     dtype: &Bound<'py, PyArrayDescr>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = fill.py();
-    let kind = NumpyKind::of_dtype(dtype);
+    let elem = super::element_dtype(dtype)?;
+    let kind = NumpyKind::of_dtype(&elem);
     let payload = fill_payload_bytes(fill)?;
     probe(payload.saturating_add(dtype.itemsize()), || {
         let np = crate::scalar::numpy_module(py)?;
@@ -164,56 +166,58 @@ pub(crate) fn admit_fill<'py>(
             && (fill.is_instance_of::<PyComplex>()
                 || (crate::array_like::is_numpy_scalar(fill)
                     && crate::array_like::dtype_kind(fill)? == Some(NumpyKind::Complex)));
-        let (expected, compare) = match kind {
+        let expected = match kind {
             NumpyKind::Bool => {
                 let value = super::bool_na_value(fill)?;
-                (value.into_pyobject(py)?.to_owned().into_any(), false)
+                value.into_pyobject(py)?.to_owned().into_any()
             }
             NumpyKind::Complex if complex => {
-                let target = super::exact_target(dtype).expect("complex target has an ExactTarget");
+                let target = super::exact_target(&elem)?.expect("complex target has an ExactTarget");
                 let real: f64 = fill.getattr("real")?.extract()?;
                 let imag: f64 = fill.getattr("imag")?.extract()?;
                 exact_into(ExactValue::Float(real), target).map_err(crate::pyerr)?;
                 exact_into(ExactValue::Float(imag), target).map_err(crate::pyerr)?;
-                (fill.clone(), false)
+                fill.clone()
             }
-            NumpyKind::Signed | NumpyKind::Unsigned => {
-                (admit_numeric_fill(py, fill, dtype, true)?, false)
-            }
-            NumpyKind::Float | NumpyKind::Complex => {
-                (admit_numeric_fill(py, fill, dtype, false)?, false)
-            }
+            NumpyKind::Signed | NumpyKind::Unsigned => admit_numeric_fill(py, fill, &elem, true)?,
+            NumpyKind::Float | NumpyKind::Complex => admit_numeric_fill(py, fill, &elem, false)?,
             NumpyKind::FixedText => {
                 if fill.is_instance_of::<PyString>() {
-                    (fill.clone(), false)
+                    fill.clone()
                 } else {
-                    (fill.str()?.into_any(), false)
+                    fill.str()?.into_any()
                 }
             }
-            NumpyKind::Bytes => (ascii_bytes_fill(py, fill, dtype)?, false),
-            NumpyKind::VarText => (fill.clone(), true),
-            NumpyKind::Instant => (admit_time_fill(&np, fill, dtype, false)?, false),
-            NumpyKind::Duration => (admit_time_fill(&np, fill, dtype, true)?, false),
-            NumpyKind::Void | NumpyKind::Object | NumpyKind::Other => (fill.clone(), false),
+            NumpyKind::Bytes => ascii_bytes_fill(py, fill, &elem)?,
+            NumpyKind::VarText => {
+                admit_var_text_fill(fill, &elem)?;
+                fill.clone()
+            }
+            NumpyKind::Instant => admit_time_fill(&np, fill, &elem, false)?,
+            NumpyKind::Duration => admit_time_fill(&np, fill, &elem, true)?,
+            NumpyKind::Void | NumpyKind::Object | NumpyKind::Other => fill.clone(),
         };
         let array = np.call_method1("empty", (1, dtype))?;
         array.set_item(0, &expected)?;
-        if compare {
-            let stored = array.call_method1("item", (0,))?;
-            if !equal_fill(&expected, &stored)? {
-                return Err(crate::pyerr(VolasError::Overflow(format!(
-                    "na_value is not exactly representable as {dtype}"
-                ))));
-            }
-        }
         array.get_item(0)
     })
 }
 
-fn equal_fill(expected: &Bound<'_, PyAny>, stored: &Bound<'_, PyAny>) -> PyResult<bool> {
-    Ok((expected.extract::<f64>().is_ok_and(f64::is_nan)
-        && stored.extract::<f64>().is_ok_and(f64::is_nan))
-        || expected.eq(stored)?)
+fn admit_var_text_fill(fill: &Bound<'_, PyAny>, dtype: &Bound<'_, PyArrayDescr>) -> PyResult<()> {
+    if fill.is_instance_of::<PyString>() {
+        return Ok(());
+    }
+    if let Some(na_obj) = dtype.getattr_opt("na_object")? {
+        if fill.is(&na_obj)
+            || (crate::array_like::is_float_nan(&na_obj) && crate::array_like::is_float_nan(fill))
+            || (fill.get_type().is(na_obj.get_type()) && fill.eq(&na_obj).unwrap_or(false))
+        {
+            return Ok(());
+        }
+    }
+    Err(crate::pyerr(VolasError::DType(format!(
+        "na_value for {dtype} must be a str or the dtype's na_object"
+    ))))
 }
 
 // The reusable object slot, empty array, scalar result array, and descriptors
@@ -257,17 +261,19 @@ fn converted<'py>(
 }
 
 pub(crate) fn generic_time_unit(dtype: &Bound<'_, PyArrayDescr>) -> PyResult<bool> {
-    if ExportTarget::of(dtype) != ExportTarget::Temporal {
+    if ExportTarget::of(dtype)? != ExportTarget::Temporal {
         return Ok(false);
     }
-    Ok(crate::coerce::numpy_time_dtype(dtype.as_any())?.0 == "generic")
+    let elem = super::element_dtype(dtype)?;
+    Ok(crate::coerce::numpy_time_dtype(elem.as_any())?.0 == "generic")
 }
 
 fn fixed_text_width<'py, 'a>(
     requested: &Bound<'py, PyArrayDescr>,
     kept: impl Iterator<Item = &'a str>,
 ) -> PyResult<usize> {
-    match NumpyKind::of_dtype(requested) {
+    let elem = super::element_dtype(requested)?;
+    match NumpyKind::of_dtype(&elem) {
         // NumPy sizes Unicode in code points, Python's `len`.
         NumpyKind::FixedText => Ok(kept.map(|s| s.chars().count()).max().unwrap_or(0)),
         // ASCII validity for present column cells is already enforced by `admit_values`.
@@ -358,7 +364,7 @@ pub(crate) fn resolve<'py>(
     }
     if target == ExportTarget::UnsizedText && routes.iter().any(|route| route.masked) {
         if let Some(nv) = na_value {
-            if NumpyKind::of_dtype(requested) == NumpyKind::Bytes {
+            if NumpyKind::of_dtype(&super::element_dtype(requested)?) == NumpyKind::Bytes {
                 let _ = ascii_bytes_fill(py, nv, requested)?;
             }
             let payload = fill_payload_bytes(nv)?;
@@ -534,7 +540,8 @@ pub(crate) fn admit_resolved(
     dtype: &Bound<'_, PyArrayDescr>,
     column_name: Option<&str>,
 ) -> PyResult<()> {
-    let kind = NumpyKind::of_dtype(dtype);
+    let elem = super::element_dtype(dtype)?;
+    let kind = NumpyKind::of_dtype(&elem);
     let ColumnView::Datetime(values, valid) = col.view() else {
         return Ok(());
     };
@@ -543,10 +550,10 @@ pub(crate) fn admit_resolved(
     }
     let py = dtype.py();
     let instant = numpy::dtype::<Datetime<Nanoseconds>>(py);
-    if instant.is_equiv_to(dtype) {
+    if instant.is_equiv_to(&elem) {
         return Ok(());
     }
-    let Some((dst_unit, dst_step)) = dtype_time_meta(dtype)? else {
+    let Some((dst_unit, dst_step)) = dtype_time_meta(&elem)? else {
         return Ok(());
     };
     for row in (0..values.len()).filter(|&row| valid.is_valid(row)) {

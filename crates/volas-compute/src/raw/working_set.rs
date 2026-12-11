@@ -37,14 +37,6 @@ impl KernelWorkset {
     }
 }
 
-/// Write rows and snapshots from the same transition used by one-row replay.
-pub(crate) fn row_pass<'a>(
-    rows: usize, states: &mut impl StateSink, previous: &'a mut [f64], next: &'a mut [f64], live: u128,
-    mut step: impl FnMut(usize, &[f64], &mut [f64]) -> Option<f64>,
-) -> Vec<f64> {
-    try_row_pass(rows, states, previous, next, live, |row, prev, next, _| Ok(step(row, prev, next)))
-}
-
 /// A row pass which can decline a scratch allocation without publishing its rows.
 pub(crate) fn try_row_pass<'a>(
     rows: usize, states: &mut impl StateSink, previous: &'a mut [f64], next: &'a mut [f64], live: u128,

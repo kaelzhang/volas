@@ -46,7 +46,10 @@ pub use column::{
     UnaryOp, WindowOutputKind,
 };
 pub use column::{arith_f64, bitwise_dtype_error, compare_numeric, kleene, neg_numeric, plan_cast_unbuilt, CellKey, Placement, SortOptions};
-pub use column::reduce::{reduce_scalars, validate_quantile, NumericFold, QuantileInterpolation, Reduction, ReductionOptions};
+pub use column::reduce::{
+    reduce_bool_scalars, reduce_scalars, validate_quantile, BoolReduction, NumericFold,
+    QuantileInterpolation, Reduction, ReductionOptions,
+};
 pub use column::selection::Replacement;
 pub use missing::{Clock, FloatFacts, FloatNaNMode, IndicatorOptions, NanPolicy};
 pub use stats::RankMethod;

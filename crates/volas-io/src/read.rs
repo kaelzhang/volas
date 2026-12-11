@@ -197,7 +197,10 @@ fn date_column(cells: &StrBuffer, parse: &DateParse, na: &HashSet<String>, live:
         datetime::validate_epoch_unit(unit)?;
     }
     let mut values = live.vec(cells.len(), "CSV datetime values")?;
-    let is_missing = |cell: &str| token_is_missing(cell, na);
+    let is_missing = |cell: &str| {
+        token_is_missing(cell, na)
+            || (matches!(parse, DateParse::Text(_)) && datetime::is_nat_text(cell))
+    };
     let valid = input_validity(
         cells.len(), cells.iter().any(is_missing), live, cells.iter().map(|cell| !is_missing(cell)),
     )?;

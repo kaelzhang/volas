@@ -229,7 +229,7 @@ extern "C" fn check_spill_refusal_in_child() {
         options: window_options(),
     };
     let mut cap = MemoryBudget::host_default();
-    cap.charge_persistent(1, 8, "resident data").unwrap();
+    { let mut scope = cap.scope(); scope.charge_persistent(1, 8, "resident data").unwrap(); scope.commit(); }
     REFUSE_WIDE_SPILL.with(|refuse| refuse.set(true));
     let failure = request.run_frame(&frame, &mut cap);
     assert!(
@@ -491,7 +491,7 @@ fn float64_deviation_runs_in_the_inspected_workspace() {
     assert!(extent >= quote);
     let attempt = |cap| {
         let mut budget = MemoryBudget::with_cap(Some(cap));
-        budget.charge_persistent(1, resident, "resident input")?;
+        { let mut scope = budget.scope(); scope.charge_persistent(1, resident, "resident input")?; scope.commit(); }
         let result = request.run(&input, None, &mut budget);
         if result.is_err() {
             assert_eq!(budget.committed(), resident);

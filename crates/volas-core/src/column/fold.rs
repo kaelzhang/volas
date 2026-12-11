@@ -568,14 +568,6 @@ impl<T> ColumnFold<T> {
     }
 
     #[doc(hidden)]
-    pub fn finish(&self) -> Result<FoldCellValue<T>>
-    where
-        T: Clone,
-    {
-        self.finish_in_budget(&MemoryBudget::host_default())
-    }
-
-    #[doc(hidden)]
     pub fn finish_in_budget(&self, budget: &MemoryBudget) -> Result<FoldCellValue<T>>
     where
         T: Clone,

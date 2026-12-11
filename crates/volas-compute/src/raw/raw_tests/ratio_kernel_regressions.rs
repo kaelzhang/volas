@@ -34,13 +34,15 @@ fn bollinger_edges_with_infinite_multipliers_keep_their_ieee_result() {
     let opt = prop_options();
     assert!(prod::boll_upper(&pc, 2, f64::INFINITY, 0, opt, &mut budget()).is_err());
     assert!(prod::boll_lower(&pc, 2, f64::INFINITY, 0, opt, &mut budget()).is_err());
-    assert_eq!(boll_band_pass(&prices, 2, f64::INFINITY, BollLine::Upper, 0, &mut ())[1], f64::INFINITY);
-    assert_eq!(boll_band_pass(&prices, 2, f64::INFINITY, BollLine::Lower, 0, &mut ())[1], f64::NEG_INFINITY);
+    let ws = crate::raw::codec_test_support::workspace();
+    assert_eq!(crate::pass::ValueSink::run(Some(ws.clone()), |s| Ok(boll_band_pass(&prices, 2, f64::INFINITY, BollLine::Upper, 0, s))).unwrap()[1], f64::INFINITY);
+    assert_eq!(crate::pass::ValueSink::run(Some(ws), |s| Ok(boll_band_pass(&prices, 2, f64::INFINITY, BollLine::Lower, 0, s))).unwrap()[1], f64::NEG_INFINITY);
 }
 
 #[test]
 fn multiplied_standard_deviation_keeps_a_flat_window_at_zero_after_rescaling() {
-    assert_eq!(stddev_pass(&[f64::MAX; 2], 2, f64::INFINITY, 0, &mut ())[1], 0.0);
+    let ws = crate::raw::codec_test_support::workspace();
+    assert_eq!(crate::pass::ValueSink::run(Some(ws), |s| Ok(stddev_pass(&[f64::MAX; 2], 2, f64::INFINITY, 0, s))).unwrap()[1], 0.0);
 }
 
 #[test]

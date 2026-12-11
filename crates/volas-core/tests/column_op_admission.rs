@@ -136,7 +136,7 @@ fn cumulative_lower_bound_precedes_nan_policy_reads() {
     ] {
         let peak = plan_peak(&col, ColumnOp::Unary(unary));
         let mut short = MemoryBudget::with_cap(Some(peak));
-        short.charge_persistent(1, 1, "prior result").unwrap();
+        { let mut scope = short.scope(); scope.charge_persistent(1, 1, "prior result").unwrap(); scope.commit(); }
         assert!(matches!(col.cumulatively_reduce(op, options, &mut short), Err(VolasError::Memory(_))), "{op:?}");
         assert_eq!(short.committed(), 1);
 

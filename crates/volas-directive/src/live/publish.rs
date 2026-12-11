@@ -169,7 +169,12 @@ impl LiveFrame {
                         VolasError::Shape("computed rows are outside the frame".into())
                     })?;
                 let end = self.origin + end;
-                let since = if !continues && from == 0 {
+                let restarts = !continues
+                    && from == 0
+                    && source_binding
+                        .as_ref()
+                        .is_none_or(|binding| binding.history_start != meta.since);
+                let since = if restarts {
                     self.origin
                 } else {
                     meta.since
@@ -241,14 +246,16 @@ impl LiveFrame {
                     _ => u64::try_from(budget.remaining().saturating_sub(tail.allocated_bytes()))
                         .ok(),
                 };
+                let restarts_history = restarts && self.require_computed(name)?.since != self.origin;
                 self.update_computed_anchors_with(
                     name,
                     anchors,
                     anchor_cap,
+                    restarts_history,
                     |frame, anchor_bytes| {
                         frame.publish_rows(
                             name,
-                            (from, tail, continues),
+                            (from, tail, continues, restarts),
                             states,
                             pending,
                             anchor_bytes,
@@ -624,7 +631,7 @@ impl LiveFrame {
     fn publish_rows(
         &mut self,
         name: &str,
-        (from, tail, continues): (usize, &Column, bool),
+        (from, tail, continues, restarts): (usize, &Column, bool, bool),
         states: CacheStates<'_>,
         pending: Option<Option<CheckpointRef>>,
         anchor_bytes: u128,
@@ -672,7 +679,7 @@ impl LiveFrame {
                 "computed states do not reach the cache cursor".into(),
             ));
         }
-        let since = if !continues && from == 0 {
+        let since = if restarts {
             origin
         } else {
             meta.since
@@ -690,7 +697,7 @@ impl LiveFrame {
             })?;
         let meta = self.computed.get_mut(name).expect("tracked above");
         let mut cleared_raw_checkpoint = false;
-        if !continues && from == 0 && meta.since != origin {
+        if restarts && meta.since != origin {
             cleared_raw_checkpoint = meta.has_raw_checkpoint();
             meta.restart_history(origin);
             meta.note_written(&self.frame.columns()[pos], origin, 0, valid);

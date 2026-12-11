@@ -54,31 +54,22 @@ impl PyDataFrame {
             _ => fine.index().tz(),
         };
         let target_index_name = frame.index().name().map(str::to_owned);
-        let mut staged_tf = self
-            .tf
-            .as_deref()
-            .expect("fold_append on a plain frame")
-            .clone();
-        let mut scope = budget.scope();
-        let (rows, replaces_forming) = staged_tf
-            .fold_batch_checked(
-                fine,
-                &target_tz,
-                target_index_name.as_deref(),
-                &mut scope,
-                |name, value| self.inner.check_history_integer(name, value),
-            )
-            .map_err(pyerr)?;
-        scope.mark_transient();
-        if rows.height() > 0 {
-            self.inner
-                .append_folded_in(&rows, replaces_forming, &mut scope)
-                .map_err(pyerr)?;
-        }
-        drop(rows);
-        *self.tf.as_deref_mut().expect("checked above") = staged_tf;
-        scope.commit();
-        Ok(())
+        let tf = self.tf.as_deref_mut().expect("fold_append on a plain frame");
+        tf.fold_batch_into(
+            &mut self.inner,
+            fine,
+            &target_tz,
+            target_index_name.as_deref(),
+            budget,
+            |inner, name, value| inner.check_history_integer(name, value),
+            |inner, rows, replaces_forming, b| {
+                if rows.height() > 0 {
+                    inner.append_folded_in(rows, replaces_forming, b).map_err(pyerr)?;
+                }
+                Ok(())
+            },
+            pyerr,
+        )
     }
 }
 

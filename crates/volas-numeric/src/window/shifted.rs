@@ -164,7 +164,7 @@ impl<'a, const K: usize> SlidingShiftedSums<'a, K> {
             if let Some(new_t) = entering {
                 self.add_wide(new_t)?;
             }
-            if full && !self.sums.iter().all(Csum::is_exact) {
+            if !self.sums.iter().all(Csum::is_exact) {
                 for k in 0..K {
                     self.sums[k] = self.try_wide_csum(k)?;
                 }
@@ -185,6 +185,11 @@ impl<'a, const K: usize> SlidingShiftedSums<'a, K> {
         }
         if self.active {
             self.remove_wide(leaving)?;
+            if !self.sums.iter().all(Csum::is_exact) {
+                for k in 0..K {
+                    self.sums[k] = self.try_wide_csum(k)?;
+                }
+            }
         }
         Ok(())
     }

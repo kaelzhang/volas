@@ -737,14 +737,58 @@ fn increase_uses_exact_integers_and_nullable_kleene_runs() {
     let data = DataFrame::new(vec!["close".into()], vec![Column::i64_from_options([
         Some(large), Some(large + 1), Some(large), None, Some(20), Some(21), Some(22),
     ])], None).unwrap();
+    // Default observation clock skips NA rows for pairing and emits NA on NA rows.
     assert_eq!(bools(&eval(&data, "increase:1")), [
-        None, Some(true), Some(false), None, None, Some(true), Some(true),
+        None, Some(true), Some(false), None, Some(false), Some(true), Some(true),
     ]);
     assert_eq!(bools(&eval(&data, "increase:2")), [
+        None, None, Some(false), None, Some(false), Some(false), Some(true),
+    ]);
+    // Positional clock keeps positional pairing and Kleene AND across NA rows.
+    let rows_clock = IndicatorOptions { window_clock: volas_core::Clock::Positions, ..Default::default() };
+    assert_eq!(bools(&execute(&data, &parse("increase:1").unwrap(), rows_clock).unwrap()), [
+        None, Some(true), Some(false), None, None, Some(true), Some(true),
+    ]);
+    assert_eq!(bools(&execute(&data, &parse("increase:2").unwrap(), rows_clock).unwrap()), [
         None, None, Some(false), Some(false), None, None, Some(true),
     ]);
     let floats = frame(&[Some(1.0), Some(NAN), Some(2.0), Some(1.0)]);
     assert_eq!(bools(&eval(&floats, "increase:1,-1")), [None, Some(false), Some(false), Some(true)]);
+    let omit = IndicatorOptions { nan_policy: NanPolicy::Omit, ..Default::default() };
+    assert_eq!(bools(&execute(&floats, &parse("increase:1,-1").unwrap(), omit).unwrap()), [
+        None, None, Some(false), Some(true),
+    ]);
+    let raise = IndicatorOptions { nan_policy: NanPolicy::Raise, ..Default::default() };
+    assert!(matches!(
+        execute(&floats, &parse("increase:1,-1").unwrap(), raise),
+        Err(VolasError::Value(_))
+    ));
+}
+
+#[test]
+fn increase_follows_window_basis_rows_vs_observations() {
+    let data = frame(&[Some(1.0), Some(2.0), None, Some(3.0), Some(4.0)]);
+    let obs = IndicatorOptions { window_clock: volas_core::Clock::Observations, ..Default::default() };
+    let rows = IndicatorOptions { window_clock: volas_core::Clock::Positions, ..Default::default() };
+    assert_eq!(bools(&execute(&data, &parse("increase:2").unwrap(), obs).unwrap()), [
+        None, None, None, Some(true), Some(true),
+    ]);
+    assert_eq!(bools(&execute(&data, &parse("increase:2").unwrap(), rows).unwrap()), [
+        None, None, None, None, None,
+    ]);
+    // Verify live refresh respects window_basis for increase as well.
+    for (options, expected) in [
+        (obs, [None, None, None, Some(true), Some(true)]),
+        (rows, [None, None, None, None, None]),
+    ] {
+        let mut live = LiveFrame::new(data.slice_data(0, 3).unwrap()).unwrap();
+        install(&mut live, &parse("increase:2").unwrap(), options);
+        for row in 3..data.height() {
+            live.append_rows(&data.slice_data(row, row + 1).unwrap()).unwrap();
+            refresh(&mut live);
+        }
+        assert_eq!(bools(live.frame().column(CACHE).unwrap()), expected, "{options:?}");
+    }
 }
 
 #[test]
@@ -875,14 +919,16 @@ fn unsupported_recursive_clock_is_a_value_error_on_batch_and_cache_paths() {
 }
 
 #[test]
-fn generic_windows_use_positions_for_direct_and_derived_inputs() {
+fn statistical_windows_follow_window_clock_for_direct_and_derived_inputs() {
     let data = frame(&[Some(1.0), None, Some(5.0), Some(9.0)]);
-    let expected = [None, None, None, Some(7.0f64.to_bits())];
-    let options = IndicatorOptions { window_clock: volas_core::Clock::Positions, ..IndicatorOptions::default() };
+    let expected_obs = [None, None, Some(3.0f64.to_bits()), Some(7.0f64.to_bits())];
+    let expected_pos = [None, None, None, Some(7.0f64.to_bits())];
+    let pos = IndicatorOptions { window_clock: volas_core::Clock::Positions, ..IndicatorOptions::default() };
     for text in ["median:2", "median:2@(close + 0.)"] {
         let node = directive(text);
-        let column = execute(&data, &node, options).unwrap();
-        assert_eq!(float_bits(&column), expected, "{text}");
-        assert_same(&column, &eval(&data, text));
+        let obs_col = eval(&data, text);
+        assert_eq!(float_bits(&obs_col), expected_obs, "{text} default observations");
+        let pos_col = execute(&data, &node, pos).unwrap();
+        assert_eq!(float_bits(&pos_col), expected_pos, "{text} positions");
     }
 }

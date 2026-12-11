@@ -20,7 +20,8 @@ const SUBNORMAL_UNIT: f64 = f64::from_bits(1); // 2^-1074
 fn ttm_squeeze_on_f64(
     h: &[f64], l: &[f64], c: &[f64], n: usize, bb_mult: f64, kc_mult: f64, origin: usize,
 ) -> Vec<f64> {
-    raw::ttm_squeeze_on_with_workspace([h, l, c], n, [bb_mult, kc_mult], origin, None).unwrap()
+    let ws = crate::raw::codec_test_support::workspace();
+    raw::ttm_squeeze_on_with_workspace([h, l, c], n, [bb_mult, kc_mult], origin, Some(&ws)).unwrap()
 }
 
 fn assert_close(got: f64, want: f64, rel: f64, label: &str) {
@@ -506,14 +507,14 @@ fn origin_and_position_precision_limits_are_enforced() {
     assert!(lr_codec.advance_words(&lr, &mut lr_next, exact_limit, &[Some(3.0)], Clock::Observations, &ws).is_err());
     assert_eq!(lr_next, vec![42.0; lr.len()]);
 
-    // Candle column entries must check origin.checked_add(n)
+    // Candle column entries must reject overflowing origin + len with Value error
     let (oc, hc, lc, cc) = (col(&[10.0; 15]), col(&[12.0; 15]), col(&[9.0; 15]), col(&[11.0; 15]));
     let (pat, _) = prod::candle_column_pattern("doji").unwrap();
     let prod::CandleColumnPattern::Plain(f) = pat else { panic!("expected plain pattern") };
-    assert!(values(f(&oc, &hc, &lc, &cc, usize::MAX - 5, opt, &mut budget()).unwrap()).iter().all(|v| v.is_nan()));
+    assert!(matches!(f(&oc, &hc, &lc, &cc, usize::MAX - 5, opt, &mut budget()), Err(volas_core::VolasError::Value(_))));
     let (pen_pat, _) = prod::candle_column_pattern("darkcloudcover").unwrap();
     let prod::CandleColumnPattern::Penetration { f, default } = pen_pat else { panic!("expected penetration pattern") };
-    assert!(values(f(&oc, &hc, &lc, &cc, default, usize::MAX - 5, opt, &mut budget()).unwrap()).iter().all(|v| v.is_nan()));
+    assert!(matches!(f(&oc, &hc, &lc, &cc, default, usize::MAX - 5, opt, &mut budget()), Err(volas_core::VolasError::Value(_))));
 }
 
 #[test]

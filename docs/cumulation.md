@@ -507,7 +507,8 @@ stays UTC (matching pandas `.values`).
 Rust callers of `volas_time::aggregate_period` must supply a non-empty frame
 with a checked, strictly increasing, NaT-free DatetimeIndex and every bar in the
 same grid period. Invalid period inputs return `VolasError::Value`; `Agg::reduce`
-also rejects empty or out-of-range row selections.
+yields `NA` (`0` for `Agg::Count`) for an empty row selection and rejects
+out-of-range row positions.
 
 ## Live cumulation API
 

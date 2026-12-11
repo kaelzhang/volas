@@ -123,6 +123,9 @@ pub(crate) fn validate_inputs_at(
     }) {
         return Err(VolasError::Shape("operand lengths or observation range differ".into()));
     }
+    if origin.checked_add(rows.end).is_none() {
+        return Err(VolasError::Value("indicator range overflows".into()));
+    }
     for input in inputs {
         input.require_numeric()?;
     }

@@ -225,6 +225,13 @@ impl RunningAggregate {
         &self.current
     }
 
+    pub(crate) fn retained_bytes(&self) -> u128 {
+        super::frame_storage_bytes(&self.current).saturating_add(
+            (self.ops.capacity() as u128)
+                .saturating_mul(std::mem::size_of::<(usize, usize, CombineOp)>() as u128),
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn prefix(&self, resent: bool) -> Option<&DataFrame> {
         if !resent {
@@ -244,7 +251,8 @@ impl RunningAggregate {
         previous: i64,
         budget: &mut MemoryBudget,
     ) -> Result<()> {
-        self.publish_bar_checked(append, timed, previous, budget, &mut |_, _| Ok(()))
+        self.publish_bar_checked(append, timed, previous, budget, &mut |_, _| Ok(()))?;
+        Ok(())
     }
 
     pub(crate) fn publish_bar_checked(
@@ -254,7 +262,7 @@ impl RunningAggregate {
         previous: i64,
         budget: &mut MemoryBudget,
         check_i64: &mut impl FnMut(&str, i64) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<DataFrame> {
         if timed.tf != self.tf
             || timed.tz != self.grid().1
             || timed.key != self.grid().0
@@ -267,6 +275,7 @@ impl RunningAggregate {
         }
         let timestamp = timed.timestamp;
         let replaces = append.replaces();
+        let row_buf = volas_core::reserve_rows(self.current.width(), "frame columns")?;
         let plan = timed.bar.prepare_checkpoint(
             &mut self.current,
             &mut self.before_last,
@@ -277,7 +286,7 @@ impl RunningAggregate {
         let raw = plan.land_checked(budget, |budget| append.reserve(budget), check_i64)?;
         raw.land();
         self.last_ts = timestamp;
-        Ok(())
+        Ok(self.current.clone_into_vec(row_buf))
     }
 
     fn grid(&self) -> (i64, &Tz) {

@@ -152,7 +152,7 @@ def test_explicit_export_uses_one_admitted_working_set(host_cap_library):
 def test_many_short_strings_pay_for_the_actual_conversion(host_cap_library):
     # Many short text cells: a direct fixed-width write (U, S) holds only its
     # output and mask and is admitted within the cap; every conversion that
-    # boxes them (datetime64 from text, object from text or numbers) prices its
+    # boxes them (StringDType from text, object from text or numbers) prices its
     # boxes and is refused before it allocates. The cap lies between the
     # direct output and the boxed working set.
     results = _capped("""
@@ -160,13 +160,12 @@ def test_many_short_strings_pay_for_the_actual_conversion(host_cap_library):
         n = cap // 20
         missing = np.arange(n) % 5 == 2
         text = volas.Series.from_arrow(pa.array(["ab"] * n, mask=missing, type=pa.large_string()), copy=False)
-        dates = volas.Series.from_arrow(pa.array(["2020-01-01"] * n, mask=missing, type=pa.large_string()), copy=False)
         numbers = volas.Series.from_arrow(pa.array(np.arange(n) * 0.5 + 1000.5), copy=False)
         cases = [
             ("U", text, dict(dtype="U", na_value="")),
             ("S", text, dict(dtype="S", na_value=b"")),
             ("U2 missing", text, dict(dtype="U2", na_value="")),
-            ("M8", dates, dict(dtype="datetime64[s]")),
+            ("T", text, dict(dtype="T", na_value="")),
             ("text object", text, dict(dtype="object")),
             ("number object", numbers, dict(dtype="object")),
         ]
@@ -189,7 +188,7 @@ def test_many_short_strings_pay_for_the_actual_conversion(host_cap_library):
         assert result["plan"] <= result["cap"], result
         peak = required_interval_peak(result)
         assert peak <= result["cap"], result
-    for name in ("M8", "text object", "number object"):
+    for name in ("T", "text object", "number object"):
         result = by_name[name]
         assert result["plan"] > result["cap"], result
         assert result["refusal"] is not None and "physical memory" in result["refusal"], result
@@ -213,14 +212,14 @@ def test_tracing_allows_direct_and_boxed_exports_with_analytic_pricing():
             "exec U": lambda: frame.exec("x", dtype="U", na_value=""),
         }
         assert s.to_numpy(dtype="U4", na_value="-").tolist() == ["ab", "-", "çé", "2020"]
-        dates = volas.Series.from_arrow(pa.array(["2020-01-01", None]))
+        boxed_text = volas.Series.from_arrow(pa.array(["2020-01-01", None]))
         numbers = volas.Series.from_arrow(pa.array(["1.5", "2"]))
         boxed = {
-            "M8": lambda: dates.to_numpy(dtype="datetime64[s]"),
+            "T": lambda: boxed_text.to_numpy(dtype="T", na_value=""),
             "object": lambda: numbers.to_numpy(dtype="object"),
         }
         boxed_plans = {
-            "M8": lambda: dates._export_plan("to_numpy_dtype", dtype="datetime64[s]"),
+            "T": lambda: boxed_text._export_plan("to_numpy_dtype", dtype="T", na_value=""),
             "object": lambda: numbers._export_plan("to_numpy_object"),
         }
         untraced_direct = {name: export().tolist() for name, export in direct.items()}
@@ -244,10 +243,10 @@ def test_tracing_allows_direct_and_boxed_exports_with_analytic_pricing():
     assert result["direct_same"], result
     assert result["boxed_same"], result
     assert result["plans_same"], result
-    assert result["traced_boxed"]["M8"] == repr(np.array(["2020-01-01", "NaT"], dtype="datetime64[s]").tolist())
+    assert result["traced_boxed"]["T"] == repr(["2020-01-01", ""])
     assert result["traced_boxed"]["object"] == repr(["1.5", "2"])
     # Analytic pricing charges boxed string objects beyond raw pointer/output buffers.
-    assert result["traced_plans"]["M8"] > 2 * 8, result
+    assert result["traced_plans"]["T"] > 2 * 8, result
     assert result["traced_plans"]["object"] > 2 * 8, result
 
 

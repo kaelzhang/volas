@@ -95,7 +95,10 @@ operand is missing — e.g. the warm-up rows of `close > ma:20` — is `volas.NA
 too, unless the current row already rules the cross out); and `~ & | ^` follow
 Kleene logic: a present `False` decides `&`, a present `True` decides `|`, and
 anything else involving a missing truth stays missing (`~` of a missing truth is
-missing, never `True`). `increase`, `style` and `repeat` follow the same rule. A
+missing, never `True`). `style` and `repeat` follow the same rule; `increase`
+follows the indicator `nan_policy` and window clock (skipping `NA` rows and
+yielding `NA` on them under the default observation clock, and keeping
+positional pairing with Kleene AND under the positional clock). A
 cached boolean keeps its missing rows through `append` and refresh, exactly as a
 full recompute gives them. Using such a signal as a row mask
 (`df[df['close > ma:20']]`) keeps only `True` rows and excludes `NA` rows; use

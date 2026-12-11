@@ -4,7 +4,7 @@ mod budget;
 use std::ops::{Deref, DerefMut};
 
 pub use budget::{SpillBudget, SpillExhausted};
-pub(crate) use budget::{ordinary, try_box};
+pub(crate) use budget::{BudgetRef, ordinary, try_box};
 
 pub(crate) const INLINE: usize = 16;
 
@@ -13,7 +13,7 @@ pub(crate) struct Partials<'a, T = f64> {
     inline: [T; INLINE],
     len: usize,
     spill: Option<Vec<T>>,
-    budget: Option<&'a SpillBudget>,
+    budget: Option<BudgetRef<'a>>,
 }
 
 impl<T: Copy + Default> Default for Partials<'_, T> {
@@ -52,7 +52,7 @@ impl<T: Copy> Clone for Partials<'static, T> {
 
 impl<T> Drop for Partials<'_, T> {
     fn drop(&mut self) {
-        if let (Some(budget), Some(words)) = (self.budget, self.spill.take()) {
+        if let (Some(budget), Some(words)) = (self.budget.as_deref(), self.spill.take()) {
             let bytes = spill_bytes::<T>(words.capacity());
             drop(words);
             budget.release(bytes);
@@ -66,16 +66,24 @@ fn spill_bytes<T>(capacity: usize) -> u128 {
 
 impl<'a, T: Copy + Default> Partials<'a, T> {
     pub(crate) fn new(budget: Option<&'a SpillBudget>) -> Self {
+        Self::with_budget_ref(budget.map(BudgetRef::Borrowed))
+    }
+
+    pub(crate) fn with_budget_ref(budget: Option<BudgetRef<'a>>) -> Self {
         Self { inline: [T::default(); INLINE], len: 0, spill: None, budget }
     }
 }
 
 impl<'a, T: Copy> Partials<'a, T> {
     pub(crate) fn try_clone(&self) -> Result<Self, SpillExhausted> {
-        self.try_clone_in(self.budget)
+        self.try_clone_with_ref(self.budget.clone())
     }
 
     pub(crate) fn try_clone_in<'b>(&self, budget: Option<&'b SpillBudget>) -> Result<Partials<'b, T>, SpillExhausted> {
+        self.try_clone_with_ref(budget.map(BudgetRef::Borrowed))
+    }
+
+    fn try_clone_with_ref<'b>(&self, budget: Option<BudgetRef<'b>>) -> Result<Partials<'b, T>, SpillExhausted> {
         let mut copy = Partials { inline: self.inline, len: self.len, spill: None, budget };
         if let Some(words) = &self.spill {
             let mut spill = copy.allocate(words.len())?;
@@ -85,25 +93,29 @@ impl<'a, T: Copy> Partials<'a, T> {
         Ok(copy)
     }
 
-    pub(crate) fn budget(&self) -> Option<&'a SpillBudget> {
-        self.budget
+    pub(crate) fn budget(&self) -> Option<&SpillBudget> {
+        self.budget.as_deref()
+    }
+
+    pub(crate) fn budget_ref(&self) -> Option<BudgetRef<'a>> {
+        self.budget.clone()
     }
 
     fn allocate(&self, capacity: usize) -> Result<Vec<T>, SpillExhausted> {
         let mut words = Vec::new();
         let bytes = spill_bytes::<T>(capacity);
-        if let Some(budget) = self.budget {
+        if let Some(budget) = self.budget.as_deref() {
             budget.charge(bytes)?;
         }
         if words.try_reserve_exact(capacity).is_err() {
-            if let Some(budget) = self.budget {
+            if let Some(budget) = self.budget.as_deref() {
                 budget.release(bytes);
             }
             return Err(SpillExhausted);
         }
         // The standard Vec allocator reports the requested capacity for
         // try_reserve_exact. Also handle any excess before publishing the buffer.
-        if let Some(budget) = self.budget {
+        if let Some(budget) = self.budget.as_deref() {
             let extra = spill_bytes::<T>(words.capacity()).saturating_sub(bytes);
             if let Err(error) = budget.charge(extra) {
                 drop(words);
@@ -133,7 +145,7 @@ impl<'a, T: Copy> Partials<'a, T> {
         if let Some(old) = self.spill.replace(words) {
             let bytes = spill_bytes::<T>(old.capacity());
             drop(old);
-            if let Some(budget) = self.budget {
+            if let Some(budget) = self.budget.as_deref() {
                 budget.release(bytes);
             }
         }

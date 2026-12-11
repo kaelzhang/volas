@@ -322,13 +322,17 @@ def test_to_datetime_float_epoch_inf_and_nan_taxonomy():
 
 def test_cast_str_to_numeric_float64_overflow_and_int32_target_name():
     for cell in ("1e400", "-1e400"):
-        with pytest.raises(ValueError, match=f'cannot convert string "{cell}" to float64'):
+        with pytest.raises(errors.OutOfBoundsError, match=f'string "{cell}" is out of the float64 range') as ei:
             _series([cell]).astype("float64")
+        assert isinstance(ei.value, OverflowError)
     assert _series(["inf", "-infinity"]).astype("float64").to_list() == [float("inf"), float("-inf")]
 
-    for cell in ("x", "99999999999999999999"):
-        with pytest.raises(ValueError, match=f'cannot convert string "{cell}" to int32'):
-            _series([cell]).astype("int32")
+    with pytest.raises(errors.InvalidCastValueError, match='cannot convert string "x" to int32') as ei:
+        _series(["x"]).astype("int32")
+    assert isinstance(ei.value, ValueError)
+    with pytest.raises(errors.OutOfBoundsError, match='string "99999999999999999999" is out of the int32 range') as ei:
+        _series(["99999999999999999999"]).astype("int32")
+    assert isinstance(ei.value, OverflowError)
 
 
 @pytest.mark.parametrize(

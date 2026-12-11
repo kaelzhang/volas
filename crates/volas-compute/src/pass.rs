@@ -7,9 +7,9 @@ use volas_core::Column;
 
 mod value;
 pub(crate) use value::{output_resident, scratch, ValueSink};
-#[cfg(any(test, volas_test_work))]
+#[cfg(test)]
 mod test_support;
-#[cfg(any(test, volas_test_work))]
+#[cfg(test)]
 pub(crate) use test_support::StateSinkTestExt;
 
 /// Transient kernel publication storage. Offsets delimit opaque kernel words; only

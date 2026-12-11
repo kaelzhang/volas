@@ -198,25 +198,17 @@ impl CumulativeActivity {
                 return Ok((true, result));
             }
             (Self::Total { total, previous }, Obv) => {
-                if !input.complete(2, policy) {
-                    return Ok((false, None));
-                }
-                let Some([price]) = input.read([0], policy)? else {
+                let Some([price, volume]) = input.read([0, 1], policy)? else {
                     return Ok((false, None));
                 };
-                let term = if !first && *previous == price {
+                let term = if price.is_nan() || volume.is_nan() {
+                    f64::NAN
+                } else if !first && *previous == price {
                     -0.0
+                } else if first {
+                    volume
                 } else {
-                    let Some([volume]) = input.read([1], policy)? else {
-                        return Ok((false, None));
-                    };
-                    if price.is_nan() || volume.is_nan() {
-                        f64::NAN
-                    } else if first {
-                        volume
-                    } else {
-                        obv_move(*previous, price, volume)
-                    }
+                    obv_move(*previous, price, volume)
                 };
                 *total = if first {
                     Total::of(term)
@@ -227,16 +219,12 @@ impl CumulativeActivity {
                 total.value()
             }
             (Self::Total { total, previous }, Pvt) => {
-                if !input.complete(2, policy) {
-                    return Ok((false, None));
-                }
-                let Some([price]) = input.read([0], policy)? else {
+                let Some([price, volume]) = input.read([0, 1], policy)? else {
                     return Ok((false, None));
                 };
-                if !first {
-                    let Some([volume]) = input.read([1], policy)? else {
-                        return Ok((false, None));
-                    };
+                if price.is_nan() || volume.is_nan() {
+                    total.add(f64::NAN);
+                } else if !first {
                     pvt_add(total, price, *previous, volume);
                 }
                 *previous = price;
@@ -246,15 +234,10 @@ impl CumulativeActivity {
                 let Some([high, low, close]) = input.read([0, 1, 2], policy)? else {
                     return Ok((false, None));
                 };
-                if close.is_nan() || (!first && previous.is_nan()) {
+                if high.is_nan() || low.is_nan() || close.is_nan() || (!first && previous.is_nan()) {
                     total.add(f64::NAN);
                 } else if !first && close != *previous {
-                    let extent = if close > *previous { low } else { high };
-                    if extent.is_nan() {
-                        total.add(f64::NAN);
-                    } else {
-                        wad_add(total, high, low, close, *previous);
-                    }
+                    wad_add(total, high, low, close, *previous);
                 }
                 *previous = close;
                 total.value()
@@ -293,20 +276,14 @@ fn flow(
     policy: NanPolicy,
     workspace: Option<&AdmittedWorkspace>,
 ) -> Result<Option<f64>> {
-    if !input.complete(4, policy) {
-        return Ok(None);
-    }
-    let Some([high, low]) = input.read([0, 1], policy)? else {
-        return Ok(None);
-    };
-    if high <= low {
-        return Ok(Some(0.0));
-    }
     let Some(values @ [high, low, close, volume]) = input.read([0, 1, 2, 3], policy)? else {
         return Ok(None);
     };
     if values.iter().any(|value| value.is_nan()) {
         return Ok(Some(f64::NAN));
+    }
+    if high <= low {
+        return Ok(Some(0.0));
     }
     let ieee = || ((close - low) - (high - close)) / (high - low) * volume;
     if values.iter().any(|value| value.is_infinite()) {

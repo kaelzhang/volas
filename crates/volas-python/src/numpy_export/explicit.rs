@@ -192,11 +192,10 @@ pub(crate) fn explicit_export<'py>(
     frame: bool,
 ) -> PyResult<ExplicitExport<'py>> {
     let requested = requested_descr(py, dtype)?;
-    let target = ExportTarget::of(&requested);
+    let target = ExportTarget::of(&requested)?;
     crate::export_target::admit_dtypes(
         &requested,
         cols.iter().map(|c| (c.dtype(), None)),
-        frame,
         |_| {
             format!("cannot convert a string column to {dtype}; use dtype='object' to keep strings")
         },
@@ -214,7 +213,7 @@ pub(crate) fn explicit_export<'py>(
         frame,
         plan,
     };
-    if target == ExportTarget::Object {
+    if target == ExportTarget::Object && !requested.has_subarray() {
         return Ok(export(
             Explicit::Objects,
             na_value.cloned(),
@@ -227,10 +226,11 @@ pub(crate) fn explicit_export<'py>(
         let cells = admit_shape(&shape, 8)?;
         let mut plan = ExportPlan::new(cells);
         plan.hold(Buffer::Values { cells, itemsize: 8 });
+        let has_missing = cols.iter().any(Column::has_missing);
         let fill = na_value
-            .filter(|_| cols.iter().any(Column::has_missing))
             .map(|value| flexible::admit_fill(value, &requested))
-            .transpose()?;
+            .transpose()?
+            .filter(|_| has_missing);
         if fill.is_some() {
             // One mask is reused by the columns with missing cells.
             plan.hold(Buffer::Mask(height));
@@ -247,10 +247,11 @@ pub(crate) fn explicit_export<'py>(
         ExplicitExport::validate_requested(&requested, na_value.is_some(), cols, names)?;
     }
     let resolved = flexible::resolve(&requested, target, cols, &routes, na_value, infer)?;
+    let has_missing = routes.iter().any(|route| route.masked);
     let fill = na_value
-        .filter(|_| routes.iter().any(|route| route.masked))
         .map(|value| flexible::admit_fill(value, &resolved))
-        .transpose()?;
+        .transpose()?
+        .filter(|_| has_missing);
     // NumPy's boolean assignment supports a fill on an unspecified time unit
     // even where its slice assignment rejects that unit.
     if !flexible::generic_time_unit(&resolved)? {
@@ -299,7 +300,7 @@ impl<'py> ExplicitExport<'py> {
         cols: &[Column],
         names: ColumnNames<'_>,
     ) -> PyResult<()> {
-        let target = ExportTarget::of(requested);
+        let target = ExportTarget::of(requested)?;
         for (i, col) in cols.iter().enumerate() {
             admit_missing(target, filled, requested.as_any(), col.has_missing())?;
             crate::export_target::admit_values(col, requested, names.get(i))?;

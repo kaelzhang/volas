@@ -3,7 +3,7 @@
 #[cfg(any(test, volas_test_work))]
 use super::work;
 use super::{Exact, ExactExpansion};
-use crate::partials::{ordinary, try_box};
+use crate::partials::{BudgetRef, ordinary, try_box};
 use crate::wide::Wide;
 use crate::{SpillBudget, SpillExhausted};
 
@@ -12,12 +12,17 @@ use crate::{SpillBudget, SpillExhausted};
 #[derive(Debug)]
 pub struct RecoveryBox<'a, T> {
     value: Option<Box<T>>,
-    budget: Option<&'a SpillBudget>,
+    budget: Option<BudgetRef<'a>>,
 }
 
 impl<'a, T> RecoveryBox<'a, T> {
     pub fn try_new(value: T, budget: Option<&'a SpillBudget>) -> Result<Self, SpillExhausted> {
+        Self::try_new_ref(value, budget.map(BudgetRef::Borrowed))
+    }
+
+    pub(crate) fn try_new_ref(value: T, budget: Option<BudgetRef<'a>>) -> Result<Self, SpillExhausted> {
         let charge = budget
+            .as_deref()
             .map(|budget| budget.hold(size_of::<T>() as u128))
             .transpose()?;
         let value = try_box(value)?;
@@ -33,7 +38,7 @@ impl<'a, T> RecoveryBox<'a, T> {
 impl<T> Drop for RecoveryBox<'_, T> {
     fn drop(&mut self) {
         drop(self.value.take());
-        if let Some(budget) = self.budget {
+        if let Some(budget) = self.budget.as_deref() {
             budget.release(size_of::<T>() as u128);
         }
     }

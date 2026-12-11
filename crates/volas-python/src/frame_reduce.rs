@@ -72,33 +72,28 @@ impl PyDataFrame {
 
     fn bool_result(&self, py: Python<'_>, over: Over, want_any: bool, skipna: bool) -> PyResult<Py<PyAny>> {
         let view = self.read()?;
-        let op = if want_any { Reduction::Any } else { Reduction::All };
-        let options = ReductionOptions {
-            skipna,
-            min_count: 0,
-            nan_policy: volas_core::NanPolicy::Propagate,
+        let op = if want_any {
+            volas_core::BoolReduction::Any
+        } else {
+            volas_core::BoolReduction::All
         };
         match over {
             Over::EveryCell => {
                 let result = py.detach(|| {
-                    let mut budget = MemoryBudget::host_default();
                     let mut col_results = Vec::new();
                     for col in view.columns().iter().filter(|col| reduces(col)) {
-                        col_results
-                            .push(col.reduce(op, None, options, &mut budget).map_err(pyerr)?);
+                        col_results.push(col.reduce_bool(op, skipna));
                     }
-                    volas_core::reduce_scalars(&col_results, op, options, &mut budget)
-                        .map_err(pyerr)
-                })?;
+                    volas_core::reduce_bool_scalars(&col_results, op, skipna)
+                });
                 scalar_to_numpy(py, result)
             }
             Over::EachColumn => {
                 let series = py.detach(|| {
-                    let mut budget = MemoryBudget::host_default();
                     let mut names = Vec::new();
                     let mut values = Vec::new();
                     for (name, col) in view.names().iter().zip(view.columns()).filter(|(_, col)| reduces(col)) {
-                        let s = col.reduce(op, None, options, &mut budget).map_err(pyerr)?;
+                        let s = col.reduce_bool(op, skipna);
                         names.push(name.clone());
                         values.push((DType::Bool, s));
                     }

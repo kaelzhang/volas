@@ -186,6 +186,12 @@ impl Column {
     /// Round each element of a `datetime64[ns]` column on the UTC grid by
     /// `unit_ns` nanoseconds, preserving missing cells as NA.
     pub fn dt_round(&self, unit_ns: i64, mode: Rounding, budget: &mut MemoryBudget) -> Result<Column> {
+        self.datetime_ns()?;
+        if unit_ns <= 0 {
+            return Err(VolasError::Value(
+                "a wall-clock rounding step must be positive".into(),
+            ));
+        }
         self.map_datetime_fixed(
             DType::Datetime,
             "rounded datetime values",

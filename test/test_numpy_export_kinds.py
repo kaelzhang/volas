@@ -8,7 +8,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from volas import DataFrame, errors
+import volas
+from volas import DataFrame, errors, to_datetime
 
 
 SOURCE = Path(__file__).resolve().parents[1] / 'crates' / 'volas-python' / 'src'
@@ -108,3 +109,62 @@ def test_flexible_text_write_keeps_mask_and_noncontiguous_row_order(dtype, fill)
     assert matrix.shape == (3, 1)
     np.testing.assert_array_equal(series, expected)
     np.testing.assert_array_equal(matrix[:, 0], expected)
+
+
+def test_subarray_dtype_export_enforces_base_kind_checks():
+    df_int = DataFrame({'x': [2**24 + 1]})
+    with pytest.raises(errors.PrecisionLossError):
+        df_int['x'].to_numpy(dtype='(2,)f4')
+    with pytest.raises(errors.PrecisionLossError):
+        df_int.to_numpy(dtype='(2,)f4')
+    with pytest.raises(errors.PrecisionLossError):
+        df_int.exec('x', dtype='(2,)f4')
+
+    with pytest.raises(errors.OutOfBoundsError):
+        DataFrame({'x': [1e300]})['x'].to_numpy(dtype='(2,)f4')
+
+    with pytest.raises(errors.InvalidCastValueError):
+        DataFrame({'s': ['café']})['s'].to_numpy(dtype='(2,)S4')
+
+    with pytest.raises(errors.PrecisionLossError):
+        DataFrame({'x': [1.5]})['x'].to_numpy(dtype='(2,)i8')
+
+    with pytest.raises(errors.DTypeError):
+        DataFrame({'s': ['a']})['s'].to_numpy(dtype='(2,)f4')
+
+    with pytest.raises(errors.DTypeError):
+        DataFrame({'x': [1, None]})['x'].to_numpy(dtype='(2,)i4')
+
+    with pytest.raises(errors.DTypeError):
+        DataFrame({'x': [1.0, None]})['x'].to_numpy(dtype='(2,)f4', na_value='bad')
+
+    with pytest.raises(errors.InvalidCastValueError):
+        DataFrame({'s': ['a', None]})['s'].to_numpy(dtype='(2,)S4', na_value='café')
+
+    with pytest.raises(errors.PrecisionLossError):
+        DataFrame({'t': to_datetime(['2024-01-01 00:00:00.5'])})['t'].to_numpy(dtype='(2,)M8[s]')
+
+
+def test_subarray_dtype_export_valid_values_and_fills():
+    out_f4 = DataFrame({'x': [1.0, None]})['x'].to_numpy(dtype='(2,)f4')
+    assert out_f4.shape == (2, 2) and out_f4.dtype == np.float32
+    assert out_f4[0, 0] == 1.0 and out_f4[0, 1] == 1.0
+    assert np.isnan(out_f4[1]).all()
+
+    out_i4 = DataFrame({'x': [1, None]})['x'].to_numpy(dtype='(2,)i4', na_value=-1)
+    assert out_i4.shape == (2, 2) and out_i4.dtype == np.int32
+    np.testing.assert_array_equal(out_i4, np.array([[1, 1], [-1, -1]], dtype=np.int32))
+
+    out_s4 = DataFrame({'s': ['ok', None]})['s'].to_numpy(dtype='(2,)S4', na_value='no')
+    assert out_s4.shape == (2, 2) and out_s4.dtype == np.dtype('S4')
+    np.testing.assert_array_equal(out_s4, np.array([[b'ok', b'ok'], [b'no', b'no']], dtype='S4'))
+
+    out_obj = DataFrame({'x': [1, None]})['x'].to_numpy(dtype='(2,)O')
+    assert out_obj.shape == (2, 2) and out_obj.dtype == object
+    assert out_obj[0, 0] == 1 and out_obj[0, 1] == 1
+    assert out_obj[1, 0] is volas.NA and out_obj[1, 1] is volas.NA
+
+    out_dt = DataFrame({'t': to_datetime(['2024-01-01 00:00:01', None])})['t'].to_numpy(dtype='(2,)M8[s]')
+    assert out_dt.shape == (2, 2) and out_dt.dtype == np.dtype('datetime64[s]')
+    assert out_dt[0, 0] == np.datetime64('2024-01-01T00:00:01', 's')
+    assert np.isnat(out_dt[1]).all()

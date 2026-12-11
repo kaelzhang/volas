@@ -1,6 +1,6 @@
 use crate::guard::RowGuard;
 use crate::guard::Slide;
-pub(crate) use beta::beta_pass;
+pub(crate) use beta::{beta_pass, beta_selected_pass};
 use volas_numeric::exact::shifted_terms;
 use volas_numeric::exact::{deviation, spread, Accumulator, Anchors, Csum};
 use volas_numeric::window::FlatRun;
@@ -13,10 +13,10 @@ pub(crate) use beta::{beta_step_at, BETA_STATE};
 // Statistic — rolling regression & dispersion
 // ---------------------------------------------------------------------------
 
-fn linreg_fit_pass<const BOUNDED: bool, const SELECTED: bool>(data: &[f64], period: usize, rows: RegressionRows<'_>, states: &mut impl crate::pass::StateSink, line: LinregLine, project: impl Fn(f64, f64) -> f64) -> Vec<f64> {
-    let (out, finite) = linreg_fit_with::<BOUNDED, SELECTED>(data, period, rows, states, line, &project);
+fn linreg_fit_pass<const BOUNDED: bool, const SELECTED: bool>(data: &[f64], period: usize, rows: RegressionRows<'_>, states: &mut impl crate::pass::StateSink, line: LinregLine) -> Vec<f64> {
+    let (out, finite) = linreg_fit_with::<BOUNDED, SELECTED>(data, period, rows, states, line);
     if finite { out } else {
-        linreg_nonfinite::<SELECTED>(data, period, rows, states, line, &project)
+        linreg_nonfinite::<SELECTED>(data, period, rows, states, line)
     }
 }
 
@@ -26,38 +26,42 @@ struct RegressionRows<'a> {
     selected: &'a [usize],
 }
 
-impl<'a> RegressionRows<'a> {
-    fn anchors<const SELECTED: bool>(self, period: usize) -> impl FnMut(usize) -> bool + 'a {
-        let mut contiguous = Anchors::from(self.origin, period);
-        let mut previous_block = None;
-        move |i| {
-            if !SELECTED { return contiguous.step(); }
-            // Each physical block contains at most one window of observations.
-            // Its first residual still lies inside any full fit in that block.
-            let block = (self.origin + self.selected[i]) / period;
-            previous_block.replace(block) != Some(block)
-        }
+impl RegressionRows<'_> {
+    #[inline(always)]
+    fn position<const SELECTED: bool>(self, i: usize) -> usize {
+        if SELECTED { self.origin + self.selected[i] } else { self.origin + i }
     }
+}
+
+/// Shared block-anchor update for LinearRegression (batch & resume) and Bollinger (resume).
+/// Re-anchors when the window restarted or `row` enters a new `period`-sized block.
+#[inline(always)]
+pub(crate) fn block_anchor_step(
+    period: usize,
+    previous_observation: Option<usize>,
+    row: usize,
+    value: Option<f64>,
+    restarted: bool,
+    previous_anchor: f64,
+) -> (f64, bool) {
+    let first_in_block = previous_observation.is_none_or(|prev| prev / period != row / period);
+    let reanchor = restarted || (value.is_some() && first_in_block);
+    let k = if reanchor { value.unwrap_or(f64::NAN) } else { previous_anchor };
+    (k, reanchor)
 }
 
 #[cold]
 #[inline(never)]
-fn linreg_nonfinite<const SELECTED: bool>(data: &[f64], period: usize, input_rows: RegressionRows<'_>, states: &mut impl crate::pass::StateSink, line: LinregLine, project: &impl Fn(f64, f64) -> f64) -> Vec<f64> {
+fn linreg_nonfinite<const SELECTED: bool>(data: &[f64], period: usize, input_rows: RegressionRows<'_>, states: &mut impl crate::pass::StateSink, line: LinregLine) -> Vec<f64> {
     states.restart();
     let n = data.len();
-    let p = period as f64;
-    let (sum_x, divisor) = linreg_x_sums(period);
     let Some(mut out) = states.output(n, f64::NAN) else {
         return Vec::new();
     };
-    let workspace = states.workspace();
     let live = crate::pass::output_resident(states, &out);
-    let spill = match crate::admission::admit_wide_spill(
-        period,
-        workspace.as_ref(),
-        live,
-        "linear regression recovery",
-    ) {
+    let spill = match crate::admission::require_workspace(states.workspace(), "linear regression recovery")
+        .and_then(|ws| crate::admission::admit_wide_spill(period, &ws, live, "linear regression recovery"))
+    {
         Ok(spill) => spill,
         Err(err) => {
             states.allocation_failed(err);
@@ -65,8 +69,8 @@ fn linreg_nonfinite<const SELECTED: bool>(data: &[f64], period: usize, input_row
         }
     };
     let memory = || volas_core::VolasError::Memory("cannot reserve linear regression recovery".into());
-    let mut anchors = input_rows.anchors::<SELECTED>(period);
     let mut k = data[0];
+    let mut prev_pos = None;
     let mut bad = 0usize;
     let mut flat_run = 0;
     let (mut sum_d, mut sum_ad) = (Csum::default(), Csum::default());
@@ -77,9 +81,9 @@ fn linreg_nonfinite<const SELECTED: bool>(data: &[f64], period: usize, input_row
         } else {
             0
         };
-        if anchors(i) {
-            k = data[i];
-        }
+        let pos = input_rows.position::<SELECTED>(i);
+        (k, _) = block_anchor_step(period, prev_pos, pos, Some(data[i]), i == 0, k);
+        prev_pos = Some(pos);
         let entering = data[i];
         let came_in = entering.is_finite();
         if !came_in {
@@ -91,7 +95,13 @@ fn linreg_nonfinite<const SELECTED: bool>(data: &[f64], period: usize, input_row
             bad -= 1;
         }
         if amort.is_none() {
-            linreg_slide(&mut sum_d, &mut sum_ad, p, came_in.then_some(entering), leaving.filter(|_| went_out));
+            linreg_slide_step(
+                &mut sum_d,
+                &mut sum_ad,
+                came_in.then_some(entering),
+                leaving.filter(|_| went_out).into_iter().map(|v| (period, v)),
+                i > 0,
+            );
         }
         let full = i + 1 >= period;
         let rows = &data[(i + 1).saturating_sub(period)..=i];
@@ -130,38 +140,29 @@ fn linreg_nonfinite<const SELECTED: bool>(data: &[f64], period: usize, input_row
             continue;
         }
         let value = if bad != 0 {
-            project(f64::NAN, f64::NAN)
-        } else if flat_run == period && period > 1 {
-            project(0.0, entering)
+            line.project::<false>(period, f64::NAN, f64::NAN)
         } else {
-            let fit = linreg_fit_of::<false>(p, sum_x, divisor, k, &sd, &sad);
-            let projected = project(fit.0, fit.1);
-            if linreg_projection_fits(fit, projected, line, period, k, &sd, &sad) {
-                projected
-            } else {
-                let a = match &mut amort {
-                    Some(a) => a,
-                    None => {
-                        let mut a = volas_numeric::window::SlidingLinearState::with_budget(Some(&spill));
-                        if a.try_step(i, period, data).is_err() {
+            let flat = (flat_run == period && period > 1).then_some(entering);
+            match linreg_try_fast_project::<false>(period, line, k, &sd, &sad, flat) {
+                Ok(projected) => projected,
+                Err(fit_finite) => {
+                    let a = match &mut amort {
+                        Some(a) => a,
+                        None => {
+                            let mut a = volas_numeric::window::SlidingLinearState::with_budget(Some(&spill));
+                            if a.try_step(i, period, data).is_err() {
+                                states.allocation_failed(memory());
+                                return Vec::new();
+                            }
+                            amort.insert(a)
+                        }
+                    };
+                    match linreg_recover_project(a, period, line, k, fit_finite, &spill) {
+                        Ok(value) => value,
+                        Err(_) => {
                             states.allocation_failed(memory());
                             return Vec::new();
                         }
-                        amort.insert(a)
-                    }
-                };
-                let recovered = if fit_is_finite(fit) {
-                    a.with_sums(|sy, sxy| {
-                        linreg_recovery::try_linreg_exact_with_unit(sy, sxy, period, line, 1.0, Some(&spill))
-                    })
-                } else {
-                    linreg_recovery::read_sliding(a, period, line, k, (sum_x, divisor), Some(&spill), project)
-                };
-                match recovered {
-                    Ok(value) => value,
-                    Err(_) => {
-                        states.allocation_failed(memory());
-                        return Vec::new();
                     }
                 }
             }
@@ -179,27 +180,25 @@ volas_numeric::fma_dispatch! {
 /// removes `period·leaving` before updating `Σy`. The fit shifts both at the
 /// window anchor ([`linreg_fit_of`]) to preserve the trend through cancellation.
 /// The pass also reports whether its running sums and fits stayed finite.
-fn linreg_fit_with[const BOUNDED: bool, const SELECTED: bool]::[BOUNDED, SELECTED](data: &[f64], period: usize, input_rows: RegressionRows<'_>, states: &mut impl crate::pass::StateSink, line: LinregLine, project: &impl Fn(f64, f64) -> f64) -> (Vec<f64>, bool) {
+fn linreg_fit_with[const BOUNDED: bool, const SELECTED: bool]::[BOUNDED, SELECTED](data: &[f64], period: usize, input_rows: RegressionRows<'_>, states: &mut impl crate::pass::StateSink, line: LinregLine) -> (Vec<f64>, bool) {
     let n = data.len();
     if period == 0 || period > n || input_rows.origin.checked_add(n).is_none() {
-        return (states.output(n, project(f64::NAN, f64::NAN)).unwrap_or_default(), true);
+        return (states.output(n, line.project::<BOUNDED>(period, f64::NAN, f64::NAN)).unwrap_or_default(), true);
     }
-    let p = period as f64;
-    let (sum_x, divisor) = linreg_x_sums(period);
     let Some(mut out) = states.output(n, f64::NAN) else { return (Vec::new(), true); };
-    let mut anchors = input_rows.anchors::<SELECTED>(period);
     let mut k = data[0];
+    let mut prev_pos = None;
     let mut finite = true;
     let mut flat_run = 0;
     let (mut sum_d, mut sum_ad) = (Csum::default(), Csum::default());
     for i in 0..n {
         flat_run = crate::raw::kernels::flat_run_length(data, i, flat_run, period);
-        if anchors(i) {
-            k = data[i];
-        }
+        let pos = input_rows.position::<SELECTED>(i);
+        (k, _) = block_anchor_step(period, prev_pos, pos, Some(data[i]), i == 0, k);
+        prev_pos = Some(pos);
         let entering = data[i];
         let leaving = (i >= period).then(|| data[i - period]);
-        linreg_slide(&mut sum_d, &mut sum_ad, p, Some(entering), leaving);
+        linreg_slide_step(&mut sum_d, &mut sum_ad, Some(entering), leaving.into_iter().map(|v| (period, v)), i > 0);
         let full = i + 1 >= period;
         let rows = &data[(i + 1).saturating_sub(period)..=i];
         if full && !(sum_d.is_exact() && sum_ad.is_exact()) {
@@ -219,13 +218,13 @@ fn linreg_fit_with[const BOUNDED: bool, const SELECTED: bool]::[BOUNDED, SELECTE
         if !full {
             continue;
         }
-        let value = if flat_run == period && period > 1 {
-            project(0.0, entering)
-        } else {
-            let fit = linreg_fit_of::<BOUNDED>(p, sum_x, divisor, k, &sum_d, &sum_ad);
-            let value = project(fit.0, fit.1);
-            finite &= linreg_projection_fits(fit, value, line, period, k, &sum_d, &sum_ad);
-            value
+        let flat = (flat_run == period && period > 1).then_some(entering);
+        let value = match linreg_try_fast_project::<BOUNDED>(period, line, k, &sum_d, &sum_ad, flat) {
+            Ok(value) => value,
+            Err(_) => {
+                finite = false;
+                f64::NAN
+            }
         };
         out[i] = value;
     }
@@ -245,10 +244,6 @@ fn linreg_sums(rows: &[f64], admit: impl Fn(f64) -> bool) -> (Csum, Csum) {
 
 fn linreg_sums_by(rows: &[f64], term: impl Fn(f64) -> Option<f64>) -> (Csum, Csum) {
     linreg_sums_iter(rows.iter().copied().map(&term), rows.len())
-}
-
-fn linreg_scaled_sums(rows: impl Iterator<Item = f64> + Clone, period: usize, scale_exp: i32) -> (Csum, Csum) {
-    linreg_sums_iter(rows.map(|value| Some(volas_numeric::ieee::shift(value, -scale_exp))), period)
 }
 
 pub(crate) fn linreg_sums_iter(rows: impl Iterator<Item = Option<f64>> + Clone, period: usize) -> (Csum, Csum) {
@@ -359,20 +354,33 @@ fn linreg_x_sums(period: usize) -> (f64, f64) {
     (sum_x, sum_x * sum_x - p * sum_x_sqr)
 }
 
-/// Slide `(Σy, Σ age·y)` one bar: every retained point ages by one (`Σ age·y` gains
-/// the old `Σy`), the leaving point (if it was in the sums) drops its `period·y`, then
-/// `Σy` takes the entering point and drops the leaving one.
+/// Slide `(Σy, Σ age·y)` one step: every retained point ages by one (`Σ age·y` gains
+/// the old `Σy`), leaving points drop `age·y`, then `Σy` takes the entering point and
+/// drops the leaving ones. Shared by batch (`statistic.rs`) and resume (`resume/ring/update.rs`).
 #[inline(always)]
-fn linreg_slide(sum_y: &mut Csum, sum_xy: &mut Csum, p: f64, entering: Option<f64>, leaving: Option<f64>) {
-    sum_xy.add_sum(sum_y);
-    if let Some(l) = leaving {
-        sum_xy.sub_prod(p, l);
+pub(crate) fn linreg_slide_step(
+    sum_y: &mut Csum,
+    sum_xy: &mut Csum,
+    entering: Option<f64>,
+    leaving: impl Iterator<Item = (usize, f64)> + Clone,
+    has_remaining: bool,
+) {
+    if has_remaining {
+        sum_xy.add_sum(sum_y);
+        for (age, value) in leaving.clone() {
+            sum_xy.sub_prod(age as f64, value);
+        }
+    } else {
+        *sum_y = Csum::default();
+        *sum_xy = Csum::default();
     }
     if let Some(e) = entering {
         sum_y.add(e);
     }
-    if let Some(l) = leaving {
-        sum_y.sub(l);
+    if has_remaining {
+        for (_, l) in leaving {
+            sum_y.sub(l);
+        }
     }
 }
 
@@ -405,18 +413,38 @@ pub fn stddev_pass(data: &[f64], period: usize, nbdev: f64, origin: usize, state
     rolling_var(data, period, origin, states, Some(nbdev))
 }
 
+pub(crate) fn stddev_selected_pass(
+    data: &[f64], period: usize, nbdev: f64, origin: usize, positions: &[usize],
+    states: &mut impl crate::pass::StateSink,
+) -> Vec<f64> {
+    if data.is_empty() || period == 0 || data.len() != positions.len() {
+        return states.output(data.len(), f64::NAN).unwrap_or_default();
+    }
+    var_nonfinite_with(data, period, origin, Some(positions), states, Some(nbdev))
+}
+
 #[cold]
 #[inline(never)]
 fn var_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, stddev: Option<f64>) -> Vec<f64> {
+    var_nonfinite_with(data, period, origin, None, states, stddev)
+}
+
+#[cold]
+#[inline(never)]
+fn var_nonfinite_with(
+    data: &[f64], period: usize, origin: usize, positions: Option<&[usize]>,
+    states: &mut impl crate::pass::StateSink, stddev: Option<f64>,
+) -> Vec<f64> {
     states.restart();
     let n = data.len();
     let p = period as f64;
     let Some(mut out) = states.output(n, f64::NAN) else {
         return Vec::new();
     };
-    let workspace = states.workspace();
     let live = crate::pass::output_resident(states, &out);
-    let spill = match crate::admission::admit_wide_spill(period, workspace.as_ref(), live, "variance recovery") {
+    let spill = match crate::admission::require_workspace(states.workspace(), "variance recovery")
+        .and_then(|ws| crate::admission::admit_wide_spill(period, &ws, live, "variance recovery"))
+    {
         Ok(spill) => spill,
         Err(err) => {
             states.allocation_failed(err);
@@ -433,7 +461,16 @@ fn var_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut impl c
     let row = |j: usize| data[j];
     for i in 0..n {
         let x = data[i];
-        let anchor = anchors.step();
+        let anchor = match positions {
+            Some(pos) => {
+                if i == 0 {
+                    (origin + pos[0]).is_multiple_of(period)
+                } else {
+                    (origin + pos[i - 1]) / period != (origin + pos[i]) / period
+                }
+            }
+            None => anchors.step(),
+        };
         if anchor {
             k = x;
         }
@@ -623,44 +660,82 @@ fn linreg_point_wide(m: f64, b: f64, x: f64) -> f64 {
     volas_numeric::scale::widened([m, b], 1, |[m, b]| b + m * x)
 }
 
-volas_numeric::fma_dispatch! {
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
-pub(crate) fn linreg_borrowed(
-    rows: impl Iterator<Item = f64> + Clone, period: usize, line: LinregLine, anchor: f64, sum: &Csum, age_sum: &Csum,
-    flat: Option<f64>,
-) -> f64 {
-    let project = |slope: f64, intercept: f64| match line {
-        LinregLine::Value => linreg_point(slope, intercept, (period - 1) as f64),
-        LinregLine::Slope => slope,
-        LinregLine::Intercept => intercept,
-        LinregLine::Angle => slope.atan() * (180.0 / std::f64::consts::PI),
-        LinregLine::Forecast => linreg_point(slope, intercept, period as f64),
-    };
-    if let Some(level) = flat {
-        return project(0.0, level);
-    }
-    if period == 1 {
-        return project(0.0, anchor);
-    }
-    let (sum_x, divisor) = linreg_x_sums(period);
-    let fit = linreg_fit_of::<false>(period as f64, sum_x, divisor, anchor, sum, age_sum);
-    let value = project(fit.0, fit.1);
-    if linreg_projection_fits(fit, value, line, period, anchor, sum, age_sum) {
-        return value;
-    }
-    if fit_is_finite(fit) {
-        linreg_recovery::exact_projection_rows(rows, period, line)
-    } else {
-        linreg_recovery::read_borrowed(rows, period, line, anchor, sum_x, divisor, project)
+impl LinregLine {
+    /// Single projection rule for all 5 linear regression outputs, shared by batch and resume.
+    #[inline(always)]
+    pub(crate) fn project<const BOUNDED: bool>(self, period: usize, slope: f64, intercept: f64) -> f64 {
+        let point = |x| if BOUNDED { intercept + slope * x } else { linreg_point(slope, intercept, x) };
+        match self {
+            Self::Value => point(period.saturating_sub(1) as f64),
+            Self::Slope => slope,
+            Self::Intercept => intercept,
+            Self::Angle => slope.atan() * (180.0 / std::f64::consts::PI),
+            Self::Forecast => point(period as f64),
+        }
     }
 }
 
+/// Fast-path linear regression projection shared by batch and resume.
+/// Returns `Ok(value)` when the fast fit is trusted, or `Err(fit_is_finite)` when recovery is needed.
+#[inline(always)]
+pub(crate) fn linreg_try_fast_project<const BOUNDED: bool>(
+    period: usize,
+    line: LinregLine,
+    anchor: f64,
+    sum_y: &Csum,
+    sum_xy: &Csum,
+    flat: Option<f64>,
+) -> Result<f64, bool> {
+    if let Some(level) = flat {
+        return Ok(line.project::<BOUNDED>(period, 0.0, level));
+    }
+    if period == 1 {
+        return Ok(line.project::<BOUNDED>(period, 0.0, anchor));
+    }
+    let (sum_x, divisor) = linreg_x_sums(period);
+    let fit = linreg_fit_of::<BOUNDED>(period as f64, sum_x, divisor, anchor, sum_y, sum_xy);
+    let projected = line.project::<BOUNDED>(period, fit.0, fit.1);
+    if linreg_projection_fits(fit, projected, line, period, anchor, sum_y, sum_xy) {
+        Ok(projected)
+    } else {
+        Err(fit_is_finite(fit))
+    }
+}
+
+/// Budgeted loss-of-precision recovery projection shared by batch and resume.
+#[cold]
+#[inline(never)]
+pub(crate) fn linreg_recover_project(
+    amort: &volas_numeric::window::SlidingLinearState<'_>,
+    period: usize,
+    line: LinregLine,
+    anchor: f64,
+    fit_finite: bool,
+    budget: &volas_numeric::SpillBudget,
+) -> Result<f64, volas_numeric::SpillExhausted> {
+    if fit_finite {
+        amort.with_sums(|sy, sxy| {
+            linreg_recovery::try_linreg_exact_with_unit(sy, sxy, period, line, 1.0, budget)
+        })
+    } else {
+        let (sum_x, divisor) = linreg_x_sums(period);
+        linreg_recovery::read_sliding(
+            amort,
+            period,
+            line,
+            anchor,
+            (sum_x, divisor),
+            budget,
+            |m, b| line.project::<false>(period, m, b),
+        )
+    }
 }
 
 /// Linear regression with prices known bounded when `bounded` is true.
 pub fn linreg_pass_with(data: &[f64], period: usize, line: LinregLine, origin: usize, bounded: bool, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
-    if bounded { linreg_project::<true>(data, period, line, origin, states) }
-    else { linreg_project::<false>(data, period, line, origin, states) }
+    let rows = RegressionRows { origin, selected: &[] };
+    if bounded { linreg_fit_pass::<true, false>(data, period, rows, states, line) }
+    else { linreg_fit_pass::<false, false>(data, period, rows, states, line) }
 }
 
 /// Fit selected residuals using their absolute bar positions for the anchor phase.
@@ -668,44 +743,9 @@ pub(super) fn linreg_residuals(data: &[f64], period: usize, origin: usize, selec
     states: &mut impl crate::pass::StateSink,
 ) -> Vec<f64> {
     let rows = RegressionRows { origin, selected };
-    let end = period.saturating_sub(1) as f64;
     if bounded {
-        linreg_fit_pass::<true, true>(data, period, rows, states, LinregLine::Value, |m, b| {
-            b + m * end
-        })
+        linreg_fit_pass::<true, true>(data, period, rows, states, LinregLine::Value)
     } else {
-        linreg_fit_pass::<false, true>(data, period, rows, states, LinregLine::Value, |m, b| {
-            linreg_point(m, b, end)
-        })
-    }
-}
-
-fn linreg_project<const BOUNDED: bool>(data: &[f64], period: usize, line: LinregLine, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
-    let rows = RegressionRows { origin, selected: &[] };
-    let point = |m, b, x| {
-        if BOUNDED { b + m * x } else { linreg_point(m, b, x) }
-    };
-    match line {
-        LinregLine::Value => {
-            linreg_fit_pass::<BOUNDED, false>(data, period, rows, states, line, |m, b| {
-                point(m, b, period.saturating_sub(1) as f64)
-            })
-        }
-        LinregLine::Slope => {
-            linreg_fit_pass::<BOUNDED, false>(data, period, rows, states, line, |m, _| m)
-        }
-        LinregLine::Intercept => {
-            linreg_fit_pass::<BOUNDED, false>(data, period, rows, states, line, |_, b| b)
-        }
-        LinregLine::Angle => {
-            linreg_fit_pass::<BOUNDED, false>(data, period, rows, states, line, |m, _| {
-                m.atan() * (180.0 / std::f64::consts::PI)
-            })
-        }
-        LinregLine::Forecast => {
-            linreg_fit_pass::<BOUNDED, false>(data, period, rows, states, line, |m, b| {
-                point(m, b, period as f64)
-            })
-        }
+        linreg_fit_pass::<false, true>(data, period, rows, states, LinregLine::Value)
     }
 }

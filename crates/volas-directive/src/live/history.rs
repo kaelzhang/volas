@@ -383,7 +383,7 @@ impl PartialEq for CheckpointRef {
 }
 
 impl ComputedMeta {
-    fn record_checkpoint(
+    pub(super) fn record_checkpoint(
         &mut self, checkpoint: std::result::Result<CheckpointRef, Option<VolasError>>, lead_start: Option<usize>,
     ) -> bool {
         let was_raw = self.has_raw_checkpoint();
@@ -509,10 +509,16 @@ impl LiveFrame {
     }
 
     pub(super) fn update_computed_anchors_with<T>(
-        &mut self, name: &str, anchors: Vec<Checkpoint>, cap: Option<u64>,
+        &mut self, name: &str, anchors: Vec<Checkpoint>, cap: Option<u64>, restarts: bool,
         commit: impl FnOnce(&mut Self, u128) -> Result<T>,
     ) -> Result<T> {
         if anchors.is_empty() { return commit(self, 0); }
+        if restarts {
+            let fresh = Anchors::default();
+            let out = fresh.keep_all_after(anchors, cap, |anchor_bytes| commit(self, anchor_bytes))?;
+            self.install_computed_anchors(name, fresh);
+            return Ok(out);
+        }
         let owner = self.require_computed(name)?.anchors.try_share_in(cap)?;
         owner.keep_all_after(anchors, cap, |anchor_bytes| commit(self, anchor_bytes))
     }

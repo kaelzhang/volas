@@ -107,9 +107,42 @@ fn quiet_f32(value: f32) -> f32 {
     f32::from_bits(bits | ((nan as u32) << 22))
 }
 
+/// Frozen column selection for `fill_into`. A mutable Python `list` is
+/// snapshotted to column indices whenever `na_value` may run Python callbacks;
+/// without `na_value`, no callback runs and the zero-allocation borrow suffices.
+enum FillSelection<'a, 'py> {
+    Borrowed(Option<&'a FillNames<'py>>),
+    Snapshot(Vec<usize>),
+}
+
+impl FillSelection<'_, '_> {
+    fn width(&self, frame: &DataFrame) -> usize {
+        match self {
+            Self::Borrowed(columns) => columns.map_or_else(|| frame.width(), FillNames::len),
+            Self::Snapshot(indices) => indices.len(),
+        }
+    }
+
+    fn visit(
+        &self,
+        frame: &DataFrame,
+        mut visit: impl FnMut(usize, usize) -> PyResult<()>,
+    ) -> PyResult<()> {
+        match self {
+            Self::Borrowed(columns) => visit_fill_columns(frame, *columns, visit),
+            Self::Snapshot(indices) => {
+                for (dest, &source) in indices.iter().enumerate() {
+                    visit(dest, source)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 fn fill_array<T: numpy::Element + Copy>(
     view: &crate::frame::Fresh<'_>,
-    columns: Option<&FillNames<'_>>,
+    columns: &FillSelection<'_, '_>,
     out: &Bound<'_, PyAny>,
     fill: Option<&Bound<'_, PyAny>>,
     dtype: volas_core::DType,
@@ -119,11 +152,10 @@ fn fill_array<T: numpy::Element + Copy>(
     let frame = view.physical().frame();
     let rows = view.rows();
     use numpy::PyUntypedArrayMethods;
-    let width = columns.map_or_else(|| frame.width(), FillNames::len);
+    let width = columns.width(frame);
     check_fill_shape(out.cast::<numpy::PyArray2<T>>()?.shape(), rows, width)?;
-    let missing = fill.is_some() && visit_fill_missing(view, columns)?;
     let mut filler = f64::NAN;
-    if let Some(value) = fill.filter(|_| missing) {
+    if let Some(value) = fill {
         let target = if dtype == volas_core::DType::F32 {
             numpy::dtype::<f32>(value.py())
         } else {
@@ -136,7 +168,7 @@ fn fill_array<T: numpy::Element + Copy>(
             "fill_into needs a float destination, not {dtype}"
         )))
     })?;
-    visit_fill_columns(frame, columns, |_, source| {
+    columns.visit(frame, |_, source| {
         let (col, start) = view.cells(source);
         crate::export_target::check_float(
             col,
@@ -155,9 +187,12 @@ fn fill_array<T: numpy::Element + Copy>(
     let Some(mut array) = output.cells() else {
         return Ok(());
     };
-    visit_fill_columns(frame, columns, |dest, source| {
+    columns.visit(frame, |dest, source| {
         let (col, start) = view.cells(source);
-        for (offset, slot) in array.column_mut(dest).iter_mut().enumerate() {
+        let mut col_out = array.column_mut(dest).ok_or_else(|| {
+            crate::errors::val_err(format!("fill_into: destination column {dest} out of range"))
+        })?;
+        for (offset, slot) in col_out.iter_mut().enumerate() {
             let row = start + offset;
             *slot = if col.is_valid(row) {
                 cell(col, row)
@@ -167,19 +202,6 @@ fn fill_array<T: numpy::Element + Copy>(
         }
         Ok(())
     })
-}
-
-fn visit_fill_missing(
-    view: &crate::frame::Fresh<'_>,
-    columns: Option<&FillNames<'_>>,
-) -> PyResult<bool> {
-    let mut missing = false;
-    visit_fill_columns(view.physical().frame(), columns, |_, source| {
-        let (col, start) = view.cells(source);
-        missing |= (start..start + view.rows()).any(|row| !col.is_valid(row));
-        Ok(())
-    })?;
-    Ok(missing)
 }
 
 #[pymethods]
@@ -575,17 +597,31 @@ impl PyDataFrame {
         let df = view.physical().frame();
         let columns = columns.as_ref();
         // Resolve every requested column first (so missing names raise KeyError
-        // before dtype checks), then validate all selected dtypes before writing,
-        // without allocating a column-index buffer.
-        visit_fill_columns(df, columns, |_, _| Ok(()))?;
+        // before dtype checks). Snapshot a mutable list when `na_value` may run
+        // Python callbacks; otherwise keep the zero-allocation borrow.
+        let selection = if na_value.is_some() && matches!(columns, Some(FillNames::List(_))) {
+            let len = columns.map_or(0, FillNames::len);
+            let bytes = (len as u128).saturating_mul(std::mem::size_of::<usize>() as u128);
+            MemoryBudget::host_default()
+                .check_transient(len, bytes, "fill_into columns")
+                .map_err(pyerr)?;
+            let mut indices = Vec::with_capacity(len);
+            visit_fill_columns(df, columns, |_, j| {
+                indices.push(j);
+                Ok(())
+            })?;
+            FillSelection::Snapshot(indices)
+        } else {
+            visit_fill_columns(df, columns, |_, _| Ok(()))?;
+            FillSelection::Borrowed(columns)
+        };
         let float_target = numpy::dtype::<f64>(out.py());
-        visit_fill_columns(df, columns, |_, j| {
+        selection.visit(df, |_, j| {
             let dtype = view.cells(j).0.dtype();
             let name = df.names()[j].as_str();
             crate::export_target::admit_dtypes(
                 &float_target,
                 std::iter::once((dtype, Some(name))),
-                true,
                 |name| {
                     let name = name.expect("fill_into column has a name");
                     format!("fill_into: column {name:?} is a string column (no float value) — exclude it via columns=")
@@ -596,7 +632,7 @@ impl PyDataFrame {
         if out.cast::<numpy::PyArray2<f32>>().is_ok() {
             return fill_array(
                 &view,
-                columns,
+                &selection,
                 out,
                 na_value,
                 volas_core::DType::F32,
@@ -610,7 +646,7 @@ impl PyDataFrame {
         if out.cast::<numpy::PyArray2<f64>>().is_ok() {
             return fill_array(
                 &view,
-                columns,
+                &selection,
                 out,
                 na_value,
                 volas_core::DType::F64,

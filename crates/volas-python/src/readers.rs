@@ -144,9 +144,11 @@ pub fn read_csv(
     };
     // The path stays live with the reader. Each argument sequence is refused
     // before by its own items, as every argument sequence is.
-    budget
+    let mut scope = budget.scope();
+    scope
         .charge_persistent(1, path.capacity() as u128, "CSV path")
         .map_err(pyerr)?;
+    scope.commit();
 
     // Validate static options before reading the file from disk.
     // A bool is not a position (Python's `bool` is an `int`): `False` asks for no

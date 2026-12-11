@@ -232,9 +232,10 @@ def test_text_columns_keep_their_numpy_conversion_and_frame_refusal():
         DataFrame({'x': ['a'], 'y': [1.0]}).to_numpy(dtype='datetime64[ns]')
 
 
-def test_native_fill_errors_come_from_the_target_and_only_for_missing_cells():
+def test_native_fill_errors_come_from_the_target_even_without_missing_cells():
     complete = DataFrame({'x': np.array([1.0, 2.0])})
-    assert complete.to_numpy(dtype='float64', na_value='x').ravel().tolist() == [1.0, 2.0]
+    with pytest.raises(errors.DTypeError):
+        complete.to_numpy(dtype='float64', na_value='x')
     holes = DataFrame({'x': [1.0, None]})
     with pytest.raises(TypeError):
         holes.to_numpy(dtype='float64', na_value='x')

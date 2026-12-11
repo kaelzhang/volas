@@ -168,6 +168,32 @@ impl QuotientSum {
     }
 
     /// Add a ratio of exact sums for fallible exact quotient recovery.
+    pub fn try_add_weighted_expansion_ratio_in(
+        &mut self,
+        num: &crate::wide::WideExpansion<'_>,
+        den: &crate::wide::WideExpansion<'_>,
+        weight: Wide,
+        budget: &SpillBudget,
+    ) -> Result<(), SpillExhausted> {
+        if den.is_empty() || !num.is_finite() || !den.is_finite() || !weight.is_finite() {
+            self.special += (num.sign_f64() / den.sign_f64()) * weight.parts().0;
+        } else if !num.is_empty() && !weight.is_zero() {
+            if let ([n], [d]) = (num.words_slice(), den.words_slice()) {
+                return self.try_add_weighted_ratio_in(*n, *d, weight, budget);
+            }
+            let (num_sum, num_bytes) = num.try_to_wide_sum_and_spill_bytes()?;
+            let (den_sum, den_bytes) = den.try_to_wide_sum_and_spill_bytes()?;
+            let extra = (size_of::<(WideSum, WideSum)>() as u128)
+                .saturating_add(num_bytes)
+                .saturating_add(den_bytes);
+            self.try_push_term(budget, extra, || {
+                let parts = crate::partials::try_box((num_sum, den_sum))?;
+                Ok(ExactTerm::WeightedSumRatio { parts, weight })
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn try_add_weighted_sum_ratio_in(
         &mut self, num: WideSum, den: WideSum, weight: Wide, budget: &SpillBudget,
     ) -> Result<(), SpillExhausted> {
@@ -236,6 +262,21 @@ impl QuotientSum {
     /// and signed-denominator semantics.
     #[cold]
     #[inline(never)]
+    pub fn try_ratio_of_expansions<'a>(
+        num: &crate::wide::WideExpansion<'a>,
+        mut den: crate::wide::WideExpansion<'a>,
+    ) -> Result<f64, SpillExhausted> {
+        if den.is_empty() || !num.is_finite() || !den.is_finite() {
+            return Ok(num.sign_f64() / den.sign_f64());
+        }
+        let neg = den.is_negative();
+        if neg {
+            den.negate_in_place();
+        }
+        let q = num.try_divided_by_exact_ref(&den)?.unwrap_or(f64::NAN);
+        Ok(if neg { -q } else { q })
+    }
+
     pub fn ratio_of_sums(num: WideSum, den: WideSum) -> f64 {
         if den.is_empty() || !num.is_finite() || !den.is_finite() {
             return num.sign_f64() / den.sign_f64();

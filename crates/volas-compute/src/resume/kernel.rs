@@ -311,7 +311,7 @@ impl IndicatorKernel {
         match *self {
             Self::HistoricalVolatility { period, .. } if options.nan_policy == NanPolicy::Omit => {
                 // A log return participates only when both neighboring participating
-                // prices are finite and strictly positive.
+                // prices are strictly positive (including +inf).
                 let close = inputs[0];
                 let mut previous = false;
                 let mut remaining = period.saturating_sub(1);
@@ -323,7 +323,7 @@ impl IndicatorKernel {
                         continue;
                     }
                     let price = close.get_f64(row);
-                    let positive = price.is_finite() && price > 0.0;
+                    let positive = price > 0.0;
                     if previous && positive {
                         remaining = remaining.saturating_sub(1);
                     }

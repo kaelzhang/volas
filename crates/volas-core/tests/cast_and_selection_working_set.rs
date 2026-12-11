@@ -74,7 +74,7 @@ fn cast_refusal_precedes_conversion_and_keeps_prior_commitments() {
     let target = CastTarget::Datetime { unit: "s" };
     for (cap, exceeds_cap) in [(15, true), (16, false)] {
         let mut budget = MemoryBudget::with_cap(Some(cap));
-        budget.charge_persistent(1, 8, "resident values").unwrap();
+        { let mut scope = budget.scope(); scope.charge_persistent(1, 8, "resident values").unwrap(); scope.commit(); }
         let input = invalid.storage_identity();
         let err = invalid.astype_in_budget(target, &mut budget).unwrap_err();
         if exceeds_cap {
@@ -230,7 +230,7 @@ fn index_take_reuses_the_admitted_label_layout() {
     let persistent = wanted.slice_bytes(0, rows.len()) + (rows.len() * size_of::<i64>()) as u128;
     let peak = persistent + (rows.len() * size_of::<usize>()) as u128;
     let mut short = MemoryBudget::with_cap(Some(peak as u64 + 7));
-    short.charge_persistent(1, 8, "resident values").unwrap();
+    { let mut scope = short.scope(); scope.charge_persistent(1, 8, "resident values").unwrap(); scope.commit(); }
     let (err, _, bytes) = measure(|| nullable.drop_missing(&mut short));
     assert!(matches!(err, Err(VolasError::Memory(message)) if message.contains("drop missing series bytes")));
     assert!(bytes < 1024, "the refusal allocated {bytes} bytes");

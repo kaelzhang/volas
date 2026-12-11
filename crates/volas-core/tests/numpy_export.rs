@@ -79,7 +79,6 @@ fn checked_float_exports_reject_out_of_domain_datetime_nanoseconds() {
     let df = DataFrame::new(vec!["when".into()], vec![column], None).unwrap();
     assert!(matches!(df.to_row_major_f64(), Err(VolasError::PrecisionLoss(message))
         if message.contains("when") && message.contains(&epoch.to_string())));
-    assert_eq!(df.to_row_major_i64().unwrap(), (vec![epoch], 1, 1));
 }
 
 #[test]

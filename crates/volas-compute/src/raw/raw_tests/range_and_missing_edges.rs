@@ -124,14 +124,30 @@ fn correl_and_beta_windows_holding_a_missing_row_are_missing() {
 }
 
 #[test]
-fn dpo_carries_an_infinite_displaced_price_as_missing() {
+fn dpo_carries_an_infinite_displaced_price_into_ieee_arithmetic() {
     use crate::indicators as prod;
     use crate::raw::indicators::test_support::{budget, col, prop_options, values};
+    let expected = |cells: &[f64], period: usize| -> Vec<f64> {
+        let shift = period / 2 + 1;
+        let start = shift.max(period - 1);
+        (0..cells.len())
+            .map(|row| {
+                if row < start {
+                    NAN
+                } else {
+                    let mean = cells[row + 1 - period..=row].iter().sum::<f64>() / period as f64;
+                    cells[row - shift] - mean
+                }
+            })
+            .collect()
+    };
     let opt = prop_options();
     for n in 1..=4 {
-        let inf = values(prod::dpo(&col(&[INF, 10.0, 20.0, 30.0, 40.0, 50.0]), n, 0, opt, &mut budget()).unwrap());
-        same(&inf, &values(prod::dpo(&col(&[NAN, 10.0, 20.0, 30.0, 40.0, 50.0]), n, 0, opt, &mut budget()).unwrap()));
-        assert!(inf.iter().all(|v| !v.is_infinite()), "dpo:{n} {inf:?}");
+        for first in [INF, -INF, NAN] {
+            let cells = [first, 10.0, 20.0, 30.0, 40.0, 50.0];
+            let got = values(prod::dpo(&col(&cells), n, 0, opt, &mut budget()).unwrap());
+            same(&got, &expected(&cells, n));
+        }
     }
     let close = [10.0, 20.0, -INF, 30.0, 40.0, 50.0];
     let codec = crate::IndicatorCodec::new(
@@ -142,6 +158,7 @@ fn dpo_carries_an_infinite_displaced_price_as_missing() {
     let ws = super::test_ws(1 << 16);
     let col = volas_core::Column::f64(close.to_vec());
     let full = super::col_to_f64(codec.column(&[&col], 0, &mut MemoryBudget::host_default()).unwrap());
+    same(&full, &expected(&close, 2));
     let mut state = codec.capture(&[&col], 0, 0..2, &ws).unwrap();
     for (row, want) in full.iter().enumerate().skip(2) {
         let got = super::unwrap_step(

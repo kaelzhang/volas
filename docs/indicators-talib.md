@@ -141,11 +141,11 @@ Every `<name=value>` argument has a default and can be omitted; a `<name>`
 | <a id="indicator-ht_sine"></a>`ht_sine` | `HT_SINE` | Hilbert Transform sine wave. | `@<series=close>` |
 | <a id="indicator-ht_sine-leadsine"></a>`ht_sine.leadsine` | `HT_SINE` | Hilbert Transform lead sine wave. | `@<series=close>` |
 | <a id="indicator-ht_trendmode"></a>`ht_trendmode` | `HT_TRENDMODE` | Hilbert Transform trend versus cycle mode. | `@<series=close>` |
-| <a id="indicator-linearreg"></a>`linearreg` | `LINEARREG` | Linear regression value. | `:<period>@<series=close>` |
-| <a id="indicator-linearreg_slope"></a>`linearreg_slope` | `LINEARREG_SLOPE` | Linear regression slope. | `:<period>@<series=close>` |
-| <a id="indicator-linearreg_intercept"></a>`linearreg_intercept` | `LINEARREG_INTERCEPT` | Linear regression intercept. | `:<period>@<series=close>` |
-| <a id="indicator-linearreg_angle"></a>`linearreg_angle` | `LINEARREG_ANGLE` | Linear regression angle. | `:<period>@<series=close>` |
-| <a id="indicator-tsf"></a>`tsf` | `TSF` | Time Series Forecast. | `:<period>@<series=close>` |
+| <a id="indicator-linearreg"></a>`linearreg` | `LINEARREG` | Linear regression value (`x` at `period=1`). | `:<period>@<series=close>` |
+| <a id="indicator-linearreg_slope"></a>`linearreg_slope` | `LINEARREG_SLOPE` | Linear regression slope (`0` at `period=1`). | `:<period>@<series=close>` |
+| <a id="indicator-linearreg_intercept"></a>`linearreg_intercept` | `LINEARREG_INTERCEPT` | Linear regression intercept (`x` at `period=1`). | `:<period>@<series=close>` |
+| <a id="indicator-linearreg_angle"></a>`linearreg_angle` | `LINEARREG_ANGLE` | Linear regression angle (`0` at `period=1`). | `:<period>@<series=close>` |
+| <a id="indicator-tsf"></a>`tsf` | `TSF` | Time Series Forecast (`x` at `period=1`). | `:<period>@<series=close>` |
 | <a id="indicator-var"></a>`var` | `VAR` | Variance. | `:<period>@<series=close>` |
 | <a id="indicator-stddev"></a>`stddev` | `STDDEV` | Standard deviation. | `:<period>,<nbdev=1>@<series=close>` |
 | <a id="indicator-correl"></a>`correl` | `CORREL` | Pearson correlation coefficient; 0 for a complete window where either series is constant. | `:<period>@<series=close>,<series_other>` |

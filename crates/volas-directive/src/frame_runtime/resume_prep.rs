@@ -78,7 +78,7 @@ pub(super) fn prepare_resume(
             return Ok(None);
         };
         let pending = mark.map(|end| history::checkpoint_since(frame, node, done.marked, end, false, since, Some(
-            frame.origin() + end - crate::lookback::reach(node).resume,
+            frame.origin().saturating_add(end).saturating_sub(crate::lookback::reach(node).resume),
         ), Some(budget))
             .and_then(|point| point.map(|point| CheckpointRef::admit_owned(point, 0, budget)).transpose())).transpose()?;
         return Ok(Some(PreparedResume {
@@ -141,7 +141,7 @@ pub(super) fn prepare_resume(
             let mut words = active.alloc(current.len(), "checkpoint words", current.capacity() as u128 * 8)?;
             words.extend_from_slice(current);
             pending = Some(history::checkpoint_since(active, node, Some(words), end, false, since, Some(
-                active.origin() + end - crate::lookback::reach(node).resume,
+                active.origin().saturating_add(end).saturating_sub(crate::lookback::reach(node).resume),
             ), Some(&mut budget))?
                 .map(|point| CheckpointRef::admit_owned(point, 0, &mut budget)).transpose()?);
         }
@@ -306,7 +306,7 @@ pub(super) fn prepare_stateful_replay(
     let kept = pending.and_then(|p| points.iter().flatten().find(|cp| cp.at == p));
     let sealed = kept
         .map(|point| {
-            let keep = point.at + 1 - crate::lookback::reach(node).resume;
+            let keep = point.at.saturating_add(1).saturating_sub(crate::lookback::reach(node).resume);
             history::seal_retained_checkpoint_in(frame, node, point, keep, None)
         })
         .transpose()?

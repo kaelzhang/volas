@@ -185,21 +185,25 @@ mod tests {
 
     #[test]
     fn increase_is_the_kleene_and_of_its_steps() {
-        use volas_core::{Column, IndicatorOptions, MemoryBudget, Validity};
+        use volas_core::{Clock, Column, IndicatorOptions, MemoryBudget, Validity};
         let (t, f) = (Some(true), Some(false));
         let x = Column::f64_with(
             vec![1.0, 2.0, 3.0, 2.0, 0.0, 5.0, 6.0],
             Validity::from_valid_iter(7, [true, true, true, true, false, true, true]).unwrap(),
         ).unwrap();
-        let run = |col: &Column, k: usize, dir: i32| {
+        let run = |col: &Column, k: usize, dir: i32, clock: Clock| {
             let mut budget = MemoryBudget::with_cap(None);
-            bool_options(&crate::indicators::increase(col, k, dir, IndicatorOptions::default(), &mut budget).unwrap())
+            let opts = IndicatorOptions { window_clock: clock, ..IndicatorOptions::default() };
+            bool_options(&crate::indicators::increase(col, k, dir, opts, &mut budget).unwrap())
         };
-        assert_eq!(run(&x, 1, 1), vec![None, t, t, f, None, None, t]);
-        assert_eq!(run(&x, 2, 1), vec![None, None, t, f, f, None, None]);
-        assert_eq!(run(&x, 1, -1), vec![None, f, f, t, None, None, f]);
+        assert_eq!(run(&x, 1, 1, Clock::Positions), vec![None, t, t, f, None, None, t]);
+        assert_eq!(run(&x, 2, 1, Clock::Positions), vec![None, None, t, f, f, None, None]);
+        assert_eq!(run(&x, 1, -1, Clock::Positions), vec![None, f, f, t, None, None, f]);
+        assert_eq!(run(&x, 1, 1, Clock::Observations), vec![None, t, t, f, None, t, t]);
+        assert_eq!(run(&x, 2, 1, Clock::Observations), vec![None, None, t, f, None, f, t]);
+        assert_eq!(run(&x, 1, -1, Clock::Observations), vec![None, f, f, t, None, f, f]);
         let pair = Column::f64(vec![1.0, 2.0]);
-        assert_eq!(run(&pair, 1, 0), vec![None, f]); // no direction holds
+        assert_eq!(run(&pair, 1, 0, Clock::Observations), vec![None, f]); // no direction holds
     }
 
     #[test]

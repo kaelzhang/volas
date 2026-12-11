@@ -161,7 +161,9 @@ fn cci_avoids_typical_price_rounding_distortion_on_narrow_and_extreme_ranges() {
     let close = [1.0, 1.0, 1.0, 1.0 + u];
 
     let full = cci_prod(&high, &low, &close, 3, 0);
-    let bounded = ind::cci_pass_with(&high, &low, &close, 3, 0, true, &mut ());
+    let bounded = crate::pass::ValueSink::run(Some(crate::raw::codec_test_support::workspace()), |sink| {
+        Ok(ind::cci_pass_with(&high, &low, &close, 3, 0, true, sink))
+    }).unwrap();
     assert!(full[0].is_nan() && full[1].is_nan());
     assert_eq!(full[2], 100.0);
     assert_eq!(full[3], 100.0);
@@ -205,7 +207,9 @@ fn mfi_preserves_exact_typical_price_direction_on_narrow_and_extreme_ranges() {
     let volume = [1.0, 1e6, 1.0];
 
     let full = mfi_prod(&high, &low, &close, &volume, 2, 0);
-    let banded = ind::mfi_pass_with(&high, &low, &close, &volume, 2, 0, Some(InputFact::WithinBand), &mut ());
+    let banded = crate::pass::ValueSink::run(Some(crate::raw::codec_test_support::workspace()), |sink| {
+        Ok(ind::mfi_pass_with(&high, &low, &close, &volume, 2, 0, Some(InputFact::WithinBand), sink))
+    }).unwrap();
     assert!(full[0].is_nan() && full[1].is_nan());
     assert!((full[2] - 99.9999000001).abs() < 1e-10, "mfi={}", full[2]);
     assert_bits_eq("mfi banded vs full", &banded, &full);
@@ -261,7 +265,9 @@ fn mfi_preserves_exact_typical_price_direction_on_narrow_and_extreme_ranges() {
 
     // Mixed-sign cancellation bars where naive (H + L + C) loses the middle term.
     let mix = mfi_prod(&[1e17; 4], &[3.0, 6.0, 9.0, 12.0], &[-1e17; 4], &[10.0; 4], 2, 0);
-    let mix_banded = ind::mfi_pass_with(&[1e17; 4], &[3.0, 6.0, 9.0, 12.0], &[-1e17; 4], &[10.0; 4], 2, 0, Some(InputFact::WithinBand), &mut ());
+    let mix_banded = crate::pass::ValueSink::run(Some(crate::raw::codec_test_support::workspace()), |sink| {
+        Ok(ind::mfi_pass_with(&[1e17; 4], &[3.0, 6.0, 9.0, 12.0], &[-1e17; 4], &[10.0; 4], 2, 0, Some(InputFact::WithinBand), sink))
+    }).unwrap();
     assert_eq!(mix[2], 100.0);
     assert_eq!(mix[3], 100.0);
     assert_bits_eq("mfi mixed-sign banded vs full", &mix_banded, &mix);
@@ -492,7 +498,9 @@ fn cci_wide_window_near_zero_last_deviation_avoids_sign_flip_and_zeroing() {
         0,
     );
     let full = cci_prod(&high, &low, &close, 3, 0);
-    let bounded = ind::cci_pass_with(&high, &low, &close, 3, 0, true, &mut ());
+    let bounded = crate::pass::ValueSink::run(Some(crate::raw::codec_test_support::workspace()), |sink| {
+        Ok(ind::cci_pass_with(&high, &low, &close, 3, 0, true, sink))
+    }).unwrap();
     assert!(full[2] < 0.0, "expected negative CCI, got {}", full[2]);
     assert_eq!(full[2].to_bits(), ctrl[2].to_bits());
     assert_bits_eq("cci sign-flip bounded vs full", &bounded, &full);

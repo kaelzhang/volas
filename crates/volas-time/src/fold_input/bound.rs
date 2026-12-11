@@ -67,12 +67,14 @@ impl FoldLayout {
             state.push(observation(col, last, source.op), &mut budget, retain_text)?;
             current.push(state);
         }
+        let current = own_branch(current)?;
+        let previous = previous.map(own_branch).transpose()?;
         budget.commit();
         Ok(CheckpointFold {
             source: self.source.clone(),
             options: self.options,
-            current: own_branch(current)?,
-            previous: previous.map(own_branch).transpose()?,
+            current,
+            previous,
         })
     }
 }
@@ -182,28 +184,31 @@ impl CheckpointFold {
             Some(self.current.get())
         };
         let width = self.source.len();
-        let mut values = reserve_values(width, budget)?;
-        let mut candidate = reserve_branch(width, budget)?;
+        let mut scope = budget.scope();
+        let mut values = reserve_values(width, &scope)?;
+        let mut candidate = reserve_branch(width, &mut scope)?;
         for (i, (source, &(dst, from, _))) in self.source.iter().zip(ops).enumerate() {
             let mut state = match base {
-                Some(base) => base[i].try_clone_in(budget)?,
-                None => ColumnFold::new(source.dtype, source.op, self.options, budget)?,
+                Some(base) => base[i].try_clone_in(&mut scope)?,
+                None => ColumnFold::new(source.dtype, source.op, self.options, &mut scope)?,
             };
             let input = observation(&raw.columns()[from], raw_row, source.op);
-            state.push(input, budget, retain_text)?;
-            let value = state.finish_in_budget(budget)?;
+            state.push(input, &mut scope, retain_text)?;
+            let value = state.finish_in_budget(&scope)?;
             if let volas_core::column::fold::FoldValue::Number(volas_core::Scalar::I64(v)) =
                 value.as_fold_value()
             {
                 check_i64(&dst_names[dst], v)?;
             }
             if let Some(prev) = previous.as_deref_mut() {
-                prev.push(self.current.get()[i].finish_in_budget(budget)?);
+                prev.push(self.current.get()[i].finish_in_budget(&scope)?);
             }
             values.push(value);
             candidate.push(state);
         }
-        Ok((own_branch(candidate)?, values))
+        let branch = own_branch(candidate)?;
+        scope.commit();
+        Ok((branch, values))
     }
 }
 
@@ -326,14 +331,16 @@ fn reserve_values(width: usize, budget: &MemoryBudget) -> Result<Vec<FoldCellVal
     reserve_rows(width, "fold candidate values")
 }
 
-fn reserve_branch(width: usize, budget: &mut MemoryBudget) -> Result<Vec<FoldState>> {
+fn reserve_branch(width: usize, scope: &mut volas_core::BudgetScope<'_>) -> Result<Vec<FoldState>> {
     let bytes = width as u128 * std::mem::size_of::<FoldState>() as u128
         + share_bytes::<Vec<FoldState>>() as u128;
-    budget.charge_persistent(width, bytes, "fold checkpoint state")?;
+    scope.charge_persistent(width, bytes, "fold checkpoint state")?;
     reserve_rows(width, "fold checkpoint state")
 }
 
 fn own_branch(states: Vec<FoldState>) -> Result<FoldBranch> {
+    #[cfg(test)]
+    tests::maybe_fail_own_branch()?;
     StateShare::try_new(states, None, "fold checkpoint state")
 }
 
@@ -356,4 +363,52 @@ fn retain_text(text: &str, budget: &mut MemoryBudget) -> Result<FoldText> {
 
 fn spec_error() -> VolasError {
     VolasError::Value("period aggregate bar must keep its aggregation spec".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use volas_core::{Column, DataFrame, MemoryBudget, ReductionOptions};
+    use crate::fold_input::FoldLayout;
+    use super::*;
+
+    thread_local! {
+        static FAIL_OWN_BRANCH: Cell<bool> = const { Cell::new(false) };
+    }
+
+    struct FailOwnBranchGuard;
+    impl Drop for FailOwnBranchGuard {
+        fn drop(&mut self) {
+            FAIL_OWN_BRANCH.with(|flag| flag.set(false));
+        }
+    }
+
+    pub(super) fn maybe_fail_own_branch() -> Result<()> {
+        if FAIL_OWN_BRANCH.with(|flag| flag.replace(false)) {
+            return Err(reservation_error(1, "fold checkpoint state"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn seed_checkpoint_own_branch_failure_rolls_back_budget() {
+        let rows = DataFrame::new(
+            vec!["x".into()],
+            vec![Column::i64(vec![1, 2])],
+            None,
+        )
+        .unwrap();
+        let layout = FoldLayout::new(&rows, |_| CombineOp::Sum, ReductionOptions::default()).unwrap();
+        let mut budget = MemoryBudget::with_cap(Some(1024 * 1024));
+        let before = budget.committed();
+        FAIL_OWN_BRANCH.with(|flag| flag.set(true));
+        let _guard = FailOwnBranchGuard;
+        let res = layout.seed_checkpoint(&rows, &[0, 1], &mut budget);
+        assert!(res.is_err(), "injected own_branch failure must fail seed_checkpoint");
+        assert_eq!(
+            budget.committed(),
+            before,
+            "failed seed_checkpoint must not leak persistent bytes into budget",
+        );
+    }
 }

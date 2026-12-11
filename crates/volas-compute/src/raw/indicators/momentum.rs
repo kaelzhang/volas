@@ -197,13 +197,9 @@ fn imi_slide<const BOUNDED: bool, S: crate::pass::StateSink>(
         return Vec::new();
     };
     let live = crate::pass::output_resident(states, &values);
-    let workspace = states.workspace();
-    let spill = match crate::admission::admit_wide_spill(
-        period,
-        workspace.as_ref(),
-        live,
-        "intraday momentum recovery",
-    ) {
+    let spill = match crate::admission::require_workspace(states.workspace(), "intraday momentum recovery")
+        .and_then(|ws| crate::admission::admit_wide_spill(period, &ws, live, "intraday momentum recovery"))
+    {
         Ok(budget) => budget,
         Err(error) => {
             states.allocation_failed(error);
@@ -278,13 +274,9 @@ fn imi_nonfinite(
         return Vec::new();
     };
     let live = crate::pass::output_resident(states, &values);
-    let workspace = states.workspace();
-    let spill = match crate::admission::admit_wide_spill(
-        period,
-        workspace.as_ref(),
-        live,
-        "intraday momentum recovery",
-    ) {
+    let spill = match crate::admission::require_workspace(states.workspace(), "intraday momentum recovery")
+        .and_then(|ws| crate::admission::admit_wide_spill(period, &ws, live, "intraday momentum recovery"))
+    {
         Ok(budget) => budget,
         Err(error) => {
             states.allocation_failed(error);
@@ -383,9 +375,10 @@ pub(crate) fn imi_step_at(
     else {
         return Ok(None);
     };
+    let ws = workspace.ok_or_else(|| volas_core::VolasError::Memory("cannot reserve intraday momentum recovery".into()))?;
     let spill = crate::admission::admit_wide_spill(
         period,
-        workspace,
+        ws,
         resident,
         "intraday momentum recovery",
     )?;

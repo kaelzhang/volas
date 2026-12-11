@@ -10,7 +10,7 @@ from carried state, a live append, a `time_frame` frame's forming bar and a boun
 ## Rust indicator continuations
 
 Use a state produced by the same indicator with the same parameters. Pass
-equal-length input slices and a row or resume position within their bounds.
+equal-length input columns and a row or resume position within their bounds.
 A resume at the length has an empty tail. The state and its history must
 still meet the indicator's requirements, including when the current row is
 missing.
@@ -26,18 +26,17 @@ Directive chains publish a before-last cursor only when at least one row
 precedes the last row. Recursive `mavp` can recover a newly requested stage
 from the available prefix when given an admitted state.
 
-Raw batch continuations return `Option<Vec<f64>>`. This includes the EMA
-family (EMA, SMMA, DEMA, TEMA, T3, TRIX and MACD), ASI, EFI, NVI and PVI.
-An invalid position, input shape, period or encoded state can return `None`.
-On `None`, a batch continuation leaves `out` untouched and a step leaves
-`next` untouched. Pass the returned state to the next valid continuation.
-Raw total batch kernels that index aligned columns return an empty output
-for incompatible lengths, including the candlestick recognizers. The single-row
-TR and Fast %K lookups return NaN when their input slices cannot supply the
-requested row. The EMA cascade step (`ema_cascade_step`) takes its period as a
-`NonZeroUsize`. A raw EMA cascade emits its first value when its last stage
-has seeded, including when a NaN delays the first stage's seed. A NaN supplied
-to an already seeded raw recursive stage participates in its IEEE arithmetic.
+Batch indicator entry points in `volas_compute::indicators` and
+`volas_compute::kernels` validate equal input column lengths (including the
+candlestick recognizers), positive periods, and options, returning
+`VolasError::Shape` or `VolasError::Value` on invalid inputs. Stateful
+continuations run through `volas_compute::IndicatorCodec` (or
+`volas_directive::exec::execute_resume` for directive trees): an invalid
+position, input shape, period, or carried state returns an error or declines
+without mutating caller state. An EMA cascade
+(`volas_compute::kernels::ema_cascade`) emits its first value when its final
+stage has seeded; a valid `NaN` supplied to an already seeded recursive stage
+participates in its IEEE arithmetic according to `IndicatorOptions::nan_policy`.
 
 EMA, SMMA, `ma` with EMA, and the Keltner middle line retain their activity
 as a significand and a binary exponent. Each output is a binary64 projection.
@@ -49,16 +48,17 @@ exceeds the float64 range cannot change previously computed rows. Its Rust
 continuation stores the three EMA words followed by the previous close.
 
 State capture for a chained moving average can decline when the supplied
-history cannot hold its ring or recursive seed. Pass the available row count
-to `MaStage::initial(rows, origin)` and `MaStage::chained_initial(rows, origin)`.
-Both return `None` when the state cannot fit. A stochastic second stage or DKX
+history cannot hold its ring or recursive seed (`volas_compute::IndicatorCodec`
+and `volas_directive::exec::execute_with_states_and_anchors` omit or decline
+states whose period exceeds the available prefix). A stochastic second stage or DKX
 smoothing with a period larger than the number of rows also declines state
 capture. HMA applies the row bound to its final square-root-period WMA's input
 ring.
 
 Keep the absolute positions used by a kernel within `usize`. A batch pass
-that cannot represent a needed position yields NaNs without publishing a
-checkpoint. A scalar or resumed position must also fit the supplied slices.
+that cannot represent a needed position returns an error or declines without
+publishing a checkpoint. A scalar or resumed position must also fit the
+supplied columns.
 
 Use `volas_directive::exec::execute_resume` with a one-row range to resume a
 single row. Compare the returned column's validity separately from the bits of
@@ -70,9 +70,10 @@ required source history after a semantic decline.
 A marked batch pass can publish states before the first complete window,
 including the state before the first value of SUM, variance, BETA, IMI, CCI and
 MFI. Its carried rings have their full width, zero-padded for rows that precede
-the start of the input. Use `States::with_marks` or `KernelPass::run_marked` to
-request snapshots. Both sort the requested row counts, remove duplicates and
-ignore zero. The pass ignores row counts beyond its input.
+the start of the input. Use `volas_directive::exec::execute_with_states_and_anchors`
+(or `volas_directive::exec::execute_with_states_and_anchors_in` with an explicit
+`MemoryBudget`) to capture terminal states and periodic anchor checkpoints over
+validated frames.
 
 ## Missing and non-finite inputs
 

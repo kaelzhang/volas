@@ -26,7 +26,7 @@ fn materializing_checks_coexisting_outputs_before_pricing_text() {
     let floor = closing + raw_open + endpoints;
     let committed = 13;
     let mut insufficient = MemoryBudget::with_cap(Some((committed + floor - 1) as u64));
-    insufficient.charge_persistent(1, committed, ROLE).unwrap();
+    { let mut scope = insufficient.scope(); scope.charge_persistent(1, committed, ROLE).unwrap(); scope.commit(); }
     assert!(matches!(
         CumulatePlan::new(&raw, &runs, &spec, true, &insufficient),
         Err(VolasError::Memory(message)) if message.contains(&format!("{} bytes exceed", committed + floor))

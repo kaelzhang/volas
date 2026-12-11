@@ -397,13 +397,13 @@ pub(crate) fn try_window_sum_careful<const MEAN: bool, S: crate::pass::StateSink
     let mut amort: Option<volas_numeric::window::SlidingSumState<'_>> = None;
     let memory = |_| volas_core::VolasError::Memory("cannot reserve indicator sum recovery".into());
     let recovery = |live| {
+        let ws = workspace.as_ref().ok_or_else(|| volas_core::VolasError::Memory("cannot reserve indicator sum recovery".into()))?;
         if scratch.get().is_none() {
-            let grant =
-                crate::admission::sum_recovery_budget(data, period, workspace.as_ref(), live)?;
+            let grant = crate::admission::sum_recovery_budget(data, period, ws, live)?;
             let _ = scratch.set(grant);
         }
         let budget = scratch.get().expect("admitted sum recovery");
-        let limit = crate::admission::sum_recovery_limit(n.min(period), workspace.as_ref(), live)?;
+        let limit = crate::admission::sum_recovery_limit(n.min(period), ws, live)?;
         budget.set_limit(limit).map_err(memory)?;
         Ok::<_, volas_core::VolasError>(Some(budget))
     };
@@ -608,7 +608,10 @@ impl Slide<1> {
             return Ok(None);
         };
         let scratch = std::cell::OnceCell::new();
-        let budget = || crate::admission::lazy_sum_recovery(&scratch, period, workspace, resident);
+        let budget = || {
+            let ws = workspace.ok_or_else(|| volas_core::VolasError::Memory("cannot reserve SMA recovery".into()))?;
+            crate::admission::lazy_sum_recovery(&scratch, period, ws, resident)
+        };
         let memory = |_| volas_core::VolasError::Memory("cannot reserve SMA recovery".into());
         let mut failure = None;
         let window = slide.row_with_recovery(

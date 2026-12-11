@@ -178,13 +178,9 @@ fn mfi_nonfinite<S: crate::pass::StateSink>(
         return Vec::new();
     };
     let live = crate::pass::output_resident(states, &values);
-    let workspace = states.workspace();
-    let spill = match crate::admission::admit_wide_spill(
-        period,
-        workspace.as_ref(),
-        live,
-        "money flow index recovery",
-    ) {
+    let spill = match crate::admission::require_workspace(states.workspace(), "money flow index recovery")
+        .and_then(|ws| crate::admission::admit_wide_spill(period, &ws, live, "money flow index recovery"))
+    {
         Ok(budget) => budget,
         Err(error) => {
             states.allocation_failed(error);

@@ -89,6 +89,9 @@ impl<'s, 'a, 'py> ReplacedCells<'s, 'a, 'py> {
 /// column's missing cells.
 pub(crate) fn replaced_cell(operand: &CellScalar<'_, '_>, dtype: volas_core::DType) -> PyResult<Option<Column>> {
     if operand.is_na()? {
+        if operand.is_missing_instant() && dtype != volas_core::DType::Datetime {
+            return Ok(None);
+        }
         return Column::na_of(dtype, 1).map(Some).map_err(pyerr);
     }
     if dtype == volas_core::DType::Datetime {

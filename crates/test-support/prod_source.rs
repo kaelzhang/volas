@@ -539,3 +539,78 @@ pub fn check_budget_committed_arithmetic(rel: &str, source: &str) -> Vec<String>
     }
     violations
 }
+
+/// Inspect `materialization/` and plan admission entry points to ensure no public
+/// `admit*` method (other than RAII `StateWorkspace::admit`) accepts a bare
+/// `&mut MemoryBudget` instead of `&mut BudgetScope`.
+pub fn check_materialization_admission_signatures(rel: &str, source: &str) -> Vec<String> {
+    let norm = rel.replace('\\', "/");
+    if norm.ends_with("materialization/state.rs") {
+        return Vec::new();
+    }
+    let stripped = prod_source(source);
+    let tokens = tokenize_rust(&stripped);
+    let mut violations = Vec::new();
+    let n = tokens.len();
+
+    for i in 0..n {
+        if tokens[i].1 != Token::Ident("pub") {
+            continue;
+        }
+        // Only check true `pub fn` (skip `pub(crate)` / `pub(super)`).
+        if tokens.get(i + 1).map(|(_, t)| *t) != Some(Token::Ident("fn")) {
+            continue;
+        }
+        let Some((line, Token::Ident(fn_name))) = tokens.get(i + 2).copied() else {
+            continue;
+        };
+        if !fn_name.starts_with("admit") {
+            continue;
+        }
+        // Scan parameter list `(...)` for `&mut ... MemoryBudget`.
+        let mut p = i + 3;
+        while p < n && tokens[p].1 != Token::Punct(b'(') && tokens[p].1 != Token::Punct(b'{') {
+            p += 1;
+        }
+        if p >= n || tokens[p].1 != Token::Punct(b'(') {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut k = p;
+        while k < n {
+            match tokens[k].1 {
+                Token::Punct(b'(') => depth += 1,
+                Token::Punct(b')') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Token::Punct(b'&')
+                    if tokens.get(k + 1).map(|(_, t)| *t) == Some(Token::Ident("mut")) =>
+                {
+                    // Check if the type following `&mut` (skipping optional lifetime / path) is `MemoryBudget`.
+                    let mut t = k + 2;
+                    if tokens.get(t).map(|(_, tok)| *tok) == Some(Token::Punct(b'\'')) {
+                        t += 2;
+                    }
+                    while t + 2 < n
+                        && matches!(tokens[t].1, Token::Ident(_))
+                        && tokens[t + 1].1 == Token::Punct(b':')
+                        && tokens[t + 2].1 == Token::Punct(b':')
+                    {
+                        t += 3;
+                    }
+                    if tokens.get(t).map(|(_, tok)| *tok) == Some(Token::Ident("MemoryBudget")) {
+                        violations.push(format!(
+                            "{rel}:{line}: public admission entry `pub fn {fn_name}` accepts `&mut MemoryBudget`; require `&mut BudgetScope<'_>` instead"
+                        ));
+                    }
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+    }
+    violations
+}

@@ -337,7 +337,9 @@ fn shifting_a_value_only_sink_keeps_publication_disabled() {
 #[test]
 fn accbands_zero_period_stays_missing_after_an_overflowing_edge() {
     // High = 2·low, so the upper edge is 7/3 times high and overflows.
-    let out = ind::accbands_band_pass(&[f64::MAX], &[f64::MAX / 2.0], 0, 0, true, false, &mut ());
+    let out = crate::pass::ValueSink::run(Some(crate::raw::codec_test_support::workspace()), |sink| {
+        Ok(ind::accbands_band_pass(&[f64::MAX], &[f64::MAX / 2.0], 0, 0, true, false, sink))
+    }).unwrap();
     assert_eq!(bits(&out), [f64::NAN.to_bits()]);
 }
 

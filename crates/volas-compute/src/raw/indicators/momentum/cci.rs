@@ -123,12 +123,13 @@ fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, origin: usize, st
     let mut amort: Option<volas_numeric::window::SlidingSumState<'_>> = None;
     let workspace = states.workspace();
     let recovery = |live| {
+        let ws = workspace.as_ref().ok_or_else(|| VolasError::Memory("cannot reserve deviation recovery".into()))?;
         if scratch.get().is_none() {
-            let grant = crate::admission::sum_recovery_budget(tp, period, workspace.as_ref(), live)?;
+            let grant = crate::admission::sum_recovery_budget(tp, period, ws, live)?;
             let _ = scratch.set(grant);
         }
         let budget = scratch.get().expect("admitted deviation recovery");
-        let limit = crate::admission::sum_recovery_limit(n.min(period), workspace.as_ref(), live)?;
+        let limit = crate::admission::sum_recovery_limit(n.min(period), ws, live)?;
         budget.set_limit(limit).map_err(recovery_memory)?;
         Ok::<_, VolasError>(Some(budget))
     };

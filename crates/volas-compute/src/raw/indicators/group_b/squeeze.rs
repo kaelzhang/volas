@@ -143,6 +143,7 @@ fn squeeze_momentum_wide(
     let deque_bytes =
         (n as u128).saturating_mul(std::mem::size_of::<Option<WideExpansion<'_>>>() as u128);
     let fixed_live = live.saturating_add(out_bytes).saturating_add(deque_bytes);
+    let workspace = workspace.ok_or_else(memory)?;
     let ([mut close_sum], ring_bytes) =
         admit_wide_rings::<1>(n, workspace, fixed_live, "ttm squeeze momentum recovery")?;
     let spill = admit_wide_spill(
@@ -219,7 +220,7 @@ fn squeeze_momentum_wide(
                 n,
                 ind::LinregLine::Value,
                 4.0 * n_float,
-                Some(&spill),
+                &spill,
             )
             .map_err(|_| memory())?;
         }
@@ -294,6 +295,7 @@ fn try_squeeze_wide_delta(
 
     let memory =
         || volas_core::VolasError::Memory("cannot reserve ttm squeeze delta recovery".into());
+    let workspace = workspace.ok_or_else(memory)?;
     if sums.is_none() {
         let ([ring], _) = admit_wide_rings::<1>(n, workspace, live, "ttm squeeze delta recovery")?;
         *sums = Some(ring);
@@ -338,7 +340,8 @@ fn squeeze_delta_checked(
     let len = close.len();
     let mut delta = alloc_squeeze_vec(len, workspace, base_live, "ttm squeeze delta")?;
     let live = base_live.saturating_add(delta.capacity() as u128 * 8);
-    let spill = admit_wide_spill(n, workspace, live, "squeeze shifted sums")?;
+    let ws = workspace.ok_or_else(|| volas_core::VolasError::Memory("cannot reserve squeeze shifted sums".into()))?;
+    let spill = admit_wide_spill(n, ws, live, "squeeze shifted sums")?;
     let memory = |_| volas_core::VolasError::Memory("cannot reserve squeeze shifted sums".into());
     let mut slide = SlidingShiftedSums::<1>::with_budget(Some(&spill));
     let mut guard = NonFiniteRows::default();
@@ -391,10 +394,32 @@ fn squeeze_delta_checked(
 /// Channels (n, `kc_mult`·SMAₙ(TR)), else `0.0`; NaN until both warm up. Source: John Carter /
 /// StockCharts — TTM Squeeze (Carter's original SMA-of-range Keltner).
 pub(crate) fn ttm_squeeze_on_with_workspace(
+    bars: [&[f64]; 3],
+    n: usize,
+    mults: [f64; 2],
+    origin: usize,
+    workspace: Option<&AdmittedWorkspace>,
+) -> volas_core::Result<Vec<f64>> {
+    ttm_squeeze_on_fit(bars, n, mults, origin, None, workspace)
+}
+
+pub(crate) fn ttm_squeeze_on_selected_with_workspace(
+    bars: [&[f64]; 3],
+    n: usize,
+    mults: [f64; 2],
+    origin: usize,
+    positions: &[usize],
+    workspace: Option<&AdmittedWorkspace>,
+) -> volas_core::Result<Vec<f64>> {
+    ttm_squeeze_on_fit(bars, n, mults, origin, Some(positions), workspace)
+}
+
+fn ttm_squeeze_on_fit(
     [high, low, close]: [&[f64]; 3],
     n: usize,
     [bb_mult, kc_mult]: [f64; 2],
     origin: usize,
+    positions: Option<&[usize]>,
     workspace: Option<&AdmittedWorkspace>,
 ) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&[high, low, close]) {
@@ -415,7 +440,10 @@ pub(crate) fn ttm_squeeze_on_with_workspace(
     })?;
     let sma_live = atr_live + sma.capacity() as u128 * 8;
     let sd = crate::pass::ValueSink::run(workspace.map(|w| w.with_resident(sma_live)), |sink| {
-        Ok(ind::stddev_pass(close, n, 1.0, origin, sink))
+        Ok(match positions {
+            Some(pos) => ind::statistic::stddev_selected_pass(close, n, 1.0, origin, pos, sink),
+            None => ind::stddev_pass(close, n, 1.0, origin, sink),
+        })
     })?;
     let sd_live = sma_live + sd.capacity() as u128 * 8;
     let mut out = alloc_squeeze_vec(len, workspace, sd_live, "ttm squeeze on output")?;
@@ -447,14 +475,15 @@ pub(crate) fn ttm_squeeze_on_with_workspace(
             || (kc.abs() <= f64::MIN_POSITIVE && kc_mult != 0.0 && atr[i] != 0.0);
         if needs_wide {
             if wide.is_none() {
+                let ws = workspace.ok_or_else(|| volas_core::VolasError::Memory("cannot reserve ttm squeeze channel recovery".into()))?;
                 let ([range], ring_bytes) =
-                    admit_wide_rings::<1>(n, workspace, live, "ttm squeeze channel recovery")?;
+                    admit_wide_rings::<1>(n, ws, live, "ttm squeeze channel recovery")?;
                 let budget = match spill.get() {
                     Some(b) => b,
                     None => {
                         let created = admit_wide_spill(
                             n,
-                            workspace,
+                            ws,
                             live + ring_bytes,
                             "ttm squeeze channel recovery",
                         )?;

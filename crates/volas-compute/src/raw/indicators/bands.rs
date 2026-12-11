@@ -153,9 +153,10 @@ pub fn accbands_band_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], 
     });
     drop(raw);
     if !finite {
-        let workspace = states.workspace();
         let live = crate::pass::output_resident(states, &out);
-        match crate::admission::admit_wide_spill(period, workspace.as_ref(), live, "accbands recovery") {
+        let spill = crate::admission::require_workspace(states.workspace(), "accbands recovery")
+            .and_then(|ws| crate::admission::admit_wide_spill(period, &ws, live, "accbands recovery"));
+        match spill {
             Ok(spill) => {
                 if volas_numeric::window::try_repair_wide_means(
                     &mut out,
@@ -205,7 +206,7 @@ pub(crate) fn log_return_value(now: f64, prior: f64) -> f64 {
 
 #[cold]
 fn log_return_wide(now: f64, prior: f64) -> f64 {
-    if now.is_finite() && prior.is_finite() { now.ln() - prior.ln() } else { f64::NAN }
+    now.ln() - prior.ln()
 }
 
 pub(crate) fn accbands_step_at(

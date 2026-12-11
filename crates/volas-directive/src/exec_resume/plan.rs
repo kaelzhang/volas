@@ -1,6 +1,6 @@
 //! Admission for evaluation, carried states, and checkpoint replay.
 
-use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan, MemoryBudget, WorkspaceSlot};
+use volas_core::materialization::{AdmittedWorkspace, BudgetScope, MaterializationPlan, MemoryBudget, WorkspaceSlot};
 use volas_core::{Result, VolasError};
 
 use crate::operands::Frame;
@@ -412,14 +412,18 @@ impl DirectiveExecPlan {
     pub(crate) fn execution_with_resident(
         df: Frame<'_>, node: &Ast, rows: usize, mode: ExecMode, resident: u128,
     ) -> Result<AdmittedWorkspace> {
-        Self::execution_with_resident_in(
+        let mut budget = MemoryBudget::host_default();
+        let mut scope = budget.scope();
+        let workspace = Self::execution_with_resident_in(
             df,
             node,
             rows,
             mode,
             resident,
-            &mut MemoryBudget::host_default(),
-        )
+            &mut scope,
+        )?;
+        scope.commit();
+        Ok(workspace)
     }
 
     pub(crate) fn execution_with_resident_in(
@@ -428,11 +432,11 @@ impl DirectiveExecPlan {
         rows: usize,
         mode: ExecMode,
         resident: u128,
-        budget: &mut MemoryBudget,
+        scope: &mut BudgetScope<'_>,
     ) -> Result<AdmittedWorkspace> {
         let plan = Self::prepare(Some(df), node, rows, mode, AnchorPlan::default(), resident);
         let (layout, slot) = plan.layout(plan.transient);
-        let (admitted, workspace) = layout.admit_with_conditional_workspace(budget, slot)?;
+        let (admitted, workspace) = layout.admit_with_conditional_workspace(scope, slot)?;
         admitted.finish();
         Ok(workspace)
     }
@@ -505,7 +509,7 @@ impl DirectiveExecPlan {
     fn admit_resume(rows: usize, bytes: u128, budget: &mut MemoryBudget) -> Result<AdmittedWorkspace> {
         let mut plan = MaterializationPlan::new("directive continuation", rows);
         let slot = plan.push_workspace(0, bytes);
-        let (plan, workspace) = plan.admit_with_conditional_workspace(budget, slot)?;
+        let (plan, workspace) = budget.transient(|scope| plan.admit_with_conditional_workspace(scope, slot))?;
         plan.finish();
         Ok(workspace.with_resident(AdmittedWorkspace::owner_bytes()))
     }

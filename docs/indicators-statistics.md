@@ -37,6 +37,11 @@ increase:<repeat>,<direction>@<on>
 
 Gets a `bool` series where each item is `True` if the value of `on` increases in
 the last `repeat` steps. Use `direction=-1` to detect repeated decreases.
+Follows `nan_policy` and `window_basis`: under the default observation clock,
+`NA` rows are skipped for pairing and output `NA`; under the positional clock
+(`window_basis="rows"`), consecutive row positions are paired and combined with
+Kleene AND; `nan_policy="raise"` raises on a participating NaN and `"omit"`
+treats NaN as a gap.
 
 - **repeat?** `int=1`
 - **direction?** `int=1` `1` means increasing; `-1` means decreasing.

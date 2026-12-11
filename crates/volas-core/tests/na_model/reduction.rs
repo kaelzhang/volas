@@ -99,7 +99,7 @@ fn reductions_distinguish_empty_identity_nan_and_exact_integer_results() {
     fold.push(Scalar::F64(3.0), &mut budget).unwrap();
     assert!(fold.push(Scalar::F64(f64::NAN), &mut budget).is_err());
     assert_eq!(fold.count(), 1);
-    assert_eq!(fold.finish().unwrap(), Scalar::F64(3.0));
+    assert_eq!(fold.finish_in_budget(&budget).unwrap(), Scalar::F64(3.0));
 }
 
 #[test]
@@ -140,7 +140,7 @@ fn cloned_fold_resumes_from_exact_state_under_the_budget() {
     let mut fold = NumericFold::new(DType::F64, Reduction::Sum, options, &mut budget).unwrap();
     fold.push(Scalar::F64(1e308), &mut budget).unwrap();
     fold.push(Scalar::F64(3.0), &mut budget).unwrap();
-    assert_eq!(fold.finish().unwrap(), Scalar::NA(DType::F64));
+    assert_eq!(fold.finish_in_budget(&budget).unwrap(), Scalar::NA(DType::F64));
 
     let bytes = (size_of::<NumericFold>() + size_of::<volas_numeric::exact::SliceSum>()) as u64;
     let mut too_small = MemoryBudget::with_cap(Some(bytes - 1));
@@ -152,9 +152,9 @@ fn cloned_fold_resumes_from_exact_state_under_the_budget() {
     assert_eq!(exact_budget.committed(), u128::from(bytes));
     assert_eq!(copy.count(), 2);
     copy.push(Scalar::F64(-1e308), &mut exact_budget).unwrap();
-    assert_eq!(copy.finish().unwrap(), Scalar::F64(3.0));
+    assert_eq!(copy.finish_in_budget(&exact_budget).unwrap(), Scalar::F64(3.0));
     assert_eq!(fold.count(), 2);
-    assert_eq!(fold.finish().unwrap(), Scalar::NA(DType::F64));
+    assert_eq!(fold.finish_in_budget(&budget).unwrap(), Scalar::NA(DType::F64));
 }
 
 #[test]
@@ -165,7 +165,7 @@ fn cloned_extremes_preserve_the_candidate_and_its_missing_states() {
     min.push(Scalar::I64(i64::MIN), &mut budget).unwrap();
     let mut copy = min.try_clone_in(&mut budget).unwrap();
     copy.push(Scalar::I64(0), &mut budget).unwrap();
-    assert_eq!(copy.finish().unwrap(), Scalar::I64(i64::MIN));
+    assert_eq!(copy.finish_in_budget(&budget).unwrap(), Scalar::I64(i64::MIN));
 
     for (missing, options) in [
         (Scalar::NA(DType::F32), ReductionOptions { skipna: false, ..defaults }),
@@ -178,11 +178,11 @@ fn cloned_extremes_preserve_the_candidate_and_its_missing_states() {
         match missing {
             Scalar::NA(_) => {
                 assert_eq!(copy.count(), 1);
-                assert_eq!(copy.finish().unwrap(), Scalar::NA(DType::F32));
+                assert_eq!(copy.finish_in_budget(&budget).unwrap(), Scalar::NA(DType::F32));
             }
             _ => {
                 assert_eq!(copy.count(), 2);
-                assert!(matches!(copy.finish().unwrap(), Scalar::F32(x) if x.is_nan()));
+                assert!(matches!(copy.finish_in_budget(&budget).unwrap(), Scalar::F32(x) if x.is_nan()));
             }
         }
     }
@@ -201,11 +201,11 @@ fn cloned_buffered_fold_prices_values_and_keeps_the_buffers_independent() {
     assert_eq!(too_small.committed(), 0);
     let mut exact_budget = MemoryBudget::with_cap(Some(bytes));
     let copy = fold.try_clone_in(&mut exact_budget).unwrap();
-    assert_eq!(copy.finish().unwrap(), Scalar::F64(3.0));
+    assert_eq!(copy.finish_in_budget(&exact_budget).unwrap(), Scalar::F64(3.0));
     fold.push(Scalar::F64(9.0), &mut budget).unwrap();
-    assert_eq!(fold.finish().unwrap(), Scalar::F64(4.0));
+    assert_eq!(fold.finish_in_budget(&budget).unwrap(), Scalar::F64(4.0));
     assert_eq!(copy.count(), 2);
-    assert_eq!(copy.finish().unwrap(), Scalar::F64(3.0));
+    assert_eq!(copy.finish_in_budget(&exact_budget).unwrap(), Scalar::F64(3.0));
 }
 
 #[test]

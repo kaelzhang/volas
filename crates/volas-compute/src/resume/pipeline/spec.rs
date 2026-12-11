@@ -326,9 +326,7 @@ impl PipelineSpec {
                     reads.map(|[current, prior]| metric.value(current, prior))
                 } else if matches!(self, Self::DetrendedPrice { .. }) {
                     let mean = step(1, self.at(1), &[price])?;
-                    reads.zip(mean).and_then(|([_, previous], mean)| {
-                        previous.is_finite().then(|| Projection::value(previous).difference(mean).value)
-                    })
+                    reads.zip(mean).map(|([_, previous], mean)| Projection::value(previous).difference(mean).value)
                 } else {
                     let change = reads.map(|[current, prior]| {
                         Projection::value(crate::raw::indicators::log_return_value(current, prior))

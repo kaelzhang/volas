@@ -174,14 +174,20 @@ impl Fields {
         self.year.or_else(|| self.year2.map(|y| expand_year(y, self.century)))
     }
 
-    fn wall(&self) -> Option<ParsedWall> {
+    fn wall(&self) -> Option<Result<ParsedWall>> {
         let nano = self.nano.unwrap_or(0) as u32;
+        let overflow = || {
+            VolasError::Overflow("timestamp is outside the datetime64[ns] range".into())
+        };
         let from_days = |days: i64| {
             let (y, m, d) = civil::civil_from_days(days);
             Civil::new(y, m, d, 0, 0, 0, 0)
         };
         let date = if let Some(ts) = self.timestamp {
-            Civil::from_epoch_seconds(ts.checked_add(self.offset.unwrap_or(0))?, nano)
+            let Some(shifted) = ts.checked_add(self.offset.unwrap_or(0)) else {
+                return Some(Err(overflow()));
+            };
+            Civil::from_epoch_seconds(shifted, nano)
         } else {
             let year = self.year();
             let y = year.unwrap_or(1900);
@@ -197,21 +203,34 @@ impl Fields {
                 if ordinal > if civil::is_leap_year(y) { 366 } else { 365 } {
                     return None;
                 }
-                from_days(civil::checked_days_from_civil(y, 1, 1)?.checked_add(ordinal - 1)?)?
+                let Some(days) = civil::checked_days_from_civil(y, 1, 1)
+                    .and_then(|d| d.checked_add(ordinal - 1))
+                else {
+                    return Some(Err(overflow()));
+                };
+                from_days(days)?
             } else if let Some((y, (week, weekday))) = iso_date {
                 // checked: a year at the edge of the calendar is no instant, never a wrap
-                let jan4 = civil::checked_days_from_civil(y, 1, 4)?;
-                let monday = jan4.checked_sub(jan4.checked_add(3)?.rem_euclid(7))?;
-                from_days(monday.checked_add((week - 1).checked_mul(7)?)?.checked_add(weekday)?)?
-            } else if let Some((weekday, week)) = self.weekday.zip(self.week_sun.or(self.week_mon)) {
-                let jan1 = civil::checked_days_from_civil(y, 1, 1)?;
-                let (jan_weekday, weekday) = if self.week_sun.is_some() {
-                    (jan1.checked_add(4)?.rem_euclid(7), (weekday + 1) % 7)
-                } else {
-                    (jan1.checked_add(3)?.rem_euclid(7), weekday)
+                let Some(days) = civil::checked_days_from_civil(y, 1, 4)
+                    .and_then(|jan4| jan4.checked_sub(jan4.checked_add(3)?.rem_euclid(7)))
+                    .and_then(|monday| monday.checked_add((week - 1).checked_mul(7)?)?.checked_add(weekday))
+                else {
+                    return Some(Err(overflow()));
                 };
-                let first = jan1.checked_add((7 - jan_weekday) % 7)?;
-                from_days(first.checked_add((week - 1).checked_mul(7)?)?.checked_add(weekday)?)?
+                from_days(days)?
+            } else if let Some((weekday, week)) = self.weekday.zip(self.week_sun.or(self.week_mon)) {
+                let Some(days) = civil::checked_days_from_civil(y, 1, 1).and_then(|jan1| {
+                    let (jan_weekday, weekday) = if self.week_sun.is_some() {
+                        (jan1.checked_add(4)?.rem_euclid(7), (weekday + 1) % 7)
+                    } else {
+                        (jan1.checked_add(3)?.rem_euclid(7), weekday)
+                    };
+                    let first = jan1.checked_add((7 - jan_weekday) % 7)?;
+                    first.checked_add((week - 1).checked_mul(7)?)?.checked_add(weekday)
+                }) else {
+                    return Some(Err(overflow()));
+                };
+                from_days(days)?
             } else if self.iso_year.is_some() || self.iso_year2.is_some() || self.iso_week.is_some()
                 || self.week_sun.is_some() || self.week_mon.is_some()
             {
@@ -234,7 +253,7 @@ impl Fields {
             )?
         };
         self.matches(date)
-            .then_some(ParsedWall::new(date, self.second == Some(60)))
+            .then_some(Ok(ParsedWall::new(date, self.second == Some(60))))
     }
 
     fn matches(&self, c: Civil) -> bool {
@@ -447,7 +466,10 @@ fn read_tokens(mut text: &str, mut tokens: &[Token<'_>], tz: &Tz) -> Result<Opti
                 return None;
             }
             // A wall clock with neither an offset nor an epoch is read in `tz`.
-            let wall = fields.wall()?;
+            let wall = match fields.wall()? {
+                Ok(wall) => wall,
+                Err(err) => return Some(Err(err)),
+            };
             Some(match (fields.offset, fields.timestamp) {
                 (None, None) => tz.localize_with_carry(wall.civil, wall.carry),
                 (offset, _) => wall.instant(offset.unwrap_or(0) as i32),

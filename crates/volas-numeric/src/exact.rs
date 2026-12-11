@@ -205,9 +205,13 @@ impl<'a> ExactExpansion<'a> {
     pub(crate) fn try_from_wide_partials(
         partials: Partials<'a, Wide>,
     ) -> Result<Self, SpillExhausted> {
-        let budget = partials.budget();
-        let mut sum = Self::with_budget(budget);
-        sum.wide = Some(RecoveryBox::try_new(partials, budget)?);
+        let budget = partials.budget_ref();
+        let mut sum = Self {
+            partials: Partials::with_budget_ref(budget.clone()),
+            special: 0.0,
+            wide: None,
+        };
+        sum.wide = Some(RecoveryBox::try_new_ref(partials, budget)?);
         Ok(sum)
     }
 
@@ -234,9 +238,9 @@ impl<'a> ExactExpansion<'a> {
 
     fn try_wide_terms(&mut self) -> Result<&mut Partials<'a, Wide>, SpillExhausted> {
         if self.wide.is_none() {
-            let budget = self.partials.budget();
-            self.wide = Some(RecoveryBox::try_new(self.try_lift_native_words()?, budget)?);
-            self.partials = Partials::new(budget);
+            let budget = self.partials.budget_ref();
+            self.wide = Some(RecoveryBox::try_new_ref(self.try_lift_native_words()?, budget.clone())?);
+            self.partials = Partials::with_budget_ref(budget);
         }
         Ok(self.wide.as_deref_mut().unwrap())
     }
@@ -263,7 +267,7 @@ impl<'a> ExactExpansion<'a> {
     }
 
     fn try_lift_native_words(&self) -> Result<Partials<'a, Wide>, SpillExhausted> {
-        let mut terms = Partials::new(self.partials.budget());
+        let mut terms = Partials::with_budget_ref(self.partials.budget_ref());
         for &word in self.partials.iter().filter(|&&word| word != 0.0) {
             terms.try_grow_to(terms.len() + 1)?;
             terms.push_reserved(Wide::of(word));
@@ -282,8 +286,8 @@ impl<'a> ExactExpansion<'a> {
     #[cold]
     #[inline(never)]
     fn promote_overflow(&mut self, x: f64) -> Result<(), SpillExhausted> {
-        let budget = self.partials.budget();
-        let mut wide = Partials::new(budget);
+        let budget = self.partials.budget_ref();
+        let mut wide = Partials::with_budget_ref(budget.clone());
         let NativeGrowth::Overflow { current, x, y } =
             grow_native(&mut self.partials, x, |_, _, term| {
                 grow_wide(&mut wide, Wide::of(term))
@@ -297,8 +301,8 @@ impl<'a> ExactExpansion<'a> {
         {
             grow_wide(&mut wide, Wide::of(word))?;
         }
-        self.wide = Some(RecoveryBox::try_new(wide, budget)?);
-        self.partials = Partials::new(budget);
+        self.wide = Some(RecoveryBox::try_new_ref(wide, budget.clone())?);
+        self.partials = Partials::with_budget_ref(budget);
         Ok(())
     }
 

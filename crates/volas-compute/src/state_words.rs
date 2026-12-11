@@ -110,8 +110,8 @@ impl StateWords {
         let after_slot = plan_copy(after);
         let before_slot = before.map(&mut plan_copy);
         let mut budget = MemoryBudget::host_default();
-        budget.charge_persistent(1, resident, ROLE)?;
         let mut scope = budget.scope();
+        scope.charge_persistent(1, resident, ROLE)?;
         let mut admitted = plan.admit(&mut scope)?;
         let mut copy = |source: &Self, slot| -> Result<Vec<f64>> {
             let mut words = admitted.alloc_vec(slot, source.len())?;

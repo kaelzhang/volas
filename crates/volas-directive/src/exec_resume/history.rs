@@ -589,7 +589,7 @@ fn replay_raw_pass(
                 None => super::initial_state::capture_prefix(frame, node, end)?,
             }
         };
-        let keep = frame.origin() + end - crate::lookback::reach(node).resume;
+        let keep = frame.origin().saturating_add(end).saturating_sub(crate::lookback::reach(node).resume);
         checkpoint_since(frame, node, state, end, true, frame.origin(), Some(keep), Some(&mut MemoryBudget::host_default()))?
     } else { None };
     let live = replay_values_bytes(&values, last.as_ref(), before.as_ref()) + kept.as_ref().map_or(0, checkpoint_bytes);
@@ -680,7 +680,7 @@ pub(crate) fn replay_anchored_prefix(
         };
         let input = df.sliced(&prefix, start).with_resident(bytes);
         let schedule = AnchorSchedule::new(node);
-        let stop = last_row.min(at + 1).saturating_sub(since);
+        let stop = last_row.min(at).saturating_add(1).saturating_sub(since);
         let (marks, capture) = schedule.range(node, since, since, since, stop);
         let resident = if input.storage().is_some() { 0 } else { bytes };
         let peak_resident = resident + terminal_proof_bytes();

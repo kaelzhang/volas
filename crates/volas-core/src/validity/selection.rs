@@ -17,6 +17,13 @@ impl MissingPrefix {
 impl Validity {
     /// Gather present-flags at `idx` (fancy indexing / dropna). Dense stays dense.
     pub fn take(&self, idx: &[usize]) -> Result<Validity> {
+        if let Some(len) = self.covered_len() {
+            if let Some(&bad) = idx.iter().find(|&&i| i >= len) {
+                return Err(crate::VolasError::Index(format!(
+                    "validity take index {bad} out of bounds for length {len}"
+                )));
+            }
+        }
         self.take_indices(idx.iter().copied())
     }
 
@@ -41,6 +48,18 @@ impl Validity {
 
     /// Present-flags over `[start, end)` (slicing). Dense stays dense.
     pub fn slice(&self, start: usize, end: usize) -> Result<Validity> {
+        if start > end {
+            return Err(crate::VolasError::Index(format!(
+                "validity slice start {start} exceeds end {end}"
+            )));
+        }
+        if let Some(len) = self.covered_len() {
+            if end > len {
+                return Err(crate::VolasError::Index(format!(
+                    "validity slice end {end} exceeds length {len}"
+                )));
+            }
+        }
         if let ValidityStorage::Prefix(prefix) = self.0 {
             return Ok(prefix.slice(start, end));
         }

@@ -500,7 +500,9 @@ fn a_request_past_physical_memory_reports_the_host_even_under_an_explicit_cap() 
     let mut budget = MemoryBudget::with_cap(Some(1));
     let host = u128::from(volas_core::host_memory());
     let request = host + 1;
-    let err = budget.charge_persistent(1, request, "payload").unwrap_err();
+    let mut scope = budget.scope();
+    let err = scope.charge_persistent(1, request, "payload").unwrap_err();
+    drop(scope);
     assert_eq!(
         err,
         VolasError::Memory(format!(

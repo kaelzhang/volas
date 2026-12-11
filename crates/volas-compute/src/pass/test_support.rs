@@ -44,9 +44,18 @@ impl States {
 impl KernelPass {
     /// Run with selected snapshot row counts in tests.
     pub fn run_marked(marks: &[usize], run: impl FnOnce(&mut States) -> Column) -> Option<Self> {
-        let planned = (volas_core::host_memory() as usize / 8).saturating_sub(marks.len().saturating_mul(3));
-        let requested = try_copy_marks(marks, 0, None).ok()?;
-        let states = States::try_with_workspace(requested, planned, None).ok()?;
+        let mut plan = volas_core::MaterializationPlan::new("test pass", 1);
+        let slot = plan.push_workspace(0, 16 << 20);
+        let mut mem = volas_core::MemoryBudget::host_default();
+        let mut scope = mem.scope();
+        let mut admitted = plan.admit(&mut scope).ok()?;
+        let ws = admitted.workspace(slot).ok()?;
+        admitted.finish();
+        scope.commit();
+        let planned = (ws.remaining_bytes().unwrap_or(0) as usize / 16)
+            .saturating_sub(marks.len().saturating_mul(3));
+        let requested = try_copy_marks(marks, 0, Some(ws.clone())).ok()?;
+        let states = States::try_with_workspace(requested, planned, Some(ws)).ok()?;
         Self::run_with_states(states, run).ok().flatten()
     }
 

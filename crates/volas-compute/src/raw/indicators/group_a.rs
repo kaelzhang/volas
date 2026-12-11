@@ -45,7 +45,8 @@ pub fn cmf_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f
     let workspace = states.workspace();
     let term_scratch = std::cell::OnceCell::new();
     let term_budget = || {
-        crate::admission::lazy_sum_recovery(&term_scratch, rows, workspace.as_ref(), live + flow_bytes)
+        let ws = workspace.as_ref().ok_or_else(|| volas_core::VolasError::Memory("cannot reserve money flow recovery".into()))?;
+        crate::admission::lazy_sum_recovery(&term_scratch, rows, ws, live + flow_bytes)
     };
     for row in 0..rows {
         match mfv_in(bars.map(|column| column[row]), term_budget) {
@@ -122,6 +123,7 @@ fn cmf_wide(
     wide: &mut Option<(crate::admission::QuotientRecovery<false>, SlidingWideSum)>,
     workspace: Option<&volas_core::materialization::AdmittedWorkspace>, live: u128,
 ) -> volas_core::Result<f64> {
+    let workspace = workspace.ok_or_else(|| volas_core::VolasError::Memory("cannot reserve money flow recovery".into()))?;
     cmf_wide_at(|row| [high[row], low[row], close[row], volume[row]], n, i, value, wide, workspace, live)
 }
 
@@ -129,7 +131,7 @@ fn cmf_wide(
 fn cmf_wide_at(
     bar: impl Fn(usize) -> [f64; 4], n: usize, i: usize, value: f64,
     wide: &mut Option<(crate::admission::QuotientRecovery<false>, SlidingWideSum)>,
-    workspace: Option<&volas_core::materialization::AdmittedWorkspace>, live: u128,
+    workspace: &volas_core::materialization::AdmittedWorkspace, live: u128,
 ) -> volas_core::Result<f64> {
     use crate::admission::{admit_wide_rings, recovery_capacity, QuotientRecovery};
     use volas_numeric::quotient::QuotientSum;
@@ -182,9 +184,9 @@ pub fn kst_pass_with<S: crate::pass::StateSink>(close: &[f64], origin: usize, co
     let workspace = states.workspace();
     crate::raw::working_set::try_row_pass(rows, states, &mut previous, &mut [0.0; KST_STATE_WORDS], 0, |row, prev, next, live| {
         if complete {
-            kst_step_at::<true>(|j| close[j], row, prev, next, workspace.as_ref(), live)
+            kst_step_at_opt::<true>(|j| close[j], row, prev, next, workspace.as_ref(), live)
         } else {
-            kst_step_at::<false>(|j| close[j], row, prev, next, workspace.as_ref(), live)
+            kst_step_at_opt::<false>(|j| close[j], row, prev, next, workspace.as_ref(), live)
         }
     })
 }
@@ -286,7 +288,7 @@ fn mfv_in<'a>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cmf_step_at(
     bar: impl Fn(usize) -> [f64; 4], n: usize, row: usize,
-    state: &[f64], next: &mut [f64], workspace: Option<&volas_core::materialization::AdmittedWorkspace>, resident: u128,
+    state: &[f64], next: &mut [f64], workspace: &volas_core::materialization::AdmittedWorkspace, resident: u128,
 ) -> volas_core::Result<Option<f64>> {
     const S: usize = super::SUM_STATE;
     if n == 0 || row == usize::MAX || state.len() != CMF_STATE_WORDS || next.len() != CMF_STATE_WORDS {
@@ -358,6 +360,13 @@ pub const KST_STATE_WORDS: usize = 4 * kernels::SMA_STATE;
 
 pub(crate) fn kst_step_at<const COMPLETE: bool>(
     close: impl Fn(usize) -> f64, row: usize, state: &[f64], next: &mut [f64],
+    workspace: &volas_core::materialization::AdmittedWorkspace, resident: u128,
+) -> volas_core::Result<Option<f64>> {
+    kst_step_at_opt::<COMPLETE>(close, row, state, next, Some(workspace), resident)
+}
+
+fn kst_step_at_opt<const COMPLETE: bool>(
+    close: impl Fn(usize) -> f64, row: usize, state: &[f64], next: &mut [f64],
     workspace: Option<&volas_core::materialization::AdmittedWorkspace>, resident: u128,
 ) -> volas_core::Result<Option<f64>> {
     const S: usize = kernels::SMA_STATE;
@@ -380,6 +389,7 @@ pub(crate) fn kst_step_at<const COMPLETE: bool>(
     let value = if value.is_finite() || row < KST_FIRST {
         value
     } else {
+        let workspace = workspace.ok_or_else(|| volas_core::VolasError::Memory("KST recovery exceeds request capacity".into()))?;
         let budget = crate::admission::admit_wide_spill(row + 1, workspace, resident, "KST recovery")?;
         kst_value_wide(close, row, legs, &budget).map_err(|_| {
             volas_core::VolasError::Memory("KST recovery exceeds request capacity".into())

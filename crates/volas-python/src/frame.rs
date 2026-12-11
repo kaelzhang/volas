@@ -665,7 +665,7 @@ impl PyDataFrame {
             }
         }
         // The data columns in frame order, typed for raw admission, then other keys.
-        let raw = self.tf.as_ref().map(|tf| tf.raw_bars_or_seed());
+        let raw = self.tf.as_ref().and_then(|tf| tf.raw_bars_or_seed());
         let mut names = Vec::with_capacity(inner.width() + extras.len());
         let mut cols = Vec::with_capacity(inner.width() + extras.len());
         for (pos, value) in data_vals.into_iter().enumerate() {

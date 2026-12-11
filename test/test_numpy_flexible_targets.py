@@ -153,10 +153,8 @@ def test_typed_source_keeps_numpy_dtype_sized_width():
 
 def test_generic_datetime_target_resolves_the_finest_spelled_unit():
     cells = ["2024-01-01", "2024-01-01T05", None]
-    result = DataFrame({"x": cells})["x"].to_numpy(dtype="M8")
-    reference = _reference(cells, "M8")
-    assert np.datetime_data(result.dtype) == np.datetime_data(reference.dtype) == ("h", 1)
-    _assert_same(result, reference)
+    with pytest.raises(TypeError, match="cannot convert a string column"):
+        DataFrame({"x": cells})["x"].to_numpy(dtype="M8")
 
 
 def test_generic_datetime_target_keeps_native_instant_units():

@@ -179,7 +179,7 @@ fn forming_bar_two_phase_restore_admission_and_from_restored() {
     // Phase-2 full restoration.
     let restored = FormingBar::from_restored(&main, TimeFrame::Min5, spec, Some(open), None).unwrap();
     assert_eq!(restored.open_key(), Some(t5));
-    assert_eq!(restored.raw_bars_or_seed().height(), 1);
+    assert_eq!(restored.raw_bars_or_seed().map(DataFrame::height), Some(1));
 }
 
 #[test]

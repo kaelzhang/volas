@@ -175,7 +175,7 @@ impl Math {
                 Class::Negative => update(&mut this.negative),
                 Class::Mixed => { update(&mut this.positive); update(&mut this.negative); }
                 Class::Finite if spec.kind.has_extrema_queue() || spec.kind.bar_window()
-                    || matches!(spec.kind, WindowKind::LaggedPair | WindowKind::Rolling(_)) => {}
+                    || matches!(spec.kind, WindowKind::LaggedPair | WindowKind::Rolling(_) | WindowKind::LinearRegression(_)) => {}
                 Class::Finite if matches!(spec.kind, WindowKind::VolumeWeightedAverage) => {
                     let price = sample.values[0].expect("finite price");
                     let volume = sample.values[1].expect("finite volume");
@@ -338,6 +338,11 @@ impl Auxiliary {
     }
 }
 
+struct LinregAmortized {
+    state: volas_numeric::window::SlidingLinearState<'static>,
+    budget: std::sync::Arc<volas_numeric::SpillBudget>,
+}
+
 pub(super) struct Window {
     rows: Rows,
     math: Math,
@@ -347,6 +352,7 @@ pub(super) struct Window {
     width: usize,
     extent: usize,
     prior_close: [f64; Rolling::CLOSE_WORDS],
+    linreg_recovery: Option<LinregAmortized>,
 }
 
 impl WindowSpec {
@@ -605,15 +611,20 @@ impl Window {
         candidate.resize(width, 0.0);
         let rows = Rows { positions, values, slots: spec.slots };
         Ok(Self { rows, math: Math::default(), auxiliary, composition, candidate, width, extent: spec.extent,
-            prior_close: [0.0; Rolling::CLOSE_WORDS] })
+            prior_close: [0.0; Rolling::CLOSE_WORDS], linreg_recovery: None })
     }
 
-    pub(super) fn allocated_bytes(&self) -> u128 {
+    fn base_allocated_bytes(&self) -> u128 {
         self.rows.positions.capacity() as u128 * size_of::<usize>() as u128
             + self.rows.values.allocated_bytes()
             + self.auxiliary.allocated_bytes()
             + (self.composition.capacity() as u128
                 + self.candidate.capacity() as u128) * size_of::<f64>() as u128
+    }
+
+    pub(super) fn allocated_bytes(&self) -> u128 {
+        self.base_allocated_bytes()
+            + self.linreg_recovery.as_ref().map_or(0, |r| r.budget.live_bytes())
     }
 
     pub(super) fn reserve_extent(&mut self, spec: WindowSpec, workspace: Option<&AdmittedWorkspace>) -> Result<()> {
@@ -787,12 +798,114 @@ impl Window {
         self.math = math;
     }
 
+    fn step_linreg(
+        &mut self,
+        spec: WindowSpec,
+        line: crate::raw::indicators::LinregLine,
+        update: &mut WindowUpdate,
+        clock: Clock,
+        workspace: Option<&AdmittedWorkspace>,
+    ) -> Result<Option<f64>> {
+        use crate::raw::indicators::{
+            linreg_recover_project, linreg_sums_iter, linreg_try_fast_project,
+        };
+        let memory = || volas_core::VolasError::Memory("cannot reserve linear regression recovery".into());
+        let base_bytes = self.base_allocated_bytes();
+        let seq = update.math.seen - 1;
+        let entering = update.newest.values[0].unwrap_or(f64::NAN);
+        let leaving = (update.expired == 1 && self.math.len == spec.period)
+            .then(|| self.rows.sample(0).values[0].unwrap_or(f64::NAN));
+        let window = |j: usize| {
+            if j + 1 == update.math.len {
+                entering
+            } else {
+                self.rows.sample(update.expired + j).values[0].unwrap_or(f64::NAN)
+            }
+        };
+        let mut stepped = false;
+        let step_amort = |slot: &mut Option<LinregAmortized>| -> Result<()> {
+            let ws = workspace.ok_or_else(memory)?;
+            let limit = crate::admission::recovery_capacity(ws, base_bytes, spec.period, "linear regression recovery")?;
+            let amort = if let Some(amort) = slot.as_mut() {
+                amort.budget.set_limit(limit).map_err(|_| memory())?;
+                amort
+            } else {
+                let budget = std::sync::Arc::new(volas_numeric::SpillBudget::new(limit));
+                let state = volas_numeric::window::SlidingLinearState::with_shared_budget(budget.clone());
+                slot.insert(LinregAmortized { state, budget })
+            };
+            if amort.state.try_step_stream(seq, spec.period, entering, leaving, window).is_err() {
+                *slot = None;
+                return Err(memory());
+            }
+            Ok(())
+        };
+        if update.math.len == spec.period {
+            if self.linreg_recovery.is_some() {
+                step_amort(&mut self.linreg_recovery)?;
+                stepped = true;
+            } else if !(update.math.sums[0].is_exact() && update.math.sums[7].is_exact()) {
+                let (sum_y, sum_xy) = linreg_sums_iter(
+                    (0..spec.period).map(|j| {
+                        let v = window(j);
+                        v.is_finite().then_some(v)
+                    }),
+                    spec.period,
+                );
+                update.math.sums[0] = sum_y;
+                update.math.sums[7] = sum_xy;
+                if !(sum_y.is_exact() && sum_xy.is_exact()) {
+                    step_amort(&mut self.linreg_recovery)?;
+                    stepped = true;
+                }
+            }
+            if stepped {
+                let amort = self.linreg_recovery.as_ref().expect("stepped linreg recovery");
+                let pair = amort.state.try_csum_states().map_err(|_| {
+                    self.linreg_recovery = None;
+                    memory()
+                })?;
+                update.math.sums[0] = pair.0;
+                update.math.sums[7] = pair.1;
+            }
+        }
+        let first_row = || {
+            if update.math.len == 1 {
+                update.newest.row
+            } else {
+                self.rows.sample(update.expired).row
+            }
+        };
+        if !spec.full_window(update.math, update.newest, clock, first_row) {
+            return Ok(None);
+        }
+        if update.math.nans != 0 || update.math.positive != 0 || update.math.negative != 0 {
+            return Ok(Some(f64::NAN));
+        }
+        let k = update.math.sums[4].words().0;
+        let flat = (update.math.flat == spec.period && spec.period > 1).then_some(entering);
+        match linreg_try_fast_project::<false>(
+            spec.period, line, k, &update.math.sums[0], &update.math.sums[7], flat,
+        ) {
+            Ok(value) => Ok(Some(value)),
+            Err(fit_finite) => {
+                if !stepped {
+                    step_amort(&mut self.linreg_recovery)?;
+                }
+                let amort = self.linreg_recovery.as_ref().expect("stepped linreg recovery");
+                let value = linreg_recover_project(&amort.state, spec.period, line, k, fit_finite, &amort.budget)
+                    .map_err(|_| memory())?;
+                Ok(Some(value))
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn advance(&mut self, spec: WindowSpec, kernel: Option<&FiniteComposition>, cursor: IndicatorCursor,
         absolute: usize, values: &[Option<f64>], clock: Clock, recursive_clock: Clock,
         workspace: Option<&AdmittedWorkspace>,
     ) -> Result<Option<f64>> {
-        let Some(update) = self.preview(spec, cursor, absolute, values, clock, recursive_clock)? else { return Ok(None); };
+        let Some(mut update) = self.preview(spec, cursor, absolute, values, clock, recursive_clock)? else { return Ok(None); };
         self.reserve_extent(spec.for_prefix(absolute + 1 - cursor.history_start), workspace)?;
         if let Some(workspace) = workspace { workspace.check(1, self.allocated_bytes())?; }
         let storage = spec.for_prefix(self.extent);
@@ -812,6 +925,8 @@ impl Window {
             spec.project_bars(update.math, update.newest, clock, recovery, |i| {
                 if i == update.math.len - 1 { update.newest } else { self.rows.sample(update.expired + i) }
             })?
+        } else if let WindowKind::LinearRegression(line) = spec.kind {
+            self.step_linreg(spec, line, &mut update, clock, workspace)?
         } else {
             storage.advance_auxiliary(self.auxiliary.fixed_mut(), self.math, update.expired, update.newest, |i| self.rows.sample(i))?;
             self.project_update(storage, &update, clock, cursor.history_start).map(|output| output.value)

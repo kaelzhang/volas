@@ -182,17 +182,25 @@ fn window_directives_use_admitted_scratch() {
         } else {
             assert!(actual > guessed + 1, "{expr}");
         }
+        let pos = volas_core::IndicatorOptions {
+            window_clock: volas_core::Clock::Positions,
+            ..Default::default()
+        };
         let short = ((actual + guessed) / 2).min(actual - 1);
-        let (refused, measurement) = measure(|| run_with_cap(&input, &node, short));
+        let (refused, measurement) = measure(|| {
+            execute_with_resident(&input, &node, pos, u128::from(host_memory() - short))
+        });
         assert!(matches!(refused, Err(VolasError::Memory(_))), "{expr}");
         assert!(measurement.largest < guessed as usize, "{expr}: refusal must precede the output allocation");
-        let result = run_with_cap(&input, &node, actual).unwrap();
+        let result = execute_with_resident(&input, &node, pos, u128::from(host_memory() - actual)).unwrap();
         let direct = request.run(source, None, &mut MemoryBudget::with_cap(Some(actual))).unwrap();
         assert!(result.equals(&direct), "{expr}");
         let got = result.as_f64().unwrap();
         assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             direct.as_f64().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{expr}");
-        let (short, heap) = measure(|| run_with_cap(&input, &node, actual - 1));
+        let (short, heap) = measure(|| {
+            execute_with_resident(&input, &node, pos, u128::from(host_memory() - (actual - 1)))
+        });
         assert!(matches!(short, Err(VolasError::Memory(_))), "{expr}");
         assert!(heap.largest < guessed as usize, "{expr}");
         assert!((0..PERIOD - 1).chain(40..40 + PERIOD).all(|row| !result.is_valid(row)));

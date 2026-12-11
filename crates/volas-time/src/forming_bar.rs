@@ -483,20 +483,28 @@ impl FormingBar {
             else {
                 unreachable!("checked Open above");
             };
-            if aggregate.is_none() {
-                *aggregate = Some(RunningAggregate::new_in_budget(
+            let mut new_agg = if aggregate.is_none() {
+                Some(RunningAggregate::new_in_budget(
                     open_bars,
                     &self.spec,
                     self.time_frame,
                     &tz,
                     &mut scope,
-                )?);
-            }
-            let aggregate = aggregate.as_mut().expect("initialized above");
+                )?)
+            } else {
+                None
+            };
+            let target_agg = new_agg
+                .as_mut()
+                .or(aggregate.as_mut())
+                .expect("initialized above");
             let append = proof.prepare_append(open_bars)?;
             let replaced_last_fine = append.replaces();
-            aggregate.publish_bar_checked(append, &timed, last_ts, &mut scope, check_i64)?;
-            let row = aggregate.current().try_clone()?;
+            let row =
+                target_agg.publish_bar_checked(append, &timed, last_ts, &mut scope, check_i64)?;
+            if let Some(agg) = new_agg {
+                *aggregate = Some(agg);
+            }
             *held_layout = layout;
             FoldOutcome::Updated {
                 row,
@@ -566,6 +574,19 @@ impl FormingBar {
         drop(single);
         scope.commit();
         Ok(new_row)
+    }
+
+    /// Measured retained storage bytes of the open forming period (fine bars and
+    /// running aggregate), or the empty schema seed when unopen.
+    pub fn retained_bytes(&self) -> u128 {
+        match &self.state {
+            FormingState::Unseeded => 0,
+            FormingState::EmptySeed(seed) => frame_storage_bytes(seed),
+            FormingState::Open {
+                bars, aggregate, ..
+            } => frame_storage_bytes(bars)
+                .saturating_add(aggregate.as_ref().map_or(0, RunningAggregate::retained_bytes)),
+        }
     }
 
     fn set_layout(&mut self, next: Option<FoldLayout>) {
@@ -663,13 +684,11 @@ impl FormingBar {
         }
     }
 
-    pub fn raw_bars_or_seed(&self) -> &DataFrame {
+    pub fn raw_bars_or_seed(&self) -> Option<&DataFrame> {
         match &self.state {
-            FormingState::Open { bars, .. } => bars,
-            FormingState::EmptySeed(seed) => seed,
-            FormingState::Unseeded => {
-                panic!("a live time frame has raw bars or an empty seed")
-            }
+            FormingState::Open { bars, .. } => Some(bars),
+            FormingState::EmptySeed(seed) => Some(seed),
+            FormingState::Unseeded => None,
         }
     }
 
@@ -873,6 +892,14 @@ fn materialize_new_period(
     admitted.finish();
     scope.commit();
     Ok((next_open, new_row, next_agg))
+}
+
+pub(super) fn frame_storage_bytes(df: &DataFrame) -> u128 {
+    df.columns()
+        .iter()
+        .map(volas_core::Column::storage_bytes)
+        .sum::<u128>()
+        .saturating_add(volas_core::index_storage_bytes(df.index()))
 }
 
 fn validate_open_bars(bars: &DataFrame) -> Result<Tz> {

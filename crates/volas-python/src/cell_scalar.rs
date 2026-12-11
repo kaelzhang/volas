@@ -226,6 +226,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
     #[inline]
     pub(crate) fn write(&self, target: DType) -> PyResult<Column> {
         if self.is_na()? {
+            self.require_missing_operand_dtype(target)?;
             return Column::na_of(target, 1).map_err(pyerr);
         }
         let v = self.value();
@@ -342,7 +343,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         }
         let item = scalar.value();
         if let Some(integer) = crate::convert::index_integer(item)? {
-            let dtype = if series_dtype == DType::I32 && value.is_instance_of::<PyInt>() {
+            let dtype = if series_dtype == DType::I32 && item.is_instance_of::<PyInt>() {
                 DType::I32
             } else {
                 numpy_bitwise_dtype(item)?.unwrap_or(DType::I64)
@@ -495,8 +496,9 @@ pub(crate) fn normalize_numpy_scalar<'py>(
         }
         NumpyKind::VarText => {
             let sentinel = array.dtype().getattr_opt("na_object")?;
+            let sentinel_is_nan = sentinel.as_ref().is_some_and(crate::array_like::is_float_nan);
             let value = crate::array_like::ndarray_method(array.as_any(), "item", &[], None)?;
-            if sentinel.as_ref().is_some_and(|na| value.is(na)) {
+            if crate::array_like::matches_na_sentinel(&value, sentinel.as_ref(), sentinel_is_nan) {
                 return Ok(array.py().None().into_bound(array.py()));
             }
             Ok(value)

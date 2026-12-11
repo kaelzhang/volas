@@ -800,7 +800,8 @@ mod tests {
             for i in [4, 21, 40] {
                 high[i] = [f64::NAN, f64::INFINITY, -f64::MAX][i % 3];
             }
-            let mut mem = CandleMem::new(None, 0);
+            let ws = crate::raw::codec_test_support::workspace();
+            let mut mem = CandleMem::new(Some(&ws), 0);
             let series = candle_average_series(NEAR, &o, &high, &l, &c, 17, &mut mem).unwrap();
             let sparse = (NEAR.avg_period..c.len())
                 .map(|i| candle_average_at(NEAR, &o, &high, &l, &c, i))
@@ -820,7 +821,8 @@ mod tests {
             let [o, h, l, c] = ohlc(n);
             for s in [BODY_LONG, BODY_DOJI, SHADOW_SHORT, SHADOW_LONG, NEAR] {
                 let r: Vec<f64> = (0..n).map(|i| range_at(s.range, &o, &h, &l, &c, i)).collect();
-                let mut mem = CandleMem::new(None, 0);
+                let ws = crate::raw::codec_test_support::workspace();
+            let mut mem = CandleMem::new(Some(&ws), 0);
                 let series = candle_average_series(s, &o, &h, &l, &c, 0, &mut mem).unwrap();
                 for (i, v) in series.iter().enumerate() {
                     if i < s.avg_period {
@@ -838,7 +840,8 @@ mod tests {
                 if n == 60 {
                     for start in [7, 13, 20] {
                         let tail = |x: &[f64]| x[start..].to_vec();
-                        let mut mem = CandleMem::new(None, 0);
+                        let ws = crate::raw::codec_test_support::workspace();
+            let mut mem = CandleMem::new(Some(&ws), 0);
                         let part = candle_average_series(s, &tail(&o), &tail(&h), &tail(&l), &tail(&c), start, &mut mem).unwrap();
                         let settled = start + 2 * s.avg_period.max(1) + 1;
                         assert_eq!(bits(&part[settled - start..]), bits(&series[settled..]), "start {start}");
@@ -856,7 +859,8 @@ mod tests {
     fn a_missing_candle_reaches_only_the_bars_that_read_it() {
         let [o, h, l, c] = ohlc(80);
         let run = |o: &[f64], h: &[f64], l: &[f64], c: &[f64]| {
-            let mut mem = CandleMem::new(None, 0);
+            let ws = crate::raw::codec_test_support::workspace();
+            let mut mem = CandleMem::new(Some(&ws), 0);
             [
                 admit_candles(each_bar_avg([BODY_DOJI], 10, o, h, l, c, 0, Vec::with_capacity(c.len()), &mut mem, |i, a| realbody(o, c, i) - a[0]).unwrap(), o, h, l, c, 10),
                 admit_candles(each_bar_avg2([BODY_LONG, SHADOW_SHORT], 11, o, h, l, c, 0, Vec::with_capacity(c.len()), &mut mem, |_, a, b| a[0] + b[1]).unwrap(), o, h, l, c, 11),

@@ -326,6 +326,54 @@ fn fold_append_in_budget_enforces_budget_during_live_append() {
             live_only.committed(),
             rows_bytes,
         );
+        assert!(
+            ok_budget.committed() > live_only.committed(),
+            "fold_append_in_budget must retain staged forming-bar state: committed={}, live={}",
+            ok_budget.committed(),
+            live_only.committed(),
+        );
+    });
+}
+
+#[test]
+fn fold_append_in_budget_retains_forming_bar_state_for_same_period_bars() {
+    crate::entry_budget::initialize();
+    Python::attach(|_py| {
+        let mut frame = forming_frame();
+        // 50 fine bars inside the SAME open hour [0, 3600s): staged_tf grows by 50 rows
+        // (~200 KiB of strings) while only 1 coarse row is updated on LiveFrame.
+        let mut incoming = bar(60_000_000_000, 2.0, &"m".repeat(4096));
+        for i in 1..50_i64 {
+            incoming
+                .append(&bar(60_000_000_000 * (i + 1), 2.0 + i as f64, &"m".repeat(4096)))
+                .unwrap();
+        }
+        let mut probe_tf = frame.tf.as_deref().unwrap().clone();
+        let mut probe_budget = MemoryBudget::host_default();
+        let (folded, replaces_forming) = probe_tf
+            .fold_batch_checked(&incoming, &Tz::Utc, None, &mut probe_budget, |name, value| {
+                frame.inner.check_history_integer(name, value)
+            })
+            .unwrap();
+        assert_eq!(folded.height(), 1);
+        assert!(replaces_forming);
+
+        let mut frame_for_live = frame.inner.clone();
+        let mut live_only = MemoryBudget::host_default();
+        frame_for_live
+            .append_folded_in(&folded, replaces_forming, &mut live_only)
+            .unwrap();
+
+        let mut ok_budget = MemoryBudget::host_default();
+        frame.fold_append_in_budget(&incoming, &mut ok_budget).unwrap();
+        let retained_fine_strings = 50_u128 * 4096;
+        assert!(
+            ok_budget.committed() >= live_only.committed() + retained_fine_strings,
+            "same-period fold_append_in_budget must keep retained forming-bar fine rows committed: committed={}, live={}, retained_min={}",
+            ok_budget.committed(),
+            live_only.committed(),
+            retained_fine_strings,
+        );
     });
 }
 

@@ -240,8 +240,9 @@ impl Stage {
             1
         };
         let elapsed = clock::elapsed(clock, row, self.previous.replace(row), first);
-        if self.period == 1 && matches!(self.average, StageAverage::Wilder) {
-            let live = extended.map_or_else(|| Smoothed::plain(value), Smoothed::from_wide);
+        if self.period == 1 && matches!(self.average, StageAverage::Wilder | StageAverage::Ema) {
+            let normalized = if matches!(self.average, StageAverage::Ema) { value + 0.0 } else { value };
+            let live = extended.map_or_else(|| Smoothed::plain(normalized), Smoothed::from_wide);
             self.activity = if value.is_nan() {
                 StageActivity::Poisoned { warmup: 0 }
             } else {

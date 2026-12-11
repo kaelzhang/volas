@@ -466,13 +466,13 @@ impl MaterializationPlan {
     /// for conditional allocations. Sibling phases must account for overlapping buffers.
     #[doc(hidden)]
     pub fn admit_with_conditional_workspace(
-        self, budget: &mut MemoryBudget, slot: WorkspaceSlot,
+        self, scope: &mut BudgetScope<'_>, slot: WorkspaceSlot,
     ) -> Result<(AdmittedPlan, AdmittedWorkspace)> {
-        let headroom = budget.remaining().saturating_sub(self.peak_bytes());
-        let mut scope = budget.scope();
-        let mut admitted = self.admit(&mut scope)?;
+        let headroom = scope.remaining().saturating_sub(self.peak_bytes());
+        let mut inner = scope.scope();
+        let mut admitted = self.admit(&mut inner)?;
         let workspace = admitted.conditional_workspace(slot, headroom)?;
-        scope.commit();
+        inner.commit();
         Ok((admitted, workspace))
     }
 
@@ -512,4 +512,31 @@ fn a_child_plan_with_failed_metadata_cannot_redeem_the_workspace() {
     child.allocation_failed = true;
     assert!(matches!(child.admit_in_workspace(workspace, 0),
         Err(crate::VolasError::Memory(message)) if message == "cannot reserve 1 child plan"));
+}
+
+#[cfg(test)]
+#[test]
+fn admit_with_conditional_workspace_rolls_back_on_downstream_failure() {
+    let mut budget = MemoryBudget::with_cap(Some(1024));
+    let mut plan = MaterializationPlan::new("conditional output", 8);
+    let slot = plan.push_workspace(128, 64);
+    let res: Result<()> = (|| {
+        let mut scope = budget.scope();
+        let (admitted, _ws) = plan.admit_with_conditional_workspace(&mut scope, slot)?;
+        assert_eq!(scope.committed(), 128);
+        admitted.finish();
+        Err(crate::VolasError::Value("downstream failure".into()))
+    })();
+    assert!(res.is_err());
+    assert_eq!(budget.committed(), 0, "dropping uncommitted scope must roll back persistent bytes");
+
+    // transient() passes &mut BudgetScope<'_> directly into admit_with_conditional_workspace.
+    let mut tplan = MaterializationPlan::new("transient conditional", 8);
+    let tslot = tplan.push_workspace(64, 32);
+    budget.transient(|scope| {
+        let (admitted, _ws) = tplan.admit_with_conditional_workspace(scope, tslot).unwrap();
+        assert_eq!(scope.committed(), 64);
+        admitted.finish();
+    });
+    assert_eq!(budget.committed(), 0);
 }

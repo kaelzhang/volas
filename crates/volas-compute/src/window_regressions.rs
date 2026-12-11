@@ -11,7 +11,8 @@ fn dispersion_threshold_crossings_keep_linear_work_and_step_bits() {
     let data: Vec<_> = (0..N)
         .map(|i| shift(1.0, (500 + 300 * i / (W - 1) + i % 2) as i32))
         .collect();
-    let (batch, used) = measure_work(48 * N, || ind::stddev_pass(&data, W, 1.0, 0, &mut ()));
+    let ws = crate::raw::codec_test_support::workspace();
+    let (batch, used) = measure_work(48 * N, || crate::pass::ValueSink::run(Some(ws), |s| Ok(ind::stddev_pass(&data, W, 1.0, 0, s))).unwrap());
     assert!(used >= W);
     for (row, value) in batch.iter().enumerate().skip(W - 1) {
         let anchor = data[row / W * W];
@@ -27,7 +28,8 @@ fn flat_brar_ar_keeps_linear_work() {
     const W: usize = 64;
     const N: usize = 3 * W;
     let flat = [1.0; N];
-    let (values, _) = measure_work(16 * N, || ind::brar_ar_with_workspace(&flat, &flat, &flat, W, 0, None).unwrap());
+    let ws = crate::raw::codec_test_support::workspace();
+    let (values, _) = measure_work(16 * N, || ind::brar_ar_with_workspace(&flat, &flat, &flat, W, 0, Some(&ws)).unwrap());
     assert!(values.iter().all(|x| x.is_nan()));
 }
 
@@ -36,7 +38,8 @@ fn flat_brar_br_keeps_linear_work() {
     const W: usize = 64;
     const N: usize = 3 * W;
     let flat = [1.0; N];
-    let (values, _) = measure_work(16 * N, || ind::brar_br_with_workspace(&flat, &flat, &flat, W, 0, None).unwrap());
+    let ws = crate::raw::codec_test_support::workspace();
+    let (values, _) = measure_work(16 * N, || ind::brar_br_with_workspace(&flat, &flat, &flat, W, 0, Some(&ws)).unwrap());
     assert!(values.iter().all(|x| x.is_nan()));
 }
 
@@ -58,7 +61,8 @@ fn flat_chop_keeps_linear_work() {
     const W: usize = 64;
     const N: usize = 3 * W;
     let flat = [1.0; N];
-    let (values, _) = measure_work(16 * N, || ind::chop_with_workspace(&flat, &flat, &flat, W, 0, None, None).unwrap());
+    let ws = crate::raw::codec_test_support::workspace();
+    let (values, _) = measure_work(16 * N, || ind::chop_with_workspace(&flat, &flat, &flat, W, 0, None, Some(&ws)).unwrap());
     assert!(values.iter().all(|x| x.is_nan()));
 }
 
@@ -84,7 +88,8 @@ fn squeeze_overflowing_delta_keeps_linear_work() {
     const W: usize = 15;
     const N: usize = 4 * W;
     let close: Vec<_> = (0..N).map(|i| if i % 3 == 2 { f64::MAX } else { -f64::MAX }).collect();
-    let (values, _) = measure_work(24 * N, || ind::ttm_squeeze_momentum_with_workspace(&close, &close, &close, W, 0, None).unwrap());
+    let ws = crate::raw::codec_test_support::workspace();
+    let (values, _) = measure_work(24 * N, || ind::ttm_squeeze_momentum_with_workspace(&close, &close, &close, W, 0, Some(&ws)).unwrap());
     assert!(values[..2 * (W - 1)].iter().all(|x| x.is_nan()));
     assert!(values[2 * (W - 1)..].iter().all(|x| x.is_finite()));
 }
@@ -96,7 +101,8 @@ fn squeeze_near_midpoint_keeps_linear_work() {
     // The exact close mean differs from both extrema by less than one ULP.
     let close: Vec<_> = (0..N).map(|i| if i % 3 == 2 { 1.0_f64.next_up() } else { 1.0 }).collect();
     let extrema = [1.0; N];
-    let (values, _) = measure_work(16 * N, || ind::ttm_squeeze_momentum_with_workspace(&extrema, &extrema, &close, W, 0, None).unwrap());
+    let ws = crate::raw::codec_test_support::workspace();
+    let (values, _) = measure_work(16 * N, || ind::ttm_squeeze_momentum_with_workspace(&extrema, &extrema, &close, W, 0, Some(&ws)).unwrap());
     assert!(values[..2 * (W - 1)].iter().all(|x| x.is_nan()));
     assert!(values[2 * (W - 1)..].iter().all(|x| x.is_finite()));
 }
@@ -189,7 +195,8 @@ fn vortex_overflowing_ranges_keep_linear_work() {
     let low = [-f64::MAX; N];
     let close = [0.0; N];
     // Both movement and true range equal twice MAX on each complete row.
-    let (out, _) = measure_work(16 * N, || ind::vortex_with_workspace([&high, &low, &close], W, true, 0, false, None).unwrap());
+    let ws = crate::raw::codec_test_support::workspace();
+    let (out, _) = measure_work(16 * N, || ind::vortex_with_workspace([&high, &low, &close], W, true, 0, false, Some(&ws)).unwrap());
     assert!(out[..W].iter().all(|x| x.is_nan()));
     assert!(out[W..].iter().all(|&x| x.to_bits() == 1.0_f64.to_bits()));
 }
@@ -200,7 +207,8 @@ fn squeeze_keeps_the_unscaled_fit_before_the_first_overflowing_delta() {
     const PREFIX: usize = 2 * W + 4;
     let mut close = vec![1.0; PREFIX];
     close.extend((0..3 * W).map(|i| if i % 3 == 2 { f64::MAX } else { -f64::MAX }));
-    let values = ind::ttm_squeeze_momentum_with_workspace(&close, &close, &close, W, 0, None).unwrap();
+    let ws = crate::raw::codec_test_support::workspace();
+    let values = ind::ttm_squeeze_momentum_with_workspace(&close, &close, &close, W, 0, Some(&ws)).unwrap();
     assert!(values[..2 * (W - 1)].iter().all(|x| x.is_nan()));
     assert!(values[2 * (W - 1)..PREFIX].iter().all(|x| x.to_bits() == 0));
     assert!(values.last().unwrap().is_finite());

@@ -73,6 +73,12 @@ impl CellWrites<'_> {
     /// frame at the row's label. O(columns + cells written).
     pub fn data_row_after(&self, row: usize) -> Result<DataFrame> {
         let frame = self.frame();
+        if row >= frame.height() {
+            return Err(VolasError::Index(format!(
+                "row {row} is out of bounds for height {}",
+                frame.height()
+            )));
+        }
         let keep: Vec<usize> = (0..frame.columns.len()).collect();
         crate::admit_column_bytes(1, frame.columns.iter(), "frame slice bytes", |c| {
             c.slice_bytes(row, row + 1)

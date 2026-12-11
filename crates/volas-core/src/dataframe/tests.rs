@@ -147,45 +147,6 @@ fn row_major_export() {
 }
 
 #[test]
-fn row_major_i64_export_is_exact() {
-    let big = (1i64 << 60) + 1;
-    let df = DataFrame::new(
-        vec![
-            "t".into(),
-            "n".into(),
-            "i32".into(),
-            "b".into(),
-            "f".into(),
-            "f32".into(),
-            "s".into(),
-        ],
-        vec![
-            {
-                let values = vec![123, i64::MIN];
-                let valid = crate::Validity::from_valid_iter(
-                    values.len(),
-                    values.iter().map(|&value| value != i64::MIN),
-                )
-                .unwrap();
-                Column::datetime_with(values, valid).unwrap()
-            },
-            Column::i64(vec![big, -7]),
-            Column::i32(vec![5, -6]),
-            Column::bool(vec![true, false]),
-            Column::f64(vec![2.9, -2.9]),
-            Column::f32(vec![1.9, -1.9]),
-            Column::str(vec!["a".into(), "b".into()]),
-        ],
-        None,
-    )
-    .unwrap();
-    let (data, h, w) = df.to_row_major_i64().unwrap();
-    assert_eq!((h, w), (2, 7));
-    assert_eq!(&data[0..7], &[123, big, 5, 1, 2, 1, 0]);
-    assert_eq!(&data[7..14], &[i64::MIN, -7, -6, 0, -2, -1, 0]);
-}
-
-#[test]
 fn new_validates_shape() {
     assert!(DataFrame::new(vec!["a".into()], vec![], None).is_err());
     assert!(DataFrame::new(

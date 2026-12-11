@@ -179,8 +179,7 @@ impl WindowState {
     ) -> Result<()> {
         let refuse = |why: String| VolasError::Value(format!("the window state is not the frame's own: {why}"));
         for (name, node) in cached {
-            let reach = crate::lookback::reach(node);
-            let lookback = reach.lookback.max(reach.resume);
+            let lookback = Self::kept_margin(node);
             if lookback > self.lookback {
                 return Err(refuse(format!(
                     "it keeps {} rows before each row (max_lookback), and the cached column '{name}' reads {lookback}",
@@ -257,8 +256,10 @@ impl LiveFrame {
                 state.check_kept(directive, name)?;
             }
         }
+        let staged = self.stage_carried_checkpoints()?;
         self.set_window(state);
-        self.checkpoint_carried_states()
+        self.commit_carried_checkpoints(staged);
+        Ok(())
     }
 
     /// Verify that `node` fits within this frame's bounded lookback margin (no-op when unbounded).

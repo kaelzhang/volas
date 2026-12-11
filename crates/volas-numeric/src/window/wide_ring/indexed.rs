@@ -191,6 +191,9 @@ impl<'a> SlidingWideSums<'a, 1> {
             state.sums[0].try_add_bounded(word)?;
             last_power = power;
         }
+        if !words[1 + 2 * count..].iter().all(|w| w.to_bits() == 0) {
+            return Ok(None);
+        }
         state.next = Some(next);
         Ok(Some(state))
     }

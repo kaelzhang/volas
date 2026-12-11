@@ -143,7 +143,7 @@ fn frame_layout_peak_respects_admitted_memory_budget() {
         None,
     ).unwrap();
     let mut budget = MemoryBudget::host_default();
-    budget.charge_persistent(1, 8, "resident data").unwrap();
+    { let mut scope = budget.scope(); scope.charge_persistent(1, 8, "resident data").unwrap(); scope.commit(); }
     assert!(matches!(request.run_frame(&invalid, &mut budget), Err(VolasError::PrecisionLoss(_))));
     assert_eq!(budget.committed(), 8);
     assert_eq!(invalid.columns()[1].as_i64().unwrap(), &[1 << 54]);

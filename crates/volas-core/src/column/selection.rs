@@ -240,7 +240,17 @@ impl<'a> Cell<'a> {
             (Self::Float32(_), DType::F32) => self,
             (Self::Float32(value), _) => Self::Float(f64::from(value)).cast(target)?,
             (Self::Int(0 | 1), DType::Bool) => Self::Bool(matches!(self, Self::Int(1))),
+            (Self::Int(value), DType::Bool) => {
+                return Err(VolasError::InvalidCastValue(format!(
+                    "cannot convert {value} to bool"
+                )));
+            }
             (Self::Float(value), DType::Bool) if value == 0.0 || value == 1.0 => Self::Bool(value == 1.0),
+            (Self::Float(value), DType::Bool) => {
+                return Err(VolasError::InvalidCastValue(format!(
+                    "cannot convert {value} to bool"
+                )));
+            }
             (Self::Bool(value), target) if target.is_numeric() => Self::Int(i64::from(value)).cast(target)?,
             (Self::Int(value), DType::I32) => {
                 exact_into(ExactValue::Int(i128::from(value)), ExactTarget::I32)?;

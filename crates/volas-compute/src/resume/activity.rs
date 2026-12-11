@@ -267,7 +267,7 @@ impl Activity {
                 let mut last = cursor.last_observation;
                 for (i, stage) in stages.iter_mut().enumerate() {
                     let end = last.map_or(cursor.history_start, |row| row + 1);
-                    *stage = Stage::read(
+                    *stage = Stage::read_extended(
                         codec,
                         &words.array::<{ Stage::WORDS }>(i * Stage::WORDS),
                         &(cursor.history_start..end),

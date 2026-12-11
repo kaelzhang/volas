@@ -96,8 +96,25 @@ pub fn wma_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, _origin:
         }
         return states.output(n, f64::NAN).unwrap_or_default();
     }
-    let (values, finite) = wma_with::<Unguarded, S>(&data[start..], period, states, start, n, None)
-        .expect("unrestricted WMA pass");
+    let spill = states.workspace().map(|ws| {
+        let live = states.resident_bytes() + (n - start) as u128 * 8;
+        crate::admission::admit_wide_spill(period, &ws, live, "wma recovery")
+    });
+    let spill = match spill {
+        Some(Ok(budget)) => Some(budget),
+        Some(Err(err)) => {
+            states.allocation_failed(err);
+            return Vec::new();
+        }
+        None => None,
+    };
+    let (values, finite) = match wma_with::<Unguarded, S>(&data[start..], period, states, start, n, spill.as_ref()) {
+        Ok(pair) => pair,
+        Err(_) => {
+            states.allocation_failed(volas_core::VolasError::Memory("cannot reserve wma recovery".into()));
+            return Vec::new();
+        }
+    };
     let values = if finite {
         values
     } else {
@@ -129,12 +146,28 @@ fn wma_nonfinite<S: crate::pass::StateSink>(data: &[f64], period: usize, states:
     let Some(mut out) = states.reserve_output(data_tail.len()) else {
         return Vec::new();
     };
+    let live = crate::pass::output_resident(states, &out);
+    let spill = match crate::admission::require_workspace(states.workspace(), "wma recovery")
+        .and_then(|ws| crate::admission::admit_wide_spill(period, &ws, live, "wma recovery"))
+    {
+        Ok(spill) => spill,
+        Err(err) => {
+            states.allocation_failed(err);
+            return Vec::new();
+        }
+    };
     let mut prev = WMA_INITIAL;
     let mut next = WMA_INITIAL;
     for i in 0..data_tail.len() {
         let row = start + i;
-        let value = wma_row(period, row, &|j| data[j], &prev, &mut next)
-            .expect("WMA state from the preceding row");
+        let value = match wma_row_in(period, row, &|j| data[j], &prev, &mut next, Some(&spill)) {
+            Ok(Some(value)) => value,
+            Ok(None) => return Vec::new(),
+            Err(_) => {
+                states.allocation_failed(volas_core::VolasError::Memory("cannot reserve wma recovery".into()));
+                return Vec::new();
+            }
+        };
         states.record(row, data.len(), |out| out.extend_from_slice(&next));
         std::mem::swap(&mut prev, &mut next);
         out.push(value);
@@ -217,7 +250,7 @@ fn wma_with[G: RowGuard, S: crate::pass::StateSink]::[G, S](data: &[f64], period
     }
     states.record(start + period - 1, len, |out| Slide::append_components(out, [sum, wsum], guard.bad(), period));
     // SAFETY: both callers admit `1 <= period <= n`, so row `period - 1` is inside the buffer.
-    out[period - 1] = if guard.clean() { wma_mean(&wsum, denom, guard.counts(false), data[..period].iter().copied()) } else { f64::NAN };
+    out[period - 1] = if guard.clean() { wma_mean_in(&wsum, denom, guard.counts(false), data[..period].iter().copied(), budget)? } else { f64::NAN };
     // Slide: dropping the oldest (weight 1) raises every retained weight by one.
     for i in period..n {
         let entering = data[i];
@@ -229,7 +262,7 @@ fn wma_with[G: RowGuard, S: crate::pass::StateSink]::[G, S](data: &[f64], period
             return Ok((out, false));
         }
         // SAFETY: `i < n`, the buffer's length.
-        out[i] = if guard.clean() { wma_mean(&wsum, denom, guard.counts(false), data[i + 1 - period..=i].iter().copied()) } else { f64::NAN };
+        out[i] = if guard.clean() { wma_mean_in(&wsum, denom, guard.counts(false), data[i + 1 - period..=i].iter().copied(), budget)? } else { f64::NAN };
         states.record(start + i, len, |out| Slide::append_components(out, [sum, wsum], guard.bad(), period));
     }
     let unguarded = guard.counts(false);
@@ -246,11 +279,6 @@ fn wma_with[G: RowGuard, S: crate::pass::StateSink]::[G, S](data: &[f64], period
 /// where finite rows carried that sum past the `f64` range, from the window's own `rows`
 /// (oldest first, weight `1..`) scaled into it ([`volas_numeric::algebra::mean`]). The `fast` pass
 /// reads its sum as it is: a poisoned one is left to the careful pass.
-#[inline(always)]
-fn wma_mean(wsum: &Csum, denom: f64, fast: bool, rows: impl Iterator<Item = f64>) -> f64 {
-    wma_mean_in(wsum, denom, fast, rows, None).expect("unrestricted WMA recovery")
-}
-
 #[inline(always)]
 fn wma_mean_in(
     wsum: &Csum, denom: f64, fast: bool, rows: impl Iterator<Item = f64>,
@@ -280,13 +308,7 @@ fn wma_wide_mean(
 
 /// The WMA sums `(Σx, Σw·x)` of one window, oldest first (weight `1..`).
 #[cold]
-#[inline(never)]
-fn wma_sums(rows: impl Iterator<Item = f64> + Clone, admit: impl Fn(f64) -> bool) -> (Csum, Csum) {
-    wma_sums_in_budget(rows, admit, None).expect("unrestricted WMA re-anchor")
-}
-
-#[cold]
-fn wma_sums_in_budget(
+pub(super) fn wma_sums_in_budget(
     rows: impl Iterator<Item = f64> + Clone, admit: impl Fn(f64) -> bool,
     budget: Option<&SpillBudget>,
 ) -> Result<(Csum, Csum), SpillExhausted> {
@@ -633,7 +655,8 @@ mod tests {
         input.extend([-f64::MAX, -f64::MAX, 0.0, 1.0]);
         assert_eq!(wma_finite_in(&input, period, &zero), Err(SpillExhausted));
         let bounded = wma_finite_in(&input, period, &admitted).unwrap();
-        let batch = wma_pass(&input, period, 0, &mut ());
+        let ws = crate::raw::codec_test_support::workspace();
+        let batch = crate::pass::ValueSink::run(Some(ws), |sink| Ok(wma_pass(&input, period, 0, sink))).unwrap();
         assert_eq!(bounded.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
             batch.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
 
@@ -662,7 +685,8 @@ mod tests {
     #[test]
     fn wma_prefix_anchors_and_fallback_states_match_the_row_owner() {
         for data in [vec![f64::NAN; 8], vec![f64::NAN, f64::NAN, f64::NAN, f64::NAN, 2.0, 3.0, f64::INFINITY, 4.0]] {
-            let mut states = crate::pass::States::with_marks(vec![2, 4, 6]);
+            let ws = crate::raw::codec_test_support::workspace();
+            let mut states = crate::pass::States::try_with_workspace(vec![2, 4, 6], 64, Some(ws)).unwrap();
             wma_pass(&data, 2, 0, &mut states);
             let expected = |end| {
                 let mut prev = wma_initial();

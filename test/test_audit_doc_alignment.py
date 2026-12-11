@@ -183,7 +183,7 @@ def test_migration_names_the_rust_statistics_owner():
     text = (_REPO / "docs/migration-3-to-4.md").read_text()
     section = text.split("\n### Depend on volas-numeric for numeric helpers\n", 1)[1].split("\n### ", 1)[0]
     assert "`volas_numeric::moments`" in section
-    assert "use volas_numeric::moments::{std_ddof, var_ddof};" in section
+    assert "use volas_numeric::moments::{try_std_ddof, try_var_ddof};" in section
 
 
 def test_compute_crate_documentation_names_the_core_dependency():

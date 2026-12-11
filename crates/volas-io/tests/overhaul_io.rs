@@ -120,3 +120,24 @@ fn missing_index_column_fails_fast_before_typing_columns() {
         "expected fast ColumnNotFound for missing index, got {err:?}",
     );
 }
+
+#[test]
+fn date_parse_text_reads_nat_as_na_even_without_default_na() {
+    for keep_default_na in [true, false] {
+        let csv = b"t\n2024-01-01\nNaT\nnAt\n";
+        let opts = ReadCsvOptions { keep_default_na, ..ReadCsvOptions::default() };
+        let table = read_csv_table_from_reader(
+            Cursor::new(&csv[..]),
+            &opts,
+            MemoryBudget::host_default(),
+        )
+        .unwrap();
+        let dates = [("t".to_string(), DateParse::Text(Tz::Utc))];
+        let frame = table.into_frame(&dates, None).unwrap();
+        let col = &frame.columns()[0];
+        assert_eq!(col.len(), 3);
+        assert!(col.is_valid(0));
+        assert!(!col.is_valid(1), "NaT must be NA (keep_default_na={keep_default_na})");
+        assert!(!col.is_valid(2), "nAt must be NA (keep_default_na={keep_default_na})");
+    }
+}
